@@ -502,6 +502,17 @@ A dump ends with an
 message, and every message of a dump has
 .Dv NLM_F_MULTI .
 .Pp
+A request with either bit of
+.Dv NLM_F_DUMP
+is a dump, as on Linux.
+One that is not is answered with a message, or with an
+.Dv NLMSG_ERROR ,
+and with
+.Dv NLM_F_ACK
+the answer is followed by an
+.Dv NLMSG_ERROR
+of 0.
+.Pp
 A caller with privilege changes the configuration with the requests
 .Xr ip 8
 sends, which do what the interface requests of

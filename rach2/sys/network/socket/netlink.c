@@ -326,11 +326,11 @@ static uint32_t nl_queue_max(const struct netlink_state *st)
 
 /* An answer being built: the datagram so far, the request's sequence
  * number and the socket's port id, which every message of the answer
- * repeats, and whether a datagram of it could not be queued. A
- * notification is built the same way, with `group` the group it goes to,
- * sequence number and port id 0, and no socket or datagram: each message
- * goes to the group's sockets as it is made, as a deletion when `del` is
- * set. */
+ * repeats, whether a datagram of it could not be queued, and whether the
+ * message that ends it is in it (`end_msg`). A notification is built the
+ * same way, with `group` the group it goes to, sequence number and port id
+ * 0, and no socket or datagram: each message goes to the group's sockets as
+ * it is made, as a deletion when `del` is set. */
 struct nl_build {
     struct socket *sock;
     uint8_t buf[NL_DGRAM_MAX];
@@ -339,6 +339,7 @@ struct nl_build {
     uint32_t seq;
     uint32_t pid;
     int failed;
+    int ended;
     uint32_t group;
     int del;
 };
@@ -3390,6 +3391,7 @@ static void end_msg(struct nl_build *b, const uint8_t *req, int32_t error)
         k_memcpy(body + 4, req, NLMSG_HDRLEN);
     }
     nl_append(b, msg);
+    b->ended = 1;
 }
 
 /** Make the change `req` asks for and acknowledge it: with its error, or
@@ -3490,91 +3492,126 @@ static void netconf_answer(struct nl_build *b, const uint8_t *req, uint16_t flag
     netconf_msg(b, family == AF_INET6 ? AF_INET6 : AF_INET, index, 0);
 }
 
-/** Answer the NETLINK_ROUTE request of `type` and `flags`, whose header is
- * `req` and whose body of `body` bytes follows it, about the caller's
- * network namespace: its interfaces, addresses, routes, neighbours and
- * rules. A namespace's own `lo` is listed after its other interfaces, and
- * asked about and changed as `link_change` and `ns_addr_change` say. A
- * dump of addresses, routes, neighbours, rules or configurations is of the
- * family the first byte of the request's body names, AF_INET or AF_INET6,
- * or of both for 0, IPv4 first. */
-static void answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16_t flags,
-                   uint32_t body)
+/** Answer the NETLINK_ROUTE reading of `type` that is no dump, whose header is
+ * `req` and whose body of `body` bytes follows it: the interface, the route or
+ * the configuration it asks about. */
+static void read_one(struct nl_build *b, const uint8_t *req, uint16_t type, uint16_t flags,
+                     uint32_t body)
 {
-    int i, n = netdev_seen_count();
-    uint8_t family = body >= 1 ? req[NLMSG_HDRLEN] : 0;
+    int rc = 0;
 
-    if (is_change(type)) {
-        change_answer(b, req, type, flags, body);
-        return;
-    }
-    if (type == RTM_GETLINK && (flags & NLM_F_DUMP) != NLM_F_DUMP && body >= 16) {
+    if (type == RTM_GETLINK && body >= 16) {
         const struct netdev *nd = link_asked(req, body);
 
         if (nd) {
             link_msg(b, nd, 0);
         } else {
-            end_msg(b, req, -ENODEV);
+            rc = -ENODEV;
         }
-        return;
-    }
-    if (type == RTM_GETROUTE && (flags & NLM_F_DUMP) != NLM_F_DUMP) {
-        int rc = body >= 12 && req[NLMSG_HDRLEN] == AF_INET6 ? route6_get_msg(b, req, body)
-                                                             : route_get_msg(b, req, body);
-
-        if (rc != 0) {
-            end_msg(b, req, rc);
-        }
-        return;
-    }
-    if (type == RTM_GETNETCONF) {
+    } else if (type == RTM_GETROUTE) {
+        rc = body >= 12 && req[NLMSG_HDRLEN] == AF_INET6 ? route6_get_msg(b, req, body)
+                                                         : route_get_msg(b, req, body);
+    } else if (type == RTM_GETNETCONF) {
         netconf_answer(b, req, flags, body);
-        return;
+    } else {
+        rc = -EOPNOTSUPP;
     }
-    if ((flags & NLM_F_DUMP) == NLM_F_DUMP && (type == RTM_GETRULE || type == RTM_GETQDISC)) {
-        if (type == RTM_GETRULE) {
-            rule_dump(b, family);
-        } else {
-            qdisc_dump(b);
-        }
-        end_msg(b, 0, 0);
-        return;
+    if (rc != 0) {
+        end_msg(b, req, rc);
     }
-    if ((flags & NLM_F_DUMP) != NLM_F_DUMP || (type != RTM_GETLINK && type != RTM_GETADDR &&
-                                               type != RTM_GETROUTE && type != RTM_GETNEIGH)) {
-        end_msg(b, req, -EOPNOTSUPP);
-        return;
-    }
-    if (type == RTM_GETNEIGH) {
-        getneigh_dump(b, req, body);
-        end_msg(b, 0, 0);
-        return;
-    }
-    if (type == RTM_GETROUTE) {
-        if (family != AF_INET6)
-            route4_dump(b, req, body);
-        if (family != AF_INET) {
-            route6_dump(b, route_table(req, body));
-        }
-        end_msg(b, 0, 0);
-        return;
-    }
-    for (i = 0; type == RTM_GETLINK && i < n; i++) {
-        if (netdev_seen_at(i)) {
-            link_msg(b, netdev_seen_at(i), NLM_F_MULTI);
-        }
-    }
-    for (i = 0; type == RTM_GETADDR && family != AF_INET6 && i < n; i++) {
+}
+
+/** Write the addresses of the caller's network namespace that are of `family`,
+ * AF_INET or AF_INET6, or of both for another, IPv4 first. */
+static void addr_dump(struct nl_build *b, uint8_t family)
+{
+    int i, n = netdev_seen_count();
+
+    for (i = 0; family != AF_INET6 && i < n; i++) {
         if (netdev_seen_at(i)) {
             addr_msgs(b, netdev_seen_at(i));
         }
     }
-    for (i = 0; type == RTM_GETADDR && family != AF_INET && i < n; i++) {
+    for (i = 0; family != AF_INET && i < n; i++) {
         if (netdev_seen_at(i)) {
             addr6_msgs(b, netdev_seen_at(i));
         }
     }
+}
+
+/** Answer the NETLINK_ROUTE dump of `type`, whose header is `req` and whose
+ * body of `body` bytes follows it, about the caller's network namespace: its
+ * interfaces, addresses, routes, neighbours, rules, queueing disciplines or
+ * configurations. A namespace's own `lo` is listed after its other interfaces,
+ * and asked about and changed as `link_change` and `ns_addr_change` say. A dump
+ * of addresses, routes, neighbours, rules or configurations is of the family
+ * the first byte of the request's body names, AF_INET or AF_INET6, or of both
+ * for 0, IPv4 first. */
+static void read_dump(struct nl_build *b, const uint8_t *req, uint16_t type, uint16_t flags,
+                      uint32_t body)
+{
+    int i, n = netdev_seen_count();
+    uint8_t family = body >= 1 ? req[NLMSG_HDRLEN] : 0;
+
+    switch (type) {
+    case RTM_GETNETCONF:
+        netconf_answer(b, req, flags, body);
+        return;
+    case RTM_GETRULE:
+        rule_dump(b, family);
+        break;
+    case RTM_GETQDISC:
+        qdisc_dump(b);
+        break;
+    case RTM_GETNEIGH:
+        getneigh_dump(b, req, body);
+        break;
+    case RTM_GETROUTE:
+        if (family != AF_INET6) {
+            route4_dump(b, req, body);
+        }
+        if (family != AF_INET) {
+            route6_dump(b, route_table(req, body));
+        }
+        break;
+    case RTM_GETLINK:
+        for (i = 0; i < n; i++) {
+            if (netdev_seen_at(i)) {
+                link_msg(b, netdev_seen_at(i), NLM_F_MULTI);
+            }
+        }
+        break;
+    case RTM_GETADDR:
+        addr_dump(b, family);
+        break;
+    default:
+        end_msg(b, req, -EOPNOTSUPP);
+        return;
+    }
     end_msg(b, 0, 0);
+}
+
+/** Answer the NETLINK_ROUTE request of `type` and `flags`, whose header is
+ * `req` and whose body of `body` bytes follows it: a change or a reading. A
+ * reading with either bit of NLM_F_DUMP is a dump, as Linux's
+ * rtnetlink_rcv_msg tests them, and one that is no dump is acknowledged
+ * after its answer when NLM_F_ACK asks, which dhcpcd waits for. */
+static void answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16_t flags,
+                   uint32_t body)
+{
+    if (is_change(type)) {
+        change_answer(b, req, type, flags, body);
+        return;
+    }
+    if (flags & NLM_F_DUMP) {
+        read_dump(b, req, type, flags | NLM_F_DUMP, body);
+        return;
+    }
+    b->ended = 0;
+    read_one(b, req, type, flags, body);
+    if ((flags & NLM_F_ACK) && !b->ended) {
+        end_msg(b, req, 0);
+    }
 }
 
 /* An AF_INET or AF_INET6 socket as `inet_diag_msg_of` writes it, in the
@@ -3905,7 +3942,7 @@ static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, u
         end_msg(b, req, -EINVAL);
         return;
     }
-    if ((flags & NLM_F_DUMP) != NLM_F_DUMP) {
+    if (!(flags & NLM_F_DUMP)) {
         rc = r[0] == AF_UNIX && body >= DIAG_UNIX_REQ_LEN ? diag_unix_one(b, r) : -EOPNOTSUPP;
         if (rc != 0 || (flags & NLM_F_ACK)) {
             end_msg(b, req, rc);
