@@ -25,7 +25,7 @@ sh nix/reference/run.sh ssh journalctl -b _UID=1001   # what it printed
 
 To try a module without adding it to the system, name it: `sh nix/reference/run.sh start nix/apps/NAME.nix`.
 
-The guest's account `desktop`, uid 1001, is logged in at boot; when it logs out, the login window takes the screen. `keys`, `type` and `click` work the guest's keyboard and pointer as a user would, and `shot` shows what came of it:
+The guest's account `desktop`, uid 1001, is logged in at boot; when it logs out, the login window takes the screen. A module that sets `rach2.desktop.autologin = lib.mkForce null` boots to the login window, where `start` returns. `keys`, `type` and `click` work the guest's keyboard and pointer as a user would, and `shot` shows what came of it:
 
 ```sh
 sh nix/reference/run.sh app xfce4-terminal
