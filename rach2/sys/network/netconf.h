@@ -265,21 +265,44 @@ int netconf_set_up(struct netdev *nd, int up);
  * nd6.h's ND6_CONF_ALL and ND6_CONF_DEFAULT name them; an interface starts
  * with `default`'s values, and a write of `default` reaches every
  * interface whose own value was never written, as Linux's
- * devinet_copy_dflt_conf does. A setting is in force on an interface when
- * it is not 0 there or in `all` (IN_DEV_ORCONF).
+ * devinet_copy_dflt_conf does. promote_secondaries is in force on an
+ * interface when it is not 0 there or in `all` (IN_DEV_ORCONF), and
+ * forwarding when it is not 0 there. Each network namespace has its own
+ * `all` and `default`.
  */
 #define NETCONF4_CONF_ALL            (-1)
 #define NETCONF4_CONF_DEFAULT        0
 #define NETCONF4_PROMOTE_SECONDARIES 0 /* not 0: a primary's deletion promotes its secondary */
-#define NETCONF4_CONF_KEYS           1
+#define NETCONF4_FORWARDING          1 /* not 0: what comes in for others is forwarded */
+#define NETCONF4_CONF_KEYS           2
 
-/** Read the setting `key` of `which` into `*value`: 0, -EINVAL for an
- * unknown key, or -ENODEV for an interface that does not exist. */
+/** Read the setting `key` of `which` in the caller's network namespace
+ * into `*value`: 0, -EINVAL for an unknown key, or -ENODEV for an interface
+ * that does not exist there. Takes net_lock. */
 int netconf4_conf_get(int which, int key, int32_t *value);
 
-/** Write the setting `key` of `which`, any int, as Linux's proc_dointvec
- * takes it: 0, -EINVAL or -ENODEV. Takes net_lock. */
+/** Write the setting `key` of `which` in the caller's network namespace,
+ * any int, as Linux's proc_dointvec takes it: 0, -EINVAL or -ENODEV. A
+ * write of `all`'s forwarding that changes it writes `default`'s and every
+ * interface's of the namespace, as net/ipv4/ip_forward does on Linux, and
+ * one of `default`'s writes no interface's. Takes net_lock. */
 int netconf4_conf_set(int which, int key, int32_t value);
+
+/** Whether `nd` forwards IPv4, its own forwarding not 0, Linux's
+ * IN_DEV_FORWARD: what it receives for another host goes on by the route
+ * to that host (ip.h). Called under net_lock. */
+int netconf4_forwarding(const struct netdev *nd);
+
+struct netns;
+
+/** Give the network namespace `ns`, which starts, its `all` and `default`,
+ * copies of the first namespace's, as Linux's devinet_init_net copies
+ * init_net's: 0, or -ENOBUFS. Called under net_lock. */
+int netconf_ns_start(const struct netns *ns);
+
+/** Free what `netconf_ns_start` gave `ns`, which has ended. Called under
+ * net_lock. */
+void netconf_ns_gone(const struct netns *ns);
 
 /** Format `ip` as `A.B.C.D` into `out`, which needs 16 bytes. */
 void netconf_format(uint32_t ip, char *out);

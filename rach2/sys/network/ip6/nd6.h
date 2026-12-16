@@ -82,10 +82,13 @@ struct nd6_row {
 /*
  * The settings of `net.ipv6.conf.NAME.*`, in Linux's meanings, which 18d's
  * sysctl entries read and write through `nd6_conf_get` and `nd6_conf_set`.
- * NAME is `all`, `default` or an interface. `default` is what a new
- * interface starts with, and its `stable_secret` is used by an interface
- * that has none of its own; writing `forwarding` or `disable_ipv6` of `all`
- * writes it of every interface and of `default`, as Linux does.
+ * NAME is `all`, `default` or an interface, of the caller's network
+ * namespace, each of which has its own `all` and `default`. `default` is
+ * what a new interface starts with, and its `stable_secret` is used by an
+ * interface that has none of its own; writing `forwarding` or
+ * `disable_ipv6` of `all` writes it of every interface of the namespace and
+ * of `default`, as Linux does. `all`'s forwarding makes the namespace a
+ * router that forwards what it receives for others (`nd6_forwarding`).
  */
 #define ND6_CONF_ALL     (-1) /* `which` for `all` */
 #define ND6_CONF_DEFAULT 0    /* `which` for `default`; an ifindex otherwise */
@@ -128,6 +131,22 @@ int nd6_conf_set(int which, int key, int32_t value);
  * ones made already keep their identifiers. Takes net_lock.
  */
 int nd6_secret_set(int which, const uint8_t *secret);
+
+struct netns;
+
+/** Give the network namespace `ns`, which starts, its `all` and `default`,
+ * of the values a boot starts with, as Linux's addrconf_init_net resets
+ * them with devconf_inherit_init_net 0, and the state of its `lo`: 0, or
+ * -ENOBUFS. Called under net_lock. */
+int nd6_ns_start(const struct netns *ns);
+
+/** Free what `nd6_ns_start` gave `ns`, which has ended. Called under
+ * net_lock. */
+void nd6_ns_gone(const struct netns *ns);
+
+/** Whether the network namespace of `nd` forwards IPv6: its `all`'s
+ * forwarding is not 0, as Linux's ip6_forward asks. */
+int nd6_forwarding(const struct netdev *nd);
 
 /** Copy the `stable_secret` of `which` to `out`: 0, -EIO when none was
  * written, as Linux reads one, or -ENODEV. */
