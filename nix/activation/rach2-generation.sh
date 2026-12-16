@@ -142,11 +142,15 @@ put() {
 }
 
 # drop NAME: remove record NAME, then its pin. Either may be missing, since a
-# cut between a pin and its record leaves the pin alone.
+# cut between a pin and its record leaves the pin alone. The removal is checked
+# by the listing, as [ -e ] is false for a name whose inode does not read, and
+# is on the disk before the pin goes, also when an earlier try removed the name
+# and failed to write the directory.
 drop() {
     f=$(record_file "$1")
-    if [ -e "$f" ] || [ -L "$f" ]; then
-        { rm -f "$f" && sync "$RECORDS"; } || die "the record $1 could not be removed"
+    if listed "$f" || [ -e "$PINS/$1" ] || [ -L "$PINS/$1" ]; then
+        { rm -f "$f" && ! listed "$f" && sync "$RECORDS"; } ||
+            die "the record $1 could not be removed"
     fi
     rm -f "$PINS/$1" || die "the pin $1 could not be removed"
 }
