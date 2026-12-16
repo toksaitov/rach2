@@ -392,10 +392,11 @@ typedef struct socket {
      * (netlink.c). */
     void *netlink;
     /* The network namespace the socket was made in (proc/ns.h): NULL for
-     * the first, whose interfaces are the machine's, and for every netlink
-     * socket, which keeps its own (netlink.c); `net_gone` in socket.c once
-     * its namespace has ended. A socket of another reaches what
-     * `socket_ns_reaches` allows, by its namespace's interfaces. */
+     * the first, whose interfaces are the machine's, and for a netlink
+     * socket, which keeps its own (netlink.c), but for a NETLINK_NETFILTER
+     * one of another namespace, whose rules it changes; `net_gone` in
+     * socket.c once its namespace has ended. A socket of another reaches
+     * what `socket_ns_reaches` allows, by its namespace's interfaces. */
     const struct netns *ns;
     /* The cgroup whose policy judges what the socket sends and is given
      * (`net_group_refuses_rx`, net_hook.h): that of the process that made it,
