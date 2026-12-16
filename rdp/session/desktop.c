@@ -78,6 +78,7 @@ struct desktop {
     const char *layout;
     unsigned char down[RDP_KEY_MAX + 1];
     uint32_t buttons;
+    int wheel, hwheel; /* Remainders in RDP units, 120 to a notch. */
     uint16_t high_surrogate;
     pid_t resizer;
     unsigned width, height; /* The last size requested of wlr-randr. */
@@ -155,6 +156,15 @@ static void desktop_key(struct rdp_desktop *base, unsigned key, int down)
     modifiers(d);
 }
 
+/** Return whole wheel steps, keeping any fractional turn for the next event. */
+static int wheel_steps(int *rest, int turn)
+{
+    int total = *rest + turn;
+
+    *rest = total % 120;
+    return total / 120;
+}
+
 /** Use the single private seat for pointer motion, buttons and both wheels. */
 static void desktop_pointer(struct rdp_desktop *base, const struct rdp_msg_pointer *p, int w, int h)
 {
@@ -166,6 +176,8 @@ static void desktop_pointer(struct rdp_desktop *base, const struct rdp_msg_point
     };
     struct desktop *d = (struct desktop *)base;
     uint32_t now = event_time();
+    int vertical = wheel_steps(&d->wheel, p->wheel);
+    int horizontal = wheel_steps(&d->hwheel, p->hwheel);
     size_t i;
 
     if (w > 0 && h > 0)
@@ -177,14 +189,14 @@ static void desktop_pointer(struct rdp_desktop *base, const struct rdp_msg_point
             zwlr_virtual_pointer_v1_button(d->pointer, now, button[i].code,
                 (p->buttons & button[i].bit) != 0);
     d->buttons = p->buttons;
-    if (p->wheel || p->hwheel)
+    if (vertical || horizontal)
         zwlr_virtual_pointer_v1_axis_source(d->pointer, WL_POINTER_AXIS_SOURCE_WHEEL);
-    if (p->wheel)
-        zwlr_virtual_pointer_v1_axis(d->pointer, now, WL_POINTER_AXIS_VERTICAL_SCROLL,
-                                     wl_fixed_from_double(p->wheel / 12.0));
-    if (p->hwheel)
-        zwlr_virtual_pointer_v1_axis(d->pointer, now, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
-                                     wl_fixed_from_double(p->hwheel / 12.0));
+    if (vertical)
+        zwlr_virtual_pointer_v1_axis_discrete(d->pointer, now, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                            wl_fixed_from_int(15 * vertical), vertical);
+    if (horizontal)
+        zwlr_virtual_pointer_v1_axis_discrete(d->pointer, now, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                            wl_fixed_from_int(15 * horizontal), horizontal);
     zwlr_virtual_pointer_v1_frame(d->pointer);
 }
 
@@ -199,6 +211,7 @@ static void reset_input(struct rdp_desktop *base)
         if (d->down[key])
             desktop_key(base, key, 0);
     desktop_pointer(base, &p, 0, 0);
+    d->wheel = d->hwheel = 0;
     d->high_surrogate = 0;
 }
 
