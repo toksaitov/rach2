@@ -3,6 +3,7 @@
 # Usage: rehearse.sh PAYLOAD NEW-RUN-DIRECTORY [ROW...]
 # This drives the boot and return. The visit document gives the interactive
 # checks and the parts that need the Lenovo. Logs are kept in the run directory.
+# RACH2_VISIT_BASE can name an earlier run's immutable disk for this payload.
 
 set -eu
 cd "$(dirname "$0")/../../.."
@@ -25,10 +26,17 @@ for row do
 done
 
 when=$(date +%s)
-sh "$here/qemu-disk.sh" "$payload" "$out"
+if [ -n "${RACH2_VISIT_BASE:-}" ]; then
+    base=$(cd "$RACH2_VISIT_BASE" && pwd)
+    cmp "$base/commit" "$payload/commit"
+    mkdir "$out"
+else
+    sh "$here/qemu-disk.sh" "$payload" "$out"
+    base=$(cd "$out" && pwd)
+fi
 out=$(cd "$out" && pwd)
 export RACH2_DESKTOP="$out/state"
-export RACH2_DESKTOP_DISK="$out/installed.disk"
+export RACH2_DESKTOP_DISK="$base/installed.disk"
 export RACH2_DESKTOP_GRUB=1
 export RACH2_DESKTOP_SOUND=none
 trial=/data/trial/visit
@@ -85,7 +93,8 @@ restart()
 printf 'visit: staged in %s s\n' "$(($(date +%s) - when))"
 start
 ssh 'bootctl status && grep -q " /data ext2 " /proc/mounts'
-ssh "cat > '$trial/release.kernel'" < "$out/release.kernel"
+ssh "cat > '$trial/release.kernel'" < "$base/release.kernel"
+ssh "cat > '$trial/menu.before'" < "$base/menu.before"
 # Use the current arm script with this disposable fixture.
 ssh "cat > '$trial/arm.sh'" < "$here/arm.sh"
 ssh 'bootctl fallback; bootctl env saved_entry fallback'
@@ -129,7 +138,7 @@ for row do
             cat "$out/$row.check"
             ;;
     esac
-    ssh "printf '# visit menu cleared\n' > /tmp/visit-menu && $control config /tmp/visit-menu"
+    ssh "$control config '$trial/menu.before'"
     restart "$reboot" "$row"
     start
     ssh "grep -qw rach2.slot=fallback /proc/cmdline && test ! -e /run/current-system &&
@@ -142,9 +151,9 @@ ssh "bootctl kernel '$trial/release.kernel'"
 restart reboot restore
 start
 ssh 'bootctl commit && bootctl fallback && bootctl status'
-RACH2_MEASURE_SLOT=candidate RACH2_MEASURE_KERNEL="$out/release.kernel" \
+RACH2_MEASURE_SLOT=candidate RACH2_MEASURE_KERNEL="$base/release.kernel" \
     sh tools/dev/machine_identity.sh "$out/restored-slots" sh "$driver" ssh
-wanted=$(sha256sum "$out/release.kernel" | cut -d ' ' -f 1)
+wanted=$(sha256sum "$base/release.kernel" | cut -d ' ' -f 1)
 grep -qx "machine-identity: sha256: fallback $wanted" "$out/restored-slots"
 restart 'poweroff -f' finished
 printf 'visit: release restored in %s s\n' "$(($(date +%s) - when))"

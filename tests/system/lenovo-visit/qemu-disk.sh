@@ -47,4 +47,6 @@ unshare -r mke2fs -q -F -t ext2 -b 4096 -I 256 -m 1 -L 'Rach2 data' -O "$profile
 boot=$(sfdisk -d "$base" | awk '/disk1 :/ {split($0, a, "start="); print a[2] + 0}')
 [ "$boot" -gt 0 ]
 mcopy -i "$base@@$((boot * 512))" ::/boot/kernel "$out/release.kernel"
+mcopy -i "$base@@$((boot * 512))" ::/boot/boot.cfg "$out/menu.before"
+cp "$payload/commit" "$out/commit"
 printf 'visit: rehearsal disk: %s\n' "$disk"
