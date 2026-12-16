@@ -18,6 +18,7 @@ void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 long opt(const char *key, long dflt);
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void change(const char *path);
+void move(const char *from, const char *to);
 unsigned long digest(int fd, long long size, const long long *chunks, int n);
 unsigned long crc32(unsigned long crc, const void *buf, unsigned long len);
 void ops_load(void);

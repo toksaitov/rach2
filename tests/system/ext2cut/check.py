@@ -3,58 +3,53 @@
 power cuts that lose what the disk had not flushed.
 
 A case boots Rach2 with a RAM root whose process 1 is load.c and a fresh ext2
-volume of the installed root's features as its only disk, behind QEMU's
-blklogwrites driver, which logs each write and each flush the guest sends the
-disk. The load makes and removes many directories with a small file each, syncs
-some and says so on the console, and in the case `mix` runs a loop of temporary
-files beside them. In the cases `names` and `names-mix` hundreds of new names
-still wait in the cache when the removals begin, from the last name back, and a
-short queue keeps the disk's requests small, so that a removal's write has a
-long way of blocks before it. The case `moves` moves synced files and
-directories into directories made a moment before, by rename and by link, with
-no sync between. The case `sizes` cuts synced files inside their block and
-makes them longer again, then syncs the file beside each, and takes two files
-past 2 GiB in two processes, on a volume without `large_file`. Each time the
-guest names a synced file, and before it removes or moves one, which waits for
-the host's answer, this script notes how far the log had come, so that
-replay.py knows when each file must be on the disk, and where. The guest
-unmounts the volume and powers off; e2fsck -fn must then find the volume clean,
-and replay.py judges the cuts.
+volume as its only disk, behind QEMU's blklogwrites driver, which logs each
+write and each flush the guest sends the disk. The cases `tree` and `mix`
+make and remove many directories with a small file each on a volume of the
+installed root's features, the second with a loop of temporary files beside
+them. The cases of ops.c run several processes, each drawing operations from
+the seed: files written, grown, overwritten in place, truncated and removed,
+with a block behind each level of pointer blocks; renames in a directory and
+between two, over a file and over an empty directory; hard links; short and
+long symbolic links; extended attributes, among them a block the volume's
+files share; O_TMPFILE files named or not; files removed while open; with
+fsync, fdatasync, a directory's fsync and sync between. Each case also has a
+shape of the machine and the volume (SHAPE): the guest's memory, the disk's
+bus and queue, and the volume's features, size, groups and inodes.
 
-The case `mount` boots instead a volume one such cut left, kept beside this
-script, and mounts it writable, as the installed system mounts its volumes at
-boot, so that the kernel's check runs first. The cut is one of a kernel that
-wrote inode tables before the bitmaps that mark their inodes and blocks
-(28bb37f6e, the load of `cut.n=1000 cut.rounds=2 cut.every=1002`, 500
-directories to a directory, removed from the last back, on a queue of 4,
-seed 6315, the cut at entry 2255): new directories whose names had not
-reached the disk have their inodes and blocks in use with their bits clear.
-The check must mount the volume writable with every file there with its
-bytes and leave only what a stop may leave, such inodes among them; then the
-guest fills the volume's inodes and blocks, which would give out again any
-the check left clear, and the volume is judged again, with the same inodes
-that no name reaches.
+Each time the guest names a synced file, with its size and the digest of its
+bytes, and before it changes one or moves it to another name, which waits for
+the host's answer, this script notes how far the log had come, so that
+replay.py knows when each file must be on the disk as it was synced, and
+under which names. The guest unmounts the volume and
+powers off; e2fsck -fn must then find the volume clean, and replay.py judges
+the cuts.
 
 Usage: python3 -I tests/system/ext2cut/check.py --list
        python3 -I tests/system/ext2cut/check.py [--keep] [--patient]
-           [--kernel FILE] [--seed S] CASE ...
+           [--kernel FILE] [--seed S] [--jobs N] [--words WORDS]
+           [--shape KEY=VALUE] CASE ...
 
 The cases run in order; `--list` names them. Each prints `ext2cut: CASE:
 pass` or `ext2cut: CASE: fail: WHY`, and the status is 0 when all passed. A
 failed case's directory is kept, with the console, the log, the volume before
-and after and the notes, from which `replay.py --seed S DIR` cuts again, or
-for `mount` the console and the volume as the cut left it and as it is now;
-`--keep` keeps the others too. `--kernel` boots another kernel than the
-build's. A machine that says nothing for SILENCE seconds fails its case,
-unless `--patient` leaves the end of a stuck machine to whoever runs the
-script.
+and after, the notes and the case's words and shape, from which `replay.py
+--seed S DIR` cuts again; `--keep` keeps the others too. `--kernel` boots
+another kernel than the build's. `--seed` draws the load's operations and the
+cuts, 6315 unless given; `--jobs` is the replay's processes, 4 unless given.
+`--words` adds the kernel's arguments of the load, which take the place of the
+case's own, and `--shape` changes one key of the shape, as `--shape queue=4`
+or `--shape bus=ahci`. A machine that says nothing for SILENCE seconds fails
+its case, unless `--patient` leaves the end of a stuck machine to whoever runs
+the script.
 
 It needs `make ARCH=x86_64 rach2 build/x86_64/images/ext2cut-test.krffs`,
-qemu-system-x86_64, mke2fs and e2fsck. QEMU's accelerator is the one
-RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG when not.
+qemu-system-x86_64, mke2fs, e2fsck and, for a shared attribute block,
+debugfs. QEMU's accelerator is the one RACH2_QEMU_ACCEL names, or else KVM
+when /dev/kvm is there and TCG when not.
 """
 
-import lzma
+
 import os
 import re
 import select
@@ -234,9 +229,10 @@ def boot(work, kernel, words, shape, patient):
                     notes.write("synced %s %s %s %s %d\n"
                                 % (word[2], inside(word[3]), word[4], word[5], size))
                     notes.flush()
-                elif word[1] == "change" and len(word) == 3:
+                elif word[1] in ("change", "move") and len(word) in (3, 4):
                     size = os.stat(log).st_size
-                    notes.write("change %s %d\n" % (inside(word[2]), size))
+                    notes.write("%s %s %d\n"
+                                % (word[1], " ".join(inside(w) for w in word[2:]), size))
                     notes.flush()
                     qemu.stdin.write(b"g\n")
                     qemu.stdin.flush()

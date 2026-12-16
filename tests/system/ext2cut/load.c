@@ -165,6 +165,19 @@ void change(const char *path)
     give();
 }
 
+/**
+ * Tell the host that the file at `from`, synced and named before, is about to
+ * move to `to` with its bytes, and wait for its answer: a cut from then on must
+ * find it under one of its names since it was synced, until it changes.
+ */
+void move(const char *from, const char *to)
+{
+    take();
+    dprintf(1, "ext2cut: move %s %s\n", from, to);
+    host_answer();
+    give();
+}
+
 /** The CRC-32 of zlib, which Python's zlib.crc32 computes too, of `len`
  * bytes at `buf` after `crc`. */
 unsigned long crc32(unsigned long crc, const void *buf, unsigned long len)
