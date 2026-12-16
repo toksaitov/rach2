@@ -249,7 +249,7 @@ extern void shell_loop(void);
 
 extern void shell_reset_input(void);
 
-extern void panic_init_died(uint32_t pid);
+extern void panic_init_died(void);
 
 static void sig_post_own(process_t *t, int signo, const struct k_siginfo *info);
 static void sig_recalc(void);
@@ -596,7 +596,7 @@ int32_t exit_current(int32_t code)
 #endif
 
     if (is_init && !debug_shell_is_home) {
-        panic_init_died(exiting_pid); /* never returns */
+        panic_init_died(); /* never returns */
     }
 
     if (!is_init) {

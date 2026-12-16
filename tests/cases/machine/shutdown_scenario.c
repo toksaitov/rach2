@@ -132,9 +132,9 @@ static void refused(struct lc *l)
  * Run the case of init ending on four processors. A SIGKILL sent to init
  * from inside its namespace leaves it alive, as on Linux, so the first
  * boot only shows that and leaves a program that exits at once, mixer, as
- * the copy's /sbin/init; on the next boot pid 1 exits by itself, the
- * kernel says so and stops all four processors, halted with their
- * interrupts off, and the copy stays dirty.
+ * the copy's /sbin/init; on the next boot pid 1 exits by itself, and the
+ * kernel panics and, since the boot line has panic=0, stops all four
+ * processors, halted with their interrupts off, and the copy stays dirty.
  */
 static void init_death(struct lc *l)
 {
@@ -153,7 +153,7 @@ static void init_death(struct lc *l)
         lc_end(l, m, &end)) {
         at = 0;
         if (lc_step(l, "exit") && (m = lc_boot(l, "fixture")) != NULL &&
-            lc_wait(l, m, "init (pid 1) exited; halting", &at, "init-died")) {
+            lc_wait(l, m, "panic: stopped: init (pid 1) exited", &at, "init-died")) {
             lc_halted(l, m, 4, "four-halted");
             lc_quit(l, m, "ended-by-quit");
         }
