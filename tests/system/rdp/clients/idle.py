@@ -14,8 +14,9 @@ from check import COPY, USER, editor, png_read
 from sessions import SELECT, Desk
 
 LOCAL = "test"
-# Idle seconds after which the timer of a minute has run out too.
-IDLE = 65
+# Idle seconds after which the timer of a minute has run out too, though the
+# desktop starts its power manager some seconds after its panel.
+IDLE = 90
 SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-power-manager" version="1.0">
   <property name="xfce4-power-manager" type="empty">
@@ -25,6 +26,7 @@ SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
   </property>
 </channel>
 """
+SAYS = "journalctl -b --no-pager -o cat | grep '^rdp-session: '"
 # Shut down each of the session's connections to the compositor, by copies of
 # their descriptors, as the compositor does to a client it gives up.
 DROP = """
@@ -76,6 +78,12 @@ def picture(guest):
     return path.read_bytes()
 
 
+def says(guest):
+    """What the remote session has said. It is in the session's scope, so that
+    the journal of rdpd's unit lacks it."""
+    return guest.command(f"journalctl --sync; {SAYS}")
+
+
 def programs(guest, user):
     """The processes of the user's compositor, panel and editor."""
     return guest.command(f"pgrep -u {user} 'labwc|xfce4-panel|mousepad'")
@@ -84,15 +92,19 @@ def programs(guest, user):
 def remote_timer(guest, desk):
     """An idle minute, which the compositor counts, passes over a remote
     desktop with a client."""
-    desk.run(f"""swayidle -w timeout {IDLE} 'touch $XDG_RUNTIME_DIR/idle' > /dev/null 2>&1 &
+    # The end of the desktop ends the script too, and is judged below.
+    guest.command(f"/run/as {desk.user} sh -c " + shlex.quote(
+        f"""swayidle -w timeout {IDLE} 'touch $XDG_RUNTIME_DIR/idle' > /dev/null 2>&1 &
         until test -e $XDG_RUNTIME_DIR/idle; do
-            pgrep -u $(id -u) -x rdp-session > /dev/null || {{ echo the desktop ended; exit 1; }}
+            pgrep -u $(id -u) -x rdp-session > /dev/null || exit
             sleep 1
         done
-        kill $!
-        wlopm | grep -q 'HEADLESS-1 on'""")
-    if "the output is off" in guest.log(f"the desktop of {USER} is up"):
-        raise RuntimeError("a timer switched the remote desktop's output off")
+        kill $!""") + " || true")
+    lines = says(guest)
+    if "the output is off" in lines or f"the desktop of {USER} ends" in lines:
+        raise RuntimeError("a timer switched the remote desktop's output off: "
+                           + "; ".join(lines.splitlines()[-3:]))
+    desk.run("wlopm | grep -q 'HEADLESS-1 on'")
     print("rdp-installed: a remote desktop idle for over a minute kept its output and client")
 
 
@@ -114,15 +126,15 @@ def lose(guest, desk, how, line):
     `how`, under a connected client and then with none. The session says each
     time, with `line`, that it has it back, and the work is still there."""
     def said():
-        return guest.log("").count(line)
+        return says(guest).count(line)
 
     count = said()
-    wait = (f"{how}; until [ \"$(journalctl -b -u rdpd -o cat | grep -c '{line}')\" -gt {count} ]; "
+    wait = (f"{how}; until [ \"$({SAYS} | grep -c '{line}')\" -gt {count} ]; "
             f"do pgrep -u {USER} -x rdp-session > /dev/null || exit 1; sleep 0.2; done")
     desk.client("frame", "serve " + shlex.join([*guest.ssh, wait]), SELECT,
-                f"unicode work {count}", SELECT, COPY, f"expect-clip work {count}")
+                f"unicode work-{count}", SELECT, COPY, f"expect-clip work-{count}")
     guest.command(how)
-    desk.client("frame", "pixel 550 375 ffffff", SELECT, COPY, f"expect-clip work {count}")
+    desk.client("frame", "pixel 550 375 ffffff", SELECT, COPY, f"expect-clip work-{count}")
     if said() != count + 2:
         raise RuntimeError(f"the session said {said() - count} times, not twice, that {line}")
 
@@ -154,7 +166,6 @@ def both(guest):
     lose(guest, desk, as_user + "wlr-randr --output HEADLESS-1 --off", "the output is on again")
     lose(guest, desk, f"python3 -c {shlex.quote(DROP)} $(pgrep -u {USER} -x rdp-session)",
          "connected to the compositor again")
-    if (programs(guest, USER) != remote or
-            guest.log(f"the desktop of {USER} is up").count(f"started for {USER}") != 1):
+    if programs(guest, USER) != remote or says(guest).count(f"the desktop of {USER} is up") != 1:
         raise RuntimeError("the remote desktop lost a program")
     print("rdp-installed: a remote desktop outlived its output and its compositor's connections")
