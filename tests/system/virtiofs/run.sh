@@ -6,14 +6,16 @@
 #
 # A share case boots a guest whose process 1 is check.c, which mounts a
 # read-only share of a small tree through virtiofsd and checks what the guest
-# can and cannot do with it. When it prints VIRTIOFS STOP, this script stops
-# virtiofsd and answers on the guest's console, and the guest checks what is
-# left. The guest powers off after its result, VIRTIOFS OK or VIRTIOFS FAIL.
-# It needs `make ARCH=A rach2 build/images/virtiofs-test.krffs
-# build/utils/sbin/virtiofs-guest`, with build/x86_64 for x86-64, Nix and the
-# emulator of the architecture. The write cases are write.sh, and the store
-# case is store.sh. The last line is `virtiofs: CASE: pass`, or
-# `virtiofs: CASE: fail: DETAIL`.
+# can and cannot do with it. When it prints VIRTIOFS SYNCED, after its sync(2)
+# and with the share still mounted, this script answers on the guest's console
+# with k when virtiofsd's log has a SYNCFS, and with n when it has none. When
+# it prints VIRTIOFS STOP, this script stops virtiofsd and answers k, and the
+# guest checks what is left. The guest powers off after its result, VIRTIOFS OK
+# or VIRTIOFS FAIL. It needs `make ARCH=A rach2
+# build/images/virtiofs-test.krffs build/utils/sbin/virtiofs-guest`, with
+# build/x86_64 for x86-64, Nix and the emulator of the architecture. The write
+# cases are write.sh, and the store case is store.sh. The last line is
+# `virtiofs: CASE: pass`, or `virtiofs: CASE: fail: DETAIL`.
 
 set -eu
 case ${1:-} in
@@ -70,7 +72,7 @@ done
 cp "$build/utils/sbin/virtiofs-guest" "$tree/hello"
 chmod 0755 "$tree/hello"
 
-sh tools/etude/virtiofs/share.sh start "$work/share" "$tree" || fail "the share did not start"
+RACH2_VIRTIOFSD_LOG=debug sh tools/etude/virtiofs/share.sh start "$work/share" "$tree" || fail "the share did not start"
 mkfifo "$work/in" "$work/out"
 # QEMU starts in the work directory, which keeps the socket's path short.
 # shellcheck disable=SC2046
@@ -86,6 +88,13 @@ while IFS= read -r line; do
     printf '%s\n' "$line"
     printf '%s\n' "$line" >> "$work/console"
     case $line in
+        *"VIRTIOFS SYNCED"*)
+            if grep -q 'Received request: opcode=Syncfs' "$work/share/virtiofsd.log"; then
+                printf 'k\n' >&3
+            else
+                printf 'n\n' >&3
+            fi
+            ;;
         *"VIRTIOFS STOP"*)
             daemon=$(cat "$work/share/pid")
             kill "$daemon"

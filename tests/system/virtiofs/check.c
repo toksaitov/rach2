@@ -182,7 +182,23 @@ static void run_hello(void)
             "hello ran from the share");
 }
 
-/** What the read-only mount gives. */
+/** Print `line`, and read the host's answer to it, a line on the console:
+ * its first byte, or 0 for none. */
+static char host_answer(const char *line)
+{
+    char c, answer = 0;
+
+    dprintf(1, "%s\n", line);
+    while (read(0, &c, 1) == 1 && c != '\n') {
+        if (!answer && c != '\r') {
+            answer = c;
+        }
+    }
+    return answer;
+}
+
+/** What the read-only mount gives, and the request a sync sends while the
+ * share is mounted. */
 static void read_only(void)
 {
     struct statfs fs;
@@ -205,6 +221,7 @@ static void read_only(void)
     list_many();
     run_hello();
     sync();
+    require(host_answer("VIRTIOFS SYNCED") == 'k', "sync sends the daemon SYNCFS");
 }
 
 /** Whether process `pid` sleeps in the wait named `name` (/proc/PID/wchan). */
@@ -251,12 +268,10 @@ static int tag_mounted(void)
 static void daemon_goes(void)
 {
     int status, ended = 0;
-    char go;
     pid_t pid;
 
     require(tag_mounted(), "the share in /proc/mounts");
-    dprintf(1, "VIRTIOFS STOP\n");
-    require(read(0, &go, 1) == 1, "the host's answer");
+    require(host_answer("VIRTIOFS STOP") == 'k', "the host's answer");
     pid = fork();
     require(pid >= 0, "fork a reader");
     if (pid == 0) {
