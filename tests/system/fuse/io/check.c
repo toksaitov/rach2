@@ -372,7 +372,7 @@ static void check_splice(void)
 {
     static unsigned char buf[S_SIZE];
     struct fuse_out out;
-    char left[sizeof(out)];
+    char left[2 * sizeof(out)];
     uint32_t i, requests, writes;
     int fd, pp[2];
 
@@ -413,9 +413,11 @@ static void check_splice(void)
     require(write(pp[1], &out, sizeof(out)) == sizeof(out), "put half a reply in a pipe");
     require(splice(pp[0], NULL, dev, NULL, 2 * sizeof(out), 0) == -1 && errno == EINVAL,
             "a reply the pipe holds part of is EINVAL");
-    require(read(pp[0], left, sizeof(left)) == sizeof(left), "the part stays in the pipe");
-    close(pp[0]);
     close(pp[1]);
+    require(read(pp[0], left, sizeof(left)) == sizeof(out) && !memcmp(left, &out, sizeof(out)) &&
+                read(pp[0], left, sizeof(left)) == 0,
+            "the part stays in the pipe, whole");
+    close(pp[0]);
     close(fd);
     dprintf(1, "fuse io: requests and replies by splice passed\n");
 }

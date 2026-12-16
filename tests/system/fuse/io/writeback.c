@@ -632,8 +632,10 @@ static void check_death(pid_t daemon)
     int fd = open(WPLACE "/w", O_RDWR), status;
 
     require(fd >= 0 && pwrite(fd, page, sizeof(page), 0) == sizeof(page), "write a page");
+    require(waitpid(daemon, &status, WNOHANG) == 0, "the daemon lives until the kill");
     require(kill(daemon, SIGKILL) == 0 && waitpid(daemon, &status, 0) == daemon,
             "kill the daemon with a page dirty");
+    require(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "the daemon ends by the SIGKILL");
     require(close(fd) == -1 && errno == EIO, "close reports the page lost with the daemon");
     require(umount(WPLACE) == 0, "unmount after the daemon's death");
     dprintf(1, "fuse io: dirty pages at the daemon's death passed\n");
