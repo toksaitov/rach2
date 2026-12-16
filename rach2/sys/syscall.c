@@ -3064,10 +3064,11 @@ long sys_vhangup(isr_params_t *params)
  * `netif_ioctl` on a socket of any family, as on Linux, where glibc's
  * if_nametoindex uses an AF_UNIX one and a DHCP client sets the machine's
  * address; the termios and session requests of `tty_common_ioctl` on the
- * console and a pty slave, ahead of the slave's own operations; and the
- * `ioctl` of an object with operations of its own, such as a pipe or a pty
- * master, -ENOTTY when it has none; the framebuffer's operations answer
- * its FB_* requests (display/fbdev.c). The console answers its sound
+ * console and a pty slave, ahead of the slave's own operations; the termios
+ * requests on a pty master, which act on its slave (`pty_master_mode_ioctl`);
+ * and the `ioctl` of an object with operations of its own, such as a pipe or
+ * a pty master, -ENOTTY when it has none; the framebuffer's operations
+ * answer its FB_* requests (display/fbdev.c). The console answers its sound
  * requests (`console_ioctl`), by the descriptor's type, so a descriptor 1
  * reopened onto a regular file never reaches the speaker. `ioctl_fd` is the
  * call with its arguments taken out of the frame.
@@ -3082,6 +3083,38 @@ long sys_vhangup(isr_params_t *params)
 long sys_ioctl(isr_params_t *params)
 {
     return ioctl_fd((int)SC_ARG(params, 0), (uint32_t)SC_ARG(params, 1), SC_ARG(params, 2));
+}
+
+/**
+ * The termios requests on a pty master, TCGETS, TCSETS and their kin of the
+ * termios2 and termio families, which read and set its slave's termios, as
+ * Linux's tty_mode_ioctl takes the master's link: containerd's console, in
+ * runc, reads the settings so through the master and sets the slave raw.
+ * Sets *handled = 0 for any other descriptor or request.
+ */
+static int32_t pty_master_mode_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg,
+                                     int *handled)
+{
+    struct tty *slave = pty_master_link(entry);
+
+    *handled = 0;
+    switch (request) {
+    case TCGETS:
+    case TCSETS:
+    case TCSETSW:
+    case TCSETSF:
+    case TCGETA:
+    case TCSETA:
+    case TCSETAW:
+    case TCSETAF:
+    case TCGETS2:
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
+        return slave ? tty_common_ioctl(slave, request, arg, NULL, handled) : 0;
+    default:
+        return 0;
+    }
 }
 
 /** The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO, on
@@ -3131,6 +3164,15 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
             if (handled) {
                 return r;
             }
+        }
+    }
+
+    {
+        int handled;
+        int32_t r = pty_master_mode_ioctl(entry, request, arg, &handled);
+
+        if (handled) {
+            return r;
         }
     }
 

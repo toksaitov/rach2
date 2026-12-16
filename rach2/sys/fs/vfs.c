@@ -8426,6 +8426,47 @@ int vfs_pts_beside(const struct vfs_ref *dir)
     return id;
 }
 
+int vfs_pts_peer(struct vfs_mount *mnt, int number, struct vfs_ref *out, char **path)
+{
+    char name[16]; /* "pts/" and up to ten digits */
+    struct vfs_ref dir;
+    const char *place, *digits;
+    uint32_t n = (uint32_t)number, len;
+    int at = (int)sizeof(name) - 1;
+    int rc;
+
+    name[at] = '\0';
+    do {
+        name[--at] = (char)('0' + n % 10u);
+        n /= 10u;
+    } while (n != 0);
+    digits = name + at;
+    if (mount_base(mnt)->type != &vfs_devpts_type) {
+        at -= 4;
+        k_memcpy(name + at, "pts/", 4);
+    }
+    dir.mnt = mnt;
+    dir.node = mnt->root;
+    rc = vfs_resolve(&dir, name + at, VFS_WALK_NOFOLLOW, out, NULL, 0);
+    if (rc == 0 && mount_base(out->mnt)->type != &vfs_devpts_type) {
+        vfs_ref_release(out);
+        rc = -ENOENT;
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    place = out->mnt->covered_path ? out->mnt->covered_path : "";
+    len = (uint32_t)k_strlen(place);
+    len -= len > 0 && place[len - 1] == '/';
+    *path = kmalloc(len + 1 + (uint32_t)k_strlen(digits) + 1);
+    if (*path) {
+        k_memcpy(*path, place, len);
+        (*path)[len] = '/';
+        k_memcpy(*path + len + 1, digits, (uint32_t)k_strlen(digits) + 1);
+    }
+    return 0;
+}
+
 struct vfs_mount *vfs_fs_pick(struct vfs_mount *m)
 {
     struct vfs_mount *base = mount_base(m);

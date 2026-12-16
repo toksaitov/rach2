@@ -303,6 +303,11 @@ void tty_make_sole_ctty(struct tty *keep, int sid, int pgid, uint64_t serial);
  * e is not a pty slave. */
 struct tty *pty_slave_tty(struct fd_entry *e);
 
+/** The slave tty of the pair whose master descriptor is `e`, which the
+ * master's termios requests read and set, or NULL if e is not a pty
+ * master. */
+struct tty *pty_master_link(struct fd_entry *e);
+
 /** The index of the slave behind a FD_TYPE_PTS descriptor, or -1 if
  * e is not a pty slave; lets /proc/<pid>/fd readlink and fstat report the
  * right name. */

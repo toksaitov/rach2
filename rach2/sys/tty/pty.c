@@ -13,6 +13,7 @@
 #include "../fs/fd.h"
 #include "../fs/file.h"
 #include "../fs/krffs.h"
+#include "../fs/vfs.h"
 #include "../fs/walkseq.h"
 #include "../proc/process.h"
 #include "../proc/ns.h"
@@ -885,10 +886,35 @@ static int32_t ptm_packet(struct pty *p, uint32_t request, uintptr_t arg)
     return 0;
 }
 
+static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, char **path);
+
+/**
+ * TIOCGPTPEER: open the slave of `p` from its master `m` with `flags`, its
+ * description naming the slave's node in the devpts the master was opened
+ * through (`vfs_pts_peer`), as Linux's peer has the master's mount, so that
+ * /proc/PID/fd/N leads a bind to it: runc binds the peer over a container's
+ * /dev/console so. A master that names no devpts gives a slave that names
+ * no node. The descriptor or a negative errno.
+ */
+static int32_t pty_open_peer(const fd_entry_t *m, struct pty *p, int flags)
+{
+    struct vfs_ref node;
+    char *path = NULL;
+    int named = m->ofd && m->ofd->synth_mnt &&
+                vfs_pts_peer(m->ofd->synth_mnt, PTS_NUMBER(p->index), &node, &path) == 0;
+    int32_t fd = pty_open_slave_at(p->index, flags, named ? &node : NULL, &path);
+
+    if (named) {
+        vfs_ref_release(&node);
+    }
+    kfree(path);
+    return fd;
+}
+
 /**
  * The master's ioctls: TIOCGPTN, TIOCSPTLCK, TIOCGPTPEER, which opens the
- * slave with no path, so that a caller outside the mount of its devpts may
- * (`pty_open_slave`), the window size (TIOCSWINSZ
+ * slave without a walk, so that a caller outside the mount of its devpts may
+ * (`pty_open_peer`), the window size (TIOCSWINSZ
  * sends SIGWINCH to the slave's foreground group when the size changes,
  * `tty_resize`), TIOCPKT and TIOCGPKT, TCFLSH, TCXONC, FIONREAD, the bytes of
  * the ring not yet read, and the slave's foreground group and session,
@@ -897,8 +923,9 @@ static int32_t ptm_packet(struct pty *p, uint32_t request, uintptr_t arg)
  * group has ended, or 0 for none, and the session's, or -ENOTTY for none.
  * The master's writes go into the slave's input at once, so TIOCOUTQ gives
  * 0 and TCSBRK and TCSBRKP wait for nothing (`tty_tcsbrk`), as Linux's pty
- * has no chars_in_buffer. A bad user pointer is -EFAULT, and any other
- * request -ENOTTY.
+ * has no chars_in_buffer. The termios requests never reach here: ioctl(2)
+ * gives them the slave (`pty_master_link`). A bad user pointer is -EFAULT,
+ * and any other request -ENOTTY.
  */
 static int32_t ptm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
@@ -906,7 +933,7 @@ static int32_t ptm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 
     switch (request) {
     case TIOCGPTPEER:
-        return pty_open_slave(p->index, (int)arg);
+        return pty_open_peer(e, p, (int)arg);
     case TIOCGPTN: {
         int n = PTS_NUMBER(p->index);
         if (copy_to_user((void __user *)arg, &n, sizeof(n)) != 0) {
@@ -1395,6 +1422,16 @@ static void pts_bind(struct pty *p, fd_entry_t *e, int flags)
 
 int pty_open_slave(int index, int flags)
 {
+    return pty_open_slave_at(index, flags, NULL, NULL);
+}
+
+/** `pty_open_slave`, the description of the new descriptor naming `node`,
+ * when it is not NULL, with a hold of its own on the node and its mount, as
+ * a path open records a synthetic node (`synth_mount_record`), and taking
+ * the path at `*path`, which a bind of /proc/PID/fd/N names it by; the
+ * caller's reference stays the caller's, and so does `*path` on an error. */
+static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, char **path)
+{
     static const unsigned access[4] = {DEVFS_ACC_READ, DEVFS_ACC_WRITE,
                                        DEVFS_ACC_READ | DEVFS_ACC_WRITE,
                                        DEVFS_ACC_READ | DEVFS_ACC_WRITE};
@@ -1446,6 +1483,14 @@ int pty_open_slave(int index, int flags)
     }
     if (e->ofd) {
         e->ofd->status_flags |= OFD_OPEN_STATUS(flags);
+    }
+    if (node && e->ofd) {
+        vfs_ref_hold(node);
+        vfs_desc_open(node->mnt);
+        e->ofd->synth_mnt = node->mnt;
+        e->ofd->synth_node = node->node;
+        e->ofd->dirpath = *path;
+        *path = NULL;
     }
     pts_bind(p, e, flags);
     fd_install(current_proc->fds, fd);
@@ -1677,6 +1722,14 @@ struct tty *pty_slave_tty(struct fd_entry *e)
 {
     if (!e || (e->type != FD_TYPE_PTS && e->type != FD_TYPE_DEVICE) || e->ops != &pts_ops ||
         !e->priv) {
+        return NULL;
+    }
+    return &((struct pty *)e->priv)->slave;
+}
+
+struct tty *pty_master_link(struct fd_entry *e)
+{
+    if (!e || e->ops != &ptm_ops || !e->priv) {
         return NULL;
     }
     return &((struct pty *)e->priv)->slave;
