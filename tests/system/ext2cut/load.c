@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -43,6 +44,10 @@
  * long enough that a few hundred take several blocks of the directory. */
 #define SAVE_ROUNDS 3
 #define SAVE_NAME   VOLUME "/save/saved-by-rename.%03ld"
+
+/* FS_IOC_GETVERSION of <linux/fs.h>, which musl lacks: the generation of an
+ * inode, which the kernel writes as an int. */
+#define FS_IOC_GETVERSION _IOR('v', 1, long)
 
 char cmdline[4096];
 /* A pipe holding one byte, which a process takes to write a line of the
@@ -209,6 +214,27 @@ void dir_move(const char *from, const char *to)
     give();
 }
 
+/**
+ * Tell the host that the empty directory at `path` is about to go, by an
+ * rmdir or by a rename over it, and wait for its answer: a cut from then on
+ * may find it with no name, and no cut before. The host knows it by its inode
+ * and generation, since a later directory may take the same inode.
+ */
+void removing(const char *path)
+{
+    struct stat st;
+    unsigned gen = 0;
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+
+    require(fd >= 0 && fstat(fd, &st) == 0 && ioctl(fd, FS_IOC_GETVERSION, &gen) == 0 &&
+                close(fd) == 0,
+            path);
+    take();
+    dprintf(1, "ext2cut: rmdir %s %lu %08x\n", path, (unsigned long)st.st_ino, gen);
+    host_answer();
+    give();
+}
+
 /** The CRC-32 of zlib, which Python's zlib.crc32 computes too, of `len`
  * bytes at `buf` after `crc`. */
 unsigned long crc32(unsigned long crc, const void *buf, unsigned long len)
@@ -354,10 +380,14 @@ static void tree(long r, long n, long every, long per, int back)
         if (i % every == every - 1)
             change(path);
         require(unlink(path) == 0, path);
+        removing(dir);
         require(rmdir(dir) == 0, dir);
-        if (back ? i % per == 0 : i % per == per - 1 || i == n - 1)
+        if (back ? i % per == 0 : i % per == per - 1 || i == n - 1) {
+            removing(group);
             require(rmdir(group) == 0, group);
+        }
     }
+    removing(top);
     require(rmdir(top) == 0, top);
     say("ext2cut: removed %ld\n", r);
 }
@@ -406,9 +436,12 @@ static void locks(long r, long n, long every, long per, int back)
         if (i % every == every - 1)
             change(path);
         require(unlink(path) == 0, path);
-        if (back ? i % per == 0 : i % per == per - 1 || i == n - 1)
+        if (back ? i % per == 0 : i % per == per - 1 || i == n - 1) {
+            removing(group);
             require(rmdir(group) == 0, group);
+        }
     }
+    removing(top);
     require(rmdir(top) == 0, top);
     say("ext2cut: removed %ld\n", r);
 }

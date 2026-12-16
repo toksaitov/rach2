@@ -46,12 +46,14 @@ Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
 the host's answer, this script notes how far the log had come, so that
 replay.py knows when each file must be on the disk as it was synced, and
-under which names; and before it renames a directory, so that the directory
-may have both names from then on. The guest unmounts the volume and powers
-off; e2fsck -fn must then find the volume clean, and replay.py judges the
-cuts, for the cases of ops.c a cut after each write among them. Every run of
-e2fsck -fn must end with 0, or 4 for the faults it left, once its pass 5 has
-begun.
+under which names; before it renames a directory, so that the directory may
+have both names from then on; and before it removes one, by an rmdir or a
+rename over it, with its inode and generation, so that the directory may
+have no name from then on and must have one before. The guest unmounts the
+volume and powers off; e2fsck -fn must then find the volume clean, and
+replay.py judges the cuts, for the cases of ops.c a cut after each write
+among them. Every run of e2fsck -fn must end with 0, or 4 for the faults it
+left, once its pass 5 has begun.
 
 The case `mount` boots instead a volume one such cut left, kept beside this
 script, and mounts it writable, as the installed system mounts its volumes at
@@ -409,7 +411,8 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
                     notes.write("synced %s %s %s %s %d\n"
                                 % (word[2], inside(word[3]), word[4], word[5], size))
                     notes.flush()
-                elif word[1] in ("change", "move", "dirmove") and len(word) in (3, 4):
+                elif (word[1] in ("change", "move", "dirmove") and len(word) in (3, 4) or
+                      word[1] == "rmdir" and len(word) == 5):
                     size = os.stat(log).st_size
                     notes.write("%s %s %d\n"
                                 % (word[1], " ".join(inside(w) for w in word[2:]), size))

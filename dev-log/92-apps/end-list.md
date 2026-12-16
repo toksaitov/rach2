@@ -45,7 +45,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6317: 2,000 package derivations take four flushes each where master takes two. A third slower on the installed system is reckoned from the count, not measured.
 * #6308, #6321: small files are not within twice Linux's time. Each unlink and rmdir of a name the device has writes its directory block; the dirty limit is a share of the cache where Linux takes one of memory, with three stalls of about 5 s; and the order's lists cost processor time.
 * #6344: the rest of a switch's kernel time: scans of the whole mount table for each mount, about 3.5 s, and virtio-blk's submit with interrupts off inside the queue's lock, about 1.6 s.
-* #6319: ext2cut's judge lets an unconnected directory that a flush had named pass as an rmdir, so a kernel that lost a named empty directory would pass. `lint.py` assumes 4 KiB blocks and does not read what a pointer block names.
+* #6319: `lint.py` assumes 4 KiB blocks and does not read what a pointer block names.
 * #6328: e2fsck 1.47.4 does not find a loop of directories that no path from the root reaches, which only damage leaves; such a volume stays read-only for a person (`upstream.md`).
 * #6327: ext2 volumes of 1 KiB and 2 KiB blocks mount read-only, since the cache writes 4 KiB buffers.
 * #6099: the seven differences from Linux its closing comment lists, among them user and PID namespaces that nest 7 deep where Linux allows 32.
