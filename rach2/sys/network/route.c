@@ -480,8 +480,7 @@ static struct netdev *route_lookup(const struct netns *ns, uint32_t dst, int ifi
         netdev_route_misses++;
         return 0;
     }
-    if (!best->prefsrc)
-        best->src = netdev_source(out, best->gw, best->scope);
+    best->src = best->prefsrc ? best->prefsrc : netdev_source(out, best->gw, best->scope);
     return out;
 }
 
