@@ -54,6 +54,12 @@ LOGOUT="chord 0x1d 0x2a 0x10"
 # The client's option to take a UDP tunnel and move its channels there.
 TAKE_UDP=/multitransport:udp
 
+# sessions: the sessions rdpd started, by PID, from its log.
+sessions() {
+    [ -n "${C:-}" ] && [ -f "$C/rdpd.log" ] &&
+        sed -n 's/^rdpd: session \([0-9]*\): started.*/\1/p' "$C/rdpd.log"
+}
+
 # stop_server: end rdpd and the sessions it started, which outlive it, and
 # the relay of a slow link.
 stop_server() {
@@ -124,12 +130,6 @@ else
     CONN_USER=
 fi
 PASS_A=rdp-test-$$-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
-
-# sessions: the sessions rdpd started, by PID, from its log.
-sessions() {
-    [ -n "${C:-}" ] && [ -f "$C/rdpd.log" ] &&
-        sed -n 's/^rdpd: session \([0-9]*\): started.*/\1/p' "$C/rdpd.log"
-}
 
 # slow_link DELAY KBITS: put a relay with that delay each way and that rate
 # between the clients and rdpd, until the case ends; PORT is then its port.
