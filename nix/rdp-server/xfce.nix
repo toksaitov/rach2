@@ -34,5 +34,5 @@ writeShellScript "rdp-xfce" ''
     echo 'rdp-xfce: the private audio server did not start' >&2
   ) &
   exec ${dbus}/bin/dbus-run-session -- ${labwc}/bin/labwc \
-    --config-dir /etc/xdg/rach2-xfce/labwc --socket rdp-wayland --session xfce4-session >&2
+    --config-dir /etc/xdg/rach2-xfce/labwc --session xfce4-session >&2
 ''
