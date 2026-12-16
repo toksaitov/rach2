@@ -141,6 +141,59 @@ static void paint(uint8_t *pixels)
         }
 }
 
+/** Compare the streams through a dropped picture and a codec restart. */
+static void check_incremental(void)
+{
+    const struct rdp_encoder_ops *ops = rdp_encoder_find("software");
+    struct rdp_encoder_config config = {.codec = RDP_CODEC_AVC420,
+                                        .kind = RDP_FRAME_MEMORY,
+                                        .width = WIDTH,
+                                        .height = HEIGHT,
+                                        .format = RDP_FORMAT_XRGB8888,
+                                        .fps = 30,
+                                        .qp = 22};
+    uint8_t pixels[WIDTH * HEIGHT * 4] = {0};
+    struct rdp_frame f = {.width = WIDTH,
+                          .height = HEIGHT,
+                          .stride = WIDTH * 4,
+                          .data = pixels,
+                          .kind = RDP_FRAME_MEMORY,
+                          .format = RDP_FORMAT_XRGB8888,
+                          .fence_fd = -1};
+    struct rdp_encoder *incremental, *whole;
+    unsigned step;
+
+    assert(ops && !ops->open(&config, &incremental) && !ops->open(&config, &whole));
+    for (step = 1; step <= 7; step++) {
+        struct rdp_encoded a, b;
+        unsigned x = 5 * step, y = HEIGHT - 1;
+
+        memset(pixels + (y * WIDTH + x) * 4, 127 + step, 4);
+        f.seq = step;
+        f.ndamage = 1;
+        f.damage[0] = (struct rdp_rect){x, y, 1, 1};
+        f.flags = 0;
+        if (step == 3)
+            continue;
+        if (step == 5) {
+            f.width--;
+            assert(ops->encode(incremental, &f, 0, &a) == -EINVAL);
+            assert(ops->encode(whole, &f, 0, &b) == -EINVAL);
+            f.width++;
+            continue;
+        }
+        assert(!ops->encode(incremental, &f, 0, &a));
+        f.flags = RDP_FRAME_FULL;
+        f.ndamage = 0;
+        assert(!ops->encode(whole, &f, 0, &b));
+        assert(a.nstreams == 1 && b.nstreams == 1 && a.keyframe == (step == 1 || step == 6));
+        assert(a.stream[0].size == b.stream[0].size);
+        assert(memcmp(a.stream[0].data, b.stream[0].data, a.stream[0].size) == 0);
+    }
+    ops->close(incremental);
+    ops->close(whole);
+}
+
 /** Check a decoded pixel near the centre of each saturated colour. */
 static void check_color(const AVFrame *f)
 {
@@ -447,7 +500,9 @@ int main(int argc, char **argv)
                                .memfd = -1};
 
     if (argc == 2 && strcmp(argv[1], "--damage") == 0) {
+        av_log_set_level(AV_LOG_QUIET);
         check_damage();
+        check_incremental();
         puts("rdp-graphics: conversion damage: pass");
         return 0;
     }
@@ -460,6 +515,7 @@ int main(int argc, char **argv)
     check_damage();
     assert(setenv("RDP_RENDER_NODE", "/dev/null/rdp-unavailable", 1) == 0);
     av_log_set_level(AV_LOG_QUIET);
+    check_incremental();
     paint(pixels);
     chroma(&source);
     check_small();
