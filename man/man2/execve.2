@@ -293,9 +293,12 @@ set-ID bits.
 Real IDs are unchanged; saved IDs become the resulting effective IDs.
 The initial stack's
 .Dv AT_SECURE
-value is set when an effective ID differs from its real ID.
-Such an exec leaves the process not dumpable and clears its parent-death
-signal, as one that changes an effective ID does.
+value is set when an effective ID differs from its real ID, and also when
+the set-ID bits would have made it differ but were ignored for a traced
+caller or one that shares its directories.
+Such an exec clears the parent-death signal, as one that changes an
+effective ID does, and a process whose effective ID differs from its real
+ID, or has changed, is left not dumpable.
 An exec of a program, or of the interpreter its
 .Dv PT_INTERP
 names, that the caller may execute but not read leaves the process not
