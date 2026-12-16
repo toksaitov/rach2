@@ -328,6 +328,9 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
         int got = dir_scan_in(em, d, w, &cursor, sc);
 
         if (got <= 0) {
+            if (hint) {
+                hint->valid = 0;
+            }
             return got;
         }
         if (sc->ino != 0 && names_equal(sc->name, m->name)) {
