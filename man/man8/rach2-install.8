@@ -1017,6 +1017,12 @@ builds:
 sh nix/boot/stage.sh nix-init GENERATION /data --from http://MAC:8093
 .Ed
 .Pp
+The image gets the GNU root's time zone, or the one that
+.Ev NIX_ROOT_ZONE
+names; on the NixOS system
+.Ql timedatectl set-timezone ZONE
+chooses another, which lasts with either kind of root.
+.Pp
 It refuses a data partition that has an image already, since the image keeps
 the system's
 .Pa /etc ,
@@ -1064,7 +1070,7 @@ on the NixOS system, which numbers its accounts itself.
 The root is the image, which keeps what is changed on it, or, with
 .Va rach2.root.inMemory ,
 a tmpfs made again at each boot, into which the image gives only the records
-of generations and the paths that
+of generations, the time zone and the paths that
 .Va rach2.root.keep
 names; the store and the homes are the data partition's either way.
 .Xr recovery 7

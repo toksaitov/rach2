@@ -94,6 +94,17 @@ rach2-generation rollback && reboot     # the generation before
 
 `nixos-rebuild switch` also starts the new configuration's services at once. Either way a generation that does not come up gives way, at the next boot, to the one that ran before it, and an image that does not come up gives way to the GNU root. After a power cut the GNU root has the data partition or the image repaired and returns to this system by itself; [bootctl(8)](../man/man8/bootctl.8) says when it stays instead, and `bootctl trial candidate` then boots the image once more. A new kernel is tried as on the GNU root, with `rach2-bootctl kernel FILE`, and the image stays the candidate's root throughout. `bootctl image none` gives the candidate the root partition back.
 
+### The time zone
+
+The clocks, the login window's and the panel's among them, show the time zone that the machine's GNU root had when the image was built there. An image built elsewhere, as by `make nix-root`, has the zone of the computer that built it, and `NIX_ROOT_ZONE=Asia/Almaty` in the environment of either names another. On the machine, root chooses another with
+
+```sh
+timedatectl list-timezones
+timedatectl set-timezone Europe/Berlin
+```
+
+and it lasts, with either kind of root and through a switch of generations. A program that runs already may show the old zone until it is started again. `time.timeZone = "Europe/Berlin"` in the configuration sets it for every machine that runs the generation, and `timedatectl` then refuses to change it. The GNU root, the fallback, keeps a zone of its own.
+
 ### Services
 
 [services(7)](../man/man7/services.7) has the steps to write a service, restrict it, give it a part of the group tree and try a setting, and lists the settings that Rach2's kernel does not carry out. A service that stays goes into a module as `systemd.services.NAME`. [systemd/console.nix](systemd/console.nix) is the smallest system with systemd, a console login and nothing of the desktop, for finding out whether a fault is systemd's or the kernel's:
@@ -110,6 +121,7 @@ With `rach2.root.inMemory = true` the root is a tmpfs of `rach2.root.size`, 1 Gi
 
 * the store, its database, the profiles, the homes and `/data`, which are on the data partition with either root;
 * the records of generations, in `/etc/rach2`, from which any other file that the configuration did not put there is removed at each boot;
+* the time zone, the link `/etc/localtime`, which `rach2-zone.path` copies to the image when it changes;
 * `/etc/machine-id`, `/root`, `/var/lib/nixos`, `/var/lib/rach2` with the SSH host keys, `/var/lib/systemd`, `/var/lib/tailscale` and the journal in `/var/log/journal`;
 * the state of AccountsService, Bluetooth, containerd and Docker, when the system runs them;
 * what `rach2.root.keep.directories` and `rach2.root.keep.files` add, such as a service's database.
@@ -215,4 +227,4 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 
 `make ARCH=x86_64 nix-systemd-check` boots the console system in QEMU, on the testing host, once for each case of [check.py](../tests/system/systemd/check.py), and judges what systemd and the kernel's files answer there: `login`, the console's login with every unit started; `services`, the DHCP client's lease and services, sockets, paths and timers started, supervised, restarted and stopped, and the journal; `restrict`, some seventy settings, each by what a process of the unit can then do; `delegate`, a service that divides its own group and may reach no other; `manager`, systemd re-executing itself while services run and mounts come and go; and `shutdown`, a power off that stops every service, leaves no process to kill and no file system mounted, and the boot after it. The steps of the last five are the guest scripts beside it, since each case has a boot of its own.
 
-`python3 -I tests/system/generations/check.py` runs cases like `nix-boot-check`'s with the real system, systemd as process 1, on the testing host, which has Nix: it builds the four generations of [its default.nix](../tests/system/generations/default.nix), stages the first on a copy of the installer's test disk with `boot/stage.sh`, serves the others from a binary cache of its own through `tools/nix/server.py`, and installs, fetches, switches, rolls back and cuts the power at the console. `--list` names its cases: a switch and a rollback, a generation that fails its checks, a candidate damaged on the disk and mended from the cache, a cache out of reach and a full disk, the root in memory, and power cuts in a transfer, before each step of publishing and of recording a boot that passed, and at points of a candidate's first boot, and `trial`, the Lenovo's trial as its step runs it, with the fallback the default and nothing committed. It needs what `nix-boot-check` needs, and `make ARCH=x86_64 nix-generations-check` runs it. Under TCG a case takes three to five minutes, one that cuts the power six to twelve, and `cut_healthy` half an hour.
+`python3 -I tests/system/generations/check.py` runs cases like `nix-boot-check`'s with the real system, systemd as process 1, on the testing host, which has Nix: it builds the four generations of [its default.nix](../tests/system/generations/default.nix), stages the first on a copy of the installer's test disk with `boot/stage.sh`, serves the others from a binary cache of its own through `tools/nix/server.py`, and installs, fetches, switches, rolls back and cuts the power at the console. `--list` names its cases: a switch and a rollback, a generation that fails its checks, a candidate damaged on the disk and mended from the cache, a cache out of reach and a full disk, the root in memory and its time zone, and power cuts in a transfer, before each step of publishing and of recording a boot that passed, and at points of a candidate's first boot, and `trial`, the Lenovo's trial as its step runs it, with the fallback the default and nothing committed. It needs what `nix-boot-check` needs, and `make ARCH=x86_64 nix-generations-check` runs it. Under TCG a case takes three to five minutes, one that cuts the power six to twelve, and `cut_healthy` half an hour.

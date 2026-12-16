@@ -65,6 +65,9 @@ SERVED = ("g2", "g3", "g4")
 # A file of a user's, which no step of a switch may lose or change.
 NOTES = "/home/alice/notes"
 NOTES_TEXT = "what alice wrote before the switches\n"
+# The time zone the image is built with, and what date(1) says of it.
+ZONE = "Asia/Bishkek"
+ZONE_SAID = "/etc/zoneinfo/Asia/Bishkek\n+0600"
 
 # The features of the ext2 volumes this kernel writes (tools/image/mkext2.sh).
 PROFILE = (
@@ -299,6 +302,12 @@ class Machine:
             if line not in said.split("\n"):
                 raise Failed("no '%s' in: %s" % (line, said))
         return said
+
+    def zone(self, want):
+        """Compare the zone the clock shows, and its offset, with `want`."""
+        said = self.do("readlink /etc/localtime; date +%z")
+        if said != want:
+            raise Failed("the clock shows '%s' and not '%s'" % (said, want))
 
     def mark(self):
         """Return the name the running generation gives itself."""
@@ -554,8 +563,10 @@ def case_nocache(m):
 
 def case_memory(m):
     """A root in memory forgets at each boot what the configuration does not
-    declare, and keeps what it declares and what it asks to keep."""
+    declare, and keeps what it declares and what it asks to keep, the time
+    zone among it, which both kinds of root share."""
     m.install()
+    m.zone(ZONE_SAID)
     m.do("mkdir -p /var/lib/rach2-test; echo image > /var/lib/rach2-test/image")
     m.switch("g4")
     m.reboot()
@@ -570,6 +581,10 @@ def case_memory(m):
     if not said.startswith("tmpfs\nimage\n") or "No such" not in said:
         raise Failed("the root is not in memory with what the image keeps: " + said)
     machine_id = said.split("\n")[2]
+    m.zone(ZONE_SAID)
+    # The unit that keeps the zone has ended once the image has it.
+    m.do("timedatectl set-timezone Asia/Kolkata;"
+         " until readlink /image/etc/localtime | grep Kolkata; do sleep 1; done")
     m.do("echo a > /etc/undeclared; mkdir /opt; echo b > /opt/b; rm /etc/rach2-test;"
          " echo kept > /var/lib/rach2-test/kept")
     if "Read-only" not in m.do("touch /nix/store/x 2>&1", None):
@@ -584,6 +599,7 @@ def case_memory(m):
     for want in ("'/etc/undeclared': No such", "'/opt': No such", "\ng4\nkept\n" + machine_id):
         if want not in said:
             raise Failed("no '%s' in: %s" % (want, said))
+    m.zone("/etc/zoneinfo/Asia/Kolkata\n+0530")
     m.do("rach2-generation rollback")
     m.reboot()
     if m.up() != "g1":
@@ -594,6 +610,7 @@ def case_memory(m):
     said = m.do("stat -f -c %T /; cat /var/lib/rach2-test/kept; ls /etc/nix/cache.conf")
     if not said.startswith("ext2"):
         raise Failed("g1's root is not the image: " + said)
+    m.zone("/etc/zoneinfo/Asia/Kolkata\n+0530")
     m.whole()
     m.off()
 
@@ -749,7 +766,8 @@ def build_disk(work, gens, first="g1", more=()):
     disk = os.path.join(work, first + ".disk")
     os.makedirs(os.path.join(data, "home/alice"))
     run("sh", os.path.join(REPO, "nix/boot/stage.sh"), NIX_INIT, gens[first], data,
-        "--no-check-sigs", env=dict(os.environ, TMPDIR=work, NIX_ROOT_SIZE="1G"))
+        "--no-check-sigs",
+        env=dict(os.environ, TMPDIR=work, NIX_ROOT_SIZE="1G", NIX_ROOT_ZONE=ZONE))
     for name in more:
         run("nix", "--extra-experimental-features", "nix-command", "copy", "--no-check-sigs",
             "--to", "local?root=" + data, gens[name])

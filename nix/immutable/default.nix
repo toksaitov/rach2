@@ -3,8 +3,14 @@
 # of a fixed size as the root and binds into it, from the root image, the paths
 # named here. Anything else that was changed outside the configuration is gone
 # at the next boot. The store, the homes and /data are on the data partition
-# with either root, and the records of generations are always kept.
-{ config, lib, ... }:
+# with either root, and the records of generations and the time zone are always
+# kept.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.rach2.root;
   plain = p: lib.hasPrefix "/" p && builtins.match "(/[A-Za-z0-9_+=,:@%-][A-Za-z0-9._+=,:@%-]*)+" p != null;
@@ -88,6 +94,33 @@ in
         fi
       '';
       system.activationScripts.etc.deps = [ "rach2-records" ];
+      # The time zone is the link /etc/localtime of the image, which both kinds
+      # of root share. timedatectl replaces that link by another, which a bind
+      # does not allow, so it is copied here as the machine boots and copied
+      # back when it changes. A zone in the configuration needs neither.
+      system.activationScripts.rach2-zone = lib.mkIf (config.time.timeZone == null) ''
+        if [ -L /image/etc/localtime ] && [ ! -L /etc/localtime ]; then
+          cp -P /image/etc/localtime /etc/localtime
+        fi
+      '';
+      systemd.paths.rach2-zone = lib.mkIf (config.time.timeZone == null) {
+        description = "Watch for another time zone";
+        wantedBy = [ "paths.target" ];
+        unitConfig.ConditionPathIsDirectory = "/image/etc";
+        pathConfig.PathChanged = "/etc/localtime";
+      };
+      systemd.services.rach2-zone = lib.mkIf (config.time.timeZone == null) {
+        description = "Keep the time zone on the root image";
+        documentation = [ "man:nix-init(8)" ];
+        unitConfig.ConditionPathIsSymbolicLink = "/etc/localtime";
+        path = [ pkgs.coreutils ];
+        serviceConfig.Type = "oneshot";
+        script = ''
+          cp -P --remove-destination /etc/localtime /image/etc/localtime.new
+          mv -fT /image/etc/localtime.new /image/etc/localtime
+          sync -f /image/etc
+        '';
+      };
       # The accounts' file is made again at each boot, so a password set with
       # passwd(1) would be lost without a word.
       users.mutableUsers = lib.mkDefault false;

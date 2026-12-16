@@ -12,7 +12,9 @@
 # comes from this machine's own store. It then makes GENERATION the first of
 # the system profile, makes DATA/home, and builds the root image
 # DATA/nixos/root.ext2 that starts it, with mkroot.sh and the nix-init program
-# NIX-INIT. What is left is bootctl's part, which nix/Readme.md gives.
+# NIX-INIT. The image gets the time zone of the system this runs on, the GNU
+# root on an installed machine, unless NIX_ROOT_ZONE names another. What is
+# left is bootctl's part, which nix/Readme.md gives.
 #
 # The image is the installed system's state once it has booted, so a DATA that
 # has one already is refused. NIX_ROOT_SIZE is the image's size, 4G unless it
