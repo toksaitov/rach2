@@ -44,6 +44,7 @@ struct wayland_capture {
     int lent;
     int flip;
     int waiting_damage;
+    unsigned failures;
 };
 
 /** Watch the display's write readiness only while its socket is full. */
@@ -209,18 +210,21 @@ static void on_ready(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_t
         return;
     }
     w->frame.time_ns = sec * 1000000000u + nsec;
+    w->failures = 0;
     w->ready = 1;
 }
 
-/** A failed copy needs a new request and a full picture. */
+/** A mode change can cancel a copy. Retry on the new output mode. */
 static void on_failed(void *data, struct zwlr_screencopy_frame_v1 *copy)
 {
     struct wayland_capture *w = data;
 
     zwlr_screencopy_frame_v1_destroy(copy);
     w->copy = NULL;
+    w->waiting_damage = 0;
     rdp_damage_full(&w->damage);
-    w->failed = EPIPE;
+    if (++w->failures > 2)
+        w->failed = EIO;
 }
 
 static const struct zwlr_screencopy_frame_v1_listener frame_listener = {
@@ -395,6 +399,7 @@ static int capture_dispatch(struct rdp_capture *cap)
     }
     if (wl_display_dispatch_pending(w->display) < 0)
         return -EPIPE;
+    start_copy(w);
     flush(w);
     if (w->failed)
         return -w->failed;
