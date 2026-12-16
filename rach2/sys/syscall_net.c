@@ -239,6 +239,21 @@ int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, co
     return dgram_send_opt(sock, dst_ip, dst_port, buf, len, 0);
 }
 
+/** Whether `dst` is a broadcast address in the network namespace of `sock`
+ * (`netconf_is_broadcast`), whose interfaces the datagram leaves by. */
+static int dgram_to_broadcast(const struct socket *sock, uint32_t dst)
+{
+    uint32_t flags = net_lock();
+    const struct netns *was = ip_ns;
+    int yes;
+
+    ip_ns = sock->ns;
+    yes = netconf_is_broadcast(dst);
+    ip_ns = was;
+    net_unlock(flags);
+    return yes;
+}
+
 /** `dgram_send` with sendmsg's control messages `opt`, NULL for none,
  * which `udp_tx` applies to an IPv6 datagram. */
 static int32_t dgram_send_opt(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port,
@@ -249,7 +264,7 @@ static int32_t dgram_send_opt(struct socket *sock, net_addr_t dst_ip, uint16_t d
     if (r < 0) {
         return r;
     }
-    if (dst_ip.family != AF_INET6 && !sock->broadcast && netconf_is_broadcast(dst_ip.v4)) {
+    if (dst_ip.family != AF_INET6 && !sock->broadcast && dgram_to_broadcast(sock, dst_ip.v4)) {
         return -EACCES;
     }
     if (len > (dst_ip.family == AF_INET6 ? UDP6_PAYLOAD_MAX : UDP_PAYLOAD_MAX)) {
@@ -4430,26 +4445,11 @@ static int32_t put_tstamp(const struct socket *sock, const struct net_rxinfo *in
     return put_cmsg(control, controllen, used, SOL_SOCKET, type, out, len, mflags);
 }
 
-/** The local address a reply to an IPv4 datagram for `dst` that came in on
- * the interface of index `ifindex` goes from, as Linux's
- * fib_compute_spec_dst chooses it: `dst` when it is this machine's, else,
- * for a broadcast, the interface's own address, 0 when it has none. */
-static uint32_t pktinfo_spec_dst(uint32_t dst, uint32_t ifindex)
-{
-    struct netdev *nd;
-
-    if (net_addr_local(net_addr4(dst))) {
-        return dst;
-    }
-    nd = netdev_by_index((int)ifindex);
-    return nd ? nd->ip : 0;
-}
-
 /**
  * Write the IPv4 control messages the socket `sock` asked for about the
  * IPv4 datagram `info` describes, in the order of Linux's
  * ip_cmsg_recv_offset: IP_PKTINFO, a struct in_pktinfo of the interface it
- * came in on, the local address a reply goes from (`pktinfo_spec_dst`) and
+ * came in on, the local address a reply goes from (`reply4`), and
  * its destination; IP_TTL, an int; and IP_TOS, one byte. A datagram that
  * came by the loopback gives `lo`'s index, as Linux's does. Returns 0, or
  * -EFAULT.
@@ -4463,11 +4463,10 @@ static int32_t put_rx_control4(const struct socket *sock, const struct net_rxinf
 
     if (sock->rxopt4 & SOCK_RX4_PKTINFO) {
         uint8_t pi[IN_PKTINFO_LEN];
-        uint32_t spec = pktinfo_spec_dst(info->dst.v4, info->ifindex);
 
         k_memset(pi, 0, sizeof(pi));
         SC_WLE32(pi, info->ifindex);
-        SC_WBE32(pi + 4, spec);
+        SC_WBE32(pi + 4, info->reply4);
         SC_WBE32(pi + 8, info->dst.v4);
         r = put_cmsg(control, controllen, used, SOL_IP, IP_PKTINFO, pi, sizeof(pi), mflags);
     }
