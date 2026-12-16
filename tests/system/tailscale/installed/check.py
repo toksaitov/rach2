@@ -87,6 +87,14 @@ def reject_other_interface(machine):
         machine.do("ip link del site-in; kill $site; wait $site; rm -f /run/tailnet-site-pid", None)
 
 
+def ready(machine, peer):
+    """Wait for the enrolled node. With no relay, open a direct connection first."""
+    if machine.direct:
+        machine.do(f"until ip -color=never route get {peer} | grep -q 'dev tailscale0'; do sleep 1; done")
+        machine.do(f"curl -fsS --connect-timeout 20 http://{peer}/ | grep -Fx 'hello from the tailnet'")
+    machine.do("tailscale wait")
+
+
 def check(machine, work):
     """Enroll, reach the node and check its identity and shutdown."""
     machine.start()
@@ -161,8 +169,8 @@ def check(machine, work):
     machine.do(SITE_LOOKUP + " && getent ahostsv4 allowed.tailnet.test")
     require(output(*remote) == boot, "SSH failed after reacquiring the lease")
     print("tailscale-installed: lease reacquired", flush=True)
-    machine.do("systemctl restart tailscaled && tailscale wait")
-    machine.do(f"tailscale ping --c=3 --until-direct=false {peer}")
+    machine.do("systemctl restart tailscaled")
+    ready(machine, peer)
     require(output(TAILNET, "ask", str(admin), "/nodes") == node, "the node identity changed")
     require(output(*remote) == boot, "SSH failed after daemon restart")
     print("tailscale-installed: original node after daemon restart", flush=True)
@@ -171,7 +179,7 @@ def check(machine, work):
     machine.reboot()
     machine.up()
     machine.login()
-    machine.do(f"tailscale wait && tailscale ping --c=3 --until-direct=false {peer}")
+    ready(machine, peer)
     reboot = output(*remote)
     require(reboot != boot and reboot in machine.do(boot_cmd), "SSH did not read the new boot ID")
     require(output(TAILNET, "ask", str(admin), "/nodes") == node, "the node identity changed on reboot")
