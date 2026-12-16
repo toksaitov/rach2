@@ -1,13 +1,16 @@
 /*
  * net_hook.h: the points on an IPv4 or IPv6 datagram's path where the parts
  * that filter, track, translate and forward datagrams register hooks, as
- * Linux's netfilter hooks are.
+ * Linux's netfilter hooks are; and the policy of the cgroup of a socket,
+ * which judges what the socket sends and is given.
  */
 #ifndef _NET_HOOK_H_
 #define _NET_HOOK_H_
 
 #include "../lib/kint.h"
+#include "socket/address.h"
 
+struct cgroup;
 struct netns;
 
 /* The address families a hook is registered for. */
@@ -99,5 +102,40 @@ int net_hook_register(struct net_hook_ops *ops);
  * NET_ACCEPT, at once when there are none. The caller holds net_lock.
  */
 int net_hook_run(int family, int point, struct net_pkt *pkt);
+
+/* A datagram or segment as the policy of a socket's cgroup sees it, in two
+ * parts: an IP header with no options, whose version, length, protocol and
+ * addresses are the packet's and whose other fields are 0, and what follows
+ * it. */
+struct net_group_pkt {
+    uint8_t hdr[40];
+    uint32_t hdr_len; /* 20 for IPv4, 40 for IPv6 */
+    const uint8_t *data;
+    uint32_t len;      /* the bytes at `data` */
+    uint16_t protocol; /* the EtherType, in host order */
+};
+
+/* The policy: whether the cgroup `group` lets a socket of its send `pkt`,
+ * or for `egress` 0 be given it. It runs with interrupts off and may not
+ * sleep. */
+typedef int (*net_group_fn)(struct cgroup *group, int egress, const struct net_group_pkt *pkt);
+
+/** Set the policy, or with NULL clear it. The caller has interrupts off. */
+void net_group_set(net_group_fn fn);
+
+/**
+ * Whether the policy refuses a socket of `group` to send the packet of
+ * protocol `proto` from `src` to `dst` with the `len` bytes at `data` after
+ * its IP header. 0 with no policy, and for a NULL `group`, that of what no
+ * process's socket sends. Linux asks the same of BPF_CGROUP_INET_EGRESS.
+ * The caller has interrupts off.
+ */
+int net_group_refuses_tx(struct cgroup *group, net_addr_t src, net_addr_t dst, uint8_t proto,
+                         const uint8_t *data, uint32_t len);
+
+/** As `net_group_refuses_tx`, for a packet a socket of `group` would be
+ * given, Linux's BPF_CGROUP_INET_INGRESS. */
+int net_group_refuses_rx(struct cgroup *group, net_addr_t src, net_addr_t dst, uint8_t proto,
+                         const uint8_t *data, uint32_t len);
 
 #endif

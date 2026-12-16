@@ -78,11 +78,18 @@ struct cgroup *cgroup_member(const struct process *thread);
  * least as long as this group. */
 struct cgroup *cgroup_parent(const struct cgroup *group);
 
-/** Hold a group across operations that drop the big lock. */
+/** Hold a group across operations that drop the big lock. The caller holds
+ * the big lock and may be an interrupt. */
 void cgroup_get(struct cgroup *group);
 
-/** Drop a reference with the big lock held. */
+/** Drop a reference with the big lock held, in process context. The last
+ * one frees a removed group. */
 void cgroup_put(struct cgroup *group);
+
+/** Drop a reference with the big lock held from any context, an interrupt
+ * among them. The group's state is freed in process context, so the
+ * reference goes at the next cgroup_put of any group. */
+void cgroup_put_late(struct cgroup *group);
 
 /** Return nonzero if group is at or below ancestor. */
 int cgroup_contains(const struct cgroup *ancestor, const struct cgroup *group);

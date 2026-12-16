@@ -196,6 +196,7 @@ void sock_dgq_flush(struct sock_dgq *q);
  * `len`, or -1 when `q` is empty. Called under `net_lock`. */
 int sock_dgq_peek(const struct sock_dgq *q, uint32_t offset, uint8_t *buf, int len);
 
+struct cgroup;       /* defined in ../../proc/cgroup */
 struct tcb;          /* defined in tcp/tcp.h */
 struct sock_fprog_k; /* defined in sockfilter.h */
 
@@ -371,6 +372,12 @@ typedef struct socket {
      * socket; `net_gone` in socket.c once its namespace has ended. A socket
      * of another reaches only its namespace's `lo` (`socket_ns_reaches`). */
     const struct netns *ns;
+    /* The cgroup whose policy judges what the socket sends and is given
+     * (`net_group_refuses_rx`, net_hook.h): that of the process that made it,
+     * which a move of the process does not change, as on Linux, or for a
+     * connection accepted its listener's. The socket holds a reference
+     * (`socket_set_group`). NULL for a family the policy does not judge. */
+    struct cgroup *group;
     /* The mark its datagrams and segments carry, Linux's SO_MARK, which a
      * send puts in `ip_mark` (ip.h) for the route lookup and the packet
      * hooks; 0 for none. A connection accepted takes its listener's. */
@@ -404,11 +411,16 @@ typedef struct socket {
     uint32_t drops;
 } socket_t;
 
+/** Have `sock`, which has none yet, belong to the cgroup `group`, holding a
+ * reference to it until the socket's end; NULL leaves it with none. The
+ * caller holds the big lock. */
+void socket_set_group(struct socket *sock, struct cgroup *group);
+
 /** Give `to`, the socket of a connection the listener `from` accepted, the
  * options of `from` that a connection inherits on Linux: the keepalive and
  * its values, the give-up, the interface, the mark, the buffers, the
- * priority, the linger, the time limits, the flags, the hop limits and the
- * class or type of service. The caller holds `net_lock`. */
+ * priority, the linger, the time limits, the flags, the hop limits, the
+ * class or type of service and the cgroup. The caller holds `net_lock`. */
 void socket_take_options(struct socket *to, const struct socket *from);
 
 /** The interface a datagram the IP layer is delivering came in on: the

@@ -39,6 +39,7 @@
 #include "../ip6/nd6.h"
 #include "../core/byteorder.h"
 #include "../net.h"
+#include "../net_hook.h"
 #include "../netconf.h"
 #include "../driver/netdev.h"
 #include "../../serial.h"
@@ -941,12 +942,13 @@ static uint8_t tcp_sack_option(const struct tcb *tcb, uint8_t *opt)
  * chooses, counting it in `net_mib` when IP takes it, and a reset among the
  * resets. The connection `tcb` gives the network namespace and the mark
  * (`ip_ns`, `ip_mark`), which a reset with no connection, NULL, takes from the
- * segment it answers; and its socket gives the hop limit, IP_TTL or
- * IPV6_UNICAST_HOPS, the IP_MTU_DISCOVER of IPv4, and the type of service or
- * traffic class without its two ECN bits, as Linux's TCP keeps those for
- * itself, a block with no socket the defaults. Returns what `ip_tx_opts` or
- * `ip6_tx_opts` returned, or -ENETUNREACH, counted in OutNoRoutes, when the
- * machine no longer has `local_ip`.
+ * segment it answers; and its socket gives the cgroup that judges the
+ * segment (`ip_group`), the hop limit, IP_TTL or IPV6_UNICAST_HOPS, the
+ * IP_MTU_DISCOVER of IPv4, and the type of service or traffic class without
+ * its two ECN bits, as Linux's TCP keeps those for itself, a block with no
+ * socket the defaults. Returns what `ip_tx_opts` or `ip6_tx_opts` returned,
+ * or -ENETUNREACH, counted in OutNoRoutes, when the machine no longer has
+ * `local_ip`.
  *
  * A connection keeps its address when the address goes, as on Linux, whose
  * route lookup for a source the machine lacks fails with ENETUNREACH: its
@@ -973,6 +975,7 @@ static int tcp_ip_tx(const struct tcb *tcb, net_addr_t local_ip, net_addr_t remo
     }
     ip_ns = tcb ? tcb->ns : was;
     ip_mark = tcb ? tcb->mark : was_mark;
+    ip_group = s ? s->group : NULL;
     if (remote_ip.family == AF_INET6) {
         int scope = ifindex ? ifindex : (int)remote_ip.scope;
 
@@ -988,6 +991,7 @@ static int tcp_ip_tx(const struct tcb *tcb, net_addr_t local_ip, net_addr_t remo
     }
     ip_ns = was;
     ip_mark = was_mark;
+    ip_group = NULL;
 
     if (rc == 0) {
         net_mib.tcp_out_segs++;
@@ -5338,6 +5342,10 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
     field = read16be(data + 14);
 
     tcb = tcp_find(dst_ip, dst_port, src_ip, src_port);
+    if (tcb && tcb->sock &&
+        net_group_refuses_rx(tcb->sock->group, src_ip, dst_ip, IP_PROTO_TCP, data, len)) {
+        return; /* the socket's cgroup refuses it, as Linux's tcp_filter drops it */
+    }
     if (tcb) {
         tcb->segs_in++;
         tcb->data_segs_in += len > hdr_len;

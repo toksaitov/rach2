@@ -31,7 +31,9 @@ struct cgroup {
     struct cgroup_node *nodes;
     uint64_t ino;
     uint64_t cpu_ns;
-    uint32_t refs;
+    uint32_t refs;            /* Changed with interrupts off. */
+    uint32_t late;            /* References cgroup_put_late left to drop. */
+    struct cgroup *late_next; /* The next group with some. */
     unsigned int threads;     /* Live threads directly in this group. */
     unsigned int populated;   /* Live threads here and below. */
     unsigned int descendants; /* Direct and indirect children. */

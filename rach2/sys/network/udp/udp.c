@@ -9,6 +9,7 @@
 #include "../../lib/kerrno.h"
 #include "udp.h"
 #include "../net.h"
+#include "../net_hook.h"
 #include "../socket/socket.h"
 #include "../socket/sockfilter.h"
 #include "../ip/ip.h"
@@ -274,11 +275,12 @@ static struct socket *udp_reuseport_pick(struct socket *first, net_addr_t dst, u
  * length and hand the receive memory after it to user space. The socket
  * connected to the sender takes the datagram before any other, because it
  * asked for that sender by name, and a renewal's answer must not go to a
- * socket that is merely listening. The socket's filter (`udp_filter`) may
- * drop or shorten the payload, which goes to `socket_udp_deliver_info`
- * with the sender's address and port. A datagram is counted in net_mib, or
- * for IPv6 in net_mib6; one the filter drops as a receive error, as Linux
- * counts it.
+ * socket that is merely listening. The policy of the socket's cgroup may
+ * refuse the datagram (`net_group_refuses_rx`), and its filter
+ * (`udp_filter`) may drop or shorten the payload, which goes to
+ * `socket_udp_deliver_info` with the sender's address and port. A datagram
+ * is counted in net_mib, or for IPv6 in net_mib6; one the filter drops as a
+ * receive error, as Linux counts it, and so is one the policy refuses.
  */
 static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *nh, const uint8_t *data,
                        uint16_t len, const struct net_rxinfo *info)
@@ -332,6 +334,10 @@ static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *nh, 
         }
         if (!listener->connected && (listener->sockflags & SOCK_F_REUSEPORT)) {
             listener = udp_reuseport_pick(listener, dst_ip, dst_port, src_ip, src_port);
+        }
+        if (net_group_refuses_rx(listener->group, src_ip, dst_ip, IP_PROTO_UDP, data, udp_len)) {
+            ++*in_errors;
+            return 0;
         }
         keep = udp_filter(listener, nh, (uint16_t)(data - nh + udp_len), data, udp_len);
         if (keep < 0) {
@@ -446,8 +452,8 @@ static int udp_tx6(const struct socket *sock, net_addr_t from, net_addr_t dst, u
  * sender in an interrupt must not enter it at the same time (net.h); a
  * datagram past it is built in a block of the caller's own, which IP
  * fragments. The datagram is sent in the socket's network namespace
- * (`ip_ns`), with its mark (`ip_mark`), or the one SO_MARK's control
- * message gave this send.
+ * (`ip_ns`), judged by its cgroup (`ip_group`), with its mark (`ip_mark`),
+ * or the one SO_MARK's control message gave this send.
  */
 int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, const uint8_t *payload,
            uint16_t plen, const struct net_txopt *opt)
@@ -498,6 +504,7 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     was_tos = ip_tos;
     ip_ns = sock->ns;
     ip_mark = opt && opt->marked ? opt->mark : sock->mark;
+    ip_group = sock->group;
     if (dst_ip.family == AF_INET6) {
         r = udp_tx6(sock, from, dst_ip, buf, udp_len, opt);
     } else {
@@ -516,6 +523,7 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     }
     ip_ns = was;
     ip_mark = was_mark;
+    ip_group = NULL;
     if (r == 0 && dst_ip.family == AF_INET6) {
         net_mib6.udp6_out_datagrams++;
     } else if (r == 0) {

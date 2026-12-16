@@ -7,6 +7,7 @@
 #include "../../fs/procfs.h"
 #include "../../fs/synthfs.h"
 #include "../../lib/kerrno.h"
+#include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../panic.h"
@@ -51,9 +52,31 @@ struct cgroup *cgroup_parent(const struct cgroup *group)
 
 void cgroup_get(struct cgroup *group)
 {
+    uint32_t flags;
+
     if (group != &root) {
+        flags = kirq_save();
         group->refs++;
+        kirq_restore(flags);
     }
+}
+
+/* The groups with references to drop late. */
+static struct cgroup *late_groups;
+
+void cgroup_put_late(struct cgroup *group)
+{
+    uint32_t flags;
+
+    if (group == &root) {
+        return;
+    }
+    flags = kirq_save();
+    if (group->late++ == 0) {
+        group->late_next = late_groups;
+        late_groups = group;
+    }
+    kirq_restore(flags);
 }
 
 /** Drop one controller's state for a group before freeing the group. */
@@ -68,9 +91,27 @@ static void state_drop(struct cgroup *group, unsigned int index)
     group->states[index] = NULL;
 }
 
-void cgroup_put(struct cgroup *group)
+/** Drop `count` references to `group`, and return whether the last one
+ * went. */
+static int refs_drop(struct cgroup *group, uint32_t count)
 {
-    while (group != &root && --group->refs == 0) {
+    uint32_t flags, left;
+
+    if (group == &root) {
+        return 0;
+    }
+    flags = kirq_save();
+    group->refs -= count;
+    left = group->refs;
+    kirq_restore(flags);
+    return left == 0;
+}
+
+/** Drop `count` references to `group`, and free it with the last, dropping
+ * its own reference to its parent in turn. */
+static void refs_put(struct cgroup *group, uint32_t count)
+{
+    while (refs_drop(group, count)) {
         struct cgroup *parent = group->parent;
         unsigned int i;
         struct cgroup *ancestor;
@@ -84,7 +125,23 @@ void cgroup_put(struct cgroup *group)
         kfree(group->nodes);
         kfree(group);
         group = parent;
+        count = 1;
     }
+}
+
+void cgroup_put(struct cgroup *group)
+{
+    while (late_groups) {
+        uint32_t flags = kirq_save();
+        struct cgroup *late = late_groups;
+        uint32_t count = late->late;
+
+        late_groups = late->late_next;
+        late->late = 0;
+        kirq_restore(flags);
+        refs_put(late, count);
+    }
+    refs_put(group, 1);
 }
 
 int cgroup_contains(const struct cgroup *ancestor, const struct cgroup *group)

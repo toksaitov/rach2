@@ -766,6 +766,16 @@ static int ip_hooks_tx(struct netdev *out, uint32_t *len, uint32_t mtu)
     return NET_ACCEPT;
 }
 
+/** The longest datagram to send to `dst_ip` by `out`: the path's MTU, or for
+ * the modes of IP_MTU_DISCOVER that do not trust it the card's. */
+static uint32_t ip_tx_mtu(const struct netdev *out, uint32_t dst_ip, int pmtudisc)
+{
+    if (pmtudisc == IP_PMTUDISC_INTERFACE || pmtudisc == IP_PMTUDISC_OMIT) {
+        return out->mtu;
+    }
+    return ip_path_mtu(out, dst_ip);
+}
+
 /**
  * The interface is chosen first, since its address is the datagram's source
  * and the only address a reply can come back to; a datagram to 127/8 needs
@@ -790,10 +800,12 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
 {
     uint32_t total_len = (uint32_t)IP_HDR_SIZE + plen;
     uint32_t route_ip, mtu;
+    struct cgroup *group = ip_group;
     uint16_t df;
     struct netdev *out;
     int local, r;
 
+    ip_group = NULL; /* what is sent on the way is the stack's own */
     if (plen > IP_PAYLOAD_MAX) {
         klog(KLOG_WARN, "ip", "tx: payload of %d bytes is too large, refused", (int)plen);
         return -EMSGSIZE;
@@ -818,18 +830,15 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
         return -EOPNOTSUPP;
     }
 
-    if (local) {
-        mtu = NETDEV_LOOPBACK_MTU;
-    } else if (pmtudisc == IP_PMTUDISC_INTERFACE || pmtudisc == IP_PMTUDISC_OMIT) {
-        mtu = out->mtu;
-    } else {
-        mtu = ip_path_mtu(out, dst_ip);
+    mtu = local ? NETDEV_LOOPBACK_MTU : ip_tx_mtu(out, dst_ip, pmtudisc);
+    if (total_len > mtu && !ip_may_cut(pmtudisc)) {
+        net_mib.ip_frag_fails++;
+        return -EMSGSIZE;
+    }
+    if (net_group_refuses_tx(group, net_addr4(src), net_addr4(dst_ip), proto, payload, plen)) {
+        return -EPERM;
     }
     if (total_len > mtu) {
-        if (!ip_may_cut(pmtudisc)) {
-            net_mib.ip_frag_fails++;
-            return -EMSGSIZE;
-        }
         return ip_fragment(out, route_ip, src, dst_ip, proto, payload, plen, ttl, mtu);
     }
 

@@ -548,8 +548,10 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
     uint32_t ext = (opts & IP6_TXF_RTALERT) ? IP6_RTALERT_LEN : 0;
     uint32_t total = (uint32_t)IP6_HDR_SIZE + ext + plen;
     uint32_t mtu;
+    struct cgroup *group = ip_group;
     struct netdev *out;
 
+    ip_group = NULL; /* a solicitation on the way is the stack's own */
     net_mib6.ip6_out_requests++;
     if (ip6_is_unspecified(dst) || ip6_is_v4mapped(dst)) {
         return -EINVAL;
@@ -595,10 +597,13 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
     }
 
     mtu = ip6_path_mtu(out, dst);
+    if (total > mtu && ext) {
+        return -EMSGSIZE;
+    }
+    if (net_group_refuses_tx(group, net_addr6(from, 0), net_addr6(dst, 0), nh, payload, plen)) {
+        return -EPERM;
+    }
     if (total > mtu) {
-        if (ext) {
-            return -EMSGSIZE;
-        }
         return frag6_output(out, via, from, dst, nh, payload, plen, hlim, IP6_TXF_CLASS_OF(opts),
                             mtu);
     }
@@ -630,8 +635,10 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
 int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifindex)
 {
     uint8_t via[IP6_ADDR_LEN];
+    struct cgroup *group = ip_group;
     struct netdev *out;
 
+    ip_group = NULL;
     if (len < IP6_HDR_SIZE || (dg[0] >> 4) != 6 ||
         (uint32_t)read16be(dg + 4) + IP6_HDR_SIZE != len) {
         return -EINVAL;
@@ -646,6 +653,10 @@ int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifinde
     }
     if (len > ip6_path_mtu(out, dst)) {
         return -EMSGSIZE;
+    }
+    if (net_group_refuses_tx(group, net_addr6(dg + 8, 0), net_addr6(dg + 24, 0), dg[6],
+                             dg + IP6_HDR_SIZE, len - IP6_HDR_SIZE)) {
+        return -EPERM;
     }
     return ip6_emit(out, via, dg, len, 0);
 }

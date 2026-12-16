@@ -185,7 +185,8 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * Returns 0 when the datagram left, went onto the loopback backlog, waits
  * for ARP, or a packet hook took it: a datagram send promises no delivery.
  * Returns -EPERM when a packet hook dropped it, as Linux's ip_local_out
- * does. Returns a negative errno
+ * does, or when the policy of the sending socket's cgroup (`ip_group`)
+ * refused it, as its ip_finish_output does. Returns a negative errno
  * for what the caller must hear about: -EMSGSIZE for a payload past
  * IP_PAYLOAD_MAX, or past the MTU under IP_PMTUDISC_DO or PROBE, counted
  * in FragFails; -ENETUNREACH for a destination with no route, -ENOBUFS when
@@ -239,6 +240,7 @@ void ip_hold_resolved(struct netdev *nd, uint32_t hop, const uint8_t *mac);
  * off, from `arp_flush` and `arp_forget_dev`. */
 void ip_hold_forget(struct netdev *nd);
 
+struct cgroup;
 struct netns;
 
 /*
@@ -263,6 +265,12 @@ struct netns;
  * Linux's IP_TOS, which `ip_header` writes; 0 for a socket with none and
  * for a datagram the stack makes itself.
  *
+ * `group` is the cgroup of the sending socket, whose policy judges the
+ * datagram (`net_group_refuses_tx`, net_hook.h), NULL for a datagram the stack
+ * makes itself. The sender sets it before its call, which takes it and
+ * leaves NULL, so that what the stack sends of its own on the way, a
+ * neighbour's solicitation, is not judged as the socket's.
+ *
  * Each is set only with interrupts off, and back to what it was before
  * interrupts are on again.
  */
@@ -270,17 +278,20 @@ struct ip_tx_context {
     const struct netns *ns;
     uint32_t mark;
     uint8_t tos;
+    struct cgroup *group;
 };
 
 /** The running processor's context. Called with interrupts off. */
 struct ip_tx_context *ip_tx_here(void);
 
-/* The running processor's namespace, mark and type of service, as
+/* The running processor's namespace, mark, type of service and
+ * socket's cgroup, as
  * `ip_tx_context` says; each is an lvalue that a sender sets and puts
  * back. */
-#define ip_ns   (ip_tx_here()->ns)
-#define ip_mark (ip_tx_here()->mark)
-#define ip_tos  (ip_tx_here()->tos)
+#define ip_ns    (ip_tx_here()->ns)
+#define ip_mark  (ip_tx_here()->mark)
+#define ip_tos   (ip_tx_here()->tos)
+#define ip_group (ip_tx_here()->group)
 
 /** Drop the datagrams on the loopback backlog of the network namespace `ns`,
  * which has ended, so that none reaches a namespace made at its address

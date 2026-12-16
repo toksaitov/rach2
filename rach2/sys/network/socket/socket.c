@@ -24,6 +24,7 @@
 #include "../../mm/paging.h"
 #include "../../ipc/unix.h"
 #include "../../proc/ns.h"
+#include "../../proc/cgroup/cgroup.h"
 #include "../driver/netdev.h"
 #include "../../timer.h"
 #include "sockfilter.h"
@@ -284,8 +285,19 @@ void socket_unref(struct socket *sock)
     sock->in_use = 0;
     sock_dgq_flush(&sock->rq);
     net_unlock(flags);
+    if (sock->group) {
+        cgroup_put_late(sock->group); /* the tick may end a connection */
+    }
     sock_filter_free(sock->filter);
     kfree(sock);
+}
+
+void socket_set_group(struct socket *sock, struct cgroup *group)
+{
+    if (group) {
+        cgroup_get(group);
+    }
+    sock->group = group;
 }
 
 void socket_take_options(struct socket *to, const struct socket *from)
@@ -313,6 +325,7 @@ void socket_take_options(struct socket *to, const struct socket *from)
     to->hops6 = from->hops6;
     to->tclass6 = from->tclass6;
     to->pmtudisc = from->pmtudisc;
+    socket_set_group(to, from->group);
 }
 
 uint32_t socket_rx_ifindex(void)

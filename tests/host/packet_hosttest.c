@@ -4,7 +4,8 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/arch/x86/pit.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
- * host-deps: rach2/sys/network/net_hook.c
+ * host-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
+ * host-deps: rach2/sys/network/ip6/addr6.c
  *
  * A machine on a real network is handed whatever arrives, and what arrives is
  * not always well formed: a header cut short by a bad cable, a length field
