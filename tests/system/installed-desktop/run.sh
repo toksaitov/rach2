@@ -27,6 +27,10 @@
 # off and keeps what it wrote; `reset` also makes the next start a first boot.
 #
 # The machine writes to an overlay of the disk and never to the disk itself.
+# The overlay is of one disk, which `backing` names by its path, device and
+# inode, size and times of change: `start` refuses a disk that is not that one,
+# however it was replaced or written, until `reset` makes a new overlay and
+# drops what the machine wrote to the old.
 # Everything of a machine is in build/desktop, or the directory RACH2_DESKTOP
 # names, so that two machines run side by side with two of them: `serial`, a
 # socket with the console's login, `serial.log`, its record, `qmp`,
@@ -93,12 +97,23 @@ alive()
     [ -s "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2> /dev/null
 }
 
-# overlay: give the machine the disk as it was written, in place of what the
-# machine made of it.
+# identity: the disk's path, device and inode, size and times of change, as
+# `backing` keeps them.
+identity()
+{
+    printf '%s ' "$base"
+    stat -L -c '%d:%i %s %.9Y %.9Z' "$base"
+}
+
+# overlay: give the machine the disk as it is now, in place of what the
+# machine made of it, and record which disk that is.
 overlay()
 {
     [ -f "$base" ] || fail "$base: not built"
+    rm -f "$state/disk.qcow2" "$state/backing"
+    identity > "$state/backing.new"
     qemu-img create -q -f qcow2 -F raw -b "$base" "$state/disk.qcow2"
+    mv "$state/backing.new" "$state/backing"
 }
 
 start()
@@ -132,10 +147,11 @@ start()
     if [ ! -f "$state/key" ]; then
         (umask 077 && cp "$repo/krffs/rach2_demo_ed25519" "$state/key")
     fi
-    # An overlay of a disk that has been written anew since is of no use.
-    if [ ! -f "$state/disk.qcow2" ] || [ "$base" -nt "$state/key" ]; then
+    [ -f "$base" ] || fail "$base: not built"
+    if [ ! -f "$state/disk.qcow2" ]; then
         overlay
-        touch "$state/key"
+    elif [ "$(cat "$state/backing" 2> /dev/null)" != "$(identity)" ]; then
+        fail "the overlay in $state is not of $base as it is now; reset drops what the machine wrote and makes a new one"
     fi
     python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' > "$state/port"
     accel="tcg -cpu max"
