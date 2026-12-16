@@ -11,7 +11,7 @@
  * 127.0.0.1 at PORT, until it is killed. SIGUSR1 makes the delay five times
  * as long, as a line that fills does, and SIGUSR2 makes it DELAY-MS again.
  * Each direction holds up to 4 MiB of TCP; with HOLD, in bytes, it holds no
- * more than that and keeps its socket's receive buffer to it, so that what
+ * more than that and keeps both sockets' receive buffers to it, so that what
  * the line cannot carry waits in the sender's socket, as behind a line with
  * a small buffer.
  *
@@ -96,15 +96,19 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-/** Read what `from` has into the queue, stamped with its due time. */
+/**
+ * Read what `from` has into the queue, stamped with its due time, up to the
+ * room left under `hold`, which the caller has seen is not none.
+ */
 static int flow_read(struct flow *f)
 {
     struct chunk *c = malloc(sizeof(*c) + CHUNK);
+    size_t room = hold - f->queued;
     ssize_t n;
 
     if (!c)
         return -1;
-    n = read(f->from, c->data, CHUNK);
+    n = read(f->from, c->data, room < CHUNK ? room : CHUNK);
     if (n <= 0) {
         free(c);
         if (n < 0 && (errno == EINTR || errno == EAGAIN))
@@ -354,9 +358,10 @@ out:
 
 /**
  * A socket on 127.0.0.1, listening at a free port or connected to `port`.
- * A connected one, when HOLD is given, receives into no more than HOLD
- * bytes, in segments of an Ethernet's size: the loopback's of 64 KiB would
- * leave the window shut, and the sender, probing it, gives up.
+ * When HOLD is given, it and each connection the listening one accepts
+ * receive into no more than HOLD bytes, in segments of an Ethernet's size:
+ * the loopback's of 64 KiB would leave the window shut, and the sender,
+ * probing it, gives up.
  */
 static int loopback(int port, int listening)
 {
@@ -368,7 +373,7 @@ static int loopback(int port, int listening)
     if (fd < 0)
         return -1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    if (!listening && hold < MAX_QUEUE) {
+    if (hold < MAX_QUEUE) {
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
         setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss));
     }
