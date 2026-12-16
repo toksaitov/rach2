@@ -65,9 +65,11 @@
  * array, its length and what each slot holds, so that a walk without the
  * big lock may read the table under it (`resolve_cached`): an old array and
  * a record that left its slot are freed after the lock is let go of. So
- * does a record's `covered_path`, a string such a walk follows. The other
- * fields change under the big lock alone, and the walk reads them as single
- * words, seeing a mount being made or unmade either way.
+ * does a record's `covered_path`, a string such a walk follows, and so do
+ * the links of the hash's chains and of the lists of children, which a
+ * record leaves before its slot (`mount_attach`). The other fields change
+ * under the big lock alone, and the walk reads them as single words, seeing
+ * a mount being made or unmade either way.
  */
 static struct vfs_mount **mounts;
 static int mount_slots;
@@ -181,7 +183,10 @@ static void mount_texts_free(struct vfs_mount *m)
 
 /* The chains of the mounts that cover a node, by the pair of their parent
  * and that node (`vfs_mount_chain`), so that a walk finds the mount it
- * enters without a search of the table. A power of two. */
+ * enters without a search of the table. A power of two. The chains and the
+ * lists of children change under the big lock and `mount_table_lock`
+ * both, so that the full walk reads them under the one and the cached walk
+ * under the other. */
 #define MOUNT_HASH 1024u
 static struct vfs_mount *mount_hash[MOUNT_HASH];
 
@@ -199,8 +204,9 @@ struct vfs_mount *vfs_mount_chain(const struct vfs_mount *parent, const void *co
     return *mount_chain(parent, covered);
 }
 
-/** Take `m` off its chain of the hash, if it is on one. */
-static void mount_unhash(struct vfs_mount *m)
+/** Take `m` off its chain of the hash, if it is on one. Under the big lock
+ * and the table's lock, which the cached walk reads the chains under. */
+static void chain_off(struct vfs_mount *m)
 {
     if (!m->hash_at) {
         return;
@@ -213,8 +219,10 @@ static void mount_unhash(struct vfs_mount *m)
     m->hash_at = NULL;
 }
 
-/** Take `m` off the list of children it is on, if it is on one. */
-static void mount_unlist(struct vfs_mount *m)
+/** Take `m` off the list of children it is on, if it is on one. Under the
+ * big lock and the table's lock, which the cached walk reads the lists
+ * under. */
+static void list_off(struct vfs_mount *m)
 {
     struct vfs_mount *on = m->listed_on;
 
@@ -237,16 +245,38 @@ static void mount_unlist(struct vfs_mount *m)
     m->listed_on = NULL;
 }
 
+/** Take `m` off its chain of the hash, if it is on one. Under the big
+ * lock. */
+static void mount_unhash(struct vfs_mount *m)
+{
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
+
+    chain_off(m);
+    spin_unlock_irqrestore(&mount_table_lock, flags);
+}
+
+/** Take `m` off the list of children it is on, if it is on one. Under the
+ * big lock. */
+static void mount_unlist(struct vfs_mount *m)
+{
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
+
+    list_off(m);
+    spin_unlock_irqrestore(&mount_table_lock, flags);
+}
+
 /** Put `m` on `parent`, or on none, over the node `covered`, or none: last
  * on the parent's list of children when it was not on it already, and on
- * the chain of the pair in the hash. Under the big lock. */
+ * the chain of the pair in the hash. Under the big lock; the links change
+ * under the table's lock too, which the cached walk reads them under. */
 static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *covered)
 {
     struct vfs_mount **chain;
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
 
-    mount_unhash(m);
+    chain_off(m);
     if (m->listed_on != parent || !m->covered != !covered) {
-        mount_unlist(m);
+        list_off(m);
     }
     m->parent = parent;
     m->covered = covered;
@@ -270,6 +300,7 @@ static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *co
         *chain = m;
         m->hash_at = chain;
     }
+    spin_unlock_irqrestore(&mount_table_lock, flags);
 }
 
 /** The record in slot `idx`, allocated if the slot is empty; NULL when the
@@ -2540,7 +2571,7 @@ struct cached_root {
     void *node;
 };
 
-static int cached_cross(struct vfs_ref *cur, const struct vfs_mount **uncovered);
+static int cached_cross(struct vfs_ref *cur);
 
 /** Whether `mnt` with its node `node` is the root directory of the KRFFS
  * boot root at the top of the mount table, or of a namespace's copy or a
@@ -2714,8 +2745,8 @@ static void *cached_hop_node(struct vfs_mount *root, const char *comp, uint32_t 
  * the boot root has changed since its lookup, and which is looked up
  * (`cached_hop_node`) only when no entry does and some mount covers a node
  * of the root directory; then the mounts over its root in turn
- * (`cached_cross`), which the search of the table, under its lock, finds
- * whether there are. A mount's recorded path is not trusted, since a
+ * (`cached_cross`), which the hash, under the table's lock, finds whether
+ * there are. A mount's recorded path is not trusted, since a
  * rename through a namespace that does not see the mount, or through a
  * bind of the root, can move the node it covers. The search check of the
  * root directory, whose mode is 0755 whatever its header says
@@ -2756,7 +2787,7 @@ static int cached_hop(struct vfs_mount *root, const char **path, struct vfs_ref 
     if (rc != 0) {
         return WALK_FULL;
     }
-    if (stacked && cached_cross(cur, NULL) != 0) {
+    if (stacked && cached_cross(cur) != 0) {
         cached_put(cur->mnt, cur->node);
         vfs_leave(cur->mnt);
         return WALK_FULL;
@@ -2854,34 +2885,34 @@ static int cached_start(const struct vfs_ref *start, const char **path, struct v
 /**
  * Enter the nameless mount that `comp` names from the root directory of
  * `mnt`, as the full walk's `mount_named` finds it, for the cached walk:
- * the mount and its root, entered and held, into `next`. The table is
- * searched under its lock, which keeps a record in its slot while the walk
- * enters it, as `cached_cross` searches it. WALK_NAMED with `next` taken; 0
- * when no such mount is there, and the name is looked up as any other; or
+ * the mount and its root, entered and held, into `next`. The mounts on
+ * `mnt` are read from its list under the table's lock, which keeps a
+ * record on the list and in its slot while the walk enters it, as
+ * `cached_cross` reads a chain. WALK_NAMED with `next` taken; 0 when no
+ * such mount is there, and the name is looked up as any other; or
  * WALK_FULL, with nothing taken, for a mount the walk may not judge
- * (`vfs_mount_seen_word`) or stand on (`cached_take`).
+ * (`vfs_mount_seen_word`) or stand on (`cached_take`), and for two that
+ * the caller's namespace sees, which the full walk chooses between.
  */
 static int cached_named(struct vfs_mount *mnt, const char *comp, struct vfs_ref *next)
 {
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
-    struct vfs_mount *found = NULL;
-    int i, seen, rc = 0;
+    struct vfs_mount *m, *found = NULL;
+    int seen, rc = 0;
 
-    for (i = 1; i < mount_slots && !found && rc == 0; i++) {
-        struct vfs_mount *m = mounts[i];
-
-        if (!m || m->state != VFS_ACTIVE || m->parent != mnt || m->covered ||
+    for (m = mnt->nameless ? mnt->children : NULL; m && rc == 0; m = m->sibling) {
+        if (m->state != VFS_ACTIVE || m->parent != mnt || m->covered ||
             !streq(mount_entry_name(m), comp)) {
             continue;
         }
         seen = vfs_mount_seen_word(m);
-        if (seen < 0) {
+        if (seen < 0 || (seen && found)) {
             rc = WALK_FULL;
         } else if (seen) {
             found = m;
         }
     }
-    if (found) {
+    if (found && rc == 0) {
         rc = cached_take(found, found->root, next) == 0 ? WALK_NAMED : WALK_FULL;
     }
     spin_unlock_irqrestore(&mount_table_lock, flags);
@@ -2892,53 +2923,42 @@ static int cached_named(struct vfs_mount *mnt, const char *comp, struct vfs_ref 
  * Move the cached walk at `cur` onto the root of the mount covering its
  * node, and on through each mount made over that root in turn, as
  * `walk_cross` moves the full walk and Linux's `__follow_mount_rcu` moves
- * a walk under RCU (fs/namei.c:1521-1563). The mounts are searched under the
- * table's lock, which keeps a record in its slot while the walk enters it,
- * as `cached_start` takes the root mount. 0, with `cur` where a path through
- * this place arrives; or WALK_FULL, with `cur` on the last mount reached,
- * for a mount the walk may not judge (`vfs_mount_seen_word`) or stand on
- * (`cached_take`), one being made or unmounted among them. With
- * `uncovered` given, remember one parent with no covering mounts and skip
- * its later scans. The caller checks the same walk sequence before using
- * the answer. May sleep, to drop a hold it moved off (`cached_put`).
+ * a walk under RCU (fs/namei.c:1521-1563). The mount is found on the chain
+ * of the hash for its parent and node (`mount_chain`), as `mount_covering`
+ * finds it, under the table's lock, which keeps a record on its chain and
+ * in its slot while the walk enters it, as `cached_start` takes the root
+ * mount. 0, with `cur` where a path through this place arrives; or
+ * WALK_FULL, with `cur` on the last mount reached, for a mount the walk may
+ * not judge (`vfs_mount_seen_word`) or stand on (`cached_take`), one being
+ * made or unmounted among them, and for two that the caller's namespace
+ * sees, which the full walk chooses between. The caller checks the same
+ * walk sequence before using the answer. May sleep, to drop a hold it
+ * moved off (`cached_put`).
  */
-static int cached_cross(struct vfs_ref *cur, const struct vfs_mount **uncovered)
+static int cached_cross(struct vfs_ref *cur)
 {
     for (;;) {
-        struct vfs_mount *over = NULL;
+        struct vfs_mount *m, *over = NULL;
         struct vfs_ref next = {NULL, NULL};
         uint32_t flags;
-        int i, covered = 0, rc = 0;
+        int seen, rc = 0;
 
-        if (uncovered && *uncovered == cur->mnt) {
-            return 0;
-        }
         flags = spin_lock_irqsave(&mount_table_lock);
-        for (i = 1; i < mount_slots && !over && rc == 0; i++) {
-            struct vfs_mount *m = mounts[i];
-            int seen;
-
-            if (!m || m->state == VFS_FREE || m->parent != cur->mnt || !m->covered) {
-                continue;
-            }
-            covered = 1;
-            if (m->covered != cur->node) {
+        for (m = *mount_chain(cur->mnt, cur->node); m && rc == 0; m = m->hash_next) {
+            if (m->state == VFS_FREE || m->parent != cur->mnt || m->covered != cur->node) {
                 continue;
             }
             seen = vfs_mount_seen_word(m);
-            if (seen < 0) {
+            if (seen < 0 || (seen && over)) {
                 rc = WALK_FULL;
             } else if (seen) {
                 over = m;
             }
         }
-        if (over) {
+        if (over && rc == 0) {
             rc = cached_take(over, over->root, &next);
         }
         spin_unlock_irqrestore(&mount_table_lock, flags);
-        if (uncovered && !covered) {
-            *uncovered = cur->mnt;
-        }
         if (rc != 0 || !over) {
             return rc;
         }
@@ -3000,7 +3020,7 @@ static void cached_dots_push(struct cached_dots *dd, const struct vfs_ref *cur)
  * entered again. May sleep.
  */
 static int cached_move(struct vfs_ref *cur, void *found, struct vfs_name **entry,
-                       struct cached_dots *dd, const struct vfs_mount **uncovered)
+                       struct cached_dots *dd)
 {
     struct vfs_mount *from = cur->mnt;
 
@@ -3014,7 +3034,7 @@ static int cached_move(struct vfs_ref *cur, void *found, struct vfs_name **entry
         cached_put(cur->mnt, cur->node);
     }
     cur->node = found;
-    if (cached_cross(cur, uncovered) != 0) {
+    if (cached_cross(cur) != 0) {
         return WALK_FULL;
     }
     if (entry && cur->mnt != from) {
@@ -3083,7 +3103,7 @@ static int cached_dotdot(struct vfs_ref *cur, struct cached_dots *dd)
     vfs_leave(cur->mnt);
     dd->n--;
     *cur = dd->up[dd->n];
-    return cached_cross(cur, NULL);
+    return cached_cross(cur);
 }
 
 /**
@@ -3118,7 +3138,7 @@ static int cached_dots_step(struct vfs_ref *cur, const char *comp, struct cached
             vfs_leave(cur->mnt);
         }
         *cur = next;
-        return cached_cross(cur, NULL);
+        return cached_cross(cur);
     }
     return rc != 0 ? rc : -1;
 }
@@ -3233,7 +3253,6 @@ static int resolve_cached(const struct vfs_ref *start, uint64_t seq, const char 
     struct cached_links lk;
     struct cached_dots dd;
     struct cached_dots *keep = (flags & VFS_WALK_CREATE) ? NULL : &dd;
-    const struct vfs_mount *uncovered = NULL;
     uint32_t found_names = 0;
     int rc;
 
@@ -3302,7 +3321,7 @@ static int resolve_cached(const struct vfs_ref *start, uint64_t seq, const char 
         if (rc != 0) {
             goto full;
         }
-        if (cached_move(&cur, found, entry, keep, &uncovered) != 0) {
+        if (cached_move(&cur, found, entry, keep) != 0) {
             goto full;
         }
     }
