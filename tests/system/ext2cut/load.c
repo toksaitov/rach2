@@ -23,6 +23,14 @@
 #define VOLUME     "/v"
 #define FILE_BYTES 2500
 #define GROUP      250 /* the directories to a directory, without `cut.group=` */
+
+/* The sizes of `tails` and `large`, which replay.py has too: the block a file
+ * fills, what a cut leaves of it, how long it is made after, and the size from
+ * which the superblock must have `large_file`. */
+#define SIZE_BLOCK 4096
+#define SIZE_CUT   100
+#define SIZE_GROWN 3000
+#define SIZE_LARGE 0x80000000LL
 #define FILL_BYTES (1024 * 1024)
 
 static char cmdline[4096];
@@ -333,10 +341,99 @@ static void check_mount(void)
     require(0, "power off");
 }
 
+/** Write the last `n` bytes of the FILE_BYTES of the file `path` of kind 'p'
+ * and number `i`, and sync it: its inode's table block goes to the disk, with
+ * the 15 other inodes of the block. */
+static void finish_neighbour(const char *path, long i, int n)
+{
+    char buf[FILE_BYTES];
+    int fd = open(path, O_WRONLY);
+
+    pattern(buf, 'p', 0, i);
+    require(fd >= 0 && pwrite(fd, buf + FILE_BYTES - n, n, FILE_BYTES - n) == n, path);
+    require(fsync(fd) == 0 && close(fd) == 0, path);
+}
+
+/**
+ * Cut `n` synced files of a whole block to SIZE_CUT bytes and make each
+ * longer inside the block, to SIZE_GROWN, by `truncate` or by a write at the
+ * new end, then sync another file whose inode lies beside its own. The bytes
+ * between the cut and what is written after it must be zeros wherever the
+ * larger size is on the disk.
+ */
+static void tails(long n)
+{
+    char path[64], beside[64], block[SIZE_BLOCK];
+    long i;
+    int fd;
+
+    memset(block, 'A', sizeof(block));
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), VOLUME "/size/f.%ld", i);
+        snprintf(beside, sizeof(beside), VOLUME "/size/p.%ld", i);
+        fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0644);
+        require(fd >= 0 && write(fd, block, sizeof(block)) == sizeof(block), path);
+        require(fsync(fd) == 0 && close(fd) == 0, path);
+        put(beside, 'p', 0, i, 0);
+        require(truncate(beside, FILE_BYTES - 1) == 0, beside);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), VOLUME "/size/f.%ld", i);
+        snprintf(beside, sizeof(beside), VOLUME "/size/p.%ld", i);
+        require(truncate(path, SIZE_CUT) == 0, path);
+        if (i % 2 == 0) {
+            require(truncate(path, SIZE_GROWN) == 0, path);
+        } else {
+            fd = open(path, O_WRONLY);
+            require(fd >= 0 && pwrite(fd, "B", 1, SIZE_GROWN - 1) == 1 && close(fd) == 0, path);
+        }
+        finish_neighbour(beside, i, 1);
+    }
+}
+
+/**
+ * Take two files past 2 GiB, the first of the volume to pass it, in two
+ * processes: this one by an append that waits in the file-write batch, then a
+ * child by a `truncate` and an `fsync` of a file whose inode lies in another
+ * table block. The superblock must have `large_file` wherever either size is
+ * on the disk.
+ */
+static void large(void)
+{
+    static char block[SIZE_BLOCK];
+    char path[64];
+    const char *second = VOLUME "/size/big.b";
+    pid_t child;
+    int fd, other, i;
+
+    fd = open(VOLUME "/size/big.a", O_CREAT | O_WRONLY | O_EXCL, 0644);
+    require(fd >= 0 && ftruncate(fd, SIZE_LARGE - SIZE_BLOCK) == 0, "big.a");
+    for (i = 0; i < 16; i++) {
+        snprintf(path, sizeof(path), VOLUME "/size/between.%d", i);
+        other = open(path, O_CREAT | O_WRONLY | O_EXCL, 0644);
+        require(other >= 0 && close(other) == 0, path);
+    }
+    other = open(second, O_CREAT | O_WRONLY | O_EXCL, 0644);
+    require(other >= 0, second);
+    sync();
+    require(pwrite(fd, block, SIZE_BLOCK, SIZE_LARGE - SIZE_BLOCK) == SIZE_BLOCK, "big.a");
+    child = fork();
+    require(child >= 0, "fork");
+    if (child == 0) {
+        require(ftruncate(other, SIZE_LARGE + SIZE_LARGE / 2) == 0, second);
+        require(fsync(other) == 0, second);
+        _exit(0);
+    }
+    require(waitpid(child, NULL, 0) == child, "the second large file");
+    require(close(fd) == 0 && close(other) == 0, "close the large files");
+}
+
 /**
  * Mount the volume, the whole of the first disk, run the load that the
  * kernel's arguments name, then unmount the volume and power off: `moves`
- * of `cut.moves=` things when that is given, and otherwise `cut.n=`
+ * of `cut.moves=` things when that is given, `tails` of `cut.sizes=` files
+ * and `large` when that is, and otherwise `cut.n=`
  * directories a round for `cut.rounds=` rounds, with `cut.every=` between
  * synced files, `cut.group=` directories to the directory above, removed
  * from the last back when `cut.back` is given, and the temporary files
@@ -346,7 +443,7 @@ static void check_mount(void)
  */
 int main(void)
 {
-    long n, rounds, every, per, moved, r;
+    long n, rounds, every, per, moved, sized, r;
     pid_t mix = -1;
     struct termios tty;
     int fd;
@@ -364,6 +461,7 @@ int main(void)
     every = opt("cut.every=", 50);
     per = opt("cut.group=", GROUP);
     moved = opt("cut.moves=", 0);
+    sized = opt("cut.sizes=", 0);
     require(n > 0 && rounds > 0 && every > 1 && per > 0, "the load's arguments");
     if (tcgetattr(0, &tty) == 0) {
         tty.c_lflag &= ~(tcflag_t)ECHO;
@@ -382,7 +480,12 @@ int main(void)
     }
     if (moved > 0)
         moves(moved);
-    for (r = 0; moved == 0 && r < rounds; r++)
+    if (sized > 0) {
+        require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
+        tails(sized);
+        large();
+    }
+    for (r = 0; moved == 0 && sized == 0 && r < rounds; r++)
         tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
     if (mix > 0)
         require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");

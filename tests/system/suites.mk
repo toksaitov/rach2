@@ -1973,7 +1973,8 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # each, made and removed, some synced, and the same with temporary files made
 # and removed in turn beside it, then both with hundreds of new names still in
 # the cache when the removals begin, and synced files moved by rename and by
-# link into directories made a moment before, on a volume whose writes and
+# link into directories made a moment before, and synced files cut and made
+# longer again and two files taken past 2 GiB, on a volume whose writes and
 # flushes QEMU logs, cut before and after its flushes with the writes after
 # the last flush kept in part, and each cut judged by e2fsck -fn and the bytes
 # of the synced files; and the next mount and a fill of a volume one such cut
