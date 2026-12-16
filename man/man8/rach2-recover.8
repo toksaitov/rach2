@@ -1,4 +1,4 @@
-.Dd December 10, 2026
+.Dd December 16, 2026
 .Dt RACH2-RECOVER 8
 .Os
 .Sh NAME
@@ -39,8 +39,14 @@ without writing to the volume.
 Report a clean file system on success.
 Otherwise report faults and show
 .Ql /sbin/e2fsck -f -p DEVICE
-as the repair command.
-The menu does not run that repair.
+as the repair command, and
+.Ql /sbin/e2fsck -f -y DEVICE
+for the faults it leaves when it ends with status 4.
+.Fl p
+mends what a power cut leaves;
+.Fl y
+answers yes to every question, as a person at the prompt would.
+The menu runs neither.
 .It 3: put a saved image back on a disk
 Ask for a whole disk, such as
 .Pa /dev/disk0 .
