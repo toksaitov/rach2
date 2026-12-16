@@ -3,5 +3,6 @@
 
 FILTER_C_SRC = \
     sys/network/filter/filter.c \
+    sys/network/filter/nfexpr.c \
     sys/network/filter/nfnetlink.c \
     sys/network/filter/nftables.c
