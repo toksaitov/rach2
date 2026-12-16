@@ -3,6 +3,9 @@
 let
   session = writeShellScript "rdp-xfce-session" ''
     ${dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
+    # Programs learn from the portals of this bus that the theme is dark, as
+    # at the machine, whose settings this session does not read.
+    /etc/xdg/rach2-xfce/dark-scheme
     exec xfce4-session
   '';
 in
