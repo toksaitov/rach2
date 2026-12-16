@@ -1128,6 +1128,7 @@ static int synth_global_file(struct comp name)
                  {"audio", VNODE_PROC_AUDIO},
                  {"usb", VNODE_PROC_USB},
                  {"filesystems", VNODE_PROC_FILESYSTEMS},
+                 {"devices", VNODE_PROC_DEVICES},
 #ifdef RACH2_LOCKDEP
                  {"lockdep", VNODE_PROC_LOCKDEP},
                  {"lockdep_stats", VNODE_PROC_LOCKDEP_STATS},

@@ -685,6 +685,16 @@ is the GPT name and is empty for MBR.
 .Pp
 Opening the file issues no disk command.
 A report exceeding its fixed buffer bound is refused.
+.It Pa /proc/devices
+The major numbers of the devices in
+.Pa /dev ,
+one a line before the name of its driver: the line
+.Ql Character devices: ,
+its majors, an empty line,
+.Ql Block devices:
+and its majors.
+systemd names a class of devices by it, as
+.Ql DeviceAllow=char-pts .
 .It Pa /proc/filesystems
 One file system type per line.
 The first three have the lines

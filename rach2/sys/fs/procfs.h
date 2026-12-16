@@ -324,6 +324,7 @@ uint32_t procfs_ino_loop(void);
 uint32_t procfs_ino_interrupts(void);
 uint32_t procfs_ino_console(void);
 uint32_t procfs_ino_filesystems(void);
+uint32_t procfs_ino_devices(void);
 uint32_t procfs_ino_netroute(void);
 uint32_t procfs_ino_netarp(void);
 uint32_t procfs_ino_nettcp(void);
