@@ -51,6 +51,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6099: the seven differences from Linux its closing comment lists, among them user and PID namespaces that nest 7 deep where Linux allows 32.
 * #6098: no `open_tree_attr`, idmapped mounts, `MOVE_MOUNT_BENEATH` or `MOVE_MOUNT_SET_GROUP`; every proc mount has device 6; sysfs shows the reader's network namespace; registered `/proc/PID` files are not listed.
 * #6314: `/proc/PID/cwd` keeps the path of the `chdir` after a directory above it is renamed.
+* #6358: under `/proc/PID`, descriptors 64 apart share the inode of their `fd` link and of their `fdinfo` record, where Linux gives each its own. Numbers above 32 bits would break a 32-bit program's readdir and stat without large-file support, so a fix takes 32-bit numbers handed out as used, as Linux's `get_next_ino` does.
 * #6108, `docker-results.md`: the eight differences of its list, from `ip netns` to `ss`, and STP, VLANs, `brctl`'s ioctls and the missing `RTM_DELLINK` notice.
 * #6235: FUSE's POLL and IOCTL never reach the daemon.
 * #6205: no overlay over a virtiofs share, and a writable shared mapping on FUSE waits for writeback.
