@@ -23,7 +23,13 @@ trap 'exit 143' TERM
 # The fixture's tail is a BusyBox link. Give the executable its own name
 # so the kernel's OOM log distinguishes it from the other applets.
 work=$(mktemp -d "${TMPDIR:-/tmp}/rach2-visit-pressure.XXXXXX")
-cp -L "$(command -v tail)" "$work/tail"
+tailbin=$(command -v tail)
+case $tailbin in
+    /*) ;;
+    tail) tailbin=/bin/busybox ;;
+    *) echo "press: cannot find the tail executable" >&2; exit 1 ;;
+esac
+cp -L "$tailbin" "$work/tail"
 chmod 755 "$work" "$work/tail"
 
 grep -qw memory "$cg/cgroup.controllers"
