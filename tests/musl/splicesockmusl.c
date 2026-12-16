@@ -377,7 +377,7 @@ static int into_socket(void)
     ssize_t n, moved, left;
     size_t taken = 0, i;
 
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || pipe2(p, O_NONBLOCK) != 0 ||
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || pipe(p) != 0 ||
         fcntl(sv[0], F_SETFL, O_NONBLOCK) != 0) {
         return fail("the descriptors");
     }
@@ -388,7 +388,7 @@ static int into_socket(void)
         if (write(p[1], sent, sizeof(sent)) != (ssize_t)sizeof(sent)) {
             return fail("the write of the pipe");
         }
-        n = splice(p[0], NULL, sv[0], NULL, sizeof(sent), SPLICE_F_NONBLOCK);
+        n = splice(p[0], NULL, sv[0], NULL, sizeof(sent), 0);
         if (n > 0) {
             taken += (size_t)n;
         }
@@ -398,9 +398,9 @@ static int into_socket(void)
     }
     moved = n > 0 ? n : 0;
     left = (ssize_t)sizeof(sent) - moved;
-    if (taken == 0 || read(p[0], buf, sizeof(buf)) != left ||
-        memcmp(buf, sent + moved, (size_t)left) != 0 || shutdown(sv[0], SHUT_WR) != 0 ||
-        !received_pattern(sv[1], taken)) {
+    if (taken == 0 || fcntl(p[0], F_SETFL, O_NONBLOCK) != 0 ||
+        read(p[0], buf, sizeof(buf)) != left || memcmp(buf, sent + moved, (size_t)left) != 0 ||
+        shutdown(sv[0], SHUT_WR) != 0 || !received_pattern(sv[1], taken)) {
         return fail("what a full socket took and left in the pipe");
     }
     close(sv[0]);
