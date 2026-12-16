@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Docker's limits and storage on native snapshots: the memory, process and
 # CPU limits, a pause, the refusals of devices and privileges and what an
-# option grants, a two-stage build and its cache, what each step costs the
-# store, a load interrupted with the daemons killed and started again, and
-# the store filled to its reserve and past it. FILL=no leaves out the fills,
-# for a machine whose data partition holds more than the test's. check.py puts
-# lib.sh before it.
+# option grants, a two-stage build and its cache, a second layer that
+# removes, renames, links and changes the first's files and a container's
+# writes over them, what each step costs the store, a load interrupted with
+# the daemons killed and started again, and the store filled to its reserve
+# and past it. FILL=no leaves out the fills, for a machine whose data
+# partition holds more than the test's. check.py puts lib.sh before it.
 # shellcheck disable=SC2016 # until_ok expands its argument itself
 
 F=/etc/rach2/docker-fixture
@@ -228,6 +229,59 @@ vol=$(docker run --rm --network none -v dk-vol:/v "$img" /bin/busybox sh -c \
 is "a volume takes data" 1 "$(printf '%s\n' "$vol" | grep -c /v/data)"
 cost start docker run --rm --network none dk:prev /bin/busybox true
 
+# Two layers, the second of which removes a file, empties a directory and
+# fills it again, renames a file and changes an owner and a mode, over hard
+# links of the first; as built, and as extracted again from a save with no
+# build cache left. A layer carries no user's extended attribute, on Linux
+# either, so a container sets one below. A write in the second layer through
+# one of the links would split them on overlay, as on Linux with index=off.
+mkdir -p /run/dk-layers
+{
+    echo "FROM $img"
+    cat << 'EOF'
+RUN b=/bin/busybox && $b mkdir -p /l/d /l/o && echo a > /l/d/a && echo b > /l/d/b && \
+    echo old > /l/o/old && echo r > /l/r1 && echo h > /l/h1 && $b ln /l/h1 /l/h2 && \
+    echo m > /l/m && echo x > /l/x
+RUN b=/bin/busybox && $b rm /l/d/a && $b rm -r /l/o && $b mkdir /l/o && echo new > /l/o/new && \
+    $b mv /l/r1 /l/r2 && $b chown 1001:1002 /l/m && $b chmod 4750 /l/m
+EOF
+} > /run/dk-layers/Dockerfile
+
+# layers IMAGE: what a container of IMAGE sees of the two layers.
+layers() {
+    docker run --rm --network none "$1" /bin/busybox sh -c '
+        b=/bin/busybox
+        x="$b xargs $b echo"
+        echo "d: $($b ls /l/d | $x); o: $($b ls /l/o | $x);" \
+            "r: $($b ls /l | $b grep -c "^r1$") $($b cat /l/r2);" \
+            "h: $($b stat -c %h /l/h1) $($b stat -c %i /l/h1 /l/h2 | $b uniq | $b wc -l)" \
+            "$($b cat /l/h2 | $x); m: $($b stat -c "%a %u:%g" /l/m)"'
+}
+want='d: b; o: new; r: 0 r; h: 2 1 h; m: 4750 1001:1002'
+cost build-layers docker build --provenance=false --progress=plain -t dk:layers /run/dk-layers
+is "a build of two layers" 0 "$?"
+is "a container sees the second layer over the first" "$want" "$(layers dk:layers)"
+docker save dk:layers -o /run/dk-layers.tar
+docker image rm dk:layers > /dev/null
+docker builder prune -af > /dev/null
+docker load -i /run/dk-layers.tar > /dev/null
+is "and so once the layers are extracted from a save" "$want" "$(layers dk:layers)"
+
+# A container's writes to the image's files stay its own.
+docker run -d --name dk-cow --network none dk:layers /bin/busybox sleep 100000 > /dev/null
+docker exec dk-cow /bin/busybox sh -c 'b=/bin/busybox; echo w > /l/d/b &&
+    $b setfattr -n user.rach2 -v w /l/d/b && $b rm /l/r2 && $b mv /l/x /l/y'
+is "a container writes, removes and renames the image's files" 'w|user.rach2="w"|no r2|y' \
+    "$(docker exec dk-cow /bin/busybox sh -c 'b=/bin/busybox
+        c=$($b cat /l/d/b)
+        a=$($b getfattr -n user.rach2 /l/d/b | $b grep "^user")
+        r=$($b ls /l/r2 2> /dev/null || echo no r2)
+        echo "$c|$a|$r|$($b ls /l | $b grep "^[xy]$")"')"
+is "docker diff lists them" "C /l C /l/d C /l/d/b D /l/r2 D /l/x A /l/y" \
+    "$(docker diff dk-cow | grep ' /l' | sort -k2 | xargs)"
+is "and the image keeps its own" "$want" "$(layers dk:layers)"
+docker rm -f dk-cow > /dev/null
+
 # kept: whether the previous image and the volume are whole.
 kept() {
     [ "$(docker run --rm --network none dk:prev /bin/busybox cat /www/index.html)" = previous ] &&
@@ -321,7 +375,7 @@ if [ "${FILL:-yes}" != no ]; then
         "$(docker run --rm --network none dk:big /bin/busybox sha256sum -c /big.sum > /dev/null; echo $?)"
 fi
 
-docker image rm dk:big dk:prev "$img" > /dev/null
+docker image rm dk:big dk:prev dk:layers "$img" > /dev/null
 docker builder prune -af > /dev/null
 docker volume rm dk-vol > /dev/null
 is "docker leaves no container, image or volume" "" \
@@ -330,4 +384,5 @@ measure "store after: kib=$(($(used_k) - base_k)) inodes=$(($(inodes) - base_i))
 kill "$registry"
 wait "$registry" 2> /dev/null
 rm -rf /run/dk-registry /run/dk-registry.log /run/dk-build /run/dk-big /run/dk-big.tar \
+    /run/dk-layers /run/dk-layers.tar \
     /run/dk-peak /run/dk-cache.log /run/dk-full.log "$DOCKER_CONFIG"
