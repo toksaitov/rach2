@@ -27,4 +27,4 @@ The asynchronous worker serves one-shot poll requests and relative monotonic tim
 
 ## Tests
 
-`sh tests/system/uring/run.sh` boots the standalone i686 case. Run it with `ARCH=x86_64` for native x86-64, or with `ARCH=x86_64` and argument `i686` for a 32-bit process on that kernel. The case checks shared mappings and inherited descriptors, invalid entries, completion backpressure, ordinary and registered I/O, poll, cancellation, exit and allocation limits. Process 1 prints the result and powers off.
+`tests/run uring` boots [`tests/system/uring/check.c`](../../../../tests/system/uring/check.c) as process 1 of a machine of its own, the case of [`machine.uring.json`](../../../../tests/cases/machine.uring.json), on i686 and on x86-64; `RACH2_KERNEL=ia32` runs the 32-bit program on the x86-64 kernel. It checks shared mappings and inherited descriptors, invalid entries, completion backpressure, ordinary and registered I/O, poll, cancellation, exit and allocation limits, with a line for each part, and powers off.

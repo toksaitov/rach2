@@ -19,7 +19,7 @@
 static void require(int ok, const char *what)
 {
     if (!ok) {
-        fprintf(stderr, "overlay: %s: %s\n", what, strerror(errno));
+        fprintf(stderr, "overlay: fail: %s: %s\n", what, strerror(errno));
         reboot(RB_POWER_OFF);
         _exit(1);
     }

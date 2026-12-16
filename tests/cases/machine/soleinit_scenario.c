@@ -1,8 +1,9 @@
 /*
  * soleinit_scenario.c: judge a check that is process 1 of a RAM root of its
- * own, as the cgroup2, devbpf, fuse and containers cases have one
- * (tests/cases/machine.cgroup2.json, machine.devbpf.json, machine.fuse.json
- * and machine.containers.json).
+ * own, as the cgroup2, devbpf, fuse, containers, overlay and uring cases have
+ * one (tests/cases/machine.cgroup2.json, machine.devbpf.json,
+ * machine.fuse.json, machine.containers.json, machine.overlay.json and
+ * machine.uring.json).
  *
  * Such a check prints a line as each of its parts passes and powers the
  * machine off after the last. One that fails names what failed on a line of
@@ -87,6 +88,31 @@ static const struct sole {
       {"devices", "RUNTIME devices: ok"},
       {"refused", "RUNTIME refused: ok"},
       {"cleanup", "RUNTIME OK"}}},
+    {"machine.overlay.tmpfs",
+     "overlay: fail: ",
+     {{"lookup", "overlay: merged lookup and listing"},
+      {"copy-up", "overlay: copy-up, metadata and shared mapping"},
+      {"failed-copy", "overlay: failed copy leaves the lower file visible"},
+      {"whiteouts", "overlay: whiteouts across a remount"},
+      {"unmount", "OVERLAY OK"}}},
+    {"machine.overlay.ext2",
+     "overlay: fail: ",
+     {{"lookup", "overlay: merged lookup and listing"},
+      {"copy-up", "overlay: copy-up, metadata and shared mapping"},
+      {"failed-copy", "overlay: failed copy leaves the lower file visible"},
+      {"whiteouts", "overlay: whiteouts across a remount"},
+      {"recovery", "overlay: pending whiteout recovered on ext2"},
+      {"unmount", "OVERLAY OK"}}},
+    {"machine.uring.rings",
+     "uring: fail: ",
+     {{"queues", "uring: queues passed"},
+      {"inherited", "uring: inherited ring passed"},
+      {"files", "uring: files and registration passed"},
+      {"probe", "uring: probe passed"},
+      {"asynchronous", "uring: poll, cancel and timeout passed"},
+      {"exit", "uring: submitter's exit passed"},
+      {"wait-timeout", "uring: wait with a timeout passed"},
+      {"memory", "uring: result: pass"}}},
 };
 
 /** Wait for part `i` of `s` in the console past `*at` and report its
