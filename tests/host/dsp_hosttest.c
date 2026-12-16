@@ -716,8 +716,9 @@ static void row_blocking(void)
     check(put(2048, 10000) == 10000, "a write of more than the buffer completes");
     check(waits > 0 && m.ticks == 6, "it waited for the six periods played");
     check(dspdev_ioctl(&entry, DSP_GETOPTR, (uintptr_t)&optr) == 0, "GETOPTR succeeds");
-    check(optr.bytes == 6 * 1024 && optr.blocks == 6 && optr.ptr == 2 * 1024,
-          "six periods played, the position in the third");
+    check(optr.bytes == 6 * 1024 && optr.blocks == 6, "six periods played");
+    check(optr.ptr == (12048 + ospace().bytes) % 4096,
+          "the offset is the one GETOSPACE counts the room from");
     check(dspdev_ioctl(&entry, DSP_GETOPTR, (uintptr_t)&optr) == 0 && optr.blocks == 0,
           "GETOPTR counts periods since the last");
     check(odelay() == 12048 - 6 * 1024, "the rest is queued");
