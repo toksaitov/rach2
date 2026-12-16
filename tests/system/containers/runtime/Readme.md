@@ -44,4 +44,4 @@ After each container the check also finds its state directory and its cgroup gon
 
 ## Limits
 
-The containers run as the host's root, in no user namespace, and have no network but `lo`. Docker's networks, published ports and limits, and the fixture's `prove.sh`, which needs them, are not proved here.
+The containers run as the host's root, in no user namespace, and have no network but `lo`. Docker's networks, published ports, limits and store are proved by [the checks beside these](../docker/Readme.md).
