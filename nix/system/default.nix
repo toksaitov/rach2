@@ -30,6 +30,8 @@ let
       ../../tests/system/rdp/clients/xfce.nix
       ../../tests/system/installed-desktop/check.nix
       ../../tests/system/installed-desktop/everyday.nix
+      ../../tests/system/installed-desktop/trial.nix
+      (lib.fileset.fileFilter (file: file.hasExt "nix") ../../tests/system/lenovo-visit)
       ../../tools/nix/space.sh
       ../../utils
       ../../vendor/gnu/desktop
