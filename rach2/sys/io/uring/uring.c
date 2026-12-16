@@ -427,12 +427,42 @@ int uring_supported(uint8_t op)
            (async_available && (async_op(op) || op == URING_OP_URING_CMD));
 }
 
+/** Whether the file operation of `sqe` has a field it does not take, as
+ * Linux's io_fsync_prep and io_prep_rw judge it: a sync takes only its
+ * flag, and only a fixed read or write a buffer's index. */
+static int data_fields_bad(const struct uring_sqe *sqe)
+{
+    if (sqe->opcode == URING_OP_FSYNC) {
+        return sqe->addr || sqe->off || sqe->len || sqe->buf_index ||
+               (sqe->op_flags & ~URING_FSYNC_DATASYNC);
+    }
+    return sqe->buf_index && sqe->opcode != URING_OP_READ_FIXED &&
+           sqe->opcode != URING_OP_WRITE_FIXED;
+}
+
+/** Whether the asynchronous operation of `sqe` has a field it does not
+ * take, as Linux's io_poll_add_prep, io_timeout_prep and the preps of the
+ * removals judge it: a poll takes its events in 16 bits and no multishot,
+ * a timeout one relative timespec and no count, and a removal or a
+ * cancellation only its target's tag. */
+static int async_fields_bad(const struct uring_sqe *sqe)
+{
+    if (sqe->opcode == URING_OP_POLL_ADD) {
+        return sqe->off || sqe->addr || sqe->len || sqe->op_flags > 0xffffu;
+    }
+    if (sqe->opcode == URING_OP_TIMEOUT) {
+        return sqe->len != 1 || sqe->off || sqe->op_flags;
+    }
+    return sqe->off || sqe->len || sqe->op_flags;
+}
+
 /**
  * The error with which the ring refuses the copied entry `sqe` before it
- * runs, as Linux's io_init_req refuses one: EINVAL for a field its
- * operation does not take, EOPNOTSUPP for an operation the kernel does not
- * serve; or 0. A refused entry ends the batch unless the ring has
- * IORING_SETUP_SUBMIT_ALL (`submit`).
+ * runs, as Linux's io_init_req and the operation's prep refuse one: EINVAL
+ * for a field its operation does not take, EOPNOTSUPP for an operation the
+ * kernel does not serve; or 0. A refused entry ends the batch unless the
+ * ring has IORING_SETUP_SUBMIT_ALL (`submit`). What the entry names, its
+ * file, its buffers and its timespec, is read as it runs.
  */
 static int32_t sqe_check(const struct uring *ring, const struct uring_sqe *sqe)
 {
@@ -446,13 +476,13 @@ static int32_t sqe_check(const struct uring *ring, const struct uring_sqe *sqe)
         return -EINVAL;
     }
     if (data_op(sqe->opcode)) {
-        return (sqe->flags & ~URING_SQE_FIXED_FILE) ? -EINVAL : 0;
+        return (sqe->flags & ~URING_SQE_FIXED_FILE) || data_fields_bad(sqe) ? -EINVAL : 0;
     }
     if (sqe->flags || sqe->buf_index) {
         return -EINVAL;
     }
     if (async_available && async_op(sqe->opcode)) {
-        return 0;
+        return async_fields_bad(sqe) ? -EINVAL : 0;
     }
     if (sqe->opcode == URING_OP_NOP) {
         return sqe->op_flags ? -EINVAL : 0;

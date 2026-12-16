@@ -267,9 +267,6 @@ static int32_t prepare_poll(struct uring_pending *req, const struct uring_sqe *s
     struct eventfd *event;
     int32_t rc;
 
-    if (sqe->off || sqe->addr || sqe->len || sqe->op_flags > 0xffffu) {
-        return -EINVAL;
-    }
     req->kept = fd_keep(current_proc->fds, sqe->fd, &req->entry, &rc);
     if (!req->kept) {
         return rc;
@@ -295,9 +292,6 @@ static int32_t prepare_timeout(struct uring_pending *req, const struct uring_sqe
 {
     int64_t ts[2];
 
-    if (sqe->len != 1 || sqe->off || sqe->op_flags) {
-        return -EINVAL;
-    }
     if (sqe->addr != (uintptr_t)sqe->addr || (in_compat_syscall() && sqe->addr > 0xffffffffu) ||
         copy_from_user(ts, (const void __user *)(uintptr_t)sqe->addr, sizeof(ts)) != 0) {
         return -EFAULT;
@@ -319,9 +313,6 @@ int32_t uring_async_submit(struct uring *ring, const struct uring_sqe *sqe, int 
                           : sqe->opcode == URING_OP_TIMEOUT_REMOVE ? URING_OP_TIMEOUT
                                                                    : 0;
 
-        if (sqe->off || sqe->len || sqe->op_flags) {
-            return -EINVAL;
-        }
         return cancel(ring, sqe->addr, op);
     }
     if (!worker) {

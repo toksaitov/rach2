@@ -497,10 +497,7 @@ int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe)
         return -EBADF;
     }
     if (sqe->opcode == URING_OP_FSYNC) {
-        rc = sqe->addr || sqe->off || sqe->len || sqe->buf_index ||
-                     (sqe->op_flags & ~URING_FSYNC_DATASYNC)
-                 ? -EINVAL
-                 : fd_ring_sync(entry, (sqe->op_flags & URING_FSYNC_DATASYNC) != 0);
+        rc = fd_ring_sync(entry, (sqe->op_flags & URING_FSYNC_DATASYNC) != 0);
     } else if (sqe->op_flags) {
         rc = -EOPNOTSUPP;
     } else if (sqe->addr != (uintptr_t)sqe->addr ||
@@ -508,8 +505,6 @@ int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe)
         rc = -EFAULT;
     } else if (sqe->opcode == URING_OP_READ_FIXED || sqe->opcode == URING_OP_WRITE_FIXED) {
         rc = fixed_rw(res, entry, sqe);
-    } else if (sqe->buf_index) {
-        rc = -EINVAL;
     } else {
         rc = fd_ring_rw(entry, (uintptr_t)sqe->addr, sqe->len, (int64_t)sqe->off,
                         sqe->opcode == URING_OP_WRITE || sqe->opcode == URING_OP_WRITEV,
