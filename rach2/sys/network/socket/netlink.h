@@ -21,10 +21,11 @@ struct netdev_link_args;
  * caches.
  *
  * The socket answers the dump requests RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE,
- * RTM_GETNEIGH, RTM_GETRULE (Linux's three rules), RTM_GETQDISC (`noqueue` on
- * each interface) and RTM_GETNETCONF; and, for one object, RTM_GETLINK by an
- * interface's index or name, RTM_GETROUTE for a destination (`ip route get`)
- * and RTM_GETNETCONF by an index; RTM_GETNEIGH of the family AF_BRIDGE lists
+ * RTM_GETNEIGH, RTM_GETRULE (the rules of the caller's network namespace,
+ * rule.h), RTM_GETQDISC (`noqueue` on each interface) and RTM_GETNETCONF;
+ * and, for one object, RTM_GETLINK by an interface's index or name,
+ * RTM_GETROUTE for a destination (`ip route get`) and RTM_GETNETCONF by an
+ * index; RTM_GETNEIGH of the family AF_BRIDGE lists
  * the bridges' forwarding databases. The changes RTM_NEWLINK and RTM_SETLINK
  * (an interface up or down, its MTU, link mode and operstate, the station
  * address of one a kind made, and with IFLA_MASTER the bridge it is a port

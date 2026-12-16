@@ -27,7 +27,6 @@
 #include "../../mm/kheap.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
-#include "../../proc/ns.h"
 #include "../../proc/wait_queue.h"
 #include "../../timer.h"
 
