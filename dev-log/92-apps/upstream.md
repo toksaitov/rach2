@@ -90,6 +90,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: reproduce with the matching Qt on Ubuntu and check a newer VideoLAN build before reporting the generated QML fault.
 
+## VLC's Wayland shared-memory output leaves the window transparent beside the picture
+
+* Project: VideoLAN's Ubuntu 26.04 VLC 4.0.0 RC1, revision r113292. The source tarball has SHA-256 `ec097f83b6c9c699bd522b0ac2abd4ef04efc38b90f2409c6d88173bebd9996a`.
+* Fails: `modules/video_output/wayland/shm.c:174` sizes the Wayland viewport to the fitted picture and leaves the rest of the window's video area undrawn. It also discards the placement's offsets. The Qt interface's transparent surface puts the controls over whatever is behind the window in that area.
+* Found: 2026-12-16 in the milestone 92 user test on the Linux reference guest in QEMU. Reproduced on the installed Rach2 desktop in QEMU.
+* Reproduction: open the user test's `clip.mp4` in VLC with `--vout=wl_shm`, then resize the window to a different aspect ratio. A 4:3 picture exposes the same area in full screen on a widescreen display.
+* Evidence: [issue #6303](https://github.com/toksaitov/rach2/issues/6303) records the first window, the maximized window and reopening the clip. The file manager and Firefox showed through the borders.
+* Rach2: `nix/apps/vlc/letterbox.c` adds a video output that fills the whole window with the fitted picture and black borders, using the vendor's VLC binaries as supplied.
+* Status: unreported.
+* Next: check the current Wayland output before sending a report to VideoLAN.
+
 ## pam_systemd treats an empty default ambient set as none given
 
 * Project: systemd 262.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `BNL7ah1mtw4G94Sbuj9RL7/XDliI3lZFi0XBeQcMtqg=` in base64.
