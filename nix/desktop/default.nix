@@ -400,6 +400,13 @@ in
           "xdg/rach2-xfce/menus/xfce-settings-manager.menu".source = settingsMenu;
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml".source =
             defaults + "/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml";
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-terminal.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!-- Lighten both blues for contrast on the terminal's black background. -->
+            <channel name="xfce4-terminal" version="1.0">
+              <property name="color-palette" type="string" value="#000000;#aa0000;#00aa00;#aa5500;#5c85d6;#aa00aa;#00aaaa;#aaaaaa;#555555;#ff5555;#55ff55;#ffff55;#8bb5ff;#ff55ff;#55ffff;#ffffff"/>
+            </channel>
+          '';
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml".text = ''
             <?xml version="1.0" encoding="UTF-8"?>
             <!-- The theme of a new account: Rach2, which the GNU root's

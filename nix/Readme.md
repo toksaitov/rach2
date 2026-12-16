@@ -54,6 +54,8 @@ Alt+Shift moves to the next keyboard, of US, Russian and Kyrgyz. The menu's Lang
 
 The dock's launcher hints follow the session's language, with Russian where Kyrgyz is missing. Xfce keeps all translations in new launcher copies and restores them to older copies of system entries that still match their source. The order and settings of the buttons stay as the account set them.
 
+The terminal's default palette uses lighter blues for text on black. A palette chosen in the terminal's preferences takes precedence for that account.
+
 A double click in the file manager opens a PDF in Firefox; a document, Microsoft's among them, in LibreOffice where its module is added; a video or a sound in VLC where its module is added, and otherwise in mpv, which plays in one window; an archive in File Roller, which lists its files; a text or a script in Mousepad; and a folder in the file manager. An executable file, an AppImage among them, runs instead. These are `xdg.mime.defaultApplications` in `desktop/default.nix`. A type they do not name takes the default of the type it descends from, as C source takes text's, unless a program's entry names it, as Calc's names CSV. mpv is set to draw in software where there is no GPU, which it otherwise refuses with a black picture.
 
 ### Vendors' programs
