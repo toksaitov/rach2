@@ -4,13 +4,15 @@
  * (tests/cases/machine.tailscale.json).
  *
  * The guest is the metal kernel with the rach2-tailscale image and a USB
- * stick that keeps the node's identity. Its network is restricted: it reaches
- * the control server and the relay of the `tailnet` service and nothing else.
+ * stick that keeps the node's identity. It reaches the control server and
+ * the relay of the `tailnet` service through QEMU's TCP forwards.
  * A login goes from the client machine to a peer's port on the host, and from
- * that peer through the relay and the guest's node to Dropbear. Port `direct`
- * is QEMU's own forward to Dropbear, by which the scenario writes the stick
- * and reads the guest's log; no assertion takes a login there for a pass.
+ * that peer through Tailscale to Dropbear. The direct case also reaches the
+ * allowed peer through QEMU's host alias and checks the UDP data counters.
+ * Port SETUP is QEMU's own forward to Dropbear, used to write the stick and
+ * read the guest's log.
  */
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +34,7 @@
 #define LOGIN_SERVER "https://10.0.2.100:443"
 
 /* The case's local ports, by their index in the manifest. */
-enum port { DIRECT, CONTROL, RELAY, ADMIN, ALLOWED, DENIED, PORTS };
+enum port { SETUP, CONTROL, RELAY, ADMIN, ALLOWED, DENIED, UDP, PORTS };
 
 /* What the steps share. */
 struct ts_case {
@@ -44,6 +46,7 @@ struct ts_case {
     char boot_id[128]; /* the boot_id last read through the allowed peer */
     unsigned runs;     /* the host tools run, to name their evidence */
     const char *shell; /* the client's script the next login runs in, or NULL */
+    int udp;           /* the case requires a direct Tailscale path */
 };
 
 /** Give a name of its own to the evidence of a tool run for `what`. */
@@ -67,7 +70,7 @@ static const char *said(const struct net_run *r, char *buf, size_t size)
 static void direct(struct ts_case *s, const char *command, const char *input, struct net_run *r)
 {
     char name[64];
-    char *argv[] = {NET_SSH,          NET_SSH_KEY(s->key), "-T", "-p", s->port[DIRECT],
+    char *argv[] = {NET_SSH,          NET_SSH_KEY(s->key), "-T", "-p", s->port[SETUP],
                     "root@127.0.0.1", (char *)command,     NULL};
 
     net_ssh_input(&s->u, argv, input, evidence(s, "direct", name), r);
@@ -167,9 +170,15 @@ static int same_node(struct ts_case *s, unsigned *count)
 static void tailnet(struct ts_case *s, char *ca, char *authkey, size_t size)
 {
     char dir[4096], *end;
-    char *args[] = {
-        "serve",         dir, s->port[CONTROL], s->port[RELAY], s->port[ADMIN], s->port[ALLOWED],
-        s->port[DENIED], NULL};
+    char *args[] = {"serve",
+                    dir,
+                    s->port[CONTROL],
+                    s->port[RELAY],
+                    s->port[ADMIN],
+                    s->port[ALLOWED],
+                    s->port[DENIED],
+                    s->udp ? s->port[UDP] : NULL,
+                    NULL};
     struct etude_case_service *service;
     struct etude_termination ended;
 
@@ -199,12 +208,18 @@ static void enrol(struct ts_case *s)
     net_step(&s->u, "boot");
     net_boot(&s->b, &s->u, "guest", 1, NULL);
     net_step(&s->u, "stick");
-    answered(s, DIRECT);
-    set_up(s, "the node's first start",
-           "until [ -s " STATE "/ssh/dropbear_rsa_host_key ]; do sleep 1; done", NULL);
+    answered(s, SETUP);
+    if (s->udp) {
+        set_up(s, "isolating the IPv4 link", "echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6",
+               NULL);
+    } else {
+        set_up(s, "the node's first start",
+               "until [ -s " STATE "/ssh/dropbear_rsa_host_key ]; do sleep 1; done", NULL);
+    }
     snprintf(command, sizeof(command),
-             "tailscale-node stop; mount -t %s -o umask=177 \"$(findfs LABEL=RACH2)\" " VOLUME
-             " && cat > " STATE "/ca.pem",
+             "tailscale-node stop; until dev=$(findfs LABEL=RACH2); do sleep 1; done; "
+             "mount -t %s -o umask=177 \"$dev\" " VOLUME " && mkdir -p " STATE " && cat > " STATE
+             "/ca.pem",
              type);
     set_up(s, "writing the CA", command, ca);
     set_up(s, "writing the auth key", "cat > " STATE "/authkey", authkey);
@@ -214,7 +229,11 @@ static void enrol(struct ts_case *s)
            NULL);
 
     net_step(&s->u, "enrol");
-    answered(s, ALLOWED);
+    if (s->udp)
+        set_up(s, "enrolling the node",
+               "until grep -q 'node: logged in as' " LOG "; do sleep 1; done", NULL);
+    else
+        answered(s, ALLOWED);
     ask(s, "/nodes", NULL, &r);
     net_copy_line(r.out, s->node, sizeof(s->node));
     net_assert(&s->u, "enrolled", s->node[0] != '\0' && net_count(r.out, " ") == 1,
@@ -299,7 +318,13 @@ static void outbound(struct ts_case *s)
 }
 
 /* The bytes of the copy each way, 16 MiB. */
-#define COPY "16777216"
+#define COPY_BYTES      16777216
+#define COPY_STRING_(n) #n
+#define COPY_STRING(n)  COPY_STRING_(n)
+#define COPY_LENGTH     COPY_STRING(COPY_BYTES)
+#define COPY_TEMP       "f=; trap '[ -z \"$f\" ] || rm -f \"$f\"' EXIT; f=$(mktemp) || exit 1; "
+#define COPY_SIZE       "[ \"$(wc -c < \"$f\")\" -eq " COPY_LENGTH " ]"
+#define COPY_RANDOM     "head -c " COPY_LENGTH " /dev/urandom > \"$f\" && " COPY_SIZE
 
 /** Say whether the first lines of `a` and `b` begin with the same SHA-256,
  * 64 hexadecimal digits, and give the first in `sum`. */
@@ -323,10 +348,8 @@ static const char *next_line(const char *text)
 
 /**
  * Copy 16 MiB of random bytes each way through the allowed peer and compare
- * the SHA-256 that each end takes: the client machine makes the bytes it
- * sends and sums them as they go, through a FIFO beside the session, and
- * sums what comes down; the guest sums what it takes and what it sends.
- * Only the sums cross the client's console channel.
+ * the SHA-256 that each end takes. The sending end checks the file size
+ * before it sums the file. Only the sums cross the client's console channel.
  */
 static void copy(struct ts_case *s)
 {
@@ -334,24 +357,101 @@ static void copy(struct ts_case *s)
     char sum[80], line[160];
 
     net_step(&s->u, "copy");
-    s->shell = "f=/tmp/etude-copy.$$; rm -f $f $f.sum; mkfifo $f || exit 1; "
-               "sha256sum < $f > $f.sum & "
-               "head -c " COPY " /dev/urandom | tee $f | \"$@\"; s=$?; "
-               "wait; cat $f.sum; rm -f $f $f.sum; exit $s";
+    s->shell = COPY_TEMP COPY_RANDOM " && sha256sum < \"$f\" && \"$@\" < \"$f\"";
     login(s, ALLOWED, "known", 0, "sha256sum", &r);
     net_assert(&s->u, "copy-up", net_exited0(&r) && same_sum(r.out, next_line(r.out), sum),
                "the guest's and the client's sums differ: %s", said(&r, line, sizeof(line)));
     net_run_free(&r);
-    s->shell = "\"$@\" | sha256sum";
-    login(s, ALLOWED, "known", 0,
-          "head -c " COPY " /dev/urandom > /tmp/down && sha256sum < /tmp/down >&2 && "
-          "cat /tmp/down; s=$?; rm -f /tmp/down; exit $s",
+    s->shell = COPY_TEMP "\"$@\" > \"$f\" && " COPY_SIZE " && sha256sum < \"$f\"";
+    login(s, ALLOWED, "known", 0, COPY_TEMP COPY_RANDOM " && sha256sum < \"$f\" >&2 && cat \"$f\"",
           &r);
     s->shell = NULL;
+    sum[0] = '\0';
     net_assert(&s->u, "copy-down", net_exited0(&r) && same_sum(r.err, r.out, sum),
                "the guest's sum [%s] is not the client's [%s]",
                net_copy_line(r.err, line, sizeof(line)), sum);
     net_run_free(&r);
+}
+
+/* WireGuard data counters from the RAM guest, excluding discovery. */
+struct transport {
+    uint64_t in_packets, out_packets, in_bytes, out_bytes;
+    uint64_t relay_in, relay_out;
+};
+
+/** Read the direct IPv4 data and DERP packet counters into `*t`. */
+static void counters(struct ts_case *s, struct transport *t)
+{
+    struct net_run r;
+
+    direct(s,
+           "tailscale metrics print | awk '"
+           "/^tailscaled_inbound_packets_total\\{path=\"direct_ipv4\"\\} / {ip=$2} "
+           "/^tailscaled_outbound_packets_total\\{path=\"direct_ipv4\"\\} / {op=$2} "
+           "/^tailscaled_inbound_bytes_total\\{path=\"direct_ipv4\"\\} / {ib=$2} "
+           "/^tailscaled_outbound_bytes_total\\{path=\"direct_ipv4\"\\} / {ob=$2} "
+           "/^tailscaled_inbound_packets_total\\{path=\"derp\"\\} / {ir=$2} "
+           "/^tailscaled_outbound_packets_total\\{path=\"derp\"\\} / {or=$2} "
+           "END {if (ip==\"\" || op==\"\" || ib==\"\" || ob==\"\" || ir==\"\" || or==\"\") exit 1; "
+           "print ip, op, ib, ob, ir, or}'",
+           NULL, &r);
+    if (net_ok(&s->u) &&
+        (!net_exited0(&r) ||
+         sscanf(r.out, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64,
+                &t->in_packets, &t->out_packets, &t->in_bytes, &t->out_bytes, &t->relay_in,
+                &t->relay_out) != 6))
+        net_fail(&s->u, "the guest did not report its Tailscale data counters");
+    net_run_free(&r);
+}
+
+/** Find the allowed peer's direct endpoint, establish SSH, and judge the
+ * copy against the changes in the guest's WireGuard data counters. */
+static void direct_copy(struct ts_case *s)
+{
+    struct net_run r;
+    struct transport before = {0}, after = {0};
+    char peer[64], command[128], endpoint[48], line[160];
+    int held;
+
+    net_step(&s->u, "direct-before");
+    ask(s, "/peer", NULL, &r);
+    net_copy_line(r.out, peer, sizeof(peer));
+    net_run_free(&r);
+    snprintf(command, sizeof(command), "tailscale ping --c=10 %s", peer);
+    snprintf(endpoint, sizeof(endpoint), "via 10.0.2.2:%s ", s->port[UDP]);
+    direct(s, command, NULL, &r);
+    held = net_exited0(&r) && strstr(r.out, endpoint) != NULL;
+    net_assert(&s->u, "direct-before", held, "expected %sbut got [%s]", endpoint,
+               said(&r, line, sizeof(line)));
+    net_run_free(&r);
+    if (!held)
+        net_fail(&s->u, "the direct path did not come up");
+    login(s, ALLOWED, "known", 1, "true", &r);
+    if (net_ok(&s->u) && !net_exited0(&r))
+        net_fail(&s->u, "the allowed peer could not log in: %s", said(&r, line, sizeof(line)));
+    net_run_free(&r);
+    counters(s, &before);
+
+    copy(s);
+
+    net_step(&s->u, "direct-after");
+    counters(s, &after);
+    snprintf(command, sizeof(command), "tailscale status | grep -F 'direct 10.0.2.2:%s,'",
+             s->port[UDP]);
+    direct(s, command, NULL, &r);
+    net_assert(&s->u, "direct-after", net_exited0(&r), "the connection is no longer direct");
+    net_run_free(&r);
+    held = after.in_packets > before.in_packets && after.out_packets > before.out_packets &&
+           after.in_bytes >= before.in_bytes && after.in_bytes - before.in_bytes >= COPY_BYTES &&
+           after.out_bytes >= before.out_bytes &&
+           after.out_bytes - before.out_bytes >= COPY_BYTES && after.relay_in == before.relay_in &&
+           after.relay_out == before.relay_out;
+    net_assert(&s->u, "direct-data", held,
+               "direct UDP packets: in %" PRIu64 ", out %" PRIu64 "; DERP packets: in %" PRIu64
+               ", out %" PRIu64,
+               after.in_packets >= before.in_packets ? after.in_packets - before.in_packets : 0,
+               after.out_packets >= before.out_packets ? after.out_packets - before.out_packets : 0,
+               after.relay_in - before.relay_in, after.relay_out - before.relay_out);
 }
 
 /** Run `command`, which ends the machine, wait for its end and require it to
@@ -454,15 +554,20 @@ int etude_scenario(struct etude_case *c)
 
     memset(&s, 0, sizeof(s));
     net_case(&s.u, c);
+    s.udp = strcmp(etude_case_id(c), "machine.tailscale.direct-copy") == 0;
     for (i = 0; i < PORTS; i++)
         snprintf(s.port[i], sizeof(s.port[i]), "%u", etude_port(c, i));
     net_key(&s.u, "demo-key", s.key, sizeof(s.key));
     enrol(&s);
-    peers(&s);
-    outbound(&s);
-    copy(&s);
-    restarts(&s);
-    lost(&s);
+    if (s.udp) {
+        direct_copy(&s);
+    } else {
+        peers(&s);
+        outbound(&s);
+        copy(&s);
+        restarts(&s);
+        lost(&s);
+    }
     net_step(&s.u, "power-off");
     end_guest(&s, "poweroff", ETUDE_END_SHUTDOWN);
     net_assert(&s.u, "power-off", 1, "");
