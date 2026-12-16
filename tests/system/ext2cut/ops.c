@@ -1199,15 +1199,16 @@ static struct {
 #define NOPS ((int)(sizeof(OPS) / sizeof(OPS[0])))
 
 /** Leave in the draw only the operations that `cut.only=`, a list joined
- * by commas, names, when the kernel's arguments give it. */
+ * by commas, names, when the kernel's arguments give it; the last such
+ * argument counts, as `opt` takes it. */
 static void only(void)
 {
-    char *list = strstr(cmdline, "cut.only="), name[16];
+    const char *list = word("cut.only=");
+    char name[16];
     int i, n;
 
     if (list == NULL)
         return;
-    list += strlen("cut.only=");
     for (i = 0; i < NOPS; i++) {
         const char *at = list;
         int named = 0;
