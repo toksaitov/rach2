@@ -100,8 +100,10 @@ The images are written under `build/images/`, or `build/x86_64/images/` for x86-
 | `cred-persist-test` | the disk of `cred-persist` | `creddisk` and the two files it replaces |
 | `shutdown-test` | the disk of `shutdown` | BusyBox, a set-user-ID `su`, `init-shell`, a test account |
 | `doom-test` | the disk of `doom` | BusyBox, `init-shell`, Doom and its WAD when the tree has one |
-| `cgroup2-test` | the RAM root of `cgroup2` | `cgroup2-guest` as `/sbin/init` |
+| `cgroup2-test`, `cgroup2-limits-test` | the RAM roots of `cgroup2` | `cgroup2-guest` or `cgroup2-limits-guest` as `/sbin/init` |
 | `devbpf-test` | the RAM root of `devbpf` | `devbpf-guest` as `/sbin/init` |
+| `fuse-test`, `fuse-cache-test` | the RAM roots of `fuse` | `fuse-guest` or `fuse-cache-guest` as `/sbin/init` |
+| `containers-test` | the RAM root of `containers` | `containers-guest` as `/sbin/init`, runc, and the containers' root with `containers-probe` |
 | `oom-test` | the RAM root of `machine.memory.oom-two-users` | `oompressure-guest` as `/sbin/init` and as the accounts' shell, and Dropbear |
 | `login-test-strict`, `login-test-shell` | the two RAM roots of `login` | one system, with `init-login` or `init-shell`, and no `/bin/login` |
 | `krffsvol-test` | the volume of `krffsmount` and `krffscheck` | three files, one in a directory |
