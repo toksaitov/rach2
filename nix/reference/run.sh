@@ -214,7 +214,11 @@ case $command in
         for word; do
             line="$line '$(printf '%s' "$word" | sed "s/'/'\\\\''/g")'"
         done
-        guest "systemd-run -q --user --machine=desktop@ --collect -- \
+        # The unit lasts while any of its processes do, so that a launcher
+        # that exits once its program has started, as Code's does, does not
+        # take the program down with it.
+        guest "systemd-run -q --user --machine=desktop@ --collect \
+            -p ExitType=cgroup -- \
             /run/current-system/sw/bin/bash -lc 'exec \"\$@\"' app $line" < /dev/null
         ;;
     shot)
