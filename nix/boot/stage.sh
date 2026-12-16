@@ -10,7 +10,8 @@
 # DATA/nix with `nix copy`, which takes the options after DATA: `--from
 # http://MAC:8093` takes it from the package cache, and with no option it
 # comes from this machine's own store. It then makes GENERATION the first of
-# the system profile, makes DATA/home, and builds the root image
+# the system profile, pins it as the running generation (rach2-generation(8)),
+# makes DATA/home, and builds the root image
 # DATA/nixos/root.ext2 that starts it, with mkroot.sh and the nix-init program
 # NIX-INIT. The image gets the time zone of the system this runs on, the GNU
 # root on an installed machine, unless NIX_ROOT_ZONE names another. What is
@@ -47,5 +48,11 @@ profiles=$data/nix/var/nix/profiles
     ln -sfn "$generation" "$profiles/system-1-link"
     ln -sfn system-1-link "$profiles/system"
 }
+# The pin is of its own, since the profile's links may go, and a profile that
+# was here keeps the links it had. mkroot.sh writes every file system to the
+# disk before it gives the image its name, so no image is there without it.
+pins=$data/nix/var/nix/gcroots/rach2
+mkdir -p "$pins"
+ln -sfn "$generation" "$pins/running"
 sh "$here/mkroot.sh" "$init" "$generation" "$image" "${NIX_ROOT_SIZE:-4G}"
 echo "stage: $data: starts $generation"

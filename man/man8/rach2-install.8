@@ -1008,7 +1008,8 @@ the tree's
 .Pa nix/boot/stage.sh
 copies a generation's closure from the package cache into
 .Pa /data/nix ,
-makes it the first of the system profile, and builds the image
+makes it the first of the system profile, pins it against Nix's garbage
+collector, and builds the image
 .Pa /data/nixos/root.ext2
 that starts it, with the nix-init program that
 .Ql make ARCH=x86_64 nix-init
