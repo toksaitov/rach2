@@ -2217,9 +2217,10 @@ $(ETUDE_SCENARIO_DISK): krffs/manifests/etude-scenario.manifest $(MKDISK) \
 # the loopback by a FreeRDP client with a screen, a sound card and a microphone
 # in memory: the logons it takes and those it refuses, input and the Russian
 # and Kyrgyz layouts, the clipboard, sound, the microphone, a resize, each
-# codec, a backlog, a slow link, and a session kept through lost, replaced and
-# ended connections. It is the case of tests/cases/host.rdp.json, which etude
-# runs. rdp/Makefile builds the programs, and with them the pinned FreeRDP.
+# codec, widths that are no multiple of 32, a backlog, a slow link, and a
+# session kept through lost, replaced and ended connections. It is the case of
+# tests/cases/host.rdp.json, which etude runs. rdp/Makefile builds the programs,
+# and with them the pinned FreeRDP.
 RDP_PROGRAMS = $(addprefix build/rdp/,rdpd rdp-cred rdp-session rdp-connection rdp-probe rdp-relay)
 $(call together,$(RDP_PROGRAMS)): ask-the-sub-make | preflight
 	@$(MAKE) --no-print-directory -C rdp server probe
