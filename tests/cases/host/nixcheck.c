@@ -26,6 +26,7 @@ static const struct script {
     const char *suite, *path, *made, *says;
 } scripts[] = {
     {"nix-boot", "nix/boot/check.py", NULL, "check"},
+    {"nix-release", "nix/boot/release_check.py", NULL, "check"},
     {"nix-systemd", "tests/system/systemd/check.py", "build/nix/console.disk", "systemd"},
     {"nix-generations", "tests/system/generations/check.py", "build/nix/generations",
      "generations"},

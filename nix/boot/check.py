@@ -121,7 +121,7 @@ class Machine:
         self.build()
 
     def build(self):
-        """Make the disk: the installer's, with the data partition after it."""
+        """Make the disk, with a root image and four generations on it."""
         data = os.path.join(self.work, "data")
         bin_dir = data + TOOLS + "/bin"
         os.makedirs(bin_dir)
@@ -142,6 +142,11 @@ class Machine:
             f.write("size=64M\ndir /var/lib/kept\nfile /etc/machine-id\n")
         run("sh", os.path.join(REPO, "nix/boot/mkroot.sh"), NIX_INIT, GEN["g1"],
             data + IMAGE, "48M")
+        self.lay(data)
+
+    def lay(self, data):
+        """Make the disk: the installer's, with a data partition after it that
+        holds the directory `data`, which is removed."""
         part = os.path.join(self.work, "data.ext2")
         run("mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-L", "Rach2 data",
             "-O", PROFILE, "-E", "root_owner=0:0", "-d", data, part, "%dM" % DATA_MIB)
@@ -161,6 +166,10 @@ class Machine:
         run("debugfs", "-w", "-R", "sif /sbin/e2fsck mode 0100755",
             "%s?offset=%d" % (self.disk, int(root.group(1)) * 512))
         self.put_data(part)
+
+    def wiring(self):
+        """QEMU's options for the machine's disk and what else it has."""
+        return ["-drive", "file=%s,format=raw,if=ide" % self.disk]
 
     def get_data(self):
         """Copy the data partition out; returns the file."""
@@ -184,7 +193,7 @@ class Machine:
         self.qemu = subprocess.Popen(
             ["qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", accel,
              "-cpu", "host" if accel == "kvm" else "max", "-m", "1G", "-smp", "2",
-             "-drive", "file=%s,format=raw,if=ide" % self.disk, "-serial", "stdio"],
+             *self.wiring(), "-serial", "stdio"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.heard = time.monotonic()
         threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
