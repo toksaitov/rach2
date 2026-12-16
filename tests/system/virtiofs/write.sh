@@ -49,10 +49,12 @@ finish()
 {
     [ -n "$work" ] || return 0
     [ -z "$qemu_pid" ] || kill "$qemu_pid" 2> /dev/null || :
-    for state in "$work"/one "$work"/two; do
-        [ -d "$state" ] && sh "$share" stop "$state"
-    done
     [ -z "$writer" ] || kill "$writer" 2> /dev/null || :
+    stopped=0
+    for state in "$work"/one "$work"/two; do
+        [ ! -d "$state" ] || sh "$share" stop "$state" || stopped=1
+    done
+    [ "$stopped" -eq 0 ] || fail "keeping share state in $work"
     rm -rf "$work"
 }
 writer=

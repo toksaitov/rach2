@@ -34,9 +34,11 @@ finish()
     for pid in "$work"/*.qemu; do
         [ -f "$pid" ] && kill "$(cat "$pid")" 2> /dev/null || :
     done
+    stopped=0
     for state in "$work"/share-*; do
-        [ -d "$state" ] && sh "$share" stop "$state"
+        [ ! -d "$state" ] || sh "$share" stop "$state" || stopped=1
     done
+    [ "$stopped" -eq 0 ] || fail "keeping share state in $work"
     [ -z "$mark" ] || nix-store --delete "$mark" > /dev/null 2>&1 || :
     chmod -R u+w "$work" 2> /dev/null || :
     rm -rf "$work"

@@ -31,7 +31,10 @@ cd "$(dirname "$0")/../../.."
 repo=$PWD
 
 work=
-trap 'if [ -n "$work" ]; then sh tools/etude/virtiofs/share.sh stop "$work/share"; rm -rf "$work"; fi' EXIT
+trap 'if [ -n "$work" ]; then
+    sh tools/etude/virtiofs/share.sh stop "$work/share" || fail "keeping share state in $work"
+    rm -rf "$work"
+fi' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
