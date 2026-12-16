@@ -65,21 +65,26 @@ def reject_other_interface(machine):
     count = r"ip saddr 100\.64\.0\.0/10.*counter packets (\d+).*drop"
     before = re.search(count, machine.do(rule))
     require(before, "missing the tailnet source drop rule")
-    machine.do("ip netns add site && ip link add site-in address 02:00:00:00:00:01 "
-               "type veth peer name site-out netns site && "
-               "ip addr add 192.0.2.1/24 dev site-in && ip link set site-in up && "
-               "ip -n site addr add 100.65.0.1/32 dev site-out && ip -n site link set site-out up && "
-               "ip -n site route add 192.0.2.1/32 dev site-out && "
-               "ip -n site neigh add 192.0.2.1 lladdr 02:00:00:00:00:01 nud permanent dev site-out")
+    machine.do("unshare -n sh -c 'echo ready >/run/tailnet-site-pid; exec sleep infinity' & "
+               "site=$!; until test -s /run/tailnet-site-pid; do kill -0 $site || break; sleep 1; done; "
+               "test -s /run/tailnet-site-pid")
     try:
+        machine.do("ip link add site-in address 02:00:00:00:00:01 type veth peer name site-out && "
+                   "ip link set site-out netns $site && "
+                   "ip addr add 192.0.2.1/24 dev site-in && ip link set site-in up")
+        machine.do("nsenter -t $site -n ip addr add 100.65.0.1/32 dev site-out && "
+                   "nsenter -t $site -n ip link set site-out up && "
+                   "nsenter -t $site -n ip route add 192.0.2.1/32 dev site-out && "
+                   "nsenter -t $site -n ip neigh add 192.0.2.1 lladdr 02:00:00:00:00:01 "
+                   "nud permanent dev site-out")
         send = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
                 "s.sendto(b'site', ('192.0.2.1', 5333))")
-        machine.do("ip netns exec site python3 -c " + shlex.quote(send))
+        machine.do("nsenter -t $site -n python3 -c " + shlex.quote(send))
         after = re.search(count, machine.do(rule))
         require(after and int(after[1]) == int(before[1]) + 1,
                 "the tailnet source did not hit the site link drop rule")
     finally:
-        machine.do("ip link del site-in; ip netns del site")
+        machine.do("ip link del site-in; kill $site; wait $site; rm -f /run/tailnet-site-pid", None)
 
 
 def check(machine, work):
@@ -113,8 +118,6 @@ def check(machine, work):
         require("lookup 52" in rules and "fwmark 0x80000/0xff0000" in rules, f"{family} rules: {rules}")
     machine.do(f"ip -color=never route get {peer} | grep -q 'dev tailscale0'")
     machine.do(f"ip -color=never route get {peer} mark 0x80000 | grep -q 'dev eth0'")
-    if not machine.direct:
-        reject_other_interface(machine)
     machine.do(SITE_LOOKUP)
     machine.do(f"curl -fsS http://{peer}/ | grep -Fx 'hello from the tailnet'")
     machine.do("getent ahostsv4 allowed.tailnet.test")
@@ -132,7 +135,7 @@ def check(machine, work):
     machine.do("install -d -m 700 /root/.ssh")
     machine.put("/root/.ssh/authorized_keys", key.with_suffix(".pub").read_bytes())
     machine.do("systemctl restart sshd")
-    host_key = machine.do("cat /etc/ssh/ssh_host_ed25519_key.pub")
+    host_key = machine.do("cat /var/lib/rach2/ssh/ssh_host_ed25519_key.pub")
     key_line = re.search(r"(?m)^ssh-ed25519 [A-Za-z0-9+/=]+", host_key)
     require(key_line, host_key)
     (work / "known_hosts").write_text(f"installed {key_line.group()}\n")
@@ -149,16 +152,20 @@ def check(machine, work):
                                  capture_output=True, text=True, check=False)
         require(refused.returncode != 0, "SSH accepted the denied peer")
         machine.do("journalctl -b -u tailscaled --no-pager | grep -F 'Drop: TCP{' | grep -F 'no rules matched'")
+        reject_other_interface(machine)
+        print("tailscale-installed: denied peer and site-link source", flush=True)
     machine.do("ip link set eth0 down && ip -4 addr flush dev eth0 scope global && "
                "! ip -4 addr show dev eth0 scope global | grep -q 'inet '")
     machine.do("ip link set eth0 up && systemctl restart dhcpcd")
     machine.do(f"tailscale ping --c=20 --until-direct=false {peer}")
     machine.do(SITE_LOOKUP + " && getent ahostsv4 allowed.tailnet.test")
     require(output(*remote) == boot, "SSH failed after reacquiring the lease")
+    print("tailscale-installed: lease reacquired", flush=True)
     machine.do("systemctl restart tailscaled")
     machine.do(f"tailscale ping --c=20 --until-direct=false {peer}")
     require(output(TAILNET, "ask", str(admin), "/nodes") == node, "the node identity changed")
     require(output(*remote) == boot, "SSH failed after daemon restart")
+    print("tailscale-installed: original node after daemon restart", flush=True)
     machine.checked()
     machine.do("rach2-bootctl commit")
     machine.reboot()
