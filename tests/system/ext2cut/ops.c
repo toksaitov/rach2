@@ -277,6 +277,44 @@ static void unsync(int k)
     }
 }
 
+/** Whether object `j` is `k` or lies in directory `k`. */
+static int below(int j, int k)
+{
+    for (; j >= 0; j = obj[j].parent)
+        if (j == k)
+            return 1;
+    return 0;
+}
+
+/** Before object `k`, whose entry was `was`, takes the name its entry holds
+ * now, tell the host where each synced file at or below it goes. */
+static void moving(int k, const struct obj *was)
+{
+    struct obj now = obj[k];
+    char p[192], q[192];
+    int j;
+
+    for (j = 0; j < MAXOBJ; j++) {
+        if (!obj[j].kind || obj[j].kind == 'd' || !obj[j].synced || !below(j, k))
+            continue;
+        obj[k] = *was;
+        path(j, p, sizeof(p));
+        obj[k] = now;
+        path(j, q, sizeof(q));
+        move(p, q);
+    }
+}
+
+/** Object `k` keeps the name of `was` when its rename failed; tell the host
+ * that its files stay where they were. */
+static void stay(int k, const struct obj *was)
+{
+    struct obj failed = obj[k];
+
+    obj[k] = *was;
+    moving(k, &failed);
+}
+
 /** Whether object `k` is a file with no hard link to it. */
 static int unlinked(int k)
 {
@@ -477,11 +515,12 @@ static void op_lengthen(void)
 
 /** Write a file's next generation under a second name and rename it over
  * the first, synced before now and then, as an editor saves. Its hard links
- * keep the old inode, and stand for the file no more. */
+ * keep the old inode, and the first of them stands for the old file from
+ * then on. */
 static void op_replace(void)
 {
     char p[192], q[200];
-    int k = any('f', NULL), fd, ok, j;
+    int k = any('f', NULL), fd, ok, j, heir = -1;
     long len = length();
 
     if (k < 0)
@@ -498,12 +537,29 @@ static void op_replace(void)
     }
     if (pick(2))
         require(fsync(fd) == 0, q);
+    for (j = 0; j < MAXOBJ; j++) {
+        if (obj[j].kind != 'h' || obj[j].target != k)
+            continue;
+        if (heir < 0) {
+            struct obj link = obj[j];
+
+            heir = j;
+            obj[j] = obj[k];
+            obj[j].parent = link.parent;
+            memcpy(obj[j].name, link.name, sizeof(obj[j].name));
+        } else {
+            obj[j].target = heir;
+        }
+    }
+    if (heir >= 0 && obj[k].synced) {
+        path(heir, q, sizeof(q));
+        move(p, q);
+        snprintf(q, sizeof(q), "%s.n", p);
+        obj[k].synced = 0;
+    }
     unsync(k);
     require(close(fd) == 0, q);
     require(rename(q, p) == 0, q);
-    for (j = 0; j < MAXOBJ; j++)
-        if (obj[j].kind == 'h' && obj[j].target == k)
-            obj[j].target = -1;
     obj[k].gen++;
     obj[k].size = len;
     obj[k].far = 0;
@@ -526,7 +582,6 @@ static void op_rename(void)
     if (k < 0)
         return;
     path(k, p, sizeof(p));
-    unsync(k);
     was = obj[k];
     if (pick(2))
         obj[k].parent = obj[k].kind == 'd' ? -1 - (int)pick(NAREA) : place();
@@ -534,25 +589,34 @@ static void op_rename(void)
     if (pick(2))
         snprintf(obj[k].name + at, sizeof(obj[k].name) - at, ".r%lx", pick(256));
     path(k, q, sizeof(q));
-    if (strcmp(p, q) == 0 || access(q, F_OK) == 0 || !done(rename(p, q), 0, q))
+    if (strcmp(p, q) == 0 || access(q, F_OK) == 0) {
         obj[k] = was;
+        return;
+    }
+    moving(k, &was);
+    if (!done(rename(p, q), 0, q))
+        stay(k, &was);
 }
 
 /** Rename a directory, with what it holds, over an empty one. */
 static void op_rename_over_dir(void)
 {
     char p[192], q[192];
+    struct obj was;
     int e = any('d', empty), m = any('d', NULL);
 
     if (e < 0 || m < 0 || e == m)
         return;
     path(m, p, sizeof(p));
     path(e, q, sizeof(q));
-    unsync(m);
-    if (!done(rename(p, q), 0, q))
-        return;
+    was = obj[m];
     obj[m].parent = obj[e].parent;
     memcpy(obj[m].name, obj[e].name, sizeof(obj[m].name));
+    moving(m, &was);
+    if (!done(rename(p, q), 0, q)) {
+        stay(m, &was);
+        return;
+    }
     obj[e].kind = 0;
 }
 
@@ -594,16 +658,19 @@ static void op_unlink(void)
     }
     if (!all && pick(2))
         return;
-    unsync(f);
     path(f, p, sizeof(p));
-    require(unlink(p) == 0, p);
     if (last >= 0) {
+        struct obj was = obj[f];
+
         obj[f].parent = obj[last].parent;
         memcpy(obj[f].name, obj[last].name, sizeof(obj[f].name));
         obj[last].kind = 0;
+        moving(f, &was);
     } else {
+        unsync(f);
         obj[f].kind = 0;
     }
+    require(unlink(p) == 0, p);
 }
 
 /** Remove a hard link alone. */

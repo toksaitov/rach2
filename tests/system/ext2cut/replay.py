@@ -6,8 +6,8 @@ before the run; disk.img, the volume after it; log, every write and flush the
 guest sent the disk, in the format of Linux's dm-log-writes as QEMU's
 blklogwrites driver writes it; and notes, the lines in which the guest said a
 file or a symbolic link was synced, with its size and the digest of its bytes,
-or was about to change or go, each with the size the log had when the host
-read the line.
+or was about to change, go or move to another name, each with the size the log
+had when the host read the line.
 
 A cut at entry C of the log keeps every write before the last flush F before
 C, and of the writes between F and C each with a chance drawn for the cut, as
@@ -24,7 +24,10 @@ every attribute its own value; and every file synced before the cut is there
 with its bytes. A file is synced before the cut when the entry that held its
 flush is before C, which the size of the log at its note bounds, and its
 change had not begun, which the size at the note before the change bounds,
-since the guest waits for the host's answer there. The load of tree.c names
+since the guest waits for the host's answer there. A synced file that moves,
+by rename or by the removal of its other names, must be there under its old
+name until its move begins, and from then on under that name or the new one,
+until it changes. The load of tree.c names
 a file by its path; that of ops.c by the first part of its name, which each
 record of its bytes, of its target and of its attributes repeats.
 
@@ -617,20 +620,31 @@ class Run:
         self.synced = self.windows()
 
     def windows(self):
-        """Each synced file's kind, path, size and digest, and the cuts C,
-        from `need` to `until`, at which it must be there so."""
+        """Each synced file's kind, paths, size and digest, and the cuts C,
+        from `need` to `until`, at which it must be there so under one of the
+        paths: the path it was synced at until it changes or moves, and from
+        the start of a move the paths it had since and the new one."""
         out = []
         open_ = {}
         for note in self.notes:
             if note[0] == "synced":
                 _, kind, path, size, crc, at = note
                 open_.setdefault(path, []).append(len(out))
-                out.append([kind, path, int(size), int(crc, 16), prefix(self.entries, int(at)),
-                            len(self.entries)])
+                out.append([kind, (path,), int(size), int(crc, 16),
+                            prefix(self.entries, int(at)), len(self.entries)])
             elif note[0] == "change":
                 _, path, at = note
                 for n in open_.pop(path, []):
                     out[n][5] = prefix(self.entries, int(at))
+            elif note[0] == "move":
+                _, path, to, at = note
+                at = prefix(self.entries, int(at))
+                for n in open_.pop(path, []):
+                    out[n][5] = at
+                    open_.setdefault(to, []).append(len(out))
+                    names = out[n][1] + ((to,) if to not in out[n][1] else ())
+                    out.append([out[n][0], names, out[n][2], out[n][3], at + 1,
+                                len(self.entries)])
         return [tuple(w) for w in out]
 
     def cuts(self):
@@ -727,16 +741,18 @@ def judge_image(path, img, synced, cut):
         faults.append("the volume cannot be read: %s" % why)
         found = {}
     kept = 0
-    for kind, name, size, crc, need, until in synced:
+    for kind, names, size, crc, need, until in synced:
         if need <= cut <= until:
             kept += 1
-            if name not in found:
-                faults.append("%s, synced, is not there" % name)
+            there = [name for name in names if name in found]
+            if not there:
+                faults.append("%s, synced, is not there" % " or ".join(names))
                 continue
-            _, got, sum_, own = found[name]
-            if got != size or sum_ != crc or not own:
-                faults.append("%s, synced with %d bytes, holds %d bytes %s"
-                              % (name, size, got, "of another digest" if own else "not its own"))
+            if any(found[name][1:] == (size, crc, True) for name in there):
+                continue
+            _, got, _, own = found[there[0]]
+            faults.append("%s, synced with %d bytes, holds %d bytes %s"
+                          % (there[0], size, got, "of another digest" if own else "not its own"))
     return faults, kept
 
 
@@ -768,6 +784,15 @@ def key(fault):
     """`fault` without what a smaller cut may change beside it: the numbers
     a bitmap marks used that nothing uses."""
     return re.sub(r"\s*-(\d+|\(\d+--\d+\))", "", fault)
+
+
+def kind(fault):
+    """`fault` with its numbers and names left out, so that the faults of one
+    kind read alike, and with the numbers a bitmap marks used that nothing
+    uses left out too."""
+    head, _, text = key(fault).rpartition("e2fsck: ")
+    text = re.sub(r"(?<!\w)\d+", "N", re.sub(r"'[^']*'|(?<![\w])/[^ ,]*", "X", text))
+    return head + ("e2fsck: " if _ else "") + text
 
 
 def narrow(run, c, f, kept, first):
@@ -857,6 +882,14 @@ def main(argv):
         print("replay: pass: %d cuts, seed %d" % (len(cuts), seed))
         return 0
     failed.sort()
+    kinds = {}
+    for c, f, kept, faults in failed:
+        for name in set(map(kind, faults)):
+            if name not in kinds:
+                kinds[name] = [0, c]
+            kinds[name][0] += 1
+    for name, (n, c) in sorted(kinds.items(), key=lambda item: item[1][1])[:12]:
+        print("replay: kind, in %d of the cuts that failed, first at entry %d: %s" % (n, c, name))
     for c, f, kept, faults in failed[:most]:
         print("replay: cut at entry %d, flush at %d, kept %s" % (c, f, kept))
         for line in faults[:12]:
