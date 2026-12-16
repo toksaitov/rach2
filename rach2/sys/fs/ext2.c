@@ -2627,17 +2627,19 @@ static int table_listed(const struct ext2_node *m)
 
 /**
  * Whether the table block `blk` may name a block tagged `owner`, a data or
- * pointer block of inode `owner` (`ext2_write_owned`), that the device lacks:
- * that inode is in it and its node has allocated or freed since its blocks
- * were last written, by the test `table_unsynced` makes, or, while a list
- * was lost, is not in memory or was loaded again since (`lost_list`). A
- * block a file overwrote in place is named on the device already. The
- * cache writes such a block before the table block, as it does every
- * shared block dirtied before it. Runs under the cache's walks, under its
- * write lock or its spinlock and with or without the big lock, so it looks
- * the node up and reads its lists under `em->share_lock`, under which the
- * hash changes and a node leaves it before it is freed (`node_drop`), and
- * sleeps nowhere.
+ * pointer block of inode `owner` (`ext2_write_owned`): 0 when that inode is
+ * not in it. BCACHE_NAMES_NEW when the device may lack the block: its node
+ * has allocated or freed since its blocks were last written, by the test
+ * `table_unsynced` makes, or, while a list was lost, is not in memory or was
+ * loaded again since (`lost_list`). The cache writes such a block before the
+ * table block, as it does every shared block dirtied before it.
+ * BCACHE_NAMES_OLD otherwise: a block a file overwrote in place is named on
+ * the device already, and one an `fsync` took off the list has been written,
+ * but perhaps not flushed, which the cache knows. Runs under the cache's
+ * walks, under its write lock or its spinlock and with or without the big
+ * lock, so it looks the node up and reads its lists under `em->share_lock`,
+ * under which the hash changes and a node leaves it before it is freed
+ * (`node_drop`), and sleeps nowhere.
  */
 static int table_names(void *arg, uint64_t blk, uint64_t owner)
 {
@@ -2647,7 +2649,7 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
     int names;
 
     if (owner == 0 || owner > em->inodes) {
-        return 1;
+        return BCACHE_NAMES_NEW;
     }
     if (ext2_inode_offset(em, (uint32_t)owner) >> BCACHE_BLOCK_SHIFT != blk) {
         return 0;
@@ -2657,7 +2659,7 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
     names =
         (m && table_listed(m)) || ((!m || m->lost_list) && (em->shared_lost || em->device_lost));
     spin_unlock_irqrestore(&em->share_lock, flags);
-    return names;
+    return names ? BCACHE_NAMES_NEW : BCACHE_NAMES_OLD;
 }
 
 /** The `unmount` of `vfs_ops`: the mount's nodes, batch, descriptors and
