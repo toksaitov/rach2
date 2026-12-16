@@ -2142,8 +2142,8 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
     case SO_RCVTIMEO_NEW:
     case SO_SNDTIMEO_OLD:
     case SO_SNDTIMEO_NEW:
-        ticks_timeval(name == SO_RCVTIMEO_OLD || name == SO_RCVTIMEO_NEW ? s->rcvtimeo : s->sndtimeo,
-                      tv);
+        ticks_timeval(
+            name == SO_RCVTIMEO_OLD || name == SO_RCVTIMEO_NEW ? s->rcvtimeo : s->sndtimeo, tv);
         n = sock_timeo_put(name, tv, out);
         break;
     default:
