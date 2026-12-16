@@ -31,6 +31,35 @@ let
       # Each check is a function that is run until it passes, for the seconds
       # cfg.timeout gives all of them, since a service may still be starting.
       end=$((SECONDS + ${toString cfg.timeout}))
+      said=${dir}.said
+
+      # attempt NAME SECONDS: run the function NAME once, in a process of its
+      # own: 1 when it fails, more than 128 when it has not ended in SECONDS.
+      # Its output goes to the file $said and not through a pipe, which a
+      # process it left behind would hold open; and it is `read` that keeps the
+      # time, since timeout(1) waits for a process that cannot be killed.
+      attempt() {
+        rm -f "$said"
+        read -r -t "$2" _ < <(timeout -k 5 $(($2 + 1)) "$0" "$1" > "$said" 2>&1 && echo ok)
+      }
+
+      # passes NAME: try NAME again each second until it passes, and fail, with
+      # the reason in $why, when it has not by $end.
+      passes() {
+        why="not tried before the time was over"
+        while [ "$SECONDS" -lt "$end" ]; do
+          attempt "$1" $((end - SECONDS)) && r=0 || r=$?
+          [ "$r" -ne 0 ] || [ "$SECONDS" -ge "$end" ] || return 0
+          why=$(cat "$said" 2> /dev/null) || why=
+          case $r in
+            0) why="passed only once the time was over" ;;
+            1) why=''${why:-failed} ;;
+            *) why="did not end before the time was over''${why:+: $why}" ;;
+          esac
+          sleep 1
+        done
+        return 1
+      }
 
       # The disk takes a write where the system keeps what must last.
       storage() {
@@ -86,6 +115,37 @@ let
         '') cfg.checks
       )}
 
+      # The account of somebody who is signed in, if anybody is, as a line
+      # `signed in: NAME`: a session whose class begins with user, as user and
+      # user-early do. The login window and its manager have sessions of other
+      # classes, and the checks' own account, whose sessions may still be
+      # closing, is nobody. It fails unless logind tells of every session.
+      person() {
+        sessions=$(loginctl list-sessions --no-legend | awk '{ print $1 }') || return 1
+        for s in $sessions; do
+          class=$(loginctl show-session "$s" --property=Class --value) || return 1
+          name=$(loginctl show-session "$s" --property=Name --value) || return 1
+          if [ -z "$class" ] || [ -z "$name" ]; then
+            echo "session $s has no class or no name"
+            return 1
+          fi
+          case $class in
+            user*)
+              if [ "$name" != ${user} ]; then
+                echo "signed in: $name"
+                return
+              fi
+              ;;
+          esac
+        done
+      }
+
+      # The process of one attempt.
+      if [ $# -gt 0 ]; then
+        "$1" || exit 1
+        exit 0
+      fi
+
       failed=
       for c in ${
         toString (
@@ -99,17 +159,15 @@ let
           ++ map (n: "extra_" + n) (lib.attrNames cfg.checks)
         )
       }; do
-        until why=$("$c" 2>&1); do
-          if [ "$SECONDS" -ge "$end" ]; then
-            echo "rach2-health: $c: ''${why:-failed}" >&2
-            failed="$failed $c"
-            continue 2
-          fi
-          sleep 1
-        done
-        echo "rach2-health: $c: ok"
+        # One fails when the time is over, so those after it are not tried.
+        if [ -z "$failed" ] && passes "$c"; then
+          echo "rach2-health: $c: ok"
+        else
+          [ -n "$failed" ] || echo "rach2-health: $c: $why" >&2
+          failed="$failed $c"
+        fi
       done
-      rm -rf ${dir}
+      rm -rf ${dir} "$said"
 
       if [ -z "$failed" ]; then
         # A system that did not come from a root image has no records.
@@ -121,33 +179,22 @@ let
       fi
       echo "rach2-health: this boot stays marked as failed:$failed" >&2
       ${lib.optionalString cfg.restart ''
-        # The account of somebody who is signed in, if anybody is: a session
-        # whose class begins with user, as user and user-early do. The login
-        # window and its manager have sessions of other classes, and the
-        # checks' own account, whose sessions may still be closing, is nobody.
-        person() {
-          for s in $(loginctl list-sessions --no-legend | awk '{ print $1 }'); do
-            class=$(loginctl show-session "$s" --property=Class --value) || continue
-            name=$(loginctl show-session "$s" --property=Name --value) || continue
-            case $class in
-              user*)
-                if [ "$name" != ${user} ]; then
-                  echo "$name"
-                  return
-                fi
-                ;;
-            esac
-          done
-        }
-
-        # Somebody who is signed in can work, and may be mending it.
-        someone=$(person)
-        if [ -z "$someone" ]; then
-          echo "rach2-health: nobody is signed in; restarting" >&2
-          systemctl reboot
+        # Somebody who is signed in can work, and may be mending it, so the
+        # machine restarts only when logind says that nobody is. logind may be
+        # what failed; it is asked for a minute, longer than one call waits.
+        end=$((SECONDS + 60))
+        if ! passes person; then
+          echo "rach2-health: who is signed in is not known, so the machine stays up: $why" >&2
         else
-          echo "rach2-health: $someone is signed in; the machine stays up" >&2
+          someone=$(awk -F ': ' '$1 == "signed in" { print $2 }' "$said")
+          if [ -z "$someone" ]; then
+            echo "rach2-health: nobody is signed in; restarting" >&2
+            systemctl reboot
+          else
+            echo "rach2-health: $someone is signed in; the machine stays up" >&2
+          fi
         fi
+        rm -f "$said"
       ''}
       exit 1
     '';
@@ -172,7 +219,8 @@ in
       };
       description = ''
         More checks: shell text that succeeds when the part it names works. It
-        is run again each second until it succeeds or the time is over.
+        is run again each second until it succeeds or the time is over, which
+        also ends one that is still running.
       '';
     };
     restart = lib.mkOption {
@@ -180,7 +228,8 @@ in
       default = true;
       description = ''
         Whether a boot that fails the checks restarts the machine when nobody
-        is signed in, so that what ran before comes back unattended.
+        is signed in, so that what ran before comes back unattended. It stays
+        up when logind does not say who is.
       '';
     };
   };
@@ -205,6 +254,9 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = "${check}/bin/rach2-health";
+        # The checks keep their own time. This ends what comes after them, the
+        # records of a boot that passed above all, should the disk not answer.
+        TimeoutStartSec = cfg.timeout + 300;
       };
     };
 

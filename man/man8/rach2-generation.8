@@ -110,7 +110,9 @@ clears the mark.
 .Pa rach2-health.service
 runs once at each boot, after
 .Pa multi-user.target .
-It tries each check until it passes or 180 seconds are over:
+It tries each check in turn until it passes, for the 180 seconds of
+.Va rach2.health.timeout
+that all of them have together:
 .Bl -tag -width extra_desktop
 .It Li storage
 a write where the records, Nix's state and the homes are;
@@ -137,6 +139,9 @@ each other check the configuration adds in
 .Va rach2.health.checks .
 .El
 .Pp
+A check that has not passed when the time is over has failed, whether it
+failed until then or is still running, which ends it, and so have those after
+it, which are not tried.
 A boot that fails one keeps its mark, and the machine restarts when nobody
 is signed in: after a candidate into the generation that ran before it, and
 after the image's own record into the fallback system of the disk
@@ -155,6 +160,10 @@ as a login at the console, at the desktop or by
 with a terminal makes.
 The login window's sessions are of other classes and do not count.
 While somebody is, the machine stays up, and the checks say who.
+It stays up as well when
+.Nm loginctl
+has not told of every session within a minute, as when logind is what failed,
+since somebody may be at work; the next restart starts what ran before.
 .Sh ENVIRONMENT
 .Bl -tag -width RACH2_BOOTCTL
 .It Ev RACH2_BOOTCTL
@@ -235,8 +244,11 @@ clearing the mark of a failed one, is not done.
 .It rach2-generation: /proc/cmdline is empty
 Which record this boot took is not known, so nothing is judged.
 .It rach2-health: this boot stays marked as failed: CHECK ...
-A line for each check that failed, with its reason, is before it in the
-journal.
+A line with the first of them and its reason is before it in the journal; the
+others were not tried.
+.It rach2-health: who is signed in is not known, so the machine stays up: REASON
+.Xr loginctl 1
+failed or did not answer.
 .El
 .Sh SEE ALSO
 .Xr bootctl 8 ,
