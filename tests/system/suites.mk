@@ -2001,6 +2001,16 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # the case of tests/cases/host.nix-containers.json, by
 # tests/system/containers/runtime/engine/check.py on a disk that
 # mk/nix-system.mk has Nix build.
+
+# `tests/run installed-tailscale`: Tailscale as an ordinary network interface
+# of an installed machine, on a tailnet of the case's own: a NixOS node reached
+# over SSH through a relay and over direct UDP, by the peer the policy allows
+# and no other, with its address, names and host key kept through a lost
+# lease, the daemon's restart and a reboot, and nothing left once it stops; and
+# the GNU system's daemon under init, whose MagicDNS a renewed lease keeps.
+# They are the cases of tests/cases/host.installed-tailscale.json, each a case
+# of tests/system/tailscale/installed/check.py on a disk that mk/nix-system.mk
+# has it prepare, or on the GNU test disk.
 build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \
     tests/cases/host/native.c tests/cases/host/native.h \
     $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))

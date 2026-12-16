@@ -207,6 +207,14 @@ class Machine:
         self.disk = os.path.join(work, "disk.qcow2")
         run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", base, self.disk)
 
+    def network(self):
+        """Return QEMU's options for the machine's one network card."""
+        return "user,model=virtio-net-pci"
+
+    def kernel(self):
+        """Return QEMU's arguments for a kernel of its own, none for GRUB's."""
+        return []
+
     def start(self):
         """Switch the machine on."""
         accel = os.environ.get("RACH2_QEMU_ACCEL") or (
@@ -214,8 +222,8 @@ class Machine:
         self.qemu = subprocess.Popen(
             ["qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", accel,
              "-cpu", "host" if accel == "kvm" else "max", "-m", "4G", "-smp", "4",
-             "-drive", "file=%s,format=qcow2,if=virtio" % self.disk,
-             "-nic", "user,model=virtio-net-pci", "-device", "virtio-rng-pci",
+             *self.kernel(), "-drive", "file=%s,format=qcow2,if=virtio" % self.disk,
+             "-nic", self.network(), "-device", "virtio-rng-pci",
              "-serial", "stdio"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.heard = time.monotonic()
@@ -828,50 +836,66 @@ def build_disk(work, gens, first="g1", more=()):
     return disk
 
 
-def prepare(top):
-    """Build the generations, and in `top` the disks g1.disk and l1.disk and
-    the cache, unless its record names the same generations and inputs."""
-    os.makedirs(top, exist_ok=True)
+def prepared(top, made, disks):
+    """Add to `made`, which names the generations of the directory `top`, the
+    digest of INPUTS, and return whether `top` has its `disks` of the same; if
+    not, what it has of them, or of a run that was stopped, is removed."""
     digest = hashlib.sha256()
     for path in INPUTS:
         with open(path, "rb") as f:
             digest.update(f.read())
-    made = {"generations": build_generations(top), "inputs": digest.hexdigest()}
+    made["inputs"] = digest.hexdigest()
     record = os.path.join(top, RECORD)
-    disks = [os.path.join(top, name + ".disk") for name in ("g1", "l1")]
-    if os.path.exists(record) and all(os.path.exists(disk) for disk in disks):
+    files = [os.path.join(top, name + ".disk") for name in disks]
+    if os.path.exists(record) and all(os.path.exists(path) for path in files):
         with open(record, encoding="ascii") as f:
             have = json.load(f)
         if all(have.get(name) == value for name, value in made.items()):
-            print("generations: prepared: unchanged")
-            return
-    for path in (record, *disks):
+            return True
+    for path in (record, *files):
         if os.path.exists(path):
             os.unlink(path)
     # What a run that was stopped left of the store's copies is read-only.
-    for name in ("cache", "data-g1", "data-l1"):
+    for name in ("cache", *("data-" + disk for disk in disks)):
         path = os.path.join(top, name)
         if os.path.exists(path):
             run("chmod", "-R", "u+w", path)
             shutil.rmtree(path)
-    build_disk(top, made["generations"])
-    build_disk(top, made["generations"], "l1", ("l3",))
-    made["public"], made["missing"] = build_cache(top, made["generations"])
+    return False
+
+
+def write_record(top, made):
+    """Write the record of what `top` holds, whole or not at all."""
+    record = os.path.join(top, RECORD)
     with open(record + ".new", "w", encoding="ascii") as f:
         json.dump(made, f, indent=1, sort_keys=True)
         f.write("\n")
     os.rename(record + ".new", record)
+
+
+def prepare(top):
+    """Build the generations, and in `top` the disks g1.disk and l1.disk and
+    the cache, unless its record names the same generations and inputs."""
+    os.makedirs(top, exist_ok=True)
+    made = {"generations": build_generations(top)}
+    if prepared(top, made, ("g1", "l1")):
+        print("generations: prepared: unchanged")
+        return
+    build_disk(top, made["generations"])
+    build_disk(top, made["generations"], "l1", ("l3",))
+    made["public"], made["missing"] = build_cache(top, made["generations"])
+    write_record(top, made)
     print("generations: prepared: " + top)
 
 
-def check(name, f, prepared, made, work):
+def check(name, f, top, made, work):
     """Run the case `f`, called `name`, in the directory `work` on what
-    `prepared` holds; returns why it failed, or None."""
-    cache = Cache(prepared, made, work)
+    `top` holds; returns why it failed, or None."""
+    cache = Cache(top, made, work)
     m = None
     try:
         cache.start()
-        base = os.path.join(prepared, "l1.disk" if name == "trial" else "g1.disk")
+        base = os.path.join(top, "l1.disk" if name == "trial" else "g1.disk")
         m = Machine(work, base, made["generations"], cache)
         f(m)
     except Failed as e:
@@ -906,18 +930,18 @@ def main(args):
         print("usage: check.py --prepare DIR | --list | [--keep] [--patient] DIR [CASE ...]",
               file=sys.stderr)
         return 2
-    prepared = os.path.abspath(args[0])
-    for f in (os.path.join(prepared, RECORD), PASSWORD):
+    top = os.path.abspath(args[0])
+    for f in (os.path.join(top, RECORD), PASSWORD):
         if not os.path.exists(f):
             print("generations: %s: not built" % f, file=sys.stderr)
             return 2
-    with open(os.path.join(prepared, RECORD), encoding="ascii") as f:
+    with open(os.path.join(top, RECORD), encoding="ascii") as f:
         made = json.load(f)
     status = 0
     for name in args[1:] or cases:
         work = tempfile.mkdtemp(prefix="rach2-generations.", dir=os.environ.get("TMPDIR"))
         begun = time.monotonic()
-        why = check(name, cases[name], prepared, made, work)
+        why = check(name, cases[name], top, made, work)
         if why:
             status = 1
             print("generations: %s: fail: %s (%s)" % (name, why, work), flush=True)
