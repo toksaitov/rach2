@@ -3,11 +3,22 @@
 set -eu
 work=
 launcher=
+mount=
 cleanup()
 {
     if [ -n "$launcher" ]; then
         kill "$launcher" 2>/dev/null || :
         wait "$launcher" 2>/dev/null || :
+    fi
+    if [ -z "$mount" ] && [ -n "$work" ] && [ -s "$work/mount" ]; then
+        read -r mount < "$work/mount" || mount=
+    fi
+    if [ -n "$mount" ] && mountpoint -q "$mount"; then
+        fusermount3 -uz "$mount" 2>/dev/null || fusermount -uz "$mount" 2>/dev/null || :
+        if mountpoint -q "$mount"; then
+            printf 'prism-proof: cannot unmount %s; keeping %s\n' "$mount" "$work" >&2
+            exit 1
+        fi
     fi
     [ -z "$work" ] || rm -rf "$work"
 }
@@ -51,7 +62,10 @@ case ${1:-demo} in
         kill "$launcher"
         wait "$launcher" || :
         launcher=
-        ! mountpoint -q "$mount"
+        if mountpoint -q "$mount"; then
+            printf 'prism-proof: appimage mount remained at %s\n' "$mount" >&2
+            exit 1
+        fi
         prism-appimage --version
         printf 'prism-proof: mounted, unmounted and ran the appimage\n'
         ;;
