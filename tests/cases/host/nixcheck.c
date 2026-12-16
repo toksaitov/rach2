@@ -2,13 +2,10 @@
  * nixcheck.c: a case of one of the scripts that boot a NixOS on Rach2 in QEMU
  * and type at its console, that share the host's files and store with
  * guests, or that cut the power at points of a logged run of a load. The
- * arguments name the suite and the script's case, which is the case
- * host.SUITE.NAME, NAME having a dash where the script's has an underscore
- * (tests/cases/host.nix-boot.json, host.nix-systemd.json,
- * host.nix-generations.json, host.nix-containers.json,
- * host.installed-tailscale.json, host.installed-desktop.json,
- * host.virtiofs.json and host.ext2cut.json); the script's pass is the case's
- * assertion.
+ * arguments name the suite, a row of `scripts` below, and the script's case,
+ * which is the case host.SUITE.NAME of tests/cases/host.SUITE.json, NAME
+ * having a dash where the script's has an underscore; the script's pass, its
+ * last line `SAYS: NAME: pass` and the status 0, is the case's assertion.
  *
  * A Python script waits for a machine as long as it runs, --patient being
  * given, so that the bounds of the case are etude's alone; a shell script,
@@ -23,25 +20,25 @@
 static struct native_case test;
 
 /* The suites' scripts. `made` is what the suite's preparation makes for the
- * script, its argument before the case, or NULL; `named` is 0 for a script
- * that has one case and takes no name; `says` begins the lines of verdicts. */
+ * script, its argument before the case, or NULL; `says` begins the lines of
+ * verdicts. */
 static const struct script {
-    const char *suite, *path, *made;
-    int named;
-    const char *says;
+    const char *suite, *path, *made, *says;
 } scripts[] = {
-    {"nix-boot", "nix/boot/check.py", NULL, 1, "check"},
-    {"nix-systemd", "tests/system/systemd/check.py", "build/nix/console.disk", 1, "systemd"},
-    {"nix-generations", "tests/system/generations/check.py", "build/nix/generations", 1,
+    {"nix-boot", "nix/boot/check.py", NULL, "check"},
+    {"nix-systemd", "tests/system/systemd/check.py", "build/nix/console.disk", "systemd"},
+    {"nix-generations", "tests/system/generations/check.py", "build/nix/generations",
      "generations"},
-    {"nix-containers", "tests/system/containers/runtime/engine/check.py",
-     "build/nix/containers.disk", 0, "engine"},
-    {"installed-tailscale", "tests/system/tailscale/installed/check.py", "build/nix/tailscale", 1,
+    {"nix-packages", "tests/system/nix/check.py", "build/nix/packages", "nix"},
+    {"nix-containers", "tests/system/containers/check.py", "build/nix/containers.disk",
+     "containers"},
+    {"installed-tailscale", "tests/system/tailscale/installed/check.py", "build/nix/tailscale",
      "tailscale-installed"},
     {"installed-desktop", "tests/system/installed-desktop/check.py", "build/nix/desktop-check.disk",
-     1, "desktop"},
-    {"virtiofs", "tests/system/virtiofs/run.sh", NULL, 1, "virtiofs"},
-    {"ext2cut", "tests/system/ext2cut/check.py", NULL, 1, "ext2cut"},
+     "desktop"},
+    {"installed-rdp", "tests/system/rdp/clients/check.py", "build/nix/rdp", "rdp-installed"},
+    {"virtiofs", "tests/system/virtiofs/run.sh", NULL, "virtiofs"},
+    {"ext2cut", "tests/system/ext2cut/check.py", NULL, "ext2cut"},
 };
 
 /** Copy the last line the script printed, its verdict, into `why` of `size`
@@ -95,14 +92,10 @@ int main(int argc, char **argv)
     }
     if (s->made != NULL)
         run[n++] = made;
-    if (s->named)
-        run[n++] = argv[2];
+    run[n++] = argv[2];
     rc = native_run(&test, run);
     verdict(why, sizeof(why));
-    if (s->named)
-        snprintf(pass, sizeof(pass), "%s: %s: pass", s->says, argv[2]);
-    else
-        snprintf(pass, sizeof(pass), "%s: pass", s->says);
+    snprintf(pass, sizeof(pass), "%s: %s: pass", s->says, argv[2]);
     native_assert(&test, "passed", rc == 0 && strncmp(why, pass, strlen(pass)) == 0, why);
     printf("@etude 1 progress cases 1\n");
     return native_end(&test);

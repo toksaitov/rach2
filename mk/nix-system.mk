@@ -26,10 +26,12 @@ NIX_DESKTOP_SIZE = 16
 NIX_DESKTOP_CHECK = build/nix/desktop-check
 # The disk and the caches that the cases of tests/system/nix start from.
 NIX_PACKAGES = build/nix/packages
+# The disks and the client that the cases of tests/system/rdp/clients use.
+NIX_RDP = build/nix/rdp
 
 .PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-containers-check \
         nix-generations-check nix-tailscale-check nix-packages-check nix-desktop \
-        nix-desktop-check nix-x86_64
+        nix-desktop-check nix-rdp-check nix-x86_64
 nix-x86_64:
 	@[ "$(ARCH)" = x86_64 ] || { echo "nix-system: needs ARCH=x86_64" >&2; exit 2; }
 
@@ -51,8 +53,8 @@ nix-boot-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
                 $(IMAGES_DIR)/installer-test.disk
 	python3 -I nix/boot/check.py $(NIX_CASES)
 
-# What the suites nix-systemd, nix-containers, nix-generations,
-# installed-tailscale and installed-desktop start from
+# What the suites nix-systemd, nix-containers, nix-generations, nix-packages,
+# installed-tailscale, installed-desktop and installed-rdp start from
 # (tests/system/suites.mk). Nix is asked each time, and a disk is written anew
 # when Nix has built another generation than the one it holds, or when what
 # starts the generation or makes the disk has changed.
@@ -63,7 +65,11 @@ $(NIX_CONTAINERS).disk: NIX_DISK_MODULES = systemd/console.nix containers/defaul
     containers/fixture.nix
 $(NIX_DESKTOP_CHECK).disk: NIX_DISK_MODULES = compat/example.nix \
     ../tests/system/installed-desktop/check.nix
-$(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk $(NIX_DESKTOP_CHECK).disk: %.disk: ask-the-sub-make $(NIX_DISK_INPUTS)
+$(NIX_RDP)/memory.disk: NIX_DISK_MODULES = ../tests/system/rdp/clients/memory.nix
+$(NIX_RDP)/xfce.disk: NIX_DISK_MODULES = ../tests/system/rdp/clients/xfce.nix
+NIX_DISKS = $(addsuffix .disk,$(NIX_CONSOLE) $(NIX_CONTAINERS) $(NIX_DESKTOP_CHECK) \
+            $(NIX_RDP)/memory $(NIX_RDP)/xfce)
+$(NIX_DISKS): %.disk: ask-the-sub-make $(NIX_DISK_INPUTS)
 	@mkdir -p $(@D)
 	nix-build nix/system -A toplevel -o $* \
 	    --arg modules '[ $(addprefix $(CURDIR)/nix/,$(NIX_DISK_MODULES)) ]'
@@ -84,12 +90,23 @@ $(NIX_TAILSCALE)/installed.disk: $(NIX_TAILSCALE)/generations.json ;
 
 $(NIX_PACKAGES)/record.json: ask-the-sub-make $(NIXINIT_BIN)
 	python3 -B -I tests/system/nix/check.py --prepare $(@D)
+$(NIX_PACKAGES)/nix.disk: $(NIX_PACKAGES)/record.json ;
+
+# The RDP client and the two cases of the capture and the encoders that need
+# no desktop, of the server's package. The link rdp-tools keeps what they load.
+$(NIX_RDP)/rdp-probe: ask-the-sub-make
+	@mkdir -p $(@D)
+	nix-build -o $(@D)/rdp -A tools \
+	    -E '(import (import ./nix/lock) { system = "x86_64-linux"; }).callPackage ./nix/rdp-server/package.nix { }'
+	cp -f $(@D)/rdp-tools/bin/* $(@D)/
+$(NIX_RDP)/damage-case $(NIX_RDP)/encoder-case: $(NIX_RDP)/rdp-probe ;
 else
 # A run of both architectures may ask an i686 make for them.
-$(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk $(NIX_DESKTOP_CHECK).disk \
+$(addsuffix .disk,$(NIX_CONSOLE) $(NIX_CONTAINERS) $(NIX_DESKTOP_CHECK)) \
+$(addprefix $(NIX_RDP)/,memory.disk xfce.disk rdp-probe damage-case encoder-case) \
 $(addprefix $(NIX_GENERATIONS)/,generations.json g1.disk l1.disk) \
 $(addprefix $(NIX_TAILSCALE)/,generations.json installed.disk) \
-$(NIX_PACKAGES)/record.json: ask-the-sub-make
+$(addprefix $(NIX_PACKAGES)/,record.json nix.disk): ask-the-sub-make
 	+$(MAKE) --no-print-directory ARCH=x86_64 $@
 endif
 
@@ -108,7 +125,10 @@ nix-tailscale-check: nix-x86_64 rach2 $(NIX_TAILSCALE)/generations.json \
 	    python3 -B -I tests/system/tailscale/installed/check.py $(NIX_TAILSCALE) $$c || exit 1; done
 
 nix-containers-check: nix-x86_64 rach2 $(NIX_CONTAINERS).disk
-	python3 -I tests/system/containers/runtime/engine/check.py $(NIX_CONTAINERS).disk
+	python3 -I tests/system/containers/check.py $(NIX_CONTAINERS).disk $(NIX_CASES)
+
+nix-rdp-check: nix-x86_64 rach2 $(NIX_RDP)/memory.disk $(NIX_RDP)/xfce.disk $(NIX_RDP)/rdp-probe
+	python3 -I tests/system/rdp/clients/check.py $(NIX_RDP) $(NIX_CASES)
 
 # The disk of the system with its desktop, which tests/system/installed-desktop
 # boots, written anew when Nix has built another generation or the size has
