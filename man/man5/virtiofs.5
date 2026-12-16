@@ -52,6 +52,29 @@ by the mode bits the daemon reports, as Linux's virtiofs does.
 .Xr sync 2
 asks the daemon to write the volume back.
 .Pp
+On a share the daemon serves writable, each write goes to the daemon at
+once, and the call returns when the daemon has written the bytes to the
+host's file, where they stay whatever becomes of the daemon;
+.Xr fsync 2
+has the daemon sync the file.
+A write through a descriptor opened with
+.Dv O_APPEND
+carries the flag, so the daemon puts it at the end of the host's file, and
+appends of the guest and the host interleave whole.
+The guest sees a change the host makes by the rules the daemon sets for
+what the kernel keeps.
+virtiofsd's default,
+.Ql --cache auto ,
+lets the kernel keep a name or a file's attributes for a second, and no
+absent name, which it answers with
+.Er ENOENT ;
+an open reads the file anew; and once a file's attributes have been read
+again, a changed size or modification time drops the pages kept, even of a
+file already open.
+A name the host makes therefore shows at once, a file the host changes
+reads anew at the guest's next open, and every change is seen a second
+after the guest last asked.
+.Pp
 The call waits for the daemon's first answer before it returns, so a
 daemon that does not answer keeps the caller waiting; a signal ends the
 wait and the mount with
@@ -67,6 +90,25 @@ and every later one with
 .Er ENOTCONN .
 The unmount resets the device, so that nothing sent before it is answered
 after it, and the next mount starts the device again.
+.Pp
+The guest cannot tell that the daemon has died, and QEMU does not join a
+device to a new daemon.
+The host takes the device out with QMP's
+.Ql device_del ,
+which the kernel answers through ACPI's PCI hot plug: every waiting request
+ends with
+.Er ECONNABORTED ,
+a request not yet sent with
+.Er ENOTCONN ,
+and the mount stays, answering
+.Er ENOTCONN ,
+until it is unmounted.
+A new device given the same tag, with
+.Ql chardev-add
+and
+.Ql device_add ,
+is bound as it comes and mounts as any other.
+Every write that returned before the daemon died is in the host's file.
 .Ss Errors
 .Bl -tag -width ECONNABORTED
 .It Bq Er EINVAL
@@ -80,7 +122,8 @@ A signal came before the daemon's first answer.
 .It Bq Er ECONNABORTED
 A forced unmount ended a request in flight.
 .It Bq Er ENOTCONN
-The mount's connection has ended.
+The mount's connection has ended, by a forced unmount or the device's
+removal.
 .El
 .Sh EXAMPLES
 On the host, serve a directory read-only and start the guest with it:
@@ -98,6 +141,25 @@ In the guest:
 .Bd -literal -offset indent
 mount -t virtiofs -o ro share /mnt
 .Ed
+.Pp
+After the daemon of a writable share has died, give the guest QEMU's
+.Ql -qmp unix:qmp.sock,server=on,wait=off
+and the device
+.Ql id=fs ,
+take the device out, then give a new daemon a new device:
+.Bd -literal -offset indent
+{"execute": "device_del", "arguments": {"id": "fs"}}
+{"execute": "chardev-remove", "arguments": {"id": "fs"}}
+{"execute": "chardev-add", "arguments": {"id": "fs2", "backend":
+  {"type": "socket", "data": {"addr": {"type": "unix", "data":
+  {"path": "/tmp/share2.sock"}}, "server": false}}}}
+{"execute": "device_add", "arguments": {"driver": "vhost-user-fs-pci",
+  "chardev": "fs2", "tag": "share", "id": "fs2"}}
+.Ed
+.Pp
+and in the guest,
+.Ql umount /mnt
+and mount it again.
 .Sh SEE ALSO
 .Xr mount 2 ,
 .Xr umount2 2 ,
