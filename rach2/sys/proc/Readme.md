@@ -332,7 +332,7 @@ An earlier CPU0 service target whose kick was absorbed by an awake or polling id
 * The load averages count no sleeper, uninterruptible or not.
 * `SCHED_DEADLINE` is refused with `EBUSY` after its argument, privilege and affinity checks because the scheduler cannot provide deadline bandwidth. The utilization clamps are refused with `EOPNOTSUPP`, as by a Linux built without `CONFIG_UCLAMP_TASK`.
 * The kernel runs on at most 64 processors, and an affinity mask has 64 bits.
-* Files have no capabilities: an exec gives an image only what its ids and the ambient set give, and `security.capability` is not read. Most capabilities count only in the first user namespace (`proc_capable`), where Linux asks for many of them in the namespace that owns the object.
+* Most capabilities count only in the first user namespace (`proc_capable`), where Linux asks for many of them in the namespace that owns the object.
 * `clone` refuses `CLONE_SIGHAND` without `CLONE_THREAD`, an exit signal other than zero or `SIGCHLD` for a process, and the time namespace.
 * `execve` takes a `#!` interpreter by an absolute path alone, `ENOEXEC` for a relative one, and applies no set-id bit of the interpreter, which Linux applies.
 * Nine resource limits are kept; Linux's others read as unlimited.
