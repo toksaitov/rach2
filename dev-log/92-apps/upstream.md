@@ -34,3 +34,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `try.sh` starts the shadow server with that option. Rach2's own server must not count a skipped frame as sent.
 * Status: unreported.
 * Next: check FreeRDP's current master, and whether the change that a skipped frame held reaches the next one.
+
+## Claude Desktop stays blank after the keyring prompt of its first start
+
+* Project: Claude Desktop 19.28495.1 for Debian amd64, `claude-desktop_19.28495.1_amd64.deb`, SHA-256 `ee0369ee509df6869a6181ea3cf25d0815a8fb802899ab5951b262e468f5b011`, with nixpkgs' gnome-keyring 50.0 and the prompter of gcr 3.41.2.
+* Fails: when the account has no keyring, Claude's first start asks the secret service for its storage key, gnome-keyring has gcr's prompter open "Choose password for new keyring", and Claude's main thread waits in `ppoll` on one eventfd with no timeout. The window stays white, its own buttons do nothing and SIGTERM is not acted on. The window is focused a second after the prompt opens and covered it in one of two first starts. Answering the prompt creates the keyring, but a second prompt that gnome-keyring queued meanwhile is prepared and never performed, and the window stays white until the program is killed. Which project's code leaves the second prompt waiting is missing: Claude's sources are not public, and gnome-keyring's side was not traced.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-14), in the Linux reference guest with its automatic login, while bringing Claude to its sign-in window.
+* Reproduction: on a fresh disk, `sh nix/reference/run.sh start nix/apps/claude/default.nix` and `sh nix/reference/run.sh app claude-desktop`. With `--password-store=basic`, or once a keyring exists and is unlocked, the same build draws its welcome page.
+* Evidence: not kept in the tree. The guest's user journal showed the prompter's `starting password prompt` for the first prompt and, after the answer, `preparing a prompt` and `returned from the PromptReady method` for the second with no `received PerformPrompt call`; Claude's `logs/main.log` showed `the cookie jar did not answer in time` after 5000 ms.
+* Rach2: the login window unlocks the account's login keyring with the login password, or creates it, before the session starts, in the commit that adds `unlock_keyring` to `nix/desktop/login.py`; a session from the login window never meets the prompt. A session with no password still does.
+* Status: unreported.
+* Next: run the daemon with `G_MESSAGES_DEBUG=all` to see why it leaves the second prompt unperformed, and whether Claude asked for the collection twice; then report to the project at fault.
