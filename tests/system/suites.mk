@@ -1941,7 +1941,7 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # measured against a copy of the store on a guest's disk. They are the cases
 # of tests/cases/host.virtiofs.json, each a case of
 # tests/system/virtiofs/run.sh, whose guests boot the RAM roots made below.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache virtiofs virtiofs-store
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache overlay virtiofs virtiofs-store
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
@@ -1951,6 +1951,7 @@ $(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
 $(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/overlay-guest: tests/system/containers/overlay/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
 $(SOLE_GUESTS): $(LIBC_STAMP)
