@@ -30,6 +30,7 @@
 #define CTA_TIMEOUT     7u
 #define CTA_MARK        8u
 #define CTA_ID          12u
+#define CTA_ZONE        18u
 
 #define CTA_TUPLE_IP    1u
 #define CTA_TUPLE_PROTO 2u
@@ -210,17 +211,17 @@ static int ctn_dump(struct socket *sock, uint32_t portid, const struct netns *ns
  * when a new connection has reused the tuple. */
 static int ctn_delete(const struct netns *ns, int family, const uint8_t *data, unsigned len)
 {
-    const struct nlattr *attr[CTA_ID + 1];
+    const struct nlattr *attr[CTA_ZONE + 1];
     const struct nlattr *selector;
     struct ct_tuple tuple;
     uint32_t id = 0, lock;
     int rc;
 
-    if (nla_parse(data, len, NULL, CTA_ID, attr, NULL)) {
+    if (nla_parse(data, len, NULL, CTA_ZONE, attr, NULL)) {
         return -EINVAL;
     }
     selector = attr[CTA_TUPLE_ORIG] ? attr[CTA_TUPLE_ORIG] : attr[CTA_TUPLE_REPLY];
-    if (!selector) {
+    if (!selector || attr[CTA_ZONE]) {
         return -EOPNOTSUPP;
     }
     if (attr[CTA_ID]) {
@@ -234,7 +235,7 @@ static int ctn_delete(const struct netns *ns, int family, const uint8_t *data, u
         return rc;
     }
     lock = net_lock();
-    rc = ct_delete(ns, &tuple, id);
+    rc = ct_delete(ns, &tuple, attr[CTA_ID] ? &id : NULL);
     net_unlock(lock);
     return rc;
 }
