@@ -24,8 +24,10 @@ account()
 {
     local user=$1
     shift
+    # The SDK can keep a compiler server after the build. It needs no
+    # copy of the reporter's SSH descriptor.
     env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u XDG_SESSION_ID \
-        runuser -u "$user" -- "$@"
+        runuser -u "$user" -- "$@" 3>&-
 }
 
 # console: check systemd and its services, then a restart and the journal.
