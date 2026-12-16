@@ -114,7 +114,7 @@ int conn_send_session(struct conn *c, uint32_t type, const void *body, size_t le
 static int read_setup(struct conn *c, char **cert, char **key)
 {
     struct rdp_msg_buf b[2];
-    int which = 0, setup = 0, i;
+    int which = 0, i;
 
     memset(b, 0, sizeof(b));
     b[0].max = b[1].max = 1 << 20;
@@ -125,10 +125,15 @@ static int read_setup(struct conn *c, char **cert, char **key)
             goto fail;
         rdp_msg_close_fds(c->msg);
         if (c->msg->hdr.type == RDP_MSG_SETUP) {
-            setup = 1;
+            const struct rdp_msg_setup *s = (const void *)c->msg->body;
+
+            if (c->graphics.fps || !rdp_msg_fits(c->msg, sizeof(*s)) ||
+                (s->fps != 30 && s->fps != 60))
+                goto fail;
+            c->graphics.fps = s->fps;
             continue;
         }
-        if (c->msg->hdr.type != RDP_MSG_PEM || !setup)
+        if (c->msg->hdr.type != RDP_MSG_PEM || !c->graphics.fps)
             goto fail;
         r = rdp_msg_gather(&b[which], c->msg);
         if (r < 0)
@@ -814,7 +819,7 @@ static void pump_frames(struct conn *c)
             c->bye = RDP_BYE_ERROR;
         frame_release(c, &c->frame, r >= 0);
         if (can)
-            c->next_frame_ns = now + 1000000000ULL / CONN_MAX_FPS;
+            c->next_frame_ns = now + 1000000000ULL / c->graphics.fps;
         can = can && video_can_send(c);
     }
     if (can && !c->requested && !c->frame.lent && now >= c->next_frame_ns) {
@@ -1013,6 +1018,7 @@ int main(void)
     if (!freerdp_peer_context_new(peer))
         goto out;
     c = (struct conn *)peer->context;
+    c->graphics.fps = setup.graphics.fps;
     if (configure(peer, cert, key) < 0)
         goto out;
     c->ctl_event = CreateFileDescriptorEventA(NULL, FALSE, FALSE, c->ctl, WINPR_FD_READ);
