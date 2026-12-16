@@ -36,6 +36,11 @@ import threading
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Nix copies this directory into each generation, so nothing is compiled into it.
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(REPO, "nix/boot"))
+import powercut  # noqa: E402  pylint: disable=wrong-import-position
+
 BUILD = os.path.join(REPO, "build/x86_64")
 BASE_DISK = os.path.join(BUILD, "images/installer-test.disk")
 NIX_INIT = os.path.join(BUILD, "nix-init/nix-init")
@@ -67,9 +72,9 @@ GEN = {n: "/nix/store/%s123456789abcdfghijklmnpqrsvwxyz-nixos-system-%s" % (n[1]
 
 # The first lines of a generation's shell. `cut N CMD...` runs CMD with the
 # machine stopped just before the N-th step that reaches the disk, a sync or
-# a write of GRUB's block; it runs in the tool's own shell, whose commands
-# of those names these functions take the place of. The steps are counted in a
-# file, since some run in a shell below that one.
+# a call of bootctl, which it names; it runs in the tool's own shell, whose
+# commands of those names these functions take the place of. The steps are
+# counted in a file, since some run in a shell below that one.
 INIT = """#!@TOOLS@/bin/sh
 export PATH=@TOOLS@/bin RACH2_BOOTCTL=@TOOLS@/bin/bootctl
 mount -t proc proc /proc 2>/dev/null
@@ -77,12 +82,12 @@ word=$(tr ' ' '\\n' < /proc/cmdline | sed -n 's/^rach2.generation=//p')
 tool() { sh @TOOLS@/rach2-generation.sh "$@"; }
 step() {
     echo x >> /run/steps
-    [ "$(wc -l < /run/steps)" -ne "$stop" ] || { echo CUT > /dev/console; sleep 1000; }
+    [ "$(wc -l < /run/steps)" -ne "$stop" ] || { echo "CUT $*" > /dev/console; sleep 1000; }
 }
 cut() {
     ( stop=$1; shift; rm -f /run/steps
-      sync() { step; busybox sync "$@"; }
-      bootctl_step() { step; @TOOLS@/bin/bootctl "$@"; }
+      sync() { step sync "$@"; busybox sync "$@"; }
+      bootctl_step() { step bootctl "$@"; @TOOLS@/bin/bootctl "$@"; }
       RACH2_BOOTCTL=bootctl_step
       . @TOOLS@/rach2-generation.sh; echo "UNCUT" )
 }
@@ -863,91 +868,85 @@ def case_unread_line(m):
     m.off()
 
 
-def pinned(m, pair):
-    """Fail when a record's generation has the pin of another, or, with `pair`,
-    when g1 and g2 are not the running generation and the fallback, each with
-    its pin."""
-    said = m.do("for n in running candidate fallback; do f=/etc/rach2/generation.$n;"
-                " [ $n != running ] || f=/etc/rach2/generation;"
-                " echo \"$n:$(cat $f 2> /dev/null):$(readlink /nix/var/nix/gcroots/rach2/$n)\";"
-                " done")
-    kept = {n: (path, pin) for n, path, pin in re.findall("(?m)^([a-z]+):(.*):(.*)$", said)}
-    for name, (path, pin) in kept.items():
-        if path and pin and path != pin:
-            raise Failed("the pin of %s is another's: %s" % (name, said))
-    if pair and (sorted(kept[n][0] for n in ("running", "fallback")) != [GEN["g1"], GEN["g2"]] or
-                 not kept["running"][1] or not kept["fallback"][1]):
-        raise Failed("g1 and g2 are not both kept: " + said)
+def look(m):
+    """Return the record this boot took and the records and pins it has."""
+    return powercut.look(m.do(powercut.LOOK), {path: name for name, path in GEN.items()})
 
 
-def cuts(m, command, least, record="candidate", pair=False):
-    """Cut the power before each step of `command` in turn, until it runs to its
-    end, and after each cut see one of g1 and g2 come up, pass and start
-    again at the boot after it. The state before each round is g1 running and
-    g2 published or not, as the caller's `command` needs, whose "reboot" starts
-    g2 from `record`. After each cut the records must be as `pinned` says.
-    Fewer than `least` cuts is a failure."""
-    steps = 0
-    while True:
-        steps += 1
-        for line in command[:-1]:
-            m.do(line) if line != "reboot" else (m.reboot(), m.up("g2", record))
-        m.type("set -- %s; cut %d \"$@\"" % (command[-1], steps))
+def cuts(m, command, plan, prepare=()):
+    """Cut the power before each step of `command`, whose steps are `plan`, and
+    once more after the last. Before each round g1 runs, and the lines `prepare`
+    are typed, whose "reboot TAKEN" starts g2 from the record TAKEN. After each
+    cut the boot must take the generation, and find the records and pins, that
+    the plan allows there; it passes its checks, and the boot after it must
+    start the same generation."""
+    for step in range(1, len(plan) + 2):
+        for line in prepare:
+            if line.startswith("reboot "):
+                m.reboot()
+                m.up("g2", line.split()[1])
+            else:
+                m.do(line)
+        before = look(m)[1]
+        m.do("sync")
+        m.type("set -- %s; cut %d \"$@\"" % (command, step))
         # A command that fails ends its shell with neither word.
-        if m.expect("(?m)^(CUT|UNCUT)$", never="(?m)^DONE$").group() == "UNCUT":
-            m.expect("(?m)^DONE$")
-            break
+        at = m.expect("(?m)^(?:CUT (.*)|UNCUT)\n", never="(?m)^DONE$").group(1)
+        want = plan[step - 1][0] if step <= len(plan) else None
+        if at != want:
+            raise Failed("step %d of '%s' is '%s' and not '%s'" % (step, command, at, want))
         m.cut()
         m.start()
-        name = m.expect("generation (g[0-9]) up, pid 1, record").group(1)
-        m.expect("\n")
-        if name not in ("g1", "g2"):
-            raise Failed("step %d: generation %s came up" % (steps, name))
-        said = m.do("tool healthy")
-        if "healthy: " not in said:
-            raise Failed("step %d: healthy said: %s" % (steps, said))
-        pinned(m, pair)
+        # A record armed before it is there ends in a restart, which hides it.
+        name = m.expect("generation (g[0-9]) up, pid 1, record .*\n", never="restarting").group(1)
+        taken, found = look(m)
+        why = powercut.judge(before, plan, step, name, taken, found)
+        if not why:
+            m.healthy(name)
+            why = powercut.settled(before, name, look(m)[1])
+        if why:
+            raise Failed("'%s' cut at step %d, '%s': %s" % (command, step, at, why))
         m.reboot()
-        again = m.expect("generation (g[0-9]) up, pid 1, record own").group(1)
-        if again != name:
-            raise Failed("step %d: generation %s passed, and then %s came up"
-                         % (steps, name, again))
-        print("check:   cut at step %d: %s, then %s" % (steps, name, again), flush=True)
+        m.up(name)
+        m.healthy(name)
+        print("check:   %s: cut at step %d, %s: %s" % (command.split()[0], step, at or "its end",
+                                                       name), flush=True)
         # Back to g1 for the next round.
-        m.healthy(again)
-        if again != "g1":
+        if name != "g1":
             m.do("tool publish " + GEN["g1"])
             m.reboot()
             m.up("g1", "candidate")
             m.healthy("g1")
-    if steps - 1 < least:
-        raise Failed("only %d steps were cut" % (steps - 1))
 
 
 def case_cut_publish(m):
-    """Power lost at each step of publishing a generation."""
+    """Power lost at each step of publishing a generation, which starts only
+    when the last one, that arms it, has ended."""
     m.install()
-    cuts(m, ["publish " + GEN["g2"]], 5)
+    cuts(m, "publish " + GEN["g2"], powercut.publish("g2"))
     m.off()
 
 
 def case_cut_healthy(m):
     """Power lost at each step of recording that a candidate passed."""
     m.install()
-    cuts(m, ["tool publish " + GEN["g2"], "reboot", "healthy"], 10)
+    cuts(m, "healthy", powercut.healthy("g2", "g1", "candidate"),
+         ["tool publish " + GEN["g2"], "reboot candidate"])
     m.off()
 
 
 def case_cut_rollback(m):
-    """Power lost at each step of recording that a rollback passed: neither of
-    the two generations is lost."""
+    """Power lost as a rollback is armed, and at each step of recording that it
+    passed: neither of the two generations is lost."""
     m.install()
     for name in ("g2", "g1"):
         m.do("tool publish " + GEN[name])
         m.reboot()
         m.up(name, "candidate")
         m.healthy(name)
-    cuts(m, ["tool rollback", "reboot", "healthy"], 10, "fallback", True)
+    cuts(m, "rollback", powercut.rollback())
+    cuts(m, "healthy", powercut.healthy("g2", "g1", "fallback"),
+         ["tool rollback", "reboot fallback"])
     m.off()
 
 

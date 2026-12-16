@@ -545,7 +545,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after every cut the old or the new generation starts and passes, the same one starts at the boot after it, each record has its own pin, and at least five steps were cut", "source": "program"}
+        {"assertion_id": "passed", "checks": "the steps that reach the disk are those of the plan, in its order; after a cut before any of them the old generation starts, and after the last the new one, as the candidate; each boot finds the records and pins that the plan allows there, and passes, and the same generation starts at the boot after it", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -573,7 +573,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after every cut the old or the new generation starts and passes, the same one starts at the boot after it, each record has its own pin, and at least ten steps were cut", "source": "program"}
+        {"assertion_id": "passed", "checks": "the steps that reach the disk are those of the plan, in its order; after a cut before or after any of them the generation that the running record names there starts, and finds the records and pins that the plan allows; it passes, and starts again at the boot after it", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -593,7 +593,7 @@
     },
     {
       "case_id": "host.nix-boot.cut-rollback",
-      "behavior": "power is cut before each step of recording that a rollback passed",
+      "behavior": "power is cut as a rollback is armed, and before each step of recording that it passed",
       "units": ["nix/boot", "nix/activation/rach2-generation.sh", "nix-init", "bootctl"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -601,7 +601,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after every cut one of the two generations starts and passes, the same one starts at the boot after it, both are recorded and pinned, and at least ten steps were cut", "source": "program"}
+        {"assertion_id": "passed", "checks": "the steps that reach the disk are those of the plan, in its order; the fallback starts only once it is armed; after a cut in its record the generation that the running record names there starts, with both generations recorded and pinned as the plan says; it passes, and starts again at the boot after it", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
