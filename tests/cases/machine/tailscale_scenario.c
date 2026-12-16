@@ -56,6 +56,21 @@ static const char *evidence(struct ts_case *s, const char *what, char name[64])
     return name;
 }
 
+/** Whether `text`, a run's output that is NULL when the run was lost or not
+ * made, has `part`. */
+static int has(const char *text, const char *part)
+{
+    return text != NULL && strstr(text, part) != NULL;
+}
+
+/** Whether the run `r` ended by itself with a status other than 0 and both
+ * its texts were read, as a refused login's do; a run that was lost, or not
+ * made after an earlier failure, did neither. */
+static int refused(const struct net_run *r)
+{
+    return r->end.end == ETUDE_END_EXITED && r->end.value != 0 && r->out != NULL && r->err != NULL;
+}
+
 /** Copy the first line of `r`'s standard error, or of its output when that
  * is empty, into `buf` of `size` bytes, to show in a failure. */
 static const char *said(const struct net_run *r, char *buf, size_t size)
@@ -241,8 +256,7 @@ static void enrol(struct ts_case *s)
     net_run_free(&r);
     direct(s, "until grep -q 'node: logged in as' " LOG "; do sleep 1; done; ls " STATE, NULL, &r);
     net_assert(&s->u, "key-removed",
-               net_exited0(&r) && strstr(r.out, "node.conf") != NULL &&
-                   strstr(r.out, "authkey") == NULL,
+               net_exited0(&r) && has(r.out, "node.conf") && !has(r.out, "authkey"),
                "the auth key is still on the stick");
     net_run_free(&r);
 }
@@ -273,15 +287,16 @@ static void peers(struct ts_case *s)
     net_step(&s->u, "allowed");
     read = read_boot_id(s, "known", 1, before);
     direct(s, "cat /proc/sys/kernel/random/boot_id", NULL, &r);
-    net_assert(&s->u, "allowed",
-               read && strcmp(net_copy_line(r.out, line, sizeof(line)), s->boot_id) == 0,
+    net_copy_line(r.out, line, sizeof(line));
+    net_assert(&s->u, "allowed", read && strcmp(line, s->boot_id) == 0,
                "boot_id [%s] through the peer, [%s] in the guest", s->boot_id, line);
     net_run_free(&r);
 
     net_step(&s->u, "denied");
     login(s, DENIED, "known", 0, "echo IN\"\"SIDE", &r);
-    net_assert(&s->u, "denied", !net_exited0(&r) && strstr(r.out, "INSIDE") == NULL,
-               "the denied peer logged in");
+    net_assert(&s->u, "denied", refused(&r) && !has(r.out, "INSIDE"),
+               "the denied peer logged in, or its login was not tried: %s",
+               said(&r, line, sizeof(line)));
     net_run_free(&r);
     direct(s, "grep 'Drop: TCP{100' " LOG, NULL, &r);
     net_assert(&s->u, "filter", net_exited0(&r) && net_count(r.out, "Drop: TCP{100") != 0,
@@ -379,14 +394,15 @@ struct transport {
     uint64_t relay_in, relay_out;
 };
 
-/** Read the named series of a metrics report into `*value`. */
+/** Read the named series of a metrics report, `text` or NULL for none, into
+ * `*value`. */
 static int metric(const char *text, const char *series, uint64_t *value)
 {
     char prefix[96];
     const char *line;
 
     snprintf(prefix, sizeof(prefix), "\n%s ", series);
-    line = strstr(text, prefix);
+    line = text != NULL ? strstr(text, prefix) : NULL;
     return line != NULL && sscanf(line + strlen(prefix), "%" SCNu64, value) == 1;
 }
 
@@ -433,7 +449,7 @@ static void direct_copy(struct ts_case *s)
     snprintf(command, sizeof(command), "tailscale ping --c=10 %s", peer);
     snprintf(endpoint, sizeof(endpoint), "via 10.0.2.2:%s ", s->port[UDP]);
     direct(s, command, NULL, &r);
-    held = net_exited0(&r) && strstr(r.out, endpoint) != NULL;
+    held = net_exited0(&r) && has(r.out, endpoint);
     net_assert(&s->u, "direct-before", held, "expected %sbut got [%s]", endpoint,
                said(&r, line, sizeof(line)));
     net_run_free(&r);
@@ -553,8 +569,7 @@ static void lost(struct ts_case *s)
     same = same_node(s, &count);
     net_assert(&s->u, "new-node", same && count == 2, "the tailnet has %u nodes", count);
     login(s, ALLOWED, "known", 0, "true", &r);
-    net_assert(&s->u, "old-key-gone",
-               !net_exited0(&r) && strstr(r.err, "Host key verification failed") != NULL,
+    net_assert(&s->u, "old-key-gone", refused(&r) && has(r.err, "Host key verification failed"),
                "the machine has the host key it lost: %s", said(&r, line, sizeof(line)));
     net_run_free(&r);
     net_assert(&s->u, "new-key", read_boot_id(s, "known.new", 1, before),
