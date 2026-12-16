@@ -16,7 +16,8 @@
 #
 #   * adds the half's programs, the account `second` and Docker, which are in
 #     machine/qemu.nix and machine/lenovo.nix, to the configuration and
-#     switches to it;
+#     switches to it, unless the running system was built with them, as the
+#     Lenovo's trial root is;
 #   * gives `desktop`, `second` and `test` a password each, and `second`
 #     another for the remote desktop, whose certificate it makes;
 #   * makes the test's files with make.sh and puts them into the homes;
@@ -25,19 +26,30 @@
 #   * fetches what the scenarios would download: the catalogues, the systems
 #     of U3 and U4, BusyBox's image and, for QEMU, Prism's AppImage;
 #   * prints what heads the round and what is left to do by hand, and in QEMU
-#     restarts the machine, so that the hour begins at its login window.
+#     restarts the machine, so that the hour begins at its login window; on
+#     the Lenovo it arms the trial root once more for the restart that the
+#     tester makes by hand.
 #
 # The passwords are made by the first run and kept for the next ones in
 # build/flow/user-test/passwords, a line `NAME PASSWORD` each, `second-rdp` the
 # remote desktop's. They are shown nowhere. A stopped run is repeated whole.
 #
-# The machine needs /etc/nixos/configuration.nix with an `imports = [` list,
-# which nixos-rebuild builds with no option. The script adds one line to the
-# list, ./user-test.nix, a file of its own. The modules come from a copy of
-# this tree's, /root/user-test/tree. -t names the tree on the machine that its
-# configuration is made from, when that already imports one of them: a module
-# read from two places is defined twice. /root/user-test/system has the
-# changes that U3 and U4 make.
+# A system built with the half's programs has the half's name in
+# /etc/user-test, and the script switches nothing and builds no system of U3
+# and U4 there. The Lenovo's trial root is such a system: the row user-test of
+# tests/system/lenovo-visit/build.sh builds it, since a trial root boots once,
+# from a word of its boot line, and a switch's boot loader can arm no
+# generation of it. Its restart is that boot again, which the script arms
+# with rach2-bootctl, so the machine starts the trial root once more and the
+# installed system after that.
+#
+# Any other machine needs /etc/nixos/configuration.nix with an `imports = [`
+# list, which nixos-rebuild builds with no option. The script adds one line
+# to the list, ./user-test.nix, a file of its own. The modules come from a
+# copy of this tree's, /root/user-test/tree. -t names the tree on the machine
+# that its configuration is made from, when that already imports one of
+# them: a module read from two places is defined twice. /root/user-test/system
+# has the changes that U3 and U4 make.
 #
 # The tester's side needs git and an ffmpeg with libx264, or Nix to get them.
 # The exit status is 0 when all was done, 1 when a step failed and 2 for a
@@ -126,8 +138,15 @@ trap 'exit 130' HUP INT TERM
 
 say "machine: look"
 on 'test -e /run/current-system/nixos-version' || fail "no NixOS system answers to: $*"
-on 'test -f /etc/nixos/configuration.nix' ||
-    fail "the machine has no /etc/nixos/configuration.nix to add the programs to"
+built=$(on 'cat /etc/user-test 2> /dev/null' || :)
+trial=
+! on 'grep -qw rach2.slot=trialroot /proc/cmdline' || trial=1
+if [ "$built" != "$half" ]; then
+    [ -z "$trial" ] ||
+        fail "a trial root cannot switch: boot one built with the $half half's programs, as tests/system/lenovo-visit/build.sh's row user-test is"
+    on 'test -f /etc/nixos/configuration.nix' ||
+        fail "the machine has no /etc/nixos/configuration.nix to add the programs to"
+fi
 
 say "files: make"
 if command -v git > /dev/null && command -v ffmpeg > /dev/null; then
@@ -140,17 +159,6 @@ fi
 # A Mac's tar would add its own files beside these.
 COPYFILE_DISABLE=1
 export COPYFILE_DISABLE
-
-say "programs: add to the configuration and switch"
-if [ -z "$tree" ]; then
-    tree=/root/user-test/tree
-    tar -C "$top" -cf - nix/apps nix/python nix/containers \
-        man/man8/rach2-containers.8 tests/fixtures/user-test |
-        with "rm -rf $tree && mkdir -p $tree && tar -C $tree --no-same-owner -xf -"
-fi
-fixtures=$tree/tests/fixtures/user-test
-on "test -f $fixtures/machine/$half.nix" || fail "$fixtures/machine/$half.nix is not on the machine"
-on "mkdir -p /root/user-test && ln -sfn $fixtures/system /root/user-test/system"
 
 # configure [FILE]: make ./user-test.nix import the half's programs, and the
 # change of the system in FILE.
@@ -167,12 +175,26 @@ configure()
 EOF
 }
 
-configure
-on "cd /etc/nixos && { grep -q '/user-test\\.nix' configuration.nix ||
-    sed -i 's|imports *= *\\[|&\\n    ./user-test.nix|' configuration.nix; }
-    grep -q '/user-test\\.nix' configuration.nix" ||
-    fail "no imports = [ in /etc/nixos/configuration.nix; add ./user-test.nix to its imports"
-on 'nixos-rebuild switch'
+if [ "$built" = "$half" ]; then
+    say "programs: the running system was built with them"
+else
+    say "programs: add to the configuration and switch"
+    if [ -z "$tree" ]; then
+        tree=/root/user-test/tree
+        tar -C "$top" -cf - nix/apps nix/python nix/containers \
+            man/man8/rach2-containers.8 tests/fixtures/user-test |
+            with "rm -rf $tree && mkdir -p $tree && tar -C $tree --no-same-owner -xf -"
+    fi
+    fixtures=$tree/tests/fixtures/user-test
+    on "test -f $fixtures/machine/$half.nix" || fail "$fixtures/machine/$half.nix is not on the machine"
+    on "mkdir -p /root/user-test && ln -sfn $fixtures/system /root/user-test/system"
+    configure
+    on "cd /etc/nixos && { grep -q '/user-test\\.nix' configuration.nix ||
+        sed -i 's|imports *= *\\[|&\\n    ./user-test.nix|' configuration.nix; }
+        grep -q '/user-test\\.nix' configuration.nix" ||
+        fail "no imports = [ in /etc/nixos/configuration.nix; add ./user-test.nix to its imports"
+    on 'nixos-rebuild switch'
+fi
 
 say "accounts: give passwords"
 secrets=$top/build/flow/user-test/passwords
@@ -231,23 +253,27 @@ on "runuser -l desktop -c 'tar -C .cache -cf - nix' |
     runuser -l second -c 'mkdir -p .cache && tar -C .cache -xf -'"
 
 # Each is built with the half's programs and not switched to. The links keep
-# them from a collection of garbage, which U2 runs before U3.
-say "fetch: the systems of U3 and U4"
-systems="mines broken"
-if on 'command -v rach2-generation > /dev/null'; then
-    systems="$systems memory"
-else
-    echo "user-test: not Rach2's system: no root in memory is built"
+# them from a collection of garbage, which U2 runs before U3. A system built
+# with the programs has no configuration to make them from, and is the
+# Lenovo's, which has no U3 and U4.
+if [ "$built" != "$half" ]; then
+    say "fetch: the systems of U3 and U4"
+    systems="mines broken"
+    if on 'command -v rach2-generation > /dev/null'; then
+        systems="$systems memory"
+    else
+        echo "user-test: not Rach2's system: no root in memory is built"
+    fi
+    on 'mkdir -p /root/user-test/built'
+    for system in $systems; do
+        configure "/root/user-test/system/$system.nix"
+        on "mkdir -p /root/user-test/built/$system && cd /root/user-test/built/$system && nixos-rebuild build" || {
+            configure
+            fail "the system with system/$system.nix does not build"
+        }
+    done
+    configure
 fi
-on 'mkdir -p /root/user-test/built'
-for system in $systems; do
-    configure "/root/user-test/system/$system.nix"
-    on "mkdir -p /root/user-test/built/$system && cd /root/user-test/built/$system && nixos-rebuild build" || {
-        configure
-        fail "the system with system/$system.nix does not build"
-    }
-done
-configure
 
 say "fetch: BusyBox's image"
 fetch on 'docker pull -q busybox:1.37'
@@ -263,10 +289,23 @@ say "ready: for the head of the round"
 echo "tree: $(git -C "$top" rev-parse HEAD 2> /dev/null || echo unknown)"
 on 'uname -srv; readlink -f /run/current-system; df -h / /nix /home; free -m'
 
+if [ -n "$trial" ]; then
+    # A block that `bootctl rootimage` staged is the entry trialroot, and is
+    # armed again only when it names this root; the block of the Lenovo
+    # visit's arm.sh is run by the candidate's trial.
+    say "restart: arm the trial root again"
+    # shellcheck disable=SC2016 # the machine's shell expands it
+    on 'image=$(tr " " "\n" < /proc/cmdline | sed -n "s/^rach2\.rootimage=//p" | head -n 1)
+        if rach2-bootctl status | grep -qxF "bootctl: trial root: $image"; then
+            rach2-bootctl trial trialroot
+        else
+            rach2-bootctl trial candidate
+        fi' || fail "the trial root could not be armed for the restart"
+fi
 if [ "$half" = lenovo ]; then
     say "left to do by hand:"
     echo "  * start Prism, launch a demo of the version it offers once, and delete the instance"
-    echo "  * log everybody out and restart into the new system, as the machine skill's trial does"
+    echo "  * log everybody out and restart with systemctl reboot, which starts this system once more${trial:+, as armed}"
 else
     say "restart: the hour begins at the login window"
     # ssh may be cut off before it can say that the restart was asked for.
