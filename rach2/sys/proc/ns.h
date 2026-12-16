@@ -607,10 +607,11 @@ void ns_start(void);
  * (network/socket/socket.c). */
 void net_ns_gone(struct netns *ns);
 
-/** A new network namespace's `lo`, down and with no address, as Linux makes
- * one, from the heap: the namespace frees it with `kfree` when it ends.
- * NULL when memory is short (network/netif.c). */
-struct netdev *netif_ns_lo_new(void);
+/** The `lo` of `ns`, a new network namespace, down and with no address, as
+ * Linux makes one, from the heap, with the namespace's first routing rules:
+ * the namespace frees it with `kfree` when it ends. NULL when memory is
+ * short (network/netif.c). */
+struct netdev *netif_ns_lo_new(const struct netns *ns);
 
 /** The end of the IPC namespace `ns`: its semaphore sets and message queues
  * are removed, its shared memory segments are marked for removal, and its

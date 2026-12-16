@@ -75,6 +75,48 @@ struct netdev *netdev_at(int n)
         CHECK(lock_depth > 0);
     return n == 0 ? &card : 0;
 }
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+/** The first namespace's interface `n`, as `netdev_at` gives it. */
+struct netdev *netdev_seen_at(int n)
+{
+    return netdev_at(n);
+}
+/** The first namespace's interface of index `index`. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    int i;
+
+    for (i = 0; i < netdev_seen_count(); i++) {
+        if (netdev_at(i) && netdev_at(i)->index == index)
+            return netdev_at(i);
+    }
+    return 0;
+}
+/** The first namespace's `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+/** The model has no other namespace to move an interface to. */
+int netdev_move(struct netdev *nd, const struct netns *to)
+{
+    (void)nd;
+    (void)to;
+    return -EINVAL;
+}
+/** The model has no process or descriptor that names a namespace. */
+int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
+{
+    (void)by_fd;
+    (void)id;
+    (void)to;
+    return -ESRCH;
+}
 /** Report the physical carrier independently of administrative state. */
 int netdev_running(const struct netdev *nd)
 {

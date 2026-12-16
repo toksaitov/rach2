@@ -272,6 +272,45 @@ const struct netdev_ops rtl8168_netdev = {"third",    third_init, third_tx,    0
 
 #include "network/driver/netdev.c"
 
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The model's first namespace's `lo`, the probe's. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+
+/** The model's one processor's sending context, of the first namespace. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
+
+/** The model's namespaces do not end. */
+void tap_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces do not end. */
+void netdev_route_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces do not end. */
+void net_rule_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
 /** Put every model back to a state where nothing has happened, with `a`, `b`
  * and `c` as the verdicts of the three models' first cards. */
 static void reset(int a, int b, int c)

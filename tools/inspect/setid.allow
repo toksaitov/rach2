@@ -42,6 +42,18 @@ trusted file 0755:0:0 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
 sentinel /sbin/init 0755:0:0
 init oompressure-guest
 
+# The cgroup2 fixture runs its check as process 1 and nothing else.
+manifest cgroup2-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/cgroup2-guest
+sentinel /sbin/init 0755:0:0
+init cgroup2-guest
+
+# So does the devbpf fixture.
+manifest devbpf-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/devbpf-guest
+sentinel /sbin/init 0755:0:0
+init devbpf-guest
+
 # The watchdog diagnostic image has three root-run tools and no set-id files.
 manifest watchdog
 trusted file 0755:0:0 /watchdogprobe build/tests/watchdogprobe

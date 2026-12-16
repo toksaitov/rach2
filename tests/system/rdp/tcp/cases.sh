@@ -14,7 +14,9 @@
 # A case prints `rdp-tcp: pass: CASE` or `rdp-tcp: fail: CASE: DETAIL`, and a
 # failed case keeps its directory, which the last line names. The exit
 # status is 0 when every case passed, 1 when one failed and 2 for a CASE
-# not known. Scratch is under TMPDIR, or build/tmp.
+# not known. Scratch is under TMPDIR, or build/tmp. With RDP_PATIENT set, as
+# `tests/run rdp` sets it, no wait has a time limit of its own: each ends with
+# what it waits for or with the process it waits on.
 #
 
 set -u
@@ -126,23 +128,28 @@ why() {
     return 1
 }
 
+# tick N: spend a tenth of a second of a wait, whose count `i` the caller
+# set to 0; fail after N of them.
+tick() {
+    i=$((i + 1))
+    [ -n "${RDP_PATIENT:-}" ] || [ "$i" -lt "$1" ] || return 1
+    sleep 0.1
+}
+
 # await PATTERN: wait until rdpd's log has a line that matches.
 await() {
     i=0
     while ! grep -q -- "$1" "$C/rdpd.log"; do
-        i=$((i + 1))
-        [ "$i" -lt 300 ] || return 1
-        sleep 0.1
+        kill -0 "$RDPD" 2>/dev/null && tick 300 || return 1
     done
 }
 
-# ready FILE: wait until a background client has made FILE, once it drew.
+# ready FILE PID: wait until the background client PID has made FILE, once it
+# drew.
 ready() {
     i=0
     while [ ! -e "$1" ]; do
-        i=$((i + 1))
-        [ "$i" -lt 300 ] || return 1
-        sleep 0.1
+        kill -0 "$2" 2>/dev/null && tick 300 || return 1
     done
 }
 
@@ -170,9 +177,7 @@ start_server() {
     i=0
     while ! grep -q '^rdpd: listening on' "$C/rdpd.log"; do
         kill -0 "$RDPD" 2>/dev/null || why "rdpd did not start" || return 1
-        i=$((i + 1))
-        [ "$i" -lt 100 ] || why "rdpd did not listen" || return 1
-        sleep 0.1
+        tick 100 || why "rdpd did not listen" || return 1
     done
     PORT=$(sed -n 's/^rdpd: listening on .* port \([0-9]*\)$/\1/p' "$C/rdpd.log")
 }
@@ -184,7 +189,7 @@ probe() {
     extra=$2
     shift 2
     # shellcheck disable=SC2086
-    HOME=$W/home "$BIN/rdp-probe" "$@" -- /v:127.0.0.1 /port:"$PORT" /u:"$PUSER" \
+    HOME=$W/home "$BIN/rdp-probe" ${RDP_PATIENT:+-p} "$@" -- /v:127.0.0.1 /port:"$PORT" /u:"$PUSER" \
         /p:"$PPASS" $CERT /sec:nla $extra >"$C/$log" 2>&1
 }
 
@@ -316,9 +321,7 @@ case_slow_link() {
     RELAY=$!
     i=0
     while ! grep -q '^rdp-relay: listening' "$C/relay.log"; do
-        i=$((i + 1))
-        [ "$i" -lt 100 ] || why "the relay did not start" || return 1
-        sleep 0.1
+        kill -0 "$RELAY" 2>/dev/null && tick 100 || why "the relay did not start" || return 1
     done
     server_port=$PORT
     PORT=$(sed -n 's/^rdp-relay: listening on port \([0-9]*\)$/\1/p' "$C/relay.log")
@@ -360,7 +363,7 @@ case_replaced() {
     probe first.log "" -e "frame" -e "run touch $C/first.ready" \
         -e "end ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION 60000" &
     first=$!
-    ready "$C/first.ready" || why "the first client did not draw; see first.log" || return 1
+    ready "$C/first.ready" "$first" || why "the first client did not draw; see first.log" || return 1
     probe second.log "" -e "frame" -e "key 0x30" -e "$CTRL_C" -e "expect-clip b" ||
         why "the second client failed; see second.log" || return 1
     wait "$first" || why "the first client was not told it was replaced; see first.log"
@@ -373,9 +376,7 @@ case_logout() {
     old=$(sessions)
     i=0
     while kill -0 "$old" 2>/dev/null; do
-        i=$((i + 1))
-        [ "$i" -lt 100 ] || why "the session outlived its logout" || return 1
-        sleep 0.1
+        tick 100 || why "the session outlived its logout" || return 1
     done
     probe again.log "" -e "frame" -e "key 0x15" -e "$CTRL_C" -e "expect-clip y" ||
         why "the next logon did not get a fresh desktop; see again.log" || return 1
@@ -413,7 +414,7 @@ case_revoked() {
     serve || return 1
     probe live.log "" -e "frame" -e "run touch $C/live.ready" -e "end 60000" &
     live=$!
-    ready "$C/live.ready" || why "the client did not draw; see live.log" || return 1
+    ready "$C/live.ready" "$live" || why "the client did not draw; see live.log" || return 1
     cred revoke "$PUSER" || why "rdp-cred cannot revoke" || return 1
     wait "$live" || why "the revoked client's connection did not end; see live.log" || return 1
     logged "rdpd: revoke: ending $PUSER's connection" || why "rdpd logged no revocation" ||

@@ -1,4 +1,4 @@
-/* Exercise cgroup2 in a disposable RAM boot and power off after the check. */
+/* cgroup2_guest.c: process 1 of the cgroup2 suite, which checks the groups. */
 
 #define _GNU_SOURCE
 #include <errno.h>

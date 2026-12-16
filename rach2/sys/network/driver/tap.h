@@ -74,6 +74,16 @@
  * failure is logged and leaves the machine without the device. */
 void tap_start(void);
 
+struct netns;
+
+/**
+ * The network namespace `ns` ends: each TUN and TAP made in it, or moved to
+ * it, is withdrawn, as Linux deletes them with the namespace. A descriptor
+ * attached to one reads and writes EBADFD from then on, and its record is
+ * free again once the descriptor closes. Called from `netdev_ns_gone`.
+ */
+void tap_ns_gone(const struct netns *ns);
+
 struct fd_entry;
 
 /** Whether the descriptor `e` is an open of /dev/net/tun. */

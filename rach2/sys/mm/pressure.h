@@ -56,8 +56,10 @@ int mem_oom_adjust(struct process *p, int value);
 /** Register /proc/PID/oom_score at boot (component.h). */
 void mem_start(void);
 
-/** Handle a refused user fault, with the big lock held and no other lock.
- * The instruction can retry after reclaim or while a victim exits. */
+/** Handle a refused user fault, with the big lock held and no other lock:
+ * a fault a group's memory.max refused ends a victim inside the group
+ * (`mem_charge_ops`), another reclaims and ends a victim anywhere. The
+ * instruction can retry after reclaim or while a victim exits. */
 void mem_oom_fault(void);
 
 /** Frames the caches together aim to hold at most while memory is short, a
@@ -120,6 +122,71 @@ void mem_balance(void);
  * low mark and the caller is not an interrupt handler. A fault asks first,
  * so that it lets its regions' lock go only when the caches will run. */
 int mem_short(void);
+
+/*
+ * The memory controller's charges of user frames (proc/controllers/memory.c),
+ * which the frame allocator makes as it gives a user frame out and takes back
+ * as the frame is freed, as Linux charges a folio to a memory cgroup. A charge
+ * is named by its group's id, from 1 to 65535.
+ *
+ * charge: charge `pages` frames to the calling process's group: the id, 0
+ *   when nothing is charged (no process, or a kernel thread), or -1 when a
+ *   group's memory.max refuses them, after which the fault that wanted them
+ *   reaches `oom`. It takes only the controller's spinlock, and runs with or
+ *   without the big lock.
+ * charge_to: charge `pages` frames to `id` whatever its limit, for a huge
+ *   page that takes the place of frames charged to it.
+ * uncharge: give back `pages` frames charged to `id`, from any context,
+ *   with the frame allocator's lock held.
+ * oom: for a refused fault, with the big lock: 1 when the calling process's
+ *   group is at its limit and the file cache's reclaim has made room, or a
+ *   victim inside it has been chosen or is still exiting; 0 to leave the
+ *   fault to the machine's own path.
+ */
+struct mem_charge_ops {
+    int (*charge)(uint32_t pages);
+    void (*charge_to)(int id, uint32_t pages);
+    void (*uncharge)(int id, uint32_t pages);
+    int (*oom)(void);
+};
+
+/**
+ * Drop up to `want` clean pages of the file cache, the least recently used
+ * first, whatever the free count: the reclaim a memory group's limit asks
+ * for before it ends a victim, since the cache's pages stay charged to the
+ * group that read them, as Linux's try_to_free_mem_cgroup_pages. The pages
+ * may be any group's. Returns the frames freed. With the big lock held.
+ */
+uint32_t mem_reclaim_cache(uint32_t want);
+
+/** Register the controller's charges at boot, and make the frame
+ * allocator's table of the charge of each frame. Returns 0 or -ENOMEM. */
+int mem_charge_register(const struct mem_charge_ops *ops);
+
+/** `charge` of the registered controller, or 0 before one registers. */
+int mem_charge(uint32_t pages);
+
+/** `charge_to` of the registered controller, nothing for an `id` of 0. */
+void mem_charge_to(int id, uint32_t pages);
+
+/** `uncharge` of the registered controller, nothing for an `id` of 0. */
+void mem_uncharge(int id, uint32_t pages);
+
+/**
+ * Choose a victim as `mem_oom_fault` does, among the processes for which
+ * `member` answers nonzero, every process for a NULL `member`, and end it,
+ * with the big lock held. Returns 2 when one was ended, with its record in
+ * `*victim` when `victim` is not NULL, 1 when an earlier victim among them
+ * is still exiting, and 0 when none may be ended.
+ */
+int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), const void *arg,
+                    const struct process **victim);
+
+/** End every process that `mem_oom_kill_in` could choose among those for
+ * which `member` answers nonzero, as memory.oom.group asks, with the big
+ * lock held. Returns how many were ended. */
+unsigned int mem_oom_kill_all_in(int (*member)(const struct process *p, const void *arg),
+                                 const void *arg);
 
 /** Count one level of interrupt entered, for `in_interrupt`. */
 void irq_enter(void);

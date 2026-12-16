@@ -13,13 +13,11 @@
 # (bed/measure) with the graphics runners it uses, and 82-4b's check.sh with
 # the source of 78-10d's crcmodes, which the root's cc, TinyCC, builds here
 # with -static, as it requires of every program (tcc(1)). The VMs'
-# disks, which only an x86-64 Linux host builds, are on the data partition,
-# /dev/disk0p6, in native/bed: vm.disk, the bed's VM raw, and guest.qcow2,
-# guest.tar and id_ed25519, the forward guest's disk, archive and key. SUMS,
-# tests/kvm/ref/lenovo-bed.sha256, has the SHA-256 of each. The partition is
-# mounted read-only, and unmounted at the exit; when it is mounted already,
-# which a second mount of it would find busy, the script reads it where it
-# is and leaves it mounted. QEMU opens each disk with snapshot=on and writes
+# disks, which only an x86-64 Linux host builds, are in /var/native/bed on the
+# root partition, where tests/native/bedcopy.sh puts them before the cases:
+# vm.disk, the bed's VM raw, and guest.qcow2, guest.tar and id_ed25519, the
+# forward guest's disk, archive and key. SUMS, tests/kvm/ref/lenovo-bed.sha256,
+# has the SHA-256 of each. QEMU opens each disk with snapshot=on and writes
 # nothing to it.
 #
 #   shm      bed-shm.sh -w -g 0000:00:02.0: the session on the region's
@@ -70,12 +68,12 @@
 set -eu
 
 here=$(pwd)
-data=/dev/disk0p6
+bed=/var/native/bed
 gpu=0000:00:02.0
 pidfile=/run/rach2-desktop.pid
 socket=/run/user/1001/wayland-0
 user=desktop services=/var/log/services
-mounted='' before='' touched='' result=''
+before='' touched='' result=''
 # Where the services log stood at the start.
 offset=$(stat -c %s "$services" 2> /dev/null || echo 0)
 # The memory the shm rung keeps out of its VM, in MiB: Rach2 with no
@@ -94,18 +92,17 @@ fail()
     exit 1
 }
 
-# cleanup: unmount what the script mounted, leave the session as it was
-# found once the script may have changed it and print its line, and print
-# the result last: the one fail or the end gave, or the status of an exit
-# neither gave, by a signal or set -e. HUP, INT and TERM are ignored from
-# its start, and from the start of their own traps, which end in it.
+# cleanup: leave the session as it was found once the script may have
+# changed it and print its line, and print the result last: the one fail or
+# the end gave, or the status of an exit neither gave, by a signal or set -e.
+# HUP, INT and TERM are ignored from its start, and from the start of their
+# own traps, which end in it.
 # shellcheck disable=SC2329 # the exit trap runs it
 cleanup()
 {
     st=$?
     trap '' HUP INT TERM
     trap - EXIT
-    [ -z "$mounted" ] || umount "$mounted" 2> /dev/null || umount -l "$mounted" 2> /dev/null || :
     if [ -n "$before" ] && [ -z "$touched" ]; then
         echo "bed: session: before $before, after $(session_state), untouched"
     elif [ -n "$before" ]; then
@@ -139,20 +136,6 @@ trap cleanup EXIT
 trap 'trap "" HUP INT TERM; exit 129' HUP
 trap 'trap "" HUP INT TERM; exit 130' INT
 trap 'trap "" HUP INT TERM; exit 143' TERM
-
-# mount_point DEV: where the block device DEV is mounted, empty when it is
-# not, found by its device number, since the mount table may name it by
-# another path.
-mount_point()
-{
-    dev=$(stat -L -c %t:%T "$1") || return 0
-    while read -r src dir _; do
-        if [ -b "$src" ] && [ "$(stat -L -c %t:%T "$src")" = "$dev" ]; then
-            echo "$dir"
-            return 0
-        fi
-    done < /proc/mounts
-}
 
 # procs ARGS...: pgrep ARGS's lines. Its status 1, no process matched, is
 # an empty answer; any other failure is named on stderr and returns 2, since
@@ -358,18 +341,8 @@ cc -std=c99 -static -O2 -o kit/crcmodes crcmodes.c > crcmodes.build 2>&1 ||
     fail "crcmodes did not build: $(tail -n 3 crcmodes.build)"
 chmod -R a+rX kit
 
-# The disks, checked in place on the partition: where it is mounted
-# already, or mounted read-only here.
-at=$(mount_point "$data")
-if [ -n "$at" ]; then
-    echo "bed: data: $data mounted at $at already, read there"
-else
-    mkdir -p data
-    mount -t ext2 -o ro "$data" data || fail "$data would not mount read-only"
-    mounted=$here/data
-    at=$mounted
-fi
-bed=$at/native/bed
+# The disks, checked where they are.
+[ -d "$bed" ] || fail "no $bed: tests/native/bedcopy.sh copies it"
 (cd "$bed" && grep -v '^#' "$sums" | sha256sum -c) > disks.check 2>&1 || {
     cat disks.check
     fail "a disk differs from $sums"

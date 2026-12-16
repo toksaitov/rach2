@@ -40,6 +40,14 @@ int32_t cgroup2_write_control(struct vfs_mount *mnt, struct cgroup_node *node, c
 /** Check permission to move from source to dst, through mnt. */
 int cgroup2_may_move(struct vfs_mount *mnt, struct cgroup *source, struct cgroup *dst);
 
+/** Post an inotify modification of a controller's file in group to each
+ * mounted view, as Linux's cgroup_file_notify, with the big lock held. */
+void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file);
+
+/** Post an inotify modification of the group's cgroup.events to each
+ * mounted view, for a change of its frozen state, with the big lock held. */
+void cgroup2_events_changed(struct cgroup *group);
+
 /** Find the group whose directory the caller's descriptor fd has open, as
  * Linux's cgroup_get_from_fd finds it for bpf(2). Return 0 with the group,
  * which the descriptor holds for the call, in *out, -EBADF for a descriptor

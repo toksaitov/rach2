@@ -34,6 +34,7 @@ extern void (*kheap_host_freeing)(void *p);
 #include "../../rach2/sys/network/driver/netdev.h"
 #include "../../rach2/sys/network/ip6/nd6.h"
 #include "../../rach2/sys/network/ip6/route6.h"
+#include "../../rach2/sys/network/ip/ip.h"
 #include "../../rach2/sys/cmdline.h"
 #include "../../rach2/sys/lib/kerrno.h"
 #include "../../rach2/sys/lib/kstring.h"
@@ -199,6 +200,33 @@ struct netdev *netdev_first(void)
 struct netdev *netdev_loopback(void)
 {
     return 0;
+}
+
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The model's one processor's sending context, of the first namespace. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
+
+/** The model's first namespace's `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+
+/** The model's namespaces do not end. */
+void route6_ns_gone(const struct netns *ns)
+{
+    (void)ns;
 }
 
 /** Report the model's two interfaces. */

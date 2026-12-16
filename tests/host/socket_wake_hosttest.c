@@ -449,6 +449,12 @@ struct netdev *netdev_at(int n)
     return NULL;
 }
 
+/** The model's namespaces have no interfaces of their own. */
+void netdev_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
 /** No socket of the wake fixture joins a group. */
 void netdev_leave6(struct netdev *nd, const uint8_t *group)
 {

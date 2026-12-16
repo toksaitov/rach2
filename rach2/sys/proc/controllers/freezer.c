@@ -1,0 +1,250 @@
+/*
+ * freezer.c: cgroup.freeze, which keeps every thread of a group and the
+ * groups below it out of user mode until the group is thawed, and the
+ * frozen state cgroup.events reports, as Linux's kernel/cgroup/freezer.c.
+ */
+
+#include "controllers.h"
+
+#include "../../fs/cgroup2/cgroup2.h"
+#include "../../lib/kerrno.h"
+#include "../../lib/kstd.h"
+#include "../cgroup/tree.h"
+#include "../process.h"
+#include "../tgroup.h"
+#include "../wait_queue.h"
+
+/* A group's freeze. The big lock covers it. */
+struct freezer_state {
+    uint32_t freeze;    /* cgroup.freeze as written */
+    uint32_t effective; /* this group or one above it is frozen */
+};
+
+static const struct cgroup_controller freezer_controller;
+
+/* The threads parked in a frozen group (`freezer_park`). */
+static wait_queue_t freeze_wq;
+
+/** A group's state. */
+static struct freezer_state *freezer_of(const struct cgroup *group)
+{
+    return cgroup_state(group, &freezer_controller);
+}
+
+/** The next group after `g` in a walk of the groups at and below `top`,
+ * each before its children, or NULL at the end. */
+static struct cgroup *walk_next(struct cgroup *g, const struct cgroup *top)
+{
+    if (g->children) {
+        return g->children;
+    }
+    for (; g != top; g = g->parent) {
+        if (g->next) {
+            return g->next;
+        }
+    }
+    return NULL;
+}
+
+/** Whether a thread counts as frozen: parked in the freezer, or stopped,
+ * as Linux's do_signal_stop enters the frozen state too. */
+static int thread_frozen(const struct process *t)
+{
+    return t->cgroup_parked || t->state == PROC_STOPPED;
+}
+
+/** Whether `group` is frozen now: frozen by its own freeze or one above
+ * it, and each live thread at or below it frozen, but `gone`, which is
+ * ending. An empty frozen group is frozen. */
+static int frozen_now(struct cgroup *group, const struct process *gone)
+{
+    const struct process *t;
+
+    if (!freezer_of(group)->effective) {
+        return 0;
+    }
+    for (t = proc_list; t; t = t->next) {
+        if (t != gone && cgroup_live(t) && !thread_frozen(t) &&
+            cgroup_contains(group, cgroup_member(t))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Set cgroup.events' frozen of `group` from what it is now, and tell the
+ * watchers of the file when it changed. */
+static void refresh(struct cgroup *group, const struct process *gone)
+{
+    unsigned int frozen = (unsigned int)frozen_now(group, gone);
+
+    if (frozen != group->frozen) {
+        group->frozen = frozen;
+        cgroup2_events_changed(group);
+    }
+}
+
+/** `refresh` at `group` and each group above it but the root. */
+static void refresh_up(struct cgroup *group, const struct process *gone)
+{
+    for (; cgroup_parent(group); group = cgroup_parent(group)) {
+        refresh(group, gone);
+    }
+}
+
+/** Give `t` its group's freeze: a thread newly frozen is sent to the park,
+ * and the return is nonzero for one thawed, whose park the caller wakes. */
+static int thread_set(struct process *t, struct cgroup *group)
+{
+    uint8_t want = (uint8_t)(freezer_of(group)->effective != 0);
+
+    if (t->cgroup_freeze == want) {
+        return 0;
+    }
+    t->cgroup_freeze = want;
+    if (want) {
+        signal_park_kick(t);
+        return 0;
+    }
+    return 1;
+}
+
+/** Start a group frozen when its parent is, as Linux's cgroup_create
+ * inherits the parent's freeze; an empty frozen group is frozen. */
+static int freezer_online(struct cgroup *group, void *state)
+{
+    struct freezer_state *s = state;
+    struct cgroup *parent = cgroup_parent(group);
+
+    s->effective = parent && freezer_of(parent)->effective;
+    group->frozen = s->effective;
+    return 0;
+}
+
+/** Give a new thread its group's freeze, which it takes at its first
+ * return to user mode, as a clone into a frozen group does on Linux. */
+static void freezer_fork(struct cgroup *group, struct process *child)
+{
+    child->cgroup_parked = 0;
+    child->cgroup_freeze = (uint8_t)(freezer_of(group)->effective != 0);
+}
+
+/** An ending thread may leave its group frozen. */
+static void freezer_exit(struct cgroup *group, struct process *thread)
+{
+    refresh_up(group, thread);
+}
+
+/** Give the live threads of a migrated process the new group's freeze, as
+ * Linux's cgroup_freezer_migrate_task, and judge both groups again. */
+static void freezer_attach(struct cgroup *from, struct cgroup *to, struct process *thread)
+{
+    struct process *t;
+    int thawed = 0;
+
+    for (t = thread->tg->threads; t; t = t->group_link.next) {
+        if (cgroup_live(t)) {
+            thawed |= thread_set(t, to);
+        }
+    }
+    if (thawed) {
+        wq_wake_all(&freeze_wq);
+    }
+    refresh_up(from, NULL);
+    refresh_up(to, NULL);
+}
+
+/** The end of a frozen thread's wait: a thaw, or a SIGKILL. */
+static int thaw_due(void *arg)
+{
+    return !((const struct process *)arg)->cgroup_freeze || signal_kill_pending();
+}
+
+/**
+ * The park of a thread in a frozen group, as Linux's do_freezer_trap: wait
+ * for the thaw or a SIGKILL, with the thread counted frozen meanwhile.
+ * Returns 1 when it waited. With the big lock held, at the thread's
+ * return to user mode.
+ */
+int freezer_park(void)
+{
+    struct process *self = current_proc;
+
+    if (!self->cgroup_freeze) {
+        return 0;
+    }
+    self->cgroup_parked = 1;
+    refresh_up(cgroup_member(self), NULL);
+    (void)wq_wait_event_killable(&freeze_wq, thaw_due, self, "do_freezer_trap");
+    self->cgroup_parked = 0;
+    if (!signal_kill_pending()) {
+        refresh_up(cgroup_member(self), NULL);
+    }
+    return 1;
+}
+
+/** cgroup.freeze. */
+static int32_t freeze_read(struct cgroup *group, void *state, void *buf, uint32_t count,
+                           uint64_t offset)
+{
+    struct ctl_text t;
+
+    (void)group;
+    ctl_text_init(&t, buf, count, offset);
+    ctl_num(&t, ((struct freezer_state *)state)->freeze);
+    ctl_put(&t, "\n");
+    return (int32_t)t.used;
+}
+
+/**
+ * Set cgroup.freeze, 0 or 1, as Linux's cgroup_freeze: the groups at and
+ * below this one take the freeze in effect, each live thread there is
+ * sent to the park or let out of it, and each group's frozen state is
+ * judged again; a group goes on to frozen as its last thread parks. The
+ * root cannot be frozen.
+ */
+static int32_t freeze_write(struct cgroup *group, void *state, const void *buf, uint32_t count)
+{
+    struct freezer_state *s = state;
+    struct cgroup *g;
+    struct process *t;
+    long long v;
+    int thawed = 0;
+
+    if (!cgroup_parent(group) || k_strtoll(buf, count, &v) || v < 0 || v > 1) {
+        return -EINVAL;
+    }
+    s->freeze = (uint32_t)v;
+    for (g = group; g; g = walk_next(g, group)) {
+        freezer_of(g)->effective = freezer_of(g)->freeze || freezer_of(cgroup_parent(g))->effective;
+    }
+    for (t = proc_list; t; t = t->next) {
+        if (cgroup_live(t) && cgroup_contains(group, cgroup_member(t))) {
+            thawed |= thread_set(t, cgroup_member(t));
+        }
+    }
+    if (thawed) {
+        wq_wake_all(&freeze_wq);
+    }
+    for (g = group; g; g = walk_next(g, group)) {
+        refresh(g, NULL);
+    }
+    refresh_up(cgroup_parent(group), NULL);
+    return (int32_t)count;
+}
+
+static const struct cgroup_file freezer_files[] = {
+    {"cgroup.freeze", 0644, freeze_read, freeze_write},
+};
+
+static const struct cgroup_controller freezer_controller = {
+    NULL,           freezer_files, 1,    sizeof(struct freezer_state),
+    freezer_online, NULL,          NULL, NULL,
+    freezer_fork,   freezer_exit,  NULL, freezer_attach,
+    NULL,           NULL};
+
+int freezer_register(void)
+{
+    wait_queue_init_named(&freeze_wq, "freeze_wq");
+    return cgroup_register(&freezer_controller);
+}

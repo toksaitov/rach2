@@ -37,6 +37,7 @@ struct cgroup {
     unsigned int descendants; /* Direct and indirect children. */
     unsigned int dying;       /* Removed descendants still being held. */
     unsigned int subtree;     /* Controllers distributed to the children. */
+    unsigned int frozen;      /* cgroup.events' frozen, which freezer.c sets. */
     int removed;
     void *states[CGROUP_CONTROLLERS];
     char name[CGROUP_NAME_MAX + 1];

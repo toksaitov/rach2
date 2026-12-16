@@ -120,6 +120,10 @@ struct tap {
     int used;         /* the interface is registered */
     int attached;     /* a descriptor holds it, so it has a carrier */
     int persist;      /* TUNSETPERSIST: it outlives its descriptor */
+    /* Its network namespace ended (`tap_ns_gone`), which withdrew the
+     * interface while a descriptor held it: the descriptor has none, and
+     * its close gives the record back. */
+    int gone;
     /* TAP_IFF_TUN or TAP_IFF_TAP, which the interface was made as, and the
      * TAP_KEPT flags of the TUNSETIFF that last attached it. */
     uint16_t flags;
@@ -156,10 +160,12 @@ struct tap_file {
 };
 
 /** The interface of the descriptor `e`, an open of /dev/net/tun, or NULL
- * before TUNSETIFF. */
+ * before TUNSETIFF and once its namespace ended. */
 static struct tap *tap_file_of(const fd_entry_t *e)
 {
-    return e->priv ? ((const struct tap_file *)e->priv)->t : 0;
+    struct tap *t = e->priv ? ((const struct tap_file *)e->priv)->t : 0;
+
+    return t && !t->gone ? t : 0;
 }
 
 /* Guards every ring and spare buffer; taken with interrupts off, since a
@@ -392,6 +398,7 @@ static struct tap *tap_make(const char *name, uint16_t type, int32_t *err)
         return 0;
     }
     k_memset(&t->nd, 0, sizeof(t->nd));
+    t->nd.ns = net_ns_here();
     t->nd.ops = &tap_ops;
     t->nd.dev = t;
     t->nd.pci_key = -1;
@@ -406,6 +413,7 @@ static struct tap *tap_make(const char *name, uint16_t type, int32_t *err)
     t->count = 0;
     t->attached = 0;
     t->persist = 0;
+    t->gone = 0;
     t->flags = type;
     t->owner = -1;
     t->group = -1;
@@ -564,15 +572,15 @@ static int32_t tap_pick_name(const char *name, const char *dflt, char *out)
  * TUNSETGROUP gave it, or has the privilege to change the interfaces
  * (`tap_not_capable`); else a TUN, or a TAP for IFF_TAP alone, is made,
  * named as `tap_pick_name` says. The attach keeps IFF_NO_PI, IFF_ONE_QUEUE
- * and IFF_VNET_HDR of the call for the interface. -EEXIST for an open that
- * has an interface, as Linux's; -EOPNOTSUPP in a network namespace other
- * than the first, which has no tap; for a name an interface has, -EBUSY under
- * IFF_TUN_EXCL, -EINVAL for an interface of another kind, -EPERM for a
- * caller who may not attach it and -EBUSY for one another descriptor
- * holds; else -EPERM without the privilege to make one and -EINVAL for a
- * call with neither IFF_TUN nor IFF_TAP or a name `tap_pick_name` refuses;
- * -EINVAL for IFF_MULTI_QUEUE, which this device does not offer; else
- * `tap_make`'s error.
+ * and IFF_VNET_HDR of the call for the interface. Names are those of the
+ * caller's network namespace, where a new interface is made. -EEXIST for
+ * an open that has had an interface, as Linux's; for a name an interface
+ * has, -EBUSY under IFF_TUN_EXCL, -EINVAL for an interface of another
+ * kind, -EPERM for a caller who may not attach it and -EBUSY for one
+ * another descriptor holds; else -EPERM without the privilege to make one
+ * and -EINVAL for a call with neither IFF_TUN nor IFF_TAP or a name
+ * `tap_pick_name` refuses; -EINVAL for IFF_MULTI_QUEUE, which this device
+ * does not offer; else `tap_make`'s error.
  *
  * The request is copied in first, since the copy may sleep and let
  * another call on a descriptor of the same open run; from the checks to
@@ -595,11 +603,8 @@ static int32_t tap_set_iff(fd_entry_t *e, uintptr_t arg)
     }
     k_memcpy(&flags, ifr + TAP_IFNAME, 2);
     ifr[TAP_IFNAME - 1] = 0;
-    if (tap_file_of(e)) {
+    if (e->priv && ((const struct tap_file *)e->priv)->t) {
         return -EEXIST;
-    }
-    if (!net_ns_seen()) {
-        return -EOPNOTSUPP;
     }
     nd = netdev_by_name((const char *)ifr);
     if (nd) {
@@ -913,7 +918,8 @@ static void be16_put(uint8_t *p, uint32_t v)
 
 /** Give the stack the frame of `n` bytes at `f`, an Ethernet frame whose
  * IP header is at byte 14, counted dropped past what the interface
- * carries. The caller holds net_lock. */
+ * carries; `ethernet_rx` takes it in the interface's network namespace.
+ * The caller holds net_lock. */
 static void tap_deliver(struct tap *t, const uint8_t *f, uint32_t n)
 {
     if (n > TAP_FRAME) {
@@ -1087,7 +1093,7 @@ static int32_t tap_offload(struct tap *t, const uint8_t *pkt, uint32_t n, uint16
         be16_put(tap_rx + at + g.csum_offset, sum_end(sum16(tap_rx + at, m - at, 0)));
     }
     if (m != 0) {
-        ethernet_rx(&t->nd, tap_rx, (uint16_t)m);
+        tap_deliver(t, tap_rx, m);
     }
     return 0;
 }
@@ -1110,7 +1116,7 @@ static int32_t tap_give(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t 
     }
     m = tap_copy(t, pkt, n, proto);
     if (m != 0) {
-        ethernet_rx(&t->nd, tap_rx, (uint16_t)m);
+        tap_deliver(t, tap_rx, m);
     }
     return 0;
 }
@@ -1360,17 +1366,23 @@ static int32_t tap_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
  * The last descriptor of the open closes: the open's record is freed, and
  * the interface, if TUNSETIFF gave it one, loses its carrier
  * and its queued frames, a reader that waits is woken, and unless
- * TUNSETPERSIST keeps it the interface is withdrawn.
+ * TUNSETPERSIST keeps it the interface is withdrawn. A record whose
+ * namespace ended is free for the next TUNSETIFF.
  */
 static void tap_close(fd_entry_t *e)
 {
-    struct tap *t = tap_file_of(e);
+    struct tap *t = e->priv ? ((struct tap_file *)e->priv)->t : 0;
     struct tap_backend *b;
     uint32_t flags;
 
     kfree(e->priv);
     e->priv = 0;
     if (!t) {
+        return;
+    }
+    if (t->gone) {
+        t->gone = 0;
+        t->used = 0;
         return;
     }
     flags = spin_lock_irqsave(&tap_lock);
@@ -1387,6 +1399,34 @@ static void tap_close(fd_entry_t *e)
     klog(KLOG_INFO, "tap", "%s: detached", t->nd.name);
     if (!t->persist) {
         tap_remove(t);
+    }
+}
+
+void tap_ns_gone(const struct netns *ns)
+{
+    struct tap_backend *b;
+    struct tap *t;
+    uint32_t flags;
+    int held;
+
+    for (t = taps; t; t = t->next) {
+        if (!t->used || t->gone || t->nd.ns != ns) {
+            continue;
+        }
+        flags = spin_lock_irqsave(&tap_lock);
+        held = t->attached;
+        t->attached = 0;
+        t->count = 0;
+        b = t->backend;
+        t->backend = 0;
+        spin_unlock_irqrestore(&tap_lock, flags);
+        if (b && b->gone) {
+            b->gone(b);
+        }
+        wq_wake_all(&t->wq);
+        tap_remove(t);
+        t->used = held;
+        t->gone = held;
     }
 }
 

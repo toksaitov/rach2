@@ -31,9 +31,12 @@ static uint8_t eth_tx_frame[ETH_HDR_SIZE + ETH_MTU];
  * `ethernet_tx` would send no reply. On an interface of IP datagrams (`l3`)
  * the header stands in for none, so the counts leave it out, and ARP is not
  * given what comes, as Linux's arp_rcv drops it on an IFF_NOARP device.
+ * The frame is taken in its interface's network namespace, which `ip_ns`
+ * names while it is given to ARP and IP.
  */
 void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 {
+    const struct netns *ns;
     uint16_t etype;
     int was;
 
@@ -51,6 +54,8 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     nd->rx_bytes += nd->l3 ? (uint32_t)(len - ETH_HDR_SIZE) : len;
 
     etype = (uint16_t)(((uint16_t)data[12] << 8) | data[13]);
+    ns = ip_ns;
+    ip_ns = nd->ns;
 
     switch (etype) {
     case ETH_TYPE_PAE:
@@ -79,6 +84,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     default:
         break;
     }
+    ip_ns = ns;
 }
 
 /**

@@ -51,14 +51,24 @@ struct route6_row {
     uint32_t expires; /* seconds left, or 0 for a route that does not expire */
 };
 
-/**
- * The `n`th route, counting the implied routes of each card first, then
- * the table's, into `out`: 1, or 0 past the last. Call with interrupts off.
- */
-int route6_at(int n, struct route6_row *out);
+struct netns;
 
 /**
- * The card a datagram to the unicast `dst` leaves by, of the routes above,
+ * The `n`th route of the network namespace `ns`, counting the implied
+ * routes of each card first, then the table's, into `out`: 1, or 0 past
+ * the last; `route6_at` reads the caller's namespace's (`net_ns_here`).
+ * Call with interrupts off.
+ */
+int route6_at_in(const struct netns *ns, int n, struct route6_row *out);
+int route6_at(int n, struct route6_row *out);
+
+/** Remove the routes of the network namespace `ns`, which has ended. Call
+ * with interrupts off. */
+void route6_ns_gone(const struct netns *ns);
+
+/**
+ * The card a datagram to the unicast `dst` leaves by, of the routes above
+ * of the namespace `ip_ns` (ip.h),
  * only `ifindex`'s when it is not 0, with the next hop, the gateway or
  * `dst` itself, in `via`; NULL with no route. Call with interrupts off.
  */

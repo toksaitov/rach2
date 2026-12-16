@@ -8,9 +8,9 @@ The cgroup2 file system exposes [the unified hierarchy](../../proc/cgroup/Readme
 
 ## Design
 
-Each group has one inode for its directory and one for each control file. The file inodes keep their own modes and owners for delegation. Mounts and binds reference the same groups. A reader of `cgroup.events` sees whether the group or any descendant holds a live thread. Each change of that value posts an inotify modification event for every mounted view.
+Each group has one inode for its directory and one for each control file. The file inodes keep their own modes and owners for delegation. Mounts and binds reference the same groups. A reader of `cgroup.events` sees whether the group or any descendant holds a live thread, and whether the group is frozen, which [the freezer](../../proc/controllers/Readme.md) sets. Each change of either value posts an inotify modification event for every mounted view.
 
 ## Tests
 
-* Run the standalone case from the top of the tree with `ARCH=i686 sh tests/system/cgroup2/run.sh` and `ARCH=x86_64 sh tests/system/cgroup2/run.sh`. It boots a disposable two-processor RAM system in QEMU and powers it off after judging the result.
+* `tests/run cgroup2` boots [the check](../../../../tests/cases/machine/cgroup2_guest.c) as process 1 of a RAM root in QEMU, on two processors of either architecture. It is the case of [`machine.cgroup2.json`](../../../../tests/cases/machine.cgroup2.json).
 * The case uses `clone3` to place a service in a new cgroup. It reads the worker and thread IDs after the launcher exits, moves the process, checks population changes through inotify, and kills the service subtree while a sibling process survives. A delegated user moves its own process and is refused a move of another user's process in the same subtree.

@@ -159,6 +159,9 @@ musl/inotifymusl
 # What a VPN daemon such as Tailscale asks of the stack: interfaces of
 # Linux's names, a TUN's virtio header, and rules that route by mark.
 musl/vpnmusl
+# Interfaces, addresses, routes and rules of a network namespace's own, a
+# TUN made in one, and interfaces moved between them.
+musl/netnsmusl
 # /dev/vhost-net driven as QEMU's vhost=on drives it, on a tap of its own.
 musl/vhostmusl
 # AF_UNIX: pairs, descriptors and credentials in messages, and names in the

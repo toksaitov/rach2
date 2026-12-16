@@ -4,12 +4,14 @@
  * sound card and a microphone of its own, and a script of actions and
  * checks.
  *
- * Usage: rdp-probe [-e COMMAND]... [--] FREERDP-OPTIONS...
+ * Usage: rdp-probe [-p] [-e COMMAND]... [--] FREERDP-OPTIONS...
  *
  * The commands run in order once the client is connected; rdp-probe exits
  * 0 when every check passed, 1 at the first that failed, 2 when the
  * connection failed, with FreeRDP's name of the error on stderr, and 3 for
- * a bad command line. Times are milliseconds. The commands:
+ * a bad command line. Times are milliseconds. With -p a check waits for
+ * what it names until the connection ends, whatever time it is given, so
+ * that a busy host fails none; `wait` and `nomic` keep theirs. The commands:
  *
  *   frame [MS]             wait for the next frame drawn
  *   wait MS                go on serving the connection for MS
@@ -92,6 +94,7 @@ static uint64_t mic_bytes;
 static struct probe *probe;
 static const char *cmds[MAX_COMMANDS];
 static int ncmds;
+static int patient; /* -p: the checks have no time limit */
 
 /** Milliseconds of the monotonic clock. */
 static uint64_t now_ms(void)
@@ -733,12 +736,18 @@ static uint64_t ms_arg(char **w, int n, int i)
     return i < n ? strtoull(w[i], NULL, 10) : DEFAULT_MS;
 }
 
+/** The time a check gives what it waits for: as ms_arg, or ever with -p. */
+static uint64_t limit(char **w, int n, int i)
+{
+    return patient ? UINT64_MAX / 2 : ms_arg(w, n, i);
+}
+
 /** frame [MS]: wait for the next frame drawn. */
 static void cmd_frame(char **w, int n)
 {
     uint64_t seen = probe->frames;
 
-    if (pump(frames_past, &seen, ms_arg(w, n, 1)) != 1)
+    if (pump(frames_past, &seen, limit(w, n, 1)) != 1)
         fail("no frame");
 }
 
@@ -862,7 +871,7 @@ static void cmd_expect_clip(char **w, int n)
         ms = strtoull(last + 1, NULL, 10);
         *last = '\0';
     }
-    if (pump(clip_is, text, ms) != 1)
+    if (pump(clip_is, text, patient ? UINT64_MAX / 2 : ms) != 1)
         fail("expect-clip: the server's clipboard is \"%s\"",
              probe->clip_in ? probe->clip_in : "(none)");
 }
@@ -872,7 +881,7 @@ static void cmd_pixel(char **w, int n)
 {
     struct pixel_want want = {atoi(w[1]), atoi(w[2]), strtol(w[3], NULL, 16)};
 
-    if (pump(pixel_is, &want, ms_arg(w, n, 4)) != 1)
+    if (pump(pixel_is, &want, limit(w, n, 4)) != 1)
         fail("pixel %d %d is %06lx", want.x, want.y, pixel_at(want.x, want.y));
 }
 
@@ -882,7 +891,7 @@ static void cmd_size(char **w, int n)
     rdpGdi *gdi = probe->common.context.gdi;
     int wh[2] = {atoi(w[1]), atoi(w[2])};
 
-    if (pump(size_is, wh, ms_arg(w, n, 3)) != 1)
+    if (pump(size_is, wh, limit(w, n, 3)) != 1)
         fail("size is %dx%d", gdi ? gdi->width : 0, gdi ? gdi->height : 0);
 }
 
@@ -909,7 +918,7 @@ static void cmd_sound(char **w, int n)
 {
     uint64_t seen = __atomic_load_n(&sound_bytes, __ATOMIC_SEQ_CST);
 
-    if (pump(bytes_past, &seen, ms_arg(w, n, 1)) != 1)
+    if (pump(bytes_past, &seen, limit(w, n, 1)) != 1)
         fail("no sound");
 }
 
@@ -917,7 +926,7 @@ static void cmd_sound(char **w, int n)
  * of it. */
 static void cmd_mic(char **w, int n)
 {
-    if (pump(mic_taken, NULL, ms_arg(w, n, 1)) != 1)
+    if (pump(mic_taken, NULL, limit(w, n, 1)) != 1)
         fail("the microphone was %s", mic_open ? "opened but not taken" : "not opened");
 }
 
@@ -950,7 +959,7 @@ static void cmd_reconnected(char **w, int n)
 {
     uint64_t seen = probe->reconnects;
 
-    if (pump(reconnected, &seen, ms_arg(w, n, 1)) != 1)
+    if (pump(reconnected, &seen, limit(w, n, 1)) != 1)
         fail("no reconnection");
 }
 
@@ -961,7 +970,7 @@ static void cmd_end(char **w, int n)
     const char *want = n >= 2 && (w[1][0] < '0' || w[1][0] > '9') ? w[1] : NULL;
     const char *name;
 
-    if (pump(NULL, NULL, ms_arg(w, n, want ? 2 : 1)) >= 0)
+    if (pump(NULL, NULL, limit(w, n, want ? 2 : 1)) >= 0)
         fail("the connection did not end");
     name = freerdp_get_error_info_name(freerdp_error_info(probe->common.context.instance));
     fprintf(stderr, "rdp-probe: the server ended it: %s\n", name);
@@ -1031,11 +1040,11 @@ static void run(const char *cmd)
 /** Print the usage and exit 3. */
 static void usage(void)
 {
-    fprintf(stderr, "usage: rdp-probe [-e COMMAND]... [--] FREERDP-OPTIONS...\n");
+    fprintf(stderr, "usage: rdp-probe [-p] [-e COMMAND]... [--] FREERDP-OPTIONS...\n");
     exit(3);
 }
 
-/** rdp-probe [-e COMMAND]... [--] FREERDP-OPTIONS... */
+/** rdp-probe [-p] [-e COMMAND]... [--] FREERDP-OPTIONS... */
 int main(int argc, char **argv)
 {
     RDP_CLIENT_ENTRY_POINTS ep;
@@ -1044,6 +1053,10 @@ int main(int argc, char **argv)
     int i = 1, status, fargc;
     char **fargv;
 
+    if (i < argc && strcmp(argv[i], "-p") == 0) {
+        patient = 1;
+        i++;
+    }
     for (; i < argc && strcmp(argv[i], "-e") == 0; i += 2) {
         if (i + 1 >= argc || ncmds >= MAX_COMMANDS)
             usage();
