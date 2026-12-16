@@ -12,6 +12,9 @@
  * refuses. The errors are those of Linux 6.12's fs/devpts/inode.c and
  * fs/proc/root.c.
  *
+ * User 1000 and group 1001 are their NEWs when a native run gives
+ * `ids=OLD:NEW,...` (tests/native/Readme.md).
+ *
  * It must run as root. It prints `SYNTHMNTMUSL OK` and exits 0 on success,
  * and prints `SYNTHMNTMUSL FAIL (detail)` and exits 1 otherwise; the
  * namespace's end takes the mounts. It writes etude's report records
@@ -353,6 +356,10 @@ static int covered(void)
     return 0;
 }
 
+/* The group whose members a mount's gid= lets see every process: 1001, or
+ * what a native run maps it to, as it maps user 1000. */
+static gid_t seer;
+
 /* The files of the first process a mount with hidepid= lets user 1000
  * reach. */
 struct seen {
@@ -370,7 +377,8 @@ static int look(const struct seen *want, gid_t group)
     struct stat st;
     int fd, bad = 0;
 
-    if (!list || setgroups(group ? 1 : 0, &group) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
+    if (!list || setgroups(group ? 1 : 0, &group) != 0 || setgid((gid_t)probe_id(1000)) != 0 ||
+        setuid((uid_t)probe_id(1000)) != 0) {
         return 1;
     }
     bad |= (stat(TOP "/proc/1", &st) == 0 ? 0 : errno) != want->stat ? 2 : 0;
@@ -405,23 +413,26 @@ static int look_in_child(const struct seen *want, gid_t group)
 static int hidden(void)
 {
     static const struct seen all = {0, 0, 1}, outside = {0, EPERM, 1}, none = {ENOENT, ENOENT, 0};
+    char options[48], gid[24], line[48], kept[48];
 
-    if (at("proc", TOP "/proc", 0, "hidepid=invisible,gid=77") != 0 ||
-        look_in_child(&none, 0) != 0 || look_in_child(&all, 77) != 0 ||
-        !reads(TOP "/proc/1/status", "Name:") ||
+    snprintf(options, sizeof(options), "hidepid=invisible,gid=%ld", (long)seer);
+    snprintf(gid, sizeof(gid), "gid=%ld", (long)seer);
+    snprintf(line, sizeof(line), " - proc proc rw,gid=%ld\n", (long)seer);
+    snprintf(kept, sizeof(kept), ",gid=%ld,hidepid=invisible\n", (long)seer);
+    if (at("proc", TOP "/proc", 0, options) != 0 || look_in_child(&none, 0) != 0 ||
+        look_in_child(&all, seer) != 0 || !reads(TOP "/proc/1/status", "Name:") ||
         mount(NULL, TOP "/proc", NULL, MS_REMOUNT, "hidepid=1") != 0 ||
-        look_in_child(&outside, 0) != 0 || look_in_child(&all, 77) != 0 ||
+        look_in_child(&outside, 0) != 0 || look_in_child(&all, seer) != 0 ||
         mount(NULL, TOP "/proc", NULL, MS_REMOUNT, "hidepid=ptraceable") != 0 ||
-        look_in_child(&none, 77) != 0 ||
+        look_in_child(&none, seer) != 0 ||
         mount(NULL, TOP "/proc", NULL, MS_REMOUNT, "hidepid=0") != 0 ||
         look_in_child(&all, 0) != 0) {
         return fail("hidden processes");
     }
     report_held();
-    if (!shows(TOP "/proc", " - proc proc rw,gid=77\n") || shows("/proc", "gid=77") ||
-        mount(NULL, TOP "/proc", NULL, MS_REMOUNT, "hidepid=2") != 0 ||
-        !shows(TOP "/proc", ",gid=77,hidepid=invisible\n") || umount(TOP "/proc") != 0 ||
-        !refused(at("proc", TOP "/proc", 0, "hidepid=3"), EINVAL) ||
+    if (!shows(TOP "/proc", line) || shows("/proc", gid) ||
+        mount(NULL, TOP "/proc", NULL, MS_REMOUNT, "hidepid=2") != 0 || !shows(TOP "/proc", kept) ||
+        umount(TOP "/proc") != 0 || !refused(at("proc", TOP "/proc", 0, "hidepid=3"), EINVAL) ||
         !refused(at("proc", TOP "/proc", 0, "subset=net"), EINVAL) ||
         !refused(at("proc", TOP "/proc", 0, "nosuch"), EINVAL)) {
         return fail("options of proc");
@@ -581,11 +592,13 @@ static int namespaces(void)
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     unsigned i;
     int rc;
 
+    probe_args(argc, argv);
+    seer = (gid_t)probe_id(1001);
     setvbuf(stdout, NULL, _IONBF, 0);
     report_begin(report_case(environ, "guest.default.synthmntmusl"));
     for (i = 0; i < sizeof(assertion_id) / sizeof(assertion_id[0]); i++) {
