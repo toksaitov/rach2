@@ -6,7 +6,10 @@
 # RACH2_VISIT_BASE can name an earlier run's immutable disk for this payload.
 # RACH2_VISIT_WORKLOADS=1 also runs the pressure, Docker, desktop, toolchain
 # and batch application checks. RACH2_VISIT_RDP_PROBE names the independent
-# client built on this host, for the private desktop check.
+# client built on this host, for the private desktop check. The row user-test,
+# which the payload of build.sh's row of that name has and the default rows
+# leave out, runs the user test's prepare.sh lenovo on its trial root, which
+# needs the network, and starts the root again by the restart it arms.
 
 set -eu
 cd "$(dirname "$0")/../../.."
@@ -23,7 +26,7 @@ driver=$PWD/tests/system/installed-desktop/run.sh
 if [ "$#" -eq 0 ]; then set -- pressure console services desktop rdp everyday ide graphics-apps; fi
 for row do
     case $row in
-        pressure|console|services|desktop|rdp|everyday|ide|graphics-apps) ;;
+        pressure|console|services|desktop|rdp|everyday|ide|graphics-apps|user-test) ;;
         *) echo "visit: unknown row: $row" >&2; exit 2 ;;
     esac
 done
@@ -261,6 +264,28 @@ for row do
                         ;;
                 esac
             fi
+            ;;
+        user-test)
+            {
+                units desktop-greeter rdpd docker tailscaled &&
+                    remote 'grep -qx lenovo /etc/user-test' &&
+                    sh tests/fixtures/user-test/prepare.sh lenovo sh "$driver" ssh &&
+                    remote "rach2-bootctl status | grep -qx 'bootctl: next_entry: candidate'"
+            } > "$out/$row.check" 2>&1 || result=1
+            # The restart the tester makes, which must start the same root.
+            restart 'systemctl reboot' "$row-again"
+            start
+            # shellcheck disable=SC2016 # the guest's shell expands it
+            {
+                remote "grep -w 'rach2.slot=trialroot' /proc/cmdline &&
+                    test \"\$(readlink -f /run/current-system)\" = '$(cat "$payload/$row.generation")'" &&
+                    units desktop-greeter rdpd docker &&
+                    remote 'for u in desktop second test; do
+                            test "$(getent shadow $u | cut -d: -f2)" = "$(cat /root/user-test/$u)"
+                        done && echo "visit: user-test: the restart kept the passwords"' &&
+                    remote "rach2-bootctl status | grep -qxF 'bootctl: next_entry: empty (a trial was consumed)'" &&
+                    echo 'visit: user-test: the restart started the trial root again'
+            } >> "$out/$row.check" 2>&1 || result=1
             ;;
         rdp)
             units desktop-greeter rdpd > "$out/$row.check" 2>&1 || result=1
