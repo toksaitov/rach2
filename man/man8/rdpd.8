@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt RDPD 8
 .Os
 .Sh NAME
@@ -92,11 +92,19 @@ This
 .Nm
 serves no screen of the machine, so that request is refused either way.
 .Pp
-The graphics go through the graphics pipeline with H.264 in software,
-AVC444v2, AVC444 or AVC420 as the client has them, or with Progressive or
-Planar, or as bitmaps to a client without the pipeline.
-The client's acknowledgements limit the frames in flight to between one
+The graphics go through the graphics pipeline with H.264, AVC444v2,
+AVC444 or AVC420 as the client has them, or with Progressive or Planar, or
+as bitmaps to a client without the pipeline.
+H.264 is coded through VA-API on the GPU of the render node that
+.Ev RDP_RENDER_NODE
+names, when that GPU can code the picture, and otherwise in software, by
+x264 or else by FreeRDP's coder.
+The client's acknowledgements limit the changes in flight to between one
 and four, as the frames' round trips and the client's queue allow.
+A picture that stands still after VA-API or x264 coded a change coarse is
+coded again, finer, in up to 60 passes, of which as many may be in flight
+as a round trip holds at the frame rate, from two to 32, with no more bytes
+than the H.264 rate carries in a round trip.
 While the link can take no frame, the connection asks the session for
 none; the next it sends is the desktop as it is then, never an older
 picture.
@@ -226,6 +234,12 @@ and
 stop it and its connections; the sessions go on, and a new
 .Nm
 finds them.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev RDP_RENDER_NODE
+The render node of the GPU that codes H.264 through VA-API, by default
+.Pa /dev/dri/renderD128 .
+.El
 .Sh FILES
 .Bl -tag -width Ds
 .It Pa /var/lib/rdp/credentials
