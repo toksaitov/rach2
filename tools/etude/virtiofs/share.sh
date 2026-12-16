@@ -93,9 +93,9 @@ start_dir()
     [ "${3:-}" != -w ] || access=
     daemon=$(virtiofsd "$1")
     # shellcheck disable=SC2086
-    (cd "$1" && exec "$daemon" --shared-dir "$dir" --socket-path socket $access \
+    (cd "$1" && exec python3 -I "$here/daemon.py" run "$1" \
+        "$daemon" --shared-dir "$dir" --socket-path socket $access \
         --sandbox none --cache auto --log-level "${RACH2_VIRTIOFSD_LOG:-warn}") > "$1/virtiofsd.log" 2>&1 &
-    echo $! > "$1/pid"
     listening "$1" $!
 }
 
@@ -126,7 +126,8 @@ start_store()
     # The export, then virtiofsd in its place: the process unshare runs
     # becomes virtiofsd, whose PID is $!. The script's variables are its own.
     # shellcheck disable=SC2016
-    unshare --user --map-root-user --mount --propagation private sh -eu -c '
+    python3 -I "$here/daemon.py" run "$state" \
+        unshare --user --map-root-user --mount --propagation private sh -eu -c '
         state=$1
         daemon=$2
         mount -t tmpfs -o mode=0755,size=16m rach2-store "$state/export"
@@ -149,7 +150,6 @@ start_store()
             --sandbox chroot --rlimit-nofile 0 --cache auto --log-level warn \
             --translate-uid map:0:65534:1 --translate-gid map:0:65534:1
     ' share "$state" "$daemon" > "$state/virtiofsd.log" 2>&1 &
-    echo $! > "$state/pid"
     listening "$state" $!
 }
 
@@ -161,7 +161,8 @@ case $command in
     start)
         [ $# -ge 1 ] || usage
         [ ! -e "$state" ] || fail "$state exists"
-        mkdir -p "$state"
+        mkdir -p "$(dirname "$state")"
+        mkdir -m 700 "$state"
         state=$(cd "$state" && pwd)
         if [ "$1" = -s ]; then
             shift
@@ -181,9 +182,7 @@ case $command in
     stop)
         [ $# -eq 0 ] || usage
         [ -d "$state" ] || exit 0
-        if [ -f "$state/pid" ]; then
-            kill "$(cat "$state/pid")" 2> /dev/null || :
-        fi
+        python3 -I "$here/daemon.py" terminate "$state" SIGTERM
         rm -rf "$state/roots" "$state/virtiofsd"
         rm -f "$state/socket" "$state/pid" "$state/closure"
         rmdir "$state/export" 2> /dev/null || :

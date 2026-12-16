@@ -145,11 +145,7 @@ nix-store --delete "$spare" > "$work/delete.log" 2>&1 && [ ! -e "$spare" ] ||
 echo "virtiofs: store: the collector deletes a free path and keeps the guests'"
 
 # Guest a's daemon dies; guest b goes on, and a starts again on a new one.
-daemon=$(cat "$work/share-a/pid")
-kill "$daemon"
-while kill -0 "$daemon" 2> /dev/null; do
-    sleep 0.1
-done
+python3 -I "$repo/tools/etude/virtiofs/daemon.py" terminate "$work/share-a" SIGTERM
 printf 'r\n' >&5
 expect b "STORE RAN b"
 printf 'g\n' >&4
