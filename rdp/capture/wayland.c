@@ -327,7 +327,7 @@ static void on_ready(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_t
     w->compare = 0;
     w->frame.time_ns = sec * 1000000000u + nsec;
     w->failures = 0;
-    w->ready = 1;
+    w->ready = w->damage.full || w->damage.n;
 }
 
 /** The compositor took no picture: the mode changed, or the output is off. */
