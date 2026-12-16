@@ -1,5 +1,6 @@
-# rach2-profile, which refuses an installation into a user's profile that the
-# store's volume cannot hold, before anything is downloaded
+# rach2-profile, which refuses an installation into a user's profile, or an
+# update of it or of the system, that the store's volume cannot hold, before
+# anything is downloaded
 # (../profiles/Readme.md).
 { config, pkgs, ... }:
 let
@@ -27,6 +28,8 @@ let
     name = "rach2-profile";
     runtimeInputs = [
       config.nix.package
+      pkgs.coreutils
+      pkgs.gawk
       pkgs.jq
     ];
     text = "space=${space}/libexec/space.sh\n" + builtins.readFile ./rach2-profile.sh;
