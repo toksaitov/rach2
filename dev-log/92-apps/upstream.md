@@ -431,13 +431,13 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: check the current app with the captured 43-byte SPS before reporting the fixed search window.
 
-## Debian's FreeRDP 3.15 on arm64 draws every second line of an AVC420 picture 64 pixels off
+## Debian's FreeRDP 3.15 on arm64 steps to every second line of a YUV420 picture by its width and not its stride
 
-* Project: FreeRDP 3.15 of Debian 13 on arm64. The package's exact version and its H.264 decoder were not recorded.
-* Fails: every second line of the decoded desktop is drawn 64 pixels off its place. The code that does it is not found.
-* Found: 2026-12-17 on MAC, in milestone 92 (task 6390), while `rdp-measure -e 30 scroll`, built on that FreeRDP, measured the LENOVO's remote desktop over AVC420 at 1496x846 and 2992x1692.
-* Reproduction: connect a client of Debian 13's FreeRDP 3.15 on arm64 to the LENOVO's private Xfce session with `/gfx:AVC420` and look at the picture. The same fault showed with the server before and after task 6390; FreeRDP 3.34 on the LENOVO drew the same stream right.
-* Evidence: the comment of 2026-12-17 04:44 on [task 6390](https://github.com/toksaitov/rach2/issues/6390). No picture of the fault was kept.
-* Rach2: nothing. `rdp-measure`'s markers were still read, and its own build takes FreeRDP 3.34.0 from the pinned nixpkgs.
+* Project: FreeRDP 3.15 of Debian 13 on arm64, the library in a container on MAC. The package's exact version was not recorded.
+* Fails: `YUV420ToRGB_8u_P3AC4R` moves every second line of the picture it converts by that line's padding, as if it stepped to the line by the width and not by the stride. Every AVC420 picture the client decodes shows it, whatever the server. The line of the source that does it was not looked for.
+* Found: 2026-12-17 on MAC, in milestone 92 (task 6390), while `rdp-measure` on that library measured the LENOVO's remote desktop at 1496x846 and 2992x1692.
+* Reproduction: give that library's `YUV420ToRGB_8u_P3AC4R` a made-up picture of 1496x846 with one vertical bar, at a stride of 1536 and again of 1504. The bar comes back moved in 423 of the 846 lines, by 40 pixels and by 8.
+* Evidence: the manager's comments of 2026-12-17 04:44 and 04:52 on [task 6390](https://github.com/toksaitov/rach2/issues/6390). Through FreeRDP 3.34 on the LENOVO the same servers' pictures of three connections are straight.
+* Rach2: nothing; the server's stream is right. `rdp-measure`'s markers were still read, and its Nix build takes FreeRDP 3.34.0.
 * Status: unreported.
-* Next: record the package's version and decoder, keep a picture, and try FreeRDP 3.34 on arm64 with the same stream, to tell a fixed fault from one of arm64 alone.
+* Next: record the package's version, find the arm64 path of the function in 3.15, and check it against current FreeRDP before a report.
