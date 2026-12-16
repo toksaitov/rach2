@@ -247,7 +247,7 @@ no_desktop() {
 case_login() {
     serve || return 1
     probe login.log "" -e "frame" -e "pixel 900 10 2f4f6f" -e "pixel 500 400 1d2b3a" ||
-        why "the client did not reach the desktop; see login.log"
+        why "the client did not reach the desktop; see login.log" || return 1
     logged "$PUSER proved their password" || why "rdpd logged no proof"
 }
 
