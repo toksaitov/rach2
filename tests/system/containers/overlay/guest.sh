@@ -72,6 +72,7 @@ start() {
     ctr_test run --detach --snapshotter "$1" "$image" "$active" /bin/busybox sleep 3600
 }
 inspect() {
+    # shellcheck disable=SC2016 # the container's shell expands it
     ctr_test tasks exec --exec-id inspect "$active" /bin/busybox sh -ec '
         test ! -e /gone
         test ! -e /opaque/hidden
@@ -138,6 +139,7 @@ PYTHON
     systemctl restart containerd
     inspect
     test "$(ctr_test tasks exec --exec-id digest "$active" /bin/busybox sha256sum /big | awk '{print $1}')" = "$(cat "$work/image.sha256")"
+    # shellcheck disable=SC2016 # the container's shell expands it
     ctr_test tasks exec --exec-id retry "$active" /bin/busybox sh -ec '
         : >> /big
         /bin/busybox mv /kept /moved
