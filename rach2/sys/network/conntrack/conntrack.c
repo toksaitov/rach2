@@ -50,9 +50,11 @@ struct ct_flow {
     uint32_t id;
     uint32_t mark;
     uint32_t syn_end[2]; /* first sequence after each direction's SYN */
+    uint32_t fin_end[2]; /* first sequence after each direction's FIN */
     unsigned syn;        /* directions whose SYN has passed */
     unsigned ack;        /* directions whose SYN has been acknowledged */
     unsigned fin;        /* directions whose FIN has passed */
+    unsigned fin_ack;    /* directions whose FIN has been acknowledged */
     unsigned nat;        /* address or port bindings made in each direction */
     int seen_reply;
     int reset;
@@ -344,8 +346,24 @@ static int ct_tcp_valid(const struct ct_flow *f, unsigned dir, const uint8_t *se
     return flags == TCP_SYN;
 }
 
-/** Read and classify a packet, leaving the table unchanged. When a packet
- * belongs to a live connection, return its directional key through `key`.
+/** Whether the segment at `seg` opens a connection anew on the tuple of `f`,
+ * whose own was reset or closed and acknowledged in both directions, as
+ * Linux reopens one from CLOSE or TIME_WAIT: a SYN alone, and not the
+ * last one of `dir` sent again. */
+static int ct_tcp_reopens(const struct ct_flow *f, unsigned dir, const uint8_t *seg)
+{
+    if ((seg[13] & (TCP_SYN | TCP_ACK | TCP_FIN | TCP_RST)) != TCP_SYN ||
+        (!f->reset && f->fin_ack != 3)) {
+        return 0;
+    }
+    return !(f->syn & (1u << dir)) || read32be(seg + 4) + 1 != f->syn_end[dir];
+}
+
+/** Read and classify a packet. When it belongs to a live connection, return
+ * its directional key through `key`. A SYN that opens a connection anew on
+ * the tuple of a closed one removes the closed one and is new, so that the
+ * packet's mark, translation and sequence numbers owe it nothing; any other
+ * packet leaves the table unchanged.
  * `p` contains the transport header for packets eligible for confirmation. */
 static unsigned ct_classify(const struct net_pkt *pkt, struct ct_packet *p, struct ct_key **key,
                             uint64_t now)
@@ -375,6 +393,12 @@ static unsigned ct_classify(const struct net_pkt *pkt, struct ct_packet *p, stru
     *key = ct_packet_key(pkt, &p->tuple, now);
     f = *key ? (*key)->flow : NULL;
     dir = f && *key == &f->dir[1];
+    if (f && p->tuple.proto == IP_PROTO_TCP && ct_tcp_reopens(f, dir, seg)) {
+        ct_remove(f);
+        f = NULL;
+        *key = NULL;
+        dir = 0;
+    }
     if ((p->tuple.proto == IP_PROTO_TCP && !ct_tcp_valid(f, dir, seg)) ||
         (!f && ((p->tuple.proto == IP_PROTO_ICMP && p->tuple.icmp_type == 0) ||
                 (p->tuple.proto == IP6_NH_ICMP6 && p->tuple.icmp_type == 129)))) {
@@ -529,12 +553,13 @@ int ct_nat_bind(struct net_pkt *pkt, int source, const struct ct_nat_range *rang
     return 1;
 }
 
-/** Advance the TCP opening and closing state after an accepted segment.
- * Returns the number of seconds to keep the refreshed entry. */
-static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *seg)
+/** Advance the TCP opening and closing state after an accepted segment of
+ * `len` bytes at `seg`. Returns the number of seconds to keep the refreshed
+ * entry. */
+static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *seg, uint32_t len)
 {
     unsigned flags = seg[13];
-    unsigned bit = 1u << dir;
+    unsigned bit = 1u << dir, peer = 1u << (1 - dir);
 
     if (flags & TCP_SYN) {
         if (!(f->syn & bit)) {
@@ -543,9 +568,15 @@ static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *s
         }
     }
     if (flags & TCP_ACK) {
-        f->ack |= 1u << (1 - dir);
+        f->ack |= peer;
+        if ((f->fin & peer) && (int32_t)(read32be(seg + 8) - f->fin_end[1 - dir]) >= 0) {
+            f->fin_ack |= peer;
+        }
     }
-    f->fin |= (flags & TCP_FIN) ? bit : 0;
+    if ((flags & TCP_FIN) && !(f->fin & bit)) {
+        f->fin |= bit;
+        f->fin_end[dir] = read32be(seg + 4) + (len - (uint32_t)(seg[12] >> 4) * 4u) + 1;
+    }
     f->reset |= (flags & TCP_RST) != 0;
     if (f->reset) {
         return 10;
@@ -602,7 +633,7 @@ static int ct_confirm(void *priv, struct net_pkt *pkt, int point)
     f->seen_reply |= dir;
     seconds = 30;
     if (p.tuple.proto == IP_PROTO_TCP) {
-        seconds = ct_tcp_refresh(f, dir, pkt->data + p.offset);
+        seconds = ct_tcp_refresh(f, dir, pkt->data + p.offset, p.len);
     } else if (p.tuple.proto == IP_PROTO_UDP && f->seen_reply) {
         seconds = 120;
     }

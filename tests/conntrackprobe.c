@@ -8,6 +8,8 @@
 #define AF_NETLINK        16
 #define SOCK_STREAM       1
 #define SOCK_DGRAM        2
+#define SOL_SOCKET        1
+#define SO_LINGER         13
 #define NETLINK_NETFILTER 12
 #define CT_GET            0x101
 #define CT_DELETE         0x102
@@ -211,30 +213,55 @@ static int check_udp(int nl, int family)
     return ok;
 }
 
-/** Open an IPv4 stream through the loopback stack and check its entry. */
-static int check_tcp(int nl)
+/** Connect from the client's port to the listener `server`, find the one row
+ * of the connection, and reset it. */
+static int reset_stream(int nl, int server, struct nl_message *row)
 {
     unsigned char address[28];
+    static const int linger[2] = {1, 0};
     int client = open_socket(AF_INET, SOCK_STREAM, 0);
-    int server = open_socket(AF_INET, SOCK_STREAM, 0);
     int len = loop_address(address, AF_INET, SERVER_PORT);
-    const unsigned long listen[] = {server, 1};
+    const unsigned long option[] = {client, SOL_SOCKET, SO_LINGER, (unsigned long)linger,
+                                    sizeof(linger)};
     const unsigned long connect[] = {client, (unsigned long)address, len};
     const unsigned long accept[] = {server, 0, 0};
-    struct nl_message row;
     int peer = -1, ok;
 
-    ok = client >= 0 && server >= 0 && bind_loop(client, AF_INET, CLIENT_PORT) == 0 &&
-         bind_loop(server, AF_INET, SERVER_PORT) == 0 && sock_call(SC_LISTEN, listen) == 0 &&
-         sock_call(SC_CONNECT, connect) == 0;
+    ok = client >= 0 && sock_call(SC_SETSOCKOPT, option) == 0 &&
+         bind_loop(client, AF_INET, CLIENT_PORT) == 0 && sock_call(SC_CONNECT, connect) == 0;
     if (ok) {
         peer = (int)sock_call(SC_ACCEPT, accept);
-        ok = peer >= 0 && dump(nl, AF_INET, &row) == 1;
+        ok = peer >= 0 && dump(nl, AF_INET, row) == 1;
     }
     syscall1(SYS_CLOSE, client);
     syscall1(SYS_CLOSE, peer);
+    return ok;
+}
+
+/** The identifier of a dumped row, CTA_ID, or 0 without one. */
+static unsigned flow_id(const struct nl_message *m)
+{
+    unsigned len = m->len - 20;
+    const unsigned char *p = attribute(m->body + 4, &len, 12);
+
+    return p && len == 4 ? word(p) | (word(p + 2) << 16) : 0;
+}
+
+/** Open an IPv4 stream through the loopback stack and check its entry, then
+ * open another on the same ports after a reset and find an entry of its
+ * own in the first one's place. */
+static int check_tcp(int nl)
+{
+    int server = open_socket(AF_INET, SOCK_STREAM, 0);
+    const unsigned long listen[] = {server, 1};
+    struct nl_message row, again;
+    int ok = server >= 0 && bind_loop(server, AF_INET, SERVER_PORT) == 0 &&
+             sock_call(SC_LISTEN, listen) == 0 && reset_stream(nl, server, &row) &&
+             reset_stream(nl, server, &again);
+
     syscall1(SYS_CLOSE, server);
-    return ok && delete_flow(nl, &row, 0);
+    return ok && flow_id(&row) != 0 && flow_id(&again) != 0 && flow_id(&again) != flow_id(&row) &&
+           delete_flow(nl, &row, -2) && delete_flow(nl, &again, 0);
 }
 
 /** See no copy of the initial namespace's row from another namespace.
