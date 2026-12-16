@@ -101,7 +101,7 @@ int ctl_parse_max(const char *s, uint32_t len, uint64_t *out)
 /** Register each controller and its files. */
 void controllers_start(void)
 {
-    if (pids_register()) {
+    if (pids_register() || memory_register()) {
         k_panic("controllers: cannot register");
     }
 }
