@@ -1,0 +1,354 @@
+/* Stage complete upper inodes away from the merged namespace. */
+
+#include "overlay.h"
+
+#include "../../lib/kerrno.h"
+#include "../../lib/kstring.h"
+#include "../../mm/kheap.h"
+#include "../../proc/process.h"
+
+#define COPY_BYTES 16384u
+
+/** Test the initial bytes of an attribute name. */
+static int prefix(const char *name, const char *text)
+{
+    while (*text && *name == *text) {
+        name++;
+        text++;
+    }
+    return *text == 0;
+}
+
+int ovl_private_attr(const char *name)
+{
+    return prefix(name, "user.overlay.") || prefix(name, "trusted.overlay.");
+}
+
+/** Write a new temporary name from the work directory's serial. */
+static void temp_name(struct ovl_fs *fs, char *name)
+{
+    static const char digits[] = "0123456789abcdef";
+    uint32_t serial = ++fs->serial;
+    unsigned i;
+
+    k_memcpy(name, "rach2-", 6);
+    for (i = 0; i < 8; i++) {
+        name[6 + i] = digits[serial >> (28 - 4 * i) & 15];
+    }
+    name[14] = 0;
+}
+
+int ovl_link_real(const struct vfs_ref *dir, const char *name, void *node)
+{
+    struct vfs_ref file;
+    int rc;
+
+    file.mnt = dir->mnt;
+    file.node = node;
+    vfs_node_lock(dir);
+    vfs_node_lock(&file);
+    rc = vfs_link(dir->mnt, dir->node, name, node);
+    vfs_node_unlock(&file);
+    vfs_node_unlock(dir);
+    return rc;
+}
+
+int ovl_stage_link(struct ovl_fs *fs, char *name, void *node)
+{
+    unsigned tries;
+    int rc = -EEXIST;
+
+    for (tries = 0; rc == -EEXIST && tries < 1024; tries++) {
+        temp_name(fs, name);
+        rc = ovl_link_real(&fs->work, name, node);
+    }
+    return rc;
+}
+
+/** Create a private work entry of the requested kind and return it held. */
+int ovl_stage(struct ovl_fs *fs, char *name, uint32_t mode, uint32_t rdev, const char *target,
+              void **node)
+{
+    struct vfs_ref *work = &fs->work;
+    unsigned tries;
+    int rc = -EEXIST;
+
+    vfs_node_lock(work);
+    for (tries = 0; rc == -EEXIST && tries < 1024; tries++) {
+        temp_name(fs, name);
+        if ((mode & OVL_TYPE) == OVL_REG) {
+            rc = vfs_create(work->mnt, work->node, name, mode & 07777u, node);
+        } else if ((mode & OVL_TYPE) == OVL_DIR) {
+            rc = vfs_mkdir(work->mnt, work->node, name, mode & 07777u);
+        } else if (target) {
+            rc = vfs_symlink(work->mnt, work->node, name, target);
+        } else {
+            rc = vfs_mknod(work->mnt, work->node, name, mode, rdev, node);
+        }
+    }
+    if (!rc && !*node) {
+        rc = ovl_child(work->mnt, work->node, name, node, NULL);
+    }
+    vfs_node_unlock(work);
+    return rc;
+}
+
+/** Remove a temporary work entry and release its inode reference. */
+void ovl_unstage(struct ovl_fs *fs, const char *name, uint32_t mode, void *node)
+{
+    struct vfs_ref *work = &fs->work;
+
+    vfs_node_lock(work);
+    if ((mode & OVL_TYPE) == OVL_DIR) {
+        (void)vfs_rmdir(work->mnt, work->node, name);
+    } else {
+        (void)vfs_unlink_name(work->mnt, work->node, name, 0);
+    }
+    vfs_node_unlock(work);
+    ovl_put_real(work->mnt, node);
+}
+
+/** Rename in the upper file system under its normal directory locks. */
+int ovl_move(struct ovl_fs *fs, void *from, const char *oldname, void *to, const char *newname,
+             uint32_t flags)
+{
+    struct vfs_ref olddir, newdir;
+    struct vfs_rename_hold hold;
+    int rc;
+
+    olddir.mnt = newdir.mnt = fs->work.mnt;
+    olddir.node = from;
+    newdir.node = to;
+    rc = vfs_rename_lock(&olddir, oldname, &newdir, newname, &hold);
+    if (rc) {
+        return rc;
+    }
+    rc = vfs_rename_flags(olddir.mnt, from, oldname, to, newname, flags);
+    vfs_rename_unlock(&hold);
+    return rc;
+}
+
+/** Copy a data range through kernel memory, accepting short transfers. */
+static int copy_bytes(const struct vfs_ref *lower, const struct vfs_ref *upper, uint64_t size)
+{
+    void *src, *dst;
+    char *buf;
+    uint64_t pos = 0;
+    uint32_t chunk, done;
+    int32_t got, n;
+    int rc;
+
+    buf = kmalloc(COPY_BYTES);
+    if (!buf) {
+        return -ENOMEM;
+    }
+    rc = vfs_open_node(lower->mnt, lower->node, 0, &src);
+    if (rc) {
+        kfree(buf);
+        return rc;
+    }
+    rc = vfs_open_node(upper->mnt, upper->node, 1, &dst);
+    if (rc) {
+        vfs_release(lower->mnt, src);
+        kfree(buf);
+        return rc;
+    }
+    while (pos < size) {
+        if (signal_pending()) {
+            rc = -EINTR;
+            break;
+        }
+        chunk = size - pos < COPY_BYTES ? (uint32_t)(size - pos) : COPY_BYTES;
+        got = vfs_read(lower->mnt, src, buf, chunk, pos);
+        if (got <= 0) {
+            rc = got < 0 ? got : -EIO;
+            break;
+        }
+        for (done = 0; done < (uint32_t)got; done += (uint32_t)n) {
+            vfs_write_lock(upper);
+            vfs_node_lock(upper);
+            n = vfs_write(upper->mnt, dst, buf + done, (uint32_t)got - done, pos + done);
+            vfs_node_unlock(upper);
+            vfs_write_unlock(upper);
+            if (n <= 0) {
+                rc = n < 0 ? n : -EIO;
+                break;
+            }
+        }
+        if (rc) {
+            break;
+        }
+        pos += (uint32_t)got;
+    }
+    vfs_release(upper->mnt, dst);
+    vfs_release(lower->mnt, src);
+    kfree(buf);
+    return rc;
+}
+
+/** Copy one attribute's full value from the visible lower inode. */
+static int copy_attr(const struct vfs_ref *lower, const struct vfs_ref *upper, const char *name)
+{
+    struct vfs_xattr arg;
+    int rc;
+
+    arg.op = VFS_XATTR_GET;
+    arg.name = name;
+    arg.flags = 0;
+    arg.size = 0;
+    arg.value = NULL;
+    rc = vfs_xattr(lower->mnt, lower->node, &arg);
+    if (rc < 0) {
+        return rc;
+    }
+    arg.size = (uint32_t)rc;
+    arg.value = kmalloc(arg.size ? arg.size : 1);
+    if (!arg.value) {
+        return -ENOMEM;
+    }
+    rc = vfs_xattr(lower->mnt, lower->node, &arg);
+    if (rc >= 0) {
+        arg.size = (uint32_t)rc;
+        arg.op = VFS_XATTR_SET;
+        rc = vfs_xattr(upper->mnt, upper->node, &arg);
+    }
+    kfree(arg.value);
+    return rc;
+}
+
+/** Copy the visible attributes, leaving layer-format attributes private. */
+static int copy_attrs(const struct vfs_ref *lower, const struct vfs_ref *upper)
+{
+    struct vfs_xattr arg = {VFS_XATTR_LIST, NULL, NULL, 0, 0};
+    char *names, *p, *end;
+    int rc = vfs_xattr(lower->mnt, lower->node, &arg);
+
+    if (rc <= 0) {
+        return rc;
+    }
+    arg.size = (uint32_t)rc;
+    arg.value = names = kmalloc(arg.size);
+    if (!names) {
+        return -ENOMEM;
+    }
+    rc = vfs_xattr(lower->mnt, lower->node, &arg);
+    if (rc >= 0) {
+        end = names + rc;
+        rc = 0;
+        for (p = names; p < end && rc == 0; p += k_strlen(p) + 1) {
+            if (!ovl_private_attr(p)) {
+                rc = copy_attr(lower, upper, p);
+            }
+        }
+    }
+    kfree(names);
+    return rc;
+}
+
+/** Install the source metadata and sync the inode before publication. */
+static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
+                       const struct vfs_stat *st)
+{
+    void *handle;
+    uint32_t seen = 0;
+    uint32_t type = st->mode & OVL_TYPE;
+    int what = VFS_SET_ATIME | VFS_SET_MTIME;
+    int rc;
+
+    vfs_node_lock(upper);
+    rc = vfs_setattr(upper->mnt, upper->node, VFS_SET_UID | VFS_SET_GID, st);
+    if (!rc) {
+        rc = copy_attrs(lower, upper);
+    }
+    if (!rc) {
+        rc = vfs_setattr(upper->mnt, upper->node, what | (type == OVL_LINK ? 0 : VFS_SET_MODE), st);
+    }
+    vfs_node_unlock(upper);
+    if (rc || (type != OVL_REG && type != OVL_DIR)) {
+        return rc;
+    }
+    rc = vfs_open_node(upper->mnt, upper->node, 0, &handle);
+    if (!rc) {
+        vfs_node_lock(upper);
+        rc = vfs_fsync(upper->mnt, handle, &seen);
+        vfs_node_unlock(upper);
+        vfs_release(upper->mnt, handle);
+    }
+    return rc;
+}
+
+/** Stage one copy and give it its final name in a single backing rename. */
+static int copy_one(struct ovl_fs *fs, struct ovl_node *node)
+{
+    struct vfs_ref lower, upper;
+    struct vfs_stat st;
+    char name[OVL_TEMP_LEN];
+    char *target = NULL;
+    int rc;
+
+    lower.mnt = fs->layer[node->first].mnt;
+    lower.node = node->real[node->first];
+    upper.mnt = fs->work.mnt;
+    upper.node = NULL;
+    rc = vfs_getattr(lower.mnt, lower.node, &st);
+    if (rc) {
+        return rc;
+    }
+    if ((st.mode & OVL_TYPE) == OVL_LINK) {
+        target = kmalloc(VFS_PATH_MAX);
+        if (!target) {
+            return -ENOMEM;
+        }
+        rc = lower.mnt->type->ops->readlink(ovl_base(lower.mnt), lower.node, target,
+                                            VFS_PATH_MAX - 1);
+        if (rc < 0) {
+            kfree(target);
+            return rc;
+        }
+        target[rc] = 0;
+    }
+    rc = ovl_stage(fs, name, (st.mode & OVL_TYPE) | 0700u, st.rdev, target, &upper.node);
+    kfree(target);
+    if (rc) {
+        return rc;
+    }
+    if ((st.mode & OVL_TYPE) == OVL_REG) {
+        rc = copy_bytes(&lower, &upper, st.size);
+    }
+    if (!rc) {
+        rc = finish_copy(&lower, &upper, &st);
+    }
+    if (!rc) {
+        rc = ovl_move(fs, fs->work.node, name, node->parent->real[0], node->name, 0);
+    }
+    if (rc) {
+        ovl_unstage(fs, name, st.mode, upper.node);
+    } else {
+        node->real[0] = upper.node;
+        node->first = 0;
+    }
+    return rc;
+}
+
+int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node)
+{
+    struct ovl_fs *fs = mnt->priv;
+    struct ovl_node *p;
+    int rc;
+
+    if (!fs->work.mnt || vfs_mount_rdonly(mnt) || vfs_mount_rdonly(fs->work.mnt)) {
+        return -EROFS;
+    }
+    while (!node->real[0]) {
+        for (p = node; p->parent && !p->parent->real[0]; p = p->parent) {
+        }
+        if (!p->prev || !p->parent) {
+            return -ENOENT;
+        }
+        rc = copy_one(fs, p);
+        if (rc) {
+            return rc;
+        }
+    }
+    return 0;
+}

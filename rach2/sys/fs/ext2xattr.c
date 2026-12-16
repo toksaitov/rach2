@@ -136,21 +136,23 @@ int ext2_xattr_read(const uint8_t *b, uint32_t bytes, int index, const char *nam
 
 /** The full name's prefix of the entries of index `index`, or NULL for an
  * index that is not listed. An ACL's name is its prefix alone. */
-static const char *xa_prefix(uint32_t index, int acl)
+static const char *xa_prefix(uint32_t index, int flags)
 {
     if (index == EXT2_XATTR_USER)
         return "user.";
     if (index == EXT2_XATTR_SECURITY)
         return "security.";
-    if (acl && index == EXT2_XATTR_ACL_ACCESS)
+    if ((flags & EXT2_XATTR_LIST_TRUSTED) && index == EXT2_XATTR_TRUSTED)
+        return "trusted.";
+    if ((flags & EXT2_XATTR_LIST_ACL) && index == EXT2_XATTR_ACL_ACCESS)
         return "system.posix_acl_access";
-    if (acl && index == EXT2_XATTR_ACL_DEFAULT)
+    if ((flags & EXT2_XATTR_LIST_ACL) && index == EXT2_XATTR_ACL_DEFAULT)
         return "system.posix_acl_default";
     return NULL;
 }
 
 /** List the names of a checked block. */
-int ext2_xattr_list(const uint8_t *b, uint32_t bytes, int acl, void *value, uint32_t size)
+int ext2_xattr_list(const uint8_t *b, uint32_t bytes, int flags, void *value, uint32_t size)
 {
     uint8_t *out = value;
     uint32_t p, used = 0;
@@ -162,7 +164,7 @@ int ext2_xattr_list(const uint8_t *b, uint32_t bytes, int acl, void *value, uint
     if (rc)
         return rc;
     for (p = XA_HEAD; le32(b + p); p += xa_pad(XA_ENTRY + b[p])) {
-        const char *prefix = xa_prefix(b[p + 1], acl);
+        const char *prefix = xa_prefix(b[p + 1], flags);
         uint32_t pre, n = b[p];
 
         if (!prefix)
@@ -264,8 +266,9 @@ int ext2_xattr_edit(const uint8_t *b, uint8_t *out, uint32_t bytes, int index,
     uint32_t len = (uint32_t)k_strlen(name), p;
     int rc, found = 0;
 
-    if ((!len && (index == EXT2_XATTR_USER || index == EXT2_XATTR_SECURITY)) || len > 255 ||
-        index < 1 || index > 255 || flags < 0 || (flags & ~3))
+    if ((!len && (index == EXT2_XATTR_USER || index == EXT2_XATTR_SECURITY ||
+                  index == EXT2_XATTR_TRUSTED)) ||
+        len > 255 || index < 1 || index > 255 || flags < 0 || (flags & ~3))
         return -EINVAL;
     if (bytes < 1024 || bytes > 4096)
         return -EIO;

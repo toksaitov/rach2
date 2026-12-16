@@ -269,7 +269,7 @@ A new inode belongs to the caller's effective user and group, or to the director
 * `path` and the rename check climb at most 2048 directories (`VFS_PATH_MAX / 2`).
 * A 256-byte inode keeps each time to the nanosecond, from 1901-12-13 20:45:52 UTC to 2446-05-10 22:38:55 UTC. A new one has 32 extra bytes, or the superblock's wanted or minimum extra size when that is more, and its creation time is set, but no call reports it. A time an inode's `i_extra_isize` does not cover, and every time of a 128-byte inode, is signed 32-bit seconds, from 1901 to 2038-01-19 03:14:07 UTC, without fractional seconds. A time outside the range, supplied by a program or the clock, is clamped to the nearer limit.
 * An `fsync` writes a file's inode with the 15 or 31 others of its table block, with the blocks of those that allocated since their last write, and a directory's `fsync` writes the whole device.
-* Of the extended attributes only `user.` and the POSIX ACLs are read and written, and only in the external block; in-inode attributes are kept and not read.
+* The external attribute block holds `user.`, `security.`, `trusted.` and POSIX ACLs. Listing `trusted.` names requires CAP_SYS_ADMIN in the first user namespace. In-inode attributes are kept and left unread.
 * Nodes in memory and mounts come from the heap without a fixed count (`ENOMEM`). There are no quotas.
 * A lookup of a name the name cache does not hold and a change of attributes run under the big lock. Operations on names take it for the node table; a file's writes take it to copy from the user's buffer and for the node table. Reads, listings, the lookups the name cache answers and a file's writes, truncations, `fallocate` and syncs run without it outside the sections Locks names.
 
