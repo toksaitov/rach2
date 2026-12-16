@@ -348,13 +348,17 @@ static int ct_tcp_valid(const struct ct_flow *f, unsigned dir, const uint8_t *se
 
 /** Whether the segment at `seg` opens a connection anew on the tuple of `f`,
  * whose own was reset or closed and acknowledged in both directions, as
- * Linux reopens one from CLOSE or TIME_WAIT: a SYN alone, and not the
- * last one of `dir` sent again. */
+ * Linux reopens one from CLOSE or TIME_WAIT: a SYN alone, and after a close
+ * not the last one of `dir` sent again. After a reset no end sends its SYN
+ * again, and a new one has the same sequence number when it follows within
+ * the clock tick that numbered the last. */
 static int ct_tcp_reopens(const struct ct_flow *f, unsigned dir, const uint8_t *seg)
 {
-    if ((seg[13] & (TCP_SYN | TCP_ACK | TCP_FIN | TCP_RST)) != TCP_SYN ||
-        (!f->reset && f->fin_ack != 3)) {
+    if ((seg[13] & (TCP_SYN | TCP_ACK | TCP_FIN | TCP_RST)) != TCP_SYN) {
         return 0;
+    }
+    if (f->reset || f->fin_ack != 3) {
+        return f->reset;
     }
     return !(f->syn & (1u << dir)) || read32be(seg + 4) + 1 != f->syn_end[dir];
 }

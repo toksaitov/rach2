@@ -14,6 +14,8 @@
 #define CT_GET            0x101
 #define CT_DELETE         0x102
 #define CT_NEW            0x100
+#define CTA_TIMEOUT       7
+#define CTA_ID            12
 #define NLMSG_ERROR       2
 #define NLMSG_DONE        3
 #define CLONE_NEWNET      0x40000000L
@@ -196,7 +198,65 @@ static int delete_flow(int fd, struct nl_message *m, int error)
     return value == (unsigned)error;
 }
 
-/** Exchange traffic on both directions of one flow and check its dump. */
+/** The identifier of a dumped row, CTA_ID, as its bytes lie, or 0 without
+ * one. */
+static unsigned flow_id(const struct nl_message *m)
+{
+    unsigned len = m->len - 20;
+    const unsigned char *p = attribute(m->body + 4, &len, CTA_ID);
+
+    return p && len == 4 ? word(p) | (word(p + 2) << 16) : 0;
+}
+
+/** Give the identifier of a dumped row the attribute type and bytes given. */
+static void set_flow_id(struct nl_message *m, unsigned type, unsigned id)
+{
+    unsigned len = m->len - 20, i;
+    unsigned at = (unsigned)(attribute(m->body + 4, &len, CTA_ID) - m->body);
+
+    m->body[at - 2] = (unsigned char)type;
+    for (i = 0; i < 4; i++) {
+        m->body[at + i] = (unsigned char)(id >> (8 * i));
+    }
+}
+
+/** Delete the live flow of a dumped row only by its own identifier: another
+ * one and zero find no connection and leave the row. */
+static int delete_by_id(int nl, int family, struct nl_message *row)
+{
+    struct nl_message left;
+    unsigned id = flow_id(row);
+
+    if (id == 0) {
+        return 0;
+    }
+    set_flow_id(row, CTA_ID, id ^ 0x01000000u);
+    if (!delete_flow(nl, row, -2)) {
+        return 0;
+    }
+    set_flow_id(row, CTA_ID, 0);
+    if (!delete_flow(nl, row, -2) || dump(nl, family, &left) != 1 || flow_id(&left) != id) {
+        return 0;
+    }
+    set_flow_id(row, CTA_ID, id);
+    return delete_flow(nl, row, 0) && delete_flow(nl, row, -2) && dump(nl, family, &left) == 0;
+}
+
+/** Delete the live flow of a dumped row by its tuple alone. The identifier
+ * becomes a timeout, which a deletion does not read. */
+static int delete_by_tuple(int nl, int family, struct nl_message *row)
+{
+    struct nl_message left;
+
+    if (flow_id(row) == 0) {
+        return 0;
+    }
+    set_flow_id(row, CTA_TIMEOUT, 0);
+    return delete_flow(nl, row, 0) && dump(nl, family, &left) == 0;
+}
+
+/** Exchange traffic on both directions of one flow and check its dump and
+ * its deletion, by its identifier and then, on a second flow, without one. */
 static int check_udp(int nl, int family)
 {
     int client = open_socket(family, SOCK_DGRAM, 0);
@@ -206,7 +266,9 @@ static int check_udp(int nl, int family)
              bind_loop(server, family, SERVER_PORT) == 0 &&
              exchange(client, server, family, SERVER_PORT) &&
              exchange(server, client, family, CLIENT_PORT) && dump(nl, family, &row) == 1 &&
-             delete_flow(nl, &row, 0) && delete_flow(nl, &row, -2) && dump(nl, family, &row) == 0;
+             delete_by_id(nl, family, &row) && exchange(client, server, family, SERVER_PORT) &&
+             exchange(server, client, family, CLIENT_PORT) && dump(nl, family, &row) == 1 &&
+             delete_by_tuple(nl, family, &row);
 
     syscall1(SYS_CLOSE, client);
     syscall1(SYS_CLOSE, server);
@@ -238,30 +300,26 @@ static int reset_stream(int nl, int server, struct nl_message *row)
     return ok;
 }
 
-/** The identifier of a dumped row, CTA_ID, or 0 without one. */
-static unsigned flow_id(const struct nl_message *m)
-{
-    unsigned len = m->len - 20;
-    const unsigned char *p = attribute(m->body + 4, &len, 12);
-
-    return p && len == 4 ? word(p) | (word(p + 2) << 16) : 0;
-}
-
 /** Open an IPv4 stream through the loopback stack and check its entry, then
- * open another on the same ports after a reset and find an entry of its
- * own in the first one's place. */
+ * open more on the same ports, each at once after the reset of the one
+ * before, and find in its place an entry of its own. Some of them share a
+ * clock tick, and with it their initial sequence number. */
 static int check_tcp(int nl)
 {
     int server = open_socket(AF_INET, SOCK_STREAM, 0);
     const unsigned long listen[] = {server, 1};
-    struct nl_message row, again;
+    struct nl_message rows[2];
     int ok = server >= 0 && bind_loop(server, AF_INET, SERVER_PORT) == 0 &&
-             sock_call(SC_LISTEN, listen) == 0 && reset_stream(nl, server, &row) &&
-             reset_stream(nl, server, &again);
+             sock_call(SC_LISTEN, listen) == 0 && reset_stream(nl, server, &rows[0]) &&
+             flow_id(&rows[0]) != 0;
+    int i;
 
+    for (i = 1; ok && i < 16; i++) {
+        ok = reset_stream(nl, server, &rows[i & 1]) && flow_id(&rows[i & 1]) != 0 &&
+             flow_id(&rows[0]) != flow_id(&rows[1]);
+    }
     syscall1(SYS_CLOSE, server);
-    return ok && flow_id(&row) != 0 && flow_id(&again) != 0 && flow_id(&again) != flow_id(&row) &&
-           delete_flow(nl, &row, -2) && delete_flow(nl, &again, 0);
+    return ok && delete_flow(nl, &rows[0], -2) && delete_flow(nl, &rows[1], 0);
 }
 
 /** See no copy of the initial namespace's row from another namespace.
