@@ -4273,7 +4273,7 @@ uint32_t procfs_ino_busdir(void)
     return procfs_ino_bus(-1, -1);
 }
 
-uint32_t procfs_fd_ino(struct fd_entry *e)
+uint64_t procfs_fd_ino(struct fd_entry *e)
 {
     struct procfs_file *pf;
     const struct procfs_global *g;
@@ -4320,7 +4320,7 @@ uint32_t procfs_fd_ino(struct fd_entry *e)
 /** The number of the node `vp` among those of its process or thread, below
  * 256. The files come at 16 more than their kind, the registered ones after
  * them, and the descriptors' links and their records by the low six bits of
- * the descriptor. */
+ * the descriptor, whose others `procfs_ino_node` puts above 32 bits. */
 static uint32_t procfs_node_number(const struct vpath *vp)
 {
     switch (vp->kind) {
@@ -4353,10 +4353,15 @@ static uint32_t procfs_node_number(const struct vpath *vp)
     }
 }
 
-uint32_t procfs_ino_node(const struct vpath *vp, int id)
+uint64_t procfs_ino_node(const struct vpath *vp, int id)
 {
-    return PROCFS_INO_PID_BASE | ((uint32_t)id & 0x1fffffu) << 9 | (vp->tid != 0 ? 0x100u : 0u) |
-           procfs_node_number(vp);
+    uint64_t above = 0;
+
+    if (vp->kind == VNODE_PROC_FD_LINK || vp->kind == VNODE_PROC_FDINFO) {
+        above = (uint64_t)((uint32_t)vp->procfd >> 6) << 32;
+    }
+    return above | (PROCFS_INO_PID_BASE | ((uint32_t)id & 0x1fffffu) << 9 |
+                    (vp->tid != 0 ? 0x100u : 0u) | procfs_node_number(vp));
 }
 
 /**
@@ -10174,7 +10179,7 @@ int procfs_fd_link_mode(int pid, int fd, uint32_t *mode)
     return 0;
 }
 
-uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
+uint64_t procfs_fd_link_ino(const struct vpath *vp, int id)
 {
     struct synth_owner *o;
     uint64_t previous = 0;
@@ -10196,7 +10201,7 @@ uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
             }
         }
     }
-    return previous ? 0x80000000u | (uint32_t)previous : procfs_ino_node(vp, id);
+    return previous ? (uint64_t)(0x80000000u | (uint32_t)previous) : procfs_ino_node(vp, id);
 }
 
 /**
