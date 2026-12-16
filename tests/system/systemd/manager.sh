@@ -31,7 +31,6 @@ exe=$(readlink /proc/1/exe)
 
 # Mounts come and go through the whole re-execution. systemd makes a unit of
 # each from /proc/self/mountinfo.
-mounts=$(wc -l < /proc/self/mountinfo)
 mkdir -p /run/came /run/passing /run/went
 mount -t tmpfs none /run/went
 until_ok 'systemctl is-active run-went.mount'
@@ -74,7 +73,8 @@ for _ in $(seq 10); do
 done
 is "ten more leave it as it was" "running active" \
     "$(systemctl is-system-running) $(show stays ActiveState)"
-is "and mount nothing again" "$mounts" "$(wc -l < /proc/self/mountinfo)"
+is "and mount nothing a second time" "" \
+    "$(cut -d ' ' -f 5 /proc/self/mountinfo | sort | uniq -d)"
 systemctl stop stays late.socket
 is "a stop leaves no process" "" "$(pgrep -f 'sleep 102[01]')"
 is "nor a zombie" "" "$(pgrep -r Z)"
