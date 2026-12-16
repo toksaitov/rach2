@@ -19,6 +19,9 @@ trap '
 ' EXIT
 trap 'exit 1' HUP INT TERM
 
+# The encoders say only that a path is refused; each row's log has the cause.
+export EGL_LOG_LEVEL=debug LIBVA_MESSAGING_LEVEL=2 MESA_DEBUG=1
+
 mkdir "$out"
 "$pattern" -f -m >"$out/pattern.log" 2>&1 &
 pid=$!
