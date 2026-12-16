@@ -197,7 +197,10 @@ struct rdp_capture_ops {
 enum rdp_codec {
     RDP_CODEC_AVC420 = 1,   /* one 4:2:0 stream */
     RDP_CODEC_AVC444 = 2,   /* two 4:2:0 streams that carry 4:4:4, version 1 */
-    RDP_CODEC_AVC444V2 = 3, /* the same, version 2's layout of the second */
+    /* The same, version 2's layout of the second, whose right half, the V
+     * samples, starts at half of the frame's width rounded up to a multiple
+     * of 32. Both pictures are coded at that rounded width. */
+    RDP_CODEC_AVC444V2 = 3,
 };
 
 /** What an encoder is opened for. */

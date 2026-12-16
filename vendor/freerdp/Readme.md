@@ -14,6 +14,8 @@ FreeRDP is a free implementation of Microsoft's Remote Desktop Protocol: its ser
 
 [`channel-length.patch`](channel-length.patch) lets a client send a message of several chunks on a static channel, such as a clipboard text of over 800 characters. The server's `WTSProcessChannelData()` gave each chunk's header the chunk's own length, and `ChannelPduTracker_poll()`, which joins the chunks, takes it for the whole message's and refuses a last chunk that is shorter, upon which the clipboard's thread ends.
 
+[`avc444v2-width.patch`](avc444v2-width.patch) gives AVC444v2 its right colours at a width that is not a multiple of 32, such as 1366 or 1360. The second picture of a frame holds U in its left half and V in its right, and clients look for V at half the width rounded up to 32, where Windows servers put it; `avc444_compress()` put it at half the width itself. The patch codes both pictures at the rounded width and repeats each row's last pixel beyond the frame. It is FreeRDP's own commit `e4fb0c7200`, merged after 3.34.2, without its tests.
+
 FreeRDP's AVC444 encoder leaves a chroma-only frame in the second stream; the server swaps the streams itself, and the index of [faults in other projects' code](../../dev-log/upstream.md) records the fault.
 
 ## Building
@@ -26,7 +28,7 @@ make -C rdp freerdp
 
 ## Updating
 
-Change the pins in `sources-extra.txt` and the versions in the script, apply the patches to the new release and refresh them with `diff` from a pristine tree, check that the shadow server's and `avc444_compress()`'s handling of LC 2 still need the server's swap, and build. The hunks of `ntlm-session-key.patch` follow FreeRDP's own NTLM code, so a release that changes `ntlm_compute.c` needs them read again.
+Change the pins in `sources-extra.txt` and the versions in the script, leave out `avc444v2-width.patch` once the release has its commit, apply the other patches to the new release and refresh them with `diff` from a pristine tree, check that the shadow server's and `avc444_compress()`'s handling of LC 2 still need the server's swap, and build. The hunks of `ntlm-session-key.patch` follow FreeRDP's own NTLM code, so a release that changes `ntlm_compute.c` needs them read again.
 
 ## Limits
 
