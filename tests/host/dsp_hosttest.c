@@ -996,6 +996,10 @@ static void row_reading(void)
           "five periods recorded, the position in the second of the buffer");
     check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.blocks == 0,
           "GETIPTR counts periods since the last");
+    cap.position += 100; /* the device is inside a period it has not handed over */
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.bytes == 5 * 1024,
+          "GETIPTR counts no frame that a read does not have yet");
+    cap.position -= 100;
     close_dsp();
     check(cap.stops == 1, "the close stops the stream");
 }
