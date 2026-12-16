@@ -157,7 +157,6 @@
 #define PROCFS_INO_SLABINFO      0x11Du
 #define PROCFS_INO_SWAPS         0x11Eu
 #define PROCFS_INO_LOCKS         0x11Fu
-#define PROCFS_INO_DEVICES       0x120u
 #define PROCFS_INO_NET           0x120u /* and the other files of /proc/net after it, by slot */
 #define PROCFS_INO_ACPI          0x1F0u /* /proc/acpi */
 #define PROCFS_INO_ACPI_CALL     0x1F1u
@@ -165,6 +164,7 @@
 #define PROCFS_INO_LOCKWAIT      0x1F3u
 #define PROCFS_INO_LOCKDEP       0x1F4u
 #define PROCFS_INO_LOCKDEP_STATS 0x1F5u
+#define PROCFS_INO_DEVICES       0x1F6u
 #define PROCFS_INO_SELF          0x3F000u /* /proc/self, above /proc/bus's */
 #define PROCFS_INO_THREAD_SELF   0x3F001u
 
