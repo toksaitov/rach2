@@ -178,6 +178,9 @@ while [ -s "$work/next" ]; do
     mv "$work/refs" "$work/next"
 done
 
+count=$(awk 'END { print NR }' "$work/all")
+printf 'space: %d paths to install: counting space\n' "$count" >&2
+
 # A listing that is compressed with Zstandard comes without a word of it in the
 # cache's answer, so curl leaves it as it is. Each listing is saved as HASH.zst,
 # and zstd writes HASH beside those that begin with its magic number.
@@ -245,9 +248,9 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
 
 # 16 KiB for each path's rows in the database and its log.
 awk '{ kib += $1 + 16; files += $2; packed += $3; if ($1 > most) most = $1 }
-     END { printf "%.0f %.0f %.0f %d\n", kib + most, files, packed, NR }' \
+     END { printf "%.0f %.0f %.0f\n", kib + most, files, packed }' \
     "$work/sizes" > "$work/total"
-read -r need files packed count < "$work/total"
+read -r need files packed < "$work/total"
 
 # holds DIR INODES: say what the volume of DIR has, and fail when it has not
 # the space, or the inodes when INODES is not empty.

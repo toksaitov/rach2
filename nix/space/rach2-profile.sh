@@ -38,6 +38,8 @@ case $verb in
     *) usage ;;
 esac
 
+printf 'space: %s: counting\n' "$*" >&2
+
 # Nix evaluates the installables and names their store paths, without
 # fetching them; what it would fetch it says on stderr, kept for a failure.
 said=$(mktemp "${TMPDIR:-/tmp}/rach2-profile.XXXXXX")
@@ -46,12 +48,16 @@ if ! json=$(nix build --dry-run --json --no-link "$@" 2> "$said"); then
     cat "$said" >&2
     exit 2
 fi
+rm -f "$said"
+trap - EXIT
+
 # A store path comes as a string, a derivation as its outputs.
 mapfile -t paths < <(jq -r '.[] | if type == "string" then . else .outputs[] | strings end' <<< "$json")
 [ ${#paths[@]} -gt 0 ] || {
     echo "rach2-profile: $*: no store paths" >&2
     exit 2
 }
+printf 'space: %d requested store paths: checking references\n' "${#paths[@]}" >&2
 
 # The caches nix.conf names, and the private part's password where the caller
 # may read it.
@@ -65,6 +71,4 @@ netrc=$(nix config show netrc-file)
 if [ "$verb" = check ]; then
     exec sh "$space" "${caches[@]}" "${reserve[@]}" "${paths[@]}"
 fi
-rm -f "$said"
-trap - EXIT
 exec sh "$space" "${caches[@]}" "${reserve[@]}" "${paths[@]}" -- nix profile add "$@"
