@@ -3190,7 +3190,7 @@ static int sock_protocol(struct socket *sock)
         return netlink_protocol(sock);
     }
     if (sock->type == SOCK_RAW) {
-        return sock->protocol;
+        return sock_is_query(sock) ? IPPROTO_RAW : sock->protocol;
     }
     return sock->type == SOCK_STREAM ? IP_PROTO_TCP : IP_PROTO_UDP;
 }
