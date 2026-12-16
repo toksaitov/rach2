@@ -32,6 +32,10 @@
 #define PASTES      8
 /* How long a program of the desktop's may keep silent while it is read. */
 #define SILENT_MS   10000
+/* The layouts a keymap holds at most, which is xkb's limit for its groups. */
+#define LAYOUTS     4
+/* The file in the session's runtime directory that names the layout in use. */
+#define KEYBOARD    "rdp-keyboard"
 
 struct text {
     char *data;
@@ -75,7 +79,10 @@ struct desktop {
     int events;
     struct xkb_context *xkb;
     struct xkb_state *state;
-    const char *layout;
+    const char *layout;           /* the client's layout, which chose the keymap */
+    char names[LAYOUTS][32];      /* the keymap's layouts by xkb's names, as "ru" */
+    char *mark;                   /* the file that names the layout in use, or NULL */
+    xkb_layout_index_t shown;     /* the layout it names, or XKB_LAYOUT_INVALID */
     unsigned char down[RDP_KEY_MAX + 1];
     uint32_t buttons;
     int wheel, hwheel; /* Remainders in RDP units, 120 to a notch. */
@@ -143,7 +150,31 @@ static void modifiers(struct desktop *d)
         xkb_state_serialize_layout(d->state, XKB_STATE_LAYOUT_EFFECTIVE));
 }
 
-/** Send a Linux key code and keep its modifier state. */
+/**
+ * Name the layout in use in the file that the panel's mark reads, as xkb
+ * names it, when the file names another. The file is replaced whole by a
+ * rename, so that a reader never sees a part of it.
+ */
+static void show_layout(struct desktop *d)
+{
+    xkb_layout_index_t i = xkb_state_serialize_layout(d->state, XKB_STATE_LAYOUT_EFFECTIVE);
+    char path[PATH_MAX];
+    FILE *f;
+    int bad;
+
+    if (!d->mark || i == d->shown || i >= LAYOUTS ||
+        snprintf(path, sizeof(path), "%s.new", d->mark) >= (int)sizeof(path) ||
+        !(f = fopen(path, "we")))
+        return;
+    bad = fprintf(f, "%s\n", d->names[i]) < 0;
+    if (fclose(f) != 0 || bad || rename(path, d->mark) < 0) {
+        unlink(path);
+        return;
+    }
+    d->shown = i;
+}
+
+/** Send a Linux key code and keep its modifier state and layout. */
 static void desktop_key(struct rdp_desktop *base, unsigned key, int down)
 {
     struct desktop *d = (struct desktop *)base;
@@ -154,6 +185,7 @@ static void desktop_key(struct rdp_desktop *base, unsigned key, int down)
     xkb_state_update_key(d->state, key + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
     zwp_virtual_keyboard_v1_key(d->keyboard, event_time(), key, down);
     modifiers(d);
+    show_layout(d);
 }
 
 /** Return whole wheel steps, keeping any fractional turn for the next event. */
@@ -215,35 +247,117 @@ static void reset_input(struct rdp_desktop *base)
     d->high_surrogate = 0;
 }
 
-/** Install a new XKB layout for physical keys. */
+/**
+ * Choose a keymap's layouts: the system's, XKB_DEFAULT_LAYOUT with the
+ * variants of XKB_DEFAULT_VARIANT, and after them the client's `layout`
+ * when it is not among them, in place of the last when they are LAYOUTS
+ * already. Their names go in `names`, and xkb's lists of them and of their
+ * variants in `layouts` and `variants`, of `size` bytes, which must hold
+ * LAYOUTS names. Returns the index of the client's layout.
+ */
+static xkb_layout_index_t keymap_layouts(const char *layout, char names[LAYOUTS][32],
+                                         char *layouts, char *variants, size_t size)
+{
+    const char *p = getenv("XKB_DEFAULT_LAYOUT"), *v = getenv("XKB_DEFAULT_VARIANT");
+    char kinds[LAYOUTS][32];
+    xkb_layout_index_t n, i, first = XKB_LAYOUT_INVALID;
+    size_t len, at = 0, vat = 0;
+
+    memset(names, 0, LAYOUTS * sizeof(names[0]));
+    for (n = 0; p && *p && n < LAYOUTS; n++) {
+        len = strcspn(p, ",");
+        snprintf(names[n], sizeof(names[n]), "%.*s", (int)len, p);
+        p += len + (p[len] == ',');
+        len = v ? strcspn(v, ",") : 0;
+        snprintf(kinds[n], sizeof(kinds[n]), "%.*s", (int)len, v ? v : "");
+        if (v)
+            v += len + (v[len] == ',');
+        if (first == XKB_LAYOUT_INVALID && strcmp(names[n], layout) == 0)
+            first = n;
+    }
+    if (first == XKB_LAYOUT_INVALID) {
+        first = n < LAYOUTS ? n++ : LAYOUTS - 1;
+        snprintf(names[first], sizeof(names[first]), "%s", layout);
+        kinds[first][0] = '\0';
+    }
+    for (i = 0; i < n; i++) {
+        at += snprintf(layouts + at, size - at, "%s%s", i ? "," : "", names[i]);
+        vat += snprintf(variants + vat, size - vat, "%s%s", i ? "," : "", kinds[i]);
+    }
+    return first;
+}
+
+/**
+ * Install the keymap of the system's layouts and the client's `layout`,
+ * with XKB_DEFAULT_OPTIONS, such as Alt+Shift to the next layout, and begin
+ * on the client's. A client of the layout already chosen keeps the keymap
+ * and the layout in use, as one that connects again finds them. The
+ * client's layout alone serves when xkb refuses the system's.
+ */
 static void desktop_layout(struct rdp_desktop *base, const char *layout)
 {
     struct desktop *d = (struct desktop *)base;
-    struct xkb_rule_names rules = {.layout = layout};
+    char layouts[LAYOUTS * 32], variants[LAYOUTS * 32], names[LAYOUTS][32];
+    struct xkb_rule_names rules = {
+        .layout = layouts, .variant = variants, .options = getenv("XKB_DEFAULT_OPTIONS")};
     struct xkb_keymap *keymap;
     struct xkb_state *state;
+    xkb_layout_index_t first;
     char *text;
 
     if (d->layout && strcmp(d->layout, layout) == 0)
         return;
+    first = keymap_layouts(layout, names, layouts, variants, sizeof(layouts));
     keymap = xkb_keymap_new_from_names(d->xkb, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    if (!keymap)
-        return;
+    if (!keymap || xkb_keymap_num_layouts(keymap) <= first) {
+        fprintf(stderr, "rdp-session: keyboard: xkb refuses the layouts %s; %s alone\n",
+                layouts, layout);
+        xkb_keymap_unref(keymap);
+        rules = (struct xkb_rule_names){.layout = layout, .variant = ""};
+        memset(names, 0, sizeof(names));
+        snprintf(names[0], sizeof(names[0]), "%s", layout);
+        first = 0;
+        keymap = xkb_keymap_new_from_names(d->xkb, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        if (!keymap)
+            return;
+    }
     state = xkb_state_new(keymap);
     text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
     xkb_keymap_unref(keymap);
     if (state && text) {
         reset_input(base);
         if (set_keymap(d->keyboard, text) == 0) {
+            xkb_state_update_mask(state, 0, 0, 0, 0, 0, first);
             xkb_state_unref(d->state);
             d->state = state;
             d->layout = layout;
+            memcpy(d->names, names, sizeof(names));
+            d->shown = XKB_LAYOUT_INVALID;
             state = NULL;
             modifiers(d);
+            show_layout(d);
         }
     }
     xkb_state_unref(state);
     free(text);
+}
+
+/** Lock the keymap's next layout, the first after the last, as Alt+Shift does. */
+static void desktop_next_layout(struct rdp_desktop *base)
+{
+    struct desktop *d = (struct desktop *)base;
+    xkb_layout_index_t n;
+
+    if (!d->state)
+        return;
+    n = xkb_keymap_num_layouts(xkb_state_get_keymap(d->state));
+    xkb_state_update_mask(d->state,
+        xkb_state_serialize_mods(d->state, XKB_STATE_MODS_DEPRESSED),
+        xkb_state_serialize_mods(d->state, XKB_STATE_MODS_LATCHED),
+        xkb_state_serialize_mods(d->state, XKB_STATE_MODS_LOCKED), 0, 0,
+        (xkb_state_serialize_layout(d->state, XKB_STATE_LAYOUT_EFFECTIVE) + 1) % n);
+    modifiers(d);
+    show_layout(d);
 }
 
 /** Read the requested lock's XKB modifier bit if this keymap names it. */
@@ -254,7 +368,7 @@ static xkb_mod_mask_t lock_bit(struct desktop *d, const char *name, int enabled)
     return enabled && i < sizeof(xkb_mod_mask_t) * CHAR_BIT ? (xkb_mod_mask_t)1 << i : 0;
 }
 
-/** Synchronize Caps Lock and Num Lock with the RDP client. */
+/** Synchronize Caps Lock and Num Lock with the RDP client, keeping the layout. */
 static void desktop_locks(struct rdp_desktop *base, uint32_t locks)
 {
     struct desktop *d = (struct desktop *)base;
@@ -266,8 +380,12 @@ static void desktop_locks(struct rdp_desktop *base, uint32_t locks)
            lock_bit(d, XKB_MOD_NAME_NUM, locks & RDP_LOCK_NUM);
     xkb_state_update_mask(d->state,
         xkb_state_serialize_mods(d->state, XKB_STATE_MODS_DEPRESSED),
-        xkb_state_serialize_mods(d->state, XKB_STATE_MODS_LATCHED), mask, 0, 0, 0);
+        xkb_state_serialize_mods(d->state, XKB_STATE_MODS_LATCHED), mask,
+        xkb_state_serialize_layout(d->state, XKB_STATE_LAYOUT_DEPRESSED),
+        xkb_state_serialize_layout(d->state, XKB_STATE_LAYOUT_LATCHED),
+        xkb_state_serialize_layout(d->state, XKB_STATE_LAYOUT_LOCKED));
     modifiers(d);
+    show_layout(d);
 }
 
 /** Type a Unicode scalar on a second virtual keyboard, independent of layout. */
@@ -744,6 +862,9 @@ static void desktop_close(struct rdp_desktop *base)
     close_fd(&d->clipin);
     clear_remote(d);
     clear_text(&d->incoming);
+    if (d->mark)
+        unlink(d->mark);
+    free(d->mark);
     xkb_state_unref(d->state);
     xkb_context_unref(d->xkb);
     free(d);
@@ -754,6 +875,7 @@ static const struct rdp_desktop_ops desktop_ops = {
     .dispatch = desktop_dispatch,
     .children = desktop_children,
     .layout = desktop_layout,
+    .next_layout = desktop_next_layout,
     .key = desktop_key,
     .unicode = desktop_unicode,
     .locks = desktop_locks,
@@ -842,6 +964,27 @@ static int connect_desktop(struct desktop *d)
     return capture->open("default+cursor", &d->base.capture);
 }
 
+/**
+ * Tell the desktop's programs, by RACH2_KEYBOARD, the file that names the
+ * layout in use, which the panel's mark shows, and, by RACH2_KEYBOARD_PID,
+ * this process, which takes SIGUSR1 as a wish for the next layout. Without
+ * a runtime directory there is no file.
+ */
+static void keyboard_mark(struct desktop *d)
+{
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char pid[24];
+
+    d->shown = XKB_LAYOUT_INVALID;
+    if (!runtime || asprintf(&d->mark, "%s/" KEYBOARD, runtime) < 0) {
+        d->mark = NULL;
+        return;
+    }
+    snprintf(pid, sizeof(pid), "%ld", (long)getpid());
+    setenv("RACH2_KEYBOARD", d->mark, 1);
+    setenv("RACH2_KEYBOARD_PID", pid, 1);
+}
+
 /** Start the private Xfce session and open the bridges to its compositor. */
 int rdp_desktop_start(struct rdp_desktop **out)
 {
@@ -854,6 +997,7 @@ int rdp_desktop_start(struct rdp_desktop **out)
     d->sound = d->clipin = -1;
     for (i = 0; i < PASTES; i++)
         d->paste[i].fd = -1;
+    keyboard_mark(d);
     d->base.fd = epoll_create1(EPOLL_CLOEXEC);
     d->xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     err = d->base.fd < 0 || !d->xkb ? -ENOMEM : launch(d);

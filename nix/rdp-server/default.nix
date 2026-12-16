@@ -79,8 +79,13 @@ in
       after = [ "network.target" ];
       documentation = [ "man:rdpd(8)" ];
       unitConfig.ConditionPathExists = [ cfg.certificate cfg.key ];
+      # The system's keyboards, which each desktop's keymap begins with,
+      # before the client's own layout.
       environment = {
         RDP_RENDER_NODE = if cfg.renderNode == null then "/dev/null" else cfg.renderNode;
+        XKB_DEFAULT_LAYOUT = config.services.xserver.xkb.layout;
+        XKB_DEFAULT_VARIANT = config.services.xserver.xkb.variant;
+        XKB_DEFAULT_OPTIONS = config.services.xserver.xkb.options;
       } // lib.optionalAttrs (cfg.renderNode != null) {
         LIBVA_DRIVERS_PATH = "/run/opengl-driver/lib/dri";
       };

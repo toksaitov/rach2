@@ -130,8 +130,17 @@ One that fails later ends the connection; the client connects again and
 finds its desktop, over TCP.
 .Pp
 Keys and the pointer are served before frames.
-Keys follow the layout the client names: US English, Russian or Kyrgyz,
-and characters an input method types arrive as they are.
+Keys follow the system's keyboards, which
+.Ev XKB_DEFAULT_LAYOUT
+and
+.Ev XKB_DEFAULT_OPTIONS
+name: on Rach2's system US English, Russian and Kyrgyz, with Alt+Shift
+to the next, which is Option+Shift on a Mac.
+A desktop begins on the layout the client names, which its keymap adds
+when the system lacks it, and keeps the layout in use when a client of
+the same layout connects again.
+The client's Caps Lock and Num Lock change no layout.
+Characters an input method types arrive as they are.
 The desktop has sound and the client's size, which follows a window the
 client resizes.
 .Pp
@@ -246,6 +255,9 @@ finds them.
 .It Ev RDP_RENDER_NODE
 The render node of the GPU that codes H.264 through VA-API, by default
 .Pa /dev/dri/renderD128 .
+.It Ev XKB_DEFAULT_LAYOUT , XKB_DEFAULT_VARIANT , XKB_DEFAULT_OPTIONS
+The system's keyboards and their options, which each desktop's keymap
+takes before the client's layout.
 .El
 .Sh FILES
 .Bl -tag -width Ds
@@ -263,6 +275,15 @@ Without
 .Fl S
 it is
 .Pa /run/rdp/runtime- Ns Ar uid .
+.It Pa rdp-keyboard
+In an Xfce session's runtime directory, the layout in use by xkb's
+name, as
+.Ql ru .
+The session's
+.Nm rdp-session
+takes
+.Dv SIGUSR1
+as a wish for the next layout.
 .El
 .Sh EXIT STATUS
 .Nm

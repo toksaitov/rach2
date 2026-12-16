@@ -53,8 +53,15 @@ static void set_env(char **envp, const char *name, const char *value)
 void rdp_session_become(const struct passwd *pw, int lfd, const char *runtime, const char *program,
                         const char *desktop, char **more)
 {
+    /* The system's keyboards, which the desktop's keymap begins with. */
+    static const char *const keyboard[] = {
+        "XKB_DEFAULT_RULES", "XKB_DEFAULT_MODEL", "XKB_DEFAULT_LAYOUT",
+        "XKB_DEFAULT_VARIANT", "XKB_DEFAULT_OPTIONS",
+    };
     int null = open("/dev/null", O_RDWR);
     char *envp[MAX_ENV] = {NULL};
+    const char *value;
+    size_t i;
 
     if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || (lfd != 3 && dup2(lfd, 3) < 0))
         _exit(127);
@@ -77,6 +84,9 @@ void rdp_session_become(const struct passwd *pw, int lfd, const char *runtime, c
     set_env(envp, "PATH",
             "/run/wrappers/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin");
     set_env(envp, "XDG_SESSION_TYPE", "wayland");
+    for (i = 0; i < sizeof(keyboard) / sizeof(keyboard[0]); i++)
+        if ((value = getenv(keyboard[i])) != NULL)
+            set_env(envp, keyboard[i], value);
     for (; more && *more; more++)
         add_env(envp, *more);
     execle(program, "rdp-session", "-d", desktop, (char *)NULL, envp);
