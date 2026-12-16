@@ -126,7 +126,7 @@ def denial(machine, node):
     """Return a command that waits for tailscaled's record of its filter
     dropping a TCP packet of the denied peer to port 22 of the node, the
     address the tailnet dials, among the records after this call."""
-    status = json.loads(machine.do("tailscale status --json"))
+    status = json.loads(machine.do("tailscale status --json; echo"))
     sources = [address for peer in (status.get("Peer") or {}).values()
                if peer.get("HostName") == "denied" for address in peer.get("TailscaleIPs") or ()]
     require(sources, f"the node has no address of the denied peer: {status.get('Peer')}")
