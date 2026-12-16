@@ -20,9 +20,11 @@ NIX_GENERATIONS = build/nix/generations
 NIX_TAILSCALE = build/nix/tailscale
 # The disk that starts the system with its desktop.
 NIX_DESKTOP = build/nix/desktop
+# The disk and the caches that the cases of tests/system/nix start from.
+NIX_PACKAGES = build/nix/packages
 
 .PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-containers-check \
-        nix-generations-check nix-tailscale-check nix-desktop nix-x86_64
+        nix-generations-check nix-tailscale-check nix-packages-check nix-desktop nix-x86_64
 nix-x86_64:
 	@[ "$(ARCH)" = x86_64 ] || { echo "nix-system: needs ARCH=x86_64" >&2; exit 2; }
 
@@ -72,11 +74,15 @@ $(NIX_TAILSCALE)/generations.json: ask-the-sub-make $(NIXINIT_BIN) $(E2FSCK_BIN)
                                    $(IMAGES_DIR)/installer-test.disk
 	python3 -B -I tests/system/tailscale/installed/check.py --prepare $(@D)
 $(NIX_TAILSCALE)/installed.disk: $(NIX_TAILSCALE)/generations.json ;
+
+$(NIX_PACKAGES)/record.json: ask-the-sub-make $(NIXINIT_BIN)
+	python3 -B -I tests/system/nix/check.py --prepare $(@D)
 else
 # A run of both architectures may ask an i686 make for them.
 $(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk \
 $(addprefix $(NIX_GENERATIONS)/,generations.json g1.disk l1.disk) \
-$(addprefix $(NIX_TAILSCALE)/,generations.json installed.disk): ask-the-sub-make
+$(addprefix $(NIX_TAILSCALE)/,generations.json installed.disk) \
+$(NIX_PACKAGES)/record.json: ask-the-sub-make
 	+$(MAKE) --no-print-directory ARCH=x86_64 $@
 endif
 
@@ -101,6 +107,10 @@ nix-desktop: nix-system nix-init rach2
 	[ "$$(cat $(NIX_DESKTOP).made 2>/dev/null)" = "$$new" ] && [ -e $(NIX_DESKTOP).disk ] || { \
 	    sh tests/system/systemd/mkdisk.sh $(ARCH_BUILD)/nix-init/nix-init "$$new" \
 	        $(NIX_DESKTOP).disk && echo "$$new" > $(NIX_DESKTOP).made; }
+
+# The package manager for two accounts; needs Nix. NIX_CASES as above.
+nix-packages-check: nix-x86_64 rach2 $(NIX_PACKAGES)/record.json
+	python3 -B -I tests/system/nix/check.py $(NIX_PACKAGES) $(NIX_CASES)
 
 # The real system on a disposable installed disk; needs Nix. NIX_CASES as above.
 nix-generations-check: nix-x86_64 $(NIX_GENERATIONS)/generations.json
