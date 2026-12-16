@@ -14,6 +14,8 @@ On the Linux reference Code built the edited Git project with GNU make in the in
 
 On Rach2, on the installed system's desktop in QEMU, the script passed. Code opened from Development in about 20 seconds on its welcome page, which offers a sign-in and goes on without one. The edit, the build in the terminal, the Source Control diff and the reopened folder were as on Linux, as were the font size and the Russian menus after a restart and Firefox's `vscode:` link. The update check offered an update and opened Microsoft's download page in Firefox. Signing in to GitHub or Copilot waits for the owner.
 
+On the Lenovo, on 2026-12-17, the script passed. The editor opened from Development in under 4 seconds. The build in the terminal printed 48, and the edit, the Russian menus and the font size came back after a restart.
+
 ## Tests
 
 Run `sh nix/apps/vscode/prove.sh` in a disposable desktop session with Git, a C compiler and GNU make. The menu, folder chooser, editor, integrated terminal and source control work on one small Git tree. Use the script's folder, confirm the edit after opening it again, and check the app's Russian menu and a setting after a restart. Use the browser's local `vscode:` link dispatch without signing in.
