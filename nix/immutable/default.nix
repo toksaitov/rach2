@@ -19,12 +19,17 @@ let
   files = lib.unique cfg.keep.files;
   kept = lib.unique (directories ++ files);
   records = [ "/etc/rach2" ]; # kept without being named
-  # The mounts that nix-init makes before it binds what is kept.
+  # The mounts that nix-init makes in the root in memory: before it binds what
+  # is kept, which a path in them would hide, and after, which would hide the
+  # path, or fail on a file in the place of the directory.
   mounts = [
     "/proc"
     "/sys"
     "/dev"
     "/image"
+    "/nix"
+    "/run"
+    "/home"
   ];
   within = p: top: lib.hasPrefix (top + "/") (p + "/");
   rootFile = lib.concatMapStrings (l: l + "\n") (
@@ -180,7 +185,9 @@ in
         }
         # What nix-init would stop at, with a restart, at every boot: its
         # ROOT_FILE_MAX, a file where it makes a directory or the reverse, and
-        # a path in a mount that it makes itself (utils/nix-init/nix-init.c).
+        # a path in a mount that it makes itself (utils/nix-init/nix-init.c);
+        # and a path in /etc/rach2, where activation removes all but the
+        # records.
         {
           assertion = lib.stringLength rootFile < 8192;
           message = "rach2.root.keep names too many paths: nix-init takes 8191 bytes of them, with a word and a newline for each, and these are ${toString (lib.stringLength rootFile)}";
@@ -193,7 +200,11 @@ in
         }
         {
           assertion = !lib.any (p: p == "/data" || lib.any (within p) mounts) kept;
-          message = "rach2.root.keep takes no path in /proc, /sys, /dev or /image, and not /data, which nix-init mounts";
+          message = "rach2.root.keep takes no path in /proc, /sys, /dev, /image, /nix, /run or /home, and not /data, which nix-init mounts";
+        }
+        {
+          assertion = !lib.any (p: lib.any (within p) records) kept;
+          message = "rach2.root.keep takes no path in /etc/rach2, which is kept already and loses at each boot all but the records";
         }
       ];
     })
