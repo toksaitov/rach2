@@ -6,6 +6,10 @@ The module installs Slack Desktop 4.53.304 from Slack's amd64 Debian package. Th
 
 Open Slack from Internet. Sign In to Slack opens the browser, and the `slack:` link returns it to the app. Slack retired its Russian translation. It has no Kyrgyz menus. Both languages can be entered as text. [Slack language preferences](https://slack.com/help/articles/215058658-Manage-your-language-preferences-Manage-your-language-preferences) [Retired translations](https://slack.com/intl/en-gb/help/articles/4426294050451-Slack-feature-and-subscription-retirements)
 
+## Results
+
+On the Linux reference Slack opened its English sign-in window from Internet, opened Slack's email sign-in in Firefox and accepted a local `slack:` link from Firefox.
+
 ## Tests
 
 In a disposable desktop session, run `sh nix/apps/slack/prove.sh slack`. Start the app from the menu, open the browser sign-in, and follow a local `slack:` link back to the app. Quit from File and reopen it. The authenticated callback, attachment chooser, sending a private message and reading it after reopening wait for the owner's sign-in.
