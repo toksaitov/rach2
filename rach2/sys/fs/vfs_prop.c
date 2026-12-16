@@ -338,9 +338,29 @@ static int ns_full(const struct vfs_mount *m)
  * `trees` from the tree attached. */
 struct spread {
     struct spot at;
+    struct vfs_mount *top; /* the tree attached, linked through `tree_next` */
     struct vfs_mount *last;
     struct userns *owner; /* the caller's mount namespace's */
 };
+
+/**
+ * Whether `r` is a mount of the tree `top` that a spread attaches, which
+ * receives no copy of itself: a tree moved from a detached one, as
+ * open_tree(2) gives it, is a peer of the mount it was copied from, which
+ * may be in the group of its new parent. Linux leaves such a tree out of
+ * the spread, being in no namespace until it is attached (`IS_MNT_NEW`).
+ */
+static int of_tree(const struct vfs_mount *top, const struct vfs_mount *r)
+{
+    const struct vfs_mount *t;
+
+    for (t = top; t; t = t->tree_next) {
+        if (t == r) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /** The place of `c` in the tree `src` when that tree is put at `path`. */
 static const char *twin_place(const struct vfs_mount *src, const struct vfs_mount *c,
@@ -444,7 +464,7 @@ static int level_peers(struct spread *sp, uint32_t group, struct vfs_mount *from
     for (i = 0; rc == 0 && i < n; i++) {
         struct vfs_mount *r = vfs_mount_at(i), *made;
 
-        if (!in_use(r) || r->group != group || r == sp->at.parent) {
+        if (!in_use(r) || r->group != group || r == sp->at.parent || of_tree(sp->top, r)) {
             continue;
         }
         rc = tree_copy(sp, *first, r, slave && *first == from, &made);
@@ -465,7 +485,7 @@ static int level_slaves(struct spread *sp, struct level *lv, struct level **tail
         struct vfs_mount *r = vfs_mount_at(i), *made;
         struct level *next;
 
-        if (!in_use(r) || r->master != lv->group) {
+        if (!in_use(r) || r->master != lv->group || of_tree(sp->top, r)) {
             continue;
         }
         if (!r->group) {
@@ -533,6 +553,7 @@ static int spread_from(struct vfs_mount *top, struct vfs_mount *parent, void *co
     sp.at.parent = parent;
     sp.at.covered = covered;
     sp.at.path = path;
+    sp.top = top;
     sp.at.inner = vfs_text_join(inner_root(parent), path + vfs_place_len(parent));
     sp.last = top;
     sp.owner = mntns_owner(proc_mntns(current_proc));
