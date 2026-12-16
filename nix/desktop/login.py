@@ -19,6 +19,8 @@ systemd would not start, or an error, ends with another.
 import os
 import pwd
 import re
+import select
+import signal
 import socket
 import struct
 import subprocess
@@ -33,6 +35,11 @@ NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 SERVICE = "desktop-login"
 # The PAM service whose stack gives the password to the account's keyring.
 KEYRING = "desktop-keyring"
+# The session bus's own object, and the keyring daemon's name and objects.
+BUS = ("call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+SECRETS = "org.freedesktop.secrets"
+LOGIN_KEYRING = "/org/freedesktop/secrets/collection/login"
+COLLECTION = "org.freedesktop.Secret.Collection"
 # The first uid of an ordinary account, NixOS's and Debian's.
 FIRST_UID = 1000
 
@@ -59,37 +66,66 @@ def permitted(name, password):
     return pam.authenticate(name, password, service=SERVICE)
 
 
+def bus_call(account, *call):
+    """Call the session bus of `account` and return what busctl printed, or
+    None for an error.
+
+    A process of the account's own asks, since `busctl --machine` would open a
+    PAM login session to reach the bus.
+    """
+    asked = subprocess.run(
+        ["busctl", "--user", *call], user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+        cwd="/", env={"PATH": os.environ.get("PATH", ""),
+                      "XDG_RUNTIME_DIR": "/run/user/%d" % account.pw_uid},
+        stdout=subprocess.PIPE, text=True, check=False)
+    return asked.stdout if asked.returncode == 0 else None
+
+
+def daemon_pid(account):
+    """Have the account's bus start gnome-keyring-daemon, as an application's
+    first request for a secret would, and return its pid, or None."""
+    if bus_call(account, *BUS, "StartServiceByName", "su", SECRETS, "0") is None:
+        return None
+    said = bus_call(account, *BUS, "GetConnectionUnixProcessID", "s", SECRETS)
+    return int(said.split()[1]) if said else None
+
+
 def unlock_keyring(name, password):
     """Unlock the login keyring of `name` with `password`, or create it.
 
-    Start the account's service manager and have its session bus start
-    gnome-keyring-daemon, as an application's first request for a secret
-    would; pam_gnome_keyring in KEYRING's stack then finds the daemon through
-    XDG_RUNTIME_DIR and gives it the password. Without this, that first
-    request makes the daemon ask for a new keyring's password in a window of
-    its own, which Chromium's programs wait for with their window blank. The
-    bus is asked by a process of the account's own, since `busctl --machine`
-    would open a PAM login session to reach it. A failure is logged and the
-    login goes on.
+    Start the account's service manager and its keyring daemon;
+    pam_gnome_keyring in KEYRING's stack then finds the daemon through
+    XDG_RUNTIME_DIR and gives it the password. Without this, an application's
+    first request for a secret makes the daemon ask for a new keyring's
+    password in a window of its own, which Chromium's programs wait for with
+    their window blank. The daemon puts on the bus only the keyrings it finds
+    as it starts, and an application cannot store a secret in one that it has
+    created since, so at an account's first login it is started again. A
+    failure is logged and the login goes on.
     """
     account = pwd.getpwnam(name)
-    runtime = "/run/user/%d" % account.pw_uid
     started = subprocess.run(["systemctl", "start", "user@%d.service" % account.pw_uid],
                              check=False)
     if started.returncode != 0:
         log("keyring: %s: no service manager" % name)
         return
-    asked = subprocess.run(
-        ["busctl", "--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-         "org.freedesktop.DBus", "StartServiceByName", "su", "org.freedesktop.secrets", "0"],
-        user=account.pw_uid, group=account.pw_gid, extra_groups=[], cwd="/",
-        env={"PATH": os.environ.get("PATH", ""), "XDG_RUNTIME_DIR": runtime},
-        stdout=subprocess.DEVNULL, check=False)
-    if asked.returncode != 0:
-        log("keyring: %s: no keyring daemon" % name)
-        return
-    if not pam.authenticate(name, password, service=KEYRING, env={"XDG_RUNTIME_DIR": runtime}):
-        log("keyring: %s: not unlocked" % name)
+    for last in (False, True):
+        pid = daemon_pid(account)
+        if pid is None:
+            log("keyring: %s: no keyring daemon" % name)
+            return
+        daemon = os.pidfd_open(pid)
+        if not pam.authenticate(name, password, service=KEYRING,
+                                env={"XDG_RUNTIME_DIR": "/run/user/%d" % account.pw_uid}):
+            log("keyring: %s: not unlocked" % name)
+            return
+        if bus_call(account, "get-property", SECRETS, LOGIN_KEYRING, COLLECTION, "Locked"):
+            return
+        if last:
+            log("keyring: %s: not on the bus" % name)
+            return
+        signal.pidfd_send_signal(daemon, signal.SIGTERM)
+        select.select([daemon], [], [])
 
 
 def main():
