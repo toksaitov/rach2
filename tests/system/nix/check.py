@@ -88,7 +88,9 @@ class Cache:
     on a port of this host's loopback, which QEMU's network gives the guest
     as 10.0.2.2. It records the files asked for, and can hold an archive
     half-way: hold() names it, held is set when it is half sent, and the rest
-    goes once release is set, or on_hold() is called in place of the wait."""
+    goes once let_go() is called, or on_hold() is called in place of the
+    wait. A hold that nobody lets go within a machine's silence ends with
+    the rest unsent, and let_go() then fails; with no silence it waits."""
 
     def __init__(self, directory):
         self.dir = directory
@@ -96,6 +98,7 @@ class Cache:
         self.pattern = None
         self.held = threading.Event()
         self.release = threading.Event()
+        self.expired = False
         self.on_hold = None
         self.listener = None
         self.port = 0
@@ -106,6 +109,14 @@ class Cache:
             self.pattern = "/" + re.search(r"(?m)^URL: (.*)$", f.read()).group(1)
         self.held.clear()
         self.release.clear()
+        self.expired = False
+
+    def let_go(self):
+        """Send the rest of the held archive; fails if the server stopped
+        waiting for this first."""
+        if self.expired:
+            raise Failed("the held archive was given up before the case let it go")
+        self.release.set()
 
     def start(self):
         """Serve the cache."""
@@ -131,7 +142,9 @@ class Cache:
                     if cache.on_hold:
                         cache.on_hold()
                         return None
-                    cache.release.wait(SILENCE)
+                    if not cache.release.wait(Machine.silence):
+                        cache.expired = True
+                        return None
                     try:
                         self.wfile.write(f.read())
                         self.wfile.flush()
@@ -426,7 +439,7 @@ def case_restart(m):
     if not m.cache.held.wait(SILENCE):
         raise Failed("bc's archive was not asked for")
     m.checked("systemctl restart nix-daemon.service")
-    m.cache.release.set()
+    m.cache.let_go()
     m.checked("wait")
     for u in ("test", "second"):
         said = m.checked("cat /run/add-%s /run/status-%s" % (u, u))
@@ -452,7 +465,7 @@ def case_interrupt(m):
         if not m.cache.held.wait(SILENCE):
             raise Failed("tree's archive was not asked for")
         m.checked(stop)
-        m.cache.release.set()
+        m.cache.let_go()
         said = m.checked("wait; cat /run/add /run/status")
         if said.endswith("\n0"):
             raise Failed("%s: the install went on: %s" % (stop, said))
@@ -533,7 +546,11 @@ def case_busy(m):
         raise Failed("figlet's archive was not asked for")
     said = m.checked("nix-collect-garbage 2>&1")
     want(said, r"store paths deleted", "the collection")
-    m.cache.release.set()
+    # The install still waits for the rest of the archive.
+    said, status = m.do("cat /run/status")
+    if status == 0:
+        raise Failed("the install ended before its archive was let go: " + said)
+    m.cache.let_go()
     m.checked("wait; cat /run/status | grep -qx 0 || { cat /run/add; false; }")
     want(m.as_user("test", "figlet -f standard rach2"), r"_", "figlet")
     sound(m, figlet)
@@ -587,8 +604,33 @@ def clean(m):
     m.checked("! pgrep -f '^sleep 1000$'")
     m.checked("! ps -eo uid= | awk '$1 >= 872415232' | grep -q .")
     m.checked("! grep -e '[.]chroot' -e /nix/var/nix/builds /proc/1/mountinfo")
-    m.checked("! ls -d /nix/var/nix/builds/* /tmp/nix-build-* "
-              "/sys/fs/cgroup/system.slice/nix-daemon.service/nix-build-* 2>/dev/null")
+    said = m.checked("for p in /nix/var/nix/builds/* /tmp/nix-build-* "
+                     "/sys/fs/cgroup/system.slice/nix-daemon.service/nix-build-*; do "
+                     "if [ -e \"$p\" ] || [ -L \"$p\" ]; then echo \"LEFT $p\"; fi; done")
+    left = re.findall(r"(?m)^LEFT (.*)$", said)
+    if left:
+        raise Failed("the builds left %s" % ", ".join(left))
+
+
+def mapped(attr, facts, inside, count):
+    """Fail unless the build `attr` maps the user and the group `inside`,
+    each an ID of its namespace, and `count` IDs from one start in the
+    daemon's range for both, and runs in a control group of its own, which
+    its cgroup namespace shows as its root; returns that start."""
+    maps = []
+    for word, first in zip(("uid_map", "gid_map"), inside):
+        lines = facts.get(word) or []
+        fields = lines[0].split() if len(lines) == 1 else []
+        if len(fields) != 3 or not all(f.isdigit() for f in fields) \
+                or int(fields[0]) != first or int(fields[2]) != count \
+                or int(fields[1]) < 872415232 or (int(fields[1]) - 872415232) % 65536:
+            raise Failed("%s: %s is %s" % (attr, word, lines))
+        maps.append(int(fields[1]))
+    if maps[0] != maps[1]:
+        raise Failed("%s: the users start at %d and the groups at %d" % (attr, maps[0], maps[1]))
+    if facts.get("cgroup") != ["0::/"]:
+        raise Failed("%s: the control group is %s" % (attr, facts.get("cgroup")))
+    return maps[0]
 
 
 def case_sandbox(m):
@@ -598,11 +640,12 @@ def case_sandbox(m):
     m.start()
     m.login()
     facts = probe(m, "one")
-    if facts["uid"] != ["1000"] or facts["gid"] != ["100"] or facts["setgroups"] != ["deny"] \
-            or len(facts["uid_map"]) != 1 or not facts["uid_map"][0].startswith("1000 "):
+    if facts["uid"] != ["1000"] or facts["gid"] != ["100"] or facts["setgroups"] != ["deny"]:
         raise Failed("one: %s" % facts)
+    mapped("one", facts, (1000, 100), 1)
     probe(m, "local")
-    facts = probe(m, "one", "--option", "sandbox", "false")
+    mapped("one without its sandbox", probe(m, "one", "--option", "sandbox", "false"),
+           (1000, 100), 1)
     said, status = build(m, "unsandboxed")
     if status == 0:
         raise Failed("a build without its sandbox ran: " + said)
@@ -627,8 +670,8 @@ def case_many(m):
     m.start()
     m.login()
     facts = probe(m, "many")
-    if facts["uid"] != ["0"] or facts["uid_map"] != ["0 872415232 65536"] \
-            or facts["setgroups"] != ["allow"]:
+    if facts["uid"] != ["0"] or facts["gid"] != ["0"] or facts["setgroups"] != ["allow"] \
+            or mapped("many", facts, (0, 0), 65536) != 872415232:
         raise Failed("many: %s" % facts)
     if "/sys" not in {line.split()[0] for line in facts["mount"]}:
         raise Failed("many: no sysfs of its own")
