@@ -3,44 +3,77 @@
 # data partition in its place there; run on the machine as `sh -s VERB`, the
 # script on stdin.
 #
+# On the GNU root:
+#
 #   spec            print the data partition as bootctl image names it
 #   slot SIZE       print the SHA-256 of the fallback slot's first SIZE bytes
-#   stage TOPLEVEL  make the system TOPLEVEL ready for its trial boot; run
-#                   on the GNU root
-#   restore         give a root image of an earlier release the records it
-#                   had before `stage`; run on the GNU root
+#   have            make the directories that release.sh copies to, and print
+#                   `room KIB INODES`, what the partition can take beyond a
+#                   twentieth of it, `image kept` or `image new`, as `stage`
+#                   will treat the root image, and a line `path NAME` for each
+#                   store path that needs no copy
+#   stage TOPLEVEL  make the system TOPLEVEL ready for its trial boot
+#   restore         undo what a `stage` that no `accept` followed has selected
 #   journal TOPLEVEL
 #                   print the journal of the last boot from the root image,
-#                   of a boot since `stage`, read by TOPLEVEL's journalctl;
-#                   run on the GNU root
-#   accept SHA      record that the release of SHA proved the system, so that
-#                   later releases keep its root image
+#                   of a boot since `stage`, read by TOPLEVEL's journalctl
+#
+# On the new system:
+#
+#   keep            record that the root image is the machine's from now on
+#   accept          end the release's hold on the system before it
+#   collect         remove the generations that nothing selects, and the store
+#                   paths and the files that nothing needs after a release
+#
+# Every verb but `slot` first checks that /data is a partition of a disk and
+# not a directory of the root, on the GNU root that it is one of the installed
+# root's disk, and ends before it writes anything when it is not.
 #
 # `stage` finds in STAGE what release.sh has copied there: `closure`, a line
-# `KIB PATH` for each store path the system needs, `registration`, what the
-# build's Nix database holds of them, and `root.ext2.gz`, a new root image
+# `KIB INODES PATH` for each store path the system needs, `registration`, what
+# the build's Nix database holds of them, and `root.ext2.gz`, a new root image
 # that starts TOPLEVEL (nix/boot/mkroot.sh). The paths themselves are in the
-# store of the data partition already. It registers them with the system's own
-# Nix, which then hashes each against the database, makes TOPLEVEL the system
-# profile, and pins it against Nix's collector. Then the root image: a machine
-# gets one once, since it holds the machine's accounts and state. While no
-# release has been accepted, the new image replaces whatever a failed one left
-# and `stage` prints `nixstage: new`. Later the image stays, TOPLEVEL becomes
-# its candidate record (rach2-generation(8)), and `stage` prints `nixstage:
-# candidate`, or `nixstage: running` when that system is the image's own. Each
-# write reaches the disk before the next, and nothing here touches the boot
-# partition, so a machine that stops on the way starts what it started before.
+# store of the data partition already, but for a copy that takes the place of
+# a damaged path: that one is in REPLACE, and goes into the store once it
+# hashes as the build's. `stage` registers the paths with the system's own Nix,
+# which then hashes each against the database. One whose contents differ from
+# the build's is noted in DAMAGED, so that the release started again copies it
+# anew, and stays where it is until that copy is there, since the machine's
+# other generations may need it. One that cannot be read, or a Nix that does
+# not run, changes nothing.
+#
+# Then TOPLEVEL becomes the system profile and is pinned against Nix's
+# collector, and the root image follows. A machine gets one once, since it
+# holds the machine's accounts and state. The image that a release makes is
+# disposable until the release commits it, and UNFINISHED is there for that
+# long, from before the image: while it is, and when there is no image, a new
+# image is made and `stage` prints `nixstage: new`. Any other image stays,
+# whoever made it. TOPLEVEL becomes its candidate record
+# (rach2-generation(8)), and `stage` prints `nixstage: candidate`, or
+# `nixstage: running` when that system is the image's own.
+#
+# What was selected is kept first, in BEFORE: the records, the health and the
+# release's name of an image that stays, the pins and the system profile.
+# `restore` puts all of it back, and can be cut off and run again. It leaves
+# alone what somebody has selected since, and an image that a release has
+# committed and no earlier release had made. Each write reaches the disk before
+# the next, and nothing here touches the boot partition, so a machine that
+# stops on the way starts what it started before.
 #
 # Exit 0 on success; otherwise exit 1, the reason on stderr.
 
 home=/data/nixos
 STAGE=$home/stage
+BEFORE=$home/before
+UNFINISHED=$home/unfinished
+DAMAGED=$home/damaged
+REPLACE=/data/nix/replace
 image=$home/root.ext2
-accepted=$home/accepted
-before=$home/before
 pins=/data/nix/var/nix/gcroots/rach2
+profiles=/data/nix/var/nix/profiles
 mnt=/mnt/nixroot
-store='' root='' loop=''
+records=$mnt/etc/rach2
+store='' root='' loop='' top=''
 
 fail()
 {
@@ -60,18 +93,31 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# spec: print the data partition by its disk's identity, the one the boot
-# line gives the installed root.
-spec()
+# there PATH: succeed when PATH is there, a dangling link too.
+there()
 {
-    id=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rach2\.root=\([A-Z]*ID=[^,]*\),\([0-9]*\)$/\1 \2/p')
-    data=$(awk '$2 == "/data" { print $1 }' /proc/mounts)
-    of=$(awk '$2 == "/" { print $1 }' /proc/mounts)
-    [ -n "$id" ] || fail "the boot line names the root by no disk's identity"
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+# on_data: end unless /data is a partition of a disk, and not the root's.
+on_data()
+{
+    data=$(awk '$2 == "/data" { d = $1 } END { print d }' /proc/mounts)
+    of=$(awk '$2 == "/" { d = $1 } END { print d }' /proc/mounts)
     case $data in
         /dev/disk[0-9]*p[0-9]*) ;;
         *) fail "/data is no partition of a disk: ${data:-not mounted}" ;;
     esac
+    [ "$data" != "$of" ] || fail "/data is on the root's partition, $of"
+}
+
+# spec: print the data partition by its disk's identity, the one the boot
+# line gives the installed root.
+spec()
+{
+    on_data
+    id=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rach2\.root=\([A-Z]*ID=[^,]*\),\([0-9]*\)$/\1 \2/p')
+    [ -n "$id" ] || fail "the boot line names the root by no disk's identity"
     [ "${data%p*}" = "${of%p*}" ] && [ "${of##*p}" = "${id#* }" ] ||
         fail "/data is $data and not on the installed root's disk, $of"
     echo "${id% *},${data##*p}"
@@ -88,6 +134,45 @@ slot()
     for r in $runs; do
         dd if=/dev/bootpart bs=512 skip="${r%+*}" count="${r#*+}" 2> /dev/null
     done | head -c "$1" | sha256sum | cut -d ' ' -f 1
+}
+
+# settle: end the replacement of damaged paths that a power cut left halfway,
+# between the two renames that put a copy in a path's place.
+settle()
+{
+    for o in /data/nix/replaced/*; do
+        there "$o" || continue
+        p=${o##*/}
+        if there "/data/nix/store/$p"; then
+            rm -rf "/data/nix/replaced/${p:?}"
+        else
+            mv "$o" /data/nix/store/ || fail "$p could not go back into the store"
+        fi
+    done
+    sync
+}
+
+# replaces: succeed when `stage` will make a new root image.
+replaces()
+{
+    ! there $image || [ -f $UNFINISHED ]
+}
+
+have()
+{
+    spec > /dev/null
+    settle
+    { mkdir -p /data/nix/store $REPLACE /data/nix/var/nix /data/home $STAGE &&
+        rm -rf /data/nix/incoming; } || fail "the directories of the copy could not be made"
+    kib=$(df -Pk /data | awk 'NR == 2 { printf "%d", $4 - $2 / 20 }')
+    inodes=$(df -Pi /data | awk 'NR == 2 { printf "%d", $4 - $2 / 20 }')
+    { [ -n "$kib" ] && [ -n "$inodes" ]; } || fail "df does not say what /data can take"
+    echo "room $kib $inodes"
+    if replaces; then echo "image new"; else echo "image kept"; fi
+    ls /data/nix/store > $STAGE/names || fail "the store could not be listed"
+    [ -f $DAMAGED ] || : > $DAMAGED
+    awk 'FILENAME == ARGV[1] { bad[$0] = 1; next } !(("/nix/store/" $0) in bad) { print "path " $0 }' \
+        $DAMAGED $STAGE/names
 }
 
 # open_image: mount the root image on $mnt, through a loop device of loopctl's,
@@ -108,37 +193,210 @@ close_image()
     loop=
 }
 
-# put NAME PATH: make PATH the mounted image's record NAME, `generation` or
-# `generation.NAME`, as rach2-generation(8) does, or with no PATH remove it.
+# put NAME: make standard input the file NAME of the mounted image's records.
 put()
 {
-    r=$mnt/etc/rach2
-    if [ -n "$2" ]; then
-        { echo "$2" > $r/.new && sync && mv -f $r/.new "$r/$1" && sync; } ||
-            fail "the record $1 could not be written"
-    else
-        { rm -f "$r/$1" && sync; } || fail "the record $1 could not be removed"
+    { cat > $records/.new && sync && mv -f $records/.new "$records/$1" && sync; } ||
+        fail "the record $1 could not be written"
+}
+
+# link DIR NAME TARGET: make DIR/NAME a link to TARGET, by a rename, so that
+# the name always leads somewhere.
+link()
+{
+    { mkdir -p "$1" && ln -sfn "$3" "$1/.new" && mv -fT "$1/.new" "$1/$2" && sync; } ||
+        fail "$1/$2 could not be made a link to $3"
+}
+
+# links DIR PATTERN: print `NAME TARGET` for each link of DIR whose name
+# matches PATTERN.
+links()
+{
+    for l in "$1"/*; do
+        [ -L "$l" ] || continue
+        # shellcheck disable=SC2254 # it is a pattern
+        case ${l##*/} in
+            $2) echo "${l##*/} $(readlink "$l")" ;;
+        esac
+    done
+}
+
+# save: keep what is selected in BEFORE, with the records of an image that
+# stays.
+save()
+{
+    { rm -rf $BEFORE.new && mkdir $BEFORE.new && echo "$top" > $BEFORE.new/staged &&
+        links $pins '*' > $BEFORE.new/pins &&
+        links $profiles 'system*' > $BEFORE.new/profile; } || fail "what is selected could not be kept"
+    if ! replaces; then
+        open_image
+        mkdir $BEFORE.new/records || fail "the image's records could not be kept"
+        for f in "$records"/generation "$records"/generation.* "$records"/health "$records"/release; do
+            [ ! -f "$f" ] || cp "$f" $BEFORE.new/records/ || fail "the image's records could not be kept"
+        done
+        close_image
+        [ -s $BEFORE.new/records/generation ] || fail "$image names no generation"
     fi
+    { sync && mv $BEFORE.new $BEFORE && sync; } || fail "what is selected could not be kept"
 }
 
-# pin NAME PATH: keep PATH from the collector as the generation NAME.
-pin()
+# saved FILE NAME: print the target that FILE of BEFORE gives the link NAME.
+saved()
 {
-    { mkdir -p $pins && ln -sfn "$2" "$pins/$1" && sync; } || fail "$2 could not be pinned as $1"
+    awk -v n="$2" '$1 == n { print $2 }' "$BEFORE/$1"
 }
 
-# damaged TOPLEVEL: remove each path of STAGE/paths that does not hash as the
-# build's, so that a release started again copies it again, and fail.
-damaged()
+# restore_records: put back the records of an image that was there before the
+# release, and its pins before them, so that no record names a path that may
+# go. Fail when the image has started something since that the release did not
+# stage.
+restore_records()
 {
-    bad=
+    there $image || fail "$image is gone, which was there before the release"
+    open_image
+    now=$(cat $records/generation)
+    if [ "$now" != "$staged" ] && [ "$now" != "$(cat $BEFORE/records/generation)" ]; then
+        close_image
+        echo "nixstage: the image has started $now since, and keeps its records"
+        return 1
+    fi
+    while read -r name target; do
+        link $pins "$name" "$target"
+    done < $BEFORE/pins
+    for f in "$BEFORE"/records/*; do
+        put "${f##*/}" < "$f"
+    done
+    for f in "$records"/generation.* "$records"/health "$records"/release; do
+        name=${f##*/}
+        [ ! -f "$f" ] || [ -f "$BEFORE/records/$name" ] || rm -f "$records/${name:?}" ||
+            fail "the record $name could not be removed"
+    done
+    close_image
+}
+
+# restore_links: put back the system profile, unless it selects something that
+# the release did not stage, and remove the links that the release added.
+restore_links()
+{
+    links $pins '*' > $BEFORE/now
+    while read -r name target; do
+        [ -n "$(saved pins "$name")" ] || rm -f "$pins/${name:?}" ||
+            fail "the pin $name could not be removed"
+    done < $BEFORE/now
+    while read -r name target; do
+        link $pins "$name" "$target"
+    done < $BEFORE/pins
+    selected=$(readlink $profiles/system)
+    if [ -n "$selected" ] && [ "$(readlink "$profiles/$selected")" = "$staged" ]; then
+        old=$(saved profile system)
+        if [ -n "$old" ]; then
+            link $profiles system "$old"
+        else
+            rm -f $profiles/system || fail "the system profile could not be removed"
+        fi
+    fi
+    selected=$(readlink $profiles/system)
+    links $profiles 'system-*-link' > $BEFORE/now
+    while read -r name target; do
+        [ "$target" = "$staged" ] && [ "$name" != "$selected" ] &&
+            [ -z "$(saved profile "$name")" ] || continue
+        rm -f "$profiles/${name:?}" || fail "the profile's link $name could not be removed"
+    done < $BEFORE/now
+}
+
+restore()
+{
+    spec > /dev/null
+    settle
+    rm -rf $BEFORE.new $BEFORE.old
+    [ -d $BEFORE ] || return 0
+    staged=$(cat $BEFORE/staged)
+    [ -n "$staged" ] || fail "$BEFORE does not say what was staged"
+    if [ -d $BEFORE/records ]; then
+        ! restore_records || restore_links
+    elif replaces; then
+        restore_links
+    else
+        # A new image that the release had committed is the machine's, and its
+        # generation and pin stay. The release did not end, so its name goes.
+        open_image
+        ! grep -qxF "system $staged" $records/release 2> /dev/null || rm -f $records/release ||
+            fail "the record release could not be removed"
+        close_image
+    fi
+    { sync && mv $BEFORE $BEFORE.old && sync && rm -rf $BEFORE.old; } ||
+        fail "the selection before the release could not be let go"
+}
+
+# registered PATH: print the SHA-256 that the build's registration has for
+# PATH, whose entry is a line each for the path, its digest, its size and its
+# deriver, then the number of its references and these.
+registered()
+{
+    awk -v want="$1" '
+        skip > 0 { skip--; next }
+        { n++ }
+        n == 1 { path = $0 }
+        n == 2 && path == want { print; exit }
+        n == 5 { skip = $1; n = 0 }' $STAGE/registration
+}
+
+# contents PATH: print the SHA-256 of PATH as Nix writes it out, and fail when
+# it could not be read whole.
+contents()
+{
+    c=$({ { "$top/sw/bin/nix-store" --dump "$1" < /dev/null 2> $STAGE/error ||
+        echo unread >&3; } | sha256sum | cut -d ' ' -f 1 >&3; } 3>&1)
+    [ "${#c}" -eq 64 ] && echo "$c"
+}
+
+# replace: put each copy in REPLACE in the place of the store's path of its
+# name, once its contents are the build's.
+replace()
+{
+    for new in "$REPLACE"/*; do
+        there "$new" || continue
+        p=${new##*/}
+        want=$(registered "/nix/store/$p")
+        is=$(contents "$new") || fail "the new copy of $p does not read: $(cat $STAGE/error)"
+        [ "$is" = "$want" ] || {
+            rm -rf "$REPLACE/${p:?}"
+            # An earlier release's, whose path this system does not need.
+            [ -n "$want" ] || continue
+            fail "the new copy of $p does not hash as the build's; a release started again copies it"
+        }
+        { mkdir -p /data/nix/replaced && sync &&
+            { ! there "/data/nix/store/$p" || mv "/data/nix/store/$p" /data/nix/replaced/; } &&
+            mv "$new" /data/nix/store/ && sync; } || fail "$p could not be replaced"
+        rm -rf "/data/nix/replaced/${p:?}"
+        sync
+        echo "nixstage: replaced $p"
+    done
+}
+
+# judge: look at each path by itself after Nix refused some, note those whose
+# contents are proved to be others than the build's, and fail if there is any
+# or one could not be judged. Nothing is removed.
+judge()
+{
+    bad='' unread='' why=''
     while read -r p; do
-        "$1/sw/bin/nix-store" --verify-path "$p" < /dev/null 2> /dev/null || bad="$bad $p"
+        ! "$top/sw/bin/nix-store" --verify-path "$p" < /dev/null 2> $STAGE/refused || continue
+        want=$(registered "$p")
+        : > $STAGE/error
+        if is=$(contents "$p") && [ -n "$want" ] && [ "$is" != "$want" ]; then
+            bad="$bad $p"
+            echo "$p" >> $DAMAGED
+        else
+            unread="$unread $p"
+            why=$(cat $STAGE/refused $STAGE/error | tail -n 1)
+        fi
     done < $STAGE/paths
-    # shellcheck disable=SC2086 # the paths are words
-    rm -rf $bad
     sync
-    fail "removed, since they do not hash as the build's, and a release started again copies them:$bad"
+    [ -z "$bad" ] || bad="kept until a release started again replaces them, since they do not hash as the build's:$bad"
+    [ -z "$unread" ] ||
+        fail "not touched, since they could not be verified (${why:-no reason given}):$unread${bad:+; $bad}"
+    [ -z "$bad" ] || fail "$bad"
 }
 
 new_image()
@@ -175,71 +433,53 @@ set_zone()
 stage()
 {
     top=$1
+    restore
     for f in closure registration root.ext2.gz; do
         [ -s $STAGE/$f ] || fail "$STAGE/$f is not there"
     done
     { mkdir -p /nix && mount -o bind /data/nix /nix; } || fail "/data/nix would not mount on /nix"
     store=1
+    awk '{ print $3 }' $STAGE/closure > $STAGE/paths
+    save
+    replace
     [ -x "$top/init" ] || fail "$top has no init to start"
+    : > $DAMAGED
     "$top/sw/bin/nix-store" --load-db < $STAGE/registration ||
         fail "the store's paths could not be registered"
-    sed 's/^[0-9]*[[:space:]]*//' $STAGE/closure > $STAGE/paths
-    xargs "$top/sw/bin/nix-store" --verify-path < $STAGE/paths || damaged "$top"
+    xargs "$top/sw/bin/nix-store" --verify-path < $STAGE/paths || judge
+    rm -f $DAMAGED
     "$top/sw/bin/nix-env" -p /nix/var/nix/profiles/system --set "$top" ||
         fail "$top could not be made the system profile"
     sync
     # The mixer of this root, for the volume after a boot of the new one.
     cp "$(command -v mixer)" $home/mixer 2> /dev/null
 
-    if [ ! -f $accepted ] || [ ! -f $image ]; then
-        pin running "$top"
+    if replaces; then
+        { echo "$top" > $UNFINISHED.new && sync && mv -f $UNFINISHED.new $UNFINISHED && sync; } ||
+            fail "$UNFINISHED could not be written"
+        link $pins running "$top"
         new_image
         set_zone
         echo "nixstage: new"
         return
     fi
     open_image
-    if [ ! -d $before ]; then
-        { rm -rf $before.new && mkdir $before.new && cp $mnt/etc/rach2/generation $before.new/ &&
-            { [ ! -f $mnt/etc/rach2/generation.fallback ] ||
-                cp $mnt/etc/rach2/generation.fallback $before.new/; } &&
-            sync && mv $before.new $before; } || fail "the image's records could not be kept"
-        sync
-    fi
-    if [ "$(cat $mnt/etc/rach2/generation)" = "$top" ]; then
+    if [ "$(cat $records/generation)" = "$top" ]; then
         close_image
         echo "nixstage: running"
         return
     fi
-    pin candidate "$top"
-    put generation.candidate "$top"
+    link $pins candidate "$top"
+    echo "$top" | put generation.candidate || exit 1
     close_image
     echo "nixstage: candidate"
-}
-
-restore()
-{
-    [ -d $before ] || return 0
-    if [ -f $image ]; then
-        open_image
-        old=$(cat $before/generation)
-        pin running "$old"
-        put generation "$old"
-        older=$(cat $before/generation.fallback 2> /dev/null)
-        [ -z "$older" ] || pin fallback "$older"
-        put generation.fallback "$older"
-        put generation.candidate ''
-        put generation.previous ''
-        close_image
-    fi
-    rm -rf $before
-    sync
 }
 
 # journal TOPLEVEL: print what the image's last boot since `stage` wrote to its
 # journal, for a system that restarted the machine before anyone could ask it.
 journal()
 {
+    spec > /dev/null
     { mkdir -p /nix && mount -o bind /data/nix /nix; } || fail "/data/nix would not mount on /nix"
     store=1
     since=$(stat -c %Y $STAGE/paths) || fail "nothing was staged"
@@ -249,15 +489,66 @@ journal()
     close_image
 }
 
+keep()
+{
+    on_data
+    { rm -f $UNFINISHED && sync; } || fail "$UNFINISHED could not be removed"
+}
+
+accept()
+{
+    on_data
+    if [ -d $BEFORE ]; then
+        { rm -rf $BEFORE.old && mv $BEFORE $BEFORE.old && sync; } || fail "$BEFORE could not be let go"
+    fi
+    rm -rf $BEFORE.old $STAGE
+    sync
+}
+
+# collect: expire each generation of the system profile that is neither the
+# profile's own nor the running system nor pinned or recorded as running,
+# candidate, fallback or previous, have Nix remove the store paths that no
+# root reaches, and remove what a release or an interrupted one left. The
+# accounts' profiles stay, and so do the paths that a program has open. It
+# holds the lock of rach2-generation, whose records it reads.
+collect()
+{
+    on_data
+    was=$(df -Pk /data | awk 'NR == 2 { print $4 }')
+    wasi=$(df -Pi /data | awk 'NR == 2 { print $4 }')
+    { exec 9> /run/rach2-generation.lock && flock 9; } || fail "the generations could not be locked"
+    mkdir -p $STAGE || fail "$STAGE could not be made"
+    { [ -s /etc/rach2/generation ] && links $pins '*' | cut -d ' ' -f 2 > $STAGE/selected &&
+        cat /etc/rach2/generation >> $STAGE/selected &&
+        readlink -f $profiles/system >> $STAGE/selected &&
+        readlink -f /run/current-system >> $STAGE/selected; } || fail "what is selected could not be read"
+    cat /etc/rach2/generation.* >> $STAGE/selected 2> /dev/null
+    readlink -f /run/booted-system >> $STAGE/selected
+    links $profiles 'system-*-link' > $STAGE/now
+    while read -r name target; do
+        ! grep -qxF "$target" $STAGE/selected || continue
+        rm -f "$profiles/${name:?}" || fail "the profile's link $name could not be removed"
+        echo "nixstage: expired $name, $target"
+    done < $STAGE/now
+    rm -rf $STAGE $image.new $BEFORE.new $BEFORE.old /data/nix/incoming $REPLACE /data/nix/replaced
+    sync
+    said=$(nix-store --gc 2>&1) || fail "nix-store --gc: $(echo "$said" | tail -n 1)"
+    echo "nixstage: $(echo "$said" | tail -n 1)"
+    sync
+    now=$(df -Pk /data | awk 'NR == 2 { print $4 }')
+    nowi=$(df -Pi /data | awk 'NR == 2 { print $4 }')
+    echo "nixstage: recovered $((now - was)) KiB and $((nowi - wasi)) inodes on /data, which has $now KiB and $nowi inodes free"
+}
+
 case "${1:-} $#" in
     "spec 1") spec ;;
     "slot 2") slot "$2" ;;
+    "have 1") have ;;
     "stage 2") stage "$2" ;;
     "restore 1") restore ;;
     "journal 2") journal "$2" ;;
-    "accept 2")
-        { echo "$2" > $accepted.new && sync && mv -f $accepted.new $accepted && sync; } ||
-            fail "$accepted could not be written"
-        rm -rf $before $STAGE ;;
-    *) fail "usage: sh -s spec | slot SIZE | stage TOPLEVEL | restore | journal TOPLEVEL | accept SHA" ;;
+    "keep 1") keep ;;
+    "accept 1") accept ;;
+    "collect 1") collect ;;
+    *) fail "usage: sh -s spec | slot SIZE | have | stage TOPLEVEL | restore | journal TOPLEVEL | keep | accept | collect" ;;
 esac

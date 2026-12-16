@@ -45,10 +45,12 @@
 # while `hold.pl clear -n` finds no run directory under
 # build/machines/mac/held. The
 # caches, the build copies of the release and of Windows, and the tooling work
-# disks stay. Each removal, and each step's total, is a line on stdout. Each
-# step that reaches the host stops itself after ten minutes. With -a, which
-# stop.sh passes once nothing runs, what has lain unused for a day or less goes
-# too, so that the checks of age of a day count for nothing; the two weeks of
+# disks stay. The Lenovo's old generations and store paths are the release's to
+# collect, while it holds that machine (release.sh, collect). Each removal, and
+# each step's total, is a line on stdout. Each step that reaches the host stops
+# itself after ten minutes. With -a, which stop.sh passes once nothing runs,
+# what has lain unused for a day or less goes too, so that the checks of age of
+# a day count for nothing; the two weeks of
 # `build/runs` and `build/tests` stay.
 
 TESTING=testing

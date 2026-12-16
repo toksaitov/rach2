@@ -291,9 +291,10 @@
 #   come from the buffer cache.
 # * system: where the machines file has `lenovo system nixos`, the release
 #   also installs the new system, NixOS on the data partition (nix/Readme.md),
-#   beside the GNU root, which stays as the fallback. The build then makes the
-#   system and its root image too, `make nix-root`, with the list of its
-#   store paths and what Nix's database says of them. The steps before this
+#   beside the GNU root, which stays as the fallback. The build, and -p's,
+#   then make the system of the modules that `lenovo system-modules` names and
+#   its root image too, `make nix-release`, with the list of its store paths,
+#   their sizes and what Nix's database says of them. The steps before this
 #   one are the same, and leave the kernel in both slots, proved on the GNU
 #   root. This step makes the fallback slot, whose bytes must be the build's
 #   kernel, the saved default, so that from here to the commit any reboot
@@ -301,30 +302,42 @@
 #   machines file has one, in the worktree of SHA with RACH2_MACHINE_ADDRESS
 #   in its environment, which is the place for a milestone's own trials of the
 #   new system on the machine, whose menu now boots root images, and whose
-#   failure fails the step; copies the store paths that the machine lacks, each
-#   renamed into the store whole; has tools/flow/nixstage.sh register them,
-#   hash each against the build's and put the root image in place, or, on a
-#   machine whose image an earlier release proved, give that image the new
+#   failure fails the step; checks that /data is the data partition of the
+#   machine's disk, as each later write there checks again, and that it can
+#   take the whole install, in blocks and in inodes, and keep a twentieth of
+#   both; copies the store paths that the machine lacks, each renamed into the
+#   store whole; has tools/flow/nixstage.sh keep what the machine has selected,
+#   register the paths, hash each against the build's and put the root image in
+#   place, or, on a machine that has an image already, give that image the new
 #   generation as its candidate, since the image holds the machine's accounts
 #   and state; names the image with `bootctl image` and arms one trial of the
-#   candidate. On that boot the system's own checks must pass, which clears
-#   the failure mark that the menu's entry set (nix/activation), and
+#   candidate. Only an image that a release made and did not come to commit is
+#   replaced. On that boot the system's own checks must pass, which clears
+#   the failure mark that the menu's entry set (nix/activation);
 #   tools/flow/nixcheck.sh must find the boot running the generation itself,
-#   with the data partition's /nix and /home, and not only its record; then
-#   the native cases of `lenovo system-cases`, staged in `lenovo
-#   system-target`, and the workloads of `lenovo system-checks`, each a verb
-#   of nixcheck.sh, which use the system's own programs, Docker and FUSE among
-#   them. The running system then commits itself, `bootctl booted` and
-#   `bootctl commit`, and gets an /etc/rach2/release of its own, with a line
-#   `system` that names its store path. An ordinary reboot must bring it up
-#   again, its checks passed, running the generation by nixcheck.sh and with
-#   that file as written, and only then is the step done.
+#   with the data partition's /nix and /home, and not only its record; each
+#   command of `lenovo system-programs` must be there and each unit of `lenovo
+#   system-units` active; and then the native cases of `lenovo system-cases`,
+#   staged in `lenovo system-target`, must pass, and the workloads of `lenovo
+#   system-checks`, each a verb of nixcheck.sh, which use the system's own
+#   programs, Docker and FUSE among them. The running system then commits
+#   itself, `bootctl booted` and `bootctl commit`, and gets an
+#   /etc/rach2/release of its own, with a line `system` that names its store
+#   path. An ordinary reboot must bring it up again, its checks passed, running
+#   the generation by nixcheck.sh, its commands and units there and that file
+#   as written, and only then is the step done.
 #   Whatever fails in the step, before the commit or after it, the release
 #   brings the machine back to the GNU root, with the fallback as the saved
-#   default and no root image named, says so in its last line, and keeps the
-#   new system's journal in STATE/system.journal. A release started again
-#   during the step does that first too, and begins the step anew; the store
-#   paths copied so far stay.
+#   default, no root image named, and the image's records, the pins and the
+#   system profile as they were before the step, says so in its last line, and
+#   keeps the new system's journal in STATE/system.journal. A release started
+#   again during the step does that first too, does not go on when it cannot,
+#   and begins the step anew; the store paths copied so far stay.
+# * collect: the machine, which runs the system just proved, forgets each
+#   generation but the running one, the fallback and what else is selected,
+#   and Nix removes the store paths that only those needed. The blocks and
+#   inodes recovered are in the record and at the head of the sweep's output.
+#   A failure here is said and fails nothing.
 # * close: the record says `closing`; SHA is pushed to master by
 #   fast-forward, `git push origin SHA:refs/heads/master`, milestone M and
 #   each N of -c are closed when no issue of theirs but the release's own
@@ -1051,11 +1064,8 @@ build()
     fi
     nixos='' nixfiles=''
     if new_system; then
-        nixfiles='images/nixos.system images/nixos.closure images/nixos.registration images/nixos-root.ext2.gz'
-        nixos="ARCH=x86_64 make nix-root && ( cd $ARCH_DIR/images && rm -f nixos.paths &&
-            readlink -f ../../nix/system > nixos.system && nix-store -qR \$(cat nixos.system) > nixos.paths &&
-            xargs du -sk < nixos.paths > nixos.closure && xargs nix-store --dump-db < nixos.paths > nixos.registration &&
-            gzip -1 -c nixos-root.ext2 > nixos-root.ext2.gz ) &&"
+        nixfiles='images/nixos.system images/nixos.closure images/nixos.registration images/nixos.image images/nixos-root.ext2.gz'
+        nixos=$(nix_release)
     fi
     # The manifest stages the WAD as an optional file, so a root built
     # without it has no game; the root is read to be sure.
@@ -1142,10 +1152,12 @@ keep_steps()
     say "system: the build is what the last release installed and proved on the GNU root; its steps are kept"
 }
 
-# send FILE DEST: copy FILE to DEST on the machine and check its SHA-256.
+# send FILE DEST [CHECK]: copy FILE to DEST on the machine and check its
+# SHA-256. CHECK is shell text that the machine runs first, and that ends the
+# copy before it writes.
 send()
 {
-    lenovo "cat > $2" < "$1" || fail "$step" "the copy of $1 did not finish"
+    lenovo "${3:-}cat > $2" < "$1" || fail "$step" "the copy of $1 did not finish"
     [ "$(lenovo "sha256sum $2" | cut -d ' ' -f 1)" = "$(shasum -a 256 "$1" | cut -d ' ' -f 1)" ] ||
         fail "$step" "$2 does not hash as $1 does"
 }
@@ -2944,7 +2956,7 @@ prepare_wsl()
     RACH2_TESTING_COPY=$PREPARE_COPY
     export RACH2_TESTING_COPY
     nixos=''
-    ! new_system || nixos='ARCH=x86_64 make nix-root &&'
+    ! new_system || nixos=$(nix_release)
     exec sh tools/dev/testing.sh run "$WAD && ARCH=i686 make && ARCH=x86_64 make && $nixos
         ARCH='i686 x86_64' tests/run style host"
 }
@@ -3410,8 +3422,16 @@ preflight()
     esac
     lenovo "$BOOTCTL status" | grep -Eq '^bootctl: next_entry: (empty|absent)' ||
         fail preflight "a trial is armed on the machine"
-    ! new_system || [ -n "$(setting lenovo system-cases)" ] ||
-        fail preflight "tools/flow/machines selects the new system and names no lenovo system-cases"
+    if new_system; then
+        for pf_n in modules programs units cases target; do
+            [ -n "$(setting lenovo "system-$pf_n")" ] ||
+                fail preflight "tools/flow/machines selects the new system and names no lenovo system-$pf_n"
+        done
+        for pf_n in $(setting lenovo system-modules); do
+            git -C "$repo" cat-file -e "$sha:$pf_n" 2> /dev/null ||
+                fail preflight "$sha has no $pf_n, which lenovo system-modules names"
+        done
+    fi
     git -C "$repo" show "$sha:tests/native/bedcopy.sh" > /dev/null 2>&1 || return 0
     beds=$(setting lenovo bed)
     for f in $(git -C "$repo" show "$sha:tests/kvm/ref/lenovo-bed.sha256" | sed -n 's/^[0-9a-f]\{64\}  //p'); do
@@ -3424,6 +3444,18 @@ preflight()
 new_system()
 {
     has lenovo && [ "$(setting lenovo system)" = nixos ]
+}
+
+# nix_release: print the command, with the `&&` after it, that builds in a copy
+# on the testing host what the release installs of the new system, with the
+# modules that `lenovo system-modules` names.
+nix_release()
+{
+    nr_list=
+    for nr_m in $(setting lenovo system-modules); do
+        nr_list="$nr_list \$PWD/$nr_m"
+    done
+    echo "ARCH=x86_64 make nix-release NIX_MODULES=\"[$nr_list ]\" &&"
 }
 
 # write_release [LINE]: write /etc/rach2/release of the system the machine
@@ -3480,8 +3512,10 @@ check_sh()
 # and is rebooted, twice at most. One between two boots is waited for, a
 # quarter of an hour in all, since a committed system that does not come up
 # takes the kernel's restart, and recovery's check of the data partition, to
-# reach the fallback. Set `stands` to a sentence on how the machine stands,
-# and `stands_gnu` when it is as described. It calls neither fail nor later.
+# reach the fallback. What an unfinished install had selected is then undone,
+# which nixstage.sh does only with the data partition mounted. Set `stands` to
+# a sentence on how the machine stands, and `stands_gnu` when all of that has
+# succeeded. It calls neither fail nor later.
 gnu_root()
 {
     stands='' stands_gnu='' gr_asked='' gr_tries=0
@@ -3495,9 +3529,12 @@ gnu_root()
                         bootctl status' 2>&1)
                     if printf '%s\n' "$gr_out" | grep -qx 'bootctl: saved_entry: fallback' &&
                         ! printf '%s\n' "$gr_out" | grep -q '^bootctl: root image: '; then
-                        stands_gnu=1 stands="the machine runs the GNU root, which every boot now starts"
-                        gr_out=$(stage_sh restore 2>&1) ||
-                            stands="$stands, but the records of its root image could not be put back: $gr_out"
+                        stands="the machine runs the GNU root, which every boot now starts"
+                        if gr_out=$(stage_sh restore 2>&1); then
+                            stands_gnu=1
+                        else
+                            stands="$stands, but what the new system had selected before could not be put back: $gr_out"
+                        fi
                         return 0
                     fi
                     stands="the machine runs the GNU root, but its boot partition could not be set: $(printf '%s' "$gr_out" | tr '\n' ' ')"
@@ -3524,34 +3561,47 @@ slot_holds()
     [ "$(stage_sh slot "$(($(wc -c < "$files/../rach2/kernel")))")" = "$(digest rach2/kernel)" ]
 }
 
+# ON_DATA: what each command that writes to the machine's data partition runs
+# first. It fails when /data is no partition of a disk, as when the partition
+# did not mount, so that nothing goes to the root in its place.
+# shellcheck disable=SC2016 # the machine's shell expands it
+ON_DATA='awk "\$2 == \"/data\" { d = \$1 } \$2 == \"/\" { r = \$1 }
+    END { exit !(d ~ \"^/dev/disk[0-9]+p[0-9]+\$\" && d != r) }" /proc/mounts ||
+    { echo "release: /data is not mounted from its partition" >&2; exit 1; }
+'
+
 # send_closure: copy the store paths of the new system that the machine lacks
 # from the testing host's store to the machine's, through this computer, 64 at
 # a time. A batch is unpacked beside the store and its paths are then renamed
 # into it, so that a path in the store is whole and a copy that stops goes on
-# where it was. The copy is refused when it would leave the data partition
-# less than a twentieth of its size.
+# where it was. A path that is there and is copied all the same is one that
+# nixstage.sh found damaged: its copy waits in /data/nix/replace for `stage` to
+# check it and put it in place. Nothing is copied when the partition cannot
+# take the whole install and keep a twentieth of its blocks and inodes.
 send_closure()
 {
-    lenovo 'mkdir -p /data/nix/store /data/nix/var/nix /data/home /data/nixos/stage &&
-        rm -rf /data/nix/incoming && ls /data/nix/store' > "$state/closure.have" ||
-        fail system "the machine's store could not be read"
-    sed 's/[[:space:]]/ /' "$files/nixos.closure" | awk '
-        FILENAME == ARGV[1] { have["/nix/store/" $0] = 1; next }
-        !($2 in have) { print }' "$state/closure.have" - > "$state/closure.need"
-    need=$(awk '{ k += $1 } END { printf "%d", k }' "$state/closure.need")
-    room=$(lenovo 'df -Pk /data' | awk 'NR == 2 { printf "%d", $4 - $2 / 20 }')
-    [ "${room:-0}" -gt "$need" ] ||
-        fail system "the data partition can take ${room:-0} KiB and the new system needs $need"
+    stage_sh have > "$state/closure.have" 2> "$state/closure.err" ||
+        fail system "the machine's store could not be read: $(tail -n 1 "$state/closure.err")"
+    awk 'FILENAME == ARGV[1] { if ($1 == "path") have["/nix/store/" $2] = 1; next }
+        !($3 in have) { print }' "$state/closure.have" "$files/nixos.closure" > "$state/closure.need"
+    room_for
     total=$(grep -c . "$state/closure.need")
-    say "system: copying $total store paths, $((need / 1024)) MiB"
+    say "system: copying $total store paths"
     from=1
     while [ "$from" -le "$total" ]; do
-        batch=$(sed -n "${from},$((from + 63))p" "$state/closure.need" | sed 's|^[0-9]* /nix/store/||')
+        batch=$(sed -n "${from},$((from + 63))p" "$state/closure.need" | sed 's|.* /nix/store/||')
         { echo "exec tar -C /nix/store --owner=0 --group=0 --numeric-owner -cf - -T - << 'PATHS'"
           printf '%s\nPATHS\n' "$batch"; } | tssh "$WSL" 2> "$state/closure.err" |
-            lenovo "rm -rf /data/nix/incoming && mkdir /data/nix/incoming && cd /data/nix/incoming && tar -xf - &&
+            lenovo "$ON_DATA
+                rm -rf /data/nix/incoming && mkdir /data/nix/incoming && cd /data/nix/incoming && tar -xf - &&
                 sync && for p in $(printf '%s' "$batch" | tr '\n' ' '); do
-                    { [ -e \"\$p\" ] || [ -L \"\$p\" ]; } && mv \"\$p\" ../store/ || { echo \"no \$p arrived\" >&2; exit 1; }
+                    { [ -e \"\$p\" ] || [ -L \"\$p\" ]; } || { echo \"no \$p arrived\" >&2; exit 1; }
+                    to=../store
+                    if [ -e \"../store/\$p\" ] || [ -L \"../store/\$p\" ]; then
+                        to=../replace
+                        rm -rf \"../replace/\${p:?}\"
+                    fi
+                    mv \"\$p\" \"\$to/\" || exit 1
                 done && sync && rm -rf /data/nix/incoming" 2>> "$state/closure.err" ||
             fail system "the new system's store paths did not arrive: $(
                 [ -s "$state/closure.err" ] || echo "the link to the machine ended"
@@ -3559,6 +3609,31 @@ send_closure()
         from=$((from + 64))
     done
     rm -f "$state/closure.have" "$state/closure.need" "$state/closure.err"
+}
+
+# room_for: fail unless the data partition can take all that the install will
+# write there at once: the store paths of STATE/closure.need, the files that go
+# with them, Nix's database of them with its write-ahead log, a new root image
+# when the machine gets one, all of it, since the system fills its holes later,
+# and the native cases' payload, its archive beside the tree.
+room_for()
+{
+    # shellcheck disable=SC2046 # the words are the numbers of the line
+    set -- $(sed -n 's/^room //p' "$state/closure.have")
+    [ $# -eq 2 ] || fail system "the machine did not say what its data partition can take"
+    room=$1 roomi=$2
+    size=$(wc -c < "$files/nixos.registration")
+    need=$(($(wc -c < "$files/nixos-root.ext2.gz") / 1024 + 5 * size / 1024 + 16384))
+    ! grep -qx 'image new' "$state/closure.have" || need=$((need + $(cat "$files/nixos.image")))
+    payload=$files/../tests/native/prepared
+    need=$((need + $(du -sk "$payload" | cut -f 1) + $(wc -c < "$payload.tar.gz") / 1024))
+    needi=$(($(find "$payload" | wc -l) + 1000))
+    # shellcheck disable=SC2046
+    set -- $(awk '{ k += $1; i += $2 } END { printf "%d %d", k, i }' "$state/closure.need")
+    need=$((need + $1)) needi=$((needi + $2))
+    { [ "$room" -gt "$need" ] && [ "$roomi" -gt "$needi" ]; } ||
+        fail system "the data partition can take $room KiB and $roomi inodes, and the new system needs $need and $needi"
+    say "system: the install takes $((need / 1024)) MiB and $needi inodes of the $((room / 1024)) MiB and $roomi that the data partition can give"
 }
 
 # health_words: print on one line what a boot's checks said, from its journal on
@@ -3599,6 +3674,7 @@ system_up()
                     fail system "$1: the machine runs another generation than $top: $(printf '%s' "$said" | tr '\n' ' ')"
                 said=$(check_sh running "$top" 2>&1) ||
                     fail system "$1: $(printf '%s' "$said" | tail -n 1)"
+                system_has "$1"
                 return 0
             fi
             if printf '%s\n' "$said" | grep -qx 'unit failed'; then
@@ -3610,6 +3686,45 @@ system_up()
             fail system "$1: the system's checks have not passed in ten minutes"
         sleep 5
     done
+}
+
+# system_has BOOT: fail unless the running system has each command of `lenovo
+# system-programs` and each unit of `lenovo system-units` is active, for which
+# it waits two minutes, since the boot's own checks wait for few of them.
+# BOOT names the boot in a failure.
+system_has()
+{
+    sh_end=$(($(date +%s) + 120))
+    while :; do
+        # shellcheck disable=SC2016 # the machine's shell expands it
+        said=$(lenovo "for p in $(setting lenovo system-programs | tr '\n' ' '); do"'
+                [ -x "/run/current-system/sw/bin/$p" ] || echo "no $p"
+            done
+            for u in '"$(setting lenovo system-units | tr '\n' ' ')"'; do
+                systemctl is-active --quiet "$u" || echo "$u is $(systemctl is-active "$u")"
+            done
+            echo answered') || said=
+        [ "$said" != answered ] || return 0
+        [ "$(date +%s)" -lt "$sh_end" ] ||
+            fail system "$1: the system lacks what the release selects: $(printf '%s' "${said:-no answer}" |
+                grep -vx answered | tr '\n' ' ')"
+        sleep 5
+    done
+}
+
+# collect_system: on the machine, which runs the system that the release has
+# just proved, expire the generations that nothing selects and collect what
+# only they needed, and keep what nixstage.sh said of it, with the blocks and
+# inodes it recovered, in STATE/nixcollect.log. Nothing of the release depends
+# on it, so a failure is only said.
+collect_system()
+{
+    if stage_sh collect > "$state/nixcollect.log" 2>&1; then
+        cat "$state/nixcollect.log" >> "$state/log"
+        mark collect "$(tail -n 1 "$state/nixcollect.log" | sed 's/^nixstage: //')"
+    else
+        say "system: the old generations were not collected: $(tail -n 1 "$state/nixcollect.log")"
+    fi
 }
 
 # install_system: put the new system on the machine's data partition beside
@@ -3639,11 +3754,11 @@ install_system()
         say "system: the command of lenovo system-first passed"
     fi
 
+    spec=$(stage_sh spec 2>&1) || fail system "$spec"
     send_closure
     for f in nixos.closure nixos.registration nixos-root.ext2.gz; do
-        send "$files/$f" "/data/nixos/stage/$(echo "$f" | sed 's/^nixos[.-]//')"
+        send "$files/$f" "/data/nixos/stage/$(echo "$f" | sed 's/^nixos[.-]//')" "$ON_DATA"
     done
-    spec=$(stage_sh spec 2>&1) || fail system "$spec"
     stage_sh stage "$top" > "$state/nixstage.log" 2>&1 ||
         fail system "$(grep '^nixstage: ' "$state/nixstage.log" | tail -n 1)"
     cat "$state/nixstage.log" >> "$state/log"
@@ -3654,6 +3769,8 @@ install_system()
 
     reboot_into system
     system_up "the trial boot"
+    lenovo "$ON_DATA" 2> "$state/nixstage.log" ||
+        fail system "the trial boot: $(tail -n 1 "$state/nixstage.log")"
     say "system: the trial boot passed its checks"
     native_stage
     id=milestone$milestone-$(echo "$sha" | cut -c 1-12)-system-$(date -u '+%m%d-%H%M%S')
@@ -3671,17 +3788,22 @@ install_system()
     done
     [ -z "$workloads" ] || say "system: the workloads passed: $workloads"
 
+    # From the commit on, somebody may work on the system, whatever becomes of
+    # this release, so its image is no longer one that a release may replace.
+    stage_sh keep > "$state/nixstage.log" 2>&1 ||
+        fail system "$(tail -n 1 "$state/nixstage.log")"
     # shellcheck disable=SC2016 # the machine's shell expands it
     lenovo "b=$BOOTCTL"'; $b booted && $b commit' > "$state/nixcommit.log" 2>&1
     grep -q '^bootctl: committed:' "$state/nixcommit.log" ||
         fail system "the new system could not commit itself: $(tr '\n' ' ' < "$state/nixcommit.log")"
     write_release "system $top"
+    say "system: the new system is committed"
 
     reboot_into system
     system_up "the reboot after the commit"
     [ "$(lenovo 'cat /etc/rach2/release')" = "$want" ] ||
         fail system "the new system lost its /etc/rach2/release over a reboot"
-    stage_sh accept "$sha" > "$state/nixstage.log" 2>&1 ||
+    stage_sh accept > "$state/nixstage.log" 2>&1 ||
         fail system "$(tail -n 1 "$state/nixstage.log")"
     mark system "$top runs from $spec:/nixos/root.ext2, native run $id"
 }
@@ -4071,6 +4193,7 @@ main()
     fi
 
     ! new_system || done_ system || install_system
+    ! new_system || done_ collect || collect_system
 
     free_lenovo
     grep -q '^closing ' "$state/record" || note "closing $(date -u '+%FT%TZ')"
@@ -4084,7 +4207,9 @@ main()
     else
         cd "$repo" && wt_drop "$state/wt"
     fi
-    (cd "$repo" && sh tools/flow/sweep.sh) > "$state/$old.sweep" 2>&1 ||
+    [ ! -f "$state/nixcollect.log" ] || sed 's/^/lenovo: /' "$state/nixcollect.log" > "$state/$old.sweep"
+    rm -f "$state/nixcollect.log"
+    (cd "$repo" && sh tools/flow/sweep.sh) >> "$state/$old.sweep" 2>&1 ||
         say "the sweep failed; $state/$old.sweep has its output"
     finish "passed $sha${kept:+; $kept}"
 }

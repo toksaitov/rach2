@@ -74,13 +74,18 @@ lenovo boot ramoops.mem_address=0x40000000 ramoops.mem_size=0x100000 ramoops.rec
 lenovo netconsole 6666
 
 # The new system, NixOS on the data partition (nix/Readme.md), which a release
-# installs as its last step, beside the root it installs before it:
-# `system-cases` are the native cases that must pass on the new system's trial
-# boot, and `system-target` the directory of the data partition that their
-# payload goes to. They are cases of what systemd sets up around a program,
-# its mounts, devices, terminals, sessions, users, namespaces and processes,
-# with the network's and the threads' beside them; the cases that judge the
-# GNU root itself, such as musl/callsmusl, stay with the native cases above.
+# installs as its last step, beside the root it installs before it.
+# `system-modules` are the files of the tree that select what is in it;
+# `system-programs` the commands, one for each program that the release
+# promises, and `system-units` the services that must be there and active each
+# time the release boots it, written out here so that a module left out of the
+# selection is missed. `system-cases` are the native cases that must pass on
+# the new system's trial boot, and `system-target` the directory of the data
+# partition that their payload goes to. They are cases of what systemd sets up
+# around a program, its mounts, devices, terminals, sessions, users, namespaces
+# and processes, with the network's and the threads' beside them; the cases
+# that judge the GNU root itself, such as musl/callsmusl, stay with the native
+# cases above.
 # `system-checks` are the verbs of tools/flow/nixcheck.sh that follow them on
 # that boot, before the commit: the system's own workloads, which need its
 # programs and services and run without a person, in minutes.
@@ -92,6 +97,9 @@ lenovo netconsole 6666
 # may boot it as it needs, leaves nothing at /data/nix or /data/nixos, and can
 # run again, since a release that starts the step anew runs it again.
 lenovo system nixos
+lenovo system-modules nix/system/lenovo.nix
+lenovo system-programs blender chatgpt claude-desktop clion code docker firefox idea libreoffice pip3 prismlauncher rdp-cred rider slack steam tailscale telegram-desktop unityhub vlc with-java25 with-java8
+lenovo system-units containerd.service desktop-front.service docker.service rdpd.service tailscaled.service
 lenovo system-cases dirgrow loopdevprobe.ext2back loopprobe suidprobe sudoprobe tcptest udptest vhangprobe zombieprobe musl/devtest musl/devwatchmusl musl/epollmusl musl/inodechurnmusl musl/inotifymusl musl/loginmusl musl/mountapimusl musl/mountinfomusl musl/mountpropmusl musl/nsmusl musl/passwdmusl musl/pidfdmusl musl/proclinkmusl musl/ptymusl musl/schedmusl musl/seccompmusl musl/smpmusl musl/suidmusl musl/synthmntmusl musl/tcpsendrecv musl/threadmusl musl/ttymusl musl/uevdevmusl musl/unixmusl musl/wchanmusl
 lenovo system-target /data/native
 lenovo system-checks packages docker fuse apps
