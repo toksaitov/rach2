@@ -138,7 +138,7 @@ With `rach2.root.inMemory = true` the root is a tmpfs of `rach2.root.size`, 1 Gi
 * the store, its database, the profiles, the homes and `/data`, which are on the data partition with either root;
 * the records of generations, in `/etc/rach2`, from which any other file that the configuration did not put there is removed at each boot;
 * the time zone, the link `/etc/localtime`, which `rach2-zone.service` copies to the image a second after it changes;
-* `/etc/machine-id`, `/root`, `/var/lib/nixos`, `/var/lib/rach2` with the SSH host keys, `/var/lib/systemd`, `/var/lib/tailscale` and the journal in `/var/log/journal`;
+* `/etc/nixos`, `/etc/machine-id`, `/root`, `/var/lib/nixos`, `/var/lib/rach2` with the SSH host keys, `/var/lib/systemd`, `/var/lib/tailscale` and the journal in `/var/log/journal`;
 * the state of AccountsService, Bluetooth, containerd and Docker, when the system runs them;
 * what `rach2.root.keep.directories` and `rach2.root.keep.files` add, such as a service's database.
 
