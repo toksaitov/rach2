@@ -188,8 +188,8 @@ which chooses the IDs of the new image by the tracer the thread has: for
 a caller of its own without effective user ID 0, it ignores set-ID bits
 under such a tracer.
 Linux makes the attach wait for the exec to end.
-A thread of the caller's own process, init, a kernel thread and a thread
-already traced cannot be attached.
+A thread of the caller's own process, a kernel thread and a thread already
+traced cannot be attached.
 .It Dv PTRACE_PEEKTEXT , PTRACE_PEEKDATA , PTRACE_POKETEXT , PTRACE_POKEDATA
 Read the word at
 .Fa addr
