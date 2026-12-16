@@ -23,7 +23,7 @@
         {"assertion_id": "process-1", "checks": "the generation's init says it is process 1 and that its first argument is its own path in the store", "source": "scenario"},
         {"assertion_id": "mounts", "checks": "/run, /run/keys, /nix and /home are mounted as the generation's init runs", "source": "scenario"},
         {"assertion_id": "homes", "checks": "/home holds the data partition's homes", "source": "scenario"},
-        {"assertion_id": "quiet", "checks": "nix-init says the line of its progress, `nix-init: starting PATH/init`, and no other", "source": "scenario"},
+        {"assertion_id": "quiet", "checks": "nix-init says the line of its progress, `nix-init: starting PATH/init`, once, and no other line", "source": "scenario"},
         {"assertion_id": "end", "checks": "the generation powers the machine off", "source": "scenario"}
       ],
       "branches": [],

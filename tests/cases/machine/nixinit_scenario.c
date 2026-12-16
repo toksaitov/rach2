@@ -95,11 +95,32 @@ static int faults_said(const char *text, char *first, size_t size)
     return n;
 }
 
+/**
+ * Count the lines of `text` that are nix-init's progress, and copy into
+ * `other` of `size` bytes the first of them that is not `want`, or nothing.
+ */
+static int progress_said(const char *text, const char *want, char *other, size_t size)
+{
+    char line[512];
+    int n = 0;
+
+    other[0] = '\0';
+    while (next_line(&text, line, sizeof(line))) {
+        if (strncmp(line, PROGRESS, strlen(PROGRESS)) != 0)
+            continue;
+        n++;
+        if (other[0] == '\0' && strcmp(line, want) != 0)
+            snprintf(other, size, "%s", line);
+    }
+    return n;
+}
+
 /** Judge the case whose generation must start. */
 static void judge_started(struct lc *l, const char *text, const struct etude_termination *end)
 {
     static const char *const points[] = {"/run", "/run/keys", "/nix", "/home"};
-    char first[512], why[640];
+    char first[512], other[512], why[640];
+    int faults, progress;
     size_t i;
 
     lc_assert(l, "process-1",
@@ -112,9 +133,14 @@ static void judge_started(struct lc *l, const char *text, const struct etude_ter
     lc_assert(l, "mounts", i == sizeof(points) / sizeof(points[0]), why);
     lc_assert(l, "homes", has_line(text, "gen-init: home alice"),
               "the data partition's home is not in /home");
-    snprintf(why, sizeof(why), "nix-init said: %s",
-             faults_said(text, first, sizeof(first)) != 0 ? first : "no line of its progress");
-    lc_assert(l, "quiet", first[0] == '\0' && has_line(text, PROGRESS GEN "/init"), why);
+    faults = faults_said(text, first, sizeof(first));
+    progress = progress_said(text, PROGRESS GEN "/init", other, sizeof(other));
+    if (faults != 0)
+        snprintf(why, sizeof(why), "nix-init said: %s", first);
+    else
+        snprintf(why, sizeof(why), "%d lines of progress%s%s", progress,
+                 other[0] != '\0' ? ", the first wrong one: " : "", other);
+    lc_assert(l, "quiet", faults == 0 && progress == 1 && other[0] == '\0', why);
     lc_assert(l, "end", end->end == ETUDE_END_SHUTDOWN && has_line(text, "gen-init: done"),
               "the generation did not reach its power-off");
 }
