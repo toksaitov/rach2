@@ -1,0 +1,122 @@
+.Dd December 16, 2026
+.Dt VETH 4
+.Os
+.Sh NAME
+.Nm veth
+.Nd pair of virtual Ethernet interfaces
+.Sh SYNOPSIS
+.Ql ip link add Ar name Cm type veth peer name Ar peer
+.Sh DESCRIPTION
+A veth pair is two Ethernet interfaces joined as if by a cable: a frame
+sent on either is received by the other.
+The two ends may be in different network namespaces, which is how a host
+of containers gives a container its network: one end in the container's
+namespace and the other in the host's, often a port of a
+.Xr bridge 4 .
+.Pp
+A
+.Dv RTM_NEWLINK
+of
+.Xr netlink 7
+with
+.Dv NLM_F_CREATE
+whose
+.Dv IFLA_LINKINFO
+names the kind
+.Ql veth
+in
+.Dv IFLA_INFO_KIND
+makes a pair.
+The request's attributes give one end its name
+.Pq Dv IFLA_IFNAME ,
+MTU
+.Pq Dv IFLA_MTU ,
+station address
+.Pq Dv IFLA_ADDRESS
+and network namespace
+.Pq Dv IFLA_NET_NS_PID No or Dv IFLA_NET_NS_FD ;
+the attribute
+.Dv VETH_INFO_PEER
+(1) of its
+.Dv IFLA_INFO_DATA
+holds a
+.Vt struct ifinfomsg
+and the same attributes for the peer.
+An end given no name takes the first of
+.Ql veth0 ,
+.Ql veth1
+and on that its namespace does not have, the peer first, so a pair with
+no names is
+.Ql veth0 ,
+the peer, and
+.Ql veth1 .
+An end given no address has a random one with the locally administered
+bit set, one given no MTU has 1500, and one given no namespace is in the
+caller's.
+The peer comes up when its own flags ask, and the other end when the
+request's do.
+.Pp
+A frame one end sends goes on the kernel's loopback backlog, and the
+other end receives it when the backlog is drained, before the call that
+sent it returns to its program, as Linux's veth hands it to the receive
+queue.
+A frame sent while the peer is down, or with more payload than the
+peer's MTU, is dropped and counted as the peer's receive drop.
+Each end runs, with
+.Dv IFF_RUNNING ,
+while both ends are up.
+Each reports the kind
+.Ql veth
+in
+.Dv IFLA_LINKINFO
+and the other's index in
+.Dv IFLA_LINK ,
+and takes a new address from
+.Dv IFLA_ADDRESS
+of
+.Dv RTM_SETLINK .
+.Pp
+.Dv RTM_DELLINK
+of either end removes both, and so does the end of either end's network
+namespace.
+.Sh EXAMPLES
+A container's network, the container's end in the namespace of process
+1234:
+.Bd -literal -offset indent
+ip link add vh0 type veth peer name eth0 netns 1234
+ip addr add 10.0.0.1/24 dev vh0
+ip link set vh0 up
+.Ed
+.Sh ERRORS
+.Bl -tag -width "EADDRNOTAVAIL"
+.It Er EADDRNOTAVAIL
+An address of a group, or of all zeros.
+.It Er EEXIST
+A name the end's namespace has.
+.It Er EINVAL
+A name of more than 15 bytes, or with
+.Ql / ,
+.Ql \&:
+or white space; an MTU outside 68 to 1500; an address not six bytes
+long.
+.It Er ENOMEM
+No memory for the pair.
+.It Er ENOSPC
+Every interface of the kernel's is taken.
+.It Er EPERM
+A caller without
+.Dv CAP_NET_ADMIN
+in the user namespace that owns the namespace.
+.El
+.Sh SEE ALSO
+.Xr setns 2 ,
+.Xr unshare 2 ,
+.Xr bridge 4 ,
+.Xr tap 4 ,
+.Xr netlink 7
+.Sh HISTORY
+The pair follows Linux's drivers/net/veth.c and the numbers of
+linux/veth.h.
+A peer in another namespace is reported by its index alone, without
+Linux's
+.Dv IFLA_LINK_NETNSID .

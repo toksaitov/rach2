@@ -1,0 +1,189 @@
+.Dd December 16, 2026
+.Dt BRIDGE 4
+.Os
+.Sh NAME
+.Nm bridge
+.Nd Ethernet bridge of network interfaces
+.Sh SYNOPSIS
+.Ql ip link add Ar name Cm type bridge
+.Pp
+.Ql ip link set Ar port Cm master Ar name
+.Sh DESCRIPTION
+A bridge joins Ethernet interfaces, its ports, into one segment, as a
+switch joins its ports.
+It learns which port each station address is behind from the source of
+each frame, forwards a frame to the port its destination is behind, and
+sends one whose destination it has not learned, or a group's, out of
+every other port.
+The bridge is an interface too: it receives a frame sent to its own
+station address, to a port's or to a group, takes addresses and routes
+as any interface does, and sends what the stack sends on it out of its
+ports in the same way.
+A host of containers joins the host ends of its containers'
+.Xr veth 4
+pairs to a bridge with an address, which the containers take as their
+gateway.
+.Pp
+A
+.Dv RTM_NEWLINK
+of
+.Xr netlink 7
+with
+.Dv NLM_F_CREATE
+whose
+.Dv IFLA_LINKINFO
+names the kind
+.Ql bridge
+in
+.Dv IFLA_INFO_KIND
+makes a bridge, with the name and station address the request gives, or
+the first of
+.Ql bridge0 ,
+.Ql bridge1
+and on that the namespace does not have, and a random address with the
+locally administered bit set.
+Its
+.Dv IFLA_INFO_DATA
+may hold
+.Dv IFLA_BR_AGEING_TIME
+(4), the hundredths of a second a learned address lives without a frame
+from it, 30000 by default, where 0 makes a bridge that learns nothing
+and floods every frame.
+A spanning tree,
+.Dv IFLA_BR_STP_STATE
+(5) of 1, or VLAN filtering,
+.Dv IFLA_BR_VLAN_FILTERING
+(7) of 1, is
+.Er EOPNOTSUPP ;
+the other options are ignored.
+.Pp
+.Dv IFLA_MASTER
+of
+.Dv RTM_SETLINK ,
+or of the
+.Dv RTM_NEWLINK
+that makes an interface, the index of a bridge of the interface's
+namespace, makes the interface a port of it, out of any other bridge
+first, and
+.Dv IFLA_MASTER
+of 0 takes it out.
+A port reports the bridge's index in
+.Dv IFLA_MASTER
+and the kind
+.Ql bridge
+in
+.Dv IFLA_INFO_SLAVE_KIND
+of its
+.Dv IFLA_LINKINFO .
+A frame a port receives goes to the port's packet sockets and then to
+the bridge, and no longer to the port's own ARP and IP.
+A port forwards while it is up and its link runs.
+.Pp
+The bridge runs, with
+.Dv IFF_RUNNING ,
+while it is up and a port forwards.
+Its MTU is the least of its ports', or 1500 with none, and its station
+address the lowest of theirs, until
+.Dv IFLA_MTU
+or
+.Dv SIOCSIFMTU ,
+or
+.Dv IFLA_ADDRESS
+when it is made or later, sets its own; with no ports it keeps its last
+address.
+A bridge stays in its network namespace.
+.Dv RTM_DELLINK
+removes it, and its ports stay without a bridge.
+A port that leaves, by
+.Dv IFLA_MASTER
+of 0, its removal or a move to another namespace, takes the addresses
+learned behind it.
+.Pp
+A
+.Dv RTM_GETNEIGH
+dump of the family
+.Dv AF_BRIDGE
+(7), as
+.Ql bridge fdb show
+asks, lists the forwarding database of each bridge: an
+.Dv RTM_NEWNEIGH
+for each row, with the index of the port its address is behind, or of
+the bridge for the bridge's own,
+.Dv NDA_LLADDR
+and the bridge's index in
+.Dv NDA_MASTER
+(9).
+Each port's address, and the bridge's own when no port has it, is
+.Dv NUD_PERMANENT ,
+and a learned address
+.Dv NUD_REACHABLE .
+A request of a
+.Vt struct ndmsg
+alone, or with one attribute, lists the rows of the port its
+.Va ndm_ifindex
+or
+.Dv NDA_IFINDEX
+names and of the bridge
+.Dv NDA_MASTER
+names, and a longer one, a
+.Vt struct ifinfomsg ,
+those of its
+.Va ifi_index
+and
+.Dv IFLA_MASTER .
+.Sh LIMITS
+A bridge learns at most 128 addresses and replaces the oldest past them.
+It has no spanning tree, VLANs, multicast snooping, entries added by
+hand, port options or
+.Dv IFLA_INFO_DATA
+in its reports, and
+.Ql ip link set Ar name Cm type bridge
+changes none of its options.
+It is made and given ports through
+.Xr netlink 7
+alone: the ioctls of
+.Ql brctl
+and
+.Pa /sys/class/net/ Ns Ar name Ns Pa /bridge
+are not there.
+The forwarding database lists no interface's own multicast addresses,
+which Linux lists as
+.Ql self .
+.Sh EXAMPLES
+A bridge for containers whose host ends are
+.Ql vh0
+and
+.Ql vh1 :
+.Bd -literal -offset indent
+ip link add br0 type bridge
+ip addr add 172.17.0.1/16 dev br0
+ip link set vh0 master br0
+ip link set vh1 master br0
+ip link set br0 up
+.Ed
+.Sh ERRORS
+.Bl -tag -width "EOPNOTSUPP"
+.It Er EINVAL
+.Dv IFLA_MASTER
+naming no interface of the namespace; making
+.Ql lo ,
+a TUN or an interface of another namespace a port; moving a bridge to
+another namespace.
+.It Er ELOOP
+A bridge as a port.
+.It Er EOPNOTSUPP
+.Dv IFLA_MASTER
+naming an interface that is not a bridge; a spanning tree or VLAN
+filtering asked for.
+.It Er EPERM
+A caller without
+.Dv CAP_NET_ADMIN
+in the user namespace that owns the namespace.
+.El
+.Sh SEE ALSO
+.Xr tap 4 ,
+.Xr veth 4 ,
+.Xr netlink 7
+.Sh HISTORY
+The bridge follows Linux's net/bridge and the numbers of
+linux/if_link.h and linux/neighbour.h.
