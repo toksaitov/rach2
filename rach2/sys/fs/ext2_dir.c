@@ -1220,6 +1220,10 @@ static int dirent_split(struct ext2_mount *em, uint64_t off, const struct ext2_s
 #define DIR_BACK  0 /* written back, with no order: nothing after it waits */
 #define DIR_ORDER 1 /* the operation's later changes reach the device after it */
 #define DIR_NOW   2 /* on the device before the call returns */
+/* A rename's new name in the old one's directory: kept as DIR_BACK, with the
+ * directory's notes left as they are (`name_note`), so that the removal of
+ * the old name can still be proven unwritten (`rename_file`). */
+#define DIR_MOVE  3
 
 /**
  * Order a block of the volume after its write at the cache: the caller's
@@ -1520,9 +1524,13 @@ static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
  * or after a write or an image of the block, which give it a new count,
  * starts the notes again. Any other entry clears them, so that no entry of
  * `d` names a noted inode but its noted one: `n` had no name before it,
- * and any later name in `d` would have cleared the note. See
- * `name_unwritten`. The caller holds the directory's lock, which alone
- * dirties the block.
+ * and any later name in `d` would have cleared the note. A rename's new
+ * name in the same directory (DIR_MOVE) leaves them, since the removal of
+ * the old name that follows in the same call consumes or clears them
+ * (`name_unwritten`); an entry naming a noted inode in its noted block,
+ * which keeps its count, went in after the note and so is not on the
+ * device either. See `name_unwritten`. The caller holds the directory's
+ * lock, which alone dirties the block.
  */
 static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *n,
                       uint64_t off, uint32_t len, int how)
@@ -1531,6 +1539,9 @@ static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct e
     uint64_t dirtied;
     int i;
 
+    if (how == DIR_MOVE) {
+        return;
+    }
     if (how != DIR_BACK || n->nlink != 1 || ext2_em_strict(em) ||
         em->block_size != BCACHE_BLOCK_BYTES || (off + len - 1) >> BCACHE_BLOCK_SHIFT != blk) {
         d->named_dirtied = 0;
@@ -1557,11 +1568,13 @@ static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct e
  * taken the name since, and the device has never had it. The caller passes
  * the node only when this was its one name before the operation: an unlink's
  * inode then has no name on the device, so its count may fall and it may go
- * without a write first, and a rename over a file has written the new name
- * there already. The block goes with the next write-back, as a create's
- * entry does. The note serves once, and a removal of a name not noted, or
- * of one whose node is NULL, clears them all. NULL for `gone` is no. The
- * caller holds the directory's lock and `gone`'s.
+ * without a write first; a rename over a file has written the new name
+ * there already; and a rename to a free name of the same directory put the
+ * new name in this block, which the device has not had since the old name
+ * went in, so that neither name is there. The block goes with the next
+ * write-back, as a create's entry does. The note serves once, and a removal
+ * of a name not noted, or of one whose node is NULL, clears them all. NULL
+ * for `gone` is no. The caller holds the directory's lock and `gone`'s.
  */
 static int name_unwritten(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *gone,
                           uint64_t off)
@@ -1606,7 +1619,7 @@ static int name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_n
             ext2_node_share(em, n, (uint32_t)blk);
         }
     }
-    rc = dir_commit(em, off, len, how);
+    rc = dir_commit(em, off, len, how == DIR_MOVE ? DIR_BACK : how);
     name_note(em, d, n, off, len, rc == 0 ? how : DIR_NOW);
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFDIR_) {
         newdir_named(em, n->ino, d->ino, off >> BCACHE_BLOCK_SHIFT);
@@ -3129,6 +3142,20 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
 }
 
 /**
+ * Order the operation's later changes after the block of directory `d` that
+ * its last entry went into (`add_from`), as DIR_ORDER would have at the add
+ * (`dir_commit`): for a rename's new name added with DIR_MOVE, before the
+ * removal of an old name in another block. 0, or -errno.
+ */
+static int moved_order(struct ext2_mount *em, struct ext2_node *d)
+{
+    uint64_t off;
+    int rc = dir_block_at(em, d, d->add_from, &off);
+
+    return rc != 0 ? rc : dir_commit(em, off, 1, DIR_ORDER);
+}
+
+/**
  * The rename of file `n` from `r->oldname` in `r->od` to `r->newname` in
  * `r->nd`, over the file `victim` whose entry is `nsc` at `nat` when it is
  * not NULL, for `ext2_rename`, whose caller holds every lock: the count
@@ -3137,10 +3164,15 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
  * unlink lowers it, the old entry removed and the count lowered again. The
  * old entry goes after the whole path of the new one (`path_commit`), and a
  * victim with other names loses this one after those (`links_commit`). A
- * failed store of a count or of times after an entry change is on the
- * device fails nothing: the node keeps its mark, which its next store
- * settles, so a rename whose entries both changed succeeds. 0, -ENOENT, or
- * -errno.
+ * rename to a free name of the same directory adds the new entry with no
+ * order (DIR_MOVE): when it went into the old entry's block, the removal of
+ * a name the device never had stays in the cache as an unlink's does
+ * (`name_unwritten`), and the block's one write takes both changes; else
+ * the new entry is ordered before the removal, as for a move between
+ * directories. A failed store of a count or of times after an entry change
+ * is on the device fails nothing: the node keeps its mark, which its next
+ * store settles, so a rename whose entries both changed succeeds. 0,
+ * -ENOENT, or -errno.
  */
 static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
                        struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat)
@@ -3150,7 +3182,8 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     struct ext2_node *nd = r->nd;
     struct ext2_scan osc;
     uint32_t oat, oprev;
-    int rc;
+    int move = !victim && od == nd;
+    int together, rc;
 
     rc = victim ? links_commit(em, victim) : 0;
     if (rc != 0) {
@@ -3163,8 +3196,9 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
         ext2_node_nlink_set(n, n->nlink - 1);
         return rc;
     }
-    rc = victim ? dir_replace(em, nd, nat, nsc, n)
-                : dir_add(em, nd, r->newname, n, ext2_ftype_of(n->mode), DIR_ORDER);
+    rc = victim
+             ? dir_replace(em, nd, nat, nsc, n)
+             : dir_add(em, nd, r->newname, n, ext2_ftype_of(n->mode), move ? DIR_MOVE : DIR_ORDER);
     if (rc != 0) {
         ext2_node_nlink_set(n, n->nlink - 1);
         return rc;
@@ -3180,7 +3214,15 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     if (rc <= 0) {
         return rc < 0 ? rc : -ENOENT;
     }
-    rc = dir_remove_at(em, od, oat, oprev, &osc, victim && od == nd && n->nlink == 2 ? n : NULL);
+    together = move && oat >> em->block_shift == nd->add_from >> em->block_shift;
+    if (move && !together) {
+        rc = moved_order(em, nd);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    rc = dir_remove_at(em, od, oat, oprev, &osc,
+                       (victim || together) && od == nd && n->nlink == 2 ? n : NULL);
     if (rc != 0) {
         return rc;
     }
