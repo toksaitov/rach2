@@ -200,7 +200,7 @@ static struct netdev *veth_peer(const struct netdev *nd)
 }
 
 static const struct netdev_link_kind veth_kind = {
-    "veth", veth_newlink, veth_dellink, 0, 0, 0, 0, veth_peer,
+    "veth", veth_newlink, veth_dellink, 0, 0, 0, 0, veth_peer, 0,
 };
 
 /** Register the kind of link "veth" (netdev.h). */

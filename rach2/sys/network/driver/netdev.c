@@ -1322,8 +1322,8 @@ int netdev_set_master(struct netdev *port, struct netdev *master)
         return -EINVAL;
     }
     if (was) {
-        was->link_kind->release(was, port);
         port->master = 0;
+        was->link_kind->release(was, port);
         klog(KLOG_INFO, "net", "%s: left %s", port->name, was->name);
     }
     if (!master) {
