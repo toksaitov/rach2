@@ -6949,6 +6949,25 @@ static int walk_object(struct vfs_ref *cur, void *found, const char *rest, char 
     return rc;
 }
 
+/** Dispatch xattrs on a devfs device, whose access ACL lasts until removal.
+ * Other synthetic nodes have no attributes to list. */
+static int devfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
+{
+    const struct vpath *vp = vfs_synth_vpath(mnt, node);
+
+    if (mnt->type == &vfs_devfs_type && vp->kind == VNODE_DEV)
+        return devfs_node_xattr(vp->name, arg);
+    return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
+}
+
+/** The devfs ACL permission hook. Directories use their mode. */
+static int devfs_check_acl(struct vfs_mount *mnt, void *node, int want, int real)
+{
+    const struct vpath *vp = vfs_synth_vpath(mnt, node);
+
+    return vp->kind == VNODE_DEV ? devfs_node_acl(vp->name, want, real) : -EAGAIN;
+}
+
 static const struct vfs_ops devfs_vops = {
     0,
     synth_lookup_rest,
@@ -6986,7 +7005,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* lock_node */
     0, /* unlock_node */
     0, /* shutdown */
-    0, /* xattr */
+    devfs_xattr,
     0, /* cachestat */
     0, /* put_unless_last */
     0, /* readlink_cached */
@@ -7000,7 +7019,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* uncache */
     0, /* phase */
     0, /* data_at */
-    0, /* check_acl */
+    devfs_check_acl,
     0, /* walk_attrs */
     0, /* unlink_absent */
     0, /* flush */
@@ -7145,6 +7164,7 @@ static int devfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
 
     (void)dev;
     (void)flags;
+    mnt->sb_posixacl = 1;
     return rc != 0 ? rc : synth_mount_root(mnt, "dev");
 }
 

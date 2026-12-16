@@ -40,7 +40,9 @@ Other namespaces fail with
 .Er EOPNOTSUPP .
 A value is an arbitrary sequence of bytes, including an empty sequence.
 An attribute name is at most 255 bytes, not counting its terminating NUL.
-Other file systems return an empty list and fail the other operations with
+The POSIX access ACL is the one attribute devfs device nodes store.
+File systems without attributes return an empty list and fail the
+other operations with
 .Er EOPNOTSUPP .
 .Pp
 .Fn getxattr
@@ -110,6 +112,7 @@ in the caller's user namespace.
 Every kind of file but a symbolic link keeps them, and
 .Fn listxattr
 names the ones a file has.
+On devfs only a device node keeps an access ACL, until its removal.
 Anyone may read them.
 Only the file's owner or a caller with
 .Dv CAP_FOWNER

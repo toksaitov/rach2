@@ -35,7 +35,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 KERNEL = os.path.join(REPO, "build/x86_64/rach2/kernel")
-PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
+PASSWORD = {"root": "rach2_demo_password", "test": "rach2_test_password"}
 ROOT = "rach2.rootimage=GPTID=6e697873-7973-4d31-8000-000000000001,1:/nixos/root.ext2"
 SEAT_DEVICES = ("-device", "virtio-vga", "-device", "qemu-xhci,id=xhci",
                 "-device", "usb-kbd,bus=xhci.0")
@@ -65,7 +65,7 @@ class Machine:
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b",
                         os.path.abspath(disk), self.disk], check=True)
 
-    def start(self, words="", devices=()):
+    def start(self, words="", devices=(), network="user,model=virtio-net-pci"):
         """Boot with extra kernel arguments and QEMU device options."""
         accel = os.environ.get("RACH2_QEMU_ACCEL") or \
             ("kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
@@ -75,7 +75,7 @@ class Machine:
              "-smp", "4", "-kernel", KERNEL, "-append", (ROOT + " " + words).strip(),
              "-drive", "file=%s,format=qcow2,if=virtio" % self.disk,
              "-drive", "file=%s,format=raw,if=virtio,readonly=on" % self.script,
-             "-nic", "user,model=virtio-net-pci", "-device", "virtio-rng-pci",
+             "-nic", network, "-device", "virtio-rng-pci",
              "-serial", "stdio", *devices],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.heard = time.monotonic()
@@ -114,15 +114,17 @@ class Machine:
         self.qemu.stdin.write(line.encode() + b"\n")
         self.qemu.stdin.flush()
 
-    def login(self):
-        """Log in at the console as root, and make its shell a plain one."""
+    def login(self, user="root"):
+        """Log in at the console and make its shell a plain one."""
         self.expect("login: ")
-        self.type("root")
+        self.type(user)
         self.expect("assword: ")
-        with open(PASSWORD, encoding="ascii") as f:
+        with open(os.path.join(REPO, "krffs", PASSWORD[user]), encoding="ascii") as f:
             self.type(f.read().strip())
-        self.expect(r"\]#")
-        self.type("exec env -i PATH=$PATH TERM=dumb HOME=/root PS1= bash --norc --noediting")
+        self.expect(r"\]" + ("#" if user == "root" else r"\$"))
+        self.type("exec env -i PATH=$PATH TERM=dumb HOME=$HOME PS1= "
+                  "XDG_SESSION_ID=\"$XDG_SESSION_ID\" XDG_RUNTIME_DIR=\"$XDG_RUNTIME_DIR\" "
+                  "bash --norc --noediting")
         self.type("stty -echo; export SYSTEMD_PAGER=cat SYSTEMD_COLORS=0; echo REA''DY")
         self.expect("READY\n")
 
@@ -232,6 +234,64 @@ def case_udev(m):
             checked(m, "udevadm wait --timeout=infinity --removed %s %s" % (node, link))
 
 
+def session(m, remote, seat):
+    """Check the current test login and return the ID that PAM gave it."""
+    info = checked(m, "loginctl show-session \"$XDG_SESSION_ID\" "
+                   "-p Id -p Name -p Remote -p Seat -p VTNr")
+    props = dict(line.split("=", 1) for line in info.splitlines())
+    for name, want in (("Name", "test"), ("Remote", remote), ("Seat", seat), ("VTNr", "0")):
+        if props.get(name) != want:
+            raise Failed("the session has %s=%r, expected %r" % (name, props.get(name), want))
+    return props["Id"]
+
+
+def case_logind(m):
+    """A user's console and SSH sessions share a runtime directory and end."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    m.start(devices=SEAT_DEVICES, network="user,model=virtio-net-pci,"
+            "hostfwd=tcp:127.0.0.1:%d-:22" % port)
+    m.login("test")
+    console = session(m, "no", "seat0")
+    runtime = 'test "$XDG_RUNTIME_DIR" = /run/user/1000 && ' \
+              'test "$(stat -c "%U:%a" "$XDG_RUNTIME_DIR")" = test:700'
+    checked(m, runtime)
+    checked(m, "loginctl seat-status seat0 | grep -q 'drm:card0'")
+    checked(m, "loginctl seat-status seat0 | grep -q 'USB Keyboard'")
+    checked(m, 'while [ ! -r /dev/dri/card0 ] || [ ! -w /dev/dri/card0 ]; '
+            'do sleep 0.1; done; (exec 3<>/dev/dri/card0)')
+    checked(m, "systemctl is-system-running --wait")
+
+    key = os.path.join(m.work, "key")
+    shutil.copyfile(os.path.join(REPO, "krffs", "rach2_test_ed25519"), key)
+    os.chmod(key, 0o600)
+    ssh = subprocess.run(
+        ["ssh", "-F", "/dev/null", "-i", key, "-p", str(port), "-o", "IdentitiesOnly=yes",
+         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+         "-o", "UserKnownHostsFile=" + os.path.join(m.work, "known_hosts"), "test@127.0.0.1",
+         runtime + ' && loginctl show-session "$XDG_SESSION_ID" -p Id -p Name -p Remote -p Seat'],
+        stdin=subprocess.DEVNULL, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if ssh.returncode:
+        raise Failed("SSH login: " + ssh.stderr.strip())
+    props = dict(line.split("=", 1) for line in ssh.stdout.splitlines())
+    if props.get("Name") != "test" or props.get("Remote") != "yes" or props.get("Seat"):
+        raise Failed("SSH session: " + ssh.stdout.strip())
+    remote = props.get("Id")
+    for recorded in (console, remote):
+        if not recorded or not re.fullmatch(r"[a-zA-Z0-9]+", recorded):
+            raise Failed("invalid session ID: %r" % recorded)
+    if console == remote:
+        raise Failed("SSH used the console session")
+    checked(m, runtime)
+    m.type("exit")
+    m.login()
+    checked(m, "while [ -e /run/user/1000 ]; do sleep 0.1; done; "
+            "test ! -e /run/systemd/sessions/%s && test ! -e /run/systemd/sessions/%s"
+            % (console, remote))
+    checked(m, 'acl=$(getfacl -cp /dev/dri/card0) && ! grep -q "^user:test:" <<< "$acl"')
+
+
 def case_services(m):
     """Services, sockets, paths and timers start, stop and restart, and the
     journal has what they say."""
@@ -299,7 +359,7 @@ def main(args):
     if not args or [a for a in args[1:] if a not in cases]:
         print("usage: check.py [--keep] DISK [CASE ...]", file=sys.stderr)
         return 2
-    for f in (args[0], KERNEL, PASSWORD):
+    for f in (args[0], KERNEL, os.path.join(REPO, "krffs", PASSWORD["root"])):
         if not os.path.exists(f):
             print("systemd: %s: not built" % f, file=sys.stderr)
             return 2
