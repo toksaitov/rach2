@@ -632,7 +632,7 @@ static int nat_bind(int fd, unsigned port, unsigned host)
 /** Send one byte to the returned peer and check its translated source. */
 static int nat_reply(int server, int client, int barrier)
 {
-    volatile unsigned char peer[16] = {0}, from[16] = {0};
+    volatile unsigned char peer[16] = {0};
     volatile unsigned char received = 0;
     unsigned char answer = 'A';
     unsigned len = sizeof(peer);
@@ -641,14 +641,14 @@ static int nat_reply(int server, int client, int barrier)
     const unsigned long reply[] = {server, (unsigned long)&answer, 1,
                                    0,      (unsigned long)peer,    sizeof(peer)};
     const unsigned long receive_reply[] = {client, (unsigned long)&received, 1,
-                                           0x40,   (unsigned long)from,      (unsigned long)&len};
+                                           0x40,   (unsigned long)peer,      (unsigned long)&len};
 
     if (sock_call(SC_RECVFROM, receive_peer) != 1 || received != 'Q' || peer[7] != 1) {
         return 0;
     }
     return sock_call(SC_SENDTO, reply) == 1 && send_loop(barrier, 10, '6', 0) &&
            loop_byte(barrier, 0) == '6' && sock_call(SC_RECVFROM, receive_reply) == 1 &&
-           received == 'A' && from[2] == 0x9e && from[3] == 0x47;
+           received == 'A' && peer[2] == 0x9e && peer[3] == 0x47;
 }
 
 /** Exercise a new UDP binding and its replay after removing the rule. */
