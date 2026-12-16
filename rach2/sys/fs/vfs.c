@@ -8615,10 +8615,14 @@ int vfs_fs_mount(struct vfs_mount *base, uint32_t flags, struct mntns *ns, struc
 
 int vfs_mount_in_sys(const struct vfs_type *t, const char *path, const char *source, uint32_t flags)
 {
-    struct vfs_mount *sys = mounts[5], *m;
+    struct vfs_mount *sys, *m;
     int rc;
 
-    if (!vfs_root_mounted() || !sys || sys->state != VFS_ACTIVE ||
+    if (!vfs_root_mounted()) {
+        return -EINVAL;
+    }
+    sys = mounts[5];
+    if (!sys || sys->state != VFS_ACTIVE ||
         !path_under(path, sys->covered_path, vfs_place_len(sys)) ||
         path[vfs_place_len(sys)] != '/' || k_strlen(path) >= VFS_COVERED_PATH_MAX) {
         return -EINVAL;
