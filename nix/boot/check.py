@@ -461,11 +461,8 @@ def case_powercut_candidate(m):
     m.off()
 
 
-def case_powercut_image(m):
-    """A fault in the image's own file system is mended from the fallback."""
-    m.install()
-    m.cut()
-    part = m.get_data()
+def damage_image(m, part):
+    """Give the root image in the data partition `part` a fault of its own."""
     image = os.path.join(m.work, "image")
     run("debugfs", "-R", "dump %s %s" % (IMAGE, image), part)
     damage(image, "/etc/rach2")
@@ -473,6 +470,59 @@ def case_powercut_image(m):
     run("debugfs", "-w", "-R", "write %s %s" % (image, IMAGE), part)
     # debugfs leaves the counts of the volume as they were.
     subprocess.run(["e2fsck", "-fp", part], check=False, stdout=subprocess.DEVNULL)
+
+
+def case_powercut_rollback(m):
+    """A cut before a rollback's only boot comes back to the rollback, and not
+    to a candidate published before it."""
+    m.install()
+    m.do("tool publish " + GEN["g2"])
+    m.reboot()
+    m.up("g2", "candidate")
+    m.healthy("g2")
+    m.do("tool publish " + GEN["g3"])
+    m.do("tool rollback")
+    m.status(running="g2", candidate="g3", fallback="g1", next_boot="fallback")
+    unfit(m)
+    returned(m, "fallback", "g1")
+    m.healthy("g1")
+    m.status(running="g1", fallback="g2")
+    m.off()
+
+
+def case_powercut_both(m):
+    """Faults in the data partition and in the image on it are both mended, and
+    the candidate published before the cut starts."""
+    m.install()
+    m.do("tool publish " + GEN["g2"])
+    m.cut()
+    part = m.get_data()
+    damage_image(m, part)
+    damage(part, "/home/alice")
+    # The host's e2fsck left the volume clean, which no mount checks.
+    run("debugfs", "-w", "-R", "ssv state 0", part)
+    m.put_data(part)
+    m.start()
+    m.expect("restarting into recovery's e2fsck -p")
+    m.expect("init: e2fsck: .*: checked; restarting")
+    m.expect("nix-init: no root: /: Read-only file system; restarting")
+    m.expect("bootctl: return: /data%s is mended" % re.escape(IMAGE), never="login: ")
+    m.up("g2", "candidate")
+    m.healthy("g2")
+    m.status(running="g2", fallback="g1")
+    said = m.do("bootctl status")
+    for line in ("rach2_returns: absent", "rach2_repairs: absent", "recordfail: absent"):
+        if line not in said:
+            raise Failed("no '%s' in: %s" % (line, said))
+    m.off()
+
+
+def case_powercut_image(m):
+    """A fault in the image's own file system is mended from the fallback."""
+    m.install()
+    m.cut()
+    part = m.get_data()
+    damage_image(m, part)
     m.put_data(part)
     m.start()
     m.expect("nix-init: no root: /: Read-only file system; restarting")
