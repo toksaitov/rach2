@@ -1837,6 +1837,37 @@ $(SELFBUILD_PROBES): tests/default-probes
 # `tests/run ssh`: logins over SSH with nobody at the keyboard, the case of
 # tests/cases/machine.ssh.json.
 
+# `tests/run tailscale`: SSH to a system that runs from RAM, the metal kernel
+# with Tailscale in its RAM root, through its userspace node on a tailnet of
+# the case's own: the node enrols with an auth key from a USB stick, takes SSH
+# from the peer the policy allows and drops the other's, reaches a peer's web
+# server, keeps its address and its SSH host key through a reboot and a clock
+# set to 2001, and without its state is a new machine, which a person approves.
+# It is the case of tests/cases/machine.tailscale.json.
+#
+# The tailnet's program is made of Tailscale's own packages; build_tailnet.sh
+# brings the pinned Go toolchain and the modules once, into build/cache/go.
+TAILNET     = build/tests/system/tailscale/tailnet
+TAILNET_DIR = tests/system/tailscale/userspace
+$(TAILNET): $(TAILNET_DIR)/build_tailnet.sh $(addprefix $(TAILNET_DIR)/tailnet/,main.go go.mod go.sum) $(SHA256TOOL)
+	sh $(TAILNET_DIR)/build_tailnet.sh
+# The stick that keeps the node's identity, empty, labelled RACH2: exFAT on
+# x86-64, as Rach2's sticks have, and FAT32 on i686.
+$(IMAGES_DIR)/tailscale-state.img: $(MKEXFATFIXTURE) $(MKMBR)
+	@mkdir -p $(@D)
+	rm -f $@ $@.tmp $@.volume
+ifeq ($(ARCH),x86_64)
+	$(MKEXFATFIXTURE) --make $@.volume --sectors 65536 --offset 2048 > /dev/null
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=1 2>/dev/null
+	cat $@.volume >> $@.tmp && rm -f $@.volume
+	$(MKMBR) --lba $@.tmp 2048:65536:07 > /dev/null
+else
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=64 2>/dev/null
+	$(MKMBR) --lba $@.tmp 2048:129024:0c > /dev/null
+	mformat -i $@.tmp@@1048576 -F -T 129024 -v RACH2 ::
+endif
+	mv $@.tmp $@
+
 # The artifact of the ssh cases beyond the kernel, the scenario, the flood and
 # the demo credentials: a disk of os-real, of which each case boots a private
 # copy.
