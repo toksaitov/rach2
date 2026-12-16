@@ -2,6 +2,14 @@
 # Services of every common type, started, supervised, restarted and stopped.
 # shellcheck disable=SC2016 # the units' shells expand these lines
 
+# The DHCP client, which starts only once it holds a lease, and systemd's own
+# setup of the loopback, which names it by the index 1.
+is "the DHCP client is running" "active running" "$(show dhcpcd ActiveState) $(show dhcpcd SubState)"
+is "the card has its lease's address alone" "10.0.2.15/24 dynamic" \
+    "$(ip -4 -o addr show eth0 | awk '{ print $4, $9 }')"
+is "and the lease's default route" "default via 10.0.2.2" \
+    "$(ip route show default proto dhcp | cut -d' ' -f1-3)"
+
 # A service whose shell leaves two more processes behind, one of them in a
 # session of its own: the stop ends all three and removes the group.
 unit tree.service <<X
