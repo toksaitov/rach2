@@ -151,13 +151,48 @@ static void async_create_row(void)
 }
 
 /**
- * On a mount that writes back, on a write-through disk that answers writes
- * from its volatile cache (a virtio disk under QEMU's cache=writeback), 64
- * directories and 64 files made in the root, then a sync: the sync sends
- * one flush for each level of the orders the operations made, the new
+ * Mount a fresh volume for a flush row so that it writes back, on a
+ * write-through disk that answers writes from its volatile cache (a virtio
+ * disk under QEMU's cache=writeback), with room in the cache below the dirty
+ * limit for all the row dirties, and sync it. 1, or 0 with the row failed
+ * and nothing mounted; `flush_row_end` follows either.
+ */
+static int flush_row_mount(void)
+{
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    stop_after = -1;
+    bcache_set_limit(16384);
+    dev.flags |= BLOCK_WRITE_THROUGH;
+    dev.unflushed = 0;
+    track_unflushed = 1;
+    if (mount_flags(0) != 0) {
+        check(0, "a flush row's volume mounts so that it writes back");
+        return 0;
+    }
+    check(OPS->sync(&mnt) == 0, "a flush row's volume syncs after its mount");
+    return 1;
+}
+
+/** End a flush row: unmount its volume, which must be clean, and give the
+ * device and the cache back as the other rows have them. */
+static void flush_row_end(void)
+{
+    if (mnt.root) {
+        check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
+    }
+    track_unflushed = 0;
+    dev.flags &= ~BLOCK_WRITE_THROUGH;
+    dev.unflushed = 0;
+    bcache_set_limit(0);
+}
+
+/**
+ * The flushes of a sync of 64 directories and 64 files made in the root: one
+ * between each two levels of the orders the operations made, the new
  * directories' blocks, the root's inode, the new inodes and the root's
- * entries, and one at its end, 4 in all, where it sent 197, one or two for
- * each block that waits. Linux's ext4 driver, mounting the volume without a
+ * entries, and one at its end, 4 in all, where a flush for each block that
+ * waits makes 197. Linux's ext4 driver, mounting the volume without a
  * journal, sends one flush for the sync and keeps no order across a crash.
  * The flushes are printed, as `ext2-flush: result:`.
  */
@@ -166,17 +201,7 @@ static void async_flush_row(void)
     char name[40];
     int i, rc = 0, sent;
 
-    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
-    use_image(wimg, wbytes);
-    stop_after = -1;
-    bcache_set_limit(8192);
-    dev.flags |= BLOCK_WRITE_THROUGH;
-    dev.unflushed = 0;
-    track_unflushed = 1;
-    if (mount_flags(0) != 0) {
-        check(0, "the flush row's volume mounts so that it writes back");
-    } else {
-        check(OPS->sync(&mnt) == 0, "the flush row's volume syncs after its mount");
+    if (flush_row_mount()) {
         for (i = 0; rc == 0 && i < 64; i++) {
             snprintf(name, sizeof name, "d%d", i);
             rc = async_make(1, name);
@@ -189,12 +214,104 @@ static void async_flush_row(void)
         printf("ext2-flush: result: the sync of 64 mkdirs and 64 creates sent %d flushes\n", sent);
         check(sent <= 4,
               "and the sync sends one flush for each level of its orders and one at its end");
-        check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
     }
-    track_unflushed = 0;
-    dev.flags &= ~BLOCK_WRITE_THROUGH;
-    dev.unflushed = 0;
-    bcache_set_limit(0);
+    flush_row_end();
+}
+
+/* The directories `async_names_flush_row` makes in one, more than a look
+ * along a block's way gathers and than the cache lists unflushed writes. */
+#define ASYNC_NAMES 500
+
+/**
+ * The flushes of one directory block's write behind ASYNC_NAMES new names:
+ * as many directories made in one, with no write of the device, then the
+ * last of them removed, which writes the block that named it before it
+ * returns. The block waits for the new inodes, those for the images of the
+ * parent's inode, one for each name, and each image for its own directory's
+ * block, which is 3 flushes. The names fill more than one block, and the
+ * parent's growth into the second is 3 levels more: the second block's
+ * first bytes wait for the inode of the name that needed it, and the
+ * parent's new pointer waits for those bytes and the later inodes for the
+ * pointer. So the removal sends 6 however many blocks a level has. A look
+ * along the way that stops at an image which needs a flush, and does not
+ * read the newer ones behind it, sends a flush for most names of the
+ * first block, since the device takes one block a request. The flushes are
+ * printed, as `ext2-flush: result:`.
+ */
+static void async_names_flush_row(void)
+{
+    char name[40];
+    void *d = 0;
+    int i, rc = 0, made, sent;
+
+    if (flush_row_mount()) {
+        if (OPS->mkdir(&mnt, mnt.root, "many", 0755) == 0) {
+            d = walk("/many", &rc);
+        }
+        check(d && OPS->sync(&mnt) == 0, "an empty directory is on the medium");
+    }
+    if (d) {
+        made = writes_made;
+        for (i = 0; rc == 0 && i < ASYNC_NAMES; i++) {
+            snprintf(name, sizeof name, "n%d", i);
+            rc = OPS->mkdir(&mnt, d, name, 0755);
+        }
+        check(rc == 0 && writes_made == made, "500 directories made in it write nothing");
+        sent = flushes_sent;
+        check(OPS->rmdir(&mnt, d, name) == 0 && writes_made > made,
+              "and the removal of the last writes its block and what the block waits for");
+        sent = flushes_sent - sent;
+        printf("ext2-flush: result: the rmdir behind %d new names sent %d flushes\n", ASYNC_NAMES,
+               sent);
+        check(sent >= 1 && sent <= 6, "with a flush for each level of the way, not for each name");
+        OPS->put(&mnt, d);
+    }
+    flush_row_end();
+}
+
+/**
+ * The flushes of temporary files: 64 made with no name and dropped, then 64
+ * made in the root, closed and unlinked in turn under one name, send none.
+ * Each takes back the inode the last one freed, whose free the device never
+ * had, and the removal of a name the device never had waits in the cache.
+ * The flushes are printed, as `ext2-flush: result:`.
+ */
+static void async_temp_flush_row(void)
+{
+    void *n;
+    int i, rc = 0, sent;
+
+    if (flush_row_mount()) {
+        sent = flushes_sent;
+        for (i = 0; rc == 0 && i < 64; i++) {
+            n = 0;
+            rc = OPS->tmpfile(&mnt, mnt.root, 0600, 0, &n);
+            if (n) {
+                OPS->put(&mnt, n);
+            }
+        }
+        check(rc == 0, "64 files with no name are made and dropped");
+        for (i = 0; rc == 0 && i < 64; i++) {
+            n = make_file(mnt.root, "temp", &rc);
+            if (n) {
+                OPS->put(&mnt, n);
+                rc = OPS->unlink(&mnt, mnt.root, "temp");
+            }
+        }
+        check(rc == 0, "and 64 files are made and removed under one name");
+        sent = flushes_sent - sent;
+        printf("ext2-flush: result: 64 files with no name and 64 removed sent %d flushes\n", sent);
+        check(sent == 0, "with no flush of the disk");
+    }
+    flush_row_end();
+}
+
+/** The rows that count the disk's flushes on a mount that writes back. */
+static void async_flush_rows(void)
+{
+    async_flush_row();
+    async_names_flush_row();
+    async_temp_flush_row();
 }
 
 /**
@@ -473,7 +590,7 @@ static void async_fsync_rows(void)
 static void async_rows(void)
 {
     async_create_row();
-    async_flush_row();
+    async_flush_rows();
     async_image_row();
     async_fsync_rows();
     async_matrix_rows();

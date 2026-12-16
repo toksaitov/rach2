@@ -10890,7 +10890,7 @@ static const struct {
     {"--async-only", async_rows},
     {"--async-fsync-only", async_fsync_rows},
     {"--creates-only", async_create_row},
-    {"--flushes-only", async_flush_row},
+    {"--flushes-only", async_flush_rows},
 };
 
 /* The rows that walk a stop after each write, which run the longest: about
