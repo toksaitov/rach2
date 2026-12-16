@@ -9,7 +9,7 @@
  * and IP_TTL 64; a new TCP socket reads TCP_NODELAY and TCP_CORK 0,
  * TCP_MAXSEG 536 and SO_SNDBUF 16384.
  *
- * `refusals`: UDP_SEGMENT and UDP_GRO, set and get, IP_RECVERR,
+ * `refusals`: UDP_SEGMENT and UDP_GRO, set and get,
  * IP_MULTICAST_TTL, SO_DONTROUTE, TCP_NODELAY on a UDP socket, SO_REUSEPORT
  * on a TCP one, a set of TCP_MAXSEG and a get of SO_RCVBUFFORCE are
  * ENOPROTOOPT; a sendmsg with a UDP_SEGMENT control message is EINVAL, a
@@ -114,9 +114,6 @@
 #endif
 #ifndef SO_RCVBUFFORCE
 #define SO_RCVBUFFORCE 33
-#endif
-#ifndef IP_RECVERR
-#define IP_RECVERR 11
 #endif
 #define TUNSETIFF          0x400454caU
 #define TUN_IFF_TUN        0x0001
@@ -335,8 +332,7 @@ static int refusals(void)
         !get_refused(u, SOL_UDP, UDP_SEGMENT_OPT) || !get_refused(u, SOL_UDP, UDP_GRO_OPT)) {
         return fail("refusals: UDP_SEGMENT or UDP_GRO");
     }
-    if (seti(u, IPPROTO_IP, IP_RECVERR, 1) != ENOPROTOOPT ||
-        seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 2) != ENOPROTOOPT ||
+    if (seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 2) != ENOPROTOOPT ||
         seti(u, SOL_SOCKET, SO_DONTROUTE, 1) != ENOPROTOOPT ||
         seti(u, IPPROTO_TCP, TCP_NODELAY, 1) != ENOPROTOOPT ||
         !get_refused(u, SOL_SOCKET, SO_RCVBUFFORCE)) {

@@ -9640,8 +9640,7 @@ static int32_t read_ready(fd_entry_t *entry, int fd, char __user *buf, uint32_t 
  * -EFAULT when any copy fails, as Linux's copy of a datagram into an
  * iov_iter fails whole (include/net/udp.h:381-385).
  */
-static int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *message,
-                            uint32_t n)
+int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *message, uint32_t n)
 {
     uint32_t offset = 0;
     int i;

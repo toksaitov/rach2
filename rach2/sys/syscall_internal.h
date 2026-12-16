@@ -590,6 +590,10 @@ long sys_preadv(isr_params_t *params);
 
 long sys_pwritev(isr_params_t *params);
 
+/** Scatter `n` datagram bytes among a copied vector, or return -EFAULT. */
+int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *message,
+                     uint32_t n);
+
 /**
  * Fill the `iovcnt` buffers of the copied vector `iov`, which iov_import has
  * checked and cut, from one datagram of the socket `entry` is open on, for
