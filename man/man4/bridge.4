@@ -82,13 +82,21 @@ A port forwards while it is up and its link runs.
 The bridge runs, with
 .Dv IFF_RUNNING ,
 while it is up and a port forwards.
-Its MTU is the least of its ports', or 1500 with none, and its station
-address the lowest of theirs, until
+Its MTU is the least of its ports', or 1500 with none, until
 .Dv IFLA_MTU
+of
+.Dv RTM_SETLINK
 or
-.Dv SIOCSIFMTU ,
-or
-.Dv IFLA_ADDRESS
+.Dv SIOCSIFMTU
+sets its own.
+An
+.Dv IFLA_MTU
+of the
+.Dv RTM_NEWLINK
+that makes it is its MTU only until a port joins or changes, as on
+Linux.
+Its station address is the lowest of its ports' until
+.Dv IFLA_ADDRESS ,
 when it is made or later, sets its own; with no ports it keeps its last
 address.
 A bridge stays in its network namespace.

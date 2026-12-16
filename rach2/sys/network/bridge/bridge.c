@@ -413,7 +413,9 @@ static int bridge_options(const uint8_t *data, uint32_t len, uint32_t *ageing)
  * The kind's `newlink`: make the bridge `a` asks for, with the options of
  * its IFLA_INFO_DATA (`bridge_options`), down and with no ports. It stays in
  * its namespace, as Linux's bridge is local to its own. Its MTU follows its
- * ports' until a program sets it. Returns 0 with `*made` the bridge, or the
+ * ports' until a later change sets it: one given when it is made is not
+ * kept, since Linux's rtnl_create_link sets it without br_change_mtu, which
+ * marks an MTU the user's. Returns 0 with `*made` the bridge, or the
  * options' error, -ENOMEM or the error of `netdev_link_register`.
  */
 static int bridge_newlink(const struct netdev_link_args *a, const uint8_t *data, uint32_t data_len,
