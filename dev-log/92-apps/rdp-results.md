@@ -67,3 +67,22 @@ The separate timing run at `650af5198` used `rdp-measure` on FreeRDP 3.34.0, TCP
 Each row is one run. The unshaped and impaired lines at each ceiling used the same memory desktop. These runs measure typing and client decode. Motion, GPU encoding, Tailscale and the Windows comparison are still open. The versions read on the client machines were Windows Remote Desktop Connection 10.0.26100.8875 and Windows App for Mac 11.4.5 (3151). Neither connection was run.
 
 The TCP relay also passed 25 letters on the 60 ms line after `line.sh -t` was fixed to open its socket relative to scratch. Its median was 121.8 ms and its p95 was 141.4 ms. Those losses met the relay's connection, so the row is separate from the table.
+
+## The private Xfce desktop in QEMU, 2026-12-16
+
+At `efee0c226c`, `tests/system/rdp/clients/check.py ... xfce` booted Rach2 under KVM on four virtual processors with 8 GiB. FreeRDP 3.34.2 drew the private desktop while the local greeter was up. The Xfce panel started. Wrong, locked, expired and nologin accounts were refused before a session started. Mousepad took physical scan codes and Russian and Kyrgyz Unicode input, and its clipboard worked in both directions. The probe received nonzero PCM from the private playback sink. It reconnected to the unsaved text after the connection process was killed, and an old and a new SSH connection worked. Progressive and 32-bit bitmaps drew frames, and the headless output resized to 1280x720. VA-API found the virtual GPU's driver, whose initialization failed. The journal named the software encoder that supplied AVC444v2.
+
+The measurements used `rdp-measure` on FreeRDP 3.34.0 with AVC444v2, software x264, 1366x768 and a 30 fps ceiling. The client reached the guest's loopback RDP port over an SSH forward. On the impaired line `line.sh -d 60 -r 5000 -l 1 -j 5 -t HOST:PORT` put 60 ms round trip, 5 Mbit/s, 1% loss and 5 ms jitter each way on the relay's TCP. The loss on that line did not meet the server's TCP. Each row is one run.
+
+| Line | Foot letters answered | Median ms | p95 ms | Distinct video frames | Frames/s | Gaps 250 ms to 1 s | Gaps over 1 s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unshaped | 12 of 12 | 18.2 | 149.9 | 72 | 7.3 | 0 | 1 |
+| Relay with impairment | 12 of 12 | 86.1 | 358.9 | 169 | 17.1 | 2 | 0 |
+
+Typing used `-n 12 -q 100 -r 0,0,1100,660 type` in a full-screen Foot with the terminal cursor hidden and 20-point monospace type. For motion, mpv looped the synthetic 1280x720 clip at size and `video -t 10` read the frame markers. The clean run had one gap of 5.88 s whose cause was not traced. The impaired run's longest gap was 397 ms. Neither run showed a torn picture.
+
+At `16360093c9`, the server sent silent PCM from the idle sink. The client counted 1,416 kbit/s during unshaped typing and 1,556 on the impaired line, where its median was 626.7 ms. At `efee0c226c` those runs took 11 and 10 kbit/s respectively. The audio case still received the tone.
+
+The same Foot typing workload ran through an SSH forward on the isolated Tailscale fixture with the kernel built at `2b0ae2c746`. The guest's ping identified DERP in the relayed case. In the direct case it found the UDP endpoint and the fixture stopped DERP before the client connected. Each run answered 12 of 12 letters. The direct median and p95 were 19.3 and 30.7 ms. Over DERP they were 47.1 and 50.9 ms. These figures include the SSH forward and the Tailscale path.
+
+The matched Windows runs await sign-in. The targets require Windows' figures for the same client and workloads. GPU encoding, the Microsoft client matrix, scrolling and dragging remain to be tried.
