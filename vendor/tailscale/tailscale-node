@@ -59,7 +59,9 @@ running() {
 # Mount the volume labelled $1, waiting up to $2 seconds for it, since a
 # stick's driver finds its disk some seconds after the boot. FAT and exFAT
 # keep no modes, so the mount gives each file 0600, the mode `tailscaled`
-# asks for; root enters the directories without a search bit.
+# asks for; root enters the directories without a search bit. The owner may
+# keep other files on the volume, so the check that it takes a write makes a
+# file of its own and removes only that.
 mount_volume() {
 	$BB mkdir -p "$VOLUME"
 	! $BB mountpoint -q "$VOLUME" || return 0
@@ -75,12 +77,12 @@ mount_volume() {
 		*) options=nosuid,nodev,noexec ;;
 	esac
 	$BB mount -t "$type" -o "$options" "$node" "$VOLUME" || return 1
-	if ! $BB touch "$VOLUME/.rach2-write" 2> /dev/null; then
+	if ! probe=$($BB mktemp "$VOLUME/.rach2-write.XXXXXX" 2> /dev/null); then
 		say "volume: $node: read-only"
 		$BB umount "$VOLUME"
 		return 1
 	fi
-	$BB rm -f "$VOLUME/.rach2-write"
+	$BB rm -f "$probe"
 	say "volume: $1: $node, $type"
 }
 
