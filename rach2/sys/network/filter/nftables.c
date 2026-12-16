@@ -3,6 +3,7 @@
 #include "nftables.h"
 #include "nfnetlink.h"
 #include "../net.h"
+#include "../net_hook.h"
 #include "../core/byteorder.h"
 #include "../socket/genetlink.h"
 #include "../socket/netlink.h"
@@ -14,6 +15,9 @@
 #define NFT_NEW_TABLE 0u
 #define NFT_GET_TABLE 1u
 #define NFT_DEL_TABLE 2u
+#define NFT_NEW_CHAIN 3u
+#define NFT_GET_CHAIN 4u
+#define NFT_DEL_CHAIN 5u
 #define NFT_GET_SET   10u
 #define NFT_NEW_GEN   15u
 #define NFT_GET_GEN   16u
@@ -31,14 +35,45 @@
 #define NFT_TABLE_USERDATA 6u
 #define NFT_TABLE_OWNER    7u
 
+#define NFT_CHAIN_TABLE    1u
+#define NFT_CHAIN_HANDLE   2u
+#define NFT_CHAIN_NAME     3u
+#define NFT_CHAIN_HOOK     4u
+#define NFT_CHAIN_POLICY   5u
+#define NFT_CHAIN_USE      6u
+#define NFT_CHAIN_TYPE     7u
+#define NFT_CHAIN_FLAGS    10u
+#define NFT_CHAIN_USERDATA 12u
+#define NFT_CHAIN_BASE     1u
+
+#define NFT_HOOK_NUM      1u
+#define NFT_HOOK_PRIORITY 2u
+#define NFT_HOOK_DEV      3u
+#define NFT_HOOK_DEVS     4u
+
 #define NFT_NAME_MAX  256u
 #define NFT_DATA_MAX  256u
 #define NFT_TABLE_MAX 64u
 #define NFT_NS_MAX    128u
+#define NFT_CHAIN_MAX 256u
 #define NLMSG_DONE    3u
+
+struct nft_table;
+
+struct nft_chain {
+    struct nft_chain *next;
+    struct nft_chain *hook_next;
+    const struct nft_table *table;
+    uint64_t handle;
+    int point; /* -1 for a chain with no hook */
+    int32_t priority;
+    uint8_t policy;
+    char name[NFT_NAME_MAX];
+};
 
 struct nft_table {
     struct nft_table *next;
+    struct nft_chain *chains;
     uint64_t handle;
     uint8_t family;
     char name[NFT_NAME_MAX];
@@ -50,9 +85,11 @@ struct nft_config {
     struct nft_config *next;
     const struct netns *ns; /* NULL for the first network namespace */
     struct nft_table *tables;
+    struct nft_chain *hooks[NET_HOOK_POINTS];
     uint64_t serial; /* last handle allocated */
     uint32_t generation;
-    unsigned count; /* tables of all families in this namespace */
+    unsigned count;  /* tables of all families in this namespace */
+    unsigned chains; /* base and regular chains in this namespace */
 };
 
 static struct nft_config *configs;
@@ -68,6 +105,20 @@ static struct nft_config **nft_config_slot(const struct netns *ns)
     return link;
 }
 
+/** Free a table and every chain it owns. */
+static void nft_free_table(struct nft_table *table)
+{
+    struct nft_chain *chain = table->chains;
+
+    while (chain) {
+        struct nft_chain *next = chain->next;
+
+        kfree(chain);
+        chain = next;
+    }
+    kfree(table);
+}
+
 /** Release a ruleset and all the objects it owns. */
 static void nft_free(struct nft_config *config)
 {
@@ -77,7 +128,7 @@ static void nft_free(struct nft_config *config)
         while (table) {
             struct nft_table *next = table->next;
 
-            kfree(table);
+            nft_free_table(table);
             table = next;
         }
         kfree(config);
@@ -94,6 +145,35 @@ void nft_ns_gone(const struct netns *ns)
         config_count--;
         nft_free(old);
     }
+}
+
+/** Clone one table and its chains. The hook lists are made at commit. */
+static struct nft_table *nft_copy_table(const struct nft_table *old)
+{
+    struct nft_table *table = kmalloc(sizeof(*table));
+    const struct nft_chain *chain;
+    struct nft_chain **link;
+
+    if (!table) {
+        return NULL;
+    }
+    *table = *old;
+    table->next = NULL;
+    table->chains = NULL;
+    link = &table->chains;
+    for (chain = old->chains; chain; chain = chain->next) {
+        *link = kmalloc(sizeof(**link));
+        if (!*link) {
+            nft_free_table(table);
+            return NULL;
+        }
+        **link = *chain;
+        (*link)->next = NULL;
+        (*link)->hook_next = NULL;
+        (*link)->table = table;
+        link = &(*link)->next;
+    }
+    return table;
 }
 
 /** Make a detached copy to which a batch can make its changes. */
@@ -113,15 +193,14 @@ static struct nft_config *nft_copy(const struct nft_config *old, const struct ne
     config->serial = old->serial;
     config->generation = old->generation;
     config->count = old->count;
+    config->chains = old->chains;
     link = &config->tables;
     for (table = old->tables; table; table = table->next) {
-        *link = kmalloc(sizeof(**link));
+        *link = nft_copy_table(table);
         if (!*link) {
             nft_free(config);
             return NULL;
         }
-        **link = *table;
-        (*link)->next = NULL;
         link = &(*link)->next;
     }
     return config;
@@ -183,39 +262,129 @@ static void nft_put64(struct genl_msg *msg, unsigned attr, uint64_t n)
     (void)nla_put(msg, attr, data, sizeof(data));
 }
 
+/** Append a network-order 32-bit value to a netlink reply. */
+static void nft_put32(struct genl_msg *msg, unsigned attr, uint32_t n)
+{
+    uint8_t data[4];
+
+    write32be(data, n);
+    (void)nla_put(msg, attr, data, sizeof(data));
+}
+
+/** Start a reply with the nfgenmsg layout. The generic netlink header has
+ * the same four-byte layout when its version and reserved bytes are zero. */
+static void nft_reply_begin(struct genl_msg *msg, unsigned type, uint8_t family, uint32_t seq,
+                            uint16_t flags)
+{
+    struct genl_family header;
+
+    k_memset(&header, 0, sizeof(header));
+    header.id = (uint16_t)type;
+    (void)genl_msg_begin(msg, &header, family, seq, flags, NULL);
+}
+
 /** Send a generation, table or multipart terminator. */
 static int nft_reply(struct socket *sock, uint32_t port, unsigned type, uint16_t flags,
                      uint32_t seq, const struct nft_table *table)
 {
-    struct genl_family header;
     struct genl_msg msg;
     uint8_t buffer[640];
     uint8_t family = table ? table->family : 0;
     int rc;
 
-    k_memset(&header, 0, sizeof(header));
-    header.id = (uint16_t)type;
     genl_msg_init(&msg, buffer, sizeof(buffer));
-    (void)genl_msg_begin(&msg, &header, family, seq, flags, NULL);
+    nft_reply_begin(&msg, type, family, seq, flags);
     if (table) {
-        const uint8_t zero[4] = {0};
+        const struct nft_chain *chain;
+        unsigned use = 0;
 
+        for (chain = table->chains; chain; chain = chain->next) {
+            use++;
+        }
         (void)nla_put_string(&msg, NFT_TABLE_NAME, table->name);
-        (void)nla_put(&msg, NFT_TABLE_FLAGS, zero, sizeof(zero));
-        (void)nla_put(&msg, NFT_TABLE_USE, zero, sizeof(zero));
+        nft_put32(&msg, NFT_TABLE_FLAGS, 0);
+        nft_put32(&msg, NFT_TABLE_USE, use);
         nft_put64(&msg, NFT_TABLE_HANDLE, table->handle);
         if (table->userdata_len) {
             (void)nla_put(&msg, NFT_TABLE_USERDATA, table->userdata, table->userdata_len);
         }
     } else if ((type & 0xffu) == NFT_NEW_GEN) {
         const struct nft_config *config = *nft_config_slot(sock->ns);
-        uint8_t data[4];
-
-        write32be(data, config ? config->generation : 0);
-        (void)nla_put(&msg, 1, data, sizeof(data));
+        nft_put32(&msg, 1, config ? config->generation : 0);
     }
     rc = genl_msg_end(&msg);
     return rc ? rc : netlink_proto_reply(sock, port, msg.data, msg.len);
+}
+
+/** Send the attributes of one chain in query or dump format. */
+static int nft_reply_chain(struct socket *sock, uint32_t port, const struct nft_chain *chain,
+                           uint32_t seq, uint16_t flags)
+{
+    uint8_t buffer[640];
+    struct genl_msg msg;
+    int rc;
+
+    genl_msg_init(&msg, buffer, sizeof(buffer));
+    nft_reply_begin(&msg, NFNL_SUBSYS_NFTABLES << 8 | NFT_NEW_CHAIN, chain->table->family, seq,
+                    flags);
+    (void)nla_put_string(&msg, NFT_CHAIN_TABLE, chain->table->name);
+    (void)nla_put_string(&msg, NFT_CHAIN_NAME, chain->name);
+    nft_put64(&msg, NFT_CHAIN_HANDLE, chain->handle);
+    nft_put32(&msg, NFT_CHAIN_USE, 0);
+    if (chain->point >= 0) {
+        unsigned nest = nla_nest_start(&msg, NFT_CHAIN_HOOK);
+
+        nft_put32(&msg, NFT_HOOK_NUM, (uint32_t)chain->point);
+        nft_put32(&msg, NFT_HOOK_PRIORITY, (uint32_t)chain->priority);
+        (void)nla_nest_end(&msg, nest);
+        nft_put32(&msg, NFT_CHAIN_POLICY, chain->policy);
+        nft_put32(&msg, NFT_CHAIN_FLAGS, NFT_CHAIN_BASE);
+        (void)nla_put_string(&msg, NFT_CHAIN_TYPE, "filter");
+    }
+    rc = genl_msg_end(&msg);
+    return rc ? rc : netlink_proto_reply(sock, port, msg.data, msg.len);
+}
+
+/** Dump chains or report one chain by name. */
+static int nft_get_chains(struct socket *sock, uint32_t port, const uint8_t *req, unsigned len,
+                          const struct nft_config *c)
+{
+    const struct nlattr *attr[NFT_CHAIN_USERDATA + 1];
+    const struct nft_table *table = c ? c->tables : NULL;
+    const char *name, *table_name;
+    unsigned dump = (nfnl_word(req + 6) & NFNL_F_DUMP) == NFNL_F_DUMP;
+    uint32_t seq = nfnl_dword(req + 8);
+
+    if (nla_parse(req + NFNL_HEADER_SIZE, len - NFNL_HEADER_SIZE, NULL, NFT_CHAIN_USERDATA, attr,
+                  NULL)) {
+        return -EINVAL;
+    }
+    name = nft_name(attr[NFT_CHAIN_NAME]);
+    table_name = nft_name(attr[NFT_CHAIN_TABLE]);
+    if ((!dump && (!name || !table_name)) || (attr[NFT_CHAIN_NAME] && !name) ||
+        (attr[NFT_CHAIN_TABLE] && !table_name)) {
+        return -EINVAL;
+    }
+    for (; table; table = table->next) {
+        const struct nft_chain *chain;
+
+        if ((req[16] && req[16] != table->family) ||
+            (table_name && !nft_equal(table->name, table_name))) {
+            continue;
+        }
+        for (chain = table->chains; chain; chain = chain->next) {
+            int rc;
+
+            if (name && !nft_equal(chain->name, name)) {
+                continue;
+            }
+            rc = nft_reply_chain(sock, port, chain, seq, dump ? NFNL_F_MULTI : 0);
+            if (rc || !dump) {
+                return rc;
+            }
+        }
+    }
+    return dump ? nft_reply(sock, port, NLMSG_DONE, NFNL_F_MULTI, seq, NULL) : -ENOENT;
 }
 
 /** Dump tables of one family, all tables, or return one named table. */
@@ -267,6 +436,9 @@ int nft_request(struct socket *sock, uint32_t port, const uint8_t *req, unsigned
         break;
     case NFT_GET_TABLE:
         rc = nft_get_tables(sock, port, req, len, c);
+        break;
+    case NFT_GET_CHAIN:
+        rc = nft_get_chains(sock, port, req, len, c);
         break;
     case NFT_GET_SET:
     case NFT_GET_OBJ:
@@ -323,6 +495,7 @@ static int nft_change_table(struct nft_config *c, const uint8_t *req, unsigned l
 {
     const struct nlattr *attr[NFT_TABLE_OWNER + 1];
     struct nft_table **slot, *table;
+    const struct nft_chain *chain;
     const char *name;
 
     if (nla_parse(req + NFNL_HEADER_SIZE, len - NFNL_HEADER_SIZE, NULL, NFT_TABLE_OWNER, attr,
@@ -347,8 +520,152 @@ static int nft_change_table(struct nft_config *c, const uint8_t *req, unsigned l
         return -ENOENT;
     }
     *slot = table->next;
-    kfree(table);
+    for (chain = table->chains; chain; chain = chain->next) {
+        c->chains--;
+    }
+    nft_free_table(table);
     c->count--;
+    return 0;
+}
+
+/** Read a base chain's hook and effective priority. As long as the IP
+ * paths omit output and forwarding hooks, accept only input base chains. */
+static int nft_chain_hook(struct nft_chain *new, const struct nlattr *hook, const char *type)
+{
+    const struct nlattr *attr[NFT_HOOK_DEVS + 1];
+    unsigned point;
+
+    if (!type || !nft_equal(type, "filter")) {
+        return -EOPNOTSUPP;
+    }
+    if (nla_parse_nested(hook, NULL, NFT_HOOK_DEVS, attr, NULL) || !attr[NFT_HOOK_NUM] ||
+        nla_len(attr[NFT_HOOK_NUM]) != 4 || !attr[NFT_HOOK_PRIORITY] ||
+        nla_len(attr[NFT_HOOK_PRIORITY]) != 4) {
+        return -EINVAL;
+    }
+    point = read32be(nla_data(attr[NFT_HOOK_NUM]));
+    if (attr[NFT_HOOK_DEV] || attr[NFT_HOOK_DEVS] ||
+        (point != NET_HOOK_PRE_ROUTING && point != NET_HOOK_LOCAL_IN)) {
+        return -EOPNOTSUPP;
+    }
+    new->point = (int)point;
+    new->priority = (int32_t)read32be(nla_data(attr[NFT_HOOK_PRIORITY]));
+    return 0;
+}
+
+/** Read the supported chain settings into a copy before changing a chain. */
+static int nft_chain_settings(struct nft_chain *new, const struct nlattr **attr)
+{
+    const struct nlattr *hook = attr[NFT_CHAIN_HOOK];
+    const struct nlattr *policy = attr[NFT_CHAIN_POLICY];
+    uint32_t flags = 0, verdict;
+    int rc;
+
+    if (attr[NFT_CHAIN_FLAGS]) {
+        if (nla_len(attr[NFT_CHAIN_FLAGS]) != 4) {
+            return -EINVAL;
+        }
+        flags = read32be(nla_data(attr[NFT_CHAIN_FLAGS]));
+    }
+    if (hook) {
+        rc = nft_chain_hook(new, hook, nft_name(attr[NFT_CHAIN_TYPE]));
+        if (rc) {
+            return rc;
+        }
+    }
+    if ((flags & ~NFT_CHAIN_BASE) || ((flags & NFT_CHAIN_BASE) && new->point < 0)) {
+        return -EOPNOTSUPP;
+    }
+    if (policy) {
+        if (new->point < 0 || nla_len(policy) != 4) {
+            return -EINVAL;
+        }
+        verdict = read32be(nla_data(policy));
+        if (verdict != NET_ACCEPT && verdict != NET_DROP) {
+            return -EINVAL;
+        }
+        new->policy = (uint8_t)verdict;
+    }
+    return 0;
+}
+
+/** Create one chain or change the policy and priority of a base chain. */
+static int nft_add_chain(struct nft_config *config, struct nft_table *table,
+                         struct nft_chain **slot, const char *name, const struct nlattr **attr,
+                         unsigned flags)
+{
+    struct nft_chain *chain = *slot;
+    struct nft_chain new;
+    int rc;
+
+    if (chain) {
+        if (flags & NFNL_F_EXCL) {
+            return -EEXIST;
+        }
+        new = *chain;
+    } else {
+        k_memset(&new, 0, sizeof(new));
+        new.table = table;
+        new.point = -1;
+        new.policy = NET_ACCEPT;
+        k_memcpy(new.name, name, k_strlen(name) + 1);
+    }
+    rc = nft_chain_settings(&new, attr);
+    if (rc) {
+        return rc;
+    }
+    if (!chain) {
+        if (config->chains >= NFT_CHAIN_MAX) {
+            return -ENOSPC;
+        }
+        chain = kmalloc(sizeof(*chain));
+        if (!chain) {
+            return -ENOMEM;
+        }
+        new.handle = ++config->serial;
+        config->chains++;
+        *slot = chain;
+    }
+    *chain = new;
+    return 0;
+}
+
+/** Create, update or remove one named chain in the detached ruleset. */
+static int nft_change_chain(struct nft_config *config, const uint8_t *req, unsigned len)
+{
+    const struct nlattr *attr[NFT_CHAIN_USERDATA + 1];
+    const char *name, *table_name;
+    struct nft_table *table;
+    struct nft_chain **slot, *chain;
+
+    if (nla_parse(req + NFNL_HEADER_SIZE, len - NFNL_HEADER_SIZE, NULL, NFT_CHAIN_USERDATA, attr,
+                  NULL)) {
+        return -EINVAL;
+    }
+    name = nft_name(attr[NFT_CHAIN_NAME]);
+    table_name = nft_name(attr[NFT_CHAIN_TABLE]);
+    if (!name || !table_name) {
+        return -EINVAL;
+    }
+    if (attr[NFT_CHAIN_HANDLE] || attr[NFT_CHAIN_USERDATA]) {
+        return -EOPNOTSUPP;
+    }
+    table = *nft_table_slot(config, req[16], table_name);
+    if (!table) {
+        return -ENOENT;
+    }
+    for (slot = &table->chains; *slot && !nft_equal((*slot)->name, name); slot = &(*slot)->next) {
+    }
+    if (req[4] == NFT_NEW_CHAIN) {
+        return nft_add_chain(config, table, slot, name, attr, nfnl_word(req + 6));
+    }
+    chain = *slot;
+    if (!chain) {
+        return -ENOENT;
+    }
+    *slot = chain->next;
+    kfree(chain);
+    config->chains--;
     return 0;
 }
 
@@ -384,8 +701,37 @@ static int nft_apply(struct nft_config *config, const uint8_t *req, unsigned len
     case NFT_NEW_TABLE:
     case NFT_DEL_TABLE:
         return nft_change_table(config, req, len);
+    case NFT_NEW_CHAIN:
+    case NFT_DEL_CHAIN:
+        return nft_change_chain(config, req, len);
     default:
         return -EOPNOTSUPP;
+    }
+}
+
+/** Order base chains by hook priority, using creation order for ties. */
+static void nft_build_hooks(struct nft_config *config)
+{
+    struct nft_table *table;
+
+    for (table = config->tables; table; table = table->next) {
+        struct nft_chain *chain;
+
+        for (chain = table->chains; chain; chain = chain->next) {
+            struct nft_chain **slot;
+
+            if (chain->point < 0) {
+                continue;
+            }
+            slot = &config->hooks[chain->point];
+            while (*slot &&
+                   ((*slot)->priority < chain->priority ||
+                    ((*slot)->priority == chain->priority && (*slot)->handle < chain->handle))) {
+                slot = &(*slot)->hook_next;
+            }
+            chain->hook_next = *slot;
+            *slot = chain;
+        }
     }
 }
 
@@ -464,7 +810,40 @@ int nft_batch(struct socket *sock, uint32_t port, const uint8_t *begin, const ui
     if (rc) {
         nft_free(config);
     } else {
+        nft_build_hooks(config);
         nft_publish(slot, config);
     }
     return nft_batch_reply(sock, begin, end, req, rc);
+}
+
+/** Apply the base chains' verdicts in order. An accept continues to any
+ * later base chains at this hook; the first drop ends the packet. */
+static int nft_packet(void *priv, struct net_pkt *pkt, int point)
+{
+    const struct nft_config *config = *nft_config_slot(pkt->ns);
+    const struct nft_chain *chain;
+    unsigned family = *(const unsigned *)priv;
+
+    for (chain = config ? config->hooks[point] : NULL; chain; chain = chain->hook_next) {
+        if ((chain->table->family == NFT_INET || chain->table->family == family) &&
+            chain->policy == NET_DROP) {
+            return NET_DROP;
+        }
+    }
+    return NET_ACCEPT;
+}
+
+void nft_start(void)
+{
+    static unsigned ipv4 = NFT_IPV4, ipv6 = NFT_IPV6;
+    static struct net_hook_ops ops[] = {
+        {nft_packet, &ipv4, NET_HOOK_IPV4, NET_HOOK_PRE_ROUTING, 0, NULL},
+        {nft_packet, &ipv4, NET_HOOK_IPV4, NET_HOOK_LOCAL_IN, 0, NULL},
+        {nft_packet, &ipv6, NET_HOOK_IPV6, NET_HOOK_PRE_ROUTING, 0, NULL},
+        {nft_packet, &ipv6, NET_HOOK_IPV6, NET_HOOK_LOCAL_IN, 0, NULL}};
+    unsigned i;
+
+    for (i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        (void)net_hook_register(&ops[i]);
+    }
 }

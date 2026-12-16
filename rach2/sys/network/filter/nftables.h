@@ -21,4 +21,7 @@ int nft_batch(struct socket *sock, uint32_t port, const uint8_t *begin, const ui
 /** Free a namespace's ruleset under net_lock before its address is reused. */
 void nft_ns_gone(const struct netns *ns);
 
+/** Register the supported filter chain hooks during component startup. */
+void nft_start(void);
+
 #endif
