@@ -71,6 +71,9 @@ PY
     if [ -n "$load" ]; then
         wait "$load" || :
     fi
+    if [ ! -S "$RACH2_DESKTOP/qmp" ]; then
+        rm -f "$RACH2_DESKTOP/disk.qcow2"
+    fi
 }
 trap close EXIT
 trap 'exit 129' HUP
