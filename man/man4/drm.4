@@ -135,8 +135,10 @@ by it is
 .Xr drm-kms 7
 describes leases.
 When a file of the console's card takes the role, the console gives it
-the screen and the keyboard, and takes them back when the card's last file
-closes, or a display changes while no file holds the role, as
+the screen and the keyboard, and takes them back two seconds after the
+card's last file closes, with the screen black meanwhile, unless a file
+takes the role within that time, whatever files of the render node are
+open; or when a display changes while no file holds the role, as
 .Xr console 4
 describes under
 .Sx DRM masters .
