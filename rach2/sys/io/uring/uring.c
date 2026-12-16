@@ -52,10 +52,11 @@ struct uring {
     struct uring_area *queues;
     struct uring_area *entries;
     struct uring_shared *shared;
-    struct uring_sqe *sqes;
+    char *sqes;
     struct uring_cqe *cqes;
     uint32_t *array;
     uint32_t sq_entries;
+    uint32_t sqe_size; /* bytes in each submission entry */
     uint32_t cq_entries;
     uint32_t sq_head;
     uint32_t sq_dropped;
@@ -256,8 +257,10 @@ static int layout(struct uring_params *p, uint32_t entries)
 {
     uint32_t cq_entries = p->cq_entries;
 
-    if (!entries || (p->flags & ~(URING_SETUP_CQSIZE | URING_SETUP_CLAMP)) || p->reserved[0] ||
-        p->reserved[1] || p->reserved[2]) {
+    if (!entries ||
+        (p->flags &
+         ~(URING_SETUP_CQSIZE | URING_SETUP_CLAMP | URING_SETUP_SUBMIT_ALL | URING_SETUP_SQE128)) ||
+        p->reserved[0] || p->reserved[1] || p->reserved[2]) {
         return -EINVAL;
     }
     if (entries > URING_SQ_MAX) {
@@ -306,7 +309,8 @@ static struct uring *ring_new(const struct uring_params *p)
         return NULL;
     }
     ring->queues = area_new(p->sq.extra + p->sq_entries * sizeof(uint32_t));
-    ring->entries = area_new(p->sq_entries * sizeof(struct uring_sqe));
+    ring->sqe_size = (p->flags & URING_SETUP_SQE128) ? 128u : sizeof(struct uring_sqe);
+    ring->entries = area_new(p->sq_entries * ring->sqe_size);
     if (!ring->queues || !ring->entries) {
         ring_free(ring);
         return NULL;
@@ -462,7 +466,7 @@ static long submit(struct uring *ring, uint32_t count)
         }
         index = ((volatile uint32_t *)ring->array)[ring->sq_head & (ring->sq_entries - 1)];
         if (index < ring->sq_entries) {
-            memcpy(&sqe, &ring->sqes[index], sizeof(sqe));
+            memcpy(&sqe, ring->sqes + index * ring->sqe_size, sizeof(sqe));
         }
         ring->sq_head++;
         publish_index(&ring->shared->sq_head, ring->sq_head);
