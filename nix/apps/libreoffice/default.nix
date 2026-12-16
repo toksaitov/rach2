@@ -26,14 +26,21 @@ let
     done
     test -x "$out/opt/libreoffice26.8/program/soffice"
   '';
-  officeItem = app: label: mimeType: pkgs.makeDesktopItem {
-    name = "libreoffice-${app}";
-    desktopName = "LibreOffice ${label}";
-    exec = "libreoffice --${app} %U";
-    icon = "${package}/usr/share/icons/hicolor/128x128/apps/libreoffice26.8-${app}.png";
-    categories = [ "Office" ];
-    mimeTypes = [ mimeType ];
-  };
+  # The vendor's entries of the three programs, which name every type each one
+  # opens, Microsoft's among them, with this launcher and the icon's own path.
+  entries = pkgs.runCommand "libreoffice-entries" { } ''
+    mkdir -p "$out/share/applications"
+    for app in writer calc impress; do
+      icon="${package}/usr/share/icons/hicolor/128x128/apps/libreoffice26.8-$app.png"
+      test -e "$icon"
+      sed -e 's/^Exec=libreoffice26\.8 /Exec=libreoffice /' \
+          -e 's/^\(Name.*\)LibreOffice 26\.8 /\1LibreOffice /' \
+          -e "s|^Icon=libreoffice26\.8-.*|Icon=$icon|" \
+          "${package}/opt/libreoffice26.8/share/xdg/$app.desktop" \
+          > "$out/share/applications/libreoffice-$app.desktop"
+      grep -q "^Exec=libreoffice --$app %U" "$out/share/applications/libreoffice-$app.desktop"
+    done
+  '';
 in
 {
   rach2.apps.libreoffice = {
@@ -53,9 +60,5 @@ in
     };
   };
 
-  environment.systemPackages = [
-    (officeItem "writer" "Writer" "application/vnd.oasis.opendocument.text")
-    (officeItem "calc" "Calc" "application/vnd.oasis.opendocument.spreadsheet")
-    (officeItem "impress" "Impress" "application/vnd.oasis.opendocument.presentation")
-  ];
+  environment.systemPackages = [ entries ];
 }
