@@ -81,6 +81,16 @@ start()
     timeout 150 sh "$driver" start
 }
 
+# units UNIT...: wait for startup to finish before judging the requested units.
+units()
+{
+    ssh "systemctl is-system-running --wait || {
+            systemctl --failed --no-legend
+            exit 1
+        }
+        systemctl is-active $*"
+}
+
 # restart COMMAND: wait for QEMU's -no-reboot exit, then save this boot's log.
 restart()
 {
@@ -126,15 +136,15 @@ for row do
             cat "$out/$row.check"
             ;;
         services)
-            ssh "systemctl is-active containerd docker tailscaled" > "$out/$row.check" 2>&1 || result=1
+            units containerd docker tailscaled > "$out/$row.check" 2>&1 || result=1
             cat "$out/$row.check"
             ;;
         desktop|everyday|ide|graphics-apps)
-            ssh "systemctl is-active desktop-greeter" > "$out/$row.check" 2>&1 || result=1
+            units desktop-greeter > "$out/$row.check" 2>&1 || result=1
             cat "$out/$row.check"
             ;;
         rdp)
-            ssh 'systemctl is-active desktop-greeter rdpd' > "$out/$row.check" 2>&1 || result=1
+            units desktop-greeter rdpd > "$out/$row.check" 2>&1 || result=1
             cat "$out/$row.check"
             ;;
     esac
