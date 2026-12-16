@@ -97,13 +97,14 @@ PROFILE = (
 # stopped before the N-th step that reaches the disk, a sync or a call of
 # bootctl. Its functions of those names, exported, take the place of the
 # programs in rach2-generation, a bash script, whose own PATH comes after them.
+# A COMMAND that ends says UNCUT, and its status is cut's.
 CUT = (
     "cut() { ( export STOP=$1; shift; rm -f /run/steps;"
     " step() { echo x >> /run/steps; [ \"$(wc -l < /run/steps)\" -ne \"$STOP\" ] ||"
     " { echo CUT > /dev/tty; sleep 1000; }; };"
     " sync() { step; command sync \"$@\"; };"
     " rach2-bootctl() { step; command rach2-bootctl \"$@\"; };"
-    " export -f step sync rach2-bootctl; \"$@\" ); echo UNCUT; }"
+    " export -f step sync rach2-bootctl; \"$@\" ); set -- $?; echo UNCUT; return $1; }"
 )
 
 class Failed(Exception):
@@ -204,6 +205,7 @@ class Machine:
         self.work = work
         self.gens = gens
         self.by_path = {path: name for name, path in gens.items()}
+        self.started = None
         self.cache = cache
         self.log = os.path.join(work, "console")
         self.text = ""
@@ -300,11 +302,13 @@ class Machine:
         return self.text[begin:self.seen]
 
     def up(self, never=None):
-        """Wait until a generation starts; returns its name."""
+        """Wait until a generation starts; returns its name, which `checked`
+        then looks for in the health record."""
         path = self.expect(r"nix-init: starting (/nix/store/[^/\s]+)/init", never).group(1)
         if path not in self.by_path:
             raise Failed("an unknown generation started: " + path)
-        return self.by_path[path]
+        self.started = self.by_path[path]
+        return self.started
 
     def login(self):
         """Log in at the console of the NixOS system as root, in a plain bash
@@ -331,10 +335,13 @@ class Machine:
 
     def checked(self):
         """Wait for this boot's checks to end; returns rach2-generation's
-        status. A boot that did not pass them fails the case."""
-        said = self.do("systemctl start rach2-health; rach2-generation status", None)
-        if not re.search(r"(?m)^healthy ", said):
-            raise Failed("the checks did not pass: " + said)
+        status. A boot that did not pass them fails the case: the unit must
+        succeed, and the health record, which an earlier boot may have
+        written, must name the generation that started."""
+        self.do("systemctl start rach2-health")
+        said = self.do("rach2-generation status")
+        if "\nhealthy %s " % self.gens[self.started] not in said:
+            raise Failed("no record that %s passed: %s" % (self.started, said))
         return said
 
     def status(self, **want):
@@ -460,16 +467,16 @@ class Machine:
     def cuts(self, command, prepare, least):
         """Cut the power before each step of `command` in turn, until it runs
         to its end, with g1 running and `prepare` done before each. After each
-        cut, g1 or g2 must come up, pass its checks and stay, with the store
-        and the user's file whole; g1 is then made the running one again.
-        Fewer than `least` steps is a failure."""
+        cut, g1 or g2 must come up, pass its checks and stay at the boot after
+        it, with the store and the user's file whole; g1 is then made the
+        running one again. Fewer than `least` cuts is a failure."""
         steps = 0
         while True:
             steps += 1
             prepare()
             self.type("cut %d %s; echo \"DONE $?\"" % (steps, command))
             if self.expect("(?m)^(CUT|UNCUT)$").group() == "UNCUT":
-                self.expect(r"(?m)^DONE 0$")
+                self.expect(r"(?m)^DONE 0$", never=r"(?m)^DONE [1-9]")
                 break
             self.cut()
             first = self.back(("g1", "g2"))
@@ -477,6 +484,8 @@ class Machine:
             again = self.up()
             self.login()
             self.checked()
+            if again != first:
+                raise Failed("step %d: %s passed, and then %s started" % (steps, first, again))
             if again != self.running():
                 raise Failed("step %d: %s started, and the record names another" % (steps, again))
             print("generations:   cut at step %d: %s, then %s" % (steps, first, again), flush=True)
@@ -488,7 +497,7 @@ class Machine:
                 self.login()
                 self.checked()
             self.status(running="g1", candidate="none")
-        if steps <= least:
+        if steps - 1 < least:
             raise Failed("only %d steps were cut" % (steps - 1))
 
 
