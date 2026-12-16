@@ -250,6 +250,9 @@ struct ext2_node {
      * lookup found a name in, kept under its lock, as Linux keeps
      * `i_dir_start_lookup` (fs/ext2/dir.c:356 and 395). */
     uint32_t lookup_from;
+    struct ext2_dir_hint *dir_hints; /* block summaries, under the directory lock */
+    uint32_t dir_hints_count;
+    uint32_t dir_hints_epoch; /* the volume check's epoch when the summaries were read */
     /* The inode of the directory that a file's last lookup, creation, link
      * or rename named it in, or 0: where `ext2_path` looks first for the
      * file's name, which it checks, before it walks the volume. One word,
@@ -505,6 +508,7 @@ struct ext2_mount {
     uint32_t compat, incompat, ro_compat;
     uint32_t new_extra; /* the i_extra_isize of an inode made here, 0 on 128-byte inodes */
     uint32_t state;     /* s_state: EXT2_VALID_FS and EXT2_ERROR_FS */
+    volatile unsigned int dir_check_epoch; /* odd during a check, even between checks */
     /* What a fault met at run time does, an EXT2_ERRORS_ value: s_errors,
      * or `errors=` of the mount's or a remount's options; 0 only before
      * the constructor reads the superblock. */

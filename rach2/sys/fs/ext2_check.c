@@ -1875,6 +1875,8 @@ static int check_volume(struct ext2_mount *em)
  * recounted descriptors and superblock of a check that ends, or the error
  * bit of one that stops. The flag is given back as the caller had it, since
  * a remount writable keeps it set for the writes that follow the check.
+ * Advance the directory epoch on each side of the check, whose entry
+ * repairs run with admission closed and without directory locks.
  * Returns what `check_volume` does: 0, 1 for a volume that must stay
  * read-only, or -errno.
  */
@@ -1884,7 +1886,9 @@ int ext2_check_volume(struct ext2_mount *em)
     int rc;
 
     em->opening = 1;
+    (void)arch_atomic_xchg(&em->dir_check_epoch, em->dir_check_epoch + 1u);
     rc = check_volume(em);
+    (void)arch_atomic_xchg(&em->dir_check_epoch, em->dir_check_epoch + 1u);
     em->opening = was;
     return rc;
 }
