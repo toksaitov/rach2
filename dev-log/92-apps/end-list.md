@@ -43,7 +43,6 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 
 * #6071, #6084 with #6091 and #6092: open, for the owner's sign-ins. By the plan they hold nothing and move to the milestone that ends with the final sitting, with the real tailnet, the phone's remote desktop, the programs' sign-ins and agreements, the Unity Editor, Minecraft's play and Counter-Strike 2 (`user-test.md`).
 * #6203: the remote desktop's comparison with Windows' targets waits for Windows' figures (#6071). `rdp/measure` was not tried on Windows or MAC.
-* #6343: open. Its repair, 98528520c, takes from each fsync a flush the order does not need, and waits at 9f5435e1b for its power-cut cases. By its card it holds nothing and stays out unless those pass before the first batch.
 * #6348: open. It traces the 6,200 to 9,300 flushes of a change of the system, against Linux's 27. By its card it holds nothing, and a finding not ready goes to this list.
 * #6334: starting a container takes 5.4 s, waiting for containerd's and dockerd's own syncs at nearly three flushes each, and the first login takes 4.2 s.
 * #6340, #6341: a rename over a file takes 1.44 times the flushes it took before the power-cut repairs, and a save with fsync 1.18 times. Sharing them across renames needs orders the cache does not keep.
@@ -93,4 +92,5 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6324: recovery's `e2fsck -p` mends two names and a high attribute count, c64334e91, and `rach2-recover` names `-f -y`, aec9f24ac.
 * #6329: a power-off that QEMU outlasts is asked again every 10 s, 7240a80ca.
 * #6342: every case and machine that `etude` starts runs QEMU's main loop on epoll, 5b818203e, and no machine was left standing in 42,667 boots, where 6 of 25,903 were before.
+* #6343: an fsync shares its last flush with the end of the call, ff577a171, and a second order on a block takes the later count, c3faa3c58, without which a rename into a new directory lost the old name's removal at a cut. Its power-cut cases passed with both, and two host rows fail with either half of c3faa3c58 taken out.
 * `task/6074`, `task/6102` and `task/6203`: the commits found on no milestone subject are there under others, `rdp/vaapi/` and the Tailscale copy of 16 MiB among them.
