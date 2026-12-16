@@ -14,7 +14,6 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6345: the rehearsal of writing the demo system's copy back to a disk, on MAC in QEMU, has not run. Doubt: it guards the owner's demo system, and the plan names it nowhere.
 * #6320, #6324: after an unclean stop the kernel's check keeps orphan inodes and lost blocks for e2fsck and mounts the volume writable with its error bit set. init sends only a read-only volume to recovery (`check_unclean_volumes`, `utils/init.c`). So the space stays taken and every later boot checks the volume again, until a person runs e2fsck; the data partition's check took 40.8 s in #6307. Doubt: nothing synced is lost.
 * #6335, #6344: a change of the system that adds one program takes 127 to 135 s at the head on a busy host. On a quiet disk that is 2.5 to 2.8 times Linux's time, where the cards asked for about a minute or twice Linux's. Doubt: the switch works; its slowness was the user test's fault in U3.
-* #6196, #6238: virtiofs's guests of two accounts were not shown, since the testing host gives the loop one account; both guests ran under it. Doubt: virtiofs holds the release, and the card asked for two accounts.
 * #6201: once, after a restart of the guest, the first login at the window did not finish in 5 minutes; the second worked at once. Not traced. Doubt: seen once.
 * #6294: once, Steam's second updater window was never drawn after Xwayland had restarted, and the screen stayed empty for 9 minutes. 13 tries did not repeat it. Doubt: seen once.
 * #6300: once, a title typed in Impress came out with its letters out of order, "S lide tofhe test". 16 more tries were right. Doubt: seen once.
@@ -31,8 +30,6 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 
 ## Small, in the first batch
 
-* #6315: the suite `ext2cut` is registered, but not in `tools/ci/kvm-suites`, so WSL's full run emulates its 15 cases. Five of them took 567 s under TCG (#6317).
-* #6102: an older TCP row of the host tests may fail now that Nagle's algorithm is in. The rows were not run.
 * Remote branches of 61 closed cards of this milestone remain on origin, with `land/6321`, `land/6341` and `later/6314-dir-names`. Their work is on the milestone under other hashes or was replaced there; `git cherry` with the subjects shows none missing.
 * #6069: `/Volumes/storage/nix-cache-proof` on MAC, a scratch copy to remove by hand.
 * #6201, #6202: the Nix roots `build/nix/t6201-apps` (26.5 GiB, loop m) and `build/nix/t6202-apps` (10.3 GiB, loop d) were kept until their tasks closed, and both are closed.
@@ -47,7 +44,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6334: starting a container takes 5.4 s, waiting for containerd's and dockerd's own syncs at nearly three flushes each, and the first login takes 4.2 s.
 * #6340, #6341: a rename over a file takes 1.44 times the flushes it took before the power-cut repairs, and a save with fsync 1.18 times. Sharing them across renames needs orders the cache does not keep.
 * #6317: 2,000 package derivations take four flushes each where master takes two. A third slower on the installed system is reckoned from the count, not measured.
-* #6308, #6321: small files are not within twice Linux's time. Each unlink and rmdir of a name the device has writes its directory block; the dirty limit is a share of the cache where Linux takes one of memory, with three stalls of about 5 s; the order's lists cost processor time; `forget_where` walks the name cache at each rmdir.
+* #6308, #6321: small files are not within twice Linux's time. Each unlink and rmdir of a name the device has writes its directory block; the dirty limit is a share of the cache where Linux takes one of memory, with three stalls of about 5 s; and the order's lists cost processor time.
 * #6344: the rest of a switch's kernel time: scans of the whole mount table for each mount, about 3.5 s, and virtio-blk's submit with interrupts off inside the queue's lock, about 1.6 s.
 * #6319: ext2cut's judge lets an unconnected directory that a flush had named pass as an rmdir, so a kernel that lost a named empty directory would pass. `lint.py` assumes 4 KiB blocks and does not read what a pointer block names.
 * #6328: e2fsck 1.47.4 does not find a loop of directories that no path from the root reaches, which only damage leaves; such a volume stays read-only for a person (`upstream.md`).
@@ -58,6 +55,8 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6108, `docker-results.md`: the eight differences of its list, from `ip netns` to `ss`, and STP, VLANs, `brctl`'s ioctls and the missing `RTM_DELLINK` notice.
 * #6235: FUSE's POLL and IOCTL never reach the daemon.
 * #6205: no overlay over a virtiofs share, and a writable shared mapping on FUSE waits for writeback.
+* #6196, #6238: the proof of two accounts' guests on one store, `accounts.sh`, is no case of the suite: root runs it by hand on x86-64, and its accounts are bare user ids with no login. The collector's wait for the last guest is shown from one account.
+* #6102: `snd_sml`, the end of the last small segment, starts at 0 where Linux starts it at the connection's first sequence number, so a small write may wait for one acknowledgement when the data in flight crosses number 0.
 * #6211: FUSE over io_uring, writeback and passthrough hold nothing by the owner's decision, and the card's comparison with Linux and libfuse inventory did not run.
 * #6131: the proof of libfuse 2 and 3, fusermount3 and sshfs ran from a scratch root that is not in the tree.
 * #6292: an old AppImage that loads the system's `libfuse.so.2` does not mount, since nixpkgs dropped FUSE 2.
@@ -93,4 +92,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6329: a power-off that QEMU outlasts is asked again every 10 s, 7240a80ca.
 * #6342: every case and machine that `etude` starts runs QEMU's main loop on epoll, 5b818203e, and no machine was left standing in 42,667 boots, where 6 of 25,903 were before.
 * #6343: an fsync shares its last flush with the end of the call, ff577a171, and a second order on a block takes the later count, c3faa3c58, without which a rename into a new directory lost the old name's removal at a cut. Its power-cut cases passed with both, and two host rows fail with either half of c3faa3c58 taken out.
+* #6315: `ext2cut` runs under KVM in WSL's full run, 70de4af35.
+* #6102: the TCP rows that rest on a small write going out at once set TCP_NODELAY, e28d69659. Run alone, they pass; without the option 11 of their checks fail.
+* #6196, #6238: guests of two accounts ran at once on one store and one tree, and the host refused each the other account's files, 1a279fefe.
 * `task/6074`, `task/6102` and `task/6203`: the commits found on no milestone subject are there under others, `rdp/vaapi/` and the Tailscale copy of 16 MiB among them.
