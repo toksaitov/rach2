@@ -79,6 +79,30 @@
 #define SOCK_RX4_PKTINFO 0x1
 #define SOCK_RX4_TOS     0x2
 
+/* The bits of `recverr`: IP_RECVERR, with which a UDP socket is told of
+ * every ICMP error about its IPv4 datagrams, and IPV6_RECVERR, of every
+ * ICMPv6 error about its IPv6 ones, by its pending error and its error
+ * queue (`udp_icmp_error`). */
+#define SOCK_RECVERR4 0x1
+#define SOCK_RECVERR6 0x2
+
+/*
+ * The report of an ICMP or ICMPv6 error at the start of the bytes of an
+ * entry of a socket's error queue (`errq`), before what the error quoted
+ * of the datagram's payload. The entry's `src` and `port` are the
+ * datagram's destination. Linux's struct sock_extended_err less its
+ * padding and `ee_data`, which an ICMP error leaves 0, and the address of
+ * the host or router that sent the error.
+ */
+struct sock_ee {
+    uint32_t err;   /* the errno the error stands for */
+    uint8_t origin; /* SOCK_EE_ICMP or SOCK_EE_ICMP6 (udp.h) */
+    uint8_t type;   /* the ICMP type and code */
+    uint8_t code;
+    uint32_t info;       /* the MTU of a too-big report, else 0 */
+    net_addr_t offender; /* the error's sender */
+};
+
 /* The bits of `sockflags`: SO_DEBUG, SO_OOBINLINE and SO_PASSCRED as a
  * socket of any family keeps them, though only a netlink socket's receives
  * carry credentials (`rxopt`); TCP_NODELAY and TCP_CORK of a stream
@@ -274,11 +298,17 @@ typedef struct socket {
     } groups6[SOCK_GROUPS6];
     int ngroups6;
 
-    /* The error an ICMP message reported for a connected datagram socket's
-     * peer, ECONNREFUSED for a port unreachable, or 0: the next receive,
-     * send or SO_ERROR reports it once, and poll reports POLLERR while it
-     * waits, as Linux does. */
+    /* The error an ICMP message reported for a datagram socket
+     * (`udp_icmp_error`), ECONNREFUSED for a port unreachable, or 0: the
+     * next receive, send or SO_ERROR reports it once, and poll reports
+     * POLLERR while it waits, as Linux does. */
     int so_error;
+    /* The SOCK_RECVERR* bits, and the reports of ICMP errors they queue,
+     * each a `sock_ee` and the quoted payload, within the budget `rcvbuf`,
+     * which recvmsg with MSG_ERRQUEUE takes oldest first. Poll reports
+     * POLLERR while one waits. */
+    uint8_t recverr;
+    struct sock_dgq errq;
 
     /* Three socket options. `broadcast`, SO_BROADCAST, is required before a
      * UDP datagram may go to a broadcast address, because a program that

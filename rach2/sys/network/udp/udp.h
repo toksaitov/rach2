@@ -39,12 +39,52 @@ struct net_txopt;
  */
 int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len);
 
-/** Give ECONNREFUSED as the pending error to each socket of `ip_ns` on
- * `local_port` connected to `remote_ip`:`remote_port`, which answered with a
- * port unreachable, and wake its waiters. An unconnected socket is not
- * told, as Linux tells none without IP_RECVERR. Called with interrupts off,
- * from `icmp_rx`. */
-void udp_refused(uint16_t local_port, uint32_t remote_ip, uint16_t remote_port);
+/* The origins of an error queue's report (`sock_ee` in socket.h), Linux's
+ * SO_EE_ORIGIN_ICMP and SO_EE_ORIGIN_ICMP6. */
+#define SOCK_EE_ICMP  2
+#define SOCK_EE_ICMP6 3
+
+/* The most of a datagram's payload an error queue's report keeps: what an
+ * ICMP error quotes past the IPv6 header and UDP's in the 1280 bytes of
+ * IPv6's least MTU, more than an IPv4 error of 576 bytes quotes. */
+#define UDP_ERR_QUOTE_MAX 1184
+
+/*
+ * An ICMP or ICMPv6 error about a UDP datagram, as the error quotes it: the
+ * datagram's source and destination, what the error stands for, and the
+ * payload it quotes after the UDP header.
+ */
+struct udp_icmp_err {
+    net_addr_t local;  /* the datagram's source, of this machine */
+    net_addr_t remote; /* its destination */
+    uint16_t local_port;
+    uint16_t remote_port;
+    int err;  /* the errno, as Linux's icmp_err_convert gives it */
+    int hard; /* whether a connected socket is told without IP_RECVERR */
+    /* The rest of the error queue's report (`sock_ee` in socket.h): its
+     * origin, the error's type and code, its MTU or pointer, its sender. */
+    uint8_t origin;
+    uint8_t type;
+    uint8_t code;
+    uint32_t info;
+    net_addr_t offender;
+    const uint8_t *payload;
+    uint16_t len;
+};
+
+/**
+ * Tell the socket of `ip_ns` that would take a reply from the datagram's
+ * destination (`udp_lookup`) of the error `e`, as Linux's __udp4_lib_err and
+ * __udpv6_lib_err do. A socket with IP_RECVERR, for an IPv4 error, or
+ * IPV6_RECVERR, for an IPv6 one, has the report queued on its error queue,
+ * within its budget, and the errno as its pending error, connected or not;
+ * a socket without has the pending error only when it is connected and
+ * the error is hard. A fragmentation-needed report is no error to a socket
+ * whose IP_MTU_DISCOVER lets its datagrams leave in fragments. Wakes the
+ * socket's waiters. Called with interrupts off, from `icmp_rx` and
+ * `icmp6_rx`.
+ */
+void udp_icmp_error(const struct udp_icmp_err *e);
 
 /**
  * Send the `plen` bytes at `payload` as a datagram from `sock` to

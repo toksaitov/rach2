@@ -37,6 +37,9 @@
 #define ICMP_TIME_EXCEEDED 11
 #define ICMP_TIME_TTL      0
 #define ICMP_TIME_REASM    1
+/* Parameter problem: byte 4 points at the octet of the quoted header that
+ * was wrong. */
+#define ICMP_PARAM_PROBLEM 12
 
 /**
  * Take the ICMP message of `len` bytes at `data`, the payload of a datagram
@@ -47,8 +50,9 @@
  * its identifier and sequence, ends that ping's wait. A fragmentation-needed
  * report lowers the quoted destination's path MTU (`ip_pmtu_lower`), about a
  * TCP segment only when it is in flight (`tcp_in_flight`), and then also goes
- * to `tcp_path_mtu`; a port unreachable about a UDP datagram goes to
- * `udp_refused`. A message shorter than its 8-byte
+ * to `tcp_path_mtu`; a destination unreachable, a time exceeded or a
+ * parameter problem about a UDP datagram goes to `udp_icmp_error`. A
+ * message shorter than its 8-byte
  * header is dropped, and anything else is counted and ignored. Called with
  * interrupts off, from `ip_rx`.
  */
