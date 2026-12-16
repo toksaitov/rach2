@@ -122,9 +122,21 @@ request's
 asks for them.
 Another family or protocol is answered with
 .Er ENOENT ,
-as Linux answers when no module handles it, and a request without
+as Linux answers when no module handles it.
+A request without
 .Dv NLM_F_DUMP
-with
+asks for one socket: for
+.Dv AF_UNIX
+the one whose inode number is
+.Fa udiag_ino ,
+.Er ENOENT
+when there is none and
+.Er ESTALE
+when
+.Fa udiag_cookie
+is neither its
+.Dv SO_COOKIE
+nor all ones, and for another family
 .Er EOPNOTSUPP .
 A TCP socket's message carries the timer
 .Xr ss 8 Ns 's

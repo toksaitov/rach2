@@ -80,6 +80,7 @@
 #define SO_RCVBUFFORCE 33
 #define SO_PROTOCOL    38
 #define SO_DOMAIN      39
+#define SO_COOKIE      57
 
 #define SCM_RIGHTS      1
 #define SCM_CREDENTIALS 2
@@ -2047,6 +2048,24 @@ int32_t unix_setsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uint3
     return rc;
 }
 
+/** SO_COOKIE of `s`: its inode number in 64 bits, as the sockets of the
+ * network and NETLINK_SOCK_DIAG give theirs, for a caller with room for
+ * `given` bytes. Returns 0, -EINVAL for fewer than 8, or -EFAULT. */
+static int32_t cookie_get(const struct unix_sock *s, int32_t given, uintptr_t val,
+                          uintptr_t len_ptr)
+{
+    uint64_t cookie = s->inode;
+    uint32_t n = sizeof(cookie);
+
+    if (given < (int32_t)n) {
+        return -EINVAL;
+    }
+    return copy_to_user((void __user *)val, &cookie, n) != 0 ||
+                   copy_to_user((void __user *)len_ptr, &n, sizeof(n)) != 0
+               ? -EFAULT
+               : 0;
+}
+
 int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintptr_t len_ptr)
 {
     struct unix_sock *s = sock_of(e);
@@ -2065,6 +2084,9 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
     }
     if (given < 0) {
         return -EINVAL;
+    }
+    if (name == SO_COOKIE) {
+        return cookie_get(s, given, val, len_ptr);
     }
     saved = spin_lock_irqsave(&s->state_lock);
     spin_lock(&s->queue_lock);
@@ -2118,12 +2140,10 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
         break;
     case SO_RCVTIMEO_OLD:
     case SO_RCVTIMEO_NEW:
-        ticks_timeval(s->rcvtimeo, tv);
-        n = sock_timeo_put(name, tv, out);
-        break;
     case SO_SNDTIMEO_OLD:
     case SO_SNDTIMEO_NEW:
-        ticks_timeval(s->sndtimeo, tv);
+        ticks_timeval(
+            name == SO_RCVTIMEO_OLD || name == SO_RCVTIMEO_NEW ? s->rcvtimeo : s->sndtimeo, tv);
         n = sock_timeo_put(name, tv, out);
         break;
     default:
