@@ -19,6 +19,9 @@
 #define SET_MAX       256u
 #define ELEMENT_MAX   4096u
 #define SET_WIRE_MAX  1408u
+/* A definition's reply: its attributes, the header, default flags and key
+ * type, the handle, and an anonymous name longer than its template. */
+#define SET_REPLY_MAX (SET_WIRE_MAX + NFNL_HEADER_SIZE + 8u + 8u + 12u + 8u)
 #define ELEM_WIRE_MAX 768u
 
 struct nft_elem {
@@ -552,7 +555,7 @@ struct set_reply {
 /** Queue one set definition with its concrete name and stable handle. */
 static int set_reply(const struct set_reply *reply, const struct nft_set *set)
 {
-    uint8_t buffer[SET_WIRE_MAX + 32];
+    uint8_t buffer[SET_REPLY_MAX];
     const struct nlattr *attr[14];
     struct genl_msg msg;
     unsigned i;
