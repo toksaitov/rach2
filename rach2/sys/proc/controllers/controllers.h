@@ -44,4 +44,19 @@ int pids_register(void);
 /** Register the memory controller and its charges of frames (memory.c). */
 int memory_register(void);
 
+/** Register the CPU controller (cpu.c). */
+int cpu_register(void);
+
+/** Register cgroup.freeze (freezer.c). */
+int freezer_register(void);
+
+/** The CPU cap's park: wait out the period of a throttled thread's group.
+ * Returns 1 when it waited. With the big lock held, at a return to user
+ * mode. */
+int cpu_park(void);
+
+/** The freezer's park: wait for a frozen thread's thaw or SIGKILL. Returns
+ * 1 when it waited. With the big lock held, at a return to user mode. */
+int freezer_park(void);
+
 #endif
