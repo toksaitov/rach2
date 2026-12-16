@@ -125,6 +125,8 @@ and it lasts, with either kind of root and through a switch of generations. The 
 
 [The Tailscale module](tailscale/Readme.md) runs an enrolled machine as a tailnet peer and gives the procedure for enrolment and recovery.
 
+Test guests on Rach2 that only read packages share the host's store through [virtiofs](../tools/etude/virtiofs/Readme.md), with nothing copied; [a guest's own store](guest-store/Readme.md) is a copy of a closure on the guest's disk, for a test that changes its store.
+
 [services(7)](../man/man7/services.7) has the steps to write a service, restrict it, give it a part of the group tree and try a setting, and lists the settings that Rach2's kernel does not carry out. A service that stays goes into a module as `systemd.services.NAME`. [systemd/console.nix](systemd/console.nix) is the smallest system with systemd, a console login and nothing of the desktop, for finding out whether a fault is systemd's or the kernel's:
 
 ```sh
