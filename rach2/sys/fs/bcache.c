@@ -3327,6 +3327,31 @@ void bcache_dirty_entry(struct bbuf *b)
     wb_give();
 }
 
+/* The mark is `wb_lock`'s, and the dirty bit both locks', as in `mark`.
+ * Nothing waits for an `after` by the classes, and a block that orders
+ * name, or that keeps an image, is left, so no wait is cut short. */
+int bcache_settle(struct bbuf *b, uint64_t dirtied)
+{
+    uint32_t flags;
+    int settled;
+
+    if (!b || b->holder != caller_pid()) {
+        k_panic("bcache: hold rule: a settle by a process that does not hold the buffer");
+        return 0;
+    }
+    wb_take();
+    flags = cache_lock();
+    settled = b->dirty && !b->write_failed && !b->discard && b->dirtied == dirtied &&
+              b->order == BCACHE_ORDER_AFTER && !b->version && !ordered(b) && b->need == 0;
+    if (settled) {
+        set_clean(b);
+        b->order = 0;
+    }
+    cache_unlock(flags);
+    wb_give();
+    return settled;
+}
+
 /**
  * Whether the wait on `t`, keyed to block `blk` of `dev`, as it stood at
  * the mark `k`, is not met (`wait_way`). `wb_lock` is held.

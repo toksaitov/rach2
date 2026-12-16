@@ -604,6 +604,87 @@ static void freed_note(struct ext2_mount *em, uint32_t g, uint32_t ino)
 }
 
 /**
+ * Count, for `turn_settle`, the bit of inode `ino` of group `g` just cleared
+ * in the cache, in its bitmap's cache block, which was clean before the
+ * clear when `fresh` is set. A clear into a clean block starts the block's
+ * note, and one into a block whose note has kept the block's count of
+ * marks adds to it; a block whose count changed, written since, or whose
+ * note is lost has none, and keeps its turn (`bit_turn`). Only on a volume
+ * whose block is the cache's, where the cache block holds this bitmap
+ * alone. The caller holds the group's lock, which alone dirties the block,
+ * on a mount that writes back.
+ */
+static void turn_note(struct ext2_mount *em, uint32_t g, uint32_t ino, int fresh)
+{
+    uint32_t blk = bitmap_cache_block(em, g, EXT2_INODE_BITMAP, (ino - 1) % em->ipg);
+    uint64_t dirtied = bcache_dirtied(em->dev, blk);
+    uint32_t flags, k;
+
+    if (em->block_size != BCACHE_BLOCK_BYTES) {
+        return;
+    }
+    flags = spin_lock_irqsave(&em->count_lock);
+    for (k = 0; k < EXT2_FREED && em->turns[k].blk != blk; k++) {
+    }
+    if (k < EXT2_FREED && !fresh && dirtied != 0 && em->turns[k].dirtied == dirtied) {
+        em->turns[k].clears++;
+    } else if (k < EXT2_FREED) {
+        em->turns[k].blk = 0;
+    }
+    if (fresh && dirtied != 0) {
+        if (k == EXT2_FREED) {
+            k = em->turn_next;
+            em->turn_next = (k + 1) % EXT2_FREED;
+        }
+        em->turns[k].blk = blk;
+        em->turns[k].dirtied = dirtied;
+        em->turns[k].clears = 1;
+    }
+    spin_unlock_irqrestore(&em->count_lock, flags);
+}
+
+/**
+ * Mark clean the inode bitmap's cache block `blk`, without a write, once an
+ * allocation has set again the last of the bits a free cleared in it since
+ * it went dirty (`turn_note`, `freed_take`): the block then holds what the
+ * device holds, since the clears were the only changes a bitmap marked
+ * `after` takes (`bit_turn`), so a set may go into it with no write first,
+ * as into any clean block (`bcache_settle`). A file made after a lock file
+ * that a free gave back to the next lock so writes no bitmap. The caller
+ * holds the group's lock, which alone dirties the block.
+ */
+static void turn_settle(struct ext2_mount *em, uint32_t blk)
+{
+    uint64_t dirtied = bcache_dirtied(em->dev, blk);
+    uint32_t flags, k;
+    struct bbuf *b;
+    int last = 0;
+
+    if (dirtied == 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&em->count_lock);
+    for (k = 0; k < EXT2_FREED; k++) {
+        struct ext2_turn *t = &em->turns[k];
+
+        if (t->blk == blk && t->dirtied == dirtied && t->clears > 0) {
+            t->clears--;
+            last = t->clears == 0;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&em->count_lock, flags);
+    if (!last) {
+        return;
+    }
+    b = bcache_get(em->dev, blk);
+    if (b) {
+        (void)bcache_settle(b, dirtied);
+        bcache_release(b);
+    }
+}
+
+/**
  * Find for an allocation in group `g`, whose inode bitmap's cache block
  * `blk` holds a free's cleared bits (`bit_turn`), an inode that a free
  * cleared in it and that the device still holds taken: noted by
@@ -659,7 +740,7 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
                             uint32_t *turn)
 {
     uint8_t *gd = em->gd + g * 32;
-    uint32_t base = g * em->ipg, from = 0, limit = em->ipg, i;
+    uint32_t base = g * em->ipg, from = 0, limit = em->ipg, i, back;
     int rc;
 
     if (ext2_le16(gd + 14) == 0) {
@@ -688,6 +769,7 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
     if (*turn != 0 && !freed_take(em, g, *turn, &i)) {
         return 1;
     }
+    back = *turn;
     *turn = 0;
     rc = ext2_plan_has(em, gd_cache_block(em, g));
     if (rc != 0) {
@@ -699,6 +781,9 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
     rc = bit_write(em, g, EXT2_INODE_BITMAP, i, 1, WRITE_UNFLUSHED);
     if (rc != 0) {
         return rc;
+    }
+    if (back != 0) {
+        turn_settle(em, back);
     }
     LE16_PUT(gd + 14, ext2_le16(gd + 14) - 1);
     if (is_dir) {
@@ -790,7 +875,7 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
     uint32_t g = (ino - 1) / em->ipg;
     uint32_t i = (ino - 1) % em->ipg;
     uint8_t *gd = em->gd + g * 32;
-    int rc;
+    int rc, fresh;
 
     if (ino < em->first_ino || ino > em->inodes) {
         klog(KLOG_WARN, "ext2", "free of inode %d, which is reserved or past the count", (int)ino);
@@ -805,9 +890,11 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
         ext2_group_unlock(em, g);
         return 0;
     }
+    fresh = bcache_order(em->dev, bitmap_cache_block(em, g, EXT2_INODE_BITMAP, i)) == -1;
     rc = bit_clear(em, g, EXT2_INODE_BITMAP, i, ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER);
     if (rc == 0 && !ext2_em_strict(em)) {
         freed_note(em, g, ino);
+        turn_note(em, g, ino, fresh);
     }
     if (rc > 0) {
         ext2_group_unlock(em, g);

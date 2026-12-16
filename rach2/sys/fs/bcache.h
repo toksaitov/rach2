@@ -239,6 +239,22 @@ void bcache_dirty_pointer(struct bbuf *b, uint64_t owner, int level);
 void bcache_dirty_entry(struct bbuf *b);
 
 /**
+ * Mark the held buffer `b` clean without a write: its block went dirty at
+ * the count of marks `dirtied` (`bcache_dirtied`) as an `after`
+ * (`bcache_dirty_ordered`), and every change made to it since has been
+ * undone, so that it holds again what the device holds, as ext2's inode
+ * bitmap does once each bit a free cleared there is set again by an
+ * allocation that took the inode back. An `after` is a block nothing waits
+ * for. A buffer that went dirty at another count, whose last write failed,
+ * that is no `after`, or that carries or keeps orders, an image among them
+ * (`bcache_order_after`), is left as it is.
+ *
+ * @return 1 when `b` is clean and in no place of the order, 0 when it was
+ *         left. Panics when the caller does not hold `b`.
+ */
+int bcache_settle(struct bbuf *b, uint64_t dirtied);
+
+/**
  * Orders: the writes of an operation that must reach the device one after
  * another, kept without a wait.
  *
