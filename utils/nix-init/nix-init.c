@@ -488,6 +488,19 @@ static void need_writable_root(void)
 }
 
 /**
+ * Remove the kernel's /dev/log, a link to where BusyBox's syslogd listens:
+ * systemd makes its own there, to journald's socket, and keeps one it finds,
+ * so every message of syslog(3) would be lost. A failure is said and no more,
+ * since the system comes up without the log.
+ */
+static void free_log_name(void)
+{
+    if (unlink("/dev/log") != 0 && errno != ENOENT) {
+        fprintf(stderr, "nix-init: /dev/log stays: %s\n", strerror(errno));
+    }
+}
+
+/**
  * Check the root, the record, the store and the generation, make the root in
  * memory when the generation asks for one, then the early mounts and the
  * binds, and become the generation's /init. As any process but 1 it changes
@@ -518,6 +531,7 @@ int main(int argc, char **argv)
     mount_tmpfs("/run", MS_NOSUID | MS_NODEV | MS_STRICTATIME, "mode=755,size=25%");
     mount_tmpfs("/run/keys", MS_NOSUID | MS_NODEV, "mode=750");
     bind(DATA_HOME, "/home");
+    free_log_name();
     start(init, argv);
     return 1;
 }

@@ -1,14 +1,17 @@
-/* Exercise cgroup device programs in a disposable RAM boot and power off. */
+/* Exercise the BPF programs of a cgroup, of devices and of packets, and
+ * their maps in a disposable RAM boot and power off. */
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -28,6 +31,15 @@
 #define BPF_OBJ_GET_INFO_BY_FD 15
 #define BPF_PROG_QUERY         16
 #define BPF_MAP_CREATE         0
+#define BPF_MAP_LOOKUP_ELEM    1
+#define BPF_MAP_UPDATE_ELEM    2
+#define MAP_ARRAY              2
+#define MAP_LPM                11
+#define MAP_NO_PREALLOC        1
+#define MAP_NOEXIST            1
+#define MAP_EXIST              2
+#define BPF_INET_INGRESS       0
+#define BPF_INET_EGRESS        1
 #define TYPE_CGROUP_SKB        8
 #define TYPE_CGROUP_DEVICE     15
 #define BPF_CGROUP_DEVICE      6
@@ -63,6 +75,12 @@ struct insn {
 #define EXIT   0x95
 #define STXW   0x63
 #define CALL   0x85
+#define LDDW   0x18
+#define STW    0x62
+#define XADDDW 0xdb
+#define ADD64K 0x07
+#define OR32K  0x44
+#define JEQK   0x15
 
 struct load_attr {
     uint32_t type, cnt;
@@ -83,6 +101,15 @@ struct query_attr {
     uint64_t ids;
     uint32_t cnt, pad;
     uint64_t pflags, link_ids, link_flags, revision;
+};
+
+struct map_attr {
+    uint32_t type, key, value, entries, flags, rest[7];
+};
+
+struct elem_attr {
+    uint32_t fd, pad;
+    uint64_t key, value, flags;
 };
 
 struct id_attr {
@@ -120,14 +147,15 @@ static long bpf(int cmd, void *attr, unsigned int size)
     return rc < 0 ? -errno : rc;
 }
 
-/** Load a device program. Return its descriptor or the negative errno, with
- * the checker's message in log when given. */
-static int load(const struct insn *insns, unsigned int n, char *log, unsigned int cap)
+/** Load a program of the given type. Return its descriptor or the negative
+ * errno, with the checker's message in log when given. */
+static int load_as(uint32_t type, const struct insn *insns, unsigned int n, char *log,
+                   unsigned int cap)
 {
     struct load_attr a;
 
     memset(&a, 0, sizeof(a));
-    a.type = TYPE_CGROUP_DEVICE;
+    a.type = type;
     a.cnt = n;
     a.insns = (uintptr_t)insns;
     a.license = (uintptr_t)"MIT";
@@ -138,6 +166,12 @@ static int load(const struct insn *insns, unsigned int n, char *log, unsigned in
     }
     strcpy(a.name, "devcheck");
     return (int)bpf(BPF_PROG_LOAD, &a, sizeof(a));
+}
+
+/** Load a device program. */
+static int load(const struct insn *insns, unsigned int n, char *log, unsigned int cap)
+{
+    return load_as(TYPE_CGROUP_DEVICE, insns, n, log, cap);
 }
 
 /** Load the program runc makes for one rule, "c MAJOR:MINOR rw", with the
@@ -173,18 +207,25 @@ static int group_fd(const char *path)
     return fd;
 }
 
-/** Attach or detach a program. Return 0 or the negative errno. */
-static long attach(int cmd, int group, int prog, unsigned int flags, int replace)
+/** Attach or detach a program of an attach type. Return 0 or the negative
+ * errno. */
+static long attach_as(uint32_t type, int cmd, int group, int prog, unsigned int flags, int replace)
 {
     struct attach_attr a;
 
     memset(&a, 0, sizeof(a));
     a.target = (uint32_t)group;
     a.prog = (uint32_t)prog;
-    a.type = BPF_CGROUP_DEVICE;
+    a.type = type;
     a.flags = flags;
     a.replace = (uint32_t)replace;
     return bpf(cmd, &a, sizeof(a));
+}
+
+/** Attach or detach a device program. */
+static long attach(int cmd, int group, int prog, unsigned int flags, int replace)
+{
+    return attach_as(BPF_CGROUP_DEVICE, cmd, group, prog, flags, replace);
 }
 
 /** Query a group's programs, as runc does, with room for 64 ids. Return the
@@ -301,8 +342,8 @@ static void check_refusals(void)
     check(load(two, 2, NULL, 0) == -EINVAL, "refuse a return of 2");
     check(load(wild, 2, NULL, 0) == -EACCES, "refuse a load through an unset register");
     check(load(past, 3, NULL, 0) == -EACCES, "refuse a load past the context");
-    check(load(store, 3, NULL, 0) == -EINVAL, "refuse a store");
-    check(load(call, 2, NULL, 0) == -EINVAL, "refuse a helper call");
+    check(load(store, 3, NULL, 0) == -EACCES, "refuse a store to the context");
+    check(load(call, 2, NULL, 0) == -EACCES, "refuse a lookup in other than a map");
     check(load(leak, 2, NULL, 0) == -EACCES, "refuse a return of the context");
     check(load(open_end, 1, NULL, 0) == -EINVAL, "refuse a program without an exit");
     check(load(sel, 4, NULL, 0) == -EACCES, "refuse an unset R0 on one path");
@@ -311,12 +352,301 @@ static void check_refusals(void)
               memchr(log, 0, sizeof(log)) != NULL,
           "write the reason to the log");
     memset(&a, 0, sizeof(a));
-    a.type = TYPE_CGROUP_SKB;
+    a.type = 1;
     a.cnt = 2;
     a.insns = (uintptr_t)two;
     a.license = (uintptr_t)"GPL";
     check(bpf(BPF_PROG_LOAD, &a, sizeof(a)) == -EINVAL, "refuse another program type");
-    check(bpf(BPF_MAP_CREATE, &a, sizeof(a)) == -EINVAL, "refuse a map");
+}
+
+/** Make a map. Return its descriptor or the negative errno. */
+static int map_make(uint32_t type, uint32_t key, uint32_t entries, uint32_t flags)
+{
+    struct map_attr a;
+
+    memset(&a, 0, sizeof(a));
+    a.type = type;
+    a.key = key;
+    a.value = 8;
+    a.entries = entries;
+    a.flags = flags;
+    return (int)bpf(BPF_MAP_CREATE, &a, sizeof(a));
+}
+
+/** Look a key up in a map, or update it. Return 0 or the negative errno. */
+static long elem(int cmd, int map, const void *key, uint64_t *value, uint64_t flags)
+{
+    struct elem_attr a;
+
+    memset(&a, 0, sizeof(a));
+    a.fd = (uint32_t)map;
+    a.key = (uintptr_t)key;
+    a.value = (uintptr_t)value;
+    a.flags = flags;
+    return bpf(cmd, &a, sizeof(a));
+}
+
+/** A trie's key: the first `bits` bits of an IPv4 address. */
+struct prefix {
+    uint32_t bits;
+    uint8_t addr[4];
+};
+
+/** Give a prefix of a trie a value. Return 0 or the negative errno. */
+static long prefix_put(int map, uint32_t bits, uint32_t addr, uint64_t value, uint64_t flags)
+{
+    struct prefix key;
+
+    addr = htonl(addr);
+    key.bits = bits;
+    memcpy(key.addr, &addr, 4);
+    return elem(BPF_MAP_UPDATE_ELEM, map, &key, &value, flags);
+}
+
+/** The value of the longest prefix of an address in a trie, or the negative
+ * errno. */
+static long prefix_get(int map, uint32_t addr)
+{
+    struct prefix key;
+    uint64_t value = 0;
+    long rc;
+
+    addr = htonl(addr);
+    key.bits = 32;
+    memcpy(key.addr, &addr, 4);
+    rc = elem(BPF_MAP_LOOKUP_ELEM, map, &key, &value, 0);
+    return rc ? rc : (long)value;
+}
+
+/** An array keeps its values, and a trie answers with its longest prefix. */
+static void check_maps(void)
+{
+    uint32_t index = 1;
+    uint64_t value = 7;
+    int array, trie;
+
+    check(map_make(1, 4, 2, 0) == -EINVAL, "refuse a map of another type");
+    check(map_make(MAP_ARRAY, 8, 2, 0) == -EINVAL, "refuse an array with a long key");
+    check(map_make(MAP_LPM, 8, 2, 0) == -EINVAL, "refuse a trie without its flag");
+    array = map_make(MAP_ARRAY, 4, 2, 0);
+    check(array >= 0, "make an array");
+    check(elem(BPF_MAP_LOOKUP_ELEM, array, &index, &value, 0) == 0 && value == 0,
+          "an array starts with zeros");
+    value = 0x1122334455667788ull;
+    check(elem(BPF_MAP_UPDATE_ELEM, array, &index, &value, 0) == 0, "update an array");
+    check(elem(BPF_MAP_UPDATE_ELEM, array, &index, &value, MAP_NOEXIST) == -EEXIST,
+          "an array's entries exist");
+    value = 0;
+    check(elem(BPF_MAP_LOOKUP_ELEM, array, &index, &value, 0) == 0 &&
+              value == 0x1122334455667788ull,
+          "read an array's value back");
+    index = 2;
+    check(elem(BPF_MAP_LOOKUP_ELEM, array, &index, &value, 0) == -ENOENT, "look past an array");
+    check(elem(BPF_MAP_UPDATE_ELEM, array, &index, &value, 0) == -E2BIG, "write past an array");
+    close(array);
+
+    trie = map_make(MAP_LPM, 8, 6, MAP_NO_PREALLOC);
+    check(trie >= 0, "make a trie");
+    check(prefix_get(trie, 0x0a010203) == -ENOENT, "an empty trie has no prefix");
+    check(prefix_put(trie, 24, 0x0a010200, 24, 0) == 0 &&
+              prefix_put(trie, 8, 0x0a000000, 8, 0) == 0 &&
+              prefix_put(trie, 16, 0x0a010000, 16, 0) == 0 &&
+              prefix_put(trie, 32, 0x0a010203, 32, 0) == 0 &&
+              prefix_put(trie, 9, 0xc0800000, 9, 0) == 0,
+          "add prefixes in no order");
+    check(prefix_get(trie, 0x0a010203) == 32 && prefix_get(trie, 0x0a010204) == 24 &&
+              prefix_get(trie, 0x0a010304) == 16 && prefix_get(trie, 0x0a020304) == 8 &&
+              prefix_get(trie, 0xc0ffffff) == 9,
+          "find the longest prefix");
+    check(prefix_get(trie, 0xc07fffff) == -ENOENT && prefix_get(trie, 0x0b000000) == -ENOENT,
+          "find no prefix");
+    check(prefix_put(trie, 8, 0x0a000000, 88, MAP_NOEXIST) == -EEXIST &&
+              prefix_put(trie, 7, 0x0a000000, 7, MAP_EXIST) == -ENOENT &&
+              prefix_put(trie, 33, 0x0a000000, 7, 0) == -EINVAL,
+          "refuse an update");
+    check(prefix_put(trie, 8, 0x0a000000, 88, MAP_EXIST) == 0 && prefix_get(trie, 0x0a020304) == 88,
+          "change a prefix's value");
+    check(prefix_put(trie, 0, 0, 1, 0) == 0 && prefix_get(trie, 0x0b000000) == 1,
+          "add the default");
+    check(prefix_put(trie, 20, 0x0a000000, 20, 0) == -ENOSPC, "fill the trie");
+    close(trie);
+}
+
+/**
+ * Load systemd's packet filter: refuse a packet whose address at `off` of
+ * the IPv4 header is in `trie`, and count in `array` the packets and bytes
+ * of the others.
+ */
+static int load_filter(int trie, int array, int off)
+{
+    const struct insn p[] = {
+        I(MOV64X, 6, 1, 0, 0),     I(LDXW, 7, 6, 16, 0),   I(MOV32K, 8, 0, 0, 0),
+        I(JNEK, 7, 0, 14, 0x0008), I(MOV64X, 1, 6, 0, 0),  I(MOV32K, 2, 0, 0, off),
+        I(MOV64X, 3, 10, 0, 0),    I(ADD64K, 3, 0, 0, -4), I(MOV32K, 4, 0, 0, 4),
+        I(CALL, 0, 0, 0, 26),      I(LDDW, 1, 1, 0, trie), I(0, 0, 0, 0, 0),
+        I(MOV64X, 2, 10, 0, 0),    I(ADD64K, 2, 0, 0, -8), I(STW, 2, 0, 0, 32),
+        I(CALL, 0, 0, 0, 1),       I(JEQK, 0, 0, 1, 0),    I(OR32K, 8, 0, 0, 2),
+        I(MOV64K, 0, 0, 0, 1),     I(JNEK, 8, 0, 1, 2),    I(MOV64K, 0, 0, 0, 0),
+        I(JEQK, 0, 0, 21, 0),      I(MOV64K, 0, 0, 0, 0),  I(STXW, 10, 0, -4, 0),
+        I(MOV64X, 2, 10, 0, 0),    I(ADD64K, 2, 0, 0, -4), I(LDDW, 1, 1, 0, array),
+        I(0, 0, 0, 0, 0),          I(CALL, 0, 0, 0, 1),    I(JEQK, 0, 0, 2, 0),
+        I(MOV64K, 1, 0, 0, 1),     I(XADDDW, 0, 1, 0, 0),  I(MOV64K, 0, 0, 0, 1),
+        I(STXW, 10, 0, -4, 0),     I(MOV64X, 2, 10, 0, 0), I(ADD64K, 2, 0, 0, -4),
+        I(LDDW, 1, 1, 0, array),   I(0, 0, 0, 0, 0),       I(CALL, 0, 0, 0, 1),
+        I(JEQK, 0, 0, 2, 0),       I(LDXW, 1, 6, 0, 0),    I(XADDDW, 0, 1, 0, 0),
+        I(MOV64K, 0, 0, 0, 1),     I(EXIT, 0, 0, 0, 0),
+    };
+
+    return load_as(TYPE_CGROUP_SKB, p, sizeof(p) / sizeof(p[0]), NULL, 0);
+}
+
+/** The checker refuses a program of packets that misuses a map or the
+ * stack. */
+static void check_map_refusals(int array)
+{
+    const struct insn unproved[] = {
+        I(STW, 10, 0, -4, 0),    I(MOV64X, 2, 10, 0, 0), I(ADD64K, 2, 0, 0, -4),
+        I(LDDW, 1, 1, 0, array), I(0, 0, 0, 0, 0),       I(CALL, 0, 0, 0, 1),
+        I(LDXW, 1, 0, 0, 0),     I(MOV64K, 0, 0, 0, 1),  I(EXIT, 0, 0, 0, 0)};
+    const struct insn unwritten[] = {
+        I(MOV64X, 2, 10, 0, 0), I(ADD64K, 2, 0, 0, -4), I(LDDW, 1, 1, 0, array), I(0, 0, 0, 0, 0),
+        I(CALL, 0, 0, 0, 1),    I(MOV64K, 0, 0, 0, 1),  I(EXIT, 0, 0, 0, 0)};
+    const struct insn past[] = {I(STW, 10, 0, -4, 0),   I(MOV64X, 2, 10, 0, 0),
+                                I(ADD64K, 2, 0, 0, -4), I(LDDW, 1, 1, 0, array),
+                                I(0, 0, 0, 0, 0),       I(CALL, 0, 0, 0, 1),
+                                I(JEQK, 0, 0, 1, 0),    I(LDXW, 1, 0, 8, 0),
+                                I(MOV64K, 0, 0, 0, 1),  I(EXIT, 0, 0, 0, 0)};
+    const struct insn below[] = {I(STW, 10, 0, -516, 0), I(MOV64K, 0, 0, 0, 1),
+                                 I(EXIT, 0, 0, 0, 0)};
+    const struct insn above[] = {I(STW, 10, 0, 0, 0), I(MOV64K, 0, 0, 0, 1), I(EXIT, 0, 0, 0, 0)};
+    const struct insn middle[] = {I(MOV64K, 0, 0, 0, 1), I(JEQK, 0, 0, 1, 1), I(LDDW, 1, 0, 0, 5),
+                                  I(0, 0, 0, 0, 0), I(EXIT, 0, 0, 0, 0)};
+    const struct insn no_map[] = {I(LDDW, 1, 1, 0, 0), I(0, 0, 0, 0, 0), I(MOV64K, 0, 0, 0, 1),
+                                  I(EXIT, 0, 0, 0, 0)};
+
+    check(load_as(TYPE_CGROUP_SKB, unproved, 9, NULL, 0) == -EACCES,
+          "refuse a lookup's answer not compared with 0");
+    check(load_as(TYPE_CGROUP_SKB, unwritten, 7, NULL, 0) == -EACCES, "refuse a key not written");
+    check(load_as(TYPE_CGROUP_SKB, past, 10, NULL, 0) == -EACCES, "refuse a load past a value");
+    check(load_as(TYPE_CGROUP_SKB, below, 3, NULL, 0) == -EACCES, "refuse a store below the stack");
+    check(load_as(TYPE_CGROUP_SKB, above, 3, NULL, 0) == -EACCES, "refuse a store above the stack");
+    check(load_as(TYPE_CGROUP_SKB, middle, 5, NULL, 0) == -EINVAL, "refuse a jump into a constant");
+    check(load_as(TYPE_CGROUP_SKB, no_map, 4, NULL, 0) == -EINVAL, "refuse a map that is a file");
+}
+
+/** Send one byte by UDP from `from` to `to`, both in 127/8, at `port`. Return
+ * 0 or the negative errno. */
+static int send_udp(uint32_t from, uint32_t to, uint16_t port)
+{
+    struct sockaddr_in a;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0), rc = 0;
+
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(from);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        return -errno;
+    }
+    a.sin_addr.s_addr = htonl(to);
+    a.sin_port = port;
+    if (sendto(fd, "x", 1, 0, (struct sockaddr *)&a, sizeof(a)) != 1) {
+        rc = -errno;
+    }
+    close(fd);
+    return rc;
+}
+
+/** In the group the programs judge: send past the filter, then make a
+ * socket, whose port goes to `out`, and report who sent what reached it. */
+static int packet_child(int in, int out)
+{
+    struct sockaddr_in a;
+    socklen_t len = sizeof(a);
+    int fd;
+    char c;
+
+    if (read(in, &c, 1) != 1) {
+        return 2;
+    }
+    if (send_udp(0x7f000001, 0x7f000002, htons(9)) != -EPERM) {
+        return 3;
+    }
+    if (send_udp(0x7f000001, 0x7f000001, htons(9)) != 0) {
+        return 4;
+    }
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x7f000001);
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, len) != 0 ||
+        getsockname(fd, (struct sockaddr *)&a, &len) != 0 || write(out, &a.sin_port, 2) != 2) {
+        return 5;
+    }
+    if (recvfrom(fd, &c, 1, 0, (struct sockaddr *)&a, &len) != 1) {
+        return 6;
+    }
+    return a.sin_addr.s_addr == htonl(0x7f000003) ? 0 : 7;
+}
+
+/** The packets of a group's sockets are judged and counted by its programs,
+ * and those of other groups are not. */
+static void check_packets(int group)
+{
+    int trie = map_make(MAP_LPM, 8, 4, MAP_NO_PREALLOC), sent = map_make(MAP_ARRAY, 4, 2, 0);
+    int got = map_make(MAP_ARRAY, 4, 2, 0), egress, ingress, down[2], up[2], fd, status;
+    uint32_t packets = 0, bytes = 1;
+    uint64_t value;
+    uint16_t port;
+    char pid[16];
+    pid_t child;
+
+    check(trie >= 0 && sent >= 0 && got >= 0, "make the filter's maps");
+    check_map_refusals(sent);
+    check(prefix_put(trie, 32, 0x7f000002, 1, 0) == 0, "deny 127.0.0.2");
+    egress = load_filter(trie, sent, 16);
+    ingress = load_filter(trie, got, 12);
+    check(egress >= 0 && ingress >= 0, "load systemd's filter");
+    check(attach(BPF_PROG_ATTACH, group, egress, F_ALLOW_MULTI, -1) == -EINVAL,
+          "refuse a packet program for devices");
+    check(attach_as(BPF_INET_EGRESS, BPF_PROG_ATTACH, group, egress, F_ALLOW_MULTI, -1) == 0 &&
+              attach_as(BPF_INET_INGRESS, BPF_PROG_ATTACH, group, ingress, F_ALLOW_MULTI, -1) == 0,
+          "attach the filter");
+    close(trie);
+    check(pipe(down) == 0 && pipe(up) == 0, "pipe");
+    child = fork();
+    check(child >= 0, "fork the group's process");
+    if (child == 0) {
+        _exit(packet_child(down[0], up[1]));
+    }
+    snprintf(pid, sizeof(pid), "%d\n", (int)child);
+    fd = open(CTR "/cgroup.procs", O_WRONLY);
+    check(fd >= 0 && write(fd, pid, strlen(pid)) == (ssize_t)strlen(pid), "move the process");
+    close(fd);
+    close(up[1]);
+    check(write(down[1], "g", 1) == 1, "start the process");
+    if (read(up[0], &port, 2) == 2) {
+        check(send_udp(0x7f000002, 0x7f000001, port) == 0, "the root group sends from 127.0.0.2");
+        check(send_udp(0x7f000003, 0x7f000001, port) == 0, "and from 127.0.0.3");
+    }
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status), "reap the process");
+    errno = WEXITSTATUS(status);
+    check(errno == 0, "the process sends and receives by the filter");
+    check(elem(BPF_MAP_LOOKUP_ELEM, sent, &packets, &value, 0) == 0 && value == 1 &&
+              elem(BPF_MAP_LOOKUP_ELEM, sent, &bytes, &value, 0) == 0 && value == 29,
+          "count what it sent");
+    check(elem(BPF_MAP_LOOKUP_ELEM, got, &packets, &value, 0) == 0 && value == 1 &&
+              elem(BPF_MAP_LOOKUP_ELEM, got, &bytes, &value, 0) == 0 && value == 29,
+          "count what it was given");
+    check(attach_as(BPF_INET_EGRESS, BPF_PROG_DETACH, group, egress, 0, -1) == 0 &&
+              attach_as(BPF_INET_INGRESS, BPF_PROG_DETACH, group, ingress, 0, -1) == 0,
+          "detach the filter");
+    close(down[0]);
+    close(down[1]);
+    close(up[0]);
+    close(egress);
+    close(ingress);
+    close(sent);
+    close(got);
 }
 
 /** An unprivileged caller may not load, attach or query. */
@@ -409,6 +739,10 @@ int main(int argc, char **argv)
     sub = group_fd(SUB);
     check(query(ctr, 0, NULL, &flags) == 0 && flags == 0, "an empty group has no programs");
     check_unprivileged(ctr);
+    check_maps();
+    dprintf(1, "devbpf: maps passed\n");
+    check_packets(ctr);
+    dprintf(1, "devbpf: packets passed\n");
 
     /* runc's probe for replacement: a replace descriptor of -1 is EBADF. */
     deny = load_deny();

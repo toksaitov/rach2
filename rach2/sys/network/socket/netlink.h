@@ -61,7 +61,8 @@ struct netdev_link_args;
  * `ss` lists sockets with: for AF_INET the TCP, UDP or raw sockets in the
  * states asked for, as `struct inet_diag_msg`, the raw ones with their
  * protocol; for AF_UNIX the local sockets, as `struct unix_diag_msg` with the
- * name, the peer, the queues and the owner when asked; and for AF_INET6 none.
+ * name, the peer, the queues and the owner when asked, or the one whose
+ * inode number the request gives; and for AF_INET6 none.
  * Another family or protocol is answered with ENOENT, which is what Linux
  * answers when no module handles it, and a filter's bytecode is not run:
  * `ss` judges each socket by its filter again.

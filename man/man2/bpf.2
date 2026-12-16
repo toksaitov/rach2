@@ -3,7 +3,7 @@
 .Os
 .Sh NAME
 .Nm bpf
-.Nd load and attach the device programs of a cgroup
+.Nd load and attach the device and packet programs of a cgroup
 .Sh SYNOPSIS
 .In linux/bpf.h
 .In sys/syscall.h
@@ -12,16 +12,29 @@
 .Fn syscall SYS_bpf "int cmd" "union bpf_attr *attr" "unsigned int size"
 .Sh DESCRIPTION
 .Fn bpf
-loads eBPF programs of the type
+loads eBPF programs and attaches them to groups of the cgroup v2
+hierarchy, as container runtimes and systemd do to limit what a group may
+use.
+Programs of the type
 .Dv BPF_PROG_TYPE_CGROUP_DEVICE
-and attaches them to groups of the cgroup v2 hierarchy, as container
-runtimes and systemd do to limit the devices a group may use.
+judge devices.
 Every open of a device and every
 .Xr mknod 2
 of one asks the programs that judge the caller's group, and each must
 answer 1 for the access to go ahead; one that answers 0 makes the call
 fail with
 .Er EPERM .
+.Pp
+Programs of the type
+.Dv BPF_PROG_TYPE_CGROUP_SKB
+judge packets.
+Every IPv4 and IPv6 datagram and segment that a socket sends, or would be
+given, asks the programs that judge the group its maker was in when it
+made the socket; an accepted connection has its listener's group.
+A refused send fails with
+.Er EPERM ,
+except that TCP drops the segment and sends it again later, and a refused
+arrival is dropped.
 .Pp
 .Fa attr
 points at
@@ -33,7 +46,7 @@ Each command needs, as on Linux,
 .Dv CAP_BPF
 or
 .Dv CAP_SYS_ADMIN
-to load,
+to load a program or make a map,
 .Dv CAP_NET_ADMIN
 or
 .Dv CAP_SYS_ADMIN
@@ -42,6 +55,28 @@ to load, attach, detach and query, and
 to open a program by its id or list the ids, each held in the first user
 namespace.
 .Bl -tag -width "BPF_OBJ_GET_INFO_BY_FD"
+.It Dv BPF_MAP_CREATE
+makes a map, which programs and processes share, and returns a new
+close-on-exec descriptor of it.
+Its type is
+.Dv BPF_MAP_TYPE_ARRAY ,
+with a key of 4 bytes, the index, and values that start as 0, or
+.Dv BPF_MAP_TYPE_LPM_TRIE ,
+made with the flag
+.Dv BPF_F_NO_PREALLOC ,
+whose key is the length of a prefix in bits and then up to 256 bytes of
+address.
+A value has at most 64 KiB and an array at most 4 MiB.
+.It Dv BPF_MAP_LOOKUP_ELEM
+copies the value of a key from the map, a trie's that of the longest
+prefix the key begins with.
+.It Dv BPF_MAP_UPDATE_ELEM
+gives a key its value, with the flag
+.Dv BPF_ANY ,
+.Dv BPF_NOEXIST
+for a key the map has not, or
+.Dv BPF_EXIST
+for one it has.
 .It Dv BPF_PROG_LOAD
 checks the program and returns a new close-on-exec descriptor of it.
 The license may be any string and the name up to 15 letters, digits,
@@ -56,7 +91,11 @@ attaches the program
 names to the group whose directory
 .Fa target_fd
 has open, for
-.Dv BPF_CGROUP_DEVICE .
+.Dv BPF_CGROUP_DEVICE ,
+or for a program of packets
+.Dv BPF_CGROUP_INET_INGRESS
+or
+.Dv BPF_CGROUP_INET_EGRESS .
 Its flags are 0, which lets no group below attach a program,
 .Dv BPF_F_ALLOW_OVERRIDE ,
 whose program a group below may replace with its own, or
@@ -68,7 +107,7 @@ With
 puts the program in the place of the one
 .Fa replace_bpf_fd
 names.
-All the programs of one group share one set of flags.
+All the programs of one group and attach type share one set of flags.
 .It Dv BPF_PROG_DETACH
 detaches the program
 .Fa attach_bpf_fd
@@ -96,7 +135,7 @@ it, the time of the load and, for a caller with
 its instructions.
 .El
 .Pp
-A program runs on Linux's
+A device program runs on Linux's
 .Vt struct bpf_cgroup_dev_ctx :
 the access in the high half of the first word,
 .Dv BPF_DEVCG_ACC_MKNOD ,
@@ -105,21 +144,40 @@ and
 .Dv BPF_DEVCG_ACC_WRITE ,
 and in the low half the type, 1 for a block device and 2 for a character
 device; then the major and the minor.
-The checker accepts loads of these fields through the context pointer the
-program starts with in R1, the ALU operations other than multiplication,
-division, modulo and byte swaps, forward jumps and exit, the
-instructions the device programs of runc and systemd use.
-It refuses a program that reaches an instruction by no path, jumps back
-or out of the program, reads a register no path has set, changes,
-compares or returns the context pointer, reads past the context, or may
-return other than 0 or 1.
 .Pp
-A program lives while a descriptor or a group holds it.
+A packet program runs on Linux's
+.Vt struct __sk_buff ,
+of which it may read
+.Fa len ,
+the bytes from the IP header on, and
+.Fa protocol ,
+the EtherType in network order; it copies the packet's bytes to its stack
+with
+.Fn bpf_skb_load_bytes .
+The IP header it sees holds the version, the length, the protocol and the
+addresses, and 0 in its other fields.
+.Pp
+The checker accepts loads of these fields through the context pointer the
+program starts with in R1, loads and stores of the 512 bytes of stack
+below R10 and of a map's value, an atomic addition to such a value,
+.Fn bpf_map_lookup_elem ,
+the ALU operations other than multiplication, division, modulo and byte
+swaps, forward jumps and exit, the instructions the programs of runc and
+systemd use.
+It refuses a program that reaches an instruction by no path, jumps back
+or out of the program, reads a register or a word of the stack no path
+has set, moves a pointer by other than a constant or out of what it
+points to, stores, compares or returns one, uses a lookup's answer before
+comparing it with 0, or may return other than 0 or 1.
+.Pp
+A program lives while a descriptor or a group holds it, and a map while a
+descriptor or a program does.
 A group below inherits the programs of the groups above as the effective
 list gives them, and neither
 .Xr execve 2
 nor a change of user changes what a process may open.
 .Sh RETURN VALUES
+.Dv BPF_MAP_CREATE ,
 .Dv BPF_PROG_LOAD
 and
 .Dv BPF_PROG_GET_FD_BY_ID
@@ -131,37 +189,44 @@ is set.
 .Bl -tag -width Er
 .It Bq Er E2BIG
 The attribute or the information is longer than a page or not zero past
-what the kernel knows, the program has more than 4096 instructions, or
-the group holds 64 programs.
+what the kernel knows, the program has more than 4096 instructions, the
+group holds 64 programs, a map would pass its limit, or an update's index
+is past an array's end.
 .It Bq Er EACCES
-The checker refused a register or context access.
+The checker refused a register, context, stack or map access.
 .It Bq Er EBADF
 A descriptor is not open, or the target is not a directory of the cgroup2
 file system.
 .It Bq Er EBADFD
 .Dv BPF_OBJ_GET_INFO_BY_FD
 was given a descriptor that is not open.
+.It Bq Er EEXIST
+.Dv BPF_MAP_UPDATE_ELEM
+with
+.Dv BPF_NOEXIST
+found the key.
 .It Bq Er EFAULT
 An address points outside the caller's memory.
 .It Bq Er EINVAL
-The command, program type, attach type or a flag is not one the call
+The command, program type, map type or size, attach type or a flag is not one the call
 takes, a field that must be zero is not, the checker refused an
-instruction, a descriptor names something other than a program, the
+instruction, a descriptor names something other than a program or a map, the
 program is attached to the group already, or
 .Dv BPF_PROG_DETACH
 with
 .Dv BPF_F_ALLOW_MULTI
 named no program.
 .It Bq Er ENOENT
-The group was removed, it holds no program to detach or replace, or no
-program has the id.
+The group was removed, it holds no program to detach or replace, no
+program has the id, or the map has no such key.
 .It Bq Er ENOMEM
-The kernel had no memory for the program.
+The kernel had no memory for the program or the map.
 .It Bq Er ENOSPC
 .Dv BPF_PROG_QUERY
 found more programs than
 .Fa prog_cnt
 has room for; the first ones were copied.
+Or a trie is full.
 .It Bq Er EPERM
 The caller lacks the capability, a group above holds a program that does
 not let this group attach one, or the group's programs were attached with
@@ -173,8 +238,8 @@ other flags.
 .Xr cgroup2 5
 .Sh STANDARDS
 Linux.
-Rach2 takes only the commands and the program type above: maps, the other
-program types, links, BTF and pinning answer
+Rach2 takes only the commands, program types and map types above: the
+others, links, BTF and pinning answer
 .Er EINVAL .
 A program's tag is the start of the SHA-256 of its instructions, where
 Linux takes SHA-1.

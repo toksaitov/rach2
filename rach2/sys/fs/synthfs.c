@@ -125,7 +125,7 @@ static void synth_copy_name(struct vpath *vp, struct comp c)
 #define CPU_ROW(n)    {"cpu/" #n, 0xF01u + (n), 0, SYNTH_ROW_CPU},
 
 /* The directories of /dev (synthfs.h). The inodes of those of /dev itself
- * follow /dev/log's, 4, below devfs's table from 16; those of /dev/cpu are
+ * are from 5, below devfs's table from 16; those of /dev/cpu are
  * from 0xF00, above the table's and the disk nodes' last and below the
  * slaves of /dev/pts, from 0x1000 (devfs.h has the whole layout). One row
  * for each of the NR_CPUS processors. /dev/net, which holds the tap device,
@@ -1128,6 +1128,7 @@ static int synth_global_file(struct comp name)
                  {"audio", VNODE_PROC_AUDIO},
                  {"usb", VNODE_PROC_USB},
                  {"filesystems", VNODE_PROC_FILESYSTEMS},
+                 {"devices", VNODE_PROC_DEVICES},
 #ifdef RACH2_LOCKDEP
                  {"lockdep", VNODE_PROC_LOCKDEP},
                  {"lockdep_stats", VNODE_PROC_LOCKDEP_STATS},
@@ -2563,10 +2564,6 @@ static int synth_classify_dev(const struct comp *c, int n, struct vpath *vp)
         return synth_classify_dev_dir(row, c + 2, n - 2, vp);
     }
     if (synth_classify_dev_fd(c, n, vp)) {
-        return vp->kind;
-    }
-    if (comp_eq(c[1], "log")) {
-        vp->kind = n == 2 ? VNODE_DEV_LINK : VNODE_ENOTDIR;
         return vp->kind;
     }
     vp->kind = n == 2 ? VNODE_DEV : VNODE_ENOTDIR;

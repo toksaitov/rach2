@@ -8,6 +8,7 @@
 #include "../klog.h"
 #include "../syscall.h"
 #include "devfs.h"
+#include "kmsg.h"
 #include "procfs.h"
 #include "synthfs.h"
 #include "sysfs_dev.h"
@@ -2004,6 +2005,9 @@ static const struct file_ops grubcore_ops = {
     dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, dev_grubcore_close, NULL, NULL, 0};
 static const struct file_ops bootpart_ops = {
     dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, dev_bootpart_close, NULL, NULL, 0};
+/* /dev/kmsg's are kmsg.c's. */
+static const struct file_ops kmsg_ops = {kmsg_read,  kmsg_write, kmsg_poll,   kmsg_ioctl,
+                                         kmsg_close, NULL,       kmsg_llseek, 0};
 static const struct file_ops bootlog_ops = {
     dev_bootlog_read, dev_sink_write, dev_poll, dev_ioctl, NULL, NULL, NULL, 0};
 static const struct file_ops diskwin_ops = {dev_disk_read,  dev_disk_write, dev_poll, dev_ioctl,
@@ -2092,6 +2096,7 @@ static const struct devfs_entry dev_table[] = {{"mem", 1, 1, 0, 0640, &mem_ops},
                                                {"full", 1, 7, 1, 0666, &full_ops},
                                                {"random", 1, 8, 0, 0666, &rand_ops},
                                                {"urandom", 1, 9, 0, 0666, &rand_ops},
+                                               {"kmsg", 1, 11, 0, 0644, &kmsg_ops},
                                                {"console", 5, 1, 0, 0666, NULL},
                                                {"tty", 5, 0, 0, 0666, NULL},
                                                {"ptmx", 5, 2, 0, 0666, NULL},
@@ -2727,14 +2732,17 @@ static void devfs_note_open(const struct devfs_entry *dev, fd_entry_t *e)
 
 /**
  * Give the descriptor e of the device dev the state of its own open: the
- * sound device's, an event device's, the radio simulator's, the radio
- * switches' or a registered node's (`devfs_node.open`). Returns 0, at once
- * for a device with no such state, or the open's negative errno.
+ * sound device's, the log's, an event device's, the radio simulator's, the
+ * radio switches' or a registered node's (`devfs_node.open`). Returns 0, at
+ * once for a device with no such state, or the open's negative errno.
  */
 static int32_t devfs_open_state(const struct devfs_entry *dev, fd_entry_t *e, int flags)
 {
     if (dev->ops == &dsp_ops) {
         return dspdev_open(e, flags);
+    }
+    if (dev->ops == &kmsg_ops) {
+        return kmsg_open(e, flags);
     }
     if (dev->ops == &wsim_ops) {
         return wsim_open(e);

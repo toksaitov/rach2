@@ -55,6 +55,7 @@
 #include "fs/exfat.h"
 #include "fs/ext2.h"
 #include "fs/devfs.h"
+#include "fs/kmsg.h"
 #include "fs/fuse/device.h"
 #include "fs/devtree.h"
 #include "fs/synthfs.h"
@@ -2069,8 +2070,8 @@ static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
  * lock, to a pty master, under the pair's lock (`pty_master_writev`), or
  * to a pipe end as one write
  * (`pipe_writev`), a Unix socket as one send (`unix_writev`), a tap as
- * one frame (`tap_writev`), or /dev/fuse as one reply
- * (`fuse_device_writev`).
+ * one frame (`tap_writev`), /dev/kmsg as one record (`kmsg_writev`), or
+ * /dev/fuse as one reply (`fuse_device_writev`).
  * `entry` is held and open for writing, and `count` is in
  * range. Return the bytes written or an import, allocation or write error. */
 static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
@@ -2098,6 +2099,8 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
             rc = pty_master_writev(entry, iov, count);
         } else if (entry->type == FD_TYPE_UNIX) {
             rc = unix_writev(entry, iov, count, (uint32_t)rc);
+        } else if (kmsg_is(entry)) {
+            rc = kmsg_writev(iov, count);
         } else {
             rc = pipe_writev(entry, iov, count);
         }
@@ -2117,10 +2120,11 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
  * pty master import the vector once and hold their write lock across it,
  * as Linux's tty_write holds atomic_write_lock over its iterator, and a
  * pipe end takes it as one write, as Linux's
- * `pipe_write` takes it; a Unix socket sends the vector as one send, as
- * Linux's sock_write_iter does, and /dev/fuse takes it as one reply, as
- * Linux's fuse_dev_write does (`writev_whole`). Otherwise elements are
- * written in order (`writev_elements`). The vector is checked whole first
+ * `pipe_write` takes it; /dev/kmsg makes one record of it; a Unix socket
+ * sends the vector as one send, as Linux's sock_write_iter does, and
+ * /dev/fuse takes it as one reply, as Linux's fuse_dev_write does
+ * (`writev_whole`). Otherwise elements are written in order
+ * (`writev_elements`). The vector is checked whole first
  * (`iov_import`), and its total cut at MAX_RW_COUNT. The descriptor is
  * checked before the count and the vector, as Linux tests FMODE_WRITE
  * first, and a vector of no bytes then returns 0 without a write
@@ -2149,7 +2153,7 @@ static long writev(int fd, uintptr_t iov_user, int iovcnt)
     entry = fd_get(current_proc->fds, fd);
     if (entry && (entry->type == FD_TYPE_PTM || entry->type == FD_TYPE_UNIX || pipe_is(entry) ||
                   tap_is(entry) || fuse_device_is(entry) || entry->type == FD_TYPE_CONSOLE ||
-                  pty_slave_tty(entry))) {
+                  pty_slave_tty(entry) || kmsg_is(entry))) {
         return writev_whole(entry, iov_user, iovcnt);
     }
     if (iov_mount_file(entry)) {
@@ -4059,8 +4063,8 @@ static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
 /**
  * open(2) of /proc/PID/fd/N, which /dev/fd/N, /dev/stdin, /dev/stdout and
- * /dev/stderr are for the caller, following the link to what the descriptor
- * is open on, as Linux does. A file or directory is opened again
+ * /dev/stderr are for the caller, following the link to what the descriptor is
+ * open on, as Linux does. A file or directory is opened again
  * (`proc_fd_reopen`), with its description held across the sleeps of that
  * open, since another thread may close the descriptor meanwhile, and so are
  * a device of /dev (`proc_fd_reopen_device`) and a file of /proc, /sys or
@@ -4290,6 +4294,7 @@ static int32_t synth_open(const struct vpath *vp, int flags)
     case VNODE_PROC_AUDIO:
     case VNODE_PROC_USB:
     case VNODE_PROC_FILESYSTEMS:
+    case VNODE_PROC_DEVICES:
     case VNODE_PROC_IRQ_FILE:
     case VNODE_PROC_INTERRUPTS:
     case VNODE_PROC_CONSOLE:
@@ -4562,8 +4567,6 @@ static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, 
     }
     return 0;
 }
-
-static int synth_is_link(const struct vpath *vp);
 
 /**
  * Whether `name` is the literal `lit`, byte for byte.
@@ -5587,6 +5590,7 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
 }
 
 static int synth_is_block(const struct vpath *vp);
+static int synth_is_link(const struct vpath *vp);
 
 /**
  * The open of the synthetic node `vp` a resolution arrived at, for
@@ -11182,9 +11186,6 @@ int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino)
     return rc;
 }
 
-/* /dev/log's inode, below the slaves' and /dev's directories' (synthfs.c). */
-#define DEV_LOG_INO 4u
-
 /* The slaves' inodes, N below PTY_KERNEL_INDEX, end below the first of
  * devfs's registry (devfs.h). */
 typedef char pts_ino_fits[PTS_INO_BASE + PTY_KERNEL_INDEX <= DEVFS_INO_SLOT_BASE ? 1 : -1];
@@ -11576,6 +11577,8 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         return synth_proc_stat(kst, procfs_ino_loop());
     case VNODE_PROC_FILESYSTEMS:
         return synth_proc_stat(kst, procfs_ino_filesystems());
+    case VNODE_PROC_DEVICES:
+        return synth_proc_stat(kst, procfs_ino_devices());
     case VNODE_PROC_INTERRUPTS:
         return synth_proc_stat(kst, procfs_ino_interrupts());
     case VNODE_PROC_CONSOLE:
@@ -11702,12 +11705,6 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         }
         return proc_fd_link_stat(vp, rpid, kst);
     }
-    case VNODE_DEV_LINK:
-        kst->st_dev = DEVFS_FSID;
-        kst->st_mode = 0120777; /* S_IFLNK | 0777 */
-        kst->st_ino = DEV_LOG_INO;
-        kst->st_size = (int64_t)k_strlen(SYNTH_DEV_LOG_TARGET);
-        return 0;
     case VNODE_PTS_DIR:
         kst->st_dev = pts_dev(vp->view.pts);
         kst->st_mode = S_IFDIR | 0755;
@@ -12417,9 +12414,8 @@ static int user_path_empty(const char __user *upath);
  * "/task/" and the calling thread's; a process's exe, cwd and root, its
  * namespace links, and its descriptors' links, which ttyname reads and
  * which are -EACCES to a caller that may not read the process's
- * descriptors; a /sys device link, relative as Linux writes it; and
- * /dev/log. A process that has exited, or a device that is gone, is
- * -ENOENT.
+ * descriptors; and a /sys device link, relative as Linux writes it. A
+ * process that has exited, or a device that is gone, is -ENOENT.
  *
  * A NULL buffer or a size of 0 is -EINVAL, and so is a node that is not a
  * link. A path that named a directory by its end, `dir`, follows a final
@@ -12494,9 +12490,6 @@ static int synth_readlink(const struct vpath *vp, char *link)
                     : procfs_readlink_dir(pid, kind == VNODE_PROC_ROOT, link, VFS_PATH_MAX);
     } else if (kind == VNODE_SYS_LINK) {
         n = synth_sys_readlink(vp, link, VFS_PATH_MAX);
-    } else if (kind == VNODE_DEV_LINK) {
-        n = (int)k_strlen(SYNTH_DEV_LOG_TARGET);
-        k_memcpy(link, SYNTH_DEV_LOG_TARGET, (uint32_t)n);
     } else {
         n = -EINVAL;
     }
@@ -12721,8 +12714,8 @@ long sys_readlinkat(isr_params_t *params)
 }
 
 /** Whether the synthetic node `vp` is a link when not followed, by the mode
- * `synth_stat` gives it: a /proc link, a /sys device link, /dev/log or a
- * link made under /dev. */
+ * `synth_stat` gives it: a /proc link, a /sys device link or a link made
+ * under /dev. */
 static int synth_is_link(const struct vpath *vp)
 {
     struct kstat lst;
@@ -12996,7 +12989,7 @@ static uint32_t statfs_magic_for(int kind, int pts)
         return STATFS_MAGIC_DEVPTS;
     }
     if (kind == VNODE_DEV_DIR || kind == VNODE_DEV || kind == VNODE_PTS_DIR || kind == VNODE_PTS ||
-        kind == VNODE_DEV_LINK || kind == VNODE_DEV_SUBDIR || kind == VNODE_DEV_MADE) {
+        kind == VNODE_DEV_SUBDIR || kind == VNODE_DEV_MADE) {
         return STATFS_MAGIC_DEVFS;
     }
     if (kind == VNODE_KRFFS) {
@@ -13383,6 +13376,33 @@ static void fstat_synth(fd_entry_t *entry, struct kstat *kst)
     }
 }
 
+/** The name under /dev of the device `entry` is open on, the console's
+ * two, /dev/console and /dev/tty, among them; NULL for one on no device. */
+static const char *fd_dev_name(fd_entry_t *entry)
+{
+    if (entry->type == FD_TYPE_CONSOLE) {
+        return !entry->ofd || entry->ofd->tty_console ? "console" : "tty";
+    }
+    return entry->type == FD_TYPE_DEVICE ? devfs_fd_name(entry) : NULL;
+}
+
+/** Fill `kst`, zeroed with the boot times, for the console's descriptor
+ * `entry`: what a stat of its node under /dev gives. */
+static void fstat_console(fd_entry_t *entry, struct kstat *kst)
+{
+    const char *name = fd_dev_name(entry);
+    uint32_t mode = 020666, rdev = 0, ino = 0; /* S_IFCHR | 0666 */
+
+    (void)devfs_stat(name, &mode, &rdev, &ino);
+    (void)devfs_owner(name, &kst->st_uid, &kst->st_gid);
+    kst->st_mode = mode;
+    kst->st_nlink = 1;
+    kst->st_blksize = 4096;
+    kst->st_dev = DEVFS_FSID;
+    kst->st_rdev = rdev;
+    kst->st_ino = ino;
+}
+
 /**
  * Fill `kst` with the attributes of what the descriptor `entry` is open on,
  * for fstat64, for fstatat64 and statx with AT_EMPTY_PATH, and for a
@@ -13510,14 +13530,7 @@ static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst)
             kst->st_mode = 0100644; /* S_IFREG | 0644 */
         }
     } else if (entry->type == FD_TYPE_CONSOLE) {
-        uint32_t cmode = 0, crdev = 0, cino = 0;
-        (void)devfs_stat("console", &cmode, &crdev, &cino);
-        kst->st_mode = 020666; /* S_IFCHR | 0666 */
-        kst->st_nlink = 1;
-        kst->st_blksize = 4096;
-        kst->st_dev = DEVFS_FSID;
-        kst->st_rdev = crdev;
-        kst->st_ino = cino;
+        fstat_console(entry, kst);
     } else if (entry->type == FD_TYPE_SYNTH_DIR || entry->type == FD_TYPE_SYNTH_PATH) {
         fstat_synth(entry, kst);
     } else if (entry->type == FD_TYPE_PTS) {
@@ -15902,8 +15915,9 @@ long sys_fchmodat2(isr_params_t *params)
  * fchmod of the descriptor `entry` when it is on no file of a file system:
  * a pty slave stores the bits on the pty under the owner-or-root rule
  * (-EBADF when the pty is gone), a directory made under /dev on the entry
- * (`chmod_made`), and any other has fixed metadata, which root's request
- * leaves as it is and anyone else's is -EPERM.
+ * (`chmod_made`), a device on its node (`chmod_dev`), and any other has
+ * fixed metadata, which root's request leaves as it is and anyone else's is
+ * -EPERM.
  */
 static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
 {
@@ -15913,8 +15927,8 @@ static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
     if (synth_fd_made(entry)) {
         return chmod_made(synth_fd_made(entry), mode);
     }
-    if (entry->type == FD_TYPE_DEVICE && devfs_fd_name(entry)) {
-        return chmod_dev(devfs_fd_name(entry), mode);
+    if (fd_dev_name(entry)) {
+        return chmod_dev(fd_dev_name(entry), mode);
     }
     if (entry->type == FD_TYPE_PTS) {
         struct pts_node *pt = pts_node_at(pty_slave_index(entry));
@@ -16206,9 +16220,10 @@ long sys_fchown(isr_params_t *params)
 /**
  * chown_fd of a descriptor on no file of a file system: a /dev or /proc
  * node opened with O_PATH by `chown_synth`, a /proc/PID/fd/N link so opened
- * by `chown_proc_link`, a directory made under /dev by `chown_made`, a pty
- * slave on the pty (`chown_pty`), -EBADF when the pty is gone, and every
- * other kind with the fixed owner its fstat gives (`chown_fixed`).
+ * by `chown_proc_link`, a directory made under /dev by `chown_made`, a
+ * device by `chown_dev`, a pty slave on the pty (`chown_pty`), -EBADF when
+ * the pty is gone, and every other kind with the fixed owner its fstat gives
+ * (`chown_fixed`).
  */
 static int32_t chown_fd_synth(fd_entry_t *entry, uint32_t uid, uint32_t gid)
 {
@@ -16229,8 +16244,8 @@ static int32_t chown_fd_synth(fd_entry_t *entry, uint32_t uid, uint32_t gid)
     if (synth_fd_made(entry)) {
         return chown_made(synth_fd_made(entry), uid, gid);
     }
-    if (entry->type == FD_TYPE_DEVICE && devfs_fd_name(entry)) {
-        return chown_dev(devfs_fd_name(entry), uid, gid);
+    if (fd_dev_name(entry)) {
+        return chown_dev(fd_dev_name(entry), uid, gid);
     }
     if (entry->type == FD_TYPE_PTS) {
         struct pts_node *pt = pts_node_at(pty_slave_index(entry));
@@ -23020,8 +23035,8 @@ static int synth_sysvipc_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype
 
 /** The `n`th entry of /dev past "." and "..", as `synth_dirent_at` lists
  * it: the named mounts on the caller's mount namespace's /dev, the system's
- * or its copy, `log`, the descriptors' links, the directories of synthfs's
- * table present now and the devices of devfs. */
+ * or its copy, the descriptors' links, the directories of synthfs's table
+ * present now and the devices of devfs. */
 static int synth_dev_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype)
 {
     const struct vfs_mount *dev = vfs_mount_seen_as(vfs_mount_at(1), 0);
@@ -23041,13 +23056,6 @@ static int synth_dev_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype)
         return 1;
     }
     n -= named;
-    if (n == 0) {
-        k_strncpy(name, "log", 31);
-        *ino = DEV_LOG_INO;
-        *dtype = DT_LNK;
-        return 1;
-    }
-    n--;
     if (n < 4) {
         static const char *const fdnames[] = {"fd", "stdin", "stdout", "stderr"};
         struct kstat fst;
@@ -23175,7 +23183,8 @@ static const struct {
                           {"console", procfs_ino_console, DT_REG},
                           {"audio", procfs_ino_audio, DT_REG},
                           {"interrupts", procfs_ino_interrupts, DT_REG},
-                          {"filesystems", procfs_ino_filesystems, DT_REG}};
+                          {"filesystems", procfs_ino_filesystems, DT_REG},
+                          {"devices", procfs_ino_devices, DT_REG}};
 
 /**
  * List /proc/asound, `card` -1, whose cards file is there always and a

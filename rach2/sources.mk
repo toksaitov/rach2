@@ -92,6 +92,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/ext2_file.c \
     sys/fs/ext2xattr.c \
     sys/fs/ext2_acl.c \
+    sys/fs/posixacl.c \
     sys/block/mbr.c \
     sys/block/gpt.c \
     sys/block/usbdisk.c \
@@ -189,6 +190,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/tmpfs.c \
     sys/fs/pathbuf.c \
     sys/fs/devfs.c \
+    sys/fs/kmsg.c \
     sys/fs/devtree.c \
     sys/fs/synthfs.c \
     sys/fs/synthopt.c \

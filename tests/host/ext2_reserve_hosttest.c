@@ -37,6 +37,7 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
 #include "fs/ext2_dir.c"
 #include "fs/ext2_file.c"
 #include "fs/ext2_acl.c"
+#include "fs/posixacl.c"
 
 extern int memcmp(const void *a, const void *b, unsigned long size);
 extern int printf(const char *format, ...);

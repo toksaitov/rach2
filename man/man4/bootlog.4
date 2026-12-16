@@ -34,7 +34,9 @@ for a read in progress and moves the offset on from where the read left
 it, as Linux holds a file's position lock.
 The
 .Xr dmesg 1
-script reads this device.
+script reads this device;
+.Xr kmsg 4
+gives the same log a record at a time.
 .Ss Screen log level
 .Pa /dev/screenlog
 controls which kernel records appear on the screen.
@@ -103,4 +105,5 @@ Major 240, minor 37; mode 0600.
 .Sh SEE ALSO
 .Xr dmesg 1 ,
 .Xr console 4 ,
+.Xr kmsg 4 ,
 .Xr proc 5

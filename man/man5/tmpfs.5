@@ -154,9 +154,11 @@ and
 .Li security.
 namespaces, as
 .Xr getxattr 2
-gives them, in the order they were made; the
+gives them, in the order they were made, and the two names of the
 .Li system.
-namespace, Linux's POSIX ACLs, fails with
+namespace that are POSIX ACLs, whose default ones take the place of the umask
+for what is made in their directory.
+Any other name fails with
 .Er EOPNOTSUPP .
 .Sh EXAMPLES
 As root:

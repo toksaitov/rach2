@@ -157,6 +157,7 @@
 #define PROCFS_INO_SLABINFO      0x11Du
 #define PROCFS_INO_SWAPS         0x11Eu
 #define PROCFS_INO_LOCKS         0x11Fu
+#define PROCFS_INO_DEVICES       0x120u
 #define PROCFS_INO_NET           0x120u /* and the other files of /proc/net after it, by slot */
 #define PROCFS_INO_ACPI          0x1F0u /* /proc/acpi */
 #define PROCFS_INO_ACPI_CALL     0x1F1u
@@ -226,6 +227,7 @@ static const struct procfs_global procfs_globals[] = {
     {VNODE_PROC_AUDIO, SYNTH_PROC_AUDIO, PROCFS_INO_AUDIO},
     {VNODE_PROC_USB, SYNTH_PROC_USB, PROCFS_INO_USB},
     {VNODE_PROC_FILESYSTEMS, SYNTH_PROC_FILESYSTEMS, PROCFS_INO_FILESYSTEMS},
+    {VNODE_PROC_DEVICES, SYNTH_PROC_DEVICES, PROCFS_INO_DEVICES},
     {VNODE_PROC_LOOP, SYNTH_PROC_LOOP, PROCFS_INO_LOOP},
     {VNODE_PROC_INTERRUPTS, SYNTH_PROC_INTERRUPTS, PROCFS_INO_INTERRUPTS},
     {VNODE_PROC_CONSOLE, SYNTH_PROC_CONSOLE, PROCFS_INO_CONSOLE}};
@@ -3586,6 +3588,8 @@ static const char *procfs_global_fd_path(int origin)
         return "/proc/usb";
     case SYNTH_PROC_FILESYSTEMS:
         return "/proc/filesystems";
+    case SYNTH_PROC_DEVICES:
+        return "/proc/devices";
     case SYNTH_PROC_LOOP:
         return "/proc/loop";
     case SYNTH_PROC_INTERRUPTS:
@@ -4141,6 +4145,11 @@ uint32_t procfs_ino_loop(void)
 uint32_t procfs_ino_filesystems(void)
 {
     return PROCFS_INO_FILESYSTEMS;
+}
+
+uint32_t procfs_ino_devices(void)
+{
+    return PROCFS_INO_DEVICES;
 }
 
 uint32_t procfs_ino_interrupts(void)
@@ -5698,24 +5707,28 @@ uint32_t procfs_mount_id(const struct vfs_mount *m)
     return (uint32_t)(vfs_mount_index(m) + 1);
 }
 
+/** Whether the files of the synthetic mount `m` are of device `dev`. */
+static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
+{
+    if (m->type == &vfs_devpts_type) {
+        return pts_dev(vfs_synth_view(m)->pts) == dev;
+    }
+    return (m->type == &vfs_devfs_type && dev == DEVFS_FSID) ||
+           (m->type == &vfs_procfs_type && dev == PROCFS_FSID) ||
+           (m->type == &vfs_sysfs_type && dev == SYSFS_FSID);
+}
+
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
 {
-    const struct vfs_type *type = dev == DEVFS_FSID    ? &vfs_devfs_type
-                                  : dev == PROCFS_FSID ? &vfs_procfs_type
-                                  : dev == SYSFS_FSID  ? &vfs_sysfs_type
-                                                       : NULL;
     int j;
 
-    if (!type) {
-        return 0;
-    }
-    if (hint && hint->type == type) {
+    if (hint && synth_mount_of(hint, dev)) {
         return procfs_mount_id(hint);
     }
     for (j = 0; j < vfs_mount_slots(); j++) {
         const struct vfs_mount *m = vfs_mount_at(j);
 
-        if (m && m->type == type && vfs_mount_seen(m)) {
+        if (m && synth_mount_of(m, dev) && vfs_mount_seen(m)) {
             return (uint32_t)j + 1u;
         }
     }
@@ -6244,6 +6257,76 @@ static int procfs_gen_filesystems(struct procfs_text *t)
         ap_str(t, name);
         ap_ch(t, '\n');
     }
+    return t->nomem ? -1 : t->len;
+}
+
+/* The names Linux's drivers register the majors of character devices
+ * under, a terminal's one by one. 240 is this kernel's own, and the other
+ * majors from 234 to 254 are virtio consoles' ports (virtio_console.c). */
+static const struct {
+    uint16_t major;
+    const char *name;
+} procfs_char_majors[] = {
+    {1, "mem"},       {5, "/dev/tty"}, {5, "/dev/console"}, {5, "/dev/ptmx"}, {10, "misc"},
+    {13, "input"},    {14, "sound"},   {81, "video4linux"}, {89, "i2c"},      {136, "pts"},
+    {202, "cpu/msr"}, {226, "drm"},    {229, "hvc"},        {239, "aux"},     {240, "rach2"},
+    {242, "vfio"},    {254, "rtc"},
+};
+
+/** Append the line of the major `major` named `name`, as Linux's
+ * chrdev_show and blkdev_show write it: the number in three columns. */
+static void ap_major(struct procfs_text *t, uint32_t major, const char *name)
+{
+    ap_str(t, major < 10 ? "  " : major < 100 ? " " : "");
+    ap_int(t, (int)major);
+    ap_ch(t, ' ');
+    ap_str(t, name);
+    ap_ch(t, '\n');
+}
+
+/** Note the major of one character device (`devfs_each_char`) in the bits
+ * at `arg`. */
+static void procfs_major_met(const char *name, uint32_t major, uint32_t minor, void *arg)
+{
+    (void)name;
+    (void)minor;
+    if (major < 256) {
+        ((uint8_t *)arg)[major / 8] |= (uint8_t)(1u << (major % 8));
+    }
+}
+
+/** Render /proc/devices: the majors of the character devices /dev has and
+ * of the terminals of /dev/pts, then those of the block devices, each with
+ * its driver's name, by which systemd's DeviceAllow= names a class. */
+static int procfs_gen_devices(struct procfs_text *t)
+{
+    uint8_t met[32];
+    uint32_t major;
+    unsigned int i;
+
+    k_memset(met, 0, sizeof(met));
+    devfs_each_char(procfs_major_met, met);
+    procfs_major_met(NULL, 136, 0, met);
+    ap_str(t, "Character devices:\n");
+    for (major = 0; major < 256; major++) {
+        int named = 0;
+
+        if (!(met[major / 8] & (1u << (major % 8)))) {
+            continue;
+        }
+        for (i = 0; i < sizeof(procfs_char_majors) / sizeof(procfs_char_majors[0]); i++) {
+            if (procfs_char_majors[i].major == major) {
+                ap_major(t, major, procfs_char_majors[i].name);
+                named = 1;
+            }
+        }
+        if (!named) {
+            ap_major(t, major, "virtio-portsdev");
+        }
+    }
+    ap_str(t, "\nBlock devices:\n");
+    ap_major(t, 7, "loop");
+    ap_major(t, 240, "disk");
     return t->nomem ? -1 : t->len;
 }
 
@@ -12988,7 +13071,8 @@ static int procfs_needs_pid(int kind)
         VNODE_PROC_NET_ARP,       VNODE_PROC_NET_TCP,     VNODE_PROC_NET_FILE,
         VNODE_PROC_IRQ_FILE,      VNODE_SYS_FILE,         VNODE_PROC_SYSVIPC,
         VNODE_PROC_ACPI_CALL,     VNODE_PROC_FS_LOCKWAIT, VNODE_PROC_LOCKDEP,
-        VNODE_PROC_LOCKDEP_STATS, VNODE_PROC_ASOUND,      VNODE_PROC_BUS_INPUT};
+        VNODE_PROC_LOCKDEP_STATS, VNODE_PROC_ASOUND,      VNODE_PROC_BUS_INPUT,
+        VNODE_PROC_DEVICES};
     uint32_t i;
 
     for (i = 0; i < sizeof(global) / sizeof(global[0]); i++) {
@@ -13073,6 +13157,8 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
         len = procfs_gen_console(t);
     } else if (vp->kind == VNODE_PROC_FILESYSTEMS) {
         len = procfs_gen_filesystems(t);
+    } else if (vp->kind == VNODE_PROC_DEVICES) {
+        len = procfs_gen_devices(t);
     } else if (vp->kind == VNODE_PROC_NET_ROUTE) {
         len = procfs_gen_netroute(t);
     } else if (vp->kind == VNODE_PROC_NET_ARP) {

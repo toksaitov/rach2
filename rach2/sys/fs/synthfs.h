@@ -42,6 +42,7 @@ enum vnode_kind {
     VNODE_PROC_NET_ARP,       /* /proc/net/arp: the address cache */
     VNODE_PROC_NET_TCP,       /* /proc/net/tcp: the connection pool */
     VNODE_PROC_FILESYSTEMS,   /* /proc/filesystems: what mount(2) accepts */
+    VNODE_PROC_DEVICES,       /* /proc/devices: the major numbers in use */
     VNODE_PROC_LOOP,          /* /proc/loop: the files attached to devices */
     VNODE_PROC_INTERRUPTS,    /* /proc/interrupts: the count on each vector */
     VNODE_PROC_CONSOLE,       /* /proc/console: the serial receive path's counters */
@@ -64,7 +65,6 @@ enum vnode_kind {
     VNODE_PROC_SLABINFO,      /* /proc/slabinfo: the kernel heap's size classes */
     VNODE_PROC_SWAPS,         /* /proc/swaps: the swap areas, of which there are none */
     VNODE_PROC_LOCKS,         /* /proc/locks: the advisory file locks held */
-    VNODE_DEV_LINK,           /* /dev/log: a link to the syslog daemon's socket */
     VNODE_PROC_SYSVIPC_DIR,   /* /proc/sysvipc: the System V objects' directory */
     VNODE_PROC_SYSVIPC,       /* /proc/sysvipc/{shm,sem,msg}, by `procfile` */
     VNODE_PROC_NET_STAT_DIR,  /* /proc/net/stat: the route and ARP counters' directory */
@@ -204,6 +204,7 @@ const char *synth_ns_name(int kind);
 /* /proc/<pid>/autogroup, the id and nice value of the process's session
  * group, whose nice value a write sets. */
 #define SYNTH_PROC_AUTOGROUP     78
+#define SYNTH_PROC_DEVICES       79
 
 /* The pid of /proc/self and /dev/fd, which procfs takes as the caller's
  * (`procfs_resolve_pid`), and the tid of /proc/thread-self, which it takes
@@ -944,12 +945,6 @@ void synth_sys_path(int node, int key, char *out, int cap);
  * writes it. Its length, or -ENOENT for a device or a target that is gone.
  * Both readlink(2) and the path walk read a /sys link through it. */
 int synth_sys_readlink(const struct vpath *vp, char *out, int cap);
-
-/* The target of /dev/log, where a syslog daemon binds its socket: a
- * directory every system image has writable, as systemd's /dev/log leads
- * under /run. BusyBox's syslogd follows the link before it binds, and a
- * client's connect and send follow it to the socket. */
-#define SYNTH_DEV_LOG_TARGET "/var/run/log"
 
 /* Whether a classified kind is a node of /dev, /proc or /sys. */
 #define VNODE_IS_SYNTH(kind) ((kind) != VNODE_KRFFS)

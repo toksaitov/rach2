@@ -1,6 +1,6 @@
 # The cgroup controllers
 
-The controllers put limits on the groups of [the cgroup hierarchy](../cgroup/Readme.md). `cpu` shares the processors by weight and caps a group's time. `memory` charges each group the user frames its processes hold and ends a victim inside a group at its limit. `pids` refuses a fork past a group's count of threads. `cgroup.freeze` keeps a group's threads out of user mode until the group is thawed. They give container runtimes and systemd the files they write. The device programs a group runs at each open are in [their own component](../device-bpf/Readme.md).
+The controllers put limits on the groups of [the cgroup hierarchy](../cgroup/Readme.md). `cpu` shares the processors by weight and caps a group's time. `memory` charges each group the user frames its processes hold and ends a victim inside a group at its limit. `pids` refuses a fork past a group's count of threads. `cgroup.freeze` keeps a group's threads out of user mode until the group is thawed. They give container runtimes and systemd the files they write. The BPF programs that judge a group's device opens and its packets are in [their own component](../device-bpf/Readme.md).
 
 ## Interfaces
 

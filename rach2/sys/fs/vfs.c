@@ -6759,7 +6759,7 @@ static int synth_dev_getattr(const struct vpath *vp, struct vfs_stat *st)
 
 /** The `getattr` of the synthetic types, what the resolver needs of a node:
  * whether it is a directory or a link it follows, /proc/<pid>/exe, cwd and
- * root, /dev/log and a link made under /dev, and the mode the search rule
+ * root, and a link made under /dev, and the mode the search rule
  * reads (a device's and its directory's own, `synth_dev_getattr`, 0555
  * under /proc and /sys, root's, and an entry's own mode and owner made under
  * /dev, which is -ENOENT once it is removed). /proc/self and
@@ -6792,8 +6792,7 @@ static int synth_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
         st->mode = 0120000u | 0777u;
     } else if (synth_dir_kind(kind)) {
         st->mode = VFS_S_IFDIR | 0555u;
-    } else if (kind == VNODE_PROC_EXE || kind == VNODE_PROC_CWD || kind == VNODE_PROC_ROOT ||
-               kind == VNODE_DEV_LINK) {
+    } else if (kind == VNODE_PROC_EXE || kind == VNODE_PROC_CWD || kind == VNODE_PROC_ROOT) {
         st->mode = 0120000u | 0777u;
     } else {
         st->mode = VFS_S_IFREG | 0444u;
@@ -6803,17 +6802,16 @@ static int synth_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 }
 
 /** The `readlink` of the synthetic types, the target of a link as text:
- * /proc/self's and /proc/thread-self's (`procfs_readlink_self`); /dev/log's,
- * fixed; a link's made
- * under /dev, as it was written; a /sys link's, a driver's as kernfs writes
- * it or a device's fixed one (`synth_sys_readlink`);
+ * /proc/self's and /proc/thread-self's (`procfs_readlink_self`); a link's
+ * made under /dev, as it was written; a /sys link's, a driver's as kernfs
+ * writes it or a device's fixed one (`synth_sys_readlink`);
  * /proc/<pid>/exe's, the path of the program the process
  * runs (`procfs_readlink_exe`); and /proc/<pid>/cwd's and root's, the paths
  * of its directories (`procfs_readlink_dir`). -ENOENT for a process that is
  * gone, -EINVAL for a node that is no link. The resolver goes on from exe's
  * program file itself (`walk_exe`), from the directories of cwd and root
- * themselves (`walk_object`), and from the text of /dev/log, and readlink(2)
- * reads the text through procfs. */
+ * themselves (`walk_object`), and readlink(2) reads the text through
+ * procfs. */
 static int synth_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
     const struct synth_node *sn = node;
@@ -6827,13 +6825,6 @@ static int synth_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t
     }
     if (sn->vp.kind == VNODE_SYS_LINK) {
         return synth_sys_readlink(&sn->vp, buf, (int)cap);
-    }
-    if (sn->vp.kind == VNODE_DEV_LINK) {
-        uint32_t n = (uint32_t)k_strlen(SYNTH_DEV_LOG_TARGET);
-
-        n = n < cap ? n : cap;
-        k_memcpy(buf, SYNTH_DEV_LOG_TARGET, n);
-        return (int)n;
     }
     if (synth_self_link(&sn->vp)) {
         return procfs_readlink_self(&sn->vp, buf, (int)cap);
@@ -8049,20 +8040,27 @@ static int resolve_fd_path(const struct vfs_ref *start, const char *path, int fl
 }
 
 /** Walk to the place `at`, with the flags of `resolve_fd_path` and its
- * answers; a descriptor's own number is taken as a link of /proc to it
- * is. */
+ * answers; a descriptor's own number is taken as a link of /proc to it is.
+ * No path is walked for one, so the stamp a walk would leave with the thread
+ * is the sequence from before the object was taken. */
 static int place_walk(const struct vfs_place *at, int flags, struct vfs_ref *ref,
                       struct walk_record *record, struct fd_walk *fw)
 {
     struct vfs_ref object;
+    uint64_t seq;
     int rc;
 
     if (at->path) {
         return resolve_fd_path(NULL, at->path, flags | (at->nofollow ? VFS_WALK_NOFOLLOW : 0), ref,
                                record, fw);
     }
+    vfs_seq_wait(&seq);
     rc = procfs_own_fd_ref(at->fd, &object, fw->path, fd_how(flags), &fw->kept);
-    return rc != 0 ? rc : fd_walk_end(&object, flags, ref, fw);
+    if (rc == 0) {
+        rc = fd_walk_end(&object, flags, ref, fw);
+    }
+    vfs_stamp_set(seq, 1);
+    return rc;
 }
 
 int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_path,

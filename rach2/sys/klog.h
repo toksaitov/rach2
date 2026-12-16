@@ -72,6 +72,11 @@
  */
 void klog(int level, const char *subsystem, const char *format, ...);
 
+/** Deliver `text`, which a program wrote (/dev/kmsg), as a record of its
+ * own with no subsystem. `prio` is syslog's number, the facility times
+ * eight plus the level, 0 to 7, and the record carries it whole. */
+void klog_user(uint32_t prio, const char *text);
+
 /** As `klog`, with the arguments in `ap`, which the call consumes. */
 void klog_v(int level, const char *subsystem, const char *format, va_list ap);
 
@@ -195,6 +200,19 @@ uint32_t klog_clamp(uint32_t at);
  * when `*at` is the end.
  */
 uint32_t klog_read_from(char *buf, uint32_t cap, uint32_t *at);
+
+/**
+ * Copy the record that begins at the byte `*at`, whose sequence number is
+ * `*seq`, into the KLOG_RECORD_MAX bytes at `buf`, with its newline, and
+ * move both to the next. Returns its length, 0 when `*at` is the end, or -1
+ * when the ring has dropped it, with both moved to the oldest held.
+ */
+int klog_record(char *buf, uint32_t *at, uint32_t *seq);
+
+/** Set `*at` and `*seq` to the place and the sequence number, counted from 0
+ * at the boot, of the first record held that begins at the byte `to` or
+ * past it, or to the end's. */
+void klog_seek(uint32_t to, uint32_t *at, uint32_t *seq);
 
 /**
  * Let the next record go to every destination at once, even inside another

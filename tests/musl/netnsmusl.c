@@ -12,9 +12,9 @@
  * failed part does not stop the next:
  *
  * `ns-tun`: TUNSETIFF in the child makes vpn0, which the child finds by
- * if_nametoindex, its link dump and /proc/net/dev, beside its `lo` and
- * without the first namespace's eth0. The first namespace does not see it,
- * and makes a vpn0 of its own.
+ * if_nametoindex, its link dump, /proc/net/dev and /sys/class/net, beside
+ * its `lo` and without the first namespace's eth0. The first namespace does
+ * not see it, and makes a vpn0 of its own.
  *
  * `ns-addr`: the child gives vpn0 10.77.0.1/24 and sets it up; its address
  * dump has the address and the first namespace's does not.
@@ -514,6 +514,10 @@ static const char *child_tun(int *fd, int *index)
     }
     if (!file_has("/proc/net/dev", "vpn0:") || file_has("/proc/net/dev", "eth0:")) {
         return "the child's /proc/net/dev did not list vpn0 without eth0";
+    }
+    if (!file_has("/proc/net/dev", "lo:") || access("/sys/class/net/vpn0", F_OK) != 0 ||
+        access("/sys/class/net/lo", F_OK) != 0 || access("/sys/class/net/eth0", F_OK) == 0) {
+        return "the child's lo was not in /proc/net/dev and /sys/class/net beside vpn0";
     }
     return 0;
 }

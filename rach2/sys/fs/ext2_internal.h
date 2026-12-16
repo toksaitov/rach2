@@ -70,6 +70,7 @@
 
 #include "ext2.h"
 #include "ext2xattr.h"
+#include "posixacl.h"
 #include "../arch/arch.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
@@ -785,27 +786,6 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
 int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                 const char *newname);
 
-/* One entry of a POSIX ACL in memory, Linux's `struct posix_acl_entry`. */
-struct ext2_acl_entry {
-    uint32_t tag;  /* ACL_USER_OBJ to ACL_OTHER, Linux's values */
-    uint32_t perm; /* 4 read, 2 write, 1 execute */
-    uint32_t id;   /* the kernel's user or group id of a named entry */
-};
-
-/* A POSIX ACL in memory: `count` entries at `e`, from the heap; none when
- * `count` is 0. */
-struct ext2_acl {
-    uint32_t count;
-    struct ext2_acl_entry *e;
-};
-
-/* The ACLs a new inode takes from its directory's default ACL
- * (`ext2_acl_inherit`), each empty for none. */
-struct ext2_acl_new {
-    struct ext2_acl access;
-    struct ext2_acl dflt;
-};
-
 /* ext2.c: the attribute block of a node, for the ACLs */
 
 /** Read the value of the entry `name` of index `index` of node `n` into
@@ -823,9 +803,6 @@ int ext2_attr_set(struct vfs_mount *mnt, struct ext2_node *n, int index,
 
 /* ext2_acl.c */
 
-/** The name index of the ACL whose full attribute name is `name`, or 0 for
- * a name that is not an ACL's, or for NULL. */
-int ext2_acl_index(const char *name);
 /** getxattr, setxattr and removexattr of the ACL of `index` of node `n`,
  * as Linux's `do_get_acl` and `do_set_acl` answer them, the value in the
  * xattr form. The caller holds `n`'s lock and is admitted. */
@@ -838,13 +815,11 @@ int ext2_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real);
  * umask applied where `dir` has none, as Linux's `posix_acl_create`. 0, or
  * the error of reading the default ACL, with `out` empty. */
 int ext2_acl_inherit(struct ext2_mount *em, struct ext2_node *dir, uint32_t *mode,
-                     struct ext2_acl_new *out);
+                     struct posix_acl_new *out);
 /** Store the ACLs `ext2_acl_inherit` gave on the new node `n`, whose lock
  * the caller holds, before any entry names it, and free them, as Linux's
  * `ext2_init_acl`. 0 or -errno. */
-int ext2_acl_init(struct vfs_mount *mnt, struct ext2_node *n, struct ext2_acl_new *acls);
-/** Free the ACLs `ext2_acl_inherit` gave. */
-void ext2_acl_new_free(struct ext2_acl_new *acls);
+int ext2_acl_init(struct vfs_mount *mnt, struct ext2_node *n, struct posix_acl_new *acls);
 /** After a change of node `n`'s mode, under its lock and admitted, give its
  * access ACL the new permission bits, as Linux's `posix_acl_chmod`. */
 int ext2_acl_chmod(struct vfs_mount *mnt, struct ext2_node *n);
