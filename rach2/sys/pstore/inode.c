@@ -474,6 +474,7 @@ static const struct vfs_ops pstore_vops = {
     0,                       /* map */
     0,                       /* umount_begin */
     0,                       /* open_cut */
+    0,                       /* create_open */
 };
 
 /**

@@ -611,12 +611,14 @@ int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
 }
 
 /** Make and open a regular file with CREATE, or a file with no name with
- * TMPFILE for a NULL `name`, keeping the daemon's handle on the new node
- * for the open that follows (`fuse_made_keep`), and the name in the cache.
- * 0 with the node held in `*node`, or a negative errno, ENOSYS when the
- * daemon has no such request. */
+ * TMPFILE for a NULL `name`, for an open with `flags`, which the request
+ * carries, as Linux's does, so that a WRITE of the new file appends or goes
+ * past the host's cache as the open asked. The daemon's handle stays on the
+ * new node for that open (`fuse_made_keep`), and the name in the cache. 0
+ * with the node held in `*node`, or a negative errno, ENOSYS when the daemon
+ * has no such request. */
 static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *name, uint32_t mode,
-                       void **node)
+                       int flags, void **node)
 {
     struct fuse_args args = {0};
     struct fuse_create_in in;
@@ -630,7 +632,8 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     int rc;
 
     k_memset(&in, 0, sizeof(in));
-    in.flags = name ? FUSE_CREATE_ACCESS | FUSE_CREATE_NEW : FUSE_CREATE_ACCESS | FUSE_O_TMPFILE;
+    in.flags = fuse_handle_flags(flags) |
+               (name ? FUSE_CREATE_NEW : FUSE_O_TMPFILE | ((uint32_t)flags & FUSE_O_EXCL));
     in.mode = masked(mode & 07777u) | FUSE_MODE_REG;
     in.umask = caller_umask();
     args.in = &in;
@@ -651,10 +654,10 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     }
     rc = fuse_take_entry(mnt, d, name ? name : "/", &out.entry, version, &made);
     if (rc < 0) {
-        fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh);
+        fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh, fuse_handle_flags(flags));
         return rc == -ENOENT ? -EIO : rc;
     }
-    rc = fuse_made_keep(made, &out.open);
+    rc = fuse_made_keep(made, flags, &out.open);
     if (rc < 0) {
         fuse_put(mnt, made);
         return rc;
@@ -667,58 +670,43 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     return 0;
 }
 
-/** O_TMPFILE with TMPFILE, as Linux's `fuse_tmpfile`: EOPNOTSUPP once the
- * daemon has answered ENOSYS. Whether a link may name the file is the
- * daemon's to judge. */
-int fuse_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
+/** Make a regular file with MKNOD, for mknod(2) and an overlay's copy, as
+ * Linux's `fuse_create` does; an open comes by `fuse_create_open`. */
+int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
 {
-    struct fuse_node *d = dir ? dir : mnt->root;
-    int rc = fuse_permission(d->fs);
-
-    (void)linkable;
-    if (rc == 0) {
-        rc = fuse_conn_ready(d->fs->conn);
-    }
-    if (rc != 0) {
-        return rc;
-    }
-    if (d->fs->no_tmpfile || fuse_conn_minor(d->fs->conn) < 37) {
-        return -EOPNOTSUPP;
-    }
-    rc = create_open(mnt, d, NULL, mode, node);
-    if (rc == -ENOSYS) {
-        d->fs->no_tmpfile = 1;
-        return -EOPNOTSUPP;
-    }
-    return rc;
+    return fuse_mknod(mnt, dir, name, (mode & 07777u) | FUSE_MODE_REG, 0, node);
 }
 
 /**
  * Make a regular file with CREATE, which opens it too, as Linux does when
  * an open makes a file; once the daemon has answered ENOSYS, or before
- * minor 12, with MKNOD, as Linux falls back in `fuse_create_open`. A
- * mknod(2) of a regular file comes here as well, and the handle no open
- * takes is released with the node.
+ * minor 12, with MKNOD, as Linux falls back in `fuse_create_open`, and the
+ * open that follows sends OPEN. O_TMPFILE is TMPFILE, as Linux's
+ * `fuse_tmpfile`: EOPNOTSUPP once the daemon has answered ENOSYS. Whether a
+ * link may name that file is the daemon's to judge, by O_EXCL.
  */
-int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
+int fuse_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                     void **node)
 {
     struct fuse_node *d = dir ? dir : mnt->root;
-    int rc = fuse_permission(d->fs);
+    struct fuse_fs *fs = d->fs;
+    int *none = name ? &fs->no_create : &fs->no_tmpfile;
+    int rc = fuse_permission(fs);
 
     if (rc == 0) {
-        rc = fuse_conn_ready(d->fs->conn);
+        rc = fuse_conn_ready(fs->conn);
     }
-    if (rc == 0 && !d->fs->no_create && fuse_conn_minor(d->fs->conn) >= 12) {
-        rc = create_open(mnt, d, name, mode, node);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!*none && fuse_conn_minor(fs->conn) >= (name ? 12u : 37u)) {
+        rc = create_open(mnt, d, name, mode, flags, node);
         if (rc != -ENOSYS) {
             return rc;
         }
+        *none = 1;
     }
-    if (rc != 0 && rc != -ENOSYS) {
-        return rc;
-    }
-    d->fs->no_create = 1;
-    return fuse_mknod(mnt, dir, name, (mode & 07777u) | FUSE_MODE_REG, 0, node);
+    return name ? fuse_create(mnt, dir, name, mode, node) : -EOPNOTSUPP;
 }
 
 int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)

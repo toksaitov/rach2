@@ -4,7 +4,8 @@
  * passthrough example does: each reply goes by writev, requests are read by
  * read and readv in turn, and the daemon walks its backing paths while the
  * kernel waits for it to create and rename. With default_permissions it
- * serves CREATE; without, it refuses CREATE, so that files come by MKNOD.
+ * serves CREATE, and only mknod(2) sends MKNOD; without, it refuses CREATE,
+ * so that every file comes by MKNOD.
  */
 
 #define _GNU_SOURCE
@@ -245,9 +246,9 @@ static void do_setattr(int fd, const struct fuse_in *in, size_t bytes)
     answer(fd, in, rc, &out, sizeof(out));
 }
 
-/** MKNOD of a regular file, which the kernel sends for open with O_CREAT
- * once CREATE is refused, from the user whose request it is. Making the
- * file walks BACK while the client's creation waits. */
+/** MKNOD of a regular file, which the kernel sends for mknod(2), and for
+ * open with O_CREAT once CREATE is refused, from the user whose request it
+ * is. Making the file walks BACK while the client's creation waits. */
 static void do_mknod(int fd, const struct fuse_in *in, size_t bytes)
 {
     struct fuse_mknod_in mk;
@@ -257,8 +258,8 @@ static void do_mknod(int fd, const struct fuse_in *in, size_t bytes)
     require(bytes > sizeof(*in) + sizeof(mk), "MKNOD body");
     memcpy(&mk, in + 1, sizeof(mk));
     require(S_ISREG(mk.mode) && in->uid == USER && in->gid == USER, "MKNOD of a file by the user");
-    require(!serve_create, "MKNOD only from a daemon that refused CREATE");
     child(rel, in->nodeid, name_at(in, bytes, sizeof(mk)));
+    require(!serve_create || strcmp(rel, "n") == 0, "MKNOD for an open only after CREATE failed");
     backing(full, rel);
     made = open(full, O_CREAT | O_EXCL | O_WRONLY, mk.mode & 07777);
     if (made < 0) {
@@ -384,10 +385,10 @@ static void do_readlink(int fd, const struct fuse_in *in, size_t bytes)
     answer(fd, in, n < 0 ? -errno : 0, target, n < 0 ? 0 : (uint32_t)n);
 }
 
-/** CREATE of a regular file by the user, which the kernel sends with O_RDWR,
- * O_CREAT and O_EXCL: the daemon makes the backing file, walking BACK while
- * the client's creation waits, and answers its entry and the handle
- * MADE_FH. A daemon that does not serve it refuses it once. */
+/** CREATE of a regular file by the user, which the kernel sends with the
+ * open's O_WRONLY, O_CREAT and O_EXCL: the daemon makes the backing file,
+ * walking BACK while the client's creation waits, and answers its entry and
+ * the handle MADE_FH. A daemon that does not serve it refuses it once. */
 static void do_create(int fd, const struct fuse_in *in, size_t bytes)
 {
     struct fuse_create_in cr;
@@ -405,7 +406,8 @@ static void do_create(int fd, const struct fuse_in *in, size_t bytes)
     }
     require(bytes > sizeof(*in) + sizeof(cr), "CREATE body");
     memcpy(&cr, in + 1, sizeof(cr));
-    require(S_ISREG(cr.mode) && cr.flags == (O_RDWR | O_CREAT | O_EXCL) && in->uid == USER,
+    require(S_ISREG(cr.mode) && in->uid == USER &&
+                (cr.flags & (O_ACCMODE | O_CREAT | O_EXCL)) == (O_WRONLY | O_CREAT | O_EXCL),
             "CREATE of a new file by the user");
     child(rel, in->nodeid, name_at(in, bytes, sizeof(cr)));
     backing(full, rel);
@@ -801,7 +803,7 @@ static void client_checks(int policy)
                 "the daemon judges without default_permissions");
     }
     require(mknod(POINT "/n", S_IFREG | 0644, 0) == 0 && unlink(POINT "/n") == 0,
-            "mknod of a file, whose handle from CREATE no open takes");
+            "mknod of a file");
     make_file(POINT "/keep");
     make_file(POINT "/hang");
 }

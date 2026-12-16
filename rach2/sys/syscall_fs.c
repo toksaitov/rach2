@@ -4919,11 +4919,12 @@ static uint32_t mode_strip_umask(struct vfs_mount *mnt, uint32_t mode)
  * mount namespace's copy among them, takes both from the stamp after the
  * node is made, since its type ignores the mode it is given, both inside
  * one change of what paths name (`vfs_seq_begin`), so that no walk takes
- * the node before it has them. Returns 0 with the new node held in
- * `*made`, or the type's errno.
+ * the node before it has them. `flags` are the open's that makes a regular
+ * file and opens it next, or NULL for mknod(2). Returns 0 with the new node
+ * held in `*made`, or the type's errno.
  */
 static int node_make(const struct vfs_ref *parent, const char *leaf, uint32_t mode, uint32_t rdev,
-                     void **made)
+                     const int *flags, void **made)
 {
     uint32_t type = mode & S_IFMT;
     int root = mnt_is_root(vfs_mount_base(parent->mnt));
@@ -4933,7 +4934,9 @@ static int node_make(const struct vfs_ref *parent, const char *leaf, uint32_t mo
     if (root) {
         vfs_seq_begin();
     }
-    if (type == 0 || type == S_IFREG) {
+    if ((type == 0 || type == S_IFREG) && flags) {
+        rc = vfs_create_open(parent->mnt, parent->node, leaf, perm, *flags, made);
+    } else if (type == 0 || type == S_IFREG) {
         rc = vfs_create(parent->mnt, parent->node, leaf, perm, made);
     } else {
         rc = vfs_mknod(parent->mnt, parent->node, leaf, type | perm, rdev, made);
@@ -5073,7 +5076,7 @@ static int open_create(const char *name, int flags, uint32_t mode, struct vfs_re
         rc = walk_handoff(&st);
     }
     if (rc == 0) {
-        rc = node_make(&parent, leafname, mode, 0, &made);
+        rc = node_make(&parent, leafname, mode, 0, &flags, &made);
     }
     if (rc == 0 && entry && !mnt_is_root(parent.mnt)) {
         rc = vfs_name_capture(&parent, leafname, entry);
@@ -12184,8 +12187,7 @@ static int32_t tmpfile_make(struct vfs_ref *dir, int flags, uint32_t mode,
         vfs_node_lock(dir);
         rc = walk_handoff(stamp);
         if (rc == 0) {
-            rc = vfs_tmpfile(dir->mnt, dir->node, mode_strip_umask(dir->mnt, mode),
-                             !(flags & O_EXCL), node);
+            rc = vfs_tmpfile(dir->mnt, dir->node, mode_strip_umask(dir->mnt, mode), flags, node);
         }
         vfs_node_unlock(dir);
     }
@@ -21301,7 +21303,7 @@ again:
             rc = walk_handoff(&st);
         }
         if (rc == 0) {
-            rc = node_make(&parent, leaf, mode, dev, &made);
+            rc = node_make(&parent, leaf, mode, dev, NULL, &made);
         }
         vfs_node_unlock(&parent);
         if (rc == 0 && parent.mnt->type->ops->put) {

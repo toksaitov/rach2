@@ -247,13 +247,20 @@ static void do_read(const struct fuse_in *in)
     answer(in, 0, answer_buf, len);
 }
 
-/** WRITE: into "f"'s bytes. */
+/** WRITE: into "f"'s bytes, or of "new", which keeps none. */
 static void do_write(const struct fuse_in *in)
 {
     struct fuse_io_in io;
     uint32_t out[2] = {0, 0};
 
     memcpy(&io, in + 1, sizeof(io));
+    sh->write_flags = io.flags;
+    sh->write_handle = (uint32_t)io.fh;
+    if (in->nodeid == NODE_N) {
+        out[0] = io.size;
+        answer(in, 0, out, sizeof(out));
+        return;
+    }
     require(in->nodeid == NODE_F && io.offset + io.size <= FILE_SIZE &&
                 in->len == sizeof(*in) + sizeof(io) + io.size,
             "WRITE within the file");
