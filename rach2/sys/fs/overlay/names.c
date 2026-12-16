@@ -467,6 +467,7 @@ static int stage_inherit(struct ovl_fs *fs, void *dir, void *stage, uint32_t mod
 
     ref.mnt = fs->work.mnt;
     ref.node = stage;
+    k_memset(&st, 0, sizeof(st));
     rc = vfs_getattr(ref.mnt, dir, &parent);
     if (!rc) {
         rc = vfs_getattr(ref.mnt, stage, &st);
