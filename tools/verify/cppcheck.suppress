@@ -59,9 +59,11 @@ unusedStructMember:*sys/network/driver/tap.c
 unusedStructMember:*sys/fs/mountapi.c
 unusedStructMember:*tests/musl/mountapimusl.c
 
-# The FUSE case's wire.h holds Linux's FUSE records, which the device reads
-# and writes whole; the members the case does not set hold their offsets.
+# The FUSE cases' wire.h and the cache case's notifications hold Linux's
+# FUSE records, which the device reads and writes whole; the members the
+# cases do not set hold their offsets.
 unusedStructMember:*tests/system/fuse/core/wire.h
+unusedStructMember:*tests/system/fuse/cache/check.c
 
 # The device program case's instruction and attribute structs are Linux's
 # struct bpf_insn and parts of union bpf_attr, which bpf(2) reads whole; the
