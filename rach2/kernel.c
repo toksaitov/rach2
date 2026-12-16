@@ -36,6 +36,7 @@
 #include "sys/fs/debugfs.h"
 #include "sys/lib/lockdep.h"
 #include "sys/fs/devfs.h"
+#include "sys/fs/devtree.h"
 #include "sys/fs/procfs.h"
 #include "sys/fs/vfs.h"
 #include "sys/fs/walkseq.h"
@@ -5330,6 +5331,9 @@ void kernel_main(const struct boot_info *boot)
     vfio_start();
 #endif
     components_start();
+    if (devtree_make(DEVTREE_ROOT, "log", 0, DEVTREE_LOG_TARGET, 0, 0) < 0) {
+        klog(KLOG_ERR, "devfs", "log: no memory for the link");
+    }
 
     check_timing();
     if (kcmdline_has("rach2.strings")) {

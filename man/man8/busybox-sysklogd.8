@@ -47,9 +47,11 @@ Provide system logging.
 .Pa /dev/log
 is a link to
 .Pa /var/run/log ,
-where the daemon follows it and binds its Unix domain socket, as systemd's
-link leads under
-.Pa /run .
+where the daemon follows it and binds its Unix domain socket.
+The kernel makes the link before
+.Xr init 8
+starts, and root may remove it and make another, as a system under systemd
+does.
 On the metal and GNU systems
 .Xr init 8
 keeps it running as

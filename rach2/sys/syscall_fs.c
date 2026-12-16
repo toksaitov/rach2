@@ -11182,9 +11182,6 @@ int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino)
     return rc;
 }
 
-/* /dev/log's inode, below the slaves' and /dev's directories' (synthfs.c). */
-#define DEV_LOG_INO 4u
-
 /* The slaves' inodes, N below PTY_KERNEL_INDEX, end below the first of
  * devfs's registry (devfs.h). */
 typedef char pts_ino_fits[PTS_INO_BASE + PTY_KERNEL_INDEX <= DEVFS_INO_SLOT_BASE ? 1 : -1];
@@ -11702,12 +11699,6 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         }
         return proc_fd_link_stat(vp, rpid, kst);
     }
-    case VNODE_DEV_LINK:
-        kst->st_dev = DEVFS_FSID;
-        kst->st_mode = 0120777; /* S_IFLNK | 0777 */
-        kst->st_ino = DEV_LOG_INO;
-        kst->st_size = (int64_t)k_strlen(SYNTH_DEV_LOG_TARGET);
-        return 0;
     case VNODE_PTS_DIR:
         kst->st_dev = pts_dev(vp->view.pts);
         kst->st_mode = S_IFDIR | 0755;
@@ -12417,9 +12408,8 @@ static int user_path_empty(const char __user *upath);
  * "/task/" and the calling thread's; a process's exe, cwd and root, its
  * namespace links, and its descriptors' links, which ttyname reads and
  * which are -EACCES to a caller that may not read the process's
- * descriptors; a /sys device link, relative as Linux writes it; and
- * /dev/log. A process that has exited, or a device that is gone, is
- * -ENOENT.
+ * descriptors; and a /sys device link, relative as Linux writes it. A
+ * process that has exited, or a device that is gone, is -ENOENT.
  *
  * A NULL buffer or a size of 0 is -EINVAL, and so is a node that is not a
  * link. A path that named a directory by its end, `dir`, follows a final
@@ -12494,9 +12484,6 @@ static int synth_readlink(const struct vpath *vp, char *link)
                     : procfs_readlink_dir(pid, kind == VNODE_PROC_ROOT, link, VFS_PATH_MAX);
     } else if (kind == VNODE_SYS_LINK) {
         n = synth_sys_readlink(vp, link, VFS_PATH_MAX);
-    } else if (kind == VNODE_DEV_LINK) {
-        n = (int)k_strlen(SYNTH_DEV_LOG_TARGET);
-        k_memcpy(link, SYNTH_DEV_LOG_TARGET, (uint32_t)n);
     } else {
         n = -EINVAL;
     }
@@ -12721,8 +12708,8 @@ long sys_readlinkat(isr_params_t *params)
 }
 
 /** Whether the synthetic node `vp` is a link when not followed, by the mode
- * `synth_stat` gives it: a /proc link, a /sys device link, /dev/log or a
- * link made under /dev. */
+ * `synth_stat` gives it: a /proc link, a /sys device link or a link made
+ * under /dev. */
 static int synth_is_link(const struct vpath *vp)
 {
     struct kstat lst;
@@ -12996,7 +12983,7 @@ static uint32_t statfs_magic_for(int kind, int pts)
         return STATFS_MAGIC_DEVPTS;
     }
     if (kind == VNODE_DEV_DIR || kind == VNODE_DEV || kind == VNODE_PTS_DIR || kind == VNODE_PTS ||
-        kind == VNODE_DEV_LINK || kind == VNODE_DEV_SUBDIR || kind == VNODE_DEV_MADE) {
+        kind == VNODE_DEV_SUBDIR || kind == VNODE_DEV_MADE) {
         return STATFS_MAGIC_DEVFS;
     }
     if (kind == VNODE_KRFFS) {
@@ -23042,8 +23029,8 @@ static int synth_sysvipc_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype
 
 /** The `n`th entry of /dev past "." and "..", as `synth_dirent_at` lists
  * it: the named mounts on the caller's mount namespace's /dev, the system's
- * or its copy, `log`, the descriptors' links, the directories of synthfs's
- * table present now and the devices of devfs. */
+ * or its copy, the descriptors' links, the directories of synthfs's table
+ * present now and the devices of devfs. */
 static int synth_dev_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype)
 {
     const struct vfs_mount *dev = vfs_mount_seen_as(vfs_mount_at(1), 0);
@@ -23063,13 +23050,6 @@ static int synth_dev_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype)
         return 1;
     }
     n -= named;
-    if (n == 0) {
-        k_strncpy(name, "log", 31);
-        *ino = DEV_LOG_INO;
-        *dtype = DT_LNK;
-        return 1;
-    }
-    n--;
     if (n < 4) {
         static const char *const fdnames[] = {"fd", "stdin", "stdout", "stderr"};
         struct kstat fst;
