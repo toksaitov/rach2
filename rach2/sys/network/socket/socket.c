@@ -124,20 +124,27 @@ int socket_outside(const socket_t *s)
 
 int socket_ns_reaches(const socket_t *s, net_addr_t a, int up)
 {
-    const struct netdev *lo = s->ns ? s->ns->lo : NULL;
+    struct netdev *lo = s->ns ? s->ns->lo : NULL;
 
     if (!s->ns) {
         return 1;
     }
-    if (a.family != AF_INET) {
-        return 0;
+    if (a.family == AF_INET6) {
+        return !ip6_is_loopback(a.v6) ||
+               (lo && netdev_addr6_of(lo, ip6_loopback) && (lo->up || !up));
     }
     return !IP_IS_LOOPBACK(a.v4) || (lo && lo->ip && (lo->up || !up));
 }
 
 struct netdev *socket_iface6(const socket_t *s, int ifindex)
 {
-    return ifindex > 0 && !s->ns ? netdev_by_index(ifindex) : NULL;
+    struct netdev *nd;
+
+    if (ifindex <= 0) {
+        return NULL;
+    }
+    nd = s->ns && ifindex == 1 ? s->ns->lo : netdev_by_index(ifindex);
+    return nd && nd->ns == s->ns ? nd : NULL;
 }
 
 /**

@@ -252,7 +252,8 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
 /**
  * Send the `plen` bytes at `payload` as a datagram of next header `nh` from
  * `src` to `dst`, with the hop limit `hlim`, by the interface of index
- * `ifindex`, or the one the route chooses when it is 0.
+ * `ifindex`, or the one the route chooses when it is 0, in the network
+ * namespace `ip_ns` (ip.h): its routes, interfaces and `lo`.
  *
  * `src` is NULL or :: to take the one `ip6_source` chooses, or else must be
  * an address of this machine; an upper layer that sums a pseudo-header
@@ -271,7 +272,7 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
  * packet hook took it, or a negative errno: -EPERM when a packet hook
  * dropped it, -EMSGSIZE when the driver refused the frame's length,
  * -EINVAL for a link-scoped destination with no interface to leave by
- * where there is more than one card, or for a source that is not this
+ * where the namespace has more than one card, or for a source that is not this
  * machine's, -ENETUNREACH for a destination no route reaches,
  * -EADDRNOTAVAIL when the interface has no source address to use, or
  * -ENOBUFS when no memory holds a datagram for the loopback backlog or the

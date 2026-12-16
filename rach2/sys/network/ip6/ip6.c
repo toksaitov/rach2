@@ -550,9 +550,10 @@ int ip6_tx(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh, cons
  * With none, a datagram past this file's buffer can only be one for the
  * loopback backlog, whose MTU is `lo`'s, and goes onto the backlog in two
  * parts, the header from the buffer and the payload where it lies, and
- * fragments are cut from the payload where it lies. A datagram of a network
- * namespace other than the first (`ip_ns`) is -ENETUNREACH, since the
- * namespace's `lo` has no IPv6.
+ * fragments are cut from the payload where it lies. The datagram is the
+ * network namespace `ip_ns`'s: its routes, its interfaces, its `lo` and its
+ * hooks, whether a socket of that namespace sends it or the stack answers
+ * one received there.
  */
 /**
  * Send the whole datagram of `len` bytes at `dg` by `out` to the next hop
@@ -725,13 +726,9 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
     if (ip6_is_unspecified(dst) || ip6_is_v4mapped(dst)) {
         return -EINVAL;
     }
-    if (ip_ns) {
-        net_mib6.ip6_out_no_routes++;
-        return -ENETUNREACH;
-    }
     if (opts & IP6_TXF_ONLINK) {
         out = netdev_by_index(ifindex);
-        if (out && (!out->up || out->loopback || nd6_disabled(out))) {
+        if (out && (out->ns != ip_ns || !out->up || out->loopback || nd6_disabled(out))) {
             out = 0;
         }
         if (!out) {

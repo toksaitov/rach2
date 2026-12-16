@@ -303,6 +303,14 @@ struct netdev *netdev_loopback(void)
     return NULL;
 }
 
+/** No interface in this model holds an IPv6 address. */
+struct netdev_addr6 *netdev_addr6_of(struct netdev *nd, const uint8_t *addr)
+{
+    (void)nd;
+    (void)addr;
+    return NULL;
+}
+
 /** The kernel's tick count, which never moves in this model. */
 uint64_t tick_count(void)
 {

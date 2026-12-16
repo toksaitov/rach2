@@ -2730,8 +2730,8 @@ static int32_t tcp_option_get(const struct socket *sock, int optname, int *val)
  * the first membership of the group on any interface. Returns 0, -EINVAL
  * for a value shorter than the structure or an address that is no group,
  * -EPROTO on a stream socket, -EFAULT, -ENODEV for an interface the socket
- * may not name (`socket_iface6`) or no route, which a socket of a network
- * namespace other than the first never has, -EADDRINUSE for a group the
+ * may not name (`socket_iface6`) or no route in the socket's network
+ * namespace, -EADDRINUSE for a group the
  * socket has joined there, -EADDRNOTAVAIL for a leave of one it has not,
  * or -ENOBUFS past SOCK_GROUPS6 memberships or the interface's groups.
  */
@@ -2780,7 +2780,11 @@ static int32_t group6_change(struct socket *sock, int join, uintptr_t optval_ptr
         if (ifindex) {
             nd = socket_iface6(sock, ifindex);
         } else {
-            nd = socket_outside(sock) ? 0 : ip6_route_find(mreq, 0, via);
+            const struct netns *was = ip_ns;
+
+            ip_ns = sock->ns;
+            nd = ip6_route_find(mreq, 0, via);
+            ip_ns = was;
         }
         r = nd ? netdev_join6(nd, mreq) : -ENODEV;
         if (r == 0) {

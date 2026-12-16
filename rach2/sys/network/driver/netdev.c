@@ -213,17 +213,27 @@ int netdev_holds6(struct netdev *nd, const uint8_t *addr)
     return a && !(a->flags & (NETDEV_A6_TENTATIVE | NETDEV_A6_DADFAILED));
 }
 
+/** Whether `nd`, of the namespace `ip_ns`, is up and holds `addr` as an
+ * address it answers for. */
+static int owns6(struct netdev *nd, const uint8_t *addr)
+{
+    struct netdev_addr6 *a = netdev_addr6_of(nd, addr);
+
+    return nd->up && nd->ns == ip_ns && a &&
+           !(a->flags & (NETDEV_A6_TENTATIVE | NETDEV_A6_DADFAILED)) && !a->local_route_deleted;
+}
+
 struct netdev *netdev_owner6(const uint8_t *addr)
 {
+    struct netdev *lo = ip_ns ? netif_lo_of(ip_ns) : 0;
     int i;
 
     for (i = 0; i < netdev_listed(); i++) {
-        struct netdev *nd = netdev_at(i);
-        struct netdev_addr6 *a = netdev_addr6_of(nd, addr);
-        if (nd->up && nd->ns == ip_ns && a &&
-            !(a->flags & (NETDEV_A6_TENTATIVE | NETDEV_A6_DADFAILED)) && !a->local_route_deleted)
-            return nd;
+        if (owns6(netdev_at(i), addr))
+            return netdev_at(i);
     }
+    if (lo && owns6(lo, addr))
+        return lo;
     return route6_added_local(addr);
 }
 
