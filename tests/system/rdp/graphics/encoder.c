@@ -14,10 +14,13 @@
 #include "capture.h"
 #include "convert.h"
 
-#define WIDTH  66
-#define HEIGHT 34
-#define PAD_W  80
-#define PAD_H  48
+#define WIDTH   66
+#define HEIGHT  34
+/* The AVC444 views' size: whole macroblocks, and for AVC444v2 a width that
+ * is a multiple of 32, at half of which its chroma view's V samples start. */
+#define PAD_W   80
+#define PAD_W_2 96
+#define PAD_H   48
 
 /* The page of text that refinement sharpens: its size; the rate it is coded
  * at, a twelfth of 3 Mbit/s for a twelfth of 1280x720, which leaves a new
@@ -60,14 +63,27 @@ static void check_color(const AVFrame *f)
 }
 
 /**
- * Check the order, dimensions and picture type on one decoder, and the
- * colour of the luma view.
+ * Check a decoded AVC444v2 chroma view: the U samples of each field from
+ * its left edge, and their V samples from half of its width.
  */
-static void decode(AVCodecContext *decoder, const struct rdp_encoded *encoded, int key)
+static void check_chroma_v2(const AVFrame *f)
+{
+    const uint8_t *row = f->data[0] + f->linesize[0] * 4;
+
+    assert(abs(row[4] - 102) <= 4 && abs(row[24] - 240) <= 4);
+    assert(abs(row[PAD_W_2 / 2 + 4] - 240) <= 4 && abs(row[PAD_W_2 / 2 + 24] - 118) <= 4);
+}
+
+/**
+ * Check the order, dimensions and picture type on one decoder, the colour
+ * of the luma view and, for AVC444v2, the layout of the chroma view.
+ */
+static void decode(AVCodecContext *decoder, enum rdp_codec codec, const struct rdp_encoded *encoded,
+                   int key)
 {
     AVFrame *f = av_frame_alloc();
     AVPacket *packet = av_packet_alloc();
-    int i;
+    int i, pad_w = codec == RDP_CODEC_AVC444V2 ? PAD_W_2 : PAD_W;
 
     assert(f && packet);
     for (i = 0; i < encoded->nstreams; i++) {
@@ -82,13 +98,15 @@ static void decode(AVCodecContext *decoder, const struct rdp_encoded *encoded, i
         assert(avcodec_receive_frame(decoder, f) == 0);
         assert(f->pict_type != AV_PICTURE_TYPE_B);
         /* AVC420's one view has lc 0 and AVC444's one view does not. */
-        assert(f->width == (encoded->nstreams == 1 && !encoded->lc ? WIDTH : PAD_W));
+        assert(f->width == (encoded->nstreams == 1 && !encoded->lc ? WIDTH : pad_w));
         assert(f->height == (encoded->nstreams == 1 && !encoded->lc ? HEIGHT : PAD_H));
         if (i == 0 && encoded->lc != 2) {
             assert(f->color_range == AVCOL_RANGE_MPEG);
             assert(f->colorspace == AVCOL_SPC_BT709);
             assert((!!(f->flags & AV_FRAME_FLAG_KEY)) == key);
             check_color(f);
+        } else if (codec == RDP_CODEC_AVC444V2) {
+            check_chroma_v2(f);
         }
         av_frame_unref(f);
         av_packet_unref(packet);
@@ -97,20 +115,24 @@ static void decode(AVCodecContext *decoder, const struct rdp_encoded *encoded, i
     av_frame_free(&f);
 }
 
-/** Check the v2 chroma at unequal coordinates and the padded edge. */
+/**
+ * Check the v2 chroma at unequal coordinates, with its V samples from half
+ * of the width rounded up to 32, and the padded edge.
+ */
 static void chroma(const struct rdp_frame *source)
 {
-    uint8_t ay[PAD_W * PAD_H], auv[PAD_W * PAD_H / 2];
-    uint8_t by[PAD_W * PAD_H], buv[PAD_W * PAD_H / 2];
-    struct rdp_nv12 a = {ay, auv, PAD_W, PAD_W}, b = {by, buv, PAD_W, PAD_W};
+    enum { W = PAD_W_2 };
+    uint8_t ay[W * PAD_H], auv[W * PAD_H / 2];
+    uint8_t by[W * PAD_H], buv[W * PAD_H / 2];
+    struct rdp_nv12 a = {ay, auv, W, W}, b = {by, buv, W, W};
 
-    rdp_pack_nv12(source, RDP_CODEC_AVC444V2, PAD_W, PAD_H, &a, &b);
-    assert(ay[4 * PAD_W + 8] == 63 && ay[4 * PAD_W + 49] == 32);
-    assert(by[4 * PAD_W + 4] == 102 && by[4 * PAD_W + PAD_W / 2 + 4] == 240);
-    assert(by[4 * PAD_W + 24] == 240 && by[4 * PAD_W + PAD_W / 2 + 24] == 118);
-    assert(buv[2 * PAD_W + 4] == 102 && buv[2 * PAD_W + 5] == 102);
-    assert(buv[2 * PAD_W + PAD_W / 2 + 4] == 240 && buv[2 * PAD_W + PAD_W / 2 + 5] == 240);
-    assert(ay[(PAD_H - 1) * PAD_W + WIDTH - 1] == 16 && ay[PAD_W * PAD_H - 1] == 16);
+    rdp_pack_nv12(source, RDP_CODEC_AVC444V2, W, PAD_H, &a, &b);
+    assert(ay[4 * W + 8] == 63 && ay[4 * W + 49] == 32);
+    assert(by[4 * W + 4] == 102 && by[4 * W + W / 2 + 4] == 240);
+    assert(by[4 * W + 24] == 240 && by[4 * W + W / 2 + 24] == 118);
+    assert(buv[2 * W + 4] == 102 && buv[2 * W + 5] == 102);
+    assert(buv[2 * W + W / 2 + 4] == 240 && buv[2 * W + W / 2 + 5] == 240);
+    assert(ay[(PAD_H - 1) * W + WIDTH - 1] == 16 && ay[W * PAD_H - 1] == 16);
 }
 
 /**
@@ -147,18 +169,18 @@ static void check_encoder(enum rdp_codec codec, const struct rdp_frame *source, 
         else
             assert(i == 0 ? encoded.lc == 0 && encoded.nstreams == 2
                           : encoded.lc == 2 && encoded.nstreams == 1);
-        decode(decoder, &encoded, i == 0);
+        decode(decoder, codec, &encoded, i == 0);
     }
     bad.stride = 1;
     assert(encoder->ops->encode(encoder, &bad, 0, &encoded) == -EINVAL);
     assert(encoder->ops->encode(encoder, source, 0, &encoded) == 0 && encoded.keyframe);
-    decode(decoder, &encoded, 1);
+    decode(decoder, codec, &encoded, 1);
     assert(encoder->ops->set_rate(encoder, 1000000, 24) == 0);
     assert(encoder->ops->encode(encoder, source, 0, &encoded) == 0 && encoded.keyframe);
-    decode(decoder, &encoded, 1);
+    decode(decoder, codec, &encoded, 1);
     assert(encoder->ops->encode(encoder, source, RDP_ENCODE_KEYFRAME, &encoded) == 0 &&
            encoded.keyframe);
-    decode(decoder, &encoded, 1);
+    decode(decoder, codec, &encoded, 1);
     encoder->ops->close(encoder);
     avcodec_free_context(&decoder);
 }
