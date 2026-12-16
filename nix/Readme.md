@@ -177,7 +177,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `reference/hide-vt.nix` | NixOS's kernel with its virtual terminals hidden |
 | `reference/kernel-novt.nix` | that kernel built without them |
 | `reference/default.nix` | the guests `vm` and `vm-novt`, with `modules` to add to them |
-| `apps/steam/` | nixpkgs' Steam, which refuses a first start with its directory off the data partition or less than 6144 MiB free there |
+| `apps/steam/` | nixpkgs' Steam with the 32-bit libXrandr that its updater's window needs, which refuses a first start with its directory off the data partition or less than 6144 MiB free there ([Readme](apps/steam/Readme.md)) |
 
 A module that installs a program of Rach2's installs its page from `man/` beside it, so that `man` and `systemctl help` find it: `boot/` those of `rach2-bootctl`, `rach2-generation` and nix-init, `locales/` that of `rach2-language`, `tailscale/` those of `tailscale` and `tailscaled`, `containers/` rach2-containers(8), `rdp-server/` those of `rdpd` and `rdp-cred`, `profiles/` packages(7) and `space/` rach2-profile(1).
 
