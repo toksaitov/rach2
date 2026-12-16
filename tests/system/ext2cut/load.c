@@ -50,6 +50,20 @@ void require(int ok, const char *what)
     }
 }
 
+/** End the load: say what failed, as `fmt` formats it, and power off. */
+void fail(const char *fmt, ...)
+{
+    char why[256];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(why, sizeof(why), fmt, ap);
+    va_end(ap);
+    dprintf(1, "ext2cut: fail: %s\n", why);
+    reboot(RB_POWER_OFF);
+    _exit(1);
+}
+
 /**
  * The value of the kernel's argument `key`, such as `cut.n=`, as a number,
  * or `dflt` when the command line has none. The last of several counts, so
@@ -192,11 +206,14 @@ unsigned long digest(int fd, long long size, const long long *chunks, int n)
     for (i = 0; i < n; i++) {
         long long at = chunks[i] * CHUNK;
         long want = size - at < CHUNK ? (long)(size - at) : CHUNK;
-        long k;
+        long k, got;
 
         if (at >= size)
             continue;
-        require(pread(fd, buf, want, at) == want, "read back for the digest");
+        got = pread(fd, buf, want, at);
+        if (got != want)
+            fail("read back for the digest: %ld of %ld bytes at %lld of %lld: %s", got, want, at,
+                 size, got < 0 ? strerror(errno) : "short");
         for (k = 0; k < want && buf[k] == 0; k++)
             ;
         if (k == want)
