@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "host.rdp",
-  "summary": "The RDP server, built for the Linux host, driven over TCP on the loopback by a FreeRDP client",
+  "summary": "The RDP server, built for the Linux host, driven over TCP and UDP on the loopback by a FreeRDP client",
   "cases": [
     {
       "case_id": "host.rdp.tcp",
@@ -38,11 +38,20 @@
         {"assertion_id": "credentials-open", "checks": "a credentials file that others can read is refused, with no desktop", "source": "program"},
         {"assertion_id": "certificate-refused", "checks": "a client that does not trust the certificate, or pins another, sends no password and gets no desktop", "source": "program"},
         {"assertion_id": "certificate-trusted", "checks": "a client that pins the certificate's fingerprint reaches the desktop", "source": "program"},
-        {"assertion_id": "screen-permission", "checks": "the machine's screen is refused without the permission, and with it by a server that has none to give", "source": "program"}
+        {"assertion_id": "screen-permission", "checks": "the machine's screen is refused without the permission, and with it by a server that has none to give", "source": "program"},
+        {"assertion_id": "udp-transports", "checks": "the pictures, their answers, the keyboard and the pointer each go through the UDP tunnel, by the server's account and by the relay's count, and a client without Core Input keeps its input on TCP", "source": "program"},
+        {"assertion_id": "udp-declined", "checks": "a server with UDP off offers none, and a client that cannot move its channels or declines UDP is served over TCP", "source": "program"},
+        {"assertion_id": "udp-refused", "checks": "a client whose datagrams are all dropped works over TCP, and its next connection is not offered UDP", "source": "program"},
+        {"assertion_id": "udp-lost-before", "checks": "datagrams dropped while the tunnel is made leave the connection on TCP as it was", "source": "program"},
+        {"assertion_id": "udp-lost-after", "checks": "datagrams dropped once the pictures go by UDP bring the client back over TCP to its work in the same session", "source": "program"},
+        {"assertion_id": "udp-path-change", "checks": "a client whose datagrams come from another port comes back over TCP to its work in the same session", "source": "program"},
+        {"assertion_id": "udp-loss", "checks": "with one datagram in twenty lost each way the picture follows the input and is a new connection's at the end", "source": "program"},
+        {"assertion_id": "udp-avc-declined", "checks": "a client without AVC draws the desktop through the tunnel", "source": "program"},
+        {"assertion_id": "udp-choice", "checks": "the server tries UDP, then TCP, and then takes TCP where UDP lost a tenth of its datagrams", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
-      "progress": [{"witness_id": "cases", "kind": "counter", "means": "a case of the script has ended", "limit": 26}],
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "a case of the script has ended", "limit": 35}],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 900000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "stages": {}},
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 536870912, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
@@ -52,6 +61,7 @@
         {"name": "rdp-cred", "node": "rdp/rdp-cred", "per_architecture": false},
         {"name": "rdp-session", "node": "rdp/rdp-session", "per_architecture": false},
         {"name": "rdp-connection", "node": "rdp/rdp-connection", "per_architecture": false},
+        {"name": "rdp-udp", "node": "rdp/rdp-udp", "per_architecture": false},
         {"name": "rdp-probe", "node": "rdp/rdp-probe", "per_architecture": false},
         {"name": "rdp-relay", "node": "rdp/rdp-relay", "per_architecture": false}
       ],

@@ -16,6 +16,8 @@ FreeRDP is a free implementation of Microsoft's Remote Desktop Protocol: its ser
 
 [`avc444v2-width.patch`](avc444v2-width.patch) gives AVC444v2 its right colours at a width that is not a multiple of 32, such as 1366 or 1360. The second picture of a frame holds U in its left half and V in its right, and clients look for V at half the width rounded up to 32, where Windows servers put it; `avc444_compress()` put it at half the width itself. The patch codes both pictures at the rounded width and repeats each row's last pixel beyond the frame. It is FreeRDP's own commit `e4fb0c7200`, merged after 3.34.2, without its tests.
 
+[`udp-offer.patch`](udp-offer.patch) lets another process own the UDP port. A server built on 3.34 offers its clients a tunnel over RDP-UDP2, but only through the library's own listener, which takes the datagrams of every client inside the process that binds the port, while each client here has a process of its own. The library already relays a tunnel through a socket inside; the patch gives that to the program: `Offer`, a new member of `FreeRDP_UdpPeerCallbacks`, receives the hash of the cookie that the client repeats in its first datagram and returns a message socket on which the tunnel's datagrams come and go, or -1 to stay on TCP. With `Offer` set, a client that cannot move its channels by Soft-Sync is not asked to open a tunnel at all; the library would ask, answer nothing, and leave the client trying for three seconds. `freerdp_server_get_channel_transport()` is new, and says which transport a dynamic channel uses each way. [rdp/'s Readme](../../rdp/Readme.md#udp) describes the process that owns the port.
+
 FreeRDP's AVC444 encoder leaves a chroma-only frame in the second stream; the server swaps the streams itself, and the index of [faults in other projects' code](../../dev-log/upstream.md) records the fault.
 
 ## Building
@@ -24,7 +26,7 @@ FreeRDP's AVC444 encoder leaves a chroma-only frame in the second stream; the se
 make -C rdp freerdp
 ```
 
-[`build_freerdp.sh`](build_freerdp.sh) builds OpenH264 without assembly, then FreeRDP with CMake and Ninja: the server library and its channels, the client library without a window, WinPR, OpenSSL for TLS and OpenH264 for H.264, and no sound system, FFmpeg, ICU, Kerberos or smart card. The host needs a C and C++ compiler, CMake, Ninja, pkg-config, and OpenSSL's and zlib's headers. The work trees are under `build/vendor-work/freerdp/`, and the libraries, headers and tools are staged under `build/vendor/freerdp/`, each library finding the others by its run path. The stamp `build/vendor/freerdp/.stamp` depends on the script, the patches and the pins. A build takes about 15 seconds on the testing host's 32 cores.
+[`build_freerdp.sh`](build_freerdp.sh) builds OpenH264 without assembly, then FreeRDP with CMake and Ninja: the server library and its channels, the client library without a window, WinPR, OpenSSL for TLS and OpenH264 for H.264, its RDP-UDP transport for both, and no sound system, FFmpeg, ICU, Kerberos or smart card. The host needs a C and C++ compiler, CMake, Ninja, pkg-config, and OpenSSL's and zlib's headers. The work trees are under `build/vendor-work/freerdp/`, and the libraries, headers and tools are staged under `build/vendor/freerdp/`, each library finding the others by its run path. The stamp `build/vendor/freerdp/.stamp` depends on the script, the patches and the pins. A build takes about 15 seconds on the testing host's 32 cores.
 
 ## Updating
 
