@@ -1083,8 +1083,8 @@ int main(void)
     CHECK(same(netdev_name(netdev_at(1)), "second"), "the second driver's is next");
     CHECK(same(netdev_name(netdev_at(2)), "third"), "and the third driver's last");
     CHECK(same(trace, "1230"), "every driver is asked, in the table's order");
-    CHECK(netdev_at(0)->index == 1 && netdev_at(1)->index == 2 && netdev_at(2)->index == 3,
-          "and they are numbered from one, as a packet socket binds to them");
+    CHECK(netdev_at(0)->index == 2 && netdev_at(1)->index == 3 && netdev_at(2)->index == 4,
+          "and they are numbered from two, after lo, as a packet socket binds to them");
     CHECK(same(netdev_at(0)->name, "eth0") && same(netdev_at(1)->name, "eth1") &&
               same(netdev_at(2)->name, "eth2"),
           "and named eth0 upward in the order they were found");

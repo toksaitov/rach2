@@ -260,7 +260,7 @@ struct netdev *netif_ns_lo_new(const struct netns *ns)
     uint32_t flags;
 
     if (nd) {
-        netdev_loopback_init(nd, 1);
+        netdev_loopback_init(nd, NETDEV_LOOPBACK_INDEX);
         nd->ns = ns;
         flags = net_lock();
         if (net_rule_ns_start(ns) != 0) {
