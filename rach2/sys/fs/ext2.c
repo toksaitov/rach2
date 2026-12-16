@@ -4428,9 +4428,32 @@ static int attr_list(struct ext2_mount *em, struct ext2_node *n, int acl, void *
     return rc;
 }
 
+/**
+ * The index under which an attribute block keeps the full name `*name`,
+ * which moves past its prefix, `user.` or `security.`; 0 for any other.
+ */
+static int attr_index(const char **name)
+{
+    static const struct {
+        const char *prefix;
+        int index;
+    } spaces[] = {{"user.", EXT2_XATTR_USER}, {"security.", EXT2_XATTR_SECURITY}};
+    uint32_t i, at;
+
+    for (i = 0; i < sizeof(spaces) / sizeof(spaces[0]); i++) {
+        for (at = 0; spaces[i].prefix[at] && (*name)[at] == spaces[i].prefix[at]; at++) {
+        }
+        if (!spaces[i].prefix[at]) {
+            *name += at;
+            return spaces[i].index;
+        }
+    }
+    return 0;
+}
+
 /** The extended attribute operation, admitted and locked for shutdown.
- * Kernel buffers only; user. attributes of regular files and directories
- * are supported, and the POSIX ACLs, system.posix_acl_access and
+ * Kernel buffers only; user. and security. attributes of regular files and
+ * directories are supported, and the POSIX ACLs, system.posix_acl_access and
  * system.posix_acl_default, of every type but a symbolic link where the
  * mount keeps them (`ext2_acl_xattr`). Other names return -EOPNOTSUPP. A
  * fenced node (`n->fenced`) is -EIO under its lock, before its attribute
@@ -4444,7 +4467,7 @@ static int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     struct ext2_node *n = node;
     uint32_t type = n->mode & S_IFMT_;
     int acl = op != VFS_XATTR_LIST ? posix_acl_index(name) : 0;
-    int rc;
+    int index = 0, rc;
 
     if (acl) {
         em_enter_node(em, n);
@@ -4452,22 +4475,24 @@ static int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
         em_finish_node(em, n);
         return rc;
     }
-    if (op != VFS_XATTR_LIST && (!name || k_strlen(name) < 5 || name[0] != 'u' || name[1] != 's' ||
-                                 name[2] != 'e' || name[3] != 'r' || name[4] != '.'))
-        return -EOPNOTSUPP;
-    if (op != VFS_XATTR_LIST && !name[5])
-        return -EINVAL;
+    if (op != VFS_XATTR_LIST) {
+        index = name ? attr_index(&name) : 0;
+        if (!index)
+            return -EOPNOTSUPP;
+        if (!*name)
+            return -EINVAL;
+    }
     if (op != VFS_XATTR_LIST && type != S_IFREG_ && type != S_IFDIR_)
         return op >= VFS_XATTR_SET ? -EPERM : -ENODATA;
     em_enter_node(em, n);
     if (op == VFS_XATTR_LIST) {
         rc = attr_list(em, n, mnt->sb_posixacl, arg->value, arg->size);
     } else if (op == VFS_XATTR_GET) {
-        rc = ext2_attr_get(em, n, EXT2_XATTR_USER, name + 5, arg->value, arg->size);
+        rc = ext2_attr_get(em, n, index, name, arg->value, arg->size);
     } else {
         struct vfs_xattr edit = *arg;
-        edit.name += 5;
-        rc = ext2_attr_set(mnt, n, EXT2_XATTR_USER, &edit);
+        edit.name = name;
+        rc = ext2_attr_set(mnt, n, index, &edit);
     }
     em_finish_node(em, n);
     return rc;
@@ -4570,6 +4595,7 @@ static const struct vfs_ops ext2_ops = {
     0, /* flush */
     0, /* map */
     0, /* umount_begin */
+    0, /* open_cut */
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,

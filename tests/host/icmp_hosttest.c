@@ -12,7 +12,6 @@
 #include "network/net.h"
 #include "network/tcp/tcp.h"
 #include "network/udp/udp.h"
-#include "lib/kerrno.h"
 #include "lib/kstring.h"
 #include "proc/process.h"
 #include "proc/wait_queue.h"
@@ -237,15 +236,17 @@ static void frag_needed(uint8_t proto, uint16_t sport, uint32_t seq, uint16_t mt
     icmp_rx(PEER, HOST, 64, m, (uint16_t)(28 + quote));
 }
 
-/* The UDP errors ICMP passed on, and the last of them. */
-static unsigned udp_errors;
-static struct udp_icmp_err udp_last;
-
-/** Count the error ICMP gives UDP and keep it. */
-void udp_icmp_error(const struct udp_icmp_err *e)
+/** No row receives a UDP error. */
+void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
+               uint16_t len, const struct net_rxerror *error)
 {
-    udp_errors++;
-    udp_last = *e;
+    (void)local;
+    (void)remote;
+    (void)offender;
+    (void)data;
+    (void)len;
+    (void)error;
+    CHECK(0, "no UDP error");
 }
 
 /** No ICMP datagram socket holds an echo identifier in this model. */
@@ -330,14 +331,7 @@ int main(void)
     CHECK(pmtu == 0 && tcp_reports == 0, "a quote without the sequence leaves the path MTU");
     frag_needed(IP_PROTO_TCP, HOST_PORT, FLIGHT_UNA + 1u, 1280, 8);
     CHECK(pmtu == 1280 && tcp_reports == 1, "a sequence in flight lowers the path MTU");
-    CHECK(udp_errors == 0, "no report about a TCP segment goes to UDP");
     frag_needed(IP_PROTO_UDP, 5353u, 0, 1000, 8);
     CHECK(pmtu == 1000 && tcp_reports == 1, "a UDP report lowers the path MTU, TCP untold");
-    CHECK(udp_errors == 1 && udp_last.err == EMSGSIZE && udp_last.hard && udp_last.info == 1000 &&
-              udp_last.local_port == 5353u && udp_last.remote_port == PEER_PORT &&
-              udp_last.origin == SOCK_EE_ICMP && udp_last.type == ICMP_UNREACHABLE &&
-              udp_last.code == ICMP_FRAG_NEEDED && udp_last.offender.v4 == PEER &&
-              udp_last.len == 0,
-          "a UDP report goes to UDP as EMSGSIZE with its MTU");
     return failures != 0;
 }

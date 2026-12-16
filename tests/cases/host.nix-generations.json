@@ -1,0 +1,267 @@
+{
+  "schema_version": 1,
+  "family_id": "host.nix-generations",
+  "summary": "the real NixOS installed, switched, rolled back and cut off from power on a copy of the installer's disk",
+  "cases": [
+    {
+      "case_id": "host.nix-generations.switch",
+      "behavior": "a generation is fetched from a cache, booted as the candidate, kept, and rolled back",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "switch"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the candidate starts, passes its checks and becomes the running generation with the old one as the fallback; its program runs and it stays at the next boot; the rollback starts the old one; and the store and the user's file are whole", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.badgeneration",
+      "behavior": "a generation that fails its checks gives way to the one before",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "badgeneration"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the machine restarts by itself into the old generation, whose health record names the failed one, and no candidate is left", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.damaged",
+      "behavior": "a candidate damaged on the disk does not start, and Nix mends it from the cache",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "damaged"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "nix-init names the init it cannot start, the old generation comes back and records the failure, nix-store --verify-path finds the damage, and once repaired the candidate starts and stays", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.nocache",
+      "behavior": "a fetch with the cache out of reach or the disk full fails and changes nothing",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "nocache"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "both fetches fail, the second for want of space, with the same generation running, no candidate and a whole store; and with the space given back the switch succeeds", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.memory",
+      "behavior": "a root in memory forgets what the configuration does not declare and keeps what it does",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "memory"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the root is a tmpfs over a read-only store; files made outside the configuration are gone at the next boot, and the machine's identity, the kept directory and the time zone stay, also after a rollback to a root on the image", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.cut-transfer",
+      "behavior": "power lost in the middle of a fetch leaves the running generation and a whole store",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "cut_transfer"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "after a cut in the first, the middle and the last archive the running generation starts with no candidate and a whole store and user's file, and the fetch then ends and the candidate starts", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 10800000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 10800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.cut-publish",
+      "behavior": "power lost before any step of publishing a generation leaves a machine that starts",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "cut_publish"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "after a cut before each of the steps that reach the disk, the old or the new generation starts, passes its checks and stays, with the store and the user's file whole", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 10800000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 10800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.cut-firstboot",
+      "behavior": "power lost during a candidate's first boot returns the machine to the running generation",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "cut_firstboot"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "after a cut at each of four points of the boot the old generation starts and records the candidate as failed, and published once more the candidate starts and stays", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 10800000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 10800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.cut-healthy",
+      "behavior": "power lost before any step of recording that a candidate passed leaves a machine that starts",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "cut_healthy"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "after a cut before each of the steps that reach the disk, the old or the new generation starts, passes its checks and stays, with the store and the user's file whole", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 21600000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 21600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.trial",
+      "behavior": "the Lenovo's trial boots a generation once and goes back by itself",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "trial"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the first generation passes, writes its result and publishes the next, the machine goes back to the fallback system, the next one fails its checks and goes back too, the first then names it as failed, and the fallback stays the default throughout", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 10800000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 10800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    }
+  ]
+}

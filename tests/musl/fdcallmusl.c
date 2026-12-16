@@ -21,7 +21,10 @@
  *
  * /dev/fd/N and /proc/self/fd/N open what descriptor N is open on: a pipe's
  * read end opened by its link reads what the pipe's writer wrote, as bash's
- * process substitution reads it, a file opened by its link starts a
+ * process substitution reads it; opened for writing it is a new write end of
+ * the pipe, as glibc's freopen of a stream on a pipe opens it, and the write
+ * end opened for reading and writing with O_NONBLOCK is a new end of both
+ * kinds with a description of its own; a file opened by its link starts a
  * description of its own at offset 0, and so does a device, whose new
  * description may have more access and other status flags than the first,
  * as a DRM program's second file of one device needs; /dev/stdin is
@@ -356,6 +359,35 @@ static int utimens_rows(int fd)
 }
 
 /**
+ * Check that /proc/self/fd/N of the read end `p[0]` of an empty pipe opens a
+ * write end of it for O_WRONLY, and that of the write end `p[1]` an end of
+ * both kinds for O_RDWR, whose O_NONBLOCK is its own. Returns 0, or 1 once
+ * the failure is reported.
+ */
+static int pipe_reopen_rows(const int p[2])
+{
+    char path[32], buf[8];
+    int w;
+
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", p[0]);
+    w = open(path, O_WRONLY);
+    if (w < 0 || write(w, "end", 3) != 3 || read(p[0], buf, 3) != 3 || memcmp(buf, "end", 3) != 0) {
+        return fail("a pipe's read end opened for writing by /proc/self/fd/N did not write it");
+    }
+    close(w);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", p[1]);
+    w = open(path, O_RDWR | O_NONBLOCK);
+    if (w < 0 || (fcntl(w, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) != (O_RDWR | O_NONBLOCK) ||
+        (fcntl(p[1], F_GETFL) & O_NONBLOCK) != 0 || read(w, buf, 1) != -1 || errno != EAGAIN ||
+        write(p[1], "two", 3) != 3 || read(w, buf, 3) != 3 || memcmp(buf, "two", 3) != 0) {
+        return fail(
+            "a pipe's write end opened for both by /proc/self/fd/N was not an end of its own");
+    }
+    close(w);
+    return 0;
+}
+
+/**
  * Check opens of descriptors by their links in /dev/fd and /proc/self/fd, and
  * /dev/stdin. Returns 0, or 1 once the failure is reported.
  */
@@ -374,6 +406,9 @@ static int fd_link_rows(void)
         return fail("a pipe opened by /dev/fd/N did not read the pipe");
     }
     close(r);
+    if (pipe_reopen_rows(p) != 0) {
+        return 1;
+    }
     close(p[0]);
     close(p[1]);
     f = open(FILE_PATH, O_RDWR | O_CREAT | O_TRUNC, 0644);

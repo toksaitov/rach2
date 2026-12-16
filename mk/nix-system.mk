@@ -8,11 +8,21 @@ NIX_ROOT_IMAGE = $(IMAGES_DIR)/nixos-root.ext2
 # NIX_MODULES='[ /home/me/lab.nix ]'. The root image's size is mke2fs's.
 NIX_MODULES = [ ]
 NIX_ROOT_SIZE = 4G
-# The generation of nix/systemd/console.nix and the disk that boots it.
+# The generation of nix/systemd/console.nix, the same with Docker and
+# containerd, and beside each the disk that boots it.
 NIX_CONSOLE = build/nix/console
+NIX_CONTAINERS = build/nix/containers
+# The disks and the cache that the cases of tests/system/generations start
+# from.
+NIX_GENERATIONS = build/nix/generations
+# The installed disk that the cases of tests/system/tailscale/installed start
+# from.
+NIX_TAILSCALE = build/nix/tailscale
+# The disk that starts the system with its desktop.
+NIX_DESKTOP = build/nix/desktop
 
-.PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-generations-check \
-        nix-x86_64
+.PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-containers-check \
+        nix-generations-check nix-tailscale-check nix-desktop nix-x86_64
 nix-x86_64:
 	@[ "$(ARCH)" = x86_64 ] || { echo "nix-system: needs ARCH=x86_64" >&2; exit 2; }
 
@@ -34,19 +44,64 @@ nix-boot-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
                 $(IMAGES_DIR)/installer-test.disk
 	python3 -I nix/boot/check.py $(NIX_CASES)
 
-# The disk is written anew when Nix has built another generation than the one
-# it holds. NIX_CASES names some of the cases here too.
-nix-systemd-check: nix-x86_64 nix-init rach2
-	@mkdir -p $(dir $(NIX_CONSOLE))
-	nix-build nix/system -A toplevel --arg modules '[ $(CURDIR)/nix/systemd/console.nix ]' \
-	    -o $(NIX_CONSOLE)
-	new=$$(readlink -f $(NIX_CONSOLE)); \
-	[ "$$(cat $(NIX_CONSOLE).made 2>/dev/null)" = "$$new" ] && [ -e $(NIX_CONSOLE).disk ] || { \
-	    sh tests/system/systemd/mkdisk.sh $(ARCH_BUILD)/nix-init/nix-init "$$new" \
-	        $(NIX_CONSOLE).disk && echo "$$new" > $(NIX_CONSOLE).made; }
+# What the suites nix-systemd, nix-containers, nix-generations and
+# installed-tailscale start from (tests/system/suites.mk). Nix is asked each
+# time, and a disk is written anew when Nix has built another generation than
+# the one it holds, or when what starts the generation or makes the disk has
+# changed.
+ifeq ($(ARCH),x86_64)
+NIX_DISK_INPUTS = $(NIXINIT_BIN) nix/boot/mkroot.sh tests/system/systemd/mkdisk.sh
+$(NIX_CONSOLE).disk: NIX_DISK_MODULES = systemd/console.nix
+$(NIX_CONTAINERS).disk: NIX_DISK_MODULES = systemd/console.nix containers/default.nix \
+    containers/fixture.nix
+$(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk: %.disk: ask-the-sub-make $(NIX_DISK_INPUTS)
+	@mkdir -p $(@D)
+	nix-build nix/system -A toplevel -o $* \
+	    --arg modules '[ $(addprefix $(CURDIR)/nix/,$(NIX_DISK_MODULES)) ]'
+	new=$$(readlink -f $*); made="$$new $$(cat $(NIX_DISK_INPUTS) | cksum)"; \
+	[ "$$(cat $*.made 2>/dev/null)" = "$$made" ] && [ -e $@ ] || { \
+	    echo unfinished > $*.made; \
+	    sh tests/system/systemd/mkdisk.sh $(NIXINIT_BIN) "$$new" $@ && echo "$$made" > $*.made; }
+
+$(NIX_GENERATIONS)/generations.json: ask-the-sub-make $(NIXINIT_BIN) $(E2FSCK_BIN) \
+                                     $(IMAGES_DIR)/installer-test.disk
+	python3 -I tests/system/generations/check.py --prepare $(@D)
+$(NIX_GENERATIONS)/g1.disk $(NIX_GENERATIONS)/l1.disk: $(NIX_GENERATIONS)/generations.json ;
+
+$(NIX_TAILSCALE)/generations.json: ask-the-sub-make $(NIXINIT_BIN) $(E2FSCK_BIN) \
+                                   $(IMAGES_DIR)/installer-test.disk
+	python3 -B -I tests/system/tailscale/installed/check.py --prepare $(@D)
+$(NIX_TAILSCALE)/installed.disk: $(NIX_TAILSCALE)/generations.json ;
+else
+# A run of both architectures may ask an i686 make for them.
+$(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk \
+$(addprefix $(NIX_GENERATIONS)/,generations.json g1.disk l1.disk) \
+$(addprefix $(NIX_TAILSCALE)/,generations.json installed.disk): ask-the-sub-make
+	+$(MAKE) --no-print-directory ARCH=x86_64 $@
+endif
+
+# NIX_CASES names some of the cases here too.
+nix-systemd-check: nix-x86_64 rach2 $(NIX_CONSOLE).disk
 	python3 -I tests/system/systemd/check.py $(NIX_CONSOLE).disk $(NIX_CASES)
 
+# Its cases relay and direct, or the one NIX_CASES names; the case gnu needs
+# the GNU test disk.
+nix-tailscale-check: nix-x86_64 rach2 $(NIX_TAILSCALE)/generations.json \
+                     build/tests/system/tailscale/tailnet
+	for c in $(or $(NIX_CASES),relay direct); do \
+	    python3 -B -I tests/system/tailscale/installed/check.py $(NIX_TAILSCALE) $$c || exit 1; done
+
+nix-containers-check: nix-x86_64 rach2 $(NIX_CONTAINERS).disk
+	python3 -I tests/system/containers/runtime/engine/check.py $(NIX_CONTAINERS).disk
+
+# The disk of the system with its desktop, which tests/system/installed-desktop
+# boots, written anew when Nix has built another generation.
+nix-desktop: nix-system nix-init rach2
+	new=$$(readlink -f $(NIX_SYSTEM)); \
+	[ "$$(cat $(NIX_DESKTOP).made 2>/dev/null)" = "$$new" ] && [ -e $(NIX_DESKTOP).disk ] || { \
+	    sh tests/system/systemd/mkdisk.sh $(ARCH_BUILD)/nix-init/nix-init "$$new" \
+	        $(NIX_DESKTOP).disk && echo "$$new" > $(NIX_DESKTOP).made; }
+
 # The real system on a disposable installed disk; needs Nix. NIX_CASES as above.
-nix-generations-check: nix-x86_64 nix-init rach2 $(E2FSCK_BIN) \
-                       $(IMAGES_DIR)/installer-test.disk
-	python3 -I tests/system/generations/check.py $(NIX_CASES)
+nix-generations-check: nix-x86_64 $(NIX_GENERATIONS)/generations.json
+	python3 -I tests/system/generations/check.py $(NIX_GENERATIONS) $(NIX_CASES)

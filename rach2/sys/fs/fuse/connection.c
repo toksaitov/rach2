@@ -21,7 +21,8 @@
 #define FUSE_OFFERED                                                                        \
     (FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS |       \
      FUSE_READDIRPLUS_AUTO | FUSE_NO_OPEN_SUPPORT | FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | \
-     FUSE_CACHE_SYMLINKS | FUSE_NO_OPENDIR_SUPPORT | FUSE_EXPLICIT_INVAL_DATA | FUSE_POSIX_ACL)
+     FUSE_CACHE_SYMLINKS | FUSE_NO_OPENDIR_SUPPORT | FUSE_EXPLICIT_INVAL_DATA |             \
+     FUSE_ATOMIC_O_TRUNC | FUSE_POSIX_ACL)
 #define FUSE_OFFERED2 FUSE_HAS_EXPIRE_ONLY
 
 enum fuse_state { FUSE_NEW, FUSE_NEGOTIATING, FUSE_READY, FUSE_DEAD };
@@ -54,6 +55,7 @@ struct fuse_conn {
     uint32_t max_write;
     uint32_t flags, flags2; /* what INIT offered and the daemon took */
     uint32_t max_pages;     /* of one READ or WRITE */
+    uint32_t pages_limit;   /* the most `max_pages` may be, the transport's */
     uint32_t max_readahead; /* bytes */
     int init_retried;
     uint32_t count;
@@ -206,6 +208,9 @@ static void abort_with(struct fuse_conn *fc, int error)
     }
     wq_wake(&fc->device, WQ_HANGUP);
     wq_wake_all(&fc->clients);
+    if (fc->kick) {
+        fc->kick(fc->argument);
+    }
 }
 
 struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
@@ -214,6 +219,7 @@ struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
 
     if (fc) {
         fc->refs = 1;
+        fc->pages_limit = FUSE_MAX_MAX_PAGES;
         fc->limit = FUSE_REQUEST_LIMIT;
         fc->congestion = 3 * FUSE_REQUEST_LIMIT / 4;
         fc->userns = &init_userns;
@@ -399,6 +405,9 @@ static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, u
     fc->max_pages = FUSE_DEFAULT_MAX_PAGES;
     if ((fc->flags & FUSE_MAX_PAGES) && len >= 30u && out->max_pages) {
         fc->max_pages = out->max_pages < FUSE_MAX_MAX_PAGES ? out->max_pages : FUSE_MAX_MAX_PAGES;
+    }
+    if (fc->max_pages > fc->pages_limit) {
+        fc->max_pages = fc->pages_limit;
     }
     fc->max_readahead =
         out->max_readahead < FUSE_READAHEAD_MAX ? out->max_readahead & ~4095u : FUSE_READAHEAD_MAX;
@@ -588,6 +597,22 @@ int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *bod
         return -ENOENT;
     }
     return answer(fc, r, out, body, len);
+}
+
+uint32_t fuse_reply_room(const struct fuse_request *r)
+{
+    if (r->in.opcode == FUSE_INIT) {
+        return (uint32_t)(sizeof(struct fuse_out) + sizeof(struct fuse_init_out));
+    }
+    return (uint32_t)sizeof(struct fuse_out) + r->max;
+}
+
+void fuse_conn_limit_pages(struct fuse_conn *fc, uint32_t pages)
+{
+    if (pages == 0) {
+        pages = 1;
+    }
+    fc->pages_limit = pages < FUSE_MAX_MAX_PAGES ? pages : FUSE_MAX_MAX_PAGES;
 }
 
 struct userns *fuse_conn_userns(const struct fuse_conn *fc)

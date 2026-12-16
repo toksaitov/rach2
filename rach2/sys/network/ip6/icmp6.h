@@ -71,10 +71,8 @@ struct netdev;
  * `nd6_rx` and MLD to `mld6_rx`. A Packet Too Big that quotes a datagram
  * from this machine gives its MTU to `ip6_pmtu_lower` for the quoted
  * destination, unless it came from the wire about a destination of this
- * machine's own, which no link between could have refused. A destination
- * unreachable, a Packet Too Big, a time exceeded or a parameter problem
- * about a UDP datagram goes to `udp_icmp_error`. Called with interrupts
- * off, from `ip6_walk`.
+ * machine's own, which no link between could have refused. Called with
+ * interrupts off, from `ip6_walk`.
  */
 void icmp6_rx(struct netdev *nd, const uint8_t *src, const uint8_t *dst, uint8_t hlim,
               const uint8_t *data, uint16_t len);

@@ -163,6 +163,7 @@ C_SRC_SHARED = kernel.c \
     sys/proc/pidfd.c \
     sys/proc/coredump.c \
     sys/proc/kcmp.c \
+    sys/proc/filecap.c \
     sys/proc/process_vm.c \
     sys/proc/rseq.c \
     sys/proc/membarrier.c \

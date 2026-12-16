@@ -217,9 +217,7 @@ static int32_t dgram_sent(int r, int32_t len)
  * error, -EACCES for a broadcast address without `SO_BROADCAST`, -EMSGSIZE
  * past 65,507 IPv4 or 65,527 IPv6 bytes (`UDP_PAYLOAD_MAX`), -EAGAIN when
  * no ephemeral port is free, -EPIPE when shutdown(2) shut the sending half,
- * or the error of `udp_tx` that `dgram_sent` reports, and -ENOBUFS too on
- * a socket with IP_RECVERR, or IPV6_RECVERR for an IPv6 destination, as
- * Linux's udp_send_skb and udp_v6_send_skb report it.
+ * or the error of `udp_tx` that `dgram_sent` reports.
  *
  * The EPIPE comes after the other checks and the bind, and posts no
  * SIGPIPE, as Linux's: udp_sendmsg and udpv6_sendmsg build the datagram
@@ -263,12 +261,7 @@ static int32_t dgram_send_opt(struct socket *sock, net_addr_t dst_ip, uint16_t d
     if (sock->shutdown & SOCK_SEND_SHUTDOWN) {
         return -EPIPE;
     }
-    r = udp_tx(sock, dst_ip, dst_port, buf, len, opt);
-    if (r == -ENOBUFS &&
-        (sock->recverr & (dst_ip.family == AF_INET6 ? SOCK_RECVERR6 : SOCK_RECVERR4))) {
-        return r;
-    }
-    return dgram_sent(r, (int32_t)len);
+    return dgram_sent(udp_tx(sock, dst_ip, dst_port, buf, len, opt), (int32_t)len);
 }
 
 /* The raw send buffer: one frame, filled from the caller's memory in a
@@ -326,9 +319,6 @@ static void raw_count_sent(const struct socket *sock, int r, const uint8_t *msg,
 #define MSG_PEEK     0x2
 #define MSG_TRUNC    0x20
 #define MSG_WAITALL  0x100
-/* A receive of the error queue (`errq_take`), which never waits; it marks
- * recvmsg's `msg_flags` too. */
-#define MSG_ERRQUEUE 0x2000
 /* A send flag: an EPIPE posts no SIGPIPE (`sock_stream_sent`). */
 #define MSG_NOSIGNAL 0x4000
 
@@ -367,6 +357,7 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 #define IPV6_MULTICAST_LOOP 19
 #define IPV6_JOIN_GROUP     20
 #define IPV6_LEAVE_GROUP    21
+#define IPV6_RECVERR        25
 #define IPV6_RECVPKTINFO    49
 #define IPV6_PKTINFO        50
 #define IPV6_RECVHOPLIMIT   51
@@ -389,7 +380,8 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 #define NETLINK_LIST_MEMBERSHIPS 9 /* getsockopt: the groups joined */
 
 /* msg_flags: the control messages did not all fit the caller's buffer. */
-#define MSG_CTRUNC 0x8
+#define MSG_CTRUNC   0x8
+#define MSG_ERRQUEUE 0x2000
 
 /* The options of SOL_IP a socket of AF_INET, or one of AF_INET6 for its
  * IPv4 traffic, keeps, by Linux's numbers: IP_TOS and IP_TTL, the type of
@@ -408,12 +400,6 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 #define IP_RECVERR      11
 #define IP_RECVTTL      12
 #define IP_RECVTOS      13
-
-/* IPV6_RECVERR, IP_RECVERR's IPv6 option, at SOL_IPV6; and the bytes of the
- * report a receive of the error queue gives with either, a struct
- * sock_extended_err of 16 bytes and then the error's sender. */
-#define IPV6_RECVERR 25
-#define SOCK_EE_LEN  16
 
 /* struct in_pktinfo: the interface's index (4 bytes), the local address a
  * reply goes from (4) and the datagram's destination (4). */
@@ -1690,98 +1676,6 @@ static int32_t stream_recv(fd_entry_t *entry, uintptr_t buf_ptr, int len, int fl
     return stream_readv(entry, &one, 1, flags);
 }
 
-/** Whether a receive with `flags` on `sock` reads its error queue:
- * MSG_ERRQUEUE on an AF_INET or AF_INET6 socket. */
-static int errq_wanted(const struct socket *sock, int flags)
-{
-    return (flags & MSG_ERRQUEUE) && (sock->family == AF_INET || sock->family == AF_INET6);
-}
-
-/**
- * Take the oldest report of the error queue of `sock` (`errq`), and set the
- * socket's pending error to the next report's errno, or to 0 when none is
- * left, as Linux's sock_dequeue_err_skb does. Returns the entry, its
- * `sock_ee` and the quoted payload in its bytes, which the caller frees
- * with `kfree`, or NULL when the queue is empty. Never waits.
- */
-static struct sock_dgram *errq_take(struct socket *sock)
-{
-    uint32_t flags = net_lock();
-    struct sock_dgram *d = sock_dgq_pop(&sock->errq);
-
-    if (d && sock->errq.head) {
-        struct sock_ee next;
-
-        k_memcpy(&next, SOCK_DGRAM_DATA(sock->errq.head), sizeof(next));
-        sock->so_error = (int)next.err;
-        wq_wake(&sock->waiters, WQ_DATA);
-    } else if (d) {
-        sock->so_error = 0;
-    }
-    net_unlock(flags);
-    return d;
-}
-
-/**
- * recv(2) or recvfrom(2) with MSG_ERRQUEUE on an AF_INET or AF_INET6
- * socket: the payload the oldest report of its error queue quotes
- * (`errq_take`), cut to the `len` bytes at `buf_ptr`, which the caller has
- * checked, and the datagram's destination in `*dst` and `*port`. Returns
- * the bytes copied, -EAGAIN when the queue is empty, or -EFAULT with the
- * report taken, as Linux's ip_recv_error drops it.
- */
-static int32_t errq_recv(struct socket *sock, uintptr_t buf_ptr, int len, net_addr_t *dst,
-                         uint16_t *port)
-{
-    struct sock_dgram *d = errq_take(sock);
-    uint32_t n;
-    int32_t r;
-
-    if (!d) {
-        return -EAGAIN;
-    }
-    n = d->len - (uint32_t)sizeof(struct sock_ee);
-    if (n > (uint32_t)len) {
-        n = (uint32_t)len;
-    }
-    r = n > 0 && copy_to_user((void __user *)buf_ptr, SOCK_DGRAM_DATA(d) + sizeof(struct sock_ee),
-                              n) != 0
-            ? -EFAULT
-            : (int32_t)n;
-    *dst = d->src;
-    *port = d->port;
-    kfree(d);
-    return r;
-}
-
-/**
- * The receive of recvfrom(2) on the socket of `entry` that is not a stream,
- * or of an AF_INET or AF_INET6 socket's error queue (`errq_recv`) for
- * MSG_ERRQUEUE in `flags`: at most `len` bytes into `buf_ptr`, with the
- * sender in `*src_ip` and `*src_port`. MSG_PEEK and MSG_TRUNC in `flags`
- * are the socket layer's SOCK_RECV_* flags; MSG_DONTWAIT, or O_NONBLOCK on
- * the descriptor, takes only what is queued. Returns the bytes taken, or
- * -EFAULT or the error of the receive.
- */
-static int32_t recvfrom_dgram(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags,
-                              net_addr_t *src_ip, uint16_t *src_port)
-{
-    uint8_t *buf = (uint8_t __force *)(void __user *)buf_ptr;
-    int how =
-        ((flags & MSG_PEEK) ? SOCK_RECV_PEEK : 0) | ((flags & MSG_TRUNC) ? SOCK_RECV_TRUNC : 0);
-
-    if (!user_buffer_ok(buf_ptr, (uint32_t)len, 1)) {
-        return -EFAULT;
-    }
-    if (errq_wanted(entry->sock, flags)) {
-        return errq_recv(entry->sock, buf_ptr, len, src_ip, src_port);
-    }
-    if ((flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK))) {
-        return socket_try_recv(entry->sock, buf, len, src_ip, src_port, how);
-    }
-    return socket_recv(entry->sock, buf, len, src_ip, src_port, how);
-}
-
 /**
  * recvfrom(2): a stream socket behaves like recv (no source writeback); a
  * datagram socket reports the source address, truncated to the caller's
@@ -1825,6 +1719,9 @@ static int32_t do_recvfrom(int fd, uintptr_t buf_ptr, int len, int flags, uintpt
     uint32_t addr_give = 0;
     int want_addr;
     int bytes;
+    int nonblock;
+    int peek = (flags & MSG_PEEK) != 0;
+    int how = (peek ? SOCK_RECV_PEEK : 0) | ((flags & MSG_TRUNC) ? SOCK_RECV_TRUNC : 0);
 
     k_memset(&src_ip, 0, sizeof(src_ip));
     if (len < 0 || !user_span_ok(buf_ptr, (uint32_t)len)) {
@@ -1853,10 +1750,23 @@ static int32_t do_recvfrom(int fd, uintptr_t buf_ptr, int len, int flags, uintpt
         return -EOPNOTSUPP;
     }
 
-    if (entry->sock->type == SOCK_STREAM && !errq_wanted(entry->sock, flags)) {
+    nonblock = (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
+
+    if (entry->sock->type == SOCK_STREAM) {
         return stream_recv(entry, buf_ptr, len, flags);
     }
-    bytes = recvfrom_dgram(entry, buf_ptr, len, flags, &src_ip, &src_port);
+    if (!user_buffer_ok(buf_ptr, (uint32_t)len, 1)) {
+        return -EFAULT;
+    }
+
+    if (nonblock) {
+        bytes = socket_try_recv(entry->sock, (uint8_t __force *)(void __user *)buf_ptr, len,
+                                &src_ip, &src_port, how);
+    } else {
+        bytes = socket_recv(entry->sock, (uint8_t __force *)(void __user *)buf_ptr, len, &src_ip,
+                            &src_port, how);
+    }
+
     if (bytes < 0) {
         return bytes;
     }
@@ -2369,15 +2279,6 @@ static int32_t do_recv(int fd, uintptr_t buf_ptr, int len, int flags)
     }
     nonblock = (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
 
-    if (errq_wanted(entry->sock, flags)) {
-        net_addr_t dst;
-        uint16_t port;
-
-        if (!user_buffer_ok(buf_ptr, (uint32_t)len, 1)) {
-            return -EFAULT;
-        }
-        return errq_recv(entry->sock, buf_ptr, len, &dst, &port);
-    }
     if (entry->sock->type == SOCK_DGRAM || entry->sock->type == SOCK_RAW) {
         int how = (peek ? SOCK_RECV_PEEK : 0) | ((flags & MSG_TRUNC) ? SOCK_RECV_TRUNC : 0);
 
@@ -2885,6 +2786,7 @@ static int ipv6_option_known(int optname)
     case IPV6_MULTICAST_LOOP:
     case IPV6_JOIN_GROUP:
     case IPV6_LEAVE_GROUP:
+    case IPV6_RECVERR:
     case IPV6_RECVPKTINFO:
     case IPV6_RECVHOPLIMIT:
     case IPV6_RECVTCLASS:
@@ -2894,6 +2796,29 @@ static int ipv6_option_known(int optname)
     default:
         return 0;
     }
+}
+
+/**
+ * Set one family's UDP receive-error flag under the network lock. Clearing
+ * it discards the queued errors, as Linux purges its error queue. Other
+ * socket types have no ICMP error queue and return -ENOPROTOOPT.
+ */
+static int32_t recverr_set(struct socket *sock, uint8_t bit, int val)
+{
+    uint32_t held;
+
+    if (sock->type != SOCK_DGRAM) {
+        return -ENOPROTOOPT;
+    }
+    held = net_lock();
+    if (val) {
+        sock->recverr |= bit;
+    } else {
+        sock->recverr &= (uint8_t)~bit;
+        sock_dgq_flush(&sock->errq);
+    }
+    net_unlock(held);
+    return 0;
 }
 
 /** The SOCK_RX_* bit of the IPV6_RECV* option `optname`, or 0. */
@@ -2964,6 +2889,8 @@ static int32_t ipv6_set(struct socket *sock, int optname, uintptr_t optval_ptr, 
         }
         sock->mif6 = val;
         return 0;
+    case IPV6_RECVERR:
+        return recverr_set(sock, SOCK_ERR_V6, val);
     case IPV6_CHECKSUM:
         if (sock->type != SOCK_RAW) {
             return -ENOPROTOOPT;
@@ -3010,6 +2937,12 @@ static int32_t ipv6_get(const struct socket *sock, int optname, int *val)
             return -ENOPROTOOPT;
         }
         *val = sock->protocol == IPPROTO_ICMPV6 ? 2 : sock->csum6;
+        return 0;
+    case IPV6_RECVERR:
+        if (sock->type != SOCK_DGRAM) {
+            return -ENOPROTOOPT;
+        }
+        *val = (sock->recverr & SOCK_ERR_V6) != 0;
         return 0;
     case IPV6_RECVPKTINFO:
     case IPV6_RECVHOPLIMIT:
@@ -3811,41 +3744,15 @@ static int32_t sol_socket_get(struct socket *sock, int optname, int32_t len, uin
 }
 
 /**
- * Set the SOCK_RECVERR* bit `bit` of the UDP socket `sock`, for IP_RECVERR
- * or IPV6_RECVERR, when `on`, and clear it otherwise, which also empties
- * the error queue, as Linux's skb_errqueue_purge does. Returns 0, or
- * -ENOPROTOOPT for a socket that is not UDP, whose ICMP errors this stack
- * queues nowhere.
- */
-static int32_t recverr_set(struct socket *sock, uint8_t bit, int on)
-{
-    uint32_t flags;
-
-    if (sock->type != SOCK_DGRAM) {
-        return -ENOPROTOOPT;
-    }
-    flags = net_lock();
-    if (on) {
-        sock->recverr |= bit;
-    } else {
-        sock->recverr &= (uint8_t)~bit;
-        sock_dgq_flush(&sock->errq);
-    }
-    net_unlock(flags);
-    return 0;
-}
-
-/**
  * setsockopt at SOL_IP on `sock`, `val` the caller's int, or with fewer
  * bytes its one byte, or with none 0, as Linux's do_ip_setsockopt reads
  * them: IP_TOS, which on a stream keeps the ECN bits TCP owns and sets
  * SO_PRIORITY as Linux does (`tos_priority`); IP_TTL, 1 to 255 or -1 for the
  * default; IP_MTU_DISCOVER, an IP_PMTUDISC_* value; IP_PKTINFO, IP_RECVTTL
  * and IP_RECVTOS, which have a receive report what they name
- * (`put_rx_control`); IP_RECVERR on a UDP socket (`recverr_set`); and
- * IP_OPTIONS, which takes no options, the only ones kept. Returns 0,
- * -EINVAL for a value out of range, or -ENOPROTOOPT for IP options to set
- * and for every other option, IP_HDRINCL, IP_RECVERR on another socket,
+ * (`put_rx_control`); and IP_OPTIONS, which takes no options, the only
+ * ones kept. Returns 0, -EINVAL for a value out of range, or -ENOPROTOOPT
+ * for IP options to set and for every other option, IP_HDRINCL,
  * IP_MTU, IP_FREEBIND, IP_TRANSPARENT and the multicast ones among them.
  */
 static int32_t ip_option_set(struct socket *sock, int optname, int optlen, int val)
@@ -3880,6 +3787,8 @@ static int32_t ip_option_set(struct socket *sock, int optname, int optlen, int v
             return -EINVAL;
         }
         return optlen == 0 ? 0 : -ENOPROTOOPT;
+    case IP_RECVERR:
+        return recverr_set(sock, SOCK_ERR_V4, val);
     case IP_RECVTTL:
         sock->rxopt = (uint8_t)(val ? sock->rxopt | SOCK_RX_TTL : sock->rxopt & ~SOCK_RX_TTL);
         return 0;
@@ -3889,8 +3798,6 @@ static int32_t ip_option_set(struct socket *sock, int optname, int optlen, int v
     case IP_RECVTOS:
         bit = SOCK_RX4_TOS;
         break;
-    case IP_RECVERR:
-        return recverr_set(sock, SOCK_RECVERR4, val != 0);
     default:
         return -ENOPROTOOPT;
     }
@@ -3919,6 +3826,12 @@ static int32_t ip_option_get(const struct socket *sock, int optname, int *val, u
     case IP_OPTIONS:
         *width = 0;
         return 0;
+    case IP_RECVERR:
+        if (sock->type != SOCK_DGRAM) {
+            return -ENOPROTOOPT;
+        }
+        *val = (sock->recverr & SOCK_ERR_V4) != 0;
+        return 0;
     case IP_RECVTTL:
         *val = (sock->rxopt & SOCK_RX_TTL) != 0;
         return 0;
@@ -3928,9 +3841,6 @@ static int32_t ip_option_get(const struct socket *sock, int optname, int *val, u
     case IP_RECVTOS:
         *val = (sock->rxopt4 & SOCK_RX4_TOS) != 0;
         return 0;
-    case IP_RECVERR:
-        *val = (sock->recverr & SOCK_RECVERR4) != 0;
-        return sock->type == SOCK_DGRAM ? 0 : -ENOPROTOOPT;
     default:
         return -ENOPROTOOPT;
     }
@@ -3948,9 +3858,8 @@ static int32_t ip_option_get(const struct socket *sock, int optname, int *val, u
  * (`icmp6_filter_set`); and on an AF_INET or AF_INET6 socket IPPROTO_TCP on
  * a stream (`tcp_option_set`), SOL_IP on an AF_INET one and for the IPv4
  * traffic of an AF_INET6 one that is not raw (`ip_option_set`), and
- * SOL_IPV6 on an AF_INET6 one: IPV6_V6ONLY before the socket is bound,
- * IPV6_RECVERR on a UDP one (`recverr_set`), and the options `ipv6_set`
- * keeps. Any other level, SOL_UDP and SOL_PACKET
+ * SOL_IPV6 on an AF_INET6 one: IPV6_V6ONLY before the socket is bound, and
+ * the options `ipv6_set` keeps. Any other level, SOL_UDP and SOL_PACKET
  * among them, is -ENOPROTOOPT: a DHCP client refused PACKET_AUXDATA checks
  * each datagram's UDP checksum itself, which is what this stack needs, since
  * it checks none for a packet socket. A negative length is -EINVAL, and an
@@ -4007,9 +3916,6 @@ static int32_t do_setsockopt(int fd, int level, int optname, uintptr_t optval_pt
         }
         sock->v6only = val != 0;
         return 0;
-    }
-    if (level == SOL_IPV6 && sock->family == AF_INET6 && optname == IPV6_RECVERR) {
-        return optlen < (int)sizeof(int) ? -EINVAL : recverr_set(sock, SOCK_RECVERR6, val != 0);
     }
     if (level == SOL_IPV6 && sock->family == AF_INET6 && ipv6_option_known(optname)) {
         return ipv6_set(sock, optname, optval_ptr, optlen, val);
@@ -4113,9 +4019,6 @@ static int32_t do_getsockopt(int fd, int level, int optname, uintptr_t optval_pt
         if (optname == IPV6_V6ONLY) {
             val = sock->v6only;
             r = 0;
-        } else if (optname == IPV6_RECVERR) {
-            val = (sock->recverr & SOCK_RECVERR6) != 0;
-            r = sock->type == SOCK_DGRAM ? 0 : -ENOPROTOOPT;
         } else {
             r = ipv6_option_known(optname) ? ipv6_get(sock, optname, &val) : -ENOPROTOOPT;
         }
@@ -5016,106 +4919,86 @@ static int32_t recvmsg_dgram(fd_entry_t *entry, const struct kernel_msghdr *hdr,
 }
 
 /**
- * Write the control message of the report `ee` that a receive of the error
- * queue of `sock` gives into the control buffer of `hdr`, of which `*used`
- * bytes are filled: at SOL_IP and IP_RECVERR on an AF_INET socket and at
- * SOL_IPV6 and IPV6_RECVERR on an AF_INET6 one, a struct
- * sock_extended_err of SOCK_EE_LEN bytes and the error's sender, a
- * sockaddr_in or a sockaddr_in6. Returns 0, or the fault of `put_cmsg`.
+ * Return the oldest UDP error as a Linux MSG_ERRQUEUE receive. Its quote
+ * supplies the payload and destination, and the control message carries
+ * the error and the ICMP source. Return bytes copied or a negative errno.
  */
-static int32_t errq_cmsg(const struct socket *sock, const struct sock_ee *ee,
-                         struct kernel_msghdr *hdr, uint32_t *used)
-{
-    uint8_t eh[SOCK_EE_LEN + SOCKADDR_IN6_LEN];
-    int v6 = sock->family == AF_INET6;
-
-    k_memset(eh, 0, sizeof(eh));
-    SC_WLE32(eh, ee->err);
-    eh[4] = ee->origin;
-    eh[5] = ee->type;
-    eh[6] = ee->code;
-    SC_WLE32(eh + 8, ee->info);
-    inet_endpoint_out(eh + SOCK_EE_LEN, sock->family, ee->offender, 0);
-    return put_cmsg(hdr->msg_control, (uint32_t)hdr->msg_controllen, used, v6 ? SOL_IPV6 : SOL_IP,
-                    v6 ? IPV6_RECVERR : IP_RECVERR, eh,
-                    SOCK_EE_LEN + (v6 ? SOCKADDR_IN6_LEN : SOCKADDR_IN_LEN), &hdr->msg_flags);
-}
-
-/**
- * recvmsg(2) with MSG_ERRQUEUE on the AF_INET or AF_INET6 socket `sock`,
- * whose header `hdr` the caller read from `msg_ptr`: the oldest report of
- * its error queue (`errq_take`), as Linux's ip_recv_error and
- * ipv6_recv_error give it. The payload the error quoted fills the buffers,
- * cut with MSG_TRUNC in `msg_flags`; `msg_name` is the datagram's
- * destination; and one control message follows, at SOL_IP and IP_RECVERR
- * on an AF_INET socket and at SOL_IPV6 and IPV6_RECVERR on an AF_INET6 one:
- * a struct sock_extended_err and the error's sender, a sockaddr_in or a
- * sockaddr_in6, an IPv4 one mapped. `msg_flags` has MSG_ERRQUEUE. The
- * address and control buffers are checked before the report is taken.
- * Returns the bytes copied, -EAGAIN when the queue is empty, -EFAULT, with
- * the report taken once its payload could not be copied, as Linux's
- * ip_recv_error drops it, or -ENOMEM for the copy of a vector of more than
- * eight buffers.
- */
-static int32_t recvmsg_errqueue(struct socket *sock, struct kernel_msghdr *hdr, uintptr_t msg_ptr,
-                                int flags)
+static int32_t recvmsg_error(struct socket *sock, struct kernel_msghdr *hdr, uintptr_t msg,
+                             int flags)
 {
     struct kernel_iovec local[8], *iov = local;
-    uint32_t iovlen = (uint32_t)hdr->msg_iovlen;
-    uint32_t addr_len = sockaddr_len_of(sock), give, n = 0, used = 0;
-    uint8_t sa[SOCKADDR_IN6_LEN];
-    struct sock_dgram *d = 0;
-    struct sock_ee ee;
-    int32_t taken;
+    int count = (int)hdr->msg_iovlen;
+    struct sock_dgram *d;
+    struct {
+        struct net_rxerror err;
+        uint8_t offender[SOCKADDR_IN6_LEN];
+    } control;
+    uint8_t addr[SOCKADDR_IN6_LEN];
+    uint32_t held, addr_len, give, used = 0;
+    int family, level, option;
+    long rc;
 
-    give = (uint32_t)hdr->msg_namelen < addr_len ? (uint32_t)hdr->msg_namelen : addr_len;
-    if ((hdr->msg_name && give > 0 && !user_buffer_ok(hdr->msg_name, give, 1)) ||
-        (hdr->msg_control && hdr->msg_controllen > 0 &&
-         (hdr->msg_controllen > 0x7FFFFFFFu ||
-          !user_buffer_ok(hdr->msg_control, (uint32_t)hdr->msg_controllen, 1)))) {
-        return -EFAULT;
-    }
-    if (iovlen > sizeof(local) / sizeof(local[0])) {
-        iov = kmalloc((size_t)iovlen * sizeof(*iov));
+    if (count > (int)(sizeof(local) / sizeof(local[0]))) {
+        iov = kmalloc((size_t)count * sizeof(*iov));
         if (!iov) {
             return -ENOMEM;
         }
     }
-    taken = (int32_t)iov_import(iov, hdr->msg_iov, (int)iovlen, -1);
-    if (taken >= 0) {
-        d = errq_take(sock);
-        taken = d ? 0 : -EAGAIN;
+    rc = iov_import(iov, hdr->msg_iov, count, -1);
+    if (rc < 0) {
+        goto out;
     }
+    held = net_lock();
+    d = sock_dgq_pop(&sock->errq);
     if (d) {
-        k_memcpy(&ee, SOCK_DGRAM_DATA(d), sizeof(ee));
-        n = d->len - (uint32_t)sizeof(ee);
-        taken = dgram_spread(iov, (int)iovlen, SOCK_DGRAM_DATA(d) + sizeof(ee), n);
+        sock->so_error = sock->errq.head ? (int)sock->errq.head->error.error : 0;
     }
+    net_unlock(held);
+    if (!d) {
+        rc = -EAGAIN;
+        goto out;
+    }
+    rc = dgram_spread(iov, count, SOCK_DGRAM_DATA(d), d->len);
+    if (rc < 0) {
+        goto drop;
+    }
+    hdr->msg_flags = MSG_ERRQUEUE | ((unsigned int)flags & MSG_CMSG_CLOEXEC);
+    if ((uint32_t)rc < d->len) {
+        hdr->msg_flags |= MSG_TRUNC;
+    }
+    addr_len = sockaddr_len_of(sock);
+    give = (uint32_t)hdr->msg_namelen;
+    if (give > addr_len) {
+        give = addr_len;
+    }
+    inet_endpoint_out(addr, sock->family, d->src, d->port);
+    hdr->msg_namelen = hdr->msg_name ? (int)addr_len : 0;
+    if (hdr->msg_name && give && copy_to_user((void __user *)hdr->msg_name, addr, give) != 0) {
+        rc = -EFAULT;
+        goto drop;
+    }
+    family = d->error.origin == NET_ERR_ICMP6 || sock->family == AF_INET6 ? AF_INET6 : AF_INET;
+    level = family == AF_INET6 ? SOL_IPV6 : SOL_IP;
+    option = family == AF_INET6 ? IPV6_RECVERR : IP_RECVERR;
+    control.err = d->error;
+    addr_len = family == AF_INET6 ? SOCKADDR_IN6_LEN : SOCKADDR_IN_LEN;
+    inet_endpoint_out(control.offender, (uint16_t)family, d->info.dst, 0);
+    if (put_cmsg(hdr->msg_control, (uint32_t)hdr->msg_controllen, &used, level, option, &control,
+                 (uint32_t)sizeof(control.err) + addr_len, &hdr->msg_flags) != 0) {
+        rc = -EFAULT;
+        goto drop;
+    }
+    hdr->msg_controllen = used;
+    if (msghdr_put(msg, hdr) != 0) {
+        rc = -EFAULT;
+    }
+drop:
+    kfree(d);
+out:
     if (iov != local) {
         kfree(iov);
     }
-    if (taken < 0) {
-        if (d) {
-            kfree(d);
-        }
-        return taken;
-    }
-    hdr->msg_flags = MSG_ERRQUEUE | (n > (uint32_t)taken ? (unsigned int)MSG_TRUNC : 0u) |
-                     ((unsigned int)flags & MSG_CMSG_CLOEXEC);
-    inet_endpoint_out(sa, sock->family, d->src, d->port);
-    kfree(d);
-    if (hdr->msg_name && give > 0 && copy_to_user((void __user *)hdr->msg_name, sa, give) != 0) {
-        return -EFAULT;
-    }
-    hdr->msg_namelen = (int)addr_len;
-    if (errq_cmsg(sock, &ee, hdr, &used) != 0) {
-        return -EFAULT;
-    }
-    hdr->msg_controllen = used;
-    if (msghdr_put(msg_ptr, hdr) != 0) {
-        return -EFAULT;
-    }
-    return taken;
+    return (int32_t)rc;
 }
 
 /**
@@ -5206,8 +5089,9 @@ static int32_t do_recvmsg(int fd, uintptr_t msg_ptr, int flags)
     if (!user_buffer_ok(msg_ptr, msghdr_size(), 1)) {
         return -EFAULT;
     }
-    if (errq_wanted(entry->sock, flags)) {
-        return recvmsg_errqueue(entry->sock, &hdr, msg_ptr, flags);
+    if (flags & MSG_ERRQUEUE) {
+        return entry->sock->type == SOCK_DGRAM ? recvmsg_error(entry->sock, &hdr, msg_ptr, flags)
+                                               : -EAGAIN;
     }
     if (entry->sock->type == SOCK_STREAM) {
         return recvmsg_stream(entry, &hdr, msg_ptr, flags);

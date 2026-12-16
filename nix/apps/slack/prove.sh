@@ -1,13 +1,14 @@
 #!/bin/sh
 # Exercise desktop and browser dispatch without using an account.
 set -eu
+# Telegram's menu entry is named by the id of its window.
 case ${1:-} in
-    slack) scheme=slack link=slack://open ;;
-    telegram-desktop) scheme=tg link='tg://setlanguage?lang=ru' ;;
+    slack) scheme=slack link=slack://open entry=slack.desktop ;;
+    telegram-desktop) scheme=tg link='tg://setlanguage?lang=ru' entry=org.telegram.desktop.desktop ;;
     *) printf 'usage: %s slack|telegram-desktop\n' "$0" >&2; exit 2 ;;
 esac
 LC_ALL=C gio mime "x-scheme-handler/$scheme" |
-    grep -F "Default application for" | grep -F ": $1.desktop"
+    grep -F "Default application for" | grep -F ": $entry"
 work=
 trap '[ -z "$work" ] || rm -rf "$work"' EXIT
 trap 'exit 129' HUP

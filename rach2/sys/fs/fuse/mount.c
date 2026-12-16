@@ -299,6 +299,47 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     return 0;
 }
 
+int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
+{
+    struct fuse_fs *fs = kzalloc(sizeof(*fs));
+    int rc;
+
+    if (!fs) {
+        return -ENOMEM;
+    }
+    wait_queue_init(&fs->dirs);
+    fs->conn = fc;
+    fs->default_permissions = 1;
+    fs->allow_other = 1;
+    fs->sync_fs = 1;
+    fs->destroy = 1;
+    fs->max_read = FUSE_IO_MAX;
+    mnt->root = fuse_root(fs);
+    if (!mnt->root) {
+        fuse_conn_abort(fc);
+        kfree(fs);
+        return -ENOMEM;
+    }
+    fuse_conn_get(fc);
+    rc = fuse_conn_start(fc);
+    if (rc == 0) {
+        rc = fuse_conn_ready(fc);
+    }
+    if (rc != 0) {
+        fuse_conn_abort(fc);
+        fuse_put(mnt, mnt->root);
+        mnt->root = NULL;
+        fuse_conn_put(fc);
+        kfree(fs);
+        return rc;
+    }
+    mnt->priv = fs;
+    mnt->names_by_upcall = 1;
+    mnt->sb_posixacl = 1;
+    fuse_conn_set_notify(fc, fuse_notify, fs);
+    return 0;
+}
+
 /** Abort when a forced unmount needs to drain the mount's upcalls. */
 static void fuse_umount_begin(struct vfs_mount *mnt)
 {
@@ -412,6 +453,11 @@ static const struct vfs_type fuse_type = {"fuse", fuse_mount,     &fuse_ops,  0,
 static const struct vfs_type fuseblk_type = {
     "fuseblk", fuse_mount, &fuse_ops, 0, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, fuse_option};
 
+const struct vfs_ops *fuse_mount_ops(void)
+{
+    return &fuse_ops;
+}
+
 int fuse_mount_register(void)
 {
     int rc;
@@ -426,6 +472,7 @@ int fuse_mount_register(void)
     fuse_ops.read = fuse_read;
     fuse_ops.write = fuse_write;
     fuse_ops.truncate = fuse_truncate;
+    fuse_ops.open_cut = fuse_open_cut;
     fuse_ops.fsync = fuse_fsync;
     fuse_ops.readdir = fuse_readdir;
     fuse_ops.create = fuse_create;

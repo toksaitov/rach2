@@ -7,7 +7,7 @@
 .Nd Tailscale node daemon, and its start on a system in RAM
 .Sh SYNOPSIS
 .Nm tailscaled
-.Fl -tun Ns = Ns Cm userspace-networking
+.Op Fl -tun Ns = Ns Ar interface
 .Op Fl -statedir Ns = Ns Ar directory
 .Op Fl -state Ns = Ns Ar file
 .Op Fl -socket Ns = Ns Ar path
@@ -125,15 +125,30 @@ on a processor with neither RDSEED nor RDRAND.
 QEMU's default processor has neither, so a virtual machine needs
 .Ql -cpu max
 or another model with one.
-.Ss The GNU system
-The GNU root has both programs, and nothing starts the daemon.
-Root starts it with
-.Dl mkdir -p /var/lib/tailscale
-.Dl tailscaled --tun=userspace-networking --statedir=/var/lib/tailscale
-and logs in with
-.Ql tailscale up --accept-dns=false .
+.Ss Installed systems
+The daemon normally opens
+.Pa tailscale0
+and installs routes and rules for the tailnet.
+Peer connections to the local SSH port go to OpenSSH.
+On the NixOS system,
+.Va rach2.tailscale.enable
+starts it under systemd.
+On the installed GNU system,
+.Xr init 8
+supervises it when
+.Pa /etc/rach2/tailscaled.enable
+exists.
+In both cases root enrols the node with
+.Ql tailscale up .
+See
+.Pa nix/tailscale/Readme.md
+in the source tree for enrolment and recovery.
 .Sh FILES
 .Bl -tag -width Ds
+.It Pa /etc/rach2/tailscaled.enable
+Enables supervision on the installed GNU system.
+.It Pa /var/lib/tailscale/tailscaled.state
+The installed node's private keys and enrolment.
 .It Pa /etc/rach2/tailscale.conf
 The settings of
 .Nm tailscale-node :

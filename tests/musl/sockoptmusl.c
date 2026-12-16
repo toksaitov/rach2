@@ -9,12 +9,11 @@
  * and IP_TTL 64; a new TCP socket reads TCP_NODELAY and TCP_CORK 0,
  * TCP_MAXSEG 536 and SO_SNDBUF 16384.
  *
- * `refusals`: UDP_SEGMENT and UDP_GRO, set and get, IP_RECVERR on a TCP
- * socket, IP_MULTICAST_TTL, SO_DONTROUTE, TCP_NODELAY on a UDP socket,
- * SO_REUSEPORT on a TCP one, a set of TCP_MAXSEG and a get of
- * SO_RCVBUFFORCE are ENOPROTOOPT; a sendmsg with a UDP_SEGMENT control
- * message is EINVAL, a time limit of 1000000 microseconds EDOM, and IP_TTL
- * 0 EINVAL.
+ * `refusals`: UDP_SEGMENT and UDP_GRO, set and get,
+ * IP_MULTICAST_TTL, SO_DONTROUTE, TCP_NODELAY on a UDP socket, SO_REUSEPORT
+ * on a TCP one, a set of TCP_MAXSEG and a get of SO_RCVBUFFORCE are
+ * ENOPROTOOPT; a sendmsg with a UDP_SEGMENT control message is EINVAL, a
+ * time limit of 1000000 microseconds EDOM, and IP_TTL 0 EINVAL.
  *
  * `readback`: SO_SNDBUF 1000 reads 4608 and SO_RCVBUF 100000 reads 200000;
  * IP_TOS 0x10 reads back, in one byte when asked for one, and sets
@@ -34,17 +33,6 @@
  * `rxq-ovfl`: a UDP socket of the smallest SO_RCVBUF with SO_RXQ_OVFL sent
  * ten datagrams of 1000 bytes queues some and drops the rest; the first
  * datagram queued after the queue is read gives the count it dropped.
- *
- * `recverr`: IP_RECVERR and IPV6_RECVERR read 0 on a new UDP socket and 1
- * once set. A datagram "probe" to a closed port of 127.0.0.1 from an
- * unconnected socket without IP_RECVERR leaves it no error; from one with
- * it, sent after, poll reports POLLERR alone, and recvmsg with MSG_ERRQUEUE
- * gives "probe", the closed port as the name, MSG_ERRQUEUE and one control
- * message, IP_RECVERR: ECONNREFUSED from SO_EE_ORIGIN_ICMP, type 3, code
- * 3, from 127.0.0.1. The queue is then empty, EAGAIN, and SO_ERROR 0.
- * Another probe leaves SO_ERROR ECONNREFUSED, and clearing IP_RECVERR
- * empties the queue. Over ::1 with IPV6_RECVERR, the report is IPV6_RECVERR:
- * ECONNREFUSED from SO_EE_ORIGIN_ICMP6, type 1, code 4, from ::1.
  *
  * `pktinfo-lo`: a socket bound to the wildcard address with IP_PKTINFO,
  * IP_RECVTTL and IP_RECVTOS takes a datagram sent to 127.0.0.1 with TTL 9
@@ -101,8 +89,6 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -129,15 +115,6 @@
 #ifndef SO_RCVBUFFORCE
 #define SO_RCVBUFFORCE 33
 #endif
-#ifndef IP_RECVERR
-#define IP_RECVERR 11
-#endif
-#ifndef IPV6_RECVERR
-#define IPV6_RECVERR 25
-#endif
-#ifndef MSG_ERRQUEUE
-#define MSG_ERRQUEUE 0x2000
-#endif
 #define TUNSETIFF          0x400454caU
 #define TUN_IFF_TUN        0x0001
 #define TUN_IFF_NO_PI      0x1000
@@ -161,15 +138,14 @@
 #define RTPROT_BOOT        3
 
 /* The probe's ports: the wildcard socket's, the bound ones', the sender's,
- * the reused one, the overflowing one, the TCP listener's, the one no
- * socket has and the TUN peer's. */
+ * the reused one, the overflowing one, the TCP listener's and the TUN
+ * peer's. */
 #define PORT_WILD  47101
 #define PORT_BOUND 47102
 #define PORT_SRC   47103
 #define PORT_REUSE 47104
 #define PORT_OVFL  47105
 #define PORT_TCP   47106
-#define PORT_SHUT  47107
 #define PORT_PEER  5555
 
 /* The tailnet's addresses: the TUN's and its peer's. */
@@ -356,8 +332,7 @@ static int refusals(void)
         !get_refused(u, SOL_UDP, UDP_SEGMENT_OPT) || !get_refused(u, SOL_UDP, UDP_GRO_OPT)) {
         return fail("refusals: UDP_SEGMENT or UDP_GRO");
     }
-    if (seti(t, IPPROTO_IP, IP_RECVERR, 1) != ENOPROTOOPT ||
-        seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 2) != ENOPROTOOPT ||
+    if (seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 2) != ENOPROTOOPT ||
         seti(u, SOL_SOCKET, SO_DONTROUTE, 1) != ENOPROTOOPT ||
         seti(u, IPPROTO_TCP, TCP_NODELAY, 1) != ENOPROTOOPT ||
         !get_refused(u, SOL_SOCKET, SO_RCVBUFFORCE)) {
@@ -633,169 +608,6 @@ static int rxq_ovfl(void)
     report_held();
     close(rx);
     close(tx);
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* IP_RECVERR.                                                        */
-/* ------------------------------------------------------------------ */
-
-/* Linux's struct sock_extended_err, of <linux/errqueue.h>, and the origins
- * of its reports of ICMP and ICMPv6 errors. */
-struct ext_err {
-    uint32_t ee_errno;
-    uint8_t ee_origin;
-    uint8_t ee_type;
-    uint8_t ee_code;
-    uint8_t ee_pad;
-    uint32_t ee_info;
-    uint32_t ee_data;
-};
-#define EE_ORIGIN_ICMP  2
-#define EE_ORIGIN_ICMP6 3
-
-/** Wait until `fd` polls POLLERR or POLLIN: whether it was POLLERR alone. */
-static int poll_err(int fd)
-{
-    struct pollfd p;
-
-    p.fd = fd;
-    p.events = POLLIN;
-    p.revents = 0;
-    return poll(&p, 1, -1) == 1 && (p.revents & (POLLERR | POLLIN)) == POLLERR;
-}
-
-/** Whether `fd` polls nothing at once, POLLERR and POLLIN among it. */
-static int poll_quiet(int fd)
-{
-    struct pollfd p;
-
-    p.fd = fd;
-    p.events = POLLIN;
-    p.revents = 0;
-    return poll(&p, 1, 0) == 0;
-}
-
-/**
- * Whether the report recvmsg with MSG_ERRQUEUE takes from `fd` is a port
- * unreachable about the datagram "probe" to the `tolen` bytes of loopback
- * address at `to`, a sockaddr_in or a sockaddr_in6: the payload, that
- * address as the name, MSG_ERRQUEUE, and one control message of
- * ECONNREFUSED, at IPPROTO_IP and IP_RECVERR from SO_EE_ORIGIN_ICMP, type 3
- * and code 3, or at IPPROTO_IPV6 and IPV6_RECVERR from SO_EE_ORIGIN_ICMP6,
- * type 1 and code 4, sent by that address with port 0.
- */
-static int report_is(int fd, const void *to, socklen_t tolen)
-{
-    int v6 = tolen == sizeof(struct sockaddr_in6);
-    struct sockaddr_in6 name, off;
-    struct iovec iov;
-    struct msghdr msg;
-    struct cmsghdr *c;
-    struct ext_err ee;
-
-    iov.iov_base = data;
-    iov.iov_len = sizeof(data);
-    memset(&msg, 0, sizeof(msg));
-    memset(&name, 0, sizeof(name));
-    msg.msg_name = &name;
-    msg.msg_namelen = sizeof(name);
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control;
-    msg.msg_controllen = sizeof(control);
-    if (recvmsg(fd, &msg, MSG_ERRQUEUE) != 5 || memcmp(data, "probe", 5) != 0 ||
-        !(msg.msg_flags & MSG_ERRQUEUE) || msg.msg_namelen != tolen ||
-        memcmp(&name, to, tolen) != 0) {
-        return 0;
-    }
-    c = CMSG_FIRSTHDR(&msg);
-    if (!c || c->cmsg_level != (v6 ? IPPROTO_IPV6 : IPPROTO_IP) ||
-        c->cmsg_type != (v6 ? IPV6_RECVERR : IP_RECVERR) ||
-        c->cmsg_len != CMSG_LEN(sizeof(ee) + tolen) || CMSG_NXTHDR(&msg, c)) {
-        return 0;
-    }
-    /* sin_port and sin6_port are at the same offset. */
-    memcpy(&off, to, tolen);
-    off.sin6_port = 0;
-    memcpy(&ee, CMSG_DATA(c), sizeof(ee));
-    return ee.ee_errno == ECONNREFUSED && ee.ee_origin == (v6 ? EE_ORIGIN_ICMP6 : EE_ORIGIN_ICMP) &&
-           ee.ee_type == (v6 ? 1 : 3) && ee.ee_code == (v6 ? 4 : 3) && ee.ee_info == 0 &&
-           ee.ee_data == 0 && memcmp(CMSG_DATA(c) + sizeof(ee), &off, tolen) == 0;
-}
-
-/** Whether a receive of the error queue of `fd` finds it empty. */
-static int errq_empty(int fd)
-{
-    return recv(fd, data, sizeof(data), MSG_ERRQUEUE) == -1 && errno == EAGAIN;
-}
-
-/** The IPv6 half of the row `recverr`: IPV6_RECVERR's report of a port
- * unreachable from ::1. */
-static int recverr6(void)
-{
-    int u6 = socket(AF_INET6, SOCK_DGRAM, 0);
-    struct sockaddr_in6 to6;
-    int ok;
-
-    if (u6 < 0) {
-        return fail("recverr: socket");
-    }
-    memset(&to6, 0, sizeof(to6));
-    to6.sin6_family = AF_INET6;
-    to6.sin6_port = htons(PORT_SHUT);
-    to6.sin6_addr = in6addr_loopback;
-    ok = geti(u6, IPPROTO_IPV6, IPV6_RECVERR) == 0 &&
-         seti(u6, IPPROTO_IPV6, IPV6_RECVERR, 1) == 0 &&
-         geti(u6, IPPROTO_IPV6, IPV6_RECVERR) == 1 &&
-         sendto(u6, "probe", 5, 0, (struct sockaddr *)&to6, sizeof(to6)) == 5 && poll_err(u6) &&
-         report_is(u6, &to6, sizeof(to6));
-    close(u6);
-    return ok ? 0 : fail("recverr: the IPv6 report");
-}
-
-/** The row `recverr`. */
-static int recverr(void)
-{
-    int quiet = socket(AF_INET, SOCK_DGRAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in to;
-
-    if (quiet < 0 || u < 0) {
-        return fail("recverr: socket");
-    }
-    if (geti(u, IPPROTO_IP, IP_RECVERR) != 0 || seti(u, IPPROTO_IP, IP_RECVERR, 1) != 0 ||
-        geti(u, IPPROTO_IP, IP_RECVERR) != 1) {
-        return fail("recverr: the options");
-    }
-    /* The loopback answers in order, so the error of `quiet` has come once
-     * the one of `u` has. */
-    if (send_to(quiet, htonl(INADDR_LOOPBACK), PORT_SHUT, "probe", 5) != 0 ||
-        send_to(u, htonl(INADDR_LOOPBACK), PORT_SHUT, "probe", 5) != 0 || !poll_err(u)) {
-        return fail("recverr: no POLLERR alone for a port unreachable");
-    }
-    if (geti(quiet, SOL_SOCKET, SO_ERROR) != 0 || !poll_quiet(quiet) || !errq_empty(quiet)) {
-        return fail("recverr: a socket without IP_RECVERR was told");
-    }
-    address(&to, htonl(INADDR_LOOPBACK), PORT_SHUT);
-    if (!report_is(u, &to, sizeof(to))) {
-        return fail("recverr: the IPv4 report");
-    }
-    if (!errq_empty(u) || geti(u, SOL_SOCKET, SO_ERROR) != 0 || !poll_quiet(u)) {
-        return fail("recverr: a report or an error was left");
-    }
-    if (send_to(u, htonl(INADDR_LOOPBACK), PORT_SHUT, "probe", 5) != 0 || !poll_err(u) ||
-        geti(u, SOL_SOCKET, SO_ERROR) != ECONNREFUSED) {
-        return fail("recverr: the pending error");
-    }
-    if (seti(u, IPPROTO_IP, IP_RECVERR, 0) != 0 || !errq_empty(u) || !poll_quiet(u)) {
-        return fail("recverr: clearing IP_RECVERR left its queue");
-    }
-    if (recverr6() != 0) {
-        return 1;
-    }
-    report_held();
-    close(quiet);
-    close(u);
     return 0;
 }
 
@@ -1484,10 +1296,10 @@ static int wildcard_rows(void)
 static void plan(void)
 {
     static const char *const ids[] = {
-        "defaults",    "refusals",  "readback",      "rcvtimeo",     "sendmsg-buffers", "reuseport",
-        "rxq-ovfl",    "recverr",   "pktinfo-lo",    "pktinfo-card", "reply-source",    "tun-setup",
-        "pktinfo-tun", "reply-tun", "mark-readback", "mark-lookup",  "mark-privilege",  "nodelay",
-        "cork",        "maxseg",    "linger"};
+        "defaults",       "refusals",    "readback",   "rcvtimeo",      "sendmsg-buffers",
+        "reuseport",      "rxq-ovfl",    "pktinfo-lo", "pktinfo-card",  "reply-source",
+        "tun-setup",      "pktinfo-tun", "reply-tun",  "mark-readback", "mark-lookup",
+        "mark-privilege", "nodelay",     "cork",       "maxseg",        "linger"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.sockoptmusl"));
@@ -1501,9 +1313,8 @@ int main(void)
     plan();
     atexit(rules_remove);
     if (defaults() != 0 || refusals() != 0 || readback() != 0 || rcvtimeo() != 0 ||
-        buffers() != 0 || reuseport() != 0 || rxq_ovfl() != 0 || recverr() != 0 ||
-        wildcard_rows() != 0 || mark_readback() != 0 || mark_lookup() != 0 ||
-        mark_privilege() != 0 || tcp_rows() != 0) {
+        buffers() != 0 || reuseport() != 0 || rxq_ovfl() != 0 || wildcard_rows() != 0 ||
+        mark_readback() != 0 || mark_lookup() != 0 || mark_privilege() != 0 || tcp_rows() != 0) {
         return 1;
     }
     report_end();

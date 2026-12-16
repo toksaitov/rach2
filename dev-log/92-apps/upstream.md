@@ -145,6 +145,94 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: try curl's current master, find the commit after 8.14.1 that brought it, then report it.
 
+## LibreOffice shows the language of LC_MESSAGES and passes over LANGUAGE
+
+* Project: LibreOffice 26.8.3 for Linux amd64, `LibreOffice_26.8.3_Linux_x86-64_deb.tar.gz`, SHA-256 `e7cd3538e85818ff9dd9bb65386769fde927011242aace5a144989f4000dcabf`, with its Russian interface pack, `LibreOffice_26.8.3_Linux_x86-64_deb_langpack_ru.tar.gz`, SHA-256 `bd272a153232dcfe7fadeffea235087939bce072458441d59285e70b0232b84e`.
+* Fails: LibreOffice takes the language of its menus from the locale of LC_MESSAGES and reads no further. With `LANG=ky_KG.UTF-8` it opens in English, though its Russian pack is installed, whether `LANGUAGE` is `ky:ru`, as gettext's programs read it to show Russian, or `ru` alone; with `LC_MESSAGES=ru_RU.UTF-8` beside the same `LANG` it opens in Russian whatever `LANGUAGE` says. The code that chooses the language is missing: LibreOffice's source was not read.
+* Found: 2026-12-16 on the testing host, in milestone 92 (#6291), in the Linux reference guest, while making LibreOffice follow a Kyrgyz session.
+* Reproduction: `sh nix/reference/run.sh start nix/apps/libreoffice/default.nix`, then in the session `env LANG=ky_KG.UTF-8 LANGUAGE=ru .../opt/libreoffice26.8/program/soffice --writer` opens in English, and `env LANG=ky_KG.UTF-8 LANGUAGE=ky:ru LC_MESSAGES=ru_RU.UTF-8 .../soffice --writer` in Russian, with Kyrgyz as the document's language.
+* Evidence: not kept in the tree; the environments were read from `/proc/PID/environ` of `soffice.bin` and the languages from pictures of the screen.
+* Rach2: the launcher sets `LC_MESSAGES` to the locale of the first language in `LANGUAGE` that LibreOffice has, by `rach2.apps.libreoffice.locales`, in the commit that adds `locales` to `nix/compat/default.nix`.
+* Status: unreported.
+* Next: find in LibreOffice's source where the language of the menus is chosen, in `desktop/source/app/langselect.cxx` and the locale backend of `shell/`, and whether it means to read `LANGUAGE`; check master; then report.
+
+## Firefox leaves its welcome page in English when it updates a language pack under it
+
+* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`, with Mozilla's Russian language pack for it, `ru.xpi` of release 162.0, SHA-256 `0z/zcZmxU94IRutISFBLoLumXbzZ7znTz1UB5niGoNo=` in base64.
+* Fails: in a new profile whose Russian pack Firefox installed from its distribution directory as it started, the welcome page opens in Russian, and about a minute later its title and text turn English, and were still English half a minute after that, while the menus and the address bar stay Russian. In that minute the add-on update timer had replaced the pack in the profile with Mozilla's newer build of it for 162.0: the file grew from 638,089 to 638,158 bytes. With updates of the pack turned off, the page stayed Russian past two minutes. The code that leaves the page untranslated is missing: Firefox's source was not traced.
+* Found: 2026-12-16 on the testing host, in milestone 92 (#6291), in the Linux reference guest, in a Russian and in a Kyrgyz session, with Firefox started from the dock.
+* Reproduction: the reference with `nix/locales/default.nix` less its `updates_disabled` policy, a Russian session, no `~/.config/mozilla`; start Firefox and watch the welcome page for 90 s.
+* Evidence: not kept in the tree; the pack's size and mode in the profile's `extensions/`, `app.update.lastUpdateTime.addon-background-update-timer` in `prefs.js`, and pictures of the screen at 30 and 90 s.
+* Rach2: the system's policy turns off updates of the Russian pack, which changes with Firefox through Nix, in the commit that adds the pack to `nix/locales/default.nix`.
+* Status: unreported.
+* Next: reproduce on Mozilla's own build of the current release with a pack installed by hand and an update offered, and see whether the page follows the second `intl:app-locales-changed`; then report.
+
+## Telegram Desktop ends on a null pointer where no keymaps are installed
+
+* Project: Telegram Desktop 7.5.3 for Linux, from telegram.org, SHA-256 `41e235af345d56fc4196c83710d7dc1fc1b3297a56731c04c26ff5599bc916a5`, with the libxkbcommon it carries, whose version is missing.
+* Fails: the program ends on a null pointer as its first window opens when `/usr/share/X11/xkb` does not exist. Its own libxkbcommon looks for the keymaps there. The address, and the code that follows the null pointer, are missing.
+* Found: 2026-12-15 on the testing host, in milestone 92 (task 6054), on the Linux reference.
+* Reproduction: on a NixOS system with nix-ld and no `/usr/share/X11/xkb`, unpack the archive and start `Telegram` in a Wayland session.
+* Evidence: `nix/compat/default.nix`, the comment on `/usr/share/X11/xkb`. The trace of the crash was not kept.
+* Rach2: `nix/compat/default.nix` links `/usr/share/X11/xkb` to xkeyboard-config's keymaps, since `81dac8014` on the reference and `a8b3a1d90` in the system.
+* Status: unreported.
+* Next: take a backtrace with the link removed, try the current release, and report it with the failed load of the keymap named.
+
+## NixOS's Docker module leaves nft out of dockerd's path
+
+* Project: nixpkgs' source at `39b5f66b5e5b`, its module `nixos/modules/virtualisation/docker.nix`, with Docker 29.10.1.
+* Fails: with `virtualisation.docker.daemon.settings."firewall-backend" = "nftables"`, dockerd ends at its start with "failed to find nft tool". The unit's `path` has `kmod`, ZFS where it is the storage driver, and `extraPackages` (`docker.nix:233`), so the program that the setting needs is not found.
+* Found: 2026-12-15 on the testing host, in milestone 92 (task 6107), on the Linux reference.
+* Reproduction: enable Docker in a NixOS configuration with that setting and no `extraPackages`, and read `journalctl -u docker`.
+* Evidence: `nix/containers/default.nix`, and the module's lines above.
+* Rach2: `nix/containers/default.nix` sets `virtualisation.docker.extraPackages = [ pkgs.nftables ]`, since `6befaee74`.
+* Status: unreported.
+* Next: check nixpkgs' master, then propose that the module add `nftables` to the path when the setting asks for it.
+
+## Prism Launcher's AppImage looks for FUSE's helper in /usr/bin alone
+
+* Project: the AppImage runtime inside `PrismLauncher-Linux-x86_64.AppImage` of Prism Launcher 12.0.0, SHA-256 `272c0a3278a8035dd3fcee9dc124783cc27d4c8b9f820684704034b0786b6863`. The runtime's own version is missing.
+* Fails: the AppImage does not mount itself on a system whose `fusermount3` is not in `/usr/bin`. The FUSE library inside it tries `/usr/bin/fusermount3` and then `/usr/bin/fusermount`, and does not search `PATH`. It also opens the file for reading to see whether it is there, so a helper that users may execute but not read, as NixOS installs it, counts as missing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6292), on the Linux reference.
+* Reproduction: `sh nix/apps/prism/prove.sh appimage` on a system without the two links that `nix/compat/default.nix` makes; with them it passes.
+* Evidence: `nix/apps/prism/prove.sh`, and the comment on `programs.fuse.enable` in `nix/compat/default.nix`.
+* Rach2: `nix/compat/default.nix` links both names into `/usr/bin` and lets users read the helper, since `91f459c35`. `FUSERMOUNT_PROG` also names the helper to this runtime.
+* Status: unreported.
+* Next: find the runtime's version, check the AppImage project's current one, and propose a search of `PATH` with a test for execution in place of the open.
+
+## ctr reports a failed resize when a command with a terminal ends at once
+
+* Project: containerd 2.4.1, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `wp4cP3kYm1k9ZPj9B37dQx8//1Ept8aIfZseob9Nyv0=` in base64.
+* Fails: `ctr task exec -t` sometimes prints an error, "resize pty", after the output of a command that ran well. It starts the process and then sets the terminal's size (`cmd/ctr/commands/tasks/exec.go:180`, `tasks_unix.go:50`), and logs an error when the process has ended in between. The exit status is right.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6198).
+* Reproduction: `script -qec 'ctr task exec -t --exec-id e1 TASK /bin/busybox tty' /dev/null`, repeated; the complaint depends on which comes first. How often it comes is missing.
+* Evidence: `tests/system/containers/runtime/engine/guest.sh`, the comment on `ctr exec -t`. From the code, Linux has it too; it was not looked for there.
+* Rach2: nothing in the system. The check reads the first line alone.
+* Status: unreported.
+* Next: count it on Linux, then propose that `HandleConsoleResize` pass over an error that says the process is gone.
+
+## Parole shows a video in a second window on Wayland
+
+* Project: Parole 4.20.0, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `I1wZsuZ/NM5bH6QTJpwd5WL9cIGNtkAxA2j5vhhdaTE=` in base64, under labwc 0.20.2.
+* Fails: a video opens in two windows, the bare picture in one and the controls in another behind it, whose own picture is black. Closing the picture says "GStreamer backend error: Output window was closed". Parole gives GStreamer's sink its window on X11 alone (`src/gst/parole-gst.c:429`), so on Wayland the sink opens a window of its own. The build option `ENABLE_WAYLAND` (`meson.build:90`) is used by no source file.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6290), by the user test on the Linux reference.
+* Reproduction: open an MP4 file in Parole in a Wayland session.
+* Evidence: the tester's table on task 6295's issue on GitHub. The pictures are not kept in the tree.
+* Rach2: `nix/desktop/` opens a video in VLC, or in mpv where VLC is not installed, since `94cd26948`.
+* Status: unreported.
+* Next: check Parole's master for a sink that draws in a GTK widget, and otherwise report it.
+
+## xfce4-panel's hidden strip maps again and again under a resting pointer
+
+* Project: xfce4-panel 4.20.8, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `Q+QV0NFM3vL92o6ApPI9qmkkmZiqyjo/Q+lRHLudtGg=` in base64, under labwc 0.20.2 with gtk-layer-shell 0.10.1.
+* Fails: while the dock is hidden and the pointer rests on the screen's bottom edge, the thin strip that waits for the pointer maps again about every 229 ms. The cause is missing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6285), with labwc's `--debug` log.
+* Reproduction: `sh nix/reference/run.sh start`, with labwc run with `--debug`; maximize a window, so that the dock hides, leave the pointer on the bottom edge and watch the log for `new layer_surface`.
+* Evidence: the tester's note on task 6285's issue on GitHub. It comes with and without `nix/desktop/panel-keyboard.patch`.
+* Rach2: nothing. The strip takes no keyboard, so no key is lost.
+* Status: unreported.
+* Next: trace the panel's enter and leave events against the maps, and measure what it costs in processor time before reporting it.
+
 ## Prism Launcher's first start takes no language chosen in Quick Setup
 
 * Project: Prism Launcher 12.0.0, the portable release `PrismLauncher-Linux-Qt6-Portable-12.0.0.tar.gz`, SHA-256 `2a3e849fa41c1b19721c13d8b9a4058eb883ba75bcd8986982811fbb5b4390bb`.

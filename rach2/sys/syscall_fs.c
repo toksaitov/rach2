@@ -24,6 +24,7 @@
 #include "proc/sched.h"
 #include "proc/tgroup.h"
 #include "proc/ns.h"
+#include "proc/filecap.h"
 #include "fs/permission.h"
 #include "proc/elf.h"
 #include "proc/uimage.h"
@@ -3497,9 +3498,10 @@ static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 }
 
 /**
- * Clear the set-id bits before changing a held file's data or size. The
- * caller holds the file's write and node locks where its type has them.
- * Returns 0, or the error of reading or storing the mode.
+ * Clear the set-id bits and remove the file capabilities before changing a
+ * held file's data or size; CAP_FSETID keeps the former alone. The caller
+ * holds the file's write and node locks where its type has them. Returns 0,
+ * or the error of reading or storing either.
  */
 static int write_kill_setid(struct open_file *ofd)
 {
@@ -3508,8 +3510,9 @@ static int write_kill_setid(struct open_file *ofd)
     uint32_t clear;
     int rc, big;
 
-    if (!current_proc->userns && cap_holds(current_proc, CAP_FSETID)) {
-        return 0;
+    rc = filecap_kill(mnt, ofd->vnode);
+    if (rc != 0 || (!current_proc->userns && cap_holds(current_proc, CAP_FSETID))) {
+        return rc;
     }
     rc = vfs_getattr(mnt, ofd->vnode, &st);
     if (rc != 0) {
@@ -4080,20 +4083,48 @@ static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_
 static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
 /**
+ * `proc_fd_open` of `src`, an end of a pipe that pipe(2) made, which the
+ * caller holds: a new descriptor of a new end of the pipe (`pipe_reopen`).
+ * Returns the descriptor, or a negative errno: -ENOTDIR for O_DIRECTORY,
+ * -EMFILE or -ENOMEM from the table, or -EINVAL for the access mode 3.
+ */
+static int32_t proc_fd_pipe(const fd_entry_t *src, int flags)
+{
+    int fd;
+    int32_t rc;
+
+    if (flags & O_DIRECTORY) {
+        return -ENOTDIR;
+    }
+    fd = fd_alloc(current_proc->fds);
+    if (fd < 0) {
+        return fd;
+    }
+    rc = pipe_reopen(fd_slot(current_proc->fds, fd), src, flags);
+    if (rc != 0) {
+        fd_free(current_proc->fds, fd);
+        return rc;
+    }
+    fd_install(current_proc->fds, fd);
+    return fd;
+}
+
+/**
  * open(2) of /proc/PID/fd/N, which /dev/fd/N, /dev/stdin, /dev/stdout and
  * /dev/stderr are for the caller, following the link to what the descriptor is
  * open on, as Linux does. A file or directory is opened again
  * (`proc_fd_reopen`), with its description held across the sleeps of that
  * open, since another thread may close the descriptor meanwhile, and so are
  * a device of /dev (`proc_fd_reopen_device`) and a file of /proc, /sys or
- * /dev that an O_PATH descriptor names (`synth_path_reopen`). Anything
- * else, a pipe, a socket or a terminal, has the descriptor's own
- * description shared with the new one (`proc_fd_share`), when the
- * descriptor has the access asked for and is no O_DIRECTORY open of what is
- * not a directory; Linux opens a pipe's other end for the other access, and
- * this answers EACCES. Returns
- * the new descriptor, or a negative errno: an error of `proc_fd_entry`,
- * -EACCES, -ENOTDIR, or the open's.
+ * /dev that an O_PATH descriptor names (`synth_path_reopen`). An end of a
+ * pipe that pipe(2) made gives a new end of the pipe for the access asked
+ * (`pipe_reopen`), as Linux opens the pipe's inode, so that the read end
+ * opens for writing too, as glibc's freopen of a stream on a pipe does.
+ * Anything else, a FIFO's end, a socket or a terminal, has the descriptor's
+ * own description shared with the new one (`proc_fd_share`), when the
+ * descriptor has the access asked for. An O_DIRECTORY open of what is not a
+ * directory is ENOTDIR. Returns the new descriptor, or a negative errno: an
+ * error of `proc_fd_entry`, -EACCES, -ENOTDIR, or the open's.
  */
 static int32_t proc_fd_open(const struct vpath *vp, int flags)
 {
@@ -4149,6 +4180,9 @@ static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_
     }
     if (src->type == FD_TYPE_SYNTH_PATH && src->priv && src->ofd && src->ofd->synth_mnt) {
         return synth_path_reopen(src, flags);
+    }
+    if (pipe_anonymous(src)) {
+        return proc_fd_pipe(src, flags);
     }
     if ((src->flags & FD_FLAG_PATH) || (acc != 1 && !(src->flags & FD_FLAG_READ)) ||
         (acc != 0 && !(src->flags & FD_FLAG_WRITE))) {
@@ -5412,8 +5446,10 @@ static int open_root_node(struct vfs_ref *ref, int flags)
  * privilege, which a refused truncation leaves alone, and the pages of its
  * shared mappings let go. 0, the file system's error, the clear's, or
  * CALL_AGAIN with nothing cut when what the walk of stamp `st` found
- * changed before the lock was taken (`walk_handoff`). May sleep, and takes
- * `ofd` because the descriptor table may move meanwhile.
+ * changed before the lock was taken (`walk_handoff`), but never once the
+ * open itself has cut the file (`vfs_open_cut`), since another walk could
+ * cut a second one. May sleep, and takes `ofd` because the descriptor table
+ * may move meanwhile.
  */
 static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const struct vfs_stamp *st)
 {
@@ -5421,7 +5457,7 @@ static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const str
     int own = file_lock(ofd, &file);
     int rc, kill = 0;
 
-    rc = st ? walk_handoff(st) : 0;
+    rc = st && !vfs_open_cut(mnt, ofd->fhandle) ? walk_handoff(st) : 0;
     if (rc != 0) {
         file_unlock(&file, own);
         return rc;
@@ -8297,7 +8333,9 @@ static int xattr_prefix(const char *name, const char *prefix)
  * Check access to an attribute under the inode lock, as Linux's
  * xattr_permission and the capability module's cap_inode_setxattr and
  * cap_inode_removexattr do. The security namespace is read by anyone, and
- * changed only by a privileged caller, CAP_SYS_ADMIN's, as is the trusted
+ * changed only by a privileged caller, CAP_SYS_ADMIN's, or for a file's
+ * capabilities CAP_SETFCAP's in the first user namespace, which must give
+ * them in Linux's form (`filecap_check`), as is the trusted
  * namespace, which is read by such a caller alone and is -ENODATA to any
  * other; the system namespace is left to the type. Only regular files and
  * directories take user values, and a sticky directory permits its owner or
@@ -8312,6 +8350,11 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
 
     if (arg->op == VFS_XATTR_LIST || xattr_prefix(arg->name, "system."))
         return 0;
+    if (write && filecap_named(arg->name)) {
+        if (current_proc->userns || !cap_holds(current_proc, CAP_SETFCAP))
+            return -EPERM;
+        return arg->op == VFS_XATTR_SET ? filecap_check(arg->value, arg->size) : 0;
+    }
     if (xattr_prefix(arg->name, "security."))
         return write && !cred_privileged() ? -EPERM : 0;
     if (xattr_prefix(arg->name, "trusted."))
@@ -9622,6 +9665,12 @@ static int32_t read_ready(fd_entry_t *entry, int fd, char __user *buf, uint32_t 
  * made in a block of the heap. */
 #define READV_DGRAM_STACK 1024
 
+/**
+ * Copy the `n` bytes of a datagram at `message` into the buffers of the
+ * copied vector `iov` of `iovcnt` elements, in order: the bytes copied, or
+ * -EFAULT when any copy fails, as Linux's copy of a datagram into an
+ * iov_iter fails whole (include/net/udp.h:381-385).
+ */
 int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *message, uint32_t n)
 {
     uint32_t offset = 0;
@@ -10665,12 +10714,13 @@ long sys_fchdir(isr_params_t *params)
  * Whether the node `ref` holds may be a process's root: a directory, which
  * the KRFFS root is whatever its stored mode says, that the caller may
  * search, and a caller with CAP_SYS_CHROOT, checked in Linux's order.
- * A directory of /dev or /proc is EINVAL: those types take the rest
- * of a path in one call, and the resolver could not stop `..` inside it.
- * The exception is a /proc/PID/fdinfo the caller may read, which a
- * browser's sandbox enters to have a root that holds nothing once that
- * process has ended (`sys_chroot`). Returns 0, -ENOTDIR, -EACCES, -EPERM
- * or -EINVAL.
+ * The root of /dev, /proc or /sys may be one, as rtkit-daemon makes /proc
+ * its own, and the walk keeps a `..` there. A directory below it is EINVAL:
+ * those types take the rest of a path in one call, and the resolver could
+ * not stop `..` inside it. The exception is a /proc/PID/fdinfo the caller
+ * may read, which a browser's sandbox enters to have a root that holds
+ * nothing once that process has ended (`sys_chroot`). Returns 0, -ENOTDIR,
+ * -EACCES, -EPERM or -EINVAL.
  */
 static int32_t root_check(const struct vfs_ref *ref)
 {
@@ -10706,7 +10756,10 @@ static int32_t root_check(const struct vfs_ref *ref)
     if (rc == 0 && !cap_holds(current_proc, CAP_SYS_CHROOT)) {
         rc = -EPERM;
     }
-    return rc == 0 && vp && vp->kind != VNODE_PROC_FDINFO_DIR ? -EINVAL : rc;
+    if (rc == 0 && vp && vp->kind != VNODE_PROC_FDINFO_DIR && ref->node != ref->mnt->root) {
+        rc = -EINVAL;
+    }
+    return rc;
 }
 
 /**
@@ -10853,7 +10906,7 @@ long sys_chroot(isr_params_t *params)
     vfs_stamp_get(&st);
     if (rc == 0) {
         rc = root_check(&ref);
-        if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node)) {
+        if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node) && ref.node != ref.mnt->root) {
             struct vfs_ref empty;
 
             empty.mnt = vfs_memfd_mount();
@@ -15697,7 +15750,13 @@ static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, 
     }
     if (rc == 0) {
         *what = vfs_chown_plan(&vst, uid, gid);
-        rc = *what < 0 ? *what : vfs_setattr(ref->mnt, ref->node, *what, &vst);
+        rc = *what < 0 ? *what : 0;
+        if (rc == 0 && (vst.mode & S_IFMT) != S_IFDIR) {
+            rc = filecap_kill(ref->mnt, ref->node);
+        }
+        if (rc == 0) {
+            rc = vfs_setattr(ref->mnt, ref->node, *what, &vst);
+        }
     }
     vfs_node_unlock(ref);
     return rc;

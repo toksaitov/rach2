@@ -87,50 +87,7 @@ makes a stream receive wait until its buffers are full, as Linux's does;
 it returns less at the end of input, on an error or a signal, which ends
 the wait with the bytes already taken, or when nonblocking and no more has
 come.
-A datagram socket ignores it.
-.Pp
-.Dv MSG_ERRQUEUE
-on an AF_INET or AF_INET6 socket takes the oldest report of the socket's
-error queue in place of data, and never waits: it fails with
-.Er EAGAIN
-when the queue is empty, as it always is but on a UDP socket with
-.Dv IP_RECVERR
-or
-.Dv IPV6_RECVERR
-.Pq Xr setsockopt 2 .
-A report is of an ICMP error about a datagram the socket sent.
-Its data is what the error quoted of the datagram's payload, cut to the
-buffer, and its address the datagram's destination.
-.Fn recvmsg
-sets
-.Dv MSG_ERRQUEUE
-in
-.Fa msg_flags
-and gives one control message, of level
-.Dv IPPROTO_IP
-and type
-.Dv IP_RECVERR
-on an AF_INET socket, and of
-.Dv IPPROTO_IPV6
-and
-.Dv IPV6_RECVERR
-on an AF_INET6 one: a
-.Vt struct sock_extended_err
-with the error's errno, its origin,
-.Dv SO_EE_ORIGIN_ICMP
-or
-.Dv SO_EE_ORIGIN_ICMP6 ,
-its type and code, and in
-.Fa ee_info
-the MTU of a too-big report or the pointer of a parameter problem; then
-the address of the host or router that sent the error, a
-.Vt struct sockaddr_in
-or a
-.Vt struct sockaddr_in6 ,
-an IPv4 one mapped.
-The socket's pending error becomes the next report's errno, or 0 when
-none is left, as on Linux.
-Other flag bits are ignored.
+A datagram socket ignores it, and other flag bits are ignored.
 .Pp
 A datagram socket queues what it receives within its receive budget,
 .Dv SO_RCVBUF ,
@@ -534,6 +491,34 @@ pointers and lengths and control messages aligned to 4 bytes, through
 the i386 numbers or
 .Xr socketcall 2 ,
 and gets it back, as on Linux.
+.Ss UDP error queue
+With
+.Dv MSG_ERRQUEUE ,
+.Fn recvmsg
+and
+.Fn recvmmsg
+read an ICMP error queued by
+.Dv IP_RECVERR
+or
+.Dv IPV6_RECVERR .
+The data is the original datagram payload quoted by the error, and
+.Va msg_name
+names the original destination, including its port.
+A control message of level
+.Dv IPPROTO_IP
+or
+.Dv IPPROTO_IPV6
+and type
+.Dv IP_RECVERR
+or
+.Dv IPV6_RECVERR
+holds a
+.Vt struct sock_extended_err
+followed by the address that sent the error.
+The error queue is separate from received datagrams, and an empty queue
+returns
+.Er EAGAIN
+without waiting.
 .Sh RETURN VALUES
 On success,
 .Fn recv ,
@@ -576,28 +561,16 @@ TCP connection before a read takes the whole message from that byte.
 .Sh ERRORS
 .Bl -tag -width ECONNREFUSED
 .It Er EAGAIN
-No message or stream data is available for a nonblocking receive, none
-came before the socket's
+No message or stream data is available for a nonblocking receive, or
+none came before the socket's
 .Dv SO_RCVTIMEO
-ran out, or the error queue that
-.Dv MSG_ERRQUEUE
-asks for is empty.
+ran out.
 .It Er EBADF
 .Fa fd
 is not an open descriptor.
 .It Er ECONNREFUSED
 A stream connection was refused, or the peer of a connected datagram socket
 answered an earlier datagram with a port unreachable.
-A UDP socket hears the other errors of ICMP the same way: with
-.Dv IP_RECVERR
-or
-.Dv IPV6_RECVERR
-every one, connected or not, and without either a hard one, such as
-.Er EPROTO
-for a parameter problem or
-.Er EMSGSIZE
-for a datagram too big for a link, when connected
-.Pq Xr setsockopt 2 .
 .It Er ECONNRESET
 A stream connection was reset, or a closed stream with no buffered data,
 no received FIN and no recorded error was read.

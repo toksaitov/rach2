@@ -18,6 +18,7 @@
 #define FUSE_READDIRPLUS     44u
 #define FUSE_TMPFILE         51u
 #define FUSE_ASYNC_READ      (1u << 0)
+#define FUSE_ATOMIC_O_TRUNC  (1u << 3)
 #define FUSE_AUTO_INVAL_DATA (1u << 12)
 #define FUSE_DO_READDIRPLUS  (1u << 13)
 #define FUSE_PARALLEL_DIROPS (1u << 18)
@@ -29,7 +30,7 @@
 /* The flags INIT must offer and the daemon takes. */
 #define OFFERED                                                                            \
     (FUSE_ASYNC_READ | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS | FUSE_PARALLEL_DIROPS | \
-     FUSE_POSIX_ACL | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS)
+     FUSE_POSIX_ACL | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS | FUSE_ATOMIC_O_TRUNC)
 
 #define NOTIFY_INVAL_INODE 2
 #define NOTIFY_INVAL_ENTRY 3
@@ -69,6 +70,7 @@ struct shared {
     uint32_t init_readahead; /* the readahead INIT offered */
     uint32_t retrieved;      /* the bytes of NOTIFY_REPLY, or ~0 if wrong */
     uint32_t parallel;       /* both slow lookups reached the daemon */
+    uint32_t cut;            /* the OPENs that cut "f", empty from then on */
     uint32_t acl_uid;        /* the owner of "acl" */
     uint32_t acl_mode;       /* the permission bits of "acl" */
     uint32_t made_mode;      /* the mode TMPFILE asked */

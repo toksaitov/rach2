@@ -11,7 +11,9 @@ greeter account and root may ask. Root, a system account, an account with a
 locked or empty password and a wrong password are refused alike. On `ok` it
 unlocks the account's login keyring with the password, creating the keyring
 at the first login, and starts desktop-session@NAME.service, which stops the
-greeter.
+greeter. A request answered, a refusal or a wrong password among them, ends
+with status 0, so that systemd counts no failed unit for it; a session that
+systemd would not start, or an error, ends with another.
 """
 
 import os
@@ -91,7 +93,11 @@ def unlock_keyring(name, password):
 
 
 def main():
-    """Answer one request of the window and return the exit status."""
+    """Answer one request of the window and return the exit status.
+
+    Return 0 once the request is answered, and systemctl's status when the
+    session it asks for does not start.
+    """
     sock = socket.socket(fileno=0)
     sock.settimeout(60)
     uid = peer_uid(sock)
@@ -106,7 +112,7 @@ def main():
         log("refused: uid %d asked %r" % (uid, " ".join(words[:1])))
         f.write("refused\n")
         f.flush()
-        return 1
+        return 0
     name = words[1]
     f.write("accepted 1\n")
     f.flush()
@@ -116,7 +122,7 @@ def main():
         log("denied: %s" % name)
         f.write("denied\n")
         f.flush()
-        return 1
+        return 0
     log("login: %s" % name)
     f.write("ok\n")
     f.flush()

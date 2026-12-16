@@ -140,9 +140,11 @@ static const char *const Shell_Arg0[] = {"-sh", "-ish", 0};
  * file decides root's password, which `PermitRootLogin prohibit-password`
  * bars and `PermitRootLogin yes` permits.
  */
-#define SSHD_PROGRAM    "/bin/dropbearmulti"
-#define OPENSSH_PROGRAM "/usr/sbin/sshd"
-#define OPENSSH_KEYGEN  "/usr/bin/ssh-keygen"
+#define SSHD_PROGRAM      "/bin/dropbearmulti"
+#define OPENSSH_PROGRAM   "/usr/sbin/sshd"
+#define OPENSSH_KEYGEN    "/usr/bin/ssh-keygen"
+#define TAILSCALE_PROGRAM "/usr/libexec/rach2-tailscaled"
+#define TAILSCALE_ENABLE  "/etc/rach2/tailscaled.enable"
 
 /*
  * D-Bus's system bus, which the GNU system's root has: init runs it where
@@ -3181,6 +3183,7 @@ static int bus_user(void)
  * which `services_found` decides at boot. */
 struct services {
     struct service log, sshd, bus, cron, ntp, plug, nd, wpa, wcli, wnd, desktop;
+    struct service tailscaled;
     int bus_wanted, cron_wanted;
     unsigned wired_metric, wifi_metric; /* the indices `set_ra_metric` wrote */
 };
@@ -3195,7 +3198,7 @@ static void services_found(struct services *s)
     memset(s, 0, sizeof(*s));
     s->log.pid = s->sshd.pid = s->bus.pid = s->cron.pid = s->ntp.pid = -1;
     s->plug.pid = s->nd.pid = s->wpa.pid = s->wcli.pid = s->wnd.pid = -1;
-    s->desktop.pid = -1;
+    s->desktop.pid = s->tailscaled.pid = -1;
     s->bus_wanted = bus_user();
     s->cron_wanted = access(CRON_PROGRAM, X_OK) == 0;
 }
@@ -3245,6 +3248,14 @@ static void start_services(struct services *s)
         s->desktop.pid = spawn_service("/usr/libexec/rach2-desktop", argv);
         s->desktop.spawned = time(0);
     }
+    if (s->tailscaled.pid < 0 && access(TAILSCALE_ENABLE, F_OK) == 0 &&
+        access(TAILSCALE_PROGRAM, X_OK) == 0 &&
+        time(0) - s->tailscaled.spawned >= SERVICE_RESPAWN_PAUSE) {
+        char *argv[] = {(char *)"rach2-tailscaled", NULL};
+
+        s->tailscaled.pid = spawn_service(TAILSCALE_PROGRAM, argv);
+        s->tailscaled.spawned = time(0);
+    }
     set_ra_metric(NETWORK_IFACE, NETWORK_RA_METRIC, &s->wired_metric);
     set_ra_metric(WIFI_IFACE, WIFI_RA_METRIC, &s->wifi_metric);
     start_ifplugd(&s->plug);
@@ -3258,6 +3269,12 @@ static void start_services(struct services *s)
  * `service_ended`. */
 static int services_ended(struct services *s, pid_t reaped)
 {
+    /* Apply the restart delay in start_services so a failed node never
+     * holds up the other services. */
+    if (reaped > 0 && reaped == s->tailscaled.pid) {
+        s->tailscaled.pid = -1;
+        return 1;
+    }
     return service_ended(&s->log, reaped) || service_ended(&s->sshd, reaped) ||
            service_ended(&s->bus, reaped) || service_ended(&s->cron, reaped) ||
            service_ended(&s->ntp, reaped) || service_ended(&s->plug, reaped) ||

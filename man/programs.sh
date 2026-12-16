@@ -47,6 +47,9 @@ pdpmake|vendor/pdpmake/Readme.md|public domain
 e2fsprogs|vendor/e2fsprogs/Readme.md|GPL 2; its libraries LGPL 2, BSD-style and MIT-style
 GRUB|vendor/grub/Readme.md|GPL 3 or later
 Tailscale|vendor/tailscale/Readme.md|BSD 3-clause; its Go modules each their own
+runc|vendor/runc/Readme.md|Apache 2.0; linked with libseccomp, LGPL 2.1, and libpathrs, MPL 2.0 or LGPL 3.0
+FreeRDP|vendor/freerdp/Readme.md|Apache 2.0
+OpenH264|vendor/freerdp/Readme.md|BSD 2-clause
 libtsm|vendor/libtsm/Readme.md|MIT, with a key encoder from foot under its MIT notice
 wcwidth|vendor/libtsm/Readme.md|MIT, with parts under Markus Kuhn'"'"'s permissive notice
 xkeyboard-config|vendor/keymaps/Readme.md|MIT
@@ -631,6 +634,9 @@ BEGIN {
     version["e2fsprogs"] = var("vendor/e2fsprogs/build_e2fsprogs.sh", "VERSION")
     version["GRUB"] = grab("vendor/grub/manifest.txt", "^tool grub-mkimage \\(GRUB\\) ", "")
     version["Tailscale"] = var("vendor/tailscale/build_tailscale.sh", "VERSION")
+    version["runc"] = var("vendor/runc/build_runc.sh", "VERSION")
+    version["FreeRDP"] = var("vendor/freerdp/build_freerdp.sh", "FREERDP_VERSION")
+    version["OpenH264"] = var("vendor/freerdp/build_freerdp.sh", "OPENH264_VERSION")
     version["libtsm"] = var("vendor/libtsm/build_libtsm.sh", "VERSION")
     version["wcwidth"] = "libtsm " version["libtsm"] "'"'"'s copy"
     version["xkeyboard-config"] = "Ubuntu " grab("vendor/keymaps/manifest.txt", "^package xkb-data ", " deb-sha256.*")

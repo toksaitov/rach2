@@ -2,6 +2,11 @@
 { pkgs, ... }:
 let
   version = "7.5.2";
+  # The vendor's build updates itself unless a file of its
+  # externalupdater.d names its path, as a distribution's package does. With
+  # its updater off it gives its window the id org.telegram.desktop, makes no
+  # menu entry of its own, and registers its links with the name it is
+  # started under.
   package = pkgs.runCommand "telegram-desktop-${version}-upstream" {
     src = pkgs.fetchurl {
       url = "https://github.com/telegramdesktop/tdesktop/releases/download/v${version}/td-setup-linux-x64-${version}.tar.xz";
@@ -22,14 +27,15 @@ let
     test -x "$out/Telegram/Telegram"
     install -m 644 "$license" "$out/Telegram/LICENSE"
     install -m 644 "$icon" "$out/Telegram/telegram.png"
+    mkdir "$out/Telegram/externalupdater.d"
+    echo "$out/Telegram/Telegram" > "$out/Telegram/externalupdater.d/rach2.conf"
   '';
 in
 {
   rach2.apps.telegram-desktop = {
     inherit package;
     program = "Telegram/Telegram";
-    arguments = [ "-noupdate" ];
-    environment.DESKTOPINTEGRATION = "1";
+    argv0 = "telegram-desktop";
     libraries = p: [
       p.libxcb-cursor
       p.libxcb-keysyms
@@ -38,12 +44,21 @@ in
       p.libxcb-wm
       p.stdenv.cc.cc.lib
     ];
+    # Named by the window's id, so that the panel's list of windows finds
+    # its icon, and run as Telegram registers its links, so that it finds
+    # this entry their handler and writes none of its own.
     desktop = {
+      name = "org.telegram.desktop";
+      exec = "telegram-desktop -- %u";
       desktopName = "Telegram Desktop";
       icon = "${package}/Telegram/telegram.png";
       startupWMClass = "TelegramDesktop";
       categories = [ "Network" "InstantMessaging" ];
-      mimeTypes = [ "x-scheme-handler/tg" ];
+      mimeTypes = [
+        "x-scheme-handler/tg"
+        "x-scheme-handler/ton"
+        "x-scheme-handler/tonsite"
+      ];
     };
   };
 }
