@@ -145,3 +145,19 @@ At `3792f69a1e`, `tests/system/rdp/clients/sessions.py` passed on the installed 
 * A user logged in at the machine's own screen while both were connected.
 
 The check of one user, `check.py`, passed again on the Xfce desktop at that commit and on the memory desktop at `b6ae6d2b14`.
+
+## Firefox wheel scrolling on the installed desktop, 2026-12-16
+
+With the wheel fix of #6339, Firefox answered every turn of the wheel in the private Xfce desktop. The session accumulated fractional turns separately on both axes. A new connection started with empty remainders.
+
+Thunar's detailed list and `less` in Foot scrolled down, up, right and left.
+
+The machine was the installed Rach2 desktop of the first user-test round, in QEMU under KVM on the testing host, with four virtual processors and 8 GiB. The trial used the rebuilt `rdp-session` on an overlay of that disk. The client was FreeRDP 3.34.0 at 1366x768 over unshaped TCP. The server used software x264 with AVC444v2.
+
+`rdp-measure -n 12 -e 1 -q 750 scroll` turned the wheel one notch at a time, alternating down and up, on `page.html#scroll` in full-screen Firefox.
+
+| Inputs answered | Median ms | p95 | p99 | Most | Distinct frames | Frames/s | Gaps over 250 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 12 of 12 | 98.8 | 111.0 | 111.0 | 111.0 | 60 | 20.1 | 0 |
+
+From the end of motion to sharp text the median was 1268.2 ms and the p95 was 1414.8 ms. The intervals between distinct frames had a median of 49.6 ms and a p95 of 58.0 ms.
