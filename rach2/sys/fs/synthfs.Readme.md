@@ -43,6 +43,8 @@ Other parts of the kernel call devfs:
 * `mount(2)` (`vfs_do_mount` in `vfs.c`) and the kernel's ext2 root turn a `/dev` path into a sector range with `devfs_window_of` and claim it with `devfs_claim`.
 * An open of a device node on a disk file system opens the devfs device of the same kind and number (`open_device` in `syscall_fs.c`, `devfs_name_of`), and fails with `ENXIO` when devfs has none.
 
+Device nodes of devfs keep an access ACL in the same record as their owner, group and mode. The ACL and mode are changed together. An open or an access check uses the ACL, including when the node is reached through a descriptor link in `/proc`. Unregistering the device frees the record so a device that takes its name starts with its own permissions. Udev uses these ACLs to give the active logind account access to the devices of its seat.
+
 Wireless radio attributes and the network interface's `phy80211` and `device/driver` entries are described in [`../network/wireless/Readme.md`](../network/wireless/Readme.md). They are present only while the radio is registered and visible in the caller's network namespace.
 
 ## Design

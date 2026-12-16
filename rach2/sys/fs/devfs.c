@@ -9,10 +9,12 @@
 #include "../syscall.h"
 #include "devfs.h"
 #include "kmsg.h"
+#include "posixacl.h"
 #include "procfs.h"
 #include "synthfs.h"
 #include "sysfs_dev.h"
 #include "devtree.h"
+#include "vfs.h"
 #include "walkseq.h"
 
 #include "../block/loop.h"
@@ -608,6 +610,7 @@ struct devfs_owned {
     uint32_t uid;
     uint32_t gid;
     uint16_t mode; /* the nine permission bits */
+    struct posix_acl acl;
 };
 
 static struct devfs_owned owned[DEVFS_OWNED_MAX];
@@ -617,7 +620,7 @@ static struct spinlock owned_lock = SPINLOCK_INIT_NAMED("devfs_owned_lock");
 
 /** The record of `dev`, or NULL for a device that has none. The caller
  * holds `owned_lock` across the lookup and every read of the record. */
-static const struct devfs_owned *owned_of(const struct devfs_entry *dev)
+static struct devfs_owned *owned_of(const struct devfs_entry *dev)
 {
     int i;
 
@@ -629,18 +632,42 @@ static const struct devfs_owned *owned_of(const struct devfs_entry *dev)
     return NULL;
 }
 
+/** Find or reserve the ownership record of `dev`, with `owned_lock` held. */
+static struct devfs_owned *owned_take(const struct devfs_entry *dev)
+{
+    struct devfs_owned *o = owned_of(dev);
+    int i;
+
+    if (o)
+        return o;
+    for (i = 0; i < DEVFS_OWNED_MAX; i++) {
+        if (!owned[i].dev) {
+            o = &owned[i];
+            o->dev = dev;
+            o->uid = 0;
+            o->gid = 0;
+            o->mode = dev->mode;
+            return o;
+        }
+    }
+    return NULL;
+}
+
 /** Drop the record of `dev`, which a node registered anew does not keep. */
 static void owned_drop(const struct devfs_entry *dev)
 {
     uint32_t flags = spin_lock_irqsave(&owned_lock);
-    int i;
+    struct devfs_owned *o = owned_of(dev);
+    struct posix_acl old = {0, NULL};
 
-    for (i = 0; i < DEVFS_OWNED_MAX; i++) {
-        if (owned[i].dev == dev) {
-            owned[i].dev = NULL;
-        }
+    if (o) {
+        old = o->acl;
+        o->acl.count = 0;
+        o->acl.e = NULL;
+        o->dev = NULL;
     }
     spin_unlock_irqrestore(&owned_lock, flags);
+    posix_acl_free(&old);
 }
 
 /** The permission bits of `dev`: its record's, else its entry's. */
@@ -3330,34 +3357,117 @@ void devfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid)
     }
 }
 
+int devfs_node_acl(const char *name, int want, int real)
+{
+    const struct devfs_entry *dev = devfs_find(name);
+    const struct devfs_owned *o;
+    uint32_t flags;
+    int rc;
+
+    if (!dev)
+        return -ENOENT;
+    flags = spin_lock_irqsave(&owned_lock);
+    o = owned_of(dev);
+    rc = o && o->acl.count ? posix_acl_permission(o->uid, o->gid, &o->acl, (uint32_t)want, real)
+                           : -EAGAIN;
+    spin_unlock_irqrestore(&owned_lock, flags);
+    return rc;
+}
+
+/** Read the access ACL of `dev` or list its name, under `owned_lock`. */
+static int devfs_acl_read(const struct devfs_entry *dev, int index, struct vfs_xattr *arg)
+{
+    const struct devfs_owned *o = owned_of(dev);
+    uint32_t len = sizeof(POSIX_ACL_ACCESS_NAME);
+
+    if (arg->op == VFS_XATTR_GET)
+        return index == POSIX_ACL_ACCESS && o && o->acl.count
+                   ? posix_acl_to_xattr(&o->acl, arg->value, arg->size)
+                   : -ENODATA;
+    if (!o || !o->acl.count)
+        return 0;
+    if (arg->size && arg->size < len)
+        return -ERANGE;
+    if (arg->size)
+        k_memcpy(arg->value, POSIX_ACL_ACCESS_NAME, len);
+    return (int)len;
+}
+
+/**
+ * Replace or remove the ACL of `dev`, with mode and ACL published together.
+ * The big lock keeps the device and its owner while the ACL is decoded.
+ * Allocation and freeing of an ACL run outside `owned_lock`.
+ */
+static int devfs_acl_write(const struct devfs_entry *dev, int index, const struct vfs_xattr *arg)
+{
+    struct posix_acl next, old = {0, NULL};
+    struct devfs_owned *o;
+    uint32_t mode = devfs_type_bits(dev) | dev_mode(dev);
+    uint32_t uid, gid, flags;
+    int rc;
+    int set = arg->op == VFS_XATTR_SET && arg->size != 0;
+
+    dev_owner(dev, &uid, &gid);
+    rc = posix_acl_take(arg, index, 1, mode, uid, &next);
+    if (!rc && next.count)
+        rc = posix_acl_update_mode(&next, uid, gid, &mode);
+    if (rc) {
+        posix_acl_free(&next);
+        return rc == 1 ? 0 : rc;
+    }
+    flags = spin_lock_irqsave(&owned_lock);
+    o = set ? owned_take(dev) : owned_of(dev);
+    if (o) {
+        old = o->acl;
+        o->acl = next;
+        o->mode = (uint16_t)(mode & 0777u);
+    } else if (set) {
+        rc = -ENOSPC;
+    }
+    spin_unlock_irqrestore(&owned_lock, flags);
+    if (!o)
+        posix_acl_free(&next);
+    posix_acl_free(&old);
+    return rc;
+}
+
+int devfs_node_xattr(const char *name, struct vfs_xattr *arg)
+{
+    const struct devfs_entry *dev = devfs_find(name);
+    int index = posix_acl_index(arg->name);
+    uint32_t flags;
+    int rc;
+
+    if (!dev)
+        return -ENOENT;
+    if (!index && arg->op != VFS_XATTR_LIST)
+        return -EOPNOTSUPP;
+    if (arg->op >= VFS_XATTR_SET)
+        return devfs_acl_write(dev, index, arg);
+    flags = spin_lock_irqsave(&owned_lock);
+    rc = devfs_acl_read(dev, index, arg);
+    spin_unlock_irqrestore(&owned_lock, flags);
+    return rc;
+}
+
 int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gid)
 {
     const struct devfs_entry *dev = name[0] != '\0' ? devfs_find(name) : NULL;
-    struct devfs_owned *o = NULL;
+    struct devfs_owned *o;
     uint32_t flags;
-    int i;
+    int rc = 0;
 
     if (!dev) {
         return -ENOENT;
     }
     flags = spin_lock_irqsave(&owned_lock);
-    for (i = 0; i < DEVFS_OWNED_MAX && !o; i++) {
-        if (owned[i].dev == dev) {
-            o = &owned[i];
-        }
-    }
-    for (i = 0; i < DEVFS_OWNED_MAX && !o; i++) {
-        if (!owned[i].dev) {
-            o = &owned[i];
-            o->dev = dev;
-            o->uid = 0;
-            o->gid = 0;
-            o->mode = dev->mode;
-        }
-    }
+    o = owned_take(dev);
     if (o) {
         if (mode != (uint32_t)-1) {
-            o->mode = (uint16_t)(mode & 0777u);
+            if (o->acl.count)
+                rc = posix_acl_chmod_masq(&o->acl, mode);
+            if (!rc)
+                o->mode = (uint16_t)(mode & 0777u);
         }
         if (uid != (uint32_t)-1) {
             o->uid = uid;
@@ -3367,7 +3477,7 @@ int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gi
         }
     }
     spin_unlock_irqrestore(&owned_lock, flags);
-    return o ? 0 : -ENOSPC;
+    return o ? rc : -ENOSPC;
 }
 
 void devfs_disk_withdraw(void)

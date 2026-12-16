@@ -4065,8 +4065,14 @@ static int32_t proc_fd_reopen_device(fd_entry_t *src, int flags)
     if (!name) {
         return -ENXIO;
     }
-    devfs_fd_owner(src, &uid, &gid);
-    rc = cred_access_bits(uid, gid, mode & 0777u, open_want(flags), 0);
+    if (ofd && ofd->synth_mnt) {
+        keep.mnt = ofd->synth_mnt;
+        keep.node = ofd->synth_node;
+        rc = cred_access_ref(&keep, open_want(flags), 0);
+    } else {
+        devfs_fd_owner(src, &uid, &gid);
+        rc = cred_access_bits(uid, gid, mode & 0777u, open_want(flags), 0);
+    }
     return rc != 0 ? rc : devfs_open(name, flags);
 }
 
@@ -4248,21 +4254,18 @@ static int32_t ptmx_open(int pts, int flags)
     return rc != 0 ? rc : pty_open_master(pts, flags);
 }
 
-static int32_t synth_open(const struct vpath *vp, int flags)
+/** Open the synthetic node at `ref`, using `vp` for its kind and device
+ * name. Device nodes authorize the open on the mount the walk reached.
+ * Returns a descriptor or a negative errno. */
+static int32_t synth_open(const struct vfs_ref *ref, const struct vpath *vp, int flags)
 {
     if (synth_kind_is_dir(vp->kind)) {
         return synth_open_dir(vp, flags, NULL);
     }
     switch (vp->kind) {
     case VNODE_DEV: {
-        uint32_t dmode, uid, gid;
-        int32_t rc;
+        int32_t rc = cred_access_ref(ref, open_want(flags), 0);
 
-        if (devfs_stat(vp->name, &dmode, NULL, NULL) != 0 ||
-            devfs_owner(vp->name, &uid, &gid) != 0) {
-            return -ENOENT;
-        }
-        rc = cred_access_bits(uid, gid, dmode & 0777u, open_want(flags), 0);
         if (rc == 0 && vp->view.pts) {
             return ptmx_open(vp->view.pts, flags);
         }
@@ -5638,7 +5641,7 @@ static int32_t open_synth_node(const struct vfs_ref *ref, const struct vpath *vp
         ptmx.view.pts = dir.node == ref->node ? 0 : vfs_pts_beside(&dir);
         vp = &ptmx;
     }
-    return synth_open(vp, flags);
+    return synth_open(ref, vp, flags);
 }
 
 static int32_t access_synth_ref(const struct vfs_ref *ref, const struct vpath *vp,
@@ -8174,8 +8177,35 @@ struct xattr_args {
     void __user *user; /* the caller's value or list buffer */
 };
 
+/** Hold the node of a file description for an attribute call. The caller
+ * decides whether an O_PATH descriptor is accepted. Returns 1 for a
+ * description with no node, or the result of entering its mount. */
+static int xattr_fd_ref(const fd_entry_t *e, struct vfs_ref *ref)
+{
+    const struct open_file *ofd = e->ofd;
+    int rc;
+
+    if (!ofd)
+        return 1;
+    if (ofd->vmnt) {
+        ref->mnt = ofd->vmnt;
+        ref->node = ofd->vnode;
+    } else if (ofd->synth_mnt && ofd->synth_mnt->type == &vfs_devfs_type) {
+        ref->mnt = ofd->synth_mnt;
+        ref->node = ofd->synth_node;
+    } else {
+        return 1;
+    }
+    rc = vfs_enter(ref->mnt);
+    if (!rc)
+        vfs_ref_hold(ref);
+    return rc;
+}
+
 /** Resolve an attribute path or hold its descriptor's node.
- * Returns 0 with a held ref, 1 for a descriptor outside the VFS, or -errno. */
+ * A followed proc descriptor link reaches its open file, including a
+ * device opened with O_PATH by udev. Returns 0 with a held ref, 1 for a
+ * descriptor outside the VFS, or -errno. */
 static int xattr_ref(isr_params_t *params, int how, struct vfs_ref *ref)
 {
     fd_entry_t *e;
@@ -8186,20 +8216,31 @@ static int xattr_ref(isr_params_t *params, int how, struct vfs_ref *ref)
         e = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
         if (!e || (e->flags & FD_FLAG_PATH))
             return -EBADF;
-        if (!e->ofd || !e->ofd->vmnt)
-            return 1;
-        ref->mnt = e->ofd->vmnt;
-        ref->node = e->ofd->vnode;
-        rc = vfs_enter(ref->mnt);
-        if (!rc)
-            vfs_ref_hold(ref);
-        return rc;
+        return xattr_fd_ref(e, ref);
     }
     rc = path_from_user_dir(AT_FDCWD, (const char __user *)SC_ARG(params, 0), &path, &dir);
     if (rc)
         return rc;
     rc = resolve_named(path_name(path), how == XATTR_LINK ? VFS_WALK_NOFOLLOW : 0, dir, ref);
     path_buf_put(path);
+    if (!rc && how == XATTR_FOLLOW) {
+        const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
+
+        if (vp && vp->kind == VNODE_PROC_FD_LINK) {
+            struct vfs_ref target;
+            process_t *p;
+            fd_entry_t src;
+
+            rc = proc_fd_entry(vp, &p, &src);
+            if (!rc) {
+                rc = xattr_fd_ref(&src, &target);
+                fd_peek_drop(&src);
+            }
+            vfs_ref_release(ref);
+            if (!rc)
+                *ref = target;
+        }
+    }
     return rc;
 }
 
@@ -14623,7 +14664,7 @@ static int32_t access_synth_ref(const struct vfs_ref *ref, const struct vpath *v
         st.mode = s.st_mode;
         st.uid = (uint32_t)s.st_uid;
         st.gid = (uint32_t)s.st_gid;
-        rc = access_judge(ref->mnt, NULL, &st, mode, real);
+        rc = access_judge(ref->mnt, vp->kind == VNODE_DEV ? ref->node : NULL, &st, mode, real);
     }
     return rc;
 }
@@ -14956,7 +14997,10 @@ static void *access_fd_node(const struct open_file *ofd, const struct vfs_ref *f
     if (ofd && ofd->vmnt) {
         return ofd->vnode;
     }
-    return file->mnt ? file->node : NULL;
+    if (file->mnt)
+        return file->node;
+    return ofd && ofd->synth_mnt && ofd->synth_mnt->type == &vfs_devfs_type ? ofd->synth_node
+                                                                            : NULL;
 }
 
 /**
