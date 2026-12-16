@@ -228,7 +228,11 @@ let
   # fails, leaves them running on the account's bus, where the next login's
   # xfce4-session finds the old one and ends at once. It waits until each
   # session's programs are gone, so that the next login finds none of them.
+  # First it clears the count of the login window's starts, whose limit is for
+  # a window that fails itself: without that, five sessions that end within a
+  # minute would be the last the window gives.
   sessionEnd = pkgs.writeShellScript "rach2-desktop-session-end" ''
+    ${systemctl} reset-failed desktop-greeter.service 2> /dev/null || true
     [ "''${EXIT_CODE-}" = exited ] && [ "''${EXIT_STATUS-}" = 0 ] && exit 0
     for id in $(${loginctl} show-user "$1" -p Sessions --value 2> /dev/null); do
         [ "$(${loginctl} show-session "$id" -p Service --value)" = desktop-session ] || continue
