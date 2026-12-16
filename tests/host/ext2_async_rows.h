@@ -413,6 +413,142 @@ static void async_late_space_row(void)
     flush_row_end();
 }
 
+/* The directory of the files that the kept-free rows make and remove. */
+static void *late_dir;
+
+/** Make in `late_dir` ASYNC_LATES files of a block each, and sync them; 0,
+ * or the first error. */
+static int late_make(void)
+{
+    char name[40];
+    void *f;
+    int i, rc = 0;
+
+    for (i = 0; rc == 0 && i < ASYNC_LATES; i++) {
+        snprintf(name, sizeof name, "k%d", i);
+        f = make_file(late_dir, name, &rc);
+        if (f) {
+            rc = write_at(f, pattern, 4096, 0);
+            OPS->put(&mnt, f);
+        }
+    }
+    return rc == 0 ? OPS->sync(&mnt) : rc;
+}
+
+/** Remove the files of `late_make`, whose frees the mount keeps; 0, or the
+ * first error. */
+static int late_remove(void)
+{
+    char name[40];
+    int i, rc = 0;
+
+    for (i = 0; rc == 0 && i < ASYNC_LATES; i++) {
+        snprintf(name, sizeof name, "k%d", i);
+        rc = OPS->unlink(&mnt, late_dir, name);
+    }
+    return rc;
+}
+
+/**
+ * A remount read-only makes the frees a mount keeps: ASYNC_LATES files of a
+ * block each made, synced and removed leave their bits set, and a remount
+ * read-only must leave a volume that e2fsck finds clean while it is mounted
+ * so, with statfs's free count unchanged; a remount writable then mounts it
+ * so again.
+ */
+static void async_late_remount_row(void)
+{
+    struct vfs_statfs st;
+    uint64_t before = 0;
+    int rc;
+
+    if (flush_row_mount()) {
+        rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+        late_dir = rc == 0 ? walk("/late", &rc) : 0;
+        check(late_dir && late_make() == 0 && late_remove() == 0 && OPS->statfs(&mnt, &st) == 0,
+              "32 files of a block each are made, synced and removed");
+        before = st.bfree;
+        rc = OPS->remount(&mnt, VFS_MS_RDONLY, NULL);
+        if (rc == 0) {
+            mnt.flags = VFS_MS_RDONLY;
+        }
+        check(rc == 0 && e2fsck_clean(wimg) && OPS->statfs(&mnt, &st) == 0 && st.bfree == before,
+              "a remount read-only makes their kept frees, and e2fsck finds the volume clean");
+        rc = OPS->remount(&mnt, 0, NULL);
+        if (rc == 0) {
+            mnt.flags = 0;
+        }
+        check(rc == 0, "and a remount writable mounts it so again");
+        if (late_dir) {
+            OPS->put(&mnt, late_dir);
+        }
+        late_dir = 0;
+    }
+    flush_row_end();
+}
+
+/** Remove the files of `late_make` and look up /hello.txt, whose table block
+ * `policy_unread` fails; the first error. */
+static int late_stop_step(void)
+{
+    int rc = late_remove();
+
+    return rc == 0 ? damage_lookup("/hello.txt") : rc;
+}
+
+/**
+ * A mount that a fault stops keeps the frees it kept, with their blocks
+ * taken, and a remount writable drops them before its check, which counts
+ * them lost and leaves them to e2fsck: under `errors=remount-ro`, on a mount
+ * that writes back, ASYNC_LATES files of a block each are made in a
+ * directory and synced; with the cache emptied, they are removed, which
+ * keeps their frees, and a lookup whose table block cannot be read stops
+ * the mount. The remount writable must succeed, its check count the blocks
+ * lost, statfs count them taken, and e2fsck find them marked used with
+ * nothing using them, the counts that follow and the volume's error bit,
+ * and nothing else.
+ */
+static void async_late_stop_row(void)
+{
+    static const char *const lost[] = {"Block bitmap differences", "Free blocks count wrong"};
+    const char *img = fix_path("late.ext2");
+    struct vfs_statfs st;
+    uint64_t before = 0;
+    int rc, hits = 0;
+
+    use_image(img, build_image(img, 4096, 128, PROFILE, 16, "tree"));
+    if (mount_options(0, "errors=remount-ro") != 0 || (mnt.flags & VFS_MS_RDONLY)) {
+        check(0, "the stop row's volume mounts so that it writes back");
+        return;
+    }
+    rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+    late_dir = rc == 0 ? walk("/late", &rc) : 0;
+    check(late_dir && late_make() == 0 && OPS->statfs(&mnt, &st) == 0,
+          "32 files of a block each are made in a directory and synced");
+    before = st.bfree;
+    if (late_dir) {
+        hits = policy_unread(inode_block_of(img, "/hello.txt"), late_stop_step, &rc);
+    }
+    check(hits > 0 && rc == -EIO && (mnt.flags & VFS_MS_RDONLY) != 0,
+          "and removed, and a lookup whose table block cannot be read stops the mount");
+    last_check[0] = 0;
+    rc = OPS->remount(&mnt, 0, NULL);
+    if (rc == 0) {
+        mnt.flags = 0;
+    }
+    check(rc == 0 && strstr(last_check, "check: 32 lost blocks") != 0 &&
+              OPS->statfs(&mnt, &st) == 0 && st.bfree == before,
+          "a remount writable drops the kept frees, its check counts their blocks lost, and "
+          "statfs counts them taken");
+    if (late_dir) {
+        OPS->put(&mnt, late_dir);
+    }
+    late_dir = 0;
+    rc = unmount_rw();
+    check(rc == 0 && disk_state(img) == 2 && fsck_judged(img) == 4 && findings_among(lost, 2),
+          "and e2fsck finds those blocks marked used with nothing using them, and the error");
+}
+
 /** The rows that count the disk's flushes on a mount that writes back. */
 static void async_flush_rows(void)
 {
@@ -421,6 +557,8 @@ static void async_flush_rows(void)
     async_temp_flush_row();
     async_lock_flush_row();
     async_late_space_row();
+    async_late_remount_row();
+    async_late_stop_row();
 }
 
 /**
