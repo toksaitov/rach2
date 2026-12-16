@@ -6,6 +6,7 @@
 
 struct socket;
 struct net_rxinfo;
+struct sock_dgram;
 
 /* struct icmp6_filter: 256 bits, one for each ICMPv6 type, a set bit
  * blocking the type (RFC 3542, 3.2). */
@@ -153,6 +154,13 @@ int raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len);
  * the protocol, whether or not it took the message.
  */
 int raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, uint16_t len);
+
+/** Queue the error `quote` and the `len` bytes it quotes at `msg` on
+ * matching ICMP sockets that have receive errors enabled. The message
+ * was sent from `local` to `quote->src`. The error came from
+ * `quote->info.dst` on `quote->info.ifindex`. Called under the network lock. */
+void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint8_t *msg,
+                    uint16_t len);
 
 /**
  * Set the ICMPv6 filter of the raw socket `sock` from the `len` bytes at

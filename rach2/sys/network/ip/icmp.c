@@ -172,43 +172,57 @@ void icmp_count_out(uint8_t type)
 }
 
 /**
- * Decode an ICMP error about a UDP datagram. Match the quoted source to
- * the destination of the error before using its ports.
+ * Deliver an ICMP error quoting UDP or ICMP. The quoted source must be
+ * the destination of the error, and the quote must start with the first
+ * fragment and include the first eight bytes after the IP header.
  */
-static void icmp_udp_error(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
+static void icmp_socket_error(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
 {
     static const unsigned errors[] = {ENETUNREACH,  EHOSTUNREACH, ENOPROTOOPT,  ECONNREFUSED,
                                       EMSGSIZE,     EOPNOTSUPP,   ENETUNREACH,  EHOSTDOWN,
                                       ENONET,       ENETUNREACH,  EHOSTUNREACH, ENETUNREACH,
                                       EHOSTUNREACH, EHOSTUNREACH, EHOSTUNREACH, EHOSTUNREACH};
     const uint8_t *q = data + 8;
-    struct net_rxerror err;
+    struct sock_dgram quote;
+    struct net_rxerror *err = &quote.error;
     uint16_t ihl;
     uint8_t type = data[0], code = data[1];
+    net_addr_t local;
 
     if (len < 8 + IP_HDR_SIZE || (q[0] >> 4) != 4) {
         return;
     }
     ihl = (uint16_t)((q[0] & 0x0F) * 4);
-    if (ihl < IP_HDR_SIZE || len < 8 + ihl + UDP_HDR_SIZE || q[9] != IP_PROTO_UDP ||
-        (read16be(q + 6) & IP_FRAG_OFFSET) != 0 || read32be(q + 12) != dst) {
+    if (ihl < IP_HDR_SIZE || len < 8 + ihl + 8 || (read16be(q + 6) & IP_FRAG_OFFSET) != 0 ||
+        read32be(q + 12) != dst) {
         return;
     }
-    k_memset(&err, 0, sizeof(err));
-    err.origin = NET_ERR_ICMP;
-    err.type = type;
-    err.code = code;
-    err.error = EHOSTUNREACH;
+    if (q[9] != IP_PROTO_UDP && q[9] != IP_PROTO_ICMP) {
+        return;
+    }
+    k_memset(&quote, 0, sizeof(quote));
+    err->origin = NET_ERR_ICMP;
+    err->type = type;
+    err->code = code;
+    err->error = EHOSTUNREACH;
     if (type == ICMP_UNREACHABLE && code < sizeof(errors) / sizeof(errors[0])) {
-        err.error = errors[code];
+        err->error = errors[code];
         if (code == ICMP_FRAG_NEEDED) {
-            err.info = read16be(data + 6);
+            err->info = read16be(data + 6);
         }
     } else if (type == ICMP_PARAM_PROBLEM) {
-        err.error = EPROTO;
+        err->error = EPROTO;
+        err->info = data[4];
     }
-    udp_error(net_addr4(dst), net_addr4(read32be(q + 16)), net_addr4(src), q + ihl,
-              (uint16_t)(len - 8 - ihl), &err);
+    local = net_addr4(dst);
+    quote.src = net_addr4(read32be(q + 16));
+    quote.info.dst = net_addr4(src);
+    if (q[9] == IP_PROTO_UDP) {
+        udp_error(local, quote.src, quote.info.dst, q + ihl, (uint16_t)(len - 8 - ihl), err);
+    } else {
+        quote.info.ifindex = socket_rx_ifindex();
+        raw_icmp_error(local, &quote, q + ihl, (uint16_t)(len - 8 - ihl));
+    }
 }
 
 /**
@@ -326,13 +340,14 @@ static void ping_answer(uint32_t src_ip, const uint8_t *src6, uint16_t id, uint1
  * An echo request is copied whole, its type changed to reply and its
  * checksum recomputed; one past a frame, which came in fragments, is
  * answered from a block of the heap, and in fragments, or not at all with
- * no memory. A fragmentation-needed report shorter than 36 bytes, the ICMP
- * header, a 20-byte IP header and eight bytes of the segment, is ignored.
+ * no memory. A bad checksum is counted and discarded. A fragmentation-needed
+ * report shorter than 36 bytes, the ICMP header, a 20-byte IP header and
+ * eight bytes of the segment, is ignored.
  */
 void icmp_rx(uint32_t src_ip, uint32_t dst_ip, uint8_t ttl, const uint8_t *data, uint16_t len)
 {
     net_mib.icmp_in_msgs++;
-    if (len < 8) {
+    if (len < 8 || ip_checksum(data, len) != 0) {
         net_mib.icmp_in_errors++;
         return;
     }
@@ -342,7 +357,7 @@ void icmp_rx(uint32_t src_ip, uint32_t dst_ip, uint8_t ttl, const uint8_t *data,
     }
     if (data[0] == ICMP_UNREACHABLE || data[0] == ICMP_TIME_EXCEEDED ||
         data[0] == ICMP_PARAM_PROBLEM) {
-        icmp_udp_error(src_ip, dst_ip, data, len);
+        icmp_socket_error(src_ip, dst_ip, data, len);
     }
     if (data[0] == ICMP_ECHO_REQUEST) {
         uint8_t *reply = len > sizeof(icmp_reply_buf) ? kmalloc(len) : icmp_reply_buf;

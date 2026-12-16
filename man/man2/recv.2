@@ -491,7 +491,7 @@ pointers and lengths and control messages aligned to 4 bytes, through
 the i386 numbers or
 .Xr socketcall 2 ,
 and gets it back, as on Linux.
-.Ss UDP error queue
+.Ss ICMP error queue
 With
 .Dv MSG_ERRQUEUE ,
 .Fn recvmsg
@@ -501,9 +501,10 @@ read an ICMP error queued by
 .Dv IP_RECVERR
 or
 .Dv IPV6_RECVERR .
-The data is the original datagram payload quoted by the error, and
+The data is the original UDP payload or the quoted ICMP message, including
+its ICMP header.
 .Va msg_name
-names the original destination, including its port.
+names the original destination, with its port for UDP or zero for ICMP.
 A control message of level
 .Dv IPPROTO_IP
 or

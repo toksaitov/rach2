@@ -75,11 +75,12 @@
 /* The bits of `rxopt4`, the ancillary data an AF_INET socket's receives
  * give beside IP_RECVTTL's: IP_PKTINFO, the interface a datagram came in
  * on, the local address a reply goes from and its destination; and
- * IP_RECVTOS, its type of service. */
+ * IP_RECVTOS, its type of service. IP_RETOPTS keeps the caller's setting. */
 #define SOCK_RX4_PKTINFO 0x1
 #define SOCK_RX4_TOS     0x2
+#define SOCK_RX4_RETOPTS 0x4
 
-/* The address families whose ICMP errors a UDP socket queues. */
+/* The address families whose ICMP errors a socket queues. */
 #define SOCK_ERR_V4 0x1
 #define SOCK_ERR_V6 0x2
 
@@ -359,9 +360,10 @@ typedef struct socket {
      * own beside its registration, under the same budget. `rcvbuf` is
      * SO_RCVBUF, the bytes a datagram socket's queue may hold. */
     struct sock_dgq rq;
-    struct sock_dgq errq; /* the UDP error queue */
+    struct sock_dgq errq; /* ICMP errors about sent datagrams */
     uint8_t recverr;      /* SOCK_ERR_V4 and SOCK_ERR_V6 */
     int rcvbuf;
+    uint32_t icmp_filter; /* a set bit blocks reception of that IPv4 ICMP type */
 
     /* IP_MTU_DISCOVER, an IP_PMTUDISC_* value: whether an IPv4 datagram
      * past its route's MTU leaves in fragments or is refused, and whether
