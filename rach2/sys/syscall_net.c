@@ -3585,10 +3585,10 @@ static int32_t sol_socket_set(struct socket *sock, int optname, uintptr_t optval
     case SO_BINDTOIFINDEX:
         return bind_index_set(sock, val);
     case SO_ATTACH_FILTER:
-        return sock->type == SOCK_STREAM ? -ENOPROTOOPT : filter_attach(sock, optval_ptr, optlen);
+        return filter_attach(sock, optval_ptr, optlen);
     case SO_DETACH_FILTER:
     case SO_LOCK_FILTER:
-        return sock->type == SOCK_STREAM ? -ENOPROTOOPT : filter_change(sock, optname, val);
+        return filter_change(sock, optname, val);
     default:
         return sock_value_set(sock, optname, optval_ptr, optlen, val);
     }

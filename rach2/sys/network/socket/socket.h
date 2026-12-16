@@ -442,7 +442,8 @@ void socket_set_group(struct socket *sock, struct cgroup *group);
  * options of `from` that a connection inherits on Linux: the keepalive and
  * its values, the give-up, the interface, the mark, the buffers, the
  * priority, the linger, the time limits, the flags, the hop limits, the
- * class or type of service and the cgroup. The caller holds `net_lock`. */
+ * class or type of service, the lock of the filter and the cgroup; TCP
+ * gives it a copy of the filter itself. The caller holds `net_lock`. */
 void socket_take_options(struct socket *to, const struct socket *from);
 
 /** The interface a datagram the IP layer is delivering came in on: the
