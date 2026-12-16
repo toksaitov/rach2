@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -433,9 +434,15 @@ static int moves(void)
 static int child_ok(pid_t pid)
 {
     int status;
+    pid_t ended;
 
-    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
-           WEXITSTATUS(status) == 0;
+    if (pid <= 0) {
+        return 0;
+    }
+    do {
+        ended = waitpid(pid, &status, 0);
+    } while (ended < 0 && errno == EINTR);
+    return ended == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 /** What the process sees once the tmpfs is its root: the step of
@@ -510,26 +517,38 @@ static int turn(int fd)
 /** Mounts passed between mount namespaces. */
 static int namespaces(void)
 {
-    int go[2], back[2];
+    void (*old_pipe)(int);
+    int go[2], back[2], held, reaped;
     pid_t pid;
 
-    if (fresh() != 0 || change(TOP "/a", MS_SHARED) != 0 || pipe(go) != 0 || pipe(back) != 0) {
+    if (fresh() != 0 || change(TOP "/a", MS_SHARED) != 0 || pipe(go) != 0) {
+        return fail("namespace");
+    }
+    if (pipe(back) != 0) {
+        close(go[0]);
+        close(go[1]);
         return fail("namespace");
     }
     pid = fork();
     if (pid == 0) {
+        close(go[1]);
+        close(back[0]);
         _exit(copied(go[0], back[1]));
     }
-    if (!turn(back[0]) || tmpfs(TOP "/a/x") != 0 || write(go[1], "", 1) != 1 || !turn(back[0]) ||
-        !mounted(TOP "/a/y") || umount(TOP "/a/y") != 0 || write(go[1], "", 1) != 1 ||
-        !turn(back[0]) || mounted(TOP "/a/y") || !child_ok(pid)) {
+    close(go[0]);
+    close(back[1]);
+    old_pipe = signal(SIGPIPE, SIG_IGN);
+    held = pid > 0 && turn(back[0]) && tmpfs(TOP "/a/x") == 0 && write(go[1], "", 1) == 1 &&
+           turn(back[0]) && mounted(TOP "/a/y") && umount(TOP "/a/y") == 0 &&
+           write(go[1], "", 1) == 1 && turn(back[0]) && !mounted(TOP "/a/y");
+    close(go[1]);
+    close(back[0]);
+    signal(SIGPIPE, old_pipe);
+    reaped = child_ok(pid);
+    if (!held || !reaped) {
         return fail("namespace");
     }
     report_held();
-    close(go[0]);
-    close(go[1]);
-    close(back[0]);
-    close(back[1]);
     return 0;
 }
 

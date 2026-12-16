@@ -41,6 +41,7 @@
 
 #include "../probe_args.h"
 #include "../probe_report.h"
+#include "pollwait.h"
 
 #define TOP "/tmp/mountinfo"
 
@@ -248,40 +249,33 @@ static int check_poll_change(void)
     return 0;
 }
 
-/** Whether process `pid` sleeps in poll, by the name of its wait in
- * /proc/PID/wchan, which names poll on Rach2 and on Linux alike. */
-static int asleep_in_poll(pid_t pid)
-{
-    char path[64], name[128];
-    ssize_t n;
-    int fd;
-
-    snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
-    if ((fd = open(path, O_RDONLY)) < 0) {
-        return 0;
-    }
-    n = read(fd, name, sizeof(name) - 1);
-    close(fd);
-    if (n <= 0) {
-        return 0;
-    }
-    name[n] = '\0';
-    return strstr(name, "poll") != NULL;
-}
-
-/** Wait until child `pid` sleeps in poll: 0, or -1 when it ends first, which
- * reaps it. */
+/** Wait until child `pid` sleeps in poll: 0, or -1 after reaping it
+ * when the child ends first or its wait channel cannot be read. */
 static int await_poll(pid_t pid)
 {
-    int status;
+    int asleep;
+    pid_t ended;
 
-    while (!asleep_in_poll(pid)) {
-        if (waitpid(pid, &status, WNOHANG) != 0) {
+    for (;;) {
+        asleep = asleep_in_poll(pid);
+        if (asleep > 0) {
+            return 0;
+        }
+        ended = waitpid(pid, NULL, WNOHANG);
+        if (ended < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ended != 0) {
+            return -1;
+        }
+        if (asleep < 0) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+            }
             return -1;
         }
         sched_yield();
     }
-    return 0;
 }
 
 /** A change wakes a process that waits in poll, which the kernel shows asleep
@@ -290,14 +284,24 @@ static int await_poll(pid_t pid)
 static int check_poll_wakes(void)
 {
     pid_t pid;
-    int status;
+    pid_t ended;
+    int mounted, status;
 
     pid = fork();
     if (pid == 0) {
         _exit(wait_for_change());
     }
-    if (pid < 0 || await_poll(pid) != 0 || tmpfs(TOP "/a") != 0 ||
-        waitpid(pid, &status, 0) != pid || status != 0 || polled(watched, POLLPRI, 0) != 0) {
+    if (pid < 0 || await_poll(pid) != 0) {
+        return fail("poll-wakes");
+    }
+    mounted = tmpfs(TOP "/a") == 0;
+    if (!mounted) {
+        kill(pid, SIGKILL);
+    }
+    do {
+        ended = waitpid(pid, &status, 0);
+    } while (ended < 0 && errno == EINTR);
+    if (!mounted || ended != pid || status != 0 || polled(watched, POLLPRI, 0) != 0) {
         return fail("poll-wakes");
     }
     report_held();
