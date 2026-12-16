@@ -245,6 +245,18 @@ in
           desktop-greeter.startSession = true;
           # The stack that checks a password at the login window.
           desktop-login = { };
+          # The stack through which the login service gives that password to
+          # the account's gnome-keyring-daemon: pam_unix checks it again and
+          # makes it the token that pam_gnome_keyring passes on.
+          desktop-keyring.text =
+            let
+              unix = "${config.security.pam.package}/lib/security/pam_unix.so";
+            in
+            ''
+              account required ${unix}
+              auth requisite ${unix}
+              auth required ${pkgs.gnome-keyring}/lib/security/pam_gnome_keyring.so
+            '';
         };
 
         # An account's session: a login on seat0, as the account, that ends when

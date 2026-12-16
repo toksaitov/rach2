@@ -191,6 +191,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/devfs.c \
     sys/fs/devtree.c \
     sys/fs/synthfs.c \
+    sys/fs/synthopt.c \
     sys/fs/sysfs.c \
     sys/fs/sysfs_dev.c \
     sys/fs/procfs.c \

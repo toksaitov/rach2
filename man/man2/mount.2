@@ -39,13 +39,11 @@ The supported types are
 .Ql mqueue ,
 .Ql debugfs ,
 .Ql pstore ,
+.Ql proc ,
+.Ql sysfs ,
+.Ql devpts
 and
-.Ql devpts ,
-which shows the system's own
-.Pa /dev/pts
-wherever it is mounted, since Linux's option
-.Ql newinstance
-is not honoured.
+.Ql devtmpfs .
 .Dv MS_RDONLY ,
 .Dv MS_NOSUID ,
 .Dv MS_NOEXEC ,
@@ -118,15 +116,18 @@ to the file system, of whose options tmpfs takes
 .Ql size=
 and
 .Ql nr_inodes= ,
-and ext2
-.Ql errors= .
+ext2
+.Ql errors= ,
+proc those it names alone, and devpts all of its own, each not named going
+back to its default.
 A final
 .Pa /proc/PID/fd/N
 link supplies the node and mount held by the descriptor.
 The mount must be visible in the caller's mount namespace.
 On ext2 it makes the mount read-only, synced and marked clean as an
-unmount leaves it, or writable, checked as a writable mount is; tmpfs
-changes between the two at once; every other type refuses a change
+unmount leaves it, or writable, checked as a writable mount is; tmpfs,
+proc, sysfs, devpts and devtmpfs
+change between the two at once; every other type refuses a change
 between them with
 .Er EINVAL
 and takes one of the other flags.
@@ -392,6 +393,80 @@ The source string is used directly; a relative source is not resolved
 against the working directory.
 A read-only source makes the mount read-only regardless of
 .Fa flags .
+.Ss Mounts of proc, sysfs, devpts and devtmpfs
+Each mount of proc, sysfs and devpts is a file system of its own, on which
+others may be mounted, and an option its type does not have or a value it
+cannot take is
+.Er EINVAL .
+.Bl -tag -width devtmpfs
+.It Ql proc
+shows the processes of the caller's PID namespace.
+.Bl -tag -width Ds
+.It Cm hidepid= Ns Ar value
+Hides the processes a reader may not trace.
+.Cm off
+or 0, the default, hides nothing;
+.Cm noaccess
+or 1 refuses what is in their directories with
+.Er EPERM ;
+.Cm invisible
+or 2 hides the directories too,
+.Er ENOENT ;
+and
+.Cm ptraceable
+or 4 does the same for the members of the group
+.Cm gid=
+too.
+.It Cm gid= Ns Ar group
+The group from which the first two hide nothing, 0 by default.
+.It Cm subset=pid
+Shows the directories of the processes,
+.Pa self
+and
+.Pa thread-self
+alone.
+.El
+.It Ql sysfs
+shows
+.Pa /sys ,
+with the network interfaces of the process that reads it, and has no
+options.
+.It Ql devpts
+has pseudoterminals numbered from 0 and a
+.Pa ptmx
+of its own, which opens them
+.Pq Xr console 4 .
+.Bl -tag -width Ds
+.It Cm uid= Ns Ar user , Cm gid= Ns Ar group
+The owner and the group of a new terminal, by default those of the process
+that opens the
+.Pa ptmx .
+.It Cm mode= Ns Ar octal
+Its mode, 600 by default.
+.It Cm ptmxmode= Ns Ar octal
+The mode of the
+.Pa ptmx ,
+0 by default, which lets root alone open it.
+.It Cm max= Ns Ar number
+The most terminals at once; past them an open of the
+.Pa ptmx
+is
+.Er ENOSPC .
+.It Cm newinstance
+Taken and changes nothing, since every mount is one, as on Linux.
+.El
+.It Ql devtmpfs
+shows
+.Pa /dev ,
+and takes
+.Cm mode= ,
+.Cm size=
+and
+.Cm nr_inodes= ,
+which change nothing.
+The mount tables show it as
+.Ql devfs .
+.El
 .Ss Argument checks and mounting
 The handler checks for a current process and privilege before copying
 any strings.
@@ -801,13 +876,6 @@ A copied string or joined path exceeds its buffer, or a path component or symbol
 too long.
 .It Bq Er ENODEV
 The file-system type is unknown.
-The type
-.Ql sysfs
-is unknown to
-.Fn mount :
-the kernel makes the one
-.Pa /sys
-at boot.
 .It Bq Er ENOENT
 A target component does not exist, or the source device is not
 published.
@@ -815,7 +883,8 @@ published.
 Memory for path resolution, a mount record, or file-system state is
 unavailable, or the sector-claim table is full.
 .It Bq Er ENOSPC
-The mount namespace, or one the mount is passed on to, has 100000 mounts.
+The mount namespace, or one the mount is passed on to, has 100000 mounts,
+or the system has 1023 mounts of devpts.
 .It Bq Er ENOTDIR
 The mount target or a directory component is not a directory, or the
 unmount target ends in a slash or in
@@ -836,11 +905,13 @@ own mount namespace, or is and mounts a type other than
 and
 .Ql devpts ,
 or remounts a file system.
-A caller privileged over its own mount namespace may also make a bind,
-change propagation and unmount; its mount of
+It mounts
+.Ql proc
+only when it is privileged over its PID namespace too, and
 .Ql sysfs
-passes this check and fails with
-.Er ENODEV .
+over its network namespace.
+A caller privileged over its own mount namespace may also make a bind,
+change propagation and unmount.
 Such a caller may remount with
 .Dv MS_BIND
 only a mount of its own namespace, which another namespace's copy of it
@@ -869,6 +940,7 @@ There is no current process.
 .Xr open 2 ,
 .Xr open_tree 2 ,
 .Xr pivot_root 2 ,
+.Xr console 4 ,
 .Xr loop 4 ,
 .Xr cgroup2 5 ,
 .Xr debugfs 5 ,

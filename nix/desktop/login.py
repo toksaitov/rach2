@@ -9,7 +9,9 @@ sends `login NAME`, the service answers `accepted 1`, the window sends the
 password, and the service answers `ok` or, after a wait, `denied`. Only the
 greeter account and root may ask. Root, a system account, an account with a
 locked or empty password and a wrong password are refused alike. On `ok` it
-starts desktop-session@NAME.service, which stops the greeter.
+unlocks the account's login keyring with the password, creating the keyring
+at the first login, and starts desktop-session@NAME.service, which stops the
+greeter.
 """
 
 import os
@@ -27,6 +29,8 @@ import pam
 NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 # The PAM service whose stack checks the password and the account.
 SERVICE = "desktop-login"
+# The PAM service whose stack gives the password to the account's keyring.
+KEYRING = "desktop-keyring"
 # The first uid of an ordinary account, NixOS's and Debian's.
 FIRST_UID = 1000
 
@@ -51,6 +55,39 @@ def permitted(name, password):
     if account.pw_uid < FIRST_UID or name == os.environ.get("RACH2_GREETER"):
         return False
     return pam.authenticate(name, password, service=SERVICE)
+
+
+def unlock_keyring(name, password):
+    """Unlock the login keyring of `name` with `password`, or create it.
+
+    Start the account's service manager and have its session bus start
+    gnome-keyring-daemon, as an application's first request for a secret
+    would; pam_gnome_keyring in KEYRING's stack then finds the daemon through
+    XDG_RUNTIME_DIR and gives it the password. Without this, that first
+    request makes the daemon ask for a new keyring's password in a window of
+    its own, which Chromium's programs wait for with their window blank. The
+    bus is asked by a process of the account's own, since `busctl --machine`
+    would open a PAM login session to reach it. A failure is logged and the
+    login goes on.
+    """
+    account = pwd.getpwnam(name)
+    runtime = "/run/user/%d" % account.pw_uid
+    started = subprocess.run(["systemctl", "start", "user@%d.service" % account.pw_uid],
+                             check=False)
+    if started.returncode != 0:
+        log("keyring: %s: no service manager" % name)
+        return
+    asked = subprocess.run(
+        ["busctl", "--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+         "org.freedesktop.DBus", "StartServiceByName", "su", "org.freedesktop.secrets", "0"],
+        user=account.pw_uid, group=account.pw_gid, extra_groups=[], cwd="/",
+        env={"PATH": os.environ.get("PATH", ""), "XDG_RUNTIME_DIR": runtime},
+        stdout=subprocess.DEVNULL, check=False)
+    if asked.returncode != 0:
+        log("keyring: %s: no keyring daemon" % name)
+        return
+    if not pam.authenticate(name, password, service=KEYRING, env={"XDG_RUNTIME_DIR": runtime}):
+        log("keyring: %s: not unlocked" % name)
 
 
 def main():
@@ -83,6 +120,7 @@ def main():
     log("login: %s" % name)
     f.write("ok\n")
     f.flush()
+    unlock_keyring(name, password)
     return subprocess.run(["systemctl", "start", "--no-block",
                            "desktop-session@%s.service" % name], check=False).returncode
 

@@ -469,6 +469,14 @@ case_screen_permission() {
     logged "serves no screen of the machine" || why "rdpd logged no refusal"
 }
 
+# kept_out REASON: rdpd refused the case's user for REASON with no desktop,
+# and lets the same user in now that the account is as it was.
+kept_out() {
+    logged "denied $PUSER from .*: $1" || why "rdpd did not say: $1" || return 1
+    no_desktop || why "a refused client got a desktop" || return 1
+    probe restored.log "" -e "frame" || why "the restored account was refused; see restored.log"
+}
+
 # The cases that need accounts in a state only root can set.
 case_account_locked() {
     [ -n "$MADE" ] || return 2
@@ -480,7 +488,7 @@ case_account_locked() {
     rc=$?
     usermod -U rdptest2
     [ "$rc" -eq 0 ] || why "a locked account logged in" || return 1
-    logged "the account is locked" || why "rdpd did not say the account is locked"
+    kept_out "the account is locked"
 }
 
 case_account_expired() {
@@ -492,7 +500,7 @@ case_account_expired() {
     rc=$?
     chage -E -1 rdptest2
     [ "$rc" -eq 0 ] || why "an expired account logged in" || return 1
-    logged "the account has expired" || why "rdpd did not say the account expired"
+    kept_out "the account has expired"
 }
 
 case_account_nologin() {
@@ -504,7 +512,7 @@ case_account_nologin() {
     rc=$?
     usermod -s /bin/sh rdptest2
     [ "$rc" -eq 0 ] || why "an account whose shell refuses logins logged in" || return 1
-    logged "the account's shell refuses logins" || why "rdpd did not say the shell refuses"
+    kept_out "the account's shell refuses logins"
 }
 
 ALL="login keyboard_pointer unicode layouts clipboard sound microphone resize codecs backlog \

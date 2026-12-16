@@ -1,6 +1,7 @@
 /*
  * pty.h: pseudo-terminals, the /dev/ptmx and /dev/pts/N pairs a network login
- * (dropbear) uses to give a remote user a terminal.
+ * (dropbear) uses to give a remote user a terminal, and the instances of
+ * devpts the pairs belong to.
  *
  * A pty is a pair of ends:
  *
@@ -36,12 +37,58 @@
 
 #define PTY_BUF_SIZE 4096 /* slave->master ring; power of two for the mask */
 
-/* The group of a new slave, `tty`, as Linux's devpts gives it with gid=5. */
+/* The group of a new slave of the system's own instance, `tty`, as Linux's
+ * devpts gives it with gid=5. */
 #define PTY_GID 5
+
+/*
+ * The instances of devpts. Each mount of devpts makes one, as on Linux, with
+ * terminals, numbers, a ptmx and options of its own, and instance 0, the
+ * system's, is the one /dev/pts shows where no devpts is mounted. A pair
+ * belongs to the instance whose ptmx made it, and an instance lasts while a
+ * mount shows it or a pair of it lives.
+ *
+ * A pair's `index` names it among all: its instance's id times
+ * PTS_PER_INSTANCE and its number within the instance, N in /dev/pts/N.
+ * Programs see the number alone.
+ */
+#define PTS_PER_INSTANCE 0x200000
+#define PTS_INSTANCES    1024
+
+/** N in /dev/pts/N of the pair `index`. */
+#define PTS_NUMBER(index) ((index) % PTS_PER_INSTANCE)
+
+/** The id of the instance the pair `index` belongs to. */
+#define PTS_INSTANCE(index) ((index) / PTS_PER_INSTANCE)
+
+/* What a mount of devpts asks of its instance: the owner and the group of a
+ * new slave, or -1 for those of the process that opens the ptmx, the mode of
+ * a slave and of the ptmx, and the most pairs at once, at most
+ * PTY_KERNEL_INDEX. */
+struct pts_options {
+    int64_t uid;
+    int64_t gid;
+    uint16_t mode;
+    uint16_t ptmxmode;
+    uint32_t max;
+};
+
+/* A node of an instance: a slave, the state a login server sets with chown
+ * and chmod before it hands the terminal to the user, or its ptmx. */
+struct pts_node {
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t mode; /* permission bits only; the type is S_IFCHR */
+    /* The second a slave last read input and last wrote output, which stat
+     * reports as its access and modification times: `w` takes a session's
+     * idle time from the first. */
+    uint32_t atime;
+    uint32_t mtime;
+};
 
 struct pty {
     struct pty *next; /* the list of live ptys */
-    int index;        /* N in /dev/pts/N */
+    int index;        /* its instance's id and N in /dev/pts/N, above */
     struct tty slave; /* the slave end: a full tty + N_TTY discipline */
 
     unsigned char m_buf[PTY_BUF_SIZE]; /* slave output + echo, read by the master */
@@ -60,18 +107,9 @@ struct pty {
     int m_writing;     /* a master write is in progress, which no other enters */
     int m_stopped;     /* TCOOFF on the master: its writes wait for TCOON */
 
-    /* Ownership of the slave (/dev/pts/N), the state a login server sets
-     * with chown/chmod before handing the terminal to the user. Set at
-     * allocation to the opener's effective uid, group PTY_GID and mode 0620;
-     * stat reports it. */
-    uint32_t uid;
-    uint32_t gid;
-    uint16_t mode; /* permission bits only; the type is S_IFCHR */
-    /* The second the slave last read input and last wrote output, which
-     * stat reports as its access and modification times: `w` takes a
-     * session's idle time from the first. */
-    uint32_t atime;
-    uint32_t mtime;
+    /* The slave's node, set at the allocation as its instance's options
+     * say. */
+    struct pts_node node;
     /* For a pair whose master the kernel holds (`pty_kernel_make`): the
      * slave's node in /dev, as "hvc1", and its device number, major << 8 |
      * minor. NULL and 0 for a pair of /dev/ptmx. */
@@ -85,33 +123,74 @@ struct pty {
 };
 
 /* The first index of the pairs whose master the kernel holds, past any
- * /dev/pts/N: they are not listed there and take none of its numbers. */
+ * /dev/pts/N: they are not listed there and take none of its numbers. They
+ * are in the system's instance; in any other this number is its ptmx's
+ * (PTS_PTMX). */
 #define PTY_KERNEL_INDEX 0x100000
 
 /* The inode of /dev/pts, apart from devfs's numbers, and that of slave 0:
  * slave N's is PTS_INO_BASE + N at every stat, so that the comparison of
- * (st_dev, st_ino) ttyname makes matches. */
+ * (st_dev, st_ino) ttyname makes matches. A ptmx's is Linux's. */
 #define PTS_INO_DIR  3u
+#define PTS_INO_PTMX 2u
 #define PTS_INO_BASE 0x1000u
+
+/** Make an instance of devpts with the options `o`, held once by the mount
+ * that shows it: its id, at least 1, -ENOSPC for more than PTS_INSTANCES, or
+ * -ENOMEM. */
+int pts_make(const struct pts_options *o);
+/** Hold the instance `id` once more. */
+void pts_hold(int id);
+/** Let go of one hold of the instance `id`, whose last frees it; the
+ * system's is held always. */
+void pts_drop(int id);
+/** The options of the instance `id`, which is there, for the mount tables. */
+const struct pts_options *pts_options_of(int id);
+/** Give the instance `id` the options `o`, for new pairs and its ptmx. */
+void pts_options_set(int id, const struct pts_options *o);
+/** The st_dev of the nodes of the instance `id`: /dev's for the system's. */
+uint32_t pts_dev(int id);
+/** The index of the slave N of the instance `id`, or -1 for a number no
+ * slave of /dev/pts has. */
+int pts_index_in(int id, int n);
+
+/** The index of the ptmx of the instance `id`, not the system's. */
+#define PTS_PTMX(id) ((id) * PTS_PER_INSTANCE + PTY_KERNEL_INDEX)
+
+/** The node of the slave `index` while its master is open, or of the ptmx
+ * of an instance other than the system's; or NULL. */
+struct pts_node *pts_node_at(int index);
+
+/* What stat reports of the node `index` besides its `struct pts_node`. */
+struct pts_numbers {
+    uint32_t dev;
+    uint32_t ino;
+    uint32_t rdev;
+};
+
+/** The numbers of the node `index`: a slave's device is 136:N in each
+ * instance, as on Linux, and a ptmx's 5:2. */
+void pts_numbers_of(int index, struct pts_numbers *out);
 
 /** Empty the list of live ptys; called once at boot. Each pair is allocated
  * from the heap when its master opens. */
 void pty_init_pool(void);
 
 /**
- * open("/dev/ptmx"): allocate a pty pair and install the master end on a
- * fresh descriptor (locked until unlockpt). Returns the master fd (>= 0), or
- * -errno (-ESRCH with no current process, -ENFILE if the heap has no room for
- * a pair or PTY_KERNEL_INDEX pairs of /dev/ptmx are open, -EMFILE if the fd
- * table is full, -ENOMEM if the heap has no room
- * for the descriptor).
+ * open("/dev/ptmx"): allocate a pair of the instance `pts` and install the
+ * master end on a fresh descriptor (locked until unlockpt). Returns the
+ * master fd (>= 0), or -errno (-ESRCH with no current process, -ENFILE if the
+ * heap has no room for a pair, -ENOSPC if the instance has as many pairs as
+ * its `max`, -EMFILE if the fd table is full, -ENOMEM if the heap has no room
+ * for the descriptor). The caller has asked the device policy.
  */
-int pty_open_master(int flags);
+int pty_open_master(int pts, int flags);
 
 /**
  * open("/dev/pts/N"): install the slave end of pty N on a fresh descriptor.
  * Returns the slave fd (>= 0), or -errno (-ESRCH with no current process,
  * -ENXIO if no pty N has its master open, -EIO if the pair is still locked,
+ * the device policy's refusal of 136:N (`devfs_check`),
  * -EMFILE if the fd table is full, -ENOMEM if the heap has no room for the
  * descriptor, VFS_AGAIN when what the open's walk found changed while the
  * descriptor was allocated). The pair is chosen before the allocation, which
@@ -224,21 +303,14 @@ void tty_make_sole_ctty(struct tty *keep, int sid, int pgid, uint64_t serial);
  * e is not a pty slave. */
 struct tty *pty_slave_tty(struct fd_entry *e);
 
-/** The slave index N (in /dev/pts/N) behind a FD_TYPE_PTS descriptor, or -1 if
+/** The index of the slave behind a FD_TYPE_PTS descriptor, or -1 if
  * e is not a pty slave; lets /proc/<pid>/fd readlink and fstat report the
  * right name. */
 int pty_slave_index(struct fd_entry *e);
 
-/** Whether pty `index` exists and its master is open (for /dev/pts
- * stat/getdents). */
-int pty_is_allocated(int index);
-
-/** One past the highest index a live pty has, for a walk of `/dev/pts`. */
-int pty_index_limit(void);
-
-/** The pty behind /dev/pts/N when its master is open, or NULL: the ownership
- * fields for the stat/chown/chmod paths. */
-struct pty *pty_get(int index);
+/** The number of the `n`-th slave of the instance `pts` whose master is
+ * open, in the order of the numbers, for a listing; or -1 past the last. */
+int pts_nth(int pts, int n);
 
 /**
  * The controlling terminal of the process of `proc` (`tty_is_ctty`): 1 with
@@ -246,7 +318,7 @@ struct pty *pty_get(int index);
  * and its foreground process group in `*fg_pgid` as the current process
  * sees it (`tty_fg_seen`), 0 for none; 0 when the process has no
  * controlling terminal. The console is /dev/console, 5:1, and a pty's slave
- * /dev/pts/N, 136:N.
+ * /dev/pts/N, 136:N in each instance.
  */
 int tty_controlling(const process_t *proc, uint32_t *dev, int *fg_pgid);
 

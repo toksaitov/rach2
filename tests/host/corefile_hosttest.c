@@ -1250,10 +1250,47 @@ int procfs_is_mem(const struct fd_entry *e)
 }
 
 /** No pseudo-terminal: NULL. */
-struct pty *pty_get(int index)
+struct pts_node *pts_node_at(int index)
 {
     (void)index;
     return NULL;
+}
+
+/** No pseudo-terminal. */
+void pts_numbers_of(int index, struct pts_numbers *out)
+{
+    (void)index;
+    (void)out;
+}
+
+/** The device of /dev, the only devpts there is. */
+uint32_t pts_dev(int id)
+{
+    (void)id;
+    return DEVFS_FSID;
+}
+
+/** No pseudo-terminal: -1. */
+int pts_nth(int pts, int n)
+{
+    (void)pts;
+    (void)n;
+    return -1;
+}
+
+/** No pseudo-terminal: -ENXIO. */
+int pty_open_master(int pts, int flags)
+{
+    (void)pts;
+    (void)flags;
+    return -ENXIO;
+}
+
+/** No devpts is mounted: 0. */
+int vfs_pts_beside(const struct vfs_ref *dir)
+{
+    (void)dir;
+    return 0;
 }
 
 /** No pseudo-terminal: -ENXIO. */
@@ -1428,6 +1465,16 @@ int procfs_may_read(int pid)
 int procfs_may_read_as(int pid, int use_real)
 {
     (void)pid;
+    (void)use_real;
+    return 0;
+}
+
+/** No mount of proc hides a process: 0. */
+int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real)
+{
+    (void)v;
+    (void)pid;
+    (void)least;
     (void)use_real;
     return 0;
 }

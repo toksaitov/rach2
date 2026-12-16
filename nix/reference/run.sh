@@ -168,7 +168,9 @@ start()
 stop()
 {
     running || return 0
-    guest poweroff < /dev/null 2> /dev/null || qmp system_powerdown
+    # ssh fails when the guest drops it on the way down, and QEMU may be gone
+    # by the time it is asked again.
+    guest poweroff < /dev/null 2> /dev/null || qmp system_powerdown || ! running
     while running; do
         sleep 1
     done
