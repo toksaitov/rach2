@@ -59,11 +59,13 @@ A missing connection gives
 .Er ENOENT .
 .Pp
 The nftables subsystem reports its ruleset generation and lists its
-IPv4, IPv6 and inet tables, chains and rules.
+IPv4, IPv6 and inet tables, chains, rules, sets and set elements.
 Filter base chains at the five IP hooks take an accept or drop policy.
 Rules can read packet headers, interface names, protocol numbers, marks
 and connection state, use comparisons, mask-and-xor operations and route
 lookups, set packet and connection marks, and count packets and bytes.
+Sets match exact keys or intervals, including concatenated field ranges.
+Verdict maps return an action for the matched key.
 At each hook base chains run in increasing priority.
 A rule can accept, drop, jump to a regular chain in its table, or return
 to the caller of a regular chain.
