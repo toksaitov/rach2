@@ -161,3 +161,14 @@ The machine was the installed Rach2 desktop of the first user-test round, in QEM
 | 12 of 12 | 98.8 | 111.0 | 111.0 | 111.0 | 60 | 20.1 | 0 |
 
 From the end of motion to sharp text the median was 1268.2 ms and the p95 was 1414.8 ms. The intervals between distinct frames had a median of 49.6 ms and a p95 of 58.0 ms.
+
+## The Lenovo's GPU with no output, 2026-12-17
+
+The GPU draws a desktop that has no screen, so the private desktop can be drawn there as well as in memory (#6073).
+
+* Machine: the Lenovo, its HD 4400 on the installed GNU system of the fix-up of 2026-12-14, at a fresh boot with the login window stopped. Its panel stayed attached and belonged to the console; neither check opened an output of the card.
+* As the account `desktop`, `headless.py /dev/dri/renderD128` drew four coloured rectangles at 1366x768 into a renderbuffer and read every pixel back as drawn. Its renderer was `Mesa Intel(R) HD Graphics 4400 (HSW GT2)`.
+* `headless-session.sh` started labwc on wlroots' headless backend with its GLES2 renderer, the same GPU by name. The capture read 12 advancing pictures of the full-screen pattern at 1366x768, each equal to the one rebuilt from its damage.
+* The render ring retired 3 requests for the first check and 49 for the second, with no reset.
+
+The first run of the second check failed in our own capture: wlroots offers a GLES buffer red first, and the `wayland` source took blue first alone. The source takes both since 55252a88d8. The RDP server's Xfce still sets `WLR_RENDERER=pixman` (`nix/rdp-server/xfce.nix`), so no remote desktop has met the fault.
