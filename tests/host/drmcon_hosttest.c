@@ -47,10 +47,11 @@
  * connector through the first's encoder is left out of the console's
  * placement, which lights the first, and a third whose encoder reaches
  * only the first CRTC moves the first to the second, so that both are lit;
- * the return waits CON_RETURN_MS after the last close, a hotplug meanwhile
- * does not bring it sooner, and a master that comes meanwhile gets the
- * screen with nothing of the console between; and every allocation and
- * reference is given back.
+ * the last close puts the console's buffer, cleared to black, on the CRTC
+ * at once and gives fbcon, /fb and the keyboard back CON_RETURN_MS later,
+ * a hotplug meanwhile does not bring that sooner, and a master that comes
+ * meanwhile gets the screen with nothing of the console drawn between;
+ * and every allocation and reference is given back.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -260,8 +261,12 @@ static struct drm_connector connector;
 static struct drm_file fa, fb_, fc;
 static struct drm_mode_config *mc = &dev.mode_config;
 
-/* The video memory the dumb buffers' `vmap` gives, by object. */
-static uint8_t vram[MAX_GEM][16];
+/* The video memory the dumb buffers' `vmap` gives: object i's at
+ * VRAM_STEP * i, an address of its own, with room after it for the largest
+ * buffer of the rows, 1280x800, which the console clears before it lights
+ * it. Buffers overlap, and the rows compare their addresses alone. */
+#define VRAM_STEP 16u
+static uint8_t vram[MAX_GEM * VRAM_STEP + 1280u * 800u * 4u];
 static int next_gem, dumb_creates, intrude, unmapped, plane_updates;
 static int leave_in_update; /* the device leaves in the next plane update */
 static int fail_checks;     /* the plane checks still to fail, -ENOMEM each */
@@ -283,7 +288,7 @@ static uintptr_t fake_page(struct drm_gem_object *obj, uint32_t pgoff)
  * `unmapped`, as for a buffer moved out of it. */
 static volatile uint8_t *fake_vmap(struct drm_gem_object *obj)
 {
-    return unmapped ? NULL : vram[obj - gem];
+    return unmapped ? NULL : vram + (obj - gem) * VRAM_STEP;
 }
 
 static const struct drm_gem_object_funcs gem_funcs = {NULL,      NULL, NULL, NULL, fake_page,
@@ -526,9 +531,9 @@ static void row_master_exits(void)
     CHECK(crtc_mode() && crtc_mode()->hdisplay == 1024 && crtc_mode()->vdisplay == 768 &&
               primary.state->fb == con.fb,
           "the console's buffer is on the CRTC at 1024x768");
-    CHECK(attaches == 1 && attached_base == vram[con.obj - gem] && attached.width == 1024 &&
-              attached.height == 768 && attached.pitch == 4096 && attached.bpp == 32 &&
-              attached.type == BOOT_FB_RGB && attached.red_shift == 16 &&
+    CHECK(attaches == 1 && attached_base == vram + (con.obj - gem) * VRAM_STEP &&
+              attached.width == 1024 && attached.height == 768 && attached.pitch == 4096 &&
+              attached.bpp == 32 && attached.type == BOOT_FB_RGB && attached.red_shift == 16 &&
               attached.green_shift == 8 && attached.blue_shift == 0,
           "fbcon draws on the buffer, XRGB8888");
     CHECK(unholds == 1 && unhold_locked, "/fb comes back under the console's lock");
@@ -1011,42 +1016,107 @@ static void row_late_master(void)
     CHECK(!con.handed && attaches == a + 1, "the newcomer's exit gives it back");
 }
 
-/** The return waits CON_RETURN_MS after the last close, holding the
- * device: until then neither the worker nor a hotplug gives the console
- * the screen; a master that comes meanwhile, as the desktop after the
- * login window, gets the screen with nothing of the console between, and
- * calls the return off; and the screen comes back that long after the
- * last close of its own. */
-static void row_return_waits(void)
+/** Have master `f` show a framebuffer of its own, `w` by `h`, in the
+ * connector's mode of that size on the first CRTC. */
+static void master_shows(struct drm_file *f, uint16_t w, uint16_t h)
 {
-    int a = attaches, k = kd_unholds, h = kd_holds, p = plane_updates;
+    struct drm_mode_fb_cmd2 r;
+    struct drm_mode_set set;
+    struct drm_connector *list[1];
+
+    CHECK(next_gem < MAX_GEM, "the model has a buffer object left");
+    k_memset(&r, 0, sizeof(r));
+    r.width = w;
+    r.height = h;
+    r.pixel_format = DRM_FORMAT_XRGB8888;
+    r.pitches[0] = (uint32_t)w * 4u;
+    r.handles[0] = gem_new(f, next_gem++, (uint64_t)r.pitches[0] * h);
+    CHECK(drm_mode_addfb2_ioctl(&dev, &r, f) == 0, "the master makes its framebuffer");
+    drm_helper_probe_single_connector_modes(&connector, 4096, 4096);
+    list[0] = &connector;
+    k_memset(&set, 0, sizeof(set));
+    set.crtc = &crtc;
+    set.fb = drm_framebuffer_lookup(&dev, f, r.fb_id);
+    set.mode = &con_mode_of_size(&connector, w, h)->info;
+    set.connectors = list;
+    set.num_connectors = 1;
+    drm_modeset_lock_nointr(&dev);
+    CHECK(drm_atomic_helper_set_config(&set) == 0, "the master sets its mode");
+    drm_modeset_unlock(&dev);
+    drm_framebuffer_put(set.fb);
+}
+
+/** Whether the console's buffer is black and on the CRTC in the
+ * console's mode, the loader's 1024x768. */
+static int console_dark(void)
+{
+    uint32_t i, bytes = con.fb->pitches[0] * con.fb->height;
+    const uint8_t *v = vram + (con.obj - gem) * VRAM_STEP;
+
+    for (i = 0; i < bytes && v[i] == 0; i++) {
+    }
+    return i == bytes && primary.state->fb == con.fb && crtc_mode() &&
+           crtc_mode()->hdisplay == 1024 && crtc.state->active;
+}
+
+/** The last close of a master that showed its own framebuffer puts the
+ * console's buffer, cleared to black, on the CRTC at once in its place,
+ * with nothing drawn and /fb and the keyboard still held, and queues the
+ * rest of the return, which holds the device; CON_RETURN_MS later the
+ * commit worker gives fbcon, /fb and the keyboard back. */
+static void row_return_dark(void)
+{
+    int a = attaches, u = unholds, k = kd_unholds;
     uint32_t r = dev.refs;
 
-    CHECK(con.dev == &dev && !con.handed, "the console has the screen");
+    CHECK(con.dev == &dev && !con.handed && con.fb && con.fb->width == 1024,
+          "the console has the screen at the loader's size");
     open_as_self(&fa);
-    CHECK(con.handed && kd_holds == h + 1, "a master takes the screen");
+    master_shows(&fa, 800, 600);
+    CHECK(con.handed && primary.state->fb != con.fb && crtc_mode()->hdisplay == 800,
+          "a master shows its own");
+    k_memset(vram, 0x5A, sizeof(vram));
     file_release(&fa);
-    CHECK(con.handed && con_return.queued && dev.refs == r + 1,
-          "the last close queues the return, which holds the device");
+    CHECK(console_dark(), "the last close puts the console's buffer, cleared, on the CRTC");
+    CHECK(con.handed && attaches == a && unholds == u && kd_unholds == k,
+          "fbcon draws nothing, and /fb and the keyboard stay held");
+    CHECK(con_return.queued && dev.refs == r + 1, "the return is queued, holding the device");
+    return_comes();
+    CHECK(!con.handed && !con_return.queued && dev.refs == r && attaches == a + 1 &&
+              unholds == u + 1 && kd_unholds == k + 1,
+          "fbcon, /fb and the keyboard come back CON_RETURN_MS later");
+}
+
+/** Before CON_RETURN_MS have passed since the last close, neither the
+ * worker nor a hotplug draws; a master that comes meanwhile, as the desktop
+ * after the login window, gets the screen with nothing of the console
+ * drawn between, and calls the return off; and its own last close starts
+ * the return anew. */
+static void row_return_waits(void)
+{
+    int a = attaches, k = kd_unholds, h = kd_holds;
+    uint32_t r = dev.refs;
+
+    open_as_self(&fa);
+    file_release(&fa);
     model_now_ns += (int64_t)(CON_RETURN_MS - 1u) * 1000000ll;
     (void)drm_atomic_commit_work();
     drm_client_dev_hotplug(&dev);
-    CHECK(con.handed && con_return.queued && attaches == a && kd_unholds == k && plane_updates == p,
-          "before its time neither the worker nor a hotplug gives the console the screen");
+    CHECK(con.handed && con_return.queued && attaches == a && kd_unholds == k,
+          "before its time neither the worker nor a hotplug draws or gives the keyboard back");
     open_as_self(&fb_);
     CHECK(dev.master == &fb_ && !con_return.queued && dev.refs == r && kd_holds == h + 1,
           "a master that comes meanwhile keeps the screen handed over, and calls the return off");
     return_comes();
-    CHECK(con.handed && attaches == a && kd_unholds == k && plane_updates == p,
-          "the return called off does not come");
+    CHECK(con.handed && attaches == a && kd_unholds == k, "the return called off does not come");
+    k_memset(vram, 0x5A, sizeof(vram));
     file_release(&fb_);
     model_now_ns += (int64_t)(CON_RETURN_MS - 1u) * 1000000ll;
     (void)drm_atomic_commit_work();
-    CHECK(con.handed && attaches == a, "the master's last close starts the wait anew");
+    CHECK(console_dark() && con.handed && attaches == a,
+          "the next master's last close lights the console's buffer dark and waits anew");
     return_comes();
-    CHECK(!con.handed && !con_return.queued && dev.refs == r && attaches == a + 1 &&
-              kd_unholds == k + 1,
-          "the screen and the keyboard come back at its end");
+    CHECK(!con.handed && attaches == a + 1 && kd_unholds == k + 1, "and the console comes back");
 }
 
 /** The device leaves while the console's commit on the buffer it has
@@ -1139,6 +1209,7 @@ int main(void)
     row_firmware();
     row_screen_gone();
     row_late_master();
+    row_return_dark();
     row_return_waits();
     row_leave_in_commit();
     row_shared_encoder();
