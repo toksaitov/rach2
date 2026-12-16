@@ -593,14 +593,21 @@ static int files_release(const char *path, struct fuse_file_info *fi)
     return 0;
 }
 
-/** Read or write in pieces, some of them on their way at once. Returns the
- * bytes done, or -errno when there are none. */
+/**
+ * Read into `in`, or write from `out`, `size` bytes at `offset`, in pieces of
+ * RDP_FILE_CHUNK. A read keeps PIECES of them on their way at once. A write
+ * sends a piece only once the one before it is written whole, so that no byte
+ * past the count it returns has changed when one fails. Returns the bytes
+ * done, fewer than `size` only at the end of the file or after a write that
+ * failed, or -errno. A read that fails before the file's end fails whole:
+ * FUSE takes a short read for the end and shortens the file it keeps.
+ */
 static int transfer(const struct handle *h, uint32_t op, char *in, const char *out, size_t size,
                     uint64_t offset)
 {
     struct ask *a[PIECES];
     size_t want[PIECES], sent = 0, done = 0;
-    int first = 0, n = 0, err = 0, ended = 0;
+    int first = 0, n = 0, err = 0, ended = 0, most = out ? 1 : PIECES;
 
     while ((!ended && sent < size) || n) {
         uint64_t value = 0;
@@ -608,7 +615,7 @@ static int transfer(const struct handle *h, uint32_t op, char *in, const char *o
         size_t len = 0;
         int r;
 
-        while (!ended && sent < size && n < PIECES) {
+        while (!ended && sent < size && n < most) {
             struct rdp_file_ask q = {.op = op, .drive = h->at.id, .handle = h->handle};
             int i = (first + n++) % PIECES;
 
@@ -635,7 +642,9 @@ static int transfer(const struct handle *h, uint32_t op, char *in, const char *o
         first = (first + 1) % PIECES;
         n--;
     }
-    return done || !err ? (int)done : err;
+    if (err && (in || !done))
+        return err;
+    return (int)done;
 }
 
 static int files_read(const char *path, char *buf, size_t size, off_t offset,
