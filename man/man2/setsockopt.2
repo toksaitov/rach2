@@ -375,8 +375,9 @@ lowered in the last ten minutes, by Linux's values:
 whatever the path's.
 A TCP connection's segments follow it too.
 .It Dv IP_RECVERR
-Queue incoming ICMP errors on an IPv4 UDP socket, including an IPv6 UDP
-socket for its IPv4 traffic.
+Queue incoming ICMP errors on an IPv4 UDP, raw ICMP or ICMP datagram
+socket.
+An IPv6 UDP socket takes this option for its IPv4 traffic.
 A receive with
 .Dv MSG_ERRQUEUE
 reads the quote and the error as
@@ -384,6 +385,10 @@ reads the quote and the error as
 describes.
 Set or get an int, zero by default.
 Clearing the option discards the queue.
+.It Dv IP_RETOPTS
+Set or get the receive flag for reply options, zero by default.
+Rach2 does not interpret IPv4 options, so a receive gives no reply-options
+control message.
 .It Dv IP_OPTIONS
 .Fn getsockopt
 returns an empty value, a length of 0, since no socket keeps IP options,
@@ -457,7 +462,7 @@ whose messages are always checked so, it reads as 2, and setting it is
 .It Dv IPV6_RECVERR
 As
 .Dv IP_RECVERR
-for ICMPv6 errors on an IPv6 UDP socket.
+for ICMPv6 errors on an IPv6 UDP, raw ICMPv6 or ICMPv6 datagram socket.
 .It Dv IPV6_RECVPKTINFO , IPV6_RECVHOPLIMIT , IPV6_RECVTCLASS
 Set or get whether a
 .Xr recvmsg 2
@@ -524,6 +529,14 @@ Every other option of the level fails with
 and so does the level on a socket that is not a stream.
 .Ss Other levels
 .Bl -tag -width SOL_NETLINK
+.It Dv SOL_RAW
+.Dv ICMP_FILTER
+sets or gets the 32-bit receive mask of an IPv4 raw ICMP socket.
+A set bit blocks the ICMP type of that number from the ordinary receive
+queue.
+The mask starts at zero.
+.Dv IPV6_CHECKSUM
+on a raw ICMPv6 socket reads as 2 and accepts that offset.
 .It Dv ICMP6_FILTER
 At level
 .Dv IPPROTO_ICMPV6 ,
@@ -555,8 +568,7 @@ are not carried out;
 whose
 .Dv PACKET_AUXDATA
 a DHCP client asks for and, refused, answers by checking each datagram's
-UDP checksum itself, which is what it must do here; and
-.Dv SOL_RAW .
+UDP checksum itself, which is what it must do here.
 .Pp
 These operations are subcalls 14 and 15, respectively, of i386
 .Xr socketcall 2 ,

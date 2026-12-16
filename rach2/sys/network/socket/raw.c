@@ -297,14 +297,42 @@ static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint
     wq_wake(&b->sock->waiters, WQ_DATA);
 }
 
-/** Whether the ICMP message of `len` bytes at `msg` is an echo reply,
- * of type `reply`, to the ICMP datagram socket of `b`: one that carries
- * its identifier. The checksum is the caller's to judge. */
-static int raw_echo_answer(const struct raw_binding *b, const uint8_t *msg, uint32_t len,
-                           uint8_t reply)
+/** Whether the ICMP message of `len` bytes at `msg` is an echo of `type`
+ * with `b`'s identifier. The checksum is the caller's to judge. */
+static int raw_echo_matches(const struct raw_binding *b, const uint8_t *msg, uint32_t len,
+                            uint8_t type)
 {
-    return len >= 8 && msg[0] == reply && msg[1] == 0 &&
+    return len >= 8 && msg[0] == type && msg[1] == 0 &&
            (uint16_t)((msg[4] << 8) | msg[5]) == b->echo_id;
+}
+
+void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint8_t *msg,
+                    uint16_t len)
+{
+    int v6 = local.family == AF_INET6;
+    uint8_t proto = v6 ? IP6_NH_ICMP6 : IP_PROTO_ICMP;
+    uint8_t option = v6 ? SOCK_ERR_V6 : SOCK_ERR_V4;
+    uint8_t request = v6 ? ICMP6_ECHO_REQUEST : ICMP_ECHO_REQUEST;
+    struct raw_binding *b;
+
+    for (b = raws; b; b = b->next) {
+        struct socket *sock = b->sock;
+
+        if (b->v6 != v6 || b->proto != proto || !(sock->recverr & option) || sock->ns != ip_ns ||
+            (!net_addr_any(sock->local_ip) && !net_addr_equal(sock->local_ip, local)) ||
+            (sock->bound_device && (uint32_t)sock->bound_device != quote->info.ifindex) ||
+            (!b->echo && sock->connected && !net_addr_equal(sock->remote_ip, quote->src))) {
+            continue;
+        }
+        if (b->echo &&
+            (!b->echo_bound || !raw_echo_matches(b, msg, len, request) ||
+             (!v6 && quote->error.error == EMSGSIZE && sock->pmtudisc == IP_PMTUDISC_DONT))) {
+            continue;
+        }
+        sock_dgq_put(&sock->errq, sock->rcvbuf, quote, msg, len);
+        sock->so_error = (int)quote->error.error;
+        wq_wake(&sock->waiters, WQ_HANGUP);
+    }
 }
 
 /** `ip_rx` runs with interrupts off, so the list and the queues are touched
@@ -341,9 +369,13 @@ int raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
         }
         found = 1;
         if (!b->echo) {
+            if (proto == IP_PROTO_ICMP && ihl < total_len && data[ihl] < 32 &&
+                (b->sock->icmp_filter & (1u << data[ihl]))) {
+                continue;
+            }
             raw_queue(b, &meta, data, total_len, data, total_len);
         } else if (ihl >= IP_HDR_SIZE && ihl <= total_len &&
-                   raw_echo_answer(b, data + ihl, total_len - ihl, ICMP_ECHO_REPLY)) {
+                   raw_echo_matches(b, data + ihl, total_len - ihl, ICMP_ECHO_REPLY)) {
             if (sum_ok < 0) {
                 sum_ok = ip_checksum(data + ihl, (uint16_t)(total_len - ihl)) == 0;
             }
@@ -361,7 +393,7 @@ int raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
 static int raw_filtered6(const struct raw_binding *b, const uint8_t *msg, uint16_t len)
 {
     if (b->echo) {
-        return !raw_echo_answer(b, msg, len, ICMP6_ECHO_REPLY);
+        return !raw_echo_matches(b, msg, len, ICMP6_ECHO_REPLY);
     }
     if (b->proto != IP6_NH_ICMP6) {
         return 0;

@@ -370,10 +370,11 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 #define IPV6_MREQ_LEN   20
 #define IN6_PKTINFO_LEN 20
 
-/* The ICMPv6 level and its one option, the filter of a raw ICMPv6 socket
- * (RFC 3542, 3.2). */
+/* The filters of raw ICMP sockets, at the ICMPv6 and raw levels. */
 #define SOL_ICMPV6   58
 #define ICMP6_FILTER 1
+#define SOL_RAW      255
+#define ICMP_FILTER  1
 
 /* Netlink's level, whose options `netlink_setsockopt` takes. */
 #define SOL_NETLINK              270
@@ -395,6 +396,7 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 #define IP_TTL          2
 #define IP_HDRINCL      3
 #define IP_OPTIONS      4
+#define IP_RETOPTS      7
 #define IP_PKTINFO      8
 #define IP_MTU_DISCOVER 10
 #define IP_RECVERR      11
@@ -2799,16 +2801,22 @@ static int ipv6_option_known(int optname)
     }
 }
 
-/**
- * Set one family's UDP receive-error flag under the network lock. Clearing
- * it discards the queued errors, as Linux purges its error queue. Other
- * socket types have no ICMP error queue and return -ENOPROTOOPT.
- */
+/** Whether UDP, a raw ICMP socket or an ICMP datagram socket can queue
+ * errors from the address family of `bit`. */
+static int recverr_supported(const struct socket *sock, uint8_t bit)
+{
+    return sock->type == SOCK_DGRAM ||
+           (sock->type == SOCK_RAW && (bit == SOCK_ERR_V4 ? sock->protocol == IPPROTO_ICMP
+                                                          : sock->protocol == IPPROTO_ICMPV6));
+}
+
+/** Set one family's receive-error flag under the network lock, or return
+ * -ENOPROTOOPT. Clearing it discards the queued errors, as on Linux. */
 static int32_t recverr_set(struct socket *sock, uint8_t bit, int val)
 {
     uint32_t held;
 
-    if (sock->type != SOCK_DGRAM) {
+    if (!recverr_supported(sock, bit)) {
         return -ENOPROTOOPT;
     }
     held = net_lock();
@@ -2940,7 +2948,7 @@ static int32_t ipv6_get(const struct socket *sock, int optname, int *val)
         *val = sock->protocol == IPPROTO_ICMPV6 ? 2 : sock->csum6;
         return 0;
     case IPV6_RECVERR:
-        if (sock->type != SOCK_DGRAM) {
+        if (!recverr_supported(sock, SOCK_ERR_V6)) {
             return -ENOPROTOOPT;
         }
         *val = (sock->recverr & SOCK_ERR_V6) != 0;
@@ -3751,8 +3759,9 @@ static int32_t sol_socket_get(struct socket *sock, int optname, int32_t len, uin
  * SO_PRIORITY as Linux does (`tos_priority`); IP_TTL, 1 to 255 or -1 for the
  * default; IP_MTU_DISCOVER, an IP_PMTUDISC_* value; IP_PKTINFO, IP_RECVTTL
  * and IP_RECVTOS, which have a receive report what they name
- * (`put_rx_control`); and IP_OPTIONS, which takes no options, the only
- * ones kept. Returns 0, -EINVAL for a value out of range, or -ENOPROTOOPT
+ * (`put_rx_control`); IP_RETOPTS, whose flag is stored but which returns
+ * no options; and IP_OPTIONS, which takes no options. Returns 0, -EINVAL
+ * for a value out of range, or -ENOPROTOOPT
  * for IP options to set and for every other option, IP_HDRINCL,
  * IP_MTU, IP_FREEBIND, IP_TRANSPARENT and the multicast ones among them.
  */
@@ -3799,6 +3808,9 @@ static int32_t ip_option_set(struct socket *sock, int optname, int optlen, int v
     case IP_RECVTOS:
         bit = SOCK_RX4_TOS;
         break;
+    case IP_RETOPTS:
+        bit = SOCK_RX4_RETOPTS;
+        break;
     default:
         return -ENOPROTOOPT;
     }
@@ -3828,7 +3840,7 @@ static int32_t ip_option_get(const struct socket *sock, int optname, int *val, u
         *width = 0;
         return 0;
     case IP_RECVERR:
-        if (sock->type != SOCK_DGRAM) {
+        if (!recverr_supported(sock, SOCK_ERR_V4)) {
             return -ENOPROTOOPT;
         }
         *val = (sock->recverr & SOCK_ERR_V4) != 0;
@@ -3842,9 +3854,68 @@ static int32_t ip_option_get(const struct socket *sock, int optname, int *val, u
     case IP_RECVTOS:
         *val = (sock->rxopt4 & SOCK_RX4_TOS) != 0;
         return 0;
+    case IP_RETOPTS:
+        *val = (sock->rxopt4 & SOCK_RX4_RETOPTS) != 0;
+        return 0;
     default:
         return -ENOPROTOOPT;
     }
+}
+
+/** Set `optname` at SOL_RAW on `sock`. IPv4's ICMP filter is a 32-bit mask;
+ * a short value overwrites its low bytes. For ICMPv6 the checksum is
+ * always at offset 2, which iputils also sets explicitly. */
+static int32_t raw_option_set(struct socket *sock, int optname, uintptr_t optval_ptr, int optlen,
+                              int val)
+{
+    uint8_t bytes[sizeof(sock->icmp_filter)];
+
+    if (sock->family == AF_INET && optname == ICMP_FILTER) {
+        if (sock->protocol != IPPROTO_ICMP) {
+            return -EOPNOTSUPP;
+        }
+        if (optlen >= (int)sizeof(bytes)) {
+            sock->icmp_filter = (uint32_t)val;
+        } else if (optlen > 0) {
+            uint32_t mask;
+
+            if (copy_from_user(bytes, (const void __user *)optval_ptr, (size_t)optlen) != 0) {
+                return -EFAULT;
+            }
+            mask = sock->icmp_filter;
+            k_memcpy(&mask, bytes, (size_t)optlen);
+            sock->icmp_filter = mask;
+        }
+        return 0;
+    }
+    if (sock->family == AF_INET6 && sock->protocol == IPPROTO_ICMPV6 && optname == IPV6_CHECKSUM) {
+        return optlen >= (int)sizeof(int) && val == 2 ? 0 : -EINVAL;
+    }
+    return -ENOPROTOOPT;
+}
+
+/** Read `optname` at SOL_RAW into the four bytes at `out`, or return the
+ * socket or option error that `raw_option_set` gives. */
+static int32_t raw_option_get(struct socket *sock, int optname, uint8_t *out)
+{
+    uint32_t val;
+
+    if (sock->type != SOCK_RAW || raw_echo_id(sock) >= 0) {
+        return -ENOPROTOOPT;
+    }
+    if (sock->family == AF_INET && optname == ICMP_FILTER) {
+        if (sock->protocol != IPPROTO_ICMP) {
+            return -EOPNOTSUPP;
+        }
+        val = sock->icmp_filter;
+    } else if (sock->family == AF_INET6 && sock->protocol == IPPROTO_ICMPV6 &&
+               optname == IPV6_CHECKSUM) {
+        val = 2;
+    } else {
+        return -ENOPROTOOPT;
+    }
+    k_memcpy(out, &val, sizeof(val));
+    return 0;
 }
 
 /**
@@ -3903,6 +3974,9 @@ static int32_t do_setsockopt(int fd, int level, int optname, uintptr_t optval_pt
     }
     if (sock->family != AF_INET && sock->family != AF_INET6) {
         return -ENOPROTOOPT;
+    }
+    if (level == SOL_RAW && sock->type == SOCK_RAW && raw_echo_id(sock) < 0) {
+        return raw_option_set(sock, optname, optval_ptr, optlen, val);
     }
     if (level == IPPROTO_TCP && sock->type == SOCK_STREAM) {
         return tcp_option_set(sock, optname, optlen, val);
@@ -4000,6 +4074,8 @@ static int32_t do_getsockopt(int fd, int level, int optname, uintptr_t optval_pt
         return icmp6_filter_get(sock, optval_ptr, optlen_ptr);
     } else if (sock->family != AF_INET && sock->family != AF_INET6) {
         return -ENOPROTOOPT;
+    } else if (level == SOL_RAW) {
+        r = raw_option_get(sock, optname, out);
     } else if (level == IPPROTO_TCP && sock->type == SOCK_STREAM && optname == TCP_INFO) {
         tcp_info_get(sock, out);
         width = TCP_INFO_SIZE;
@@ -4920,7 +4996,7 @@ static int32_t recvmsg_dgram(fd_entry_t *entry, const struct kernel_msghdr *hdr,
 }
 
 /**
- * Return the oldest UDP error as a Linux MSG_ERRQUEUE receive. Its quote
+ * Return the oldest ICMP error as a Linux MSG_ERRQUEUE receive. Its quote
  * supplies the payload and destination, and the control message carries
  * the error and the ICMP source. Return bytes copied or a negative errno.
  */
@@ -5091,8 +5167,11 @@ static int32_t do_recvmsg(int fd, uintptr_t msg_ptr, int flags)
         return -EFAULT;
     }
     if (flags & MSG_ERRQUEUE) {
-        return entry->sock->type == SOCK_DGRAM ? recvmsg_error(entry->sock, &hdr, msg_ptr, flags)
-                                               : -EAGAIN;
+        if (entry->sock->type == SOCK_STREAM ||
+            (entry->sock->family != AF_INET && entry->sock->family != AF_INET6)) {
+            return -EAGAIN;
+        }
+        return recvmsg_error(entry->sock, &hdr, msg_ptr, flags);
     }
     if (entry->sock->type == SOCK_STREAM) {
         return recvmsg_stream(entry, &hdr, msg_ptr, flags);
