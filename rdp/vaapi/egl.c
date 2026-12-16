@@ -168,8 +168,9 @@ void rdp_egl_close(struct rdp_egl *e)
 /** Make a surfaceless GLES 3 context on the same GPU as the encoder. */
 struct rdp_egl *rdp_egl_open(const char *node)
 {
-    static const EGLint config[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
-                                    EGL_OPENGL_ES3_BIT, EGL_NONE};
+    /* Mesa's GBM platform has no pbuffer config, and the context needs no surface. */
+    static const EGLint config[] = {EGL_SURFACE_TYPE, 0, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                                    EGL_NONE};
     static const EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     struct rdp_egl *e = calloc(1, sizeof(*e));
     struct binding prev;
