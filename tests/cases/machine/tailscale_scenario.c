@@ -419,6 +419,14 @@ static void direct_copy(struct ts_case *s)
     int held;
 
     net_step(&s->u, "direct-before");
+    login(s, ALLOWED, "known", 1, "true", &r);
+    if (net_ok(&s->u) && !net_exited0(&r))
+        net_fail(&s->u, "the allowed peer could not log in: %s", said(&r, line, sizeof(line)));
+    net_run_free(&r);
+    ask(s, "/stop-relay", NULL, &r);
+    net_run_free(&r);
+    set_up(s, "waiting for the empty relay map",
+           "until tailscale debug derp-map | grep -Fq '\"Regions\": {}'; do sleep 1; done", NULL);
     ask(s, "/peer", NULL, &r);
     net_copy_line(r.out, peer, sizeof(peer));
     net_run_free(&r);
@@ -431,10 +439,6 @@ static void direct_copy(struct ts_case *s)
     net_run_free(&r);
     if (!held)
         net_fail(&s->u, "the direct path did not come up");
-    login(s, ALLOWED, "known", 1, "true", &r);
-    if (net_ok(&s->u) && !net_exited0(&r))
-        net_fail(&s->u, "the allowed peer could not log in: %s", said(&r, line, sizeof(line)));
-    net_run_free(&r);
     counters(s, &before);
 
     copy(s);
