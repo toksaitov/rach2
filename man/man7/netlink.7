@@ -59,9 +59,14 @@ A missing connection gives
 .Er ENOENT .
 .Pp
 The nftables subsystem reports its ruleset generation and lists its
-IPv4, IPv6 and inet tables and chains.
+IPv4, IPv6 and inet tables, chains and rules.
 Filter base chains at prerouting and input take an accept or drop policy.
-At each hook chains run in increasing priority, and a drop ends the packet.
+Rules can read packet headers, interface names, protocol numbers, marks
+and connection state, use comparisons and mask-and-xor operations,
+and accept, drop or return.
+At each hook chains run in increasing priority.
+A chain that reaches its end or returns applies its policy.
+A drop ends the packet.
 Changes sent between
 .Dv NFNL_MSG_BATCH_BEGIN
 and

@@ -45,6 +45,7 @@
         {"assertion_id": "create", "checks": "A successful batch creates a table visible in a dump.", "source": "program"},
         {"assertion_id": "rollback", "checks": "Deletion followed by a second deletion in one batch preserves the table and generation.", "source": "program"},
         {"assertion_id": "policy", "checks": "An IPv4 input chain drops loopback datagrams under policy drop and delivers them under policy accept.", "source": "program"},
+        {"assertion_id": "rule", "checks": "A rule to drop packets to 127.0.0.1 is echoed and dumped with a handle, takes effect, and stops matching after deletion.", "source": "program"},
         {"assertion_id": "delete", "checks": "A committed deletion removes the table and advances the generation.", "source": "program"}
       ],
       "branches": [],
