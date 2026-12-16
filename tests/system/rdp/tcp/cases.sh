@@ -712,6 +712,18 @@ case_udp_avc_declined() {
     logged "graphics pipeline .*, progressive" || why "the server did not choose progressive"
 }
 
+# A still desktop has nothing to send through the tunnel but the questions the
+# server asks there. Their answers keep the connection, past the 6 seconds in
+# which a silent tunnel ends it, and measure the path.
+case_udp_idle() {
+    udp_serve on || return 1
+    probe idle.log "$TAKE_UDP" -e "frame" -e "until $C/rdpd.log the pictures go by UDP" \
+        -e "wait 12000" -e "click 300 300" -e "pixel 300 300 e03030" ||
+        why "the still desktop lost its connection; see idle.log" || return 1
+    await "path: .* round trip [1-9][0-9]* ms by TCP, [1-9][0-9]* ms by UDP" ||
+        why "rdpd measured no round trip through the tunnel"
+}
+
 # rdpd tries each transport on a path once, measures it, and then takes the
 # better: here UDP, which loses a tenth of its datagrams, after which TCP is.
 case_udp_choice() {
@@ -828,7 +840,7 @@ ALL="login keyboard_pointer unicode layouts clipboard clipboard_ways sound micro
 slow_link skipped_frames reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
 certificate_trusted screen_permission udp_transports udp_declined udp_refused udp_lost_before \
-udp_lost_after udp_path_change udp_loss udp_avc_declined udp_choice udp_mtu account_locked account_expired account_nologin"
+udp_lost_after udp_path_change udp_loss udp_avc_declined udp_idle udp_choice udp_mtu account_locked account_expired account_nologin"
 
 if [ $# -eq 0 ]; then
     # shellcheck disable=SC2086

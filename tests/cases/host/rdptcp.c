@@ -52,6 +52,7 @@ static const char *const cases[] = {
     "udp_path_change",
     "udp_loss",
     "udp_avc_declined",
+    "udp_idle",
     "udp_choice",
 };
 
