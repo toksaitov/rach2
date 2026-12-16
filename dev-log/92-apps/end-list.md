@@ -77,6 +77,9 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6200: the guest's stalls of 1 to 11 s on WSL lie below WSL, and `wtype`'s Return and Escape reach no program of the desktop.
 * #6070: Zoom, OBS, the browsers and the games stay on the GNU root; no task brings them to the new system.
 * `upstream.md`: the 35 faults of other projects, with what Rach2 works around, among them autologin's keyring prompt that leaves Claude Desktop blank (#6110), the RDP drives' race window and Prism's first-start language.
+* #6366: the rule walk of a route for traffic this machine sends has no source, so a rule `from PREFIX` never chooses the table for a socket bound to an address in the prefix, where Linux's walk takes the bound address; the walk for forwarded traffic has its source.
+* #6366: a send whose rule or route is unreachable, prohibit or blackhole fails with `ENETUNREACH` in both families, where Linux gives each its own error, `EACCES` for prohibit and `EINVAL` for blackhole among them. An IPv4 socket bound to a card goes on its link past such a result, as Linux's `ip_route_output_key_hash_rcu` does.
+* #6366: ICMP errors of each family leave from one credit for the whole machine, a burst of six and then one a second, so a network namespace that spends it delays the errors of every other; Linux keeps a credit for each peer in each namespace.
 
 ## Settled
 
