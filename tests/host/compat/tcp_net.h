@@ -4,6 +4,36 @@
 
 #include "network/ip6/ip6.h"
 #include "network/driver/netdev.h"
+#include "network/socket/sockfilter.h"
+
+/** -EINVAL: the model's sockets hold no filter to copy. */
+int sock_filter_make(const struct sock_filter_insn *insns, uint32_t len, struct sock_fprog_k **out)
+{
+    (void)insns;
+    (void)len;
+    *out = 0;
+    return -EINVAL;
+}
+
+/** Nothing, as no program is made. */
+void sock_filter_free(struct sock_fprog_k *prog)
+{
+    (void)prog;
+}
+
+/** Keep the whole segment, as with no filter. */
+uint32_t sock_filter_run(const struct sock_fprog_k *prog, const struct sock_filter_pkt *pkt)
+{
+    (void)prog;
+    (void)pkt;
+    return 0xffffffffu;
+}
+
+/** The model's segments come in on no card. */
+uint32_t socket_rx_ifindex(void)
+{
+    return 0;
+}
 
 /** Resolve every model peer through the fixture's one IPv4 interface. */
 int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *src)
