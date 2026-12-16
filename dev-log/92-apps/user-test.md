@@ -199,7 +199,7 @@ As `test`, the account that may use Docker: `su - test` in the desktop's termina
 
 Q.
 
-* Steps: start VS Code from the menu. Open Folder, `~/user-test/c`, and trust it. In `total.c` change 25 to 26 and save with Ctrl+S. Terminal, New Terminal: `make run`. Open Source Control and click `total.c`. Close the window and start VS Code again. In its terminal: `python3 -m venv ~/venv`, `~/venv/bin/pip install requests`, `~/venv/bin/python -c 'import requests; print(requests.__version__)'`.
+* Steps: start VS Code from the menu, as an account that logged in at the login window; after an automatic login it asks for a keyring's password. On the first start's pages press Continue without Signing In, then Get Started. Open Folder, `~/user-test/c`; on the Restricted Mode banner press Manage, then Trust. In `total.c` change 25 to 26 and save with Ctrl+S. Decline the C/C++ extensions it offers. Terminal, New Terminal, which a small window keeps under the `...` of its menu bar: `make run`. Maximize the window and close Chat at the right, or the difference is drawn one line above the other. Open Source Control and click `total.c`. Close the window and start VS Code again. In its terminal: `python3 -m venv ~/venv`, `~/venv/bin/pip install requests`, `~/venv/bin/python -c 'import requests; print(requests.__version__)'`.
 * Sees: the code is coloured. The program prints `C: total: 43 som`. The difference shows 25 against 26 side by side. The second start comes back to the folder and the file. pip installs into the user's own environment and leaves the system's Python alone.
 * Time: menu to window; `make run`.
 * Pictures: `u10-build`, `u10-diff`, `u10-reopened`.
@@ -208,8 +208,8 @@ Q.
 
 Q.
 
-* Steps: start Writer from the menu, type the two lines of `text.utf8`, make the first bold, save as `user-test.odt` in Documents, and export it as a PDF. Start Calc, enter 5, 12 and 25 in A1 to A3 and `=SUM(A1:A3)` in A4, then change A3 to 26, and save. Start Impress, give one slide a title, save, and show it with F5. Close all three. Open the four files from the file manager by a double click.
-* Sees: A4 shows 42, then 43 by itself. The slide fills the screen, and Esc leaves it. Each file opens in its program as it was saved, the bold line and both languages with it. The PDF shows the same page, and its text can be selected.
+* Steps: start Writer from the menu and go through the first start's welcome with Next, Next and Close; Calc has a tip to close too, and Impress a choice of templates. Type the two lines of `text.utf8`, make the first bold with the toolbar's button, save as `user-test.odt` in Documents, and export it as a PDF. Start Calc, enter 5, 12 and 25 in A1 to A3 and `=SUM(A1:A3)` in A4, then change A3 to 26, and save. Start Impress, give one slide a title, save, and show it with F5. Maximize Writer, press Ctrl+Shift+S and type a name without a click, then Escape; maximize Impress, press F5, then Escape. Close all three. Open the four files from the file manager by a double click.
+* Sees: every button of the toolbars can be told from the toolbar. The name goes into the dialog. A4 shows 42, then 43 by itself. The slide fills the screen, and Esc leaves it. Each file opens in its program as it was saved, the bold line and both languages with it. The PDF shows the same page, and its text can be selected.
 * Time: menu to Writer's window.
 * Pictures: `u11-writer`, `u11-calc`, `u11-impress`, `u11-pdf`.
 
@@ -243,8 +243,8 @@ L.
 
 L.
 
-* Steps: open `clip.mp4` from the file manager by a double click. Click the middle of the bar. Subtitle, Sub Track: choose each of the two. Pause and go on with Space. Leave full screen and enter it again with F. Quit, open the clip again.
-* Sees: the picture moves evenly, and the second it shows is the second on VLC's clock, after the jump too, near 60. The subtitle at a tenth second names that second, in Russian and in Kyrgyz, every letter drawn. The sound's stream runs while the clip plays and stops with it. The reopened clip offers to go on where it was.
+* Steps: open `clip.mp4` from the file manager by a double click. On the first start's "Privacy and Network Access Policy" clear the network access, then Next, Next and Finish. Click the middle of the bar. Under the button with the speech bubble, Languages and tracks, choose each of the two subtitles. Pause and go on with Space. Enter full screen and leave it with F. Quit, open the clip again.
+* Sees: VLC opens, in one window that holds the picture and its controls. The picture moves evenly, and the second it shows is the second on VLC's clock, after the jump too, near 60. The subtitle at a tenth second names that second, in Russian and in Kyrgyz, every letter drawn. The sound's stream runs while the clip plays and stops with it. In full screen nothing but the picture is left once the controls fade. The reopened clip plays from its beginning; this VLC is built without the media library that remembers the place.
 * Pictures: `u15-middle`, `u15-kyrgyz`.
 
 ### U16: Blender
@@ -269,8 +269,8 @@ L, with no account.
 
 Q, to the sign-in window and no further.
 
-* Steps: start Telegram from the menu and press Start Messaging. Change its language on the same window if it offers one. Quit, start again. Start Slack and press its sign-in button. Return to Slack's window, quit, start again.
-* Sees: both windows open whole, with their own icons in the panel. Telegram reaches its sign-in page, in the language of the session where it has it. Slack hands the sign-in to the browser, which opens Slack's page. A quit leaves no process behind.
+* Steps: start Telegram from the menu and press Start Messaging. Change its language to Russian in Settings, Language; in a Russian session its first window offers that itself, under the button. Quit by closing the window, start again. Start Slack and press its sign-in button. Return to Slack's window, quit, start again.
+* Sees: both windows open whole, with their own icons in the panel. Telegram reaches its sign-in page, changes its language at once and keeps it over the restart. It has Russian in its list, and Kyrgyz only by the link its Readme gives. Slack hands the sign-in to the browser, which opens Slack's page. A quit leaves no process behind.
 * Time: menu to window, for each.
 * Pictures: `u18-telegram`, taken before its code appears, and `u18-slack`.
 
