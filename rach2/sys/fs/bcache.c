@@ -2041,7 +2041,8 @@ static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *an
     for (;;) {
         n = way_level(b, flags, blk);
         wrote = 0;
-        for (i = 0, image = 0; i < n; i += !image) {
+        image = 0;
+        for (i = 0; i < n; i += !image) {
             struct bbuf *c;
             uint64_t end;
             int rc, ready;
