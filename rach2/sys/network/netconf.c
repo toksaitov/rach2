@@ -630,6 +630,17 @@ static struct conf4 *conf4_of(const struct netdev *nd)
     return &conf4_ifs[slot];
 }
 
+/** The `n`th interface of the network namespace `ns`, for `n` from -1 to
+ * below `netdev_listed()`: for -1 the namespace's own `lo`, which the list
+ * leaves out, when `ns` is not the first, then those the list holds; NULL
+ * for one of another namespace. */
+static struct netdev *conf4_nth(const struct netns *ns, int n)
+{
+    struct netdev *nd = n < 0 ? (ns ? netif_lo_of(ns) : 0) : netdev_at(n);
+
+    return nd && nd->ns == ns ? nd : 0;
+}
+
 /** The settings `which` names in the caller's network namespace, or NULL
  * for no interface of that index there. */
 static struct conf4 *conf4_which(int which)
@@ -691,9 +702,8 @@ int netconf4_conf_set(int which, int key, int32_t value)
     c->set |= 1u << key;
     if (key == NETCONF4_FORWARDING && which == NETCONF4_CONF_ALL && old != value) {
         conf4_ns_of(here)->dflt.v[key] = value;
-        for (i = 0; i < netdev_listed(); i++) {
-            struct netdev *nd = netdev_at(i);
-            struct conf4 *d = nd->ns == here ? conf4_of(nd) : 0;
+        for (i = -1; i < netdev_listed(); i++) {
+            struct conf4 *d = conf4_of(conf4_nth(here, i));
 
             if (d) {
                 d->v[key] = value;
@@ -701,9 +711,8 @@ int netconf4_conf_set(int which, int key, int32_t value)
             }
         }
     } else if (which == NETCONF4_CONF_DEFAULT && key != NETCONF4_FORWARDING) {
-        for (i = 0; i < netdev_listed(); i++) {
-            struct netdev *nd = netdev_at(i);
-            struct conf4 *d = nd->ns == here ? conf4_of(nd) : 0;
+        for (i = -1; i < netdev_listed(); i++) {
+            struct conf4 *d = conf4_of(conf4_nth(here, i));
 
             if (d && !(d->set & (1u << key))) {
                 d->v[key] = value;
