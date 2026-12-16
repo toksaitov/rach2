@@ -72,3 +72,22 @@ lenovo bed /Volumes/storage/rach2-bed
 # before it in /sys/fs/pstore.
 lenovo boot ramoops.mem_address=0x40000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1
 lenovo netconsole 6666
+
+# The new system, NixOS on the data partition (nix/Readme.md), which a release
+# installs as its last step, beside the root it installs before it:
+# `system-cases` are the native cases that must pass on the new system's trial
+# boot, and `system-target` the directory of the data partition that their
+# payload goes to. They are cases of what systemd sets up around a program,
+# its mounts, devices, terminals, sessions, users, namespaces and processes,
+# with the network's and the threads' beside them; the cases that judge the
+# GNU root itself, such as musl/callsmusl, stay with the native cases above.
+# Without the first line a release does not install the system. A line
+# `lenovo system-first COMMAND` has the release run COMMAND, from the root of
+# the tree it installs, after the GNU root's install and before it copies the
+# new system; RACH2_MACHINE_ADDRESS is the machine's address there. COMMAND
+# finds the machine on the GNU root with the fallback as the saved default,
+# may boot it as it needs, leaves nothing at /data/nix or /data/nixos, and can
+# run again, since a release that starts the step anew runs it again.
+lenovo system nixos
+lenovo system-cases dirgrow loopdevprobe.ext2back loopprobe suidprobe sudoprobe tcptest udptest vhangprobe zombieprobe musl/devtest musl/devwatchmusl musl/epollmusl musl/inodechurnmusl musl/inotifymusl musl/loginmusl musl/mountapimusl musl/mountinfomusl musl/mountpropmusl musl/nsmusl musl/passwdmusl musl/pidfdmusl musl/proclinkmusl musl/ptymusl musl/schedmusl musl/seccompmusl musl/smpmusl musl/suidmusl musl/synthmntmusl musl/tcpsendrecv musl/threadmusl musl/ttymusl musl/uevdevmusl musl/unixmusl musl/wchanmusl
+lenovo system-target /data/native
