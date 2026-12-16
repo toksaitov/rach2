@@ -70,9 +70,14 @@ write_file() {
         sync "$RECORDS"; } || die "$1 could not be written"
 }
 
-# put NAME PATH: pin PATH as NAME, then write it as record NAME.
+# put NAME PATH: pin PATH as NAME, then write it as record NAME. A directory
+# of pins just made is named in its parent only once the parent is written:
+# a cut before that leaves the directory on the disk with no name, which
+# e2fsck -p will not mend.
 put() {
-    { mkdir -p "$PINS" && ln -sfn "$2" "$PINS/$1" && sync "$PINS"; } ||
+    { [ -d "$PINS" ] || { mkdir -p "$PINS" && sync "$PINS" "${PINS%/*}"; }; } ||
+        die "$PINS could not be made"
+    { ln -sfn "$2" "$PINS/$1" && sync "$PINS"; } ||
         die "$2 could not be kept from the garbage collector as $1"
     printf '%s\n' "$2" | write_file "$(record_file "$1")"
 }
