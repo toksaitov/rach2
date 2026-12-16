@@ -252,6 +252,15 @@ struct ext2_node {
     uint32_t parent_hint;
     /* Entry changes, under the directory lock; not stored on disk. */
     uint64_t dir_version;
+    /* A directory's last entry added, when it was the only name of a new
+     * inode: the inode, the entry's cache block, and the count of marks at
+     * which the block last went dirty once the entry was in it
+     * (`bcache_dirtied`); a count of 0 is none. While the block keeps that
+     * count the device has never had the entry, and its removal writes
+     * nothing (ext2_dir.c, `name_unwritten`). Under the directory lock. */
+    uint32_t named_ino;
+    uint32_t named_blk;
+    uint64_t named_dirtied;
     /* EXT2_MARKED when a field `inode_encode` writes changed in memory and
      * no store of it has succeeded since, and EXT2_STORING while a store
      * runs, under the node lock: the mark is set by the primitive of every
