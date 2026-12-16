@@ -9,9 +9,13 @@
  * other's, and reads what the stack sends out of either. A write reaches
  * the stack within the call, so what it forwards or answers is queued on
  * the TUNs when the write returns. IPv6 runs in the first network
- * namespace, whose own IPv6 sends the errors need; IPv4 runs in a namespace
- * of its own, as a container's host forwards, and then the probe goes back
- * to the first.
+ * namespace, since only that namespace sends IPv6, the errors among it: it
+ * changes nothing there until it has read forwarding 0, and at its end
+ * deletes the two routes it added and puts forwarding back to 0. IPv4 runs
+ * in a namespace of its own, as a container's host forwards, and then the
+ * probe goes back to the first. A family's later parts are failed untried
+ * when its first part did not set it up, since what they would change is
+ * then not the probe's own.
  *
  * Each part is one assertion of etude's report (probe_report.h), for the
  * case ETUDE_CASE names, and a failed part does not stop the next:
@@ -69,7 +73,6 @@
  *
  * It prints "FWDMUSL OK" and exits 0 when every part held, or prints
  * "FWDMUSL FAIL (part: detail: errno N)" for each failed part and exits 1.
- * It sets IPv6 forwarding of the first namespace back to 0 before it ends.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -100,6 +103,7 @@
 #define NLMSG_ERROR     2
 #define RTM_NEWADDR     20
 #define RTM_NEWROUTE    24
+#define RTM_DELROUTE    25
 #define RTM_NEWRULE     32
 #define IFA_LOCAL       2
 #define IFA_ADDRESS     1
@@ -143,6 +147,8 @@ static unsigned seq = 1; /* the next request's sequence number */
 static int failures;     /* the parts that failed */
 static const char *part; /* the part under way */
 static int part_failed;  /* whether the part under way has failed */
+static int ready;        /* whether the family under way was set up */
+static unsigned routes6; /* the IPv6 routes added: 1 for c, 2 for d */
 
 /* A packet read from a TUN, at most this long. */
 static unsigned char pkt[2048];
@@ -243,10 +249,12 @@ static int addr_add(int family, int index, const char *text, int plen)
     return req_ask(&r);
 }
 
-/** Add the route of `type` to `dst`/`plen` of `family` in `table`, by the
- * interface `oif` for a unicast route: as `req_ask`. */
-static int route_add(int family, int type, const char *dst, int plen, int oif, unsigned table)
+/** Add, with `message` RTM_NEWROUTE, or delete, with RTM_DELROUTE, the
+ * route of `type` to `dst`/`plen` in `table`, by the interface `oif` for a
+ * unicast route; `dst`, in text, gives the family: as `req_ask`. */
+static int route_ask(int message, int type, const char *dst, int plen, int oif, unsigned table)
 {
+    int family = strchr(dst, ':') != NULL ? AF_INET6 : AF_INET;
     unsigned char rtm[12] = {0};
     unsigned char a[16];
     struct req r;
@@ -258,13 +266,27 @@ static int route_add(int family, int type, const char *dst, int plen, int oif, u
     rtm[6] = type == RTN_UNICAST ? RT_SCOPE_LINK : 0;
     rtm[7] = (unsigned char)type;
     inet_pton(family, dst, a);
-    req_start(&r, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, rtm, sizeof(rtm));
+    req_start(&r, message, message == RTM_NEWROUTE ? NLM_F_CREATE | NLM_F_EXCL : 0, rtm,
+              sizeof(rtm));
     req_attr(&r, RTA_DST, a, family == AF_INET6 ? 16u : 4u);
     if (oif > 0) {
         req_u32(&r, RTA_OIF, (unsigned)oif);
     }
     req_u32(&r, RTA_TABLE, table);
     return req_ask(&r);
+}
+
+/** Add a route: `route_ask` with RTM_NEWROUTE. */
+static int route_add(int type, const char *dst, int plen, int oif, unsigned table)
+{
+    return route_ask(RTM_NEWROUTE, type, dst, plen, oif, table);
+}
+
+/** Delete the typed route of `type` to `dst`/`plen` in the main table: as
+ * `req_ask`. */
+static int route_del(int type, const char *dst, int plen)
+{
+    return route_ask(RTM_DELROUTE, type, dst, plen, 0, TABLE_MAIN);
 }
 
 /** Add the IPv4 rule of priority 100 that sends what came in by `iif` to
@@ -681,23 +703,46 @@ static int tuns_make(int family, const char *a, const char *b, const char *addr_
 
 #define CONF6 "/proc/sys/net/ipv6/conf/all/forwarding"
 
-/** `fwd6-off`, which makes f6a and f6b and the typed routes first. */
+/** Begin the part `name` of the family under way: 1, or 0 once the part has
+ * failed untried, when the family's first part did not set it up. */
+static int begin_set(const char *name)
+{
+    begin(name);
+    if (!ready) {
+        errno = 0;
+        miss("not tried, since the family's first part did not set it up");
+    }
+    return ready;
+}
+
+/** `fwd6-off`, which reads forwarding 0 and then makes f6a and f6b and the
+ * typed routes, and so sets IPv6 up. */
 static void fwd6_off(void)
 {
     static const struct trial t = {"2001:db8:a::2", "2001:db8:b::2", 64, 64, 0, -1, 0, 0};
     unsigned long addr, forw;
 
     begin("fwd6-off");
-    if (tuns_make(AF_INET6, "f6a", "f6b", "2001:db8:a::1", "2001:db8:b::1", 64) != 0 ||
-        route_add(AF_INET6, RTN_UNREACHABLE, "2001:db8:c::", 48, 0, TABLE_MAIN) != 0 ||
-        route_add(AF_INET6, RTN_PROHIBIT, "2001:db8:d::", 48, 0, TABLE_MAIN) != 0) {
-        miss("f6a and f6b were not made with their addresses and routes");
-        return;
-    }
+    ready = 0;
     if (file_long(CONF6) != 0) {
         miss("net.ipv6.conf.all.forwarding did not start at 0");
         return;
     }
+    if (tuns_make(AF_INET6, "f6a", "f6b", "2001:db8:a::1", "2001:db8:b::1", 64) != 0) {
+        miss("f6a and f6b were not made with their addresses");
+        return;
+    }
+    if (route_add(RTN_UNREACHABLE, "2001:db8:c::", 48, 0, TABLE_MAIN) != 0) {
+        miss("the unreachable route to 2001:db8:c::/48 was not made");
+        return;
+    }
+    routes6 |= 1;
+    if (route_add(RTN_PROHIBIT, "2001:db8:d::", 48, 0, TABLE_MAIN) != 0) {
+        miss("the prohibit route to 2001:db8:d::/48 was not made");
+        return;
+    }
+    routes6 |= 2;
+    ready = 1;
     addr = snmp6("Ip6InAddrErrors");
     forw = snmp6("Ip6OutForwDatagrams");
     if (trial(6, &t) == 0 &&
@@ -713,7 +758,9 @@ static void fwd6_pass(void)
     unsigned long before = snmp6("Ip6OutForwDatagrams");
     int n = dgram6(sent, 64, "2001:db8:a::2", "2001:db8:b::2", 64);
 
-    begin("fwd6-pass");
+    if (!begin_set("fwd6-pass")) {
+        return;
+    }
     if (file_write(CONF6, "1\n") != 0 || file_long(CONF6) != 1) {
         miss("net.ipv6.conf.all.forwarding did not take 1");
     } else if (send_in(sent, n) != 0 || grab(tun_b, is, &fwd) != n) {
@@ -733,7 +780,9 @@ static void fwd6_hoplimit(void)
     unsigned long before = snmp6("Ip6InHdrErrors");
     unsigned char me[16];
 
-    begin("fwd6-hoplimit");
+    if (!begin_set("fwd6-hoplimit")) {
+        return;
+    }
     inet_pton(AF_INET6, "2001:db8:a::1", me);
     if (trial(6, &t) != 0) {
         return;
@@ -752,7 +801,9 @@ static void fwd6_unreach(void)
     static const struct trial d = {"2001:db8:a::2", "2001:db8:d::2", 64, 64, 0, 1, 1, 0};
     unsigned long before = snmp6("Ip6InNoRoutes");
 
-    begin("fwd6-unreach");
+    if (!begin_set("fwd6-unreach")) {
+        return;
+    }
     if (trial(6, &c) == 0 && trial(6, &d) == 0 && snmp6("Ip6InNoRoutes") != before + 2) {
         miss("Ip6InNoRoutes did not rise by two");
     }
@@ -764,7 +815,9 @@ static void fwd6_toobig(void)
     static const struct trial t = {"2001:db8:a::2", "2001:db8:b::2", 1400, 64, 0, 2, 0, 1280};
     unsigned long big = snmp6("Ip6InTooBigErrors"), told = snmp6("Icmp6OutPktTooBigs");
 
-    begin("fwd6-toobig");
+    if (!begin_set("fwd6-toobig")) {
+        return;
+    }
     if (set_link("f6b", 1280) != 0) {
         miss("f6b's MTU could not be set to 1280");
     } else if (trial(6, &t) == 0 &&
@@ -773,16 +826,32 @@ static void fwd6_toobig(void)
     }
 }
 
-/** `fwd6-scope`, after which IPv6 forwarding goes back to 0. */
+/** `fwd6-scope`. */
 static void fwd6_scope(void)
 {
     static const struct trial t = {"fe80::2", "2001:db8:b::2", 64, 64, 0, 1, 2, 0};
 
-    begin("fwd6-scope");
-    (void)trial(6, &t);
-    if (file_write(CONF6, "0\n") != 0) {
+    if (begin_set("fwd6-scope")) {
+        (void)trial(6, &t);
+    }
+}
+
+/** Undo what IPv6's parts changed in the first namespace, as a failure of
+ * the part under way: forwarding back to the 0 that `fwd6_off` read, once
+ * it was set up, and each route it added deleted. */
+static void fwd6_end(void)
+{
+    if (ready && file_write(CONF6, "0\n") != 0) {
         miss("net.ipv6.conf.all.forwarding did not go back to 0");
     }
+    if ((routes6 & 1) && route_del(RTN_UNREACHABLE, "2001:db8:c::", 48) != 0) {
+        miss("the unreachable route to 2001:db8:c::/48 was not deleted");
+    }
+    if ((routes6 & 2) && route_del(RTN_PROHIBIT, "2001:db8:d::", 48) != 0) {
+        miss("the prohibit route to 2001:db8:d::/48 was not deleted");
+    }
+    routes6 = 0;
+    ready = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -790,25 +859,27 @@ static void fwd6_scope(void)
 /* ------------------------------------------------------------------ */
 
 /** `fwd4-off`, which enters a network namespace of the probe's own and
- * makes f4a, f4b and the typed routes there first. */
+ * makes f4a, f4b and the typed routes there first, and so sets IPv4 up. */
 static void fwd4_off(void)
 {
     static const struct trial t = {"10.81.0.2", "10.82.0.2", 64, 64, 1, -1, 0, 0};
     unsigned long before;
 
     begin("fwd4-off");
+    ready = 0;
     if (unshare(CLONE_NEWNET) != 0 ||
         (nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE)) < 0) {
         miss("the probe could not enter a network namespace of its own");
         return;
     }
     if (tuns_make(AF_INET, "f4a", "f4b", "10.81.0.1", "10.82.0.1", 24) != 0 ||
-        route_add(AF_INET, RTN_UNREACHABLE, "10.83.0.0", 16, 0, TABLE_MAIN) != 0 ||
-        route_add(AF_INET, RTN_PROHIBIT, "10.84.0.0", 16, 0, TABLE_MAIN) != 0 ||
-        route_add(AF_INET, RTN_BLACKHOLE, "10.85.0.0", 16, 0, TABLE_MAIN) != 0) {
+        route_add(RTN_UNREACHABLE, "10.83.0.0", 16, 0, TABLE_MAIN) != 0 ||
+        route_add(RTN_PROHIBIT, "10.84.0.0", 16, 0, TABLE_MAIN) != 0 ||
+        route_add(RTN_BLACKHOLE, "10.85.0.0", 16, 0, TABLE_MAIN) != 0) {
         miss("f4a and f4b were not made with their addresses and routes");
         return;
     }
+    ready = 1;
     if (file_long("/proc/sys/net/ipv4/ip_forward") != 0) {
         miss("ip_forward of a new namespace did not read 0, the first namespace's");
         return;
@@ -828,7 +899,9 @@ static void fwd4_sysctl(void)
         "/proc/sys/net/ipv4/conf/f4b/forwarding"};
     unsigned i;
 
-    begin("fwd4-sysctl");
+    if (!begin_set("fwd4-sysctl")) {
+        return;
+    }
     if (file_write(files[0], "1\n") != 0) {
         miss("ip_forward did not take 1");
         return;
@@ -857,7 +930,9 @@ static void fwd4_pass(void)
     unsigned long before = snmp4("ForwDatagrams");
     int n = dgram4(sent, 64, "10.81.0.2", "10.82.0.2", 64, 1);
 
-    begin("fwd4-pass");
+    if (!begin_set("fwd4-pass")) {
+        return;
+    }
     if (send_in(sent, n) != 0 || grab(tun_b, is, &fwd) != n) {
         miss("the datagram did not leave by f4b whole");
     } else if (!sum_ok(pkt) || pkt[8] != 63 || memcmp(pkt, sent, 8) != 0 || pkt[9] != sent[9] ||
@@ -874,7 +949,9 @@ static void fwd4_ttl(void)
     static const struct trial t = {"10.81.0.2", "10.82.0.2", 64, 1, 1, 11, 0, 0};
     unsigned long before = snmp4("InHdrErrors");
 
-    begin("fwd4-ttl");
+    if (!begin_set("fwd4-ttl")) {
+        return;
+    }
     if (trial(4, &t) != 0) {
         return;
     }
@@ -894,7 +971,9 @@ static void fwd4_unreach(void)
     static const struct trial blackhole = {"10.81.0.2", "10.85.0.2", 64, 64, 1, -1, 0, 0};
     unsigned long before = counter("/proc/net/netstat", "IpExt:", "InNoRoutes");
 
-    begin("fwd4-unreach");
+    if (!begin_set("fwd4-unreach")) {
+        return;
+    }
     if (trial(4, &none) == 0 &&
         counter("/proc/net/netstat", "IpExt:", "InNoRoutes") != before + 1) {
         miss("IpExt's InNoRoutes did not rise by one");
@@ -928,7 +1007,9 @@ static void fwd4_frag(void)
     static const struct trial t = {"10.81.0.2", "10.82.0.2", 1000, 64, 1, 3, 4, 576};
     unsigned long before = snmp4("FragFails");
 
-    begin("fwd4-frag");
+    if (!begin_set("fwd4-frag")) {
+        return;
+    }
     if (set_link("f4b", 576) != 0) {
         miss("f4b's MTU could not be set to 576");
     } else if (trial(4, &t) == 0) {
@@ -945,9 +1026,10 @@ static void fwd4_iif(void)
     struct match fwd = to(4, "10.87.0.2", -1, 0);
     int n = dgram4(sent, 64, "10.81.0.2", "10.87.0.2", 64, 1);
 
-    begin("fwd4-iif");
-    if (route_add(AF_INET, RTN_UNICAST, "10.87.0.0", 16, (int)if_nametoindex("f4b"), TABLE_IIF) !=
-            0 ||
+    if (!begin_set("fwd4-iif")) {
+        return;
+    }
+    if (route_add(RTN_UNICAST, "10.87.0.0", 16, (int)if_nametoindex("f4b"), TABLE_IIF) != 0 ||
         rule_iif("f4a") != 0) {
         miss("the rule of iif f4a and its table were not made");
     } else if (send_in(sent, n) != 0 || grab(tun_b, is, &fwd) != n || pkt[8] != 63) {
@@ -981,6 +1063,7 @@ int main(int argc, char **argv, char **envp)
     fwd6_unreach();
     fwd6_toobig();
     fwd6_scope();
+    fwd6_end();
     tuns_close();
     if (nl >= 0) {
         close(nl);
