@@ -182,6 +182,10 @@ def editor(guest):
         set -eu
         uid=$(id -u {USER})
         p=$(pgrep -u "$uid" -x labwc)
+        until pgrep -u "$uid" xfce4-panel > /dev/null; do
+            kill -0 "$p"
+            sleep 1
+        done
         bus=$(tr '\\000' '\\n' < "/proc/$p/environ" | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p')
         test -n "$bus"
         systemd-run --quiet --uid={USER} --unit=rdp-test-editor \\
