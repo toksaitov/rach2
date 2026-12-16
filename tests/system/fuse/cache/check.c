@@ -3,8 +3,8 @@
  * names, absent names, attributes, pages and link targets, the daemon's
  * notifications that drop or fill them, READDIRPLUS's lookup references
  * matched by forgets, asynchronous reads, transfers past 128 KiB, lookups
- * at once in one directory, and `..`, which asks the daemon nothing;
- * attrs.c checks the attributes. The
+ * at once in one directory, `..`, which asks the daemon nothing, and
+ * RELEASE, which nothing waits for; attrs.c checks the attributes. The
  * daemon is a child that counts what reaches it in memory it shares with
  * init, which checks the counts.
  */
@@ -361,6 +361,23 @@ static void do_forget(const struct fuse_in *in)
     }
 }
 
+/* The RELEASE the daemon holds until its next request, when asked to. */
+static struct fuse_in held_release;
+
+/** Answer the RELEASE or RELEASEDIR `in`, which the kernel sends in the
+ * background: one that the unmount ended first is refused with ENOENT, as
+ * libfuse expects of a request the kernel no longer has. */
+static void answer_release(const struct fuse_in *in)
+{
+    struct fuse_out out;
+
+    out.len = sizeof(out);
+    out.error = 0;
+    out.unique = in->unique;
+    require(write(dev, &out, sizeof(out)) == (ssize_t)sizeof(out) || errno == ENOENT,
+            "answer a RELEASE");
+}
+
 /** Serve the mount until its connection ends. */
 static void serve(void)
 {
@@ -374,6 +391,16 @@ static void serve(void)
         require(bytes >= (ssize_t)sizeof(*in) && in->len == (size_t)bytes, "read a request");
         if (in->opcode < 64) {
             sh->ops[in->opcode]++;
+        }
+        if (held_release.unique) {
+            answer(&held_release, 0, NULL, 0);
+            held_release.unique = 0;
+            sh->release_late = 1;
+        }
+        if (in->opcode == FUSE_RELEASE && sh->hold_release) {
+            held_release = *in;
+            sh->hold_release = 0;
+            continue;
         }
         switch (in->opcode) {
         case FUSE_INIT:
@@ -429,6 +456,10 @@ static void serve(void)
         case FUSE_FORGET:
         case FUSE_BATCH_FORGET:
             do_forget(in);
+            break;
+        case FUSE_RELEASE:
+        case FUSE_RELEASEDIR:
+            answer_release(in);
             break;
         default:
             if (!attrs_serve(in)) {
@@ -696,6 +727,24 @@ static void check_dotdot(void)
     dprintf(1, "fuse cache: .. in the mount passed\n");
 }
 
+/** RELEASE goes in the background, as Linux's: a close returns while the
+ * daemon holds the RELEASE, whose late answer the kernel takes. A RELEASE
+ * the closing thread waited for would never come back here, as a daemon
+ * whose own munmap drops a client's file would wait for itself. */
+static void check_release(void)
+{
+    uint32_t releases = sh->ops[FUSE_RELEASE];
+    int fd = open(PLACE "/f", O_RDONLY);
+
+    require(fd >= 0, "open f");
+    sh->hold_release = 1;
+    require(close(fd) == 0, "close f while the daemon holds its RELEASE");
+    settle();
+    require(sh->ops[FUSE_RELEASE] == releases + 1 && sh->release_late == 1,
+            "the held RELEASE is answered after the close");
+    dprintf(1, "fuse cache: RELEASE in the background passed\n");
+}
+
 /** READDIRPLUS: one listing keeps every name with a reference each, which
  * the names give back by FORGET once the daemon drops them. */
 static void check_readdirplus(void)
@@ -823,6 +872,7 @@ int main(void)
             "INIT offers the caching flags and a readahead");
     check_names();
     check_dotdot();
+    check_release();
     check_pages();
     check_notify();
     check_readdirplus();
