@@ -11,10 +11,11 @@
  * and unshare(1) and the browser's sandbox ask for them. A user namespace
  * maps user and group ids and scopes privilege; a PID namespace numbers its
  * processes from 1; a mount namespace has its own mount table; a network
- * namespace its own sockets and no interface; a UTS namespace its own host
- * and domain names; an IPC namespace its own System V objects and POSIX
- * message queues; and a cgroup namespace its own root of the cgroup
- * hierarchy, below which its processes see their groups. See ns.Readme.md.
+ * namespace its own sockets and interfaces, a loopback among them; a UTS
+ * namespace its own host and domain names; an IPC namespace its own System V
+ * objects and POSIX message queues; and a cgroup namespace its own root of
+ * the cgroup hierarchy, below which its processes see their groups. See
+ * ns.Readme.md.
  *
  * A process's ids, privilege checks and file owners stay the kernel's, those
  * of the first namespaces, throughout; a user namespace changes what the

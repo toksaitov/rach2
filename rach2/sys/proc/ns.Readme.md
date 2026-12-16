@@ -16,7 +16,7 @@ A namespace is a view of one part of the system that the processes in it share. 
 * A bind of one of those links shows the namespace's own file, as on Linux: the bind's walk takes the link to that file on the kernel's mount of nsfs ([../fs/nsfs.c](../fs/nsfs.c)), whose node is the namespace and whose hold is a reference on it. So a namespace bound to a file, as `ip netns add` binds one under `/run/netns` and Docker under `/run/docker/netns`, lasts with no process in it and ends with its last bind and its last process. The file is a regular file of mode 0444 with the namespace's inode number and device 4 (`NSFS_DEV`), as `stat` of the link gives it; an open of it gives a descriptor as an open of the link does, and `/proc/PID/mountinfo` shows the bind as `nsfs` with the root `KIND:[INUM]`. A mount namespace may be bound only into an older one than itself, which keeps two namespaces from holding each other, as Linux's `mnt_ns_loop` refuses with `EINVAL`.
 * `setns` also takes a pidfd with the `CLONE_NEW` flags of one or more kinds, as Linux has since 5.8 and util-linux's `nsenter -t` uses, and moves the caller into each of those namespaces of the process or into none (`setns_pidfd`): the user namespace first, the others then judged with the capabilities it gives, and the caller's user namespace and capabilities put back when one is refused.
 * `/proc/PID/uid_map`, `gid_map` and `setgroups` read and write a user namespace's maps (`ns_map_text`, `ns_map_write`).
-* Inside the kernel, `uid_seen`, `gid_seen`, `uid_named` and `gid_named` translate ids, and `pid_seen`, `pid_seen_by` and `pid_named` process ids, between the kernel's and the current process's view; `ns_privileged` and `ns_owner_privileged` answer privilege; `proc_userns` to `proc_ipcns` give a process's namespaces; and `ns_fork`, `ns_fork_commit`, `ns_fork_abort`, `ns_exec`, `ns_release`, `ns_reaper` and `ns_reaper_gone` are called by fork, exec, the release of a record and a process's end ([processes](Readme.md)).
+* Inside the kernel, `uid_seen`, `gid_seen`, `uid_named` and `gid_named` translate ids, and `pid_seen`, `pid_seen_by` and `pid_named` process ids, between the kernel's and the current process's view; `ns_privileged` and `ns_owner_privileged` answer privilege; `proc_userns` to `proc_ipcns` give a process's namespaces; and `ns_fork`, `ns_fork_commit`, `ns_fork_abort`, `ns_release`, `ns_reaper` and `ns_reaper_gone` are called by fork, the release of a record and a process's end ([processes](Readme.md)).
 
 ## Design
 
@@ -58,7 +58,7 @@ A cgroup namespace holds as its root the group its maker was in at `unshare` or 
 
 * There are seven kinds; the time namespace is refused with `EINVAL`.
 * User and PID namespaces nest at most 7 below the first.
-* A network namespace other than the first has IPv4 alone, and its raw and packet sockets reach nothing; `/proc/net` and `/sys/class/net` do not list its `lo`, and netlink announces nothing to its sockets.
+* A network namespace other than the first has IPv4 alone, and its raw and packet sockets reach nothing; netlink announces nothing to its sockets.
 
 ## Tests
 
