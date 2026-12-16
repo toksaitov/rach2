@@ -86,14 +86,24 @@ struct place {
     const char *rest; /* the path in it, "" for its top */
 };
 
+/**
+ * A file of a drive that is open for writing, by its name now: a rename here
+ * moves it, and the removal of its name leaves it with none, so that a file
+ * made later under the old name is another.
+ */
+struct open_file {
+    struct open_file *next;
+    uint32_t drive;
+    int users;     /* the handles that write it */
+    uint64_t size; /* its length, as the writes here left it */
+    char *path;    /* NULL once it has no name here */
+};
+
 /** An open file: of a drive, or of a list. */
 struct handle {
-    struct handle *next; /* of those that write */
-    struct place at;     /* without its path */
-    uint32_t handle;     /* the client's number, or the place in its list */
-    int writes;
-    uint64_t size; /* the file's, as the writes here left it */
-    char path[];
+    struct place at;        /* without its path */
+    uint32_t handle;        /* the client's number, or the place in its list */
+    struct open_file *file; /* what it writes, or NULL when it only reads */
 };
 
 /** Work for the thread that reads the desktop's files. */
@@ -107,13 +117,13 @@ struct job {
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t answered;  /* an answer came, or a part of one */
+static pthread_cond_t answered; /* an answer came, or a part of one */
 static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
 static struct ask *asks;
 static uint32_t next_id = 1;
 static struct drive *drives;
 static struct paste *pastes;
-static struct handle *writers;
+static struct open_file *open_files;
 static struct job *jobs, **last_job = &jobs;
 static struct fuse *fs; /* NULL when nothing could be mounted */
 static time_t started;
@@ -352,26 +362,63 @@ static int stat_pasted(const struct place *at, struct stat *st)
     return 0;
 }
 
-/** Find a file that is open for writing, with the lock held. */
-static struct handle *find_writer(uint32_t drive, const char *path)
+/** Find the file open for writing that has a path now, with the lock held. */
+static struct open_file *find_open(uint32_t drive, const char *path)
 {
-    struct handle *h;
+    struct open_file *f;
 
-    for (h = writers; h; h = h->next)
-        if (h->at.id == drive && strcmp(h->path, path) == 0)
-            return h;
+    for (f = open_files; f; f = f->next)
+        if (f->drive == drive && f->path && strcmp(f->path, path) == 0)
+            return f;
     return NULL;
 }
 
-/** Set the length of a file that is open for writing, or let it `grow`. */
-static void size_writers(uint32_t drive, const char *path, uint64_t size, int grow)
+/** Whether `path` is `top` or lies under it. */
+static int under(const char *path, const char *top)
 {
-    struct handle *h;
+    size_t len = strlen(top);
 
+    return strncmp(path, top, len) == 0 && (!path[len] || path[len] == '/');
+}
+
+/**
+ * Take the name away from each open file at `path` or under it, which the
+ * client removed or gave to another file, with the lock held.
+ */
+static void unname_open(uint32_t drive, const char *path)
+{
+    struct open_file *f;
+
+    for (f = open_files; f; f = f->next)
+        if (f->drive == drive && f->path && under(f->path, path)) {
+            free(f->path);
+            f->path = NULL;
+        }
+}
+
+/**
+ * Move the open files at `from` and under it to `to`, which replaced what was
+ * there, after the client renamed it. Takes the lock.
+ */
+static void rename_open(uint32_t drive, const char *from, const char *to)
+{
+    size_t len = strlen(from);
+    struct open_file *f;
+
+    if (strcmp(from, to) == 0)
+        return;
     pthread_mutex_lock(&lock);
-    for (h = writers; h; h = h->next)
-        if (h->at.id == drive && strcmp(h->path, path) == 0 && (!grow || h->size < size))
-            h->size = size;
+    unname_open(drive, to);
+    for (f = open_files; f; f = f->next) {
+        char *path;
+
+        if (f->drive != drive || !f->path || !under(f->path, from))
+            continue;
+        if (asprintf(&path, "%s%s", to, f->path + len) < 0)
+            path = NULL;
+        free(f->path);
+        f->path = path;
+    }
     pthread_mutex_unlock(&lock);
 }
 
@@ -380,15 +427,15 @@ static void size_writers(uint32_t drive, const char *path, uint64_t size, int gr
 static int stat_drive(const struct place *at, struct stat *st)
 {
     struct cache_entry e;
-    struct handle *h;
+    struct open_file *f;
     int err = cache_find(at->id, at->rest, &e);
 
     if (err)
         return err;
     pthread_mutex_lock(&lock);
-    h = find_writer(at->id, at->rest);
-    if (h)
-        e.size = h->size;
+    f = find_open(at->id, at->rest);
+    if (f)
+        e.size = f->size;
     pthread_mutex_unlock(&lock);
     fill_stat(st, e.dir, e.readonly && !e.dir, e.size, e.mtime_ns);
     return 0;
@@ -483,27 +530,46 @@ static int files_readdir(const char *path, void *buf, fuse_fill_dir_t fill, off_
     return 0;
 }
 
-/** Remember an open file, which has `size` bytes. Returns 0 or -ENOMEM. */
+/**
+ * Remember an open file. One that `writes` joins the others that write the
+ * file at its path, which has `size` bytes unless they wrote it longer; one
+ * that was just `made` there is another file than theirs. Returns 0 or
+ * -ENOMEM.
+ */
 static int keep_handle(struct fuse_file_info *fi, const struct place *at, uint32_t handle,
-                       int writes, uint64_t size)
+                       int writes, int made, uint64_t size)
 {
-    struct handle *h = calloc(1, sizeof(*h) + strlen(at->rest) + 1), *same;
+    struct handle *h = calloc(1, sizeof(*h));
+    struct open_file *f = NULL;
 
     if (!h)
         return -ENOMEM;
     h->at = *at;
     h->at.rest = NULL;
     h->handle = handle;
-    h->writes = writes;
-    strcpy(h->path, at->rest);
-    if (writes) {
-        pthread_mutex_lock(&lock);
-        same = find_writer(at->id, h->path);
-        h->size = same ? same->size : size;
-        h->next = writers;
-        writers = h;
-        pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock);
+    if (writes && made)
+        unname_open(at->id, at->rest);
+    if (writes && !(f = find_open(at->id, at->rest)) && (f = calloc(1, sizeof(*f)))) {
+        f->drive = at->id;
+        f->size = size;
+        f->path = strdup(at->rest);
+        if (!f->path) {
+            free(f);
+            f = NULL;
+        } else {
+            f->next = open_files;
+            open_files = f;
+        }
     }
+    if (f)
+        f->users++;
+    pthread_mutex_unlock(&lock);
+    if (writes && !f) {
+        free(h);
+        return -ENOMEM;
+    }
+    h->file = f;
     fi->fh = (uintptr_t)h;
     return 0;
 }
@@ -522,7 +588,8 @@ static int open_drive(const struct place *at, uint32_t flags, struct fuse_file_i
         err = ask_path(&q, at->rest, &handle, NULL);
     if (err)
         return err;
-    err = keep_handle(fi, at, (uint32_t)handle, (flags & RDP_OPEN_WRITE) != 0, e.size);
+    err = keep_handle(fi, at, (uint32_t)handle, (flags & RDP_OPEN_WRITE) != 0,
+                      (flags & RDP_OPEN_CREATE) != 0, e.size);
     if (err) {
         struct rdp_file_ask c = {.op = RDP_FILE_CLOSE, .drive = at->id};
 
@@ -543,10 +610,9 @@ static int files_open(const char *path, struct fuse_file_info *fi)
     if (err)
         return err;
     if (at.kind == DRIVE)
-        return open_drive(&at,
-                          (mode != O_WRONLY ? RDP_OPEN_READ : 0) |
-                              (mode != O_RDONLY ? RDP_OPEN_WRITE : 0),
-                          fi);
+        return open_drive(
+            &at, (mode != O_WRONLY ? RDP_OPEN_READ : 0) | (mode != O_RDONLY ? RDP_OPEN_WRITE : 0),
+            fi);
     if (mode != O_RDONLY)
         return -EROFS;
     pthread_mutex_lock(&lock);
@@ -554,7 +620,7 @@ static int files_open(const char *path, struct fuse_file_info *fi)
     if (f)
         index = f->index;
     pthread_mutex_unlock(&lock);
-    return f ? keep_handle(fi, &at, index, 0, 0) : -ENOENT;
+    return f ? keep_handle(fi, &at, index, 0, 0, 0) : -ENOENT;
 }
 
 static int files_create(const char *path, mode_t mode, struct fuse_file_info *fi)
@@ -577,16 +643,20 @@ static int files_release(const char *path, struct fuse_file_info *fi)
 {
     struct handle *h = (struct handle *)(uintptr_t)fi->fh;
     struct rdp_file_ask q = {.op = RDP_FILE_CLOSE, .drive = h->at.id, .handle = h->handle};
-    struct handle **p;
+    struct open_file *f = h->file, **p;
 
     (void)path;
     if (h->at.kind == DRIVE)
         (void)finish_ask(start_ask(&q, NULL, 0), NULL, NULL, NULL, NULL);
-    if (h->writes) {
+    if (f) {
         pthread_mutex_lock(&lock);
-        for (p = &writers; *p != h; p = &(*p)->next)
-            ;
-        *p = h->next;
+        if (--f->users == 0) {
+            for (p = &open_files; *p != f; p = &(*p)->next)
+                ;
+            *p = f->next;
+            free(f->path);
+            free(f);
+        }
         pthread_mutex_unlock(&lock);
     }
     free(h);
@@ -662,18 +732,25 @@ static int files_write(const char *path, const char *buf, size_t size, off_t off
 {
     const struct handle *h = (const struct handle *)(uintptr_t)fi->fh;
     int n = transfer(h, RDP_FILE_WRITE, NULL, buf, size, (uint64_t)offset);
+    uint64_t end = (uint64_t)offset + (uint64_t)(n > 0 ? n : 0);
+    struct open_file *f = h->file;
 
     (void)path;
-    if (n > 0) {
-        size_writers(h->at.id, h->path, (uint64_t)offset + (uint64_t)n, 1);
-        cache_grow(h->at.id, h->path, (uint64_t)offset + (uint64_t)n);
-    }
+    if (n <= 0 || !f)
+        return n;
+    pthread_mutex_lock(&lock);
+    if (f->size < end)
+        f->size = end;
+    if (f->path)
+        cache_grow(f->drive, f->path, end);
+    pthread_mutex_unlock(&lock);
     return n;
 }
 
 static int files_truncate(const char *path, off_t size, struct fuse_file_info *fi)
 {
     struct rdp_file_ask q = {.op = RDP_FILE_SIZE, .size = (uint64_t)size};
+    struct open_file *f;
     struct place at;
     int err = locate_drive(path, &at);
 
@@ -682,11 +759,15 @@ static int files_truncate(const char *path, off_t size, struct fuse_file_info *f
         return err;
     q.drive = at.id;
     err = ask_path(&q, at.rest, NULL, NULL);
-    if (!err) {
-        size_writers(at.id, at.rest, (uint64_t)size, 0);
-        cache_size(at.id, at.rest, (uint64_t)size);
-    }
-    return err;
+    if (err)
+        return err;
+    pthread_mutex_lock(&lock);
+    f = find_open(at.id, at.rest);
+    if (f)
+        f->size = (uint64_t)size;
+    pthread_mutex_unlock(&lock);
+    cache_size(at.id, at.rest, (uint64_t)size);
+    return 0;
 }
 
 /** A time for the client, or INT64_MIN for one that stays. */
@@ -741,9 +822,8 @@ static int files_chown(const char *path, uid_t uid, gid_t gid, struct fuse_file_
     (void)fi;
     if (err)
         return err;
-    return (uid == (uid_t)-1 || uid == getuid()) && (gid == (gid_t)-1 || gid == getgid())
-               ? 0
-               : -EPERM;
+    return (uid == (uid_t)-1 || uid == getuid()) && (gid == (gid_t)-1 || gid == getgid()) ? 0
+                                                                                          : -EPERM;
 }
 
 static int files_mkdir(const char *path, mode_t mode)
@@ -793,6 +873,11 @@ static int files_unlink(const char *path)
         return err;
     q.drive = at.id;
     err = ask_path(&q, at.rest, NULL, NULL);
+    if (!err) {
+        pthread_mutex_lock(&lock);
+        unname_open(at.id, at.rest);
+        pthread_mutex_unlock(&lock);
+    }
     cache_forget(at.id, at.rest);
     return err;
 }
@@ -826,6 +911,8 @@ static int files_rename(const char *from, const char *to, unsigned flags)
     q.flags = !(flags & RENAME_NOREPLACE);
     err = finish_ask(start_ask(&q, both, n + m), NULL, NULL, NULL, NULL);
     free(both);
+    if (!err)
+        rename_open(a.id, a.rest, b.rest);
     cache_forget(a.id, a.rest);
     cache_forget(b.id, b.rest);
     return err;
