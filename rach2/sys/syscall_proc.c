@@ -43,6 +43,7 @@
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
+#include "fs/overlay/overlay.h"
 #include "fs/fd.h"
 #include "fs/file.h"
 #include "fs/pathbuf.h"
@@ -8912,7 +8913,7 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
     if (rc != 0) {
         return rc;
     }
-    disk = e->ofd->vmnt->type == &vfs_ext2_type;
+    disk = e->ofd->vmnt->type == &vfs_ext2_type || overlay_map_upper(e->ofd->vmnt, e->ofd->fhandle);
     if (shared && !sh && !disk && (src->prot & VM_PROT_WRITE)) {
         return -ENODEV;
     }
