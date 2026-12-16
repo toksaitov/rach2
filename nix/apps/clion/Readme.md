@@ -1,0 +1,13 @@
+# CLion
+
+This module installs JetBrains CLion 2026.3.1 for Linux x64 with its bundled JetBrains Runtime and notices. GCC, CMake, Ninja and GDB are available from the system. Publish the package and systems that contain it through the private cache.
+
+## Use
+
+Open CLion from Development or run `clion [PROJECT]`. The owner activates it with their JetBrains Account or license. The non-commercial license also requires the owner's account. In Settings, Build, Execution, Deployment, Toolchains, select the system CMake, GCC and GDB if asked. The bundled languages are English, Chinese, Japanese and Korean. Russian and Kyrgyz are absent from the vendor's bundles. [CLion language settings](https://www.jetbrains.com/help/clion/language-and-region.html) [JetBrains activation](https://sales.jetbrains.com/hc/en-gb/articles/18950890312210-The-free-non-commercial-licensing-FAQ)
+
+## Tests
+
+Run `sh nix/apps/jetbrains/prove.sh clion BUILD/clion-project` from the desktop, with a new writable destination. After activation, load its CMake project with the Debug profile and wait for indexing. Build and run `proof` and read 42. Put a breakpoint on the print line of `main.c`, debug `proof` and inspect `value`. Resume, change 7 to 8, save and run for 48. Close and reopen the project, and run again for 48. The command-line build is `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug && cmake --build build` from the copied project.
+
+In the Linux reference, the Nova backend started with ICU available and CLion opened its English User Agreement. The in-IDE case follows the owner's acceptance and activation. `sh nix/apps/jetbrains/prove-toolchains.sh clion` built and ran both revisions, and GDB stopped in the Debug build and read `value = 42`.
