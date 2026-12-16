@@ -618,6 +618,15 @@ int vfs_open_cut(const struct vfs_mount *mnt, void *handle)
     return 0;
 }
 
+/** The model's type has no flush, so a close sends nothing before release. */
+int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner)
+{
+    (void)mnt;
+    (void)handle;
+    (void)owner;
+    return 0;
+}
+
 /** The model has no extended attributes; keep the VFS default answers. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
