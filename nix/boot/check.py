@@ -10,16 +10,20 @@ program types at the console, so a case is a script of what is typed and what
 must appear. A power cut is the end of the QEMU process: what the guest had
 written is on the disk, and what it had only in memory is gone.
 
-Usage: python3 -I nix/boot/check.py [--keep] [CASE ...]
+Usage: python3 -I nix/boot/check.py [--keep] [--patient] [CASE ...]
 
 The cases are the functions below named case_*, all by default; `--list`
 names them. Each prints `check: CASE: pass` or `check: CASE: fail: WHY`, and
 the exit status is 0 when all passed. A failed case's directory is kept, with
-its console in `console`; `--keep` keeps the others too.
+its console in `console`; `--keep` keeps the others too. A machine that says
+nothing for SILENCE seconds fails its case, unless `--patient` leaves the end
+of a wait to the machine or to a runner with bounds of its own, as
+`tests/run nix-boot` is.
 
 Needs `make ARCH=x86_64 rach2 nix-init busybox utils
 build/x86_64/images/installer-test.disk`, and on the host qemu-system-x86_64,
-mke2fs, debugfs, dumpe2fs, sfdisk and mtools; it uses /dev/kvm when it is there.
+mke2fs, debugfs, e2fsck and sfdisk. QEMU's accelerator is the one
+RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG when not.
 """
 
 import os
@@ -105,8 +109,9 @@ def run(*args, **more):
 class Machine:
     """One disk and the QEMU that boots it."""
 
-    def __init__(self, work):
+    def __init__(self, work, silence):
         self.work = work
+        self.silence = silence
         self.disk = os.path.join(work, "disk")
         self.log = os.path.join(work, "console")
         self.qemu = None
@@ -174,7 +179,8 @@ class Machine:
 
     def start(self):
         """Switch the machine on."""
-        accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
+        accel = os.environ.get("RACH2_QEMU_ACCEL") or (
+            "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
         self.qemu = subprocess.Popen(
             ["qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", accel,
              "-cpu", "host" if accel == "kvm" else "max", "-m", "1G", "-smp", "2",
@@ -211,8 +217,8 @@ class Machine:
                 return found
             if ended:
                 raise Failed("the machine ended before '%s'" % want)
-            if time.monotonic() - self.heard > SILENCE:
-                raise Failed("%d s of silence before '%s'" % (SILENCE, want))
+            if self.silence and time.monotonic() - self.heard > self.silence:
+                raise Failed("%d s of silence before '%s'" % (self.silence, want))
             time.sleep(0.05)
 
     def type(self, line):
@@ -557,13 +563,14 @@ def main(args):
     """Run the cases `args` names; returns the exit status."""
     cases = {k[5:]: f for k, f in globals().items() if k.startswith("case_")}
     keep = "--keep" in args
-    names = [a for a in args if a != "--keep"]
+    silence = None if "--patient" in args else SILENCE
+    names = [a for a in args if a not in ("--keep", "--patient")]
     if names == ["--list"]:
         for name, f in cases.items():
             print("%-18s %s" % (name, f.__doc__))
         return 0
     if [n for n in names if n not in cases]:
-        print("usage: check.py [--keep] [--list | CASE ...]", file=sys.stderr)
+        print("usage: check.py [--keep] [--patient] [--list | CASE ...]", file=sys.stderr)
         return 2
     for f in (BASE_DISK, NIX_INIT, BUSYBOX, BOOTCTL, E2FSCK, PASSWORD):
         if not os.path.exists(f):
@@ -576,7 +583,7 @@ def main(args):
         m = None
         begun = time.monotonic()
         try:
-            m = Machine(work)
+            m = Machine(work, silence)
             cases[name](m)
         except Failed as e:
             why = str(e)

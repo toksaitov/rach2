@@ -11,7 +11,7 @@
       "architectures": ["i686", "x86_64"],
       "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": [], "features": {}},
-      "execution": {"program": "cgroup2_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the machine, whose RAM root holds all the check makes, and removes the scratch directory on success"},
+      "execution": {"program": "soleinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the machine, whose RAM root holds all the check makes, and removes the scratch directory on success"},
       "steps": [
         {"step_id": "boot", "stage": "boot", "machine": "guest", "does": "boot the RAM root whose /sbin/init is the check"},
         {"step_id": "check", "stage": "execute", "machine": "guest", "does": "read the line that ends each part of the check, and wait for the power-off after the last"}
@@ -33,7 +33,7 @@
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "cgroup2-image", "node": "images/cgroup2-test.krffs", "per_architecture": true},
-        {"name": "cgroup2_scenario", "node": "tests/cases/machine/cgroup2_scenario", "per_architecture": false}
+        {"name": "soleinit_scenario", "node": "tests/cases/machine/soleinit_scenario", "per_architecture": false}
       ],
       "timing": [],
       "native": {"plan": "none", "class": "boot", "reason": "the check is process 1 and powers the machine off"}

@@ -94,7 +94,9 @@ default|qemu|core
 stress|qemu|full
 procfiles|qemu|full
 cgroup2|qemu|core
+devbpf|qemu|core
 nix-init|qemu,mke2fs|full||512|x86_64
+nix-boot|qemu,python3,mke2fs,debugfs,e2fsck,sfdisk|full||1280|x86_64
 bigmem|qemu|full||8320|x86_64
 memory|qemu|core||4096
 parts|qemu,mformat,mtype|core

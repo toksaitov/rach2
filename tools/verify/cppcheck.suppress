@@ -62,7 +62,7 @@ unusedStructMember:*tests/musl/mountapimusl.c
 # The device program case's instruction and attribute structs are Linux's
 # struct bpf_insn and parts of union bpf_attr, which bpf(2) reads whole; the
 # members the case does not set hold their offsets.
-unusedStructMember:*tests/system/devbpf/check.c
+unusedStructMember:*tests/cases/machine/devbpf_guest.c
 
 # The ABI layout structs in the timestamp probes.
 
