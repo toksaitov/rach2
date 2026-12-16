@@ -96,14 +96,18 @@ units()
             systemctl --failed --no-legend
             exit 1
         }
-        systemctl is-active $*"
+        status=0
+        for unit in $*; do
+            systemctl is-active \"\$unit\" || status=1
+        done
+        exit \"\$status\""
 }
 
 # pressure: run the load while checking independent SSH connections.
 pressure()
 {
     status=0
-    ssh "mkdir -p /sys/fs/cgroup &&
+    timeout 270 sh "$driver" ssh "mkdir -p /sys/fs/cgroup &&
         { mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup; } &&
         sh '$trial/tests/system/lenovo-visit/pressure.sh'" > "$out/pressure.log" 2>&1 &
     load=$!
@@ -141,7 +145,7 @@ ssh "cat > '$trial/release.kernel'" < "$base/release.kernel"
 ssh "cat > '$trial/menu.before'" < "$base/menu.before"
 # Use the current arm script with this disposable fixture.
 ssh "cat > '$trial/arm.sh'" < "$here/arm.sh"
-ssh 'bootctl fallback; bootctl env saved_entry fallback'
+ssh 'bootctl fallback && bootctl env saved_entry fallback'
 
 result=0
 for row do
@@ -215,6 +219,10 @@ for row do
     if [ -f "$out/$row.check" ]; then cat "$out/$row.check"; fi
     ssh "$control config '$trial/menu.before'"
     restart "$reboot" "$row"
+    if ! grep -q 'shutdown: root: unmounted' "$out/$row.serial"; then
+        printf 'visit: %s: clean root unmount missing\n' "$row"
+        result=1
+    fi
     start
     ssh "grep -qw rach2.slot=fallback /proc/cmdline && test ! -e /run/current-system &&
         mv /data/home '$trial/home-$row' && mkdir /data/home"
