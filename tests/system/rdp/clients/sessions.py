@@ -37,12 +37,15 @@ class Desk:
         self.guest.client(*commands, user=self.user, password=self.password,
                           options=self.options(), **how)
 
-    def hold(self, *commands):
-        """Connect a client that stays until release(), once it did commands."""
+    def hold(self, *commands, quiet=False):
+        """Connect a client that stays until release(), once it did commands.
+        With quiet, the client fails at its release if any sound reached it
+        while it was held."""
         self.steps += 1
         stem = self.guest.state / f"{self.user}-{self.steps}"
         self.held = (self.guest.start_client(
-            *commands, f"run touch {stem}.ready {stem}.go", f"until {stem}.go go",
+            *commands, f"run touch {stem}.ready {stem}.go",
+            f"{'quiet' if quiet else 'until'} {stem}.go go",
             user=self.user, password=self.password, options=self.options()), stem)
         while not Path(f"{stem}.ready").exists():
             if self.held[0].poll() is not None:
@@ -132,16 +135,18 @@ def separate(guest, one, two):
 
 
 def input_and_sound(guest, one, two):
-    """Keys, text copied and a tone stay on the desktop that they were for."""
+    """Keys, text copied and a tone stay on the desktop that they were for.
+    The second client is held, and listens, through the whole of the tone that
+    the first one hears."""
     for desk in (one, two):
         editor(guest, desk.user)
     two.hold("frame", "pixel 550 375 ffffff", "click 550 375", "key 0x23 0x17", SELECT, COPY,
-             "expect-clip hi", "nosound 3000")
+             "expect-clip hi", quiet=True)
     one.client("frame", "pixel 550 375 ffffff", "click 550 375", "unicode for one", SELECT, COPY,
                "expect-clip for one",
                "serve " + " ".join(map(quote, [*guest.ssh, f"/run/as {one.user} "
                                                "paplay /run/rdp-tone.wav"])) + " & true",
-               "sound")
+               "sound", "wait 1500")
     two.release()
     two.client("frame", SELECT, COPY, "expect-clip hi", "nosound 1000")
     if one.run("wl-paste -n") != "for one" or two.run("wl-paste -n") != "hi":
