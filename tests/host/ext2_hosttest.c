@@ -1006,7 +1006,7 @@ static int mount_options(uint32_t flags, const char *options)
     mnt.type = &vfs_ext2_type;
     mnt.dev = &dev;
     mnt.flags = flags;
-    snprintf(mnt.source, sizeof(mnt.source), "test");
+    mnt.source = "test";
     mnt.ns.holder = -1;
     sleep_lock_init(&mnt.rename, &rename_record, 0);
     return vfs_ext2_type.mount(&mnt, &dev, flags, options);
