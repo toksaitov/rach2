@@ -1,7 +1,7 @@
 # Build the server with the same FreeRDP sources and patches as the host build.
 { lib, stdenv, callPackage, fetchurl, cmake, ninja, pkg-config, openssl, zlib,
   wayland, wayland-scanner, libxkbcommon, pipewire, libdrm, ffmpeg,
-  libva, libglvnd, libgbm }:
+  libva, libglvnd, libgbm, fuse3, libpng, pam }:
 let
   source = import ./sources.nix lib;
   files = fileset: lib.fileset.toSource {
@@ -42,6 +42,7 @@ stdenv.mkDerivation {
   nativeBuildInputs = [ pkg-config wayland-scanner ];
   buildInputs = [
     openssl freerdp wayland libxkbcommon pipewire libdrm ffmpeg libva libglvnd libgbm
+    fuse3 libpng pam
   ];
   enableParallelBuilding = true;
   buildPhase = ''
@@ -54,7 +55,8 @@ stdenv.mkDerivation {
   '';
   installPhase = ''
     runHook preInstall
-    install -Dm755 -t "$out/libexec" build/rdp/{rdpd,rdp-session,rdp-connection,rdp-udp}
+    install -Dm755 -t "$out/libexec" \
+      build/rdp/{rdpd,rdp-session,rdp-connection,rdp-udp,rdp-files,rdp-login}
     ln -s ${callPackage ./xfce.nix { }} "$out/libexec/rdp-xfce"
     install -Dm755 build/rdp/rdp-cred "$out/bin/rdp-cred"
     ln -s ../libexec/rdpd "$out/bin/rdpd"

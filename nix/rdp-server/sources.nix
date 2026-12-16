@@ -11,6 +11,8 @@ lib:
     ../../vendor/unifont/unifont_all-18.0.01.hex.gz
     ../../man/man8/rdpd.8
     ../../man/man8/rdp-cred.8
+    ../../tests/system/rdp/tcp/probe.h
+    ../../tests/system/rdp/tcp/probe-clip.c
     ../../tests/system/rdp/tcp/rdp-probe.c
     ../../tests/system/rdp/tcp/rdp-relay.c
   ];

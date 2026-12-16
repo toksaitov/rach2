@@ -32,8 +32,17 @@
  *                          pile up at the server
  *   wheel N                turn the wheel N notches, down when positive
  *   clip TEXT              copy TEXT on the client
- *   clip-read              wait until the server asked for the client's text
+ *   clip-image W H RRGGBB  copy a picture, of that colour in its upper half
+ *                          and black below
+ *   clip-files PATH[=NAME]...  copy files and directories
+ *   clip-read              wait until the server asked for what was copied
  *   expect-clip TEXT [MS]  wait until the server's clipboard reached TEXT
+ *   expect-offer KINDS [MS]  wait until the server's clipboard offers just
+ *                          these of text,image,files, or none
+ *   expect-image W H X Y RRGGBB [MS]  fetch the server's picture, of that size
+ *                          and with that colour there
+ *   paste-files DIR [MS]   fetch the server's files into DIR; of one over
+ *                          64 MiB the last MiB alone
  *   pixel X Y RRGGBB [MS]  wait until the screen has that colour there,
  *                          each channel within 24
  *   size W H [MS]          wait until the desktop is W by H
@@ -49,6 +58,8 @@
  *                          which a lost letter or mark exceeds
  *   until FILE TEXT        wait until a line of FILE, a log, holds TEXT
  *   run COMMAND            run a shell command and fail when it fails
+ *   serve COMMAND          the same, serving the connection meanwhile, for
+ *                          one that needs the client's clipboard or drives
  *   core-input [MS]        wait until the server took the Core Input channel
  *   reconnected [MS]       wait until the client reconnected by itself
  *   end [ERRINFO] [MS]     wait until the server ends the connection,
@@ -58,10 +69,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -69,7 +82,6 @@
 #include <freerdp/channels/channels.h>
 #include <freerdp/client/audin.h>
 #include <freerdp/client/channels.h>
-#include <freerdp/client/cliprdr.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/disp.h>
 #include <freerdp/client/rdpsnd.h>
@@ -79,7 +91,8 @@
 #include <freerdp/scancode.h>
 #include <winpr/string.h>
 #include <winpr/synch.h>
-#include <winpr/user.h>
+
+#include "probe.h"
 
 #define MAX_COMMANDS 256
 #define DEFAULT_MS   10000
@@ -91,12 +104,7 @@
 /** The client's state, FreeRDP's client context first. */
 struct probe {
     rdpClientContext common;
-    CliprdrClientContext *clip;
     DispClientContext *disp;
-    char *clip_out;  /* the client's clipboard, UTF-8 */
-    char *clip_in;   /* the server's, as last fetched */
-    int clip_ready;  /* the server's channel said it is ready */
-    int clip_read;   /* the server fetched the text of the last copy */
     uint64_t frames; /* frames drawn */
     uint64_t reconnects;
     int ended; /* the server ended the connection */
@@ -122,8 +130,7 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-/** Report a failed check and exit 1. */
-static void fail(const char *fmt, ...)
+void fail(const char *fmt, ...)
 {
     va_list ap;
 
@@ -452,142 +459,12 @@ static PVIRTUALCHANNELENTRY addins(LPCSTR name, LPCSTR subsystem, LPCSTR type, D
     return freerdp_channels_load_static_addin_entry(name, subsystem, type, flags);
 }
 
-/* The clipboard: text in both directions. */
-
-/** Offer the client's clipboard, text when it has some. */
-static UINT clip_send_list(CliprdrClientContext *clip)
-{
-    CLIPRDR_FORMAT format = {.formatId = CF_UNICODETEXT};
-    CLIPRDR_FORMAT_LIST list;
-
-    memset(&list, 0, sizeof(list));
-    list.common.msgType = CB_FORMAT_LIST;
-    list.numFormats = probe->clip_out ? 1 : 0;
-    list.formats = &format;
-    return clip->ClientFormatList(clip, &list);
-}
-
-/** The server's channel is ready: say what this client has. */
-static UINT clip_monitor_ready(CliprdrClientContext *clip, const CLIPRDR_MONITOR_READY *r)
-{
-    CLIPRDR_GENERAL_CAPABILITY_SET general;
-    CLIPRDR_CAPABILITIES caps;
-    UINT rc;
-
-    (void)r;
-    memset(&general, 0, sizeof(general));
-    general.capabilitySetType = CB_CAPSTYPE_GENERAL;
-    general.capabilitySetLength = 12;
-    general.version = CB_CAPS_VERSION_2;
-    general.generalFlags = CB_USE_LONG_FORMAT_NAMES;
-    memset(&caps, 0, sizeof(caps));
-    caps.cCapabilitiesSets = 1;
-    caps.capabilitySets = (CLIPRDR_CAPABILITY_SET *)&general;
-    rc = clip->ClientCapabilities(clip, &caps);
-    if (rc != CHANNEL_RC_OK)
-        return rc;
-    probe->clip_ready = 1;
-    return clip_send_list(clip);
-}
-
-/** The server's clipboard capabilities; text needs none. */
-static UINT clip_server_caps(CliprdrClientContext *clip, const CLIPRDR_CAPABILITIES *caps)
-{
-    (void)clip;
-    (void)caps;
-    return CHANNEL_RC_OK;
-}
-
-/** The server copied: fetch its text at once. */
-static UINT clip_server_list(CliprdrClientContext *clip, const CLIPRDR_FORMAT_LIST *list)
-{
-    CLIPRDR_FORMAT_LIST_RESPONSE r;
-    CLIPRDR_FORMAT_DATA_REQUEST q;
-    UINT32 i;
-    UINT rc;
-
-    memset(&r, 0, sizeof(r));
-    r.common.msgType = CB_FORMAT_LIST_RESPONSE;
-    r.common.msgFlags = CB_RESPONSE_OK;
-    rc = clip->ClientFormatListResponse(clip, &r);
-    if (rc != CHANNEL_RC_OK)
-        return rc;
-    for (i = 0; i < list->numFormats; i++)
-        if (list->formats[i].formatId == CF_UNICODETEXT) {
-            memset(&q, 0, sizeof(q));
-            q.common.msgType = CB_FORMAT_DATA_REQUEST;
-            q.requestedFormatId = CF_UNICODETEXT;
-            return clip->ClientFormatDataRequest(clip, &q);
-        }
-    return CHANNEL_RC_OK;
-}
-
-/** The server took this client's list. */
-static UINT clip_list_response(CliprdrClientContext *clip, const CLIPRDR_FORMAT_LIST_RESPONSE *r)
-{
-    (void)clip;
-    (void)r;
-    return CHANNEL_RC_OK;
-}
-
-/** The server's text came. */
-static UINT clip_server_data(CliprdrClientContext *clip, const CLIPRDR_FORMAT_DATA_RESPONSE *r)
-{
-    size_t wlen = r->common.dataLen / sizeof(WCHAR), len = 0;
-
-    (void)clip;
-    if (r->common.msgFlags != CB_RESPONSE_OK || !r->requestedFormatData)
-        return CHANNEL_RC_OK;
-    while (wlen && ((const WCHAR *)r->requestedFormatData)[wlen - 1] == 0)
-        wlen--;
-    free(probe->clip_in);
-    probe->clip_in =
-        wlen ? ConvertWCharNToUtf8Alloc((const WCHAR *)r->requestedFormatData, wlen, &len)
-             : strdup("");
-    return CHANNEL_RC_OK;
-}
-
-/** The server pastes this client's text. */
-static UINT clip_server_request(CliprdrClientContext *clip, const CLIPRDR_FORMAT_DATA_REQUEST *q)
-{
-    CLIPRDR_FORMAT_DATA_RESPONSE r;
-    WCHAR *w = NULL;
-    size_t wlen = 0;
-    UINT rc;
-
-    memset(&r, 0, sizeof(r));
-    r.common.msgType = CB_FORMAT_DATA_RESPONSE;
-    r.common.msgFlags = CB_RESPONSE_FAIL;
-    if (q->requestedFormatId == CF_UNICODETEXT && probe->clip_out) {
-        w = ConvertUtf8ToWCharAlloc(probe->clip_out, &wlen);
-        if (w) {
-            r.common.msgFlags = CB_RESPONSE_OK;
-            r.common.dataLen = (UINT32)((wlen + 1) * sizeof(WCHAR));
-            r.requestedFormatData = (const BYTE *)w;
-        }
-    }
-    rc = clip->ClientFormatDataResponse(clip, &r);
-    if (w && rc == CHANNEL_RC_OK)
-        probe->clip_read = 1;
-    free(w);
-    return rc;
-}
-
 /** A channel connected: keep the clipboard and the display, and let
  * FreeRDP's client code take the rest, the graphics pipeline among them. */
 static void on_channel_connected(void *ctx, const ChannelConnectedEventArgs *e)
 {
     if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
-        CliprdrClientContext *clip = e->pInterface;
-
-        clip->custom = ctx;
-        clip->MonitorReady = clip_monitor_ready;
-        clip->ServerCapabilities = clip_server_caps;
-        clip->ServerFormatList = clip_server_list;
-        clip->ServerFormatListResponse = clip_list_response;
-        clip->ServerFormatDataResponse = clip_server_data;
-        clip->ServerFormatDataRequest = clip_server_request;
-        probe->clip = clip;
+        clip_channel(e->pInterface);
         return;
     }
     if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
@@ -599,7 +476,7 @@ static void on_channel_connected(void *ctx, const ChannelConnectedEventArgs *e)
 static void on_channel_disconnected(void *ctx, const ChannelDisconnectedEventArgs *e)
 {
     if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
-        probe->clip = NULL;
+        clip_channel(NULL);
         return;
     }
     if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0)
@@ -700,11 +577,7 @@ static int probe_stop(rdpContext *ctx)
     return 0;
 }
 
-/**
- * Serve the connection until `done` says so or `ms` pass. Returns 1 when
- * done, 0 at the time, -1 when the connection ended.
- */
-static int pump(int (*done)(const void *), const void *arg, uint64_t ms)
+int pump(int (*done)(const void *), const void *arg, uint64_t ms)
 {
     freerdp *instance = probe->common.context.instance;
     rdpContext *ctx = &probe->common.context;
@@ -764,19 +637,6 @@ static int mic_opened(const void *arg)
 {
     (void)arg;
     return __atomic_load_n(&mic_open, __ATOMIC_SEQ_CST);
-}
-
-/** Whether the server's clipboard holds the text `arg`. */
-static int clip_is(const void *arg)
-{
-    return probe->clip_in && strcmp(probe->clip_in, arg) == 0;
-}
-
-/** Whether the server took the text the client offered. */
-static int clip_was_read(const void *arg)
-{
-    (void)arg;
-    return probe->clip_read;
 }
 
 /** Whether the server took the Core Input channel. */
@@ -912,8 +772,7 @@ static uint64_t ms_arg(char **w, int n, int i)
     return i < n ? strtoull(w[i], NULL, 10) : DEFAULT_MS;
 }
 
-/** The time a check gives what it waits for: as ms_arg, or ever with -p. */
-static uint64_t limit(char **w, int n, int i)
+uint64_t limit(char **w, int n, int i)
 {
     return patient ? UINT64_MAX / 2 : ms_arg(w, n, i);
 }
@@ -1022,42 +881,6 @@ static void cmd_wheel(char **w, int n)
         f = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | (0x100 - 0x78);
     for (i = 0; i < abs(notches); i++)
         freerdp_input_send_mouse_event(probe->common.context.input, f, 0, 0);
-}
-
-/** clip TEXT: copy the text on the client. */
-static void cmd_clip(char **w, int n)
-{
-    (void)n;
-    if (pump(NULL, NULL, 1) < 0 || !probe->clip || !probe->clip_ready)
-        fail("clip: the clipboard channel is not ready");
-    free(probe->clip_out);
-    probe->clip_out = strdup(w[1]);
-    probe->clip_read = 0;
-    clip_send_list(probe->clip);
-}
-
-/** clip-read: wait for the server to fetch the client's clipboard text. */
-static void cmd_clip_read(char **w, int n)
-{
-    if (pump(clip_was_read, NULL, limit(w, n, 1)) != 1)
-        fail("the server did not read the clipboard");
-}
-
-/** expect-clip TEXT [MS]: wait for the server's clipboard; a last word of
- * digits is the time. */
-static void cmd_expect_clip(char **w, int n)
-{
-    char *text = w[1], *last = strrchr(text, ' ');
-    uint64_t ms = DEFAULT_MS;
-
-    (void)n;
-    if (last && last[1] && strspn(last + 1, "0123456789") == strlen(last + 1)) {
-        ms = strtoull(last + 1, NULL, 10);
-        *last = '\0';
-    }
-    if (pump(clip_is, text, patient ? UINT64_MAX / 2 : ms) != 1)
-        fail("expect-clip: the server's clipboard is \"%s\"",
-             probe->clip_in ? probe->clip_in : "(none)");
 }
 
 /** pixel X Y RRGGBB [MS]: wait until the screen has that colour there. */
@@ -1204,6 +1027,34 @@ static void cmd_run(char **w, int n)
         fail("run: exit %d", rc);
 }
 
+/** pump()'s condition: whether the process at `arg` has ended; its exit status
+ * then follows its PID there. */
+static int child_ended(const void *arg)
+{
+    int *child = (int *)arg;
+
+    return waitpid(child[0], &child[1], WNOHANG) != 0;
+}
+
+/** serve COMMAND: run a shell command, serving the connection meanwhile. */
+static void cmd_serve(char **w, int n)
+{
+    int child[2] = {fork(), -1};
+
+    (void)n;
+    if (child[0] == 0) {
+        execl("/bin/sh", "sh", "-c", w[1], (char *)NULL);
+        _exit(127);
+    }
+    if (child[0] < 0 || pump(child_ended, child, UINT64_MAX / 2) != 1) {
+        if (child[0] > 0)
+            kill(child[0], SIGTERM);
+        fail("serve: the connection ended");
+    }
+    if (child[1] != 0)
+        fail("serve: exit %d", child[1]);
+}
+
 /** core-input [MS]: wait until the input goes by the Core Input channel. */
 static void cmd_core_input(char **w, int n)
 {
@@ -1256,8 +1107,13 @@ static const struct command commands[] = {
     {"clicks", -1, 5, 5, cmd_clicks},
     {"wheel", -1, 2, 2, cmd_wheel},
     {"clip", 1, 2, 2, cmd_clip},
-    {"clip-read", -1, 1, 1, cmd_clip_read},
+    {"clip-image", -1, 4, 4, cmd_clip_image},
+    {"clip-files", -1, 2, 64, cmd_clip_files},
+    {"clip-read", -1, 1, 2, cmd_clip_read},
     {"expect-clip", 1, 2, 2, cmd_expect_clip},
+    {"expect-offer", -1, 2, 3, cmd_expect_offer},
+    {"expect-image", -1, 6, 7, cmd_expect_image},
+    {"paste-files", -1, 2, 3, cmd_paste_files},
     {"pixel", -1, 4, 5, cmd_pixel},
     {"size", -1, 3, 4, cmd_size},
     {"resize", -1, 3, 3, cmd_resize},
@@ -1268,6 +1124,7 @@ static const struct command commands[] = {
     {"like", -1, 2, 2, cmd_like},
     {"until", 2, 3, 3, cmd_until},
     {"run", 1, 2, 2, cmd_run},
+    {"serve", 1, 2, 2, cmd_serve},
     {"core-input", -1, 1, 2, cmd_core_input},
     {"reconnected", -1, 1, 2, cmd_reconnected},
     {"end", -1, 1, 3, cmd_end},
@@ -1378,8 +1235,6 @@ int main(int argc, char **argv)
     if (!probe->ended)
         freerdp_disconnect(instance);
     freerdp_client_stop(ctx);
-    free(probe->clip_out);
-    free(probe->clip_in);
     freerdp_client_context_free(ctx);
     return 0;
 }
