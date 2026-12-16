@@ -382,18 +382,24 @@ void vfs_mntns_joined(process_t *p)
  * A mount still busy stays, seen by none, until the reaper finds it free
  * (`vfs_reap_detached`). The id stays live until this returns, so no
  * namespace made meanwhile takes it, and each mount's view is read again as
- * the loop reaches it, since an unmount may sleep and the table change.
+ * the loop reaches it, since an unmount may sleep and the table change. A
+ * namespace no mount is seen by, as a detached tree's is once move_mount(2)
+ * has taken the tree, ends after one look at the table.
  */
 void vfs_mntns_gone(uint32_t id)
 {
-    int i, progress = 1;
+    int i, progress = 0;
 
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
         if (m && idset_has(&m->ns_seen, id)) {
             vfs_mount_leave(m, 0);
+            progress = 1;
         }
+    }
+    if (!progress) {
+        return;
     }
     while (progress) {
         progress = 0;
