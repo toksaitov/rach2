@@ -126,7 +126,7 @@ def separate(guest, one, two):
                 "--dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId",
                 "Failed to open connection")
         a.run(f"! cat /proc/$(pgrep -u {b.user} -x rdp-session)/environ 2> /dev/null")
-    guest.command("systemctl is-active rdpd desktop-greeter")
+    guest.serving()
     passed("two sessions, two desktops, each closed to the other")
 
 
@@ -228,7 +228,7 @@ def logout(guest, one, two):
     one.client("frame")
     if one.session() in ("", number):
         raise RuntimeError("the next logon did not get a new session")
-    guest.command("systemctl is-active rdpd desktop-greeter")
+    guest.serving()
     passed("a logout leaves no process, mount or directory, and the other desktop stays")
 
 

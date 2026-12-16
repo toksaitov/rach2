@@ -84,12 +84,19 @@ class Guest:
             cwd=self.state, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         if self.master.stdout.readline().strip() != "ready":
             raise RuntimeError("the SSH port forward did not start")
-        self.command("systemctl is-active rdpd desktop-greeter")
+        self.serving()
         if self.password is None:
             self.password = self.command("cat /run/rdp-fixture/password")
         self.fingerprint = self.command("cat /run/rdp-fixture/fingerprint").split("=", 1)[1]
         self.install_as()
         print("rdp-installed: listener ready before a local login")
+
+    def serving(self):
+        """Require the listener and the local greeter to be active, each by
+        itself, since `systemctl is-active` with two units passes when either
+        is."""
+        for unit in ("rdpd", "desktop-greeter"):
+            self.command(f"systemctl is-active {unit}")
 
     def stop(self):
         """Close the forward and power off the guest even after a failure."""
@@ -219,7 +226,7 @@ def desktop(guest):
     guest.client("frame", f"unicode {text}", COPY, f"expect-clip {text}",
                  "key 0x3f", "sound", "run " + shlex.join([*guest.ssh, kill]), "end",
                  options=("/sound:sys:probe", "/kbd:unicode"))
-    guest.command("systemctl is-active rdpd desktop-greeter")
+    guest.serving()
     guest.driver("ssh", "true")
     guest.client("frame", COPY, f"expect-clip {text}")
     if guest.log("frames coded by software").count(f"started for {USER}") != 1:
@@ -277,7 +284,7 @@ def xfce(guest):
                  select, f"unicode {text}", select, COPY, f"expect-clip {text}",
                  "run " + shlex.join([*guest.ssh, play]), "sound",
                  "run " + shlex.join([*guest.ssh, kill]), "end", options=options)
-    guest.command("systemctl is-active rdpd desktop-greeter")
+    guest.serving()
     guest.driver("ssh", "true")
     guest.client("frame", select, COPY, f"expect-clip {text}",
                  "clip copied from the client", "clip-read", select, paste, "frame", select, COPY,
