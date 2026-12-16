@@ -103,7 +103,7 @@ timedatectl list-timezones
 timedatectl set-timezone Europe/Berlin
 ```
 
-and it lasts, with either kind of root and through a switch of generations. A program that runs already may show the old zone until it is started again. `time.timeZone = "Europe/Berlin"` in the configuration sets it for every machine that runs the generation, and `timedatectl` then refuses to change it. The GNU root, the fallback, keeps a zone of its own.
+and it lasts, with either kind of root and through a switch of generations. The panel's clock follows within a minute; another program that runs already may show the old zone until it is started again. `time.timeZone = "Europe/Berlin"` in the configuration sets it for every machine that runs the generation, and `timedatectl` then refuses to change it. The GNU root, the fallback, keeps a zone of its own.
 
 ### Services
 
