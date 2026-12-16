@@ -340,7 +340,9 @@ func (t *tailnet) directEndpoints(peers []*tailcfg.Node) {
 }
 
 // forward takes connections on ln and joins each to port 22 of the newest
-// node under test, dialled from the peer.
+// node under test, dialled from the peer. The dial has no limit of its own,
+// so that a slow one is left to the case's runner; one that the node's filter
+// drops ends when the peer's TCP gives up on its SYN, after some two minutes.
 func (t *tailnet) forward(name string, peer *tsnet.Server, ln net.Listener) {
 	for {
 		c, err := ln.Accept()
@@ -352,9 +354,7 @@ func (t *tailnet) forward(name string, peer *tsnet.Server, ln net.Listener) {
 				return
 			}
 			to := netip.AddrPortFrom(nodes[len(nodes)-1].Addresses[0].Addr(), 22)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			r, err := peer.Dial(ctx, "tcp", to.String())
+			r, err := peer.Dial(context.Background(), "tcp", to.String())
 			if err != nil {
 				log.Printf("%s: dial %v: %v", name, to, err)
 				c.Close()
@@ -438,9 +438,7 @@ func serve(dir string, ports []string) {
 			peer.Port = t.udpPort
 		}
 		check(os.MkdirAll(peer.Dir, 0o700))
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		_, err := peer.Up(ctx)
-		cancel()
+		_, err := peer.Up(context.Background())
 		check(err)
 		if name == "allowed" {
 			web, err := peer.Listen("tcp", ":80")
