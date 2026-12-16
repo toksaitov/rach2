@@ -4214,6 +4214,14 @@ static struct bbuf *sync_next(block_device_t *dev, uint64_t blk, int pass,
     return v;
 }
 
+/** Whether a sync of `scope` gathers its batch again after a wait: it holds
+ * the last blocks and not the afters, and a `first` went dirty meanwhile
+ * (`sync_batches`). */
+static int wait_gathers(const block_device_t *dev, const struct sync_scope *scope)
+{
+    return scope->hold && !scope->hold_afters && first_dirty(dev);
+}
+
 /**
  * The writes of one pass of a sync, from batches of `cap` blocks in `batch`,
  * as `sync_pass` describes.
@@ -4239,8 +4247,12 @@ static struct bbuf *sync_next(block_device_t *dev, uint64_t blk, int pass,
  * buffer. A block written, emptied or keyed again
  * while the batch's writes slept is skipped. A sync that holds the last
  * blocks leaves the afters too while any `first` is dirty, since their
- * firsts may be among the last blocks, and gathers again after a wait to
- * see them. Each block owed is written once, and one dirtied again since is
+ * firsts may be among the last blocks, and gathers again after a wait that
+ * found a `first` dirty while it did not leave them. It does not gather
+ * after every wait: two syncs of one device wait for each other's blocks
+ * thousands of times in a pass, and each gather sorts every dirty block.
+ * Afters it left while the firsts were written meanwhile go in its next
+ * round. Each block owed is written once, and one dirtied again since is
  * not owed, so the pass ends whatever other writers do.
  */
 static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope, uint64_t *batch,
@@ -4301,7 +4313,7 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
             if (rc < 0) {
                 return rc;
             }
-            if (rc > 0 && scope->hold) {
+            if (rc > 0 && wait_gathers(dev, scope)) {
                 break;
             }
             if (rc > 0 || image) {
