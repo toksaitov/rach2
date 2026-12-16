@@ -39,8 +39,8 @@ After each container the check also finds its state directory and its cgroup gon
 
 `engine/guest.sh` serves the fixture's pinned image from its registry on loopback and checks, in order:
 
-* Docker: the native snapshotter and systemd's cgroup v2, a pull by digest, a run's output and exit status, a container's process 1, `docker exec` with input and with a terminal, a container with the restart policy `unless-stopped` and a named volume started again by the restart of dockerd with its data, a new container that reads the volume after the first is removed with nothing left of it, a build whose `RUN` step's file is in the image, and no container left.
-* containerd, in a namespace of its own: a pull onto native snapshots, a run's output and exit status, a task held by its shim, `ctr task exec` with input and with a terminal, the task and its shim outliving containerd's restart, a kill's status 137, the shim ending with the task, and nothing left.
+* Docker: the native snapshotter and systemd's cgroup v2, a pull by digest, a run's output and exit status, a container's process 1, `docker exec` with input and with a terminal, a container with the restart policy `unless-stopped` and a named volume started again by the restart of dockerd, which systemd reports done with a new invocation, with the value `docker exec` wrote once into the volume, a new container that reads the volume after the first is removed with nothing left of it, a build whose `RUN` step's file is in the image, and no container left.
+* containerd, in a namespace of its own: a pull onto native snapshots, a run's output and exit status, a task held by its shim, `ctr task exec` with input and with a terminal, the task and its shim outliving containerd's restart, which systemd reports done with a new invocation, a kill's status 137, the shim ending with the task, and nothing left.
 
 ## Limits
 
