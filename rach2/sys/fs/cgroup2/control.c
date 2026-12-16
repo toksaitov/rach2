@@ -267,7 +267,49 @@ static int word_space(char c)
     return c == ' ' || (c >= '\t' && c <= '\r');
 }
 
-/** Validate each subtree control operation and commit the final mask once. */
+/** Whether a child of `group` bears the name of a file of controller `c`. */
+static int child_bears_file(const struct cgroup *group, const struct cgroup_controller *c)
+{
+    const struct cgroup *g;
+    unsigned int f;
+
+    for (g = group->children; g; g = g->next) {
+        for (f = 0; f < c->file_count; f++) {
+            if (cgroup_name_eq(c->files[f].name, g->name, k_strlen(g->name))) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/**
+ * Whether a child of a child of `group` bears the name of a file of a
+ * controller of the mask `added`, which enabling them in `group` would show in
+ * that child beside it, as Linux's `cgroup_apply_control` fails with EEXIST
+ * when kernfs finds the name taken. A name a visible file bears is refused at
+ * the mkdir already.
+ */
+static int subtree_names_taken(const struct cgroup *group, unsigned int added)
+{
+    const struct cgroup_controller *c;
+    const struct cgroup *child;
+    unsigned int i;
+
+    for (i = 0; added && (c = cgroup_controller_at(i)) != NULL; i++) {
+        for (child = group->children; ((added >> i) & 1u) && child; child = child->next) {
+            if (child_bears_file(child, c)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/** Validate each subtree control operation and commit the final mask once:
+ * -EINVAL for a word of no controller, -EEXIST when an available controller
+ * enabled would show a file under the name of a group (`subtree_names_taken`),
+ * or as `cgroup_set_subtree`. */
 static int subtree_write(struct cgroup *group, const char *s)
 {
     const char *name;
@@ -299,6 +341,9 @@ static int subtree_write(struct cgroup *group, const char *s)
         } else {
             mask &= ~bit;
         }
+    }
+    if (!(mask & ~cgroup_available(group)) && subtree_names_taken(group, mask & ~group->subtree)) {
+        return -EEXIST;
     }
     return cgroup_set_subtree(group, mask);
 }
