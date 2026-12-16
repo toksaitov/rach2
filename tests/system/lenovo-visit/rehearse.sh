@@ -143,8 +143,11 @@ start
 ssh 'bootctl status && grep -q " /data ext2 " /proc/mounts'
 ssh "cat > '$trial/release.kernel'" < "$base/release.kernel"
 ssh "cat > '$trial/menu.before'" < "$base/menu.before"
-# Use the current arm script with this disposable fixture.
-ssh "cat > '$trial/arm.sh'" < "$here/arm.sh"
+# Repeat a fixed check without rebuilding an unchanged disk and generation.
+if [ -n "${RACH2_VISIT_BASE:-}" ]; then
+    git -c tar.umask=0022 archive HEAD tests/system/lenovo-visit |
+        ssh "tar -xf - -C '$trial'"
+fi
 ssh 'bootctl fallback && bootctl env saved_entry fallback'
 
 result=0
@@ -158,7 +161,7 @@ for row do
         [ "${actual%% *}" = "$hash" ]
     fi
     printf 'visit: %s: arm\n' "$row"
-    ssh "sh '$trial/arm.sh' '$spec' '$hash' '$trial/kernel'"
+    ssh "sh '$trial/tests/system/lenovo-visit/arm.sh' '$spec' '$hash' '$trial/kernel'"
     restart reboot "$row-fallback"
     start
     if [ "$row" = pressure ]; then

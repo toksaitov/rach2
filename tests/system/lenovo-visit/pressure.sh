@@ -54,10 +54,11 @@ status=0
 for group in $groups; do
     echo 1 > "$group/cgroup.kill"
     until grep -qx 'populated 0' "$group/cgroup.events"; do sleep 1; done
+    max=$(cat "$group/memory.max")
     peak=$(cat "$group/memory.peak")
     kills=$(awk '/^oom_kill / {print $2}' "$group/memory.events")
-    echo "press: ${group##*/} max $limit peak $peak oom_kill $kills"
-    if [ "$peak" -gt "$limit" ] || [ "$kills" -lt 3 ]; then status=1; fi
+    echo "press: ${group##*/} max $max peak $peak oom_kill $kills"
+    if [ "$peak" -gt "$max" ] || [ "$kills" -lt 3 ]; then status=1; fi
 done
 if dmesg | grep 'memory: oom: killed' | sed -n "$((before + 1)),\$p" | grep -v '(tail)'; then
     status=1
