@@ -643,10 +643,16 @@ void netdev_carrier_changed(struct netdev *nd)
     }
 }
 
-int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
+/**
+ * Copy the name of `len` bytes at `name`, its trailing NULs dropped, to
+ * `want`, and judge it for `nd` in the network namespace `to`, as
+ * `netdev_rename_ok` says. Returns 0, 1 for `nd`'s own name, which changes
+ * nothing, or the error.
+ */
+static int rename_judge(const struct netdev *nd, const struct netns *to, const char *name,
+                        uint32_t len, char *want)
 {
-    char want[NETDEV_NAME_SIZE];
-    uint32_t flags, i;
+    uint32_t i;
 
     while (len > 0 && name[len - 1] == '\0') {
         len--;
@@ -654,26 +660,43 @@ int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
     if (!netdev_name_ok(name, len)) {
         return -EINVAL;
     }
+    k_memset(want, 0, NETDEV_NAME_SIZE);
     k_memcpy(want, name, len);
-    want[len] = '\0';
     for (i = 0; i <= len && want[i] == nd->name[i]; i++) {
     }
     if (i > len) {
-        return 0;
+        return 1;
     }
     if (nd->loopback) {
         return -EOPNOTSUPP;
     }
-    if (nd->up) {
+    if (nd->up && to == nd->ns) {
         return -EBUSY;
     }
-    if (netdev_by_name_in(nd->ns, want)) {
-        return -EEXIST;
+    return netdev_by_name_in(to, want) ? -EEXIST : 0;
+}
+
+int netdev_rename_ok(const struct netdev *nd, const struct netns *to, const char *name,
+                     uint32_t len)
+{
+    char want[NETDEV_NAME_SIZE];
+    int rc = rename_judge(nd, to, name, len, want);
+
+    return rc > 0 ? 0 : rc;
+}
+
+int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
+{
+    char want[NETDEV_NAME_SIZE];
+    uint32_t flags;
+    int rc = rename_judge(nd, nd->ns, name, len, want);
+
+    if (rc) {
+        return rc > 0 ? 0 : rc;
     }
     klog(KLOG_INFO, "net", "%s: renamed %s", nd->name, want);
     flags = net_lock();
-    k_memset(nd->name, 0, sizeof(nd->name));
-    k_memcpy(nd->name, want, len);
+    k_memcpy(nd->name, want, sizeof(nd->name));
     net_unlock(flags);
     return 0;
 }
@@ -819,18 +842,21 @@ static void place(struct netdev *nd, const struct netns *to)
     nd->ns = to;
 }
 
-int netdev_move(struct netdev *nd, const struct netns *to)
+int netdev_move_ok(const struct netdev *nd, const struct netns *to)
 {
-    uint32_t flags;
-
     if (nd->loopback || nd->ns_local) {
         return -EINVAL;
     }
-    if (nd->ns == to) {
-        return 0;
-    }
-    if (netdev_by_name_in(to, nd->name)) {
-        return -EEXIST;
+    return nd->ns != to && netdev_by_name_in(to, nd->name) ? -EEXIST : 0;
+}
+
+int netdev_move(struct netdev *nd, const struct netns *to)
+{
+    uint32_t flags;
+    int rc = netdev_move_ok(nd, to);
+
+    if (rc || nd->ns == to) {
+        return rc;
     }
     klog(KLOG_INFO, "net", "%s: moved to another network namespace", nd->name);
     flags = net_lock();
@@ -1298,6 +1324,20 @@ static int takes_ports(const struct netdev *nd)
     return nd && nd->link_kind && nd->link_kind->enslave;
 }
 
+int netdev_master_ok(const struct netdev *port, const struct netdev *master, const struct netns *to)
+{
+    if (!master || (master == port->master && to == port->ns)) {
+        return 0;
+    }
+    if (!takes_ports(master)) {
+        return -EOPNOTSUPP;
+    }
+    if (port == master || takes_ports(port)) {
+        return -ELOOP;
+    }
+    return port->loopback || port->l3 || to != master->ns ? -EINVAL : 0;
+}
+
 int netdev_set_master(struct netdev *port, struct netdev *master)
 {
     struct netdev *was = port->master;
@@ -1306,14 +1346,9 @@ int netdev_set_master(struct netdev *port, struct netdev *master)
     if (master == was) {
         return 0;
     }
-    if (master && !takes_ports(master)) {
-        return -EOPNOTSUPP;
-    }
-    if (master && (port == master || takes_ports(port))) {
-        return -ELOOP;
-    }
-    if (master && (port->loopback || port->l3 || port->ns != master->ns)) {
-        return -EINVAL;
+    rc = netdev_master_ok(port, master, port->ns);
+    if (rc) {
+        return rc;
     }
     if (was) {
         port->master = 0;
