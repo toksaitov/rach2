@@ -19,6 +19,7 @@ let
       ../../man/man8/rach2-containers.8
       ../../tests/fixtures/user-test
       ../../tests/system/rdp/clients/memory.nix
+      ../../tests/system/rdp/clients/xfce.nix
       ../../utils
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce
