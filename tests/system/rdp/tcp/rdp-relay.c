@@ -3,13 +3,17 @@
  * server's cases: each byte waits a fixed delay in each direction, and each
  * direction carries at most a fixed rate, which TCP and UDP share.
  *
- * Usage: rdp-relay PORT DELAY-MS KBIT/S [FIFO]
+ * Usage: rdp-relay PORT DELAY-MS KBIT/S [FIFO [HOLD]]
  *
  * It listens on 127.0.0.1 at a port the kernel chooses, for TCP and UDP,
  * prints `rdp-relay: listening on port N` to stderr, and relays each
  * connection it accepts, one at a time, and the datagrams beside it, to
  * 127.0.0.1 at PORT, until it is killed. SIGUSR1 makes the delay five times
  * as long, as a line that fills does, and SIGUSR2 makes it DELAY-MS again.
+ * Each direction holds up to 4 MiB of TCP; with HOLD, in bytes, it holds no
+ * more than that and keeps its socket's receive buffer to it, so that what
+ * the line cannot carry waits in the sender's socket, as behind a line with
+ * a small buffer.
  *
  * Lines written to FIFO, which it makes, change the link and the datagrams'
  * part of it while it runs:
@@ -81,6 +85,7 @@ static int server_port, control = -1;
 static int udp_off;
 static unsigned loss, dice = 1;
 static size_t mtu = 65536;
+static size_t hold = MAX_QUEUE; /* bytes of TCP a direction holds */
 
 /** Nanoseconds of the monotonic clock. */
 static uint64_t now_ns(void)
@@ -314,7 +319,7 @@ static void relay(int client, int server)
         for (i = 0; i < 2; i++) {
             struct flow *f = &flows[i];
 
-            p[2 * i].fd = !f->eof && f->queued < MAX_QUEUE ? f->from : -1;
+            p[2 * i].fd = !f->eof && f->queued < hold ? f->from : -1;
             p[2 * i].events = POLLIN;
             p[2 * i + 1].fd = f->head && flow_next(f) <= now ? f->to : -1;
             p[2 * i + 1].events = POLLOUT;
@@ -347,16 +352,26 @@ out:
     flow_free(&flows[1]);
 }
 
-/** A socket on 127.0.0.1, listening at a free port or connected to `port`. */
+/**
+ * A socket on 127.0.0.1, listening at a free port or connected to `port`.
+ * A connected one, when HOLD is given, receives into no more than HOLD
+ * bytes, in segments of an Ethernet's size: the loopback's of 64 KiB would
+ * leave the window shut, and the sender, probing it, gives up.
+ */
 static int loopback(int port, int listening)
 {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1, size = (int)hold;
+    int mss = SEGMENT;
 
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (fd < 0)
         return -1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (!listening && hold < MAX_QUEUE) {
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+        setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss));
+    }
     if (listening ? bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 4) < 0
                   : connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
         close(fd);
@@ -371,7 +386,7 @@ static void on_delay(int sig)
     longer = sig == SIGUSR1;
 }
 
-/** rdp-relay PORT DELAY-MS KBIT/S [FIFO] */
+/** rdp-relay PORT DELAY-MS KBIT/S [FIFO [HOLD]] */
 int main(int argc, char **argv)
 {
     struct sockaddr_in a;
@@ -379,13 +394,16 @@ int main(int argc, char **argv)
     int port, lfd;
     long kbits;
 
-    if ((argc != 4 && argc != 5) || (port = atoi(argv[1])) <= 0 || atoi(argv[2]) < 0 ||
-        (kbits = atol(argv[3])) <= 0) {
-        fprintf(stderr, "usage: rdp-relay PORT DELAY-MS KBIT/S [FIFO]\n");
+    if (argc < 4 || argc > 6 || (port = atoi(argv[1])) <= 0 || atoi(argv[2]) < 0 ||
+        (kbits = atol(argv[3])) <= 0 ||
+        (argc == 6 && (atol(argv[5]) <= 0 || (size_t)atol(argv[5]) > MAX_QUEUE))) {
+        fprintf(stderr, "usage: rdp-relay PORT DELAY-MS KBIT/S [FIFO [HOLD]]\n");
         return 2;
     }
     server_port = port;
-    if (argc == 5 && (mkfifo(argv[4], 0600) < 0 ||
+    if (argc == 6)
+        hold = (size_t)atol(argv[5]);
+    if (argc >= 5 && (mkfifo(argv[4], 0600) < 0 ||
                       (control = open(argv[4], O_RDWR | O_NONBLOCK | O_CLOEXEC)) < 0)) {
         perror("rdp-relay: fifo");
         return 1;
