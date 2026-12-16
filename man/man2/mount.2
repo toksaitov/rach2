@@ -493,6 +493,15 @@ The VFS then performs these checks in order:
 .It
 Recognize the type, or return
 .Er ENODEV .
+A name
+.Ar type . Ns Ar subtype
+names
+.Ar type
+when that type takes a subtype, as
+.Ql fuse
+and
+.Ql fuseblk
+do; the mount tables then show the whole name.
 .It
 Reject unsupported flag bits with
 .Er EINVAL .
@@ -901,10 +910,11 @@ own mount namespace, or is and mounts a type other than
 .Ql proc ,
 .Ql sysfs ,
 .Ql tmpfs ,
-.Ql mqueue
+.Ql mqueue ,
+.Ql devpts
 and
-.Ql devpts ,
-or remounts a file system.
+.Ql fuse
+with any subtype, or remounts a file system.
 It mounts
 .Ql proc
 only when it is privileged over its PID namespace too, and

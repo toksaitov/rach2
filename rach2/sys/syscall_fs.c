@@ -5910,10 +5910,10 @@ static int type_family(const char *type, const char *name)
  * privileged over its mount namespace, where the types a user namespace
  * may mount on Linux are proc, sysfs, tmpfs, mqueue, devpts and FUSE, with
  * or without a subtype, whose mount checks that the device was opened in
- * the same user namespace (fs/fuse/mount.c); proc only
- * with privilege over the PID namespace it shows and sysfs over the network
- * namespace, as on Linux, so that hidepid= of the system's /proc is not
- * undone by a mount of another.
+ * the same user namespace (fs/fuse/mount.c); proc only with privilege over
+ * the PID namespace it shows and sysfs over the network namespace, as on
+ * Linux, so that hidepid= of the system's /proc is not undone by a mount of
+ * another.
  */
 int mount_privileged(const char *type)
 {
@@ -6126,10 +6126,10 @@ static int32_t mount_call(const isr_params_t *params, uint32_t flags)
  * negative errno.
  *
  * The caller must have privilege, or privilege over its mount namespace for
- * a bind, a move or a change of propagation, for proc, sysfs, tmpfs, mqueue
- * and devpts (`mount_privileged`), and for a remount of a bind's flags that
- * only its namespace sees and that clears none of read-only, nosuid, nodev
- * and noexec (`remount_at`), or the call is -EPERM; a remount of a file
+ * a bind, a move or a change of propagation, for proc, sysfs, tmpfs, mqueue,
+ * devpts and FUSE (`mount_privileged`), and for a remount of a bind's flags
+ * that only its namespace sees and that clears none of read-only, nosuid,
+ * nodev and noexec (`remount_at`), or the call is -EPERM; a remount of a file
  * system needs the privilege itself, as on Linux, where those four flags of
  * a mount a user namespace was given cannot be cleared there. The strings
  * are copied here, the target made an absolute canonical path, a relative
