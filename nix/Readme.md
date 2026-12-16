@@ -86,6 +86,16 @@ rach2-generation rollback && reboot     # the generation before
 
 `nixos-rebuild switch` also starts the new configuration's services at once. Either way a generation that does not come up gives way, at the next boot, to the one that ran before it, and an image that does not come up gives way to the GNU root. After a power cut the GNU root has the data partition or the image repaired and returns to this system by itself; [bootctl(8)](../man/man8/bootctl.8) says when it stays instead, and `bootctl trial candidate` then boots the image once more. A new kernel is tried as on the GNU root, with `rach2-bootctl kernel FILE`, and the image stays the candidate's root throughout. `bootctl image none` gives the candidate the root partition back.
 
+### Services
+
+[services(7)](../man/man7/services.7) has the steps to write a service, restrict it, give it a part of the group tree and try a setting, and lists the settings that Rach2's kernel does not carry out. A service that stays goes into a module as `systemd.services.NAME`. [systemd/console.nix](systemd/console.nix) is the smallest system with systemd, a console login and nothing of the desktop, for finding out whether a fault is systemd's or the kernel's:
+
+```sh
+make ARCH=x86_64 nix-systemd-check              # build it and run every case
+make ARCH=x86_64 nix-systemd-check NIX_CASES=restrict
+echo 'systemctl status' | python3 -I tests/system/systemd/check.py build/nix/console.disk shell
+```
+
 ### The root in memory
 
 With `rach2.root.inMemory = true` the root is a tmpfs of `rach2.root.size`, 1 GiB by default, made again at every boot, and the store is read-only to all but Nix's daemon. A change the configuration does not declare is gone at the next boot, and one it declares comes with the generation. What lasts is:
@@ -189,3 +199,5 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 ## Tests
 
 `ARCH=x86_64 tests/run nix-boot` runs each case of [boot/check.py](boot/check.py) in QEMU as a case of [`host.nix-boot.json`](../tests/cases/host.nix-boot.json), and `make ARCH=x86_64 nix-boot-check` runs them by hand, one after another: it gives a copy of the installer's test disk a root image and a store of made-up generations, boots it through GRUB, and types at the console what a person would. `NIX_CASES='switch powercut'` runs some of the cases. `switch` publishes, adopts and rolls back, `commands` runs bootctl's other commands and finds the image still named, `textentry` boots the image from the submenu's entry, `badcandidate` and `failedmark` boot generations that do not come up, the cases named `powercut` end the machine and damage the data partition or the image, `cut_publish` and `cut_healthy` cut the power before each step that reaches the disk, and `memory` boots the root in memory twice. Under KVM each takes about half a minute, and the two that cut at each step several minutes.
+
+`make ARCH=x86_64 nix-systemd-check` boots the console system in QEMU, on the testing host, once for each case of [check.py](../tests/system/systemd/check.py), and judges what systemd and the kernel's files answer there: `login`, the console's login with every unit started; `services`, services, sockets, paths and timers started, supervised, restarted and stopped, and the journal; `restrict`, some seventy settings, each by what a process of the unit can then do; `delegate`, a service that divides its own group and may reach no other; `manager`, systemd re-executing itself while services run and mounts come and go; and `shutdown`, a power off that stops every service, leaves no process to kill and no file system mounted, and the boot after it. The steps of the last five are the guest scripts beside it, since each case has a boot of its own.

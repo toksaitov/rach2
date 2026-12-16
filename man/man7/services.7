@@ -1,0 +1,222 @@
+.Dd December 16, 2026
+.Dt SERVICES 7
+.Os
+.Sh NAME
+.Nm services
+.Nd services under systemd on Rach2
+.Sh DESCRIPTION
+The system that
+.Pa nix/
+builds runs systemd as process 1 on Rach2's kernel, and a service is
+described to it, started, watched and stopped as on any other systemd
+machine.
+systemd's own pages, which that system has, describe each setting; this
+one gives the steps, what the kernel carries out and what it does not.
+.Ss A service
+A unit is a file NAME.service.
+One under
+.Pa /run/systemd/system
+lasts until the next boot and needs no other step than these:
+.Bd -literal -offset indent
+# cat > /run/systemd/system/clock.service <<X
+[Service]
+ExecStart=/run/current-system/sw/bin/sleep 1000
+Restart=on-failure
+X
+# systemctl daemon-reload
+# systemctl start clock
+# systemctl status clock
+# journalctl -u clock
+# systemctl stop clock
+.Ed
+.Pp
+One that stays belongs in the configuration, as
+.Ql systemd.services.NAME
+of a NixOS module.
+.Ql systemd-run --wait --pipe COMMAND
+runs one command as a service, with a
+.Fl p
+for each setting, which is the quickest way to try one.
+.Pp
+Every process of a service is in the service's own group of
+.Xr cgroup2 5 ,
+.Pa /sys/fs/cgroup/system.slice/NAME.service ,
+whatever it forks and whatever session it starts.
+So when the main process ends, or
+.Ql systemctl stop
+ends it, systemd ends the rest too: with SIGTERM, then after
+.Ql TimeoutStopSec=
+with SIGKILL.
+.Ss Restrictions
+The kernel holds a service to these settings:
+.Bl -tag -width Ds
+.It User
+.Ql User= ,
+.Ql Group= ,
+.Ql SupplementaryGroups= ,
+.Ql DynamicUser= ,
+.Ql UMask= .
+.It Capabilities
+.Ql CapabilityBoundingSet= ,
+.Ql AmbientCapabilities= ,
+.Ql NoNewPrivileges= .
+A service that only needs a port below 1024 runs as a user with
+.Ql AmbientCapabilities=CAP_NET_BIND_SERVICE .
+.It Credentials
+.Ql LoadCredential= ,
+.Ql SetCredential= .
+.It Files
+.Ql ProtectSystem= ,
+.Ql ProtectHome= ,
+.Ql ReadOnlyPaths= ,
+.Ql ReadWritePaths= ,
+.Ql InaccessiblePaths= ,
+.Ql TemporaryFileSystem= ,
+.Ql BindReadOnlyPaths= ,
+.Ql PrivateTmp= ,
+.Ql PrivateMounts= .
+.It The kernel
+.Ql ProtectKernelTunables= ,
+.Ql ProtectKernelModules= ,
+.Ql ProtectKernelLogs= ,
+.Ql ProtectControlGroups= ,
+.Ql ProtectClock= ,
+.Ql ProtectHostname= ,
+.Ql ProtectProc= ,
+.Ql ProcSubset= .
+.It Devices
+.Ql PrivateDevices= ,
+.Ql DevicePolicy= ,
+.Ql DeviceAllow= .
+.It System calls
+.Ql SystemCallFilter= ,
+.Ql SystemCallErrorNumber= ,
+.Ql SystemCallArchitectures= ,
+.Ql RestrictAddressFamilies= ,
+.Ql RestrictNamespaces= ,
+.Ql RestrictRealtime= ,
+.Ql RestrictSUIDSGID= ,
+.Ql LockPersonality= ,
+.Ql MemoryDenyWriteExecute= .
+.It Namespaces
+.Ql PrivateNetwork= ,
+.Ql PrivateIPC= ,
+.Ql PrivateUsers= ,
+.Ql PrivatePIDs= .
+.It Addresses
+.Ql IPAddressAllow= ,
+.Ql IPAddressDeny= ,
+and
+.Ql IPAccounting= ,
+which counts.
+.It Resources
+.Ql CPUWeight= ,
+.Ql CPUQuota= ,
+.Ql MemoryMax= ,
+.Ql TasksMax= ,
+.Ql CPUAffinity= ,
+.Ql CPUSchedulingPolicy= ,
+.Ql Nice= ,
+.Ql OOMScoreAdjust=
+and the
+.Ql Limit
+settings.
+.El
+.Ss Delegation
+A service with
+.Ql Delegate=
+owns the group it runs in and may divide it: make groups below, move its
+processes among them, and limit each.
+.Ql Delegate=pids memory
+gives it those controllers alone.
+.Bd -literal -offset indent
+[Service]
+User=build
+Delegate=pids memory
+DelegateSubgroup=main
+ExecStart=/home/build/run
+.Ed
+.Pp
+.Ql DelegateSubgroup=
+starts the service in a group below its own, since a group that has
+processes of its own gives its children no controller.
+The program then does:
+.Bd -literal -offset indent
+g=/sys/fs/cgroup/system.slice/NAME.service
+echo "+pids +memory" > $g/cgroup.subtree_control
+mkdir $g/job
+echo 20 > $g/job/pids.max
+echo $PID > $g/job/cgroup.procs
+.Ed
+.Pp
+The limits systemd set on the service are files of root's, which the
+service cannot raise.
+A process moves only between groups whose nearest common ancestor's
+.Pa cgroup.procs
+the mover may write, so a service with a delegated group can neither
+take a process from outside it nor put one there: the write fails with
+.Er EACCES .
+systemd leaves the groups below alone until the service stops, and then
+ends what is in all of them.
+.Ss The manager
+.Ql systemctl daemon-reexec
+replaces systemd itself, after an update for one.
+The services keep running, the sockets keep listening, and mounts made
+meanwhile are found.
+.Ql systemctl poweroff
+and
+.Ql systemctl reboot
+stop each service in the order of its dependencies, end what is left,
+unmount every file system and then turn the power off or restart.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /run/systemd/system
+Units until the next boot.
+.It Pa /sys/fs/cgroup
+The groups.
+.It Pa /var/log/journal
+The journal, which
+.Ql journalctl -b -1
+reads for the boot before.
+.El
+.Sh DIAGNOSTICS
+.Ql systemctl status NAME
+gives the last result, and the journal the reason.
+A status above 200 is a step of systemd's own before the program started:
+226/NAMESPACE, for one, the mounts of its file settings.
+.Ql systemd-run --wait --pipe -p SETTING=VALUE COMMAND
+tries one setting at a time, and
+.Ql strace -f -p 1
+shows the call that fails.
+.Sh SEE ALSO
+.Xr bpf 2 ,
+.Xr cgroup2 5 ,
+.Xr proc 5 ,
+.Xr unix 7
+.Sh BUGS
+The kernel does not carry out these settings, and systemd starts the
+service without them and, at its usual level of logging, without a word:
+.Ql SocketBindAllow= ,
+.Ql SocketBindDeny= ,
+.Ql RestrictNetworkInterfaces= ,
+.Ql BindNetworkInterface= ,
+.Ql RestrictFileSystems= ,
+.Ql IOWeight= ,
+.Ql IODeviceWeight= ,
+the
+.Ql IORead
+and
+.Ql IOWrite
+limits, and
+.Ql AllowedCPUs= ,
+in whose place
+.Ql CPUAffinity=
+serves.
+.Pp
+A service with
+.Ql PrivateBPF=
+or
+.Ql CoredumpFilter=
+does not start, and no
+.Ql .automount
+unit does.
