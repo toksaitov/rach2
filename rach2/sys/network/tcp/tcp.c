@@ -1839,8 +1839,10 @@ static int tcp_recover_send(struct tcb *tcb)
  * In a SACK recovery, send again the holes below the highest range the
  * peer reported, from `retx_nxt`, while the pipe leaves a segment's room
  * in the congestion window (RFC 6675, section 5, step (C)), each counted
- * in TCPFastRetrans. Returns 1 when the driver refused a segment, which
- * the tick's pump sends again, else 0.
+ * in TCPFastRetrans. The first, owed while `fast_pending` is set, goes
+ * whatever the pipe holds (step (4.3)). `retx_nxt` moves only past what the
+ * driver took. Returns 1 when the driver refused a segment, which the
+ * tick's pump sends again, else 0.
  */
 static int tcp_sack_send(struct tcb *tcb)
 {
@@ -1862,13 +1864,14 @@ static int tcp_sack_send(struct tcb *tcb)
                 seq = tcb->sack_end[i];
             }
         }
-        if ((int32_t)(seq - high) >= 0 || pipe + tcb->snd_mss > tcb->cwnd) {
+        if ((int32_t)(seq - high) >= 0 || (!tcb->fast_pending && pipe + tcb->snd_mss > tcb->cwnd)) {
             return 0;
         }
         n = tcp_resend(tcb, seq, hole_end - seq);
         if (n < 0) {
             return 1;
         }
+        tcb->fast_pending = 0;
         if (n == 0) {
             return 0;
         }
@@ -1901,6 +1904,7 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
     tcb->cwnd = tcb->snd_mss;
     tcb->sack_count = 0;
     tcb->sack_recovery = 0;
+    tcb->fast_pending = 0; /* the resend below begins with that hole */
     tcb->recovering = TCP_RECOVER_RTO;
     tcb->recover = sent_end;
     tcb->retx_nxt = tcb->snd_una;
@@ -1921,7 +1925,8 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
  * the network, each further duplicate adds a segment, and a partial
  * acknowledgement sends the next hole again (counted in TCPRenoRecovery).
  * With them it is the threshold, and the holes below the highest range go
- * again as the pipe leaves room (`tcp_sack_send`), new data after them
+ * again, the first at once and the others as the pipe leaves room
+ * (`tcp_sack_send`, which also owes a refused one), new data after them
  * (TCPSackRecovery). Each resend counts in TCPFastRetrans. The
  * acknowledgement of everything sent before the loss ends the recovery at
  * the threshold.
@@ -1943,10 +1948,8 @@ static void tcp_enter_fast_recovery(struct tcb *tcb)
     if (tcb->sack_recovery) {
         net_mib.tcp_sack_recovery++;
         tcb->cwnd = new_ss;
-        n = tcp_resend(tcb, tcb->snd_una, tcb->sack_start[0] - tcb->snd_una);
-        tcb->fast_pending = n < 0;
-        tcb->retx_nxt = tcb->snd_una + (n > 0 ? (uint32_t)n : 0u);
-        net_mib.tcp_fast_retrans += n > 0;
+        tcb->fast_pending = 1;
+        tcb->retx_nxt = tcb->snd_una;
         (void)tcp_sack_send(tcb);
         return;
     }
@@ -2006,14 +2009,15 @@ void tcp_path_mtu(uint32_t local_ip, uint32_t remote_ip, uint16_t local_port, ui
 }
 
 /**
- * Send what a connection can: first the hole a fast recovery owes when the
- * driver refused its resend (`fast_pending`), then the holes a SACK
- * recovery sends again (`tcp_sack_send`) or the data a timeout's recovery
- * sends again, then new data. Returns 1 when the driver refused a segment.
+ * Send what a connection can: first the hole a fast recovery without SACK
+ * ranges owes when the driver refused its resend (`fast_pending`), then the
+ * holes a SACK recovery sends again (`tcp_sack_send`) or the data a timeout's
+ * recovery sends again, then new data. Returns 1 when the driver refused a
+ * segment.
  */
 static int tcp_send_more(struct tcb *tcb)
 {
-    if (tcb->fast_pending) {
+    if (tcb->fast_pending && !tcb->sack_recovery) {
         if (tcp_resend(tcb, tcb->snd_una, tcb->snd_mss) < 0) {
             return 1;
         }
