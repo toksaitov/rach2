@@ -36,6 +36,11 @@ extern void open_thread_finish(void);
 static struct vfs_mount *mount_table[2];
 static struct vfs_mount **mounts = mount_table;
 static int mount_slots = 1;
+/* The chains of the covering mounts, which the extracted `mount_chain` reads.
+ * The extractor copies vfs.c's definition of MOUNT_HASH but no array, and a
+ * size that differs from this one does not compile. */
+#define MOUNT_HASH 1024u
+static struct vfs_mount *mount_hash[MOUNT_HASH];
 static process_t writer, reader;
 static fd_table_t reader_files;
 static struct fs_struct dirs;
@@ -714,7 +719,7 @@ static uint64_t fixture_hop_store[64];
 #define hop_memos ((struct hop_memo *)fixture_hop_store)
 
 struct walk_check;
-static int cached_cross(struct vfs_ref *cur, const struct vfs_mount **uncovered);
+static int cached_cross(struct vfs_ref *cur);
 static int walk_keep_take(const struct vfs_ref *ref, int locked, const struct walk_check *wc);
 
 /** Both fixture processes make system calls; neither is a kernel thread. */
@@ -1181,8 +1186,9 @@ static int synth_is_block(const struct vpath *vp)
 }
 
 /** Reject an unexpected synthetic open. */
-static int32_t synth_open(const struct vpath *vp, int flags)
+static int32_t synth_open(const struct vfs_ref *ref, const struct vpath *vp, int flags)
 {
+    (void)ref;
     (void)vp;
     (void)flags;
     check(0, "unexpected synthetic open");
@@ -1193,7 +1199,7 @@ static int32_t synth_open(const struct vpath *vp, int flags)
 static int32_t synth_open_dir(const struct vpath *vp, int flags, const struct synth_owner *own)
 {
     (void)own;
-    return synth_open(vp, flags);
+    return synth_open(NULL, vp, flags);
 }
 
 /** Reject an unexpected framebuffer open. */
@@ -1309,13 +1315,23 @@ void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *file, uint32_t *fs)
     *fs = 0;
 }
 
-/** Reject recording a synthetic directory; every row uses mounted KRFFS. */
-static void synth_dir_record(int fd, int permanent, const char *name)
+/** Reject recording a synthetic path; every row uses mounted KRFFS. */
+static void synth_path_record(int fd, const struct vpath *vp, int flags, int permanent,
+                              const char *name)
 {
     (void)fd;
+    (void)vp;
+    (void)flags;
     (void)permanent;
     (void)name;
-    check(0, "unexpected synthetic directory record");
+    check(0, "unexpected synthetic path record");
+}
+
+/** No mount of the fixture is an overlay, whose open may copy a file up. */
+static void open_copy_up_ino(const struct vfs_ref *ref, struct open_file *ofd)
+{
+    (void)ref;
+    (void)ofd;
 }
 
 static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want);
@@ -1461,6 +1477,23 @@ static void publication_open(int flags, int before)
           "open releases every mount reference and lock");
 }
 
+/** Put `m` where a walk looks for it, as the kernel's mount does: in its
+ * parent's list of children, and on the chain of its parent and the node it
+ * covers unless it is nameless. */
+static void mount_attach(struct vfs_mount *m)
+{
+    struct vfs_mount **chain;
+
+    m->sibling = m->parent->children;
+    m->parent->children = m;
+    m->parent->nameless += !m->covered;
+    if (m->covered) {
+        chain = mount_chain(m->parent, m->covered);
+        m->hash_next = *chain;
+        *chain = m;
+    }
+}
+
 /** Check lock transfer across covered mounts and cleanup on open errors. */
 static void locked_walks(void)
 {
@@ -1506,6 +1539,7 @@ static void locked_walks(void)
     child.covered = covered;
     mount_table[1] = &child;
     mount_slots = 2;
+    mount_attach(&child);
     check(vfs_resolve(NULL, "covered/created", VFS_WALK_LOCK, &ref, NULL, 0) == 0 &&
               ref.mnt == &child && child.ns.depth == 1 && mount.ns.depth == 0,
           "covered mount receives the resolution lock");
@@ -1520,6 +1554,8 @@ static void locked_walks(void)
               mount.ns.depth == 0 && child.ns.depth == 0 && child.inprogress == 0,
           "failed walk releases the child mount lock and reference");
     mount_slots = 1;
+    mount.children = NULL;
+    k_memset(mount_hash, 0, sizeof(mount_hash));
     teardown();
     check(mount.inprogress == 0 && mount.ns.depth == 0, "failed opens release all references");
 }
@@ -1605,6 +1641,10 @@ static void cache_layout(void)
     crcover.root = &cn[C_VROOT];
     crcover.covered = &cn[C_ROOT];
     crcover.state = VFS_FREE;
+    k_memset(mount_hash, 0, sizeof(mount_hash));
+    for (i = 1; i < C_MOUNTS; i++) {
+        mount_attach(cache_table[i]);
+    }
 }
 
 /** Resolve `path` by the cached walk alone, with a name record when

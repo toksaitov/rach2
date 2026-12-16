@@ -16,8 +16,9 @@
  * once at its installation, and dropped by a new backing.
  *
  * Compiled with PAGECACHE_SYNC_HOSTTEST as well, as mk/host-fixtures.mk
- * compiles it, the test also runs `pc_sync_wait` and `sys_sync`, which that
- * file's rule extracts from rach2/sys/syscall_fs.c into syscall_sync.inc,
+ * compiles it, the test also runs `pc_sync_wait`, `sync_all` and `sys_sync`,
+ * which that file's rule extracts from rach2/sys/syscall_fs.c into
+ * syscall_sync.inc,
  * for the rows of the wait and its failures. The sleep on a pin's release
  * is the kernel's: pagecache.c's `pc_wait_release` and its queue, built
  * with PAGECACHE_HOST_WAIT, over proc/wait_queue.c, included whole with
@@ -401,10 +402,14 @@ static int sync_heal;        /* a blocked wait also lets page 2's writes pass */
 static void filemap_sync_all(void)
 {}
 
-/** Count the sync of the mounts. */
-static void vfs_sync_all(void)
+struct vfs_mount;
+
+/** Count the sync of the mounts, of which none fails. */
+static int vfs_sync_all(const struct vfs_mount *asked)
 {
+    (void)asked;
     ++sync_mounts;
+    return 0;
 }
 
 /** No signal is pending; the wait on a pin's release asks none. */
