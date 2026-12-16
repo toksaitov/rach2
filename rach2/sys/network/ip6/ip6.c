@@ -346,7 +346,6 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
 done:
     ip_mark = mark;
     kfree(ct.rewrite);
-    kfree(ct.rewrite);
 }
 
 /**
