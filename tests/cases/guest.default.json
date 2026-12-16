@@ -4782,6 +4782,40 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}, {"fixture": "root", "type": "ext2-dir"}, {"fixture": "ids", "count": 1}]}
     },
     {
+      "case_id": "guest.default.kmsgmusl",
+      "behavior": "/dev/kmsg gives the kernel log a record at a time, with Linux's text, places and errors, takes a line as one record, and wakes a reader that polls it.",
+      "units": ["default", "musl/kmsgmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "kmsgmusl", "stdin": null, "role": "ordinary", "privileges": "root to read and write the log", "isolation": [], "children": "reaped", "cleanup": "none: the records stay in the log"},
+      "assertions": [
+        {"assertion_id": "record", "checks": "A read gives one record, its priority, sequence number, microseconds and flag, then its text and a newline, and the next read the record of the next number.", "source": "program"},
+        {"assertion_id": "short-read", "checks": "A buffer the record does not fit is EINVAL and takes nothing.", "source": "program"},
+        {"assertion_id": "seek", "checks": "SEEK_END leaves nothing to read, EAGAIN; SEEK_SET gives the oldest record again; an offset but 0 is ESPIPE and SEEK_CUR EINVAL.", "source": "program"},
+        {"assertion_id": "write", "checks": "A written line comes back with its priority, the user facility in place of the kernel's, and a backslash and a tab as \\x5c and \\x09.", "source": "program"},
+        {"assertion_id": "write-default", "checks": "A line with no priority is a user's warning.", "source": "program"},
+        {"assertion_id": "writev", "checks": "A vector is one record.", "source": "program"},
+        {"assertion_id": "write-long", "checks": "A write of 1025 bytes is EINVAL.", "source": "program"},
+        {"assertion_id": "poll", "checks": "poll waits at the end of the log, and a record a child writes ends the wait.", "source": "program"},
+        {"assertion_id": "permission", "checks": "An ordinary user's open to read is EPERM.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kmsgmusl", "node": "tests/musl/kmsgmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}, {"fixture": "ids", "count": 1}]}
+    },
+    {
       "case_id": "guest.default.lchownmusl",
       "behavior": "lchown and fchownat with AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH change the owner of a file, a descriptor's file or the working directory as Linux does, and each flag error comes before the path is read. With no argument the rows run in the image root, and the link rows run only where symlink succeeds.",
       "units": ["default", "musl/lchownmusl"],

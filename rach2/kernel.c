@@ -36,6 +36,7 @@
 #include "sys/fs/debugfs.h"
 #include "sys/lib/lockdep.h"
 #include "sys/fs/devfs.h"
+#include "sys/fs/kmsg.h"
 #include "sys/fs/devtree.h"
 #include "sys/fs/procfs.h"
 #include "sys/fs/vfs.h"
@@ -480,6 +481,7 @@ static uint64_t timer_own_work(uint64_t t)
     block_request_tick();
     t = bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
     speaker_tick();
+    kmsg_tick();
     t = bkl_tick_charge(BKL_TICK_SPEAKER, t);
     i915_tick();
     t = bkl_tick_charge(BKL_TICK_I915, t);
@@ -623,7 +625,8 @@ static uint32_t timer_service_ticks(void)
         usb_idle_ticks,     input_idle_ticks,      ps2kbd_idle_ticks,        alps_idle_ticks,
         itco_idle_ticks,    ata_idle_ticks,        block_request_idle_ticks, block_lag_idle_ticks,
         speaker_idle_ticks, hda_idle_ticks,        blank_idle_ticks,         i915_idle_ticks,
-        tty_idle_ticks,     sched_load_idle_ticks, timerfd_idle_ticks,       hdmi_audio_idle_ticks};
+        tty_idle_ticks,     sched_load_idle_ticks, timerfd_idle_ticks,       hdmi_audio_idle_ticks,
+        kmsg_idle_ticks};
     unsigned int i;
 
     if (ip_loop_pending() || klog_kept()) {

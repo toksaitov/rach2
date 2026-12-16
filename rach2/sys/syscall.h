@@ -217,4 +217,11 @@ void uts_set_domainname(const char *name, uint32_t len);
 long sys_set_thread_area(isr_params_t *params);
 long sys_get_thread_area(isr_params_t *params);
 
+/** Whether the caller may read the kernel log, through syslog(2) or
+ * /dev/kmsg: it holds CAP_SYSLOG or is privileged. */
+int syslog_allowed(void);
+/** The place in the log, as `klog_written` counts, of syslog(2)'s last
+ * clear; 0 before one. */
+uint32_t syslog_cleared(void);
+
 #endif
