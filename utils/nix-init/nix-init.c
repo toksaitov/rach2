@@ -162,8 +162,8 @@ static void restart_fault(const char *reason, const char *path, const char *faul
  * Put in `record` the path of the record this boot takes: the image's own, or
  * the one the last `rach2.generation=` word of the boot line names. Restarts
  * when that word names no record there can be, or the line does not read to
- * the newline the kernel ends it with, since the image's own would then start
- * in place of the one asked for.
+ * the newline the kernel ends it with or has nothing before it, since the
+ * image's own would then start in place of the one asked for.
  */
 static void choose_record(char record[RECORD_MAX])
 {
@@ -171,7 +171,7 @@ static void choose_record(char record[RECORD_MAX])
     char *word, *next;
     size_t n = read_whole("no record", "/proc/cmdline", line, sizeof(line));
 
-    if (n == 0 || n == sizeof(line) || line[n - 1] != '\n') {
+    if (n <= 1 || n == sizeof(line) || line[n - 1] != '\n') {
         restart_fault("no record", "/proc/cmdline", "not a whole line");
     }
     line[n - 1] = '\0';

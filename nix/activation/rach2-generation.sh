@@ -168,11 +168,11 @@ repin() {
 read_line() {
     line=$(cat /proc/cmdline && echo .) || die "/proc/cmdline does not read"
     line=${line%.}
-    [ -n "$line" ] || die "/proc/cmdline is empty"
     case $line in
         *"$NL") line=${line%"$NL"} ;;
         *) die "/proc/cmdline is not a whole line" ;;
     esac
+    [ -n "$line" ] || die "/proc/cmdline is empty"
 }
 
 # boot_word PREFIX: print what follows PREFIX in the last word of the boot
