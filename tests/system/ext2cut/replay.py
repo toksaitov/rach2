@@ -6,9 +6,11 @@ before the run; disk.img, the volume after it; log, every write and flush the
 guest sent the disk, in the format of Linux's dm-log-writes as QEMU's
 blklogwrites driver writes it; and notes, the lines in which the guest said a
 file or a symbolic link was synced, with its size and the digest of its bytes,
-or was about to change, go or move to another name, each with the size the log
-had when the host read the line; and case, the case's words and shape, from
-which the replay takes the tree's directories to a directory (`cut.group=`).
+or was about to change, go or move to another name, or a directory was about
+to move or to go, the last with its inode and generation, each with the size
+the log had when the host read the line; and case, the case's words and
+shape, from which the replay takes the tree's directories to a directory, by
+its last `cut.group=`.
 
 A cut at entry C of the log keeps every write before the last flush F before
 C, and of the writes between F and C each with a chance drawn for the cut, as
@@ -20,24 +22,27 @@ at a random point between flushes, all from one seed, which is printed. With
 of the kernel or a kill of QEMU leaves the disk.
 
 The volume each cut leaves is judged by e2fsck -fn and by reading it here:
-e2fsck may find only what ext2.Readme.md allows after a stop, counts and
-bitmaps above what is used and inodes no name reaches; every file the load
-named holds its own bytes or none, every symbolic link its own target and
-every attribute its own value; and every file synced before the cut is there
-with its bytes. A file is synced before the cut when the entry that held its
-flush is before C, which the size of the log at its note bounds, and its
-change had not begun, which the size at the note before the change bounds,
-since the guest waits for the host's answer there. A synced file that moves,
-by rename or by the removal of its other names, must be there under its old
-name until its move begins, and from then on under that name or the new one,
-until it changes. A rename of a directory that no later sync has covered at
-the cut may be on the disk or not, in any order with the others, so each such
-path may also be under another name of a directory above it, and the
-directory itself under both its names. The tree's load and `moves` name a file by its path; ops.c
-by the first part of its name, which each record of its bytes, of its target
-and of its attributes repeats. A file of `saves`, synced and then saved by
-renames over it, must be there from its first sync on and hold one of its
-generations whole, and its name with `.new` none or one of them.
+e2fsck must finish and may find only what ext2.Readme.md allows after a stop,
+counts and bitmaps above what is used and inodes no name reaches, but none
+that a flush named unless its removal may have begun: for a directory, from
+the guest's note before it on; for any other inode, when no later flush names
+it. Every file the load named holds its own bytes or none, every symbolic link
+its own target and every attribute its own value; and every file synced before
+the cut is there with its bytes. A file is synced before the cut when the
+entry that held its flush is before C, which the size of the log at its note
+bounds, and its change had not begun, which the size at the note before the
+change bounds, since the guest waits for the host's answer there. A synced
+file that moves, by rename or by the removal of its other names, must be there
+under its old name until its move begins, and from then on under that name or
+the new one, until it changes. A rename of a directory that no later sync has
+covered at the cut may be on the disk or not, in any order with the others, so
+each such path may also be under another name of a directory above it, and the
+directory itself under both its names. The tree's load and `moves` name a file
+by its path; ops.c by the first part of its name, which each record of its
+bytes, of its target and of its attributes repeats. A file of `saves`, synced
+and then saved by renames over it, must be there from its first sync on and
+hold one of its generations whole, and its name with `.new` none or one of
+them.
 
 The replay is checked first: with every write kept, the volume must equal
 disk.img. The first failed cut is then made smaller, its kept writes one at a
@@ -646,26 +651,31 @@ def moved_dir(p, moved):
     return any(pattern.fullmatch(m) for m in moved)
 
 
-def judge_fsck(output, moved=frozenset(), lost=None):
+def judge_fsck(output, moved=frozenset(), lost=None, may_lose=None):
     """The lines of e2fsck -fn's `output` that a stop may not leave. A
     directory no name reaches, which pass 3 calls unconnected, is an rmdir
     whose free the stop kept from the disk, which the kernel's check gives a
-    count of 0, as ext2.Readme.md's check says. Its `..` may name a removed
-    inode, since the free of a directory and of its parent go back with no
-    order between them; and e2fsck counts its `..` as a name of a live
-    parent, whose count the rmdir lowered, so the parent's count may be below
-    e2fsck's by as many such directories. A file's size may be behind its
-    blocks, and its i_blocks on either side of them, as the check of
-    ext2.Readme.md keeps such a file. A directory whose rename is live at
-    the cut, by any of the paths in `moved`, may have both names and a `..`
-    naming the parent it left, as ext2.Readme.md lets a stop leave: e2fsck
-    then counts the second name of the directory, and the `..` as a name of
-    the parent it left, whose count the rename may have lowered. e2fsck may
-    write ??? in such a path for a new directory whose name the medium lacks,
-    so such a directory must also be reached from the root by one of its
-    names, unless no flush before the stop had named it; `lost(n)` says
-    whether directory n lost every name a flush gave it. An attribute
-    block's count may be above the inodes that name it, never below."""
+    count of 0, as ext2.Readme.md's check says, or a new directory whose
+    name the medium lacks. Its `..` may name a removed inode, since the free
+    of a directory and of its parent go back with no order between them; and
+    e2fsck counts its `..` as a name of a live parent, whose count the rmdir
+    lowered, so the parent's count may be below e2fsck's by as many such
+    directories. An inode no entry names, which pass 4 calls unattached, is
+    a file removed or new in the same way. A name that a flush put on the
+    medium goes only by the removal of the inode it names: `may_lose(n, d)`
+    says whether inode n, a directory when d, may have no name at the cut. A
+    file's size may be behind its blocks, and its i_blocks on either side of
+    them, as the check of ext2.Readme.md keeps such a file. A directory
+    whose rename is live at the cut, by any of the paths in `moved`, may
+    have both names and a `..` naming the parent it left, as ext2.Readme.md
+    lets a stop leave: e2fsck then counts the second name of the directory,
+    and the `..` as a name of the parent it left, whose count the rename may
+    have lowered. e2fsck may write ??? in such a path for a new directory
+    whose name the medium lacks, so such a directory must also be reached
+    from the root by one of its names, unless no flush before the stop had
+    named it; `lost(n)` says whether directory n lost every name a flush
+    gave it. An attribute block's count may be above the inodes that name
+    it, never below."""
     bad = []
     unconnected = {int(n) for n in
                    re.findall(r"^Unconnected directory inode (\d+) \(", output, re.M)}
@@ -701,7 +711,7 @@ def judge_fsck(output, moved=frozenset(), lost=None):
         if m:
             continue
         m = re.fullmatch(r"Unattached (zero-length )?inode (\d+)(\.  Clear\? no)?", line)
-        if m:
+        if m and (may_lose is None or may_lose(int(m.group(2)), False)):
             continue
         m = re.fullmatch(r"Inode (\d+) ref count is (\d+), should be (\d+)\.  Fix\? no", line)
         if m and int(m.group(2)) + orphans.get(int(m.group(1)), 0) >= int(m.group(3)):
@@ -712,7 +722,7 @@ def judge_fsck(output, moved=frozenset(), lost=None):
             # i_blocks may be on either side of the pointers.
             continue
         m = re.fullmatch(r"Unconnected directory inode (\d+) \(.*\)", line)
-        if m:
+        if m and (may_lose is None or may_lose(int(m.group(1)), True)):
             continue
         m = re.fullmatch(r"Entry '\.\.' in .* \((\d+)\) has (deleted/unused inode \d+\.  "
                          r"Clear\? no|an incorrect filetype \(was \d+, should be \d+\)\.)", line)
@@ -762,7 +772,8 @@ class Run:
         self.begins = [r[3] for r in self.renames]
         self.covers = sorted({r[4] for r in self.renames})
         self.moved_cache = {}
-        self.named = self.named_dirs()
+        self.removed = self.dir_removals()
+        self.named = self.named_nodes()
 
     def windows(self):
         """Each synced file's kind, paths, the note from which it had each,
@@ -828,6 +839,18 @@ class Run:
                     out[n][4] = prefix(self.entries, int(note[5]))
         return [tuple(r) for r in out]
 
+    def dir_removals(self):
+        """The first cut at which each directory the load removes, by an
+        rmdir or a rename over it, may have lost its name, by its inode and
+        generation: the entry its note was read at, since the guest waits for
+        the host's answer before the removal begins."""
+        out = {}
+        for note in self.notes:
+            if note[0] == "rmdir":
+                _, _, ino, gen, at = note
+                out.setdefault((int(ino), int(gen, 16)), prefix(self.entries, int(at)))
+        return out
+
     def live(self, cut):
         """The renames that may be on the disk or not at cut `cut`: begun
         before it, and covered by no sync before it."""
@@ -845,14 +868,16 @@ class Run:
                            [(r[1], r[2]) for r in live if r[0] > t])
         return out
 
-    def named_dirs(self):
-        """The directories that a walk from the root reached at a flush, as
-        a map from inode and generation to the entry of the first such flush,
-        -1 for those on the volume before the log: from that flush on, a stop
-        may not take every name from the directory."""
+    def named_nodes(self):
+        """The inodes that a walk from the root reached at a flush, as a map
+        from inode and generation to the entries of the first and the last
+        such flush, -1 for the volume before the log and the number of
+        entries for the volume after it: from the first on, a stop may take
+        every name from the inode only once its removal has begun, which for
+        a file is after the last."""
         with open(os.path.join(self.work, "base.img"), "rb") as f:
             img = bytearray(f.read())
-        first = {}
+        seen_at = {}
 
         def walk(at):
             try:
@@ -861,12 +886,13 @@ class Run:
                 while todo:
                     for _, child in reader.entries(todo.pop()):
                         node = reader.inode(child)
-                        if child in seen or node is None or node[0] & 0xF000 != 0x4000 \
-                                or node[2] == 0:
+                        if child in seen or node is None or node[0] == 0 or node[2] == 0:
                             continue
                         seen.add(child)
-                        todo.append(child)
-                        first.setdefault((child, reader.generation(child)), at)
+                        if node[0] & 0xF000 == 0x4000:
+                            todo.append(child)
+                        span = seen_at.setdefault((child, reader.generation(child)), [at, at])
+                        span[1] = at
             except (ValueError, struct.error, IndexError):
                 pass
 
@@ -876,7 +902,8 @@ class Run:
                 walk(k)
             else:
                 img[e.disk:e.disk + e.length] = self.log[e.data:e.data + e.length]
-        return first
+        walk(len(self.entries))
+        return seen_at
 
     def moved_at(self, cut):
         """The paths the directories whose rename is live at cut `cut` may
@@ -967,7 +994,7 @@ class Image:
             faults, synced = judge_image(self.path, self.map, self.run.synced,
                                          self.run.moved_at(cut), cut, self.run.named,
                                          self.at, self.run.group, self.run.saved,
-                                         self.run.names_at)
+                                         self.run.names_at, self.run.removed)
             self.synced += synced
             return faults
         finally:
@@ -981,18 +1008,20 @@ class Image:
 
 
 def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP, saved=None,
-                names_at=None):
+                names_at=None, removed=None):
     """The faults of the volume at `path`, `img` its bytes, at cut `cut`,
     `moved` the paths of the directories whose rename is live at it:
     e2fsck's lines a stop may not leave, the files that hold other bytes, the
     synced files not there with their bytes, and the files of `saves` not
     there whole from the cut `saved` gives each on; and how many synced files
-    the cut had to keep. `named` maps the directories a flush named, by
-    inode and generation, to the first such flush, and the image holds every
-    write before entry `flush`; the tree's load has `group` directories to a
-    directory. `names_at(names, times, cut)` gives the other paths a synced
-    file may have at the cut, which are looked for only when it is not
-    found whole under its own."""
+    the cut had to keep. `named` maps the inodes a flush named, by inode and
+    generation, to the first and the last such flush, and the image holds
+    every write before entry `flush`; `removed` maps the directories the
+    load removes, in the same way, to the first cut at which each may have
+    lost its name. The tree's load has `group` directories to a directory.
+    `names_at(names, times, cut)` gives the other paths a synced file may
+    have at the cut, which are looked for only when it is not found whole
+    under its own."""
     env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
     p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
@@ -1014,11 +1043,29 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
         if reader is None or named is None:
             return True
         try:
-            return named.get((n, reader.generation(n)), flush + 1) <= flush
+            return named.get((n, reader.generation(n)), (flush + 1,))[0] <= flush
         except (struct.error, IndexError):
             return True
 
-    faults = ["e2fsck: " + line for line in judge_fsck(output, moved, lost)]
+    def may_lose(n, directory):
+        # Whether inode `n`, a directory when `directory`, may have no name
+        # at the cut: one a flush in the image named only once its removal
+        # began, which for a directory its note bounds, and for a file no
+        # later flush names.
+        if reader is None or named is None:
+            return True
+        try:
+            key = (n, reader.generation(n))
+        except (struct.error, IndexError):
+            return True
+        first, last = named.get(key, (flush + 1, None))
+        if first > flush:
+            return True
+        if directory:
+            return (removed or {}).get(key, cut) < cut
+        return last < cut
+
+    faults = ["e2fsck: " + line for line in judge_fsck(output, moved, lost, may_lose)]
     why = unfinished(p.returncode, output)
     if why:
         faults.append(why)

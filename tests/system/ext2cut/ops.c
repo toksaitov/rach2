@@ -720,6 +720,7 @@ static void op_rename_over_dir(void)
     memcpy(obj[m].name, obj[e].name, sizeof(obj[m].name));
     dir_move(p, q);
     moving(m, &was);
+    removing(q);
     if (!done(rename(p, q), 0, q)) {
         stay(m, &was);
         return;
@@ -1088,6 +1089,7 @@ static void op_rmdir(void)
     if (k < 0)
         return;
     path(k, p, sizeof(p));
+    removing(p);
     require(rmdir(p) == 0, p);
     obj[k].kind = 0;
 }
