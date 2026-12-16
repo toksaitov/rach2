@@ -227,11 +227,14 @@ static int check_poll_quiet(void)
     return 0;
 }
 
-/** A mount, a change of flags and an unmount are each told once. */
+/** A mount, a change of flags, a change of propagation each way and an
+ * unmount are each told once. */
 static int check_poll_change(void)
 {
     if (tmpfs(TOP "/a") != 0 || !told_once(watched) ||
         mount(NULL, TOP "/a", NULL, MS_REMOUNT | MS_BIND | MS_NOEXEC, NULL) != 0 ||
+        !told_once(watched) || mount(NULL, TOP "/a", NULL, MS_SHARED, NULL) != 0 ||
+        !told_once(watched) || mount(NULL, TOP "/a", NULL, MS_PRIVATE, NULL) != 0 ||
         !told_once(watched) || umount(TOP "/a") != 0 || !told_once(watched)) {
         return fail("poll-change");
     }
@@ -239,7 +242,45 @@ static int check_poll_change(void)
     return 0;
 }
 
-/** A change wakes a process that waits in poll. */
+/** Whether process `pid` sleeps in poll, by the name of its wait in
+ * /proc/PID/wchan, which names poll on Rach2 and on Linux alike. */
+static int asleep_in_poll(pid_t pid)
+{
+    char path[64], name[128];
+    ssize_t n;
+    int fd;
+
+    snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
+    if ((fd = open(path, O_RDONLY)) < 0) {
+        return 0;
+    }
+    n = read(fd, name, sizeof(name) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    name[n] = '\0';
+    return strstr(name, "poll") != NULL;
+}
+
+/** Wait until child `pid` sleeps in poll: 0, or -1 when it ends first, which
+ * reaps it. */
+static int await_poll(pid_t pid)
+{
+    int status;
+
+    while (!asleep_in_poll(pid)) {
+        if (waitpid(pid, &status, WNOHANG) != 0) {
+            return -1;
+        }
+        sched_yield();
+    }
+    return 0;
+}
+
+/** A change wakes a process that waits in poll, which the kernel shows asleep
+ * there before the mount, so that a change it saw before it slept cannot
+ * pass for a wakeup. */
 static int check_poll_wakes(void)
 {
     pid_t pid;
@@ -247,11 +288,10 @@ static int check_poll_wakes(void)
 
     pid = fork();
     if (pid == 0) {
-        alarm(60);
         _exit(wait_for_change());
     }
-    if (pid < 0 || tmpfs(TOP "/a") != 0 || waitpid(pid, &status, 0) != pid || status != 0 ||
-        polled(watched, POLLPRI, 0) != 0) {
+    if (pid < 0 || await_poll(pid) != 0 || tmpfs(TOP "/a") != 0 ||
+        waitpid(pid, &status, 0) != pid || status != 0 || polled(watched, POLLPRI, 0) != 0) {
         return fail("poll-wakes");
     }
     report_held();
