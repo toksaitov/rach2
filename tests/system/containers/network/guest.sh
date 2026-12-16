@@ -15,9 +15,9 @@ mkdir -p "$DOCKER_CONFIG"
 # get NETWORK URL: what a client container on the network fetches; when the
 # client ran and could not fetch it within five seconds, `unnamed` for a name
 # the network's DNS does not give, `unreached` for an address no connection
-# reaches, or `error: WHY` for another of wget's complaints; and `no client:
-# WHY` when the client never ran, so that a failed launch is no proof of
-# isolation.
+# reaches, in glibc's words or musl's, or `error: WHY` for another of wget's
+# complaints; and `no client: WHY` when the client never ran, so that a
+# failed launch is no proof of isolation.
 get() {
     local said
     said=$(docker run --rm --network "$1" "$img" /bin/busybox sh -c '
@@ -35,7 +35,7 @@ get() {
         client?*) printf '%s\n' "${said#client?}" | sed \
             -e 's/^error: wget: bad address .*/unnamed/' \
             -e 's/^error: wget: download timed out$/unreached/' \
-            -e 's/^error: wget: can.t connect to remote host .*: \(Connection refused\|Connection timed out\|No route to host\|Network is unreachable\|Host is unreachable\)$/unreached/' ;;
+            -e 's/^error: wget: can.t connect to remote host .*: \(Connection refused\|Connection timed out\|Operation timed out\|No route to host\|Host is unreachable\|Network is unreachable\|Network unreachable\)$/unreached/' ;;
         *) echo "no client: $said" | head -n 1 ;;
     esac
 }
