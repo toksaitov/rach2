@@ -155,11 +155,16 @@ let
       '';
 
   # labwc that moves its keyboards to the next layout on SIGUSR1, which the
-  # panel's mark sends at the machine; labwc-layout.patch says why. It takes
-  # the place of NixOS's everywhere, the remote desktop's and the login
-  # window's too.
-  labwcLayout = final: prev: {
-    labwc = prev.labwc.overrideAttrs (old: {
+  # panel's mark sends at the machine, on a wlroots that brings back an output
+  # without a fixed mode; the two patches say why. It takes the place of
+  # NixOS's everywhere, the remote desktop's and the login window's too.
+  # wlroots 0.20.3 needs no patch.
+  labwcPatched = final: prev: {
+    labwc = (prev.labwc.override {
+      wlroots_0_20 = prev.wlroots_0_20.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./wlroots-mode-clients.patch ];
+      });
+    }).overrideAttrs (old: {
       pname = "rach2-labwc";
       patches = (old.patches or [ ]) ++ [ ./labwc-layout.patch ];
     });
@@ -360,7 +365,7 @@ in
           pkgs.parole
         ];
         programs.labwc.enable = true;
-        nixpkgs.overlays = [ labwcLayout ];
+        nixpkgs.overlays = [ labwcPatched ];
         programs.xwayland.enable = true;
         programs.firefox.enable = true;
         hardware.graphics.enable = true;
