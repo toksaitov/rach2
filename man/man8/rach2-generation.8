@@ -166,7 +166,7 @@ The machine's configuration, with its installed modules in the
 .Va imports
 list.
 Add another module to that list and run
-.Ql nixos-rebuild build
+.Ql rach2-profile system build
 to build the configuration before switching.
 .It Pa /etc/nixos/system.nix
 The pinned system definition used by
@@ -200,8 +200,9 @@ and, beside its record,
 0 on success, 1 having said why not on standard error, and 2 for a wrong
 use.
 .Sh EXAMPLES
-Switch to a new configuration, and go back to the old one:
-.Dl nixos-rebuild boot && reboot
+Switch to a new configuration, if the store's volume holds it, and go back to
+the old one:
+.Dl rach2-profile system boot && reboot
 .Dl rach2-generation status
 .Dl rach2-generation rollback && reboot
 .Sh DIAGNOSTICS

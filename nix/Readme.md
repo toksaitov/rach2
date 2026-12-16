@@ -107,15 +107,15 @@ The new system checks itself at each boot (`rach2-health.service`). When `rach2-
 
 The first boot puts `system.nix` and `configuration.nix` in `/etc/nixos`. `system.nix` gives `nixos-rebuild` the pinned system definition that was installed. Edit `configuration.nix` to change the machine. Its `imports` list includes the modules it was built with. To add a module, write it in `/etc/nixos` and add its path, such as `./local.nix`, to that list. Both kinds of root keep the directory and its edits through a reboot or a switch.
 
-As root, run `nixos-rebuild build` to build the configuration without switching. To try it at the next boot or return to the generation before, run:
+As root, run `rach2-profile system build` to build the configuration without switching. To try it at the next boot or return to the generation before, run:
 
 ```sh
-nixos-rebuild boot && reboot            # tried once, kept if its checks pass
+rach2-profile system boot && reboot     # tried once, kept if its checks pass
 rach2-generation status                 # the three generations and the last verdicts
 rach2-generation rollback && reboot     # the generation before
 ```
 
-`nixos-rebuild switch` also starts the new configuration's services at once. Either way a generation that does not come up gives way, at the next boot, to the one that ran before it, and an image that does not come up gives way to the GNU root. After a power cut the GNU root has the data partition or the image repaired and returns to this system by itself; [bootctl(8)](../man/man8/bootctl.8) says when it stays instead, and `bootctl trial candidate` then boots the image once more. A new kernel is tried as on the GNU root, with `rach2-bootctl kernel FILE`, and the image stays the candidate's root throughout. `bootctl image none` gives the candidate the root partition back.
+`rach2-profile system switch` also starts the new configuration's services at once. Each runs `nixos-rebuild` once it has found that the store's volume holds the new system beside its reserve; `nixos-rebuild` alone does the same without that check. Either way a generation that does not come up gives way, at the next boot, to the one that ran before it, and an image that does not come up gives way to the GNU root. After a power cut the GNU root has the data partition or the image repaired and returns to this system by itself; [bootctl(8)](../man/man8/bootctl.8) says when it stays instead, and `bootctl trial candidate` then boots the image once more. A new kernel is tried as on the GNU root, with `rach2-bootctl kernel FILE`, and the image stays the candidate's root throughout. `bootctl image none` gives the candidate the root partition back.
 
 ### The time zone
 
@@ -180,7 +180,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `rdp-server/` | RDP over TCP, with `rach2.rdp.enable`, certificate and key paths, a listen address, a port, `openFirewall`, and a choice of desktop and render node |
 | `rdp-sessions/` | a login session for each remote desktop, FUSE for the files and drives of its client, and `rach2.rdp.clipboard`, the way its clipboard goes |
 | `profiles/` | the package manager: Nix's daemon, who may ask it what, its builds, and the catalogue ([Readme](profiles/Readme.md)) |
-| `space/` | `rach2-profile`, which refuses an install that would not leave the store's volume its reserve |
+| `space/` | `rach2-profile`, which refuses an install, or an update of a profile or of the system, that would not leave the store's volume its reserve |
 | `reference/session.nix` | the reference's account in the session: `desktop`, logged in at boot, with sudo |
 | `reference/hide-vt.nix` | NixOS's kernel with its virtual terminals hidden |
 | `reference/kernel-novt.nix` | that kernel built without them |

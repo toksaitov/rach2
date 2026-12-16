@@ -1,6 +1,6 @@
 # Steam
 
-The module installs Valve's Steam launcher 1.0.0.87 from nixpkgs at the pin. The launcher runs in nixpkgs' FHS environment under bubblewrap. Its first start downloads the client, about 505 MB, and then the client keeps itself up to date. The client runs in Valve's own container, the Steam Linux Runtime 3, through pressure-vessel. Before the environment starts, a check refuses a Steam directory that is not on the data partition. It also refuses a first start with less than 6144 MiB free there.
+The module installs Valve's Steam launcher 1.0.0.87 from nixpkgs at the pin. The launcher runs in nixpkgs' FHS environment under bubblewrap. Its first start downloads the client, about 505 MB, and then the client keeps itself up to date. The client runs in Valve's own container, the Steam Linux Runtime 3, through pressure-vessel. Before the environment starts, a check refuses a Steam directory, or one in it that the client downloads to, whose links lead off the data partition. It also refuses a first start with less than 6144 MiB free there.
 
 ## Use
 
