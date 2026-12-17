@@ -74,6 +74,8 @@ profiles=/data/nix/var/nix/profiles
 mnt=/mnt/nixroot
 records=$mnt/etc/rach2
 store='' root='' loop='' top=''
+NL='
+'
 
 fail()
 {
@@ -296,7 +298,7 @@ restore_links()
         fi
     fi
     selected=$(readlink $profiles/system)
-    links $profiles 'system-*-link' > $BEFORE/now
+    generations > $BEFORE/now || fail "the generations of the system profile could not be read"
     while read -r name target; do
         [ "$target" = "$staged" ] && [ "$name" != "$selected" ] &&
             [ -z "$(saved profile "$name")" ] || continue
@@ -505,12 +507,65 @@ accept()
     sync
 }
 
+# generations: print `NAME TARGET` for each generation of the system profile,
+# a link system-N-link, and fail when one does not read; nothing before Nix
+# made the profiles. The links of another profile, such as system-backup-N-link
+# of system-backup, are not among them.
+generations()
+{
+    [ -d $profiles ] || return 0
+    names=$(ls -A $profiles) || return 1
+    while read -r n; do
+        g=${n#system-}
+        g=${g%-link}
+        [ "system-$g-link" = "$n" ] || continue
+        case $g in
+            '' | *[!0-9]*) continue ;;
+        esac
+        t=$(readlink "$profiles/$n") || return 1
+        echo "$n $t"
+    done << EOF
+$names
+EOF
+}
+
+# selection: print the store path of each generation that something selects:
+# a pin, the system profile, the running or the booted system, or a record.
+# Fail when any of it does not read, since what it selects would be expired.
+# A name that its directory lists is there, also when its inode does not read
+# and [ -e ] and [ -L ] are false.
+selection()
+{
+    [ -s /etc/rach2/generation ] || return 1
+    names=$(ls -A $pins) || return 1
+    while read -r n; do
+        [ -z "$n" ] || readlink "$pins/$n" || return 1
+    done << EOF
+$names
+EOF
+    readlink -f $profiles/system && readlink -f /run/current-system || return 1
+    names=$(ls -A /etc/rach2) || return 1
+    while read -r n; do
+        case $n in
+            generation | generation.*) { cat "/etc/rach2/$n" && echo; } || return 1 ;;
+        esac
+    done << EOF
+$names
+EOF
+    names=$(ls -A /run) || return 1
+    case $NL$names$NL in
+        *"${NL}booted-system$NL"*) readlink -f /run/booted-system || return 1 ;;
+    esac
+}
+
 # collect: expire each generation of the system profile that is neither the
-# profile's own nor the running system nor pinned or recorded as running,
-# candidate, fallback or previous, have Nix remove the store paths that no
-# root reaches, and remove what a release or an interrupted one left. The
-# accounts' profiles stay, and so do the paths that a program has open. It
-# holds the lock of rach2-generation, whose records it reads.
+# profile's own nor the running or the booted system nor pinned or recorded as
+# running, candidate, fallback or previous, have Nix remove the store paths
+# that no root reaches, and remove what a release or an interrupted one left.
+# Nothing is expired when what selects a generation does not read whole. The
+# other profiles and the accounts' profiles stay, and so do the paths that a
+# program has open. It holds the lock of rach2-generation, whose records it
+# reads.
 collect()
 {
     on_data
@@ -518,16 +573,15 @@ collect()
     wasi=$(df -Pi /data | awk 'NR == 2 { print $4 }')
     { exec 9> /run/rach2-generation.lock && flock 9; } || fail "the generations could not be locked"
     mkdir -p $STAGE || fail "$STAGE could not be made"
-    { [ -s /etc/rach2/generation ] && links $pins '*' | cut -d ' ' -f 2 > $STAGE/selected &&
-        readlink -f $profiles/system >> $STAGE/selected &&
-        readlink -f /run/current-system >> $STAGE/selected; } || fail "what is selected could not be read"
-    for f in /etc/rach2/generation /etc/rach2/generation.*; do
-        ! there "$f" || cat "$f" >> $STAGE/selected || fail "the record ${f##*/} does not read"
-    done
-    readlink -f /run/booted-system >> $STAGE/selected
-    links $profiles 'system-*-link' > $STAGE/now
+    selection > $STAGE/selected || fail "what is selected could not be read"
+    generations > $STAGE/now || fail "the generations of the system profile could not be read"
     while read -r name target; do
-        ! grep -qxF "$target" $STAGE/selected || continue
+        grep -qxF "$target" $STAGE/selected
+        case $? in
+            0) continue ;;
+            1) ;;
+            *) fail "what is selected could not be read again" ;;
+        esac
         rm -f "$profiles/${name:?}" || fail "the profile's link $name could not be removed"
         echo "nixstage: expired $name, $target"
     done < $STAGE/now
