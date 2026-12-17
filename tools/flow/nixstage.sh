@@ -367,14 +367,43 @@ saved()
     awk -v n="$2" '$1 == n { print $2 }' "$BEFORE/$1" || fail "$BEFORE/$1 does not read"
 }
 
-# record FILE: print the one line of the record FILE, or nothing when its
-# directory does not list it; end when it is listed and does not read.
+# record FILE: print the store path that the record FILE names, or nothing
+# when its directory does not list it; end when it is listed and does not
+# read, or is not one store path and its newline as nix-init(8) reads it, byte
+# for byte, since `exchange` would write it as the fallback. A NUL byte, which
+# the shell drops from what a command prints, is read as a space, which no
+# store path has.
 record()
 {
     if listed "${1%/*}" "${1##*/}"; then
-        r=$(cat "$1") || fail "the record $1 does not read"
+        r=$(tr '\0' ' ' < "$1" && echo .) || fail "the record $1 does not read"
+        r=${r%.}
+        case $r in
+            *"$NL") r=${r%"$NL"} ;;
+            *) r= ;;
+        esac
+        store_path "$r" || fail "the record $1 is not one store path and its newline"
         echo "$r"
     fi
+}
+
+# store_path PATH: succeed when PATH is a store path as nix-init(8) takes one:
+# /nix/store/, a hash of 32 characters of Nix's base-32 alphabet, a dash and a
+# name of 1 to 211 letters, digits and `+-._?=` that does not begin with a dot.
+store_path()
+{
+    base=${1#/nix/store/}
+    hash=${base%%-*}
+    rest=${base#*-}
+    [ "/nix/store/$hash-$rest" = "$1" ] && [ ${#hash} -eq 32 ] && [ ${#rest} -le 211 ] || return 1
+    case $hash in
+        *[!0123456789abcdfghijklmnpqrsvwxyz]*) return 1 ;;
+    esac
+    case $rest in
+        "" | .* | *[!0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+._?=-]*)
+            return 1
+            ;;
+    esac
 }
 
 # restore_records: put back the records of an image that was there before the
