@@ -16,6 +16,10 @@
 #   exchange   a cut left the image between its running record and the end
 #              of an exchange: the trial adopts the release's candidate, and
 #              `restore` puts back the exchange ended
+#   mark       a release fails after its mark and before its image, and
+#              another installation's image is put there: the next release
+#              keeps it, and replaces only an image of its own that it did
+#              not commit
 #
 # Usage: sh tools/flow/test_nixstage.sh [SCRIPT] [CASE ...]
 #
@@ -114,6 +118,7 @@ program "$w/bin/nix-store" << 'EOF' || exit 1
 EOF
 program "$w/bin/nix-env" << EOF || exit 1
 # -p PROFILE --set PATH: a generation of the profile system that selects PATH.
+mkdir -p "$profiles" || exit 1
 n=1
 while [ -L "$profiles/system-\$n-link" ]; do n=\$((n + 1)); done
 ln -s "\$4" "$profiles/system-\$n-link" && ln -sfn "system-\$n-link" "$profiles/.new" &&
@@ -314,7 +319,27 @@ case_exchange()
     ! selection | grep -q 'previous ' || why="$why the previous record or pin is back"
 }
 
-[ $# -gt 0 ] || set -- listing running saved published collected exchange
+case_mark()
+{
+    why=
+    machine
+    # The image cannot be written after the mark.
+    mkdir "$image.new" || exit 1
+    ! nixstage stage "$(sys t)" || why="stage passed with no room for the image"
+    grep -q 'did not arrive whole' "$w/log" || why="$why stage failed elsewhere: $(said)"
+    rmdir "$image.new" || exit 1
+    nixstage restore || why="restore failed: $(said)"
+    # As stage.sh makes one.
+    image_file "$image" "$(sys x)"
+    nixstage have || why="have failed: $(said)"
+    grep -qx 'image kept' "$w/log" || why="$why the next release replaces another installation's image"
+    [ -z "$why" ] || return
+    rm -f "$image" || exit 1
+    { nixstage stage "$(sys t)" && nixstage restore && nixstage have; } || { why="it failed: $(said)"; return; }
+    grep -qx 'image new' "$w/log" || why="the next release keeps the image of a release that did not commit it"
+}
+
+[ $# -gt 0 ] || set -- listing running saved published collected exchange mark
 for c; do
     case $c in
         listing) case_listing ;;
@@ -323,6 +348,7 @@ for c; do
         published) case_published ;;
         collected) case_collected ;;
         exchange) case_exchange ;;
+        mark) case_mark ;;
         *) echo "test_nixstage: no case $c" >&2 && exit 2 ;;
     esac
     verdict "$c" "$why"
