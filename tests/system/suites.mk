@@ -1985,7 +1985,12 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # logs, cut before and after its flushes with the writes after the last flush
 # kept in part, the saves and the loads of the operations after each write
 # too, and each cut judged by e2fsck -fn and the bytes of the synced files
-# under the names they had; and the next mount and a fill of a volume one such
+# under the names they had; files of up to 64 blocks cut or removed beside new
+# directories in one block group, in a phase for each way the kept frees are
+# made, and renames in one directory block for names the device has and has
+# not, each cut at every write with each write since the flush lost in turn,
+# and each volume judged again after the kernel's check at its mount; and the
+# next mount and a fill of a volume one such
 # cut left, which the kernel's check must repair; and on both architectures
 # the next mount of volumes that a stop in a directory's rename left with both
 # its names, or with the new name and the old `..`, also in a directory no
