@@ -17,7 +17,8 @@ The cases are the keys of CASES below, all by default. Each prints
 `containers: CASE: pass` or `containers: CASE: fail: WHY (DIR)`, and the
 status is 0 when all passed. A failed case's directory is kept, with its
 console in `console`; `--keep` keeps the others too. `--patient` is the
-systemd check's. Needs qemu-system-x86_64, qemu-img and e2fsck.
+systemd check's. Needs qemu-system-x86_64, qemu-img and e2fsck, which it
+finds where ../../../tools/setup/e2fsprogs_path.py looks, /usr/sbin among them.
 """
 
 import importlib.util
@@ -30,6 +31,11 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(REPO, "tools/setup"))
+import e2fsprogs_path  # noqa: E402  pylint: disable=wrong-import-position
+
+e2fsprogs_path.add()
 # Each case and the directory of its guest.sh.
 CASES = {"engine": "runtime/engine", "docker": "docker", "network": "network",
          "overlay": "overlay"}

@@ -9,16 +9,16 @@
  * SSH policy lines and server arguments, the environment it starts the
  * console's login with, its finding wpa_supplicant and wpa_cli where each
  * image with a Wi-Fi configuration stages them, its reading of the
- * mixer's and the backlights' kept files, and which stopped child it
- * continues.
+ * mixer's and the backlights' kept files, which stopped child it continues,
+ * and what its shutdown reads in /proc/diskstats.
  *
  * `utils/init.c` is included whole, as the metal build with the console
  * login, with fopen, dup2, unlink, fsync, open, mkdir, stat, rename, the
- * execs, fork, waitpid, reboot, kill, access and if_nametoindex replaced by
- * the functions below, so that a row can fail a call, send a signal at a
- * chosen point, see what a child did by its exit status, see whom init
- * signals, give init an image's files and a `wlan0`, and save the levels
- * under a scratch /var.
+ * execs, fork, waitpid, reboot, kill, sync, access and if_nametoindex
+ * replaced by the functions below, so that a row can fail a call, send a
+ * signal at a chosen point, see what a child did by its exit status, see
+ * whom init signals, give init an image's files and a `wlan0`, and save the
+ * levels under a scratch /var.
  */
 #define _GNU_SOURCE
 #include <unistd.h>
@@ -107,6 +107,11 @@ static pid_t policy_fork(void)
     }
     return pid;
 }
+
+/** init's sync, which its shutdown calls in a child: nothing, since no row
+ * waits for the host's disks. */
+static void policy_sync(void)
+{}
 
 /** init's waitpid: keep the worker's wait status in `Network_status`, which
  * tells whether it ended by a signal or by the reboot stand-in. */
@@ -348,6 +353,8 @@ static unsigned int policy_if_nametoindex(const char *name)
 #define execv          policy_execv
 #define execve         policy_execve
 #define fork           policy_fork
+#define _Fork          policy_fork
+#define sync           policy_sync
 #define waitpid        policy_waitpid
 #define reboot         policy_reboot
 #define sigtimedwait   policy_sigtimedwait
@@ -371,6 +378,8 @@ static unsigned int policy_if_nametoindex(const char *name)
 #undef fsync
 #undef execv
 #undef fork
+#undef _Fork
+#undef sync
 #undef waitpid
 #undef reboot
 #undef kill
@@ -622,6 +631,32 @@ static void login_case(const char *inherited)
     kept = getenv("LOGIN_TIMEOUT");
     check(inherited ? kept && strcmp(kept, inherited) == 0 : kept == NULL,
           "init's own environment keeps its LOGIN_TIMEOUT");
+}
+
+/**
+ * Require init's look at the disks, given `text` as /proc/diskstats and the
+ * time `now`, to count `done` transfers, and to note `now` as the last time
+ * one was done when `moved`, and as the last time one was under way when
+ * `busy`, leaving either time alone otherwise.
+ */
+static void disk_case(const char *text, long long now, unsigned long done, int moved, int busy,
+                      const char *name)
+{
+    long long was_moved = seen.moved, was_busy = seen.busy;
+    FILE *f = tmpfile();
+
+    if (!f || fputs(text, f) == EOF || fflush(f) != 0) {
+        exit(2);
+    }
+    diskstats = fileno(f);
+    disk_look(now);
+    check(seen.done == done && seen.moved == (moved ? now : was_moved) &&
+              seen.busy == (busy ? now : was_busy),
+          name);
+    diskstats = -1;
+    disk_look(now + 1);
+    check(seen.done == done && seen.moved == (moved ? now : was_moved), "no diskstats, no change");
+    fclose(f);
 }
 
 /**
@@ -995,6 +1030,15 @@ int main(void)
     for (i = 0; i < 3; i++) {
         sshd_signal_case(nullfd, logfd, signals[i]);
     }
+    disk_case("   3       0 disk0 10 0 80 4 5 0 40 8 0 12 12\n"
+              "   3       1 disk0p1 7 0 56 4 5 0 40 8 0 12 12\n",
+              1000, 27, 1, 0, "the transfers done of every disk are counted");
+    disk_case("   3       0 disk0 10 0 80 4 5 0 40 8 1 12 12\n"
+              "   3       1 disk0p1 7 0 56 4 5 0 40 8 1 12 12\n",
+              2000, 27, 0, 1, "a transfer under way is seen, and is none done");
+    disk_case("   3       0 disk0 10 0 80 4 6 0 48 9 2 12 12\n"
+              "   3       1 disk0p1 7 0 56 4 6 0 48 9 0 12 12\n",
+              3000, 29, 1, 1, "a write done and one under way are both seen");
     login_case(NULL);
     login_case("60");
     wifi_case("krffs/manifests/rach2-metal-disk.manifest", NULL,

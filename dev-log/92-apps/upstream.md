@@ -496,3 +496,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing. `tools/flow/nixcheck.sh` uses `terminate-user` as it ends, and no login follows it in a release before the restart.
 * Status: unreported.
 * Next: check systemd's main branch, try `session_set_user` after the class is set, then report it.
+
+## QEMU stops virtio-gpu's queue while it unmaps a blob
+
+* Project: QEMU 10.2.1, Ubuntu's binary package on the testing host; Rach2 keeps no source.
+* Fails: each `RESOURCE_UNMAP_BLOB` stops the device's control queue for 10 ms in the mean, for every context of the guest. `virtio_gpu_virgl_unmap_resource_blob` (`hw/display/virtio-gpu-virgl.c:143-188`) removes the blob's memory region, raises `renderer_blocked` and suspends the command, and goes on only once RCU has freed the region. A program that frees hundreds of mapped buffers waits for them one at a time, and so does every other program on the GPU.
+* Found: 2026-12-17, the testing host, milestone 92, task 6479, when cases of the Venus dEQP-VK fraction passed dEQP's limit of 30 s.
+* Reproduction: start QEMU with `virtio-vga-gl,venus=on,blob=on,hostmem=4G` and `-trace enable=virtio_gpu_cmd_res_unmap_blob`, and run the case A of the evidence on Venus in a guest; the trace gives each unmap twice, `finish_unmapping 0` and then 1, 2 to 33 ms apart.
+* Evidence: [`dev-log/92-apps/venus-timeouts.md`](venus-timeouts.md), with the times on Debian's Linux and Rach2.
+* Rach2: nothing in the kernel, which sends what Linux sends; `tests/graphics/runners/deqp.sh` no longer ends a case by the clock.
+* Status: unreported.
+* Next: read QEMU's master for a change to the unmap, and measure whether the wait is RCU's batching (`call_rcu_thread` in `util/rcu.c`) or a processor thread that is slow to pass a quiescent state.

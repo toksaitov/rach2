@@ -140,9 +140,10 @@ whoever runs the script.
 It needs `make ARCH=x86_64 rach2 build/x86_64/images/ext2cut-test.krffs`,
 qemu-system-x86_64, mke2fs, e2fsck and, for a shared attribute block,
 debugfs, and for `rename_i686` and `--arch i686` `make ARCH=i686 rach2
-build/images/ext2cut-test.krffs` and qemu-system-i386. QEMU's accelerator is
-the one RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG
-when not.
+build/images/ext2cut-test.krffs` and qemu-system-i386. It finds e2fsprogs
+where ../../../tools/setup/e2fsprogs_path.py looks, /usr/sbin among them.
+QEMU's accelerator is the one RACH2_QEMU_ACCEL names, or else KVM when
+/dev/kvm is there and TCG when not.
 """
 
 import lzma
@@ -159,11 +160,14 @@ import tempfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.join(REPO, "tools/setup"))
+import e2fsprogs_path  # noqa: E402  pylint: disable=wrong-import-position
 import replay  # noqa: E402  pylint: disable=wrong-import-position
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+e2fsprogs_path.add()
 # Each architecture's build directory and QEMU.
 ARCHES = {"i686": ("build", "qemu-system-i386"), "x86_64": ("build/x86_64", "qemu-system-x86_64")}
 SILENCE = 300

@@ -141,12 +141,19 @@ static void boot_bad(struct drive *d, struct etude_case *c)
     drive_wait_end(d);
 }
 
-/** Boot the installed root and see that the candidate's line started it. */
+/**
+ * Boot the installed root, see that the candidate's line started it, and
+ * power off. A boot cut here would leave the files of /var/run that init has
+ * just removed for e2fsck, and the restart after the next boot would be
+ * recovery's check in place of the installed root (bootctl(8), `booted`).
+ */
 static void boot_installed(struct drive *d, struct etude_case *c)
 {
     repair_login(d, c, "installed", REPAIR_NEWPASS);
     drive_send(d, "%s", "grep -q rach2.slot=candidate /proc/cmdline && echo CANDI\"\"DATE");
     drive_expect(d, "CANDIDATE");
+    drive_send(d, "%s", "poweroff");
+    drive_wait_end(d);
 }
 
 /**

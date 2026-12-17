@@ -81,6 +81,13 @@ import subprocess
 import sys
 import zlib
 
+sys.dont_write_bytecode = True
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.join(REPO, "tools/setup"))
+import e2fsprogs_path  # noqa: E402  pylint: disable=wrong-import-position
+
+e2fsprogs_path.add()
 LOG_FLUSH = 1
 LOG_FUA = 2
 LOG_DISCARD = 4

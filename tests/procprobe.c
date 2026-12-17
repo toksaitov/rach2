@@ -2019,14 +2019,27 @@ static void loop_drain_rows(void)
     }
 }
 
+/** Whether the /proc/sys file `name` takes `text`, a digit and a newline,
+ * and reads it back. */
+static int takes_digit(const char *name, const char *text)
+{
+    char back[8];
+
+    return write_file(name, text, 2) == 2 && slurp(name, back, (int)sizeof(back)) == 2 &&
+           back[0] == text[0] && back[1] == '\n';
+}
+
 /** /proc/sys/kernel/hostname takes a write as sethostname does, the text
  * before its newline; /proc/version gives the kernel's name and release; and
- * net/ipv4/ip_forward takes 0 and refuses forwarding, which the stack does
- * not do, with EINVAL. The host name is put back. */
+ * net/ipv4/ip_forward takes 1 and 0 and reads each back, as Linux's
+ * devinet_sysctl_forward does. The host name and ip_forward are put back,
+ * since a new network namespace copies the first one's ip_forward and a
+ * later probe in the same boot reads it there. */
 static void sysctl_rows(void)
 {
-    static char old[80];
+    static char old[80], fwd[8];
     int was = slurp("/proc/sys/kernel/hostname", old, (int)sizeof(old));
+    int was_fwd = slurp("/proc/sys/net/ipv4/ip_forward", fwd, (int)sizeof(fwd));
     int n;
 
     check("hostname-write",
@@ -2044,9 +2057,12 @@ static void sysctl_rows(void)
               buf[n - 1] == '\n',
           "/proc/version gives the kernel's name and release, as uname does");
     check("ip-forward",
-          write_file("/proc/sys/net/ipv4/ip_forward", "0\n", 2) == 2 &&
-              write_file("/proc/sys/net/ipv4/ip_forward", "1\n", 2) == -EINVAL,
-          "/proc/sys/net/ipv4/ip_forward takes 0 and refuses 1 with EINVAL");
+          was_fwd == 2 && takes_digit("/proc/sys/net/ipv4/ip_forward", "1\n") &&
+              takes_digit("/proc/sys/net/ipv4/ip_forward", "0\n"),
+          "/proc/sys/net/ipv4/ip_forward takes 1 and 0 and reads each back");
+    if (was_fwd > 1) {
+        write_file("/proc/sys/net/ipv4/ip_forward", fwd, was_fwd);
+    }
     panic_rows();
     sysctl_int_rows();
     sysctl_handler_rows();

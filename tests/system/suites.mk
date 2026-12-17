@@ -2372,9 +2372,11 @@ $(BUS_ROOTS): $(ARCH_CASE_DIR)/bus/%.disk: krffs/manifests/disk-test.manifest \
 # next writable mount and its check first, then the host's e2fsck -fn and the
 # sentinel files, against the same volume powered off in order; and one
 # stopped at the end of an rm -rf of a tree, which the check must mount
-# writable and e2fsck -fy repair clean. They are the machine cases of
-# tests/cases/machine.ext2stop.json, which etude runs, and have no target
-# here.
+# writable and e2fsck -fy repair clean; and init's shutdown on a slow disk,
+# under a program that saves a file at SIGTERM and under processes that hold
+# removed files, and on a disk whose writes never return. They are the machine
+# cases of tests/cases/machine.ext2stop.json, which etude runs, and have no
+# target here.
 # `tests/run grow`: a 1 GiB ext2 root grown by `growroot` on the recovery
 # system to a partition the size of the installed machine's disk, its
 # writes checked against the grow set, a grow stopped in resize2fs and

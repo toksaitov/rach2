@@ -12,6 +12,8 @@ recovery 7
 e2fsck 8
 mount 8
 netup 8
+loopctl 8
+published-keys 8
 man 1
 loadkeys 1
 setleds 1

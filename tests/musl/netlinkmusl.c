@@ -35,7 +35,9 @@
  * through the gateway; and a neighbour set by hand as permanent is in
  * /proc/net/arp with the flags 0x6, in lowercase hexadecimal, until it is
  * forgotten. A netlink protocol the kernel does not have fails with
- * EPROTONOSUPPORT.
+ * EPROTONOSUPPORT. The TUN's default route replaces the first link's, and
+ * the probe sets the first link's back once the TUN is gone, so that the
+ * probes after it in one boot, as selfbuild runs them, find the route.
  *
  * Given `machine=native` (tests/native/Readme.md), it leaves out the changes,
  * since they take away the address and the route of
@@ -576,6 +578,28 @@ static int address_changes(int fd)
 }
 
 /**
+ * Put in `body`, of at least 28 bytes, the request of the first link's
+ * default route through SLIRP's gateway. Returns its length.
+ */
+static int first_default_route(char *body)
+{
+    unsigned char rtm[12]; /* struct rtmsg: family, dst_len, src_len, tos, table, ... type */
+    struct in_addr gw;
+    unsigned int oif = (unsigned int)first_index;
+    int len = sizeof rtm;
+
+    gw.s_addr = inet_addr("10.0.2.2");
+    memset(rtm, 0, sizeof rtm);
+    rtm[0] = AF_INET;
+    rtm[4] = RT_TABLE_MAIN;
+    rtm[7] = RTN_UNICAST;
+    memcpy(body, rtm, sizeof rtm);
+    attr32(body, &len, RTA_GATEWAY, &gw);
+    attr32(body, &len, RTA_OIF, &oif);
+    return len;
+}
+
+/**
  * Check the default route through SLIRP's gateway, which the address's
  * removal may have taken with it, set and removed and set again; the link set
  * up; and the errors for an MTU of 9000 and for forgetting a neighbour the
@@ -584,24 +608,15 @@ static int address_changes(int fd)
 static int route_changes(int fd)
 {
     char body[48];
-    unsigned char rtm[12]; /* struct rtmsg: family, dst_len, src_len, tos, table, ... type */
     unsigned char ndm[12]; /* struct ndmsg: family, padding, then the index at 4 */
     struct ifinfomsg ifi;
-    struct in_addr gw, net, other;
-    unsigned int oif = (unsigned int)first_index, mtu = 9000;
+    struct in_addr net, other;
+    unsigned int mtu = 9000;
     int len;
 
-    gw.s_addr = inet_addr("10.0.2.2");
     net.s_addr = inet_addr("10.99.0.0");
     other.s_addr = inet_addr("10.0.2.99");
-    memset(rtm, 0, sizeof rtm);
-    rtm[0] = AF_INET;
-    rtm[4] = RT_TABLE_MAIN;
-    rtm[7] = RTN_UNICAST;
-    memcpy(body, rtm, sizeof rtm);
-    len = sizeof rtm;
-    attr32(body, &len, RTA_GATEWAY, &gw);
-    attr32(body, &len, RTA_OIF, &oif);
+    len = first_default_route(body);
     (void)ask(fd, RTM_DELROUTE, 0, 43, body, len);
     if (ask(fd, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, 44, body, len) != 0 ||
         ask(fd, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, 45, body, len) != -EEXIST) {
@@ -1338,14 +1353,16 @@ static const char *tun_broadcast(int fd, int tun, int s, int index, const char *
 }
 
 /** Check a TUN's IPv4 peer, link and default routes, and a packet socket
- * send. Close the descriptor on every exit to remove the interface. */
+ * send. Close the descriptor on every exit to remove the interface, and set
+ * back the first link's default route, which the TUN's replaced, as `ip route
+ * replace` does on Linux, and took away with it. */
 static int tun_changes(int fd)
 {
     struct ifreq ifr;
     struct ifaddrmsg ifa = {AF_INET, 24, 0, 0, 0};
     struct in_addr local = {inet_addr("192.0.2.1")};
     struct in_addr peer = {inet_addr("198.51.100.2")};
-    char body[sizeof(ifa) + 16];
+    char body[sizeof(ifa) + 16], route[48];
     int tun = -1, s = -1, index, len, rc;
     const char *failure = "make tunprob and set it up";
 
@@ -1413,6 +1430,10 @@ out:
     }
     if (s >= 0) {
         close(s);
+    }
+    len = first_default_route(route);
+    if (ask(fd, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, 103, route, len) != 0 && rc == 0) {
+        rc = fail("RTM_NEWROUTE did not set the first link's default route back");
     }
     return rc;
 }
