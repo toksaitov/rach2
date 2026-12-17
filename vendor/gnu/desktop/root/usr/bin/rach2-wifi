@@ -1,10 +1,13 @@
 #!/usr/bin/python3
 # The Wi-Fi window: the networks in range, the one in use, and buttons to
-# join one, asking its passphrase, to forget one and to scan again. It asks
-# rach2-desktop-helper on the system bus, which runs wifi(1) as root for
-# the account at the screen.
+# join one, asking its passphrase, to forget one and to scan again, in the
+# session's English, Russian or Kyrgyz. It asks root's helper of the desktop
+# on the system bus, which runs wifi(1) as root for the account at the
+# screen: rach2-desktop-helper on the GNU root, rach2-wifi-helper on the
+# installed NixOS system.
 """rach2-wifi: join and forget Wi-Fi networks."""
 
+import os
 import re
 import sys
 
@@ -15,9 +18,178 @@ from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
 # A line of `wifi scan`: the name, its signal, its channel and its protection.
 LINE = re.compile(r"^(.*?)\s+(-?\d+) dBm\s+(\d+)\s\s(.*)$")
-ENTERPRISE = ("Join an enterprise network once from a terminal, with\n\n    wifi connect NAME\n\n"
+ENTERPRISE = ("Join an enterprise network once from a terminal, as root, with\n\n    wifi connect {0}\n\n"
               "which asks the identity and shows the server's certificate. "
               "After that it is known and joins by itself.")
+
+# What wifi(1) and the helpers say, which the window shows in its own words:
+# a pattern of a line, with its "wifi: " taken off, and the window's English,
+# in which {0} and {1} are the pattern's groups. A line that no pattern
+# matches is shown as it came.
+SAID = (
+    (r"(?:already )?connected to (.+)", "Connected to {0}"),
+    (r"not connected \((.+)\)", "Not connected ({0})"),
+    (r"forgot (.+)", "Forgot {0}"),
+    (r"(.+): the network refused the passphrase", "{0}: the network refused the passphrase"),
+    (r"(.+): the network refused the identity or password", "{0}: the network refused the identity or password"),
+    (r"(.+): the connection failed \((.+)\)", "{0}: the connection failed ({1})"),
+    (r"(.+): the access point refused the station \(status (.+)\)",
+     "{0}: the access point refused the connection (status {1})"),
+    (r"(.+): the network did not answer", "{0}: the network did not answer"),
+    (r"(.+): no such network in range; .*", "{0}: the network is not in range"),
+    (r"(.+): no such known network", "{0}: the network is not known"),
+    (r"(.+): its protection, (.+), is not supported", "{0}: its protection, {1}, is not supported"),
+    (r"(.+): the network could not be saved, and is not kept", "{0}: the network could not be saved"),
+    (r"a passphrase is 8 to 63 printable characters, or 64 hex digits",
+     "A passphrase has 8 to 63 characters, or 64 hex digits"),
+    (r"cannot reach wpa_supplicant at .*", "Wi-Fi is not running: wpa_supplicant does not answer"),
+    (r"the caller is not at the screen", "Wi-Fi can be changed only at the machine's own screen"),
+    (r"no answer in time", "No answer in time"),
+)
+# The end wifi(1) gives the failure of a new network, which it then removes.
+NOT_KEPT = "; the network is not kept"
+
+# The window's words in Russian and Kyrgyz, by their English.
+WORDS = {
+    "ru": {
+        "Asking...": "Запрос...",
+        "Network": "Сеть",
+        "Signal": "Сигнал",
+        "Protection": "Защита",
+        "Scan": "Искать",
+        "Forget": "Забыть",
+        "Connect": "Подключиться",
+        "Cancel": "Отмена",
+        "Show it": "Показать",
+        "open": "открытая",
+        "enterprise": "корпоративная",
+        "other": "другая",
+        "known": "известная",
+        "in use": "подключена",
+        "No answer": "Нет ответа",
+        "No network is in range.": "Поблизости нет сетей.",
+        "Scanning...": "Поиск сетей...",
+        "Passphrase of {0}": "Пароль сети {0}",
+        "Connecting to {0}...": "Подключение к {0}...",
+        "Forgetting {0}...": "Удаление {0}...",
+        "The network service does not answer: {0}": "Служба сети не отвечает: {0}",
+        "The system bus does not answer: {0}": "Системная шина не отвечает: {0}",
+        ENTERPRISE: ("К корпоративной сети подключитесь один раз из терминала, от имени root:\n\n"
+                     "    wifi connect {0}\n\n"
+                     "Команда спросит имя пользователя и покажет сертификат сервера. "
+                     "После этого сеть известна и подключается сама."),
+        "Connected to {0}": "Подключено к {0}",
+        "Not connected ({0})": "Не подключено ({0})",
+        "Forgot {0}": "Сеть {0} забыта",
+        "{0}: the network refused the passphrase": "{0}: сеть не приняла пароль",
+        "{0}: the network refused the identity or password": "{0}: сеть не приняла имя пользователя или пароль",
+        "{0}: the connection failed ({1})": "{0}: подключиться не удалось ({1})",
+        "{0}: the access point refused the connection (status {1})":
+            "{0}: точка доступа отказала в подключении (код {1})",
+        "{0}: the network did not answer": "{0}: сеть не ответила",
+        "{0}: the network is not in range": "{0}: этой сети нет поблизости",
+        "{0}: the network is not known": "{0}: эта сеть не известна",
+        "{0}: its protection, {1}, is not supported": "{0}: её защита, {1}, не поддерживается",
+        "{0}: the network could not be saved": "{0}: сеть не удалось сохранить",
+        "A passphrase has 8 to 63 characters, or 64 hex digits":
+            "Пароль: от 8 до 63 символов или 64 шестнадцатеричные цифры",
+        "Wi-Fi is not running: wpa_supplicant does not answer": "Wi-Fi не работает: wpa_supplicant не отвечает",
+        "Wi-Fi can be changed only at the machine's own screen": "Wi-Fi меняют только за экраном самого компьютера",
+        "No answer in time": "Ответа нет",
+        NOT_KEPT: "; сеть не сохранена",
+    },
+    "ky": {
+        "Asking...": "Суралууда...",
+        "Network": "Тармак",
+        "Signal": "Сигнал",
+        "Protection": "Коргоо",
+        "Scan": "Издөө",
+        "Forget": "Унутуу",
+        "Connect": "Туташуу",
+        "Cancel": "Жокко чыгаруу",
+        "Show it": "Көрсөтүү",
+        "open": "ачык",
+        "enterprise": "корпоративдик",
+        "other": "башка",
+        "known": "белгилүү",
+        "in use": "туташкан",
+        "No answer": "Жооп жок",
+        "No network is in range.": "Жакын жерде тармак жок.",
+        "Scanning...": "Тармактар изделүүдө...",
+        "Passphrase of {0}": "{0} тармагынын сырсөзү",
+        "Connecting to {0}...": "{0} тармагына туташууда...",
+        "Forgetting {0}...": "{0} унутулууда...",
+        "The network service does not answer: {0}": "Тармак кызматы жооп бербей жатат: {0}",
+        "The system bus does not answer: {0}": "Системалык шина жооп бербей жатат: {0}",
+        ENTERPRISE: ("Корпоративдик тармакка терминалдан root катары бир жолу туташыңыз:\n\n"
+                     "    wifi connect {0}\n\n"
+                     "Буйрук колдонуучунун атын сурап, сервердин сертификатын көрсөтөт. "
+                     "Андан кийин тармак белгилүү болуп, өзү туташат."),
+        "Connected to {0}": "{0} тармагына туташкан",
+        "Not connected ({0})": "Туташкан жок ({0})",
+        "Forgot {0}": "{0} унутулду",
+        "{0}: the network refused the passphrase": "{0}: тармак сырсөздү кабыл алган жок",
+        "{0}: the network refused the identity or password":
+            "{0}: тармак колдонуучунун атын же сырсөздү кабыл алган жок",
+        "{0}: the connection failed ({1})": "{0}: туташуу ишке ашкан жок ({1})",
+        "{0}: the access point refused the connection (status {1})":
+            "{0}: кирүү чекити туташууга уруксат берген жок (код {1})",
+        "{0}: the network did not answer": "{0}: тармак жооп берген жок",
+        "{0}: the network is not in range": "{0}: бул тармак жакын жерде жок",
+        "{0}: the network is not known": "{0}: бул тармак белгилүү эмес",
+        "{0}: its protection, {1}, is not supported": "{0}: анын коргоосу, {1}, колдоого алынбайт",
+        "{0}: the network could not be saved": "{0}: тармакты сактоо мүмкүн болгон жок",
+        "A passphrase has 8 to 63 characters, or 64 hex digits":
+            "Сырсөз 8ден 63кө чейин белгиден же 64 он алтылык цифрадан турат",
+        "Wi-Fi is not running: wpa_supplicant does not answer": "Wi-Fi иштебей жатат: wpa_supplicant жооп бербейт",
+        "Wi-Fi can be changed only at the machine's own screen": "Wi-Fi компьютердин өз экранынан гана өзгөртүлөт",
+        "No answer in time": "Жооп келген жок",
+        NOT_KEPT: "; тармак сакталган жок",
+    },
+}
+
+
+def language():
+    """Return the words of the first of the session's languages that has
+    them, in the order gettext reads LANGUAGE, LC_ALL, LC_MESSAGES and LANG,
+    or an empty table for English."""
+    names = os.environ.get("LANGUAGE", "").split(":")
+    names += [os.environ.get(v, "") for v in ("LC_ALL", "LC_MESSAGES", "LANG")]
+    for name in names:
+        code = re.split(r"[_.@]", name)[0]
+        if code in WORDS:
+            return WORDS[code]
+        if code == "en":
+            break
+    return {}
+
+
+CHOSEN = language()
+
+
+def tr(text, *args):
+    """Return the window's English `text` in the session's language, its
+    {0} and {1} filled with `args`."""
+    return CHOSEN.get(text, text).format(*args)
+
+
+def say(text):
+    """Return what wifi(1) or a helper said in `text` in the session's
+    language, line by line, without wifi(1)'s prompt of the passphrase."""
+    lines = []
+    for line in text.split("\n"):
+        line = re.sub(r"^(?:Passphrase: )?(?:wifi: )?", "", line.strip())
+        tail = ""
+        if line.endswith(NOT_KEPT):
+            line, tail = line[:-len(NOT_KEPT)], tr(NOT_KEPT)
+        for pattern, words in SAID:
+            m = re.fullmatch(pattern, line)
+            if m:
+                line = tr(words, *m.groups())
+                break
+        if line:
+            lines.append(line + tail)
+    return "\n".join(lines)
 
 
 class Window(Gtk.Window):
@@ -29,13 +201,16 @@ class Window(Gtk.Window):
         self.set_default_size(560, 420)
         self.set_border_width(12)
         self.bus = None
+        self.current = None
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.add(box)
-        self.status = Gtk.Label(xalign=0, label="Asking...")
+        self.status = Gtk.Label(xalign=0, label=tr("Asking..."))
         box.pack_start(self.status, False, False, 0)
-        self.store = Gtk.ListStore(str, str, str, str, bool)
+        # The name, the signal, the protection as wifi(1) names it, whether
+        # the network is known, and the protection and the mark shown.
+        self.store = Gtk.ListStore(str, str, str, bool, str, str)
         self.view = Gtk.TreeView(model=self.store)
-        for i, title in enumerate(("Network", "Signal", "Protection", "")):
+        for i, title in ((0, tr("Network")), (1, tr("Signal")), (4, tr("Protection")), (5, "")):
             column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=i)
             column.set_expand(i == 0)
             self.view.append_column(column)
@@ -48,9 +223,9 @@ class Window(Gtk.Window):
         self.note = Gtk.Label(xalign=0, wrap=True, max_width_chars=70)
         box.pack_start(self.note, False, False, 0)
         row = Gtk.Box(spacing=8)
-        self.scan_button = Gtk.Button(label="Scan")
-        self.forget_button = Gtk.Button(label="Forget")
-        self.join_button = Gtk.Button(label="Connect")
+        self.scan_button = Gtk.Button(label=tr("Scan"))
+        self.forget_button = Gtk.Button(label=tr("Forget"))
+        self.join_button = Gtk.Button(label=tr("Connect"))
         self.join_button.get_style_context().add_class("suggested-action")
         self.scan_button.connect("clicked", lambda *_: self.scan())
         self.forget_button.connect("clicked", lambda *_: self.forget())
@@ -65,12 +240,17 @@ class Window(Gtk.Window):
         self.scan()
 
     def call(self, method, args, done, wait):
-        """Ask the helper for `method` and give `done` (ok, text)."""
+        """Ask the helper for `method` and give `done` (ok, text), the text
+        as the helper gave it, in English."""
         def answered(bus, result):
             try:
                 ok, text = bus.call_finish(result).unpack()
             except GLib.Error as e:
-                ok, text = False, "The network service does not answer: %s" % e.message
+                if Gio.DBusError.get_remote_error(e) == "org.freedesktop.DBus.Error.AccessDenied":
+                    Gio.DBusError.strip_remote_error(e)
+                    ok, text = False, e.message
+                else:
+                    ok, text = False, tr("The network service does not answer: {0}", e.message)
             done(ok, text)
 
         try:
@@ -79,7 +259,7 @@ class Window(Gtk.Window):
             self.bus.call("org.rach2.Desktop", "/org/rach2/Desktop", "org.rach2.Desktop.Wifi", method, args,
                           GLib.VariantType("(bs)"), Gio.DBusCallFlags.NONE, wait * 1000, None, answered)
         except GLib.Error as e:
-            done(False, "The system bus does not answer: %s" % e.message)
+            done(False, tr("The system bus does not answer: {0}", e.message))
 
     def work(self, text):
         """Show `text` while a request runs, or end it with None."""
@@ -93,18 +273,27 @@ class Window(Gtk.Window):
         chosen = self.chosen()
         self.scan_button.set_sensitive(not self.busy)
         self.join_button.set_sensitive(not self.busy and chosen is not None)
-        self.forget_button.set_sensitive(not self.busy and chosen is not None and chosen[4])
+        self.forget_button.set_sensitive(not self.busy and chosen is not None and chosen[3])
 
     def chosen(self):
         """Return the selected row or None."""
         model, it = self.view.get_selection().get_selected()
         return None if it is None else list(model[it])
 
+    def mark(self):
+        """Mark the network in use and the known ones."""
+        for row in self.store:
+            row[5] = tr("in use") if row[0] == self.current else tr("known") if row[3] else ""
+
     def refresh_status(self):
         """Show the network in use."""
         def done(_ok, text):
             line = text.partition("\n")[0]
-            self.status.set_text(line[:1].upper() + line[1:] if line else "No answer")
+            m = re.fullmatch(r"(?:wifi: )?connected to (.+)", line)
+            self.current = m.group(1) if m else None
+            line = say(line)
+            self.status.set_text(line[:1].upper() + line[1:] if line else tr("No answer"))
+            self.mark()
         self.call("Status", None, done, 30)
 
     def scan(self, note=""):
@@ -113,6 +302,7 @@ class Window(Gtk.Window):
             self.work(None)
             self.store.clear()
             if not ok:
+                text = say(text)
                 self.note.set_text(note + "\n" + text if note else text)
                 return
             for line in text.split("\n")[1:]:
@@ -121,25 +311,26 @@ class Window(Gtk.Window):
                     tail = m.group(4)
                     known = tail.endswith("known")
                     protection = re.sub(r"[ ,]*known$", "", tail)
-                    self.store.append([m.group(1), m.group(2) + " dBm", protection, "known" if known else "", known])
-            self.note.set_text(note or ("" if len(self.store) else "No network is in range."))
+                    self.store.append([m.group(1), m.group(2) + " dBm", protection, known, tr(protection), ""])
+            self.mark()
+            self.note.set_text(note or ("" if len(self.store) else tr("No network is in range.")))
             self.sensitive()
 
-        self.work(note or "Scanning...")
+        self.work(note or tr("Scanning..."))
         self.refresh_status()
         self.call("Scan", None, done, 60)
 
     def ask(self, name):
         """Return the passphrase the user types for `name`, or None."""
         dialog = Gtk.Dialog(title="Wi-Fi", transient_for=self, modal=True)
-        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Connect", Gtk.ResponseType.OK)
+        dialog.add_buttons(tr("Cancel"), Gtk.ResponseType.CANCEL, tr("Connect"), Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.OK)
         area = dialog.get_content_area()
         area.set_border_width(14)
         area.set_spacing(10)
-        area.add(Gtk.Label(xalign=0, label="Passphrase of %s" % name))
+        area.add(Gtk.Label(xalign=0, label=tr("Passphrase of {0}", name)))
         entry = Gtk.Entry(visibility=False, activates_default=True, width_chars=32)
-        show = Gtk.CheckButton(label="Show it")
+        show = Gtk.CheckButton(label=tr("Show it"))
         show.connect("toggled", lambda b: entry.set_visibility(b.get_active()))
         area.add(entry)
         area.add(show)
@@ -153,11 +344,11 @@ class Window(Gtk.Window):
         row = self.chosen()
         if row is None or self.busy:
             return
-        name, protection, known = row[0], row[2], row[4]
+        name, protection, known = row[0], row[2], row[3]
         passphrase = ""
         if not known:
             if "enterprise" in protection:
-                self.note.set_text(ENTERPRISE.replace("NAME", name))
+                self.note.set_text(tr(ENTERPRISE, name))
                 return
             if protection != "open":
                 passphrase = self.ask(name)
@@ -165,9 +356,9 @@ class Window(Gtk.Window):
                     return
 
         def done(ok, text):
-            self.scan("" if ok else text)
+            self.scan("" if ok else say(text))
 
-        self.work("Connecting to %s..." % name)
+        self.work(tr("Connecting to {0}...", name))
         self.call("Connect", GLib.Variant("(ss)", (name, passphrase)), done, 120)
 
     def forget(self):
@@ -177,9 +368,9 @@ class Window(Gtk.Window):
             return
 
         def done(ok, text):
-            self.scan("" if ok else text)
+            self.scan("" if ok else say(text))
 
-        self.work("Forgetting %s..." % row[0])
+        self.work(tr("Forgetting {0}...", row[0]))
         self.call("Forget", GLib.Variant("(s)", (row[0],)), done, 30)
 
 

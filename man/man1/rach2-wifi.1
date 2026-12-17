@@ -1,4 +1,4 @@
-.Dd December 15, 2026
+.Dd December 17, 2026
 .Dt RACH2-WIFI 1
 .Os
 .Sh NAME
@@ -11,19 +11,42 @@
 is the Wi-Fi window of the desktop, which the panel's Wi-Fi button and
 the settings open.
 It lists the networks in range with their signal and protection, marks
-the known ones, and shows the network in use.
+the one in use and the known ones, and shows the network in use above the
+list.
 Connect joins the chosen network and asks the passphrase of a new
 personal one; Forget removes a known one; Scan lists again.
+A join that fails says why under the list, as a passphrase the network
+refused.
+.Pp
+The window speaks English, Russian or Kyrgyz, the first of them that
+.Ev LANGUAGE ,
+.Ev LC_ALL ,
+.Ev LC_MESSAGES
+or
+.Ev LANG
+names, and shows in that language what
+.Xr wifi 1
+says.
 .Pp
 The window runs no command itself.
-It asks root's helper of the desktop,
-.Pa /usr/libexec/rach2-desktop-helper ,
-on the system bus, which runs
+It asks root's helper of the desktop on the system bus, under the name
+.Ql org.rach2.Desktop ,
+which runs
 .Xr wifi 1
-for root, for the login window and for the account logged in at the screen,
-and refuses every other caller.
+as root for the account at the screen and refuses every other caller.
+On the GNU root the helper is
+.Pa /usr/libexec/rach2-desktop-helper ,
+which serves root, the login window and the account logged in at the
+screen.
+On the installed NixOS system it is
+.Nm rach2-wifi-helper ,
+which the bus starts at the first call, and which serves root and the
+account whose session is the active one on seat0, the machine's own
+screen and keyboard.
+A session over SSH or the remote desktop has no seat, and its call is
+refused.
 .Pp
-A new enterprise network is joined once from a terminal, with
+A new enterprise network is joined once from a terminal as root, with
 .Ql wifi connect ,
 which asks its identity and shows the server's certificate to trust;
 after that the window joins it as any known network.

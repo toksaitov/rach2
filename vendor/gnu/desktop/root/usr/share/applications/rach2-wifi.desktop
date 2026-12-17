@@ -2,7 +2,10 @@
 Type=Application
 Name=Wi-Fi
 Comment=Join and forget Wi-Fi networks
+Comment[ru]=Подключение к сетям Wi-Fi
+Comment[ky]=Wi-Fi тармактарына туташуу
 Exec=rach2-wifi
 Icon=network-wireless
 Terminal=false
 Categories=Settings;Network;X-XFCE-SettingsDialog;X-XFCE-HardwareSettings;
+Keywords=wifi;wireless;network;сеть;тармак;
