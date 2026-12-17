@@ -13,6 +13,9 @@
 #   collected  somebody collects Nix's garbage after the trial, which took
 #              the pins of the old candidate and fallback: they are kept, and
 #              `restore` puts back all that was selected
+#   exchange   a cut left the image between its running record and the end
+#              of an exchange: the trial adopts the release's candidate, and
+#              `restore` puts back the exchange ended
 #
 # Usage: sh tools/flow/test_nixstage.sh [SCRIPT] [CASE ...]
 #
@@ -295,7 +298,23 @@ case_collected()
     done
 }
 
-[ $# -gt 0 ] || set -- listing running saved published collected
+case_exchange()
+{
+    why=
+    installed
+    # A cut in the adoption of b, after its record and before its fallback's.
+    { sys a > "$(fs)/etc/rach2/generation.previous" && sys b > "$(fs)/etc/rach2/generation" &&
+        ln -sfn "$(sys a)" "$pins/previous" && ln -sfn "$(sys b)" "$pins/running"; } || exit 1
+    { nixstage stage "$(sys t)" && trial; } || { why="the trial failed: $(said)"; return; }
+    why=$(has "$(selection)" "generation $(sys t)" "generation.fallback $(sys b)")
+    [ -z "$why" ] || return
+    nixstage restore || { why="restore failed: $(said)"; return; }
+    why=$(has "$(selection)" "generation $(sys b)" "generation.fallback $(sys a)" \
+        "gcroots/rach2/running $(sys b)" "gcroots/rach2/fallback $(sys a)")
+    ! selection | grep -q 'previous ' || why="$why the previous record or pin is back"
+}
+
+[ $# -gt 0 ] || set -- listing running saved published collected exchange
 for c; do
     case $c in
         listing) case_listing ;;
@@ -303,6 +322,7 @@ for c; do
         saved) case_saved ;;
         published) case_published ;;
         collected) case_collected ;;
+        exchange) case_exchange ;;
         *) echo "test_nixstage: no case $c" >&2 && exit 2 ;;
     esac
     verdict "$c" "$why"
