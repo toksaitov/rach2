@@ -403,12 +403,14 @@ static void oom_kill(const process_t *victim)
     }
 }
 
-/** Whether `p` has a victim's space that has not been freed, so that the
- * victim is still exiting. */
+/** Whether `p` has a victim's space that has not been freed, or is freeing
+ * one it has let go of, so that the victim's pages are still to come back. */
 static int oom_dying(const process_t *p)
 {
-    return p->state != PROC_UNUSED && p->mm && p->mm->oom_victim && !p->mm->reaped &&
-           !p->uninterruptible;
+    if (p->state == PROC_UNUSED || p->uninterruptible) {
+        return 0;
+    }
+    return p->oom_freeing != 0 || (p->mm && p->mm->oom_victim && !p->mm->reaped);
 }
 
 int mem_oom_dying_in(int (*member)(const struct process *p, const void *arg), const void *arg)
