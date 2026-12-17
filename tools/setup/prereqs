@@ -164,6 +164,11 @@ need shasum
 probe command -v shasum
 admin apt-get install -y perl
 
+# nix-release runs the release's hold, tools/flow/hold.pl, with perl.
+need perl
+probe perl -v
+admin apt-get install -y perl
+
 need curl
 probe curl --version
 admin apt-get install -y curl
@@ -280,6 +285,13 @@ need numpy
 probe python3 -c 'import numpy'
 user brew install numpy
 
+# The rdp, nix, installed and virtiofs suites run on Linux alone, as their
+# cases say (tests/cases/host.*.json): FreeRDP's build and what Nix builds
+# for x86-64 Linux, which need unshare too.
+need cmake ninja pkg-config nix nix-build nix-store sfdisk
+probe @TOOL@ --version
+manual # run the rdp, nix, installed and virtiofs suites on Linux
+
 need tmux
 probe tmux -V
 user brew install tmux
@@ -299,7 +311,7 @@ probe command -v flock
 user brew install flock
 
 # macOS has these itself.
-need ar awk sed tar gzip bzip2 patch ssh ssh-keygen scp sftp nc shasum curl openssl hdiutil newfs_exfat
+need ar awk sed tar gzip bzip2 patch ssh ssh-keygen scp sftp nc shasum curl openssl perl hdiutil newfs_exfat
 probe command -v @TOOL@
 manual # part of macOS: install the system again or repair it
 
@@ -320,7 +332,7 @@ need ar
 probe Runs C:\msys64\ucrt64\bin\ar.exe
 manual # the existing UCRT64 binutils, beside its compiler
 
-need make awk sed tar gzip bzip2 patch ssh ssh-keygen scp sftp openssl git curl python3 nc shasum tmux sha256sum sha512sum xz zstd flock
+need make awk sed tar gzip bzip2 patch ssh ssh-keygen scp sftp openssl git curl python3 nc shasum tmux sha256sum sha512sum xz zstd flock perl sfdisk
 probe Has C:\msys64\usr\bin\@TOOL@.exe
 manual # use the supporting programs already present in MSYS2
 
@@ -343,6 +355,12 @@ manual # the Windows Hypervisor Platform must already be enabled
 need sshd
 probe (Get-Service sshd).Status -eq 'Running'
 manual # the existing OpenSSH server supplies the owner's access
+
+# The rdp, nix, installed and virtiofs suites run on Linux alone, as their
+# cases say (tests/cases/host.*.json).
+need cmake ninja pkg-config nix nix-build nix-store
+probe Has C:\msys64\usr\bin\@TOOL@.exe
+manual # run the rdp, nix, installed and virtiofs suites on Linux
 
 platform rach2
 
