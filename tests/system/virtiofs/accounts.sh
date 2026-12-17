@@ -24,13 +24,20 @@
 # are free of other use. It needs `make ARCH=x86_64 rach2
 # build/x86_64/images/virtiofs-store-test.krffs`, Nix, unshare(1), setpriv(1),
 # runuser(1), python3 and qemu-system-x86_64. The last line is `virtiofs:
-# accounts: pass`, or `virtiofs: accounts: fail: DETAIL`.
+# accounts: pass`, or `virtiofs: accounts: fail: DETAIL` after the whole
+# console of each guest.
 
 set -eu
 
-# fail DETAIL: the verdict of a failed run.
+# fail DETAIL: the verdict of a failed run, after the whole console of each
+# guest it started, since a guest's last lines seldom say what failed.
 fail()
 {
+    for out in "${work:-/nonexistent}"/*.out; do
+        [ -f "$out" ] || continue
+        echo "virtiofs: accounts: the console of guest $(basename "$out" .out):"
+        tr -d '\r' < "$out" | sed 's/^/    /'
+    done
     echo "virtiofs: accounts: fail: $*"
     exit 1
 }
@@ -150,7 +157,7 @@ expect()
     while ! grep -q "^$2" "$work/$1.out"; do
         ! grep -q '^STORE FAIL' "$work/$1.out" ||
             fail "$(grep '^STORE FAIL' "$work/$1.out" | head -n 1)"
-        [ -z "$gone" ] || fail "guest $1 ended before $2: $(tail -n 3 "$work/$1.out")"
+        [ -z "$gone" ] || fail "guest $1 ended before $2"
         kill -0 "$(cat "$work/$1.qemu")" 2> /dev/null || gone=1
         [ -n "$gone" ] || sleep 0.1
     done
