@@ -1,6 +1,7 @@
 /*
  * Exercise ping deadlines with timer interrupts still pending at each send,
- * and the check of a fragmentation-needed report against its connection.
+ * the check of a fragmentation-needed report against its connection, and
+ * the other errors about a TCP segment, which go to TCP with their errno.
  * host-deps: rach2/sys/network/ip/icmp.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
@@ -14,6 +15,7 @@
 #include "network/socket/socket.h"
 #include "network/tcp/tcp.h"
 #include "network/udp/udp.h"
+#include "lib/kerrno.h"
 #include "lib/kstring.h"
 #include "proc/process.h"
 #include "proc/wait_queue.h"
@@ -214,20 +216,35 @@ void tcp_path_mtu(uint32_t src, uint32_t dst, uint16_t sport, uint16_t dport, ui
     tcp_reports++;
 }
 
+static unsigned tcp_errors;     /* the errors TCP took */
+static uint32_t tcp_error_seq;  /* the sequence the last one quoted */
+static uint32_t tcp_error_code; /* and its errno */
+
+/** Count an error TCP takes, which must name the quoted connection. */
+void tcp_icmp_error(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
+                    uint16_t remote_port, uint32_t seq, uint32_t error)
+{
+    CHECK(net_addr_equal(local_ip, net_addr4(HOST)) && local_port == HOST_PORT &&
+              net_addr_equal(remote_ip, net_addr4(PEER)) && remote_port == PEER_PORT,
+          "TCP is told the quoted connection");
+    tcp_error_seq = seq;
+    tcp_error_code = error;
+    tcp_errors++;
+}
+
 /**
- * Give icmp_rx a fragmentation-needed report of `mtu` that quotes a
- * datagram of protocol `proto` from HOST:`sport` to PEER:PEER_PORT, whose
- * first eight bytes after the header are the ports and the sequence `seq`;
- * `quote` is how many of them the report carries.
+ * Give icmp_rx the error whose first eight bytes, type, code, checksum and
+ * the rest, are `head`, and which quotes a datagram of protocol `proto` from
+ * HOST:`sport` to PEER:PEER_PORT, whose first eight bytes after the header
+ * are the ports and the sequence `seq`; `quote` is how many of them the
+ * error carries.
  */
-static void frag_needed(uint8_t proto, uint16_t sport, uint32_t seq, uint16_t mtu, uint16_t quote)
+static void report(const uint8_t *head, uint8_t proto, uint16_t sport, uint32_t seq, uint16_t quote)
 {
     uint8_t m[8 + 20 + 8];
 
     k_memset(m, 0, sizeof(m));
-    m[0] = ICMP_UNREACHABLE;
-    m[1] = ICMP_FRAG_NEEDED;
-    write16be(m + 6, mtu);
+    k_memcpy(m, head, 8);
     m[8] = 0x45;
     m[8 + 9] = proto;
     write32be(m + 8 + 12, HOST);
@@ -238,7 +255,29 @@ static void frag_needed(uint8_t proto, uint16_t sport, uint32_t seq, uint16_t mt
     icmp_rx(PEER, HOST, 64, m, (uint16_t)(28 + quote));
 }
 
-/** No row receives a UDP error. */
+/** Give icmp_rx a fragmentation-needed report of `mtu`, as `report` says. */
+static void frag_needed(uint8_t proto, uint16_t sport, uint32_t seq, uint16_t mtu, uint16_t quote)
+{
+    uint8_t head[8] = {ICMP_UNREACHABLE, ICMP_FRAG_NEEDED};
+
+    write16be(head + 6, mtu);
+    report(head, proto, sport, seq, quote);
+}
+
+/** Give icmp_rx an error of `type` and `code` about the TCP segment in
+ * flight at FLIGHT_UNA, with `quote` of its first eight bytes. */
+static void tcp_report(uint8_t type, uint8_t code, uint16_t quote)
+{
+    uint8_t head[8] = {0};
+
+    head[0] = type;
+    head[1] = code;
+    report(head, IP_PROTO_TCP, HOST_PORT, FLIGHT_UNA, quote);
+}
+
+static unsigned udp_errors; /* the errors UDP took */
+
+/** Count an error UDP takes, which only the UDP row sends. */
 void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
                uint16_t len, const struct net_rxerror *error)
 {
@@ -247,8 +286,8 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
     (void)offender;
     (void)data;
     (void)len;
-    (void)error;
-    CHECK(0, "no UDP error");
+    CHECK(error->error == EMSGSIZE, "UDP is told the datagram was too big");
+    udp_errors++;
 }
 
 /** No row receives an error about an ICMP socket. */
@@ -351,6 +390,23 @@ int main(void)
     frag_needed(IP_PROTO_TCP, HOST_PORT, FLIGHT_UNA + 1u, 1280, 8);
     CHECK(pmtu == 1280 && tcp_reports == 1, "a sequence in flight lowers the path MTU");
     frag_needed(IP_PROTO_UDP, 5353u, 0, 1000, 8);
-    CHECK(pmtu == 1000 && tcp_reports == 1, "a UDP report lowers the path MTU, TCP untold");
+    CHECK(pmtu == 1000 && tcp_reports == 1 && udp_errors == 1,
+          "a UDP report lowers the path MTU and reaches UDP, TCP untold");
+    CHECK(tcp_errors == 0, "a fragmentation-needed report is no other error to TCP");
+
+    tcp_report(ICMP_UNREACHABLE, ICMP_HOST_UNREACH, 8);
+    CHECK(tcp_errors == 1 && tcp_error_code == EHOSTUNREACH && tcp_error_seq == FLIGHT_UNA,
+          "a host unreachable goes to TCP with EHOSTUNREACH and the quoted sequence");
+    tcp_report(ICMP_UNREACHABLE, ICMP_PORT_UNREACH, 8);
+    CHECK(tcp_errors == 2 && tcp_error_code == ECONNREFUSED,
+          "a port unreachable goes with ECONNREFUSED");
+    tcp_report(ICMP_TIME_EXCEEDED, ICMP_TIME_TTL, 8);
+    CHECK(tcp_errors == 3 && tcp_error_code == EHOSTUNREACH,
+          "a time exceeded goes with EHOSTUNREACH");
+    tcp_report(ICMP_PARAM_PROBLEM, 0, 8);
+    CHECK(tcp_errors == 4 && tcp_error_code == EPROTO, "a parameter problem goes with EPROTO");
+    tcp_report(ICMP_UNREACHABLE, 16, 8);
+    tcp_report(ICMP_UNREACHABLE, ICMP_HOST_UNREACH, 4);
+    CHECK(tcp_errors == 4, "a code past 15, or a quote without the sequence, is not told");
     return failures != 0;
 }

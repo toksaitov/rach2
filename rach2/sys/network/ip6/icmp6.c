@@ -216,9 +216,11 @@ static void icmp6_too_big(struct netdev *nd, const uint8_t *msg, uint16_t len)
     ip6_pmtu_lower(qdst, ifindex, read32be(msg + 4));
 }
 
-/** Deliver an ICMPv6 error quoting UDP or ICMPv6. The quote must come
+/** Deliver an ICMPv6 error quoting UDP, ICMPv6 or TCP. The quote must come
  * from the address the error was sent to and include the upper-layer
- * header, after the fragment header if there is one. */
+ * header, after the fragment header if there is one; for TCP, its ports
+ * and sequence. A Packet Too Big, which `icmp6_too_big` takes, tells TCP
+ * nothing, as in Linux's tcp_v6_err. */
 static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint8_t *dst,
                                const uint8_t *msg, uint16_t len)
 {
@@ -244,7 +246,7 @@ static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint
         proto = q[off];
         off += IP6_FRAG_HDR_SIZE;
     }
-    if (proto != IP6_NH_UDP && proto != IP6_NH_ICMP6) {
+    if (proto != IP6_NH_UDP && proto != IP6_NH_ICMP6 && proto != IP6_NH_TCP) {
         return;
     }
     k_memset(&quote, 0, sizeof(quote));
@@ -266,7 +268,12 @@ static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint
     local = net_addr6(dst, scope);
     quote.src = net_addr6(q + 24, scope);
     quote.info.dst = net_addr6(src, scope);
-    if (proto == IP6_NH_UDP) {
+    if (proto == IP6_NH_TCP) {
+        if (err->type != ICMP6_PACKET_TOO_BIG) {
+            tcp_icmp_error(local, read16be(q + off), quote.src, read16be(q + off + 2),
+                           read32be(q + off + 4), err->error);
+        }
+    } else if (proto == IP6_NH_UDP) {
         udp_error(local, quote.src, quote.info.dst, q + off, (uint16_t)(len - 8 - off), err);
     } else {
         quote.info.ifindex = nd ? scope : socket_rx_ifindex();

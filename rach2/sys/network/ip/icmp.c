@@ -172,9 +172,12 @@ void icmp_count_out(uint8_t type)
 }
 
 /**
- * Deliver an ICMP error quoting UDP or ICMP. The quoted source must be
+ * Deliver an ICMP error quoting UDP, ICMP or TCP. The quoted source must be
  * the destination of the error, and the quote must start with the first
- * fragment and include the first eight bytes after the IP header.
+ * fragment and include the first eight bytes after the IP header, which for
+ * TCP hold the ports and the sequence. A fragmentation-needed report, which
+ * `icmp_too_big` takes, and a code past the last Linux knows, 15, tell TCP
+ * nothing, as in Linux's tcp_v4_err.
  */
 static void icmp_socket_error(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
 {
@@ -197,7 +200,7 @@ static void icmp_socket_error(uint32_t src, uint32_t dst, const uint8_t *data, u
         read32be(q + 12) != dst) {
         return;
     }
-    if (q[9] != IP_PROTO_UDP && q[9] != IP_PROTO_ICMP) {
+    if (q[9] != IP_PROTO_UDP && q[9] != IP_PROTO_ICMP && q[9] != IP_PROTO_TCP) {
         return;
     }
     k_memset(&quote, 0, sizeof(quote));
@@ -217,7 +220,12 @@ static void icmp_socket_error(uint32_t src, uint32_t dst, const uint8_t *data, u
     local = net_addr4(dst);
     quote.src = net_addr4(read32be(q + 16));
     quote.info.dst = net_addr4(src);
-    if (q[9] == IP_PROTO_UDP) {
+    if (q[9] == IP_PROTO_TCP) {
+        if (type != ICMP_UNREACHABLE || (code != ICMP_FRAG_NEEDED && code < 16)) {
+            tcp_icmp_error(local, read16be(q + ihl), quote.src, read16be(q + ihl + 2),
+                           read32be(q + ihl + 4), err->error);
+        }
+    } else if (q[9] == IP_PROTO_UDP) {
         udp_error(local, quote.src, quote.info.dst, q + ihl, (uint16_t)(len - 8 - ihl), err);
     } else {
         quote.info.ifindex = socket_rx_ifindex();

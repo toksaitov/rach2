@@ -626,6 +626,22 @@ int tcp_in_flight(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip
                   uint16_t remote_port, uint32_t seq);
 
 /**
+ * Take an ICMP or ICMPv6 error, other than a report that a datagram was too
+ * big, about a segment sent from `local_ip`:`local_port` to
+ * `remote_ip`:`remote_port` at sequence `seq`; `error` is its errno, such as
+ * EHOSTUNREACH for a host unreachable. As Linux's tcp_v4_err and tcp_v6_err
+ * take one, an error whose sequence is not from `snd_una` to `snd_nxt` is
+ * ignored, since any host can forge one; a connection this side opens, still
+ * in SYN_SENT or SYN_RCVD, ends with `error`, counted in AttemptFails, so that
+ * connect fails at once instead of sending its SYN again until the limit; and
+ * an established connection keeps going and only records `error` as the one
+ * a later timeout reports. A passive open in SYN_RCVD is left alone. Called
+ * with interrupts off, from ICMP's receive path.
+ */
+void tcp_icmp_error(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
+                    uint16_t remote_port, uint32_t seq, uint32_t error);
+
+/**
  * Drive every connection's timers, once a tick, from the timer interrupt:
  * free a TIME_WAIT or FIN_WAIT_2 block with no socket whose time is up, send
  * again an acknowledgement the driver refused, retransmit when the
