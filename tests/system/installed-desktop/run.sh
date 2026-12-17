@@ -23,8 +23,10 @@
 # logged in last and returns; its output goes to that account's journal. `ssh`
 # runs COMMAND, or a shell, as root. `shot` writes a picture of the 1366x768
 # screen, and `keys`, `type` and `click` work the keyboard and the pointer, as
-# ../../../nix/reference/run.sh describes them. `stop` switches the machine
-# off and keeps what it wrote; `reset` also makes the next start a first boot.
+# ../../../nix/reference/run.sh describes them. QEMU stands still for some 350
+# ms while it writes the picture, and a tone that plays then misses periods in
+# /proc/audio. `stop` switches the machine off and keeps what it wrote;
+# `reset` also makes the next start a first boot.
 #
 # The machine writes to an overlay of the disk and never to the disk itself.
 # The overlay is of one disk, which `backing` names by its path, device and
