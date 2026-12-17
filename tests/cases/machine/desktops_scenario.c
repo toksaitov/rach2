@@ -32,6 +32,16 @@ static const unsigned char colour[3] = {0x1f, 0xa3, 0x5c};
  * a painting, has 6 alike at most. */
 #define BAR_PART 8
 
+/* The area below Xfce's panel that holds the desktop's first icon, the
+ * folder Home: the columns left of a tenth of the width, and the rows from a
+ * 25th to a quarter of the height. The icon's blue gives it 1101 pixels or
+ * more with more blue than red, and the wallpaper, a painting in reds and
+ * yellows, gives it none. */
+#define ICON_COLUMNS 10
+#define ICON_TOP     25
+#define ICON_BOTTOM  4
+#define ICON_PIXELS  500
+
 /* The word the console's shell receives from the keyboard after the
  * session's end, which etude-guest logs as a line that is no frame. */
 static const char *const console_keys[] = {"k", "b", "d", "b", "a", "c", "k"};
@@ -52,16 +62,17 @@ static const unsigned char help_blue[3] = {0x00, 0x00, 0xa8};
 
 /* A desktop the cases know: its menu key, as QMP's qcodes pressed
  * together, whether its portal must offer ScreenCast, whether it shows a
- * help when no program is set for it, and whether it has a panel along the
- * top edge and a dock at the bottom one. A desktop of no entry, such as a
- * scratch directory given a line in the manifest, is checked as the kiosk
- * is but for the help: no menu and no ScreenCast. */
+ * help when no program is set for it, and whether it is Xfce's, with a panel
+ * along the top edge, a dock at the bottom one and icons. A desktop with a
+ * menu has a backdrop. A desktop of no entry, such as a scratch directory
+ * given a line in the manifest, is checked as the kiosk is but for the help:
+ * no menu and no ScreenCast. */
 struct desktop {
     const char *name;
     const char *const *menu; /* NULL: the desktop offers no menu */
     int screencast;
     int help;
-    int bars;
+    int panel;
 };
 
 static const char *const super[] = {"meta_l", NULL};
@@ -332,19 +343,37 @@ static unsigned run_of(const unsigned char *px, unsigned w, unsigned y)
     return right - left;
 }
 
-/** Give whether the P6 picture at `path` shows a panel along its top edge and
- * a dock in the middle of its bottom one, each a bar of one colour. A last
- * row of one colour from end to end is a screen with no backdrop yet. */
-static int bars_shown(const char *path)
+/** Give whether `px`, `w` by `h`, shows Xfce's panel along its top edge, its
+ * dock in the middle of the bottom one, each a bar of one colour, and the
+ * first icon. A last row of one colour from end to end is no dock. */
+static int panel_shown(const unsigned char *px, unsigned w, unsigned h)
 {
-    unsigned w = 0, h = 0, dock;
-    unsigned char *px = picture(path, &w, &h);
-    int shown = 0;
+    unsigned dock = run_of(px, w, h - 1), x, y;
+    unsigned long blue = 0;
+    const unsigned char *p;
 
-    if (px != NULL) {
-        dock = run_of(px, w, h - 1);
-        shown = run_of(px, w, 0) >= w / BAR_PART && dock >= w / BAR_PART && dock < w;
-    }
+    for (y = h / ICON_TOP; y < h / ICON_BOTTOM; y++)
+        for (x = 0; x < w / ICON_COLUMNS; x++) {
+            p = px + ((size_t)y * w + x) * 3;
+            blue += p[2] > p[0];
+        }
+    return run_of(px, w, 0) >= w / BAR_PART && dock >= w / BAR_PART && dock < w &&
+           blue >= ICON_PIXELS;
+}
+
+/** Give whether the P6 picture at `path` shows the desktop drawn: its
+ * backdrop in the bottom-right corner, which nothing else covers and which
+ * is black until the backdrop comes, and, when `panel` is set, Xfce's panel,
+ * dock and icons. */
+static int desktop_shown(const char *path, int panel)
+{
+    static const unsigned char black[3] = {0, 0, 0};
+    unsigned w = 0, h = 0;
+    unsigned char *px = picture(path, &w, &h);
+    int shown;
+
+    shown = px != NULL && memcmp(px + ((size_t)w * h - 1) * 3, black, 3) != 0 &&
+            (!panel || panel_shown(px, w, h));
     free(px);
     return shown;
 }
@@ -378,28 +407,36 @@ static void pause_half(void)
     nanosleep(&half, NULL);
 }
 
-/** Dump the screen every half second, into the evidence `menu-a.ppm` and
- * `menu-b.ppm` in turn, until two dumps in a row are the same and fewer
- * than half of their pixels show the colour client's colour, which the
- * compositor removes from the screen only after the draw step has ended the
- * client, and, when `bars` is set, they show the desktop's panel and dock,
- * and give the last one's path in `settled`, of `size` bytes; the step's
- * bound ends a wait for a screen that never settles. */
-static void settle(struct net_case *u, struct net_boot *b, int bars, char *settled, size_t size)
+/** Dump the screen every half second, into the evidence `NAME-a.ppm` and
+ * `NAME-b.ppm` in turn, until two dumps in a row are the same, fewer than
+ * half of their pixels show the colour client's colour, which the compositor
+ * removes from the screen only after the draw step has ended the client, and
+ * they show the desktop drawn, with what `panel` adds, and give the last
+ * one's path in `settled`, of `size` bytes; the step's bound ends a wait for
+ * a screen that never settles.
+ *
+ * A window or a menu opened earlier can lose the keyboard. labwc 0.8.3 gives
+ * it to each surface that asks for it on demand as that surface is mapped,
+ * and Xfce's panel, its dock and the window of its icons all ask. A window
+ * that loses it so still reads active to every other client, so only the
+ * screen tells when the last of them has come. */
+static void settle(struct net_case *u, struct net_boot *b, const char *name, int panel,
+                   char *settled, size_t size)
 {
     const char *path;
-    char last[4096] = "";
+    char last[4096] = "", file[64];
     unsigned long total;
     unsigned n;
 
     for (n = 0; net_ok(u); n++) {
         if (n > 0)
             pause_half();
-        path = screen(u, b, n % 2 ? "menu-b.ppm" : "menu-a.ppm");
+        snprintf(file, sizeof(file), "%s-%c.ppm", name, n % 2 ? 'b' : 'a');
+        path = screen(u, b, file);
         if (path == NULL || strlen(path) >= sizeof(last) || strlen(path) >= size)
             return;
         if (n > 0 && same_file(last, path) && pixels_of(path, colour, &total) * 2 < total &&
-            (!bars || bars_shown(path))) {
+            desktop_shown(path, panel)) {
             strcpy(settled, path);
             return;
         }
@@ -610,15 +647,18 @@ static void logout(struct net_case *u, struct net_boot *b)
  * runs. Xfce's panel shows the menu for the key only once it has loaded
  * all its plugins, which can be after the draw step, and keys typed before
  * the menu is mapped reach no surface. A menu that opens with the panel's
- * first frame closes again when the dock and the icons are drawn, half a
- * second later, so the key waits for both bars on the screen. The probe's
- * wait for the panel is copied to the output for the record. In the kiosk
- * the name reaches the shell of its help, which finds no such command. */
+ * first frame closes again when the dock is drawn, half a second later, so
+ * the key waits for the whole desktop on the screen. The probe's wait for
+ * the panel is copied to the output for the record. In the kiosk the keys
+ * wait for its help to show again after the draw step's client, and the name
+ * reaches the shell of the help, which finds no such command. */
 static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d)
 {
     char saved[4096], *out;
 
     if (d->menu == NULL) {
+        if (d->help && !help_shown(u, b, "menu") && net_ok(u))
+            net_fail(u, "the kiosk's help did not show again; see menu-a.ppm and menu-b.ppm");
         key(u, b, "meta_l", 0);
         type(u, b, "Foot");
         free(probe(u, b, "menu", "nomenu", NULL, "desktops: result: menu: none"));
@@ -636,7 +676,7 @@ static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d
     fflush(stdout);
     free(out);
     saved[0] = '\0';
-    settle(u, b, d->bars, saved, sizeof(saved));
+    settle(u, b, "menu", d->panel, saved, sizeof(saved));
     if (!net_ok(u) || saved[0] == '\0')
         return;
     chord(u, b, d->menu);
@@ -752,11 +792,15 @@ static int inventory(struct net_case *u)
     return net_end(u);
 }
 
-/** Open a terminal in Xfce by Super+Return. */
+/** Once the screen shows Xfce drawn whole, so that nothing of the desktop
+ * takes the keyboard from the terminal later, open the terminal by
+ * Super+Return. */
 static void open_terminal(struct net_case *u, struct net_boot *b)
 {
     static const char *const keys[] = {"meta_l", "ret", NULL};
+    char saved[4096];
 
+    settle(u, b, "desktop", 1, saved, sizeof(saved));
     chord(u, b, keys);
 }
 
@@ -838,6 +882,6 @@ int etude_scenario(struct etude_case *c)
     other.menu = NULL;
     other.screencast = 0;
     other.help = 0;
-    other.bars = 0;
+    other.panel = 0;
     return session(&u, &other);
 }
