@@ -144,9 +144,11 @@ class Guest:
                     pass
         (self.state / "pid").write_text("")
 
-    def start_client(self, *commands, user=USER, password=None, options=()):
+    def start_client(self, *commands, user=USER, password=None, options=(), initial_text=None):
         """Start the probe with the requested actions."""
         args = [self.probe, "-p"]
+        if initial_text is not None:
+            args += ["-t", initial_text]
         for command in commands:
             args += ["-e", command]
         args += ["--", f"/v:127.0.0.1:{self.port}", f"/u:{user}", "/sec:nla",
@@ -268,6 +270,31 @@ def tone(guest):
                        check=True)
 
 
+def desktop_command(guest, script):
+    """Run a shell command in the private desktop while serving RDP."""
+    return "serve " + shlex.join([*guest.ssh, f"/run/as {USER} sh -ec {shlex.quote(script)}"])
+
+
+def wait_clipboard(guest, text):
+    """Wait for a Wayland application to read the client's exact text."""
+    wait = f"""until [ "$(wl-paste -n 2>/dev/null)" = {shlex.quote(text)} ]
+        do pgrep -u "$(id -u)" -x rdp-session > /dev/null || exit 1; sleep 0.2; done"""
+    return desktop_command(guest, wait)
+
+
+def text_copies(guest, connection):
+    """Copy two different texts from each side and read each on the other."""
+    steps = []
+    for order in ("one", "two"):
+        text = f"{connection} client copy {order}"
+        steps.extend((f"clip {text}", wait_clipboard(guest, text)))
+    for order in ("one", "two"):
+        text = f"{connection} desktop copy {order}"
+        steps.extend((desktop_command(guest, f"printf %s {shlex.quote(text)} | wl-copy > /dev/null 2>&1"),
+                      f"expect-clip {text}"))
+    return steps
+
+
 def xfce(guest, encoder="software"):
     """Check the headless desktop, its input, sound and reconnectable windows,
     whose pictures the encoder of that name must have coded."""
@@ -275,8 +302,8 @@ def xfce(guest, encoder="software"):
     select = "chord 0x1d 0x1e"
     paste = "chord 0x1d 0x2f"
     options = ("/size:1366x768", "/kbd:unicode", "/sound:sys:probe")
-    guest.client("frame", options=options)
-    print("rdp-installed: a private desktop reached the client")
+    guest.client("frame", *text_copies(guest, "first"), options=options)
+    print("rdp-installed: a private desktop reached the client and copied text both ways")
     dark(guest)
     editor(guest)
     tone(guest)
@@ -291,9 +318,17 @@ def xfce(guest, encoder="software"):
                  "run " + shlex.join([*guest.ssh, kill]), "end", options=options)
     guest.serving()
     guest.driver("ssh", "true")
-    guest.client("frame", select, COPY, f"expect-clip {text}",
+    # The clipboard offered at logon can already contain the old text.
+    # Give the editor a new text so only its fresh copy can satisfy the check.
+    witness = "a fresh copy after reconnection"
+    guest.client("frame", f"expect-clip {text}", select, f"unicode {witness}", select, COPY,
+                 f"expect-clip {witness}",
                  "clip copied from the client", "clip-read", select, paste, "frame", select, COPY,
-                 "expect-clip copied from the client", options=options)
+                 "expect-clip copied from the client", *text_copies(guest, "reconnected"),
+                 "run " + shlex.join([*guest.ssh, kill]), "end", options=options)
+    offline = "copied while the connection was down"
+    guest.client("frame", wait_clipboard(guest, offline), "clip-read",
+                 options=options, initial_text=offline)
     if guest.log(f"frames coded by {encoder}").count(f"started for {USER}") != 1:
         raise RuntimeError("the client reconnected to a different session")
     guest.client("frame", options=("/gfx:progressive",))
@@ -425,8 +460,7 @@ def clipboard(guest):
     def desktop(script, out=None):
         """The probe's `serve` of a script in the user's desktop, which stops
         at its first failure, with its output in the file `out`."""
-        line = shlex.join([*guest.ssh, f"/run/as {USER} sh -ec {shlex.quote(script)}"])
-        return "serve " + line + (f" > {shlex.quote(str(out))}" if out else "")
+        return desktop_command(guest, script) + (f" > {shlex.quote(str(out))}" if out else "")
 
     def copy(path, mime):
         """Have a program of the user's desktop copy the guest's file `path`."""

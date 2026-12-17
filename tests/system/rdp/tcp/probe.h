@@ -29,6 +29,9 @@ uint64_t limit(char **w, int n, int i);
 /** The clipboard's channel connected, or went when `clip` is NULL. */
 void clip_channel(CliprdrClientContext *clip);
 
+/** Set the client's clipboard text before announcing its formats. */
+void clip_text(const char *value);
+
 void cmd_clip(char **w, int n);
 void cmd_clip_image(char **w, int n);
 void cmd_clip_files(char **w, int n);

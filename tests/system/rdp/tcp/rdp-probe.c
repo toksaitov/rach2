@@ -4,11 +4,12 @@
  * sound card and a microphone of its own, and a script of actions and
  * checks.
  *
- * Usage: rdp-probe [-p] [-c] [-e COMMAND]... [--] FREERDP-OPTIONS...
+ * Usage: rdp-probe [-p] [-c] [-t TEXT] [-e COMMAND]... [--] FREERDP-OPTIONS...
  *
  * With -c the client has the Core Input channel, which FreeRDP's client does
  * not, and sends its keyboard and pointer there once the server takes it, as
  * Windows' client does.
+ * With -t the client's clipboard already holds TEXT at connection time.
  *
  * The commands run in order once the client is connected; rdp-probe exits
  * 0 when every check passed, 1 at the first that failed, 2 when the
@@ -1221,11 +1222,12 @@ static void run(const char *cmd)
 /** Print the usage and exit 3. */
 static void usage(void)
 {
-    fprintf(stderr, "usage: rdp-probe [-p] [-c] [-e COMMAND]... [--] FREERDP-OPTIONS...\n");
+    fprintf(stderr,
+            "usage: rdp-probe [-p] [-c] [-t TEXT] [-e COMMAND]... [--] FREERDP-OPTIONS...\n");
     exit(3);
 }
 
-/** rdp-probe [-p] [-c] [-e COMMAND]... [--] FREERDP-OPTIONS... */
+/** rdp-probe [-p] [-c] [-t TEXT] [-e COMMAND]... [--] FREERDP-OPTIONS... */
 int main(int argc, char **argv)
 {
     RDP_CLIENT_ENTRY_POINTS ep;
@@ -1241,6 +1243,12 @@ int main(int argc, char **argv)
     if (i < argc && strcmp(argv[i], "-c") == 0) {
         core_input = 1;
         i++;
+    }
+    if (i < argc && strcmp(argv[i], "-t") == 0) {
+        if (i + 1 >= argc)
+            usage();
+        clip_text(argv[i + 1]);
+        i += 2;
     }
     for (; i < argc && strcmp(argv[i], "-e") == 0; i += 2) {
         if (i + 1 >= argc || ncmds >= MAX_COMMANDS)

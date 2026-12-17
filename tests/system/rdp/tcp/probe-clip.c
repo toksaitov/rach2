@@ -392,14 +392,26 @@ static void need_channel(char **w)
         fail("%s: the clipboard channel is not ready", w[0]);
 }
 
+/** Set the copied text and clear the receipt for the previous copy. */
+void clip_text(const char *value)
+{
+    char *copy = strdup(value);
+
+    if (!copy)
+        fail("clip: no memory");
+    free(text);
+    text = copy;
+    kinds = KIND_TEXT;
+    set_flag(&was_read, 0);
+}
+
 /** clip TEXT: copy the text on the client. */
 void cmd_clip(char **w, int n)
 {
     (void)n;
     need_channel(w);
-    free(text);
-    text = strdup(w[1]);
-    copied(KIND_TEXT);
+    clip_text(w[1]);
+    send_list();
 }
 
 /** clip-image W H RRGGBB|noise: copy a picture on the client, of that colour
