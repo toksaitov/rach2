@@ -769,24 +769,41 @@ def judge_fsck(output, moved=frozenset(), lost=None, may_lose=None):
     return bad
 
 
-def unmended(output):
+def unmended(output, parent_ok):
     """The lines of e2fsck -fn's `output`, after the kernel's check, that
-    give a link count other than the names of an inode an entry names. The
-    check keeps a directory no name reaches that holds entries, with its `..`
-    set to the root, for e2fsck, and sets its parent's count to the names
-    alone, where e2fsck -n, which does not connect the directory, counts its
-    `..` too."""
-    unnamed = {int(a or b) for a, b in
-               re.findall(r"^Unattached (?:zero-length )?inode (\d+)|"
-                          r"^Unconnected directory inode (\d+)", output, re.M)}
+    show a link count other than the names, or a directory no name reaches
+    whose `..` the check did not set. The check keeps such a directory when
+    it holds entries, with its count two plus its subdirectories and its
+    `..` naming the root or a directory no path from the root reaches, which
+    `parent_ok(n)` tells, and sets every other count to the names, but for
+    a file no name reaches, which it keeps as it is. e2fsck -n, which does
+    not connect the directory, counts no name for it, and its `..` as a name
+    of the directory that `..` names: so where e2fsck finds no fault in such
+    a directory's count, the check did not set it."""
+    unattached = {int(n) for n in
+                  re.findall(r"^Unattached (?:zero-length )?inode (\d+)", output, re.M)}
+    unconnected = {int(n) for n in
+                   re.findall(r"^Unconnected directory inode (\d+) \(", output, re.M)}
+    bad = [line for line, n in
+           re.findall(r"^(Entry '\.\.' in .* \((\d+)\) has deleted/unused inode \d+\.)",
+                      output, re.M) if int(n) in unconnected]
     orphans = {}
-    for n, parent in re.findall(r"^'\.\.' in .* \((\d+)\) is .* \((\d+)\), should be "
-                                r"<The NULL inode> \(0\)\.", output, re.M):
-        if int(n) in unnamed:
+    for line, n, parent in re.findall(r"^('\.\.' in .* \((\d+)\) is .* \((\d+)\), should be "
+                                      r"<The NULL inode> \(0\)\.)", output, re.M):
+        if int(n) not in unconnected:
+            continue
+        if parent_ok(int(parent)):
             orphans[int(parent)] = orphans.get(int(parent), 0) + 1
-    return [line for line, n, was, want in
-            re.findall(r"^(Inode (\d+) ref count is (\d+), should be (\d+)\.)", output, re.M)
-            if int(n) not in unnamed and int(was) + orphans.get(int(n), 0) != int(want)]
+        else:
+            bad.append(line)
+    counts = {int(n): (int(was), int(want), line) for line, n, was, want in
+              re.findall(r"^(Inode (\d+) ref count is (\d+), should be (\d+)\.)", output, re.M)}
+    for n in sorted((set(counts) | set(orphans) | unconnected) - unattached):
+        was, want, line = counts.get(n, (0, 0, None))
+        if want - was != orphans.get(n, 0) - (n in unconnected):
+            bad.append(line or "Inode %d ref count counts as names the `..` of directories no name "
+                       "reaches, %d of them" % (n, orphans.get(n, 0)))
+    return bad
 
 
 class Run:
@@ -1265,9 +1282,24 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
         return last < cut
 
     faults = ["e2fsck: " + line for line in judge_fsck(output, moved, lost, may_lose)]
+
+    def parent_ok(n):
+        # Whether inode `n` may be the `..` of a directory the check kept
+        # with no name: the root, or a live directory no walk from the root
+        # reached.
+        if n == 2:
+            return True
+        if reader is None or n in reader.seen:
+            return False
+        try:
+            node = reader.inode(n)
+        except (struct.error, IndexError):
+            return False
+        return node is not None and node[2] != 0 and node[0] & 0xF000 == 0x4000
+
     if mended:
-        faults += ["e2fsck: the check did not set the count: " + line
-                   for line in unmended(output)]
+        faults += ["e2fsck: the check did not set: " + line
+                   for line in unmended(output, parent_ok)]
     why = unfinished(p.returncode, output)
     if why:
         faults.append(why)
