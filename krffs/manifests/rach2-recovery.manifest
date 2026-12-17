@@ -54,6 +54,9 @@ file 0755 /bin/growboot build/utils/growboot
 # write of the whole disk has replaced, which an install needs even without
 # a grow.
 file 0755 /bin/diskctl build/utils/diskctl
+# A root image in a file of the data partition is mounted through a loop
+# device, by which a release stages the new system from here.
+file 0755 /bin/loopctl build/utils/loopctl
 # The installer itself, a shell program: it reads the manifest on the stick,
 # checks the image against it, asks which disk, writes it and reads it back.
 file 0755 /bin/rach2-install utils/rach2-install
@@ -240,6 +243,7 @@ file 0644 /usr/share/man/cat8/reflash.8 build/man/cat8/reflash.8
 file 0644 /usr/share/man/cat8/bootctl.8 build/man/cat8/bootctl.8
 file 0644 /usr/share/man/cat8/growroot.8 build/man/cat8/growroot.8
 file 0644 /usr/share/man/cat8/mount.8 build/man/cat8/mount.8
+file 0644 /usr/share/man/cat8/loopctl.8 build/man/cat8/loopctl.8
 file 0644 /usr/share/man/cat8/netup.8 build/man/cat8/netup.8
 file 0644 /usr/share/man/cat8/e2fsck.8 build/man/cat8/e2fsck.8
 file 0644 /usr/share/man/cat8/resize2fs.8 build/man/cat8/resize2fs.8

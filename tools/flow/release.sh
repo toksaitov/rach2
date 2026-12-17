@@ -3602,18 +3602,22 @@ slot_holds()
 # chose, as nixstage.sh's `spec` prints it, IDENTITY,N. It fails unless /data
 # is partition N of a disk, and that disk is the one IDENTITY names: on the GNU
 # root, the disk of the root, which the boot line's rach2.root= names by the
-# same identity, and on the new system the partition that its boot line's
-# rach2.rootimage= names, which the kernel mounted there. A partition that did
-# not mount leaves /data a directory of the root, so nothing goes to the root
-# in its place, and none goes to another partition that was mounted after the
-# choice.
+# same identity, on the new system the partition that its boot line's
+# rach2.rootimage= names, which the kernel mounted there, and on the recovery
+# system, whose root is in memory, the disk whose first partition is the boot
+# partition that rach2.boot= names and /dev/bootpart reads. A partition that
+# did not mount leaves /data a directory of the root, so nothing goes to the
+# root in its place, and none goes to another partition that was mounted after
+# the choice.
 # shellcheck disable=SC2016 # the machine's shell expands it
 ON_DATA=$(cat << 'EOF'
-awk -v want="$data_spec" '
+on=$(awk -v want="$data_spec" '
     FILENAME == "/proc/cmdline" {
         for (i = 1; i <= NF; i++)
             if ($i ~ /^rach2\.rootimage=/) { img = substr($i, 17); sub(/:.*/, "", img) }
             else if ($i ~ /^rach2\.root=/) root = substr($i, 12)
+            else if ($i ~ /^rach2\.boot=/) boot = substr($i, 12)
+            else if ($i == "rach2.slot=recovery") recovery = 1
         next
     }
     $2 == "/data" { d = $1 }
@@ -3624,11 +3628,14 @@ awk -v want="$data_spec" '
         ok = want != "" && d ~ /^\/dev\/disk[0-9]+p[0-9]+$/ && d != r && substr(d, length(dd) + 2) == n
         if (img != "")
             ok = ok && img == want
-        else
+        else if (recovery) {
+            ok = ok && boot == id ",1"
+            print dd
+        } else
             ok = ok && dd == rd && substr(root, 1, length(id) + 1) == id "," &&
                 substr(root, length(id) + 2) == substr(r, length(rd) + 2)
         exit !ok
-    }' /proc/cmdline /proc/mounts ||
+    }' /proc/cmdline /proc/mounts) && { [ -z "$on" ] || cmp -s -n 65536 "${on}p1" /dev/bootpart; } ||
     { echo "release: /data is not the data partition $data_spec that the release chose" >&2; exit 1; }
 EOF
 )'

@@ -3,7 +3,8 @@
 # data partition in its place there; run on the machine as `sh -s VERB`, the
 # script on stdin.
 #
-# On the GNU root:
+# On the GNU root, or on the recovery system with the data partition mounted on
+# /data, which touches no other partition:
 #
 #   spec            print the data partition as bootctl image names it
 #   slot SIZE       print the SHA-256 of the fallback slot's first SIZE bytes
@@ -27,9 +28,10 @@
 #
 # Every verb but `slot` first checks that /data is a partition of a disk and
 # not a directory of the root, on the GNU root that it is one of the installed
-# root's disk, and, when `data_spec` in its environment names the partition
-# that release.sh chose, as `spec` printed it then, that /data is that
-# partition; it ends before it writes anything when it is not.
+# root's disk, on recovery that it is one of the boot partition's, and, when
+# `data_spec` in its environment names the partition that release.sh chose, as
+# `spec` printed it then, that /data is that partition; it ends before it
+# writes anything when it is not.
 #
 # `stage` finds in STAGE what release.sh has copied there: `closure`, a line
 # `KIB INODES PATH` for each store path the system needs, `registration`, what
@@ -47,14 +49,17 @@
 #
 # Then TOPLEVEL becomes the system profile and is pinned against Nix's
 # collector, and the root image follows. A machine gets one once, since it
-# holds the machine's accounts and state. The image that a release makes is
-# disposable until the release commits it, and UNFINISHED names it for that
-# long by its file system's UUID, from before the image has its name: when
-# the directory lists no image, or UNFINISHED names the one there, a new image
-# is made and `stage` prints `nixstage: new`. Any other image stays, whoever
-# made it, and so does one whose UUID does not read. TOPLEVEL becomes its
-# candidate record (rach2-generation(8)), and `stage` prints `nixstage:
-# candidate`, or `nixstage: running` when that system is the image's own.
+# holds the machine's accounts and state. Its time zone is the GNU root's, or
+# the one that `root_zone` in the environment names, which a stage on recovery
+# needs, since recovery has none and the image would keep its builder's. The
+# image that a release makes is disposable until the release commits it, and
+# UNFINISHED names it for that long by its file system's UUID, from before the
+# image has its name: when the directory lists no image, or UNFINISHED names
+# the one there, a new image is made and `stage` prints `nixstage: new`. Any
+# other image stays, whoever made it, and so does one whose UUID does not
+# read. TOPLEVEL becomes its candidate record (rach2-generation(8)), and
+# `stage` prints `nixstage: candidate`, or `nixstage: running` when that
+# system is the image's own.
 #
 # What was selected is kept first, in BEFORE: the records, the health and the
 # release's name of an image that stays, the pins and the system profile,
@@ -155,13 +160,25 @@ on_data()
     [ "$is" = "$data_spec" ] || fail "/data is $data, and not the data partition $data_spec that the release chose"
 }
 
-# spec: print the data partition by its disk's identity, the one the boot
-# line gives the installed root.
+# recovery: succeed on the recovery system, whose root is in memory.
+recovery()
+{
+    tr ' ' '\n' < /proc/cmdline | grep -qx 'rach2\.slot=recovery'
+}
+
+# spec: print the data partition by its disk's identity, the one the boot line
+# gives the installed root or, on the recovery system, the boot partition: the
+# first of its disk, which must be the one that /dev/bootpart reads.
 spec()
 {
     on_data
-    id=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rach2\.root=\([A-Z]*ID=[^,]*\),\([0-9]*\)$/\1 \2/p')
-    [ -n "$id" ] || fail "the boot line names the root by no disk's identity"
+    key=root
+    if recovery; then
+        key=boot of=${data%p*}p1
+        cmp -s -n 65536 "$of" /dev/bootpart || fail "/data is $data and not on the disk of the boot partition"
+    fi
+    id=$(tr ' ' '\n' < /proc/cmdline | sed -n "s/^rach2\\.$key=\\([A-Z]*ID=[^,]*\\),\\([0-9]*\\)\$/\\1 \\2/p")
+    [ -n "$id" ] || fail "the boot line names the $key partition by no disk's identity"
     [ "${data%p*}" = "${of%p*}" ] && [ "${of##*p}" = "${id#* }" ] ||
         fail "/data is $data and not on the installed root's disk, $of"
     echo "${id% *},${data##*p}"
@@ -628,12 +645,14 @@ new_image()
     { mv -f $image.new $image && flush /data; } || fail "$image could not be put in place"
 }
 
-# set_zone: give a new root image the time zone of the installed root, as a
-# link under /etc/zoneinfo, where NixOS has its zones. The build gave it the
-# zone of the computer that made it.
+# set_zone: give a new root image the time zone of the installed root, or the
+# one that `root_zone` in the environment names, since the recovery system has
+# none, as a link under /etc/zoneinfo, where NixOS has its zones. The build gave
+# it the zone of the computer that made it.
 set_zone()
 {
-    zone=$(readlink /etc/localtime)
+    zone=${root_zone:+/zoneinfo/$root_zone}
+    [ -n "$zone" ] || zone=$(readlink /etc/localtime)
     case $zone in
         */zoneinfo/?*) ;;
         *) return 0 ;;
