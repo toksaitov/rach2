@@ -91,7 +91,8 @@
  * case's identity, seed, architecture and, with scratch, the workspace as
  * TMPDIR; a case whose progress keeps its gap bound passes. Its attempt has
  * the outcome of `etude check attempt` and the reason of the assertion that
- * decided it, an attempt that runs past its case bound is incomplete, and
+ * decided it. Each advance restarts the case bound, and an attempt that
+ * advances past 16 times that bound is stopped and incomplete.
  * `etude check verdict` passes a run of passing cases and fails the suite of
  * failing ones.
  * A failed case of a suite that `stops` leaves the suite's other cases to run
@@ -437,12 +438,13 @@ static const struct fcase good_cases[] = {
     {"fixture.good.arch", "[\"x86_64\"]", "\"pass\"", 1, "null", 1, 30000, 30000, 1}};
 
 /* The family `mixed`: a case that passes, one that fails, one whose report
- * has no end and one that runs past its case bound of 3 s. */
+ * has no end and one that advances every 0.1 s for 15 s, past 16 times its
+ * case bound of 0.6 s. */
 static const struct fcase mixed_cases[] = {
     {"fixture.mixed.pass", "[\"i686\"]", "\"pass\"", 1, "null", 1, 30000, 30000, 0},
     {"fixture.mixed.fail", "[\"i686\"]", "\"fail\"", 1, "null", 1, 30000, 30000, 0},
     {"fixture.mixed.cut", "[\"i686\"]", "\"cut\"", 1, "null", 1, 30000, 30000, 0},
-    {"fixture.mixed.slow", "[\"i686\"]", "\"slow\"", 1, "null", 1, 3000, 2000, 0}};
+    {"fixture.mixed.slow", "[\"i686\"]", "\"slow\"", 1, "null", 1, 600, 600, 0}};
 
 /* stderr carries valid report syntax with the opposite result. */
 static const struct fcase stream_cases[] = {
@@ -2191,9 +2193,11 @@ static void test_cases_mixed(void)
           "casesmixed: a report with no end is incomplete");
     CHECK(results_has(&r, "fixture.mixed.cut.r0", "\"report\":{\"state\":\"truncated\""),
           "casesmixed: the judge's results of a report with no end");
+    CHECK(output_has(&r, "fixture.mixed.slow.r0", "@etude 1 progress ticks 30"),
+          "casesmixed: a case that advances runs past its case bound");
     CHECK(case_is(&r, "fixture.mixed.slow", "i686", 0, "incomplete",
-                  "it ran past its case bound of 3000 ms: "),
-          "casesmixed: a case past its case bound is incomplete");
+                  "it ran past its case bound of 600 ms: "),
+          "casesmixed: a case past 16 times its case bound is incomplete");
     CHECK(results_has(&r, "fixture.mixed.slow.r0", "\"termination\":{\"end\":\"stopped\""),
           "casesmixed: a case past its bound was stopped");
     CHECK(!kept(&r, "fixture.mixed.pass.r0"), "scratch: removed after a pass");
@@ -2626,8 +2630,8 @@ static void test_machine(void)
               invocation_has(&r, "fixture.machine.clean.r0", "\"accel\":\"tcg\"") &&
               invocation_has(&r, "fixture.machine.clean.r0", "\"cleanup_us\":7000000"),
           "invocation: the tools, the accelerator and the cleanup's bound");
-    CHECK(invocation_has(&r, "fixture.machine.clean.r0", "\"steps\":{\"boot\":30000000}"),
-          "invocation: an execute step bounded by the case");
+    CHECK(invocation_has(&r, "fixture.machine.clean.r0", "\"steps\":{\"boot\":480000000}"),
+          "invocation: an execute step bounded by 16 times the case");
     CHECK(invocation_has(&r, "fixture.machine.panic.r0", "\"steps\":{\"boot\":20000000}"),
           "invocation: a step of another stage bounded by the gap");
     CHECK(invocation_has(&r, "fixture.machine.allowed.r0", "\"steps\":{\"boot\":20000000}"),
