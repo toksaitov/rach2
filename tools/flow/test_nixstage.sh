@@ -20,18 +20,22 @@
 #              another installation's image is put there: the next release
 #              keeps it, and replaces only an image of its own that it did
 #              not commit
+#   root       `stage`, whole or stopped in the middle, leaves nothing on the
+#              root or in /dev/shm, no mount and no loop device
 #
 # Usage: sh tools/flow/test_nixstage.sh [SCRIPT] [CASE ...]
 #
 # SCRIPT is the nixstage.sh to judge, by default the one beside this file;
 # with no CASE, every case runs. It runs as the caller, an ordinary user,
-# with /data and /mnt/nixroot moved to a scratch directory. A root image is a
-# file with the UUID of an ext2 file system at its place, and its file system
-# a directory that the UUID names, which open_image puts at the mount point.
-# A system is a directory of the store with an init and programs named
-# nix-store and nix-env that do the little that `stage` asks of them; a
-# trial boot is judged by the tree's own rach2-generation, `healthy`. A file
-# or directory whose mode keeps it from the caller stands for one whose inode
+# with /data, /dev/shm and /proc/loop moved to a scratch directory. A root
+# image is a file with the UUID of an ext2 file system at its place, and its
+# file system a directory that the UUID names. Programs named mount, umount,
+# loopctl and chroot stand for the real ones, a mount being a link in the place
+# of its directory, and one named mkdir notes each directory asked for outside
+# the scratch. A system is a directory of the store with an init and programs
+# named nix-store and nix-env that do the little that `stage` asks of them; a
+# trial boot is judged by the tree's own rach2-generation, `healthy`. A file or
+# directory whose mode keeps it from the caller stands for one whose inode
 # does not read. Each case prints `test_nixstage: CASE: pass` or its failure,
 # and the status is 1 after any.
 
@@ -89,36 +93,66 @@ sys()
 }
 
 mkdir -p "$w/bin" || exit 1
-sed -e "s|/data\([/ ]\)|$data\1|g" -e "s|/mnt/nixroot|$w/mnt|g" -e "s|\"\$top/|\"$data\$top/|g" \
+sed -e "s|/data\([/ ;]\)|$data\1|g" -e "s|/dev/shm|$w/shm|g" -e "s|/proc/loop|$w/loop|g" \
     "$script" > "$w/rewritten" || exit 1
 cat > "$w/stubs" << EOF || exit 1
 on_data() { data=/dev/disk0p5 of=/dev/disk0p3; }
 spec() { echo UUID=made-up,5; }
-cleanup() { :; }
-mount() { :; }
-umount() { :; }
-open_image()
-{
-    u=\$(od -An -tx1 -j1128 -N16 \$image | tr -d ' \\n')
-    { [ -n "\$u" ] && [ -d "$w/fs/\$u" ] && rm -f \$mnt && ln -s "$w/fs/\$u" \$mnt; } ||
-        fail "\$image would not mount"
-    root=1
-}
-close_image()
-{
-    rm -f \$mnt || fail "\$image would not unmount"
-    root=
-}
 EOF
 awk -v stubs="$w/stubs" '/^case "\$\{1:-\} \$#" in$/ { while ((getline l < stubs) > 0) print l } { print }' \
     "$w/rewritten" > "$w/nixstage.sh" || exit 1
-grep -q '^close_image()$' "$w/nixstage.sh" || { echo "test_nixstage: $script has no dispatch to stub" >&2; exit 2; }
+grep -q '^spec() { echo' "$w/nixstage.sh" || { echo "test_nixstage: $script has no dispatch to stub" >&2; exit 2; }
+# stop WHAT: send SIGTERM to the script when $w/at names WHAT, the program that
+# has just done its work, with its first argument.
+program "$w/bin/stop" << EOF || exit 1
+[ "\$*" != "\$(cat "$w/at" 2> /dev/null)" ] || kill -TERM "\$(cat "$w/pid")"
+EOF
+program "$w/bin/mount" << EOF || exit 1
+# -o bind FROM DIR, or -t ext2 LOOP DIR for the root image.
+from=\$3
+if [ "\$1" = -t ]; then
+    u=\$(od -An -tx1 -j1128 -N16 "$image" | tr -d ' \\n')
+    [ -n "\$u" ] && from=$w/fs/\$u && [ -d "\$from" ] || exit 1
+fi
+rmdir "\$4" && ln -s "\$from" "\$4" || exit 1
+stop "mount \$1"
+EOF
+program "$w/bin/umount" << 'EOF' || exit 1
+for d; do { [ -L "$d" ] && rm -f "$d" && mkdir "$d"; } || exit 1; done
+EOF
+program "$w/bin/loopctl" << EOF || exit 1
+case \$1 in
+    attach) [ ! -s "$w/loop" ] && echo "loop0 \$2" > "$w/loop" ;;
+    detach) : > "$w/loop" ;;
+esac || exit 1
+stop "loopctl \$1"
+EOF
+program "$w/bin/chroot" << EOF || exit 1
+export HOME="\$1\$HOME"
+[ -L "\$1/nix" ] && [ -L "\$1/proc" ] || exit 1
+p=\$2
+shift 2
+"$data\$p" "\$@" || exit 1
+stop "\${p##*/} \$1"
+EOF
+real=$(command -v mkdir) || exit 1
+program "$w/bin/mkdir" << EOF || exit 1
+for a; do
+    case \$a in
+        -* | "$w"/*) ;;
+        *) echo "\$a" >> "$w/made" ;;
+    esac
+done
+exec $real "\$@"
+EOF
 program "$w/bin/nix-store" << 'EOF' || exit 1
 [ "$1" != --load-db ] || cat > /dev/null
 EOF
 program "$w/bin/nix-env" << EOF || exit 1
 # -p PROFILE --set PATH: a generation of the profile system that selects PATH.
-mkdir -p "$profiles" || exit 1
+# Like Nix's it makes .nix-defexpr in its home.
+mkdir -p "$profiles" "\$HOME/.nix-defexpr" || exit 1
+ln -sfn /nix/var/nix/profiles/per-user/root/channels "\$HOME/.nix-defexpr/channels" || exit 1
 n=1
 while [ -L "$profiles/system-\$n-link" ]; do n=\$((n + 1)); done
 ln -s "\$4" "$profiles/system-\$n-link" && ln -sfn "system-\$n-link" "$profiles/.new" &&
@@ -144,8 +178,9 @@ image_file()
 machine()
 {
     chmod -R u+rwx "$data" "$w/fs" 2> /dev/null
-    rm -rf "$data" "${w:?}/fs" "${w:?}/mnt" || exit 1
-    mkdir -p "$stage" "$data/nix/var/nix" "$w/fs" || exit 1
+    rm -rf "$data" "${w:?}/fs" "${w:?}/shm" "${w:?}/home" || exit 1
+    mkdir -p "$stage" "$data/nix/var/nix" "$w/fs" "$w/shm" "$w/home" || exit 1
+    : > "$w/loop" && : > "$w/made" && : > "$w/at" || exit 1
     for k in r f c t d a b x; do
         at=$data$(sys "$k")
         mkdir -p "$at/sw/bin" && echo ': made up' | program "$at/init" &&
@@ -187,10 +222,13 @@ same()
     [ "$now" = "$1" ] || echo "the selection was: $(echo "$1" | tr '\n' ';') and is: $(echo "$now" | tr '\n' ';')"
 }
 
-# nixstage VERB [ARG]: run the script, its output to $w/log.
+# nixstage VERB [ARG]: run the script, its output to $w/log and its number to
+# $w/pid, with $w/home for the home of the root that it runs on.
 nixstage()
 {
-    PATH=$w/bin:$PATH sh "$w/nixstage.sh" "$@" > "$w/log" 2>&1
+    # shellcheck disable=SC2016 # the inner shell's own words
+    HOME=$w/home PATH=$w/bin:$PATH sh -c 'echo $$ > "$0/pid" && exec sh "$0/nixstage.sh" "$@"' "$w" "$@" \
+        > "$w/log" 2>&1
 }
 
 # said: print the script's last line.
@@ -339,7 +377,41 @@ case_mark()
     grep -qx 'image new' "$w/log" || why="the next release keeps the image of a release that did not commit it"
 }
 
-[ $# -gt 0 ] || set -- listing running saved published collected exchange mark
+# left: print what the script left on the root, in memory and attached.
+left()
+{
+    [ ! -s "$w/made" ] || echo "directories asked for on the root: $(sort -u "$w/made" | tr '\n' ' ')"
+    for d in home shm; do
+        l=$(find "$w/$d" ! -path "$w/$d")
+        [ -z "$l" ] || echo "left in $d: $(echo "$l" | tr '\n' ' ')"
+    done
+    [ ! -s "$w/loop" ] || echo "left attached: $(cat "$w/loop")"
+}
+
+# Every stop is tried on a machine that gets a new image, which `stage` mounts
+# to set its time zone, and on one whose image stays.
+case_root()
+{
+    for m in machine installed; do
+        for when in '' 'mount -o' 'nix-store --load-db' 'nix-store --verify-path' 'nix-env -p' 'loopctl attach' \
+            'mount -t' 'loopctl detach'; do
+            "$m"
+            was=$(selection 2> /dev/null)
+            echo "$when" > "$w/at"
+            root_zone=Asia/Bishkek nixstage stage "$(sys t)"
+            s=$?
+            : > "$w/at"
+            why=$(left)
+            [ "$s" -eq "$([ -z "$when" ] && echo 0 || echo 143)" ] || why="stage ended with $s: $(said) $why"
+            [ -n "$why" ] || nixstage restore || why="restore failed: $(said)"
+            [ -n "$why" ] || why=$(left)
+            [ -n "$why" ] || [ "$m" = machine ] || why=$(same "$was")
+            [ -z "$why" ] || { why="$m, ${when:+stopped after }${when:-whole}: $why"; return; }
+        done
+    done
+}
+
+[ $# -gt 0 ] || set -- listing running saved published collected exchange mark root
 for c; do
     case $c in
         listing) case_listing ;;
@@ -349,6 +421,7 @@ for c; do
         collected) case_collected ;;
         exchange) case_exchange ;;
         mark) case_mark ;;
+        root) case_root ;;
         *) echo "test_nixstage: no case $c" >&2 && exit 2 ;;
     esac
     verdict "$c" "$why"

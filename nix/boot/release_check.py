@@ -517,7 +517,9 @@ class Release:
         shutil.copy(check.TOOL, tools)
         shutil.copy(KEY + ".pub", tools + "/key.pub")
         for name, text in PROGRAMS.items():
-            write(tools + "/bin/" + name, self.fill("#!@TOOLS@/bin/sh\n" + text + "\n"), 0o755)
+            # nixstage.sh runs some with a root directory that has only /nix.
+            write(tools + "/bin/" + name,
+                  self.fill("#!@TOOLS@/bin/sh\nPATH=@TOOLS@/bin:$PATH\n" + text + "\n"), 0o755)
         for name in run(check.BUSYBOX, "--list").split():
             if not os.path.lexists(tools + "/bin/" + name):
                 os.symlink("busybox", tools + "/bin/" + name)

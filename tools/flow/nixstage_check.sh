@@ -7,10 +7,11 @@
 # Each case runs in a mount namespace of its own (unshare -rm) with a
 # directory of its own under TMPDIR, build/tmp by default, as /nix/store, and
 # loads the functions of nixstage.sh with /data, /etc/rach2 and /run moved
-# into that directory and an on_data that passes. Its machine has generations
-# 1 and 2 of the system profile, 2 the profile's own, running and pinned, and
-# generation 1 of the profile system-backup; its nix-store collects nothing,
-# and generation 2's verifies every path. The cases, all by default:
+# into that directory, an on_data that passes and an `inside` that runs its
+# program as it is. Its machine has generations 1 and 2 of the system profile,
+# 2 the profile's own, running and pinned, and generation 1 of the profile
+# system-backup; its nix-store collects nothing, and generation 2's verifies
+# every path. The cases, all by default:
 #
 #   profile    collect expires generation 1 and keeps system-backup's
 #   unread     collect keeps generation 1 when a record selects it whose
@@ -62,6 +63,7 @@ nixstage()
         PATH=$t/bin:$PATH
         . "$t/nixstage.sh"
         on_data() { :; }
+        inside() { "$@"; }
         eval "${more:-}"
         "$@"
     ) > "$t/out" 2>&1
