@@ -3499,7 +3499,7 @@ on_image()
 # each verb to the data partition `spec` once install_system has chosen it.
 stage_sh()
 {
-    lenovo "want='$spec' sh -s $*" < "$repo/tools/flow/nixstage.sh"
+    lenovo "data_spec='$spec' sh -s $*" < "$repo/tools/flow/nixstage.sh"
 }
 
 # check_sh VERB [ARG]: run tools/flow/nixcheck.sh on the machine.
@@ -3565,9 +3565,9 @@ slot_holds()
 }
 
 # ON_DATA: what each command that writes to the machine's data partition runs
-# first, once install_system has set `want` in it to the partition it chose,
-# as nixstage.sh's `spec` prints it, IDENTITY,N. It fails unless /data is
-# partition N of a disk, and that disk is the one IDENTITY names: on the GNU
+# first, once install_system has set `data_spec` in it to the partition it
+# chose, as nixstage.sh's `spec` prints it, IDENTITY,N. It fails unless /data
+# is partition N of a disk, and that disk is the one IDENTITY names: on the GNU
 # root, the disk of the root, which the boot line's rach2.root= names by the
 # same identity, and on the new system the partition that its boot line's
 # rach2.rootimage= names, which the kernel mounted there. A partition that did
@@ -3576,7 +3576,7 @@ slot_holds()
 # choice.
 # shellcheck disable=SC2016 # the machine's shell expands it
 ON_DATA=$(cat << 'EOF'
-awk -v want="$want" '
+awk -v want="$data_spec" '
     FILENAME == "/proc/cmdline" {
         for (i = 1; i <= NF; i++)
             if ($i ~ /^rach2\.rootimage=/) { img = substr($i, 17); sub(/:.*/, "", img) }
@@ -3596,7 +3596,7 @@ awk -v want="$want" '
                 substr(root, length(id) + 2) == substr(r, length(rd) + 2)
         exit !ok
     }' /proc/cmdline /proc/mounts ||
-    { echo "release: /data is not the data partition $want that the release chose" >&2; exit 1; }
+    { echo "release: /data is not the data partition $data_spec that the release chose" >&2; exit 1; }
 EOF
 )'
 '
@@ -3789,9 +3789,9 @@ install_system()
         say "system: the command of lenovo system-first passed"
     fi
 
-    chosen=$(stage_sh spec 2>&1) || fail system "$chosen"
-    spec=$chosen
-    ON_DATA="want='$spec'
+    found=$(stage_sh spec 2>&1) || fail system "$found"
+    spec=$found
+    ON_DATA="data_spec='$spec'
 $ON_DATA"
     send_closure
     for f in nixos.closure nixos.registration nixos-root.ext2.gz; do

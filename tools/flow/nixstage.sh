@@ -27,9 +27,9 @@
 #
 # Every verb but `slot` first checks that /data is a partition of a disk and
 # not a directory of the root, on the GNU root that it is one of the installed
-# root's disk, and, when `want` in its environment names the partition that
-# release.sh chose, as `spec` printed it then, that /data is that partition;
-# it ends before it writes anything when it is not.
+# root's disk, and, when `data_spec` in its environment names the partition
+# that release.sh chose, as `spec` printed it then, that /data is that
+# partition; it ends before it writes anything when it is not.
 #
 # `stage` finds in STAGE what release.sh has copied there: `closure`, a line
 # `KIB INODES PATH` for each store path the system needs, `registration`, what
@@ -120,7 +120,7 @@ listed()
 }
 
 # on_data: end unless /data is a partition of a disk, and not the root's, and,
-# when `want` is set, unless it is that partition: on the GNU root the one
+# when `data_spec` is set, unless it is that partition: on the GNU root the one
 # `spec` prints, and on the new system the one its boot line's
 # rach2.rootimage= names, which the kernel mounted there.
 on_data()
@@ -132,17 +132,17 @@ on_data()
         *) fail "/data is no partition of a disk: ${data:-not mounted}" ;;
     esac
     [ "$data" != "$of" ] || fail "/data is on the root's partition, $of"
-    [ -n "${want:-}" ] || return 0
+    [ -n "${data_spec:-}" ] || return 0
     img=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rach2\.rootimage=\([^:]*\):.*$/\1/p')
-    chosen=$want want=
+    chosen=$data_spec data_spec=
     if [ -n "$img" ]; then
         is=$img
         [ "${data##*p}" = "${chosen##*,}" ] || is=
     else
         is=$(spec)
     fi
-    want=$chosen
-    [ "$is" = "$want" ] || fail "/data is $data, and not the data partition $want that the release chose"
+    data_spec=$chosen
+    [ "$is" = "$data_spec" ] || fail "/data is $data, and not the data partition $data_spec that the release chose"
 }
 
 # spec: print the data partition by its disk's identity, the one the boot
