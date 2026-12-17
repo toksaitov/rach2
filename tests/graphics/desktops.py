@@ -45,6 +45,10 @@ STEADY = 10
 # What the switch case's terminal line, and the kiosk's way out, write
 # desktopctl's reply to.
 SWITCH_OUT = Path("/tmp/sw.out")
+# The account's .bashrc in the switch case: the prompt of Debian's default
+# .bashrc, whose escape gives the terminal the title USER@HOST: DIR.
+BASHRC = HOME / ".bashrc"
+TITLED_PROMPT = "PS1='\\[\\e]0;\\u@\\h: \\w\\a\\]\\u@\\h:\\w\\$ '\n"
 # The image's default desktop, which the kiosk's help names as its way out.
 DEFAULT = Path("/usr/share/rach2/desktop-default")
 # The Whisker menu's panel module, which xfce4-panel loads into its own
@@ -495,10 +499,11 @@ def cmd_colour(socket_name):
         wl.dispatch()
 
 
-def toplevels(socket_name, app_id, activated):
+def toplevels(socket_name, app_id, activated, titled=""):
     """Wait for a toplevel whose app_id is `app_id`, the activated one when
-    `activated` is set, through wlr-foreign-toplevel-management, and give
-    its title."""
+    `activated` is set, whose title holds `titled`, through
+    wlr-foreign-toplevel-management, and give its title. Each change of the
+    toplevels is printed, their titles with them."""
     wl = Wayland(str(RUNTIME / socket_name))
     manager = wl.bind("zwlr_foreign_toplevel_manager_v1", 3)
     seen = {}
@@ -518,7 +523,8 @@ def toplevels(socket_name, app_id, activated):
             elif opcode == 5:  # done
                 seen[obj] = dict(seen.get(obj, {}), **pending)
                 top = seen[obj]
-                if top.get("app_id") == app_id and (not activated or 2 in top.get("states", [])):
+                if (top.get("app_id") == app_id and (not activated or 2 in top.get("states", [])) and
+                        titled in top.get("title", "")):
                     found.append(top.get("title", ""))
             elif opcode == 6:  # closed
                 seen.pop(obj, None)
@@ -533,7 +539,8 @@ def toplevels(socket_name, app_id, activated):
     shown = None
     while not found:
         wl.roundtrip()
-        names = sorted("%s %s" % (t.get("app_id", "-"), t.get("states", [])) for t in seen.values())
+        names = sorted("%s \"%s\" %s" % (t.get("app_id", "-"), t.get("title", ""), t.get("states", []))
+                       for t in seen.values())
         if names != shown:
             say("desktops: toplevels: %s" % ("; ".join(names) or "none"))
             shown = names
@@ -981,18 +988,30 @@ def cmd_terminal():
     """Wait until Xfce's session manager is idle, its clients started, which
     can be seconds before they draw; then wait for xfce4-terminal's toplevel,
     active, which the scenario opens with Super+Return once the screen shows
-    them all, and remove the reply file the line it types there writes. The
-    toplevel reads active as well when the panel or the dock, mapped after
-    it, has taken the keyboard from it. The console must not take the card
-    back between Xfce and Sway, since it would draw its text there."""
+    them all, with the title the shell's first prompt sets, and remove the
+    reply file the line it types there writes. The toplevel reads active as
+    well when the panel or the dock, mapped after it, has taken the keyboard
+    from it.
+
+    The terminal shows its window before its shell has started, and VTE
+    drops every key that comes before: it takes the pty, and so its input,
+    only when the start has ended (spawn_async_cb in vtegtk.cc). VTE reads
+    the title from the pty and xfce4-terminal adds it to its own, Terminal,
+    so the title shows the shell's prompt only once the keys reach the
+    shell. The root's bash has no .bashrc, so the account is given one with
+    the prompt of Debian's, whose escape sets the title. The console must
+    not take the card back between Xfce and Sway, since it would draw its
+    text there."""
     state = load()
     before = returns()
     if SWITCH_OUT.exists():
         SWITCH_OUT.unlink()
+    BASHRC.write_text(TITLED_PROMPT)
+    os.chown(BASHRC, UID, UID)
     owned(state, "org.xfce.SessionManager")
     idle(state)
     say("desktops: ready: terminal")
-    title = toplevels(state["wayland"], "xfce4-terminal", True)
+    title = toplevels(state["wayland"], "xfce4-terminal", True, USER + "@")
     say("desktops: terminal: \"%s\"" % title)
     term = newest("xfce4-terminal")
     path = environ(term["pid"]).get("PATH", "") if term else ""
