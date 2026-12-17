@@ -56,6 +56,21 @@ int bkl_held(void)
     return !bkl_host_free || *depth_now() > 0;
 }
 
+/** Suspend explicit holds. The fixture's default lock is implicit. */
+int bkl_drop(void)
+{
+    int depth = *depth_now();
+
+    *depth_now() = 0;
+    return depth;
+}
+
+/** Restore the explicit depth saved by `bkl_drop`. */
+void bkl_take(int depth)
+{
+    *depth_now() = depth;
+}
+
 /** Take the big lock as `bkl_enter` does and return 1, or take nothing and
  * return 0 while the row has another processor hold it
  * (`bkl_host_elsewhere`). */

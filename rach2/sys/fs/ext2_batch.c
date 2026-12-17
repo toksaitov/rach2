@@ -5,6 +5,7 @@
  */
 
 #include "ext2_internal.h"
+#include "../lib/kirq.h"
 #include "../lib/ksignal.h"
 
 /** Give back a write batch and every buffer page it holds; NULL is nothing. */
@@ -1131,15 +1132,17 @@ static int drain_enter(struct ext2_mount *em, int killable)
 /**
  * Write the batch out (`drain_stages`), its inodes' holds put and the cache
  * balanced after the lock goes (`drain_release`). A removed device fails at
- * once, also with nothing in the batch. The drain runs with or without the
- * big lock, which the cache's write side does not need (bcache.h). The
- * caller holds no `em->batch`. When `node` is given, the batch must still
- * hold it after taking the lock. 0, or -errno.
+ * once, also with nothing in the batch. Give the batch lock back before
+ * restoring the caller's big-lock depth, so a batch waiter gets its turn
+ * while the caller waits for the big lock. The caller holds no
+ * `em->batch`. When `node` is given, the batch must still hold it after
+ * taking the lock. 0, or -errno.
  */
 static int writeback_drain(struct ext2_mount *em, const struct ext2_node *node)
 {
     struct ext2_node *held[EXT2_WB_NODES];
-    int count, rc;
+    uint32_t flags;
+    int count, rc, depth;
 
     if (!(em->dev->flags & BLOCK_GONE) && !ext2_batch_pending(em)) {
         return 0;
@@ -1152,8 +1155,14 @@ static int writeback_drain(struct ext2_mount *em, const struct ext2_node *node)
         ext2_batch_unlock(em);
         return 0;
     }
+    flags = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(flags);
     rc = drain_stages(em, held, &count);
     ext2_batch_unlock(em);
+    flags = kirq_save();
+    bkl_take(depth);
+    kirq_restore(flags);
     drain_release(em, held, count);
     return rc;
 }
