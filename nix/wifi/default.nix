@@ -29,10 +29,11 @@ in
       pkgs.util-linux
       pkgs.wpa_supplicant
     ];
+    # The kernel makes wlan0 at boot, so a machine without one has no radio.
+    unitConfig.ConditionPathExists = "/sys/class/net/wlan0";
     serviceConfig = {
       UMask = "0077";
-      # wlan0 is the kernel's from boot; a start that finds no radio, or a
-      # daemon that ends, is tried again.
+      # A daemon that ends is started again.
       Restart = "always";
       RestartSec = 10;
     };
