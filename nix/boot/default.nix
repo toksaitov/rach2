@@ -5,10 +5,18 @@
 { config, pkgs, ... }:
 let
   # bootctl is the name of systemd's own tool in a NixOS system, so Rach2's is
-  # rach2-bootctl here. It is built from the sources of the tree.
-  bootctl = pkgs.runCommandCC "rach2-bootctl" { src = ../../utils; } ''
+  # rach2-bootctl here. It is built from the sources of the tree: utils and
+  # the kernel's limit of the boot line, which bootctl.c includes from there.
+  src = pkgs.lib.fileset.toSource {
+    root = ../..;
+    fileset = pkgs.lib.fileset.unions [
+      ../../utils
+      ../../rach2/sys/bootline.h
+    ];
+  };
+  bootctl = pkgs.runCommandCC "rach2-bootctl" { inherit src; } ''
     mkdir -p $out/bin
-    cd $src
+    cd $src/utils
     $CC -O2 -Wall -D_GNU_SOURCE -o $out/bin/rach2-bootctl \
       bootctl.c bootslot.c bootverb.c grubslot.c
   '';

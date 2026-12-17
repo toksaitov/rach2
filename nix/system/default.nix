@@ -41,6 +41,7 @@ let
       ../../man/man8/rach2-containers.8
       ../../man/man8/rach2-generation.8
       ../../man/man8/tailscaled.8
+      ../../rach2/sys/bootline.h
       ../../tests/fixtures/user-test
       ../../tests/system/rdp/clients/memory.nix
       ../../tests/system/rdp/clients/xfce.nix
