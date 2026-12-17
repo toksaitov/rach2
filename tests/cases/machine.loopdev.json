@@ -153,7 +153,7 @@
     },
     {
       "case_id": "machine.loopdev.ext2back",
-      "behavior": "an image on an ext2 volume is attached, mounted and written, and its second name, a hard link, is refused a device of its own",
+      "behavior": "an ext2 image sync leaves another file's batch on the backing volume pending, and a hard link to an attached image is refused a device of its own",
       "units": ["loopdev"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],

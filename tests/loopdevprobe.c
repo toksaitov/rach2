@@ -47,7 +47,9 @@
  * backing file before it returned. The counts are taken after the mount, so
  * the mount's own write of the volume's dirty flag is not among them.
  * `loopdevprobe ext2back` attaches an image that lives on an ext2 volume, and
- * refuses it a second device under a second name.
+ * refuses it a second device under a second name. The machine case also
+ * syncs a file of an ext2 image while the backing volume has a batch for
+ * another file.
  *
  * `loopdevprobe vfat`, `ext2` and `krffs` name the type inside the image,
  * `vfat` with no argument. Prints "LOOPPROBE OK (type)", the type or the
@@ -78,6 +80,7 @@
 #define O_WRONLY 1
 #define O_RDWR   2
 #define O_CREAT  0100
+#define O_EXCL   0200
 #define O_TRUNC  01000
 #define O_DIRECT 040000
 
@@ -87,8 +90,10 @@
 #define RENAME_EXCHANGE 2
 #if defined __x86_64__
 #define SYS_RENAMEAT2_ 316
+#define SYS_FDATASYNC_ 75
 #else
 #define SYS_RENAMEAT2_ 353
+#define SYS_FDATASYNC_ 148
 #endif
 
 #define PROT_READ   1
@@ -147,6 +152,25 @@ static char attach_b[] = "attach 1 ", attach_ro_b[] = "attach ro 1 ", detach_b[]
 static const char *mounts[MOUNTS_CAP];
 static int mount_count;
 static unsigned attached;
+static int image_sync_fd = -1, copy_fd = -1;
+static const char *copy_path;
+
+/** Close the files of the image sync row and remove its outer copy. */
+static void close_copy(void)
+{
+    if (image_sync_fd >= 0) {
+        syscall1(SYS_CLOSE, image_sync_fd);
+        image_sync_fd = -1;
+    }
+    if (copy_fd >= 0) {
+        syscall1(SYS_CLOSE, copy_fd);
+        copy_fd = -1;
+    }
+    if (copy_path) {
+        syscall1(SYS_UNLINK, (long)copy_path);
+        copy_path = 0;
+    }
+}
 
 /** mount(2), which keeps `target` for `undo` when it succeeds; the errno,
  * or 0. `target` is one of the probe's static paths. */
@@ -187,6 +211,7 @@ static void undo(void)
     char line[] = "detach 0";
     int pass, fd, i;
 
+    close_copy();
     for (pass = 0; pass < 2; pass++) {
         for (i = mount_count - 1; i >= 0; i--) {
             if (mounts[i] != 0 && syscall2(SYS_UMOUNT2, (long)mounts[i], 0) == 0) {
@@ -829,7 +854,6 @@ static void durable_mode(void)
     if (rc != 0) {
         fail_with("mounting the image", rc);
     }
-    (void)proc_disk_number;
     filler = syscall3(SYS_OPEN, (long)join(path, mount_dir, "filler.bin"),
                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (filler < 0) {
@@ -873,6 +897,62 @@ static void durable_mode(void)
 }
 
 /**
+ * Sync an overwrite in a mounted ext2 image beside a pending copy on its
+ * backing volume. The image must flush once, while the unrelated copy's
+ * 64 data images stay in the ext2 batch. On this fresh machine the buffer
+ * cache has room for them, so draining the copy would add its buffers.
+ */
+static void ext2back_copy(void)
+{
+    static char scratch[PATH_CAP];
+    static char data[4096];
+    char path[PATH_CAP];
+    int i, before, after, writes_before, syncs_before, writes, syncs;
+
+    if (control_on(attach_a, join(path, images_dir, "ext2.img")) != 0 ||
+        mount_at((long)node_a, (long)mount_dir, (long)"ext2", 0, 0) != 0) {
+        fail("mounting ext2 on an ext2 image file");
+    }
+    image_sync_fd = syscall3(SYS_OPEN, (long)join(path, mount_dir, "hello.txt"), O_WRONLY, 0);
+    if (image_sync_fd < 0) {
+        fail_with("opening the image's file", image_sync_fd);
+    }
+    copy_fd = syscall3(SYS_OPEN, (long)join(scratch, images_dir, "copy.work"),
+                       O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (copy_fd < 0) {
+        fail_with("opening the backing volume's copy", copy_fd);
+    }
+    copy_path = scratch;
+    for (i = 0; i < 64; i++) {
+        if (syscall3(SYS_WRITE, copy_fd, (long)data, sizeof(data)) != sizeof(data)) {
+            fail("filling the backing volume's write batch");
+        }
+    }
+    before = proc_disk_number("cache-buffers");
+    if (proc_disk_number("cache-limit") - before < 64) {
+        fail("the backing volume has too little cache room for the copy");
+    }
+    loop_counts(&writes_before, &syncs_before);
+    if (syscall3(SYS_WRITE, image_sync_fd, (long)"H", 1) != 1 ||
+        syscall1(SYS_FDATASYNC_, image_sync_fd) != 0) {
+        fail("syncing one overwrite inside the image");
+    }
+    loop_counts(&writes, &syncs);
+    after = proc_disk_number("cache-buffers");
+    if (writes_before < 0 || syncs_before < 0 || writes - writes_before != 1 ||
+        syncs - syncs_before != 1) {
+        fail_with("backing file syncs for one image overwrite", syncs - syncs_before);
+    }
+    if (after - before >= 32) {
+        fail_with("cache buffers added during the image sync", after - before);
+    }
+    close_copy();
+    if (unmount((long)mount_dir, 0) != 0 || control(detach_a) != 0) {
+        fail("unmounting and detaching the ext2 image");
+    }
+}
+
+/**
  * `ext2back`: the volume the file lives on need not be a FAT one, and a file
  * is named by its mount and its node rather than by a path, so a hard link
  * to an attached image is the same file and a second device over it is
@@ -884,6 +964,9 @@ static void ext2back_mode(void)
     int made, rc;
 
     mount_images("ext2", "mounting the ext2 volume that holds the image");
+    if (!native_images) {
+        ext2back_copy();
+    }
     join(path, images_dir, "krffs.img");
     if (syscall2(SYS_LINK, (long)path, (long)join(alias, images_dir, "alias.img")) != 0) {
         fail("a second name for the image");
@@ -905,7 +988,9 @@ static void ext2back_mode(void)
     if (made < 0 || syscall3(SYS_WRITE, made, (long)"on ext2\n", 8) != 8) {
         fail("writing the image on an ext2 volume");
     }
-    syscall1(SYS_FSYNC, made);
+    if (syscall1(SYS_FSYNC, made) != 0) {
+        fail("syncing the image on an ext2 volume");
+    }
     syscall1(SYS_CLOSE, made);
     if (unmount((long)mount_dir, 0) != 0) {
         fail("unmounting the image on an ext2 volume");

@@ -90,9 +90,9 @@ for f in fat.img:fat.img fat.img:odd2.img krffs.img:krffs.img ext2.img:ext2.img 
         fail "mcopy ${f#*:} to the disk"
 done
 
-# The disk of the ext2 volume with the KRFFS image.
+# The disk of the ext2 volume with the ext2 and KRFFS images.
 mkdir "$work/tree2" || fail "the ext2 volume's tree"
-cp "$work/krffs.img" "$work/tree2/krffs.img" || fail "the ext2 volume's image"
+cp "$work/krffs.img" "$work/ext2.img" "$work/tree2/" || fail "the ext2 volume's images"
 mkext2 "$work/tree2" "$work/ext2out" 16M || fail "mke2fs for the ext2 volume"
 { dd if=/dev/zero bs=512 count=$PART 2>/dev/null; cat "$work/ext2out"; } > "$work/ext2back.img" ||
     fail "the ext2 disk"
