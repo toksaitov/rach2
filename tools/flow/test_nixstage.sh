@@ -10,6 +10,9 @@
 #              the trial adopted the candidate: the same
 #   published  somebody publishes a candidate after the trial and the commit:
 #              `restore` puts back the rest and keeps that one with its pin
+#   collected  somebody collects Nix's garbage after the trial, which took
+#              the pins of the old candidate and fallback: they are kept, and
+#              `restore` puts back all that was selected
 #
 # Usage: sh tools/flow/test_nixstage.sh [SCRIPT] [CASE ...]
 #
@@ -262,13 +265,44 @@ case_published()
         "profiles/system system-1-link")
 }
 
-[ $# -gt 0 ] || set -- listing running saved published
+# collect_garbage: remove the profile's generations but the one it selects,
+# then each path of the store that no link under gcroots or the profile leads
+# to, as nix-collect-garbage -d does.
+collect_garbage()
+{
+    s=$(readlink "$profiles/system") || exit 1
+    for l in "$profiles"/system-*-link; do
+        [ "${l##*/}" = "$s" ] || rm -f "$l" || exit 1
+    done
+    find "$data/nix/var/nix/gcroots" "$profiles" -type l -exec readlink '{}' ';' > "$w/live" || exit 1
+    for p in "$data"/nix/store/*; do
+        grep -qxF "/nix/store/${p##*/}" "$w/live" || rm -rf "$p" || exit 1
+    done
+}
+
+case_collected()
+{
+    why=
+    installed
+    { ln -s "$(sys c)" "$pins/candidate" && sys c > "$(fs)/etc/rach2/generation.candidate"; } || exit 1
+    was=$(selection)
+    { nixstage stage "$(sys t)" && trial; } || { why="the trial failed: $(said)"; return; }
+    collect_garbage
+    nixstage restore || { why="restore failed: $(said)"; return; }
+    why=$(same "$was")
+    for k in r f c; do
+        [ -d "$data$(sys "$k")" ] || why="$why $(sys "$k") was collected;"
+    done
+}
+
+[ $# -gt 0 ] || set -- listing running saved published collected
 for c; do
     case $c in
         listing) case_listing ;;
         running) case_running ;;
         saved) case_saved ;;
         published) case_published ;;
+        collected) case_collected ;;
         *) echo "test_nixstage: no case $c" >&2 && exit 2 ;;
     esac
     verdict "$c" "$why"
