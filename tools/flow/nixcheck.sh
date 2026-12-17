@@ -19,16 +19,40 @@
 #   apps     the test account runs the vendors' programs without a window:
 #            both Javas, a frame that Blender renders on the processor, and
 #            a PDF that LibreOffice makes of a text
+#   desktop  the test account logs in at the login window by its keys, and
+#            trial.sh judges the GPU's drawing in OpenGL and Vulkan by the
+#            render ring's requests, 10 s of H.264 encoded and decoded through
+#            VA-API by the video ring's, a tone played and a recording made
+#            through PipeWire by the sound card's counters, the portals, and a
+#            second login (tests/system/installed-desktop/trial.sh). Its
+#            programs are those of /run/rach2-checks, which the release links
+#            for the trial boot alone. For as long as the check runs, a copy
+#            of /etc/shadow with a password of the check's own for the account
+#            is mounted over it, and an empty home over the account's. The
+#            password is made on the machine, in no file or log, and its hash
+#            only in the copy. It sets the speaker to volume 1 and the panel's
+#            light to its lowest, plays a tone for 5 s and takes the screen
+#            for about a minute, so a release that runs it is announced as the
+#            machine skill says. On every exit the account, the volume, the
+#            light and the login window's last account are as they were.
+#            Without a GPU of Intel's, in QEMU, it says that it leaves out the
+#            GPU's and the video engine's steps. trial.sh has ten minutes.
 #
 # Each workload runs without a person, in minutes at most, from what the system
-# has: nothing is downloaded. It removes what it made on every exit path.
-# Each verb prints `nixcheck: VERB: ok` and exits 0, or exits 1 with the
-# reason on stderr.
+# has, or desktop's from what the release brought: nothing is downloaded. It
+# removes what it made on every exit path. Each verb prints `nixcheck: VERB:
+# ok` and exits 0, or exits 1 with the reason on stderr.
 
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
 user='test'
 work=''
 image=''
+# What desktop changed, for the exit to put back: the directory of what it
+# kept, only root's; the account's home and its copy mounted there; and the
+# volume, empty until it was read.
+checks=/run/rach2-checks
+last=/var/lib/rach2-greeter/.cache/rach2-greeter/last
+kept='' home='' fresh='' shadow='' bound='' volume=''
 
 fail()
 {
@@ -44,6 +68,52 @@ cleanup()
         ! grep -q " $work/mnt " /proc/mounts || umount -l "$work/mnt"
         rm -rf "$work"
     fi
+    [ -z "$kept" ] || undo
+}
+
+# undo: put back what desktop changed, the check's password first and the home
+# once the account's sessions, which hold it, have ended.
+undo()
+{
+    [ -z "$shadow" ] || umount /etc/shadow || umount -l /etc/shadow
+    if [ -n "$bound" ]; then
+        signout
+        umount "$home" 2> /dev/null || umount -l "$home"
+    fi
+    [ -z "$fresh" ] || rm -rf "$fresh"
+    if [ -f "$kept/last.state" ]; then
+        if [ -f "$kept/last" ]; then
+            cp -p "$kept/last" "$last"
+        else
+            rm -f "$last"
+        fi
+        systemctl reset-failed desktop-greeter.service 2> /dev/null
+        systemctl restart desktop-greeter.service
+    fi
+    # SOUND_MIXER_WRITE_VOLUME.
+    [ -z "$volume" ] || "$checks/bin/guest-python" -c 'import fcntl, os, struct, sys
+fcntl.ioctl(os.open("/dev/mixer", os.O_RDWR), 0xC0044D00, struct.pack("i", int(sys.argv[1])))' "$volume"
+    if [ -f "$kept/lights" ]; then
+        while read -r level light; do
+            echo "$level" > "$light"
+        done < "$kept/lights"
+    fi
+    rm -rf "$kept"
+}
+
+# signout: end the test account's sessions and its manager, and wait a minute
+# at most for them to go.
+signout()
+{
+    systemctl stop "desktop-session@$user.service" 2> /dev/null
+    loginctl terminate-user "$user" 2> /dev/null
+    manager=user@$(id -u "$user").service
+    i=0
+    while { [ -n "$(loginctl show-user "$user" -P Sessions 2> /dev/null)" ] ||
+        systemctl is-active -q "$manager"; } && [ "$i" -lt 60 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -193,12 +263,77 @@ EOF
         fail "apps: LibreOffice made no PDF: $(tail -n 1 "$work/office.log" 2> /dev/null)"
 }
 
+# desktop: see the header.
+desktop()
+{
+    id "$user" > /dev/null 2>&1 || fail "desktop: no account $user"
+    trial=$checks/share/rach2-checks/trial.sh
+    { [ -r "$trial" ] && [ -x "$checks/bin/guest-python" ]; } ||
+        fail "desktop: no trial.sh and its programs at $checks, which the release links on the trial boot"
+    [ -z "$(loginctl show-user "$user" -P Sessions 2> /dev/null)" ] || fail "desktop: $user is signed in"
+    home=$(getent passwd "$user" | cut -d : -f 6)
+    [ -d "$home" ] || fail "desktop: $user has no home"
+    kept=$(mktemp -d /run/nixcheck.XXXXXX) || fail "desktop: no directory for what it changes"
+
+    # SOUND_MIXER_READ_VOLUME.
+    volume=$("$checks/bin/guest-python" -c 'import fcntl, os, struct
+print(struct.unpack("i", fcntl.ioctl(os.open("/dev/mixer", os.O_RDWR), 0x80044D00, bytes(4)))[0])') ||
+        fail "desktop: the volume could not be read"
+    for light in /sys/class/backlight/*/brightness; do
+        [ ! -e "$light" ] || echo "$(cat "$light") $light" >> "$kept/lights" ||
+            fail "desktop: the light could not be read"
+    done
+    [ ! -e "$last" ] || cp -p "$last" "$kept/last" || fail "desktop: the login window's last account could not be kept"
+    : > "$kept/last.state"
+
+    password=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
+    [ "${#password}" -eq 24 ] || fail "desktop: no password could be made"
+    hash=$(printf '%s\n' "$password" | "$checks/bin/mkpasswd" -m sha-512 -s) ||
+        fail "desktop: the password could not be hashed"
+    awk -F : -v OFS=: -v u="$user" -v h="$hash" '$1 == u { $2 = h; n++ } { print } END { exit n != 1 }' \
+        /etc/shadow > "$kept/shadow" || fail "desktop: /etc/shadow has no one line of $user"
+    { chown --reference=/etc/shadow "$kept/shadow" && chmod --reference=/etc/shadow "$kept/shadow"; } ||
+        fail "desktop: the copy of /etc/shadow could not be made like it"
+    mount --bind "$kept/shadow" /etc/shadow || fail "desktop: the check's password could not be given to $user"
+    shadow=1
+    fresh=$(mktemp -d /tmp/nixcheck-home.XXXXXX) || fail "desktop: no home could be made for $user"
+    { chown "$user:$(id -gn "$user")" "$fresh" && chmod 700 "$fresh"; } || fail "desktop: $fresh could not be given to $user"
+    mount --bind "$fresh" "$home" || fail "desktop: the check's home could not be mounted over $home"
+    bound=1
+
+    intel=''
+    for d in /sys/bus/pci/devices/*; do
+        if [ "$(cat "$d/vendor" 2> /dev/null)" = 0x8086 ]; then
+            case $(cat "$d/class") in
+                0x03*) intel=1 ;;
+            esac
+        fi
+    done
+    if [ -z "$intel" ]; then
+        echo "nixcheck: desktop: left out: the GPU's drawing, Vulkan and the video engine, since no GPU of Intel's is on the PCI bus"
+        RACH2_TRIAL_RENDERER=llvmpipe
+        export RACH2_TRIAL_RENDERER
+    fi
+    echo "nixcheck: desktop: plays a tone for 5 s at volume 1 and takes the screen for about a minute"
+    # trial.sh sets no limit; ten minutes are ten times what it took on the
+    # Lenovo, and a release must not wait for a window that never comes.
+    status=0
+    RACH2_TRIAL_PATH=$checks/bin RACH2_TRIAL_OUT=$kept/trial PATH="$checks/bin:$PATH" \
+        timeout 600 bash "$trial" "$password" > "$kept/trial.log" 2>&1 || status=$?
+    cat "$kept/trial.log"
+    if [ "$status" -ne 0 ]; then
+        said=$(grep '^trial: [a-z]*: fail: ' "$kept/trial.log" | tail -n 1)
+        [ "$status" -ne 124 ] || said="trial.sh did not end in ten minutes: $(tail -n 1 "$kept/trial.log")"
+        fail "desktop: ${said:-trial.sh ended with status $status: $(tail -n 1 "$kept/trial.log")}"
+    fi
+}
+
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 verb=${1:-}
 [ "$#" -gt 0 ] && shift
 case $verb in
     running) running "${1:-}" ;;
-    packages | docker | fuse | apps) "$verb" ;;
-    *) fail "usage: nixcheck.sh running TOPLEVEL | packages | docker | fuse | apps" ;;
+    packages | docker | fuse | apps | desktop) "$verb" ;;
+    *) fail "usage: nixcheck.sh running TOPLEVEL | packages | docker | fuse | apps | desktop" ;;
 esac
 echo "nixcheck: $verb: ok"

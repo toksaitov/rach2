@@ -90,7 +90,12 @@ lenovo netconsole 6666
 # cases above.
 # `system-checks` are the verbs of tools/flow/nixcheck.sh that follow them on
 # that boot, before the commit: the system's own workloads, which need its
-# programs and services and run without a person, in minutes.
+# programs and services and run without a person, in minutes; `desktop` plays
+# a tone and takes the screen, so the release is announced on its card ten
+# minutes before, as the machine skill says. `system-tools` is the Nix file of
+# the programs that the cases and the checks use and the system lacks, which
+# the release copies beside it, selects nowhere and links at /run/rach2-checks
+# for the trial boot alone.
 # Without the first line a release does not install the system. A line
 # `lenovo system-first COMMAND` has the release run COMMAND, from the root of
 # the tree it installs, after the GNU root's install and before it copies the
@@ -109,6 +114,7 @@ lenovo beside 59c43f9cde2217bbdf5efa370be52bc0bfc9362a3bba506487e1f4f076b93034
 lenovo system-modules nix/system/lenovo.nix nix/system/owner.nix
 lenovo system-programs blender chatgpt claude-desktop clion code docker firefox idea libreoffice pip3 prismlauncher rach2-game rdp-cred rider slack steam tailscale telegram-desktop unityhub vlc with-java25 with-java8
 lenovo system-units containerd.service desktop-front.service docker.service rdpd.service tailscaled.service
-lenovo system-cases dirgrow loopdevprobe.ext2back loopprobe suidprobe sudoprobe tcptest udptest vhangprobe zombieprobe musl/devtest musl/devwatchmusl musl/epollmusl musl/inodechurnmusl musl/inotifymusl musl/loginmusl musl/mountapimusl musl/mountinfomusl musl/mountpropmusl musl/nsmusl musl/passwdmusl musl/pidfdmusl musl/proclinkmusl musl/ptymusl musl/schedmusl musl/seccompmusl musl/smpmusl musl/suidmusl musl/synthmntmusl musl/tcpsendrecv musl/threadmusl musl/ttymusl musl/uevdevmusl musl/unixmusl musl/wchanmusl
+lenovo system-cases camera/easycamera dirgrow loopdevprobe.ext2back loopprobe suidprobe sudoprobe tcptest udptest vhangprobe zombieprobe musl/devtest musl/devwatchmusl musl/epollmusl musl/inodechurnmusl musl/inotifymusl musl/loginmusl musl/mountapimusl musl/mountinfomusl musl/mountpropmusl musl/nsmusl musl/passwdmusl musl/pidfdmusl musl/proclinkmusl musl/ptymusl musl/schedmusl musl/seccompmusl musl/smpmusl musl/suidmusl musl/synthmntmusl musl/tcpsendrecv musl/threadmusl musl/ttymusl musl/uevdevmusl musl/unixmusl musl/wchanmusl
 lenovo system-target /data/native
-lenovo system-checks packages docker fuse apps
+lenovo system-checks packages docker fuse apps desktop
+lenovo system-tools tests/system/installed-desktop/release.nix

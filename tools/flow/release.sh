@@ -322,7 +322,12 @@
 #   system-units` active; and then the native cases of `lenovo system-cases`,
 #   staged in `lenovo system-target`, must pass, and the workloads of `lenovo
 #   system-checks`, each a verb of nixcheck.sh, which use the system's own
-#   programs, Docker and FUSE among them. The running system then commits
+#   programs, Docker and FUSE among them. Before the native cases, the store
+#   path of the Nix file that `lenovo system-tools` names, which the build
+#   makes and the install copies beside the system without selecting it, is
+#   linked at /run/rach2-checks for that boot alone, as a root of Nix's
+#   collector, for the cases and the workloads that need programs the system
+#   lacks; a later collect removes it. The running system then commits
 #   itself, `bootctl booted` and `bootctl commit`, and gets an
 #   /etc/rach2/release of its own, with a line `system` that names its store
 #   path. An ordinary reboot must bring it up again, its checks passed, running
@@ -1108,6 +1113,7 @@ build()
     nixos='' nixfiles=''
     if new_system; then
         nixfiles='images/nixos.system images/nixos.closure images/nixos.registration images/nixos.image images/nixos-root.ext2.gz'
+        [ -z "$(setting lenovo system-tools)" ] || nixfiles="$nixfiles images/nixos.checks"
         nixos=$(nix_release)
     fi
     # The manifest stages the WAD as an optional file, so a root built
@@ -3533,7 +3539,8 @@ nix_release()
     for nr_m in $(setting lenovo system-modules); do
         nr_list="$nr_list \$PWD/$nr_m"
     done
-    echo "ARCH=x86_64 make -j16 nix-release NIX_MODULES=\"[$nr_list ]\" &&"
+    nr_tools=$(setting lenovo system-tools)
+    echo "ARCH=x86_64 make -j16 nix-release NIX_MODULES=\"[$nr_list ]\"${nr_tools:+ NIX_CHECKS=$nr_tools} &&"
 }
 
 # write_release [LINE]: write /etc/rach2/release of the system the machine
@@ -4034,6 +4041,12 @@ $ON_DATA"
     lenovo "$ON_DATA" 2> "$state/nixstage.log" ||
         fail system "the trial boot: $(tail -n 1 "$state/nixstage.log")"
     say "system: the trial boot passed its checks"
+    if [ -n "$(setting lenovo system-tools)" ]; then
+        tools=$(cat "$files/nixos.checks")
+        lenovo "nix-store --add-root /run/rach2-checks --realise '$tools'" > /dev/null 2> "$state/nixstage.log" ||
+            fail system "the trial boot: the checks' programs could not be linked at /run/rach2-checks: $(tail -n 1 "$state/nixstage.log")"
+        say "system: the checks' programs $tools are at /run/rach2-checks"
+    fi
     native_stage
     id=milestone$milestone-$(echo "$sha" | cut -c 1-12)-system-$(date -u '+%m%d-%H%M%S')
     native_run || fail system "the native cases' run $id failed: $(

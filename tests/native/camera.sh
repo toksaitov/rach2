@@ -20,10 +20,19 @@
 # The capture needs no desktop session, plays no sound and draws nothing;
 # the camera's light is on while it runs. The last line is `camera: result:
 # pass` or `fail: why`, and the status 0 on a pass.
+#
+# On the new system's trial boot the release links at /run/rach2-checks the
+# programs that its checks bring, v4l2-ctl among them, and its su gives the
+# user a PATH of /bin and /usr/bin alone, so the user's shell then gets those
+# and the system's. On QEMU's machine, which has no camera, as in
+# nix/boot/release_check.py --real, it says that it leaves the capture out and
+# passes.
 set -eu
 
 desk=desktop
 here=$(pwd)
+path=
+[ ! -d /run/rach2-checks/bin ] || path=/run/rach2-checks/bin:/run/wrappers/bin:/run/current-system/sw/bin
 
 fail()
 {
@@ -32,6 +41,11 @@ fail()
 }
 
 [ "$(id -u)" = 0 ] || fail "run as root"
+if [ "$(cat /sys/class/dmi/id/sys_vendor 2> /dev/null)" = QEMU ]; then
+    echo "camera: left out: the capture, since QEMU's machine has no camera"
+    echo "camera: result: pass"
+    exit 0
+fi
 id -u "$desk" > /dev/null 2>&1 || fail "no account $desk"
 [ -r camera.py ] || fail "no camera.py in the workspace"
 chmod a+rx "$here"
@@ -39,7 +53,8 @@ chmod a+r camera.py
 last=$(dmesg | tail -n 1)
 status=0
 # shellcheck disable=SC2016 # the user's shell expands it
-su -s /bin/sh "$desk" -c 'exec python3 -B "$1" lenovo' sh "$here/camera.py" > camera.out 2>&1 || status=$?
+su -s /bin/sh "$desk" -c '[ -z "$1" ] || export PATH="$1"; exec python3 -B "$2" lenovo' \
+    sh "$path" "$here/camera.py" > camera.out 2>&1 || status=$?
 cat camera.out
 dmesg | awk -v last="$last" '$0 == last { n = 0; next } { line[++n] = $0 }
     END { for (i = 1; i <= n; i++) print line[i] }' > camera.log
