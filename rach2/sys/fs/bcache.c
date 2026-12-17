@@ -2438,17 +2438,10 @@ static int write_one(struct bbuf *b, uint32_t flags)
 static uint8_t *run_stage;
 static int run_stage_busy; /* under `cache_spin`, as `run_stage`'s first set */
 #define RUN_BLOCKS (BLOCK_REQ_MAX_SECTORS / BCACHE_BLOCK_SECTORS)
-/* The buffers of the write run that has the staging buffer. Only that run
- * touches them: `run_gather` fills them in the one section under
- * `cache_spin` that marks the buffer busy, and the run's writer reads them
- * across the sleep in its request and on a failed or halted device's path,
- * and gives the buffer back last (`stage_free`). A write inside that
- * request, as a loop device's write of its file is, on the same stack,
- * finds the buffer busy and writes its blocks one at a time. It cannot wait
- * for the buffer, which the holder gives back only once the request that
- * waits for this write has returned. The pointers are not on the stack,
- * where 256 of them took 2 KiB of a frame that a write-back through a loop
- * device has twice for each device on the stack. */
+/* The buffers of the write run that has the staging buffer, from
+ * `run_gather` to `stage_free`, which only that run's writer reads. They
+ * are not on its stack, where 256 pointers took 2 KiB of a frame that a
+ * write-back through a loop device has twice for each device on the stack. */
 static struct bbuf *run_held[RUN_BLOCKS];
 
 /** Give the staging buffer back for the next run. */
