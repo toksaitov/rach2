@@ -66,10 +66,14 @@ Usage: python3 -I replay.py [--seed S] [--jobs N] [--most M] [--kills | --every]
            [--mount KERNEL ROOT QEMU] [--patient] DIR
 
 The last line is `replay: pass: ...` or `replay: fail: ...`, and the status 0
-or 1.
+or 1. The script first refuses io_uring to itself and to every program it
+starts (refuse_uring), so that a QEMU of its own runs its main loop on epoll
+in a run by hand as under etude.
 """
 
 import bisect
+import ctypes
+import errno
 import mmap
 import multiprocessing
 import os
@@ -1510,8 +1514,43 @@ def describe(run, k):
     return "entry %d, %s, %s" % (k, blocks, " and ".join(roles))
 
 
+class SockFilter(ctypes.Structure):
+    """Linux's struct sock_filter, one instruction of a classic BPF program."""
+    _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8),
+                ("k", ctypes.c_uint32)]
+
+
+class SockFprog(ctypes.Structure):
+    """Linux's struct sock_fprog, a program of `len` instructions."""
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(SockFilter))]
+
+
+def refuse_uring():
+    """Refuse io_uring_setup(2) to this process and every program it starts,
+    with EPERM, as etude does to the cases it runs (posix_refuse_uring), so
+    that each QEMU started here runs its main loop on epoll: on io_uring the
+    loop of QEMU 10.2.1 can lose the wake-up of a guest's power off, and the
+    machine runs on (dev-log/92-apps/upstream.md). It sets no_new_privs, under
+    which a set-user-ID program runs as its caller. Raise OSError when the
+    kernel takes no filter."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Load the call's number; io_uring_setup is 425 on i686 and x86-64 alike.
+    code = (SockFilter * 4)(SockFilter(0x20, 0, 0, 0),
+                            SockFilter(0x15, 0, 1, 425),
+                            SockFilter(0x06, 0, 0, 0x00050000 | errno.EPERM),
+                            SockFilter(0x06, 0, 0, 0x7fff0000))
+    prog = SockFprog(len(code), code)
+    one, zero = ctypes.c_ulong(1), ctypes.c_ulong(0)
+    # PR_SET_NO_NEW_PRIVS is 38; PR_SET_SECCOMP 22 with SECCOMP_MODE_FILTER 2.
+    if (libc.prctl(38, one, zero, zero, zero) != 0 or
+            libc.prctl(22, ctypes.c_ulong(2), ctypes.byref(prog), zero, zero) != 0):
+        e = ctypes.get_errno()
+        raise OSError(e, "cannot refuse io_uring: %s" % os.strerror(e))
+
+
 def main(argv):
     global RUN, SILENCE  # pylint: disable=global-statement
+    refuse_uring()
     seed = 6315
     jobs = 4
     most = 3
