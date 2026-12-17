@@ -10,7 +10,7 @@
 # is updated; the machines' caches keep the files they have. A new build is a
 # new line in place of the old one, with the digest of the file downloaded
 # from the release's repository over HTTPS.
-main linux-lts 6.18.67-r0 cbfee19153c1665b5aee122d8272789a9190137cda7f0163671a24f30fc83af7
+main linux-lts 6.18.68-r0 313d5c22137a74258b03e0bac3e29f30f3ca4c6fc374cd415a71144c2c8e13ed
 main musl 1.2.6-r3 e142255d0fa397f14318996bc10378093dcc069dc3dd1b6818c8f28a789c21da
 main libcrypto3 3.5.10-r0 4d83ddbbfb98473a7a203abcef0388a1ded210d9e08d9605cc3efb1f5904c817
 main libssl3 3.5.10-r0 f854b75592662f5cf4057386deda2af70b88cf24c688ab516c45bb08039534a4
@@ -19,7 +19,7 @@ main busybox 1.37.0-r32 5aa726009dd00e4b0f07cc78b8ed7310c02dd628e2cc093cd8d2af57
 main hostapd 2.11-r4 7e29b53d79834a3057caffa47d7083a6d3b7babd77a2229840e47adf9f587eb7
 main libnl3 3.11.0-r0 b8c9b0a045b1615027b58618103f3dabeca69aacb80b527ac7b96ba354aba4a4
 main wpa_supplicant 2.11-r4 6b3dc3546634cebd64570162b6b399582a83d6d00635d7436804e39a7850a0ef
-main dbus-libs 1.16.2-r2 105f6ba17454c587ca9345f9deb348012d1950588a22da42120c954d396c99b6
+main dbus-libs 1.16.6-r0 10b9c934c3265e6f7dbb3796a5fe7002205961e90312b3f3433644bdeb17026b
 main pcsc-lite-libs 2.4.0-r4 f01c9af6f32a01dc385e7959dd2215711ab1037afe45f0cbf34efb19c7cb39ac
 main iw 6.17-r0 fa011d7ca3e49b6262a4fda3790cb5fa0c9ff6e3078e7c592798fb049f2c8769
 main dnsmasq 2.92_p2-r0 095f4f59a10275de669137318432de21c1da048bb5d840492a1964f5c3223e0a
