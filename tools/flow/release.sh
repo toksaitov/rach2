@@ -474,7 +474,8 @@ PREPARE_COPY=$OWNER/build/worktrees/prepare
 # The commands that put the testing host's Doom WAD in a copy there. Git
 # keeps no WAD and a sync from a fresh worktree sends none, so the copy takes
 # the host's.
-WAD="{ cp /etc/rach2/doom1.wad ports/doom/doom1.wad ||
+WAD="{ cmp -s /etc/rach2/doom1.wad ports/doom/doom1.wad ||
+            cp /etc/rach2/doom1.wad ports/doom/doom1.wad ||
             { echo 'release: wad: the testing host has no /etc/rach2/doom1.wad' >&2; false; }; } &&
         sh ports/doom/fetch_wad.sh"
 
