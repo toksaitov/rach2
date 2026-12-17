@@ -1,0 +1,249 @@
+#!/bin/sh
+# test_nixstage.sh: cases of nixstage.sh on a data partition made up here, for
+# how a release's install keeps and puts back what the machine has selected.
+#
+#   listing    the pins do not read in `save`: it fails, and `restore` keeps
+#              them all
+#   running    the image's running record does not read in `restore`: it
+#              fails, keeps what it saved, and puts it all back when run again
+#   saved      a record that `save` kept does not read in `restore`, after
+#              the trial adopted the candidate: the same
+#
+# Usage: sh tools/flow/test_nixstage.sh [SCRIPT] [CASE ...]
+#
+# SCRIPT is the nixstage.sh to judge, by default the one beside this file;
+# with no CASE, every case runs. It runs as the caller, an ordinary user,
+# with /data and /mnt/nixroot moved to a scratch directory. A root image is a
+# file with the UUID of an ext2 file system at its place, and its file system
+# a directory that the UUID names, which open_image puts at the mount point.
+# A system is a directory of the store with an init and programs named
+# nix-store and nix-env that do the little that `stage` asks of them; a
+# trial boot is judged by the tree's own rach2-generation, `healthy`. A file
+# or directory whose mode keeps it from the caller stands for one whose inode
+# does not read. Each case prints `test_nixstage: CASE: pass` or its failure,
+# and the status is 1 after any.
+
+here=$(cd "$(dirname "$0")" && pwd)
+script=$here/nixstage.sh
+generation=$here/../../nix/activation/rach2-generation.sh
+case ${1:-} in
+    */* | *.sh) script=$1 && shift ;;
+esac
+[ "$(id -u)" != 0 ] || { echo "test_nixstage: run it as an ordinary user, whom a mode stops" >&2; exit 2; }
+mkdir -p "${TMPDIR:-build/tmp}" || exit 1
+w=$(mktemp -d "$(cd "${TMPDIR:-build/tmp}" && pwd)/nixstage.XXXXXX") || exit 1
+trap 'chmod -R u+rwx "$w" 2> /dev/null; rm -rf "$w"' EXIT
+trap 'exit 1' HUP INT TERM
+data=$w/data
+pins=$data/nix/var/nix/gcroots/rach2
+profiles=$data/nix/var/nix/profiles
+stage=$data/nixos/stage
+image=$data/nixos/root.ext2
+status=0
+
+# verdict CASE [FAILURE]: print the case's outcome.
+verdict()
+{
+    if [ -z "${2:-}" ]; then
+        echo "test_nixstage: $1: pass"
+    else
+        echo "test_nixstage: $1: failed: $2"
+        status=1
+    fi
+}
+
+# program FILE: make FILE a program from standard input.
+program()
+{
+    { echo '#!/bin/sh'; cat; } > "$1" && chmod +x "$1"
+}
+
+# uuid FILE: print the UUID of the made-up ext2 file system FILE.
+uuid()
+{
+    od -An -tx1 -j1128 -N16 "$1" | tr -d ' \n'
+}
+
+# fs: print the directory of the file system of the root image.
+fs()
+{
+    echo "$w/fs/$(uuid "$image")"
+}
+
+# sys KIND: print the store path of the made-up system KIND.
+sys()
+{
+    printf '/nix/store/%s-nixos-system-%s\n' "$(printf %032d 0 | tr 0 "$(echo "$1" | tr rfctdabx 01234567)")" "$1"
+}
+
+mkdir -p "$w/bin" || exit 1
+sed -e "s|/data\([/ ]\)|$data\1|g" -e "s|/mnt/nixroot|$w/mnt|g" -e "s|\"\$top/|\"$data\$top/|g" \
+    "$script" > "$w/rewritten" || exit 1
+cat > "$w/stubs" << EOF || exit 1
+on_data() { data=/dev/disk0p5 of=/dev/disk0p3; }
+spec() { echo UUID=made-up,5; }
+cleanup() { :; }
+mount() { :; }
+umount() { :; }
+open_image()
+{
+    u=\$(od -An -tx1 -j1128 -N16 \$image | tr -d ' \\n')
+    { [ -n "\$u" ] && [ -d "$w/fs/\$u" ] && rm -f \$mnt && ln -s "$w/fs/\$u" \$mnt; } ||
+        fail "\$image would not mount"
+    root=1
+}
+close_image()
+{
+    rm -f \$mnt || fail "\$image would not unmount"
+    root=
+}
+EOF
+awk -v stubs="$w/stubs" '/^case "\$\{1:-\} \$#" in$/ { while ((getline l < stubs) > 0) print l } { print }' \
+    "$w/rewritten" > "$w/nixstage.sh" || exit 1
+grep -q '^close_image()$' "$w/nixstage.sh" || { echo "test_nixstage: $script has no dispatch to stub" >&2; exit 2; }
+program "$w/bin/nix-store" << 'EOF' || exit 1
+[ "$1" != --load-db ] || cat > /dev/null
+EOF
+program "$w/bin/nix-env" << EOF || exit 1
+# -p PROFILE --set PATH: a generation of the profile system that selects PATH.
+n=1
+while [ -L "$profiles/system-\$n-link" ]; do n=\$((n + 1)); done
+ln -s "\$4" "$profiles/system-\$n-link" && ln -sfn "system-\$n-link" "$profiles/.new" &&
+    mv -fT "$profiles/.new" "$profiles/system"
+EOF
+program "$w/bin/bootctl" << 'EOF' || exit 1
+# What rach2-generation reads of a boot that took the candidate's record.
+[ "$*" != generation ] || echo 'bootctl: generation: empty'
+EOF
+
+# image_file FILE GENERATION: make FILE a root image whose file system starts
+# GENERATION, as mkroot.sh makes one.
+image_file()
+{
+    { head -c 1128 /dev/zero && head -c 16 /dev/urandom && head -c 4096 /dev/zero; } > "$1" || exit 1
+    mkdir -p "$w/fs/$(uuid "$1")/etc/rach2" &&
+        echo "$2" > "$w/fs/$(uuid "$1")/etc/rach2/generation" || exit 1
+}
+
+# machine: make a data partition with the made-up systems in its store and
+# what release.sh copies for `stage` of the system t, but no image, pin or
+# profile.
+machine()
+{
+    chmod -R u+rwx "$data" "$w/fs" 2> /dev/null
+    rm -rf "$data" "${w:?}/fs" "${w:?}/mnt" || exit 1
+    mkdir -p "$stage" "$data/nix/var/nix" "$w/fs" || exit 1
+    for k in r f c t d a b x; do
+        at=$data$(sys "$k")
+        mkdir -p "$at/sw/bin" && echo ': made up' | program "$at/init" &&
+            cp "$w/bin/nix-store" "$w/bin/nix-env" "$at/sw/bin/" || exit 1
+    done
+    echo "4 1 $(sys t)" > "$stage/closure" && sys t > "$stage/registration" || exit 1
+    image_file "$w/new" "$(sys t)"
+    gzip -c "$w/new" > "$stage/root.ext2.gz" || exit 1
+}
+
+# installed: make a machine whose image runs r with f as its fallback, each
+# pinned, and whose system profile selects r.
+installed()
+{
+    machine
+    image_file "$image" "$(sys r)"
+    sys f > "$(fs)/etc/rach2/generation.fallback" || exit 1
+    echo "healthy $(sys r) 2026-12-17T00:00:00Z" > "$(fs)/etc/rach2/health" || exit 1
+    mkdir -p "$pins" "$profiles" && ln -s "$(sys r)" "$pins/running" &&
+        ln -s "$(sys f)" "$pins/fallback" && ln -s "$(sys r)" "$profiles/system-1-link" &&
+        ln -s system-1-link "$profiles/system" || exit 1
+}
+
+# selection: print the image's records, the pins and the profile's links.
+selection()
+{
+    for f in "$(fs)"/etc/rach2/*; do
+        [ ! -f "$f" ] || echo "${f##*/} $(cat "$f")"
+    done
+    for l in "$pins"/* "$profiles"/*; do
+        [ ! -L "$l" ] || echo "${l#"$data"/nix/var/nix/} $(readlink "$l")"
+    done
+}
+
+# same BEFORE: print what differs when the selection is not BEFORE.
+same()
+{
+    now=$(selection)
+    [ "$now" = "$1" ] || echo "the selection was: $(echo "$1" | tr '\n' ';') and is: $(echo "$now" | tr '\n' ';')"
+}
+
+# nixstage VERB [ARG]: run the script, its output to $w/log.
+nixstage()
+{
+    PATH=$w/bin:$PATH sh "$w/nixstage.sh" "$@" > "$w/log" 2>&1
+}
+
+# said: print the script's last line.
+said()
+{
+    tail -n 1 "$w/log"
+}
+
+# trial: judge the boot of the image's candidate that passed its checks, as
+# the system does on the release's trial boot, by the tree's rach2-generation.
+trial()
+{
+    # shellcheck disable=SC2016 # the script's own words
+    sed -e "s|^RECORDS=.*|RECORDS=$(fs)/etc/rach2|" -e "s|^PINS=.*|PINS=$pins|" \
+        -e "s|^LOCK=.*|LOCK=$w/lock|" -e "s|/proc/cmdline|$w/cmdline|" \
+        -e 's|"$(id -u)" = 0|0 = 0|' "$generation" > "$w/generation.sh" || exit 1
+    echo 'rach2.rootimage=made-up rach2.slot=candidate rach2.generation=candidate' > "$w/cmdline"
+    RACH2_BOOTCTL=$w/bin/bootctl sh "$w/generation.sh" healthy > "$w/log" 2>&1
+}
+
+case_listing()
+{
+    why=
+    installed
+    was=$(selection)
+    chmod 0444 "$pins"
+    ! nixstage stage "$(sys t)" || why="stage passed with the pins unread"
+    chmod 0755 "$pins"
+    nixstage restore || why="restore failed: $(said)"
+    [ -n "$why" ] || why=$(same "$was")
+}
+
+case_running()
+{
+    why=
+    installed
+    was=$(selection)
+    nixstage stage "$(sys t)" || { why="stage failed: $(said)"; return; }
+    chmod 0 "$(fs)/etc/rach2/generation"
+    ! nixstage restore || why="restore passed with the running record unread"
+    chmod 0644 "$(fs)/etc/rach2/generation"
+    nixstage restore || why="restore failed: $(said)"
+    [ -n "$why" ] || why=$(same "$was")
+}
+
+case_saved()
+{
+    why=
+    installed
+    was=$(selection)
+    { nixstage stage "$(sys t)" && trial; } || { why="the trial failed: $(said)"; return; }
+    chmod 0 "$data/nixos/before/records/generation.fallback"
+    ! nixstage restore || why="restore passed with a saved record unread"
+    chmod 0644 "$data/nixos/before/records/generation.fallback"
+    nixstage restore || why="restore failed: $(said)"
+    [ -n "$why" ] || why=$(same "$was")
+}
+
+[ $# -gt 0 ] || set -- listing running saved
+for c; do
+    case $c in
+        listing) case_listing ;;
+        running) case_running ;;
+        saved) case_saved ;;
+        *) echo "test_nixstage: no case $c" >&2 && exit 2 ;;
+    esac
+    verdict "$c" "$why"
+done
+exit "$status"

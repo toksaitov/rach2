@@ -101,6 +101,17 @@ there()
     [ -e "$1" ] || [ -L "$1" ]
 }
 
+# listed DIR NAME: succeed when DIR lists NAME, also when the inode of NAME
+# does not read, for which [ -e ] is false; end when DIR does not list.
+listed()
+{
+    l=$(ls -A "$1") || fail "$1 does not list"
+    case $NL$l$NL in
+        *"$NL$2$NL"*) return 0 ;;
+    esac
+    return 1
+}
+
 # on_data: end unless /data is a partition of a disk, and not the root's.
 on_data()
 {
@@ -211,20 +222,35 @@ link()
 }
 
 # links DIR PATTERN: print `NAME TARGET` for each link of DIR whose name
-# matches PATTERN.
+# matches PATTERN, but a name that begins with a dot, as `link` makes one on
+# the way. Fail, having printed the rest, when DIR does not list or a name
+# that matches does not read.
 links()
 {
-    for l in "$1"/*; do
-        [ -L "$l" ] || continue
+    l=$(ls -A "$1") || { echo "nixstage: $1 does not list" >&2; return 1; }
+    unread=0
+    while IFS= read -r n; do
         # shellcheck disable=SC2254 # it is a pattern
-        case ${l##*/} in
-            $2) echo "${l##*/} $(readlink "$l")" ;;
+        case $n in
+            '' | .*) ;;
+            $2)
+                if [ -L "$1/$n" ]; then
+                    { t=$(readlink "$1/$n") && [ -n "$t" ] && echo "$n $t"; } ||
+                        { echo "nixstage: the link $1/$n does not read" >&2; unread=1; }
+                elif [ ! -e "$1/$n" ]; then
+                    echo "nixstage: $1/$n does not read" >&2
+                    unread=1
+                fi
+                ;;
         esac
-    done
+    done << EOF
+$l
+EOF
+    return $unread
 }
 
 # save: keep what is selected in BEFORE, with the records of an image that
-# stays.
+# stays: each record that the image's directory lists, which must read.
 save()
 {
     { rm -rf $BEFORE.new && mkdir $BEFORE.new && echo "$top" > $BEFORE.new/staged &&
@@ -233,46 +259,77 @@ save()
     if ! replaces; then
         open_image
         mkdir $BEFORE.new/records || fail "the image's records could not be kept"
-        for f in "$records"/generation "$records"/generation.* "$records"/health "$records"/release; do
-            ! there "$f" || cp "$f" $BEFORE.new/records/ || fail "the image's records could not be kept"
-        done
+        l=$(ls -A $records) || fail "the image's records do not list"
+        while IFS= read -r n; do
+            case $n in
+                generation | generation.* | health | release)
+                    cp "$records/$n" $BEFORE.new/records/ || fail "the record $n could not be kept"
+                    ;;
+            esac
+        done << EOF
+$l
+EOF
         close_image
         [ -s $BEFORE.new/records/generation ] || fail "$image names no generation"
     fi
     { sync && mv $BEFORE.new $BEFORE && sync; } || fail "what is selected could not be kept"
 }
 
-# saved FILE NAME: print the target that FILE of BEFORE gives the link NAME.
+# saved FILE NAME: print the target that FILE of BEFORE gives the link NAME;
+# fail when FILE does not read.
 saved()
 {
-    awk -v n="$2" '$1 == n { print $2 }' "$BEFORE/$1"
+    awk -v n="$2" '$1 == n { print $2 }' "$BEFORE/$1" || fail "$BEFORE/$1 does not read"
+}
+
+# record FILE: print the one line of the record FILE, or nothing when its
+# directory does not list it; end when it is listed and does not read.
+record()
+{
+    if listed "${1%/*}" "${1##*/}"; then
+        r=$(cat "$1") || fail "the record $1 does not read"
+        echo "$r"
+    fi
 }
 
 # restore_records: put back the records of an image that was there before the
 # release, and its pins before them, so that no record names a path that may
 # go. Fail when the image has started something since that the release did not
-# stage.
+# stage. A record or a listing that does not read ends the script with BEFORE
+# kept, since the release may not have been undone.
 restore_records()
 {
-    there $image || fail "$image is gone, which was there before the release"
+    listed $home root.ext2 || fail "$image is gone, which was there before the release"
     open_image
-    now=$(cat $records/generation)
-    if [ "$now" != "$staged" ] && [ "$now" != "$(cat $BEFORE/records/generation)" ]; then
+    now=$(record $records/generation) || exit 1
+    was=$(record $BEFORE/records/generation) || exit 1
+    if [ -n "$now" ] && [ "$now" != "$staged" ] && [ "$now" != "$was" ]; then
         close_image
         echo "nixstage: the image has started $now since, and keeps its records"
         return 1
     fi
     while read -r name target; do
         link $pins "$name" "$target"
-    done < $BEFORE/pins
-    for f in "$BEFORE"/records/*; do
-        put "${f##*/}" < "$f"
-    done
-    for f in "$records"/generation.* "$records"/health "$records"/release; do
-        name=${f##*/}
-        [ ! -f "$f" ] || [ -f "$BEFORE/records/$name" ] || rm -f "$records/${name:?}" ||
-            fail "the record $name could not be removed"
-    done
+    done < $BEFORE/pins || fail "$BEFORE/pins does not read"
+    kept=$(ls -A $BEFORE/records) || fail "$BEFORE/records does not list"
+    while IFS= read -r n; do
+        [ -z "$n" ] || put "$n" < "$BEFORE/records/$n" || fail "the record $n does not read in $BEFORE"
+    done << EOF
+$kept
+EOF
+    l=$(ls -A $records) || fail "the image's records do not list"
+    while IFS= read -r n; do
+        case $n in
+            generation.* | health | release)
+                case $NL$kept$NL in
+                    *"$NL$n$NL"*) ;;
+                    *) rm -f "$records/${n:?}" || fail "the record $n could not be removed" ;;
+                esac
+                ;;
+        esac
+    done << EOF
+$l
+EOF
     close_image
 }
 
@@ -280,30 +337,33 @@ restore_records()
 # the release did not stage, and remove the links that the release added.
 restore_links()
 {
-    links $pins '*' > $BEFORE/now
+    links $pins '*' > $BEFORE/now || fail "the pins do not read"
     while read -r name target; do
-        [ -n "$(saved pins "$name")" ] || rm -f "$pins/${name:?}" ||
-            fail "the pin $name could not be removed"
-    done < $BEFORE/now
+        s=$(saved pins "$name") || exit 1
+        [ -n "$s" ] || rm -f "$pins/${name:?}" || fail "the pin $name could not be removed"
+    done < $BEFORE/now || fail "$BEFORE/now does not read"
     while read -r name target; do
         link $pins "$name" "$target"
-    done < $BEFORE/pins
-    selected=$(readlink $profiles/system)
-    if [ -n "$selected" ] && [ "$(readlink "$profiles/$selected")" = "$staged" ]; then
-        old=$(saved profile system)
+    done < $BEFORE/pins || fail "$BEFORE/pins does not read"
+    links $profiles 'system*' > $BEFORE/now || fail "the system profile does not read"
+    selected=$(saved now system) || exit 1
+    s=$(saved now "$selected") || exit 1
+    if [ -n "$selected" ] && [ "$s" = "$staged" ]; then
+        old=$(saved profile system) || exit 1
         if [ -n "$old" ]; then
             link $profiles system "$old"
         else
             rm -f $profiles/system || fail "the system profile could not be removed"
         fi
     fi
-    selected=$(readlink $profiles/system)
+    links $profiles 'system*' > $BEFORE/now || fail "the system profile does not read"
+    selected=$(saved now system) || exit 1
     generations > $BEFORE/now || fail "the generations of the system profile could not be read"
     while read -r name target; do
-        [ "$target" = "$staged" ] && [ "$name" != "$selected" ] &&
-            [ -z "$(saved profile "$name")" ] || continue
-        rm -f "$profiles/${name:?}" || fail "the profile's link $name could not be removed"
-    done < $BEFORE/now
+        s=$(saved profile "$name") || exit 1
+        [ "$target" != "$staged" ] || [ "$name" = "$selected" ] || [ -n "$s" ] ||
+            rm -f "$profiles/${name:?}" || fail "the profile's link $name could not be removed"
+    done < $BEFORE/now || fail "$BEFORE/now does not read"
 }
 
 restore()
@@ -311,10 +371,10 @@ restore()
     spec > /dev/null
     settle
     rm -rf $BEFORE.new $BEFORE.old
-    [ -d $BEFORE ] || return 0
+    listed /data nixos && listed $home before || return 0
     staged=$(cat $BEFORE/staged)
     [ -n "$staged" ] || fail "$BEFORE does not say what was staged"
-    if [ -d $BEFORE/records ]; then
+    if listed $BEFORE records; then
         ! restore_records || restore_links
     elif replaces; then
         restore_links
@@ -322,8 +382,14 @@ restore()
         # A new image that the release had committed is the machine's, and its
         # generation and pin stay. The release did not end, so its name goes.
         open_image
-        ! grep -qxF "system $staged" $records/release 2> /dev/null || rm -f $records/release ||
-            fail "the record release could not be removed"
+        if listed $records release; then
+            grep -qxF "system $staged" $records/release
+            case $? in
+                0) rm -f $records/release || fail "the record release could not be removed" ;;
+                1) ;;
+                *) fail "the record release does not read" ;;
+            esac
+        fi
         close_image
     fi
     { sync && mv $BEFORE $BEFORE.old && sync && rm -rf $BEFORE.old; } ||
@@ -442,6 +508,7 @@ stage()
     { mkdir -p /nix && mount -o bind /data/nix /nix; } || fail "/data/nix would not mount on /nix"
     store=1
     awk '{ print $3 }' $STAGE/closure > $STAGE/paths
+    mkdir -p $pins $profiles || fail "the directories of the pins and the profile could not be made"
     save
     replace
     [ -x "$top/init" ] || fail "$top has no init to start"
@@ -466,7 +533,8 @@ stage()
         return
     fi
     open_image
-    if [ "$(cat $records/generation)" = "$top" ]; then
+    now=$(record $records/generation) || exit 1
+    if [ "$now" = "$top" ]; then
         close_image
         echo "nixstage: running"
         return
