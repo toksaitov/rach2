@@ -36,9 +36,8 @@ kernel=$1
 address=${2:-192.168.0.106}
 mac=${RACH2_MACHINE_MAC:-28:d2:44:7e:e0:af}
 root=$(cd "$(dirname "$0")/../.." && pwd)
-key=$root/krffs/rach2_demo_ed25519
+key=$(sh "$root/tools/flow/machine_key.sh") || exit 1
 [ -s "$kernel" ] || { echo "machine-update: no kernel at $kernel" >&2; exit 2; }
-chmod 600 "$key"
 
 work=
 trap 'rm -rf ${work:+"$work"}' EXIT

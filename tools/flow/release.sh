@@ -236,7 +236,9 @@
 #   when the build's installer has it, the root's lines also bind the Intel
 #   graphics driver, `rach2.i915`, so that the native cases run on the GPU;
 #   with `--zone`, passed in the same way, the root shows the time of this
-#   computer's zone, as its /etc/localtime names it.
+#   computer's zone, as its /etc/localtime names it; and with `--root-key`,
+#   passed in the same way, root takes the machine's key, below, and the
+#   installer takes every published key out of the accounts' lists.
 #   That installer is the one that runs, from the build's recovery system,
 #   and the step fails unless every line of the menu on the boot partition
 #   that boots the candidate or fallback slot then carries the word. The
@@ -357,6 +359,13 @@
 # that serial before every write. Host keys are not checked, since the
 # recovery system makes new ones at every boot; the address and the serial
 # identify the machine.
+#
+# The release signs in to the machine with the key that
+# tools/flow/machine_key.sh names, the owner's and outside the repository,
+# which the machine's root and its recovery system must take before the
+# release starts. The build gets its public half: the recovery image's list is
+# that key alone, and so is root's of the new system, whose other accounts take
+# none (nix/system/owner.nix).
 #
 # STATE, `build/flow/release` of the clone's main working tree unless given,
 # holds `record`, the record of the release under way, one line per fact:
@@ -721,7 +730,7 @@ tests_failed()
 # lenovo COMMAND: run COMMAND on the machine as root.
 lenovo()
 {
-    ssh -i "$repo/krffs/rach2_demo_ed25519" -o BatchMode=yes -o ConnectTimeout=10 \
+    ssh -i "$key" -o BatchMode=yes -o ConnectTimeout=10 \
         -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR \
         -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no \
         "root@$address" "$@"
@@ -1080,7 +1089,9 @@ build()
         RACH2_TESTING_COPY=$COPY
         export RACH2_TESTING_COPY
         held "$bd_job" sh tools/dev/testing.sh run \
-            "$WAD && ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all && $staged &&
+            "$WAD && $(owner_list krffs/machine_authorized_keys) &&
+            $(owner_list krffs/recovery_authorized_keys) &&
+            ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all && $staged &&
             $native $nixos cd $ARCH_DIR &&
             gzip -1 -c images/os-real-gnu.ext2 > images/os-real-gnu.ext2.gz &&
             sha256sum rach2/kernel rach2-recovery/kernel utils/sbin/bootctl $RECOVERY_IMAGE images/os-real-gnu.ext2 $payload $nixfiles \
@@ -1252,6 +1263,11 @@ install()
         if [ -n "$zone" ] && zone_option; then
             install_words="$install_words --zone $zone"
         fi
+        if root_key_option; then
+            echo "$owner" | lenovo 'cat > /dev/shm/owner.pub' ||
+                fail install "the machine's key could not be sent"
+            install_words="$install_words --root-key /dev/shm/owner.pub"
+        fi
         lenovo "setsid sh -c 'rach2-install $install_words --update /tmp/root.ext2.gz /dev/disk$disk \
             > /dev/shm/install.log 2>&1; echo \$? > /dev/shm/install.status' \
             > /dev/null 2>&1 < /dev/null &" || fail install "the installer could not be started"
@@ -1342,6 +1358,13 @@ i915()
 zone_option()
 {
     grep -q -e '\[--zone ZONE\]' "$state/wt/utils/rach2-install" 2> /dev/null
+}
+
+# root_key_option: succeed when the build's installer takes --root-key, which
+# gives root the machine's key beside those it has.
+root_key_option()
+{
+    grep -q -e '\[--root-key FILE\]' "$state/wt/utils/rach2-install" 2> /dev/null
 }
 
 # host_zone: print this computer's time zone, the path below zoneinfo/ that its
@@ -2831,7 +2854,7 @@ bed_disks()
     beds=$(setting lenovo bed)
     [ -n "$beds" ] || fail lenovo "tools/flow/machines has no lenovo bed, the directory of the bed's disks"
     say "lenovo: copying the test bed's disks from $beds"
-    sh tests/native/bedcopy.sh "$beds" "$address" "$repo/krffs/rach2_demo_ed25519" \
+    sh tests/native/bedcopy.sh "$beds" "$address" "$key" \
         > "$state/bedcopy.log" 2>&1 ||
         fail lenovo "the test bed's disks are not on the machine: $(tail -n 1 "$state/bedcopy.log")"
     say "lenovo: the test bed's disks are in place: $(tr '\n' ' ' < "$state/bedcopy.log")"
@@ -2849,7 +2872,7 @@ native_stage()
         # native-deploy refuses a run's name past 48 characters.
         id=milestone$milestone-$(echo "$sha" | cut -c 1-12)-stage-$(date -u '+%m%d-%H%M%S')
         build/tools/dev/native-deploy stage "$files/../tests/native/prepared" "$address" candidate \
-            "$files/../rach2/kernel" "$repo/krffs/rach2_demo_ed25519" "$target" "$id" \
+            "$files/../rach2/kernel" "$key" "$target" "$id" \
             "$state/$id" > "$state/$id.out" 2>&1 ||
             fail "$step" "the native cases' payload could not be staged: $(tail -n 3 "$state/$id.out" | tr '\n' ' ')"
         say "$step: staged $staged"
@@ -2865,7 +2888,7 @@ native_run()
 {
     # shellcheck disable=SC2086 # the cases are words
     build/tools/dev/native-deploy run "$files/../tests/native/prepared" "$address" candidate \
-        "$files/../rach2/kernel" "$repo/krffs/rach2_demo_ed25519" "$target" "$id" \
+        "$files/../rach2/kernel" "$key" "$target" "$id" \
         "$state/$id" --hostpeer build/tools/dev/native-hostpeer --peer "$peer" \
         --echo-port "$(setting lenovo echo-port)" --network "$(setting lenovo network)" \
         --interface "$(setting lenovo interface)" --gateway "$(setting lenovo gateway)" \
@@ -2959,7 +2982,8 @@ prepare_wsl()
     export RACH2_TESTING_COPY
     nixos=''
     ! new_system || nixos=$(nix_release)
-    exec sh tools/dev/testing.sh run "$WAD && ARCH=i686 make && ARCH=x86_64 make && $nixos
+    exec sh tools/dev/testing.sh run "$WAD && $(owner_list krffs/machine_authorized_keys) &&
+        ARCH=i686 make && ARCH=x86_64 make && $nixos
         ARCH='i686 x86_64' tests/run style host"
 }
 
@@ -3446,6 +3470,14 @@ preflight()
 new_system()
 {
     has lenovo && [ "$(setting lenovo system)" = nixos ]
+}
+
+# owner_list FILE: print the command that makes FILE, in a copy on the testing
+# host, the list of the machine's key alone, and leaves a FILE that is it as
+# old as it was, so that nothing is built again for it.
+owner_list()
+{
+    echo "{ echo '$owner' | cmp -s - $1 || echo '$owner' > $1; }"
 }
 
 # nix_release: print the command, with the `&&` after it, that builds in a copy
@@ -4034,8 +4066,9 @@ main()
             -s "$state" "$milestone" "$sha"
     fi
     unset RACH2_RELEASE_HELD
+    key=$(sh "$repo/tools/flow/machine_key.sh" 2>&1) || refuse "$key"
+    owner=$(sh "$repo/tools/flow/machine_key.sh" -p 2>&1) || refuse "$owner"
     [ -z "$prepare" ] || prepare_all
-    chmod 600 "$repo/krffs/rach2_demo_ed25519"
 
     if [ -f "$state/record" ] && grep -q '^closing ' "$state/record" &&
         ! grep -q '^closed \|^failed ' "$state/record"; then
@@ -4115,7 +4148,6 @@ main()
     ! runs_failed || tests_failed
     enter_lenovo
     cd "$state/wt" || fail build "no worktree"
-    chmod 600 krffs/rach2_demo_ed25519
     listen
 
     if ! done_ install; then
@@ -4165,7 +4197,7 @@ main()
             esac
         done
         RACH2_MEASURE_SLOT=candidate RACH2_MEASURE_KERNEL=$files/../rach2/kernel \
-            sh tools/dev/machine_identity.sh "$state/identity" ssh -i "$repo/krffs/rach2_demo_ed25519" \
+            sh tools/dev/machine_identity.sh "$state/identity" ssh -i "$key" \
             -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o UserKnownHostsFile=/dev/null \
             -o StrictHostKeyChecking=no "root@$address" > /dev/null 2>&1 ||
             fail trial "the machine does not run the new kernel from the candidate slot: $(tail -n 3 "$state/identity" | tr '\n' ' ')"
@@ -4183,7 +4215,7 @@ main()
         step=accept
         mkdir -p build/images
         make krffs > "$state/krffs.log" 2>&1 || later "the host KRFFS tools did not build"
-        sh tests/system/accept/metal_accept.sh "$address" > "$state/accept.log" 2>&1 ||
+        RACH2_ACCEPT_KEY=$key sh tests/system/accept/metal_accept.sh "$address" > "$state/accept.log" 2>&1 ||
             fail accept "metal_accept.sh failed: $(grep -i 'fail' "$state/accept.log" | tail -n 3 | tr '\n' ' ')"
         mark accept "metal-accept: PASS"
     fi

@@ -58,7 +58,7 @@
 # `lenovo` accepts the installed Lenovo as USER, the account the owner signed in
 # with, at ADDRESS, RACH2_MACHINE_ADDRESS or 192.168.0.106, by the key
 # RACH2_ACCEPT_KEY names or ssh's own. It reboots the machine as root by the
-# development key, krffs/rach2_demo_ed25519, and only after the machine has
+# key that tools/flow/machine_key.sh names, and only after the machine has
 # reported the Lenovo's station address, RACH2_MACHINE_MAC or 28:d2:44:7e:e0:af.
 # The credential sources are the sign-ins the manual pages name:
 # ~/.claude/.credentials.json, ~/.codex/auth.json,
@@ -83,7 +83,7 @@ case $MODE in
         PORT=22
         KEY=${RACH2_ACCEPT_KEY:-}
         AGENTS=${RACH2_ACCEPT_AGENTS:-claude codex agy muse opencode}
-        ROOT_KEY=$REPO/krffs/rach2_demo_ed25519
+        ROOT_KEY=$(sh "$REPO/tools/flow/machine_key.sh") || exit 1
         mkdir -p "$REPO/build/images"
         LOG=$REPO/build/images/agents-accept-lenovo.log
         ;;

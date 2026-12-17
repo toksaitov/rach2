@@ -22,7 +22,7 @@ set -eu
 D=$(cd "$(dirname "$0")" && pwd)
 T=$(cd "$D/../../.." && pwd)
 M=$(cd "$(git -C "$T" rev-parse --git-common-dir)/.." && pwd)
-KEY=$T/krffs/rach2_demo_ed25519
+KEY=$(sh "$T/tools/flow/machine_key.sh")
 K2=$M/build/flow/coordinator/graphics-research/run2
 C=$M/build/cache/80-2
 OUTDIR=$M/build/runs/80-2

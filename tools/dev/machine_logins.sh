@@ -13,8 +13,8 @@
 # root image (mk/gnu-image.mk). ADDRESS is the machine's,
 # RACH2_MACHINE_ADDRESS or 192.168.0.106; RACH2_MACHINE_MAC names the station
 # address it must report before anything is copied, 28:d2:44:7e:e0:af by
-# default, the Lenovo's. The script logs in as root by the development key,
-# krffs/rach2_demo_ed25519.
+# default, the Lenovo's. The script logs in as root by the key that
+# tools/flow/machine_key.sh names.
 #
 # pull copies the files the agents keep their sign-ins in, the ones the
 # manual pages name and tests/system/accept/agents_guest.sh reads,
@@ -68,8 +68,7 @@ case $user in
     "" | *[!a-z0-9_-]* | [!a-z_]*) echo "machine-logins: $user is not an account name" >&2; exit 2 ;;
 esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
-key=$root/krffs/rach2_demo_ed25519
-chmod 600 "$key"
+key=$(sh "$root/tools/flow/machine_key.sh") || exit 1
 
 fail()
 {

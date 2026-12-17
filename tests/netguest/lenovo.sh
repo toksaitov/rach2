@@ -31,7 +31,7 @@
 # before anything runs; this suite writes no address, station address or
 # serial of the machine. PEER is the Mac's address on the
 # interface that routes to the machine. The machine is reached as root with
-# the development key, krffs/rach2_demo_ed25519, and must run a kernel with
+# the key that tools/flow/machine_key.sh names, and must run a kernel with
 # /dev/net/tun, /dev/vhost-net and VFIO, on the GNU root with its QEMU.
 #
 # The card is the machine's only link, so the run does not depend on the
@@ -62,7 +62,6 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 tree=$(cd "$here/../.." && pwd)
-key=$tree/krffs/rach2_demo_ed25519
 remote=/data/netguest
 stage=$tree/build/tests/cases/netguest
 out='' port=5201 deadline=1800
@@ -127,7 +126,7 @@ address=${RACH2_MACHINE_ADDRESS:-$(setting network)}
 address=${address%%/*}
 iface=$(setting interface)
 [ -n "$address" ] && [ -n "$iface" ] || fail "the machines file gives no lenovo network or interface"
-chmod 600 "$key" 2> /dev/null
+key=$(sh "$tree/tools/flow/machine_key.sh") || exit 1
 
 # on COMMAND: run COMMAND on the machine as root.
 on()

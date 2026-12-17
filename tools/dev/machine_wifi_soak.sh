@@ -133,10 +133,9 @@ host()
     mac=${RACH2_MACHINE_MAC:-28:d2:44:7e:e0:af}
     self=$0
     root=$(cd "$(dirname "$0")/../.." && pwd)
-    key=$root/krffs/rach2_demo_ed25519
+    key=$(sh "$root/tools/flow/machine_key.sh") || exit 1
     out=$root/build/runs/wifi-soak-$(date +%Y%m%d-%H%M%S)
     mkdir -p "$out" || exit 1
-    chmod 600 "$key"
     set -- ssh -i "$key" -o BatchMode=yes -o ConnectTimeout=600 -o LogLevel=ERROR \
         -o ServerAliveInterval=15 -o ServerAliveCountMax=40 \
         -o UserKnownHostsFile="$out/known" -o StrictHostKeyChecking=accept-new \

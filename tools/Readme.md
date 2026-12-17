@@ -370,14 +370,14 @@ The manual has the procedures that install and update a machine: [rach2-install(
 
 Each root has an SSH host key of its own, a RAM root a new one at each boot, so give each system its own known-hosts file:
 
-    ssh -i krffs/rach2_demo_ed25519 -o UserKnownHostsFile=/tmp/k-NAME \
+    ssh -i "$(sh tools/flow/machine_key.sh)" -o UserKnownHostsFile=/tmp/k-NAME \
         -o StrictHostKeyChecking=accept-new root@ADDRESS
 
 Write `-i KEY` before the destination: after it, ssh takes the two words as part of the remote command, offers its default identities, and the login fails. Root logs in by key unless [sshd.conf(5)](../man/man5/sshd.conf.5) permits a password; `su` from another account is the other way in. Dropbear has no sftp server, so a file goes over as `ssh ... 'cat > /tmp/f' < f` and comes back as `ssh ... 'cat /tmp/f' > f`; the GNU system's root runs OpenSSH.
 
-The development keys are committed, `krffs/rach2_demo_ed25519` for root and `krffs/rach2_test_ed25519` for the test account, so every image from any clone trusts them, and any host reaches any development machine on the private network. Git does not keep their mode, and ssh refuses a private key others can read; `krffs/gen_demo_key.sh`, which the build runs, and `tests/run` set it to 0600. A machine for any other network is built after `RACH2_REPLACE_KEYS=1 sh krffs/gen_demo_key.sh`; [krffs/Readme.md](../krffs/Readme.md) describes the key files.
+[machine_key.sh](flow/machine_key.sh) prints the path of the key that signs in to the owner's machine, the Lenovo: the one `RACH2_MACHINE_KEY` names, or `~/.ssh/rach2-machine`, which the owner makes once, outside the repository. The release and the tools of `dev/`, `lenovo/` and `tests/netguest` that work on that machine use it, and the machine's root and its recovery system must take it. An image from a clone, such as a stick or a guest's disk, takes the clone's own key, `krffs/rach2_demo_ed25519` for root and `krffs/rach2_test_ed25519` for the test account, which no other clone has; the line `ssh-ed25519 ...` of another public key in `krffs/authorized_keys.extra` lets its holder in too, as a trial boot needs that one clone builds and another computer drives. [krffs/Readme.md](../krffs/Readme.md) describes the key files.
 
-A recovery image answers SSH only when built in a tree that has `krffs/recovery_authorized_keys`, which `make recovery-key` and `tests/run` create. To let in a key other than the development key, copy only its `.pub` file to the build host and run two commands, since Make chooses the `-with-key` artifact names when it starts:
+A recovery image answers SSH only when built in a tree that has `krffs/recovery_authorized_keys`, which `make recovery-key` and `tests/run` create. To let in a key other than the clone's own, copy only its `.pub` file to the build host and run two commands, since Make chooses the `-with-key` artifact names when it starts:
 
 ```sh
 make recovery-key RECOVERY_EXTRA_KEYS=/path/operator.pub

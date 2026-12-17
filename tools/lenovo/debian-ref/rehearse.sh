@@ -13,7 +13,7 @@ T=$(cd "$D/../../.." && pwd)
 M=$(cd "$(git -C "$T" rev-parse --git-common-dir)/.." && pwd)
 C=$M/build/cache/80-2; H=$C/rehearse; RUN2=$M/build/cache/run2/lenovo-setup
 K2=$M/build/flow/coordinator/graphics-research/run2
-KEY=$T/krffs/rach2_demo_ed25519
+KEY=$(sh "$T/tools/flow/machine_key.sh")
 SECTORS=488397168	# the Lenovo's Samsung SSD 870 EVO, /proc/disk
 P5=421287936		# p5's first sector
 QD=/opt/homebrew/share/qemu

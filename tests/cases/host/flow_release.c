@@ -988,7 +988,16 @@ static int setup(struct release *r, struct fixture *f)
         if (!fx_copy(flow_source(f, source), path))
             return 0;
     }
-    flow_put(f, "tree/krffs/rach2_demo_ed25519", "");
+    /* The machine's key, which machine_key.sh names and judges. */
+    snprintf(path, sizeof(path), "%s/tools/flow/machine_key.sh", r->tree);
+    if (!fx_copy(flow_source(f, "tools/flow/machine_key.sh"), path))
+        return 0;
+    snprintf(path, sizeof(path), "%s/utils/published-keys", r->tree);
+    if (!fx_copy(flow_source(f, "utils/published-keys"), path))
+        return 0;
+    flow_put(f, "machine-key", "the private half\n");
+    flow_put(f, "machine-key.pub", "ssh-ed25519 AAAAfixture machine\n");
+    fx_env("RACH2_MACHINE_KEY", flow_path(f, "machine-key"));
     flow_put(f, "tree/tools/flow/board.sh", "# native board fixture\n");
     flow_put(f, "tree/tools/flow/sweep.sh", "# native sweep fixture\n");
     if (!fx_mkdir(flow_path(f, "tree/.git")) || !fx_mkdir(flow_path(f, "tree/build/flow")))
@@ -1038,7 +1047,6 @@ static void run(struct release *r, const struct release_row *spec)
     for (i = 0; i < sizeof(files) / sizeof(files[0]); i++)
         fx_remove(flow_path(f, files[i]));
     fx_remove(flow_path(f, "tree/build/flow/lenovo"));
-    flow_put(f, "state/wt/krffs/rach2_demo_ed25519", "");
     flow_put(f, "state/wt/build/x86_64/images/release.sha256",
              spec->slots ? KERNEL_SUM "  rach2/kernel\n" ROOT_SUM "  images/os-real-gnu.ext2\n"
                          : "");
@@ -1622,7 +1630,7 @@ static int machine_rerun_rows(struct release *r)
                f->status == 75 && fx_has(record(r), "\nagain lenovo dirprobe.ext2\n") &&
                    count(record(r), "^full done ") == 1 && !fx_has(record(r), "trial done ") &&
                    !fx_has(record(r), "lenovo done ") && called(r, "^testing .* run ") &&
-                   called(r, "^ +ARCH=x86_64 make native-assets && cd "),
+                   called(r, "^ +ARCH=x86_64 make native-assets && +cd "),
                "-r runs again only the native failure on a new install") &&
          ok;
     /* A rerun that failed before the Lenovo's step, or was stopped during
@@ -1651,6 +1659,11 @@ static int machine_rerun_rows(struct release *r)
                  "-r after a rerun stopped during its native cases runs the same cases") &&
            ok;
 }
+/* The command that makes krffs/NAME_authorized_keys of the build the list of
+ * the machine's key alone, as a pattern. */
+#define OWNER_LIST(name)                                          \
+    "\\{ echo 'ssh-ed25519 AAAAfixture' \\| cmp -s - krffs/" name \
+    "_authorized_keys \\|\\| echo 'ssh-ed25519 AAAAfixture' > krffs/" name "_authorized_keys; \\}"
 static int build_rows(struct release *r)
 {
     struct fixture *f = r->f;
@@ -1663,8 +1676,9 @@ static int build_rows(struct release *r)
              FLOW_OWNER_HOME);
     ok = check(r,
                f->status == 75 && !fx_has(record(r), "build done ") && called(r, expected) &&
-                   called(r, "^ +sh ports/doom/fetch_wad.sh && "
-                             "ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all && ") &&
+                   called(r, "^ +sh ports/doom/fetch_wad.sh && " OWNER_LIST("machine") " &&$") &&
+                   called(r, "^ +" OWNER_LIST("recovery") " &&$") &&
+                   called(r, "^ +ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all && ") &&
                    !called(r, "make clean"),
                "machine build takes the host's WAD and builds incrementally, with no make "
                "clean");
@@ -4337,9 +4351,9 @@ static int restart_windows_row(struct release *r)
 /**
  * install_row() - Check that the release asks for the term console, for the
  * Intel driver when the build's installer has --i915, and for this
- * computer's time zone when it has --zone, when it updates the Lenovo's
- * installed root, and then checks the menu and the trial boot's command line
- * for rach2.i915.
+ * computer's time zone when it has --zone, and gives root the machine's key
+ * when it has --root-key, when it updates the Lenovo's installed root, and
+ * then checks the menu and the trial boot's command line for rach2.i915.
  * @r: the release under test.
  *
  * Return: 1 when the row passes.
@@ -4356,6 +4370,9 @@ static int install_row(struct release *r)
             fx_has(r->script, "z=$(readlink /etc/localtime 2> /dev/null) || return 0") &&
             fx_has(r->script, "if [ -n \"$zone\" ] && zone_option; then\n"
                               "            install_words=\"$install_words --zone $zone\"") &&
+            fx_has(r->script, "grep -q -e '\\[--root-key FILE\\]' "
+                              "\"$state/wt/utils/rach2-install\"") &&
+            fx_has(r->script, "install_words=\"$install_words --root-key /dev/shm/owner.pub\"") &&
             fx_has(r->script, "setsid sh -c 'rach2-install $install_words --update "
                               "/tmp/root.ext2.gz /dev/disk$disk") &&
             fx_has(r->script, "fail install \"the installed menu on $p1 lacks "
@@ -4363,8 +4380,8 @@ static int install_row(struct release *r)
             fx_has(r->script, "fail trial \"the trial boot's command line lacks "
                               "rach2.i915: "),
         "the release requests term, the Intel driver when the build's installer has "
-        "--i915 and this computer's time zone when it has --zone, and checks the menu and "
-        "the trial boot for rach2.i915");
+        "--i915, this computer's time zone when it has --zone and root's key when it has "
+        "--root-key, and checks the menu and the trial boot for rach2.i915");
 }
 
 int flow_release(struct fixture *f)
