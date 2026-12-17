@@ -4,7 +4,15 @@
   "wine": {
     "proton": {
       "d3d9:d3d9ex": {"exit": 98, "summary": true, "failures": 98, "min_checks": 2583, "max_skipped": 2},
-      "d3d9:device": {"progress": {"line": "device.c:6759: Expects 0x0000000104000000 samples.", "count": 1}},
+      "d3d9:device": {
+        "progress": {"line": "device.c:6759: Expects 0x0000000104000000 samples.", "count": 1},
+        "crash": {
+          "exit": 245,
+          "message": "err:   DxvkSubmissionQueue: Timeout occured, GPU likely hung.",
+          "min_lines": 54,
+          "after": "device.c:3238: Test succeeded inside todo block: DrawIndexedPrimitive failed, hr 0."
+        }
+      },
       "d3d9:stateblock": {"exit": 0, "summary": true, "failures": 0, "min_checks": 14738, "max_skipped": 0},
       "d3d9:visual": {"exit": 245, "summary": false, "failures": 0},
       "d3d10:device": {"exit": 0, "summary": true, "failures": 0, "min_checks": 206, "max_skipped": 0},

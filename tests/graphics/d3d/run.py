@@ -255,6 +255,11 @@ def summaries(text, expression):
     return [sum(int(row[i]) for row in found) for i in range(len(found[0]))] if found else None
 
 
+def wine_log(text):
+    """Remove DXVK diagnostics, joining the pieces of any record they interrupted."""
+    return re.sub(r"(?:info:  |warn:  |err:   )[^\n]*\n", "", text)
+
+
 def wine_failures(failures, text, expected):
     """Return whether a Wine unit's failures are ones Linux's runs allow.
 
@@ -269,6 +274,30 @@ def wine_failures(failures, text, expected):
         return failures == expected["failures"]
     failed = re.findall(WINE_FAILED, text, re.M)
     return len(failed) == failures and set(failed) <= set(varying)
+
+
+def wine_result(raw, rc, stopped, name, expected, record):
+    """Judge a Wine unit's saved log and exit against its own Linux reference."""
+    text = wine_log(raw)
+    counts = summaries(text, WINE_SUMMARY % re.escape(name))
+    lines = len(re.findall(TEST_LINE, text, re.M))
+    actual = {"exit": rc, "summary": counts, "progress": stopped, "lines": lines}
+    crash = expected.get("crash")
+    if crash and not stopped and counts is None and rc == crash["exit"]:
+        before, found, _ = ("\n" + raw + "\n").rpartition("\n" + crash["message"] + "\n")
+        if found:
+            records = re.findall(TEST_LINE + ".*", wine_log(before), re.M)
+            if len(records) >= crash["min_lines"] and crash["after"] in records:
+                actual["linux_crash"] = crash["message"]
+
+    # A null exit is one that Linux's runs did not agree on.
+    actual["matched"] = record or "linux_crash" in actual or (
+        (stopped or counts is not None) if stall_of(expected) else (
+            expected["exit"] in (None, rc) and (counts is not None) == expected["summary"] and
+            (lines >= expected.get("min_lines", 0) if counts is None else
+             (wine_failures(counts[3], text, expected) and
+              counts[0] >= expected["min_checks"] and counts[4] <= expected["max_skipped"]))))
+    return actual
 
 
 def adapter_name(text):
@@ -482,18 +511,13 @@ def main():
                                          env, out / "unit.log", out, work, stop)
                 text = (out / "unit.log").read_text(errors="replace")
                 # The case's evidence keeps this output, not the unit's log.
-                for line in text.splitlines():
+                for line in wine_log(text).splitlines():
                     if re.match(WINE_FAILED, line):
                         print("d3d: failure: " + line, flush=True)
-                counts = summaries(text, WINE_SUMMARY % re.escape(name))
-                lines = len(re.findall(TEST_LINE, text, re.M))
-                actual = {"exit": rc, "summary": counts, "progress": stopped, "lines": lines}
-                # A null exit is one that Linux's runs did not agree on.
-                actual["matched"] = record or ((stopped or counts is not None) if stop else (
-                    expected["exit"] in (None, rc) and (counts is not None) == expected["summary"] and
-                    (lines >= expected.get("min_lines", 0) if counts is None else
-                     (wine_failures(counts[3], text, expected) and
-                      counts[0] >= expected["min_checks"] and counts[4] <= expected["max_skipped"]))))
+                actual = wine_result(text, rc, stopped, name, expected, record)
+                if not actual["matched"]:
+                    for line in text.splitlines()[-LOG_TAIL:]:
+                        print("d3d: unmatched: " + line, file=sys.stderr, flush=True)
                 results[unit] = actual
         elif family == "vkd3d":
             env["LD_LIBRARY_PATH"] = str(HERE / "vkd3d") + ":" + env.get("LD_LIBRARY_PATH", "")

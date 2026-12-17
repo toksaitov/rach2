@@ -540,3 +540,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `vendor/hostap/connection-failed-rescan.patch` asks for a scan unless the quick retry has started an attempt. `nix/wifi/default.nix` makes the same change to nixpkgs' 2.12.
 * Status: unreported.
 * Next: check the main branch, which was not read, then send the patch. The quick retry came with [a patch of August 2025](https://lists.infradead.org/pipermail/hostap/2025-August/043654.html), before which a failed join asked for a scan of the network's channels.
+
+## Proton's DXGI test ends in an allocator abort on Venus
+
+* Project: GE-Proton11-12 with the Wine 11.0 Direct3D tests pinned in `tests/graphics/d3d/sources.txt`. The component that corrupted the heap is unknown.
+* Fails: Debian's allocator detected an unaligned tcache chunk during thread shutdown after the DXGI test had printed 17 records. A Rach2 run reported a double free or corruption before the first test record.
+* Found: 2026-12-18, on the testing host, in milestone 92's comparison of the full run's Direct3D failures with Debian.
+* Reproduction: run `run.py -a venus wine proton/dxgi:dxgi OUT` in the eight-processor Debian guest with a fresh prefix each time. One of 15 runs ended with the allocator's diagnostic.
+* Evidence: [d3d-wine.md](d3d-wine.md) gives the counts and the saved logs on both systems.
+* Rach2: the test judge allows Debian's diagnostic and exit after the recorded checkpoint. The earlier Rach2 abort still fails.
+* Status: unreported.
+* Next: trace the allocation and free that precede each abort to find the responsible component and whether the two aborts share a cause.

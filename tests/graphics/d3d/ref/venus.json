@@ -92,7 +92,13 @@
         "exit": 5,
         "summary": false,
         "failures": 0,
-        "min_lines": 58
+        "min_lines": 58,
+        "crash": {
+          "exit": 245,
+          "message": "tcache_thread_shutdown(): unaligned tcache chunk detected",
+          "min_lines": 17,
+          "after": "dxgi.c:1575: Test succeeded inside todo block: Got unexpected hr 0."
+        }
       },
       "d3d9:d3d9ex": {
         "exit": 3,

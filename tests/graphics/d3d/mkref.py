@@ -42,12 +42,13 @@ import re
 import signal
 import sys
 
+sys.dont_write_bytecode = True
+from run import TEST_LINE, WINE_FAILED, wine_log
+
 STALL = "dxgi.c:8040, d3d10 test 2, unexpected present count 1, expected 2; stop on this record"
 # vkd3d-proton tests judged by their checks alone, as -a above records.
 PLACEMENT = ("test_suballocate_va_alignment",)
 SEGV = (-signal.SIGSEGV, 128 + signal.SIGSEGV)
-TEST_LINE = r"^\w+\.c:\d+: "
-WINE_FAILED = r"^(\w+\.c:\d+): Test (?:failed|succeeded inside todo block): "
 VK_LINE = r"^test_\w+:\d+: "
 VK_FAILED = r"^%s:(\d+): Test failed: "
 
@@ -144,12 +145,13 @@ def main():
                 if result["progress"]:
                     new = {"progress": STALL}
                 elif counts is None:
-                    lines = len(re.findall(TEST_LINE, (row_dir / "unit.log").read_text(errors="replace"), re.M))
+                    text = wine_log((row_dir / "unit.log").read_text(errors="replace"))
+                    lines = len(re.findall(TEST_LINE, text, re.M))
                     new = {"exit": result["exit"], "summary": False, "failures": 0, "min_lines": lines}
                 else:
                     new = {"exit": result["exit"], "summary": True, "failures": [counts[3]],
                            "min_checks": counts[0], "max_skipped": counts[4]}
-                    text = (row_dir / "unit.log").read_text(errors="replace")
+                    text = wine_log((row_dir / "unit.log").read_text(errors="replace"))
                     wine_failed.setdefault((path, unit), []).append(
                         (row_dir, counts[3], re.findall(WINE_FAILED, text, re.M)))
                 if old is not None and ("progress" in old) != ("progress" in new):
