@@ -2801,6 +2801,16 @@ static int tcp_zwp_expire(struct tcb *tcb)
     return 0;
 }
 
+/** Send the control segment of `flags` at sequence `seq` again, counted in
+ * RetransSegs once IP took it, and a SYN or SYN-ACK in TCPSynRetrans too. */
+static void tcp_resend_flags(struct tcb *tcb, uint8_t flags, uint32_t seq)
+{
+    if (tcp_emit_flags(tcb, flags, seq) == 0) {
+        net_mib.tcp_retrans_segs++;
+        net_mib.tcp_syn_retrans += (flags & TCP_SYN) != 0;
+    }
+}
+
 /**
  * Run the retransmission timer of `tcb`, which has expired. The give-up
  * counts from `retx_stamp`, as Linux's from retrans_stamp. In a
@@ -2882,7 +2892,7 @@ static int tcp_rto_expire(struct tcb *tcb)
                 tcb->retx_nxt += (uint32_t)n;
         }
     } else if (tcb->retx_flags) {
-        net_mib.tcp_retrans_segs += tcp_emit_flags(tcb, tcb->retx_flags, tcb->retx_seq) == 0;
+        tcp_resend_flags(tcb, tcb->retx_flags, tcb->retx_seq);
         tcb->retransmits++;
         tcb->rto_due = tcp_due(tcb->rto);
     }
@@ -5165,15 +5175,16 @@ static int tcp_syn_rcvd_in_window(const struct tcb *tcb, uint32_t seq, uint32_t 
  * Send the SYN-ACK of the passive block `tcb` again at once, for the SYN
  * the peer sent again, when `tcp_oow_limited` allows, counted in
  * TCPACKSkippedSynRecv when not, as Linux's tcp_check_req answers a pure
- * resent SYN with inet_rtx_syn_ack: counted in RetransSegs, and the
- * retransmission timer, when it runs, starts its timeout again.
+ * resent SYN with inet_rtx_syn_ack: counted in RetransSegs and
+ * TCPSynRetrans, and the retransmission timer, when it runs, starts its
+ * timeout again.
  */
 static void tcp_resend_syn_ack(struct tcb *tcb)
 {
     if (tcp_oow_limited(tcb, &net_mib.tcp_ack_skipped_syn_recv)) {
         return;
     }
-    net_mib.tcp_retrans_segs += tcp_emit_flags(tcb, TCP_SYN | TCP_ACK, tcb->iss) == 0;
+    tcp_resend_flags(tcb, TCP_SYN | TCP_ACK, tcb->iss);
     if (tcb->rto_due != 0) {
         tcb->rto_due = tcp_due(tcb->rto);
     }

@@ -362,6 +362,8 @@ void icmp_rx(uint32_t src_ip, uint32_t dst_ip, uint8_t ttl, const uint8_t *data,
 
     if (data[0] == ICMP_UNREACHABLE) {
         net_mib.icmp_in_dest_unreachs++;
+    } else if (data[0] == ICMP_TIME_EXCEEDED) {
+        net_mib.icmp_in_time_excds++;
     }
     if (data[0] == ICMP_UNREACHABLE || data[0] == ICMP_TIME_EXCEEDED ||
         data[0] == ICMP_PARAM_PROBLEM) {

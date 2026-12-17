@@ -403,10 +403,17 @@ int main(void)
     tcp_report(ICMP_TIME_EXCEEDED, ICMP_TIME_TTL, 8);
     CHECK(tcp_errors == 3 && tcp_error_code == EHOSTUNREACH,
           "a time exceeded goes with EHOSTUNREACH");
+    CHECK(net_mib.icmp_in_time_excds == 1, "and counts in InTimeExcds");
+    tcp_report(ICMP_UNREACHABLE, ICMP_NET_UNREACH, 8);
+    CHECK(tcp_errors == 4 && tcp_error_code == ENETUNREACH,
+          "a router's net unreachable goes with ENETUNREACH");
+    tcp_report(ICMP_UNREACHABLE, ICMP_PKT_FILTERED, 8);
+    CHECK(tcp_errors == 5 && tcp_error_code == EHOSTUNREACH,
+          "a prohibition goes with EHOSTUNREACH");
     tcp_report(ICMP_PARAM_PROBLEM, 0, 8);
-    CHECK(tcp_errors == 4 && tcp_error_code == EPROTO, "a parameter problem goes with EPROTO");
+    CHECK(tcp_errors == 6 && tcp_error_code == EPROTO, "a parameter problem goes with EPROTO");
     tcp_report(ICMP_UNREACHABLE, 16, 8);
     tcp_report(ICMP_UNREACHABLE, ICMP_HOST_UNREACH, 4);
-    CHECK(tcp_errors == 4, "a code past 15, or a quote without the sequence, is not told");
+    CHECK(tcp_errors == 6, "a code past 15, or a quote without the sequence, is not told");
     return failures != 0;
 }

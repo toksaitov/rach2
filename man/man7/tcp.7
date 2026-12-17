@@ -465,7 +465,8 @@ program will read, TCPAbortOnData, those a close with data unread ended,
 TCPAbortOnClose, and those a timeout ended, TCPAbortOnTimeout; the connections that skipped
 .Dv TIME_WAIT
 for a full table of them, TCPTimeWaitOverflow; the challenge acknowledgements sent, TCPChallengeACK,
-and the SYNs that drew one, TCPSYNChallenge; the answers of a handshake
+and the SYNs that drew one, TCPSYNChallenge; the SYNs and SYN-ACKs sent
+again, TCPSynRetrans; the answers of a handshake
 not yet ended held back by the limit, TCPACKSkippedSynRecv, those to a
 segment outside the window, TCPACKSkippedSeq, those to a connection in
 .Dv TIME_WAIT ,
