@@ -17,7 +17,9 @@
 # boot, and the console's record of the first boot of each kernel, of a boot
 # that went wrong and, with the load's output, of a boot in which a step of
 # the load took over 5 s. LOAD is the seconds of load.sh in each boot, 60 by
-# default.
+# default, and WORDS more words for the kernel's line, such as
+# `watchdog_thresh=2`, under which the lockup detectors report a processor
+# stuck for 4 s.
 #
 # A boot goes wrong when its console shows a panic, a lockup, a hung task,
 # systemd's own crash or a report of the lock-order checker, when the login
@@ -138,7 +140,8 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     export RACH2_DESKTOP_KERNEL="$state/kernel.$n"
 
     t0=$(date +%s)
-    watch 600 sh "$run" start
+    # shellcheck disable=SC2086
+    watch 600 sh "$run" start ${WORDS:-}
     case $? in
         1) wrong "$n" "the start failed" ;;
         2) wrong "$n" "the console shows a fault while it starts" ;;
