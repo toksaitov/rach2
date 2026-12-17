@@ -43,7 +43,7 @@ times U3's switch, GNOME Mines added to the system, on a fresh overlay of DISK i
 | `note.txt` | Telegram, Slack, ChatGPT, Claude | a harmless file to attach |
 | `text.utf8` | the keyboards, LibreOffice | a line of Kyrgyz, with its three letters that Russian lacks, and one of Russian, to type |
 
-`machine/` is not in OUT. `qemu.nix` and `lenovo.nix` list the programs of each half, which `prepare.sh` adds to the machine's configuration, `systems.nix` makes the systems that QEMU's half switches to on the tester's side, and `reference.nix` gives the Linux reference what it lacks of an installed system: the login window at boot, `/data`, and a configuration in `/etc/nixos`.
+`machine/` is not in OUT. `qemu.nix` lists the programs of its half, and `lenovo.nix` takes the system that a release installs on the Lenovo, `nix/system/lenovo.nix`; `prepare.sh` adds them to the machine's configuration, `systems.nix` makes the systems that QEMU's half switches to on the tester's side, and `reference.nix` gives the Linux reference what it lacks of an installed system: the login window at boot, `/data`, and a configuration in `/etc/nixos`.
 
 ## Tests
 
