@@ -56,6 +56,9 @@ typedef uint64_t phys_addr_t;
 #define PAGE_SHIFT 12
 #define PAGE_SIZE  0x1000
 
+/* A kernel stack. */
+#define KERNEL_STACK_SIZE 0x4000
+
 /* A page table entry and the leaf table's count of them; the bits are the
  * kernel's names for what a port's MMU code makes of them. */
 typedef uint64_t pte_t;

@@ -34,7 +34,8 @@
 .set MULTIBOOT_AOUT_KLUDGE, 1 << 16
 .set MULTIBOOT_FLAGS,       MULTIBOOT_PAGEALIGN | MULTIBOOT_MEMINFO | MULTIBOOT_AOUT_KLUDGE
 .set MULTIBOOT_CHECKSUM,    -(MULTIBOOT_MAGIC + MULTIBOOT_FLAGS)
-.set KERNEL_STACK_SIZE,     0x4000
+# The boot stack's bytes, process.h's KERNEL_STACK_SIZE for x86-64.
+.set KERNEL_STACK_SIZE,     0x8000
 
 # The multiboot2 header: the magic, the architecture (0, i386 protected
 # mode), its length in bytes and a checksum, then its tags, each a 16-bit
