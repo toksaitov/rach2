@@ -293,3 +293,5 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 `make ARCH=x86_64 nix-packages-check` runs the package manager's cases, which [profiles/Readme.md](profiles/Readme.md#tests) describes.
 
 `sh nix/system/rdp_certificate_check.sh` runs the script of the remote desktop's first-certificate service of [system/lenovo.nix](system/lenovo.nix) on files in scratch: with neither file it must make a key and its certificate, and with a key and no certificate it must sign one with that key and keep the key.
+
+`sh nix/boot/closure_check.sh` runs [boot/closure.sh](boot/closure.sh) on store paths made in scratch, which a stand-in `nix-store` names: a walk that cannot read a directory below a path must fail, and a sparse file of 5 GiB must count the triple indirect blocks an ext2 volume gives it.
