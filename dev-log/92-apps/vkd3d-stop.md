@@ -38,7 +38,9 @@ vn_image_create                          src/virtio/vulkan/vn_image.c:509
 vn_CreateImage                           src/virtio/vulkan/vn_image.c:695
 ```
 
-called from vkd3d-proton's committed resource creation at the test's start. The renderer had not taken the ring's commands up to the call's sequence number. Two causes give that picture from the guest: a ring thread asleep with commands in it, the race of [84-260n.md](../84-locks/84-260n.md#the-race), and a renderer stuck on earlier work. The full run kept no stack, no ring state and nothing of the host, so it fits both.
+called from vkd3d-proton's committed resource creation at the test's start. The renderer had not taken the ring's commands up to the call's sequence number. [d3dvenus-stop-facts.md](d3dvenus-stop-facts.md) lists the causes that give that picture and what the ring and the host show for each. On Debian, loop s forced the same wait nine times and read each ring at the stop: status 0x5 with the tail ahead of the head, the host's ring thread asleep, the race of [upstream.md](upstream.md#venus-leaves-a-ring-asleep-with-commands-in-it-under-kvm-too). The full run kept no stack, no ring state and nothing of the host, so its stop fits that race and is not shown to be it.
+
+Since then `run.py` starts a unit of `vkd3d-4` on Venus once more when its main-ring wait reaches Mesa's eighth `stuck in ring seqno wait` line, at step 32,768, some 224 s into the wait, and fails a second such stop ([tests/graphics/Readme.md](../../tests/graphics/Readme.md#direct3d-on-venus)). No passing run here had a ring wait that reached even the first line, at some 3.5 s.
 
 ## The counts
 
@@ -53,7 +55,8 @@ Every row is `test_discard_resource` on Venus under KVM with 8 processors, the r
 | 8 at once, one clock read in about 300 made 0.8 ms late | 1 in 720 | 0 in 240 |
 | the same with one read in 50 | 0 in 240 | 0 in 240 |
 | the same with every clock read of the notify decision made 0.8 ms late | 0 in 240 | 0 in 240 |
+| only the start, `vkstart 8`: an instance, a device and 8 images with their memory requirements, 8 at once, 4 processors, 5 GiB | 0 in 13,628 starts | 0 in 4,050 starts of loop s's program, with 24 images, 4 GB |
 
-The unforced rows ran the task branch's kernel at 562f7c57d; every forced row ran the full run's kernel, rebuilt at 524fbbc73e, whose symbols match the run's `kernel.nm`.
+The unforced runs of the test ran the task branch's kernel at 562f7c57d; the forced rows and the start ran the full run's kernel, rebuilt at 524fbbc73e, whose symbols match the run's `kernel.nm`. `vkstart.c`, the delaying library `slowclock.c` and the start's loop `startloop.sh` are on task 6515's card.
 
 The forcing is a library preloaded under the test, which spins 0.8 ms before a clock read; `LD_DEBUG=bindings` shows the Venus driver's `clock_gettime` and `clock_nanosleep` bound to it on both systems. Mesa reads the clock for its notify decision in `vn_ring_submit_locked`, which calls `os_time_get_nano` at offset 0x99e80 of the pinned driver; the last row delayed only that read, 29,710 times on Rach2 and 30,108 on Debian, and no run stopped. A late notify time is therefore not enough on its own: the race also needs the host's ring thread to take the late submission by itself and go idle inside the late millisecond, and the next submission to land in it.
