@@ -1,4 +1,5 @@
-/* IPv4 route and socket models used by the two TCP state machine tests. */
+/* The route and socket models of the TCP state machine tests: one IPv4
+ * interface, and one IPv6 address, which only tcp_icmp_hosttest.c uses. */
 #ifndef RACH2_HOST_TCP_NET_H
 #define RACH2_HOST_TCP_NET_H
 
@@ -35,11 +36,21 @@ uint32_t socket_rx_ifindex(void)
     return 0;
 }
 
-/** Resolve every model peer through the fixture's one IPv4 interface. */
+/* This machine's one IPv6 address, 2001:db8::1, which no route reaches. */
+static const uint8_t model_self6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+
+/** Resolve every model peer through the fixture's one IPv4 interface, or an
+ * IPv6 peer from `model_self6`. */
 int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *src)
 {
     (void)ifindex;
-    *src = net_addr_any(bound) ? net_addr4(ip_source(dst.v4)) : bound;
+    if (!net_addr_any(bound)) {
+        *src = bound;
+    } else if (dst.family == AF_INET6) {
+        *src = net_addr6(model_self6, dst.scope);
+    } else {
+        *src = net_addr4(ip_source(dst.v4));
+    }
     return 0;
 }
 
@@ -52,10 +63,11 @@ int net_addr_source_in(const struct netns *ns, uint32_t mark, net_addr_t bound, 
     return net_addr_source(bound, dst, ifindex, src);
 }
 
-/** Test ownership using the fixture's IPv4 interface and loopback range. */
+/** Test ownership using the fixture's IPv4 interface and loopback range,
+ * and `model_self6`. */
 int net_addr_local(net_addr_t addr)
 {
-    return addr.family != AF_INET6 && ip_is_local(addr.v4);
+    return addr.family == AF_INET6 ? ip6_equal(addr.v6, model_self6) : ip_is_local(addr.v4);
 }
 
 /* Whether the model's card reports its link down. */
@@ -176,22 +188,19 @@ uint32_t ip6_path_mtu(const struct netdev *nd, const uint8_t *dst)
     return 1500;
 }
 
-/** Refuse IPv6 output, which these IPv4 fixtures never request. */
+/** Send an IPv6 segment as the test's `ip_tx_from` sends an IPv4 one,
+ * with no addresses, since the model has one card. */
 int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int scope, uint8_t nh, const uint8_t *data,
                 uint16_t len, uint8_t hops, int opts)
 {
     (void)src;
     (void)dst;
     (void)scope;
-    (void)nh;
-    (void)data;
-    (void)len;
-    (void)hops;
     (void)opts;
-    return -ENETUNREACH;
+    return ip_tx_from(0, 0, nh, data, len, hops);
 }
 
-/** The hop limit of an IPv6 send, which these fixtures never make. */
+/** The hop limit of an IPv6 send: the default. */
 uint8_t socket_hops6(const struct socket *sock, const uint8_t *dst, int scope)
 {
     (void)sock;

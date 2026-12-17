@@ -309,10 +309,20 @@ static int fails;
 #define F_RST 0x04
 #define F_ACK 0x10
 
-/** Free every block, forget every segment and callback, set the clock, and
- * have every segment acknowledged at once, as the rows expect. */
+/* The peer's IPv6 address, 2001:db8::2, beside the model's `model_self6`. */
+static const uint8_t peer6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+
+/* The addresses the rows' connections run between: SELF and PEER, or for
+ * the IPv6 row `model_self6` and `peer6`. */
+static net_addr_t self_ip, peer_ip;
+
+/** Free every block, forget every segment and callback, set the clock, have
+ * every segment acknowledged at once, as the rows expect, and run the
+ * connections over IPv4. */
 static void reset_all(void)
 {
+    self_ip = net_addr4(SELF);
+    peer_ip = net_addr4(PEER);
     tcp_delack = 0;
     while (tcbs) {
         tcb_free(tcbs);
@@ -324,7 +334,8 @@ static void reset_all(void)
 }
 
 /** One segment from the peer's port to `dport` with `plen` bytes of data,
- * at most 16, offering the window `wnd`, checksummed as it is sent. */
+ * at most 16, offering the window `wnd`, checksummed as it is sent, from
+ * `peer_ip` to `self_ip`. */
 static void rx_win(uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags, uint16_t plen,
                    uint16_t wnd)
 {
@@ -340,9 +351,12 @@ static void rx_win(uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags, ui
     write16be(seg + 14, wnd);
     write16be(seg + 16, 0);
     write16be(seg + 18, 0);
-    write16be(seg + 16,
-              tcp_checksum(net_addr4(PEER), net_addr4(net_ip_addr), seg, (uint16_t)(20 + plen)));
-    tcp_rx(PEER, net_ip_addr, seg, (uint16_t)(20 + plen));
+    write16be(seg + 16, tcp_checksum(peer_ip, self_ip, seg, (uint16_t)(20 + plen)));
+    if (peer_ip.family == AF_INET6) {
+        tcp6_rx(0, peer_ip.v6, self_ip.v6, seg, (uint16_t)(20 + plen));
+    } else {
+        tcp_rx(peer_ip.v4, self_ip.v4, seg, (uint16_t)(20 + plen));
+    }
 }
 
 /** One segment from the peer's port to `dport` with `plen` bytes of data,
@@ -365,7 +379,7 @@ static struct tcb *open_conn(struct socket *sock, uint32_t peer_seq)
     sock->type = SOCK_STREAM;
     sock->local_port = SELF_PORT;
     n_segs = 0;
-    CHECK("a connection can be opened", tcp_connect(sock, net_addr4(PEER), PEER_PORT) == 0);
+    CHECK("a connection can be opened", tcp_connect(sock, peer_ip, PEER_PORT) == 0);
     rx(SELF_PORT, peer_seq, segs[0].seq + 1, (uint8_t)(F_SYN | F_ACK));
     n_segs = 0;
     return sock->tcb;
@@ -379,7 +393,7 @@ static struct tcb *start_open(struct socket *sock, uint32_t *iss)
     sock->type = SOCK_STREAM;
     sock->local_port = SELF_PORT;
     n_segs = 0;
-    CHECK("an open can be started", tcp_connect(sock, net_addr4(PEER), PEER_PORT) == 0);
+    CHECK("an open can be started", tcp_connect(sock, peer_ip, PEER_PORT) == 0);
     *iss = segs[0].seq;
     n_segs = 0;
     return sock->tcb;
@@ -462,11 +476,54 @@ static void test_established(void)
     reset_all();
 }
 
+/**
+ * Over IPv6 the same: an error about the SYN ends the open with it, from the
+ * address the model chose, and an established connection keeps going after
+ * one about data in flight and records it. ICMPv6's errors give TCP the
+ * addresses as `net_addr6` makes them, which is how the block holds them.
+ */
+static void test_ipv6(void)
+{
+    static const uint8_t bytes[] = "datadata";
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t iss, una;
+
+    reset_all();
+    self_ip = net_addr6(model_self6, 0);
+    peer_ip = net_addr6(peer6, 0);
+    conn = start_open(&sock, &iss);
+    CHECK("an IPv6 open sends its SYN",
+          conn && conn->state == TCP_SYN_SENT && conn->segs_out == 1 && conn->soft_error == 0);
+    tcp_icmp_error(self_ip, SELF_PORT, peer_ip, PEER_PORT, iss + 1000, ENETUNREACH);
+    CHECK("an ICMPv6 error about another sequence leaves the open",
+          conn->state == TCP_SYN_SENT && conn->so_error == 0);
+    tcp_icmp_error(self_ip, SELF_PORT, peer_ip, PEER_PORT, iss, ENETUNREACH);
+    CHECK("an ICMPv6 error about the SYN ends the open with it",
+          conn->state == TCP_CLOSED && conn->so_error == ENETUNREACH && cb_fin == 1);
+    tcp_close(&sock);
+
+    reset_all();
+    self_ip = net_addr6(model_self6, 0);
+    peer_ip = net_addr6(peer6, 0);
+    conn = open_conn(&sock, 5000);
+    CHECK("an IPv6 connection is established", conn && conn->state == TCP_ESTABLISHED);
+    CHECK("and sends eight bytes", tcp_send(&sock, bytes, 8) == 8 && n_segs == 1);
+    una = conn->snd_una;
+    tcp_icmp_error(self_ip, SELF_PORT, peer_ip, PEER_PORT, una, EHOSTUNREACH);
+    CHECK("an ICMPv6 error about data in flight leaves it established",
+          conn->state == TCP_ESTABLISHED && conn->so_error == 0 && cb_fin == 0);
+    CHECK("and records the error for a timeout to report", conn->soft_error == EHOSTUNREACH);
+    tcp_close(&sock);
+    reset_all();
+}
+
 /** Run the cases; return 0 when every check passes and 1 otherwise. */
 int main(void)
 {
     test_syn_sent();
     test_established();
+    test_ipv6();
     if (fails == 0) {
         printf("tcp_icmp_hosttest: PASS\n");
     }

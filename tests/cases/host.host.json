@@ -806,6 +806,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "icmp6",
+          "checks": "tests/host/icmp6_hosttest.c hands TCP each ICMPv6 error about a TCP segment with Linux's errno, the quoted addresses, ports and sequence and a link-local address's scope, and keeps from it a Packet Too Big, a quote too short for the sequence, one from another source, one behind a later fragment and an error with a bad checksum, under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "vconsole",
           "checks": "tests/host/vconsole_hosttest.c checks console assignments, command arguments and US fallback after each failed tool",
           "source": "scenario"
@@ -1577,7 +1582,7 @@
         },
         {
           "assertion_id": "tcp_icmp",
-          "checks": "tests/host/tcp_icmp_hosttest.c ends an open in SYN_SENT on an ICMP error about its SYN, with the error, and only records one about data in flight on an established connection, under ASan and UBSan and exits 0",
+          "checks": "tests/host/tcp_icmp_hosttest.c ends an open in SYN_SENT on an ICMP error about its SYN, with the error, and only records one about data in flight on an established connection, over IPv4 and IPv6, under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
