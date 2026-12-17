@@ -218,6 +218,21 @@ static int tests(int argc, char **argv)
     return atoi(env("CI_RUN_TEST_STATUS"));
 }
 
+/** Record a make invocation and interrupt it if this row cuts the build. */
+static int mock_make(int argc, char **argv)
+{
+    char line[256];
+    int build = argc == 1 || (argc == 2 && !strcmp(argv[1], "-j16"));
+    snprintf(line, sizeof(line), "%s %s", build ? "build" : argv[1], env("ARCH"));
+    if (!append(path("calls.make"), line))
+        return 2;
+    if (build)
+        cut("make");
+    if (!strcmp(env("ARCH"), env("CI_RUN_TEST_BROKEN")))
+        return 1;
+    return atoi(env("CI_RUN_TEST_MAKE"));
+}
+
 int flow_ci_run_mock(int argc, char **argv)
 {
     const char *name = strrchr(argv[0], '/');
@@ -245,17 +260,8 @@ int flow_ci_run_mock(int argc, char **argv)
         }
         return 2;
     }
-    if (!strcmp(name, "make")) {
-        char line[256];
-        snprintf(line, sizeof(line), "%s %s", argc == 1 ? "build" : argv[1], env("ARCH"));
-        if (!append(path("calls.make"), line))
-            return 2;
-        if (argc == 1)
-            cut("make");
-        if (!strcmp(env("ARCH"), env("CI_RUN_TEST_BROKEN")))
-            return 1;
-        return atoi(env("CI_RUN_TEST_MAKE"));
-    }
+    if (!strcmp(name, "make"))
+        return mock_make(argc, argv);
     if (!strcmp(name, "run"))
         return tests(argc, argv);
     if (!strcmp(name, "ci-run-watch"))
