@@ -129,13 +129,18 @@ $(NIX_RDP)/rdp-probe: ask-the-sub-make
 	cp -f $(@D)/rdp-tools/bin/* $(@D)/
 $(NIX_RDP)/damage-case $(NIX_RDP)/encoder-case: $(NIX_RDP)/rdp-probe ;
 else
-# A run of both architectures may ask an i686 make for them.
-$(addsuffix .disk,$(NIX_CONSOLE) $(NIX_CONTAINERS) $(NIX_DESKTOP_CHECK)) \
-$(addprefix $(NIX_RDP)/,memory.disk xfce.disk rdp-probe damage-case encoder-case) \
-$(addprefix $(NIX_GENERATIONS)/,generations.json g1.disk l1.disk) \
-$(addprefix $(NIX_TAILSCALE)/,generations.json installed.disk) \
-$(addprefix $(NIX_PACKAGES)/,record.json nix.disk): ask-the-sub-make
-	+$(MAKE) --no-print-directory ARCH=x86_64 $@
+# A run of both architectures may ask an i686 make for them. One x86_64 make
+# makes all that were asked for, since two would write the same files at once.
+NIX_PRODUCTS = $(addsuffix .disk,$(NIX_CONSOLE) $(NIX_CONTAINERS) $(NIX_DESKTOP_CHECK)) \
+               $(addprefix $(NIX_RDP)/,memory.disk xfce.disk rdp-probe damage-case encoder-case) \
+               $(addprefix $(NIX_GENERATIONS)/,generations.json g1.disk l1.disk) \
+               $(addprefix $(NIX_TAILSCALE)/,generations.json installed.disk) \
+               $(addprefix $(NIX_PACKAGES)/,record.json nix.disk)
+.PHONY: nix-products
+nix-products:
+	+$(MAKE) --no-print-directory ARCH=x86_64 \
+	    $(or $(filter $(NIX_PRODUCTS),$(MAKECMDGOALS)),$(NIX_PRODUCTS))
+$(NIX_PRODUCTS): nix-products ;
 endif
 
 # NIX_CASES names some of the cases here too.
