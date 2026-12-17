@@ -250,7 +250,7 @@ int32_t kmsg_write(fd_entry_t *e, const char __user *buf, uint32_t count)
     struct kernel_iovec one;
 
     (void)e;
-    one.iov_base = (uintptr_t)buf;
+    one.iov_base = (__force uintptr_t)buf;
     one.iov_len = count;
     return kmsg_writev(&one, 1);
 }
