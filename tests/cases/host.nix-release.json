@@ -670,6 +670,38 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.nix-release.besidenext",
+      "behavior": "beside the demo, a later release on the first: three that fail, during the copy, on the trial boot and after the commit, and one that passes",
+      "units": ["tools/flow/release.sh", "tools/flow/nixstage.sh", "nix/boot", "nix/activation/rach2-generation.sh", "bootctl"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-release", "besidenext"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "sfdisk", "ssh", "git", "perl", "unshare"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user with a user and mount namespace", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk and repository, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "after each release partition 3 and the kernel in the fallback slot are as before it; a failed one leaves master, all that was selected and the first system's root image as they were and the demo the next start; the last keeps the image, and the collection leaves its system and the first one's alone", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 2147483648, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "dropbear", "node": "vendor/dropbear/dropbearmulti", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true},
+        {"name": "recovery-kernel", "node": "rach2-recovery/kernel", "per_architecture": true},
+        {"name": "recovery-image", "node": "images/rach2-recovery-with-key.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.nix-release.besideother",
       "behavior": "beside the demo, the fallback slot holds another kernel than the one lenovo beside names",
       "units": ["tools/flow/release.sh", "tools/flow/nixstage.sh", "nix/boot", "nix/activation/rach2-generation.sh", "bootctl"],

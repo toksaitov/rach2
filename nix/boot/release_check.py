@@ -20,7 +20,7 @@ with `lenovo beside`: the small metal root on partition 3 is the demo, and the
 test disk's kernel in its fallback slot the demo's. Such a release boots
 recovery, and the build that it fetches has this build's recovery kernel and
 image, which the disk has, its bootctl, and its kernel with a tail that the
-loader ignores.
+loader ignores. The demo's time zone is another than this computer's.
 
 With --real the cases run the same step with what a release gives a machine:
 the GNU root of `make machine`, on an AHCI disk, the NixOS system of the
@@ -31,7 +31,17 @@ release's own build command in this tree, the copy of the system comes from
 this host's /nix/store, and only GitHub and the steps up to the GNU root's
 commit are made up. A system is built once for all cases.
 
-Usage: python3 -I nix/boot/release_check.py [--real] [--keep] [--patient] [CASE ...]
+When tools/flow/machines has `lenovo beside`, the real cases release beside a
+stand-in of the demo too, and nothing before the new system is made up; --alone
+leaves that line out. The stand-in has this build's GNU root, recovery system
+and kernel, the last with a tail, or with --demo what DIR holds of an older
+system: `kernel`, `root.ext2`, and its recovery system as `recovery` and
+`recovery.krffs`, which lets in this tree's key. The whole of its partition 3,
+read by this computer, must keep its bytes from the moment a release has left
+it for recovery. The root image is built with a third time zone.
+
+Usage: python3 -I nix/boot/release_check.py [--real [--alone] [--demo DIR]]
+           [--keep] [--patient] [CASE ...]
 
 The cases are the functions below named case_*, all by default; `--list`
 names them. Output, exit status and needs are check.py's, with git, perl,
@@ -311,6 +321,8 @@ lenovo netconsole 0
 # TOP/built/KIND, where the next build of that kind finds them.
 BUILD_SH = """#!/bin/sh
 set -e
+# Not this computer's, which a release beside the demo must give the image.
+export NIX_ROOT_ZONE=Europe/Lisbon
 kind=$(cat @TOP@/kind)
 kept=@TOP@/built/$kind
 if [ ! -f "$kept/whole" ]; then
@@ -462,6 +474,12 @@ class Release:
     sick = "nix-daemon.socket is not active"
     # The partition that a copy had mounted on /data, as `case_moved` asks.
     moved = None
+    # The kernel in the fallback slot.
+    standing = KERNEL
+    # Beside the demo: what the demo has, which a release must leave so, and
+    # what the machine has selected, None before its first release.
+    before = None
+    selected = None
 
     def __init__(self, work, patient, select):
         self.work = work
@@ -549,6 +567,10 @@ class Release:
         run("git", "init", "-q", "--bare", "-b", "master", self.work + "/origin")
         self.git("init", "-q", "-b", "master")
         self.git("remote", "add", "origin", self.work + "/origin")
+        for f in " ".join(re.findall(r"(?m)^lenovo system-modules (.+)$", select)).split():
+            if not os.path.exists(os.path.join(self.repo, f)):
+                os.makedirs(os.path.dirname(os.path.join(self.repo, f)), exist_ok=True)
+                shutil.copy(os.path.join(REPO, f), os.path.join(self.repo, f))
         self.commit("the release before")
         self.git("push", "-q", "origin", "master")
         self.git("checkout", "-q", "-b", "milestone/99-made-up")
@@ -658,6 +680,7 @@ class Release:
                 stderr=subprocess.STDOUT)
             copy = os.path.join(self.work, "copy")
             while p.poll() is None:
+                self.watch()
                 if stop and stop in self.read(log):
                     stop = None
                     subprocess.run(["perl", self.repo + "/tools/flow/hold.pl", "stop",
@@ -678,6 +701,9 @@ class Release:
         with open(log, encoding="utf-8") as f:
             said = [line for line in f if line.startswith("release: ")]
         return p.returncode, said[-1].strip() if said else "nothing"
+
+    def watch(self):
+        """Look at the machine while a release runs."""
 
     @staticmethod
     def read(path):
@@ -721,7 +747,8 @@ class Release:
     def passes(self, *options):
         """Run the release; it must pass and move master."""
         status, last = self.release(*options)
-        if status != 0 or not last.startswith("release: passed " + self.sha):
+        if status != 0 or not last.startswith("release: passed " + self.sha) or \
+                last.endswith("; the GNU root was left out beside the demo") != self.beside:
             raise Failed("the release ended %d: %s" % (status, last))
         if self.master() != self.sha:
             raise Failed("master did not move")
@@ -768,15 +795,18 @@ class Release:
 
     def selection(self):
         """All that a release may change of what the machine has selected, read
-        on the GNU root: the image's records, its health and its release, the
-        pins, the system profile and the files beside the image."""
+        on the GNU root or on recovery: the image's records, its health and its
+        release, the pins, the system profile and the files beside the image."""
         said = self.ask(
+            "m=; grep -q ' /data ' /proc/mounts || { mkdir -p /data && "
+            "mount -t ext2 -o ro /dev/disk[0-9]*p5 /data && m=1; }; "
             "mkdir -p /mnt/i && loopctl attach -r 3 /data/nixos/root.ext2 && "
             "mount -t ext2 -o ro /dev/loop3 /mnt/i && "
             "for f in /mnt/i/etc/rach2/generation* /mnt/i/etc/rach2/health /mnt/i/etc/rach2/release; "
             "do echo \"$f:\"; cat $f; done; umount /mnt/i; loopctl detach 3; "
             "for l in /data/nix/var/nix/gcroots/rach2/* /data/nix/var/nix/profiles/system*; "
-            "do echo \"$l $(readlink $l)\"; done; ls -A /data/nixos | grep -vx stage")
+            "do echo \"$l $(readlink $l)\"; done; ls -A /data/nixos | grep -vx stage; "
+            "[ -z \"$m\" ] || umount /data")
         if not said or "/etc/rach2/generation:" not in said:
             raise Failed("the selection does not read: " + str(said))
         return said
@@ -802,10 +832,9 @@ class Release:
         self.ask("bootctl env saved_entry candidate")
 
     def slot(self):
-        """The SHA-256 of the fallback slot's first bytes, as many as the test
-        disk's kernel, this build's, has, through its runs of sectors or the
-        one run of a slot that has no others; read on any of the machine's
-        systems."""
+        """The SHA-256 of the fallback slot's first bytes, as many as the kernel
+        has that stands there, through its runs of sectors or the one run of a
+        slot that has no others; read on any of the machine's systems."""
         return self.ask(
             "b=$(command -v rach2-bootctl || echo bootctl); "
             "$b status | awk '$2 == \"fallback:\" && $3 == \"runs:\" "
@@ -813,23 +842,32 @@ class Release:
             "$2 == \"fallback:\" && $3 == \"first\" { sub(\",\", \"\", $5); f = $5 \"+\" $6 } "
             "END { if (!r) print f }' | while read -r r; do "
             "dd if=/dev/bootpart bs=512 skip=${r%%+*} count=${r#*+} 2> /dev/null; done | "
-            "head -c %d | sha256sum | cut -d ' ' -f 1" % os.path.getsize(KERNEL))
+            "head -c %d | sha256sum | cut -d ' ' -f 1" % os.path.getsize(self.standing))
 
     def to_recovery(self):
         """Start recovery once from the system that runs, which leaves the
         demo's root unmounted, so that its bytes are what a start of the
         demo leaves until it starts again."""
+        if self.in_recovery():
+            return
         self.ask("b=$(command -v rach2-bootctl || echo bootctl); $b trial recovery && sync && "
                  "{ (sleep 1; reboot) > /dev/null 2>&1 & }")
-        self.wait_for("recovery answered", lambda: "rach2.slot=recovery" in (
-            self.ask("cat /proc/cmdline") or ""))
+        self.wait_for("recovery answered", self.in_recovery)
+
+    def in_recovery(self):
+        """Whether the machine answers from its recovery system."""
+        return "rach2.slot=recovery" in (self.ask("cat /proc/cmdline") or "")
+
+    def leave(self):
+        """Note what the demo has before a release beside it."""
+        self.to_recovery()
+        self.before = self.demo()
 
     def demo(self):
         """What must stay as it is of the demo: the first 64 MiB of partition 3,
         what debugfs says of its file system, one of its files, and the
         kernel in the fallback slot."""
-        at = re.search(r"(?m)^\S+disk3 : start= *(\d+), size= *(\d+)", run("sfdisk", "-d", self.m.disk))
-        start, size = int(at.group(1)) * 512, int(at.group(2)) * 512
+        start, size = third(self.m.disk)
         with open(self.m.disk, "rb") as f:
             f.seek(start)
             head = hashlib.sha256(f.read(min(size, 64 * check.MIB))).hexdigest()
@@ -839,19 +877,34 @@ class Release:
                 "/etc/passwd": run("debugfs", "-R", "cat /etc/passwd", fs),
                 "the fallback slot": self.slot()}
 
-    def same_demo(self, before):
-        """Fail unless the demo is as `before` found it."""
+    def same_demo(self):
+        """Fail unless the demo is as it was before the release."""
         now = self.demo()
-        for what, was in before.items():
+        for what, was in self.before.items():
             if now[what] != was:
                 raise Failed("%s of the demo changed" % what)
 
-    def beside_fails(self, why, before):
+    def stays(self, kind, fallback="none"):
+        """After a release beside the demo that passed: the machine runs the
+        system `kind` in this computer's time zone, with the demo as it was,
+        and so after one more restart."""
+        self.on_new(kind, fallback)
+        zone, has = host_zone(), self.ask("readlink /etc/localtime")
+        if zone and has != "/etc/zoneinfo/" + zone:
+            raise Failed("the new system's time zone is %s, not this computer's %s" % (has, zone))
+        self.same_demo()
+        self.reboot()
+        self.wait_for("the checks passed", lambda: "recordfail: absent" in (
+            self.ask("rach2-bootctl status") or ""))
+        self.on_new(kind, fallback)
+        self.same_demo()
+
+    def beside_fails(self, why, *options):
         """Run the release beside the demo; it must fail for `why`, leave master
-        alone, the demo as it was and the machine in recovery with the demo as
-        its next start, which a restart then starts."""
+        alone, the demo and the selection as they were and the machine in
+        recovery with the demo as its next start, which a restart then starts."""
         master = self.master()
-        status, last = self.release()
+        status, last = self.release(*options)
         if status != 1 or not last.startswith("release: failed: system: ") or why not in last:
             raise Failed("the release ended %d: %s" % (status, last))
         if not last.endswith("the machine runs recovery, and its next start is the demo"):
@@ -860,10 +913,12 @@ class Release:
             raise Failed("master moved")
         said = self.ask("cat /proc/cmdline; bootctl status") or ""
         for want, there in (("rach2.slot=recovery", True), ("saved_entry: fallback", True),
-                            ("next_entry: absent", True), ("root image:", False)):
+                            ("next_entry: absent", True), ("root image:", bool(self.selected))):
             if (want in said) != there:
                 raise Failed("%s'%s' in: %s" % ("no " if there else "", want, said))
-        self.same_demo(before)
+        self.same_demo()
+        if self.selected:
+            self.same(self.selected)
         self.reboot()
         said = self.ask("cat /proc/cmdline") or ""
         if "rach2.slot=fallback" not in said or "rach2.rootimage=" in said:
@@ -878,9 +933,15 @@ class RealRelease(Release):
     ssh = REAL_SSH
     native = "musl/mountapimusl"
     sick = "broken: made to fail"
+    # When the next look at a machine that a release has yet to bring to
+    # recovery is due, and the fallback slot before that release.
+    look = 0.0
+    held = None
 
     def __init__(self, work, patient, select, top):
         self.top = top
+        if "lenovo beside " in select:
+            self.standing = top + "/demo/kernel"
         self.mac = station()
         self.echo = free_port()
         super().__init__(work, patient, select)
@@ -904,6 +965,45 @@ class RealRelease(Release):
         if os.path.lexists(link):
             os.remove(link)
         os.symlink(self.top + "/built/" + kind, link)
+
+    def leave(self):
+        # The release starts on the system that runs, as on the Lenovo. The
+        # demo writes its partition until it ends, so `watch` reads that once
+        # recovery answers, which comes before the release's first write.
+        self.before = None
+        self.held = self.slot()
+        if self.held != digest(self.standing):
+            raise Failed("the fallback slot does not hold the demo's kernel")
+
+    def watch(self):
+        if self.beside and not self.before and time.monotonic() > self.look:
+            self.look = time.monotonic() + 5
+            if self.in_recovery():
+                self.before = {"partition 3": self.partition3(), "the fallback slot": self.held}
+
+    def demo(self):
+        self.ask("sync")
+        return {"partition 3": self.partition3(), "the fallback slot": self.slot()}
+
+    def partition3(self):
+        """The SHA-256 of partition 3, read from the overlay and the disk under
+        it without the machine's help."""
+        base = self.top + "/base.disk"
+        start, size = third(base)
+        found = hashlib.sha256()
+        for e in json.loads(run("qemu-img", "map", "-U", "--output=json", "--start-offset=%d" % start,
+                                "--max-length=%d" % size, self.m.disk)):
+            left = e["length"]
+            with open(base if e["depth"] else self.m.disk, "rb") as f:
+                f.seek(e.get("offset", 0))
+                while left:
+                    some = min(left, check.MIB)
+                    got = f.read(some) if e["data"] else bytes(some)
+                    if len(got) != some:
+                        raise Failed("partition 3 does not read whole")
+                    found.update(got)
+                    left -= some
+        return found.hexdigest()
 
     def path(self, kind):
         return self.read(self.top + "/built/%s/build/x86_64/images/nixos.system" % kind).strip()
@@ -935,6 +1035,23 @@ class RealRelease(Release):
                         "nix eval --raw -f /etc/nixos/system.nix toplevel.outPath 2>&1", 1200)
         if said != "# by the administrator\n" + self.path(kind):
             raise Failed("the machine's configuration gives " + str(said))
+
+
+def third(disk):
+    """Where partition 3 of a disk begins and its size, in bytes."""
+    at = re.search(r"(?m)^\S+disk3 : start= *(\d+), size= *(\d+)", run("sfdisk", "-d", disk))
+    return int(at.group(1)) * 512, int(at.group(2)) * 512
+
+
+def host_zone():
+    """This computer's time zone, empty when its /etc/localtime names none."""
+    return run("sh", "-c", "readlink /etc/localtime | sed -n 's|.*/zoneinfo/||p'").strip()
+
+
+def real_beside():
+    """Whether tools/flow/machines has the Lenovo's release leave the demo."""
+    with open(os.path.join(REPO, "tools/flow/machines"), encoding="ascii") as f:
+        return "\nlenovo beside " in f.read()
 
 
 def real_select():
@@ -1131,6 +1248,9 @@ def case_next(r):
     """A later release gives the image a new generation. One that fails, before
     its commit or at the reboot after it, leaves all that was selected as it
     was, and one that passes collects the failed ones and an old generation."""
+    if r.beside:
+        case_besidenext(r)
+        return
     r.build("good")
     r.proved()
     r.passes()
@@ -1149,6 +1269,13 @@ def case_next(r):
     r.build("good2")
     r.passes("-r")
     r.on_new("good2", "good")
+    collected(r)
+
+
+def collected(r):
+    """After the later release of `case_next`: the image and the machine's
+    configuration are the first one's, and its system and this one are all that
+    the collection left."""
     if r.ask("cat /var/mine") != "kept":
         raise Failed("the image was replaced")
     left = r.ask("ls -d /nix/store/*-nixos-system-*; "
@@ -1201,27 +1328,22 @@ def case_plain(r):
 
 
 def beside_start(r, kind):
-    """Build `kind` beside the demo, with the machine in recovery; returns what
-    the demo has."""
-    if r.slot() != digest(KERNEL):
-        raise Failed("the test disk's fallback slot does not hold this build's kernel")
+    """Build `kind` beside the demo, which gets a time zone that is not this
+    computer's."""
+    if r.slot() != digest(r.standing):
+        raise Failed("the disk's fallback slot does not hold the demo's kernel")
+    other = "Asia/Tokyo" if host_zone() != "Asia/Tokyo" else "Europe/Paris"
+    r.ask("ln -sf ../usr/share/zoneinfo/%s /etc/localtime; sync" % other)
     r.build(kind)
-    r.to_recovery()
-    return r.demo()
+    r.leave()
 
 
 def case_beside(r):
     """Beside the demo: the release installs the new system from recovery,
     leaves the GNU root out, says so, and leaves the demo's partition and its
     kernel in the fallback slot as they were."""
-    before = beside_start(r, "good")
-    status, last = r.release()
-    if status != 0 or not last.startswith("release: passed " + r.sha) or \
-            not last.endswith("; the GNU root was left out beside the demo"):
-        raise Failed("the release ended %d: %s" % (status, last))
-    if r.master() != r.sha:
-        raise Failed("master did not move")
-    r.on_new("good")
+    beside_start(r, "good")
+    r.passes()
     said = r.ask("cat /etc/rach2/release") or ""
     if "\ngnu left out: " not in said or "\nroot " in said:
         raise Failed("/etc/rach2/release does not say the GNU root was left out: " + said)
@@ -1232,48 +1354,100 @@ def case_beside(r):
     for step in ("install", "trial", "accept", "lenovo", "commit", "record"):
         if "\n%s done " % step in r.read(os.path.join(r.state, record[0])):
             raise Failed("the record has the GNU root's step " + step)
-    zone = run("sh", "-c", "readlink /etc/localtime | sed -n 's|.*/zoneinfo/||p'").strip()
-    if zone and r.ask("readlink /etc/localtime") != "/etc/zoneinfo/" + zone:
-        raise Failed("the new system's time zone is not this computer's " + zone)
-    r.same_demo(before)
-    r.reboot()
-    r.wait_for("the checks passed", lambda: "recordfail: absent" in (
-        r.ask("rach2-bootctl status") or ""))
-    r.on_new("good")
-    r.same_demo(before)
+    r.stays("good")
 
 
 def case_besidecase(r):
     """Beside the demo, before the commit: a native case fails on the trial
     boot, and the release leaves the machine in recovery with the demo next."""
-    before = beside_start(r, "case")
-    r.beside_fails("failed: " + r.native, before)
+    beside_start(r, "case")
+    r.beside_fails("failed: " + r.native)
 
 
 def case_besidelate(r):
     """Beside the demo, after the commit: the reboot lacks a service, and the
     release leaves the machine in recovery with the demo next."""
-    before = beside_start(r, "late")
-    r.beside_fails("the reboot after the commit: the system lacks", before)
+    beside_start(r, "late")
+    r.beside_fails("the reboot after the commit: the system lacks")
+
+
+def case_besidenext(r):
+    """Beside the demo, a later release on the first: one that fails during the
+    copy, on the trial boot or at the reboot after the commit leaves the demo
+    and all that was selected as they were, and one that passes keeps the
+    image and collects the failed ones and an old generation."""
+    case_beside(r)
+    r.ask("echo kept > /var/mine")
+    r.edit()
+    r.to_recovery()
+    r.selected = r.selection()
+    r.build("case")
+    r.leave()
+    write(r.work + "/copy", "fail\n")
+    r.beside_fails("store paths did not arrive")
+    os.remove(r.work + "/copy")
+    r.leave()
+    r.beside_fails("failed: " + r.native, "-r")
+    r.build("late")
+    r.leave()
+    r.beside_fails("the reboot after the commit: the system lacks", "-r")
+    r.ask("ln -s %s /data/nix/var/nix/profiles/system-9-link; sync" % r.path("case"))
+    r.build("good2")
+    r.leave()
+    r.passes("-r")
+    r.stays("good2", "good")
+    collected(r)
 
 
 def case_besideother(r):
     """Beside the demo: a fallback slot with another kernel than the one that
     lenovo beside names stops the release before it writes anything."""
-    before = beside_start(r, "good")
+    beside_start(r, "good")
     master = r.master()
     status, last = r.release()
     if status != 1 or "failed: preflight: the fallback slot holds the kernel " not in last:
         raise Failed("the release ended %d: %s" % (status, last))
     if r.master() != master or "\ntouched " in r.read(r.state + "/record"):
         raise Failed("the release went on")
-    r.same_demo(before)
+    r.same_demo()
 
 
-def real_base(top):
-    """Build the GNU root and the machine's disk with it, in TOP: the sealed
-    disk's layout, with the menu of a root that has a desktop, as a release leaves
-    it, and a data partition after it that holds only a home."""
+def real_demo(top, demo):
+    """Make TOP/demo, the older system that stands on the machine beside which
+    it gets the new one: that of the directory `demo`, or this build's, its
+    kernel with a tail that the loader ignores, so that another kernel in its
+    slot shows."""
+    at = top + "/demo/"
+    os.makedirs(at)
+    if demo:
+        for f in ("kernel", "recovery", "recovery.krffs"):
+            shutil.copy(os.path.join(demo, f), at)
+        os.symlink(os.path.abspath(os.path.join(demo, "root.ext2")), at + "root.ext2")
+        return
+    shutil.copy(KERNEL, at + "kernel")
+    with open(at + "kernel", "ab") as f:
+        f.write(b"\0the demo's kernel\n")
+    shutil.copy(BUILD + "/rach2-recovery/kernel", at + "recovery")
+    shutil.copy(BUILD + "/images/rach2-recovery-with-key.krffs", at)
+    os.rename(at + "rach2-recovery-with-key.krffs", at + "recovery.krffs")
+    os.symlink(BUILD + "/images/os-real-gnu.ext2", at + "root.ext2")
+
+
+def let_in(disk):
+    """Have the root on partition 3 of a disk take this tree's key, since an
+    older one has the key of the copy that built it."""
+    fs = "%s?offset=%d" % (disk, third(disk)[0])
+    for request in ("rm /root/.ssh/authorized_keys",
+                    "write %s.pub /root/.ssh/authorized_keys" % KEY,
+                    "sif /root/.ssh/authorized_keys mode 0100600"):
+        run("debugfs", "-w", "-R", request, fs)
+
+
+def real_base(top, beside, demo):
+    """Build the GNU root and the machine's disk with it, or, `beside` the demo,
+    with its stand-in, in TOP: the sealed disk's layout, with the menu of a root
+    that has a desktop, as a release leaves it, and a data partition after it
+    that holds only a home."""
     with open(top + "/machine.log", "w", encoding="utf-8") as log:
         done = subprocess.run(["make", "-j16", "-C", REPO, "ARCH=x86_64", "machine",
                                "GNU_AGENTS=all", "GNU_APPS=all"],
@@ -1281,13 +1455,20 @@ def real_base(top):
     if done.returncode != 0:
         raise Failed("make machine failed: " + top + "/machine.log")
     disk = top + "/base.disk"
+    kernel, root = KERNEL, BUILD + "/images/os-real-gnu.ext2"
+    recovery = (BUILD + "/rach2-recovery/kernel", BUILD + "/images/rach2-recovery-with-key.krffs")
+    if beside:
+        real_demo(top, demo)
+        kernel, root = top + "/demo/kernel", top + "/demo/root.ext2"
+        recovery = (top + "/demo/recovery", top + "/demo/recovery.krffs")
     env = dict(os.environ, RACH2_ARCH="x86_64", RACH2_DISK_BOOT_MB="64",
                RACH2_DISK_RECOVERY_MB="64", RACH2_DISK_EXT2_MB="16384",
-               RACH2_DISK_EXT2_IMAGE=BUILD + "/images/os-real-gnu.ext2",
+               RACH2_DISK_EXT2_IMAGE=root,
                RACH2_DISK_DESKTOPS="xfce",
-               RACH2_DISK_RECOVERY_KERNEL=BUILD + "/rach2-recovery/kernel",
-               RACH2_DISK_RECOVERY_IMAGE=BUILD + "/images/rach2-recovery-with-key.krffs")
-    run("sh", REPO + "/tools/image/mkdisk_grub.sh", KERNEL, disk, env=env, cwd=REPO)
+               RACH2_DISK_RECOVERY_KERNEL=recovery[0], RACH2_DISK_RECOVERY_IMAGE=recovery[1])
+    run("sh", REPO + "/tools/image/mkdisk_grub.sh", kernel, disk, env=env, cwd=REPO)
+    if demo:
+        let_in(disk)
     start = os.path.getsize(disk)
     os.makedirs(top + "/data/home/alice")
     os.truncate(disk, start + (REAL_DATA_MIB + 1) * check.MIB)
@@ -1305,8 +1486,19 @@ def main(args):
     keep = "--keep" in args
     real = "--real" in args
     patient = "--patient" in args
-    names = [a for a in args if a not in ("--keep", "--real", "--patient")]
-    if real:
+    beside = real and "--alone" not in args and real_beside()
+    demo = None
+    if "--demo" in args[:-1]:
+        at = args.index("--demo")
+        demo = args[at + 1]
+        args = args[:at] + args[at + 2:]
+    names = [a for a in args if a not in ("--keep", "--real", "--patient", "--alone")]
+    if beside:
+        # The others start from a GNU root that the release has proved.
+        # `besidenext` is what `next` runs.
+        cases = {k: f for k, f in cases.items()
+                 if k == "next" or k.startswith("beside") and k != "besidenext"}
+    elif real:
         # These need a fault, a size or a lack that only the made-up system has.
         for name in ("unverified", "room", "lacks"):
             del cases[name]
@@ -1315,8 +1507,11 @@ def main(args):
             print("%-10s %s" % (name, " ".join(f.__doc__.split())))
         return 0
     if [n for n in names if n not in cases]:
-        print("usage: release_check.py [--real] [--keep] [--patient] "
+        print("usage: release_check.py [--real [--alone] [--demo DIR]] [--keep] [--patient] "
               "[--list | CASE ...]", file=sys.stderr)
+        return 2
+    if demo and not beside:
+        print("check: --demo is for the real cases beside the demo", file=sys.stderr)
         return 2
     needs = [check.BASE_DISK, check.NIX_INIT, check.BUSYBOX, check.BOOTCTL, check.E2FSCK,
              DROPBEAR, KERNEL, KEY]
@@ -1333,7 +1528,7 @@ def main(args):
         top = tempfile.mkdtemp(prefix="rach2-release-real.", dir=os.environ.get("TMPDIR"))
         begun = time.monotonic()
         try:
-            real_base(top)
+            real_base(top, beside, demo)
         except Failed as e:
             print("check: the machine's disk: %s" % e, file=sys.stderr)
             return 1
@@ -1346,8 +1541,11 @@ def main(args):
             select = real_select() if real else SELECT
             select = "" if name == "plain" else select
             select += "\nlenovo system-first sh first.sh" if name == "first" else ""
-            if name.startswith("beside"):
-                select += "\nlenovo beside " + ("0" * 64 if name == "besideother" else digest(KERNEL))
+            if beside or name.startswith("beside"):
+                # nixstage.sh reads the slot by its kernel's ELF header, so
+                # without the tail of a stand-in of this build.
+                select += "\nlenovo beside " + (
+                    "0" * 64 if name == "besideother" else digest(demo + "/kernel" if demo else KERNEL))
             r = RealRelease(work, patient, select, top) if real else Release(work, patient, select)
             cases[name](r)
         except Failed as e:
