@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "lib_installer.h"
 #include "lib_installer_repair.h"
 #include "lib_installer_repair_disk.h"
 
@@ -15,12 +16,17 @@
 #define KEY_ROOT_NAME "key-root.ext2"
 
 /* The assertions of the case, in the order the rows report them. */
-static const char *const assertions[] = {
-    "keys-recorded",     "payload",           "key-names",          "home-inside-root",
-    "half-slot-ignored", "outside-home-keys", "outside-home-empty", "archived",
-    "legacy-planted",    "legacy-archive",    "slot-planted",       "stopped-update",
-    "restored-keys",     "restored-login",    "finished",           "key-hashes",
-    "retry-finished",    "retry-stopped",     "retry-restored",     NULL};
+static const char *const assertions[] = {"keys-recorded",      "payload",
+                                         "key-names",          "home-inside-root",
+                                         "half-slot-ignored",  "outside-home-keys",
+                                         "outside-home-empty", "published-refused",
+                                         "published-gone",     "archived",
+                                         "legacy-planted",     "legacy-archive",
+                                         "slot-planted",       "stopped-update",
+                                         "restored-keys",      "restored-login",
+                                         "finished",           "key-hashes",
+                                         "retry-finished",     "retry-stopped",
+                                         "retry-restored",     NULL};
 
 /* What the rows share: the attempt's files and what earlier rows found. */
 struct resume {
@@ -136,7 +142,10 @@ static void record(struct resume *r)
     const char *p;
 
     repair_login(&d, r->c, "installed", r->password);
-    drive_send(&d, "mkdir -p /root/.ssh && echo '%s' > /root/.ssh/authorized_keys", r->pubkey);
+    drive_send(&d,
+               "mkdir -p /root/.ssh && printf '%%s\\n' '# machine root' '%s' > "
+               "/root/.ssh/authorized_keys",
+               r->pubkey);
     drive_send(&d, "%s",
                "(test -s /etc/dropbear/dropbear_ed25519_host_key || dropbearmulti dropbearkey -t "
                "ed25519 -f /etc/dropbear/dropbear_ed25519_host_key) && echo HOST\"\"READY");
@@ -144,9 +153,7 @@ static void record(struct resume *r)
     drive_send(&d, "%s",
                "mkdir -p /etc/ssh && echo 'openssh host key' > /etc/ssh/ssh_host_ed25519_key && "
                "chmod 600 /etc/ssh/ssh_host_ed25519_key");
-    drive_send(&d, "%s",
-               "echo '# machine root' >> /root/.ssh/authorized_keys; echo '# machine test' >> "
-               "/home/test/.ssh/authorized_keys");
+    drive_send(&d, "%s", "echo '# machine test' >> /home/test/.ssh/authorized_keys");
     drive_send(&d, "%s",
                "chmod 700 /root/.ssh /home/test/.ssh; chmod 600 /root/.ssh/authorized_keys "
                "/home/test/.ssh/authorized_keys");
@@ -179,6 +186,13 @@ static void record(struct resume *r)
                "sha256sum /home/work/.ssh/authorized_keys /home/Alice/.ssh/authorized_keys "
                "/home/alice/.ssh/authorized_keys /srv/alice/.ssh/authorized_keys | sed "
                "s/^/KEYHASH:/");
+    /* The published keys come after the digests, which the lists must have
+     * again once the update has taken those keys out; root's own key goes, and
+     * the update is given it. */
+    drive_send(&d, "printf '%%s\\n' '# machine root' '%s' > /root/.ssh/authorized_keys",
+               PUBLISHED_ROOT);
+    drive_send(&d, "echo '%s' >> /home/test/.ssh/authorized_keys", PUBLISHED_TEST);
+    drive_send(&d, "echo '%s' >> /home/work/.ssh/authorized_keys", PUBLISHED_ROOT);
     drive_send(&d, "%s", "sync; echo KEYS\"\"SAVED");
     drive_expect(&d, "KEYSSAVED");
     if (!d.failed && (text = drive_console(&d)) != NULL)
@@ -291,6 +305,95 @@ static void check_key_names(struct drive *d)
 }
 
 /**
+ * Run two updates that must stop before they write: one of a machine whose
+ * root has a published key alone and no password, and one given a published
+ * key for root. Then put root's password back, write root's own key to
+ * /dev/shm/own.pub for the update that follows, and give the recovery system a
+ * published key beside Alice's.
+ */
+static void refuse_published(struct resume *r, struct drive *d)
+{
+    drive_send(d, "%s",
+               "mount -t ext2 /dev/disk0p3 /r && cp /r/etc/shadow /dev/shm/shadow && sed "
+               "'s/^root:/root:!/' /dev/shm/shadow > /r/etc/shadow; umount /r; echo "
+               "ROOT\"\"LOCKED");
+    drive_expect(d, "ROOTLOCKED");
+    drive_send(d, "rach2-install --update /m/%s /dev/disk0; echo LOCKED\"\"STATUS=$?",
+               KEY_ROOT_NAME);
+    drive_expect(d, "LOCKEDSTATUS=");
+    drive_send(d,
+               "echo '%s' > /dev/shm/all.pub; rach2-install --root-key /dev/shm/all.pub --update "
+               "/m/%s /dev/disk0; echo GIVEN\"\"STATUS=$?",
+               PUBLISHED_ROOT, KEY_ROOT_NAME);
+    drive_expect(d, "GIVENSTATUS=");
+    drive_send(d, "%s",
+               "mount -t ext2 /dev/disk0p3 /r && cat /dev/shm/shadow > /r/etc/shadow; umount /r; "
+               "mount -t vfat /dev/disk0p2 /a");
+    drive_send(d, "echo '%s' > /dev/shm/own.pub", r->pubkey);
+    drive_send(d, "printf '%%s\\n' '%s' '%s' > /a/boot/recovery_authorized_keys", PUBLISHED_TEST,
+               r->keys[1]);
+    drive_send(d, "%s", "umount /a; echo ROOT\"\"OPEN");
+    drive_expect(d, "ROOTOPEN");
+}
+
+/**
+ * Print LISTHAS= and STOREDHAS=, each 1 when published-keys finds no published
+ * key in the recovery system's list and in the lists of both archive slots,
+ * and LISTKEPT= and STOREDKEPT=, each 0 when Alice's key is still in the one
+ * and root's own in the other. Then remove the recovery system's list.
+ */
+static void check_published(struct resume *r, struct drive *d)
+{
+    drive_send(
+        d, "%s",
+        "mount -t vfat /dev/disk0p2 /a; l=/a/boot/recovery_authorized_keys; s=/dev/shm/lists; "
+        "for t in /a/rach2-config-?/keys/*.tar; do tar -xOf $t >> $s; done");
+    drive_send(d, "grep -qxF '%s' $l; echo LIST\"\"KEPT=$?", r->keys[1]);
+    drive_send(d, "grep -qxF '%s' $s; echo STORED\"\"KEPT=$?", r->pubkey);
+    drive_send(d, "%s",
+               "published-keys $l; echo LIST\"\"HAS=$?; published-keys $s; echo STORED\"\"HAS=$?; "
+               "rm -f $l $s; umount /a; echo PUBLISHED\"\"DONE");
+    drive_expect(d, "PUBLISHEDDONE");
+}
+
+/** Succeed when the last field NAME of `text` is `value`. */
+static int field_is(const char *text, const char *name, const char *value)
+{
+    char found[32] = "";
+
+    repair_last_field(text, name, found, sizeof(found));
+    return strcmp(found, value) == 0;
+}
+
+/**
+ * Report what `text`, the console, says of the published keys: that the two
+ * updates of refuse_published stopped and said why, and that the update that
+ * ran took those keys alone out of the recovery system's list and the archive.
+ * Return 1 when both hold.
+ */
+static int judge_published(struct resume *r, const struct drive *d, const char *text)
+{
+    int refused, gone;
+
+    refused = !d->failed && text != NULL && field_is(text, "LOCKEDSTATUS=", "1") &&
+              field_is(text, "GIVENSTATUS=", "1") &&
+              strstr(text, "root has no password, so without it nobody could be root") != NULL &&
+              strstr(text, "/dev/shm/all.pub has a key whose private half is public") != NULL;
+    gone = !d->failed && text != NULL && field_is(text, "LISTHAS=", "1") &&
+           field_is(text, "LISTKEPT=", "0") && field_is(text, "STOREDHAS=", "1") &&
+           field_is(text, "STOREDKEPT=", "0");
+    repair_assert(r->c, "published-refused", refused,
+                  d->failed ? d->why
+                            : "an update left root a published key alone, or took one for root, or "
+                              "did not say why it stopped");
+    repair_assert(r->c, "published-gone", gone,
+                  d->failed ? d->why
+                            : "a published key stayed in the recovery system's list or the "
+                              "archive, or another key went with it");
+    return refused && gone;
+}
+
+/**
  * Archive the machine's configuration by an update over a half-written slot A
  * that the update must pass by. A home outside /home holds key names that
  * FAT32 would fold or match to a short alias and a symbolic link, which the
@@ -301,11 +404,10 @@ static void check_key_names(struct drive *d)
 static void archive_keys(struct resume *r)
 {
     char update[32] = "", alice[32] = "", empty[32] = "", names[32] = "", stored[32] = "";
-    char escape[32] = "";
-    char line[64];
+    char escape[32] = "", line[64];
     char *text = NULL;
     struct drive d;
-    int kept, inside, half, outside, none;
+    int kept, inside, half, outside, none, published;
 
     repair_recovery(&d, r->c, "recovery");
     drive_send(&d, "%s",
@@ -326,7 +428,10 @@ static void archive_keys(struct resume *r)
                "echo HALF\"\"PLANTED");
     drive_expect(&d, "HALFPLANTED");
     plant_key_names(&d);
-    drive_send(&d, "rach2-install --update /m/%s /dev/disk0; echo UPDATE\"\"STATUS=$?",
+    refuse_published(r, &d);
+    drive_send(&d,
+               "rach2-install --root-key /dev/shm/own.pub --update /m/%s /dev/disk0; echo "
+               "UPDATE\"\"STATUS=$?",
                KEY_ROOT_NAME);
     drive_expect(&d, "UPDATESTATUS=");
     drive_send(&d, "%s",
@@ -338,6 +443,7 @@ static void archive_keys(struct resume *r)
                r->keys[0]);
     drive_expect(&d, "CHECKSDONE");
     check_key_names(&d);
+    check_published(r, &d);
     drive_send(&d, "%s", "umount /m; echo KEYS\"\"ARCHIVED");
     drive_expect(&d, "KEYSARCHIVED");
     text = console_of(&d);
@@ -374,9 +480,10 @@ static void archive_keys(struct resume *r)
                   d.failed ? d.why : "the keys of a home outside /home were not kept");
     repair_assert(r->c, "outside-home-empty", none,
                   d.failed ? d.why : "an image key survived in a home outside /home");
+    published = judge_published(r, &d, text);
     if (d.failed)
         snprintf(r->why, sizeof(r->why), "the normal update's boot did not finish: %s", d.why);
-    else if (!kept || !inside || !half || !outside || !none)
+    else if (!kept || !inside || !half || !outside || !none || !published)
         snprintf(r->why, sizeof(r->why),
                  "archiving the machine's configuration before the interrupted update");
     repair_assert(r->c, "archived", r->why[0] == '\0', r->why);

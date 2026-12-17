@@ -17,6 +17,14 @@
 #define INST_USER     "alice"
 #define INST_USERPASS "alices-own-password"
 
+/* The two keys whose private halves are public (published-keys(8)). */
+#define PUBLISHED_ROOT \
+    "ssh-ed25519 "     \
+    "AAAAC3NzaC1lZDI1NTE5AAAAIGKgJ3fHEgOZpaESkul4WerJbFf2r4Cnlt1Bgq/QsLta rach2-root"
+#define PUBLISHED_TEST \
+    "ssh-ed25519 "     \
+    "AAAAC3NzaC1lZDI1NTE5AAAAIJMe55EYDWZnD25YIMd7IvBJP1Ify/Dl360rkxFvFfsv rach2-test"
+
 /* One line of a console exchange: wait for `text` when `send` is 0, or type
  * it and a newline when `send` is 1. A table ends with a NULL `text`. */
 struct inst_line {

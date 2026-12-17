@@ -12,6 +12,7 @@
 .Op Fl -console Cm term
 .Op Fl -i915
 .Op Fl -zone Ar ZONE
+.Op Fl -root-key Ar FILE
 .Fl -update Ar IMAGE DISK
 .Nm
 .Fl -data Ar DISK SIZE
@@ -125,7 +126,10 @@ Enter it twice, as for root.
 .It Account keys
 Key files found on the stick and in the recovery system are listed.
 Enter a listed number, another file's path, or an empty answer for no keys.
-A path that is not a file is requested again.
+A path that is not a file is requested again, and so is a file with a key
+whose private half is public, as
+.Xr published-keys 8
+finds it.
 The selected file is copied to the account's
 .Pa ~/.ssh/authorized_keys .
 .It Recovery key
@@ -135,8 +139,8 @@ The recovery system starts an SSH server only where it has a key, and a
 root update runs from it, so this key lets a machine installed from a
 stick with no key be updated over the network.
 A file larger than 16384 bytes, one that is not text, one that holds a
-private key, and one with no line that is a key are refused and the
-question is asked again.
+private key, one with no line that is a key, and one with a key whose
+private half is public are refused and the question is asked again.
 .It Root size
 Give the size the root grows to, a number followed by
 .Ql M ,
@@ -384,7 +388,8 @@ partition, which the disk's recovery entries mark with
 .Ql rach2.slot=recovery ,
 and adds its keys to root's; the install stick's recovery system does not
 read it.
-An update leaves the file as it is.
+An update takes out of it only the keys whose private halves are public, and
+removes the file when no other is left.
 The installed root's demonstration accounts and keys are removed.
 The recovery partition keeps its own accounts and keys so that it can
 be used when the installed root will not boot.
@@ -464,6 +469,24 @@ and
 .Fl -console
 accepts only
 .Cm term .
+.Pp
+An installed machine takes no key whose private half is public
+.Pq Xr published-keys 8 .
+An update takes those keys out of the
+.Pa authorized_keys
+of every account and of the recovery system, and so out of the archive, and
+keeps every other key there.
+The optional
+.Fl -root-key Ar FILE
+adds the public keys in
+.Ar FILE
+that root's list lacks to it; a
+.Ar FILE
+that would not do as the recovery key, above, is refused.
+When root loses its only key to this and has no password either, the update
+stops with the reason, and nothing is written: give root a key of its own with
+.Fl -root-key ,
+or a password, and run it again.
 .Pp
 The optional
 .Fl -zone Ar ZONE
@@ -1133,6 +1156,7 @@ The RAM root has no room for the 1 GiB update image.
 .Xr growroot 8 ,
 .Xr mke2fs 8 ,
 .Xr nix-init 8 ,
+.Xr published-keys 8 ,
 .Xr rach2-generation 8 ,
 .Xr reflash 8 ,
 .Xr resize2fs 8
