@@ -1531,8 +1531,10 @@ def refuse_uring():
     that each QEMU started here runs its main loop on epoll: on io_uring the
     loop of QEMU 10.2.1 can lose the wake-up of a guest's power off, and the
     machine runs on (dev-log/92-apps/upstream.md). It sets no_new_privs, under
-    which a set-user-ID program runs as its caller. Raise OSError when the
-    kernel takes no filter."""
+    which a set-user-ID program runs as its caller. Do nothing on a system
+    other than Linux; raise OSError when Linux takes no filter."""
+    if not sys.platform.startswith("linux"):
+        return
     libc = ctypes.CDLL(None, use_errno=True)
     # Load the call's number; io_uring_setup is 425 on i686 and x86-64 alike.
     code = (SockFilter * 4)(SockFilter(0x20, 0, 0, 0),
