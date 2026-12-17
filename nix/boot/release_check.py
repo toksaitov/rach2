@@ -396,7 +396,8 @@ class Machine(check.Machine):
 
 class RealMachine(check.Machine):
     """An overlay of the disk with the real GNU root, on AHCI as a notebook's,
-    and the station address that native-deploy asks of a machine."""
+    with the station address that native-deploy asks of a machine, and a card,
+    a keyboard and a pointer, for which a system shows its login window."""
 
     def __init__(self, work, port, base):
         self.port = port
@@ -407,7 +408,9 @@ class RealMachine(check.Machine):
         run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", self.base, self.disk)
 
     def wiring(self):
-        return ["-machine", "q35", "-m", "4G", "-smp", "4",
+        return ["-machine", "q35", "-m", "8G", "-smp", "4",
+                "-device", "virtio-vga,xres=1366,yres=768", "-device", "qemu-xhci",
+                "-device", "usb-kbd", "-device", "usb-tablet",
                 "-drive", "file=%s,format=qcow2,if=none,id=disk" % self.disk,
                 "-device", "ide-hd,drive=disk,serial=" + SERIAL,
                 "-netdev", "user,id=net,hostfwd=tcp:127.0.0.1:%d-:22" % self.port,
@@ -1090,7 +1093,8 @@ def case_plain(r):
 
 def real_base(top):
     """Build the GNU root and the machine's disk with it, in TOP: the sealed
-    disk's layout, and a data partition after it that holds only a home."""
+    disk's layout, with the menu of a root that has a desktop, as a release leaves
+    it, and a data partition after it that holds only a home."""
     with open(top + "/machine.log", "w", encoding="utf-8") as log:
         done = subprocess.run(["make", "-C", REPO, "ARCH=x86_64", "machine", "GNU_AGENTS=all",
                                "GNU_APPS=all"], stdout=log, stderr=log, check=False)
@@ -1100,6 +1104,7 @@ def real_base(top):
     env = dict(os.environ, RACH2_ARCH="x86_64", RACH2_DISK_BOOT_MB="64",
                RACH2_DISK_RECOVERY_MB="64", RACH2_DISK_EXT2_MB="16384",
                RACH2_DISK_EXT2_IMAGE=BUILD + "/images/os-real-gnu.ext2",
+               RACH2_DISK_DESKTOPS="xfce",
                RACH2_DISK_RECOVERY_KERNEL=BUILD + "/rach2-recovery/kernel",
                RACH2_DISK_RECOVERY_IMAGE=BUILD + "/images/rach2-recovery-with-key.krffs")
     run("sh", REPO + "/tools/image/mkdisk_grub.sh", KERNEL, disk, env=env, cwd=REPO)
