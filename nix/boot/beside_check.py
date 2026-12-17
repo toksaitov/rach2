@@ -18,11 +18,12 @@ mend in one run.
 
 Usage: python3 -I nix/boot/beside_check.py [--keep] [--long] DISK
 
-DISK is build/x86_64/images/installer-test.disk of the older commit's tree,
-which `make ARCH=x86_64` makes there in a minute. --long gives the menu's lines
-the length of the Lenovo's, 524 bytes with the image, whose last word the new
-system must see. Output, exit status and needs are release_check.py's; a run
-takes some ten minutes and writes 6 GB of scratch under TMPDIR.
+DISK is build/x86_64/images/installer-test.disk in the older commit's tree,
+which `make ARCH=x86_64` makes there in a minute; that tree's key in krffs/
+signs in to it. --long gives the menu's lines the length of the Lenovo's, 524
+bytes with the image, whose last word the new system must see. Output, exit
+status and needs are release_check.py's; a run takes some ten minutes and
+writes 6 GB of scratch under TMPDIR.
 """
 
 import hashlib
@@ -90,7 +91,7 @@ class Beside(rc.Release):
         self.port = port or rc.free_port()
         self.repo = work + "/repo"
         rc.write(work + "/bin/ssh", self.fill(self.ssh), 0o755)
-        rc.write(self.repo + "/krffs/rach2_demo_ed25519", open(rc.KEY, encoding="ascii").read(), 0o600)
+        rc.write(work + "/machine-key", open(rc.KEY, encoding="ascii").read(), 0o600)
         if disk:
             shutil.copy(disk, work + "/disk")
         self.m = Machine(work, self.port)
@@ -105,7 +106,7 @@ class Beside(rc.Release):
     def send(self, data, to):
         """Write bytes to the file `to` of the machine."""
         done = subprocess.run(
-            [self.work + "/bin/ssh", "-i", self.repo + "/krffs/rach2_demo_ed25519", "-o", "BatchMode=yes",
+            [self.work + "/bin/ssh", "-i", self.work + "/machine-key", "-o", "BatchMode=yes",
              "-o", "LogLevel=ERROR", "-o", "UserKnownHostsFile=/dev/null", "-o",
              "StrictHostKeyChecking=no", "root@127.0.0.1", "cat > " + to], input=data, check=False)
         if done.returncode != 0:
@@ -115,7 +116,7 @@ class Beside(rc.Release):
         """Run a command with the new bootctl first on the path; it must succeed
         and say `want`."""
         done = subprocess.run(
-            [self.work + "/bin/ssh", "-i", self.repo + "/krffs/rach2_demo_ed25519", "-o", "BatchMode=yes",
+            [self.work + "/bin/ssh", "-i", self.work + "/machine-key", "-o", "BatchMode=yes",
              "-o", "LogLevel=ERROR", "-o", "UserKnownHostsFile=/dev/null", "-o",
              "StrictHostKeyChecking=no", "root@127.0.0.1", PATH + command], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=120)
@@ -393,6 +394,9 @@ def main(args):
     disk = [a for a in args if not a.startswith("--")][0]
     work = tempfile.mkdtemp(prefix="rach2-beside.", dir=os.environ.get("TMPDIR"))
     check.BASE_DISK = disk
+    # The older root takes the key of the tree that made it, and the made-up
+    # system is given the same one.
+    rc.KEY = os.path.join(os.path.dirname(disk), "../../../krffs/rach2_demo_ed25519")
     status = 0
     r = Beside(work)
     try:
