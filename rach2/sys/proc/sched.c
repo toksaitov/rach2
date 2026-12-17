@@ -944,12 +944,18 @@ void sched_set_slice(process_t *p, uint64_t ns)
 static int sched_may_run(const process_t *p, int cpu);
 
 /** Find the highest-priority eligible RT thread; equal priorities keep
- * queue order. Ordinary queues need no scan. The run queue lock is held. */
+ * queue order. Ordinary queues need no scan, and no queue does while no
+ * real-time thread is queued (`rt_queued`), as on every tick, selection
+ * and slice rearm of a machine that runs none. The run queue lock is
+ * held. */
 static process_t *sched_find_rt(int cpu)
 {
     process_t *best = NULL, *p;
     int c;
 
+    if (rt_queued == 0) {
+        return NULL;
+    }
     for (c = 0; c < NR_CPUS; c++) {
         if (run_queues[c].rt_count == 0) {
             continue;
@@ -977,7 +983,8 @@ static process_t *sched_find_rt(int cpu)
  * wake places a real-time thread on such a processor at once
  * (`sched_rt_place`); this finds one queued behind a thread raised above
  * it, or one whose processor started lower work since.
- * Counts no selection work. The run queues' lock is held.
+ * Counts no selection work, and scans nothing while no real-time thread is
+ * queued. The run queues' lock is held.
  */
 static int sched_rt_outranks(int cpu, const process_t *cur)
 {
@@ -985,6 +992,9 @@ static int sched_rt_outranks(int cpu, const process_t *cur)
     process_t *q;
     int c;
 
+    if (rt_queued == 0) {
+        return 0;
+    }
     for (c = 0; c < NR_CPUS; c++) {
         if (run_queues[c].rt_count == 0) {
             continue;
@@ -2744,6 +2754,9 @@ static int sched_rr_tick(process_t *p, int me)
         return 0;
     }
     p->rr_used = 0;
+    if (rt_queued == 0) {
+        return 0;
+    }
     for (c = 0; c < NR_CPUS; c++) {
         if (run_queues[c].rt_count == 0) {
             continue;
