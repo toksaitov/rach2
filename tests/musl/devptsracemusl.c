@@ -11,26 +11,32 @@
  * being unmounted may have lost its root before it leaves the table.
  * The program makes that moment as often as it can: mounters mount and
  * unmount devpts by mount(2), with and without newinstance, and by fsopen,
- * fsmount and move_mount, closing every other fsmount's mount unplaced; a
- * copier makes mount namespaces that copy the devpts mounts there are, mounts
- * one of its own in each and lets it go with the namespace. The statters call
- * fstat and statx on a pipe, an eventfd, a socket, /proc/self/stat, /dev/null,
- * /dev/ptmx and a terminal of a mounted devpts, call ustat on a device no
- * mount has and on the device of every mount /proc/self/mountinfo lists, and
- * read the descriptors' fdinfo, until every mounter has made its mounts. The
- * kernel has no statmount or listmount, so the statters do not call them.
+ * fsmount and move_mount, closing every other fsmount's mount unplaced; at
+ * each 16 of their mounts a copier makes a mount namespace that copies the
+ * devpts mounts there are, mounts one of its own in it and lets it go with
+ * the namespace. The statters call fstat and statx on a pipe, an eventfd, a
+ * socket, /proc/self/stat, /dev/null, /dev/ptmx and a terminal of a mounted
+ * devpts, call ustat on a device no mount has and on the device of every
+ * mount /proc/self/mountinfo lists, and read the descriptors' fdinfo, until
+ * every mounter has made its mounts. The kernel has no statmount or
+ * listmount, so the statters do not call them.
  *
- * The count of mounts each mounter makes is `rounds=N`, 3000 by default;
- * a forced run gives more, and the first mounter prints its count at each
- * 20000th. It works in a mount namespace of its own, made
- * private, under a tmpfs of the namespace's own at /tmp, so that it makes and
- * removes nothing on the machine's file systems; the namespace's end takes
- * what is left. It must run as root, on more than one processor to be of use.
+ * The count of mounts each mounter makes is `rounds=N`, 3000 by default; a
+ * forced run gives more, and the first mounter prints the count of all at
+ * each 20000th of its own. `pause_us=N`, 0 by default, has each mounter
+ * sleep N microseconds after each mount, so that a run of many minutes stays
+ * within the 32 MiB of console etude keeps, since the kernel logs every
+ * mount and unmount at the serial port.
  *
- * It prints `DEVPTSRACEMUSL OK` with the counts of mounts and stats and exits
- * 0 when every call gave what it should; `DEVPTSRACEMUSL FAIL (detail)` and
- * exits 1 otherwise. The fault it looks for stops the kernel, which the case
- * sees as a run that never ends. It writes etude's report records
+ * It works in a mount namespace of its own, made private, under a tmpfs of
+ * the namespace's own at /tmp, so that it makes and removes nothing on the
+ * machine's file systems; the namespace's end takes what is left. It must
+ * run as root, on more than one processor to be of use.
+ *
+ * It prints `DEVPTSRACEMUSL OK` with the counts of mounts, stats and ustats
+ * and exits 0 when every call gave what it should; `DEVPTSRACEMUSL FAIL
+ * (detail)` and exits 1 otherwise. The fault it looks for stops the kernel,
+ * which the case reads in the console. It writes etude's report records
  * (probe_report.h) for the case ETUDE_CASE names.
  */
 
@@ -173,7 +179,7 @@ static int devpts_up(const char *dir, long how)
 
 /** A mounter: make and unmake `rounds` devpts mounts at a directory of its
  * own. */
-static void mounter(int k, long rounds)
+static void mounter(int k, long rounds, long pause_us)
 {
     char dir[64];
     long i;
@@ -189,6 +195,10 @@ static void mounter(int k, long rounds)
             child_fail("devpts unmount");
         }
         __sync_fetch_and_add(&sh->mounts, 1);
+        if (pause_us > 0) {
+            /* interval: a forced run's mounts, paced to the console's room */
+            usleep((useconds_t)pause_us);
+        }
         if (k == 0 && (i + 1) % 20000 == 0) {
             printf("devptsracemusl: progress: %ld mounts\n", sh->mounts);
         }
@@ -197,15 +207,21 @@ static void mounter(int k, long rounds)
     _exit(0);
 }
 
-/** The copier: until the mounters end, make a mount namespace that copies
- * those there are, mount a devpts of its own in it, and end, which takes
- * the namespace and its mounts. */
+/** The copier: until the mounters end, at each COPY_EACH of their mounts,
+ * make a mount namespace that copies those there are, mount a devpts of its
+ * own in it, and end, which takes the namespace and its mounts. */
 static void copier(void)
 {
+    long next = 0;
     pid_t pid;
     int st;
 
     while (sh->done < MOUNTERS && !sh->failed) {
+        if (sh->mounts < next) {
+            sched_yield();
+            continue;
+        }
+        next = sh->mounts + COPY_EACH;
         pid = fork();
         if (pid < 0) {
             child_fail("copier fork");
@@ -348,12 +364,13 @@ static int setup(void)
 int main(int argc, char **argv)
 {
     pid_t pids[MOUNTERS + STATTERS + 1];
-    long rounds;
+    long rounds, pause_us;
     int i, n = 0, st, bad = 0;
     unsigned k;
 
     probe_args(argc, argv);
     rounds = strtol(probe_arg("rounds", "3000"), NULL, 10);
+    pause_us = strtol(probe_arg("pause_us", "0"), NULL, 10);
     setvbuf(stdout, NULL, _IONBF, 0);
     report_begin(report_case(environ, "guest.default.devptsracemusl"));
     for (k = 0; k < sizeof(assertion_id) / sizeof(assertion_id[0]); k++) {
@@ -376,7 +393,7 @@ int main(int argc, char **argv)
             if (i < STATTERS) {
                 statter(i);
             } else if (i < STATTERS + MOUNTERS) {
-                mounter(i - STATTERS, rounds);
+                mounter(i - STATTERS, rounds, pause_us);
             } else {
                 copier();
             }
