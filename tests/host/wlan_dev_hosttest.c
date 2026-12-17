@@ -783,7 +783,7 @@ static void station(void)
     ip.protocol = ETH_TYPE_IP;
     ip.rcvbuf = 8192;
     CHECK(packet_bind(&pae, index) == 0 && packet_bind(&ip, index) == 0);
-    CHECK(packet_send(&ip, index, dst, ETH_TYPE_IP, payload, sizeof(payload)) == -ENETDOWN);
+    CHECK(packet_send(&ip, index, dst, ETH_TYPE_IP, payload, sizeof(payload)) == -ENOBUFS);
     CHECK(transmissions == 0 && queued_len == 0);
     CHECK(packet_send(&pae, index, dst, ETH_TYPE_PAE, payload, sizeof(payload)) == 4);
     CHECK(transmissions == 0 && queued_len == ETH_HDR_SIZE + sizeof(payload));
