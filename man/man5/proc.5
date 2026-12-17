@@ -1949,6 +1949,15 @@ Buffer objects of
 that the kernel holds now: each from its creation until the device has
 answered the RESOURCE_UNREF that its last reference sent, or until its
 free on a device that is gone.
+.It Li virtio_gpu_held_most
+The most pages the commands of one
+.Xr virtio-gpu 4
+device have held at once since boot, from each command's start to its
+free after the device's answer: its request and answer page and the pages
+of its payload.
+A sender waits while the commands hold 256 pages or more, as Linux's
+waits for room in the queue, so a count far past that is commands that
+went on while the device answered slower than they came.
 .It Li window_free_min
 The fewest pages the low window, the first 64 MiB, has had free at once
 since boot: how near the kernel's allocations for device buffers came to

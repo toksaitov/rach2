@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.vgpu",
-  "summary": "Virtio GPU virgl 3D, device loss, a program's exit with thousands of textures, blobs and context init",
+  "summary": "Virtio GPU virgl 3D, device loss, a program's exit with thousands of textures, blobs and context init, and page flips on virtio-vga",
   "cases": [
     {
       "case_id": "machine.vgpu.virgl",
@@ -416,6 +416,123 @@
         "plan": "none",
         "class": "layout",
         "reason": "This case requires QEMU virtio-vga-gl with Venus, blobs and host-visible memory; it uses the guest probe runner under the venus display profile"
+      }
+    },
+    {
+      "case_id": "machine.vgpu.flips",
+      "behavior": "A program flips between two dumb buffers on virtio-vga 4000 times, reading each flip's event before the next, and the device's commands never hold more than 512 pages at once: each plane update waits for answers while 256 are held, as Linux's waits for room in the queue",
+      "units": [
+        "vgpuprobe"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 1,
+          "memory_bytes": 268435456,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": [],
+          "display": "virtio-vga"
+        },
+        "hosts": [
+          "linux"
+        ]
+      },
+      "execution": {
+        "program": "vgpuprobe",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "root, for the card's master role, which the first open of the card takes",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the probe removes what it made"
+      },
+      "assertions": [
+        {
+          "assertion_id": "flips",
+          "checks": "The first connected connector's first mode is shown from one of two dumb buffers, 4000 flips between them each end with its FLIP_COMPLETE event, and /proc/stat's virtio_gpu_held_most is 512 or less after them, printed with its value before",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 900000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 120000000,
+          "ceiling_us": 600000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 60000000,
+            "ceiling_us": 300000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 1000,
+        "cpu_ceiling_millis": 1000,
+        "memory_bytes": 402653184,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0,
+        "cpu_class": "light"
+      },
+      "prepare": [
+        {
+          "name": "vgpuprobe",
+          "node": "tests/vgpuprobe",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "layout",
+        "reason": "This case requires QEMU's virtio-vga; it uses the guest probe runner under the virtio-vga display profile"
       }
     }
   ]

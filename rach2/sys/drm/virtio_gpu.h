@@ -1141,6 +1141,12 @@ void vgpu_count_objects(int delta);
 /** The devices' objects made and not yet released: those alive and those
  * whose UNREF the host has not yet answered. */
 uint64_t virtio_gpu_objects(void);
+/** Raise virtio_gpu_held_most to `held`, a device's `held` after a command
+ * started, when it is more. Any context. */
+void vgpu_count_held(uint32_t held);
+/** The most DMA pages the started commands of one device have held at once
+ * since boot, which `vgpu_room` bounds for the senders that wait. */
+uint32_t virtio_gpu_held_most(void);
 /**
  * Wait for the leaves of a dependency on any fence context but `context`,
  * the waiter's own, whose order the queue keeps; 0 or -errno,

@@ -5041,6 +5041,8 @@ static int procfs_gen_statsys(struct procfs_text *t)
     ap_u64(t, virtio_gpu_copied_bytes());
     ap_str(t, "\nvirtio_gpu_objects ");
     ap_u64(t, virtio_gpu_objects());
+    ap_str(t, "\nvirtio_gpu_held_most ");
+    ap_u32(t, virtio_gpu_held_most());
     ap_str(t, "\nwindow_free_min ");
     ap_ulong(t, (unsigned long)frame_window_free_min());
     ap_ch(t, '\n');
