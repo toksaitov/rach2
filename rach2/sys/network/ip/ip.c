@@ -1103,6 +1103,15 @@ static uint32_t ip_tx_mtu(const struct netdev *out, uint32_t dst, int pmtudisc)
     return ip_path_mtu(out, dst);
 }
 
+/** Whether a datagram to `dst` with the hop limit `ttl` may leave by no
+ * card: one to a group with TTL 0, which RFC 1112, 6.1, keeps on the sending
+ * machine, as Linux's ip_mc_output does after its loop copy. No IPv4 group
+ * is joined here, so such a datagram has no member to come back to. */
+static int ip_stays_here(uint32_t dst, uint8_t ttl)
+{
+    return IP_IS_MULTICAST(dst) && ttl == 0;
+}
+
 /** Take back into `buf`, of `room` bytes, the datagram a hook gave `pkt` in
  * a buffer of its own (net_hook.h), so that the path goes on in its own
  * buffer: NET_ACCEPT, or NET_DROP for one past `room`. */
@@ -1130,8 +1139,9 @@ static int ip_hook_back(struct net_pkt *pkt, uint8_t *buf, uint32_t room)
  * from the same source and with the sender's card `ifindex`, as Linux's
  * ip_route_me_harder routes it, and POST_ROUTING sees the interface of
  * that route. The datagram then goes onto the loopback backlog or leaves as
- * `ip_out_whole` sends it. Returns as `ip_tx_opts` does, and the error of
- * the route taken again.
+ * `ip_out_whole` sends it, unless it is to a group with TTL 0, which the
+ * hooks see and no card takes. Returns as `ip_tx_opts` does, and the error
+ * of the route taken again.
  */
 static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload, uint16_t plen,
                         int pmtudisc, int ifindex)
@@ -1192,6 +1202,8 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
         if (r != 0) {
             net_mib.ip_out_discards++;
         }
+    } else if (ip_stays_here(read32be(dg + 16), dg[8])) {
+        r = 0;
     } else {
         r = ip_out_whole(out, hop, dg, pkt.len, ip_tx_mtu(out, dst, pmtudisc),
                          ip_may_cut(pmtudisc));
@@ -1275,6 +1287,9 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
         net_hook_any(NET_HOOK_IPV4, NET_HOOK_POST_ROUTING)) {
         ip_header(ip_tx_buf, (uint16_t)total_len, ip_id_counter++, df, ttl, proto, src, dst_ip);
         return ip_tx_hooked(out, route_ip, payload, plen, pmtudisc, ifindex);
+    }
+    if (ip_stays_here(dst_ip, ttl)) {
+        return 0;
     }
     if (total_len > mtu) {
         return ip_fragment(out, route_ip, src, dst_ip, proto, payload, plen, ttl, mtu);

@@ -61,7 +61,9 @@
  * datagram to the group 239.1.2.3 from a socket whose IP_MULTICAST_IF names
  * the TUN by its address leaves by it from 100.101.102.103 with TTL 1, and
  * one whose IP_MULTICAST_IF names it by its index with IP_MULTICAST_TTL 4
- * from the same with TTL 4.
+ * from the same with TTL 4; with IP_MULTICAST_TTL 0 a send of one byte and
+ * one of 3000 bytes each succeed, and the first datagram or fragment to the
+ * group the TUN gives after them is one of TTL 1 sent next.
  *
  * `mark-readback`: as root, SO_MARK 0x80000 reads back on a UDP, a TCP and
  * an IPv6 UDP socket. `mark-lookup`: under a rule that makes the mark
@@ -1105,11 +1107,29 @@ static int tun_read(unsigned char *buf, int size, int port)
     return -1;
 }
 
+/** Read the TUN until an IPv4 datagram or fragment to `group` comes,
+ * skipping others, into `buf` of `size` bytes: its length, or -1 when none
+ * waits. */
+static int tun_read_to(unsigned char *buf, int size, in_addr_t group)
+{
+    int n;
+
+    while ((n = (int)read(tun, buf, (size_t)size)) > 0) {
+        if (n >= 20 && (buf[0] >> 4) == 4 && memcmp(buf + 16, &group, 4) == 0) {
+            return n;
+        }
+    }
+    return -1;
+}
+
 /** The checks of `reply-tun` of a send to a group by the TUN, whose
  * address is `me`: by IP_MULTICAST_IF's address, as BusyBox's ping -I gives
- * it, and by its index with IP_MULTICAST_TTL. 0, or 1 after `fail`. */
+ * it, by its index with IP_MULTICAST_TTL, and with IP_MULTICAST_TTL 0,
+ * whole and in fragments, which RFC 1112 keeps on this machine. 0, or 1
+ * after `fail`. */
 static int tun_group(struct in_addr me)
 {
+    static char big[3000]; /* past the TUN's MTU of 1500 */
     unsigned char pkt[2048];
     in_addr_t group = htonl(0xef010203);
     struct sockaddr_in sa;
@@ -1133,6 +1153,17 @@ static int tun_group(struct in_addr me)
     }
     if (memcmp(pkt + 12, &me, 4) != 0 || pkt[8] != 4) {
         return fail("reply-tun: the group datagram's source or IP_MULTICAST_TTL");
+    }
+    if (seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 0) != 0 ||
+        send_to(u, group, PORT_PEER, "z", 1) != 0 ||
+        send_to(u, group, PORT_PEER, big, sizeof(big)) != 0) {
+        return fail("reply-tun: a send to a group with IP_MULTICAST_TTL 0 failed");
+    }
+    if (seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 1) != 0 ||
+        send_to(u, group, PORT_PEER, "g", 1) != 0 || tun_read_to(pkt, sizeof(pkt), group) != 29 ||
+        pkt[8] != 1 || pkt[28] != 'g') {
+        return fail("reply-tun: a datagram to a group with IP_MULTICAST_TTL 0 left by the TUN, "
+                    "or the one of TTL 1 after it did not");
     }
     close(u);
     return 0;

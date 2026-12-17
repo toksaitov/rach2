@@ -449,6 +449,7 @@ in place of
 .Dv IP_TTL ,
 0 through 255, or \-1 for the default, 1, which keeps a datagram on the
 link.
+0 keeps it on this machine: the send succeeds and nothing leaves by a card.
 A stream socket fails with
 .Er EINVAL .
 .It Dv IP_MULTICAST_LOOP
