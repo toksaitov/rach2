@@ -667,6 +667,25 @@ struct netdev *netdev_first(void)
     return &cards[0];
 }
 
+/** Return the interface whose address is `ip`, or NULL. */
+struct netdev *netdev_holder(uint32_t ip)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        if (ip != 0 && cards[i].ip == ip) {
+            return &cards[i];
+        }
+    }
+    return NULL;
+}
+
+/** No row names the loopback interface. */
+struct netdev *netdev_loopback(void)
+{
+    return NULL;
+}
+
 /** Return the interface whose name is the whole of `name`, or NULL. */
 struct netdev *netdev_by_name(const char *name)
 {
