@@ -170,6 +170,17 @@ static uint64_t fixed_of(const struct json *b)
     return etude_bound_fix(&bound, NULL, 0, &f) == 0 ? f.us : 0;
 }
 
+/**
+ * Give the ceiling of bound `b`, or 0 when it is absent or malformed. A stage
+ * and a quiet witness's work report no progress that would tell one slowed by
+ * a busy host from one that stands still, so their bound is the most the
+ * manifest allows.
+ */
+static uint64_t ceiling_of(const struct json *b)
+{
+    return fixed_of(b) != 0 ? (uint64_t)count_of(b, "ceiling_us") : 0;
+}
+
 /** Write why manifest `m` is refused into `m->why`, after its path; -1. */
 static int refuse(struct legacy_manifest *m, const char *fmt, ...)
 {
@@ -593,8 +604,8 @@ static int witness_kind(const char *kind)
 }
 
 /** Take the bounds of case `k`, its stages' for a guest or machine case, and
- * its witnesses of progress, each fixed without history; 0, or -1 after a
- * refusal. */
+ * its witnesses of progress, the case's and the gap's fixed without history
+ * and the others at their ceilings; 0, or -1 after a refusal. */
 static int bounds_of(struct legacy_manifest *m, struct legacy_case *k)
 {
     const struct json *b = typed(k->json, "bounds", JSON_OBJECT);
@@ -608,7 +619,7 @@ static int bounds_of(struct legacy_manifest *m, struct legacy_case *k)
     k->gap_us = fixed_of(typed(b, "gap", JSON_OBJECT));
     for (i = 0; (k->guest || k->machine) && stages != NULL && i < stages->count; i++)
         if ((s = stage_of(stages->item[i]->name)) >= 0 &&
-            (k->stage_us[s] = fixed_of(stages->item[i])) == 0)
+            (k->stage_us[s] = ceiling_of(stages->item[i])) == 0)
             return refuse(m, "%s: the case's %s bound is malformed", k->case_id,
                           stages->item[i]->name);
     if (k->case_us == 0 || k->gap_us == 0 || p == NULL)
@@ -622,7 +633,7 @@ static int bounds_of(struct legacy_manifest *m, struct legacy_case *k)
         wb->witness_id = json_text(w, "witness_id");
         kind = witness_kind(json_text(w, "kind"));
         wb->limit = count_of(w, "limit") > 0 ? (uint64_t)count_of(w, "limit") : 0;
-        wb->bound_us = kind == ETUDE_WITNESS_QUIET ? fixed_of(typed(w, "bound", JSON_OBJECT)) : 0;
+        wb->bound_us = kind == ETUDE_WITNESS_QUIET ? ceiling_of(typed(w, "bound", JSON_OBJECT)) : 0;
         if (wb->witness_id == NULL || kind < 0 ||
             (kind == ETUDE_WITNESS_QUIET && wb->bound_us == 0))
             return refuse(m, "%s: a witness of the case's progress is malformed", k->case_id);
