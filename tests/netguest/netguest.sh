@@ -369,12 +369,23 @@ fail()
         tr -d '\r' < "$out/console" |
             grep -a -i -E '^(em|lem|igb|re|rl|vtnet|pci|pcib|virtio_pci)[0-9]|e1000|r8169|rtl81|vfio|interrupt storm' |
             head -n 60 | sed 's/^/netguest: console: device: /'
-        tr -d '\r' < "$out/console" | tail -n 25 | sed 's/^/netguest: console: /'
+        tr -d '\r' < "$out/console" | tail -n 25 | awk '{ print "netguest: console: " $0 }'
         sed 's/^/netguest: qemu: /' "$out/qemu.err" 2> /dev/null
     fi
     [ "$new_out" = 0 ] || echo "netguest: evidence: $out"
     echo "netguest: result: fail: $*"
     exit 1
+}
+
+# require_qemu PHASE: reap an early exit and report its status and counters.
+require_qemu()
+{
+    kill -0 "$qemu" 2> /dev/null && return 0
+    ended=0
+    wait "$qemu" 2> /dev/null || ended=$?
+    qemu=''
+    echo "netguest: counts: early-exit $(counts)"
+    fail "QEMU exited $ended $1"
 }
 
 [ "$(id -u)" = 0 ] || fail "run as root"
@@ -501,7 +512,7 @@ qemu=$!
 
 # QEMU makes the tap interface; Rach2's end of the link is configured here.
 until ip link show "$tap" > /dev/null 2>&1; do
-    kill -0 "$qemu" 2> /dev/null || fail "QEMU ended before it made $tap"
+    require_qemu "before it made $tap"
     sleep 0.2
 done
 ip addr add "$own_ip/24" dev "$tap" || fail "no address on $tap"
@@ -516,7 +527,7 @@ while ! grep -a -q 'NETGUEST READY .* filter=[01]' "$out/console"; do
     if grep -a -q 'NETGUEST FAILED' "$out/console"; then
         fail "the guest reported $(grep -a 'NETGUEST FAILED' "$out/console" | tr -d '\r' | tail -n 1)"
     fi
-    kill -0 "$qemu" 2> /dev/null || fail "QEMU ended before the guest was ready"
+    require_qemu "before the guest was ready"
     sleep 0.5
 done
 ready=$(grep -a 'NETGUEST READY .* filter=[01]' "$out/console" | tr -d '\r' | tail -n 1 | sed 's/^.*NETGUEST //')
@@ -552,7 +563,7 @@ echo "netguest: counts: measured $(counts)"
 
 # The guest ends, and the card comes back. QEMU must still be running, and
 # end as it was asked: by itself, 0, or at SIGKILL, 137.
-kill -0 "$qemu" 2> /dev/null || fail "QEMU ended before the guest was ended"
+require_qemu "before the guest was asked to end"
 want=0
 if [ "$death" = 1 ]; then
     if [ -f "$out/sender" ]; then
