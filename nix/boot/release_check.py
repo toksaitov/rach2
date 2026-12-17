@@ -181,7 +181,8 @@ ln -sfn "$4" "$2-$n-link" && ln -sfn "${2##*/}-$n-link" "$2"
 # The outside world, as programs found first on the release's PATH.
 SSH = """#!/bin/sh
 # A copy from the testing host's store fails when @WORK@/copy says so: `fail`
-# at once, `cut` once the power of the machine has gone.
+# at once, `cut` once the power of the machine has gone. `move` has another
+# partition mounted on the machine's /data before the copy goes on.
 n=0
 for a; do
     n=$((n + 1))
@@ -193,6 +194,7 @@ done
 shift "$n"
 [ "$*" != true ] || exit 0
 case $(cat @WORK@/copy 2> /dev/null) in
+    move) echo moved > @WORK@/copy; while [ -f @WORK@/copy ]; do sleep 1; done ;;
     fail) echo 'made-up: the link is down' >&2; exit 1 ;;
     cut) echo asked > @WORK@/copy; while [ -f @WORK@/copy ]; do sleep 1; done; exit 1 ;;
 esac
@@ -435,6 +437,8 @@ class Release:
     native = "made-up"
     # What it says of the checks of `sick`.
     sick = "nix-daemon.socket is not active"
+    # The partition that a copy had mounted on /data, as `case_moved` asks.
+    moved = None
 
     def __init__(self, work, patient, select):
         self.work = work
@@ -597,8 +601,10 @@ class Release:
 
     def release(self, *options, stop=None):
         """Run release.sh and return its exit status and its last line of its
-        own, cutting the machine's power once a copy asks for it, and stopping
-        the release as stop.sh does once its output has `stop`."""
+        own, cutting the machine's power once a copy asks for it, mounting the
+        recovery partition on /data once one asks for that, with what the
+        machine said in self.moved, and stopping the release as stop.sh does
+        once its output has `stop`."""
         env = dict(os.environ, PATH=self.work + "/bin:" + os.environ["PATH"],
                    RACH2_MACHINE_ADDRESS="127.0.0.1", RACH2_MACHINE_MAC=self.mac,
                    RACH2_MACHINE_SERIAL=SERIAL, GIT_CONFIG_GLOBAL="/dev/null")
@@ -620,6 +626,12 @@ class Release:
                         self.m.cut()
                         os.remove(copy)
                         self.m.start()
+                    elif self.read(copy).strip() == "moved":
+                        self.moved = self.ask(
+                            "d=$(awk '$2 == \"/data\" { print $1 }' /proc/mounts) && umount -l /data && "
+                            "mount -t vfat ${d%p*}p2 /data && mkdir -p /data/nixos/stage && "
+                            "echo ${d%p*}p2")
+                        os.remove(copy)
                 time.sleep(0.5)
         with open(log, encoding="utf-8") as f:
             said = [line for line in f if line.startswith("release: ")]
@@ -904,6 +916,23 @@ def case_unmounted(r):
     r.on_gnu()
     r.passes("-r")
     r.on_new("good")
+
+
+def case_moved(r):
+    """Another partition of the disk, the recovery partition with the data
+    partition's directories, is mounted on /data in place of the one the
+    install chose, during the copy: the release stops before it writes
+    there."""
+    r.build("good")
+    r.proved()
+    write(r.work + "/copy", "move\n")
+    r.fails("is not the data partition")
+    if not r.moved:
+        raise Failed("the recovery partition was not mounted on /data")
+    said = r.ask("mkdir -p /mnt/p && mount -t vfat -o ro %s /mnt/p && echo mounted && "
+                 "ls -A /mnt/p/nixos/stage; umount /mnt/p" % r.moved)
+    if said != "mounted":
+        raise Failed("the recovery partition holds " + str(said))
 
 
 def case_room(r):
