@@ -468,9 +468,12 @@ static void row_drivers(void)
     CHECK(virtio_driver_register(VIRTIO_ID_BLOCK, probe_b) == 0 &&
               virtio_driver_register(VIRTIO_ID_CONSOLE, probe_b) == 0 &&
               virtio_driver_register(VIRTIO_ID_INPUT, probe_b) == 0 &&
+              virtio_driver_register(VIRTIO_ID_FS, probe_b) == 0 &&
+              virtio_driver_register(VIRTIO_ID_RNG, probe_b) == 0 &&
+              virtio_driver_register(VIRTIO_ID_VSOCK, probe_b) == 0 &&
               virtio_driver_register(VIRTIO_ID_SOUND, probe_b) == -ENOSPC &&
               virtio_driver_for(VIRTIO_ID_SOUND) == NULL,
-          "a full table refuses a sixth driver");
+          "a full table of eight refuses a ninth driver");
 }
 
 int main(void)
