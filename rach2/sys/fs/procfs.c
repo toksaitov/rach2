@@ -4931,9 +4931,10 @@ static void procfs_work_counts(struct procfs_text *t)
 /** Append /proc/stat's `vkms_` lines, which procfs_gen_statsys describes. */
 static void procfs_vkms_counts(struct procfs_text *t)
 {
-    uint32_t overruns, skipped, missed, catchups;
+    uint32_t overruns, skipped, missed, catchups, late, lag, took;
 
     vkms_stats(&overruns, &skipped, &missed, &catchups);
+    vkms_crc_stats(&late, &lag, &took);
     ap_str(t, "vkms_vblank_overruns ");
     ap_u32(t, overruns);
     ap_str(t, "\nvkms_vblank_skipped ");
@@ -4942,6 +4943,12 @@ static void procfs_vkms_counts(struct procfs_text *t)
     ap_u32(t, missed);
     ap_str(t, "\nvkms_crc_catchups ");
     ap_u32(t, catchups);
+    ap_str(t, "\nvkms_crc_late ");
+    ap_u32(t, late);
+    ap_str(t, "\nvkms_crc_lag_us_most ");
+    ap_u32(t, lag);
+    ap_str(t, "\nvkms_compose_us_most ");
+    ap_u32(t, took);
     ap_ch(t, '\n');
 }
 #endif
@@ -4964,10 +4971,15 @@ static void procfs_vkms_counts(struct procfs_text *t)
  * and `loopback_left_idle` is those a tick found on it while every processor
  * was halted in an idle wait, which waited for the timer.
  *
+ * `drm_vblank_timer_skipped` is the frames the DRM core's vblank timers
+ * found gone past the first in a late pass (drm.h).
+ *
  * The `vkms_` counts are vkms's (drm.h): its vblank timer's passes that
  * found more than one frame gone and the frames past the first they found,
- * the frames that got no CRC request while its CRC source was on, and its
- * composer's passes that entered more than one frame's CRC.
+ * the frames that got no CRC request while its CRC source was on, its
+ * composer's passes that entered more than one frame's CRC and those that
+ * entered them after a later vblank, the longest time from a vblank to its
+ * CRC and the longest composition, in microseconds.
  *
  * The `vhost_net_` counts are vhost-net's (vhost_net.h): the attachments of
  * a tap that have ended since boot and the frames they moved to and from the
@@ -5043,6 +5055,8 @@ static int procfs_gen_statsys(struct procfs_text *t)
     ap_u64(t, virtio_gpu_objects());
     ap_str(t, "\nvirtio_gpu_held_most ");
     ap_u32(t, virtio_gpu_held_most());
+    ap_str(t, "\ndrm_vblank_timer_skipped ");
+    ap_u32(t, drm_vblank_timer_skipped());
     ap_str(t, "\nwindow_free_min ");
     ap_ulong(t, (unsigned long)frame_window_free_min());
     ap_ch(t, '\n');

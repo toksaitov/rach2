@@ -83,12 +83,17 @@ struct vkms_scene {
  * vblanks go on again is not taken for frames left out; `crc_missed`
  * counts the frames from `crc_next` that a later vblank, finding no request
  * pending, left out of its own; `catchups` counts the composer's passes
- * that entered more than one frame's CRC. `composing` is set while the
- * composer thread or a commit composes, so that one composes at a time and
- * the CRCs are entered in frame order, as Linux's ordered composer workqueue
- * runs one work at a time; a commit waits for it to fall (`flush_wait`), and
- * the composer thread for it to fall with a request pending
- * (`composer_wait`).
+ * that entered more than one frame's CRC. `asked_ns` is when the vblank
+ * that began the pending request ran; `crc_late` counts the passes that
+ * entered their CRCs after a later vblank had been counted, which a reader
+ * that reads at that vblank, as IGT's nonblocking CRC subtests read, does
+ * not find; `crc_lag_us_most` is the longest time from a request's vblank
+ * to its CRCs, and `compose_us_most` the longest composition. `composing`
+ * is set while the composer thread or a commit composes, so that one
+ * composes at a time and the CRCs are entered in frame order, as Linux's
+ * ordered composer workqueue runs one work at a time; a commit waits for it
+ * to fall (`flush_wait`), and the composer thread for it to fall with a
+ * request pending (`composer_wait`).
  *
  * The tick runs without the big lock, as Linux's hrtimer callback runs in
  * an interrupt, so two spinlocks guard what it shares. `timer_lock` guards
@@ -111,6 +116,8 @@ struct vkms_device {
     int timer_on;
     int64_t period_ns, next_ns;
     uint32_t overruns, skipped, crc_missed, catchups;
+    uint32_t crc_late, crc_lag_us_most, compose_us_most;
+    int64_t asked_ns;
     struct vkms_scene scene;
     int composer_enabled, composer_hold;
     int crc_pending;
@@ -670,25 +677,44 @@ static void scene_get(struct vkms_scene *s)
 }
 
 /* A composition the composer thread took: whether it took one, and then
- * the scene, held, and the frames from `start` to `end` it is for. */
+ * the scene, held, the frames from `start` to `end` it is for, and when
+ * the vblank that asked for `start` ran. */
 struct vkms_job {
     struct vkms_scene scene;
     uint64_t start, end;
+    int64_t asked_ns;
     int pending;
 };
+
+/** Microseconds from `from` to `to` of CLOCK_MONOTONIC, 0 for none and
+ * at most 2^32 - 1. */
+static uint32_t span_us(int64_t from, int64_t to)
+{
+    uint64_t us = to > from ? drm_div64((uint64_t)(to - from), 1000u) : 0;
+
+    return us > 0xffffffffu ? 0xffffffffu : (uint32_t)us;
+}
 
 /**
  * Compose the scene `s` once and enter its CRC for each frame from `start`
  * to `end`, as Linux's vkms_composer_worker does, so that a composer that
  * fell behind catches up; `catchups` counts a pass that entered more than
- * one. Nothing for a scene that shows nothing. May sleep.
+ * one, `crc_late` one that entered them after a later vblank was counted,
+ * and the longest times from `asked_ns`, when the vblank that asked for
+ * `start` ran, and of the composition are kept. Nothing for a scene that
+ * shows nothing. May sleep.
  */
 static void compose_enter(struct vkms_device *v, const struct vkms_scene *s, uint64_t start,
-                          uint64_t end)
+                          uint64_t end, int64_t asked_ns)
 {
-    uint32_t flags, crc, entered = 0;
+    uint32_t flags, crc, entered = 0, lag, took = 0;
+    uint64_t last = end, count = 0;
+    int64_t began = vkms_now(), done = began;
 
     if (s->active && s->width && s->height && vkms_compose(s, &crc) == 0) {
+        done = vkms_now();
+        took = span_us(began, done);
+        count = drm_crtc_vblank_count_and_time(&v->crtc, NULL);
         while (start <= end) {
             flags = kirq_save();
             if (drm_crtc_add_crc_entry(&v->crtc, 1, (uint32_t)start, &crc) == 0) {
@@ -698,11 +724,20 @@ static void compose_enter(struct vkms_device *v, const struct vkms_scene *s, uin
             start++;
         }
     }
-    if (entered > 1) {
-        flags = spin_lock_irqsave(&v->lock);
-        v->catchups++;
-        spin_unlock_irqrestore(&v->lock, flags);
+    if (entered == 0) {
+        return;
     }
+    lag = span_us(asked_ns, done);
+    flags = spin_lock_irqsave(&v->lock);
+    v->catchups += entered > 1;
+    v->crc_late += count > last;
+    if (lag > v->crc_lag_us_most) {
+        v->crc_lag_us_most = lag;
+    }
+    if (took > v->compose_us_most) {
+        v->compose_us_most = took;
+    }
+    spin_unlock_irqrestore(&v->lock, flags);
 }
 
 /** Take the frames the vblanks asked for into `j`, with a hold on the scene
@@ -716,6 +751,7 @@ static void vkms_composer_take(struct vkms_device *v, struct vkms_job *j)
     if (j->pending) {
         j->start = v->frame_start;
         j->end = v->frame_end;
+        j->asked_ns = v->asked_ns;
         v->crc_pending = 0;
         v->composing = 1;
         j->scene = v->scene;
@@ -733,7 +769,7 @@ static void vkms_composer_finish(struct vkms_device *v, struct vkms_job *j)
     if (!j->pending) {
         return;
     }
-    compose_enter(v, &j->scene, j->start, j->end);
+    compose_enter(v, &j->scene, j->start, j->end, j->asked_ns);
     flags = spin_lock_irqsave(&v->lock);
     v->composing = 0;
     spin_unlock_irqrestore(&v->lock, flags);
@@ -860,6 +896,7 @@ static void vkms_vblank(struct vkms_device *v)
                 v->crc_missed += (uint32_t)(frame - v->crc_next);
             }
             v->frame_start = frame;
+            v->asked_ns = vkms_now();
         }
         v->frame_end = frame;
         v->crc_next = frame + 1u;
@@ -1075,6 +1112,7 @@ static void vkms_crtc_flush(struct drm_crtc *crtc, struct drm_atomic_state *stat
     const struct drm_plane_state *ps;
     struct vkms_frame *f;
     uint64_t start, end;
+    int64_t asked;
     uint32_t i, flags;
     int pending;
 
@@ -1114,10 +1152,11 @@ static void vkms_crtc_flush(struct drm_crtc *crtc, struct drm_atomic_state *stat
     pending = v->crc_pending;
     start = v->frame_start;
     end = v->frame_end;
+    asked = v->asked_ns;
     v->crc_pending = 0;
     spin_unlock_irqrestore(&v->lock, flags);
     if (pending) {
-        compose_enter(v, &old, start, end);
+        compose_enter(v, &old, start, end, asked);
     }
     flags = spin_lock_irqsave(&v->lock);
     v->composing = 0;
@@ -1345,5 +1384,21 @@ void vkms_stats(uint32_t *overruns, uint32_t *skipped, uint32_t *missed, uint32_
     flags = spin_lock_irqsave(&v->lock);
     *missed = v->crc_missed;
     *catchups = v->catchups;
+    spin_unlock_irqrestore(&v->lock, flags);
+}
+
+void vkms_crc_stats(uint32_t *late, uint32_t *lag_us_most, uint32_t *compose_us_most)
+{
+    struct vkms_device *v = vkms_dev;
+    uint32_t flags;
+
+    *late = *lag_us_most = *compose_us_most = 0;
+    if (!v) {
+        return;
+    }
+    flags = spin_lock_irqsave(&v->lock);
+    *late = v->crc_late;
+    *lag_us_most = v->crc_lag_us_most;
+    *compose_us_most = v->compose_us_most;
     spin_unlock_irqrestore(&v->lock, flags);
 }
