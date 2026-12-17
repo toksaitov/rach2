@@ -220,6 +220,8 @@ def session_start(name):
     as it was."""
     while not current():
         pause(0.2)
+    # A start runs the login window unless root has named an automatic login.
+    desktopctl("autologin", USER)
     state = current()
     if state.get("session") == name and state.get("state") in ("starting", "serving"):
         return state["generation"]

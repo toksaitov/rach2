@@ -35,6 +35,8 @@ SERVICES = Path("/var/log/services")
 INSTALLED = Path("/usr/share/rach2/desktops")
 SELF = os.path.abspath(__file__)
 UID = 1001
+# The account of UID, whose sessions the suite starts.
+USER = "desktop"
 # The colour the test client fills its surface with, as R, G, B.
 COLOUR = (0x1f, 0xa3, 0x5c)
 # The frames of one size the colour client draws before the scenario's
@@ -302,10 +304,14 @@ def portal_config():
 
 def cmd_session(name):
     """Start session `name` through the supervisor with desktopctl switch,
-    and check that it runs as uid 1001 from the supervisor."""
+    and check that it runs as uid 1001 from the supervisor. With nobody
+    logged in a start runs the login window unless root has named an
+    automatic login, which is saved, so that the later starts and the next
+    boot's have it too."""
     WORK.mkdir(exist_ok=True)
     portal_config()
     supervisor()
+    ctl("autologin", USER)
     _, out = ctl("switch", name)
     gen = accepted(out)
     pid = serve(gen, name)
