@@ -254,14 +254,15 @@ EOF
 }
 
 # save: keep what is selected in BEFORE, with the records of an image that
-# stays: each record that the image's directory lists, which must read.
+# stays: each record that the image's directory lists, which must read. An
+# exchange in that image is ended first.
 save()
 {
-    { rm -rf $BEFORE.new && mkdir $BEFORE.new && echo "$top" > $BEFORE.new/staged &&
-        links $pins '*' > $BEFORE.new/pins &&
-        links $profiles 'system*' > $BEFORE.new/profile; } || fail "what is selected could not be kept"
+    { rm -rf $BEFORE.new && mkdir $BEFORE.new && echo "$top" > $BEFORE.new/staged; } ||
+        fail "what is selected could not be kept"
     if ! replaces; then
         open_image
+        exchange
         mkdir $BEFORE.new/records || fail "the image's records could not be kept"
         l=$(ls -A $records) || fail "the image's records do not list"
         while IFS= read -r n; do
@@ -276,8 +277,29 @@ EOF
         close_image
         [ -s $BEFORE.new/records/generation ] || fail "$image names no generation"
     fi
+    { links $pins '*' > $BEFORE.new/pins && links $profiles 'system*' > $BEFORE.new/profile; } ||
+        fail "what is selected could not be kept"
     hold
     { sync && mv $BEFORE.new $BEFORE && sync; } || fail "what is selected could not be kept"
+}
+
+# exchange: end an exchange of the running generation in the mounted image
+# that a cut left halfway, as rach2-generation's settle and forget_previous
+# end it: a previous record that names another generation than the running
+# one becomes the fallback, its pin first, and then the previous record goes,
+# and its pin. The trial's judgement would end it in place of adopting the
+# release's candidate.
+exchange()
+{
+    listed $records generation.previous || return 0
+    prev=$(record $records/generation.previous) || exit 1
+    now=$(record $records/generation) || exit 1
+    if [ -n "$prev" ] && [ "$prev" != "$now" ]; then
+        link $pins fallback "$prev"
+        echo "$prev" | put generation.fallback || exit 1
+    fi
+    { rm -f $records/generation.previous && sync; } || fail "the record generation.previous could not be removed"
+    rm -f $pins/previous || fail "the pin previous could not be removed"
 }
 
 # hold: keep each generation that BEFORE.new names, by a pin, a link of the
