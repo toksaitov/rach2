@@ -581,6 +581,19 @@ int netdev_owns(uint32_t ip)
     return 0;
 }
 
+/** Report the interface present whose address is `ip`, or NULL. */
+struct netdev *netdev_holder(uint32_t ip)
+{
+    int i;
+
+    for (i = 0; i < ifaces; i++) {
+        if (ip != 0 && ip == netdev_at(i)->ip) {
+            return netdev_at(i);
+        }
+    }
+    return 0;
+}
+
 /** Report the all-ones address and the broadcast address of the subnet of
  * an interface present. */
 int netdev_is_broadcast(uint32_t ip)
