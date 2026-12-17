@@ -53,7 +53,8 @@
 # `nixstage: running` when that system is the image's own.
 #
 # What was selected is kept first, in BEFORE: the records, the health and the
-# release's name of an image that stays, the pins and the system profile.
+# release's name of an image that stays, the pins and the system profile,
+# whose generations HELD keeps from Nix's collector for as long.
 # `restore` puts all of it back, and can be cut off and run again. It leaves
 # alone what somebody has selected since: the records of an image that has
 # started another generation, a candidate published since the commit with its
@@ -72,6 +73,7 @@ DAMAGED=$home/damaged
 REPLACE=/data/nix/replace
 image=$home/root.ext2
 pins=/data/nix/var/nix/gcroots/rach2
+held=/data/nix/var/nix/gcroots/rach2-before
 profiles=/data/nix/var/nix/profiles
 mnt=/mnt/nixroot
 records=$mnt/etc/rach2
@@ -274,7 +276,27 @@ EOF
         close_image
         [ -s $BEFORE.new/records/generation ] || fail "$image names no generation"
     fi
+    hold
     { sync && mv $BEFORE.new $BEFORE && sync; } || fail "what is selected could not be kept"
+}
+
+# hold: keep each generation that BEFORE.new names, by a pin, a link of the
+# profile or a record, from Nix's collector by a link of its own under HELD,
+# since the release replaces the pins that kept it while it may need it
+# again; `restore` and `accept` remove them with BEFORE.
+hold()
+{
+    { rm -rf $held && mkdir -p $held &&
+        { cut -d ' ' -f 2 $BEFORE.new/pins $BEFORE.new/profile &&
+            { ! listed $BEFORE.new records || cat $BEFORE.new/records/generation*; }; } > $BEFORE.new/held; } ||
+        fail "the generations before the release could not be held"
+    while read -r p; do
+        case $p in
+            /nix/store/*/*) ;;
+            /nix/store/?*) ln -sfn "$p" "$held/${p#/nix/store/}" || fail "$p could not be held" ;;
+        esac
+    done < $BEFORE.new/held || fail "the generations before the release could not be held"
+    sync
 }
 
 # saved FILE NAME: print the target that FILE of BEFORE gives the link NAME;
@@ -365,6 +387,9 @@ restore_links()
     if [ -n "$selected" ] && [ "$s" = "$staged" ]; then
         old=$(saved profile system) || exit 1
         if [ -n "$old" ]; then
+            # A collection since may have removed its link; HELD kept its path.
+            s=$(saved profile "$old") || exit 1
+            [ -z "$s" ] || listed $profiles "$old" || link $profiles "$old" "$s"
             link $profiles system "$old"
         else
             rm -f $profiles/system || fail "the system profile could not be removed"
@@ -385,7 +410,10 @@ restore()
     spec > /dev/null
     settle
     rm -rf $BEFORE.new $BEFORE.old
-    listed /data nixos && listed $home before || return 0
+    if ! listed /data nixos || ! listed $home before; then
+        rm -rf $held || fail "$held could not be removed"
+        return 0
+    fi
     staged=$(cat $BEFORE/staged)
     [ -n "$staged" ] || fail "$BEFORE does not say what was staged"
     if listed $BEFORE records; then
@@ -406,7 +434,7 @@ restore()
         fi
         close_image
     fi
-    { sync && mv $BEFORE $BEFORE.old && sync && rm -rf $BEFORE.old; } ||
+    { sync && mv $BEFORE $BEFORE.old && sync && rm -rf $BEFORE.old $held; } ||
         fail "the selection before the release could not be let go"
 }
 
@@ -585,7 +613,7 @@ accept()
     if [ -d $BEFORE ]; then
         { rm -rf $BEFORE.old && mv $BEFORE $BEFORE.old && sync; } || fail "$BEFORE could not be let go"
     fi
-    rm -rf $BEFORE.old $STAGE
+    rm -rf $BEFORE.old $STAGE $held
     sync
 }
 
