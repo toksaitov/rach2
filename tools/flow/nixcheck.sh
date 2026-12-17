@@ -65,6 +65,14 @@ as()
         runuser -l "$user" -c "$1"
 }
 
+# scratch: make the directory $work for the test account to write in. Root
+# makes it and takes its name from mktemp alone, since root removes it and the
+# account's login may print anything.
+scratch()
+{
+    work=$(mktemp -d /tmp/nixcheck.XXXXXX) && chown "$user" "$work"
+}
+
 # running TOPLEVEL: see the header.
 running()
 {
@@ -143,7 +151,7 @@ fuse()
     id "$user" > /dev/null 2>&1 || fail "fuse: no account $user"
     overlay=$(nix-store -qR /run/current-system | grep -- '-fuse-overlayfs-[0-9][^/]*$' | head -n 1)
     [ -x "$overlay/bin/fuse-overlayfs" ] || fail "fuse: the system has no fuse-overlayfs"
-    work=$(as 'mktemp -d /tmp/nixcheck.XXXXXX') || fail "fuse: no directory for $user"
+    scratch || fail "fuse: no directory for $user"
     as "cd $work && mkdir lower upper work mnt && echo lower > lower/a &&
         $overlay/bin/fuse-overlayfs -o lowerdir=lower,upperdir=upper,workdir=work mnt" ||
         fail "fuse: $user could not mount fuse-overlayfs"
@@ -159,7 +167,7 @@ fuse()
 apps()
 {
     id "$user" > /dev/null 2>&1 || fail "apps: no account $user"
-    work=$(as 'mktemp -d /tmp/nixcheck.XXXXXX') || fail "apps: no directory for $user"
+    scratch || fail "apps: no directory for $user"
     as 'with-java8 java -version' 2>&1 | grep -q 'version "1\.8\.' ||
         fail "apps: with-java8 runs no Java 8"
     as 'with-java25 java -version' 2>&1 | grep -q 'version "25' ||
