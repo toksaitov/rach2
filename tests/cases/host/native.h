@@ -4,6 +4,7 @@
 #include <stddef.h>
 struct native_case {
     char tree[4096], work[4096];
+    const char *logs; /* directory for command output, kept by the caller if outside work */
     unsigned records, failures, commands;
     int uncertain;
 };

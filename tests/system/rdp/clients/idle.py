@@ -133,10 +133,13 @@ def remote_timer(guest, desk):
 
 def local_timer(guest, before, running):
     """The machine's own screen went dark, and a key brings its desktop back."""
+    print("rdp-installed: waiting for the local screen to go dark")
     guest.command(f"""until grep -qx Off /sys/class/drm/card*-*/dpms; do
         pgrep -u {LOCAL} xfce4-panel > /dev/null || exit 1; sleep 1; done""")
     guest.driver("keys", "shift")
+    print("rdp-installed: waiting for the local screen to wake")
     guest.command("until grep -qx On /sys/class/drm/card*-*/dpms; do sleep 0.2; done")
+    print("rdp-installed: waiting for the local picture to return")
     while not same(before, picture(guest)):
         guest.command("sleep 1")
     if programs(guest, LOCAL) != running:
@@ -166,6 +169,7 @@ def both(guest):
     """Run every group of checks on the guest, which has started."""
     set_timer(guest, LOCAL, ".config")
     set_timer(guest, USER, ".config/rdp-xfce")
+    print("rdp-installed: opening the local desktop")
     guest.driver("login")
     guest.driver("app", "mousepad")
     desk = Desk(guest, USER, guest.password)
@@ -179,6 +183,7 @@ def both(guest):
                   "do sleep 0.2; done'")
     before = picture(guest)
     local, remote = programs(guest, LOCAL), programs(guest, USER)
+    print(f"rdp-installed: waiting for {IDLE} remote idle seconds")
     remote_timer(guest, desk)
     desk.release()
     desk.client("frame", SELECT, COPY, "expect-clip unsaved")

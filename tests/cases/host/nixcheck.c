@@ -51,7 +51,7 @@ static void verdict(char *why, size_t size)
     size_t n;
 
     snprintf(why, size, "the script said nothing");
-    if (native_path(path, test.work, "command-1.out") || (text = native_read(path, &n)) == NULL)
+    if (native_path(path, test.logs, "command-1.out") || (text = native_read(path, &n)) == NULL)
         return;
     for (line = strtok((char *)text, "\r\n"); line != NULL; line = next) {
         next = strtok(NULL, "\r\n");
@@ -61,15 +61,16 @@ static void verdict(char *why, size_t size)
     free(text);
 }
 
-/** Run the case that the arguments name, its machine's files in the work
- * directory, which a failure keeps. */
+/** Run the case that the arguments name. Etude's scratch keeps the script's
+ * output on a failure or a bound. The machine writes in separate work space. */
 int main(int argc, char **argv)
 {
-    char id[80], path[4096], made[4096], pass[80], why[400], *p;
-    const char *run[9] = {"/usr/bin/env", "python3", "-B", "-I", path, "--patient"};
+    char id[80], path[4096], made[4096], logs[4096], pass[80], why[400], *p;
+    const char *run[10] = {"/usr/bin/env", "python3", "-u", "-B", "-I", path, "--patient"};
+    const char *scratch = getenv("TMPDIR");
     const struct script *s = scripts;
     size_t length;
-    int rc, n = 6;
+    int rc, n = 7;
 
     while (argc == 3 && strcmp(s->suite, argv[1]) != 0)
         if (++s == scripts + sizeof(scripts) / sizeof(scripts[0]))
@@ -82,8 +83,14 @@ int main(int argc, char **argv)
     for (p = id; (p = strchr(p, '_')) != NULL;)
         *p = '-';
     if (native_begin(&test, id) || native_path(path, test.tree, s->path) ||
-        (s->made != NULL && native_path(made, test.tree, s->made)) ||
-        setenv("TMPDIR", test.work, 1) != 0)
+        (s->made != NULL && native_path(made, test.tree, s->made)))
+        return 2;
+    if (getenv("ETUDE_CASE") != NULL && scratch != NULL) {
+        if (realpath(scratch, logs) == NULL)
+            return 2;
+        test.logs = logs;
+    }
+    if (setenv("TMPDIR", test.work, 1) != 0)
         return 2;
     length = strlen(s->path);
     if (length > 3 && strcmp(s->path + length - 3, ".sh") == 0) {

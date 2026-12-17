@@ -71,7 +71,9 @@ class Guest:
 
     def start(self):
         """Boot to the local greeter and forward the guest's loopback RDP."""
+        print("rdp-installed: booting to the local greeter")
         self.driver("start")
+        print("rdp-installed: opening the ssh forward")
         ssh = ["ssh", "-F", "/dev/null", "-i", str(self.state / "key"), "-o", "BatchMode=yes",
                "-o", "StrictHostKeyChecking=no", "-o",
                f"UserKnownHostsFile={self.state / 'known_hosts'}", "-p",
@@ -102,6 +104,7 @@ class Guest:
     def stop(self):
         """Close the forward and power off the guest even after a failure."""
         try:
+            print("rdp-installed: shutting down the guest")
             self.shutdown()
         finally:
             if self.master is not None:
@@ -563,6 +566,7 @@ def machine(top, name):
         try:
             guest.start()
             for part in parts:
+                print(f"rdp-installed: {name}: checking {part.__name__}")
                 part(guest)
         except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
             print(getattr(why, "output", None) or "", file=sys.stderr)

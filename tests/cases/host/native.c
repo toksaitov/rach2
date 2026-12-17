@@ -102,6 +102,7 @@ int native_begin(struct native_case *c, const char *id)
         c->work[0] = 0;
         return -1;
     }
+    c->logs = c->work;
     /* Reports must reach the parent during a check, including under UCRT. */
     return setvbuf(stdout, NULL, _IONBF, 0) || printf("@etude 1 begin %s\n", id) < 0 ? -1 : 0;
 }
@@ -156,9 +157,11 @@ int native_run(struct native_case *c, const char *const argv[])
     int rc = -1;
     memset(&spec, 0, sizeof(spec));
     snprintf(name, sizeof(name), "command-%u.out", ++c->commands);
-    native_path(out, c->work, name);
+    if (native_path(out, c->logs, name))
+        goto fail;
     snprintf(name, sizeof(name), "command-%u.err", c->commands);
-    native_path(err, c->work, name);
+    if (native_path(err, c->logs, name))
+        goto fail;
     spec.attempt_id = name;
     spec.argv = (char *const *)argv;
     spec.envp = environ;
@@ -168,11 +171,8 @@ int native_run(struct native_case *c, const char *const argv[])
     spec.output_max = 1u << 20;
     spec.grace_us = 5000000;
     spec.reg = register_child;
-    if (!ex || etude_exec_start(ex, &spec, &p)) {
-        if (ex)
-            etude_exec_free(ex);
-        return -1;
-    }
+    if (!ex || etude_exec_start(ex, &spec, &p))
+        goto fail;
     for (;;) {
         if (interrupted)
             etude_exec_cancel(p);
@@ -188,6 +188,11 @@ int native_run(struct native_case *c, const char *const argv[])
     if (interrupted)
         exit(128 + interrupted);
     return rc;
+
+fail:
+    if (ex)
+        etude_exec_free(ex);
+    return -1;
 }
 
 unsigned char *native_read(const char *path, size_t *size)
