@@ -1552,7 +1552,6 @@ def refuse_uring():
 
 def main(argv):
     global RUN, SILENCE  # pylint: disable=global-statement
-    refuse_uring()
     seed = 6315
     jobs = 4
     most = 3
@@ -1656,4 +1655,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    refuse_uring()
     sys.exit(main(sys.argv[1:]))
