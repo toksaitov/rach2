@@ -1162,6 +1162,22 @@ static void follow_rows(void)
     bcache_invalidate(&vast);
 }
 
+/** A later dirty neighbour stays out of the current sync's write run. */
+static void run_cutoff_row(void)
+{
+    dirty_for(&vast, 100, 0, 0);
+    dirty_for(&vast, 102, 0, 0);
+    steady_writes = 1;
+    steady_next = 103;
+    writes_made = 0;
+    check(bcache_sync(&vast) == 0 && writes_made == 2 && last_write_count == 8 &&
+              dirty_now(&vast, 103),
+          "a run leaves a neighbour dirtied after the sync began");
+    check(bcache_sync(&vast) == 0 && writes_made == 3 && !dirty_now(&vast, 103),
+          "the next sync writes the neighbour");
+    bcache_invalidate(&vast);
+}
+
 /** Dirty block `blk` of `dev` as a pointer block of `owner` at `level`. */
 static void dirty_pointer_for(block_device_t *dev, uint64_t blk, uint64_t owner, int level)
 {
@@ -2192,6 +2208,7 @@ static void writeback_rows(void)
     last_rows();
     waiting_rows();
     follow_rows();
+    run_cutoff_row();
     names_old_rows();
     pointer_order_rows();
     pointer_wait_rows();

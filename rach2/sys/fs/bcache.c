@@ -1518,6 +1518,13 @@ static int sync_leaves(const struct bbuf *b, const struct sync_scope *scope)
     return scope->hold && (block_last(b) || (scope->hold_afters && b->order == BCACHE_ORDER_AFTER));
 }
 
+/** Whether the sync's mark, owner and write restrictions include `b`. */
+static int sync_covers(const struct bbuf *b, const struct sync_scope *scope)
+{
+    return (!scope->since || b->dirtied <= scope->since) &&
+           (!scope->owner || b->owner == scope->owner) && !sync_leaves(b, scope);
+}
+
 /**
  * Record a failed write or flush of `dev` at sector `lba` against its mounts,
  * which go read-only (`vfs_device_failed`). Their records change under the
@@ -2359,6 +2366,7 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
     if (!try_hold(b)) {
         return held_met(b, met);
     }
+    any.since = b->touched;
     while (rc == 0 && (d = way_to(b)) != 0) {
         uint32_t lf = cache_lock();
         int holder = d->holder;
@@ -2485,8 +2493,7 @@ static int run_gather(struct bbuf *first, struct bbuf **run, const struct sync_s
         struct bbuf *b = index_find(dev, first->blk + (uint64_t)n);
 
         if (!b || !b->dirty || b->holder != -1 || b->order != first->order ||
-            (scope->owner && b->owner != scope->owner) || sync_leaves(b, scope) ||
-            follows(b) != follows(first) || (follows(b) && way_to(b))) {
+            !sync_covers(b, scope) || follows(b) != follows(first) || (follows(b) && way_to(b))) {
             break;
         }
         run[n++] = b;
@@ -2506,8 +2513,8 @@ static int run_gather(struct bbuf *first, struct bbuf **run, const struct sync_s
  * in one request, with the request `flags`, so that a file written back
  * goes to the disk in runs and not a page at a time. `*last` receives the
  * last block written. A run stops at a block `scope` leaves out: of another
- * owner, so that one file's sync takes no neighbour's blocks with it, one
- * its device wants written last, or one a reclaim may not write.
+ * owner, dirtied after the sync began, one its device wants written last,
+ * or one a reclaim may not write.
  *
  * A run of blocks that wait for others (`follows`) holds only those whose
  * way is clear, which `first`'s is, and no block of the other kind, since
@@ -4065,8 +4072,7 @@ static void batch_sift_up(uint64_t *heap, int at)
 static int sync_wants(const struct bbuf *b, int pass, const struct sync_scope *scope)
 {
     return b->dirty && (pass != 0 || b->order == BCACHE_ORDER_FIRST) &&
-           (pass != 1 || !follows(b)) && (!scope->since || b->dirtied <= scope->since) &&
-           (!scope->owner || b->owner == scope->owner) && !sync_leaves(b, scope);
+           (pass != 1 || !follows(b)) && sync_covers(b, scope);
 }
 
 /**
@@ -4148,58 +4154,69 @@ static void check_sync_holds(const struct bbuf *b, block_device_t *dev)
     }
 }
 
-/* `write_ready`'s answer for a block left for the next scan of its pass. */
-#define WRITE_LATER 2
+/* `write_ready`'s answers for a block left for the next scan or whose
+ * prerequisite was written and whose buffer must be looked up again. */
+#define WRITE_LATER        2
+#define WRITE_PREREQUISITE 3
 
 /**
  * Write the dirty buffer `b`, which a pass of a sync wants, with the request
  * `flags`, as far as the writes need no flush of the disk before them: the
- * blocks on its way (`way_to`) one at a time, each in a run of its
- * neighbours and without the disk's flush, and then `b` in a run of its own
- * (`write_run`). A block of them that needs a flush first (`flush_due`)
- * leaves `b` dirty for the pass's next scan, which comes after
+ * first block on its way (`way_to`), with the rest of its run, or `b`'s
+ * own run when it has no prerequisite. A change since the pass began is
+ * written with the buffer held by `write_follower`, which fixes the
+ * dependencies while it writes them. A block that needs a flush first
+ * (`flush_due`) leaves `b` dirty for the pass's next scan, which comes after
  * one flush for every block so left (`sync_batches`); one another process
  * holds is waited for, as the pass waits for `b`. `*last` receives the last
  * block of `b`'s run, and `*wrote` is raised for each request. `wb_lock` is
  * held.
  *
- * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 after a wait;
- *         or the -errno of a failed write, or -EIO for a block on the way
- *         that the caller holds itself.
+ * @return 0 with `b` written; WRITE_LATER with `b` dirty;
+ *         WRITE_PREREQUISITE after writing a run on its way; 1 after a
+ *         wait; or -errno, including -EIO for a prerequisite held by the
+ *         caller.
  */
 static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
                        const struct sync_scope *scope, uint32_t *wrote)
 {
     struct sync_scope any;
-    uint32_t way = unflushed_flags(b->dev);
+    struct bbuf *d, *target;
+    uint32_t lf;
+    uint64_t end;
+    int rc;
 
-    k_memset(&any, 0, sizeof(any));
-    for (;;) {
-        struct bbuf *d = follows(b) ? way_to(b) : 0;
-        struct bbuf *t = d ? d : b;
-        uint32_t lf = cache_lock();
-        uint64_t end;
-        int rc;
-
-        if (d && d->holder != -1) {
-            if (d->holder == caller_pid()) {
-                cache_unlock(lf);
-                return -EIO;
-            }
-            wait_unheld(d, lf);
-            return 1;
-        }
-        cache_unlock(lf);
-        if (follows(t) && flush_due(t->dev, &t, 1)) {
-            return WRITE_LATER;
-        }
-        rc = d ? write_run(d, &end, way, &any) : write_run(b, last, flags, scope);
-        if (rc != 0 || !d) {
-            *wrote += rc == 0;
-            return rc;
-        }
-        (*wrote)++;
+    if (b->touched > scope->since && follows(b)) {
+        rc = write_run(b, last, flags, scope);
+        *wrote += rc == 0;
+        return rc;
     }
+    d = follows(b) ? way_to(b) : 0;
+    lf = cache_lock();
+    if (d && d->holder != -1) {
+        if (d->holder == caller_pid()) {
+            cache_unlock(lf);
+            return -EIO;
+        }
+        wait_unheld(d, lf);
+        return 1;
+    }
+    cache_unlock(lf);
+    target = d ? d : b;
+    if (follows(target) && flush_due(target->dev, &target, 1)) {
+        return WRITE_LATER;
+    }
+    if (d) {
+        k_memset(&any, 0, sizeof(any));
+        any.since = scope->since;
+        any.owner = d->owner;
+        rc = write_run(d, &end, unflushed_flags(d->dev), &any);
+        *wrote += rc == 0;
+        return rc == 0 ? WRITE_PREREQUISITE : rc;
+    }
+    rc = write_run(b, last, flags, scope);
+    *wrote += rc == 0;
+    return rc;
 }
 
 /**
@@ -4377,6 +4394,10 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
             }
             if (rc < 0) {
                 return rc;
+            }
+            if (rc == WRITE_PREREQUISITE) {
+                i--;
+                continue;
             }
             if (rc > 0 && wait_gathers(dev, scope)) {
                 break;
