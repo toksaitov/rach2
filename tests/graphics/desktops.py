@@ -612,10 +612,8 @@ def cmd_menukey():
     the popup's own proxy makes first, only from that loop, and the Whisker
     menu's module mapped shows that it is one of the plugins loaded. The panel
     can answer seconds before it draws, 4 s in one boot under TCG, so the
-    scenario then waits for the panel and the dock on the screen. The wait
-    for the session manager's idle state lets the other clients it starts
-    draw before the scenario settles the screen. Sway binds its menu itself,
-    from its start."""
+    scenario then waits for the panel, the dock and the icons on the screen.
+    Sway binds its menu itself, from its start."""
     state = load()
     if state["name"] != "xfce":
         say("desktops: result: menukey: %s binds its menu itself" % state["name"])
@@ -980,12 +978,13 @@ def cmd_inventory(path):
 # The switch case.
 
 def cmd_terminal():
-    """Wait until Xfce's session manager is idle, its clients started, since
-    one that maps later may take the keyboard; then wait for
-    xfce4-terminal's toplevel, active, which the scenario opens with
-    Super+Return, and remove the reply file the line it types there
-    writes. The console must not take the card back between Xfce and Sway,
-    since it would draw its text there."""
+    """Wait until Xfce's session manager is idle, its clients started, which
+    can be seconds before they draw; then wait for xfce4-terminal's toplevel,
+    active, which the scenario opens with Super+Return once the screen shows
+    them all, and remove the reply file the line it types there writes. The
+    toplevel reads active as well when the panel or the dock, mapped after
+    it, has taken the keyboard from it. The console must not take the card
+    back between Xfce and Sway, since it would draw its text there."""
     state = load()
     before = returns()
     if SWITCH_OUT.exists():
