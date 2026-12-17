@@ -1,0 +1,709 @@
+diff --git a/rach2/sources.mk b/rach2/sources.mk
+index 753d14a0a..b82a18676 100644
+--- a/rach2/sources.mk
++++ b/rach2/sources.mk
+@@ -238,6 +238,7 @@ C_SRC_SHARED = kernel.c \
+     sys/network/route.c \
+     sys/network/rule.c \
+     sys/network/net_hook.c \
++    sys/network/rxprof.c \
+     sys/network/netconsole.c \
+     sys/network/core/net_core.c \
+     sys/network/wireless/wiphy.c \
+diff --git a/rach2/sys/arch/x86/isr.c b/rach2/sys/arch/x86/isr.c
+index 00722f800..31e708d82 100644
+--- a/rach2/sys/arch/x86/isr.c
++++ b/rach2/sys/arch/x86/isr.c
+@@ -47,6 +47,7 @@
+ #endif
+ 
+ #include "../../../kernel.h"
++#include "../../network/rxprof.h"
+ 
+ #if defined(__x86_64__)
+ /* The resumption of a faulting load of a selector, and the LDT loaded on a
+@@ -1394,7 +1395,9 @@ void _irq_router(isr_params_t *params)
+     if (params->vector != IRQ_VECTOR(0)) {
+         locked = !_isr_unlocked[params->vector];
+         if (locked) {
++            rxp_irq_enter((int)params->vector);
+             bkl_enter();
++            rxp_irq_got_lock();
+         }
+     } else {
+         locked = 0;
+diff --git a/rach2/sys/klog.c b/rach2/sys/klog.c
+index 550e12332..e0f967a21 100644
+--- a/rach2/sys/klog.c
++++ b/rach2/sys/klog.c
+@@ -43,6 +43,7 @@
+ 
+ #include "kio.h"
+ #include "serial.h"
++#include "network/rxprof.h"
+ #include "arch/arch.h"
+ #include "display/textcon.h"
+ #include "lib/kfmt.h"
+@@ -1550,9 +1551,11 @@ void klog(int level, const char *subsystem, const char *format, ...)
+ {
+     va_list ap;
+ 
++    RXP_MARK(RXP_KLOG, 0);
+     va_start(ap, format);
+     klog_v(level, subsystem, format, ap);
+     va_end(ap);
++    RXP_MARK(RXP_KLOGEND, 0);
+ }
+ 
+ /* ---- the reports that cannot wait ---- */
+diff --git a/rach2/sys/mm/kheap.c b/rach2/sys/mm/kheap.c
+index fd4a2da50..a52bc25ea 100644
+--- a/rach2/sys/mm/kheap.c
++++ b/rach2/sys/mm/kheap.c
+@@ -15,6 +15,7 @@
+ #include "pressure.h"
+ #include "../proc/smp.h"
+ #include "../timer.h"
++#include "../network/rxprof.h"
+ 
+ #define KHEAP_MAGIC     0x4B484550u /* "KHEP" */
+ #define KHEAP_CLASSES   8
+@@ -347,7 +348,9 @@ static void unmap_run(uint32_t page, uint32_t count)
+         for (i = 0; i < n; i++) {
+             phys[i] = paging_virt_to_phys(va + (uintptr_t)i * PAGE_SIZE);
+         }
++        RXP_MARK(RXP_FLUSH, 2);
+         unmap_kernel_frames(va, n);
++        RXP_MARK(RXP_FLUSHEND, 2);
+         for (i = 0; i < n; i++) {
+             free_frame(phys[i]);
+             page_set(page + done + i, 0);
+@@ -507,7 +510,9 @@ static uint32_t lazy_purge(void)
+         lo = lazy[r].page < lo ? lazy[r].page : lo;
+         hi = lazy[r].page + lazy[r].count > hi ? lazy[r].page + lazy[r].count : hi;
+     }
++    RXP_MARK(RXP_FLUSH, 1);
+     smp_kernel_flush(KVA_HEAP + (uintptr_t)lo * PAGE_SIZE, KVA_HEAP + (uintptr_t)hi * PAGE_SIZE);
++    RXP_MARK(RXP_FLUSHEND, 1);
+     n = 0;
+     for (r = 0; r < lazy_runs; r++) {
+         for (i = 0; i < lazy[r].count; i++) {
+@@ -968,7 +973,7 @@ static int add_class_page(uint32_t cls)
+ 
+ /** A size above the largest class takes whole pages with the header in
+  * the first, and the header's `used` has 32 bits for the size. */
+-void *kmalloc(size_t size)
++static void *kmalloc_inner(size_t size)
+ {
+     struct heap_state st;
+     uint32_t flags, cls;
+@@ -1034,6 +1039,16 @@ void *kmalloc(size_t size)
+     return block;
+ }
+ 
++void *kmalloc(size_t size)
++{
++    void *p;
++
++    RXP_MARK(RXP_ALLOC, 0);
++    p = kmalloc_inner(size);
++    RXP_MARK(RXP_ALLOCEND, 0);
++    return p;
++}
++
+ void *kzalloc(size_t size)
+ {
+     void *p = kmalloc(size);
+@@ -1044,7 +1059,7 @@ void *kzalloc(size_t size)
+     return p;
+ }
+ 
+-void kfree(void *p)
++static void kfree_inner(void *p)
+ {
+     uintptr_t va = (uintptr_t)p;
+     struct page_hdr *hdr;
+@@ -1110,6 +1125,16 @@ void kfree(void *p)
+     spin_unlock_irqrestore(&heap_lock, flags);
+ }
+ 
++void kfree(void *p)
++{
++    if (!p) {
++        return;
++    }
++    RXP_MARK(RXP_FREE, 0);
++    kfree_inner(p);
++    RXP_MARK(RXP_FREEEND, 0);
++}
++
+ void kheap_stats(uint32_t *pages, size_t *bytes)
+ {
+     if (pages) {
+diff --git a/rach2/sys/network/driver/virtio_net.c b/rach2/sys/network/driver/virtio_net.c
+index ca0b306ce..dfc22c5b7 100644
+--- a/rach2/sys/network/driver/virtio_net.c
++++ b/rach2/sys/network/driver/virtio_net.c
+@@ -49,6 +49,7 @@
+ #include "../../virtio/virtio.h"
+ #include "../ethernet/ethernet.h"
+ #include "../net.h"
++#include "../rxprof.h"
+ 
+ /* A buffer: half a page of the transport's memory. `next` links the free
+  * transmit buffers. */
+@@ -224,6 +225,7 @@ static void vnet_rx_done(struct virtqueue *vq, void *token, uint32_t len)
+     struct vnet_pair *p = (struct vnet_pair *)vq->priv;
+     struct vnet_buf *b = (struct vnet_buf *)token;
+ 
++    rxp_frame_begin();
+     if (p->v->up && p->v->nd) {
+         if (p->rx_left == 0) {
+             vnet_rx_first(p, b->data, len);
+@@ -232,6 +234,7 @@ static void vnet_rx_done(struct virtqueue *vq, void *token, uint32_t len)
+         }
+     }
+     (void)vnet_rx_give(p, b);
++    rxp_frame_end();
+ }
+ 
+ /** The receive queue's `batch`: tell the device of the buffers a reap gave
+@@ -596,6 +599,7 @@ static int vnet_queues(struct vnet *v)
+         struct vnet_pair *p = &v->pairs[k];
+ 
+         p->v = v;
++        rxp_vq_done = vnet_rx_done;
+         rc = virtio_queue_setup(v->vdev, (uint16_t)VNET_Q_PAIR(k), vnet_rx_done, p, &p->rx);
+         if (rc == 0) {
+             rc = virtio_queue_setup(v->vdev, (uint16_t)(VNET_Q_PAIR(k) + 1), vnet_tx_done, p,
+@@ -1116,6 +1120,7 @@ int32_t virtio_net_bind(struct virtio_dev *vdev)
+     struct netdev *nd;
+     int i, rc;
+ 
++
+     for (i = 0; i < VNET_MAX && !v; i++) {
+         if (!vnets[i].vdev && !vnets[i].nd) {
+             v = &vnets[i];
+diff --git a/rach2/sys/network/ethernet/ethernet.c b/rach2/sys/network/ethernet/ethernet.c
+index 28e5d6744..931dd5b64 100644
+--- a/rach2/sys/network/ethernet/ethernet.c
++++ b/rach2/sys/network/ethernet/ethernet.c
+@@ -14,6 +14,7 @@
+ #include "../ip6/ip6.h"
+ #include "../socket/packet.h"
+ #include "../netif.h"
++#include "../rxprof.h"
+ #include "../../serial.h"
+ #include "../../lib/kstring.h"
+ 
+@@ -54,6 +55,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
+     int was, was_host;
+ 
+     bkl_assert_held();
++    RXP_MARK(RXP_ETH, 0);
+     if (len < ETH_HDR_SIZE) {
+         nd->rx_dropped++;
+         return;
+@@ -68,6 +70,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
+ 
+     etype = (uint16_t)(((uint16_t)data[12] << 8) | data[13]);
+     packet_rx(nd, etype < ETH_TYPE_MIN ? ETH_TYPE_802_2 : etype, data, len);
++    RXP_MARK(RXP_PKT, 0);
+     if (nd->master) {
+         nd->master->link_kind->port_rx(nd->master, nd, data, len);
+         return;
+@@ -78,7 +81,9 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
+     switch (etype) {
+     case ETH_TYPE_ARP:
+         if (!nd->l3) {
++            RXP_MARK(RXP_ARP, 0);
+             arp_rx(nd, data + ETH_HDR_SIZE, (uint16_t)(len - ETH_HDR_SIZE));
++            RXP_MARK(RXP_ARPEND, 0);
+         }
+         break;
+     case ETH_TYPE_IP:
+@@ -87,6 +92,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
+         ip_rx_ifindex = nd->index;
+         ip_rx_to_host = to_host(nd, data);
+         ip_rx(data + ETH_HDR_SIZE, (uint16_t)(len - ETH_HDR_SIZE), 0);
++        RXP_MARK(RXP_IPEND, 0);
+         ip_rx_ifindex = was;
+         ip_rx_to_host = was_host;
+         break;
+@@ -95,7 +101,9 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
+         was_host = ip_rx_to_host;
+         ip_rx_ifindex = nd->index;
+         ip_rx_to_host = to_host(nd, data);
++        RXP_MARK(RXP_IP6, 0);
+         ip6_rx(nd, data + ETH_HDR_SIZE, (uint16_t)(len - ETH_HDR_SIZE));
++        RXP_MARK(RXP_IPEND, 0);
+         ip_rx_ifindex = was;
+         ip_rx_to_host = was_host;
+         break;
+@@ -156,10 +164,13 @@ int ethernet_tx_frame(struct netdev *out, const uint8_t *frame, uint16_t len)
+         out->tx_dropped++;
+         return NETDEV_TX_DROPPED;
+     }
++    RXP_MARK(RXP_TX, 0);
+     if (netdev_tx(out, frame, len) != NETDEV_TX_OK) {
++        RXP_MARK(RXP_TXEND, 0);
+         out->tx_dropped++;
+         return NETDEV_TX_DROPPED;
+     }
++    RXP_MARK(RXP_TXEND, 0);
+     out->tx_packets++;
+     out->tx_bytes += out->l3 ? plen : len;
+     return NETDEV_TX_OK;
+diff --git a/rach2/sys/network/ip/ip.c b/rach2/sys/network/ip/ip.c
+index ebfe2f8de..9f1e4655b 100644
+--- a/rach2/sys/network/ip/ip.c
++++ b/rach2/sys/network/ip/ip.c
+@@ -23,6 +23,7 @@
+ #include "../net.h"
+ #include "../net_hook.h"
+ #include "../conntrack/conntrack.h"
++#include "../rxprof.h"
+ #include "../netconf.h"
+ #include "../../proc/ns.h"
+ #include "../../proc/process.h"
+@@ -120,6 +121,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
+     struct ct_path ct = {0};
+ 
+     bkl_assert_held();
++    RXP_MARK(RXP_IP, 0);
+     net_mib.ip_in_receives++;
+     if (len < IP_HDR_SIZE) {
+         net_mib.ip_in_hdr_errors++;
+@@ -153,6 +155,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
+     if (!ip_hooks_rx(NET_HOOK_PRE_ROUTING, &data, &total_len, &mark, &ct)) {
+         goto done;
+     }
++    RXP_MARK(RXP_PRE, 0);
+     ip_rx_mark = mark;
+     hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
+ 
+@@ -211,9 +214,11 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
+     uint32_t mark = ip_rx_mark;
+     int raw;
+ 
++    RXP_MARK(RXP_DELIVER, 0);
+     if (!ip_hooks_rx(NET_HOOK_LOCAL_IN, &data, &total_len, &mark, ct)) {
+         return;
+     }
++    RXP_MARK(RXP_IN, 0);
+     ip_rx_mark = mark;
+     hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
+     src_ip = read32be(data + 12);
+@@ -221,6 +226,7 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
+     proto = data[9];
+ 
+     raw = raw_rx(proto, data, total_len);
++    RXP_MARK(RXP_RAW, 0);
+ 
+     switch (proto) {
+     case IP_PROTO_ICMP:
+@@ -235,7 +241,9 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
+         break;
+     case IP_PROTO_TCP:
+         net_mib.ip_in_delivers++;
++        RXP_MARK(RXP_TCP, 0);
+         tcp_rx(src_ip, dst_ip, data + hdr_len, (uint16_t)(total_len - hdr_len));
++        RXP_MARK(RXP_TCPEND, 0);
+         break;
+     default:
+         if (raw) {
+diff --git a/rach2/sys/network/net_hook.c b/rach2/sys/network/net_hook.c
+index 3a5b420ac..cb8c74f86 100644
+--- a/rach2/sys/network/net_hook.c
++++ b/rach2/sys/network/net_hook.c
+@@ -7,6 +7,7 @@
+ #include "net_hook.h"
+ #include "core/byteorder.h"
+ #include "socket/socket.h"
++#include "rxprof.h"
+ #include "../lib/kdef.h"
+ #include "../lib/kerrno.h"
+ #include "../lib/kstring.h"
+@@ -49,6 +50,7 @@ int net_hook_run(int family, int point, struct net_pkt *pkt)
+ 
+     for (ops = net_hooks[family][point]; ops; ops = ops->next) {
+         verdict = ops->fn(ops->priv, pkt, point);
++        RXP_MARK(RXP_HOOK, ops->fn);
+         if (verdict != NET_ACCEPT) {
+             return verdict;
+         }
+diff --git a/rach2/sys/network/rxprof.c b/rach2/sys/network/rxprof.c
+new file mode 100644
+index 000000000..cee8dba29
+--- /dev/null
++++ b/rach2/sys/network/rxprof.c
+@@ -0,0 +1,263 @@
++/* Scratch tracer of the receive handler's passes (task 6421); not for the branch. */
++
++#include "rxprof.h"
++#include "../arch/arch.h"
++#include "../klog.h"
++#include "../timer.h"
++#include "../proc/smp.h"
++
++#include "../rtc.h"
++
++/* Cycles per microsecond, measured against the monotonic clock over the
++ * first second of passes; 0 until then. */
++static uint64_t rxp_cpu_us, rxp_c0;
++static int64_t rxp_n0;
++
++static uint64_t rxp_us(uint64_t cycles)
++{
++    return rxp_cpu_us ? cycles / rxp_cpu_us : 0;
++}
++
++#define RXP_MARKS     48
++#define RXP_LONG_US   5000u
++#define RXP_REPORT_US 2000000u
++
++static const char *const rxp_names[RXP_NSTAGES] = {
++    "drv",  "eth",     "pkt",    "arp",   "arpend", "ip",       "hook",  "pre",
++    "dlv",  "in",      "raw",    "tcp",   "tcpend", "ip6",      "ipend", "tx",
++    "txend", "alloc", "allocend", "free", "freeend", "klog", "klogend", "flush", "flushend", "end"};
++
++struct rxp_frame {
++    int n;
++    uint8_t stage[RXP_MARKS];
++    uintptr_t fn[RXP_MARKS];
++    uint64_t t[RXP_MARKS];
++};
++
++volatile int rxp_in_frame;
++rxp_done_fn rxp_vq_done;
++uint64_t rxp_irq_entry[NR_CPUS];
++uint64_t rxp_irq_locked[NR_CPUS];
++int rxp_irq_vector[NR_CPUS];
++
++static struct rxp_frame cur, worst;
++/* Per pass, the cycles of each step summed by the stage that ended it. */
++static uint64_t pass_stage[RXP_NSTAGES];
++static void rxp_account(const struct rxp_frame *f);
++static uint64_t worst_total;
++static uint64_t pass_start, pass_entry, pass_locked;
++static int pass_cpu, pass_depth;
++static uint64_t pass_steal;
++static uint32_t pass_frames;
++
++/* Totals since the last summary. */
++static uint64_t sum_last;
++static uint32_t sum_passes, sum_frames, sum_max_frames, sum_long;
++static uint64_t sum_max_pass, sum_max_frame, sum_max_wait;
++static uint32_t sum_hist[8]; /* <0.5, <1, <2, <5, <10, <20, <50, >=50 ms */
++
++void rxp_irq_enter(int vector)
++{
++    int c = (int)arch_cpu_id();
++
++    rxp_irq_entry[c] = arch_cycles();
++    rxp_irq_locked[c] = rxp_irq_entry[c];
++    rxp_irq_vector[c] = vector;
++}
++
++void rxp_irq_got_lock(void)
++{
++    rxp_irq_locked[arch_cpu_id()] = arch_cycles();
++}
++
++void rxp_pass_begin(void)
++{
++    int c = (int)arch_cpu_id();
++
++    static int said;
++
++    pass_depth++;
++    if (!said) {
++        said = 1;
++        klog(KLOG_WARN, "rxprof", "first pass on cpu %d depth %d", c, pass_depth);
++    }
++    if (pass_depth > 1) {
++        return;
++    }
++    pass_cpu = c;
++    pass_steal = arch_steal_ns();
++    pass_start = arch_cycles();
++    pass_entry = rxp_irq_entry[c];
++    pass_locked = rxp_irq_locked[c];
++    if (pass_start - pass_entry > pass_start - pass_locked + 1000000000ull) {
++        pass_entry = pass_locked = pass_start; /* stale: polled, not from an interrupt */
++    }
++    pass_frames = 0;
++    worst_total = 0;
++    worst.n = 0;
++    {
++        int k;
++
++        for (k = 0; k < RXP_NSTAGES; k++) {
++            pass_stage[k] = 0;
++        }
++    }
++}
++
++void rxp_frame_begin(void)
++{
++    if (pass_depth != 1) {
++        return;
++    }
++    cur.n = 0;
++    rxp_in_frame = (int)arch_cpu_id() + 1;
++    rxp_mark(RXP_DRV, 0);
++}
++
++void rxp_mark(int stage, uintptr_t fn)
++{
++    if (rxp_in_frame != (int)arch_cpu_id() + 1 || cur.n >= RXP_MARKS) {
++        return;
++    }
++    cur.stage[cur.n] = (uint8_t)stage;
++    cur.fn[cur.n] = fn;
++    cur.t[cur.n] = arch_cycles();
++    cur.n++;
++}
++
++void rxp_frame_end(void)
++{
++    uint64_t total;
++
++    if (rxp_in_frame != (int)arch_cpu_id() + 1) {
++        return;
++    }
++    rxp_mark(RXP_END, 0);
++    rxp_in_frame = 0;
++    pass_frames++;
++    rxp_account(&cur);
++    total = cur.t[cur.n - 1] - cur.t[0];
++    if (total >= worst_total) {
++        worst_total = total;
++        worst = cur;
++    }
++}
++
++/** Add the frame's steps to `pass_stage`. */
++static void rxp_account(const struct rxp_frame *f)
++{
++    int i;
++
++    for (i = 1; i < f->n; i++) {
++        pass_stage[f->stage[i]] += f->t[i] - f->t[i - 1];
++    }
++}
++
++/** Write one pass whose time or wait passed RXP_LONG_US: its frames, the
++ * microseconds each stage took over all of them, and the worst frame's
++ * three largest steps, with the low 24 bits of a hook's function. */
++static void rxp_report_pass(uint64_t pass, uint64_t wait, uint64_t entry_to_pass, uint64_t end)
++{
++    int i, k, top[3] = {0, 0, 0};
++    uint64_t steal = arch_steal_ns() - pass_steal;
++    int64_t mono = rtc_monotonic_ns();
++    uint64_t now = arch_cycles();
++
++    (void)end;
++
++    for (k = 0; k < 3; k++) {
++        uint64_t best = 0;
++
++        for (i = 1; i < worst.n; i++) {
++            uint64_t d = worst.t[i] - worst.t[i - 1];
++
++            if (d > best && i != top[0] && i != top[1]) {
++                best = d;
++                top[k] = i;
++            }
++        }
++    }
++    klog(KLOG_WARN, "rxprof",
++         "pass: at=%u cpu=%d vec=%d wait=%u entry=%u pass=%u steal=%u fr=%u worst=%u "
++         "st=eth%u,pkt%u,arp%u,ip%u,hook%u,tcp%u,tx%u,alloc%u,free%u,flush%u,klog%u,end%u",
++         (unsigned)((uint64_t)(mono / 1000) - rxp_us(now - pass_start)), pass_cpu,
++         rxp_irq_vector[pass_cpu], (unsigned)rxp_us(wait), (unsigned)rxp_us(entry_to_pass),
++         (unsigned)rxp_us(pass), (unsigned)(steal / 1000u), (unsigned)pass_frames, (unsigned)rxp_us(worst_total),
++         (unsigned)rxp_us(pass_stage[RXP_ETH]), (unsigned)rxp_us(pass_stage[RXP_PKT]),
++         (unsigned)rxp_us(pass_stage[RXP_ARPEND]),
++         (unsigned)rxp_us(pass_stage[RXP_IP] + pass_stage[RXP_PRE] + pass_stage[RXP_DELIVER] +
++                          pass_stage[RXP_IN] + pass_stage[RXP_RAW] + pass_stage[RXP_TCP] +
++                          pass_stage[RXP_IP6] + pass_stage[RXP_IPEND]),
++         (unsigned)rxp_us(pass_stage[RXP_HOOK]),
++         (unsigned)rxp_us(pass_stage[RXP_TCPEND]), (unsigned)rxp_us(pass_stage[RXP_TXEND]),
++         (unsigned)rxp_us(pass_stage[RXP_ALLOCEND]), (unsigned)rxp_us(pass_stage[RXP_FREEEND]),
++         (unsigned)rxp_us(pass_stage[RXP_FLUSHEND]),
++         (unsigned)rxp_us(pass_stage[RXP_KLOGEND]), (unsigned)rxp_us(pass_stage[RXP_END]));
++    for (k = 0; k < 3 && top[k]; k++) {
++        i = top[k];
++        klog(KLOG_WARN, "rxprof", "worst: from=%u %s>%s %u us fn %06x, at %u us of %u",
++             (unsigned)((uint64_t)(mono / 1000) - rxp_us(now - worst.t[i - 1])),
++             rxp_names[worst.stage[i - 1]], rxp_names[worst.stage[i]],
++             (unsigned)rxp_us(worst.t[i] - worst.t[i - 1]),
++             (unsigned)(worst.fn[i] & 0xFFFFFFu), (unsigned)rxp_us(worst.t[i] - worst.t[0]),
++             (unsigned)rxp_us(worst_total));
++    }
++}
++
++void rxp_pass_end(int n)
++{
++    uint64_t end, pass, wait, us;
++    int b;
++
++    (void)n;
++    if (--pass_depth > 0) {
++        return;
++    }
++    end = arch_cycles();
++    if (!rxp_cpu_us) {
++        int64_t mono = rtc_monotonic_ns();
++
++        if (!rxp_c0) {
++            rxp_c0 = end;
++            rxp_n0 = mono;
++        } else if (mono - rxp_n0 >= 1000000000ll) {
++            rxp_cpu_us = (end - rxp_c0) * 1000u / (uint64_t)(mono - rxp_n0);
++            klog(KLOG_WARN, "rxprof", "rate: %u cycles a microsecond", (unsigned)rxp_cpu_us);
++        }
++    }
++    pass = end - pass_start;
++    wait = pass_locked - pass_entry;
++    us = rxp_us(pass);
++    sum_passes++;
++    sum_frames += pass_frames;
++    if (pass_frames > sum_max_frames)
++        sum_max_frames = pass_frames;
++    if (pass > sum_max_pass)
++        sum_max_pass = pass;
++    if (worst_total > sum_max_frame)
++        sum_max_frame = worst_total;
++    if (wait > sum_max_wait)
++        sum_max_wait = wait;
++    b = us < 500 ? 0 : us < 1000 ? 1 : us < 2000 ? 2 : us < 5000 ? 3 : us < 10000 ? 4 : us < 20000 ? 5 : us < 50000 ? 6 : 7;
++    sum_hist[b]++;
++    if (us >= RXP_LONG_US || rxp_us(wait) >= RXP_LONG_US) {
++        sum_long++;
++        rxp_report_pass(pass, wait, pass_start - pass_locked, end);
++    }
++    if (!sum_last) {
++        sum_last = end;
++    } else if (rxp_us(end - sum_last) >= RXP_REPORT_US) {
++        klog(KLOG_WARN, "rxprof",
++             "sum: passes=%u frames=%u max_frames=%u max_pass_us=%u max_frame_us=%u "
++             "max_wait_us=%u long=%u hist=%u,%u,%u,%u,%u,%u,%u,%u",
++             sum_passes, sum_frames, sum_max_frames, (unsigned)rxp_us(sum_max_pass),
++             (unsigned)rxp_us(sum_max_frame), (unsigned)rxp_us(sum_max_wait),
++             sum_long, sum_hist[0], sum_hist[1], sum_hist[2], sum_hist[3], sum_hist[4],
++             sum_hist[5], sum_hist[6], sum_hist[7]);
++        sum_last = end;
++        sum_passes = sum_frames = sum_max_frames = sum_long = 0;
++        sum_max_pass = sum_max_frame = sum_max_wait = 0;
++        for (b = 0; b < 8; b++)
++            sum_hist[b] = 0;
++    }
++}
+diff --git a/rach2/sys/network/rxprof.h b/rach2/sys/network/rxprof.h
+new file mode 100644
+index 000000000..0e7901625
+--- /dev/null
++++ b/rach2/sys/network/rxprof.h
+@@ -0,0 +1,59 @@
++/* Scratch tracer of the receive handler's passes (task 6421); not for the branch. */
++#ifndef _RXPROF_H_
++#define _RXPROF_H_
++
++#include "../lib/kint.h"
++
++enum rxp_stage {
++    RXP_DRV,     /* the driver took the frame from the ring */
++    RXP_ETH,     /* ethernet_rx entered */
++    RXP_PKT,     /* packet sockets offered the frame */
++    RXP_ARP,     /* arp_rx entered */
++    RXP_ARPEND,  /* arp_rx returned */
++    RXP_IP,      /* ip_rx entered */
++    RXP_HOOK,    /* one hook returned; `fn` names it */
++    RXP_PRE,     /* PRE_ROUTING done */
++    RXP_DELIVER, /* ip_deliver_path entered */
++    RXP_IN,      /* LOCAL_IN done */
++    RXP_RAW,     /* raw sockets offered it */
++    RXP_TCP,     /* tcp_rx entered */
++    RXP_TCPEND,  /* tcp_rx returned */
++    RXP_IP6,     /* ip6_rx entered */
++    RXP_IPEND,   /* ip_rx or ip6_rx returned */
++    RXP_TX,      /* a send began inside the frame */
++    RXP_TXEND,   /* the send returned */
++    RXP_ALLOC,   /* kmalloc entered */
++    RXP_ALLOCEND,
++    RXP_FREE, /* kfree entered */
++    RXP_FREEEND,
++    RXP_KLOG, /* klog entered */
++    RXP_KLOGEND,
++    RXP_FLUSH,    /* the heap began a flush of every processor */
++    RXP_FLUSHEND,
++    RXP_END, /* the frame's buffer went back */
++    RXP_NSTAGES
++};
++
++extern volatile int rxp_in_frame;
++struct virtqueue;
++typedef void (*rxp_done_fn)(struct virtqueue *, void *, uint32_t);
++extern rxp_done_fn rxp_vq_done;
++extern uint64_t rxp_irq_entry[];
++extern uint64_t rxp_irq_locked[];
++extern int rxp_irq_vector[];
++
++void rxp_irq_enter(int vector);
++void rxp_irq_got_lock(void);
++void rxp_pass_begin(void);
++void rxp_pass_end(int n);
++void rxp_frame_begin(void);
++void rxp_frame_end(void);
++void rxp_mark(int stage, uintptr_t fn);
++
++#define RXP_MARK(s, f)                                                                             \
++    do {                                                                                           \
++        if (rxp_in_frame)                                                                          \
++            rxp_mark((s), (uintptr_t)(f));                                                      \
++    } while (0)
++
++#endif
+diff --git a/rach2/sys/virtio/virtqueue.c b/rach2/sys/virtio/virtqueue.c
+index 3caa36ede..97cd60420 100644
+--- a/rach2/sys/virtio/virtqueue.c
++++ b/rach2/sys/virtio/virtqueue.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "virtio.h"
++#include "../network/rxprof.h"
+ 
+ #include "../arch/arch.h"
+ #include "../klog.h"
+@@ -712,9 +713,16 @@ static void virtqueue_release(struct virtqueue *vq, uint16_t head)
+  */
+ int virtqueue_reap(struct virtqueue *vq)
+ {
+-    uint32_t flags = spin_lock_irqsave(&vq->lock);
+-    uint16_t until = vq->used[1], left, now;
++    uint32_t flags;
++    uint16_t until, left, now;
+     int n = 0;
++    int traced = rxp_vq_done && vq->done == rxp_vq_done;
++
++    if (traced) {
++        rxp_pass_begin();
++    }
++    flags = spin_lock_irqsave(&vq->lock);
++    until = vq->used[1];
+ 
+     while (vq->event && !vq->quiet) {
+         vq->avail[2u + vq->size] = until;
+@@ -777,6 +785,9 @@ int virtqueue_reap(struct virtqueue *vq)
+     if (n > 0 && vq->batch) {
+         vq->batch(vq);
+     }
++    if (traced) {
++        rxp_pass_end(n);
++    }
+     return n;
+ }
+ 
