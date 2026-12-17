@@ -2437,6 +2437,11 @@ static int write_one(struct bbuf *b, uint32_t flags)
 static uint8_t *run_stage;
 static int run_stage_busy; /* under `cache_spin`, as `run_stage`'s first set */
 #define RUN_BLOCKS (BLOCK_REQ_MAX_SECTORS / BCACHE_BLOCK_SECTORS)
+/* The buffers of the write run that has the staging buffer, from
+ * `run_gather` to `stage_free`, which only that run's writer reads. They
+ * are not on its stack, where 256 pointers took 2 KiB of a frame that a
+ * write-back through a loop device has twice for each device on the stack. */
+static struct bbuf *run_held[RUN_BLOCKS];
 
 /** Give the staging buffer back for the next run. */
 static void stage_free(void)
@@ -2452,22 +2457,24 @@ static void stage_free(void)
 #define READ_RUN_BLOCKS (131072u / BCACHE_BLOCK_BYTES)
 
 /**
- * Gather in `run` the blocks a run from `first` writes (`write_run`):
- * `first`, then the dirty, unheld blocks after it that `scope` takes, of its
- * place in the order and its kind, as far as one request moves and half the
- * cache, while the staging buffer is free and nobody holds `first`. Returns
- * how many, at least 1; a run of two or more is held whole and has the
+ * Gather the blocks a run from `first` writes (`write_run`): `first`, then
+ * the dirty, unheld blocks after it that `scope` takes, of its place in the
+ * order and its kind, as far as one request moves and half the cache, while
+ * the staging buffer is free and nobody holds `first`. Returns how many, at
+ * least 1; a run of two or more is in `run_held`, held whole, and has the
  * staging buffer, all in one step under `cache_spin`, so that no reader
- * takes one of its blocks between the look and the hold.
+ * takes one of its blocks between the look and the hold. A run of one
+ * leaves `run_held` alone, since a write nested in another run's request,
+ * as a loop device's is, finds the staging buffer taken and writes alone.
  */
-static int run_gather(struct bbuf *first, struct bbuf **run, const struct sync_scope *scope)
+static int run_gather(struct bbuf *first, const struct sync_scope *scope)
 {
     block_device_t *dev = first->dev;
     uint32_t most = block_max_sectors(dev) / BCACHE_BLOCK_SECTORS;
+    const struct bbuf *last = first;
     uint32_t flags;
     int n = 1, i;
 
-    run[0] = first;
     if (most > RUN_BLOCKS) {
         most = RUN_BLOCKS;
     }
@@ -2481,7 +2488,7 @@ static int run_gather(struct bbuf *first, struct bbuf **run, const struct sync_s
     if (run_stage_busy || first->holder != -1 || (follows(first) && way_to(first))) {
         most = 1;
     }
-    while ((uint32_t)n < most && run_stage && run[n - 1]->bytes == BCACHE_BLOCK_BYTES) {
+    while ((uint32_t)n < most && run_stage && last->bytes == BCACHE_BLOCK_BYTES) {
         struct bbuf *b = index_find(dev, first->blk + (uint64_t)n);
 
         if (!b || !b->dirty || b->holder != -1 || b->order != first->order ||
@@ -2489,11 +2496,13 @@ static int run_gather(struct bbuf *first, struct bbuf **run, const struct sync_s
             follows(b) != follows(first) || (follows(b) && way_to(b))) {
             break;
         }
-        run[n++] = b;
+        run_held[0] = first;
+        run_held[n++] = b;
+        last = b;
     }
     if (n > 1) {
         for (i = 0; i < n; i++) {
-            hold(run[i]);
+            hold(run_held[i]);
         }
         run_stage_busy = 1;
     }
@@ -2536,30 +2545,26 @@ static int run_gather(struct bbuf *first, struct bbuf **run, const struct sync_s
 static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
                          const struct sync_scope *scope, struct buffer_wait *met)
 {
-    struct bbuf *run[RUN_BLOCKS];
+    struct bbuf **run = run_held;
     block_device_t *dev = first->dev;
     uint32_t bytes = 0;
     int n, i, rc, held;
 
-    n = run_gather(first, run, scope);
+    n = run_gather(first, scope);
     *last = first->blk;
     if (n == 1) {
         return write_one_met(first, flags, met);
     }
     rc = run_flush_before(run, n) ? order_flush(dev, run, n) : 0;
-    if (rc != 0) {
-        stage_free();
-        for (i = 0; i < n; i++) {
-            let_go(run[i]);
-        }
-        return rc;
+    if (rc == 0 && (dev->flags & BLOCK_WRITES_HALTED)) {
+        rc = -EIO;
     }
-    if (dev->flags & BLOCK_WRITES_HALTED) {
-        stage_free();
+    if (rc != 0) {
         for (i = 0; i < n; i++) {
             let_go(run[i]);
         }
-        return -EIO;
+        stage_free();
+        return rc;
     }
     for (i = 0; i < n; i++) {
         k_memcpy(run_stage + bytes, run[i]->data, run[i]->bytes);
@@ -2568,7 +2573,6 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     held = wb_out();
     rc = block_request_flags(dev, 1, first->blk * BCACHE_BLOCK_SECTORS, bytes / BLOCK_SECTOR_SIZE,
                              run_stage, flags);
-    stage_free();
     wb_back(held);
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), %d blocks kept dirty",
@@ -2584,6 +2588,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     for (i = 0; i < n; i++) {
         let_go(run[i]);
     }
+    stage_free(); /* last: `run` is `run_held`, which the next run fills */
     return rc;
 }
 
@@ -4005,10 +4010,11 @@ static struct bbuf *first_dirty(const block_device_t *dev)
 
 /* The dirty blocks one walk of the dirty buffers gathers for a sync when
  * the heap has no room for a batch of all of them: a walk per run written
- * would read every dirty buffer for every run. This batch is on the stack,
- * and a larger one is the sync's own, since a write through a loop device
- * syncs the device under it from inside the sync. */
-#define SYNC_BATCH       128
+ * would read every dirty buffer for every run. This batch is on the stack
+ * and small, and a larger one is the sync's own, from the heap, since a
+ * write through a loop device syncs the device under it from inside the
+ * sync, on the same stack. */
+#define SYNC_BATCH       16
 /* The most pages a sync asks of the heap for its batch: a reserve run of
  * the heap, which holds 131072 blocks. */
 #define SYNC_BATCH_PAGES 256u
@@ -4414,10 +4420,11 @@ static uint32_t owned_dirty(uint64_t owner)
  *
  * The pass gathers every dirty block in one walk when the heap gives a batch
  * that holds them, since a run writes as many as 256 blocks and a batch of
- * 128 contiguous ones is spent by one run: with tens of thousands dirty, a
- * walk for each run would read every dirty buffer for every run. Without
- * the room it gathers `SYNC_BATCH` blocks a walk. An owner's sync sizes the
- * batch to the owner's blocks, however many its neighbours have dirty.
+ * `SYNC_BATCH` contiguous ones is spent by one run: with tens of thousands
+ * dirty, a walk for each run would read every dirty buffer for every run.
+ * Without the room it gathers `SYNC_BATCH` blocks a walk. An owner's sync
+ * sizes the batch to the owner's blocks, however many its neighbours have
+ * dirty.
  */
 static int sync_pass(block_device_t *dev, int pass, struct sync_scope *scope)
 {
