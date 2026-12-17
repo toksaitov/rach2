@@ -742,6 +742,7 @@ struct virtio_gpu_device {
     /* DMA pages of the commands started and not yet freed, answered or
      * not, which `vgpu_room` bounds. */
     uint32_t held;
+    uint32_t commit_reserved; /* DMA pages promised to commits under the big lock */
     /* One submission's stream in parts at a time, from its first part to
      * the start of its SUBMIT_3D, so that the device joins the parts of one
      * stream alone (`vgpu_cmd_payload`, VGS_TF_PARTS). */

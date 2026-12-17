@@ -2270,6 +2270,79 @@ static void row_scanout(void)
     CHECK(drm_mode_addfb2_ioctl(dev, &f2, &file) == -EINVAL, "ADDFB2 with a modifier is EINVAL");
 }
 
+/** Advance the model's clock through one poll with no new answers. */
+static void commit_room_poll(void)
+{
+    now_ns += VGPU_POLL_NS;
+}
+
+/** Interrupt the commit's wait with a fatal signal. */
+static void commit_room_kill(void)
+{
+    self.sig_pending |= KSIG_BIT(SIGKILL);
+}
+
+/** Return the pages charged by the model after one poll. */
+static void commit_room_answer(void)
+{
+    commit_room_poll();
+    vg->held -= VGPU_HELD_MAX - 2u;
+}
+
+/** A modeset that needs three command pages leaves the plane and CRTC
+ * alone on timeout or SIGKILL, then proceeds when room returns. */
+static void row_commit_room(void)
+{
+    struct drm_mode_modeinfo modes[64];
+    struct drm_mode_crtc set;
+    struct virtio_gpu_object *bo;
+    struct drm_plane_state *old_plane;
+    struct drm_crtc_state *old_crtc;
+    uint32_t handle, before;
+    int64_t start;
+
+    model_reset();
+    CHECK(bind() == 1, "a bind for commit room");
+    (void)get_modes(modes, 64, NULL);
+    bo = dumb(1280, 800, &handle);
+    CHECK(bo != NULL, "a dumb buffer for the modeset");
+    if (!bo) {
+        unbind();
+        return;
+    }
+    k_memset(&set, 0, sizeof(set));
+    set.crtc_id = vg->outputs[0].crtc.base.id;
+    set.fb_id = addfb(handle, 1280, 800);
+    set.set_connectors_ptr = UPTR(&vg->outputs[0].connector.base.id);
+    set.count_connectors = 1;
+    set.mode = modes[0];
+    set.mode_valid = 1;
+    vgpu_reap(vg);
+    old_plane = vg->outputs[0].primary.state;
+    old_crtc = vg->outputs[0].crtc.state;
+    before = gpu.nlog;
+    vg->held += VGPU_HELD_MAX - 2u;
+    sched_on = 1;
+    start = now_ns;
+    wait_step = commit_room_poll;
+    CHECK(drm_mode_setcrtc(dev, &set, &file) == -ETIMEDOUT && now_ns - start == VGPU_WAIT_NS,
+          "two free pages cannot admit the modeset before its deadline");
+    wait_step = commit_room_kill;
+    CHECK(drm_mode_setcrtc(dev, &set, &file) == -EINTR, "SIGKILL ends the wait for room");
+    self.sig_pending &= ~KSIG_BIT(SIGKILL);
+    CHECK(gpu.nlog == before && vg->outputs[0].primary.state == old_plane &&
+              vg->outputs[0].crtc.state == old_crtc && vg->commit_reserved == 0,
+          "both refusals leave the display and its state alone");
+    wait_step = commit_room_answer;
+    CHECK(drm_mode_setcrtc(dev, &set, &file) == 0 && gpu.shown[0].res == bo->res_id &&
+              vg->commit_reserved == 0,
+          "room returning during the wait admits the modeset and returns its reserve");
+    wait_step = NULL;
+    sched_on = 0;
+    drm_gem_object_put(&bo->shmem.base);
+    unbind();
+}
+
 /** Scattered pages: one entry each, past the command's page. */
 static void row_scatter(void)
 {
@@ -2996,10 +3069,15 @@ static void row_revoke_no_unref(void)
     gpu.dev.ops = &pci_ops;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     cpu_table[0].current = &self;
     self.tg = &self_tg;
+    if (argc == 2 && strcmp(argv[1], "--commit-room-only") == 0) {
+        row_commit_room();
+        return failures != 0;
+    }
+    row_commit_room();
     row_bind();
     row_no_edid();
     row_scanout();

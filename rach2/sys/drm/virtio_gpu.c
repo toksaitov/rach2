@@ -1012,7 +1012,7 @@ static void kick_ctrl(struct virtio_gpu_device *vg, int sleepable)
     }
 }
 
-static int32_t room_wait(struct virtio_gpu_device *vg, int killable, int64_t until);
+static int32_t room_wait(struct virtio_gpu_device *vg, uint32_t limit, int killable, int64_t until);
 
 /**
  * Free each object on the device's list, oldest first, until it is empty;
@@ -1035,7 +1035,7 @@ void vgpu_frees_run(struct virtio_gpu_device *vg, int64_t until, int killable)
     drm_dev_get(&vg->drm);
     vg->freeing++;
     for (;;) {
-        if (vg->frees && room_wait(vg, killable, until) != 0) {
+        if (vg->frees && room_wait(vg, VGPU_HELD_MAX, killable, until) != 0) {
             break;
         }
         flags = spin_lock_irqsave(&vg->lock);
@@ -1232,14 +1232,24 @@ static int unrefs_awaited(struct virtio_gpu_device *vg)
     return vg->unrefs && !vg->reaping;
 }
 
-/** Whether the commands started and not yet freed hold fewer pages than
- * VGPU_HELD_MAX, an answer waits to be reaped, or the device has died; a
- * wait's condition. */
+/* The device and the exclusive page limit of a wait for room. */
+struct vgpu_room_wait {
+    struct virtio_gpu_device *vg;
+    uint32_t limit;
+};
+
+/** Whether there is room after counting the pages reserved by commits. */
+static int room_available(const struct vgpu_room_wait *w)
+{
+    return w->vg->held + w->vg->commit_reserved < w->limit;
+}
+
+/** Whether there is room, an answer to reap, or the device has died. */
 static int held_low(void *arg)
 {
-    struct virtio_gpu_device *vg = (struct virtio_gpu_device *)arg;
+    const struct vgpu_room_wait *w = (const struct vgpu_room_wait *)arg;
 
-    return vg->dead || answers_waiting(vg) || vg->held < VGPU_HELD_MAX;
+    return w->vg->dead || answers_waiting(w->vg) || room_available(w);
 }
 
 /**
@@ -1248,26 +1258,29 @@ static int held_low(void *arg)
  * program's exit frees every buffer it made, each with a DETACH and an
  * UNREF, and piglit's arb_internalformat_query2 makes thousands, which took
  * the whole pool and made the next allocation fail. So a sender that may
- * sleep reaps, and sleeps on the answers, until fewer than VGPU_HELD_MAX
- * pages are held, as Linux's sender sleeps for room in the queue. The sleep
+ * sleep reaps, and sleeps on the answers, while the held and reserved pages
+ * reach `limit`, as Linux's sender sleeps for room in the queue. The sleep
  * polls the queues every 10 ms, for a device without interrupts, and ends
  * when the device dies or the sender may no longer wait (`vgpu_may_wait`),
  * with `killable` at SIGKILL, and once `until` of dma_fence_now's clock has
  * passed, since a device that has stopped answering would hold the sender
  * for ever. 0, -EINTR when SIGKILL ended it, or -ETIMEDOUT at `until`.
  */
-static int32_t room_wait(struct virtio_gpu_device *vg, int killable, int64_t until)
+static int32_t room_wait(struct virtio_gpu_device *vg, uint32_t limit, int killable, int64_t until)
 {
+    struct vgpu_room_wait w;
     int32_t rc = 0;
     int64_t now, wake;
 
-    if (!vgpu_may_wait(vg) || vg->held < VGPU_HELD_MAX) {
+    w.vg = vg;
+    w.limit = limit;
+    if (!vgpu_may_wait(vg) || room_available(&w)) {
         return 0;
     }
     drm_dev_get(&vg->drm);
     for (;;) {
         vgpu_reap(vg);
-        if (!vgpu_may_wait(vg) || vg->held < VGPU_HELD_MAX) {
+        if (!vgpu_may_wait(vg) || room_available(&w)) {
             break;
         }
         if (killable && vgpu_killed()) {
@@ -1281,7 +1294,7 @@ static int32_t room_wait(struct virtio_gpu_device *vg, int killable, int64_t unt
         }
         wake = until - now < VGPU_POLL_NS ? until : now + VGPU_POLL_NS;
         vgpu_kick(vg);
-        vgpu_sleep(held_low, vg, wake, killable ? "virtio_gpu_queue_ctrl_sgs" : NULL);
+        vgpu_sleep(held_low, &w, wake, killable ? "virtio_gpu_queue_ctrl_sgs" : NULL);
     }
     drm_dev_put(&vg->drm);
     return rc;
@@ -1289,7 +1302,7 @@ static int32_t room_wait(struct virtio_gpu_device *vg, int killable, int64_t unt
 
 int32_t vgpu_room(struct virtio_gpu_device *vg, int killable)
 {
-    return room_wait(vg, killable, VGPU_NEVER);
+    return room_wait(vg, VGPU_HELD_MAX, killable, VGPU_NEVER);
 }
 
 /* What a wait for a command's pages watches: the device, and the pages its
@@ -2246,15 +2259,15 @@ static void backing_forget(struct virtio_gpu_device *vg, struct virtio_gpu_objec
  * The contexts' records of the resource are forgotten: each file's close
  * of its last handle has detached it (`vgpu_obj_close`). A caller that may
  * sleep first waits for room (`vgpu_room`), since an exit frees every
- * buffer of the program at once, and waits for the UNREF's memory while
- * earlier commands hold it. The UNREF of a free that the worker's pass
- * over its list makes (`vgpu_frees_run`), or a reap, goes without a
- * notify, which the pass's or the reap's end makes for all of them, since
- * QEMU stops the processor for each notify while it runs the queue. The
- * UNREF goes without a fence, as Linux's, so that QEMU answers it as soon
- * as it has run it (`vgpu_cmd_unfence`). Without memory for the commands
- * even so, they are freed only after an unplug resets the device and
- * revokes mappings.
+ * buffer of the program at once. A free under the mode lock goes straight
+ * to the bounded allocation for the UNREF, so dropping a framebuffer
+ * cannot hold that lock in the room wait. The worker's frees
+ * (`vgpu_frees_run`) and the reaper's queue UNREFs and notify once at the
+ * end, since QEMU stops the processor while it runs the queue for each
+ * notify. The UNREF goes without a fence, as Linux's, so that QEMU answers
+ * it as soon as it has run it (`vgpu_cmd_unfence`). If allocation fails,
+ * an unplug resets the device and revokes mappings before the object is
+ * freed.
  */
 void vgpu_obj_free(struct drm_gem_object *obj)
 {
@@ -2262,7 +2275,9 @@ void vgpu_obj_free(struct drm_gem_object *obj)
     struct virtio_gpu_device *vg = to_vg(obj->dev);
     struct virtio_gpu_cmd *cmd;
 
-    (void)vgpu_room(vg, 0);
+    if (!mutex_held(&vg->drm.mode_lock)) {
+        (void)vgpu_room(vg, 0);
+    }
     backing_forget(vg, bo);
     vgpu_resource_forget(vg, bo);
     /* The device's pages go before the UNMAP_BLOB or UNREF that lets it
@@ -2861,6 +2876,74 @@ static int damage_merged(const struct drm_plane_state *old, const struct drm_pla
 }
 
 /**
+ * Reserve one page for each possible display command before swapping the
+ * state: up to three for a primary plane, two for a cursor and one for a
+ * CRTC disable. The commit lock keeps other commits off until the reserve
+ * is made. As Linux waits for room in its queues, wait for answers here,
+ * for up to VGPU_WAIT_NS or until SIGKILL. The commit can then fail before
+ * its plane state or events are published. Unplug's shutdown needs no
+ * reserve, since the device will reset and return the pages. Returns 0,
+ * -EINTR, -ETIMEDOUT, -ENODEV or -EBUSY if the caller cannot wait.
+ */
+static int32_t vgpu_commit_prepare(struct drm_atomic_state *state)
+{
+    struct virtio_gpu_device *vg = to_vg(state->dev);
+    struct vgpu_room_wait w;
+    uint32_t pages = 0;
+    int32_t rc;
+    int i;
+
+    if (state->dev->unplugged) {
+        return 0;
+    }
+    for (i = 0; i < DRM_MAX_PLANES; i++) {
+        const struct drm_plane_state *ps = state->planes_new[i];
+
+        if (ps && (ps->crtc || state->planes_old[i]->crtc)) {
+            pages += ps->plane->type == DRM_PLANE_TYPE_CURSOR ? 2 : 3;
+        }
+    }
+    for (i = 0; i < DRM_MAX_CRTCS; i++) {
+        const struct drm_crtc_state *cs = state->crtcs_new[i];
+
+        if (cs && drm_atomic_crtc_needs_modeset(cs) && state->crtcs_old[i]->active) {
+            pages++;
+        }
+    }
+    if (!pages) {
+        return 0;
+    }
+    w.vg = vg;
+    w.limit = VGPU_HELD_MAX - pages + 1;
+    rc = room_wait(vg, w.limit, 1, dma_fence_now() + VGPU_WAIT_NS);
+    if (rc != 0) {
+        return rc;
+    }
+    if (vg->dead || state->dev->unplugged) {
+        return -ENODEV;
+    }
+    if (!room_available(&w)) {
+        return -EBUSY;
+    }
+    vg->commit_reserved += pages;
+    state->commit_pages = pages;
+    return 0;
+}
+
+/** Release the reserve after programming, when the queued commands count
+ * their own pages. The commit lock and the big lock are held. */
+static void vgpu_commit_cleanup(struct drm_atomic_state *state)
+{
+    struct virtio_gpu_device *vg = to_vg(state->dev);
+
+    if (state->commit_pages) {
+        vg->commit_reserved -= state->commit_pages;
+        state->commit_pages = 0;
+        wq_wake_all(&vgpu_wake);
+    }
+}
+
+/**
  * The primary plane's update, Linux's virtio_gpu_primary_plane_update: with
  * no framebuffer or the CRTC off, the scanout shows nothing; otherwise the
  * damaged rectangle of a dumb buffer goes to the host, the scanout is set
@@ -2869,12 +2952,8 @@ static int damage_merged(const struct drm_plane_state *old, const struct drm_pla
  * rectangle is flushed to the screen, unwaited (vgpu_flush). A framebuffer
  * whose object's deferred backing failed after the check (`obj_failed`),
  * while a nonblocking commit waited for its fences, shows nothing too, and
- * goes in no command. The update first waits while the commands in flight
- * hold VGPU_HELD_MAX pages (`vgpu_room`), as Linux's waits for room in the
- * queue for each of its commands: a CRTC without vblanks sends a flip's
- * event at its commit, so a program that flips as fast as the events come
- * would otherwise queue three commands, and a page of the heap for each, as
- * fast as it flips, however slowly the device answers. May sleep.
+ * goes in no command. The commit reserved room for these commands in
+ * `vgpu_commit_prepare`. May sleep.
  */
 static void primary_update(struct drm_plane *plane, struct drm_atomic_state *state)
 {
@@ -2893,7 +2972,6 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
         return;
     }
     vg = o->vg;
-    (void)vgpu_room(vg, 0);
     bo = fb ? vgpu_bo(fb->obj[0]) : NULL;
     if (!fb || !o->crtc.state->active || (bo && obj_failed(bo))) {
         vgpu_set_scanout(vg, o->index, 0, rect_of(0, 0, ps->src_w >> 16, ps->src_h >> 16), 1);
@@ -2933,10 +3011,8 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
  * its resource and hotspot; an unchanged one only moves, with MOVE_CURSOR.
  * Both go on the cursor queue. A framebuffer whose object's deferred
  * backing failed after the check (`obj_failed`) goes as none, with
- * UPDATE_CURSOR at each update, which hides the cursor. The update first
- * waits for room, as the primary plane's does and Linux's
- * virtio_gpu_queue_cursor waits for room in the cursor queue, since a
- * MOVE_CURSOR is not waited for. May sleep.
+ * UPDATE_CURSOR at each update, which hides the cursor. The commit
+ * reserved room for these commands in `vgpu_commit_prepare`. May sleep.
  */
 static void cursor_update(struct drm_plane *plane, struct drm_atomic_state *state)
 {
@@ -2953,7 +3029,6 @@ static void cursor_update(struct drm_plane *plane, struct drm_atomic_state *stat
         return;
     }
     vg = o->vg;
-    (void)vgpu_room(vg, 0);
     update = ps->fb != old->fb;
     if (bo && obj_failed(bo)) {
         bo = NULL;
@@ -3139,6 +3214,8 @@ static int32_t modeset_init(struct virtio_gpu_device *vg)
     mc->fb_dirty = 1;
     mc->fb_modifiers_not_supported = 1;
     mc->fb_create = vgpu_fb_create;
+    mc->commit_prepare = vgpu_commit_prepare;
+    mc->commit_cleanup = vgpu_commit_cleanup;
     rc = drm_mode_config_init(&vg->drm);
     for (i = 0; rc == 0 && i < vg->num_scanouts; i++) {
         rc = output_init(vg, i);

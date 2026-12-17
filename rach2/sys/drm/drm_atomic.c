@@ -1415,6 +1415,9 @@ static void commit_tail(struct drm_atomic_state *state)
     commit_disables(state);
     commit_planes(state);
     commit_enables(state);
+    if (dev->mode_config.commit_cleanup) {
+        dev->mode_config.commit_cleanup(state);
+    }
     commit_signal(state);
     drm_dev_pm_put(dev);
     /* The objects own the new states now; the commit owns the old ones. */
@@ -2071,6 +2074,7 @@ static void work_queue(struct commit_work *w, struct drm_atomic_state *state)
     uint32_t flags;
 
     w->state = *state;
+    state->commit_pages = 0;
     k_memset(state->planes_old, 0, sizeof(state->planes_old));
     k_memset(state->planes_new, 0, sizeof(state->planes_new));
     k_memset(state->crtcs_old, 0, sizeof(state->crtcs_old));
@@ -2408,10 +2412,15 @@ int32_t drm_atomic_helper_commit(struct drm_device *dev, struct drm_atomic_state
         return rc;
     }
     /* Linux waits before the swap for a blocking commit. */
-    if (!w && (rc = wait_for_fences(state, 1)) != 0) {
-        return rc;
+    if (!w) {
+        rc = wait_for_fences(state, 1);
     }
-    rc = setup_flips(state);
+    if (rc == 0) {
+        rc = setup_flips(state);
+    }
+    if (rc == 0 && dev->mode_config.commit_prepare) {
+        rc = dev->mode_config.commit_prepare(state);
+    }
     if (rc != 0) {
         kfree(w);
         return rc;
