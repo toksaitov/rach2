@@ -22,11 +22,12 @@
  * listmount, so the statters do not call them.
  *
  * The count of mounts each mounter makes is `rounds=N`, 3000 by default; a
- * forced run gives more, and the first mounter prints the count of all at
- * each 20000th of its own. `pause_us=N`, 0 by default, has each mounter
- * sleep N microseconds after each mount, so that a run of many minutes stays
- * within the 32 MiB of console etude keeps, since the kernel logs every
- * mount and unmount at the serial port.
+ * forced run gives more. The first mounter reports the count of all, as
+ * etude's progress of the witness `mounts`, at each 2000th of its own, so
+ * that a long run shows it goes on. `pause_us=N`, 0 by default, has each
+ * mounter sleep N microseconds after each mount, so that a run of many
+ * minutes stays within the 32 MiB of console etude keeps, since the kernel
+ * logs every mount and unmount at the serial port.
  *
  * It works in a mount namespace of its own, made private, under a tmpfs of
  * the namespace's own at /tmp, so that it makes and removes nothing on the
@@ -199,8 +200,8 @@ static void mounter(int k, long rounds, long pause_us)
             /* interval: a forced run's mounts, paced to the console's room */
             usleep((useconds_t)pause_us);
         }
-        if (k == 0 && (i + 1) % 20000 == 0) {
-            printf("devptsracemusl: progress: %ld mounts\n", sh->mounts);
+        if (k == 0 && (i + 1) % 2000 == 0) {
+            report_progress("mounts", (int)sh->mounts);
         }
     }
     __sync_fetch_and_add(&sh->done, 1);
