@@ -16,6 +16,20 @@ let
   # It never writes the networks it read from the GNU root's file.
   state = "/var/lib/rach2-wifi";
   own = "${state}/wlan0.conf";
+  # 2.12 stops trying for good when it selects again the access point that
+  # just failed, unless it scans whenever it started no new attempt;
+  # vendor/hostap/Readme.md of Rach2 says how. This is that directory's patch,
+  # written out because the module names nothing outside itself.
+  wpa_supplicant = pkgs.wpa_supplicant.overrideAttrs (old: {
+    pname = "rach2-wpa_supplicant";
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace wpa_supplicant/wpa_supplicant.c --replace-fail \
+        'if (count == 1 && wpa_supplicant_fast_associate(wpa_s) == 1)' \
+        'if (count == 1 && wpa_supplicant_fast_associate(wpa_s) == 1 &&
+            (radio_work_pending(wpa_s, "sme-connect") ||
+             radio_work_pending(wpa_s, "connect")))'
+    '';
+  });
 in
 {
   systemd.services.rach2-wifi = {
@@ -27,7 +41,7 @@ in
       pkgs.coreutils
       pkgs.gnugrep
       pkgs.util-linux
-      pkgs.wpa_supplicant
+      wpa_supplicant
     ];
     # The kernel makes wlan0 at boot, so a machine without one has no radio.
     unitConfig.ConditionPathExists = "/sys/class/net/wlan0";
@@ -65,7 +79,7 @@ in
   # this system's file names and the GNU root's names as /var/run, the same
   # directory here, and where wifi(1) looks; NixOS's wpa_cli looks in its
   # subdirectory control unless given `-p /run/wpa_supplicant`.
-  environment.systemPackages = [ pkgs.wpa_supplicant ];
+  environment.systemPackages = [ wpa_supplicant ];
 
   networking.dhcpcd = {
     # No unit waits for an address: a machine away from every network starts
