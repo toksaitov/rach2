@@ -84,8 +84,8 @@ beside its old place, and removes it.
 The next start after a move cut short goes by the marks that
 .Nm
 leaves in the stage: it begins the move again when the copy was not in
-place, and otherwise ends it, with the old directory removed if the two
-are still the same.
+place, and otherwise ends it, with the old directory, or what is left of
+it, removed if the copy has every file of it with the same contents.
 If either was used in between, both stay, and
 .Nm
 asks for one of them to be removed.
@@ -93,8 +93,8 @@ A directory that has such a name but not the marks stays as it is.
 A moved directory must meet the third requirement above at its new place,
 where a relative link in it may lead elsewhere; one that does not is put
 back, and the refusal changes nothing.
-So is one that changed while it was copied, and one whose parent directory
-the user may not write is not moved.
+One that changed while it was copied stays at its old place, and so does
+one whose parent directory the user may not write.
 One start at a time moves the directory; another waits for it.
 When
 .Pa ~/.steam/steam ,
