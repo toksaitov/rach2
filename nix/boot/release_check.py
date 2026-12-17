@@ -29,8 +29,9 @@ Usage: python3 -I nix/boot/release_check.py [--real] [--keep] [--patient] [CASE 
 The cases are the functions below named case_*, all by default; `--list`
 names them. Output, exit status and needs are check.py's, with git, perl,
 ssh, and a kernel that gives an ordinary user a mount namespace; --real also
-needs Nix, the whole GNU build and 120 GiB of disk. A case takes two local
-ports that the system picks, one of TCP and one of UDP. `--patient` leaves the
+needs Nix, the whole GNU build and 120 GiB of disk. A case takes a free local
+port for the machine's SSH, with --real one more for the native cases' echo
+peer, and a UDP port that the system picks. `--patient` leaves the
 end of a machine that does not answer to whoever runs the script; the release
 itself still gives a boot and its checks ten minutes each.
 """
@@ -39,6 +40,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -283,7 +285,7 @@ exec unshare -rm sh -c 'mount --bind /usr/bin/ssh @WORK@/ssh.real &&
     "tools/flow/machines": """release full wsl
 lenovo target /var/native
 lenovo peer @PEER@
-lenovo echo-port 55090
+lenovo echo-port @ECHO@
 lenovo network 10.0.2.15/24
 lenovo interface eth0
 lenovo gateway 10.0.2.2
@@ -418,10 +420,19 @@ class RealMachine(check.Machine):
 
 
 def free_port():
-    """A local TCP port that nothing listens on."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A TCP and UDP port that nothing holds, below those the kernel gives to
+    outgoing connections, one of which could take it before its use."""
+    with open("/proc/sys/net/ipv4/ip_local_port_range", encoding="ascii") as f:
+        low = int(f.read().split()[0])
+    while True:
+        port = random.randrange(10000, low)
+        with socket.socket() as t, socket.socket(type=socket.SOCK_DGRAM) as u:
+            try:
+                t.bind(("", port))
+                u.bind(("", port))
+                return port
+            except OSError:
+                continue
 
 
 def station():
@@ -774,13 +785,14 @@ class RealRelease(Release):
     def __init__(self, work, patient, select, top):
         self.top = top
         self.mac = station()
+        self.echo = free_port()
         super().__init__(work, patient, select)
 
     def fill(self, text):
         # A guest behind QEMU's network reaches the host at its own address.
         peer = re.search(r" src (\S+)", run("ip", "route", "get", "1.1.1.1")).group(1)
         return super().fill(text).replace("@TOP@", self.top).replace("@REPO@", REPO).replace(
-            "@PEER@", peer)
+            "@PEER@", peer).replace("@ECHO@", str(self.echo))
 
     def machine(self):
         return RealMachine(self.work, self.port, self.top + "/base.disk")
