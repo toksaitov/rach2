@@ -14,7 +14,7 @@ The prefix is `~/.local/share/rach2/games/ID`, or the directory `--prefix` names
 
 ## Results
 
-A prefix made by the GNU root's launcher and Proton, copied into an account's home on this system, ran the games suite's Direct3D 9 probe through `rach2-game`, on Rach2 in QEMU: the probe drew its triangle with WineD3D on llvmpipe and read it back correct. The first start took 24 s, with Wine's one update of the prefix (see Limits), and the next 5 s. The prefix's 1,335 links were the same after each. [The record](../../../dev-log/92-apps/games-results.md) has the prefix's contents, the runs and pictures of the window.
+A prefix made by the GNU root's launcher and Proton, copied into an account's home on this system, ran the games suite's Direct3D 9 probe through `rach2-game`, on Rach2 in QEMU: the probe drew its triangle with WineD3D on llvmpipe and read it back correct. The first start took 24 s, with Wine's one update of the prefix (see Limits), and the next 5 s. The prefix's 1,335 links were the same after each. `window.exe` drew the same triangle in a window of its own in the account's desktop, and `window.sh` ran it as that account in a copy of the prefix, on a desktop of its own, in 57 s with the copy. [The record](../../../dev-log/92-apps/games-results.md) has the prefix's contents, the runs and pictures of the window.
 
 ## Sources and license
 
@@ -36,7 +36,7 @@ The first start after a prefix was used on the other system runs Wine's update o
 
 `--umu` is absent: the system has no umu-launcher and no Steam Linux Runtime, and the launcher stops with `rach2-game: missing umu-run`, status 2. The program's `/opt` holds Proton alone.
 
-The module adds 17 store paths, 1,668 MiB, to the Lenovo's generation: Proton's tree is 1,531 MiB and Python 3.13 129 MiB. A build also downloads the 541 MiB release archive and the three source archives, which the generation does not keep.
+The module adds 17 store paths, 1,668 MiB, to the Lenovo's generation: Proton's tree is 1,531 MiB and Python 3.13 129 MiB. It also replaces 15 of the generation's own paths, 18 MiB, among them `etc`, `system-path` and the units that name them. A build also downloads the 541 MiB release archive and the three source archives, which the generation does not keep.
 
 ## Tests
 
@@ -50,3 +50,9 @@ sh $t login
 ```
 
 Copy a prefix into `/home/test/.local/share/rach2/games/1` with `sh $t ssh` as root, give it to `test`, and start a Windows program with `sh $t app rach2-game --id 1 PROGRAM`. The games suite's probes, `tests/system/games/*probe.c`, print their verdict to the file `PROBE_OUT` names.
+
+`window.exe`, from `window.c`, is the small Windows program of the proof on a machine. `nix-build nix/apps/games/window.nix` builds it with nixpkgs' MinGW for x86-64, as a GUI program, so that Wine opens no console for it. It draws a triangle with Direct3D 9, reads it back, prints `window: draw OK` or `window: draw WRONG`, and shows the frame in its window for 20 s; `window.exe SECONDS OUTPUT` sets the time and writes the lines to OUTPUT, a Windows path. `window.sh` runs it as an account, in a copy of a prefix, on a headless labwc of its own, and keeps the verdict and a picture of that desktop; its header gives the usage. On a machine, as root:
+
+```sh
+sh -s test PREFIX /nix/store/...-rach2-window/window.exe /tmp/window < nix/apps/games/window.sh
+```
