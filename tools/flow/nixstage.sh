@@ -19,6 +19,16 @@
 #                   print the journal of the last boot from the root image,
 #                   of a boot since `stage`, read by TOPLEVEL's journalctl
 #
+# On the recovery system, which mounts nothing of the disk by itself:
+#
+#   mount           check and mount on /data the partition labelled `Rach2
+#                   data` of the boot partition's disk, unless one is there
+#
+# On any of the three:
+#
+#   fallback        print the size and the SHA-256 of the kernel in the
+#                   fallback slot, its size read from its ELF header
+#
 # On the new system:
 #
 #   keep            record that the root image is the machine's from now on
@@ -26,12 +36,12 @@
 #   collect         remove the generations that nothing selects, and the store
 #                   paths and the files that nothing needs after a release
 #
-# Every verb but `slot` first checks that /data is a partition of a disk and
-# not a directory of the root, on the GNU root that it is one of the installed
-# root's disk, on recovery that it is one of the boot partition's, and, when
-# `data_spec` in its environment names the partition that release.sh chose, as
-# `spec` printed it then, that /data is that partition; it ends before it
-# writes anything when it is not.
+# Every verb but `slot`, `fallback` and `mount` first checks that /data is a
+# partition of a disk and not a directory of the root, on the GNU root that it
+# is one of the installed root's disk, on recovery that it is one of the boot
+# partition's, and, when `data_spec` in its environment names the partition
+# that release.sh chose, as `spec` printed it then, that /data is that
+# partition; it ends before it writes anything when it is not.
 #
 # `stage` finds in STAGE what release.sh has copied there: `closure`, a line
 # `KIB INODES PATH` for each store path the system needs, `registration`, what
@@ -184,17 +194,81 @@ spec()
     echo "${id% *},${data##*p}"
 }
 
-# slot SIZE: hash what the fallback slot holds, through the runs of sectors
-# that bootctl gives, or the one its first line names.
-slot()
+# runs: set `runs` to the runs of sectors of the fallback slot that bootctl
+# gives, or to the one its first line names. The new system's bootctl is
+# systemd's, and Rach2's is rach2-bootctl there.
+runs()
 {
-    at=$(bootctl status) || fail "bootctl does not read the boot partition"
+    at=$($(command -v rach2-bootctl || echo bootctl) status) || fail "bootctl does not read the boot partition"
     runs=$(echo "$at" | awk '$2 == "fallback:" && $3 == "runs:" { for (i = 4; i <= NF; i++) print $i }')
     [ -n "$runs" ] || runs=$(echo "$at" |
         awk '$2 == "fallback:" && $3 == "first" { sub(",", "", $5); print $5 "+" $6 }')
+    [ -n "$runs" ] || fail "bootctl names no sectors of the fallback slot"
+}
+
+# slot_bytes: print what the fallback slot holds, through `runs`.
+slot_bytes()
+{
     for r in $runs; do
         dd if=/dev/bootpart bs=512 skip="${r%+*}" count="${r#*+}" 2> /dev/null
-    done | head -c "$1" | sha256sum | cut -d ' ' -f 1
+    done
+}
+
+# slot SIZE: hash the first SIZE bytes of the fallback slot.
+slot()
+{
+    runs
+    slot_bytes | head -c "$1" | sha256sum | cut -d ' ' -f 1
+}
+
+# fallback: print the size and the SHA-256 of the kernel in the fallback slot.
+# A kernel's section headers come last in its file, so their end, which its
+# ELF header gives, is its size; a slot that holds no ELF file of either class
+# fails.
+fallback()
+{
+    runs
+    size=$(slot_bytes | head -c 64 | od -An -tu1 -v | awk '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        function le(at, len,   v, i) { v = 0; for (i = len - 1; i >= 0; i--) v = v * 256 + b[at + i]; return v }
+        END {
+            if (n < 64 || b[0] != 127 || b[1] != 69 || b[2] != 76 || b[3] != 70 || b[5] != 1) exit 1
+            if (b[4] == 2) print le(40, 8) + le(58, 2) * le(60, 2)
+            else if (b[4] == 1) print le(32, 4) + le(46, 2) * le(48, 2)
+            else exit 1
+        }') || fail "the fallback slot holds no ELF kernel"
+    echo "$size $(slot_bytes | head -c "$size" | sha256sum | cut -d ' ' -f 1)"
+}
+
+# mount_data: mount on /data the partition labelled `Rach2 data` of the disk
+# whose first partition /dev/bootpart reads, unless a partition is mounted
+# there already, once e2fsck -p has checked it, since a power cut leaves it
+# unclean and recovery mounts nothing by itself; e2fsck's status 1, faults
+# mended, goes on.
+mount_data()
+{
+    recovery || fail "mount is for the recovery system"
+    if awk '$2 == "/data" { found = 1 } END { exit !found }' /proc/mounts; then
+        spec > /dev/null
+        return
+    fi
+    p=''
+    for f in /dev/disk[0-9]*p[0-9]*; do
+        cmp -s -n 65536 "${f%p*}p1" /dev/bootpart || continue
+        [ "$(dd if="$f" bs=1 skip=1144 count=16 2> /dev/null | tr -d '\000')" = "Rach2 data" ] || continue
+        [ -z "$p" ] || fail "$p and $f are both labelled Rach2 data"
+        p=$f
+    done
+    [ -n "$p" ] || fail "no partition of the boot partition's disk is labelled Rach2 data"
+    fsck=/sbin/e2fsck
+    [ -x $fsck ] || fsck=e2fsck
+    $fsck -p "$p" > /dev/null 2>&1
+    case $? in
+        0 | 1) ;;
+        *) fail "e2fsck -p did not mend $p" ;;
+    esac
+    { mkdir -p /data && mount -t ext2 "$p" /data; } || fail "$p would not mount on /data"
+    spec > /dev/null
 }
 
 # settle: end the replacement of damaged paths that a power cut left halfway,
@@ -834,6 +908,8 @@ collect()
 case "${1:-} $#" in
     "spec 1") spec ;;
     "slot 2") slot "$2" ;;
+    "fallback 1") fallback ;;
+    "mount 1") mount_data ;;
     "have 1") have ;;
     "stage 2") stage "$2" ;;
     "restore 1") restore ;;
@@ -841,5 +917,5 @@ case "${1:-} $#" in
     "keep 1") keep ;;
     "accept 1") accept ;;
     "collect 1") collect ;;
-    *) fail "usage: sh -s spec | slot SIZE | have | stage TOPLEVEL | restore | journal TOPLEVEL | keep | accept | collect" ;;
+    *) fail "usage: sh -s spec | slot SIZE | fallback | mount | have | stage TOPLEVEL | restore | journal TOPLEVEL | keep | accept | collect" ;;
 esac
