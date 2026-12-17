@@ -129,7 +129,7 @@
             "audio": "hda",
             "audio_backend": "none"
           },
-          "console": "serial",
+          "console": "virtio",
           "qmp": true,
           "helper": false
         }
@@ -398,7 +398,7 @@
             "audio": "hda",
             "audio_backend": "none"
           },
-          "console": "serial",
+          "console": "virtio",
           "qmp": true,
           "helper": false
         }
