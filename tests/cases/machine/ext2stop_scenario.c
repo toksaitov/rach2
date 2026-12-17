@@ -2,8 +2,10 @@
  * ext2stop_scenario.c: the scenario of machine.ext2stop, an ext2 volume
  * stopped under writes and judged against an orderly shutdown: Rach2's next
  * writable mount and its check first, then the host's e2fsck -fn, then the
- * sentinel files; and of its case rmtree, a volume stopped at the end of an
- * rm -rf of a tree, judged by the next mount's check and by e2fsck.
+ * sentinel files; of its case rmtree, a volume stopped at the end of an
+ * rm -rf of a tree, judged by the next mount's check and by e2fsck; and of
+ * the cases save, holders and dead, which shut a machine down on a disk made
+ * slow, or one whose writes never return.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -1096,6 +1098,289 @@ static int rmtree(struct etude_case *c)
     return lc_finish(&l);
 }
 
+/* The disk's speeds, as QMP's block_set_io_throttle takes them: the bytes and
+ * the writes a second the slow disk does, and one byte a second, at which no
+ * write of a block returns while the case runs. */
+#define SAVE_BPS     24576L
+#define HOLDERS_IOPS 3L
+#define DEAD_BPS     1L
+
+/* The program of the case save: a file of the old text, synced, and a shell
+ * that on SIGTERM saves 128 KiB of the new one over it as an editor does, a
+ * second file, its fsync and a rename. */
+static const char saver_line[] =
+    "echo old > /mnt/s/doc && sync && yes new | head -c 131072 > /dev/shm/new && sh -c 'trap \"cp "
+    "/dev/shm/new /mnt/s/.doc; busybox fsync /mnt/s/.doc; mv /mnt/s/.doc /mnt/s/doc; exit\" TERM; "
+    "echo SAVER\"\"UP; while :; do sleep 1; done' &\r";
+
+/* The look of the next boot of both cases: whether the file is the new text. */
+static const char saved_line[] = "yes new | head -c 131072 | cmp -s - /mnt/s/doc && echo "
+                                 "SAVED\"\"OK; echo SAVED\"\"END\r";
+
+/* The program of the case holders, compiled in the guest: eight processes
+ * that ignore SIGTERM, each writing a mebibyte to a file of its own that has
+ * been removed, syncing it and cutting it to nothing, without pause. A
+ * process killed there ends once its system call and the free of its file
+ * are done. */
+static const char *const holder_lines[] = {
+    "cat > /dev/shm/h.c <<'E'\r",
+    "#include <fcntl.h>\r",
+    "#include <signal.h>\r",
+    "#include <stdio.h>\r",
+    "#include <unistd.h>\r",
+    "static char b[65536];\r",
+    "int main(void) { char n[32]; int i, k, f; signal(SIGTERM, SIG_IGN);\r",
+    "for (k = 0; k < 8; k++) { sprintf(n, \"/mnt/s/h%d\", k);\r",
+    "if ((f = open(n, O_RDWR | O_CREAT, 0644)) < 0 || unlink(n) != 0) return 1;\r",
+    "if (fork() == 0) for (;;) { for (i = 0; i < 16; i++) pwrite(f, b, sizeof(b), i * 65536L);\r",
+    "fsync(f); ftruncate(f, 0); }\r",
+    "close(f); } puts(\"HOLD\" \"ING\"); return 0; }\r",
+    "E\r",
+    NULL};
+/* Then a file of another program's, written and not synced, and the holders. */
+static const char hold_line[] =
+    "tcc -static -o /dev/shm/h /dev/shm/h.c && yes new | head -c 131072 > /mnt/s/doc && "
+    "/dev/shm/h; echo HOLD\"\"END\r";
+
+/* The files of the case dead: four, written with the flusher's turns off, so
+ * that their blocks are still to be written when the disk stops answering;
+ * and, for its second boot, a process in an fsync there by then. */
+static const char dirty_line[] =
+    "echo 0 > /proc/sys/vm/dirty_writeback_centisecs; i=0; while [ $i -lt 4 ]; do yes dead$i | "
+    "head -c 20000 > /mnt/s/d$i || break; i=$((i+1)); done; [ $i -eq 4 ] && echo DIRTY\"\"OK; "
+    "echo DIRTY\"\"END\r";
+static const char stuck_line[] = "busybox fsync /mnt/s/d0 & echo STUCK\"\"UP\r";
+
+/* The request of a power off to init itself, since BusyBox's poweroff syncs
+ * before it signals init, which would leave init nothing to write. */
+static const char off_line[] = "kill -USR2 1\r";
+
+/**
+ * Hold the first disk of boot `b` to `bps` bytes and `iops` writes a second,
+ * 0 for no limit. @return 1 when QEMU took the limit.
+ */
+static int slow(struct lc *l, struct boot *b, long bps, long iops)
+{
+    char args[200], *reply = NULL;
+    enum etude_status st;
+
+    snprintf(args, sizeof(args),
+             "{\"device\":\"ide0-hd0\",\"bps\":0,\"bps_rd\":0,\"bps_wr\":%ld,\"iops\":0,"
+             "\"iops_rd\":0,\"iops_wr\":%ld}",
+             bps, iops);
+    st = etude_qmp(b->m, "block_set_io_throttle", args, &reply);
+    free(reply);
+    if (st != ETUDE_OK)
+        lc_halt(l, st, "block_set_io_throttle");
+    return st == ETUDE_OK;
+}
+
+/**
+ * Make the volume of disk `stop`, boot `machine` and mount the volume there.
+ * Assertions PREFIX-volume and PREFIX-mounted. @return 1 when it is mounted.
+ */
+static int ready(struct lc *l, const char *machine, const char *prefix, struct boot *b)
+{
+    static const char *const disks[] = {"stop", NULL};
+    char line[160], id[48];
+
+    snprintf(id, sizeof(id), "%s-volume", prefix);
+    lc_assert(l, id, make_volume(l, "stop"), "mkmbr or mke2fs did not exit 0");
+    if (!lc_ok(l) || !start(l, machine, disks, b))
+        return 0;
+    snprintf(line, sizeof(line), "mkdir -p /mnt/s && mount -t ext2 /dev/disk0p1%s", mount_tail);
+    snprintf(id, sizeof(id), "%s-mounted", prefix);
+    expect(l, b, line, "MOUNTEND", id, "/dev/disk0p1 /mnt/s ext2 rw,relatime,errors=continue 0 0");
+    return lc_ok(l);
+}
+
+/** Print the records of a shutdown in the console's window `w`, whose times
+ * are for the record and judged by nothing. */
+static void print_records(const char *prefix, const char *w)
+{
+    static const char *const keys[] = {"_PTS(5) run", "shutdown: ", "ata: ", NULL};
+    const char *p;
+    char line[200];
+    int i;
+
+    for (p = w; p != NULL && *p != '\0'; p += strcspn(p, "\n"), p += *p == '\n') {
+        snprintf(line, sizeof(line), "%.*s", (int)strcspn(p, "\r\n"), p);
+        for (i = 0; keys[i] != NULL; i++)
+            if (strstr(line, keys[i]) != NULL) {
+                printf("ext2stop: %s: %s\n", prefix, line);
+                break;
+            }
+    }
+}
+
+/**
+ * Power boot `b` off with the disk slow, and judge the volume: the kernel
+ * unmounted it, its state is 1 and e2fsck -fn exits 0. Assertions
+ * PREFIX-unmounted, PREFIX-valid and PREFIX-e2fsck.
+ */
+static void orderly(struct lc *l, struct boot *b, const char *prefix)
+{
+    char id[48], *w = run(l, b, off_line, "Goodbye");
+
+    print_records(prefix, w);
+    snprintf(id, sizeof(id), "%s-unmounted", prefix);
+    seen(l, w, id, "shutdown: /dev/disk0p1: unmounted");
+    free(w);
+    if (!lc_quit(l, b->m, NULL))
+        return;
+    snprintf(id, sizeof(id), "%s-valid", prefix);
+    state(l, "stop", id, 1);
+    snprintf(id, sizeof(id), "%s.e2fsck", prefix);
+    if (lc_step(l, "judge"))
+        judge(l, "stop", id, NULL, 0, NULL);
+}
+
+/**
+ * Boot once more with the disk at full speed, mount the volume, which needs
+ * no check, and find the file doc with the new text. Assertions
+ * PREFIX-writable, PREFIX-unchecked and PREFIX-kept.
+ */
+static void look(struct lc *l, const char *prefix)
+{
+    static const char *const disks[] = {"stop", NULL};
+    char line[160], id[48], *w;
+    struct boot b;
+
+    if (!lc_step(l, "check") || !start(l, "check", disks, &b))
+        return;
+    snprintf(line, sizeof(line), "mkdir -p /mnt/s && mount -t ext2 /dev/disk0p1%s", mount_tail);
+    w = run(l, &b, line, "MOUNTEND");
+    snprintf(id, sizeof(id), "%s-writable", prefix);
+    seen(l, w, id, "/dev/disk0p1 /mnt/s ext2 rw,relatime,errors=continue 0 0");
+    snprintf(id, sizeof(id), "%s-unchecked", prefix);
+    if (w != NULL)
+        lc_assert(l, id, strstr(w, "ext2: check: ") == NULL, "the volume was checked");
+    free(w);
+    snprintf(id, sizeof(id), "%s-kept", prefix);
+    expect(l, &b, saved_line, "SAVEDEND", id, "SAVEDOK");
+    free(run(l, &b, "poweroff\r", "Goodbye"));
+    lc_quit(l, b.m, NULL);
+}
+
+/**
+ * The case save: a program that saves a file at SIGTERM, on a disk where the
+ * save takes some six seconds. Init must leave it that time.
+ */
+static int save(struct etude_case *c)
+{
+    static const char *const ids[] = {"save-volume",    "save-mounted", "save-unmounted",
+                                      "save-valid",     "save-e2fsck",  "save-writable",
+                                      "save-unchecked", "save-kept",    NULL};
+    struct boot b;
+    struct lc l;
+
+    lc_begin(&l, c, ids);
+    if (lc_step(&l, "stop") && ready(&l, "stop", "save", &b) && lc_type(&l, b.m, saver_line) &&
+        lc_wait(&l, b.m, "SAVERUP", &b.at, NULL) && slow(&l, &b, SAVE_BPS, 0))
+        orderly(&l, &b, "save");
+    look(&l, "save");
+    return lc_finish(&l);
+}
+
+/**
+ * The case holders: processes that hold removed files and take longer than
+ * fifteen seconds to end after SIGKILL on the slow disk. Init must wait for
+ * their ends: the kernel gives a volume up after ten seconds with a writer
+ * inside, unclean and without a sync, and the file another program wrote
+ * there can be lost with it.
+ */
+static int holders(struct etude_case *c)
+{
+    static const char *const ids[] = {"holders-volume",   "holders-mounted",
+                                      "holders-holding",  "holders-unmounted",
+                                      "holders-valid",    "holders-e2fsck",
+                                      "holders-writable", "holders-unchecked",
+                                      "holders-kept",     NULL};
+    struct boot b;
+    struct lc l;
+    int i, ok;
+
+    lc_begin(&l, c, ids);
+    if (lc_step(&l, "stop") && ready(&l, "stop", "holders", &b)) {
+        for (i = 0, ok = 1; ok && holder_lines[i] != NULL; i++)
+            ok = lc_type(&l, b.m, holder_lines[i]);
+        expect(&l, &b, hold_line, "HOLDEND", "holders-holding", "HOLDING");
+        if (lc_ok(&l) && slow(&l, &b, 0, HOLDERS_IOPS))
+            orderly(&l, &b, "holders");
+    }
+    look(&l, "holders");
+    return lc_finish(&l);
+}
+
+/* The transfers the disk's driver may give up in init's own part of the
+ * shutdown, at thirty seconds each: init's limit is forty. */
+#define DEAD_LATE 1
+
+/**
+ * One boot of the case dead: the dirty files written, with `stuck` a process
+ * in an fsync of one, the disk dead, and the power off, which must reach the
+ * kernel's goodbye with at most DEAD_LATE transfers given up before the
+ * kernel's own part. Assertions MACHINE-volume, -mounted, -dirty, -bounded
+ * and -stopped.
+ */
+static void dead_boot(struct lc *l, const char *machine, int stuck)
+{
+    char id[48], why[120], *w, *p, *end;
+    struct boot b;
+    uint64_t from;
+    int late = 0;
+
+    if (!lc_step(l, machine) || !ready(l, machine, machine, &b))
+        return;
+    snprintf(id, sizeof(id), "%s-dirty", machine);
+    expect(l, &b, dirty_line, "DIRTYEND", id, "DIRTYOK");
+    if (!lc_ok(l) || !slow(l, &b, DEAD_BPS, 0))
+        return;
+    if (stuck)
+        free(run(l, &b, stuck_line, "STUCKUP"));
+    from = b.at;
+    snprintf(id, sizeof(id), "%s-stopped", machine);
+    if (!lc_type(l, b.m, off_line) || !lc_wait(l, b.m, "Goodbye", &b.at, id) ||
+        (w = window(l, b.console, from, b.at)) == NULL)
+        return;
+    print_records(machine, w);
+    end = strstr(w, "\\_PTS(5) run");
+    for (p = w; end != NULL && (p = strstr(p, ": no answer in ")) != NULL && p < end; p++)
+        late++;
+    printf("ext2stop: %s: %d transfers given up before the kernel's shutdown\n", machine, late);
+    snprintf(why, sizeof(why), "init's part saw %d transfers given up, %s", late,
+             end != NULL ? "more than its limit allows" : "and the kernel's never began");
+    snprintf(id, sizeof(id), "%s-bounded", machine);
+    lc_assert(l, id, end != NULL && late <= DEAD_LATE, why);
+    free(w);
+    lc_quit(l, b.m, NULL);
+}
+
+/**
+ * The case dead: a disk whose writes never return, under files still to be
+ * written alone, and with a process in an fsync there.
+ */
+static int dead(struct etude_case *c)
+{
+    static const char *const ids[] = {"idle-volume",
+                                      "idle-mounted",
+                                      "idle-dirty",
+                                      "idle-bounded",
+                                      "idle-stopped",
+                                      "stuck-volume",
+                                      "stuck-mounted",
+                                      "stuck-dirty",
+                                      "stuck-bounded",
+                                      "stuck-stopped",
+                                      NULL};
+    struct lc l;
+
+    lc_begin(&l, c, ids);
+    dead_boot(&l, "idle", 0);
+    dead_boot(&l, "stuck", 1);
+    return lc_finish(&l);
+}
+
 /** Give the last part of the attempt's case identity. */
 static const char *case_name(struct etude_case *c)
 {
@@ -1121,6 +1406,12 @@ int etude_scenario(struct etude_case *c)
 
     if (strcmp(case_name(c), "rmtree") == 0)
         return rmtree(c);
+    if (strcmp(case_name(c), "save") == 0)
+        return save(c);
+    if (strcmp(case_name(c), "holders") == 0)
+        return holders(c);
+    if (strcmp(case_name(c), "dead") == 0)
+        return dead(c);
     lc_begin(&l, c, ids);
     control(&l, kept);
     stop(&l, held);

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.ext2stop",
-  "summary": "An ext2 volume stopped under writes, judged by Rach2's next writable mount and its check first, then the host's e2fsck -fn and the sentinel files, against the same volume powered off in order, and one stopped at the end of an rm -rf of a tree, judged by the next mount's check and e2fsck; the program is tests/cases/machine/ext2stop_scenario.c",
+  "summary": "An ext2 volume stopped under writes, judged by Rach2's next writable mount and its check first, then the host's e2fsck -fn and the sentinel files, against the same volume powered off in order, and one stopped at the end of an rm -rf of a tree, judged by the next mount's check and e2fsck; and a power off on a slow disk, under a program that saves a file at SIGTERM and under processes that hold removed files, and on a disk whose writes never return; the program is tests/cases/machine/ext2stop_scenario.c",
   "cases": [
     {
       "case_id": "machine.ext2stop.writes",
@@ -737,6 +737,850 @@
         "plan": "none",
         "class": "disk",
         "reason": "the case stops a machine in the middle of a removal on a disk of its own and checks the disk on the host after, which the installed machine's disk cannot be"
+      }
+    },
+    {
+      "case_id": "machine.ext2stop.save",
+      "behavior": "A program that saves 128 KiB over a file when SIGTERM reaches it, as an editor does, a second file, its fsync and a rename, on a disk held to 24 KiB of writes a second, has its save whole after a power off asked of init: init leaves the processes the time while the disk is at work, the volume is unmounted clean, and the next boot finds the new text",
+      "units": [
+        "utils/init.c",
+        "rach2/kernel.c",
+        "ext2",
+        "rach2/sys/fs/ext2.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "volume_mib": 64,
+          "file_bytes": 131072,
+          "write_bytes_per_second": 24576
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "ext2stop_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "image-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the machines and removes the disks, which it keeps after a failure"
+      },
+      "steps": [
+        {
+          "step_id": "stop",
+          "stage": "execute",
+          "machine": "stop",
+          "does": "write the stop disk's MBR with mkmbr and make its 64 MiB ext2 volume with mke2fs, as the case writes makes it, boot os-real from its RAM image, log in as root, mount the volume, write and sync the old file, start the program, slow the disk with QMP's block_set_io_throttle, signal init to power off and end the machine after the kernel's goodbye"
+        },
+        {
+          "step_id": "judge",
+          "stage": "execute",
+          "does": "run e2fsck -fn on the volume, in the image helper machine"
+        },
+        {
+          "step_id": "check",
+          "stage": "execute",
+          "machine": "check",
+          "does": "boot with the disk at full speed, mount the volume, compare the file with the new text, and power off"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "stop",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "os-real",
+            "disks": [
+              {
+                "name": "stop",
+                "bus": "ide",
+                "size_bytes": 68157440
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": []
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        },
+        {
+          "machine_id": "check",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "os-real",
+            "disks": [
+              {
+                "name": "stop",
+                "bus": "ide",
+                "size_bytes": 68157440
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": []
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        },
+        {
+          "machine_id": "image-helper",
+          "qemu": {
+            "kernel": "image-kernel",
+            "initrd": "image-tools",
+            "disks": [
+              {
+                "name": "image-disk",
+                "bus": "ide",
+                "size_bytes": 512
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.rescue"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": true
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "save-volume",
+          "checks": "mkmbr and mke2fs make the stop disk's volume, each exiting 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "save-mounted",
+          "checks": "/proc/mounts has /dev/disk0p1 /mnt/s ext2 rw,relatime,errors=continue 0 0, a mount that writes back",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "save-unmounted",
+          "checks": "the shutdown says shutdown: /dev/disk0p1: unmounted before the kernel's goodbye",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "save-valid",
+          "checks": "the superblock's state is 1, unmounted cleanly",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "save-e2fsck",
+          "checks": "e2fsck -fn exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "save-writable",
+          "checks": "the next boot mounts the volume as /dev/disk0p1 /mnt/s ext2 rw,relatime,errors=continue 0 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "save-unchecked",
+          "checks": "the kernel does not check the volume at that mount",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "save-kept",
+          "checks": "the file is byte for byte the 128 KiB of the new text",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 3
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1800000000,
+          "ceiling_us": 5400000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2400000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 1000,
+        "cpu_ceiling_millis": 1000,
+        "memory_bytes": 1610612736,
+        "disk_bytes": 402653184,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "os-real",
+          "node": "images/os-real.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "mkmbr",
+          "node": "tools/image/mkmbr",
+          "per_architecture": false
+        },
+        {
+          "name": "ext2stop_scenario",
+          "node": "tests/cases/machine/ext2stop_scenario",
+          "per_architecture": false
+        },
+        {
+          "name": "image-kernel",
+          "node": "rach2-recovery/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "image-tools",
+          "node": "images/etude-image.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "disk",
+        "reason": "the case slows a disk of its own through QEMU, which the installed machine's disk cannot be"
+      }
+    },
+    {
+      "case_id": "machine.ext2stop.holders",
+      "behavior": "A power off asked of init under eight processes that ignore SIGTERM and write, sync and cut removed files without pause, on a disk that does three writes a second, leaves the volume unmounted clean, and a file another program wrote there before it, not synced, is whole at the next boot: init waits for the ends of the processes, which need more than fifteen seconds after SIGKILL, and syncs",
+      "units": [
+        "utils/init.c",
+        "rach2/kernel.c",
+        "ext2",
+        "rach2/sys/fs/ext2.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "volume_mib": 64,
+          "holders": 8,
+          "held_bytes": 1048576,
+          "file_bytes": 131072,
+          "writes_per_second": 3
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "ext2stop_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "image-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the machines and removes the disks, which it keeps after a failure"
+      },
+      "steps": [
+        {
+          "step_id": "stop",
+          "stage": "execute",
+          "machine": "stop",
+          "does": "write the stop disk's MBR with mkmbr and make its 64 MiB ext2 volume with mke2fs, as the case writes makes it, boot os-real from its RAM image, log in as root, mount the volume, compile the holders with tcc, write a file without a sync, start the holders, slow the disk with QMP's block_set_io_throttle, signal init to power off and end the machine after the kernel's goodbye"
+        },
+        {
+          "step_id": "judge",
+          "stage": "execute",
+          "does": "run e2fsck -fn on the volume, in the image helper machine"
+        },
+        {
+          "step_id": "check",
+          "stage": "execute",
+          "machine": "check",
+          "does": "boot with the disk at full speed, mount the volume, compare the file with the new text, and power off"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "stop",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "os-real",
+            "disks": [
+              {
+                "name": "stop",
+                "bus": "ide",
+                "size_bytes": 68157440
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": []
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        },
+        {
+          "machine_id": "check",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "os-real",
+            "disks": [
+              {
+                "name": "stop",
+                "bus": "ide",
+                "size_bytes": 68157440
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": []
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        },
+        {
+          "machine_id": "image-helper",
+          "qemu": {
+            "kernel": "image-kernel",
+            "initrd": "image-tools",
+            "disks": [
+              {
+                "name": "image-disk",
+                "bus": "ide",
+                "size_bytes": 512
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.rescue"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": true
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "holders-volume",
+          "checks": "mkmbr and mke2fs make the stop disk's volume, each exiting 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "holders-mounted",
+          "checks": "/proc/mounts has /dev/disk0p1 /mnt/s ext2 rw,relatime,errors=continue 0 0, a mount that writes back",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "holders-holding",
+          "checks": "the program of the holders compiles, the other file is written, and the program makes and removes its eight files and starts the eight processes",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "holders-unmounted",
+          "checks": "the shutdown says shutdown: /dev/disk0p1: unmounted before the kernel's goodbye",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "holders-valid",
+          "checks": "the superblock's state is 1, unmounted cleanly",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "holders-e2fsck",
+          "checks": "e2fsck -fn exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "holders-writable",
+          "checks": "the next boot mounts the volume as /dev/disk0p1 /mnt/s ext2 rw,relatime,errors=continue 0 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "holders-unchecked",
+          "checks": "the kernel does not check the volume at that mount",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "holders-kept",
+          "checks": "the file is byte for byte the 128 KiB of the new text",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 3
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1800000000,
+          "ceiling_us": 5400000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2400000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 1000,
+        "cpu_ceiling_millis": 1000,
+        "memory_bytes": 1610612736,
+        "disk_bytes": 402653184,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "os-real",
+          "node": "images/os-real.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "mkmbr",
+          "node": "tools/image/mkmbr",
+          "per_architecture": false
+        },
+        {
+          "name": "ext2stop_scenario",
+          "node": "tests/cases/machine/ext2stop_scenario",
+          "per_architecture": false
+        },
+        {
+          "name": "image-kernel",
+          "node": "rach2-recovery/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "image-tools",
+          "node": "images/etude-image.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "disk",
+        "reason": "the case slows a disk of its own through QEMU, which the installed machine's disk cannot be"
+      }
+    },
+    {
+      "case_id": "machine.ext2stop.dead",
+      "behavior": "A power off asked of init on a disk whose writes never return reaches the kernel's goodbye, with files still to be written there and nothing else, and with a process in an fsync there as well; init's own waits and its sync are over within its limit, whatever is still to be written",
+      "units": [
+        "utils/init.c",
+        "rach2/kernel.c",
+        "ext2",
+        "rach2/sys/fs/ext2.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "volume_mib": 64,
+          "files": 4,
+          "file_bytes": 20000,
+          "write_bytes_per_second": 1
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "ext2stop_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "image-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the machines and removes the disks, which it keeps after a failure"
+      },
+      "steps": [
+        {
+          "step_id": "idle",
+          "stage": "execute",
+          "machine": "idle",
+          "does": "write the stop disk's MBR with mkmbr and make its 64 MiB ext2 volume with mke2fs, as the case writes makes it, boot os-real from its RAM image, log in as root, mount the volume, set /proc/sys/vm/dirty_writeback_centisecs to 0, write four files, hold the disk to one byte of writes a second with QMP's block_set_io_throttle, signal init to power off and end the machine after the kernel's goodbye"
+        },
+        {
+          "step_id": "stuck",
+          "stage": "execute",
+          "machine": "stuck",
+          "does": "the same on a volume made again, with a process started in an fsync of one of the files before the signal"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "idle",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "os-real",
+            "disks": [
+              {
+                "name": "stop",
+                "bus": "ide",
+                "size_bytes": 68157440
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": []
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        },
+        {
+          "machine_id": "stuck",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "os-real",
+            "disks": [
+              {
+                "name": "stop",
+                "bus": "ide",
+                "size_bytes": 68157440
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": []
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        },
+        {
+          "machine_id": "image-helper",
+          "qemu": {
+            "kernel": "image-kernel",
+            "initrd": "image-tools",
+            "disks": [
+              {
+                "name": "image-disk",
+                "bus": "ide",
+                "size_bytes": 512
+              }
+            ],
+            "cpu": "max",
+            "processors": 1,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.rescue"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": true
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "idle-volume",
+          "checks": "mkmbr and mke2fs make the stop disk's volume, each exiting 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "idle-mounted",
+          "checks": "/proc/mounts has /dev/disk0p1 /mnt/s ext2 rw,relatime,errors=continue 0 0, a mount that writes back",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "idle-dirty",
+          "checks": "the flusher's turns are set off and four files are written",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "idle-stopped",
+          "checks": "the kernel says its goodbye with the files still to be written",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "idle-bounded",
+          "checks": "from the request to the kernel's own part, which its record of \\_PTS(5) begins, the disk driver gives up at most one transfer, at thirty seconds each, where a sync with no limit sees two",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "stuck-volume",
+          "checks": "mkmbr and mke2fs make the stop disk's volume, each exiting 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "stuck-mounted",
+          "checks": "/proc/mounts has /dev/disk0p1 /mnt/s ext2 rw,relatime,errors=continue 0 0, a mount that writes back",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "stuck-dirty",
+          "checks": "the flusher's turns are set off and four files are written",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "stuck-stopped",
+          "checks": "the kernel says its goodbye with a process in its fsync as well",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "stuck-bounded",
+          "checks": "from the request to the kernel's own part, which its record of \\_PTS(5) begins, the disk driver gives up at most one transfer, at thirty seconds each, where a sync with no limit sees two",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1800000000,
+          "ceiling_us": 5400000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2400000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 1000,
+        "cpu_ceiling_millis": 1000,
+        "memory_bytes": 1610612736,
+        "disk_bytes": 402653184,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "os-real",
+          "node": "images/os-real.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "mkmbr",
+          "node": "tools/image/mkmbr",
+          "per_architecture": false
+        },
+        {
+          "name": "ext2stop_scenario",
+          "node": "tests/cases/machine/ext2stop_scenario",
+          "per_architecture": false
+        },
+        {
+          "name": "image-kernel",
+          "node": "rach2-recovery/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "image-tools",
+          "node": "images/etude-image.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "disk",
+        "reason": "the case stops a disk of its own through QEMU, which the installed machine's disk cannot be"
       }
     }
   ]
