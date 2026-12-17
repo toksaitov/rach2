@@ -804,8 +804,8 @@ static void open_terminal(struct net_case *u, struct net_boot *b)
     chord(u, b, keys);
 }
 
-/** Type the switch's line in the terminal and dump the screen into the
- * evidence `switch-typed.ppm`. */
+/** Type the switch's line in the terminal, which the probe has seen take
+ * its shell, and dump the screen into the evidence `switch-typed.ppm`. */
 static void type_switch(struct net_case *u, struct net_boot *b)
 {
     type(u, b, switch_line);
