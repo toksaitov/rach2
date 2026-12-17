@@ -1393,6 +1393,7 @@ struct drm_atomic_state {
     uint32_t flags; /* DRM_MODE_ATOMIC_* and DRM_MODE_PAGE_FLIP_* */
     int allow_modeset;
     int legacy_cursor_update;
+    uint32_t commit_pages; /* driver's command pages reserved until programming ends */
     struct drm_plane_state *planes_old[DRM_MAX_PLANES], *planes_new[DRM_MAX_PLANES];
     struct drm_crtc_state *crtcs_old[DRM_MAX_CRTCS], *crtcs_new[DRM_MAX_CRTCS];
     struct drm_connector_state *connectors_old[DRM_MAX_CONNECTORS],
@@ -1426,6 +1427,10 @@ struct drm_atomic_state {
  * (intel_display.c:7262-7280); 0 waits as Linux's
  * drm_atomic_helper_wait_for_fences, a blocking commit interruptibly and
  * a deferred one until every fence has signalled.
+ * `commit_prepare` reserves driver resources before the state is swapped
+ * and returns 0 or -errno. `commit_cleanup` returns them after the
+ * hardware is programmed, including for a deferred commit. Both run under
+ * the commit lock and may sleep.
  */
 struct drm_mode_config {
     uint32_t min_width, max_width, min_height, max_height;
@@ -1460,6 +1465,8 @@ struct drm_mode_config {
     struct drm_property *audio_property;
     int32_t (*atomic_check)(struct drm_device *dev, struct drm_atomic_state *state);
     int32_t (*atomic_commit)(struct drm_device *dev, struct drm_atomic_state *state, int nonblock);
+    int32_t (*commit_prepare)(struct drm_atomic_state *state);
+    void (*commit_cleanup)(struct drm_atomic_state *state);
     int32_t (*fb_create)(struct drm_device *dev, struct drm_framebuffer *fb);
     void (*fb_destroy)(struct drm_framebuffer *fb);
     void (*commit_fence_wait)(struct drm_device *dev, struct dma_fence *fence);

@@ -127,12 +127,20 @@ with
 fails with
 .Er EINVAL .
 .Pp
+A display commit reserves room for its commands before changing plane or
+CRTC state.
+If it is still waiting for room after five seconds, the commit fails with
+.Er ETIMEDOUT .
+A pending
+.Dv SIGKILL
+ends the wait with
+.Er EINTR .
+.Pp
 A commit that shows a buffer copies the damaged part of a dumb buffer to
 the host's resource with
 .Dv VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D ,
 sets the scanout again when the buffer, its source rectangle or the mode
-changed, and flushes the damaged part to the screen, waiting for the
-flush.
+changed, and queues the flush of the damaged part to the screen.
 The damage is the union of the plane's
 .Ql FB_DAMAGE_CLIPS
 inside its source, or the whole source when the buffer or the source
