@@ -1,4 +1,4 @@
-.Dd November 2, 2026
+.Dd December 17, 2026
 .Dt WIFI 1
 .Os
 .Sh NAME
@@ -33,6 +33,18 @@ wpa_supplicant keeps the known networks in
 .Pa /etc/wpa_supplicant/wlan0.conf
 and joins the best of them in range by itself, at boot and after the
 station loses its network.
+.Pp
+On the installed NixOS system systemd runs wpa_supplicant, whose control
+socket is
+.Pa /run/wpa_supplicant/wlan0 ,
+and the Wi-Fi window of
+.Xr rach2-wifi 1
+runs
+.Nm
+for the account at the machine's screen.
+There
+.Cm status
+gives no reason, since wpa_supplicant's events go to the journal.
 .Bl -tag -width Ds
 .It Cm scan
 Scan, and list each network in range once, at its strongest access
@@ -232,6 +244,7 @@ such as
 when wpa_supplicant does not run or the caller is not root, and
 .Ql wifi: Ar name : the network refused the passphrase .
 .Sh SEE ALSO
+.Xr rach2-wifi 1 ,
 .Xr wpa_supplicant.conf 5 ,
 .Xr init 8 ,
 .Xr ndwatch 8 ,

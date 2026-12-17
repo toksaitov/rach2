@@ -6,7 +6,9 @@ rach2-bootctl nix/boot /run/current-system/sw/bin/rach2-bootctl
 rach2-generation nix/boot /run/current-system/sw/bin/rach2-generation
 rach2-language nix/locales /run/current-system/sw/bin/rach2-language
 rach2-profile nix/space /run/current-system/sw/bin/rach2-profile
+rach2-wifi nix/wifi /run/current-system/sw/bin/rach2-wifi
 rdp-cred nix/rdp-server /run/current-system/sw/bin/rdp-cred
 rdpd nix/rdp-server /run/current-system/sw/bin/rdpd
 tailscale nix/tailscale /run/current-system/sw/bin/tailscale
 tailscaled nix/tailscale /run/current-system/sw/bin/tailscaled
+wifi nix/wifi /run/current-system/sw/bin/wifi

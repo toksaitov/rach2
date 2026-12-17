@@ -712,10 +712,12 @@ The modules that every generation imports add these commands, as [nix/commands](
 | `rach2-generation` | `nix/boot` | `/run/current-system/sw/bin/rach2-generation` | [rach2-generation(8)](man8/rach2-generation.8) |
 | `rach2-language` | `nix/locales` | `/run/current-system/sw/bin/rach2-language` | [rach2-language(1)](man1/rach2-language.1) |
 | `rach2-profile` | `nix/space` | `/run/current-system/sw/bin/rach2-profile` | [rach2-profile(1)](man1/rach2-profile.1) |
+| `rach2-wifi` | `nix/wifi` | `/run/current-system/sw/bin/rach2-wifi` | [rach2-wifi(1)](man1/rach2-wifi.1) |
 | `rdp-cred` | `nix/rdp-server` | `/run/current-system/sw/bin/rdp-cred` | [rdp-cred(8)](man8/rdp-cred.8) |
 | `rdpd` | `nix/rdp-server` | `/run/current-system/sw/bin/rdpd` | [rdpd(8)](man8/rdpd.8) |
 | `tailscale` | `nix/tailscale` | `/run/current-system/sw/bin/tailscale` | [tailscale(1)](man1/tailscale.1) |
 | `tailscaled` | `nix/tailscale` | `/run/current-system/sw/bin/tailscaled` | [tailscaled(8)](man8/tailscaled.8) |
+| `wifi` | `nix/wifi` | `/run/current-system/sw/bin/wifi` | [wifi(1)](man1/wifi.1) |
 
 ### Vendors' programs
 
