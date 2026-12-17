@@ -59,7 +59,13 @@
  * and pselect6 after a stop the hold past that, and less than a second past
  * it, where a deadline measured again from the continue would end at least
  * the 2 s hold past it. semtimedop may end up to a tick early, since
- * Linux's counts its timeout in jiffies. A call that returns EINTR is
+ * Linux's counts its timeout in jiffies. One late end is not a fault: a
+ * host that stops the machine for a second makes any call late, whatever
+ * the kernel did. A kernel that measures the deadline from the wrong moment
+ * is late each time, so a call that ends late is made again, three times in
+ * all, and fails when each ends late; a line `restartprobe: take:` gives the
+ * time of each. A call that ends early, or with a wrong result on any take,
+ * fails at once. A call that returns EINTR is
  * judged by its result and the time it wrote, not by when it ended. The
  * probe sets no time limit of its own: a call that never ends is left to
  * etude's bound on the case.
@@ -167,6 +173,8 @@
 #define WAIT_US   (WAIT_S * 1000000L)
 #define HOLD_US   2000000L
 #define MARGIN_US (HOLD_US / 2)
+/* How often a call that ends late is made before it fails. */
+#define TAKES     3
 /* The tick by which Linux's semtimedop may end early. */
 #define JIFFY_US  10000L
 
@@ -786,20 +794,59 @@ static void miss_left(const char *name, int scen, struct ts left)
     }
 }
 
+/** Whether the call `c` writes the time left back to its timeout. */
+static int writes_back(int c)
+{
+    return c == C_PPOLL || c == C_SELECT || c == C_PSELECT;
+}
+
+/** The microseconds after which the timed call `c` ends when it goes on
+ * after the disturbance `scen`. A ppoll, select or pselect6 that a stop cut
+ * short restarts with the time left at the stop, so it ends the stop's hold
+ * past its first deadline. */
+static long due_us(int c, int scen)
+{
+    return WAIT_US + (writes_back(c) && scen == S_STOP ? HOLD_US : 0);
+}
+
+/** Whether the call `c`, which went on after the disturbance `scen`, ended
+ * too long past its deadline. */
+static int late(int c, int scen, const struct record *r)
+{
+    return c < C_UNTIMED && goes_on(c, scen) && micros(r->t0, r->t1) >= due_us(c, scen) + MARGIN_US;
+}
+
+/** Print the time the call `c` took on its take `take`. */
+static void say_take(int c, int scen, int take, const struct record *r)
+{
+    char line[160], num[24];
+
+    line[0] = '\0';
+    append(line, calls[c].name);
+    append(line, " ");
+    append(line, scenario_names[scen]);
+    append(line, ": take ");
+    append(line, decimal(take, num));
+    append(line, " ended after us ");
+    append(line, decimal(micros(r->t0, r->t1), num));
+    append(line, ", Linux ");
+    append(line, decimal(due_us(c, scen), num));
+    probe_line("restartprobe: take: ", line, 0);
+}
+
 /** Check the time the timed call `c` took and the time left it wrote,
- * against Linux's for the disturbance `scen`. A ppoll, select or pselect6
- * that a stop cut short restarts with the time left at the stop, so it
- * ends the stop's hold past its first deadline. */
-static void judge_time(int c, int scen, const struct record *r, int on)
+ * against Linux's for the disturbance `scen`; a late end is let pass when
+ * the call is made `again`. */
+static void judge_time(int c, int scen, const struct record *r, int on, int again)
 {
     long took = micros(r->t0, r->t1);
     const char *name = calls[c].name;
     int rem = c == C_NANOSLEEP || c == C_CLOCK_REL;
-    int back = c == C_PPOLL || c == C_SELECT || c == C_PSELECT;
-    long due = WAIT_US + (back && scen == S_STOP ? HOLD_US : 0);
+    int back = writes_back(c);
+    long due = due_us(c, scen);
     long low = due - (c == C_SEMTIMED ? JIFFY_US : 0);
 
-    if (on && (took < low || took >= due + MARGIN_US)) {
+    if (on && (took < low || (!again && late(c, scen, r)))) {
         miss(name, scen, "ended after us", took, due);
     }
     if (rem && scen == S_IGNORED && r->left.sec != -1) {
@@ -817,8 +864,8 @@ static void judge_time(int c, int scen, const struct record *r, int on)
 }
 
 /** Check the record `r` of the call `c` against Linux's for the
- * disturbance `scen`. */
-static void judge(int c, int scen, const struct record *r)
+ * disturbance `scen`, but for a late end when the call is made `again`. */
+static void judge(int c, int scen, const struct record *r, int again)
 {
     int on = goes_on(c, scen);
     long want = on ? calls[c].natural : -EINTR;
@@ -831,7 +878,7 @@ static void judge(int c, int scen, const struct record *r)
         miss(calls[c].name, scen, "ran the handler times", r->hits, want_hits);
     }
     if (c < C_UNTIMED) {
-        judge_time(c, scen, r, on);
+        judge_time(c, scen, r, on, again);
     }
 }
 
@@ -915,19 +962,25 @@ out:
     return got;
 }
 
-/** Run each call under the disturbance `scen`, in its two rows; the
- * record of the plain nanosleep goes to `*direct`. */
+/** Run each call under the disturbance `scen`, in its two rows, and one
+ * that ends late up to TAKES times; the record of the plain nanosleep goes
+ * to `*direct`. */
 static void scenario(int scen, long *direct)
 {
     struct record r;
-    int c;
+    int c, take, again;
 
     for (c = 0; c < C_COUNT; c++) {
         if (c == 0 || c == C_UNTIMED) {
             report_part(part_ids[2 * scen + (c == C_UNTIMED)]);
         }
-        if (run(c, scen, &r)) {
-            judge(c, scen, &r);
+        again = 1;
+        for (take = 1; again && run(c, scen, &r); take++) {
+            again = take < TAKES && late(c, scen, &r);
+            if (take > 1 || again) {
+                say_take(c, scen, take, &r);
+            }
+            judge(c, scen, &r, again);
             if (c == C_NANOSLEEP && scen == S_PLAIN) {
                 *direct = r.direct;
             }
