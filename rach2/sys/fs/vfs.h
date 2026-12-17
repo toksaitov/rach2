@@ -634,7 +634,11 @@ typedef void (*vfs_option_emit)(void *out, const char *name, uint64_t value,
 struct vfs_mount {
     const struct vfs_type *type;
     block_device_t *dev; /* NULL for the KRFFS root and a type with no device */
-    /* st_dev from the source device at mount time, or 0 when unnamed. */
+    /* st_dev of the files: the source device's at mount time, or the number
+     * the type's constructor gives a file system with no device, as nsfs,
+     * FUSE's control file system and a devpts instance have; 0 for none.
+     * The walks of the table read it here, never behind the root, which a
+     * mount being made does not have yet. */
     uint32_t source_dev;
     /* The mount's VFS_MS_ flags. On a base mount VFS_MS_RDONLY is the file
      * system's read-only state, Linux's SB_RDONLY, which a mount or a

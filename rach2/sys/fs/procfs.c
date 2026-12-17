@@ -5731,9 +5731,6 @@ uint32_t procfs_mount_dev(int i, const struct vfs_mount *m)
     if (m->type == &vfs_sysfs_type) {
         return SYSFS_FSID;
     }
-    if (m->type == &vfs_devpts_type) {
-        return pts_dev(vfs_synth_view(m)->pts);
-    }
     return 0x10u + (uint32_t)i;
 }
 
@@ -5742,11 +5739,13 @@ uint32_t procfs_mount_id(const struct vfs_mount *m)
     return (uint32_t)(vfs_mount_index(m) + 1);
 }
 
-/** Whether the files of the synthetic mount `m` are of device `dev`. */
+/** Whether the files of the synthetic mount `m` are of device `dev`. A
+ * devpts mount's device is its record's (`source_dev`), which one being
+ * made does not have yet. */
 static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
 {
     if (m->type == &vfs_devpts_type) {
-        return pts_dev(vfs_synth_view(m)->pts) == dev;
+        return vfs_mount_base(m)->source_dev == dev;
     }
     return (m->type == &vfs_devfs_type && dev == DEVFS_FSID) ||
            (m->type == &vfs_procfs_type && dev == PROCFS_FSID) ||
@@ -5755,8 +5754,8 @@ static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
 
 /* A descriptor that is on no mount, such as a pipe, is asked for without the
  * big lock, and its device leaves before the walk. The walk needs the lock,
- * under which a record stays in its slot, and passes by a mount still being
- * made, which has its type before its root. */
+ * under which a record stays in its slot, and passes by a mount that is not
+ * active: one being made has no files yet. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
 {
     uint32_t id = 0;
