@@ -138,6 +138,10 @@ struct nd6_if {
 
 static struct nd6_entry cache6[ND6_CACHE_SIZE];
 static struct nd6_hold hold6[ND6_HOLD_SLOTS];
+
+/* The entry whose held datagrams `fail` is answering, which `alloc` does not
+ * take meanwhile, NULL when none. */
+static const struct nd6_entry *answering;
 static struct nd6_if ifs6[NETDEV_MAX + 1];
 static int if_index[NETDEV_MAX + 1];
 static const struct netns *if_ns[NETDEV_MAX + 1];
@@ -679,8 +683,9 @@ static struct nd6_entry *find(const struct netdev *nd, const uint8_t *addr)
 
 /**
  * A new entry for `addr` on `nd`: a free one, else a failed one, else the
- * one gone longest without use, but never a permanent one; NULL when every
- * entry is permanent. The datagrams held for an entry taken are dropped.
+ * one gone longest without use, but never a permanent one, nor the one whose
+ * datagrams `fail` is answering; NULL when there is none other. The
+ * datagrams held for an entry taken are dropped.
  */
 static struct nd6_entry *alloc(struct netdev *nd, const uint8_t *addr)
 {
@@ -694,7 +699,7 @@ static struct nd6_entry *alloc(struct netdev *nd, const uint8_t *addr)
             e = c;
             break;
         }
-        if (c->state == ND6_PERMANENT) {
+        if (c->state == ND6_PERMANENT || c == answering) {
             continue;
         }
         if (!e || (c->state == ND6_FAILED && e->state != ND6_FAILED) ||
@@ -776,11 +781,14 @@ static void release(struct nd6_entry *e)
 /** Resolution of `e` failed: leave it FAILED, so that the next datagram to
  * it asks again, and answer each datagram held for it with an address
  * unreachable, in the network namespace of its interface. Each leaves its
- * slot first, since the answer to one forwarded may itself be held, and may
- * take `e` for another neighbour. */
+ * slot first, since the answer to one forwarded may itself be held. The
+ * answer may need a neighbour of its own, but `alloc` does not take `e`
+ * for it until all are answered, as Linux's reference keeps a neighbour
+ * that neigh_invalidate reports through, since that would drop the rest. */
 static void fail(struct nd6_entry *e)
 {
     const struct netns *was = ip_ns;
+    const struct nd6_entry *outer = answering;
     struct netdev *nd = e->nd;
     uint8_t addr[IP6_ADDR_LEN];
     int i;
@@ -789,6 +797,7 @@ static void fail(struct nd6_entry *e)
     k_memset(e->mac, 0, 6);
     k_memcpy(addr, e->addr, IP6_ADDR_LEN);
     ip_ns = nd->ns;
+    answering = e;
     for (i = 0; i < ND6_HOLD_SLOTS; i++) {
         struct nd6_hold h = hold6[i];
 
@@ -799,6 +808,7 @@ static void fail(struct nd6_entry *e)
             kfree(h.data);
         }
     }
+    answering = outer;
     ip_ns = was;
 }
 
