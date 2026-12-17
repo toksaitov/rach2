@@ -59,6 +59,10 @@
 #define IP_IS_LOOPBACK(ip) (((ip) & 0xFF000000u) == 0x7F000000u)
 #define IP_LOOPBACK_ADDR   0x7F000001u
 
+/* The groups, 224/4. One in 224.0.0.0/24 never passes a router. */
+#define IP_IS_MULTICAST(ip)       (((ip) & 0xF0000000u) == 0xE0000000u)
+#define IP_IS_LOCAL_MULTICAST(ip) (((ip) & 0xFFFFFF00u) == 0xE0000000u)
+
 /** Whether `ip` is an address of this machine: an interface's, or one of
  * 127/8. */
 int ip_is_local(uint32_t ip);
@@ -179,7 +183,11 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * fragments; `ip_loop_drain_from` delivers it later. A broadcast, to
  * 255.255.255.255 or a subnet's broadcast address, goes to the all-ones
  * station address by the card on that subnet, or the first card for
- * 255.255.255.255, or by `ifindex` when it is not 0. Any other datagram
+ * 255.255.255.255, or by `ifindex` when it is not 0. A datagram to a group,
+ * in 224/4, goes with no ARP and no gateway to the group's station address,
+ * 01:00:5e and the group's low 23 bits, by the card `ifindex` names, else
+ * the card that holds `src`, else the route's; with no `src` it leaves from
+ * the named card's address, or the route's source. Any other datagram
  * leaves by the route `netdev_route_on` chooses for `ifindex`, to the next
  * hop's station address from ARP; on a miss the datagram waits for the
  * reply in one of IP_HOLD_SLOTS slots while up to three ARP requests go out

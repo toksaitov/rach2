@@ -385,6 +385,25 @@ int netdev_owns(uint32_t ip)
     return found;
 }
 
+struct netdev *netdev_holder(uint32_t ip)
+{
+    struct netdev *nd;
+    uint32_t flags = net_lock();
+    int i, a;
+
+    for (i = 0; ip && i < netdev_count(); i++) {
+        nd = netdev_at(i);
+        for (a = -1; a < nd->naddr2 && nd->ns == ip_ns; a++) {
+            if (netdev_addr_local(nd, a, ADDR4_LOCAL) == ip) {
+                net_unlock(flags);
+                return nd;
+            }
+        }
+    }
+    net_unlock(flags);
+    return 0;
+}
+
 /** Check for a broadcast address or route under the caller's net_lock. */
 static int broadcast_locked(uint32_t ip)
 {

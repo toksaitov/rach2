@@ -721,7 +721,8 @@ int tcp_listen(struct socket *sock, uint16_t port);
  * handshake completes in `tcp_rx`, which wakes the socket.
  *
  * Returns 0 when the open has started, -EINVAL from an address in 127/8 to
- * one that is not this machine's, -EADDRINUSE when the socket's port already
+ * one that is not this machine's, -ENETUNREACH for an IPv4 group, which no
+ * connection reaches, as on Linux, -EADDRINUSE when the socket's port already
  * has a connection to that peer, -EADDRNOTAVAIL when no ephemeral port is
  * free, or -ENOBUFS with no memory for a control block or its receive ring.
  * Takes `net_lock` itself.

@@ -95,6 +95,8 @@ struct socket *socket_alloc(int type)
     sock->type = type;
     sock->family = AF_INET;
     sock->ip_ttl = IP_TTL_DEFAULT;
+    sock->mc_ttl = 1;
+    sock->mc_loop = 1;
     sock->hops6 = -1;
     sock->mhops6 = 1;
     sock->mloop6 = 1;

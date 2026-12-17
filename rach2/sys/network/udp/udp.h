@@ -70,7 +70,9 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
  * the source and by the interface of `opt`'s IP_PKTINFO when it names
  * them, the source an address of this machine and the interface one that
  * exists, which goes before SO_BINDTODEVICE, as Linux's ip_cmsg_send has
- * them go.
+ * them go. A datagram to a group leaves with IP_MULTICAST_TTL in place of
+ * IP_TTL, by IP_MULTICAST_IF's interface when neither names one, and from
+ * its address when the socket is bound to none and `opt` gives none.
  *
  * Returns what `ip_tx_opts` or `ip6_tx_opts` returned: 0 when the datagram
  * left, went onto the loopback backlog or waits for ARP, and a negative errno

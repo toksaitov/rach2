@@ -266,6 +266,18 @@ typedef struct socket {
      * both use it. */
     uint8_t ip_ttl;
 
+    /* The options of a UDP or raw send to an IPv4 group (syscall_net.c):
+     * `mc_ttl`, IP_MULTICAST_TTL, its hop limit, 1 unless set; `mc_loop`,
+     * IP_MULTICAST_LOOP, which is kept and read back, though no IPv4 group
+     * can be joined here for such a datagram to come back to; `mc_index`,
+     * IP_MULTICAST_IF's interface, the index of the one it leaves by when
+     * the send names none, or 0 for the route's; and `mc_addr` its source
+     * when neither the socket's address nor the send names one, or 0. */
+    uint8_t mc_ttl;
+    uint8_t mc_loop;
+    int mc_index;
+    uint32_t mc_addr;
+
     /* Remote endpoint: a stream's peer, or the address a datagram socket was
      * connected to. A connected datagram socket sends there without being told
      * again, and receives from nobody else, which is what `connect` means for
@@ -536,11 +548,11 @@ int socket_outside(const struct socket *s);
 
 struct netdev;
 
-/** The interface of index `ifindex` that the AF_INET6 socket `s` may name,
- * or NULL for none: one of the socket's network namespace, index 1 being
- * that namespace's `lo`, so that a socket neither joins a group nor sends
- * by an interface of another namespace. 0 and negative indexes name
- * nothing. */
+/** The interface of index `ifindex` that the socket `s`, of AF_INET6 or
+ * of AF_INET, may name, or NULL for none: one of the socket's network
+ * namespace, index 1 being that namespace's `lo`, so that a socket neither
+ * joins a group nor sends by an interface of another namespace. 0 and
+ * negative indexes name nothing. */
 struct netdev *socket_iface6(const struct socket *s, int ifindex);
 
 /** Whether the socket `s` reaches the address `a`: any, for a socket of the

@@ -102,14 +102,16 @@ static void ip_deliver_path(const uint8_t *data, uint16_t len, int to_broadcast,
  * one of the many that reply to one packet, at whatever address the sender
  * claimed, and a broadcast TCP segment is not a connection anyone opened.
  *
- * A datagram from the wire whose source is an address of this machine or in
- * 127/8 is a martian, a spoof no peer sends, and is dropped before any reply
- * can be steered onto the loopback backlog or sent with a loopback source. A
- * datagram on the loopback backlog has this machine's source by design, so the
- * check depends on the path the datagram came by and not on its source. One
- * from the wire to 127/8 is dropped too, so that a socket bound to 127.0.0.1
- * is reachable from this machine alone. A fragment is judged by the same
- * checks as a whole datagram, each by its own header, before it is kept.
+ * A datagram from the wire whose source is an address of this machine, in
+ * 127/8 or a group is a martian, a spoof no peer sends, and is dropped before
+ * any reply can be steered onto the loopback backlog, sent with a loopback
+ * source or sent to a group. A datagram to a group is dropped, since no
+ * socket here can join one. A datagram on the loopback backlog has this
+ * machine's source by design, so the check depends on the path the datagram
+ * came by and not on its source. One from the wire to 127/8 is dropped too,
+ * so that a socket bound to 127.0.0.1 is reachable from this machine alone.
+ * A fragment is judged by the same checks as a whole datagram, each by its
+ * own header, before it is kept.
  */
 void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
 {
@@ -159,7 +161,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
     dst_ip = read32be(data + 16);
     to_broadcast = netdev_is_broadcast(dst_ip);
     if (!netdev_owns(dst_ip) && !to_broadcast && !(from_loopback && IP_IS_LOOPBACK(dst_ip))) {
-        if ((dst_ip & 0xF0000000u) == 0xE0000000u) {
+        if (IP_IS_MULTICAST(dst_ip)) {
             /* a group no socket here can join */
         } else if (!from_loopback) {
             ip_forward(data, total_len, mark, &ct);
@@ -171,7 +173,8 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
 
     src_ip = read32be(data + 12);
 
-    if (!from_loopback && (netdev_owns(src_ip) || (src_ip & 0xFF000000u) == 0x7F000000u)) {
+    if (!from_loopback &&
+        (netdev_owns(src_ip) || IP_IS_LOOPBACK(src_ip) || IP_IS_MULTICAST(src_ip))) {
         net_mib.ip_in_addr_errors++;
         goto done;
     }
@@ -781,27 +784,50 @@ static void ip_header(uint8_t *buf, uint16_t total_len, uint16_t id, uint16_t fr
 }
 
 /**
+ * The station address a datagram to `dst` leaves `out` for without ARP: the
+ * all-ones address for a broadcast or on an interface of IP datagrams
+ * (`l3`), which has none, or for a group 01:00:5e and the group's low 23
+ * bits (RFC 1112, 6.4), written to `mac`; NULL when the next hop's must
+ * come from ARP.
+ */
+static const uint8_t *ip_station(const struct netdev *out, uint32_t dst, uint8_t *mac)
+{
+    static const uint8_t all_ones[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+
+    if (out->l3 || netdev_is_broadcast(dst)) {
+        return all_ones;
+    }
+    if (!IP_IS_MULTICAST(dst)) {
+        return 0;
+    }
+    mac[0] = 0x01;
+    mac[1] = 0x00;
+    mac[2] = 0x5e;
+    mac[3] = (uint8_t)((dst >> 16) & 0x7f);
+    mac[4] = (uint8_t)(dst >> 8);
+    mac[5] = (uint8_t)dst;
+    return mac;
+}
+
+/**
  * Hand the datagram of `len` bytes at `buf`, at most `out`'s MTU, to `out`,
- * toward `route_ip`: to the all-ones station address for a broadcast to
- * `dst_ip` or on an interface of IP datagrams (`l3`), which has no ARP, else
- * to the next hop's from ARP. On a miss the datagram is held while ARP
- * searches for it; `mtu` is the most its fragments may be should the
- * card's MTU fall below it while it waits, or 0 when it may not be cut
- * (`ip_hold_put`). Returns 0, -EMSGSIZE or -ENOBUFS, as
- * `ip_tx_opts` says.
+ * toward `route_ip`: to the station address `ip_station` gives for
+ * `dst_ip`, else to the next hop's from ARP. On a miss the datagram is held
+ * while ARP searches for it; `mtu` is the most its fragments may be should
+ * the card's MTU fall below it while it waits, or 0 when it may not be cut
+ * (`ip_hold_put`). Returns 0, -EMSGSIZE or -ENOBUFS, as `ip_tx_opts` says.
  */
 static int ip_emit(struct netdev *out, uint32_t route_ip, uint32_t dst_ip, const uint8_t *buf,
                    uint16_t len, uint32_t mtu)
 {
-    static const uint8_t all_ones[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     uint8_t dst_mac[6];
-    const uint8_t *to = dst_mac;
+    const uint8_t *to = ip_station(out, dst_ip, dst_mac);
     uint16_t hlen = (uint16_t)((buf[0] & 0x0F) * 4);
     int sent;
 
-    if (netdev_is_broadcast(dst_ip) || out->l3) {
-        to = all_ones;
-    } else if (!arp_lookup(out, route_ip, dst_mac)) {
+    if (!to && arp_lookup(out, route_ip, dst_mac)) {
+        to = dst_mac;
+    } else if (!to) {
         ip_hold_put(out, route_ip, buf, buf + hlen, (uint16_t)(len - hlen), mtu);
         return 0;
     }
@@ -895,20 +921,20 @@ static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t 
 
 /**
  * Send the `plen` bytes at `payload` in fragments of at most `mtu` bytes
- * each by `out`, as `ip_tx_opts` says, to the all-ones station address for
- * a broadcast or on an interface of IP datagrams, else to the next hop's
- * from ARP. On a miss the datagram is held whole while ARP searches for it.
+ * each by `out`, as `ip_tx_opts` says, to the station address `ip_station`
+ * gives, else to the next hop's from ARP. On a miss the datagram is held
+ * whole while ARP searches for it.
  */
 static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint32_t dst_ip,
                        uint8_t proto, const uint8_t *payload, uint16_t plen, uint8_t ttl,
                        uint32_t mtu)
 {
-    static const uint8_t all_ones[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     uint8_t hdr[IP_HDR_SIZE], mac[6];
+    const uint8_t *to = ip_station(out, dst_ip, mac);
 
     ip_header(hdr, (uint16_t)(IP_HDR_SIZE + plen), ip_id_counter++, 0, ttl, proto, src, dst_ip);
-    if (netdev_is_broadcast(dst_ip) || out->l3) {
-        return ip_fragment_to(out, all_ones, hdr, payload, plen, mtu, ip_tx_buf);
+    if (to) {
+        return ip_fragment_to(out, to, hdr, payload, plen, mtu, ip_tx_buf);
     }
     if (!arp_lookup(out, route_ip, mac)) {
         ip_hold_put(out, route_ip, hdr, payload, plen, mtu);
@@ -931,10 +957,9 @@ static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint
 static int ip_out_whole(struct netdev *out, uint32_t hop, const uint8_t *dg, uint32_t len,
                         uint32_t mtu, int may_cut)
 {
-    static const uint8_t all_ones[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     uint32_t hlen = (uint32_t)(dg[0] & 0x0F) * 4u, dst = read32be(dg + 16);
     uint8_t mac[6], *copy = 0;
-    const uint8_t *to = mac;
+    const uint8_t *to;
     int r;
 
     if (len <= mtu) {
@@ -944,9 +969,10 @@ static int ip_out_whole(struct netdev *out, uint32_t hop, const uint8_t *dg, uin
         net_mib.ip_frag_fails++;
         return -EMSGSIZE;
     }
-    if (netdev_is_broadcast(dst) || out->l3) {
-        to = all_ones;
-    } else if (!arp_lookup(out, hop, mac)) {
+    to = ip_station(out, dst, mac);
+    if (!to && arp_lookup(out, hop, mac)) {
+        to = mac;
+    } else if (!to) {
         ip_hold_put(out, hop, dg, dg + hlen, (uint16_t)(len - hlen), mtu);
         return 0;
     }
@@ -973,6 +999,33 @@ static int ip_may_cut(int pmtudisc)
 }
 
 /**
+ * Choose the card a datagram to the group `dst` leaves by, as `ip_tx_opts`
+ * says, into `*out`, and its source into `*selected`, as Linux's
+ * ip_route_output_key_hash does: the card of index `ifindex`, from its own
+ * address; else, for a `src` of this machine's, the card that holds it;
+ * else the route's, from the route's source. NULL in `*out` when `ifindex`
+ * names no card that is up, or no route covers `dst`. The caller holds
+ * net_lock.
+ */
+static void ip_group_route(uint32_t src, uint32_t dst, int ifindex, uint32_t mark,
+                           struct netdev **out, uint32_t *selected)
+{
+    struct netdev *holder = !ifindex && src ? netdev_holder(src) : 0;
+    struct netdev_rt row;
+
+    if (holder) {
+        ifindex = holder->index;
+    }
+    *out = netdev_route_lookup_mark(dst, ifindex, mark, &row);
+    if (*out && ifindex) {
+        *selected = netdev_source(
+            *out, 0, IP_IS_LOCAL_MULTICAST(dst) ? NETDEV_SCOPE_LINK : NETDEV_SCOPE_GLOBAL);
+    } else if (*out) {
+        *selected = row.src;
+    }
+}
+
+/**
  * Choose the card a datagram from `src` to `dst` leaves by, as `ip_tx_opts`
  * says, into `*out`, NULL for the loopback backlog, and its next hop into
  * `*hop`. An address of this machine's is reached through the loopback backlog
@@ -993,7 +1046,10 @@ static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, 
     } else {
         if (IP_IS_LOOPBACK(*src))
             return -EINVAL;
-        if (netdev_is_broadcast(dst)) {
+        if (IP_IS_MULTICAST(dst)) {
+            ip_group_route(ip_is_local(*src) ? *src : 0, dst, ifindex, mark, out, &selected);
+            *hop = dst;
+        } else if (netdev_is_broadcast(dst)) {
             *out = ifindex ? netdev_route_on(dst, ifindex, hop) : ip_broadcast_iface(dst);
             *hop = dst;
             selected = !*out                ? 0

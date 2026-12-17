@@ -442,9 +442,10 @@ static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct n
  * Choose the source of a datagram from `sock` to the IPv4 `dst` under the
  * control messages `opt`, into `*from`, and the interface it must leave by,
  * 0 for any, into `*oif`, as `udp_tx` says: IP_PKTINFO's interface, which
- * must exist, else SO_BINDTODEVICE's; and its source, which must be this
- * machine's, or with none the socket's bound address. Returns 0 or a
- * negative errno. The caller holds net_lock.
+ * must exist, else SO_BINDTODEVICE's, else for a group IP_MULTICAST_IF's;
+ * and its source, which must be this machine's, or with none the socket's
+ * bound address, else for a group IP_MULTICAST_IF's, as Linux's udp_sendmsg
+ * chooses them. Returns 0 or a negative errno. The caller holds net_lock.
  */
 static int udp_route4(const struct socket *sock, net_addr_t dst, const struct net_txopt *opt,
                       net_addr_t *from, int *oif)
@@ -463,6 +464,14 @@ static int udp_route4(const struct socket *sock, net_addr_t dst, const struct ne
             return -EINVAL;
         }
         bound = opt->src;
+    }
+    if (IP_IS_MULTICAST(dst.v4)) {
+        if (!*oif) {
+            *oif = sock->mc_index;
+        }
+        if (net_addr_any(bound) && sock->mc_addr) {
+            bound = net_addr4(sock->mc_addr);
+        }
     }
     return net_addr_source(bound, dst, *oif, from);
 }
@@ -559,8 +568,10 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
         }
         ip_tos = opt && opt->tclass >= 0 ? (uint8_t)opt->tclass : sock->tos;
         r = ip_tx_opts(from.v4, dst_ip.v4, IP_PROTO_UDP, buf, udp_len,
-                       opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : sock->ip_ttl, sock->pmtudisc,
-                       oif);
+                       opt && opt->hlim >= 0        ? (uint8_t)opt->hlim
+                       : IP_IS_MULTICAST(dst_ip.v4) ? sock->mc_ttl
+                                                    : sock->ip_ttl,
+                       sock->pmtudisc, oif);
         ip_tos = was_tos;
     }
     ip_ns = was;

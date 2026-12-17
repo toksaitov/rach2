@@ -405,18 +405,29 @@ static int32_t not_a_socket(const fd_entry_t *entry)
  * and IP_RECVTOS, with which a receive answers with a control message of
  * SOL_IP and type IP_PKTINFO, IP_TTL or IP_TOS; IP_MTU_DISCOVER, an
  * IP_PMTUDISC_* value (ip.h); IP_OPTIONS, which reads back empty and takes
- * only none; and IP_HDRINCL, which is refused. */
-#define SOL_IP          0
-#define IP_TOS          1
-#define IP_TTL          2
-#define IP_HDRINCL      3
-#define IP_OPTIONS      4
-#define IP_RETOPTS      7
-#define IP_PKTINFO      8
-#define IP_MTU_DISCOVER 10
-#define IP_RECVERR      11
-#define IP_RECVTTL      12
-#define IP_RECVTOS      13
+ * only none; IP_MULTICAST_IF, IP_MULTICAST_TTL and IP_MULTICAST_LOOP, the
+ * interface, source, hop limit and loop of its sends to a group; and
+ * IP_HDRINCL, which is refused. */
+#define SOL_IP            0
+#define IP_TOS            1
+#define IP_TTL            2
+#define IP_HDRINCL        3
+#define IP_OPTIONS        4
+#define IP_RETOPTS        7
+#define IP_PKTINFO        8
+#define IP_MTU_DISCOVER   10
+#define IP_RECVERR        11
+#define IP_RECVTTL        12
+#define IP_RECVTOS        13
+#define IP_MULTICAST_IF   32
+#define IP_MULTICAST_TTL  33
+#define IP_MULTICAST_LOOP 34
+
+/* struct ip_mreqn, which IP_MULTICAST_IF reads: the group (4 bytes), an
+ * address of the interface (4) and its index (4); struct ip_mreq is its
+ * first 8 bytes and struct in_addr the address alone. */
+#define IP_MREQN_LEN 12
+#define IP_MREQ_LEN  8
 
 /* struct in_pktinfo: the interface's index (4 bytes), the local address a
  * reply goes from (4) and the datagram's destination (4). */
@@ -1042,10 +1053,12 @@ static int32_t do_bind(int fd, uintptr_t sa_ptr, int addrlen)
  * discovery and interface, and before them sendmsg's control messages
  * `opt`, NULL for none: IP_PKTINFO's interface, which must exist, and its
  * source, which must be this machine's, IP_TTL, IP_TOS and SO_MARK, as
- * Linux's raw_sendmsg takes them. Returns 0 or the error of `ip_tx_opts`,
- * -ENODEV for an interface that does not exist, -EINVAL for a source
- * that is not local, or -EACCES for a UDP message to a broadcast address
- * without SO_BROADCAST. The caller holds `net_lock`.
+ * Linux's raw_sendmsg takes them. To a group it goes with IP_MULTICAST_TTL
+ * in place of the TTL, and with IP_MULTICAST_IF's interface and source
+ * where neither the socket nor `opt` names its own. Returns 0 or the error
+ * of `ip_tx_opts`, -ENODEV for an interface that does not exist, -EINVAL
+ * for a source that is not local, or -EACCES for a UDP message to a
+ * broadcast address without SO_BROADCAST. The caller holds `net_lock`.
  */
 static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16_t len,
                    const struct net_txopt *opt)
@@ -1069,11 +1082,18 @@ static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16
         }
         src = opt->src.v4;
     }
+    if (IP_IS_MULTICAST(dst)) {
+        oif = oif ? oif : sock->mc_index;
+        src = src ? src : sock->mc_addr;
+    }
     ip_mark = opt && opt->marked ? opt->mark : sock->mark;
     ip_group = sock->group;
     ip_tos = opt && opt->tclass >= 0 ? (uint8_t)opt->tclass : sock->tos;
     r = ip_tx_opts(src, dst, (uint8_t)sock->protocol, msg, len,
-                   opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : sock->ip_ttl, sock->pmtudisc, oif);
+                   opt && opt->hlim >= 0  ? (uint8_t)opt->hlim
+                   : IP_IS_MULTICAST(dst) ? sock->mc_ttl
+                                          : sock->ip_ttl,
+                   sock->pmtudisc, oif);
     ip_mark = was_mark;
     ip_group = NULL;
     ip_tos = was_tos;
@@ -3790,10 +3810,13 @@ static int32_t sol_socket_get(struct socket *sock, int optname, int32_t len, uin
  * default; IP_MTU_DISCOVER, an IP_PMTUDISC_* value; IP_PKTINFO, IP_RECVTTL
  * and IP_RECVTOS, which have a receive report what they name
  * (`put_rx_control`); IP_RETOPTS, whose flag is stored but which returns
- * no options; and IP_OPTIONS, which takes no options. Returns 0, -EINVAL
- * for a value out of range, or -ENOPROTOOPT
- * for IP options to set and for every other option, IP_HDRINCL,
- * IP_MTU, IP_FREEBIND, IP_TRANSPARENT and the multicast ones among them.
+ * no options; IP_OPTIONS, which takes no options; IP_MULTICAST_TTL, the hop
+ * limit of a send to a group, 0 to 255 or -1 for the default of 1, refused
+ * on a stream; and IP_MULTICAST_LOOP, a flag. Returns 0, -EINVAL for a
+ * value out of range or missing, or -ENOPROTOOPT for IP options to set and
+ * for every other option, IP_HDRINCL, IP_MTU, IP_FREEBIND, IP_TRANSPARENT,
+ * IP_MULTICAST_ALL and the joins of groups among them, since no IPv4 group
+ * can be joined here. IP_MULTICAST_IF is `mcast_if_set`'s.
  */
 static int32_t ip_option_set(struct socket *sock, int optname, int optlen, int val)
 {
@@ -3841,6 +3864,18 @@ static int32_t ip_option_set(struct socket *sock, int optname, int optlen, int v
     case IP_RETOPTS:
         bit = SOCK_RX4_RETOPTS;
         break;
+    case IP_MULTICAST_TTL:
+        if (sock->type == SOCK_STREAM || optlen < 1 || val < -1 || val > 255) {
+            return -EINVAL;
+        }
+        sock->mc_ttl = (uint8_t)(val < 0 ? 1 : val);
+        return 0;
+    case IP_MULTICAST_LOOP:
+        if (optlen < 1) {
+            return -EINVAL;
+        }
+        sock->mc_loop = val != 0;
+        return 0;
     default:
         return -ENOPROTOOPT;
     }
@@ -3848,11 +3883,74 @@ static int32_t ip_option_set(struct socket *sock, int optname, int optlen, int v
     return 0;
 }
 
+/**
+ * setsockopt(IP_MULTICAST_IF) on `sock`: the interface its datagrams to a
+ * group leave by and their source, from the `optlen` bytes at `optval_ptr`
+ * read as Linux's do_ip_setsockopt reads them: 12 or more as a struct
+ * ip_mreqn, 8 to 11 as a struct ip_mreq, 4 to 7 as a struct in_addr. So a
+ * struct sockaddr_in, which BusyBox's ping -I passes, names its sin_addr.
+ * An index names its interface, whose source is the address given, or with
+ * none the interface's own; with no index an address names the card that
+ * holds it (`netdev_holder`), or `lo` for one in 127/8 while `lo` has its
+ * address; with neither the choice is undone. Returns 0, -EINVAL on a
+ * stream, for fewer than 4 bytes, or for an interface other than the one
+ * SO_BINDTODEVICE bound the socket to, -EADDRNOTAVAIL for an index or an
+ * address of no interface of the socket's network namespace, or -EFAULT.
+ */
+static int32_t mcast_if_set(struct socket *sock, uintptr_t optval_ptr, int optlen)
+{
+    uint8_t mreq[IP_MREQN_LEN];
+    const struct netns *was;
+    struct netdev *nd;
+    uint32_t addr, flags;
+    int ifindex, n;
+
+    if (sock->type == SOCK_STREAM || optlen < 4) {
+        return -EINVAL;
+    }
+    n = optlen >= IP_MREQN_LEN ? IP_MREQN_LEN : optlen >= IP_MREQ_LEN ? IP_MREQ_LEN : 4;
+    k_memset(mreq, 0, sizeof(mreq));
+    if (!optval_ptr ||
+        copy_from_user(n == 4 ? mreq + 4 : mreq, (const void __user *)optval_ptr, (size_t)n) != 0) {
+        return -EFAULT;
+    }
+    addr = SC_BE32(mreq + 4);
+    ifindex = (int)SC_LE32(mreq + 8);
+    if (ifindex == 0 && addr == 0) {
+        sock->mc_index = 0;
+        sock->mc_addr = 0;
+        return 0;
+    }
+    flags = net_lock();
+    was = ip_ns;
+    ip_ns = sock->ns;
+    if (ifindex) {
+        nd = socket_iface6(sock, ifindex);
+    } else if (IP_IS_LOOPBACK(addr)) {
+        nd = sock->ns ? sock->ns->lo : netdev_loopback();
+        nd = nd && nd->ip ? nd : 0;
+    } else {
+        nd = netdev_holder(addr);
+    }
+    ip_ns = was;
+    net_unlock(flags);
+    if (!nd) {
+        return -EADDRNOTAVAIL;
+    }
+    if (sock->bound_device && nd->index != sock->bound_device) {
+        return -EINVAL;
+    }
+    sock->mc_index = nd->index;
+    sock->mc_addr = addr;
+    return 0;
+}
+
 /** The SOL_IP option `optname` of `sock` as getsockopt reads it, into
  * `*val`, with its bytes in `*width`: what `ip_option_set` keeps, IP_TTL
  * the default when none was set and IP_OPTIONS empty, of no bytes, since
  * no socket keeps IP options: OpenSSH's server ends a connection whose
- * socket reports any. Returns 0 or -ENOPROTOOPT. */
+ * socket reports any. IP_MULTICAST_IF is the struct in_addr of the source
+ * it was given, its bytes in `*val`. Returns 0 or -ENOPROTOOPT. */
 static int32_t ip_option_get(const struct socket *sock, int optname, int *val, uint32_t *width)
 {
     *width = (uint32_t)sizeof(int);
@@ -3886,6 +3984,15 @@ static int32_t ip_option_get(const struct socket *sock, int optname, int *val, u
         return 0;
     case IP_RETOPTS:
         *val = (sock->rxopt4 & SOCK_RX4_RETOPTS) != 0;
+        return 0;
+    case IP_MULTICAST_TTL:
+        *val = sock->mc_ttl;
+        return 0;
+    case IP_MULTICAST_LOOP:
+        *val = sock->mc_loop;
+        return 0;
+    case IP_MULTICAST_IF:
+        SC_WBE32((uint8_t *)val, sock->mc_addr);
         return 0;
     default:
         return -ENOPROTOOPT;
@@ -4012,7 +4119,8 @@ static int32_t do_setsockopt(int fd, int level, int optname, uintptr_t optval_pt
         return tcp_option_set(sock, optname, optlen, val);
     }
     if (level == SOL_IP && (sock->family == AF_INET || sock->type != SOCK_RAW)) {
-        return ip_option_set(sock, optname, optlen, val);
+        return optname == IP_MULTICAST_IF ? mcast_if_set(sock, optval_ptr, optlen)
+                                          : ip_option_set(sock, optname, optlen, val);
     }
     if (level == SOL_IPV6 && sock->family == AF_INET6 && optname == IPV6_V6ONLY) {
         if (optlen < (int)sizeof(int) || sock->local_port || sock->tcb ||
@@ -4116,7 +4224,7 @@ static int32_t do_getsockopt(int fd, int level, int optname, uintptr_t optval_pt
     } else if (level == SOL_IP && (sock->family == AF_INET || sock->type != SOCK_RAW)) {
         r = ip_option_get(sock, optname, &val, &width);
         if (r == 0 && width == sizeof(int) && len > 0 && len < (int32_t)sizeof(int) && val >= 0 &&
-            val <= 255) {
+            val <= 255 && optname != IP_MULTICAST_IF) {
             width = 1;
             out[0] = (uint8_t)val;
         } else {

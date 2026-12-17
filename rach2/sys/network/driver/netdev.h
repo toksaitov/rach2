@@ -985,6 +985,10 @@ uint32_t netdev_source(const struct netdev *nd, uint32_t hop, int scope);
  * a datagram to it this machine's. `lo`'s 127.0.0.1 is not counted. */
 int netdev_owns(uint32_t ip);
 
+/** The card of the network namespace `ip_ns` (ip.h) one of whose addresses
+ * is `ip`, Linux's ip_dev_find, or NULL; `lo`'s 127.0.0.1 is not counted. */
+struct netdev *netdev_holder(uint32_t ip);
+
 /** Whether `ip` is 255.255.255.255 or the broadcast address of a subnet
  * one of the cards' interfaces is on. */
 int netdev_is_broadcast(uint32_t ip);

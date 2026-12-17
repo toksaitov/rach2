@@ -3224,6 +3224,9 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
         dst_ip.scope != (uint32_t)sock->bound_device) {
         return -EINVAL; /* a link's scope other than the card bound to */
     }
+    if (dst_ip.family == AF_INET && IP_IS_MULTICAST(dst_ip.v4)) {
+        return -ENETUNREACH;
+    }
     flags = net_lock();
     rc =
         net_addr_source_in(sock->ns, sock->mark, sock->local_ip, dst_ip, sock->bound_device, &from);
