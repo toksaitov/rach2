@@ -169,10 +169,11 @@ let
     });
   };
 
-  # The GNU root's panel with the keyboard's mark in place of its Wi-Fi
-  # button, whose window this system does not have, between the volume and
-  # the clock, and with the user menu's Switch User hidden, since no display
-  # manager serves it. The menu's items are the actions plugin's defaults of
+  # The GNU root's panel with the keyboard's mark between the volume and the
+  # clock, and with the user menu's Switch User hidden, since no display
+  # manager serves it. With `wifi` the GNU root's Wi-Fi button stays after the
+  # volume, and the mark comes after it, as plugin 21; without, the mark takes
+  # the button's place. The menu's items are the actions plugin's defaults of
   # Xfce 4.20, in their order.
   actions = lib.concatMapStrings (item: ''\n        <value type="string" value="${item}"/>'') [
     "+lock-screen"
@@ -187,15 +188,31 @@ let
     "+separator"
     "+logout"
   ];
-  panel = pkgs.runCommand "rach2-xfce-panel.xml" { } ''
-    sed -e '/<property name="plugin-20"/,/^    <\/property>/c\    <property name="plugin-20" type="string" value="rach2-keyboard"/>' \
-        -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
-        ${defaults + "/xfce4/panel/default.xml"} > $out
-    ! grep -q 'rach2-wifi' $out
-    grep -q '<value type="int" value="20"/>' $out
-    grep -q '<property name="plugin-20" type="string" value="rach2-keyboard"/>' $out
-    grep -q '"-switch-user"' $out
-  '';
+  panelWith =
+    wifi:
+    pkgs.runCommand "rach2-xfce-panel${lib.optionalString wifi "-wifi"}.xml" { } (
+      if wifi then
+        ''
+          sed -e 's|^\(        <value type="int" value="20"/>\)$|\1\n        <value type="int" value="21"/>|' \
+              -e 's|^\(    <property name="plugin-19" type="string" value="pulseaudio"/>\)$|\1\n    <property name="plugin-21" type="string" value="rach2-keyboard"/>|' \
+              -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
+              ${defaults + "/xfce4/panel/default.xml"} > $out
+          grep -q '<value type="string" value="rach2-wifi.desktop"/>' $out
+          grep -A 1 '<value type="int" value="20"/>' $out | grep -q '<value type="int" value="21"/>'
+          grep -q '<property name="plugin-21" type="string" value="rach2-keyboard"/>' $out
+          grep -q '"-switch-user"' $out
+        ''
+      else
+        ''
+          sed -e '/<property name="plugin-20"/,/^    <\/property>/c\    <property name="plugin-20" type="string" value="rach2-keyboard"/>' \
+              -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
+              ${defaults + "/xfce4/panel/default.xml"} > $out
+          ! grep -q 'rach2-wifi' $out
+          grep -q '<value type="int" value="20"/>' $out
+          grep -q '<property name="plugin-20" type="string" value="rach2-keyboard"/>' $out
+          grep -q '"-switch-user"' $out
+        ''
+    );
 
   # What comes first in the session's XDG_DATA_DIRS: menu entries marked
   # hidden, each of which takes the place of a package's by its id. The
@@ -244,6 +261,10 @@ let
   # And the one that puts the keyboard's mark on a panel made without it.
   keyboardStep = pkgs.writeShellScript "rach2-keyboard-mark" ''
     exec ${pkgs.runtimeShell} ${./keyboard-mark}
+  '';
+  # The step of a session at the machine that puts the Wi-Fi button there.
+  wifiStep = pkgs.writeShellScript "rach2-wifi-button" ''
+    exec ${pkgs.runtimeShell} ${./wifi-button}
   '';
 
   # Labwc for the login window: one client, no menu, no key that starts a
@@ -341,6 +362,10 @@ in
         the login window at boot.
       '';
     };
+    wifi = lib.mkEnableOption ''
+      the Wi-Fi window's button on the top panel, before the keyboard's mark,
+      in the sessions at the machine; the remote desktop's panel has none.
+      ../wifi/window.nix sets it'';
   };
 
   config = lib.mkIf cfg.enable (
@@ -469,7 +494,7 @@ in
           "xdg/rach2-xfce/labwc/rc.xml.former".source = defaults + "/labwc/rc.xml.former";
           "xdg/rach2-xfce/labwc/environment".source = defaults + "/labwc/environment";
           "xdg/rach2-xfce/labwc/autostart".source = defaults + "/labwc/autostart";
-          "xdg/rach2-xfce/xfce4/panel/default.xml".source = panel;
+          "xdg/rach2-xfce/xfce4/panel/default.xml".source = panelWith cfg.wifi;
           "xdg/rach2-xfce/xfce4/whiskermenu/defaults.rc".source = defaults + "/xfce4/whiskermenu/defaults.rc";
           "xdg/rach2-xfce/menus/xfce-settings-manager.menu".source = settingsMenu;
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml".source =
@@ -523,6 +548,12 @@ in
           "mpv/mpv.conf".text = ''
             gpu-sw=yes
           '';
+        }
+        // lib.optionalAttrs cfg.wifi {
+          # rdp-xfce reads this directory before rach2-xfce's, so that a
+          # panel made over the remote desktop has no Wi-Fi button.
+          "xdg/rach2-xfce-remote/xfce4/panel/default.xml".source = panelWith false;
+          "xdg/rach2-xfce/wifi-button".source = wifiStep;
         };
         # The defaults and the selector save paths that survive a generation switch.
         systemd.tmpfiles.settings.rach2-desktop = {

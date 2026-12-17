@@ -1,0 +1,101 @@
+#!/bin/sh
+#
+# wifi-button: put the Wi-Fi window's button on the top panel of an account
+# whose panel was made before the button was among the panel's defaults, once.
+#
+# Usage: wifi-button
+#
+# rach2-xfce runs it on the session's bus before xfce4-session, after
+# keyboard-mark, at the machine alone, since Wi-Fi is not changed over the
+# remote desktop; the desktop module installs it only where the system has the
+# window. A panel that the session makes from the defaults has the button
+# already, so an account that has saved no panel settings yet is only noted as
+# done. One whose panels have no launcher of the window gets one on panel-1,
+# before the keyboard's mark, or else after the volume, or else before the
+# clock, or last; a launcher of the window that a failed run left on no panel
+# is put there, and no second one is made. A launcher is the window's when its
+# item is rach2-wifi.desktop or, once the panel has copied the entry into the
+# launcher's directory, when that copy runs rach2-wifi. The note, a file
+# beside the panel's settings, keeps the button from coming back once the user
+# has removed it, and is written only once the button is found on a panel or
+# put there: xfconf-query reports a property missing, and lists an empty
+# channel, when it cannot reach xfconfd. It always exits 0.
+
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+note=$config/xfce4/panel/rach2-wifi-button
+[ -e "$note" ] && exit 0
+
+# window ID: whether the launcher of plugin ID opens the Wi-Fi window.
+window()
+{
+    printf '%s\n' "$props" | grep -q "^/plugins/plugin-$1/items .*rach2-wifi\.desktop" && return 0
+    grep -qx 'Exec=rach2-wifi' "$config/xfce4/panel/launcher-$1"/*.desktop 2> /dev/null
+}
+
+# first TYPE: the id of the first plugin of TYPE.
+first()
+{
+    printf '%s\n' "$props" | sed -n "s,^/plugins/plugin-\([0-9][0-9]*\) *$1\$,\1,p" | head -n 1
+}
+
+# panel ID: whether plugin ID is on panel-1.
+panel()
+{
+    [ -n "$1" ] && printf '%s\n' "$ids" | grep -qx "$1"
+}
+
+if [ -e "$config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml" ]; then
+    ids=$(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2> /dev/null |
+        grep -x '[0-9][0-9]*') || exit 0
+    props=$(xfconf-query -c xfce4-panel -l -v 2> /dev/null) || exit 0
+    attached=$(printf '%s\n' "$props" |
+        sed -n 's,^/panels/panel-[0-9][0-9]*/plugin-ids *\[\(.*\)\]$,\1,p' | tr , '\n')
+    launchers=$(printf '%s\n' "$props" |
+        sed -n 's,^/plugins/plugin-\([0-9][0-9]*\) *launcher$,\1,p')
+    found=
+    new=
+    for id in $launchers; do
+        window "$id" || continue
+        if printf '%s\n' "$attached" | grep -qx "$id"; then
+            found=$id
+        else
+            new=${new:-$id}
+        fi
+    done
+    if [ -z "$found" ]; then
+        if [ -z "$new" ]; then
+            last=$(printf '%s\n' "$props" |
+                sed -n 's,^/plugins/plugin-\([0-9][0-9]*\)[ /].*,\1,p' | sort -n | tail -n 1)
+            new=$((${last:-0} + 1))
+            xfconf-query -c xfce4-panel -p "/plugins/plugin-$new" -n -t string -s launcher ||
+                exit 0
+            xfconf-query -c xfce4-panel -p "/plugins/plugin-$new/items" -n -a \
+                -t string -s rach2-wifi.desktop || exit 0
+        fi
+        mark=$(first rach2-keyboard)
+        volume=$(first pulseaudio)
+        clock=$(first clock)
+        before=
+        after=
+        if panel "$mark"; then
+            before=$mark
+        elif panel "$volume"; then
+            after=$volume
+        elif panel "$clock"; then
+            before=$clock
+        fi
+        set --
+        for id in $ids; do
+            [ "$id" = "$before" ] && set -- "$@" -t int -s "$new"
+            set -- "$@" -t int -s "$id"
+            [ "$id" = "$after" ] && set -- "$@" -t int -s "$new"
+        done
+        case " $* " in
+            *" $new "*) ;;
+            *) set -- "$@" -t int -s "$new" ;;
+        esac
+        xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "$@" || exit 0
+    fi
+fi
+mkdir -p "${note%/*}" && : > "$note"
+exit 0

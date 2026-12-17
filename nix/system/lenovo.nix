@@ -1,8 +1,8 @@
 # The system that a release installs on the Lenovo: the desktop of module.nix
 # with every program of this milestone, Docker, Tailscale, the remote desktop,
-# pip and Wi-Fi. tools/flow/machines names this file, and beside it the
-# commands and the units that the release looks for on the machine once it
-# runs.
+# pip and Wi-Fi with its window. tools/flow/machines names this file, and
+# beside it the commands and the units that the release looks for on the
+# machine once it runs.
 {
   config,
   lib,
@@ -32,6 +32,7 @@ in
     ../containers
     ../python
     ../wifi
+    ../wifi/window.nix
   ];
 
   rach2.tailscale.enable = true;

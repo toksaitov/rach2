@@ -27,12 +27,14 @@ let
       ../../man/man1/prismlauncher.1
       ../../man/man1/rach2-language.1
       ../../man/man1/rach2-profile.1
+      ../../man/man1/rach2-wifi.1
       ../../man/man1/rider.1
       ../../man/man1/slack.1
       ../../man/man1/tailscale.1
       ../../man/man1/telegram-desktop.1
       ../../man/man1/unityhub.1
       ../../man/man1/vlc.1
+      ../../man/man1/wifi.1
       ../../man/man1/with-java25.1
       ../../man/man1/with-java8.1
       ../../man/man7/packages.7
