@@ -16,9 +16,10 @@
 # A case prints `rdp-tcp: pass: CASE` or `rdp-tcp: fail: CASE: DETAIL`, and a
 # failed case keeps its directory, which the last line names. The exit
 # status is 0 when every case passed, 1 when one failed and 2 for a CASE
-# not known. Scratch is under TMPDIR, or build/tmp. With RDP_PATIENT set, as
-# `tests/run rdp` sets it, no wait has a time limit of its own: each ends with
-# what it waits for or with the process it waits on.
+# not known. Scratch is under TMPDIR, or build/tmp, with a link to it in a
+# directory under /tmp when its path is too long for rdpd's sockets. With
+# RDP_PATIENT set, as `tests/run rdp` sets it, no wait has a time limit of its
+# own: each ends with what it waits for or with the process it waits on.
 #
 
 set -u
@@ -28,6 +29,7 @@ BIN=${RDP_BIN:-$ROOT/build/rdp}
 SCRATCH=${TMPDIR:-$ROOT/build/tmp}
 
 W=
+LINKS=
 RDPD=
 RELAY=
 MADE=
@@ -87,6 +89,10 @@ cleanup() {
     for ns in $NETNS; do
         ip netns del "$ns" 2>/dev/null
     done
+    if [ -n "$LINKS" ]; then
+        rm -f "$LINKS/w"
+        rmdir "$LINKS"
+    fi
     if [ -n "$W" ] && [ -z "$KEEP" ]; then
         rm -rf "$W"
     elif [ -n "$W" ]; then
@@ -198,12 +204,12 @@ cred() {
 }
 
 # start_server: rdpd on the loopback, or at HOST in the network namespace
-# SERVER_NS, at a port the kernel chooses, with UDP and the clipboard's ways
-# as the case wants them.
+# SERVER_NS, at a port the kernel chooses, with the case's run directory RUN,
+# and with UDP and the clipboard's ways as the case wants them.
 start_server() {
     # shellcheck disable=SC2086
     ${SERVER_NS:+ip netns exec $SERVER_NS} env -u HOME "$BIN/rdpd" -c "$W/cert.pem" \
-        -k "$W/key.pem" -a "$HOST" -p 0 -f "$C/creds" -r "$C/run" -P "$C/rdpd.pid" -U "$UDP" \
+        -k "$W/key.pem" -a "$HOST" -p 0 -f "$C/creds" -r "$RUN" -P "$C/rdpd.pid" -U "$UDP" \
         -C "$CLIPBOARD" \
         $CONN_USER 2>"$C/rdpd.log" &
     RDPD=$!
@@ -966,6 +972,21 @@ if [ $# -eq 0 ]; then
     # shellcheck disable=SC2086
     set -- $ALL
 fi
+
+# rdpd binds a session's socket at RUN/sessions/UID, which with its NUL must
+# fit the 108 bytes of a socket's address. When the path in the scratch of a
+# case, /NAME/run/sessions/ and a UID of up to ten digits, would not, as in a
+# tree checked out deep, rdpd reaches the cases' directories by a link in a
+# private directory under /tmp, as etude reaches QEMU's sockets.
+CASES=$W
+for name in "$@"; do
+    if [ $((${#W} + 1 + ${#name} + 14 + 10)) -gt 107 ]; then
+        LINKS=$(mktemp -d /tmp/rdp-tcp.XXXXXX) && ln -s "$W" "$LINKS/w" || exit 1
+        CASES=$LINKS/w
+        break
+    fi
+done
+
 for name in "$@"; do
     case " $ALL " in
     *" $name "*) ;;
@@ -975,6 +996,7 @@ for name in "$@"; do
         ;;
     esac
     C=$W/$name
+    RUN=$CASES/$name/run
     mkdir -p "$C/run"
     PUSER=$USER_A
     PPASS=$PASS_A
