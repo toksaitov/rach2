@@ -33,6 +33,7 @@ static const struct sole {
      "LIMITS FAIL: ",
      {{"pids", "limits: pids passed"},
       {"memory", "limits: memory passed"},
+      {"held-victim", "limits: held victim passed"},
       {"cpu", "limits: cpu passed"},
       {"freezer", "LIMITS OK"}}},
     {"machine.devbpf.devices",

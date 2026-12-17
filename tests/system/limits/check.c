@@ -13,14 +13,24 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../fuse/core/wire.h"
+
 #define CG  "/sys/fs/cgroup"
 #define MIB (1024L * 1024L)
+
+/* A FUSE mount whose daemon answers every request but READ, and its file of
+ * one page, on which a reader's copy of a victim's memory waits. */
+#define STALL      "/stall"
+#define STALL_FILE STALL "/f"
+#define STALL_NODE 2u
 
 /* Counts the freezer's children keep in memory shared with process 1: two
  * loops' passes, the signals taken and the reads done. */
@@ -424,6 +434,215 @@ static void check_memory(void)
     check(rmdir(g) == 0, "remove the memory group");
 }
 
+/* Where the victim of check_held_victim keeps its memory, which its reader
+ * inherits from process 1 as it is forked. */
+static char *held_at;
+
+/** Touch `mib` MiB of new anonymous memory in one mapping, write its address
+ * to ready_fd, and wait for a signal. */
+static void hold_one(long mib)
+{
+    char *p =
+        mmap(NULL, (size_t)mib * MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (p == MAP_FAILED) {
+        _exit(91);
+    }
+    memset(p, 1, (size_t)mib * MIB);
+    if (write(ready_fd, &p, sizeof(p)) != (ssize_t)sizeof(p)) {
+        _exit(92);
+    }
+    close(ready_fd);
+    for (;;) {
+        pause();
+    }
+}
+
+/** Copy a page of process `pid`'s memory at held_at into a private mapping
+ * of STALL_FILE, as process_vm_readv's reader of a FUSE mount does: the copy
+ * holds the process's address space while the fault on the mapping waits
+ * for a READ that the daemon never answers. Write 'f' to ready_fd if the
+ * copy ever returns. */
+static void read_into_stall(long pid)
+{
+    struct iovec local, remote;
+    int fd = open(STALL_FILE, O_RDWR);
+    char *p;
+
+    p = fd < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (p != MAP_FAILED) {
+        local.iov_base = p;
+        local.iov_len = 4096;
+        remote.iov_base = held_at;
+        remote.iov_len = 4096;
+        process_vm_readv((pid_t)pid, &local, 1, &remote, 1, 0);
+    }
+    if (write(ready_fd, "f", 1) != 1) {
+        _exit(93);
+    }
+    _exit(0);
+}
+
+/** Answer request `in` on the FUSE descriptor `fd` with `len` bytes of
+ * `body`, or with the error `error` when it is not 0. */
+static void stall_reply(int fd, const struct fuse_in *in, int error, const void *body, uint32_t len)
+{
+    union {
+        struct fuse_out out;
+        unsigned char wire[256];
+    } reply;
+
+    reply.out.len = (uint32_t)sizeof(reply.out) + len;
+    reply.out.error = error;
+    reply.out.unique = in->unique;
+    if (len != 0) {
+        memcpy(reply.wire + sizeof(reply.out), body, len);
+    }
+    if (write(fd, reply.wire, reply.out.len) != (ssize_t)reply.out.len) {
+        _exit(94);
+    }
+}
+
+/** Serve STALL on `fd`: the root, and the file of one page as STALL_NODE.
+ * Answer no READ, and write 'r' to ready_fd at the first. */
+static void stall_serve(int fd)
+{
+    union {
+        struct fuse_in in;
+        char wire[FUSE_MESSAGE_MAX];
+    } request;
+    int told = 0;
+
+    for (;;) {
+        const struct fuse_in *in = &request.in;
+        struct fuse_entry_out entry = {0};
+        struct fuse_attr_out attr = {0};
+        struct fuse_open_out open_out = {0};
+        struct fuse_init_out init = {0};
+        struct fuse_attr *a;
+        uint64_t node;
+
+        if (read(fd, request.wire, sizeof(request)) < (ssize_t)sizeof(*in)) {
+            _exit(0);
+        }
+        a = in->opcode == FUSE_LOOKUP ? &entry.attr : &attr.attr;
+        node = in->opcode == FUSE_LOOKUP ? STALL_NODE : in->nodeid;
+        a->ino = node;
+        a->nlink = node == FUSE_ROOT ? 2 : 1;
+        a->mode = node == FUSE_ROOT ? 0040755 : 0100644;
+        a->size = node == FUSE_ROOT ? 0 : 4096;
+        switch (in->opcode) {
+        case FUSE_INIT:
+            init.major = FUSE_MAJOR;
+            init.minor = 19;
+            init.max_write = 4096;
+            stall_reply(fd, in, 0, &init, 24);
+            break;
+        case FUSE_LOOKUP:
+            entry.nodeid = STALL_NODE;
+            entry.generation = 1;
+            entry.entry_valid = entry.attr_valid = 3600;
+            stall_reply(fd, in, 0, &entry, sizeof(entry));
+            break;
+        case FUSE_GETATTR:
+            attr.valid = 3600;
+            stall_reply(fd, in, 0, &attr, sizeof(attr));
+            break;
+        case FUSE_OPEN:
+            open_out.fh = 1;
+            stall_reply(fd, in, 0, &open_out, sizeof(open_out));
+            break;
+        case FUSE_READ:
+            if (!told && write(ready_fd, "r", 1) != 1) {
+                _exit(95);
+            }
+            told = 1;
+            break;
+        case FUSE_FLUSH:
+        case FUSE_RELEASE:
+            stall_reply(fd, in, 0, NULL, 0);
+            break;
+        case FUSE_FORGET:
+        case FUSE_BATCH_FORGET:
+        case FUSE_INTERRUPT:
+            break;
+        default:
+            stall_reply(fd, in, -ENOSYS, NULL, 0);
+        }
+    }
+}
+
+/** A victim's pages come back while a reader still holds its address space:
+ * a victim of 8 MiB, ended when memory.max drops to 6M under the group's
+ * charge, is the only process ended, though a reader of its memory, whose
+ * copy waits on STALL, keeps its space past its end, and a smaller process
+ * of the group lives. As Linux's OOM reaper frees a victim's private pages
+ * whatever holds the space, the group's charge then fits the limit. */
+static void check_held_victim(void)
+{
+    const char *g = CG "/held";
+    char options[80], c;
+    int ready[2], fd, status;
+    pid_t victim, small, server, reader;
+    long long current = 0;
+
+    group(g);
+    check(pipe(ready) == 0, "a pipe for the victim");
+    ready_fd = ready[1];
+    victim = start_in(g, hold_one, 8);
+    close(ready[1]);
+    ready_fd = -1;
+    check(read(ready[0], &held_at, sizeof(held_at)) == (ssize_t)sizeof(held_at),
+          "the victim says where its memory is");
+    close(ready[0]);
+    small = start_in(g, hold, 2);
+    while (current < 10 * MIB) {
+        usleep(10000);
+        current = number(CG "/held/memory.current", NULL);
+    }
+
+    check(mkdir(STALL, 0755) == 0, "the FUSE mount point");
+    fd = open("/dev/fuse", O_RDWR);
+    check(fd >= 0, "open /dev/fuse");
+    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    check(mount("stall", STALL, "fuse", 0, options) == 0, "mount the FUSE file system");
+    check(pipe(ready) == 0, "a pipe for the reader and the daemon");
+    ready_fd = ready[1];
+    server = fork();
+    check(server >= 0, "fork the daemon");
+    if (server == 0) {
+        close(ready[0]);
+        stall_serve(fd);
+    }
+    close(fd);
+    reader = start_in(g, read_into_stall, victim);
+    close(ready[1]);
+    ready_fd = -1;
+    check(read(ready[0], &c, 1) == 1 && c == 'r', "the reader's copy waits for a READ");
+
+    check(put(CG "/held/memory.max", "6M\n") == 0, "lower memory.max under the victim");
+    status = reap(victim);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "the largest process is ended");
+    check(number(CG "/held/memory.events", "oom_kill ") == 1,
+          "one victim is ended while a reader holds its memory");
+    check(waitpid(small, &status, WNOHANG) == 0, "the smaller process lives");
+    check(waitpid(reader, &status, WNOHANG) == 0, "the reader still waits");
+    check(number(CG "/held/memory.current", NULL) <= 6 * MIB,
+          "the victim's pages come back while the reader holds its space");
+
+    kill(reader, SIGKILL);
+    status = reap(reader);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "SIGKILL ends the reader's wait");
+    kill(server, SIGKILL);
+    reap(server);
+    kill(small, SIGKILL);
+    reap(small);
+    close(ready[0]);
+    check(umount2(STALL, MNT_DETACH) == 0, "detach the FUSE file system");
+    drain(g);
+    check(rmdir(g) == 0, "remove the group of the held victim");
+}
+
 /** The number after "usage_usec " in the group's cpu.stat. */
 static long long usage(const char *path)
 {
@@ -770,6 +989,8 @@ int main(void)
     dprintf(1, "limits: pids passed\n");
     check_memory();
     dprintf(1, "limits: memory passed\n");
+    check_held_victim();
+    dprintf(1, "limits: held victim passed\n");
     check_cpu();
     dprintf(1, "limits: cpu passed\n");
     check_freezer();

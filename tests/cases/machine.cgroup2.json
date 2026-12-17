@@ -40,7 +40,7 @@
     },
     {
       "case_id": "machine.cgroup2.limits",
-      "behavior": "the pids, memory and cpu controllers hold a cgroup to its limits, in the counts their files give, and cgroup.freeze keeps a group's processes out of user mode until the thaw",
+      "behavior": "the pids, memory and cpu controllers hold a cgroup to its limits, in the counts their files give, a victim's pages come back while a reader holds its memory, and cgroup.freeze keeps a group's processes out of user mode until the thaw",
       "units": ["cgroup2", "tests/system/limits/check.c"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -57,6 +57,7 @@
       "assertions": [
         {"assertion_id": "pids", "checks": "pids.max starts at max, refuses forks and a thread past it, and takes a raised limit at once; pids.current, pids.peak and pids.events count them, and fall to 0 once the group is killed", "source": "scenario"},
         {"assertion_id": "memory", "checks": "a process's charge is given back at its end and pages a fork shares count once; a process is ended at memory.max while one outside the group lives, another when the limit drops under its charge, and the whole group under memory.oom.group, each counted in memory.events and seen by its watch", "source": "scenario"},
+        {"assertion_id": "held-victim", "checks": "when memory.max drops to 6M under a group's charge, its process of 8 MiB is the only one ended though a reader holds its address space past its end, its copy waiting on a FUSE read that is never answered; a process of 2 MiB in the group lives, and the charge falls to the limit while the reader waits, as Linux's OOM reaper frees the victim's pages", "source": "scenario"},
         {"assertion_id": "cpu", "checks": "the files start at Linux's defaults and refuse values outside their ranges; by cpu.stat's usage_usec a group of weight 300 runs two to four and a half times as long as one of weight 100, an idle group runs under a tenth of a busy one's time, and a group of cpu.max 20000 100000 between a tenth and four tenths of an unlimited one's", "source": "scenario"},
         {"assertion_id": "freezer", "checks": "a running process and one in a read stop at the freeze, which cgroup.events and its watch report; a signal and the read's data wait for the thaw; a process moved in freezes, SIGKILL ends a frozen one, and a new subgroup and the emptied group are frozen", "source": "scenario"},
         {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
