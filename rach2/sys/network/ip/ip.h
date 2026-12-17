@@ -187,7 +187,11 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * in 224/4, goes with no ARP and no gateway to the group's station address,
  * 01:00:5e and the group's low 23 bits, by the card `ifindex` names, else
  * the card that holds `src`, else the route's; with no `src` it leaves from
- * the named card's address, or the route's source. Any other datagram
+ * the named card's address, or the route's source. One whose TTL is 0, as
+ * the hooks leave it, leaves by no card, whole or in fragments, since RFC
+ * 1112 keeps it on this machine, where no IPv4 group is joined for it to
+ * come back to; it is reported sent, as Linux's ip_mc_output reports it.
+ * Any other datagram
  * leaves by the route `netdev_route_on` chooses for `ifindex`, to the next
  * hop's station address from ARP; on a miss the datagram waits for the
  * reply in one of IP_HOLD_SLOTS slots while up to three ARP requests go out
@@ -203,7 +207,8 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * again.
  *
  * Returns 0 when the datagram left, went onto the loopback backlog, waits
- * for ARP, or a packet hook took it: a datagram send promises no delivery.
+ * for ARP, was a group's of TTL 0, or a packet hook took it: a datagram
+ * send promises no delivery.
  * Returns -EPERM when a packet hook dropped it, as Linux's ip_local_out
  * does, or when the policy of the sending socket's cgroup (`ip_group`)
  * refused it, as its ip_finish_output does. Returns a negative errno

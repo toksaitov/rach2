@@ -34,8 +34,10 @@
  * limit of 0, its drain ended by its budgets of datagrams and of time
  * on pit.c's stopwatch, over a reference counter of the PM timer's rate
  * and width that the deliveries move, and the interface a broadcast
- * leaves by on a machine with two cards. `ipfrag.c` is compiled in too, and
- * the receive rows reassemble a datagram from its fragments.
+ * leaves by on a machine with two cards, and a datagram to a group with TTL
+ * 0, which reaches no driver, with a packet hook and without. `ipfrag.c` is
+ * compiled in too, and the receive rows reassemble a datagram from its
+ * fragments.
  */
 
 extern int printf(const char *fmt, ...);
@@ -1250,6 +1252,53 @@ static void test_tx_errors(void)
     arp_known = 0;
 }
 
+/* The datagrams the hook of `test_tx_group_ttl0` saw. */
+static unsigned group_hook_calls;
+
+/** Count a datagram at POST_ROUTING and let it go on. */
+static int group_hook(void *priv, struct net_pkt *pkt, int point)
+{
+    (void)priv;
+    (void)pkt;
+    (void)point;
+    group_hook_calls++;
+    return NET_ACCEPT;
+}
+
+/**
+ * Send to a group with TTL 0, whole and past the MTU, first with no packet
+ * hook and then with one at POST_ROUTING: RFC 1112 keeps such a datagram on
+ * this machine, so each send is reported sent and no frame reaches the
+ * driver, while the hook still sees it, and one of TTL 1 leaves. It runs
+ * last, since a hook once registered stays.
+ */
+static void test_tx_group_ttl0(void)
+{
+    static uint8_t big[3000];
+    static struct net_hook_ops hook = {group_hook, NULL, NET_HOOK_IPV4, NET_HOOK_POST_ROUTING,
+                                       0,          NULL};
+    uint32_t group = 0xEF010203u;
+
+    reset();
+    tx_answer = NETDEV_TX_OK;
+    tx_frames = 0;
+    CHECK("a send to a group with TTL 0 is reported sent and reaches no driver",
+          ip_tx(group, IP_PROTO_UDP, big, 100, 0) == 0 && tx_frames == 0);
+    CHECK("nor does one past the MTU, in fragments",
+          ip_tx(group, IP_PROTO_UDP, big, sizeof(big), 0) == 0 && tx_frames == 0);
+    CHECK("while one with TTL 1 leaves",
+          ip_tx(group, IP_PROTO_UDP, big, 100, 1) == 0 && tx_frames == 1);
+    net_hook_register(&hook);
+    tx_frames = 0;
+    CHECK("with a hook at POST_ROUTING, a send to a group with TTL 0 is reported sent, seen by "
+          "the hook, and reaches no driver",
+          ip_tx(group, IP_PROTO_UDP, big, 100, 0) == 0 && group_hook_calls == 1 && tx_frames == 0);
+    CHECK("and so is one past the MTU", ip_tx(group, IP_PROTO_UDP, big, sizeof(big), 0) == 0 &&
+                                            group_hook_calls == 2 && tx_frames == 0);
+    CHECK("while one with TTL 1 leaves",
+          ip_tx(group, IP_PROTO_UDP, big, 100, 1) == 0 && group_hook_calls == 3 && tx_frames == 1);
+}
+
 /**
  * Fill the loopback backlog past its limit and go on sending to this
  * machine's own address.
@@ -1785,6 +1834,8 @@ int main(void)
     n = build_eth(f, 0x0806);
     deliver(f, n + 28);
     CHECK("ARP reaches the ARP parser", to_arp == 1);
+
+    test_tx_group_ttl0();
 
     if (fails == 0) {
         printf("packet_hosttest: PASS\n");
