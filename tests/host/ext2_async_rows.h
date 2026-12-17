@@ -2,8 +2,8 @@
  * ext2_async_rows.h: rows of ext2_hosttest.c, which includes this file after
  * the interruption matrix, for the operations on names of a mount that
  * writes back, which keep their order in the cache (`bcache_order_after`):
- * a create waits for no write, a block's image reaches the device before
- * the block, a new file's fsync takes its name with it, and every sequence
+ * a create waits for no write, a rename in one directory block writes the
+ * block once, a new file's fsync takes its name with it, and every sequence
  * of the matrix, synced, is stopped after each of its writes.
  */
 #ifndef EXT2_ASYNC_ROWS_H_
@@ -1017,73 +1017,169 @@ static void async_fsync_links_row(void)
 }
 
 /**
- * A rename within one directory block, on a mount that writes back, adds
- * the new name, ordered after the raised count, and removes the old one,
- * written at once: the block's bytes with both names are kept in an image
- * (`bcache_change`), and the image reaches the device after the table
- * block and before the block. Two writes of the root's block are made, and
- * a stop after the first leaves both names, naming the inode in use.
+ * Mount a new volume that writes back, with `old.txt` made in its root and,
+ * when `synced`, on the device; the root's block in `*root` and the first
+ * sector of the file's table block in `*table`. The write log starts empty.
+ * 1, or 0 after a failed check, with nothing mounted.
  */
-static void async_image_row(void)
+static int rename_volume(int synced, uint64_t *root, uint64_t *table)
+{
+    uint32_t slot = 0;
+    void *n;
+    int rc;
+
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    (void)debugfs_numbers("stat /", "(0):", root, 1);
+    use_image(wimg, wbytes);
+    stop_after = -1;
+    if (mount_flags(0) != 0) {
+        check(0, "the rename rows' volume mounts so that it writes back");
+        return 0;
+    }
+    n = make_file(mnt.root, "old.txt", &rc);
+    if (n) {
+        *table = node_table_lba(n, &slot);
+        OPS->put(&mnt, n);
+    }
+    if (!n || (synced && OPS->sync(&mnt) != 0)) {
+        check(0, "a file made in the root of the rename rows' volume");
+        drop_as_crash();
+        return 0;
+    }
+    wlog_reset();
+    writes_made = 0;
+    return 1;
+}
+
+/**
+ * Whether the stopped rename rows' volume names the renamed file by `name`
+ * alone, in use with `links` links, or by neither name when `name` is NULL.
+ */
+static int rename_names(const char *name, const char *links)
+{
+    char testi[32], count[32];
+
+    if (!name) {
+        return !debugfs_lists(wimg, "/", "old.txt") && !debugfs_lists(wimg, "/", "new.txt");
+    }
+    snprintf(testi, sizeof testi, "testi /%s", name);
+    snprintf(count, sizeof count, "stat /%s", name);
+    return debugfs_lists(wimg, "/", name) &&
+           !debugfs_lists(wimg, "/", strcmp(name, "new.txt") ? "new.txt" : "old.txt") &&
+           debugfs_says(wimg, testi, "is marked in use") && debugfs_says(wimg, count, links);
+}
+
+/**
+ * A rename to a free name in the block of a name the device has, on a
+ * mount that writes back: the new name goes in with no order, and the
+ * removal of the old one in the same block is written at once
+ * (`rename_file`, `name_unwritten`), so the root's block is written once,
+ * after the table block with the raised count, and holds the new name
+ * alone. A stop after each of the rename's writes leaves one name, the old
+ * one until the root's block is written and the new one after it, naming
+ * the inode in use with the raised count, which e2fsck lowers.
+ */
+static void async_rename_had_row(void)
 {
     uint64_t root = 0, table = 0;
-    uint32_t slot = 0;
-    int pass, first = -1, second = -1, at_table = -1, i, rc, ok;
-    void *n;
+    int k, n, at_table, first, last, rc, ok;
 
-    for (pass = 0; pass < 2; pass++) {
-        wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
-        (void)debugfs_numbers("stat /", "(0):", &root, 1);
-        use_image(wimg, wbytes);
-        stop_after = -1;
-        if (mount_flags(0) != 0) {
-            check(0, "the image row's volume mounts so that it writes back");
+    if (!rename_volume(1, &root, &table)) {
+        return;
+    }
+    rc = OPS->rename(&mnt, mnt.root, "old.txt", mnt.root, "new.txt");
+    n = writes_made;
+    at_table = first_write_of(table / 8);
+    first = first_write_of(root);
+    last = last_write_of(root);
+    ok = rc == 0 && !wlog_overflow && at_table >= 0 && first > at_table && last == first;
+    if (!ok) {
+        printf("  rc %d: table block at write %d, the root's at %d to %d of %d\n", rc, at_table,
+               first, last, n);
+    }
+    check(ok, "a rename to a free name in the block of a name the device has writes the table "
+              "block, then the root's block once");
+    check(unmount_rw() == 0 && e2fsck_clean(wimg), "and its volume unmounts clean");
+    if (!ok) {
+        return;
+    }
+    for (k = 1; k <= n; k++) {
+        if (!rename_volume(1, &root, &table)) {
             return;
         }
-        n = make_file(mnt.root, "old.txt", &rc);
-        if (n) {
-            table = node_table_lba(n, &slot);
-            OPS->put(&mnt, n);
-        }
-        check(n && OPS->sync(&mnt) == 0, "a file synced in the root");
-        wlog_reset();
-        writes_made = 0;
-        stop_after = pass == 0 ? -1 : first + 1;
-        rc = OPS->rename(&mnt, mnt.root, "old.txt", mnt.root, "new.txt");
-        if (pass == 0) {
-            for (i = 0; i < wlog_n; i++) {
-                if (wlog_lba[i] == root * 8) {
-                    if (first < 0) {
-                        first = i;
-                    } else if (second < 0) {
-                        second = i;
-                    }
-                } else if (wlog_lba[i] == table && first < 0) {
-                    at_table = i;
-                }
-            }
-            ok = rc == 0 && !wlog_overflow && at_table >= 0 && first > at_table && second > first;
-            if (!ok) {
-                printf("  rc %d: table block at write %d, the root's at %d and %d of %d\n", rc,
-                       at_table, first, second, wlog_n);
-            }
-            check(ok, "a rename in one directory block writes the table block, then the "
-                      "block with both names, then the block with the new one");
-            check(unmount_rw() == 0 && e2fsck_clean(wimg), "and its volume unmounts clean");
-            if (!ok) {
-                return;
-            }
-            continue;
-        }
+        stop_after = k;
+        (void)OPS->rename(&mnt, mnt.root, "old.txt", mnt.root, "new.txt");
         drop_as_crash();
         fflush(image);
-        check(debugfs_lists(wimg, "/", "old.txt") && debugfs_lists(wimg, "/", "new.txt") &&
-                  debugfs_says(wimg, "testi /new.txt", "is marked in use"),
-              "a stop after the first write of the root's block leaves both names, in use");
+        ok =
+            rename_names(k > first ? "new.txt" : "old.txt", k > at_table ? "Links: 2" : "Links: 1");
+        if (!ok) {
+            printf("  stopped after write %d of %d\n", k, n);
+        }
+        check(ok, "a stop of that rename leaves the old name until the root's block is written "
+                  "and the new one after it, in use");
         check(fsck_judged(wimg) >= 0 &&
                   findings_among(growth_findings,
                                  sizeof(growth_findings) / sizeof(growth_findings[0])),
               "and e2fsck asks only for counts and bitmaps");
+    }
+}
+
+/**
+ * The same rename of a name the device never had, made since the last
+ * sync, in a block not written since: the removal stays in the cache
+ * (`name_unwritten`), so the rename writes nothing, and the sync after it
+ * writes the table block with the raised count, then the root's block
+ * once, with the new name alone, and the table block with the lowered
+ * count after it. A stop after each of the sync's writes leaves no old
+ * name, and no new one before the root's block is written; after it, the
+ * new name's inode is in use with the count of the table block's last
+ * write.
+ */
+static void async_rename_never_row(void)
+{
+    uint64_t root = 0, table = 0;
+    int k, n, at_table, last_table, first, last, rc, ok;
+
+    if (!rename_volume(0, &root, &table)) {
+        return;
+    }
+    rc = OPS->rename(&mnt, mnt.root, "old.txt", mnt.root, "new.txt");
+    ok = rc == 0 && writes_made == 0;
+    check(ok, "a rename to a free name in the block of a name the device never had writes "
+              "nothing");
+    rc = OPS->sync(&mnt);
+    n = writes_made;
+    at_table = first_write_of(table / 8);
+    last_table = last_write_of(table / 8);
+    first = first_write_of(root);
+    last = last_write_of(root);
+    ok = ok && rc == 0 && !wlog_overflow && at_table >= 0 && first > at_table && last == first;
+    if (!ok) {
+        printf("  rc %d: table block at write %d, the root's at %d to %d of %d\n", rc, at_table,
+               first, last, n);
+    }
+    check(ok, "and the sync after it writes the table block, then the root's block once");
+    check(unmount_rw() == 0 && e2fsck_clean(wimg) && rename_names("new.txt", "Links: 1"),
+          "and its volume unmounts clean, with the new name alone");
+    if (!ok) {
+        return;
+    }
+    for (k = 1; k <= n; k++) {
+        if (!rename_volume(0, &root, &table)) {
+            return;
+        }
+        (void)OPS->rename(&mnt, mnt.root, "old.txt", mnt.root, "new.txt");
+        stop_after = k;
+        (void)OPS->sync(&mnt);
+        drop_as_crash();
+        fflush(image);
+        ok = rename_names(k > first ? "new.txt" : 0, k > last_table ? "Links: 1" : "Links: 2");
+        if (!ok) {
+            printf("  stopped after write %d of %d\n", k, n);
+        }
+        check(ok, "a stop of the sync after that rename leaves no old name, and the new one in "
+                  "use with the count the device has once the root's block is written");
     }
 }
 
@@ -1100,7 +1196,8 @@ static void async_rows(void)
 {
     async_create_row();
     async_flush_rows();
-    async_image_row();
+    async_rename_had_row();
+    async_rename_never_row();
     async_fsync_rows();
     async_matrix_rows();
 }
