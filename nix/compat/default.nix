@@ -249,13 +249,21 @@ let
           direct = pkgs.writeShellScriptBin name ''
             ${prepare}${exports}exec ${run} ${words} "$@"
           '';
-          fhs = pkgs.buildFHSEnv {
-            inherit name;
-            targetPkgs = p: desktopLibraries;
-            multiPkgs = p: lib.optionals config.i386 (i386Libraries p) ++ config.libraries p;
-            multiArch = config.i386;
-            extraBwrapArgs = lib.optionals (config.opt != { }) (
-              [
+          # A program without `opt` gets no extraBwrapArgs at all, since even
+          # an empty list would change its environment's derivation.
+          fhs = pkgs.buildFHSEnv (
+            {
+              inherit name;
+              targetPkgs = p: desktopLibraries;
+              multiPkgs = p: lib.optionals config.i386 (i386Libraries p) ++ config.libraries p;
+              multiArch = config.i386;
+              profile = prepare + exports;
+              runScript = pkgs.writeShellScript "${name}-run" ''
+                exec ${run} ${words} "$@"
+              '';
+            }
+            // lib.optionalAttrs (config.opt != { }) {
+              extraBwrapArgs = [
                 "--tmpfs"
                 "/opt"
               ]
@@ -265,13 +273,9 @@ let
                   "${p}"
                   "/opt/${n}"
                 ]) config.opt
-              )
-            );
-            profile = prepare + exports;
-            runScript = pkgs.writeShellScript "${name}-run" ''
-              exec ${run} ${words} "$@"
-            '';
-          };
+              );
+            }
+          );
           bin = if config.fhs then fhs else direct;
           item = pkgs.makeDesktopItem (
             {
