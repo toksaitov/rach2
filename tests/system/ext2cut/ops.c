@@ -1546,7 +1546,7 @@ static void cut_file(int k, int phase)
  */
 static void cutter(int phase, long n)
 {
-    int live[MAXOBJ], held = 0, i, k;
+    int live[MAXOBJ], holding = 0, i, k;
     char p[192];
 
     if (phase == BY_FULL)
@@ -1557,13 +1557,13 @@ static void cutter(int phase, long n)
             break;
         if (!make_blocks(k, phase == BY_FULL ? 1 + pick(2) : 1 + pick(CUT_MOST)))
             continue;
-        live[held++] = k;
-        if (held > HOLD && phase != BY_FULL && phase != BY_ENOSPC) {
+        live[holding++] = k;
+        if (holding > HOLD && phase != BY_FULL && phase != BY_ENOSPC) {
             cut_file(live[0], phase);
-            memmove(live, live + 1, --held * sizeof(live[0]));
+            memmove(live, live + 1, --holding * sizeof(live[0]));
         }
     }
-    for (i = 0; i < held; i++)
+    for (i = 0; i < holding; i++)
         cut_file(live[i], phase);
     for (k = 0; k < MAXOBJ; k++)
         if (obj[k].kind == 'f') {
@@ -1598,13 +1598,13 @@ static void drop_pair(int d, int f)
  */
 static void maker(int phase, long n)
 {
-    int ring[PAIRS][2], held = 0, i, d, f, fd;
+    int ring[PAIRS][2], pairs = 0, i, d, f, fd;
     char p[192];
 
     for (i = 0; i < n; i++) {
-        if (held == PAIRS) {
+        if (pairs == PAIRS) {
             drop_pair(ring[0][0], ring[0][1]);
-            memmove(ring, ring + 1, --held * sizeof(ring[0]));
+            memmove(ring, ring + 1, --pairs * sizeof(ring[0]));
         }
         d = fresh();
         if (d < 0)
@@ -1639,14 +1639,14 @@ static void maker(int phase, long n)
             if (phase == BY_FSYNC_NEW)
                 note(f);
         }
-        ring[held][0] = d;
-        ring[held++][1] = f;
+        ring[pairs][0] = d;
+        ring[pairs++][1] = f;
         if (phase == BY_WRITEBACK)
             usleep(20000);
     }
-    while (held > 0) {
-        held--;
-        drop_pair(ring[held][0], ring[held][1]);
+    while (pairs > 0) {
+        pairs--;
+        drop_pair(ring[pairs][0], ring[pairs][1]);
     }
 }
 
@@ -1848,14 +1848,14 @@ static void rename_to(int k, const char *to)
  */
 static void beside(const volatile int *stop)
 {
-    int live[BESIDE_HOLD], held = 0, i, k;
+    int live[BESIDE_HOLD], holding = 0, i, k;
     char p[192];
 
-    while (!*stop || held > 0) {
-        if (*stop || held == BESIDE_HOLD || (held > 0 && pick(2))) {
-            i = (int)pick(held);
+    while (!*stop || holding > 0) {
+        if (*stop || holding == BESIDE_HOLD || (holding > 0 && pick(2))) {
+            i = (int)pick(holding);
             k = live[i];
-            live[i] = live[--held];
+            live[i] = live[--holding];
             unsync(k);
             path(k, p, sizeof(p));
             require(unlink(p) == 0, p);
@@ -1863,7 +1863,7 @@ static void beside(const volatile int *stop)
             continue;
         }
         make_new(k = fresh());
-        live[held++] = k;
+        live[holding++] = k;
         switch (pick(4)) {
         case 0:
             sync_alone(k);
@@ -1968,13 +1968,13 @@ static void rename_round(int r)
  */
 void renames_load(void)
 {
-    long seed = opt("cut.seed=", 6315), rounds = opt("cut.rounds=", 4);
+    long seed = opt("cut.seed=", 6315), count = opt("cut.rounds=", 4);
     long others = opt("cut.beside=", 0), r, p;
     pid_t pid[BESIDE];
     struct stat st;
     int *stop, status;
 
-    require(rounds > 0 && rounds < 256 && others >= 0 && others <= BESIDE, "the load's arguments");
+    require(count > 0 && count < 256 && others >= 0 && others <= BESIDE, "the load's arguments");
     stop = mmap(NULL, CHUNK, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     require(stop != MAP_FAILED, "map the stop word");
     require(mkdir(VOLUME "/s0", 0755) == 0 && mkdir(VOLUME "/s1", 0755) == 0, "mkdir");
@@ -1990,7 +1990,7 @@ void renames_load(void)
         }
     }
     enter(seed, 0);
-    for (r = 0; r < rounds; r++)
+    for (r = 0; r < count; r++)
         rename_round((int)r);
     *stop = 1;
     for (p = 0; p < others; p++) {
