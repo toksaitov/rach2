@@ -57,6 +57,11 @@
 # other generations may need it. One that cannot be read, or a Nix that does
 # not run, changes nothing.
 #
+# The root that the script runs on gets no file and no directory, not even when
+# the script is cut off, since it may be a system that a release leaves alone:
+# the root image is mounted, and the system's programs run, in a directory of
+# /dev/shm (make_tree).
+#
 # Then TOPLEVEL becomes the system profile and is pinned against Nix's
 # collector, and the root image follows. A machine gets one once, since it
 # holds the machine's accounts and state. Its time zone is the GNU root's, or
@@ -95,8 +100,7 @@ image=$home/root.ext2
 pins=/data/nix/var/nix/gcroots/rach2
 held=/data/nix/var/nix/gcroots/rach2-before
 profiles=/data/nix/var/nix/profiles
-mnt=/mnt/nixroot
-records=$mnt/etc/rach2
+tree='' mnt='' records=''
 store='' root='' loop='' top='' later=''
 NL='
 '
@@ -110,9 +114,13 @@ fail()
 # shellcheck disable=SC2329 # the exit trap runs it
 cleanup()
 {
-    [ -z "$root" ] || umount $mnt
-    [ -z "$loop" ] || loopctl detach "$loop"
-    [ -z "$store" ] || umount /nix
+    if [ -n "$root" ]; then
+        umount "$mnt" 2> /dev/null
+        loop=$(image_loop)
+        [ -z "$loop" ] || loopctl detach "$loop"
+    fi
+    [ -z "$store" ] || { umount "$tree/proc"; umount "$tree/nix"; } 2> /dev/null
+    [ -z "$tree" ] || { rm -rf "${tree:?}/home" && rmdir "$tree"/* "$tree"; }
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -321,28 +329,66 @@ have()
         $DAMAGED $STAGE/names
 }
 
+# make_tree: make the directory `tree`, where the root image is mounted at root
+# and the system's programs have their root directory, with the store at nix
+# and an empty home. It is in /dev/shm, which the kernel keeps in memory under
+# every root; /run is a directory of the disk on the GNU root.
+make_tree()
+{
+    [ -z "$tree" ] || return 0
+    tree=$(mktemp -d /dev/shm/nixstage.XXXXXX) || fail "no directory could be made in memory"
+    mkdir "$tree/root" "$tree/nix" "$tree/proc" "$tree/home" || fail "the directories in memory could not be made"
+    mnt=$tree/root records=$tree/root/etc/rach2
+}
+
+# open_store: mount the data partition's store for `inside`, and /proc, where
+# Nix reads the name of its own program.
+open_store()
+{
+    make_tree
+    # Before the mounts, for a signal that comes during one.
+    store=1
+    mount -o bind /data/nix "$tree/nix" || fail "/data/nix would not mount on $tree/nix"
+    mount -o bind /proc "$tree/proc" || fail "/proc would not mount on $tree/proc"
+}
+
+# inside PROGRAM [ARG ...]: run a program of the store with `tree` as its root
+# directory, so that what it makes outside /nix, as nix-env makes .nix-defexpr
+# in its home, is in memory. The paths it is given are those it sees there.
+inside()
+{
+    HOME=/home TMPDIR=/home chroot "$tree" "$@"
+}
+
+# image_loop: print the number of the loop device that has the root image.
+image_loop()
+{
+    awk -v f=$image '$NF == f { sub(/^loop/, "", $1); print $1 }' /proc/loop
+}
+
 # open_image: mount the root image on $mnt, through a loop device of loopctl's,
 # since BusyBox's mount has no `-o loop`.
 open_image()
 {
-    loopctl attach $image || fail "$image would not attach to a loop device"
-    loop=$(awk -v f=$image '$NF == f { sub(/^loop/, "", $1); print $1 }' /proc/loop)
-    { mkdir -p $mnt && mount -t ext2 "/dev/loop$loop" $mnt; } || fail "$image would not mount"
+    make_tree
+    # Before the image is attached, for a signal that comes meanwhile.
     root=1
+    loopctl attach $image || { root=; fail "$image would not attach to a loop device"; }
+    loop=$(image_loop)
+    mount -t ext2 "/dev/loop$loop" "$mnt" || fail "$image would not mount"
 }
 
 close_image()
 {
-    { flush $mnt && umount $mnt; } || fail "$image would not unmount"
-    root=
+    { flush "$mnt" && umount "$mnt"; } || fail "$image would not unmount"
     loopctl detach "$loop" || fail "$image would not detach from its loop device"
-    loop=
+    root='' loop=''
 }
 
 # put NAME: make standard input the file NAME of the mounted image's records.
 put()
 {
-    { cat > $records/.new && flush $records && mv -f $records/.new "$records/$1" && flush $records; } ||
+    { cat > "$records/.new" && flush "$records" && mv -f "$records/.new" "$records/$1" && flush "$records"; } ||
         fail "the record $1 could not be written"
 }
 
@@ -393,7 +439,7 @@ save()
         open_image
         exchange
         mkdir $BEFORE.new/records || fail "the image's records could not be kept"
-        l=$(ls -A $records) || fail "the image's records do not list"
+        l=$(ls -A "$records") || fail "the image's records do not list"
         while IFS= read -r n; do
             case $n in
                 generation | generation.* | health | release)
@@ -420,14 +466,14 @@ EOF
 # release's candidate.
 exchange()
 {
-    listed $records generation.previous || return 0
-    prev=$(record $records/generation.previous) || exit 1
-    now=$(record $records/generation) || exit 1
+    listed "$records" generation.previous || return 0
+    prev=$(record "$records/generation.previous") || exit 1
+    now=$(record "$records/generation") || exit 1
     if [ -n "$prev" ] && [ "$prev" != "$now" ]; then
         link $pins fallback "$prev"
         echo "$prev" | put generation.fallback || exit 1
     fi
-    { rm -f $records/generation.previous && flush $records; } ||
+    { rm -f "$records/generation.previous" && flush "$records"; } ||
         fail "the record generation.previous could not be removed"
     rm -f $pins/previous || fail "the pin previous could not be removed"
 }
@@ -509,14 +555,14 @@ restore_records()
 {
     listed $home root.ext2 || fail "$image is gone, which was there before the release"
     open_image
-    now=$(record $records/generation) || exit 1
+    now=$(record "$records/generation") || exit 1
     was=$(record $BEFORE/records/generation) || exit 1
     if [ -n "$now" ] && [ "$now" != "$staged" ] && [ "$now" != "$was" ]; then
         close_image
         echo "nixstage: the image has started $now since, and keeps its records"
         return 1
     fi
-    now=$(record $records/generation.candidate) || exit 1
+    now=$(record "$records/generation.candidate") || exit 1
     was=$(record $BEFORE/records/generation.candidate) || exit 1
     [ -z "$now" ] || [ "$now" = "$staged" ] || [ "$now" = "$was" ] || later=candidate
     while read -r name target; do
@@ -529,7 +575,7 @@ restore_records()
     done << EOF
 $kept
 EOF
-    l=$(ls -A $records) || fail "the image's records do not list"
+    l=$(ls -A "$records") || fail "the image's records do not list"
     while IFS= read -r n; do
         case $n in
             generation.* | health | release)
@@ -605,10 +651,10 @@ restore()
         # A new image that the release had committed is the machine's, and its
         # generation and pin stay. The release did not end, so its name goes.
         open_image
-        if listed $records release; then
-            grep -qxF "system $staged" $records/release
+        if listed "$records" release; then
+            grep -qxF "system $staged" "$records/release"
             case $? in
-                0) rm -f $records/release || fail "the record release could not be removed" ;;
+                0) rm -f "$records/release" || fail "the record release could not be removed" ;;
                 1) ;;
                 *) fail "the record release does not read" ;;
             esac
@@ -632,11 +678,11 @@ registered()
         n == 5 { skip = $1; n = 0 }' $STAGE/registration
 }
 
-# contents PATH: print the SHA-256 of PATH as Nix writes it out, and fail when
-# it could not be read whole.
+# contents PATH: print the SHA-256 of PATH, as `inside` sees it, as Nix writes
+# it out, and fail when it could not be read whole.
 contents()
 {
-    c=$({ { "$top/sw/bin/nix-store" --dump "$1" < /dev/null 2> $STAGE/error ||
+    c=$({ { inside "$top/sw/bin/nix-store" --dump "$1" < /dev/null 2> $STAGE/error ||
         echo unread >&3; } | sha256sum | cut -d ' ' -f 1 >&3; } 3>&1)
     [ "${#c}" -eq 64 ] && echo "$c"
 }
@@ -649,7 +695,7 @@ replace()
         there "$new" || continue
         p=${new##*/}
         want=$(registered "/nix/store/$p")
-        is=$(contents "$new") || fail "the new copy of $p does not read: $(cat $STAGE/error)"
+        is=$(contents "/nix/replace/$p") || fail "the new copy of $p does not read: $(cat $STAGE/error)"
         [ "$is" = "$want" ] || {
             rm -rf "$REPLACE/${p:?}"
             # An earlier release's, whose path this system does not need.
@@ -685,7 +731,7 @@ judge()
     bad='' unread='' why='' n=0
     while read -r p; do
         n=$((n + 1))
-        ! "$top/sw/bin/nix-store" --verify-path "$p" < /dev/null 2> $STAGE/refused || continue
+        ! inside "$top/sw/bin/nix-store" --verify-path "$p" < /dev/null 2> $STAGE/refused || continue
         want=$(registered "$p")
         : > $STAGE/error
         if is=$(contents "$p") && [ -n "$want" ] && [ "$is" != "$want" ]; then
@@ -732,7 +778,7 @@ set_zone()
         *) return 0 ;;
     esac
     open_image
-    { rm -f $mnt/etc/localtime && ln -s "/etc/zoneinfo/${zone##*/zoneinfo/}" $mnt/etc/localtime; } ||
+    { rm -f "$mnt/etc/localtime" && ln -s "/etc/zoneinfo/${zone##*/zoneinfo/}" "$mnt/etc/localtime"; } ||
         fail "the time zone could not be written"
     close_image
 }
@@ -744,21 +790,21 @@ stage()
     for f in closure registration root.ext2.gz; do
         [ -s $STAGE/$f ] || fail "$STAGE/$f is not there"
     done
-    { mkdir -p /nix && mount -o bind /data/nix /nix; } || fail "/data/nix would not mount on /nix"
-    store=1
+    open_store
     list_paths
     mkdir -p $pins $profiles || fail "the directories of the pins and the profile could not be made"
     save
     replace
     : > $DAMAGED
-    "$top/sw/bin/nix-store" --load-db < $STAGE/registration ||
+    inside "$top/sw/bin/nix-store" --load-db < $STAGE/registration ||
         fail "the store's paths could not be registered"
-    xargs "$top/sw/bin/nix-store" --verify-path < $STAGE/paths || judge
+    # As `inside` runs one, which xargs cannot call.
+    HOME=/home TMPDIR=/home xargs chroot "$tree" "$top/sw/bin/nix-store" --verify-path < $STAGE/paths || judge
     rm -f $DAMAGED
     # After the check, which notes a generation that has lost its init as
     # damaged, so that the release started again copies it anew.
-    [ -x "$top/init" ] || fail "$top has no init to start"
-    "$top/sw/bin/nix-env" -p /nix/var/nix/profiles/system --set "$top" ||
+    [ -x "/data/nix/store/${top##*/}/init" ] || fail "$top has no init to start"
+    inside "$top/sw/bin/nix-env" -p /nix/var/nix/profiles/system --set "$top" ||
         fail "$top could not be made the system profile"
     flush /data || fail "the system profile could not be written"
     # The mixer of this root, for the volume after a boot of the new one.
@@ -778,7 +824,7 @@ stage()
         return
     fi
     open_image
-    now=$(record $records/generation) || exit 1
+    now=$(record "$records/generation") || exit 1
     if [ "$now" = "$top" ]; then
         close_image
         echo "nixstage: running"
@@ -792,14 +838,14 @@ stage()
 
 # journal TOPLEVEL: print what the image's last boot since `stage` wrote to its
 # journal, for a system that restarted the machine before anyone could ask it.
+# Its times are UTC, since `tree` has no time zone.
 journal()
 {
     spec > /dev/null
-    { mkdir -p /nix && mount -o bind /data/nix /nix; } || fail "/data/nix would not mount on /nix"
-    store=1
+    open_store
     since=$(stat -c %Y $STAGE/paths) || fail "nothing was staged"
     open_image
-    "$1/sw/bin/journalctl" -D $mnt/var/log/journal -b --since "@$since" --no-pager ||
+    inside "$1/sw/bin/journalctl" -D /root/var/log/journal -b --since "@$since" --no-pager ||
         fail "the image's journal could not be read"
     close_image
 }
