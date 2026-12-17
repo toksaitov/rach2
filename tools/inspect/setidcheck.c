@@ -4868,7 +4868,9 @@ static int selftest(struct allow *allow)
              "file 04755:0:0 /su build/utils/sbin/su\n"
              "file 04755:0:0 /passwd build/utils/sbin/passwd\n"
              "file 04755:0:0 /musl/suidmusl.suid "
-             "build/tests/musl/suidmusl\n");
+             "build/tests/musl/suidmusl\n"
+             "file 04755:0:0 /musl/isomusl.suid "
+             "build/tests/musl/isomusl\n");
     used = (size_t)snprintf(longest, sizeof(longest), "file 0755 /pad build/utils/cat");
     while (used < MAX_LINE)
         longest[used++] = ' ';
