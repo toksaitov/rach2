@@ -6,6 +6,7 @@
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/network/ip6/addr6.c
+ * host-deps: rach2/sys/network/socket/address_route.c
  *
  * A machine on a real network is handed whatever arrives, and what arrives is
  * not always well formed: a header cut short by a bad cable, a length field
@@ -34,7 +35,9 @@
  * limit of 0, its drain ended by its budgets of datagrams and of time
  * on pit.c's stopwatch, over a reference counter of the PM timer's rate
  * and width that the deliveries move, and the interface a broadcast
- * leaves by on a machine with two cards, a datagram to a group by `lo`,
+ * leaves by on a machine with two cards, the source a connect chooses
+ * there, by the card that holds a bound source for a group and with the
+ * route's error first for one in 127/8, a datagram to a group by `lo`,
  * which goes onto the backlog, and one to a group with TTL 0, which reaches
  * no driver, with a packet hook and without. `ipfrag.c` is
  * compiled in too, and the receive rows reassemble a datagram from its
@@ -489,16 +492,20 @@ static struct netdev second_iface;
 static int ifaces = 1;
 
 static int route_available = 1; /* netdev_route_on finds a route while set */
+static int route_named_only;    /* it reaches only the card named while set */
 static unsigned route_queries;  /* the routes netdev_route_on was asked for */
 
 /** Return the interface a datagram to `dst` leaves by, whatever `ifindex`,
  * with `dst` itself as the next hop in `*via`, or NULL when
- * `route_available` is clear. */
+ * `route_available` is clear; while `route_named_only` is set, as on a
+ * machine with no default route, the card `ifindex` names, NULL for 0. */
 struct netdev *netdev_route_on(uint32_t dst, int ifindex, uint32_t *via)
 {
-    (void)ifindex;
     route_queries++;
     *via = dst;
+    if (route_named_only) {
+        return ifindex ? netdev_by_index(ifindex) : 0;
+    }
     return route_available ? &the_iface : 0;
 }
 
@@ -718,6 +725,55 @@ struct percpu cpu_table[NR_CPUS];
 
 #include "../../rach2/sys/network/ip/ipfrag.c"
 #include "../../rach2/sys/network/ip/pmtu.c"
+
+/* The IPv6 half of `address_route.c`, which no row reaches: no IPv6
+ * address, route or neighbour. */
+
+/** No card holds an IPv6 address. */
+struct netdev *netdev_owner6(const uint8_t *addr)
+{
+    (void)addr;
+    return 0;
+}
+
+/** Nor any particular one. */
+int netdev_holds6(struct netdev *nd, const uint8_t *addr)
+{
+    (void)nd;
+    (void)addr;
+    return 0;
+}
+
+/** No route reaches an IPv6 destination. */
+struct netdev *ip6_route(const uint8_t *dst, int ifindex, uint8_t *via)
+{
+    (void)dst;
+    (void)ifindex;
+    (void)via;
+    return 0;
+}
+
+/** Nor when only asked which card. */
+struct netdev *ip6_route_find(const uint8_t *dst, int ifindex, uint8_t *via)
+{
+    return ip6_route(dst, ifindex, via);
+}
+
+/** No IPv6 source exists. */
+int ip6_source(const struct netdev *out, const uint8_t *dst, uint8_t *src)
+{
+    (void)out;
+    (void)dst;
+    (void)src;
+    return -EADDRNOTAVAIL;
+}
+
+/** The default hop limit, which no row reads. */
+uint8_t nd6_hop_limit(const struct netdev *nd)
+{
+    (void)nd;
+    return 64;
+}
 
 /* The counters /proc/net/snmp reports, which net_core.c defines. */
 struct net_mib net_mib;
@@ -1251,6 +1307,54 @@ static void test_tx_errors(void)
                      0) == 0 &&
               tx_frames == 5 && read16be(ip_tx_buf + 6) == 0);
     arp_known = 0;
+}
+
+/**
+ * Choose a source as a datagram socket's connect and getsockname do
+ * (`ip_source_on`), on a machine of two cards whose routes reach only a
+ * card the sender names, as one with no default route does. A group from
+ * the second card's address takes that card, in a connect bound to it too
+ * (`net_addr_source`), as the send from it does, and nothing else reaches
+ * it. A source in 127/8 is ENETUNREACH with no route,
+ * and EINVAL with a route by a card, as Linux's ip_route_output_key_hash
+ * looks the route up before __mkroute_output refuses the source.
+ */
+static void test_source_on(void)
+{
+    static uint8_t data[8];
+    uint32_t group = 0xEF010203u, loop = 0x7F000001u, far = 0x08080808u, src = 0;
+    net_addr_t from;
+
+    reset();
+    second_iface = the_iface;
+    second_iface.name[3] = '1';
+    second_iface.index = 2;
+    second_iface.mac[5] = 0x57;
+    second_iface.ip = 0xC0A8070Au;
+    second_iface.gateway = 0;
+    ifaces = 2;
+    tx_answer = NETDEV_TX_OK;
+    route_named_only = 1;
+    CHECK("a group from no source and by no card has no route",
+          ip_source_on(0, group, 0, &src) == -ENETUNREACH);
+    CHECK("a group from the second card's address takes that card, from its address",
+          ip_source_on(second_iface.ip, group, 0, &src) == 0 && src == second_iface.ip);
+    CHECK("and so does a connect bound to that address",
+          net_addr_source(net_addr4(second_iface.ip), net_addr4(group), 0, &from) == 0 &&
+              from.v4 == second_iface.ip);
+    tx_frames = 0;
+    tx_card = 0;
+    CHECK("as the send from that address leaves by it",
+          ip_tx_opts(second_iface.ip, group, IP_PROTO_UDP, data, sizeof(data), 1, IP_PMTUDISC_WANT,
+                     0) == 0 &&
+              tx_frames == 1 && tx_card == &second_iface);
+    route_named_only = 0;
+    route_available = 0;
+    CHECK("a source in 127/8 with no route is ENETUNREACH",
+          ip_source_on(loop, far, 0, &src) == -ENETUNREACH);
+    route_available = 1;
+    CHECK("and with a route by a card, EINVAL", ip_source_on(loop, far, 0, &src) == -EINVAL);
+    ifaces = 1;
 }
 
 /**
@@ -1874,6 +1978,7 @@ int main(void)
     deliver(f, n + 28);
     CHECK("ARP reaches the ARP parser", to_arp == 1);
 
+    test_source_on();
     test_tx_group_lo();
     test_tx_group_ttl0();
 
