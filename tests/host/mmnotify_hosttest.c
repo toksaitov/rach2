@@ -4,7 +4,7 @@
  * mmnotify64_hosttest.c runs the same rows with x86-64's.
  *
  * host-deps: rach2/sys/mm/vm.c rach2/sys/mm/frame.c rach2/sys/mm/notify.c
- * host-deps: rach2/sys/mm/pressure.c
+ * host-deps: rach2/sys/mm/pressure.c rach2/sys/mm/regions.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/mmap_lock_host.c
@@ -16,8 +16,8 @@
  * host-cflags: -U__PTRDIFF_TYPE__ -D__PTRDIFF_TYPE__=int
  *
  * mm_model.h includes paging.c whole over a model of the page tables, and
- * pressure.c is the kernel's, over caches that give nothing back and an
- * out-of-memory path that no row reaches. The rows:
+ * pressure.c is the kernel's, over caches that give nothing back and a
+ * signal path that reaches only the reap rows' victim. The rows:
  * a registered range is called for each change that overlaps it, with the
  * part they share, its count raised, and not for a change outside it or in
  * another address space; a range may unregister itself in its call, and one
@@ -37,8 +37,12 @@
  * the object's end, a batch at a time; a zap during a batch's calls maps
  * nothing of the batch, and a region cut short maps what remains. A zap
  * walk that waits for one space's lock zaps again a space that faulted the
- * object back in while it waited. `--lock-only` runs the rows of faults
- * that let the regions' lock go, and the walk, alone.
+ * object back in while it waited. The out-of-memory killer ends a process
+ * whose space a reader holds past its end, and the next choice reaps the
+ * space: its private pages are freed and its memfd's region removed, the
+ * memfd's pages freed with it, while a disk file's shared region stays; the
+ * choice after waits for the space no more. `--lock-only` runs the rows of
+ * faults that let the regions' lock go, and the walk, alone.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -50,6 +54,7 @@
 #include "fs/synthfs.h"
 #include "proc/ns.h"
 #include "proc/sched.h"
+#include "proc/tgroup.h"
 #include "timer.h"
 
 #define VA (WIN_BASE)
@@ -104,7 +109,8 @@ int proc_in_syscall(void)
     return in_call;
 }
 
-/* ---- the out-of-memory path: no row takes memory down to the reserve ---- */
+/* ---- the out-of-memory path: the reap's rows choose a victim, and no row
+ * takes memory down to the reserve ---- */
 
 /** 0: the model has no kernel thread. */
 int proc_is_kthread(const process_t *p)
@@ -172,19 +178,22 @@ void procfs_put_u64(struct procfs_text *t, uint64_t v)
     (void)v;
 }
 
-/** NULL: no process takes a signal here. */
+/* The process the killer may end, which the reap's rows name, and the
+ * SIGKILLs it was sent. */
+static process_t *oom_target;
+static uint32_t oom_signals;
+
+/** `p` when it is the row's target, NULL for every other process. */
 process_t *signal_process_target(process_t *p)
 {
-    (void)p;
-    return NULL;
+    return p == oom_target ? p : NULL;
 }
 
-/** Nothing: no process takes a signal here. */
+/** Count a SIGKILL to the row's target. */
 void signal_post_multi(process_t *target, int signo, const struct k_siginfo *info)
 {
-    (void)target;
-    (void)signo;
     (void)info;
+    oom_signals += target == oom_target && signo == SIGKILL;
 }
 
 /** Nothing: the model runs one thread. */
@@ -758,6 +767,114 @@ static void walk_rows(void)
           "no hold of the regions' lock is left after the walk");
 }
 
+/* ---- the reap of a victim's space that a reader holds ---- */
+
+#define VO (VZ + 64 * P)
+
+/* A file of two pages, a memfd's or a disk file's, which its share lends
+ * and its release frees, as a memfd's last put frees its memory. */
+struct pages_file {
+    struct vm_file vf; /* first, so that the file is the record */
+    uintptr_t frames[2];
+    uint32_t released;
+};
+
+/** Lend page `pgoff` of the file, with a reference for the mapping. */
+static int pages_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
+{
+    struct pages_file *pf = (struct pages_file *)f;
+
+    if (pgoff >= 2) {
+        return -ENXIO;
+    }
+    *phys = pf->frames[pgoff];
+    frame_ref(*phys);
+    return 0;
+}
+
+/** Free the file's pages: no one has the file any more. */
+static void pages_release(struct vm_file *f)
+{
+    struct pages_file *pf = (struct pages_file *)f;
+
+    free_frame(pf->frames[0]);
+    free_frame(pf->frames[1]);
+    pf->released++;
+}
+
+static struct pages_file memfd, disk;
+static struct tgroup tg_b;
+
+/** Give `pf` two pages and map it shared at `at` in B, its only holder,
+ * with both pages faulted in. */
+static int pages_map(struct pages_file *pf, uintptr_t at)
+{
+    pf->vf.refs = 1;
+    pf->vf.share = pages_share;
+    pf->vf.release = pages_release;
+    pf->frames[0] = alloc_frame();
+    pf->frames[1] = alloc_frame();
+    if (vm_insert_file(&mm_b.vm, at, at + 2 * P, VM_PROT_READ, VM_SHARED, &pf->vf, 0) != 0) {
+        return 0;
+    }
+    vm_file_put(&pf->vf);
+    return resolve_held(&mm_b, at, 0, ~(uintptr_t)0) == 1 &&
+           resolve_held(&mm_b, at + P, 0, ~(uintptr_t)0) == 1;
+}
+
+/**
+ * The killer ends B, whose space holds a written private region, a memfd
+ * mapped shared and a disk file mapped shared. B lets the space go, but a
+ * reader of its memory still holds it. The next choice reaps the space: the
+ * private pages are freed, the memfd's region is removed and the memfd's
+ * pages with it, since the region had the last reference, and the disk
+ * file's region, whose pages are the file cache's, stays. Once reaped, the
+ * space is waited for no more.
+ */
+static void reap_rows(void)
+{
+    const struct process *victim = NULL;
+    uintptr_t priv;
+    int rc;
+
+    model_shmem = &memfd.vf;
+    check(vm_insert(&mm_b.vm, VO, VO + 2 * P, RW, VM_ANON) == 0 &&
+              resolve_held(&mm_b, VO, 1, ~(uintptr_t)0) == 1 && pages_map(&memfd, VO + 4 * P) &&
+              pages_map(&disk, VO + 8 * P),
+          "B writes a private page and maps a memfd and a disk file shared, each with two"
+          " pages in");
+    priv = PTE_ADDR(pte_of(&dir_b, VO));
+    check(frame_word(memfd.frames[0]) == 2u && frame_word(memfd.frames[1]) == 2u,
+          "each memfd page has the file's reference and the mapping's");
+
+    tg_b.threads = &proc_b;
+    proc_b.tg = &tg_b;
+    proc_b.tgid = 2;
+    proc_b.state = PROC_READY;
+    oom_target = &proc_b;
+    rc = mem_oom_kill_in(NULL, NULL, &victim);
+    check(rc == 2 && victim == &proc_b && mm_b.oom_victim && oom_signals == 1, "the killer ends B");
+
+    proc_b.mm = NULL;
+    rc = mem_oom_kill_in(NULL, NULL, &victim);
+    check(rc == 1 && mm_b.reaped && !mmap_held(&mm_b, 0),
+          "once B has let its space go to a reader, the next choice reaps the space and waits");
+    check(vm_find(&mm_b.vm, VO) != NULL && pte_of(&dir_b, VO) == 0 && frame_word(priv) == 0u,
+          "the private page is freed and its region stays");
+    check(vm_find(&mm_b.vm, VO + 4 * P) == NULL && memfd.released == 1 &&
+              frame_word(memfd.frames[0]) == 0u && frame_word(memfd.frames[1]) == 0u,
+          "the memfd's region is removed, and its pages freed with the memfd");
+    check(vm_find(&mm_b.vm, VO + 8 * P) != NULL && (pte_of(&dir_b, VO + 8 * P) & PTE_P) &&
+              disk.released == 0 && frame_word(disk.frames[0]) == 2u,
+          "the disk file's region stays, with its pages");
+
+    rc = mem_oom_kill_in(NULL, NULL, &victim);
+    check(rc == 0 && oom_signals == 1,
+          "the reaped space is waited for no more, and no other process is ended");
+    oom_target = NULL;
+    model_shmem = NULL;
+}
+
 /** Run the rows, or with `--lock-only` the faults that let the regions' lock
  * go and the walk that waits for one, alone. */
 int main(int argc, char **argv)
@@ -775,5 +892,6 @@ int main(int argc, char **argv)
     lock_rows();
     whole_rows();
     walk_rows();
+    reap_rows();
     return model_end();
 }

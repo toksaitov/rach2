@@ -18,10 +18,12 @@
 #include "../proc/tgroup.h"
 #include "../timer.h"
 #include "filecache.h"
+#include "filemap.h"
 #include "mm.h"
 #include "notify.h"
 #include "pagecache.h"
 #include "paging.h"
+#include "regions.h"
 
 /* The interrupt depth while no process is current, as at boot. While one is,
  * the depth is kept in its record instead: a handler that switches to another
@@ -432,9 +434,11 @@ static void oom_kill(const process_t *victim)
     }
 }
 
+/** A region removed whole keeps every other region where it is
+ * (`vm_detach`), so the next one is taken before the removal. */
 int mem_oom_reap(struct mm *mm, int try)
 {
-    const vma_t *r;
+    vma_t *r, *next;
 
     if (!try) {
         mmap_write_lock(mm);
@@ -444,8 +448,14 @@ int mem_oom_reap(struct mm *mm, int try)
     if (!mm->reaped) {
         mm->reaped = 1;
         paging_zap_note(mm);
-        for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
-            if (r->type != VM_SHARED && !(r->prot & VM_PROT_IO)) {
+        for (r = vm_first(&mm->vm); r; r = next) {
+            next = vm_next(r);
+            if (r->prot & VM_PROT_IO) {
+                continue;
+            }
+            if (filemap_in_memory(r->file)) {
+                (void)regions_unmap(mm, r->start, r->end);
+            } else if (r->type != VM_SHARED) {
                 mmn_notify(mm, MMN_DROP, r->start, r->end);
                 unmap_user_range(mm, r->start, r->end);
             }
