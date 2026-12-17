@@ -58,15 +58,16 @@ die() {
 # record NAME: print the store path in record NAME, `running` being the
 # image's own, and nothing for a record that is not there. One that is there
 # and does not read, or is not one store path and its newline as nix-init(8)
-# reads it, ends the command, which would otherwise take it for one that is not
-# there or for a generation and change the others by that; since it runs in a
-# shell of its own, the caller writes `x=$(record NAME) || exit 1`. [ -e ] is
-# false as well for a name whose inode does not read, so a name the directory
-# lists is there.
+# reads it, byte for byte, ends the command, which would otherwise take it for
+# one that is not there or for a generation and change the others by that;
+# since it runs in a shell of its own, the caller writes `x=$(record NAME) ||
+# exit 1`. A NUL byte, which the shell drops from what a command prints, is
+# read as a space, which no store path has. [ -e ] is false as well for a name
+# whose inode does not read, so a name the directory lists is there.
 record() {
     f=$(record_file "$1")
     if [ -e "$f" ]; then
-        r=$(cat "$f" && echo .) || die "the record $1 does not read"
+        r=$(tr '\0' ' ' < "$f" && echo .) || die "the record $1 does not read"
         r=${r%.}
         case $r in
             *"$NL") r=${r%"$NL"} ;;

@@ -21,12 +21,15 @@
 #              lacks the system
 #   writeback  keep fails when the removal of the mark `unfinished` did not
 #              reach the disk, as syncfs(2) says and sync(2) does not
+#   record     the readers of the image's records, nixstage.sh's and that of
+#              rach2-generation under bash, as it is installed, refuse a store
+#              path followed by a NUL byte and a newline, as nix-init does
 #
 # Each prints `check: CASE: pass` or `check: CASE: fail: WHY`. Exit 0 when all
 # pass, 1 when one fails, 2 for a wrong use. Needs unshare and a /nix/store.
 
 # shellcheck disable=SC2329 # the cases are called by name, at the end
-CASES="profile unread grep list writeback"
+CASES="profile unread grep list writeback record"
 here=$(cd "$(dirname "$0")" && pwd -P)
 
 # machine: make the case's machine in $t, and $t/nixstage.sh, the functions of
@@ -62,6 +65,14 @@ nixstage()
         eval "${more:-}"
         "$@"
     ) > "$t/out" 2>&1
+}
+
+# reader NAME: run rach2-generation's reader of its record NAME under bash on
+# the case's machine, its output in $t/out.
+reader()
+{
+    # shellcheck disable=SC2016 # bash expands it
+    bash -c '. "$1/generation.sh" && RECORDS=$1/etc/rach2 && record "$2"' sh "$t" "$1" > "$t/out" 2>&1
 }
 
 # has NAME ...: fail unless the profiles still have each link NAME.
@@ -129,6 +140,20 @@ case_writeback()
 [ $# -eq 0 ] || { echo "sync: error syncing '$2': input/output error" >&2; exit 1; }
 EOF
     ! nixstage keep || { echo "keep passed"; return 1; }
+}
+
+case_record()
+{
+    f=$t/etc/rach2/generation.previous
+    sed '/^case "${1:-} $#" in$/,$d' "$here/../../nix/activation/rach2-generation.sh" > "$t/generation.sh" &&
+        echo "$g1" > "$f" || return 1
+    { nixstage record "$f" && [ "$(cat "$t/out")" = "$g1" ]; } ||
+        { echo "nixstage.sh refused a whole record: $(tail -n 1 "$t/out")"; return 1; }
+    { reader previous && [ "$(cat "$t/out")" = "$g1" ]; } ||
+        { echo "rach2-generation refused a whole record: $(tail -n 1 "$t/out")"; return 1; }
+    printf '%s\0\n' "$g1" > "$f" || return 1
+    ! nixstage record "$f" || { echo "nixstage.sh took a record with a NUL byte"; return 1; }
+    ! reader previous || { echo "rach2-generation took a record with a NUL byte"; return 1; }
 }
 
 if [ "${1:-}" = --in ]; then
