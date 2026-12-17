@@ -92,14 +92,37 @@ def programs(guest, user):
 def remote_timer(guest, desk):
     """An idle minute, which the compositor counts, passes over a remote
     desktop with a client."""
-    # The end of the desktop ends the script too, and is judged below.
-    guest.command(f"/run/as {desk.user} sh -c " + shlex.quote(
-        f"""swayidle -w timeout {IDLE} 'touch $XDG_RUNTIME_DIR/idle' > /dev/null 2>&1 &
-        until test -e $XDG_RUNTIME_DIR/idle; do
-            pgrep -u $(id -u) -x rdp-session > /dev/null || exit
+    desk.run(f"""
+        idle_dir= timer=
+        cleanup() {{
+            if [ -n "$timer" ]; then
+                kill "$timer" 2>/dev/null || :
+                wait "$timer" 2>/dev/null || :
+            fi
+            [ -z "$idle_dir" ] || rm -rf "$idle_dir"
+        }}
+        trap cleanup EXIT
+        trap 'exit 1' HUP INT TERM
+        idle_dir=$(mktemp -d "$XDG_RUNTIME_DIR/check-idle.XXXXXX")
+        export idle_mark="$idle_dir/idle"
+        swayidle -w timeout {IDLE} 'touch "$idle_mark"' &
+        timer=$!
+        until test -f "$idle_mark"; do
+            if ! pgrep -u "$(id -u)" -x rdp-session > /dev/null; then
+                echo "rdp-installed: the desktop ended before the idle notification" >&2
+                exit 1
+            fi
+            if ! kill -0 "$timer" 2>/dev/null; then
+                status=0
+                wait "$timer" || status=$?
+                timer=
+                test ! -f "$idle_mark" || break
+                echo "rdp-installed: swayidle exited before the idle notification ($status)" >&2
+                exit 1
+            fi
             sleep 1
         done
-        kill $!""") + " || true")
+    """)
     lines = says(guest)
     if "the output is off" in lines or f"the desktop of {USER} ends" in lines:
         raise RuntimeError("a timer switched the remote desktop's output off: "

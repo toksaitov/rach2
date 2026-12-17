@@ -311,19 +311,21 @@ def keyboard(guest):
     it."""
     select = "chord 0x1d 0x1e"
     switch = "chord 0x38 0x2a"
+    witness = 0
 
-    def mark(name, stays=False):
-        """Require the file to name `name`, serving the connection. The session
-        rewrites the file only when the layout changes, so after an input that
-        changes it the look waits for the file to name another layout than at
-        the last look, and one where the layout `stays` reads it at once; a
-        wrong layout then fails the look instead of being waited out."""
-        wait = ("" if stays else
-                'while [ "$(cat "$f" 2> /dev/null)" = "$(cat "$s")" ]; do sleep 0.1; done; ')
-        script = ('f="$XDG_RUNTIME_DIR/rdp-keyboard" s="$XDG_RUNTIME_DIR/check-keyboard"; '
-                  f'touch "$s" && {wait}n=$(cat "$f") && echo "$n" > "$s" && [ "$n" = {name} ] || '
-                  f'{{ echo "keyboard: the layout is $n, not {name}" >&2; exit 1; }}')
-        return "serve " + shlex.join([*guest.ssh, f"/run/as {USER} sh -c {shlex.quote(script)}"])
+    def mark(name):
+        """Copy a fresh character typed independently of the layout, read the
+        layout once, and remove the character. The copy confirms the desktop
+        handled input after the switch even when the layout stayed the same."""
+        nonlocal witness
+        char = chr(ord("A") + witness)
+        witness += 1
+        script = ('n=$(cat "$XDG_RUNTIME_DIR/rdp-keyboard") && '
+                  f'[ "$n" = {name} ] || '
+                  f'{{ echo "keyboard: expected {name}, found $n" >&2; exit 1; }}')
+        read = "serve " + shlex.join([*guest.ssh, f"/run/as {USER} sh -c {shlex.quote(script)}"])
+        return ("key e0x4f", f"unicode {char}", "chord 0x2a e0x4b", COPY,
+                f"expect-clip {char}", read, "key 0x0e")
 
     def client(layout, *commands):
         """Connect a client of the Windows layout `layout` and run `commands`."""
@@ -338,20 +340,20 @@ def keyboard(guest):
     # qwe, then Russian and Kyrgyz after Alt+Shift and Shift+Alt, with Caps
     # Lock on from the client for one key, then the next after a click.
     client("0x0409", "pixel 550 375 ffffff", "click 550 375", select,
-           "key 0x10 0x11 0x12", mark("us", stays=True), switch, mark("ru"),
-           "key 0x10 0x11 0x12", "locks caps", "key 0x10", "locks", mark("ru", stays=True),
-           "chord 0x2a 0x38", mark("kg"),
-           "key 0x0c 0x0d 0x2b", switch, mark("us"), "key 0x10", select, COPY,
+           "key 0x10 0x11 0x12", *mark("us"), switch, *mark("ru"),
+           "key 0x10 0x11 0x12", "locks caps", "key 0x10", "locks", *mark("ru"),
+           "chord 0x2a 0x38", *mark("kg"),
+           "key 0x0c 0x0d 0x2b", switch, *mark("us"), "key 0x10", select, COPY,
            "expect-clip qwe\u0439\u0446\u0443\u0419\u04e9\u04a3\u04afq",
-           shows["us"], panel_mark, mark("ru"), shows["ru"])
+           shows["us"], panel_mark, *mark("ru"), shows["ru"], select)
     print("rdp-installed: Alt+Shift and the panel's mark switch the keyboards, a lock sync not")
     # A client of the same layout finds Russian in use, and one of another
     # layout begins on its own, the keymap adding German.
-    client("0x0409", mark("ru", stays=True), shows["ru"], "key 0x10", switch, mark("kg"),
-           shows["kg"], switch, mark("us"), select, COPY, "expect-clip \u0439")
-    client("0x0407", mark("de"), "key 0x15", switch, mark("us"), "key 0x15", select, COPY,
+    client("0x0409", *mark("ru"), shows["ru"], select, "key 0x10", switch, *mark("kg"),
+           shows["kg"], switch, *mark("us"), select, COPY, "expect-clip \u0439")
+    client("0x0407", *mark("de"), select, "key 0x15", switch, *mark("us"), "key 0x15", select, COPY,
            "expect-clip zy")
-    client("0x0440", mark("kg"), "key 0x0c", switch, mark("us"), select, COPY,
+    client("0x0440", *mark("kg"), select, "key 0x0c", switch, *mark("us"), select, COPY,
            "expect-clip \u04e9")
     print("rdp-installed: the keyboards follow a reconnection and the client's layout")
 
