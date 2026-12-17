@@ -21,7 +21,10 @@
  * it, its requests carry it and its replies reach it; a bind gives it the
  * one asked for, which its requests then carry, unless another socket or a
  * ping of the kernel's holds that one; and a second bind is refused. A raw
- * socket takes an echo reply whatever its checksum.
+ * socket takes an echo reply whatever its checksum. An ICMP error about a
+ * request, a router's or this machine's own when the search for the next hop
+ * fails, is queued on the socket that sent it when it asked for errors, and
+ * one connected that did not hears only of those Linux calls fatal.
  */
 #include "network/socket/raw.c"
 
@@ -47,6 +50,9 @@ struct ip_tx_context *ip_tx_here(void)
 
     return &here;
 }
+
+/* The card a datagram came by, 0 off the loopback backlog. */
+int ip_rx_ifindex;
 
 /** The interface a datagram came in on: the model's one card, index 1. */
 uint32_t socket_rx_ifindex(void)
@@ -269,6 +275,76 @@ static void echo_rows(void)
     CHECK(!raw_echo_id_used((uint16_t)ida), "an identifier is free once its socket ends");
 }
 
+/** Give raw.c the ICMP error of `type` and `code`, whose errno is `error`,
+ * about an echo request of identifier `id` from 10.0.0.1 to 10.0.0.99. */
+static void echo_error(int id, uint8_t type, uint8_t code, uint32_t error)
+{
+    struct sock_dgram quote;
+    uint8_t msg[8];
+
+    k_memset(&quote, 0, sizeof(quote));
+    k_memset(msg, 0, sizeof(msg));
+    quote.src = net_addr4(0x0A000063u);
+    quote.info.dst = net_addr4(0x0A000001u);
+    quote.info.ifindex = socket_rx_ifindex();
+    quote.error.origin = NET_ERR_ICMP;
+    quote.error.type = type;
+    quote.error.code = code;
+    quote.error.error = error;
+    msg[0] = 8;
+    msg[4] = (uint8_t)(id >> 8);
+    msg[5] = (uint8_t)id;
+    raw_icmp_error(net_addr4(0x0A000001u), &quote, msg, sizeof(msg));
+}
+
+/**
+ * The rows of an ICMP datagram socket's errors, as Linux's ping_err gives
+ * them. With IP_RECVERR, as ping(8) sets it, a host unreachable off the
+ * loopback backlog is queued with the request and is the pending error, also
+ * on a socket bound to another card than the one the backlog's datagrams
+ * count as, which an error by that card does not reach. Without it a
+ * connected socket hears of no host unreachable, but of a prohibition.
+ */
+static void error_rows(void)
+{
+    static struct socket a;
+    int id;
+
+    a.rcvbuf = SOCK_RCVBUF_MIN;
+    CHECK(raw_register(&a, 1, 1) == 0, "an ICMP datagram socket registers");
+    raw_echo_hold(&a);
+    id = raw_echo_id(&a);
+    a.recverr = SOCK_ERR_V4;
+    echo_error(id + 1, 3, 1, EHOSTUNREACH);
+    CHECK(a.so_error == 0, "an error about another socket's request is not its own");
+    echo_error(id, 3, 1, EHOSTUNREACH);
+    CHECK(a.so_error == EHOSTUNREACH && a.errq.count == 1 && a.errq.head->len == 8,
+          "a host unreachable is queued with the request it is about");
+    a.bound_device = 2;
+    echo_error(id, 3, 1, EHOSTUNREACH);
+    CHECK(a.errq.count == 2, "one off the loopback backlog reaches a socket bound to a card");
+    ip_rx_ifindex = 1;
+    echo_error(id, 3, 1, EHOSTUNREACH);
+    ip_rx_ifindex = 0;
+    CHECK(a.errq.count == 2, "one that came by another card does not");
+    a.bound_device = 0;
+    a.recverr = 0;
+    a.so_error = 0;
+    a.connected = 1;
+    a.remote_ip = net_addr4(0x0A000063u);
+    echo_error(id, 3, 1, EHOSTUNREACH);
+    echo_error(id, 11, 0, EHOSTUNREACH);
+    CHECK(a.so_error == 0, "a connected socket that did not ask hears of none that may pass");
+    echo_error(id, 3, 13, EHOSTUNREACH);
+    CHECK(a.so_error == EHOSTUNREACH && a.errq.count == 2, "but of a prohibition, unqueued");
+    a.so_error = 0;
+    a.connected = 0;
+    echo_error(id, 3, 13, EHOSTUNREACH);
+    CHECK(a.so_error == 0, "and an unconnected one of none");
+    sock_dgq_flush(&a.errq);
+    raw_unregister(&a);
+}
+
 /** Run the rows; return 0 when every one passes and 1 otherwise. */
 int main(void)
 {
@@ -311,6 +387,7 @@ int main(void)
     CHECK(sock.rq.count == 0 && sock.rq.head == NULL, "unregistering frees what was queued");
     echo_rows();
     port_rows();
+    error_rows();
     printf("raw-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }

@@ -155,10 +155,13 @@ int raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len);
  */
 int raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, uint16_t len);
 
-/** Queue the error `quote` and the `len` bytes it quotes at `msg` on
- * matching ICMP sockets that have receive errors enabled. The message
- * was sent from `local` to `quote->src`. The error came from
- * `quote->info.dst` on `quote->info.ifindex`. Called under the network lock. */
+/** Report the error `quote` about the `len` bytes at `msg`, an ICMP
+ * message sent from `local` to `quote->src`, to the matching ICMP sockets:
+ * one with receive errors enabled queues it, and a connected one without
+ * them hears only of a fatal one (`net_rxerror_fatal`), by SO_ERROR. The
+ * error came from `quote->info.dst` on `quote->info.ifindex`; a socket bound
+ * to a card takes one that came by it or off the loopback backlog, where this
+ * machine's own errors come. Called under the network lock. */
 void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint8_t *msg,
                     uint16_t len);
 

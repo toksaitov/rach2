@@ -307,6 +307,14 @@ static int raw_echo_matches(const struct raw_binding *b, const uint8_t *msg, uin
            (uint16_t)((msg[4] << 8) | msg[5]) == b->echo_id;
 }
 
+/** Whether `sock` hears of the error `e`, as Linux's ping_err and raw_err
+ * have it: with the receive-error option `option` of every one, and
+ * without it, when connected, of a fatal one. */
+static int raw_hears_error(const struct socket *sock, uint8_t option, const struct net_rxerror *e)
+{
+    return (sock->recverr & option) || (sock->connected && net_rxerror_fatal(e));
+}
+
 void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint8_t *msg,
                     uint16_t len)
 {
@@ -319,9 +327,11 @@ void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint
     for (b = raws; b; b = b->next) {
         struct socket *sock = b->sock;
 
-        if (b->v6 != v6 || b->proto != proto || !(sock->recverr & option) || sock->ns != ip_ns ||
+        if (b->v6 != v6 || b->proto != proto || sock->ns != ip_ns ||
+            !raw_hears_error(sock, option, &quote->error) ||
             (!net_addr_any(sock->local_ip) && !net_addr_equal(sock->local_ip, local)) ||
-            (sock->bound_device && (uint32_t)sock->bound_device != quote->info.ifindex) ||
+            (sock->bound_device && ip_rx_ifindex != 0 &&
+             (uint32_t)sock->bound_device != quote->info.ifindex) ||
             (!b->echo && sock->connected && !net_addr_equal(sock->remote_ip, quote->src))) {
             continue;
         }
@@ -330,7 +340,9 @@ void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint
              (!v6 && quote->error.error == EMSGSIZE && sock->pmtudisc == IP_PMTUDISC_DONT))) {
             continue;
         }
-        sock_dgq_put(&sock->errq, sock->rcvbuf, quote, msg, len);
+        if (sock->recverr & option) {
+            sock_dgq_put(&sock->errq, sock->rcvbuf, quote, msg, len);
+        }
         sock->so_error = (int)quote->error.error;
         wq_wake(&sock->waiters, WQ_HANGUP);
     }

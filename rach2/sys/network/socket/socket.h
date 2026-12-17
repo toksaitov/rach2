@@ -94,6 +94,16 @@ struct net_rxerror {
 #define NET_ERR_ICMP  2
 #define NET_ERR_ICMP6 3
 
+/**
+ * Whether the ICMP or ICMPv6 error `e` is one Linux calls fatal, which a
+ * connected UDP, ICMP or raw socket reports though it did not ask for
+ * errors (`recverr`): a port, protocol or host that is not there, a
+ * prohibition, a parameter problem, or a datagram too big. The others, no
+ * route, a host that does not answer and a time exceeded, may pass, and only
+ * a socket that asked hears of them.
+ */
+int net_rxerror_fatal(const struct net_rxerror *e);
+
 /* The bits of `sockflags`: SO_DEBUG, SO_OOBINLINE and SO_PASSCRED as a
  * socket of any family keeps them, though only a netlink socket's receives
  * carry credentials (`rxopt`); TCP_NODELAY and TCP_CORK of a stream
