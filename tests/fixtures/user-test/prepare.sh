@@ -182,8 +182,8 @@ else
     say "programs: add to the configuration and switch"
     if [ -z "$tree" ]; then
         tree=/root/user-test/tree
-        tar -C "$top" -cf - nix/apps nix/python nix/containers \
-            man/man8/rach2-containers.8 tests/fixtures/user-test |
+        tar -C "$top" -cf - nix/apps nix/python nix/containers nix/system/lenovo.nix \
+            man/man1 man/man8/rach2-containers.8 tests/fixtures/user-test |
             with "rm -rf $tree && mkdir -p $tree && tar -C $tree --no-same-owner -xf -"
     fi
     fixtures=$tree/tests/fixtures/user-test
