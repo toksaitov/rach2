@@ -1,0 +1,74 @@
+.Dd December 17, 2026
+.Dt PUBLISHED-KEYS 8
+.Os
+.Sh NAME
+.Nm published-keys
+.Nd find the SSH keys whose private halves are public
+.Sh SYNOPSIS
+.Nm
+.Ar
+.Nm
+.Fl r Ar file
+.Sh DESCRIPTION
+From 2026-10-09 to 2026-12-17 this system's public repository held two
+key pairs, which every image built from it let in: one as root and one as
+the test account.
+Anyone can read their private halves in the repository's history, so a
+list of keys that has either lets anyone in.
+.Pp
+.Nm
+is a shell script, installed only in the recovery image, at
+.Pa /bin/published-keys .
+Each
+.Ar file
+has the form of
+.Pa authorized_keys .
+For each line with one of the two keys it prints
+.Dl FILE: line N: NAME
+where NAME is
+.Ql rach2-root
+or
+.Ql rach2-test .
+A key is known by its fingerprint, the SHA-256 of its bytes, so options
+before it and a comment after it do not hide it.
+.Pp
+With
+.Fl r
+it prints
+.Ar file
+without those lines and changes nothing.
+.Pp
+.Xr rach2-install 8
+runs it before it lets a key into an installed machine, and on the lists
+that an update keeps.
+The builds of the images and of the NixOS system run it on every list that
+they stage.
+.Sh EXIT STATUS
+.Bl -tag -width 1 -compact
+.It 0
+A
+.Ar file
+has a published key, or
+.Fl r
+printed the rest of its
+.Ar file .
+.It 1
+No
+.Ar file
+has one.
+.It 2
+The arguments are wrong, a
+.Ar file
+could not be read, or the programs
+.Ql base64
+and
+.Ql sha256sum
+do not work.
+.El
+.Sh EXAMPLES
+To take the two keys out of root's list:
+.Dl published-keys -r /root/.ssh/authorized_keys > /tmp/list
+.Dl cat /tmp/list > /root/.ssh/authorized_keys
+.Sh SEE ALSO
+.Xr dropbear 8 ,
+.Xr rach2-install 8

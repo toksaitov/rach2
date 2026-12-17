@@ -78,6 +78,7 @@ The programs os-simple or the recovery image stages that os-real does not, with 
 | `ndwatch` | [ndwatch(8)](man8/ndwatch.8) | in-house | in-house |
 | `netup` | [netup(8)](man8/netup.8) | in-house |  |
 | `ping` | [ping(1)](man1/ping.1) | in-house |  |
+| `published-keys` | [published-keys(8)](man8/published-keys.8) |  | in-house |
 | `pwd` | [busybox-coreutils(1)](man1/busybox-coreutils.1) | in-house |  |
 | `rach2-install` | [rach2-install(8)](man8/rach2-install.8) |  | in-house |
 | `rach2-recover` | [rach2-recover(8)](man8/rach2-recover.8) |  | in-house |

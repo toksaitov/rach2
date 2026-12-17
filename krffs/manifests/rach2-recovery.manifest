@@ -57,6 +57,8 @@ file 0755 /bin/diskctl build/utils/diskctl
 # The installer itself, a shell program: it reads the manifest on the stick,
 # checks the image against it, asks which disk, writes it and reads it back.
 file 0755 /bin/rach2-install utils/rach2-install
+# What the installer finds the keys with that no installed machine may take.
+file 0755 /bin/published-keys utils/published-keys
 # The recovery menu beside it: what the machine has, a file system checked, a
 # saved image put back, a kernel installed, and a shell.
 file 0755 /bin/rach2-recover utils/rach2-recover
@@ -232,6 +234,7 @@ dir 0755 /usr/share/man/cat7
 dir 0755 /usr/share/man/cat8
 file 0644 /usr/share/man/cat7/recovery.7 build/man/cat7/recovery.7
 file 0644 /usr/share/man/cat8/rach2-install.8 build/man/cat8/rach2-install.8
+file 0644 /usr/share/man/cat8/published-keys.8 build/man/cat8/published-keys.8
 file 0644 /usr/share/man/cat8/rach2-recover.8 build/man/cat8/rach2-recover.8
 file 0644 /usr/share/man/cat8/reflash.8 build/man/cat8/reflash.8
 file 0644 /usr/share/man/cat8/bootctl.8 build/man/cat8/bootctl.8

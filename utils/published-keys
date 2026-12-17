@@ -1,0 +1,109 @@
+#!/bin/sh
+#
+# published-keys: find the SSH keys whose private halves are public.
+#
+# Two key pairs of this project can be read by anyone in its repository's
+# history: rach2-root, which every image of 2026-10-09 to 2026-12-17 let in
+# as root, and rach2-test, which they let in as the test account. A list of
+# keys that has either lets anyone in. This names such a key in a list, or
+# takes it out, for the installer, for the build's own lists and for the
+# NixOS system.
+#
+# Usage: published-keys FILE...
+#        published-keys -r FILE
+#
+# A FILE has the form of authorized_keys. The first form prints
+# `FILE: line N: NAME` for each line with such a key, and exits 0 when there
+# is one and 1 when there is none. `-r` prints FILE without those lines and
+# exits 0. The exit status is 2 when a FILE cannot be read, when a program
+# this needs does not work, and for a usage error.
+#
+
+set -uf
+
+# die MESSAGE: print it as a diagnostic and exit with status 2.
+die() {
+    echo "published-keys: $1" >&2
+    exit 2
+}
+
+# Print the SHA-256 of standard input in hexadecimal; macOS has only shasum.
+digest() {
+    if command -v sha256sum > /dev/null 2>&1; then
+        sha256sum
+    else
+        shasum -a 256
+    fi | cut -d ' ' -f 1
+}
+
+# name_of DIGEST: print the name of the published key whose fingerprint is
+# DIGEST, the SHA-256 of the key's bytes, or nothing. `ssh-keygen -l` prints
+# the same fingerprints in base64:
+#
+#   SHA256:413NBsqJRWVwqwhEHaiVn/6V2HytsHId2xhPwJ8JBq8 rach2-root
+#   SHA256:BgEEszYptzqVOH+p1XEl4To1T06WOGQl3JKFATyKgZo rach2-test
+name_of() {
+    case $1 in
+        e35dcd06ca89456570ab08441da8959ffe95d87cadb0721ddb184fc09f0906af) echo rach2-root ;;
+        060104b33629b73a95387fa9d57125e13a354f4e96386425dc9285013c8a819a) echo rach2-test ;;
+    esac
+}
+
+# ends OPTION FILE...: grep the FILEs for the last characters of either key, so
+# that lists with neither cost one process.
+ends() {
+    LC_ALL=C grep -a -F -e Bgq/QsLta -e rkxFvFfsv "$@"
+}
+
+# published FILE: print `N NAME` for each line N of FILE with a published key.
+# Every word that can be a key, whose base64 begins with the A of a length's
+# zero bytes, is compared by its fingerprint. sshd skips a carriage return in
+# a key.
+published() {
+    ends -n "$1" | while IFS= read -r found; do
+        for word in ${found#*:}; do
+            case $word in AAAA*) ;; *) continue ;; esac
+            name=$(name_of "$(printf %s "$word" | tr -cd 'A-Za-z0-9+/=' | base64 -d 2> /dev/null | digest)")
+            if [ -n "$name" ]; then
+                echo "${found%%:*} $name"
+                break
+            fi
+        done
+    done
+}
+
+usage='usage: published-keys FILE... | published-keys -r FILE'
+remove=''
+case ${1:-} in
+    -r)
+        remove=1
+        shift
+        [ $# -eq 1 ] || die "$usage"
+        ;;
+    -* | '') die "$usage" ;;
+esac
+for file in "$@"; do
+    { [ -f "$file" ] && [ -r "$file" ]; } || die "$file cannot be read"
+done
+if [ -z "$remove" ] && ! ends -q "$@"; then
+    exit 1
+fi
+# Three zero bytes have this digest. Without the programs no key would match.
+[ "$(printf AAAA | base64 -d 2> /dev/null | digest 2> /dev/null)" = \
+    709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c ] ||
+    die "base64 -d and sha256sum, or shasum, are needed to read a fingerprint"
+
+if [ -n "$remove" ]; then
+    LC_ALL=C sed "$(published "$1" | sed 's/ .*/d/')" "$1" || die "$1 cannot be read"
+    exit 0
+fi
+status=1
+for file in "$@"; do
+    lines=$(published "$file")
+    [ -n "$lines" ] || continue
+    status=0
+    printf '%s\n' "$lines" | while read -r line name; do
+        echo "$file: line $line: $name"
+    done
+done
+exit "$status"
