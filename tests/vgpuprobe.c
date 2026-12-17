@@ -1206,6 +1206,7 @@ static void flips_row(void)
     }
     require(i < res.count_connectors, "a connected connector");
     conn.count_props = conn.count_encoders = 0;
+    zero(modes, sizeof(modes));
     conn.modes_ptr = (uint64_t)(uintptr_t)modes;
     require(call(gpu_fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0, "the connector's modes");
     fbs[0] = flip_buffer(&modes[0], &handles[0]);
