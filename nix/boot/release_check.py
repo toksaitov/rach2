@@ -475,10 +475,10 @@ class Release:
         return system(kind)
 
     def damage(self):
-        """Put a path of the next system on the machine with other contents;
-        returns it."""
+        """Put a path of the next system on the machine with other contents,
+        the system itself with an init that cannot run; returns it."""
         at = "/data" + system("good")
-        self.ask("mkdir -p %s && ln -s %s %s/sw && echo damaged > %s/init && chmod 755 %s/init; "
+        self.ask("mkdir -p %s && ln -s %s %s/sw && echo damaged > %s/init && chmod 644 %s/init; "
                  "sync" % (at, TOOLS, at, at, at))
         return at
 
@@ -868,9 +868,9 @@ def case_copycut(r):
 
 
 def case_damaged(r):
-    """A path the machine holds already is not the build's: it is refused and
-    stays, since another system may need it, and -r puts a copy in its place
-    and passes."""
+    """A path the machine holds already is not the build's, and its init does
+    not run: it is refused and stays, since another system may need it, and -r
+    puts a copy in its place and passes."""
     r.build("good")
     r.proved()
     at = r.damage()

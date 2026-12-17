@@ -38,7 +38,8 @@
 # store of the data partition already, but for a copy that takes the place of
 # a damaged path: that one is in REPLACE, and goes into the store once it
 # hashes as the build's. `stage` registers the paths with the system's own Nix,
-# which then hashes each against the database. One whose contents differ from
+# which then hashes each against the database: every path of `closure`, which
+# must name TOPLEVEL and nothing but store paths. One whose contents differ from
 # the build's is noted in DAMAGED, so that the release started again copies it
 # anew, and stays where it is until that copy is there, since the machine's
 # other generations may need it. One that cannot be read, or a Nix that does
@@ -534,13 +535,26 @@ replace()
     done
 }
 
-# judge: look at each path by itself after Nix refused some, note those whose
-# contents are proved to be others than the build's, and fail if there is any
-# or one could not be judged. Nothing is removed.
+# list_paths: write STAGE/paths, the store path that each line of the closure
+# names, and set `count` to their number; fail unless every line names one and
+# TOPLEVEL is among them, so that what Nix verifies is the whole system.
+list_paths()
+{
+    { awk 'NF != 3 || $3 !~ "^/nix/store/[^/]+$" { bad = 1; exit } { print $3 } END { exit bad }' \
+        $STAGE/closure > $STAGE/paths && count=$(wc -l < $STAGE/paths) &&
+        [ "$count" -eq "$(wc -l < $STAGE/closure)" ] && grep -qxF "$top" $STAGE/paths; } ||
+        fail "$STAGE/closure is not a whole list of the system's store paths"
+}
+
+# judge: look at each path of the list by itself after Nix refused some, note
+# those whose contents are proved to be others than the build's, and fail if
+# there is any, one could not be judged, or the list did not read whole.
+# Nothing is removed.
 judge()
 {
-    bad='' unread='' why=''
+    bad='' unread='' why='' n=0
     while read -r p; do
+        n=$((n + 1))
         ! "$top/sw/bin/nix-store" --verify-path "$p" < /dev/null 2> $STAGE/refused || continue
         want=$(registered "$p")
         : > $STAGE/error
@@ -553,6 +567,7 @@ judge()
         fi
     done < $STAGE/paths
     sync
+    [ "$n" -eq "$count" ] || fail "$n of the $count store paths of $STAGE/paths could be read to verify"
     [ -z "$bad" ] || bad="kept until a release started again replaces them, since they do not hash as the build's:$bad"
     [ -z "$unread" ] ||
         fail "not touched, since they could not be verified (${why:-no reason given}):$unread${bad:+; $bad}"
@@ -599,16 +614,18 @@ stage()
     done
     { mkdir -p /nix && mount -o bind /data/nix /nix; } || fail "/data/nix would not mount on /nix"
     store=1
-    awk '{ print $3 }' $STAGE/closure > $STAGE/paths
+    list_paths
     mkdir -p $pins $profiles || fail "the directories of the pins and the profile could not be made"
     save
     replace
-    [ -x "$top/init" ] || fail "$top has no init to start"
     : > $DAMAGED
     "$top/sw/bin/nix-store" --load-db < $STAGE/registration ||
         fail "the store's paths could not be registered"
     xargs "$top/sw/bin/nix-store" --verify-path < $STAGE/paths || judge
     rm -f $DAMAGED
+    # After the check, which notes a generation that has lost its init as
+    # damaged, so that the release started again copies it anew.
+    [ -x "$top/init" ] || fail "$top has no init to start"
     "$top/sw/bin/nix-env" -p /nix/var/nix/profiles/system --set "$top" ||
         fail "$top could not be made the system profile"
     sync
@@ -716,10 +733,7 @@ EOF
     done << EOF
 $names
 EOF
-    names=$(ls -A /run) || return 1
-    case $NL$names$NL in
-        *"${NL}booted-system$NL"*) readlink -f /run/booted-system || return 1 ;;
-    esac
+    ! listed /run booted-system || readlink -f /run/booted-system
 }
 
 # collect: expire each generation of the system profile that is neither the

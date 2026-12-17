@@ -9,19 +9,22 @@
 # loads the functions of nixstage.sh with /data, /etc/rach2 and /run moved
 # into that directory and an on_data that passes. Its machine has generations
 # 1 and 2 of the system profile, 2 the profile's own, running and pinned, and
-# generation 1 of the profile system-backup; its nix-store collects nothing.
-# The cases, all by default:
+# generation 1 of the profile system-backup; its nix-store collects nothing,
+# and generation 2's verifies every path. The cases, all by default:
 #
 #   profile    collect expires generation 1 and keeps system-backup's
 #   unread     collect keeps generation 1 when a record selects it whose
 #              inode does not read, which `there` finds not there
 #   grep       collect expires nothing when grep cannot read what is selected
+#   list       judge refuses a list of the store's paths that does not read
+#              whole, and list_paths a closure that has a line of no path or
+#              lacks the system
 #
 # Each prints `check: CASE: pass` or `check: CASE: fail: WHY`. Exit 0 when all
 # pass, 1 when one fails, 2 for a wrong use. Needs unshare and a /nix/store.
 
 # shellcheck disable=SC2329 # the cases are called by name, at the end
-CASES="profile unread grep"
+CASES="profile unread grep list"
 here=$(cd "$(dirname "$0")" && pwd -P)
 
 # machine: make the case's machine in $t, and $t/nixstage.sh, the functions of
@@ -94,6 +97,26 @@ EOF
     chmod 755 "$t/bin/grep" || return 1
     ! nixstage collect || { echo "collect passed"; return 1; }
     has system-1-link system-2-link
+}
+
+case_list()
+{
+    s=$t/data/nixos/stage
+    # shellcheck disable=SC2016 # the made-up nix-store expands it
+    mkdir -p "$s" "$g2/sw/bin" &&
+        printf '#!/bin/sh\n[ "$1" = --verify-path ]\n' > "$g2/sw/bin/nix-store" &&
+        chmod 755 "$g2/sw/bin/nix-store" && echo "$g1" > "$s/paths" || return 1
+    more="top=$g2 count=2"
+    ! nixstage judge || { echo "judge passed with 1 of the 2 paths"; return 1; }
+    rm "$s/paths" || return 1
+    ! nixstage judge || { echo "judge passed with no list"; return 1; }
+    printf '1 1 %s\n1 1 %s\n' "$g1" "$g2" > "$s/closure" || return 1
+    more="top=$g2; list_paths"
+    nixstage judge || { echo "judge refused the whole list: $(tail -n 1 "$t/out")"; return 1; }
+    printf '1 1 %s\n1 1\n1 1 %s\n' "$g1" "$g2" > "$s/closure" || return 1
+    ! nixstage judge || { echo "list_paths took a line of no path"; return 1; }
+    printf '1 1 %s\n' "$g1" > "$s/closure" || return 1
+    ! nixstage judge || { echo "list_paths took a closure without the system"; return 1; }
 }
 
 if [ "${1:-}" = --in ]; then
