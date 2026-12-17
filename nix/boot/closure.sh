@@ -2,14 +2,18 @@
 #
 # closure.sh: write down what a release installs of a generation.
 #
-# Usage: closure.sh GENERATION IMAGE OUT
+# Usage: closure.sh GENERATION IMAGE OUT [CHECKS]
 #
 # GENERATION is the store path of a generation's top level and IMAGE the root
-# image that starts it (mkroot.sh). OUT is the beginning of the names of the
-# files, such as build/x86_64/images/nixos:
+# image that starts it (mkroot.sh). CHECKS is the store path of the programs
+# that a release's checks bring beside the system, which selects none of them
+# (tests/system/installed-desktop/release.nix). OUT is the beginning of the
+# names of the files, such as build/x86_64/images/nixos:
 #
 #   OUT.system        GENERATION
-#   OUT.closure       a line `KIB INODES PATH` for each store path it needs
+#   OUT.checks        CHECKS; there is no such file without it
+#   OUT.closure       a line `KIB INODES PATH` for each store path that
+#                     GENERATION or CHECKS needs
 #   OUT.registration  what Nix's database has of these, as `nix-store --load-db`
 #                     reads it
 #   OUT.image         `KIB`, what IMAGE takes once all of it is written
@@ -21,11 +25,11 @@
 
 set -eu
 
-[ $# -eq 3 ] || {
-    echo "usage: closure.sh GENERATION IMAGE OUT" >&2
+[ $# -eq 3 ] || [ $# -eq 4 ] || {
+    echo "usage: closure.sh GENERATION IMAGE OUT [CHECKS]" >&2
     exit 2
 }
-generation=$1 image=$2 out=$3
+generation=$1 image=$2 out=$3 checks=${4:-}
 
 # The awk functions of the ext2 volume, the same as tools/nix/space.sh's:
 # mapping(N), the blocks that map a file of N blocks, which its inode names 12
@@ -53,7 +57,10 @@ function directory(bytes, most,    n) {
 }'
 
 echo "$generation" > "$out.system"
-paths=$(nix-store -qR "$generation")
+rm -f "$out.checks"
+[ -z "$checks" ] || echo "$checks" > "$out.checks"
+# shellcheck disable=SC2086 # no CHECKS is no word
+paths=$(nix-store -qR "$generation" $checks)
 # shellcheck disable=SC2086 # the paths are words
 nix-store --dump-db $paths > "$out.registration"
 # find prints the type and the size of each file, the store path it started

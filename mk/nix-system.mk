@@ -9,6 +9,10 @@ NIX_ROOT_IMAGE = $(IMAGES_DIR)/nixos-root.ext2
 # NIX_MODULES='[ /home/me/lab.nix ]'. The root image's size is mke2fs's.
 NIX_MODULES = [ ]
 NIX_ROOT_SIZE = 4G
+# A Nix file of the programs that a release's checks bring beside the system,
+# which nix-release builds and lists with it, and the link to its result.
+NIX_CHECKS =
+NIX_CHECKS_OUT = build/nix/release-checks
 # The generation of nix/systemd/console.nix, the same with Docker and
 # containerd, and beside each the disk that boots it.
 NIX_CONSOLE = build/nix/console
@@ -53,9 +57,12 @@ nix-root: nix-system nix-init
 
 # What tools/flow/release.sh installs on a machine, of the system that
 # NIX_MODULES names: the image with the list of the generation's store paths,
-# their sizes and what Nix has of them.
+# their sizes and what Nix has of them, with those of NIX_CHECKS's programs,
+# whose link keeps them from the collector.
 nix-release: nix-root
-	sh nix/boot/closure.sh "$$(readlink -f $(NIX_SYSTEM))" $(NIX_ROOT_IMAGE) $(IMAGES_DIR)/nixos
+	$(if $(NIX_CHECKS),nix-build $(NIX_CHECKS) -o $(NIX_CHECKS_OUT))
+	sh nix/boot/closure.sh "$$(readlink -f $(NIX_SYSTEM))" $(NIX_ROOT_IMAGE) $(IMAGES_DIR)/nixos \
+	    $(if $(NIX_CHECKS),"$$(readlink -f $(NIX_CHECKS_OUT))")
 
 # NIX_CASES names some of the cases; all of them run without it.
 nix-boot-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
