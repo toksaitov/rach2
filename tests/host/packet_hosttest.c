@@ -28,7 +28,8 @@
  *
  * The send rows run `ip_tx` against the same recorders: the MTU on every
  * path, with the fragments of a datagram past it, datagrams held on an ARP
- * miss while the card's MTU falls, a driver's refusal, the
+ * miss while the card's MTU falls, or until the search for the next hop is
+ * answered or fails, a driver's refusal, the
  * loopback backlog filled past its limit, an echo answered through it at a
  * limit of 0, its drain ended by its budgets of datagrams and of time
  * on pit.c's stopwatch, over a reference counter of the PM timer's rate
@@ -143,12 +144,24 @@ void icmp_rx(uint32_t src, uint32_t dst, uint8_t ttl, const uint8_t *data, uint1
     }
 }
 
-/** Send no ICMP destination-unreachable message. */
+/* The destination unreachables asked for; of the last, the code, and the
+ * length, the source and the last byte of the datagram it answers. */
+static unsigned unreachables;
+static uint8_t unreach_code, unreach_last;
+static uint16_t unreach_len;
+static uint32_t unreach_src;
+
+uint32_t read32be(const uint8_t *p);
+
+/** Record a destination unreachable. The datagram is read to its end, so that
+ * one freed too early is a sanitizer report. */
 void icmp_unreachable(const uint8_t *dgram, uint16_t len, uint8_t code)
 {
-    (void)dgram;
-    (void)len;
-    (void)code;
+    unreachables++;
+    unreach_code = code;
+    unreach_len = len;
+    unreach_src = read32be(dgram + 12);
+    unreach_last = dgram[len - 1];
 }
 
 /** Send no ICMP time exceeded. */
@@ -397,6 +410,7 @@ int raw_rx(uint8_t proto, const uint8_t *data, uint16_t len)
    own and is compiled in below. */
 static int arp_known;
 static unsigned arp_queries, arp_requests;
+static uint32_t arp_asked; /* the address the last request asked for */
 
 /** Count a lookup; while `arp_known` is set, give 10:11:12:13:14:15 for any
  * address and return 1, else return 0. */
@@ -422,7 +436,7 @@ struct arp_stats arp_stats;
 int arp_request(struct netdev *nd, uint32_t ip)
 {
     (void)nd;
-    (void)ip;
+    arp_asked = ip;
     arp_requests++;
     return 0;
 }
@@ -955,8 +969,7 @@ static void test_tx_mtu(void)
 volatile uint64_t kernel_ticks; /* the clock, TICK_HZ ticks to a second */
 
 /** A datagram sent while its next hop is missing from the ARP cache waits,
- * and leaves when the mapping is learned, once; one held past three seconds
- * is dropped. */
+ * and leaves when the mapping is learned, once. */
 static void test_tx_hold(void)
 {
     static const uint8_t mac[6] = {0x02, 0x22, 0x33, 0x44, 0x55, 0x66};
@@ -976,10 +989,103 @@ static void test_tx_hold(void)
               tx_frame[14 + 9] == IP_PROTO_ICMP);
     ip_hold_resolved(&the_iface, 0x0A000202u, mac);
     CHECK("and only once", tx_frames == 1);
-    ip_tx(0x0A000202u, IP_PROTO_ICMP, payload, 40, IP_TTL_DEFAULT);
-    kernel_ticks += IP_HOLD_TICKS + 1u;
-    ip_hold_resolved(&the_iface, 0x0A000202u, mac);
-    CHECK("a datagram held for more than three seconds is dropped", tx_frames == 1);
+}
+
+/** Run `n` ticks of the searches for next hops. */
+static void hold_ticks(uint32_t n)
+{
+    while (n-- > 0) {
+        kernel_ticks++;
+        ip_hold_tick();
+    }
+}
+
+/**
+ * A next hop that never answers, as Linux's neigh_timer_handler gives one
+ * up: the first datagram to it sends an ARP request and a later one none,
+ * two more requests follow a second apart, and a second after the third
+ * both datagrams are dropped, each answered with a host unreachable, and the
+ * search is counted once in res_failed. A hop whose search began later is
+ * left to its own time. After the failure nothing more is asked or said; an
+ * answer that comes late sends nothing; and the next datagram to the hop
+ * starts a new search, whose answer sends it.
+ */
+static void test_tx_hold_fails(void)
+{
+    static const uint8_t mac[6] = {0x02, 0x22, 0x33, 0x44, 0x55, 0x66};
+    static uint8_t first[40], second[60];
+    uint32_t failed = arp_stats.res_failed;
+
+    reset();
+    ip_hold_forget(0);
+    first[39] = 0x11;
+    second[59] = 0x22;
+    arp_known = 0;
+    arp_requests = tx_frames = unreachables = 0;
+    tx_answer = NETDEV_TX_OK;
+    kernel_ticks = 0xFFFFFF00u; /* the low word wraps during the search */
+    ip_tx(0x0A000263u, IP_PROTO_TCP, first, 40, IP_TTL_DEFAULT);
+    CHECK("a send on an ARP miss asks for the hop", arp_requests == 1 && arp_asked == 0x0A000263u);
+    hold_ticks(TICK_HZ / 2);
+    ip_tx(0x0A000263u, IP_PROTO_UDP, second, 60, IP_TTL_DEFAULT);
+    CHECK("a second to the same hop joins its search", arp_requests == 1);
+    hold_ticks(TICK_HZ / 2 - 1);
+    CHECK("nothing more is asked within the second", arp_requests == 1);
+    hold_ticks(1);
+    CHECK("a second request goes after a second", arp_requests == 2);
+    ip_tx(0x0A000264u, IP_PROTO_UDP, first, 40, IP_TTL_DEFAULT);
+    CHECK("another hop has a search of its own", arp_requests == 3 && arp_asked == 0x0A000264u);
+    hold_ticks(TICK_HZ);
+    CHECK("each hop is asked for again", arp_requests == 5);
+    hold_ticks(TICK_HZ - 1);
+    CHECK("no error goes before the third second is over", unreachables == 0);
+    hold_ticks(1);
+    CHECK("then both datagrams are answered with a host unreachable",
+          unreachables == 2 && unreach_code == 1);
+    CHECK("which quotes each whole",
+          unreach_len == 20 + 60 && unreach_last == 0x22 && unreach_src == the_iface.ip);
+    CHECK("the failure is counted once", arp_stats.res_failed == failed + 1);
+    CHECK("and the other hop is asked a third time", arp_requests == 6 && arp_asked == 0x0A000264u);
+    ip_hold_resolved(&the_iface, 0x0A000264u, mac);
+    CHECK("whose answer sends its datagram", tx_frames == 1 && unreachables == 2);
+    hold_ticks(5 * TICK_HZ);
+    ip_hold_resolved(&the_iface, 0x0A000263u, mac);
+    CHECK("after the failure nothing is asked, said or sent, though an answer comes late",
+          arp_requests == 6 && unreachables == 2 && tx_frames == 1);
+    ip_tx(0x0A000263u, IP_PROTO_TCP, first, 40, IP_TTL_DEFAULT);
+    CHECK("the next datagram starts a new search", arp_requests == 7);
+    ip_hold_resolved(&the_iface, 0x0A000263u, mac);
+    hold_ticks(5 * TICK_HZ);
+    CHECK("and leaves at its answer, which ends the search",
+          tx_frames == 2 && arp_requests == 7 && unreachables == 2);
+    kernel_ticks = 1000;
+}
+
+/**
+ * One datagram more than the slots hold, each to a hop of its own, puts out
+ * the one held longest, whose search ends with it, counted in
+ * unres_discards; the others' searches go on and each fails with its
+ * error.
+ */
+static void test_tx_hold_full(void)
+{
+    static uint8_t payload[40];
+    uint32_t discards = arp_stats.unres_discards;
+    unsigned i;
+
+    reset();
+    ip_hold_forget(0);
+    arp_known = 0;
+    arp_requests = unreachables = 0;
+    for (i = 0; i <= IP_HOLD_SLOTS; i++) {
+        hold_ticks(1);
+        ip_tx(0x0A000210u + i, IP_PROTO_UDP, payload, 40, IP_TTL_DEFAULT);
+    }
+    CHECK("the datagram held longest gives its slot",
+          arp_requests == IP_HOLD_SLOTS + 1 && arp_stats.unres_discards == discards + 1);
+    hold_ticks(4 * TICK_HZ);
+    CHECK("and each of the others is asked for three times and answered with its error",
+          arp_requests == IP_HOLD_SLOTS * 3 + 1 && unreachables == IP_HOLD_SLOTS);
 }
 
 /**
@@ -1462,6 +1568,15 @@ static void test_broadcast_iface(void)
     ifaces = 1;
 }
 
+/** The rows of a datagram held for its next hop: found, never found, and
+ * one too many. */
+static void test_tx_holds(void)
+{
+    test_tx_hold();
+    test_tx_hold_fails();
+    test_tx_hold_full();
+}
+
 /**
  * Run the send rows, then the receive rows, each frame built here:
  *
@@ -1492,7 +1607,7 @@ int main(void)
     test_tx_mtu();
     test_tx_link_down();
     test_tx_errors();
-    test_tx_hold();
+    test_tx_holds();
     test_tx_hold_fragments();
     test_tx_hold_mtu_falls();
     test_loop_full();

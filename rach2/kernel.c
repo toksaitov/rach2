@@ -515,6 +515,7 @@ static void timer_locked_work(uint64_t t)
     tcp_tick();
     t = bkl_tick_charge(BKL_TICK_TCP, t);
     ip_frag_tick();
+    ip_hold_tick();
     t = bkl_tick_charge(BKL_TICK_IP_FRAG, t);
     ip6_tick();
     t = bkl_tick_charge(BKL_TICK_IP6, t);
@@ -626,7 +627,7 @@ static uint32_t timer_service_ticks(void)
         itco_idle_ticks,    ata_idle_ticks,        block_request_idle_ticks, block_lag_idle_ticks,
         speaker_idle_ticks, hda_idle_ticks,        blank_idle_ticks,         i915_idle_ticks,
         tty_idle_ticks,     sched_load_idle_ticks, timerfd_idle_ticks,       hdmi_audio_idle_ticks,
-        kmsg_idle_ticks};
+        kmsg_idle_ticks,    ip_hold_idle_ticks};
     unsigned int i;
 
     if (ip_loop_pending() || klog_kept()) {
