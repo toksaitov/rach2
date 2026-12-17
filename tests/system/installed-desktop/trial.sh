@@ -188,7 +188,7 @@ else
     before=$(requests vcs0)
     ffmpeg -nostdin -hide_banner -loglevel error -vaapi_device "$node" \
         -f lavfi -i testsrc2=size=1280x720:rate=30 -t 10 -vf format=nv12,hwupload \
-        -c:v h264_vaapi -y "$clip/clip.mp4" > "$out/encode" 2>&1 ||
+        -c:v h264_vaapi -profile:v main -y "$clip/clip.mp4" > "$out/encode" 2>&1 ||
         fail "the encode: $(tail -n 1 "$out/encode")"
     after=$(requests vcs0)
     encoded=$((after - before))
