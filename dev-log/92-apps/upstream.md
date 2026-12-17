@@ -222,6 +222,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: reproduce on Mozilla's own build of the current release with a pack installed by hand and an update offered, and see whether the page follows the second `intl:app-locales-changed`; then report.
 
+## Firefox waits for a media update when it quits
+
+* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`.
+* Fails: the window closes and Firefox stays alive with GMPProvider holding its shutdown barrier. `AddonManager.sys.mjs:620` registers the provider's shutdown as a blocker. `GMPProvider.sys.mjs:825` awaits each wrapper, whose `shutdown()` returns the pending update at line 669. The update awaits `GMPInstallManager.checkForAddons()` and any installation at lines 429 to 438. `GMPInstallManager.sys.mjs:374` awaits the Chromium component update service while checking the add-on list.
+* Found: 2026-12-17 in milestone 92's Lenovo user test and reproduced the same day on the testing host on Linux 6.18.67 in QEMU.
+* Reproduction: start Firefox with a fresh profile and quit while the first media update is in progress. The reference run in `dev-log/92-apps/firefox-network.md` brings a bridge up and down during the update and records which rounds stall.
+* Evidence: [issue #6407](https://github.com/toksaitov/rach2/issues/6407) and [the Linux run](firefox-network.md).
+* Rach2: no Firefox patch.
+* Status: unreported.
+* Next: reproduce on Mozilla's own build with a controlled delay to the component request and check cancellation at provider shutdown.
+
 ## Telegram Desktop ends on a null pointer where no keymaps are installed
 
 * Project: Telegram Desktop 7.5.3 for Linux, from telegram.org, SHA-256 `41e235af345d56fc4196c83710d7dc1fc1b3297a56731c04c26ff5599bc916a5`, with the libxkbcommon it carries, whose version is missing.
