@@ -509,7 +509,7 @@ static int runner_line(struct graphics_case *s, char *runner, size_t size, const
     switch (s->runner) {
     case WEBGL:
         snprintf(runner, size,
-                 "sh " GRAPHICS_DIR "/runners/webgl.sh -b %s -v %s -o " GRAPHICS_DIR "/out %s",
+                 "sh " GRAPHICS_DIR "/runners/webgl.sh -p -b %s -v %s -o " GRAPHICS_DIR "/out %s",
                  s->browser, s->version, s->chunk);
         return 0;
     case VIDEO:
@@ -591,7 +591,7 @@ static int runner_line(struct graphics_case *s, char *runner, size_t size, const
         } else {
             *pattern = "webgl: result: ";
             snprintf(runner, size,
-                     "sh " GRAPHICS_DIR "/runners/webgl.sh -g -b %s -v %s%s -x " VIRGL_OMIT
+                     "sh " GRAPHICS_DIR "/runners/webgl.sh -g -p -b %s -v %s%s -x " VIRGL_OMIT
                      " -o " GRAPHICS_DIR "/out %s",
                      s->browser, s->version, virgl_pages(s), s->chunk);
         }
@@ -639,16 +639,47 @@ static void quick_gl_run(struct graphics_case *s, const char *command, struct ne
     net_guest_finish(&s->u, s->b.m, 0, "runner", r);
 }
 
-/** Print `out` but for piglit.sh's progress lines, `piglit: done: `. */
+/**
+ * Run `command` as root, as as_root does, for a WebGL case, whose runner
+ * prints `webgl: start: ` before its first browser and `webgl: done: N
+ * pages` as each page's result comes (webgl.sh -p), and report the witness
+ * `page` at each, up to its limit, so that the gap's watchdog bounds a page
+ * and not the whole chunk: the chunk's 250 pages are one step, whose time
+ * grows with the host's load.
+ */
+static void page_run(struct graphics_case *s, const char *command, struct net_run *r)
+{
+    const char *argv[] = {"/bin/bash", "-c", command, NULL};
+    unsigned long limit = (unsigned long)etude_progress_limit(s->u.c, "page");
+    char text[48];
+    unsigned long n;
+
+    if (net_guest_start(&s->u, s->b.m, argv, NULL, "webgl: start: ") == ETUDE_OK) {
+        for (n = 1; n <= limit; n++) {
+            snprintf(text, sizeof(text), "webgl: done: %lu pages", n);
+            if (etude_guest_output_wait(s->b.m, text) != ETUDE_OK)
+                break;
+            etude_progress(s->u.c, "page", n);
+        }
+    }
+    net_guest_finish(&s->u, s->b.m, 0, "runner", r);
+}
+
+/** Print `out` but for the runners' progress lines, piglit.sh's `piglit:
+ * done: ` and webgl.sh's `webgl: done: `. */
 static void print_runner(const char *out)
 {
-    static const char prefix[] = "piglit: done: ";
+    static const char *const prefixes[] = {"piglit: done: ", "webgl: done: "};
     const char *line, *end;
+    size_t i;
 
     for (line = out; *line != '\0'; line = end) {
         end = strchr(line, '\n');
         end = end != NULL ? end + 1 : line + strlen(line);
-        if (strncmp(line, prefix, sizeof(prefix) - 1) != 0)
+        for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++)
+            if (strncmp(line, prefixes[i], strlen(prefixes[i])) == 0)
+                break;
+        if (i == sizeof(prefixes) / sizeof(prefixes[0]))
             fwrite(line, 1, (size_t)(end - line), stdout);
     }
 }
@@ -659,7 +690,7 @@ static void print_runner(const char *out)
  * account, with the environment of a Done's run of its class, performance
  * for glmark2, vkcube and the games and conformance for the others, assert
  * that it ran its whole case, and print what it printed. A quick_gl case
- * reports each test of piglit's as its progress.
+ * reports each test of piglit's as its progress, and a WebGL case each page.
  */
 static void run(struct graphics_case *s)
 {
@@ -685,6 +716,8 @@ static void run(struct graphics_case *s)
     if (net_step(&s->u, "run") == ETUDE_OK) {
         if (quick_gl)
             quick_gl_run(s, command, &r);
+        else if (strcmp(pattern, "webgl: result: ") == 0)
+            page_run(s, command, &r);
         else
             as_root(s, command, "runner", &r);
     }
