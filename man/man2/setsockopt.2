@@ -430,6 +430,11 @@ or the socket's
 .Dv SO_BINDTODEVICE
 goes before this interface, and the socket's address or the send's before
 this source.
+A
+.Fn connect
+to a group takes the route this interface gives, and
+.Fn getsockname
+then gives the source a send takes.
 It fails with
 .Er EADDRNOTAVAIL
 for an index or address of no interface of the socket's network namespace,

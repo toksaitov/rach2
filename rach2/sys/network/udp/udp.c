@@ -443,8 +443,9 @@ static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct n
  * 0 for any, into `*oif`, as `udp_tx` says: IP_PKTINFO's interface, which
  * must exist, else SO_BINDTODEVICE's, else for a group IP_MULTICAST_IF's;
  * and its source, which must be this machine's, or with none the socket's
- * bound address, else for a group IP_MULTICAST_IF's, as Linux's udp_sendmsg
- * chooses them. Returns 0 or a negative errno. The caller holds net_lock.
+ * bound address, else for a group IP_MULTICAST_IF's (`net_addr_mcast4`), as
+ * Linux's udp_sendmsg chooses them. Returns 0 or a negative errno. The caller
+ * holds net_lock.
  */
 static int udp_route4(const struct socket *sock, net_addr_t dst, const struct net_txopt *opt,
                       net_addr_t *from, int *oif)
@@ -464,14 +465,7 @@ static int udp_route4(const struct socket *sock, net_addr_t dst, const struct ne
         }
         bound = opt->src;
     }
-    if (IP_IS_MULTICAST(dst.v4)) {
-        if (!*oif) {
-            *oif = sock->mc_index;
-        }
-        if (net_addr_any(bound) && sock->mc_addr) {
-            bound = net_addr4(sock->mc_addr);
-        }
-    }
+    net_addr_mcast4(sock, dst, oif, &bound);
     return net_addr_source(bound, dst, *oif, from);
 }
 

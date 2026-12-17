@@ -1030,9 +1030,11 @@ static void ip_group_route(uint32_t src, uint32_t dst, int ifindex, uint32_t mar
  * says, into `*out`, NULL for the loopback backlog, and its next hop into
  * `*hop`. An address of this machine's is reached through the loopback backlog
  * whatever card `ifindex` names, as on Linux. A unicast route is looked up
- * with the sender's packet mark (`ip_mark`). Returns 0, -EINVAL for a
- * source in 127/8 and a destination that is not this machine's, or
- * -ENETUNREACH with no route. The caller holds net_lock.
+ * with the sender's packet mark (`ip_mark`). Returns 0, -ENETUNREACH with no
+ * route, or else -EINVAL for a source in 127/8 and a destination that is not
+ * this machine's, in that order, as Linux's ip_route_output_key_hash looks
+ * the route up before __mkroute_output refuses the source. The caller holds
+ * net_lock.
  */
 static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, struct netdev **out,
                        uint32_t *hop)
@@ -1044,8 +1046,6 @@ static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, 
         *hop = dst;
         selected = IP_IS_LOOPBACK(dst) ? IP_LOOPBACK_ADDR : dst;
     } else {
-        if (IP_IS_LOOPBACK(*src))
-            return -EINVAL;
         if (IP_IS_MULTICAST(dst)) {
             ip_group_route(ip_is_local(*src) ? *src : 0, dst, ifindex, mark, out, &selected);
             *hop = dst;
@@ -1064,16 +1064,18 @@ static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, 
         }
         if (!*out)
             return -ENETUNREACH;
+        if (IP_IS_LOOPBACK(*src))
+            return -EINVAL;
     }
     if (!*src || !ip_is_local(*src))
         *src = selected;
     return 0;
 }
 
-int ip_source_on(uint32_t dst, int ifindex, uint32_t *src)
+int ip_source_on(uint32_t from, uint32_t dst, int ifindex, uint32_t *src)
 {
     struct netdev *out;
-    uint32_t flags = net_lock(), hop, selected = 0;
+    uint32_t flags = net_lock(), hop, selected = from;
     int rc = ip_tx_route(&selected, dst, ifindex, ip_mark, &out, &hop);
 
     net_unlock(flags);
@@ -1086,7 +1088,7 @@ uint32_t ip_source(uint32_t dst)
 {
     uint32_t src;
 
-    return ip_source_on(dst, 0, &src) ? net_ip_addr : src;
+    return ip_source_on(0, dst, 0, &src) ? net_ip_addr : src;
 }
 
 /** The MTU a datagram to `dst` leaving by `out`, NULL for the loopback

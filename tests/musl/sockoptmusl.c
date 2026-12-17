@@ -63,7 +63,9 @@
  * one whose IP_MULTICAST_IF names it by its index with IP_MULTICAST_TTL 4
  * from the same with TTL 4; with IP_MULTICAST_TTL 0 a send of one byte and
  * one of 3000 bytes each succeed, and the first datagram or fragment to the
- * group the TUN gives after them is one of TTL 1 sent next.
+ * group the TUN gives after them is one of TTL 1 sent next; connected to the
+ * group, the socket's getsockname gives 100.101.102.103, not eth0's address
+ * by the default route, and its send leaves by the TUN from it.
  *
  * `mark-readback`: as root, SO_MARK 0x80000 reads back on a UDP, a TCP and
  * an IPv6 UDP socket. `mark-lookup`: under a rule that makes the mark
@@ -1122,11 +1124,35 @@ static int tun_read_to(unsigned char *buf, int size, in_addr_t group)
     return -1;
 }
 
+/** The checks of `reply-tun` of the UDP socket `u`, whose IP_MULTICAST_IF
+ * names the TUN of address `me`, connected to `group`: getsockname gives
+ * `me`, the address its send leaves the TUN from. 0, or 1 after `fail`. */
+static int tun_group_connected(int u, struct in_addr me, in_addr_t group)
+{
+    unsigned char pkt[2048];
+    struct sockaddr_in sa, name;
+    socklen_t namelen = sizeof(name);
+
+    address(&sa, group, PORT_PEER);
+    if (connect(u, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        getsockname(u, (struct sockaddr *)&name, &namelen) != 0 ||
+        name.sin_addr.s_addr != me.s_addr) {
+        return fail("reply-tun: a socket connected to a group did not take IP_MULTICAST_IF's "
+                    "address");
+    }
+    if (send(u, "c", 1, 0) != 1 || tun_read_to(pkt, sizeof(pkt), group) != 29 ||
+        memcmp(pkt + 12, &me, 4) != 0 || pkt[28] != 'c') {
+        return fail("reply-tun: the connected socket's datagram did not leave by the TUN from its "
+                    "address");
+    }
+    return 0;
+}
+
 /** The checks of `reply-tun` of a send to a group by the TUN, whose
  * address is `me`: by IP_MULTICAST_IF's address, as BusyBox's ping -I gives
- * it, by its index with IP_MULTICAST_TTL, and with IP_MULTICAST_TTL 0,
- * whole and in fragments, which RFC 1112 keeps on this machine. 0, or 1
- * after `fail`. */
+ * it, by its index with IP_MULTICAST_TTL, with IP_MULTICAST_TTL 0, whole
+ * and in fragments, which RFC 1112 keeps on this machine, and connected to
+ * the group (`tun_group_connected`). 0, or 1 after `fail`. */
 static int tun_group(struct in_addr me)
 {
     static char big[3000]; /* past the TUN's MTU of 1500 */
@@ -1164,6 +1190,9 @@ static int tun_group(struct in_addr me)
         pkt[8] != 1 || pkt[28] != 'g') {
         return fail("reply-tun: a datagram to a group with IP_MULTICAST_TTL 0 left by the TUN, "
                     "or the one of TTL 1 after it did not");
+    }
+    if (tun_group_connected(u, me, group) != 0) {
+        return 1;
     }
     close(u);
     return 0;

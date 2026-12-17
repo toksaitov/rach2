@@ -892,6 +892,36 @@ static void inet_names(void)
     sock.local_ip = net_addr4(0);
 }
 
+/** A UDP socket whose IP_MULTICAST_IF names eth1 connects to the group
+ * 239.1.2.3, which only a card named reaches in this model, as on a machine
+ * with no default route, and getsockname then gives eth1's address, the
+ * source its sends take (`net_addr_mcast4`). */
+static void group_names(void)
+{
+    sock.family = AF_INET;
+    sock.type = SOCK_DGRAM;
+    sock.local_port = 7401;
+    sock.tcb = NULL;
+    k_memset(user + 16, 0, 12);
+    SC_WLE32(user + 24, 2);
+    CHECK(do_setsockopt(3, SOL_IP, IP_MULTICAST_IF, 16, 12) == 0 && sock.mc_index == 2,
+          "IP_MULTICAST_IF names eth1");
+    k_memset(user + 32, 0, 16);
+    user[32] = AF_INET;
+    SC_WBE16(user + 34, 5000);
+    SC_WBE32(user + 36, 0xef010203u);
+    CHECK(do_connect(3, 32, 16) == 0 && sock.connected, "a connect to a group takes its card");
+    k_memset(user + 32, 0, 16);
+    SC_WLE32(user + 8, 16);
+    CHECK(do_getsockname(3, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
+          "and getsockname gives the card's address");
+    sock.connected = 0;
+    sock.remote_ip = net_addr4(0);
+    sock.remote_port = 0;
+    sock.mc_index = 0;
+    sock.local_port = 0;
+}
+
 /** Check that accept fails a datagram, unlistening or raw socket, and an
  * unknown accept4 flag, at once, before it waits or allocates, with or without
  * O_NONBLOCK; and that an empty nonblocking listener gives EAGAIN. */
@@ -1185,6 +1215,31 @@ int socket_ns_reaches(const struct socket *s, net_addr_t a, int up)
     return 1;
 }
 
+/** Fail the row: no row connects a stream. */
+int tcp_connect(struct socket *s, net_addr_t dst_ip, uint16_t dst_port)
+{
+    (void)s;
+    (void)dst_ip;
+    (void)dst_port;
+    CHECK(0, "no row connects a stream");
+    return -EINVAL;
+}
+
+/** Fail the row: the datagram socket a row connects has its port. */
+uint16_t udp_bind_ephemeral(struct socket *s)
+{
+    (void)s;
+    CHECK(0, "the connected datagram socket has its port");
+    return 0;
+}
+
+/** No error waits on a socket a row connects. */
+int socket_dgram_error(struct socket *s)
+{
+    (void)s;
+    return 0;
+}
+
 /** A socket of the first network namespace names both interfaces, eth0 as
  * index 1 and eth1 as 2. */
 struct netdev *socket_iface6(const struct socket *s, int ifindex)
@@ -1215,6 +1270,7 @@ int main(void)
     packet_names();
     packet_wake();
     inet_names();
+    group_names();
     invalid_accept();
     socket_flags();
     accept_flags();
@@ -1228,10 +1284,18 @@ int main(void)
     return failures ? 1 : 0;
 }
 
-/** Use the first model interface for an unbound IPv4 datagram socket. */
+/** Choose a source as a machine with no default route does: an IPv4 group
+ * only by the card `ifindex` names, from its address, and any other
+ * destination from the first interface's. */
 int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *src)
 {
-    (void)ifindex;
+    if (dst.family == AF_INET && IP_IS_MULTICAST(dst.v4)) {
+        if (ifindex < 1 || ifindex > 2) {
+            return -ENETUNREACH;
+        }
+        *src = net_addr_any(bound) ? net_addr4(cards[ifindex - 1].ip) : bound;
+        return 0;
+    }
     *src = net_addr_any(bound) ? net_addr4(ip_source(dst.v4)) : bound;
     return 0;
 }

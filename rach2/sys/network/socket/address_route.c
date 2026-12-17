@@ -52,7 +52,7 @@ int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *s
         *src = net_addr6(from, nd->loopback ? dst.scope : (uint32_t)nd->index);
         return 0;
     }
-    rc = ip_source_on(dst.v4, ifindex, &from4);
+    rc = ip_source_on(net_addr_any(bound) ? 0 : bound.v4, dst.v4, ifindex, &from4);
     if (rc)
         return rc;
     *src = net_addr_any(bound) ? net_addr4(from4) : bound;

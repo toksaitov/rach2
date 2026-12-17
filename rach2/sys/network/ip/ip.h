@@ -73,9 +73,13 @@ int ip_is_local(uint32_t ip);
  * interface's address (`net_ip_addr`) when no route reaches `dst`. */
 uint32_t ip_source(uint32_t dst);
 
-/** Choose `*src` by the transmit route to `dst`, using the card of index
- * `ifindex`, or any card for 0. Return 0, or -ENETUNREACH for no route. */
-int ip_source_on(uint32_t dst, int ifindex, uint32_t *src);
+/** Choose `*src` by the transmit route to `dst` that a datagram from `from`,
+ * 0 for none, takes, as `ip_tx_opts` routes it: by the card of index
+ * `ifindex`, or any card for 0, and for a group by the card that holds a
+ * `from` of this machine's when `ifindex` is 0. `*src` is `from` when that
+ * is this machine's, else the route's source. Return 0, -ENETUNREACH for
+ * no route, or -EINVAL for a `from` in 127/8 on a route by a card. */
+int ip_source_on(uint32_t from, uint32_t dst, int ifindex, uint32_t *src);
 
 /**
  * Check the IPv4 datagram of `len` bytes at `data` and give it to its
