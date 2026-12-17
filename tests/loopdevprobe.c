@@ -1039,7 +1039,8 @@ static void nest_fill(long at)
  * Send bytes to the host's echo at QEMU's gateway, 10.0.2.2, port `port`,
  * and read each piece back before the next, so that the card interrupts the
  * writers' stacks throughout; after NEST_ECHO bytes it tells the parent,
- * and it goes on until `nested` stops. One piece in flight keeps the card's
+ * and it goes on until `nested` stops, filling each piece past the least
+ * from offset NEST_ECHO. One piece in flight keeps the card's
  * receive from taking the processors from the writers, which a stream did
  * under TCG. End the process: 0 when every byte came back as sent; 2 when
  * the socket or the connection failed; 3 when a send failed; 4 when the
@@ -1071,7 +1072,8 @@ static void nest_echo(int port)
     if (fd < 0 || sock_call(SC_CONNECT, args) != 0) {
         nest_end(&told, 2);
     }
-    for (got = 0; got < NEST_ECHO || nest_go_on(); got += NEST_ECHO_PIECE) {
+    /* got stops at NEST_ECHO, which a long of 32 bits holds */
+    for (got = 0; got < NEST_ECHO || nest_go_on(); got += got < NEST_ECHO ? NEST_ECHO_PIECE : 0) {
         if (got >= NEST_ECHO) {
             nest_did(&told);
         }
