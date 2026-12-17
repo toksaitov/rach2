@@ -57,10 +57,12 @@ volume that a cut leaves and that passes is then mounted writable by KERNEL,
 with the root ROOT, in QEMU, so that the kernel's check repairs it, MOUNTS
 volumes to a boot (`Mounter`), and judged again: e2fsck -fn may then find
 what a stop may leave but no link count other than the names, and the mount
-must be writable.
+must be writable and end in an unmount. A guest that says nothing for SILENCE
+seconds fails the cuts it mounts, unless `--patient` leaves the end of a
+stuck guest to whoever runs the script.
 
 Usage: python3 -I replay.py [--seed S] [--jobs N] [--most M] [--kills | --every]
-           [--mount KERNEL ROOT QEMU] DIR
+           [--mount KERNEL ROOT QEMU] [--patient] DIR
 
 The last line is `replay: pass: ...` or `replay: fail: ...`, and the status 0
 or 1.
@@ -72,6 +74,7 @@ import multiprocessing
 import os
 import random
 import re
+import select
 import shutil
 import struct
 import subprocess
@@ -112,10 +115,10 @@ MOST_CUTS = 8000
 # seed, at each write, beside the ones it takes whole.
 SUBSETS = 2
 # The volumes a guest mounts in one boot under `--mount`, each a disk: the
-# kernel's DISK_MAX; and the seconds the guest may take before each of them
-# fails, as a check that does not end.
+# kernel's DISK_MAX; and the seconds a guest may say nothing before the
+# volumes it mounts fail, as check.py's machines do, or None under `--patient`.
 MOUNTS = 8
-MOUNT_WAIT = 600
+SILENCE = 300
 
 
 # The directories that `moves` of load.c makes, beside those of its things.
@@ -1185,13 +1188,25 @@ class Mounter:
         for n in range(len(self.waiting)):
             argv += ["-blockdev", "driver=file,filename=%s,node-name=m%d" % (self.slots[n], n),
                      "-device", "virtio-blk-pci,drive=m%d" % n]
+        qemu = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+        said = []
         try:
-            p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, timeout=MOUNT_WAIT, check=False)
-            text = p.stdout.decode("latin-1")
-        except subprocess.TimeoutExpired as late:
-            text = (late.stdout or b"").decode("latin-1")
-            text += "\nthe guest did not end in %d s" % MOUNT_WAIT
+            while True:
+                ready, _, _ = select.select([qemu.stdout], [], [], SILENCE)
+                if not ready:
+                    said.append(b"\nthe guest said nothing for %d s" % SILENCE)
+                    break
+                chunk = os.read(qemu.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                said.append(chunk)
+        finally:
+            if qemu.poll() is None:
+                qemu.kill()
+            qemu.wait()
+            qemu.stdout.close()
+        text = b"".join(said).decode("latin-1")
         failed = []
         run = self.run
         for n, (c, f, kept, at) in enumerate(self.waiting):
@@ -1203,6 +1218,9 @@ class Mounter:
                 checks = re.findall(r"ext2: check: .*", text)
                 faults.append("the mount %s%s" % (why, "; " + "; ".join(checks[:3])
                                                   if checks else ""))
+            elif "unmounted" not in said:
+                faults.append("the guest mounted it and did not unmount it: %s"
+                              % text.strip()[-200:])
             with open(self.slots[n], "rb") as v:
                 img = v.read()
             more, _ = judge_image(self.slots[n], img, run.synced, run.moved_at(c), c, run.named,
@@ -1432,6 +1450,7 @@ def describe(run, k):
 
 
 def main(argv):
+    global RUN, SILENCE  # pylint: disable=global-statement
     seed = 6315
     jobs = 4
     most = 3
@@ -1450,6 +1469,8 @@ def main(argv):
             kills = True
         elif opt == "--every":
             kills = "every"
+        elif opt == "--patient":
+            SILENCE = None
         elif opt == "--mount" and len(args) >= 3:
             how = tuple(os.path.abspath(a) if n < 2 else a for n, a in enumerate(args[:3]))
             del args[:3]
@@ -1457,7 +1478,7 @@ def main(argv):
             args = []
     if len(args) != 1:
         print("usage: replay.py [--seed S] [--jobs N] [--most M] [--kills | --every]\n"
-              "                 [--mount KERNEL ROOT QEMU] DIR", file=sys.stderr)
+              "                 [--mount KERNEL ROOT QEMU] [--patient] DIR", file=sys.stderr)
         return 2
     run = Run(args[0], seed)
     entries = run.entries
@@ -1478,7 +1499,6 @@ def main(argv):
     cuts = run.every() if kills == "every" else run.cuts(kills)
     parts = [(n, cuts[at:at + PER_PROCESS], most, how)
              for n, at in enumerate(range(0, len(cuts), PER_PROCESS))]
-    global RUN  # pylint: disable=global-statement
     RUN = run
     with multiprocessing.get_context("fork").Pool(jobs, maxtasksperchild=1) as pool:
         done = pool.map(work_on, parts, chunksize=1)

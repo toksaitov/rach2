@@ -133,8 +133,9 @@ kernel's arguments of the load, which take the place of the case's own, and
 `--shape` changes one key of the shape, as `--shape queue=4` or `--shape
 bus=ahci`. `--arch i686` boots the cases on i686, with that build's kernel
 and root, but for those of a rename, which their names choose. A machine
-that says nothing for SILENCE seconds fails its case, unless `--patient`
-leaves the end of a stuck machine to whoever runs the script.
+that says nothing for SILENCE seconds fails its case, as does a guest of the
+replay's mounts, unless `--patient` leaves the end of a stuck machine to
+whoever runs the script.
 
 It needs `make ARCH=x86_64 rach2 build/x86_64/images/ext2cut-test.krffs`,
 qemu-system-x86_64, mke2fs, e2fsck and, for a shared attribute block,
@@ -463,7 +464,7 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     build, program = ARCHES[arch]
     if kills == "every":
         how = ["--every", "--mount", kernel, os.path.join(REPO, build, "images/ext2cut-test.krffs"),
-               program]
+               program] + (["--patient"] if patient else [])
     else:
         how = ["--kills"] if kills else []
     shape = dict(SHAPE, **own)
