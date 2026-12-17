@@ -22,8 +22,9 @@
 # pass` or `fail: why`, and the status 0 on a pass.
 #
 # On the new system's trial boot the release links at /run/rach2-checks the
-# programs that its checks bring, v4l2-ctl among them, and its su gives the
-# user a PATH of /bin and /usr/bin alone, so the user's shell then gets those
+# programs that its checks bring, v4l2-ctl among them. A case starts there
+# with a PATH that has not even id, and su gives the user one of /bin and
+# /usr/bin alone, so this script and the user's shell then take those programs
 # and the system's. On QEMU's machine, which has no camera, as in
 # nix/boot/release_check.py --real, it says that it leaves the capture out and
 # passes.
@@ -32,7 +33,11 @@ set -eu
 desk=desktop
 here=$(pwd)
 path=
-[ ! -d /run/rach2-checks/bin ] || path=/run/rach2-checks/bin:/run/wrappers/bin:/run/current-system/sw/bin
+if [ -d /run/rach2-checks/bin ]; then
+    path=/run/rach2-checks/bin:/run/wrappers/bin:/run/current-system/sw/bin
+    PATH=$path:$PATH
+    export PATH
+fi
 
 fail()
 {
