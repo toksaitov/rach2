@@ -1908,9 +1908,9 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # processes inside it and can move none in or out; the population events that
 # an inotify watch of cgroup.events sees; cgroup.kill, which ends the service
 # and spares its sibling; and, on a second machine, the pids, memory and cpu
-# controllers' limits, a victim's pages given back while a reader of its
-# memory holds its address space, and the freezer, by the counts their files
-# give.
+# controllers' limits, a victim's pages, a memfd's among them, given back
+# while a reader of its memory holds its address space, and the freezer, by
+# the counts their files give.
 # They are the cases of tests/cases/machine.cgroup2.json, and their RAM roots
 # are made below, whose /sbin/init are tests/cases/machine/cgroup2_guest.c and
 # tests/system/limits/check.c.

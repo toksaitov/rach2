@@ -438,17 +438,25 @@ static void check_memory(void)
  * inherits from process 1 as it is forked. */
 static char *held_at;
 
-/** Touch `mib` MiB of new anonymous memory in one mapping, write its address
- * to ready_fd, and wait for a signal. */
+/** Touch `mib` MiB of new memory, half of it anonymous in one mapping and
+ * half a memfd's, mapped shared and its descriptor closed, so that only the
+ * mapping keeps the memfd; write the anonymous mapping's address to
+ * ready_fd, and wait for a signal. */
 static void hold_one(long mib)
 {
-    char *p =
-        mmap(NULL, (size_t)mib * MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    size_t half = (size_t)mib * MIB / 2;
+    char *p = mmap(NULL, half, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *m = MAP_FAILED;
+    int fd = memfd_create("held", 0);
 
-    if (p == MAP_FAILED) {
+    if (fd >= 0 && ftruncate(fd, (off_t)half) == 0) {
+        m = mmap(NULL, half, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    if (p == MAP_FAILED || m == MAP_FAILED || close(fd) != 0) {
         _exit(91);
     }
-    memset(p, 1, (size_t)mib * MIB);
+    memset(p, 1, half);
+    memset(m, 1, half);
     if (write(ready_fd, &p, sizeof(p)) != (ssize_t)sizeof(p)) {
         _exit(92);
     }
@@ -573,11 +581,13 @@ static void stall_serve(int fd)
 }
 
 /** A victim's pages come back while a reader still holds its address space:
- * a victim of 8 MiB, ended when memory.max drops to 6M under the group's
- * charge, is the only process ended, though a reader of its memory, whose
- * copy waits on STALL, keeps its space past its end, and a smaller process
- * of the group lives. As Linux's OOM reaper frees a victim's private pages
- * whatever holds the space, the group's charge then fits the limit. */
+ * a victim of 8 MiB, half of it a memfd that only its mapping keeps, ended
+ * when memory.max drops to 6M under the group's charge, is the only process
+ * ended, though a reader of its memory, whose copy waits on STALL, keeps its
+ * space past its end, and a smaller process of the group lives. As Linux's
+ * OOM reaper frees a victim's private pages whatever holds the space, and
+ * the reap here also unmaps the memfd, whose last reference goes with it,
+ * the group's charge then fits the limit. */
 static void check_held_victim(void)
 {
     const char *g = CG "/held";
