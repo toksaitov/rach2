@@ -962,7 +962,6 @@ def run_rename_case(name, work, kernel, patient):
 
 
 def main(argv):
-    replay.refuse_uring()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     keep = patient = False
@@ -1050,4 +1049,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    replay.refuse_uring()
     sys.exit(main(sys.argv[1:]))
