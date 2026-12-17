@@ -16,9 +16,11 @@
  * try returns, and what each waiter answered. Every row fails on the
  * test-and-set lock the kernel had before: its releaser takes the lock
  * again ahead of its waiters, a try takes it from them, the waiter resumed
- * first takes it, and a nested wait for the same lock spins. The row of
- * the hypervisor's waiters fails on the queue, whose waiter that does not
- * run holds up the one that does.
+ * first takes it, and a nested wait for the same lock spins. The first row
+ * of the hypervisor's waiters fails on the queue, whose waiter that does not
+ * run holds up the one that does; the rows of the claim fail on the bare
+ * test-and-set lock the guest had before, whose waiter a processor that
+ * takes the lock again at once passes over for good.
  */
 
 #include "lib/spinlock.c"
@@ -35,6 +37,15 @@ unsigned int host_cpu;
 static volatile int tlb_request[FIBERS];
 static int answered[FIBERS];
 static void (*call_fn[FIBERS])(void);
+
+/* The processors the host has preempted, as KVM's steal-time record marks
+ * them (`arch_cpu_preempted`). */
+static int preempted[FIBERS];
+
+/* While set, `trade_a` takes the lock again after each release; `trades`
+ * counts its takes. */
+static volatile int trading;
+static unsigned int trades;
 
 /* The order in which processors took a row's locks, and the panic a row
  * met, NULL for none. */
@@ -117,6 +128,12 @@ int arch_spin_virt(void)
     return 0;
 }
 
+/** Whether the host has preempted processor `cpu`: a row sets it. */
+int arch_cpu_preempted(int cpu)
+{
+    return cpu >= 0 && cpu < FIBERS && preempted[cpu];
+}
+
 uint32_t kirq_save(void)
 {
     return 0;
@@ -160,6 +177,20 @@ static void take_b(void)
     order_b[taken_b++] = cpu;
     fiber_yield();
     spin_unlock(&lock_b);
+}
+
+/** Take `lock_a` as processor `host_cpu` while `trading` is set, holding it
+ * for a turn each time and taking it again at once after each release, as a
+ * processor whose threads wake each other through a pipe takes the run
+ * queues' lock. */
+static void trade_a(void)
+{
+    while (trading) {
+        spin_lock(&lock_a);
+        trades++;
+        fiber_yield();
+        spin_unlock(&lock_a);
+    }
 }
 
 /** Start processor `cpu`'s call `fn`, which runs until its first turn. */
@@ -214,8 +245,11 @@ static void row_begin(void)
         tlb_request[i] = 0;
         answered[i] = 0;
         call_fn[i] = NULL;
+        preempted[i] = 0;
     }
     panicked = NULL;
+    trading = 0;
+    trades = 0;
 }
 
 /* ---- the rows ---- */
@@ -413,6 +447,115 @@ static void row_virt(void)
     q_virt = 0;
 }
 
+/**
+ * Under a hypervisor, processor 1 takes `lock_a` and takes it again at once
+ * after each release, and processor 3 waits for it, resumed only while 1
+ * holds it, so that a bare test-and-set never lets 3 find it free. Return
+ * the rounds of turns it took until 1 gave the lock back and left it to
+ * 3's claim instead of taking it again, 0 when it never did. Both are left
+ * in their waits, 3 with its claim standing and 1 leaving the free lock to
+ * it.
+ */
+static unsigned int claim_by_3(void)
+{
+    unsigned int round, before;
+
+    row_begin();
+    q_virt = 1;
+    trading = 1;
+    start(1, trade_a);
+    start(3, take_a);
+    for (round = 1; round <= 4u * Q_CLAIM_AFTER; round++) {
+        before = trades;
+        (void)turn(1);
+        if (trades == before) {
+            return round;
+        }
+        (void)turn(3);
+    }
+    return 0;
+}
+
+/** End a row of the claim: stop the trade, run processors 1 and 3 to their
+ * ends, and check that the lock ends free with no claim left in it. */
+static void claim_end(const char *what)
+{
+    static const int both[2] = {3, 1};
+
+    trading = 0;
+    run(both, 2);
+    check(lock_a.locked == 0, what);
+    q_virt = 0;
+}
+
+/**
+ * Processor 3, passed over by processor 1 for Q_CLAIM_AFTER turns, claims
+ * the lock, and 1 leaves it free to the claim. A try by processor 5 fails
+ * while the claim stands. At its next turn 3 takes the lock, and 1 waits for
+ * it while 3 holds it.
+ */
+static void row_virt_claim(void)
+{
+    unsigned int rounds = claim_by_3(), before = trades;
+
+    check(rounds > Q_CLAIM_AFTER,
+          "virt claim: a waiter passed over by a processor that takes the lock again at once "
+          "was not left the lock after its turns");
+    host_cpu = 5;
+    if (spin_trylock(&lock_a)) {
+        check(0, "virt claim: a try took the free lock ahead of its claimant");
+        spin_unlock(&lock_a);
+    }
+    host_cpu = 0;
+    check(turn(3) == 0 && taken_a == 1 && order_a[0] == 3,
+          "virt claim: the claimant did not take the free lock at its turn");
+    check(turn(1) == 0 && trades == before,
+          "virt claim: a waiter took the lock its claimant holds");
+    claim_end("virt claim: the lock is not free at the end, or a claim was left in it");
+}
+
+/**
+ * Processor 3 claims the lock and its turn never comes again, as when its
+ * processor stops while the host does not say so. Processor 1 leaves the
+ * free lock to the claim until it has done so Q_PASS_AFTER times, then takes
+ * it with the claim left standing; 3, resumed at last, takes it after 1.
+ */
+static void row_virt_pass(void)
+{
+    unsigned int n, before;
+
+    check(claim_by_3() > Q_CLAIM_AFTER, "virt pass: the waiter did not claim the lock");
+    before = trades;
+    for (n = 0; n < Q_PASS_AFTER + 2u && trades == before; n++) {
+        (void)turn(1);
+    }
+    check(trades == before + 1 && n >= Q_PASS_AFTER / 2u,
+          "virt pass: a waiter did not leave the free lock to a claim for long, or took it "
+          "only at the end of its turns");
+    check(taken_a == 0, "virt pass: the claimant took the lock without its turn");
+    claim_end("virt pass: the claimant did not take the lock after the waiter that passed it");
+    check(taken_a == 1 && order_a[0] == 3, "virt pass: the claimant never took the lock");
+}
+
+/**
+ * Processor 3 claims the lock and the host preempts it. Processor 1 takes
+ * the free lock at its next turn, with the claim left standing, and 3,
+ * running again, takes it after 1.
+ */
+static void row_virt_preempted(void)
+{
+    unsigned int before;
+
+    check(claim_by_3() > Q_CLAIM_AFTER, "virt preempted: the waiter did not claim the lock");
+    preempted[3] = 1;
+    before = trades;
+    check(turn(1) == 0 && trades == before + 1,
+          "virt preempted: a waiter left the free lock to a claimant the host preempted");
+    preempted[3] = 0;
+    claim_end("virt preempted: the lock is not free at the end, or a claim was left in it");
+    check(taken_a == 1 && order_a[0] == 3, "virt preempted: the claimant never took the lock");
+}
+
 int main(void)
 {
     q_virt = 0;
@@ -422,6 +565,9 @@ int main(void)
     row_nested();
     row_same();
     row_virt();
+    row_virt_claim();
+    row_virt_pass();
+    row_virt_preempted();
     if (fails) {
         printf("spinlock_hosttest: %d failed\n", fails);
         return fails > 255 ? 255 : fails;

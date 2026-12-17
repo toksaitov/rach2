@@ -17,7 +17,9 @@
  * 1. The tail names the last waiter in the queue, 0 for none. The locked
  * byte is the word's first, the pending byte its second, as on every
  * little-endian processor; the unlock and the pending waiter's hand-over
- * store them alone.
+ * store them alone. Under a hypervisor no waiter queues or sets the pending
+ * bit, and the pending byte is a waiter's claim instead: its processor + 1,
+ * 0 for none (`q_lock_virt`).
  */
 #define Q_LOCKED              0x1u
 #define Q_LOCKED_MASK         0xffu
@@ -32,6 +34,15 @@
 /* The turns a taker waits for a pending waiter's hand-over before it
  * queues, as x86's _Q_PENDING_LOOPS (arch/x86/include/asm/qspinlock.h:11). */
 #define Q_PENDING_LOOPS 512u
+
+/* Under a hypervisor: the turns a waiter spins before it claims the lock,
+ * and the times it finds the lock free and another's claim unserved before
+ * it takes the lock all the same (`q_lock_virt`). The claim code is the
+ * processor + 1 in the pending byte, which must hold every processor. */
+#define Q_CLAIM_AFTER  1024u
+#define Q_PASS_AFTER   16384u
+#define Q_CLAIM_OFFSET 8
+typedef char q_claim_fits[NR_CPUS < 255 ? 1 : -1];
 
 /* The levels of waits a processor may nest, as Linux's MAX_NODES
  * (kernel/locking/qspinlock.c:70): a wait with interrupts on, one in an
@@ -141,6 +152,76 @@ static void q_leave(struct qcpu *me, struct qnode *slot)
     me->depth--;
 }
 
+/** Put this processor's claim code `me` in the pending byte of `lock`,
+ * keeping the locked byte, unless another's claim is there. */
+static void q_claim(struct spinlock *lock, unsigned int me)
+{
+    unsigned int old = lock->locked, was;
+
+    while ((old & Q_PENDING_MASK) == 0 &&
+           (was = arch_atomic_cmpxchg(&lock->locked, old, old | me)) != old) {
+        old = was;
+    }
+}
+
+/** Whether a waiter whose claim code is `me` may take a free lock whose
+ * pending byte is `claim`: no claim stands, the claim is its own, or the
+ * claimant does not come for it, since the host has preempted its processor
+ * or this is the Q_PASS_AFTER'th time `*passed` counts this waiter leaving
+ * the free lock to another's claim. */
+static int q_may_take(unsigned int claim, unsigned int me, unsigned int *passed)
+{
+    if (claim == 0 || claim == me || *passed >= Q_PASS_AFTER || ++*passed >= Q_PASS_AFTER) {
+        return 1;
+    }
+    return arch_cpu_preempted((int)(claim >> Q_CLAIM_OFFSET) - 1);
+}
+
+/**
+ * Take `lock` under a hypervisor: try the free word on each turn, as
+ * Linux's virt_spin_lock (arch/x86/include/asm/qspinlock.h:88-110), since a
+ * queue there stalls every waiter behind one whose processor the host
+ * preempted; and bound the wait as the big lock's waiters bound theirs
+ * (`bkl_acquire`, proc/smp.c). A test-and-set alone lets a processor that
+ * gives the lock back and takes it again a moment later come first every
+ * time, as two processes that wake each other through a pipe take the run
+ * queues' lock, while a waiter on a third processor, with its interrupts
+ * off, waits for as long as they go on.
+ *
+ * So a waiter past Q_CLAIM_AFTER turns claims the lock in the pending byte,
+ * if no one has, and the others, new takers among them, whose fast path
+ * finds the word not 0, leave the free lock to the claimant, which takes it
+ * and clears its claim in one step. A claimant that does not run, whose
+ * processor the host has preempted (`arch_cpu_preempted`) or that has not
+ * come for the free lock in Q_PASS_AFTER of another waiter's looks, holds
+ * that waiter up no longer: it takes the lock and leaves the claim standing.
+ * A waiter passed over thus waits its Q_CLAIM_AFTER turns, and from then on
+ * only for the claims of the other waiters that have waited as long, each
+ * served in one hold.
+ */
+static void q_lock_virt(struct spinlock *lock)
+{
+    unsigned int me = (arch_cpu_id() + 1u) << Q_CLAIM_OFFSET;
+    unsigned int spins = 0, passed = 0, val, claim, next;
+
+    for (;;) {
+        val = lock->locked;
+        claim = val & Q_PENDING_MASK;
+        if ((val & Q_LOCKED_MASK) == 0 && q_may_take(claim, me, &passed)) {
+            next = claim == me ? val & ~Q_PENDING_MASK : val;
+            if (arch_atomic_cmpxchg(&lock->locked, val, next | Q_LOCKED) == val) {
+                return;
+            }
+        }
+        q_turn();
+        if (spins < Q_CLAIM_AFTER) {
+            spins++;
+        } else if (claim == 0) {
+            q_claim(lock, me);
+        }
+    }
+}
+
 /**
  * Take `lock` after the fast path found it held or waited for: Linux's
  * queued_spin_lock_slowpath (kernel/locking/qspinlock.c:313-563), without
@@ -163,8 +244,7 @@ static void q_leave(struct qcpu *me, struct qnode *slot)
  *
  * Under a hypervisor that may preempt the guest's processors
  * (`arch_spin_virt`), a waiter instead tries the free word on each turn,
- * as Linux's guest without paravirtual spin locks does: a queue there
- * stalls every waiter behind one whose processor the host preempted.
+ * and claims it once it has waited long (`q_lock_virt`).
  */
 static void q_lock_slow(struct spinlock *lock, unsigned int val)
 {
@@ -177,12 +257,7 @@ static void q_lock_slow(struct spinlock *lock, unsigned int val)
         q_virt = arch_spin_virt();
     }
     if (q_virt) {
-        /* Linux's virt_spin_lock (arch/x86/include/asm/qspinlock.h:88-110):
-         * a waiter whose processor the host preempted would hold up every
-         * waiter behind it in the queue. */
-        while (!q_trylock(lock)) {
-            q_turn();
-        }
+        q_lock_virt(lock);
         return;
     }
     level = me->depth++;

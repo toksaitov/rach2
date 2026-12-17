@@ -1,6 +1,6 @@
 # Spin lock
 
-`spinlock.c` is the kernel's spin lock, Linux 6.12.115's queued spin lock (`kernel/locking/qspinlock.c`, `include/asm-generic/qspinlock.h`, `arch/x86/include/asm/qspinlock.h`) without its paravirtual hooks. A free lock is taken with one compare-and-exchange and given back with one store; a lock that is held goes to its waiters in the order they came, and each waiter but the first two spins on a place of its own processor's, not on the lock. Under a hypervisor that may preempt the guest's processors, waiters take the lock by test-and-set instead, as Linux's guest without paravirtual spin locks does. `spinlock.h` gives the rules for using a lock: interrupts off, after the big lock, a short region that does not sleep.
+`spinlock.c` is the kernel's spin lock, Linux 6.12.115's queued spin lock (`kernel/locking/qspinlock.c`, `include/asm-generic/qspinlock.h`, `arch/x86/include/asm/qspinlock.h`) without its paravirtual hooks. A free lock is taken with one compare-and-exchange and given back with one store; a lock that is held goes to its waiters in the order they came, and each waiter but the first two spins on a place of its own processor's, not on the lock. Under a hypervisor that may preempt the guest's processors, waiters take the lock by test-and-set instead, as Linux's guest without paravirtual spin locks does, and one that has waited long claims it, as the big lock's waiters do. `spinlock.h` gives the rules for using a lock: interrupts off, after the big lock, a short region that does not sleep.
 
 ## Interfaces
 
@@ -8,7 +8,7 @@
 
 * `struct spinlock` is the lock word `locked`, 0 when free, and in the checker's kernel its `lockdep_map`. `SPINLOCK_INIT_NAMED(name)`, `SPINLOCK_INIT` and `spin_lock_init(lock, name)` make a free lock; [the lock-order checker](lockdep.Readme.md) says how each names its class.
 * `spin_lock`, `spin_lock_nested(lock, subclass)` and `spin_unlock` take and give back a lock with interrupts already off; `spin_lock_irqsave` turns them off first and `spin_unlock_irqrestore` puts them back.
-* `spin_trylock` takes a lock only when its whole word is 0, so it fails while the lock is held or any processor waits for it, as Linux's `queued_spin_trylock`.
+* `spin_trylock` takes a lock only when its whole word is 0, so it fails while the lock is held or any processor waits for it, as Linux's `queued_spin_trylock`; under a hypervisor, while it is held or claimed.
 * `raw_spin_lock` and `raw_spin_unlock` do the same without the checker, for the checker's own locks.
 
 `arch.h` gives the lock what it needs of the processor: `arch_atomic_cmpxchg`, `arch_store_u8` and `arch_store_u16`, a byte's and a half-word's store after every earlier access of the processor, and `arch_spin_virt`, which says whether waiters take the lock by test-and-set.
@@ -29,6 +29,14 @@ A waiter still answers the requests other processors leave it, by calling `smp_s
 
 Under a hypervisor, leaf 1's ECX bit 31, a waiter tries the free word on each turn instead (`arch_spin_virt`), unless KVM's `KVM_HINTS_REALTIME` says each of the guest's processors has a host processor of its own. This is Linux's `virt_spin_lock`, which a guest uses when it has no paravirtual spin lock (`arch/x86/kernel/paravirt.c:56-60`, `arch/x86/kernel/kvm.c:1120-1166`): in a queue, a waiter whose processor the host has preempted holds up every waiter behind it until the host runs it again. In QEMU with four processors on two host threads, the queue made rows of `tests/musl/mutexmusl.c` 40 to 950 times slower than the test-and-set lock. The first slow path reads the answer, once, since `cpuid` is an exit in a guest.
 
+A test-and-set has no order, and a processor that gives the lock back and takes it again a moment later can come first every time: two processes that wake each other through a pipe take the run queues' lock some 600,000 times a second between them, while a waiter on a third processor spins with its interrupts off. The big lock met the same with two hyperthreads, whose trading held the others for seconds, and bounds its waits with a claim (`bkl_acquire`, [the big lock](../proc/Readme.md#processors-and-the-big-lock)). So does this lock under a hypervisor (`q_lock_virt`). The pending byte, which no waiter uses there, is the claim: a waiter's processor + 1, or 0.
+
+* Claim: a waiter that has spun 1024 turns (`Q_CLAIM_AFTER`) puts its code in the pending byte, if no claim is there, by a compare-and-exchange that keeps the locked byte.
+* Leave: a waiter that finds the lock free and another's claim leaves it. So does a new taker, whose fast path finds the word not 0. The claimant takes the free lock and clears its claim in one compare-and-exchange; the release's store of the locked byte keeps the claim.
+* Pass: a claimant that does not come holds no one up for long. A waiter takes the free lock and leaves the claim standing once the host has preempted the claimant's processor (`arch_cpu_preempted`, KVM's steal-time record), or once it has left the free lock to a claim 16,384 times (`Q_PASS_AFTER`).
+
+A waiter passed over thus waits its 1024 turns, and then only for the claims of the other waiters that have waited as long, each served in one hold. The claim gives no order beyond that, and a hand-over to a claimant costs the line's trip to its processor, which only a waiter that has waited long asks for.
+
 ## Limits
 
 * No paravirtual spin lock. Under KVM, Linux's waiters halt after a bounded spin and the releaser wakes them by hypercall (`kernel/locking/qspinlock_paravirt.h`); Rach2's take the lock by test-and-set there. A halted waiter could not answer `smp_service`'s requests, which the holder may be waiting for.
@@ -36,4 +44,4 @@ Under a hypervisor, leaf 1's ECX bit 31, a waiter tries the free word on each tu
 
 ## Tests
 
-`tests/host/spinlock_hosttest.c` runs `spinlock.c` with each waiting processor a call on a stack of its own that yields at every turn of its wait. It checks the order of hand-over, a try against waiters, a waiter that answers a TLB request while pending, at the head and behind it, waits nested in a wait, a nested wait for the same lock, and the test-and-set waiters under a hypervisor ([the host tests](../../../tests/host/Readme.md)). It runs as the `spinlock` case of `tests/cases/host.host.json`. `tests/host/lockdep_hosttest.c` runs the checker through the lock's calls.
+`tests/host/spinlock_hosttest.c` runs `spinlock.c` with each waiting processor a call on a stack of its own that yields at every turn of its wait. It checks the order of hand-over, a try against waiters, a waiter that answers a TLB request while pending, at the head and behind it, waits nested in a wait, a nested wait for the same lock, and the test-and-set waiters under a hypervisor: a waiter that runs takes the lock ahead of one that does not, a waiter that a holder taking the lock again at once passes over claims it after its turns and takes it at the next release, a try fails while a claim stands, and a claimant that does not run holds the others up only until they have passed it, or not at all while the host has preempted it ([the host tests](../../../tests/host/Readme.md)). It runs as the `spinlock` case of `tests/cases/host.host.json`. `tests/host/lockdep_hosttest.c` runs the checker through the lock's calls.
