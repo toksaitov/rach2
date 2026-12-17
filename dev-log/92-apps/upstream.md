@@ -518,3 +518,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `tests/graphics/runners/games.sh` judges the race and the exit apart, and takes this fault, in 1.4 and after the whole table, for a known end. The game itself is Debian's, unchanged.
 * Status: unreported.
 * Next: run a build of master, whose destructor of 2026-12-17 still ends SDL's video before the scene manager is dropped, by reading; then send a patch that drops the scene manager before the context is deleted.
+
+## KVM's set_memory_region_test unmaps the guest's memory while its vCPU thread still reads it
+
+* Project: Linux 6.12.115, `tools/testing/selftests/kvm/set_memory_region_test.c`, from the tarball that `vendor/gnu/kvm/sources.txt` pins.
+* Fails: the test can end in a segmentation fault in a DELETE round. Its main thread is to wait on the semaphore `vcpu_ready` for each message of the guest, but a MOVE round posts five (lines 149 to 172) and waits for three (139, 215, 217), and no round resets the semaphore, so two posts stay over from each. After two MOVE rounds every wait of a DELETE round returns at once and only `usleep(100000)` (line 107) is left between its steps. The last step deletes slot 0 (line 303), and `__vm_mem_region_delete` then unmaps the guest's memory (`lib/kvm_util.c:728`). A vCPU thread that has fallen behind still copies the guest's message from there (`lib/ucall_common.c:156`). The message is the first of the pool, after its bitmap of 64 bytes, so the address ends in 0x040. The same lateness can fail the check of the guest's last RIP (line 320) when KVM_RUN ends in KVM_EXIT_INTERNAL_ERROR.
+* Found: 2026-12-17, on the testing host, milestone 92, in the full run's case `machine.kvm.selftests` on x86-64, beside the run's other guests.
+* Reproduction: `strace -f -P anon_inode:kvm-vcpu:0 -e trace=ioctl -e inject=ioctl:delay_exit=30000 set_memory_region_test 2`, which died so in three runs of ten on Debian's Linux 6.12.107 and in three of ten on Rach2.
+* Evidence: [`set-memory-region.txt`](set-memory-region.txt), the counts on both kernels and the calls before a fault. With the semaphore reset in each round no run of 36 on the two kernels had the fault; one of 20 on Rach2 still failed the RIP check, which the 100 ms alone guard.
+* Rach2: `tests/kvm/corpus.sh` runs the test again, three runs at most, after one of these two ends in a DELETE round, and fails any other end at once. The program is Linux's, unchanged.
+* Status: unreported.
+* Next: send a patch that resets the semaphore in `spawn_vm`; master of 2026-12-17 has the same posts and waits, by reading.

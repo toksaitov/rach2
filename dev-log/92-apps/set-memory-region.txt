@@ -1,0 +1,46 @@
+KVM's set_memory_region_test at the end of a DELETE round, 2026-12-17: the
+program of Linux 6.12.115 that the GNU root has, SHA-256 15525f07f5b7..., on
+two processors of the host-svm profile under WSL's KVM, on one disk.
+
+== The full run on 524fbbc73e, machine.kvm.selftests, x86_64
+
+Testing DELETE of in-use region, 10 loops, slot zap quirk disabled
+corpus.sh: line 210: 35589 Segmentation fault
+<4>[2209.256000] vm: fault: killing pid 35628: bad read at 0x7ef484fc3040 (err 0x4)
+
+== How the runs ended
+
+"Held": strace holds each call on the vCPU's descriptor 30 ms, with no other
+load: strace -f -P anon_inode:kvm-vcpu:0 -e trace=ioctl
+-e inject=ioctl:delay_exit=30000 set_memory_region_test 2. "Lag": a real-time
+loop holds processor 1 for 300 ms of each 350, the vCPU's threads run there and
+the main thread on processor 0. "Reset" is the same source built with
+sem_init(&vcpu_ready, 0, 0) before each round's pthread_create. "RIP" is the
+check of the guest's last RIP, line 320. "Guest" is an unhandled exception in
+the guest, lib/x86_64/processor.c:567.
+
+                          Rach2 524fbbc73e           Debian's Linux 6.12.107
+held, as it is            3 fault, 7 RIP             3 fault, 7 pass
+held, reset               10 pass                    10 pass
+lag, as it is             1 fault, 10 RIP            5 pass, 1 guest
+lag, reset                9 pass, 1 RIP              3 pass, 3 guest
+
+== Rach2, one fault under strace and a lag of 50 to 300 ms: 72 is the main
+thread and 81 the vCPU's
+
+81 884.866399 <... ioctl resumed>, 0) = 0                     (KVM_RUN)
+81 884.866569 ioctl(7, KVM_GET_REGS <unfinished ...>
+72 884.963769 ioctl(6, KVM_SET_USER_MEMORY_REGION2, 0x162dac0) = 0
+72 884.964778 munmap(0x7e1a69800000, 4194304) = 0
+72 884.964864 clock_nanosleep(CLOCK_REALTIME, 0, {tv_nsec=100000000}) = 0
+72 885.067619 ioctl(6, KVM_SET_USER_MEMORY_REGION2, 0x162cd40) = 0
+72 885.070219 munmap(0x7e1a6abaa000, 2691072) = 0
+72 885.070301 futex(0x7e1a6a5ffce8, FUTEX_WAIT_BITSET, 2 <unfinished ...>
+81 885.104441 <... ioctl resumed>, {rax=0x2, rip=0x4172d1}) = 0
+81 885.104565 --- SIGSEGV {si_code=SEGV_MAPERR, si_addr=0x7e1a6ad2e040} ---
+
+== Debian, one fault with the calls held
+
+462 214.622430 ioctl(7, KVM_RUN, 0) = 0 (DELAYED)
+462 214.667424 ioctl(7, KVM_GET_REGS, {rax=0x2, rip=0x4172d1}) = 0 (DELAYED)
+462 214.699081 --- SIGSEGV {si_code=SEGV_MAPERR, si_addr=0x7f9946413040} ---
