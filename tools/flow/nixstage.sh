@@ -45,12 +45,13 @@
 # Then TOPLEVEL becomes the system profile and is pinned against Nix's
 # collector, and the root image follows. A machine gets one once, since it
 # holds the machine's accounts and state. The image that a release makes is
-# disposable until the release commits it, and UNFINISHED is there for that
-# long, from before the image: while it is, and when there is no image, a new
-# image is made and `stage` prints `nixstage: new`. Any other image stays,
-# whoever made it. TOPLEVEL becomes its candidate record
-# (rach2-generation(8)), and `stage` prints `nixstage: candidate`, or
-# `nixstage: running` when that system is the image's own.
+# disposable until the release commits it, and UNFINISHED names it for that
+# long by its file system's UUID, from before the image has its name: when
+# the directory lists no image, or UNFINISHED names the one there, a new image
+# is made and `stage` prints `nixstage: new`. Any other image stays, whoever
+# made it, and so does one whose UUID does not read. TOPLEVEL becomes its
+# candidate record (rach2-generation(8)), and `stage` prints `nixstage:
+# candidate`, or `nixstage: running` when that system is the image's own.
 #
 # What was selected is kept first, in BEFORE: the records, the health and the
 # release's name of an image that stays, the pins and the system profile,
@@ -169,10 +170,21 @@ settle()
     sync
 }
 
-# replaces: succeed when `stage` will make a new root image.
+# uuid: print the UUID of the ext2 file system on standard input, the 16
+# bytes at 1128; fail when they do not read.
+uuid()
+{
+    u=$(od -An -tx1 -j1128 -N16 | tr -d ' \n') && [ "${#u}" -eq 32 ] && echo "$u"
+}
+
+# replaces: succeed when `stage` will make a new root image, as the header
+# says.
 replaces()
 {
-    ! there $image || [ -f $UNFINISHED ]
+    listed $home root.ext2 || return 0
+    listed $home unfinished || return 1
+    u=$(uuid < $image) || return 1
+    grep -qxF "$u" $UNFINISHED
 }
 
 have()
@@ -588,8 +600,12 @@ stage()
     cp "$(command -v mixer)" $home/mixer 2> /dev/null
 
     if replaces; then
-        { echo "$top" > $UNFINISHED.new && sync && mv -f $UNFINISHED.new $UNFINISHED && sync; } ||
-            fail "$UNFINISHED could not be written"
+        # Until the new image has its name, the one it replaces is named too.
+        u=$(gzip -dc $STAGE/root.ext2.gz | uuid) || fail "$STAGE/root.ext2.gz holds no ext2 file system"
+        was=
+        ! listed $home unfinished || was=$(cat $UNFINISHED) || fail "$UNFINISHED does not read"
+        { printf '%s\n' ${was:+"$was"} "$u" > $UNFINISHED.new && sync && mv -f $UNFINISHED.new $UNFINISHED &&
+            sync; } || fail "$UNFINISHED could not be written"
         link $pins running "$top"
         new_image
         set_zone
