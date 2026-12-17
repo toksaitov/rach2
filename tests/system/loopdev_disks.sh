@@ -7,12 +7,14 @@
 # volume; ext2.img, an ext2 one; and krffs.img, a KRFFS one. The native cases
 # of tests/native/probes.cases take them from there (tests/native/maps).
 #
-# In DISKS go the three disks. disk.img is 32 MiB with a FAT32 volume of
+# In DISKS go the four disks. disk.img is 32 MiB with a FAT32 volume of
 # 30 MiB at sector 2048 that holds the three images, a second copy of the
 # FAT32 image as odd2.img, and odd.bin, a file of 100 bytes, which no loop
 # device may stand on. ext2back.img has an ext2 volume of 16 MiB at sector
-# 2048 that holds the KRFFS image. stick.img is laid out as disk.img and
-# holds the FAT32 image alone.
+# 2048 that holds the KRFFS image. ext2nest.img has an ext2 volume of 72 MiB
+# at sector 2048 that holds nest.img, an ext2 image of 24 MiB with hello.txt,
+# as the Lenovo's data partition holds its root. stick.img is laid out as
+# disk.img and holds the FAT32 image alone.
 #
 # The ext2 volumes have the features the kernel writes, so that each mounts
 # read-write, and E2FSPROGS_FAKE_TIME fixes their times, so that mke2fs
@@ -99,6 +101,15 @@ mkext2 "$work/tree2" "$work/ext2out" 16M || fail "mke2fs for the ext2 volume"
 "$MKMBR" --lba "$work/ext2back.img" "$PART:$(($(wc -c < "$work/ext2out") / 512)):83" > /dev/null ||
     fail "the ext2 disk's partition table"
 
+# The disk of the ext2 volume with the ext2 image.
+mkdir "$work/tree3" "$work/tree4" || fail "the nested volumes' trees"
+cp "$work/hello.txt" "$work/tree3/" || fail "the nested image's file"
+mkext2 "$work/tree3" "$work/tree4/nest.img" 24M || fail "mke2fs for the nested image"
+mkext2 "$work/tree4" "$work/nestout" 72M || fail "mke2fs for the nested volume"
+{ dd if=/dev/zero bs=512 count=$PART 2>/dev/null; cat "$work/nestout"; } > "$work/ext2nest.img" ||
+    fail "the nested disk"
+"$MKMBR" --lba "$work/ext2nest.img" "$PART:$(($(wc -c < "$work/nestout") / 512)):83" > /dev/null ||
+    fail "the nested disk's partition table"
 # The stick.
 fatdisk "$work/stick.img" LOOPSTICK || fail "the stick"
 mcopy -i "$work/stick.img"@@$((PART * 512)) "$work/fat.img" ::/fat.img || fail "mcopy to the stick"
@@ -106,6 +117,6 @@ mcopy -i "$work/stick.img"@@$((PART * 512)) "$work/fat.img" ::/fat.img || fail "
 for f in fat.img ext2.img krffs.img; do
     mv "$work/$f" "$KEPT/$f" || fail "keeping $f"
 done
-for f in disk.img ext2back.img stick.img; do
+for f in disk.img ext2back.img ext2nest.img stick.img; do
     mv "$work/$f" "$DISKS/$f" || fail "placing $f"
 done

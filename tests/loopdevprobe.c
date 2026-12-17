@@ -48,6 +48,11 @@
  * the mount's own write of the volume's dirty flag is not among them.
  * `loopdevprobe ext2back` attaches an image that lives on an ext2 volume, and
  * refuses it a second device under a second name.
+ * `loopdevprobe nested PORT` writes in an ext2 image on an ext2 volume and
+ * on the volume while it syncs and sends bytes through the host's echo at
+ * PORT, so that the image's write-back runs the volume's on the same kernel
+ * stack with interrupts on top, and requires every byte written and every
+ * byte sent back.
  *
  * `loopdevprobe vfat`, `ext2` and `krffs` name the type inside the image,
  * `vfat` with no argument. Prints "LOOPPROBE OK (type)", the type or the
@@ -923,6 +928,293 @@ static void ext2back_mode(void)
     sys_exit(0);
 }
 
+/* The least work of each child of `nested`: a writer rewrites its file of
+ * NEST_BYTES NEST_ROUNDS times, in NEST_CHUNK pieces, and the echo takes
+ * NEST_ECHO bytes back from the host, NEST_ECHO_PIECE at a time. Each goes
+ * on past its least until every one has done its own, and says each MiB of
+ * its least as it ends, 256 lines in all, which the case counts. */
+#define NEST_ROUNDS     8
+#define NEST_BYTES      (8L * 1024 * 1024)
+#define NEST_CHUNK      65536
+#define NEST_ECHO       (64L * 1024 * 1024)
+#define NEST_ECHO_PIECE 16384
+#define NEST_CHILDREN   4              /* three writers and the echo */
+#define NEST_PART       (1024L * 1024) /* what a line of progress says */
+
+#define NEST_O_NONBLOCK 04000 /* O_NONBLOCK on i386 and x86-64 */
+
+static char nest_chunk[NEST_CHUNK];
+static unsigned char nest_piece[NEST_ECHO_PIECE], nest_back[NEST_ECHO_PIECE];
+/* `nest_stop[0]`, read without blocking, ends when the parent closes the
+ * last write end; each child writes a byte to `nest_done[1]` once it has
+ * done its least, or has failed. */
+static int nest_stop[2], nest_done[2];
+
+/** Say whether the children of `nested` go on: 1 until `nest_stop` ends. */
+static int nest_go_on(void)
+{
+    char c;
+
+    return syscall3(SYS_READ, nest_stop[0], (long)&c, 1) != 0;
+}
+
+/** Say that this child of `nested` has done one more MiB of its least work,
+ * of `what`, as one write, so that the children's lines do not mix. */
+static void nest_part(const char *what)
+{
+    static const char head[] = "loopdevprobe: nested: done 1 MiB of ";
+    char line[sizeof(head) + PATH_CAP + 32];
+    int n = 0, i;
+
+    for (i = 0; head[i] != 0; i++) {
+        line[n++] = head[i];
+    }
+    for (i = 0; what[i] != 0 && n < (int)sizeof(line) - 1; i++) {
+        line[n++] = what[i];
+    }
+    line[n++] = '\n';
+    syscall3(SYS_WRITE, 1, (long)line, n);
+}
+
+/** Tell the parent of `nested` that this child has done its least, once. */
+static void nest_did(int *told)
+{
+    if (!*told) {
+        syscall3(SYS_WRITE, nest_done[1], (long)"d", 1);
+        *told = 1;
+    }
+}
+
+/** End a child of `nested` with `status`, told the parent first. */
+static void nest_end(int *told, int status)
+{
+    nest_did(told);
+    sys_exit(status);
+}
+
+/** Rewrite `path` NEST_ROUNDS times and on until `nested` stops, and end
+ * the process: 0, or 1 when an open or a write fails. */
+static void nest_writer(const char *path)
+{
+    long done;
+    int round, fd, i, told = 0;
+
+    for (round = 0; round < NEST_ROUNDS || nest_go_on(); round++) {
+        if (round == NEST_ROUNDS) {
+            nest_did(&told);
+        }
+        for (i = 0; i < NEST_CHUNK; i++) {
+            nest_chunk[i] = (char)(i * 7 + round);
+        }
+        fd = syscall3(SYS_OPEN, (long)path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            nest_end(&told, 1);
+        }
+        for (done = 0; done < NEST_BYTES; done += NEST_CHUNK) {
+            if (syscall3(SYS_WRITE, fd, (long)nest_chunk, NEST_CHUNK) != NEST_CHUNK) {
+                nest_end(&told, 1);
+            }
+            if (round < NEST_ROUNDS && (done + NEST_CHUNK) % NEST_PART == 0) {
+                nest_part(path);
+            }
+        }
+        syscall1(SYS_CLOSE, fd);
+    }
+    nest_end(&told, 0);
+}
+
+/** Fill `nest_piece` with the stream's bytes from offset `at`: each byte
+ * is its offset modulo 251, which no power of 2 divides. */
+static void nest_fill(long at)
+{
+    int i, v = (int)(at % 251);
+
+    for (i = 0; i < NEST_ECHO_PIECE; i++) {
+        nest_piece[i] = (unsigned char)v;
+        v = v == 250 ? 0 : v + 1;
+    }
+}
+
+/**
+ * Send bytes to the host's echo at QEMU's gateway, 10.0.2.2, port `port`,
+ * and read each piece back before the next, so that the card interrupts the
+ * writers' stacks throughout; after NEST_ECHO bytes it tells the parent,
+ * and it goes on until `nested` stops. One piece in flight keeps the card's
+ * receive from taking the processors from the writers, which a stream did
+ * under TCG. End the process: 0 when every byte came back as sent; 2 when
+ * the socket or the connection failed; 3 when a send failed; 4 when the
+ * stream ended or a read failed; and 5 when a byte came back changed.
+ */
+static void nest_echo(int port)
+{
+    unsigned long args[3];
+    unsigned char sa[16];
+    long got, n;
+    int fd, i, at, v, told = 0;
+
+    args[0] = 2; /* AF_INET */
+    args[1] = 1; /* SOCK_STREAM */
+    args[2] = 0;
+    fd = (int)sock_call(SC_SOCKET, args);
+    for (i = 0; i < 16; i++) {
+        sa[i] = 0;
+    }
+    sa[0] = 2; /* sockaddr_in: the family, the port and 10.0.2.2, big-endian */
+    sa[2] = (unsigned char)(port >> 8);
+    sa[3] = (unsigned char)port;
+    sa[4] = 10;
+    sa[6] = 2;
+    sa[7] = 2;
+    args[0] = (unsigned long)fd;
+    args[1] = (unsigned long)sa;
+    args[2] = sizeof(sa);
+    if (fd < 0 || sock_call(SC_CONNECT, args) != 0) {
+        nest_end(&told, 2);
+    }
+    for (got = 0; got < NEST_ECHO || nest_go_on(); got += NEST_ECHO_PIECE) {
+        if (got >= NEST_ECHO) {
+            nest_did(&told);
+        }
+        nest_fill(got);
+        for (at = 0; at < NEST_ECHO_PIECE; at += (int)n) {
+            n = syscall3(SYS_WRITE, fd, (long)(nest_piece + at), NEST_ECHO_PIECE - at);
+            if (n <= 0) {
+                nest_end(&told, 3);
+            }
+        }
+        v = (int)(got % 251);
+        for (at = 0; at < NEST_ECHO_PIECE; at += (int)n) {
+            n = syscall3(SYS_READ, fd, (long)(nest_back + at), NEST_ECHO_PIECE - at);
+            if (n <= 0) {
+                nest_end(&told, 4);
+            }
+            for (i = at; i < at + (int)n; i++) {
+                if (nest_back[i] != (unsigned char)v) {
+                    nest_end(&told, 5);
+                }
+                v = v == 250 ? 0 : v + 1;
+            }
+        }
+        if (got < NEST_ECHO && (got + NEST_ECHO_PIECE) % NEST_PART == 0) {
+            nest_part("the echo");
+        }
+    }
+    syscall1(SYS_CLOSE, fd);
+    nest_end(&told, 0);
+}
+
+/** Fork a child of `nested` that runs `nest_writer` on `path`, or with
+ * `path` NULL `nest_echo` on `port` when it is not 0 and otherwise sync(2)
+ * without pause until it is killed; its pid. */
+static int nest_child(const char *path, int port)
+{
+    int pid = syscall0(SYS_FORK);
+
+    if (pid < 0) {
+        fail_with("forking a child of the nested writes", pid);
+    }
+    if (pid == 0) {
+        syscall1(SYS_CLOSE, nest_stop[1]);
+        syscall1(SYS_CLOSE, nest_done[0]);
+        if (path != 0) {
+            nest_writer(path);
+        }
+        if (port != 0) {
+            nest_echo(port);
+        }
+        syscall1(SYS_CLOSE, nest_done[1]);
+        for (;;) {
+            syscall0(SYS_SYNC);
+        }
+    }
+    return pid;
+}
+
+/** Wait for the child `pid` and fail with `why` and its exit status unless
+ * it exited 0. */
+static void nest_wait(int pid, const char *why)
+{
+    int status = 0;
+
+    if (syscall4(SYS_WAIT4, pid, (long)&status, 0, 0) != pid) {
+        fail("waiting for a child of the nested writes");
+    }
+    if (status != 0) {
+        fail_with(why, (status & 0x7f) != 0 ? -(status & 0x7f) : (status >> 8) & 0xff);
+    }
+}
+
+/**
+ * `nested PORT`: a write-back through a loop device runs the write-back of
+ * the file system under it on the same kernel stack, as the Lenovo's root
+ * image on its data partition does, and a card's interrupt runs on top of
+ * it. nest.img, an ext2 image on the ext2 volume, is attached and mounted;
+ * one child rewrites inner.bin in it and two rewrite outer1.bin and
+ * outer2.bin on the volume, while one sends bytes through the host's echo
+ * at port PORT of 10.0.2.2 and one syncs without pause. Each of the first
+ * four does its least work, NEST_ROUNDS rounds or NEST_ECHO bytes, saying
+ * each MiB of it on a line `loopdevprobe: nested: done 1 MiB of WHAT`, and
+ * goes on until all four have; every byte must be written, and every byte
+ * sent come back. The files stay, and the image and the volume are
+ * unmounted, so that the host checks both.
+ */
+static void nested_mode(void)
+{
+    char inner[PATH_CAP], outer1[PATH_CAP], outer2[PATH_CAP], path[PATH_CAP];
+    const char *word = probe_word(2);
+    int pids[NEST_CHILDREN], sync_pid, rc, port, i;
+    char c;
+
+    port = word != 0 ? read_number(word) : 0;
+    if (port <= 0 || port > 65535) {
+        fail("nested needs the port of the host's echo");
+    }
+    mount_images("ext2", "mounting the ext2 volume that holds the ext2 image");
+    rc = control_on(attach_a, join(path, images_dir, "nest.img"));
+    if (rc != 0) {
+        fail_with("attaching the ext2 image on the ext2 volume", rc);
+    }
+    rc = mount_at((long)node_a, (long)mount_dir, (long)"ext2", 0, 0);
+    if (rc != 0) {
+        fail_with("mounting the ext2 image", rc);
+    }
+    if (syscall2(SYS_PIPE2, (long)nest_stop, NEST_O_NONBLOCK) != 0 ||
+        syscall1(SYS_PIPE, (long)nest_done) != 0) {
+        fail("making the pipes of the nested writes");
+    }
+    pids[0] = nest_child(join(inner, mount_dir, "inner.bin"), 0);
+    pids[1] = nest_child(join(outer1, images_dir, "outer1.bin"), 0);
+    pids[2] = nest_child(join(outer2, images_dir, "outer2.bin"), 0);
+    pids[3] = nest_child(0, port);
+    sync_pid = nest_child(0, 0);
+    syscall1(SYS_CLOSE, nest_done[1]);
+    for (i = 0; i < NEST_CHILDREN; i++) {
+        if (syscall3(SYS_READ, nest_done[0], (long)&c, 1) != 1) {
+            break;
+        }
+    }
+    syscall1(SYS_CLOSE, nest_stop[1]);
+    nest_wait(pids[0], "writing in the ext2 image through the loop device ended");
+    nest_wait(pids[1], "writing on the ext2 volume under the image ended");
+    nest_wait(pids[2], "writing on the ext2 volume under the image ended");
+    nest_wait(pids[3], "sending through the host's echo ended");
+    syscall2(SYS_KILL, sync_pid, 9);
+    syscall4(SYS_WAIT4, sync_pid, 0, 0, 0);
+    probe_line("loopdevprobe: nested: wrote 64 MiB in the image, 128 MiB on the volume,",
+               " and took 64 MiB back from the echo, each at least", "");
+    if (unmount((long)mount_dir, 0) != 0) {
+        fail("unmounting the ext2 image");
+    }
+    if (control(detach_a) != 0) {
+        fail("detaching the ext2 image");
+    }
+    if (unmount_images() != 0) {
+        fail("unmounting the ext2 volume");
+    }
+    puts("LOOPPROBE OK (nested)");
+    sys_exit(0);
+}
+
 /**
  * `pull` reads until the stick is not there any more; `LOOPPROBE HOLDING`
  * is printed after the first read, so the pull lands on a process reading.
@@ -1453,6 +1745,9 @@ void probe_main(unsigned long *sp)
     }
     if (streq(type, "ext2back")) {
         ext2back_mode();
+    }
+    if (streq(type, "nested")) {
+        nested_mode();
     }
     if (streq(type, "pull")) {
         pull_mode();

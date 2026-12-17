@@ -217,6 +217,6 @@ Beside the authority is the writer reservation, `writer_held` in `struct disk`: 
 * virtio-blk: `vblk` (core), reads on two queues by their interrupts, the serial and discard limit in sysfs, on the recovery kernel a raw write, flush, discard and write of zeroes, and a restart from the debug shell in which the driver must say it reset the device before the kernel restarts; the machine cases whose disk is only the way to their system, the GNU root among them, boot from virtio-blk.
 * Partition tables and identities: `parts` (core).
 * The request pool and the lag device: `mount`, `fatwrite` and `exfat` (core), `krffsmount` (full).
-* Sticks: `usbdisk` (core). Loop devices: `ext2` (core), `loopdev` (full).
+* Sticks: `usbdisk` (core). Loop devices: `ext2` (core), `loopdev` (full). `loopdev`'s case `nested` writes in an ext2 image on an ext2 volume and on the volume while it syncs and sends bytes through virtio-net, as the Lenovo's root image on its data partition is written, so that a write-back through the loop device runs the volume's on the same kernel stack with the card's and the timer's interrupts on top; an x86-64 kernel with 16 KiB stacks and the block cache's larger frames ran out of its stack there.
 * The write policy: `authority` and `metal` (core), `diskpolicy` and `diskdiag` (full).
 * The raw and boot windows: `grub` (core); `bootpart`, `menu`, `install`, `drill`, `sealed` and `uefi` (full).

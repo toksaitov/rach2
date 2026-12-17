@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.loopdev",
-  "summary": "A file system in a file through a loop device: FAT32 and KRFFS images on a disk's volume attached, mounted, written and read back, the writes found by the host's tools, the FAT32 image over a disk that sleeps its caller, an image on an ext2 volume, and one on a stick pulled from under it; the program is tests/cases/machine/loopdev_scenario.c",
+  "summary": "A file system in a file through a loop device: FAT32 and KRFFS images on a disk's volume attached, mounted, written and read back, the writes found by the host's tools, the FAT32 image over a disk that sleeps its caller, an image on an ext2 volume, an ext2 image on one written while it syncs and receives, and one on a stick pulled from under it; the program is tests/cases/machine/loopdev_scenario.c",
   "cases": [
     {
       "case_id": "machine.loopdev.vfat",
@@ -192,6 +192,60 @@
       ],
       "timing": [],
       "native": {"plan": "none", "class": "layout", "reason": "the probe mounts the ext2 volume of a disk of its own as /dev/disk0p1; tests/native/probes.cases runs loopdevprobe ext2back natively on the images in its workspace"}
+    },
+    {
+      "case_id": "machine.loopdev.nested",
+      "behavior": "an ext2 image on an ext2 volume and the volume are written while a process syncs without pause and another sends bytes through the host's echo over virtio-net, a piece at a time, so that the image's write-back runs the volume's on one kernel stack with the card's interrupts on top; every byte is written and received, the machine lives, and e2fsck finds the volume and the image clean",
+      "units": ["loopdev", "loopdevprobe", "rach2/sys/fs/bcache.c", "tests/system/runner/hostpeer.c"],
+      "domain": "machine",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {"command": "exec /loopdevprobe nested PORT"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "loopdev_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["loopdev-ext2nest"]}, {"fixture": "disk", "names": ["image-disk", "image-transfer"]}], "children": "none", "cleanup": "libetude-case stops the echo and ends the machine, and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "serve", "stage": "prepare", "does": "start hostpeer echo on the case's port, until it is stopped"},
+        {"step_id": "nested", "stage": "execute", "machine": "nested", "does": "boot the copy of the disk whose ext2 volume holds an ext2 image, run loopdevprobe nested with the port at the debug shell, and end the machine with QMP's quit"},
+        {"step_id": "fsck", "stage": "execute", "does": "run e2fsck -fn in the image helper on the volume of the disk's copy, and on nest.img, which debugfs takes out of it"}
+      ],
+      "machines": [
+        {"machine_id": "nested", "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": ["loopdev-ext2nest"], "cpu": "max", "processors": 2, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": ["rach2.rescue"]}, "console": "serial", "qmp": true, "helper": false},
+        {"machine_id": "image-helper", "qemu": {"kernel": "image-kernel", "initrd": "image-tools", "disks": [{"name": "image-disk", "bus": "ide", "size_bytes": 512}, {"name": "image-transfer", "bus": "ide", "size_bytes": 67108864}], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": [], "boot_options": ["rach2.rescue"]}, "console": "serial", "qmp": true, "helper": true}
+      ],
+      "services": [
+        {"service_id": "echo", "program": "hostpeer", "ready": "hostpeer: echoing", "does": "echo what arrives over TCP on 127.0.0.1 at the case's port, which the guest reaches at 10.0.2.2"}
+      ],
+      "assertions": [
+        {"assertion_id": "probe-ok", "checks": "loopdevprobe's line says LOOPPROBE OK (nested), never LOOPPROBE FAIL: the three writers rewrote 64 MiB in the image and 128 MiB on the volume and the echo took 64 MiB back as sent, each at least and each on until all had, and both volumes unmounted", "source": "scenario"},
+        {"assertion_id": "volume-clean", "checks": "e2fsck -fn exits 0 on the ext2 volume of the disk's copy", "source": "scenario"},
+        {"assertion_id": "image-clean", "checks": "debugfs takes nest.img out of the volume, and e2fsck -fn exits 0 on it", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 3},
+        {"witness_id": "mib", "kind": "counter", "means": "a child of loopdevprobe nested has written, or taken back from the echo, one more MiB of its least work", "limit": 256}
+      ],
+      "bounds": {
+        "case": {"floor_us": 5000000, "initial_us": 3600000000, "ceiling_us": 7200000000},
+        "gap": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000},
+        "stages": {
+          "prepare": {"floor_us": 100000, "initial_us": 60000000, "ceiling_us": 300000000},
+          "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000},
+          "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}
+        }
+      },
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 2000, "memory_bytes": 671088640, "disk_bytes": 268435456, "locks": [], "ports": 1, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true},
+        {"name": "loopdev-ext2nest", "node": "tests/cases/machine/loopdev/ext2nest.img", "per_architecture": false},
+        {"name": "hostpeer", "node": "tests/system/hostpeer", "per_architecture": false},
+        {"name": "loopdev_scenario", "node": "tests/cases/machine/loopdev_scenario", "per_architecture": false},
+        {"name": "image-kernel", "node": "rach2-recovery/kernel", "per_architecture": true},
+        {"name": "image-tools", "node": "images/etude-image.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "layout", "reason": "the probe mounts the ext2 volume of a disk of its own as /dev/disk0p1 and reaches the host's echo at QEMU's gateway; the Lenovo's form of this load is its root image on the data partition under the release's native cases"}
     },
     {
       "case_id": "machine.loopdev.pull",

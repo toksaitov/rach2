@@ -12,8 +12,10 @@
 
 #include "lifecycle.h"
 
-/* Where the volume of each disk begins, sector 2048, as mtools takes it. */
-#define VOLUME_AT "@@1048576"
+/* Where the volume of each disk begins, sector 2048, as mtools takes it,
+ * and as debugfs and e2fsck take it. */
+#define VOLUME_AT     "@@1048576"
+#define VOLUME_OFFSET "?offset=1048576"
 
 /* What the probe writes into made.txt of the image it mounts. */
 #define MADE "written through a loop device"
@@ -280,6 +282,110 @@ static void krffs_made(struct run *r, const char *disk, const char *clean, const
 }
 
 /**
+ * Report assertion `id` from `e2fsck -fn`, which the image helper runs, on
+ * `vol`, a file and its io options as e2fsck opens it, keeping its output as
+ * evidence `output`: it holds when e2fsck exits 0.
+ */
+static void ext2_clean(struct run *r, const char *vol, const char *output, const char *id)
+{
+    char name[] = "e2fsck", flags[] = "-fn", at[1100], why[160];
+    char *argv[] = {name, flags, at, NULL};
+    int rc;
+
+    snprintf(at, sizeof(at), "%s", vol);
+    if ((rc = tool(r, argv, output, why, sizeof(why))) >= 0)
+        check(r, id, rc, why);
+}
+
+/**
+ * Wait after `*at` for the probe's last line, which begins `LOOPPROBE `,
+ * and report each line `loopdevprobe: nested: done 1 MiB of ...` before it
+ * as one more unit of the witness `mib`, so that the watchdog's gap bounds
+ * a MiB of the nested writes instead of all of them. Leaves `*at` at the
+ * start of the probe's last line.
+ *
+ * @return 1, or 0 when a wait or a read of the console failed, after which
+ *         the scenario cannot go on.
+ */
+static int wait_parts(struct run *r, struct etude_case_machine *m, uint64_t *at)
+{
+    uint64_t start, seen = 0;
+    char *line;
+    int last;
+
+    do {
+        start = *at;
+        if (!lc_wait(&r->l, m, "\n", at, NULL) ||
+            (line = lc_console(&r->l, "nested", start, *at)) == NULL)
+            return 0;
+        if (strstr(line, "loopdevprobe: nested: done 1 MiB of ") != NULL)
+            etude_progress(r->l.c, "mib", ++seen);
+        last = strstr(line, "LOOPPROBE ") != NULL;
+        free(line);
+    } while (!last);
+    *at = start;
+    return 1;
+}
+
+/**
+ * Run the nested case: start the host's echo on the case's port, boot the
+ * disk whose ext2 volume holds the ext2 image nest.img, run `loopdevprobe
+ * nested PORT` at the debug shell, which writes in the image and on the
+ * volume while it syncs and takes bytes back from the echo, and end the
+ * machine with QMP's quit. `e2fsck -fn`, which the image helper runs, must
+ * then find the volume clean, and nest.img too, which debugfs takes out of it.
+ */
+static void nested(struct run *r)
+{
+    struct etude_case_service *echo;
+    struct etude_case_machine *m;
+    struct etude_termination end;
+    enum etude_status st;
+    const char *copy;
+    char port[12], command[64], line[160], volume[1100], image[1024], request[1200], why[160];
+    char word[] = "echo", forever[] = "0", debugfs[] = "debugfs", req[] = "-R";
+    char *serve[] = {word, port, forever, NULL};
+    char *dump[] = {debugfs, req, request, volume, NULL};
+    uint64_t at;
+    int rc;
+
+    snprintf(port, sizeof(port), "%u", etude_port(r->l.c, 0));
+    if (!lc_step(&r->l, "serve"))
+        return;
+    st = etude_service(r->l.c, "echo", serve, &echo, &end);
+    if (st != ETUDE_OK) {
+        lc_halt(&r->l, st, "the host's echo");
+        return;
+    }
+    if ((m = shell(r, "nested", "nested", &at)) == NULL)
+        return;
+    snprintf(command, sizeof(command), "exec /loopdevprobe nested %s\r", port);
+    if (!lc_type(&r->l, m, command))
+        return;
+    if (!wait_parts(r, m, &at) || !probe_line(r, m, "nested.1.console", &at, line, sizeof(line))) {
+        if (!r->l.stopped)
+            check(r, "probe-ok", 0, r->l.why);
+        return;
+    }
+    probe_ok(r, "probe-ok", line, "nested");
+    if (!lc_quit(&r->l, m, NULL) || !lc_step(&r->l, "fsck"))
+        return;
+    copy = etude_private_copy(r->l.c, "loopdev-ext2nest");
+    if (copy == NULL || strlen(copy) + sizeof(VOLUME_OFFSET) > sizeof(volume) ||
+        own(r, "nest.img", image, sizeof(image)) == NULL) {
+        lc_halt(&r->l, ETUDE_REFUSED, "the copy of the disk");
+        return;
+    }
+    snprintf(volume, sizeof(volume), "%s" VOLUME_OFFSET, copy);
+    ext2_clean(r, volume, "e2fsck-volume", "volume-clean");
+    snprintf(request, sizeof(request), "dump /nest.img %s", image);
+    if ((rc = tool(r, dump, "debugfs-dump", why, sizeof(why))) == 1)
+        ext2_clean(r, image, "e2fsck-image", "image-clean");
+    else if (rc == 0)
+        check(r, "image-clean", 0, why);
+}
+
+/**
  * Run the stick's case: once the probe reads through an image on the
  * stick, the stick is pulled with QMP's device_del, and the probe must then
  * see an error and let go of both volumes, with the kernel's record that
@@ -361,6 +467,7 @@ int etude_scenario(struct etude_case *c)
                                          "fsck-strict", "made-in-image", NULL};
     static const char *const lags[] = {"probe-ok", "made-in-image", NULL};
     static const char *const ext2backs[] = {"probe-ok", NULL};
+    static const char *const nesteds[] = {"probe-ok", "volume-clean", "image-clean", NULL};
     static const char *const pulls[] = {"holding", "pulled", "probe-ok", "gone-said", NULL};
     static const struct row vfat = {"vfat", "volume", 1, "vfat", "probe-ok", "attach-said"};
     static const struct row krffs = {"krffs", "volume", 1, "krffs", "probe-ok", "attach-said"};
@@ -390,6 +497,9 @@ int etude_scenario(struct etude_case *c)
     } else if (strcmp(name, "ext2back") == 0) {
         lc_begin(&r.l, c, ext2backs);
         probe(&r, &ext2back);
+    } else if (strcmp(name, "nested") == 0) {
+        lc_begin(&r.l, c, nesteds);
+        nested(&r);
     } else if (strcmp(name, "pull") == 0) {
         lc_begin(&r.l, c, pulls);
         pull(&r);

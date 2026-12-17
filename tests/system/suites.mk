@@ -922,10 +922,11 @@ $(IMAGES_DIR)/fatwrite-volume.disk: krffs/manifests/disk-test.manifest $(MANIFES
 # image, which loopdev_disks.sh makes: the FAT32, ext2 and KRFFS images in
 # build/tests/system/loopdev, where the native cases take them from
 # (tests/native/maps), and the disk of the FAT32 volume that holds them, the
-# disk of the ext2 volume that holds the KRFFS image, and the stick. They
-# hold data alone, so one set serves both architectures.
+# disk of the ext2 volume that holds the KRFFS image, the disk of the ext2
+# volume that holds an ext2 image, and the stick. They hold data alone, so one
+# set serves both architectures.
 LOOPDEV_ARTIFACTS = $(addprefix build/tests/system/loopdev/,fat.img ext2.img krffs.img) \
-                    $(addprefix $(CASE_DIR)/loopdev/,disk.img ext2back.img stick.img)
+                    $(addprefix $(CASE_DIR)/loopdev/,disk.img ext2back.img ext2nest.img stick.img)
 $(call together,$(LOOPDEV_ARTIFACTS)): tests/system/loopdev_disks.sh \
     krffs/manifests/loopimg-test.manifest $(MKMBR) $(IMAGE_TOOLS)
 	sh tests/system/loopdev_disks.sh build/tests/system/loopdev $(CASE_DIR)/loopdev
