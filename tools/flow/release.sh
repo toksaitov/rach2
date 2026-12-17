@@ -3610,6 +3610,10 @@ spec=''
 # nixstage.sh found damaged: its copy waits in /data/nix/replace for `stage` to
 # check it and put it in place. Nothing is copied when the partition cannot
 # take the whole install and keep a twentieth of its blocks and inodes.
+# GNU tar unpacks with -P, which makes each link at once: without it every
+# link to an absolute path, as most in the store are, is first a placeholder
+# file and replaced at the end, 11 minutes for 16,438 links where -P takes 37
+# seconds. The names in the archive are this script's own and relative.
 send_closure()
 {
     stage_sh have > "$state/closure.have" 2> "$state/closure.err" ||
@@ -3625,7 +3629,7 @@ send_closure()
         { echo "exec tar -C /nix/store --owner=0 --group=0 --numeric-owner -cf - -T - << 'PATHS'"
           printf '%s\nPATHS\n' "$batch"; } | tssh "$WSL" 2> "$state/closure.err" |
             lenovo "$ON_DATA
-                rm -rf /data/nix/incoming && mkdir /data/nix/incoming && cd /data/nix/incoming && tar -xf - &&
+                rm -rf /data/nix/incoming && mkdir /data/nix/incoming && cd /data/nix/incoming && tar -P -xf - &&
                 sync && for p in $(printf '%s' "$batch" | tr '\n' ' '); do
                     { [ -e \"\$p\" ] || [ -L \"\$p\" ]; } || { echo \"no \$p arrived\" >&2; exit 1; }
                     to=../store
