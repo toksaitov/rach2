@@ -114,6 +114,22 @@ def takebacks():
     return len(re.findall(r"console: card\d+: \d+x\d+, the font at \d+x", log))
 
 
+def keyboard_back():
+    """Wait until the kernel's last line of a hand-over of the card is the
+    console's return from a master, which gives it the keyboard again.
+
+    Any program that opens a card with no master becomes its master,
+    drmcapture too, and holds the console's keyboard off until two seconds
+    after the card's last close; keys typed meanwhile are lost.
+    """
+    while True:
+        log = subprocess.check_output(["dmesg"], text=True, errors="replace")
+        found = re.findall(r"console: card\d+: (handed to|taken back from) a master", log)
+        if found and found[-1] == "taken back from":
+            return
+        time.sleep(0.2)
+
+
 def ended(offset):
     """Wait for the supervisor to record the session's end past `offset`."""
     while "rach2-desktop: session: ended" not in log_from(offset):
@@ -184,7 +200,9 @@ def cmd_console(program):
     A session that runs is killed first, so that the console has the
     screen; the session is started again and killed again. The console
     mirrors the serial line, so nothing is printed until the end, and the
-    console's text is the same at both captures.
+    console's text is the same at both captures. The last capture makes
+    drmcapture the card's master, so the subcommand ends only once the
+    console has the keyboard back, for the word the scenario types next.
     """
     if westons():
         kill()
@@ -196,6 +214,7 @@ def cmd_console(program):
     back = kill()
     time.sleep(1)
     after, aline = capture(program)
+    keyboard_back()
     print("desktop: console before: %s" % line, flush=True)
     print("desktop: weston: %s" % wline, flush=True)
     print("desktop: console after: %s" % aline, flush=True)
