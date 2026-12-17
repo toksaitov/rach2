@@ -1736,7 +1736,8 @@ static int tcp_output(struct tcb *tcb)
  *
  * A SYN still unacknowledged at snd_una (`syn_unacked`) is sent again as
  * the SYN-ACK, alone, which counts as one byte sent, as Linux's
- * tcp_retransmit_skb sends the head of its queue.
+ * tcp_retransmit_skb sends the head of its queue, and in TCPSynRetrans
+ * besides RetransSegs, as tcp_resend_flags counts a SYN.
  *
  * Returns the bytes sent; 0 when `seq` is at or past the data sent or `most`
  * is 0; -1 when the driver refused the segment, counted as tcp_output counts
@@ -1748,6 +1749,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
     uint32_t from = tcb->send_ack + (seq - tcb->snd_una);
     uint32_t send_len, i;
     uint16_t seg_len;
+    int syn = tcb->syn_unacked && seq == tcb->snd_una;
     int rc;
 
     if ((int32_t)(sent_end - seq) <= 0 || most == 0) {
@@ -1756,7 +1758,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
     if (tcb->retx_stamp == 0) {
         tcb->retx_stamp = tcp_due(1); /* this tick + 1 */
     }
-    if (tcb->syn_unacked && seq == tcb->snd_una) {
+    if (syn) {
         rc = tcp_emit_flags(tcb, TCP_SYN | TCP_ACK, seq);
         send_len = 1;
     } else {
@@ -1798,6 +1800,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
     tcb->retransmits++;
     tcb->bytes_retrans += send_len;
     net_mib.tcp_retrans_segs++;
+    net_mib.tcp_syn_retrans += syn;
     return (int)send_len;
 }
 

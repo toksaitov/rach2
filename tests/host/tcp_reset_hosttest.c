@@ -1129,13 +1129,14 @@ static void test_syn_rcvd_simultaneous(void)
  * After a simultaneous open ended by an ACK of the SYN's own number, the
  * retransmission timer sends the SYN-ACK at iss, with the options of a
  * SYN, while the SYN is unacknowledged, as Linux's tcp_retransmit_skb
- * sends the SYN at the head of its queue.
+ * sends the SYN at the head of its queue, and counts it in RetransSegs and
+ * TCPSynRetrans, as Linux's __tcp_retransmit_skb counts a SYN.
  */
 static void test_syn_ack_resent(void)
 {
     struct socket sock;
     struct tcb *conn;
-    uint32_t iss, calls;
+    uint32_t iss, calls, syns, retrans;
 
     reset_all();
     k_memset(&sock, 0, sizeof(sock));
@@ -1149,6 +1150,8 @@ static void test_syn_ack_resent(void)
     CHECK("an ACK of the SYN's own number leaves the SYN unacknowledged",
           conn->state == TCP_ESTABLISHED && conn->syn_unacked == 1 && conn->rto_due != 0);
     n_segs = 0;
+    syns = net_mib.tcp_syn_retrans;
+    retrans = net_mib.tcp_retrans_segs;
     for (calls = 0; n_segs == 0 && calls < 2u * TCP_RTO_MAX; calls++) {
         kernel_ticks++;
         tcp_tick();
@@ -1157,6 +1160,8 @@ static void test_syn_ack_resent(void)
           n_segs == 1 && segs[0].flags == (F_SYN | F_ACK) && segs[0].seq == iss &&
               segs[0].ack == 7001 && segs[0].opt == TCP_OPT_MSS &&
               segs[0].hlen == 24 + (conn->ws_offer ? 4 : 0) + (conn->sack_offer ? 4 : 0));
+    CHECK("and counts it in RetransSegs and TCPSynRetrans",
+          net_mib.tcp_retrans_segs == retrans + 1 && net_mib.tcp_syn_retrans == syns + 1);
     tcp_close(&sock);
     reset_all();
 }
