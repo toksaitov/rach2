@@ -485,3 +485,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the comparison gives the captured TCP counts and the reported Linux counter. Rach2's driver counts the card's overrun notifications through `ICR`.
 * Status: unreported.
 * Next: check current QEMU and read `MPC` twice after an overrun with the network idle before reporting it.
+
+## systemd-logind drops the manager session of an account that logs in within ten seconds of terminate-user
+
+* Project: systemd 262.2, nixpkgs' source, SHA-256 `BNL7ah1mtw4G94Sbuj9RL7/XDliI3lZFi0XBeQcMtqg=` in base64.
+* Fails: after `loginctl terminate-user`, a start of the account's `user@UID.service` within `UserStopDelaySec=`, 10 s by default, hangs until its start times out after 90 s, and a login that waits for it fails. The user's record stays for the delay, with `gc_mode` set to count only sessions that pin the user. `CreateSession` calls `session_set_user` (`src/login/logind-dbus.c:999`) before it sets the session's class (line 1007), so `user_update_last_session_timer` (`src/login/logind-user.c:980`) takes the manager's session for one that pins the user, since `SESSION_CLASS_PIN_USER` is true for a class not yet set, and clears `last_session_timestamp` and its timer. Once the class is `manager`, nothing pins the user and no delay protects the record, so `user_may_gc` lets `manager_gc` remove the user with the new session. The call is never answered, and `pam_systemd` waits for it in `user@UID.service`.
+* Found: 2026-12-17 on the testing host, in milestone 92 (#6466), at a login that followed the release's check `desktop`, whose exit uses `terminate-user`, on Rach2, and then alike on NixOS's own Linux kernel 6.18.67.
+* Reproduction: as root, `systemd-run --uid=ACCOUNT -p PAMName=login sleep 100`, `loginctl terminate-user ACCOUNT`, and four seconds later `systemctl start user@UID.service`, which does not return. The journal has `Failed to stop user service 'user-runtime-dir@UID.service', ignoring: Transaction for user-runtime-dir@UID.service/stop is destructive` and `Removed session` within 2 ms of `New session`.
+* Evidence: the journals of both kernels in issue #6466. The order of the calls is read from the source; no repaired logind was tried. On Rach2, 15 logins 0 to 12 s after the session was stopped without `terminate-user` all worked.
+* Rach2: nothing. `tools/flow/nixcheck.sh` uses `terminate-user` as it ends, and no login follows it in a release before the restart.
+* Status: unreported.
+* Next: check systemd's main branch, try `session_set_user` after the class is set, then report it.
