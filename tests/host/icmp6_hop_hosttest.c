@@ -444,8 +444,9 @@ static void tcp_rows(void)
  * the error is queued with the payload and is the pending error, as Linux's
  * __udp6_lib_err gives it, whether the socket is connected or not; without
  * it even a connected socket hears nothing, since the host may answer yet,
- * but hears of a prohibition and of a port nobody has, which Linux calls
- * fatal. An unconnected one without it hears of none.
+ * but hears of a prohibition, a port nobody has and a Packet Too Big, which
+ * Linux calls fatal, the last whatever IP_MTU_DISCOVER, an IPv4 option, says.
+ * An unconnected one without it hears of none.
  */
 static void udp_rows(void)
 {
@@ -487,6 +488,11 @@ static void udp_rows(void)
     CHECK(sock.so_error == EACCES && sock.errq.count == 0, "but hears of a prohibition");
     report(&card, peer, ICMP6_DST_UNREACH, ICMP6_DST_PORT, dg, len);
     CHECK(sock.so_error == ECONNREFUSED, "and of a port nobody has");
+    sock.so_error = 0;
+    sock.pmtudisc = IP_PMTUDISC_DONT;
+    report(&card, client, ICMP6_PACKET_TOO_BIG, 0, dg, len);
+    CHECK(sock.so_error == EMSGSIZE, "and of a Packet Too Big, whatever IP_MTU_DISCOVER says");
+    sock.pmtudisc = IP_PMTUDISC_WANT;
     sock.so_error = 0;
     sock.connected = 0;
     report(&card, client, ICMP6_DST_UNREACH, ICMP6_DST_ADMIN, dg, len);

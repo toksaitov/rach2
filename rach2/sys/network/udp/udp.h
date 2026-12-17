@@ -45,7 +45,10 @@ int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len);
  * from `local` to `remote`. `offender` sent the error. The socket that sent
  * the datagram queues it when it has receive errors enabled, and a connected
  * one without them hears only of a fatal one (`net_rxerror_fatal`), by
- * SO_ERROR. Called with the network lock held in the datagram's namespace.
+ * SO_ERROR. An IPv4 fragmentation needed reaches no socket whose
+ * IP_MTU_DISCOVER is IP_PMTUDISC_DONT, an IPv4 option that leaves an IPv6
+ * Packet Too Big alone. Called with the network lock held in the datagram's
+ * namespace.
  */
 void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
                uint16_t len, const struct net_rxerror *error);

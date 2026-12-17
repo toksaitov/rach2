@@ -397,8 +397,7 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
         meta.info.dst = offender;
         meta.error = *error;
         sock_dgq_put(&s->errq, s->rcvbuf, &meta, data + UDP_HDR_SIZE, size - UDP_HDR_SIZE);
-    } else if (!s->connected || !net_rxerror_fatal(error) ||
-               (error->error == EMSGSIZE && s->pmtudisc == IP_PMTUDISC_DONT)) {
+    } else if (!s->connected || !net_rxerror_fatal(error)) {
         return;
     }
     s->so_error = (int)error->error;
