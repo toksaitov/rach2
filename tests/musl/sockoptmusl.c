@@ -21,11 +21,12 @@
  * SO_PRIORITY 6; IP_TTL 7 reads back and -1 gives back 64; IP_MULTICAST_TTL
  * reads 1, 5 reads back, -1 gives back 1 and 256 and a TCP socket's are
  * EINVAL; IP_MULTICAST_LOOP reads 1 and 0 reads back; IP_MULTICAST_IF reads
- * 0.0.0.0, 127.0.0.1 reads back, as the struct in_addr and as the struct
- * sockaddr_in BusyBox's ping passes, an address no interface has is
- * EADDRNOTAVAIL, an ip_mreqn of neither index nor address undoes it, and a
- * TCP socket's is EINVAL; SO_RCVTIMEO, SO_LINGER, SO_REUSEPORT, TCP_NODELAY
- * and TCP_CORK read back as set.
+ * 0.0.0.0, 127.0.0.1 reads back as the struct in_addr and as the struct
+ * sockaddr_in BusyBox's ping passes, a send to 239.1.2.3 by it, on lo,
+ * succeeds, an address no interface has is EADDRNOTAVAIL, an ip_mreqn of
+ * neither index nor address undoes it, and a TCP socket's is EINVAL;
+ * SO_RCVTIMEO, SO_LINGER, SO_REUSEPORT, TCP_NODELAY and TCP_CORK read back
+ * as set.
  *
  * `rcvtimeo`: a receive on an empty UDP socket with SO_RCVTIMEO of 0.2 s is
  * EAGAIN.
@@ -423,10 +424,15 @@ static int readback_group(int u)
     memset(&none, 0, sizeof(none));
     if (group_source(u) != 0 ||
         setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &loop, sizeof(loop)) != 0 ||
-        group_source(u) != loop ||
-        setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &none, sizeof(none)) != 0 ||
-        group_source(u) != 0) {
+        group_source(u) != loop) {
         return fail("readback: IP_MULTICAST_IF by a struct in_addr");
+    }
+    if (send_to(u, htonl(0xef010203), PORT_PEER, "l", 1) != 0) {
+        return fail("readback: a send to a group by IP_MULTICAST_IF's lo failed");
+    }
+    if (setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &none, sizeof(none)) != 0 ||
+        group_source(u) != 0) {
+        return fail("readback: IP_MULTICAST_IF of neither index nor address");
     }
     if (setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &sa, sizeof(sa)) == 0 ||
         errno != EADDRNOTAVAIL ||

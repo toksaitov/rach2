@@ -1026,10 +1026,29 @@ static void ip_group_route(uint32_t src, uint32_t dst, int ifindex, uint32_t mar
 }
 
 /**
+ * The namespace's `lo`, up and with its address, when a datagram from `src`
+ * to a group goes by it, else NULL: when `ifindex` names it, as
+ * IP_MULTICAST_IF may, or names no card and `src` is in 127/8, which `lo`
+ * holds, as Linux's ip_route_output_key_hash takes the card that holds the
+ * source. The caller holds net_lock.
+ */
+static struct netdev *ip_group_lo(uint32_t src, int ifindex)
+{
+    struct netdev *lo = ip_ns ? ip_ns->lo : netdev_loopback();
+
+    if (!lo || !lo->up || !lo->ip) {
+        return 0;
+    }
+    return (ifindex ? ifindex == lo->index : IP_IS_LOOPBACK(src)) ? lo : 0;
+}
+
+/**
  * Choose the card a datagram from `src` to `dst` leaves by, as `ip_tx_opts`
  * says, into `*out`, NULL for the loopback backlog, and its next hop into
  * `*hop`. An address of this machine's is reached through the loopback backlog
- * whatever card `ifindex` names, as on Linux. A unicast route is looked up
+ * whatever card `ifindex` names, as on Linux, and so is a group by `lo`
+ * (`ip_group_lo`), from 127.0.0.1 when `src` names no source, where no member
+ * takes it, since no IPv4 group is joined here. A unicast route is looked up
  * with the sender's packet mark (`ip_mark`). Returns 0, -ENETUNREACH with no
  * route, or else -EINVAL for a source in 127/8 and a destination that is not
  * this machine's, in that order, as Linux's ip_route_output_key_hash looks
@@ -1040,11 +1059,17 @@ static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, 
                        uint32_t *hop)
 {
     struct netdev_rt row;
+    struct netdev *lo = IP_IS_MULTICAST(dst) ? ip_group_lo(*src, ifindex) : 0;
     uint32_t selected = 0;
+
     if (ip_is_local(dst)) {
         *out = 0;
         *hop = dst;
         selected = IP_IS_LOOPBACK(dst) ? IP_LOOPBACK_ADDR : dst;
+    } else if (lo) {
+        *out = 0;
+        *hop = dst;
+        selected = lo->ip;
     } else {
         if (IP_IS_MULTICAST(dst)) {
             ip_group_route(ip_is_local(*src) ? *src : 0, dst, ifindex, mark, out, &selected);

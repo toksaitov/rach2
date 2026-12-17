@@ -240,7 +240,8 @@ gets
 or
 .Er ENETUNREACH
 when no route reaches the address, as on Linux, which looks the route up
-first.
+first, but for a group, which goes round the backlog by
+.Li lo .
 .Pp
 An unbound socket is first assigned an ephemeral source port.
 An IPv4 datagram may contain at most 65507 bytes; an empty datagram is

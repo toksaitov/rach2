@@ -34,8 +34,9 @@
  * limit of 0, its drain ended by its budgets of datagrams and of time
  * on pit.c's stopwatch, over a reference counter of the PM timer's rate
  * and width that the deliveries move, and the interface a broadcast
- * leaves by on a machine with two cards, and a datagram to a group with TTL
- * 0, which reaches no driver, with a packet hook and without. `ipfrag.c` is
+ * leaves by on a machine with two cards, a datagram to a group by `lo`,
+ * which goes onto the backlog, and one to a group with TTL 0, which reaches
+ * no driver, with a packet hook and without. `ipfrag.c` is
  * compiled in too, and the receive rows reassemble a datagram from its
  * fragments.
  */
@@ -1252,6 +1253,44 @@ static void test_tx_errors(void)
     arp_known = 0;
 }
 
+/**
+ * Send to a group by `lo`, as IP_MULTICAST_IF of 127.0.0.1 names it: the
+ * datagram goes onto the loopback backlog from 127.0.0.1 and reaches no
+ * driver, and so does one from 127.0.0.1 that names no card, which `lo`
+ * holds; the backlog's drain delivers neither, since no member waits. One
+ * from 127.0.0.1 by a card is EINVAL.
+ */
+static void test_tx_group_lo(void)
+{
+    static uint8_t data[8];
+    uint32_t group = 0xEF010203u, loop = 0x7F000001u;
+
+    reset();
+    tx_answer = NETDEV_TX_OK;
+    tx_frames = 0;
+    the_lo.index = 7;
+    the_lo.ip = loop;
+    the_lo.up = 1;
+    the_lo.tx_packets = the_lo.rx_packets = 0;
+    CHECK("a send to a group by lo goes onto the loopback backlog from 127.0.0.1",
+          ip_tx_opts(0, group, IP_PROTO_UDP, data, sizeof(data), 1, IP_PMTUDISC_WANT, 7) == 0 &&
+              tx_frames == 0 && the_lo.tx_packets == 1 && loop_last &&
+              read32be((const uint8_t *)(loop_last + 1) + 12) == loop);
+    CHECK("and so does one from 127.0.0.1 that names no card",
+          ip_tx_opts(loop, group, IP_PROTO_UDP, data, sizeof(data), 1, IP_PMTUDISC_WANT, 0) == 0 &&
+              tx_frames == 0 && the_lo.tx_packets == 2);
+    CHECK("while one from 127.0.0.1 by a card is EINVAL",
+          ip_tx_opts(loop, group, IP_PROTO_UDP, data, sizeof(data), 1, IP_PMTUDISC_WANT,
+                     the_iface.index) == -EINVAL &&
+              tx_frames == 0 && the_lo.tx_packets == 2);
+    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    CHECK("and the drain delivers neither",
+          the_lo.rx_packets == 2 && to_udp == 0 && to_raw == 0 && !ip_loop_pending());
+    the_lo.index = 0;
+    the_lo.ip = 0;
+    the_lo.up = 0;
+}
+
 /* The datagrams the hook of `test_tx_group_ttl0` saw. */
 static unsigned group_hook_calls;
 
@@ -1835,6 +1874,7 @@ int main(void)
     deliver(f, n + 28);
     CHECK("ARP reaches the ARP parser", to_arp == 1);
 
+    test_tx_group_lo();
     test_tx_group_ttl0();
 
     if (fails == 0) {
