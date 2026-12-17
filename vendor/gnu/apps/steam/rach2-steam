@@ -170,9 +170,10 @@ inode()
 }
 
 # Succeed when the trees $1 and $2 have the same names, types, sizes, links
-# and times of their files, as a copy that nobody has used since has. The
-# lists go to $stage. A time is compared in seconds, which is all ext2 keeps.
-same()
+# and times of their files, as a copy that nobody has used since has, or with
+# $3 set to part, when $2 has all that is in $1. The lists go to $stage. A time
+# is compared in seconds, which is all ext2 keeps.
+alike()
 {
     for tree in "$1" "$2"; do
         (cd -- "$tree" && find . -type f -printf '%p %s %Ts\0' -o \
@@ -180,7 +181,21 @@ same()
         LC_ALL=C sort -z -- "$stage/found" > "$stage/list" || return 1
         [ "$tree" = "$2" ] || mv -- "$stage/list" "$stage/first" || return 1
     done
-    cmp -s -- "$stage/first" "$stage/list"
+    only=-3
+    [ "${3:-}" != part ] || only=-23
+    LC_ALL=C comm -z "$only" -- "$stage/first" "$stage/list" > "$stage/found" &&
+        [ ! -s "$stage/found" ]
+}
+
+# Succeed when the trees are alike and every file of $1 has the same contents
+# in $2, so that $1 may go: a file that was saved twice in a second can keep
+# its size and time. Reading the files takes minutes, so the trees must still
+# be alike after it.
+same()
+{
+    alike "$@" && (cd -- "$1" && find . -type f -exec sh -c 'to=$1; shift
+        for file; do cmp -s -- "$file" "$to/$file" || exit 1; done' sh "$2" {} +) &&
+        alike "$@"
 }
 
 # Take the copy of $src away from $steam again, and refuse the move for the
@@ -200,18 +215,23 @@ set_aside()
 
 # End a move whose copy of $src is whole at $steam, or undo it when the
 # client would download off the data partition from there. The source is
-# renamed before it is removed, so that what has its name is always whole.
+# renamed before it is removed, so that what has its name is always whole, and
+# gets its name back when one of the two changed after same() had read them.
 finish()
 {
     destinations "$steam" || undo "$why"
     sync -f -- "$steam"
     mv -T -- "$src" "$aside" || undo "it cannot be renamed"
     sync -f -- "$(dirname -- "$aside")"
+    if ! alike "$aside" "$steam"; then
+        mv -T -- "$aside" "$src"
+        die "both $src and $steam hold a Steam directory; keep one of them"
+    fi
     discard
 }
 
-# Remove the source, renamed to $aside, and then the stage, whose marks say
-# that $aside may go.
+# Remove the source, renamed to $aside and found the same in $steam, and then
+# the stage, by whose marks the next start finds what is left of $aside.
 discard()
 {
     rm -rf -- "$aside" ||
@@ -224,7 +244,8 @@ discard()
 # directory without a mark that names its own inode is not a stage, whatever
 # its name, and stays; so does a stage that $link leads into. A stage whose
 # copy did not reach $steam goes, and place() begins that move again. When the
-# copy is there, the source goes too if neither has been used since.
+# copy is there, the source goes too if neither has been used since, and so does
+# what is left of a renamed one if the copy has all of it.
 settle()
 {
     for stage in "$lib"/.Steam.moving.??????; do
@@ -244,6 +265,9 @@ settle()
                 # The copy is gone, and $aside may be the only one.
                 [ "$(inode "$aside")" != "$from" ] || continue
             elif [ "$(inode "$aside")" = "$from" ]; then
+                same "$aside" "$steam" part ||
+                    die "$steam does not have all that is in $aside, left from a move;" \
+                        "take what you need from it and remove it"
                 discard
                 continue
             elif [ "$(inode "$src")" = "$from" ] && ! inside "$link" "$steam"; then
@@ -265,8 +289,8 @@ settle()
 # .Steam.moving.XXXXXX in $lib, and renames the copy whole. The stage has two
 # marks, links whose text is the mark: `from`, with the inodes of the stage
 # and of the source and the source's path, and `copied`, with the copy's
-# inode, made once the copy is on the disk. By them settle() ends a move that
-# was cut short.
+# inode, made once the copy is on the disk and the same as the source. By them
+# settle() ends a move that was cut short.
 move()
 {
     src=$(readlink -f -- "$1") || die "$1 cannot be followed"
@@ -296,13 +320,13 @@ move()
         ln -s -- "$(inode "$stage"):$(inode "$src"):$src" "$stage/from"
         cp -a -- "$src" "$stage/Steam"
         sync -f -- "$stage"
+        same "$src" "$stage/Steam" || die "$src was not moved: it changed while it was copied"
         ln -s -- "$(inode "$stage/Steam")" "$stage/copied"
         sync -f -- "$stage"
         rmdir -- "$steam" 2> /dev/null || :
         # From here the marks must outlive a start that is stopped.
         trap - EXIT HUP INT TERM
         mv -T -- "$stage/Steam" "$steam"
-        same "$src" "$steam" || undo "it changed while it was copied"
         finish
     fi
 }
