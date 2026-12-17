@@ -5753,21 +5753,36 @@ static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
            (m->type == &vfs_sysfs_type && dev == SYSFS_FSID);
 }
 
+/* A descriptor that is on no mount, such as a pipe, is asked for without the
+ * big lock, and its device leaves before the walk. The walk needs the lock,
+ * under which a record stays in its slot, and passes by a mount still being
+ * made, which has its type before its root. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
 {
-    int j;
+    uint32_t id = 0;
+    int big, j;
 
-    if (hint && synth_mount_of(hint, dev)) {
-        return procfs_mount_id(hint);
+    if (dev != DEVFS_FSID && dev != PROCFS_FSID && dev != SYSFS_FSID && !pts_dev_is(dev)) {
+        return 0;
     }
-    for (j = 0; j < vfs_mount_slots(); j++) {
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
+    if (hint && synth_mount_of(hint, dev)) {
+        id = procfs_mount_id(hint);
+    }
+    for (j = 0; id == 0 && j < vfs_mount_slots(); j++) {
         const struct vfs_mount *m = vfs_mount_at(j);
 
-        if (m && synth_mount_of(m, dev) && vfs_mount_seen(m)) {
-            return (uint32_t)j + 1u;
+        if (m && m->state == VFS_ACTIVE && synth_mount_of(m, dev) && vfs_mount_seen(m)) {
+            id = (uint32_t)j + 1u;
         }
     }
-    return 0;
+    if (big) {
+        bkl_exit();
+    }
+    return id;
 }
 
 /** Append the fields that tell how the mount `m` passes on mounts, each

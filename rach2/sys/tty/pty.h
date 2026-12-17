@@ -150,6 +150,8 @@ const struct pts_options *pts_options_of(int id);
 void pts_options_set(int id, const struct pts_options *o);
 /** The st_dev of the nodes of the instance `id`: /dev's for the system's. */
 uint32_t pts_dev(int id);
+/** Whether `dev` is the `pts_dev` of an instance other than the system's. */
+int pts_dev_is(uint64_t dev);
 /** The index of the slave N of the instance `id`, or -1 for a number no
  * slave of /dev/pts has. */
 int pts_index_in(int id, int n);
