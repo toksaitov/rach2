@@ -5,6 +5,7 @@
 #include "../lib/kirq.h"
 #include "pressure.h"
 
+#include "../arch/arch.h"
 #include "../fs/bcache.h"
 #include "../fs/procfs.h"
 #include "../fs/synthfs.h"
@@ -18,6 +19,7 @@
 #include "../timer.h"
 #include "filecache.h"
 #include "mm.h"
+#include "notify.h"
 #include "pagecache.h"
 #include "paging.h"
 
@@ -32,6 +34,18 @@ static struct mem_shrinker *shrinkers;
 
 /* Direct reclaim and victim selection update these under the big lock. */
 static uint64_t reclaimed_frames, oom_kills;
+
+/* The spaces of the victims whose pages a choice waits for, the newest
+ * first, under the big lock: each from its kill until its last user has
+ * freed it (`mem_oom_freed`) or a reap has taken its private pages, the
+ * list holding its record (`mm_hold`). */
+static struct mm *oom_spaces;
+
+/* How long a choice waits for a space that no process uses, while the
+ * space's regions' lock refuses its reap: a second, as Linux's reaper tries
+ * ten times a tenth of a second apart before it sets MMF_OOM_SKIP
+ * (mm/oom_kill.c). */
+#define OOM_REAP_WAIT TICK_HZ
 
 void mem_pressure_counts(struct mem_pressure_counts *counts)
 {
@@ -375,8 +389,18 @@ static int oom_may_kill_space(const struct mm *mm)
     return 1;
 }
 
-/** End `victim` and other processes using its space, with the big lock
- * held. A thread group takes the signal once, even during a fork. */
+/* The registered controller's charges, or NULL. */
+static const struct mem_charge_ops *charge_ops;
+
+/** The id of `p`'s memory group, or 0 before a controller registers. */
+static int oom_group_of(const process_t *p)
+{
+    return charge_ops ? charge_ops->group_of(p) : 0;
+}
+
+/** End `victim` and other processes using its space, and put the space on
+ * the list a choice waits for, with the big lock held. A thread group takes
+ * the signal once, even during a fork. */
 static void oom_kill(const process_t *victim)
 {
     struct mm *mm = victim->mm;
@@ -384,6 +408,11 @@ static void oom_kill(const process_t *victim)
     process_t *p;
 
     mm->oom_victim = 1;
+    mm->oom_group = oom_group_of(victim);
+    mm->oom_refused = 0;
+    mm_hold(mm);
+    mm->oom_next = oom_spaces;
+    oom_spaces = mm;
     oom_kills++;
     info.code = SI_KERNEL;
     klog(KLOG_WARN, "memory", "oom: killed pid %d (%s), %lu kib resident, oom_score_adj %d",
@@ -403,29 +432,119 @@ static void oom_kill(const process_t *victim)
     }
 }
 
-/** Whether `p` has a victim's space that has not been freed, or is freeing
- * one it has let go of, so that the victim's pages are still to come back. */
-static int oom_dying(const process_t *p)
+int mem_oom_reap(struct mm *mm, int try)
 {
-    if (p->state == PROC_UNUSED || p->uninterruptible) {
+    const vma_t *r;
+
+    if (!try) {
+        mmap_write_lock(mm);
+    } else if (!mmap_write_trylock(mm)) {
         return 0;
     }
-    return p->oom_freeing != 0 || (p->mm && p->mm->oom_victim && !p->mm->reaped);
+    if (!mm->reaped) {
+        mm->reaped = 1;
+        paging_zap_note(mm);
+        for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
+            if (r->type != VM_SHARED && !(r->prot & VM_PROT_IO)) {
+                mmn_notify(mm, MMN_DROP, r->start, r->end);
+                unmap_user_range(mm, r->start, r->end);
+            }
+        }
+    }
+    mmap_unlock(mm);
+    return 1;
 }
 
-int mem_oom_dying_in(int (*member)(const struct process *p, const void *arg), const void *arg)
+/**
+ * Whether the pages of the victim's space `mm` are still to come back: 1
+ * while a process that uses it can run to its end or its last user frees
+ * it, 0 once a reap has taken them. A space that only holders keep, a
+ * reader of the victim's memory or khugepaged, or whose every user sleeps
+ * where SIGKILL cannot end it, is reaped now, as Linux's reaper reaps it
+ * whatever holds it, and the answer is 1 so that the fault tries again with
+ * the pages back. A reap the regions' lock refuses is waited for, by a
+ * space that no process uses, for OOM_REAP_WAIT from the first refusal,
+ * since its holder may never let the lock go, and not at all by one whose
+ * users sleep, as before there was a reap.
+ *
+ * With the big lock held, which the reap may give up while it sleeps. The
+ * caller may be a fault, which enters with interrupts off and outside any
+ * call, so the reap runs with them on and the thread marked in a call, as
+ * `fault_resolve` runs a resolution: its flush needs them, and so does a
+ * write of a file that a last put releases (`block_request`), since the
+ * holder may let go while the reap sleeps.
+ */
+static int oom_space_dying(struct mm *mm)
 {
     const process_t *p;
+    int users = 0, reaped;
+    uint32_t irq, in_call;
+    uint64_t now, waited = 0;
 
+    if (mm->reaped) {
+        return 0;
+    }
     for (p = proc_list; p; p = p->next) {
-        if (oom_dying(p) && (!member || member(p, arg))) {
+        if (p->state != PROC_UNUSED && p->mm == mm) {
+            if (!p->uninterruptible) {
+                return 1;
+            }
+            users++;
+        }
+    }
+    if (!mm_get_live(mm)) {
+        return 1;
+    }
+    irq = kirq_save();
+    in_call = current_proc->in_syscall;
+    current_proc->in_syscall = 1;
+    arch_irq_enable();
+    reaped = mem_oom_reap(mm, 1);
+    if (!reaped) {
+        now = tick_count();
+        if (mm->oom_refused == 0) {
+            mm->oom_refused = now;
+        }
+        waited = now - mm->oom_refused;
+    }
+    mm_put(mm);
+    mm_reap();
+    kirq_restore(irq);
+    current_proc->in_syscall = in_call;
+    return reaped || (users == 0 && waited < OOM_REAP_WAIT);
+}
+
+int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg)
+{
+    struct mm **link = &oom_spaces, *mm;
+
+    while ((mm = *link) != NULL) {
+        if (mm->reaped) {
+            *link = mm->oom_next;
+            mm_unhold(mm);
+        } else if ((!member || member(mm->oom_group, arg)) && oom_space_dying(mm)) {
             return 1;
+        } else {
+            link = &mm->oom_next;
         }
     }
     return 0;
 }
 
-int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), const void *arg,
+void mem_oom_freed(struct mm *mm)
+{
+    struct mm **link;
+
+    for (link = &oom_spaces; *link; link = &(*link)->oom_next) {
+        if (*link == mm) {
+            *link = mm->oom_next;
+            mm_unhold(mm);
+            return;
+        }
+    }
+}
+
+int mem_oom_kill_in(int (*member)(int group, const void *arg), const void *arg,
                     const struct process **victim)
 {
     process_t *p;
@@ -440,7 +559,8 @@ int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), con
         const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;
         int64_t score;
 
-        if (!t || t->mm->oom_victim || p->tg->exiting || (member && !member(p, arg))) {
+        if (!t || t->mm->oom_victim || p->tg->exiting ||
+            (member && !member(oom_group_of(p), arg))) {
             continue;
         }
         score = oom_badness(t, total);
@@ -459,8 +579,7 @@ int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), con
     return 2;
 }
 
-unsigned int mem_oom_kill_all_in(int (*member)(const struct process *p, const void *arg),
-                                 const void *arg)
+unsigned int mem_oom_kill_all_in(int (*member)(int group, const void *arg), const void *arg)
 {
     process_t *p;
     unsigned int n = 0;
@@ -468,7 +587,7 @@ unsigned int mem_oom_kill_all_in(int (*member)(const struct process *p, const vo
     for (p = proc_list; p; p = p->next) {
         const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;
 
-        if (t && !t->mm->oom_victim && !p->tg->exiting && member(p, arg) &&
+        if (t && !t->mm->oom_victim && !p->tg->exiting && member(oom_group_of(p), arg) &&
             oom_may_kill_space(t->mm)) {
             oom_kill(t);
             n++;
@@ -476,9 +595,6 @@ unsigned int mem_oom_kill_all_in(int (*member)(const struct process *p, const vo
     }
     return n;
 }
-
-/* The registered controller's charges, or NULL. */
-static const struct mem_charge_ops *charge_ops;
 
 int mem_charge_register(const struct mem_charge_ops *ops)
 {

@@ -35,8 +35,17 @@ Every other process that shares its address space, by
 .Dv CLONE_VM ,
 must be dying too.
 The pages of every mapping but shared memory and a device object's are
-freed, and a thread that touches one before it ends finds it as after
-.Dv MADV_DONTNEED .
+freed, and the address space is given no page again, as Linux's
+.Dv MMF_UNSTABLE
+marks it: a thread that touches one before it ends faults, and a read or
+a write of it by another process, with
+.Xr process_vm_readv 2
+or through
+.Pa /proc/PID/mem ,
+fails.
+The kernel frees them the same way when it ends a process for want of
+memory and the process's address space is still held once its threads
+have let it go.
 A second call has nothing left to free and returns 0.
 .Pp
 .Fa flags

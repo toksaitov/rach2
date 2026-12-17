@@ -183,12 +183,22 @@ struct mm {
     unsigned long resident;
     unsigned long resident_peak;
     struct spinlock rss_lock;
-    /* Whether process_mrelease has freed the private pages of the space of
-     * a dying process, as Linux's MMF_OOM_SKIP: a second call then has
-     * nothing to do and answers 0. 0 in a new space and in a fork's copy. */
+    /* Whether process_mrelease or the choice of a victim has freed the
+     * private pages of the space of a dying process (`mem_oom_reap`), as
+     * Linux's MMF_OOM_SKIP and MMF_UNSTABLE: no fault backs a page in it
+     * again, and a second call has nothing to do and answers 0. 0 in a new
+     * space and in a fork's copy. */
     uint32_t reaped;
     /* Every process using this space has been sent SIGKILL by the OOM path. */
     volatile uint32_t oom_victim;
+    /* Of such a victim's space, on the list of those whose pages a choice
+     * waits for (pressure.c), which holds the record (`mm_hold`) until the
+     * last user has freed them or a reap has taken them: the next space on
+     * it, the id of the memory group the victim was in (`group_of`), and the
+     * tick at which a reap first found the regions' lock taken, or 0. */
+    struct mm *oom_next;
+    int oom_group;
+    uint64_t oom_refused;
     /* The protection keys the space has allocated, bit k for key k, and the
      * key it gives an execute-only mapping, or -1 before it has one, as
      * Linux's pkey_allocation_map and execute_only_pkey (../fpu.h): key 0,

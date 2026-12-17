@@ -22,8 +22,8 @@
 #include "../lib/ksignal.h"
 #include "../mm/kheap.h"
 #include "../mm/mm.h"
-#include "../mm/notify.h"
 #include "../mm/paging.h"
+#include "../mm/pressure.h"
 #include "../mm/usercopy.h"
 #include "../mm/vm.h"
 #include "../syscall.h"
@@ -444,35 +444,12 @@ static int pvm_dying(const struct tgroup *tg)
 }
 
 /**
- * Free the pages of `mm` that no one else needs once its users end, as
- * Linux's __oom_reap_task_mm: those of every region but shared memory,
- * whose pages the memory keeps, and device memory, which is the device's.
- * The ranges drivers registered hear of it first (MMN_DROP), and a later
- * touch by a dying thread finds a page as after MADV_DONTNEED. The regions'
- * lock is held to write, so that no fault backs a page during the walk.
- */
-static void pvm_reap(struct mm *mm)
-{
-    const vma_t *r;
-
-    mmap_write_lock(mm);
-    for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
-        if (r->type != VM_SHARED && !(r->prot & VM_PROT_IO)) {
-            mmn_notify(mm, MMN_DROP, r->start, r->end);
-            unmap_user_range(mm, r->start, r->end);
-        }
-    }
-    mm->reaped = 1;
-    mmap_unlock(mm);
-}
-
-/**
  * process_mrelease(pidfd, flags), as Linux 6.12 answers it: flags other
  * than 0 are -EINVAL; a descriptor that is no pidfd -EBADF; a process
  * reaped, a pidfd of a thread that does not lead its process, or a process
  * with no thread left that has an address space, -ESRCH. The
  * space of a dying process (`pvm_dying`), of which every other process
- * that shares it is dying too, has its private pages freed (`pvm_reap`)
+ * that shares it is dying too, has its private pages freed (`mem_oom_reap`)
  * and the answer is 0, as it is again once they are; a process that is
  * not dying, or that shares its space with one that is not, is -EINVAL.
  */
@@ -512,7 +489,7 @@ long sys_process_mrelease(isr_params_t *params)
     if (!mm_get_live(mm)) {
         return 0;
     }
-    pvm_reap(mm);
+    (void)mem_oom_reap(mm, 0);
     mm_put(mm);
     vm_file_reap();
     return 0;
