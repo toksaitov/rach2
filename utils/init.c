@@ -1084,47 +1084,165 @@ static void save_changed_levels(void)
     (void)sigprocmask(SIG_SETMASK, &saved, NULL);
 }
 
-/* How long a shutdown waits for the processes to end, in milliseconds:
- * after SIGTERM, which an interactive shell ignores, and then after
- * SIGKILL, which a process in a disk wait takes only when the wait ends. */
-#define END_TERM_MS 1000
-#define END_KILL_MS 5000
+/* The waits of a shutdown, in milliseconds. After SIGTERM, which an
+ * interactive shell ignores, the processes have TERM_MS, and up to SAVE_MS
+ * while a disk keeps a transfer waiting, since one of them may be saving a
+ * file: until no transfer has been under way for QUIET_MS. After SIGKILL,
+ * which a process in a disk wait takes only when the wait ends, they have
+ * SETTLE_MS, and up to END_MS, systemd's default, while the disks get on
+ * with their transfers. The sync after them has the same, up to SYNC_MS. Any
+ * wait is over once no disk has done a transfer for STALL_MS, longer than
+ * the thirty seconds a disk driver gives a command before it resets the
+ * disk. */
+#define TERM_MS   1000
+#define SAVE_MS   30000
+#define QUIET_MS  250
+#define SETTLE_MS 5000
+#define STALL_MS  40000
+#define END_MS    90000
+#define SYNC_MS   600000
+
+/* /proc/diskstats, open from init's start (`catch_shutdown`), since a path
+ * cannot be walked while a disk that no longer answers holds the root, or -1.
+ * With it, what the waits of one shutdown saw last, on the clock of
+ * `now_ms`. */
+static int diskstats = -1;
+static struct {
+    long long moved;    /* when a transfer was last done */
+    long long busy;     /* when a transfer was last seen under way */
+    unsigned long done; /* the transfers done by then (`disk_look`) */
+} seen;
+
+/** The milliseconds since the boot. Async-signal-safe. */
+static long long now_ms(void)
+{
+    struct timespec t = {0, 0};
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
 /**
- * Reap init's children until none is left, every process having been
- * reparented to init as its parent ended, or until `ms` milliseconds have
- * passed. Async-signal-safe, for `shutdown_handler`.
+ * Look at every disk's transfers in `diskstats` and note the time `now`
+ * in `seen`, as `moved` when one was done since the last look and as `busy`
+ * when one is under way: of each line, the fourth and the eighth field count
+ * the reads and the writes done, and the twelfth the transfers under way. A
+ * file that is not there shows neither. Async-signal-safe.
  */
-static void reap_for(long ms)
+static void disk_look(long long now)
 {
-    struct timespec step = {0, 10000000L};
-    long waited;
-    pid_t pid;
+    char buf[512];
+    unsigned long done = 0, number = 0;
+    int field = 0, in = 0, i, n;
 
-    for (waited = 0; waited <= ms; waited += 10) {
-        while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
+    if (diskstats < 0 || lseek(diskstats, 0, SEEK_SET) != 0) {
+        return;
+    }
+    while ((n = (int)read(diskstats, buf, sizeof(buf))) > 0) {
+        for (i = 0; i < n; i++) {
+            if (buf[i] != ' ' && buf[i] != '\n') {
+                field += !in;
+                number = in ? number * 10 : 0;
+                number += (unsigned char)buf[i] - (unsigned)'0';
+                in = 1;
+                continue;
+            }
+            if (in && (field == 4 || field == 8)) {
+                done += number;
+            } else if (in && field == 12 && number != 0) {
+                seen.busy = now;
+            }
+            in = 0;
+            field = buf[i] == '\n' ? 0 : field;
         }
-        if (pid < 0 && errno == ECHILD) {
-            return;
-        }
-        nanosleep(&step, NULL);
+    }
+    if (done != seen.done) {
+        seen.done = done;
+        seen.moved = now;
     }
 }
 
 /**
- * End every other process before a shutdown, as Linux's inits do: SIGTERM,
- * a wait of END_TERM_MS for them to end, then SIGKILL and a wait of
- * END_KILL_MS, each wait over once none is left. A file a process held
- * open is closed at its end, and one removed while open is freed then, so
- * that the kernel can mark each volume clean. Async-signal-safe.
+ * Wait for the child `pid` to end, or with -1 for every child, each process
+ * being init's once its parent has ended, and reap what ends. The wait is
+ * `least` milliseconds at least and `most` at most, and between the two it
+ * ends once no transfer was done for STALL_MS or, with `quiet`, once no disk
+ * has had one under way for QUIET_MS. Async-signal-safe.
+ */
+static void wait_end(pid_t pid, long least, long most, int quiet)
+{
+    struct timespec tick = {0, 1000000L};
+    long long start = now_ms(), now = start, look = start;
+    pid_t ended;
+
+    seen.busy = start;
+    while (now - start < most) {
+        while ((ended = waitpid(pid, NULL, WNOHANG)) > 0) {
+        }
+        if (ended < 0 && errno == ECHILD) {
+            return;
+        }
+        if (now >= look) {
+            look = now + QUIET_MS / 10;
+            disk_look(now);
+        }
+        if (now - start >= least &&
+            (now - seen.moved >= STALL_MS || (quiet && now - seen.busy >= QUIET_MS))) {
+            return;
+        }
+        (void)nanosleep(&tick, NULL);
+        now = now_ms();
+    }
+}
+
+/**
+ * End every other process before a shutdown, as Linux's inits do: SIGTERM
+ * and a wait for them to end, then SIGKILL and a second wait, each over once
+ * none is left. A file a process held open is closed at its end, and one
+ * removed while open is freed then, so that the kernel can mark each volume
+ * clean. Async-signal-safe.
  */
 static void end_processes(void)
 {
     if (kill(-1, SIGTERM) == 0) {
-        reap_for(END_TERM_MS);
+        wait_end(-1, TERM_MS, SAVE_MS, 1);
     }
     if (kill(-1, SIGKILL) == 0) {
-        reap_for(END_KILL_MS);
+        wait_end(-1, SETTLE_MS, END_MS, 0);
+    }
+}
+
+/**
+ * Save the levels a last time and write every file system out, in a child,
+ * since a disk that no longer answers would keep init here for good. A slow
+ * disk gets the time it needs, since a child left in its sync is a writer,
+ * for which the kernel would give the volume up. A disk that has kept a
+ * transfer waiting for SETTLE_MS with none done gets no sync, whose writes
+ * would each wait for the driver's limit in their turn. Without the sync or
+ * the child, the kernel's shutdown writes the file systems alone.
+ * Async-signal-safe, with `_Fork`, which runs no fork handler.
+ */
+static void save_all(void)
+{
+    long long now = now_ms();
+    pid_t pid;
+    int stalled;
+
+    seen.busy = 0;
+    disk_look(now);
+    stalled = seen.busy == now && now - seen.moved >= SETTLE_MS;
+    pid = _Fork();
+    if (pid > 0) {
+        wait_end(pid, SETTLE_MS, SYNC_MS, 0);
+        return;
+    }
+    save_backlights(1);
+    save_mixer(1);
+    if (pid == 0) {
+        if (!stalled) {
+            sync();
+        }
+        _exit(0);
     }
 }
 
@@ -1164,14 +1282,17 @@ static void quiet_console(void)
  * SIGTERM restarts.
  *
  * The periodic save blocks these signals while it replaces the files. This
- * handler saves the final levels with system calls alone and calls `reboot`.
- * A failed `reboot` falls to `_exit`, and the kernel panics when init dies.
- * All three shutdown signals are blocked while the handler runs.
+ * handler works with system calls alone, and reaches `reboot` whatever a
+ * process or a disk does, since each of its waits has a limit. A failed
+ * `reboot` falls to `_exit`, and the kernel panics when init dies. All three
+ * shutdown signals are blocked while the handler runs.
  *
  * Every other process is ended first (`end_processes`), so that its files
- * and mixer locks are released before the final save. The kernel disables
- * scheduling and writes out each file system on a disk, the root last,
- * before it stops the machine, and stops it even when a write fails.
+ * and mixer locks are released before the final save and the sync
+ * (`save_all`). The sync is here because the kernel gives a volume up
+ * unwritten when a writer is still inside it after ten seconds. The kernel
+ * writes out each file system on a disk, the root last, disables scheduling
+ * and stops the machine, even when a write fails.
  */
 static void shutdown_handler(int sig)
 {
@@ -1182,22 +1303,23 @@ static void shutdown_handler(int sig)
     } else if (sig == SIGUSR2) {
         command = RB_POWER_OFF;
     }
+    seen.moved = now_ms();
     quiet_console();
     end_processes();
-    save_backlights(1);
-    save_mixer(1);
+    save_all();
     reboot(command);
     _exit(1);
 }
 
 /**
  * Install `shutdown_handler` for SIGUSR1, SIGUSR2 and SIGTERM, with all three
- * blocked while it runs.
+ * blocked while it runs, and open what its waits read (`diskstats`).
  */
 static void catch_shutdown(void)
 {
     struct sigaction stop;
 
+    diskstats = open("/proc/diskstats", O_RDONLY | O_CLOEXEC);
     memset(&stop, 0, sizeof(stop));
     stop.sa_handler = shutdown_handler;
     sigemptyset(&stop.sa_mask);

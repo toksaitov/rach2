@@ -718,11 +718,34 @@ other process, saving the backlights' and the mixer's levels, and stopping
 the machine.
 It sends them
 .Dv SIGTERM
-and waits up to a second for them to end, then
+and waits a second for them to end, and longer while a disk is at work,
+since one of them may be saving a file: until no transfer has been under way
+for a quarter of a second, 30 seconds at most.
+A process that ignores
+.Dv SIGTERM
+and writes without pause costs those 30 seconds.
+Then it sends
 .Dv SIGKILL
-and waits up to five seconds more, each wait over once none is left, so
-that the files they hold are closed and a file removed while open is
-freed.
+and waits five seconds, and up to 90 while the disks get on with their
+transfers, since a killed process may still write as it ends.
+Each wait is over once no process is left, so that the files they held are
+closed and a file removed while open is freed.
+.Pp
+After them
+.Nm
+saves the levels and calls
+.Xr sync 2
+in a child, which it gives five seconds, and up to ten minutes while the
+disks get on.
+A disk that no longer answers does not keep the machine up: once no disk has
+done a transfer for 40 seconds, every wait is over, and a disk that has
+already kept one waiting for five seconds gets no
+.Xr sync 2 .
+What such a disk had still to write is lost.
+The transfers are those
+.Pa /proc/diskstats
+counts.
+.Pp
 The kernel then writes out each file system on a disk, the root last, and
 marks it unmounted cleanly; see
 .Xr reboot 2 .
