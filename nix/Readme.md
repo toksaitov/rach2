@@ -171,7 +171,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `system/module.nix` | what Rach2 and the reference share; a part that both run is imported here |
 | `system/rach2.nix` | what only Rach2 has: no Linux kernel, initrd, module loading or boot loader |
 | `system/default.nix` | the system for Rach2, `toplevel`, with `modules` to add to it |
-| `system/lenovo.nix` | what a release installs on the Lenovo: the desktop with every program of `apps/`, Docker, Tailscale, the remote desktop and pip |
+| `system/lenovo.nix` | what a release installs on the Lenovo: the desktop with every program of `apps/`, Docker, Tailscale, the remote desktop, pip and Wi-Fi |
 | `system/installed.nix` | what `/etc/nixos` of an installed machine has |
 | `boot/default.nix` | `rach2-bootctl`, `rach2-generation`, and the program a switch runs; the SSH host keys' place |
 | `boot/mkroot.sh` | builds the root image of a generation |
@@ -183,6 +183,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `locales/` | the three languages, their fonts and keyboards, `rach2-language`, and Firefox's Russian pack with `firefox.js`, which asks Firefox for the session's languages |
 | `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, `fusermount` and `fusermount3` in `/usr/bin`, and `rach2.apps` |
 | `devices/` | what the Lenovo's hardware adds: its VA-API driver |
+| `wifi/` | wpa_supplicant on `wlan0` with the GNU root's networks, read in place from its partition, and this system's own; dhcpcd's address on whichever card has a link, the cable first; no wait for an address at boot ([Readme](wifi/Readme.md)) |
 | `rdp-server/` | RDP over TCP, with `rach2.rdp.enable`, certificate and key paths, a listen address, a port, `openFirewall`, and a choice of desktop and render node |
 | `rdp-sessions/` | a login session for each remote desktop, FUSE for the files and drives of its client, and `rach2.rdp.clipboard`, the way its clipboard goes |
 | `profiles/` | the package manager: Nix's daemon, who may ask it what, its builds, and the catalogue ([Readme](profiles/Readme.md)) |
