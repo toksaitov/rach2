@@ -30,15 +30,19 @@ in
       p.udev
       python
     ];
-    environment.GI_TYPELIB_PATH = lib.makeSearchPath "lib/girepository-1.0" [
-      pkgs.at-spi2-core
-      pkgs.gdk-pixbuf
-      pkgs.glib
-      pkgs.gobject-introspection
-      pkgs.gtk3
-      pkgs.harfbuzz
-      pkgs.pango
-    ];
+    # The type libraries are in each package's `out`, which is not the
+    # default output of GLib or Pango.
+    environment.GI_TYPELIB_PATH = lib.makeSearchPath "lib/girepository-1.0" (
+      map (p: p.out) [
+        pkgs.at-spi2-core
+        pkgs.gdk-pixbuf
+        pkgs.glib
+        pkgs.gobject-introspection
+        pkgs.gtk3
+        pkgs.harfbuzz
+        pkgs.pango
+      ]
+    );
     desktop = null;
     pages = [ ../../../man/man1/rach2-game.1 ];
   };
