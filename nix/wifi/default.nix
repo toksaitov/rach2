@@ -37,8 +37,9 @@ in
       RestartSec = 10;
     };
     # A partition that does not mount leaves this system's networks alone.
+    # NixOS's wpa_cli binds its own socket in /run/wpa_supplicant/client.
     script = ''
-      install -d -m 0700 ${hold} ${gnu} ${state}
+      install -d -m 0700 ${hold} ${gnu} ${state} /run/wpa_supplicant/client
       if ! grep -q ' ${gnu} ' /proc/mounts && [ -b ${partition} ]; then
         mount -t ext2 -o ro,nosuid,nodev ${partition} ${gnu} ||
           echo "rach2-wifi: ${partition}: not mounted" >&2
@@ -59,7 +60,10 @@ in
     '';
   };
 
-  # wpa_cli, for root, through /run/wpa_supplicant/wlan0.
+  # wpa_cli, for root. The control socket is in /run/wpa_supplicant, which
+  # this system's file names and the GNU root's names as /var/run, the same
+  # directory here, and where wifi(1) looks; NixOS's wpa_cli looks in its
+  # subdirectory control unless given `-p /run/wpa_supplicant`.
   environment.systemPackages = [ pkgs.wpa_supplicant ];
 
   networking.dhcpcd = {
