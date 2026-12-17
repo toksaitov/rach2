@@ -1873,13 +1873,16 @@ static int connect_done(void *arg)
  * Wait out the handshake of a blocking connect on the stream socket `sock`,
  * for at most its SO_SNDTIMEO, as Linux's __inet_stream_connect waits.
  * Returns 0 once it is established, -EINPROGRESS when the time limit ends
- * the wait first, -EINTR on a signal, the error a
- * sharer's shutdown in SYN_SENT recorded, ECONNRESET, as Linux's
- * __inet_stream_connect returns sock_error, or -ECONNABORTED when none
- * was, and -ECONNREFUSED for a handshake that failed or timed out.
+ * the wait first, -EINTR on a signal, and for a handshake that ended the
+ * error that ended it, which SO_ERROR then no longer gives, or -ECONNABORTED
+ * when none was recorded, as Linux's __inet_stream_connect returns
+ * sock_error: ECONNREFUSED for a reset, ETIMEDOUT, that of an ICMP error,
+ * EHOSTUNREACH when the next hop did not answer among them, and ECONNRESET
+ * for a sharer's shutdown in SYN_SENT.
  */
 static int32_t connect_wait(struct socket *sock)
 {
+    uint32_t held;
     int rc = socket_wait(sock, connect_done, sock, socket_deadline(sock, 1));
 
     if (rc == -EAGAIN) {
@@ -1892,10 +1895,14 @@ static int32_t connect_wait(struct socket *sock)
         rc = socket_dgram_error(sock);
         return rc != 0 ? rc : -ECONNABORTED;
     }
+    rc = 0;
+    held = net_lock();
     if (!connect_established(sock)) {
-        return -ECONNREFUSED;
+        rc = sock->tcb->so_error != 0 ? -(int)sock->tcb->so_error : -ECONNABORTED;
+        sock->tcb->so_error = 0;
     }
-    return 0;
+    net_unlock(held);
+    return rc;
 }
 
 /** Wait predicate: a listening socket has a connection queued for accept. */
@@ -1961,11 +1968,11 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
 
 /**
  * connect(2): start the TCP handshake to the sockaddr. A blocking socket waits
- * it out (-EINTR on a signal, -ECONNREFUSED when the handshake fails or times
- * out, and ECONNRESET after a sharer's shutdown in SYN_SENT, `connect_wait`);
- * a non-blocking one returns 0 or -EINPROGRESS, and the caller polls
- * for the end. A datagram socket records its peer instead, and a netlink
- * socket has its one peer, the kernel, already. Returns 0 or -errno.
+ * it out (-EINTR on a signal, and the error that ended the handshake when it
+ * fails, `connect_wait`); a non-blocking one returns 0 or -EINPROGRESS, and
+ * the caller polls for the end. A datagram socket records its peer instead,
+ * and a netlink socket has its one peer, the kernel, already. Returns 0 or
+ * -errno.
  *
  * The descriptor is resolved before its argument is read, so that a call on
  * something that is not a socket reports that instead of whatever was wrong

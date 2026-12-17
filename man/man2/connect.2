@@ -84,13 +84,23 @@ eighth ends the attempt; an open connection is given up as
 says, after about 15 minutes, and
 .Dv TCP_USER_TIMEOUT
 replaces either bound.
-A failed blocking handshake returns
-.Er ECONNREFUSED ,
-including a handshake that timed out.
-The pending socket error distinguishes a timeout
-.Pq Er ETIMEDOUT
-from a reset of the SYN
-.Pq Er ECONNREFUSED .
+A failed blocking handshake returns the error that ended it, and a
+nonblocking one leaves it pending:
+.Er ECONNREFUSED
+for a reset of the SYN,
+.Er ETIMEDOUT
+when nothing answered it, and the error of an ICMP or ICMPv6 message about
+it, such as
+.Er ENETUNREACH
+from a router with no route and
+.Er EACCES
+from an IPv6 one that prohibits the destination.
+When the peer, or the router on the way to it, is on this machine's link
+and answers no ARP request or neighbour solicitation, three of which go a
+second apart, the attempt ends with
+.Er EHOSTUNREACH
+after three seconds, as on Linux.
+Nothing of the failure is kept, so the next attempt asks again.
 While the SYN is unanswered a reset counts only when it acknowledges the
 SYN, its acknowledgement number being the SYN's sequence number plus one;
 any other reset is ignored.
@@ -138,9 +148,11 @@ datagrams to that peer.
 There is no handshake or wait.
 An unbound socket acquires an ephemeral local port.
 Another connect replaces the peer.
-When the peer answers a datagram with an ICMP port unreachable, the socket
+When the peer answers a datagram with an ICMP port unreachable, or a router
+prohibits it, the socket
 keeps
-.Er ECONNREFUSED
+.Er ECONNREFUSED ,
+or the prohibition's error,
 as its pending error:
 .Xr poll 2
 reports
@@ -148,7 +160,11 @@ reports
 and the next receive, send or read of
 .Dv SO_ERROR
 returns it once, as on Linux.
-An unconnected socket is not told.
+An unconnected socket is not told, and neither kind is told of a host that
+does not answer on the link, unless it set
+.Dv IP_RECVERR
+or
+.Dv IPV6_RECVERR .
 .Pp
 An address with family
 .Dv AF_UNSPEC
@@ -217,7 +233,8 @@ A TCP handshake is already in progress in
 .Fa fd
 is not an open descriptor.
 .It Bq Er ECONNREFUSED
-The blocking TCP handshake ended without an established connection.
+The peer answered the blocking TCP handshake with a reset or a port
+unreachable.
 .It Bq Er ECONNRESET
 Another thread's
 .Xr shutdown 2
@@ -234,12 +251,16 @@ A signal interrupted the blocking wait.
 is less than two bytes, or less than eight for a nonzero address family;
 or the socket is bound to an address in 127/8 and the destination is not
 one of the machine's addresses.
+.It Bq Er EHOSTUNREACH
+The peer or the router on the way to it did not answer on the link, or a
+router reported the host unreachable or the time to live exceeded.
 .It Bq Er EISCONN
 The stream socket is listening or already has a TCP control block in
 a state other than
 .Dv SYN_SENT .
 .It Bq Er ENETUNREACH
-No usable route reaches the peer, or IPV6_V6ONLY excludes a mapped peer.
+No usable route reaches the peer, here or at a router on the way, or
+IPV6_V6ONLY excludes a mapped peer.
 .It Bq Er ENOBUFS
 A TCP control block could not be allocated.
 .It Bq Er ENOTSOCK
@@ -249,6 +270,8 @@ does not refer to a socket.
 The socket is raw but not an ICMP datagram socket, belongs to
 .Dv AF_PACKET ,
 or is neither a supported datagram nor stream socket.
+.It Bq Er ETIMEDOUT
+Nothing answered the blocking TCP handshake.
 .El
 .Sh SEE ALSO
 .Xr bind 2 ,

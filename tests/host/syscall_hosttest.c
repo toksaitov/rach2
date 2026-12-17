@@ -184,6 +184,7 @@ static struct open_file description;
 static uint8_t user[1024];
 static int failures, masked, saves;
 static int completion, immediate, waits;
+static uint32_t completion_error; /* the pending error the handshake's end records */
 static int pending, pending_masked, blocked_masked, sleeps, cut_short;
 static uint64_t blocked_until;
 static int post_at_block, wake_at_deadline, tick_signals, wake_unacted;
@@ -685,6 +686,7 @@ int wq_wait_event(wait_queue_t *q, int (*ready)(void *), void *arg)
     (void)q;
     waits++;
     control.state = completion;
+    control.so_error = completion_error;
     CHECK(ready(arg), "completed handshake wakes caller");
     return ready(arg) ? 0 : -EINTR;
 }
@@ -732,15 +734,25 @@ int tcp_shutdown(struct socket *s, int rd, int wr)
 /**
  * A blocking connect whose handshake ends ESTABLISHED, or CLOSE_WAIT after
  * a FIN that came before the caller ran, returns 0, and one that ends
- * CLOSED gives -ECONNREFUSED; each waits through its predicate. A
- * nonblocking connect returns 0 when the handshake ended at once and
- * -EINPROGRESS otherwise, and `connect_done` is false while the handshake
- * runs and true once the socket has no connection.
+ * CLOSED gives the error that ended it, once, as Linux's sock_error, or
+ * -ECONNABORTED with none; each waits through its predicate. A nonblocking
+ * connect returns 0 when the handshake ended at once and -EINPROGRESS
+ * otherwise, and `connect_done` is false while the handshake runs and true
+ * once the socket has no connection.
  */
 static void connects(void)
 {
+    static const struct {
+        int state;
+        uint32_t error; /* what ended the handshake, 0 for nothing recorded */
+        int want;
+    } ends[] = {{TCP_ESTABLISHED, 0, 0},
+                {TCP_CLOSE_WAIT, 0, 0},
+                {TCP_CLOSED, ECONNREFUSED, -ECONNREFUSED},
+                {TCP_CLOSED, EHOSTUNREACH, -EHOSTUNREACH},
+                {TCP_CLOSED, ETIMEDOUT, -ETIMEDOUT},
+                {TCP_CLOSED, 0, -ECONNABORTED}};
     int i;
-    int states[] = {TCP_ESTABLISHED, TCP_CLOSE_WAIT, TCP_CLOSED};
     sock.family = AF_INET;
     sock.type = SOCK_STREAM;
     entry.type = FD_TYPE_SOCKET;
@@ -749,12 +761,15 @@ static void connects(void)
     user[16] = AF_INET;
     user[20] = 127;
     user[23] = 1;
-    for (i = 0; i < 3; i++) {
-        completion = states[i];
+    for (i = 0; i < 6; i++) {
+        completion = ends[i].state;
+        completion_error = ends[i].error;
         sock.tcb = NULL;
-        CHECK(do_connect(3, 16, 16) == (i == 2 ? -ECONNREFUSED : 0), "blocking connect result");
+        CHECK(do_connect(3, 16, 16) == ends[i].want, "blocking connect result");
+        CHECK(sock.tcb && sock.tcb->so_error == 0, "the error is given once");
     }
-    CHECK(waits == 3, "blocking connects use wait predicate");
+    completion_error = 0;
+    CHECK(waits == 6, "blocking connects use wait predicate");
     description.status_flags = OFD_NONBLOCK;
     completion = TCP_CLOSE_WAIT;
     immediate = 1;
