@@ -7,31 +7,36 @@
 #
 # It runs on the machine, as root over SSH, on a system that has check.nix and
 # trial.nix beside the desktop, with guest.py beside it, at the login window.
-# PASSWORD is the account test's. It first sets the speaker and the panel's
-# light to their lowest. Then it logs in at the window by the keyboard, sees
-# the desktop, OpenGL, Vulkan and the video engine drawn by the GPU, plays a
-# tone and records through PipeWire, uses the portals, logs out and logs in
-# again. Each step prints `trial: STEP: pass` or `trial: STEP: fail: WHY`; the
-# pictures and the programs' output are in /root/trial. It sets no limit of
+# PASSWORD is the account test's, which reaches the window's keys on standard
+# input and is on no command line that systemd logs. It first sets the speaker
+# and the panel's light to their lowest. Then it logs in at the window by the
+# keyboard, sees the desktop, OpenGL, Vulkan and the video engine drawn by the
+# GPU, encodes 10 s of a test pattern through VA-API and decodes it again,
+# plays a tone and records through PipeWire, uses the portals, logs out and
+# logs in again. Each step prints `trial: STEP: pass` or `trial: STEP: fail:
+# WHY`; the pictures and the programs' output are in RACH2_TRIAL_OUT,
+# /root/trial by default, and nothing else it makes stays. It sets no limit of
 # its own. The status is 0 when every step passed, and 1 at the first failure.
 #
 # The login operand drives the greeter and stops when the panel is ready.
 # RACH2_TRIAL_RENDERER is a pattern for the renderer that OpenGL must name, the
 # HD Graphics of the Lenovo by default; with `llvmpipe`, for a rehearsal in
 # QEMU, the GPU's counters and the video engine are left out, which it says.
+# RACH2_TRIAL_PATH is a directory of the programs it uses that the system lacks,
+# which it puts first in the session's PATH too; the caller's PATH must have it.
 
 set -u
 password=${1:?usage: trial.sh PASSWORD}
 renderer=${RACH2_TRIAL_RENDERER:-HD Graphics}
 here=$(cd "$(dirname "$0")" && pwd)
-out=/root/trial
+out=${RACH2_TRIAL_OUT:-/root/trial}
 last=/var/lib/rach2-greeter/.cache/rach2-greeter/last
 mkdir -p "$out"
 step=start
-# The recording's directory, new for each run, which test writes and the exit
-# removes.
-recording=
-trap '[ -z "$recording" ] || rm -rf "$recording"' EXIT
+# The recording's and the clip's directories, new for each run, which the exit
+# removes with the tone and the pictures.
+recording='' clip=''
+trap 'rm -rf ${recording:+"$recording"} ${clip:+"$clip"} /tmp/trial-tone.wav /tmp/trial-*.png' EXIT
 
 # fail TEXT: say which step failed and why, with a picture, and end.
 fail()
@@ -50,7 +55,8 @@ pass()
 inside()
 {
     systemd-run -q --user --machine=test@ --wait --pipe --collect -- \
-        /run/current-system/sw/bin/bash -lc "export WAYLAND_DISPLAY=wayland-0; $1" < /dev/null
+        /run/current-system/sw/bin/bash -lc \
+        "export WAYLAND_DISPLAY=wayland-0${RACH2_TRIAL_PATH:+ PATH=$RACH2_TRIAL_PATH:\$PATH}; $1" < /dev/null
 }
 
 # front: the account of the session in front of the seat.
@@ -81,9 +87,10 @@ window()
 # the password once it remembers an account, and does not take wtype's Enter
 # there, though it does a keyboard's, so it is first made to forget. One that
 # has just come up can miss the first keys, so after ten seconds another is
-# asked.
+# asked. wtype reads the password from its standard input, `-`.
 login()
 {
+    wtype=$(command -v wtype) || fail "no wtype"
     for _ in 1 2 3 4 5; do
         window
         if [ -s "$last" ]; then
@@ -93,9 +100,9 @@ login()
             window
         fi
         sleep 3
-        systemd-run -q --uid=greeter --wait --pipe --collect \
+        printf '%s' "$password" | systemd-run -q --uid=greeter --wait --pipe --collect \
             -E XDG_RUNTIME_DIR="/run/user/$(id -u greeter)" -E WAYLAND_DISPLAY=wayland-0 -- \
-            /run/current-system/sw/bin/wtype -d 30 test -k Return "$password" -k Return < /dev/null
+            "$wtype" -d 30 test -k Return - -k Return
         for _ in 1 2 3 4 5 6 7 8 9 10; do
             sleep 1
             [ "$(front)" != test ] || break 2
@@ -152,7 +159,7 @@ grep -q "$renderer" <<< "$found" || fail "the renderer is '$found'"
 pass "$found"
 
 if [ "$renderer" = llvmpipe ]; then
-    echo "trial: gpu, vulkan and video: left out: no GPU of Intel's"
+    echo "trial: gpu, vulkan, video and codec: left out: no GPU of Intel's"
 else
     step=gpu
     before=$(requests rcs0)
@@ -171,6 +178,32 @@ else
     grep -q "VAProfileH264Main.*VAEntrypointEncSlice" "$out/vainfo" || fail "no H.264 encoder"
     grep -q "VAProfileH264Main.*VAEntrypointVLD" "$out/vainfo" || fail "no H.264 decoder"
     pass
+
+    # FFmpeg goes on in software, without a word, when VA-API fails it, so
+    # each pass is judged by the requests the video ring retired: at least one
+    # for every two frames, as OBS's recording through VA-API has (obs.sh).
+    step=codec
+    node=/dev/dri/renderD128
+    clip=$(mktemp -d /tmp/trial-codec.XXXXXX) || fail "no directory for the clip"
+    before=$(requests vcs0)
+    ffmpeg -nostdin -hide_banner -loglevel error -vaapi_device "$node" \
+        -f lavfi -i testsrc2=size=1280x720:rate=30 -t 10 -vf format=nv12,hwupload \
+        -c:v h264_vaapi -y "$clip/clip.mp4" > "$out/encode" 2>&1 ||
+        fail "the encode: $(tail -n 1 "$out/encode")"
+    after=$(requests vcs0)
+    encoded=$((after - before))
+    frames=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets \
+        -of csv=p=0 "$clip/clip.mp4")
+    [ "$frames" = 300 ] || fail "the encode gave ${frames:-no} frames, not 300"
+    [ "$encoded" -ge 150 ] || fail "$encoded requests on the video ring for 300 frames encoded"
+    before=$(requests vcs0)
+    ffmpeg -nostdin -hide_banner -loglevel error -hwaccel vaapi -hwaccel_device "$node" \
+        -hwaccel_output_format vaapi -i "$clip/clip.mp4" -f null - > "$out/decode" 2>&1 ||
+        fail "the decode: $(tail -n 1 "$out/decode")"
+    after=$(requests vcs0)
+    [ "$((after - before))" -ge 150 ] ||
+        fail "$((after - before)) requests on the video ring for 300 frames decoded"
+    pass "300 frames of H.264, $encoded requests on the video ring to encode, $((after - before)) to decode"
 fi
 
 step=play
