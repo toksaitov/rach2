@@ -17,10 +17,10 @@
  * are the same on every machine. With sixteen thousand buffers, a walk of
  * the whole cache on each get or each run written would be most of what a
  * write costs. The hold rules read the caller's own holds, the victim is
- * the head of the release order, and a sync gathers the lowest 128 dirty
- * blocks a walk. Each row that measures the count also requires it to be at
- * least the reads the row names, since a counter that counted nothing would
- * pass every upper bound.
+ * the head of the release order, and a sync gathers the lowest dirty
+ * blocks, 16 or more a walk. Each row that measures the count also requires
+ * it to be at least the reads the row names, since a counter that counted
+ * nothing would pass every upper bound.
  *
  * The rows run on a cache of 1024 buffers keyed to consecutive blocks of one
  * device, which the index keeps in buckets of their own, so a lookup reads
@@ -46,14 +46,15 @@
  * batches of 128 would take 43940 and an insertion sort half a million, and
  * the count must be at least the two walks' 2048 reads.
  *
- * Without room in the heap the sync gathers 128 blocks a walk on its stack,
- * one walk for each batch, in a list 128 shorter after each, and seven
- * steps of the heap a block each way. That bound allows twelve walks, eight
- * reads a block and those steps, where a walk for every run written is 128
- * walks, and the count must be at least the walks' reads: 1024 for the
- * firsts and 1024, 896 and so on down to 128 for the batches. A sync of eight
- * dirty blocks in a full cache of 1024 reads the eight, at most twelve times
- * each, where a walk of the cache is 1024 reads.
+ * Without room in the heap the sync gathers 16 blocks a walk on its stack,
+ * which a write-back through a loop device has once for each device: one
+ * walk for each batch, in a list 16 shorter after each, and four steps of
+ * the heap a block each way. The bound allows those walks, four walks of
+ * the cache, eight reads a block and the steps, which a walk for every run
+ * of eight written would pass, and the count must be at least the walks'
+ * reads: 1024 for the firsts and 1024, 1008 and so on down to 16 for the
+ * batches. A sync of eight dirty blocks in a full cache of 1024 reads the
+ * eight, at most twelve times each, where a walk of the cache is 1024 reads.
  *
  * The tree row stands for a sync of a tree of small files: 64 blocks written
  * last, as inode tables, each naming the blocks of 15 owners, one block each,
@@ -107,16 +108,18 @@ extern unsigned long kheap_host_largest;
  * walks after the writes find the list empty. */
 #define SYNC_MOST     (CACHE_BUFFERS * (4u + 8u + 2u * 10u))
 #define SYNC_LEAST    (CACHE_BUFFERS * 2u)
-/* The most such a sync may read in batches of 128: twelve walks of the
- * cache and eight reads a block, and HEAP_STEPS steps for each block a walk
- * reads into the batch and for each block it takes out in order. The least
- * is its walks of the dirty list: one for the firsts, and one for each
- * batch over a list 128 shorter each time, 1024 down to 128. */
-#define BATCH_WALKS   (CACHE_BUFFERS / 128u + 4u)
-#define BATCH_READS   (CACHE_BUFFERS * BATCH_WALKS + 8u * CACHE_BUFFERS)
-#define HEAP_STEPS    7u
-#define BATCH_MOST    (BATCH_READS + HEAP_STEPS * (CACHE_BUFFERS * BATCH_WALKS + CACHE_BUFFERS))
-#define BATCH_LEAST   (CACHE_BUFFERS + (CACHE_BUFFERS / 128u) * (CACHE_BUFFERS + 128u) / 2u)
+/* Such a sync in batches of STACK_BATCH, bcache.c's SYNC_BATCH, walks the
+ * dirty list once for each batch, a list that much shorter each time, 1024
+ * down to 16: BATCH_READS. The most it may read is those, four walks of the
+ * cache, eight reads a block, and HEAP_STEPS steps for each block a walk
+ * reads into the batch and for each it takes out in order; a walk for each
+ * run of eight would pass it. The least is BATCH_READS and the walk for the
+ * firsts. */
+#define STACK_BATCH   16u
+#define BATCH_READS   ((CACHE_BUFFERS / STACK_BATCH) * (CACHE_BUFFERS + STACK_BATCH) / 2u)
+#define HEAP_STEPS    4u
+#define BATCH_MOST    (BATCH_READS + 12u * CACHE_BUFFERS + HEAP_STEPS * (BATCH_READS + CACHE_BUFFERS))
+#define BATCH_LEAST   (CACHE_BUFFERS + BATCH_READS)
 /* A sync of a full cache with FEW_DIRTY dirty blocks reads the dirty ones,
  * at most twelve times each: its walks of the dirty buffers and its reads of
  * each block to write it. It reads them at least twice, once for the pass
@@ -378,7 +381,7 @@ static void batch_row(void)
     kheap_host_largest = 0;
     check(writes_made == CACHE_BUFFERS / 8u, "in runs of eight blocks, batched");
     check(batch_visits <= BATCH_MOST,
-          "without room for one batch, a sync reads the cache once for each 128 dirty blocks, "
+          "without room for one batch, a sync reads the cache once for each 16 dirty blocks, "
           "not once for each run, and sorts each batch in a heap");
     check(batch_visits >= BATCH_LEAST,
           "the counter counts the batched sync's walks of the dirty list");
