@@ -87,7 +87,9 @@ window()
 # the password once it remembers an account, and does not take wtype's Enter
 # there, though it does a keyboard's, so it is first made to forget. One that
 # has just come up can miss the first keys, so after ten seconds another is
-# asked. wtype reads the password from its standard input, `-`.
+# asked. wtype loses the Enter before a text that it reads from its standard
+# input, so a shell reads the password there, which keeps it off the command
+# line that systemd logs, and gives it to wtype.
 login()
 {
     wtype=$(command -v wtype) || fail "no wtype"
@@ -100,9 +102,10 @@ login()
             window
         fi
         sleep 3
-        printf '%s' "$password" | systemd-run -q --uid=greeter --wait --pipe --collect \
+        # shellcheck disable=SC2016 # the greeter's shell expands it
+        printf '%s\n' "$password" | systemd-run -q --uid=greeter --wait --pipe --collect \
             -E XDG_RUNTIME_DIR="/run/user/$(id -u greeter)" -E WAYLAND_DISPLAY=wayland-0 -- \
-            "$wtype" -d 30 test -k Return - -k Return
+            /run/current-system/sw/bin/bash -c 'IFS= read -r p; exec "$0" -d 30 test -k Return "$p" -k Return' "$wtype"
         for _ in 1 2 3 4 5 6 7 8 9 10; do
             sleep 1
             [ "$(front)" != test ] || break 2
