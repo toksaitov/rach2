@@ -12,6 +12,10 @@ rach2-game --id 1 /data/games/example/Game.exe
 
 The prefix is `~/.local/share/rach2/games/ID`, or the directory `--prefix` names. A home copied from the GNU root brings its prefixes with it; the account must keep its number, since Wine refuses a prefix that another account owns.
 
+## Results
+
+A prefix made by the GNU root's launcher and Proton, copied into an account's home on this system, ran the games suite's Direct3D 9 probe through `rach2-game`, on Rach2 in QEMU: the probe drew its triangle with WineD3D on llvmpipe and read it back correct. The first start took 24 s, with Wine's one update of the prefix (see Limits), and the next 5 s. The prefix's 1,335 links were the same after each. [The record](../../../dev-log/92-apps/games-results.md) has the prefix's contents, the runs and pictures of the window.
+
 ## Sources and license
 
 `proton.nix` takes the release archive `GE-Proton11-12-x86_64.tar.gz` from the line `ge-proton` of `vendor/gnu/sources-extra.txt`, by the same URL and SHA-256, and checks the release's published SHA-512 beside it. The Wine, Wine Staging and GE archives of the DirectInput rebuild come from `vendor/gnu/proton/sources.txt`. The release keeps its licenses and notices.
@@ -22,12 +26,27 @@ The prefix is `~/.local/share/rach2/games/ID`, or the directory `--prefix` names
 
 ## Design
 
-Proton records its own path in the prefix. `config_info` names `/opt/proton/files/share/fonts/`, `/opt/proton/files/lib/` and `/opt/proton/files/share/default_pfx/`, beside the Steam directory under the home, and `pfx/drive_c/windows/system32`, `syswow64` and `Fonts` hold absolute links into `/opt/proton/files`: 1,322 of them in a new prefix. When any line of `config_info` differs from the running Proton's, Proton links the built-in DLLs and the fonts again into its own tree. With Proton at another path the GNU root and this system would each rewrite the prefix on its next start. At `/opt/proton` neither does.
+Proton records its own path in the prefix. `config_info` names `/opt/proton/files/share/fonts/`, `/opt/proton/files/lib/` and `/opt/proton/files/share/default_pfx/`, beside the Steam directory under the home, and `pfx/drive_c/windows/system32`, `syswow64` and `Fonts` hold absolute links into `/opt/proton/files`: 1,322 of them in a new prefix. When any line of `config_info` differs from the running Proton's, Proton links the built-in DLLs and the fonts again into its own tree. At `/opt/proton` the links of a prefix made on either system are the other's too, and none is rewritten.
 
 The launcher is a `rach2.apps` program with `opt.proton`, which runs it in nixpkgs' bubblewrap file system. Beside the common libraries it has those that Proton's Wine links to or opens by name and the common set lacks: libudev, libXinerama, libXxf86vm, GnuTLS with libgcrypt and GMP, Kerberos, libusb and PC/SC. GE-Proton brings the rest, FFmpeg among them, in its own tree. WoW64 runs 32-bit Windows code through Wine's 64-bit side, so the file system has no 32-bit libraries. `/usr/bin/python3.13`, with GTK 3's bindings, runs Proton's script and the launcher's window for `--prefix-progress`; `GI_TYPELIB_PATH` names GTK 3's type libraries for it.
 
 ## Limits
 
+The first start after a prefix was used on the other system runs Wine's update of the prefix once, 17 to 19 s in QEMU. The store gives every file the time 1, and the GNU root keeps the release's times, so the time of Proton's `wine.inf` differs from the one the prefix keeps in `pfx/.update-timestamp`, and so does the time of `default_pfx/system.reg` that `config_info` keeps. The update kept every link of the prefix as it was. It logs `copy error 5` for each of the prefix's read-only copies of Proton's files, which already hold the same bytes.
+
 `--umu` is absent: the system has no umu-launcher and no Steam Linux Runtime, and the launcher stops with `rach2-game: missing umu-run`, status 2. The program's `/opt` holds Proton alone.
 
 The module adds 17 store paths, 1,668 MiB, to the Lenovo's generation: Proton's tree is 1,531 MiB and Python 3.13 129 MiB. A build also downloads the 541 MiB release archive and the three source archives, which the generation does not keep.
+
+## Tests
+
+Build the desktop's disk with the module, boot it on Rach2 in QEMU and log in:
+
+```sh
+make ARCH=x86_64 nix-desktop NIX_DESKTOP_SIZE=20 NIX_MODULES="[ $PWD/nix/apps/games ]"
+t=tests/system/installed-desktop/run.sh
+sh $t start
+sh $t login
+```
+
+Copy a prefix into `/home/test/.local/share/rach2/games/1` with `sh $t ssh` as root, give it to `test`, and start a Windows program with `sh $t app rach2-game --id 1 PROGRAM`. The games suite's probes, `tests/system/games/*probe.c`, print their verdict to the file `PROBE_OUT` names.
