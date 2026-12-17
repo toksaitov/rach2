@@ -1143,7 +1143,8 @@ static int prepare_parallel(struct hp_context *c, struct inventory *inventory)
 /**
  * Prepare the checks of `inventory` that c->only selects one at a time, each
  * in a slot of c->slots when that is set and commands are not only printed.
- * Return 0, or -1.
+ * Name each failed check and go on until a stop is requested. Return 0
+ * when every selected check is prepared, or -1.
  */
 static int prepare_serial(struct hp_context *c, struct inventory *inventory)
 {
@@ -1154,22 +1155,27 @@ static int prepare_serial(struct hp_context *c, struct inventory *inventory)
     if (held && fd < 0)
         return -1;
 #endif
-    for (size_t i = 0; !bad && i < inventory->count; i++) {
+    for (size_t i = 0; i < inventory->count && !(c->stop && *c->stop); i++) {
         struct hp_check *check = &inventory->checks[i];
-        if (c->only && strcmp(c->only, json_text(check->entry, "assertion_id")))
+        const char *id = json_text(check->entry, "assertion_id");
+        if (c->only && strcmp(c->only, id))
             continue;
 #ifdef _WIN32
-        bad = prepare_check(c, check);
+        int failed = prepare_check(c, check);
 #else
         /* The process ID spreads the preparations' waits over the slots. */
-        bad = prepare_held(c, check, fd, (size_t)getpid());
+        int failed = prepare_held(c, check, fd, (size_t)getpid());
 #endif
+        if (failed) {
+            fprintf(stderr, "host preparation: not prepared: %s\n", id);
+            bad = 1;
+        }
     }
 #ifndef _WIN32
     if (fd >= 0)
         close(fd);
 #endif
-    return bad ? -1 : 0;
+    return bad || (c->stop && *c->stop) ? -1 : 0;
 }
 
 /**
