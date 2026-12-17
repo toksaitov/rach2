@@ -339,22 +339,25 @@ int vfs_protected_fifos = 1;
 int vfs_protected_regular = 2;
 static int root_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **found);
 static const struct vfs_ops root_ops = {.lookup = root_lookup};
+/* The operations of a stand-in type with none of its own: the kernel reads a
+ * mount's type's table at every close for its flush, so no type has none. */
+static const struct vfs_ops model_type_ops;
 const struct vfs_type vfs_krffs_type = {"krffs", 0, &root_ops, 1, 0};
 /* A mounted KRFFS volume's type and the two FAT types, which the lock key
  * row names. */
-const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, 0, 1, 0};
-const struct vfs_type vfs_vfat_type = {"vfat", 0, 0, 0, 0};
-const struct vfs_type vfs_exfat_type = {"exfat", 0, 0, 0, 0};
+const struct vfs_type vfs_krffs_volume_type = {"krffs", 0, &model_type_ops, 1, 0};
+const struct vfs_type vfs_vfat_type = {"vfat", 0, &model_type_ops, 0, 0};
+const struct vfs_type vfs_exfat_type = {"exfat", 0, &model_type_ops, 0, 0};
 /* ext2, the type whose files a shared mapping keeps pages of, for the race
  * row, unserialised as it is. */
-const struct vfs_type vfs_ext2_type = {"ext2", 0, 0, 0, 0};
+const struct vfs_type vfs_ext2_type = {"ext2", 0, &model_type_ops, 0, 0};
 /* tmpfs's type, which no mount of the rows has. */
-const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, 0, 0, 0};
-const struct vfs_type vfs_devfs_type = {"devfs", 0, 0, 0, 0};
-static const struct vfs_type mounted_type = {0};
+const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, &model_type_ops, 0, 0};
+const struct vfs_type vfs_devfs_type = {"devfs", 0, &model_type_ops, 0, 0};
+static const struct vfs_type mounted_type = {.ops = &model_type_ops};
 /* A mounted type whose uses are serialised under its namespace lock, as
  * KRFFS volumes and ext2 are, for the attribute rows. */
-static const struct vfs_type locked_type = {"locked", 0, 0, 1, 0};
+static const struct vfs_type locked_type = {"locked", 0, &model_type_ops, 1, 0};
 /* A serialised mounted type with the root's lookup, for the mkdir rows. */
 static const struct vfs_type mkdir_type = {"mkdir", 0, &root_ops, 1, 0};
 /* A serialised mounted type that keeps a node only while it is open and
@@ -1058,7 +1061,8 @@ static uint8_t resident_pages[2][PAGE_SIZE];
  * name cache finishes the walk to `node` on a type that reads without the
  * big lock. */
 static int unlocked_row;
-static const struct vfs_type unlocked_type = {.name = "unlocked", .reads_unlocked = 1};
+static const struct vfs_type unlocked_type = {
+    .name = "unlocked", .ops = &model_type_ops, .reads_unlocked = 1};
 /* The big lock's model (`compat/bkl_held.c`): whether a row stands for a
  * caller without it, and the code's takes since the row cleared them. */
 extern int bkl_host_free;
@@ -2357,10 +2361,10 @@ uint32_t sysfs_node_mode(int handle)
     return 0;
 }
 /** The file whose open callback refuses the O_TRUNC request. */
-const struct vfs_type vfs_procfs_type = {.name = "proc"};
-const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
+const struct vfs_type vfs_procfs_type = {.name = "proc", .ops = &model_type_ops};
+const struct vfs_type vfs_mqueue_type = {.name = "mqueue", .ops = &model_type_ops};
 const struct file_ops mq_ops = {0};
-const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 0, 1};
+const struct vfs_type vfs_debugfs_type = {"debugfs", 0, &model_type_ops, 0, 1};
 
 /** Refuse the open before truncation can change the file. */
 int32_t debugfs_bind(void *node, fd_entry_t *e, int flags)
@@ -2736,7 +2740,7 @@ int procfs_open_ns(int pid, int kind, int flags)
 }
 
 /** No row's mount is nsfs, so no namespace is held through it. */
-const struct vfs_type vfs_nsfs_type = {.name = "nsfs"};
+const struct vfs_type vfs_nsfs_type = {.name = "nsfs", .ops = &model_type_ops};
 
 /** Nothing: the model's namespaces are the first ones. */
 void ns_get(struct ns_common *c)
@@ -4895,7 +4899,8 @@ static void log_seek_range(void)
 }
 
 /* A type whose directory cursor is a byte, as ext2's, for `dir_wide_rows`. */
-static const struct vfs_type bytes_type = {.name = "bytes", .dir_seeks_bytes = 1};
+static const struct vfs_type bytes_type = {
+    .name = "bytes", .ops = &model_type_ops, .dir_seeks_bytes = 1};
 
 /**
  * A directory of a type whose cursor is a byte (`dir_seeks_bytes`) on a
@@ -5237,7 +5242,7 @@ void vfs_unpin(struct vfs_mount *mnt, void *token)
 }
 
 /** sysfs's type, which no row mounts: what `attr_read_only` compares. */
-const struct vfs_type vfs_sysfs_type = {"sysfs"};
+const struct vfs_type vfs_sysfs_type = {"sysfs", 0, &model_type_ops};
 
 /** vfs.c's: a bind's own flags, or a base's with its own read-only flag. */
 uint32_t vfs_mount_flags(const struct vfs_mount *m)
@@ -6581,6 +6586,7 @@ static void mknod_policy_row(void)
               mknod_policy(S_IFCHR, 0) == 0,
           "a caller who is not root makes a whiteout alone");
     proc.euid = uid;
+    policy.answer = 0;
 }
 
 int main(int argc, char **argv)
