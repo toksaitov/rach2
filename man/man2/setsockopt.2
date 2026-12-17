@@ -424,6 +424,10 @@ An index names its interface, and the address, when not 0, the source;
 with no index, the address names the interface that holds it, and a
 datagram leaves from it; with neither, the choice is undone, and a datagram
 to a group leaves by its route.
+An address in 127/8 names
+.Li lo ,
+by which a datagram to a group goes round the kernel's loopback backlog,
+where no socket takes it, since none joins an IPv4 group.
 A send's
 .Dv IP_PKTINFO
 or the socket's

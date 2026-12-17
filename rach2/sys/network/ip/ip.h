@@ -191,7 +191,10 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * in 224/4, goes with no ARP and no gateway to the group's station address,
  * 01:00:5e and the group's low 23 bits, by the card `ifindex` names, else
  * the card that holds `src`, else the route's; with no `src` it leaves from
- * the named card's address, or the route's source. One whose TTL is 0, as
+ * the named card's address, or the route's source. `lo`, named or holding a
+ * `src` in 127/8, takes one onto the loopback backlog, from 127.0.0.1 with
+ * no `src`, where no member takes it; a `src` in 127/8 leaves by no card.
+ * One whose TTL is 0, as
  * the hooks leave it, leaves by no card, whole or in fragments, since RFC
  * 1112 keeps it on this machine, where no IPv4 group is joined for it to
  * come back to; it is reported sent, as Linux's ip_mc_output reports it.

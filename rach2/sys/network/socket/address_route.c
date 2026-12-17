@@ -58,8 +58,6 @@ int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *s
     *src = net_addr_any(bound) ? net_addr4(from4) : bound;
     if (!net_addr_local(*src))
         return -EADDRNOTAVAIL;
-    if (IP_IS_LOOPBACK(src->v4) && !ip_is_local(dst.v4))
-        return -EINVAL;
     return 0;
 }
 
