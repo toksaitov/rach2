@@ -2344,6 +2344,54 @@ static void row_commit_room(void)
     unbind();
 }
 
+static int release_waits; /* sleeps for room during row_release_room's free */
+
+/** Count a sleep for room and give the model's pages back, which ends it. */
+static void release_room_answer(void)
+{
+    if (release_waits++ == 0) {
+        vg->held -= VGPU_HELD_MAX;
+    }
+}
+
+/** A file's release frees, under the mode lock, a framebuffer whose object
+ * has no handle left: with the queue full, the free sends its UNREF without
+ * waiting for room, which an answer that needs that lock could keep from
+ * ever coming. */
+static void row_release_room(void)
+{
+    struct virtio_gpu_object *bo;
+    uint32_t handle, before;
+
+    model_reset();
+    CHECK(bind() == 1, "a bind for the release");
+    bo = dumb(64, 64, &handle);
+    CHECK(bo != NULL, "a dumb buffer for the framebuffer");
+    if (!bo) {
+        unbind();
+        return;
+    }
+    (void)addfb(handle, 64, 64);
+    drm_gem_object_put(&bo->shmem.base);
+    CHECK(drm_gem_handle_delete(&file, handle) == 0, "the framebuffer holds the buffer alone");
+    vgpu_reap(vg);
+    before = gpu.nlog;
+    vg->held += VGPU_HELD_MAX;
+    release_waits = 0;
+    sched_on = 1;
+    wait_step = release_room_answer;
+    drm_mode_file_release(&file);
+    wait_step = NULL;
+    sched_on = 0;
+    CHECK(release_waits == 0 && gpu.nlog == before + 1 &&
+              logged(before, VIRTIO_GPU_CMD_RESOURCE_UNREF),
+          "a free under the mode lock sends its UNREF without waiting for room");
+    if (release_waits == 0) {
+        vg->held -= VGPU_HELD_MAX;
+    }
+    unbind();
+}
+
 /** Scattered pages: one entry each, past the command's page. */
 static void row_scatter(void)
 {
@@ -3079,6 +3127,7 @@ int main(int argc, char **argv)
         return failures != 0;
     }
     row_commit_room();
+    row_release_room();
     row_bind();
     row_no_edid();
     row_scanout();
