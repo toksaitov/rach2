@@ -6,7 +6,7 @@ let
 in
 pkgs.runCommand "rach2-window"
   {
-    nativeBuildInputs = [ pkgs.pkgsCross.mingwW64.stdenv.cc ];
+    nativeBuildInputs = [ pkgs.pkgsCross.mingw-msvcrt-x86_64.stdenv.cc ];
   }
   ''
     mkdir -p "$out"
