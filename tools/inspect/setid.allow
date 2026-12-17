@@ -36,8 +36,8 @@ init none
 
 # The memory pressure fixture starts Dropbear and workers from one probe.
 manifest oom-test
-trusted file 0755:0:0 /sbin/init build/utils/sbin/oompressure-guest
-trusted file 0755:0:0 /bin/oompressure build/utils/sbin/oompressure-guest
+trusted file 0755:0:0 /sbin/init build/tests/oompressure-guest
+trusted file 0755:0:0 /bin/oompressure build/tests/oompressure-guest
 trusted file 0755:0:0 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
 sentinel /sbin/init 0755:0:0
 init oompressure-guest

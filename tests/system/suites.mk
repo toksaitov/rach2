@@ -1882,14 +1882,16 @@ $(IMAGES_DIR)/ssh-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MA
 
 # The pressure case boots a small, writable RAM root with a dedicated init
 # and Dropbear, so it can measure the available frames and still reach PID 1.
-$(ARCH_BUILD)/utils/sbin/oompressure-guest: tests/cases/machine/oompressure_guest.c $(LIBC_STAMP)
+# The init is built under tests/, since the utilities' build removes what it
+# does not know from utils/sbin/.
+$(ARCH_BUILD)/tests/oompressure-guest: tests/cases/machine/oompressure_guest.c $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
 	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
 	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
 
 $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
-                             $(ARCH_BUILD)/utils/sbin/oompressure-guest $(DROPBEAR_BIN) \
+                             $(ARCH_BUILD)/tests/oompressure-guest $(DROPBEAR_BIN) \
                              | preflight krffs
 	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
 
@@ -2441,10 +2443,11 @@ $(ETUDE_SCENARIO_DISK): krffs/manifests/etude-scenario.manifest $(MKDISK) \
 # tunnel taken, refused, lost and chosen, and a session kept through lost,
 # replaced and ended connections. It is the case of tests/cases/host.rdp.json,
 # which etude runs. rdp/Makefile builds the programs, and with them the pinned
-# FreeRDP.
+# FreeRDP, for the host, whose name ARCH gives there: OpenH264's Makefile reads
+# ARCH as its own and would build for Rach2's i686.
 RDP_PROGRAMS = $(addprefix build/rdp/,rdpd rdp-cred rdp-session rdp-connection rdp-udp rdp-probe rdp-relay)
 $(call together,$(RDP_PROGRAMS)): ask-the-sub-make | preflight
-	@$(MAKE) --no-print-directory -C rdp server probe
+	@$(MAKE) --no-print-directory -C rdp ARCH=$$(uname -m) server probe
 build/tests/system/rdp/cases.sh: tests/system/rdp/tcp/cases.sh
 	@mkdir -p $(@D)
 	cp $< $@

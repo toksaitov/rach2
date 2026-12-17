@@ -2053,7 +2053,7 @@ COLLECTION_TOOLS = build/tests/cases/host/host_checks_scenario \
 # the init of each RAM root of its own (tests/system/suites.mk) and the OOM
 # pressure case's.
 COLLECTION_GUESTS = build/tests/cases/assign/edu build/x86_64/tests/kvm/svm-entry \
-    build/tests/kvm/rach2-init $(SOLE_GUESTS) $(ARCH_BUILD)/utils/sbin/oompressure-guest
+    build/tests/kvm/rach2-init $(SOLE_GUESTS) $(ARCH_BUILD)/tests/oompressure-guest
 ifeq ($(OS),Windows_NT)
 # Native link outputs depend on the wrapper that publishes their stable paths.
 $(HOST_TOOLS) $(filter-out $(ARCH_BUILD)/tests/cases/host/image-channel-fixture \
