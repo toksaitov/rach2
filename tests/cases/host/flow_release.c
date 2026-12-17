@@ -974,10 +974,6 @@ static int setup(struct release *r, struct fixture *f)
     snprintf(path, sizeof(path), "%s/tools/ci/site.sh", r->tree);
     if (!fx_copy(flow_source(f, "tools/ci/site.sh"), path))
         return 0;
-    /* install and commit feed bootwords.sh to the machine's shell. */
-    snprintf(path, sizeof(path), "%s/tools/flow/bootwords.sh", r->tree);
-    if (!fx_copy(flow_source(f, "tools/flow/bootwords.sh"), path))
-        return 0;
     /* windows_clean feeds the tree's winclean.sh to Windows' shell, after
      * the lines of winjob.sh, which hold winjob.c; the claims feed claim.pl
      * to WSL's; bound.pl bounds each; hold.pl holds the release and its
@@ -1055,6 +1051,9 @@ static void run(struct release *r, const struct release_row *spec)
     flow_put(f, "state/wt/build/x86_64/utils/sbin/bootctl", BOOTCTL);
     flow_put(f, "state/wt/tests/system/accept/metal_accept.sh", "# native acceptance fixture\n");
     flow_put(f, "state/wt/tests/graphics/bootscreen.sh", "# boot screen fixture\n");
+    /* install and commit feed the release's own bootwords.sh to the
+     * machine's shell. */
+    flow_copy(f, "tools/flow/bootwords.sh", "state/wt/tools/flow/bootwords.sh");
     flow_put(f, "calls", "");
     flow_put(f, "tree/tools/flow/machines", spec->machines ? spec->machines : "# none\n");
     if (spec->record)
