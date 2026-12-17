@@ -725,15 +725,22 @@ static __inline__ long probe_ftruncate64(int fd, long long len)
 /*
  * The buffer `probe_statfs` fills: KSTATFS_SIZE bytes, the larger of the two
  * structs, with f_type, the magic, the 32-bit word at the start of either.
- * KSTATFS_FILES and KSTATFS_FFREE are the offsets of the 64-bit inode counts.
+ * KSTATFS_BSIZE is the offset of the block size, whose low 32 bits are read,
+ * KSTATFS_BAVAIL that of the 64-bit count of blocks free to a process without
+ * privilege, and KSTATFS_FILES and KSTATFS_FFREE those of the 64-bit inode
+ * counts.
  */
 #define KSTATFS_SIZE 120
 #if defined __x86_64__
-#define KSTATFS_FILES 40
-#define KSTATFS_FFREE 48
+#define KSTATFS_BSIZE  8
+#define KSTATFS_BAVAIL 32
+#define KSTATFS_FILES  40
+#define KSTATFS_FFREE  48
 #else
-#define KSTATFS_FILES 32
-#define KSTATFS_FFREE 40
+#define KSTATFS_BSIZE  4
+#define KSTATFS_BAVAIL 24
+#define KSTATFS_FILES  32
+#define KSTATFS_FFREE  40
 #endif
 
 /**

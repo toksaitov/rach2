@@ -54,7 +54,10 @@
  * list before anything else; a child that drops to uid 1000 with root's group
  * 0 still in that list is in the group of a file owned 1000:0, and the kernel
  * is then right to let it store setgid, which one row forbids. It also
- * needs a writable directory to work in, and `/suidhelper` to exec. The
+ * needs a writable directory to work in, on a file system with ROOM_BYTES
+ * free to a process without privilege, since the uid-1000 child's write that
+ * grows a file takes a block ext2 does not give it from the reserved ones,
+ * and `/suidhelper` to exec. A failed run removes its fixtures too. The
  * fixtures are made in the working directory, and the optional first argument
  * names one to enter first, so the same rows run on the boot root, on an ext2
  * root and inside a mounted volume.
@@ -135,6 +138,11 @@ static u32 user;
  * larger than the child's own 8-byte write. */
 #define FILL_BYTES 64
 
+/* What the fixtures take, with room to spare: some 22 blocks of 4 KiB, one
+ * for each of the sixteen files with bytes and the two directories, and the
+ * rest for the helper's copy. */
+#define ROOM_BYTES (128u * 1024u)
+
 /** The length of the string `s`. */
 static u32 slen(const char *s)
 {
@@ -194,6 +202,7 @@ static void puto(u32 v)
 enum {
     ENTER_DIR,
     EMPTY_GROUPS,
+    ROOM,
     MINT_GROW,
     CLOSE_GROW,
     MINT_BLOCKER,
@@ -308,6 +317,7 @@ static const struct {
 } checks[CHECKS] = {
     {"enter-dir", "enter the directory named on the command line"},
     {"empty-groups", "empty the supplementary group list"},
+    {"room", "the KiB free to an unprivileged user are fewer than the fixtures need"},
     {"mint-grow", "mint the relocation fixture"},
     {"close-grow", "close the relocation fixture"},
     {"mint-blocker", "mint the blocker behind it"},
@@ -499,9 +509,34 @@ static void report_at(int check, const char *why)
     report_end();
 }
 
+/* Whether the probe has begun to make its fixtures, so that a name it finds
+ * is its own. */
+static int minting;
+
+/** Remove whatever fixtures a failed run has made, in the process that made
+ * them; a name that is not there is no failure. */
+static void sweep(void)
+{
+    static const char *const files[] = {
+        GROW,    BLOCKER, ROOTSUID, CHOWNED, NOCHG,    INPLACE, TRUNCME, CREATME, SGIDX,
+        SGIDNOX, PLAIN,   FCHOWNED, FSGIDX,  FSGIDNOX, FNOCHG,  GIVEGRP, REFUSED, SGID0,
+    };
+    int i;
+
+    if (!minting || report_getpid() != report_owner) {
+        return;
+    }
+    for (i = 0; i < (int)(sizeof(files) / sizeof(files[0])); i++) {
+        syscall3(SYS_UNLINK, (long)files[i], 0, 0);
+    }
+    syscall3(SYS_RMDIR, (long)DIRSUID, 0, 0);
+    syscall3(SYS_RMDIR, (long)FDIRSUID, 0, 0);
+}
+
 /** End the process at the failed step `step`, a check's or one inside the
  * check after the last that held: a child tells its parent which check
- * failed, and the process that began the report reports it. Exits 1. */
+ * failed, and the process that began the report reports it and removes the
+ * fixtures. Exits 1. */
 static void stop(const char *step)
 {
     int i = child_step != 0 ? -1 : find(step);
@@ -513,6 +548,7 @@ static void stop(const char *step)
         syscall3(SYS_WRITE, child_fd, (long)&i, (int)sizeof(i));
     }
     report_at(i, child_step != 0 ? child_step : step);
+    sweep();
     syscall1(SYS_EXIT, 1);
 }
 
@@ -588,6 +624,27 @@ static void want_mode(const char *step, const char *path, u32 mode)
         puto(mode);
         puts_(")\n");
         stop(step);
+    }
+    held(step);
+}
+
+/** Fail unless the working directory's file system has ROOM_BYTES free to a
+ * process without privilege; the answer printed is the KiB it has. */
+static void want_room(void)
+{
+    static unsigned long st[KSTATFS_SIZE / sizeof(unsigned long)];
+    const char *step = checks[ROOM].text;
+    unsigned long long blocks;
+    u32 block;
+    long rc = probe_statfs(".", st);
+
+    if (rc != 0) {
+        fail("statfs of the working directory", (int)rc);
+    }
+    block = *(u32 *)((char *)st + KSTATFS_BSIZE);
+    blocks = *(unsigned long long *)((char *)st + KSTATFS_BAVAIL);
+    if (blocks < ROOM_BYTES && (u32)blocks * (block / 512u) < ROOM_BYTES / 512u) {
+        fail(step, (int)((u32)blocks * (block / 512u) / 2u));
     }
     held(step);
 }
@@ -1110,7 +1167,9 @@ void probe_main(unsigned long *sp)
     } else {
         skip_why[EMPTY_GROUPS] = "not started as root";
     }
+    want_room();
 
+    minting = 1;
     fd = syscall3(SYS_CREAT, (long)GROW, 0644, 0);
     want_ok("mint the relocation fixture", fd);
     want_eq("close the relocation fixture", syscall3(SYS_CLOSE, fd, 0, 0), 0);

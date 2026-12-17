@@ -3107,6 +3107,7 @@
       "assertions": [
         {"assertion_id": "enter-dir", "checks": "Chdir enters the directory the argument names.", "source": "program"},
         {"assertion_id": "empty-groups", "checks": "Root empties its supplementary group list.", "source": "program"},
+        {"assertion_id": "room", "checks": "Statfs of the working directory gives 128 KiB free to a process without privilege.", "source": "program"},
         {"assertion_id": "mint-grow", "checks": "Creat makes mp_grow.", "source": "program"},
         {"assertion_id": "close-grow", "checks": "Mp_grow closes.", "source": "program"},
         {"assertion_id": "mint-blocker", "checks": "Creat makes mp_block behind it.", "source": "program"},

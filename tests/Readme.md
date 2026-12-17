@@ -79,7 +79,7 @@ Ten probes also run on an installed root, as `tests/run selfbuild-ext2` runs the
 * `dnstest` needs `/etc/hosts`, or `/hosts` where `/etc/hosts` does not exist, to list `127.0.0.1 localhost`, `10.0.2.2 gateway`, `10.0.2.3 dns` and `10.0.2.15 rach2`. With `--live` it also needs working DNS.
 * `devprobe` needs `/dev/console` as descriptor 0, its executable named `devprobe`, and the VGA framebuffer with no other owner; `/devprobe < /dev/console` gives a login shell's run that.
 * `orphanprobe` must be the kernel's init process, which `exec /orphanprobe` at the debug shell of a boot with `rach2.rescue` makes it; a process started over SSH cannot be.
-* `modeprobe` needs `/suidhelper`, root, and a writable working directory for its `mp_*` files. An argument gives the directory whose file system it tests.
+* `modeprobe` needs `/suidhelper`, root, and a writable working directory for its `mp_*` files, with 128 KiB free to a process without privilege, which ext2's reserved blocks are not. It removes its files when it fails too. An argument gives the directory whose file system it tests.
 
 On an installed machine that is already up, such as the Lenovo, `etude run native` runs a probe as a case of its own over SSH, as [etude's Readme](../tools/etude/Readme.md#use) says.
 
