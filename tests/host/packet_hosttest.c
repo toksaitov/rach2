@@ -1362,12 +1362,15 @@ static void test_source_on(void)
  * datagram goes onto the loopback backlog from 127.0.0.1 and reaches no
  * driver, and so does one from 127.0.0.1 that names no card, which `lo`
  * holds; the backlog's drain delivers neither, since no member waits. One
- * from 127.0.0.1 by a card is EINVAL.
+ * from 127.0.0.1 by a card is EINVAL. A connect from 127.0.0.1 to the
+ * group by `lo` keeps that source (`net_addr_source`), and one by a card is
+ * EINVAL.
  */
 static void test_tx_group_lo(void)
 {
     static uint8_t data[8];
     uint32_t group = 0xEF010203u, loop = 0x7F000001u;
+    net_addr_t from;
 
     reset();
     tx_answer = NETDEV_TX_OK;
@@ -1387,6 +1390,10 @@ static void test_tx_group_lo(void)
           ip_tx_opts(loop, group, IP_PROTO_UDP, data, sizeof(data), 1, IP_PMTUDISC_WANT,
                      the_iface.index) == -EINVAL &&
               tx_frames == 0 && the_lo.tx_packets == 2);
+    CHECK("a connect from 127.0.0.1 to the group by lo keeps that source",
+          net_addr_source(net_addr4(loop), net_addr4(group), 7, &from) == 0 && from.v4 == loop);
+    CHECK("and one by a card is EINVAL",
+          net_addr_source(net_addr4(loop), net_addr4(group), the_iface.index, &from) == -EINVAL);
     ip_loop_drain_from(IP_LOOP_FROM_TICK);
     CHECK("and the drain delivers neither",
           the_lo.rx_packets == 2 && to_udp == 0 && to_raw == 0 && !ip_loop_pending());
