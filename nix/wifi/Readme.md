@@ -23,9 +23,11 @@ The Wi-Fi window, [rach2-wifi(1)](../../man/man1/rach2-wifi.1), opens from the t
 
 ## Design
 
-The service runs NixOS's `wpa_supplicant` from the pinned nixpkgs as `wpa_supplicant -D nl80211 -i wlan0 -c OWN -I THEIRS`. It does not use NixOS's `networking.wireless` for three reasons. That module waits for udev's device unit of `wlan0`, and the kernel creates `wlan0` itself at boot. It runs the daemon in a sandbox of bind mounts and system call filters. It also gives the file of networks added at run time mode 0664, which every user can read. When the partition is missing or does not mount, the service logs `rach2-wifi: ...: not readable` and runs with this system's networks alone. When the daemon ends, systemd starts it again 10 s later.
+The service runs `wpa_supplicant` from the pinned nixpkgs as `wpa_supplicant -D nl80211 -i wlan0 -c OWN -I THEIRS`. It does not use NixOS's `networking.wireless` for three reasons. That module waits for udev's device unit of `wlan0`, and the kernel creates `wlan0` itself at boot. It runs the daemon in a sandbox of bind mounts and system call filters. It also gives the file of networks added at run time mode 0664, which every user can read. When the partition is missing or does not mount, the service logs `rach2-wifi: ...: not readable` and runs with this system's networks alone. When the daemon ends, systemd starts it again 10 s later.
 
 The radio is the Lenovo's QCA9565 under [Rach2's ath9k](../../rach2/sys/network/driver/ath9k/Readme.md), built into the kernel. The chip has no firmware and the kernel loads no regulatory database, so the system needs no firmware package.
+
+The module changes one condition of nixpkgs' wpa_supplicant 2.12, which would otherwise stop trying when it selects again the access point that just failed; [vendor/hostap](../../vendor/hostap/Readme.md#local-changes) has the reason and the same change as a patch.
 
 NixOS's wpa_supplicant 2.12 is the GNU root's version, built with more of its options: P2P, AP, mesh, TDLS, fast transition, WNM, Hotspot 2.0, D-Bus and smart cards. Rach2's nl80211 offers a station alone, so wpa_supplicant leaves P2P, AP and mesh off. The kernel refuses three requests that wpa_supplicant makes and does without: the PMKSA flush, the signal monitor that bgscan asks for, so bgscan scans on its timer alone, and rekey offload.
 
