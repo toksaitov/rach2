@@ -266,7 +266,7 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 #define BIG_SECTORS    (BCACHE_BUFFERS * 8u + 8u) /* enough blocks to fill it */
 
 static unsigned char image_small[FAKE_SECTORS * 512];
-#define WIDE_BLOCKS  320u /* more than one sync batch of 128 */
+#define WIDE_BLOCKS  320u /* more than a sync gathers at once without heap room */
 #define WIDE_SECTORS (WIDE_BLOCKS * 8u)
 static unsigned char image_wide[WIDE_SECTORS * 512];
 static unsigned char image_big[BIG_SECTORS * 512];
