@@ -105,7 +105,7 @@ The images are written under `build/images/`, or `build/x86_64/images/` for x86-
 | `fuse-test`, `fuse-cache-test`, `fuse-io-test`, `fuse-uring-test` | the RAM roots of `fuse` | `fuse-guest`, `fuse-cache-guest`, `fuse-io-guest` or `fuse-uring-guest` as `/sbin/init` |
 | `virtiofs-test`, `virtiofs-write-test`, `virtiofs-store-test` | the RAM roots of `virtiofs` | `virtiofs-guest`, `virtiofs-write-guest` or `virtiofs-store-guest` as `/sbin/init` |
 | `containers-test` | the RAM root of `containers` | `containers-guest` as `/sbin/init`, runc, and the containers' root with `containers-probe` |
-| `oom-test` | the RAM root of `machine.memory.oom-two-users` | `oompressure-guest` as `/sbin/init` and as the accounts' shell, and Dropbear |
+| `oom-test` | the RAM root of `machine.memory.oom-two-users` and `machine.memory.memprobe-64` | `oompressure-guest` as `/sbin/init` and as the accounts' shell, Dropbear, and `memprobe` |
 | `login-test-strict`, `login-test-shell` | the two RAM roots of `login` | one system, with `init-login` or `init-shell`, and no `/bin/login` |
 | `krffsvol-test` | the volume of `krffsmount` and `krffscheck` | three files, one in a directory |
 | `loopimg-test` | `loopdev`'s loop image, and the KRFFS partition of `metal`'s stick | two files |

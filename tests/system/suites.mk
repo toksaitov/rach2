@@ -1882,6 +1882,8 @@ $(IMAGES_DIR)/ssh-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MA
 
 # The pressure case boots a small, writable RAM root with a dedicated init
 # and Dropbear, so it can measure the available frames and still reach PID 1.
+# memprobe-64 runs /memprobe on it from the debug shell, since the larger test
+# image would leave its 64 MiB machine too little to fill.
 # The init is built in utils/sbin/test/, as those of SOLE_GUESTS are, since the
 # utilities' build removes each file of utils/sbin/ that it does not make.
 $(ARCH_BUILD)/utils/sbin/test/oompressure-guest: tests/cases/machine/oompressure_guest.c $(LIBC_STAMP)
@@ -1892,7 +1894,7 @@ $(ARCH_BUILD)/utils/sbin/test/oompressure-guest: tests/cases/machine/oompressure
 
 $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
                              $(ARCH_BUILD)/utils/sbin/test/oompressure-guest $(DROPBEAR_BIN) \
-                             | preflight krffs
+                             $(ARCH_BUILD)/tests/memprobe | preflight krffs
 	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
 
 # `tests/run cgroup2`: the cgroup v2 hierarchy from process 1 of a machine of
