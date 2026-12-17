@@ -14,7 +14,13 @@ import sys
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gio, GLib, Gtk  # noqa: E402
+from gi.repository import GLib  # noqa: E402
+
+# The name the compositor and the panel know the window by, that of its menu
+# entry, before GTK takes one from the path of the script, which on the NixOS
+# system is a file of the store.
+GLib.set_prgname("rach2-wifi")
+from gi.repository import Gio, Gtk  # noqa: E402
 
 # A line of `wifi scan`: the name, its signal, its channel and its protection.
 LINE = re.compile(r"^(.*?)\s+(-?\d+) dBm\s+(\d+)\s\s(.*)$")
@@ -291,8 +297,7 @@ class Window(Gtk.Window):
             line = text.partition("\n")[0]
             m = re.fullmatch(r"(?:wifi: )?connected to (.+)", line)
             self.current = m.group(1) if m else None
-            line = say(line)
-            self.status.set_text(line[:1].upper() + line[1:] if line else tr("No answer"))
+            self.status.set_text(say(line) or tr("No answer"))
             self.mark()
         self.call("Status", None, done, 30)
 
