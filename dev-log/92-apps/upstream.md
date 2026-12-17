@@ -474,3 +474,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `nix/desktop/wlroots-mode-clients.patch`, upstream's own change, which the overlay in `nix/desktop/default.nix` gives labwc.
 * Status: fixed upstream in 0.20.3 of 2026-12-15, by 40640950a641.
 * Next: drop the patch when nixpkgs' pin has wlroots 0.20.3.
+
+## passt repeats fast retransmit without ACK progress
+
+* Project: passt 2026_07_16.090d739, upstream tag `2026_07_16.090d739`, from the testing host's Nix store.
+* Fails: repeated batches of duplicate ACKs can each cause another resend of the same data. In `tcp.c:2007-2012`, `tcp_data_from_tap()` checks for equal ACK and window values in an input batch. At `tcp.c:2085-2093` it rewinds to the last ACK it accepted and sends from there, without tracking whether it already fast retransmitted at that ACK. [Source at 090d739](https://passt.top/passt/tree/tcp.c?id=090d739#n2002).
+* Found: 2026-12-17 on the testing host, in milestone 92, while tracing parallel HTTPS downloads from Rach2 and Linux on QEMU's e1000 card.
+* Reproduction: attach passt to QEMU's stream backend with `e1000` and MSS 1,460. Run ten rounds of twenty concurrent downloads as in issue #6417. The card trace shows bursts starting at the same cumulative ACK, and data from these bursts still arriving after a newer ACK crossed the card.
+* Evidence: `dev-log/92-apps/firefox-network.md` records the two captures and their first affected connections. The later copies and ACKs show the order at the card. The captures leave open the time at which passt processed each ACK and the path that queued each burst. [Rach2 comparison](https://github.com/toksaitov/rach2/issues/6417#issuecomment-7792817870), [upstream issue 224](https://bugs.passt.top/show_bug.cgi?id=224).
+* Rach2: the Linux comparison reproduced the symptom, and the manager removed it from the release's blockers. The separate receive-ring change is tracked in [issue #6418](https://github.com/toksaitov/rach2/issues/6418).
+* Status: fixed upstream in 2026_12_04.a39d958 by `2ac075a62864`, which limits fast retransmit to once without ACK progress. [Upstream fix](https://passt.top/passt/commit/?id=2ac075a62864822f109b766fd474eeb9274d7431).
+* Next: measure the same workload with the fixed version when updating the testing host's passt.
+
+## QEMU's e1000 keeps missed packets in the counter after a read
+
+* Project: QEMU 10.2.1, testing host package `1:10.2.1+ds-1ubuntu3.4`.
+* Fails: reading the missed-packet register `MPC` leaves its value in place. `hw/net/e1000.c` assigns it to `mac_readreg()` through the range `CRCERRS ... MPC`, so Linux adds the same missed packets again at each statistics update. [QEMU register reads](https://github.com/qemu/qemu/blob/v10.2.1/hw/net/e1000.c#L1157-L1166), [Linux's accumulation](https://github.com/torvalds/linux/blob/v6.18/drivers/net/ethernet/intel/e1000/e1000_main.c#L3395-L3398).
+* Found: 2026-12-17 on the testing host, in milestone 92, while reading Linux's receive counters in the passt comparison.
+* Reproduction: run the ten-round e1000 comparison on Linux as in issue #6417. The interface reported 289,008 additional `rx_missed_errors` while the capture held 88,937 frames in both directions.
+* Evidence: `dev-log/92-apps/firefox-network.md` records the Linux run and the counter's source. A separate batch with overrun tracing saw zero overruns and no increase in the counter.
+* Rach2: the comparison gives the captured TCP counts and the reported Linux counter. Rach2's driver counts the card's overrun notifications through `ICR`.
+* Status: unreported.
+* Next: check current QEMU and read `MPC` twice after an overrun with the network idle before reporting it.
