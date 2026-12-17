@@ -30,6 +30,7 @@
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../timer.h"
+#include "../../idle_timer.h"
 
 /**
  * The words are summed four bytes a turn into a 32-bit accumulator, which
@@ -269,17 +270,26 @@ static uint8_t ip_hold_frag_buf[ETH_MTU];
  * ip_finish_output cuts what the route's MTU no longer passes, unless it may
  * not be cut, its sender having forbidden fragments or it being forwarded
  * with DF, when it is dropped, counted in FragFails and answered with
- * fragmentation needed, as Linux's ip_fragment answers it. A
- * slot is free when its length is 0, or once its datagram has waited longer
- * than any reply takes, IP_HOLD_TICKS, three seconds; `since` is the tick
- * the datagram was put in. A held datagram is a copy on the heap, its
- * header included, freed when it leaves or is dropped. */
-#define IP_HOLD_SLOTS 64
-#define IP_HOLD_TICKS MS_TO_TICKS(3000)
+ * fragmentation needed, as Linux's ip_fragment answers it. A held datagram
+ * is a copy on the heap, its header included, freed when it leaves or is
+ * dropped; a slot is free when its length is 0.
+ *
+ * The datagrams that wait for one hop share its search, which each of their
+ * slots has a copy of, so that the search goes on while any of them waits:
+ * the requests sent, IP_HOLD_PROBES at most, IP_HOLD_STEP ticks apart,
+ * Linux's mcast_solicit and retrans_time, and the tick of its next step.
+ * When no answer came to the last request, the search has failed, and
+ * `ip_hold_tick` drops every datagram that waited for it and tells its
+ * source. */
+#define IP_HOLD_SLOTS  64
+#define IP_HOLD_PROBES 3
+#define IP_HOLD_STEP   MS_TO_TICKS(1000)
 static struct ip_hold {
     struct netdev *out;
     uint32_t hop;
-    uint32_t since;
+    uint32_t since; /* the tick it was put in */
+    uint32_t due;   /* the tick of its search's next step */
+    uint8_t probes; /* the requests its search has sent */
     uint16_t len;
     uint32_t mtu; /* the most its fragments may be, 0 when it may not be cut */
     uint8_t *datagram;
@@ -296,15 +306,30 @@ static void ip_hold_free(struct ip_hold *h)
     h->len = 0;
 }
 
+/** The slot of a datagram that waits for `hop` on `out`, whose search is
+ * every such datagram's, or NULL when none waits. */
+static struct ip_hold *ip_hold_of(const struct netdev *out, uint32_t hop)
+{
+    int i;
+
+    for (i = 0; i < IP_HOLD_SLOTS; i++) {
+        if (ip_hold[i].len != 0 && ip_hold[i].out == out && ip_hold[i].hop == hop) {
+            return &ip_hold[i];
+        }
+    }
+    return 0;
+}
+
 /**
  * Keep the datagram of the IP header `hdr`, of the length its IHL gives,
- * and `plen` bytes at `payload`
- * for `hop` on `out`, in a free slot, or in place of the one held longest
- * when none is free; `mtu` is the most its fragments may be when it leaves,
- * or 0 for one that may not be cut. A datagram put out of its slot
- * counts in `arp_stats`: as `res_failed` when it was past its wait, as
- * `unres_discards` when it was not. A datagram no memory holds is dropped,
- * as a send promises no delivery.
+ * and `plen` bytes at `payload` for `hop` on `out`, in a free slot, or in
+ * place of the one held longest when none is free, which counts in
+ * `arp_stats` as `unres_discards`; `mtu` is the most its fragments may be
+ * when it leaves, or 0 for one that may not be cut. The first datagram to
+ * wait for `hop` starts its search with an ARP request, and a later one
+ * joins the search under way and asks nothing, as Linux's
+ * __neigh_event_send does. A datagram no memory holds is dropped, as a send
+ * promises no delivery.
  */
 static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
                         const uint8_t *payload, uint16_t plen, uint32_t mtu)
@@ -312,14 +337,20 @@ static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
     uint16_t hlen = (uint16_t)((hdr[0] & 0x0F) * 4);
     uint16_t len = (uint16_t)(hlen + plen);
     uint8_t *copy = kmalloc(len);
-
+    const struct ip_hold *search = ip_hold_of(out, hop);
+    uint32_t now = (uint32_t)kernel_ticks, due = search ? search->due : now + IP_HOLD_STEP;
+    uint8_t probes = search ? search->probes : 1;
     struct ip_hold *h = &ip_hold[0];
     int i;
 
+    if (!copy) {
+        net_mib.ip_out_discards++;
+        return;
+    }
     for (i = 0; i < IP_HOLD_SLOTS; i++) {
         struct ip_hold *c = &ip_hold[i];
 
-        if (c->len == 0 || ((uint32_t)kernel_ticks - c->since) > IP_HOLD_TICKS) {
+        if (c->len == 0) {
             h = c;
             break;
         }
@@ -327,24 +358,23 @@ static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
             h = c;
         }
     }
-    if (h->len != 0 && ((uint32_t)kernel_ticks - h->since) > IP_HOLD_TICKS) {
-        arp_stats.res_failed++;
-    } else if (h->len != 0) {
+    if (h->len != 0) {
         arp_stats.unres_discards++;
     }
     ip_hold_free(h);
-    if (!copy) {
-        net_mib.ip_out_discards++;
-        return;
-    }
     k_memcpy(copy, hdr, hlen);
     k_memcpy(copy + hlen, payload, plen);
     h->out = out;
     h->hop = hop;
-    h->since = (uint32_t)kernel_ticks;
+    h->since = now;
+    h->due = due;
+    h->probes = probes;
     h->len = len;
     h->mtu = mtu;
     h->datagram = copy;
+    if (!search) {
+        arp_request(out, hop);
+    }
 }
 
 /** Send the held datagram `h`, taken out of its slot, by `nd` to `mac`, as
@@ -383,11 +413,77 @@ void ip_hold_resolved(struct netdev *nd, uint32_t hop, const uint8_t *mac)
         }
         ip_hold[i].datagram = 0;
         ip_hold[i].len = 0;
-        if ((uint32_t)kernel_ticks - h.since <= IP_HOLD_TICKS) {
-            ip_hold_send(nd, mac, &h);
-        }
+        ip_hold_send(nd, mac, &h);
         kfree(h.datagram);
     }
+}
+
+/**
+ * The search for `hop` on `out` has failed: drop each datagram that waited
+ * for it and answer it with a host unreachable, in the network namespace of
+ * `out`, as Linux's arp_error_report does through ipv4_link_failure. Each
+ * leaves its slot first, since the error about one forwarded may itself be
+ * held.
+ */
+static void ip_hold_fail(struct netdev *out, uint32_t hop)
+{
+    const struct netns *was = ip_ns;
+    struct ip_hold *h;
+
+    arp_stats.res_failed++;
+    ip_ns = out->ns;
+    while ((h = ip_hold_of(out, hop)) != 0 && h->probes >= IP_HOLD_PROBES) {
+        uint8_t *datagram = h->datagram;
+        uint16_t len = h->len;
+
+        h->datagram = 0;
+        h->len = 0;
+        icmp_unreachable(datagram, len, ICMP_HOST_UNREACH);
+        kfree(datagram);
+    }
+    ip_ns = was;
+}
+
+/** A step moves the search in every slot that has a copy of it, so that the
+ * slots after the first find it done. */
+void ip_hold_tick(void)
+{
+    uint32_t now = (uint32_t)kernel_ticks;
+    int i, j;
+
+    for (i = 0; i < IP_HOLD_SLOTS; i++) {
+        struct netdev *out = ip_hold[i].out;
+        uint32_t hop = ip_hold[i].hop;
+
+        if (ip_hold[i].len == 0 || (int32_t)(now - ip_hold[i].due) < 0) {
+            continue;
+        }
+        if (ip_hold[i].probes >= IP_HOLD_PROBES) {
+            ip_hold_fail(out, hop);
+            continue;
+        }
+        for (j = i; j < IP_HOLD_SLOTS; j++) {
+            if (ip_hold[j].len != 0 && ip_hold[j].out == out && ip_hold[j].hop == hop) {
+                ip_hold[j].probes++;
+                ip_hold[j].due = now + IP_HOLD_STEP;
+            }
+        }
+        arp_request(out, hop);
+    }
+}
+
+/** Return the next service deadline for the stopped idle tick. */
+uint32_t ip_hold_idle_ticks(void)
+{
+    uint32_t wait = TICK_HZ, now = (uint32_t)kernel_ticks;
+    int i;
+
+    for (i = 0; i < IP_HOLD_SLOTS; i++) {
+        if (ip_hold[i].len != 0) {
+            IDLE_TIMER_MIN(wait, ip_hold[i].due, now);
+        }
+    }
+    return wait;
 }
 
 void ip_hold_forget(struct netdev *nd)
@@ -688,8 +784,8 @@ static void ip_header(uint8_t *buf, uint16_t total_len, uint16_t id, uint16_t fr
  * Hand the datagram of `len` bytes at `buf`, at most `out`'s MTU, to `out`,
  * toward `route_ip`: to the all-ones station address for a broadcast to
  * `dst_ip` or on an interface of IP datagrams (`l3`), which has no ARP, else
- * to the next hop's from ARP. On a miss the datagram is held and an ARP
- * request goes out; `mtu` is the most its fragments may be should the
+ * to the next hop's from ARP. On a miss the datagram is held while ARP
+ * searches for it; `mtu` is the most its fragments may be should the
  * card's MTU fall below it while it waits, or 0 when it may not be cut
  * (`ip_hold_put`). Returns 0, -EMSGSIZE or -ENOBUFS, as
  * `ip_tx_opts` says.
@@ -707,7 +803,6 @@ static int ip_emit(struct netdev *out, uint32_t route_ip, uint32_t dst_ip, const
         to = all_ones;
     } else if (!arp_lookup(out, route_ip, dst_mac)) {
         ip_hold_put(out, route_ip, buf, buf + hlen, (uint16_t)(len - hlen), mtu);
-        arp_request(out, route_ip);
         return 0;
     }
     sent = ethernet_tx(out, to, ETH_TYPE_IP, buf, len);
@@ -802,8 +897,7 @@ static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t 
  * Send the `plen` bytes at `payload` in fragments of at most `mtu` bytes
  * each by `out`, as `ip_tx_opts` says, to the all-ones station address for
  * a broadcast or on an interface of IP datagrams, else to the next hop's
- * from ARP. On a miss the datagram is held whole and an ARP request goes
- * out.
+ * from ARP. On a miss the datagram is held whole while ARP searches for it.
  */
 static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint32_t dst_ip,
                        uint8_t proto, const uint8_t *payload, uint16_t plen, uint8_t ttl,
@@ -818,7 +912,6 @@ static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint
     }
     if (!arp_lookup(out, route_ip, mac)) {
         ip_hold_put(out, route_ip, hdr, payload, plen, mtu);
-        arp_request(out, route_ip);
         return 0;
     }
     return ip_fragment_to(out, mac, hdr, payload, plen, mtu, ip_tx_buf);
@@ -855,7 +948,6 @@ static int ip_out_whole(struct netdev *out, uint32_t hop, const uint8_t *dg, uin
         to = all_ones;
     } else if (!arp_lookup(out, hop, mac)) {
         ip_hold_put(out, hop, dg, dg + hlen, (uint16_t)(len - hlen), mtu);
-        arp_request(out, hop);
         return 0;
     }
     if (dg == ip_tx_buf) {

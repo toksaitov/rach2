@@ -124,9 +124,9 @@ int arp_set(struct netdev *nd, uint32_t ip, const uint8_t *mac, int permanent);
  * What the cache has done, which /proc/net/stat/arp_cache reports: `allocs`
  * counts the mappings stored in a free slot and `destroys` those forgotten
  * or replaced; `lookups` the lookups and `hits` those that found a mapping;
- * `res_failed` the datagrams held for ARP that were past their wait when
- * their slot was taken again, and `unres_discards` those a newer datagram
- * put out of their slot before then; and `table_fulls` the mappings refused
+ * `res_failed` the searches for a next hop that no answer ended
+ * (`ip_hold_tick`), and `unres_discards` the datagrams held for one that a
+ * newer datagram put out of their slot; and `table_fulls` the mappings refused
  * for a cache full of permanent ones.
  */
 struct arp_stats {
