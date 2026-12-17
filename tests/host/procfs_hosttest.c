@@ -23,7 +23,7 @@
  * host-deps: rach2/sys/fs/sysfs.c rach2/sys/drm/drm_sysfs.c
  * host-deps: rach2/sys/evdev_sysfs.c
  * host-deps: rach2/sys/fs/name.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/kirq_none.c tests/host/compat/bkl_none.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
@@ -482,6 +482,13 @@ const struct vfs_type vfs_devfs_type, vfs_devpts_type, vfs_procfs_type, vfs_sysf
 uint32_t pts_dev(int id)
 {
     (void)id;
+    return 0;
+}
+
+/** Nor is any device one of an instance's. */
+int pts_dev_is(uint64_t dev)
+{
+    (void)dev;
     return 0;
 }
 
