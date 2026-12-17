@@ -3,6 +3,8 @@
 # generation's, so that a release, a switch or a return to an older generation
 # changes them with it. configuration.nix is the administrator's: it is copied
 # when there is none, and names the others by their places in /etc/nixos.
+# One that an earlier release wrote, which named the modules of its own
+# sources, has those lines replaced by ./release.nix as the system activates.
 {
   nixpkgs,
   release,
@@ -41,6 +43,27 @@ import ./eval.nix {
   inherit nixpkgs;
   modules = [
     configuration
+    (
+      { pkgs, ... }:
+      {
+        # The earlier file was `imports = [`, a line for each module as a
+        # quoted store path, and `];`; the administrator's other lines stay.
+        system.activationScripts.rach2-configuration = ''
+          c=/etc/nixos/configuration.nix
+          if [ -f $c ] && ! grep -q release\\.nix $c &&
+            grep -Eq '^    "/nix/store/[0-9a-z]{32}-[^"]*"$' $c; then
+            ${pkgs.gawk}/bin/awk '
+              /^    "\/nix\/store\/[0-9a-z]{32}-[^"]*"$/ {
+                if (!done) print "    ./release.nix"
+                done = 1
+                next
+              }
+              { print }' $c > $c.new &&
+              chmod 0644 $c.new && sync && mv $c.new $c
+          fi
+        '';
+      }
+    )
     {
       environment.etc = {
         "nixos/system.nix".source = system;

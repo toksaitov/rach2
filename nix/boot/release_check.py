@@ -795,7 +795,16 @@ class RealRelease(Release):
         return at
 
     def edit(self):
-        self.ask("echo '# by the administrator' >> /etc/nixos/configuration.nix; sync")
+        # The form a release wrote before ./release.nix, its modules' lines in
+        # place of that one, which the next system's activation turns back.
+        said = self.ask(
+            "cd /etc/nixos && awk 'NR == FNR { if (/^    \"\\/nix\\/store\\//) m = m $0 \"\\n\"; next }"
+            " /^    \\.\\/release\\.nix$/ { printf \"%s\", m; next } { print }'"
+            " release.nix configuration.nix > c.new && mv c.new configuration.nix && "
+            "echo '# by the administrator' >> configuration.nix; sync; "
+            "grep -c release.nix configuration.nix; grep -c /nix/store/ configuration.nix")
+        if not said or said.split()[0] != "0" or said.split()[-1] == "0":
+            raise Failed("the configuration did not take the earlier form: " + str(said))
 
     def rebuilds(self, kind):
         said = self.ask("tail -n 1 /etc/nixos/configuration.nix; "
