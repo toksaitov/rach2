@@ -99,6 +99,7 @@ struct net_mib {
     uint32_t icmp_in_msgs;
     uint32_t icmp_in_errors; /* shorter than an ICMP header */
     uint32_t icmp_in_dest_unreachs;
+    uint32_t icmp_in_time_excds;
     uint32_t icmp_in_echos;
     uint32_t icmp_in_echo_reps;
     uint32_t icmp_out_msgs;
@@ -121,7 +122,8 @@ struct net_mib {
      * will read, by a close with data unread and by the timeouts, the
      * connections that skipped TIME_WAIT for a full table of them, the
      * challenge acknowledgements of
-     * RFC 5961 sent, the SYNs challenged, the answers of a handshake not
+     * RFC 5961 sent, the SYNs challenged, the SYNs and SYN-ACKs sent
+     * again, which RetransSegs counts too, the answers of a handshake not
      * yet ended, of a segment outside the receive window, of one to a
      * connection in TIME_WAIT and of a challenge held back by
      * TCP_INVALID_RATELIMIT, the keepalive probes sent, and
@@ -139,6 +141,7 @@ struct net_mib {
     uint32_t tcp_time_wait_overflow;
     uint32_t tcp_challenge_ack;
     uint32_t tcp_syn_challenge;
+    uint32_t tcp_syn_retrans;
     uint32_t tcp_ack_skipped_syn_recv;
     uint32_t tcp_ack_skipped_seq;
     uint32_t tcp_ack_skipped_time_wait;

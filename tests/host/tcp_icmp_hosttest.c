@@ -18,7 +18,9 @@
  * at once. An established connection keeps going and only records the
  * error for a later timeout to report. An error whose sequence is not
  * between the oldest unacknowledged and the next is ignored, since any host
- * can forge one.
+ * can forge one. The same error ends a connect when this machine's own
+ * search for the peer's station address fails (`ip_hold_tick`), some three
+ * seconds after the SYN, which has been sent again meanwhile.
  *
  * `tcp.c` is included, as in `tcp_reset_hosttest.c`, with the layer under it
  * replaced by a recorder of every segment `ip_tx` would have sent and the
@@ -445,6 +447,50 @@ static void test_syn_sent(void)
 }
 
 /**
+ * A SYN whose peer's station address is not found: it is sent again after a
+ * second, counted in RetransSegs and TCPSynRetrans, and the host unreachable
+ * this machine makes at the third second ends the open, so that no SYN
+ * follows. A FIN sent again counts in RetransSegs alone.
+ */
+static void test_no_neighbour(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t iss, syns = net_mib.tcp_syn_retrans, all = net_mib.tcp_retrans_segs;
+    unsigned i;
+
+    reset_all();
+    conn = start_open(&sock, &iss);
+    for (i = 0; i < 2 * TICK_HZ; i++) {
+        kernel_ticks++;
+        tcp_tick();
+    }
+    CHECK("an unanswered SYN is sent again",
+          n_segs == 1 && segs[0].flags == F_SYN && segs[0].seq == iss);
+    CHECK("counted in TCPSynRetrans and RetransSegs",
+          net_mib.tcp_syn_retrans == syns + 1 && net_mib.tcp_retrans_segs == all + 1);
+    tcp_icmp_error(net_addr4(SELF), SELF_PORT, net_addr4(PEER), PEER_PORT, iss, EHOSTUNREACH);
+    CHECK("the failed search ends the open with EHOSTUNREACH",
+          conn->state == TCP_CLOSED && conn->so_error == EHOSTUNREACH);
+    tcp_close(&sock);
+
+    reset_all();
+    conn = open_conn(&sock, 5000);
+    CHECK("the connection is established", conn && conn->state == TCP_ESTABLISHED);
+    syns = net_mib.tcp_syn_retrans;
+    all = net_mib.tcp_retrans_segs;
+    (void)tcp_shutdown(&sock, 0, 1);
+    for (i = 0; i < 2 * TICK_HZ; i++) {
+        kernel_ticks++;
+        tcp_tick();
+    }
+    CHECK("a FIN sent again counts in RetransSegs alone",
+          net_mib.tcp_retrans_segs > all && net_mib.tcp_syn_retrans == syns);
+    tcp_close(&sock);
+    reset_all();
+}
+
+/**
  * An established connection keeps going after an error about a segment in
  * flight and records it as its soft error, which a timeout reports in place
  * of ETIMEDOUT; an acknowledgement of new data clears it. An error about a
@@ -522,6 +568,7 @@ static void test_ipv6(void)
 int main(void)
 {
     test_syn_sent();
+    test_no_neighbour();
     test_established();
     test_ipv6();
     if (fails == 0) {

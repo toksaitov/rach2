@@ -6789,11 +6789,12 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
     ap_mib(t, m->ip_frag_oks);
     ap_mib(t, m->ip_frag_fails);
     ap_mib(t, m->ip_frag_creates);
-    ap_str(t, "\nIcmp: InMsgs InErrors InDestUnreachs InEchos InEchoReps OutMsgs"
-              " OutDestUnreachs OutEchos OutEchoReps\nIcmp:");
+    ap_str(t, "\nIcmp: InMsgs InErrors InDestUnreachs InTimeExcds InEchos InEchoReps"
+              " OutMsgs OutDestUnreachs OutEchos OutEchoReps\nIcmp:");
     ap_mib(t, m->icmp_in_msgs);
     ap_mib(t, m->icmp_in_errors);
     ap_mib(t, m->icmp_in_dest_unreachs);
+    ap_mib(t, m->icmp_in_time_excds);
     ap_mib(t, m->icmp_in_echos);
     ap_mib(t, m->icmp_in_echo_reps);
     ap_mib(t, m->icmp_out_msgs);
@@ -6833,10 +6834,10 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
  * sent again, the retransmission timeouts, the connections ended by data no
  * program will read, by a close with data unread and by the timeouts, the
  * connections that skipped TIME_WAIT for a full table of them, the challenge
- * acknowledgements and SYNs challenged, the answers to unacceptable segments
- * held back, the keepalive probes, and the probes of a larger segment lost
- * and taken. Of the IpExt counters, InNoRoutes, the datagrams this machine
- * had no route to forward by.
+ * acknowledgements and SYNs challenged, the SYNs and SYN-ACKs sent again, the
+ * answers to unacceptable segments held back, the keepalive probes, and the
+ * probes of a larger segment lost and taken. Of the IpExt counters,
+ * InNoRoutes, the datagrams this machine had no route to forward by.
  */
 static int procfs_gen_netnetstat(struct procfs_text *t)
 {
@@ -6845,7 +6846,7 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_str(t, "TcpExt: DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
               "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
               "TCPAbortOnTimeout TCPTimeWaitOverflow TCPChallengeACK TCPSYNChallenge "
-              "TCPACKSkippedSynRecv "
+              "TCPSynRetrans TCPACKSkippedSynRecv "
               "TCPACKSkippedSeq TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPKeepAlive "
               "TCPMTUPFail "
               "TCPMTUPSuccess\n"
@@ -6861,6 +6862,7 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_mib(t, m->tcp_time_wait_overflow);
     ap_mib(t, m->tcp_challenge_ack);
     ap_mib(t, m->tcp_syn_challenge);
+    ap_mib(t, m->tcp_syn_retrans);
     ap_mib(t, m->tcp_ack_skipped_syn_recv);
     ap_mib(t, m->tcp_ack_skipped_seq);
     ap_mib(t, m->tcp_ack_skipped_time_wait);
