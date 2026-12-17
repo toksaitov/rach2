@@ -233,6 +233,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: reproduce on Mozilla's own build with a controlled delay to the component request and check cancellation at provider shutdown.
 
+## Firefox waits for its add-on repository updater when it quits
+
+* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`.
+* Fails: the browser's background add-on repository update can hold shutdown until Firefox crashes. `AddonRepository.sys.mjs:698` registers the update as a blocker of provider shutdown. The task awaits an add-on metadata lookup at line 683 and an update of the add-on manager's repository data at line 696. The journal identifies the task and leaves the awaited step unresolved.
+* Found: 2026-12-17 in milestone 92, on the testing host on Linux 6.18.67 in QEMU.
+* Reproduction: round 39 of the fresh-profile starts and quits in `dev-log/92-apps/firefox-network.md`. The run varied the timing of bridge changes and left the browser's network requests enabled.
+* Evidence: [the Linux run](firefox-network.md) and [issue #6411](https://github.com/toksaitov/rach2/issues/6411).
+* Rach2: no Firefox patch.
+* Status: unreported.
+* Next: identify the pending operation inside `backgroundUpdateCheck()` during the shutdown wait and reproduce it on Mozilla's own build.
+
 ## Telegram Desktop ends on a null pointer where no keymaps are installed
 
 * Project: Telegram Desktop 7.5.3 for Linux, from telegram.org, SHA-256 `41e235af345d56fc4196c83710d7dc1fc1b3297a56731c04c26ff5599bc916a5`, with the libxkbcommon it carries, whose version is missing.
