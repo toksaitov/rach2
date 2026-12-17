@@ -8,8 +8,9 @@
 #            generation behind /run/current-system, a root that is not the
 #            data partition, and /nix and /home that are the data
 #            partition's own directories
-#   packages the test account adds a program of the store to its profile,
-#            runs it from there, and removes it, with nothing fetched
+#   packages the test account adds a program of the store to a profile made
+#            for the check, runs it from there, and removes it, with nothing
+#            fetched and the account's own profile left alone
 #   docker   a container that runs the store's bash runs with its limits,
 #            without a network and on Docker's bridge, a program above its
 #            memory limit is killed, and its image goes again
@@ -28,7 +29,6 @@ PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
 user='test'
 work=''
 image=''
-added=''
 
 fail()
 {
@@ -40,7 +40,6 @@ fail()
 cleanup()
 {
     [ -z "$image" ] || command docker image rm -f "$image" > /dev/null 2>&1
-    [ -z "$added" ] || as "nix profile remove $added" > /dev/null 2>&1
     if [ -n "$work" ]; then
         ! grep -q " $work/mnt " /proc/mounts || umount -l "$work/mnt"
         rm -rf "$work"
@@ -90,7 +89,8 @@ running()
 }
 
 # packages: see the header. The program is the system's own coreutils, which
-# the store has and the account's profile does not.
+# the store has. The profile and the home that Nix writes to are in the scratch
+# directory and go with it, so the account keeps its packages and their history.
 packages()
 {
     id "$user" > /dev/null 2>&1 || fail "packages: no account $user"
@@ -100,19 +100,17 @@ packages()
         /nix/store/*) ;;
         *) fail "packages: true is not a program of the store: $path" ;;
     esac
-    as "nix profile list --json" > /dev/null || fail "packages: $user cannot read its profile"
-    ! as "nix profile list" | grep -qF "$path" ||
-        fail "packages: $user's profile already holds $path"
-    as "nix profile add --offline $path" || fail "packages: $user could not add $path"
-    added=$path
+    scratch || fail "packages: no directory for $user"
+    profile=$work/profile
+    as "export HOME=$work && nix profile add --profile $profile --offline $path" ||
+        fail "packages: $user could not add $path"
     # coreutils links bin/true to its one program, bin/coreutils.
-    as "case \$(readlink -f ~/.nix-profile/bin/true) in $path/*) ~/.nix-profile/bin/true ;; *) false ;; esac" ||
+    as "case \$(readlink -f $profile/bin/true) in $path/*) $profile/bin/true ;; *) false ;; esac" ||
         fail "packages: $path/bin/true does not run from $user's profile"
-    as "nix profile remove $path" || fail "packages: $user could not remove $path"
-    added=''
-    ! as "test -e ~/.nix-profile/bin/true" ||
+    as "export HOME=$work && nix profile remove --profile $profile $path" ||
+        fail "packages: $user could not remove $path"
+    ! as "test -e $profile/bin/true" ||
         fail "packages: $path/bin/true stays in $user's profile after its removal"
-    as "nix profile wipe-history" > /dev/null || fail "packages: $user could not wipe its profile's history"
 }
 
 # docker: see the header. The image holds only an empty /nix/store, on which
