@@ -134,6 +134,8 @@ enum row {
     R_SANDBOX,
     R_SANDBOX_LOOK,
     R_SANDBOX_HIDDEN,
+    R_SANDBOX_STRANGER,
+    R_SANDBOX_OUTSIDE,
     R_USER_BECOME,
     R_USER_UNMAPPED,
     R_USER_MAPS,
@@ -193,6 +195,8 @@ static const char *const assertion_id[ROWS] = {"segment",
                                                "sandbox-clone",
                                                "sandbox-maker-looks",
                                                "sandbox-not-dumpable",
+                                               "sandbox-stranger",
+                                               "sandbox-outside",
                                                "user-uid-1000",
                                                "user-unmapped-65534",
                                                "user-write-maps",
@@ -1211,20 +1215,47 @@ static int long_map(void)
     return rc;
 }
 
+/* What `look` reads: SANDBOX_WORD in a child of `insider`, 0 elsewhere. */
+static volatile int sandbox_word;
+
+#define SANDBOX_WORD 6407
+
 /**
- * Whether the calling process may look into a child it makes in a user
- * namespace of the child's own, which holds every capability there, with the
- * dumpable flag `dumpable`: 1 when process_vm_readv reads the child's copy of
- * a word and PTRACE_SEIZE takes it, 0 when both are EPERM, -1 for anything
- * else.
+ * Whether the calling process may look into the process `pid`, whose
+ * `sandbox_word` is `want`: 1 when process_vm_readv reads the word and
+ * PTRACE_SEIZE takes the process, 0 when both are EPERM, -1 for anything else.
  */
-static int maker_looks(int dumpable)
+static int look(pid_t pid, int want)
 {
-    static volatile int word;
     struct iovec to, from;
-    int got = 0, ready[2], status, read_rc, trace_rc, read_err, trace_err;
+    int got = -1, read_rc, trace_rc, read_err, trace_err;
+
+    to.iov_base = &got;
+    from.iov_base = (void *)&sandbox_word;
+    to.iov_len = from.iov_len = sizeof(got);
+    errno = 0;
+    read_rc = (int)process_vm_readv(pid, &to, 1, &from, 1, 0);
+    read_err = errno;
+    errno = 0;
+    trace_rc = (int)ptrace(PTRACE_SEIZE, pid, 0, 0);
+    trace_err = errno;
+    if (read_rc == (int)sizeof(got) && got == want && trace_rc == 0) {
+        return 1;
+    }
+    return read_rc == -1 && read_err == EPERM && trace_rc == -1 && trace_err == EPERM ? 0 : -1;
+}
+
+/**
+ * Start a child in a user namespace of its own, where it holds every
+ * capability, with the dumpable flag `dumpable`, and put in `*outside` what it
+ * found when it tried to look at the caller (`look`). The child waits to be
+ * killed (`end_insider`). Returns its pid, or -1.
+ */
+static pid_t insider(int dumpable, int *outside)
+{
+    int ready[2];
     long pid;
-    char c;
+    signed char c = -1;
 
     if (pipe(ready) != 0) {
         return -1;
@@ -1232,8 +1263,9 @@ static int maker_looks(int dumpable)
     fflush(stdout);
     pid = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
     if (pid == 0) {
-        word = 6407;
-        if (prctl(PR_SET_DUMPABLE, dumpable) != 0 || write(ready[1], "r", 1) != 1) {
+        c = (signed char)look(getppid(), 0);
+        sandbox_word = SANDBOX_WORD;
+        if (prctl(PR_SET_DUMPABLE, dumpable) != 0 || write(ready[1], &c, 1) != 1) {
             _exit(1);
         }
         for (;;) {
@@ -1241,41 +1273,107 @@ static int maker_looks(int dumpable)
         }
     }
     close(ready[1]);
-    if (pid < 0 || read(ready[0], &c, 1) != 1) {
-        close(ready[0]);
-        return -1;
+    if (pid > 0 && read(ready[0], &c, 1) != 1) {
+        c = -1;
     }
     close(ready[0]);
-    to.iov_base = &got;
-    from.iov_base = (void *)&word;
-    to.iov_len = from.iov_len = sizeof(got);
-    errno = 0;
-    read_rc = (int)process_vm_readv((pid_t)pid, &to, 1, &from, 1, 0);
-    read_err = errno;
-    errno = 0;
-    trace_rc = (int)ptrace(PTRACE_SEIZE, (pid_t)pid, 0, 0);
-    trace_err = errno;
-    kill((pid_t)pid, SIGKILL);
-    while (waitpid((pid_t)pid, &status, 0) == pid && WIFSTOPPED(status)) {
+    *outside = c;
+    return (pid_t)pid;
+}
+
+/** Kill and reap a child of `insider`, which the caller may be tracing. */
+static void end_insider(pid_t pid)
+{
+    int status;
+
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) == pid && WIFSTOPPED(status)) {
     }
-    if (read_rc == (int)sizeof(got) && got == 6407 && trace_rc == 0) {
-        return 1;
+}
+
+/**
+ * Start, as root, a process of another user than NS_USER, which reads a pid
+ * from a pipe, whose other end goes to `*ask`, and ends with status 0 when it
+ * may not look into that process (`look`). Returns its pid, or -1.
+ */
+static pid_t stranger(int *ask)
+{
+    int fds[2];
+    pid_t pid, target;
+
+    if (pipe(fds) != 0) {
+        return -1;
     }
-    return read_rc == -1 && read_err == EPERM && trace_rc == -1 && trace_err == EPERM ? 0 : -1;
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        close(fds[1]);
+        _exit(setgid(NS_USER + 1) == 0 && setuid(NS_USER + 1) == 0 &&
+                      read(fds[0], &target, sizeof(target)) == (ssize_t)sizeof(target) &&
+                      look(target, SANDBOX_WORD) == 0
+                  ? 0
+                  : 1);
+    }
+    close(fds[0]);
+    *ask = fds[1];
+    return pid;
+}
+
+/**
+ * Check who looks into a process of a user namespace that the calling process,
+ * of uid 1000, made: the maker does, while the process is dumpable; the user
+ * `other`, a child of `stranger` that reads its pid from `ask`, does not; nor
+ * does that process, which holds every capability inside, look out at the
+ * maker. Returns 0, or 1 after printing the failure.
+ */
+static int lookers(pid_t other, int ask)
+{
+    int outside, seen, status = -1;
+    pid_t pid = insider(1, &outside);
+
+    if (pid < 0) {
+        return fail(R_SANDBOX_LOOK, "start a process in a user namespace");
+    }
+    if (write(ask, &pid, sizeof(pid)) != (ssize_t)sizeof(pid) ||
+        waitpid(other, &status, 0) != other) {
+        status = -1;
+    }
+    seen = look(pid, SANDBOX_WORD);
+    end_insider(pid);
+    if (seen != 1) {
+        return fail(R_SANDBOX_LOOK, "the maker of a user namespace reads and traces its process");
+    }
+    pid = insider(0, &seen);
+    seen = pid < 0 ? -1 : look(pid, SANDBOX_WORD);
+    if (pid > 0) {
+        end_insider(pid);
+    }
+    if (seen != 0) {
+        return fail(R_SANDBOX_HIDDEN, "a process that is not dumpable is EPERM to the maker");
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return fail(R_SANDBOX_STRANGER, "a process in a user namespace is EPERM to another user");
+    }
+    if (outside != 0) {
+        return fail(R_SANDBOX_OUTSIDE, "the maker is EPERM to a process in its user namespace");
+    }
+    return 0;
 }
 
 /**
  * Check Chromium's sandbox clone as uid 1000: user, PID and network
- * namespaces at once, the child pid 1 with uid 65534 and no network; and
- * that the maker of a user namespace looks into a process of it only while
- * that is dumpable. Returns 0, or 1 after printing the failure.
+ * namespaces at once, the child pid 1 with uid 65534 and no network; and who
+ * may look into a user namespace and out of it (`lookers`). Returns 0, or 1
+ * after printing the failure.
  */
 static int sandbox(void)
 {
     long pid;
-    int status;
+    int ask = -1, status;
+    pid_t other = stranger(&ask);
 
-    if (setgid(NS_USER) != 0 || setuid(NS_USER) != 0 || prctl(PR_SET_DUMPABLE, 1) != 0) {
+    if (other < 0 || setgid(NS_USER) != 0 || setuid(NS_USER) != 0 ||
+        prctl(PR_SET_DUMPABLE, 1) != 0) {
         return fail(R_SANDBOX_USER, "become uid 1000");
     }
     fflush(stdout);
@@ -1287,13 +1385,7 @@ static int sandbox(void)
         WEXITSTATUS(status) != 0) {
         return fail(R_SANDBOX, "one clone makes a user, a pid and a network namespace");
     }
-    if (maker_looks(1) != 1) {
-        return fail(R_SANDBOX_LOOK, "the maker of a user namespace reads and traces its process");
-    }
-    if (maker_looks(0) != 0) {
-        return fail(R_SANDBOX_HIDDEN, "a process that is not dumpable is EPERM to the maker");
-    }
-    return 0;
+    return lookers(other, ask);
 }
 
 /**

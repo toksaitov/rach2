@@ -6722,6 +6722,8 @@
         {"assertion_id": "sandbox-clone", "checks": "one clone makes a user, a PID and a network namespace, in which the child is pid 1 with uid 65534", "source": "program"},
         {"assertion_id": "sandbox-maker-looks", "checks": "uid 1000, which made a user namespace, reads the memory of a process there by process_vm_readv and traces it, though the process holds every capability in it", "source": "program"},
         {"assertion_id": "sandbox-not-dumpable", "checks": "both are EPERM once that process is not dumpable", "source": "program"},
+        {"assertion_id": "sandbox-stranger", "checks": "both are EPERM to a third user, who did not make the namespace", "source": "program"},
+        {"assertion_id": "sandbox-outside", "checks": "both are EPERM to the process inside, which holds every capability there, when it looks at the one that made the namespace", "source": "program"},
         {"assertion_id": "user-uid-1000", "checks": "the child becomes uid 1000", "source": "program"},
         {"assertion_id": "user-unmapped-65534", "checks": "after unshare of a user namespace, ids outside the maps read as 65534", "source": "program"},
         {"assertion_id": "user-write-maps", "checks": "the process writes its uid and gid maps", "source": "program"},
