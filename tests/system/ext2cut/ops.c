@@ -1461,7 +1461,7 @@ static const char *const PHASE[PHASES] = {"sync",      "fsync-cut", "fsync-new",
  * with the digest over each chunk below its size. */
 static void note_whole(int k)
 {
-    long long chunks[CUT_MOST];
+    long long chunks[CUT_MOST] = {0};
     char p[192];
     struct stat st;
     int fd, n;
