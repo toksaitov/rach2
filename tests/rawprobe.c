@@ -17,7 +17,7 @@
  *   and one for an address whose hardware address is not known yet is
  *   accepted, since the request has gone and a datagram promises no delivery;
  * * the queue holds what SO_RCVBUF allows: at its least, 2304 bytes, three
- *   replies of 1000 bytes of data of nine are queued, read once
+ *   replies of 800 bytes of data of nine are queued, read once
  *   /proc/net/snmp has counted nine ICMP messages received since the queue
  *   was emptied, and 30 seconds of waiting end a wait for replies lost;
  * * eight more raw sockets open at once, and while two children hold full
@@ -104,6 +104,12 @@ static uint32_t gateway_ip, offsubnet_ip, unresolved_ip;
 #define ICMP_ECHO_REPLY    0
 #define ICMP_ECHO_REQUEST  8
 #define ICMP_TIME_EXCEEDED 11
+
+/* The echo request of the queue row: 8 bytes of header and 800 of data,
+ * whose reply is 828 bytes with its IPv4 header. Three replies fill a
+ * queue of 2304 bytes whatever record of under 324 bytes the kernel keeps
+ * beside each: two of them and their records hold less, three alone more. */
+#define QUEUE_ECHO 808
 
 struct pollfd_probe {
     int fd;
@@ -882,9 +888,9 @@ void probe_main(unsigned long *sp)
     row_end();
 
     /*
-     * Nine replies of 1028 bytes to a queue of 2304: each is charged its
+     * Nine replies of 828 bytes to a queue of 2304: each is charged its
      * bytes and its record's, so three are kept, the third taken while the
-     * two before it hold less than the budget.
+     * two before it hold less than the budget (QUEUE_ECHO).
      */
     {
         int got = 0, len = 0;
@@ -908,7 +914,7 @@ void probe_main(unsigned long *sp)
         for (i = 0; i < 9; i++) {
             uint16_t csum;
 
-            for (n = 0; n < 1008; n++) {
+            for (n = 0; n < QUEUE_ECHO; n++) {
                 icmp[n] = 0;
             }
             icmp[0] = ICMP_ECHO_REQUEST;
@@ -916,17 +922,17 @@ void probe_main(unsigned long *sp)
             icmp[5] = 0x50;
             icmp[6] = 0;
             icmp[7] = (uint8_t)(i + 1);
-            csum = icmp_checksum(icmp, 1008);
+            csum = icmp_checksum(icmp, QUEUE_ECHO);
             icmp[2] = (uint8_t)(csum >> 8);
             icmp[3] = (uint8_t)(csum & 0xff);
             sockaddr_for(sa, gateway_ip, 0);
             args[0] = (uint32_t)fd_a;
             args[1] = (unsigned long)icmp;
-            args[2] = 1008;
+            args[2] = QUEUE_ECHO;
             args[3] = 0;
             args[4] = (unsigned long)sa;
             args[5] = 16;
-            check(socketcall(SC_SENDTO, args) == 1008, "an echo request leaves");
+            check(socketcall(SC_SENDTO, args) == QUEUE_ECHO, "an echo request leaves");
         }
         check(icmp_arrived(base, 9), "nine ICMP messages reach the socket's queue");
         for (i = 0; i < 12; i++) {
@@ -936,7 +942,7 @@ void probe_main(unsigned long *sp)
             }
             got++;
         }
-        check_n(got == 3, "a queue of 2304 bytes keeps three replies of 1028 and no more", got);
+        check_n(got == 3, "a queue of 2304 bytes keeps three replies of 828 and no more", got);
     }
     row_end();
 

@@ -5,7 +5,7 @@
   "cases": [
     {
       "case_id": "machine.raw.rawprobe",
-      "behavior": "Raw ICMP sockets on the rtl8139 card: the refusals, delivery of each datagram to every raw socket, IP_TTL and its time-exceeded reply, the send limits, a queue eight deep and sockets under descriptor pressure, and the hop limits and the caller's checksum on the wire",
+      "behavior": "Raw ICMP sockets on the rtl8139 card: the refusals, delivery of each datagram to every raw socket, IP_TTL and its time-exceeded reply, the send limits, a queue held to its SO_RCVBUF and sockets under descriptor pressure, and the hop limits and the caller's checksum on the wire",
       "units": ["raw", "rawprobe", "tests/system/checkers/pcapcheck.c"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -41,7 +41,7 @@
         {"assertion_id": "hdrincl-refused", "checks": "setting IP_HDRINCL on a raw socket is refused with ENOPROTOOPT", "source": "scenario"},
         {"assertion_id": "size-refused", "checks": "a raw send of 65516 bytes, past the largest datagram's payload, is refused with EMSGSIZE", "source": "scenario"},
         {"assertion_id": "unresolved-accepted", "checks": "a raw send to a neighbour whose hardware address is not known returns its length", "source": "scenario"},
-        {"assertion_id": "queue-budget", "checks": "SO_RCVBUF of 0 reads back as 2304, and of nine echo replies of 1000 bytes of data, which /proc/net/snmp counts as received, a raw socket's queue keeps exactly three", "source": "scenario"},
+        {"assertion_id": "queue-budget", "checks": "SO_RCVBUF of 0 reads back as 2304, and of nine echo replies of 800 bytes of data, which /proc/net/snmp counts as received, a raw socket's queue keeps exactly three", "source": "scenario"},
         {"assertion_id": "wire-sends", "checks": "raw sends with hop limits 1 to 3, one with the checksum 0x1234, and datagram sends with hop limits 4 to 6 are each accepted", "source": "scenario"},
         {"assertion_id": "more-sockets", "checks": "eight more raw sockets open at once beside the first", "source": "scenario"},
         {"assertion_id": "socket-pressure", "checks": "while two children hold full descriptor tables of datagram sockets, a socket opens, the gateway answers the kernel's ping, the first raw socket receives its reply, and a socket opens after the children close theirs", "source": "scenario"},
