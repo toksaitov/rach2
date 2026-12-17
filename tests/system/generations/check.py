@@ -27,8 +27,9 @@ others too. A machine that says nothing for SILENCE seconds fails its case,
 unless `--patient` leaves the end of a stuck machine to whoever runs the
 script.
 
---prepare needs Nix, mke2fs, debugfs, sfdisk and unshare, and the cases
-qemu-system-x86_64 and qemu-img. QEMU's accelerator is the one
+--prepare needs Nix, mke2fs, debugfs, sfdisk and unshare, which it finds
+where ../../../tools/setup/e2fsprogs_path.py looks, /usr/sbin among them,
+and the cases qemu-system-x86_64 and qemu-img. QEMU's accelerator is the one
 RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG when not.
 """
 
@@ -49,10 +50,13 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
 # Nix copies nix/ into each generation, so nothing is compiled into it.
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(REPO, "tools/nix"))
+sys.path.insert(1, os.path.join(REPO, "tools/setup"))
 sys.path.append(os.path.join(REPO, "nix/boot"))  # last, since it has a check.py too
+import e2fsprogs_path  # noqa: E402  pylint: disable=wrong-import-position
 import powercut  # noqa: E402  pylint: disable=wrong-import-position
 import server  # noqa: E402  pylint: disable=wrong-import-position
 
+e2fsprogs_path.add()
 BUILD = os.path.join(REPO, "build/x86_64")
 BASE_DISK = os.path.join(BUILD, "images/installer-test.disk")
 NIX_INIT = os.path.join(BUILD, "nix-init/nix-init")
