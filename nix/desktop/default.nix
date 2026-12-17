@@ -116,11 +116,9 @@ let
         patches = (old.patches or [ ]) ++ [ ./whisker-icons.patch ];
       });
 
-  # Xfce's panel, which takes the keyboard only once the pointer is on it, so
-  # that the dock, showing again when a window opens over a maximized one,
-  # leaves the keys to that window; panel-keyboard.patch says why. It takes
-  # the place of NixOS's panel, whose library the plugins load in it, and its
-  # name makes it one of the project's own packages, which the cache serves.
+  # The Wayland panel leaves the keyboard with the active window.
+  # Its package replaces NixOS's panel and provides the panel's library
+  # to its plugins. The cache serves this build under its own name.
   xfcePanel = (pkgs.xfce4-panel.override { inherit garcon; }).overrideAttrs (old: {
     pname = "rach2-xfce4-panel";
     patches = (old.patches or [ ]) ++ [
