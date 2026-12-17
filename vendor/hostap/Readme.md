@@ -1,6 +1,6 @@
 # hostap
 
-hostap is Linux's Wi-Fi user space: wpa_supplicant, the station that finds, joins and keeps a network, with `wpa_cli` and `wpa_passphrase` beside it, and hostapd, an access point, with `hostapd_cli`. Rach2 builds them unmodified and statically against the ported [musl](../musl/Readme.md), [OpenSSL](../openssl/Readme.md) and [libnl](../libnl/Readme.md), and they reach the radio through nl80211 as on Linux. `os-real`, the metal disk and the recovery system stage the station's three programs. No Rach2 image stages hostapd, since Rach2 is never an access point; it is the access point of the Wi-Fi suite's Linux guest.
+hostap is Linux's Wi-Fi user space: wpa_supplicant, the station that finds, joins and keeps a network, with `wpa_cli` and `wpa_passphrase` beside it, and hostapd, an access point, with `hostapd_cli`. Rach2 builds them, wpa_supplicant with one patch, statically against the ported [musl](../musl/Readme.md), [OpenSSL](../openssl/Readme.md) and [libnl](../libnl/Readme.md), and they reach the radio through nl80211 as on Linux. `os-real`, the metal disk and the recovery system stage the station's three programs. No Rach2 image stages hostapd, since Rach2 is never an access point; it is the access point of the Wi-Fi suite's Linux guest.
 
 ## Use
 
@@ -20,7 +20,9 @@ hostap is under the BSD license that `COPYING` gives. Every image that stages a 
 
 ## Local changes
 
-There are no source patches. Each program is built in its own tarball's tree with the configuration beside the script, copied there as `.config`.
+[`connection-failed-rescan.patch`](connection-failed-rescan.patch) keeps wpa_supplicant trying after the access points in reach have been silent. When an access point fails for the first time, `wpas_connection_failed()` of 2.12 tries the next one of the last scan at once, through `wpa_supplicant_fast_associate()`, and asks for no scan when that returns 1. It returns 1 also when it has selected the access point that just failed, which it may while more than one network is known, and `wpa_supplicant_connect()` then starts nothing, since the failed attempt's state still stands. Nothing is left to wake wpa_supplicant, and the station stays disconnected with its networks on the air until someone asks it to connect. With the patch it scans unless an attempt was started. [The desktop's Wi-Fi](../../nix/wifi/Readme.md) has the same change; [the GNU root](../gnu/Readme.md) builds 2.12 without it. `machine.wifi.robust` checks it in its row `stopped`.
+
+Each program is built in its own tarball's tree with the configuration beside the script, copied there as `.config`.
 
 [`wpa_supplicant.config`](wpa_supplicant.config) has the nl80211 driver over libnl 3; OpenSSL for TLS and every primitive; SAE for WPA3-Personal; 802.1X with EAP-PEAP, EAP-TTLS and EAP-TLS, and MSCHAPv2, GTC and MD5 inside them; the control interface and `wpa_cli`'s line editor; and `bgscan` `simple`, which roams among the access points of one network. Management-frame protection (802.11w) is always built in 2.12 and has no option, and TKIP is built unless `CONFIG_NO_TKIP` is set, so WPA (TKIP), WPA2 (CCMP) and WPA3 (SAE with 802.11w) all work. With OpenSSL, `ca_cert="probe://"` makes wpa_supplicant report the server's certificate in a `CTRL-EVENT-EAP-PEER-CERT` event, with its subject and SHA-256 hash, and fail the authentication before any credential is sent, and `ca_cert="hash://server/sha256/HASH"` accepts the server whose certificate has that hash. WPS, P2P, the access-point mode, mesh, DPP, OWE, Hotspot 2.0, D-Bus, MACsec and the wired driver are left out.
 
@@ -41,7 +43,7 @@ The build makes OpenSSL and libnl first. Each architecture extracts under `build
 
 ## Updating
 
-Put the new release's two tarballs here after checking their signatures, change `VERSION` and both digests in the script and `HOSTAP_TARBALLS` in the root Makefile, read the new `defconfig`s for options that moved, and build both architectures. Check in QEMU that each program prints the new version.
+Put the new release's two tarballs here after checking their signatures, change `VERSION` and both digests in the script and `HOSTAP_TARBALLS` in the root Makefile, read the new `defconfig`s for options that moved, leave the patch out once the release has a repair of its own, and build both architectures. Check in QEMU that each program prints the new version.
 
 ## Limits
 

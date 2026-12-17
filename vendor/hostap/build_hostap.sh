@@ -14,6 +14,9 @@
 # parts of their code by it, and Rach2 offers Linux's interface, so it is
 # defined on the command line instead of patched in.
 #
+# connection-failed-rescan.patch is applied to wpa_supplicant's tree; the
+# Readme says why.
+#
 # wpa_passphrase computes only PBKDF2-SHA1 and is built first with the
 # project's internal SHA-1 and no driver, 34 KB instead of the 2 MB a link
 # with OpenSSL makes; the tree is then cleaned for the build with OpenSSL.
@@ -77,6 +80,8 @@ echo "hostap: extracting into $WORK"
 rm -rf "$STAGE"
 mkdir -p "$WORK" "$STAGE"
 extract wpa_supplicant "$WPA_SHA256"
+patch -s -p1 -F 0 --forward -d "$WORK/wpa_supplicant-$VERSION" \
+    < "$SCRIPT_DIR/connection-failed-rescan.patch"
 extract hostapd "$HOSTAPD_SHA256"
 WPA="$WORK/wpa_supplicant-$VERSION/wpa_supplicant"
 HOSTAPD="$WORK/hostapd-$VERSION/hostapd"

@@ -1,0 +1,18 @@
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -9147,8 +9147,14 @@
+ 	 * another BSS available for the same ESS, we should try that
+ 	 * next. Otherwise, we may as well try this one once more
+ 	 * before allowing other, likely worse, ESSes to be considered.
++	 *
++	 * Fast associate returns 1 even if it selected the BSS that just
++	 * failed, for which no new attempt is started while the state of the
++	 * failed one remains. A scan is then needed to try anything again.
+ 	 */
+-	if (count == 1 && wpa_supplicant_fast_associate(wpa_s) == 1)
++	if (count == 1 && wpa_supplicant_fast_associate(wpa_s) == 1 &&
++	    (radio_work_pending(wpa_s, "sme-connect") ||
++	     radio_work_pending(wpa_s, "connect")))
+ 		return;
+ 
+ 	wpa_s->consecutive_conn_failures++;

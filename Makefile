@@ -435,7 +435,8 @@ endef
 $(eval $(call WIFI_STEP,OPENSSL,openssl,))
 $(eval $(call WIFI_STEP,LIBNL,libnl,$(LIBNL_TARBALL) $(LIBNL_UAPI)))
 $(eval $(call WIFI_STEP,HOSTAP,hostap,$(HOSTAP_TARBALLS) vendor/hostap/wpa_supplicant.config \
-    vendor/hostap/hostapd.config $(OPENSSL_STAMP) $(LIBNL_STAMP)))
+    vendor/hostap/hostapd.config vendor/hostap/connection-failed-rescan.patch \
+    $(OPENSSL_STAMP) $(LIBNL_STAMP)))
 $(eval $(call WIFI_STEP,IW,iw,$(IW_TARBALL) $(LIBNL_STAMP)))
 
 _ := $(shell [ ! -f $(KBD_STAMP) ] || { for f in $(KBD_BINS); do [ -s "$$f" ] || { rm -f $(KBD_STAMP); break; }; done; })
