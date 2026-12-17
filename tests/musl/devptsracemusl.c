@@ -5,16 +5,19 @@
  *
  * fstat of a pipe or an eventfd, whose device is on no mount, looks for a
  * synthetic mount of that device through every entry of the mount table,
- * and reads a devpts entry's instance behind its root. A devpts that another
- * processor is making is in the table, with its type, before it has a root.
+ * and ustat of a device looks for its mount the same way; each reads a
+ * devpts entry's instance behind its root. A devpts that another processor
+ * is making is in the table, with its type, before it has a root, and one
+ * being unmounted may have lost its root before it leaves the table.
  * The program makes that moment as often as it can: mounters mount and
  * unmount devpts by mount(2), with and without newinstance, and by fsopen,
  * fsmount and move_mount, closing every other fsmount's mount unplaced; a
  * copier makes mount namespaces that copy the devpts mounts there are, mounts
  * one of its own in each and lets it go with the namespace. The statters call
  * fstat and statx on a pipe, an eventfd, a socket, /proc/self/stat, /dev/null,
- * /dev/ptmx and a terminal of a mounted devpts, read /proc/self/mountinfo and
- * the descriptors' fdinfo, until every mounter has made its mounts. The
+ * /dev/ptmx and a terminal of a mounted devpts, ustat on a device no mount
+ * has, and read /proc/self/mountinfo and the descriptors' fdinfo, until every
+ * mounter has made its mounts. The
  * kernel has no statmount or listmount, so the statters do not call them.
  *
  * The count of mounts each mounter makes is `rounds=N`, 3000 by default;
@@ -64,7 +67,8 @@
 #define F_EMPTY     0x04u  /* MOVE_MOUNT_F_EMPTY_PATH */
 #define EMPTY_PATH  0x1000 /* AT_EMPTY_PATH */
 #define STATX_BASIC 0x7ffu
-#define STATX_MNT   0x1000u /* STATX_MNT_ID */
+#define STATX_MNT   0x1000u     /* STATX_MNT_ID */
+#define NO_DEV      0x7fffffffL /* a device number no mount has */
 
 #define MOUNTERS  3
 #define STATTERS  3
@@ -77,7 +81,7 @@ extern char **environ;
 struct shared {
     volatile int done;
     volatile int failed;
-    volatile long mounts, stats;
+    volatile long mounts, stats, ustats;
     char why[96];
 };
 
@@ -224,8 +228,8 @@ static void drain(int fd)
     }
 }
 
-/** A statter: fstat and statx the descriptors, and read mountinfo and
- * fdinfo, until the mounters end. */
+/** A statter: fstat and statx the descriptors, ustat a device no mount has,
+ * and read mountinfo and fdinfo, until the mounters end. */
 static void statter(int k)
 {
     int fds[8], p[2], s[2], nfd = 0, mi, fi, pty, i;
@@ -267,6 +271,9 @@ static void statter(int k)
                 child_fail("statter stat");
             }
         }
+        if (syscall(SYS_ustat, NO_DEV, buf) != -1 || errno != EINVAL) {
+            child_fail("statter ustat");
+        }
         if (++n % 64 == 0) {
             drain(mi);
             drain(fi);
@@ -274,6 +281,7 @@ static void statter(int k)
         }
     }
     __sync_fetch_and_add(&sh->stats, n * nfd * 2);
+    __sync_fetch_and_add(&sh->ustats, n);
     _exit(0);
 }
 
@@ -354,7 +362,8 @@ int main(int argc, char **argv)
     }
     report_held();
     umount2(TOP, MNT_DETACH);
-    printf("DEVPTSRACEMUSL OK mounts=%ld stats=%ld\n", sh->mounts, sh->stats);
+    printf("DEVPTSRACEMUSL OK mounts=%ld stats=%ld ustats=%ld\n", sh->mounts, sh->stats,
+           sh->ustats);
     report_end();
     return 0;
 }
