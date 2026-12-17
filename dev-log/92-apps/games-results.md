@@ -31,13 +31,19 @@ On another boot of an earlier build of the same module the two runs took 22 s an
 
 The first run is longer because Wine updates the prefix once. The store gives every file the time 1, so `wine.inf` there is older than the prefix's `.update-timestamp`, and Wine runs its update from `wine.inf`. Proton also finds `config_info` changed in its file-time line and links the built-in DLLs again, to the same targets. Wine's update logged 171 `copy error 5` lines: it could not overwrite copies of the same Proton files that the prefix holds read-only, as the staged tree is. The second run logged none, and nothing in the prefix moved but `config_info`'s file-time line and `.update-timestamp`. On the GNU root the same update runs once on the next start, since the times differ the other way.
 
+`window.exe` ([window.c](../../nix/apps/games/window.c)), which the Lenovo's proof runs, draws the same triangle in a titled window and presents it for 20 s. In the same prefix, as `test`, `rach2-game --id 1 window.exe` printed `window: draw OK` after 10 s. Then `window.sh`, as root over SSH, ran it as `test` in a fresh copy of the prefix, on a headless labwc of its own with Xwayland, which no screen shows: 57 s from the start of the 239 MiB copy to the end, `window: draw OK`, `centre 64 128 64 corner 0 0 128`, rach2-game's status 0, and a picture of that desktop with the window on it. Its home was empty before and after. Given `/tmp` as the prefix, or root as the account, it stopped with status 1 before it made anything.
+
 The prefix's NVAPI line differs too: the testing host's `/proc/modules` names no NVIDIA driver, so Proton turned NVAPI off there, while Rach2 has no `/proc/modules` and Proton keeps NVAPI on. On the Lenovo both systems run on Rach2, so that line agrees.
 
 ## Pictures
 
-A copy of the probe, kept out of the tree, that draws the same frame into a titled window of 320 by 320 pixels and presents it for 20 s, built as a Windows GUI program so that Wine opens no console window for it:
+`window.exe` in `test`'s desktop, its frame stretched to the window's 320 by 320 pixels:
 
-![The probe's triangle in its window on the new system](games/d3d9-window.png)
+![window.exe's triangle in its window on the new system](games/d3d9-window.png)
+
+`window.sh`'s picture of its own desktop, 1280 by 720 pixels, with no panel:
+
+![window.exe on window.sh's headless desktop](games/window-headless.png)
 
 `--prefix-progress Example` on a new prefix, `--id 2`, four seconds after the start; the probe passed 18 s later:
 
