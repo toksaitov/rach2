@@ -160,7 +160,9 @@ debugfs, and for `rename_i686` and `--arch i686` `make ARCH=i686 rach2
 build/images/ext2cut-test.krffs` and qemu-system-i386. It finds e2fsprogs
 where ../../../tools/setup/e2fsprogs_path.py looks, /usr/sbin among them.
 QEMU's accelerator is the one RACH2_QEMU_ACCEL names, or else KVM when
-/dev/kvm is there and TCG when not.
+/dev/kvm is there and TCG when not. The script first refuses io_uring to
+itself and to every program it starts, by replay.py's refuse_uring, so that
+each machine runs QEMU's main loop on epoll in a run by hand as under etude.
 """
 
 import lzma
@@ -960,6 +962,7 @@ def run_rename_case(name, work, kernel, patient):
 
 
 def main(argv):
+    replay.refuse_uring()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     keep = patient = False
