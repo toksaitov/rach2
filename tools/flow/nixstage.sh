@@ -55,10 +55,12 @@
 # What was selected is kept first, in BEFORE: the records, the health and the
 # release's name of an image that stays, the pins and the system profile.
 # `restore` puts all of it back, and can be cut off and run again. It leaves
-# alone what somebody has selected since, and an image that a release has
-# committed and no earlier release had made. Each write reaches the disk before
-# the next, and nothing here touches the boot partition, so a machine that
-# stops on the way starts what it started before.
+# alone what somebody has selected since: the records of an image that has
+# started another generation, a candidate published since the commit with its
+# pin, and a system profile that selects another; and an image that a release
+# has committed and no earlier release had made. Each write reaches the disk
+# before the next, and nothing here touches the boot partition, so a machine
+# that stops on the way starts what it started before.
 #
 # Exit 0 on success; otherwise exit 1, the reason on stderr.
 
@@ -73,7 +75,7 @@ pins=/data/nix/var/nix/gcroots/rach2
 profiles=/data/nix/var/nix/profiles
 mnt=/mnt/nixroot
 records=$mnt/etc/rach2
-store='' root='' loop='' top=''
+store='' root='' loop='' top='' later=''
 NL='
 '
 
@@ -295,8 +297,11 @@ record()
 # restore_records: put back the records of an image that was there before the
 # release, and its pins before them, so that no record names a path that may
 # go. Fail when the image has started something since that the release did not
-# stage. A record or a listing that does not read ends the script with BEFORE
-# kept, since the release may not have been undone.
+# stage. A candidate that names neither what the release staged nor the one
+# before it was published since, from the commit on, and stays with its pin:
+# `later` names it for restore_links. A record or a listing that does not
+# read ends the script with BEFORE kept, since the release may not have been
+# undone.
 restore_records()
 {
     listed $home root.ext2 || fail "$image is gone, which was there before the release"
@@ -308,12 +313,16 @@ restore_records()
         echo "nixstage: the image has started $now since, and keeps its records"
         return 1
     fi
+    now=$(record $records/generation.candidate) || exit 1
+    was=$(record $BEFORE/records/generation.candidate) || exit 1
+    [ -z "$now" ] || [ "$now" = "$staged" ] || [ "$now" = "$was" ] || later=candidate
     while read -r name target; do
-        link $pins "$name" "$target"
+        [ "$name" = "$later" ] || link $pins "$name" "$target"
     done < $BEFORE/pins || fail "$BEFORE/pins does not read"
     kept=$(ls -A $BEFORE/records) || fail "$BEFORE/records does not list"
     while IFS= read -r n; do
-        [ -z "$n" ] || put "$n" < "$BEFORE/records/$n" || fail "the record $n does not read in $BEFORE"
+        [ -z "$n" ] || [ "$n" = "${later:+generation.$later}" ] || put "$n" < "$BEFORE/records/$n" ||
+            fail "the record $n does not read in $BEFORE"
     done << EOF
 $kept
 EOF
@@ -323,7 +332,10 @@ EOF
             generation.* | health | release)
                 case $NL$kept$NL in
                     *"$NL$n$NL"*) ;;
-                    *) rm -f "$records/${n:?}" || fail "the record $n could not be removed" ;;
+                    *)
+                        [ "$n" = "${later:+generation.$later}" ] || rm -f "$records/${n:?}" ||
+                            fail "the record $n could not be removed"
+                        ;;
                 esac
                 ;;
         esac
@@ -334,16 +346,18 @@ EOF
 }
 
 # restore_links: put back the system profile, unless it selects something that
-# the release did not stage, and remove the links that the release added.
+# the release did not stage, and the pins but the one that `later` names, and
+# remove the links that the release added.
 restore_links()
 {
     links $pins '*' > $BEFORE/now || fail "the pins do not read"
     while read -r name target; do
         s=$(saved pins "$name") || exit 1
-        [ -n "$s" ] || rm -f "$pins/${name:?}" || fail "the pin $name could not be removed"
+        [ -n "$s" ] || [ "$name" = "$later" ] || rm -f "$pins/${name:?}" ||
+            fail "the pin $name could not be removed"
     done < $BEFORE/now || fail "$BEFORE/now does not read"
     while read -r name target; do
-        link $pins "$name" "$target"
+        [ "$name" = "$later" ] || link $pins "$name" "$target"
     done < $BEFORE/pins || fail "$BEFORE/pins does not read"
     links $profiles 'system*' > $BEFORE/now || fail "the system profile does not read"
     selected=$(saved now system) || exit 1

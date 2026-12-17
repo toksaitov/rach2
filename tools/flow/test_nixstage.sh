@@ -8,6 +8,8 @@
 #              fails, keeps what it saved, and puts it all back when run again
 #   saved      a record that `save` kept does not read in `restore`, after
 #              the trial adopted the candidate: the same
+#   published  somebody publishes a candidate after the trial and the commit:
+#              `restore` puts back the rest and keeps that one with its pin
 #
 # Usage: sh tools/flow/test_nixstage.sh [SCRIPT] [CASE ...]
 #
@@ -236,12 +238,37 @@ case_saved()
     [ -n "$why" ] || why=$(same "$was")
 }
 
-[ $# -gt 0 ] || set -- listing running saved
+# has SELECTION LINE ...: print what is not in SELECTION of the lines LINE.
+has()
+{
+    h=$1
+    shift
+    for want; do
+        printf '%s\n' "$h" | grep -qxF "$want" || echo "no '$want' in: $(echo "$h" | tr '\n' ';')"
+    done
+}
+
+case_published()
+{
+    why=
+    installed
+    { nixstage stage "$(sys t)" && trial; } || { why="the trial failed: $(said)"; return; }
+    # What rach2-generation publish does: the pin, then the record.
+    { ln -sfn "$(sys d)" "$pins/candidate" && sys d > "$(fs)/etc/rach2/generation.candidate"; } || exit 1
+    nixstage restore || { why="restore failed: $(said)"; return; }
+    why=$(has "$(selection)" "generation $(sys r)" "generation.fallback $(sys f)" \
+        "generation.candidate $(sys d)" "gcroots/rach2/running $(sys r)" \
+        "gcroots/rach2/fallback $(sys f)" "gcroots/rach2/candidate $(sys d)" \
+        "profiles/system system-1-link")
+}
+
+[ $# -gt 0 ] || set -- listing running saved published
 for c; do
     case $c in
         listing) case_listing ;;
         running) case_running ;;
         saved) case_saved ;;
+        published) case_published ;;
         *) echo "test_nixstage: no case $c" >&2 && exit 2 ;;
     esac
     verdict "$c" "$why"
