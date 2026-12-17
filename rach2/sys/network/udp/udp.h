@@ -42,8 +42,10 @@ int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len);
 
 /**
  * Report an ICMP error quoting `len` bytes of a UDP datagram at `data`
- * from `local` to `remote`. `offender` sent the error. Called with the
- * network lock held in the datagram's namespace.
+ * from `local` to `remote`. `offender` sent the error. The socket that sent
+ * the datagram queues it when it has receive errors enabled, and a connected
+ * one without them hears only of a fatal one (`net_rxerror_fatal`), by
+ * SO_ERROR. Called with the network lock held in the datagram's namespace.
  */
 void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
                uint16_t len, const struct net_rxerror *error);

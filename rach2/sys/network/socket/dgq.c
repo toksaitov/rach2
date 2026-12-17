@@ -1,12 +1,31 @@
 /*
  * dgq.c: the queue of received datagrams a UDP, raw or packet socket keeps,
- * as socket.h describes it (`struct sock_dgq`).
+ * as socket.h describes it (`struct sock_dgq`), and which of the ICMP errors
+ * it may queue are fatal.
  */
 
 #include "socket.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../rtc.h"
+#include "../ip/icmp.h"
+#include "../ip6/icmp6.h"
+
+/** The codes are Linux's icmp_err_convert and its tab_unreach of ICMPv6: of
+ * IPv4's unreachables, the net and the host, with and without a type of
+ * service, and a failed source route are not fatal, nor is a code past the
+ * last, 15; of IPv6's, no route, beyond scope and address unreachable. */
+int net_rxerror_fatal(const struct net_rxerror *e)
+{
+    if (e->origin == NET_ERR_ICMP6) {
+        return e->type == ICMP6_PARAM_PROB || e->type == ICMP6_PACKET_TOO_BIG ||
+               (e->type == ICMP6_DST_UNREACH && e->code != ICMP6_DST_NOROUTE &&
+                e->code != ICMP6_DST_SCOPE && e->code != ICMP6_DST_ADDR);
+    }
+    return e->type == ICMP_PARAM_PROBLEM ||
+           (e->type == ICMP_UNREACHABLE && e->code <= 15 && e->code != ICMP_NET_UNREACH &&
+            e->code != ICMP_HOST_UNREACH && e->code != 5 && e->code != 11 && e->code != 12);
+}
 
 /**
  * The record is charged with its datagram, so that many small datagrams
