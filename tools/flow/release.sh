@@ -3646,6 +3646,7 @@ spec=''
 # link to an absolute path, as most in the store are, is first a placeholder
 # file and replaced at the end, 11 minutes for 16,438 links where -P takes 37
 # seconds. The names in the archive are this script's own and relative.
+# BusyBox's tar has no -P, and makes such links at the end with no placeholder.
 send_closure()
 {
     stage_sh have > "$state/closure.have" 2> "$state/closure.err" ||
@@ -3661,7 +3662,8 @@ send_closure()
         { echo "exec tar -C /nix/store --owner=0 --group=0 --numeric-owner -cf - -T - << 'PATHS'"
           printf '%s\nPATHS\n' "$batch"; } | tssh "$WSL" 2> "$state/closure.err" |
             lenovo "$ON_DATA
-                rm -rf /data/nix/incoming && mkdir /data/nix/incoming && cd /data/nix/incoming && tar -P -xf - &&
+                all=\$(tar --version < /dev/null 2>&1 | sed -n 's/.*(GNU tar).*/-P/p')
+                rm -rf /data/nix/incoming && mkdir /data/nix/incoming && cd /data/nix/incoming && tar \$all -xf - &&
                 sync && for p in $(printf '%s' "$batch" | tr '\n' ' '); do
                     { [ -e \"\$p\" ] || [ -L \"\$p\" ]; } || { echo \"no \$p arrived\" >&2; exit 1; }
                     to=../store
