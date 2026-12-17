@@ -1,0 +1,81 @@
+# Wi-Fi on wlan0: wpa_supplicant joins the networks of the GNU root's own
+# file and of this system's, and dhcpcd, which the system runs on every card,
+# takes an address on whichever card has a link, the cable first. The module
+# names nothing outside itself, so that a machine can also take it as a file
+# of its own in /etc/nixos.
+{ lib, pkgs, ... }:
+let
+  # The GNU root's partition, mounted read only where only root can reach it.
+  # Its file is read where it lies: it is never copied, into the store or
+  # elsewhere, and nothing here prints it.
+  partition = "/dev/disk0p3";
+  hold = "/run/rach2-wifi";
+  gnu = "${hold}/gnu";
+  theirs = "${gnu}/etc/wpa_supplicant/wlan0.conf";
+  # This system's own networks, which wpa_supplicant writes on SAVE_CONFIG.
+  # It never writes the networks it read from the GNU root's file.
+  state = "/var/lib/rach2-wifi";
+  own = "${state}/wlan0.conf";
+in
+{
+  systemd.services.rach2-wifi = {
+    description = "Wi-Fi on wlan0";
+    wantedBy = [ "multi-user.target" ];
+    before = [ "network.target" ];
+    wants = [ "network.target" ];
+    path = [
+      pkgs.coreutils
+      pkgs.gnugrep
+      pkgs.util-linux
+      pkgs.wpa_supplicant
+    ];
+    serviceConfig = {
+      UMask = "0077";
+      # wlan0 is the kernel's from boot; a start that finds no radio, or a
+      # daemon that ends, is tried again.
+      Restart = "always";
+      RestartSec = 10;
+    };
+    # A partition that does not mount leaves this system's networks alone.
+    script = ''
+      install -d -m 0700 ${hold} ${gnu} ${state}
+      if ! grep -q ' ${gnu} ' /proc/mounts && [ -b ${partition} ]; then
+        mount -t ext2 -o ro,nosuid,nodev ${partition} ${gnu} ||
+          echo "rach2-wifi: ${partition}: not mounted" >&2
+      fi
+      if [ ! -e ${own} ]; then
+        printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n' > ${own}
+      fi
+      set -- -D nl80211 -i wlan0 -c ${own}
+      if [ -r ${theirs} ]; then
+        set -- "$@" -I ${theirs}
+      else
+        echo "rach2-wifi: ${theirs}: not readable: this system's networks only" >&2
+      fi
+      exec wpa_supplicant "$@"
+    '';
+    postStop = ''
+      umount ${gnu} 2>/dev/null || true
+    '';
+  };
+
+  # wpa_cli, for root, through /run/wpa_supplicant/wlan0.
+  environment.systemPackages = [ pkgs.wpa_supplicant ];
+
+  networking.dhcpcd = {
+    # No unit waits for an address: a machine away from every network starts
+    # as fast as one on the cable.
+    wait = "background";
+    # The lowest metric wins among default routes, so the cable's is used while
+    # it has a lease, and the Wi-Fi's once dhcpcd drops that lease on the
+    # cable's loss of carrier.
+    extraConfig = ''
+      interface eth0
+      metric 100
+      interface wlan0
+      metric 600
+    '';
+  };
+
+  rach2.root.keep.directories = [ state ];
+}
