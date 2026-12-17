@@ -24,7 +24,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "virtiofs-image", "node": "images/virtiofs-test.krffs", "per_architecture": true},
-        {"name": "virtiofs-guest", "node": "utils/sbin/virtiofs-guest", "per_architecture": true}
+        {"name": "virtiofs-guest", "node": "utils/sbin/test/virtiofs-guest", "per_architecture": true}
       ],
       "timing": [],
       "native": {"plan": "host"}
@@ -50,7 +50,7 @@
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "virtiofs-image", "node": "images/virtiofs-test.krffs", "per_architecture": true},
-        {"name": "virtiofs-guest", "node": "utils/sbin/virtiofs-guest", "per_architecture": true}
+        {"name": "virtiofs-guest", "node": "utils/sbin/test/virtiofs-guest", "per_architecture": true}
       ],
       "timing": [],
       "native": {"plan": "host"}

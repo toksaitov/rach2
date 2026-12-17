@@ -4,8 +4,8 @@ dir 0755 /sbin
 dir 0755 /etc/dropbear
 dir 0755 /var/run
 dir 1777 /tmp
-file 0755 /sbin/init build/tests/oompressure-guest
-file 0755 /bin/oompressure build/tests/oompressure-guest
+file 0755 /sbin/init build/utils/sbin/test/oompressure-guest
+file 0755 /bin/oompressure build/utils/sbin/test/oompressure-guest
 file 0755 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
 text 0644 /etc/passwd root::0:0:root:/root:/bin/oompressure\n
 text 0644 /etc/group root:x:0:\n

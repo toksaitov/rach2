@@ -12,7 +12,7 @@
 # it prints VIRTIOFS STOP, this script stops virtiofsd and answers k, and the
 # guest checks what is left. The guest powers off after its result, VIRTIOFS OK
 # or VIRTIOFS FAIL. It needs `make ARCH=A rach2
-# build/images/virtiofs-test.krffs build/utils/sbin/virtiofs-guest`, with
+# build/images/virtiofs-test.krffs build/utils/sbin/test/virtiofs-guest`, with
 # build/x86_64 for x86-64, Nix and the emulator of the architecture. The write
 # cases are write.sh, and the store case is store.sh. The last line is
 # `virtiofs: CASE: pass`, or `virtiofs: CASE: fail: DETAIL`.
@@ -52,7 +52,7 @@ fail()
 }
 
 for f in "$build/rach2/kernel" "$build/images/virtiofs-test.krffs" \
-         "$build/utils/sbin/virtiofs-guest"; do
+         "$build/utils/sbin/test/virtiofs-guest"; do
     [ -f "$f" ] || fail "$f is not built"
 done
 mkdir -p build/tmp
@@ -77,7 +77,7 @@ while [ "$i" -lt 300 ]; do
     printf '%d\n' "$i" > "$tree/many/n$i"
     i=$((i + 1))
 done
-cp "$build/utils/sbin/virtiofs-guest" "$tree/hello"
+cp "$build/utils/sbin/test/virtiofs-guest" "$tree/hello"
 chmod 0755 "$tree/hello"
 
 RACH2_VIRTIOFSD_LOG=debug sh tools/etude/virtiofs/share.sh start "$work/share" "$tree" || fail "the share did not start"

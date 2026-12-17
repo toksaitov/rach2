@@ -1,3 +1,3 @@
 # RAM root of the cgroup2 suite's limits case, whose process 1 is the check itself.
 dir 0755 /sbin
-file 0755 /sbin/init build/utils/sbin/cgroup2-limits-guest
+file 0755 /sbin/init build/utils/sbin/test/cgroup2-limits-guest

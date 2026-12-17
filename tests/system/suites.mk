@@ -1882,16 +1882,16 @@ $(IMAGES_DIR)/ssh-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MA
 
 # The pressure case boots a small, writable RAM root with a dedicated init
 # and Dropbear, so it can measure the available frames and still reach PID 1.
-# The init is built under tests/, since the utilities' build removes what it
-# does not know from utils/sbin/.
-$(ARCH_BUILD)/tests/oompressure-guest: tests/cases/machine/oompressure_guest.c $(LIBC_STAMP)
+# The init is built in utils/sbin/test/, as those of SOLE_GUESTS are, since the
+# utilities' build removes each file of utils/sbin/ that it does not make.
+$(ARCH_BUILD)/utils/sbin/test/oompressure-guest: tests/cases/machine/oompressure_guest.c $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
 	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
 	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
 
 $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
-                             $(ARCH_BUILD)/tests/oompressure-guest $(DROPBEAR_BIN) \
+                             $(ARCH_BUILD)/utils/sbin/test/oompressure-guest $(DROPBEAR_BIN) \
                              | preflight krffs
 	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
 
@@ -2004,25 +2004,25 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # tests/system/ext2cut/check.py, whose guest boots the RAM root made below.
 SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-io fuse-uring \
              overlay uring virtiofs virtiofs-store virtiofs-write
-SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
-$(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
-$(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
-$(ARCH_BUILD)/utils/sbin/containers-guest: tests/system/containers/runtime/check.c
-$(ARCH_BUILD)/utils/sbin/containers-probe: tests/system/containers/runtime/probe.c
-$(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
-$(ARCH_BUILD)/utils/sbin/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c cut.h)
-$(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
-$(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
+SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/test/,$(SOLE_INITS:%=%-guest) containers-probe)
+$(ARCH_BUILD)/utils/sbin/test/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
+$(ARCH_BUILD)/utils/sbin/test/cgroup2-limits-guest: tests/system/limits/check.c
+$(ARCH_BUILD)/utils/sbin/test/containers-guest: tests/system/containers/runtime/check.c
+$(ARCH_BUILD)/utils/sbin/test/containers-probe: tests/system/containers/runtime/probe.c
+$(ARCH_BUILD)/utils/sbin/test/devbpf-guest: tests/cases/machine/devbpf_guest.c
+$(ARCH_BUILD)/utils/sbin/test/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c cut.h)
+$(ARCH_BUILD)/utils/sbin/test/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
+$(ARCH_BUILD)/utils/sbin/test/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
-$(ARCH_BUILD)/utils/sbin/fuse-io-guest: \
+$(ARCH_BUILD)/utils/sbin/test/fuse-io-guest: \
     $(addprefix tests/system/fuse/io/,check.c writeback.c io.h) tests/system/fuse/core/wire.h
-$(ARCH_BUILD)/utils/sbin/fuse-uring-guest: tests/system/fuse/uring/check.c \
+$(ARCH_BUILD)/utils/sbin/test/fuse-uring-guest: tests/system/fuse/uring/check.c \
     tests/system/fuse/core/wire.h rach2/sys/io/uring/abi.h
-$(ARCH_BUILD)/utils/sbin/overlay-guest: tests/system/containers/overlay/check.c
-$(ARCH_BUILD)/utils/sbin/uring-guest: tests/system/uring/check.c rach2/sys/io/uring/abi.h
-$(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
-$(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
-$(ARCH_BUILD)/utils/sbin/virtiofs-write-guest: tests/system/virtiofs/write.c
+$(ARCH_BUILD)/utils/sbin/test/overlay-guest: tests/system/containers/overlay/check.c
+$(ARCH_BUILD)/utils/sbin/test/uring-guest: tests/system/uring/check.c rach2/sys/io/uring/abi.h
+$(ARCH_BUILD)/utils/sbin/test/virtiofs-guest: tests/system/virtiofs/check.c
+$(ARCH_BUILD)/utils/sbin/test/virtiofs-store-guest: tests/system/virtiofs/store.c
+$(ARCH_BUILD)/utils/sbin/test/virtiofs-write-guest: tests/system/virtiofs/write.c
 $(SOLE_GUESTS): $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
@@ -2032,7 +2032,7 @@ $(SOLE_GUESTS): $(LIBC_STAMP)
 
 # Each image is 4 MiB but the containers', which holds runc.
 SOLE_MIB_containers = 16
-$(IMAGES_DIR)/containers-test.krffs: $(ARCH_BUILD)/utils/sbin/containers-probe $(RUNC_STAMP)
+$(IMAGES_DIR)/containers-test.krffs: $(ARCH_BUILD)/utils/sbin/test/containers-probe $(RUNC_STAMP)
 $(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
     $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
                                 $(ARCH_BUILD)/utils/sbin/%-guest | preflight krffs

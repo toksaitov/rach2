@@ -1,3 +1,3 @@
 # RAM root of the ext2cut suite, whose process 1 is the load the host logs and cuts.
 dir 0755 /sbin
-file 0755 /sbin/init build/utils/sbin/ext2cut-guest
+file 0755 /sbin/init build/utils/sbin/test/ext2cut-guest
