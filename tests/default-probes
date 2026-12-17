@@ -238,6 +238,7 @@ musl/mountapimusl
 # The synthetic file systems a container mounts for itself: a devpts with its own
 # numbers and ptmx, a proc with hidepid= and subset=, a sysfs, and covers on them.
 musl/synthmntmusl
+musl/devptsracemusl
 # memfd_create, its descriptor and name, and each seal.
 musl/memfdmusl
 # Memory seals, remote advice and release, cache counts and secret memory.

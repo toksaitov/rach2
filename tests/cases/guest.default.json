@@ -7384,6 +7384,34 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
     },
     {
+      "case_id": "guest.default.devptsracemusl",
+      "behavior": "fstat and statx of a pipe, an eventfd, a socket and files of /proc, /dev and /dev/pts, without pause on three processors, find their mounts while three others make and take down devpts mounts by mount(2) and by fsmount and a fourth copies mount namespaces that hold them.",
+      "units": ["default", "musl/devptsracemusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 4, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "devptsracemusl", "stdin": null, "role": "ordinary", "privileges": "root", "isolation": [], "children": "reaped", "cleanup": "the namespace's end takes the mounts"},
+      "assertions": [
+        {"assertion_id": "setup", "checks": "the program has a mount namespace of its own, private, with a tmpfs at /tmp", "source": "program"},
+        {"assertion_id": "mounts", "checks": "each mounter makes and unmakes its 3000 devpts mounts, by mount(2) with and without newinstance and by fsmount, placed or closed unplaced, and the copier's namespaces each mount one, with no call refused", "source": "program"},
+        {"assertion_id": "stats", "checks": "every fstat and statx of the statters' descriptors succeeds while the mounts are made, and the kernel lives through them", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 4000, "cpu_ceiling_millis": 4000, "memory_bytes": 536870912, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "devptsracemusl", "node": "tests/musl/devptsracemusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "system", "reason": "the fault the probe forces stops the kernel, which on a native machine would stop the machine and every service on it"}
+    },
+    {
       "case_id": "guest.default.memfdmusl",
       "behavior": "memfd_create makes an anonymous file with its seals, and the seal commands behave as Linux's on memfd, KRFFS and tmpfs files.",
       "units": ["default", "musl/memfdmusl"],
