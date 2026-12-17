@@ -13,7 +13,8 @@
 # of a menu laid out before the desktops had entries, `--id console`, whose
 # word may stand anywhere on its line, keeps rach2.desktop=console at its
 # end. No bootctl verb rewrites the menu, so the words stay on the lines
-# that a commit and a fallback copy select. The new menu is written beside
+# that a commit and a fallback copy select. Check the new lines with
+# bootctl while the partition is read-only. The new menu is written beside
 # the old one and put in place in the order rach2-install's finish_file and
 # publish_file use, so that a stop leaves the old menu or the new one whole,
 # or a kept copy that the next run puts back; then bootctl reads the
@@ -26,15 +27,9 @@ say()
     echo "bootwords: $*" >&2
 }
 
-# put: give the menu its words, or fail.
-put()
+# render: print the menu with its new words, or fail.
+render()
 {
-    if [ ! -e $f ] && [ -e $f.keep ]; then
-        { rm -f $f.new && cp $f.keep $f.new && sync && cmp -s $f.keep $f.new &&
-            mv $f.new $f && sync; } || return 1
-        say "the menu, whose name a stop took while it was replaced, is put back from its kept copy"
-    fi
-    rm -f $f.new $f.keep && sync || return 1
     awk -v words="$words" '
         # drop: remove every whole word of the line that matches RE.
         function drop(re) {
@@ -62,7 +57,19 @@ put()
         }
         { print }
         END { if (roots == 0) exit 1 }
-    ' $f > $f.new || { say "no line of $f boots the root"; return 1; }
+    ' "$1"
+}
+
+# put: give the menu its words, or fail.
+put()
+{
+    if [ ! -e $f ] && [ -e $f.keep ]; then
+        { rm -f $f.new && cp $f.keep $f.new && sync && cmp -s $f.keep $f.new &&
+            mv $f.new $f && sync; } || return 1
+        say "the menu, whose name a stop took while it was replaced, is put back from its kept copy"
+    fi
+    rm -f $f.new $f.keep && sync || return 1
+    printf '%s' "${menu%.}" > "$f.new" || return 1
     if cmp -s $f $f.new; then
         rm -f $f.new && sync
         return
@@ -72,8 +79,24 @@ put()
 }
 
 [ -n "$p" ] && [ -n "$words" ] || { say "usage: sh -s BOOT WORDS"; exit 1; }
-if ! mkdir -p /mnt/p1 || ! mount -t vfat "$p" /mnt/p1; then
-    say "$p would not mount"
+if ! mkdir -p /mnt/p1 || ! mount -t vfat -o ro "$p" /mnt/p1; then
+    say "$p would not mount read-only"
+    exit 1
+fi
+source=$f
+if [ ! -e "$source" ] && [ -e "$f.keep" ]; then
+    source=$f.keep
+fi
+if ! menu=$(render "$source" && printf .); then
+    s=1
+    say "no line of $source boots the root"
+elif ! printf '%s' "${menu%.}" | bootctl check-config -; then
+    s=1
+fi
+umount /mnt/p1 || { say "$p would not unmount"; exit 1; }
+[ "${s:-0}" -eq 0 ] || exit 1
+if ! mount -t vfat "$p" /mnt/p1; then
+    say "$p would not mount for writing"
     exit 1
 fi
 put || { s=1; say "the menu on $p could not be given its words"; }

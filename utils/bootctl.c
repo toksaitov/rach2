@@ -9,6 +9,7 @@
  *     bootctl status         what is installed, committed, and booting next
  *     bootctl kernel FILE    stage a kernel into the candidate slot
  *     bootctl config FILE    stage a boot menu into the rewritable slot
+ *     bootctl check-config FILE  check a menu before writing it
  *     bootctl grub FILE      write a boot loader into the unused tail slot
  *     bootctl commit         make the booted trial the saved default
  *     bootctl trial ID       boot one entry once, on the next boot only
@@ -126,6 +127,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../rach2/sys/bootline.h"
 #include "bootslot.h"
 #include "bootverb.h"
 #include "grubslot.h"
@@ -133,6 +135,9 @@
 /* The most of a menu this tool reads or writes: far more than the 8 KiB
  * slot of the disks this version builds. */
 #define MENU_MAX (4 * 1024 * 1024)
+
+/* The longest `rach2.rootimage=` value the kernel reads. */
+#define ROOT_IMAGE_MAX 95
 
 /* The ELF class of the kernel of this system's own architecture. The i686
  * kernel runs no x86-64 program, so an x86-64 system takes only its own; the
@@ -236,7 +241,7 @@ static int dev_write(void *ctx, uint32_t lba, uint32_t count, const void *buf)
 #define LIST_MAX (8 * (UUID_LEN + 1))
 #define LEFT_MAX (64 * (UUID_LEN + 1))
 
-static char cmdline[1024];
+static char cmdline[BOOT_CMDLINE_MAX];
 static int cmdline_ready;
 
 /**
@@ -1041,45 +1046,174 @@ static int allowed(const char *const *list, int count, const char *word)
 }
 
 /**
- * Stage a boot menu into the rewritable slot.
- *
- * The call fails before anything is written if the file is empty or does
- * not fit the slot, or if the disk has no menu slot, which is all this can
- * check.
- * It is not a completeness test: a transfer cut after a whole menuentry
- * produces a file that parses, and nothing here can tell it from what the
- * sender meant. A caller who needs that compares a digest.
- *
- * The stub defines the required entries before sourcing this file. The file
- * is unrestricted GRUB script and can change the variables used to select
- * the default or boot a kernel directly. Returns 0, or 1 having said why not.
+ * Count bytes one GRUB argument takes in the Multiboot line. GRUB quotes
+ * arguments with spaces and escapes literal quotes and backslashes.
+ * Advance *at past the word, within [*at, end).
  */
-static int cmd_config(const char *path)
+static size_t menu_word(const char **at, const char *end)
+{
+    const char *start = *at, *p = start;
+    size_t n = 0;
+    int quote = 0, space = 0;
+
+    while (p < end) {
+        int c = *p++;
+
+        if (!quote && strchr(" \t\r;", c)) {
+            p--;
+            break;
+        }
+        if (c == '\\' && quote != '\'' && p < end) {
+            c = *p++;
+            if (c == '\n') {
+                continue;
+            }
+        } else if (c == '\"' || c == '\'') {
+            if (c == quote) {
+                quote = 0;
+                continue;
+            }
+            if (!quote) {
+                quote = c;
+                continue;
+            }
+        }
+        space |= c == ' ';
+        n += (c == '\\' || c == '\"' || c == '\'') ? 2 : 1;
+    }
+    *at = p;
+    if ((size_t)(p - start) == sizeof("${rach2_image}") - 1 &&
+        memcmp(start, "${rach2_image}", sizeof("${rach2_image}") - 1) == 0) {
+        return sizeof("rach2.rootimage= rach2.generation=candidate") - 1 + ROOT_IMAGE_MAX;
+    }
+    return n + (space ? 2 : 0);
+}
+
+/**
+ * Return the Multiboot argument length of a direct command in [*at, end).
+ * Stop at its next command separator and advance *at to the next command.
+ */
+static size_t menu_command(const char **at, const char *end)
+{
+    const char *p = *at, *word;
+    size_t length = 0, n;
+    unsigned int argc = 0;
+    int boot = 0;
+
+    while (p < end) {
+        if (*p == '\\' && p + 1 < end && p[1] == '\n') {
+            p += 2;
+            continue;
+        }
+        if (*p == ' ' || *p == '\t' || *p == '\r') {
+            p++;
+            continue;
+        }
+        if (*p == '#') {
+            p = end;
+            break;
+        }
+        if (*p == ';') {
+            p++;
+            break;
+        }
+        word = p;
+        n = menu_word(&p, end);
+        if (argc == 0) {
+            if ((p - word == 4 && memcmp(word, "then", 4) == 0) ||
+                (p - word == 4 && memcmp(word, "else", 4) == 0)) {
+                continue;
+            }
+            boot = (p - word == 9 && memcmp(word, "multiboot", 9) == 0) ||
+                   (p - word == 10 && memcmp(word, "multiboot2", 10) == 0);
+        } else if (boot && argc >= 2) {
+            length += n + (argc > 2);
+        }
+        argc++;
+    }
+    *at = p;
+    return length;
+}
+
+/**
+ * Check direct multiboot commands in a menu, counting their arguments as
+ * GRUB puts them in the boot record. The fixed menu's image and generation
+ * expansion is counted at its maximum. Returns 0, or 1 with the first
+ * overlong command's line number and byte count. GRUB code that computes or
+ * sources other boot commands must check those commands where they are made.
+ */
+static int menu_lines_ok(const char *name, const uint8_t *text, size_t size)
+{
+    const char *p = (const char *)text, *limit = p + size, *end;
+    unsigned int line = 1, first;
+    size_t length;
+
+    while (p < limit) {
+        first = line;
+        end = p;
+        do {
+            end = memchr(end, '\n', (size_t)(limit - end));
+            line++;
+        } while (end && end > p && end[-1] == '\\' && ++end < limit);
+        if (!end) {
+            end = limit;
+        }
+        while (p < end) {
+            length = menu_command(&p, end);
+            if (length > KERNEL_LINE_MAX) {
+                fprintf(stderr, "bootctl: %s:%u: kernel command line is %u bytes, limit %d\n", name,
+                        first, (unsigned)length, KERNEL_LINE_MAX);
+                return 1;
+            }
+        }
+        p = end < limit ? end + 1 : end;
+    }
+    return 0;
+}
+
+/**
+ * Read and check a menu, and stage it in the rewritable slot if requested.
+ * Check mode accepts stdin as `-` and needs no boot partition. Staging also
+ * requires a menu slot large enough to hold the file. Returns 0, or 1 with
+ * a diagnostic. This does not check GRUB script syntax or completeness.
+ */
+static int cmd_config(const char *path, int check)
 {
     static uint8_t text[MENU_MAX];
     FILE *f;
     size_t size;
+    int extra = EOF, failed;
 
-    f = fopen(path, "rb");
+    f = check && strcmp(path, "-") == 0 ? stdin : fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "bootctl: cannot open '%s'\n", path);
         return 1;
     }
     size = fread(text, 1, sizeof(text), f);
-    if (ferror(f)) {
+    if (size == sizeof(text)) {
+        extra = fgetc(f);
+    }
+    failed = ferror(f);
+    if (f != stdin) {
         fclose(f);
+    }
+    if (failed) {
         fprintf(stderr, "bootctl: reading '%s' failed\n", path);
         return 1;
     }
-    if (size == sizeof(text) && fgetc(f) != EOF) {
-        fclose(f);
+    if (extra != EOF) {
         fprintf(stderr, "bootctl: '%s' is larger than this tool reads\n", path);
         return 1;
     }
-    fclose(f);
-    if (size == 0) {
-        fprintf(stderr, "bootctl: '%s' is empty\n", path);
+    if (size == 0 || memchr(text, 0, size) != NULL) {
+        fprintf(stderr, "bootctl: '%s' is empty or contains a nul byte\n", path);
         return 1;
+    }
+    if (menu_lines_ok(path, text, size) != 0) {
+        return 1;
+    }
+    if (check) {
+        return 0;
     }
     if (open_slot() != 0) {
         return 1;
@@ -1244,12 +1378,6 @@ static int trial_drops(const char *word, size_t len)
     }
     return 0;
 }
-
-/* The kernel keeps a line of this many bytes and cuts a longer one
- * (rach2/cmdline.md). */
-#define KERNEL_LINE_MAX 510
-/* The longest `rach2.rootimage=` value the kernel reads. */
-#define ROOT_IMAGE_MAX  95
 
 /**
  * Put in `tokens`, each after a space, the words of this boot's line that a
@@ -1459,8 +1587,7 @@ static int root_image_spec(const char *spec)
  * The entry boots the candidate slot's kernel, which `bootctl kernel` may
  * have just staged, with `rach2.rootimage=SPEC:/PATH`, `rach2.slot=trialroot`
  * and the rest of this boot's line, so that the trial root has this
- * machine's network and console; the two come first, so that a line the
- * kernel cuts keeps them. The entry goes into the menu slot between
+ * machine's network and console. The entry goes into the menu slot between
  * TRIAL_BEGIN and TRIAL_END, in place of an earlier one; the rest of the
  * menu is kept. Returns 0, or 1 having said why not.
  */
@@ -1468,14 +1595,15 @@ static int cmd_rootimage(const char *spec)
 {
     static char tokens[KERNEL_LINE_MAX + 1];
     char serial[10];
-    size_t used;
+    size_t used, length;
 
     if (!root_image_spec(spec) || open_slot() != 0 || menu_load() != 0 ||
         trial_tokens(tokens, &used) != 0) {
         return 1;
     }
-    if (strlen("rach2.rootimage= rach2.slot=trialroot") + strlen(spec) + used > KERNEL_LINE_MAX) {
-        fprintf(stderr, "bootctl: the trial's line would pass the kernel's %d bytes\n",
+    length = strlen("rach2.rootimage= rach2.slot=trialroot") + strlen(spec) + used;
+    if (length > KERNEL_LINE_MAX) {
+        fprintf(stderr, "bootctl: the trial's line is %u bytes, limit %d\n", (unsigned)length,
                 KERNEL_LINE_MAX);
         return 1;
     }
@@ -2558,6 +2686,7 @@ static void usage(void)
     fprintf(stderr, "usage: bootctl status\n");
     fprintf(stderr, "       bootctl kernel <file>\n");
     fprintf(stderr, "       bootctl config <file>\n");
+    fprintf(stderr, "       bootctl check-config <file|->\n");
     fprintf(stderr, "       bootctl grub <file>\n");
     fprintf(stderr, "       bootctl commit\n");
     fprintf(stderr, "       bootctl trial <entry>\n");
@@ -2622,7 +2751,9 @@ int main(int argc, char **argv)
     case BOOTVERB_KERNEL:
         return cmd_kernel(arg);
     case BOOTVERB_CONFIG:
-        return cmd_config(arg);
+        return cmd_config(arg, 0);
+    case BOOTVERB_CHECK_CONFIG:
+        return cmd_config(arg, 1);
     case BOOTVERB_GRUB:
         return cmd_grub(arg);
     case BOOTVERB_TRIAL:

@@ -1965,6 +1965,18 @@ boot_marked() { # boot_marked DIR
         grep -q 'rach2\.slot=fallback' "$slot_menu" 2>/dev/null
 }
 
+# Check the menu an update will inherit, with its requested console words,
+# while the boot partition or its kept copy is mounted read-only.
+check_update_lines() { # check_update_lines MENU
+    bootctl check-config "$1" || die "the installed menu was refused"
+    if [ -n "$update_console" ] || [ -n "$update_i915" ]; then
+        update_lines=$(console_lines "$1" "${update_console:+1}" "${update_i915:-0}") ||
+            die "the installed root's menu could not be read"
+        printf '%s\n' "$update_lines" | bootctl check-config - ||
+            die "the menu with the requested console words was refused"
+    fi
+}
+
 # Status 0 when the boot partition of DISK, a whole disk, is this system's:
 # boot_marked, with one of its two slots or both. `bootctl status` is no
 # proof, since it reads the slots' names and the volume's structure and
@@ -1978,6 +1990,7 @@ boot_ours() { # boot_ours DISK
     mounted_boot=$BOOT_MNT
     slot_ours=1
     if boot_marked "$BOOT_MNT" && [ "$slot_count" -ge 1 ]; then
+        [ "${2:-}" != update ] || check_update_lines "$slot_menu"
         slot_ours=0
     fi
     umount "$BOOT_MNT" || die "${1}p1 would not unmount"
@@ -1999,6 +2012,7 @@ boot_kept() { # boot_kept DISK
     if [ -f "$slot_keep/complete" ] && [ -f "$slot_keep/sector" ] &&
         [ "$(wc -c < "$slot_keep/sector")" -eq 512 ] &&
         boot_marked "$slot_keep/files" && [ "$slot_count" -eq 2 ]; then
+        [ "${2:-}" != update ] || check_update_lines "$slot_menu"
         slot_ours=0
     fi
     umount "$RECOVERY_MNT" || die "the recovery partition of $1 would not unmount"
@@ -2105,18 +2119,8 @@ grow_slots() { # grow_slots BOOT
     return "$slots_short"
 }
 
-# Give the installed root's boot lines one rach2.console=term token when
-# CONSOLE is 1, and one rach2.i915 token when I915 is 1, on BOOT. The new
-# menu is written beside the old one and put in place by `publish_file`,
-# then the partition is unmounted and bootctl reads it before the caller
-# arms a trial. Recovery lines keep their bytes.
-set_update_console() { # set_update_console BOOT CONSOLE I915
-    mkdir -p "$BOOT_MNT" || die "the boot mount directory could not be made"
-    mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to set its console"
-    mounted_boot=$BOOT_MNT
-    console_menu="$BOOT_MNT/boot/grub/grub.cfg"
-    finish_file "$console_menu" || die "the menu of $1 that a stop left could not be put back"
-    console_new="$console_menu.new"
+# Print FILE's boot lines with the requested console and Intel flags.
+console_lines() { # console_lines FILE CONSOLE I915
     awk -v console="$2" -v i915="$3" '
         # drop: remove every whole word of the line that matches RE.
         function drop(re) {
@@ -2134,7 +2138,27 @@ set_update_console() { # set_update_console BOOT CONSOLE I915
         }
         { print }
         END { if (roots == 0) exit 1 }
-    ' "$console_menu" > "$console_new" || die "the installed root's menu could not be written"
+    ' "$1"
+}
+
+# Give the installed root's boot lines one rach2.console=term token when
+# CONSOLE is 1, and one rach2.i915 token when I915 is 1, on BOOT. The new
+# menu is written beside the old one and put in place by `publish_file`,
+# then the partition is unmounted and bootctl reads it before the caller
+# arms a trial. Recovery lines keep their bytes.
+set_update_console() { # set_update_console BOOT CONSOLE I915
+    mkdir -p "$BOOT_MNT" || die "the boot mount directory could not be made"
+    mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to set its console"
+    mounted_boot=$BOOT_MNT
+    console_menu="$BOOT_MNT/boot/grub/grub.cfg"
+    finish_file "$console_menu" || die "the menu of $1 that a stop left could not be put back"
+    console_text=$(console_lines "$console_menu" "$2" "$3" && printf .) ||
+        die "the installed root's menu could not be read"
+    printf '%s' "${console_text%.}" | bootctl check-config - ||
+        die "the console menu was refused"
+    console_new="$console_menu.new"
+    printf '%s' "${console_text%.}" > "$console_new" ||
+        die "the console menu could not be written"
     if cmp -s "$console_menu" "$console_new"; then
         rm -f "$console_new" || die "the spare menu could not be removed"
     else
@@ -2220,10 +2244,9 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     mounted_boot=$BOOT_MNT
     console_menu="$BOOT_MNT/boot/grub/grub.cfg"
     finish_file "$console_menu" || die "the menu of $1 that a stop left could not be put back"
-    console_new="$console_menu.new"
     # Status 0 with the new menu written, 10 for a menu already laid out for
     # DESKTOPS and 11 for one that lacks an entry the layout is made from.
-    awk -v desktops="$2" '
+    menu_text=$(awk -v desktops="$2" '
     BEGIN {
         text_title = "Rach2 with a command line only, in text mode"
         pc_if = "if [ \"$grub_platform\" = pc ]; then"
@@ -2426,19 +2449,22 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         print ""
         print "set timeout=3"
     }
-    ' "$console_menu" > "$console_new"
+    ' "$console_menu"; rc=$?; printf .; exit "$rc")
     case $? in
         0)
+            printf '%s' "${menu_text%.}" | bootctl check-config - ||
+                die "the menu with the desktops' entries was refused"
+            console_new="$console_menu.new"
+            printf '%s' "${menu_text%.}" > "$console_new" ||
+                die "the menu with the desktops' entries could not be written"
             publish_file "$console_menu" ||
                 die "the menu with the desktops' entries could not be put in place"
             mu_said="menu: $1 has an entry for each desktop of the root (${2:-none}), the console and the advanced options"
             ;;
         10)
-            rm -f "$console_new" || die "the spare menu could not be removed"
             mu_said="$1's menu has the entries of the root's desktops (${2:-none})"
             ;;
         11)
-            rm -f "$console_new" || die "the spare menu could not be removed"
             mu_said="$1's menu lacks the candidate's, the fallback's or recovery's entry to make the new menu from; it is left as it was"
             ;;
         *)
@@ -3019,7 +3045,7 @@ only copy of its homes; update $kept_disk again before $update_disk"
     # them. And the disk carries a root of this system, or an archive of its
     # configuration (`root_owned`), or an update of this boot wrote its root
     # and stopped.
-    if boot_ours "$update_disk" || boot_kept "$update_disk"; then
+    if boot_ours "$update_disk" update || boot_kept "$update_disk" update; then
         [ -n "$kept_entry" ] || root_owned "$update_disk" ||
             die "$update_disk carries no root of this system and no archive of its configuration; \
 it was not installed from here"

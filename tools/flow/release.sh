@@ -1274,7 +1274,7 @@ install()
     done
     lenovo 'cat /dev/shm/install.log' >> "$state/log" 2>&1
     boot_words
-    lenovo "sh -s /dev/disk${disk}p1 '$bwords rach2.desktop=console'" < "$repo/tools/flow/bootwords.sh" \
+    lenovo "sh -s /dev/disk${disk}p1 '$bwords rach2.desktop=console'" < "$state/wt/tools/flow/bootwords.sh" \
         > "$state/bootwords.log" 2>&1 ||
         fail install "the root's lines could not be given their words: $(tr '\n' ' ' < "$state/bootwords.log")"
     cat "$state/bootwords.log" >> "$state/log"
@@ -4207,7 +4207,7 @@ main()
         where || fail commit "the machine answered as another machine"
         [ -n "$now" ] || later "the machine does not answer"
         boot_words
-        lenovo "sh -s /dev/disk${disk}p1 '$bwords'" < "$repo/tools/flow/bootwords.sh" \
+        lenovo "sh -s /dev/disk${disk}p1 '$bwords'" < "$state/wt/tools/flow/bootwords.sh" \
             > "$state/desktopwords.log" 2>&1 ||
             fail commit "the root's lines kept rach2.desktop=console: $(tr '\n' ' ' < "$state/desktopwords.log")"
         cat "$state/desktopwords.log" >> "$state/log"

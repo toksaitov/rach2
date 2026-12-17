@@ -61,8 +61,9 @@ static enum bootverb parse(char *a1, char *a2, char *a3, const char **arg)
 static void check_known(void)
 {
     static const char *const names[] = {
-        "status",   "commit", "cancel", "kernel", "config",     "trial",  "env",       "grub",
-        "fallback", "booted", "image",  "fsck",   "generation", "return", "rootimage", "checked"};
+        "status",     "commit", "cancel",    "kernel",  "config",      "trial",
+        "env",        "grub",   "fallback",  "booted",  "image",       "fsck",
+        "generation", "return", "rootimage", "checked", "check-config"};
     unsigned i;
 
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {

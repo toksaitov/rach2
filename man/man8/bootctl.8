@@ -12,6 +12,8 @@
 .Nm
 .Cm config Ar FILE
 .Nm
+.Cm check-config Ar FILE | -
+.Nm
 .Cm grub Ar FILE
 .Nm
 .Cm commit
@@ -281,6 +283,25 @@ The file is unrestricted GRUB script and can change the variables used
 to select the default or boot a kernel directly.
 An empty file, a file larger than the slot, or a disk without a menu
 slot is refused.
+The command also checks the boot lines as
+.Cm check-config
+does, before writing the slot.
+.It Cm check-config Ar FILE | -
+Read the menu from
+.Ar FILE
+or standard input when given
+.Ql - .
+Refuse a direct
+.Ic multiboot
+or
+.Ic multiboot2
+command that gives the kernel more than 1022 bytes, reporting its length.
+For the fixed menu's
+.Ql ${rach2_image}
+word, allow for the longest root image and a generation selection.
+A script that computes or sources other commands must check the lines
+it produces.
+This command needs no boot partition.
 .It Cm grub Ar FILE
 Replace the i386-pc GRUB core image through
 .Pa /dev/grubcore ,
@@ -373,7 +394,7 @@ The entry's line is
 .Ql rach2.rootimage=SPEC:/PATH rach2.slot=trialroot
 followed by this boot's words, less those that choose the root, the slot
 or the first program, so that the trial root has this machine's network
-and console; a line longer than the kernel's 510 bytes is refused.
+and console; a line longer than the kernel's 1022 bytes is refused.
 It then sets
 .Ql next_entry=trialroot .
 The stub's menu sets its default after it reads the slot and knows no
@@ -588,7 +609,7 @@ of the recovery partition, entry 2 of the disk whose entry 1 is the boot
 partition, which GRUB finds by its FAT serial, with the line
 .Ql rach2.root=ram rach2.slot=recovery rach2.fsck=UUID[,UUID...]
 followed by this boot's words, less those that choose the root, the slot,
-the first program or a check; a line longer than the kernel's 510 bytes is
+the first program or a check; a line longer than the kernel's 1022 bytes is
 refused.
 The command writes the entry at the end of the menu slot, between the
 lines
@@ -769,7 +790,7 @@ refuses an operand with
 or
 .Ql bootctl: 'SPEC' is not SPEC:/PATH of at most 95 bytes ,
 a line too long with
-.Ql bootctl: the trial's line would pass the kernel's 510 bytes ,
+.Ql bootctl: the trial's line is N bytes, limit 1022 ,
 and a menu that would not fit with
 .Ql bootctl: the menu with the trial root's entry does not fit the N-byte slot .
 .Ql bootctl trial trialroot

@@ -446,6 +446,10 @@ sets the same lines to carry
 exactly once, which binds the Intel graphics driver to the machine's chip
 .Pq Xr i915 4 .
 Recovery lines are unchanged.
+The update checks the installed menu and requested console options
+before mounting the boot partition writable.
+It checks the new menu before writing it.
+An overlong kernel command line is reported with its byte count.
 The new menu is replaced as described under
 .Sx Replacing a boot file ,
 then the partition is unmounted and checked with
@@ -814,6 +818,10 @@ word and every other
 word taken off; for the text mode's entry its own, or the candidate's when
 it has none; and the fallback's and recovery's as they are; so the
 root, network and console words of the machine's menu stay.
+The update checks the installed menu and requested console options
+before mounting the boot partition writable.
+It checks the new menu before writing it.
+An overlong kernel command line is reported with its byte count.
 The new menu is replaced as described under
 .Sx Replacing a boot file ,
 and checked with
