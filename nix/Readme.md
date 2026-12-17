@@ -81,6 +81,8 @@ rach2.apps.debian-xterm = {
 
 `locales` names a locale for each language of a program's menus, for a program that shows the language of `LC_MESSAGES` and reads no `LANGUAGE`: the launcher sets `LC_MESSAGES` to the first of them whose language `LANGUAGE` lists, so that the program shows the session's next language where it lacks the first, as LibreOffice's does in a Kyrgyz session.
 
+`prepare` is shell text that the launcher runs as the user before it sets `environment` and starts the program, which starts whatever its status: a repair of what the program left in the user's files and cannot repair itself, as VLC's launcher forgets a size of its window that is larger than the screen.
+
 From the Mac, start the guest in a shell of the testing host, as `tools/dev/testing.sh sh` opens: `testing.sh run` stops what its command leaves running, the guest with it.
 
 `make ARCH=x86_64 nix-system` builds the system for Rach2, as `nix-build nix/system -A toplevel` does, and `NIX_MODULES='[ /path/to/module.nix ]'` adds to it. Give an external module with related files as a directory with a `default.nix`. The generation keeps these sources and the pinned nixpkgs in the store, where every account can read them. Builds that pass a Nix function or attribute set as a module are for temporary systems and leave out the configuration files below.

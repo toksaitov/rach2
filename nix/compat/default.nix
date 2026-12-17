@@ -107,6 +107,17 @@ let
           default = { };
           description = "Variables the launcher sets for the program.";
         };
+        prepare = mkOption {
+          type = types.lines;
+          default = "";
+          example = "rm -f \"$HOME/.config/example/broken.conf\"";
+          description = ''
+            Shell text the launcher runs as the user before it sets
+            `environment` and starts the program: a repair of what the
+            program left in the user's files and cannot repair itself. The
+            program starts whatever its status.
+          '';
+        };
         locales = mkOption {
           type = types.listOf types.str;
           default = [ ];
@@ -224,15 +235,16 @@ let
                   esac
               done
             '';
+          prepare = lib.optionalString (config.prepare != "") "${config.prepare}\n";
           direct = pkgs.writeShellScriptBin name ''
-            ${exports}exec ${run} ${words} "$@"
+            ${prepare}${exports}exec ${run} ${words} "$@"
           '';
           fhs = pkgs.buildFHSEnv {
             inherit name;
             targetPkgs = p: desktopLibraries;
             multiPkgs = p: lib.optionals config.i386 (i386Libraries p) ++ config.libraries p;
             multiArch = config.i386;
-            profile = exports;
+            profile = prepare + exports;
             runScript = pkgs.writeShellScript "${name}-run" ''
               exec ${run} ${words} "$@"
             '';
