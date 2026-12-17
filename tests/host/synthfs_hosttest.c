@@ -683,8 +683,8 @@ static void dev_cpu_rows(void)
 /**
  * /proc/sys/net/ipv6/conf and net/ipv4/conf: a directory for `all`,
  * `default` and each interface in a slot, whatever its name, wlan4 among
- * them, and none for a name no slot holds; keep_addr_on_down in the first
- * and promote_secondaries in the second.
+ * them, and none for a name no slot holds; keep_addr_on_down in the first,
+ * promote_secondaries and forwarding in the second, and no accept_ra there.
  */
 static void ipv6_conf(void)
 {
@@ -713,7 +713,9 @@ static void ipv6_conf(void)
           synth_sys_ipv4(vp.sysent, &dir, &key) && eq(dir, "default") &&
           key == SYNTH_IPV4_PROMOTE_SECONDARIES && !synth_sys_ipv6(vp.sysent, &dir, &key));
     CHECK(synth_classify("proc/sys/net/ipv4/conf/wlan1", &vp) == VNODE_ENOENT);
-    CHECK(synth_classify("proc/sys/net/ipv4/conf/lo/forwarding", &vp) == VNODE_ENOENT);
+    CHECK(synth_classify("proc/sys/net/ipv4/conf/lo/forwarding", &vp) == VNODE_PROC_SYS_FILE &&
+          synth_sys_ipv4(vp.sysent, &dir, &key) && eq(dir, "lo") && key == SYNTH_IPV4_FORWARDING);
+    CHECK(synth_classify("proc/sys/net/ipv4/conf/lo/accept_ra", &vp) == VNODE_ENOENT);
 }
 
 /**
