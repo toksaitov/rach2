@@ -11,9 +11,8 @@ let
     root = ../..;
     fileset = lib.fileset.unions [
       ../.
-      ../../krffs/rach2_demo_ed25519.pub
-      ../../krffs/rach2_test_ed25519.pub
       (lib.fileset.maybeMissing ../../krffs/authorized_keys)
+      (lib.fileset.maybeMissing ../../krffs/machine_authorized_keys)
       (lib.fileset.maybeMissing ../../krffs/shadow)
       (lib.fileset.maybeMissing ../../krffs/test_authorized_keys)
       ../../man/man1/blender.1

@@ -12,8 +12,6 @@ let
   tree = lib.fileset.toSource {
     root = ../../../..;
     fileset = lib.fileset.unions [
-      ../../../../krffs/rach2_demo_ed25519.pub
-      ../../../../krffs/rach2_test_ed25519.pub
       (lib.fileset.maybeMissing ../../../../krffs/authorized_keys)
       (lib.fileset.maybeMissing ../../../../krffs/shadow)
       (lib.fileset.maybeMissing ../../../../krffs/test_authorized_keys)
@@ -22,6 +20,7 @@ let
       ../../../../man/man8
       ../../../../nix
       ../../../../tools/nix/space.sh
+      ../../../../utils/published-keys
       ../../../../vendor/gnu/desktop
       ../../../../vendor/gnu/desktops
       ../../../../vendor/tailscale/LICENSE

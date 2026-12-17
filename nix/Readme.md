@@ -36,7 +36,7 @@ sh nix/reference/run.sh click 13 13      # the menu
 
 ### The desktop
 
-At boot Rach2 shows the login window, which asks an account's name and password; the account's Xfce follows, and the window is back when the user logs out. Root, a system account and an account with a locked password do not log in there. A boot with `rach2.desktop=console` on the kernel's line starts no login window and leaves the screen to the console's login, where root and `test` log in with the development passwords of `krffs/shadow`. Over SSH, root takes the keys of `krffs/authorized_keys` and `test` those of `krffs/test_authorized_keys`, which `krffs/gen_demo_key.sh` writes, as on every image of the tree; a tree without them gives the public halves of `krffs/rach2_demo_ed25519` and `krffs/rach2_test_ed25519`.
+At boot Rach2 shows the login window, which asks an account's name and password; the account's Xfce follows, and the window is back when the user logs out. Root, a system account and an account with a locked password do not log in there. A boot with `rach2.desktop=console` on the kernel's line starts no login window and leaves the screen to the console's login, where root and `test` log in with the development passwords of `krffs/shadow`. Over SSH, root takes the keys of `krffs/authorized_keys` and `test` those of `krffs/test_authorized_keys`, which `krffs/gen_demo_key.sh` writes from the clone's own pairs, as on every image of the tree; a system built without them lets nobody in over SSH. A real machine's system adds [system/owner.nix](system/owner.nix): root takes the keys of `krffs/machine_authorized_keys`, its owner's, alone, and `test` takes none and keeps its password, which only the logins at the screen take. No system builds with a key whose private half is public ([published-keys(8)](../man/man8/published-keys.8)) in any account's list.
 
 `make ARCH=x86_64 nix-desktop`, on the testing host, writes a disk with this system, of 16 GiB or of `NIX_DESKTOP_SIZE` GiB, and [run.sh](../tests/system/installed-desktop/run.sh) boots it on Rach2 in QEMU and works it from a shell as `reference/run.sh` works the reference:
 
@@ -174,6 +174,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `system/rach2.nix` | what only Rach2 has: no Linux kernel, initrd, module loading or boot loader |
 | `system/default.nix` | the system for Rach2, `toplevel`, with `modules` to add to it |
 | `system/lenovo.nix` | what a release installs on the Lenovo: the desktop with every program of `apps/`, Docker, Tailscale, the remote desktop, pip and Wi-Fi |
+| `system/owner.nix` | who signs in to a real machine over SSH, which a release adds to it |
 | `system/installed.nix` | what `/etc/nixos` of an installed machine has |
 | `boot/default.nix` | `rach2-bootctl`, `rach2-generation`, and the program a switch runs; the SSH host keys' place |
 | `boot/mkroot.sh` | builds the root image of a generation |

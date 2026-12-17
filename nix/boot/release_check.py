@@ -246,7 +246,7 @@ lenovo netconsole 0
     # The command of `lenovo system-first`: it fails while @WORK@/first is
     # there, and leaves the saved default changed, which the release mends.
     "first.sh": """#!/bin/sh
-ssh -i krffs/rach2_demo_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=no \\
+ssh -i "$RACH2_MACHINE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no \\
     -o UserKnownHostsFile=/dev/null "root@$RACH2_MACHINE_ADDRESS" '
     [ ! -e /data/nixos/root.ext2 ] && echo first >> /data/first &&
     bootctl env saved_entry candidate; sync' || exit 1
@@ -527,9 +527,11 @@ class Release:
         for name, text in self.stubs.items():
             write(os.path.join(self.repo, name), self.fill(text).replace("@SELECT@", select), 0o755)
         write(self.repo + "/.gitignore", "build/\n")
-        os.makedirs(self.repo + "/krffs")
-        shutil.copy(KEY, self.repo + "/krffs")
-        os.chmod(self.repo + "/krffs/" + os.path.basename(KEY), 0o600)
+        os.makedirs(self.repo + "/utils")
+        shutil.copy(os.path.join(REPO, "utils/published-keys"), self.repo + "/utils")
+        # The machine's key, which lies outside the repository.
+        for name in ("", ".pub"):
+            shutil.copy(KEY + name, self.work + "/machine-key" + name)
         run("git", "init", "-q", "--bare", "-b", "master", self.work + "/origin")
         self.git("init", "-q", "-b", "master")
         self.git("remote", "add", "origin", self.work + "/origin")
@@ -621,7 +623,8 @@ class Release:
         once its output has `stop`."""
         env = dict(os.environ, PATH=self.work + "/bin:" + os.environ["PATH"],
                    RACH2_MACHINE_ADDRESS="127.0.0.1", RACH2_MACHINE_MAC=self.mac,
-                   RACH2_MACHINE_SERIAL=SERIAL, GIT_CONFIG_GLOBAL="/dev/null")
+                   RACH2_MACHINE_SERIAL=SERIAL, RACH2_MACHINE_KEY=self.work + "/machine-key",
+                   GIT_CONFIG_GLOBAL="/dev/null")
         log = os.path.join(self.work, "release")
         with open(log, "w", encoding="utf-8") as out:
             p = subprocess.Popen(
@@ -669,7 +672,7 @@ class Release:
     def ssh_run(self, command, seconds):
         """Run a command on the machine by ssh, for `seconds` at most."""
         return subprocess.run(
-            [self.work + "/bin/ssh", "-i", self.repo + "/krffs/rach2_demo_ed25519", "-o",
+            [self.work + "/bin/ssh", "-i", self.work + "/machine-key", "-o",
              "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "-o",
              "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no", "root@127.0.0.1",
              command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
