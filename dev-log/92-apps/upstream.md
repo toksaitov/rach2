@@ -496,3 +496,47 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing. `tools/flow/nixcheck.sh` uses `terminate-user` as it ends, and no login follows it in a release before the restart.
 * Status: unreported.
 * Next: check systemd's main branch, try `session_set_user` after the class is set, then report it.
+
+## QEMU stops virtio-gpu's queue while it unmaps a blob
+
+* Project: QEMU 10.2.1, Ubuntu's binary package on the testing host; Rach2 keeps no source.
+* Fails: each `RESOURCE_UNMAP_BLOB` stops the device's control queue for 10 ms in the mean, for every context of the guest. `virtio_gpu_virgl_unmap_resource_blob` (`hw/display/virtio-gpu-virgl.c:143-188`) removes the blob's memory region, raises `renderer_blocked` and suspends the command, and goes on only once RCU has freed the region. A program that frees hundreds of mapped buffers waits for them one at a time, and so does every other program on the GPU.
+* Found: 2026-12-17, the testing host, milestone 92, task 6479, when cases of the Venus dEQP-VK fraction passed dEQP's limit of 30 s.
+* Reproduction: start QEMU with `virtio-vga-gl,venus=on,blob=on,hostmem=4G` and `-trace enable=virtio_gpu_cmd_res_unmap_blob`, and run the case A of the evidence on Venus in a guest; the trace gives each unmap twice, `finish_unmapping 0` and then 1, 2 to 33 ms apart.
+* Evidence: [`dev-log/92-apps/venus-timeouts.md`](venus-timeouts.md), with the times on Debian's Linux and Rach2.
+* Rach2: nothing in the kernel, which sends what Linux sends; `tests/graphics/runners/deqp.sh` no longer ends a case by the clock.
+* Status: unreported.
+* Next: read QEMU's master for a change to the unmap, and measure whether the wait is RCU's batching (`call_rcu_thread` in `util/rcu.c`) or a processor thread that is slow to pass a quiescent state.
+
+## SuperTuxKart calls GL functions after it has unloaded GL
+
+* Project: SuperTuxKart 1.4, `lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp` and `src/graphics/sp/sp_mesh_buffer.cpp` at the tag `1.4`; Debian's `supertuxkart` 1.4+dfsg-5+b1, with `libsdl2-2.0-0` 2.32.4+dfsg-1 and `libglvnd0` 1.7.0-1+b2.
+* Fails: the game ends in a segmentation fault after its race, on Wayland. `~CIrrDeviceSDL` deletes the GL context, destroys the window and calls `SDL_Quit` (`CIrrDeviceSDL.cpp:232` to `:236`). SDL closes libEGL and libGL as the window goes, and the last close unmaps libGLdispatch. `~CIrrDeviceStub` runs next and drops the scene manager (`CIrrDeviceStub.cpp:69`), whose mesh cache frees each `SPMeshBuffer`; its destructor calls `glDeleteVertexArrays` and `glDeleteBuffers` (`sp_mesh_buffer.cpp:45` to `:60`) through pointers into libGLdispatch, whose code is no longer mapped. The comment at `CIrrDeviceSDL.cpp:217` knows of the late GL calls, but clears only the pointers of Irrlicht's own extension handler.
+* Found: 2026-12-17, on the testing host, milestone 92, in the full run's cases `machine.games-native.supertuxkart` and `machine.games-native.supertuxkart-i386`.
+* Reproduction: on Debian 13 under a headless Weston, with `SDL_VIDEODRIVER=wayland` and `SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0`, run `supertuxkart --profile-time=10 --track=hacienda --numkarts=4 --seed=1 --fullscreen --screensize=640x400`. The table is printed and the program then dies of SIGSEGV, in four runs of four.
+* Evidence: [`supertuxkart-exit.txt`](supertuxkart-exit.txt), the unmapped libraries and the stack on Rach2 and the kernel's lines and the stack on Debian. The i386 game passed the case on 2026-11-11 at `9f5f01d2b`; what kept the fault from showing then is not known.
+* Rach2: `tests/graphics/runners/games.sh` judges the race and the exit apart, and takes this fault, in 1.4 and after the whole table, for a known end. The game itself is Debian's, unchanged.
+* Status: unreported.
+* Next: run a build of master, whose destructor of 2026-12-17 still ends SDL's video before the scene manager is dropped, by reading; then send a patch that drops the scene manager before the context is deleted.
+
+## KVM's set_memory_region_test unmaps the guest's memory while its vCPU thread still reads it
+
+* Project: Linux 6.12.115, `tools/testing/selftests/kvm/set_memory_region_test.c`, from the tarball that `vendor/gnu/kvm/sources.txt` pins.
+* Fails: the test can end in a segmentation fault in a DELETE round. Its main thread is to wait on the semaphore `vcpu_ready` for each message of the guest, but a MOVE round posts five (lines 149 to 172) and waits for three (139, 215, 217), and no round resets the semaphore, so two posts stay over from each. After two MOVE rounds every wait of a DELETE round returns at once and only `usleep(100000)` (line 107) is left between its steps. The last step deletes slot 0 (line 303), and `__vm_mem_region_delete` then unmaps the guest's memory (`lib/kvm_util.c:728`). A vCPU thread that has fallen behind still copies the guest's message from there (`lib/ucall_common.c:156`). The message is the first of the pool, after its bitmap of 64 bytes, so the address ends in 0x040. The same lateness can fail the check of the guest's last RIP (line 320) when KVM_RUN ends in KVM_EXIT_INTERNAL_ERROR.
+* Found: 2026-12-17, on the testing host, milestone 92, in the full run's case `machine.kvm.selftests` on x86-64, beside the run's other guests.
+* Reproduction: `strace -f -P anon_inode:kvm-vcpu:0 -e trace=ioctl -e inject=ioctl:delay_exit=30000 set_memory_region_test 2`, which died so in three runs of ten on Debian's Linux 6.12.107 and in three of ten on Rach2.
+* Evidence: [`set-memory-region.txt`](set-memory-region.txt), the counts on both kernels and the calls before a fault. With the semaphore reset in each round no run of 36 on the two kernels had the fault; one of 20 on Rach2 still failed the RIP check, which the 100 ms alone guard.
+* Rach2: `tests/kvm/corpus.sh` runs the test again, three runs at most, after one of these two ends in a DELETE round, and fails any other end at once. The program is Linux's, unchanged.
+* Status: unreported.
+* Next: send a patch that resets the semaphore in `spawn_vm`; master of 2026-12-17 has the same posts and waits, by reading.
+
+## wpa_supplicant stops trying after it selects the access point that just failed
+
+* Project: wpa_supplicant 2.12, `wpa_supplicant-2.12.tar.gz`, SHA-256 `08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6`.
+* Fails: after a failed join the station stays disconnected and never scans again. When an access point fails for the first time, `wpas_connection_failed()` (`wpa_supplicant/wpa_supplicant.c:9151`) calls `wpa_supplicant_fast_associate()` and returns without a scan request when that gives 1. It gives 1 whenever it has selected an access point of the last scan, also the one that just failed: with more than one network enabled an access point is ignored only from its second failure (`wpa_supplicant/events.c:1676`). `wpa_supplicant_connect()` (`wpa_supplicant/events.c:2058`) then starts nothing: the state is still `AUTHENTICATING` and `pending_bssid` the same, which `sme_event_auth_timed_out()` clears only after the call. With two networks known, a network with two access points comes to this when both are silent, since the one tried last is the only one left. By the code, so does a network with one, at its first failure after the ignore list was cleared; that was not tried alone.
+* Found: 2026-12-17 on the testing host, in milestone 92 (#6490), with the access points' guest frozen for 28 s while `machine.wifi.robust` ran.
+* Reproduction: two hostapd of one name, and a station that is joined to one of them and knows a second network. Stop both without a deauthentication, as by stopping their virtual machine, until the station has failed to join each once, within 5 s of its last scan, and let them go on. With `wpa_cli log_level debug` the last lines are `Already associated or trying to connect with the selected AP` and `State: AUTHENTICATING -> DISCONNECTED`, and nothing follows. The row `stopped` of `machine.wifi.robust` does this.
+* Evidence: [wifi-stalls.md](wifi-stalls.md) and issue #6490. The station was off for over 5 minutes in both tries while its own `iw dev wlan0 scan` listed the access points.
+* Rach2: `vendor/hostap/connection-failed-rescan.patch` asks for a scan unless the quick retry has started an attempt. `nix/wifi/default.nix` makes the same change to nixpkgs' 2.12.
+* Status: unreported.
+* Next: check the main branch, which was not read, then send the patch. The quick retry came with [a patch of August 2025](https://lists.infradead.org/pipermail/hostap/2025-August/043654.html), before which a failed join asked for a scan of the network's channels.

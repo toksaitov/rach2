@@ -43,7 +43,7 @@ memslot_modification_stress_test,-b,64M pass pass
 memslot_perf_test outer_kvm?fail:pass pass inside a machine of KVM, its RW case's first write of each page is a nested exit, so that a pass outlasts host_perform_sync's alarm(10) (memslot_perf_test.c:418-426), as under Linux 6.12 as the host of the same machine (dev-log/84-locks/84-33.md)
 pre_fault_memory_test pass pass
 rseq_test outer_kvm?pass:hypervisor?skip:pass pass under another hypervisor, as under the Mac's TCG, where etude gives the machine one processor, skips for want of CPU_COUNT(&possible_mask) >= 2, as Linux does on one processor (dev-log/84-locks/84-239.md)
-set_memory_region_test pass fail Linux: Unexpected exit mmio address = 0x180000
+set_memory_region_test pass fail runs again after an end of its own race, three runs at most (Readme.md, Design); Linux: Unexpected exit mmio address = 0x180000
 steal_time pass pass
 system_counter_offset_test pass pass
 x86_64/amx_test skip skip Required XSAVE feature 'XFEATURE_MASK_XTILE_DATA' not supported

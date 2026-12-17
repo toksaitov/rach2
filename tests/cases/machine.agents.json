@@ -35,7 +35,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -86,7 +86,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -131,7 +131,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -182,7 +182,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -227,7 +227,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -278,7 +278,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -323,7 +323,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -374,7 +374,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -419,7 +419,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -470,7 +470,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -516,7 +516,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -567,7 +567,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -612,7 +612,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -663,7 +663,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -708,7 +708,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -759,7 +759,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -804,7 +804,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -855,7 +855,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -900,7 +900,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -951,7 +951,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},
@@ -997,7 +997,7 @@
           "qemu": {
             "kernel": "kernel",
             "initrd": null,
-            "disks": [{"name": "gnu-disk", "bus": "virtio"}],
+            "disks": [{"name": "gnu-disk", "base": "agent-image", "cluster_bytes": 65536, "bus": "virtio"}],
             "cpu": "max",
             "processors": 1,
             "memory_bytes": 4294967296,
@@ -1048,7 +1048,7 @@
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 4831838208, "disk_bytes": 6442450944, "locks": [], "ports": 2, "loop_devices": 0},
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
-        {"name": "gnu-disk", "node": "images/etude-agents.disk", "per_architecture": true},
+        {"name": "agent-image", "node": "images/etude-agents.disk", "per_architecture": true},
         {"name": "demo-key", "node": "tests/cases/credentials/rach2_demo_ed25519", "per_architecture": false},
         {"name": "test-key", "node": "tests/cases/credentials/rach2_test_ed25519", "per_architecture": false},
         {"name": "agent_server", "node": "tests/cases/machine/agent_server", "per_architecture": false},

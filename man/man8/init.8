@@ -699,17 +699,53 @@ makes the host keys missing from
 Each start of either server is reported on the console as
 .Ql init: sshd: started as pid N .
 .Pp
+On a boot that starts a desktop, one whose image has
+.Pa /usr/libexec/rach2-desktop
+and whose line has no
+.Ql rach2.desktop=console ,
+.Nm
+writes its own messages, that one among them, to
+.Pa /dev/null ,
+so that no text shows between the boot's progress line and the login
+window.
+With
+.Ql rach2.loglevel=N
+on the line they go to the console.
+.Pp
 .Nm
 handles the signals sent by the BusyBox shutdown applets by ending every
 other process, saving the backlights' and the mixer's levels, and stopping
 the machine.
 It sends them
 .Dv SIGTERM
-and waits up to a second for them to end, then
+and waits a second for them to end, and longer while a disk is at work,
+since one of them may be saving a file: until no transfer has been under way
+for a quarter of a second, 30 seconds at most.
+A process that ignores
+.Dv SIGTERM
+and writes without pause costs those 30 seconds.
+Then it sends
 .Dv SIGKILL
-and waits up to five seconds more, each wait over once none is left, so
-that the files they hold are closed and a file removed while open is
-freed.
+and waits five seconds, and up to 90 while the disks get on with their
+transfers, since a killed process may still write as it ends.
+Each wait is over once no process is left, so that the files they held are
+closed and a file removed while open is freed.
+.Pp
+After them
+.Nm
+saves the levels and calls
+.Xr sync 2
+in a child, which it gives five seconds, and up to ten minutes while the
+disks get on.
+A disk that no longer answers does not keep the machine up: once no disk has
+done a transfer for 40 seconds, every wait is over, and a disk that has
+already kept one waiting for five seconds gets no
+.Xr sync 2 .
+What such a disk had still to write is lost.
+The transfers are those
+.Pa /proc/diskstats
+counts.
+.Pp
 The kernel then writes out each file system on a disk, the root last, and
 marks it unmounted cleanly; see
 .Xr reboot 2 .

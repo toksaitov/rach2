@@ -2096,6 +2096,10 @@ int drm_crtc_vblank_helper_get_vblank_timestamp_from_timer(struct drm_crtc *crtc
  * off and no lock held: one vblank for each CRTC whose timer has expired,
  * a frame passed or more, then the next expiry asked for. */
 void drm_vblank_timer_tick(void);
+/** The frames past the first that the vblank timers' late passes found
+ * gone since boot, for /proc/stat: frames that got no vblank of their own,
+ * since the boot processor's tick came more than a frame late. */
+uint32_t drm_vblank_timer_skipped(void);
 
 /*
  * The CRC files of debugfs (76-18b), Linux's drm_debugfs_crc.c, on kernel
@@ -2602,6 +2606,11 @@ void vkms_tick(void);
  * on, and the composer's passes that entered more than one frame's CRC.
  * For /proc/stat. */
 void vkms_stats(uint32_t *overruns, uint32_t *skipped, uint32_t *missed, uint32_t *catchups);
+/** vkms's CRC timing since boot, zero without the device: the composer's
+ * passes that entered their CRCs after a later vblank had been counted,
+ * the longest time in microseconds from the vblank that asked for a CRC to
+ * its entry, and the longest composition of a frame. For /proc/stat. */
+void vkms_crc_stats(uint32_t *late, uint32_t *lag_us_most, uint32_t *compose_us_most);
 
 /* ------------------------------------------------------------------------
  * The ioctl handlers of the core's table, one per number, in the files the

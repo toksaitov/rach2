@@ -961,17 +961,18 @@ $(call together,$(KRFFSMOUNT_DISKS)): tests/system/krffsvol.sh $(MKMBR)
 # tests/cases/machine.ext2.json, which etude runs, and have no target here. The
 # cases boot private copies of the three disks below.
 #
-# The probes' disk: the test manifest as an ext2 volume of 16 MiB, the first
-# MBR partition at sector 2048.
+# The probes' disk: the test manifest as an ext2 volume of 32 MiB, the first
+# MBR partition at sector 2048. The manifest fills 16 of them, and the probes
+# write beside it.
 $(IMAGES_DIR)/ext2-probes.disk: $(DEMO_CREDS) krffs/manifests/test.manifest $(MANIFEST_DEPS_test) \
                                 tools/image/mkext2.sh $(IMAGE_TOOLS) $(MKMBR) \
                                 | preflight krffs rach2 tests musl-programs utils ish \
                                   tools/etude/guest check-dropbearmulti kbd sox_ng
 	@mkdir -p $(IMAGES_DIR)
-	sh tools/image/mkext2.sh krffs/manifests/test.manifest $@.vol 16
+	sh tools/image/mkext2.sh krffs/manifests/test.manifest $@.vol 32
 	{ dd if=/dev/zero bs=1048576 count=1 2>/dev/null; cat $@.vol; } > $@.tmp
 	rm -f $@.vol
-	$(MKMBR) --lba $@.tmp 2048:32768:83 > /dev/null
+	$(MKMBR) --lba $@.tmp 2048:65536:83 > /dev/null
 	mv $@.tmp $@
 # The fixture disk of ext2probe's rows, which mkext2fixture.sh writes.
 $(IMAGES_DIR)/ext2-fixture.disk: tests/system/mkext2fixture.sh $(MKMBR) | preflight
@@ -1789,7 +1790,9 @@ $(IMAGES_DIR)/smp-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MA
 # from RAM, at whose debug shell the scenario runs the probes of
 # SELFBUILD_PROBES, the list of tests/default-probes less the probes this
 # architecture does not build. SELFBUILD_ROOTS has the same placeholder, and its
-# candidate entry boots an ext2 root of the test manifest to the debug shell.
+# candidate entry boots an ext2 root of the test manifest to the debug shell,
+# on a volume of 32 MiB: the manifest fills 15 of them, and of 16 MiB it left
+# none but the reserved blocks, which a probe's uid-1000 child may not take.
 SELFBUILD_DISK = $(IMAGES_DIR)/selfbuild-test.disk
 SELFBUILD_EXT2_VOL = $(IMAGES_DIR)/selfbuild-ext2.vol
 SELFBUILD_EXT2_DISK = $(IMAGES_DIR)/selfbuild-ext2-test.disk
@@ -1824,10 +1827,10 @@ $(SELFBUILD_ROOTS): $(DEMO_CREDS) krffs/manifests/test.manifest $(MANIFEST_DEPS_
                     $(GRUB_FILES) | preflight krffs rach2 tests musl-programs utils ish \
                     tools/etude/guest check-dropbearmulti kbd sox_ng
 	@mkdir -p $(@D)
-	sh tools/image/mkext2.sh krffs/manifests/test.manifest $@.ext2 16
+	sh tools/image/mkext2.sh krffs/manifests/test.manifest $@.ext2 32
 	echo "$(SELFBUILD_PLACEHOLDER)" > $@.kernel
 	RACH2_ARCH=$(ARCH) RACH2_DISK_TABLE=mbr RACH2_DISK_APPEND=rach2.rescue \
-	RACH2_DISK_DHCP_APPEND= RACH2_DISK_RECOVERY_MB=8 RACH2_DISK_EXT2_MB=16 \
+	RACH2_DISK_DHCP_APPEND= RACH2_DISK_RECOVERY_MB=8 RACH2_DISK_EXT2_MB=32 \
 	RACH2_DISK_EXT2_IMAGE=$@.ext2 \
 	    sh tools/image/mkdisk_grub.sh $@.kernel $@.tmp
 	rm -f $@.ext2 $@.kernel
@@ -2372,9 +2375,11 @@ $(BUS_ROOTS): $(ARCH_CASE_DIR)/bus/%.disk: krffs/manifests/disk-test.manifest \
 # next writable mount and its check first, then the host's e2fsck -fn and the
 # sentinel files, against the same volume powered off in order; and one
 # stopped at the end of an rm -rf of a tree, which the check must mount
-# writable and e2fsck -fy repair clean. They are the machine cases of
-# tests/cases/machine.ext2stop.json, which etude runs, and have no target
-# here.
+# writable and e2fsck -fy repair clean; and init's shutdown on a slow disk,
+# under a program that saves a file at SIGTERM and under processes that hold
+# removed files, and on a disk whose writes never return. They are the machine
+# cases of tests/cases/machine.ext2stop.json, which etude runs, and have no
+# target here.
 # `tests/run grow`: a 1 GiB ext2 root grown by `growroot` on the recovery
 # system to a partition the size of the installed machine's disk, its
 # writes checked against the grow set, a grow stopped in resize2fs and

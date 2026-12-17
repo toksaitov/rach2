@@ -713,6 +713,7 @@ static void cmd_submit(struct virtio_gpu_cmd *cmd)
     int q = vq == vg->ctrlq ? VIRTIO_GPU_QUEUE_CONTROL : VIRTIO_GPU_QUEUE_CURSOR;
     uint32_t flags;
     int dead, big, kick = 0, sleepable = cmd->sleepable, quiet = cmd->quiet, joined = cmd->joined;
+    uint32_t held;
 
     if (!cmd->response_size) {
         cmd->segments[cmd->nout].addr = cmd->addr + VIRTIO_GPU_RESP_OFF;
@@ -730,6 +731,7 @@ static void cmd_submit(struct virtio_gpu_cmd *cmd)
     cmd->joined = 0;
     cmd->held = 1u + cmd->nextra + cmd->npayload;
     vg->held += cmd->held;
+    held = vg->held;
     vg->commands++;
     dead = vg->dead;
     if (dead || big) {
@@ -764,6 +766,7 @@ static void cmd_submit(struct virtio_gpu_cmd *cmd)
         }
     }
     spin_unlock_irqrestore(&vg->lock, flags);
+    vgpu_count_held(held);
     /* The command follows its parts on the queue; the next stream may go. */
     if (joined) {
         mutex_unlock(&vg->join_lock);
@@ -2866,7 +2869,12 @@ static int damage_merged(const struct drm_plane_state *old, const struct drm_pla
  * rectangle is flushed to the screen, unwaited (vgpu_flush). A framebuffer
  * whose object's deferred backing failed after the check (`obj_failed`),
  * while a nonblocking commit waited for its fences, shows nothing too, and
- * goes in no command. May sleep.
+ * goes in no command. The update first waits while the commands in flight
+ * hold VGPU_HELD_MAX pages (`vgpu_room`), as Linux's waits for room in the
+ * queue for each of its commands: a CRTC without vblanks sends a flip's
+ * event at its commit, so a program that flips as fast as the events come
+ * would otherwise queue three commands, and a page of the heap for each, as
+ * fast as it flips, however slowly the device answers. May sleep.
  */
 static void primary_update(struct drm_plane *plane, struct drm_atomic_state *state)
 {
@@ -2885,6 +2893,7 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
         return;
     }
     vg = o->vg;
+    (void)vgpu_room(vg, 0);
     bo = fb ? vgpu_bo(fb->obj[0]) : NULL;
     if (!fb || !o->crtc.state->active || (bo && obj_failed(bo))) {
         vgpu_set_scanout(vg, o->index, 0, rect_of(0, 0, ps->src_w >> 16, ps->src_h >> 16), 1);
@@ -2924,7 +2933,10 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
  * its resource and hotspot; an unchanged one only moves, with MOVE_CURSOR.
  * Both go on the cursor queue. A framebuffer whose object's deferred
  * backing failed after the check (`obj_failed`) goes as none, with
- * UPDATE_CURSOR at each update, which hides the cursor. May sleep.
+ * UPDATE_CURSOR at each update, which hides the cursor. The update first
+ * waits for room, as the primary plane's does and Linux's
+ * virtio_gpu_queue_cursor waits for room in the cursor queue, since a
+ * MOVE_CURSOR is not waited for. May sleep.
  */
 static void cursor_update(struct drm_plane *plane, struct drm_atomic_state *state)
 {
@@ -2941,6 +2953,7 @@ static void cursor_update(struct drm_plane *plane, struct drm_atomic_state *stat
         return;
     }
     vg = o->vg;
+    (void)vgpu_room(vg, 0);
     update = ps->fb != old->fb;
     if (bo && obj_failed(bo)) {
         bo = NULL;

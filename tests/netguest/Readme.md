@@ -19,7 +19,7 @@ STAGE holds `nettput` and the two gateway images; the images are made on Linux (
 
 ## Results
 
-`run.sh` prints netguest.sh's lines, among them `netguest: counts: STEP NAME=VALUE...` at the start, once the card is given, once the guest is ready, after the transfers and once the card is back, traffic.sh's `traffic: report: ...`, the guest's report each verdict reads, then `netguest: case: CASE: pass` or `netguest: case: CASE: fail: REASON` for each case and last, once the card, its interface and the other interfaces are put back, `netguest: result: pass: N cases` or `netguest: result: fail: F of N cases failed`, with what was not put back after a comma. Each case's directory under the run's scratch keeps the guest's console and QEMU's messages; the scratch is removed after a pass and named after a failure as `netguest: evidence: DIR`. On the Lenovo the run's directory is fetched into `build/runs/netguest-lenovo-TIME/run`, with the whole output in its `log` and the exit status in its `status`, both of which `lenovo.sh` judges.
+`run.sh` prints netguest.sh's lines, among them `netguest: counts: STEP NAME=VALUE...` at the start, once the card is given, once the guest is ready, after the transfers and once the card is back, traffic.sh's `traffic: report: ...`, the guest's report each verdict reads, then `netguest: case: CASE: pass` or `netguest: case: CASE: fail: REASON` for each case and last, once the card, its interface and the other interfaces are put back, `netguest: result: pass: N cases` or `netguest: result: fail: F of N cases failed`, with what was not put back after a comma. If QEMU exits before the script asks it to end, the script prints the exit status returned by `wait` and the counters at `early-exit`. Each case's directory under the run's scratch keeps the guest's console and QEMU's messages; the scratch is removed after a pass and named after a failure as `netguest: evidence: DIR`. On the Lenovo the run's directory is fetched into `build/runs/netguest-lenovo-TIME/run`, with the whole output in its `log` and the exit status in its `status`, both of which `lenovo.sh` judges.
 
 ## Interfaces
 
@@ -38,6 +38,8 @@ The gateway images are FreeBSD 15.1-RELEASE's BASIC-CLOUDINIT VM image, under Fr
 ## Design
 
 The card is the machine's only link on the Lenovo, so the way back is in every exit path: netguest.sh's trap gives the card back to its driver and puts the interface's address and default route back, each step read back and tried three times, at the end, after a failure, at a signal and at its deadline; run.sh's trap binds the driver again whatever stopped the run. FreeBSD's `em(4)` needs the 82540's I/O BAR, which Rach2's VFIO shows. The virtio card offers no mergeable receive buffers, since with them FreeBSD 15.1's `vtnet` takes a 4 KiB cluster for every receive buffer and ran out of them on the Lenovo. The inner link has no checksum or segmentation offload for either guest.
+
+The Debian gateway boots by BIOS. Its prepared image leaves `/boot/efi` for manual mounts so a late EFI partition device cannot send systemd to emergency mode before it starts the gateway service.
 
 ## Building
 

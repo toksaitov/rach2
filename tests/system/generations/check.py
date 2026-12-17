@@ -51,7 +51,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(REPO, "tools/nix"))
 sys.path.insert(1, os.path.join(REPO, "tools/setup"))
+sys.path.insert(2, os.path.join(REPO, "tests/system"))
 sys.path.append(os.path.join(REPO, "nix/boot"))  # last, since it has a check.py too
+from console_reply import read_reply  # noqa: E402  pylint: disable=wrong-import-position
 import e2fsprogs_path  # noqa: E402  pylint: disable=wrong-import-position
 import powercut  # noqa: E402  pylint: disable=wrong-import-position
 import server  # noqa: E402  pylint: disable=wrong-import-position
@@ -342,6 +344,13 @@ class Machine:
             raise Failed("'%s' ended with %s: %s" % (line, done.group(1), said[-600:]))
         return said
 
+    def reply(self, line):
+        """Return the marked reply of a short command that must succeed."""
+        said, status = read_reply(self, line)
+        if status:
+            raise Failed("'%s' ended with %d: %s" % (line, status, said[-600:]))
+        return said
+
     def checked(self):
         """Wait for this boot's checks to end; returns rach2-generation's
         status. A boot that did not pass them fails the case: the unit must
@@ -365,13 +374,13 @@ class Machine:
 
     def zone(self, want):
         """Compare the zone the clock shows, and its offset, with `want`."""
-        said = self.do("readlink /etc/localtime; date +%z")
+        said = self.reply("readlink /etc/localtime && date +%z")
         if said != want:
             raise Failed("the clock shows '%s' and not '%s'" % (said, want))
 
     def mark(self):
         """Return the name the running generation gives itself."""
-        return self.do("cat /etc/rach2-test").strip()
+        return self.reply("cat /etc/rach2-test").strip()
 
     def reboot(self):
         """Restart the NixOS system as systemd does."""
@@ -440,10 +449,10 @@ class Machine:
         """Fail unless the store's database, its paths and the user's file are
         as they were written: the verifier must succeed and say nothing of
         a fault, and the file must hash to NOTES_TEXT's bytes."""
-        said = self.do("nix-store --verify 2>&1")
+        said = self.reply("nix-store --verify")
         if "error" in said or "warning" in said:
             raise Failed("the store is not whole: " + said)
-        said = self.do("sha256sum < %s" % NOTES)
+        said = self.reply("sha256sum < %s" % NOTES)
         if said.split()[:1] != [hashlib.sha256(NOTES_TEXT.encode()).hexdigest()]:
             raise Failed("the user's file is not what was written: " + said)
         fetched = sorted(set(p for name in SERVED for p in self.cache.missing[name]))
@@ -729,13 +738,13 @@ def case_memory(m):
 
     def holds(path, want, when):
         """Fail unless the file `path` says `want`, and nothing else."""
-        said = m.do("cat " + path)
+        said = m.reply("cat " + path)
         if said != want:
             raise Failed("%s: %s says '%s' and not '%s'" % (when, path, said, want))
 
     def root(want, when):
         """Fail unless the root's file system is of the type `want`."""
-        said = m.do("stat -f -c %T /")
+        said = m.reply("stat -f -c %T /")
         if said != want:
             raise Failed("%s: the root is %s and not %s" % (when, said, want))
 
@@ -743,7 +752,7 @@ def case_memory(m):
     m.zone(ZONE_SAID)
     m.do("mkdir -p /var/lib/rach2-test; echo image > /var/lib/rach2-test/image")
     # The machine's identity is the image's, which g4 must keep.
-    machine_id = m.do("cat /etc/machine-id")
+    machine_id = m.reply("cat /etc/machine-id")
     if not re.fullmatch("[0-9a-f]{32}", machine_id):
         raise Failed("g1's machine ID is '%s'" % machine_id)
     m.switch("g4")

@@ -81,10 +81,19 @@ APP_IDS = ("com.obsproject.Studio", "obs")
 # in its bottom-right corner, which no panel or icon covers: until a slow
 # guest has drawn it, the corner is black, as the compositor leaves what no
 # client covers, and its arrival changes more than MENU_ROWS rows, as the
-# menu does.
+# menu does. In Xfce it shows the panel, the dock and the first icon too,
+# whose arrival changes as many rows and takes the keyboard from a menu
+# opened before it (desktops_scenario.c, settle). The panel and the dock are
+# each a bar of one colour through at least one BAR_PART of the first and the
+# last row; the icon gives at least ICON_PIXELS pixels with more blue than
+# red to the columns left of a tenth of the width, in the rows from a 25th to
+# a quarter of the height, where the wallpaper has none.
 SETTLE_CAPTURES = 3
 SAME_ROWS = 32
 MENU_ROWS = 64
+BAR_PART = 8
+ICON_COLUMNS, ICON_TOP, ICON_BOTTOM = 10, 25, 4
+ICON_PIXELS = 500
 
 # The ids of OBS's PipeWire screen source, the newer first.
 SCREEN_KINDS = ("pipewire-screen-capture-source", "pipewire-desktop-capture-source")
@@ -439,8 +448,9 @@ def output_size(socket_name):
 
 def screen_rows(socket_name):
     """Capture the session's first output through wlr-screencopy into shared
-    memory and give a digest of each row of its pixels, and whether the
-    bottom-right pixel is black. QEMU's screendump has no surface while
+    memory and give a digest of each row of its pixels, whether the
+    bottom-right pixel is black, and whether the picture shows Xfce's panel,
+    dock and first icon. QEMU's screendump has no surface while
     virgl scans out a GL resource, so the menu's waits read the screen here,
     as the compositor composes it. The output's formats have 32 bits a
     pixel, the alpha or padding in the top byte, so black has the other
@@ -488,15 +498,42 @@ def screen_rows(socket_name):
                     raise Failed("the compositor failed to copy the output")
                 wl.dispatch()
             with mmap.mmap(fd, size, prot=mmap.PROT_READ) as pixels:
-                bottom = 0 if state.get("flags", 0) & 1 else height - 1
-                corner = bottom * stride + (width - 1) * 4
-                return ([hashlib.blake2b(pixels[y * stride:(y + 1) * stride],
-                                         digest_size=8).digest() for y in range(height)],
-                        pixels[corner:corner + 3] == b"\0\0\0")
+                rows = [pixels[y * stride:(y + 1) * stride] for y in range(height)]
+                shown = rows[::-1] if state.get("flags", 0) & 1 else rows
+                # wl_shm's formats 0 and 1, ARGB8888 and XRGB8888, have blue in
+                # the lowest byte; ABGR8888 and XBGR8888 have red there.
+                return ([hashlib.blake2b(row, digest_size=8).digest() for row in rows],
+                        shown[-1][(width - 1) * 4:(width - 1) * 4 + 3] == b"\0\0\0",
+                        panel_shown(shown, width, 0 if fmt in (0, 1) else 2))
         finally:
             os.close(fd)
     finally:
         wl.close()
+
+
+def bar(row, width):
+    """Give whether a run of one colour through the middle of `row`, of
+    `width` pixels of 32 bits, fills at least one BAR_PART of it and not the
+    whole of it."""
+    colours = [row[x * 4:x * 4 + 3] for x in range(width)]
+    middle = colours[width // 2]
+    left = right = width // 2
+    while left > 0 and colours[left - 1] == middle:
+        left -= 1
+    while right < width and colours[right] == middle:
+        right += 1
+    return width // BAR_PART <= right - left < width
+
+
+def panel_shown(rows, width, blue):
+    """Give whether `rows`, a picture from its top row down whose pixels have
+    their blue in byte `blue`, show Xfce's panel, its dock and its first
+    icon."""
+    red = 2 - blue
+    icon = sum(row[x + blue] > row[x + red]
+               for row in rows[len(rows) // ICON_TOP:len(rows) // ICON_BOTTOM]
+               for x in range(0, width // ICON_COLUMNS * 4, 4))
+    return bar(rows[0], width) and bar(rows[-1], width) and icon >= ICON_PIXELS
 
 
 def differ(a, b):
@@ -912,11 +949,13 @@ class Run:
         """Capture the output until SETTLE_CAPTURES captures in a row, each
         half a second after the last, are the same, and give the last; when
         `drawn`, until the last also shows the desktop's background in its
-        bottom-right corner."""
-        settled, same, black = None, 0, True
-        while same < SETTLE_CAPTURES - 1 or (drawn and black):
+        bottom-right corner and, in Xfce, the panel, the dock and the first
+        icon."""
+        settled, same, shown = None, 0, False
+        while same < SETTLE_CAPTURES - 1 or (drawn and not shown):
             pause(0.5)
-            rows, black = screen_rows(self.state["wayland"])
+            rows, black, panel = screen_rows(self.state["wayland"])
+            shown = not black and (panel or self.name != "xfce")
             same = same + 1 if settled is not None and differ(rows, settled) <= SAME_ROWS else 0
             settled = rows
         return settled
@@ -925,11 +964,10 @@ class Run:
         """Have the scenario start OBS from the session's menu, wait for its
         window and name the processes that started it. The scenario presses
         the menu's key once the screen has settled with the desktop drawn,
-        since a desktop still drawing its panel would take the key for
-        nothing and one still drawing its background would change as much
-        as the menu does, and types OBS's name once the screen has changed
-        from what settled and settled again, the menu drawn whole with its
-        search field. While OBS has not started, each new process of the
+        since what a desktop still draws takes the keyboard from the menu or
+        changes the screen as much as the menu does, and types OBS's name once
+        the screen has changed from what settled and settled again, the menu
+        drawn whole with its search field. While OBS has not started, each new process of the
         desktop user's is reported."""
         before = {p["pid"] for p in procs()}
         settled = self.settle(drawn=True)

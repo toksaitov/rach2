@@ -2,7 +2,7 @@
 runners.
 
 Usage:
-  python3 -I events.py wait EVENTS FROM PID SILENCE
+  python3 -I events.py wait EVENTS FROM PID SILENCE [FD]
   python3 -I events.py pages EVENTS FROM TO STATE
   python3 -I events.py list EVENTS [FROM TO]
   python3 -I events.py renderer EVENTS
@@ -12,8 +12,15 @@ Usage:
 `wait` reads EVENTS from line FROM until a `done` event, until the process
 PID has ended, or until SILENCE seconds pass with no new line, and prints
 `done`, `ended` or `silent` with the number of lines read in all. A page
-posts a line as each page starts and ends, and a `tick` every 10 s while one
-runs, so SILENCE ends only a browser that has stopped.
+posts a line as each page starts and ends, and a `tick` with its count of
+subtests at the first subtest after 10 s, while the suite's harness ends a
+page after 20 s with no subtest, so SILENCE ends only a browser that has
+stopped. While a page of the WebGL suite runs, `wait` prints on stderr
+`webgl: page INDEX URL: no result after N s, M subtests, the last event S s
+ago` at N of 60 s and at each doubling of it, so that a run stopped from
+outside names the page it was on and whether its subtests still advanced.
+With FD, it writes `webgl: done: N pages` to that descriptor as each page's
+result comes, N counting the results of the whole file, every browser's.
 
 `pages` prints, for lines FROM to TO, one line a page of the WebGL suite,
 `INDEX STATUS PASSED FAILED SKIPPED TIMEOUTS URL`; a page that started and
@@ -54,18 +61,50 @@ def ended(pid):
     return state in ("Z", "X")
 
 
-def wait(path, start, pid, silence):
+# The first notice of a page with no result, in seconds; each later one
+# comes at twice the time of the one before.
+NOTICE = 60.0
+
+
+def wait(path, start, pid, silence, fd=None):
     seen = start
     last = time.monotonic()
+    run = {"page": None, "done": sum(1 for e in read(path, 0, start)[0] if e.get("kind") == "result")}
+
+    def take(events, now):
+        """Follow the page that runs through EVENTS, and count and write
+        each result."""
+        for e in events:
+            kind = e.get("kind")
+            if kind == "start":
+                run["page"] = {"index": e.get("index"), "url": e.get("url"), "since": now,
+                                 "subtests": 0, "notice": NOTICE}
+            elif kind == "result":
+                run["page"] = None
+                run["done"] += 1
+                if fd is not None:
+                    os.write(fd, b"webgl: done: %d pages\n" % run["done"])
+            elif kind == "tick" and run["page"] is not None:
+                run["page"]["subtests"] = e.get("subtests", run["page"]["subtests"])
+
     while True:
         new, total = read(path, seen)
+        now = time.monotonic()
         if total > seen:
             seen = total
-            last = time.monotonic()
+            last = now
+            take(new, now)
             if any(e.get("kind") == "done" for e in new):
                 return "done", seen
+        page = run["page"]
+        if page is not None and now - page["since"] >= page["notice"]:
+            print("webgl: page %s %s: no result after %d s, %s subtests, the last event %d s ago" % (
+                page["index"], page["url"], now - page["since"], page["subtests"], now - last),
+                file=sys.stderr, flush=True)
+            page["notice"] *= 2
         if ended(pid):
-            _, seen = read(path)
+            new, seen = read(path, seen)
+            take(new, now)
             return "ended", seen
         if time.monotonic() - last >= silence:
             return "silent", seen
@@ -110,7 +149,8 @@ def first(path, kind, start=0, stop=None):
 def main():
     cmd, path = sys.argv[1], sys.argv[2]
     if cmd == "wait":
-        state, seen = wait(path, int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]))
+        fd = int(sys.argv[6]) if len(sys.argv) > 6 else None
+        state, seen = wait(path, int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), fd)
         print(state, seen)
     elif cmd == "pages":
         pages(path, int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])

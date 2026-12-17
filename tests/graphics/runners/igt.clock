@@ -1,0 +1,14 @@
+# igt.clock: the IGT subtests whose verdict needs the guest's processors on
+# time, each with the count of /proc/stat that says they were not, ERE COUNTER
+# a line, which judge.py results -c takes. A failure of a subtest the ERE
+# matches is not judged when the count rose during the run.
+#
+# kms_flip checks that each flip and each vblank event comes at the frame
+# after the one before; a frame the vblank timer's late pass found gone
+# breaks that whatever the kernel does after.
+^igt@kms_flip@ drm_vblank_timer_skipped
+^igt@kms_flip@ vkms_vblank_skipped
+# The nonblocking CRC subtests wait for three vblanks and read the CRCs
+# entered by then, so they need the composer to enter each frame's CRC
+# before the next vblank.
+^igt@kms_pipe_crc_basic@nonblocking-crc vkms_crc_late

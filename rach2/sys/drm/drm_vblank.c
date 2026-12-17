@@ -607,11 +607,15 @@ void drm_crtc_vblank_on(struct drm_crtc *crtc)
  * timer is on, as an hrtimer's base lock does, and is taken last, since the
  * core calls `enable_vblank`, `disable_vblank` and `get_vblank_timestamp`
  * under its `vbl_lock`. It is not held across the core's vblank handling,
- * which may stop the timer.
+ * which may stop the timer. `vblank_timer_skipped`, under the same lock,
+ * counts the frames past the first that the passes found gone, which a
+ * processor the host held back, or a tick held off, leaves without a vblank
+ * of their own.
  */
 
 static struct spinlock vblank_timer_lock = SPINLOCK_INIT_NAMED("drm_vblank_timer");
 static struct drm_crtc *vblank_timers;
+static uint32_t vblank_timer_skipped;
 
 /** Take `crtc` off the chain of running timers. `vblank_timer_lock` is
  * held. */
@@ -704,19 +708,28 @@ static struct drm_crtc *vblank_timer_due(int64_t now)
 {
     struct drm_crtc *crtc;
     struct drm_vblank *v;
+    uint64_t gone;
 
     for (crtc = vblank_timers; crtc; crtc = v->timer_link) {
         v = &crtc->vblank;
         if (now >= v->timer_next_ns) {
-            v->timer_next_ns += ((int64_t)drm_div64((uint64_t)(now - v->timer_next_ns),
-                                                    (uint64_t)v->timer_period_ns) +
-                                 1) *
-                                v->timer_period_ns;
+            gone = drm_div64((uint64_t)(now - v->timer_next_ns), (uint64_t)v->timer_period_ns);
+            v->timer_next_ns += ((int64_t)gone + 1) * v->timer_period_ns;
+            vblank_timer_skipped += gone > 0xffffffffu ? 0xffffffffu : (uint32_t)gone;
             v->timer_busy = 1;
             return crtc;
         }
     }
     return NULL;
+}
+
+uint32_t drm_vblank_timer_skipped(void)
+{
+    uint32_t flags = spin_lock_irqsave(&vblank_timer_lock);
+    uint32_t n = vblank_timer_skipped;
+
+    spin_unlock_irqrestore(&vblank_timer_lock, flags);
+    return n;
 }
 
 void drm_vblank_timer_tick(void)

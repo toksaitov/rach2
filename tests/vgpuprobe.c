@@ -2,8 +2,8 @@
  * and frees of shared and busy buffers, and device loss on the virgl QEMU
  * profile, as root, where the reset row unplugs its GPU;
  * a program's exit that frees thousands of textures at once, on the same
- * profile; and blobs, host-visible memory and CONTEXT_INIT on the Venus
- * profile. */
+ * profile; blobs, host-visible memory and CONTEXT_INIT on the Venus
+ * profile; and page flips as fast as their events come, on virtio-vga. */
 #include "probe.h"
 #include "probe_report.h"
 #include "../rach2/sys/drm/virtio_gpu.h"
@@ -28,6 +28,15 @@
  * 64 MiB in all, the whole of the window below HARD_MEMORY_LIMIT. */
 #define EXIT_TEXTURES 8192
 #define EXIT_BATCH    128 /* the textures made between two waits */
+
+/* The flips the flips case makes, each waited for by its event, and the most
+ * pages the device's commands may hold at once meanwhile: twice the 256 at
+ * which a sender waits for answers (VGPU_HELD_MAX of virtio_gpu.c), which a
+ * plane update's three commands pass by three at most. */
+#define FLIPS      4000
+#define FLIPS_HELD 512u
+
+#define FLIP_MODES 64 /* the most modes the flips case reads of a connector */
 
 static int gpu_fd = -1, other_fd = -1, fence_fd = -1, reset_fd = -1, ctx_fd = -1, hold_fd = -1;
 static void *mapping, *blob_map, *buf_map;
@@ -401,11 +410,11 @@ static int proc_read(const char *path)
     return 0;
 }
 
-/** The kernel's count of virtio-gpu objects, /proc/stat's
- * virtio_gpu_objects, or a failed row named `what`. */
-static uint32_t objects_now(const char *what)
+/** The count of /proc/stat's line `key`, which begins with a newline and
+ * ends with the space before the count, or a failed row named `what`. */
+static uint32_t stat_count(const char *key, const char *what)
 {
-    const char *key = "\nvirtio_gpu_objects ", *k;
+    const char *k;
     char *p;
     uint32_t n = 0;
 
@@ -422,6 +431,13 @@ static uint32_t objects_now(const char *what)
     }
     require(0, what);
     return 0;
+}
+
+/** The kernel's count of virtio-gpu objects, /proc/stat's
+ * virtio_gpu_objects, or a failed row named `what`. */
+static uint32_t objects_now(const char *what)
+{
+    return stat_count("\nvirtio_gpu_objects ", what);
 }
 
 /** Whether sync file `fd` has signalled, or a failed row named `what`. */
@@ -1090,8 +1106,159 @@ static void blob_case(void)
     finish(0);
 }
 
-/** Run the case's rows, the virgl case's eleven, the exit case's two or the
- * blob case's three, and close every resource on exit. */
+/** Open the first card node whose driver VERSION names virtio_gpu into
+ * gpu_fd, whose first open makes it the master, or fail the row. */
+static void find_card(void)
+{
+    char path[64], name[32];
+    struct drm_version v;
+    const char *s;
+    char *p;
+    int i;
+
+    for (i = 0; i < DRM_MAX_DEVICES; i++) {
+        for (s = "/dev/dri/card", p = path; *s; s++) {
+            *p++ = *s;
+        }
+        (void)number(p, (uint32_t)i);
+        gpu_fd = (int)syscall3(SYS_OPEN, (long)path, 2, 0);
+        if (gpu_fd < 0) {
+            continue;
+        }
+        zero(&v, sizeof(v));
+        zero(name, sizeof(name));
+        v.name = name;
+        v.name_len = sizeof(name) - 1;
+        if (call(gpu_fd, DRM_IOCTL_VERSION, &v) == 0 && same(name, "virtio_gpu")) {
+            card_index = i;
+            return;
+        }
+        syscall1(SYS_CLOSE, gpu_fd);
+        gpu_fd = -1;
+    }
+    require(0, "no virtio_gpu card");
+}
+
+/** A dumb buffer of the mode's size at 32 bits a pixel and a framebuffer
+ * of it: the framebuffer's id, or a failed row. Its handle goes in
+ * `*handle`. */
+static uint32_t flip_buffer(const struct drm_mode_modeinfo *mode, uint32_t *handle)
+{
+    struct drm_mode_create_dumb d;
+    struct drm_mode_fb_cmd fb;
+
+    zero(&d, sizeof(d));
+    d.width = mode->hdisplay;
+    d.height = mode->vdisplay;
+    d.bpp = 32;
+    require(call(gpu_fd, DRM_IOCTL_MODE_CREATE_DUMB, &d) == 0 && d.handle != 0, "a dumb buffer");
+    *handle = d.handle;
+    zero(&fb, sizeof(fb));
+    fb.width = mode->hdisplay;
+    fb.height = mode->vdisplay;
+    fb.pitch = d.pitch;
+    fb.bpp = 32;
+    fb.depth = 24;
+    fb.handle = d.handle;
+    require(call(gpu_fd, DRM_IOCTL_MODE_ADDFB, &fb) == 0 && fb.fb_id != 0, "a framebuffer");
+    return fb.fb_id;
+}
+
+/**
+ * Show the first connected connector's first mode on the first CRTC from
+ * one of two dumb buffers, then flip between them FLIPS times, each flip
+ * with its event read before the next, as kms_flip's basic-plain-flip
+ * does. A CRTC without vblanks sends the event at the commit, so the flips
+ * come as fast as the commits, and each sends the device a transfer of the
+ * whole buffer, a SET_SCANOUT and a flush. The kernel's count of the most
+ * pages the device's commands held at once, before and after, is printed,
+ * and after must be FLIPS_HELD or less: the plane update waits for answers
+ * as other senders do.
+ */
+static void flips_row(void)
+{
+    struct drm_mode_modeinfo modes[FLIP_MODES];
+    struct drm_mode_card_res res;
+    struct drm_mode_get_connector conn;
+    struct drm_mode_crtc set;
+    struct drm_mode_crtc_page_flip flip;
+    struct drm_event_vblank ev;
+    uint32_t crtcs[16], conns[16], fbs[2], handles[2], i, before, most;
+    char digits[11];
+    struct drm_mode_destroy_dumb destroy;
+
+    find_card();
+    zero(&res, sizeof(res));
+    require(call(gpu_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0 && res.count_crtcs > 0 &&
+                res.count_crtcs <= 16 && res.count_connectors > 0 && res.count_connectors <= 16,
+            "the card's CRTCs and connectors");
+    res.count_fbs = res.count_encoders = 0;
+    res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+    res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+    require(call(gpu_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0, "the ids of the CRTCs");
+    for (i = 0; i < res.count_connectors; i++) {
+        zero(&conn, sizeof(conn));
+        conn.connector_id = conns[i];
+        require(call(gpu_fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0, "a connector");
+        if (conn.connection == 1 && conn.count_modes > 0 && conn.count_modes <= FLIP_MODES) {
+            break;
+        }
+    }
+    require(i < res.count_connectors, "a connected connector");
+    conn.count_props = conn.count_encoders = 0;
+    zero(modes, sizeof(modes));
+    conn.modes_ptr = (uint64_t)(uintptr_t)modes;
+    require(call(gpu_fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0, "the connector's modes");
+    fbs[0] = flip_buffer(&modes[0], &handles[0]);
+    fbs[1] = flip_buffer(&modes[0], &handles[1]);
+    zero(&set, sizeof(set));
+    set.crtc_id = crtcs[0];
+    set.fb_id = fbs[0];
+    set.set_connectors_ptr = (uint64_t)(uintptr_t)&conns[i];
+    set.count_connectors = 1;
+    set.mode = modes[0];
+    set.mode_valid = 1;
+    require(call(gpu_fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0, "the mode");
+    before = stat_count("\nvirtio_gpu_held_most ", "read virtio_gpu_held_most");
+    for (i = 0; i < FLIPS; i++) {
+        zero(&flip, sizeof(flip));
+        flip.crtc_id = crtcs[0];
+        flip.fb_id = fbs[(i + 1) & 1];
+        flip.flags = DRM_MODE_PAGE_FLIP_EVENT;
+        flip.user_data = i;
+        require(call(gpu_fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) == 0, "a flip");
+        require(syscall3(SYS_READ, gpu_fd, (long)&ev, sizeof(ev)) == (long)sizeof(ev) &&
+                    ev.base.type == DRM_EVENT_FLIP_COMPLETE && ev.user_data == i,
+                "the flip's event");
+    }
+    most = stat_count("\nvirtio_gpu_held_most ", "read virtio_gpu_held_most");
+    (void)number(digits, before);
+    probe_line("VGPUPROBE FLIPS held_most before ", digits, 0);
+    (void)number(digits, most);
+    probe_line("VGPUPROBE FLIPS held_most after ", digits, 0);
+    require(most <= FLIPS_HELD, "the pages the flips' commands held");
+    for (i = 0; i < 2; i++) {
+        require(call(gpu_fd, DRM_IOCTL_MODE_RMFB, &fbs[i]) == 0, "a framebuffer's removal");
+        zero(&destroy, sizeof(destroy));
+        destroy.handle = handles[i];
+        require(call(gpu_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy) == 0, "a dumb buffer's end");
+    }
+    report_held();
+}
+
+/** The flips case's one row, on the virtio-vga profile. */
+static void flips_case(void)
+{
+    report_plan("flips");
+    flips_row();
+    report_end();
+    probe_line("VGPUPROBE OK", 0, 0);
+    finish(0);
+}
+
+/** Run the case's rows, the virgl case's eleven, the exit case's two, the
+ * blob case's three or the flips case's one, and close every resource on
+ * exit. */
 void probe_main(unsigned long *sp)
 {
     const char *rows[] = {"params", "context", "resource",   "transfer", "submit", "out-fence",
@@ -1105,6 +1272,9 @@ void probe_main(unsigned long *sp)
     }
     if (same(name, "machine.vgpu.exit")) {
         exit_case();
+    }
+    if (same(name, "machine.vgpu.flips")) {
+        flips_case();
     }
     for (i = 0; i < 11; i++) {
         report_plan(rows[i]);

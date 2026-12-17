@@ -728,11 +728,12 @@ in
           # rach2-shown.ID, ID being the session's, in its account's runtime
           # directory. The login window leaves it once it has drawn itself
           # (greeter.py), and a desktop once its panel has loaded (rach2-xfce).
-          # A boot whose line asks for the console, or a machine with no
-          # graphics card for a seat, has no such session.
+          # A boot whose line asks for the console, or a machine whose cards
+          # have no connector for a screen, has no such session: the kernel
+          # always makes vgem's card, which has none.
           rach2.health.checks.desktop = ''
             grep -qw rach2.desktop=console /proc/cmdline && return 0
-            set -- /dev/dri/card*
+            set -- /sys/class/drm/card*-*
             [ -e "$1" ] || return 0
             s=$(loginctl show-seat seat0 --property=ActiveSession --value) || return 1
             [ -n "$s" ] || { echo "seat0 shows no session"; return 1; }

@@ -146,6 +146,8 @@
             "disks": [
               {
                 "name": "gnu-disk",
+                "base": "agent-image",
+                "cluster_bytes": 65536,
                 "bus": "virtio"
               }
             ],
@@ -314,7 +316,7 @@
           "per_architecture": true
         },
         {
-          "name": "gnu-disk",
+          "name": "agent-image",
           "node": "images/etude-agents.disk",
           "per_architecture": true
         },
@@ -509,6 +511,8 @@
             "disks": [
               {
                 "name": "gnu-disk",
+                "base": "agent-image",
+                "cluster_bytes": 65536,
                 "bus": "virtio"
               }
             ],
@@ -677,7 +681,7 @@
           "per_architecture": true
         },
         {
-          "name": "gnu-disk",
+          "name": "agent-image",
           "node": "images/etude-agents.disk",
           "per_architecture": true
         },
@@ -872,6 +876,8 @@
             "disks": [
               {
                 "name": "gnu-disk",
+                "base": "agent-image",
+                "cluster_bytes": 65536,
                 "bus": "virtio"
               }
             ],
@@ -1040,7 +1046,7 @@
           "per_architecture": true
         },
         {
-          "name": "gnu-disk",
+          "name": "agent-image",
           "node": "images/etude-agents.disk",
           "per_architecture": true
         },
@@ -1235,6 +1241,8 @@
             "disks": [
               {
                 "name": "gnu-disk",
+                "base": "agent-image",
+                "cluster_bytes": 65536,
                 "bus": "virtio"
               }
             ],
@@ -1403,7 +1411,7 @@
           "per_architecture": true
         },
         {
-          "name": "gnu-disk",
+          "name": "agent-image",
           "node": "images/etude-agents.disk",
           "per_architecture": true
         },
@@ -1598,6 +1606,8 @@
             "disks": [
               {
                 "name": "gnu-disk",
+                "base": "agent-image",
+                "cluster_bytes": 65536,
                 "bus": "virtio"
               }
             ],
@@ -1766,7 +1776,7 @@
           "per_architecture": true
         },
         {
-          "name": "gnu-disk",
+          "name": "agent-image",
           "node": "images/etude-agents.disk",
           "per_architecture": true
         },

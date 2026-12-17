@@ -10,10 +10,10 @@
 # It installs nftables from the snapshot when the image lacks it, gives the
 # interfaces to systemd-networkd with two files, the inner one by its
 # address and any other Ethernet interface by DHCP, adds the unit that runs
-# the boot script at every later boot, turns off cloud-init and what the
-# gateway does not need, and powers the guest off. It reports on the serial
-# port, which prepare.sh reads: `NETGUEST RECORD NAME VALUE` lines, then
-# `NETGUEST PREPARED` or `NETGUEST FAILED reason`.
+# the boot script at every later boot, turns off cloud-init and automatic
+# mounting of the EFI partition, and powers the guest off. It reports on
+# the serial port, which prepare.sh reads: `NETGUEST RECORD NAME VALUE`
+# lines, then `NETGUEST PREPARED` or `NETGUEST FAILED reason`.
 
 say()
 {
@@ -102,6 +102,11 @@ for unit in ssh.service networking.service unattended-upgrades.service apt-daily
     apt-daily-upgrade.timer systemd-networkd-wait-online.service; do
     systemctl disable "$unit" > /dev/null 2>&1
 done
+
+# Only a BIOS boot is used. An EFI device timeout must not stop local-fs.target.
+awk '$1 !~ /^#/ && $2 == "/boot/efi" && $4 !~ /(^|,)noauto(,|$)/ { $4 = $4 ",noauto" }
+     { print }' /etc/fstab > /etc/fstab.netguest || fail "cannot write fstab"
+mv /etc/fstab.netguest /etc/fstab || fail "cannot install fstab"
 
 # Every later boot is the same: no cloud-init, and no wait in GRUB's menu.
 touch /etc/cloud/cloud-init.disabled || fail "cloud-init was not turned off"

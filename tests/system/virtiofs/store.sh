@@ -15,7 +15,7 @@
 # Usage: store.sh. It needs, first, `make ARCH=x86_64 rach2
 # build/x86_64/images/virtiofs-store-test.krffs`, and Nix, unshare(1), mke2fs
 # and qemu-system-x86_64. The last line is `virtiofs: store: pass`, or
-# `virtiofs: store: fail: DETAIL`.
+# `virtiofs: store: fail: DETAIL` after the whole console of each guest.
 
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -50,9 +50,15 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# fail DETAIL: the verdict of a failed case.
+# fail DETAIL: the verdict of a failed case, after the whole console of each
+# guest this run started, since a guest's last lines seldom say what failed.
 fail()
 {
+    for out in "${work:-/nonexistent}"/*.out; do
+        [ -f "$out" ] || continue
+        echo "virtiofs: store: the console of guest $(basename "$out" .out):"
+        tr -d '\r' < "$out" | sed 's/^/    /'
+    done
     echo "virtiofs: store: fail: $*"
     exit 1
 }
@@ -95,16 +101,19 @@ boot()
 }
 
 # expect NAME TEXT: wait until guest NAME says TEXT; fail when it says
-# STORE FAIL or its QEMU ends first.
+# STORE FAIL or its QEMU ends first. The console is read once more after QEMU
+# has ended, since the guest may have said either, and powered off, between
+# the loop's reads and its look at QEMU.
 expect()
 {
+    gone=
     while ! grep -q "^$2" "$work/$1.out"; do
         if grep -q '^STORE FAIL' "$work/$1.out"; then
             fail "$(grep '^STORE FAIL' "$work/$1.out" | head -n 1)"
         fi
-        kill -0 "$(cat "$work/$1.qemu")" 2> /dev/null ||
-            fail "guest $1 ended before $2: $(tail -n 3 "$work/$1.out")"
-        sleep 0.1
+        [ -z "$gone" ] || fail "guest $1 ended before $2"
+        kill -0 "$(cat "$work/$1.qemu")" 2> /dev/null || gone=1
+        [ -n "$gone" ] || sleep 0.1
     done
 }
 

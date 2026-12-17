@@ -1467,6 +1467,30 @@ uint64_t virtio_gpu_copied_bytes(void)
     return bytes;
 }
 
+/* The most DMA pages the started commands of one device have held at once
+ * since boot (`held`), which /proc/stat reports as virtio_gpu_held_most;
+ * under vgpu_copied_lock. */
+static uint32_t vgpu_held_most;
+
+void vgpu_count_held(uint32_t held)
+{
+    uint32_t flags = spin_lock_irqsave(&vgpu_copied_lock);
+
+    if (held > vgpu_held_most) {
+        vgpu_held_most = held;
+    }
+    spin_unlock_irqrestore(&vgpu_copied_lock, flags);
+}
+
+uint32_t virtio_gpu_held_most(void)
+{
+    uint32_t flags = spin_lock_irqsave(&vgpu_copied_lock);
+    uint32_t held = vgpu_held_most;
+
+    spin_unlock_irqrestore(&vgpu_copied_lock, flags);
+    return held;
+}
+
 /**
  * Queue an upload or readback, keeping its buffer until completion, as
  * Linux: a blob of guest memory alone has no host copy and is refused, and

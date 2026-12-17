@@ -804,18 +804,53 @@ static int tree_view(struct vfs_mount *top, uint32_t id)
     return 0;
 }
 
+/** Let go of the places `places_make` made for the tree `top`. */
+static void places_drop(struct vfs_mount *top)
+{
+    struct vfs_mount *t;
+
+    for (t = top; t; t = t->tree_next) {
+        vfs_text_free(t->place_next);
+        t->place_next = NULL;
+    }
+}
+
+/** Make in `place_next` the place of each mount of the tree `top`, gathered,
+ * for when that tree is at `path`. 0, or -ENOMEM with none made. */
+static int places_make(struct vfs_mount *top, const char *path)
+{
+    struct vfs_mount *t;
+    int rc = 0;
+
+    for (t = top; t; t = t->tree_next) {
+        t->place_next = t == top ? vfs_text_copy(path) : twin_place(top, t, path);
+        rc = t->place_next ? rc : -ENOMEM;
+    }
+    if (rc != 0) {
+        places_drop(top);
+    }
+    return rc;
+}
+
+/** Give each mount of the tree `top` the place `places_make` made for it. */
+static void places_take(struct vfs_mount *top)
+{
+    struct vfs_mount *t;
+
+    for (t = top; t; t = t->tree_next) {
+        vfs_mount_place_set(t, t->place_next);
+        t->place_next = NULL;
+    }
+}
+
 int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path)
 {
     const char *was = vfs_text_copy(m->covered_path);
     uint32_t id = (uint32_t)vfs_mount_ns_id(m);
-    struct vfs_mount *t;
-    int rc = was ? 0 : -ENOMEM;
+    int rc;
 
     tree_gather(m, NULL, 0);
-    for (t = m; t; t = t->tree_next) {
-        t->place_next = t == m ? vfs_text_copy(path) : twin_place(m, t, path);
-        rc = t->place_next ? rc : -ENOMEM;
-    }
+    rc = was ? places_make(m, path) : -ENOMEM;
     m->trees = NULL;
     vfs_seq_begin();
     if (rc == 0) {
@@ -827,10 +862,7 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
     if (rc != 0) {
         (void)tree_view(m, id);
         vfs_seq_end();
-        for (t = m; t; t = t->tree_next) {
-            vfs_text_free(t->place_next);
-            t->place_next = NULL;
-        }
+        places_drop(m);
         vfs_text_free(was);
         if (m->trees) {
             vfs_tree_abort(m->trees);
@@ -839,10 +871,7 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
         return rc;
     }
     vfs_mount_put_on(m, parent, covered);
-    for (t = m; t; t = t->tree_next) {
-        vfs_mount_place_set(t, t->place_next);
-        t->place_next = NULL;
-    }
+    places_take(m);
     trees_publish(m);
     cwds_follow(m, was);
     vfs_seq_end();
@@ -1012,19 +1041,21 @@ static void marks_spread(void)
 
 /** Put the mount `over`, which covers the root of `m` and stays when `m`
  * goes, at the place of `m`, or of the mount highest above `m` that goes
- * too, as Linux's `propagate_umount` restores such a mount. */
+ * too, as Linux's `propagate_umount` restores such a mount. The mounts below
+ * `over` take their places from the new one, since a nameless one is entered
+ * by its path below its parent's: /proc of the root that bubblewrap leaves
+ * over its first bind when it lets go of the old root. With no memory for
+ * the paths, all keep the ones they had. */
 static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
 {
-    const char *path;
-
     while (m->parent && m->parent->mark == MARK_GOES) {
         m = m->parent;
     }
-    path = vfs_text_copy(m->covered_path);
-    vfs_mount_put_on(over, m->parent, m->covered);
-    if (path) {
-        vfs_mount_place_set(over, path);
+    tree_gather(over, NULL, 0);
+    if (places_make(over, m->covered_path) == 0) {
+        places_take(over);
     }
+    vfs_mount_put_on(over, m->parent, m->covered);
 }
 
 void vfs_umount_take(void)

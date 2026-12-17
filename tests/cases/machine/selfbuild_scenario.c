@@ -178,10 +178,12 @@ static const char space[] =
     "busybox du -sk /home/test/kbuild /tmp " KEPT "; busybox df -k /home/test; echo DU_\"\"END\r";
 static const char sync_line[] = "sync && echo SYNC_\"\"OK; echo SYNC_\"\"END\r";
 
-/* The userland case's copies and builds. */
+/* The userland case's copies and builds. init.c and bootctl.c include the
+ * kernel's bootline.h by its path beside utils. */
 static const char copy_user[] =
-    "rm -rf /home/test/kbuild; mkdir /home/test/kbuild && cd /home/test/kbuild && "
-    "cp -r /src/utils . && cp -r /src/ish . && echo COPY_\"\"OK; echo COPY_\"\"END\r";
+    "rm -rf /home/test/kbuild; mkdir -p /home/test/kbuild/rach2/sys && cd /home/test/kbuild && "
+    "cp /src/rach2/sys/bootline.h rach2/sys/ && cp -r /src/utils . && cp -r /src/ish . && "
+    "echo COPY_\"\"OK; echo COPY_\"\"END\r";
 static const char build_utils[] =
     "cd /home/test/kbuild/utils && make -f guest.mk > /tmp/ub.out 2>&1; echo BUILD_\"\"RC=$?; "
     "busybox tail -4 /tmp/ub.out; echo BUILD_\"\"END\r";

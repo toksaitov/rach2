@@ -2,8 +2,8 @@
 # webgl.sh: the WebGL conformance suite in chunks, each in a new browser,
 # inside a graphics guest, Rach2's or Debian's.
 #
-#   webgl.sh [-g] [-b BROWSER] [-v VERSION] [-k SIZE] [-n PAGES] [-s SUITE]
-#            [-x OMIT] [-o OUT] CHUNK|all
+#   webgl.sh [-g] [-p] [-b BROWSER] [-v VERSION] [-k SIZE] [-n PAGES]
+#            [-s SUITE] [-x OMIT] [-o OUT] CHUNK|all
 #
 # Runs chunk CHUNK, counted from 0, of SIZE pages (250) of the suite's list
 # for VERSION (2.0.1; or 1.0.4), or every chunk one after another with
@@ -38,7 +38,15 @@
 # The harness ends a page after 20 s without a result, which webgl.html
 # reports as `timeout`, a status like any other, never a verdict on the run.
 # A browser that posts nothing for 120 s, six times the harness's limit, has
-# stopped: it is ended, and the page it was running is `hung`.
+# stopped: it is ended, and the page it was running is `hung`. A page with no
+# result after 60 s, and again at each doubling of that, gets a line on
+# stderr from events.py, `webgl: page INDEX URL: no result after N s, M
+# subtests, the last event S s ago`, so that a case stopped on its bound
+# names the page it was on and whether its subtests still advanced. With -p
+# the runner prints `webgl: start: BROWSER VERSION chunk CHUNK` before its
+# first browser and `webgl: done: N pages` as each page's result comes, N
+# counting every browser's results, for a caller that counts its progress
+# by page.
 #
 # OUT (.) gets the record; `failures`, events.py's lines of the subtests
 # that failed or timed out, the first 100 of each page's run, by which a
@@ -61,9 +69,9 @@ RUNNER_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$RUNNER_DIR/common.sh"
 
 browser=chromium version=2.0.1 size=250 suite=/usr/share/webgl/sdk/tests out=. omit='' batch=0
-silence=120
+silence=120 progress=''
 # shellcheck disable=SC2034 # runner_weston reads RUNNER_RENDERER
-while getopts b:v:k:n:s:x:o:g o; do
+while getopts b:v:k:n:s:x:o:gp o; do
     case $o in
         b) browser=$OPTARG ;;
         v) version=$OPTARG ;;
@@ -73,11 +81,12 @@ while getopts b:v:k:n:s:x:o:g o; do
         x) omit=$OPTARG ;;
         o) out=$OPTARG ;;
         g) RUNNER_RENDERER=gl ;;
+        p) progress=3 ;;
         *) exit 2 ;;
     esac
 done
 shift $((OPTIND - 1))
-[ $# -eq 1 ] || { echo "usage: webgl.sh [-g] [-b BROWSER] [-v VERSION] [-k SIZE] [-n PAGES] [-s SUITE] [-x OMIT] [-o OUT] CHUNK|all" >&2; exit 2; }
+[ $# -eq 1 ] || { echo "usage: webgl.sh [-g] [-p] [-b BROWSER] [-v VERSION] [-k SIZE] [-n PAGES] [-s SUITE] [-x OMIT] [-o OUT] CHUNK|all" >&2; exit 2; }
 case $batch in '' | *[!0-9]*) echo "webgl: -n takes a count of pages, not $batch" >&2; exit 2 ;; esac
 which=$1
 case $which in
@@ -93,6 +102,12 @@ case $version in 1.0.4|2.0.1) ;; *) echo "webgl: no version $version; 1.0.4 or 2
 # The pages this browser omits, as the harness page takes them.
 omitted=
 [ -z "$omit" ] || omitted=$(awk -v b="$browser" '!/^#/ && $1 == b { print $2 }' "$omit" | paste -s -d , -)
+
+if [ -n "$progress" ]; then
+    # events.py writes each page's end on descriptor 3, the runner's output.
+    exec 3>&1
+    echo "webgl: start: $browser $version chunk $which"
+fi
 
 runner_init webgl "$out"
 runner_start
@@ -136,8 +151,8 @@ run_pages()
         only=$(echo $mine | tr ' ' ,)
         runner_browser "$browser" "http://127.0.0.1:$RUNNER_PORT/webgl-runner.html?version=$version&only=$only&omit=$omitted" \
             "$RUNNER_OUT/browser.log"
-        # shellcheck disable=SC2046 # two words
-        set -- $(python3 -I "$RUNNER_DIR/events.py" wait "$events" "$lines" "$RUNNER_BROWSER" "$silence")
+        # shellcheck disable=SC2046,SC2086 # two words; progress is empty or one
+        set -- $(python3 -I "$RUNNER_DIR/events.py" wait "$events" "$lines" "$RUNNER_BROWSER" "$silence" $progress)
         state=$1 upto=$2
         runner_stop
         before=$(wc -l < "$RUNNER_WORK/attempt")

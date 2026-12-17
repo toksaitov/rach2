@@ -7700,7 +7700,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 1.0.4 00 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 1.0.4 00 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -7775,6 +7775,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -7919,7 +7925,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 1.0.4 01 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 1.0.4 01 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -7994,6 +8000,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -8138,7 +8150,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 1.0.4 02 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 1.0.4 02 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -8213,6 +8225,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -8357,7 +8375,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 1.0.4 03 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 1.0.4 03 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -8432,6 +8450,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -8576,7 +8600,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 00 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 00 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -8651,6 +8675,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -8795,7 +8825,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 01 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 01 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -8870,6 +8900,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -9014,7 +9050,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 02 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 02 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -9089,6 +9125,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -9233,7 +9275,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 03 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 03 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -9308,6 +9350,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -9452,7 +9500,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 04 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 04 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -9527,6 +9575,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -9671,7 +9725,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 05 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 05 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -9746,6 +9800,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -9890,7 +9950,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 06 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 06 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -9965,6 +10025,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -10109,7 +10175,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 07 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 07 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -10184,6 +10250,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -10328,7 +10400,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 08 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 08 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -10403,6 +10475,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -10547,7 +10625,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 09 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 09 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -10622,6 +10700,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -10766,7 +10850,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 10 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 10 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -10841,6 +10925,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -10985,7 +11075,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b chromium -v 2.0.1 11 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b chromium -v 2.0.1 11 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -11060,6 +11150,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -11204,7 +11300,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 1.0.4 -n 100 00 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 1.0.4 -n 100 00 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -11279,6 +11375,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -11423,7 +11525,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 1.0.4 -n 100 01 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 1.0.4 -n 100 01 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -11498,6 +11600,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -11642,7 +11750,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 1.0.4 -n 100 02 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 1.0.4 -n 100 02 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -11717,6 +11825,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -11861,7 +11975,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 1.0.4 -n 100 03 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 1.0.4 -n 100 03 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -11936,6 +12050,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -12080,7 +12200,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 00 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 00 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -12155,6 +12275,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -12299,7 +12425,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 01 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 01 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -12374,6 +12500,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -12518,7 +12650,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 02 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 02 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -12593,6 +12725,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -12737,7 +12875,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 03 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 03 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -12812,6 +12950,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -12956,7 +13100,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 04 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 04 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -13031,6 +13175,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -13175,7 +13325,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 05 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 05 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -13250,6 +13400,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -13394,7 +13550,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 06 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 06 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -13469,6 +13625,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -13613,7 +13775,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 07 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 07 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -13688,6 +13850,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -13832,7 +14000,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 08 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 08 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -13907,6 +14075,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -14051,7 +14225,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 09 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 09 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -14126,6 +14300,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -14270,7 +14450,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 10 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 10 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -14345,6 +14525,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {
@@ -14489,7 +14675,7 @@
           "step_id": "run",
           "stage": "execute",
           "machine": "gnu",
-          "does": "run webgl.sh -g -b firefox -v 2.0.1 -n 100 11 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel"
+          "does": "run webgl.sh -g -p -b firefox -v 2.0.1 -n 100 11 as the test account with GRAPHICS_CLASS=conformance and GRAPHICS_DONE=1, through the framed guest channel, reporting the witness page at each of its lines webgl: done: N pages"
         },
         {
           "step_id": "judge",
@@ -14564,6 +14750,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 5
+        },
+        {
+          "witness_id": "page",
+          "kind": "counter",
+          "means": "a page of the chunk has its result, in its first browser or a later one, as webgl.sh -p's line webgl: done: N pages says",
+          "limit": 750
         }
       ],
       "bounds": {

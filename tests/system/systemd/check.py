@@ -35,6 +35,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(HERE))
+from console_reply import read_reply  # noqa: E402  pylint: disable=wrong-import-position
+
 KERNEL = os.path.join(REPO, "build/x86_64/rach2/kernel")
 PASSWORD = {"root": "rach2_demo_password", "test": "rach2_test_password"}
 ROOT = "rach2.rootimage=GPTID=6e697873-7973-4d31-8000-000000000001,1:/nixos/root.ext2"
@@ -178,7 +182,7 @@ def case_login(m):
     """The console's login comes up and every unit has started."""
     m.start()
     m.login()
-    said, _ = m.do("systemctl is-system-running --wait; systemctl --failed --no-legend")
+    said, _ = read_reply(m, "systemctl is-system-running --wait; systemctl --failed --no-legend")
     if said.split("\n")[0] != "running":
         raise Failed("the system is: " + said)
 
@@ -199,9 +203,12 @@ def run_script(m, name, devices=()):
     m.check()
 
 
-def checked(m, line):
-    """Run a command that must succeed and return its output."""
-    said, status = m.do(line)
+def checked(m, line, capture=False):
+    """Run a command that must succeed and return its output.
+
+    Use a marked reply when capture is true.
+    """
+    said, status = read_reply(m, line) if capture else m.do(line)
     if status:
         raise Failed("%s: status %d: %s" % (line, status, said))
     return said
@@ -243,7 +250,7 @@ def case_udev(m):
             qmp(stream, "device_add", driver="usb-kbd", bus="xhci.0", id="hot")
             link = "/dev/rach2-udev-hot"
             checked(m, "udevadm wait --timeout=infinity " + link)
-            node = checked(m, "readlink -f " + link)
+            node = checked(m, "readlink -f " + link, capture=True)
             if not re.fullmatch(r"/dev/input/event[0-9]+", node):
                 raise Failed("the new keyboard link points to " + node)
             checked(m, f"test \"$(stat -Lc '%U:%G:%a' {link})\" = test:input:640")
@@ -255,7 +262,8 @@ def case_udev(m):
 def session(m, remote, seat):
     """Check the current test login and return the ID that PAM gave it."""
     info = checked(m, "loginctl show-session \"$XDG_SESSION_ID\" "
-                   "-p Id -p Name -p Remote -p Seat -p VTNr")
+                   "-p Id -p Name -p Remote -p Seat -p VTNr",
+                   capture=True)
     props = dict(line.split("=", 1) for line in info.splitlines())
     for name, want in (("Name", "test"), ("Remote", remote), ("Seat", seat), ("VTNr", "0")):
         if props.get(name) != want:
@@ -356,7 +364,7 @@ def case_shutdown(m):
             ("journalctl -q -b -1 -u deaf -o cat | "
              "grep -qF '(bash) with signal SIGKILL'; echo $?", "0"),
             ("journalctl -q -b -1 -p err -o cat | grep -i 'corrupt\\|unclean'", "")):
-        said, _ = m.do(line)
+        said, _ = read_reply(m, line)
         if said != want:
             raise Failed("%s: want '%s', got '%s'" % (line, want, said))
 

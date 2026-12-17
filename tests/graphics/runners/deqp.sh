@@ -17,17 +17,17 @@
 # file may list several suites. VERSION is 1.4.7.1, the
 # Lenovo's references, or 1.4.1.1, Mesa 25.0.7's CI pin; CTS is
 # /opt/vk-gl-cts-VERSION. GLES runs glcts and Vulkan deqp-vk, from their
-# directories, with dEQP's watchdog on, its own limit, at 300 s a case and
-# an iteration, or in 1.4.1.1, which has no options for them, at its fixed
-# 300 s a case and 30 s an iteration, the OPTIONs after SUITE added. GLES
+# directories, with dEQP's watchdog off, since its limits are the clock's and
+# a loaded host passes them, the OPTIONs after SUITE added. GLES
 # draws to 256x256 pbuffers of the config rgba8888d24s8ms0 on EGL's
 # surfaceless platform, as Mesa's CI runs it and step 9 did; Vulkan takes
 # the ICD file ICD, as VK_DRIVER_FILES, or the ICDs the environment names.
 #
 # JOBS processes (4) run at once, each given every JOBSth case of the
 # sample. A process that dies runs again on the cases it had left, and the
-# case it was running is `Crash`, or `Timeout` when dEQP's watchdog ended
-# it. A process that ends with cases left and none running has met cases
+# case it was running is `Crash`, or `Timeout` when the runner ended the
+# process because the case stood still, as `watch` below says. A process
+# that ends with cases left and none running has met cases
 # its program does not have: when the next runs none of them, or when one
 # that ended cleanly ran none, twice in a row otherwise, they are `Missing`.
 # A first process that fails having run no case stops the run.
@@ -116,14 +116,7 @@ if [ -z "$list" ]; then
 fi
 [ -f "$list" ] || { echo "deqp: no list $list" >&2; exit 1; }
 [ -z "$flakes" ] || [ -f "$flakes" ] || { echo "deqp: no flakes file $flakes" >&2; exit 1; }
-# 1.4.1.1's watchdog has fixed limits, 300 s a case and 30 s an iteration,
-# and no options to change them.
-if (cd "$dir" && "./$prog" --help 2>&1) | grep -q -e '--deqp-watchdog-total-time-limit'; then
-    watchdog="--deqp-watchdog=enable --deqp-watchdog-total-time-limit=300 --deqp-watchdog-interval-time-limit=300"
-else
-    watchdog=--deqp-watchdog=enable
-fi
-options="$watchdog --deqp-log-images=disable --deqp-log-shader-sources=disable $*"
+options="--deqp-watchdog=disable --deqp-log-images=disable --deqp-log-shader-sources=disable $*"
 
 DEQP_PIDS=
 # deqp_cleanup: end the runs still going and the dEQP processes they started,
@@ -173,8 +166,8 @@ done
 [ -z "$flakes" ] || runner_record "flakes $flakes $(grep -c -v -E '^[[:space:]]*(#|$)' "$flakes") patterns"
 
 # parse OUT: the cases of a process's output OUT that ended, as CASE,STATUS,
-# with the case it was running, if any, as Crash, or Timeout when dEQP's
-# watchdog ended it.
+# with the case it was running, if any, as Crash, or Timeout when `watch`
+# ended it.
 parse()
 {
     awk '
@@ -188,8 +181,53 @@ parse()
             cur = ""
             next
         }
-        /Watchdog timer timeout/ { wd = 1 }
+        /^deqp: (stands still|runs on): / { wd = 1 }
         END { if (cur != "") print cur "," (wd ? "Timeout" : "Crash") }' "$1"
+}
+
+# watch NAME PID OUT: until NAME's .pid file is gone, look each second at
+# dEQP's process PID, whose output is OUT, and kill it when the case it runs
+# stands still or runs on without end, with a line in OUT that says which.
+# The measures are the kernel's counts for the process, its page faults and
+# its processor time, so that a case is never ended for a slow host. A case
+# stands still when STILL looks in a row find no new fault and less than STEP
+# ticks of processor time more. A driver that waits for an answer that never
+# comes polls for it with longer and longer sleeps: it faults no page and is
+# charged 12 to 27 s in 300 on Rach2 in QEMU. A case that waits its turn for
+# the GPU's queue maps new buffers as it goes. A case that was charged MOST
+# ticks by itself runs on. A new line in OUT, a case's start or end, begins
+# the counts anew.
+WATCH_STILL=300
+WATCH_STEP=$(($(getconf CLK_TCK) * 30))
+WATCH_MOST=$(($(getconf CLK_TCK) * 600))
+watch()
+{
+    size=-1 faults=0 still=0 base=0 moved=0
+    while sleep 1 && [ -f "$work/$1.pid" ]; do
+        # minflt, majflt, utime and stime are the fields 10, 12, 14 and 15;
+        # the program's name has no blank.
+        # shellcheck disable=SC2046 # two numbers
+        set -- "$1" "$2" "$3" $(awk '{ print $10 + $12, $14 + $15 }' "/proc/$2/stat" 2>/dev/null)
+        [ $# -eq 5 ] || continue
+        now=$(wc -c < "$3")
+        [ "$now" -eq "$size" ] || base=$5
+        if [ "$now" -ne "$size" ] || [ "$4" -ne "$faults" ] ||
+            [ $(($5 - moved)) -ge "$WATCH_STEP" ]; then
+            size=$now faults=$4 still=0 moved=$5
+        else
+            still=$((still + 1))
+        fi
+        if [ "$still" -ge "$WATCH_STILL" ]; then
+            why="stands still: no fault and $(($5 - moved)) ticks in $still looks"
+        elif [ $(($5 - base)) -ge "$WATCH_MOST" ]; then
+            why="runs on: $(($5 - base)) ticks in one case"
+        else
+            continue
+        fi
+        kill -KILL "$2" 2>/dev/null || true
+        echo "deqp: $why" >> "$3"
+        return 0
+    done
 }
 
 # run_cases NAME TODO RESULTS: run the cases of TODO in one process after
@@ -207,9 +245,13 @@ run_cases()
         # shellcheck disable=SC2086 # options are words
         (cd "$dir" && exec "./$prog" --deqp-caselist-file="$todo" --deqp-log-filename="$log.qpa" \
             $options) > "$log.out" 2>&1 < /dev/null &
-        echo $! > "$work/$name.pid"
-        wait $! || st=$?
+        pid=$!
+        echo "$pid" > "$work/$name.pid"
+        watch "$name" "$pid" "$log.out" &
+        watcher=$!
+        wait "$pid" || st=$?
         rm -f "$work/$name.pid"
+        wait "$watcher" || true
         parse "$log.out" > "$log.done"
         if [ ! -s "$log.done" ]; then
             if [ "$n" -eq 1 ] && [ "$st" -ne 0 ]; then

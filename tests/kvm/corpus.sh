@@ -39,6 +39,11 @@
 #   its own; exit 0 is a pass and 4, kselftest's code, a skip. A NAME of
 #   the form PROGRAM,ARG,... runs PROGRAM with the ARGs, which hold no
 #   comma or space, such as the smaller sizes of selftests-gap.list.
+#   set_memory_region_test has a race of its own, which a vCPU's thread loses
+#   when it falls 100 ms behind (dev-log/92-apps/upstream.md). A run that
+#   ends in one of the race's two known ways, and in no other, gives the
+#   line `kvm-corpus: NAME: again: END` on standard error and runs again,
+#   three runs at most, and the last run's exit is the test's result.
 #
 # The copy and the directories are under TMPDIR, /tmp by default, and are
 # removed on every exit; kernel.nmi_watchdog reads 0 for the run and is put
@@ -74,6 +79,35 @@ only_fails()
                     other = 1
             }
             END { exit !(summary != "" && summary == why && n > 0 && !other) }'
+}
+
+# selftest NAME: run the list's selftest NAME, PROGRAM or PROGRAM,ARG,..., in
+# $work/t with both its outputs on standard output, and return its status.
+selftest()
+{
+    # shellcheck disable=SC2046 # the arguments after the name, a word each
+    (cd "$work/t" && "$tree/${1%%,*}" $(echo "$1" | cut -s -d, -f2- | tr , ' ') < /dev/null) 2>&1
+}
+
+# race_end STATUS LOG: whether set_memory_region_test, whose output is LOG and
+# whose exit status is STATUS, lost its own race, and print how it ended. It
+# did in a DELETE round, either by the fault in which its vCPU thread reads
+# the first message of the guest's pool, 0x40 into a page, after its main
+# thread has unmapped the guest's memory, or by the check of the guest's last
+# RIP, when the memory went before the guest had reached its last loop. The
+# kernel's last line on a fault gives the address, in Rach2's form or Linux's.
+race_end()
+{
+    grep '^Testing ' "$2" | tail -n 1 | grep -q '^Testing DELETE of in-use region' || return 1
+    case $1 in
+        139)
+            dmesg | grep -E 'vm: fault: killing pid|: segfault at ' | tail -n 1 |
+                grep -E -o 'bad read at 0x[0-9a-f]+040 \(err 0x4\)|segfault at [0-9a-f]+040 .* error 4 '
+            ;;
+        254) grep -F -A 1 'Test Assertion Failure' "$2" |
+            grep -F -o 'regs.rip >= final_rip_start && regs.rip < final_rip_end' ;;
+        *) return 1 ;;
+    esac
 }
 
 usage()
@@ -205,10 +239,22 @@ else
         # apart by this line.
         echo "kvm-corpus: $name: run" >&2
         start=$(date +%s)
-        # shellcheck disable=SC2046 # the arguments after the name, a word each
-        (cd "$work/t" && "$tree/${name%%,*}" $(echo "$name" | cut -s -d, -f2- | tr , ' ') \
-            < /dev/null) >&2 2>&1
-        status=$?
+        if [ "${name%%,*}" = set_memory_region_test ]; then
+            runs=1
+            selftest "$name" > "$work/log"
+            status=$?
+            cat "$work/log" >&2
+            while [ $runs -lt 3 ] && end=$(race_end $status "$work/log"); do
+                echo "kvm-corpus: $name: again: $end" >&2
+                runs=$((runs + 1))
+                selftest "$name" > "$work/log"
+                status=$?
+                cat "$work/log" >&2
+            done
+        else
+            selftest "$name" >&2
+            status=$?
+        fi
         took=$(($(date +%s) - start))
         echo "kvm-corpus: $name: ran: status $status in $took s" >&2
         echo "$name $took" >> "$work/secs"

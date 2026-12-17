@@ -99,7 +99,7 @@ static void none_of(struct lc *l, struct etude_case_machine *m, const char *id,
 
 /**
  * Say whether `w` logs the cut of a long boot line with its lengths:
- * `boot: command line cut: kept K of 511 or more bytes`.
+ * `boot: command line cut: kept K of 1023 or more bytes`.
  */
 static int cut_logged(const char *w)
 {
@@ -113,7 +113,7 @@ static int cut_logged(const char *w)
         return 0;
     while (*p >= '0' && *p <= '9')
         p++;
-    return strncmp(p, " of 511 or more bytes", 21) == 0;
+    return strncmp(p, " of 1023 or more bytes", 22) == 0;
 }
 
 /** Say whether the console of `m` has `text` anywhere. */
@@ -173,7 +173,7 @@ static void refused(struct lc *l, struct etude_case_machine *m, const struct row
         lc_find(l, m, "mounted", "ext2: root: /dev/disk0p1", 0, 1);
     if (strcmp(r->name, "cut") == 0 && (w = lc_console(l, "fixture", 0, at)) != NULL) {
         lc_assert(l, "cut-logged", cut_logged(w),
-                  "the boot line of 668 bytes was cut with no log line that gives its lengths");
+                  "the boot line of 1088 bytes was cut with no log line that gives its lengths");
         free(w);
     }
     for (tries = 1; (st = etude_fault(m, ETUDE_END_HALTED)) == ETUDE_FAILED && tries < HALT_TRIES;

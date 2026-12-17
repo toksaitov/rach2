@@ -1949,6 +1949,25 @@ Buffer objects of
 that the kernel holds now: each from its creation until the device has
 answered the RESOURCE_UNREF that its last reference sent, or until its
 free on a device that is gone.
+.It Li virtio_gpu_held_most
+The most pages the commands of one
+.Xr virtio-gpu 4
+device have held at once since boot, from each command's start to its
+free after the device's answer: its request and answer page and the pages
+of its payload.
+A sender waits while the commands hold 256 pages or more, as Linux's
+waits for room in the queue, so a count far past that is commands that
+went on while the device answered slower than they came.
+.It Li drm_vblank_timer_skipped
+The frames since boot that got no vblank of their own on a CRTC whose
+vblanks come from the kernel's timer, as
+.Xr bochs 4
+and
+.Xr fbdrm 4 Ns 's
+do: the frames past the first that a pass of the timer found gone, since
+the boot processor's tick came more than a frame late.
+The vblank count takes them in, so a program that waits for each vblank
+sees the count jump.
 .It Li window_free_min
 The fewest pages the low window, the first 64 MiB, has had free at once
 since boot: how near the kernel's allocations for device buffers came to
@@ -1968,6 +1987,14 @@ while the CRC source was on, since no request was still pending to
 cover them; and the composer's passes that entered the CRCs of more than
 one frame at once, having fallen behind the vblanks.
 All four are zero without the device.
+.It Li vkms_crc_late , vkms_crc_lag_us_most , vkms_compose_us_most
+For
+.Xr vkms 4
+since boot: the composer's passes that entered their CRCs only after a
+later vblank had been counted, which a reader that reads at that vblank
+does not find; the longest time in microseconds from the vblank that asked
+for a CRC to its entry; and the longest composition of a frame.
+All three are zero without the device.
 .It Li vhost_net_detaches , vhost_net_detached_to_guest , vhost_net_detached_from_guest
 Attachments of a tap to
 .Xr vhost-net 4

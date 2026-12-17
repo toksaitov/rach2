@@ -35,11 +35,11 @@
  * CRTC changes no output and leaves the console on its buffer, though the
  * placement wanted one of another size; a hotplug after DROP_MASTER gives the
  * screen back while one under a master does not; a buffer that cannot be
- * mapped when the master leaves is
- * forgotten until the next place, or, on a device whose framebuffers are
- * flushed, drawn through a shadow whose damaged rows a flush copies and
- * commits; the firmware's device is taken back with
- * its CRTC off and the console on the loader's framebuffer; a loader's
+ * mapped when the master leaves is forgotten until the next place when it
+ * has no pages, or else drawn through a shadow whose damaged rows a flush
+ * copies, and commits on a device whose framebuffers are flushed; the
+ * firmware's device is taken back with its CRTC off and the console on
+ * the loader's framebuffer; a loader's
  * framebuffer that goes with its device is forgotten once and not drawn on
  * again, and the next device is set at once; a master that comes while
  * the console waits for the commit lock keeps the screen; a device that
@@ -300,6 +300,10 @@ static volatile uint8_t *fake_vmap(struct drm_gem_object *obj)
 
 static const struct drm_gem_object_funcs gem_funcs = {NULL,      NULL, NULL, NULL, fake_page,
                                                       fake_vmap, NULL, NULL, NULL, NULL};
+
+/* A buffer of video memory alone, as bochs's, with no `page` hook. */
+static const struct drm_gem_object_funcs vram_funcs = {NULL,      NULL, NULL, NULL, NULL,
+                                                       fake_vmap, NULL, NULL, NULL, NULL};
 
 /** The mode `w` by `h` at 60 Hz, preferred when `preferred` is set. */
 static void add_mode(struct drm_connector *c, uint16_t w, uint16_t h, int preferred)
@@ -804,19 +808,23 @@ static void row_drop_hotplug(void)
           "the last close then changes nothing");
 }
 
-/** A buffer that cannot be mapped when the master leaves is forgotten,
- * and the next place that succeeds draws again. */
+/** A buffer that cannot be mapped when the master leaves, and has no
+ * pages to copy a shadow into, as bochs's moved out of video memory, is
+ * forgotten, and the next place that succeeds draws again. */
 static void row_unmapped(void)
 {
     int d = detaches, f = forgets, a = attaches, u = unholds, k = kd_unholds, m = moves;
+    const struct drm_gem_object_funcs *funcs = con.obj->funcs;
 
     open_as_self(&fa);
     CHECK(con.handed && detaches == d + 1 && forgets == f, "a master takes the screen");
     unmapped = 1;
+    con.obj->funcs = &vram_funcs;
     file_close(&fa);
     CHECK(!con.handed && con.lost && !con.on_buffer && detaches == d + 2 && forgets == f + 1 &&
               attaches == a && unholds == u + 1 && kd_unholds == k + 1,
           "a buffer out of reach is forgotten, and /fb and the keyboard come back");
+    con.obj->funcs = funcs;
     unmapped = 0;
     drm_client_dev_hotplug(&dev);
     CHECK(!con.lost && con.on_buffer && attaches == a + 1 && attached_base != NULL &&
@@ -860,6 +868,37 @@ static void row_shadow(void)
     k_memset(backing, 0, sizeof(backing));
     unmapped = 0;
     mc->fb_dirty = 0;
+}
+
+/** A buffer the kernel cannot map, on a device that composes from its
+ * pages and needs no flush, as vkms's, is drawn through a shadow that a
+ * flush copies and does not commit. */
+static void row_shadow_unflushed(void)
+{
+    uint32_t pitch;
+    int u;
+
+    CHECK(!con.shadow, "no shadow before the row");
+    unmapped = 1;
+    open_as_self(&fa);
+    file_close(&fa);
+    CHECK(con.on_buffer && con.shadow && attached_base == con.shadow,
+          "the console makes a shadow without fb_dirty");
+    unmapped = 0;
+    if (!con.shadow) {
+        return;
+    }
+    pitch = con.fb->pitches[0];
+    k_memset(con.shadow + 2 * pitch, 0x5A, 2 * pitch);
+    damage_top = 2;
+    damage_end = 4;
+    u = plane_updates;
+    con_flush();
+    CHECK(backing[2 * pitch] == 0x5A && backing[4 * pitch - 1] == 0x5A && backing[4 * pitch] == 0 &&
+              plane_updates == u,
+          "a flush copies the damaged rows to the buffer's pages and commits nothing");
+    damage_top = damage_end = 0;
+    k_memset(backing, 0, sizeof(backing));
 }
 
 /** The firmware's device: the CRTC off, the console on the loader's
@@ -1212,6 +1251,7 @@ int main(void)
     row_blank_place_fail();
     row_drop_hotplug();
     row_unmapped();
+    row_shadow_unflushed();
     row_shadow();
     row_firmware();
     row_screen_gone();

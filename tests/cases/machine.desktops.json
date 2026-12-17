@@ -61,7 +61,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "desktops",
-          "does": "once the panel has loaded its plugins and the screen shows it and the dock, open the Whisker menu by its key, type Foot and start it"
+          "does": "once the panel has loaded its plugins and the screen shows it, the dock and the icons, open the Whisker menu by its key, type Foot and start it"
         },
         {
           "step_id": "screencast",
@@ -235,7 +235,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:378",
+          "where": "tests/cases/machine/desktops_scenario.c:407",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -304,7 +304,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "desktops",
-          "does": "press the menu key that the Sway directory binds to fuzzel, type Foot and start it"
+          "does": "once the screen shows the wallpaper, press the menu key that the Sway directory binds to fuzzel, type Foot and start it"
         },
         {
           "step_id": "screencast",
@@ -478,7 +478,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:378",
+          "where": "tests/cases/machine/desktops_scenario.c:407",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -553,7 +553,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "desktops",
-          "does": "check that the kiosk offers no menu"
+          "does": "once the screen shows the help again, press the menu key, type Foot and check that the kiosk offers no menu"
         },
         {
           "step_id": "screencast",
@@ -743,7 +743,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:378",
+          "where": "tests/cases/machine/desktops_scenario.c:407",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to show the help's title line and to settle; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -800,7 +800,7 @@
           "step_id": "terminal",
           "stage": "execute",
           "machine": "desktops",
-          "does": "start Xfce, open its terminal by Super+Return and type desktopctl switch sway there, as uid 1001; wait for the reply's generation from outside the session"
+          "does": "give uid 1001 a .bashrc whose prompt sets the terminal's title, start Xfce, once the screen shows its panel, its dock and its icons open its terminal by Super+Return, and once the terminal's title shows the shell's prompt type desktopctl switch sway there, as uid 1001; wait for the reply's generation from outside the session"
         },
         {
           "step_id": "requests",
@@ -983,7 +983,14 @@
           "per_architecture": false
         }
       ],
-      "timing": [],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/desktops_scenario.c:407",
+          "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to show the desktop drawn and to settle; the result depends on what the dumps show, never on the elapsed host time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "QEMU",

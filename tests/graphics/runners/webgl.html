@@ -15,7 +15,8 @@
 // or begins with an omitted path that ends in `/`, is not run; its result is
 // `omitted`. The page posts to /event, as each is
 // known: the renderer, the list's length and digest, each page started, a
-// tick every 10 s while one runs, each page's result, and the end. A
+// tick with its count of subtests at the first subtest after 10 s while one
+// runs, each page's result, and the end. A
 // result carries the messages of the first FAILURES subtests that failed or
 // timed out, so that a run names them.
 //
@@ -103,7 +104,8 @@ function report(type, url, msg, success, skipped) {
         page.failures.push(String(msg));
       if (Date.now() - tick >= 10000) {
         tick = Date.now();
-        post({ kind: "tick", index: page.index });
+        post({ kind: "tick", index: page.index,
+               subtests: page.passed + page.failed + page.skipped + page.timeouts });
       }
       break;
     case R.FINISH_PAGE:
