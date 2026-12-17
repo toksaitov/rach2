@@ -165,6 +165,8 @@ say "${route:-not ok - cable: /proc/net/route is not readable}"
 # succeeded and what it printed, a heading and a line for each network, each
 # with its signal in dBm. busctl writes the text as one quoted line.
 answer=$(ask 90 Scan)
+none=
+[ $radio = yes ] || none="no radio; "
 case $answer in
 "bs true "*)
     n=$(printf '%s' "$answer" | grep -o ' dBm ' | wc -l)
@@ -175,10 +177,10 @@ case $answer in
     fi
     ;;
 "bs false "*)
-    say "not ok - list: the helper answered that wifi failed: $(printf '%s' "$answer" | sed 's/^bs false "//; s/"$//; s/\\n/; /g')"
+    say "not ok - list: ${none}the helper answered that wifi failed: $(printf '%s' "$answer" | sed 's/^bs false "//; s/"$//; s/\\n/; /g')"
     ;;
 *)
-    say "not ok - list: the helper did not answer: $(printf '%s' "$answer" | head -n 1)"
+    say "not ok - list: ${none}the helper did not answer: $(printf '%s' "$answer" | head -n 1)"
     ;;
 esac
 
@@ -188,12 +190,14 @@ user=$(getent passwd 1000 | cut -d: -f1)
 if [ -z "$user" ]; then
     say "not ok - refusal: there is no account with uid 1000 to ask as"
 else
+    # dbus-send, since busctl shows every AccessDenied as "Access denied" and
+    # so hides whether the bus or the helper refused.
     answer=$(setpriv --reuid="$user" --regid="$(id -g "$user")" --clear-groups \
-        busctl --system --timeout=30 call \
-        org.rach2.Desktop /org/rach2/Desktop org.rach2.Desktop.Wifi Status 2>&1)
+        dbus-send --system --print-reply --reply-timeout=30000 \
+        --dest=org.rach2.Desktop /org/rach2/Desktop org.rach2.Desktop.Wifi.Status 2>&1)
     case $answer in
     *"not at the screen"*) say "ok - refusal: the helper refused $user outside the screen" ;;
-    "bs "*) say "not ok - refusal: the helper served $user outside the screen" ;;
+    *"method return"*) say "not ok - refusal: the helper served $user outside the screen" ;;
     *) say "not ok - refusal: the helper did not answer $user: $(printf '%s' "$answer" | head -n 1)" ;;
     esac
 fi
