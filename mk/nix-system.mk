@@ -37,9 +37,10 @@ NIX_RDP = build/nix/rdp
 nix-x86_64:
 	@[ "$(ARCH)" = x86_64 ] || { echo "nix-system: needs ARCH=x86_64" >&2; exit 2; }
 
-# Nix knows what changed, so it is asked each time. The link keeps the
-# generation from its garbage collector.
-nix-system: nix-x86_64
+# The clone's lists of keys come first, since a system built without them lets
+# nobody in over SSH. Nix knows what changed, so it is asked each time. The link
+# keeps the generation from its garbage collector.
+nix-system: nix-x86_64 | krffs/test_authorized_keys
 	@mkdir -p $(dir $(NIX_SYSTEM))
 	nix-build nix/system -A toplevel --arg modules '$(NIX_MODULES)' -o $(NIX_SYSTEM)
 
@@ -89,7 +90,7 @@ $(NIX_RDP)/memory.disk: NIX_DISK_MODULES = ../tests/system/rdp/clients/memory.ni
 $(NIX_RDP)/xfce.disk: NIX_DISK_MODULES = ../tests/system/rdp/clients/xfce.nix
 NIX_DISKS = $(addsuffix .disk,$(NIX_CONSOLE) $(NIX_CONTAINERS) $(NIX_DESKTOP_CHECK) \
             $(NIX_RDP)/memory $(NIX_RDP)/xfce)
-$(NIX_DISKS): %.disk: ask-the-sub-make $(NIX_DISK_INPUTS)
+$(NIX_DISKS): %.disk: ask-the-sub-make $(NIX_DISK_INPUTS) | krffs/test_authorized_keys
 	@mkdir -p $(@D)
 	nix-build nix/system -A toplevel -o $* \
 	    --arg modules '[ $(addprefix $(CURDIR)/nix/,$(NIX_DISK_MODULES)) ]'
@@ -99,16 +100,16 @@ $(NIX_DISKS): %.disk: ask-the-sub-make $(NIX_DISK_INPUTS)
 	    sh tests/system/systemd/mkdisk.sh $(NIXINIT_BIN) "$$new" $@ && echo "$$made" > $*.made; }
 
 $(NIX_GENERATIONS)/generations.json: ask-the-sub-make $(NIXINIT_BIN) $(E2FSCK_BIN) \
-                                     $(IMAGES_DIR)/installer-test.disk
+                                     $(IMAGES_DIR)/installer-test.disk | krffs/test_authorized_keys
 	python3 -I tests/system/generations/check.py --prepare $(@D)
 $(NIX_GENERATIONS)/g1.disk $(NIX_GENERATIONS)/l1.disk: $(NIX_GENERATIONS)/generations.json ;
 
 $(NIX_TAILSCALE)/generations.json: ask-the-sub-make $(NIXINIT_BIN) $(E2FSCK_BIN) \
-                                   $(IMAGES_DIR)/installer-test.disk
+                                   $(IMAGES_DIR)/installer-test.disk | krffs/test_authorized_keys
 	python3 -B -I tests/system/tailscale/installed/check.py --prepare $(@D)
 $(NIX_TAILSCALE)/installed.disk: $(NIX_TAILSCALE)/generations.json ;
 
-$(NIX_PACKAGES)/record.json: ask-the-sub-make $(NIXINIT_BIN)
+$(NIX_PACKAGES)/record.json: ask-the-sub-make $(NIXINIT_BIN) | krffs/test_authorized_keys
 	python3 -B -I tests/system/nix/check.py --prepare $(@D)
 $(NIX_PACKAGES)/nix.disk: $(NIX_PACKAGES)/record.json ;
 

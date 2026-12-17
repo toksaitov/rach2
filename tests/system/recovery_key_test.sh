@@ -7,7 +7,10 @@
 # place, add the keys of RECOVERY_EXTRA_KEYS so that the image trusts both
 # the builder's key and the operator's, leave an unchanged file alone on a
 # second run, and refuse a private key, a missing, an empty, a malformed or
-# a mixed extra file without changing the keys.
+# a mixed extra file without changing the keys. A key whose private half is
+# public must be refused in an extra file and in the list, two clones must make
+# different pairs, and a clone that still has the published pairs and lists
+# must get its own and keep the other keys.
 set -eu
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 . "$REPO/tools/etude/hold.sh"
@@ -34,6 +37,8 @@ echo "recovery-key-test: logs: $WORK"
 keep=1
 mkdir "$WORK/krffs" "$WORK/bin"
 cp "$REPO/krffs/gen_recovery_key.sh" "$WORK/krffs/gen_recovery_key.sh"
+mkdir "$WORK/utils"
+cp "$REPO/utils/published-keys" "$WORK/utils/published-keys"
 
 # Report $* with the logs' directory and exit 1.
 fail() {
@@ -105,8 +110,11 @@ cp -p krffs/recovery_authorized_keys unchanged
 make recovery-key "RECOVERY_EXTRA_KEYS=$WORK/operator.pub" > repeat.log 2>&1
 cmp -s unchanged krffs/recovery_authorized_keys || fail 'repeated composition changed keys'
 [ ! krffs/recovery_authorized_keys -nt unchanged ] || fail 'unchanged keys republished'
-for invalid in operator missing empty malformed mixed; do
+PUBLISHED_ROOT='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGKgJ3fHEgOZpaESkul4WerJbFf2r4Cnlt1Bgq/QsLta rach2-root'
+PUBLISHED_TEST='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJMe55EYDWZnD25YIMd7IvBJP1Ify/Dl360rkxFvFfsv rach2-test'
+for invalid in operator missing empty malformed mixed published; do
     : > empty
+    printf '%s\n' "$PUBLISHED_TEST" > published
     printf 'ssh-ed25519 invalid\n' > malformed
     cat operator.pub malformed > mixed
     if make recovery-key "RECOVERY_EXTRA_KEYS=$WORK/$invalid" > "$invalid.log" 2>&1; then
@@ -115,4 +123,41 @@ for invalid in operator missing empty malformed mixed; do
     cmp -s unchanged krffs/recovery_authorized_keys || fail 'failed update changed keys'
 done
 echo 'recovery-key-test: passed: defaults, preservation, repetition and invalid input'
+
+# The list refuses a published key, by its options and its comment changed too.
+for line in "$PUBLISHED_ROOT" "restrict,pty ${PUBLISHED_TEST% *} me@here"; do
+    { cat operator.pub; printf '%s\n' "$line"; } > krffs/recovery_authorized_keys
+    if make recovery-key > published.log 2>&1; then
+        fail "the list keeps a published key: $line"
+    fi
+done
+sh utils/published-keys operator.pub builder.pub && fail 'a clone has a published key'
+[ "$(sh utils/published-keys -r krffs/recovery_authorized_keys)" = "$(cat operator.pub)" ] ||
+    fail 'published-keys -r took another key or left a published one'
+
+# A clone with the published pairs, as one from before 2026-12-17 has them.
+mkdir -p old/krffs old/utils
+cp krffs/gen_demo_key.sh old/krffs/
+cp utils/published-keys old/utils/
+echo private > old/krffs/rach2_demo_ed25519
+echo private > old/krffs/rach2_test_ed25519
+printf '%s\n' "$PUBLISHED_ROOT" | tee old/krffs/rach2_demo_ed25519.pub > old/krffs/authorized_keys
+printf '%s\n' "$PUBLISHED_TEST" | tee old/krffs/rach2_test_ed25519.pub > old/krffs/test_authorized_keys
+{ printf '%s\n' "$PUBLISHED_ROOT"; cat operator.pub; } > old/krffs/recovery_authorized_keys
+sh old/krffs/gen_demo_key.sh > old.log 2>&1 || fail 'an old clone made no keys of its own'
+sh utils/published-keys old/krffs/*.pub old/krffs/*authorized_keys && fail 'an old clone kept a published key'
+cmp -s old/krffs/recovery_authorized_keys operator.pub || fail "an old clone's recovery list lost a key"
+for pair in rach2_demo_ed25519 rach2_test_ed25519; do
+    [ "$(ssh-keygen -y -f old/krffs/$pair | cut -d ' ' -f 2)" = \
+        "$(cut -d ' ' -f 2 old/krffs/$pair.pub)" ] || fail "an old clone's $pair is no pair"
+    ! cmp -s old/krffs/$pair.pub krffs/$pair.pub || fail 'two clones have one key'
+done
+cp -R old/krffs kept
+sh old/krffs/gen_demo_key.sh >> old.log 2>&1
+diff -r old/krffs kept > /dev/null || fail 'a second run changed the keys'
+printf '%s\n' "$PUBLISHED_ROOT" > old/krffs/authorized_keys.extra
+if sh old/krffs/gen_demo_key.sh >> old.log 2>&1; then
+    fail 'a published key beside the own one was taken'
+fi
+echo 'recovery-key-test: passed: the published keys are refused and replaced'
 

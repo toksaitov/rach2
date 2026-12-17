@@ -2,7 +2,8 @@
 # gen_recovery_key.sh: write OUTPUT, the recovery system's authorized keys,
 # from BASE, this tree's keys, and the public keys in EXTRA, each of which
 # ssh-keygen must accept. Without EXTRA an existing OUTPUT is kept, and
-# OUTPUT is replaced only when its contents change.
+# OUTPUT is replaced only when its contents change. A list with a key whose
+# private half is public (utils/published-keys) is refused.
 #
 # Usage: gen_recovery_key.sh BASE OUTPUT [EXTRA]
 set -eu
@@ -13,7 +14,18 @@ fi
 BASE=$1
 OUT=$2
 EXTRA=${3:-}
+# unpublished LIST: end the script when LIST has a published key.
+unpublished() {
+    found=0
+    sh "$(dirname "$0")/../utils/published-keys" "$1" > /dev/null || found=$?
+    case $found in
+        0) echo "gen-recovery-key: $1 has a key whose private half is public" >&2 ;;
+        1) return 0 ;;
+    esac
+    exit 1
+}
 if [ -z "$EXTRA" ] && [ -f "$OUT" ]; then
+    unpublished "$OUT"
     exit 0
 fi
 if [ -n "$EXTRA" ] && [ ! -f "$EXTRA" ]; then
@@ -62,6 +74,7 @@ if [ -n "$EXTRA" ]; then
         exit 1
     fi
 fi
+unpublished "$TMP"
 if [ ! -f "$OUT" ] || ! cmp -s "$TMP" "$OUT"; then
     mv "$TMP" "$OUT"
 fi

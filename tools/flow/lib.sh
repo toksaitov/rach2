@@ -312,11 +312,11 @@ closed_task()
 # that a build makes again: build/ but for build/runs and build/flow, which
 # hold run evidence and loop state, the compilation database and clangd's
 # cache, the vendored projects' trees and stamps (not the GNU downloads), the
-# krffs files that make writes from the committed key pairs, Python's caches
-# Finder's .DS_Store files, and a Doom WAD or GNU downloads equal to the main
-# working tree's. Another key, a password, any other WAD, a person's notes or
-# any file under build/runs or build/flow keeps the worktree. On failure, `why`
-# names what keeps it.
+# krffs key pairs, lists and passwords that make makes for a clone, Python's
+# caches, Finder's .DS_Store files, and a Doom WAD or GNU downloads equal to
+# the main working tree's. Another key, a password, any other WAD, a person's
+# notes or any file under build/runs or build/flow keeps the worktree. On
+# failure, `why` names what keeps it.
 disposable()
 {
     why="git cannot list its ignored files"
@@ -331,7 +331,7 @@ disposable()
     fi
     why="ignored files that are not build output"
     ! printf '%s\n' "$ignored" |
-        grep -v -E '^(build/|\.cache/|compile_commands\.json$|vendor/)|(^|/)(__pycache__/|\.DS_Store$)|^\.claude/scheduled_tasks\.lock$|^krffs/(authorized_keys|recovery_authorized_keys|test_authorized_keys|shadow|rach2_(demo|test)_password)$' |
+        grep -v -E '^(build/|\.cache/|compile_commands\.json$|vendor/)|(^|/)(__pycache__/|\.DS_Store$)|^\.claude/scheduled_tasks\.lock$|^krffs/(authorized_keys|recovery_authorized_keys|test_authorized_keys|shadow|rach2_(demo|test)_(password|ed25519(\.pub)?))$' |
         grep -q . || return 1
     why="GNU downloads that the main working tree lacks"
     ! printf '%s\n' "$ignored" | grep -q '^vendor/gnu/downloads' || return 1

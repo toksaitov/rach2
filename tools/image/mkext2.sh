@@ -187,6 +187,17 @@ if [ -n "$OVERLAY" ]; then
     find "$TREE" ! -type l \( -perm -020 -o -perm -002 \) -exec chmod go-w {} +
 fi
 
+# No image lets in the holder of a key that anyone has (utils/published-keys).
+for list in "$TREE"/root/.ssh/authorized_keys* "$TREE"/home/*/.ssh/authorized_keys*; do
+    [ -f "$list" ] || continue
+    published=0
+    sh utils/published-keys "$list" >&2 || published=$?
+    [ "$published" -eq 1 ] || {
+        echo "mkext2: $OUT: ${list#"$TREE"} lets in a key that anyone has" >&2
+        exit 1
+    }
+done
+
 # The profile: revision 1, 4 KiB blocks, 256-byte inodes, the four
 # features the driver writes and the resize inode that keeps room for the
 # descriptor table a grow needs, with every other feature mke2fs's

@@ -1165,7 +1165,7 @@ static int write_record(struct prep *p)
 /* ---- The preparation. ---- */
 
 /** Make the recovery key when the tree has a recovery system and none, and
- * give the committed demo keys the mode ssh(1) requires. */
+ * give the clone's demo keys the mode ssh(1) requires. */
 static int keys(struct prep *p)
 {
     static const char *const demo[] = {"krffs/rach2_demo_ed25519", "krffs/rach2_test_ed25519"};

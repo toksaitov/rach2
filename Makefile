@@ -1342,15 +1342,24 @@ os-real-ext2: $(OS_REAL_EXT2)
 # mint a key at once and race on the temporary file (`mv: authorized_keys.tmp:
 # No such file or directory`). As targets, make builds each once, and
 # everything that needs them says so. Each list is made again when its
-# committed public key changes.
-krffs/authorized_keys: krffs/rach2_demo_ed25519.pub
+# public key or the keys beside it change.
+#
+# What a clone has left of the key pairs that were once committed, whose
+# private halves anyone has, is removed here, before make looks at the files,
+# so that the rules make this clone's own and every image that had them anew.
+_ := $(and $(wildcard krffs/gen_demo_key.sh),$(wildcard utils/published-keys),$(shell sh krffs/gen_demo_key.sh stale >&2))
+krffs/authorized_keys: krffs/rach2_demo_ed25519.pub $(wildcard krffs/authorized_keys.extra)
+	sh krffs/gen_demo_key.sh
+krffs/rach2_demo_ed25519:
+	sh krffs/gen_demo_key.sh
+krffs/rach2_demo_ed25519.pub krffs/rach2_test_ed25519 krffs/rach2_test_ed25519.pub: | krffs/rach2_demo_ed25519
 	sh krffs/gen_demo_key.sh
 
 # The same generator writes the test account's key, which the images name
 # too. The rule is ordered behind the root key so the two never mint at once,
 # and a run of the generator leaves a key that is there alone, so this mints
 # only a test key that is missing on its own.
-krffs/test_authorized_keys: krffs/rach2_test_ed25519.pub | krffs/authorized_keys
+krffs/test_authorized_keys: krffs/rach2_test_ed25519.pub $(wildcard krffs/test_authorized_keys.extra) | krffs/authorized_keys
 	sh krffs/gen_demo_key.sh
 
 # The password hashes are minted by the krffs hasher, so a tree with no build
@@ -1362,7 +1371,7 @@ krffs/test_authorized_keys: krffs/rach2_test_ed25519.pub | krffs/authorized_keys
 krffs/shadow: krffs/gen_demo_password.sh | build/krffs/mkfs.krffs
 	sh krffs/gen_demo_password.sh
 
-# `make recovery-key`: put the development key into the recovery system, so a
+# `make recovery-key`: put this clone's key into the recovery system, so a
 # machine built here can be updated over the network. An image built without
 # that key starts no SSH server at all and the only way in is the keyboard,
 # which is what its absence means. A test run's preparation, `etude prepare`,
@@ -1380,7 +1389,7 @@ recovery-key: krffs/authorized_keys
 # key somebody put here by hand: this rule mints one where there is none and
 # leaves an existing one alone.
 krffs/recovery_authorized_keys: | krffs/authorized_keys
-	cp krffs/authorized_keys $@
+	sh krffs/gen_recovery_key.sh krffs/authorized_keys $@
 
 # `make no-recovery-key`: the other direction, for an image somebody else runs.
 # Every artifact that can embed a key is removed with it, under both names.

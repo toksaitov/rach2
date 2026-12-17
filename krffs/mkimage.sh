@@ -67,6 +67,14 @@ if [ "$MIN_FREE_KIB" -gt 0 ] && { [ -z "$FREE" ] || [ "$FREE" -lt $((MIN_FREE_KI
     exit 1
 fi
 
+# No image lets in the holder of a key that anyone has (utils/published-keys).
+grep '/[a-z_]*authorized_keys[^/]*$' "$DEPS_TMP" | while IFS= read -r list; do
+    [ -f "$list" ] || continue
+    published=0
+    sh utils/published-keys "$list" >&2 || published=$?
+    [ "$published" -eq 1 ] || { echo "mkimage: $OUT: $list lets in a key that anyone has" >&2; exit 1; }
+done
+
 # Both halves of the set-id guard, before the rename, so a failing image is
 # never moved into place. The sweep reads the manifest: what stages a path,
 # from where, at what mode and owner, and, for a credential file written

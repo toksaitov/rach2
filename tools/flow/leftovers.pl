@@ -243,15 +243,15 @@ sub spare {
 # built PATH: whether PATH, as git ls-files prints an ignored file or
 # directory, is output that the build makes again: build/, the compilation
 # database and clangd's cache, the vendored projects' trees and stamps but not
-# the GNU downloads, the krffs files that make writes from the committed key
-# pairs, Python's caches, Finder's .DS_Store files and the lock of a session's
+# the GNU downloads, the krffs key pairs, lists and passwords that make makes
+# for a clone, Python's caches, Finder's .DS_Store files and the lock of a session's
 # scheduled tasks.
 sub built {
     my $p = shift;
     return 0 if $p =~ m{^vendor/gnu/downloads};
     return $p =~ m{^(?:build/|\.cache/|compile_commands\.json$|vendor/)|(?:^|/)(?:__pycache__/|\.DS_Store$)|
         ^\.claude/scheduled_tasks\.lock$|^krffs/(?:authorized_keys|recovery_authorized_keys|test_authorized_keys|shadow|
-        rach2_(?:demo|test)_password)$}x;
+        rach2_(?:demo|test)_(?:password|ed25519(?:\.pub)?))$}x;
 }
 
 my $scratch = abs_path(tempdir('rach2-leftovers.XXXXXX', TMPDIR => 1, CLEANUP => 1));
