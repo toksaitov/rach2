@@ -961,17 +961,18 @@ $(call together,$(KRFFSMOUNT_DISKS)): tests/system/krffsvol.sh $(MKMBR)
 # tests/cases/machine.ext2.json, which etude runs, and have no target here. The
 # cases boot private copies of the three disks below.
 #
-# The probes' disk: the test manifest as an ext2 volume of 16 MiB, the first
-# MBR partition at sector 2048.
+# The probes' disk: the test manifest as an ext2 volume of 32 MiB, the first
+# MBR partition at sector 2048. The manifest fills 16 of them, and the probes
+# write beside it.
 $(IMAGES_DIR)/ext2-probes.disk: $(DEMO_CREDS) krffs/manifests/test.manifest $(MANIFEST_DEPS_test) \
                                 tools/image/mkext2.sh $(IMAGE_TOOLS) $(MKMBR) \
                                 | preflight krffs rach2 tests musl-programs utils ish \
                                   tools/etude/guest check-dropbearmulti kbd sox_ng
 	@mkdir -p $(IMAGES_DIR)
-	sh tools/image/mkext2.sh krffs/manifests/test.manifest $@.vol 16
+	sh tools/image/mkext2.sh krffs/manifests/test.manifest $@.vol 32
 	{ dd if=/dev/zero bs=1048576 count=1 2>/dev/null; cat $@.vol; } > $@.tmp
 	rm -f $@.vol
-	$(MKMBR) --lba $@.tmp 2048:32768:83 > /dev/null
+	$(MKMBR) --lba $@.tmp 2048:65536:83 > /dev/null
 	mv $@.tmp $@
 # The fixture disk of ext2probe's rows, which mkext2fixture.sh writes.
 $(IMAGES_DIR)/ext2-fixture.disk: tests/system/mkext2fixture.sh $(MKMBR) | preflight
