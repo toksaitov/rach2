@@ -16,10 +16,14 @@
 #include "etude/qemu.h"
 
 /* The policy by which etude_bound_fix fixes a bound from samples. */
-#define ETUDE_BOUND_POLICY "watchdog-bounds-v1"
+#define ETUDE_BOUND_POLICY "watchdog-bounds-v2"
 
 /* The fewest samples a bound is fixed from; with fewer, the initial value. */
 #define ETUDE_BOUND_SAMPLES 5
+
+/* How many times the whole case's bound a case that keeps advancing may run
+ * from its start: each advance restarts the bound, up to this. */
+#define ETUDE_CASE_REACH 16
 
 /* The stages a case's watchdog follows, indexed by enum etude_stage. */
 #define ETUDE_WATCH_STAGES (ETUDE_STAGE_CLEANUP + 1)
@@ -48,8 +52,9 @@ struct etude_bound_fixed {
  * longest gap between progress records.
  *
  * With fewer than ETUDE_BOUND_SAMPLES samples the bound is the initial
- * value. Otherwise it is twice the sum of the largest sample and the
- * spread. Either is then held between the floor and the ceiling. The caller
+ * value. Otherwise it is four times the sum of the largest sample and the
+ * spread, so that a host three times slower than the samples' keeps within
+ * it. Either is then held between the floor and the ceiling. The caller
  * gives only the samples of attempts that passed undisrupted.
  *
  * @return 0, or EINVAL for a bound whose floor is 0 or whose values are out
@@ -68,7 +73,8 @@ struct etude_witness_bound {
 
 /* The bounds of one attempt, fixed before it starts. */
 struct etude_watchdog_spec {
-    uint64_t case_us; /* the whole case, from the watchdog's start */
+    uint64_t case_us; /* the whole case, from the watchdog's start or its
+                         last progress (ETUDE_CASE_REACH) */
     uint64_t gap_us;  /* the longest time without progress in execution */
     /* Each other stage's, from its start; 0 for a stage bounded by the case
      * alone. */

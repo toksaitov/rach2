@@ -343,16 +343,16 @@ static void test_bounds(void)
 
     fix_row("no history", &b, NULL, 0, 60 * S, 0);
     fix_row("four samples", &b, ten, 4, 60 * S, 0);
-    fix_row("five equal samples", &b, ten, 5, 20 * S, 0);
-    fix_row("a spread of five", &b, spread, 5, 2 * (120 * S + 44478000u), 0);
-    fix_row("an even count", &b, even, 6, 433434000u, 0);
-    fix_row("an upward rounding", &tiny, odd_us, 5, 22, 0);
-    fix_row("a median between samples", &tiny, half_us, 6, 28, 0);
+    fix_row("five equal samples", &b, ten, 5, 40 * S, 0);
+    fix_row("a spread of five", &b, spread, 5, 4 * (120 * S + 44478000u), 0);
+    fix_row("an even count", &b, even, 6, 866868000u, 0);
+    fix_row("an upward rounding", &tiny, odd_us, 5, 44, 0);
+    fix_row("a median between samples", &tiny, half_us, 6, 56, 0);
     b.ceiling_us = 300 * S;
     fix_row("the ceiling", &b, even, 6, 300 * S, 1);
-    b.floor_us = 30 * S;
+    b.floor_us = 50 * S;
     b.initial_us = 60 * S;
-    fix_row("the floor", &b, ten, 5, 30 * S, -1);
+    fix_row("the floor", &b, ten, 5, 50 * S, -1);
     b.floor_us = 0;
     CHECK(etude_bound_fix(&b, ten, 5, &f) == EINVAL, "a floor of 0");
     b.floor_us = 70 * S;
@@ -413,6 +413,58 @@ static void test_cleanup_bounds(struct etude_watchdog_spec *spec)
     CHECK(etude_watchdog_check(w, 650 * S) == ETUDE_EXPIRY_CASE, "an end past the case's bound");
     etude_watchdog_free(w);
     spec->stage_us[ETUDE_STAGE_CLEANUP] = 0;
+}
+
+/** Restart the whole case's bound at each advance, up to its reach. */
+static void test_case_reach(void)
+{
+    static const struct etude_witness_bound witnesses[] = {
+        {"steps", ETUDE_WITNESS_STEP, 3, 0},
+        {"bytes", ETUDE_WITNESS_COUNTER, 1000, 0},
+    };
+    struct etude_watchdog_spec spec;
+    struct etude_watchdog *w;
+    char line[64];
+    unsigned i;
+
+    memset(&spec, 0, sizeof(spec));
+    spec.case_us = 600 * S;
+    spec.witnesses = witnesses;
+    spec.witness_count = 2;
+    spec.gap_us = 100 * S;
+    w = etude_watchdog_new(&spec, ETUDE_STAGE_EXECUTE, 0);
+    CHECK(w != NULL, "watchdog");
+    if (w == NULL)
+        return;
+    for (i = 1; i < 200 && etude_watchdog_check(w, (uint64_t)i * 90 * S) == ETUDE_EXPIRY_NONE;
+         i++) {
+        snprintf(line, sizeof(line), "@etude 1 progress bytes %u\n", i);
+        feed(w, line, (uint64_t)i * 90 * S);
+    }
+    CHECK(i == 107 && etude_watchdog_expired(w) != NULL &&
+              etude_watchdog_expired(w)->stage == ETUDE_STAGE_EXECUTE &&
+              etude_watchdog_due(w) == ETUDE_EXPIRY_CASE,
+          "a case that advances runs to its reach");
+    etude_watchdog_free(w);
+    w = etude_watchdog_new(&spec, ETUDE_STAGE_EXECUTE, 0);
+    CHECK(w != NULL, "watchdog");
+    if (w == NULL)
+        return;
+    feed(w, "@etude 1 progress steps 1\n", 550 * S);
+    CHECK(etude_watchdog_check(w, 649 * S) == ETUDE_EXPIRY_NONE,
+          "an advance restarts the case's bound");
+    CHECK(etude_watchdog_check(w, 650 * S) == ETUDE_EXPIRY_GAP,
+          "an advance restarts the case's bound");
+    etude_watchdog_free(w);
+    spec.gap_us = 700 * S;
+    w = etude_watchdog_new(&spec, ETUDE_STAGE_EXECUTE, 0);
+    CHECK(w != NULL, "watchdog");
+    if (w == NULL)
+        return;
+    feed(w, "@etude 1 progress steps 1\n", 500 * S);
+    CHECK(etude_watchdog_check(w, 1099 * S) == ETUDE_EXPIRY_NONE, "the case's bound from progress");
+    CHECK(etude_watchdog_check(w, 1100 * S) == ETUDE_EXPIRY_CASE, "the case's bound from progress");
+    etude_watchdog_free(w);
 }
 
 /** Read records, heartbeats, quiet work and stages at times the test gives. */
@@ -1074,6 +1126,7 @@ int main(int argc, char **argv)
         return 1;
     test_bounds();
     test_watchdog();
+    test_case_reach();
     test_host_and_remote();
     test_late_caller();
     test_machines();

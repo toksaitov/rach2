@@ -30,7 +30,8 @@ struct etude_watchdog {
     struct etude_progress p;
     char line[ETUDE_REPORT_LINE_MAX]; /* a line being read, without newline */
     size_t line_len;
-    int overlong; /* the line is longer than a record can be */
+    int overlong;         /* the line is longer than a record can be */
+    uint64_t advanced_us; /* the last progress; 0 before the first */
     enum etude_expiry expiry;
     uint64_t expiry_bound;
     struct etude_progress at_expiry;
@@ -93,7 +94,9 @@ int etude_bound_fix(const struct etude_bound *b, const uint64_t *samples, size_t
         if (e != 0)
             return e;
         out->samples = n;
-        value = 2 * (out->largest_us + out->spread_us);
+        /* Four times, so that a host three times slower than the
+         * samples' keeps within the bound. */
+        value = 4 * (out->largest_us + out->spread_us);
     }
     if (value < b->floor_us) {
         value = b->floor_us;
@@ -218,7 +221,7 @@ static void progress_record(struct etude_watchdog *w, const char *fields, uint64
         ws->units = units;
         ws->announced_us = 0;
         w->p.advances++;
-        w->p.last_us = now_us;
+        w->p.last_us = w->advanced_us = now_us;
         w->p.last_witness = wb->witness_id;
         w->p.last_units = units;
         w->p.bytes_since = 0;
@@ -301,6 +304,20 @@ static uint64_t stage_deadline(const struct etude_watchdog *w, enum etude_expiry
 }
 
 /**
+ * Give the time the whole case's bound runs out: the bound from the later of
+ * the start and the last progress, so that a case that advances is never
+ * ended by it, but no later than ETUDE_CASE_REACH times the bound from the
+ * start, which only an endless loop of progress reaches.
+ */
+static uint64_t whole_deadline(const struct etude_watchdog *w)
+{
+    uint64_t from = w->advanced_us > w->p.started_us ? w->advanced_us : w->p.started_us;
+    uint64_t reach = w->p.started_us + ETUDE_CASE_REACH * w->spec->case_us;
+
+    return from + w->spec->case_us < reach ? from + w->spec->case_us : reach;
+}
+
+/**
  * Give the earliest deadline, with its expiry and bound. A case that ended
  * within the whole case's bound has met it, and its cleanup has the cleanup
  * stage's bound, or the case's when it declares none, from the start of the
@@ -308,7 +325,7 @@ static uint64_t stage_deadline(const struct etude_watchdog *w, enum etude_expiry
  */
 static uint64_t next_deadline(const struct etude_watchdog *w, enum etude_expiry *e, uint64_t *bound)
 {
-    uint64_t whole = w->p.started_us + w->spec->case_us, stage;
+    uint64_t whole = whole_deadline(w), stage;
 
     stage = stage_deadline(w, e, bound);
     if (w->p.stage == ETUDE_STAGE_CLEANUP && w->p.ended_us != 0 && w->p.ended_us < whole) {

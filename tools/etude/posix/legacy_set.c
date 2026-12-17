@@ -3227,11 +3227,12 @@ static int on_path(const struct set *x, const char *name, char *out, size_t size
 }
 
 /**
- * The bound of manifest step `step` of case `k`: the case's for a step of
- * the `execute` stage of a case with no `quiet` witness, which the gap's
- * watchdog ends when it makes no progress for a gap, and the gap's for any
- * other. An announced quiet witness puts off the gap's watchdog to its own
- * bound, so a case that has one keeps the gap as each step's bound.
+ * The bound of manifest step `step` of case `k`: ETUDE_CASE_REACH times the
+ * case's for a step of the `execute` stage of a case with no `quiet` witness,
+ * which the gap's watchdog ends when it makes no progress for a gap, and the
+ * gap's for any other. An announced quiet witness puts off the gap's watchdog
+ * to its own bound, so a case that has one keeps the gap as each step's
+ * bound.
  */
 static uint64_t step_bound(const struct legacy_case *k, const struct json *step)
 {
@@ -3244,7 +3245,7 @@ static uint64_t step_bound(const struct legacy_case *k, const struct json *step)
     for (i = 0; progress != NULL && progress->type == JSON_ARRAY && i < progress->count; i++)
         if ((kind = json_text(progress->item[i], "kind")) != NULL && strcmp(kind, "quiet") == 0)
             return k->gap_us;
-    return k->case_us;
+    return ETUDE_CASE_REACH * k->case_us;
 }
 
 /**
