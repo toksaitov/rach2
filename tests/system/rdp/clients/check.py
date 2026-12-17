@@ -328,8 +328,10 @@ def keyboard(guest):
                 f"expect-clip {char}", read, "key 0x0e")
 
     def client(layout, *commands):
-        """Connect a client of the Windows layout `layout` and run `commands`."""
-        guest.client("frame", *commands, options=("/size:1366x768", f"/kbd:layout:{layout}"))
+        """Connect a client of the Windows layout `layout`, which also sends
+        characters, as the marks' do, and run `commands`."""
+        guest.client("frame", *commands,
+                     options=("/size:1366x768", f"/kbd:layout:{layout},unicode:on"))
 
     # The mark lies between the volume and the clock, left of the user's
     # name. Each word lights a pixel of it at 1366x768 that the others leave
