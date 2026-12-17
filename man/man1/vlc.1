@@ -20,3 +20,17 @@ the processor decodes every video, since VLC cannot draw subtitles on a
 picture that stays in the graphics card's memory.
 A subtitle track thus shows over any video, and a large video takes more of
 the processor than the card's decoder would.
+.Pp
+It also passes
+.Fl -qt-titlebar :
+the window has the desktop's title bar in place of VLC's own, whose shadow
+VLC saved as part of the window's size, so that the window grew at each
+start.
+Before VLC starts, the launcher removes a saved size of the window that is
+larger than the screen, and the window opens at VLC's default size.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.config/vlc/vlc-qt-interface.conf
+The window's size and place when VLC last quit, in the key
+.Cm geometry .
+.El

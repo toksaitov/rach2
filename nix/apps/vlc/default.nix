@@ -83,7 +83,11 @@ in
       "--no-qt-video-autoresize"
       # VLC cannot draw subtitles on a picture that stays in the GPU's memory.
       "--no-hw-dec"
+      # VLC's own title bar on Wayland saves the window's size with its
+      # shadow, and the window grows by the shadow at each start.
+      "--qt-titlebar"
     ];
+    prepare = "${pkgs.python3.interpreter} -I ${./geometry.py}";
     environment = {
       VLC_PLUGIN_PATH = "${letterbox}/lib/vlc/plugins";
       VLC_LIB_PATH = "${package}/lib/vlc";
