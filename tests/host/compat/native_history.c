@@ -100,12 +100,12 @@ static void nh_run(struct nc_config *conf, struct nc_inventory *inventory, unsig
         return;
     }
     CHECK(h.count == 1, "native plan allocates every selected item");
-    CHECK(h.items[0].whole.samples == (n < 5   ? 0U
-                                       : n > 6 ? 6U
-                                               : 5U),
-          "five complete successes teach native bounds");
-    CHECK(h.items[0].whole.us == (n < 5 ? UINT64_C(1800000000) : UINT64_C(1000000)),
-          "native bound uses initial value then floor");
+    CHECK(h.items[0].whole.samples == (n <= 5   ? n
+                                       : n == 6 ? 5U
+                                                : 6U),
+          "each complete success is a sample of native bounds");
+    CHECK(h.items[0].whole.us == UINT64_C(1800000000),
+          "short samples never take a native bound below its initial value");
     struct nc_measure *m = &h.items[0];
     if (n == 6) {
         char machine[128];
