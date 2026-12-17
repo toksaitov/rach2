@@ -36,6 +36,14 @@ int net_addr_local(net_addr_t a);
 int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *src);
 
 struct netns;
+struct socket;
+
+/** Apply IP_MULTICAST_IF to a datagram from `sock` to `dst` when that is an
+ * IPv4 group: its card into `*ifindex` when no other names one, and its
+ * address into `*bound` when neither the socket nor the send names one, as
+ * Linux's udp_sendmsg and ip4_datagram_connect take them, so that a send,
+ * a connect and getsockname choose one source. */
+void net_addr_mcast4(const struct socket *sock, net_addr_t dst, int *ifindex, net_addr_t *bound);
 
 /** `net_addr_local` among the addresses of the network namespace `ns`, NULL
  * for the first, as a socket made there judges a bind; for a datagram

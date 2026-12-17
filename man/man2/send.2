@@ -236,7 +236,11 @@ A datagram to 127/8 goes round the kernel's loopback backlog from 127.0.0.1,
 or from the socket's bound address when that is another of the machine's;
 one from a socket bound in 127/8 to an address that is not the machine's
 gets
-.Er EINVAL .
+.Er EINVAL ,
+or
+.Er ENETUNREACH
+when no route reaches the address, as on Linux, which looks the route up
+first.
 .Pp
 An unbound socket is first assigned an ephemeral source port.
 An IPv4 datagram may contain at most 65507 bytes; an empty datagram is

@@ -1083,8 +1083,10 @@ static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16
         src = opt->src.v4;
     }
     if (IP_IS_MULTICAST(dst)) {
-        oif = oif ? oif : sock->mc_index;
-        src = src ? src : sock->mc_addr;
+        net_addr_t from = net_addr4(src);
+
+        net_addr_mcast4(sock, net_addr4(dst), &oif, &from);
+        src = from.v4;
     }
     ip_mark = opt && opt->marked ? opt->mark : sock->mark;
     ip_group = sock->group;
@@ -1933,6 +1935,22 @@ static int accept_ready(void *arg)
 }
 
 /**
+ * Choose into `*from` the source of a datagram from `sock` to `dst`, as a
+ * send chooses it: by the socket's address, the card SO_BINDTODEVICE names
+ * and, for an IPv4 group, IP_MULTICAST_IF's (`net_addr_mcast4`), by the
+ * routes of its namespace and its mark. Returns `net_addr_source`'s answer.
+ * The caller holds net_lock.
+ */
+static int sock_source(const struct socket *sock, net_addr_t dst, net_addr_t *from)
+{
+    net_addr_t bound = sock->local_ip;
+    int oif = sock->bound_device;
+
+    net_addr_mcast4(sock, dst, &oif, &bound);
+    return net_addr_source_in(sock->ns, sock->mark, bound, dst, oif, from);
+}
+
+/**
  * connect(2) on the ICMP datagram socket `sock`: record the peer of the
  * sockaddr at `sa_ptr`, of `addrlen` bytes, to which a send with no address
  * goes, and fix the socket's echo identifier, as Linux's ip4_datagram_connect
@@ -1972,7 +1990,7 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
         return -EAFNOSUPPORT;
     }
     held = net_lock();
-    rc = net_addr_source_in(sock->ns, sock->mark, sock->local_ip, dst, sock->bound_device, &from);
+    rc = sock_source(sock, dst, &from);
     if (rc == 0) {
         sock->remote_ip = dst;
         sock->remote_port = port;
@@ -2088,8 +2106,7 @@ static int32_t do_connect(int fd, uintptr_t sa_ptr, int addrlen)
     if (entry->sock->type == SOCK_DGRAM) {
         net_addr_t from;
         uint32_t held = net_lock();
-        rc = net_addr_source_in(entry->sock->ns, entry->sock->mark, entry->sock->local_ip, dst_ip,
-                                entry->sock->bound_device, &from);
+        rc = sock_source(entry->sock, dst_ip, &from);
         if (rc < 0) {
             net_unlock(held);
             return rc;
@@ -2433,8 +2450,7 @@ static int32_t do_getsockname(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr)
     if (entry->sock->tcb) {
         local_ip = entry->sock->tcb->local_ip;
     } else if (net_addr_any(entry->sock->local_ip) && entry->sock->connected) {
-        int rc = net_addr_source_in(entry->sock->ns, entry->sock->mark, entry->sock->local_ip,
-                                    entry->sock->remote_ip, entry->sock->bound_device, &local_ip);
+        int rc = sock_source(entry->sock, entry->sock->remote_ip, &local_ip);
         if (rc < 0) {
             net_unlock(flags);
             return rc;

@@ -1,6 +1,7 @@
 /* Internet address conversion and source selection for both transports. */
 #include "address.h"
 #include "socket.h"
+#include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../../lib/kstring.h"
 
@@ -60,5 +61,18 @@ void net_addr_to6(net_addr_t a, uint8_t *out)
         out[13] = (uint8_t)(a.v4 >> 16);
         out[14] = (uint8_t)(a.v4 >> 8);
         out[15] = (uint8_t)a.v4;
+    }
+}
+
+void net_addr_mcast4(const struct socket *sock, net_addr_t dst, int *ifindex, net_addr_t *bound)
+{
+    if (dst.family != AF_INET || !IP_IS_MULTICAST(dst.v4)) {
+        return;
+    }
+    if (!*ifindex) {
+        *ifindex = sock->mc_index;
+    }
+    if (net_addr_any(*bound) && sock->mc_addr) {
+        *bound = net_addr4(sock->mc_addr);
     }
 }
