@@ -1789,7 +1789,9 @@ $(IMAGES_DIR)/smp-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MA
 # from RAM, at whose debug shell the scenario runs the probes of
 # SELFBUILD_PROBES, the list of tests/default-probes less the probes this
 # architecture does not build. SELFBUILD_ROOTS has the same placeholder, and its
-# candidate entry boots an ext2 root of the test manifest to the debug shell.
+# candidate entry boots an ext2 root of the test manifest to the debug shell,
+# on a volume of 32 MiB: the manifest fills 15 of them, and of 16 MiB it left
+# none but the reserved blocks, which a probe's uid-1000 child may not take.
 SELFBUILD_DISK = $(IMAGES_DIR)/selfbuild-test.disk
 SELFBUILD_EXT2_VOL = $(IMAGES_DIR)/selfbuild-ext2.vol
 SELFBUILD_EXT2_DISK = $(IMAGES_DIR)/selfbuild-ext2-test.disk
@@ -1824,10 +1826,10 @@ $(SELFBUILD_ROOTS): $(DEMO_CREDS) krffs/manifests/test.manifest $(MANIFEST_DEPS_
                     $(GRUB_FILES) | preflight krffs rach2 tests musl-programs utils ish \
                     tools/etude/guest check-dropbearmulti kbd sox_ng
 	@mkdir -p $(@D)
-	sh tools/image/mkext2.sh krffs/manifests/test.manifest $@.ext2 16
+	sh tools/image/mkext2.sh krffs/manifests/test.manifest $@.ext2 32
 	echo "$(SELFBUILD_PLACEHOLDER)" > $@.kernel
 	RACH2_ARCH=$(ARCH) RACH2_DISK_TABLE=mbr RACH2_DISK_APPEND=rach2.rescue \
-	RACH2_DISK_DHCP_APPEND= RACH2_DISK_RECOVERY_MB=8 RACH2_DISK_EXT2_MB=16 \
+	RACH2_DISK_DHCP_APPEND= RACH2_DISK_RECOVERY_MB=8 RACH2_DISK_EXT2_MB=32 \
 	RACH2_DISK_EXT2_IMAGE=$@.ext2 \
 	    sh tools/image/mkdisk_grub.sh $@.kernel $@.tmp
 	rm -f $@.ext2 $@.kernel
