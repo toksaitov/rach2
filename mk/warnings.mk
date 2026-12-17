@@ -10,10 +10,10 @@
 # found at compile time, not by `tests/run selfbuild` minutes later.
 # -Wno-long-long stays because the 64-bit integer types are that dialect's.
 #
-# -Wframe-larger-than=4096 is the frame bound against the 16 KiB kernel
-# stack each process has: a quarter of it for one frame, so an interrupt
-# taken on the deepest chain still has room. The bound is the owner's to
-# move.
+# -Wframe-larger-than=4096 is the frame bound against the kernel stack each
+# thread has, 16 KiB on i686 and 32 KiB on x86-64: a quarter of the smaller
+# for one frame, so an interrupt taken on the deepest chain still has room.
+# The bound is the owner's to move.
 KWARN = -Wpedantic -Wno-long-long \
         -Wshadow -Wstrict-prototypes -Wpointer-arith -Wundef -Wlogical-op \
         -Wduplicated-cond -Wjump-misses-init -Wformat-security \

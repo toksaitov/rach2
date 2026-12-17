@@ -84,6 +84,13 @@ typedef struct cpu_regs cpu_regs_t;
 #define PAGE_SHIFT 12
 #define PAGE_SIZE  0x1000
 
+/* A kernel stack: twice Linux's 8 KiB (THREAD_SIZE,
+ * arch/x86/include/asm/page_32_types.h), which has a stack of its own for
+ * interrupts; the frames are half as wide as x86-64's, and the heap is
+ * 256 MiB on every machine. loader.s reserves the boot stack by its own copy
+ * of the size. */
+#define KERNEL_STACK_SIZE 0x4000
+
 /*
  * Two-level paging without PAE: a directory of 1024 entries, each naming a
  * table of 1024 page entries (arch/i686/mmu.c). An entry's bits are the

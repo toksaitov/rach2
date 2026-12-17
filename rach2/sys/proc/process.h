@@ -1265,10 +1265,6 @@ process_t *alloc_process(void);
  * the big kernel lock. */
 process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs, int32_t *error);
 
-/* The bytes of a kernel stack: a process's, an idle task's, and the boot
- * stack loader.s reserves, which is as large. */
-#define KERNEL_STACK_SIZE 0x4000
-
 /** A zeroed kernel stack of KERNEL_STACK_SIZE bytes with an unmapped guard
  * page below it, returning its base, whose stack top is `base +
  * KERNEL_STACK_SIZE`; 0 when the heap has none. Defined in syscall_proc.c. */

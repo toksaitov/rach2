@@ -147,6 +147,14 @@ typedef struct cpu_regs cpu_regs_t;
 #define PAGE_SHIFT 12
 #define PAGE_SIZE  0x1000
 
+/* A device's interrupt runs on the stack of the thread it interrupts, and a
+ * write-back through a loop device runs the write-back of the disk under it
+ * on the same stack, so a kernel stack has twice Linux's 16 KiB
+ * (THREAD_SIZE, arch/x86/include/asm/page_64_types.h), which has a stack of
+ * its own for interrupts. loader.s reserves the boot stack by its own copy
+ * of the size. */
+#define KERNEL_STACK_SIZE 0x8000
+
 /*
  * Four-level paging: a PML4 of 512 entries, each naming a page directory
  * pointer table, then a page directory, then a page table of 512 page

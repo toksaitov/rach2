@@ -44,6 +44,9 @@
  *                          call in `p`, which a restart through the
  *                          thread's restart block makes
  *   PAGE_SIZE, PAGE_SHIFT  the page the kernel maps
+ *   KERNEL_STACK_SIZE      the bytes of a kernel stack: a process's, an idle
+ *                          task's, and the boot stack loader.s reserves,
+ *                          which is as large
  *   USER_ADDR_MIN, USER_ADDR_MAX  the range a program may map
  *   ELF_CLASS, ELF_MACHINE the programs the kernel loads
  *   ELF_ET_DYN_BASE, USER_STACK_BASE, USER_MMAP_BASE  a new image's layout
