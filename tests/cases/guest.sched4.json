@@ -60,7 +60,7 @@
       "assertions": [
         {
           "assertion_id": "setup",
-          "checks": "Processors 0 to 3 are allowed, the program runs as root and /proc/self/sched shows se.sum_exec_runtime",
+          "checks": "Processors 0 to 3 are allowed, the program runs as root and /proc/self/sched shows se.sum_exec_runtime. The spans of the rows below are of the time a processor had for its threads, the run queue's clock_task in /sys/kernel/debug/sched/debug, which leaves out interrupt handlers and the hypervisor's steal time as se.sum_exec_runtime does",
           "source": "program"
         },
         {
@@ -85,17 +85,17 @@
         },
         {
           "assertion_id": "wakes",
-          "checks": "With kernel.sched_schedstats at 1, a process pinned to processor 1 that sleeps 1 ms and runs 0.1 ms 2000 times, beside a nice-0 spinner on each processor, has a wait_count of at least 2000 and a wait_sum over wait_count at most 25% or 0.5 ms above Debian's, whichever is larger: -w gives Debian's 126,777 ns, the median of three runs of the same program on Debian 13's 6.12.115 in this profile under KVM, in the root cgroup, on 2026-11-19",
+          "checks": "With kernel.sched_schedstats at 1, a process pinned to processor 1 that sleeps 1 ms and runs 0.1 ms 2000 times, beside a nice-0 spinner on each processor, has a wait_count of at least 2000 and a wait_sum over wait_count, less the part of the processor's time that handlers and the hypervisor took meanwhile, at most 25% or 0.5 ms above Debian's, whichever is larger: -w gives Debian's 126,777 ns, the median of three runs of the same program on Debian 13's 6.12.115 in this profile under KVM, in the root cgroup, on 2026-11-19",
           "source": "program"
         },
         {
           "assertion_id": "rr-turns",
-          "checks": "sched_rr_timeslice_ms reads 100 and sched_rr_get_interval gives 100 ms for a SCHED_RR process, and two equal SCHED_RR spinners pinned to processor 3 run in turns of 100 ms within 10%, by se.sum_exec_runtime over nr_involuntary_switches, and share it half and half within 5%",
+          "checks": "sched_rr_timeslice_ms reads 100 and sched_rr_get_interval gives 100 ms for a SCHED_RR process, and two equal SCHED_RR spinners pinned to processor 3 run in turns of 100 ms within 10%, by se.sum_exec_runtime over each one's count of the times it took over from the other, a turn's run time being at most that and its length, with what handlers and the hypervisor took, at least that, and share it half and half within 5%",
           "source": "program"
         },
         {
           "assertion_id": "fair-server",
-          "checks": "A SCHED_FIFO spinner pinned to processor 2 leaves a nice-0 spinner beside it 5% of the processor within one percentage point, the fair server's 50 ms of each 1000 ms",
+          "checks": "A SCHED_FIFO spinner pinned to processor 2 leaves a nice-0 spinner beside it a run time of 5% of the span by the clock within one percentage point, the fair server's 50 ms of each 1000 ms",
           "source": "program"
         },
         {
@@ -105,12 +105,12 @@
         },
         {
           "assertion_id": "migration",
-          "checks": "Eight spinners started on processor 1 and then allowed all four get four processors' worth of run time within 10% over 6 s after 2 s, each within 25% of their mean, and migrate six times or more in all",
+          "checks": "Eight spinners started on processor 1 and then allowed all four get, within 10%, all the time the four processors had for threads over 6 s after 2 s, an idle processor's included, each half a processor's within 25%, and migrate six times or more in all; and interrupt handlers take at most 10% of the processors' time beyond what the steal time explains",
           "source": "program"
         },
         {
           "assertion_id": "nohz-pull",
-          "checks": "With processor 2 idle, a spinner allowed processors 1 and 2 beside one pinned to processor 1 migrates at least once, and both run at least 90% of 3 s after 1 s, which only a pull to processor 2 can give them",
+          "checks": "With processor 2 idle, a spinner allowed processors 1 and 2 beside one pinned to processor 1 migrates at least once, and each runs at least 90% of the time its processor had for threads over 3 s after 1 s, which only a pull to processor 2 can give them; and interrupt handlers take at most 10% of the two processors' time beyond what the steal time explains",
           "source": "program"
         },
         {

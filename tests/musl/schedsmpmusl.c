@@ -27,12 +27,25 @@ extern char **environ;
 #define NS_PER_MS  1000000LL
 #define NS_PER_SEC 1000000000LL
 #define MAX_KIDS   32
+#define NPROC      4 /* the processors the rows use */
 
 /* The warm-up and the span of a share's measurement, as the plan's Done
- * gives them: shares settle in the first, and are read over the second. */
+ * gives them: shares settle in the first, and are read over the second. Both
+ * are of the time the row's processors have for threads (`span_pass`). */
 #define WARM_NS  (2 * NS_PER_SEC)
 #define SPAN_NS  (10 * NS_PER_SEC)
 #define SHORT_NS (3 * NS_PER_SEC)
+
+/* The shortest sleep between two looks at a span. */
+#define LOOK_NS (20 * NS_PER_MS)
+
+/* The run queues' state, with their clocks, and room for its text. */
+#define SCHED_DEBUG "/sys/kernel/debug/sched/debug"
+#define DEBUG_MAX   (256 * 1024)
+
+/* Room for /proc/stat, and the units a second of its columns. */
+#define STAT_MAX (16 * 1024)
+#define USER_HZ  100
 
 /* sched_prio_to_weight's entries for nice 0, 5 and 19, and SCHED_IDLE's. */
 #define WEIGHT_NICE0  1024.0
@@ -110,6 +123,18 @@ struct turns {
 static struct turns *turns;
 static long long ref_wait_ns = -1;
 static int rows_done, failed;
+
+/** The span a row measures over, in nanoseconds. The kernel charges a thread
+ * neither its processor's interrupts nor what the hypervisor took from it,
+ * so a run time is judged against the span less what each processor lost. */
+static struct {
+    long long start;                /* the monotonic clock at its start */
+    long long ns;                   /* its length */
+    long long taken_before[NPROC];  /* taken_read at its start */
+    long long stolen_before[NPROC]; /* steal_read at its start */
+    long long taken[NPROC];         /* what each processor's threads lost in it */
+    long long stolen[NPROC];        /* the hypervisor's steal time in it */
+} span;
 
 static const char *const rows[] = {"setup",         "nice-shares", "idle-shares", "autogroup-on",
                                    "autogroup-off", "wakes",       "rr-turns",    "fair-server",
@@ -229,6 +254,15 @@ static long long thread_ns(void)
     return (long long)t.tv_sec * NS_PER_SEC + t.tv_nsec;
 }
 
+/** The monotonic clock in nanoseconds. */
+static long long mono_ns(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * NS_PER_SEC + t.tv_nsec;
+}
+
 /**
  * Spin for `ns` nanoseconds of the monotonic clock. A short run is timed by
  * the monotonic clock, not the thread's processor clock, which Rach2 counts
@@ -238,14 +272,10 @@ static long long thread_ns(void)
  */
 static void run_for(long long ns)
 {
-    struct timespec t;
-    long long until;
+    long long until = mono_ns() + ns;
 
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    until = (long long)t.tv_sec * NS_PER_SEC + t.tv_nsec + ns;
-    do {
-        clock_gettime(CLOCK_MONOTONIC, &t);
-    } while ((long long)t.tv_sec * NS_PER_SEC + t.tv_nsec < until);
+    while (mono_ns() < until) {
+    }
 }
 
 /** Parse the value of a /proc/PID/sched line, `ms.ns` for a time (returned
@@ -518,18 +548,163 @@ static void session(int n, unsigned mask, pid_t *pids)
         keep(pids[i], KILL);
 }
 
-/** Measure the run time each of the `n` processes of `pids` gets over
- * `span` nanoseconds after `warm`, into `ns`. */
-static void measure(const pid_t *pids, int n, long long warm, long long span, long long *ns)
+/** Read into `ns` the time taken from the threads of each of the test's
+ * processors since the boot: how far its run queue's task clock, by which
+ * the kernel charges run time, is behind the monotonic one. What they differ
+ * by is the interrupts' handlers and the hypervisor's steal time. */
+static void taken_read(long long *ns)
+{
+    static char text[DEBUG_MAX];
+    char name[16], *at, *clock, *task;
+    ssize_t n, got = 0;
+    int fd = open(SCHED_DEBUG, O_RDONLY), cpu;
+
+    if (fd < 0)
+        fatal("open " SCHED_DEBUG);
+    while ((n = read(fd, text + got, sizeof text - 1 - (size_t)got)) > 0)
+        got += n;
+    close(fd);
+    text[got] = '\0';
+    for (cpu = 0; cpu < NPROC; cpu++) {
+        snprintf(name, sizeof name, "\ncpu#%d,", cpu);
+        at = strstr(text, name);
+        clock = at ? strstr(at, "\n  .clock ") : NULL;
+        task = clock ? strstr(clock, "\n  .clock_task ") : NULL;
+        clock = task ? strchr(clock, ':') : NULL;
+        task = clock ? strchr(task, ':') : NULL;
+        if (!task) {
+            errno = EINVAL;
+            fatal("a processor's clocks in " SCHED_DEBUG);
+        }
+        ns[cpu] = sched_value(clock + 1) - sched_value(task + 1);
+    }
+}
+
+/** Read into `ns` the steal time of each of the test's processors since the
+ * boot, /proc/stat's eighth column: what the hypervisor says it took. */
+static void steal_read(long long *ns)
+{
+    static char text[STAT_MAX];
+    char name[16], *at;
+    long long v = 0;
+    ssize_t n, got = 0;
+    int fd = open("/proc/stat", O_RDONLY), cpu, i;
+
+    if (fd < 0)
+        fatal("open /proc/stat");
+    while ((n = read(fd, text + got, sizeof text - 1 - (size_t)got)) > 0)
+        got += n;
+    close(fd);
+    text[got] = '\0';
+    for (cpu = 0; cpu < NPROC; cpu++) {
+        snprintf(name, sizeof name, "\ncpu%d ", cpu);
+        at = strstr(text, name);
+        if (!at) {
+            errno = EINVAL;
+            fatal("a processor's line of /proc/stat");
+        }
+        at += strlen(name);
+        for (i = 0; i < 8; i++)
+            v = strtoll(at, &at, 10);
+        ns[cpu] = v * (NS_PER_SEC / USER_HZ);
+    }
+}
+
+/** Begin the span a row measures over. */
+static void span_begin(void)
+{
+    steal_read(span.stolen_before);
+    taken_read(span.taken_before);
+    span.start = mono_ns();
+}
+
+/** Bring the span that span_begin began to now. */
+static void span_look(void)
+{
+    long long taken[NPROC], stolen[NPROC];
+    int cpu;
+
+    taken_read(taken);
+    span.ns = mono_ns() - span.start;
+    steal_read(stolen);
+    for (cpu = 0; cpu < NPROC; cpu++) {
+        span.taken[cpu] = taken[cpu] - span.taken_before[cpu];
+        span.stolen[cpu] = stolen[cpu] - span.stolen_before[cpu];
+    }
+}
+
+/** End the span and print it. */
+static void span_end(void)
+{
+    span_look();
+    printf("schedsmp: figure: %s: span=%lld taken=%lld %lld %lld %lld stolen=%lld %lld %lld %lld\n",
+           report_part_id, span.ns, span.taken[0], span.taken[1], span.taken[2], span.taken[3],
+           span.stolen[0], span.stolen[1], span.stolen[2], span.stolen[3]);
+}
+
+/** The part of the span that processor `cpu` had for its threads, whether
+ * it ran one or stood idle. */
+static double given(int cpu)
+{
+    return (double)(span.ns - span.taken[cpu]);
+}
+
+/** Check that the interrupts' handlers took at most a tenth of the time of
+ * the `n` processors of `mask` in the span. They took what the threads lost
+ * less the steal time; and that is taken off twice, since a processor
+ * stopped inside a handler counts the stop as the handler's time too. */
+static void handlers_fit(unsigned mask, int n)
+{
+    long long took = 0;
+    double part;
+    int cpu;
+
+    for (cpu = 0; cpu < NPROC; cpu++)
+        if (mask & (1u << cpu))
+            took += span.taken[cpu] - 2 * span.stolen[cpu];
+    part = (double)took / ((double)span.ns * n);
+    printf("schedsmp: figure: %s: handlers took %.4f of the span\n", report_part_id, part);
+    if (part > 0.10)
+        miss("the interrupts' handlers took %.1f%% of the processors' time", part * 100.0);
+}
+
+/** Sleep until each processor of `mask` has had `ns` nanoseconds for its
+ * threads since span_begin, so that a row measures over as much run time
+ * however much of the processor the host takes. */
+static void span_pass(unsigned mask, long long ns)
+{
+    long long left = ns, had;
+    int cpu;
+
+    while (left > 0) {
+        nap(left > LOOK_NS ? left : LOOK_NS);
+        span_look();
+        left = 0;
+        for (cpu = 0; cpu < NPROC; cpu++) {
+            had = span.ns - span.taken[cpu];
+            if ((mask & (1u << cpu)) && ns - had > left)
+                left = ns - had;
+        }
+    }
+}
+
+/** Measure the run time each of the `n` processes of `pids`, which run on
+ * the processors of `mask`, gets while each of those has `ns` nanoseconds
+ * for its threads, after `warm` of them, into `ran`. */
+static void measure(const pid_t *pids, int n, unsigned mask, long long warm, long long ns,
+                    long long *ran)
 {
     int i;
 
-    nap(warm);
+    span_begin();
+    span_pass(mask, warm);
+    span_begin();
     for (i = 0; i < n; i++)
-        ns[i] = exec_of(pids[i]);
-    nap(span);
+        ran[i] = exec_of(pids[i]);
+    span_pass(mask, ns);
     for (i = 0; i < n; i++)
-        ns[i] = exec_of(pids[i]) - ns[i];
+        ran[i] = exec_of(pids[i]) - ran[i];
+    span_end();
 }
 
 /** Check that `got` is within `tol` of `want`, as a fraction of `want`;
@@ -562,7 +737,7 @@ static void row_nice(void)
 
     p[0] = spin(1u << 1, SCHED_OTHER, 0, 0);
     p[1] = spin(1u << 1, SCHED_OTHER, 0, 5);
-    measure(p, 2, WARM_NS, SPAN_NS, ns);
+    measure(p, 2, 1u << 1, WARM_NS, SPAN_NS, ns);
     all_ran(ns, 2);
     if (ns[1] > 0)
         near("nice0:nice5", (double)ns[0] / (double)ns[1], WEIGHT_NICE0 / WEIGHT_NICE5, 0.05);
@@ -576,7 +751,7 @@ static void row_idle(void)
 
     p[0] = spin(1u << 2, SCHED_OTHER, 0, 19);
     p[1] = spin(1u << 2, SCHED_IDLE, 0, 0);
-    measure(p, 2, WARM_NS, SPAN_NS, ns);
+    measure(p, 2, 1u << 2, WARM_NS, SPAN_NS, ns);
     all_ran(ns, 2);
     if (ns[1] > 0)
         near("nice19:idle", (double)ns[0] / (double)ns[1], WEIGHT_NICE19 / WEIGHT_IDLE, 0.05);
@@ -602,7 +777,7 @@ static void row_autogroup(int on)
     all[0] = a[0];
     for (i = 0; i < 4; i++)
         all[i + 1] = b[i];
-    measure(all, 5, WARM_NS, SPAN_NS, ns);
+    measure(all, 5, 1u << 3, WARM_NS, SPAN_NS, ns);
     all_ran(ns, 5);
     sb = ns[1] + ns[2] + ns[3] + ns[4];
     if (ns[0] > 0)
@@ -624,7 +799,9 @@ static void row_autogroup_off(void)
 
 /** A thread pinned to processor 1 that sleeps 1 ms and runs 0.1 ms, beside a
  * nice-0 spinner on each processor, waits on average no more than 25% above
- * the reference kernel's wait, or 0.5 ms above it, whichever is larger. */
+ * the reference kernel's wait, or 0.5 ms above it, whichever is larger. The
+ * kernel counts a wait by the monotonic clock, so the mean is taken down by
+ * the part of the processor that was lost while the rounds ran. */
 static void row_wakes(void)
 {
     int done[2], cpu, i;
@@ -663,19 +840,21 @@ static void row_wakes(void)
     if (sleeper < 0)
         fatal("start the sleeper");
     keep(sleeper, KILL_REAP);
+    span_begin();
     if (read(done[0], &c, 1) != 1) {
         close(done[0]);
         fatal("the sleeper's rounds");
     }
     close(done[0]);
+    span_end();
     if (sched_read(sleeper, 0, &s) != 0 || s.wait_count <= 0 || s.wait_sum < 0) {
         miss("no wait_sum and wait_count in the sleeper's /proc/PID/sched");
         return;
     }
-    mean = s.wait_sum / s.wait_count;
-    printf(
-        "schedsmp: figure: wakes: wait_sum=%lld wait_count=%lld mean_ns=%lld reference_ns=%lld\n",
-        s.wait_sum, s.wait_count, mean, ref_wait_ns);
+    mean = (long long)((double)s.wait_sum / (double)s.wait_count * given(1) / (double)span.ns);
+    printf("schedsmp: figure: wakes: wait_sum=%lld wait_count=%lld mean_ns=%lld less the lost "
+           "part, reference_ns=%lld\n",
+           s.wait_sum, s.wait_count, mean, ref_wait_ns);
     if (s.wait_count < WAKE_ROUNDS)
         miss("wait_count is %lld after %d wakes", s.wait_count, WAKE_ROUNDS);
     if (ref_wait_ns < 0) {
@@ -691,8 +870,12 @@ static void row_wakes(void)
 
 /** sched_rr_get_interval and sched_rr_timeslice_ms give 100 ms, and two equal
  * SCHED_RR spinners on processor 3 share it in turns of 100 ms: each one's
- * run time over the times it took over from the other. A preemption by the
- * fair server or a kernel thread switches a spinner out without a turn, so
+ * run time over the times it took over from the other. The slice is counted
+ * in ticks, which pass while the hypervisor has the processor and are missed
+ * when it has it for longer than one. So a turn's run time is at most the
+ * slice, and its length by the clock, the lost part included, at least that;
+ * with nothing lost the two are one figure. A preemption by the fair server
+ * or a kernel thread switches a spinner out without a turn, so
  * nr_involuntary_switches is not the count. */
 static void row_rr(void)
 {
@@ -700,6 +883,7 @@ static void row_rr(void)
     pid_t p[2];
     long long slice = read_int("/proc/sys/kernel/sched_rr_timeslice_ms"), ns[2];
     long before[2], took;
+    double ran, length;
     int i;
 
     if (slice != 100)
@@ -721,22 +905,31 @@ static void row_rr(void)
     if ((long long)ts.tv_sec * NS_PER_SEC + ts.tv_nsec != RR_SLICE_NS)
         miss("sched_rr_get_interval gives %lld.%09ld s", (long long)ts.tv_sec, ts.tv_nsec);
     nap(NS_PER_SEC / 2);
+    span_begin();
     for (i = 0; i < 2; i++) {
         before[i] = turns->count[i];
         ns[i] = exec_of(p[i]);
     }
-    nap(2 * SHORT_NS);
-    for (i = 0; i < 2; i++)
-        ns[i] = exec_of(p[i]) - ns[i];
+    span_pass(1u << 3, 2 * SHORT_NS);
     for (i = 0; i < 2; i++) {
-        took = turns->count[i] - before[i];
+        before[i] = turns->count[i] - before[i];
+        ns[i] = exec_of(p[i]) - ns[i];
+    }
+    span_end();
+    for (i = 0; i < 2; i++) {
+        took = before[i];
         printf("schedsmp: figure: rr-turns: spinner %d ran %lld ns in %ld turns\n", i, ns[i], took);
         if (ns[i] <= 0 || took <= 0) {
             miss("RR spinner %d ran %lld ns in %ld turns", i, ns[i], took);
             continue;
         }
-        near(i ? "second spinner's turn, ns" : "first spinner's turn, ns",
-             (double)ns[i] / (double)took, (double)RR_SLICE_NS, 0.10);
+        ran = (double)ns[i] / (double)took;
+        length = ran * (double)span.ns / given(3);
+        printf("schedsmp: figure: rr-turns: a turn of spinner %d ran %.0f ns in %.0f ns\n", i, ran,
+               length);
+        if (ran > 1.1 * (double)RR_SLICE_NS || length < 0.9 * (double)RR_SLICE_NS)
+            miss("a turn of RR spinner %d ran %.0f ns in %.0f ns, not 100 ms within 10%%", i, ran,
+                 length);
     }
     if (ns[1] > 0)
         near("RR share", (double)ns[0] / (double)ns[1], 1.0, 0.05);
@@ -747,7 +940,8 @@ static void row_rr(void)
 
 /** A SCHED_FIFO spinner on processor 2 leaves a nice-0 spinner beside it 5%
  * of the processor, within one percentage point: the fair server's 50 ms of
- * each 1000 ms. */
+ * each 1000 ms. The budget is run time and the period is the monotonic
+ * clock's, so the share is the run time over the whole span. */
 static void row_fair_server(void)
 {
     pid_t p[2];
@@ -756,15 +950,13 @@ static void row_fair_server(void)
 
     p[0] = spin(1u << 2, SCHED_OTHER, 0, 0);
     p[1] = spin(1u << 2, SCHED_FIFO, RT_LOW, 0);
-    measure(p, 2, WARM_NS, SPAN_NS, ns);
+    measure(p, 2, 1u << 2, WARM_NS, SPAN_NS, ns);
     all_ran(ns, 2);
-    if (ns[0] + ns[1] <= 0)
-        return;
-    share = (double)ns[0] / (double)(ns[0] + ns[1]);
+    share = (double)ns[0] / (double)span.ns;
     printf("schedsmp: figure: fair-server: ordinary=%lld fifo=%lld share=%.4f\n", ns[0], ns[1],
            share);
     if (share < 0.04 || share > 0.06)
-        miss("the ordinary spinner had %.2f%% of the processor, not 5%% within one point",
+        miss("the ordinary spinner had %.2f%% of the span, not 5%% within one point",
              share * 100.0);
 }
 
@@ -873,12 +1065,16 @@ static void row_pi(void)
 }
 
 /** Eight spinners started on processor 1 and then let run on all four spread
- * out: together they get four processors' worth of run time within 10%, each
- * gets within 25% of their mean, and six or more moved. */
+ * out: together they get, within 10%, all the time the four processors had
+ * for threads, each gets half a processor's within 25%, and six or more
+ * moved. The hypervisor may take more from one processor than from another,
+ * so the least run time is held to the processor that had least, and the
+ * most to the one that had most. */
 static void row_migration(void)
 {
     pid_t p[8];
     long long ns[8], total = 0, moved = 0, lo, hi;
+    double had = 0, least, most;
     struct snap s;
     int i;
 
@@ -887,7 +1083,7 @@ static void row_migration(void)
     for (i = 0; i < 8; i++)
         if (pin_pid(p[i], 0xFu) != 0)
             fatal("widen a spinner's processors");
-    measure(p, 8, WARM_NS, 2 * SHORT_NS, ns);
+    measure(p, 8, 0xFu, WARM_NS, 2 * SHORT_NS, ns);
     all_ran(ns, 8);
     for (i = 0; i < 8; i++) {
         total += ns[i];
@@ -899,19 +1095,27 @@ static void row_migration(void)
         lo = ns[i] < lo ? ns[i] : lo;
         hi = ns[i] > hi ? ns[i] : hi;
     }
+    least = most = given(0);
+    for (i = 0; i < NPROC; i++) {
+        had += given(i);
+        least = given(i) < least ? given(i) : least;
+        most = given(i) > most ? given(i) : most;
+    }
     printf("schedsmp: figure: migration: total=%lld least=%lld most=%lld migrations=%lld\n", total,
            lo, hi, moved);
-    near("processors' worth of run time", (double)total / (double)(2 * SHORT_NS), 4.0, 0.10);
-    near("least run time over the mean", (double)lo * 8.0 / (double)total, 1.0, 0.25);
-    near("most run time over the mean", (double)hi * 8.0 / (double)total, 1.0, 0.25);
+    handlers_fit(0xFu, NPROC);
+    near("processors' worth of run time", (double)total / had * NPROC, NPROC, 0.10);
+    if ((double)lo * 2.0 < 0.75 * least || (double)hi * 2.0 > 1.25 * most)
+        miss("the spinners ran %lld to %lld ns, not half of a processor's %.0f to %.0f within 25%%",
+             lo, hi, least, most);
     if (moved < 6)
         miss("the spinners migrated %lld times, fewer than the six that must leave", moved);
 }
 
 /** With processor 2 idle and its tick stopped, a spinner let run on
  * processors 1 and 2 beside one pinned to processor 1 is pulled to
- * processor 2: it migrates, and both then run at least 90% of the span,
- * which one processor could not give them both. */
+ * processor 2: it migrates, and each then runs at least 90% of the time its
+ * processor had for threads, which one processor could not give them both. */
 static void row_nohz(void)
 {
     pid_t p[2];
@@ -922,7 +1126,7 @@ static void row_nohz(void)
     p[1] = spin(1u << 1, SCHED_OTHER, 0, 0);
     if (pin_pid(p[1], (1u << 1) | (1u << 2)) != 0)
         fatal("widen a spinner's processors");
-    measure(p, 2, NS_PER_SEC, SHORT_NS, ns);
+    measure(p, 2, (1u << 1) | (1u << 2), NS_PER_SEC, SHORT_NS, ns);
     all_ran(ns, 2);
     if (sched_read(p[1], 0, &s) != 0)
         fatal("read the moved spinner's /proc/PID/sched");
@@ -930,8 +1134,9 @@ static void row_nohz(void)
            s.migrations);
     if (s.migrations < 1)
         miss("the movable spinner never migrated");
-    near("pinned spinner's share of the span", (double)ns[0] / (double)SHORT_NS, 1.0, 0.10);
-    near("movable spinner's share of the span", (double)ns[1] / (double)SHORT_NS, 1.0, 0.10);
+    handlers_fit((1u << 1) | (1u << 2), 2);
+    near("pinned spinner's share of processor 1", (double)ns[0] / given(1), 1.0, 0.10);
+    near("movable spinner's share of processor 2", (double)ns[1] / given(2), 1.0, 0.10);
 }
 
 /** The seconds since the epoch of the struct rtc_time `tm`, in UTC. */
@@ -1022,7 +1227,7 @@ static void row_suspend(void)
     for (i = 0; i < 4; i++)
         if (during[i] > FROZEN_RUN_NS)
             miss("load %d ran %lld ns while the suspend held it", i, during[i]);
-    measure(p, 4, 0, SHORT_NS, ns);
+    measure(p, 4, (1u << 1) | (1u << 2), 0, SHORT_NS, ns);
     all_ran(ns, 4);
     if (ns[1] > 0)
         near("processor 1's halves after the resume", (double)ns[0] / (double)ns[1], 1.0, 0.10);
