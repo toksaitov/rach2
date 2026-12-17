@@ -1209,6 +1209,7 @@ struct sync_scope {
     int hold;             /* it leaves the device's last blocks for a later sync */
     int hold_afters;      /* and its `after` blocks, which a `first` left must precede */
     int reclaim;          /* it leaves what a reclaim may not write (`write_barred`) */
+    unsigned levels;      /* remaining rounds that may flush for the next level */
 };
 
 /** Whether `b` is a block its device writes last (`bcache_sync_last`). */
@@ -4256,18 +4257,26 @@ struct sync_levels {
     int idle;
 };
 
+/* Four rounds cover the common allocation, data, inode and name order
+ * without repeating whole scans beside a steady writer. */
+#define SYNC_LEVELS 4
+
 /** End a scan of a pass: flush the disk once when the scan left blocks for
  * the next (`level_flush`), and end the levels after a scan that wrote
- * nothing and needed no flush, or after two such scans in a row. 0, or the
- * -errno of a failed flush. */
-static int scan_end(block_device_t *dev, struct sync_levels *lv)
+ * nothing and needed no flush, after two scans that wrote nothing in a
+ * row, or when the sync has spent its level budget. The ordinary writer
+ * still checks the order of each run. 0, or a failed flush's -errno. */
+static int scan_end(block_device_t *dev, struct sync_levels *lv, struct sync_scope *scope)
 {
     int flushed, rc = 0;
 
-    if (lv->later != 0) {
+    if (lv->later != 0 && scope->levels != 0) {
+        scope->levels--;
         rc = level_flush(dev, &flushed);
         lv->idle = lv->wrote != 0 ? 0 : lv->idle + 1;
         lv->on = lv->wrote != 0 || (flushed && lv->idle < 2);
+    } else if (lv->later != 0) {
+        lv->on = 0;
     }
     lv->wrote = lv->later = 0;
     return rc;
@@ -4340,9 +4349,10 @@ static int wait_gathers(const block_device_t *dev, const struct sync_scope *scop
 static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope, uint64_t *batch,
                         int cap)
 {
-    struct sync_levels lv = {0, 0, 1, 0};
+    struct sync_levels lv = {0, 0, 0, 0};
     uint64_t from = 0;
 
+    lv.on = scope->levels != 0;
     for (;;) {
         int n, i;
 
@@ -4354,7 +4364,7 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
             continue;
         }
         if (n == 0) {
-            int rc = from == 0 ? 0 : scan_end(dev, &lv);
+            int rc = from == 0 ? 0 : scan_end(dev, &lv, scope);
 
             if (from == 0 || rc != 0) {
                 return rc;
@@ -4595,6 +4605,7 @@ static int sync_device(block_device_t *dev, int durable, uint64_t since)
     scope.flags = unflushed_flags(dev);
     scope.first_flags = durable ? 0 : scope.flags;
     scope.hold = dev->sync_last != 0;
+    scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
     if (rc == 0 && scope.hold) {
         scope.hold = 0;
@@ -4657,6 +4668,7 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
     scope.owner = owner;
     scope.since = marks;
     scope.flags = unflushed_flags(dev);
+    scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
     wb_give();
     return rc;
@@ -5082,7 +5094,7 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     uint32_t want = n < limit ? n : limit;
     uint32_t ready = 0;
     int budget = (int)want * 2;
-    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1};
+    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1, 0};
 
     wb_take();
     for (;;) {
