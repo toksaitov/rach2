@@ -2941,7 +2941,7 @@
         {"assertion_id": "hostname-write", "checks": "/proc/sys/kernel/hostname takes a write of \"probehost\" and a newline", "source": "program"},
         {"assertion_id": "hostname-read-back", "checks": "the host name read back is the text before the newline", "source": "program"},
         {"assertion_id": "version", "checks": "/proc/version gives the kernel's name and release, as uname does", "source": "program"},
-        {"assertion_id": "ip-forward", "checks": "/proc/sys/net/ipv4/ip_forward takes 0 and refuses 1 with EINVAL", "source": "program"},
+        {"assertion_id": "ip-forward", "checks": "/proc/sys/net/ipv4/ip_forward takes 1 and 0 and reads each back, and is put back as it was", "source": "program"},
         {"assertion_id": "panic-read", "checks": "/proc/sys/kernel/panic reads as a number and a newline", "source": "program"},
         {"assertion_id": "panic-write", "checks": "/proc/sys/kernel/panic takes -1 and reads it back", "source": "program"},
         {"assertion_id": "panic-refuse", "checks": "/proc/sys/kernel/panic refuses text that is no number with EINVAL", "source": "program"},
