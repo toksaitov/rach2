@@ -110,22 +110,22 @@
     },
     {
       "case_id": "machine.bootline.cut",
-      "behavior": "a boot line of 668 bytes is cut before its last word, rach2.rescue, the cut is logged with its lengths, and the rach2.nodisk with rach2.fsdisk before it is refused",
+      "behavior": "a boot line of 1088 bytes is cut before its last word, rach2.rescue, the cut is logged with its lengths, and the rach2.nodisk with rach2.fsdisk before it is refused",
       "units": ["bootline"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
-      "workload": {"arguments": [], "inputs": {"boot_line": "rach2.nodisk rach2.fsdisk, six words of 104 bytes and rach2.rescue", "bytes": 668}, "repetitions": 1, "seed": null},
+      "workload": {"arguments": [], "inputs": {"boot_line": "rach2.nodisk rach2.fsdisk, ten words of 104 bytes and rach2.rescue", "bytes": 1088}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": [], "features": {}},
       "execution": {"program": "bootline_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case ends the machine and removes its evidence, which it keeps after a failure"},
       "steps": [
         {"step_id": "boot", "stage": "execute", "machine": "fixture", "does": "boot the kernel, wait for the refusal's last line, record the halt, end the machine with QMP's quit and search its console"}
       ],
       "machines": [
-        {"machine_id": "fixture", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.nodisk", "rach2.fsdisk", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.rescue"]}, "console": "serial", "qmp": true, "helper": false, "fault": {"end": "halted", "records": []}}
+        {"machine_id": "fixture", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.nodisk", "rach2.fsdisk", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.pad=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123", "rach2.rescue"]}, "console": "serial", "qmp": true, "helper": false, "fault": {"end": "halted", "records": []}}
       ],
       "assertions": [
         {"assertion_id": "refused", "checks": "the kernel says boot: refused: rach2.nodisk with rach2.fsdisk or rach2.root=disk, as for the same two words on a line that is not cut", "source": "scenario"},
-        {"assertion_id": "cut-logged", "checks": "the kernel logs boot: command line cut: kept K of 511 or more bytes", "source": "scenario"},
+        {"assertion_id": "cut-logged", "checks": "the kernel logs boot: command line cut: kept K of 1023 or more bytes", "source": "scenario"},
         {"assertion_id": "halted", "checks": "after the refusal the processor is halted with its interrupts off, which the scenario records as the boot's end", "source": "scenario"},
         {"assertion_id": "no-shell", "checks": "neither the debug shell's banner, a login prompt nor the kernel's fall to the debug shell is on the console", "source": "scenario"}
       ],
