@@ -1938,7 +1938,10 @@ static int back_missing(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
  * FOLL_FORCE reads a PROT_NONE region (mm/gup.c, check_vma_flags), and
  * its page is backed with a PROT_NONE entry (`entry_for`).
  *
- * A page that is there and allows the access needs nothing. Any other needs
+ * A page that is there and allows the access needs nothing. A space whose
+ * private pages a reap has freed backs no other, as Linux's MMF_UNSTABLE
+ * fails the fault, so that what holds a dying process's space cannot fill
+ * it again (`mem_oom_reap`). Any other needs
  * a frame, or a copy-on-write copy, so the caches give frames back first
  * when memory is short (`mem_balance`), once for the resolution, as
  * `*balanced` records: reclaim may write a file back under the file's lock,
@@ -1959,6 +1962,9 @@ static int vm_resolve_once(struct mm *mm, uintptr_t addr, int write, uintptr_t a
     if (vma && region_allows(mm, vma, addr, write) && pte_present(dir, addr) &&
         (!write || pte_writable(dir, addr))) {
         return 1;
+    }
+    if (mm->reaped) {
+        return 0;
     }
     if (!*balanced) {
         *balanced = 1;

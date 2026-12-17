@@ -42,6 +42,11 @@ for a read, as Linux's
 .Fn get_user_pages
 refuses it whatever x86 paging allows, of a guard region or of device
 memory ends the copy.
+So does any page the target no longer has once the kernel has freed its
+memory, which it does when it ends the target for want of memory while
+the copy holds the target's address space, as
+.Xr process_mrelease 2
+does.
 .Pp
 Each side has at most 1024 buffers, and the total of the caller's is cut
 to 2147479552 bytes, as Linux cuts a read or write.
@@ -87,6 +92,7 @@ names no process or thread the caller can see, or one without an address
 space.
 .El
 .Sh SEE ALSO
+.Xr process_mrelease 2 ,
 .Xr ptrace 2 ,
 .Xr readv 2 ,
 .Xr proc 5

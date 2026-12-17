@@ -275,6 +275,13 @@ void vm_file_reap(void)
     reaps++;
 }
 
+/** No space here is an out-of-memory victim's, so none is on its list. */
+void mem_oom_freed(struct mm *mm)
+{
+    (void)mm;
+    CHECK(0, "no victim's space reaches the killer's list");
+}
+
 /** A description of the program's file with one reference; NULL when the
  * row refuses it. */
 struct open_file *fs_exe_open(const struct vfs_ref *ref)

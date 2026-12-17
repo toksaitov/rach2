@@ -129,6 +129,12 @@ unsigned long mmu_user_table_pages(const page_dir_t *dir)
     return 0;
 }
 
+/** 0: no row waits for a victim's space. */
+uint64_t tick_count(void)
+{
+    return 0;
+}
+
 /** `n` divided by `d`, with the remainder in `*rem` when it is not NULL. */
 uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
 {

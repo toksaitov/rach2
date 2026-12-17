@@ -35,6 +35,7 @@
 #define OOM_SCORE_ADJ_MAX 1000
 
 struct process;
+struct mm;
 
 struct mem_pressure_counts {
     size_t charged;     /* managed frames currently in use */
@@ -144,12 +145,15 @@ int mem_short(void);
  *   group is at its limit and the file cache's reclaim has made room, or a
  *   victim inside it has been chosen or is still exiting; 0 to leave the
  *   fault to the machine's own path.
+ * group_of: the id of the group of the process `p`, whose frames `charge`
+ *   charges there, with the big lock held.
  */
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
     int (*charge_to)(int id, uint32_t pages);
     void (*uncharge)(int id, uint32_t pages);
     int (*oom)(void);
+    int (*group_of)(const struct process *p);
 };
 
 /**
@@ -175,27 +179,55 @@ int mem_charge_to(int id, uint32_t pages);
 /** `uncharge` of the registered controller, nothing for an `id` of 0. */
 void mem_uncharge(int id, uint32_t pages);
 
-/** Whether a victim that `mem_oom_kill_in` or `mem_oom_kill_all_in` ended
- * is still exiting, its pages not all back, among the processes for which
- * `member` answers nonzero, every process for a NULL `member`, with the big
- * lock held. */
-int mem_oom_dying_in(int (*member)(const struct process *p, const void *arg), const void *arg);
+/*
+ * The choice of a victim is made among the processes whose memory group
+ * `member` answers nonzero for, given the group's id (`group_of`) and `arg`,
+ * and waits for the earlier victims whose group it answers nonzero for when
+ * they were ended; a NULL `member` takes every process and every victim.
+ */
+
+/** Whether the pages of a victim that `mem_oom_kill_in` or
+ * `mem_oom_kill_all_in` ended among `member`'s are still to come back, with
+ * the big lock held: a process that uses its space can run to its end, its
+ * last user is freeing it, or a reap of a space that only holders keep has
+ * just given them back or waits a second at most for the space's regions'
+ * lock (`mem_oom_reap`). */
+int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg);
 
 /**
- * Choose a victim as `mem_oom_fault` does, among the processes for which
- * `member` answers nonzero, every process for a NULL `member`, and end it,
- * with the big lock held. Returns 2 when one was ended, with its record in
- * `*victim` when `victim` is not NULL, 1 when an earlier victim among them
- * is still exiting, and 0 when none may be ended.
+ * Choose a victim as `mem_oom_fault` does among `member`'s processes and end
+ * it, with the big lock held. Returns 2 when one was ended, with its record
+ * in `*victim` when `victim` is not NULL, 1 when the pages of an earlier
+ * victim among them are still to come back (`mem_oom_dying_in`), and 0 when
+ * none may be ended.
  */
-int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), const void *arg,
+int mem_oom_kill_in(int (*member)(int group, const void *arg), const void *arg,
                     const struct process **victim);
 
-/** End every process that `mem_oom_kill_in` could choose among those for
- * which `member` answers nonzero, as memory.oom.group asks, with the big
- * lock held. Returns how many were ended. */
-unsigned int mem_oom_kill_all_in(int (*member)(const struct process *p, const void *arg),
-                                 const void *arg);
+/** End every process that `mem_oom_kill_in` could choose among `member`'s,
+ * as memory.oom.group asks, with the big lock held. Returns how many were
+ * ended. */
+unsigned int mem_oom_kill_all_in(int (*member)(int group, const void *arg), const void *arg);
+
+/**
+ * Free the private pages of `mm`, those of every region but shared memory,
+ * whose pages the memory keeps, and device memory, which is the device's,
+ * as Linux's __oom_reap_task_mm frees a victim's whatever else holds the
+ * space. The ranges drivers registered hear of it first (MMN_DROP), and the
+ * space backs no page again (`struct mm`'s `reaped`), so a holder that
+ * touches it, or a dying thread, finds no page, as Linux's MMF_UNSTABLE
+ * makes the space. The regions' lock is held to write, so that no fault
+ * backs a page during the walk; with `try` it is not waited for. The
+ * caller holds a user's count of `mm` and the big lock, with interrupts on
+ * and its thread marked in a call (`in_syscall`). 1 when the space is
+ * reaped, 0 when `try` found the lock taken.
+ */
+int mem_oom_reap(struct mm *mm, int try);
+
+/** Take the space `mm`, whose last user has freed its pages, off the list
+ * of the victims' spaces that a choice waits for, with the big lock held;
+ * nothing for one that is not on it. */
+void mem_oom_freed(struct mm *mm);
 
 /** Count one level of interrupt entered, for `in_interrupt`. */
 void irq_enter(void);

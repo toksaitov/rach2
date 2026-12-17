@@ -610,6 +610,18 @@ void mm_put(struct mm *mm)
     (void)mm;
 }
 
+/** Nothing, as `mm_get`. */
+void mm_hold(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_get`. */
+void mm_unhold(struct mm *mm)
+{
+    (void)mm;
+}
+
 /** A user's count of a space that has a user, which is nothing here. */
 int mm_get_live(struct mm *mm)
 {

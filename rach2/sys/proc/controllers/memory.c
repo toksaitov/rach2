@@ -262,10 +262,25 @@ static void mc_uncharge(int id, uint32_t pages)
     spin_unlock_irqrestore(&memcg_lock, flags);
 }
 
-/** Whether `p`'s group is at or below the group `arg`. */
-static int in_group(const struct process *p, const void *arg)
+/** Whether the record of the id `group` is the group `arg`'s or one below
+ * it. With the big lock held, which keeps the records (`reap`). */
+static int in_group(int group, const void *arg)
 {
-    return cgroup_contains((const struct cgroup *)arg, cgroup_member(p));
+    const struct memcg *top = rec_of((const struct cgroup *)arg), *m;
+
+    m = group > 0 && (uint32_t)group < MEMCG_IDS ? ids[group] : NULL;
+    for (; m; m = m->parent) {
+        if (m == top) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** `group_of` of mem_charge_ops: the id of `p`'s record. */
+static int mc_group_of(const struct process *p)
+{
+    return rec_of(cgroup_member(p))->id;
 }
 
 /**
@@ -419,7 +434,8 @@ static int mc_oom(void)
     return 1;
 }
 
-static const struct mem_charge_ops charge_ops = {mc_charge, mc_charge_to, mc_uncharge, mc_oom};
+static const struct mem_charge_ops charge_ops = {mc_charge, mc_charge_to, mc_uncharge, mc_oom,
+                                                 mc_group_of};
 
 /** Give a new group a record and an id. Returns 0 or -ENOSPC when every
  * id is taken. */

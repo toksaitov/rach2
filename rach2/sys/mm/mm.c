@@ -7,6 +7,7 @@
 #include "kheap.h"
 #include "notify.h"
 #include "paging.h"
+#include "pressure.h"
 #include "../fs/fd.h"
 #include "../fs/vfs.h"
 #include "../lib/kerrno.h"
@@ -356,21 +357,15 @@ int mm_get_live(struct mm *mm)
     return 1;
 }
 
-/** The thread that frees a victim's space has let go of it already
- * (`mm_drop`), and the walk of the pages gives way, so the thread is marked
- * until they are back, and the choice of a victim waits for it, as Linux's
- * exit_mm calls exit_oom_victim only after its mmput. */
+/** A victim's space stays on the list that the choice of a victim waits for
+ * until its pages are back (`mem_oom_freed`), since the walk gives way and
+ * the thread that makes it may be any user's, of any memory group. */
 void mm_put(struct mm *mm)
 {
     struct page_dir *dir;
-    uint32_t victim;
 
     if (!mm || --mm->users != 0) {
         return;
-    }
-    victim = current_proc && mm->oom_victim;
-    if (victim) {
-        current_proc->oom_freeing++;
     }
     mmn_release(mm);
     arch_mm_release(mm);
@@ -382,8 +377,8 @@ void mm_put(struct mm *mm)
     mm->space_root = 0;
     free_user_pages(dir);
     free_page_directory(dir);
-    if (victim) {
-        current_proc->oom_freeing--;
+    if (mm->oom_victim) {
+        mem_oom_freed(mm);
     }
     vm_free(&mm->vm);
     if (mm->interp_file) {
