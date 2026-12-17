@@ -155,12 +155,25 @@ int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t
     return 0;
 }
 
-/** Count an address unreachable for a held datagram. */
+/* The hop by which the error about a datagram whose last byte is 1 leaves,
+ * as one about a datagram forwarded goes to its source; none when NULL. */
+static const uint8_t *answer_via;
+
+/** Count an address unreachable for a held datagram, and send the error
+ * about the one `answer_via` names to that hop. */
 void icmp6_unreach_hop(const struct netdev *out, const uint8_t *dgram, uint16_t len)
 {
+    uint8_t error[48];
+
     CHECK(out == &card, "the error names the card the datagram was to leave by");
     unreachables++;
     unreach_sum += dgram[len - 1];
+    if (answer_via && dgram[len - 1] == 1) {
+        k_memset(error, 0, sizeof(error));
+        ip6_header(error, dgram + 24, answer_via, IP6_NH_ICMP6, 8, 64);
+        error[IP6_HDR_SIZE] = ICMP6_DST_UNREACH;
+        ip6_emit(&card, answer_via, error, sizeof(error), 1500);
+    }
 }
 
 /** No row receives a fragment, which alone sends an error. */
@@ -586,6 +599,54 @@ static void mtu_falls_row(void)
     card.mtu = 1500;
 }
 
+/**
+ * With 31 of the 32 entries permanent, hold a datagram forwarded and then
+ * one of this machine's, a SYN, for the hop of the last entry, which never
+ * answers. The error about the first needs a neighbour of its own, which
+ * finds no entry it may take: the failed one is not given up while its
+ * datagrams are answered, as Linux keeps a neighbour that neigh_invalidate
+ * reports through, so the SYN gets its address unreachable too.
+ */
+static void failed_full_row(void)
+{
+    static const uint8_t src[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f};
+    static const uint8_t hop[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x21};
+    static const uint8_t other[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22};
+    static const uint8_t mac[6] = {0x52, 0x55, 0x0a, 0x00, 0x02, 0x30};
+    uint8_t dgram[60], perm[16];
+    struct nd6_entry *e;
+    unsigned i;
+
+    k_memcpy(perm, src, sizeof(perm));
+    perm[14] = 1;
+    for (i = 0; i < ND6_CACHE_SIZE - 1; i++) {
+        perm[15] = (uint8_t)i;
+        CHECK(nd6_set(&card, perm, mac, 1) == 0, "a permanent neighbour is set");
+    }
+    reset_record();
+    k_memset(dgram, 0, sizeof(dgram));
+    ip6_header(dgram, src, hop, IP6_NH_TCP, 20, 64);
+    for (i = 1; i <= 2; i++) {
+        dgram[59] = (uint8_t)i;
+        CHECK(ip6_emit(&card, hop, dgram, sizeof(dgram), 1500) == 0,
+              "a datagram to the last entry's cold hop is held");
+    }
+    answer_via = other;
+    for (i = 0; i < 8; i++) {
+        kernel_ticks += TICK_HZ;
+        nd6_tick();
+    }
+    answer_via = 0;
+    e = find(&card, hop);
+    CHECK(unreachables == 2 && unreach_sum == 3 && e && e->state == ND6_FAILED,
+          "both get an address unreachable, though the first one's error needed a neighbour");
+    perm[14] = 1;
+    for (i = 0; i < ND6_CACHE_SIZE - 1; i++) {
+        perm[15] = (uint8_t)i;
+        nd6_forget(&card, perm);
+    }
+}
+
 int main(void)
 {
     card.index = 1;
@@ -596,6 +657,7 @@ int main(void)
     failed_row();
     failed_many_row();
     mtu_falls_row();
+    failed_full_row();
     if (failures == 0) {
         printf("nd6hold_hosttest: PASS\n");
     }
