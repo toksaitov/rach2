@@ -85,6 +85,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6366: a send whose rule or route is unreachable, prohibit or blackhole fails with `ENETUNREACH` in both families, where Linux gives each its own error, `EACCES` for prohibit and `EINVAL` for blackhole among them. An IPv4 socket bound to a card goes on its link past such a result, as Linux's `ip_route_output_key_hash_rcu` does.
 * #6366: ICMP errors of each family leave from one credit for the whole machine, a burst of six and then one a second, so a network namespace that spends it delays the errors of every other; Linux keeps a credit for each peer in each namespace.
 * #6391: an io_uring entry's buffer, iovec or timeout's timespec is read as the entry runs, so a bad one ends no batch, where Linux 6.10 and later read them in the prep and end the batch there (`rach2/sys/io/uring/Readme.md`). An FSYNC entry with an offset or a length is refused with `EINVAL`, where Linux syncs that range.
+* #6403: a release registers and verifies the store with the new system's own Nix, reached through the system's `sw` link, so a damaged `sw` link, or a damaged path of that Nix or of a library it loads, stops each release at the check with nothing changed, until a person removes the path (`tools/flow/nixstage.sh`). A system that lost its init is noted as damaged and copied anew.
 
 ## Settled
 
