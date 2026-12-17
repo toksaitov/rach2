@@ -36,6 +36,7 @@ extern int printf(const char *format, ...);
 
 volatile uint64_t kernel_ticks;
 struct net_mib6 net_mib6;
+int ip6_rx_link;
 
 static int failures;
 

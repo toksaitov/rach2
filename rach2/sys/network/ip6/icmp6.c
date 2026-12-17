@@ -221,8 +221,9 @@ static void icmp6_too_big(struct netdev *nd, const uint8_t *msg, uint16_t len)
  * header, after the fragment header if there is one; for TCP, its ports
  * and sequence. The quoted addresses are in the scope of `nd`, or, off the
  * loopback backlog, of the interface that holds `dst`, as `ip6_deliver`
- * takes a segment's. A Packet Too Big, which `icmp6_too_big` takes, tells TCP
- * nothing, as in Linux's tcp_v6_err. */
+ * takes a segment's, but for the peer of an error about a card's link
+ * (`ip6_rx_link`), which is in that card's. A Packet Too Big, which
+ * `icmp6_too_big` takes, tells TCP nothing, as in Linux's tcp_v6_err. */
 static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint8_t *dst,
                                const uint8_t *msg, uint16_t len)
 {
@@ -231,6 +232,7 @@ static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint
     const uint8_t *q = msg + 8;
     struct netdev *holder = nd ? nd : netdev_owner6(dst);
     uint32_t scope = holder ? (uint32_t)holder->index : 0;
+    uint32_t link = !nd && ip6_rx_link > 0 ? (uint32_t)ip6_rx_link : scope;
     uint16_t off = IP6_HDR_SIZE;
     struct sock_dgram quote;
     struct net_rxerror *err = &quote.error;
@@ -269,7 +271,7 @@ static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint
         err->info = read32be(msg + 4);
     }
     local = net_addr6(dst, scope);
-    quote.src = net_addr6(q + 24, scope);
+    quote.src = net_addr6(q + 24, link);
     quote.info.dst = net_addr6(src, scope);
     if (proto == IP6_NH_TCP) {
         if (err->type != ICMP6_PACKET_TOO_BIG) {
@@ -286,10 +288,13 @@ static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint
 
 /** The error about a datagram of this machine's goes from the sender's own
  * address to itself, so it takes no share of the limit on errors to other
- * hosts; one about a datagram forwarded is held to it. */
+ * hosts, and about `out`'s link, since a global source names no card and
+ * the next hop may be on another than the one that holds it; one about a
+ * datagram forwarded is held to the limit. */
 void icmp6_unreach_hop(const struct netdev *out, const uint8_t *dgram, uint16_t len)
 {
     uint16_t quote = len < ICMP6_QUOTE_MAX ? len : (uint16_t)ICMP6_QUOTE_MAX;
+    int own;
 
     if (len < IP6_HDR_SIZE || ip6_is_unspecified(dgram + 8) || ip6_is_multicast(dgram + 8)) {
         return;
@@ -297,15 +302,17 @@ void icmp6_unreach_hop(const struct netdev *out, const uint8_t *dgram, uint16_t 
     if (dgram[6] == IP6_NH_ICMP6 && len > IP6_HDR_SIZE && dgram[IP6_HDR_SIZE] < 128) {
         return;
     }
-    if (!netdev_owner6(dgram + 8) && !icmp6_error_allowed()) {
+    own = netdev_owner6(dgram + 8) != 0;
+    if (!own && !icmp6_error_allowed()) {
         return;
     }
     icmp6_error_buf[0] = ICMP6_DST_UNREACH;
     icmp6_error_buf[1] = ICMP6_DST_ADDR;
     write32be(icmp6_error_buf + 4, 0);
     k_memcpy(icmp6_error_buf + 8, dgram, quote);
-    icmp6_send(0, dgram + 8, ip6_link_scoped(dgram + 8) ? out->index : 0, icmp6_error_buf,
-               (uint16_t)(8 + quote), IP6_HOP_LIMIT_DEFAULT);
+    icmp6_send_opts(0, dgram + 8, own || ip6_link_scoped(dgram + 8) ? out->index : 0,
+                    icmp6_error_buf, (uint16_t)(8 + quote), IP6_HOP_LIMIT_DEFAULT,
+                    own ? IP6_TXF_LINK : 0);
 }
 
 /**

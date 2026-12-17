@@ -14,9 +14,11 @@
  * About one this machine sent, the error goes to its own address round the
  * loopback backlog, and the connection, the UDP socket or the ICMP socket
  * that sent it must hear of it as it hears of a router's. A link-local
- * source names no card by itself, so on a machine with two the error can
- * neither leave nor find its socket unless the card goes with it. About a
- * datagram forwarded, the error goes to its source under the machine's limit.
+ * address names no card by itself, so on a machine with two the error can
+ * neither leave nor find its socket unless the card goes with it: the
+ * source's, or for a global source the one the datagram was to leave by,
+ * which the backlog carries (IP6_TXF_LINK). About a datagram forwarded, the
+ * error goes to its source under the machine's limit.
  * `icmp6_hosttest.c` tests the errors other machines send about TCP.
  *
  * `icmp6.c` and `udp.c` are included, with the layer under them replaced by
@@ -36,6 +38,7 @@ struct net_mib net_mib;
 struct net_mib6 net_mib6;
 uint32_t net_port_range;
 int ip_rx_ifindex;
+int ip6_rx_link;
 
 static int failures;
 
@@ -48,7 +51,8 @@ static int failures;
     } while (0)
 
 /* This machine's addresses: a global and a link-local one, both of its
- * second card, whose index is 3; and a peer and a router's client. */
+ * first card, whose index is 3, beside a second, whose index is 4; and a
+ * peer and a router's client. */
 static const uint8_t self[16] = {0xfd, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 static const uint8_t self_ll[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 static const uint8_t peer[16] = {0xfd, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x63};
@@ -56,6 +60,7 @@ static const uint8_t peer_ll[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 static const uint8_t client[16] = {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
 
 static struct netdev card = {.name = "eth1", .index = 3, .up = 1};
+static struct netdev card2 = {.name = "eth2", .index = 4, .up = 1};
 static struct netdev lo = {.name = "lo", .index = 1, .up = 1, .loopback = 1};
 
 uint16_t read16be(const uint8_t *p)
@@ -123,18 +128,19 @@ static unsigned sent;
 static uint8_t sent_to[16], sent_type, sent_code;
 
 /** Give a message for this machine to `icmp6_rx` off the loopback backlog,
+ * about the link of `ifindex` with IP6_TXF_LINK, as `ip6_loop_rx` gives it,
  * and record any other. */
 int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
                 const uint8_t *payload, uint16_t plen, uint8_t hlim, int opts)
 {
     static uint8_t copy[2048];
 
-    (void)ifindex;
-    (void)opts;
     CHECK(nh == IP6_NH_ICMP6 && plen <= sizeof(copy), "an ICMPv6 message is sent");
     if (netdev_owner6(dst)) {
         k_memcpy(copy, payload, plen);
+        ip6_rx_link = (opts & IP6_TXF_LINK) ? ifindex : 0;
         icmp6_rx(0, src, dst, hlim, copy, plen);
+        ip6_rx_link = 0;
         return 0;
     }
     sent++;
@@ -303,7 +309,7 @@ void net_unlock(uint32_t flags)
 
 struct netdev *netdev_at(int n)
 {
-    return n == 0 ? &card : 0;
+    return n == 0 ? &card : n == 1 ? &card2 : 0;
 }
 
 void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
@@ -414,7 +420,9 @@ static void report(struct netdev *nd, const uint8_t *from, uint8_t type, uint8_t
  * A SYN whose next hop did not answer: TCP hears EHOSTUNREACH with the
  * segment's addresses, ports and sequence. From a link-local address, the
  * two addresses are in the scope of the card that holds it, though the
- * machine has two cards.
+ * machine has two cards; from a global address, a link-local peer is in
+ * the scope of the card the SYN was to leave by, not of the one that holds
+ * the source.
  */
 static void tcp_rows(void)
 {
@@ -437,6 +445,14 @@ static void tcp_rows(void)
     CHECK(tcp_local.scope == (uint32_t)card.index && tcp_remote.scope == (uint32_t)card.index &&
               ip6_equal(tcp_remote.v6, peer_ll),
           "in the scope of the card that holds it");
+
+    len = build(dg, self, peer_ll, IP6_NH_TCP);
+    tcp_errors = 0;
+    icmp6_unreach_hop(&card2, dg, len);
+    CHECK(tcp_errors == 1 && tcp_errno == EHOSTUNREACH &&
+              net_addr_equal(tcp_local, net_addr6(self, 0)) &&
+              tcp_remote.scope == (uint32_t)card2.index && ip6_equal(tcp_remote.v6, peer_ll),
+          "from a global address, to a link-local peer on the card it was to leave by");
 }
 
 /**
@@ -446,7 +462,9 @@ static void tcp_rows(void)
  * it even a connected socket hears nothing, since the host may answer yet,
  * but hears of a prohibition, a port nobody has and a Packet Too Big, which
  * Linux calls fatal, the last whatever IP_MTU_DISCOVER, an IPv4 option, says.
- * An unconnected one without it hears of none.
+ * An unconnected one without it hears of none. One connected from a global
+ * address to a link-local peer hears of the peer on the card the datagram
+ * was to leave by.
  */
 static void udp_rows(void)
 {
@@ -497,6 +515,19 @@ static void udp_rows(void)
     sock.connected = 0;
     report(&card, client, ICMP6_DST_UNREACH, ICMP6_DST_ADMIN, dg, len);
     CHECK(sock.so_error == 0, "an unconnected one that did not ask hears of none");
+    udp_unbind(&sock);
+
+    sock.recverr = SOCK_ERR_V6;
+    sock.remote_ip = net_addr6(peer_ll, (uint32_t)card2.index);
+    sock.connected = 1;
+    CHECK(udp_bind(PORT, &sock) == 0,
+          "one is connected from a global address to a link-local peer");
+    len = build(dg, self, peer_ll, IP6_NH_UDP);
+    icmp6_unreach_hop(&card2, dg, len);
+    d = sock.errq.head;
+    CHECK(sock.so_error == EHOSTUNREACH && d && d->src.scope == (uint32_t)card2.index,
+          "and hears of a failed search on the second card");
+    kfree(sock_dgq_pop(&sock.errq));
     udp_unbind(&sock);
 }
 

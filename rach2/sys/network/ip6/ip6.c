@@ -270,14 +270,19 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     ip6_input(nd, data, len, 0);
 }
 
+int ip6_rx_link;
+
 void ip6_loop_rx(int ifindex, const uint8_t *data, uint32_t len)
 {
     struct netdev *nd = ifindex > 0 ? netdev_by_index(ifindex) : 0;
+    int was = ip6_rx_link;
 
     if (nd && ip6_is_multicast(data + 24)) {
         ip6_input(nd, data, len, 1);
     } else {
+        ip6_rx_link = ifindex > 0 ? ifindex : 0;
         ip6_input(0, data, len, 0);
+        ip6_rx_link = was;
     }
 }
 
@@ -561,12 +566,14 @@ int ip6_tx(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh, cons
  * loopback backlog for `lo`, or else in fragments (`frag6_output`), which a
  * datagram with a hop-by-hop header, MLD's, is never cut into. A datagram in
  * `ip6_tx_buf` is copied out before it is cut, since a neighbour
- * solicitation sent meanwhile is built there. With `loop` set, a datagram to
- * a group `out` is a member of is given to this machine too. Returns
- * `ip6_emit`'s or `frag6_output`'s result, -EMSGSIZE or -ENOBUFS.
+ * solicitation sent meanwhile is built there. `ifindex` and `opts` are
+ * `ip6_tx_opts`'s: with IP6_TXF_LOOP a datagram to a group `out` is a
+ * member of is given to this machine too, and with IP6_TXF_LINK one for
+ * `lo` goes onto the backlog with `ifindex`. Returns `ip6_emit`'s or
+ * `frag6_output`'s result, -EMSGSIZE or -ENOBUFS.
  */
 static int ip6_out_whole(struct netdev *out, const uint8_t *via, const uint8_t *dg, uint32_t len,
-                         int loop)
+                         int ifindex, int opts)
 {
     const uint8_t *dst = dg + 24;
     uint32_t mtu = ip6_path_mtu(out, dst);
@@ -592,7 +599,15 @@ static int ip6_out_whole(struct netdev *out, const uint8_t *via, const uint8_t *
         kfree(copy);
         return r;
     }
-    if (loop && !out->loopback && ip6_is_multicast(dst) && netdev_member6(out, dst)) {
+    if (out->loopback && (opts & IP6_TXF_LINK) && ifindex > 0) {
+        if (ip_loop_put_on(dg, len, ifindex) != 0) {
+            net_mib6.ip6_out_discards++;
+            return -ENOBUFS;
+        }
+        return 0;
+    }
+    if ((opts & IP6_TXF_LOOP) && !out->loopback && ip6_is_multicast(dst) &&
+        netdev_member6(out, dst)) {
         /* The copy is this machine's to receive whether or not the wire
          * takes the original, as Linux loops it back before the card. */
         if (ip_loop_put_on(dg, len, out->index) != 0) {
@@ -701,7 +716,7 @@ static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payloa
     k_memcpy(dg + hlen, payload, plen);
     r = ip6_hooks_tx(&out, via, dg, len, ifindex, opts);
     if (r > 0) {
-        r = ip6_out_whole(out, via, dg, (uint32_t)r, (opts & IP6_TXF_LOOP) != 0);
+        r = ip6_out_whole(out, via, dg, (uint32_t)r, ifindex, opts);
     }
     ip_mark = mark;
     if (dg != ip6_tx_buf) {
@@ -793,7 +808,7 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
         return 0;
     }
     k_memcpy(ip6_tx_buf + IP6_HDR_SIZE + ext, payload, plen);
-    return ip6_out_whole(out, via, ip6_tx_buf, total, (opts & IP6_TXF_LOOP) != 0);
+    return ip6_out_whole(out, via, ip6_tx_buf, total, ifindex, opts);
 }
 
 /**
