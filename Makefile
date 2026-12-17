@@ -2070,7 +2070,7 @@ check-sources:
 # builds, and the vendored builds: vendor/musl/install, the extracted trees
 # and the staged binaries under build/vendor. distclean removes those.
 clean:
-	@for dir in $(BASE_DIRS) $(FULL_DIRS) utils/nix-init; do $(MAKE) -C $$dir clean; done
+	@for dir in $(BASE_DIRS) $(FULL_DIRS) utils/nix-init; do $(MAKE) -C $$dir clean || exit 1; done
 	rm -rf $(IMAGES_DIR) $(ARCH_BUILD)/iso
 
 # distclean: clean, and every build of the vendored projects: the stamps,

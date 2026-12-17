@@ -147,7 +147,7 @@ C="$WORK/clean"
 for f in $fragments tests/registry tests/Makefile krffs/Makefile \
     krffs/manifest_deps.sh krffs/programs.sh rach2/Makefile rach2/sources.mk ish/Makefile \
     ish/sources.mk utils/Makefile utils/programs.mk ports/doom/Makefile \
-    $(find rach2/sys -name '*.mk'); do
+    tools/etude/guest/Makefile utils/nix-init/Makefile $(find rach2/sys -name '*.mk'); do
     mkdir -p "$C/$(dirname "$f")"
     cp "$f" "$C/$f"
 done
