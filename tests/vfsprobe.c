@@ -2230,14 +2230,14 @@ static void put_number(const char *text, unsigned n, unsigned base)
 }
 
 /**
- * Fail the keep row `why`, first printing on one line the check that
- * failed, as its subject `who` and its text `what`, the value `got` it read,
- * in `base`, 0 for none, and what the row has read so far: "vfsprobe: keep
- * row: WHO WHAT: GOT; g at P, moved to P, h at P; free KiB before N". An
- * errno is given as its positive number.
+ * Print on one line a check of a keep row that failed, as its subject `who`
+ * and its text `what`, the value `got` it read, in `base`, 0 for none, and
+ * what the row has read so far, then `tail`: "vfsprobe: keep row: WHO WHAT:
+ * GOT; g at P, moved to P, h at P; free KiB before NTAIL". An errno is given
+ * as its positive number.
  */
-static void keep_fail(const char *who, const char *what, unsigned got, unsigned base,
-                      const char *why)
+static void keep_line(const char *who, const char *what, unsigned got, unsigned base,
+                      const char *tail)
 {
     syscall3(SYS_WRITE, 1, (long)"vfsprobe: keep row: ", 20);
     syscall3(SYS_WRITE, 1, (long)who, (int)strlen(who));
@@ -2250,7 +2250,15 @@ static void keep_fail(const char *who, const char *what, unsigned got, unsigned 
     put_number(", moved to ", keep_moved, 10);
     put_number(", h at ", keep_reused, 10);
     put_number("; free KiB before ", keep_room, 10);
-    syscall3(SYS_WRITE, 1, (long)"\n", 1);
+    puts(tail);
+}
+
+/** Print the check of a keep row that failed (`keep_line`) and fail the
+ * row `why`. */
+static void keep_fail(const char *who, const char *what, unsigned got, unsigned base,
+                      const char *why)
+{
+    keep_line(who, what, got, base, "");
     fail(why);
 }
 
@@ -2284,6 +2292,10 @@ static void keep_undo(void)
 #define KEEP_CHMOD   1 /* chmod /vp/k/g to 0600 */
 #define KEEP_NOTDIR  2 /* open /vp/k/g with O_DIRECTORY, which is ENOTDIR */
 #define KEEP_CHMOD_H 3 /* chmod /vp/k/h to 0640 */
+
+/* The tries of a relocation row whose checks of the whole root another
+ * process's file may upset (`keep_relocate_row`). */
+#define KEEP_TRIES 3
 
 /** The call of the child of a keep row, `how`: 0 when it answers what the
  * row expects, or 100 and the errno, 99 for another answer. */
@@ -2524,8 +2536,15 @@ static void keep_watched(int watch, const char *why)
  * takes too, so the use after the lock is let go is the part of a call that
  * a relocation can come before. The failing open's file is unlinked while
  * it is kept, which leaves it nameless until the keep ends and frees it.
+ *
+ * h's place and the root's free KiB are the two checks that another
+ * process's file on the root also changes: etude-guest appends the probe's
+ * own output to its state on the same root when it gets the processor,
+ * which can fall inside the row. When only these fail, the row prints them
+ * and answers 1 to be run again, or fails at the `last` try; every other
+ * check fails the row at once. 0 once every check passed.
  */
-static void keep_relocate_row(int how)
+static int keep_relocate_row(int how, int last)
 {
     const char *why = how == KEEP_CHMOD ? "a keep of a file that moves follows it, and its end "
                                           "frees the moved file alone"
@@ -2574,9 +2593,6 @@ static void keep_relocate_row(int how)
     if (how == KEEP_CHMOD) {
         keep_watched(watch, why);
     }
-    if (keep_reused != keep_was) {
-        keep_fail("h", "is not at g's first place", keep_reused, 10, why);
-    }
     if (!file_holds("/vp/k/h", bytes + 7, 512)) {
         keep_fail("/vp/k/h", "does not hold the 512 bytes written to it", 0, 0, why);
     }
@@ -2586,9 +2602,22 @@ static void keep_relocate_row(int how)
     }
     keep_unlink("/vp/k/h", why);
     keep_unlink("/vp/k/n", why);
-    if ((now = root_bfree(why)) != keep_room) {
-        keep_fail("/", "has free KiB other than before", now, 10, why);
+    now = root_bfree(why);
+    if (keep_reused == keep_was && now == keep_room) {
+        return 0;
     }
+    if (keep_reused != keep_was) {
+        keep_line("h", "is not at g's first place", keep_reused, 10,
+                  last ? "" : "; the row runs again");
+    }
+    if (now != keep_room) {
+        keep_line("/", "has free KiB other than before", now, 10,
+                  last ? "" : "; the row runs again");
+    }
+    if (last) {
+        fail(why);
+    }
+    return 1;
 }
 
 /**
@@ -2597,13 +2626,15 @@ static void keep_relocate_row(int how)
  * ends (`struct walk_keep` in vfs.c), past the point where the call lets go
  * of its walk's lock, where the gate stops it (`kept`): an rmdir of the
  * directory a stopped chdir keeps is EBUSY, and the chdir then enters it;
- * and a kept file follows a move (`keep_relocate_row`). A root of another
- * type, `magic`, has no such rows. A failure undoes them (`keep_undo`).
+ * and a kept file follows a move (`keep_relocate_row`), in at most
+ * KEEP_TRIES tries of each kind. A root of another type, `magic`, has no
+ * such rows. A failure undoes them (`keep_undo`).
  */
 static void keep_rows(unsigned magic)
 {
     const char *why = "an rmdir of a directory a stopped chdir keeps is EBUSY, and the chdir "
                       "enters it";
+    int i;
 
     if (magic != STATFS_MAGIC_KRFFS) {
         return;
@@ -2627,8 +2658,10 @@ static void keep_rows(unsigned magic)
     if (syscall1(SYS_RMDIR, (long)"/vp/k/d") != 0) {
         fail(why);
     }
-    keep_relocate_row(KEEP_CHMOD);
-    keep_relocate_row(KEEP_NOTDIR);
+    for (i = 1; keep_relocate_row(KEEP_CHMOD, i == KEEP_TRIES); i++) {
+    }
+    for (i = 1; keep_relocate_row(KEEP_NOTDIR, i == KEEP_TRIES); i++) {
+    }
     keep_undo();
     if (xstat("/vp/k") != -ENOENT) {
         fail("remove the files of the keep rows");
