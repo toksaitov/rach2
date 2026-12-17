@@ -100,7 +100,7 @@ lenovo netconsole 6666
 # run again, since a release that starts the step anew runs it again.
 lenovo system nixos
 lenovo system-modules nix/system/lenovo.nix nix/system/owner.nix
-lenovo system-programs blender chatgpt claude-desktop clion code docker firefox idea libreoffice pip3 prismlauncher rdp-cred rider slack steam tailscale telegram-desktop unityhub vlc with-java25 with-java8
+lenovo system-programs blender chatgpt claude-desktop clion code docker firefox idea libreoffice pip3 prismlauncher rach2-game rdp-cred rider slack steam tailscale telegram-desktop unityhub vlc with-java25 with-java8
 lenovo system-units containerd.service desktop-front.service docker.service rdpd.service tailscaled.service
 lenovo system-cases dirgrow loopdevprobe.ext2back loopprobe suidprobe sudoprobe tcptest udptest vhangprobe zombieprobe musl/devtest musl/devwatchmusl musl/epollmusl musl/inodechurnmusl musl/inotifymusl musl/loginmusl musl/mountapimusl musl/mountinfomusl musl/mountpropmusl musl/nsmusl musl/passwdmusl musl/pidfdmusl musl/proclinkmusl musl/ptymusl musl/schedmusl musl/seccompmusl musl/smpmusl musl/suidmusl musl/synthmntmusl musl/tcpsendrecv musl/threadmusl musl/ttymusl musl/uevdevmusl musl/unixmusl musl/wchanmusl
 lenovo system-target /data/native
