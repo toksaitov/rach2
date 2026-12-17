@@ -326,13 +326,32 @@ int console_lock_bounded(uint32_t *flags, uint32_t us)
 unsigned int textcon_cols = 80;
 unsigned int textcon_rows = 25;
 
-/** Take a cell of the progress line, which this test does not read. */
+/* The progress line's row as last drawn, one colour per column, 0 where no
+ * cell was written; and how many cells were written anywhere else. */
+static uint8_t bar[80];
+static unsigned bar_strays;
+
+/** Keep a cell of the progress line's row in `bar`, and count any other. */
 void textcon_write_cell(unsigned int col, unsigned int row, char c, uint8_t attr)
 {
-    (void)col;
-    (void)row;
-    (void)c;
-    (void)attr;
+    if (row == textcon_rows / 2u && col < sizeof(bar) && c == (char)0xc4) {
+        bar[col] = attr;
+    } else {
+        bar_strays++;
+    }
+}
+
+/** The cells of the drawn bar in colour `attr`. */
+static unsigned bar_cells(uint8_t attr)
+{
+    unsigned i, n = 0;
+
+    for (i = 0; i < sizeof(bar); i++) {
+        if (bar[i] == attr) {
+            n++;
+        }
+    }
+    return n;
 }
 
 /** Take the console's lock, which is always free here, for the progress
@@ -410,6 +429,18 @@ static void reset(void)
         defer_whole[i] = 0;
     }
     screen[0] = serial[0] = net[0] = order[0] = '\0';
+    /* The rows run on a machine whose boot has ended, whose records the
+     * screen shows as lines; progress_rows turns the progress line on. */
+    progress_on = 0;
+    progress_records = 0;
+    progress_drawn = PROGRESS_REDRAW;
+    progress_shown = 0;
+    screen_level_asked_for = 0;
+    screen_level = KLOG_INFO;
+    for (i = 0; i < sizeof(bar); i++) {
+        bar[i] = 0;
+    }
+    bar_strays = 0;
 }
 
 /**
@@ -1067,6 +1098,74 @@ static void nested_order_rows(void)
           !klog_kept() && pending_count() == 0 && pending_lost == 0);
 }
 
+/**
+ * The rows of the boot's progress line: until the boot ends, a routine
+ * record moves the bar in place of taking a line, a warning still takes
+ * one, the end draws the bar full, and a level on the boot line shows the
+ * log itself.
+ */
+static void progress_rows(void)
+{
+    char text[CAP];
+    unsigned i;
+
+    reset();
+    progress_on = 1;
+    klog(KLOG_INFO, "pci", "found: %d devices", 7);
+    CHECK("during the boot, a routine record takes no line of the screen", screen_len == 0);
+    CHECK("but draws the bar, centred, with none of it filled",
+          bar_cells(dark_grey) == PROGRESS_CELLS && bar[(80u - PROGRESS_CELLS) / 2u] == dark_grey &&
+              bar_strays == 0);
+    ring_text(text, sizeof(text));
+    serial[serial_len] = '\0';
+    CHECK("and the ring and the port have the record",
+          has(text, "pci: found: 7 devices\n") && has(serial, "pci: found: 7 devices\r\n"));
+    for (i = 1; i < PROGRESS_RECORDS / 2u; i++) {
+        klog(KLOG_INFO, "pci", "found: device %d", (int)i);
+    }
+    CHECK("half the records fill half the bar",
+          bar_cells(light_grey) == PROGRESS_CELLS / 2u && screen_len == 0);
+    for (; i < PROGRESS_RECORDS + 10u; i++) {
+        klog(KLOG_INFO, "pci", "found: device %d", (int)i);
+    }
+    CHECK("and the bar stays a cell short of full until the boot ends",
+          bar_cells(light_grey) == PROGRESS_CELLS - 1u && screen_len == 0);
+
+    klog(KLOG_WARN, "ahci", "port: %d slow", 1);
+    screen[screen_len] = '\0';
+    CHECK("a warning takes a line of its own", streq(screen, "ahci: port: 1 slow\n"));
+    for (i = 0; i < sizeof(bar); i++) {
+        bar[i] = 0;
+    }
+    klog(KLOG_INFO, "pci", "found: the last");
+    CHECK("and the next routine record draws the bar again under it",
+          bar_cells(light_grey) == PROGRESS_CELLS - 1u && screen_len == 19u);
+
+    klog_boot_progress_end();
+    CHECK("the end of the boot draws the bar full", bar_cells(light_grey) == PROGRESS_CELLS);
+    klog(KLOG_INFO, "init", "started: %s", "/sbin/init");
+    screen[screen_len] = '\0';
+    CHECK("after it a routine record takes a line again",
+          streq(screen, "ahci: port: 1 slow\ninit: started: /sbin/init\n") &&
+              bar_cells(light_grey) == PROGRESS_CELLS);
+    CHECK("and the screen held the cursor once for each line", holds == 2 && releases == 2);
+
+    reset();
+    progress_on = 1;
+    klog_boot_progress_end();
+    CHECK("a boot that drew no bar ends without drawing one",
+          bar_cells(light_grey) + bar_cells(dark_grey) == 0 && bar_strays == 0);
+
+    reset();
+    progress_on = 1;
+    klog_set_screen_level_from_cmdline(KLOG_INFO);
+    klog(KLOG_INFO, "pci", "found: %d devices", 7);
+    screen[screen_len] = '\0';
+    CHECK("a level on the boot line shows the log in place of the bar",
+          streq(screen, "pci: found: 7 devices\n") &&
+              bar_cells(light_grey) + bar_cells(dark_grey) == 0);
+}
+
 /** The rows of klog's exclusion, its ring's commit and its kept order. */
 static void exclusion_rows(void)
 {
@@ -1371,12 +1470,12 @@ int main(void)
 
     console_write_rows();
     kept_rows();
-
     kept_stuck_rows();
     exclusion_rows();
     panic_queue_rows();
     panic_burst_rows();
     bracket_rows();
+    progress_rows();
 
     if (fails == 0) {
         printf("klog_hosttest: PASS\n");
