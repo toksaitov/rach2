@@ -7489,7 +7489,8 @@ static void devpts_show(const struct vfs_mount *mnt, vfs_option_emit emit, void 
 }
 
 /** The constructor of a mount of devpts: a new instance with the options
- * `options` (`pts_make`), which the mount's root holds. */
+ * `options` (`pts_make`), which the mount's root holds, and whose device the
+ * record keeps in `source_dev`. */
 static int devpts_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
                         const char *options)
 {
@@ -7511,6 +7512,7 @@ static int devpts_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t fla
     root = mnt->root;
     root->pts = id;
     root->vp.view.pts = id;
+    mnt->source_dev = pts_dev(id);
     mnt->show_options = devpts_show;
     return 0;
 }

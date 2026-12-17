@@ -478,27 +478,11 @@ void net_unlock(uint32_t flags)
  * with these. */
 const struct vfs_type vfs_devfs_type, vfs_devpts_type, vfs_procfs_type, vfs_sysfs_type;
 
-/** The device of every devpts: no row mounts one. */
-uint32_t pts_dev(int id)
-{
-    (void)id;
-    return 0;
-}
-
-/** Nor is any device one of an instance's. */
+/** No device is one of a devpts instance's: no row mounts one. */
 int pts_dev_is(uint64_t dev)
 {
     (void)dev;
     return 0;
-}
-
-/** The view of a mount: the system's, since no row mounts devpts. */
-const struct synth_view *vfs_synth_view(const struct vfs_mount *mnt)
-{
-    static const struct synth_view none;
-
-    (void)mnt;
-    return &none;
 }
 
 /** The proc cwd in the descriptor row carries its owner as its node. */

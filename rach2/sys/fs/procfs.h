@@ -340,10 +340,12 @@ uint32_t procfs_ino_nettcp(void);
 uint32_t procfs_ino_net(int origin);
 struct vfs_mount;
 /** The device stat gives the files of the mount `m`, entry `i` of the
- * table (`vfs_fill_stat64`): 0 on the KRFFS root; the node of /dev it was
- * mounted from, in Linux's encoding, as a disk's or a loop device's mount
- * has it; else the synthetic types' own numbers, and the entry's index plus
- * 16 for any other mount. */
+ * table (`vfs_fill_stat64`): its record's `source_dev` when it has one, the
+ * node of /dev it was mounted from, in Linux's encoding, or the number its
+ * type gave it, as a devpts instance's; 0 on the KRFFS root; else the
+ * synthetic types' own numbers, and the entry's index plus 16 for any other
+ * mount. It reads the record alone, so a walk of the table may ask it of a
+ * mount being made or unmounted. */
 uint32_t procfs_mount_dev(int i, const struct vfs_mount *m);
 
 /** The name of the `idx`-th file system type /proc/filesystems lists, in
