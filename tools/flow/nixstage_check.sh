@@ -19,12 +19,14 @@
 #   list       judge refuses a list of the store's paths that does not read
 #              whole, and list_paths a closure that has a line of no path or
 #              lacks the system
+#   writeback  keep fails when the removal of the mark `unfinished` did not
+#              reach the disk, as syncfs(2) says and sync(2) does not
 #
 # Each prints `check: CASE: pass` or `check: CASE: fail: WHY`. Exit 0 when all
 # pass, 1 when one fails, 2 for a wrong use. Needs unshare and a /nix/store.
 
 # shellcheck disable=SC2329 # the cases are called by name, at the end
-CASES="profile unread grep list"
+CASES="profile unread grep list writeback"
 here=$(cd "$(dirname "$0")" && pwd -P)
 
 # machine: make the case's machine in $t, and $t/nixstage.sh, the functions of
@@ -117,6 +119,16 @@ case_list()
     ! nixstage judge || { echo "list_paths took a line of no path"; return 1; }
     printf '1 1 %s\n' "$g1" > "$s/closure" || return 1
     ! nixstage judge || { echo "list_paths took a closure without the system"; return 1; }
+}
+
+case_writeback()
+{
+    echo made-up > "$t/data/nixos/unfinished" &&
+        cat > "$t/bin/sync" << 'EOF' && chmod 755 "$t/bin/sync" || return 1
+#!/bin/sh
+[ $# -eq 0 ] || { echo "sync: error syncing '$2': input/output error" >&2; exit 1; }
+EOF
+    ! nixstage keep || { echo "keep passed"; return 1; }
 }
 
 if [ "${1:-}" = --in ]; then

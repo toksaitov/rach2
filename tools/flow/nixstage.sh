@@ -64,8 +64,9 @@
 # started another generation, a candidate published since the commit with its
 # pin, and a system profile that selects another; and an image that a release
 # has committed and no earlier release had made. Each write reaches the disk
-# before the next, and nothing here touches the boot partition, so a machine
-# that stops on the way starts what it started before.
+# before the next, by a sync that fails when the write-back did, and nothing
+# here touches the boot partition, so a machine that stops on the way starts
+# what it started before.
 #
 # Exit 0 on success; otherwise exit 1, the reason on stderr.
 
@@ -102,6 +103,14 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# flush DIR: put on the disk what was written to the file system of DIR, and
+# fail when a write-back of it failed. syncfs(2), which `sync -f` calls, says
+# so; sync(2), a bare `sync`, answers 0 whatever became of the writes.
+flush()
+{
+    sync -f "$1"
+}
 
 # there PATH: succeed when PATH is there, a dangling link too.
 there()
@@ -184,7 +193,7 @@ settle()
             mv "$o" /data/nix/store/ || fail "$p could not go back into the store"
         fi
     done
-    sync
+    flush /data || fail "the replaced paths could not be settled"
 }
 
 # uuid: print the UUID of the ext2 file system on standard input, the 16
@@ -233,7 +242,7 @@ open_image()
 
 close_image()
 {
-    { sync && umount $mnt; } || fail "$image would not unmount"
+    { flush $mnt && umount $mnt; } || fail "$image would not unmount"
     root=
     loopctl detach "$loop" || fail "$image would not detach from its loop device"
     loop=
@@ -242,7 +251,7 @@ close_image()
 # put NAME: make standard input the file NAME of the mounted image's records.
 put()
 {
-    { cat > $records/.new && sync && mv -f $records/.new "$records/$1" && sync; } ||
+    { cat > $records/.new && flush $records && mv -f $records/.new "$records/$1" && flush $records; } ||
         fail "the record $1 could not be written"
 }
 
@@ -250,7 +259,7 @@ put()
 # the name always leads somewhere.
 link()
 {
-    { mkdir -p "$1" && ln -sfn "$3" "$1/.new" && mv -fT "$1/.new" "$1/$2" && sync; } ||
+    { mkdir -p "$1" && ln -sfn "$3" "$1/.new" && mv -fT "$1/.new" "$1/$2" && flush "$1"; } ||
         fail "$1/$2 could not be made a link to $3"
 }
 
@@ -309,7 +318,7 @@ EOF
     { links $pins '*' > $BEFORE.new/pins && links $profiles 'system*' > $BEFORE.new/profile; } ||
         fail "what is selected could not be kept"
     hold
-    { sync && mv $BEFORE.new $BEFORE && sync; } || fail "what is selected could not be kept"
+    { flush /data && mv $BEFORE.new $BEFORE && flush /data; } || fail "what is selected could not be kept"
 }
 
 # exchange: end an exchange of the running generation in the mounted image
@@ -327,7 +336,8 @@ exchange()
         link $pins fallback "$prev"
         echo "$prev" | put generation.fallback || exit 1
     fi
-    { rm -f $records/generation.previous && sync; } || fail "the record generation.previous could not be removed"
+    { rm -f $records/generation.previous && flush $records; } ||
+        fail "the record generation.previous could not be removed"
     rm -f $pins/previous || fail "the pin previous could not be removed"
 }
 
@@ -347,7 +357,7 @@ hold()
             /nix/store/?*) ln -sfn "$p" "$held/${p#/nix/store/}" || fail "$p could not be held" ;;
         esac
     done < $BEFORE.new/held || fail "the generations before the release could not be held"
-    sync
+    flush /data || fail "the generations before the release could not be held"
 }
 
 # saved FILE NAME: print the target that FILE of BEFORE gives the link NAME;
@@ -485,7 +495,7 @@ restore()
         fi
         close_image
     fi
-    { sync && mv $BEFORE $BEFORE.old && sync && rm -rf $BEFORE.old $held; } ||
+    { flush /data && mv $BEFORE $BEFORE.old && flush /data && rm -rf $BEFORE.old $held; } ||
         fail "the selection before the release could not be let go"
 }
 
@@ -526,11 +536,11 @@ replace()
             [ -n "$want" ] || continue
             fail "the new copy of $p does not hash as the build's; a release started again copies it"
         }
-        { mkdir -p /data/nix/replaced && sync &&
+        { mkdir -p /data/nix/replaced && flush /data &&
             { ! there "/data/nix/store/$p" || mv "/data/nix/store/$p" /data/nix/replaced/; } &&
-            mv "$new" /data/nix/store/ && sync; } || fail "$p could not be replaced"
+            mv "$new" /data/nix/store/ && flush /data; } || fail "$p could not be replaced"
         rm -rf "/data/nix/replaced/${p:?}"
-        sync
+        flush /data || fail "the old copy of $p could not be removed"
         echo "nixstage: replaced $p"
     done
 }
@@ -566,7 +576,7 @@ judge()
             why=$(cat $STAGE/refused $STAGE/error | tail -n 1)
         fi
     done < $STAGE/paths
-    sync
+    flush /data || fail "$DAMAGED could not be written"
     [ "$n" -eq "$count" ] || fail "$n of the $count store paths of $STAGE/paths could be read to verify"
     [ -z "$bad" ] || bad="kept until a release started again replaces them, since they do not hash as the build's:$bad"
     [ -z "$unread" ] ||
@@ -584,9 +594,9 @@ new_image()
         rm -f $image.new
         gzip -dc $STAGE/root.ext2.gz > $image.new
     fi
-    sync
+    flush /data || fail "the root image could not be written"
     gzip -dc $STAGE/root.ext2.gz | cmp -s - $image.new || fail "the root image did not arrive whole"
-    { mv -f $image.new $image && sync; } || fail "$image could not be put in place"
+    { mv -f $image.new $image && flush /data; } || fail "$image could not be put in place"
 }
 
 # set_zone: give a new root image the time zone of the installed root, as a
@@ -628,7 +638,7 @@ stage()
     [ -x "$top/init" ] || fail "$top has no init to start"
     "$top/sw/bin/nix-env" -p /nix/var/nix/profiles/system --set "$top" ||
         fail "$top could not be made the system profile"
-    sync
+    flush /data || fail "the system profile could not be written"
     # The mixer of this root, for the volume after a boot of the new one.
     cp "$(command -v mixer)" $home/mixer 2> /dev/null
 
@@ -637,8 +647,8 @@ stage()
         u=$(gzip -dc $STAGE/root.ext2.gz | uuid) || fail "$STAGE/root.ext2.gz holds no ext2 file system"
         was=
         ! listed $home unfinished || was=$(cat $UNFINISHED) || fail "$UNFINISHED does not read"
-        { printf '%s\n' ${was:+"$was"} "$u" > $UNFINISHED.new && sync && mv -f $UNFINISHED.new $UNFINISHED &&
-            sync; } || fail "$UNFINISHED could not be written"
+        { printf '%s\n' ${was:+"$was"} "$u" > $UNFINISHED.new && flush /data && mv -f $UNFINISHED.new $UNFINISHED &&
+            flush /data; } || fail "$UNFINISHED could not be written"
         link $pins running "$top"
         new_image
         set_zone
@@ -675,17 +685,17 @@ journal()
 keep()
 {
     on_data
-    { rm -f $UNFINISHED && sync; } || fail "$UNFINISHED could not be removed"
+    { rm -f $UNFINISHED && flush /data; } || fail "$UNFINISHED could not be removed"
 }
 
 accept()
 {
     on_data
     if [ -d $BEFORE ]; then
-        { rm -rf $BEFORE.old && mv $BEFORE $BEFORE.old && sync; } || fail "$BEFORE could not be let go"
+        { rm -rf $BEFORE.old && mv $BEFORE $BEFORE.old && flush /data; } || fail "$BEFORE could not be let go"
     fi
     rm -rf $BEFORE.old $STAGE $held
-    sync
+    flush /data || fail "what the release kept could not be removed"
 }
 
 # generations: print `NAME TARGET` for each generation of the system profile,
@@ -764,10 +774,10 @@ collect()
         echo "nixstage: expired $name, $target"
     done < $STAGE/now
     rm -rf $STAGE $image.new $BEFORE.new $BEFORE.old /data/nix/incoming $REPLACE /data/nix/replaced
-    sync
+    flush /data || fail "what a release left could not be removed"
     said=$(nix-store --gc 2>&1) || fail "nix-store --gc: $(echo "$said" | tail -n 1)"
     echo "nixstage: $(echo "$said" | tail -n 1)"
-    sync
+    flush /data || fail "what Nix collected could not be written"
     now=$(df -Pk /data | awk 'NR == 2 { print $4 }')
     nowi=$(df -Pi /data | awk 'NR == 2 { print $4 }')
     echo "nixstage: recovered $((now - was)) KiB and $((nowi - wasi)) inodes on /data, which has $now KiB and $nowi inodes free"
