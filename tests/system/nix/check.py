@@ -43,7 +43,10 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(REPO, "tools/nix"))
+sys.path.insert(1, os.path.dirname(HERE))
+from console_reply import read_reply  # noqa: E402  pylint: disable=wrong-import-position
 import server  # noqa: E402  pylint: disable=wrong-import-position
 
 KERNEL = os.path.join(REPO, "build/x86_64/rach2/kernel")
@@ -277,21 +280,23 @@ class Machine:
         said = KERNEL_LINE.sub("", self.text[begin:self.seen - len(done.group())])
         return said.strip("\n"), int(done.group(1))
 
-    def checked(self, line):
-        """Run a line that must succeed and return its output."""
-        said, status = self.do(line)
+    def checked(self, line, capture=False):
+        """Run a line that must succeed. Capture its reply when asked."""
+        said, status = read_reply(self, line) if capture else self.do(line)
         if status:
             raise Failed("%s: status %d: %s" % (line, status, said[-1500:]))
         return said
 
-    def user(self, name, line):
+    def user(self, name, line, capture=False):
         """Run a line in a login shell of the account `name`, its errors
-        with its output; returns both and the status."""
-        return self.do("runuser -l %s -c %s 2>&1" % (name, shlex.quote(line)))
+        with its output; returns both and the status. Capture the reply when
+        asked."""
+        command = "runuser -l %s -c %s 2>&1" % (name, shlex.quote(line))
+        return read_reply(self, command) if capture else self.do(command)
 
-    def as_user(self, name, line):
-        """Run a line as `name` that must succeed and return its output."""
-        said, status = self.user(name, line)
+    def as_user(self, name, line, capture=False):
+        """Run a line as `name` that must succeed. Capture its reply when asked."""
+        said, status = self.user(name, line, capture=capture)
         if status:
             raise Failed("%s: %s: status %d: %s" % (name, line, status, said[-1500:]))
         return said
@@ -338,12 +343,13 @@ def sound(m, *paths):
     """The store and its database hold together: every path the database has
     is there with the references it records, the files of `paths` have the
     hash it records, and SQLite finds the database whole."""
-    said = m.checked("nix-store --verify 2>&1")
+    said = m.checked("nix-store --verify", capture=True)
     if [line for line in said.splitlines() if line not in VERIFIED]:
         raise Failed("nix-store --verify: " + said[-1500:])
     if paths:
         m.checked("nix-store --verify-path " + " ".join(paths))
-    said = m.checked("sqlite3 -list -noheader /nix/var/nix/db/db.sqlite 'pragma integrity_check'")
+    said = m.checked("sqlite3 -list -noheader /nix/var/nix/db/db.sqlite 'pragma integrity_check'",
+                     capture=True)
     if said.strip() != "ok":
         raise Failed("the database: " + said[-1500:])
 
@@ -390,7 +396,7 @@ def case_profiles(m):
     m.checked("for u in test second; do (runuser -l $u -c 'nix profile add nixpkgs#hello' "
               "> /run/add-$u 2>&1; echo $? > /run/status-$u) & done; wait")
     for u in ("test", "second"):
-        said = m.checked("cat /run/add-%s; cat /run/status-%s" % (u, u))
+        said = m.checked("cat /run/add-%s /run/status-%s" % (u, u), capture=True)
         if not said.endswith("\n0"):
             raise Failed("%s's install: %s" % (u, said))
         want(m.as_user(u, "hello"), "Hello, world!", u + "'s hello")
@@ -402,26 +408,26 @@ def case_profiles(m):
 
     m.as_user("test", "nix registry add catalogue path:$(readlink -f /etc/rach2-test/catalogue-1) && "
               "nix profile add catalogue#greet")
-    want(m.as_user("test", "greet"), "^greet 1$", "the first catalogue")
+    want(m.as_user("test", "greet", capture=True), "^greet 1$", "the first catalogue")
     m.as_user("test", "nix registry add catalogue path:$(readlink -f /etc/rach2-test/catalogue-2) && "
               "nix profile upgrade greet")
-    want(m.as_user("test", "greet"), "^greet 2$", "the upgrade")
+    want(m.as_user("test", "greet", capture=True), "^greet 2$", "the upgrade")
     said, status = m.user("second", "command -v greet")
     if status == 0:
         raise Failed("second has test's greet: " + said)
 
     m.reboot()
-    want(m.as_user("test", "greet"), "^greet 2$", "the upgrade after the restart")
+    want(m.as_user("test", "greet", capture=True), "^greet 2$", "the upgrade after the restart")
     m.as_user("test", "nix profile rollback")
-    want(m.as_user("test", "greet"), "^greet 1$", "the rollback")
+    want(m.as_user("test", "greet", capture=True), "^greet 1$", "the rollback")
     m.as_user("second", "nix registry add catalogue path:$(readlink -f /etc/rach2-test/catalogue-2) && "
               "nix profile add catalogue#greet")
-    want(m.as_user("second", "greet"), "^greet 2$", "second's greet")
+    want(m.as_user("second", "greet", capture=True), "^greet 2$", "second's greet")
     m.as_user("test", "nix profile remove greet")
     said, status = m.user("test", "command -v greet")
     if status == 0:
         raise Failed("test's greet is still there: " + said)
-    want(m.as_user("second", "greet"), "^greet 2$", "second's greet after test's removal")
+    want(m.as_user("second", "greet", capture=True), "^greet 2$", "second's greet after test's removal")
     want(m.as_user("test", "nix profile history"), "greet", "test's history")
     sound(m, hello, m.path("greet-1"), m.path("greet-2"))
 
@@ -442,10 +448,10 @@ def case_restart(m):
     m.cache.let_go()
     m.checked("wait")
     for u in ("test", "second"):
-        said = m.checked("cat /run/add-%s /run/status-%s" % (u, u))
+        said = m.checked("cat /run/add-%s /run/status-%s" % (u, u), capture=True)
         if not said.endswith("\n0"):
             m.as_user(u, "nix profile add %s" % bc)
-        want(m.as_user(u, "echo 6*7 | bc"), "^42$", u + "'s bc")
+        want(m.as_user(u, "echo 6*7 | bc", capture=True), "^42$", u + "'s bc")
     sound(m, bc)
 
 
@@ -466,7 +472,8 @@ def case_interrupt(m):
             raise Failed("tree's archive was not asked for")
         m.checked(stop)
         m.cache.let_go()
-        said = m.checked("wait; cat /run/add /run/status")
+        m.do("wait")
+        said = m.checked("cat /run/add /run/status", capture=True)
         if said.endswith("\n0"):
             raise Failed("%s: the install went on: %s" % (stop, said))
         m.checked("! nix-store --check-validity %s 2>/dev/null" % tree)
@@ -523,7 +530,7 @@ def case_collect(m):
     m.checked("[ $(pgrep -c -u test -x sleep) -ge 5 ] && pgrep -u test -x bc > /dev/null")
     m.checked("nix-store --verify-path $(nix-store -qR /run/current-system)")
     m.checked("systemctl is-system-running")
-    want(m.as_user("second", "echo ok"), "^ok$", "a login after the collection")
+    want(m.as_user("second", "echo ok", capture=True), "^ok$", "a login after the collection")
 
     m.checked("pkill -u test -x sleep; (for i in $(seq 100); do "
               "pgrep -u test -x bc > /dev/null || exit 0; sleep 0.1; done; exit 1)")
@@ -574,14 +581,22 @@ def build(m, attr, *options):
                   % (attr, tag, m.cache.port, " ".join(options)))
 
 
+def built_path(said):
+    """Return the last complete store path printed by a build."""
+    paths = re.findall(r"(?m)^/nix/store/[0-9a-z]{32}-[^/\s]+$", said)
+    if not paths:
+        raise Failed("the build gave no store path: " + said[-1500:])
+    return paths[-1]
+
+
 def probe(m, attr, *options):
     """Build `attr` and return its report, after checking what holds for
     every build in its sandbox."""
     said, status = build(m, attr, *options)
     if status:
         raise Failed("%s: status %d: %s" % (attr, status, said[-1500:]))
-    out = said.strip().splitlines()[-1]
-    facts = report(m.checked("cat %s/report" % out))
+    out = built_path(said)
+    facts = report(m.checked("cat %s/report" % shlex.quote(out), capture=True))
     for word, value in (("host", ["localhost"]), ("links", ["lo"]), ("network", ["none"]),
                         ("end", [""])):
         if facts.get(word) != value:
@@ -686,7 +701,8 @@ def case_cc(m):
     said, status = build(m, "cc")
     if status:
         raise Failed("cc: status %d: %s" % (status, said[-1500:]))
-    want(m.checked("cat %s/report" % said.strip().splitlines()[-1]), "^status 42$", "cc")
+    want(m.checked("cat %s/report" % shlex.quote(built_path(said)), capture=True),
+         "^status 42$", "cc")
 
 
 def case_space(m):
@@ -697,7 +713,7 @@ def case_space(m):
     m.login()
     catalogue = "nix registry add catalogue path:$(readlink -f /etc/rach2-test/catalogue-%d)"
     m.as_user("test", catalogue % 1 + " && rach2-profile add catalogue#greet")
-    want(m.as_user("test", "greet"), "^greet 1$", "the first catalogue")
+    want(m.as_user("test", "greet", capture=True), "^greet 1$", "the first catalogue")
     m.as_user("test", catalogue % 2)
     asked = len(m.cache.asked)
     for what in ("add nixpkgs#figlet", "add " + m.path("tree"), "upgrade greet"):
@@ -708,9 +724,9 @@ def case_space(m):
              r"; [0-9]+ files, [0-9]+ free: refused", what)
     if [a for a in m.cache.asked[asked:] if "/nar/" in a]:
         raise Failed("a refused install downloaded %s" % m.cache.asked[asked:])
-    want(m.as_user("test", "greet"), "^greet 1$", "greet after the refused update")
+    want(m.as_user("test", "greet", capture=True), "^greet 1$", "greet after the refused update")
     m.as_user("test", "rach2-profile upgrade --all")
-    want(m.as_user("test", "greet"), "^greet 2$", "the update")
+    want(m.as_user("test", "greet", capture=True), "^greet 2$", "the update")
     want(m.as_user("test", "rach2-profile check nixpkgs#figlet"),
          r"(?m)MiB free; [0-9]+ files, [0-9]+ free$", "the check")
     m.as_user("test", "rach2-profile add nixpkgs#figlet")

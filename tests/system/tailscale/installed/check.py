@@ -134,7 +134,7 @@ def denial(machine, node):
     """Return a command that waits for tailscaled's record of its filter
     dropping a TCP packet of the denied peer to port 22 of the node, the
     address the tailnet dials, among the records after this call."""
-    status = json.loads(machine.do("tailscale status --json; echo"))
+    status = json.loads(machine.reply("tailscale status --json"))
     sources = [address for peer in (status.get("Peer") or {}).values()
                if peer.get("HostName") == "denied" for address in peer.get("TailscaleIPs") or ()]
     require(sources, f"the node has no address of the denied peer: {status.get('Peer')}")
@@ -218,7 +218,7 @@ def check(machine, work):
     boot_cmd = "cat /proc/sys/kernel/random/boot_id"
     remote = [*ssh, "-p", str(allowed), "root@127.0.0.1", boot_cmd]
     boot = boot_id(output(*remote), "SSH")
-    require(boot_id(machine.do(boot_cmd), "the console") == boot, "SSH read another boot ID")
+    require(boot_id(machine.reply(boot_cmd), "the console") == boot, "SSH read another boot ID")
     print("tailscale-installed: SSH from the allowed peer", flush=True)
     if not machine.direct:
         dropped = denial(machine, node)
@@ -250,7 +250,7 @@ def check(machine, work):
     ready(machine, peer)
     reboot = boot_id(output(*remote), "SSH after the reboot")
     require(reboot != boot, "SSH read the boot ID of the boot before")
-    require(boot_id(machine.do(boot_cmd), "the console after the reboot") == reboot,
+    require(boot_id(machine.reply(boot_cmd), "the console after the reboot") == reboot,
             "SSH read another boot ID after the reboot")
     require(output(TAILNET, "ask", str(admin), "/nodes") == node, "the node identity changed on reboot")
     machine.do("printf 'nameserver 127.0.0.1\\n' | resolvconf -m 0 -a test-site; systemctl stop tailscaled")
