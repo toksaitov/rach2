@@ -903,11 +903,12 @@ static void commit_flip(struct req *r, const char *what)
 }
 
 /** Equal frames give equal CRCs, a change changes it, and the gamma table,
- * rotations and formats reach the frame. */
+ * rotations and formats reach the frame. A composer that enters a frame's
+ * CRC after the next vblank counts its pass in `crc_late` once. */
 static void row_crc(void)
 {
     struct req r;
-    uint32_t crc_a, crc_b, f1, f2, x, e[3];
+    uint32_t crc_a, crc_b, f1, f2, x, e[3], late = v->crc_late;
     char line[64];
     int i;
 
@@ -915,6 +916,7 @@ static void row_crc(void)
     crc_a = next_crc(&f1);
     crc_first = crc_a;
     CHECK(next_crc(&f2) == crc_a && f2 == f1 + 1, "equal frames, equal CRCs, the next frame");
+    CHECK(v->crc_late == late, "a CRC entered before the next vblank is not late");
     want_primary(1, 0);
     want_cursor(100, 50, 0);
     CHECK(crc_a == want_crc(), "the frame still the one expected");
@@ -932,6 +934,7 @@ static void row_crc(void)
     }
     CHECK(e[0] == f2 + 1 && e[1] == f2 + 2 && e[2] == f2 + 3 && !drm_crtc_crc_ready(&v->crtc),
           "a composer three frames behind enters each of them");
+    CHECK(v->crc_late == late + 1, "and counts its pass late once, though the last is on time");
 
     k_memset(&r, 0, sizeof(r));
     req_add(&r, &primary->base, mc->prop_fb_id, fb_b);
