@@ -1586,6 +1586,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "ip6link",
+          "checks": "tests/host/ip6link_hosttest.c carries the card an IPv6 datagram of this machine's to itself is about from ip6_tx_opts with IP6_TXF_LINK onto the loopback backlog, and from ip6_loop_rx to ip6_rx_link while the datagram is delivered, under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "tcp_icmp",
           "checks": "tests/host/tcp_icmp_hosttest.c ends an open in SYN_SENT on an ICMP error about its SYN, with the error, and only records one about data in flight on an established connection, over IPv4 and IPv6, under ASan and UBSan and exits 0",
           "source": "scenario"
@@ -1952,7 +1957,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 379
+          "limit": 380
         }
       ],
       "bounds": {
