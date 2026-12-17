@@ -223,8 +223,10 @@ static int fastping(struct etude_case *c)
  * address, 10.0.2.15, which QEMU's user network leases, which must print the
  * source in its first line and get the reply; and by a name and an address the
  * machine does not have, each of which must print BusyBox's diagnostic and
- * exit 1. Each row prints its count of the lines it requires after its own
- * name, so that the echo of the command typed cannot match it.
+ * exit 1: for the address, the refusal of IP_MULTICAST_IF, which names the
+ * card that holds it, as on Linux. Each row prints its count of the lines it
+ * requires after its own name, so that the echo of the command typed cannot
+ * match it.
  */
 static int bindping(struct etude_case *c)
 {
@@ -244,7 +246,7 @@ static int bindping(struct etude_case *c)
          "bind-nodevice: 2", "no-device"},
         {"test", "test-password", "$ ", "no-address",
          "{ ping -c 1 -I 10.0.2.99 10.0.2.2 2>&1; echo status $?; } | grep -c -x "
-         "-e 'ping: bind: Address not available' -e 'status 1' | "
+         "-e \"ping: can't set multicast source interface\" -e 'status 1' | "
          "sed 's/^/bind-noaddress: /'\r",
          "bind-noaddress: 2", "no-address"}};
     struct etude_case_machine *m;

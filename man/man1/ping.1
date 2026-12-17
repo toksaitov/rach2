@@ -1,4 +1,4 @@
-.Dd November 6, 2026
+.Dd December 17, 2026
 .Dt PING 1
 .Os
 .Sh NAME
@@ -223,8 +223,18 @@ The host is neither an address nor a name the files or DNS answer for, or
 the argument of
 .Fl I
 is neither an address nor the name of an interface.
+.It Ql ping: can't set multicast source interface
+The IPv4 address of
+.Fl I
+is not one of this machine's: the kernel refuses it as the source of the
+requests to a group,
+.Dv IP_MULTICAST_IF
+.Pq Xr setsockopt 2 ,
+which
+.Nm
+sets before it binds the socket.
 .It Ql ping: bind: Address not available
-The address of
+The IPv6 address of
 .Fl I
 is not one of this machine's.
 .It Ql ping: sendto: MESSAGE

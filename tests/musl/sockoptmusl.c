@@ -10,15 +10,22 @@
  * TCP_MAXSEG 536 and SO_SNDBUF 16384.
  *
  * `refusals`: UDP_SEGMENT and UDP_GRO, set and get,
- * IP_MULTICAST_TTL, SO_DONTROUTE, TCP_NODELAY on a UDP socket, SO_REUSEPORT
- * on a TCP one, a set of TCP_MAXSEG and a get of SO_RCVBUFFORCE are
- * ENOPROTOOPT; a sendmsg with a UDP_SEGMENT control message is EINVAL, a
- * time limit of 1000000 microseconds EDOM, and IP_TTL 0 EINVAL.
+ * IP_FREEBIND, IP_ADD_MEMBERSHIP, SO_DONTROUTE, TCP_NODELAY on a UDP
+ * socket, SO_REUSEPORT on a TCP one, a set of TCP_MAXSEG and a get of
+ * SO_RCVBUFFORCE are ENOPROTOOPT; a sendmsg with a UDP_SEGMENT control
+ * message is EINVAL, a time limit of 1000000 microseconds EDOM, and IP_TTL 0
+ * EINVAL.
  *
  * `readback`: SO_SNDBUF 1000 reads 4608 and SO_RCVBUF 100000 reads 200000;
  * IP_TOS 0x10 reads back, in one byte when asked for one, and sets
- * SO_PRIORITY 6; IP_TTL 7 reads back and -1 gives back 64; SO_RCVTIMEO,
- * SO_LINGER, SO_REUSEPORT, TCP_NODELAY and TCP_CORK read back as set.
+ * SO_PRIORITY 6; IP_TTL 7 reads back and -1 gives back 64; IP_MULTICAST_TTL
+ * reads 1, 5 reads back, -1 gives back 1 and 256 and a TCP socket's are
+ * EINVAL; IP_MULTICAST_LOOP reads 1 and 0 reads back; IP_MULTICAST_IF reads
+ * 0.0.0.0, 127.0.0.1 reads back, as the struct in_addr and as the struct
+ * sockaddr_in BusyBox's ping passes, an address no interface has is
+ * EADDRNOTAVAIL, an ip_mreqn of neither index nor address undoes it, and a
+ * TCP socket's is EINVAL; SO_RCVTIMEO, SO_LINGER, SO_REUSEPORT, TCP_NODELAY
+ * and TCP_CORK read back as set.
  *
  * `rcvtimeo`: a receive on an empty UDP socket with SO_RCVTIMEO of 0.2 s is
  * EAGAIN.
@@ -50,7 +57,11 @@
  * 100.101.102.103, 100.101.102.103), IP_TTL 33 and IP_TOS 0x20, and one to
  * a socket bound to the tailnet address alone with the same. `reply-tun`:
  * the wildcard socket's answer with IP_PKTINFO, IP_TTL 5 and IP_TOS 0x28
- * leaves by the TUN from 100.101.102.103 with TTL 5 and TOS 0x28.
+ * leaves by the TUN from 100.101.102.103 with TTL 5 and TOS 0x28; and a
+ * datagram to the group 239.1.2.3 from a socket whose IP_MULTICAST_IF names
+ * the TUN by its address leaves by it from 100.101.102.103 with TTL 1, and
+ * one whose IP_MULTICAST_IF names it by its index with IP_MULTICAST_TTL 4
+ * from the same with TTL 4.
  *
  * `mark-readback`: as root, SO_MARK 0x80000 reads back on a UDP, a TCP and
  * an IPv6 UDP socket. `mark-lookup`: under a rule that makes the mark
@@ -327,7 +338,11 @@ static int refusals(void)
 {
     int u = socket(AF_INET, SOCK_DGRAM, 0), t = socket(AF_INET, SOCK_STREAM, 0);
     struct timeval tv = {0, 1000000};
+    struct ip_mreqn mreq;
     struct sockaddr_in to;
+
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.imr_multiaddr.s_addr = htonl(0xef010203);
 
     if (u < 0 || t < 0) {
         return fail("refusals: socket");
@@ -337,8 +352,9 @@ static int refusals(void)
         !get_refused(u, SOL_UDP, UDP_SEGMENT_OPT) || !get_refused(u, SOL_UDP, UDP_GRO_OPT)) {
         return fail("refusals: UDP_SEGMENT or UDP_GRO");
     }
-    if (seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 2) != ENOPROTOOPT ||
-        seti(u, SOL_SOCKET, SO_DONTROUTE, 1) != ENOPROTOOPT ||
+    if (seti(u, IPPROTO_IP, IP_FREEBIND, 1) != ENOPROTOOPT ||
+        setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) == 0 ||
+        errno != ENOPROTOOPT || seti(u, SOL_SOCKET, SO_DONTROUTE, 1) != ENOPROTOOPT ||
         seti(u, IPPROTO_TCP, TCP_NODELAY, 1) != ENOPROTOOPT ||
         !get_refused(u, SOL_SOCKET, SO_RCVBUFFORCE)) {
         return fail("refusals: an option not carried out was taken");
@@ -361,8 +377,69 @@ static int refusals(void)
     return 0;
 }
 
-/** The checks of `readback` on the UDP socket `u`: the buffers, IP_TOS and
- * IP_TTL. 0, or 1 after `fail`. */
+/** The source IP_MULTICAST_IF of `fd` reads back, in network order, or
+ * INADDR_NONE when the read fails or gives another length. */
+static in_addr_t group_source(int fd)
+{
+    struct in_addr a;
+    socklen_t len = sizeof(a);
+
+    return getsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &a, &len) == 0 && len == sizeof(a)
+               ? a.s_addr
+               : INADDR_NONE;
+}
+
+/** The checks of `readback` of the options of sends to a group on the UDP
+ * socket `u`. 0, or 1 after `fail`. */
+static int readback_group(int u)
+{
+    int t = socket(AF_INET, SOCK_STREAM, 0);
+    in_addr_t loop = htonl(INADDR_LOOPBACK);
+    struct ip_mreqn none;
+    struct sockaddr_in sa;
+
+    if (t < 0) {
+        return fail("readback: socket");
+    }
+    if (geti(u, IPPROTO_IP, IP_MULTICAST_TTL) != 1 ||
+        seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 5) != 0 ||
+        geti(u, IPPROTO_IP, IP_MULTICAST_TTL) != 5 ||
+        seti(u, IPPROTO_IP, IP_MULTICAST_TTL, -1) != 0 ||
+        geti(u, IPPROTO_IP, IP_MULTICAST_TTL) != 1 ||
+        seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 256) != EINVAL ||
+        seti(t, IPPROTO_IP, IP_MULTICAST_TTL, 2) != EINVAL) {
+        return fail("readback: IP_MULTICAST_TTL");
+    }
+    if (geti(u, IPPROTO_IP, IP_MULTICAST_LOOP) != 1 ||
+        seti(u, IPPROTO_IP, IP_MULTICAST_LOOP, 0) != 0 ||
+        geti(u, IPPROTO_IP, IP_MULTICAST_LOOP) != 0) {
+        return fail("readback: IP_MULTICAST_LOOP");
+    }
+    address(&sa, htonl(0xc0000201), 0);
+    memset(&none, 0, sizeof(none));
+    if (group_source(u) != 0 ||
+        setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &loop, sizeof(loop)) != 0 ||
+        group_source(u) != loop ||
+        setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &none, sizeof(none)) != 0 ||
+        group_source(u) != 0) {
+        return fail("readback: IP_MULTICAST_IF by a struct in_addr");
+    }
+    if (setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &sa, sizeof(sa)) == 0 ||
+        errno != EADDRNOTAVAIL ||
+        setsockopt(t, IPPROTO_IP, IP_MULTICAST_IF, &loop, sizeof(loop)) == 0 || errno != EINVAL) {
+        return fail("readback: IP_MULTICAST_IF of no interface or on TCP was taken");
+    }
+    sa.sin_addr.s_addr = loop;
+    if (setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &sa, sizeof(sa)) != 0 ||
+        group_source(u) != loop) {
+        return fail("readback: IP_MULTICAST_IF by a struct sockaddr_in");
+    }
+    close(t);
+    return 0;
+}
+
+/** The checks of `readback` on the UDP socket `u`: the buffers, IP_TOS,
+ * IP_TTL and the options of sends to a group. 0, or 1 after `fail`. */
 static int readback_ip(int u)
 {
     socklen_t len = 1;
@@ -381,7 +458,7 @@ static int readback_ip(int u)
         seti(u, IPPROTO_IP, IP_TTL, -1) != 0 || geti(u, IPPROTO_IP, IP_TTL) != 64) {
         return fail("readback: IP_TTL");
     }
-    return 0;
+    return readback_group(u);
 }
 
 /** The row `readback`. */
@@ -1028,6 +1105,39 @@ static int tun_read(unsigned char *buf, int size, int port)
     return -1;
 }
 
+/** The checks of `reply-tun` of a send to a group by the TUN, whose
+ * address is `me`: by IP_MULTICAST_IF's address, as BusyBox's ping -I gives
+ * it, and by its index with IP_MULTICAST_TTL. 0, or 1 after `fail`. */
+static int tun_group(struct in_addr me)
+{
+    unsigned char pkt[2048];
+    in_addr_t group = htonl(0xef010203);
+    struct sockaddr_in sa;
+    struct ip_mreqn byindex;
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+
+    address(&sa, me.s_addr, 0);
+    if (u < 0 || setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &sa, sizeof(sa)) != 0 ||
+        send_to(u, group, PORT_PEER, "g", 1) != 0 || tun_read(pkt, sizeof(pkt), PORT_PEER) < 0) {
+        return fail("reply-tun: a datagram to a group did not leave by IP_MULTICAST_IF's address");
+    }
+    if (memcmp(pkt + 12, &me, 4) != 0 || memcmp(pkt + 16, &group, 4) != 0 || pkt[8] != 1) {
+        return fail("reply-tun: the group datagram's source, destination or TTL");
+    }
+    memset(&byindex, 0, sizeof(byindex));
+    byindex.imr_ifindex = tun_index;
+    if (setsockopt(u, IPPROTO_IP, IP_MULTICAST_IF, &byindex, sizeof(byindex)) != 0 ||
+        seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 4) != 0 ||
+        send_to(u, group, PORT_PEER, "g", 1) != 0 || tun_read(pkt, sizeof(pkt), PORT_PEER) < 0) {
+        return fail("reply-tun: a datagram to a group did not leave by IP_MULTICAST_IF's index");
+    }
+    if (memcmp(pkt + 12, &me, 4) != 0 || pkt[8] != 4) {
+        return fail("reply-tun: the group datagram's source or IP_MULTICAST_TTL");
+    }
+    close(u);
+    return 0;
+}
+
 /** The rows `pktinfo-tun` and `reply-tun`, on the wildcard socket `wild`. */
 static int tun_rows(int wild)
 {
@@ -1055,6 +1165,9 @@ static int tun_rows(int wild)
     }
     if (memcmp(pkt + 12, &me, 4) != 0 || pkt[8] != 5 || pkt[1] != 0x28) {
         return fail("reply-tun: the answer's source, TTL or TOS");
+    }
+    if (tun_group(me) != 0) {
+        return 1;
     }
     report_held();
     close(bound);

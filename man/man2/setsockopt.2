@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt SETSOCKOPT 2
 .Os
 .Sh NAME
@@ -319,7 +319,7 @@ Linux reads them;
 .Fn getsockopt
 gives an integer, or one byte to a caller that offered less and a value
 that fits.
-.Bl -tag -width IP_MTU_DISCOVER
+.Bl -tag -width IP_MULTICAST_LOOP
 .It Dv IP_TOS
 Set or get the type of service of the socket's IPv4 datagrams and
 segments.
@@ -399,7 +399,69 @@ takes a value of no bytes, refuses options to send with
 .Er ENOPROTOOPT ,
 and more than 40 bytes with
 .Er EINVAL .
+.It Dv IP_MULTICAST_IF
+Set the interface a UDP or raw datagram to an IPv4 group, in 224/4, leaves
+by, and its source.
+The value is read as Linux reads it: 12 bytes or more as a
+.Vt struct ip_mreqn ,
+whose
+.Fa imr_address
+and
+.Fa imr_ifindex
+are taken; 8 to 11 as a
+.Vt struct ip_mreq ,
+whose
+.Fa imr_interface
+is taken; and 4 to 7 as a
+.Vt struct in_addr .
+So a
+.Vt struct sockaddr_in
+names its address, as BusyBox's
+.Xr ping 1
+.Fl I
+passes it.
+An index names its interface, and the address, when not 0, the source;
+with no index, the address names the interface that holds it, and a
+datagram leaves from it; with neither, the choice is undone, and a datagram
+to a group leaves by its route.
+A send's
+.Dv IP_PKTINFO
+or the socket's
+.Dv SO_BINDTODEVICE
+goes before this interface, and the socket's address or the send's before
+this source.
+It fails with
+.Er EADDRNOTAVAIL
+for an index or address of no interface of the socket's network namespace,
+and with
+.Er EINVAL
+on a stream socket, for fewer than 4 bytes, or for an interface other than
+the one
+.Dv SO_BINDTODEVICE
+bound the socket to.
+.Fn getsockopt
+gives the source set, a
+.Vt struct in_addr ,
+0.0.0.0 when none was.
+.It Dv IP_MULTICAST_TTL
+Set or get the TTL of the socket's UDP and raw datagrams to an IPv4 group,
+in place of
+.Dv IP_TTL ,
+0 through 255, or \-1 for the default, 1, which keeps a datagram on the
+link.
+A stream socket fails with
+.Er EINVAL .
+.It Dv IP_MULTICAST_LOOP
+Set or get whether the socket's datagrams to an IPv4 group come back to
+this machine's members of the group, 1 by default.
+It is kept and read back; no IPv4 group can be joined here, so none comes
+back either way.
 .El
+.Pp
+A datagram to an IPv4 group leaves with no ARP and no gateway, to the
+group's station address, 01:00:5e and the group's low 23 bits.
+None is received: a datagram to a group is dropped, and a socket cannot
+join one.
 .Pp
 Every other option of the level fails with
 .Er ENOPROTOOPT :
@@ -407,7 +469,13 @@ Every other option of the level fails with
 .Dv IP_MTU ,
 .Dv IP_FREEBIND ,
 .Dv IP_TRANSPARENT ,
-and the IPv4 multicast options among them.
+.Dv IP_MULTICAST_ALL ,
+and the joins of a group,
+.Dv IP_ADD_MEMBERSHIP ,
+.Dv IP_DROP_MEMBERSHIP ,
+the source filters and
+.Dv MCAST_JOIN_GROUP
+and its kin, among them.
 .Ss IPv6 options
 The following options use
 .Dv IPPROTO_IPV6
