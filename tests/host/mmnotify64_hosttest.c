@@ -4,7 +4,7 @@
  * table entries and 64-bit addresses.
  *
  * host-deps: rach2/sys/mm/vm.c rach2/sys/mm/frame.c rach2/sys/mm/notify.c
- * host-deps: rach2/sys/mm/pressure.c
+ * host-deps: rach2/sys/mm/pressure.c rach2/sys/mm/regions.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/atomic_host.c

@@ -210,17 +210,25 @@ int mem_oom_kill_in(int (*member)(int group, const void *arg), const void *arg,
 unsigned int mem_oom_kill_all_in(int (*member)(int group, const void *arg), const void *arg);
 
 /**
- * Free the private pages of `mm`, those of every region but shared memory,
- * whose pages the memory keeps, and device memory, which is the device's,
- * as Linux's __oom_reap_task_mm frees a victim's whatever else holds the
- * space. The ranges drivers registered hear of it first (MMN_DROP), and the
+ * Free the pages of `mm` that no one else needs once its users end, as
+ * Linux's __oom_reap_task_mm frees a victim's whatever else holds the
+ * space: the private pages of every region but device memory, which is the
+ * device's, the ranges drivers registered hearing of it first (MMN_DROP);
+ * and each region of a file in memory, a memfd's, a tmpfs file's, shared
+ * anonymous memory's or a System V segment's, shared or private, is
+ * removed as munmap removes it (`regions_unmap`), so that the file's pages
+ * go once no one else has the file. Linux's reaper leaves those regions,
+ * but there swap takes such pages and here nothing does, so a reader that
+ * held the space would keep them out of the killer's sight. A shared
+ * region of a disk file stays, its pages the file cache's to give back. The
  * space backs no page again (`struct mm`'s `reaped`), so a holder that
  * touches it, or a dying thread, finds no page, as Linux's MMF_UNSTABLE
  * makes the space. The regions' lock is held to write, so that no fault
  * backs a page during the walk; with `try` it is not waited for. The
  * caller holds a user's count of `mm` and the big lock, with interrupts on
- * and its thread marked in a call (`in_syscall`). 1 when the space is
- * reaped, 0 when `try` found the lock taken.
+ * and its thread marked in a call (`in_syscall`), and releases the files of
+ * the removed regions after, holding no regions' lock (`mm_reap`). 1 when
+ * the space is reaped, 0 when `try` found the lock taken.
  */
 int mem_oom_reap(struct mm *mm, int try);
 

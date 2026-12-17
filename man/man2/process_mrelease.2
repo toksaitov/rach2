@@ -1,4 +1,4 @@
-.Dd November 14, 2026
+.Dd December 18, 2026
 .Dt PROCESS_MRELEASE 2
 .Os
 .Sh NAME
@@ -34,10 +34,17 @@ thread making the exec, does.
 Every other process that shares its address space, by
 .Dv CLONE_VM ,
 must be dying too.
-The pages of every mapping but shared memory and a device object's are
-freed, and the address space is given no page again, as Linux's
+The private pages of every mapping but a device object's are freed.
+Each mapping of a file in memory, a memfd, a tmpfs file, shared anonymous
+memory or a System V segment, is removed as
+.Xr munmap 2
+removes it, so that the file's pages are freed too unless another process
+has the file; Linux's call leaves such a mapping, whose pages it may swap
+out, and here there is no swap.
+A shared mapping of a disk file is left, its pages the file cache's.
+The address space is given no page again, as Linux's
 .Dv MMF_UNSTABLE
-marks it: a thread that touches one before it ends faults, and a read or
+marks it: a thread that touches a freed page before it ends faults, and a read or
 a write of it by another process, with
 .Xr process_vm_readv 2
 or through
@@ -72,5 +79,6 @@ names a thread that does not lead its process.
 .El
 .Sh SEE ALSO
 .Xr kill 2 ,
+.Xr munmap 2 ,
 .Xr pidfd_open 2 ,
 .Xr process_madvise 2
