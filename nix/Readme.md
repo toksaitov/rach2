@@ -107,7 +107,7 @@ The new system checks itself at each boot (`rach2-health.service`). When `rach2-
 
 `/etc/nixos` has the definition that `nixos-rebuild` builds. `configuration.nix` is the machine's own: the first boot puts it there, and nothing changes it afterwards but its administrator. To add a module, write it in `/etc/nixos` and add its path, such as `./local.nix`, to the `imports` list. The other three are the running generation's, links into the store that a release, a switch or a rollback replaces, so that a rebuild always uses the sources that came with the system: `system.nix`, the pinned definition; `release.nix`, the modules the release chose, which `configuration.nix` imports; and `rach2`, those sources. An administrator who wants other programs than the release's takes `./release.nix` out of the list and names modules such as `./rach2/nix/apps/java`. Both kinds of root keep the directory and its edits through a reboot or a switch.
 
-A release installs its own generation, without the administrator's additions, and leaves `configuration.nix` as it was; `nixos-rebuild boot && reboot` after it brings them back on the new sources.
+A release installs its own generation, without the administrator's additions, and leaves `configuration.nix` as it was; `rach2-profile system boot && reboot` after it brings them back on the new sources.
 
 As root, run `rach2-profile system build` to build the configuration without switching. To try it at the next boot or return to the generation before, run:
 
