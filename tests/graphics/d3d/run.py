@@ -30,6 +30,16 @@ VK_FAILED = r"^%s:(\d+): Test failed: "
 # test_unused_attachments_mix_and_match takes 900 s of one processor where
 # the others take a few seconds each.
 VK_LONG = ("test_unused_attachments_mix_and_match",)
+# The vkd3d part on Venus whose units start once more when Venus's ring stops,
+# and the line of Venus's driver that stops a unit for that: one wait of the
+# guest's main ring for the host has reached its 32,768th step, Mesa's eighth
+# "stuck" line, some 224 s into the wait by Mesa's sleeps, which Rach2 does
+# not shorten. The race in Mesa 26.1.6 that leaves the host's ring thread
+# asleep with commands in it (dev-log/92-apps/upstream.md) stopped this part
+# once in a full run; that wait never ends. The ring's words are not read:
+# /proc/PID/mem refuses its device mapping, on Rach2 as on Linux.
+AGAIN_ROW = "4"
+RING_STOP = b"stuck in ring seqno wait with iter at 32768\n"
 # Each running command's Popen and the log its output goes to.
 CHILDREN = {}
 # The lines of a stopped command's log that report_running() prints.
@@ -127,30 +137,33 @@ def report_traced(text):
             print("d3d: traced: " + line, file=sys.stderr, flush=True)
 
 
-def run_command(argv, env, log, stop=None, lost=()):
+def run_command(argv, env, log, stop=None, lost=(), ring=None):
     """Wait for the command itself, retaining output even if a descendant keeps it open.
 
     stop is a line and a count: the command is stopped when its output has
     had the line that many times, where Linux's run of it stalled. lost
     names the files besides the log in which LOST, Wine's word that it has
-    no desktop, stops the command too. Returns the exit, whether stop
-    stopped it and whether LOST did.
+    no desktop, stops the command too. ring is the bytes RING_STOP: when the
+    output has them, the command's threads and log tail are reported and it
+    is stopped. Returns the exit, whether stop stopped it, whether LOST did
+    and whether ring did.
     """
-    stopped = gone = False
+    stopped = gone = waited = False
     with log.open("wb") as dest:
         proc = subprocess.Popen(argv, env=env, stdout=dest,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         CHILDREN[proc] = log
         try:
-            if stop or lost:
+            if stop or lost or ring:
                 marker = stop[0].encode() if stop else None
-                pending = b""
+                pending = held = b""
                 seen = 0
                 watched = {path: 0 for path in (log,) + tuple(lost)}
                 with log.open("rb") as source:
                     while proc.poll() is None:
+                        data = source.read() if marker or ring else b""
                         if marker:
-                            pending = pending + source.read()
+                            pending = pending + data
                             seen += pending.count(marker)
                             if seen >= stop[1]:
                                 stopped = True
@@ -158,6 +171,14 @@ def run_command(argv, env, log, stop=None, lost=()):
                                 break
                             # Too short to hold a line already counted.
                             pending = pending[-(len(marker) - 1):]
+                        if ring:
+                            held = held + data
+                            if ring in held:
+                                waited = True
+                                report_running(proc, log)
+                                os.killpg(proc.pid, signal.SIGKILL)
+                                break
+                            held = held[-(len(ring) - 1):]
                         if lost and any(LOST in tail for tail in tails(watched)):
                             gone = True
                             os.killpg(proc.pid, signal.SIGKILL)
@@ -167,8 +188,8 @@ def run_command(argv, env, log, stop=None, lost=()):
             proc.wait()
             (log.with_suffix(log.suffix + ".exit.json")).write_text(
                 json.dumps({"pid": proc.pid, "exit": proc.returncode,
-                            "progress": stopped, "lost": gone}) + "\n")
-            return proc.returncode, stopped, gone
+                            "progress": stopped, "lost": gone, "ring": waited}) + "\n")
+            return proc.returncode, stopped, gone, waited
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -211,7 +232,7 @@ def run_proton(argv, env, log, out, work, stop=None):
         # the file then holds is this launch's.
         if steam.exists():
             steam.unlink()
-        rc, stopped, gone = run_command(argv, env, log, stop, (steam,))
+        rc, stopped, gone, _ = run_command(argv, env, log, stop, (steam,))
         if not gone:
             return rc, stopped
         print("d3d: desktop: lost on try %d; explorer.exe was late" % attempt, flush=True)
@@ -361,7 +382,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     if family == "private" and row == "files":
         # /tmp is a tmpfs, as /dev/shm is; /var/tmp is on the root's ext2.
-        status, _, _ = run_command([str(HERE / "privatefilemusl"), "/var/tmp"],
+        status, _, _, _ = run_command([str(HERE / "privatefilemusl"), "/var/tmp"],
                                    os.environ.copy(), out / "private.log")
         for line in (out / "private.log").read_text(errors="replace").splitlines():
             if not line.startswith("@etude "):
@@ -564,6 +585,10 @@ def main():
             lock = threading.Lock()
             began = time.monotonic()
             ended_units = []
+            # The units Venus's ring stopped, of which the first alone starts
+            # again; AGAIN_ROW's alone are watched.
+            ring_stops = []
+            ring = RING_STOP if adapter == "venus" and row == AGAIN_ROW and not record else None
             print("d3d: units: %d" % len(names), flush=True)
             def report(name, result):
                 with lock:
@@ -580,7 +605,35 @@ def main():
                 start = round(time.monotonic() - began, 3)
                 with lock:
                     print("d3d: begin: %s %.3f" % (name, start), flush=True)
-                rc, stopped, _ = run_command([str(HERE / "vkd3d/d3d12")], unit_env, out / (name + ".log"), stop)
+                log = out / (name + ".log")
+                rc, stopped, _, waited = run_command([str(HERE / "vkd3d/d3d12")], unit_env, log, stop, ring=ring)
+                again = None
+                if waited:
+                    with lock:
+                        ring_stops.append(name)
+                        first = len(ring_stops) == 1
+                    at = round(time.monotonic() - began, 3)
+                    if first:
+                        # The first run's log stays beside the second's.
+                        shutil.copy(log, log.with_suffix(".again.log"))
+                        again = {"ring_stop_s": at}
+                        line = ("d3d: again: %s: Venus's ring seqno wait reached step 32768 at %.3f s,"
+                                " the run's first ring stop; the unit starts again" % (name, at))
+                        print(line, flush=True)
+                        print(line, file=sys.stderr, flush=True)
+                        rc, stopped, _, waited = run_command([str(HERE / "vkd3d/d3d12")], unit_env, log, stop,
+                                                             ring=ring)
+                        if waited:
+                            with lock:
+                                ring_stops.append(name)
+                            at = round(time.monotonic() - began, 3)
+                    if waited:
+                        with lock:
+                            stops = len(ring_stops)
+                        line = ("d3d: ring stop: %s: Venus's ring seqno wait reached step 32768 at %.3f s,"
+                                " the run's stop %d of this kind; the unit fails" % (name, at, stops))
+                        print(line, flush=True)
+                        print(line, file=sys.stderr, flush=True)
                 times = {"begin_s": start, "end_s": round(time.monotonic() - began, 3)}
                 text = (out / (name + ".log")).read_text(errors="replace")
                 counts = summaries(text, VK_SUMMARY)
@@ -611,12 +664,22 @@ def main():
                                     name + " end" in text and rc in (0, 1) and count and
                                     counts[0] >= expected["min_checks"] and
                                     counts[3] <= expected["max_skipped"] and (rc == 0) == (counts[1] == 0))
-                result = {"exit": rc, "summary": counts, "linux_flake": flake, "progress": stopped, "matched": matched}
+                result = {"exit": rc, "summary": counts, "linux_flake": flake, "progress": stopped,
+                          "matched": matched and not waited}
+                if again:
+                    result["again"] = again
+                if waited:
+                    result["ring_stop"] = True
                 result.update(times)
                 report(name, result)
                 return name, result
             with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
                 results.update(pool.map(unit, names))
+            restarted = [n for n, r in results.items() if "again" in r]
+            if restarted:
+                # Not a clean pass: the record counts these lines.
+                print("d3d: again: %d started again after Venus's ring stopped: %s" % (
+                    len(restarted), " ".join(restarted)), flush=True)
         else:
             raise RuntimeError("unknown family")
         (out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
