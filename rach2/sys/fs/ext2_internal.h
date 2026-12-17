@@ -860,6 +860,7 @@ int ext2_writeback_copy(struct ext2_mount *em, uint32_t block, uint32_t at, void
                         int into);
 int ext2_batch_pending(const struct ext2_mount *em);
 int ext2_writeback_holds(const struct ext2_mount *em, const struct ext2_node *n);
+int ext2_writeback_publish_data(struct ext2_mount *em, const struct ext2_node *n);
 int ext2_writeback_keeps(struct ext2_mount *em, const struct ext2_node *n);
 int ext2_writeback_error(struct ext2_mount *em, int rc);
 int ext2_writeback_drain(struct ext2_mount *em);

@@ -43,6 +43,7 @@
 #include "../mm/filemap.h"
 
 #include "../fs/bcache.h"
+#include "../fs/ext2.h"
 #include "../fs/fd.h"
 #include "../fs/krffsmount.h"
 #include "../fs/vfs.h"
@@ -384,7 +385,7 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
 }
 
 /**
- * Sync the file, in the call; `request` is always NULL for this device. The
+ * Sync the file's data and its map, in the call; `request` is always NULL. The
  * device is marked flushed only when no write was answered while the sync
  * slept, since the sync may not have covered it.
  */
@@ -399,7 +400,11 @@ static int loop_flush(block_device_t *device, struct block_request *request)
         return -EIO;
     }
     big = loop_fs_enter(f.mnt, 0);
-    rc = vfs_fsync(f.mnt, f.handle, &loop->wb_seen);
+    if (vfs_mount_base(f.mnt)->type == &vfs_ext2_type) {
+        rc = vfs_fdatasync(f.mnt, f.handle, &loop->wb_seen);
+    } else {
+        rc = vfs_fsync(f.mnt, f.handle, &loop->wb_seen);
+    }
     loop_fs_exit(big);
     loop_end(loop, &f, 0, rc == 0);
     return rc == 0 ? 0 : -EIO;

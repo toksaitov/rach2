@@ -791,6 +791,47 @@ static void drain_mark(struct bbuf *b, const struct ext2_image *im)
     }
 }
 
+/**
+ * Publish the batch's data for a file whose block map is on the medium.
+ * The caller holds the node lock and has checked its dependencies. The
+ * batch lock keeps the images across the copy. Leave them available to
+ * reads and later writes, and leave the inode times to the ordinary
+ * drain. Returns 0 or the error of a failed cache fill.
+ */
+int ext2_writeback_publish_data(struct ext2_mount *em, const struct ext2_node *n)
+{
+    struct ext2_writeback *wb = em->wb;
+    uint32_t flags;
+    int i, pending, rc = 0;
+
+    flags = spin_lock_irqsave(&wb->lock);
+    pending = ext2_writeback_holds(em, n);
+    spin_unlock_irqrestore(&wb->lock, flags);
+    if (!pending) {
+        return 0;
+    }
+    ext2_batch_lock(em);
+    for (i = 0; i < wb->datas; i++) {
+        struct ext2_image *im = &wb->data[i];
+        struct bbuf *b;
+
+        if (!im->dirty || im->owner != n->ino) {
+            continue;
+        }
+        b = bcache_get_blank(em->dev, im->block);
+        if (!b) {
+            rc = -EIO;
+            break;
+        }
+        k_memcpy(b->data, im->data, BCACHE_BLOCK_BYTES);
+        drain_mark(b, im);
+        im->dirty = 0;
+        bcache_release(b);
+    }
+    ext2_batch_unlock(em);
+    return rc;
+}
+
 /** The group whose block bitmap is the block of the image `im` of the
  * allocation stage, or `em->groups` for an image of another block, such as
  * a descriptor block. A group's bitmap lies in the group, as the mount

@@ -290,6 +290,15 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     return sync_error;
 }
 
+/* This fixture has no ext2 mount. */
+const struct vfs_type vfs_ext2_type = {0};
+
+/** The model gives both sync operations the same answer. */
+int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
+{
+    return vfs_fsync(mnt, handle, seen);
+}
+
 /** Report whether a shared mapping has the file's pages in memory. */
 int filemap_disk_shared_mapped(const struct vfs_mount *mnt, uint64_t ino)
 {

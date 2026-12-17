@@ -4,6 +4,7 @@
  */
 
 #include "ext2_internal.h"
+#include "../block/loop.h"
 
 /** The `open` of `vfs_ops`: hold the node once more and return its handle.
  * A directory gets a handle of its own with its cursor yet to be read.
@@ -1608,6 +1609,42 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
 }
 
 /**
+ * Sync overwrites of an attached image whose size and block map are
+ * durable. The file lock excludes new writes and map changes. A write
+ * that allocated blocks lists its shared allocation metadata before the
+ * batch publishes the pointers. A concurrent sync keeps that dependency
+ * visible until its writes finish. An inode store or a lost list also
+ * requires the ordinary ordered sync.
+ *
+ * Return 1 for the ordinary path, 0 after writing the image's data, or a
+ * negative errno. The VFS flushes the backing device on success and reports
+ * errors through the attachment's cursor.
+ */
+static int loop_data_sync(struct ext2_mount *em, struct ext2_node *n)
+{
+    uint32_t flags;
+    int ready, rc = 1;
+
+    ext2_node_lock(n);
+    flags = spin_lock_irqsave(&em->share_lock);
+    ready = !n->fenced && !n->unstored && !n->dirty_meta && !n->table_writing && !n->nshared &&
+            !n->shared_over && !n->unlisted && !n->writing &&
+            !(n->lost_list && (em->shared_lost || em->device_lost));
+    spin_unlock_irqrestore(&em->share_lock, flags);
+    if (ready && ext2_admits(em) && loop_backs(em->mnt, n)) {
+        rc = ext2_writeback_publish_data(em, n);
+        if (rc == 0) {
+            rc = bcache_sync_owned(em->dev, n->ino);
+        }
+        if (rc != 0) {
+            rc = ext2_writeback_error(em, rc);
+        }
+    }
+    ext2_node_unlock(n);
+    return rc;
+}
+
+/**
  * The body of `fsync` and `fdatasync`: the batch drained under `em->batch`,
  * the node stored when it has its mark (`ext2_node_write_marked`), as
  * Linux's `generic_buffers_fsync` writes a dirty inode
@@ -1640,6 +1677,12 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
     int big = ext2_big_enter();
     int rc;
 
+    if (data_only && n && !ext2_em_strict(em) && loop_backs(mnt, n)) {
+        rc = loop_data_sync(em, n);
+        if (rc <= 0) {
+            goto out;
+        }
+    }
     rc = ext2_writeback_drain(em);
     if (rc != 0) {
         rc = ext2_writeback_error(em, rc);
@@ -1651,6 +1694,7 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
     } else {
         rc = node_write_out(mnt, n, data_only);
     }
+out:
     if (rc == -EIO && n) {
         klog(KLOG_WARN, "ext2", "fsync: a write of the device failed");
         ext2_mark_error(em);
