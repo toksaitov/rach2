@@ -275,7 +275,8 @@ static void group_alloc_row(void)
     group_finish(p, handle, "and each group's bitmaps and the free counts agree");
 }
 
-/** Process A of `group_free_row`: its file truncated to nothing. */
+/** The file `t` truncated to nothing, whose few blocks' frees the mount
+ * keeps (`late_keep`). */
 static int group_truncate(void *t)
 {
     void *h = 0;
@@ -292,17 +293,20 @@ static int group_truncate(void *t)
 }
 
 /**
- * A free and an allocation in one group at once: process A truncates a
- * file whose last block lies in one bitmap byte with the block a search
- * gives next, and loads the bitmap under the group's lock to clear its
- * bits; process B, run there, makes a directory, whose block it allocates
- * past the full group, and must sleep on the lock. Without it B reads the
- * byte from the batch's image before A clears it and writes it back after,
- * setting A's freed bits again for blocks no file names.
+ * A free and an allocation in one group at once: a file is truncated whose
+ * last block lies in one bitmap byte with the block a search gives next, and
+ * the mount keeps the frees of its few blocks, their bits set, so the
+ * truncation loads no bitmap. Process A is the mount's writeback, which
+ * makes the kept frees before it drains the batch, and loads the bitmap
+ * under the group's lock to clear their bits; process B, run there, makes a
+ * directory, whose block it allocates past the full group, and must sleep
+ * on the lock. Without it B reads the byte from the batch's image before A
+ * clears it and writes it back after, setting A's freed bits again for
+ * blocks no file names.
  */
 static void group_free_row(void)
 {
-    static uint8_t data[3 * 4096];
+    static uint8_t data[8 * 4096];
     struct ext2_mount *em;
     void *t = 0, *p = 0, *handle = 0;
     uint32_t bitmap, base, first = 0, k = 1;
@@ -334,16 +338,20 @@ static void group_free_row(void)
         group_finish(p, handle, "the free row's volume");
         return;
     }
+    check(group_truncate(t) == 0 && em->lates == k && ext2_writeback_has(em, bitmap) == 2 &&
+              !bcache_cached(&dev, bitmap),
+          "a truncate keeps its frees and loads no bitmap");
     group_pause_block = bitmap;
     group_paused = 0;
     group_b_rc = -1;
     read_pause = group_turn;
     start_turns(group_second_mkdir);
-    rc = group_truncate(t);
+    rc = OPS->writeback(&mnt, ~(uint64_t)0);
     finish_turns();
     read_pause = 0;
-    check(rc == 0 && group_b_rc == 0 && group_paused,
-          "a truncate and a new directory, the second inside the first's bitmap load");
+    check(rc == 1 && em->lates == 0 && group_b_rc == 0 && group_paused,
+          "the writeback makes them beside a new directory, the second inside the first's bitmap "
+          "load");
     check(second_wait && streq(second_wait, "ext2 group"), "where it sleeps on the group's lock");
     OPS->put(&mnt, t);
     OPS->put(&mnt, group_b_dir);
