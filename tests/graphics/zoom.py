@@ -75,13 +75,14 @@ PREVIEW = (286, 42, 768, 314)
 TEST_PAGE = "https://zoom.us/test"
 GUEST = "Rach2 Test"
 MEETING = "Meeting"
+CAMERA = "/dev/video0"
 
 # The title of the window in which Zoom says that it could not join, and how
-# often the probe opens the link before such a window fails the row: Zoom
-# gives up a join by itself when a busy host is slow to read its files.
+# often the probe opens the link before such a window fails the row. Zoom
+# gave up a join so on a busy host after a minute and a half, and joined in
+# 16 seconds when the link was opened again.
 REFUSED = "Leave meeting"
 JOINS = 3
-CAMERA = "/dev/video0"
 
 # The window frames around Zoom's dialogs are labwc's: the session's default
 # configuration of it, which names the theme, the directory of the themes,
@@ -1258,7 +1259,8 @@ class Meeting(Case):
         before = None
         while True:
             self.alive()
-            pause(0.5)
+            if MEETING not in [title for title, _ in self.desk.toplevels(0.5)]:
+                raise Failed("Zoom shows no meeting whose dialogs to wait for")
             try:
                 now = Dialog(self.desk.capture())
             except Failed:
