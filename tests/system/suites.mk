@@ -1908,7 +1908,9 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # processes inside it and can move none in or out; the population events that
 # an inotify watch of cgroup.events sees; cgroup.kill, which ends the service
 # and spares its sibling; and, on a second machine, the pids, memory and cpu
-# controllers' limits and the freezer, by the counts their files give.
+# controllers' limits, a victim's pages given back while a reader of its
+# memory holds its address space, and the freezer, by the counts their files
+# give.
 # They are the cases of tests/cases/machine.cgroup2.json, and their RAM roots
 # are made below, whose /sbin/init are tests/cases/machine/cgroup2_guest.c and
 # tests/system/limits/check.c.
@@ -2012,7 +2014,8 @@ SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fu
              overlay uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/test/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/test/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
-$(ARCH_BUILD)/utils/sbin/test/cgroup2-limits-guest: tests/system/limits/check.c
+$(ARCH_BUILD)/utils/sbin/test/cgroup2-limits-guest: tests/system/limits/check.c \
+    tests/system/fuse/core/wire.h
 $(ARCH_BUILD)/utils/sbin/test/containers-guest: tests/system/containers/runtime/check.c
 $(ARCH_BUILD)/utils/sbin/test/containers-probe: tests/system/containers/runtime/probe.c
 $(ARCH_BUILD)/utils/sbin/test/devbpf-guest: tests/cases/machine/devbpf_guest.c
