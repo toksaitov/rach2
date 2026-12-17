@@ -109,6 +109,14 @@ FILES_OBJ = $(BUILD)/redirect/files.o $(BUILD)/redirect/cache.o $(BUILD)/redirec
 $(BUILD)/redirect/files.o: CFLAGS += $(shell $(PKG_CONFIG) --cflags fuse3)
 $(BUILD)/rdp-files: $(FILES_OBJ) $(BUILD)/session/proto.o
 	$(CC) -o $@ $^ $(shell $(PKG_CONFIG) --libs fuse3) -lpthread
+
+.PHONY: lost-write-case
+lost-write-case: $(BUILD)/lost-write-case
+	$<
+
+$(BUILD)/redirect/lost-write-case.o: CFLAGS += $(shell $(PKG_CONFIG) --cflags fuse3)
+$(BUILD)/lost-write-case: $(BUILD)/redirect/lost-write-case.o $(filter-out $(BUILD)/redirect/files.o,$(FILES_OBJ)) $(BUILD)/session/proto.o
+	$(CC) -o $@ $^ $(shell $(PKG_CONFIG) --libs fuse3) -lpthread
 endif
 ifeq ($(shell $(PKG_CONFIG) --exists libpng && echo yes),yes)
 $(BUILD)/channels/image.o: CFLAGS += -DRDP_HAVE_PNG $(shell $(PKG_CONFIG) --cflags libpng)

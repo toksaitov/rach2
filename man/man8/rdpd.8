@@ -159,6 +159,10 @@ both mounted through FUSE by the user's own process
 .Nm rdp-files ,
 and seen by that user alone.
 They are there while the connection is.
+An unanswered write or truncate to a client drive fails with
+.Er EIO .
+The client may still apply the change, so further writes and truncates on
+that drive fail until the client reconnects.
 .Pp
 Run as root,
 .Nm
