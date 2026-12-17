@@ -79,7 +79,9 @@ struct paste {
 struct drive {
     struct drive *next;
     uint32_t id;
-    char name[256];
+    char name[256]; /* empty after removal */
+    int writing;    /* a write or truncate holds this entry */
+    int lost;       /* an unanswered change may still reach the client */
 };
 
 /** What a path in the file system names. */
@@ -100,7 +102,6 @@ struct open_file {
     int users;     /* the handles that write it */
     uint64_t size; /* its length, as the writes here left it */
     char *path;    /* NULL once it has no name here */
-    unsigned lost; /* writes since the last listing whose outcome went unheard */
 };
 
 /** An open file: of a drive, or of a list. */
@@ -122,6 +123,7 @@ struct job {
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t answered; /* an answer came, or a part of one */
+static pthread_cond_t write_done = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
 static struct ask *asks;
 static uint32_t next_id = 1;
@@ -242,9 +244,65 @@ static struct drive *find_drive(const char *name, size_t len)
     struct drive *d;
 
     for (d = drives; d; d = d->next)
-        if (strlen(d->name) == len && memcmp(d->name, name, len) == 0)
+        if (d->name[0] && strlen(d->name) == len && memcmp(d->name, name, len) == 0)
             return d;
     return NULL;
+}
+
+/** Find the link to a drive by its client ID, with the lock held. */
+static struct drive **drive_link(uint32_t id)
+{
+    struct drive **p;
+
+    for (p = &drives; *p && (*p)->id != id; p = &(*p)->next)
+        ;
+    return p;
+}
+
+/** Drop a removed drive once it has no writer or unanswered change. */
+static void forget_drive(struct drive **p)
+{
+    struct drive *d = *p;
+
+    if (d && !d->name[0] && !d->writing && !d->lost) {
+        *p = d->next;
+        free(d);
+    }
+}
+
+/**
+ * Reserve the drive for a write or truncate. Return its entry through *out,
+ * held until end_write(), or -errno. An unanswered change blocks further
+ * writes even after close or rename, since names do not identify client
+ * files and a directory listing can precede a late write.
+ */
+static int begin_write(uint32_t id, struct drive **out)
+{
+    struct drive *d;
+    int err = 0;
+
+    pthread_mutex_lock(&lock);
+    while ((d = *drive_link(id)) && d->name[0] && !d->lost && d->writing)
+        pthread_cond_wait(&write_done, &lock);
+    if (!d || !d->name[0])
+        err = -ENODEV;
+    else if (d->lost)
+        err = -EIO;
+    else {
+        d->writing = 1;
+        *out = d;
+    }
+    pthread_mutex_unlock(&lock);
+    return err;
+}
+
+/** Release the drive with its outcome, with the lock held. */
+static void end_write(struct drive *d, int lost)
+{
+    d->lost = lost;
+    d->writing = 0;
+    forget_drive(drive_link(d->id));
+    pthread_cond_broadcast(&write_done);
 }
 
 /** Find a complete list by its number, with the lock held. */
@@ -446,20 +504,20 @@ static void rename_open(uint32_t drive, const char *from, const char *to)
  * The attributes of a file of a drive. The client's list may lag behind what
  * was written, and a shorter length would have the next append overwrite it,
  * so a file open for writing here is as long as its writes left it. After a
- * write whose outcome went unheard, the client may have written more: the
- * length is then the longer of that and a listing made now, and the look
- * fails when the listing does.
+ * change whose outcome went unheard, read the directory again and report
+ * the larger of its length and the acknowledged writes.
  */
 static int stat_drive(const struct place *at, struct stat *st)
 {
     struct cache_entry e;
     struct open_file *f;
-    unsigned lost;
+    struct drive *d;
+    int lost;
     int err;
 
     pthread_mutex_lock(&lock);
-    f = find_open(at->id, at->rest);
-    lost = f ? f->lost : 0;
+    d = *drive_link(at->id);
+    lost = d && d->lost;
     pthread_mutex_unlock(&lock);
     if (lost)
         cache_forget(at->id, at->rest);
@@ -468,12 +526,7 @@ static int stat_drive(const struct place *at, struct stat *st)
         return err;
     pthread_mutex_lock(&lock);
     f = find_open(at->id, at->rest);
-    if (f && lost && f->lost >= lost) {
-        f->lost -= lost;
-        if (f->size < e.size)
-            f->size = e.size;
-    }
-    if (f)
+    if (f && (!lost || f->size > e.size))
         e.size = f->size;
     pthread_mutex_unlock(&lock);
     fill_stat(st, e.dir, e.readonly && !e.dir, e.size, e.mtime_ns);
@@ -565,7 +618,8 @@ static int files_readdir(const char *path, void *buf, fuse_fill_dir_t fill, off_
     pthread_mutex_lock(&lock);
     if (at.kind == DRIVES) {
         for (d = drives; d; d = d->next)
-            fill(buf, d->name, NULL, 0, 0);
+            if (d->name[0])
+                fill(buf, d->name, NULL, 0, 0);
     } else if (at.kind == CLIPBOARD) {
         for (p = pastes; p; p = p->next) {
             snprintf(name, sizeof(name), "%u", p->id);
@@ -766,9 +820,9 @@ static int transfer(const struct handle *h, uint32_t op, char *in, const char *o
         r = finish_ask_as(a[first], &value, NULL, &data, &len, &unknown);
         if (out) {
             len = (size_t)value;
-            lost |= r && unknown;
+            lost |= (r && unknown) || (!r && value > want[first]);
         }
-        if (!r && len > want[first])
+        if (!r && (lost || len > want[first]))
             r = -EIO;
         if (!ended && !r) {
             if (in)
@@ -809,29 +863,31 @@ static int files_read(const char *path, char *buf, size_t size, off_t offset,
  * fewer when the client refused a piece, or -errno when it refused the first.
  * A write whose piece went unanswered returns -EIO, whatever the pieces
  * before it wrote, since the client may still apply that one: the file keeps
- * the length those pieces reached, and its next look asks the client for
- * the rest (stat_drive).
+ * the length those pieces reached, and the drive refuses further writes.
  */
 static int files_write(const char *path, const char *buf, size_t size, off_t offset,
                        struct fuse_file_info *fi)
 {
     const struct handle *h = (const struct handle *)(uintptr_t)fi->fh;
-    int lost = 0;
-    int n = transfer(h, RDP_FILE_WRITE, NULL, buf, size, (uint64_t)offset, &lost);
-    uint64_t end = (uint64_t)offset + (uint64_t)(n > 0 ? n : 0);
     struct open_file *f = h->file;
+    struct drive *d;
+    int lost = 0, n;
+    uint64_t end;
 
     (void)path;
-    if ((n <= 0 && !lost) || !f)
-        return lost ? -EIO : n;
+    n = begin_write(h->at.id, &d);
+    if (n)
+        return n;
+    n = transfer(h, RDP_FILE_WRITE, NULL, buf, size, (uint64_t)offset, &lost);
+    end = (uint64_t)offset + (uint64_t)(n > 0 ? n : 0);
     pthread_mutex_lock(&lock);
-    if (n > 0 && f->size < end)
-        f->size = end;
-    f->lost += lost;
-    if (f->path && n > 0)
-        cache_grow(f->drive, f->path, end);
-    if (f->path && lost)
-        cache_forget(f->drive, f->path);
+    if (f && n > 0) {
+        if (f->size < end)
+            f->size = end;
+        if (f->path)
+            cache_grow(f->drive, f->path, end);
+    }
+    end_write(d, lost);
     pthread_mutex_unlock(&lock);
     return lost ? -EIO : n;
 }
@@ -844,23 +900,33 @@ static int files_truncate(const char *path, off_t size, struct fuse_file_info *f
 {
     struct rdp_file_ask q = {.op = RDP_FILE_SIZE, .size = (uint64_t)size};
     struct open_file *f;
+    struct drive *d;
+    struct ask *a;
     struct place at;
+    int lost = 0;
     int err = locate_drive(path, &at);
 
     (void)fi;
     if (err)
         return err;
-    q.drive = at.id;
-    err = ask_path(&q, at.rest, NULL, NULL);
+    err = begin_write(at.id, &d);
     if (err)
         return err;
+    q.drive = at.id;
+    a = start_ask(&q, at.rest, strlen(at.rest) + 1);
+    if (a)
+        a->patient = 1;
+    err = finish_ask_as(a, NULL, NULL, NULL, NULL, &lost);
     pthread_mutex_lock(&lock);
-    f = find_open(at.id, at.rest);
-    if (f)
-        f->size = (uint64_t)size;
+    if (!err) {
+        f = find_open(at.id, at.rest);
+        if (f)
+            f->size = (uint64_t)size;
+        cache_size(at.id, at.rest, (uint64_t)size);
+    }
+    end_write(d, lost);
     pthread_mutex_unlock(&lock);
-    cache_size(at.id, at.rest, (uint64_t)size);
-    return 0;
+    return lost ? -EIO : err;
 }
 
 /** A time for the client, or INT64_MIN for one that stays. */
@@ -1097,7 +1163,7 @@ static void reply(uint32_t id, int error, uint64_t value, const void *data, size
 static void handle_drive(const struct rdp_file_drive *m)
 {
     struct drive *d, **p;
-    char name[sizeof(m->name)], *s;
+    char name[sizeof(m->name)], shown[sizeof(m->name)], *s;
     int n;
 
     memcpy(name, m->name, sizeof(name));
@@ -1109,20 +1175,26 @@ static void handle_drive(const struct rdp_file_drive *m)
         strcpy(name, "drive");
     cache_drop(m->id);
     pthread_mutex_lock(&lock);
-    for (p = &drives; *p && (*p)->id != m->id; p = &(*p)->next)
-        ;
-    if (*p) {
-        d = *p;
-        *p = d->next;
-        free(d);
-    }
-    if (m->present && (d = calloc(1, sizeof(*d)))) {
-        d->id = m->id;
-        snprintf(d->name, sizeof(d->name), "%s", name);
-        for (n = 2; find_drive(d->name, strlen(d->name)); n++)
-            snprintf(d->name, sizeof(d->name), "%.240s (%d)", name, n);
-        d->next = drives;
-        drives = d;
+    p = drive_link(m->id);
+    d = *p;
+    if (!m->present) {
+        if (d)
+            d->name[0] = '\0';
+        forget_drive(p);
+        pthread_cond_broadcast(&write_done);
+    } else {
+        if (!d && (d = calloc(1, sizeof(*d)))) {
+            d->id = m->id;
+            *p = d;
+        }
+        if (d) {
+            /* Exclude this entry from the search for a unique name. */
+            d->name[0] = '\0';
+            snprintf(shown, sizeof(shown), "%s", name);
+            for (n = 2; find_drive(shown, strlen(shown)); n++)
+                snprintf(shown, sizeof(shown), "%.240s (%d)", name, n);
+            snprintf(d->name, sizeof(d->name), "%s", shown);
+        }
     }
     pthread_mutex_unlock(&lock);
 }
