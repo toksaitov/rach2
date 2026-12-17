@@ -699,6 +699,19 @@ makes the host keys missing from
 Each start of either server is reported on the console as
 .Ql init: sshd: started as pid N .
 .Pp
+On a boot that starts a desktop, one whose image has
+.Pa /usr/libexec/rach2-desktop
+and whose line has no
+.Ql rach2.desktop=console ,
+.Nm
+writes its own messages, that one among them, to
+.Pa /dev/null ,
+so that no text shows between the boot's progress line and the login
+window.
+With
+.Ql rach2.loglevel=N
+on the line they go to the console.
+.Pp
 .Nm
 handles the signals sent by the BusyBox shutdown applets by ending every
 other process, saving the backlights' and the mixer's levels, and stopping
