@@ -68,10 +68,11 @@ mkdir -m 0700 "$work/run" "$work/config" "$work/home"
 chown -R "$account:" "$work" "$out" || fail "the copy could not be given to $account"
 
 # What runs inside the desktop, with labwc's DISPLAY: the program, and the
-# picture once it has drawn, while its window is still up.
+# picture once it has drawn, while its window is still up. Each wait is
+# bounded, the program by ten minutes, so that the desktop always ends.
 win=$(printf 'Z:%s/window.out' "$out" | tr / '\134')
 cat > "$work/inside" << EOF
-rach2-game --prefix '$work/prefix' '$exe' 40 '$win' > '$out/game.log' 2>&1 &
+timeout -k 10 600 rach2-game --prefix '$work/prefix' '$exe' 40 '$win' > '$out/game.log' 2>&1 &
 game=\$!
 i=0
 until grep -q '^window: draw' '$out/window.out' 2> /dev/null; do
@@ -80,7 +81,7 @@ until grep -q '^window: draw' '$out/window.out' 2> /dev/null; do
     sleep 1
 done
 sleep 5
-xfce4-screenshooter -f -s '$out/window.png' > '$out/shot.log' 2>&1
+timeout -k 5 30 xfce4-screenshooter -f -s '$out/window.png' > '$out/shot.log' 2>&1
 wait \$game
 echo "window: rach2-game exited \$?" >> '$out/game.log'
 labwc --exit

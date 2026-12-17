@@ -14,7 +14,7 @@ The prefix is `~/.local/share/rach2/games/ID`, or the directory `--prefix` names
 
 ## Results
 
-A prefix made by the GNU root's launcher and Proton, copied into an account's home on this system, ran the games suite's Direct3D 9 probe through `rach2-game`, on Rach2 in QEMU: the probe drew its triangle with WineD3D on llvmpipe and read it back correct. The first start took 24 s, with Wine's one update of the prefix (see Limits), and the next 5 s. The prefix's 1,335 links were the same after each. `window.exe` drew the same triangle in a window of its own in the account's desktop, and `window.sh` ran it as that account in a copy of the prefix, on a desktop of its own, in 57 s with the copy. [The record](../../../dev-log/92-apps/games-results.md) has the prefix's contents, the runs and pictures of the window.
+A prefix made by the GNU root's launcher and Proton, copied into an account's home on this system, ran the games suite's Direct3D 9 probe through `rach2-game`, on Rach2 in QEMU: the probe drew its triangle with WineD3D on llvmpipe and read it back correct. The first start took 24 s, with Wine's one update of the prefix (see Limits), and the next 5 s. The prefix's 1,335 links were the same after each. `window.exe` drew the same triangle in a window of its own in the account's desktop, and `window.sh` ran it as that account in a copy of the prefix, on a desktop of its own, in 57 to 85 s with the copy. [The record](../../../dev-log/92-apps/games-results.md) has the prefix's contents, the runs and pictures of the window.
 
 ## Sources and license
 
