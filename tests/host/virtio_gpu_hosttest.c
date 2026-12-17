@@ -1954,6 +1954,7 @@ static void model_reset(void)
     pci_present = 0;
     nremoved = 0;
     hotplug_events = 0;
+    registered = 0;
 }
 
 /** Bind the model's device and open a file as its master: the probe's
