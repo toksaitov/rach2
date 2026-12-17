@@ -34,6 +34,9 @@ VK_LONG = ("test_unused_attachments_mix_and_match",)
 CHILDREN = {}
 # The lines of a stopped command's log that report_running() prints.
 LOG_TAIL = 30
+# The units of each path that run with Wine's messages on their exceptions
+# and modules, which report_traced() prints.
+TRACED = {"wined3d": ("d3d11:d3d11",)}
 
 
 def report_running(proc, log):
@@ -109,6 +112,19 @@ def stall_of(expected):
     if isinstance(progress, dict):
         return progress["line"], progress["count"]
     return (STALL, 1) if progress else None
+
+
+def report_traced(text):
+    """Print to stderr what Wine said of a TRACED unit that did not match.
+
+    TEXT is the unit's log. Its loaddll lines give the address of each
+    module, and its dispatch_exception lines the code and address of each
+    exception, so that an address names a module once the guest and its
+    files are gone.
+    """
+    for line in text.splitlines():
+        if ":loaddll:" in line or ":seh:dispatch_exception " in line:
+            print("d3d: traced: " + line, file=sys.stderr, flush=True)
 
 
 def run_command(argv, env, log, stop=None, lost=()):
@@ -507,6 +523,8 @@ def main():
                 stop = stall_of(expected)
                 if record and path != "proton" and unit == "dxgi:dxgi":
                     stop = (STALL, 1)
+                if unit in TRACED.get(path, ()):
+                    env["WINEDEBUG"] += "".join(",%s_test.exe:+%s" % (exe, channel) for channel in ("seh", "loaddll"))
                 rc, stopped = run_proton(launch + ["runinprefix", str(HERE / "wine" / (exe + "_test.exe")), name],
                                          env, out / "unit.log", out, work, stop)
                 text = (out / "unit.log").read_text(errors="replace")
@@ -516,6 +534,8 @@ def main():
                         print("d3d: failure: " + line, flush=True)
                 actual = wine_result(text, rc, stopped, name, expected, record)
                 if not actual["matched"]:
+                    if unit in TRACED.get(path, ()):
+                        report_traced(text)
                     for line in text.splitlines()[-LOG_TAIL:]:
                         print("d3d: unmatched: " + line, file=sys.stderr, flush=True)
                 results[unit] = actual
