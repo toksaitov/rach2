@@ -434,7 +434,7 @@ EOF
         sh "$run/root" "$BROWSER" > "$run/dom.txt" 2> "$run/stderr.txt"
     status=$?
     set -e
-    rm -rf "$run/root"
+    rm -rf "${run:?}/root"
     echo "run: exit status $status"
     if grep -q 'script ran: 42' "$run/dom.txt"; then
         echo "run: the dumped DOM has the text the page's script wrote:"
