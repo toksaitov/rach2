@@ -132,8 +132,10 @@ docker()
     [ "$said" = inside ] || fail "docker: a container with limits said: $said"
     # shellcheck disable=SC2016 # the container's shell expands it
     said=$(command docker run --rm --mount "$store" "$image" "$bash" -c '
-        while read -r i d rest; do [ "$d" = 00000000 ] && echo "route $i"; done < /proc/net/route') ||
-        fail "docker: a container on the bridge did not run"
+        while read -r i d rest; do
+            if [ "$d" = 00000000 ]; then echo "route $i"; fi
+        done < /proc/net/route') ||
+        fail "docker: a container on the bridge did not run or read its routes"
     [ "$said" = "route eth0" ] || fail "docker: a container on the bridge has no default route by eth0: $said"
     status=0
     command docker run --rm --network none --memory 64m --memory-swap 64m --mount "$store" "$image" "$bash" \
