@@ -38,7 +38,11 @@
 # The harness ends a page after 20 s without a result, which webgl.html
 # reports as `timeout`, a status like any other, never a verdict on the run.
 # A browser that posts nothing for 120 s, six times the harness's limit, has
-# stopped: it is ended, and the page it was running is `hung`.
+# stopped: it is ended, and the page it was running is `hung`. A page with no
+# result after 60 s, and again at each doubling of that, gets a line on
+# stderr from events.py, `webgl: page INDEX URL: no result after N s, M
+# subtests, the last event S s ago`, so that a case stopped on its bound
+# names the page it was on and whether its subtests still advanced.
 #
 # OUT (.) gets the record; `failures`, events.py's lines of the subtests
 # that failed or timed out, the first 100 of each page's run, by which a

@@ -12,8 +12,13 @@ Usage:
 `wait` reads EVENTS from line FROM until a `done` event, until the process
 PID has ended, or until SILENCE seconds pass with no new line, and prints
 `done`, `ended` or `silent` with the number of lines read in all. A page
-posts a line as each page starts and ends, and a `tick` every 10 s while one
-runs, so SILENCE ends only a browser that has stopped.
+posts a line as each page starts and ends, and a `tick` with its count of
+subtests at the first subtest after 10 s, while the suite's harness ends a
+page after 20 s with no subtest, so SILENCE ends only a browser that has
+stopped. While a page of the WebGL suite runs, `wait` prints on stderr
+`webgl: page INDEX URL: no result after N s, M subtests, the last event S s
+ago` at N of 60 s and at each doubling of it, so that a run stopped from
+outside names the page it was on and whether its subtests still advanced.
 
 `pages` prints, for lines FROM to TO, one line a page of the WebGL suite,
 `INDEX STATUS PASSED FAILED SKIPPED TIMEOUTS URL`; a page that started and
@@ -54,16 +59,37 @@ def ended(pid):
     return state in ("Z", "X")
 
 
+# The first notice of a page with no result, in seconds; each later one
+# comes at twice the time of the one before.
+NOTICE = 60.0
+
+
 def wait(path, start, pid, silence):
     seen = start
     last = time.monotonic()
+    page = None
     while True:
         new, total = read(path, seen)
+        now = time.monotonic()
         if total > seen:
             seen = total
-            last = time.monotonic()
+            last = now
+            for e in new:
+                kind = e.get("kind")
+                if kind == "start":
+                    page = {"index": e.get("index"), "url": e.get("url"), "since": now,
+                            "subtests": 0, "notice": NOTICE}
+                elif kind == "result":
+                    page = None
+                elif kind == "tick" and page is not None:
+                    page["subtests"] = e.get("subtests", page["subtests"])
             if any(e.get("kind") == "done" for e in new):
                 return "done", seen
+        if page is not None and now - page["since"] >= page["notice"]:
+            print("webgl: page %s %s: no result after %d s, %s subtests, the last event %d s ago" % (
+                page["index"], page["url"], now - page["since"], page["subtests"], now - last),
+                file=sys.stderr, flush=True)
+            page["notice"] *= 2
         if ended(pid):
             _, seen = read(path)
             return "ended", seen
