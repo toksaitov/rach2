@@ -5798,8 +5798,11 @@ static int synth_read_only(const struct vfs_ref *ref, int flags)
  * again: the file's mode and owner are judged as an open of its path judges
  * them (`access_synth_ref`), on the mount the descriptor was opened through,
  * which the new description keeps. runc reads /proc/self/setgroups so,
- * through the O_PATH descriptor libpathrs opened. A descriptor or a
- * negative errno.
+ * through the O_PATH descriptor libpathrs opened. A descriptor that
+ * O_NOFOLLOW left on a /proc link, /proc/self or a descriptor's, names the
+ * link itself, which is not followed again: -ENOTDIR under O_DIRECTORY and
+ * -ELOOP otherwise, as Linux's do_open and may_open refuse a symbolic link.
+ * A descriptor or a negative errno.
  */
 static int32_t synth_path_reopen(const fd_entry_t *src, int flags)
 {
@@ -5808,6 +5811,9 @@ static int32_t synth_path_reopen(const fd_entry_t *src, int flags)
     struct vfs_ref ref;
     int32_t rc;
 
+    if (synth_is_link(&vp)) {
+        return (flags & O_DIRECTORY) ? -ENOTDIR : -ELOOP;
+    }
     ref.mnt = src->ofd->synth_mnt;
     ref.node = src->ofd->synth_node;
     rc = synth_read_only(&ref, flags);
