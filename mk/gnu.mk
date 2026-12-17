@@ -8,9 +8,10 @@
 # RACH2_ARCH (vendor/gnu/arch.sh). Each is behind a stamp. The toolchain's
 # depends on its script, fetch.sh and the toolchain's own lines of
 # sources.txt, so that pinning a port does not rebuild the compilers; the
-# ports' depends on the toolchain, build_port.sh, the recipes, fetch.sh, all
-# of sources.txt and the link GNU_LINK asks for, shared unless it says static,
-# which a file keeps.
+# ports' depends on the toolchain, build_port.sh, the recipes, the patch that
+# wpa_supplicant's takes from vendor/hostap/, fetch.sh, all of sources.txt
+# and the link GNU_LINK asks for, shared unless it says static, which a file
+# keeps.
 #
 # Each step runs through `etude build` with the layer's tree as its root
 # (`-r`): with the host's store it is built in the store, at the path of its
@@ -35,7 +36,8 @@ GNU_STEP_STAMPS = $(GNU_TOOLCHAIN_STAMP) $(GNU_PORTS_STAMP)
 GNU_RECIPES = $(wildcard vendor/gnu/ports/*.sh)
 # The sources of each stamp, which mk/gnu-image.mk also reads.
 GNU_TOOLCHAIN_SOURCES = vendor/gnu/build_toolchain.sh vendor/gnu/arch.sh vendor/gnu/fetch.sh
-GNU_PORTS_SOURCES = vendor/gnu/build_port.sh vendor/gnu/fetch.sh vendor/gnu/sources.txt $(GNU_RECIPES)
+GNU_PORTS_SOURCES = vendor/gnu/build_port.sh vendor/gnu/fetch.sh vendor/gnu/sources.txt $(GNU_RECIPES) \
+    vendor/hostap/connection-failed-rescan.patch
 
 .PHONY: gnu-toolchain gnu-ports
 gnu-toolchain: $(GNU_TOOLCHAIN_STAMP)
