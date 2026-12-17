@@ -8,11 +8,13 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/ip_tx_none.c
  *
- * The neighbour cache holds a few datagrams while it solicits a hop's
- * address. A datagram of 6000 bytes leaves a card of MTU 1500 as five
- * fragments; held one fragment to a slot, the fifth would put the first out
- * of a queue of four, and the datagram would never be put back together at
- * the far end, while the sender was told it was sent. A guest cannot show
+ * The neighbour cache holds the datagrams to a hop while it solicits the
+ * hop's address. A datagram of 6000 bytes leaves a card of MTU 1500 as five
+ * fragments; held one fragment to a slot, a few such datagrams would put
+ * the fragments of the first out of the queue, and it would never be put
+ * back together at the far end, while the sender was told it was sent. A
+ * program that opens many connections to a host that is not there must hear
+ * of each, so each has its own slot too. A guest cannot show
  * this: QEMU's user network answers a solicitation before a second fragment
  * is sent. Nor can it lower a card's MTU while a datagram is held, as a
  * virtio device bound again with a smaller limit does. So nd6.c is
@@ -46,11 +48,13 @@ static struct netdev card;
  * solicitations sent; the payload of the datagram the fragments make up,
  * put back together by offset, the bytes they carried, whether every
  * fragment had the first's identification and whether one came without M;
- * and the address-unreachable errors. */
+ * and the address-unreachable errors, with the last byte of each datagram
+ * they answer, summed. */
 static unsigned frames, longest, solicits, unreachables;
 static uint8_t whole[65536];
 static uint32_t whole_bytes, whole_id;
 static int ids_agree, saw_last;
+static uint32_t unreach_sum;
 
 /** Read the big-endian 16-bit field at `p`. */
 uint16_t read16be(const uint8_t *p)
@@ -152,11 +156,11 @@ int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t
 }
 
 /** Count an address unreachable for a held datagram. */
-void icmp6_unreach_local(const uint8_t *dgram, uint16_t len)
+void icmp6_unreach_hop(const struct netdev *out, const uint8_t *dgram, uint16_t len)
 {
-    (void)dgram;
-    (void)len;
+    CHECK(out == &card, "the error names the card the datagram was to leave by");
     unreachables++;
+    unreach_sum += dgram[len - 1];
 }
 
 /** No row receives a fragment, which alone sends an error. */
@@ -192,13 +196,13 @@ int netdev_holds6(struct netdev *nd, const uint8_t *addr)
     return 1;
 }
 
-/** A source is never asked for: the held datagram's is used. */
+/** Any source serves a solicitation sent again; the first uses the held
+ * datagram's. */
 int ip6_source(const struct netdev *out, const uint8_t *dst, uint8_t *src)
 {
     (void)out;
-    (void)dst;
-    (void)src;
-    return -1;
+    k_memcpy(src, dst, IP6_ADDR_LEN);
+    return 0;
 }
 
 /* What follows answers the calls of the parts of nd6.c no row reaches. */
@@ -415,6 +419,7 @@ uint64_t tick_div(uint64_t n, uint32_t d, uint32_t *rem)
 static void reset_record(void)
 {
     frames = longest = solicits = unreachables = 0;
+    unreach_sum = 0;
     k_memset(whole, 0, sizeof(whole));
     whole_bytes = whole_id = 0;
     ids_agree = saw_last = 0;
@@ -478,6 +483,41 @@ static void failed_row(void)
     }
     CHECK(frames == 0 && unreachables == 1,
           "a neighbour that never answers gets the held datagram one address unreachable");
+}
+
+/**
+ * Send 40 datagrams to a third cold neighbour that never answers, as a
+ * browser that opens its connections to a dead address does: one
+ * solicitation at a time goes for all of them, three in all, and each
+ * datagram is answered with an address unreachable of its own. The next
+ * datagram asks again, and leaves at the answer.
+ */
+static void failed_many_row(void)
+{
+    static const uint8_t src[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f};
+    static const uint8_t hop[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13};
+    static const uint8_t mac[6] = {0x52, 0x55, 0x0a, 0x00, 0x02, 0x13};
+    uint8_t dgram[60];
+    unsigned i;
+
+    reset_record();
+    k_memset(dgram, 0, sizeof(dgram));
+    ip6_header(dgram, src, hop, IP6_NH_TCP, 20, 64);
+    for (i = 1; i <= 40; i++) {
+        dgram[59] = (uint8_t)i;
+        ip6_emit(&card, hop, dgram, sizeof(dgram), 1500);
+    }
+    CHECK(solicits == 1 && frames == 0, "40 datagrams to one cold neighbour ask once");
+    for (i = 0; i < 8; i++) {
+        kernel_ticks += TICK_HZ;
+        nd6_tick();
+    }
+    CHECK(solicits == 3 && unreachables == 40 && unreach_sum == 40 * 41 / 2,
+          "and when it never answers each gets its own address unreachable");
+    ip6_emit(&card, hop, dgram, sizeof(dgram), 1500);
+    CHECK(solicits == 4 && frames == 0, "the next datagram asks again");
+    learn(&card, hop, mac, -1);
+    CHECK(frames == 1 && unreachables == 40, "and leaves at the answer");
 }
 
 /**
@@ -554,6 +594,7 @@ int main(void)
     kernel_ticks = 1000;
     cold_send_row();
     failed_row();
+    failed_many_row();
     mtu_falls_row();
     if (failures == 0) {
         printf("nd6hold_hosttest: PASS\n");

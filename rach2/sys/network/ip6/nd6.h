@@ -65,7 +65,7 @@
 
 /* The neighbours cached, and the datagrams that may wait for one at once. */
 #define ND6_CACHE_SIZE 32
-#define ND6_HOLD_SLOTS 4
+#define ND6_HOLD_SLOTS 64
 
 struct netdev;
 struct netdev_addr6;

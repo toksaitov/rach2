@@ -219,7 +219,9 @@ static void icmp6_too_big(struct netdev *nd, const uint8_t *msg, uint16_t len)
 /** Deliver an ICMPv6 error quoting UDP, ICMPv6 or TCP. The quote must come
  * from the address the error was sent to and include the upper-layer
  * header, after the fragment header if there is one; for TCP, its ports
- * and sequence. A Packet Too Big, which `icmp6_too_big` takes, tells TCP
+ * and sequence. The quoted addresses are in the scope of `nd`, or, off the
+ * loopback backlog, of the interface that holds `dst`, as `ip6_deliver`
+ * takes a segment's. A Packet Too Big, which `icmp6_too_big` takes, tells TCP
  * nothing, as in Linux's tcp_v6_err. */
 static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint8_t *dst,
                                const uint8_t *msg, uint16_t len)
@@ -227,7 +229,8 @@ static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint
     static const unsigned unreachable[] = {ENETUNREACH,  EACCES, EHOSTUNREACH, EHOSTUNREACH,
                                            ECONNREFUSED, EACCES, EACCES};
     const uint8_t *q = msg + 8;
-    uint32_t scope = nd ? (uint32_t)nd->index : 0;
+    struct netdev *holder = nd ? nd : netdev_owner6(dst);
+    uint32_t scope = holder ? (uint32_t)holder->index : 0;
     uint16_t off = IP6_HDR_SIZE;
     struct sock_dgram quote;
     struct net_rxerror *err = &quote.error;
@@ -281,9 +284,10 @@ static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint
     }
 }
 
-/** The error goes from the sender's own address to itself, so it takes no
- * share of the limit on errors to other hosts. */
-void icmp6_unreach_local(const uint8_t *dgram, uint16_t len)
+/** The error about a datagram of this machine's goes from the sender's own
+ * address to itself, so it takes no share of the limit on errors to other
+ * hosts; one about a datagram forwarded is held to it. */
+void icmp6_unreach_hop(const struct netdev *out, const uint8_t *dgram, uint16_t len)
 {
     uint16_t quote = len < ICMP6_QUOTE_MAX ? len : (uint16_t)ICMP6_QUOTE_MAX;
 
@@ -293,11 +297,15 @@ void icmp6_unreach_local(const uint8_t *dgram, uint16_t len)
     if (dgram[6] == IP6_NH_ICMP6 && len > IP6_HDR_SIZE && dgram[IP6_HDR_SIZE] < 128) {
         return;
     }
+    if (!netdev_owner6(dgram + 8) && !icmp6_error_allowed()) {
+        return;
+    }
     icmp6_error_buf[0] = ICMP6_DST_UNREACH;
     icmp6_error_buf[1] = ICMP6_DST_ADDR;
     write32be(icmp6_error_buf + 4, 0);
     k_memcpy(icmp6_error_buf + 8, dgram, quote);
-    icmp6_send(0, dgram + 8, 0, icmp6_error_buf, (uint16_t)(8 + quote), IP6_HOP_LIMIT_DEFAULT);
+    icmp6_send(0, dgram + 8, ip6_link_scoped(dgram + 8) ? out->index : 0, icmp6_error_buf,
+               (uint16_t)(8 + quote), IP6_HOP_LIMIT_DEFAULT);
 }
 
 /**
