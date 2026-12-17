@@ -20,7 +20,8 @@
  * What it proves: the bring-up sequence and its order, the EEPROM read
  * protocol and the register-pair preference, the rejection of an unusable
  * station address, each of the four receive checks failing on its own, ring
- * wrap in both directions, the transmit descriptor contract, the bounded
+ * wrap in both directions, the rings' lengths, a receive overflow and the
+ * ring's recovery from it, the transmit descriptor contract, the bounded
  * stall, and that a card that is not in the machine is not touched at all.
  *
  * The test exits with the number of failed checks, at most 255.
@@ -477,7 +478,7 @@ bool pci_find_nth_by_id(uint16_t vendor, uint16_t device, int nth, pci_device_t 
  * reads back is the address the driver wrote, which is what the checks
  * compare.
  */
-#define FRAME_COUNT 64
+#define FRAME_COUNT (2 + E1000_RX_RING_SIZE / 2 + E1000_TX_RING_SIZE / 2)
 static unsigned char frames[FRAME_COUNT][4096] __attribute__((aligned(4096)));
 static unsigned frames_taken;
 
@@ -528,7 +529,7 @@ static void model_tx_finish(void)
 {
     unsigned n;
 
-    for (n = 0; n < E1000_RING_SIZE; n++) {
+    for (n = 0; n < E1000_TX_RING_SIZE; n++) {
         e1000s[0].tx_ring[n].upper |= E1000_TXD_STAT_DD;
     }
 }
@@ -548,13 +549,13 @@ static void model_tx_finish(void)
  */
 static void model_tx_drain(void)
 {
-    unsigned tdt = model_reg[E1000_TDT / 4] % E1000_RING_SIZE;
+    unsigned tdt = model_reg[E1000_TDT / 4] % E1000_TX_RING_SIZE;
     unsigned guard = 0;
 
     if (model_swallow_tx) {
         return;
     }
-    while (model_tdh != tdt && guard < E1000_RING_SIZE * 2) {
+    while (model_tdh != tdt && guard < E1000_TX_RING_SIZE * 2) {
         volatile struct e1000_tx_desc *d = &e1000s[0].tx_ring[model_tdh];
         unsigned len = d->lower & 0xffffu;
         unsigned i;
@@ -566,7 +567,7 @@ static void model_tx_drain(void)
         if (model_tx_completes_after == 0) {
             d->upper |= E1000_TXD_STAT_DD;
         }
-        model_tdh = (model_tdh + 1) % E1000_RING_SIZE;
+        model_tdh = (model_tdh + 1) % E1000_TX_RING_SIZE;
         model_tx_sent++;
         guard++;
     }
@@ -598,7 +599,8 @@ static int model_deliver(const unsigned char *data, unsigned len, unsigned char 
     volatile struct e1000_rx_desc *d = &e1000s[0].rx_ring[model_rdh];
     unsigned i;
 
-    if (model_rdh == model_reg[E1000_RDT / 4] % E1000_RING_SIZE) {
+    if (model_rdh == model_reg[E1000_RDT / 4] % E1000_RX_RING_SIZE) {
+        model_reg[E1000_ICR / 4] |= E1000_INT_RXO; /* the frame is lost */
         return 0; /* the card has caught up with the driver's tail */
     }
     for (i = 0; i < len && i < E1000_RX_BUF_SIZE; i++) {
@@ -606,7 +608,7 @@ static int model_deliver(const unsigned char *data, unsigned len, unsigned char 
     }
     d->len_csum = len & 0xffffu;
     d->sta_err = (unsigned)status | ((unsigned)errors << 8);
-    model_rdh = (model_rdh + 1) % E1000_RING_SIZE;
+    model_rdh = (model_rdh + 1) % E1000_RX_RING_SIZE;
     model_reg[E1000_RDH / 4] = model_rdh;
     model_reg[E1000_ICR / 4] |= E1000_INT_RXT0;
     return 1;
@@ -783,6 +785,56 @@ static void check_link_change(void)
           "a link change is read clear and reported, so the interface reads the link again");
 }
 
+/** The rings' lengths, as the bring-up just left them: Linux's 256 receive
+ * descriptors, 32 transmit descriptors, and a page for each ring. */
+static void check_ring_lengths(void)
+{
+    CHECK(model_reg[E1000_RDLEN / 4] == 256 * 16 && model_reg[E1000_TDLEN / 4] == 32 * 16,
+          "the receive ring has Linux's 256 descriptors and the transmit ring 32, in bytes");
+    CHECK(model_reg[E1000_RDLEN / 4] % 128 == 0 && model_reg[E1000_TDLEN / 4] % 128 == 0,
+          "both ring lengths are multiples of 128 bytes, as the card asks");
+    CHECK(model_reg[E1000_RDT / 4] == E1000_RX_RING_SIZE - 1,
+          "the receive tail leaves one descriptor out of the card's reach");
+    CHECK(((unsigned long)e1000s[0].rx_ring & 4095u) == 0 &&
+              ((unsigned long)e1000s[0].tx_ring & 4095u) == 0 &&
+              (const volatile void *)e1000s[0].rx_ring != (const volatile void *)e1000s[0].tx_ring,
+          "each ring has a page of its own, one piece aligned past the card's 16 bytes");
+}
+
+/** A burst with no interrupt between its frames fills every descriptor the
+ * card holds and overflows; the interrupt then delivers what the ring held,
+ * counts the overflow as a drop, and gives the whole ring back. `frame` is
+ * 64 bytes or more of any content. */
+static void check_rx_overflow(const unsigned char *frame)
+{
+    unsigned placed = 0;
+    unsigned i;
+
+    model_reset();
+    CHECK(e1000_init(&model_iface, 0) == NETDEV_UP,
+          "the bring-up completes before the overflow check");
+    for (i = 0; i < E1000_RX_RING_SIZE + 3; i++) {
+        placed += (unsigned)model_deliver(frame, 64, E1000_RXD_STAT_DD | E1000_RXD_STAT_EOP, 0);
+    }
+    CHECK(placed == E1000_RX_RING_SIZE - 1,
+          "a burst fills the 255 descriptors the card holds before one is lost");
+    e1000_irq(0);
+    CHECK(rx_calls == E1000_RX_RING_SIZE - 1,
+          "after an overflow every frame the ring held is delivered");
+    CHECK(e1000s[0].rx_dropped == 1 && note_rx_drops == 1,
+          "an overflow is counted as a drop on the card and on the interface");
+    CHECK(model_reg[E1000_RDT / 4] == E1000_RX_RING_SIZE - 2,
+          "the drained descriptors go back to the card in one tail write");
+    placed = 0;
+    for (i = 0; i < E1000_RX_RING_SIZE - 1; i++) {
+        placed += (unsigned)model_deliver(frame, 64, E1000_RXD_STAT_DD | E1000_RXD_STAT_EOP, 0);
+    }
+    e1000_irq(0);
+    CHECK(placed == E1000_RX_RING_SIZE - 1 && rx_calls == 2 * (E1000_RX_RING_SIZE - 1),
+          "after an overflow the whole ring takes frames again");
+    CHECK(e1000s[0].rx_dropped == 1, "a ring drained in time drops nothing");
+}
+
 /**
  * Run the rows, each on a model put back to its cold state:
  *
@@ -894,11 +946,7 @@ int main(void)
           "the transmit ring base is programmed before the transmitter starts");
     CHECK(find_write(0, E1000_TDLEN) >= 0 && find_write(0, E1000_TDLEN) < a,
           "the transmit ring length is programmed before the transmitter starts");
-    CHECK(model_reg[E1000_RDLEN / 4] == E1000_RING_BYTES &&
-              model_reg[E1000_TDLEN / 4] == E1000_RING_BYTES,
-          "both ring lengths are the byte count the card expects");
-    CHECK(model_reg[E1000_RDT / 4] == E1000_RING_SIZE - 1,
-          "the receive tail leaves one descriptor out of the card's reach");
+    check_ring_lengths();
     CHECK((model_reg[E1000_CTRL / 4] & E1000_CTRL_VME) == 0, "VLAN mode is turned off");
     CHECK((model_reg[E1000_CTRL / 4] & (E1000_CTRL_SLU | E1000_CTRL_ASDE)) ==
               (E1000_CTRL_SLU | E1000_CTRL_ASDE),
@@ -1031,15 +1079,17 @@ int main(void)
     {
         int placed = 1;
 
-        for (i = 0; i < E1000_RING_SIZE + 5 && placed; i++) {
+        for (i = 0; i < E1000_RX_RING_SIZE + 5 && placed; i++) {
             placed = model_deliver(frame, 64, E1000_RXD_STAT_DD | E1000_RXD_STAT_EOP, 0);
             e1000_irq(0);
         }
         CHECK(placed, "the driver kept returning descriptors, so the card never ran out");
     }
-    CHECK(rx_calls == E1000_RING_SIZE + 5, "every frame across a ring wrap is delivered");
-    CHECK(e1000s[0].rx_cur == (E1000_RING_SIZE + 5) % E1000_RING_SIZE,
+    CHECK(rx_calls == E1000_RX_RING_SIZE + 5, "every frame across a ring wrap is delivered");
+    CHECK(e1000s[0].rx_cur == (E1000_RX_RING_SIZE + 5) % E1000_RX_RING_SIZE,
           "the read index wrapped rather than ran off the ring");
+
+    check_rx_overflow(frame);
 
     model_reset();
     CHECK(e1000_init(&model_iface, 0) == NETDEV_UP,
@@ -1081,7 +1131,7 @@ int main(void)
     {
         int refusals = 0;
 
-        for (i = 0; i < E1000_RING_SIZE + 2; i++) {
+        for (i = 0; i < E1000_TX_RING_SIZE + 2; i++) {
             if (e1000_tx_frame(&e1000s[0], frame, 64) == NETDEV_TX_DROPPED) {
                 refusals++;
             }
@@ -1090,7 +1140,7 @@ int main(void)
     }
     CHECK(e1000s[0].tx_stalls > 0,
           "a ring the card never drains is counted as a stall, not a hang");
-    CHECK(e1000s[0].tx_packets == E1000_RING_SIZE - 1,
+    CHECK(e1000s[0].tx_packets == E1000_TX_RING_SIZE - 1,
           "one descriptor is left unsubmitted, so a full ring is not an empty one");
     CHECK(model_reg[E1000_TDT / 4] != model_reg[E1000_TDH / 4],
           "a full ring never looks empty to the card");

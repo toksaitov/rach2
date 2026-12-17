@@ -77,9 +77,20 @@ struct e1000_io {
  * register would be a wait that never ends, so the type states the sharing
  * whatever the compiler's optimization flags.
  * A buffer is read only after its descriptor reported done, so making
- * 112 KiB of buffer volatile would slow every copy to no purpose.
+ * 560 KiB of buffer volatile would slow every copy to no purpose.
+ *
+ * The rings and buffers come first, and a bring-up clears the record from
+ * `number` on (`e1000_init`).
  */
 struct e1000 {
+    /* The rings and their buffers, taken from the DMA pool when the card
+     * first comes up and kept from then on: a machine with one card takes
+     * one card's worth, 140 frames, and one with four takes four. */
+    volatile struct e1000_rx_desc *rx_ring;
+    volatile struct e1000_tx_desc *tx_ring;
+    uint8_t *rx_buf[E1000_RX_RING_SIZE];
+    uint8_t *tx_buf[E1000_TX_RING_SIZE];
+
     int number; /* its place in `e1000s`, the `nth` of its bring-up */
     /* The interface this card is, so a frame it delivers says where it
      * arrived and its counters are that interface's. */
@@ -108,14 +119,6 @@ struct e1000 {
     uint32_t rx_dropped;
     uint32_t tx_packets;
     uint32_t tx_stalls;
-
-    /* The rings and their buffers, taken from the DMA pool when the card
-     * first comes up and kept from then on: a machine with one card takes
-     * one card's worth, and one with four takes four. */
-    volatile struct e1000_rx_desc *rx_ring;
-    volatile struct e1000_tx_desc *tx_ring;
-    uint8_t *rx_buf[E1000_RING_SIZE];
-    uint8_t *tx_buf[E1000_RING_SIZE];
 
     uint32_t rx_cur; /* next receive descriptor to inspect */
     /* The counts of descriptors submitted and reclaimed, which only
@@ -373,7 +376,7 @@ static void e1000_rx_setup(struct e1000 *e)
 {
     uint32_t i;
 
-    for (i = 0; i < E1000_RING_SIZE; i++) {
+    for (i = 0; i < E1000_RX_RING_SIZE; i++) {
         e->rx_ring[i].addr_lo = (uint32_t)virt_to_phys(e->rx_buf[i]);
         e->rx_ring[i].addr_hi = 0;
         e->rx_ring[i].len_csum = 0;
@@ -384,9 +387,9 @@ static void e1000_rx_setup(struct e1000 *e)
 
     io->w32(e, E1000_RDBAL, (uint32_t)virt_to_phys(e->rx_ring));
     io->w32(e, E1000_RDBAH, 0);
-    io->w32(e, E1000_RDLEN, E1000_RING_BYTES);
+    io->w32(e, E1000_RDLEN, E1000_RX_RING_BYTES);
     io->w32(e, E1000_RDH, 0);
-    io->w32(e, E1000_RDT, E1000_RING_SIZE - 1);
+    io->w32(e, E1000_RDT, E1000_RX_RING_SIZE - 1);
 }
 
 /**
@@ -400,7 +403,7 @@ static void e1000_tx_setup(struct e1000 *e)
 {
     uint32_t i;
 
-    for (i = 0; i < E1000_RING_SIZE; i++) {
+    for (i = 0; i < E1000_TX_RING_SIZE; i++) {
         e->tx_ring[i].addr_lo = 0;
         e->tx_ring[i].addr_hi = 0;
         e->tx_ring[i].lower = 0;
@@ -411,7 +414,7 @@ static void e1000_tx_setup(struct e1000 *e)
 
     io->w32(e, E1000_TDBAL, (uint32_t)virt_to_phys(e->tx_ring));
     io->w32(e, E1000_TDBAH, 0);
-    io->w32(e, E1000_TDLEN, E1000_RING_BYTES);
+    io->w32(e, E1000_TDLEN, E1000_TX_RING_BYTES);
     io->w32(e, E1000_TDH, 0);
     io->w32(e, E1000_TDT, 0);
     io->w32(e, E1000_TIPG,
@@ -419,13 +422,19 @@ static void e1000_tx_setup(struct e1000 *e)
                 (E1000_TIPG_IPGR2 << E1000_TIPG_IPGR2_SHIFT));
 }
 
+/* Each ring is one page, the frame alloc_kernel_frame gives. */
+typedef char e1000_rx_ring_fits_a_page[E1000_RX_RING_BYTES <= PAGE_SIZE ? 1 : -1];
+typedef char e1000_tx_ring_fits_a_page[E1000_TX_RING_BYTES <= PAGE_SIZE ? 1 : -1];
+
 /**
  * Take the pages of this card's rings and buffers that it does not have.
  *
- * The two rings share one page, the receive ring in its first half and the
- * transmit ring in its second. Each receive page has two 2048-byte buffers,
- * and each transmit page two 1536-byte buffers. The pages are kept from one
- * bring-up to the next and never given back.
+ * Each ring has a page of its own; the receive ring's 256 descriptors fill
+ * theirs. Each receive page has two 2048-byte buffers, and each transmit
+ * page two 1536-byte buffers: 2 + 128 + 16 pages, 560 KiB, for one card.
+ * The pages are kept from one bring-up to the next and never given back,
+ * so a bring-up that failed for want of a frame takes only the rest the
+ * next time.
  *
  * @return 0, or -1 when the pool has no more frames.
  */
@@ -434,16 +443,18 @@ static int e1000_pages(struct e1000 *e)
     uint32_t i;
 
     if (!e->rx_ring) {
-        void *page = alloc_kernel_frame();
-
-        if (!page) {
+        e->rx_ring = (volatile struct e1000_rx_desc *)alloc_kernel_frame();
+        if (!e->rx_ring) {
             return -1;
         }
-        e->rx_ring = (volatile struct e1000_rx_desc *)page;
-        e->tx_ring =
-            (volatile struct e1000_tx_desc *)(e->rx_ring + 2048 / sizeof(struct e1000_rx_desc));
     }
-    for (i = 0; i < E1000_RING_SIZE; i += 2) {
+    if (!e->tx_ring) {
+        e->tx_ring = (volatile struct e1000_tx_desc *)alloc_kernel_frame();
+        if (!e->tx_ring) {
+            return -1;
+        }
+    }
+    for (i = 0; i < E1000_RX_RING_SIZE; i += 2) {
         if (!e->rx_buf[i]) {
             uint8_t *page = (uint8_t *)alloc_kernel_frame();
 
@@ -453,6 +464,8 @@ static int e1000_pages(struct e1000 *e)
             e->rx_buf[i] = page;
             e->rx_buf[i + 1] = page + E1000_RX_BUF_SIZE;
         }
+    }
+    for (i = 0; i < E1000_TX_RING_SIZE; i += 2) {
         if (!e->tx_buf[i]) {
             uint8_t *page = (uint8_t *)alloc_kernel_frame();
 
@@ -523,25 +536,7 @@ static int e1000_init(struct netdev *nd, int nth)
         return NETDEV_ABSENT;
     }
     e = &e1000s[nth];
-    {
-        volatile struct e1000_rx_desc *rx = e->rx_ring;
-        volatile struct e1000_tx_desc *tx = e->tx_ring;
-        uint8_t *rb[E1000_RING_SIZE];
-        uint8_t *tb[E1000_RING_SIZE];
-        uint32_t b;
-
-        for (b = 0; b < E1000_RING_SIZE; b++) {
-            rb[b] = e->rx_buf[b];
-            tb[b] = e->tx_buf[b];
-        }
-        k_memset(e, 0, sizeof(*e));
-        e->rx_ring = rx;
-        e->tx_ring = tx;
-        for (b = 0; b < E1000_RING_SIZE; b++) {
-            e->rx_buf[b] = rb[b];
-            e->tx_buf[b] = tb[b];
-        }
-    }
+    k_memset(&e->number, 0, sizeof(*e) - offsetof(struct e1000, number));
     e->number = nth;
     e->nd = nd;
     nd->dev = e;
@@ -660,7 +655,7 @@ static int e1000_init(struct netdev *nd, int nth)
 static void e1000_tx_reclaim(struct e1000 *e)
 {
     while (e->tx_tail != e->tx_head) {
-        uint32_t idx = e->tx_tail % E1000_RING_SIZE;
+        uint32_t idx = e->tx_tail % E1000_TX_RING_SIZE;
 
         if (!(E1000_TXD_STATUS(&e->tx_ring[idx]) & E1000_TXD_STAT_DD)) {
             break;
@@ -673,12 +668,13 @@ static void e1000_tx_reclaim(struct e1000 *e)
 /**
  * Copy a frame into the next transmit descriptor and hand it to the card.
  *
- * At most `E1000_RING_SIZE - 1` descriptors are ever outstanding. The card
- * reads head equal to tail as an empty ring: filling all 32 entries would
- * wrap the tail onto a head the card has not moved, and 32 descriptors it had
- * not finished would become invisible to it. Nothing would then ever be sent
- * again. The count of submissions minus the count of reclaims is what this
- * bounds, which is why those two are counts and not indices.
+ * At most `E1000_TX_RING_SIZE - 1` descriptors are ever outstanding. The
+ * card reads head equal to tail as an empty ring: filling every entry would
+ * wrap the tail onto a head the card has not moved, and a ring of
+ * descriptors it had not finished would become invisible to it. Nothing
+ * would then ever be sent again. The count of submissions minus the count
+ * of reclaims is what this bounds, which is why those two are counts and
+ * not indices.
  *
  * A full ring waits, briefly. Dropping the moment a burst outruns the card
  * would lose frames that a millisecond would have made room for, so this
@@ -715,21 +711,21 @@ static int e1000_tx_frame(struct e1000 *e, const uint8_t *data, uint16_t len)
     flags = net_lock();
     e1000_tx_reclaim(e);
 
-    if (e->tx_head - e->tx_tail >= E1000_RING_SIZE - 1) {
+    if (e->tx_head - e->tx_tail >= E1000_TX_RING_SIZE - 1) {
         for (i = 0; i < E1000_TX_WAIT_STEPS; i++) {
             io->udelay(E1000_TX_WAIT_USEC);
             e1000_tx_reclaim(e);
-            if (e->tx_head - e->tx_tail < E1000_RING_SIZE - 1) {
+            if (e->tx_head - e->tx_tail < E1000_TX_RING_SIZE - 1) {
                 break;
             }
         }
-        if (e->tx_head - e->tx_tail >= E1000_RING_SIZE - 1) {
+        if (e->tx_head - e->tx_tail >= E1000_TX_RING_SIZE - 1) {
             e->tx_stalls++;
             net_unlock(flags);
             return NETDEV_TX_DROPPED;
         }
     }
-    idx = e->tx_head % E1000_RING_SIZE;
+    idx = e->tx_head % E1000_TX_RING_SIZE;
 
     k_memcpy(e->tx_buf[idx], data, len);
     if (total < 60) {
@@ -745,7 +741,7 @@ static int e1000_tx_frame(struct e1000 *e, const uint8_t *data, uint16_t len)
 
     k_barrier(); /* the descriptor is whole before the tail moves */
     e->tx_head++;
-    io->w32(e, E1000_TDT, e->tx_head % E1000_RING_SIZE);
+    io->w32(e, E1000_TDT, e->tx_head % E1000_TX_RING_SIZE);
 
     e->tx_packets++;
     net_unlock(flags);
@@ -784,7 +780,7 @@ static void e1000_rx(struct e1000 *e)
     uint32_t last = 0;
     uint32_t budget;
 
-    for (budget = 0; budget < E1000_RING_SIZE; budget++) {
+    for (budget = 0; budget < E1000_RX_RING_SIZE; budget++) {
         volatile struct e1000_rx_desc *d = &e->rx_ring[e->rx_cur];
         uint8_t status = E1000_RXD_STATUS(d);
         uint8_t errors;
@@ -826,7 +822,7 @@ static void e1000_rx(struct e1000 *e)
 
         last = e->rx_cur;
         taken++;
-        e->rx_cur = (e->rx_cur + 1) % E1000_RING_SIZE;
+        e->rx_cur = (e->rx_cur + 1) % E1000_RX_RING_SIZE;
     }
 
     if (taken != 0) {

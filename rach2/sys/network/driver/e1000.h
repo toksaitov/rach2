@@ -163,10 +163,19 @@
 #define E1000_TXD_CMD_RS   0x08u /* report status */
 #define E1000_TXD_STAT_DD  0x01u /* descriptor done */
 
-/* The rings. 32 descriptors each, so each ring is 512 bytes, which
-   satisfies the requirement that RDLEN and TDLEN be a multiple of 128. */
-#define E1000_RING_SIZE  32
-#define E1000_RING_BYTES (E1000_RING_SIZE * 16)
+/* The rings, each in a page of its own, which is one physical piece and
+   aligned past the 16 bytes the manual asks; their lengths in bytes are
+   multiples of 128, as RDLEN and TDLEN must be. The receive ring has 256
+   descriptors, as Linux's e1000 driver gives the card, and fills its page,
+   so that a burst of frames, such as QEMU's passt sends, finds room until
+   the interrupt drains it. The transmit ring has 32, since a sender waits
+   for it (`e1000_tx_frame`) where a full receive ring loses the frame. The
+   transmit count is a power of two, so the free-running counts of
+   e1000_tx_frame wrap onto the same indices. */
+#define E1000_RX_RING_SIZE  256
+#define E1000_RX_RING_BYTES (E1000_RX_RING_SIZE * 16)
+#define E1000_TX_RING_SIZE  32
+#define E1000_TX_RING_BYTES (E1000_TX_RING_SIZE * 16)
 
 /* Receive buffers are the 2048 bytes RCTL_SZ_2048 selects. The largest frame
    this driver sends is one Ethernet header plus one 1500-byte transfer unit;
