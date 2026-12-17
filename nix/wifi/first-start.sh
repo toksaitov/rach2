@@ -184,11 +184,12 @@ case $answer in
     ;;
 esac
 
-# The helper still refuses an account outside the screen: an ordinary account
-# asks from this script's own session, which has no seat.
-user=$(getent passwd 1000 | cut -d: -f1)
-if [ -z "$user" ]; then
-    say "not ok - refusal: there is no account with uid 1000 to ask as"
+# The helper still refuses an account outside the screen: the tree's ordinary
+# account test asks from this script's own session, which has no seat. It is
+# named, since number 1000 belongs to the machine's owner, who may have none.
+user=test
+if ! getent passwd "$user" > /dev/null; then
+    say "not ok - refusal: there is no account $user to ask as"
 else
     # dbus-send, since busctl shows every AccessDenied as "Access denied" and
     # so hides whether the bus or the helper refused.
