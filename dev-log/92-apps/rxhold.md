@@ -1,6 +1,6 @@
 # The long receive interrupt
 
-[Issue #6421](https://github.com/toksaitov/rach2/issues/6421) forces the receive handler's long holds of the big lock that loop a found on [issue #6410](https://github.com/toksaitov/rach2/issues/6410), 60 to 90 ms in 40 of 50 rounds, and times what each pass of the handler does. Everything here ran on the testing host on December 17, 09:30 to 11:00 UTC+6, at milestone/92-apps a0c8a89d3 with `rxhold/rxprof.patch` applied: x86-64 under KVM, four processors, 4 GiB, `virtio-net-pci` on passt 2026_07_16.090d739, the guest's process 1 `rxhold/rxload.c` and the host's `rxhold/server.py` on the loopback. `rxhold/run.sh` makes one boot.
+[Issue #6421](https://github.com/toksaitov/rach2/issues/6421) forces the receive handler's long holds of the big lock that loop a found on [issue #6410](https://github.com/toksaitov/rach2/issues/6410), 60 to 90 ms in 40 of 50 rounds, and times what each pass of the handler does. Everything here ran on the testing host on December 17, 09:10 to 09:35 UTC+6, at milestone/92-apps a0c8a89d3 with `rxhold/rxprof.patch` applied: x86-64 under KVM, four processors, 4 GiB, `virtio-net-pci` on passt 2026_07_16.090d739, the guest's process 1 `rxhold/rxload.c` and the host's `rxhold/server.py` on the loopback. `rxhold/run.sh` makes one boot.
 
 ## The tracer
 
