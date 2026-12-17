@@ -131,6 +131,13 @@ uint32_t pts_dev(int id)
     return id == 0 ? DEVFS_FSID : (minor & 0xFFu) | (minor & ~0xFFu) << 12;
 }
 
+int pts_dev_is(uint64_t dev)
+{
+    uint32_t low = (uint32_t)dev;
+
+    return dev == low && (low & 0x800FFF00u) == 0x80000000u;
+}
+
 int pts_index_in(int id, int n)
 {
     return n < 0 || n >= PTY_KERNEL_INDEX ? -1 : id * PTS_PER_INSTANCE + n;

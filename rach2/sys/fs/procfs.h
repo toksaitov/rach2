@@ -359,7 +359,7 @@ uint32_t procfs_mount_id(const struct vfs_mount *m);
 /** The id of the /dev, /proc, /sys or devpts mount a file of device `dev`,
  * DEVFS_FSID, PROCFS_FSID, SYSFS_FSID or an instance's `pts_dev`, is on:
  * `hint`'s when its files are of that device, else the first such mount the
- * caller sees; 0 for another device. */
+ * caller sees; 0 for another device. With or without the big lock. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint);
 
 /** The inode of /proc/net/stat. */
