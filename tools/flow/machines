@@ -46,10 +46,11 @@ windows env USERCHECK_SYSTEM_PATH=C:/Windows/System32
 # from the Mac on the machine's network; `peer` is that address, or `route`
 # for the one release.sh reads off the route to the machine. The other values
 # are the options of `native-deploy run` of the same names
-# (tests/native/Readme.md).
+# (tests/native/Readme.md). `echo-port` is below the ports that macOS gives to
+# outgoing connections, from 49152, one of which could hold it.
 lenovo target /var/native
 lenovo peer route
-lenovo echo-port 55090
+lenovo echo-port 25090
 lenovo network 192.168.0.106/24
 lenovo interface eth0
 lenovo gateway 192.168.0.1
