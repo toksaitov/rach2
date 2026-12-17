@@ -415,6 +415,10 @@ def main():
             # for one wait of test_unused_attachments_mix_and_match. A ring
             # the host marks fatal still aborts.
             env["VN_DEBUG"] = "no_abort"
+            # Venus writes "stuck in ring seqno wait with iter at N", and the
+            # like for its other waits, at debug level only; a stopped unit's
+            # log tail then names the wait.
+            env["MESA_LOG_LEVEL"] = "debug"
     work = None
     xvfb = None
     server = None
