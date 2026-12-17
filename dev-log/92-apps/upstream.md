@@ -507,3 +507,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing in the kernel, which sends what Linux sends; `tests/graphics/runners/deqp.sh` no longer ends a case by the clock.
 * Status: unreported.
 * Next: read QEMU's master for a change to the unmap, and measure whether the wait is RCU's batching (`call_rcu_thread` in `util/rcu.c`) or a processor thread that is slow to pass a quiescent state.
+
+## SuperTuxKart calls GL functions after it has unloaded GL
+
+* Project: SuperTuxKart 1.4, `lib/irrlicht/source/Irrlicht/CIrrDeviceSDL.cpp` and `src/graphics/sp/sp_mesh_buffer.cpp` at the tag `1.4`; Debian's `supertuxkart` 1.4+dfsg-5+b1, with `libsdl2-2.0-0` 2.32.4+dfsg-1 and `libglvnd0` 1.7.0-1+b2.
+* Fails: the game ends in a segmentation fault after its race, on Wayland. `~CIrrDeviceSDL` deletes the GL context, destroys the window and calls `SDL_Quit` (`CIrrDeviceSDL.cpp:232` to `:236`). SDL closes libEGL and libGL as the window goes, and the last close unmaps libGLdispatch. `~CIrrDeviceStub` runs next and drops the scene manager (`CIrrDeviceStub.cpp:69`), whose mesh cache frees each `SPMeshBuffer`; its destructor calls `glDeleteVertexArrays` and `glDeleteBuffers` (`sp_mesh_buffer.cpp:45` to `:60`) through pointers into libGLdispatch, whose code is no longer mapped. The comment at `CIrrDeviceSDL.cpp:217` knows of the late GL calls, but clears only the pointers of Irrlicht's own extension handler.
+* Found: 2026-12-17, on the testing host, milestone 92, in the full run's cases `machine.games-native.supertuxkart` and `machine.games-native.supertuxkart-i386`.
+* Reproduction: on Debian 13 under a headless Weston, with `SDL_VIDEODRIVER=wayland` and `SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0`, run `supertuxkart --profile-time=10 --track=hacienda --numkarts=4 --seed=1 --fullscreen --screensize=640x400`. The table is printed and the program then dies of SIGSEGV, in four runs of four.
+* Evidence: [`supertuxkart-exit.txt`](supertuxkart-exit.txt), the unmapped libraries and the stack on Rach2 and the kernel's lines and the stack on Debian. The i386 game passed the case on 2026-11-11 at `9f5f01d2b`; what kept the fault from showing then is not known.
+* Rach2: `tests/graphics/runners/games.sh` judges the race and the exit apart, and takes this fault, in 1.4 and after the whole table, for a known end. The game itself is Debian's, unchanged.
+* Status: unreported.
+* Next: run a build of master, whose destructor of 2026-12-17 still ends SDL's video before the scene manager is dropped, by reading; then send a patch that drops the scene manager before the context is deleted.

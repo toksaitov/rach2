@@ -271,3 +271,4 @@ The bullets state only what the records show. A fact the records do not hold, su
 | QEMU's e1000 keeps missed packets in the counter after a read | QEMU 10.2.1 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#qemus-e1000-keeps-missed-packets-in-the-counter-after-a-read) |
 | systemd-logind drops the manager session of an account that logs in within ten seconds of terminate-user | systemd 262.2 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#systemd-logind-drops-the-manager-session-of-an-account-that-logs-in-within-ten-seconds-of-terminate-user) |
 | QEMU stops virtio-gpu's queue while it unmaps a blob | QEMU 10.2.1 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#qemu-stops-virtio-gpus-queue-while-it-unmaps-a-blob) |
+| SuperTuxKart calls GL functions after it has unloaded GL | SuperTuxKart 1.4 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#supertuxkart-calls-gl-functions-after-it-has-unloaded-gl) |

@@ -1,0 +1,76 @@
+SuperTuxKart 1.4 at its exit, 2026-12-17: the race of supertuxkart.args in the
+small form, 640x400 and 10 s, on llvmpipe, four processors, under KVM.
+
+== Rach2, the GNU root of 524fbbc73e, under gdb
+
+Thread 1 "supertuxkart" hit Breakpoint 6, SDL_Quit () from /usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0
+
+Before it, in SDL_DestroyWindow, called from irr::CIrrDeviceSDL::~CIrrDeviceSDL(),
+libSDL2 calls dlclose on the EGL library, which unmaps libEGL.so.1.1.0,
+libEGL_mesa.so.0.0.0 and libgallium-25.0.7-2+deb13u1.so, and on the GL
+library, which unmaps:
+
+7efffad78000 + 868d8  libGL.so.1.7.0
+7efffb91d000 + 33590  libGLX.so.0.0.0
+7efffacbf000 + b8360  libGLdispatch.so.0.0.0
+
+Thread 1 "supertuxkart" received signal SIGSEGV, Segmentation fault.
+0x00007efffad07000 in ?? ()        (0x48000 into libGLdispatch, in its code)
+#1  0x0000555555a6f675 in SP::SPMeshBuffer::~SPMeshBuffer() ()
+#3  0x0000555555a6902c in SP::SPMesh::~SPMesh() ()
+#5  0x000055555602777a in irr::scene::CMeshCache::clear() ()
+#7  0x0000555555f5e086 in irr::scene::CSceneManager::~CSceneManager() ()
+#9  0x0000555555f24956 in irr::CIrrDeviceStub::~CIrrDeviceStub() ()
+#10 0x0000555555f1c117 in virtual thunk to irr::CIrrDeviceSDL::~CIrrDeviceSDL() ()
+#11 0x00005555559f57de in IrrDriver::~IrrDriver() ()
+#14 0x000055555591af41 in main ()
+
+== Debian 13, tests/graphics/debian-ref, three plain runs and one under gdb
+
+libc6:amd64             2.41-12+deb13u4
+libegl-mesa0:amd64      25.0.7-2+deb13u1
+libegl1:amd64           1.7.0-1+b2
+libgl1:amd64            1.7.0-1+b2
+libglvnd0:amd64         1.7.0-1+b2
+libsdl2-2.0-0:amd64     2.32.4+dfsg-1
+supertuxkart            1.4+dfsg-5+b1
+supertuxkart-data       1.4+dfsg-5
+weston                  14.0.2-1
+plain 1: exit 1
+plain 2: exit 1
+Segmentation fault
+plain 3: exit 1
+Segmentation fault
+[  833.127058] supertuxkart[2155]: segfault at 7f060c9fb000 ip 00007f060c9fb000 sp 00007ffc6e45ef58 error 14 likely on CPU 3 (core 3, socket 0)
+[  859.891275] supertuxkart[2240]: segfault at 7efec7307000 ip 00007efec7307000 sp 00007ffdfaf833a8 error 14 likely on CPU 1 (core 1, socket 0)
+[  882.065775] supertuxkart[2323]: segfault at 7f07a3907000 ip 00007f07a3907000 sp 00007fff6217ec68 error 14 likely on CPU 1 (core 1, socket 0)
+gdb: exit 0
+=== first stop
+Breakpoint 2 at 0x7ffff7421190
+
+Thread 1 "supertuxkart" hit Breakpoint 2, 0x00007ffff7421190 in SDL_Quit () from /lib/x86_64-linux-gnu/libSDL2-2.0.so.0
+=== at SDL_Quit
+#0  0x00007ffff7421190 in SDL_Quit () from /lib/x86_64-linux-gnu/libSDL2-2.0.so.0
+#1  0x0000555555f1c037 in irr::CIrrDeviceSDL::~CIrrDeviceSDL() ()
+#2  0x0000555555f1c117 in virtual thunk to irr::CIrrDeviceSDL::~CIrrDeviceSDL() ()
+#3  0x00005555559f57de in IrrDriver::~IrrDriver() ()
+
+
+Thread 1 "supertuxkart" received signal SIGSEGV, Segmentation fault.
+0x00007ffff38d1000 in ?? ()
+=== end
+#0  0x00007ffff38d1000 in ?? ()
+#1  0x0000555555a6f675 in SP::SPMeshBuffer::~SPMeshBuffer() ()
+#2  0x0000555555a6f977 in virtual thunk to SP::SPMeshBuffer::~SPMeshBuffer() ()
+#3  0x0000555555a6902c in SP::SPMesh::~SPMesh() ()
+#4  0x0000555555a691b7 in virtual thunk to SP::SPMesh::~SPMesh() ()
+#5  0x000055555602777a in irr::scene::CMeshCache::clear() ()
+#6  0x00005555560279ff in virtual thunk to irr::scene::CMeshCache::~CMeshCache() ()
+#7  0x0000555555f5e086 in irr::scene::CSceneManager::~CSceneManager() ()
+#8  0x0000555555f5e127 in virtual thunk to irr::scene::CSceneManager::~CSceneManager() ()
+#9  0x0000555555f24956 in irr::CIrrDeviceStub::~CIrrDeviceStub() ()
+#10 0x0000555555f1c117 in virtual thunk to irr::CIrrDeviceSDL::~CIrrDeviceSDL() ()
+#11 0x00005555559f57de in IrrDriver::~IrrDriver() ()
+#12 0x00005555559f58fd in IrrDriver::~IrrDriver() ()
+#13 0x0000555555bcea3c in ?? ()
+#14 0x000055555591af41 in main ()
