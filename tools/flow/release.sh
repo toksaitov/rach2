@@ -1157,7 +1157,9 @@ keep_steps()
 # copy before it writes.
 send()
 {
-    lenovo "${3:-}cat > $2" < "$1" || fail "$step" "the copy of $1 did not finish"
+    lenovo "${3:-}cat > $2" < "$1" 2> "$state/send.err" ||
+        fail "$step" "the copy of $1 did not finish: $(tail -n 1 "$state/send.err")"
+    rm -f "$state/send.err"
     [ "$(lenovo "sha256sum $2" | cut -d ' ' -f 1)" = "$(shasum -a 256 "$1" | cut -d ' ' -f 1)" ] ||
         fail "$step" "$2 does not hash as $1 does"
 }
@@ -3493,10 +3495,11 @@ on_image()
     return 1
 }
 
-# stage_sh VERB [ARG]: run tools/flow/nixstage.sh on the machine.
+# stage_sh VERB [ARG]: run tools/flow/nixstage.sh on the machine, which holds
+# each verb to the data partition `spec` once install_system has chosen it.
 stage_sh()
 {
-    lenovo "sh -s $*" < "$repo/tools/flow/nixstage.sh"
+    lenovo "want='$spec' sh -s $*" < "$repo/tools/flow/nixstage.sh"
 }
 
 # check_sh VERB [ARG]: run tools/flow/nixcheck.sh on the machine.
@@ -3562,13 +3565,42 @@ slot_holds()
 }
 
 # ON_DATA: what each command that writes to the machine's data partition runs
-# first. It fails when /data is no partition of a disk, as when the partition
-# did not mount, so that nothing goes to the root in its place.
+# first, once install_system has set `want` in it to the partition it chose,
+# as nixstage.sh's `spec` prints it, IDENTITY,N. It fails unless /data is
+# partition N of a disk, and that disk is the one IDENTITY names: on the GNU
+# root, the disk of the root, which the boot line's rach2.root= names by the
+# same identity, and on the new system the partition that its boot line's
+# rach2.rootimage= names, which the kernel mounted there. A partition that did
+# not mount leaves /data a directory of the root, so nothing goes to the root
+# in its place, and none goes to another partition that was mounted after the
+# choice.
 # shellcheck disable=SC2016 # the machine's shell expands it
-ON_DATA='awk "\$2 == \"/data\" { d = \$1 } \$2 == \"/\" { r = \$1 }
-    END { exit !(d ~ \"^/dev/disk[0-9]+p[0-9]+\$\" && d != r) }" /proc/mounts ||
-    { echo "release: /data is not mounted from its partition" >&2; exit 1; }
+ON_DATA=$(cat << 'EOF'
+awk -v want="$want" '
+    FILENAME == "/proc/cmdline" {
+        for (i = 1; i <= NF; i++)
+            if ($i ~ /^rach2\.rootimage=/) { img = substr($i, 17); sub(/:.*/, "", img) }
+            else if ($i ~ /^rach2\.root=/) root = substr($i, 12)
+        next
+    }
+    $2 == "/data" { d = $1 }
+    $2 == "/" { r = $1 }
+    END {
+        id = want; sub(/,[0-9]+$/, "", id); n = substr(want, length(id) + 2)
+        dd = d; sub(/p[0-9]+$/, "", dd); rd = r; sub(/p[0-9]+$/, "", rd)
+        ok = want != "" && d ~ /^\/dev\/disk[0-9]+p[0-9]+$/ && d != r && substr(d, length(dd) + 2) == n
+        if (img != "")
+            ok = ok && img == want
+        else
+            ok = ok && dd == rd && substr(root, 1, length(id) + 1) == id "," &&
+                substr(root, length(id) + 2) == substr(r, length(rd) + 2)
+        exit !ok
+    }' /proc/cmdline /proc/mounts ||
+    { echo "release: /data is not the data partition $want that the release chose" >&2; exit 1; }
+EOF
+)'
 '
+spec=''
 
 # send_closure: copy the store paths of the new system that the machine lacks
 # from the testing host's store to the machine's, through this computer, 64 at
@@ -3719,6 +3751,9 @@ system_has()
 # on it, so a failure is only said.
 collect_system()
 {
+    [ -n "$spec" ] ||
+        spec=$(sed -n 's|^system done .* runs from \([^:]*\):/nixos/root\.ext2, native run .*|\1|p' "$state/record" |
+            tail -n 1)
     if stage_sh collect > "$state/nixcollect.log" 2>&1; then
         cat "$state/nixcollect.log" >> "$state/log"
         mark collect "$(tail -n 1 "$state/nixcollect.log" | sed 's/^nixstage: //')"
@@ -3754,7 +3789,10 @@ install_system()
         say "system: the command of lenovo system-first passed"
     fi
 
-    spec=$(stage_sh spec 2>&1) || fail system "$spec"
+    chosen=$(stage_sh spec 2>&1) || fail system "$chosen"
+    spec=$chosen
+    ON_DATA="want='$spec'
+$ON_DATA"
     send_closure
     for f in nixos.closure nixos.registration nixos-root.ext2.gz; do
         send "$files/$f" "/data/nixos/stage/$(echo "$f" | sed 's/^nixos[.-]//')" "$ON_DATA"
