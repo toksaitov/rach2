@@ -707,9 +707,11 @@ It sends them
 .Dv SIGTERM
 and waits up to a second for them to end, then
 .Dv SIGKILL
-and waits up to five seconds more, each wait over once none is left, so
-that the files they hold are closed and a file removed while open is
-freed.
+and waits up to 90 seconds more, as systemd-shutdown does, each wait over
+once none is left, so that the files they hold are closed and a file
+removed while open is freed: a killed process may still write as it exits,
+and a removed file it holds when the kernel stops leaves its volume to be
+checked at the next mount.
 The kernel then writes out each file system on a disk, the root last, and
 marks it unmounted cleanly; see
 .Xr reboot 2 .

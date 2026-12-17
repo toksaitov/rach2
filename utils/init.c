@@ -1086,9 +1086,13 @@ static void save_changed_levels(void)
 
 /* How long a shutdown waits for the processes to end, in milliseconds:
  * after SIGTERM, which an interactive shell ignores, and then after
- * SIGKILL, which a process in a disk wait takes only when the wait ends. */
+ * SIGKILL, which a process in a disk wait takes only when the wait ends.
+ * A killed process may still write for seconds as it exits, a shared
+ * mapping's dirty pages back and a removed file's blocks freed, and a
+ * removed file it holds at reboot(2) leaves its volume unclean, so the
+ * second wait is systemd-shutdown's default of 90 seconds. */
 #define END_TERM_MS 1000
-#define END_KILL_MS 5000
+#define END_KILL_MS 90000
 
 /**
  * Reap init's children until none is left, every process having been
