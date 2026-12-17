@@ -1166,7 +1166,8 @@ int flow_board(struct fixture *f)
     fx_env("RACH2_TESTING_COPY", "copy");
     /* release's rows are a person's, outside a worker loop. */
     fx_env("RACH2_WORKER_STATE", NULL);
-    if (!flow_copy(f, "tools/flow/board.sh", "board.sh") || !fx_mock(f, "gh") ||
+    if (!flow_copy(f, "tools/flow/board.sh", "board.sh") ||
+        !flow_copy(f, "tools/flow/bound.pl", "bound.pl") || !fx_mock(f, "gh") ||
         !fx_mock(f, "git") || !fx_mkdir(flow_path(f, "state")))
         return 0;
     ok = next_rows(f) && ok;
