@@ -65,7 +65,7 @@ A double click in the file manager opens a PDF in Firefox; a document, Microsoft
 
 ### Vendors' programs
 
-A vendor's program goes in through `rach2.apps.NAME`, which `compat/default.nix` defines: the vendor's build unpacked as it comes, the program in it, the menu entry, and `pages`, the program's pages in `man/`. The launcher `NAME` runs it through nix-ld, or with `fhs` in a file system of the usual layout, which a 32-bit program, `i386`, always gets. It also names GTK's settings schemas, without which GTK ends a program that opens a file dialog. [compat/example.nix](compat/example.nix) installs two programs of Debian's that way:
+A vendor's program goes in through `rach2.apps.NAME`, which `compat/default.nix` defines: the vendor's build unpacked as it comes, the program in it, the menu entry, and `pages`, the program's pages in `man/`. The launcher `NAME` runs it through nix-ld, or with `fhs` in a file system of the usual layout, which a 32-bit program, `i386`, always gets, and so does a program that `opt` gives trees at `/opt/NAME`. It also names GTK's settings schemas, without which GTK ends a program that opens a file dialog. [compat/example.nix](compat/example.nix) installs two programs of Debian's that way:
 
 ```nix
 rach2.apps.debian-xterm = {

@@ -146,8 +146,8 @@ let
         };
         fhs = mkOption {
           type = types.bool;
-          default = config.i386;
-          defaultText = "i386";
+          default = config.i386 || config.opt != { };
+          defaultText = "i386 || opt != { }";
           description = ''
             Run the program in a file system laid out as other distributions
             lay theirs out, /usr/lib and /lib64 with the common libraries and
@@ -160,6 +160,16 @@ let
           description = ''
             Give the program the 32-bit libraries too, in /lib32 and
             /usr/lib32 of its file system; this implies `fhs`.
+          '';
+        };
+        opt = mkOption {
+          type = types.attrsOf types.package;
+          default = { };
+          example = lib.literalExpression "{ proton = pkgs.example-proton; }";
+          description = ''
+            Trees that the program finds read-only at /opt/NAME of its file
+            system, for a program that names its own path there. The program's
+            /opt holds these alone, hiding the machine's. This implies `fhs`.
           '';
         };
         desktop = mkOption {
@@ -244,6 +254,19 @@ let
             targetPkgs = p: desktopLibraries;
             multiPkgs = p: lib.optionals config.i386 (i386Libraries p) ++ config.libraries p;
             multiArch = config.i386;
+            extraBwrapArgs = lib.optionals (config.opt != { }) (
+              [
+                "--tmpfs"
+                "/opt"
+              ]
+              ++ lib.concatLists (
+                lib.mapAttrsToList (n: p: [
+                  "--ro-bind"
+                  "${p}"
+                  "/opt/${n}"
+                ]) config.opt
+              )
+            );
             profile = prepare + exports;
             runScript = pkgs.writeShellScript "${name}-run" ''
               exec ${run} ${words} "$@"
