@@ -27,25 +27,74 @@ set -eu
 }
 generation=$1 image=$2 out=$3
 
-# The awk function blocks(BYTES): the blocks that a file of BYTES takes, with
-# its single and double indirect ones.
+# The awk functions of the ext2 volume, the same as tools/nix/space.sh's:
+# mapping(N), the blocks that map a file of N blocks, which its inode names 12
+# of, then through a single, a double and a triple indirect block; blocks(BYTES),
+# all that a file of BYTES takes; and directory(BYTES, MOST), no fewer blocks
+# than a directory takes whose entries have BYTES bytes in all and at most MOST
+# each, since no entry crosses a block.
 blocks='
-function up(a, b) { return int((a + b - 1) / b) }
+function mapping(n) {
+    n -= 12
+    if (n <= 0) return 0
+    n -= 1024
+    if (n <= 0) return 1
+    if (n <= 1048576) return 2 + int((n + 1023) / 1024)
+    n -= 1048576
+    return 1027 + int((n + 1048575) / 1048576) + int((n + 1023) / 1024)
+}
 function blocks(bytes,    n) {
-    n = up(bytes, 4096)
-    if (n > 12 + 1024) return n + 2 + up(n - 12 - 1024, 1024)
-    return n > 12 ? n + 1 : n
+    n = int((bytes + 4095) / 4096)
+    return n + mapping(n)
+}
+function directory(bytes, most,    n) {
+    n = bytes <= 4084 ? 1 : int(bytes / (2036 - 1.5 * most)) + 2
+    return n + mapping(n)
 }'
 
 echo "$generation" > "$out.system"
 paths=$(nix-store -qR "$generation")
 # shellcheck disable=SC2086 # the paths are words
 nix-store --dump-db $paths > "$out.registration"
-# find prints the path it started from, the type and the size of each file.
+# find prints the type and the size of each file, the store path it started
+# from and the file's own path, and the line `end` once it has walked all of
+# them without fault; a walk that stops short, or a line of another form, such
+# as a name with a newline makes, fails here. An entry of a directory takes 8
+# bytes and its name, to a multiple of 4, and `.` and `..` take 12 each. An
+# inode holds a link of up to 59 bytes itself.
 # shellcheck disable=SC2086
-find $paths -printf '%H %y %s\n' | awk "$blocks"'
-    { inodes[$1]++; kib[$1] += 4 * ($2 == "l" && $3 < 60 ? 0 : blocks($3)) }
-    END { for (p in inodes) print kib[p], inodes[p], p }' | sort -k 3 > "$out.closure"
+{ LC_ALL=C find $paths -printf '%y %s %H %p\n' && echo end; } | LC_ALL=C awk "$blocks"'
+    $0 == "end" { ended = 1; next }
+    ended || NF < 4 || $1 !~ /^[a-z]$/ || $2 !~ /^[0-9]+$/ { bad = 1; exit }
+    {
+        root = $3
+        path = substr($0, length($1) + length($2) + length(root) + 4)
+        if (substr(path, 1, length(root)) != root) { bad = 1; exit }
+        inodes[root]++
+        if ($1 == "d") {
+            top[path] = root
+            names[path] += 24
+            if (longest[path] < 12) longest[path] = 12
+        } else if ($1 != "l" || $2 >= 60) {
+            kib[root] += 4 * blocks($2)
+        }
+        if (path != root) {
+            slash = match(path, /\/[^\/]*$/)
+            n = int((length(path) - slash + 11) / 4) * 4
+            names[substr(path, 1, slash - 1)] += n
+            if (n > longest[substr(path, 1, slash - 1)]) longest[substr(path, 1, slash - 1)] = n
+        }
+    }
+    END {
+        if (bad || !ended) {
+            print "closure: the walk of the store paths did not end whole" > "/dev/stderr"
+            exit 1
+        }
+        for (d in top) kib[top[d]] += 4 * directory(names[d], longest[d])
+        for (p in inodes) print kib[p] + 0, inodes[p], p
+    }' > "$out.walk"
+sort -k 3 "$out.walk" > "$out.closure"
+rm -f "$out.walk"
 [ "$(wc -l < "$out.closure")" -eq "$(printf '%s\n' "$paths" | wc -l)" ] || {
     echo "closure: $out.closure does not have every path" >&2
     exit 1
