@@ -111,13 +111,15 @@
                 "name": "gnu-disk",
                 "base": "steam-image",
                 "cluster_bytes": 65536,
-                "bus": "virtio"
+                "bus": "virtio",
+                "flush": false
               },
               {
                 "name": "steam-roomy",
                 "base": "steam-data",
                 "cluster_bytes": 65536,
-                "bus": "virtio"
+                "bus": "virtio",
+                "flush": false
               },
               {
                 "name": "steam-tight",
