@@ -529,3 +529,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `tests/kvm/corpus.sh` runs the test again, three runs at most, after one of these two ends in a DELETE round, and fails any other end at once. The program is Linux's, unchanged.
 * Status: unreported.
 * Next: send a patch that resets the semaphore in `spawn_vm`; master of 2026-12-17 has the same posts and waits, by reading.
+
+## wpa_supplicant stops trying after it selects the access point that just failed
+
+* Project: wpa_supplicant 2.12, `wpa_supplicant-2.12.tar.gz`, SHA-256 `08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6`.
+* Fails: after a failed join the station stays disconnected and never scans again. When an access point fails for the first time, `wpas_connection_failed()` (`wpa_supplicant/wpa_supplicant.c:9151`) calls `wpa_supplicant_fast_associate()` and returns without a scan request when that gives 1. It gives 1 whenever it has selected an access point of the last scan, also the one that just failed: with more than one network enabled an access point is ignored only from its second failure (`wpa_supplicant/events.c:1676`). `wpa_supplicant_connect()` (`wpa_supplicant/events.c:2058`) then starts nothing: the state is still `AUTHENTICATING` and `pending_bssid` the same, which `sme_event_auth_timed_out()` clears only after the call. With two networks known, a network with two access points comes to this when both are silent, since the one tried last is the only one left. By the code, so does a network with one, at its first failure after the ignore list was cleared; that was not tried alone.
+* Found: 2026-12-17 on the testing host, in milestone 92 (#6490), with the access points' guest frozen for 28 s while `machine.wifi.robust` ran.
+* Reproduction: two hostapd of one name, and a station that is joined to one of them and knows a second network. Stop both without a deauthentication, as by stopping their virtual machine, until the station has failed to join each once, within 5 s of its last scan, and let them go on. With `wpa_cli log_level debug` the last lines are `Already associated or trying to connect with the selected AP` and `State: AUTHENTICATING -> DISCONNECTED`, and nothing follows. The row `stopped` of `machine.wifi.robust` does this.
+* Evidence: [wifi-stalls.md](wifi-stalls.md) and issue #6490. The station was off for over 5 minutes in both tries while its own `iw dev wlan0 scan` listed the access points.
+* Rach2: `vendor/hostap/connection-failed-rescan.patch` asks for a scan unless the quick retry has started an attempt. `nix/wifi/default.nix` makes the same change to nixpkgs' 2.12.
+* Status: unreported.
+* Next: check the main branch, which was not read, then send the patch. The quick retry came with [a patch of August 2025](https://lists.infradead.org/pipermail/hostap/2025-August/043654.html), before which a failed join asked for a scan of the network's channels.
