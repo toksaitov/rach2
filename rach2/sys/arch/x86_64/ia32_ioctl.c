@@ -895,6 +895,7 @@ static const struct family families[] = {
     {0xAE, kvm},     /* KVM */
     {0xAF, NULL},    /* vhost */
     {0xB7, NULL},    /* namespaces */
+    {0xE5, NULL},    /* /dev/fuse */
 };
 
 #define FAMILIES ((int)(sizeof(families) / sizeof(families[0])))
