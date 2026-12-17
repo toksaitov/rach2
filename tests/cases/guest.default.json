@@ -7385,7 +7385,7 @@
     },
     {
       "case_id": "guest.default.devptsracemusl",
-      "behavior": "fstat and statx of a pipe, an eventfd, a socket and files of /proc, /dev and /dev/pts, and ustat of a device no mount has, without pause on three processors, find their mounts while three others make and take down devpts mounts by mount(2) and by fsmount and a fourth copies mount namespaces that hold them.",
+      "behavior": "fstat and statx of a pipe, an eventfd, a socket and files of /proc, /dev and /dev/pts, and ustat of a device no mount has and of every mount's, without pause on three processors, find their mounts while three others make and take down devpts mounts by mount(2) and by fsmount and a fourth copies mount namespaces that hold them.",
       "units": ["default", "musl/devptsracemusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -7395,7 +7395,7 @@
       "assertions": [
         {"assertion_id": "setup", "checks": "the program has a mount namespace of its own, private, with a tmpfs at /tmp", "source": "program"},
         {"assertion_id": "mounts", "checks": "each mounter makes and unmakes its 3000 devpts mounts, by mount(2) with and without newinstance and by fsmount, placed or closed unplaced, and the copier's namespaces each mount one, with no call refused", "source": "program"},
-        {"assertion_id": "stats", "checks": "every fstat and statx of the statters' descriptors succeeds and every ustat of a device no mount has is EINVAL while the mounts are made, and the kernel lives through them", "source": "program"}
+        {"assertion_id": "stats", "checks": "every fstat and statx of the statters' descriptors succeeds every ustat of a device no mount has is EINVAL, and every ustat of a mount's device succeeds or finds the mount gone, while the mounts are made, and the kernel lives through them", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

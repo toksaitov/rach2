@@ -15,13 +15,14 @@
  * copier makes mount namespaces that copy the devpts mounts there are, mounts
  * one of its own in each and lets it go with the namespace. The statters call
  * fstat and statx on a pipe, an eventfd, a socket, /proc/self/stat, /dev/null,
- * /dev/ptmx and a terminal of a mounted devpts, ustat on a device no mount
- * has, and read /proc/self/mountinfo and the descriptors' fdinfo, until every
- * mounter has made its mounts. The
+ * /dev/ptmx and a terminal of a mounted devpts, call ustat on a device no
+ * mount has and on the device of every mount /proc/self/mountinfo lists, and
+ * read the descriptors' fdinfo, until every mounter has made its mounts. The
  * kernel has no statmount or listmount, so the statters do not call them.
  *
  * The count of mounts each mounter makes is `rounds=N`, 3000 by default;
- * a forced run gives more. It works in a mount namespace of its own, made
+ * a forced run gives more, and the first mounter prints its count at each
+ * 20000th. It works in a mount namespace of its own, made
  * private, under a tmpfs of the namespace's own at /tmp, so that it makes and
  * removes nothing on the machine's file systems; the namespace's end takes
  * what is left. It must run as root, on more than one processor to be of use.
@@ -47,6 +48,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -187,6 +189,9 @@ static void mounter(int k, long rounds)
             child_fail("devpts unmount");
         }
         __sync_fetch_and_add(&sh->mounts, 1);
+        if (k == 0 && (i + 1) % 20000 == 0) {
+            printf("devptsracemusl: progress: %ld mounts\n", sh->mounts);
+        }
     }
     __sync_fetch_and_add(&sh->done, 1);
     _exit(0);
@@ -228,13 +233,45 @@ static void drain(int fd)
     }
 }
 
-/** A statter: fstat and statx the descriptors, ustat a device no mount has,
- * and read mountinfo and fdinfo, until the mounters end. */
+/** Call ustat on the device of each mount the mount table `mi` lists, and
+ * return how many calls were made; a mount gone since the read is EINVAL. */
+static long ustat_mounts(int mi)
+{
+    static char text[32768];
+    char *line, *next;
+    unsigned maj, min;
+    char ub[64];
+    long calls = 0;
+    ssize_t len = 0, got;
+
+    lseek(mi, 0, SEEK_SET);
+    while (len < (ssize_t)sizeof(text) - 1 &&
+           (got = read(mi, text + len, sizeof(text) - 1 - (size_t)len)) > 0) {
+        len += got;
+    }
+    text[len] = '\0';
+    for (line = text; *line; line = next) {
+        next = strchr(line, '\n');
+        next = next ? next + 1 : line + strlen(line);
+        if (sscanf(line, "%*s %*s %u:%u", &maj, &min) != 2) {
+            continue;
+        }
+        if (syscall(SYS_ustat, (unsigned long)(unsigned)makedev(maj, min), ub) != 0 &&
+            errno != EINVAL) {
+            child_fail("statter ustat of a mount");
+        }
+        calls++;
+    }
+    return calls;
+}
+
+/** A statter: fstat and statx the descriptors, call ustat on a device no
+ * mount has and on each mount's, and read fdinfo, until the mounters end. */
 static void statter(int k)
 {
     int fds[8], p[2], s[2], nfd = 0, mi, fi, pty, i;
     char path[64], buf[512];
-    long n = 0;
+    long n = 0, us = 0;
     struct stat st;
 
     if (pipe(p) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, s) != 0) {
@@ -274,14 +311,16 @@ static void statter(int k)
         if (syscall(SYS_ustat, NO_DEV, buf) != -1 || errno != EINVAL) {
             child_fail("statter ustat");
         }
-        if (++n % 64 == 0) {
-            drain(mi);
+        if (++n % 16 == 0) {
+            us += ustat_mounts(mi);
+        }
+        if (n % 64 == 0) {
             drain(fi);
             stat("/dev/pts/ptmx", &st);
         }
     }
     __sync_fetch_and_add(&sh->stats, n * nfd * 2);
-    __sync_fetch_and_add(&sh->ustats, n);
+    __sync_fetch_and_add(&sh->ustats, n + us);
     _exit(0);
 }
 
