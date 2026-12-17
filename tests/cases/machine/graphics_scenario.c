@@ -817,8 +817,9 @@ static void judge_line(struct graphics_case *s, char *command, size_t size)
     case IGT:
     case PIGLIT:
         snprintf(command, size,
-                 "results " GRAPHICS_REF "/%s/%s/%s.results " GRAPHICS_DIR "/out/%s.results",
-                 s->profile, s->runner == IGT ? "igt" : "piglit", s->test, s->test);
+                 "results " GRAPHICS_REF "/%s/%s/%s.results " GRAPHICS_DIR "/out/%s.results%s",
+                 s->profile, s->runner == IGT ? "igt" : "piglit", s->test, s->test,
+                 s->runner == IGT ? " -c " GRAPHICS_DIR "/runners/igt.clock" : "");
         break;
     case MODETEST:
         snprintf(command, size,

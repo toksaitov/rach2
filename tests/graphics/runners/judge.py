@@ -4,7 +4,7 @@ Usage:
   python3 -I judge.py webgl REF GOT [FLAKES] [-x EXCLUSIONS]
   python3 -I judge.py video REF GOT DECODERS-REF DECODERS-GOT [LIMITS [SPREAD]]
   python3 -I judge.py results REF GOT [SAMPLE [FLAKES]] [-l LIST] [-s SCOPE]
-      [-x EXCLUSIONS]
+      [-x EXCLUSIONS] [-c CLOCK]
   python3 -I judge.py modes REF GOT [FAULTS]
   python3 -I judge.py glmark2 REF GOT
   python3 -I judge.py deqp REF GOT [FLAKES] [-x EXCLUSIONS]
@@ -73,7 +73,13 @@ a comment. SCOPE, when given, names the part of both files that the run
 covers, one line each: `=NAME`, the name and every name below it
 (NAME@...), `~RE`, the names that the Python regular expression RE matches,
 and `!RE`, names left out although another line takes them; a name in no
-line of a SCOPE is not compared.
+line of a SCOPE is not compared. CLOCK, igt.clock, names the subtests whose
+verdict needs the guest's processors on time, each with a count of the
+kernel's that says they were not, `ERE COUNTER` a line, `#` beginning a
+comment: a subtest whose name ERE matches, which fails here where the
+reference passes, is not worse when the kernel's COUNTER in /proc/stat rose
+during the run, as `record` beside GOT gives it before and after, and is
+printed as `judge: clock: ...`.
 
 `modes` compares two modes files of modetest.sh by mode: the same modes in
 the same order, and each mode that the reference set and read back set here
@@ -385,8 +391,33 @@ def moved_outputs(ref, got):
             if len(names) == 1 and len(lone.get(key, ())) == 1}
 
 
+def clock_rises(clock_path, got_path):
+    """Return (ERE, COUNTER, RISE) for each line of CLOCK_PATH, RISE the
+    counter's rise in /proc/stat over the run that `record` beside GOT_PATH
+    holds, 0 when it holds no such counter."""
+    if not clock_path:
+        return []
+    counts = {}
+    with open(os.path.join(os.path.dirname(got_path), "record"), encoding="utf-8") as f:
+        for line in f:
+            w = line.split()
+            if len(w) == 3 and w[0] in ("kernel_before", "kernel_after") and w[2].isdigit():
+                counts[(w[0], w[1])] = int(w[2])
+    rises = []
+    with open(clock_path, encoding="utf-8") as f:
+        for line in f:
+            w = line.split()
+            if len(w) != 2 or w[0].startswith("#"):
+                continue
+            before = counts.get(("kernel_before", w[1]))
+            after = counts.get(("kernel_after", w[1]))
+            rise = after - before if before is not None and after is not None else 0
+            rises.append((re.compile(w[0]), w[1], rise))
+    return rises
+
+
 def results(ref_path, got_path, sample_path=None, flakes_path=None,
-            scope_path=None, exclusions_path=None, list_path=None):
+            scope_path=None, exclusions_path=None, list_path=None, clock_path=None):
     within = scope(scope_path)
     ref = {k: v for k, v in named(ref_path).items() if within(k)}
     got = {k: v for k, v in named(got_path).items() if within(k)}
@@ -398,8 +429,10 @@ def results(ref_path, got_path, sample_path=None, flakes_path=None,
             flakes = [re.compile(line.strip()) for line in f
                       if line.strip() and not line.startswith("#")]
     flaky = {name for name in set(ref) | set(got) if any(p.search(name) for p in flakes)}
+    rises = clock_rises(clock_path, got_path)
     moved = moved_outputs(ref, got)
     worse = []
+    clocked = 0
     for name in sorted(set(ref) - flaky):
         r, g, shown = ref[name], got.get(name), name
         if g is None and name in moved:
@@ -412,6 +445,12 @@ def results(ref_path, got_path, sample_path=None, flakes_path=None,
                 continue
         if g is None:
             worse.append((name, "%s: not run here, %s in the reference" % (name, r)))
+            continue
+        why = [(c, n) for p, c, n in rises if n > 0 and p.search(shown)]
+        if g == "fail" and r in ("pass", "skip-or-pass") and why:
+            print("judge: clock: %s: fail here, %s in the reference, %s rose by %d in the run" %
+                  (shown, r, why[0][0], why[0][1]))
+            clocked += 1
         elif r in ("pass", "skip") and g != r:
             worse.append((name, "%s: %s here, %s in the reference" % (shown, g, r)))
         elif r == "skip-or-pass" and g not in ("skip", "pass"):
@@ -421,9 +460,10 @@ def results(ref_path, got_path, sample_path=None, flakes_path=None,
             worse.append((name, "%s: %s here, not in the reference" % (name, got[name])))
     worse = report(worse, excluded(exclusions_path), lambda w: w[0])
     verdict = "fail" if worse or not got else "pass"
-    print("judge: result: %s results %d in the reference, %d here, %d worse than Debian's%s" %
+    print("judge: result: %s results %d in the reference, %d here, %d worse than Debian's%s%s" %
           (verdict, len(ref), len(got), len(worse),
-           ", %d flakes named" % len(flaky) if flakes_path else ""))
+           ", %d flakes named" % len(flaky) if flakes_path else "",
+           ", %d failures of the clock" % clocked if clocked else ""))
     return verdict == "pass"
 
 
@@ -587,7 +627,7 @@ def main():
     rest = sys.argv[1:]
     while rest:
         a = rest.pop(0)
-        if a in ("-l", "-s", "-x") and rest:
+        if a in ("-c", "-l", "-s", "-x") and rest:
             opts[a] = rest.pop(0)
         else:
             args.append(a)
@@ -606,12 +646,15 @@ def main():
 def judge(kind, args, opts):
     """Run the comparison KIND on ARGS and OPTS; return whether it passed."""
     x, s, l = opts.get("-x"), opts.get("-s"), opts.get("-l")
+    if "-c" in opts and kind != "results":
+        args = []
     if len(args) in (3, 4) and kind == "webgl" and not s:
         ok = webgl(args[1], args[2], x, args[3] if len(args) == 4 else None)
     elif len(args) in (5, 6, 7) and kind == "video" and not opts:
         ok = video(*args[1:])
     elif len(args) in (3, 4, 5) and kind == "results":
-        ok = results(*args[1:], scope_path=s, exclusions_path=x, list_path=l)
+        ok = results(*args[1:], scope_path=s, exclusions_path=x, list_path=l,
+                     clock_path=opts.get("-c"))
     elif len(args) in (3, 4) and kind == "modes" and not opts:
         ok = modes(*args[1:])
     elif len(args) == 3 and kind == "glmark2" and not opts:
@@ -626,6 +669,7 @@ def judge(kind, args, opts):
         sys.exit("usage: judge.py webgl REF GOT [FLAKES] [-x EXCLUSIONS]"
                  " | video REF GOT DECODERS-REF DECODERS-GOT [LIMITS [SPREAD]]"
                  " | results REF GOT [SAMPLE [FLAKES]] [-l LIST] [-s SCOPE] [-x EXCLUSIONS]"
+                 " [-c CLOCK]"
                  " | modes REF GOT [FAULTS] | glmark2 REF GOT"
                  " | deqp REF GOT [FLAKES] [-x EXCLUSIONS]"
                  " | vkcube REF GOT [TIMING-REF TIMING-GOT] | gate GATE MEASURES")
