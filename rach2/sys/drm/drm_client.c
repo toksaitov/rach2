@@ -58,9 +58,10 @@
  * virtio-gpu's of scattered pages, gives no `vmap`; there fbcon draws on a
  * shadow in the kernel's heap, and a worker, `kdrmcon`, copies the rows
  * fbcon changed (`fbcon_take_damage`) into the buffer's pages through
- * their `page` hook and flushes them to the display as DIRTYFB would,
- * CON_FLUSH_MS after the last flush at the soonest, as Linux's fbdev
- * emulation does for a shmem driver with its shadow and damage worker.
+ * their `page` hook and, on a device that needs flushes, flushes them to
+ * the display as DIRTYFB would, CON_FLUSH_MS after the last flush at the
+ * soonest, as Linux's fbdev emulation does for a shmem driver with its
+ * shadow and damage worker.
  *
  * The firmware's framebuffer (fbdrm) is the screen itself, so there the
  * console draws on it directly, as it did before the device registered,
@@ -507,14 +508,16 @@ static volatile uint8_t *con_base(void)
 /**
  * A shadow for the console's buffer, `h` rows of its pitch, in `*base`:
  * the one fbcon has when it is that size, else a new one in `con.next`,
- * zeroed. 0, -ENODEV for a device whose buffers can be neither mapped nor
- * flushed (no `page` hook or no `fb_dirty`), or -ENOMEM.
+ * zeroed. A device without `fb_dirty`, such as vkms, which composes from
+ * the buffer's pages at each vblank, needs only the copy, as Linux's fbdev
+ * emulation calls a framebuffer's dirty hook only where it has one. 0,
+ * -ENODEV for a buffer with no `page` hook, or -ENOMEM.
  */
-static int32_t con_shadow_make(struct drm_device *dev, uint32_t h, volatile uint8_t **base)
+static int32_t con_shadow_make(uint32_t h, volatile uint8_t **base)
 {
     uint32_t bytes = con.fb->pitches[0] * h;
 
-    if (!con.obj->funcs || !con.obj->funcs->page || !dev->mode_config.fb_dirty) {
+    if (!con.obj->funcs || !con.obj->funcs->page) {
         return -ENODEV;
     }
     if (con.shadow && con.shadow_bytes == bytes) {
@@ -665,7 +668,7 @@ static int32_t con_place(struct drm_device *dev, uint32_t gen, int dark,
         return 0;
     }
     *base = con_vmap();
-    if (*base == NULL && (err = con_shadow_make(dev, h, base)) != 0) {
+    if (*base == NULL && (err = con_shadow_make(h, base)) != 0) {
         return err;
     }
     con_describe(screen, vw, vh);
@@ -746,7 +749,8 @@ static void con_copy(uint32_t from, uint32_t to)
 }
 
 /** Copy the rows fbcon changed on the shadow into the console's buffer and
- * flush them to the display. Process context; the flush may sleep. */
+ * flush them to the display on a device that needs flushes (`fb_dirty`).
+ * Process context; the flush may sleep. */
 static void con_flush(void)
 {
     struct drm_framebuffer *fb;
@@ -767,6 +771,9 @@ static void con_flush(void)
     con_copy(top * con.fb->pitches[0], end * con.fb->pitches[0]);
     dev = con.dev;
     fb = con.fb;
+    if (!dev->mode_config.fb_dirty) {
+        return;
+    }
     drm_dev_get(dev);
     /* A framebuffer's references and its flush are the mode lock's, which
      * a commit on another processor may hold without the big lock. */
