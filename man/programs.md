@@ -735,6 +735,7 @@ A configuration adds these commands by importing a module of [nix/apps/](../nix/
 | `libreoffice` | `nix/apps/libreoffice` | `/run/current-system/sw/bin/libreoffice` | [libreoffice(1)](man1/libreoffice.1) |
 | `prism-appimage` | `nix/apps/prism/appimage.nix` | `/run/current-system/sw/bin/prism-appimage` | [prism-appimage(1)](man1/prism-appimage.1) |
 | `prismlauncher` | `nix/apps/prism` | `/run/current-system/sw/bin/prismlauncher` | [prismlauncher(1)](man1/prismlauncher.1) |
+| `rach2-game` | `nix/apps/games` | `/run/current-system/sw/bin/rach2-game` | [rach2-game(1)](man1/rach2-game.1) |
 | `rider` | `nix/apps/rider` | `/run/current-system/sw/bin/rider` | [rider(1)](man1/rider.1) |
 | `slack` | `nix/apps/slack` | `/run/current-system/sw/bin/slack` | [slack(1)](man1/slack.1) |
 | `telegram-desktop` | `nix/apps/telegram` | `/run/current-system/sw/bin/telegram-desktop` | [telegram-desktop(1)](man1/telegram-desktop.1) |

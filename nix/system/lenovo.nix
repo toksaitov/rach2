@@ -18,6 +18,7 @@ in
     ../apps/chatgpt
     ../apps/claude
     ../apps/clion
+    ../apps/games
     ../apps/idea
     ../apps/java
     ../apps/libreoffice

@@ -1,4 +1,4 @@
-.Dd December 9, 2026
+.Dd December 17, 2026
 .Dt RACH2-GAME 1
 .Os Rach2
 .Sh NAME
@@ -22,6 +22,19 @@ through the x86-64 GNU root's GE-Proton11-12 at
 It uses WoW64 and WineD3D's OpenGL renderer with fsync enabled.
 Steam is not required.
 The program's arguments and exit status pass through Proton.
+.Pp
+The NixOS system has the same launcher and the same Proton.
+There
+.Nm
+runs in a file system of the usual layout, through
+.Xr bwrap 1 ,
+whose
+.Pa /opt
+holds that Proton alone at
+.Pa /opt/proton ,
+so that a prefix made on the GNU root keeps its links into it.
+That system has no
+.Fl -umu .
 .Pp
 .Fl -id
 chooses a decimal game ID.

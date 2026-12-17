@@ -24,6 +24,7 @@ let
       ../../man/man1/libreoffice.1
       ../../man/man1/prism-appimage.1
       ../../man/man1/prismlauncher.1
+      ../../man/man1/rach2-game.1
       ../../man/man1/rach2-language.1
       ../../man/man1/rach2-profile.1
       ../../man/man1/rach2-wifi.1
@@ -54,6 +55,11 @@ let
       ../../utils
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce
+      ../../vendor/gnu/games/rach2-game.sh
+      ../../vendor/gnu/proton/dinput-shutdown.patch
+      ../../vendor/gnu/proton/prepare_dinput.py
+      ../../vendor/gnu/proton/sources.txt
+      ../../vendor/gnu/sources-extra.txt
       ../../vendor/tailscale/LICENSE
       ../../vendor/tailscale/PATENTS
       ../../vendor/tailscale/third-party.txt
