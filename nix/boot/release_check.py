@@ -1111,8 +1111,9 @@ def real_base(top):
     disk's layout, with the menu of a root that has a desktop, as a release leaves
     it, and a data partition after it that holds only a home."""
     with open(top + "/machine.log", "w", encoding="utf-8") as log:
-        done = subprocess.run(["make", "-C", REPO, "ARCH=x86_64", "machine", "GNU_AGENTS=all",
-                               "GNU_APPS=all"], stdout=log, stderr=log, check=False)
+        done = subprocess.run(["make", "-j16", "-C", REPO, "ARCH=x86_64", "machine",
+                               "GNU_AGENTS=all", "GNU_APPS=all"],
+                              stdout=log, stderr=log, check=False)
     if done.returncode != 0:
         raise Failed("make machine failed: " + top + "/machine.log")
     disk = top + "/base.disk"

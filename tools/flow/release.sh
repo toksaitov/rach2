@@ -182,8 +182,8 @@
 #   arguments that does not take it over stops it.
 # * build: SHA is built for the Lenovo on the testing host, in the copy
 #   `build/worktrees/release` of the owner's, /home/testing/rach2, with
-#   `ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all`, whose GNU root has
-#   every package of the agents and apps layers and Doom's WAD, the host's
+#   `ARCH=x86_64 make -j16 machine GNU_AGENTS=all GNU_APPS=all`, whose GNU root
+#   has every package of the agents and apps layers and Doom's WAD, the host's
 #   /etc/rach2/doom1.wad copied into the copy before the build. The build is
 #   incremental, in the copy as the last release left it, with no make clean:
 #   testing.sh replaces the copy's tracked files with SHA's, and a file that
@@ -1068,7 +1068,7 @@ build()
     cd "$state/wt" || fail build "no worktree"
     native='' payload=''
     if has lenovo; then
-        native="ARCH=x86_64 make native-assets &&"
+        native="ARCH=x86_64 make -j16 native-assets &&"
         payload=tests/native/prepared.tar.gz
     fi
     nixos='' nixfiles=''
@@ -1091,7 +1091,7 @@ build()
         held "$bd_job" sh tools/dev/testing.sh run \
             "$WAD && $(owner_list krffs/machine_authorized_keys) &&
             $(owner_list krffs/recovery_authorized_keys) &&
-            ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all && $staged &&
+            ARCH=x86_64 make -j16 machine GNU_AGENTS=all GNU_APPS=all && $staged &&
             $native $nixos cd $ARCH_DIR &&
             gzip -1 -c images/os-real-gnu.ext2 > images/os-real-gnu.ext2.gz &&
             sha256sum rach2/kernel rach2-recovery/kernel utils/sbin/bootctl $RECOVERY_IMAGE images/os-real-gnu.ext2 $payload $nixfiles \
@@ -2973,8 +2973,9 @@ failing()
 # that -p keeps between runs. testing.sh syncs the worktree STATE/prepare/wt,
 # at SHA, over the copy's tracked files and its .git and leaves its build/
 # in place, so the copy is checked out at SHA where it stands and make
-# rebuilds only what SHA changed. Run in the background; it ends as
-# testing.sh, whose status is the command's.
+# rebuilds only what SHA changed, with -j16, since a make without -j runs one
+# job on that host. Run in the background; it ends as testing.sh, whose status
+# is the command's.
 prepare_wsl()
 {
     cd "$pdir/wt" || exit 1
@@ -2983,7 +2984,7 @@ prepare_wsl()
     nixos=''
     ! new_system || nixos=$(nix_release)
     exec sh tools/dev/testing.sh run "$WAD && $(owner_list krffs/machine_authorized_keys) &&
-        ARCH=i686 make && ARCH=x86_64 make && $nixos
+        ARCH=i686 make -j16 && ARCH=x86_64 make -j16 && $nixos
         ARCH='i686 x86_64' tests/run style host"
 }
 
@@ -3489,7 +3490,7 @@ nix_release()
     for nr_m in $(setting lenovo system-modules); do
         nr_list="$nr_list \$PWD/$nr_m"
     done
-    echo "ARCH=x86_64 make nix-release NIX_MODULES=\"[$nr_list ]\" &&"
+    echo "ARCH=x86_64 make -j16 nix-release NIX_MODULES=\"[$nr_list ]\" &&"
 }
 
 # write_release [LINE]: write /etc/rach2/release of the system the machine

@@ -1629,7 +1629,7 @@ static int machine_rerun_rows(struct release *r)
                f->status == 75 && fx_has(record(r), "\nagain lenovo dirprobe.ext2\n") &&
                    count(record(r), "^full done ") == 1 && !fx_has(record(r), "trial done ") &&
                    !fx_has(record(r), "lenovo done ") && called(r, "^testing .* run ") &&
-                   called(r, "^ +ARCH=x86_64 make native-assets && +cd "),
+                   called(r, "^ +ARCH=x86_64 make -j16 native-assets && +cd "),
                "-r runs again only the native failure on a new install") &&
          ok;
     /* A rerun that failed before the Lenovo's step, or was stopped during
@@ -1677,7 +1677,7 @@ static int build_rows(struct release *r)
                f->status == 75 && !fx_has(record(r), "build done ") && called(r, expected) &&
                    called(r, "^ +sh ports/doom/fetch_wad.sh && " OWNER_LIST("machine") " &&$") &&
                    called(r, "^ +" OWNER_LIST("recovery") " &&$") &&
-                   called(r, "^ +ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all && ") &&
+                   called(r, "^ +ARCH=x86_64 make -j16 machine GNU_AGENTS=all GNU_APPS=all && ") &&
                    !called(r, "make clean"),
                "machine build takes the host's WAD and builds incrementally, with no make "
                "clean");
