@@ -119,9 +119,9 @@ ifeq ($(OS),Windows_NT)
 endif
 -include $(HOST_FIXTURE_PREFIX)/pagecache-sources/00-pagecache_hosttest.o.d
 
-$(HOST_FIXTURE_PREFIX)/kstack-sources/kstack.inc: rach2/sys/proc/process.h rach2/sys/arch/i686/cpu.h rach2/sys/syscall_proc.c $(HOST_EXTRACT)
+$(HOST_FIXTURE_PREFIX)/kstack-sources/kstack.inc: rach2/sys/arch/i686/cpu.h rach2/sys/syscall_proc.c $(HOST_EXTRACT)
 	@mkdir -p $(@D)
-	$(HOST_EXTRACT) $@ -f rach2/sys/proc/process.h '#define KERNEL_STACK_SIZE' -f rach2/sys/arch/i686/cpu.h '#define PAGE_SIZE' -f rach2/sys/syscall_proc.c kstack_alloc kstack_free kstack_overrun_pid
+	$(HOST_EXTRACT) $@ -f rach2/sys/arch/i686/cpu.h '#define PAGE_SIZE|KERNEL_STACK_SIZE' -f rach2/sys/syscall_proc.c kstack_alloc kstack_free kstack_overrun_pid
 
 $(HOST_FIXTURE_PREFIX)/kstack: tests/host/fixtures/kstack.c $(HOST_FIXTURE_PREFIX)/kstack-sources/kstack.inc $(HOST_EXTRACT) rach2/sys/proc/process.h rach2/sys/arch/i686/cpu.h rach2/sys/syscall_proc.c $(HOST_KERNEL_FIXTURE_INPUTS)
 	@mkdir -p $(HOST_FIXTURE_PREFIX)/kstack-sources
