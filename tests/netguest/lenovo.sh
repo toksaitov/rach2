@@ -152,7 +152,7 @@ fetch_run()
 {
     [ -n "$out" ] || out=$tree/build/runs/netguest-lenovo-$(date +%Y%m%dT%H%M%S)
     mkdir -p "$out" || fail "no directory $out"
-    rm -rf "$out/run"
+    rm -rf "${out:?}/run"
     on "tar -cf - -C $remote run" | tar -xf - -C "$out" || fail "the run's directory was not fetched"
     echo "lenovo: the run's directory is in $out/run"
 }
