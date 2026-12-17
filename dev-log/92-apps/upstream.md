@@ -222,27 +222,16 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: reproduce on Mozilla's own build of the current release with a pack installed by hand and an update offered, and see whether the page follows the second `intl:app-locales-changed`; then report.
 
-## Firefox waits for a media update when it quits
+## Firefox forgets a request in its TLS handshake when the network changes, and then cannot quit
 
-* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`.
-* Fails: the window closes and Firefox stays alive with GMPProvider holding its shutdown barrier. `AddonManager.sys.mjs:620` registers the provider's shutdown as a blocker. `GMPProvider.sys.mjs:825` awaits each wrapper, whose `shutdown()` returns the pending update at line 669. The update awaits `GMPInstallManager.checkForAddons()` and any installation at lines 429 to 438. `GMPInstallManager.sys.mjs:374` awaits the Chromium component update service while checking the add-on list.
-* Found: 2026-12-17 in milestone 92's Lenovo user test and reproduced the same day on the testing host on Linux 6.18.67 in QEMU.
-* Reproduction: start Firefox with a fresh profile and quit while the first media update is in progress. The reference run in `dev-log/92-apps/firefox-network.md` brings a bridge up and down during the update and records which rounds stall.
-* Evidence: [issue #6407](https://github.com/toksaitov/rach2/issues/6407) and [the Linux run](firefox-network.md).
-* Rach2: no Firefox patch.
+* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`; the lines are of Mozilla's tag `FIREFOX_162_0_RELEASE`.
+* Fails: a change of a network interface makes Firefox mark its active HTTP/1 connections (`nsHttpConnectionMgr::OnMsgVerifyTraffic`, `netwerk/protocol/http/nsHttpConnectionMgr.cpp:2708`), and 5 s later, `network.http.network-changed.timeout`, it closes each that moved no byte since. `ConnectionEntry::PruneNoTraffic` (`ConnectionEntry.cpp:823`) calls `nsHttpConnection::Close`, which closes the socket and, unlike `CloseTransaction`, does not tell the connection's request. A request that waits for its answer still gets an error, but one whose connection is in its TLS handshake gets no answer, no error and no timeout, since the handshake's own limit of 30 s (`nsHttpConnection.cpp:1403`) went with the connection. When that request is the add-on manager's, the task that awaits it blocks shutdown: the window closes, the process stays, and after 60 s `AsyncShutdown` ends it as a crash. The blockers seen are GMPProvider (`AddonManager.sys.mjs:620`, `GMPProvider.sys.mjs:825`) and `AddonRepository Background Updater` (`AddonRepository.sys.mjs:698`).
+* Found: 2026-12-17 in milestone 92's user test on the LENOVO, where a Docker bridge came up, and the same day in QEMU on the testing host, on Rach2 and on Linux 6.18.67.
+* Reproduction: start Firefox with a new profile; 9.5 s later drop all TCP input from port 443 but SYN-ACKs, so that connections open and their handshakes stall; 2.5 s later add a bridge with an address and remove it; quit 7 s after that. Six of six quits hung on Rach2, and both that were tried on Linux. Without a quit: a page that fetches an `https` address whose server accepts and says nothing, and a bridge that comes and goes, leave the fetch pending without end.
+* Evidence: [issue #6407](https://github.com/toksaitov/rach2/issues/6407); `firefox-network.md` beside this file, whose rounds 8 and 39 hung on Linux with a bridge that came and went, though their requests were not traced.
+* Rach2: the system's policy sets the time to 60 s (`nix/desktop/default.nix`), past the handshake's 30, so a stalled handshake ends with an error. None of six forced quits hung with it. Firefox itself is not patched.
 * Status: unreported.
-* Next: reproduce on Mozilla's own build with a controlled delay to the component request and check cancellation at provider shutdown.
-
-## Firefox waits for its add-on repository updater when it quits
-
-* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`.
-* Fails: the browser's background add-on repository update can hold shutdown until Firefox crashes. `AddonRepository.sys.mjs:698` registers the update as a blocker of provider shutdown. The task awaits an add-on metadata lookup at line 683 and an update of the add-on manager's repository data at line 696. The journal identifies the task and leaves the awaited step unresolved.
-* Found: 2026-12-17 in milestone 92, on the testing host on Linux 6.18.67 in QEMU.
-* Reproduction: round 39 of the fresh-profile starts and quits in `dev-log/92-apps/firefox-network.md`. The run varied the timing of bridge changes and left the browser's network requests enabled.
-* Evidence: [the Linux run](firefox-network.md) and [issue #6411](https://github.com/toksaitov/rach2/issues/6411).
-* Rach2: no Firefox patch.
-* Status: unreported.
-* Next: identify the pending operation inside `backgroundUpdateCheck()` during the shutdown wait and reproduce it on Mozilla's own build.
+* Next: reproduce on Mozilla's own build of the current release with the page above, then report it with a patch that closes the request with the connection.
 
 ## Telegram Desktop ends on a null pointer where no keymaps are installed
 

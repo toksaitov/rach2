@@ -366,7 +366,20 @@ in
         programs.labwc.enable = true;
         nixpkgs.overlays = [ labwcPatched ];
         programs.xwayland.enable = true;
-        programs.firefox.enable = true;
+        programs.firefox = {
+          enable = true;
+          # After a change of the network, such as a bridge of Docker's,
+          # Firefox closes each HTTP/1 connection that stays silent for this
+          # many seconds, 5 by default. One still in its TLS handshake it closes
+          # without a word to the request that waits on it, and such a request
+          # of the add-on check keeps Firefox from quitting. 60 is past the 30
+          # seconds after which a handshake ends with an error.
+          # dev-log/92-apps/upstream.md has the fault.
+          policies.Preferences."network.http.network-changed.timeout" = {
+            Value = 60;
+            Status = "default";
+          };
+        };
         hardware.graphics.enable = true;
 
         services.pipewire = {
