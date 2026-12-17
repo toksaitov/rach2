@@ -1228,18 +1228,25 @@ static void only(void)
     }
 }
 
-/** Process `p` of the load: `n` operations drawn from the seed. */
-static void worker(long seed, long p, long n)
+/** Become process `p` of a load: its letter, its generator drawn from the
+ * seed and its areas, the shared two and its own. */
+static void enter(long seed, long p)
 {
-    int total = 0, i, w;
-    long k;
-
     me = p;
     who = (char)('a' + p);
     rng = (unsigned long long)seed * 0x9E3779B97F4A7C15ULL + (unsigned long long)p + 1;
     snprintf(area[0], sizeof(area[0]), VOLUME "/s0");
     snprintf(area[1], sizeof(area[1]), VOLUME "/s1");
     snprintf(area[2], sizeof(area[2]), VOLUME "/p%ld", p);
+}
+
+/** Process `p` of the load: `n` operations drawn from the seed. */
+static void worker(long seed, long p, long n)
+{
+    int total = 0, i, w;
+    long k;
+
+    enter(seed, p);
     only();
     for (i = 0; i < NOPS; i++)
         total += OPS[i].weight;
@@ -1400,12 +1407,7 @@ static void coda(long seed)
     int fd;
 
     require(procs < 8, "cut.coda with eight processes");
-    me = procs;
-    who = (char)('a' + procs);
-    rng = (unsigned long long)seed * 0x9E3779B97F4A7C15ULL + (unsigned long long)procs + 1;
-    snprintf(area[0], sizeof(area[0]), VOLUME "/s0");
-    snprintf(area[1], sizeof(area[1]), VOLUME "/s1");
-    snprintf(area[2], sizeof(area[2]), VOLUME "/p%ld", procs);
+    enter(seed, procs);
     snprintf(q, sizeof(q), VOLUME "/p%ld", procs);
     if (!done(mkdir(q, 0755), 0, q))
         snprintf(area[2], sizeof(area[2]), VOLUME "/s1");
@@ -1436,6 +1438,494 @@ static void coda(long seed)
     remount(0);
     require(stat(VOLUME "/trap", &st) == 0, "/trap after the remount");
     rounds(30);
+}
+
+/* The ways cut.load=truncs has ext2 make the frees it keeps, a phase each
+ * (ext2.Readme.md): a sync; an fsync of the cut files alone, or of the new
+ * ones alone; the writeback, every 50 ms; a list of more frees than the 64 a
+ * mount keeps; and ENOSPC. */
+enum { BY_SYNC, BY_FSYNC_CUT, BY_FSYNC_NEW, BY_WRITEBACK, BY_FULL, BY_ENOSPC, PHASES };
+static const char *const PHASE[PHASES] = {"sync",      "fsync-cut", "fsync-new",
+                                          "writeback", "full",      "enospc"};
+/* The processes of cut.load=truncs that cut files, and those beside them
+ * that make directories and files; the files a cutter holds at once, and
+ * the pairs of a directory and its file a maker holds. */
+#define CUTTERS  2
+#define MAKERS   2
+#define HOLD     3
+#define PAIRS    12
+/* The most blocks of a cut file. */
+#define CUT_MOST 64
+
+/** Tell the host that file `k`, synced, is as it reads now, as `note` does,
+ * with the digest over each chunk below its size. */
+static void note_whole(int k)
+{
+    long long chunks[CUT_MOST];
+    char p[192];
+    struct stat st;
+    int fd, n;
+
+    path(k, p, sizeof(p));
+    fd = open(p, O_RDONLY);
+    require(fd >= 0 && fstat(fd, &st) == 0, p);
+    if (st.st_size != obj[k].size)
+        fail("%s holds %lld bytes, where its writes left %lld", p, (long long)st.st_size,
+             obj[k].size);
+    for (n = 0; n < CUT_MOST && (long long)n * CHUNK < obj[k].size; n++)
+        chunks[n] = n;
+    say("ext2cut: synced f %s %lld %08lx\n", p, obj[k].size, digest(fd, obj[k].size, chunks, n));
+    require(close(fd) == 0, p);
+    obj[k].synced = 1;
+}
+
+/** Make file `k`, a free slot, of `blocks` blocks of records in the area of
+ * the process, synced with the directories above it, so that the device
+ * holds the pointers to its blocks, and named synced. Whether it was made:
+ * ENOSPC gives it up, or leaves it shorter. */
+static int make_blocks(int k, long blocks)
+{
+    char p[192];
+    long long at, size = (long long)blocks * CHUNK;
+    int fd, ok = 1;
+
+    obj[k] = (struct obj){'f', "", -1 - 2, next_id++, 1, 0, 0, -1, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
+    path(k, p, sizeof(p));
+    fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (!done(fd, 0, p)) {
+        obj[k].kind = 0;
+        return 0;
+    }
+    for (at = 0; ok && at < size; at += FLAT)
+        ok = put_records(fd, obj[k].id, 1, at, size - at < FLAT ? (long)(size - at) : FLAT);
+    resize(k, fd);
+    require(fsync(fd) == 0 && close(fd) == 0, p);
+    sync_up(k);
+    note_whole(k);
+    return 1;
+}
+
+/** Cut file `k` to nothing, or remove it, which frees its blocks as
+ * `ext2_punch` does, with what phase `phase` does after it: an fsync of the
+ * cut file, named synced empty, in BY_FSYNC_CUT; a sync one time in two in
+ * BY_SYNC; a sleep past the writeback's age in BY_WRITEBACK. */
+static void cut_file(int k, int phase)
+{
+    char p[192];
+    int fd;
+
+    unsync(k);
+    path(k, p, sizeof(p));
+    if (pick(2)) {
+        require(unlink(p) == 0, p);
+        obj[k].kind = 0;
+    } else {
+        require(truncate(p, 0) == 0, p);
+        obj[k].size = 0;
+        if (phase == BY_FSYNC_CUT) {
+            fd = open(p, O_WRONLY);
+            require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, p);
+            note(k);
+        }
+    }
+    if (phase == BY_SYNC && pick(2))
+        sync();
+    if (phase == BY_WRITEBACK)
+        usleep(100000);
+}
+
+/**
+ * A cutter of cut.load=truncs in phase `phase`: `n` files of 1 to CUT_MOST
+ * blocks made in its area and synced, each then cut to nothing or removed,
+ * HOLD at a time, so that ext2 keeps their frees while the makers beside it
+ * take blocks of the same group; at the end the empty files removed. In
+ * BY_FULL the files are of a block or two, three times as many, all cut in
+ * a row past the room of the list; in BY_ENOSPC they are all made and then
+ * all cut, and the frees left kept for the fill that follows.
+ */
+static void cutter(int phase, long n)
+{
+    int live[MAXOBJ], held = 0, i, k;
+    char p[192];
+
+    if (phase == BY_FULL)
+        n *= 3;
+    for (i = 0; i < n; i++) {
+        k = fresh();
+        if (k < 0)
+            break;
+        if (!make_blocks(k, phase == BY_FULL ? 1 + pick(2) : 1 + pick(CUT_MOST)))
+            continue;
+        live[held++] = k;
+        if (held > HOLD && phase != BY_FULL && phase != BY_ENOSPC) {
+            cut_file(live[0], phase);
+            memmove(live, live + 1, --held * sizeof(live[0]));
+        }
+    }
+    for (i = 0; i < held; i++)
+        cut_file(live[i], phase);
+    for (k = 0; k < MAXOBJ; k++)
+        if (obj[k].kind == 'f') {
+            unsync(k);
+            path(k, p, sizeof(p));
+            require(unlink(p) == 0, p);
+            obj[k].kind = 0;
+        }
+}
+
+/** Remove the pair of directory `d` and its file `f`, -1 for none. */
+static void drop_pair(int d, int f)
+{
+    char p[192];
+
+    if (f >= 0) {
+        unsync(f);
+        path(f, p, sizeof(p));
+        require(unlink(p) == 0, p);
+        obj[f].kind = 0;
+    }
+    path(d, p, sizeof(p));
+    removing(p);
+    require(rmdir(p) == 0, p);
+    obj[d].kind = 0;
+}
+
+/**
+ * A maker of cut.load=truncs in phase `phase`: `n` directories made in its
+ * area, each with a file of 1 to 4 blocks, synced in BY_FSYNC_NEW alone; the
+ * oldest pair removed once PAIRS are held, and every one at the end.
+ */
+static void maker(int phase, long n)
+{
+    int ring[PAIRS][2], held = 0, i, d, f, fd;
+    char p[192];
+
+    for (i = 0; i < n; i++) {
+        if (held == PAIRS) {
+            drop_pair(ring[0][0], ring[0][1]);
+            memmove(ring, ring + 1, --held * sizeof(ring[0]));
+        }
+        d = fresh();
+        if (d < 0)
+            break;
+        obj[d] = (struct obj){'d', "", -1 - 2, next_id++, 0, 0, 0, -1, 0};
+        snprintf(obj[d].name, sizeof(obj[d].name), "%c.%x", who, obj[d].id);
+        path(d, p, sizeof(p));
+        if (!done(mkdir(p, 0755), 0, p)) {
+            obj[d].kind = 0;
+            continue;
+        }
+        f = fresh();
+        if (f >= 0) {
+            obj[f] = (struct obj){'f', "", d, next_id++, 1, 0, 0, -1, 0};
+            snprintf(obj[f].name, sizeof(obj[f].name), "%c.%x", who, obj[f].id);
+            path(f, p, sizeof(p));
+        }
+        fd = f < 0 ? -1 : open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (f < 0) {
+            /* No slot is left for the file: the directory stays empty. */
+        } else if (!done(fd, 0, p)) {
+            obj[f].kind = 0;
+            f = -1;
+        } else {
+            put_records(fd, obj[f].id, 1, 0, CHUNK * (1 + pick(4)));
+            resize(f, fd);
+            if (phase == BY_FSYNC_NEW) {
+                require(fsync(fd) == 0, p);
+                sync_up(f);
+            }
+            require(close(fd) == 0, p);
+            if (phase == BY_FSYNC_NEW)
+                note(f);
+        }
+        ring[held][0] = d;
+        ring[held++][1] = f;
+        if (phase == BY_WRITEBACK)
+            usleep(20000);
+    }
+    while (held > 0) {
+        held--;
+        drop_pair(ring[held][0], ring[held][1]);
+    }
+}
+
+/** Run as processes `first` to `last` - 1 of cut.load=truncs in phase
+ * `phase`, the cutters and then the makers, each with names of its own, and
+ * wait for them. */
+static void team(long seed, int phase, long first, long last, long n)
+{
+    pid_t pid[CUTTERS + MAKERS];
+    long p;
+    int status;
+
+    for (p = first; p < last; p++) {
+        pid[p] = fork();
+        require(pid[p] >= 0, "fork");
+        if (pid[p] != 0)
+            continue;
+        enter(seed, p);
+        rng ^= (unsigned long long)(phase + 1) * 0xD1B54A32D192ED03ULL;
+        next_id = ((unsigned)phase + 1) << 12;
+        if (p < CUTTERS)
+            cutter(phase, n);
+        else
+            maker(phase, 2 * n);
+        _exit(0);
+    }
+    for (p = first; p < last; p++) {
+        require(waitpid(pid[p], &status, 0) == pid[p], "wait");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a process of the load");
+    }
+}
+
+/** Read the first line of the file of /proc/sys `p` into `buf`. */
+static void sysctl_get(const char *p, char *buf, size_t size)
+{
+    int fd = open(p, O_RDONLY);
+    long n;
+
+    require(fd >= 0, p);
+    n = read(fd, buf, size - 1);
+    require(n > 0 && close(fd) == 0, p);
+    buf[n] = 0;
+    buf[strcspn(buf, "\n")] = 0;
+}
+
+/**
+ * The load of cut.load=truncs: files of 1 to 64 blocks, synced, then cut to
+ * nothing or removed by CUTTERS processes while MAKERS make directories with
+ * a file in each in the same block group, on a volume of one group filled
+ * until `cut.room=` blocks are free past the reserved ones and the 256 below
+ * which ext2 keeps no free, so that the frees it keeps meet allocations
+ * soon after they are made. Each process makes `cut.files=` files, or twice
+ * as many pairs, a phase for each way the frees are made (PHASE). In
+ * BY_ENOSPC the cutters run first and leave their frees kept, then a filler
+ * writes the ballast to ENOSPC, which makes them and takes their blocks,
+ * while the makers run; then the ballast is cut back.
+ */
+void truncs_load(void)
+{
+    static const char *const flusher[2] = {"/proc/sys/vm/dirty_writeback_centisecs",
+                                           "/proc/sys/vm/dirty_expire_centisecs"};
+    long seed = opt("cut.seed=", 6315), n = opt("cut.files=", 12), room = opt("cut.room=", 400);
+    char q[64], was[2][32];
+    struct stat st;
+    pid_t pid;
+    int phase, i, status;
+
+    require(n > 0 && n * 3 <= MAXOBJ && room >= 0, "the load's arguments");
+    procs = CUTTERS + MAKERS;
+    require(mkdir(VOLUME "/s0", 0755) == 0 && mkdir(VOLUME "/s1", 0755) == 0, "mkdir");
+    for (i = 0; i < procs; i++) {
+        snprintf(q, sizeof(q), VOLUME "/p%d", i);
+        require(mkdir(q, 0755) == 0, q);
+    }
+    fill_to(LATE_ROOM + room);
+    sync();
+    say("ext2cut: ready\n");
+    for (phase = 0; phase < PHASES; phase++) {
+        say("ext2cut: phase %s\n", PHASE[phase]);
+        if (phase == BY_WRITEBACK)
+            for (i = 0; i < 2; i++) {
+                sysctl_get(flusher[i], was[i], sizeof(was[i]));
+                sysctl(flusher[i], "5");
+            }
+        if (phase != BY_ENOSPC) {
+            team(seed, phase, 0, procs, n);
+        } else {
+            require(stat(VOLUME "/ballast", &st) == 0, "stat the ballast");
+            team(seed, phase, 0, CUTTERS, n / 6 + 1);
+            pid = fork();
+            require(pid >= 0, "fork");
+            if (pid == 0) {
+                fill_to(-1);
+                _exit(0);
+            }
+            team(seed, phase, CUTTERS, procs, n);
+            require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+                        WEXITSTATUS(status) == 0,
+                    "the fill");
+            require(truncate(VOLUME "/ballast", st.st_size) == 0, "cut the ballast back");
+        }
+        if (phase == BY_WRITEBACK)
+            for (i = 0; i < 2; i++)
+                sysctl(flusher[i], was[i]);
+    }
+    say("ext2cut: truncs done\n");
+}
+
+/* The ways cut.load=renames renames a file in its directory: to a free name,
+ * over another file, to a free name and back again, and as an editor saves,
+ * a new file renamed over the old one. */
+enum { TO_FREE, OVER, THERE_BACK, SAVE, WAYS };
+/* The renames of a round: each way for an old name the device has and for
+ * one it never had, with and without an fsync of the file after, and of the
+ * directory. */
+#define VARIANTS (WAYS * 2 * 4)
+
+/** Make in /v/s0 file `k`, a free slot, of up to a block of records, with
+ * the number `id` and the generation `gen`, named `name`. */
+static void make_small(int k, unsigned id, unsigned gen, const char *name)
+{
+    char p[192];
+    int fd;
+
+    obj[k] = (struct obj){'f', "", -1, id, gen, 0, 0, -1, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%s", name);
+    path(k, p, sizeof(p));
+    fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    require(fd >= 0, p);
+    require(put_records(fd, id, gen, 0, RECORD * (1 + pick(CHUNK / RECORD))), p);
+    resize(k, fd);
+    require(close(fd) == 0, p);
+}
+
+/** Make in /v/s0 a new file in free slot `k`, named by its number. */
+static void make_new(int k)
+{
+    char name[40];
+    unsigned id = next_id++;
+
+    snprintf(name, sizeof(name), "%c.%x", who, id);
+    make_small(k, id, 1, name);
+}
+
+/** Make in /v/s0 the file renamed by a rename of way `way`, in a free
+ * slot, and return the slot: for a rename over file `victim`, a file of its
+ * number and next generation, whose bytes the victim's name may then hold,
+ * and else a new file named by its number. */
+static int make_source(int way, int victim)
+{
+    char name[48];
+    int k = fresh();
+
+    if (way != OVER) {
+        make_new(k);
+        return k;
+    }
+    snprintf(name, sizeof(name), "%s.o", obj[victim].name);
+    make_small(k, obj[victim].id, obj[victim].gen + 1, name);
+    return k;
+}
+
+/** Rename file `k` in its directory to `to`, telling the host first when
+ * it is synced. */
+static void rename_to(int k, const char *to)
+{
+    char p[192], q[192];
+    struct obj was = obj[k];
+
+    path(k, p, sizeof(p));
+    snprintf(obj[k].name, sizeof(obj[k].name), "%s", to);
+    path(k, q, sizeof(q));
+    moving(k, &was);
+    require(rename(p, q) == 0, q);
+}
+
+/**
+ * Round `r` of cut.load=renames: VARIANTS renames in /v/s0, one process
+ * alone, so that no other write of the directory's block comes between a
+ * new file and its rename. Rename `v` goes in way `v` % WAYS; for an old name
+ * the device has, made before the round's sync, when `v` / WAYS is odd, and
+ * else for one it never had, made just before the rename, or for a save a
+ * new file not synced before its rename, which is synced first otherwise;
+ * then, by the bits of `v` / (2 * WAYS), the file is synced, and named
+ * synced, and the directory synced. The files of the round go at its end.
+ */
+static void rename_round(int r)
+{
+    int src[VARIANTS], victim[VARIANTS], v, way, had, after, k, fd;
+    char name[48], p[192];
+
+    for (v = 0; v < VARIANTS; v++) {
+        way = v % WAYS;
+        had = v / WAYS % 2;
+        src[v] = victim[v] = -1;
+        if (way == OVER)
+            make_new(victim[v] = fresh());
+        if (way == SAVE || had)
+            src[v] = make_source(way, victim[v]);
+    }
+    sync();
+    for (k = 0; k < MAXOBJ; k++)
+        if (obj[k].kind == 'f')
+            note(k);
+    for (v = 0; v < VARIANTS; v++) {
+        way = v % WAYS;
+        had = v / WAYS % 2;
+        after = v / (2 * WAYS);
+        k = src[v] >= 0 ? src[v] : make_source(way, victim[v]);
+        switch (way) {
+        case TO_FREE:
+            snprintf(name, sizeof(name), "%s.r%x", obj[k].name, r);
+            rename_to(k, name);
+            break;
+        case OVER:
+            snprintf(name, sizeof(name), "%s", obj[victim[v]].name);
+            unsync(victim[v]);
+            obj[victim[v]].kind = 0;
+            rename_to(k, name);
+            break;
+        case THERE_BACK:
+            snprintf(name, sizeof(name), "%s", obj[k].name);
+            snprintf(p, sizeof(p), "%s.t", name);
+            rename_to(k, p);
+            rename_to(k, name);
+            break;
+        default:
+            snprintf(name, sizeof(name), "%s.n", obj[k].name);
+            src[v] = fresh();
+            make_small(src[v], obj[k].id, obj[k].gen + 1, name);
+            if (had) {
+                path(src[v], p, sizeof(p));
+                fd = open(p, O_RDONLY);
+                require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, p);
+                note(src[v]);
+            }
+            snprintf(name, sizeof(name), "%s", obj[k].name);
+            unsync(k);
+            obj[k].kind = 0;
+            k = src[v];
+            rename_to(k, name);
+            break;
+        }
+        if (after & 1) {
+            path(k, p, sizeof(p));
+            fd = open(p, O_RDONLY);
+            require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, p);
+        }
+        if (after & 2)
+            sync_path(area[0]);
+        if (after & 1)
+            note(k);
+    }
+    for (k = 0; k < MAXOBJ; k++)
+        if (obj[k].kind == 'f') {
+            unsync(k);
+            path(k, p, sizeof(p));
+            require(unlink(p) == 0, p);
+            obj[k].kind = 0;
+        }
+}
+
+/**
+ * The load of cut.load=renames: `cut.rounds=` rounds of renames of files in
+ * one block of /v/s0 (`rename_round`), each named in the notes the host
+ * reads when it is synced, by one process.
+ */
+void renames_load(void)
+{
+    long rounds = opt("cut.rounds=", 4), r;
+
+    require(rounds > 0 && rounds < 256, "the load's arguments");
+    enter(opt("cut.seed=", 6315), 0);
+    require(mkdir(VOLUME "/s0", 0755) == 0 && mkdir(VOLUME "/s1", 0755) == 0, "mkdir");
+    sync();
+    say("ext2cut: ready\n");
+    for (r = 0; r < rounds; r++)
+        rename_round((int)r);
+    say("ext2cut: renames done\n");
 }
 
 /**

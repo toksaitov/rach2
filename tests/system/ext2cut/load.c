@@ -5,8 +5,10 @@
  * file as Nix writes its store, some synced and named on the console, beside
  * a loop of temporary files made and removed in turn; or files moved, cut
  * and made longer, or saved by a rename over them; or, with cut.load=ops,
- * the operations of ops.c by several processes; or, with `cut.check`, the
- * mount of a volume a cut left, which the kernel checks, and its fill.
+ * the operations of ops.c by several processes, or its loads of truncates
+ * beside new directories and of renames in one directory block; or, with
+ * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
+ * its fill.
  */
 
 #define _GNU_SOURCE
@@ -852,7 +854,8 @@ static void file_load(long n, long rounds, long every, long per)
 /**
  * Mount the volume, the whole of the first disk, run the load that the
  * kernel's arguments name, then unmount the volume and power off. With
- * cut.load=ops it is ops.c's, else a load of files (`file_load`) of
+ * cut.load=ops, cut.load=truncs or cut.load=renames it is one of ops.c's,
+ * else a load of files (`file_load`) of
  * `cut.n=` directories a round for `cut.rounds=` rounds, `cut.every=` and
  * `cut.group=`. With `cut.check` it mounts the volume as it is and no more
  * (`check_mount`). The console does not echo the host's answers, which
@@ -889,6 +892,10 @@ int main(void)
             "mount the volume");
     if (strstr(cmdline, "cut.load=ops") != NULL)
         ops_load();
+    else if (strstr(cmdline, "cut.load=truncs") != NULL)
+        truncs_load();
+    else if (strstr(cmdline, "cut.load=renames") != NULL)
+        renames_load();
     else
         file_load(n, rounds, every, per);
     sync();

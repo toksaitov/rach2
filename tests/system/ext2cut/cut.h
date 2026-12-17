@@ -25,5 +25,7 @@ void removing(const char *path);
 unsigned long digest(int fd, long long size, const long long *chunks, int n);
 unsigned long crc32(unsigned long crc, const void *buf, unsigned long len);
 void ops_load(void);
+void truncs_load(void);
+void renames_load(void);
 
 #endif
