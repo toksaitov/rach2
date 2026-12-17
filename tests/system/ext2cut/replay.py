@@ -1176,6 +1176,29 @@ class Mounter:
     def label(self, n):
         return "m%03d.%d" % (self.index, n)
 
+    def boot(self, argv):
+        """Run the guest `argv` to its end and return what it said. QEMU 10.2
+        may lose the wake-up of a power off and run on; the guest is ended
+        once, its volumes unmounted, it says that it asks again, or once it
+        says nothing for SILENCE seconds."""
+        said = bytearray()
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as p:
+            try:
+                while b"did not power off yet; asking again" not in said:
+                    ready, _, _ = select.select([p.stdout], [], [], SILENCE)
+                    if not ready:
+                        said += b"\nthe guest said nothing for %d s" % SILENCE
+                        break
+                    chunk = os.read(p.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    said += chunk
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        return said.decode("latin-1")
+
     def mount(self):
         """Mount the waiting volumes in one guest, judge each and return the
         cuts that failed."""
@@ -1188,25 +1211,7 @@ class Mounter:
         for n in range(len(self.waiting)):
             argv += ["-blockdev", "driver=file,filename=%s,node-name=m%d" % (self.slots[n], n),
                      "-device", "virtio-blk-pci,drive=m%d" % n]
-        qemu = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
-        said = []
-        try:
-            while True:
-                ready, _, _ = select.select([qemu.stdout], [], [], SILENCE)
-                if not ready:
-                    said.append(b"\nthe guest said nothing for %d s" % SILENCE)
-                    break
-                chunk = os.read(qemu.stdout.fileno(), 65536)
-                if not chunk:
-                    break
-                said.append(chunk)
-        finally:
-            if qemu.poll() is None:
-                qemu.kill()
-            qemu.wait()
-            qemu.stdout.close()
-        text = b"".join(said).decode("latin-1")
+        text = self.boot(argv)
         failed = []
         run = self.run
         for n, (c, f, kept, at) in enumerate(self.waiting):
