@@ -888,13 +888,16 @@ def case_unverified(r):
 
 def case_unmounted(r):
     """The data partition is not mounted: the release stops before it writes
-    anything in the directory under it."""
+    anything in the directory under it, and master stays where it was."""
     r.build("good")
     r.proved()
     r.ask("umount /data")
+    before = r.master()
     status, last = r.release()
     if status != 1 or "/data is no partition of a disk: not mounted" not in last:
         raise Failed("the release ended %d: %s" % (status, last))
+    if r.master() != before:
+        raise Failed("master moved")
     if r.ask("ls -A /data; echo end") != "end":
         raise Failed("the release wrote under /data")
     r.reboot()
