@@ -419,8 +419,10 @@ class Machine(check.Machine):
 
 class RealMachine(check.Machine):
     """An overlay of the disk with the real GNU root, on AHCI as a notebook's,
-    with the station address that native-deploy asks of a machine, and a card,
-    a keyboard and a pointer, for which a system shows its login window."""
+    with the station address that native-deploy asks of a machine, a card, a
+    keyboard and a pointer, for which a system shows its login window, and a
+    sound card that nobody hears, which the check `desktop` plays and records
+    with."""
 
     def __init__(self, work, port, base):
         self.port = port
@@ -434,6 +436,8 @@ class RealMachine(check.Machine):
         return ["-machine", "q35", "-m", "8G", "-smp", "4",
                 "-device", "virtio-vga,xres=1366,yres=768", "-device", "qemu-xhci",
                 "-device", "usb-kbd", "-device", "usb-tablet",
+                "-audiodev", "none,id=silent", "-device", "intel-hda",
+                "-device", "hda-duplex,audiodev=silent",
                 "-drive", "file=%s,format=qcow2,if=none,id=disk" % self.disk,
                 "-device", "ide-hd,drive=disk,serial=" + SERIAL,
                 "-netdev", "user,id=net,hostfwd=tcp:127.0.0.1:%d-:22" % self.port,
