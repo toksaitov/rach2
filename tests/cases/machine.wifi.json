@@ -1016,7 +1016,7 @@
     },
     {
       "case_id": "machine.wifi.robust",
-      "behavior": "the installed system keeps network A through group rekeys, and its lease through a restart of the AP, a deauthentication, a rejoin with the DHCP server silent and a channel switch of both access points, gives the lease up at its end and with the AP gone and joins again when it is back, takes another subnet's address at a rejoin of the same name, also when the offer comes while wpa_action's lock is held, and a roam with an SSH session kept, moves to and from network B, and lets the cable take and give back the default route and DNS",
+      "behavior": "the installed system keeps network A through group rekeys, and its lease through a restart of the AP, a deauthentication, a rejoin with the DHCP server silent and a channel switch of both access points, gives the lease up at its end and with the AP gone and joins again when it is back, takes another subnet's address at a rejoin of the same name, also when the offer comes while wpa_action's lock is held, keeps an SSH session through a roam, moves to and from network B, joins again by itself once both access points have been silent for a while, and lets the cable take and give back the default route and DNS",
       "units": [
         "wifi",
         "wpa_supplicant",
@@ -1116,7 +1116,7 @@
           "step_id": "silent",
           "stage": "execute",
           "machine": "station",
-          "does": "stop the guest's dnsmasq, deauthenticate the station from both APs of network A, wait for it to join again and for its probe to end, wait 20 s, and ping the AP"
+          "does": "stop the guest's dnsmasq, deauthenticate the station from both APs of network A, wait for it to join again and for its probe to end, wait 20 s, resume dnsmasq, and ping the AP"
         },
         {
           "step_id": "expired",
@@ -1158,7 +1158,13 @@
           "step_id": "move",
           "stage": "execute",
           "machine": "station",
-          "does": "wifi connect rach2-other, then wifiap stop b and wait for the station to go back to rach2-net by itself"
+          "does": "give network A a lower priority than network B, wifi connect rach2-other, then wifiap stop b and wait for the station to go back to rach2-net by itself"
+        },
+        {
+          "step_id": "stopped",
+          "stage": "execute",
+          "machine": "ap",
+          "does": "stop the guest's processors through QMP, wait until the station has left its AP and failed to join either AP of network A three times, let them go on, and wait for the station to join again"
         },
         {
           "step_id": "cable",
@@ -1380,6 +1386,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "stopped",
+          "checks": "with network B known, once both access points of network A, silent until the station had failed to join each, send again, the station joins by itself, with network A's routes and server, and echoes",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "cable-in",
           "checks": "with the cable in, eth0 has the default route at metric 100 beside wlan0's at 600, resolv.conf names 10.0.2.3, and an echo goes through it",
           "source": "scenario"
@@ -1400,7 +1411,7 @@
           "witness_id": "stage",
           "kind": "step",
           "means": "a step of the manifest has ended",
-          "limit": 18
+          "limit": 19
         }
       ],
       "bounds": {

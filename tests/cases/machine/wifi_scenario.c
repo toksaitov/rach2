@@ -19,9 +19,14 @@
  * clock: the routes and servers each lease gives, the kernel's records on
  * the station's console, wpa_supplicant's events in init's service log, the
  * bytes an echo brings back, the replies a ping counts, and the guest's
- * hostapd. A shell loop
- * that waits for an event sleeps a second between looks; the step's bound
- * ends a wait whose event never comes.
+ * hostapd. A shell loop that waits for an event sleeps a second between
+ * looks; the step's bound ends a wait whose event never comes.
+ *
+ * A host may stop a virtual machine for a minute, and the station rightly
+ * leaves an access point that sends no beacon for three seconds. A check
+ * that failed once the kernel had recorded such a leave is therefore made
+ * again when the station is back (`stalled`); one that failed over a link
+ * that held is a failure.
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -86,6 +91,14 @@
 /* The log in which init keeps wpa_supplicant's output, which wifi(1) reads. */
 #define LOG "/var/log/services"
 
+/* The commands that ping the host %s three times, each a ping of one packet:
+ * BusyBox's ping waits 10 s for a first reply but only a second for one after
+ * it, less than the station takes to record that its access point is silent. */
+#define PINGS "for i in 1 2 3; do ping -c 1 %s; done"
+
+/* The line each ping of PINGS that was answered prints. */
+#define PING_ANSWERED "1 packets transmitted, 1 packets received"
+
 /* The bytes of the echo row, a file of the station's. */
 #define ECHO_BYTES 262144
 
@@ -95,6 +108,8 @@ struct wifi {
     struct net_boot ap, sta;
     struct etude_case_service *endpoint;
     unsigned sta_boots; /* the station's boots so far */
+    uint64_t joined;    /* the offset in the station's console at which it was
+                           last seen with a lease, or 0 */
     char password[128]; /* root's, the demo password */
     char port[4][16];   /* the case's ports, as text */
 };
@@ -195,12 +210,14 @@ static long dialog(struct wifi *w, const char *command, const char *const qa[], 
 static void lease(struct wifi *w, int b)
 {
     const char *gw = b ? GW_B : GW_A;
+    uint64_t from = w->sta.at;
 
     sta(w, NULL,
         "until route -n | grep -q '^0\\.0\\.0\\.0 *%s .* wlan0$' && "
         "grep -q '^nameserver %s$' /etc/resolv.conf && "
         "! ls /var/run/wpa_action.wlan0.hold.* > /dev/null 2>&1; do sleep 1; done",
         gw, gw);
+    w->joined = from;
 }
 
 /** Wait until wlan0 has no default route, as once its lease is given up. */
@@ -230,6 +247,34 @@ static int dropped(struct wifi *w, uint64_t from)
 }
 
 /**
+ * Say whether the kernel has recorded on the station's console, since the
+ * offset `from` or since the station was last seen with a lease, whichever
+ * is earlier, that a machine stood still: the station left an access point
+ * that sent nothing, or the access point let go a station that did not
+ * answer a new group key, hostapd's reason 16. If so, wait first until the
+ * station has joined again, has a default route on wlan0 and has no
+ * disconnection pending, so that the caller can repeat the check that
+ * failed. 0 after a failed operation, which ends the repeats.
+ */
+static int stalled(struct wifi *w, uint64_t from)
+{
+    uint64_t now = w->sta.at;
+    char *text = net_text(&w->sta, from < w->joined ? from : w->joined, now);
+    int lost = has(text, ": no answer from the AP: ") ||
+               has(text, ": deauthenticated by the AP: reason 16: ");
+
+    free(text);
+    if (lost) {
+        sta(w, NULL,
+            "until grep -q up /sys/class/net/wlan0/operstate && "
+            "route -n | grep -q '^0\\.0\\.0\\.0 .* wlan0$' && "
+            "! ls /var/run/wpa_action.wlan0.hold.* > /dev/null 2>&1; do sleep 1; done");
+        w->joined = now;
+    }
+    return lost && net_ok(&w->u);
+}
+
+/**
  * Wait in the station's shell until LOG has more than `n` lines with
  * `what`, and give how many it has then, or -1.
  */
@@ -247,6 +292,26 @@ static long log_after(struct wifi *w, const char *what, long n)
     count = net_number_after(text, "COUNT=");
     free(text);
     return count;
+}
+
+/**
+ * Wait in the station's shell until LOG has more than `n` lines with `what`,
+ * an event that only a station on its access point sees, or more than `left`
+ * disconnections, and say whether it has the event.
+ */
+static int log_or_left(struct wifi *w, const char *what, long n, long left)
+{
+    char *text = NULL;
+    int seen;
+
+    sta(w, &text,
+        "until [ $(grep -c '%s' " LOG ") -gt %ld ] || "
+        "[ $(grep -c CTRL-EVENT-DISCONNECTED " LOG ") -gt %ld ]; do sleep 1; done; "
+        "[ $(grep -c '%s' " LOG ") -le %ld ] || echo SE\"\"EN",
+        what, n, left, what, n);
+    seen = n >= 0 && left >= 0 && has(text, "SEEN");
+    free(text);
+    return seen;
 }
 
 /** Give how many lines LOG has, or -1. */
@@ -273,16 +338,19 @@ static long log_count(struct wifi *w, const char *what)
     return count;
 }
 
-/** Give the replies of a ping of three packets of `host` from the station,
- * or -1 when ping printed no summary. */
-static long pinged(struct wifi *w, const char *host)
+/** Give how many of three pings of `host` from the station were answered,
+ * asking again when a machine stood still. */
+static unsigned pinged(struct wifi *w, const char *host)
 {
-    char *text = NULL;
-    long n;
+    char *text;
+    unsigned n;
 
-    sta(w, &text, "ping -c 3 %s", host);
-    n = has(text, " received") ? net_number_after(text, " packets transmitted, ") : -1;
-    free(text);
+    do {
+        text = NULL;
+        sta(w, &text, PINGS, host);
+        n = net_count(text, PING_ANSWERED);
+        free(text);
+    } while (n != 3 && stalled(w, w->joined));
     return n;
 }
 
@@ -310,21 +378,28 @@ static void first_line(const char *text, const char *prefix, char *why, size_t s
 /**
  * Send ECHO_BYTES of random bytes from the station to hostpeer's echo at
  * `host`, which reaches the host at port 3 of the case, and say whether
- * the same bytes came back. When they did not and `why` is not NULL, put
- * there, in `size` bytes, nc's first complaint, or else cmp's, or "" when
- * neither said anything: "nc: bad address" is a lookup that failed.
+ * the same bytes came back, sending them again when a machine stood still.
+ * When they did not and `why` is not NULL, put there, in `size` bytes, nc's
+ * first complaint, or else cmp's, or "" when neither said anything: "nc: bad
+ * address" is a lookup that failed. nc has no time limit: it ends when
+ * hostpeer, having sent everything back, closes the connection, which TCP
+ * carries over a silence.
  */
 static int echoed_why(struct wifi *w, const char *host, char *why, size_t size)
 {
     char *text = NULL;
     int ok;
 
-    sta(w, NULL, "head -c %d /dev/urandom > /tmp/echo.out; rm -f /tmp/echo.in", ECHO_BYTES);
-    ok = sta(w, &text,
-             "nc -w 5 %s %s < /tmp/echo.out > /tmp/echo.in; cmp /tmp/echo.out /tmp/echo.in && "
-             "echo ECHO\"\"SAME",
-             host, w->port[3]) == 0 &&
-         has(text, "ECHOSAME");
+    sta(w, NULL, "head -c %d /dev/urandom > /tmp/echo.out", ECHO_BYTES);
+    do {
+        free(text);
+        text = NULL;
+        ok = sta(w, &text,
+                 "nc %s %s < /tmp/echo.out > /tmp/echo.in; cmp /tmp/echo.out /tmp/echo.in && "
+                 "echo ECHO\"\"SAME",
+                 host, w->port[3]) == 0 &&
+             has(text, "ECHOSAME");
+    } while (!ok && stalled(w, w->joined));
     if (!ok && why != NULL && size > 0) {
         why[0] = '\0';
         if (text != NULL) {
@@ -386,6 +461,7 @@ static void station(struct wifi *w, const char *step)
 
     net_step(&w->u, step);
     net_boot(&w->sta, &w->u, "station", ++w->sta_boots, NULL);
+    w->joined = 0;
     cable(w, 0);
     net_login(&w->sta, "root", w->password, ROOT_PROMPT);
     sta(w, NULL, "ifconfig eth1 10.0.4.15 netmask 255.255.255.0 up");
@@ -621,27 +697,35 @@ static void profile_row(struct wifi *w, const char *id, const char *profile, con
 static void case_security(struct wifi *w)
 {
     char *text = NULL, buf[64], before[18], after[18];
+    uint64_t mark;
     long drops, gone;
+    int ok, forged;
 
     begin(w, "sae", NULL);
     profile_row(w, "sae", NULL, PSK_A, "SAE", "pmf=2");
 
     net_step(&w->u, "deauth");
-    state(w, buf, sizeof(buf), before);
-    gone = log_count(w, "CTRL-EVENT-DISCONNECTED");
-    drops = log_count(w, "Unprotected Deauthentication frame dropped");
-    sta(w, NULL, "wpa_cli -i wlan0 log_level debug > /dev/null");
-    ap(w, &text, "wifiap forge-deauth " STATION);
-    net_assert(&w->u, "forged", has(text, "wifiap: forge-deauth: sent "),
-               "the guest sent no deauthentication: %s", text != NULL ? text : "");
+    do {
+        free(text);
+        text = NULL;
+        mark = w->sta.at;
+        state(w, buf, sizeof(buf), before);
+        gone = log_count(w, "CTRL-EVENT-DISCONNECTED");
+        drops = log_count(w, "Unprotected Deauthentication frame dropped");
+        sta(w, NULL, "wpa_cli -i wlan0 log_level debug > /dev/null");
+        ap(w, &text, "wifiap forge-deauth " STATION);
+        forged = has(text, "wifiap: forge-deauth: sent ");
+        ok = forged && log_or_left(w, "Unprotected Deauthentication frame dropped", drops, gone);
+        sta(w, NULL, "wpa_cli -i wlan0 log_level info > /dev/null");
+        state(w, buf, sizeof(buf), after);
+        ok = ok && strcmp(buf, "COMPLETED") == 0 && strcmp(before, after) == 0 &&
+             log_count(w, "CTRL-EVENT-DISCONNECTED") == gone;
+    } while (!ok && stalled(w, mark));
+    net_assert(&w->u, "forged", forged, "the guest sent no deauthentication: %s",
+               text != NULL ? text : "");
     free(text);
     text = NULL;
-    drops = drops < 0 ? -1 : log_after(w, "Unprotected Deauthentication frame dropped", drops);
-    sta(w, NULL, "wpa_cli -i wlan0 log_level info > /dev/null");
-    state(w, buf, sizeof(buf), after);
-    net_assert(&w->u, "deauth-ignored",
-               drops > 0 && strcmp(buf, "COMPLETED") == 0 && strcmp(before, after) == 0 &&
-                   log_count(w, "CTRL-EVENT-DISCONNECTED") == gone && pinged(w, GW_A) == 3,
+    net_assert(&w->u, "deauth-ignored", ok && pinged(w, GW_A) == 3,
                "the station left or lost its access point: %s, %s before and %s after", buf, before,
                after);
 
@@ -826,25 +910,24 @@ static void lack_add(char *lack, const char *what)
 }
 
 /**
- * Say whether the station's default routes and servers are network A's, or
- * B's with `b`, alone, and add to the list `lack`, of LACK_MAX bytes, each
- * thing that is not so: the network's default route on wlan0, a single
+ * Look once whether the station's default routes and servers are network
+ * A's, or B's with `b`, alone, and add to the list `lack`, of LACK_MAX bytes,
+ * each thing that is not so: the network's default route on wlan0, a single
  * default route, the network's server and its answer for the endpoint,
  * and no server of the other network or of the cable. The answer is asked
  * of the IPv4 server by name, since a lookup that fails there passes on to
  * the RA's IPv6 server once ndwatch has added it, and fails only before.
  */
-static int routed(struct wifi *w, int b, char *lack)
+static void routed_look(struct wifi *w, int b, char *lack)
 {
     const char *gw = b ? GW_B : GW_A;
     char want[96], *text = NULL;
-    size_t was = strlen(lack);
     unsigned routes;
 
     if (sta(w, &text, "route -n; cat /etc/resolv.conf") != 0 || text == NULL) {
         lack_add(lack, "the shell's answer to route");
         free(text);
-        return 0;
+        return;
     }
     snprintf(want, sizeof(want), "0.0.0.0*%s*0.0.0.0*UG*600*wlan0", gw);
     if (net_find(text, want) == NULL) {
@@ -872,7 +955,20 @@ static int routed(struct wifi *w, int b, char *lack)
         lack_add(lack, want);
     }
     free(text);
-    return strlen(lack) == was;
+}
+
+/** Say whether the station's routes and servers are right, and add to `lack`
+ * what is not, as routed_look does, looking again when a machine stood
+ * still. */
+static int routed(struct wifi *w, int b, char *lack)
+{
+    size_t was = strlen(lack);
+
+    do {
+        lack[was] = '\0';
+        routed_look(w, b, lack);
+    } while (lack[was] != '\0' && stalled(w, w->joined));
+    return lack[was] == '\0';
 }
 
 /** Say whether an echo to the endpoint came back whole, and add "the echo"
@@ -894,16 +990,16 @@ static int echoed_lack(struct wifi *w, char *lack)
 
 /**
  * Wait for the station's next CTRL-EVENT-CONNECTED after `connected` of
- * them, and for its lease of network A, or B with `b`, and say whether the
- * routes, servers and an echo to the endpoint are right then: assertion
- * `id`, `why` saying what was done, whose report lists what the station
- * lacked.
+ * them, and for its lease of network A, or B with `b`, and put in `lack`, of
+ * LACK_MAX bytes, what the station lacks then of the join, the routes, the
+ * servers and an echo to the endpoint, or "" for nothing.
  */
-static void rejoined(struct wifi *w, const char *id, long connected, int b, const char *why)
+static void rejoin(struct wifi *w, long connected, int b, char *lack)
 {
-    char lack[LACK_MAX] = "", join[64];
+    char join[64];
     long now;
 
+    lack[0] = '\0';
     now = connected < 0 ? -1 : log_after(w, "CTRL-EVENT-CONNECTED", connected);
     lease(w, b);
     if (now <= connected) {
@@ -912,6 +1008,15 @@ static void rejoined(struct wifi *w, const char *id, long connected, int b, cons
     }
     routed(w, b, lack);
     echoed_lack(w, lack);
+}
+
+/** Wait for the station's rejoin as `rejoin` does, and report assertion
+ * `id`: the station lacks nothing after it. `why` says what was done. */
+static void rejoined(struct wifi *w, const char *id, long connected, int b, const char *why)
+{
+    char lack[LACK_MAX];
+
+    rejoin(w, connected, b, lack);
     net_assert(&w->u, id, lack[0] == '\0', "after %s the station lacked %s", why, lack);
 }
 
@@ -939,12 +1044,16 @@ static void robust_join(struct wifi *w)
      * guest's ARP request for the station, broadcast under it, is
      * answered. */
     net_step(&w->u, "rekey");
-    rekeys = log_count(w, "Group rekeying completed");
-    rekeys = rekeys < 0 ? -1 : log_after(w, "Group rekeying completed", rekeys);
-    ap(w, &text, "ip neigh flush dev br0; ping -c 3 " ADDR_A);
-    net_assert(&w->u, "rekey",
-               rekeys > 0 && net_number_after(text, " packets transmitted, ") == 3 &&
-                   echoed(w, ENDPOINT),
+    do {
+        free(text);
+        text = NULL;
+        rekeys = log_count(w, "Group rekeying completed");
+        rekeys = rekeys < 0 ? -1 : log_after(w, "Group rekeying completed", rekeys);
+        ap(w, &text, "ip neigh flush dev br0; " PINGS, ADDR_A);
+        sta(w, NULL, "true"); /* reads the console up to here, for stalled */
+        ok = net_count(text, PING_ANSWERED) == 3;
+    } while (!ok && stalled(w, w->joined));
+    net_assert(&w->u, "rekey", rekeys > 0 && ok && echoed(w, ENDPOINT),
                "after %ld rekeys the guest's broadcast or the echo failed: %s", rekeys,
                text != NULL ? text : "");
     free(text);
@@ -956,25 +1065,36 @@ static void robust_join(struct wifi *w)
  * client. */
 static void robust_rejoins(struct wifi *w)
 {
-    char *text = NULL;
+    char *text = NULL, lack[LACK_MAX];
     long n;
     uint64_t mark;
+    int ok;
 
     /* A rejoin of the same network keeps the lease: the kernel records no
-     * loss of the address. */
+     * loss of the address. wpa_action gives the lease up 15 s after a
+     * disconnection, so a machine that stood still for longer may end it,
+     * and the rejoin is made again. */
     net_step(&w->u, "restart");
-    n = log_count(w, "CTRL-EVENT-CONNECTED");
-    mark = w->sta.at;
-    ap(w, NULL, "wifiap start wpa2 5");
-    rejoined(w, "restart", n, 0, "the access points restarted");
+    do {
+        n = log_count(w, "CTRL-EVENT-CONNECTED");
+        mark = w->sta.at;
+        ap(w, NULL, "wifiap start wpa2 5");
+        rejoin(w, n, 0, lack);
+    } while (dropped(w, mark) && stalled(w, mark));
+    net_assert(&w->u, "restart", lack[0] == '\0',
+               "after the access points restarted the station lacked %s", lack);
     net_assert(&w->u, "restart-kept", !dropped(w, mark),
                "the station gave its lease up as the access points restarted");
 
     net_step(&w->u, "deauth");
-    n = log_count(w, "CTRL-EVENT-CONNECTED");
-    mark = w->sta.at;
-    ap(w, NULL, DEAUTH);
-    rejoined(w, "deauth", n, 0, "a deauthentication");
+    do {
+        n = log_count(w, "CTRL-EVENT-CONNECTED");
+        mark = w->sta.at;
+        ap(w, NULL, DEAUTH);
+        rejoin(w, n, 0, lack);
+    } while (dropped(w, mark) && stalled(w, mark));
+    net_assert(&w->u, "deauth", lack[0] == '\0', "after a deauthentication the station lacked %s",
+               lack);
     text = net_text(&w->sta, mark, w->sta.at);
     net_assert(&w->u, "deauth-kept",
                !has(text, "net: wlan0: IPv4 none") &&
@@ -988,16 +1108,21 @@ static void robust_rejoins(struct wifi *w)
     /* Two rejoins while the server cannot answer the first's probe: the
      * second takes the first's place, and neither touches the lease. */
     net_step(&w->u, "pending");
-    mark = w->sta.at;
-    ap(w, NULL, "pkill -STOP dnsmasq");
-    sta(w, &text,
-        "WPA_ID=$(cat /var/run/udhcpc.wlan0.net); export WPA_ID; "
-        "for i in 1 2; do /etc/wpa_supplicant/wpa_action wlan0 DISCONNECTED; "
-        "/etc/wpa_supplicant/wpa_action wlan0 CONNECTED; done; " PROBES);
-    ap(w, NULL, "pkill -CONT dnsmasq");
-    sta(w, NULL, PROBE_ENDED);
-    lease(w, 0);
-    net_assert(&w->u, "pending-kept", !dropped(w, mark) && has(text, "PROBES=1"),
+    do {
+        free(text);
+        text = NULL;
+        mark = w->sta.at;
+        ap(w, NULL, "pkill -STOP dnsmasq");
+        sta(w, &text,
+            "WPA_ID=$(cat /var/run/udhcpc.wlan0.net); export WPA_ID; "
+            "for i in 1 2; do /etc/wpa_supplicant/wpa_action wlan0 DISCONNECTED; "
+            "/etc/wpa_supplicant/wpa_action wlan0 CONNECTED; done; " PROBES);
+        ap(w, NULL, "pkill -CONT dnsmasq");
+        sta(w, NULL, PROBE_ENDED);
+        lease(w, 0);
+        ok = !dropped(w, mark) && has(text, "PROBES=1");
+    } while (!ok && stalled(w, mark));
+    net_assert(&w->u, "pending-kept", ok,
                "the station gave its lease up at a rejoin inside a probe, or ran other "
                "than one probe: %s",
                text != NULL ? text : "");
@@ -1008,15 +1133,20 @@ static void robust_rejoins(struct wifi *w)
      * join act at the same moment, a second after the disconnection, and
      * must start one client between them. */
     net_step(&w->u, "one-client");
-    sta(w, &text,
-        "WPA_ID=$(cat /var/run/udhcpc.wlan0.net); export WPA_ID; "
-        "for i in 1 2 3; do p=$(cat /var/run/udhcpc.wlan0.pid); kill $p; "
-        "while kill -0 $p 2> /dev/null; do usleep 100000; done; "
-        "/etc/wpa_supplicant/wpa_action wlan0 DISCONNECTED; sleep 1; "
-        "/etc/wpa_supplicant/wpa_action wlan0 CONNECTED; sleep 2; "
-        "echo CLIENTS=$(ps | grep -c '[u]dhcpc -f -R'); done");
-    lease(w, 0);
-    n = net_count(text, "CLIENTS=1");
+    do {
+        free(text);
+        text = NULL;
+        mark = w->sta.at;
+        sta(w, &text,
+            "WPA_ID=$(cat /var/run/udhcpc.wlan0.net); export WPA_ID; "
+            "for i in 1 2 3; do p=$(cat /var/run/udhcpc.wlan0.pid); kill $p; "
+            "while kill -0 $p 2> /dev/null; do usleep 100000; done; "
+            "/etc/wpa_supplicant/wpa_action wlan0 DISCONNECTED; sleep 1; "
+            "/etc/wpa_supplicant/wpa_action wlan0 CONNECTED; sleep 2; "
+            "echo CLIENTS=$(ps | grep -c '[u]dhcpc -f -R'); done");
+        lease(w, 0);
+        n = net_count(text, "CLIENTS=1");
+    } while (n != 3 && stalled(w, mark));
     net_assert(&w->u, "one-client", n == 3, "a join started two clients: %s",
                text != NULL ? text : "");
     free(text);
@@ -1025,28 +1155,38 @@ static void robust_rejoins(struct wifi *w)
 /**
  * Stop the guest's DHCP server, have the station leave network A and join it
  * again, and wait until the probe of that rejoin has ended unanswered and
- * `seconds` more have passed. Say whether it joined and still runs the DHCP
- * client it ran before.
+ * `seconds` more have passed. Say whether it joined and kept its address and
+ * the DHCP client it ran before. When it did not and a machine stood still,
+ * let the server answer until the station has a lease, and do it again.
  */
 static int silent_rejoin(struct wifi *w, int seconds)
 {
-    char *text = NULL;
+    char *text;
+    uint64_t mark;
     long n;
     int ok;
 
-    n = log_count(w, "CTRL-EVENT-CONNECTED");
-    ap(w, NULL, "pkill -STOP dnsmasq");
-    sta(w, NULL, "cp /var/run/udhcpc.wlan0.pid /tmp/client.pid");
-    ap(w, NULL, DEAUTH);
-    n = n < 0 ? -1 : log_after(w, "CTRL-EVENT-CONNECTED", n);
-    sta(w, &text,
-        "while ls /var/run/wpa_action.wlan0.hold.* > /dev/null 2>&1; do sleep 1; done; " PROBE_ENDED
-        "; sleep %d; "
-        "cmp -s /var/run/udhcpc.wlan0.pid /tmp/client.pid && echo SA\"\"ME",
-        seconds);
-    ok = n > 0 && has(text, "SAME");
-    free(text);
-    return ok;
+    for (;;) {
+        text = NULL;
+        mark = w->sta.at;
+        n = log_count(w, "CTRL-EVENT-CONNECTED");
+        ap(w, NULL, "pkill -STOP dnsmasq");
+        sta(w, NULL, "cp /var/run/udhcpc.wlan0.pid /tmp/client.pid");
+        ap(w, NULL, DEAUTH);
+        n = n < 0 ? -1 : log_after(w, "CTRL-EVENT-CONNECTED", n);
+        sta(w, &text,
+            "while ls /var/run/wpa_action.wlan0.hold.* > /dev/null 2>&1; do sleep 1; "
+            "done; " PROBE_ENDED "; sleep %d; "
+            "cmp -s /var/run/udhcpc.wlan0.pid /tmp/client.pid && echo SA\"\"ME",
+            seconds);
+        ok = n > 0 && has(text, "SAME") && !dropped(w, mark);
+        free(text);
+        if (ok)
+            return 1;
+        ap(w, NULL, "pkill -CONT dnsmasq");
+        if (!stalled(w, mark))
+            return 0;
+    }
 }
 
 /** The robust case's rejoin with the DHCP server silent: the client, its
@@ -1061,9 +1201,9 @@ static void robust_silent(struct wifi *w)
     int ok;
 
     net_step(&w->u, "silent");
-    mark = w->sta.at;
     ok = silent_rejoin(w, 20);
-    net_assert(&w->u, "silent-kept", ok && !dropped(w, mark) && pinged(w, GW_A) > 0,
+    ap(w, NULL, "pkill -CONT dnsmasq");
+    net_assert(&w->u, "silent-kept", ok && pinged(w, GW_A) > 0,
                "with the server silent for 20 s across a rejoin the station lost its address "
                "or its client");
 
@@ -1156,44 +1296,74 @@ static void robust_busy(struct wifi *w)
     rejoined(w, "subnet-busy-back", n, 0, "network A went back to its first subnet");
 }
 
-/** The robust case's channel switch of both access points of network A,
- * which the station follows with its lease and traffic. */
-static void robust_switch(struct wifi *w)
+/**
+ * Switch both access points of network A to other channels, to 3 and 8, or
+ * back to 1 and 6 with `back`, each announcing it five beacons ahead with
+ * transmit held, while the station pings, and say whether the station
+ * followed its own without leaving it, with its lease and traffic. Put in
+ * `lack`, of LACK_MAX bytes, what it lacked after, and give in `*text` the
+ * ping's output and the event, and in `*console` the station's console since
+ * the switch began, which the caller frees.
+ */
+static int switched(struct wifi *w, int back, char *lack, char **text, char **console)
 {
-    char *text = NULL, *console = NULL, lack[LACK_MAX] = "";
-    long n, left;
+    const char *one = back ? "2412" : "2422", *two = back ? "2437" : "2447";
+    char freq[2][16];
     uint64_t mark;
+    long n, left;
+    int seen;
 
-    /* Both access points of network A move, to channels 3 and 8, each
-     * announcing it five beacons ahead with transmit held, while a ping
-     * runs: the station follows its own without leaving it, and its lease
-     * and traffic go on. */
-    net_step(&w->u, "switch");
+    lack[0] = '\0';
+    snprintf(freq[0], sizeof(freq[0]), "freq=%s", one);
+    snprintf(freq[1], sizeof(freq[1]), "freq=%s", two);
     n = log_count(w, "CTRL-EVENT-CHANNEL-SWITCH");
     left = log_count(w, "CTRL-EVENT-DISCONNECTED");
     mark = w->sta.at;
     sta(w, NULL, "ping -c 10 " GW_A " > /tmp/switch.ping 2>&1 &");
     sta(w, NULL, "echo $! > /tmp/switch.pid");
     ap(w, NULL,
-       "hostapd_cli -p /run/hostapd -i wlan0 chan_switch 5 2422 ht blocktx; "
-       "hostapd_cli -p /run/hostapd -i wlan1 chan_switch 5 2447 ht blocktx");
-    n = n < 0 ? -1 : log_after(w, "CTRL-EVENT-CHANNEL-SWITCH", n);
+       "hostapd_cli -p /run/hostapd -i wlan0 chan_switch 5 %s ht blocktx; "
+       "hostapd_cli -p /run/hostapd -i wlan1 chan_switch 5 %s ht blocktx",
+       one, two);
+    seen = log_or_left(w, "CTRL-EVENT-CHANNEL-SWITCH", n, left);
     /* The shell's wait would wait for wsimrelay too. BusyBox's ping ends with
      * no totals on a failed send, and the file then says why. */
-    sta(w, &text,
+    sta(w, text,
         "until grep -q 'packets transmitted' /tmp/switch.ping || "
         "[ ! -d /proc/$(cat /tmp/switch.pid) ]; do sleep 1; done; "
         "cat /tmp/switch.ping; grep CTRL-EVENT-CHANNEL-SWITCH " LOG " | tail -1");
     lease(w, 0);
-    console = net_text(&w->sta, mark, w->sta.at);
-    net_assert(&w->u, "switch",
-               n > 0 && log_count(w, "CTRL-EVENT-DISCONNECTED") == left &&
-                   (has(text, "freq=2422") || has(text, "freq=2447")) &&
-                   net_number_after(text, " packets transmitted, ") > 0 &&
-                   net_find(console, "wlan: wlan0: switched: 02:00:00:00:0*: to channel #") !=
-                       NULL &&
-                   !has(console, "wlan: wlan0: left:") && !has(console, "net: wlan0: IPv4 none") &&
-                   routed(w, 0, lack) && echoed_lack(w, lack),
+    *console = net_text(&w->sta, mark, w->sta.at);
+    return seen && log_count(w, "CTRL-EVENT-DISCONNECTED") == left &&
+           (has(*text, freq[0]) || has(*text, freq[1])) &&
+           net_number_after(*text, " packets transmitted, ") > 0 &&
+           net_find(*console, "wlan: wlan0: switched: 02:00:00:00:0*: to channel #") != NULL &&
+           !has(*console, "wlan: wlan0: left:") && !has(*console, "net: wlan0: IPv4 none") &&
+           routed(w, 0, lack) && echoed_lack(w, lack);
+}
+
+/** The robust case's channel switch of both access points of network A,
+ * which the station follows with its lease and traffic. A switch to the
+ * channel an access point is on is refused, so one made again after a
+ * machine stood still goes back to the first channels. */
+static void robust_switch(struct wifi *w)
+{
+    char *text = NULL, *console = NULL, lack[LACK_MAX];
+    uint64_t mark;
+    int ok, back = 0;
+
+    net_step(&w->u, "switch");
+    for (;;) {
+        mark = w->sta.at;
+        ok = switched(w, back, lack, &text, &console);
+        if (ok || !stalled(w, mark))
+            break;
+        free(text);
+        free(console);
+        text = console = NULL;
+        back = !back;
+    }
+    net_assert(&w->u, "switch", ok,
                "the station did not follow its access point's channel switch with its lease and "
                "traffic: %s; %s %s",
                lack, text != NULL ? text : "", console != NULL ? console : "");
@@ -1262,17 +1432,54 @@ static void robust_roam(struct wifi *w)
     free(text);
 }
 
-/** The robust case's move to network B and back, and a cable plugged in
- * and out beside Wi-Fi. */
+/**
+ * The robust case's silence of both access points of network A, with network
+ * B known: the guest's QEMU stops them through QMP until the station has left
+ * its own and failed to join three times, which takes it through a first
+ * failure of each, and lets them go on. wpa_supplicant keeps trying and joins
+ * again by itself (vendor/hostap/Readme.md).
+ */
+static void robust_stopped(struct wifi *w)
+{
+    static const char failed[] = "BSSID 02:00:00:00:0[01]:00 i.*ignoring for";
+    char *reply = NULL;
+    long n, joins;
+
+    net_step(&w->u, "stopped");
+    joins = log_count(w, "CTRL-EVENT-CONNECTED");
+    n = log_count(w, failed);
+    if (net_ok(&w->u) && etude_qmp(w->ap.m, "stop", NULL, &reply) != ETUDE_OK)
+        net_fail(&w->u, "QMP stop of the guest: %s", reply != NULL ? reply : "no reply");
+    free(reply);
+    reply = NULL;
+    /* The leave is the first line, and each failure to join one more. */
+    log_after(w, failed, n + 3);
+    if (net_ok(&w->u) && etude_qmp(w->ap.m, "cont", NULL, &reply) != ETUDE_OK)
+        net_fail(&w->u, "QMP cont of the guest: %s", reply != NULL ? reply : "no reply");
+    free(reply);
+    rejoined(w, "stopped", joins, 0, "both access points were silent for a while");
+}
+
+/** The robust case's move to network B and back, the silence of both access
+ * points, and a cable plugged in and out beside Wi-Fi. */
 static void robust_move(struct wifi *w)
 {
     char *text = NULL, lack[LACK_MAX] = "";
     long n;
     int ok;
 
-    /* Network B is known once joined; with A's access points gone, the
-     * station moves back to it by itself, and to A when B goes. */
+    /* Network B is known once joined; when it goes, the station moves to A by
+     * itself. The medium gives every access point the same signal, so that a
+     * scan may as well take the station from B back to A; a lower priority for
+     * A keeps it on B for as long as B is there. */
     net_step(&w->u, "move");
+    if (sta(w, &text,
+            "wpa_cli -i wlan0 set_network $(wpa_cli -i wlan0 list_networks | "
+            "awk '$2 == \"" NET_A "\" { print $1 }') priority -1") != 0 ||
+        !has(text, "\nOK"))
+        net_fail(&w->u, "network A's priority was not lowered: %s", text != NULL ? text : "");
+    free(text);
+    text = NULL;
     ok = join_psk(w, NET_B, PSK_B, &text) == 0;
     free(text);
     text = NULL;
@@ -1285,17 +1492,22 @@ static void robust_move(struct wifi *w)
     n = log_count(w, "CTRL-EVENT-CONNECTED");
     ap(w, NULL, "wifiap stop b");
     rejoined(w, "moved", n, 0, "network B went, with A known");
+    robust_stopped(w);
 
     net_step(&w->u, "cable");
     cable(w, 1);
     /* The lease script sets the route, then resolv.script the servers. */
-    ok = sta(w, &text,
-             "until route -n | grep -q '^0.0.0.0 .*UG .*100 .*eth0' && "
-             "grep -q '^nameserver 10.0.2.3$' /etc/resolv.conf; do sleep 1; done; "
-             "route -n; cat /etc/resolv.conf") == 0;
-    net_assert(&w->u, "cable-in",
-               ok && net_find(text, "0.0.0.0*" GW_A "*UG*600*wlan0") != NULL &&
-                   has(text, "nameserver 10.0.2.3") && echoed(w, "10.0.2.2"),
+    do {
+        free(text);
+        text = NULL;
+        ok = sta(w, &text,
+                 "until route -n | grep -q '^0.0.0.0 .*UG .*100 .*eth0' && "
+                 "grep -q '^nameserver 10.0.2.3$' /etc/resolv.conf; do sleep 1; done; "
+                 "route -n; cat /etc/resolv.conf") == 0 &&
+             net_find(text, "0.0.0.0*" GW_A "*UG*600*wlan0") != NULL &&
+             has(text, "nameserver 10.0.2.3") && echoed(w, "10.0.2.2");
+    } while (!ok && stalled(w, w->joined));
+    net_assert(&w->u, "cable-in", ok,
                "the cable did not take the default route and the first server: %s",
                text != NULL ? text : "");
     free(text);
@@ -1339,8 +1551,8 @@ static void rfkill_silent(struct wifi *w)
     int ok;
 
     net_step(&w->u, "silent-block");
-    mark = w->sta.at;
     ok = silent_rejoin(w, 14);
+    mark = w->sta.at;
     sta(w, NULL, "rfkill block wifi");
     unrouted(w);
     unaddressed(w);
