@@ -48,13 +48,14 @@ of the new ones alone, the writeback, a list past its room and ENOSPC. The
 case `renames` has one process rename files in one block of a directory, to
 a free name, over another file, there and back, and by an editor's save, each
 for an old name the device has and for one it never had, with and without an
-fsync of the file and of the directory after. Those two are cut at every
-write, with each write since the last flush lost in turn, and each volume a
-cut leaves that e2fsck -fn passes is then mounted, as the installed system
-mounts it, so that the kernel's check repairs it, and judged again. Each case
-has a shape of
-the machine and the volume (SHAPE): the guest's memory and processors, the
-disk's bus and queue, and the volume's features, size, groups and inodes.
+fsync of the file and of the directory after; the case `renames-beside` does
+the same beside two processes that make and remove files in that block. Those
+three are cut at every write, with each write since the last flush lost in
+turn, and each volume a cut leaves that e2fsck -fn passes is then mounted, as
+the installed system mounts it, so that the kernel's check repairs it, and
+judged again. Each case has a shape of the machine and the volume (SHAPE):
+the guest's memory and processors, the disk's bus and queue, and the volume's
+features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -227,6 +228,8 @@ CASES = {
     "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
     "truncs": ("cut.load=truncs cut.files=12 cut.room=400", {"mib": 16}, "every"),
     "renames": ("cut.load=renames cut.rounds=4", {"mib": 16}, "every"),
+    "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
+                       "every"),
 }
 
 # Each case of a volume a cut left: its image beside this script, compressed

@@ -1988,18 +1988,18 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # under the names they had; files of up to 64 blocks cut or removed beside new
 # directories in one block group, in a phase for each way the kept frees are
 # made, and renames in one directory block for names the device has and has
-# not, each cut at every write with each write since the flush lost in turn,
-# and each volume judged again after the kernel's check at its mount; and the
-# next mount and a fill of a volume one such
-# cut left, which the kernel's check must repair; and on both architectures
-# the next mount of volumes that a stop in a directory's rename left with both
-# its names, or with the new name and the old `..`, also in a directory no
-# name reaches, that nested mkdirs left with a directory no name reaches, and
-# of a directory named below itself, which the check must settle with all they
-# reached, again after a kill in its repair, and of two volumes of damage, at
-# which it must stop. They are the cases of tests/cases/host.ext2cut.json,
-# each a case of tests/system/ext2cut/check.py, whose guest boots the RAM root
-# made below.
+# not, alone and beside processes that make and remove names there, each cut
+# at every write with each write since the flush lost in turn, and each volume
+# judged again after the kernel's check at its mount; and the next mount and
+# a fill of a volume one such cut left, which the kernel's check must repair;
+# and on both architectures the next mount of volumes that a stop in a
+# directory's rename left with both its names, or with the new name and the
+# old `..`, also in a directory no name reaches, that nested mkdirs left with
+# a directory no name reaches, and of a directory named below itself, which
+# the check must settle with all they reached, again after a kill in its
+# repair, and of two volumes of damage, at which it must stop. They are the
+# cases of tests/cases/host.ext2cut.json, each a case of
+# tests/system/ext2cut/check.py, whose guest boots the RAM root made below.
 SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-io fuse-uring \
              overlay uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)

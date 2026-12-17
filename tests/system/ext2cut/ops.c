@@ -1762,7 +1762,10 @@ enum { TO_FREE, OVER, THERE_BACK, SAVE, WAYS };
 /* The renames of a round: each way for an old name the device has and for
  * one it never had, with and without an fsync of the file after, and of the
  * directory. */
-#define VARIANTS (WAYS * 2 * 4)
+#define VARIANTS    (WAYS * 2 * 4)
+/* The most processes beside the renames, and the files each holds. */
+#define BESIDE      4
+#define BESIDE_HOLD 6
 
 /** Make in /v/s0 file `k`, a free slot, of up to a block of records, with
  * the number `id` and the generation `gen`, named `name`. */
@@ -1809,6 +1812,17 @@ static int make_source(int way, int victim)
     return k;
 }
 
+/** fsync file `k` and not its directory: ext2 keeps the new name with it. */
+static void sync_alone(int k)
+{
+    char p[192];
+    int fd;
+
+    path(k, p, sizeof(p));
+    fd = open(p, O_RDONLY);
+    require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, p);
+}
+
 /** Rename file `k` in its directory to `to`, telling the host first when
  * it is synced. */
 static void rename_to(int k, const char *to)
@@ -1824,18 +1838,60 @@ static void rename_to(int k, const char *to)
 }
 
 /**
- * Round `r` of cut.load=renames: VARIANTS renames in /v/s0, one process
- * alone, so that no other write of the directory's block comes between a
- * new file and its rename. Rename `v` goes in way `v` % WAYS; for an old name
- * the device has, made before the round's sync, when `v` / WAYS is odd, and
- * else for one it never had, made just before the rename, or for a save a
- * new file not synced before its rename, which is synced first otherwise;
- * then, by the bits of `v` / (2 * WAYS), the file is synced, and named
- * synced, and the directory synced. The files of the round go at its end.
+ * A process beside the renames, until `*stop` is set: make and remove files
+ * in /v/s0, at most BESIDE_HOLD at once, so that names come and go in the
+ * block of the renames between the steps of each. Of the new files one in
+ * four is synced, and named synced, one in four followed by an fsync of the
+ * directory, and the others left in the cache, so that some of the names
+ * removed are on the device and some never were. The files left go at the
+ * end.
+ */
+static void beside(const volatile int *stop)
+{
+    int live[BESIDE_HOLD], held = 0, i, k;
+    char p[192];
+
+    while (!*stop || held > 0) {
+        if (*stop || held == BESIDE_HOLD || (held > 0 && pick(2))) {
+            i = (int)pick(held);
+            k = live[i];
+            live[i] = live[--held];
+            unsync(k);
+            path(k, p, sizeof(p));
+            require(unlink(p) == 0, p);
+            obj[k].kind = 0;
+            continue;
+        }
+        make_new(k = fresh());
+        live[held++] = k;
+        switch (pick(4)) {
+        case 0:
+            sync_alone(k);
+            note(k);
+            break;
+        case 1:
+            sync_path(area[0]);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/**
+ * Round `r` of cut.load=renames: VARIANTS renames in /v/s0 by one process,
+ * which without others beside it lets no other write of the directory's
+ * block come between a new file and its rename. Rename `v` goes in way `v` %
+ * WAYS; for an old name the device has, made before the round's sync, when
+ * `v` / WAYS is odd, and else for one it never had, made just before the
+ * rename, or for a save a new file not synced before its rename, which is
+ * synced first otherwise; then, by the bits of `v` / (2 * WAYS), the file is
+ * synced, and named synced, and the directory synced. The files of the round
+ * go at its end.
  */
 static void rename_round(int r)
 {
-    int src[VARIANTS], victim[VARIANTS], v, way, had, after, k, fd;
+    int src[VARIANTS], victim[VARIANTS], v, way, had, after, k;
     char name[48], p[192];
 
     for (v = 0; v < VARIANTS; v++) {
@@ -1878,9 +1934,7 @@ static void rename_round(int r)
             src[v] = fresh();
             make_small(src[v], obj[k].id, obj[k].gen + 1, name);
             if (had) {
-                path(src[v], p, sizeof(p));
-                fd = open(p, O_RDONLY);
-                require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, p);
+                sync_alone(src[v]);
                 note(src[v]);
             }
             snprintf(name, sizeof(name), "%s", obj[k].name);
@@ -1890,11 +1944,8 @@ static void rename_round(int r)
             rename_to(k, name);
             break;
         }
-        if (after & 1) {
-            path(k, p, sizeof(p));
-            fd = open(p, O_RDONLY);
-            require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, p);
-        }
+        if (after & 1)
+            sync_alone(k);
         if (after & 2)
             sync_path(area[0]);
         if (after & 1)
@@ -1912,19 +1963,41 @@ static void rename_round(int r)
 /**
  * The load of cut.load=renames: `cut.rounds=` rounds of renames of files in
  * one block of /v/s0 (`rename_round`), each named in the notes the host
- * reads when it is synced, by one process.
+ * reads when it is synced, by one process, with `cut.beside=` more that make
+ * and remove names in that block meanwhile (`beside`).
  */
 void renames_load(void)
 {
-    long rounds = opt("cut.rounds=", 4), r;
+    long seed = opt("cut.seed=", 6315), rounds = opt("cut.rounds=", 4);
+    long others = opt("cut.beside=", 0), r, p;
+    pid_t pid[BESIDE];
+    struct stat st;
+    int *stop, status;
 
-    require(rounds > 0 && rounds < 256, "the load's arguments");
-    enter(opt("cut.seed=", 6315), 0);
+    require(rounds > 0 && rounds < 256 && others >= 0 && others <= BESIDE, "the load's arguments");
+    stop = mmap(NULL, CHUNK, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    require(stop != MAP_FAILED, "map the stop word");
     require(mkdir(VOLUME "/s0", 0755) == 0 && mkdir(VOLUME "/s1", 0755) == 0, "mkdir");
     sync();
     say("ext2cut: ready\n");
+    for (p = 0; p < others; p++) {
+        pid[p] = fork();
+        require(pid[p] >= 0, "fork");
+        if (pid[p] == 0) {
+            enter(seed, p + 1);
+            beside(stop);
+            _exit(0);
+        }
+    }
+    enter(seed, 0);
     for (r = 0; r < rounds; r++)
         rename_round((int)r);
+    *stop = 1;
+    for (p = 0; p < others; p++) {
+        require(waitpid(pid[p], &status, 0) == pid[p], "wait");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a process of the load");
+    }
+    require(stat(VOLUME "/s0", &st) == 0 && st.st_size == CHUNK, "/v/s0 in one block");
     say("ext2cut: renames done\n");
 }
 
