@@ -85,7 +85,7 @@ if [ -z "$disk" ] || ! drive=$(drive_free "$disk"); then
     fi
     disk=$(printf '%s\n' "$disk" | tr -d '\r' | awk 'NR == 1 { line = $0 } END { if (NR == 1) print line }')
     if ! drive=$(drive_free "$disk"); then
-        echo "$name: result: refused: no valid free-space reading for the Windows drive under $WSL_DISTRO_NAME, whose disk is ${disk:-unknown}" >&2
+        printf '%s: result: refused: no valid free-space reading for the Windows drive under %s, whose disk is %s\n' "$name" "$WSL_DISTRO_NAME" "${disk:-unknown}" >&2
         exit 1
     fi
     kept=$cache/wsl-disk.$WSL_DISTRO_NAME
