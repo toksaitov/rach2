@@ -581,7 +581,7 @@ static int address_changes(int fd)
  * Put in `body`, of at least 28 bytes, the request of the first link's
  * default route through SLIRP's gateway. Returns its length.
  */
-static int default_route(char *body)
+static int first_default_route(char *body)
 {
     unsigned char rtm[12]; /* struct rtmsg: family, dst_len, src_len, tos, table, ... type */
     struct in_addr gw;
@@ -616,7 +616,7 @@ static int route_changes(int fd)
 
     net.s_addr = inet_addr("10.99.0.0");
     other.s_addr = inet_addr("10.0.2.99");
-    len = default_route(body);
+    len = first_default_route(body);
     (void)ask(fd, RTM_DELROUTE, 0, 43, body, len);
     if (ask(fd, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, 44, body, len) != 0 ||
         ask(fd, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, 45, body, len) != -EEXIST) {
@@ -1431,7 +1431,7 @@ out:
     if (s >= 0) {
         close(s);
     }
-    len = default_route(route);
+    len = first_default_route(route);
     if (ask(fd, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, 103, route, len) != 0 && rc == 0) {
         rc = fail("RTM_NEWROUTE did not set the first link's default route back");
     }
