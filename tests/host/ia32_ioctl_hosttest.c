@@ -334,6 +334,9 @@ static void test_pass(void)
         0x4004AE8B, /* KVM_SET_SIGNAL_MASK */
         0x4104,     /* AUDIO_WRITE off the console */
         0x4101,     /* AUDIO_GET_INFO */
+        0x8004E500, /* FUSE_DEV_IOC_CLONE */
+        0x4010E501, /* FUSE_DEV_IOC_BACKING_OPEN */
+        0x4004E502, /* FUSE_DEV_IOC_BACKING_CLOSE */
     };
     int i;
 
