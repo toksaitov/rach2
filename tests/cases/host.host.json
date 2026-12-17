@@ -1581,6 +1581,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "icmp6_hop",
+          "checks": "tests/host/icmp6_hop_hosttest.c gives the ICMPv6 address unreachable this machine makes about a datagram whose next hop did not answer to the connection, UDP socket or ICMP socket that sent it, from a link-local address in its card's scope, and limits those about forwarded datagrams, under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "tcp_icmp",
           "checks": "tests/host/tcp_icmp_hosttest.c ends an open in SYN_SENT on an ICMP error about its SYN, with the error, and only records one about data in flight on an established connection, over IPv4 and IPv6, under ASan and UBSan and exits 0",
           "source": "scenario"

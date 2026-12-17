@@ -773,25 +773,30 @@ static void release(struct nd6_entry *e)
     ip_ns = was;
 }
 
-/** Resolution of `e` failed: answer each datagram held for it with an
- * address unreachable, in the network namespace of `e`'s interface, which
- * sent it, and leave it FAILED. */
+/** Resolution of `e` failed: leave it FAILED, so that the next datagram to
+ * it asks again, and answer each datagram held for it with an address
+ * unreachable, in the network namespace of its interface. Each leaves its
+ * slot first, since the answer to one forwarded may itself be held, and may
+ * take `e` for another neighbour. */
 static void fail(struct nd6_entry *e)
 {
     const struct netns *was = ip_ns;
+    struct netdev *nd = e->nd;
+    uint8_t addr[IP6_ADDR_LEN];
     int i;
 
     e->state = ND6_FAILED;
-    ip_ns = e->nd->ns;
     k_memset(e->mac, 0, 6);
+    k_memcpy(addr, e->addr, IP6_ADDR_LEN);
+    ip_ns = nd->ns;
     for (i = 0; i < ND6_HOLD_SLOTS; i++) {
-        struct nd6_hold *h = &hold6[i];
+        struct nd6_hold h = hold6[i];
 
-        if (h->len && h->out == e->nd && ip6_equal(h->hop, e->addr)) {
-            uint16_t len = h->len > 0xffffu ? 0xffffu : (uint16_t)h->len;
-
-            icmp6_unreach_local(h->data, len);
-            hold_free(h);
+        if (h.len && h.out == nd && ip6_equal(h.hop, addr)) {
+            hold6[i].data = 0;
+            hold6[i].len = 0;
+            icmp6_unreach_hop(nd, h.data, h.len > 0xffffu ? 0xffffu : (uint16_t)h.len);
+            kfree(h.data);
         }
     }
     ip_ns = was;

@@ -227,8 +227,9 @@ void icmp6_error(struct netdev *nd, const uint8_t *dgram, uint16_t len, uint8_t 
 }
 
 /** Nothing waits on an answer in this model. */
-void icmp6_unreach_local(const uint8_t *dgram, uint16_t len)
+void icmp6_unreach_hop(const struct netdev *out, const uint8_t *dgram, uint16_t len)
 {
+    (void)out;
     (void)dgram;
     (void)len;
 }

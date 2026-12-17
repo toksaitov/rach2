@@ -95,12 +95,15 @@ int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t
                     uint8_t hlim, int opts);
 
 /**
- * Tell the sender of `dgram`, `len` bytes this machine sent from its own
- * address, that its next hop did not answer, with an address unreachable
- * (RFC 4861, 7.2.2) that goes round the loopback backlog; nothing for an
- * ICMPv6 error, which would answer itself. Called with interrupts off.
+ * Tell the source of `dgram`, `len` bytes that were to leave by `out`, that
+ * its next hop did not answer, with an address unreachable (RFC 4861,
+ * 7.2.2): round the loopback backlog for a datagram this machine sent, which
+ * reaches the sending socket, and by the route to its source for one
+ * forwarded, within the limit of `icmp6_error`. A link-scoped source is on
+ * `out`'s link. Nothing answers an ICMPv6 error, which would answer itself.
+ * Called with interrupts off, in the network namespace of `out`.
  */
-void icmp6_unreach_local(const uint8_t *dgram, uint16_t len);
+void icmp6_unreach_hop(const struct netdev *out, const uint8_t *dgram, uint16_t len);
 
 /**
  * Answer the datagram `dgram` of `len` bytes, received on `nd` or from the
