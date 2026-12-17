@@ -41,6 +41,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(REPO, "nix/boot"))
 import powercut  # noqa: E402  pylint: disable=wrong-import-position
 
+# sfdisk and e2fsprogs are in the sbin directories, which an account's PATH may
+# lack; release_check.py and beside_check.py load this file and need them too.
+os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":/usr/local/sbin:/usr/sbin:/sbin"
+
 BUILD = os.path.join(REPO, "build/x86_64")
 BASE_DISK = os.path.join(BUILD, "images/installer-test.disk")
 NIX_INIT = os.path.join(BUILD, "nix-init/nix-init")
