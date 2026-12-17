@@ -113,3 +113,4 @@ tests/musl/inodechurnmusl.c: the load runs for its seconds, its count printed ea
 tests/musl/hvcmusl.c: the node is looked at again every 100 ms
 tests/vgpuprobe.c: a polled count or fence is read again every millisecond
 tests/v4l2probe.c: naps between looks at the node kvideod publishes
+tests/musl/tcplatemusl.c: the clock's sleep, whose lateness is measured
