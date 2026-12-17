@@ -173,6 +173,7 @@ static long ksys_sync_file_range(int fd, int64_t off, int64_t len, uint32_t flag
 static long sys_sync_file_range(isr_params_t *params);
 static long sys_preadv2(isr_params_t *params);
 static long sys_pwritev2(isr_params_t *params);
+static long sys_getdents(isr_params_t *params);
 static long sys_getdents64(isr_params_t *params);
 static long sys_dup3(isr_params_t *params);
 static long sys_statx(isr_params_t *params);

@@ -946,6 +946,8 @@ long sys_utimensat_time64(isr_params_t *params);
  * lock. With `old`, ignore `count` and return one old readdir record. */
 long ksys_getdents32(int fd, uintptr_t buf, uint32_t count, int old);
 
+long sys_getdents(isr_params_t *params);
+
 long sys_getdents64(isr_params_t *params);
 
 long sys_getuid(isr_params_t *params);

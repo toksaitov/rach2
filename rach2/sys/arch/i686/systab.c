@@ -211,6 +211,7 @@ void arch_syscall_init(syscall_fn_t *table, void (*dispatch)(isr_params_t *param
     table[SYS_MIGRATE_PAGES] = sys_migrate_pages;
     table[SYS_MOVE_PAGES] = sys_move_pages;
     table[SYS_SET_MEMPOLICY_HOME_NODE] = sys_set_mempolicy_home_node;
+    table[SYS_GETDENTS] = sys_getdents;
     table[SYS_GETDENTS64] = sys_getdents64;
     table[SYS_UTIMENSAT] = sys_utimensat;
     table[SYS_UTIMENSAT_TIME64] = sys_utimensat_time64;

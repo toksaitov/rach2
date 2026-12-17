@@ -159,6 +159,20 @@ The second argument is the operation and the third a capability of 0 to
 bubblewrap raises each capability its
 .Fl -cap-add
 keeps, so that the command it runs holds it.
+.It Dv PR_SET_PTRACER No (0x59616d61)
+Let the process the second argument names trace the caller; 0 takes that
+back, and
+.Dv PR_SET_PTRACER_ANY
+(-1) names every process.
+On Linux the Yama module keeps the name, and asks for it only while
+.Pa /proc/sys/kernel/yama/ptrace_scope
+is 1.
+This kernel has no Yama and attaches as Linux does under a scope of 0, by
+the rules of
+.Xr ptrace 2
+alone, so the call checks that the process exists and changes nothing.
+Firefox takes a failure of it to mean that its crash helper may not dump
+the process, and writes no dump.
 .El
 .Pp
 The attributes follow the process as on Linux.
@@ -286,7 +300,9 @@ first; the setting is as it was.
 is none of those above, the signal is past 64, the dumpable or keep-caps
 value is neither 0 nor 1, or the arguments of the no_new_privs options are
 not as
-above, or a capability is past 40, or the ambient operation is none of the
+above, or a capability is past 40, or
+.Dv PR_SET_PTRACER
+names no process, or the ambient operation is none of the
 four or has an argument that must be 0 and is not.
 Every option Linux has and this kernel does not is refused this way, as
 Linux refuses an option it does not know.

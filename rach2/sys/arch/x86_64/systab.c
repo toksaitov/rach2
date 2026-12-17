@@ -332,6 +332,7 @@ void arch_syscall_init(syscall_fn_t *table, void (*dispatch)(isr_params_t *param
     table[SYS_SCHED_SETAFFINITY] = sys_sched_setaffinity;
     table[SYS_SCHED_GETAFFINITY] = sys_sched_getaffinity;
     table[SYS_EPOLL_CREATE] = sys_epoll_create;
+    table[SYS_GETDENTS] = sys_getdents;
     table[SYS_GETDENTS64] = sys_getdents64;
     table[SYS_SET_TID_ADDRESS] = sys_set_tid_address;
     table[SYS_SEMTIMEDOP] = sys_semtimedop_time64;

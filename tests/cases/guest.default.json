@@ -4994,6 +4994,7 @@
         {"assertion_id": "shm-link-unlink-enotdir", "checks": "In /dev/shm, unlink and rename of a link named with a trailing slash are ENOTDIR.", "source": "program"},
         {"assertion_id": "dev-types", "checks": "The d_type of every entry of /dev and /dev/pts matches lstat or is DT_UNKNOWN, with named types for /dev/null and the others.", "source": "program"},
         {"assertion_id": "proc-types", "checks": "The d_type of every entry of /proc and several of its directories matches lstat or is DT_UNKNOWN, with a named type for /proc/self.", "source": "program"},
+        {"assertion_id": "old-getdents", "checks": "getdents, the call before getdents64, lists /proc/sys with the same entries, inode numbers, offsets and types in records of longs, and a buffer too small for a record is EINVAL.", "source": "program"},
         {"assertion_id": "root-bin-types", "checks": "With a directory argument, the d_type of every entry of / and /bin of that root matches lstat.", "source": "program"},
         {"assertion_id": "cpuinfo", "checks": "/proc/cpuinfo is a record of processor 0 with its flags.", "source": "program"},
         {"assertion_id": "self-mounts", "checks": "/proc/self/mounts is /proc/mounts.", "source": "program"},
@@ -5559,7 +5560,9 @@
         {"assertion_id": "slack-default", "checks": "PR_GET_TIMERSLACK reads Linux's default timer slack, 50000 ns.", "source": "program"},
         {"assertion_id": "slack-set", "checks": "PR_SET_TIMERSLACK of 1000 ns reads back as 1000.", "source": "program"},
         {"assertion_id": "slack-reset", "checks": "PR_SET_TIMERSLACK of 0 gives the default, 50000 ns, back.", "source": "program"},
-        {"assertion_id": "slack-fork", "checks": "A child forked with a slack of 2000 ns reads 2000, and its PR_SET_TIMERSLACK of 0 gives 2000 back as its default.", "source": "program"}
+        {"assertion_id": "slack-fork", "checks": "A child forked with a slack of 2000 ns reads 2000, and its PR_SET_TIMERSLACK of 0 gives 2000 back as its default.", "source": "program"},
+        {"assertion_id": "ptracer-set", "checks": "PR_SET_PTRACER takes the pid of a live process, PR_SET_PTRACER_ANY and 0.", "source": "program"},
+        {"assertion_id": "ptracer-gone", "checks": "PR_SET_PTRACER of a reaped child's pid is EINVAL.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

@@ -11891,6 +11891,8 @@ long sys_sched_setaffinity(isr_params_t *params)
 
 #define PR_GET_THP_DISABLE 42
 
+#define PR_SET_PTRACER 0x59616d61
+
 /* PR_CAP_AMBIENT's operations, its second argument. */
 #define PR_CAP_AMBIENT_IS_SET    1
 #define PR_CAP_AMBIENT_RAISE     2
@@ -11974,6 +11976,23 @@ static long prctl_thp_disable(int on)
     bkl_take(depth);
     kirq_restore(flags);
     return rc;
+}
+
+/**
+ * prctl's PR_SET_PTRACER, by which a process names the one, `pid`, that may
+ * trace it under Linux's Yama though it is no ancestor; 0 takes the name
+ * back, and -1 names every process. Linux's `yama_task_prctl` keeps the name
+ * for a ptrace_scope of 1. This kernel attaches as Linux does under a scope
+ * of 0, which reads no name, so it only judges `pid`: 0, or -EINVAL for one
+ * that names no process the caller can see. Firefox's crash helper dumps no
+ * process whose call failed.
+ */
+static long prctl_ptracer(unsigned long pid)
+{
+    if (pid == 0 || (int32_t)pid == -1) {
+        return 0;
+    }
+    return proc_named((uint32_t)pid) != NULL ? 0 : -EINVAL;
 }
 
 /**
@@ -12102,8 +12121,12 @@ static long prctl_bset(unsigned long option, unsigned long cap)
  * changes nothing for a real-time or deadline thread, whose slack stays 0;
  * PR_GET_TIMERSLACK returns the slack, as Linux's prctl does.
  *
+ * PR_SET_PTRACER names the process that may trace the caller, which any
+ * process of the same ids may here anyway (`prctl_ptracer`).
+ *
  * Returns 0 or the value asked for; -EINVAL for any other option, a signal
- * past 64, a dumpable value other than 0 and 1, or arguments not as above;
+ * past 64, a dumpable value other than 0 and 1, a tracer that does not exist,
+ * or arguments not as above;
  * -EFAULT for a pointer that cannot be read or written.
  */
 long sys_prctl(isr_params_t *params)
@@ -12196,6 +12219,8 @@ long sys_prctl(isr_params_t *params)
             current_proc->timer_slack_ns = arg2 == 0 ? current_proc->default_timer_slack_ns : arg2;
         }
         return 0;
+    case PR_SET_PTRACER:
+        return prctl_ptracer(arg2);
     default:
         return -EINVAL;
     }

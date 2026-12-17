@@ -23668,20 +23668,23 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
     return 0;
 }
 
-/* The directory record layouts: native 64-bit, i386, and old readdir. */
+/* The directory record layouts: getdents64's, i386's getdents, old readdir,
+ * and the native getdents, whose words are the kernel's longs, so that on
+ * i686 it is i386's. */
 #define DIRENT_NATIVE 0
 #define DIRENT_COMPAT 1
 #define DIRENT_OLD    2
+#define DIRENT_LONG   3
 
 /**
  * Copy the record of the directory entry `de` in `format` to `buf` of
- * `count` bytes: a native `linux_dirent64`, an i386 `linux_dirent` with
- * the type in its last byte, or an old readdir `old_linux_dirent`, whose
+ * `count` bytes: a native `linux_dirent64`, an i386 or native `linux_dirent`
+ * with the type in its last byte, or an old readdir `old_linux_dirent`, whose
  * length field holds the name's length. `here` is the description's offset
  * at the entry and `next` the one past it; old readdir's offset field takes
  * the former and getdents' d_off the latter. Returns the record's size, or
- * -EINVAL when it does not fit, -EOVERFLOW for an inode number an i386
- * record cannot hold, or -EFAULT, with nothing written. The caller holds
+ * -EINVAL when it does not fit, -EOVERFLOW for an inode number a record of
+ * 32-bit words cannot hold, or -EFAULT, with nothing written. The caller holds
  * the directory's description lock and moves its offset only after this
  * copy succeeds, so a record not copied is read again by the next call.
  */
@@ -23693,16 +23696,27 @@ static long dirent_put(char *buf, uint32_t count, const struct vfs_dirent *de, u
         uint8_t bytes[VFS_NAME_MAX + SYNTH_DIRENT_NAME + 32];
     } rec;
     uint32_t name_len = (uint32_t)k_strlen(de->name);
-    uint32_t len, word;
+    /* A word of the old records, inode number and offset, and the name's
+     * place after the two and the 16-bit length. */
+    uint32_t size = 4u;
+    uint32_t name_at, len;
+    uint64_t word;
     uint16_t half;
 
+    if (format == DIRENT_LONG) {
+        size = (uint32_t)sizeof(unsigned long);
+    }
+    name_at = 2u * size + 2u;
     if (format == DIRENT_NATIVE) {
         len = (19u + name_len + 1u + 7u) & ~7u;
     } else {
-        if (de->ino > 0xFFFFFFFFu) {
+        if (size == 4u && de->ino > 0xFFFFFFFFu) {
             return -EOVERFLOW;
         }
-        len = format == DIRENT_OLD ? 10u + name_len + 1u : (10u + name_len + 2u + 3u) & ~3u;
+        len = name_at + name_len + 1u;
+        if (format != DIRENT_OLD) {
+            len = (len + 1u + size - 1u) & ~(size - 1u);
+        }
     }
     if (len > count) {
         return -EINVAL;
@@ -23715,14 +23729,14 @@ static long dirent_put(char *buf, uint32_t count, const struct vfs_dirent *de, u
         rec.native.d_type = (uint8_t)de->type;
         k_memcpy(rec.native.d_name, de->name, name_len + 1u);
     } else {
-        word = (uint32_t)de->ino;
-        k_memcpy(rec.bytes, &word, sizeof(word));
-        word = (uint32_t)(format == DIRENT_OLD ? here : next);
-        k_memcpy(rec.bytes + 4, &word, sizeof(word));
+        word = de->ino;
+        k_memcpy(rec.bytes, &word, size);
+        word = format == DIRENT_OLD ? here : next;
+        k_memcpy(rec.bytes + size, &word, size);
         half = (uint16_t)(format == DIRENT_OLD ? name_len : len);
-        k_memcpy(rec.bytes + 8, &half, sizeof(half));
-        k_memcpy(rec.bytes + 10, de->name, name_len + 1u);
-        if (format == DIRENT_COMPAT) {
+        k_memcpy(rec.bytes + 2u * size, &half, sizeof(half));
+        k_memcpy(rec.bytes + name_at, de->name, name_len + 1u);
+        if (format != DIRENT_OLD) {
             rec.bytes[len - 1u] = (uint8_t)de->type;
         }
     }
@@ -23945,6 +23959,19 @@ long sys_getdents64(isr_params_t *params)
     int fd = (int)SC_ARG(params, 0);
     int big = file_read_lock(current_proc ? fd_get(current_proc->fds, fd) : NULL);
     long rc = getdents(fd, (char *)SC_ARG(params, 1), USER_LEN32(SC_ARG(params, 2)), DIRENT_NATIVE);
+
+    file_ops_unlock(big);
+    return rc;
+}
+
+/** getdents(2), the call before getdents64: records of longs, the type in the
+ * last byte, under the same locks as `sys_getdents64`. Breakpad, which writes
+ * the crash dump of Firefox's main process, lists its threads by it. */
+long sys_getdents(isr_params_t *params)
+{
+    int fd = (int)SC_ARG(params, 0);
+    int big = file_read_lock(current_proc ? fd_get(current_proc->fds, fd) : NULL);
+    long rc = getdents(fd, (char *)SC_ARG(params, 1), USER_LEN32(SC_ARG(params, 2)), DIRENT_LONG);
 
     file_ops_unlock(big);
     return rc;

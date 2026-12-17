@@ -21,7 +21,8 @@
  * directory of /proc/sys/kernel is named so by getcwd. Each listing must end
  * without an error from readdir and check at least one entry, and lstat may
  * fail only with ENOENT, only in /proc and /dev/pts, whose entries come and
- * go. A path that names a directory by its end is followed there, by lstat
+ * go. The older getdents lists /proc/sys as getdents64 does, in records of
+ * longs. A path that names a directory by its end is followed there, by lstat
  * and by the old lstat, and a file named that way is ENOTDIR. The probe's own
  * directory and /proc/self, read to their end, list as many entries again
  * after rewinddir, and seekdir to the place telldir gave after the first
@@ -253,7 +254,7 @@ static const char *const shm_ids[] = {"shm-open-enotdir",
                                       "shm-umount-slash",
                                       "shm-link-followed",
                                       "shm-link-unlink-enotdir"};
-static const char *const types_ids[] = {"dev-types", "proc-types"};
+static const char *const types_ids[] = {"dev-types", "proc-types", "old-getdents"};
 static const char *const given_ids[] = {"root-bin-types"};
 static const char *const texts_ids[] = {"cpuinfo",     "self-mounts",     "loadavg",
                                         "no-proc-0",   "inotify-watches", "core-pattern",
@@ -1767,9 +1768,53 @@ static int own_rows(int given, int *links)
 }
 
 /**
- * Check the types /dev and /proc list, those of the root and /bin when the
- * directory is `given`, and the texts of /proc (`proc_texts`). Returns 0, or
- * 1 once the failure is reported.
+ * Whether getdents, the call before getdents64, gives /proc/sys the same
+ * entries in the same order: each record its inode number and offset, two
+ * longs, its length, a multiple of a long, its name, and its type in the last
+ * byte. Breakpad lists a process's threads by this call. A buffer too small
+ * for a record must be EINVAL. Returns 1 when all of that holds, else 0.
+ */
+static int old_getdents_agrees(void)
+{
+    static char old[4096], new[4096];
+    const size_t name_at = 2 * sizeof(long) + sizeof(unsigned short);
+    int a = open("/proc/sys", O_RDONLY | O_DIRECTORY);
+    int b = open("/proc/sys", O_RDONLY | O_DIRECTORY);
+    long n, m;
+    long i = 0, j = 0;
+    int ok = a >= 0 && b >= 0;
+
+    ok = ok && syscall(SYS_getdents, a, old, name_at + 1) == -1 && errno == EINVAL;
+    n = ok ? syscall(SYS_getdents, a, old, sizeof(old)) : -1;
+    m = ok ? syscall(SYS_getdents64, b, new, sizeof(new)) : -1;
+    ok = n > 0 && m > 0;
+    while (ok && i < n && j < m) {
+        const struct dirent *de = (const struct dirent *)(new + j);
+        unsigned long ino, off;
+        unsigned short len;
+
+        memcpy(&ino, old + i, sizeof(ino));
+        memcpy(&off, old + i + sizeof(ino), sizeof(off));
+        memcpy(&len, old + i + 2 * sizeof(long), sizeof(len));
+        ok = len > name_at && len % sizeof(long) == 0 && i + len <= n && ino == de->d_ino &&
+             off == (unsigned long)de->d_off && strcmp(old + i + name_at, de->d_name) == 0 &&
+             (unsigned char)old[i + len - 1] == de->d_type;
+        i += len;
+        j += de->d_reclen;
+    }
+    if (a >= 0) {
+        close(a);
+    }
+    if (b >= 0) {
+        close(b);
+    }
+    return ok && i == n && j == m;
+}
+
+/**
+ * Check the types /dev and /proc list, the records of getdents, the types of
+ * the root and /bin when the directory is `given`, and the texts of /proc
+ * (`proc_texts`). Returns 0, or 1 once the failure is reported.
  */
 static int system_rows(int given)
 {
@@ -1786,6 +1831,10 @@ static int system_rows(int given)
         !types_agree("/proc/self", 0) || !types_agree("/proc/self/fd", 0) ||
         !types_agree("/proc/net", 0)) {
         return fail("/proc");
+    }
+    held();
+    if (!old_getdents_agrees()) {
+        return fail("getdents does not agree with getdents64");
     }
     held();
     group_start(&group_given);

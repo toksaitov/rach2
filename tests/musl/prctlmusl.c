@@ -44,6 +44,9 @@
  * back, and goes back to its default for 0; a child forked with a slack of
  * 2000 reads 2000, and that is the default its own 0 gives back.
  *
+ * PR_SET_PTRACER takes a live process, 0 and -1, and is EINVAL for the pid of
+ * a child already reaped.
+ *
  * The program runs itself in the modes `name`, `exe-moved`, `exe-ran`,
  * `exit-now` and `subreaper-kept`, named by its first argument. With none it
  * runs the checks, prints "PRCTLMUSL OK" and exits 0 on success, or prints
@@ -65,8 +68,9 @@
  * `subreaper-exec`, `children-self-enoent`, `children-one`, `children-thread`,
  * `orphan-adopted`, `zombie-adopted`, `children-orphan`, `orphan-reaped`,
  * `orphan-usage`, `children-empty`, `subreaper-clear`, `orphan-to-init`,
- * `slack-default`, `slack-set`, `slack-reset` and `slack-fork`. The first
- * failure fails its assertion and leaves the rest not run.
+ * `slack-default`, `slack-set`, `slack-reset`, `slack-fork`, `ptracer-set`
+ * and `ptracer-gone`. The first failure fails its assertion and leaves the
+ * rest not run.
  */
 
 #define _GNU_SOURCE
@@ -111,7 +115,7 @@ static int report_fd = -1;
 
 /* The assertions of etude's report in the order they are checked, more than
  * probe_report.h's path holds, and how many are planned and reported. */
-static const char *rows[48];
+static const char *rows[56];
 static int rows_planned, rows_reported;
 
 /** Add the assertion `id` to the end of the planned rows. */
@@ -1197,6 +1201,37 @@ static int timer_slack(void)
     return 0;
 }
 
+/**
+ * Check PR_SET_PTRACER, with which Firefox names the helper that writes its
+ * crash dumps: it takes the caller, 0 and PR_SET_PTRACER_ANY, and the pid of
+ * a reaped child is EINVAL. Returns 0 when each holds, or the probe's
+ * failure.
+ */
+static int ptracer(void)
+{
+    pid_t child;
+
+    if (prctl(PR_SET_PTRACER, (unsigned long)getpid(), 0, 0, 0) != 0 ||
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0) != 0 ||
+        prctl(PR_SET_PTRACER, 0, 0, 0, 0) != 0) {
+        return fail("PR_SET_PTRACER of a live process, any or none failed");
+    }
+    held();
+    child = fork();
+    if (child == 0) {
+        _exit(0);
+    }
+    if (child < 0 || waitpid(child, NULL, 0) != child) {
+        return fail("the child whose pid is to be gone did not end");
+    }
+    errno = 0;
+    if (prctl(PR_SET_PTRACER, (unsigned long)child, 0, 0, 0) != -1 || errno != EINVAL) {
+        return fail("PR_SET_PTRACER of a reaped child's pid was not EINVAL");
+    }
+    held();
+    return 0;
+}
+
 /** Plan each assertion of `ids`, `n` of them. */
 static void plan_rows(const char *const *ids, unsigned n)
 {
@@ -1260,7 +1295,9 @@ static void plan(void)
                                       "slack-default",
                                       "slack-set",
                                       "slack-reset",
-                                      "slack-fork"};
+                                      "slack-fork",
+                                      "ptracer-set",
+                                      "ptracer-gone"};
 
     report_begin(report_case(environ, "guest.default.prctlmusl"));
     PLAN(ids);
@@ -1286,7 +1323,8 @@ int main(int argc, char **argv)
     }
     plan();
     if (names() != 0 || dumpable() != 0 || parent_death() != 0 || no_new_privs() != 0 ||
-        exe_follows() != 0 || exit_lets_go() != 0 || subreaper() != 0 || timer_slack() != 0) {
+        exe_follows() != 0 || exit_lets_go() != 0 || subreaper() != 0 || timer_slack() != 0 ||
+        ptracer() != 0) {
         return 1;
     }
     report_end();

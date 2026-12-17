@@ -58,7 +58,7 @@ Linux asks for a capability in each such place, and this kernel asks for
 .Dv CAP_SYS_ADMIN
 in every one.
 .Ss System call numbers
-On i686 the kernel registers the following 346 calls.
+On i686 the kernel registers the following 347 calls.
 .Bl -column "Number" "System call" -compact
 .It Sy Number Ta Sy System call
 .It 0 Ta Xr restart_syscall 2
@@ -148,6 +148,7 @@ On i686 the kernel registers the following 346 calls.
 .It 138 Ta Xr setfsuid 2
 .It 139 Ta Xr setfsgid 2
 .It 140 Ta Xr llseek 2
+.It 141 Ta Xr getdents64 2
 .It 142 Ta Xr newselect 2
 .It 143 Ta Xr flock 2
 .It 144 Ta Xr msync 2
@@ -409,7 +410,7 @@ On i686 the kernel registers the following 346 calls.
 .It 462 Ta Xr mseal 2
 .El
 .Pp
-On x86-64 the kernel registers the following 320 calls.
+On x86-64 the kernel registers the following 321 calls.
 .Bl -column "Number" "System call" -compact
 .It Sy Number Ta Sy System call
 .It 0 Ta Xr read 2
@@ -490,6 +491,7 @@ On x86-64 the kernel registers the following 320 calls.
 .It 75 Ta Xr fdatasync 2
 .It 76 Ta Xr truncate 2
 .It 77 Ta Xr ftruncate 2
+.It 78 Ta Xr getdents64 2
 .It 79 Ta Xr getcwd 2
 .It 80 Ta Xr chdir 2
 .It 81 Ta Xr fchdir 2

@@ -201,6 +201,7 @@
 #define SYS_SCHED_SETAFFINITY       203
 #define SYS_SCHED_GETAFFINITY       204
 #define SYS_EPOLL_CREATE            213
+#define SYS_GETDENTS                78
 #define SYS_GETDENTS64              217
 #define SYS_SET_TID_ADDRESS         218
 #define SYS_RESTART_SYSCALL         219

@@ -165,6 +165,7 @@
 #define SYS_FSTATAT64               300
 #define SYS_STAT64                  195
 #define SYS_LSTAT64                 196
+#define SYS_GETDENTS                141
 #define SYS_GETDENTS64              220
 #define SYS_SET_THREAD_AREA         243
 #define SYS_EXIT_GROUP              252
