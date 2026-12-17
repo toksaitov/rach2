@@ -1444,14 +1444,21 @@ def keep_cut(run, c, f, kept, path):
 
 
 def describe(run, k):
-    """Entry `k` as the blocks of the volume it writes and what they hold."""
+    """Entry `k` as the blocks of the volume it writes and what they hold,
+    each kind once, since one request may write blocks of several kinds."""
     e = run.entries[k]
+    if e.flush or e.length == 0:
+        return "entry %d, a flush" % k if e.flush else "entry %d, no bytes" % k
     with open(os.path.join(run.work, "base.img"), "rb") as f:
         vol = Volume(f.read(8192))
     first = e.disk // vol.bsize
     last = (e.disk + e.length - 1) // vol.bsize
     blocks = "block %d" % first if first == last else "blocks %d-%d" % (first, last)
-    return "entry %d, %s, %s" % (k, blocks, vol.role(first))
+    roles = []
+    for b in range(first, last + 1):
+        if vol.role(b) not in roles:
+            roles.append(vol.role(b))
+    return "entry %d, %s, %s" % (k, blocks, " and ".join(roles))
 
 
 def main(argv):
