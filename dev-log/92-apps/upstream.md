@@ -551,3 +551,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the test judge allows Debian's diagnostic and exit after the recorded checkpoint. The earlier Rach2 abort still fails.
 * Status: unreported.
 * Next: trace the allocation and free that precede each abort to find the responsible component and whether the two aborts share a cause.
+
+## QEMU drops a guest's VGA write that it replays in virtio-gpu's command handler
+
+* Project: QEMU 10.2.1, Ubuntu's binary package on the testing host; Rach2 keeps no source. Lines are from upstream's tag v10.2.1.
+* Fails: a write of the guest's processor to the VGA memory is lost when QEMU replays it inside virtio-gpu's control handler, and QEMU warns of the first loss alone (`warn_report_once`). vga-lowmem is coalesced MMIO (`hw/display/vga.c:2342`), so KVM queues those writes in its ring and QEMU replays them at its next flush. `MAP_BLOB` and `UNMAP_BLOB` change the memory map (`hw/display/virtio-gpu-virgl.c:124`, `:188`), and the change's transaction flushes the ring first (`system/memory.c:1139`). The handler runs as a bottom half under the PCI proxy's re-entrancy guard (`hw/display/virtio-gpu.c:1529`, `hw/virtio/virtio.c:4469-4477`, `util/async.c:160-176`), vga-lowmem belongs to the same proxy (`hw/display/virtio-vga.c:113`), so the guard refuses the replayed write (`system/memory.c:545-551`) and the flush goes on without it (`accel/kvm/kvm-all.c:2904`). Nothing else of the device meets the guard there: virtio-vga has no ioeventfd, so its doorbell is a trapped write whose thread takes the big lock before the guard check (`system/physmem.c:3196-3208`), and the handler holds that lock for its whole run.
+* Found: 2026-12-17, the testing host, milestone 92, task 6515. The stderr of the full run's case `machine.d3dvenus.vkd3d-4`, whose `test_discard_resource` stopped for good, held `Blocked re-entrant IO on MemoryRegion: vga-lowmem at addr: 0x1EC20`.
+* Reproduction: boot Rach2 under `virtio-vga-gl,venus=on,blob=on,hostmem=4G` with KVM, write lines to `/dev/console` in a shell loop, and run the dEQP case A of [venus-timeouts.md](venus-timeouts.md) on Venus beside it. The warning came at 10 s, at 0x1DF00. Neither alone gave it in 90 s.
+* Evidence: [vkd3d-stop.md](vkd3d-stop.md).
+* Rach2: nothing. The lost write is a character cell of the text screen, which the console terminal writes as it scrolls; no program reads it back.
+* Status: unreported.
+* Next: read QEMU's master for a change to the coalesced flush or to the guard, then report with the reproduction.
