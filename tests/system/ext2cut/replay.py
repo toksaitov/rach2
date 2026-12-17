@@ -1330,6 +1330,10 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
 # The run the processes of the pool judge, which they inherit at the fork.
 RUN = None
 
+# The cuts one process of the pool judges before it ends: what it has looked up
+# for them grows to gigabytes over some thousand cuts.
+PER_PROCESS = 96
+
 
 def work_on(job):
     """Judge the cuts of one process, `job` being (index, cuts, most, how),
@@ -1472,12 +1476,12 @@ def main(argv):
         print("replay: fail: with every write kept, the volume differs from the disk")
         return 1
     cuts = run.every() if kills == "every" else run.cuts(kills)
-    share = (len(cuts) + jobs - 1) // jobs
-    parts = [(n, cuts[n * share:(n + 1) * share], most, how) for n in range(jobs)]
+    parts = [(n, cuts[at:at + PER_PROCESS], most, how)
+             for n, at in enumerate(range(0, len(cuts), PER_PROCESS))]
     global RUN  # pylint: disable=global-statement
     RUN = run
-    with multiprocessing.get_context("fork").Pool(jobs) as pool:
-        done = pool.map(work_on, parts)
+    with multiprocessing.get_context("fork").Pool(jobs, maxtasksperchild=1) as pool:
+        done = pool.map(work_on, parts, chunksize=1)
     failed = [x for part, _, _ in done for x in part]
     synced = sum(n for _, n, _ in done)
     mounted = sum(n for _, _, n in done)
