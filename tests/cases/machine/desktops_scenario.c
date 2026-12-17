@@ -26,6 +26,12 @@ static const unsigned char colour[3] = {0x1f, 0xa3, 0x5c};
  * changes less than 1%. */
 #define MENU_PERCENT 8
 
+/* The least part of the screen's width, as a divisor, that one colour fills
+ * through the middle of the first row for Xfce's panel and of the last row
+ * for its dock: 760 and 304 of the 1280 pixels, where a row of the wallpaper,
+ * a painting, has 6 alike at most. */
+#define BAR_PART 8
+
 /* The word the console's shell receives from the keyboard after the
  * session's end, which etude-guest logs as a line that is no frame. */
 static const char *const console_keys[] = {"k", "b", "d", "b", "a", "c", "k"};
@@ -45,8 +51,9 @@ static const unsigned char help_blue[3] = {0x00, 0x00, 0xa8};
 #define HELP_BLUE_PIXELS 4000
 
 /* A desktop the cases know: its menu key, as QMP's qcodes pressed
- * together, whether its portal must offer ScreenCast, and whether it shows
- * a help when no program is set for it. A desktop of no entry, such as a
+ * together, whether its portal must offer ScreenCast, whether it shows a
+ * help when no program is set for it, and whether it has a panel along the
+ * top edge and a dock at the bottom one. A desktop of no entry, such as a
  * scratch directory given a line in the manifest, is checked as the kiosk
  * is but for the help: no menu and no ScreenCast. */
 struct desktop {
@@ -54,14 +61,15 @@ struct desktop {
     const char *const *menu; /* NULL: the desktop offers no menu */
     int screencast;
     int help;
+    int bars;
 };
 
 static const char *const super[] = {"meta_l", NULL};
 static const char *const super_d[] = {"meta_l", "d", NULL};
 static const struct desktop desktops[] = {
-    {"xfce", super, 1, 0},
-    {"sway", super_d, 1, 0},
-    {"kiosk", NULL, 0, 1},
+    {"xfce", super, 1, 0, 1},
+    {"sway", super_d, 1, 0, 0},
+    {"kiosk", NULL, 0, 1, 0},
 };
 
 /** Boot machine `desktops` as boot `n` into `b`, log in as root, open the
@@ -310,6 +318,37 @@ static unsigned long pixels_changed(const char *a, const char *b, unsigned long 
     return n;
 }
 
+/** Give how many pixels in a row through the middle of row `y` of `px`, `w`
+ * wide, have the middle one's colour. */
+static unsigned run_of(const unsigned char *px, unsigned w, unsigned y)
+{
+    const unsigned char *row = px + (size_t)y * w * 3, *middle = row + (size_t)(w / 2) * 3;
+    unsigned left = w / 2, right = w / 2 + 1;
+
+    while (left > 0 && memcmp(row + (size_t)(left - 1) * 3, middle, 3) == 0)
+        left--;
+    while (right < w && memcmp(row + (size_t)right * 3, middle, 3) == 0)
+        right++;
+    return right - left;
+}
+
+/** Give whether the P6 picture at `path` shows a panel along its top edge and
+ * a dock in the middle of its bottom one, each a bar of one colour. A last
+ * row of one colour from end to end is a screen with no backdrop yet. */
+static int bars_shown(const char *path)
+{
+    unsigned w = 0, h = 0, dock;
+    unsigned char *px = picture(path, &w, &h);
+    int shown = 0;
+
+    if (px != NULL) {
+        dock = run_of(px, w, h - 1);
+        shown = run_of(px, w, 0) >= w / BAR_PART && dock >= w / BAR_PART && dock < w;
+    }
+    free(px);
+    return shown;
+}
+
 /** Give whether the files at `a` and `b` hold the same bytes. */
 static int same_file(const char *a, const char *b)
 {
@@ -343,9 +382,10 @@ static void pause_half(void)
  * `menu-b.ppm` in turn, until two dumps in a row are the same and fewer
  * than half of their pixels show the colour client's colour, which the
  * compositor removes from the screen only after the draw step has ended the
- * client, and give the last one's path in `settled`, of `size` bytes; the
- * step's bound ends a wait for a screen that never settles. */
-static void settle(struct net_case *u, struct net_boot *b, char *settled, size_t size)
+ * client, and, when `bars` is set, they show the desktop's panel and dock,
+ * and give the last one's path in `settled`, of `size` bytes; the step's
+ * bound ends a wait for a screen that never settles. */
+static void settle(struct net_case *u, struct net_boot *b, int bars, char *settled, size_t size)
 {
     const char *path;
     char last[4096] = "";
@@ -358,7 +398,8 @@ static void settle(struct net_case *u, struct net_boot *b, char *settled, size_t
         path = screen(u, b, n % 2 ? "menu-b.ppm" : "menu-a.ppm");
         if (path == NULL || strlen(path) >= sizeof(last) || strlen(path) >= size)
             return;
-        if (n > 0 && same_file(last, path) && pixels_of(path, colour, &total) * 2 < total) {
+        if (n > 0 && same_file(last, path) && pixels_of(path, colour, &total) * 2 < total &&
+            (!bars || bars_shown(path))) {
             strcpy(settled, path);
             return;
         }
@@ -568,9 +609,11 @@ static void logout(struct net_case *u, struct net_boot *b)
  * a desktop of no menu, press Super, type the same, and report that no foot
  * runs. Xfce's panel shows the menu for the key only once it has loaded
  * all its plugins, which can be after the draw step, and keys typed before
- * the menu is mapped reach no surface. The probe's wait for the panel is
- * copied to the output for the record. In the kiosk the name reaches the
- * shell of its help, which finds no such command. */
+ * the menu is mapped reach no surface. A menu that opens with the panel's
+ * first frame closes again when the dock and the icons are drawn, half a
+ * second later, so the key waits for both bars on the screen. The probe's
+ * wait for the panel is copied to the output for the record. In the kiosk
+ * the name reaches the shell of its help, which finds no such command. */
 static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d)
 {
     char saved[4096], *out;
@@ -593,7 +636,7 @@ static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d
     fflush(stdout);
     free(out);
     saved[0] = '\0';
-    settle(u, b, saved, sizeof(saved));
+    settle(u, b, d->bars, saved, sizeof(saved));
     if (!net_ok(u) || saved[0] == '\0')
         return;
     chord(u, b, d->menu);
@@ -795,5 +838,6 @@ int etude_scenario(struct etude_case *c)
     other.menu = NULL;
     other.screencast = 0;
     other.help = 0;
+    other.bars = 0;
     return session(&u, &other);
 }

@@ -610,10 +610,12 @@ def cmd_menukey():
     one boot under TCG; a menu shown then takes none of the keys typed
     meanwhile. The panel answers Properties.GetAll on its object, the call
     the popup's own proxy makes first, only from that loop, and the Whisker
-    menu's module mapped shows that it is one of the plugins loaded. The
-    wait for the session manager's idle state lets the other clients it
-    starts draw before the scenario settles the screen. Sway binds its menu
-    itself, from its start."""
+    menu's module mapped shows that it is one of the plugins loaded. The panel
+    can answer seconds before it draws, 4 s in one boot under TCG, so the
+    scenario then waits for the panel and the dock on the screen. The wait
+    for the session manager's idle state lets the other clients it starts
+    draw before the scenario settles the screen. Sway binds its menu itself,
+    from its start."""
     state = load()
     if state["name"] != "xfce":
         say("desktops: result: menukey: %s binds its menu itself" % state["name"])
