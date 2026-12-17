@@ -26,7 +26,7 @@ The programs of os-real, as [its manifest](../krffs/manifests/os-real.manifest) 
 | `kbdrate` | [kbdrate(8)](man8/kbdrate.8) | kbd |  | yes |
 | `loadkeys` | [loadkeys(1)](man1/loadkeys.1) | kbd |  | yes |
 | `login` | [login(1)](man1/login.1) | BusyBox (`busybox-suid`) | in-house |  |
-| `loopctl` | [loopctl(8)](man8/loopctl.8) | in-house | yes |  |
+| `loopctl` | [loopctl(8)](man8/loopctl.8) | in-house | yes | yes |
 | `make` | [make(1)](man1/make.1) | pdpmake |  |  |
 | `man` | [man(1)](man1/man.1) | in-house (`man.script`) |  | yes |
 | `mixer` | [mixer(1)](man1/mixer.1) | in-house | yes | yes |
