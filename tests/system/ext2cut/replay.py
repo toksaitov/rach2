@@ -1330,8 +1330,8 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
 # The run the processes of the pool judge, which they inherit at the fork.
 RUN = None
 
-# The cuts one process of the pool judges before it ends: what it has looked up
-# for them grows to gigabytes over some thousand cuts.
+# The cuts one process of the pool judges before it ends, so that a run gives
+# back the memory of each part it has judged.
 PER_PROCESS = 96
 
 
