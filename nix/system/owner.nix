@@ -16,5 +16,12 @@ in
     )
   ];
   # The test account keeps its password, which only the screen's logins take.
-  users.users.test.openssh.authorizedKeys.keyFiles = lib.mkForce [ ];
+  # Its number leaves 1000 to the owner's account, which has that number on
+  # the machine's other system and shares its home there on the data
+  # partition; `useradd -u 1000` makes it, since useradd alone gives one more
+  # than the highest number in use.
+  users.users.test = {
+    openssh.authorizedKeys.keyFiles = lib.mkForce [ ];
+    uid = lib.mkForce 1099;
+  };
 }
