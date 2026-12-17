@@ -49,7 +49,18 @@ disk.img. The first failed cut is then made smaller, its kept writes one at a
 time, and the writes it drops are tried one at a time back, to name the block
 written too early and the block it needed first.
 
-Usage: python3 -I replay.py [--seed S] [--jobs N] [--most M] [--kills] DIR
+With `--every`, the power goes after each write, and of the writes since the
+last flush the cut keeps every one, every one but one, for each of them, the
+last alone, and two parts drawn by the seed (`Run.every`). Each request is
+kept or lost whole, where a disk may keep a part of one. With `--mount`, each
+volume that a cut leaves and that passes is then mounted writable by KERNEL,
+with the root ROOT, in QEMU, so that the kernel's check repairs it, MOUNTS
+volumes to a boot (`Mounter`), and judged again: e2fsck -fn may then find
+what a stop may leave but no link count other than the names, and the mount
+must be writable.
+
+Usage: python3 -I replay.py [--seed S] [--jobs N] [--most M] [--kills | --every]
+           [--mount KERNEL ROOT QEMU] DIR
 
 The last line is `replay: pass: ...` or `replay: fail: ...`, and the status 0
 or 1.
@@ -97,6 +108,14 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 # seed.
 PER_FLUSH = 2
 MOST_CUTS = 8000
+# The parts of the writes after a flush that `--every` keeps, drawn by the
+# seed, at each write, beside the ones it takes whole.
+SUBSETS = 2
+# The volumes a guest mounts in one boot under `--mount`, each a disk: the
+# kernel's DISK_MAX; and the seconds the guest may take before each of them
+# fails, as a check that does not end.
+MOUNTS = 8
+MOUNT_WAIT = 600
 
 
 # The directories that `moves` of load.c makes, beside those of its things.
@@ -751,6 +770,26 @@ def judge_fsck(output, moved=frozenset(), lost=None, may_lose=None):
     return bad
 
 
+def unmended(output):
+    """The lines of e2fsck -fn's `output`, after the kernel's check, that
+    give a link count other than the names of an inode an entry names. The
+    check keeps a directory no name reaches that holds entries, with its `..`
+    set to the root, for e2fsck, and sets its parent's count to the names
+    alone, where e2fsck -n, which does not connect the directory, counts its
+    `..` too."""
+    unnamed = {int(a or b) for a, b in
+               re.findall(r"^Unattached (?:zero-length )?inode (\d+)|"
+                          r"^Unconnected directory inode (\d+)", output, re.M)}
+    orphans = {}
+    for n, parent in re.findall(r"^'\.\.' in .* \((\d+)\) is .* \((\d+)\), should be "
+                                r"<The NULL inode> \(0\)\.", output, re.M):
+        if int(n) in unnamed:
+            orphans[int(parent)] = orphans.get(int(parent), 0) + 1
+    return [line for line, n, was, want in
+            re.findall(r"^(Inode (\d+) ref count is (\d+), should be (\d+)\.)", output, re.M)
+            if int(n) not in unnamed and int(was) + orphans.get(int(n), 0) != int(want)]
+
+
 class Run:
     """A logged run and its cuts, shared by the processes that judge them."""
 
@@ -957,6 +996,70 @@ class Run:
         out.sort(key=lambda cut: (cut[1], cut[0]))
         return out
 
+    def every(self):
+        """The cuts at every write, each (C, F, kept) as in `cuts`: for each
+        write W after the last flush F, the power goes after W with every
+        write since F kept, with each one of them but W lost, with W alone
+        kept, and with SUBSETS parts of them drawn by the seed; and once
+        after each flush with none of the writes after it kept. Two writes
+        after F so reach the medium in either order, one kept and the other
+        lost, at every point at which both were sent. A write lost whose
+        bytes a later kept write covers whole changes nothing, and is not
+        cut again."""
+        rng = random.Random(self.seed)
+        cover = self.covered()
+        out = []
+        last = -1
+        self.spans = 0
+        for k, e in enumerate(self.entries):
+            if e.flush:
+                last = k
+                continue
+            writes = list(range(last + 1, k + 1))
+            if k == last + 1:
+                out.append((k, last, []))
+                self.spans += 1
+            seen = {tuple(writes)}
+            out.append((k + 1, last, writes))
+            for j in writes[:-1]:
+                if cover[j] <= k:
+                    continue
+                kept = [x for x in writes if x != j]
+                seen.add(tuple(kept))
+                out.append((k + 1, last, kept))
+            if len(writes) > 1 and (k,) not in seen:
+                seen.add((k,))
+                out.append((k + 1, last, [k]))
+            for _ in range(SUBSETS if len(writes) > 2 else 0):
+                p = rng.random()
+                kept = [x for x in writes if rng.random() < p]
+                if tuple(kept) not in seen:
+                    seen.add(tuple(kept))
+                    out.append((k + 1, last, kept))
+        self.kills = sum(1 for e in self.entries if not e.flush)
+        out.sort(key=lambda cut: (cut[1], cut[0]))
+        return out
+
+    def covered(self):
+        """For each write, the first later write before the next flush that
+        covers its bytes whole, or the number of entries when none does."""
+        end = len(self.entries)
+        out = [end] * end
+        open_ = []
+        for k, e in enumerate(self.entries):
+            if e.flush:
+                open_ = []
+                continue
+            left = []
+            for j in open_:
+                w = self.entries[j]
+                if e.disk <= w.disk and w.disk + w.length <= e.disk + e.length:
+                    out[j] = k
+                else:
+                    left.append(j)
+            open_ = left + [k]
+        return out
+
 
 class Image:
     """A copy of the volume, at the writes before a flush, onto which a cut's
@@ -986,9 +1089,9 @@ class Image:
                 self.write(k)
         self.at = max(self.at, f)
 
-    def judge(self, kept, cut):
-        """The faults of the image with `kept` on it at cut `cut`; it is
-        left as it was."""
+    def judge(self, kept, cut, copy=None):
+        """The faults of the image with `kept` on it at cut `cut`, which is
+        copied to the file `copy` when one is given; it is left as it was."""
         undo = [(k, self.write(k)) for k in kept]
         try:
             faults, synced = judge_image(self.path, self.map, self.run.synced,
@@ -996,6 +1099,8 @@ class Image:
                                          self.at, self.run.group, self.run.saved,
                                          self.run.names_at, self.run.removed)
             self.synced += synced
+            if copy is not None and not faults:
+                shutil.copyfile(self.path, copy)
             return faults
         finally:
             for k, old in reversed(undo):
@@ -1007,8 +1112,101 @@ class Image:
         os.unlink(self.path)
 
 
+def accel():
+    """QEMU's accelerator for this host, as check.py chooses it."""
+    named = os.environ.get("RACH2_QEMU_ACCEL")
+    if named:
+        return named
+    return "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+
+
+class Mounter:
+    """The mount's own repair after cuts: up to MOUNTS volumes that cuts
+    left, copied into slots, and one guest that mounts each writable in turn,
+    as the installed system mounts its volumes at boot, so that the kernel's
+    check repairs it first (load.c's `check_mounts`); then each volume judged
+    again as after its cut, and also for a mount left read-only or refused,
+    which the check gives a fault of the volume, and for a link count the
+    check did not set to the names. A slot holds the label `mNNN.S` of its
+    process and its number, by which the guest names it."""
+
+    def __init__(self, run, index, how):
+        self.run = run
+        self.kernel, self.root, self.qemu = how
+        self.index = index
+        self.slots = [os.path.join(run.work, "mount.%d.%d.img" % (index, n))
+                      for n in range(MOUNTS)]
+        self.waiting = []
+        self.mounted = 0
+
+    def slot(self):
+        """The file the next cut's volume goes to."""
+        return self.slots[len(self.waiting)]
+
+    def add(self, c, f, kept, at):
+        """Take the volume of the cut (c, f, kept), its image holding every
+        write before entry `at`, just copied to `slot()`; mount the waiting
+        ones once MOUNTS wait. Return the cuts that failed, as `work_on`
+        lists them."""
+        with open(self.slot(), "r+b") as v:
+            v.seek(1024 + 120)
+            v.write(self.label(len(self.waiting)).encode().ljust(16, b"\0"))
+        self.waiting.append((c, f, kept, at))
+        return self.mount() if len(self.waiting) == MOUNTS else []
+
+    def label(self, n):
+        return "m%03d.%d" % (self.index, n)
+
+    def mount(self):
+        """Mount the waiting volumes in one guest, judge each and return the
+        cuts that failed."""
+        if not self.waiting:
+            return []
+        argv = [self.qemu, "-accel", accel(), "-cpu", "max", "-m", "256", "-smp", "2",
+                "-nodefaults", "-display", "none", "-no-reboot", "-serial", "stdio",
+                "-monitor", "none", "-kernel", self.kernel, "-initrd", self.root, "-append",
+                "console=ttyS0 panic=-1 cut.check cut.disks=%d" % len(self.waiting)]
+        for n in range(len(self.waiting)):
+            argv += ["-blockdev", "driver=file,filename=%s,node-name=m%d" % (self.slots[n], n),
+                     "-device", "virtio-blk-pci,drive=m%d" % n]
+        try:
+            p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=MOUNT_WAIT, check=False)
+            text = p.stdout.decode("latin-1")
+        except subprocess.TimeoutExpired as late:
+            text = (late.stdout or b"").decode("latin-1")
+            text += "\nthe guest did not end in %d s" % MOUNT_WAIT
+        failed = []
+        run = self.run
+        for n, (c, f, kept, at) in enumerate(self.waiting):
+            said = re.findall(r"^ext2cut: disk \d+ %s: (.*?)\s*$" % re.escape(self.label(n)),
+                              text, re.M)
+            faults = []
+            if "mounted writable" not in said:
+                why = said[0] if said else "the guest said nothing of it: %s" % text.strip()[-200:]
+                checks = re.findall(r"ext2: check: .*", text)
+                faults.append("the mount %s%s" % (why, "; " + "; ".join(checks[:3])
+                                                  if checks else ""))
+            with open(self.slots[n], "rb") as v:
+                img = v.read()
+            more, _ = judge_image(self.slots[n], img, run.synced, run.moved_at(c), c, run.named,
+                                  at, run.group, run.saved, run.names_at, run.removed,
+                                  mended=True)
+            faults += more
+            if faults:
+                failed.append((c, f, kept, ["after the mount's repair: " + x for x in faults]))
+        self.mounted += len(self.waiting)
+        self.waiting = []
+        return failed
+
+    def close(self):
+        for path in self.slots:
+            if os.path.exists(path):
+                os.unlink(path)
+
+
 def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP, saved=None,
-                names_at=None, removed=None):
+                names_at=None, removed=None, mended=False):
     """The faults of the volume at `path`, `img` its bytes, at cut `cut`,
     `moved` the paths of the directories whose rename is live at it:
     e2fsck's lines a stop may not leave, the files that hold other bytes, the
@@ -1021,7 +1219,9 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
     lost its name. The tree's load has `group` directories to a directory.
     `names_at(names, times, cut)` gives the other paths a synced file may
     have at the cut, which are looked for only when it is not found whole
-    under its own."""
+    under its own. With `mended`, after the mount's repair, a link count
+    that differs from the names of an inode an entry names is a fault too
+    (`unmended`)."""
     env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
     p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
@@ -1066,6 +1266,9 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
         return last < cut
 
     faults = ["e2fsck: " + line for line in judge_fsck(output, moved, lost, may_lose)]
+    if mended:
+        faults += ["e2fsck: the check did not set the count: " + line
+                   for line in unmended(output)]
     why = unfinished(p.returncode, output)
     if why:
         faults.append(why)
@@ -1098,23 +1301,33 @@ RUN = None
 
 
 def work_on(job):
-    """Judge the cuts of one process, `job` being (index, cuts, most), and
-    return the first `most` that fail, with their faults."""
-    index, cuts, most = job
+    """Judge the cuts of one process, `job` being (index, cuts, most, how),
+    and return the first `most` that fail, with their faults, the synced
+    files the cuts kept and the volumes mounted. With `how`, the kernel, the
+    root and QEMU, each volume that passes is judged again after the mount's
+    own repair (`Mounter`)."""
+    index, cuts, most, how = job
     run = RUN
     image = Image(run, os.path.join(run.work, "cut.%d.img" % index))
+    mounter = Mounter(run, index, how) if how else None
     failed = []
     try:
         for c, f, kept in cuts:
+            if len(failed) >= most:
+                break
             image.advance(f)
-            faults = image.judge(kept, c)
+            faults = image.judge(kept, c, mounter.slot() if mounter else None)
             if faults:
                 failed.append((c, f, kept, faults))
-                if len(failed) >= most:
-                    break
+            elif mounter:
+                failed += mounter.add(c, f, kept, image.at)
+        if mounter and len(failed) < most:
+            failed += mounter.mount()
     finally:
         image.close()
-    return failed, image.synced
+        if mounter:
+            mounter.close()
+    return failed, image.synced, mounter.mounted if mounter else 0
 
 
 def key(fault):
@@ -1159,6 +1372,19 @@ def narrow(run, c, f, kept, first):
     return keep, needed, faults
 
 
+def keep_cut(run, c, f, kept, path):
+    """Write to `path` the volume of the cut (c, f, kept), as it was before
+    any check."""
+    image = Image(run, path + ".tmp")
+    try:
+        image.advance(f)
+        for k in kept:
+            image.write(k)
+        shutil.copyfile(image.path, path)
+    finally:
+        image.close()
+
+
 def describe(run, k):
     """Entry `k` as the blocks of the volume it writes and what they hold."""
     e = run.entries[k]
@@ -1175,6 +1401,7 @@ def main(argv):
     jobs = 4
     most = 3
     kills = False
+    how = None
     args = list(argv)
     while args and args[0].startswith("--"):
         opt = args.pop(0)
@@ -1186,10 +1413,16 @@ def main(argv):
             most = int(args.pop(0))
         elif opt == "--kills":
             kills = True
+        elif opt == "--every":
+            kills = "every"
+        elif opt == "--mount" and len(args) >= 3:
+            how = tuple(os.path.abspath(a) if n < 2 else a for n, a in enumerate(args[:3]))
+            del args[:3]
         else:
             args = []
     if len(args) != 1:
-        print("usage: replay.py [--seed S] [--jobs N] [--most M] [--kills] DIR", file=sys.stderr)
+        print("usage: replay.py [--seed S] [--jobs N] [--most M] [--kills | --every]\n"
+              "                 [--mount KERNEL ROOT QEMU] DIR", file=sys.stderr)
         return 2
     run = Run(args[0], seed)
     entries = run.entries
@@ -1207,17 +1440,25 @@ def main(argv):
     if not same:
         print("replay: fail: with every write kept, the volume differs from the disk")
         return 1
-    cuts = run.cuts(kills)
+    cuts = run.every() if kills == "every" else run.cuts(kills)
     share = (len(cuts) + jobs - 1) // jobs
-    parts = [(n, cuts[n * share:(n + 1) * share], most) for n in range(jobs)]
+    parts = [(n, cuts[n * share:(n + 1) * share], most, how) for n in range(jobs)]
     global RUN  # pylint: disable=global-statement
     RUN = run
     with multiprocessing.get_context("fork").Pool(jobs) as pool:
         done = pool.map(work_on, parts)
-    failed = [x for part, _ in done for x in part]
-    synced = sum(n for _, n in done)
-    print("replay: %d cuts between %d of the %d flushes, %d of them after each write, "
-          "%d synced files kept in them" % (len(cuts), run.spans, flushes, run.kills, synced))
+    failed = [x for part, _, _ in done for x in part]
+    synced = sum(n for _, n, _ in done)
+    mounted = sum(n for _, _, n in done)
+    if kills == "every":
+        print("replay: %d cuts at each of the %d writes, after %d flushes, %d synced files "
+              "kept in them" % (len(cuts), run.kills, run.spans, synced))
+    else:
+        print("replay: %d cuts between %d of the %d flushes, %d of them after each write, "
+              "%d synced files kept in them" % (len(cuts), run.spans, flushes, run.kills, synced))
+    if how:
+        print("replay: %d of the cuts mounted after e2fsck -fn passed them, and judged again"
+              % mounted)
     if not failed:
         print("replay: pass: %d cuts, seed %d" % (len(cuts), seed))
         return 0
@@ -1236,6 +1477,13 @@ def main(argv):
             print("replay:   %s" % line)
     c, f, kept, faults = failed[0]
     first = faults[0]
+    kept_at = os.path.join(run.work, "cut-%d.img" % c)
+    keep_cut(run, c, f, kept, kept_at)
+    print("replay: the first failed cut's volume is kept: %s" % kept_at)
+    if first.startswith("after the mount's repair: "):
+        print("replay: fail: %s%d of %d cuts, the first at entry %d: %s"
+              % ("at least " if len(failed) >= most else "", len(failed), len(cuts), c, first))
+        return 1
     keep, needed, faults = narrow(run, c, f, kept, first)
     print("replay: the first cut narrowed to its fault, seed %d, cut at entry %d, flush at %d: %s"
           % (seed, c, f, first))

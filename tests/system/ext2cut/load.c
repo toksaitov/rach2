@@ -529,13 +529,49 @@ static void fill(void)
 }
 
 /**
+ * The mounts after power cuts of `cut.disks=` volumes, each a disk: mount
+ * each writable in turn, so that the kernel's check runs first, and say by
+ * the disk's number and the volume's label, which the host gave each,
+ * whether the mount is writable, or why it failed; then unmount it. Power
+ * off after the last.
+ */
+static void check_mounts(long disks)
+{
+    char dev[32], label[17];
+    long i;
+    int fd;
+
+    require(mkdir(VOLUME, 0755) == 0, "mkdir the mount point");
+    for (i = 0; i < disks; i++) {
+        snprintf(dev, sizeof(dev), "/dev/disk%ld", i);
+        memset(label, 0, sizeof(label));
+        fd = open(dev, O_RDONLY);
+        require(fd >= 0 && pread(fd, label, 16, 1024 + 120) == 16 && close(fd) == 0, dev);
+        if (mount(dev, VOLUME, "ext2", 0, NULL) != 0) {
+            dprintf(1, "ext2cut: disk %ld %s: mount fails: %s\n", i, label, strerror(errno));
+            continue;
+        }
+        dprintf(1, "ext2cut: disk %ld %s: mounted %s\n", i, label,
+                read_only() ? "read-only" : "writable");
+        sync();
+        require(umount(VOLUME) == 0, "unmount the volume");
+        dprintf(1, "ext2cut: disk %ld %s: unmounted\n", i, label);
+    }
+    dprintf(1, "ext2cut: unmounted\n");
+    reboot(RB_POWER_OFF);
+    require(0, "power off");
+}
+
+/**
  * The mount after a power cut: mount the volume writable, as the installed
  * system mounts its volumes at boot, so that the kernel's check runs first,
  * say whether the mount is writable, fill it when `cut.fill` is given, then
- * unmount it and power off.
+ * unmount it and power off. With `cut.disks=` it is `check_mounts`.
  */
 static void check_mount(void)
 {
+    if (word("cut.disks=") != NULL)
+        check_mounts(opt("cut.disks=", 1));
     require(mkdir(VOLUME, 0755) == 0 && mount("/dev/disk0", VOLUME, "ext2", 0, NULL) == 0,
             "mount the volume");
     if (read_only()) {

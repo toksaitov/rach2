@@ -192,7 +192,9 @@ MOVES = ("cut.load=ops cut.procs=4 cut.ops=200 cut.only=create,fsync,movenew,lin
          "replace,rename,overdir,mkdir,rmdir,sync")
 
 # Each case: the kernel's arguments for the load, its shape where it differs
-# from SHAPE, and whether replay.py cuts it after each write too (--kills).
+# from SHAPE, and whether replay.py cuts it after each write too (--kills),
+# or, for "every", at every write with each write since the flush lost in
+# turn and each volume mounted after its e2fsck (--every --mount).
 CASES = {
     "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", {}, False),
     "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", {}, False),
@@ -439,6 +441,12 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     fault."""
     words, own, always = CASES[name]
     kills = kills or always
+    build, program = ARCHES[arch]
+    if kills == "every":
+        how = ["--every", "--mount", kernel, os.path.join(REPO, build, "images/ext2cut-test.krffs"),
+               program]
+    else:
+        how = ["--kills"] if kills else []
     shape = dict(SHAPE, **own)
     shape.update(changes)
     words = "%s cut.seed=%d%s %s" % (words, seed, " cut.trap" if shape["trap"] else "", more)
@@ -463,8 +471,7 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
         # Its own group, so that an end of this script ends its pool too, and
         # each of its processes held to JUDGE_MEMORY.
         p = subprocess.Popen([sys.executable, "-B", "-I", os.path.join(HERE, "replay.py"),
-                              "--seed", str(seed), "--jobs", str(jobs)]
-                             + (["--kills"] if kills else []) + [work],
+                              "--seed", str(seed), "--jobs", str(jobs)] + how + [work],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              start_new_session=True, preexec_fn=hold_judge)
         try:
