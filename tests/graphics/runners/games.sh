@@ -59,6 +59,17 @@
 # playing once the window was whole. The status is 0 when the game reached
 # that end and the window has frames, and 1 otherwise; games.sh sets no time
 # limit of its own.
+#
+# The race and SuperTuxKart's exit are judged apart. Before the result the
+# runner prints
+#
+#   games: exit: GAME status N
+#
+# where N is 0, or 139 for the segmentation fault in which 1.4 ends its
+# cleanup, on Debian as here: it frees its meshes through GL functions that
+# SDL has unmapped with its window (dev-log/92-apps/upstream.md). 139 passes
+# only in 1.4 and after the last line of the race's table; any other status
+# fails.
 set -eu
 
 RUNNER_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -191,14 +202,26 @@ case $game in
         # The ELF header's fifth byte is its class: 1 for 32-bit, 2 for 64-bit.
         runner_record "program $(command -v "$program"), ELF class $(od -An -tu1 -j4 -N1 \
             "$(command -v "$program")" | tr -d ' ')"
-        runner_record "game $("$program" --version 2>&1 |
-            sed -n 's/.*\(SuperTuxKart, [0-9][^ ]*\)\.$/\1/p' | head -n 1)"
+        version=$("$program" --version 2>&1 |
+            sed -n 's/.*\(SuperTuxKart, [0-9][^ ]*\)\.$/\1/p' | head -n 1)
+        runner_record "game $version"
         runner_record "arguments $words"
         # shellcheck disable=SC2086 # the arguments are words
-        "$program" $words > "$log" 2>&1 < /dev/null ||
-            runner_die "$program failed: $(tail -n 3 "$log")"
+        "$program" $words > "$log" 2>&1 < /dev/null && status=0 || status=$?
         grep -q 'Number of frames: ' "$log" ||
-            runner_die "$program printed no profile summary: $(tail -n 3 "$log")"
+            runner_die "$program printed no profile summary, status $status: $(tail -n 3 "$log")"
+        case $status in
+            0) ;;
+            139)
+                if [ "$version" != 'SuperTuxKart, 1.4' ] ||
+                    ! tail -n 1 "$log" | grep -q 'profile: -----'; then
+                    runner_die "$program died of a segmentation fault that is not 1.4's known one: $(tail -n 3 "$log")"
+                fi
+                ;;
+            *) runner_die "$program failed after its race, status $status: $(tail -n 3 "$log")" ;;
+        esac
+        runner_record "exit $status"
+        echo "games: exit: $game status $status"
         runner_record "profile $(sed -n 's/.*\(Number of frames: .*\)/\1/p' "$log" | tail -n 1)"
         race=$(echo "$words" | sed -n 's/.*--profile-time=\([0-9]*\).*/\1/p')
         from=$(cat "$RUNNER_WORK/hud/"* 2>/dev/null | awk -v race="$((race * 1000))" '
