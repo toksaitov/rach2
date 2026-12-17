@@ -163,6 +163,7 @@ static int tcp_recover_send(struct tcb *tcb);
 static void tcp_ack_grow(struct tcb *tcb);
 static void tcp_pump(struct tcb *tcb);
 static void tcp_giveup(struct tcb *tcb);
+static void tcp_close_error(struct tcb *tcb, uint32_t error);
 static struct tcb *tcp_find(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                             uint16_t remote_port);
 static void tcp_free_half_opens(const struct tcb *listener);
@@ -4505,9 +4506,20 @@ static void tcp_reset(struct tcb *tcb)
         tcp_free_half_open(tcb);
         return;
     }
-    tcb->so_error = tcb->state == TCP_SYN_SENT     ? ECONNREFUSED
-                    : tcb->state == TCP_CLOSE_WAIT ? EPIPE
-                                                   : ECONNRESET;
+    tcp_close_error(tcb, tcb->state == TCP_SYN_SENT     ? ECONNREFUSED
+                         : tcb->state == TCP_CLOSE_WAIT ? EPIPE
+                                                        : ECONNRESET);
+}
+
+/**
+ * Close the connection `tcb` with the error `error`, which SO_ERROR and
+ * POLLERR report: stop its timers and recovery and wake its socket, or free
+ * the block when it has no socket. Nothing is sent or counted. The caller
+ * must not use `tcb` afterwards.
+ */
+static void tcp_close_error(struct tcb *tcb, uint32_t error)
+{
+    tcb->so_error = error;
     tcb->state = TCP_CLOSED;
     tcp_delack_clear(tcb);
     tcb->retx_flags = 0;
@@ -4520,6 +4532,22 @@ static void tcp_reset(struct tcb *tcb)
         socket_tcp_fin(tcb->sock);
     } else {
         tcb_free(tcb);
+    }
+}
+
+void tcp_icmp_error(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
+                    uint16_t remote_port, uint32_t seq, uint32_t error)
+{
+    struct tcb *tcb = tcp_find(local_ip, local_port, remote_ip, remote_port);
+
+    if (!tcb || (int32_t)(seq - tcb->snd_una) < 0 || (int32_t)(seq - tcb->snd_nxt) > 0) {
+        return;
+    }
+    if (tcb->state == TCP_SYN_SENT || (tcb->state == TCP_SYN_RCVD && !tcb->passive)) {
+        tcp_count_end(tcb->state);
+        tcp_close_error(tcb, error);
+    } else if (tcb->state >= TCP_ESTABLISHED) {
+        tcb->soft_error = error;
     }
 }
 
