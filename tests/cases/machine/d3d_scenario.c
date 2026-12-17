@@ -6,7 +6,7 @@
 #include "netcase.h"
 
 /**
- * Run `argv` through the guest channel as a d3dvenus vkd3d part of `total`
+ * Run `argv` through the guest channel as a vkd3d part of `total` counted
  * tests, and report the witness `unit` as each of them ends, on run.py's
  * whole line `d3d: done: N of M`, M being `total`, so that the gap's watchdog
  * bounds the time between two tests' ends and not the whole part.
@@ -89,8 +89,9 @@ static int progress_whole(const char *out, unsigned long total, char *why, size_
 
 /**
  * Print what run.py printed in `r` and assert that it exited 0 with the
- * result token of the row `row` of `family` and, for a d3dvenus vkd3d part,
- * when `part` is nonzero, that its progress is whole for its `total` tests.
+ * result token of the row `row` of `family` and, for a vkd3d part whose tests
+ * the manifest counts, when `part` is nonzero, that its progress is whole for
+ * its `total` tests.
  */
 static void judge(struct net_case *u, const struct net_run *r, const char *family, const char *row,
                   int part, unsigned long total)
@@ -109,8 +110,8 @@ static void judge(struct net_case *u, const struct net_run *r, const char *famil
 }
 
 /**
- * Run one row and require its exit and complete result token to agree, and a
- * d3dvenus vkd3d part's progress to be whole.
+ * Run one row and require its exit and complete result token to agree, and
+ * the progress of a vkd3d part that has the witness `unit` to be whole.
  *
  * A d3dvenus case is probe-PATH-N, wine-PATH-EXE-UNIT or vkd3d-PART, run
  * with run.py's -a venus against the Linux guest's reference on Venus. A
@@ -186,10 +187,11 @@ int etude_scenario(struct etude_case *c)
              "LOGNAME=u.pw_name); os.execvp(sys.argv[1], sys.argv[1:])' "
              "python3 /tmp/d3d/run.py -a %s %s %s /tmp/d3d-results",
              adapter, family, row);
-    part = strcmp(adapter, "venus") == 0 && strcmp(family, "vkd3d") == 0;
-    /* The witness's limit in the manifest is the part's count of tests. */
-    if (part)
+    /* Every vkd3d part on Venus has the witness `unit`, whose limit is the
+     * part's count of tests; on lavapipe only a part that outlasts its gap. */
+    if (strcmp(family, "vkd3d") == 0)
         total = (unsigned long)etude_progress_limit(c, "unit");
+    part = strcmp(family, "vkd3d") == 0 && (total > 0 || strcmp(adapter, "venus") == 0);
     if (net_step(&u, "row") == ETUDE_OK &&
         (part ? vkd3d_part(&u, b.m, argv, total, &r)
               : net_guest(&u, b.m, argv, NULL, NULL, "direct3d", &r)) == ETUDE_OK) {
