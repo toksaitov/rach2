@@ -35,7 +35,7 @@
 /* Blobs map from the VM's pages through Rach2's KVM, which the x86-64
  * kernel alone has; elsewhere VGS_TF_PAGES is never accepted. */
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)
-#include "../kvm/kvm.h"
+#include "../kvm/kvm_iface.h"
 #define VSHM_PAGES 1
 #else
 #define VSHM_PAGES 0

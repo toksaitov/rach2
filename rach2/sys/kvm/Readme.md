@@ -30,6 +30,7 @@ The `kvm/` directory is the kernel's side of Linux's KVM API, version 12, on the
 * Hyper-V's, as Linux's `hyperv.c` has them: KVM_GET_SUPPORTED_HV_CPUID on `/dev/kvm` and on a vCPU, KVM_HYPERV_EVENTFD on a VM, KVM_ENABLE_CAP of KVM_CAP_HYPERV_SYNIC, KVM_CAP_HYPERV_SYNIC2 and KVM_CAP_HYPERV_ENFORCE_CPUID on a vCPU, the routes of type KVM_IRQ_ROUTING_HV_SINT, and the exit KVM_EXIT_HYPERV with its SynIC, hypercall and debugger forms.
 * Xen's, as Linux's `xen.c` has them with CONFIG_KVM_XEN: KVM_CAP_XEN_HVM, which answers HYPERCALL_MSR, INTERCEPT_HCALL, SHARED_INFO, SHARED_INFO_HVA, EVTCHN_2LEVEL, EVTCHN_SEND, PVCLOCK_TSC_UNSTABLE, RUNSTATE and RUNSTATE_UPDATE_FLAG; KVM_XEN_HVM_CONFIG, KVM_XEN_HVM_GET_ATTR, KVM_XEN_HVM_SET_ATTR and KVM_XEN_HVM_EVTCHN_SEND on a VM; KVM_XEN_VCPU_GET_ATTR and KVM_XEN_VCPU_SET_ATTR on a vCPU; the routes of type KVM_IRQ_ROUTING_XEN_EVTCHN; and the exit KVM_EXIT_XEN with its hypercall form ([Xen](#xen)).
 * `kvm.h` is the interface of the directory's files to each other: the backend's operations, the VM and vCPU records, and each module's calls, among them `kvm_slot_find`, which the guest-physical tables, VFIO and the transport's buffers call to turn a guest frame into the caller's address, `kvm_tdp_fault`, which a backend calls on a guest-physical fault, and `kvm_tdp_root` with the request KVM_REQ_TLB_FLUSH, by which the backend finds the tables and learns when to drop its translations of them.
+* `kvm_iface.h` is what the rest of the kernel calls: `kernel.c` starts KVM with `kvm_start`, and the shared-memory transport (`sys/virtio/shmem.c`) finds a VM by its doorbell with `kvm_vm_by_eventfd` and maps its pages with `kvm_gpamap_new`. Both include it under `__x86_64__` alone, since `make -C rach2 check-arch` refuses shared code that reaches `kvm.h` or the headers it includes.
 
 ## Sources and license
 
@@ -39,6 +40,7 @@ Rach2's own. The structures and numbers of `kvm_abi.h` follow Linux's `include/u
 | --- | --- |
 | `kvm_abi.h` | the API's structures, ioctl numbers, capabilities and exit reasons |
 | `kvm.h` | the records, the backend's operations, each module's calls |
+| `kvm_iface.h` | the calls the rest of the kernel makes: `kvm_start`, `kvm_vm_by_eventfd` and the guest page maps of `gpamap.c` |
 | `kvm.c` | `/dev/kvm`, the capability table, the VM's descriptor and its ioctls |
 | `vcpu.c` | the vCPU's descriptor, its reset state, the run pages and their mapping, the run loop, the state ioctls and their checks |
 | `cpuid.c` | KVM_GET_SUPPORTED_CPUID from the host's CPUID and KVM's leaves, the guest's XCR0, the paravirtual features a vCPU's CPUID names |

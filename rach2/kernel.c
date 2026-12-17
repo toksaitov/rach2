@@ -110,7 +110,7 @@
 #include "sys/virtio/virtio_input.h"
 #include "sys/component.h"
 #if defined(__x86_64__)
-#include "sys/kvm/kvm.h"
+#include "sys/kvm/kvm_iface.h"
 #include "sys/vfio/vfio.h"
 #endif
 
