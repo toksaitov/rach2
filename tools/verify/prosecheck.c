@@ -501,14 +501,39 @@ static int skipped_dir(const char *dir)
     return upstream_tree(dir);
 }
 
+/** Whether the symbolic link `path` names a file or a directory inside the
+   tree. Such a link is not followed: what it names is checked at its own
+   path, and a link to a directory above would walk the tree again and
+   again. One that dangles or points out of the tree names prose no walk
+   reaches. */
+static int link_in_tree(const char *path)
+{
+    static char *top;
+    char *to;
+    struct stat st;
+    size_t n;
+    int in;
+
+    if (top == NULL && (top = realpath(repo, NULL)) == NULL)
+        return 0;
+    to = realpath(path, NULL);
+    if (to == NULL)
+        return 0;
+    n = strlen(top);
+    in = strncmp(to, top, n) == 0 && to[n] == '/' && stat(to, &st) == 0 &&
+         (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode));
+    free(to);
+    return in;
+}
+
 /* The callback a walk calls for each file it reaches. */
 typedef void (*file_fn)(void *ctx, const char *path);
 
 /** Calls `visit` for `root`, when it is a file, or for every C, hash and,
    with `md_too`, Markdown file under it, in name order. Hidden entries and
-   the SKIP_DIRS are passed over, and a symbolic link is reported and not
-   followed, since a link to a directory above would walk the tree again
-   and again. What cannot be read is reported and counted in `unread`.
+   the SKIP_DIRS are passed over, and a symbolic link is not followed; one
+   that link_in_tree refuses is reported. What cannot be read is reported
+   and counted in `unread`.
 
    `is_top` marks the path the caller named. The SKIP_PATHS and the upstream
    trees are skipped as descendants, not as roots: `ports/doom/src` is
@@ -586,11 +611,13 @@ static void walk_at(const char *root, file_fn visit, void *ctx, int md_too, int 
             continue;
         }
         if (S_ISLNK(st.st_mode)) {
-            fprintf(stderr,
-                    "prosecheck: %s is a symbolic link; it was not "
-                    "checked\n",
-                    names.item[i]);
-            unread++;
+            if (!link_in_tree(names.item[i])) {
+                fprintf(stderr,
+                        "prosecheck: %s is a symbolic link to nothing "
+                        "or out of the tree; it was not checked\n",
+                        names.item[i]);
+                unread++;
+            }
         } else if (S_ISDIR(st.st_mode))
             walk_at(names.item[i], visit, ctx, md_too, 0);
         else if (S_ISREG(st.st_mode)) {
