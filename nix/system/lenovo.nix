@@ -45,7 +45,8 @@ in
 
   # rdpd starts only with a certificate, and an installation has none, so the
   # first boot makes one, which clients pin by its fingerprint. One that root
-  # put there stays.
+  # put there stays, and so does a key without its certificate, which signs
+  # the new certificate in place of a key made here.
   systemd.services.rdp-certificate = {
     description = "The remote desktop's first certificate";
     wantedBy = [ "rdpd.service" ];
@@ -58,12 +59,26 @@ in
       StateDirectoryMode = "0700";
       UMask = "0077";
     };
-    script = ''
-      openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-        -subj ${lib.escapeShellArg "/CN=${config.networking.hostName}"} \
-        -keyout ${lib.escapeShellArg rdp.key} -out ${lib.escapeShellArg "${rdp.certificate}.new"}
-      sync
-      mv ${lib.escapeShellArg "${rdp.certificate}.new"} ${lib.escapeShellArg rdp.certificate}
-    '';
+    script =
+      let
+        key = lib.escapeShellArg rdp.key;
+        newkey = lib.escapeShellArg "${rdp.key}.new";
+        cert = lib.escapeShellArg rdp.certificate;
+        newcert = lib.escapeShellArg "${rdp.certificate}.new";
+        subject = lib.escapeShellArg "/CN=${config.networking.hostName}";
+      in
+      ''
+        if [ -e ${key} ]; then
+          openssl req -x509 -new -key ${key} -days 3650 \
+            -subj ${subject} -out ${newcert}
+        else
+          openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+            -subj ${subject} -keyout ${newkey} -out ${newcert}
+          sync
+          mv ${newkey} ${key}
+        fi
+        sync
+        mv ${newcert} ${cert}
+      '';
   };
 }
