@@ -17,10 +17,10 @@
         {"step_id": "install", "stage": "execute", "does": "boot the stick beside the disk, install with a root of 96 MiB, write a file and the two trial roots to the data partition, update the root from the stick and read the file back", "machine": "recovery"},
         {"step_id": "arm-bad", "stage": "execute", "does": "boot the disk, commit the updated root and arm the broken trial root", "machine": "installed"},
         {"step_id": "bad", "stage": "execute", "does": "boot the disk and see the kernel refuse the broken image and restart", "machine": "installed"},
-        {"step_id": "fell-back", "stage": "execute", "does": "boot the disk and log in to the installed root", "machine": "installed"},
+        {"step_id": "fell-back", "stage": "execute", "does": "boot the disk, log in to the installed root and power off", "machine": "installed"},
         {"step_id": "arm-good", "stage": "execute", "does": "boot the disk and arm the good trial root", "machine": "installed"},
         {"step_id": "good", "stage": "execute", "does": "boot the disk into the trial root and read its line, its mounts and bootctl's status", "machine": "installed"},
-        {"step_id": "once", "stage": "execute", "does": "boot the disk and log in to the installed root again", "machine": "installed"},
+        {"step_id": "once", "stage": "execute", "does": "boot the disk, log in to the installed root again and power off", "machine": "installed"},
         {"step_id": "room", "stage": "execute", "does": "boot the stick beside the spare disk, install with the root grown whole, and run rach2-install --data twice", "machine": "room"},
         {"step_id": "room-boots", "stage": "execute", "does": "boot the spare disk and write a file on its data partition", "machine": "room-installed"}
       ],
