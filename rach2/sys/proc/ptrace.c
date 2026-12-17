@@ -646,22 +646,25 @@ static void ptrace_unpark(process_t *t)
 }
 
 /**
- * Whether every live thread of the thread group `tg` holds CAP_SYS_PTRACE
- * or, when `covered` is not NULL, is permitted each capability that thread is
+ * Whether every live thread of the thread group `tg` holds CAP_SYS_PTRACE in
+ * the user namespace `ns`, NULL for the first (`ns_capable`), or, when
+ * `covered` is not NULL, is permitted each capability that thread is
  * (`proc_caps_cover`). A process traces as a whole, since each of its threads
  * may make the tracer's requests, so it is as privileged as its least
  * privileged live thread; a leader that has ended keeps its record and its
  * credentials, and does not count. A group with no live thread is not
  * privileged.
  */
-static int group_privileged(const struct tgroup *tg, const process_t *covered)
+static int group_privileged(const struct tgroup *tg, const struct userns *ns,
+                            const process_t *covered)
 {
     const process_t *t;
     int live = 0;
 
     for (t = proc_list; t; t = t->next) {
         if (t->tg == tg && t->state != PROC_ZOMBIE && t->state != PROC_UNUSED) {
-            if (!proc_capable(t, CAP_SYS_PTRACE) && !(covered && proc_caps_cover(t, covered, 0))) {
+            if (!ns_capable(t, ns, CAP_SYS_PTRACE) &&
+                !(covered && proc_caps_cover(t, covered, 0))) {
                 return 0;
             }
             live = 1;
@@ -674,24 +677,25 @@ int ptrace_tracer_privileged(const process_t *t)
 {
     const process_t *tracer = get_process(t->tracer);
 
-    return tracer != NULL && group_privileged(tracer->tg, NULL);
+    return tracer != NULL && group_privileged(tracer->tg, NULL, NULL);
 }
 
 /**
  * PTRACE_ATTACH and PTRACE_SEIZE: make the caller's process `t`'s tracer. The
- * caller's process needs privilege (`group_privileged`), or the caller its real
- * user ID equal to each of `t`'s three user IDs and its real group ID to each
- * of `t`'s three group IDs, `t` dumpable and `t` permitted no capability the
- * caller's permitted set lacks (`proc_caps_cover`), as Linux's
- * `__ptrace_may_access` and `cap_ptrace_access_check` require when the caller
- * lacks CAP_SYS_PTRACE: a root thread that gave up its capabilities may not
- * trace one that has them. Such a caller may not attach to a thread inside
- * execve either, which sets the ids of its new image according to the tracer
- * the thread has (`exec_ids` in syscall_proc.c); Linux makes the attach wait
- * for the exec instead. No caller may attach to a thread of its own process, a
- * thread with no address space, or a thread already traced. ATTACH sends
- * the thread SIGSTOP; SEIZE takes the options in `opts` and stops nothing. 0,
- * -EPERM, or -EINVAL for an option SEIZE does not have.
+ * caller's process needs privilege in the first user namespace
+ * (`group_privileged`), or `t` dumpable and either privilege in the user
+ * namespace of `t`, which the user who made it has, or the caller's real user
+ * ID equal to each of `t`'s three user IDs, its real group ID to each of `t`'s
+ * three group IDs, and `t` permitted no capability the caller's permitted set
+ * lacks (`proc_caps_cover`), as Linux's `__ptrace_may_access` and
+ * `cap_ptrace_access_check` require: a root thread that gave up its
+ * capabilities may not trace one that has them. Such a caller may not attach
+ * to a thread inside execve either, which sets the ids of its new image
+ * according to the tracer the thread has (`exec_ids` in syscall_proc.c); Linux
+ * makes the attach wait for the exec instead. No caller may attach to a thread
+ * of its own process, a thread with no address space, or a thread already
+ * traced. ATTACH sends the thread SIGSTOP; SEIZE takes the options in `opts`
+ * and stops nothing. 0, -EPERM, or -EINVAL for an option SEIZE does not have.
  */
 static int ptrace_attach(process_t *t, int seize, unsigned long opts)
 {
@@ -701,15 +705,17 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
     if (t->tg == current_proc->tg || t->mm == NULL || (t->ptrace & PT_TRACED)) {
         return -EPERM;
     }
-    if (!group_privileged(current_proc->tg, NULL) && t->exec_ws != NULL) {
-        return -EPERM;
-    }
-    if (!group_privileged(current_proc->tg, NULL) &&
-        (current_proc->ruid != t->ruid || current_proc->ruid != t->euid ||
-         current_proc->ruid != t->suid || current_proc->rgid != t->rgid ||
-         current_proc->rgid != t->egid || current_proc->rgid != t->sgid || !t->mm->dumpable ||
-         !proc_caps_cover(current_proc, t, 0))) {
-        return -EPERM;
+    if (!group_privileged(current_proc->tg, NULL, NULL)) {
+        if (t->exec_ws != NULL || !t->mm->dumpable) {
+            return -EPERM;
+        }
+        if (!group_privileged(current_proc->tg, proc_userns(t), NULL) &&
+            (current_proc->ruid != t->ruid || current_proc->ruid != t->euid ||
+             current_proc->ruid != t->suid || current_proc->rgid != t->rgid ||
+             current_proc->rgid != t->egid || current_proc->rgid != t->sgid ||
+             !proc_caps_cover(current_proc, t, 0))) {
+            return -EPERM;
+        }
     }
     if (seize && (opts & ~(unsigned long)PTRACE_O_MASK)) {
         return -EINVAL;
@@ -733,12 +739,12 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
 }
 
 /**
- * PTRACE_TRACEME: make the caller's parent its tracer. A caller permitted
- * a capability that a live thread of its parent's process is not may make
- * that process its tracer only when the thread holds CAP_SYS_PTRACE
- * (`group_privileged`), as Linux's `cap_ptrace_traceme` does not let a
- * parent whose capabilities are fewer trace. 0, or -EPERM for that, for a
- * caller already traced, or for a parent that has gone.
+ * PTRACE_TRACEME: make the caller's parent its tracer. A caller permitted a
+ * capability that a live thread of its parent's process is not may make that
+ * process its tracer only when the thread holds CAP_SYS_PTRACE in the caller's
+ * user namespace (`group_privileged`), as Linux's `cap_ptrace_traceme` does
+ * not let a parent whose capabilities are fewer trace. 0, or -EPERM for that,
+ * for a caller already traced, or for a parent that has gone.
  */
 static int ptrace_traceme(void)
 {
@@ -746,7 +752,7 @@ static int ptrace_traceme(void)
     uint32_t flags;
 
     if ((current_proc->ptrace & PT_TRACED) || parent == NULL ||
-        !group_privileged(parent->tg, current_proc)) {
+        !group_privileged(parent->tg, proc_userns(current_proc), current_proc)) {
         return -EPERM;
     }
     proc_set_tracer(current_proc, parent->tgid);

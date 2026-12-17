@@ -29,16 +29,18 @@
  *
  * As uid 1000, one clone makes a user, a PID and a network namespace, as
  * Chromium's sandbox does; in them the child is pid 1, with uid 65534 until a
- * map covers it. After unshare of a user namespace the process writes its
- * maps, is uid 0, reads its map back with its uid in the parent's terms,
- * cannot write the map twice, may chroot, and may make the other kinds. With
- * its own uid mapped to itself, it runs a set-uid program of root's as itself,
- * since its namespace does not map root. A helper that shares its directories
- * chroots to /proc/self/fdinfo and ends, as Chromium's sandbox has one do, and
- * the process is left with a root that has nothing in it, while a descriptor
- * of /proc it opened before still reaches /proc/self/fd. A file of
- * /proc/self/fdinfo has a descriptor's offset and flags. On x86-64 an unshare
- * of a flag past 32 bits is EINVAL.
+ * map covers it; the process that made it, which shares no capability with it,
+ * reads its memory by process_vm_readv and traces it, as a crash helper does,
+ * until it is not dumpable, when both are EPERM. After unshare of a user
+ * namespace the process writes its maps, is uid 0, reads its map back with its
+ * uid in the parent's terms, cannot write the map twice, may chroot, and may
+ * make the other kinds. With its own uid mapped to itself, it runs a set-uid
+ * program of root's as itself, since its namespace does not map root. A helper
+ * that shares its directories chroots to /proc/self/fdinfo and ends, as
+ * Chromium's sandbox has one do, and the process is left with a root that has
+ * nothing in it, while a descriptor of /proc it opened before still reaches
+ * /proc/self/fd. A file of /proc/self/fdinfo has a descriptor's offset and
+ * flags. On x86-64 an unshare of a flag past 32 bits is EINVAL.
  *
  * Each check that changes a namespace or an id runs in a child of its own (the
  * mount check forks its own child), so what it changes ends with the child.
@@ -71,10 +73,12 @@
 #include <sys/ipc.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -128,6 +132,8 @@ enum row {
     R_MAP_IDS,
     R_SANDBOX_USER,
     R_SANDBOX,
+    R_SANDBOX_LOOK,
+    R_SANDBOX_HIDDEN,
     R_USER_BECOME,
     R_USER_UNMAPPED,
     R_USER_MAPS,
@@ -185,6 +191,8 @@ static const char *const assertion_id[ROWS] = {"segment",
                                                "map-ids-both-ways",
                                                "sandbox-uid-1000",
                                                "sandbox-clone",
+                                               "sandbox-maker-looks",
+                                               "sandbox-not-dumpable",
                                                "user-uid-1000",
                                                "user-unmapped-65534",
                                                "user-write-maps",
@@ -1204,9 +1212,63 @@ static int long_map(void)
 }
 
 /**
+ * Whether the calling process may look into a child it makes in a user
+ * namespace of the child's own, which holds every capability there, with the
+ * dumpable flag `dumpable`: 1 when process_vm_readv reads the child's copy of
+ * a word and PTRACE_SEIZE takes it, 0 when both are EPERM, -1 for anything
+ * else.
+ */
+static int maker_looks(int dumpable)
+{
+    static volatile int word;
+    struct iovec to, from;
+    int got = 0, ready[2], status, read_rc, trace_rc, read_err, trace_err;
+    long pid;
+    char c;
+
+    if (pipe(ready) != 0) {
+        return -1;
+    }
+    fflush(stdout);
+    pid = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    if (pid == 0) {
+        word = 6407;
+        if (prctl(PR_SET_DUMPABLE, dumpable) != 0 || write(ready[1], "r", 1) != 1) {
+            _exit(1);
+        }
+        for (;;) {
+            pause();
+        }
+    }
+    close(ready[1]);
+    if (pid < 0 || read(ready[0], &c, 1) != 1) {
+        close(ready[0]);
+        return -1;
+    }
+    close(ready[0]);
+    to.iov_base = &got;
+    from.iov_base = (void *)&word;
+    to.iov_len = from.iov_len = sizeof(got);
+    errno = 0;
+    read_rc = (int)process_vm_readv((pid_t)pid, &to, 1, &from, 1, 0);
+    read_err = errno;
+    errno = 0;
+    trace_rc = (int)ptrace(PTRACE_SEIZE, (pid_t)pid, 0, 0);
+    trace_err = errno;
+    kill((pid_t)pid, SIGKILL);
+    while (waitpid((pid_t)pid, &status, 0) == pid && WIFSTOPPED(status)) {
+    }
+    if (read_rc == (int)sizeof(got) && got == 6407 && trace_rc == 0) {
+        return 1;
+    }
+    return read_rc == -1 && read_err == EPERM && trace_rc == -1 && trace_err == EPERM ? 0 : -1;
+}
+
+/**
  * Check Chromium's sandbox clone as uid 1000: user, PID and network
- * namespaces at once, the child pid 1 with uid 65534 and no network. Returns
- * 0, or 1 after printing the failure.
+ * namespaces at once, the child pid 1 with uid 65534 and no network; and
+ * that the maker of a user namespace looks into a process of it only while
+ * that is dumpable. Returns 0, or 1 after printing the failure.
  */
 static int sandbox(void)
 {
@@ -1224,6 +1286,12 @@ static int sandbox(void)
     if (pid < 0 || waitpid((pid_t)pid, &status, 0) != pid || !WIFEXITED(status) ||
         WEXITSTATUS(status) != 0) {
         return fail(R_SANDBOX, "one clone makes a user, a pid and a network namespace");
+    }
+    if (maker_looks(1) != 1) {
+        return fail(R_SANDBOX_LOOK, "the maker of a user namespace reads and traces its process");
+    }
+    if (maker_looks(0) != 0) {
+        return fail(R_SANDBOX_HIDDEN, "a process that is not dumpable is EPERM to the maker");
     }
     return 0;
 }

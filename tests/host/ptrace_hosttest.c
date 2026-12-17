@@ -463,6 +463,14 @@ struct userns *proc_userns(const process_t *p)
     return p == &tracee ? &tracee_ns : &self_ns;
 }
 
+/** Whether `p` holds CAP_SYS_PTRACE, the one capability ptrace.c asks for, in
+ * `ns`: the model's threads hold capabilities in the first namespace alone. */
+int ns_capable(const process_t *p, const struct userns *ns, uint32_t cap)
+{
+    (void)ns;
+    return cap == CAP_SYS_PTRACE && proc_capable(p, CAP_SYS_PTRACE);
+}
+
 /** The kernel id `id` plus 1000 in the tracee's user namespace, plus 2000 in
  * the tracer's. */
 uint32_t ns_uid_from_kernel(const struct userns *ns, uint32_t id)

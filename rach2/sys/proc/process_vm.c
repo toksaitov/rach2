@@ -123,20 +123,12 @@ static long pvm_local_total(struct pvm_vec *v, unsigned long cnt)
 /**
  * Whether the caller may reach the memory of `t`, as Linux's mm_access with
  * PTRACE_MODE_ATTACH_REALCREDS allows it: its own address space, its own
- * thread group, a caller holding CAP_SYS_PTRACE, or a caller whose real user
- * and group IDs are each of `t`'s three, with `t` dumpable and permitted no
- * capability the caller's permitted set lacks (`proc_caps_cover`).
+ * thread group, or a thread its real ids reach (`proc_may_look`).
  */
 static int pvm_may_access(const process_t *t)
 {
-    if (t->mm == current_proc->mm || t->tg == current_proc->tg ||
-        proc_capable(current_proc, CAP_SYS_PTRACE)) {
-        return 1;
-    }
-    return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
-           current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid && t->mm->dumpable &&
-           proc_caps_cover(current_proc, t, 0);
+    return t->mm == current_proc->mm || t->tg == current_proc->tg ||
+           proc_may_look(t, current_proc->ruid, current_proc->rgid, 0);
 }
 
 /**
@@ -306,21 +298,13 @@ long sys_process_vm_writev(isr_params_t *params)
 /**
  * Whether the caller may read the memory of `t`, as Linux's mm_access with
  * PTRACE_MODE_READ_FSCREDS allows it: its own address space or thread
- * group, a caller holding CAP_SYS_PTRACE, or a caller whose file system
- * user and group IDs are each of `t`'s three, with `t` dumpable and
- * permitted no capability the caller's effective set lacks
- * (`proc_caps_cover`). Yama's rule binds an attach alone, not this.
+ * group, or a thread its file-system ids and effective set reach
+ * (`proc_may_look`). Yama's rule binds an attach alone, not this.
  */
 static int pvm_may_read(const process_t *t)
 {
-    if (t->mm == current_proc->mm || t->tg == current_proc->tg ||
-        proc_capable(current_proc, CAP_SYS_PTRACE)) {
-        return 1;
-    }
-    return proc_fsuid(current_proc) == t->ruid && proc_fsuid(current_proc) == t->euid &&
-           proc_fsuid(current_proc) == t->suid && proc_fsgid(current_proc) == t->rgid &&
-           proc_fsgid(current_proc) == t->egid && proc_fsgid(current_proc) == t->sgid &&
-           t->mm->dumpable && proc_caps_cover(current_proc, t, 1);
+    return t->mm == current_proc->mm || t->tg == current_proc->tg ||
+           proc_may_look(t, proc_fsuid(current_proc), proc_fsgid(current_proc), 1);
 }
 
 /**

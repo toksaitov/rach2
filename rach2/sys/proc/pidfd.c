@@ -328,19 +328,11 @@ long sys_pidfd_open(struct isr_params *params)
 
 /** Whether the caller may take descriptors of the thread `t`: one of its
  * own process, or one it could attach to with ptrace, as Linux's
- * PTRACE_MODE_ATTACH_REALCREDS check has it: the caller holding
- * CAP_SYS_PTRACE, or its real user and group IDs each of `t`'s three, and
- * `t` dumpable and permitted no capability the caller's permitted set lacks
- * (`proc_caps_cover`). */
+ * PTRACE_MODE_ATTACH_REALCREDS check has it, by the caller's real ids
+ * (`proc_may_look`). */
 static int may_take_fds(const process_t *t)
 {
-    if (t->tg == current_proc->tg || proc_capable(current_proc, CAP_SYS_PTRACE)) {
-        return 1;
-    }
-    return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
-           current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid &&
-           (!t->mm || t->mm->dumpable) && proc_caps_cover(current_proc, t, 0);
+    return t->tg == current_proc->tg || proc_may_look(t, current_proc->ruid, current_proc->rgid, 0);
 }
 
 long sys_pidfd_getfd(struct isr_params *params)

@@ -176,6 +176,11 @@ without
 a root thread that gave up its capabilities
 .Pq see Xr capget 2
 cannot trace one that has them.
+A dumpable target in a user namespace below the caller's may also be traced
+by the user who made that namespace, or by a caller with
+.Dv CAP_SYS_PTRACE
+in it, whatever the target's IDs and capabilities; a browser's crash helper
+so reaches the browser's sandboxed processes.
 A process traces as a whole, since each of its threads may make the
 tracer's requests, so it is as privileged as its least privileged live
 thread; Linux makes the attaching thread alone the tracer.

@@ -6720,6 +6720,8 @@
         {"assertion_id": "map-ids-both-ways", "checks": "the child is uid 0 through the map, setuid(400) makes it uid 400, and its status file shows the kernel's 600", "source": "program"},
         {"assertion_id": "sandbox-uid-1000", "checks": "the child becomes uid 1000", "source": "program"},
         {"assertion_id": "sandbox-clone", "checks": "one clone makes a user, a PID and a network namespace, in which the child is pid 1 with uid 65534", "source": "program"},
+        {"assertion_id": "sandbox-maker-looks", "checks": "uid 1000, which made a user namespace, reads the memory of a process there by process_vm_readv and traces it, though the process holds every capability in it", "source": "program"},
+        {"assertion_id": "sandbox-not-dumpable", "checks": "both are EPERM once that process is not dumpable", "source": "program"},
         {"assertion_id": "user-uid-1000", "checks": "the child becomes uid 1000", "source": "program"},
         {"assertion_id": "user-unmapped-65534", "checks": "after unshare of a user namespace, ids outside the maps read as 65534", "source": "program"},
         {"assertion_id": "user-write-maps", "checks": "the process writes its uid and gid maps", "source": "program"},

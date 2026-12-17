@@ -648,20 +648,12 @@ long sys_get_mempolicy(isr_params_t *params)
 /**
  * Whether the caller may inspect `t`, as Linux's ptrace_may_access with
  * PTRACE_MODE_READ_REALCREDS, which migrate_pages and move_pages ask of
- * another process: its own thread group, a caller holding CAP_SYS_PTRACE,
- * or a caller whose real user and group IDs are each of `t`'s three, with
- * `t` dumpable and permitted no capability the caller's permitted set lacks
- * (`proc_caps_cover`).
+ * another process: its own thread group, or a thread its real ids reach
+ * (`proc_may_look`).
  */
 static int may_inspect(const process_t *t)
 {
-    if (t->tg == current_proc->tg || proc_capable(current_proc, CAP_SYS_PTRACE)) {
-        return 1;
-    }
-    return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
-           current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid &&
-           (!t->mm || t->mm->dumpable) && proc_caps_cover(current_proc, t, 0);
+    return t->tg == current_proc->tg || proc_may_look(t, current_proc->ruid, current_proc->rgid, 0);
 }
 
 /**

@@ -241,6 +241,20 @@ int ns_capable_with(const process_t *p, const struct userns *ns, int held);
  * says for CAP_SYS_ADMIN, with `cap` in place of it. */
 int ns_capable(const process_t *p, const struct userns *ns, uint32_t cap);
 
+/**
+ * Whether the caller may look into the thread `t`, which is not of its own
+ * thread group, as Linux's `__ptrace_may_access` asks with the caller's ids
+ * `uid` and `gid` and its effective set with `eff`, else its permitted one:
+ * a caller holding CAP_SYS_PTRACE in the first user namespace may look into
+ * any. Another needs `t` dumpable, and either CAP_SYS_PTRACE in the user
+ * namespace of `t`, which the user who made that namespace has from outside
+ * it, or `uid` and `gid` equal to each of the three ids of `t` and every
+ * capability `t` is permitted (`proc_caps_cover`). Firefox's crash helper
+ * reaches the sandboxed processes, each in a namespace of its own, by the
+ * first of the two.
+ */
+int proc_may_look(const process_t *t, uint32_t uid, uint32_t gid, int eff);
+
 /** Whether `p` has privilege over the namespace `c`: privilege in the user
  * namespace that owns it, the first for none. */
 int ns_owner_privileged(const process_t *p, const struct ns_common *c);

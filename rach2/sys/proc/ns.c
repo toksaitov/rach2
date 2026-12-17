@@ -26,6 +26,7 @@
 #include "../lib/ksignal.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../mm/mm.h"
 #include "../mm/paging.h"
 #include "../mm/usercopy.h"
 
@@ -732,6 +733,21 @@ int ns_capable_with(const process_t *p, const struct userns *ns, int held)
 int ns_capable(const process_t *p, const struct userns *ns, uint32_t cap)
 {
     return ns_capable_with(p, ns, cap_holds(p, cap));
+}
+
+int proc_may_look(const process_t *t, uint32_t uid, uint32_t gid, int eff)
+{
+    if (proc_capable(current_proc, CAP_SYS_PTRACE)) {
+        return 1;
+    }
+    if (t->mm && !t->mm->dumpable) {
+        return 0;
+    }
+    if (ns_capable(current_proc, proc_userns(t), CAP_SYS_PTRACE)) {
+        return 1;
+    }
+    return uid == t->ruid && uid == t->euid && uid == t->suid && gid == t->rgid && gid == t->egid &&
+           gid == t->sgid && proc_caps_cover(current_proc, t, eff);
 }
 
 int ns_privileged(const process_t *p, const struct userns *ns)
