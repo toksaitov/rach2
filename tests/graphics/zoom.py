@@ -75,14 +75,27 @@ PREVIEW = (286, 42, 768, 314)
 TEST_PAGE = "https://zoom.us/test"
 GUEST = "Rach2 Test"
 MEETING = "Meeting"
+
+# The title of the window in which Zoom says that it could not join, and how
+# often the probe opens the link before such a window fails the row: Zoom
+# gives up a join by itself when a busy host is slow to read its files.
+REFUSED = "Leave meeting"
+JOINS = 3
 CAMERA = "/dev/video0"
 
-# In Zoom 7.2.5's device test: the grey of a dialog's frame, of its level
-# bar's empty track, and the widest its Yes button is in pixels; Next test's
-# is 98. The track is 6 rows tall, and BAR_ROWS is the fewest rows of it the
-# probe takes for a bar: the shadow of a notice of Zoom's over the dialog
-# crosses the track's grey in a single row.
+# The window frames around Zoom's dialogs are labwc's: the session's default
+# configuration of it, which names the theme, the directory of the themes,
+# and the grey of a frame whose theme sets no colour.
+LABWC = Path("/etc/xdg/rach2-xfce/labwc/rc.xml")
+THEMES = Path("/usr/share/themes")
 FRAME = (170, 170, 170)
+
+# In Zoom 7.2.5's device test: the white of a dialog's contents, the grey of its
+# level bar's empty track, and the widest its Yes button is in pixels; Next
+# test's is 98. The track is 6 rows tall, and BAR_ROWS is the fewest rows of it
+# the probe takes for a bar: the shadow of a notice of Zoom's over the dialog
+# crosses the track's grey in a single row.
+BODY = (255, 255, 255)
 TRACK = (238, 238, 238)
 YES_WIDTH = 80
 BAR_ROWS = 3
@@ -93,10 +106,13 @@ BAR_ROWS = 3
 CAMERA_TITLE = 240
 MIC_TITLE = 360
 
-# The voice the level row plays, the sink's monitor, which carries the
-# playback mix, and the windows in which the row reads the mix for Zoom's
-# replay, a window holding it when its largest sample reaches REPLAY_PEAK.
+# The voice the level row plays and how often at most, the source Zoom records,
+# the sink's monitor, which carries the playback mix, and the windows in which
+# the row reads the mix for Zoom's replay, a window holding it when its largest
+# sample reaches REPLAY_PEAK.
 VOICE_SECONDS = 5
+VOICES = 3
+SOURCE = "oss_input"
 MONITOR = "oss_output.monitor"
 WINDOW_MS = 50
 REPLAY_PEAK = 1000
@@ -428,6 +444,14 @@ class Desktop:
         if self.wl.dispatch(wait):
             self.wl.roundtrip()
         return sorted((t["title"], t["app_id"]) for t in self.tops.values())
+
+    def dismiss(self, title):
+        """Ask the toplevels titled `title` to close, as a press of the
+        close button of their frames does."""
+        for handle, top in self.tops.items():
+            if top["title"] == title:
+                self.wl.send(handle, 5)  # close
+        self.wl.roundtrip()
 
     def click(self, x, y, size):
         """Move the pointer to `x`, `y` of the screen of `size` and press
@@ -1051,6 +1075,26 @@ def runs(row, colour, least):
     return at // 3, end // 3 - 1
 
 
+def frames():
+    """Give the colours labwc draws a window's frame in, active or not, as
+    the theme its configuration names sets them, and its default beside
+    them."""
+    found = {FRAME}
+    try:
+        name = re.search(r"<theme>.*?<name>([^<]+)</name>", LABWC.read_text(), re.S)
+    except OSError:
+        name = None
+    for part in ("openbox-3", "labwc"):
+        try:
+            text = (THEMES / name.group(1) / part / "themerc").read_text() if name else ""
+        except OSError:
+            continue
+        for colour in re.findall(r"(?m)^window\.(?:\*|active|inactive)\.border\.color:\s*"
+                                 r"#([0-9a-fA-F]{6})", text):
+            found.add(tuple(bytes.fromhex(colour)))
+    return found
+
+
 def blue(pixel):
     """Say whether `pixel` is the blue of Zoom's buttons and level bar, as
     drawn, pressed or under the pointer; the blue fringes of text are
@@ -1077,8 +1121,9 @@ def longest(row, left, right):
 class Dialog:
     """One of the dialogs of Zoom's device test, as a capture shows it.
 
-    The dialog is a window of its own with a frame of FRAME's grey, and
-    one blue button. Where the button is tells the dialogs apart: under
+    The dialog is a window of its own with a frame of labwc's, whose colours
+    frames() gives and whose title bar is as tall as the theme makes it, and
+    one blue button. Its parts are measured from its white contents' top. Where the button is tells the dialogs apart: under
     the middle in the one that starts the video, whose title rows are
     empty, at the bottom right in the questions and in the notes that a
     device's test has ended, at the bottom in the middle in the summary. A
@@ -1093,17 +1138,28 @@ class Dialog:
         """Find the dialog in `image`, or fail."""
         self.image = image
         top = bottom = None
+        colours = frames()
         for y in range(image.height):
-            span = runs(image.row(y), FRAME, 300)
-            if span is not None:
+            for colour in colours:
+                span = runs(image.row(y), colour, 300)
+                if span is None:
+                    continue
+                # A rounded corner shortens the top's run, not the bottom's.
                 if top is None:
-                    top, (self.left, self.right) = y, span
-                bottom = y
+                    top = y
+                bottom, (self.left, self.right) = y, span
         if top is None or bottom - top < 100:
             raise Failed("the screen shows no dialog of Zoom's")
         self.top, self.bottom = top, bottom
+        for body in range(top + 1, bottom):
+            inside = image.row(body)[(self.left + 1) * 3:self.right * 3]
+            if runs(inside, BODY, 300) is not None:
+                break
+        else:
+            raise Failed("Zoom's dialog at %d,%d has no contents" % (self.left, self.top))
+        self.body = body
         hits = {}
-        for y in range(top + 30, bottom):
+        for y in range(body + 3, bottom):
             run = longest(image.row(y), self.left + 1, self.right - 1)
             if run is not None and run[1] - run[0] >= 20:
                 hits[y] = run
@@ -1134,14 +1190,14 @@ class Dialog:
             self.kind = "end"
         else:
             self.kind = "other"
-        dark = [x for y in range(top + 55, top + 85) for x in range(self.left + 1, self.right)
+        dark = [x for y in range(body + 28, body + 58) for x in range(self.left + 1, self.right)
                 if max(image.row(y)[x * 3:x * 3 + 3]) < 100]
         self.title = (max(dark) - self.left) if dark else 0
         # The level bar: BAR_ROWS rows in a row, each of 300 pixels or more
         # of its track or its blue, however full it is; its first row.
         self.bar = None
         rows = []
-        for y in range(top + 190, min(top + 240, bottom)):
+        for y in range(body + 163, min(body + 213, bottom)):
             row = image.row(y)
             xs = [x for x in range(self.left + 1, self.right)
                   if row[x * 3:x * 3 + 3] == bytes(TRACK) or blue(tuple(row[x * 3:x * 3 + 3]))]
@@ -1166,11 +1222,12 @@ class Dialog:
         return "microphone" if self.title > MIC_TITLE else "speaker"
 
     def band(self):
-        """Give the bytes of the dialog's rows above its level bar, which
-        change only when the dialog does."""
+        """Give the bytes of the dialog's contents above its level bar, which
+        change only when the dialog does; its frame's round corners show
+        what moves behind it."""
         end = self.bar[0] - 2 if self.bar else self.bottom
         return b"".join(self.image.row(y)[self.left * 3:(self.right + 1) * 3]
-                        for y in range(self.top, end))
+                        for y in range(self.body, end))
 
     def filled(self, image):
         """Give how many pixels of the level bar `image` shows blue."""
@@ -1278,21 +1335,49 @@ class Meeting(Case):
         opens it, through the desktop's handler of zoommtg:."""
         if self.desk is None:
             raise Failed("no session to start Zoom in")
-        number, password = meeting_link()
         self.log_mark = len(kernel_log())
+        refused = 0
+        while True:
+            number = self.open_link()
+            title, app = self.joined()
+            if title == MEETING:
+                break
+            refused += 1
+            say("zoom: record: join %d: Zoom showed \"%s\" at %s" %
+                (refused, title, time.strftime("%H:%M:%S")))
+            self.desk.capture().save("refused-%d" % refused)
+            if refused == JOINS:
+                raise Failed("Zoom joined no meeting in %d openings of its link; see the "
+                             "captures refused-N" % JOINS)
+        pid = self.zoom.main()
+        if pid is None:
+            raise Failed("a toplevel %s without the process %szoom" % (MEETING, OPT))
+        return "meeting %s joined as \"%s\": toplevel \"%s\" of %s, pid %d, after %d refusals" % (
+            number, GUEST, title, app, pid, refused)
+
+    def open_link(self):
+        """Open the link of a new test meeting as the browser does, once no
+        window of an earlier refusal is left, and give its number."""
+        self.desk.dismiss(REFUSED)
+        while REFUSED in [title for title, _ in self.desk.toplevels(0.5)]:
+            self.alive()
+        number, password = meeting_link()
         link = "zoommtg://zoom.us/join?action=join&confno=%s&pwd=%s&uname=%s" % (
             number, password, urllib.parse.quote(GUEST))
         opener = spawn(["xdg-open", link], self.env)
         if opener.wait() != 0:
             raise Failed("xdg-open of the meeting's link: status %d" % opener.returncode)
+        return number
+
+    def joined(self):
+        """Wait for the meeting's toplevel or Zoom's refusal, and give the
+        title and the application id of the one that came."""
         while True:
-            for title, app in self.desk.toplevels(0.5):
-                if title == MEETING:
-                    pid = self.zoom.main()
-                    if pid is None:
-                        raise Failed("a toplevel %s without the process %szoom" % (MEETING, OPT))
-                    return "meeting %s joined as \"%s\": toplevel \"%s\" of %s, pid %d" % (
-                        number, GUEST, title, app, pid)
+            tops = self.desk.toplevels(0.5)
+            for wanted in (MEETING, REFUSED):
+                for title, app in tops:
+                    if title == wanted:
+                        return title, app
             self.zoom.scan()
 
     def selfview(self):
@@ -1368,28 +1453,65 @@ class Meeting(Case):
             raise Failed("Zoom has no recording stream in PulseAudio")
         width = asked.bar[2] - asked.bar[1] + 1
         quiet = asked.filled(asked.image)
-        # OUT is the probe's alone, so pacat plays the voice from its input.
-        with open(path, "rb") as played:
-            player = spawn(["pacat", "--rate=48000", "--channels=2", "--format=s16le",
-                            "--client-name=zoom-probe"], self.env, stdin=played)
-        most = 0
-        while player.poll() is None:
-            shown = self.desk.capture()
-            filled = asked.filled(shown)
-            if filled > most:
-                most = filled
-                shown.save("level")
-        if player.returncode != 0:
-            raise Failed("pacat of %s: status %d" % (path, player.returncode))
-        if most - quiet < width // 10:
+        # Zoom may show the question before it listens, when the guest runs
+        # slowly; a voice that the source carried and Zoom did not show is
+        # played again, while one that the source lost is the system's fault.
+        for plays in range(1, VOICES + 1):
+            most, peak = self.play(path, asked)
+            if most - quiet >= width // 10:
+                break
+            say("zoom: record: voice %d: the source's peak %d, %d pixels of the bar blue" %
+                (plays, peak, most))
+            if peak < REPLAY_PEAK:
+                raise Failed("%s recorded a peak of %d while the voice played" % (SOURCE, peak))
+        else:
             raise Failed("the level bar's %d pixels showed %d blue while silent and at most %d "
-                         "while the voice played" % (width, quiet, most))
+                         "while the voice, which %s recorded, played %d times" %
+                         (width, quiet, most, SOURCE, VOICES))
         before, length = self.replay()
         self.answer(asked)
-        return ("recording streams %s; the level bar filled %d of its %d pixels while the "
-                "voice played, %d while silent; Zoom's replay began %d ms of the mix after "
-                "the voice and lasted %d ms" % (sorted(recording), most, width, quiet,
+        return ("recording streams %s; the level bar filled %d of its %d pixels while "
+                "voice %d played, %d while silent; Zoom's replay began %d ms of the mix after "
+                "the voice and lasted %d ms" % (sorted(recording), most, width, plays, quiet,
                                                 before * WINDOW_MS, length * WINDOW_MS))
+
+    def play(self, path, asked):
+        """Play the voice of the file `path` while the dialog `asked` is on
+        the screen. Give the most pixels its level bar showed blue, and the
+        largest sample that the source Zoom records carried meanwhile."""
+        heard = subprocess.Popen(["parec", "-d", SOURCE, "--rate=8000", "--channels=1",
+                                  "--format=s16le", "--raw", "--client-name=zoom-probe"],
+                                 env=self.env, user=UID, group=UID,
+                                 extra_groups=os.getgrouplist(USER, UID), cwd=str(HOME),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, bufsize=0)
+        most = 0
+        try:
+            # The first sample shows that the source runs before the voice does.
+            data = heard.stdout.read(2)
+            if not data:
+                raise Failed("parec of %s gave no sample" % SOURCE)
+            # OUT is the probe's alone, so pacat plays the voice from its input.
+            with open(path, "rb") as played:
+                player = spawn(["pacat", "--rate=48000", "--channels=2", "--format=s16le",
+                                "--client-name=zoom-probe"], self.env, stdin=played)
+            while player.poll() is None:
+                shown = self.desk.capture()
+                filled = asked.filled(shown)
+                if filled > most:
+                    most = filled
+                    shown.save("level")
+                while select.select([heard.stdout], [], [], 0)[0]:
+                    more = os.read(heard.stdout.fileno(), 65536)
+                    if not more:
+                        raise Failed("parec of %s ended while the voice played" % SOURCE)
+                    data += more
+        finally:
+            heard.kill()
+            heard.wait()
+        if player.returncode != 0:
+            raise Failed("pacat of %s: status %d" % (path, player.returncode))
+        return most, max(peaks(data[:len(data) // 2 * 2], 1))
 
     def replay(self):
         """Read the mix from the sink's monitor until Zoom's replay has

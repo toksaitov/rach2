@@ -68,6 +68,7 @@ def main():
     zoom.OUT = Path(sys.argv[2])
     zoom.CAMERA = camera()
     zoom.MONITOR = "probe.monitor"
+    zoom.SOURCE = "probe_mic"
     zoom.GUEST = "Rach2 Linux reference"
 
     class Meeting(zoom.Meeting):
