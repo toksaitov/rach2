@@ -2082,11 +2082,34 @@ static int nodes_settle(struct ext2_mount *em, int owner)
 }
 
 /**
+ * Make the kept frees (`ext2_late_free`) for a sync or the mount's writeback,
+ * those whose first is as old as the tick `before`, or every one with `before`
+ * ~0. Both come from outside admission and are counted as a writer meanwhile,
+ * so that a remount or a shutdown waits for the frees under way (`em_close`):
+ * it would find none kept, write the valid bit and refuse their clears, and
+ * the blocks would stay taken on a volume marked clean. With the gate closed
+ * the call makes none and does not wait, since the gate's owner makes them in
+ * its own sync or drops them (`ext2_late_drop`). 1 after a free, 0 with none
+ * made, or the -errno of a failed device.
+ */
+static int late_free_admitted(struct ext2_mount *em, uint64_t before)
+{
+    int rc;
+
+    if (!em_admit(em)) {
+        return 0;
+    }
+    rc = ext2_late_old(em, before);
+    em_leave(em);
+    return rc;
+}
+
+/**
  * The work of `sync`: the batch drained, the final puts left on `em->reap`
- * done, the kept frees made (`ext2_late_free`), every marked node stored
- * (`nodes_settle`, by the gate's owner when
- * `owner` is set) on a mount that writes,
- * and, on one that keeps its state, the superblock's free counts and state
+ * done, the kept frees made (`late_free_admitted`) and every marked node
+ * stored (`nodes_settle`) on a mount that writes, both by the gate's owner
+ * when `owner` is set, which is not admitted again (`ext2_late_free`), and,
+ * on one that keeps its state, the superblock's free counts and state
  * left dirty under `em->super`, then the device's dirty buffers written and
  * the disk's cache flushed with no lock held (`ext2_em_write_out`). The
  * caller holds no file lock. Returns the result of the writes, with a
@@ -2114,9 +2137,8 @@ static int sync_volume(struct vfs_mount *mnt, int *settle, int owner)
     rc = ext2_writeback_drain(em);
     em_reap(em);
     if (rc == 0) {
-        int late = ext2_late_free(em);
-
-        rc = late < 0 ? late : 0;
+        rc = owner ? ext2_late_free(em) : late_free_admitted(em, ~(uint64_t)0);
+        rc = rc < 0 ? rc : 0;
     }
     if (rc == 0 && ext2_writes(em)) {
         *settle = nodes_settle(em, owner);
@@ -2159,7 +2181,7 @@ static int ext2_sync(struct vfs_mount *mnt)
  * Linux's flusher writes an inode's pages back once the inode has been
  * dirty for `dirty_expire_centisecs` (`wb_check_old_data_flush`,
  * fs/fs-writeback.c), and the kept frees made once the first is as old
- * (`ext2_late_old`). The drain writes only what the cache must free for
+ * (`late_free_admitted`). The drain writes only what the cache must free for
  * its copies (`bcache_reserve`), and the cache's write-back of the rest is
  * the flusher's. A mount that a fault made read-only (`ext2_mark_error`)
  * drains the writes it accepted before, as Linux's flusher writes the dirty
@@ -2176,7 +2198,7 @@ static int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
     int rc;
 
     if (ext2_writes(em)) {
-        ext2_late_old(em, before);
+        (void)late_free_admitted(em, before);
     }
     if (!ext2_writes(em) || !ext2_batch_pending(em) || em->wb->born > before) {
         return 0;

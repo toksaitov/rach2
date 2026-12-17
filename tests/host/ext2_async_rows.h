@@ -496,6 +496,78 @@ out:
     flush_row_end();
 }
 
+/* The result of process B's remount in `async_late_gate_row`. */
+static int late_gate_rc;
+
+/** Process B of `async_late_gate_row`: a remount read-only. */
+static void late_second_remount(void)
+{
+    late_gate_rc = OPS->remount(&mnt, VFS_MS_RDONLY, NULL);
+    if (late_gate_rc == 0) {
+        mnt.flags = VFS_MS_RDONLY;
+    }
+}
+
+/**
+ * A remount read-only waits for kept frees under way: ASYNC_LATES files of a
+ * block each are made, synced and removed, and with the cache emptied
+ * process A, a sync when `syncing` is set and otherwise the mount's
+ * writeback, takes the kept frees and loads the block bitmap to make them;
+ * process B, run there, remounts read-only and must sleep until they are
+ * made. Otherwise it finds none kept and marks the volume valid, the mount
+ * then refuses A's clears, and the blocks stay taken on a volume marked
+ * clean. e2fsck must find the volume clean while it is mounted read-only,
+ * and statfs the free count unchanged.
+ */
+static void async_late_gate_row(int syncing)
+{
+    struct vfs_statfs st;
+    struct ext2_mount *em;
+    uint64_t before = 0;
+    int rc, ready;
+
+    if (flush_row_mount()) {
+        em = ext2_em_of(&mnt);
+        rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+        late_dir = rc == 0 ? walk("/late", &rc) : 0;
+        ready = late_dir && late_make() == 0 && late_remove() == 0 && em->lates == ASYNC_LATES &&
+                OPS->statfs(&mnt, &st) == 0 && bcache_sync(&dev) == 0 &&
+                bcache_invalidate(&dev) == 0;
+        check(ready, "32 files of a block each are made, synced and removed, their frees kept");
+        if (!ready) {
+            goto out;
+        }
+        before = st.bfree;
+        group_pause_block = ext2_le32(em->gd + (em->late[0] - em->first_data) / em->bpg * 32);
+        group_paused = 0;
+        late_gate_rc = -1;
+        read_pause = group_turn;
+        start_turns(late_second_remount);
+        rc = syncing ? OPS->sync(&mnt) : OPS->writeback(&mnt, ~(uint64_t)0);
+        finish_turns();
+        read_pause = 0;
+        check(rc == 0 && late_gate_rc == 0 && group_paused,
+              syncing ? "a sync makes them beside a remount read-only, run at its bitmap load"
+                      : "the writeback makes them beside a remount read-only, run at its bitmap "
+                        "load");
+        check(second_wait && streq(second_wait, "ext2 node state"),
+              "where the remount sleeps until they are made");
+        check(e2fsck_clean(wimg) && OPS->statfs(&mnt, &st) == 0 && st.bfree == before,
+              "and leaves a volume e2fsck finds clean, with no block lost");
+        rc = OPS->remount(&mnt, 0, NULL);
+        if (rc == 0) {
+            mnt.flags = 0;
+        }
+        check(rc == 0, "and a remount writable mounts it so again");
+    }
+out:
+    if (late_dir) {
+        OPS->put(&mnt, late_dir);
+        late_dir = 0;
+    }
+    flush_row_end();
+}
+
 /** Remove the files of `late_make` and look up /hello.txt, whose table block
  * `policy_unread` fails; the first error. */
 static int late_stop_step(void)
@@ -744,6 +816,8 @@ static void async_flush_rows(void)
     async_lock_flush_row();
     async_late_space_row();
     async_late_remount_row();
+    async_late_gate_row(0);
+    async_late_gate_row(1);
     async_late_stop_row();
     async_rename_newdir_row();
     async_unlink_pair_row();

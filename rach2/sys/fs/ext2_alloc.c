@@ -1218,9 +1218,8 @@ int ext2_late_free(struct ext2_mount *em)
 }
 
 /** Drop the kept frees (`ext2_late_free`), their blocks left taken, before
- * the check of a remount writable reads the bitmaps: the check frees a
- * block nothing names, and a kept free made after it could clear the bit
- * of a block given out again since. */
+ * the check of a remount writable reads the bitmaps: the check counts a
+ * block nothing names lost and leaves it to e2fsck. */
 void ext2_late_drop(struct ext2_mount *em)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock);
@@ -1230,16 +1229,16 @@ void ext2_late_drop(struct ext2_mount *em)
 }
 
 /** Make the kept frees (`ext2_late_free`) once the first is as old as the
- * tick `before`, for the mount's writeback. The caller holds no lock. */
-void ext2_late_old(struct ext2_mount *em, uint64_t before)
+ * tick `before`, for a sync or the mount's writeback, which is admitted as a
+ * writer (`late_free_admitted`) and holds no lock. 1 after a free, 0 with
+ * none as old, or the -errno of `ext2_late_free`. */
+int ext2_late_old(struct ext2_mount *em, uint64_t before)
 {
     uint32_t flags = spin_lock_irqsave(&em->count_lock);
     int old = em->lates != 0 && em->late_born <= before;
 
     spin_unlock_irqrestore(&em->count_lock, flags);
-    if (old) {
-        (void)ext2_late_free(em);
-    }
+    return old ? ext2_late_free(em) : 0;
 }
 
 /**
