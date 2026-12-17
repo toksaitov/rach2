@@ -211,7 +211,7 @@ static int probe_role(int argc, char **argv)
     if (!strcmp(mode, "mark") && mark(argc, argv) != 0)
         return 121;
     if (!strcmp(mode, "tick") || !strcmp(mode, "slow")) {
-        last = !strcmp(mode, "tick") ? 16 : 150;
+        last = !strcmp(mode, "tick") ? 16 : 400;
         for (i = 2; i <= last; i++) {
             host_sleep_ms(!strcmp(mode, "tick") ? 300 : 100); /* injected_delay: bounds */
             printf("@etude 1 progress ticks %d\n", i);

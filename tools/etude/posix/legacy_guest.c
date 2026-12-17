@@ -531,7 +531,9 @@ static void make_invocation(struct legacy_guest *g)
     jbuf_puts(&b, num);
     put_member(&b, "mode", "0755", 1);
     jbuf_puts(&b, "}],\"fixtures\":[{\"fixture\":\"workspace\",\"given\":[]}]");
-    snprintf(num, sizeof(num), ",\"deadline_us\":%llu", (unsigned long long)k->case_us);
+    /* The host's watchdog restarts the case's bound at each advance. */
+    snprintf(num, sizeof(num), ",\"deadline_us\":%llu",
+             (unsigned long long)(ETUDE_CASE_REACH * k->case_us));
     jbuf_puts(&b, num);
     snprintf(num, sizeof(num), ",\"grace_us\":%llu", (unsigned long long)g->spec.grace_us);
     jbuf_puts(&b, num);

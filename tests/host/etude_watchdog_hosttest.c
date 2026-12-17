@@ -326,7 +326,7 @@ static void fix_row(const char *row, const struct etude_bound *b, const uint64_t
         fails++;
     }
     CHECK(f.clamped == clamped, row);
-    CHECK(f.samples == (n >= ETUDE_BOUND_SAMPLES ? n : 0), row);
+    CHECK(f.samples == n, row);
 }
 
 /** Fix bounds from samples by their policy. */
@@ -342,17 +342,15 @@ static void test_bounds(void)
     struct etude_bound_fixed f;
 
     fix_row("no history", &b, NULL, 0, 60 * S, 0);
-    fix_row("four samples", &b, ten, 4, 60 * S, 0);
-    fix_row("five equal samples", &b, ten, 5, 40 * S, 0);
+    fix_row("one sample", &b, spread, 1, 400 * S, 0);
+    fix_row("four samples", &b, spread, 4, 4 * (120 * S + 44478000u), 0);
+    fix_row("samples below the initial value", &b, ten, 5, 60 * S, 0);
     fix_row("a spread of five", &b, spread, 5, 4 * (120 * S + 44478000u), 0);
     fix_row("an even count", &b, even, 6, 866868000u, 0);
     fix_row("an upward rounding", &tiny, odd_us, 5, 44, 0);
     fix_row("a median between samples", &tiny, half_us, 6, 56, 0);
     b.ceiling_us = 300 * S;
     fix_row("the ceiling", &b, even, 6, 300 * S, 1);
-    b.floor_us = 50 * S;
-    b.initial_us = 60 * S;
-    fix_row("the floor", &b, ten, 5, 50 * S, -1);
     b.floor_us = 0;
     CHECK(etude_bound_fix(&b, ten, 5, &f) == EINVAL, "a floor of 0");
     b.floor_us = 70 * S;

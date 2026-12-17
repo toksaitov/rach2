@@ -82,7 +82,7 @@ int etude_bound_fix(const struct etude_bound *b, const uint64_t *samples, size_t
     if (b->floor_us == 0 || b->floor_us > b->initial_us || b->initial_us > b->ceiling_us)
         return EINVAL;
     value = b->initial_us;
-    if (n >= ETUDE_BOUND_SAMPLES) {
+    if (n > 0) {
         v = malloc(n * sizeof(*v));
         if (v == NULL)
             return ENOMEM;
@@ -95,13 +95,12 @@ int etude_bound_fix(const struct etude_bound *b, const uint64_t *samples, size_t
             return e;
         out->samples = n;
         /* Four times, so that a host three times slower than the
-         * samples' keeps within the bound. */
-        value = 4 * (out->largest_us + out->spread_us);
+         * samples' keeps within the bound; never below the initial value,
+         * so that history only widens a bound. */
+        if (4 * (out->largest_us + out->spread_us) > value)
+            value = 4 * (out->largest_us + out->spread_us);
     }
-    if (value < b->floor_us) {
-        value = b->floor_us;
-        out->clamped = -1;
-    } else if (value > b->ceiling_us) {
+    if (value > b->ceiling_us) {
         value = b->ceiling_us;
         out->clamped = 1;
     }

@@ -21,8 +21,9 @@
  * host-inputs: tools/etude/schemas/results.schema.json
  *
  * The real etude selects a fixture collection without a shell or Python,
- * then runs this binary as its prepared host case. Successful runs teach
- * its bounds; a failure and a different processor profile do not. The
+ * then runs this binary as its prepared host case. Successful runs are
+ * samples of its bounds, which having no witness it keeps at their
+ * ceilings; a failure and a different processor profile are not. The
  * complete output survives the executor's capture bound. A script artifact
  * and a changed artifact are refused before execution. A case whose hosts
  * leave out this host is left out of the selection, and a manifest whose
@@ -362,7 +363,7 @@ static void repetitions(char *out, size_t room)
             fprintf(stderr, "%s", out);
         CHECK(!status && occurrences(out, ": starting\n") == 2,
               "every repeated compiled case runs beside its declared ready native load");
-        CHECK(strstr(out, "case 30000000 us (0 samples)"),
+        CHECK(strstr(out, "case 120000000 us (0 samples)"),
               "unloaded successful history cannot teach the loaded profile");
         CHECK(run(loaded, NULL, NULL, "yes", out, room) == 1,
               "failed repetitions stay failed instead of becoming a passing retry");
@@ -685,10 +686,10 @@ static int collection_main(int argc, char **argv)
         CHECK(occurrences(out, "xxxxx") > 1000,
               "output beyond the capture bound reaches evidence and the judge");
     }
-    CHECK(strstr(out, "(5 samples)") != NULL && strstr(out, "case 30000000 us") == NULL,
-          "five matching successes change the planned case and gap bounds");
+    CHECK(strstr(out, "case 120000000 us (5 samples)") != NULL,
+          "five matching successes are samples, and a case with no witness keeps its ceiling");
     CHECK(run(other, NULL, NULL, NULL, out, sizeof(out)) == 0 &&
-              strstr(out, "case 30000000 us (0 samples)"),
+              strstr(out, "case 120000000 us (0 samples)"),
           "a different processor profile cannot teach the bound");
     CHECK(run(native, NULL, NULL, "yes", out, sizeof(out)) == 1,
           "a native failed assertion remains a failure");

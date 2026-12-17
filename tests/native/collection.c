@@ -173,7 +173,8 @@ int nc_run(const struct nc_config *conf, const struct nc_inventory *inventory,
     a.spec.run = conf->run;
     a.spec.case_id = measure->case_id;
     a.spec.attempt = measure->attempt;
-    a.spec.deadline_ms = (measure->whole.us + 999) / 1000;
+    /* The watchdog restarts the whole case's bound at each advance. */
+    a.spec.deadline_ms = (ETUDE_CASE_REACH * measure->whole.us + 999) / 1000;
     uint64_t stage = measure->transfer.us;
     if (measure->capture.us > stage)
         stage = measure->capture.us;

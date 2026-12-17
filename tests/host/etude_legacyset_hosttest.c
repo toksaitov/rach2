@@ -438,13 +438,13 @@ static const struct fcase good_cases[] = {
     {"fixture.good.arch", "[\"x86_64\"]", "\"pass\"", 1, "null", 1, 30000, 30000, 1}};
 
 /* The family `mixed`: a case that passes, one that fails, one whose report
- * has no end and one that advances every 0.1 s for 15 s, past 16 times its
- * case bound of 0.6 s. */
+ * has no end and one that advances every 0.1 s for 40 s, past 16 times its
+ * case bound of 2 s. */
 static const struct fcase mixed_cases[] = {
     {"fixture.mixed.pass", "[\"i686\"]", "\"pass\"", 1, "null", 1, 30000, 30000, 0},
     {"fixture.mixed.fail", "[\"i686\"]", "\"fail\"", 1, "null", 1, 30000, 30000, 0},
     {"fixture.mixed.cut", "[\"i686\"]", "\"cut\"", 1, "null", 1, 30000, 30000, 0},
-    {"fixture.mixed.slow", "[\"i686\"]", "\"slow\"", 1, "null", 1, 600, 600, 0}};
+    {"fixture.mixed.slow", "[\"i686\"]", "\"slow\"", 1, "null", 1, 2000, 2000, 0}};
 
 /* stderr carries valid report syntax with the opposite result. */
 static const struct fcase stream_cases[] = {
@@ -2193,10 +2193,10 @@ static void test_cases_mixed(void)
           "casesmixed: a report with no end is incomplete");
     CHECK(results_has(&r, "fixture.mixed.cut.r0", "\"report\":{\"state\":\"truncated\""),
           "casesmixed: the judge's results of a report with no end");
-    CHECK(output_has(&r, "fixture.mixed.slow.r0", "@etude 1 progress ticks 30"),
+    CHECK(output_has(&r, "fixture.mixed.slow.r0", "@etude 1 progress ticks 100"),
           "casesmixed: a case that advances runs past its case bound");
     CHECK(case_is(&r, "fixture.mixed.slow", "i686", 0, "incomplete",
-                  "it ran past its case bound of 600 ms: "),
+                  "it ran past its case bound of 2000 ms: "),
           "casesmixed: a case past 16 times its case bound is incomplete");
     CHECK(results_has(&r, "fixture.mixed.slow.r0", "\"termination\":{\"end\":\"stopped\""),
           "casesmixed: a case past its bound was stopped");

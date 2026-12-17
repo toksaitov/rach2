@@ -605,18 +605,21 @@ static int witness_kind(const char *kind)
 
 /** Take the bounds of case `k`, its stages' for a guest or machine case, and
  * its witnesses of progress, the case's and the gap's fixed without history
- * and the others at their ceilings; 0, or -1 after a refusal. */
+ * and the others at their ceilings; a case with no witness reports no
+ * progress either, so its case and gap bounds are at their ceilings too. 0,
+ * or -1 after a refusal. */
 static int bounds_of(struct legacy_manifest *m, struct legacy_case *k)
 {
     const struct json *b = typed(k->json, "bounds", JSON_OBJECT);
     const struct json *p = typed(k->json, "progress", JSON_ARRAY), *w;
     const struct json *stages = typed(b, "stages", JSON_OBJECT);
+    uint64_t (*bound)(const struct json *) = p != NULL && p->count == 0 ? ceiling_of : fixed_of;
     struct etude_witness_bound *wb;
     size_t i;
     int kind, s;
 
-    k->case_us = fixed_of(typed(b, "case", JSON_OBJECT));
-    k->gap_us = fixed_of(typed(b, "gap", JSON_OBJECT));
+    k->case_us = bound(typed(b, "case", JSON_OBJECT));
+    k->gap_us = bound(typed(b, "gap", JSON_OBJECT));
     for (i = 0; (k->guest || k->machine) && stages != NULL && i < stages->count; i++)
         if ((s = stage_of(stages->item[i]->name)) >= 0 &&
             (k->stage_us[s] = ceiling_of(stages->item[i])) == 0)
@@ -1107,6 +1110,8 @@ int legacy_case_learn(struct legacy_case *k, const uint64_t *elapsed, size_t n,
                       const uint64_t *gaps, size_t ngaps)
 {
     const struct json *bounds = json_member(k->json, "bounds");
+    if (k->nwitnesses == 0)
+        return 0;
     if (learned_bound(json_member(bounds, "case"), elapsed, n, &k->case_us) != 0 ||
         learned_bound(json_member(bounds, "gap"), gaps, ngaps, &k->gap_us) != 0)
         return -1;
