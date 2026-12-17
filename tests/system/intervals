@@ -115,3 +115,8 @@ tests/musl/hvcmusl.c: the node is looked at again every 100 ms
 tests/vgpuprobe.c: a polled count or fence is read again every millisecond
 tests/v4l2probe.c: naps between looks at the node kvideod publishes
 tests/musl/tcplatemusl.c: the clock's sleep, whose lateness is measured
+tests/musl/nswaitmusl.c: the timed wait, whose lateness is measured
+tests/musl/nswaitmusl.c: the console is asked again after 50 ms
+tests/musl/nswaitmusl.c: a failed fork or open is tried again after 100 ms
+tests/musl/nswaitmusl.c: the watchdog wakes every 100 ms
+tests/musl/nswaitmusl.c: the waiters are looked at every 100 ms

@@ -15,6 +15,7 @@ musl/hello manual musl startup smoke test
 musl/kvmipimusl manual load of a halted vCPU's wakes by IPI and by INIT and SIPI (rach2/sys/kvm/Readme.md)
 musl/wakemusl manual measure of the yield spin's calls and of the futex and epoll wakes beside Linux in the same QEMU (dev-log/84-locks/84-151.md)
 musl/mutexmusl manual measure of a briefly held kernel mutex, the Unix socket's receive lock, from one to four processors beside Linux in the same QEMU (dev-log/84-locks/84-165.md)
+musl/nswaitmusl manual measure of short timed waits beside namespaces made and dropped, which stops at one two seconds late (dev-log/92-apps/systemd-stops.md)
 musl/tcplatemusl manual measure of loopback TCP's timeouts under a remote desktop's traffic, with a clock on each processor, beside Linux on the same host (dev-log/92-apps/loopback-timeouts.md)
 musl/kvmmusl KVM run page and fork check, run by the native collection on the Lenovo, whose VMX no suite profile has yet
 musl/kvmslotmusl KVM memory slot check, run by the native collection on the Lenovo; its guest rows need a backend that runs guests
