@@ -18,10 +18,13 @@
 # Usage: sh tools/flow/test_nixcheck.sh [SCRIPT]
 #
 # SCRIPT is the nixcheck.sh to judge, by default the one beside this file. It
-# runs as the caller, with its paths under /run and /tmp moved to a scratch
-# directory, where programs stand in for runuser, docker and systemctl. Nix is
-# the host's own, with a coreutils in its store. Each case prints
-# `test_nixcheck: CASE: pass` or its failure, and the status is 1 after any.
+# runs as the caller, with its paths under /run and /tmp, and the files of the
+# machine that desktop reads and puts back, moved to a scratch directory, where
+# programs stand in for runuser, docker, systemctl, loginctl, getent, chown and
+# the programs that desktop is given. Nix is the host's own, with a coreutils
+# in its store, and desktop runs under unshare -rm, which needs a kernel that
+# gives an ordinary user a mount namespace. Each case prints `test_nixcheck:
+# CASE: pass` or its failure, and the status is 1 after any.
 
 script=${1:-$(dirname "$0")/nixcheck.sh}
 mkdir -p "${TMPDIR:-build/tmp}" || exit 1
