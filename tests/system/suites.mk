@@ -2035,7 +2035,7 @@ SOLE_MIB_containers = 16
 $(IMAGES_DIR)/containers-test.krffs: $(ARCH_BUILD)/utils/sbin/test/containers-probe $(RUNC_STAMP)
 $(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
     $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
-                                $(ARCH_BUILD)/utils/sbin/%-guest | preflight krffs
+                                $(ARCH_BUILD)/utils/sbin/test/%-guest | preflight krffs
 	$(MKIMAGE) $< $@ $(or $(SOLE_MIB_$*),4) 1024
 # The disk under the overlay suite's second case: an empty ext2 volume whose
 # upper layer 16 MiB lets the check fill.
