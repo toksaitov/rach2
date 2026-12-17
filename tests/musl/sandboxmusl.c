@@ -407,7 +407,7 @@ static int sandbox(void)
  * /proc/sys /proc/sys` does for a user. The exit code is 0 or 1. */
 static int user_sys_bind(void)
 {
-    char map[32];
+    char map[48];
 
     snprintf(map, sizeof(map), "%ld %ld 1\n", probe_id(1000), probe_id(1000));
     if (setgid((gid_t)probe_id(1000)) != 0 || setuid((uid_t)probe_id(1000)) != 0 ||

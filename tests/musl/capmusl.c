@@ -1013,7 +1013,7 @@ static int ambient_kept_by_user(void)
     int status;
 
     if (pid == 0) {
-        char map[32];
+        char map[48];
 
         snprintf(map, sizeof(map), "%ld %ld 1\n", probe_id(1000), probe_id(1000));
         if (setgid((gid_t)probe_id(1000)) != 0 || setuid((uid_t)probe_id(1000)) != 0 ||
@@ -1044,7 +1044,7 @@ static int ambient_kept_by_user(void)
 static int ambient_root_finds(int nnp)
 {
     int ready[2], go[2], status, ok;
-    char path[40], map[48], c = 0;
+    char path[40], map[64], c = 0;
     pid_t pid;
 
     if (pipe(ready) != 0) {

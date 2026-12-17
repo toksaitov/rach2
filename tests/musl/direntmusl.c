@@ -1061,14 +1061,33 @@ static int exec_refused(const char *path, int err)
            WEXITSTATUS(status) == 3;
 }
 
+/**
+ * Fill `a` with the Unix socket address of `path`. Returns 0, or -1 with
+ * errno ENAMETOOLONG when the path and its NUL do not fit in sun_path, so
+ * that a row never binds or connects a cut name.
+ */
+static int unix_address(struct sockaddr_un *a, const char *path)
+{
+    size_t n = strlen(path);
+
+    memset(a, 0, sizeof(*a));
+    a->sun_family = AF_UNIX;
+    if (n >= sizeof(a->sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(a->sun_path, path, n + 1);
+    return 0;
+}
+
 /** bind(2) of the socket `fd` to the path `path`. */
 static int bind_path(int fd, const char *path)
 {
     struct sockaddr_un a;
 
-    memset(&a, 0, sizeof(a));
-    a.sun_family = AF_UNIX;
-    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    if (unix_address(&a, path) != 0) {
+        return -1;
+    }
     return bind(fd, (struct sockaddr *)&a, sizeof(a));
 }
 
@@ -1077,9 +1096,9 @@ static int connect_path(int fd, const char *path)
 {
     struct sockaddr_un a;
 
-    memset(&a, 0, sizeof(a));
-    a.sun_family = AF_UNIX;
-    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    if (unix_address(&a, path) != 0) {
+        return -1;
+    }
     return connect(fd, (struct sockaddr *)&a, sizeof(a));
 }
 
@@ -1489,7 +1508,7 @@ static int synth_taken_rows(void)
  */
 static int unreadable_taken_rows(void)
 {
-    char exe[40], exe_slash[40];
+    char exe[40], exe_slash[48];
     pid_t pid;
     int status;
 
