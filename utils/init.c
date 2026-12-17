@@ -61,6 +61,8 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <net/if.h>
+#include "../rach2/sys/bootline.h"
+
 #ifdef INIT_RECOVERY
 #include "gptdisk.h"
 #endif
@@ -1824,12 +1826,11 @@ static int check_ext2_partitions(const char *only, unsigned long *left)
  * Whether the boot line has `want` as a whole token.
  *
  * A whole token and not a prefix: `rach2.ip=none` and `rach2.ip=none.x` are
- * different things. The first 511 bytes of `/proc/cmdline` are read at each
- * call, of which a boot makes a few.
+ * different things. Each call reads `/proc/cmdline` afresh.
  */
 static int boot_line_has(const char *want)
 {
-    char line[512];
+    char line[BOOT_CMDLINE_MAX];
     int fd = open("/proc/cmdline", O_RDONLY);
     ssize_t n;
     size_t wlen = strlen(want);
@@ -1861,11 +1862,11 @@ static int boot_line_has(const char *want)
 /**
  * Put in `value`, of `size` bytes, the value of the first `name=VALUE` token
  * of the boot line. Returns 1, or 0 when the line has none or its value does
- * not fit. The first 511 bytes of `/proc/cmdline` are read.
+ * not fit.
  */
 static int boot_line_value(const char *name, char *value, size_t size)
 {
-    char line[512];
+    char line[BOOT_CMDLINE_MAX];
     int fd = open("/proc/cmdline", O_RDONLY);
     ssize_t n;
     size_t nlen = strlen(name), i, len;
@@ -2136,7 +2137,7 @@ struct disk_identity {
 static int boot_disk_id(struct disk_identity *want)
 {
     static const char key[] = "rach2.boot=";
-    char line[512];
+    char line[BOOT_CMDLINE_MAX];
     int fd = open("/proc/cmdline", O_RDONLY);
     ssize_t n;
     char *at, *end;

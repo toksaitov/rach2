@@ -8,6 +8,7 @@
 #ifndef _BOOT_H_
 #define _BOOT_H_
 
+#include "bootline.h"
 #include "lib/kint.h"
 
 /* The most memory-map entries, modules, and bytes of a command line the
@@ -15,7 +16,6 @@
  * the entry says so in the log. */
 #define BOOT_MMAP_MAX           256
 #define BOOT_MODULE_MAX         8
-#define BOOT_CMDLINE_MAX        512
 #define BOOT_MODULE_CMDLINE_MAX 128
 #define BOOT_EFI_RUNTIME_MAX    32
 

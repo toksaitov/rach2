@@ -1042,25 +1042,32 @@ static void fill_tokens(char *line, unsigned len)
 
 /**
  * Check that the kernel's capture keeps every line the boot record keeps
- * whole, up to 510 bytes, and cuts a longer one at a space: the record cuts a
- * long line at 511 bytes inside a token, and the capture drops that token and
- * says so.
+ * whole, and cuts a line one byte beyond the limit at a space. The record
+ * cuts it inside a word, and the capture drops that word and says so.
  */
 static void row_cmdline_capture(void)
 {
-    char line[BOOT_CMDLINE_MAX + 100];
+    char line[KERNEL_LINE_MAX + 2];
     const char *kept;
     unsigned n;
 
-    fill_tokens(line, BOOT_CMDLINE_MAX - 2);
+    fill_tokens(line, KERNEL_LINE_MAX - 1);
     list_begin();
     tag_string(1, line);
     list_end();
     CHECK(mb2_read(mbi, &boot, &store) == 0 && kcmdline_capture(boot.cmdline) == 0 &&
               strcmp(kcmdline_get(), line) == 0,
-          "a command line of 510 bytes is captured whole");
+          "a command line one byte below the limit is captured whole");
 
-    fill_tokens(line, sizeof(line) - 1);
+    fill_tokens(line, KERNEL_LINE_MAX);
+    list_begin();
+    tag_string(1, line);
+    list_end();
+    CHECK(mb2_read(mbi, &boot, &store) == 0 && kcmdline_capture(boot.cmdline) == 0 &&
+              strcmp(kcmdline_get(), line) == 0,
+          "a command line at the limit is captured whole");
+
+    fill_tokens(line, KERNEL_LINE_MAX + 1);
     list_begin();
     tag_string(1, line);
     list_end();

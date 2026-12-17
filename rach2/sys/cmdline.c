@@ -10,9 +10,7 @@
 /* The buffer's bytes, the NUL included: one fewer than the boot record's
  * (boot.h), so that a line the record cut at its own limit, perhaps inside a
  * word, is too long here and is cut again before that word. */
-#define KCMDLINE_MAX (BOOT_CMDLINE_MAX - 1)
-
-static char kcmdline[KCMDLINE_MAX];
+static char kcmdline[KERNEL_LINE_MAX + 1];
 
 const char *kcmdline_get(void)
 {
@@ -188,7 +186,7 @@ int kcmdline_capture(const char *cmdline)
         kcmdline[0] = '\0';
         return 0;
     }
-    for (i = 0; i + 1 < KCMDLINE_MAX && cmdline[i] != '\0'; i++) {
+    for (i = 0; i < KERNEL_LINE_MAX && cmdline[i] != '\0'; i++) {
         kcmdline[i] = cmdline[i];
     }
     kcmdline[i] = '\0';

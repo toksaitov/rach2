@@ -25,6 +25,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "../../rach2/sys/bootline.h"
+
 extern char **environ;
 
 /* The record, on the root image, that names the generation to start, and the
@@ -167,7 +169,7 @@ static void restart_fault(const char *reason, const char *path, const char *faul
  */
 static void choose_record(char record[RECORD_MAX])
 {
-    char line[1024];
+    char line[BOOT_CMDLINE_MAX];
     char *word, *next;
     size_t n = read_whole("no record", "/proc/cmdline", line, sizeof(line));
 

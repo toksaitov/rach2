@@ -20,11 +20,11 @@
  * Copy the kernel command line `cmdline` into the kernel's buffer, which
  * every lookup here reads; the shared boot calls it once, early.
  *
- * The buffer holds `BOOT_CMDLINE_MAX` - 2 bytes, 510. A longer line is cut
+ * The buffer holds `KERNEL_LINE_MAX` bytes, 1022. A longer line is cut
  * before the last word that fits, unless a space ends that word, so that no
  * word is kept in part: a cut `rach2.disk=ahcix` would otherwise read as
  * `rach2.disk=ahci`. A quoted value's spaces do not end its word. A line of
- * exactly 511 bytes is cut too, since the boot record may have cut a longer
+ * exactly 1023 bytes is cut too, since the boot record may have cut a longer
  * one there. A NULL `cmdline` leaves the line empty.
  *
  * @return 1 when the line was cut, 0 when it was kept whole.
