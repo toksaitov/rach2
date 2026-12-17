@@ -382,23 +382,22 @@ class Reader:
         per = self.vol.bsize // 4
         need = (size + self.vol.bsize - 1) // self.vol.bsize
         out = {}
-
-        def walk(b, level, first):
+        # A stack, not a nested function that calls itself: such a function
+        # is a reference cycle, which would hold the image until the cyclic
+        # collector runs.
+        todo = [(ptrs[n], 0, n) for n in range(12)]
+        todo += [(ptrs[12], 1, 12), (ptrs[13], 2, 12 + per), (ptrs[14], 3, 12 + per + per * per)]
+        while todo:
+            b, level, first = todo.pop()
             if b == 0 or first >= need:
-                return
+                continue
             if level == 0:
                 out[first] = b
-                return
+                continue
             span = per ** (level - 1)
             for n, child in enumerate(struct.unpack_from("<%dI" % per, self.block(b), 0)):
-                walk(child, level - 1, first + n * span)
-
-        for n in range(12):
-            walk(ptrs[n], 0, n)
-        walk(ptrs[12], 1, 12)
-        walk(ptrs[13], 2, 12 + per)
-        walk(ptrs[14], 3, 12 + per + per * per)
-        return out
+                todo.append((child, level - 1, first + n * span))
+        return dict(sorted(out.items()))
 
     def data(self, ptrs, size):
         """The first `size` bytes of a file of few blocks with pointers
