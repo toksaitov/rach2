@@ -31,8 +31,9 @@
 # it passes when that script names it.
 # A program that runs on another machine is compiled there, by the script
 # that runs it or by hand as the Readme beside it says, against that
-# machine's libraries: MinGW's in the Debian guest, Weston's, FFmpeg's, X11's
-# and Vulkan's on Linux, the GNU root's glibc on Rach2. The host has none of
+# machine's libraries: MinGW's in the Debian guest, Weston's, FFmpeg's, X11's,
+# Vulkan's and FreeRDP's on Linux, the GNU root's glibc on Rach2, and the
+# tested system's for the user test's C project. The host has none of
 # them and no build compiles the program, so no command of the host describes
 # it; such a source passes when the script or Readme named for its directory
 # below compiles it.
@@ -161,6 +162,12 @@ guest() {
             grep -qF "$base" tests/graphics/lenovo/*.sh tests/graphics/lenovo/*.py ;;
         tests/kvm/nocopy.c|tests/kvm/bedkeep.c)
             grep -qF "$base" tests/kvm/bed-shm.sh ;;
+        tests/system/rdp/*/*.c)
+            # Built with the RDP library by rdp/Makefile, on Debian or by Nix.
+            grep -qF "/$base" rdp/Makefile ;;
+        tests/fixtures/user-test/c/*.c)
+            # Built on the tested machine by the project's own Makefile.
+            grep -qF " $base" tests/fixtures/user-test/c/Makefile ;;
         tools/lenovo/debian-ref/*.c)
             grep -qF "\`$base\` built with" tools/lenovo/debian-ref/Readme.md ;;
         *) return 1 ;;

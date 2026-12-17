@@ -2040,9 +2040,11 @@ COLLECTION_TOOLS = build/tests/cases/host/host_checks_scenario \
     $(ARCH_BUILD)/tests/cases/machine/installer-repair-fixture \
     $(WIFI_MKCPIO) $(WIFI_HWSIMRELAY) $(AUDIO_MKRESAMPLE) $(AUDIO_RESAMPLEBENCH)
 # The guest programs that the suites' rules compile, which no unit's dry run
-# reaches: the assign suite's edu, KVM's SVM entry and its Rach2 guest's init.
+# reaches: the assign suite's edu, KVM's SVM entry and its Rach2 guest's init,
+# the init of each RAM root of its own (tests/system/suites.mk) and the OOM
+# pressure case's.
 COLLECTION_GUESTS = build/tests/cases/assign/edu build/x86_64/tests/kvm/svm-entry \
-    build/tests/kvm/rach2-init
+    build/tests/kvm/rach2-init $(SOLE_GUESTS) $(ARCH_BUILD)/utils/sbin/oompressure-guest
 ifeq ($(OS),Windows_NT)
 # Native link outputs depend on the wrapper that publishes their stable paths.
 $(HOST_TOOLS) $(filter-out $(ARCH_BUILD)/tests/cases/host/image-channel-fixture \
