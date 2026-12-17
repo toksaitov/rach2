@@ -1,6 +1,8 @@
 #!/bin/sh
-# Play a generated clip, then check VLC's audio at the session's sink.
+# Play a generated clip, then check VLC's audio at the session's sink and that
+# its window keeps one size over five starts.
 set -eu
+here=$(cd "$(dirname "$0")" && pwd)
 work=
 trap '[ -z "$work" ] || rm -rf "$work"' EXIT
 trap 'exit 129' HUP
@@ -53,3 +55,35 @@ printf 'Leave full screen with F, quit VLC and type yes here.\n'
 read -r answer
 [ "$answer" = yes ]
 printf 'vlc-proof: video, seek, subtitles and restart observed\n'
+
+# A window that keeps its size here once grew by 120 pixels at each start.
+printf 'VLC now opens five times. Each time, move the pointer over the picture,\n'
+printf 'check that the bar and its buttons are on the screen, and quit with Ctrl+Q\n'
+printf 'without resizing the window.\n'
+first=
+n=0
+while [ "$n" -lt 5 ]; do
+    n=$((n + 1))
+    vlc "$work/proof.mkv" > /dev/null 2>&1 &
+    wait "$!" || :
+    size=$(python3 -I "$here/geometry.py" --print) || {
+        echo "vlc-proof: VLC saved no size of its window at start $n" >&2
+        exit 1
+    }
+    window=${size% *}
+    screen=${size#* }
+    printf 'vlc-proof: start %d left the window at %s on a %s screen\n' "$n" "$window" "$screen"
+    if [ "${window%x*}" -gt "${screen%x*}" ] || [ "${window#*x}" -gt "${screen#*x}" ]; then
+        echo "vlc-proof: the window, $window, is larger than its screen, $screen" >&2
+        exit 1
+    fi
+    [ -n "$first" ] || first=$window
+    if [ "$window" != "$first" ]; then
+        echo "vlc-proof: the window was $first after the first start and $window after start $n" >&2
+        exit 1
+    fi
+done
+printf 'Type yes if the bar and its buttons were on the screen each time.\n'
+read -r answer
+[ "$answer" = yes ]
+printf 'vlc-proof: five starts kept the window at %s\n' "$first"
