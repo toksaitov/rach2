@@ -1,0 +1,1125 @@
+{
+  "schema_version": 1,
+  "family_id": "guest.tcploop",
+  "summary": "TCP over the loopback under a remote desktop's traffic, judged by the kernel's counts of what it sent again, run as two processes on Rach2",
+  "cases": [
+    {
+      "case_id": "guest.tcploop.desktop",
+      "behavior": "Three loopback TCP connections of 60 s each carry a remote desktop's traffic between two processes: a key of 16 bytes every 100 to 200 ms, each answered at once, and an acknowledgement of 16 bytes for each picture, beside pictures of 10 to 60 KiB 30 times a second for two seconds and a pause of one; every key is answered, the loopback drops nothing, and no end of any connection counts a retransmission timeout. Segments sent again and the answer times are printed and not judged",
+      "units": [
+        "tcploop",
+        "musl/tcplatemusl",
+        "network/tcp/tcp.c",
+        "network/ip/ip.c"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "-c",
+          "4",
+          "-g",
+          "50"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcplatemusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the server process is reaped, killed first when a connection failed, and every socket and the pipe between the two close at exit"
+      },
+      "assertions": [
+        {
+          "assertion_id": "answers",
+          "checks": "every connection opens and runs to its end, the server process exits 0, and every key written is answered",
+          "source": "program"
+        },
+        {
+          "assertion_id": "lost-nothing",
+          "checks": "the loopback drops nothing: the drops of /proc/net/softnet_stat and lo's receive and transmit drops in /proc/net/dev do not grow",
+          "source": "program"
+        },
+        {
+          "assertion_id": "no-timeout",
+          "checks": "no end of any connection counts a retransmission timeout in TCP_INFO's tcpi_total_rto, the count TCPTimeouts sums, as Linux counts none under the same load",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "transfer": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 671088640,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcplatemusl",
+          "node": "tests/musl/tcplatemusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "guest.tcploop.noacks",
+      "behavior": "Three loopback TCP connections of 60 s each carry a remote desktop's traffic between two processes: a key of 16 bytes every 100 to 200 ms, each answered at once, and an acknowledgement of 16 bytes for each picture, beside pictures of 10 to 60 KiB 30 times a second for two seconds and a pause of one; every key is answered, the loopback drops nothing, and no end of any connection counts a retransmission timeout. Segments sent again and the answer times are printed and not judged",
+      "units": [
+        "tcploop",
+        "musl/tcplatemusl",
+        "network/tcp/tcp.c",
+        "network/ip/ip.c"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "-c",
+          "4",
+          "-A",
+          "0",
+          "-g",
+          "50"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcplatemusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the server process is reaped, killed first when a connection failed, and every socket and the pipe between the two close at exit"
+      },
+      "assertions": [
+        {
+          "assertion_id": "answers",
+          "checks": "every connection opens and runs to its end, the server process exits 0, and every key written is answered",
+          "source": "program"
+        },
+        {
+          "assertion_id": "lost-nothing",
+          "checks": "the loopback drops nothing: the drops of /proc/net/softnet_stat and lo's receive and transmit drops in /proc/net/dev do not grow",
+          "source": "program"
+        },
+        {
+          "assertion_id": "no-timeout",
+          "checks": "no end of any connection counts a retransmission timeout in TCP_INFO's tcpi_total_rto, the count TCPTimeouts sums, as Linux counts none under the same load",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "transfer": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 671088640,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcplatemusl",
+          "node": "tests/musl/tcplatemusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "guest.tcploop.quiet",
+      "behavior": "Three loopback TCP connections of 60 s each carry a remote desktop's traffic between two processes: a key of 16 bytes every 100 to 200 ms, each answered at once, and an acknowledgement of 16 bytes for each picture, beside pictures of 10 to 60 KiB 30 times a second for two seconds and a pause of one; every key is answered, the loopback drops nothing, and no end of any connection counts a retransmission timeout. Segments sent again and the answer times are printed and not judged",
+      "units": [
+        "tcploop",
+        "musl/tcplatemusl",
+        "network/tcp/tcp.c",
+        "network/ip/ip.c"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "-c",
+          "4",
+          "-p",
+          "0",
+          "-g",
+          "50"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcplatemusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the server process is reaped, killed first when a connection failed, and every socket and the pipe between the two close at exit"
+      },
+      "assertions": [
+        {
+          "assertion_id": "answers",
+          "checks": "every connection opens and runs to its end, the server process exits 0, and every key written is answered",
+          "source": "program"
+        },
+        {
+          "assertion_id": "lost-nothing",
+          "checks": "the loopback drops nothing: the drops of /proc/net/softnet_stat and lo's receive and transmit drops in /proc/net/dev do not grow",
+          "source": "program"
+        },
+        {
+          "assertion_id": "no-timeout",
+          "checks": "no end of any connection counts a retransmission timeout in TCP_INFO's tcpi_total_rto, the count TCPTimeouts sums, as Linux counts none under the same load",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "transfer": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 671088640,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcplatemusl",
+          "node": "tests/musl/tcplatemusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "guest.tcploop.nagle",
+      "behavior": "Three loopback TCP connections of 60 s each carry a remote desktop's traffic between two processes: a key of 16 bytes every 100 to 200 ms, each answered at once, and an acknowledgement of 16 bytes for each picture, beside pictures of 10 to 60 KiB 30 times a second for two seconds and a pause of one; every key is answered, the loopback drops nothing, and no end of any connection counts a retransmission timeout. Segments sent again and the answer times are printed and not judged",
+      "units": [
+        "tcploop",
+        "musl/tcplatemusl",
+        "network/tcp/tcp.c",
+        "network/ip/ip.c"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "-c",
+          "4",
+          "-n",
+          "0",
+          "-g",
+          "50"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcplatemusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the server process is reaped, killed first when a connection failed, and every socket and the pipe between the two close at exit"
+      },
+      "assertions": [
+        {
+          "assertion_id": "answers",
+          "checks": "every connection opens and runs to its end, the server process exits 0, and every key written is answered",
+          "source": "program"
+        },
+        {
+          "assertion_id": "lost-nothing",
+          "checks": "the loopback drops nothing: the drops of /proc/net/softnet_stat and lo's receive and transmit drops in /proc/net/dev do not grow",
+          "source": "program"
+        },
+        {
+          "assertion_id": "no-timeout",
+          "checks": "no end of any connection counts a retransmission timeout in TCP_INFO's tcpi_total_rto, the count TCPTimeouts sums, as Linux counts none under the same load",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "transfer": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 671088640,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcplatemusl",
+          "node": "tests/musl/tcplatemusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "guest.tcploop.small",
+      "behavior": "Three loopback TCP connections of 60 s each carry a remote desktop's traffic between two processes: a key of 16 bytes every 100 to 200 ms, each answered at once, and an acknowledgement of 16 bytes for each picture, beside pictures of 10 to 60 KiB 30 times a second for two seconds and a pause of one; every key is answered, the loopback drops nothing, and no end of any connection counts a retransmission timeout. Segments sent again and the answer times are printed and not judged",
+      "units": [
+        "tcploop",
+        "musl/tcplatemusl",
+        "network/tcp/tcp.c",
+        "network/ip/ip.c"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "-c",
+          "4",
+          "-b",
+          "1:8",
+          "-g",
+          "50"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcplatemusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the server process is reaped, killed first when a connection failed, and every socket and the pipe between the two close at exit"
+      },
+      "assertions": [
+        {
+          "assertion_id": "answers",
+          "checks": "every connection opens and runs to its end, the server process exits 0, and every key written is answered",
+          "source": "program"
+        },
+        {
+          "assertion_id": "lost-nothing",
+          "checks": "the loopback drops nothing: the drops of /proc/net/softnet_stat and lo's receive and transmit drops in /proc/net/dev do not grow",
+          "source": "program"
+        },
+        {
+          "assertion_id": "no-timeout",
+          "checks": "no end of any connection counts a retransmission timeout in TCP_INFO's tcpi_total_rto, the count TCPTimeouts sums, as Linux counts none under the same load",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "transfer": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 671088640,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcplatemusl",
+          "node": "tests/musl/tcplatemusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "guest.tcploop.large",
+      "behavior": "Three loopback TCP connections of 60 s each carry a remote desktop's traffic between two processes: a key of 16 bytes every 100 to 200 ms, each answered at once, and an acknowledgement of 16 bytes for each picture, beside pictures of 10 to 60 KiB 30 times a second for two seconds and a pause of one; every key is answered, the loopback drops nothing, and no end of any connection counts a retransmission timeout. Segments sent again and the answer times are printed and not judged",
+      "units": [
+        "tcploop",
+        "musl/tcplatemusl",
+        "network/tcp/tcp.c",
+        "network/ip/ip.c"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "-c",
+          "4",
+          "-b",
+          "56:64",
+          "-g",
+          "50"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcplatemusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the server process is reaped, killed first when a connection failed, and every socket and the pipe between the two close at exit"
+      },
+      "assertions": [
+        {
+          "assertion_id": "answers",
+          "checks": "every connection opens and runs to its end, the server process exits 0, and every key written is answered",
+          "source": "program"
+        },
+        {
+          "assertion_id": "lost-nothing",
+          "checks": "the loopback drops nothing: the drops of /proc/net/softnet_stat and lo's receive and transmit drops in /proc/net/dev do not grow",
+          "source": "program"
+        },
+        {
+          "assertion_id": "no-timeout",
+          "checks": "no end of any connection counts a retransmission timeout in TCP_INFO's tcpi_total_rto, the count TCPTimeouts sums, as Linux counts none under the same load",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "transfer": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 671088640,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcplatemusl",
+          "node": "tests/musl/tcplatemusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "guest.tcploop.probing",
+      "behavior": "Three loopback TCP connections of 60 s each carry a remote desktop's traffic between two processes: a key of 16 bytes every 100 to 200 ms, each answered at once, and an acknowledgement of 16 bytes for each picture, beside pictures of 10 to 60 KiB 30 times a second for two seconds and a pause of one; every key is answered, the loopback drops nothing, and no end of any connection counts a retransmission timeout. Segments sent again and the answer times are printed and not judged",
+      "units": [
+        "tcploop",
+        "musl/tcplatemusl",
+        "network/tcp/tcp.c",
+        "network/ip/ip.c"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "-c",
+          "4",
+          "-m",
+          "1",
+          "-g",
+          "50"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcplatemusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the server process is reaped, killed first when a connection failed, and every socket and the pipe between the two close at exit"
+      },
+      "assertions": [
+        {
+          "assertion_id": "answers",
+          "checks": "every connection opens and runs to its end, the server process exits 0, and every key written is answered",
+          "source": "program"
+        },
+        {
+          "assertion_id": "lost-nothing",
+          "checks": "the loopback drops nothing: the drops of /proc/net/softnet_stat and lo's receive and transmit drops in /proc/net/dev do not grow",
+          "source": "program"
+        },
+        {
+          "assertion_id": "no-timeout",
+          "checks": "no end of any connection counts a retransmission timeout in TCP_INFO's tcpi_total_rto, the count TCPTimeouts sums, as Linux counts none under the same load",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "transfer": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 671088640,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcplatemusl",
+          "node": "tests/musl/tcplatemusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "guest.tcploop.slowreader",
+      "behavior": "Three loopback TCP connections of 60 s each carry a remote desktop's traffic between two processes: a key of 16 bytes every 100 to 200 ms, each answered at once, and an acknowledgement of 16 bytes for each picture, beside pictures of 10 to 60 KiB 30 times a second for two seconds and a pause of one; every key is answered, the loopback drops nothing, and no end of any connection counts a retransmission timeout. Segments sent again and the answer times are printed and not judged",
+      "units": [
+        "tcploop",
+        "musl/tcplatemusl",
+        "network/tcp/tcp.c",
+        "network/ip/ip.c"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "-c",
+          "4",
+          "-d",
+          "40",
+          "-g",
+          "50"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcplatemusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the server process is reaped, killed first when a connection failed, and every socket and the pipe between the two close at exit"
+      },
+      "assertions": [
+        {
+          "assertion_id": "answers",
+          "checks": "every connection opens and runs to its end, the server process exits 0, and every key written is answered",
+          "source": "program"
+        },
+        {
+          "assertion_id": "lost-nothing",
+          "checks": "the loopback drops nothing: the drops of /proc/net/softnet_stat and lo's receive and transmit drops in /proc/net/dev do not grow",
+          "source": "program"
+        },
+        {
+          "assertion_id": "no-timeout",
+          "checks": "no end of any connection counts a retransmission timeout in TCP_INFO's tcpi_total_rto, the count TCPTimeouts sums, as Linux counts none under the same load",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          },
+          "transfer": {
+            "floor_us": 1000000,
+            "initial_us": 300000000,
+            "ceiling_us": 900000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 671088640,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcplatemusl",
+          "node": "tests/musl/tcplatemusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    }
+  ]
+}

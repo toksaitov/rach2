@@ -1,0 +1,89 @@
+lginit: cpus 4
+tcplate: 4 connections of 60 s, pictures on of 10 to 60 KiB at 30 a second for 2000 ms then a pause of 1000 ms, keys every 100 to 200 ms, answers of 64 bytes, pictures acknowledged no, 0 ms to read a picture, TCP_NODELAY on, tcp_mtu_probing 0, a clock's wake late by 50 ms printed
+tcplate: clock 2: woke 55 ms late from a sleep begun at 7.818 s of the run
+tcplate: clock 1: woke 53 ms late from a sleep begun at 7.819 s of the run
+tcplate: clock 2: woke 100 ms late from a sleep begun at 11.989 s of the run
+tcplate: clock 1: woke 99 ms late from a sleep begun at 11.990 s of the run
+tcplate: clock 0: woke 97 ms late from a sleep begun at 11.992 s of the run
+tcplate: clock 3: woke 102 ms late from a sleep begun at 11.987 s of the run
+tcplate: clock 2: woke 68 ms late from a sleep begun at 23.388 s of the run
+tcplate: clock 0: woke 66 ms late from a sleep begun at 23.393 s of the run
+tcplate: clock 3: woke 68 ms late from a sleep begun at 23.393 s of the run
+tcplate: conn 1: server: rto 209000 us, ato 40000 us, rtt 8087 us, mss 65483 sent 536 received, cwnd 10, segments sent again 0, timeouts 0
+tcplate: conn 1: client: rto 201000 us, ato 40000 us, rtt 231 us, mss 32768 sent 61456 received, cwnd 10, segments sent again 0, timeouts 0
+tcplate: conn 1: keys 406, answered 406, late 0; answer median 254 us, 95th 722 us, most 5883 us; 1197 pictures, 42824112 bytes received
+tcplate: conn 1: counts: Ip.InReceives +2865 Ip.InDelivers +2865 Ip.OutRequests +2865 Ip.OutTransmits +2865 Tcp.ActiveOpens +1 Tcp.PassiveOpens +1 Tcp.InSegs +2865 Tcp.OutSegs +2865
+tcplate: conn 1: counts: TcpExt.TW +1 TcpExt.DelayedACKs +23 TcpExt.TCPHPHits +412 TcpExt.TCPPureAcks +416 TcpExt.TCPHPAcks +847 TcpExt.TCPRcvCoalesce +1 TcpExt.TCPOrigDataSent +2011 TcpExt.TCPDelivered +2012
+tcplate: conn 1: counts: IpExt.InOctets +42979604 IpExt.OutOctets +42979604 IpExt.InNoECTPkts +2865 lo.rx_packets +2865 lo.tx_packets +2865 softnet.time_squeeze +1
+tcplate: clock 2: woke 371 ms late from a sleep begun at 87.384 s of the run
+tcplate: clock 3: woke 490 ms late from a sleep begun at 87.467 s of the run
+tcplate: clock 0: woke 691 ms late from a sleep begun at 87.384 s of the run
+tcplate: clock 3: woke 192 ms late from a sleep begun at 88.297 s of the run
+tcplate: clock 0: woke 86 ms late from a sleep begun at 88.501 s of the run
+tcplate: conn 2: server: timeouts 0, segments sent again 1, counted between 88.294 and 88.609 s of the run
+tcplate: conn 2: server: timeouts 1, segments sent again 2, counted between 88.609 and 89.190 s of the run
+tcplate: clock 1: woke 1295 ms late from a sleep begun at 87.417 s of the run
+tcplate: clock 3: woke 359 ms late from a sleep begun at 88.861 s of the run
+tcplate: clock 0: woke 250 ms late from a sleep begun at 89.168 s of the run
+tcplate: clock 0: woke 215 ms late from a sleep begun at 91.255 s of the run
+tcplate: clock 2: woke 2245 ms late from a sleep begun at 88.183 s of the run
+tcplate: clock 1: woke 315 ms late from a sleep begun at 89.704 s of the run
+tcplate: conn 2: server: timeouts 2, segments sent again 4, counted between 89.441 and 90.739 s of the run
+tcplate: clock 3: woke 469 ms late from a sleep begun at 91.135 s of the run
+tcplate: clock 0: woke 176 ms late from a sleep begun at 91.747 s of the run
+tcplate: clock 3: woke 63 ms late from a sleep begun at 92.452 s of the run
+tcplate: clock 1: woke 90 ms late from a sleep begun at 92.434 s of the run
+tcplate: clock 0: woke 175 ms late from a sleep begun at 92.453 s of the run
+tcplate: clock 3: woke 79 ms late from a sleep begun at 92.638 s of the run
+tcplate: clock 0: woke 70 ms late from a sleep begun at 92.740 s of the run
+tcplate: clock 1: woke 74 ms late from a sleep begun at 92.737 s of the run
+tcplate: clock 3: woke 171 ms late from a sleep begun at 92.744 s of the run
+tcplate: clock 1: woke 82 ms late from a sleep begun at 92.833 s of the run
+tcplate: clock 2: woke 1081 ms late from a sleep begun at 92.134 s of the run
+tcplate: clock 0: woke 387 ms late from a sleep begun at 92.832 s of the run
+tcplate: conn 2: server: rto 211000 us, ato 40000 us, rtt 10046 us, mss 65483 sent 536 received, cwnd 20, segments sent again 4, timeouts 2
+tcplate: conn 2: client: rto 201000 us, ato 40000 us, rtt 199 us, mss 32768 sent 61456 received, cwnd 20, segments sent again 0, timeouts 0
+tcplate: conn 2: keys 394, answered 394, late 10; answer median 261 us, 95th 1758 us, most 3608287 us; 1090 pictures, 39139136 bytes received
+tcplate: conn 2: counts: Ip.InReceives +2650 Ip.InDelivers +2650 Ip.OutRequests +2650 Ip.OutTransmits +2650 Tcp.ActiveOpens +1 Tcp.PassiveOpens +1 Tcp.InSegs +2650 Tcp.OutSegs +2646
+tcplate: conn 2: counts: Tcp.RetransSegs +4 TcpExt.TW +1 TcpExt.PAWSOldAck +1 TcpExt.DelayedACKs +28 TcpExt.DelayedACKLocked +2 TcpExt.DelayedACKLost +4 TcpExt.TCPHPHits +388 TcpExt.TCPPureAcks +380
+tcplate: conn 2: counts: TcpExt.TCPHPAcks +768 TcpExt.TCPLossUndo +2 TcpExt.TCPTimeouts +2 TcpExt.TCPLossProbes +2 TcpExt.TCPDSACKOldSent +4 TcpExt.TCPDSACKRecv +3 TcpExt.TCPSackShiftFallback +1 TcpExt.TCPRcvCoalesce +18
+tcplate: conn 2: counts: TcpExt.TCPOrigDataSent +1852 TcpExt.TCPDelivered +1855 TcpExt.TcpTimeoutRehash +2 TcpExt.TCPDSACKRecvSegs +3 IpExt.InOctets +39390060 IpExt.OutOctets +39390060 IpExt.InNoECTPkts +2650 lo.rx_packets +2650
+tcplate: conn 2: counts: lo.tx_packets +2650 softnet.time_squeeze +22
+tcplate: clock 0: woke 127 ms late from a sleep begun at 164.369 s of the run
+tcplate: clock 0: woke 680 ms late from a sleep begun at 165.178 s of the run
+tcplate: clock 0: woke 178 ms late from a sleep begun at 166.089 s of the run
+tcplate: clock 1: woke 246 ms late from a sleep begun at 164.515 s of the run
+tcplate: clock 1: woke 292 ms late from a sleep begun at 169.046 s of the run
+tcplate: clock 2: woke 150 ms late from a sleep begun at 164.475 s of the run
+tcplate: clock 3: woke 433 ms late from a sleep begun at 164.441 s of the run
+tcplate: conn 3: client: timeouts 0, segments sent again 1, counted between 167.661 and 167.756 s of the run
+tcplate: clock 0: woke 1340 ms late from a sleep begun at 168.263 s of the run
+tcplate: conn 3: server: rto 210000 us, ato 40000 us, rtt 9444 us, mss 65483 sent 536 received, cwnd 16, segments sent again 0, timeouts 0
+tcplate: conn 3: client: rto 201000 us, ato 40000 us, rtt 236 us, mss 32768 sent 61456 received, cwnd 14, segments sent again 1, timeouts 0
+tcplate: conn 3: keys 405, answered 405, late 3; answer median 229 us, 95th 711 us, most 1953684 us; 1097 pictures, 39739168 bytes received
+tcplate: conn 3: counts: Ip.InReceives +2716 Ip.InDelivers +2716 Ip.OutRequests +2716 Ip.OutTransmits +2716 Tcp.ActiveOpens +1 Tcp.PassiveOpens +1 Tcp.InSegs +2716 Tcp.OutSegs +2715
+tcplate: conn 3: counts: Tcp.RetransSegs +1 TcpExt.TW +1 TcpExt.DelayedACKs +24 TcpExt.DelayedACKLocked +1 TcpExt.DelayedACKLost +1 TcpExt.TCPHPHits +428 TcpExt.TCPPureAcks +395 TcpExt.TCPHPAcks +806
+tcplate: conn 3: counts: TcpExt.TCPLossProbes +1 TcpExt.TCPDSACKOldSent +1 TcpExt.TCPDSACKRecv +1 TcpExt.TCPRcvCoalesce +10 TcpExt.TCPOrigDataSent +1910 TcpExt.TCPDelivered +1912 TcpExt.TCPDSACKRecvSegs +1 IpExt.InOctets +39886924
+tcplate: conn 3: counts: IpExt.OutOctets +39886924 IpExt.InNoECTPkts +2716 lo.rx_packets +2716 lo.tx_packets +2716 softnet.time_squeeze +10
+tcplate: clock 3: woke 51 ms late from a sleep begun at 231.522 s of the run
+tcplate: clock 1: woke 59 ms late from a sleep begun at 231.516 s of the run
+tcplate: clock 2: woke 62 ms late from a sleep begun at 231.516 s of the run
+tcplate: conn 4: server: rto 210000 us, ato 40000 us, rtt 9101 us, mss 65483 sent 536 received, cwnd 10, segments sent again 0, timeouts 0
+tcplate: conn 4: client: rto 201000 us, ato 40000 us, rtt 234 us, mss 32768 sent 55312 received, cwnd 10, segments sent again 0, timeouts 0
+tcplate: conn 4: keys 401, answered 401, late 0; answer median 226 us, 95th 598 us, most 11574 us; 1199 pictures, 43518016 bytes received
+tcplate: conn 4: counts: Ip.InReceives +2859 Ip.InDelivers +2859 Ip.OutRequests +2859 Ip.OutTransmits +2859 Tcp.ActiveOpens +1 Tcp.PassiveOpens +1 Tcp.InSegs +2859 Tcp.OutSegs +2859
+tcplate: conn 4: counts: TcpExt.TW +1 TcpExt.DelayedACKs +21 TcpExt.TCPHPHits +406 TcpExt.TCPPureAcks +434 TcpExt.TCPHPAcks +818 TcpExt.TCPOrigDataSent +2007 TcpExt.TCPDelivered +2008 IpExt.InOctets +43673116
+tcplate: conn 4: counts: IpExt.OutOctets +43673116 IpExt.InNoECTPkts +2859 lo.rx_packets +2859 lo.tx_packets +2859 softnet.time_squeeze +7
+tcplate: clock 0: 11296 wakes, 14 later than 50 ms, the latest 1340 ms late
+tcplate: clock 1: 11291 wakes, 10 later than 50 ms, the latest 1295 ms late
+tcplate: clock 2: 11281 wakes, 8 later than 50 ms, the latest 2245 ms late
+tcplate: clock 3: 11298 wakes, 11 later than 50 ms, the latest 490 ms late
+tcplate: run: counts: Ip.InReceives +11090 Ip.InDelivers +11090 Ip.OutRequests +11090 Ip.OutTransmits +11090 Tcp.ActiveOpens +4 Tcp.PassiveOpens +4 Tcp.InSegs +11090 Tcp.OutSegs +11085
+tcplate: run: counts: Tcp.RetransSegs +5 TcpExt.TW +4 TcpExt.PAWSOldAck +1 TcpExt.DelayedACKs +96 TcpExt.DelayedACKLocked +3 TcpExt.DelayedACKLost +5 TcpExt.TCPHPHits +1634 TcpExt.TCPPureAcks +1625
+tcplate: run: counts: TcpExt.TCPHPAcks +3239 TcpExt.TCPLossUndo +2 TcpExt.TCPTimeouts +2 TcpExt.TCPLossProbes +3 TcpExt.TCPDSACKOldSent +5 TcpExt.TCPDSACKRecv +4 TcpExt.TCPSackShiftFallback +1 TcpExt.TCPRcvCoalesce +29
+tcplate: run: counts: TcpExt.TCPOrigDataSent +7780 TcpExt.TCPDelivered +7787 TcpExt.TcpTimeoutRehash +2 TcpExt.TCPDSACKRecvSegs +4 IpExt.InOctets +165929704 IpExt.OutOctets +165929704 IpExt.InNoECTPkts +11090 lo.rx_packets +11090
+tcplate: run: counts: lo.tx_packets +11090 softnet.time_squeeze +40
+tcplate: run: the connections' own counts: segments sent again 5, timeouts 2; the machine's: RetransSegs +5, TCPTimeouts +2, loopback drops +0
+TCPLATE FAIL: 0 keys unanswered, 0 dropped, 2 timeouts
+lginit: exit 1
+[  241.168064] reboot: Power down

@@ -81,6 +81,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6192, #6309: a nine-minute `nix profile upgrade` stall and one `Truncated tar archive detected` were not traced. A stalled download is now given up after 30 s (0faaebbe5) and asked for again (c0e9411e8).
 * #6342: a QEMU started outside `tests/run`, by `make` or by hand, still runs its main loop on io_uring and may outlast a machine's power-off (`tools/etude/Readme.md`, `upstream.md`).
 * #6200: the guest's stalls of 1 to 11 s on WSL lie below WSL, and `wtype`'s Return and Escape reach no program of the desktop.
+* #6413: Rach2 has no tail loss probe, so a loopback connection whose guest the host stopped counts a retransmission timeout and sets its window to one segment, where Linux sends a probe; and in the same stalls of the host Rach2's guests' clocks woke 150 ms or more late three times as often as Linux's (`loopback-timeouts.md`).
 * #6070: Zoom, OBS, the browsers and the games stay on the GNU root; no task brings them to the new system.
 * `upstream.md`: the 35 faults of other projects, with what Rach2 works around, among them autologin's keyring prompt that leaves Claude Desktop blank (#6110), the RDP drives' race window and Prism's first-start language.
 * #6366: the rule walk of a route for traffic this machine sends has no source, so a rule `from PREFIX` never chooses the table for a socket bound to an address in the prefix, where Linux's walk takes the bound address; the walk for forwarded traffic has its source.
