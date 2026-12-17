@@ -16,7 +16,10 @@
  * gives the lock back cannot take it again ahead of a waiter, and a
  * trylock fails while any waits. Under a hypervisor that may preempt the
  * guest's processors, waiters instead take the free lock by test-and-set,
- * in no order, as Linux's guest without paravirtual spin locks does.
+ * in no order, as Linux's guest without paravirtual spin locks does, and
+ * one that has waited long claims it, which the others then leave to it,
+ * so that holders that take it again at once cannot pass a waiter over for
+ * long.
  *
  * A subsystem that every processor enters on its ticks, faults and
  * allocations has one of these over its data, taken with interrupts off,
