@@ -796,7 +796,8 @@ class Release:
     def selection(self):
         """All that a release may change of what the machine has selected, read
         on the GNU root or on recovery: the image's records, its health and its
-        release, the pins, the system profile and the files beside the image."""
+        release, the pins, the system profile and the files beside the image, but
+        for those of a copy under way."""
         said = self.ask(
             "m=; grep -q ' /data ' /proc/mounts || { mkdir -p /data && "
             "mount -t ext2 -o ro /dev/disk[0-9]*p5 /data && m=1; }; "
@@ -805,7 +806,7 @@ class Release:
             "for f in /mnt/i/etc/rach2/generation* /mnt/i/etc/rach2/health /mnt/i/etc/rach2/release; "
             "do echo \"$f:\"; cat $f; done; umount /mnt/i; loopctl detach 3; "
             "for l in /data/nix/var/nix/gcroots/rach2/* /data/nix/var/nix/profiles/system*; "
-            "do echo \"$l $(readlink $l)\"; done; ls -A /data/nixos | grep -vx stage; "
+            "do echo \"$l $(readlink $l)\"; done; ls -A /data/nixos | grep -vxE 'stage|damaged'; "
             "[ -z \"$m\" ] || umount /data")
         if not said or "/etc/rach2/generation:" not in said:
             raise Failed("the selection does not read: " + str(said))
