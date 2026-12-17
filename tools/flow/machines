@@ -99,6 +99,13 @@ lenovo netconsole 6666
 # may boot it as it needs, leaves nothing at /data/nix or /data/nixos, and can
 # run again, since a release that starts the step anew runs it again.
 lenovo system nixos
+# The demo, the older GNU root on the Lenovo's partition 3 that the owner keeps
+# in its menu, starts from the fallback slot, with the kernel of e8df5a1c38
+# (dev-log/fixups/2026-12-14-demo.md). With this line, which names that
+# kernel's SHA-256, the release leaves both alone: it installs the new system
+# from recovery and leaves the GNU root out, as release.sh's header says.
+# Without it the release installs the GNU root on partition 3 first.
+lenovo beside 59c43f9cde2217bbdf5efa370be52bc0bfc9362a3bba506487e1f4f076b93034
 lenovo system-modules nix/system/lenovo.nix nix/system/owner.nix
 lenovo system-programs blender chatgpt claude-desktop clion code docker firefox idea libreoffice pip3 prismlauncher rach2-game rdp-cred rider slack steam tailscale telegram-desktop unityhub vlc with-java25 with-java8
 lenovo system-units containerd.service desktop-front.service docker.service rdpd.service tailscaled.service
