@@ -1098,25 +1098,54 @@ full()
     done
 }
 
+# built_whole: succeed when the worktree holds each file the build fetches,
+# with the digest the build's list gives it, and the native cases' payload
+# unpacked with its digest file.
+built_whole()
+{
+    [ -f "$files/release.sha256" ] || return 1
+    for f in rach2/kernel rach2-recovery/kernel utils/sbin/bootctl "$RECOVERY_IMAGE" $payload $nixfiles; do
+        [ -n "$(digest "$f")" ] &&
+            [ "$(shasum -a 256 "$files/../$f" 2> /dev/null | cut -d ' ' -f 1)" = "$(digest "$f")" ] || return 1
+    done
+    [ "$(gzip -dc "$files/os-real-gnu.ext2.gz" 2> /dev/null | shasum -a 256 | cut -d ' ' -f 1)" = \
+        "$(digest images/os-real-gnu.ext2)" ] || return 1
+    [ -z "$payload" ] || {
+        [ "$(cat "$files/../$payload.sha256" 2> /dev/null)" = "$(digest "$payload")" ] &&
+            grep -q "\"archive_sha256\":\"$(digest "$payload")\"" \
+                "$files/../tests/native/prepared/prepared.json" 2> /dev/null
+    }
+}
+
 # build: build SHA for the Lenovo on the testing host and fetch the results.
 build()
 {
     net git -C "$repo" fetch -q origin || later "the fetch failed"
     git -C "$repo" merge-base --is-ancestor refs/remotes/origin/master "$sha" ||
         fail build "$sha does not contain origin/master, so master cannot move to it"
-    wt_new "$state/wt" "$sha" || later "no new worktree of $sha in $state/wt"
-    cd "$state/wt" || fail build "no worktree"
     native='' payload=''
     if has lenovo; then
         native="ARCH=x86_64 make -j16 native-assets &&"
         payload=tests/native/prepared.tar.gz
     fi
-    nixos='' nixfiles=''
+    nixfiles=''
     if new_system; then
         nixfiles='images/nixos.system images/nixos.closure images/nixos.registration images/nixos.image images/nixos-root.ext2.gz'
         [ -z "$(setting lenovo system-tools)" ] || nixfiles="$nixfiles images/nixos.checks"
-        nixos=$(nix_release)
     fi
+    # A rerun of the same commit whose worktree already holds the build's
+    # files, each with the digest the build listed, takes them as they are.
+    if [ "$(git -C "$state/wt" rev-parse HEAD 2> /dev/null)" = "$sha" ] && built_whole; then
+        cd "$state/wt" || fail build "no worktree"
+        say "build: the worktree holds the whole build of $sha; no new build or fetch"
+        mark build "kernel $(digest rach2/kernel) root $(digest images/os-real-gnu.ext2)"
+        ! new_system || keep_steps
+        return 0
+    fi
+    wt_new "$state/wt" "$sha" || later "no new worktree of $sha in $state/wt"
+    cd "$state/wt" || fail build "no worktree"
+    nixos=''
+    ! new_system || nixos=$(nix_release)
     # The manifest stages the WAD as an optional file, so a root built
     # without it has no game; the root is read to be sure.
     staged="{ ( . tools/setup/e2fsprogs_path.sh &&
