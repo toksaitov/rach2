@@ -214,6 +214,24 @@ let
         ''
     );
 
+  # The GNU root's labwc settings with the four workspaces named by their
+  # numbers, which the panel's pager shows on its buttons: the names labwc
+  # gives, Workspace 1 to Workspace 4, leave the panel no room at 1366x768.
+  # The GNU root's own rc.xml counts among the former defaults, so a home that
+  # an earlier generation gave it takes this one. A change of the GNU root's
+  # rc.xml lists the digest of this one in its rc.xml.former too.
+  labwcConfig = pkgs.runCommand "rach2-xfce-labwc" { } ''
+    mkdir -p $out
+    sed 's|^  <desktops number="4"/>$|  <desktops number="4">\n    <names>\n      <name>1</name>\n      <name>2</name>\n      <name>3</name>\n      <name>4</name>\n    </names>\n  </desktops>|' \
+        ${defaults + "/labwc/rc.xml"} > $out/rc.xml
+    grep -q '^      <name>4</name>$' $out/rc.xml
+    {
+        cat ${defaults + "/labwc/rc.xml.former"}
+        sum=$(sha256sum < ${defaults + "/labwc/rc.xml"})
+        echo "''${sum%% *} the GNU root's, with labwc's names of the workspaces"
+    } > $out/rc.xml.former
+  '';
+
   # What comes first in the session's XDG_DATA_DIRS: menu entries marked
   # hidden, each of which takes the place of a package's by its id. The
   # system has no mail reader. Xfce's settings of the keyboard, the mouse and
@@ -490,8 +508,8 @@ in
         };
 
         environment.etc = {
-          "xdg/rach2-xfce/labwc/rc.xml".source = defaults + "/labwc/rc.xml";
-          "xdg/rach2-xfce/labwc/rc.xml.former".source = defaults + "/labwc/rc.xml.former";
+          "xdg/rach2-xfce/labwc/rc.xml".source = labwcConfig + "/rc.xml";
+          "xdg/rach2-xfce/labwc/rc.xml.former".source = labwcConfig + "/rc.xml.former";
           "xdg/rach2-xfce/labwc/environment".source = defaults + "/labwc/environment";
           "xdg/rach2-xfce/labwc/autostart".source = defaults + "/labwc/autostart";
           "xdg/rach2-xfce/xfce4/panel/default.xml".source = panelWith cfg.wifi;
