@@ -70,6 +70,18 @@ SETTINGS_LEFT, SETTINGS_UP = 42, 57
 VIDEO_LEFT, VIDEO_DOWN = 98, 155
 PREVIEW = (286, 42, 768, 314)
 
+# How often, in seconds, the preview row's waits say what they see. They say
+# it on stderr, which etude keeps as the probe's evidence however the probe
+# ends and the scenario does not search; no output of the probe is progress
+# of the case, so its gap bound still ends a wait that never does.
+REPORT_SECONDS = 30
+
+# The directory on the guest's disk where a run in QEMU keeps the newest
+# capture of the preview row's waits. OUT is on the tmpfs of /tmp, which a
+# guest that etude stops loses, while etude keeps the overlay of the guest's
+# disk with a failed case's evidence.
+HELD = Path("/var/tmp/zoom-probe")
+
 # The test meeting: the page that gives its link, the name Zoom joins it
 # with, and the title of the meeting's toplevel.
 TEST_PAGE = "https://zoom.us/test"
@@ -145,6 +157,11 @@ class Failed(Exception):
 def say(line):
     """Print a line of the probe's report at once."""
     print(line, flush=True)
+
+
+def note(line):
+    """Print a line on stderr at once: what a wait sees, which no row judges."""
+    print(line, file=sys.stderr, flush=True)
 
 
 def pause(seconds):
@@ -268,21 +285,49 @@ def spawn(argv, env, stdin=subprocess.DEVNULL):
                             stderr=subprocess.DEVNULL)
 
 
+def private(directory):
+    """Make `directory` when it is missing, reachable by the probe's user
+    alone, and refuse it unless it is a directory of that user."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    found = os.lstat(directory)
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid():
+        raise Failed("%s is not a directory of uid %d" % (directory, os.geteuid()))
+    os.chmod(directory, 0o700)
+
+
 def evidence(name, data):
     """Write `data` as OUT/`name`, for the case's evidence, readable by the
     probe's user alone in a directory that only that user reaches, since a
     capture can hold the camera's picture of the room. OUT is made when it
     is missing and refused unless it is a directory of the probe's user."""
-    OUT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    found = os.lstat(OUT)
-    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid():
-        raise Failed("%s is not a directory of uid %d" % (OUT, os.geteuid()))
-    os.chmod(OUT, 0o700)
+    private(OUT)
     fd = os.open(OUT / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as f:
         os.fchmod(fd, 0o600)
         f.write(data)
     return OUT / name
+
+
+def durable(directory, name, data):
+    """Write `data` as `directory`/`name`, as evidence() writes OUT's files,
+    through to the disk, so that a machine stopped at any moment leaves the
+    old file or the new one whole: to a new name, synced, renamed over
+    `name`, and the directory synced, which flushes the rename."""
+    private(directory)
+    new = directory / (name + ".new")
+    fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(fd, 0o600)
+        f.write(data)
+        f.flush()
+        os.fsync(fd)
+    os.replace(new, directory / name)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return directory / name
 
 
 # ---------------------------------------------------------------------------
@@ -554,17 +599,20 @@ class Image:
         at = (y * self.width + x) * 3
         return tuple(self.rgb[at:at + 3])
 
-    def save(self, name):
-        """Write the image as OUT/NAME.png, for the case's evidence, as
-        evidence() writes it."""
+    def png(self):
+        """Give the image as the bytes of a PNG file."""
         def chunk(kind, data):
             return struct.pack(">I", len(data)) + kind + data + \
                 struct.pack(">I", zlib.crc32(kind + data))
         raw = b"".join(b"\0" + self.row(y) for y in range(self.height))
-        evidence(name + ".png",
-                 b"\x89PNG\r\n\x1a\n" +
-                 chunk(b"IHDR", struct.pack(">IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)) +
-                 chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+        return (b"\x89PNG\r\n\x1a\n" +
+                chunk(b"IHDR", struct.pack(">IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)) +
+                chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+    def save(self, name):
+        """Write the image as OUT/NAME.png, for the case's evidence, as
+        evidence() writes it."""
+        evidence(name + ".png", self.png())
 
     def differing(self, other, box):
         """Give how many pixels of the rectangle `box` (left, top, right,
@@ -772,11 +820,14 @@ class Start(Case):
 
     ROWS = ("session", "window", "pulse", "bus", "settings", "preview", "conf", "faults")
 
-    def __init__(self, idle):
+    def __init__(self, idle, held=None):
         """Take the seconds Zoom is left alone before its Settings button
-        is clicked."""
+        is clicked, and the directory on a disk where the preview row's
+        waits keep their newest capture beside OUT's, or None for OUT's
+        alone."""
         super().__init__()
         self.idle = idle
+        self.held = held
         self.mapped = None
         self.before = None
         self.box = None
@@ -926,8 +977,45 @@ class Start(Case):
         shown = self.desk.capture()
         x, y = left + VIDEO_LEFT, top + VIDEO_DOWN
         self.desk.click(x, y, (shown.width, shown.height))
+        clicked = told = time.monotonic()
         area = (left + PREVIEW[0], top + PREVIEW[1], left + PREVIEW[2], top + PREVIEW[3])
         pixels = (area[2] - area[0] + 1) * (area[3] - area[1] + 1)
+
+        def report(wait, now, last, since, base):
+            """Once REPORT_SECONDS have passed since the last report, say
+            on stderr what wait `wait` sees in the capture `now`: the
+            pixels of the window and of the preview that changed since
+            `last`, the capture before it, and where on the screen any did;
+            those of the preview that changed since `since`, the capture
+            the wait measures from, which `base` names; the toplevels'
+            titles; and the click and the colour under it. Then keep `now`
+            as preview-wait.png in OUT and in self.held. Neither ends the
+            wait, so a capture that cannot be kept is said and passed over."""
+            nonlocal told
+            if time.monotonic() - told < REPORT_SECONDS:
+                return
+            rows, columns = now.changed(last)
+            across, down = span(columns, 1), span(rows, 1)
+            extent = ("%d,%d to %d,%d" % (across[0], down[0], across[1], down[1])
+                      if across else "none")
+            note("zoom: preview: wait %d at %s, %d s after the click: since the last capture %d "
+                 "pixels of the window and %d of the preview changed, within %s; %d of the "
+                 "preview's %d since %s; toplevels %s; the click at %d,%d, %d,%d of the window, "
+                 "on %d,%d,%d" %
+                 ((wait, time.strftime("%H:%M:%S"), time.monotonic() - clicked,
+                   now.differing(last, self.box), now.differing(last, area), extent,
+                   now.differing(since, area), pixels, base,
+                   ", ".join('"%s"' % title for title, _ in self.desk.toplevels()) or "none",
+                   x, y, VIDEO_LEFT, VIDEO_DOWN) + now.pixel(x, y)))
+            try:
+                data = now.png()
+                evidence("preview-wait.png", data)
+                if self.held is not None:
+                    durable(self.held, "preview-wait.png", data)
+            except (OSError, Failed) as e:
+                note("zoom: preview: the newest capture was not kept: %s" % e)
+            told = time.monotonic()
+
         # The page is drawn once the window outside the preview stays as it
         # is between two captures; the preview then changes with each frame.
         last = self.desk.capture()
@@ -938,6 +1026,7 @@ class Start(Case):
             if now.differing(last, self.box) == now.differing(last, area) and \
                     now.differing(shown, area) > 0:
                 break
+            report(1, now, last, shown, "the capture before the click")
             last = now
         # Zoom may hold the camera's first frame while the stream starts,
         # for a second and more when the guest runs slowly: the captures
@@ -946,7 +1035,8 @@ class Start(Case):
         while now.differing(first, area) < pixels // 4:
             self.alive()
             pause(0.5)
-            now = self.desk.capture()
+            last, now = now, self.desk.capture()
+            report(2, now, last, first, "the page was drawn")
         frames = [now]
         for _ in range(2):
             pause(1.0)
@@ -1570,7 +1660,7 @@ def main():
     """Run the case the arguments name."""
     command, args = sys.argv[1], sys.argv[2:]
     if command == "start":
-        failures = Start(int(args[0]) if args else 300).run()
+        failures = Start(int(args[0]) if args else 300, HELD).run()
     elif command == "meeting":
         failures = Meeting().run()
     else:

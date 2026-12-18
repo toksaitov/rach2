@@ -40,7 +40,7 @@
           }
         ],
         "children": "none",
-        "cleanup": "libetude-case stops the machine, and with it the session and Zoom; the probe keeps its captures in the guest's /tmp alone"
+        "cleanup": "libetude-case stops the machine, and with it the session and Zoom; the probe keeps its captures in the guest's /tmp, and the newest of its preview's waits also in /var/tmp/zoom-probe on the guest's disk, an overlay of the attempt that etude keeps only with a failure's evidence"
       },
       "steps": [
         {
