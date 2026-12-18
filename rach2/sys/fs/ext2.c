@@ -1528,9 +1528,11 @@ static int sb_write(struct ext2_mount *em, int sync);
  * End the dying node `n` on a mount that writes (`ext2_writes`), a stopped
  * one among them: an unlinked inode is freed, as Linux's `ext2_evict_inode`
  * frees under SB_RDONLY, and a linked one with its mark (`n->unstored`)
- * stored, as Linux's `iput_final` writes a dirty inode (fs/inode.c:1861);
- * then the node is dropped. A read-only or failed mount writes nothing, so
- * an inode left there is an orphan for e2fsck, and so is one whose free
+ * stored, as Linux's `iput_final` writes a dirty inode (fs/inode.c:1861),
+ * after a rename's hold on its count is settled (`ext2_moved_settle`), since
+ * the node takes the owed store with it; then the node is dropped. A
+ * read-only or failed mount writes nothing, so an inode left there is an
+ * orphan for e2fsck, and so is one whose free
  * fails, logged as `ext2: inode N: not freed at its last put`; a store that
  * fails is logged as `ext2: inode N: not stored at its last put`. Neither is
  * reported again, as Linux's `ext2_evict_inode` ignores a failure there
@@ -1551,7 +1553,8 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
         if (freed) {
             rc = ext2_release_inode(em, n);
         } else if (n->unstored) {
-            rc = ext2_inode_store(em, n);
+            rc = ext2_moved_settle(em, n);
+            rc = rc == 0 ? ext2_inode_store(em, n) : rc;
         }
         ext2_node_unlock(n);
         if (rc != 0) {
@@ -2001,10 +2004,12 @@ static int node_owes(const struct ext2_node *n)
  * runs between the store's sleeps, and no writer the remount let in after
  * can have its newer image overwritten by this older one, or its mark
  * cleared. The caller is not the gate's owner (`node_store_owned`) and holds
- * no file lock. 0, or the store's -errno, which was reported where it arose
+ * no file lock. With `settle`, a rename's hold on the count is settled first
+ * (`ext2_moved_settle`), so that the lowered count is stored. 0, or the
+ * settle's or the store's -errno, which was reported where it arose
  * (`ext2_inode_write`) or is a device's, with the mark kept.
  */
-int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n)
+static int node_write_marked(struct ext2_mount *em, struct ext2_node *n, int settle)
 {
     int rc = 0;
 
@@ -2013,24 +2018,39 @@ int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n)
     }
     em_enter_node(em, n);
     if (node_owes(n) && ext2_writes(em)) {
-        rc = ext2_inode_store(em, n);
+        rc = settle ? ext2_moved_settle(em, n) : 0;
+        rc = rc == 0 ? ext2_inode_store(em, n) : rc;
     }
     em_finish_node(em, n);
     return rc;
+}
+
+/** `node_write_marked` for an `fsync`, which leaves a rename's hold on the
+ * count as it is: the raised count it stores is above the names. */
+int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n)
+{
+    return node_write_marked(em, n, 0);
 }
 
 /**
  * Store node `n`, which the caller holds, when it has its mark, for the
  * gate's owner: a remount or a shutdown that closed admission and waited out
  * every writer (`em_close`, `em_close_until`), as the holder of Linux's
- * `s_umount` taken exclusive. No node changes then but a dying one, which a
+ * `s_umount` taken exclusive, after a rename's hold on the count is settled
+ * (`ext2_moved_settle`). No node changes then but a dying one, which a
  * settle does not store, so the store takes no node lock: a writer asleep at
- * the gate may hold it. 0, or the store's -errno, as
- * `ext2_node_write_marked` says.
+ * the gate may hold it. 0, or the settle's or the store's -errno, as
+ * `node_write_marked` says.
  */
 static int node_store_owned(struct ext2_mount *em, struct ext2_node *n)
 {
-    return node_owes(n) ? ext2_inode_store(em, n) : 0;
+    int rc;
+
+    if (!node_owes(n)) {
+        return 0;
+    }
+    rc = ext2_moved_settle(em, n);
+    return rc == 0 ? ext2_inode_store(em, n) : rc;
 }
 
 /** The first node on the mount's list from `n` on that is live and owes a
@@ -2046,9 +2066,11 @@ static struct ext2_node *marked_from(struct ext2_node *n)
 /**
  * Store every live node of the mount that has its mark, as Linux's
  * `sync_filesystem` writes every dirty inode (fs/sync.c) and an unmount
- * syncs before it evicts (fs/super.c:618-640): each held across its store,
- * inside admission (`ext2_node_write_marked`), or by the gate's owner, which
- * `owner` names, without the node's lock (`node_store_owned`), and the next
+ * syncs before it evicts (fs/super.c:618-640), a rename's hold on a count
+ * settled first, so that no count above the names stays behind the valid
+ * bit: each held across its store, inside admission (`node_write_marked`),
+ * or by the gate's owner, which `owner` names, without the node's lock
+ * (`node_store_owned`), and the next
  * held before it is put, so that the walk of the list survives the sleeps
  * and a node's last put. The walk goes on past a failure. The caller holds
  * no file lock and the mount writes. 0, or the first failure's -errno,
@@ -2065,7 +2087,7 @@ static int nodes_settle(struct ext2_mount *em, int owner)
     }
     while (n) {
         struct ext2_node *next;
-        int err = owner ? node_store_owned(em, n) : ext2_node_write_marked(em, n);
+        int err = owner ? node_store_owned(em, n) : node_write_marked(em, n, 1);
 
         if (err != 0 && rc == 0) {
             rc = err;
@@ -2180,12 +2202,14 @@ static int ext2_sync(struct vfs_mount *mnt)
  * once its first byte is as old as `before`, as
  * Linux's flusher writes an inode's pages back once the inode has been
  * dirty for `dirty_expire_centisecs` (`wb_check_old_data_flush`,
- * fs/fs-writeback.c), and the kept frees made once the first is as old
- * (`late_free_admitted`). The drain writes only what the cache must free for
- * its copies (`bcache_reserve`), and the cache's write-back of the rest is
- * the flusher's. A mount that a fault made read-only (`ext2_mark_error`)
- * drains the writes it accepted before, as Linux's flusher writes the dirty
- * pages of a file system made read-only; one that does not write
+ * fs/fs-writeback.c), the kept frees made once the first is as old
+ * (`late_free_admitted`), and the moved files whose old names the medium
+ * has let go (`ext2_moved_old`). The drain writes only what the cache must
+ * free for its copies (`bcache_reserve`), and the cache's write-back of the
+ * rest is the flusher's. A mount that a fault made read-only
+ * (`ext2_mark_error`) drains the writes it accepted before, as Linux's
+ * flusher writes the dirty pages of a file system made read-only; one that
+ * does not write
  * (`ext2_writes`), a failed one among them, waits for a sync, which tries
  * the device again. The batch's age and the mount's mode are read without
  * their locks, a look that the next turn corrects. 1 after a drain, 0 when
@@ -2199,6 +2223,7 @@ static int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
 
     if (ext2_writes(em)) {
         (void)late_free_admitted(em, before);
+        ext2_moved_old(em, 1);
     }
     if (!ext2_writes(em) || !ext2_batch_pending(em) || em->wb->born > before) {
         return 0;
@@ -3268,7 +3293,9 @@ static int large_file_flag(struct ext2_mount *em)
  * large inodes `raw` has EXT2_LARGE bytes or more, and the extra size and
  * the extra fields it covers are written too. The size is read whole
  * (`node_size`), since a drain encodes a node another process may be
- * resizing under its own lock.
+ * resizing under its own lock. The link count is one above `nlink` while a
+ * rename holds it (`n->moved`), so that it stays above the names the
+ * medium may have.
  */
 static void inode_encode(const struct ext2_mount *em, const struct ext2_node *n, uint8_t *raw)
 {
@@ -3283,7 +3310,7 @@ static void inode_encode(const struct ext2_mount *em, const struct ext2_node *n,
     time_put(n, raw, 16, EXT2_MTIME_EXTRA, n->mtime);
     LE32_PUT(raw + 20, 0); /* i_dtime: a live inode has none, whatever it had */
     LE16_PUT(raw + 24, n->gid & 0xFFFFu);
-    LE16_PUT(raw + 26, n->nlink);
+    LE16_PUT(raw + 26, n->nlink + (n->moved ? 1u : 0u));
     LE32_PUT(raw + 28, n->blocks);
     LE32_PUT(raw + 32, n->flags);
     for (i = 0; i < (int)EXT2_NBLOCKS; i++) {
@@ -3411,7 +3438,10 @@ static int inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, in
  * a change made meanwhile and, on every failure, the mark taken, so that
  * only a store that succeeds, or one left to a drain still to come, which
  * owes it, clears the word, and the next settle stores the node again after
- * a failed one. A slot whose fields but the times and the
+ * a failed one. A rename's hold on the count (`n->moved`) keeps the mark
+ * too: the store wrote the raised count, and the lowered one is owed, which
+ * a sync, the last put and a remount store once they have settled the hold
+ * (`ext2_moved_settle`). A slot whose fields but the times and the
  * deletion time would change on a node that had no mark, and that the batch
  * does not hold, is a change made without `ext2_node_dirty`: it is logged as
  * `ext2: inode N: changed but not marked`, reported to the mount's policy
@@ -3428,7 +3458,8 @@ int ext2_inode_write(struct ext2_mount *em, struct ext2_node *n, int fresh, int 
 
     n->unstored = EXT2_STORING;
     rc = inode_write(em, n, fresh, how, marked);
-    n->unstored = (n->unstored & EXT2_MARKED) | (rc != 0 ? marked : 0);
+    n->unstored =
+        (n->unstored & EXT2_MARKED) | (rc != 0 ? marked : 0) | (n->moved ? EXT2_MARKED : 0);
     return rc;
 }
 

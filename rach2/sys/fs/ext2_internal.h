@@ -270,6 +270,20 @@ struct ext2_node {
     uint32_t named_ino[EXT2_NAMED];
     uint32_t named_blk;
     uint64_t named_dirtied;
+    /* Set by a rename of a file to a free name whose old name's removal
+     * waits in the cache (ext2_dir.c, `rename_file`): the inode is stored
+     * with a link count one above `nlink` (`inode_encode`) until the medium
+     * has every directory block as it stood at the count of marks
+     * `moved_at`, the removal among them (`ext2_moved_settle`), so that its
+     * table block never waits for the removal. The node keeps its mark
+     * meanwhile (`ext2_inode_write`). Under the node lock. */
+    int moved;
+    uint64_t moved_at;
+    /* On the mount's list of moved files (`em->moved`), which holds the node
+     * until the medium has the removal, so that its last put does not come
+     * first and write the removal at once; under `em->newdir_lock`. */
+    int moved_listed;
+    struct ext2_node *moved_prev, *moved_next;
     /* EXT2_MARKED when a field `inode_encode` writes changed in memory and
      * no store of it has succeeded since, and EXT2_STORING while a store
      * runs, under the node lock: the mark is set by the primitive of every
@@ -616,11 +630,16 @@ struct ext2_mount {
      * directory not here has its whole path on the medium. `newdir_sweep` is
      * the count at which an added one has those on the medium dropped
      * (`newdirs_sweep`). `linked_at` is the mark at which the last `link` to
-     * a file with a name was in place. All four under `newdir_lock`, a
+     * a file with a name was in place. `moved` and `moved_last` are the
+     * first and last of the files whose count a rename holds raised
+     * (`n->moved`), each held by the list until the medium has its old
+     * name's removal, in the order of their renames (ext2_dir.c,
+     * `ext2_moved_old`). All under `newdir_lock`, a
      * spinlock, under which nothing calls the cache or the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
     uint64_t linked_at;
+    struct ext2_node *moved, *moved_last;
     struct spinlock newdir_lock;
 };
 
@@ -790,6 +809,8 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
                    uint32_t len, int *unread);
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
 void ext2_newdirs_free(struct ext2_mount *em);
+int ext2_moved_settle(struct ext2_mount *em, struct ext2_node *n);
+void ext2_moved_old(struct ext2_mount *em, int flush);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
 int ext2_em_write_out(struct vfs_mount *mnt);
