@@ -66,6 +66,8 @@ static int offered = -1; /* its kinds, or -1 before it said */
 static uint32_t files_format;
 static uint32_t asked; /* the format that the next answer is of */
 static char *text_in;
+static int texts_in;   /* the answers of text that came */
+static int texts_said; /* those that expect-clip said, or -1 before any */
 static uint8_t *data_in;
 static size_t data_len;
 static int answer; /* 1 when one came, 2 when it was a refusal */
@@ -208,6 +210,7 @@ static int take_data(const CLIPRDR_FORMAT_DATA_RESPONSE *r)
             wlen--;
         in = wlen ? ConvertWCharNToUtf8Alloc(w, wlen, &len) : strdup("");
         free(__atomic_exchange_n(&text_in, in, __ATOMIC_SEQ_CST));
+        __atomic_add_fetch(&texts_in, 1, __ATOMIC_SEQ_CST);
     } else {
         free(data_in);
         data_len = r->common.dataLen;
@@ -516,11 +519,18 @@ void cmd_clip_read(char **w, int n)
         fail("the server did not read the clipboard");
 }
 
-/** Whether the server's clipboard holds the text `arg`. */
+/** Whether the server's clipboard holds the text `arg`. The text it holds
+ * when the wait begins, and each that comes during it, is said on stderr,
+ * so that a wait that is cut off shows what came last. */
 static int clip_is(const void *arg)
 {
     const char *in = __atomic_load_n(&text_in, __ATOMIC_SEQ_CST);
+    int n = flag(&texts_in);
 
+    if (in && n != texts_said) {
+        texts_said = n;
+        fprintf(stderr, "rdp-probe: the server's clipboard: \"%.120s\"\n", in);
+    }
     return in && strcmp(in, arg) == 0;
 }
 
@@ -536,6 +546,7 @@ void cmd_expect_clip(char **w, int n)
         time[1] = last + 1;
         *last = '\0';
     }
+    texts_said = -1;
     if (pump(clip_is, want, limit(time, time[1] ? 2 : 1, 1)) != 1)
         fail("expect-clip: the server's clipboard is \"%s\"", text_in ? text_in : "(none)");
 }

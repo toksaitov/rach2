@@ -40,7 +40,8 @@
  *                          half and black below, or of noise
  *   clip-files PATH[=NAME]...  copy files and directories
  *   clip-read              wait until the server asked for what was copied
- *   expect-clip TEXT [MS]  wait until the server's clipboard reached TEXT
+ *   expect-clip TEXT [MS]  wait until the server's clipboard reached TEXT,
+ *                          saying the text it held and each that came
  *   expect-offer KINDS [MS]  wait until the server's clipboard offers just
  *                          these of text,image,files, or none
  *   expect-image W H X Y RRGGBB [MS]  fetch the server's picture, of that size
