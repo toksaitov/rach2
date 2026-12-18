@@ -70,7 +70,8 @@ static __inline__ void sched_set_inherited(process_t *p, unsigned int prio)
 void init_sched(void);
 
 /** Turn the scheduler on or off; while it is off, schedule() returns at
- * once, so nothing switches processes. */
+ * once, so nothing switches processes. Turning it on kicks every other
+ * started processor, so that one idle meanwhile selects again. */
 void sched_enable(void);
 void sched_disable(void);
 

@@ -1055,9 +1055,29 @@ void init_sched(void)
     }
 }
 
+/**
+ * Turn the scheduler on and kick every other started processor. While it
+ * was off, as it is in the debug shell between two programs the shell
+ * starts, an idle processor halted with its tick spent and none armed,
+ * since the idle loop arms the tick only for the scheduler's halts
+ * (`idle_wait_irq_off`); and a wake meanwhile asked its idle task to select
+ * and kicked it, but the selection returned at once. Every later wake finds
+ * that request standing and kicks no more (`sched_preempt_cpu`), so without
+ * this kick the processor would halt for good with ready threads on its
+ * queue.
+ */
 void sched_enable(void)
 {
+    uint64_t others = 0;
+    int c, me = (int)arch_cpu_id();
+
     _sched_enabled = 1;
+    for (c = 0; c < NR_CPUS; c++) {
+        if (c != me && cpu_table[c].online) {
+            others |= (uint64_t)1 << c;
+        }
+    }
+    smp_kick_many(others);
 }
 
 void sched_disable(void)
