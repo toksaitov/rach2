@@ -1042,6 +1042,53 @@ static void row_overrun(void)
 }
 
 /**
+ * The counts stay true across a drop. GETISPACE's bytes are what a
+ * nonblocking read then returns, its fragments their whole periods, and
+ * poll's POLLIN whether there is one. GETIPTR's bytes are those read, ready
+ * and dropped, its blocks the periods recorded since the last call, dropped
+ * ones among them, and its offset its bytes modulo the buffer. /dev/dsp has
+ * no count of its drops, as Linux's OSS layer has none; /proc/audio's
+ * overruns are the device's.
+ */
+static void row_overrun_counts(void)
+{
+    struct dsp_count_info iptr;
+    struct dsp_buf_info info;
+    struct wait_queue *wq;
+    int i;
+
+    begin("overrun counts");
+    check(open_dsp(0) == 0, "open");
+    cd_quality();
+    check(take(1536) == 1536, "a period and a half");
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.blocks == 2 &&
+              iptr.bytes == 2048 && iptr.ptr == 2048,
+          "two periods recorded");
+    for (i = 0; i < 5; i++) {
+        model_tick();
+    }
+    info = ispace();
+    check(info.bytes == 3584 && info.fragments == 3, "two periods dropped, three and a half ready");
+    check(dspdev_poll(&entry, POLLIN, &wq) == POLLIN, "POLLIN with a period ready");
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.blocks == 5 &&
+              iptr.bytes == 1536 + 3584 + 2048 && iptr.ptr == iptr.bytes % 4096,
+          "GETIPTR: five periods, the bytes read, ready and dropped, the offset at the bytes");
+    check(ask(DSP_NONBLOCK, 0) == 0, "NONBLOCK");
+    check(take(8192) == 3584 && recorded(1536, 3584, 3584),
+          "a nonblocking read returns what GETISPACE said, the newest");
+    check(take(8192) == -EAGAIN && ispace().bytes == 0 && dspdev_poll(&entry, POLLIN, &wq) == 0,
+          "then nothing is ready, and poll says so");
+    model_tick();
+    check(dspdev_poll(&entry, POLLIN, &wq) == POLLIN && ispace().bytes == 1024,
+          "the next period is ready");
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.blocks == 1 &&
+              iptr.bytes == 8192 && iptr.ptr == 0,
+          "and GETIPTR counts it");
+    check(take(8192) == 1024 && recorded(5120, 7168, 1024), "a read returns it");
+    close_dsp();
+}
+
+/**
  * alsa-plugins' OSS pcm (oss/pcm_oss.c), over alsa-lib's pcm_ioplug.c, counts
  * the frames ready by the moves of GETIPTR's offset alone, modulo the buffer.
  * A reader that stalls from an empty buffer until the device has recorded
@@ -2203,6 +2250,7 @@ int main(void)
     row_capture_defaults();
     row_reading();
     row_overrun();
+    row_overrun_counts();
     row_plugin_overrun();
     row_read_interrupted();
     row_read_trigger();
