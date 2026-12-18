@@ -1,8 +1,9 @@
 /**
  * audiotest: play a square-wave PCM tone through the console audio ioctls,
  * measure the queue across a stall of the writer, play a scale through OSS's
- * /dev/dsp, or record through /dev/dsp and check what was read against the
- * kernel's count.
+ * /dev/dsp, record through /dev/dsp and check what was read against the
+ * kernel's count, or record through it as alsa-plugins' OSS pcm does for
+ * PipeWire and check that reads go on after an overrun.
  */
 #define _DEFAULT_SOURCE
 #include <errno.h>
@@ -37,6 +38,7 @@ struct audio_write_params {
 };
 
 /* OSS's requests on /dev/dsp, with Linux's numbers (<linux/soundcard.h>). */
+#define SNDCTL_DSP_RESET       0x00005000u
 #define SNDCTL_DSP_SYNC        0x00005001u
 #define SNDCTL_DSP_SPEED       0xC0045002u
 #define SNDCTL_DSP_GETBLKSIZE  0xC0045004u
@@ -60,6 +62,14 @@ struct oss_count_info {
 
 /* The record mode's buffer: sixteen periods of 2048 bytes, 2^11. */
 #define RECORD_FRAGMENT ((16 << 16) | 11)
+
+/* The overrun mode's buffer, as alsa-plugins' OSS pcm asks it for
+ * PipeWire's source: sixteen periods of 4096 bytes, 2^12, of 16-bit stereo,
+ * which are 1024 frames each and 16384 in all. */
+#define OVERRUN_FRAGMENT ((16 << 16) | 12)
+#define OVERRUN_FRAME    4ul
+#define OVERRUN_PERIOD   1024ul
+#define OVERRUN_BUFFER   16384ul
 
 /* The scales `audiotest -d` plays, five notes of DSP_NOTE_MS each: in stereo
  * one in each channel, the second an octave below the first, and in mono one
@@ -714,6 +724,237 @@ static int record_main(int print, int argc, char **argv)
     return 0;
 }
 
+/*
+ * The overrun mode's reader: alsa-plugins' OSS pcm (oss/pcm_oss.c) over
+ * alsa-lib's ioplug (src/pcm/pcm_ioplug.c), as PipeWire's ALSA source drives
+ * it. The plugin learns the position from GETIPTR's offset alone, and the
+ * ioplug moves its hardware pointer by the offset's change modulo the
+ * buffer; the frames it takes as ready are that pointer less what was read.
+ */
+struct plugin {
+    int fd;
+    unsigned long hw;   /* the ioplug's hardware pointer, in frames */
+    unsigned long appl; /* the frames read */
+    unsigned long last; /* GETIPTR's offset at the last look, in frames */
+};
+
+/**
+ * Open /dev/dsp in `p` as the plugin does for PipeWire's source: for
+ * reading without blocking, OVERRUN_FRAGMENT, RESET, then 16-bit stereo at
+ * 48000 Hz, and start capture by SETTRIGGER, with the pointers at 0.
+ *
+ * Returns 0, or -1 on a failed call or a setting not granted, which is
+ * reported on standard error.
+ */
+static int plugin_open(struct plugin *p)
+{
+    int value;
+
+    memset(p, 0, sizeof(*p));
+    p->fd = open("/dev/dsp", O_RDONLY | O_NONBLOCK);
+    if (p->fd < 0) {
+        perror("audiotest: /dev/dsp");
+        return -1;
+    }
+    value = OVERRUN_FRAGMENT;
+    if (ioctl(p->fd, SNDCTL_DSP_SETFRAGMENT, &value) < 0 ||
+        ioctl(p->fd, SNDCTL_DSP_RESET, (void *)0) < 0) {
+        perror("audiotest: /dev/dsp: fragments");
+        close(p->fd);
+        return -1;
+    }
+    value = 2;
+    if (ioctl(p->fd, SNDCTL_DSP_CHANNELS, &value) < 0 || value != 2) {
+        fprintf(stderr, "audiotest: /dev/dsp: no stereo\n");
+        close(p->fd);
+        return -1;
+    }
+    value = AFMT_S16_LE;
+    if (ioctl(p->fd, SNDCTL_DSP_SETFMT, &value) < 0 || value != AFMT_S16_LE) {
+        fprintf(stderr, "audiotest: /dev/dsp: no signed 16-bit format\n");
+        close(p->fd);
+        return -1;
+    }
+    value = 48000;
+    if (ioctl(p->fd, SNDCTL_DSP_SPEED, &value) < 0 || value != 48000) {
+        fprintf(stderr, "audiotest: /dev/dsp: no 48000 hz\n");
+        close(p->fd);
+        return -1;
+    }
+    value = 1; /* PCM_ENABLE_INPUT */
+    if (ioctl(p->fd, SNDCTL_DSP_SETTRIGGER, &value) < 0) {
+        perror("audiotest: /dev/dsp: trigger");
+        close(p->fd);
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * Store in `*bytes` the bytes GETIPTR says the device has recorded on `p`,
+ * without the plugin's look at its offset.
+ *
+ * Returns 0, or -1 on a failed call, which is reported on standard error.
+ */
+static int plugin_recorded(const struct plugin *p, unsigned long *bytes)
+{
+    struct oss_count_info info;
+
+    if (ioctl(p->fd, SNDCTL_DSP_GETIPTR, &info) < 0) {
+        perror("audiotest: /dev/dsp: GETIPTR");
+        return -1;
+    }
+    *bytes = (unsigned long)(unsigned)info.bytes;
+    return 0;
+}
+
+/**
+ * Look as the ioplug does: move `p`'s hardware pointer by the change of
+ * GETIPTR's offset since the last look, modulo the buffer, and store the
+ * frames it takes as ready in `*avail`.
+ *
+ * Returns 0, or -1 on a failed call, which is reported on standard error.
+ */
+static int plugin_look(struct plugin *p, unsigned long *avail)
+{
+    struct oss_count_info info;
+    unsigned long now;
+
+    if (ioctl(p->fd, SNDCTL_DSP_GETIPTR, &info) < 0) {
+        perror("audiotest: /dev/dsp: GETIPTR");
+        return -1;
+    }
+    now = (unsigned long)(unsigned)info.ptr / OVERRUN_FRAME;
+    p->hw += now >= p->last ? now - p->last : OVERRUN_BUFFER + now - p->last;
+    p->last = now;
+    *avail = p->hw - p->appl;
+    return 0;
+}
+
+/**
+ * Look, then read whole periods while the frames `p` takes as ready hold
+ * one, as PipeWire's source reads them; a read that finds less ends the
+ * turn. The frames read are added to `*got` when it is not NULL.
+ *
+ * Returns 0, or -1 on a failed call, which is reported on standard error.
+ */
+static int plugin_read(struct plugin *p, unsigned long *got)
+{
+    static unsigned char period[OVERRUN_PERIOD * OVERRUN_FRAME];
+    unsigned long avail;
+    ssize_t n;
+
+    if (plugin_look(p, &avail) < 0)
+        return -1;
+    while (avail >= OVERRUN_PERIOD) {
+        n = read(p->fd, period, sizeof(period));
+        if (n < 0 && errno == EAGAIN)
+            return 0;
+        if (n < 0) {
+            perror("audiotest: /dev/dsp: read");
+            return -1;
+        }
+        p->appl += (unsigned long)n / OVERRUN_FRAME;
+        if (got)
+            *got += (unsigned long)n / OVERRUN_FRAME;
+        avail -= (unsigned long)n / OVERRUN_FRAME;
+        if ((size_t)n < sizeof(period))
+            return 0;
+    }
+    return 0;
+}
+
+/** Sleep `ms` milliseconds, or less when a signal comes. */
+static void nap(long ms)
+{
+    struct timespec t;
+
+    t.tv_sec = ms / 1000;
+    t.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&t, NULL);
+}
+
+/**
+ * One trial of the overrun mode on `p`, named `name`: read what the plugin
+ * takes as ready, which leaves the buffer as the plugin's last look found it,
+ * then stall, without a look, until GETIPTR says the device has recorded
+ * more than the whole buffer since; then read as PipeWire does every 21 ms,
+ * the period of its timer at 1024 frames.
+ *
+ * The trial ends by the kernel's counts and not the clock: it passes once
+ * two buffers have been read after the stall, and fails once the device has
+ * recorded four buffers more since the stall while the plugin took no frame
+ * as ready, which is the wait for ever that a still offset leaves.
+ *
+ * Returns 0 when the reads went on, and -1 otherwise, on a failed call or a
+ * signal, each reported.
+ */
+static int overrun_trial(struct plugin *p, const char *name)
+{
+    struct oss_buf_info ready;
+    unsigned long from, now, avail, got = 0;
+
+    if (plugin_read(p, NULL) < 0 || plugin_recorded(p, &from) < 0)
+        return -1;
+    do {
+        nap(10);
+        if (interrupted || plugin_recorded(p, &now) < 0)
+            return -1;
+    } while (now - from <= (OVERRUN_BUFFER + OVERRUN_PERIOD) * OVERRUN_FRAME);
+    if (plugin_look(p, &avail) < 0 || ioctl(p->fd, SNDCTL_DSP_GETISPACE, &ready) < 0)
+        return -1;
+    printf("audiotest: overrun: %s: %lu bytes recorded in the stall; the plugin takes %lu frames "
+           "as ready, GETISPACE %d bytes\n",
+           name, now - from, avail, ready.bytes);
+    fflush(stdout);
+    from = now;
+    while (got < 2 * OVERRUN_BUFFER) {
+        if (interrupted || plugin_read(p, &got) < 0 || plugin_recorded(p, &now) < 0)
+            return -1;
+        if (got == 0 && now - from >= 4 * OVERRUN_BUFFER * OVERRUN_FRAME) {
+            printf("audiotest: overrun: %s: stuck: the device recorded %lu bytes more and the "
+                   "plugin took no frame as ready\n",
+                   name, now - from);
+            return -1;
+        }
+        nap(21);
+    }
+    printf("audiotest: overrun: %s: reads went on: %lu frames read after the stall\n", name, got);
+    return 0;
+}
+
+/**
+ * `audiotest -o`: record through /dev/dsp as alsa-plugins' OSS pcm does for
+ * PipeWire's source, as `plugin_open` and `plugin_read` say, across two
+ * overruns, as `overrun_trial` says: one before the first read, the other
+ * after two buffers read. The status is 0 when the reads went on after
+ * both, and 1 otherwise, on a failed call or a signal.
+ */
+static int overrun_main(void)
+{
+    struct plugin p;
+    unsigned long got = 0;
+    int result;
+
+    catch_signals();
+    if (plugin_open(&p) < 0)
+        return 1;
+    puts("audiotest: overrun: 16-bit stereo at 48000 hz, 16 periods of 1024 frames");
+    result = overrun_trial(&p, "before the first read");
+    while (result == 0 && got < 2 * OVERRUN_BUFFER) {
+        if (interrupted || plugin_read(&p, &got) < 0)
+            result = -1;
+        nap(21);
+    }
+    if (result == 0)
+        result = overrun_trial(&p, "after reads");
+    close(p.fd);
+    if (result != 0)
+        return 1;
+    puts("audiotest: result: complete; reads went on after each overrun");
+    return 0;
+}
+
 /**
  * Play a tone of `frequency` hertz for `seconds` at `rate`, or with `stalled`
  * write numbered blocks across a stall at `rate`, through the console's audio
@@ -769,16 +1010,18 @@ static int console_main(unsigned rate, unsigned seconds, unsigned frequency, int
  * 8000 to 384000. `audiotest -s [rate]` instead writes numbered blocks
  * across a stall, as `stall` says, and fails when the queued delay passed six
  * periods; `audiotest -d` plays a scale through /dev/dsp, as `dsp_main`
- * says, and `audiotest -r` and `-R` record through it, as `record_main`
+ * says, `audiotest -r` and `-R` record through it, as `record_main` says,
+ * and `audiotest -o` records through it across overruns, as `overrun_main`
  * says.
  *
  * The kernel takes the audio requests only on a descriptor of the console, so
  * the program opens `/dev/console` rather than using its standard output,
  * which lets it run from an SSH session's pseudo-terminal. It needs a PCM
  * driver; the PC speaker plays no samples. The status is 0 when the tone
- * played to its end or the record mode's counts agreed, and 1 on a usage
- * error, no PCM driver, a failed request, counts that disagree, a clock that
- * cannot be read, a delay past its bound or a signal.
+ * played to its end, the record mode's counts agreed or the overrun mode's
+ * reads went on, and 1 on a usage error, no PCM driver, a failed request,
+ * counts that disagree, reads that stopped, a clock that cannot be read, a
+ * delay past its bound or a signal.
  */
 int main(int argc, char **argv)
 {
@@ -789,6 +1032,8 @@ int main(int argc, char **argv)
         return dsp_main(argc - 2, argv + 2);
     if (argc > 1 && (strcmp(argv[1], "-r") == 0 || strcmp(argv[1], "-R") == 0))
         return record_main(argv[1][1] == 'R', argc - 2, argv + 2);
+    if (argc == 2 && strcmp(argv[1], "-o") == 0)
+        return overrun_main();
     if (stalled) {
         argv++;
         argc--;
@@ -803,7 +1048,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "audiotest: usage: audiotest [rate [seconds [frequency]]]\n"
                         "       audiotest -s [rate]\n"
                         "       audiotest -d [rate bits channels]\n"
-                        "       audiotest -r|-R [rate [periods]]\n");
+                        "       audiotest -r|-R [rate [periods]]\n"
+                        "       audiotest -o\n");
         return 1;
     }
     catch_signals();

@@ -5,7 +5,9 @@
  * runs `audiotest -s`, which measures the queue across a writer's stall,
  * runs `audiotest -d`, whose scales through /dev/dsp wavcheck measures, or
  * runs `audiotest -r` or `-R`, which record through /dev/dsp, and for `-R`
- * wavcheck measures the notes QEMU fed the machine in what it read, or has
+ * wavcheck measures the notes QEMU fed the machine in what it read, runs
+ * `audiotest -o`, which records as alsa-plugins' OSS pcm does for PipeWire
+ * across two overruns and must read on after each, or has
  * `audioclientsmusl signal` stop play(1) on a terminal of its own, or has
  * `audioclientsmusl resample` play at 96 kHz through the 48 kHz mix and
  * read it back through loopback, where wavcheck requires a tone above the
@@ -28,6 +30,9 @@ static const char prompt[] = "\n> ";
 static const char counted[] =
     "audiotest: result: complete; the frames read match the kernel's count";
 static const char data_line[] = "audiotest: data: ";
+
+/* What `audiotest -o` says when its reads went on after each overrun. */
+static const char recovered[] = "audiotest: result: complete; reads went on after each overrun";
 static const char rate_key[] = "16-bit mono at ";
 
 /** Give the last part of the attempt's case identity. */
@@ -304,6 +309,34 @@ static void record(struct lc *l)
     if (m == NULL || !lc_quit(l, m, NULL))
         return;
     lc_find(l, m, "no-stall", "audio: stalled", 0, 0);
+}
+
+/**
+ * Run the overrun case: `audiotest -o` records through /dev/dsp on HDA, under
+ * QEMU's `none` backend, as alsa-plugins' OSS pcm does for PipeWire's
+ * source, stalls until GETIPTR says the device has recorded more than the
+ * whole buffer, before its first read and after reads, and says that its
+ * reads went on after both. A kernel whose offset stands still while the
+ * buffer is full leaves the plugin no frame ready, and the program says it
+ * is stuck.
+ */
+static void overrun(struct lc *l)
+{
+    struct etude_case_machine *m;
+    uint64_t from, at = 0;
+
+    if (!lc_step(l, "overrun") || (m = lc_boot(l, "fixture")) == NULL ||
+        !lc_wait(l, m, "Type 'help'", &at, NULL) || !lc_wait(l, m, prompt, &at, NULL))
+        return;
+    from = at;
+    if (!lc_type(l, m, "exec /bin/audiotest -o\r") || !lc_wait(l, m, prompt, &at, NULL)) {
+        if (!l->stopped)
+            lc_assert(l, "recovered", 0, l->why);
+        return;
+    }
+    lc_find(l, m, "recovered", recovered, from, 1);
+    if (lc_quit(l, m, NULL))
+        lc_find(l, m, "no-stall", "audio: stalled", 0, 0);
 }
 
 /** The value of hexadecimal digit `c`, or -1. */
@@ -652,6 +685,7 @@ int etude_scenario(struct etude_case *c)
     static const char *const dsps[] = {"stereo",   "played-stereo", "defaults", "played-defaults",
                                        "no-stall", "notes",         NULL};
     static const char *const records[] = {"counted", "no-stall", NULL};
+    static const char *const overruns[] = {"recovered", "no-stall", NULL};
     static const char *const client_assertions[] = {"clients", "no-stall", "notes", NULL};
     static const char *const tones[] = {"counted", "no-stall", "notes", NULL};
     static const char *const signals[] = {"ctrl-c", "ctrl-c-twice", "sigterm", "no-stall", NULL};
@@ -677,6 +711,9 @@ int etude_scenario(struct etude_case *c)
     } else if (strcmp(name, "record") == 0) {
         lc_begin(&l, c, records);
         record(&l);
+    } else if (strcmp(name, "overrun") == 0) {
+        lc_begin(&l, c, overruns);
+        overrun(&l);
     } else if (strcmp(name, "tone") == 0) {
         lc_begin(&l, c, tones);
         tone(&l);

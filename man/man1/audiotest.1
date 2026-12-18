@@ -1,4 +1,4 @@
-.Dd November 1, 2026
+.Dd December 18, 2026
 .Dt AUDIOTEST 1
 .Os
 .Sh NAME
@@ -16,6 +16,8 @@
 .Nm
 .Fl r | R
 .Op Ar rate Op Ar periods
+.Nm
+.Fl o
 .Sh DESCRIPTION
 .Nm
 plays a square wave as signed 16-bit stereo PCM.
@@ -115,6 +117,26 @@ line
 .Ql audiotest: data:
 and the bytes in hexadecimal, for a host that reads the console.
 .Pp
+With
+.Fl o ,
+.Nm
+records through
+.Pa /dev/dsp
+as alsa-plugins' OSS pcm does for PipeWire: signed 16-bit stereo at
+48000 Hz in sixteen periods of 1024 frames, without blocking, taking as ready
+the frames by which the offset that
+.Dv SNDCTL_DSP_GETIPTR
+gives has moved, modulo the buffer, since the frames read.
+Twice, once before its first read and once after it has read two buffers,
+it reads what it takes as ready and then stalls until
+.Dv SNDCTL_DSP_GETIPTR
+says the device has recorded more than the whole buffer.
+After each stall it reads every 21 ms, as PipeWire's timer does, and fails
+when the device has recorded four buffers more while it took no frame as
+ready, which a device whose offset stands still while its buffer is full
+does.
+It succeeds once it has read two buffers after each stall.
+.Pp
 The metal RAM image, metal disk root, os-real and the test image stage this
 program.
 .Sh EXIT STATUS
@@ -127,6 +149,7 @@ audiotest -s 48000
 audiotest -d 48000 16 2
 audiotest -d
 audiotest -r 48000 100
+audiotest -o
 .Ed
 .Sh SEE ALSO
 .Xr ioctl 2 ,
