@@ -99,6 +99,13 @@ void smp_service(void)
 void arch_relax(void)
 {}
 
+/** No processor is preempted by a hypervisor in these rows. */
+int arch_cpu_preempted(int cpu)
+{
+    (void)cpu;
+    return 0;
+}
+
 /** The exchange, on one processor. */
 unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
 {
