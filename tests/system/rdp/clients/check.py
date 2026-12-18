@@ -282,6 +282,17 @@ def wait_clipboard(guest, text):
     return desktop_command(guest, wait)
 
 
+def selected(guest, text, held=True):
+    """Wait until the text selected in the private desktop, its primary
+    selection, is `text`, or with `held` false is no longer it. A program's
+    paste lands after the keys that follow it may, and a paste over selected
+    text leaves nothing selected, so this tells when a paste has landed."""
+    test = "=" if held else "!="
+    wait = f"""until [ "$(wl-paste -p -n 2>/dev/null)" {test} {shlex.quote(text)} ]
+        do pgrep -u "$(id -u)" -x rdp-session > /dev/null || exit 1; sleep 0.2; done"""
+    return desktop_command(guest, wait)
+
+
 def text_copies(guest, connection):
     """Copy two different texts from each side and read each on the other."""
     steps = []
@@ -321,10 +332,11 @@ def xfce(guest, encoder="software"):
     # The clipboard offered at logon can already contain the old text.
     # Give the editor a new text so only its fresh copy can satisfy the check.
     witness = "a fresh copy after reconnection"
+    pasted = "copied from the client"
     guest.client("frame", f"expect-clip {text}", select, f"unicode {witness}", select, COPY,
-                 f"expect-clip {witness}",
-                 "clip copied from the client", "clip-read", select, paste, "frame", select, COPY,
-                 "expect-clip copied from the client", *text_copies(guest, "reconnected"),
+                 f"expect-clip {witness}", f"clip {pasted}", "clip-read", select, paste,
+                 selected(guest, witness, held=False), select, selected(guest, pasted), COPY,
+                 f"expect-clip {pasted}", *text_copies(guest, "reconnected"),
                  "run " + shlex.join([*guest.ssh, kill]), "end", options=options)
     offline = "copied while the connection was down"
     guest.client("frame", wait_clipboard(guest, offline), "clip-read",
