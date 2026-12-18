@@ -86,30 +86,51 @@ static uint32_t scaled_rate(uint32_t rate, uint32_t w, uint32_t h)
     return r < RATE_MIN ? RATE_MIN : r > RATE_MAX ? RATE_MAX : (uint32_t)r;
 }
 
-/**
- * Tell the encoders the rate the flow control chose. An encoder that starts
- * a new stream for it takes a fall at once, and a rise only once the rate has
- * doubled since its own or reached the top. The new stream's IDR codes the
- * whole picture afresh, at the driver's first quantizer, coarser than the
- * stream it ends; the next change, a key typed among them, carries it, and
- * the passes that sharpen it again follow that change. In steps of a
- * sixteenth the rate would start some 23 streams on its way to the top.
- */
-static void apply_rate(struct graphics *g)
+/** Give hw the flow control's rate, and count the streams that starts. */
+static void hw_rate_set(struct graphics *g)
 {
-    uint32_t top = scaled_rate(RATE_MAX, g->width, g->height);
-
-    if (g->h264)
-        h264_context_set_option(g->h264, H264_CONTEXT_OPTION_BITRATE, g->bitrate);
-    if (!g->hw || g->bitrate == g->hw_rate)
-        return;
-    if (g->hw->ops->rate_restarts && g->bitrate > g->hw_rate &&
-        g->bitrate < 2ULL * g->hw_rate && g->bitrate < top)
-        return;
     if (g->hw->ops->set_rate(g->hw, g->bitrate, g->fps) == 0) {
         g->hw_rate = g->bitrate;
         g->hw_restarts += g->hw->ops->rate_restarts;
     }
+}
+
+/**
+ * Tell the encoders the rate the flow control chose. An encoder that starts
+ * a new stream for a new rate takes a fall at once and leaves a rise to
+ * rate_rise().
+ */
+static void apply_rate(struct graphics *g)
+{
+    if (g->h264)
+        h264_context_set_option(g->h264, H264_CONTEXT_OPTION_BITRATE, g->bitrate);
+    if (g->hw && g->bitrate != g->hw_rate &&
+        (!g->hw->ops->rate_restarts || g->bitrate < g->hw_rate))
+        hw_rate_set(g);
+}
+
+/**
+ * Before a change of `area` pixels, give an encoder that starts a new stream
+ * for a new rate the rise that waited, once the rate has doubled since the
+ * encoder's own or reached the top, and only for an IDR asked for anyway
+ * (`key`) or a change of half the picture or more. The new stream's IDR codes
+ * the whole picture afresh at the driver's first quantizer, coarser than the
+ * stream it ends, and the driver comes down to the finest only over the
+ * frames that follow. A key typed that carried it would show its letter in
+ * that coarse picture, and the passes that sharpen it would follow 150 ms
+ * later; in steps of a sixteenth the rate would start some 23 streams on its
+ * way to the top.
+ */
+static void rate_rise(struct graphics *g, uint64_t area, int key)
+{
+    uint32_t top = scaled_rate(RATE_MAX, g->width, g->height);
+
+    if (!g->hw || !g->hw->ops->rate_restarts || g->bitrate <= g->hw_rate)
+        return;
+    if (g->bitrate < 2ULL * g->hw_rate && g->bitrate < top)
+        return;
+    if (key || 2 * area >= (uint64_t)g->width * g->height)
+        hw_rate_set(g);
 }
 
 /** What TCP says of the client's connection. */
@@ -923,6 +944,14 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full, int pas
     case CODEC_AVC420:
     case CODEC_AVC444:
     case CODEC_AVC444V2:
+        if (!pass) {
+            uint64_t area = 0;
+
+            for (i = 0; i < n; i++)
+                area += (uint64_t)(rects[i].right - rects[i].left) *
+                        (rects[i].bottom - rects[i].top);
+            rate_rise(g, area, g->keyframe);
+        }
         rc = hw_encode(c, f, rects, n, pass, &out, &avc420, &avc444);
         if (rc == -EAGAIN || rc == -ENOMEM) {
             err = rc;
