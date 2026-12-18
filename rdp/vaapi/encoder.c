@@ -812,6 +812,7 @@ static int encoder_rate(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps)
 
 const struct rdp_encoder_ops rdp_encoder_va_egl = {
     .name = "vaapi-egl",
+    .rate_restarts = 1,
     .open = export_open,
     .encode = encoder_encode,
     .set_rate = encoder_rate,
@@ -820,6 +821,7 @@ const struct rdp_encoder_ops rdp_encoder_va_egl = {
 
 const struct rdp_encoder_ops rdp_encoder_va_prime = {
     .name = "vaapi-prime",
+    .rate_restarts = 1,
     .open = prime_open,
     .encode = encoder_encode,
     .set_rate = encoder_rate,
@@ -828,6 +830,7 @@ const struct rdp_encoder_ops rdp_encoder_va_prime = {
 
 const struct rdp_encoder_ops rdp_encoder_va_upload = {
     .name = "vaapi-upload",
+    .rate_restarts = 1,
     .open = upload_open,
     .encode = encoder_encode,
     .set_rate = encoder_rate,

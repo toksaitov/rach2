@@ -98,6 +98,8 @@ struct graphics {
     uint64_t blocked_seen_ns; /* the tunnel's link.blocked_total_ns when last read */
     int followed;      /* 1 + whether the tunnel's figures were read last, 0 before */
     uint32_t bitrate;    /* what H.264 aims for, bits a second */
+    uint32_t hw_rate;    /* what hw codes at, which may lag a rise of bitrate */
+    uint32_t hw_restarts; /* streams hw started for a new rate, for the log */
     uint64_t bytes_sent; /* of frames, for the log */
     uint64_t frames_sent;
     uint64_t frames_dropped; /* captures given back unsent */
