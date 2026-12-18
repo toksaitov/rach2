@@ -42,7 +42,8 @@ by its path; ops.c by the first part of its name, which each record of its
 bytes, of its target and of its attributes repeats. A file of `saves`, synced
 and then saved by renames over it, must be there from its first sync on and
 hold one of its generations whole, and its name with `.new` none or one of
-them.
+them. A copy of `copies`, never synced, must hold its own bytes in every
+block below its size, since it has no hole.
 
 The replay is checked first: with every write kept, the volume must equal
 disk.img. The first failed cut is then made smaller, its kept writes one at a
@@ -136,6 +137,10 @@ PLACES = 40
 # its first, SAVE_ROUNDS there.
 SAVE = re.compile(r"/save/saved-by-rename\.(\d+)(\.new)?")
 SAVE_ROUNDS = 3
+# The copies of load.c's `copies`, beside which it saves the first files of
+# `saves`; the empty files before them; and the directory it makes there.
+COPY = re.compile(r"/save/copy\.(\d)")
+COPY_DIRS = r"/save/d\.\d+(/e)?"
 
 
 def moved_from(i):
@@ -193,6 +198,12 @@ SIZE_GROWN = 3000
 SIZE_LARGE = 1 << 31
 LARGE_SIZES = {"/size/big.a": (0, SIZE_LARGE - SIZE_BLOCK, SIZE_LARGE),
                "/size/big.b": (0, SIZE_LARGE + SIZE_LARGE // 2)}
+
+
+def copy_block(c, k):
+    """Block `k` of copy `c` of load.c's `copies`: its record, "copyC K\\n"
+    with K in nine hex digits, repeated."""
+    return (b"copy%d %09x\n" % (c, k)) * (SIZE_BLOCK // 16)
 
 
 def sized(i):
@@ -492,8 +503,11 @@ class Reader:
         if m:
             whole = pattern("p", 0, int(m.group(2)))
             return [whole, whole[:-1]]
-        if re.fullmatch(r"/size/between\.\d+", path):
+        if re.fullmatch(r"/size/between\.\d+|/save/pad\.\d+", path):
             return b""
+        m = COPY.fullmatch(path)
+        if m:
+            return ("copy", int(m.group(1)))
         m = SAVE.fullmatch(path)
         if m:
             i = int(m.group(1))
@@ -541,6 +555,23 @@ class Reader:
                     return "%s holds at byte %d bytes not its own: %r" % (path, n * CHUNK + k, rec)
         return None
 
+    def copied(self, path, child, c, ptrs, size):
+        """What is wrong with copy `c` of load.c's `copies` at `path`, inode
+        `child`, or None: below its size, each block must be there with its
+        own bytes, since the copy has no hole and each pointer and size goes
+        to the disk after the blocks it names."""
+        bs = self.vol.bsize
+        blocks = self.mapped(ptrs, size)
+        for k in range((size + bs - 1) // bs):
+            n = min(bs, size - k * bs)
+            if k not in blocks:
+                return "%s, inode %d of %d bytes, has no block %d" % (path, child, size, k)
+            got = self.block(blocks[k])[:n]
+            if got != copy_block(c, k)[:n]:
+                return ("%s, inode %d of %d bytes, holds in its block %d, block %d of the volume, "
+                        "bytes that are not its own: %r" % (path, child, size, k, blocks[k], got[:24]))
+        return None
+
     def check_attributes(self, path, child, acl, name):
         """List the attributes of `path`, inode `child`, in block `acl`, that
         hold another file's value."""
@@ -577,7 +608,7 @@ class Reader:
                 continue
             if kind == 0x4000:
                 if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
-                                    OPS_DIRS + "|" + MOVES_DIRS, p):
+                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + COPY_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
@@ -604,6 +635,12 @@ class Reader:
                 if want == "ballast":
                     continue
                 shared = re.fullmatch(r"/x/(x\.[0-9a-f]+)", p)
+                if isinstance(want, tuple) and want[0] == "copy":
+                    fault = self.copied(p, child, want[1], ptrs, size)
+                    if fault:
+                        self.faults.append(fault)
+                    found[p] = (child, size, None, fault is None)
+                    continue
                 if isinstance(want, tuple):
                     chunks = self.chunks(ptrs, size)
                     fault = self.foreign(p, want[1], chunks, size)

@@ -5,7 +5,8 @@
  * file as Nix writes its store, some synced and named on the console, beside
  * a loop of temporary files made and removed in turn; or files moved, put in
  * their places as Steam puts an update's, cut and made longer, or saved by a
- * rename over them; or, with cut.load=ops,
+ * rename over them, also beside a large copy that shares their inode table
+ * block; or, with cut.load=ops,
  * the operations of ops.c by several processes, or its loads of truncates
  * beside new directories and of renames in one directory block; or, with
  * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
@@ -27,6 +28,7 @@
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "cut.h"
@@ -48,6 +50,14 @@
  * long enough that a few hundred take several blocks of the directory. */
 #define SAVE_ROUNDS 3
 #define SAVE_NAME   VOLUME "/save/saved-by-rename.%03ld"
+
+/* The load `copies`, which replay.py and check.py know too: the bytes a copy
+ * grows by before each save, written a block at a time, each block its
+ * 16-byte record repeated (`copy_block`); and the documents saved beside it
+ * in turn, the first COPY_DOCS files of `saves`. */
+#define COPY_STEP (1024 * 1024)
+#define COPY_DOCS 4
+#define COPY_NAME VOLUME "/save/copy.%d"
 
 /* FS_IOC_GETVERSION of <linux/fs.h>, which musl lacks: the generation of an
  * inode, which the kernel writes as an int. */
@@ -806,6 +816,155 @@ static void saves(long n)
     say("ext2cut: saved\n");
 }
 
+/** Tell the host that `edge`, "begin" or "end", of save `k` of `kind` is
+ * here, and wait for its answer: the log it read then holds every write the
+ * disk answered before. */
+static void mark(const char *edge, const char *kind, long k)
+{
+    take();
+    dprintf(1, "ext2cut: mark %s %s %ld\n", edge, kind, k);
+    host_answer();
+    give();
+}
+
+/** The microseconds from `t0` to now. */
+static long since(const struct timespec *t0)
+{
+    struct timespec t;
+
+    require(clock_gettime(CLOCK_MONOTONIC, &t) == 0, "clock_gettime");
+    return (t.tv_sec - t0->tv_sec) * 1000000L + (t.tv_nsec - t0->tv_nsec) / 1000;
+}
+
+/** Fill `buf` with block `k` of copy `c`: the record "copyC K\n", K in nine
+ * hex digits, repeated, as replay.py makes it. */
+static void copy_block(char *buf, int c, long k)
+{
+    char rec[17];
+    int at;
+
+    snprintf(rec, sizeof(rec), "copy%d %09lx\n", c, k);
+    for (at = 0; at < SIZE_BLOCK; at += 16)
+        memcpy(buf + at, rec, 16);
+}
+
+/** Write the next COPY_STEP bytes of copy `c`, open as `fd`, from its block
+ * `*k` on, a block a call, unsynced. */
+static void copy_step(int fd, int c, long *k)
+{
+    static char buf[SIZE_BLOCK];
+    long end = *k + COPY_STEP / SIZE_BLOCK;
+
+    for (; *k < end; (*k)++) {
+        copy_block(buf, c, *k);
+        require(pwrite(fd, buf, SIZE_BLOCK, *k * SIZE_BLOCK) == SIZE_BLOCK, "write the copy");
+    }
+}
+
+/**
+ * Save document `i` of `saves` beside the copies as an editor does, between
+ * the marks of save `k` of `kind`: generation `g` written to its name with
+ * `.new` after it and synced, then renamed over it. Say the inode it took,
+ * that of copy 0, and the microseconds the create, write and fsync took and
+ * the rename took, which are for the record.
+ */
+static void save_beside(const char *kind, long k, long i, long g)
+{
+    char path[64], next[72], copy[64];
+    struct timespec t0;
+    struct stat doc, big;
+    long put_us, rename_us;
+
+    snprintf(path, sizeof(path), SAVE_NAME, i);
+    snprintf(next, sizeof(next), "%s.new", path);
+    snprintf(copy, sizeof(copy), COPY_NAME, 0);
+    mark("begin", kind, k);
+    require(clock_gettime(CLOCK_MONOTONIC, &t0) == 0, "clock_gettime");
+    put(next, 's', g, i, 1);
+    put_us = since(&t0);
+    note_synced(next);
+    change(path);
+    move(next, path);
+    require(clock_gettime(CLOCK_MONOTONIC, &t0) == 0, "clock_gettime");
+    require(rename(next, path) == 0, path);
+    rename_us = since(&t0);
+    mark("end", kind, k);
+    require(stat(path, &doc) == 0 && stat(copy, &big) == 0, path);
+    say("ext2cut: saved %s %ld inode %lu copy %lu put %ld rename %ld\n", kind, k,
+        (unsigned long)doc.st_ino, (unsigned long)big.st_ino, put_us, rename_us);
+}
+
+/**
+ * Save COPY_DOCS small files beside a large one being copied whose inode
+ * shares their inode table block, as an editor saves beside a `cp`: the
+ * flusher stopped and the dirty thresholds raised, so that nothing but the
+ * saves writes, copy 0 grows by COPY_STEP, unsynced, before each of `n`
+ * saves, which take the documents in turn (`save_beside`, kind "near").
+ * Empty files pad.N go first, so that copy 0 takes the first inode of a
+ * table block and the documents the inodes after it. Copy 0's name is on
+ * the disk before the saves; then copy 1 is made and grows by COPY_STEP,
+ * and a save goes while its name is still in the cache, in the directory
+ * block that takes the save's name (kind "name"); and copy 0 grows again
+ * and another save goes just after a mkdir there and one in the new
+ * directory, which change two inodes of copy 0's table block in order
+ * (kind "mkdir"). The host counts the copies' blocks each save writes.
+ */
+static void copies(long n)
+{
+    char path[64];
+    unsigned char sb[1024];
+    struct stat st;
+    long k, at0 = 0, at1 = 0, per;
+    int fd, copy0, copy1;
+
+    fd = open("/dev/disk0", O_RDONLY);
+    require(fd >= 0 && pread(fd, sb, sizeof(sb), 1024) == sizeof(sb) && close(fd) == 0,
+            "read the superblock");
+    per = (1024L << (sb[24] | sb[25] << 8)) / (sb[88] | sb[89] << 8);
+    require(mkdir(VOLUME "/save", 0755) == 0, "mkdir");
+    for (k = 0;; k++) {
+        snprintf(path, sizeof(path), VOLUME "/save/pad.%ld", k);
+        fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0644);
+        require(fd >= 0 && fstat(fd, &st) == 0 && close(fd) == 0, path);
+        if (st.st_ino % per == 0)
+            break;
+    }
+    snprintf(path, sizeof(path), COPY_NAME, 0);
+    copy0 = open(path, O_CREAT | O_WRONLY | O_EXCL, 0644);
+    require(copy0 >= 0 && fstat(copy0, &st) == 0, path);
+    if ((st.st_ino - 1) % per != 0)
+        fail("copy 0 took inode %lu, not the first of a table block of %ld",
+             (unsigned long)st.st_ino, per);
+    for (k = 0; k < COPY_DOCS; k++) {
+        snprintf(path, sizeof(path), SAVE_NAME, k);
+        put(path, 's', 0, k, 0);
+    }
+    sync();
+    for (k = 0; k < COPY_DOCS; k++) {
+        snprintf(path, sizeof(path), SAVE_NAME, k);
+        note_synced(path);
+    }
+    sysctl("/proc/sys/vm/dirty_writeback_centisecs", "0");
+    sysctl("/proc/sys/vm/dirty_expire_centisecs", "360000");
+    sysctl("/proc/sys/vm/dirty_background_ratio", "50");
+    sysctl("/proc/sys/vm/dirty_ratio", "90");
+    for (k = 0; k < n; k++) {
+        copy_step(copy0, 0, &at0);
+        save_beside("near", k, k % COPY_DOCS, k / COPY_DOCS + 1);
+    }
+    snprintf(path, sizeof(path), COPY_NAME, 1);
+    copy1 = open(path, O_CREAT | O_WRONLY | O_EXCL, 0644);
+    require(copy1 >= 0, path);
+    copy_step(copy1, 1, &at1);
+    save_beside("name", 0, n % COPY_DOCS, n / COPY_DOCS + 1);
+    copy_step(copy0, 0, &at0);
+    require(mkdir(VOLUME "/save/d.0", 0755) == 0 && mkdir(VOLUME "/save/d.0/e", 0755) == 0,
+            "mkdir");
+    save_beside("mkdir", 0, (n + 1) % COPY_DOCS, (n + 1) / COPY_DOCS + 1);
+    require(close(copy0) == 0 && close(copy1) == 0, "close the copies");
+    say("ext2cut: saved beside the copies\n");
+}
+
 /**
  * Take two files past 2 GiB, the first of the volume to pass it, in two
  * processes: this one by an append that waits in the file-write batch, then a
@@ -854,7 +1013,8 @@ static void large(void)
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
- * `cut.saves=` it is `saves` of that many files; else `n` directories a
+ * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
+ * `copies` with that many saves beside the copy; else `n` directories a
  * round for `rounds` rounds, with `every` between synced files, `per`
  * directories to the directory above, removed from the last back when
  * `cut.back` is given, the files behind lock files in place of the
@@ -866,6 +1026,7 @@ static void file_load(long n, long rounds, long every, long per)
     long moved = opt("cut.moves=", 0) + opt("cut.places=", 0);
     long sized = opt("cut.sizes=", 0);
     long saved = opt("cut.saves=", 0);
+    long copied = opt("cut.copy=", 0);
     pid_t mix = -1;
     long r;
 
@@ -889,7 +1050,9 @@ static void file_load(long n, long rounds, long every, long per)
     }
     if (saved > 0)
         saves(saved);
-    for (r = 0; moved == 0 && sized == 0 && saved == 0 && r < rounds; r++) {
+    if (copied > 0)
+        copies(copied);
+    for (r = 0; moved == 0 && sized == 0 && saved == 0 && copied == 0 && r < rounds; r++) {
         if (strstr(cmdline, "cut.locks") != NULL)
             locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
         else
