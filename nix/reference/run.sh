@@ -9,6 +9,7 @@
 #        run.sh keys CHORD...
 #        run.sh type TEXT
 #        run.sh click X Y
+#        run.sh move X Y
 #        run.sh stop
 #        run.sh reset
 #
@@ -21,9 +22,9 @@
 # the guest's keyboard in turn, its keys joined by `+` and named as QEMU's
 # qcodes, such as `ctrl+alt+t`, `shift+a` or `ret`; `type` presses the keys of
 # TEXT, which is ASCII, on a US keyboard; `click` moves the pointer to pixel X,
-# Y of the 1366x768 screen and clicks its left button. `stop` shuts the guest
-# down and keeps its disk; `reset` removes the disk too, so that the next
-# start is a first boot.
+# Y of the 1366x768 screen and clicks its left button; `move` moves it there
+# and clicks nothing. `stop` shuts the guest down and keeps its disk; `reset`
+# removes the disk too, so that the next start is a first boot.
 #
 # The guest reads the host's /nix/store through virtiofs, and writes to a disk
 # of its own. Its first boot takes this host's time zone, as an installed
@@ -271,6 +272,11 @@ case $command in
                 fail "QEMU refused the button"
         done
         ;;
+    move)
+        [ "$#" -eq 2 ] || fail "move needs X and Y"
+        move='{"type": "abs", "data": {"axis": "x", "value": '$(($1 * 32767 / 1365))'}}, {"type": "abs", "data": {"axis": "y", "value": '$(($2 * 32767 / 767))'}}'
+        qmp input-send-event "events=[$move]" || fail "QEMU refused the pointer"
+        ;;
     stop)
         stop
         ;;
@@ -280,7 +286,7 @@ case $command in
         ;;
     *)
         echo "usage: run.sh start [MODULE.nix...] | ssh [COMMAND...] | app COMMAND... |" \
-            "shot FILE.png | keys CHORD... | type TEXT | click X Y | stop | reset" >&2
+            "shot FILE.png | keys CHORD... | type TEXT | click X Y | move X Y | stop | reset" >&2
         exit 2
         ;;
 esac

@@ -10,6 +10,7 @@
 #        run.sh keys CHORD...
 #        run.sh type TEXT
 #        run.sh click X Y
+#        run.sh move X Y
 #        run.sh stop
 #        run.sh reset
 #
@@ -22,11 +23,11 @@
 # needs its PASSWORD. `app` starts COMMAND in the desktop of the account that
 # logged in last and returns; its output goes to that account's journal. `ssh`
 # runs COMMAND, or a shell, as root. `shot` writes a picture of the 1366x768
-# screen, and `keys`, `type` and `click` work the keyboard and the pointer, as
-# ../../../nix/reference/run.sh describes them. QEMU stands still for some 350
-# ms while it writes the picture, and a tone that plays then misses periods in
-# /proc/audio. `stop` switches the machine off and keeps what it wrote;
-# `reset` also makes the next start a first boot.
+# screen, and `keys`, `type`, `click` and `move` work the keyboard and the
+# pointer, as ../../../nix/reference/run.sh describes them. QEMU stands still
+# for some 350 ms while it writes the picture, and a tone that plays then
+# misses periods in /proc/audio. `stop` switches the machine off and keeps
+# what it wrote; `reset` also makes the next start a first boot.
 #
 # The machine writes to an overlay of the disk and never to the disk itself.
 # The overlay is of one disk, which `backing` names by its path, device and
@@ -274,7 +275,7 @@ case $command in
         [ "$#" -gt 0 ] || usage
         app "$@"
         ;;
-    ssh | shot | keys | type | click)
+    ssh | shot | keys | type | click | move)
         alive || fail "the machine does not run"
         screen "$command" "$@"
         ;;
