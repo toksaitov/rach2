@@ -58,8 +58,11 @@ LANGUAGE_OK = (763, 515)
 SEAT = ("loginctl list-sessions --no-legend; loginctl show-seat seat0 -p ActiveSession; "
         "systemctl --failed --no-legend; journalctl -b -q -n 40 -o short-monotonic --no-pager")
 
-# The tone that the cases play: its pitch, its length in seconds and its peak.
+# The tone that the cases play: its pitch, its length in seconds and its peak;
+# and the most of it that gaps of silence may take, five times the 1.05% that
+# the worst of seven runs alone gave, so that a guest that stutters fails.
 PITCH, SECONDS, PEAK = 440, 5, 6000
+GAPS = 0.05
 
 # The title of the save dialog in Russian, "Sokhranit kak"; a file's name with
 # the three letters that only Kyrgyz has, "kyronu"; and the words that the case
@@ -232,13 +235,14 @@ def want(what, got, wanted):
         raise Failed("%s: got %r, want %r" % (what, got, wanted))
 
 
-def heard(path, begin):
+def heard(m, path, begin):
     """Judge the tone in what the sound card played past the byte `begin`:
     its pitch, from its waves and the samples they span less its gaps of
     silence, within a twentieth, since each stretch of sound that QEMU drops
     when the host is busy, and each gap that the guest leaves when it writes
     late, joins two waves at any phase; no less than eight tenths of its
-    length loud, and no more than eleven tenths sounding."""
+    length loud, and no more than eleven tenths sounding; and its gaps, which
+    `m` names on every run, no more than GAPS of it."""
     with open(path, "rb") as f:
         rate = struct.unpack("<I", f.read(28)[24:])[0]
         f.seek(max(44, begin - begin % 4))
@@ -250,14 +254,20 @@ def heard(path, begin):
     tone = left[loud[0]:loud[-1] + 1]
     # A gap is quiet for longer than half a wave, which the tone is only for
     # a few samples at each crossing.
-    quiet = gaps = 0
+    quiet = gaps = count = 0
     for v in tone:
         if abs(v) <= PEAK // 10:
             quiet += 1
             continue
         if quiet > rate // PITCH // 2:
             gaps += quiet
+            count += 1
         quiet = 0
+    m.say("the tone: %d gaps of silence, %.2f%% of its %.2f s" %
+          (count, 100.0 * gaps / len(tone), len(tone) / rate))
+    if gaps > GAPS * len(tone):
+        raise Failed("gaps of silence took %.2f%% of the tone, more than %g%%" %
+                     (100.0 * gaps / len(tone), 100 * GAPS))
     sounding = len(tone) - gaps
     rises = sum(1 for a, b in zip(tone, tone[1:]) if a < 0 <= b)
     if len(loud) < 0.8 * SECONDS * rate or sounding > 1.1 * SECONDS * rate:
@@ -399,7 +409,7 @@ def case_sound(m):
     m.inside("pw-play /run/tone.wav")
     # WirePlumber closes the device after a silence, which the file then has.
     m.until("! ls -l /proc/[0-9]*/fd 2> /dev/null | grep -q /dev/dsp")
-    heard(sound, begin)
+    heard(m, sound, begin)
     m.settled()
     # The panel's items move with what it holds, so the button and the
     # slider are found by what they show, not by fixed places.
