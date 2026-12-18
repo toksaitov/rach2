@@ -1,6 +1,6 @@
 # Two walks that make a large memory file slow
 
-[Issue #6511](https://github.com/toksaitov/rach2/issues/6511) asked why `machine.d3d-vkd3d.2` gave no result within its 900 s in the full run. One vkd3d-proton test of the part, `test_uav_clear_exhaustive_descriptors`, takes 900 s on Rach2 and 114 s on Debian. Two walks in our kernel take most of that time. The last release has them too, so this is a known limit of the release of 92, and the repair is work for after it.
+[Issue #6511](https://github.com/toksaitov/rach2/issues/6511) asked why `machine.d3d-vkd3d.2` gave no result within its 900 s in the full run. One vkd3d-proton test of the part, `test_uav_clear_exhaustive_descriptors`, took 900 s on Rach2 and takes 114 s on Debian. Two walks in our kernel took most of that time, and the last release has them too. The first is repaired on `milestone/92-apps-rdpfix`, which brings the test to some 200 s; the second remains.
 
 ## What was measured
 
@@ -24,7 +24,9 @@ lavapipe keeps its memory in one file in memory. For each block it makes the fil
 
 `zap_walks`, the kernel's count of these walks, read 135,096 at the end, some 200 a second, and stood still after the first 640 s of the test.
 
-**The change:** walk only when the file gets shorter or its table holds a page past the new end, which a read-around from the disk can put there. A helper that looks for such a page and one condition, some 20 lines in `shmem.c`. It touches every change of a memory file's length, tmpfs among them. A trial kernel with it was built and never measured.
+**The repair**, [#6570](https://github.com/toksaitov/rach2/issues/6570): `shmem_truncate` walks only when the file gets shorter or its table holds a page past the new end, which a read-around from the disk can put there (`holds_from`). It touches every change of a memory file's length, tmpfs among them.
+
+With it the test ran twice on 2026-12-19, as above but on the prepare copy's GNU disk of 2026-12-18 and a host's load of 19 at the first's start: 220 s and 199 s, each with Linux's 200,721 checks, and `zap_walks` read 0 at the end of the second. `guest.default.mapmusl`, `memfdmusl` and `truncmusl` passed on i686 and x86-64.
 
 ## The second walk: a mapping that goes
 
@@ -32,7 +34,7 @@ lavapipe keeps its memory in one file in memory. For each block it makes the fil
 
 **The change:** give `struct filemap` a link back to the pointer that names it, so that it leaves the list in one step. A field, and a few lines where a mapping joins the list and where it leaves.
 
-Both are needed: without the second the 280 s stay.
+With the first walk gone the test takes 199 to 220 s, against Debian's 114 s, so the second walk costs less than the 280 s its samples suggested; how much is not measured.
 
 Linux needs neither walk. It keeps each file's regions in a tree of the file's own (`i_mmap`).
 
