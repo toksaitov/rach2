@@ -79,3 +79,61 @@ Each run below used e2e1576a6 with one order broken in `rach2/sys/fs`, on seed 6
 * A file or directory whose name and inode both go is not judged. That is what a stale inode-table block written with a stale directory block would leave. The digest catches a synced file lost so, but nothing catches the makers' directories or their unsynced files (loop d).
 * The free counts of a group and of the superblock are not judged either way, also after the repair.
 * The timing between processes varies only with the seed and with the host's load. Nothing forces a particular order of two processes.
+
+## A save beside a large copy
+
+Task [#6569](https://github.com/toksaitov/rach2/issues/6569) took the repair of [#6540](https://github.com/toksaitov/rach2/issues/6540) from `later/save-wait` onto `milestone/92-apps-rdpfix`. An inode's `fsync`, and the commit of its new name, write that inode's part of the inode table block alone. Each neighbour whose slot may name blocks the device lacks goes as the device holds it (`bcache_sync_slot`, `bcache_order_slot`). The runs below used KVM on the testing host on 2026-12-19. The repaired kernels were built from `task/6569`, and the control kernels from the milestone branch at 225f84568, the same tree without the repair.
+
+### The new case
+
+`saves-copy` saves four synced files of 2,500 bytes eight times, as an editor saves with an `fsync` before the rename. Before each save, a copy grows by 1 MiB without a sync. The copy's inode, 17, shares the files' table block, which holds inodes 17 to 32. The volume has the root's features, is 64 MiB and has groups of 4 MiB, so the copy's 8 MiB cross groups and reach its double-indirect block. The flusher's periodic write-back is stopped and the dirty thresholds are raised, so only the saves and the load's syncs write. `check.py` counts the copies' blocks each save writes between the guest's mark before its create and the mark after its rename.
+
+| Kernel | Architecture | Writes per save | Flushes | Copy blocks per save | Create, write and `fsync`, ms | Rename, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| control | x86-64 | 11 to 13 | 5 to 6 | 257 to 259 | 27.4 to 33.6 | 6.1 to 7.1 |
+| control | i686 | 11 to 13 | 5 to 6 | 257 to 259 | 28.0 to 35.6 | 6.4 to 7.6 |
+| repaired | x86-64 | 9 to 10 | 4 | 0 | 20.8 to 22.8 | 8.6 to 13.0 |
+| repaired | i686 | 9 to 10 | 4 | 0 | 22.3 to 29.5 | 6.1 to 7.2 |
+
+On the control kernel, each save wrote every block the copy had dirtied since the previous save: 256 data blocks and the pointer blocks above them. In every save on both kernels, the saved file's inode was 18 to 22, in the copy's table block. On the control kernel the case fails at each of the eight saves. The guest's times are for the record only, since the log goes to the host's disk, which writes 1 MiB in a few milliseconds. The timed load below shows what the copy's blocks cost a save.
+
+On the repaired kernel, the two saves the repair leaves to the whole write took it, as #6540's limits say. A save whose new name went into the directory block holding a second copy's name, which the device lacked, wrote 2,308 blocks of the copies, all of their dirty blocks. A save right after two `mkdir`s in the copy's table block wrote 259, copy 0's last 1 MiB and its pointer blocks.
+
+The replay cut the power at every write. Of the writes since the last flush, each cut lost each one in turn, and every volume `e2fsck -fn` passed was then mounted writable by the same kernel and judged again. Each copy must hold its own bytes in every block below its size. On each architecture, the log had 149 writes and 59 flushes, and all 674 cuts passed both judges.
+
+The manager merged the two kernel commits into the milestone branch at 992f516aa, with a count in `slot_held` renamed. Rebased onto c1ec175fb, `saves-copy` passed again on both architectures. Each near save wrote 9 or 10 blocks with 4 flushes and none of the copies', the name save 2,308 of the copies' blocks and the mkdir save 259, and all 674 cuts passed both judges.
+
+### The power-cut rounds
+
+The cases below ran on the repaired kernel at seed 6315, each on both architectures, cut and judged as the earlier sections describe. Every cut passed. `sizes` ran in a first launch, stopped once it had passed, and the rest in a second.
+
+| Case | Cuts on x86-64 | Cuts on i686 |
+| --- | ---: | ---: |
+| `sizes` | 846 | 846 |
+| `saves` | 15,038 | 15,038 |
+| `truncs`, at every write and mounted | 21,732 | 20,464 |
+| `renames`, at every write and mounted | 2,916 | 2,916 |
+| `renames-beside`, at every write and mounted | 10,439 | 10,358 |
+| `ops-root` | 21,328 | 21,379 |
+| `ops` | 13,261 | 13,206 |
+
+Seeds 1 to 4 of `truncs`, `renames` and `renames-beside` were started and then stopped after a minute, unjudged, since the manager runs ext2cut and persist on both architectures at 992f516aa, which holds the same kernel code.
+
+### The save beside a copy, timed
+
+`save-wait/beside.c` is the guest's process 1 and `save-wait/run.sh` boots it on each kernel in turn, in QEMU under KVM with 4 processors and 6 GiB. The volume is a sparse file of 24 GiB on the testing host, made with the features of the LENOVO's data partition and attached as a virtio disk. A child copies a sparse file of 4 GiB with reads and writes of 128 KiB, as `cp` does, while the parent saves a document of 4 KiB ten times, half a second apart: a create, a write, an `fsync` and a rename over the old one. In the row "near", the document's inode, 15 or 16, shares the copy's table block with the copy, 14. In the row "far", 64 files lie between, and the document's inode is 79 or 80, four table blocks away. The figures are for the saves that ended while the copy ran, from the create to the end of the rename, in seconds. The demo's kernel is e8df5a1c38 and the control is the milestone at 225f84568. Each round ran the three kernels in turn, and two rounds ran one after the other, on 2026-12-19, while other accounts kept the host at a load of 30 to 37 on its 32 threads.
+
+| Kernel | Round | Near saves during the copy | Near, middle | Near, longest | Far, middle | Far, longest | Copies, s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| demo | 1 | 10 | 1.35 | 2.41 | 0.66 | 1.44 | 23.6 and 51.1 |
+| demo | 2 | 10 | 2.26 | 2.61 | 0.74 | 2.19 | 36.4 and 39.6 |
+| control | 1 | 7 | 1.99 | 3.96 | 0.36 | 0.49 | 23.0 and 17.9 |
+| control | 2 | 7 | 1.91 | 3.45 | 0.25 | 0.36 | 21.2 and 14.6 |
+| repaired | 1 | 10 | 0.36 | 0.58 | 0.41 | 0.72 | 20.2 and 17.8 |
+| repaired | 2 | 10 | 0.27 | 0.39 | 0.30 | 0.44 | 13.6 and 13.9 |
+
+Every far row had ten saves during the copy. On the control kernel, the middle near save took five to eight times the middle far one: its `fsync` took 0.51 to 3.32 s and its rename 0.62 to 2.21 s. The copy ended before the eighth near save did, and the three saves that ended after it took 0.08 to 1.66 s. On the repaired kernel, a near save took what a far one did, below the demo's in both rows. The demo's saves were slower in both rows, and its copies took longer.
+
+The demo's figures of 17 December (#6502) came from m3's load in QEMU guests on the same host: a longest save of 88, 36 and 19 s on the kernel of that day against 4, 6 and 5 s on the demo's, and in m3's table of 22:10 a middle of 2.9 s and a longest of 7.3 s on the demo's kernel. That load is not in the repository and its volume and memory differ from these, so the figures compare only within each run. In both, the kernel before the repair saves slowest beside the copy. Here, after the repair, the longest near save is below the demo's middle one.
+
+`e2fsck -fn` passed every volume after its guest powered off.
