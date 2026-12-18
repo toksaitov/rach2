@@ -6,7 +6,8 @@
  * allocated, the whole device once a file's list of shared blocks overflows
  * or goes with its node, an fdatasync after a change of times alone, a
  * second call made while the first waits for the disk, a neighbour's batch
- * that fills during that wait, and one block that fails.
+ * that fills during that wait, one block that fails, and the save of a
+ * document beside a large copy in its table block.
  */
 #ifndef EXT2_FSYNC_ROWS_H_
 #define EXT2_FSYNC_ROWS_H_
@@ -229,16 +230,78 @@ static void fsync_neighbour_row(void)
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "the neighbour volume unmounts clean");
 }
 
+/* What e2fsck may ask at a stop beside a neighbour whose inode a table
+ * block written in part left as the medium had it (`bcache_sync_slot`): the
+ * bits of blocks and inodes nothing names, the counts that follow them, an
+ * inode no name reaches, and a link count, which `fsync_lost_only` takes
+ * only above the names. */
+static const char *const fsync_lost_findings[] = {
+    "Free inodes count wrong",        "Free blocks count wrong",  "Directories count wrong",
+    "Block bitmap differences",       "Inode bitmap differences", "Unattached inode #",
+    "Unattached zero-length inode #", "Inode # ref count is",
+};
+
+/**
+ * Whether the e2fsck run that wrote fsck.out and findings.txt, which
+ * exited `status`, found at most what a table block written in part leaves:
+ * bits set that nothing names, never one clear under a name (a `+` among
+ * the differences), the free and directory counts, inodes no name reaches,
+ * and, with `counts`, a link count above the names, never below them.
+ * Prints the first other finding.
+ */
+static int fsync_lost_only(int status, int counts)
+{
+    void *f;
+    char *line;
+    int ok = status == 0 || status == 4, read = 0;
+
+    if (!ok) {
+        printf("  e2fsck -fn exited %d\n", status);
+        return 0;
+    }
+    f = fopen(fix_path("findings.txt"), "r");
+    while (f && (line = ext2_fixture_readline(f)) != 0) {
+        unsigned k, n = sizeof(fsync_lost_findings) / sizeof(fsync_lost_findings[0]);
+        int any = 0;
+
+        for (k = 0; k < n - (counts ? 0u : 1u); k++) {
+            any = any || matches_pattern(line, fsync_lost_findings[k]);
+        }
+        if (!any) {
+            printf("  e2fsck asks about: %s", line);
+            ok = 0;
+        }
+        free(line);
+    }
+    if (f) {
+        fclose(f);
+    }
+    f = fopen(fix_path("fsck.out"), "r");
+    read = f != 0;
+    while (f && (line = ext2_fixture_readline(f)) != 0) {
+        char *is = strstr(line, " ref count is ");
+        char *should = is ? strstr(is, "should be ") : 0;
+
+        if ((strstr(line, "bitmap differences") && strstr(line, "+")) ||
+            (should && strtol(is + 14, 0, 10) < strtol(should + 10, 0, 10))) {
+            printf("  e2fsck: %s", line);
+            ok = 0;
+        }
+        free(line);
+    }
+    if (f) {
+        fclose(f);
+    }
+    return ok && read;
+}
+
 /**
  * Stop the device right after an fsync of open file `h` of node `a` beside
- * node `b`, so that nothing else reaches it, and judge the stop: e2fsck
- * finds the volume clean and the driver's check mounts a copy writable and
- * clean, which the caller reads and unmounts. Whether it mounted.
+ * node `b`, so that nothing else reaches it, put the nodes and the mount,
+ * and use the image as the stop left it.
  */
-static int fsync_stop_judge(void *h, void *a, void *b)
+static void fsync_stop(void *h, void *a, void *b)
 {
-    int status;
-
     stop_after = writes_made;
     bcache_device_gone(&dev);
     OPS->release(&mnt, h);
@@ -250,6 +313,43 @@ static int fsync_stop_judge(void *h, void *a, void *b)
     stop_after = -1;
     dev.flags = BLOCK_FAULT_SAFE;
     use_image(wimg, wbytes);
+}
+
+/**
+ * Stop the device as `fsync_stop` does and judge the stop where it may hold
+ * blocks and inodes nothing names (`fsync_lost_only`, with `counts`): the
+ * driver's check mounts a copy writable, keeping them for e2fsck, which the
+ * caller reads and unmounts. Whether it mounted.
+ */
+static int fsync_stop_lost(void *h, void *a, void *b, int counts)
+{
+    int status;
+
+    fsync_stop(h, a, b);
+    status = e2fsck_status(wimg);
+    check(fsync_lost_only(status, counts), "e2fsck -fn finds at most what nothing names");
+    last_check[0] = 0;
+    check(copy_file(wimg, fix_path("check.ext2")), "the stop is copied for the check");
+    use_image(fix_path("check.ext2"), wbytes);
+    status = mount_image() == 0 && (mnt.flags & VFS_MS_RDONLY) == 0;
+    check(status, "the driver's check mounts the stop writable");
+    if (!status) {
+        printf("  the check found: %s\n", last_check);
+    }
+    return status;
+}
+
+/**
+ * Stop the device right after an fsync of open file `h` of node `a` beside
+ * node `b`, so that nothing else reaches it, and judge the stop: e2fsck
+ * finds the volume clean and the driver's check mounts a copy writable and
+ * clean, which the caller reads and unmounts. Whether it mounted.
+ */
+static int fsync_stop_judge(void *h, void *a, void *b)
+{
+    int status;
+
+    fsync_stop(h, a, b);
     status = e2fsck_status(wimg);
     check(status == 0, "e2fsck -fn finds the stop clean");
     if (status != 0) {
@@ -305,10 +405,12 @@ static void fsync_stop_row(void)
 /**
  * A stop right after an fsync of an unchanged file, beside a file of its
  * inode table block that grew by twenty blocks, one of them a pointer block:
- * the table block puts the neighbour's pointers on the device, so its
- * bitmap, descriptor and blocks go first, and the stop reads back whole.
- * The same beside a new directory, whose entries carry no tag, which writes
- * the whole device.
+ * the table block goes in part, with the neighbour's inode as the medium has
+ * it (`bcache_sync_slot`), so none of the neighbour's blocks is written. The
+ * stop reads the file whole and the neighbour as it was, and holds at most
+ * the neighbour's new blocks, whose bits the shared bitmap took to the
+ * medium, which nothing names. The same beside a new directory, which the
+ * stop finds clean.
  */
 static void fsync_table_row(int directory)
 {
@@ -337,12 +439,12 @@ static void fsync_table_row(int directory)
         check(write_at(b, next, sizeof(next), 0) == 0, "the neighbour grows by twenty blocks");
     }
     check(OPS->fsync(&mnt, h) == 0, "the unchanged file is synced");
-    if (!fsync_stop_judge(h, a, b)) {
+    if (directory ? !fsync_stop_judge(h, a, b) : !fsync_stop_lost(h, a, b, 0)) {
         unmount_image();
         return;
     }
     check(file_is("/own", own, sizeof(own)), "with the file whole");
-    check(directory || file_is("/next", next, sizeof(next)), "and the neighbour whole");
+    check(directory || file_is("/next", next, 0), "and the neighbour as it was on the medium");
     unmount_image();
 }
 
@@ -454,7 +556,7 @@ static void fsync_data_row(void)
 /* A row of two calls. Process A makes `sync` or an fsync of the file that
    grew, process B an fsync of its neighbour in the table block or an
    fdatasync of that file; `what` names it and `want` the wait B must be in
-   at A's request. */
+   at A's request, or NULL when B may end there. */
 struct beside_row {
     const char *what;
     const char *want;
@@ -466,12 +568,12 @@ struct beside_row {
 
 /* The run under way: the row, B's handle and result, the table block, and
    what B did at A's request: whether it ran, had ended, the kind of its
-   wait, whether the table block was then on the medium, and, when it had
-   ended, whether e2fsck found the medium as it stood then clean. */
+   wait, and, when it had ended or written the table block, whether e2fsck
+   found the medium as it stood then to name no unwritten block. */
 static const struct beside_row *beside;
 static void *beside_handle;
 static uint64_t beside_table;
-static int beside_rc, beside_fired, beside_ended, beside_table_written, beside_fsck;
+static int beside_rc, beside_fired, beside_ended, beside_fsck;
 static const char *beside_slept;
 
 /** Process B: its call. */
@@ -481,18 +583,21 @@ static void beside_second(void)
         beside->same ? OPS->fdatasync(&mnt, beside_handle) : OPS->fsync(&mnt, beside_handle);
 }
 
-/** Whether e2fsck finds a copy of the medium, as it stands, clean. */
-static int beside_medium_clean(void)
+/** Whether e2fsck finds a copy of the medium, as it stands, to hold at most
+ * blocks and inodes nothing names (`fsync_lost_only`), with a link count
+ * above the names when `counts` allows it. */
+static int fsync_medium_safe(int counts)
 {
-    int status;
+    int status, ok;
 
     fflush(image);
     check(copy_file(wimg, fix_path("beside.ext2")), "the medium is copied for e2fsck");
     status = e2fsck_status(fix_path("beside.ext2"));
-    if (status != 0) {
+    ok = fsync_lost_only(status, counts);
+    if (!ok) {
         ext2_fixture_head(fix_path("fsck.out"), 20);
     }
-    return status == 0;
+    return ok;
 }
 
 /** At the request the row names, give process B the turn and note what it
@@ -507,8 +612,8 @@ static void beside_pause(void)
     pass_turn();
     beside_ended = !turns_active();
     beside_slept = second_wait;
-    beside_table_written = fsync_written(beside_table) && !beside->at_table;
-    beside_fsck = !beside_ended || beside_medium_clean();
+    beside_fsck = (!beside_ended && (beside->at_table || !fsync_written(beside_table))) ||
+                  fsync_medium_safe(0);
     if (beside->fail) {
         stop_after = writes_made;
     }
@@ -516,10 +621,15 @@ static void beside_pause(void)
 
 /**
  * Two calls at once: process A's call, stopped at a disk wait with the file
- * that grew unwritten, must not let process B's call return, or write the
- * table block that points at that file's blocks, before those blocks are
- * written. Then both end, with the first failure when the row has one, and a
- * stop leaves a volume e2fsck and the driver's check find clean.
+ * that grew unwritten, must not let process B's call write a table block
+ * that points at that file's blocks before those blocks are written. An
+ * fdatasync of that file waits for them; an fsync of its neighbour writes
+ * the table block in part, with that file's inode as the medium has it
+ * (`bcache_sync_slot`), once the shared blocks A holds are written, or at
+ * once beside a sync of the device, and the medium then holds at most that
+ * file's new bits, which nothing names. Then both end, with the first
+ * failure when the row has one, and a stop leaves a volume e2fsck and the
+ * driver's check find clean.
  */
 static void fsync_beside_row(const struct beside_row *row)
 {
@@ -547,7 +657,7 @@ static void fsync_beside_row(const struct beside_row *row)
     beside = row;
     beside_handle = row->same ? hb : ha;
     beside_table = fsync_table_block(fsync_ino(b));
-    beside_rc = beside_fired = beside_ended = beside_table_written = 0;
+    beside_rc = beside_fired = beside_ended = 0;
     beside_slept = 0;
     beside_fsck = 1;
     write_pause = beside_pause;
@@ -555,10 +665,13 @@ static void fsync_beside_row(const struct beside_row *row)
     a_rc = row->device ? OPS->sync(&mnt) : OPS->fsync(&mnt, hb);
     write_pause = 0;
     finish_turns();
-    snprintf(what, sizeof(what), "%s: waits for %s, not %s", row->what, row->want,
+    snprintf(what, sizeof(what), "%s: waits for %s, not %s", row->what,
+             row->want ? row->want : "nothing or anything",
              beside_ended ? "nothing" : (beside_slept ? beside_slept : "anything"));
-    check(beside_fired && !beside_ended && beside_slept && streq(beside_slept, row->want), what);
-    check(!beside_table_written && beside_fsck, "and the medium points at no unwritten block");
+    check(beside_fired &&
+              (!row->want || (!beside_ended && beside_slept && streq(beside_slept, row->want))),
+          what);
+    check(beside_fsck, "and the medium points at no unwritten block");
     check(row->fail ? a_rc == -EIO && beside_rc == -EIO && !fsync_written(beside_table)
                     : a_rc == 0 && beside_rc == 0,
           "and both calls end with the right result");
@@ -576,16 +689,6 @@ static void *pending_handle, *pending_node;
 static unsigned char pending_bytes[20 * 4096];
 static uint64_t pending_table;
 static int pending_fired, pending_ended;
-
-/** The neighbour's bytes once its growth is on the medium. */
-static const unsigned char *pending_whole(void)
-{
-    static unsigned char whole[21 * 4096];
-
-    memset(whole, 0x3A, 4096);
-    __builtin_memcpy(whole + 4096, pending_bytes, sizeof(pending_bytes));
-    return whole;
-}
 
 /** Process B: the neighbour grows by twenty blocks, which stay in the batch's
  * images, and a change of its mode stores its inode. */
@@ -617,8 +720,8 @@ static void pending_pause(void)
  * the file, or sync of the device, stops at the file's data, process B
  * appends to a neighbour in the table block and chmods it, and A goes on. A
  * stop after A's call finds no pointer to a block whose data and bit are in
- * the batch's images: `device` leaves them there, and an fsync drains them
- * and writes them first.
+ * the batch's images: `device` leaves them there, and an fsync writes the
+ * table block in part, with the neighbour's inode as the medium has it.
  */
 static void fsync_pending_row(int device)
 {
@@ -656,16 +759,14 @@ static void fsync_pending_row(int device)
     OPS->release(&mnt, hb);
     if (fsync_stop_judge(ha, a, b)) {
         check(file_is("/own", own, sizeof(own)), "and the synced file reads back whole");
-        check(device ? file_is("/next", own, 4096) : file_is("/next", pending_whole(), 21 * 4096),
-              device ? "and the neighbour as it was on the medium" : "and the neighbour whole");
+        check(file_is("/next", own, 4096), "and the neighbour as it was on the medium");
         unmount_image();
     }
 }
 
 /* The file process B syncs and what it did, for `fsync_failed_row`. */
 static void *failed_handle;
-static int failed_rc, failed_fired, failed_ended;
-static const char *failed_slept;
+static int failed_rc, failed_fired;
 
 /** Process B: an fsync of the neighbour. */
 static void failed_second(void)
@@ -673,7 +774,7 @@ static void failed_second(void)
     failed_rc = OPS->fsync(&mnt, failed_handle);
 }
 
-/** At process A's first request, give B the turn and note its wait. */
+/** At process A's first request, give B the turn. */
 static void failed_pause(void)
 {
     if (current_proc != &proc_a || second_inside || failed_fired) {
@@ -681,18 +782,19 @@ static void failed_pause(void)
     }
     failed_fired = 1;
     pass_turn();
-    failed_ended = !turns_active();
-    failed_slept = second_wait;
 }
 
 /**
  * One block that fails, with every other write going through. A file grew by
  * twenty blocks in a table block it shares with a neighbour, and the highest
- * of them fails. Either the file's fsync fails with the neighbour's fsync
- * waiting on its list, or a sync of the device fails with nobody waiting.
- * The calls end in -EIO, a retry of the device while the block still fails
- * too, and no write has reached the table block. Once the block heals, a
- * sync writes the table block after it and the stop reads back whole.
+ * of them fails. Either the file's fsync fails while the neighbour's fsync
+ * writes the table block in part, with the file's inode as the medium has
+ * it (`bcache_sync_slot`), and succeeds, or a sync of the device fails with
+ * nobody waiting. The calls of the file and the device end in -EIO, and so
+ * does a retry of the device or of the neighbour while the block still
+ * fails, the failure having made the mount read-only, and the medium names
+ * none of the file's new blocks. Once the block heals, a sync writes the
+ * table block after it and the stop reads back whole.
  */
 static void fsync_failed_row(int device)
 {
@@ -725,8 +827,7 @@ static void fsync_failed_row(int device)
     check(fail_block > (int64_t)table, "its blocks lie past the table block");
     wlog_reset();
     failed_handle = ha;
-    failed_rc = failed_fired = failed_ended = 0;
-    failed_slept = 0;
+    failed_rc = failed_fired = 0;
     if (device) {
         a_rc = OPS->sync(&mnt);
     } else {
@@ -735,15 +836,13 @@ static void fsync_failed_row(int device)
         a_rc = OPS->fsync(&mnt, hb);
         write_pause = 0;
         finish_turns();
-        check(failed_fired && !failed_ended && failed_slept &&
-                  streq(failed_slept, "ext2 node state"),
-              "the neighbour's fsync waits for the file's list");
-        check(failed_rc == -EIO, "and fails with it");
+        check(failed_fired && failed_rc == 0,
+              "the neighbour's fsync writes its inode without the file's blocks");
     }
     check(a_rc == -EIO, "the call fails");
-    check(!fsync_written(table), "and the table block stays off the medium");
-    check(OPS->sync(&mnt) == -EIO && OPS->fsync(&mnt, ha) == -EIO && !fsync_written(table),
-          "and a retry of the device, with the block still failing, leaves it off too");
+    check(fsync_medium_safe(0), "and the medium names none of the file's new blocks");
+    check(OPS->sync(&mnt) == -EIO && OPS->fsync(&mnt, ha) == -EIO && fsync_medium_safe(0),
+          "and a retry of the device, with the block still failing, names none either");
     fail_block = -1;
     wlog_reset();
     check(OPS->sync(&mnt) == 0, "a sync after the block heals succeeds");
@@ -754,6 +853,76 @@ static void fsync_failed_row(int device)
         check(file_is("/next", next, sizeof(next)), "with the file whole");
         unmount_image();
     }
+}
+
+/**
+ * The save of a document beside a large copy, as an editor makes it: a file
+ * of the document's table block, the copy, has 151 dirty blocks; a new file
+ * there takes the document's new bytes, is synced and is renamed over the
+ * document. The fsync writes the new file's blocks, the shared blocks, its
+ * table block in part and the directory block of its name, and the rename
+ * the directory block and the table block in part again (`bcache_sync_slot`);
+ * neither writes a block of the copy. A stop right after the rename finds the
+ * document with the new bytes and the copy as the medium had it, and at most
+ * the copy's new bits, the old document's inode, which no name reaches, and
+ * the new file's count above its one name.
+ */
+static void fsync_save_row(void)
+{
+    static unsigned char copied[150 * 4096], old[4096], saved[2 * 4096];
+    void *doc, *c, *t, *h = 0, *tmp;
+    uint64_t ino, table;
+    uint32_t dirty;
+    int rc, err;
+
+    if (!fsync_mount(0)) {
+        return;
+    }
+    memset(copied, 0x5C, sizeof(copied));
+    memset(old, 0x0D, sizeof(old));
+    memset(saved, 0x5D, sizeof(saved));
+    doc = make_file(mnt.root, "doc", &rc);
+    c = make_file(mnt.root, "copy", &rc);
+    check(doc && c && write_at(doc, old, sizeof(old), 0) == 0 && OPS->sync(&mnt) == 0,
+          "a document of one block and an empty copy are on the medium");
+    t = doc && c ? make_file(mnt.root, "doc.tmp", &rc) : 0;
+    if (!t) {
+        check(0, "the save's new file is made");
+        return;
+    }
+    ino = fsync_ino(t);
+    table = fsync_table_block(ino);
+    check(table != 0 && fsync_table_block(fsync_ino(c)) == table &&
+              fsync_table_block(fsync_ino(doc)) == table,
+          "the document, the copy and the new file share a table block");
+    check(write_at(c, copied, sizeof(copied), 0) == 0, "the copy writes 150 blocks");
+    dirty = fsync_owned_dirty(fsync_ino(c));
+    check(dirty == 151, "which stay dirty with their indirect block");
+    check(OPS->open(&mnt, t, 2, &h) == 0 &&
+              OPS->write(&mnt, h, saved, sizeof(saved), 0) == (int32_t)sizeof(saved),
+          "the new file takes the document's two blocks");
+    if (!h) {
+        return;
+    }
+    check(OPS->fsync(&mnt, h) == 0 && fsync_owned_dirty(ino) == 0 &&
+              fsync_owned_dirty(fsync_ino(c)) == dirty,
+          "the new file is synced without a block of the copy");
+    check(OPS->rename(&mnt, mnt.root, "doc.tmp", mnt.root, "doc") == 0 &&
+              fsync_owned_dirty(fsync_ino(c)) == dirty,
+          "and renamed over the document without one");
+    OPS->put(&mnt, doc);
+    if (!fsync_stop_lost(h, t, c, 1)) {
+        unmount_image();
+        return;
+    }
+    check(file_is("/doc", saved, sizeof(saved)), "the stop finds the document with the new bytes");
+    tmp = walk("/doc.tmp", &err);
+    check(file_is("/copy", copied, 0) && !tmp,
+          "and the copy as it was on the medium, and no name of the new file but the document");
+    if (tmp) {
+        OPS->put(&mnt, tmp);
+    }
+    unmount_image();
 }
 
 /** The rows of one file's fsync and fdatasync, under a cache of 8192
@@ -771,11 +940,11 @@ static void fsync_rows(void)
     fsync_data_row();
     {
         static const struct beside_row rows[] = {
-            {"an fsync beside a list being written", "ext2 node state", 0, 0, 0, 0},
-            {"a failing fsync beside a list being written", "ext2 node state", 0, 0, 0, 1},
+            {"an fsync beside a list being written", "buffer", 0, 0, 0, 0},
+            {"a failing fsync beside a list being written", "buffer", 0, 0, 0, 1},
             {"an fdatasync of a list being written", "ext2 node state", 0, 1, 0, 0},
             {"an fdatasync of a table block being written", "buffer", 0, 1, 1, 0},
-            {"an fsync beside a sync of the device", "buffer", 1, 0, 0, 0},
+            {"an fsync beside a sync of the device", 0, 1, 0, 0, 0},
         };
         int i;
 
@@ -787,6 +956,7 @@ static void fsync_rows(void)
     fsync_pending_row(1);
     fsync_failed_row(0);
     fsync_failed_row(1);
+    fsync_save_row();
     bcache_set_limit(0);
 }
 

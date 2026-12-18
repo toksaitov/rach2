@@ -4047,6 +4047,7 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
         if (em->block_size == BCACHE_BLOCK_BYTES) {
             bcache_sync_last(dev, block_in_table, table_names, em);
             bcache_sync_owners(dev, table_owners);
+            bcache_sync_slots(dev, em->inode_size);
         }
     }
     return rc;

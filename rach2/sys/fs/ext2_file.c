@@ -1519,6 +1519,31 @@ static int table_write_ready(struct ext2_mount *em, struct ext2_node *n, uint64_
 }
 
 /**
+ * Write `n`'s part of its inode's table block `table` (`bcache_sync_slot`),
+ * or, where the block cannot go so, the neighbours' blocks
+ * (`table_write_ready`) and then the whole block, and then the directory
+ * blocks whose waits on the table block the write met
+ * (`bcache_sync_waiting`). When `table_write_ready` sets `*whole`, nothing
+ * more is written here and the caller writes the whole device. No lock is
+ * held. 0, or -errno.
+ */
+static int node_table_write(struct ext2_mount *em, struct ext2_node *n, uint64_t table, int *whole)
+{
+    int rc = bcache_sync_slot(em->dev, table, n->ino);
+
+    if (rc == 1) {
+        rc = table_write_ready(em, n, table, whole);
+        if (rc == 0 && !*whole) {
+            rc = bcache_sync_block(em->dev, table);
+        }
+    }
+    if (rc == 0 && !*whole) {
+        rc = bcache_sync_waiting(em->dev, table);
+    }
+    return rc;
+}
+
+/**
  * Write what regular file `n` left dirty, with no lock held, and flush the
  * disk's cache: its shared blocks and its own (`node_blocks_write`), then
  * its inode's table block, which `data_only` leaves out unless a field but
@@ -1528,19 +1553,27 @@ static int table_write_ready(struct ext2_mount *em, struct ext2_node *n, uint64_
  * dirtied `after` waits for the `first` pointers and inodes marked before
  * it, and a table block for the blocks it names (`bcache_sync_block`).
  * The directory blocks that took a name for the file since its last
- * `fsync` are on its list (`name_commit`), each written after the table
- * block it waits for, so that a file made, linked or renamed keeps its new
- * name after the call, as Linux's ext2 writes a name before its call
- * returns; a list that overflowed writes the whole device instead. The
- * directory blocks that still wait for the table block go after it
- * (`bcache_sync_waiting`), so that a neighbour made there has its name too.
+ * `fsync` are on its list (`name_commit`), each written after the part of
+ * the table block it waits for (`bcache_order_slot`), so that a file made,
+ * linked or renamed keeps its new name after the call, as Linux's ext2
+ * writes a name before its call returns; a list that overflowed writes the
+ * whole device instead. The directory blocks whose waits on the table
+ * block the write met go after it (`bcache_sync_waiting`), so that a
+ * neighbour made there whose inode went with it has its name too.
  *
  * Another call's write of `n`'s list is waited for first, so that this one
  * returns with those blocks on the device (`node_write_ready`). The table
- * block holds other inodes as they are in memory, so `table_write_ready`
- * goes before it: a stop after the call finds no neighbour's pointer to a
- * block that is free or unwritten, and after a failure no table block goes
- * out.
+ * block holds other inodes as they are in memory, and a neighbour's inode
+ * may name blocks the device lacks, such as those of a file being copied.
+ * So the block goes out in part (`bcache_sync_slot`): `n`'s inode as memory
+ * has it, each neighbour that may name such a block (`table_names`) as the
+ * device has it, and the rest as memory has them, which name only blocks
+ * on the device. The block stays dirty for its whole write later, and the
+ * call writes none of the neighbours' blocks. Where it cannot go so, as
+ * while an older image of it waits for its write, the neighbours' blocks go
+ * first (`table_write_ready`) and then the whole block. Either way a stop
+ * after the call finds no neighbour's pointer to a block that is free or
+ * unwritten, and after a failure no table block goes out.
  *
  * A list that overflowed, or went with its node or to a write of the whole
  * device under way, makes it the whole device's `bcache_sync`, as a table
@@ -1574,17 +1607,12 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
         rc = node_blocks_write(em, n);
     }
     if (rc == 0 && !whole && with_table) {
-        rc = table_write_ready(em, n, table, &whole);
+        rc = node_table_write(em, n, table, &whole);
     }
     device = rc == 0 && whole;
     if (device) {
         ext2_device_write_begin(em);
         rc = bcache_sync(em->dev);
-    } else if (rc == 0 && with_table) {
-        rc = bcache_sync_block(em->dev, table);
-        if (rc == 0) {
-            rc = bcache_sync_waiting(em->dev, table);
-        }
     }
     if (rc == 0) {
         rc = block_flush(em->dev);
