@@ -584,3 +584,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the case gives the account a `.bashrc` with Debian's prompt, whose escape sets the window's title, and types only once the active terminal's title shows it, which VTE sets only after it has read the shell's first prompt from the pseudo-terminal (adf593ec5). Nothing in the system.
 * Status: unreported.
 * Next: read VTE's main for a change to `send_child` or to the order of `spawn_async_cb`, try the newer VTE of the new system, then report it with a reduced reproduction. Two ways to mend it: VTE keeps what is typed before the pseudo-terminal is set and writes it once the pseudo-terminal is set, or xfce4-terminal shows the window from the start's callback.
+
+## GTK 3's text paste acts on the keys that follow it before its text arrives
+
+* Project: GTK 3.24.52, nixpkgs' `gtk+3` in the new system, under Mousepad 0.7.0 on labwc 0.20.2 and wlroots 0.20.2; Rach2 keeps no source. Lines are from upstream's tag `3.24.52`.
+* Fails: keys typed after Ctrl+V in a GtkTextView are acted on before the pasted text is inserted, so Ctrl+A and Ctrl+C right after a paste copy the text that the paste was to replace, and the paste then inserts that copy. `gtk_text_buffer_paste_clipboard` asks for `GTK_TEXT_BUFFER_CONTENTS` with `gtk_clipboard_request_contents` and returns (`gtk/gtktextbuffer.c:3872`). When the selection offers no such target, `clipboard_clipboard_buffer_received` calls `gtk_clipboard_wait_is_rich_text_available` (`gtk/gtktextbuffer.c:3658`), whose `gtk_clipboard_wait_for_contents` runs a nested main loop that dispatches key events (`gtk/gtkclipboard.c:1436`), and only then asks for the text with `gtk_clipboard_request_text` (`gtk/gtktextbuffer.c:3670`). A copy handled in that loop makes the program the clipboard's owner, and the request for the text is answered from the copy.
+* Found: 2026-12-18, the testing host, milestone 92, task 6542. The installed RDP case `xfce` stood still at its copy after a client's copy, in a full run and its repeat under load.
+* Reproduction: in Mousepad on the RDP server's private desktop, with a text selected and the client's text on the clipboard, send Ctrl+V, Ctrl+A and Ctrl+C back to back. Mousepad's Wayland trace shows its `wl_data_device.set_selection` with no `wl_data_offer.receive` before it or after it; the clipboard then holds the old text and nothing is selected.
+* Evidence: issue #6542's comments, with the trace's lines and the probe's.
+* Rach2: the case waits, by the desktop's primary selection, until the paste has replaced the selected text, and again until Ctrl+A has selected the pasted text, before it sends Ctrl+C (ffbd9adbc). Nothing in the system.
+* Status: unreported.
+* Next: try GTK 3's main branch, and the same keys on X11, where the same nested loop runs. A report can carry the key sequence above. GTK 4's text widgets, which paste through `GdkClipboard`, were not read.
