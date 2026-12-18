@@ -22,6 +22,7 @@ void change(const char *path);
 void move(const char *from, const char *to);
 void dir_move(const char *from, const char *to);
 void removing(const char *path);
+void sysctl(const char *p, const char *value);
 unsigned long digest(int fd, long long size, const long long *chunks, int n);
 unsigned long crc32(unsigned long crc, const void *buf, unsigned long len);
 void ops_load(void);

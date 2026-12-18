@@ -3,8 +3,9 @@
  * the host logs and then cuts at points of: either many directories with a
  * small file each, made and removed, or many files each written behind a lock
  * file as Nix writes its store, some synced and named on the console, beside
- * a loop of temporary files made and removed in turn; or files moved, cut
- * and made longer, or saved by a rename over them; or, with cut.load=ops,
+ * a loop of temporary files made and removed in turn; or files moved, put in
+ * their places as Steam puts an update's, cut and made longer, or saved by a
+ * rename over them; or, with cut.load=ops,
  * the operations of ops.c by several processes, or its loads of truncates
  * beside new directories and of renames in one directory block; or, with
  * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
@@ -32,6 +33,7 @@
 
 #define FILE_BYTES 2500
 #define GROUP      250 /* the directories to a directory, without `cut.group=` */
+#define PLACES     40  /* the directories `places` moves into, which replay.py has too */
 
 /* The sizes of `tails` and `large`, which replay.py has too: the block a file
  * fills, what a cut leaves of it, how long it is made after, and the size from
@@ -718,6 +720,49 @@ static void moves(long n)
 }
 
 /**
+ * Put `n` files in their places as Steam puts an update's: written and
+ * synced in the directory stage, then each moved by rename into one of
+ * PLACES directories made and synced before, with no sync from the first
+ * move to the last. The console names each synced file, and each move before
+ * it begins, which waits for the host's answer: from then on the file may be
+ * under either name, and must be under one of them. With `cut.flusher` the
+ * flusher wakes and writes back every 50 ms from the first move on, so that
+ * the cache writes and lets go the moves' old names while the moves go on,
+ * as it does for an update that moves for longer than the dirty expiry.
+ */
+static void places(long n)
+{
+    char from[64], to[64];
+    long i;
+
+    require(mkdir(VOLUME "/stage", 0755) == 0 && mkdir(VOLUME "/place", 0755) == 0, "mkdir");
+    for (i = 0; i < PLACES; i++) {
+        snprintf(to, sizeof(to), VOLUME "/place/%ld", i);
+        require(mkdir(to, 0755) == 0, to);
+    }
+    for (i = 0; i < n; i++) {
+        snprintf(from, sizeof(from), VOLUME "/stage/%ld", i);
+        put(from, 'u', 0, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(from, sizeof(from), VOLUME "/stage/%ld", i);
+        note_synced(from);
+    }
+    if (strstr(cmdline, "cut.flusher") != NULL) {
+        sysctl("/proc/sys/vm/dirty_writeback_centisecs", "5");
+        sysctl("/proc/sys/vm/dirty_expire_centisecs", "5");
+    }
+    for (i = 0; i < n; i++) {
+        snprintf(from, sizeof(from), VOLUME "/stage/%ld", i);
+        snprintf(to, sizeof(to), VOLUME "/place/%ld/%ld", i % PLACES, i);
+        move(from, to);
+        require(rename(from, to) == 0, to);
+    }
+    say("ext2cut: placed\n");
+}
+
+/**
  * Write `n` files and sync them, then save each SAVE_ROUNDS times as an
  * editor does: the next generation written to the file's name with `.new`
  * after it and renamed over the file, with an fsync before the rename in
@@ -807,6 +852,7 @@ static void large(void)
 /**
  * Run on the mounted volume the load of files that the kernel's arguments
  * name: with `cut.moves=` it is `moves` of that many things; with
+ * `cut.places=` it is `places` of that many files; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
  * `cut.saves=` it is `saves` of that many files; else `n` directories a
  * round for `rounds` rounds, with `every` between synced files, `per`
@@ -817,7 +863,7 @@ static void large(void)
  */
 static void file_load(long n, long rounds, long every, long per)
 {
-    long moved = opt("cut.moves=", 0);
+    long moved = opt("cut.moves=", 0) + opt("cut.places=", 0);
     long sized = opt("cut.sizes=", 0);
     long saved = opt("cut.saves=", 0);
     pid_t mix = -1;
@@ -832,8 +878,10 @@ static void file_load(long n, long rounds, long every, long per)
         if (mix == 0)
             temporary();
     }
-    if (moved > 0)
+    if (opt("cut.moves=", 0) > 0)
         moves(moved);
+    if (opt("cut.places=", 0) > 0)
+        places(moved);
     if (sized > 0) {
         require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
         tails(sized);

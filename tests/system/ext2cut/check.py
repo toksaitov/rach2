@@ -16,9 +16,16 @@ names still wait in the cache when the removals begin, from the last name
 back, and a short queue keeps the disk's requests small, so that a removal's
 write has a long way of blocks before it. The case `moves` moves synced files
 and directories into directories made a moment before, by rename and by link,
-with no sync between. The case `sizes` cuts synced files inside their block
-and makes them longer again, then syncs the file beside each, and takes two
-files past 2 GiB in two processes, on a volume without `large_file`. The case
+with no sync between. The case `places` puts 600 synced files in their places
+as Steam puts an update's, each renamed from one directory into one of 40
+made and synced before, with no sync between, and is cut after each write
+too; its moves must take fewer flushes of the disk than one for each ten
+(`MOVE_FLUSHES`), and every case prints the flushes its moves took.
+`places-flusher` does the same with the flusher waking every 50 ms, so that
+the moves' old names are written and their files let go while the moves go
+on. The case `sizes` cuts synced files inside their block and makes them
+longer again, then syncs the file beside each, and takes two files past 2 GiB
+in two processes, on a volume without `large_file`. The case
 `saves` syncs 300 files and saves each three times as an editor does, written
 to a second name and renamed over the first, with an fsync before the rename
 in every other save and a directory's fsync now and then; each file must be
@@ -223,6 +230,8 @@ CASES = {
     "names-mix": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back cut.mix",
                   {"memory": 1024, "queue": 4}, False),
     "moves": ("cut.moves=180", {}, False),
+    "places": ("cut.places=600", {}, True),
+    "places-flusher": ("cut.places=600 cut.flusher", {}, True),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "saves": ("cut.saves=300", {}, True),
@@ -236,6 +245,12 @@ CASES = {
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
                        "every"),
 }
+
+# The cases whose moves must take fewer flushes of the disk than one for so
+# many moves: a move between directories writes nothing, its old name's
+# removal left in the cache behind the new one, and the cache's write-back
+# flushes once for each level of what waits, for all the moves at once.
+MOVE_FLUSHES = {"places": 10}
 
 # Each case of a volume a cut left: its image beside this script, compressed
 # by xz, and the directories to a directory of the load that made it.
@@ -459,6 +474,19 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
     return said
 
 
+def move_flushes(work):
+    """The moves the guest of `work` named, and the flushes its log has from
+    the note of the first to that of the last: what the moves but the last
+    cost, with what the write-back sent meanwhile."""
+    with open(os.path.join(work, "notes")) as f:
+        at = [int(line.split()[-1]) for line in f if line.startswith("move ")]
+    if len(at) < 2:
+        return len(at), 0
+    entries = replay.parse(os.path.join(work, "log"))[0]
+    first, last = replay.prefix(entries, at[0]), replay.prefix(entries, at[-1])
+    return len(at), sum(1 for e in entries[first:last] if e.flush)
+
+
 def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch="x86_64"):
     """Run case `name` in the directory `work` on `arch`, with the kernel's
     arguments `more` added and the shape's `changes` made; raise Failed on a
@@ -481,6 +509,13 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     trap = make_volume(work, base, shape)
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
+    moves, flushes = move_flushes(work)
+    if moves > 1:
+        print("ext2cut: %s: %d moves took %d flushes of the disk" % (name, moves, flushes),
+              flush=True)
+    if name in MOVE_FLUSHES and flushes * MOVE_FLUSHES[name] >= moves:
+        raise Failed("%d moves took %d flushes of the disk, one or more for each %d"
+                     % (moves, flushes, MOVE_FLUSHES[name]))
     status, output = e2fsck(os.path.join(work, "disk.img"))
     if trap is not None:
         # The stop keeps the error bit for e2fsck, and the frees the mount

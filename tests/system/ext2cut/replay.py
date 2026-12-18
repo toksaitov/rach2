@@ -128,8 +128,10 @@ MOUNTS = 8
 SILENCE = 300
 
 
-# The directories that `moves` of load.c makes, beside those of its things.
-MOVES_DIRS = r"/old|/new|/new/\d+(/a(/b)?)?|/old/\d+|/new/\d+/a/b/d"
+# The directories that `moves` of load.c makes, beside those of its things,
+# and those of its `places`, which moves its files into PLACES of them.
+MOVES_DIRS = r"/old|/new|/new/\d+(/a(/b)?)?|/old/\d+|/new/\d+/a/b/d|/stage|/place|/place/\d+"
+PLACES = 40
 # The files of load.c's `saves`, and the generations each is saved in after
 # its first, SAVE_ROUNDS there.
 SAVE = re.compile(r"/save/saved-by-rename\.(\d+)(\.new)?")
@@ -508,6 +510,9 @@ class Reader:
                 return [pattern("m", 0, i), pattern("x", 0, i)]
             if path in (moved_from(i), moved_to(i)):
                 return pattern("m", 0, i)
+        m = re.fullmatch(r"/stage/(\d+)|/place/(\d+)/(\d+)", path)
+        if m and (m.group(1) or int(m.group(3)) % PLACES == int(m.group(2))):
+            return pattern("u", 0, int(m.group(1) or m.group(3)))
         if re.fullmatch(r"/fill|/s[01]/fill\.\d{4}|/x/x\.[0-9a-f]+|/trap", path):
             return b""
         if path == "/ballast":

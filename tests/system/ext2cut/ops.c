@@ -1281,7 +1281,7 @@ static void hog(long mib)
 }
 
 /** Write `value` to the file of /proc/sys `p`. */
-static void sysctl(const char *p, const char *value)
+void sysctl(const char *p, const char *value)
 {
     int fd = open(p, O_WRONLY);
 
