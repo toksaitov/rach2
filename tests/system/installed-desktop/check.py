@@ -14,8 +14,10 @@ The cases are the functions below named case_*, all by default. Each prints
 `desktop: CASE: pass` or `desktop: CASE: fail: WHY`, and the status is 0 when
 all passed. A failed case's directory is kept, with the console's record in
 `serial.log` and the last picture of the screen in `last.png`; `--keep` keeps
-the others too. `--patient`, which the suite's runner gives every such script,
-changes nothing here.
+the others too. A TERM fails the case under way with the step it was in,
+prints the last lines of its `serial.log` and ends the script with status
+143. `--patient`, which the suite's runner gives every such script, changes
+nothing here.
 
 DISK is the desktop's with check.nix and nix/compat/example.nix added, which
 `make ARCH=x86_64 nix-desktop-check` has Nix build. Needs what run.sh needs.
@@ -61,16 +63,28 @@ class Failed(Exception):
     """A case met something other than what it expects."""
 
 
+class Stopped(Failed):
+    """The script was told to stop, as a run's bound does, before the case
+    ended."""
+
+
+def stop(*_):
+    """End the case under way as a failure, which keeps its directory."""
+    raise Stopped("stopped by a signal")
+
+
 class Desktop:
     """A machine of run.sh's, with its state in `work`."""
 
     def __init__(self, work, disk):
         self.work = work
+        self.step = "none"
         self.env = dict(os.environ, RACH2_DESKTOP=work, RACH2_DESKTOP_DISK=os.path.abspath(disk),
                         RACH2_DESKTOP_MEMORY="4G")
 
     def run(self, *args, stdin=None, env=None):
         """Run one of run.sh's commands and return what it printed."""
+        self.step = " ".join(args)
         done = subprocess.run(["sh", RUN, *args], input=stdin or b"", stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, env=dict(self.env, **(env or {})),
                               check=False)
@@ -565,6 +579,18 @@ def case_bare(m):
     Console(m).login("root")
 
 
+def tail(path):
+    """Print the last lines of the console's record, which a runner that
+    stops the script and removes its scratch would otherwise lose."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()[-60:]
+    except OSError as e:
+        lines = ["no record: %s" % e]
+    for line in lines:
+        print("desktop: serial: %s" % line, flush=True)
+
+
 def main(args):
     """Run the cases `args` names; returns the exit status."""
     cases = {k[5:]: f for k, f in globals().items() if k.startswith("case_")}
@@ -576,7 +602,7 @@ def main(args):
     if not os.path.exists(args[0]):
         print("desktop: %s: not built" % args[0], file=sys.stderr)
         return 2
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGTERM, stop)
     status = 0
     scratch = os.environ.get("TMPDIR") or os.path.join(REPO, "build/tmp")
     os.makedirs(scratch, exist_ok=True)
@@ -587,7 +613,7 @@ def main(args):
         try:
             cases[name](m)
         except Failed as e:
-            why = str(e)
+            why = str(e) if not isinstance(e, Stopped) else "%s in: %s" % (e, m.step[:300])
             subprocess.run(["sh", RUN, "shot", os.path.join(work, "last.png")], env=m.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=False)
@@ -603,6 +629,9 @@ def main(args):
         if why:
             status = 1
             print("desktop: %s: fail: %s (%s)" % (name, why, work), flush=True)
+            if why.startswith("stopped by a signal"):
+                tail(os.path.join(work, "serial.log"))
+                return 143
         else:
             print("desktop: %s: pass" % name, flush=True)
     return status

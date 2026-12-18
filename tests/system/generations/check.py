@@ -25,7 +25,8 @@ default; `--list` names them. Each prints `generations: CASE: pass` or
 case's directory is kept, with its console in `console`; `--keep` keeps the
 others too. A machine that says nothing for SILENCE seconds fails its case,
 unless `--patient` leaves the end of a stuck machine to whoever runs the
-script.
+script. A TERM fails the case under way with the console text it last waited
+for, prints the last lines of its console and ends the script with status 143.
 
 --prepare needs Nix, mke2fs, debugfs, sfdisk and unshare, which it finds
 where ../../../tools/setup/e2fsprogs_path.py looks, /usr/sbin among them,
@@ -38,6 +39,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -120,6 +122,14 @@ CUT = (
 
 class Failed(Exception):
     """A case met something other than what it expects."""
+
+
+STOPPED = "stopped by a signal"
+
+
+def stop(*_):
+    """End the case under way as a failure, which keeps its directory."""
+    raise Failed("%s; the last wait was for '%s'" % (STOPPED, Machine.waiting))
 
 
 def run(*args, **more):
@@ -211,6 +221,8 @@ class Machine:
 
     # The seconds of silence that end a machine as stuck, None for no end.
     silence = SILENCE
+    # What the newest expect() waits for, which a stop names.
+    waiting = "nothing yet"
 
     def __init__(self, work, base, gens, cache):
         self.work = work
@@ -268,6 +280,7 @@ class Machine:
     def expect(self, want, never=None):
         """Wait for the regular expression `want` past what was matched before,
         and return its match; fail if `never` comes first."""
+        Machine.waiting = want
         while True:
             ended = self.qemu.poll() is not None
             text = self.text[self.seen:]
@@ -1074,6 +1087,18 @@ def check(name, f, top, made, work):
     return None
 
 
+def tail(path):
+    """Print the last lines of a console's record, which a runner that stops
+    the script and removes its scratch would otherwise lose."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()[-60:]
+    except OSError as e:
+        lines = ["no record: %s" % e]
+    for line in lines:
+        print("generations: console: %s" % line, flush=True)
+
+
 def main(args):
     """Prepare a directory, or run the cases `args` names; returns the exit
     status."""
@@ -1104,6 +1129,7 @@ def main(args):
             return 2
     with open(os.path.join(top, RECORD), encoding="ascii") as f:
         made = json.load(f)
+    signal.signal(signal.SIGTERM, stop)
     status = 0
     for name in args[1:] or cases:
         work = tempfile.mkdtemp(prefix="rach2-generations.", dir=os.environ.get("TMPDIR"))
@@ -1112,6 +1138,9 @@ def main(args):
         if why:
             status = 1
             print("generations: %s: fail: %s (%s)" % (name, why, work), flush=True)
+            if why.startswith(STOPPED):
+                tail(os.path.join(work, "console"))
+                return 143
             continue
         print("generations: %s: pass, %d s" % (name, time.monotonic() - begun), flush=True)
         if not keep:
