@@ -246,14 +246,16 @@ struct bbuf; /* the buffer cache's buffer, bcache.h */
 
 /* An order an operation of a file system asked of the buffer cache: its
  * later changes of blocks that carry orders reach the device only after
- * block `blk` of `dev` as it stood at the count of marks `k`. `t` is the
- * block's buffer then, kept from the heap by a count in its waiters until
- * the operation ends, or NULL when the block was on the device already
- * (bcache.h). */
+ * block `blk` of `dev` as it stood at the count of marks `k`, or only after
+ * the part of it `owner` has, when `owner` is not 0 (`bcache_order_slot`).
+ * `t` is the block's buffer then, kept from the heap by a count in its
+ * waiters until the operation ends, or NULL when the block was on the
+ * device already (bcache.h). */
 struct bcache_token {
     struct bbuf *t;
     void *dev;
     uint64_t blk;
+    uint64_t owner;
     uint64_t k;
 };
 

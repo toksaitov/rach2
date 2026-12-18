@@ -140,11 +140,15 @@ struct block_device {
     /* The blocks a sync of the buffer cache writes last, whether one may
      * name an owner's blocks, and their argument (`bcache_sync_last`). NULL
      * names none, and says yes to every owner. `sync_owners` bounds the
-     * owners one may name, or is NULL (`bcache_sync_owners`). */
+     * owners one may name, or is NULL (`bcache_sync_owners`), and
+     * `sync_slot` is the bytes each owner has in such a block, in the
+     * owners' order, or 0 when they have none of their own
+     * (`bcache_sync_slots`). */
     int (*sync_last)(void *arg, uint64_t blk);
     int (*sync_names)(void *arg, uint64_t blk, uint64_t owner);
     int (*sync_owners)(void *arg, uint64_t blk, uint64_t *first, uint64_t *count);
     void *sync_last_arg;
+    uint32_t sync_slot;
     /* A `BLOCK_WRITE_THROUGH` disk answered a write without its flush, and
      * no flush has reached the disk since. Set and cleared by its driver. */
     volatile int unflushed;

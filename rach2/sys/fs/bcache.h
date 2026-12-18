@@ -134,7 +134,9 @@ struct bcache_wait {
                           * or NULL for an order met when the wait was made */
     block_device_t *dev; /* its key then, to tell a buffer used again */
     uint64_t blk;
-    uint64_t k; /* the count of marks it waits for */
+    uint64_t owner; /* the owner whose part of the block it waits for, or 0
+                     * for the whole block (`bcache_order_slot`) */
+    uint64_t k;     /* the count of marks it waits for */
 };
 
 struct bcache_waits {
@@ -308,6 +310,24 @@ int bcache_settle(struct bbuf *b, uint64_t dirtied);
  *         that then writes the block with `bcache_sync_block_ordered`.
  */
 int bcache_order_after(block_device_t *dev, uint64_t blk);
+/**
+ * `bcache_order_after` for the part of block `blk` that belongs to `owner`
+ * alone, a block of the class `bcache_sync_last` names with a part for each
+ * of its owners (`bcache_sync_slots`), such as an inode's slot in ext2's
+ * inode table: the changes after it wait for `owner`'s part as it stands
+ * now. A write of the whole block after now meets the order, and so does a
+ * write of the block that carries that part as the cache holds it while
+ * other parts go as the device holds them (`bcache_sync_slot`). An `owner`
+ * of 0, a block with no parts, and a second order of the operation on the
+ * same block for another owner order the whole block.
+ *
+ * A write of a block that keeps such a wait not met (`bcache_sync_block`,
+ * `bcache_sync_block_ordered`) first writes the block it waits for so, for
+ * that owner, and then writes the whole of it only when that cannot be done.
+ *
+ * @return as `bcache_order_after`.
+ */
+int bcache_order_slot(block_device_t *dev, uint64_t blk, uint64_t owner);
 
 /** End the orders the caller's operation asked for (`bcache_order_after`):
  * its later changes wait for none of them. The waits already made stay. */
@@ -426,6 +446,45 @@ void bcache_sync_last(block_device_t *dev, int (*last)(void *arg, uint64_t blk),
  */
 void bcache_sync_owners(block_device_t *dev,
                         int (*owners)(void *arg, uint64_t blk, uint64_t *first, uint64_t *count));
+/**
+ * Give each owner of a block `bcache_sync_last` names for `dev` a part of
+ * its own, `bytes` long, the owners `bcache_sync_owners` gives one after
+ * another from the block's first byte, as the inodes of a table block are:
+ * what `bcache_order_slot` and `bcache_sync_slot` need. 0, as
+ * `bcache_sync_last` leaves it, gives none. `bytes` divides
+ * BCACHE_BLOCK_BYTES and is at least BCACHE_SLOT_LEAST.
+ */
+#define BCACHE_SLOT_LEAST 128
+void bcache_sync_slots(block_device_t *dev, uint32_t bytes);
+/**
+ * Put on the device `owner`'s part of block `blk` of `dev` as the cache
+ * holds it, a block `bcache_sync_last` names whose owners have parts
+ * (`bcache_sync_slots`), without the blocks the other owners of `blk` may
+ * name that the device lacks: the block is written with each part of an
+ * owner but `owner` that `names` says may name a block the device has not
+ * been given (BCACHE_NAMES_NEW) as the device holds it, read back for the
+ * purpose, and every other part as the cache holds it. Before that the
+ * call writes, each after what it waits for, the orders the block keeps,
+ * the shared blocks dirty since before its last mark, and `owner`'s and the
+ * other owners' blocks that the parts written as the cache holds them may
+ * name (`bcache_sync_last`), and on a disk that keeps a cache flushes it
+ * when one of them was answered without the flush. The block stays dirty
+ * and keeps its place and orders: what waits for it still waits for its
+ * whole write, but for an order on a part written so (`bcache_order_slot`).
+ * A block with no part left as the device holds it and nothing more to
+ * wait for is written whole, as `bcache_sync_block` writes it. The write
+ * goes without the flush; the caller flushes.
+ *
+ * So an `fsync` of a small file whose inode shares its table block with
+ * that of a file being copied puts its inode on the device without the
+ * copy's data, which the copy's inode as the cache holds it names.
+ *
+ * @return 0, also for a block that is clean or gone from the cache; 1 when
+ *         the block cannot be written so, for a block with an older image
+ *         not yet written, no parts, or a failed read, and the caller writes
+ *         it whole; or the first failure's -errno with its buffer still dirty.
+ */
+int bcache_sync_slot(block_device_t *dev, uint64_t blk, uint64_t owner);
 
 /**
  * Write `owner`'s dirty buffers on `dev` and no others, as `bcache_sync` does
