@@ -492,7 +492,7 @@ rate() {
     pid=$(connections | sed -n "$1p")
     case $2 in
     suspended) what='the client suspends its frame acknowledgements, at \([0-9]*\) kbit\/s' ;;
-    *) what='frames: .* \([0-9]*\) kbit\/s' ;;
+    *) what='frames: .* in flight at most, \([0-9]*\) kbit\/s.*' ;;
     esac
     [ -n "$pid" ] && sed -n "s/^rdp-connection: $pid [^:]*: $what\$/\1/p" "$C/rdpd.log"
 }
