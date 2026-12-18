@@ -59,9 +59,29 @@ case ${1:-demo} in
             fuse.*) test -x "$mount/AppRun" ;;
             *) exit 1 ;;
         esac
+        # The runtime serves the mount from a process of its own that runs the
+        # launcher's image. It unmounts only once it finds the launcher gone,
+        # after the launcher's wait has returned, and then ends.
+        image=$(readlink "/proc/$launcher/exe")
+        servers=
+        for p in /proc/[0-9]*; do
+            pid=${p#/proc/}
+            if [ "$pid" != "$launcher" ] && [ "$(readlink "$p/exe" 2>/dev/null)" = "$image" ]; then
+                servers="$servers $pid"
+            fi
+        done
+        if [ -z "$servers" ]; then
+            printf 'prism-proof: no process of %s serves the mount at %s\n' "$image" "$mount" >&2
+            exit 1
+        fi
         kill "$launcher"
         wait "$launcher" || :
         launcher=
+        for pid in $servers; do
+            while kill -0 "$pid" 2>/dev/null; do
+                sleep 1
+            done
+        done
         if mountpoint -q "$mount"; then
             printf 'prism-proof: appimage mount remained at %s\n' "$mount" >&2
             exit 1

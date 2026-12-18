@@ -10,7 +10,7 @@ Start Prism Launcher from the Game menu. Add an instance for Minecraft 26.1.2, w
 
 Run `sh prove.sh demo` from a graphical session with the module installed. Follow its prompts to play, save and reopen a fresh demo. It reads the world's saved statistics for movement, a mined block and two departures, then removes the separate profile. Russian appeared in the toolbar and dialogs in the Linux guest. The catalogue has no Kyrgyz entry. The launcher offers its languages in Quick Setup and in Settings.
 
-Import `appimage.nix` with `default.nix` to repeat `sh prove.sh appimage`. This uses the matching upstream AppImage's own FUSE runtime and checks for a FUSE mount, an unmount and a version reply.
+Import `appimage.nix` with `default.nix` to repeat `sh prove.sh appimage`. This uses the matching upstream AppImage's own FUSE runtime and checks for a FUSE mount, an unmount and a version reply. The runtime serves the mount from a second process of the image, which unmounts only after it finds the launcher gone, so the script waits for that process to end before it looks for the mount.
 
 The Linux guest downloaded Minecraft 26.1.2 with an empty account list. The first demo launch used Microsoft Java 25.0.5.1, which Prism fetched automatically. Temurin 25.0.5.1+2 reopened the same world and showed the mined block still missing. The saved statistics recorded 863 cm walked, one grass block mined and two departures. The AppImage mounted as `fuse.PrismLauncher.AppImage`, unmounted and replied with version 12.0.0.
 
