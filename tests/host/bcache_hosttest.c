@@ -1090,6 +1090,239 @@ static void names_old_rows(void)
     bcache_invalidate(&vast);
 }
 
+/* Block 40 of `slot_rows` holds a part of SLOT_BYTES for each of SLOT_COUNT
+ * owners from SLOT_FIRST on, as an inode table block does. SLOT_NEW stands
+ * for a file being copied, whose blocks the device may lack; every other
+ * owner but `slot_keep` names blocks the device has. */
+#define SLOT_BYTES 256u
+#define SLOT_FIRST 1u
+#define SLOT_COUNT (4096u / SLOT_BYTES)
+#define SLOT_NEW   7u
+static uint64_t slot_keep = 5;
+
+/** Name block 40 alone as one `slot_rows` writes last. */
+static int slot_block(void *arg, uint64_t blk)
+{
+    (void)arg;
+    return blk == 40;
+}
+
+/** What block 40 may name of `owner`'s: new blocks for SLOT_NEW and
+ * `slot_keep`, old ones for its other owners, and none outside it. */
+static int slot_names(void *arg, uint64_t blk, uint64_t owner)
+{
+    (void)arg;
+    if (blk != 40 || owner < SLOT_FIRST || owner >= SLOT_FIRST + SLOT_COUNT) {
+        return 0;
+    }
+    return owner == SLOT_NEW || owner == slot_keep ? BCACHE_NAMES_NEW : BCACHE_NAMES_OLD;
+}
+
+/** The owners of block 40, from SLOT_FIRST on. */
+static int slot_owners(void *arg, uint64_t blk, uint64_t *first, uint64_t *count)
+{
+    (void)arg;
+    if (blk != 40) {
+        return 0;
+    }
+    *first = SLOT_FIRST;
+    *count = SLOT_COUNT;
+    return 1;
+}
+
+/** Store `byte` over `owner`'s part of block 40 of `vast` and mark the
+ * block dirty, as a store of an inode does. */
+static void slot_store(uint64_t owner, unsigned char byte)
+{
+    struct bbuf *b = bcache_get(&vast, 40);
+
+    __builtin_memset(b->data + (owner - SLOT_FIRST) * SLOT_BYTES, byte, SLOT_BYTES);
+    bcache_dirty(b);
+    bcache_release(b);
+}
+
+/** The device's first byte of `owner`'s part of block 40. */
+static unsigned slot_on_device(uint64_t owner)
+{
+    return image_vast[40u * 4096u + (owner - SLOT_FIRST) * SLOT_BYTES];
+}
+
+/** Whether one of the writes `writes_lba` keeps went to block `blk`. */
+static int written_to(uint64_t blk)
+{
+    int i;
+
+    for (i = 0; i < writes_made && i < 8; i++) {
+        if (writes_lba[i] == blk * 8) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Change block `blk` of `vast`, of entries, after the orders the caller
+ * keeps, and end them; 0, or what `bcache_change` refused. */
+static int slot_entry(uint64_t blk)
+{
+    struct bbuf *b = bcache_get_blank(&vast, blk);
+    int rc = b ? bcache_change(b) : -12;
+
+    if (rc == 0) {
+        b->data[0] = 0xE0;
+        bcache_dirty_entry(b);
+    }
+    bcache_release(b);
+    bcache_order_end();
+    return rc;
+}
+
+/**
+ * Check the write of a block in part (`bcache_sync_slot`) on `vast`, whose
+ * block 40 holds the parts of 16 owners. The write carries the owner's part
+ * and the parts that name old blocks as the cache holds them, and the new
+ * owner's as the device holds it, after the owner's blocks and the shared
+ * ones, and leaves the block and the new owner's blocks dirty.
+ */
+static void slot_part_rows(void)
+{
+    unsigned i;
+
+    bcache_invalidate(&vast);
+    for (i = 0; i < 4096; i++) {
+        image_vast[40u * 4096u + i] = (unsigned char)(0x10 + i / SLOT_BYTES);
+    }
+    bcache_sync_last(&vast, slot_block, slot_names, 0);
+    bcache_sync_owners(&vast, slot_owners);
+    bcache_sync_slots(&vast, SLOT_BYTES);
+    check(bcache_sync_slot(&vast, 40, slot_keep) == 0, "a block not in the cache needs no write");
+
+    dirty_for(&vast, 50, SLOT_NEW, 0);
+    dirty_for(&vast, 51, SLOT_NEW, 0);
+    dirty_for(&vast, 60, slot_keep, 0);
+    dirty_for(&vast, 70, 0, 0);
+    slot_store(SLOT_NEW, 0xA7);
+    slot_store(slot_keep, 0xA5);
+    slot_store(9, 0xA9);
+    writes_made = 0;
+    check(bcache_sync_slot(&vast, 40, slot_keep) == 0 && writes_made == 3 &&
+              writes_lba[0] == 60 * 8 && writes_lba[1] == 70 * 8 && writes_lba[2] == 40 * 8,
+          "a write in part goes after the owner's blocks and the shared ones");
+    check(slot_on_device(slot_keep) == 0xA5 && slot_on_device(9) == 0xA9 &&
+              slot_on_device(3) == 0x12 && slot_on_device(SLOT_NEW) == 0x10 + SLOT_NEW - SLOT_FIRST,
+          "with the owner's part and the old ones as the cache holds them, the new one's as the "
+          "device does");
+    check(dirty_now(&vast, 40) && dirty_now(&vast, 50) && dirty_now(&vast, 51),
+          "and leaves the block and the new owner's blocks dirty");
+    writes_made = 0;
+    check(bcache_sync_slot(&vast, 40, slot_keep) == 0 && writes_made == 0,
+          "a second write for the owner with nothing changed writes nothing");
+    check(bcache_sync(&vast) == 0 && !dirty_now(&vast, 40) && slot_on_device(SLOT_NEW) == 0xA7,
+          "a sync writes the whole block after the new owner's blocks");
+}
+
+/**
+ * Check the orders on an owner's part of block 40 (`bcache_order_slot`), on
+ * `vast` written through. An order on the owner's part is met by the write
+ * in part: the block of entries that waits goes after it, with the disk
+ * flushed before each, and `bcache_sync_waiting` leaves a block that waits
+ * for the new owner's part or for the whole block. An order on the new
+ * owner's part takes its blocks first.
+ */
+static void slot_order_rows(void)
+{
+    vast.flags |= BLOCK_WRITE_THROUGH;
+    check(bcache_flush(&vast) == 0, "a flush covers what came before");
+    dirty_for(&vast, 50, SLOT_NEW, 0);
+    dirty_for(&vast, 60, slot_keep, 0);
+    slot_store(SLOT_NEW, 0xB7);
+    slot_store(slot_keep, 0xB5);
+    check(bcache_order_slot(&vast, 40, slot_keep) == 0 && slot_entry(110) == 0,
+          "a block of entries changes after an order on an owner's part");
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_block(&vast, 110) == 0 && writes_made == 3 && writes_lba[0] == 60 * 8 &&
+              writes_lba[1] == 40 * 8 && writes_lba[2] == 110 * 8,
+          "its write goes after the owner's block and the block in part");
+    check(writes_flushes[1] == 1 && writes_flushes[2] == 2 && writes_unflushed(3),
+          "each after a flush of the disk");
+    check(dirty_now(&vast, 40) && dirty_now(&vast, 50) && slot_on_device(SLOT_NEW) == 0xA7 &&
+              slot_on_device(slot_keep) == 0xB5,
+          "and the new owner's block and part stay off the device");
+
+    check(bcache_order_slot(&vast, 40, SLOT_NEW) == 0 && slot_entry(111) == 0,
+          "a block of entries changes after an order on the new owner's part");
+    check(bcache_order_after(&vast, 40) == 0 && slot_entry(112) == 0,
+          "and another after an order on the whole block");
+    writes_made = 0;
+    check(bcache_sync_waiting(&vast, 40) == 0 && writes_made == 0 && dirty_now(&vast, 111) &&
+              dirty_now(&vast, 112),
+          "the blocks that wait for the block are left while their waits are not met");
+    check(bcache_sync_block(&vast, 111) == 0 && writes_made == 3 && writes_lba[0] == 50 * 8 &&
+              writes_lba[1] == 40 * 8 && writes_lba[2] == 111 * 8 && !dirty_now(&vast, 40),
+          "an order on the new owner's part takes its blocks first, then the block");
+    check(bcache_sync_waiting(&vast, 40) == 0 && !dirty_now(&vast, 112),
+          "and the block that waits for the whole block goes after it");
+}
+
+/**
+ * Check, on `vast` written through, that two orders of one operation on two
+ * owners' parts of block 40, an older image of it and a failed read of it
+ * leave the write in part out; then end the rows of block 40.
+ */
+static void slot_refusal_rows(void)
+{
+    struct bbuf *b;
+
+    dirty_for(&vast, 50, SLOT_NEW, 0);
+    slot_store(SLOT_NEW, 0xC7);
+    slot_store(slot_keep, 0xC5);
+    check(bcache_order_slot(&vast, 40, slot_keep) == 0 && bcache_order_slot(&vast, 40, 9) == 0 &&
+              slot_entry(113) == 0,
+          "a block of entries changes after orders on two owners' parts");
+    writes_made = 0;
+    check(bcache_sync_block(&vast, 113) == 0 && written_to(50) && !dirty_now(&vast, 40),
+          "and waits for the whole block");
+
+    dirty_for(&vast, 50, SLOT_NEW, 0);
+    slot_store(SLOT_NEW, 0xD7);
+    check(bcache_order_slot(&vast, 40, slot_keep) == 0, "an order on the block's own part is kept");
+    b = bcache_get(&vast, 40);
+    check(b && bcache_change(b) == 0, "and a change of the block carries it");
+    if (b) {
+        b->data[(slot_keep - SLOT_FIRST) * SLOT_BYTES] = 0xD5;
+        bcache_dirty(b);
+    }
+    bcache_release(b);
+    bcache_order_end();
+    writes_made = 0;
+    check(bcache_sync_slot(&vast, 40, slot_keep) == 1 && writes_made == 0,
+          "a block with an older image is not written in part");
+    check(bcache_sync(&vast) == 0 && !dirty_now(&vast, 40), "a sync writes it and its image");
+
+    dirty_for(&vast, 50, SLOT_NEW, 0);
+    slot_store(SLOT_NEW, 0xE7);
+    slot_store(slot_keep, 0xE5);
+    fail_reads = 1;
+    writes_made = 0;
+    check(bcache_sync_slot(&vast, 40, slot_keep) == 1 && !written_to(40) && dirty_now(&vast, 40),
+          "a block whose read back fails is not written in part");
+    fail_reads = 0;
+
+    vast.flags &= ~BLOCK_WRITE_THROUGH;
+    bcache_sync(&vast);
+    bcache_sync_last(&vast, 0, 0, 0);
+    bcache_invalidate(&vast);
+}
+
+/** Run the rows of a block written in part, in order: each takes the cache
+ * as the one before left it. */
+static void slot_rows(void)
+{
+    slot_part_rows();
+    slot_order_rows();
+    slot_refusal_rows();
+}
+
 /**
  * Check the order of a block written last against what it names, on `vast`,
  * whose blocks 40 and 42 are such blocks and name owner 7's blocks.
@@ -2193,6 +2426,7 @@ static void writeback_rows(void)
     waiting_rows();
     follow_rows();
     names_old_rows();
+    slot_rows();
     pointer_order_rows();
     pointer_wait_rows();
     reserve_rows();
@@ -2361,8 +2595,10 @@ static void reader_rows(void)
 }
 
 /** Fill the small and big images with their sector numbers and name the two
- * processes; 1 when the arguments ask for `reader_rows` alone. */
-static int setup(int argc, char **argv)
+ * processes. When the first argument asks for one group of rows alone, `r`
+ * for `reader_rows` or `s` for `slot_rows`, run it and exit with the count
+ * of failures. */
+static void setup(int argc, char **argv)
 {
     unsigned i;
 
@@ -2375,7 +2611,14 @@ static int setup(int argc, char **argv)
     }
     proc_a.pid = 1;
     proc_b.pid = 2;
-    return argc > 1 && argv[1][0] == 'r';
+    if (argc > 1 && (argv[1][0] == 'r' || argv[1][0] == 's')) {
+        if (argv[1][0] == 'r') {
+            reader_rows();
+        } else {
+            slot_rows();
+        }
+        exit(fails > 255 ? 255 : fails);
+    }
 }
 
 /* The buffer `reclaim_after_release` stands for a waiter of, the wakes made
@@ -2913,10 +3156,7 @@ int main(int argc, char **argv)
     struct bbuf *b, *c, *d;
     unsigned i;
 
-    if (setup(argc, argv)) {
-        reader_rows();
-        return fails > 255 ? 255 : fails;
-    }
+    setup(argc, argv);
 
     b = bcache_get(&fake, 0);
     check(b != 0, "a block is read and held");

@@ -1256,20 +1256,86 @@ static int follows(const struct bbuf *b)
     return follows_classes(b) || ordered(b);
 }
 
+/*
+ * The parts of blocks written last that a write of a block in part put on
+ * the device (`bcache_sync_slot`), a record a block: its device and number,
+ * its first owner and how many it has, and for each owner the mark past
+ * which its part, as it stood at that mark or any before, is on the device,
+ * or 0. A write in part carries a part as the cache holds it, with the block
+ * held, so the part as it stood at any mark up to the write's is on the
+ * device after it, and stays there: any later write of the block carries
+ * that part as it stood then or later, since the write in part is made only
+ * when no older image of the block is left. An order on such a part
+ * (`bcache_order_slot`) is met by the record (`wait_way`). The oldest record
+ * gives way to a new block's, and its orders wait for the block's whole
+ * write again. Under `wb_lock`.
+ */
+#define SLOT_RECORDS 16
+#define SLOT_MOST    (BCACHE_BLOCK_BYTES / BCACHE_SLOT_LEAST)
+static struct slot_record {
+    block_device_t *dev; /* NULL: free */
+    uint64_t blk;
+    uint64_t first;          /* the owner of the block's first part */
+    uint32_t count;          /* the owners from `first` on */
+    uint32_t used;           /* `slot_uses` at its last write, for the one to give way */
+    uint64_t met[SLOT_MOST]; /* each owner's mark, as above */
+} slot_records[SLOT_RECORDS];
+static uint32_t slot_uses;
+
+/** The record of block `blk` of `dev` (`slot_records`), or NULL. */
+static struct slot_record *slot_find(const block_device_t *dev, uint64_t blk)
+{
+    int i;
+
+    for (i = 0; i < SLOT_RECORDS; i++) {
+        if (slot_records[i].dev == dev && slot_records[i].blk == blk) {
+            return &slot_records[i];
+        }
+    }
+    return 0;
+}
+
+/** Whether a write of block `blk` of `dev` in part put on the device
+ * `owner`'s part as it stood at mark `k` (`slot_records`). */
+static int slot_met(const block_device_t *dev, uint64_t blk, uint64_t owner, uint64_t k)
+{
+    const struct slot_record *r = slot_find(dev, blk);
+
+    return r && owner >= r->first && owner - r->first < r->count && r->met[owner - r->first] > k;
+}
+
+/** Forget the records of `dev`'s blocks, whose device goes or whose
+ * buffers are dropped: a device made later at the same address has none. */
+static void slot_forget(const block_device_t *dev)
+{
+    int i;
+
+    for (i = 0; i < SLOT_RECORDS; i++) {
+        if (slot_records[i].dev == dev) {
+            slot_records[i].dev = 0;
+        }
+    }
+}
+
 /**
  * The image or dirty buffer to write first for the wait `w`: the oldest
  * of its block not yet written, when that one went dirty at or before the
  * mark the wait names, and NULL when the block as it stood then is on the
- * device, as it is for a wait with no buffer, made met. A buffer keyed to
- * another block since was clean when it was taken, and so written.
- * `wb_lock` is held, which keeps a dirty buffer's key and the images of a
- * block.
+ * device, as it is for a wait with no buffer, made met, and for a wait on
+ * an owner's part that a write in part put on the device (`slot_met`), as
+ * it stood at the mark or at the block's last change before it. A
+ * buffer keyed to another block since was clean when it was taken, and so
+ * written. `wb_lock` is held, which keeps a dirty buffer's key and the
+ * images of a block.
  */
 static struct bbuf *wait_way(const struct bcache_wait *w)
 {
     struct bbuf *v = w->t;
 
     if (!v || v->dev != w->dev || v->blk != w->blk || v->version) {
+        return 0;
+    }
+    if (w->owner && slot_met(w->dev, w->blk, w->owner, w->k < v->touched ? w->k : v->touched)) {
         return 0;
     }
     while (v->older) {
@@ -3602,20 +3668,28 @@ int bcache_settle(struct bbuf *b, uint64_t dirtied)
 
 /**
  * Whether the wait on `t`, keyed to block `blk` of `dev`, as it stood at
- * the mark `k`, is not met (`wait_way`). `wb_lock` is held.
+ * the mark `k`, or on `owner`'s part of it, is not met (`wait_way`).
+ * `wb_lock` is held.
  */
-static int order_open(struct bbuf *t, block_device_t *dev, uint64_t blk, uint64_t k)
+static int order_open(struct bbuf *t, block_device_t *dev, uint64_t blk, uint64_t owner, uint64_t k)
 {
     struct bcache_wait w;
 
     w.t = t;
     w.dev = dev;
     w.blk = blk;
+    w.owner = owner;
     w.k = k;
     return wait_way(&w) != 0;
 }
 
-/*
+/**
+ * Keep the caller's order on block `blk` of `dev` as it stands now, or on
+ * `owner`'s part of it when `owner` is not 0 (`bcache_order_after`,
+ * `bcache_order_slot`). An order on a part needs a block whose owners have
+ * parts (`bcache_sync_slots`), and a second order of the operation on the
+ * block for another owner orders the whole block. 0, or -ENOSPC.
+ *
  * The order is kept by the caller's process, with a count in the waiters of
  * the block's buffer, so that a shrink does not give it back to the heap
  * while the order names it; a buffer keyed to another block meanwhile was
@@ -3629,7 +3703,7 @@ static int order_open(struct bbuf *t, block_device_t *dev, uint64_t blk, uint64_
  * so that `bcache_sync_waiting` finds them, as an fsync of a new file whose
  * inode another file's fsync wrote must still write its name.
  */
-int bcache_order_after(block_device_t *dev, uint64_t blk)
+static int order_take(block_device_t *dev, uint64_t blk, uint64_t owner)
 {
     struct process *p = current_proc;
     struct bcache_token *tk = 0;
@@ -3640,17 +3714,23 @@ int bcache_order_after(block_device_t *dev, uint64_t blk)
     if (!p) {
         return -ENOSPC;
     }
+    if (!dev->sync_slot) {
+        owner = 0;
+    }
     wb_take();
     flags = cache_lock();
-    t = index_find(dev, blk);
-    if (t && !order_open(t, dev, blk, marks)) {
-        t = 0;
-    }
     for (i = 0; i < p->bcache_ntokens; i++) {
         tk = &p->bcache_tokens[i];
         if (tk->dev == dev && tk->blk == blk) {
             break;
         }
+    }
+    if (i < p->bcache_ntokens && tk->owner != owner) {
+        owner = 0;
+    }
+    t = index_find(dev, blk);
+    if (t && !order_open(t, dev, blk, owner, marks)) {
+        t = 0;
     }
     if (i < p->bcache_ntokens) {
         if (t && tk->t != t) {
@@ -3660,6 +3740,7 @@ int bcache_order_after(block_device_t *dev, uint64_t blk)
             t->waiters++;
             tk->t = t;
         }
+        tk->owner = owner;
         tk->k = marks;
     } else if (p->bcache_ntokens == BCACHE_TOKENS) {
         rc = -ENOSPC;
@@ -3668,6 +3749,7 @@ int bcache_order_after(block_device_t *dev, uint64_t blk)
         tk->t = t;
         tk->dev = dev;
         tk->blk = blk;
+        tk->owner = owner;
         tk->k = marks;
         if (t) {
             t->waiters++;
@@ -3676,6 +3758,16 @@ int bcache_order_after(block_device_t *dev, uint64_t blk)
     cache_unlock(flags);
     wb_give();
     return rc;
+}
+
+int bcache_order_after(block_device_t *dev, uint64_t blk)
+{
+    return order_take(dev, blk, 0);
+}
+
+int bcache_order_slot(block_device_t *dev, uint64_t blk, uint64_t owner)
+{
+    return order_take(dev, blk, owner);
 }
 
 void bcache_order_end(void)
@@ -3756,14 +3848,19 @@ static int waits_room(struct bbuf *b, uint32_t more, struct bcache_waits *spare,
 }
 
 /** Add the wait on `t`, keyed to block `blk` of `dev`, as it stood at mark
- * `k`, to `b`, which has room, or take the later mark for one it has, met
- * or not, which `needs_unflushed` compares, and mark in `t` the bytes it
- * needs when they are the newest, `t`'s own and no image's. A `t` of NULL
- * is an order met already: `b` keeps a wait on the block with no buffer,
- * for `bcache_sync_waiting`, unless it waits on the block already. A wait
- * on a buffer keyed to the block since replaces one on the buffer it had
- * before, which was written. `cache_spin` and `wb_lock` are held. */
-static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64_t blk, uint64_t k)
+ * `k`, or on `owner`'s part of it, to `b`, which has room, or take the
+ * later mark for one it has, met or not, which `needs_unflushed` compares,
+ * and mark in `t` the bytes it needs when they are the newest, `t`'s own
+ * and no image's. One wait on another owner's part becomes a wait on the
+ * whole block, unless it is met, when the new owner's takes its place: so a
+ * block keeps one wait on each block, as many names of a directory's block
+ * whose inodes share a table block keep one. A `t`
+ * of NULL is an order met already: `b` keeps a wait on the block with no
+ * buffer, for `bcache_sync_waiting`, unless it waits on the block already.
+ * A wait on a buffer keyed to the block since replaces one on the buffer
+ * it had before, which was written. `cache_spin` and `wb_lock` are held. */
+static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64_t blk,
+                     uint64_t owner, uint64_t k)
 {
     struct bcache_wait *w;
     uint32_t i;
@@ -3772,6 +3869,9 @@ static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64
         w = &b->waits->w[i];
         if (w->dev != dev || w->blk != blk) {
             continue;
+        }
+        if (w->owner != owner) {
+            w->owner = w->owner != 0 && !wait_way(w) ? owner : 0;
         }
         if (t && w->t != t) {
             if (w->t) {
@@ -3790,6 +3890,7 @@ static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64
         w->t = t;
         w->dev = dev;
         w->blk = blk;
+        w->owner = owner;
         w->k = k;
         if (t) {
             t->waiters++;
@@ -3804,7 +3905,7 @@ static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64
  * stood at its mark is not on the device. `wb_lock` is held. */
 static int token_open(const struct bcache_token *tk, block_device_t *dev)
 {
-    return tk->t && order_open(tk->t, dev, tk->blk, tk->k);
+    return tk->t && order_open(tk->t, dev, tk->blk, tk->owner, tk->k);
 }
 
 /** Read the caller's orders `p` for a change of `b`: whether one on `b`'s
@@ -3903,7 +4004,7 @@ static struct bcache_waits *change_apply(const struct process *p, struct bbuf *b
         const struct bcache_token *tk = &p->bcache_tokens[i];
 
         if (tk->dev == b->dev && tk->blk != b->blk) {
-            wait_add(b, token_open(tk, b->dev) ? tk->t : 0, b->dev, tk->blk, tk->k);
+            wait_add(b, token_open(tk, b->dev) ? tk->t : 0, b->dev, tk->blk, tk->owner, tk->k);
         }
     }
     return spare;
@@ -4531,7 +4632,9 @@ void bcache_sync_last(block_device_t *dev, int (*last)(void *arg, uint64_t blk),
     dev->sync_last = last;
     dev->sync_names = names;
     dev->sync_owners = 0;
+    dev->sync_slot = 0;
     dev->sync_last_arg = arg;
+    slot_forget(dev);
     cache_unlock(flags);
     for (b = dirties.head; b; b = b->dirty_next) {
         stat_visits++;
@@ -4702,13 +4805,505 @@ int bcache_sync_block_ready(block_device_t *dev, uint64_t blk)
     return rc;
 }
 
+/*
+ * A write in part (`bcache_sync_slot`): a block written last, whose owners
+ * have parts of their own (`bcache_sync_slots`), written with the part of
+ * each owner the block may name new blocks of, `names` says (`last_names`),
+ * as the device holds it, and the rest as the cache holds it, `keep`'s part
+ * among the rest however `names` answers for it. What such a write carries
+ * needs on the device what the whole block needs, less the blocks of the
+ * owners whose parts go as the device holds them: those parts name only
+ * what the device had when they were last written. The block stays dirty,
+ * in its place and with its orders, so that whatever waits for it waits for
+ * its whole write still, but for an order on a part the write carried
+ * (`slot_met`).
+ */
+
+/** Whether the block of class `c` must reach the device before `t`, a
+ * block written last, is written in part for `keep` (`slot_held`): as for
+ * a whole write (`class_precedes`), but no block of an owner but `keep`
+ * whose part goes as the device holds it. Under `wb_lock` or `cache_spin`,
+ * where `names` runs. */
+static int slot_precedes(const struct block_class *c, const struct bbuf *t, uint64_t keep)
+{
+    if (c->owner != 0 && c->owner != keep && last_names(t, c->owner) == BCACHE_NAMES_NEW) {
+        return 0;
+    }
+    return class_precedes(c, t, 1);
+}
+
+/** `must_precede` for a write of `t` in part for `keep` (`slot_precedes`). */
+static int slot_must(const struct bbuf *d, const struct bbuf *t, uint64_t keep)
+{
+    struct block_class c;
+
+    if (d == t || d->dev != t->dev) {
+        return 0;
+    }
+    class_of(d, &c);
+    return slot_precedes(&c, t, keep);
+}
+
+/** The earliest dirtied block of `list`, walked from its tail by its `kin`
+ * links or by its dirty links, that must reach the device before `t` is
+ * written in part for `keep` and went dirty before `best`, else `best`. */
+static struct bbuf *slot_earliest(const struct dirty_list *list, int kin, const struct bbuf *t,
+                                  uint64_t keep, struct bbuf *best)
+{
+    struct bbuf *d;
+
+    for (d = list->tail; d && d->dirtied <= t->touched && (!best || d->dirtied < best->dirtied);
+         d = kin ? d->kin_prev : d->dirty_prev) {
+        stat_visits++;
+        if (slot_must(d, t, keep)) {
+            return d;
+        }
+    }
+    return best;
+}
+
+/**
+ * A block that must reach the device before `t`, whose owners are `count`
+ * from `first` on, is written in part for `keep`, or NULL: what `t` waits
+ * for by orders, else the earliest of the firsts, of the shared and of the
+ * buckets of the owners whose parts go as the cache holds them. The buckets
+ * of the others are not read, so that a look past the many blocks of a file
+ * being copied costs nothing: the owners of one block lie in as many
+ * buckets, and no other owner a bucket holds is one `t` names. `wb_lock` is
+ * held.
+ */
+static struct bbuf *slot_before(const struct bbuf *t, uint64_t keep, uint64_t first, uint64_t count)
+{
+    struct bbuf *d = order_before(t);
+    uint64_t i;
+
+    if (d) {
+        return d;
+    }
+    d = slot_earliest(&firsts, 0, t, keep, 0);
+    d = slot_earliest(&kin_shared, 1, t, keep, d);
+    for (i = 0; i < count; i++) {
+        uint64_t owner = first + i;
+
+        if (owner == keep || last_names(t, owner) != BCACHE_NAMES_NEW) {
+            d = slot_earliest(&kin_owned[owner % KIN_BUCKETS], 1, t, keep, d);
+        }
+    }
+    return d;
+}
+
+/** The block to write next on the way to `t`'s write in part for `keep`
+ * (`slot_before`, then `first_before` along what that waits for), or NULL
+ * when it may be written now. `wb_lock` is held. */
+static struct bbuf *slot_way(const struct bbuf *t, uint64_t keep, uint64_t first, uint64_t count)
+{
+    struct bbuf *d = slot_before(t, keep, first, count), *e;
+    uint32_t steps = 0;
+
+    while (d && (e = first_before(d)) != 0) {
+        d = e;
+        if (++steps > ndirty) {
+            klog(KLOG_CRIT, "bcache", "order: blocks wait for each other at block %d", (int)d->blk);
+            return d;
+        }
+    }
+    return d;
+}
+
+/** Whether a write of `t` in part for `keep` may need on the medium the
+ * unflushed write `e` of another block, as `needs_unflushed` asks for a
+ * whole write, by the rules of the part (`slot_precedes`). `t` has no older
+ * image. `cache_spin` is held. */
+static int slot_needs(const struct bbuf *t, uint64_t keep, const struct unflushed *e)
+{
+    uint32_t i;
+
+    if (e->blk == t->blk) {
+        return 0;
+    }
+    if (e->mixed ? e->c.dirtied <= t->touched : slot_precedes(&e->c, t, keep)) {
+        return 1;
+    }
+    for (i = 0; t->waits && i < t->waits->n; i++) {
+        if (t->waits->w[i].blk == e->blk && e->c.dirtied <= t->waits->w[i].k) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Whether a disk that keeps a cache is flushed before `t` is written in
+ * part for `keep`: a write it may need was answered without the flush and
+ * no flush begun since covers it (`slot_needs`), or such a write found no
+ * room in the list. `wb_lock` is held. */
+static int slot_flush_due(block_device_t *dev, const struct bbuf *t, uint64_t keep)
+{
+    uint32_t lf;
+    int i, due;
+
+    if (!keeps_cache(dev)) {
+        return 0;
+    }
+    lf = cache_lock();
+    due = dev->writes_lost > dev->writes_flushed;
+    for (i = 0; !due && i < UNFLUSHED_MAX; i++) {
+        due = unflushed[i].dev == dev && slot_needs(t, keep, &unflushed[i]);
+    }
+    cache_unlock(lf);
+    return due;
+}
+
+/** Whether the `n` bytes at `a` and at `b` are the same. */
+static int slot_same(const uint8_t *a, const uint8_t *b, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i < n && a[i] == b[i]; i++) {
+    }
+    return i == n;
+}
+
+/* The parts of a block written last: the `count` owners from `first` on,
+ * `size` bytes each from the block's start, in the order of the owners. */
+struct slot_shape {
+    uint64_t first;
+    uint32_t count;
+    uint32_t size;
+};
+
+/**
+ * Make in `page`, which holds the device's bytes of the held `t`, what a
+ * write of `t` in part for `keep` carries: the part of each owner of `s`
+ * as the device holds it when `names` says the block may name new blocks
+ * of that owner and the owner is not `keep`, else as the cache holds it,
+ * and the bytes past the parts as the cache holds them. Bit i of
+ * `*carried` is set for each part the write carries as the cache holds it,
+ * one the device holds so already among them. Returns how many parts go as
+ * the device holds them and the cache does not. `wb_lock` is held.
+ */
+static uint32_t slot_build(const struct bbuf *t, uint64_t keep, uint8_t *page,
+                           const struct slot_shape *s, uint32_t *carried)
+{
+    uint32_t i, kept = 0, size = s->size, end = s->count * s->size;
+
+    *carried = 0;
+    for (i = 0; i < s->count; i++) {
+        uint8_t *at = page + i * size;
+        const uint8_t *now = t->data + i * size;
+
+        if (s->first + i != keep && last_names(t, s->first + i) == BCACHE_NAMES_NEW &&
+            !slot_same(at, now, size)) {
+            kept++;
+            continue;
+        }
+        k_memcpy(at, now, size);
+        *carried |= 1u << i;
+    }
+    if (end < t->bytes) {
+        k_memcpy(page + end, t->data + end, t->bytes - end);
+    }
+    return kept;
+}
+
+/** Record that a write of block `blk` of `dev` in part carried the parts
+ * of bits `carried` of the owners of `s` as they stood at mark `mark`
+ * (`slot_records`), in the block's record or, for a block with none, in a
+ * free one or the one written longest ago. `wb_lock` is held. */
+static void slot_note(block_device_t *dev, uint64_t blk, const struct slot_shape *s,
+                      uint32_t carried, uint64_t mark)
+{
+    struct slot_record *r = slot_find(dev, blk);
+    uint64_t first = s->first;
+    uint32_t i, count = s->count;
+
+    if (!r || r->first != first || r->count != count) {
+        if (!r) {
+            r = &slot_records[0];
+            for (i = 1; i < SLOT_RECORDS && r->dev; i++) {
+                if (!slot_records[i].dev || slot_records[i].used < r->used) {
+                    r = &slot_records[i];
+                }
+            }
+        }
+        k_memset(r, 0, sizeof(*r));
+        r->dev = dev;
+        r->blk = blk;
+        r->first = first;
+        r->count = count;
+    }
+    r->used = ++slot_uses;
+    for (i = 0; i < count; i++) {
+        if ((carried & (1u << i)) && r->met[i] <= mark) {
+            r->met[i] = mark + 1;
+        }
+    }
+}
+
+/** Write `page` in place of the held `t`, with the request `flags`, as a
+ * write in part that carried the parts of bits `carried` of the owners of
+ * `s` as they stood at mark `mark`: counted as a write of `t`'s block
+ * (`count_written`) and recorded (`slot_note`), with `t` left dirty. A
+ * failure is recorded as `write_buffer_flags` records one. `wb_lock` is
+ * held, and given up for the request. 0, or -errno. */
+static int slot_put(struct bbuf *t, uint8_t *page, uint32_t flags, const struct slot_shape *s,
+                    uint32_t carried, uint64_t mark)
+{
+    block_device_t *dev = t->dev;
+    int held, rc;
+
+    if (dev->flags & BLOCK_WRITES_HALTED) {
+        return -EIO;
+    }
+    held = wb_out();
+    rc = block_request_flags(dev, 1, t->blk * BCACHE_BLOCK_SECTORS, t->bytes / BLOCK_SECTOR_SIZE,
+                             page, flags);
+    wb_back(held);
+    if (rc != 0) {
+        klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), kept dirty",
+             (int)(t->blk * BCACHE_BLOCK_SECTORS), rc);
+        write_failed_mark(dev, t);
+        device_failed(dev, t->blk * BCACHE_BLOCK_SECTORS, rc);
+        return rc;
+    }
+    count_written(dev, &t, 1, flags);
+    slot_note(dev, t->blk, s, carried, mark);
+    return 0;
+}
+
+/* What `slot_held` answers when it has let `t` go for a wait on the buffer
+ * it gives, after which the caller looks again. */
+#define SLOT_AGAIN 2
+
+/**
+ * Write, each after what it waits for and without the disk's flush, the
+ * blocks that must reach the device before the held `t`'s write in part
+ * for `keep`, whose owners `s` gives (`slot_way`), with the request flags
+ * `way`. A block another process holds lets `t` go and is given in `busy`
+ * for the caller's wait, since its holder may wait for `t`. `wb_lock` is
+ * held.
+ *
+ * @return 0 with none left, `t` still held; SLOT_AGAIN after letting `t`
+ *         go for a wait; or -errno, `t` still held.
+ */
+static int slot_clear(struct bbuf *t, uint64_t keep, const struct slot_shape *s, uint32_t way,
+                      struct buffer_wait *busy)
+{
+    struct sync_scope one;
+    uint64_t end;
+    struct bbuf *d;
+    int rc;
+
+    while ((d = slot_way(t, keep, s->first, s->count)) != 0) {
+        uint32_t lf = cache_lock();
+        int holder = d->holder;
+
+        if (holder != -1 && holder != caller_pid()) {
+            uint64_t cpus = 0;
+
+            unhold_wake(t, &cpus);
+            d->waiters++;
+            busy->buf = d;
+            busy->releases = d->releases;
+            cache_unlock(lf);
+            sched_kick_cpus(cpus);
+            return SLOT_AGAIN;
+        }
+        cache_unlock(lf);
+        if (holder != -1) {
+            return -EIO;
+        }
+        busy->buf = 0;
+        busy->releases = 0;
+        k_memset(&one, 0, sizeof(one));
+        one.owner = d->owner;
+        rc = follows(d) || !d->owner ? write_one_met(d, way, busy)
+                                     : write_run_met(d, &end, way, &one, busy);
+        if (rc == 1) {
+            let_go(t);
+            return SLOT_AGAIN;
+        }
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Write the held, dirty `t` in part for `keep` (`bcache_sync_slot`), with
+ * `page` for the device's bytes, and let it go. What the part's write needs
+ * goes first (`slot_clear`). `t` is held from the first look until the
+ * write ends, so that nothing is stored in it meanwhile and what it waits
+ * for cannot grow. `wb_lock` is held.
+ *
+ * @return 0 with the part written, or `t` written whole; 1 with nothing
+ *         written, when `t` cannot be written so; SLOT_AGAIN after letting
+ *         `t` go for a wait; or the -errno of a failed write.
+ */
+static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct buffer_wait *busy)
+{
+    block_device_t *dev = t->dev;
+    uint32_t way = unflushed_flags(dev), carried;
+    struct slot_shape s;
+    uint64_t count = 0, mark;
+    int rc, held;
+
+    s.size = dev->sync_slot;
+    if (t->older || !block_last(t) || !dev->sync_owners ||
+        !dev->sync_owners(dev->sync_last_arg, t->blk, &s.first, &count) || count > SLOT_MOST ||
+        count * s.size > t->bytes || keep < s.first || keep - s.first >= count) {
+        let_go(t);
+        return 1;
+    }
+    s.count = (uint32_t)count;
+    if (slot_met(dev, t->blk, keep, t->touched)) {
+        let_go(t);
+        return 0;
+    }
+    rc = slot_clear(t, keep, &s, way, busy);
+    if (rc == SLOT_AGAIN) {
+        return rc;
+    }
+    if (rc == 0) {
+        held = wb_out();
+        rc = device_read(dev, t->blk * BCACHE_BLOCK_SECTORS, t->bytes / BLOCK_SECTOR_SIZE, page);
+        wb_back(held);
+        if (rc != 0) {
+            let_go(t);
+            return 1;
+        }
+        mark = marks;
+        if (slot_build(t, keep, page, &s, &carried) == 0 && !way_to(t)) {
+            rc = order_flush(dev, &t, 1);
+            if (rc == 0) {
+                rc = write_buffer_flags(t, t->order == BCACHE_ORDER_FIRST ? 0 : way);
+            }
+        } else {
+            rc = slot_flush_due(dev, t, keep) ? cache_flush(dev) : 0;
+            if (rc == 0) {
+                rc = slot_put(t, page, way, &s, carried, mark);
+            }
+        }
+    }
+    let_go(t);
+    return rc;
+}
+
+/** `bcache_sync_slot` under `wb_lock`. */
+static int slot_write(block_device_t *dev, uint64_t blk, uint64_t keep)
+{
+    struct buffer_wait busy;
+    uint8_t *page;
+    int rc;
+
+    if (dev->flags & BLOCK_WRITES_HALTED) {
+        return -EIO;
+    }
+    if (!dev->sync_slot) {
+        return 1;
+    }
+    page = kalloc_pages_try(1, 0);
+    if (!page) {
+        return 1;
+    }
+    for (;;) {
+        uint32_t lf = cache_lock();
+        struct bbuf *t = index_find(dev, blk);
+
+        if (!t || !t->dirty) {
+            cache_unlock(lf);
+            rc = 0;
+            break;
+        }
+        if (t->holder != -1 && t->holder != caller_pid()) {
+            wait_unheld(t, lf);
+            continue;
+        }
+        cache_unlock(lf);
+        check_sync_holds(t, dev);
+        if (!try_hold(t)) {
+            continue;
+        }
+        rc = slot_held(t, keep, page, &busy);
+        if (rc != SLOT_AGAIN) {
+            break;
+        }
+        (void)met_wait(&busy, 0);
+    }
+    kfree_pages(page, 1);
+    return rc;
+}
+
+int bcache_sync_slot(block_device_t *dev, uint64_t blk, uint64_t owner)
+{
+    int rc;
+
+    wb_take();
+    rc = slot_write(dev, blk, owner);
+    wb_give();
+    return rc;
+}
+
+/* Set under both locks, as `bcache_sync_last` sets the others. */
+void bcache_sync_slots(block_device_t *dev, uint32_t bytes)
+{
+    uint32_t flags;
+
+    if (bytes != 0 && (bytes < BCACHE_SLOT_LEAST || BCACHE_BLOCK_BYTES % bytes != 0)) {
+        bytes = 0;
+    }
+    wb_take();
+    flags = cache_lock();
+    dev->sync_slot = bytes;
+    cache_unlock(flags);
+    wb_give();
+}
+
+/**
+ * Write in part (`slot_write`), for its owner, a block written last that
+ * the dirty `b` waits for by an order on an owner's part not met
+ * (`bcache_order_slot`), the first such that can be written so: 1 after
+ * that write, which met the wait, or found nothing to write; 0 when `b`
+ * keeps no such wait, or none can be written so; or the -errno of a failed
+ * write. The caller looks at `b` again after 1. `wb_lock` is held, and no
+ * buffer.
+ */
+static int slot_waits(struct bbuf *b)
+{
+    uint32_t i;
+
+    for (i = 0; b->dirty && b->waits && i < b->waits->n; i++) {
+        struct bcache_wait w = b->waits->w[i];
+        struct bbuf *v = w.owner ? wait_way(&w) : 0;
+        int rc;
+
+        if (!v || v != w.t || !block_last(v)) {
+            continue;
+        }
+        rc = slot_write(w.dev, w.blk, w.owner);
+        if (rc <= 0) {
+            return rc < 0 ? rc : 1;
+        }
+    }
+    return 0;
+}
+
+/* The most writes in part one write of a block makes for the orders it
+ * keeps on owners' parts (`slot_waits`) before it waits for the whole
+ * blocks instead: a store that goes on meanwhile cannot keep it. */
+#define SLOT_TRIES 8
+
 /* A block that waits is held while what it waits for is written
  * (`write_follower`), so a steady writer cannot keep the call: what the
  * block waits for stops growing. A wait for another holder looks again. A
- * `quiet` call writes a `first` without the disk's flush too. */
+ * `quiet` call writes a `first` without the disk's flush too. An order on
+ * an owner's part of a block is met first by a write of that block in part
+ * (`slot_waits`), so that a directory's block whose new name waits for
+ * an inode does not wait for the blocks its table block's other inodes
+ * name. */
 static int sync_block(block_device_t *dev, uint64_t blk, int quiet)
 {
-    int rc = 1;
+    int rc = 1, parts = 0;
 
     wb_take();
     while (rc > 0) {
@@ -4726,6 +5321,10 @@ static int sync_block(block_device_t *dev, uint64_t blk, int quiet)
         }
         cache_unlock(flags);
         check_sync_holds(b, dev);
+        if (parts < SLOT_TRIES && (rc = slot_waits(b)) != 0) {
+            parts++;
+            continue;
+        }
         rc = write_one(b, quiet || b->order != BCACHE_ORDER_FIRST ? unflushed_flags(dev) : 0);
     }
     wb_give();
@@ -4742,22 +5341,31 @@ int bcache_sync_block_ordered(block_device_t *dev, uint64_t blk)
     return sync_block(dev, blk, 1);
 }
 
-/** Whether `b` keeps a wait, met or not, on block `blk` of its device;
- * `wb_lock` is held. */
+/** Whether `b` keeps a wait on block `blk` of its device, and every one
+ * it keeps there is met (`wait_way`), as all are once the block is written
+ * whole; `wb_lock` is held. */
 static int waits_on(const struct bbuf *b, uint64_t blk)
 {
     uint32_t i;
+    int on = 0;
 
     for (i = 0; b->waits && i < b->waits->n; i++) {
-        if (b->waits->w[i].blk == blk) {
-            return 1;
+        if (b->waits->w[i].blk != blk) {
+            continue;
         }
+        if (wait_way(&b->waits->w[i])) {
+            return 0;
+        }
+        on = 1;
     }
-    return 0;
+    return on;
 }
 
 /* A wait is let go only by its buffer's write (`set_clean`), so a dirty
- * buffer that keeps one on `blk` is one ordered after it, met or not. An
+ * buffer that keeps one on `blk` is one ordered after it. One whose wait
+ * there is not met, as an order on the part of an inode a write of its
+ * table block in part left as the device holds it (`bcache_sync_slot`), is
+ * left for a later write: its own write would wait for the whole block. An
  * image's block is written whole, its newer images and the keyed buffer
  * with it. Each round gathers at most BCACHE_WAITING blocks and writes
  * them, and a full round is followed by another. Only a block dirty since
@@ -4816,6 +5424,7 @@ void bcache_device_gone(block_device_t *dev)
     flags = cache_lock();
     dev->flags |= BLOCK_GONE;
     unflushed_drop(dev, ~(uint64_t)0);
+    slot_forget(dev);
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
         if (b->dev != dev) {
@@ -5128,6 +5737,7 @@ int bcache_drop(block_device_t *dev)
 
     wb_take();
     flags = cache_lock();
+    slot_forget(dev);
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
         if (b->dev != dev) {
