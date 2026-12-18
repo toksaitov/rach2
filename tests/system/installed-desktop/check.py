@@ -15,11 +15,12 @@ The cases are the functions below named case_*, all by default. Each prints
 all passed. A failed case's directory is kept, with the console's record in
 `serial.log` and the last picture of the screen in `last.png`; `--keep` keeps
 the others too. Each command a case gives the machine, and each wait on its
-serial line, goes to stderr as it starts, as `desktop: CASE: STEP`. A TERM
-fails the case under way with the step it was in and ends the script with
-status 143; stderr then has the last lines of its `serial.log` and what the
-machine says of its sessions, failed units and last messages. `--patient`,
-which the suite's runner gives every such script, changes nothing here.
+serial line or on pictures of its screen, goes to stderr as it starts, as
+`desktop: CASE: STEP`. A TERM fails the case under way with the step it was
+in and ends the script with status 143; stderr then has the last lines of its
+`serial.log` and what the machine says of its sessions, failed units and last
+messages. `--patient`, which the suite's runner gives every such script,
+changes nothing here.
 
 DISK is the desktop's with check.nix and nix/compat/example.nix added, which
 `make ARCH=x86_64 nix-desktop-check` has Nix build. Needs what run.sh needs.
@@ -37,15 +38,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 RUN = os.path.join(HERE, "run.sh")
 
 # The menu's button, and the rows of the language window with its OK, in pixels
-# of the 1366x768 screen.
+# of the 1366x768 screen; and the height of the panel along its top.
 MENU = (13, 13)
+PANEL = 26
 LANGUAGE = {"ru_RU.UTF-8": (542, 418), "ky_KG.UTF-8": (542, 448)}
 LANGUAGE_OK = (763, 515)
 
@@ -98,9 +102,11 @@ class Desktop:
         self.step = " ".join(step.split())
         print("desktop: %s: %s" % (self.name, self.step[:400]), file=sys.stderr, flush=True)
 
-    def run(self, *args, stdin=None, env=None):
-        """Run one of run.sh's commands and return what it printed."""
-        self.say(" ".join(args))
+    def run(self, *args, stdin=None, env=None, quiet=False):
+        """Run one of run.sh's commands and return what it printed; `quiet`
+        leaves it unnamed, for the pictures of a wait that names itself."""
+        if not quiet:
+            self.say(" ".join(args))
         done = subprocess.run(["sh", RUN, *args], input=stdin or b"", stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, env=dict(self.env, **(env or {})),
                               check=False)
@@ -158,6 +164,47 @@ class Desktop:
         """Wait until no window has `words`."""
         self.inside("export WAYLAND_DISPLAY=wayland-0; while wlrctl toplevel list | grep -q %s; "
                     "do sleep 1; done" % shlex.quote(words))
+
+    def picture(self):
+        """A picture of the screen, as png reads it."""
+        path = os.path.join(self.work, "screen.png")
+        self.run("shot", path, quiet=True)
+        return png(path)
+
+    def changes(self, old, top, bottom, what):
+        """Take pictures a second apart until one differs from the picture
+        `old` between the rows top and bottom - 1 and the next is the same
+        there, so that a change drawn in parts is whole; return the next.
+        The wait is named as `what`."""
+        self.say("pictures until " + what)
+        last = None
+        while True:
+            new = self.picture()
+            rows = new[0][top:bottom]
+            if last is not None and rows == last:
+                return new
+            last = rows if rows != old[0][top:bottom] else None
+            time.sleep(1)
+
+    def steady(self, top, bottom, what):
+        """Take pictures a second apart until two in a row are the same
+        between the rows top and bottom - 1; return the second. The wait is
+        named as `what`."""
+        self.say("pictures until " + what)
+        last = self.picture()
+        while True:
+            time.sleep(1)
+            new = self.picture()
+            if new[0][top:bottom] == last[0][top:bottom]:
+                return new
+            last = new
+
+    def restored(self, old, top, bottom, what):
+        """Take pictures until one is the picture `old` again between the rows
+        top and bottom - 1, a second apart. The wait is named as `what`."""
+        self.say("pictures until " + what)
+        while self.picture()[0][top:bottom] != old[0][top:bottom]:
+            time.sleep(1)
 
     def settled(self):
         """Wait until Xfce has started its last program, before which it
@@ -221,6 +268,110 @@ def heard(path, begin):
         raise Failed("the tone's pitch is %.1f Hz, want %d" % (pitch, PITCH))
 
 
+def png(path):
+    """Read a picture of 8-bit RGB or RGBA pixels that is not interlaced, as
+    QEMU's screendump writes it; returns its rows, each the bytes of its
+    pixels, and the bytes to a pixel."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise Failed("%s: not a PNG picture" % path)
+    pos, chunks, head = 8, [], None
+    while pos + 8 <= len(data):
+        size, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        if kind == b"IHDR":
+            head = struct.unpack(">IIBBBBB", data[pos + 8:pos + 21])
+        elif kind == b"IDAT":
+            chunks.append(data[pos + 8:pos + 8 + size])
+        pos += 12 + size
+    if not head or head[2] != 8 or head[3] not in (2, 6) or head[6]:
+        raise Failed("%s: a picture this reader does not take: %s" % (path, head))
+    width, height, step = head[0], head[1], 3 if head[3] == 2 else 4
+    stride = width * step
+    raw = zlib.decompress(b"".join(chunks))
+    rows, above = [], bytearray(stride)
+    for y in range(height):
+        kind = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        # The filters of the PNG format, by which a byte is told as its
+        # difference from the byte to its left, above it, or both.
+        if kind == 1:
+            for i in range(step, stride):
+                line[i] = (line[i] + line[i - step]) & 255
+        elif kind == 2:
+            line = bytearray((a + b) & 255 for a, b in zip(line, above))
+        elif kind == 3:
+            for i in range(stride):
+                line[i] = (line[i] + ((line[i - step] if i >= step else 0) + above[i]) // 2) & 255
+        elif kind == 4:
+            for i in range(stride):
+                a, b = (line[i - step] if i >= step else 0), above[i]
+                c = above[i - step] if i >= step else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(bytes(line))
+        above = line
+    return rows, step
+
+
+def changed(old, new, top, bottom):
+    """The pixels, as (x, y), in which two pictures that png read differ
+    between the rows top and bottom - 1."""
+    (a, step), (b, _) = old, new
+    return [(x // step, y) for y in range(top, bottom) if a[y] != b[y]
+            for x in range(0, len(a[y]), step) if a[y][x:x + step] != b[y][x:x + step]]
+
+
+def runs(columns, gap=3):
+    """Join columns that lie at most `gap` apart into runs; returns the first
+    and last column of each, from the left."""
+    found = []
+    for x in sorted(set(columns)):
+        if found and x - found[-1][1] <= gap:
+            found[-1][1] = x
+        else:
+            found.append([x, x])
+    return found
+
+
+def volume_button(m):
+    """Find the panel's volume button by its icon, which shows whether the
+    sink is muted: the one run of the panel's columns, its parts less than
+    half a button apart, that changes when the sink is muted and changes back
+    when it is not. The clock's minute, which may turn meanwhile, changes its
+    own columns once, not twice; a probe that finds other than one run is
+    made again, three times at most. Returns the run's middle once the
+    plugin's notices of the two changes have left the screen below the panel
+    as it was."""
+    for _ in range(3):
+        before = m.picture()
+        bottom = len(before[0])
+        m.inside("wpctl set-mute @DEFAULT_AUDIO_SINK@ 1")
+        muted = m.changes(before, 0, PANEL, "the panel shows the sink muted")
+        m.inside("wpctl set-mute @DEFAULT_AUDIO_SINK@ 0")
+        after = m.changes(muted, 0, PANEL, "the panel shows the sink unmuted")
+        found = runs({x for x, _ in changed(before, muted, 0, PANEL)} &
+                     {x for x, _ in changed(muted, after, 0, PANEL)}, PANEL // 2)
+        m.restored(before, PANEL, bottom, "the notices of the mute leave the screen")
+        if len(found) == 1:
+            return (found[0][0] + found[0][1]) // 2, PANEL // 2
+        m.say("the sink's mute changed the panel's columns %s" % found)
+    raise Failed("no one place of the panel shows the sink's mute: %s" % found)
+
+
+def slider_middle(m, menu):
+    """Find in the volume's menu, whose picture `menu` shows the sink at
+    volume 1, the place of its slider's knob for 0.5: the middle of the
+    longest run of columns below the panel that changes when the volume goes
+    to 0, which spans the knob at 0 and at 1. Leaves the volume at 0."""
+    m.inside("wpctl set-volume @DEFAULT_AUDIO_SINK@ 0")
+    silent = m.changes(menu, PANEL, len(menu[0]), "the menu shows the volume at 0")
+    moved = changed(menu, silent, PANEL, len(menu[0]))
+    first, last = max(runs(x for x, _ in moved), key=lambda r: r[1] - r[0])
+    rows = [y for x, y in moved if first <= x <= last]
+    return (first + last) // 2, (min(rows) + max(rows)) // 2
+
+
 def case_session(m):
     """An account logs in, keeps a secret, logs out and logs in again."""
     m.start()
@@ -250,11 +401,20 @@ def case_sound(m):
     m.until("! ls -l /proc/[0-9]*/fd 2> /dev/null | grep -q /dev/dsp")
     heard(sound, begin)
     m.settled()
-    m.run("click", "1250", "13")
-    m.root("sleep 1")
-    m.run("click", "1140", "48")
-    volume = float(m.inside("until ! wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep -q 1.00; "
-                            "do sleep 1; done; wpctl get-volume @DEFAULT_AUDIO_SINK@").split()[1])
+    # The panel's items move with what it holds, so the button and the
+    # slider are found by what they show, not by fixed places.
+    button = volume_button(m)
+    closed = m.picture()
+    m.run("click", *map(str, button))
+    m.changes(closed, PANEL, len(closed[0]), "the volume's menu opens")
+    # The button shows its tooltip over the menu when the volume changes
+    # under the pointer.
+    m.run("move", "683", "384")
+    menu = m.steady(PANEL, len(closed[0]), "the menu holds still")
+    m.run("click", *map(str, slider_middle(m, menu)))
+    volume = float(m.inside("until ! wpctl get-volume @DEFAULT_AUDIO_SINK@ | "
+                            "grep -qx 'Volume: 0.00'; do sleep 1; done; "
+                            "wpctl get-volume @DEFAULT_AUDIO_SINK@").split()[1])
     if not 0.4 < volume < 0.6:
         raise Failed("the slider's middle set the volume to %.2f" % volume)
     m.run("stop")
