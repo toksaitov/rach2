@@ -592,6 +592,6 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-18, the testing host, milestone 92, task 6542. The installed RDP case `xfce` stood still at its copy after a client's copy, in a full run and its repeat under load.
 * Reproduction: in Mousepad on the RDP server's private desktop, with a text selected and the client's text on the clipboard, send Ctrl+V, Ctrl+A and Ctrl+C back to back. Mousepad's Wayland trace shows its `wl_data_device.set_selection` with no `wl_data_offer.receive` before it or after it; the clipboard then holds the old text and nothing is selected.
 * Evidence: issue #6542's comments, with the trace's lines and the probe's.
-* Rach2: the case waits, by the desktop's primary selection, until the paste has replaced the selected text, and again until Ctrl+A has selected the pasted text, before it sends Ctrl+C (ffbd9adbc). Nothing in the system.
+* Rach2: the case waits, by the desktop's primary selection, until the paste has replaced the selected text, and again until Ctrl+A has selected the pasted text, before it sends Ctrl+C (facf02833). Nothing in the system.
 * Status: unreported.
 * Next: try GTK 3's main branch, and the same keys on X11, where the same nested loop runs. A report can carry the key sequence above. GTK 4's text widgets, which paste through `GdkClipboard`, were not read.
