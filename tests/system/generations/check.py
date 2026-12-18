@@ -26,7 +26,8 @@ case's directory is kept, with its console in `console`; `--keep` keeps the
 others too. A machine that says nothing for SILENCE seconds fails its case,
 unless `--patient` leaves the end of a stuck machine to whoever runs the
 script. A TERM fails the case under way with the console text it last waited
-for, prints the last lines of its console and ends the script with status 143.
+for, prints the last lines of its console on stderr and ends the script with
+status 143.
 
 --prepare needs Nix, mke2fs, debugfs, sfdisk and unshare, which it finds
 where ../../../tools/setup/e2fsprogs_path.py looks, /usr/sbin among them,
@@ -1088,15 +1089,16 @@ def check(name, f, top, made, work):
 
 
 def tail(path):
-    """Print the last lines of a console's record, which a runner that stops
-    the script and removes its scratch would otherwise lose."""
+    """Print on stderr the last lines of a console's record, which a runner
+    that stops the script and removes its scratch would otherwise lose; stdout
+    is left to the verdict, whose line a runner reads last."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()[-60:]
     except OSError as e:
         lines = ["no record: %s" % e]
     for line in lines:
-        print("generations: console: %s" % line, flush=True)
+        print("generations: console: %s" % line, file=sys.stderr, flush=True)
 
 
 def main(args):
