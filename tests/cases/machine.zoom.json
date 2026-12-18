@@ -260,13 +260,13 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:959",
+          "where": "tests/graphics/zoom.py:965",
           "assumes": "Zoom is left alone for five minutes after its window maps, as the stimulus; the probe judges only that Zoom's client and window are still there and that the click then opens its settings, never elapsed time",
           "uncertainty_us": null
         },
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:1078",
+          "where": "tests/graphics/zoom.py:1092",
           "assumes": "the camera's preview shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }
@@ -519,7 +519,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:1557",
+          "where": "tests/graphics/zoom.py:1571",
           "assumes": "the self-view shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }

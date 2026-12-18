@@ -72,6 +72,12 @@ SETTINGS_LEFT, SETTINGS_UP = 42, 57
 VIDEO_LEFT, VIDEO_DOWN = 98, 155
 PREVIEW = (286, 42, 768, 314)
 
+# How far, in pixels, the camera's picture may run past PREVIEW on each side.
+# Zoom draws vtest's frames 5 rows below it, and they change with every
+# frame, so the preview row judges the page drawn by the window outside
+# PREVIEW grown by this much.
+PREVIEW_MARGIN = 8
+
 # How often, in seconds, the preview row's waits say what they see. They say
 # it on stderr, which etude keeps as the probe's evidence however the probe
 # ends and the scenario does not search; no output of the probe is progress
@@ -998,13 +1004,18 @@ class Start(Case):
         reports = pictured = 0
         area = (left + PREVIEW[0], top + PREVIEW[1], left + PREVIEW[2], top + PREVIEW[3])
         pixels = (area[2] - area[0] + 1) * (area[3] - area[1] + 1)
+        framed = (max(area[0] - PREVIEW_MARGIN, self.box[0]),
+                  max(area[1] - PREVIEW_MARGIN, self.box[1]),
+                  min(area[2] + PREVIEW_MARGIN, self.box[2]),
+                  min(area[3] + PREVIEW_MARGIN, self.box[3]))
 
         def report(wait, now, last, since, base):
             """Once REPORT_SECONDS have passed since the last report, say
             on stderr what wait `wait` sees in the capture `now`: the
             pixels of the window and of the preview that changed since
-            `last`, the capture before it, their difference, which the
-            first wait needs to be 0, and where on the screen any changed;
+            `last`, the capture before it, their difference, those of the
+            window outside the preview and its margin, which the first
+            wait needs to be 0, and where on the screen any changed;
             those of the preview that changed since `since`, the capture
             the wait measures from, which `base` names; the toplevels'
             titles; and the click and the colour under it.
@@ -1021,16 +1032,18 @@ class Start(Case):
                 return
             reports += 1
             window, inside = now.differing(last, self.box), now.differing(last, area)
+            beyond = window - now.differing(last, framed)
             rows, columns = now.changed(last)
             across, down = span(columns, 1), span(rows, 1)
             extent = ("%d,%d to %d,%d" % (across[0], down[0], across[1], down[1])
                       if across else "none")
             note("zoom: preview: report %d, wait %d at %s, %d s after the click: since the last "
                  "capture %d pixels of the window and %d of the preview changed, %d outside it, "
-                 "within %s; %d of the preview's %d since %s; toplevels %s; the click at %d,%d, "
-                 "%d,%d of the window, on %d,%d,%d" %
+                 "%d outside it and its margin of %d, within %s; %d of the preview's %d since "
+                 "%s; toplevels %s; the click at %d,%d, %d,%d of the window, on %d,%d,%d" %
                  ((reports, wait, time.strftime("%H:%M:%S"), time.monotonic() - clicked,
-                   window, inside, window - inside, extent, now.differing(since, area), pixels,
+                   window, inside, window - inside, beyond, PREVIEW_MARGIN, extent,
+                   now.differing(since, area), pixels,
                    base,
                    ", ".join('"%s"' % title for title, _ in self.desk.toplevels()) or "none",
                    x, y, VIDEO_LEFT, VIDEO_DOWN) + now.pixel(x, y)))
@@ -1052,14 +1065,15 @@ class Start(Case):
                          "%d of PICTURE_BYTES" % (reports, len(picture), PICTURE_BYTES))
             told = time.monotonic()
 
-        # The page is drawn once the window outside the preview stays as it
-        # is between two captures; the preview then changes with each frame.
+        # The page is drawn once the window outside the preview and its
+        # margin stays as it is between two captures; the preview then
+        # changes with each frame.
         last = self.desk.capture()
         while True:
             self.alive()
             pause(0.5)
             now = self.desk.capture()
-            if now.differing(last, self.box) == now.differing(last, area) and \
+            if now.differing(last, self.box) == now.differing(last, framed) and \
                     now.differing(shown, area) > 0:
                 break
             report(1, now, last, shown, "the capture before the click")
