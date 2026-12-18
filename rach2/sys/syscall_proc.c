@@ -5706,6 +5706,22 @@ static uint64_t sig_pending_now(void)
     return set;
 }
 
+/** The signals the current thread may take at its return to user mode: its
+ * own, and its process's once a post has chosen it or it has marked itself
+ * (`sig_woken`), as Linux 6.12.115 runs get_signal only under the thread's
+ * TIF_SIGPENDING (kernel/entry/common.c:90-132). A thread that passes
+ * through for other work takes none of its process's signals, which the
+ * thread `sig_taker` woke takes. With interrupts off, as `sig_pending_now`. */
+static uint64_t sig_takeable_now(void)
+{
+    uint32_t flags = sig_irq_save();
+    uint64_t set;
+
+    set = current_proc->sig_pending | (current_proc->sig_woken ? current_proc->tg->pending : 0);
+    sig_irq_restore(flags);
+    return set;
+}
+
 /** The siginfo of a signal a process sends to `target`: `code` SI_USER for
  * kill and SI_TKILL for tkill and tgkill, with the sender's pid and real uid
  * as the target's namespaces see them. */
@@ -5736,10 +5752,13 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info);
  * its setting's count started again, and the timers' notifications that
  * waited for the signal's number are posted, each dropped in turn when the
  * process ignores it (`ptimer_rearm`), as dequeue_signal calls
- * posixtimer_rearm for each (kernel/signal.c:686-699). Then recompute the
- * signal-work flag, as recalc_sigpending does (kernel/signal.c:173-178);
- * kept, the signals would mark the thread again, and a later signal to the
- * process would pass over it (`sig_wants_now`). No wait queue is
+ * posixtimer_rearm for each (kernel/signal.c:686-699). A thread sees its
+ * process's signals only while it is marked for them (`sig_takeable_now`),
+ * as Linux's signal_pending reads the thread's own TIF_SIGPENDING. Then a
+ * marked thread recomputes the signal-work flag, as recalc_sigpending does
+ * (kernel/signal.c:173-178); kept, the signals would mark the thread again,
+ * and a later signal to the process would pass over it (`sig_wants_now`).
+ * An unmarked one stays unmarked and sleeps on. No wait queue is
  * changed. */
 int signal_pending(void)
 {
@@ -5760,7 +5779,7 @@ int signal_pending(void)
         return 1;
     }
     for (;;) {
-        deliverable = sig_pending_now() & ~current_proc->sig_blocked;
+        deliverable = sig_takeable_now() & ~current_proc->sig_blocked;
         ignored = 0;
         for (signo = 1; signo <= KSIG_MAX; signo++) {
             if (!(deliverable & KSIG_BIT(signo))) {
@@ -5779,7 +5798,7 @@ int signal_pending(void)
         }
         (void)sig_dequeue(ignored, &info);
     }
-    if (!pending) {
+    if (!pending && current_proc->sig_woken) {
         sig_recalc();
     }
     sig_irq_restore(flags);
@@ -7120,8 +7139,9 @@ static void sig_act_default(int signo)
  * get_signal ends a thread of a process whose end has begun
  * (kernel/signal.c:2772-2784), since the SIGKILL of a fatal signal
  * (`sig_complete`) may share the pending set with a lower signal that has a
- * handler. Otherwise a deliverable signal, one pending for the thread or for
- * its process and not blocked, is taken (`sig_dequeue`), the lowest-numbered
+ * handler. Otherwise a deliverable signal, one pending for the thread, or
+ * for its process while the thread is marked (`sig_takeable_now`), and not
+ * blocked, is taken (`sig_dequeue`), the lowest-numbered
  * of the thread's own or, when it has none, of its process's, and is
  * ignored, gets its default action (`sig_act_default`), or gets a handler
  * frame. The handler runs with its sa_mask blocked as well, and its own
@@ -7131,7 +7151,10 @@ static void sig_act_default(int signo)
  * after the frame has the handler. A thread whose process is stopped parks
  * here first; a traced one reports the stop to its tracer instead and looks
  * at the stop again when it resumes, so one its tracer detached meanwhile
- * parks, as Linux's detach leaves a tracee to its group's stop. Before
+ * parks, as Linux's detach leaves a tracee to its group's stop. A thread
+ * back from a stop or a park recomputes its mark, so that it takes what was
+ * sent meanwhile, as Linux's get_signal goes round again after
+ * do_signal_stop. Before
  * either, a thread its cgroup froze or throttled waits in the controllers'
  * park (`park_taken`), as Linux's get_signal enters do_freezer_trap. The
  * records of ended threads are freed here too, a point every running
@@ -7176,11 +7199,14 @@ void deliver_signals(isr_params_t *tf)
 
         if (park_taken() || group_stop_taken()) {
             signal_work = 1;
+            sig_recalc();
             continue;
         }
-        deliverable = sig_pending_now() & ~current_proc->sig_blocked;
+        deliverable = sig_takeable_now() & ~current_proc->sig_blocked;
         if (deliverable == 0) {
-            sig_recalc();
+            if (current_proc->sig_woken) {
+                sig_recalc();
+            }
             break;
         }
         if (deliverable & KSIG_BIT(SIGKILL)) {
@@ -7245,7 +7271,7 @@ int signal_return_work(const isr_params_t *tf)
     }
     return proc_dead_threads != 0 || p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) ||
            p->sigmask_saved || p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze ||
-           p->cgroup_throttle || (sig_pending_now() & ~p->sig_blocked) != 0;
+           p->cgroup_throttle || (sig_takeable_now() & ~p->sig_blocked) != 0;
 }
 
 /**
