@@ -679,6 +679,30 @@ int bcache_sync_block_ordered(block_device_t *dev, uint64_t blk)
     return bcache_sync_block(dev, blk);
 }
 
+/** The model has no slot of its own: one inode's part of a table block is
+ * written as the whole block. */
+int bcache_sync_slot(block_device_t *dev, uint64_t blk, uint64_t owner)
+{
+    (void)owner;
+    return bcache_sync_block(dev, blk);
+}
+
+/** Nothing waits: the model writes every block at once. */
+void bcache_sync_slots(block_device_t *dev, uint32_t bytes)
+{
+    (void)dev;
+    (void)bytes;
+}
+
+/** Return -1, clean, as bcache_order does: no part of a block waits. */
+int bcache_order_slot(block_device_t *dev, uint64_t blk, uint64_t owner)
+{
+    (void)dev;
+    (void)blk;
+    (void)owner;
+    return -1;
+}
+
 /** Return 0: the model starts every write at once. */
 int bcache_sync_block_ready(block_device_t *dev, uint64_t blk)
 {

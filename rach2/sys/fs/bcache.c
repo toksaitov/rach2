@@ -5145,7 +5145,7 @@ static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct buffer
     block_device_t *dev = t->dev;
     uint32_t way = unflushed_flags(dev), carried;
     struct slot_shape s;
-    uint64_t count = 0, mark;
+    uint64_t count = 0, seen;
     int rc, held;
 
     s.size = dev->sync_slot;
@@ -5172,7 +5172,7 @@ static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct buffer
             let_go(t);
             return 1;
         }
-        mark = marks;
+        seen = marks;
         if (slot_build(t, keep, page, &s, &carried) == 0 && !way_to(t)) {
             rc = order_flush(dev, &t, 1);
             if (rc == 0) {
@@ -5181,7 +5181,7 @@ static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct buffer
         } else {
             rc = slot_flush_due(dev, t, keep) ? cache_flush(dev) : 0;
             if (rc == 0) {
-                rc = slot_put(t, page, way, &s, carried, mark);
+                rc = slot_put(t, page, way, &s, carried, seen);
             }
         }
     }
