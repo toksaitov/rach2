@@ -14,10 +14,12 @@ The cases are the functions below named case_*, all by default. Each prints
 `desktop: CASE: pass` or `desktop: CASE: fail: WHY`, and the status is 0 when
 all passed. A failed case's directory is kept, with the console's record in
 `serial.log` and the last picture of the screen in `last.png`; `--keep` keeps
-the others too. A TERM fails the case under way with the step it was in,
-prints the last lines of its `serial.log` and ends the script with status
-143. `--patient`, which the suite's runner gives every such script, changes
-nothing here.
+the others too. Each command a case gives the machine, and each wait on its
+serial line, goes to stderr as it starts, as `desktop: CASE: STEP`. A TERM
+fails the case under way with the step it was in and ends the script with
+status 143; stderr then has the last lines of its `serial.log` and what the
+machine says of its sessions, failed units and last messages. `--patient`,
+which the suite's runner gives every such script, changes nothing here.
 
 DISK is the desktop's with check.nix and nix/compat/example.nix added, which
 `make ARCH=x86_64 nix-desktop-check` has Nix build. Needs what run.sh needs.
@@ -47,6 +49,11 @@ MENU = (13, 13)
 LANGUAGE = {"ru_RU.UTF-8": (542, 418), "ky_KG.UTF-8": (542, 448)}
 LANGUAGE_OK = (763, 515)
 
+# What a stopped case asks its machine (`tail`): the sessions and the one in
+# front of seat0, the failed units and the journal's last messages.
+SEAT = ("loginctl list-sessions --no-legend; loginctl show-seat seat0 -p ActiveSession; "
+        "systemctl --failed --no-legend; journalctl -b -q -n 40 -o short-monotonic --no-pager")
+
 # The tone that the cases play: its pitch, its length in seconds and its peak.
 PITCH, SECONDS, PEAK = 440, 5, 6000
 
@@ -69,22 +76,31 @@ class Stopped(Failed):
 
 
 def stop(*_):
-    """End the case under way as a failure, which keeps its directory."""
+    """End the case under way as a failure, which keeps its directory; a
+    second TERM is not taken, so that the failure's record is written."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise Stopped("stopped by a signal")
 
 
 class Desktop:
-    """A machine of run.sh's, with its state in `work`."""
+    """A machine of run.sh's, with its state in `work`, for the case `name`."""
 
-    def __init__(self, work, disk):
+    def __init__(self, work, disk, name):
         self.work = work
+        self.name = name
         self.step = "none"
         self.env = dict(os.environ, RACH2_DESKTOP=work, RACH2_DESKTOP_DISK=os.path.abspath(disk),
                         RACH2_DESKTOP_MEMORY="4G")
 
+    def say(self, step):
+        """Record the step the case takes now and name it on stderr, on one
+        line."""
+        self.step = " ".join(step.split())
+        print("desktop: %s: %s" % (self.name, self.step[:400]), file=sys.stderr, flush=True)
+
     def run(self, *args, stdin=None, env=None):
         """Run one of run.sh's commands and return what it printed."""
-        self.step = " ".join(args)
+        self.say(" ".join(args))
         done = subprocess.run(["sh", RUN, *args], input=stdin or b"", stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, env=dict(self.env, **(env or {})),
                               check=False)
@@ -464,6 +480,7 @@ class Console:
         self.line = socket.socket(socket.AF_UNIX)
         self.line.connect("/proc/self/fd/%d/serial" % here)
         os.close(here)
+        self.m = m
         self.text = ""
         self.ended = False
         self.more = threading.Condition()
@@ -483,6 +500,7 @@ class Console:
 
     def expect(self, pattern):
         """Wait for a regular expression past what was matched before."""
+        self.m.say("console: expect %s" % pattern)
         with self.more:
             while not (found := re.search(pattern, self.text)):
                 if self.ended:
@@ -579,16 +597,29 @@ def case_bare(m):
     Console(m).login("root")
 
 
-def tail(path):
-    """Print the last lines of the console's record, which a runner that
-    stops the script and removes its scratch would otherwise lose."""
+def tail(m):
+    """Print on stderr the last lines of the console's record, and what the
+    running machine says of its sessions, failed units and last messages,
+    which a runner that stops the script and removes its scratch would
+    otherwise lose. The machine has three seconds, since the stop gives the
+    script little more. stdout is left to the verdict, whose line a runner
+    reads last."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(os.path.join(m.work, "serial.log"), encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()[-60:]
     except OSError as e:
         lines = ["no record: %s" % e]
+    try:
+        said = subprocess.run(["sh", RUN, "ssh", SEAT], env=m.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3,
+                              check=False).stdout.decode(errors="replace")
+    except subprocess.TimeoutExpired:
+        said = "no answer within 3 s"
     for line in lines:
-        print("desktop: serial: %s" % line, flush=True)
+        print("desktop: serial: %s" % line, file=sys.stderr)
+    for line in said.splitlines():
+        print("desktop: machine: %s" % line, file=sys.stderr)
+    sys.stderr.flush()
 
 
 def main(args):
@@ -608,12 +639,14 @@ def main(args):
     os.makedirs(scratch, exist_ok=True)
     for name in args[1:] or cases:
         work = tempfile.mkdtemp(prefix="rach2-desktop.", dir=scratch)
-        m = Desktop(work, args[0])
+        m = Desktop(work, args[0], name)
         why = None
         try:
             cases[name](m)
         except Failed as e:
             why = str(e) if not isinstance(e, Stopped) else "%s in: %s" % (e, m.step[:300])
+            if isinstance(e, Stopped):
+                tail(m)
             subprocess.run(["sh", RUN, "shot", os.path.join(work, "last.png")], env=m.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=False)
@@ -630,7 +663,6 @@ def main(args):
             status = 1
             print("desktop: %s: fail: %s (%s)" % (name, why, work), flush=True)
             if why.startswith("stopped by a signal"):
-                tail(os.path.join(work, "serial.log"))
                 return 143
         else:
             print("desktop: %s: pass" % name, flush=True)
