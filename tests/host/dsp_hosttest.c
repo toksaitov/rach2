@@ -1005,9 +1005,10 @@ static void row_reading(void)
     check(cap.stops == 1, "the close stops the stream");
 }
 
-/** A reader that falls behind by the whole buffer keeps the oldest frames;
- * the device's newest are dropped in whole frames, even when a read left a
- * partial frame at the head. */
+/** A reader that falls behind by the whole buffer reads the newest buffer
+ * after a gap: the oldest whole periods make room for each period recorded,
+ * even when a read left a partial frame at the head, and GETIPTR's offset
+ * moves with every period recorded. */
 static void row_overrun(void)
 {
     struct dsp_count_info iptr;
@@ -1021,16 +1022,56 @@ static void row_overrun(void)
         model_tick();
     }
     check(ispace().bytes == 4096 && ispace().fragments == 4, "the buffer is full");
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.bytes == 7 * 1024 &&
+              iptr.ptr == 3 * 1024,
+          "GETIPTR counts the dropped periods, and its offset moved with each");
     check(take(2) == 2, "half a frame");
     model_tick();
-    check(ispace().bytes == 4094, "no part of a frame is taken into the room left");
+    check(ispace().bytes == 4094, "a whole period of the oldest made room");
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.ptr == 0,
+          "the offset moved a period more");
     check(take(4094) == 4094, "the rest");
-    check(recorded(0, 0, 5120), "the oldest periods, in order");
+    check(recorded(0, 0, 1024) && recorded(1024, 3072, 2),
+          "the first period, then half a frame of the newest buffer");
+    check(recorded(1026, 4098, 4094), "then the newest periods, after the one dropped");
     model_tick();
-    check(take(1024) == 1024 && recorded(5120, 8192, 1024),
-          "then the period recorded next, after the three dropped");
+    check(take(1024) == 1024 && recorded(5120, 8192, 1024), "then the period recorded next");
     check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.bytes == 9 * 1024,
           "GETIPTR counts the dropped periods as recorded");
+    close_dsp();
+}
+
+/**
+ * alsa-plugins' OSS pcm (oss/pcm_oss.c), over alsa-lib's pcm_ioplug.c, counts
+ * the frames ready by the moves of GETIPTR's offset alone, modulo the buffer.
+ * A reader that stalls from an empty buffer until the device has recorded
+ * the whole of it sees no move. The next period recorded must move the
+ * offset, or the plugin sees no frame ready for good, as PipeWire's source
+ * did.
+ */
+static void row_plugin_overrun(void)
+{
+    struct dsp_count_info iptr;
+    int i, value = PCM_ENABLE_INPUT;
+
+    begin("plugin overrun");
+    check(open_dsp(0) == 0, "open");
+    cd_quality();
+    check(call(DSP_SETTRIGGER, &value) == 0 && cap.running, "the trigger starts capture");
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.ptr == 0,
+          "the offset at the start");
+    for (i = 0; i < 4; i++) {
+        model_tick();
+    }
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.ptr == 0 &&
+              ispace().bytes == 4096,
+          "a whole buffer recorded brings the offset round to the start");
+    model_tick();
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.ptr == 1024 &&
+              ispace().bytes == 4096,
+          "the next period moves it, with the buffer still full");
+    check(take(1024) == 1024 && recorded(0, 1024, 1024),
+          "a read of the period the move tells of has the oldest period kept");
     close_dsp();
 }
 
@@ -2162,6 +2203,7 @@ int main(void)
     row_capture_defaults();
     row_reading();
     row_overrun();
+    row_plugin_overrun();
     row_read_interrupted();
     row_read_trigger();
     row_duplex();

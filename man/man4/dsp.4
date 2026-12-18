@@ -112,9 +112,9 @@ when there is nothing.
 reports
 .Dv POLLIN
 while a whole period has been recorded.
-When the program falls behind by the whole buffer, what the device records
-next is dropped until a read makes room, so the program reads the oldest
-frames in order and then a gap.
+When the program falls behind by the whole buffer, the oldest whole periods
+are dropped to make room for what the device records, so the program reads a
+gap and then the newest frames in order.
 The close drops what was recorded and not read.
 .Pp
 A change of format, channels, rate or fragments stops the device and empties
@@ -204,7 +204,8 @@ the bytes played by what the mix holds.
 The same for recording: the bytes recorded since the open, those dropped
 among them, the periods recorded since the last
 .Dv SNDCTL_DSP_GETIPTR ,
-and the offset in the buffer at which the next byte recorded goes.
+and the offset in the buffer at which the next byte recorded goes, which
+moves with every byte recorded, those dropped among them.
 .It Dv SNDCTL_DSP_GETCAPS
 .Dv DSP_CAP_REALTIME
 and

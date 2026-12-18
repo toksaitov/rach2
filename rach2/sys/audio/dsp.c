@@ -260,25 +260,40 @@ static void dsp_transfer(audio_stream_t *s, uint8_t *buf, size_t size)
 }
 
 /**
- * Capture's `transfer`, in the driver's service: add the `size` bytes
- * recorded at `buf` to the buffer. What does not fit is dropped in whole
- * frames, the newest first, so the program reads the oldest it missed none
- * of; the buffer's tail stays on a frame's edge, even after a read that took
- * a partial frame from its head.
+ * Capture's `transfer`, in the driver's service: add the whole frames of the
+ * `size` bytes recorded at `buf` to the buffer. When they do not fit, the
+ * oldest whole periods make room, as Linux's OSS layer skips them on an
+ * overrun (snd_pcm_oss_capture_position_fixup, sound/core/oss/pcm_oss.c), and
+ * of more than the buffer holds only the newest are kept. So the buffer's
+ * tail, which GETIPTR gives, moves with every frame recorded, and a reader
+ * that falls behind reads the newest buffer after a gap. The tail stays on a
+ * frame's edge, even after a read that took a partial frame from the head.
  */
 static void dsp_record(audio_stream_t *s, uint8_t *buf, size_t size)
 {
     struct dsp *d = (struct dsp *)s->owner;
-    uint32_t flags, n;
+    struct dsp_chan *c = &d->rec;
+    uint32_t frame = frame_bytes(s);
+    uint32_t flags, n, skip;
 
+    n = (uint32_t)(size - size % frame);
     flags = spin_lock_irqsave(&d->lock);
-    n = d->rec.size - d->rec.used;
-    if (n > size) {
-        n = (uint32_t)size;
+    if (n > c->size - c->used) {
+        skip = n - (c->size - c->used);
+        skip += (s->period_bytes - skip % s->period_bytes) % s->period_bytes;
+        if (skip > c->used) {
+            skip = c->used;
+        }
+        c->head = (c->head + skip) % c->size;
+        c->used -= skip;
     }
-    n -= n % frame_bytes(s);
-    ring_put(&d->rec, buf, n);
-    d->taken += (uint32_t)(size / frame_bytes(s));
+    if (n > c->size) {
+        c->head = (c->head + n - c->size) % c->size;
+        buf += n - c->size;
+        n = c->size;
+    }
+    ring_put(c, buf, n);
+    d->taken += (uint32_t)(size / frame);
     spin_unlock_irqrestore(&d->lock, flags);
 }
 
@@ -1009,7 +1024,11 @@ static int32_t dsp_space(struct dsp_chan *c, uint32_t bytes, uintptr_t arg)
  * does by the hardware's delay (snd_pcm_oss_get_ptr, sound/core/oss/pcm_oss.c):
  * alsa-lib's OSS plugin counts the room and the data by it, which must be
  * what poll, GETOSPACE and GETISPACE count. Silence played for want of data
- * and frames dropped for want of room do not move it.
+ * does not move it. Capture's moves with every frame the driver hands over,
+ * since an overrun drops the oldest periods to make room (`dsp_record`), as
+ * Linux's `hw_ptr % buffer_size` moves through one: the plugin counts the
+ * frames ready by the offset's moves alone, modulo the buffer, so an offset
+ * that stood still while the device recorded would hide them for good.
  */
 static int32_t dsp_ptr(struct dsp *d, struct dsp_chan *c, uintptr_t arg)
 {
