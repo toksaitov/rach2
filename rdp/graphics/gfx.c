@@ -86,13 +86,30 @@ static uint32_t scaled_rate(uint32_t rate, uint32_t w, uint32_t h)
     return r < RATE_MIN ? RATE_MIN : r > RATE_MAX ? RATE_MAX : (uint32_t)r;
 }
 
-/** Tell the encoders the rate the flow control chose. */
+/**
+ * Tell the encoders the rate the flow control chose. An encoder that starts
+ * a new stream for it takes a fall at once, and a rise only once the rate has
+ * doubled since its own or reached the top. The new stream's IDR codes the
+ * whole picture afresh, at the driver's first quantizer, coarser than the
+ * stream it ends; the next change, a key typed among them, carries it, and
+ * the passes that sharpen it again follow that change. In steps of a
+ * sixteenth the rate would start some 23 streams on its way to the top.
+ */
 static void apply_rate(struct graphics *g)
 {
+    uint32_t top = scaled_rate(RATE_MAX, g->width, g->height);
+
     if (g->h264)
         h264_context_set_option(g->h264, H264_CONTEXT_OPTION_BITRATE, g->bitrate);
-    if (g->hw)
-        g->hw->ops->set_rate(g->hw, g->bitrate, g->fps);
+    if (!g->hw || g->bitrate == g->hw_rate)
+        return;
+    if (g->hw->ops->rate_restarts && g->bitrate > g->hw_rate &&
+        g->bitrate < 2ULL * g->hw_rate && g->bitrate < top)
+        return;
+    if (g->hw->ops->set_rate(g->hw, g->bitrate, g->fps) == 0) {
+        g->hw_rate = g->bitrate;
+        g->hw_restarts += g->hw->ops->rate_restarts;
+    }
 }
 
 /** What TCP says of the client's connection. */
@@ -595,11 +612,12 @@ void video_stats(struct conn *c)
 
     conn_log(c,
              "frames: %llu sent, %llu of them to sharpen, %llu given back, %llu KiB, rtt %llu ms, "
-             "%u in flight at most, %u kbit/s",
+             "%u in flight at most, %u kbit/s, coded at %u, %u new streams for the rate",
              (unsigned long long)g->frames_sent, (unsigned long long)g->passes_sent,
              (unsigned long long)g->frames_dropped,
              (unsigned long long)(g->bytes_sent / 1024),
-             (unsigned long long)(g->rtt_ns / 1000000ULL), g->in_flight_max, g->bitrate / 1000);
+             (unsigned long long)(g->rtt_ns / 1000000ULL), g->in_flight_max, g->bitrate / 1000,
+             g->hw_rate / 1000, g->hw_restarts);
 }
 
 /** Give the client a new surface of the frame's size. */
@@ -781,6 +799,8 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
             return 0;
         if (rdp_encoders[g->hw_next]->open(&cfg, &g->hw) != 0)
             g->hw_next++;
+        else
+            g->hw_rate = cfg.bitrate;
     }
     if (g->codec == CODEC_AVC420 && f->kind == RDP_FRAME_MEMORY && !pass &&
         strcmp(g->hw->ops->name, "vaapi-upload") == 0) {
@@ -823,16 +843,17 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
 /**
  * Note a frame sent; `out` is what an encoder of rdp_encoders said of it,
  * or NULL. A change coded coarser than sharp text, or not small by
- * rdp_small_bytes() from an encoder that does not say how finely, makes
- * the client's picture coarse and starts the count of passes again; a fine
- * or small one leaves both as they were, so that a blinking cursor neither
- * ends nor renews the passes. A pass leaves the picture coarse until the
- * encoder calls it sharp or the pass is the last that SHARPEN_PASSES allows.
+ * rdp_small_bytes() at the encoder's own rate from an encoder that does not
+ * say how finely, makes the client's picture coarse and starts the count of
+ * passes again; a fine or small one leaves both as they were, so that a
+ * blinking cursor neither ends nor renews the passes. A pass leaves the
+ * picture coarse until the encoder calls it sharp or the pass is the last
+ * that SHARPEN_PASSES allows.
  */
 static void sharpen_note(struct graphics *g, int pass, const struct rdp_encoded *out,
                          uint32_t bytes)
 {
-    uint32_t small = rdp_small_bytes(g->bitrate, g->fps);
+    uint32_t small = rdp_small_bytes(g->hw_rate, g->fps);
 
     if (!pass) {
         g->change_id = g->frame_id;

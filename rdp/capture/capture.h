@@ -283,6 +283,10 @@ struct rdp_encoder {
 /** The operations of an encoder. */
 struct rdp_encoder_ops {
     const char *name; /* what rdp_encoder_find() takes */
+    /* 1 when set_rate() starts a new stream, whose first picture is an IDR
+     * that the driver codes afresh: VA-API's encoders, which FFmpeg gives a
+     * rate only when they open. */
+    int rate_restarts;
 
     /**
      * Open an encoder for `config`. Returns 0 and sets *out, or -ENOTSUP
@@ -302,7 +306,7 @@ struct rdp_encoder_ops {
     /**
      * Change the rate the encoder aims for, from the next frame. An encoder
      * that cannot change it within its stream starts a new one, whose first
-     * picture is an IDR.
+     * picture is an IDR, and sets rate_restarts.
      */
     int (*set_rate)(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps);
 
