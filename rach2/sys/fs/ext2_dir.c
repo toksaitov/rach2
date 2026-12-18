@@ -1249,6 +1249,29 @@ static int order_after(struct ext2_mount *em, uint64_t blk)
 }
 
 /**
+ * `order_after` for inode `ino`'s part of the table block that holds it
+ * (`bcache_order_slot`): the operation's later changes wait for that part
+ * alone. When the cache keeps no more orders for the caller, the part is
+ * written now with the blocks it names before it (`bcache_sync_slot`), or
+ * the whole block where the part cannot be written alone, and the disk's
+ * cache flushed. 0, or the write's -errno, or the flush's.
+ */
+static int inode_order(struct ext2_mount *em, uint32_t ino)
+{
+    uint64_t blk = ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT;
+    int rc = bcache_order_slot(em->dev, blk, ino);
+
+    if (rc == 0) {
+        return 0;
+    }
+    rc = bcache_sync_slot(em->dev, blk, ino);
+    if (rc == 1) {
+        rc = bcache_sync_block_ordered(em->dev, blk);
+    }
+    return rc != 0 ? rc : bcache_flush(em->dev);
+}
+
+/**
  * Keep in order the change of bytes [off, off + len) of the volume, a
  * directory's entries, on a mount that writes back, as `how` says. A strict
  * mount wrote the bytes through already. 0; -EROFS without a write once a
@@ -1795,9 +1818,9 @@ static int name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_n
 }
 
 /**
- * Order after the table block that holds inode `n`, which the caller has
- * just stored, the steps of the operation that depend on it, on a mount
- * that writes back (`order_after`), as Linux's `ext2_handle_dirsync`
+ * Order after inode `n`'s part of the table block that holds it, which the
+ * caller has just stored, the steps of the operation that depend on it, on
+ * a mount that writes back (`inode_order`), as Linux's `ext2_handle_dirsync`
  * follows a directory's pages with `sync_inode_metadata` (fs/ext2/dir.c:
  * 440-447 in Linux 6.12.115): a grown directory's new pointer, size and
  * `i_blocks` before a name in the new block, a cleared index flag before
@@ -1811,8 +1834,11 @@ static int name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_n
  * dirtied before its last mark that are no `after` and no directory's
  * entries, such as bitmaps, descriptors and pointer blocks, and the blocks
  * of a regular file beside it in the table block that allocated or freed
- * since its last write; and those changes wait for it in turn. A strict
- * mount wrote the inode through already.
+ * since its last write; and those changes wait for it in turn. The order
+ * is on `n`'s part alone, so a step after it waits for the blocks `n`
+ * names and the shared ones, and not for those of a file beside it, whose
+ * part a write for the step may leave as the device holds it
+ * (`bcache_sync_slot`). A strict mount wrote the inode through already.
  *
  * A file the file-write batch holds was not stored into the table block
  * (`ext2_writeback_keeps`), so the batch is drained first, which encodes the
@@ -1841,7 +1867,7 @@ static int inode_commit(struct ext2_mount *em, const struct ext2_node *n)
             return rc;
         }
     }
-    return order_after(em, ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT);
+    return inode_order(em, n->ino);
 }
 
 /**
