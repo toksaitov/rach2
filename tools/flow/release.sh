@@ -3697,6 +3697,47 @@ beside_slot()
         fail "$1" "the fallback slot holds the kernel ${bs_got#* } of ${bs_got%% *} bytes, not the demo's $beside that lenovo beside names"
 }
 
+# beside_ready STEP: read, before any restart, what the steps beside the demo
+# need of the disk, and fail STEP with what is wrong: recovery's key file on
+# the second partition holds the machine's key, the slot `bootctl config`
+# writes holds no trial left from another boot, the menu boots root images,
+# and the native cases' directory, when there, has the mode native-deploy
+# requires. It writes nothing.
+beside_ready()
+{
+    br_pub=$(ssh-keygen -y -f "$key" 2> /dev/null | cut -d ' ' -f 2)
+    [ -n "$br_pub" ] || fail "$1" "the public half of $key could not be read"
+    # shellcheck disable=SC2016 # the machine's shell expands it
+    br_got=$(lenovo "d=$disk pub='$br_pub' native='$(setting lenovo system-target)'"'
+        at() { awk -v d="$1" '"'"'$1 == d { print $2; exit }'"'"' /proc/mounts; }
+        look() {
+            m=$(at "$1")
+            if [ -z "$m" ]; then
+                m=/tmp/beside-ready-${1##*/}
+                mkdir -p "$m" && mount -t vfat -o ro "$1" "$m" || { echo "$1 could not be read"; return; }
+                mounted=$m
+            fi
+            "$2" "$m"
+            [ -z "$mounted" ] || { umount "$mounted"; rmdir "$mounted"; mounted=; }
+        }
+        p2() { grep -q " $pub\( \|$\)" "$1/boot/recovery_authorized_keys" 2> /dev/null ||
+            echo "recovery'"'"'s key file on the second partition does not hold the machine'"'"'s key"; }
+        p1() { ! grep -q multiboot "$1/boot/boot.cfg" 2> /dev/null ||
+                echo "the slot bootctl config writes holds a boot entry left from another boot: $(grep -o '"'"'rach2.slot=[^ ]*'"'"' "$1/boot/boot.cfg" | head -n 1)"
+            grep -qF '"'"'${rach2_rootimage}'"'"' "$1/boot/grub/grub.cfg" 2> /dev/null ||
+                echo "the menu was made before root images"; }
+        mounted=
+        look /dev/disk${d}p2 p2
+        look /dev/disk${d}p1 p1
+        if [ -n "$native" ] && [ -e "$native" ] && [ "$(stat -c %u:%a "$native")" != 0:711 ]; then
+            echo "$native is $(stat -c %u:%a "$native"), and native-deploy requires 0:711"
+        fi
+        echo ready') || later "the machine does not answer"
+    [ "$(printf '%s\n' "$br_got" | tail -n 1)" = ready ] && [ "$(printf '%s\n' "$br_got" | wc -l)" -eq 1 ] ||
+        fail "$1" "before the restart: $(printf '%s\n' "$br_got" | grep -vx ready | tr '\n' ';' | sed 's/;$//')"
+    say "$1: the disk is ready for the steps beside the demo"
+}
+
 # beside_recovery STEP: bring the machine to its recovery system, from either
 # of its systems, by a trial of recovery; with the build's bootctl when the
 # machine's cannot arm one.
@@ -3708,6 +3749,7 @@ beside_recovery()
         system*) ;;
         *) later "the machine does not answer" ;;
     esac
+    beside_ready "$1"
     if ! lenovo "$BOOTCTL trial recovery" > /dev/null; then
         send "$files/../utils/sbin/bootctl" /dev/shm/bootctl
         lenovo 'chmod 755 /dev/shm/bootctl && /dev/shm/bootctl trial recovery' > /dev/null ||
