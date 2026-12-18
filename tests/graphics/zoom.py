@@ -9,7 +9,8 @@ machine.zoom.start and machine.zoom.meeting in their order. For each it
 prints `zoom: result: NAME: ...` when it held or `zoom: failed: NAME: ...`
 when it did not, and then `zoom: done: NAME`; it exits 0 when all held. The
 zoom family's scenario follows the rows as its steps and judges the result
-lines.
+lines. The start case's preview row says on stderr what its waits see, as
+Start.preview says.
 
 The probe runs as root and acts on the session from outside it, as a person
 at the machine does: it presses keys by writing them to the keyboard's event
@@ -21,6 +22,7 @@ menu, or by its handler of meeting links, and the probe needs nothing of the
 machine that runs the guest but, for the meeting, a network that reaches
 zoom.us.
 """
+import base64
 import http.cookiejar
 import json
 import math
@@ -81,6 +83,12 @@ REPORT_SECONDS = 30
 # guest that etude stops loses, while etude keeps the overlay of the guest's
 # disk with a failed case's evidence.
 HELD = Path("/var/tmp/zoom-probe")
+
+# The most bytes of pictures a run in QEMU writes on stderr. etude-guest sends
+# the probe's stdout and stderr together up to the invocation's
+# output_max_bytes, 1 MiB for a scenario's command, and neither past it, when
+# the scenario would wait for ever for a row's end on stdout.
+PICTURE_BYTES = 512 * 1024
 
 # The test meeting: the page that gives its link, the name Zoom joins it
 # with, and the title of the meeting's toplevel.
@@ -614,6 +622,13 @@ class Image:
         evidence() writes it."""
         evidence(name + ".png", self.png())
 
+    def crop(self, box):
+        """Give the rectangle `box` (left, top, right, bottom, the last two
+        inclusive) as an image of its own."""
+        left, top, right, bottom = box
+        rgb = b"".join(self.row(y)[left * 3:(right + 1) * 3] for y in range(top, bottom + 1))
+        return Image(right - left + 1, bottom - top + 1, rgb)
+
     def differing(self, other, box):
         """Give how many pixels of the rectangle `box` (left, top, right,
         bottom, the last two inclusive) differ from `other`'s."""
@@ -820,14 +835,16 @@ class Start(Case):
 
     ROWS = ("session", "window", "pulse", "bus", "settings", "preview", "conf", "faults")
 
-    def __init__(self, idle, held=None):
+    def __init__(self, idle, etude=False):
         """Take the seconds Zoom is left alone before its Settings button
-        is clicked, and the directory on a disk where the preview row's
-        waits keep their newest capture beside OUT's, or None for OUT's
-        alone."""
+        is clicked, and whether etude runs the probe in QEMU, where the
+        preview row's waits leave pictures also on stderr and in HELD,
+        which etude keeps after it stops the case. The Lenovo's case keeps
+        them in OUT alone, which it empties, since its camera sees the
+        room."""
         super().__init__()
         self.idle = idle
-        self.held = held
+        self.etude = etude
         self.mapped = None
         self.before = None
         self.box = None
@@ -978,6 +995,7 @@ class Start(Case):
         x, y = left + VIDEO_LEFT, top + VIDEO_DOWN
         self.desk.click(x, y, (shown.width, shown.height))
         clicked = told = time.monotonic()
+        reports = pictured = 0
         area = (left + PREVIEW[0], top + PREVIEW[1], left + PREVIEW[2], top + PREVIEW[3])
         pixels = (area[2] - area[0] + 1) * (area[3] - area[1] + 1)
 
@@ -985,35 +1003,53 @@ class Start(Case):
             """Once REPORT_SECONDS have passed since the last report, say
             on stderr what wait `wait` sees in the capture `now`: the
             pixels of the window and of the preview that changed since
-            `last`, the capture before it, and where on the screen any did;
+            `last`, the capture before it, their difference, which the
+            first wait needs to be 0, and where on the screen any changed;
             those of the preview that changed since `since`, the capture
             the wait measures from, which `base` names; the toplevels'
-            titles; and the click and the colour under it. Then keep `now`
-            as preview-wait.png in OUT and in self.held. Neither ends the
-            wait, so a capture that cannot be kept is said and passed over."""
-            nonlocal told
+            titles; and the click and the colour under it.
+
+            Then keep `now` as preview-wait.png in OUT and, under etude, in
+            HELD, and at reports 1, 2, 4, 8 and on, which spread a long
+            stall's pictures over it, write the window's picture on stderr
+            as a line `zoom: preview: picture N of the window ...: BASE64`,
+            a PNG, while the pictures stay within PICTURE_BYTES. None of it
+            ends the wait, so a capture that cannot be kept is said and
+            passed over."""
+            nonlocal told, reports, pictured
             if time.monotonic() - told < REPORT_SECONDS:
                 return
+            reports += 1
+            window, inside = now.differing(last, self.box), now.differing(last, area)
             rows, columns = now.changed(last)
             across, down = span(columns, 1), span(rows, 1)
             extent = ("%d,%d to %d,%d" % (across[0], down[0], across[1], down[1])
                       if across else "none")
-            note("zoom: preview: wait %d at %s, %d s after the click: since the last capture %d "
-                 "pixels of the window and %d of the preview changed, within %s; %d of the "
-                 "preview's %d since %s; toplevels %s; the click at %d,%d, %d,%d of the window, "
-                 "on %d,%d,%d" %
-                 ((wait, time.strftime("%H:%M:%S"), time.monotonic() - clicked,
-                   now.differing(last, self.box), now.differing(last, area), extent,
-                   now.differing(since, area), pixels, base,
+            note("zoom: preview: report %d, wait %d at %s, %d s after the click: since the last "
+                 "capture %d pixels of the window and %d of the preview changed, %d outside it, "
+                 "within %s; %d of the preview's %d since %s; toplevels %s; the click at %d,%d, "
+                 "%d,%d of the window, on %d,%d,%d" %
+                 ((reports, wait, time.strftime("%H:%M:%S"), time.monotonic() - clicked,
+                   window, inside, window - inside, extent, now.differing(since, area), pixels,
+                   base,
                    ", ".join('"%s"' % title for title, _ in self.desk.toplevels()) or "none",
                    x, y, VIDEO_LEFT, VIDEO_DOWN) + now.pixel(x, y)))
             try:
                 data = now.png()
                 evidence("preview-wait.png", data)
-                if self.held is not None:
-                    durable(self.held, "preview-wait.png", data)
+                if self.etude:
+                    durable(HELD, "preview-wait.png", data)
             except (OSError, Failed) as e:
                 note("zoom: preview: the newest capture was not kept: %s" % e)
+            if self.etude and reports & (reports - 1) == 0:
+                picture = base64.b64encode(now.crop(self.box).png()).decode()
+                if pictured + len(picture) <= PICTURE_BYTES:
+                    pictured += len(picture)
+                    note("zoom: preview: picture %d of the window %d,%d to %d,%d, a PNG in "
+                         "base64: %s" % ((reports,) + self.box + (picture,)))
+                else:
+                    note("zoom: preview: picture %d left out: its %d bytes would pass the "
+                         "%d of PICTURE_BYTES" % (reports, len(picture), PICTURE_BYTES))
             told = time.monotonic()
 
         # The page is drawn once the window outside the preview stays as it
@@ -1660,7 +1696,7 @@ def main():
     """Run the case the arguments name."""
     command, args = sys.argv[1], sys.argv[2:]
     if command == "start":
-        failures = Start(int(args[0]) if args else 300, HELD).run()
+        failures = Start(int(args[0]) if args else 300, etude=True).run()
     elif command == "meeting":
         failures = Meeting().run()
     else:
