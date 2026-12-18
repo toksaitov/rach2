@@ -187,9 +187,11 @@ def want(what, got, wanted):
 
 def heard(path, begin):
     """Judge the tone in what the sound card played past the byte `begin`:
-    its pitch, from its waves and the samples they span, within a twentieth,
-    since each stretch of sound that QEMU drops when the host is busy joins
-    two waves at any phase; and no less than eight tenths of its length."""
+    its pitch, from its waves and the samples they span less its gaps of
+    silence, within a twentieth, since each stretch of sound that QEMU drops
+    when the host is busy, and each gap that the guest leaves when it writes
+    late, joins two waves at any phase; no less than eight tenths of its
+    length loud, and no more than eleven tenths sounding."""
     with open(path, "rb") as f:
         rate = struct.unpack("<I", f.read(28)[24:])[0]
         f.seek(max(44, begin - begin % 4))
@@ -199,10 +201,22 @@ def heard(path, begin):
     if not loud:
         raise Failed("the tone was not heard")
     tone = left[loud[0]:loud[-1] + 1]
+    # A gap is quiet for longer than half a wave, which the tone is only for
+    # a few samples at each crossing.
+    quiet = gaps = 0
+    for v in tone:
+        if abs(v) <= PEAK // 10:
+            quiet += 1
+            continue
+        if quiet > rate // PITCH // 2:
+            gaps += quiet
+        quiet = 0
+    sounding = len(tone) - gaps
     rises = sum(1 for a, b in zip(tone, tone[1:]) if a < 0 <= b)
-    if len(loud) < 0.8 * SECONDS * rate or len(tone) > 1.1 * SECONDS * rate:
-        raise Failed("the tone lasted %.2f s" % (len(tone) / rate))
-    pitch = rises * rate / len(tone)
+    if len(loud) < 0.8 * SECONDS * rate or sounding > 1.1 * SECONDS * rate:
+        raise Failed("the tone sounded %.2f s, %.2f s of it loud, with gaps of %.2f s" %
+                     (sounding / rate, len(loud) / rate, gaps / rate))
+    pitch = rises * rate / sounding
     if abs(pitch - PITCH) > PITCH / 20:
         raise Failed("the tone's pitch is %.1f Hz, want %d" % (pitch, PITCH))
 
