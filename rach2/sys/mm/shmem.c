@@ -232,6 +232,29 @@ static void cut_pages(struct shmem *sh, uint32_t keep, int give_way)
     }
 }
 
+/** Whether the table holds a page from page `first` on. A shared mapping
+ * maps only the table's frames, so a truncation that frees none, as a growth
+ * of the file does unless a read-around from the disk put a page past its
+ * end, need not walk every process's regions (`filemap_shmem_cut`). */
+static int holds_from(const struct shmem *sh, uint32_t first)
+{
+    uint32_t i, leaf;
+
+    for (leaf = first / SHMEM_LEAF; leaf < sh->nleaves; leaf++) {
+        const uintptr_t *frames = sh->leaves[leaf];
+
+        if (!frames) {
+            continue;
+        }
+        for (i = leaf == first / SHMEM_LEAF ? first % SHMEM_LEAF : 0; i < SHMEM_LEAF; i++) {
+            if (frames[i]) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int shmem_truncate(struct shmem *sh, uint64_t size)
 {
     uint32_t keep;
@@ -241,7 +264,7 @@ int shmem_truncate(struct shmem *sh, uint64_t size)
         return -EFBIG;
     }
     keep = (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
-    if (sh->maps && (size < sh->size || keep < sh->npages)) {
+    if (sh->maps && (size < sh->size || holds_from(sh, keep))) {
         filemap_shmem_cut(sh, keep);
     }
     cut_pages(sh, keep, 0);
