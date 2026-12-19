@@ -4,7 +4,7 @@ The installed system's memory settings, which `nix/system/lenovo.nix` imports fo
 
 ## Use
 
-The swap partition is made once, as root, with `mkswap -L swap /dev/diskNpM`; the Lenovo's is 16 GiB, between the system's partition and `/data`. The module names it by its label, through `/dev/disk/by-label/swap`, which the rule of `nix/system/rach2.nix` gives a partition of a disk. A machine without such a partition boots without swap, 90 s late: systemd waits that long for the device before it fails the swap unit and goes on.
+The swap partition is made once, as root, with `mkswap -L swap` on another system or the recovery kernel, since the installed kernel writes no disk node ([swapon(2)](../../man/man2/swapon.2)); the Lenovo's is 16 GiB, between the system's partition and `/data`, made from its Debian ([the record](../../dev-log/92-apps/lenovo-swap.md)). The module names it by its label, through `/dev/disk/by-label/swap`, which the rule of `nix/system/rach2.nix` gives a partition of a disk. A machine without such a partition boots without swap, 90 s late: systemd waits that long for the device before it fails the swap unit and goes on.
 
 `swapon --show` lists the partition at priority 10, `sysctl vm` shows the settings below, and `cat /proc/PID/oom_score_adj` the protection of a process.
 
