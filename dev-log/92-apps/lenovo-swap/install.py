@@ -68,6 +68,7 @@ import importlib.util
 import os
 import random
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -467,6 +468,8 @@ class LenovoMachine(rc.RealMachine):
                 % self.disk,
                 "-device", "ide-hd,drive=disk,serial=" + rc.SERIAL,
                 "-netdev", "user,id=net,hostfwd=tcp:127.0.0.1:%d-:22%s" % (self.port, self.guestfwd),
+                # To read a machine that QEMU has stopped, as after a KVM error.
+                "-monitor", "unix:%s/monitor,server=on,wait=off" % self.work,
                 "-device", "virtio-net-pci,netdev=net,mac=" + rc.station()]
 
 
@@ -786,6 +789,8 @@ def main(args):
         return 2
     # The rounds take hours under KVM; QEMU refuses to start without it.
     os.environ["RACH2_QEMU_ACCEL"] = "kvm"
+    # A stop runs the cleanup: the machine's power cut, the tailnet ended.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     for f in (OVMF_CODE, OVMF_VARS, GNU_ROOT, rc.KERNEL, rc.KEY, TAILNET, *RECOVERY):
         if not os.path.exists(f):
             print("rehearse: %s: missing" % f, file=sys.stderr)
