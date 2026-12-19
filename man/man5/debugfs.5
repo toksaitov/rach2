@@ -890,7 +890,7 @@ hold: the lesser of the hold's time in named work and, for a hold of 16 ms
 or more once
 .Pa bkl/long
 has been written, the cycles of the processor's performance counter from
-its last read before the take to the release, at the TSC's rate;
+the hold's first entry into named work to the release, at the TSC's rate;
 RUN_HELD_US and RUN_SITE are that hold's length and its last named site.
 Times are microseconds, and 0 without a calibrated invariant TSC.
 .It Pa zswap/
