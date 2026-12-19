@@ -238,7 +238,7 @@
     },
     {
       "case_id": "machine.stall.bursts",
-      "behavior": "A holder marked with oom_score_adj 500 takes an eighth of what MemAvailable offers for three seconds in every nine beside the load; no worker but the holder is ended, sshd answers every probe, memory.high holds its group near the limit and memory.low keeps its program's pages",
+      "behavior": "A holder marked with oom_score_adj 500 takes a quarter of what MemAvailable offers for three seconds in every nine beside the load; no worker but the holder is ended, sshd answers every probe, memory.high holds its group near the limit and memory.low keeps its program's pages",
       "units": [
         "tests/kvm/stall-load.c",
         "tests/kvm/stall-load-init.sh",
@@ -706,7 +706,7 @@
     },
     {
       "case_id": "machine.stall.bursts-swap",
-      "behavior": "A holder marked with oom_score_adj 500 takes an eighth of what MemAvailable offers for three seconds in every nine beside the load; no worker but the holder is ended, sshd answers every probe, memory.high holds its group near the limit and memory.low keeps its program's pages with a 128 MiB swap partition enabled",
+      "behavior": "A holder marked with oom_score_adj 500 takes a quarter of what MemAvailable offers for three seconds in every nine beside the load; no worker but the holder is ended, sshd answers every probe, memory.high holds its group near the limit and memory.low keeps its program's pages with a 128 MiB swap partition enabled",
       "units": [
         "tests/kvm/stall-load.c",
         "tests/kvm/stall-load-init.sh",
