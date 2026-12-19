@@ -233,16 +233,18 @@ void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
         r->va = va & ~(uintptr_t)(PAGE_SIZE - 1);
         r->next = _heads[frame];
         _heads[frame] = i;
-    } else {
-        if (_lost[frame] < 0xFFu) {
-            _lost[frame]++;
-        }
-        _lost_total++;
+    } else if (_lost[frame] < 0xFFu) {
+        _lost[frame]++;
     }
     if (first) {
         lru_add(phys, list);
     }
     spin_unlock_irqrestore(chain_lock(frame), flags);
+    if (!i) {
+        flags = spin_lock_irqsave(&pool_lock);
+        _lost_total++;
+        spin_unlock_irqrestore(&pool_lock, flags);
+    }
 }
 
 /** Unlink and free the record of `frame`'s chain whose link is `*link`,
@@ -476,7 +478,9 @@ int rmap_unmap(uintptr_t phys, int *freed)
         rc = paging_take_clean(mm, va, phys, &left);
         mmap_unlock(mm);
         if (rc < 0) {
+            flags = spin_lock_irqsave(&pool_lock);
             _stale_total++;
+            spin_unlock_irqrestore(&pool_lock, flags);
             continue; /* the record named another frame and is gone */
         }
         if (rc > 0) {
