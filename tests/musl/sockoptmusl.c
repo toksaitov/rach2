@@ -9,12 +9,11 @@
  * and IP_TTL 64; a new TCP socket reads TCP_NODELAY and TCP_CORK 0,
  * TCP_MAXSEG 536 and SO_SNDBUF 16384.
  *
- * `refusals`: UDP_SEGMENT and UDP_GRO, set and get,
- * IP_FREEBIND, IP_ADD_MEMBERSHIP, SO_DONTROUTE, TCP_NODELAY on a UDP
- * socket, SO_REUSEPORT on a TCP one, a set of TCP_MAXSEG and a get of
- * SO_RCVBUFFORCE are ENOPROTOOPT; a sendmsg with a UDP_SEGMENT control
- * message is EINVAL, a time limit of 1000000 microseconds EDOM, and IP_TTL 0
- * EINVAL.
+ * `refusals`: UDP_SEGMENT and UDP_GRO, set and get, IP_FREEBIND,
+ * IP_ADD_MEMBERSHIP, SO_DONTROUTE, TCP_NODELAY on a UDP socket, a set of
+ * TCP_MAXSEG and a get of SO_RCVBUFFORCE are ENOPROTOOPT; a sendmsg with a
+ * UDP_SEGMENT control message is EINVAL, a time limit of 1000000
+ * microseconds EDOM, and IP_TTL 0 EINVAL.
  *
  * `readback`: SO_SNDBUF 1000 reads 4608 and SO_RCVBUF 100000 reads 200000;
  * IP_TOS 0x10 reads back, in one byte when asked for one, and sets
@@ -37,6 +36,12 @@
  * `reuseport`: two UDP sockets with SO_REUSEPORT bind one port, a third
  * without it is EADDRINUSE, each of eight datagrams from eight ports comes
  * to exactly one of the two, and four from one port come to one.
+ *
+ * `reuseport-tcp`: two TCP listeners with SO_REUSEPORT, which reads back 1,
+ * bind and listen on one port; a socket without it is EADDRINUSE at bind,
+ * and so is one with it in a child that gave up root; of 32 connections,
+ * each is accepted once and each listener accepts some; with one listener
+ * closed, the other accepts the next eight.
  *
  * `rxq-ovfl`: a UDP socket of the smallest SO_RCVBUF with SO_RXQ_OVFL sent
  * ten datagrams of 1000 bytes queues some and drops the rest; the first
@@ -108,6 +113,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,14 +163,15 @@
 #define RTPROT_BOOT        3
 
 /* The probe's ports: the wildcard socket's, the bound ones', the sender's,
- * the reused one, the overflowing one, the TCP listener's and the TUN
- * peer's. */
+ * the reused one, the overflowing one, the TCP listener's, the one TCP
+ * listeners share and the TUN peer's. */
 #define PORT_WILD  47101
 #define PORT_BOUND 47102
 #define PORT_SRC   47103
 #define PORT_REUSE 47104
 #define PORT_OVFL  47105
 #define PORT_TCP   47106
+#define PORT_SHARE 47107
 #define PORT_PEER  5555
 
 /* The tailnet's addresses: the TUN's and its peer's. */
@@ -364,8 +371,7 @@ static int refusals(void)
         !get_refused(u, SOL_SOCKET, SO_RCVBUFFORCE)) {
         return fail("refusals: an option not carried out was taken");
     }
-    if (seti(t, SOL_SOCKET, SO_REUSEPORT, 1) != ENOPROTOOPT ||
-        seti(t, IPPROTO_TCP, TCP_MAXSEG, 1000) != ENOPROTOOPT) {
+    if (seti(t, IPPROTO_TCP, TCP_MAXSEG, 1000) != ENOPROTOOPT) {
         return fail("refusals: a TCP option not carried out was taken");
     }
     address(&to, htonl(INADDR_LOOPBACK), PORT_SRC);
@@ -673,6 +679,124 @@ static int reuseport(void)
     report_held();
     close(tx);
     close(a);
+    close(b);
+    return 0;
+}
+
+/** A TCP socket with SO_REUSEPORT, or -1; the option reads back 1. */
+static int share_socket(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (fd >= 0 &&
+        (seti(fd, SOL_SOCKET, SO_REUSEPORT, 1) != 0 || geti(fd, SOL_SOCKET, SO_REUSEPORT) != 1)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/** A TCP socket with SO_REUSEPORT listening at 127.0.0.1:PORT_SHARE, or
+ * -1. */
+static int share_listener(void)
+{
+    struct sockaddr_in sa;
+    int fd = share_socket();
+
+    address(&sa, htonl(INADDR_LOOPBACK), PORT_SHARE);
+    if (fd >= 0 && (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 8) != 0)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/** Connect to 127.0.0.1:PORT_SHARE and accept the connection on whichever
+ * of `a` and `b` it reaches, or on `a` alone when `b` is -1: the index of
+ * that listener, 0 or 1, or -1 for a failure or a connection both had. */
+static int share_connect(int a, int b)
+{
+    struct sockaddr_in sa;
+    struct pollfd pf[2];
+    int c = socket(AF_INET, SOCK_STREAM, 0), s, which;
+
+    address(&sa, htonl(INADDR_LOOPBACK), PORT_SHARE);
+    if (c < 0 || connect(c, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        return -1;
+    }
+    pf[0].fd = a;
+    pf[1].fd = b;
+    pf[0].events = pf[1].events = POLLIN;
+    if (poll(pf, b < 0 ? 1 : 2, -1) != 1) {
+        close(c);
+        return -1;
+    }
+    which = (pf[0].revents & POLLIN) ? 0 : 1;
+    s = accept(which ? b : a, NULL, NULL);
+    close(c);
+    if (s < 0) {
+        return -1;
+    }
+    close(s);
+    return which;
+}
+
+/** In a child that gave up root: a socket with SO_REUSEPORT binds the
+ * port of root's listeners. 0 when the bind is EADDRINUSE, or the number
+ * of the check that failed. */
+static int share_stranger(void)
+{
+    struct sockaddr_in sa;
+    int fd = share_socket();
+
+    address(&sa, htonl(INADDR_LOOPBACK), PORT_SHARE);
+    if (fd < 0) {
+        return 2;
+    }
+    return bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 ? 3 : errno == EADDRINUSE ? 0 : 4;
+}
+
+/** The row `reuseport-tcp`. */
+static int reuseport_tcp(void)
+{
+    int a = share_listener(), b = share_listener(), c = socket(AF_INET, SOCK_STREAM, 0);
+    int i, which, got[2] = {0, 0}, status = 0;
+    struct sockaddr_in sa;
+    pid_t pid;
+
+    if (a < 0 || b < 0) {
+        return fail("reuseport-tcp: two listeners with SO_REUSEPORT did not share the port");
+    }
+    address(&sa, htonl(INADDR_LOOPBACK), PORT_SHARE);
+    if (c < 0 || bind(c, (struct sockaddr *)&sa, sizeof(sa)) == 0 || errno != EADDRINUSE) {
+        return fail("reuseport-tcp: a socket without it was let in");
+    }
+    close(c);
+    pid = fork();
+    if (pid == 0) {
+        _exit(setuid(65534) != 0 ? 9 : share_stranger());
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        errno = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        return fail("reuseport-tcp: another user's socket, by check number in errno's place");
+    }
+    for (i = 0; i < 32; i++) {
+        if ((which = share_connect(a, b)) < 0) {
+            return fail("reuseport-tcp: a connection was not accepted once");
+        }
+        got[which]++;
+    }
+    if (got[0] == 0 || got[1] == 0) {
+        return fail("reuseport-tcp: 32 connections all went to one listener");
+    }
+    close(a);
+    for (i = 0; i < 8; i++) {
+        if (share_connect(b, -1) != 0) {
+            return fail("reuseport-tcp: the listener left did not take a connection");
+        }
+    }
+    report_held();
     close(b);
     return 0;
 }
@@ -1541,10 +1665,11 @@ static int wildcard_rows(void)
 static void plan(void)
 {
     static const char *const ids[] = {
-        "defaults",       "refusals",    "readback",   "rcvtimeo",      "sendmsg-buffers",
-        "reuseport",      "rxq-ovfl",    "pktinfo-lo", "pktinfo-card",  "reply-source",
-        "tun-setup",      "pktinfo-tun", "reply-tun",  "mark-readback", "mark-lookup",
-        "mark-privilege", "nodelay",     "cork",       "maxseg",        "linger"};
+        "defaults",     "refusals",       "readback",    "rcvtimeo",   "sendmsg-buffers",
+        "reuseport",    "reuseport-tcp",  "rxq-ovfl",    "pktinfo-lo", "pktinfo-card",
+        "reply-source", "tun-setup",      "pktinfo-tun", "reply-tun",  "mark-readback",
+        "mark-lookup",  "mark-privilege", "nodelay",     "cork",       "maxseg",
+        "linger"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.sockoptmusl"));
@@ -1558,8 +1683,9 @@ int main(void)
     plan();
     atexit(rules_at_exit);
     if (defaults() != 0 || refusals() != 0 || readback() != 0 || rcvtimeo() != 0 ||
-        buffers() != 0 || reuseport() != 0 || rxq_ovfl() != 0 || wildcard_rows() != 0 ||
-        mark_readback() != 0 || mark_lookup() != 0 || mark_privilege() != 0 || tcp_rows() != 0) {
+        buffers() != 0 || reuseport() != 0 || reuseport_tcp() != 0 || rxq_ovfl() != 0 ||
+        wildcard_rows() != 0 || mark_readback() != 0 || mark_lookup() != 0 ||
+        mark_privilege() != 0 || tcp_rows() != 0) {
         return 1;
     }
     report_end();
