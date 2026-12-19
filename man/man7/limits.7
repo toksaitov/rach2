@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 20, 2026
 .Dt LIMITS 7
 .Os
 .Sh NAME
@@ -174,8 +174,11 @@ These allocations are outside the resource-limit table.
 The loopback backlog's input queue holds one datagram more than
 .Pa /proc/sys/net/core/netdev_max_backlog ,
 1001 by default, beside those a drain has taken.
-Other fixed capacities are the USB device table, sixteen records, and the
-disk registry, eight records.
+Other fixed capacities are the USB device table, sixteen records, the
+disk registry, eight records, and the swap areas, 32, each of a bounded
+size, as
+.Xr swapon 2
+describes.
 A user namespace may be nested 7 deep below the first, and so may a PID
 namespace; its ID maps have at most 340 extents each, as on Linux.
 Mount namespaces are bounded by memory and by
@@ -216,6 +219,7 @@ by name.
 .Sh SEE ALSO
 .Xr sh 1 ,
 .Xr prlimit64 2 ,
+.Xr swapon 2 ,
 .Xr kvm 4 ,
 .Xr vfio 4 ,
 .Xr core 5 ,
