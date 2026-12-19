@@ -247,6 +247,10 @@ struct rdp_encoded {
      * encoder that codes each view whole at one quantizer calls it sharp
      * once every part of it was last coded at RDP_SHARP_QP or finer. */
     int sharp;
+    /* With RDP_ENCODE_REFINE, 1 when the frame differed from the last after
+     * all and was coded as a change; an encoder that keeps no copy of the
+     * last frame takes the caller's word, and says 0. */
+    int changed;
 };
 
 /* encode() flags */

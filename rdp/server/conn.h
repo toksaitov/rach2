@@ -111,6 +111,10 @@ struct graphics {
     uint32_t passes;     /* the passes since the last change */
     uint32_t change_id;  /* the last frame sent that was not a pass */
     uint64_t change_ns;  /* when it went */
+    /* The longest time between two changes sent since the last pass, of
+     * those under SHARPEN_IDLE_MAX_NS: how long the picture of a motion
+     * may stand before it moves again. */
+    uint64_t motion_gap_ns;
     uint64_t passes_sent; /* for the log */
 };
 
