@@ -31,8 +31,8 @@ The stack logs under `usb`, and the mass-storage driver under `usbdisk`. A devic
 
 | File | What it does |
 | --- | --- |
-| `usb.c` | The PCI inventory, the bring-up, the pump, the interrupt handler and the stop |
-| `xhci.c`, `xhci.h` | Registers, rings, contexts, commands, transfers and events |
+| `usb.c` | The PCI inventory, the bring-up, the pump, the interrupt handler, the USB thread, debugfs's `usb/pump` and the stop |
+| `xhci.c`, `xhci.h` | Registers, rings, contexts, commands, transfers and events, under each controller's lock |
 | `hcd.h` | The types the controller driver shares with the layers above |
 | `core.c`, `core.h` | Device records, descriptors, enumeration, closing, the class drivers' functions, and the rows of `/proc/usb` and `/sys` |
 | `usb_sysfs.c` | The devices and their interfaces in `/sys`, with their uevents |
