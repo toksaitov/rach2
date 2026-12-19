@@ -1,0 +1,338 @@
+#!/bin/sh
+# editor.sh: open a project in Unity's editor as an account, on a desktop of
+# its own that no screen shows, drawn on a GPU's render node, and keep the
+# editor's log, pictures of that desktop and what drew it.
+#
+#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
+#
+# Run as root on the machine. ACCOUNT is the account, numbered 1000 or above,
+# whose project and Unity it is. PROJECT is the project's directory, which
+# holds ProjectSettings. OUT is a directory to make, which must not exist.
+# SECONDS bounds the editor's run, and a picture is taken every 15 s of it and
+# once more at its end.
+#
+# NODE is the render node the desktop draws on, /dev/dri/renderD128 unless
+# given, or `pixman` for a desktop drawn by the processor. EDITOR is the
+# editor's program; without it, the version that the project's
+# ProjectVersion.txt names is looked for where the Hub installs editors, in
+# ~/Unity/Hub/Editor and the directory the Hub's secondaryInstallPath.json
+# names. WxH is the desktop's size, 1920x1080 unless given. -r gives the
+# editor the configuration and cache directories of a remote desktop's
+# session, ~/.config/rdp-xfce and ~/.cache/rdp-xfce (nix/rdp-server/xfce.nix),
+# where a Unity started by remote desktop keeps its settings and licence, in
+# place of ~/.config and ~/.cache. -H starts Unity Hub on the desktop first,
+# when no Hub of the account runs, gives it 30 s, and stops it afterwards. -e
+# puts NAME=VALUE in the editor's environment.
+#
+# The desktop is labwc's headless output with Xwayland, as a remote session's
+# is: wlroots draws with GLES2 on NODE, Xwayland gets glamor on it, and the
+# editor's OpenGL, which is GLX, runs on that GPU. The editor gets the
+# environment a session of the system gives every program, /etc/set-environment
+# and /etc/rach2/session.d, which hold nix-ld's variables, a runtime directory
+# and a D-Bus of its own, and none of the account's sessions. It is started as
+# `EDITOR -projectPath PROJECT -logFile OUT/Editor.log`, so that the account's
+# own Editor.log and Editor-prev.log stay as they are; the home and the project
+# are written only by Unity itself.
+#
+# OUT gets `Editor.log`; `editor.out`, what the editor printed; `glxinfo.txt`,
+# `glxinfo -B` through the desktop's X; `renderer.txt`, the log's lines that
+# name the renderer; `licence.txt`, its lines on the licence and sign-in;
+# `nodes.txt`, the files under /dev/dri that labwc, Xwayland and the editor
+# hold, read a minute into the run and at its end; `shot-N.png` and
+# `shot-end.png`; `labwc.log`; `kernel.log`, the kernel's lines of the run;
+# and `status`. OUT is the account's.
+#
+# A new remote session of the account, one that loginctl lists as remote and
+# that was not there at the start, is its owner connecting: the run is stopped
+# at once and leaves the machine to them. The status is 0 when the editor ran
+# for SECONDS and was then stopped, the editor's own when it ended sooner, 3
+# when the account's owner connected, 1 when the run could not start and 2 for
+# a wrong usage. The scratch directory and every process of the run, the
+# editor's licensing client and shader compilers among them, are removed on
+# every exit.
+
+PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
+work=''
+desktop=''
+
+fail()
+{
+    echo "editor: $*" >&2
+    exit 1
+}
+
+# stop_editor: end the editor's process group, by TERM and after 30 s by KILL.
+stop_editor()
+{
+    [ -n "$work" ] && [ -s "$work/editor.pid" ] || return 0
+    kill -TERM -- -"$(cat "$work/editor.pid")" 2> /dev/null || return 0
+    i=0
+    while kill -0 -- -"$(cat "$work/editor.pid")" 2> /dev/null && [ $i -lt 30 ]; do
+        i=$((i + 1))
+        sleep 1
+    done
+    kill -KILL -- -"$(cat "$work/editor.pid")" 2> /dev/null
+}
+
+# sweep PATTERN: end the account's processes whose command line matches
+# PATTERN, a path no other command line holds, by TERM and after 30 s by KILL.
+sweep()
+{
+    pkill -TERM -u "$uid" -f "$1" 2> /dev/null || return 0
+    i=0
+    while pgrep -u "$uid" -f "$1" > /dev/null && [ $i -lt 30 ]; do
+        i=$((i + 1))
+        sleep 1
+    done
+    pkill -KILL -u "$uid" -f "$1" 2> /dev/null
+}
+
+# shellcheck disable=SC2329 # the exit trap runs it
+cleanup()
+{
+    stop_editor
+    if [ -n "$work" ] && [ -s "$work/labwc.pid" ]; then
+        kill "$(cat "$work/labwc.pid")" 2> /dev/null
+    fi
+    [ -z "$desktop" ] || kill "$desktop" 2> /dev/null
+    [ -z "${editordir:-}" ] || sweep "$editordir/"
+    [ -z "${hub_up:-}" ] || sweep '/usr/lib/unityhub/unityhub'
+    [ -z "$work" ] || rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+usage()
+{
+    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... ACCOUNT PROJECT OUT SECONDS' >&2
+    exit 2
+}
+
+# quote WORD: WORD as one word of sh.
+quote()
+{
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# remote_sessions: the account's sessions that loginctl lists as remote.
+remote_sessions()
+{
+    loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$uid" '$2 == u { print $1 }' |
+        while read -r s; do
+            [ "$(loginctl show-session "$s" -p Remote --value 2> /dev/null)" = yes ] && echo "$s"
+        done
+}
+
+node=/dev/dri/renderD128 editor='' size=1920x1080 remote='' hub='' environment=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        -n | -u | -g | -e) [ $# -ge 2 ] || usage ;;
+    esac
+    case $1 in
+        -n)
+            node=$2
+            shift
+            ;;
+        -u)
+            editor=$2
+            shift
+            ;;
+        -g)
+            case $2 in [1-9]*x[1-9]*) ;; *) usage ;; esac
+            size=$2
+            shift
+            ;;
+        -e)
+            case $2 in [A-Za-z_]*=*) ;; *) usage ;; esac
+            environment="$environment export $(quote "$2");"
+            shift
+            ;;
+        -r) remote=1 ;;
+        -H) hub=1 ;;
+        --)
+            shift
+            break
+            ;;
+        -*) usage ;;
+        *) break ;;
+    esac
+    shift
+done
+[ $# -eq 4 ] || usage
+account=$1 project=$2 out=$3 seconds=$4
+case $seconds in '' | *[!0-9]*) usage ;; esac
+[ "$(id -u)" -eq 0 ] || fail "run as root"
+uid=$(id -u "$account" 2> /dev/null) || fail "no account $account"
+[ "$uid" -ge 1000 ] || fail "$account is a system account"
+home=$(getent passwd "$account" | cut -d: -f6)
+[ -d "$project/ProjectSettings" ] || fail "$project is no Unity project: it has no ProjectSettings"
+project=$(cd "$project" && pwd)
+config=$home/.config cache=$home/.cache
+[ -z "$remote" ] || config=$home/.config/rdp-xfce cache=$home/.cache/rdp-xfce
+
+# The editor: the one named, or the project's version where the Hub put it.
+if [ -z "$editor" ]; then
+    version=$(sed -n 's/^m_EditorVersion: *//p' "$project/ProjectSettings/ProjectVersion.txt" 2> /dev/null | tr -d '\r')
+    [ -n "$version" ] || fail "$project/ProjectSettings/ProjectVersion.txt names no editor version"
+    for dir in "$home/Unity/Hub/Editor" \
+        "$(sed 's/^"//; s/"$//; s,\\/,/,g' "$config/UnityHub/secondaryInstallPath.json" 2> /dev/null)"; do
+        [ -n "$dir" ] && [ -x "$dir/$version/Editor/Unity" ] && editor=$dir/$version/Editor/Unity && break
+    done
+    [ -n "$editor" ] || fail "no editor $version in $home/Unity/Hub/Editor or the Hub's secondary install path"
+fi
+[ -f "$editor" ] && [ -x "$editor" ] || fail "$editor is no program"
+editordir=$(cd "$(dirname "$editor")" && pwd)
+editor=$editordir/$(basename "$editor")
+if pgrep -u "$uid" -f "$editordir/" > /dev/null; then
+    editordir=''
+    fail "a Unity of $account already runs from that directory; it is left alone"
+fi
+
+# The node, which the account must open as wlroots will.
+case $node in
+    pixman) ;;
+    /dev/dri/*)
+        [ -c "$node" ] || fail "$node is no device"
+        runuser -u "$account" -- test -r "$node" -a -w "$node" || fail "$account cannot open $node"
+        ;;
+    *) usage ;;
+esac
+hub_up=''
+[ -z "$hub" ] || pgrep -u "$uid" -f '/usr/lib/unityhub/unityhub' > /dev/null || hub_up=1
+before=$(remote_sessions)
+
+mkdir "$out" || exit 1
+out=$(cd "$out" && pwd)
+work=$(mktemp -d /run/rach2-unity.XXXXXX) || exit 1
+mkdir -m 0700 "$work/config" "$work/run"
+chown -R "$account:" "$work" "$out" || fail "the scratch directory could not be given to $account"
+kernel_lines=$(dmesg | wc -l)
+
+# The editor's command, with the session's environment, in a file that the
+# desktop runs in a process group of its own, so that all of it can be stopped.
+{
+    echo "echo \$\$ > $(quote "$work/editor.pid")"
+    echo "export XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache")"
+    [ -z "$environment" ] || echo "$environment"
+    printf 'exec %s -projectPath %s -logFile %s\n' "$(quote "$editor")" "$(quote "$project")" \
+        "$(quote "$out/Editor.log")"
+} > "$work/editor.sh"
+
+# What runs inside the desktop: its size, glxinfo, the Hub with -H, then the
+# editor, a picture every 15 s, the nodes held a minute in and at the end, and
+# the editor's end. The desktop as a whole is bounded by SECONDS and 10
+# minutes.
+cat > "$work/inside" << EOF
+. /etc/set-environment
+for fragment in /etc/rach2/session.d/*; do
+    [ -r "\$fragment" ] && . "\$fragment"
+done
+echo \$LABWC_PID > '$work/labwc.pid'
+cd $(quote "$project") || exit 1
+nodes()
+{
+    echo "\$1:"
+    x=\$(pgrep -u $uid -f "^[^ ]*Xwayland \$DISPLAY( |\\\$)")
+    for p in \$LABWC_PID \$x \$(pgrep -g "\$(cat '$work/editor.pid' 2> /dev/null)" 2> /dev/null); do
+        echo "\$p \$(cat /proc/\$p/comm 2> /dev/null): \$(ls -l /proc/\$p/fd 2> /dev/null | grep -o '/dev/dri/.*' | sort | uniq -c | tr -s ' \n' ' ')"
+    done
+}
+if command -v wlr-randr > /dev/null; then
+    wlr-randr --output "\$(wlr-randr | awk 'NR == 1 { print \$1 }')" --custom-mode $size
+fi
+timeout -k 5 60 glxinfo -B > '$out/glxinfo.txt' 2>&1
+if [ -n '$hub_up' ]; then
+    XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache") unityhub > '$out/hub.log' 2>&1 &
+    sleep 30
+fi
+begin=\$(date +%s)
+setsid sh '$work/editor.sh' > '$out/editor.out' 2>&1 &
+editor=\$!
+n=0 held=''
+while kill -0 \$editor 2> /dev/null && [ \$((\$(date +%s) - begin)) -lt $seconds ]; do
+    sleep 1
+    if [ \$(((\$(date +%s) - begin) / 15)) -gt \$n ]; then
+        n=\$((n + 1))
+        timeout -k 5 30 xfce4-screenshooter -f -s '$out/shot-'\$n.png > /dev/null 2>&1
+    fi
+    if [ -z "\$held" ] && [ \$((\$(date +%s) - begin)) -ge 60 ]; then
+        nodes 'a minute in' >> '$out/nodes.txt'
+        held=1
+    fi
+done
+if kill -0 \$editor 2> /dev/null; then
+    nodes 'at the end' >> '$out/nodes.txt'
+    timeout -k 5 30 xfce4-screenshooter -f -s '$out/shot-end.png' > /dev/null 2>&1
+    kill -TERM -- -\$(cat '$work/editor.pid') 2> /dev/null
+    i=0
+    while kill -0 \$editor 2> /dev/null && [ \$i -lt 30 ]; do
+        i=\$((i + 1))
+        sleep 1
+    done
+    kill -KILL -- -\$(cat '$work/editor.pid') 2> /dev/null
+    wait \$editor
+    status=0
+else
+    timeout -k 5 30 xfce4-screenshooter -f -s '$out/shot-end.png' > /dev/null 2>&1
+    wait \$editor
+    status=\$?
+fi
+echo "editor: the editor's status: \$status" >> '$out/editor.out'
+echo \$status > '$work/status'
+labwc --exit
+EOF
+chown "$account:" "$work/inside" "$work/editor.sh"
+
+renderer=''
+[ "$node" = pixman ] && renderer=WLR_RENDERER=pixman || renderer=WLR_RENDER_DRM_DEVICE=$node
+bus=''
+command -v dbus-run-session > /dev/null && bus='dbus-run-session --'
+echo "editor: starting $editor on $project as $account for at most $seconds s, drawn on $node"
+cd "$work" || exit 1
+# shellcheck disable=SC2086 # bus is a command of two words or none
+runuser -u "$account" -- env -i HOME="$home" USER="$account" LOGNAME="$account" PATH="$PATH" \
+    XDG_RUNTIME_DIR="$work/run" WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 "$renderer" \
+    WLR_LIBINPUT_NO_DEVICES=1 LABWC_UPDATE_ACTIVATION_ENV=0 \
+    $bus timeout -k 10 $((seconds + 600)) labwc --config-dir "$work/config" -s "sh $work/inside" \
+    > "$out/labwc.log" 2>&1 &
+desktop=$!
+
+# The run ends with the desktop, or as soon as the account's owner connects.
+connected=''
+while kill -0 "$desktop" 2> /dev/null; do
+    sleep 5
+    for s in $(remote_sessions); do
+        case " $(echo "$before" | tr '\n' ' ') " in *" $s "*) continue ;; esac
+        connected=$s
+    done
+    [ -z "$connected" ] || break
+done
+if [ -n "$connected" ]; then
+    echo "editor: $account connected, in session $connected; the run stops and leaves the machine to them" >&2
+    stop_editor
+    kill "$(cat "$work/labwc.pid" 2> /dev/null)" 2> /dev/null
+fi
+wait "$desktop"
+desktop=''
+# The pids end with the desktop, and are not to be signalled again.
+rm -f "$work/labwc.pid" "$work/editor.pid"
+[ -z "$connected" ] || echo 3 > "$work/status"
+sweep "$editordir/"
+[ -z "$hub_up" ] || sweep '/usr/lib/unityhub/unityhub'
+
+dmesg | tail -n +$((kernel_lines + 1)) > "$out/kernel.log"
+grep -E 'Renderer:|Vendor:|Version:|GfxDevice|OpenGL' "$out/Editor.log" 2> /dev/null | head -n 20 > "$out/renderer.txt"
+grep -i -E 'licen[cs]|entitlement|sign.?in|activat' "$out/Editor.log" 2> /dev/null | head -n 40 > "$out/licence.txt"
+status=$(cat "$work/status" 2> /dev/null || echo 1)
+echo "$status" > "$out/status"
+chown -R "$account:" "$out"
+
+grep -E 'OpenGL renderer|Accelerated' "$out/glxinfo.txt"
+cat "$out/nodes.txt" 2> /dev/null
+cat "$out/renderer.txt"
+tail -n 5 "$out/licence.txt"
+tail -n 5 "$out/editor.out"
+echo "editor: result: status $status, output in $out"
+exit "$status"
