@@ -602,6 +602,42 @@ static uint64_t protect_rounds(uint32_t scan)
     return 2u * (rounds + 1u);
 }
 
+/* The counts of the inactive lists' scans at which a turn of kswapd has
+ * looked at each page of the lists twice (`reclaim_depth`). */
+struct reclaim_depth {
+    uint64_t file, anon;
+};
+
+/**
+ * Set `d` from the lists as they stand: twice the pages of each kind, past
+ * the scans so far, since a page an entry reached is judged again before it
+ * goes, and a page reaches its second look only once the whole list has
+ * turned. Anonymous pages count only while swap has a free slot, as Linux
+ * scans them only then (can_reclaim_anon_pages).
+ */
+static void reclaim_depth(struct reclaim_depth *d)
+{
+    struct lru_counts c;
+    struct swap_counts s;
+
+    lru_counts(&c);
+    swap_counts(&s);
+    d->file = c.scan_file + 2u * ((uint64_t)c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE]);
+    d->anon = c.scan_anon;
+    if (swap_active() && s.free != 0) {
+        d->anon += 2u * ((uint64_t)c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON]);
+    }
+}
+
+/** Whether the scans since `reclaim_depth` set `d` reached it. */
+static int reclaim_depth_reached(const struct reclaim_depth *d)
+{
+    struct lru_counts c;
+
+    lru_counts(&c);
+    return c.scan_file >= d->file && c.scan_anon >= d->anon;
+}
+
 /**
  * One batch: rounds of the sources that pass over frames within memory.low,
  * and when they gave nothing, one that takes them, as Linux's
@@ -810,6 +846,15 @@ static void reclaim_log(const struct reclaim_line *line)
  * shrink_node clears `kswapd_failures`. The caller stalls on memory
  * meanwhile (psi.h).
  *
+ * kswapd goes on past a batch that gave nothing until the lists have been
+ * looked at twice (`reclaim_depth`), as Linux's balance_pgdat lowers its
+ * priority to whole lists before it counts a failure: a page a program has
+ * touched once goes only at its second look, so a runaway's pages give
+ * nothing until the list has turned. A batch that gave nothing while pages
+ * wait for the swap writer waits for its next run instead (Linux's
+ * VMSCAN_THROTTLE_WRITEBACK) and counts toward no depth, since the frames
+ * come back once written.
+ *
  * The calling process is marked as reclaiming meanwhile, so that the
  * requests a writeback needs come from the reserve even when the caller
  * itself may not take from it: the writeback is what the reserve is kept
@@ -826,7 +871,9 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     unsigned long pflags;
     const char *previous;
     struct reclaim_line line;
-    int due = 0;
+    struct reclaim_depth depth;
+    int due = 0, deep = 0;
+    uint64_t start;
 
     psi_memstall_enter(&pflags);
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, is_kswapd ? "kswapd" : "direct");
@@ -841,9 +888,23 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
         if (want > most - got) {
             want = most - got;
         }
+        start = *scanned;
         freed = reclaim_batch(want, scan, is_kswapd, &written, scanned);
         if (freed == 0) {
-            break;
+            if (!is_kswapd || *scanned == start) {
+                break;
+            }
+            if (swap_writeback_wait()) {
+                continue;
+            }
+            if (!deep) {
+                reclaim_depth(&depth);
+                deep = 1;
+            } else if (reclaim_depth_reached(&depth)) {
+                break;
+            }
+            bkl_mem_break();
+            continue;
         }
         got += freed;
         if (is_kswapd) {
@@ -1251,7 +1312,10 @@ static void balance_kill(int reason)
  * MAX_RECLAIM_RETRIES loops without progress and the allocator calls the
  * OOM killer. A short burst, which reclaim keeps up with, never does.
  * Past DIRECT_MOST reclaimers the caller only waits for kswapd, which
- * counts neither way.
+ * counts neither way. While kswapd's last turn did not fail, it returns 0
+ * too: a direct reclaim looks at a few entries at the tail alone, where
+ * Linux's looks at whole lists before it counts no progress, and kswapd's
+ * turn looks at them for it (`reclaim_to`).
  */
 static int direct_reclaim(void)
 {
@@ -1283,7 +1347,7 @@ static int direct_reclaim(void)
     }
     reclaim_throttle(THROTTLE_TICKS, 0);
     if (direct_failures < RECLAIM_RETRIES || tick_count() - stall_since < OOM_STALL_TICKS ||
-        frame_free_count() >= wmark_min) {
+        frame_free_count() >= wmark_min || (kswapd && kswapd_failures == 0)) {
         return 0;
     }
     direct_failures = 0;
