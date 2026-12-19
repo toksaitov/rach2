@@ -6202,6 +6202,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* umount_begin */
     0,                           /* open_cut */
     0,                           /* create_open */
+    0,                           /* bmap */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -7295,6 +7296,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* umount_begin */
     0, /* open_cut */
     0, /* create_open */
+    0, /* bmap */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -7356,6 +7358,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* umount_begin */
     0, /* open_cut */
     0, /* create_open */
+    0, /* bmap */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -7417,6 +7420,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* umount_begin */
     0, /* open_cut */
     0, /* create_open */
+    0, /* bmap */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

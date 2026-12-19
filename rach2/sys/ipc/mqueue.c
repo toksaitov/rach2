@@ -1642,6 +1642,7 @@ static const struct vfs_ops mqfs_ops = {
     0, /* umount_begin */
     0, /* open_cut */
     0, /* create_open */
+    0, /* bmap */
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,  0, 1, 0, 0, 0, 0,

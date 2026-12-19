@@ -507,6 +507,12 @@ struct vfs_ops {
      * other type (`vfs_create_open`, `vfs_tmpfile`). */
     int (*create_open)(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
                        void **node);
+    /* The block of the device that holds block `index` of the regular file
+     * `node`, 0 for a hole, into `*block`, and the type's block size in
+     * bytes into `*size`, as Linux's `bmap`; for a swap file, whose pages
+     * swap writes straight to the device. 0 or a negative errno. NULL for
+     * a type that keeps no such map, whose files swapon(2) refuses. */
+    int (*bmap)(struct vfs_mount *mnt, void *node, uint32_t index, uint32_t *block, uint32_t *size);
 };
 
 /* Whether a mount with no device is synced (`nodev_sync`): never, which is
