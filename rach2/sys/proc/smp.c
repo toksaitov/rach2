@@ -101,7 +101,7 @@ static struct {
     const char *site, *longest, *run_site, *run_from;
     uint32_t vector;
     int32_t nr;
-} bkl_mem_max[2];
+} bkl_mem_max[BKL_MEM_KINDS];
 
 static uint64_t bkl_seen_max_cycles;          /* the oldest hold an interrupt has found */
 static uintptr_t bkl_seen_pc[BKL_SAMPLE_PCS]; /* that instruction, then its callers */
@@ -735,7 +735,7 @@ static void bkl_hold_end(struct percpu *cpu)
         bkl_booted = 1;
         return;
     }
-    for (kind = 0; kind < 2; kind++) {
+    for (kind = 0; kind < BKL_MEM_KINDS; kind++) {
         if (cpu->bkl_mem[kind].last) {
             struct bkl_mem_hold *m = &cpu->bkl_mem[kind];
 
@@ -1023,7 +1023,8 @@ void bkl_spin_begin(struct bkl_spin *s)
     s->tsc = 0;
     s->pmu = 0;
     if (cpu->bkl_depth > 0 && !cpu->bkl_spinning &&
-        (cpu->bkl_mem[0].last || cpu->bkl_mem[1].last)) {
+        (cpu->bkl_mem[BKL_MEM_RECLAIM].last || cpu->bkl_mem[BKL_MEM_SWAP].last ||
+         cpu->bkl_mem[BKL_MEM_HIGH].last)) {
         cpu->bkl_spinning = 1;
         s->tsc = arch_cycles();
         s->pmu = cpu->bkl_run_ok && platform_pmu_cycles(&s->cycles, &s->epoch) &&
@@ -2111,7 +2112,7 @@ static void bkl_mark_hold(struct percpu *cpu)
 
     cpu->bkl_mark_at = arch_cycles();
     key = (int)entry_of(p, &cmd) - 1;
-    for (kind = 0; kind < 2; kind++) {
+    for (kind = 0; kind < BKL_MEM_KINDS; kind++) {
         struct bkl_mem_hold *m = &cpu->bkl_mem[kind];
 
         m->first = m->last = m->active = p ? p->bkl_mem_site[kind] : NULL;

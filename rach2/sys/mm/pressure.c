@@ -770,9 +770,11 @@ int mem_reclaim_due(void)
 static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
 {
     uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed, irq;
-    const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, source == 0 ? "high-filecache" : "high-lru");
+    const char *name = source == 0 ? "high-filecache" : "high-lru";
+    const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, name);
     int same, depth;
 
+    (void)bkl_mem_scope(BKL_MEM_HIGH, name);
     if (source == 0) {
         irq = kirq_save();
         depth = bkl_drop();
@@ -784,6 +786,7 @@ static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
     } else {
         freed = lru_shrink(want, scan, 0, &seen);
     }
+    (void)bkl_mem_scope(BKL_MEM_HIGH, "memory.high");
     (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
     *budget = seen == 0 || seen >= *budget ? 0 : *budget - seen;
     scanned_direct += seen;
@@ -805,6 +808,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     current_proc->reclaim_for = t;
     bkl_mem_break();
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memory.high");
+    (void)bkl_mem_scope(BKL_MEM_HIGH, "memory.high");
     while (got < want && (budget[0] != 0 || budget[1] != 0)) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         freed = budget[0] != 0 ? group_scan(0, ask, &budget[0]) : 0;
@@ -815,6 +819,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
         got += freed;
         bkl_mem_break();
     }
+    (void)bkl_mem_scope(BKL_MEM_HIGH, NULL);
     (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
@@ -1702,9 +1707,9 @@ static int32_t mem_lock_show(void *data, char *buf, uint32_t cap)
     rt_str(&t, "work holds max_us last_site longest_site span_us vector syscall steal_us gap_us "
                "run_us run_held_us run_site run_from run_spin_us spin_us over run_acq_us "
                "run_mark_us\n");
-    for (kind = 0; kind < 2; kind++) {
+    for (kind = 0; kind < BKL_MEM_KINDS; kind++) {
         bkl_mem_stats(kind, &stats);
-        rt_str(&t, kind == BKL_MEM_RECLAIM ? "reclaim" : "swap");
+        rt_str(&t, kind == BKL_MEM_RECLAIM ? "reclaim" : kind == BKL_MEM_SWAP ? "swap" : "high");
         rt_dec(&t, stats.holds);
         rt_dec(&t, stats.max_us);
         rt_str(&t, " ");
