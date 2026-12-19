@@ -103,7 +103,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-for prog in rdpd rdp-cred rdp-connection rdp-udp rdp-session rdp-probe rdp-relay; do
+for prog in rdpd rdp-cred rdp-connection rdp-udp rdp-session rdp-probe rdp-relay ntlm-case; do
     if [ ! -x "$BIN/$prog" ]; then
         echo "rdp-tcp: $BIN/$prog is missing; run make -C rdp" >&2
         exit 1
@@ -728,6 +728,15 @@ case_certificate_trusted() {
         why "the client did not trust the pinned certificate; see trusted.log"
 }
 
+# ntlm_clients: FreeRDP's NTLM server, as rdp-connection sets it up, signs in
+# Jump Desktop, which asks for no target name, a client that asks for one and
+# FreeRDP's own, each sealing with it under the same keys, and refuses a wrong
+# password and a client without NTLM or Unicode. It needs no rdpd.
+case_ntlm_clients() {
+    "$BIN/ntlm-case" >"$C/ntlm.log" 2>&1 ||
+        why "$(sed -n 's/^ntlm-case: fail: //p' "$C/ntlm.log" | head -n 1); see ntlm.log"
+}
+
 case_screen_permission() {
     serve || return 1
     ! probe denied.log /shell:screen -e "frame" || why "the client got the machine's screen without the permission" || return 1
@@ -1006,7 +1015,7 @@ case_account_nologin() {
 ALL="login keyboard_pointer unicode layouts clipboard clipboard_ways sound microphone resize codecs widths backlog \
 slow_link skipped_frames round_trip_spikes suspended_acks reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
-certificate_trusted screen_permission udp_transports udp_declined udp_refused udp_lost_before \
+certificate_trusted ntlm_clients screen_permission udp_transports udp_declined udp_refused udp_lost_before \
 udp_lost_after udp_path_change udp_loss udp_avc_declined udp_idle udp_choice udp_mtu account_locked account_expired account_nologin"
 
 if [ $# -eq 0 ]; then

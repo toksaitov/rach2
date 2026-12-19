@@ -2477,15 +2477,17 @@ $(ETUDE_SCENARIO_DISK): krffs/manifests/etude-scenario.manifest $(MKDISK) \
 
 # `tests/run rdp`: the RDP server, built for the Linux host, driven over TCP
 # and UDP on the loopback by a FreeRDP client with a screen, a sound card and a
-# microphone in memory: the logons it takes and those it refuses, input and the
-# Russian and Kyrgyz layouts, the clipboard, sound, the microphone, a resize,
-# each codec, widths that are no multiple of 32, a backlog, a slow link, a UDP
-# tunnel taken, refused, lost and chosen, and a session kept through lost,
-# replaced and ended connections. It is the case of tests/cases/host.rdp.json,
-# which etude runs. rdp/Makefile builds the programs, and with them the pinned
-# FreeRDP, for the host, whose name ARCH gives there: OpenH264's Makefile reads
-# ARCH as its own and would build for Rach2's i686.
-RDP_PROGRAMS = $(addprefix build/rdp/,rdpd rdp-cred rdp-session rdp-connection rdp-udp rdp-probe rdp-relay)
+# microphone in memory: the logons it takes and those it refuses, the NTLM
+# messages of Jump Desktop and other clients, input and the Russian and Kyrgyz
+# layouts, the clipboard, sound, the microphone, a resize, each codec, widths
+# that are no multiple of 32, a backlog, a slow link, a UDP tunnel taken,
+# refused, lost and chosen, and a session kept through lost, replaced and ended
+# connections. It is the case of tests/cases/host.rdp.json, which etude runs.
+# rdp/Makefile builds the programs, and with them the pinned FreeRDP, for the
+# host, whose name ARCH gives there: OpenH264's Makefile reads ARCH as its own
+# and would build for Rach2's i686.
+RDP_PROGRAMS = $(addprefix build/rdp/,rdpd rdp-cred rdp-session rdp-connection rdp-udp rdp-probe rdp-relay \
+                 ntlm-case)
 $(call together,$(RDP_PROGRAMS)): ask-the-sub-make | preflight
 	@$(MAKE) --no-print-directory -C rdp ARCH=$$(uname -m) server probe
 build/tests/system/rdp/cases.sh: tests/system/rdp/tcp/cases.sh
