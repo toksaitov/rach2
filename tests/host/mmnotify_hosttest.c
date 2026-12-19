@@ -612,13 +612,17 @@ static uint32_t drain(uintptr_t *taken, uint32_t most)
 /** Direct reclaim, below the min mark, asks the shrinkers, the last
  * registered first, for what the caches did not give, one batch of 32
  * frames at most and short of the high mark, and lets none sleep, since
- * only kswapd writes back; above the min mark none is asked. */
+ * only kswapd writes back; above the min mark none is asked. The model's
+ * thread is an ordinary user's meanwhile, since one with privilege takes
+ * from the reserve without reclaiming while half of it is left
+ * (`reserve_entitled`). */
 static void shrinker_rows(void)
 {
     static uintptr_t taken[FRAMES];
     uint32_t n, i;
     size_t before, batch;
 
+    proc_a.euid = 1000;
     sh1.s.shrink = shrink;
     sh2.s.shrink = shrink;
     mem_shrinker_register(&sh1.s);
@@ -679,6 +683,7 @@ static void shrinker_rows(void)
     for (i = 0; i < n; i++) {
         free_frame(taken[i]);
     }
+    proc_a.euid = 0;
 }
 
 /** The protection keys are off in the host test, as on a processor without
