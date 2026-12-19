@@ -22,7 +22,9 @@ Set the three checked directories in the Hub under Settings, Projects and Instal
 
     ssh -i "$(sh tools/flow/machine_key.sh)" root@LENOVO 'sh -s -- -r OWNER ~OWNER/Ball /data/trial/unity 420' < nix/apps/unity/editor.sh
 
-`-r` gives the Editor the remote desktop's configuration directory, `~/.config/rdp-xfce`, where a Unity started by remote desktop keeps its settings and licence. Without a licence the Editor asks for a sign-in, which only the owner gives. `-c TITLE` closes each window of that title as it opens, such as the New Scene dialog that a project's saved layout may open over the Scene view.
+`-r` gives the Editor the remote desktop's configuration directory, `~/.config/rdp-xfce`, where a Unity started by remote desktop keeps its settings and licence. Without a licence the Editor asks for a sign-in, which only the owner gives. `-c TITLE` closes each window of that title as it opens, such as the New Scene dialog that a project's saved layout may open over the Scene view. `-a ARG` adds ARG to the Editor's command line; `-a -force-vulkan` has it draw with Vulkan in place of OpenGL.
+
+[`bands.py`](bands.py) measures whether a channel of a picture alternates in bands of rows: `python3 -I nix/apps/unity/bands.py shot-8.png X Y W H` averages each row of the rectangle and prints, for red, green and blue, the means of the rows by y modulo 4 and the mean difference between rows two apart and between neighbours. A channel in bands two rows high shows two of the four means far from the other two.
 
 The Editor's text engine reads the system's fonts from `/usr/share/fonts`, which `default.nix` links to them.
 

@@ -3,7 +3,7 @@
 # its own that no screen shows, drawn on a GPU's render node, and keep the
 # editor's log, pictures of that desktop and what drew it.
 #
-#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
+#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
 #
 # Run as root on the machine. ACCOUNT is the account, numbered 1000 or above,
 # whose project and Unity it is. PROJECT is the project's directory, which
@@ -22,9 +22,11 @@
 # where a Unity started by remote desktop keeps its settings and licence, in
 # place of ~/.config and ~/.cache. -H starts Unity Hub on the desktop first,
 # when no Hub of the account runs, gives it 30 s, and stops it afterwards. -e
-# puts NAME=VALUE in the editor's environment. -c closes each window titled
-# TITLE as it opens, such as a New Scene dialog that the project's saved layout
-# opens over the Scene view; nobody is at the desktop to close it.
+# puts NAME=VALUE in the editor's environment. -a adds ARG to the editor's
+# command line, after its own options, as `-a -force-vulkan` has it draw
+# with Vulkan in place of OpenGL. -c closes each window titled TITLE as it
+# opens, such as a New Scene dialog that the project's saved layout opens
+# over the Scene view; nobody is at the desktop to close it.
 #
 # The desktop is labwc's headless output with Xwayland, as a remote session's
 # is: wlroots draws with GLES2 on NODE, Xwayland gets glamor on it, and the
@@ -34,13 +36,13 @@
 # and a D-Bus of its own, and none of the account's sessions. Its sound goes
 # to a null sink of a PulseAudio of its own, as a remote session's does, so
 # that nothing reaches the speakers. It is started as
-# `EDITOR -projectPath PROJECT -logFile OUT/Editor.log`, so that the account's
+# `EDITOR -projectPath PROJECT -logFile OUT/Editor.log ARG...`, so that the account's
 # own Editor.log and Editor-prev.log stay as they are; the home and the project
 # are written only by Unity itself.
 #
 # OUT gets `Editor.log`; `editor.out`, what the editor printed; `glxinfo.txt`,
 # `glxinfo -B` through the desktop's X; `renderer.txt`, the log's lines that
-# name the renderer; `licence.txt`, its lines on the licence and sign-in;
+# name the renderer, OpenGL's or Vulkan's; `licence.txt`, its lines on the licence and sign-in;
 # `nodes.txt`, the files under /dev/dri that labwc, Xwayland and the editor
 # hold, read a minute into the run and at its end; `shot-N.png` and
 # `shot-end.png`; `labwc.log`; `pulse.log`; `kernel.log`, the kernel's lines
@@ -132,7 +134,7 @@ trap 'exit 143' TERM
 
 usage()
 {
-    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS' >&2
+    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS' >&2
     exit 2
 }
 
@@ -151,10 +153,10 @@ remote_sessions()
         done
 }
 
-node=/dev/dri/renderD128 editor='' size=1920x1080 remote='' hub='' environment='' rules=''
+node=/dev/dri/renderD128 editor='' size=1920x1080 remote='' hub='' environment='' rules='' arguments=''
 while [ $# -gt 0 ]; do
     case $1 in
-        -n | -u | -g | -e | -c) [ $# -ge 2 ] || usage ;;
+        -n | -u | -g | -e | -a | -c) [ $# -ge 2 ] || usage ;;
     esac
     case $1 in
         -n)
@@ -173,6 +175,10 @@ while [ $# -gt 0 ]; do
         -e)
             case $2 in [A-Za-z_]*=*) ;; *) usage ;; esac
             environment="$environment export $(quote "$2");"
+            shift
+            ;;
+        -a)
+            arguments="$arguments $(quote "$2")"
             shift
             ;;
         -c)
@@ -270,8 +276,8 @@ done
     # A crash would otherwise leave a core of some 20 GiB in the project.
     echo "ulimit -c 0"
     [ -z "$environment" ] || echo "$environment"
-    printf 'exec %s -projectPath %s -logFile %s\n' "$(quote "$editor")" "$(quote "$project")" \
-        "$(quote "$out/Editor.log")"
+    printf 'exec %s -projectPath %s -logFile %s%s\n' "$(quote "$editor")" "$(quote "$project")" \
+        "$(quote "$out/Editor.log")" "$arguments"
 } > "$work/editor.sh"
 
 # What runs inside the desktop: its size, glxinfo, the Hub with -H, then the
@@ -380,7 +386,7 @@ sweep "$editordir/"
 [ -z "$hub_up" ] || sweep '/usr/lib/unityhub/unityhub'
 
 dmesg | tail -n +$((kernel_lines + 1)) > "$out/kernel.log"
-grep -E 'Renderer:|Vendor:|Version:|GfxDevice|OpenGL' "$out/Editor.log" 2> /dev/null | head -n 20 > "$out/renderer.txt"
+grep -E 'Renderer:|Vendor:|Version:|GfxDevice|OpenGL|Vulkan' "$out/Editor.log" 2> /dev/null | head -n 40 > "$out/renderer.txt"
 grep -i -E 'licen[cs]|entitlement|sign.?in|activat' "$out/Editor.log" 2> /dev/null | head -n 40 > "$out/licence.txt"
 status=$(cat "$work/status" 2> /dev/null || echo 1)
 echo "$status" > "$out/status"
