@@ -108,31 +108,34 @@ case $1 in
         ;;
 esac
 
-# members: the processes of the run's control group, but this shell's own.
+# members: set m to the processes of the run's control group but this
+# shell's own. It reads the list in this shell, since a command substitution's
+# subshell or a cat would be a member that the list always holds.
 members()
 {
-    [ -n "$group" ] || return 0
-    for p in $(cat "/sys/fs/cgroup$group/cgroup.procs" 2> /dev/null); do
-        [ "$p" = $$ ] || echo "$p"
-    done
+    m=''
+    [ -n "$group" ] && [ -r "/sys/fs/cgroup$group/cgroup.procs" ] || return 0
+    while read -r _p; do
+        [ "$_p" = $$ ] || m="$m $_p"
+    done < "/sys/fs/cgroup$group/cgroup.procs"
 }
 
 # sweep: end every process of the run's control group, by TERM and after 30 s
 # by KILL.
 sweep()
 {
-    p=$(members)
-    [ -n "$p" ] || return 0
-    # shellcheck disable=SC2086 # p is a list of pids
-    kill -TERM $p 2> /dev/null
+    members
+    [ -n "$m" ] || return 0
+    # shellcheck disable=SC2086 # m is a list of pids
+    kill -TERM $m 2> /dev/null
     i=0
-    while [ -n "$(members)" ] && [ $i -lt 30 ]; do
+    while members && [ -n "$m" ] && [ $i -lt 30 ]; do
         i=$((i + 1))
         sleep 1
     done
-    p=$(members)
-    # shellcheck disable=SC2086 # p is a list of pids
-    [ -z "$p" ] || kill -KILL $p 2> /dev/null
+    members
+    # shellcheck disable=SC2086 # m is a list of pids
+    [ -z "$m" ] || kill -KILL $m 2> /dev/null
 }
 
 # shellcheck disable=SC2329 # the exit trap runs it
