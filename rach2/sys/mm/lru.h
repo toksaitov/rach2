@@ -178,14 +178,21 @@ int lru_refault_recent(uint32_t a, uint32_t b);
  * for the share of `want` that vm.swappiness leaves them, 200 less
  * swappiness of 200, and the anonymous lists for the rest and what the file
  * lists could not give, then the file lists again for what is still short.
- * An anonymous page that goes to swap comes back to the allocator once it is
- * written, so the count leaves it out. Returns the frames given back to the
- * allocator and adds the pages looked at to `*scanned`. Under the big lock,
- * from a thread; nothing here sleeps. With `give_way`, which kswapd's pass
- * sets, it lets other threads have the big lock every few pages that
- * reclaim tries, and may switch to one (`bkl_mem_break`), since each page
- * may wait for every processor's flush of its translations; the caller then
- * holds no lock but the big lock.
+ * No list gives the call more pages to look at than it held when the call
+ * began, as Linux's shrink_lruvec takes from each list no more than
+ * get_scan_count set from its size, so that a page one pass moved to
+ * another list, or to its own list's head, is not judged again in the same
+ * call: the second look of the file lists would otherwise deactivate and
+ * free a page the first look activated, before anything could touch it
+ * again, and a reclaimer whose own pages are all that is left would free
+ * each page it needs next. An anonymous page that goes to swap comes back
+ * to the allocator once it is written, so the count leaves it out. Returns
+ * the frames given back to the allocator and adds the pages looked at to
+ * `*scanned`. Under the big lock, from a thread; nothing here sleeps. With
+ * `give_way`, which kswapd's pass sets, it lets other threads have the big
+ * lock every few pages that reclaim tries, and may switch to one
+ * (`bkl_mem_break`), since each page may wait for every processor's flush
+ * of its translations; the caller then holds no lock but the big lock.
  */
 uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanned);
 

@@ -611,8 +611,9 @@ static size_t list_size(int l)
 
 /* What one call of `lru_shrink` keeps across its passes. */
 struct shrink_call {
-    uint32_t passed; /* pages the last inactive scan passed over */
-    int give_way;    /* `lru_shrink`'s: let the big lock go at times */
+    size_t left[LRU_LISTS]; /* the pages each list may still give the call */
+    uint32_t passed;        /* pages the last inactive scan passed over */
+    int give_way;           /* `lru_shrink`'s: let the big lock go at times */
 };
 
 /**
@@ -621,20 +622,22 @@ struct shrink_call {
  * it goes to the inactive list unless it is referenced executable text of a
  * file, which goes round the active list again. A page reclaim passes over,
  * within memory.low or outside the group a reclaim is for, goes round
- * untouched (`mem_frame_protected`). Returns the pages scanned.
+ * untouched (`mem_frame_protected`). Each page taken counts against what
+ * the list may still give the call `c`. Returns the pages scanned.
  */
-static uint32_t shrink_active(int anon, uint32_t nr)
+static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
 {
     int l = anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE;
     uint32_t i, deactivated = 0;
 
-    for (i = 0; i < nr && !mem_reclaim_due(); i++) {
+    for (i = 0; i < nr && c->left[l] != 0 && !mem_reclaim_due(); i++) {
         int referenced, exec = 0;
         uint32_t f = take_tail(l, &referenced);
 
         if (!f) {
             break;
         }
+        c->left[l]--;
         if (mem_frame_protected((uintptr_t)f * PAGE_SIZE)) {
             put_back(f, TO_ACTIVE, referenced);
             continue;
@@ -663,7 +666,8 @@ static uint32_t shrink_active(int anon, uint32_t nr)
  * alone, so that a batch reaches the pages past such pages; it adds them to
  * `c->passed`. Reclaim for a group keeps the group's referenced pages on the
  * inactive list, as their group's own lists in Linux would be short of
- * inactive pages and give up active ones. With `c->give_way`, every
+ * inactive pages and give up active ones. Each page taken counts against
+ * what the list may still give the call `c`. With `c->give_way`, every
  * LRU_GIVE_WAY pages it tries to reclaim let other threads have the big
  * lock (`bkl_mem_break`); each page is back on a list by then.
  */
@@ -673,7 +677,8 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
     int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE, group = mem_reclaim_group();
     uint32_t i, judged = 0, freed = 0, activated = 0, tried = 0;
 
-    for (i = 0; judged < nr && i < room && freed < want && !mem_reclaim_due(); i++) {
+    for (i = 0; judged < nr && i < room && freed < want && c->left[l] != 0 && !mem_reclaim_due();
+         i++) {
         int referenced, exec = 0, gone = 0, to, rc;
         uint32_t f = take_tail(l, &referenced);
         uintptr_t phys = (uintptr_t)f * PAGE_SIZE;
@@ -683,6 +688,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         if (!f) {
             break;
         }
+        c->left[l]--;
         if (mem_frame_protected(phys)) {
             put_back(f, TO_INACTIVE, referenced);
             c->passed++;
@@ -769,7 +775,8 @@ static uint32_t budget(uint32_t n, uint32_t scan, uint32_t seen)
  * each group's apart: when the inactive scan gave too little and passed
  * such pages over, the active list is aged by as many pages again, as Linux
  * would find the other groups' inactive lists short of what those pages
- * make the shared one seem to hold. `c` is the call's.
+ * make the shared one seem to hold. `c` is the call's, as `shrink_active`
+ * takes it.
  */
 static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *seen,
                             struct shrink_call *c)
@@ -783,7 +790,7 @@ static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *se
     size_t have;
 
     if (group || inactive_low(anon)) {
-        *seen += shrink_active(anon, nr);
+        *seen += shrink_active(anon, nr, c);
     }
     have = list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
     room = budget(have < 0xFFFFFFFFu ? (uint32_t)have : 0xFFFFFFFFu, scan, *seen);
@@ -791,20 +798,26 @@ static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *se
     c->passed = 0;
     freed = shrink_inactive(anon, nr < room ? nr : room, room, want, seen, c);
     if (!group && freed < want && c->passed) {
-        *seen += shrink_active(anon, c->passed);
+        *seen += shrink_active(anon, c->passed, c);
     }
     return freed;
 }
 
 uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanned)
 {
-    uint32_t freed = 0, file_want = want, file_seen = 0, anon_seen = 0;
+    uint32_t freed = 0, file_want = want, file_seen = 0, anon_seen = 0, flags;
     struct shrink_call c;
+    int l;
 
     if (!_state || !current_proc || want == 0) {
         return 0;
     }
     bkl_assert_held();
+    flags = spin_lock_irqsave(&lru_lock);
+    for (l = 0; l < LRU_LISTS; l++) {
+        c.left[l] = _lists[l].count;
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
     c.passed = 0;
     c.give_way = give_way;
     if (_anon_reclaim) {
