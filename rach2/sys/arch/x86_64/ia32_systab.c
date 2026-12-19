@@ -256,7 +256,7 @@ void ia32_syscall_init(syscall_fn_t *table)
     table[SYS_OLDLSTAT] = compat_sys_lstat;
     table[SYS_READLINK] = sys_readlink;
     table[SYS_USELIB] = NULL;
-    table[SYS_SWAPON] = NULL;
+    table[SYS_SWAPON] = sys_swapon;
     table[SYS_REBOOT] = sys_reboot;
     table[SYS_READDIR] = compat_sys_old_readdir;
     table[SYS_MMAP] = compat_sys_ia32_mmap;
@@ -284,7 +284,7 @@ void ia32_syscall_init(syscall_fn_t *table)
     table[SYS_IDLE] = NULL;
     table[SYS_VM86OLD] = NULL;
     table[SYS_WAIT4] = sys_wait4;
-    table[SYS_SWAPOFF] = NULL;
+    table[SYS_SWAPOFF] = sys_swapoff;
     table[SYS_SYSINFO] = compat_sys_sysinfo;
     table[SYS_IPC] = sys_ipc;
     table[SYS_FSYNC] = sys_fsync;

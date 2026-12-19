@@ -298,6 +298,9 @@
 
 /* Stop the machine, after the same flush sync(2) does. Root only. */
 #define SYS_REBOOT      88
+/* Add and take away a swap area. CAP_SYS_ADMIN only. */
+#define SYS_SWAPON      87
+#define SYS_SWAPOFF     115
 /* Hard and symbolic links, which ext2 and tmpfs have; on a file system
  * without them the calls are -EPERM. */
 #define SYS_LINK        9

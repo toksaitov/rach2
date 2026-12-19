@@ -47,6 +47,16 @@ typedef struct page_dir page_dir_t;
 #define PTE_GOING(e)    (((e) & (pte_t)(PTE_P | PTE_U | PTE_NONE)) == (pte_t)(PTE_U | PTE_NONE))
 #define PTE_MAPPED(e)   (((e) & (pte_t)PTE_P) != 0 || PTE_PROTNONE(e))
 
+/*
+ * A swap entry, which names a page written to a swap area (swap.h): neither
+ * present nor PROT_NONE nor going, with bit 9, which a present entry uses
+ * for PTE_COW, set. It holds no frame, so PTE_MAPPED is 0 for it; every
+ * walker that keeps, moves or frees a user entry asks PTE_IS_SWAP too, as
+ * Linux's walkers ask is_swap_pte.
+ */
+#define PTE_SWAPMARK   ((pte_t)0x200u)
+#define PTE_IS_SWAP(e) (((e) & (pte_t)(PTE_P | PTE_NONE | PTE_SWAPMARK)) == PTE_SWAPMARK)
+
 /**
  * The leaf table of `dir` that covers the user address `va`, an array of
  * MMU_TABLE_ENTRIES entries read and written with cpu.h's PTE_ bits, or
@@ -1093,5 +1103,37 @@ struct mm;
  * to read and the big lock, and holds no page-table lock.
  */
 int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left);
+
+/**
+ * Put the swap entry of the slot `*(swap_slot_t *)arg` (swap.h) in place of
+ * the entry of `mm` at `va` when it maps the frame at `phys`, for swap's
+ * `rmap_unmap_as`: a page of private anonymous memory or a private copy,
+ * of an unlocked region, not pinned, of a space no driver mirrors. A page
+ * that a read brought in zeroed and nothing has stored into (PTE_ZEROFILL)
+ * gets an empty entry, and its next access a zeroed page again. The slot
+ * counts the entry; the space counts one resident page fewer and one swap
+ * entry more; the translation is flushed and the frame's reference dropped,
+ * with the references left in `*left`. Answers as `paging_take_clean`.
+ */
+int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg);
+
+/**
+ * Bring back every page of `mm` whose entry names a slot of the swap area
+ * `area`, as forced reads (`paging_access`), for swapoff: 0, -ENOMEM when no
+ * frame could be had, or -EIO when a read failed. Takes the regions' lock
+ * to read; sleeps.
+ */
+int paging_swap_unuse(struct mm *mm, int area);
+
+/** The swap entries of `mm` in [start, end), for smaps' Swap. The caller
+ * holds the regions' lock. */
+unsigned long paging_user_swapped(struct mm *mm, uintptr_t start, uintptr_t end);
+
+/** Whether the frame at `phys` is anonymous memory or a private copy, which
+ * swap may take: the mark `frame_make_anon` sets. */
+int paging_frame_anon(uintptr_t phys);
+
+/** The references of the frame at `phys` that are not pins. */
+uint32_t paging_frame_refs(uintptr_t phys);
 
 #endif

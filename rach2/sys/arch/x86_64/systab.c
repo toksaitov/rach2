@@ -311,6 +311,8 @@ void arch_syscall_init(syscall_fn_t *table, void (*dispatch)(isr_params_t *param
     table[SYS_UMOUNT2] = sys_umount2;
     table[SYS_PIVOT_ROOT] = sys_pivot_root;
     table[SYS_REBOOT] = sys_reboot;
+    table[SYS_SWAPON] = sys_swapon;
+    table[SYS_SWAPOFF] = sys_swapoff;
     table[SYS_SETHOSTNAME] = sys_sethostname;
     table[SYS_SETDOMAINNAME] = sys_setdomainname;
     table[SYS_GETTID] = sys_gettid;

@@ -31,6 +31,7 @@
 #include "pressure.h"
 #include "lru.h"
 #include "rmap.h"
+#include "swap.h"
 #include "thp.h"
 
 /* SIGBUS's code for an address with no object behind it (Linux's). */
@@ -1996,6 +1997,191 @@ int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     return 0;
 }
 
+int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
+{
+    swap_slot_t slot = *(const swap_slot_t *)arg;
+    pte_t swp = swap_pte(slot);
+    page_dir_t *dir = mm->dir;
+    const vma_t *r;
+    uint32_t lock;
+    pte_t *e;
+    pte_t old, now;
+    int rc = 0;
+
+    va &= ~(uintptr_t)(PAGE_SIZE - 1);
+    if (!dir || mm->reaped) {
+        return RMAP_BUSY;
+    }
+    r = vm_find(&mm->vm, va);
+    lock = mm_ptl_lock(mm);
+    e = user_pte(dir, va);
+    old = e ? *e : 0;
+    if (rmap_frame(old) != phys) {
+        rmap_remove(dir, va, phys); /* a record left behind: its entry names another frame */
+        mm_ptl_unlock(mm, lock);
+        return -1;
+    }
+#if MMU_HUGE
+    if (mmu_user_huge(dir, va)) {
+        mm_ptl_unlock(mm, lock);
+        return RMAP_KEEP;
+    }
+#endif
+    if (!r || va < r->start) {
+        rc = RMAP_KEEP;
+    } else if (r->prot & VM_PROT_LOCKED) {
+        rc = RMAP_LOCKED;
+    } else if (r->type == VM_SHARED || (r->prot & VM_PROT_IO) || rss_kind(r, phys) != MM_RSS_ANON ||
+               !frame_is_anon(phys) || mm->notify || frame_pinned(phys) ||
+               swap_slot_use(slot) != 0) {
+        rc = RMAP_KEEP;
+    }
+    if (rc == 0) {
+        /* An exchange: a store another processor makes meanwhile sets the
+         * dirty bit, which tells a written page from one of zeros. */
+        for (;;) {
+            now = PTE_IS_ZERO(old) ? 0 : swp;
+            if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old, (uintptr_t)now) ==
+                (uintptr_t)old) {
+                break;
+            }
+            old = *(volatile pte_t *)e;
+        }
+        if (now == 0) {
+            swap_slot_unuse(slot);
+        } else {
+            mm_swap_add(dir, 1);
+        }
+        rmap_entry(dir, va, old, 0, RMAP_ANON);
+        rss_count(dir, MM_RSS_ANON, -pte_resident(old));
+    }
+    mm_ptl_unlock(mm, lock);
+    if (rc != 0) {
+        return rc;
+    }
+    if (old & PTE_P) {
+        paging_flush_dir(dir, va);
+    }
+    *left = frame_unref(phys);
+    return 0;
+}
+
+int paging_frame_anon(uintptr_t phys)
+{
+    return frame_is_anon(phys);
+}
+
+uint32_t paging_frame_refs(uintptr_t phys)
+{
+    return frame_maps(phys / PAGE_SIZE);
+}
+
+/**
+ * Bring back the page at `addr` of `mm`, whose entry is the swap entry
+ * `pte`, from the swap cache or from its slot (swap.h), and map it with the
+ * rights of its region, as Linux's do_swap_page. A read of the slot runs
+ * with the regions' lock let go when the caller allows it (`mmap_may_drop`),
+ * as Linux lets mmap_lock go across the read, and the region is found again
+ * after it; a fault that finds another's read under way waits for it and
+ * resolves again. The entry is replaced only while it is still `pte`, under
+ * the page-table lock. When no other entry names the slot after this one,
+ * the frame leaves the cache (`swap_take`), and a write maps it writable at
+ * once; otherwise the page is mapped read-only, copy-on-write in a writable
+ * region, so that the cache's frame is never written. 1 when the page is
+ * mapped and allows the access; -1 to resolve again: the entry changed, a
+ * read was waited for, or a write found the page shared, whose copy the
+ * next try makes; 0 when no frame could be had, or the read failed, which
+ * sets `bus_fault`, as Linux answers a page it could not read with
+ * VM_FAULT_SIGBUS: a page is never zeroed in its place.
+ */
+static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write, pte_t pte)
+{
+    uintptr_t page = addr & ~(PAGE_SIZE - 1);
+    swap_slot_t slot = swap_slot_of(pte);
+    uintptr_t phys = 0;
+    uint32_t lock, prot;
+    pte_t *e;
+    pte_t flags;
+    int rc, major = 0, dropped, alone;
+
+    if (slot == 0) {
+        klog(KLOG_ERR, "swap", "fault: a bad swap entry 0x%lx at 0x%lx", (unsigned long)pte,
+             (unsigned long)page);
+        if (current_proc) {
+            current_proc->bus_fault = 1;
+        }
+        return 0;
+    }
+    rc = swap_cache_get(slot, &phys);
+    if (rc < 0) {
+        dropped = mmap_may_drop(mm);
+        if (dropped) {
+            mmap_unlock(mm);
+        }
+        swap_wait_read(slot);
+        if (dropped) {
+            (void)relock(mm, 0);
+        }
+        return -1;
+    }
+    if (rc == 0) {
+        phys = alloc_user_frame();
+        if (phys == 0) {
+            return 0;
+        }
+        dropped = mmap_may_drop(mm);
+        if (dropped) {
+            mmap_unlock(mm);
+        }
+        rc = swap_read(slot, phys);
+        if (dropped && relock(mm, 0) != 0) {
+            frame_unref(phys);
+            swap_unmapped(phys);
+            return -1;
+        }
+        if (rc == -EEXIST || rc == -ENOENT) {
+            free_frame(phys);
+            return -1;
+        }
+        if (rc != 0) {
+            free_frame(phys);
+            if (current_proc) {
+                current_proc->bus_fault = 1;
+            }
+            return 0;
+        }
+        major = 1;
+        vma = vm_find(&mm->vm, page);
+        if (!vma) {
+            frame_unref(phys);
+            swap_unmapped(phys);
+            return -1;
+        }
+    }
+    prot = vma->prot;
+    frame_make_anon(phys);
+    lock = mm_ptl_lock(mm);
+    e = user_pte(mm->dir, page);
+    if (!e || *e != pte) {
+        mm_ptl_unlock(mm, lock);
+        frame_unref(phys);
+        swap_unmapped(phys);
+        return -1;
+    }
+    alone = swap_take(slot, phys);
+    flags = PTE_P | PTE_U | paging_prot_bits(prot);
+    if (prot & VM_PROT_WRITE) {
+        flags |= alone && write ? PTE_W | PTE_DIRTY : PTE_COW;
+    }
+    *e = PTE_ADDR((pte_t)phys) | (entry_for(prot, flags) & (pte_t)PTE_FLAGS);
+    rmap_entry(mm->dir, page, 0, *e, RMAP_ANON);
+    rss_count(mm->dir, rss_kind(vma, phys), 1);
+    mm_swap_add(mm->dir, -1);
+    mm_ptl_unlock(mm, lock);
+    fault_count(major);
+    return write && !(flags & PTE_W) ? -1 : 1;
+}
+
 /**
  * Back the missing page `page` of `mm` in an anonymous region of protection
  * `prot` with a zeroed frame of its own, read-only and marked PTE_ZEROFILL
@@ -2108,6 +2294,11 @@ static int vm_resolve_once(struct mm *mm, uintptr_t addr, int write, uintptr_t a
         return 0;
     }
     if (!pte_present(dir, addr)) {
+        pte_t *e = user_pte(dir, addr);
+
+        if (e && PTE_IS_SWAP(*e)) {
+            return swap_fault(mm, vma, addr, write, *e);
+        }
         return back_missing(mm, vma, addr, write);
     }
     if (!write || pte_writable(dir, addr)) {
@@ -2764,6 +2955,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
     old_phys = PTE_ADDR(pte);
     kind = rss_kind(r, old_phys); /* before the frame is marked */
     frame = old_phys / PAGE_SIZE;
+    (void)swap_cache_exclusive(old_phys); /* its reference, when its slot is no entry's */
     if (frame < _frames_number && frame_maps(frame) > 1) {
         rc = cow_source_get(mm, e, pte);
         if (rc <= 0) {
@@ -2863,6 +3055,7 @@ static int page_private(struct mm *mm, uintptr_t addr, int writable)
         old_phys = PTE_ADDR(pte);
         new_phys = old_phys;
         kind = rss_kind(r, old_phys); /* before the frame is marked */
+        (void)swap_cache_exclusive(old_phys);
         if (frame_maps(old_phys / PAGE_SIZE) > 1) {
             rc = cow_source_get(mm, e, pte);
             if (rc < 0) {
@@ -4366,6 +4559,69 @@ void paging_user_count(struct mm *mm, uintptr_t start, uintptr_t end, unsigned l
     }
 }
 
+unsigned long paging_user_swapped(struct mm *mm, uintptr_t start, uintptr_t end)
+{
+    unsigned long n = 0;
+    uintptr_t va, next;
+
+    for (va = start; va < end; va = next) {
+        uint32_t flags = mm_ptl_lock(mm);
+        pte_t *table = user_span(mm->dir, va, end, &next);
+
+        for (; table && va < next; va += PAGE_SIZE) {
+            n += PTE_IS_SWAP(table[MMU_INDEX(va)]) != 0;
+        }
+        mm_ptl_unlock(mm, flags);
+    }
+    return n;
+}
+
+/** The first page of `mm` at or above `va` whose entry names a slot of the
+ * swap area `area`, or 0 for none. The regions' lock is held. */
+static uintptr_t swap_next_of(struct mm *mm, uintptr_t va, int area)
+{
+    const vma_t *r;
+    uintptr_t next;
+
+    for (r = vm_lower(&mm->vm, va); r; r = vm_next(r)) {
+        if (va < r->start) {
+            va = r->start;
+        }
+        for (; va < r->end; va = next) {
+            pte_t *table = user_span(mm->dir, va, r->end, &next);
+
+            for (; table && va < next; va += PAGE_SIZE) {
+                pte_t e = table[MMU_INDEX(va)];
+
+                if (PTE_IS_SWAP(e) && SWAP_AREA_OF(swap_slot_of(e)) == area) {
+                    return va;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int paging_swap_unuse(struct mm *mm, int area)
+{
+    uintptr_t va = 0;
+    int rc = 0;
+
+    mmap_read_lock(mm);
+    while (rc == 0 && (va = swap_next_of(mm, va, area)) != 0) {
+        if (current_proc) {
+            current_proc->frame_refused = 0;
+            current_proc->bus_fault = 0;
+        }
+        if (!vm_resolve_forced(mm, va)) {
+            rc = current_proc && current_proc->frame_refused ? -ENOMEM : -EIO;
+        }
+    }
+    mmap_unlock(mm);
+    mm_reap();
+    return rc;
+}
+
 #ifdef RACH2_RSS_CHECK
 /**
  * Walk every user entry of `mm`, each leaf table once, a huge page's kept
@@ -4927,6 +5183,10 @@ static int map_user_frame_on(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pt
 
     old = table[MMU_INDEX(virt)];
     table[MMU_INDEX(virt)] = PTE_ADDR((pte_t)phys) | (flags & (pte_t)PTE_FLAGS);
+    if (PTE_IS_SWAP(old)) {
+        swap_entry_free(old);
+        mm_swap_add(dir, -1);
+    }
     rmap_entry(dir, virt, old, table[MMU_INDEX(virt)], list);
     rss_count(dir, kind, pte_resident(PTE_ADDR((pte_t)phys) | flags) - pte_resident(old));
     /* x86 caches no translation of an entry that is not present. */
@@ -5069,6 +5329,7 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
     const vma_t *hint = NULL;
     struct flush_batch b;
     uintptr_t addr, next, lo = end, hi = start;
+    long swapped = 0;
 
     if (!dir) {
         return;
@@ -5090,6 +5351,12 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
         for (; addr < next; addr += PAGE_SIZE) {
             pte_t *e = &table[MMU_INDEX(addr)];
 
+            if (PTE_IS_SWAP(*e)) {
+                swap_entry_free(*e); /* in no TLB: it goes at once */
+                *e = 0;
+                swapped++;
+                continue;
+            }
             if (!PTE_MAPPED(*e)) {
                 continue;
             }
@@ -5104,6 +5371,8 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
             hi = addr + PAGE_SIZE;
         }
         mm_resident_add(dir, gone);
+        mm_swap_add(dir, -swapped);
+        swapped = 0;
         mm_ptl_unlock(mm, lock);
     }
     bkl_exit();
@@ -5417,6 +5686,10 @@ int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len
                 if (pte_resident(*dst)) {
                     gone[rss_kind(rss_region(mm, to + (addr - from), &hint), PTE_ADDR(*dst))]--;
                 }
+                if (PTE_IS_SWAP(*dst)) {
+                    swap_entry_free(*dst);
+                    mm_swap_add(dir, -1);
+                }
                 rmap_entry(dir, to + (addr - from), *dst, 0, RMAP_ANON);
                 if (pte_resident(*e) && PTE_MAPPED(*e)) {
                     rmap_move(dir, addr, to + (addr - from), PTE_ADDR(*e));
@@ -5627,6 +5900,16 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
     vm_type_t type = r->type;
     int kind, list;
 
+    if (PTE_IS_SWAP(pte)) {
+        pte_t *table = mmu_user_table(child_dir, va, 1);
+
+        if (!table || swap_dup(pte) != 0) {
+            return -1;
+        }
+        table[MMU_INDEX(va)] = pte;
+        mm_swap_add(child_dir, 1);
+        return 0;
+    }
     if (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE)) || parent_phys == 0) {
         return 0;
     }

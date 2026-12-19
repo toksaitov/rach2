@@ -179,6 +179,8 @@
 #define SYS_UMOUNT2                 166
 #define SYS_PIVOT_ROOT              155
 #define SYS_REBOOT                  169
+#define SYS_SWAPON                  167
+#define SYS_SWAPOFF                 168
 #define SYS_SETHOSTNAME             170
 #define SYS_SETDOMAINNAME           171
 #define SYS_GETTID                  186

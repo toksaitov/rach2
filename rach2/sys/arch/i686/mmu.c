@@ -17,6 +17,7 @@
 #include "../../klog.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
+#include "../../mm/swap.h"
 #include "../../proc/sched.h"
 
 /* Set once the heap exists: from then on page tables and directories come
@@ -454,7 +455,8 @@ uintptr_t paging_virt_to_phys(uintptr_t va)
  * Free all user pages in a page directory. Walks every private page table
  * and drops the frame reference of each present user page above the
  * identity-mapped window, where user space starts, clearing its entry; a
- * frame goes back to the pool with its last reference. An entry naming frame
+ * frame goes back to the pool with its last reference, and a swap entry's
+ * slot to its area (`swap_entry_free`). An entry naming frame
  * 0 or the page table itself is corrupt and is cleared without touching a
  * frame. The page tables stay, for `free_page_directory`. No other
  * processor translates through `dir` (`smp_space_release`), so the pages
@@ -488,6 +490,11 @@ void free_user_pages(page_dir_t *dir)
             uintptr_t virt_addr;
             uintptr_t phys_addr;
 
+            if (PTE_IS_SWAP(pte)) {
+                swap_entry_free(pte);
+                table->pages[page_idx] = 0;
+                continue;
+            }
             /* A PROT_NONE page is a user page with neither the user nor
              * the present bit (PTE_PROTNONE). */
             if (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE))) {

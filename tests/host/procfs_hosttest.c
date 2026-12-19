@@ -31,6 +31,7 @@
  * host-deps: rach2/sys/tick.c
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/commit_none.c
+ * host-deps: tests/host/compat/swap_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -3188,6 +3189,22 @@ void paging_user_count(struct mm *mm, uintptr_t start, uintptr_t end, unsigned l
     (void)start;
     (void)end;
     *present = *dirty = *anon = 0;
+}
+
+/** The swap entries of `mm`: none. */
+unsigned long mm_swapents(const struct mm *mm)
+{
+    (void)mm;
+    return 0;
+}
+
+/** The swap entries in a range: none. */
+unsigned long paging_user_swapped(struct mm *mm, uintptr_t start, uintptr_t end)
+{
+    (void)mm;
+    (void)start;
+    (void)end;
+    return 0;
 }
 
 /** The most pages the status rows' address space had resident: none. */

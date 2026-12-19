@@ -459,6 +459,7 @@ svc 8 busybox-runit
 svlogd 8 busybox-runit
 svok 8 busybox-runit
 swapoff 1 busybox-util-linux
+swapoff 2 swapon
 swapon 1 busybox-util-linux
 symlinkat 2 symlink
 sync 1 busybox-coreutils

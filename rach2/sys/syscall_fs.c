@@ -101,6 +101,7 @@
 #include "mm/filecache.h"
 #include "mm/filemap.h"
 #include "mm/mm.h"
+#include "mm/swapfile.h"
 #include "proc/coredump.h"
 #include "timer.h"
 #include "syscall_internal.h"
@@ -11026,6 +11027,53 @@ long sys_chroot(isr_params_t *params)
     }
     path_buf_put(path);
     return rc == CALL_AGAIN ? vfs_call_again() : rc;
+}
+
+/**
+ * swapon(2): add the swap area at the path of argument 0, a partition or a
+ * file in Linux's swap format, with the flags of argument 1 (`swap_on`).
+ * -EPERM for a caller without CAP_SYS_ADMIN, checked first, as on Linux.
+ */
+long sys_swapon(isr_params_t *params)
+{
+    const char __user *upath = (const char __user *)SC_ARG(params, 0);
+    int flags = (int)SC_ARG(params, 1);
+    char *path;
+    int32_t rc;
+
+    if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
+        return -EPERM;
+    }
+    rc = path_from_user(AT_FDCWD, upath, &path);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = swap_on(path, flags);
+    path_buf_put(path);
+    return rc;
+}
+
+/**
+ * swapoff(2): take away the swap area at the path of argument 0, reading
+ * its pages back into memory (`swap_off`). -EPERM for a caller without
+ * CAP_SYS_ADMIN.
+ */
+long sys_swapoff(isr_params_t *params)
+{
+    const char __user *upath = (const char __user *)SC_ARG(params, 0);
+    char *path;
+    int32_t rc;
+
+    if (!proc_capable(current_proc, CAP_SYS_ADMIN)) {
+        return -EPERM;
+    }
+    rc = path_from_user(AT_FDCWD, upath, &path);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = swap_off(path);
+    path_buf_put(path);
+    return rc;
 }
 
 /**

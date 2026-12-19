@@ -1,0 +1,146 @@
+/* Swap for a host test (mm/swap.h, mm/swapfile.h) that has no swap area:
+ * no entry ever names a slot, no slot is taken, and swapon is refused. */
+#include "../../../rach2/sys/lib/kerrno.h"
+#include "../../../rach2/sys/mm/swap.h"
+#include "../../../rach2/sys/mm/swapfile.h"
+
+int vm_swappiness = 60;
+
+/** The entry of slot `s`: the mark alone, since no slot exists. */
+pte_t swap_pte(swap_slot_t s)
+{
+    (void)s;
+    return PTE_SWAPMARK;
+}
+
+/** The slot of entry `e`: none. */
+swap_slot_t swap_slot_of(pte_t e)
+{
+    (void)e;
+    return 0;
+}
+
+/** Whether swap takes pages: no. */
+int swap_active(void)
+{
+    return 0;
+}
+
+/** Another entry for a slot: refused, there being none. */
+int swap_dup(pte_t e)
+{
+    (void)e;
+    return -ENOMEM;
+}
+
+/** Count an entry for slot `s`: refused. */
+int swap_slot_use(swap_slot_t s)
+{
+    (void)s;
+    return -ENOMEM;
+}
+
+/** Nothing: no slot is in use. */
+void swap_slot_unuse(swap_slot_t s)
+{
+    (void)s;
+}
+
+/** Nothing: no entry names a slot. */
+void swap_entry_free(pte_t e)
+{
+    (void)e;
+}
+
+/** The cache's frame for slot `s`: none. */
+int swap_cache_get(swap_slot_t s, uintptr_t *phys)
+{
+    (void)s;
+    (void)phys;
+    return 0;
+}
+
+/** Nothing to wait for. */
+void swap_wait_read(swap_slot_t s)
+{
+    (void)s;
+}
+
+/** Read slot `s`: there is no area to read. */
+int swap_read(swap_slot_t s, uintptr_t phys)
+{
+    (void)s;
+    (void)phys;
+    return -EIO;
+}
+
+/** Take slot `s` for a frame: no other entry names it. */
+int swap_take(swap_slot_t s, uintptr_t phys)
+{
+    (void)s;
+    (void)phys;
+    return 1;
+}
+
+/** Whether the cache gave up a frame: it holds none. */
+int swap_cache_exclusive(uintptr_t phys)
+{
+    (void)phys;
+    return 0;
+}
+
+/** Whether the cache holds a frame: no. */
+int swap_cache_has(uintptr_t phys)
+{
+    (void)phys;
+    return 0;
+}
+
+/** Nothing: no frame is in the cache. */
+void swap_unmapped(uintptr_t phys)
+{
+    (void)phys;
+}
+
+/** Nothing is written: 0 at once. */
+int swap_writeback_wait(void)
+{
+    return 0;
+}
+
+/** SwapTotal: none. */
+unsigned long swap_total_pages(void)
+{
+    return 0;
+}
+
+/** swapon: refused. */
+int swap_on(const char *path, int flags)
+{
+    (void)path;
+    (void)flags;
+    return -EPERM;
+}
+
+/** swapoff: no area is on. */
+int swap_off(const char *path)
+{
+    (void)path;
+    return -EINVAL;
+}
+
+/** A row of /proc/swaps: none. */
+int swap_area_row(int i, struct swap_row *row)
+{
+    (void)i;
+    (void)row;
+    return 0;
+}
+
+/** The counts: all 0. */
+void swap_counts(struct swap_counts *c)
+{
+    struct swap_counts none = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    *c = none;
+}

@@ -1,0 +1,251 @@
+/*
+ * swap: anonymous pages written out to a swap area and read back on their
+ * next access, as Linux swaps them: the entries that name a page on disk,
+ * the swap cache of pages between memory and disk, and the swap areas.
+ *
+ * A swap area is a partition or a file of Linux's swap format, which
+ * swapon(2) adds and swapoff(2) takes away (swapfile.c). Its first page is
+ * Linux's swap header; each page after it is a slot that holds one page of
+ * memory, and the area keeps for each slot the count of the page-table
+ * entries that name it, as Linux's swap_map does.
+ *
+ * Reclaim takes a private anonymous page from the tail of the inactive
+ * anonymous list (lru.h): it gives the page's frame a slot and puts it in
+ * the swap cache, then replaces every entry that maps the frame with a swap
+ * entry naming the slot (`paging_swap_entry`). Once no entry maps it, the
+ * writer, a kernel thread, writes the frame to its slot, in runs of
+ * neighbouring slots, and frees it. An access to a swap entry faults: the
+ * fault finds the frame in the cache, or reads it from its slot into a new
+ * one, and maps it again (`swap_fault` in paging.c).
+ *
+ * A frame in the swap cache is never mapped writable, so its slot always
+ * holds what the frame holds once it is written: a write to it faults and
+ * copies it, or takes it out of the cache first when no entry names its
+ * slot any more (`swap_cache_exclusive`). The cache keeps a frame whose
+ * write failed, and the writer tries again: the last good copy stays until
+ * a write succeeds. A read that fails is an error, SIGBUS for the faulting
+ * thread; the slot is never read as zeros.
+ *
+ * Slots are numbered by area and page: `swap_slot_t` is the area's index in
+ * the high bits and the page in the low SWAP_PAGE_BITS, so that an area is
+ * used up to 512 GiB, and 4 GiB on i686, whose entries keep 20 bits of the
+ * page.
+ */
+#ifndef _SWAP_H_
+#define _SWAP_H_
+
+#include "../lib/kdef.h"
+#include "../lib/kint.h"
+#include "paging.h"
+
+/* The areas swapon(2) may add at once, Linux's MAX_SWAPFILES. */
+#define SWAP_AREAS 32
+
+/* A slot: (area << SWAP_PAGE_BITS) | page, the page from 1; 0 for none. */
+typedef uint32_t swap_slot_t;
+#define SWAP_PAGE_BITS        27
+#define SWAP_PAGE_MASK        ((1u << SWAP_PAGE_BITS) - 1u)
+#define SWAP_SLOT(area, page) (((swap_slot_t)(area) << SWAP_PAGE_BITS) | (swap_slot_t)(page))
+#define SWAP_AREA_OF(s)       ((int)((s) >> SWAP_PAGE_BITS))
+#define SWAP_PAGE_OF(s)       ((uint32_t)((s) & SWAP_PAGE_MASK))
+
+/*
+ * A swap entry: a user entry that is not present, not PROT_NONE and not
+ * going (paging.h), with PTE_SWAPMARK. Bits 1 to 5 hold the area and the
+ * address bits the page, inverted, as Linux's x86 keeps a swap offset
+ * inverted so that a speculative access through an entry that is not
+ * present names memory that is not there (L1TF). The processor reads no
+ * bit of an entry that is not present.
+ */
+#define PTE_SWAP_AREA_SHIFT 1
+#define PTE_SWAP_AREA_MASK  ((pte_t)0x3Eu)
+
+/** The swap entry that names slot `s`. */
+pte_t swap_pte(swap_slot_t s);
+
+/** The slot the swap entry `e` names, or 0 when it names none an area
+ * could hold. */
+swap_slot_t swap_slot_of(pte_t e);
+
+/* The counts /proc/meminfo, /proc/vmstat and sysinfo(2) give. */
+struct swap_counts {
+    uint64_t total;   /* slots of the areas on, SwapTotal, in pages; an area
+                       * that swapoff is emptying is no longer counted */
+    uint64_t free;    /* of them, free, SwapFree */
+    uint64_t cached;  /* frames in the swap cache, SwapCached */
+    uint64_t pswpin;  /* pages read from swap since boot */
+    uint64_t pswpout; /* pages written to swap since boot */
+    uint64_t write_errors;
+    uint64_t read_errors;
+    uint64_t writeback; /* frames waiting for the writer or being written */
+};
+
+/** Read the counts. Any context but an interrupt. */
+void swap_counts(struct swap_counts *c);
+
+/** SwapTotal in pages, read without the lock, for the commit limit, as
+ * Linux's total_swap_pages. Any context. */
+unsigned long swap_total_pages(void);
+
+/** Swappiness, vm.swappiness: from 0 to 200, the share of reclaim's scans
+ * the anonymous lists take against the file lists, out of 200 (lru.c). */
+extern int vm_swappiness;
+
+/**
+ * Wait, for a fault that found no frame, until the writer has written or
+ * freed frames, or for a second: 1 when it did, so that the fault tries
+ * again before an OOM kill, as Linux's reclaim waits on writeback
+ * (reclaim_throttle); 0 at once when nothing is being written, and after a
+ * second with no progress. Sleeps; the caller holds no lock.
+ */
+int swap_writeback_wait(void);
+
+/** Whether an area takes pages now. */
+int swap_active(void);
+
+/* ---- entries, for paging.c ---- */
+
+/**
+ * Count one more entry that names the slot of the swap entry `e`, for a
+ * fork that copies it: 0, or -ENOMEM when the slot's count is full or `e`
+ * names no slot in use. Any context; takes the swap lock.
+ */
+int swap_dup(pte_t e);
+
+/** Count one more entry that names slot `s`, which the cache holds, for
+ * reclaim, which is about to write a swap entry in place of a mapping: 0,
+ * or -ENOMEM when the count is full. `swap_slot_unuse` takes it back when
+ * the entry was not written after all. Any context. */
+int swap_slot_use(swap_slot_t s);
+void swap_slot_unuse(swap_slot_t s);
+
+/**
+ * Take away an entry that named the slot of the swap entry `e`, for an
+ * unmap, an exit or a zap: the slot is freed with its last entry, and its
+ * frame, if the cache has one, leaves the cache. Any context; takes the
+ * swap lock and the frame allocator's.
+ */
+void swap_entry_free(pte_t e);
+
+/**
+ * The frame the swap cache holds for slot `s`, with a reference taken for
+ * the caller: 1 with `*phys` set; 0 when the cache has none; -1 while a
+ * read of the slot is under way, which the caller waits for with
+ * `swap_wait_read` before it looks again.
+ */
+int swap_cache_get(swap_slot_t s, uintptr_t *phys);
+
+/** Sleep until no read of slot `s` is under way. The caller holds no
+ * lock. */
+void swap_wait_read(swap_slot_t s);
+
+/**
+ * Read slot `s` into the frame `phys`, a new frame of the caller's, which
+ * the cache keeps a reference of its own on: 0 once it is read, -EEXIST
+ * when another fault put a frame of the slot in the cache first, -ENOENT
+ * when no entry names the slot any more, or -EIO when the read failed,
+ * after which the frame is out of the cache. The read sleeps; the caller
+ * holds no lock but the big lock or none, and no space's regions' lock.
+ */
+int swap_read(swap_slot_t s, uintptr_t phys);
+
+/**
+ * Count one fewer entry that names slot `s`, whose frame `phys`, from
+ * `swap_cache_get` or `swap_read`, has just taken an entry's place: 1 when
+ * no entry names the slot after, and the frame has left the cache, so the
+ * entry may be writable; 0 when others still name it, and the entry must
+ * stay read-only. Under the page-table lock of the entry.
+ */
+int swap_take(swap_slot_t s, uintptr_t phys);
+
+/**
+ * Take the frame `phys`, about to be written through a copy-on-write
+ * entry, out of the swap cache when no entry names its slot, so that the
+ * write may reuse it: 1 when it was in the cache and left it; 0 otherwise.
+ */
+int swap_cache_exclusive(uintptr_t phys);
+
+/** Whether the frame `phys` is in the swap cache. Any context. */
+int swap_cache_has(uintptr_t phys);
+
+/**
+ * The frame `phys` has no entry left that maps it (rmap.c): a frame of the
+ * swap cache then goes to the writer, to be written or freed. Any context,
+ * under a chain lock of the reverse map; takes the swap lock.
+ */
+void swap_unmapped(uintptr_t phys);
+
+/* ---- the areas, for swapfile.c ---- */
+
+/** A run of an area's pages on its device: pages `page` to `page + pages -
+ * 1` at sector `lba` and on. A partition is one run; a file has one for
+ * each run of its blocks. */
+struct swap_extent {
+    uint32_t page;
+    uint32_t pages;
+    uint64_t lba;
+};
+
+/* A slot's count in an area's map: the entries that name it, and whether
+ * the cache has its frame. SWAP_MAP_BAD marks a page the header lists as
+ * bad, or a page of a file whose blocks do not make one page on disk. */
+#define SWAP_MAP_CACHE 0x8000u
+#define SWAP_MAP_COUNT 0x7FFFu
+#define SWAP_MAP_MAX   0x7FFEu
+#define SWAP_MAP_BAD   0x7FFFu
+
+/* An area's state: added and taking pages; added, but taking none while
+ * swapoff brings its pages back. */
+#define SWAP_AREA_USED  1u
+#define SWAP_AREA_WRITE 2u
+
+struct block_device;
+
+struct swap_area {
+    uint32_t flags;              /* SWAP_AREA_* */
+    int prio;                    /* higher is used first */
+    struct block_device *dev;    /* the device the pages are on */
+    uint32_t pages;              /* the slots, header among them */
+    uint32_t usable;             /* of them, the slots that may hold a page */
+    uint32_t inuse;              /* of them, those in use */
+    uint32_t cursor;             /* where the next search for a free slot begins */
+    uint16_t *map;               /* each slot's count, SWAP_MAP_* */
+    struct swap_extent *extents; /* the runs of pages on the device, by page */
+    uint32_t extent_count;
+};
+
+/** The areas, by index, under the swap lock. */
+extern struct swap_area swap_areas[SWAP_AREAS];
+
+/**
+ * Make the swap cache's tables for the frame allocator's frames and start
+ * the writer, once, at the first swapon: 0 or -ENOMEM.
+ */
+int swap_setup(void);
+
+/**
+ * Publish the area at `index`, whose fields the caller has filled: from now
+ * on reclaim may give its slots, and its pages count. Takes the swap lock.
+ */
+void swap_area_publish(int index);
+
+/**
+ * Stop the area at `index` taking pages, bring back every page on it into
+ * memory and take it away, for swapoff: 0, -ENOMEM when memory has no room
+ * for them, after which the area takes pages again, or -EINTR on a signal.
+ * The caller holds no lock; this sleeps.
+ */
+int swap_area_drain(int index);
+
+/** Take the area at `index`, drained, off the list; its tables are the
+ * caller's to free after. */
+void swap_area_forget(int index);
+
+/** The sector of slot page `page` of `a`, or 0 for none. */
+uint64_t swap_area_lba(const struct swap_area *a, uint32_t page);
+
+/** The reclaimer of anonymous pages (lru.h): reclaim registers it with the
+ * first area and takes it back with the last. */
+int swap_reclaim(uintptr_t phys, int *freed);
+
+#endif /* _SWAP_H_ */
