@@ -522,8 +522,10 @@ uint32_t block_max_sectors(block_device_t *device);
  * context, at boot included, in calls of at most the device's `max_sectors`.
  * On a device with `submit` it runs from syscall context only, splits the
  * transfer into requests of at most the device's `max_sectors`, halving the
- * size when the heap has no buffer for it down to a page's, waits when as
- * many requests are live as the limit allows or the device holds its share,
+ * size when the heap has no buffer for it down to a page's, where the pool's
+ * reserved request serves, or is waited for, when memory is short, waits
+ * when as many requests are live as the limit allows or the device holds
+ * its share,
  * and sleeps between `submit` and the completion or the end of the device's
  * deadline periods, the first of which starts when the request is taken.
  * Returns 0 or a negative errno; a request unanswered through its periods
@@ -553,7 +555,8 @@ int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_
  * on its frames until the device has let go of it. Any other device, or a
  * caller that cannot sleep, reads through a buffer from the heap, a page
  * at a time when the heap has none of the length, and the bytes are copied
- * into the frames. The context rules and the answer are `block_request`'s.
+ * into the frames; so does a page whose request the heap has no room for
+ * even alone. The context rules and the answer are `block_request`'s.
  *
  * After an error the frames not filled may still be the device's: a request
  * given up on while its command is outstanding keeps its references until
@@ -578,8 +581,9 @@ int block_read_frames(block_device_t *device, uint64_t lba, uint32_t count,
  * in the pool. The sectors whose requests were submitted, each of which
  * calls `done->fn`, from the first, a multiple of a page's but for the end of
  * `count`; `-EAGAIN` when the device or the caller cannot take the read so,
- * nothing started, for the caller to read with `block_read_frames`; or a
- * negative errno when nothing started.
+ * or the heap has no room for its first request, nothing started, for the
+ * caller to read with `block_read_frames`; or a negative errno when nothing
+ * started.
  */
 int block_read_frames_async(block_device_t *device, uint64_t lba, uint32_t count,
                             const uintptr_t *frames, const struct block_frames_done *done);
