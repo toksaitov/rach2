@@ -319,6 +319,10 @@ struct xhci_ctrl {
      * back with the busy bit whatever it takes, as the interrupt's own
      * drain does. */
     int drain_wanted;
+    /* When the oldest acknowledgement a drain waits for was made, in
+     * microseconds of the caller's clock (`xhci_interrupt_note`), which
+     * `xhci_drain_timer` compares with its grace. */
+    uint32_t noted_us;
 
     /* Where the legacy-support capability is, and what it held before this
      * kernel touched it. Taking a controller from the firmware and then
@@ -2114,13 +2118,16 @@ int xhci_interrupt_take(struct xhci_ctrl *hc)
  * come, which writes the busy bit back whatever it takes, so the controller
  * raises its next interrupt only after that drain.
  */
-int xhci_interrupt_note(struct xhci_ctrl *hc)
+int xhci_interrupt_note(struct xhci_ctrl *hc, uint32_t now_us)
 {
     uint32_t flags = spin_lock_irqsave(&hc->lock);
     int running = hc->running;
 
     if (running) {
         interrupt_ack(hc);
+        if (!hc->drain_wanted) {
+            hc->noted_us = now_us;
+        }
         hc->drain_wanted = 1;
     }
     spin_unlock_irqrestore(&hc->lock, flags);
@@ -2156,6 +2163,27 @@ int xhci_drain(struct xhci_ctrl *hc, int *noted)
 
     hc->drain_wanted = 0;
     taken = events_drain(hc, from_interrupt);
+    spin_unlock_irqrestore(&hc->lock, flags);
+    if (noted) {
+        *noted = from_interrupt;
+    }
+    return taken;
+}
+
+/** An acknowledgement stamped after `now_us`, by another processor's
+ * reading of the clock, is younger than any grace. */
+int xhci_drain_timer(struct xhci_ctrl *hc, uint32_t now_us, uint32_t grace_us, int *noted)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int from_interrupt = hc->drain_wanted;
+    int taken = 0;
+
+    if (from_interrupt && (int32_t)(now_us - hc->noted_us) < (int32_t)grace_us) {
+        from_interrupt = 0;
+    } else {
+        hc->drain_wanted = 0;
+        taken = events_drain(hc, from_interrupt);
+    }
     spin_unlock_irqrestore(&hc->lock, flags);
     if (noted) {
         *noted = from_interrupt;

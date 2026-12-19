@@ -344,10 +344,27 @@ int xhci_events(struct xhci_ctrl *hc);
  * drain after an acknowledgement writes the dequeue pointer back with the
  * busy bit whether or not it takes an event, since the controller raises no
  * further interrupt until that bit is written; it may be the USB thread's,
- * for which the acknowledgement was made, or the timer's, which came first.
- * Without the big lock or with it.
+ * for which the acknowledgement was made, or the timer's
+ * (`xhci_drain_timer`), once the thread is late. Without the big lock or
+ * with it.
  */
 int xhci_drain(struct xhci_ctrl *hc, int *noted);
+
+/**
+ * The timer's drain: drain the event ring as `xhci_drain` does, unless an
+ * interrupt's acknowledgement (`xhci_interrupt_note`) waits for a drain and
+ * was made less than `grace_us` before `now_us`, on the clock the note was
+ * given; that drain is left to the thread the interrupt woke for it, and 0
+ * is returned with `*noted` 0.
+ *
+ * While the USB thread runs, the grace keeps the timer from taking the
+ * events an interrupt announced, so that a keystroke is delivered by the
+ * pass its interrupt asked for; past it the timer takes them, since the
+ * thread does not run while the scheduler is off, as under the kernel's
+ * debug shell, or while a suspend to idle holds it. A grace of 0 drains
+ * whatever waits. Without the big lock or with it.
+ */
+int xhci_drain_timer(struct xhci_ctrl *hc, uint32_t now_us, uint32_t grace_us, int *noted);
 
 /**
  * Have the controller send its interrupts as messages on `vector`.
@@ -428,10 +445,12 @@ int xhci_interrupt_take(struct xhci_ctrl *hc);
  * `xhci_drain`: what the interrupt handler calls, without the big lock,
  * before it wakes the USB thread. The order is `xhci_interrupt_take`'s, so
  * an event the controller writes after the acknowledgement is taken by that
- * drain, and the drain writes the busy bit back whatever it takes. Returns
- * 1, or 0 on a controller that is not running, which is not acknowledged.
+ * drain, and the drain writes the busy bit back whatever it takes. `now_us`
+ * is the time of the interrupt, which the first acknowledgement since a
+ * drain keeps for `xhci_drain_timer`. Returns 1, or 0 on a controller that
+ * is not running, which is not acknowledged.
  */
-int xhci_interrupt_note(struct xhci_ctrl *hc);
+int xhci_interrupt_note(struct xhci_ctrl *hc, uint32_t now_us);
 
 /**
  * Advance the controller's clock by `milliseconds`, and abort a command past
