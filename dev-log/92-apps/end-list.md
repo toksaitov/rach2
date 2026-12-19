@@ -18,6 +18,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6300: once, a title typed in Impress came out with its letters out of order, "S lide tofhe test". 16 more tries were right. Doubt: seen once.
 * #6308: once in 20 runs an rmdir took 1844 ms and another process's `stat` waited as long. 18 more rounds with each slow rmdir's flushes logged did not show it. Doubt: seen once.
 * #6283: over the poor line of `rdp-results.md` one letter took 4.4 s and one 1.6 s, and a clean run of the Xfce video had a gap of 5.88 s. None was traced. Doubt: each was seen once, and the remote desktop over TCP holds the release.
+* The memory suite fails at the stack's head on both architectures, with #6636's batched unmap and with the milestone's `paging.c` alike ([zap-holds.md](zap-holds.md)). memprobe-64, memprobe-4096 and bigmem's memprobe-8192 fail with "the frames did not come back": the reverse map's pool keeps every block of records it takes (`rmap.c`), which after memprobe-4096's 1 GiB and its fork held 7.1 MiB on i686 and 12.1 MiB on x86-64, and in memprobe-64 the heap's kept runs held 400 KiB on x86-64, where the check allows 256 KiB beside the page tables. framefail-64's MemAvailable fell 72 KiB on i686 and 108 KiB on x86-64 around its first exec, past its 64 KiB. In oom-two-users the out-of-memory killer ended `oompressure` itself for no progress at the reserve, so its check that a fork there is refused failed and the session ended on a broken pipe.
 
 ## Forces a rebuild or a new install
 
