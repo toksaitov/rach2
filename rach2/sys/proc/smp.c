@@ -905,6 +905,16 @@ const char *bkl_mem_scope(int kind, const char *site)
     return previous;
 }
 
+uint32_t bkl_hold_us(void)
+{
+    uint32_t flags = kirq_save();
+    const struct percpu *cpu = this_cpu();
+    uint64_t us = cpu->bkl_depth > 0 ? timer_cycles_us(arch_cycles() - cpu->bkl_since) : 0;
+
+    kirq_restore(flags);
+    return us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)us;
+}
+
 void bkl_mem_break(void)
 {
     uint32_t flags = kirq_save();

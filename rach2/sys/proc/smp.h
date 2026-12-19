@@ -168,6 +168,11 @@ void smp_hold_stats(uint64_t *max_us, uint32_t *vector, int32_t *nr);
  * the lock is released, or the lock is taken again after a sleep. */
 const char *bkl_mem_scope(int kind, const char *site);
 
+/** How long, in microseconds, the calling processor has held the big lock
+ * since it last took it: 0 when it does not hold it, or without a
+ * calibrated invariant TSC. Any context. */
+uint32_t bkl_hold_us(void);
+
 /** End a background memory worker's outer hold between batches, then
  * give other threads a turn and restore the lock at the former depth.
  * The caller holds no lock other than the big lock. */

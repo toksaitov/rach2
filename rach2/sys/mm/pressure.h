@@ -278,6 +278,27 @@ struct mem_target {
  */
 int mem_frame_protected(uintptr_t phys);
 
+/** Whether the calling thread reclaims for a memory group
+ * (`mem_reclaim_in`). Any context. */
+int mem_reclaim_group(void);
+
+/**
+ * Whether a scan should stop at the entry it has reached, so that its
+ * caller can let the big lock go: the calling thread reclaims for a memory
+ * group (`mem_reclaim_in`) and has held the lock for a slice, 2 ms, or
+ * more. The scans of the file cache and the page lists ask before each
+ * entry. Any context.
+ */
+int mem_reclaim_due(void);
+
+/**
+ * Whether the frame at `phys` is charged to a group within its memory.low,
+ * whatever reclaim is under way: what the file cache asks before it gives
+ * its least recently used page's frame to a new page (`fc_record`). Any
+ * context but an interrupt; takes the controller's lock.
+ */
+int mem_frame_low(uintptr_t phys);
+
 /**
  * Take back up to `want` frames charged inside the group `t` names, from the
  * file cache and from the page lists, an anonymous page to swap while an
