@@ -31,6 +31,16 @@
 #define RECLAIM_BATCH  256u
 #define RECLAIM_MOST   65536u
 
+/* Linux's memory.high penalty (mm/memcontrol.c): the overage's fixed
+ * point, the scaling of its square into ticks, the charge batch a
+ * process's own share is counted against, the longest sleep, two seconds,
+ * and the shortest worth taking, a hundredth of a second. */
+#define DELAY_PRECISION_SHIFT 20
+#define DELAY_SCALING_SHIFT   14
+#define CHARGE_BATCH          64u
+#define HIGH_DELAY_MOST       (2u * TICK_HZ)
+#define HIGH_DELAY_LEAST      (TICK_HZ / 100u)
+
 /* memory.events, in the order the file gives them. */
 #define EV_LOW            0
 #define EV_HIGH           1
@@ -197,9 +207,23 @@ static void add(struct memcg *m, uint64_t pages)
     }
 }
 
+/** Whether `m` or a record above it is past its memory.high. Hold
+ * `memcg_lock`. */
+static int over_high(const struct memcg *m)
+{
+    for (; m; m = m->parent) {
+        if (m->group && m->high != CTL_MAX && m->usage > m->high) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /** `charge` of mem_charge_ops (pressure.h). The scheduler lock keeps the
  * caller's group, and so its record, from going while the record is
- * charged. */
+ * charged. A charge that leaves a record past its memory.high gives the
+ * caller a penalty at its return to user mode, as Linux's try_charge sets
+ * memcg_nr_pages_over_high (`mc_high_delay`). */
 static int mc_charge(uint32_t pages)
 {
     struct memcg *m, *over;
@@ -219,6 +243,10 @@ static int mc_charge(uint32_t pages)
     } else {
         add(m, pages);
         id = m->id;
+        if (over_high(m)) {
+            current_proc->memcg_high += pages;
+            proc_work_set(current_proc, WORK_MEMHIGH);
+        }
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
     sched_lock_give(irq);
@@ -434,8 +462,99 @@ static int mc_oom(void)
     return 1;
 }
 
-static const struct mem_charge_ops charge_ops = {mc_charge, mc_charge_to, mc_uncharge, mc_oom,
-                                                 mc_group_of};
+/** Whether the record `m` is protected: it and each record above it but
+ * the root's have memory.low set and are within it, as Linux's effective
+ * protection is nothing below a group that has none (without
+ * memory_recursiveprot). With the big lock held; reads without the lock,
+ * since a stale answer only moves a page's turn. */
+static int low_protected(const struct memcg *m)
+{
+    int any = 0;
+
+    for (; m && m->parent; m = m->parent) {
+        if (!m->group || m->low == 0 || m->usage > m->low ||
+            !cgroup_enabled(m->group, &memory_controller)) {
+            return 0;
+        }
+        any = 1;
+    }
+    return any;
+}
+
+/** `protected` of mem_charge_ops. */
+static int mc_protected(int id)
+{
+    return id > 0 && (uint32_t)id < MEMCG_IDS && ids && low_protected(ids[id]);
+}
+
+/** `low_breached` of mem_charge_ops: count `low` at each protected group,
+ * as Linux's shrink_node_memcgs counts MEMCG_LOW for each group it
+ * reclaims below its protection. */
+static void mc_low_breached(void)
+{
+    uint32_t i, flags;
+
+    if (!ids) {
+        return;
+    }
+    flags = spin_lock_irqsave(&memcg_lock);
+    for (i = 1; i < MEMCG_IDS; i++) {
+        if (ids[i] && low_protected(ids[i])) {
+            event(ids[i], EV_LOW);
+        }
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    events_flush();
+}
+
+/** Linux's calculate_overage: how far `usage` is past `high`, in units of
+ * 2^-DELAY_PRECISION_SHIFT of `high`, 0 when it is not past. */
+static uint64_t overage_of(uint64_t usage, uint64_t high)
+{
+    uint64_t over;
+
+    if (high == CTL_MAX || usage <= high) {
+        return 0;
+    }
+    over = tick_div64((usage - high) << DELAY_PRECISION_SHIFT, high ? high : 1u, NULL);
+    return over > (1ull << 24) ? 1ull << 24 : over;
+}
+
+/**
+ * `high_delay` of mem_charge_ops: drop file cache pages for the caller's
+ * group, as memory.max's reclaim does (`reclaim_until`), then give Linux's
+ * penalty from the largest overage of the group and those above it: its
+ * square scaled into ticks, times the caller's share of a charge batch, at
+ * most two seconds, and nothing under a hundredth of one
+ * (calculate_high_delay, mem_cgroup_handle_over_high).
+ */
+static uint32_t mc_high_delay(uint32_t pages)
+{
+    const struct memcg *m;
+    uint64_t worst = 0, over, ticks;
+    uint32_t flags;
+
+    if (!ids) {
+        return 0;
+    }
+    (void)mem_reclaim_cache(pages);
+    flags = spin_lock_irqsave(&memcg_lock);
+    for (m = rec_of(cgroup_member(current_proc)); m; m = m->parent) {
+        over = m->group ? overage_of(m->usage, m->high) : 0;
+        worst = over > worst ? over : worst;
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    ticks = (worst * worst * TICK_HZ) >> (DELAY_PRECISION_SHIFT + DELAY_SCALING_SHIFT);
+    ticks = tick_div64(ticks * pages, CHARGE_BATCH, NULL);
+    if (ticks <= HIGH_DELAY_LEAST) {
+        return 0;
+    }
+    return ticks > HIGH_DELAY_MOST ? HIGH_DELAY_MOST : (uint32_t)ticks;
+}
+
+static const struct mem_charge_ops charge_ops = {mc_charge,       mc_charge_to, mc_uncharge,
+                                                 mc_oom,          mc_group_of,  mc_protected,
+                                                 mc_low_breached, mc_high_delay};
 
 /** Give a new group a record and an id. Returns 0 or -ENOSPC when every
  * id is taken. */

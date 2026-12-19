@@ -583,4 +583,10 @@ void sched_loadavg(uint32_t avg[3]);
  * the processes, threads counted, into `*active` and `*total`. */
 void sched_task_counts(uint32_t *active, uint32_t *total);
 
+/** The threads running or queued on every processor, the idle tasks aside,
+ * read without the run queues' lock, as Linux's nr_running reads them: a
+ * count for statistics, which a change on another processor may leave a
+ * thread off. Any context. */
+unsigned int sched_nr_running(void);
+
 #endif

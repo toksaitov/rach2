@@ -375,6 +375,10 @@ uint32_t procfs_ino_acpicall(void);
 /** The inodes of /proc/fs and of /proc/fs/lockwait. */
 uint32_t procfs_ino_fsdir(void);
 uint32_t procfs_ino_lockwait(void);
+/** The inode of /proc/pressure's file of resource `res` (mm/psi.h), or of
+ * /proc/pressure with `res` -1. */
+uint32_t procfs_ino_pressure(int res);
+uint32_t procfs_ino_pressuredir(void);
 /** The inode of /proc/asound's file `file`, as hdmi_audio_proc_text numbers
  * them, or with `file` negative of /proc/asound, `card` -1, or of its card0,
  * `card` 0; and that of /proc/asound. */

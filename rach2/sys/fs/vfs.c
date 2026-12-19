@@ -6975,7 +6975,7 @@ static int synth_dir_kind(int kind)
            kind == VNODE_PROC_NS_DIR || kind == VNODE_PROC_FDINFO_DIR || kind == VNODE_DEV_SUBDIR ||
            kind == VNODE_PROC_IRQ_DIR || kind == VNODE_PROC_ACPI_DIR || kind == VNODE_PROC_FS_DIR ||
            kind == VNODE_PROC_SYS_DIR || kind == VNODE_PROC_ASOUND_DIR ||
-           kind == VNODE_PROC_BUS_DIR;
+           kind == VNODE_PROC_BUS_DIR || kind == VNODE_PROC_PRESSURE_DIR;
 }
 
 /** The part of `synth_getattr` for a device of /dev, a pseudo-terminal's

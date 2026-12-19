@@ -145,7 +145,7 @@ static uint32_t lazy_runs;                      /* the entries of `lazy` in use 
 static uint32_t lazy_pages;                     /* and their pages */
 static uintptr_t lazy_frames[KHEAP_LAZY_PAGES]; /* their frames, during a purge */
 static uint32_t kept_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep);
-static struct mem_shrinker kept_shrinker = {kept_shrink, NULL};
+static struct mem_shrinker kept_shrinker = MEM_SHRINKER_INIT("kheap", kept_shrink, NULL, NULL);
 
 /* Linux's warn_alloc limits its lines with `nopage_rs`, at the defaults
  * DEFAULT_RATELIMIT_BURST lines in each DEFAULT_RATELIMIT_INTERVAL, 10 in 5

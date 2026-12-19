@@ -101,6 +101,24 @@ the time it waited for their ends, and
 and
 .Li burst_usec ,
 which are 0.
+.It Pa memory.pressure , io.pressure , cpu.pressure
+The pressure stall information of the cgroup and its descendants, in the
+format of
+.Pa /proc/pressure
+.Pq Xr proc 5 :
+a
+.Li some
+line and a
+.Li full
+line, each with its averages over 10, 60 and 300 seconds and its total in
+microseconds.
+A cgroup's are taken from samples of its threads every second tick;
+.Li full
+of
+.Pa cpu.pressure
+is time in which its threads were ready and none ran.
+The root cgroup's are the machine's.
+The files are read-only: no trigger can be written.
 .It Pa /proc/PID/cgroup
 Reports
 .Li 0::
@@ -163,13 +181,27 @@ or
 .Li T
 suffix.
 A lower limit than the charge ends processes at once.
-.It Pa memory.high , memory.low , memory.min
-Kept as written; a charge past
-.Pa memory.high
-counts
+.It Pa memory.high
+A charge past it counts
 .Li high
 in
-.Pa memory.events .
+.Pa memory.events ,
+and the process that made it drops as many pages of the file cache and
+then sleeps on its way back to user mode, for longer the further the
+cgroup or one above it is over its
+.Pa memory.high ,
+at most two seconds, as Linux throttles it.
+.It Pa memory.low
+While the cgroup and each above it that has one is within its
+.Pa memory.low ,
+global reclaim passes over its pages as long as others can be taken, and
+counts
+.Li low
+in
+.Pa memory.events
+when it takes them anyway.
+.It Pa memory.min
+Kept as written.
 .It Pa memory.oom.group
 Write 1 to end every process of the cgroup when one must end.
 .It Pa memory.events , memory.events.local

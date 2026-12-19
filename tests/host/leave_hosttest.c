@@ -96,6 +96,10 @@ void debugreg_resume(void)
 void waketime_return(void)
 {}
 
+/** No memory group is over its memory.high in these rows. */
+void mem_high_return(void)
+{}
+
 /** The signals deliverable to the thread now. */
 static uint64_t deliverable(void)
 {

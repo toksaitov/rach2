@@ -61,6 +61,7 @@
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/pressure.h"
+#include "../mm/psi.h"
 #include "../panic.h"
 #include "../timer.h"
 #include "../proc/process.h"
@@ -135,7 +136,8 @@ static uint32_t device_cap; /* the most requests one device may hold */
 static void *kept_bufs[REQ_KEEP];
 static uint32_t keep_count;
 static uint32_t req_keep_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep);
-static struct mem_shrinker keep_shrinker = {req_keep_shrink, NULL};
+static struct mem_shrinker keep_shrinker =
+    MEM_SHRINKER_INIT("request", req_keep_shrink, NULL, NULL);
 
 /** The deadlines' clock as it stands now: `req_ticks` and the ticks
  * `kernel_ticks` has counted since the tick's last call, which a boot
@@ -598,7 +600,9 @@ static void req_wake_caller(struct block_request *r, uint64_t *cpus)
 
 /**
  * Sleep until `r` is no longer in flight, and count the wait the caller
- * finished, which a file lock held across it records (fs/sleeplock.h).
+ * finished, which a file lock held across it records (fs/sleeplock.h). The
+ * sleep is a wait for a disk to pressure stall information (psi.h), as
+ * Linux's io_schedule marks one.
  *
  * The caller sleeps on a queue on its own stack, as `submit_bio_wait`
  * declares its completion on its stack (block/bio.c:1471-1478), so that
@@ -612,14 +616,17 @@ static void req_wait(struct block_request *r)
 {
     wait_queue_t done;
     uint32_t flags;
+    int io;
 
     wait_queue_init(&done);
     flags = pool_lock();
     r->waiter = &done;
     pool_unlock(flags);
+    io = psi_io_enter();
     while (!req_done(r)) {
         wq_wait_event_nointr(&done, req_done, r);
     }
+    psi_io_leave(io);
     flags = pool_lock();
     r->waiter = NULL;
     pool_unlock(flags);

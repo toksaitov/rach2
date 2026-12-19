@@ -98,9 +98,9 @@ static uint32_t _clock;
  * (`frame_make_anon`), and it takes no other. */
 static struct spinlock lru_lock = SPINLOCK_INIT_NAMED("lru_lock");
 
-static uint32_t lru_shrinker_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep);
+static uint32_t lru_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_control *sc);
 
-static struct mem_shrinker _shrinker = {lru_shrinker_shrink, NULL};
+static struct mem_shrinker _shrinker = MEM_SHRINKER_INIT("lru", NULL, lru_shrinker_scan, NULL);
 
 /** Make the shadow table, two slots for each frame up to LRU_SHADOWS_MOST,
  * since a page evicted later takes the slot of any it hashes with, or none
@@ -253,6 +253,7 @@ void lru_del(uintptr_t phys)
         unlink(f, l);
     }
     _state[f] = 0; /* a scan's frame too: its put back finds it gone */
+    _events.unmapped++;
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
@@ -370,20 +371,46 @@ static size_t workingset_size(int anon)
     return n;
 }
 
-void lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
+/** Whether the eviction a shadow's `value` records is recent: no more
+ * evictions and activations since than the working set holds. The lock is
+ * held. */
+static int shadow_recent(uint32_t value)
+{
+    uint32_t distance = (_clock - (value >> SHADOW_CLOCK)) & (0xFFFFFFFFu >> SHADOW_CLOCK);
+
+    return distance <= workingset_size((value & LRU_SHADOW_ANON) != 0);
+}
+
+int lru_refault_recent(uint32_t a, uint32_t b)
 {
     struct lru_shadow *e;
-    uint32_t key, flags, value, distance, f = frame_of(phys);
-    int anon;
+    uint32_t key, flags;
+    int recent;
 
     if (!_shadows) {
-        return;
+        return 0;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    e = shadow_slot(a, b, &key);
+    recent = e->key == key && shadow_recent(e->value);
+    spin_unlock_irqrestore(&lru_lock, flags);
+    return recent;
+}
+
+int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
+{
+    struct lru_shadow *e;
+    uint32_t key, flags, value, f = frame_of(phys);
+    int anon, recent;
+
+    if (!_shadows) {
+        return 0;
     }
     flags = spin_lock_irqsave(&lru_lock);
     e = shadow_slot(a, b, &key);
     if (e->key != key) {
         spin_unlock_irqrestore(&lru_lock, flags);
-        return;
+        return 0;
     }
     value = e->value;
     e->key = 0;
@@ -393,8 +420,8 @@ void lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
     } else {
         _events.refault_file++;
     }
-    distance = (_clock - (value >> SHADOW_CLOCK)) & (0xFFFFFFFFu >> SHADOW_CLOCK);
-    if (distance <= workingset_size(anon)) {
+    recent = shadow_recent(value);
+    if (recent) {
         _clock++;
         if (anon) {
             _events.activate_anon++;
@@ -419,6 +446,7 @@ void lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
         }
     }
     spin_unlock_irqrestore(&lru_lock, flags);
+    return recent;
 }
 
 /** Take the frame at the tail of list `l` off it for a scan, marked taken,
@@ -517,9 +545,9 @@ static size_t list_size(int l)
  * Scan up to `nr` pages from the tail of the active list of the kind `anon`,
  * as Linux's shrink_active_list: each one's accessed bits are cleared, and
  * it goes to the inactive list unless it is referenced executable text of a
- * file, which goes round the active list again.
+ * file, which goes round the active list again. Returns the pages scanned.
  */
-static void shrink_active(int anon, uint32_t nr)
+static uint32_t shrink_active(int anon, uint32_t nr)
 {
     int l = anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE;
     uint32_t i, deactivated = 0;
@@ -540,15 +568,18 @@ static void shrink_active(int anon, uint32_t nr)
     }
     count(&_events.refill, i);
     count(&_events.deactivate, deactivated);
+    return i;
 }
 
 /**
  * Scan up to `nr` pages from the tail of the inactive list of the kind
  * `anon`, reclaiming those no entry reached since the last look, until
  * `want` frames have come back, as Linux's shrink_inactive_list with
- * folio_check_references: returns the frames freed.
+ * folio_check_references: returns the frames freed and adds the pages
+ * scanned to `*seen`. A page of a group within its memory.low goes round
+ * the list again (`mem_frame_protected`).
  */
-static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want)
+static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want, uint32_t *seen)
 {
     int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
     uint32_t i, freed = 0, activated = 0;
@@ -570,6 +601,10 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want)
             } else {
                 put_back(f, TO_INACTIVE, 1);
             }
+            continue;
+        }
+        if (mem_frame_protected(phys)) {
+            put_back(f, TO_INACTIVE, 0);
             continue;
         }
         rc = anon ? (_anon_reclaim ? _anon_reclaim(phys, &gone) : RMAP_KEEP)
@@ -598,6 +633,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want)
     count(anon ? &_events.scan_anon : &_events.scan_file, i);
     count(anon ? &_events.steal_anon : &_events.steal_file, freed);
     count(&_events.activate, activated);
+    *seen += i;
     return freed;
 }
 
@@ -619,27 +655,36 @@ static void rescue(void)
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
-/** Age the lists of the kind `anon` and reclaim up to `want` frames from
- * its inactive list: the frames freed. */
-static uint32_t shrink_kind(int anon, uint32_t want)
+/** The lesser of `n` and what is left of the budget `scan` once `seen`
+ * pages were looked at. */
+static uint32_t budget(uint32_t n, uint32_t scan, uint32_t seen)
 {
-    uint32_t nr = want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u;
+    return seen >= scan ? 0 : n < scan - seen ? n : scan - seen;
+}
+
+/** Age the lists of the kind `anon` and reclaim up to `want` frames from
+ * its inactive list, looking at no more than what the budget `scan` has
+ * left past `*seen`, to which it adds the pages looked at: the frames
+ * freed. */
+static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *seen)
+{
+    uint32_t nr = budget(want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u, scan, *seen);
     size_t have;
 
     if (inactive_low(anon)) {
-        shrink_active(anon, nr);
+        *seen += shrink_active(anon, nr);
     }
-    nr = want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u;
+    nr = budget(want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u, scan, *seen);
     have = list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
     if (nr > have) {
         nr = (uint32_t)have;
     }
-    return shrink_inactive(anon, nr, want);
+    return shrink_inactive(anon, nr, want, seen);
 }
 
-uint32_t lru_shrink(uint32_t want)
+uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)
 {
-    uint32_t freed = 0, file_want = want;
+    uint32_t freed = 0, file_want = want, seen = 0;
 
     if (!_state || !current_proc || want == 0) {
         return 0;
@@ -650,26 +695,28 @@ uint32_t lru_shrink(uint32_t want)
         file_want = want - (uint32_t)(((uint64_t)want * (uint32_t)vm_swappiness) / 200u);
     }
     if (file_want) {
-        freed = shrink_kind(0, file_want);
+        freed = shrink_kind(0, file_want, scan, &seen);
     }
     if (_anon_reclaim && freed < want) {
-        freed += shrink_kind(1, want - freed);
+        freed += shrink_kind(1, want - freed, scan, &seen);
     }
     if (freed < want && file_want < want) {
-        freed += shrink_kind(0, want - freed);
+        freed += shrink_kind(0, want - freed, scan, &seen);
     }
     if (freed < want) {
         rescue();
     }
+    *scanned += seen;
     return freed;
 }
 
-/** `lru_shrink` as reclaim's shrinker, which may run inside a fault. */
-static uint32_t lru_shrinker_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
+/** `lru_shrink` as reclaim's shrinker, which may run inside a fault. Its
+ * lists turn as it scans them, so a second pass looks at other pages. */
+static uint32_t lru_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
     (void)s;
-    (void)may_sleep;
-    return lru_shrink(want);
+    sc->same = 0;
+    return lru_shrink(sc->want, sc->scan, &sc->scanned);
 }
 
 void lru_counts(struct lru_counts *c)

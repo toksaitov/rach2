@@ -43,6 +43,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
 #include "../lib/ksignal.h"
+#include "../mm/psi.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/pressure.h"
@@ -182,6 +183,11 @@ static uint64_t stat_hits, stat_fills, stat_waits;
  * bound. */
 static uint64_t stat_visits;
 
+/* `bcache_changes`: buffers made, let go by their holders or written
+ * clean, under `cache_spin` or `wb_lock`; a lost update of the racy count
+ * only delays reclaim's next look. */
+static uint64_t stat_ready;
+
 /** The most buffers the cache makes: half of what the caches together may
  * hold under pressure, and never fewer than the floor, since a file system
  * holds up to four at once and a write of one may take one more. Each
@@ -305,6 +311,7 @@ static struct bbuf *buffer_new(void)
         return 0;
     }
     b->holder = -1;
+    stat_ready++;
     wait_queue_init(&b->wq);
     b->prev = 0;
     b->next = bufs;
@@ -664,6 +671,7 @@ static void set_clean(struct bbuf *b)
     }
     lockdep_assert_held(&wb_lock);
     b->dirty = 0;
+    stat_ready++;
     b->owner = 0;
     b->level = 0;
     b->dirtied = 0;
@@ -950,6 +958,7 @@ static void unhold(struct bbuf *b)
     b->hold_next = 0;
     b->holder = -1;
     b->releases++;
+    stat_ready++;
 }
 
 /**
@@ -1127,10 +1136,11 @@ static int busy_gone_or_killed(void *arg)
  * SIGKILL is pending, and drop its waiter pin. No cache spinlock is held.
  * Give up `wb_lock` while sleeping, and take it again afterwards when the
  * caller held it. The caller must look up its block again, since another
- * holder may already have reused the buffer. */
+ * holder may already have reused the buffer. The sleep is a wait for a
+ * disk (mm/psi.h), as Linux's __wait_on_buffer sleeps in io_schedule. */
 static void wait_release(struct buffer_wait *wait, int killable)
 {
-    int held = wb_out();
+    int held = wb_out(), io = psi_io_enter();
     uint32_t flags;
     int done;
 
@@ -1139,6 +1149,7 @@ static void wait_release(struct buffer_wait *wait, int killable)
     } else {
         (void)wq_wait_event_nointr(&wait->buf->wq, busy_gone, wait);
     }
+    psi_io_leave(io);
     flags = cache_lock();
     wait->buf->waiters--;
     done = version_done(wait->buf);
@@ -5561,20 +5572,37 @@ static int shrink_written(struct bbuf *b, int wrote)
  */
 uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written)
 {
-    struct bbuf **link = &empties;
-    struct bbuf *b, *next, *at = 0, *reap = 0;
-    uint32_t got = 0, flags, n = 0;
-    int budget = (int)nbufs * 2;
+    uint32_t scanned = 0;
 
-    flags = cache_lock();
-    while (got < want && *link) {
+    return bcache_scan(want, 0xFFFFFFFFu, can_write, written, &scanned);
+}
+
+uint64_t bcache_changes(void)
+{
+    return stat_ready;
+}
+
+/** The walk of the empties for `bcache_scan`: frees empty buffers nobody
+ * holds or waits for until `*got` reaches `want` or `*seen` reaches `scan`,
+ * adding to both and putting the buffers on `*reap`. `cache_spin` is held,
+ * and let go every WALK_BATCH buffers (`walk_pause`); returns the flags it
+ * was taken again with. */
+static uint32_t scan_empties(uint32_t want, uint32_t scan, uint32_t *got, uint32_t *seen,
+                             struct bbuf **reap, uint32_t flags)
+{
+    struct bbuf **link = &empties;
+    struct bbuf *b, *at = 0;
+    uint32_t n = 0;
+
+    while (*got < want && *link && *seen < scan) {
         if (++n % WALK_BATCH == 0) {
-            flags = walk_pause(at, &reap, flags);
+            flags = walk_pause(at, reap, flags);
             link = at ? &at->empty_next : &empties;
             continue;
         }
         b = *link;
         stat_visits++;
+        (*seen)++;
         if (b->holder != -1 || b->waiters > 0) {
             at = b;
             link = &b->empty_next;
@@ -5583,29 +5611,49 @@ uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written)
         *link = b->empty_next;
         b->empty_next = 0;
         nempties--;
-        buffer_unlink(b, &reap);
-        got++;
+        buffer_unlink(b, reap);
+        (*got)++;
     }
-    n = 0;
-    for (b = lru_head; b && got < want; b = next) {
+    return flags;
+}
+
+/** The walk of the release order for `bcache_scan`, oldest first: frees
+ * clean buffers nobody holds or waits for, as `scan_empties` frees the
+ * empties. It ends where the buffer it goes on from left the order while
+ * `cache_spin` was let go. */
+static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t *seen,
+                           struct bbuf **reap, uint32_t flags)
+{
+    struct bbuf *b, *next;
+    uint32_t n = 0;
+
+    for (b = lru_head; b && *got < want && *seen < scan; b = next) {
         next = b->lru_next;
         stat_visits++;
+        (*seen)++;
         if (!b->dirty && b->holder == -1 && b->waiters == 0) {
-            buffer_unlink(b, &reap);
-            got++;
+            buffer_unlink(b, reap);
+            (*got)++;
         }
         if (++n % WALK_BATCH == 0 && next) {
-            flags = walk_pause(next, &reap, flags);
+            flags = walk_pause(next, reap, flags);
             if (!on_lru(next)) {
                 break;
             }
         }
     }
-    cache_unlock(flags);
-    buffers_reap(&reap);
-    if (!can_write || got >= want) {
-        return got;
-    }
+    return flags;
+}
+
+/** The writing pass of `bcache_scan`: writes the dirty buffers back and
+ * frees them until `want` came back or `budget` writes were made. Returns
+ * the buffers freed and adds them to `*written`. Called without
+ * `cache_spin`; takes `wb_lock`. */
+static uint32_t scan_dirty(uint32_t want, int budget, uint32_t *written)
+{
+    struct bbuf *b;
+    uint32_t got = 0, flags;
+
     wb_take();
     while (got < want && budget-- > 0) {
         flags = cache_lock();
@@ -5624,6 +5672,36 @@ uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written)
         }
     }
     wb_give();
+    return got;
+}
+
+/* The walks count each buffer they look at against `scan`, and the writing
+ * pass, whose walks `shrink_dirty` makes, adds what they looked at by the
+ * visits counted meanwhile; under a budget it makes no more writes than
+ * the buffers still wanted. */
+uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                     uint32_t *scanned)
+{
+    struct bbuf *reap = 0;
+    uint32_t got = 0, flags, seen = 0;
+    int budget = (int)nbufs * 2;
+    uint64_t visits;
+
+    flags = cache_lock();
+    flags = scan_empties(want, scan, &got, &seen, &reap, flags);
+    flags = scan_clean(want, scan, &got, &seen, &reap, flags);
+    cache_unlock(flags);
+    buffers_reap(&reap);
+    *scanned += seen;
+    if (!can_write || got >= want || seen >= scan) {
+        return got;
+    }
+    if (scan != 0xFFFFFFFFu && budget > (int)(want - got)) {
+        budget = (int)(want - got);
+    }
+    visits = stat_visits;
+    got += scan_dirty(want - got, budget, written);
+    *scanned += (uint32_t)(stat_visits - visits);
     return got;
 }
 

@@ -954,7 +954,7 @@ static uint32_t cache_shrink(struct mem_shrinker *s, uint32_t want, int may_slee
     return freed;
 }
 
-static struct mem_shrinker cache_shrinker = {cache_shrink, NULL};
+static struct mem_shrinker cache_shrinker = MEM_SHRINKER_INIT("fuse", cache_shrink, NULL, NULL);
 
 void fuse_cache_register(void)
 {

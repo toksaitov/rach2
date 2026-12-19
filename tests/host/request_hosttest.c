@@ -2,6 +2,7 @@
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/psi_none.c
  */
 
 #ifndef REQUEST_SOURCE

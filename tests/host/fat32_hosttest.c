@@ -18,6 +18,7 @@
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/psi_none.c
  * host-first: its interruption matrices walk every write and barrier
  *
  * The volumes are mkfatfixture's, built here on first use the way the bootctl

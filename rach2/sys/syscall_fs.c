@@ -10235,7 +10235,8 @@ static int synth_kind_is_dir(int kind)
            kind == VNODE_PROC_NET_STAT_DIR || kind == VNODE_PROC_NS_DIR ||
            kind == VNODE_PROC_FDINFO_DIR || kind == VNODE_DEV_SUBDIR ||
            kind == VNODE_PROC_IRQ_DIR || kind == VNODE_PROC_ACPI_DIR || kind == VNODE_PROC_FS_DIR ||
-           kind == VNODE_PROC_ASOUND_DIR || kind == VNODE_PROC_BUS_DIR;
+           kind == VNODE_PROC_ASOUND_DIR || kind == VNODE_PROC_BUS_DIR ||
+           kind == VNODE_PROC_PRESSURE_DIR;
 }
 
 /** The entry root made under /dev (devtree.h) that the descriptor `e` is
@@ -11861,6 +11862,8 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         return 0;
     case VNODE_PROC_FS_DIR:
         return synth_proc_dir_stat(kst, procfs_ino_fsdir());
+    case VNODE_PROC_PRESSURE_DIR:
+        return synth_proc_dir_stat(kst, procfs_ino_pressure(-1));
     case VNODE_PROC_ASOUND_DIR:
     case VNODE_PROC_ASOUND:
     case VNODE_PROC_BUS_DIR:
@@ -23495,6 +23498,7 @@ static const struct {
                           {"irq", procfs_ino_irqdir, DT_DIR},
                           {"acpi", procfs_ino_acpidir, DT_DIR},
                           {"fs", procfs_ino_fsdir, DT_DIR},
+                          {"pressure", procfs_ino_pressuredir, DT_DIR},
                           {"asound", procfs_ino_asounddir, DT_DIR},
                           {"bus", procfs_ino_busdir, DT_DIR},
                           {"sys", procfs_ino_sysdir, DT_DIR},
@@ -23565,6 +23569,12 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
     if (sd->kind == VNODE_PROC_FS_DIR) {
         return synth_entry(n == 0 ? "lockwait" : NULL, procfs_ino_lockwait(), DT_REG, name, ino,
                            dtype);
+    }
+    if (sd->kind == VNODE_PROC_PRESSURE_DIR) {
+        static const char *const names[] = {"io", "memory", "cpu"};
+
+        return synth_entry(n >= 0 && n < 3 ? names[n] : NULL, procfs_ino_pressure(n), DT_REG, name,
+                           ino, dtype);
     }
     if (sd->kind == VNODE_PROC_ASOUND_DIR) {
         return synth_asound_dirent(sd->pid, n, name, ino, dtype);
@@ -23646,6 +23656,7 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
     case VNODE_PROC_IRQ_DIR:
     case VNODE_PROC_ACPI_DIR:
     case VNODE_PROC_FS_DIR:
+    case VNODE_PROC_PRESSURE_DIR:
     case VNODE_PROC_ASOUND_DIR:
     case VNODE_PROC_BUS_DIR:
         return synth_small_proc_dirent(sd, n, name, ino, dtype);

@@ -36,7 +36,10 @@ static const struct {
                                         {"cgroup.events", 0444, 1},
                                         {"cgroup.kill", 0200, 1},
                                         {"cgroup.stat", 0444, 0},
-                                        {"cpu.stat", 0444, 0}};
+                                        {"cpu.stat", 0444, 0},
+                                        {"io.pressure", 0444, 0},
+                                        {"memory.pressure", 0444, 0},
+                                        {"cpu.pressure", 0444, 0}};
 
 static struct vfs_ops cg2_ops;
 static int nsdelegate;

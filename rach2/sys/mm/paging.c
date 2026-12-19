@@ -1724,7 +1724,7 @@ static uint32_t huge_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep
     return got >= want ? got : got + huge_shrink_underused(want - got);
 }
 
-static struct mem_shrinker _huge_shrinker = {huge_shrink, NULL};
+static struct mem_shrinker _huge_shrinker = MEM_SHRINKER_INIT("huge", huge_shrink, NULL, NULL);
 
 /**
  * Back the 2 MiB around the missing page `addr` of the anonymous region
@@ -4156,6 +4156,13 @@ int paging_charge_start(void)
     return 0;
 }
 
+int paging_frame_group(uintptr_t phys)
+{
+    uintptr_t frame = phys / PAGE_SIZE;
+
+    return _frame_charge && frame < _frames_number ? _frame_charge[frame] : 0;
+}
+
 int paging_frames_exhausted(void)
 {
     uint32_t flags = spin_lock_irqsave(&frame_lock);
@@ -5244,13 +5251,19 @@ int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags,
  */
 uintptr_t alloc_user_frame(void)
 {
+    static uint32_t refusals;
     uintptr_t frame;
     uint32_t flags;
     int charge;
 
     if (!mem_may_take(1)) {
-        klog(KLOG_WARN, "vm", "user page: refused: the free frames are the reserve's, pid %d",
-             current_proc ? (int)current_proc->pid : 0);
+        /* One line for every 256 refusals, which a process held at the
+         * reserve would otherwise write at every retry of its fault. */
+        if ((refusals++ & 255u) == 0) {
+            klog(KLOG_WARN, "vm",
+                 "user page: refused: the free frames are the reserve's, pid %d, refusal %d",
+                 current_proc ? (int)current_proc->pid : 0, (int)refusals);
+        }
         if (current_proc) {
             current_proc->frame_refused = 1;
         }

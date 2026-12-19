@@ -1852,6 +1852,12 @@ static void sched_out_rows(void)
 void smp_service(void)
 {}
 
+/** One processor. */
+int smp_cpu_count(void)
+{
+    return 1;
+}
+
 /** Store `value` at `p` and return what was there: one thread. */
 unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
 {

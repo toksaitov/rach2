@@ -16,6 +16,7 @@
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/psi_none.c
  * host-first: its interruption matrices run for minutes
  *
  * The builder is compiled and run on every run, in the test's own fixture

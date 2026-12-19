@@ -140,7 +140,6 @@ rach2/sys/fs/fat32name.c:fat32_name_short complexity 26 a parser over an externa
 rach2/sys/fs/fatcommon.c:fat_name_units complexity 29 a parser over an external format, one check per field in the format's order
 
 
-rach2/sys/fs/procfs.c:procfs_gen_text complexity 35 a dispatcher, one arm per command, read as a table
 
 rach2/sys/fs/synthfs.c:synth_classify_pid complexity 26 a dispatcher, one arm per command, read as a table
 rach2/sys/fs/synthfs.c:synth_sys_path complexity 30 a dispatcher, one arm per command, read as a table

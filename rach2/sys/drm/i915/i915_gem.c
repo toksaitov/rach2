@@ -1723,6 +1723,9 @@ int32_t i915_gem_madvise_ioctl(struct drm_device *dev, void *data, struct drm_fi
      * (i915_gem.c:1049-1099), which the shrinker tries before it purges. */
     dma_resv_lock(obj->base.resv);
     if (obj->madv != __I915_MADV_PURGED) {
+        if (args->madv == I915_MADV_DONTNEED && obj->madv != I915_MADV_DONTNEED) {
+            i915->gem.shrinker.madvised++;
+        }
         obj->madv = (uint8_t)args->madv;
     }
     purge = obj->madv == I915_MADV_DONTNEED && !i915_gem_object_has_pages(obj) &&

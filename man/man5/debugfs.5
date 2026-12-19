@@ -781,6 +781,24 @@ and group, the running one marked
 Times print as Linux's
 .Fn SPLIT_NS ,
 milliseconds with six decimals.
+.It Pa reclaim
+Mode 0444; a Rach2 file with no Linux counterpart.
+What reclaim has asked of each source of frames since boot, after a
+header line, one line for each:
+.Ql SOURCE CALLS SCANNED FREED WRITTEN FRUITLESS SKIPPED TIME_US ,
+where SOURCE is
+.Ql bcache ,
+.Ql filecache ,
+.Ql pagecache
+or the name of a registered shrinker, such as
+.Ql lru
+or
+.Ql i915 ;
+CALLS the passes made; SCANNED the entries looked at; FREED the frames
+given back; WRITTEN the dirty entries written back; FRUITLESS the passes
+that gave nothing; SKIPPED the passes not made because the source had
+not changed since a pass that gave nothing; and TIME_US the microseconds
+spent in its passes.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,

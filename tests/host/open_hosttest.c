@@ -14,6 +14,7 @@
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/fsize_none.c
  * host-deps: tests/host/compat/swap_none.c tests/host/compat/reclaim_none.c
+ * host-deps: tests/host/compat/psi_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:
@@ -1267,6 +1268,14 @@ int filecache_read(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys)
     return 0;
 }
 
+/** No refault: no row reads an evicted page back. */
+int filecache_refault(const struct fd_entry *e, uint32_t pgoff)
+{
+    (void)e;
+    (void)pgoff;
+    return 0;
+}
+
 /** No change counted. */
 uint32_t filecache_epoch(struct vfs_mount *mnt, void *node)
 {
@@ -2141,6 +2150,13 @@ NO_PROC_INO(procfs_ino_acpidir)
 NO_PROC_INO(procfs_ino_acpicall)
 NO_PROC_INO(procfs_ino_fsdir)
 NO_PROC_INO(procfs_ino_lockwait)
+
+/** No /proc/pressure file is present in the open model. */
+uint32_t procfs_ino_pressure(int res)
+{
+    (void)res;
+    return 0;
+}
 
 /** No message interrupt is present in the open model. */
 int procfs_irq_exists(int vector)

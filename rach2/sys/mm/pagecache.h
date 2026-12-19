@@ -73,6 +73,10 @@ uint32_t pc_shrink(uint32_t want, int can_write, uint32_t *written);
 /** Frames the cache holds now. */
 uint32_t pc_resident(void);
 
+/** A count that moves whenever a page may have become one `pc_shrink`
+ * can free: a frame taken, a pin let go or a page cleaned. */
+uint32_t pc_changes(void);
+
 /**
  * Point the cache at a backing store of `fs_size` bytes and start it again
  * empty. This is a remount: every page a previous backing had is dropped

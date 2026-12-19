@@ -18,6 +18,9 @@ enum cg2_file {
     CG2_KILL,
     CG2_STAT,
     CG2_CPU_STAT,
+    CG2_IO_PRESSURE,
+    CG2_MEM_PRESSURE,
+    CG2_CPU_PRESSURE,
     CG2_CONTROLLER_FILE
 };
 

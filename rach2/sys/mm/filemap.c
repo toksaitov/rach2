@@ -9,6 +9,7 @@
 #include "mm.h"
 #include "notify.h"
 #include "paging.h"
+#include "psi.h"
 #include "shmem.h"
 #include "usercopy.h"
 #include "../irq.h"
@@ -282,6 +283,8 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     uint32_t epoch = m->entry.ofd ? filecache_epoch(m->entry.ofd->vmnt, m->entry.ofd->vnode) : 0;
     uint8_t *page;
     int32_t got;
+    int stall;
+    unsigned long pflags;
 
     if (filecache_read(&m->entry, pgoff, phys)) {
         return 0;
@@ -290,7 +293,14 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     if (!page) {
         return -1;
     }
+    stall = filecache_refault(&m->entry, pgoff);
+    if (stall) {
+        psi_memstall_enter(&pflags);
+    }
     got = filemap_read(m, page, pgoff);
+    if (stall) {
+        psi_memstall_leave(&pflags);
+    }
     if (got >= 0 && got < (int32_t)PAGE_SIZE) {
         k_memset(page + got, 0, PAGE_SIZE - (uint32_t)got);
     }
@@ -1215,7 +1225,8 @@ static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
     struct vfs_stat st;
     uint32_t epoch = 0;
     int32_t got = PAGE_SIZE;
-    int rc = 0, cached, share;
+    int rc = 0, cached, share, stall;
+    unsigned long pflags;
 
     file.mnt = m->entry.ofd->vmnt;
     file.node = m->entry.ofd->vnode;
@@ -1242,9 +1253,16 @@ static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
             if (m->ds->misses < DISK_MISSES_MOST) {
                 m->ds->misses++;
             }
+            stall = filecache_refault(&m->entry, pgoff);
+            if (stall) {
+                psi_memstall_enter(&pflags);
+            }
             got = share && m->ds->misses <= DISK_LOTS_MISSED && filecache_keeps(&m->entry)
                       ? disk_read_around(m, pgoff, st.size, phys, epoch)
                       : disk_read_page(m, pgoff, *phys);
+            if (stall) {
+                psi_memstall_leave(&pflags);
+            }
         }
         if (got < 0) {
             free_frame(*phys);

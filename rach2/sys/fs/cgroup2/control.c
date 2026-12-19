@@ -6,6 +6,7 @@
 #include "../krffs.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstd.h"
+#include "../../mm/psi.h"
 #include "../../proc/controllers/controllers.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
@@ -127,6 +128,7 @@ int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count
     struct read_text out;
     uint32_t periods, throttled;
     uint64_t throttled_usec;
+    char pressure[PSI_TEXT_MAX];
 
     out.buf = buf;
     out.left = count;
@@ -169,6 +171,14 @@ int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count
             text_num(&out, throttled_usec);
             text_put(&out, "nr_bursts 0\nburst_usec 0\n"); /* no cpu.max.burst */
         }
+        break;
+    case CG2_IO_PRESSURE:
+    case CG2_MEM_PRESSURE:
+    case CG2_CPU_PRESSURE:
+        /* PSI_IO, PSI_MEM and PSI_CPU in the files' order. */
+        (void)psi_text(group->parent ? group->psi : NULL, (int)(node->file - CG2_IO_PRESSURE),
+                       pressure);
+        text_put(&out, pressure);
         break;
     default:
         return -EINVAL;

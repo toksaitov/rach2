@@ -133,6 +133,47 @@ void free_frame(uintptr_t phys)
     (void)frame_unref(phys);
 }
 
+/** The watermarks the rows' table was sized for: the cache takes a new
+ * frame while a quarter of the frames are free, and reuses its oldest while
+ * a sixteenth are. */
+size_t mem_wmark_min(void)
+{
+    return FRAMES / 16u;
+}
+
+size_t mem_wmark_high(void)
+{
+    return FRAMES / 4u - 1u;
+}
+
+/** No frame is within a group's memory.low in these rows. */
+int mem_frame_protected(uintptr_t phys)
+{
+    (void)phys;
+    return 0;
+}
+
+/** Pressure stall information is not the rows' concern. */
+void psi_memstall_enter(unsigned long *pflags)
+{
+    *pflags = 1;
+}
+
+void psi_memstall_leave(unsigned long *pflags)
+{
+    (void)pflags;
+}
+
+int psi_io_enter(void)
+{
+    return 1;
+}
+
+void psi_io_leave(int token)
+{
+    (void)token;
+}
+
 /** The frames of the table. */
 size_t frame_total_count(void)
 {
@@ -431,11 +472,19 @@ void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
     (void)bits;
 }
 
-void lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
+int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
 {
     (void)a;
     (void)b;
     (void)phys;
+    return 0;
+}
+
+int lru_refault_recent(uint32_t a, uint32_t b)
+{
+    (void)a;
+    (void)b;
+    return 0;
 }
 
 static void (*give_way_hook)(void);
