@@ -571,8 +571,12 @@ do_stall()
     victim=$(echo "$kills" | head -n 1)
     vpid=$(echo "$victim" | cut -d' ' -f2)
     after=$(echo "$victim" | awk -v t="$t0" '{ printf "%.1f", $1 - t }')
-    swap_at=$(awk -v d="$(echo "$deaths" | head -n 1 | sed 's/.* at \([0-9]*\) s$/\1/')" '
-        /load: at [0-9]+ s:/ { s = $4 + 0; if (s < d || !d) last = $0 }
+    # SwapFree at the last reading before the death, the fill's own as
+    # second 0, or the first after it for a death while filling.
+    swap_at=$(awk -v d="$(echo "$deaths" | head -n 1 | sed -n 's/.* at \([0-9]*\) s$/\1/p')" '
+        /load: filled:/ { s = 0 }
+        /load: at [0-9]+ s:/ { s = $4 + 0 }
+        /load: (filled|at [0-9]+ s):/ { if (d == "" || s < d + 0 || last == "") last = $0 }
         END { n = split(last, w, " "); print w[n - 1] + 0 }' "$DIR/stall.out")
     why=''
     [ -n "$deaths" ] || why="no worker died"
