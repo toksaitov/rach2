@@ -729,10 +729,19 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     return got;
 }
 
-/** Log a reclaim that gave `got` frames back, `written` of them written
- * back, from `before` free: at most 10 such lines in 5 seconds, with the
- * count of those held back on the next. */
-static void reclaim_log(uint32_t got, uint32_t written, size_t before)
+/* A reclaim's log line, chosen under the big lock (`reclaim_log_due`) and
+ * written after the reclaim's hold (`reclaim_log`). */
+struct reclaim_line {
+    uint32_t got, written;
+    uint32_t held; /* the lines held back before this one */
+    size_t before;
+};
+
+/** Choose whether to log a reclaim that gave `got` frames back, `written`
+ * of them written back, from `before` free: at most 10 such lines in 5
+ * seconds, with the count of those held back on the next. Fills `line` and
+ * returns 1 when it is to be written. The caller holds the big lock. */
+static int reclaim_log_due(struct reclaim_line *line, uint32_t got, uint32_t written, size_t before)
 {
     uint64_t now = tick_count();
 
@@ -742,15 +751,43 @@ static void reclaim_log(uint32_t got, uint32_t written, size_t before)
     }
     if (log_count >= 10u) {
         log_held++;
-        return;
+        return 0;
     }
     log_count++;
+    line->got = got;
+    line->written = written;
+    line->before = before;
+    line->held = log_held;
+    log_held = 0;
+    return 1;
+}
+
+/**
+ * Write the line `reclaim_log_due` chose in a hold of the big lock apart
+ * from the reclaim's, since klog writes its consoles under the lock: on a
+ * serial console each byte is a port access, a VM exit under KVM, and the
+ * line took 20 ms and more of a kswapd hold under nested KVM. A caller that
+ * holds the lock lets it go first (`bkl_mem_break`) where its reclaim could
+ * have slept in `reclaim_throttle`; with interrupts off or in an interrupt
+ * the line goes out in the caller's hold.
+ */
+static void reclaim_log(const struct reclaim_line *line)
+{
+    int taken = !bkl_held();
+
+    if (taken) {
+        bkl_enter();
+    } else if (kirq_enabled() && !in_interrupt()) {
+        bkl_mem_break();
+    }
     klog(KLOG_INFO, "memory",
-         "reclaim: %d frames from the caches, %d written back, %ld free before", (int)got,
-         (int)written, (long)before);
-    if (log_held != 0) {
-        klog(KLOG_INFO, "memory", "reclaim: %d records held back", (int)log_held);
-        log_held = 0;
+         "reclaim: %d frames from the caches, %d written back, %ld free before", (int)line->got,
+         (int)line->written, (long)line->before);
+    if (line->held != 0) {
+        klog(KLOG_INFO, "memory", "reclaim: %d records held back", (int)line->held);
+    }
+    if (taken) {
+        bkl_exit();
     }
 }
 
@@ -779,6 +816,8 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     uint64_t *scanned = is_kswapd ? &scanned_kswapd : &scanned_direct;
     unsigned long pflags;
     const char *previous;
+    struct reclaim_line line;
+    int due = 0;
 
     psi_memstall_enter(&pflags);
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, is_kswapd ? "kswapd" : "direct");
@@ -819,13 +858,16 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
         }
     }
     if (got) {
-        reclaim_log(got, written, before);
+        due = reclaim_log_due(&line, got, written, before);
     }
     if (taken) {
         bkl_exit();
     }
     (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     psi_memstall_leave(&pflags);
+    if (due) {
+        reclaim_log(&line);
+    }
     return got;
 }
 
