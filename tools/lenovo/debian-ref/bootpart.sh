@@ -1,6 +1,10 @@
 #!/bin/sh
 # Stage and restore the Debian boot while keeping both FAT copies on the Lenovo.
 set -eu
+# Rach2's bootctl is rach2-bootctl on a root of NixOS, whose bootctl is
+# systemd's; a loop device comes from Rach2's loopctl or util-linux's losetup.
+bootctl=bootctl
+command -v rach2-bootctl > /dev/null && bootctl=rach2-bootctl
 state=/data/trial/debian-ref
 mode=$1
 stage=${2:-}
@@ -15,7 +19,7 @@ cleanup()
     rc=$?
     trap - EXIT
     if [ -n "$mounted" ]; then umount "$work/fat" || exit 1; fi
-    if [ -n "$loop" ]; then loopctl detach "$loop" || exit 1; fi
+    if [ -n "$loop" ]; then detach "$loop" || exit 1; fi
     if [ -n "$work" ]; then rm -rf "$work" || rc=1; fi
     if [ -n "$data_mounted" ]; then umount /data || rc=1; fi
     [ -n "$finished" ] || [ "$rc" -ne 0 ] || rc=1
@@ -24,6 +28,27 @@ cleanup()
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+
+# attach FILE: attach FILE to a free loop device and set loop to its node.
+attach()
+{
+    if command -v loopctl > /dev/null; then
+        loopctl attach 3 "$1"
+        loop=/dev/loop3
+    else
+        loop=$(losetup -f --show "$1")
+    fi
+}
+
+# detach NODE: detach the loop device NODE.
+detach()
+{
+    if command -v loopctl > /dev/null; then
+        loopctl detach "${1#/dev/loop}"
+    else
+        losetup -d "$1"
+    fi
+}
 
 hash()
 {
@@ -51,7 +76,7 @@ restore()
     before=$(cat "$state/before.sha256")
     [ "$(hash "$state/before.img")" = "$before" ]
     p1write "$state/before.img" "$before"
-    bootctl status
+    $bootctl status
     printf 'debian-boot: restored: %s\n' "$before"
     rm -rf "$state"
     sync
@@ -61,7 +86,7 @@ arm()
 {
     [ ! -e "$state" ] || { echo 'debian-boot: an earlier boot still needs restore' >&2; return 1; }
     [ -n "$stage" ]
-    status=$(bootctl status)
+    status=$($bootctl status)
     printf '%s\n' "$status" | grep -Fxq 'bootctl: saved_entry: candidate'
     printf '%s\n' "$status" | grep -Eq '^bootctl: next_entry: (absent|empty \(a trial was consumed\))$'
     printf '%s\n' "$status"
@@ -70,9 +95,8 @@ arm()
     [ "$(hash /dev/bootpart)" = "$before" ]
     cp "$work/before.img" "$work/debian.img"
     mkdir "$work/fat"
-    loopctl attach 3 "$work/debian.img"
-    loop=3
-    mount -t vfat /dev/loop3 "$work/fat"
+    attach "$work/debian.img"
+    mount -t vfat "$loop" "$work/fat"
     mounted=1
     modules=$work/fat/boot/grub/x86_64-efi
     mkdir -p "$modules"
@@ -82,7 +106,7 @@ arm()
     done
     umount "$work/fat"
     mounted=
-    loopctl detach "$loop"
+    detach "$loop"
     loop=
     changed=$(hash "$work/debian.img")
     [ "$(hash /dev/bootpart)" = "$before" ]
@@ -94,9 +118,9 @@ arm()
     printf 'debian-boot: before: %s\n' "$before"
     p1write "$work/debian.img" "$changed"
     printf 'debian-boot: edited: %s\n' "$changed"
-    bootctl config "$stage/boot.cfg"
-    bootctl trial recovery
-    bootctl status
+    $bootctl config "$stage/boot.cfg"
+    $bootctl trial recovery
+    $bootctl status
 }
 
 grep -Eq '(^| )rach2.slot=candidate( |$)' /proc/cmdline
