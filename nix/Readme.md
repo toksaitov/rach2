@@ -57,6 +57,8 @@ Alt+Shift or a click on the top panel's keyboard mark moves to the next keyboard
 
 On the Lenovo's system, the top panel's Wi-Fi button, before the keyboard's mark, opens the [Wi-Fi window](wifi/Readme.md#use), with which an account at the machine's own screen joins and forgets networks.
 
+The volume and mute keys change the volume that the panel shows, by labwc's bindings to `pactl`, and over the remote desktop that of the remote session. The brightness keys step the screen's brightness by a tenth, down to a twentieth, by its bindings to `brightnessctl`, which asks logind to write the level. The power button powers the machine off at once, as on the GNU root: the session's power manager, which under Wayland never sees the key, leaves it to logind, by the default `logind-handle-power-key` of its settings.
+
 The dock's launcher hints follow the session's language, with Russian where Kyrgyz is missing. Xfce keeps all translations in new launcher copies and restores them to older copies of system entries that still match their source. The order and settings of the buttons stay as the account set them.
 
 The terminal's default palette uses lighter blues for text on black. A palette chosen in the terminal's preferences takes precedence for that account.

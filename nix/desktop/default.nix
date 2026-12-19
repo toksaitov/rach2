@@ -217,19 +217,38 @@ let
   # The GNU root's labwc settings with the four workspaces named by their
   # numbers, which the panel's pager shows on its buttons: the names labwc
   # gives, Workspace 1 to Workspace 4, leave the panel no room at 1366x768.
-  # The GNU root's own rc.xml counts among the former defaults, so a home that
-  # an earlier generation gave it takes this one. A change of the GNU root's
-  # rc.xml lists the digest of this one in its rc.xml.former too.
+  # The volume and brightness keys keep labwc's own bindings, which run pactl
+  # and brightnessctl, but for the step down in brightness, which stops at a
+  # twentieth of the maximum, as the GNU root's acpid action does, since
+  # labwc's reaches 0 and turns the panel off. The GNU root's own rc.xml and
+  # this one without that binding count among the former defaults, so a home
+  # that an earlier generation gave either takes this one. A change of the GNU
+  # root's rc.xml lists the digest of this one in its rc.xml.former too.
   labwcConfig = pkgs.runCommand "rach2-xfce-labwc" { } ''
     mkdir -p $out
     sed 's|^  <desktops number="4"/>$|  <desktops number="4">\n    <names>\n      <name>1</name>\n      <name>2</name>\n      <name>3</name>\n      <name>4</name>\n    </names>\n  </desktops>|' \
-        ${defaults + "/labwc/rc.xml"} > $out/rc.xml
-    grep -q '^      <name>4</name>$' $out/rc.xml
+        ${defaults + "/labwc/rc.xml"} > named.xml
+    grep -q '^      <name>4</name>$' named.xml
+    sed 's|^  </keyboard>$|    <keybind key="XF86MonBrightnessDown">\n      <action name="Execute" command="sh -c '"'"'brightnessctl --min-value=$(($(brightnessctl max) / 20)) set 10%-'"'"'"/>\n    </keybind>\n  </keyboard>|' \
+        named.xml > $out/rc.xml
+    grep -q 'brightnessctl --min-value' $out/rc.xml
     {
         cat ${defaults + "/labwc/rc.xml.former"}
         sum=$(sha256sum < ${defaults + "/labwc/rc.xml"})
         echo "''${sum%% *} the GNU root's, with labwc's names of the workspaces"
+        sum=$(sha256sum < named.xml)
+        echo "''${sum%% *} the system's, with labwc's step down in brightness"
     } > $out/rc.xml.former
+  '';
+
+  # pactl alone, for labwc's bindings of the volume keys, which reach
+  # PipeWire's PulseAudio server at the machine and the private one over the
+  # remote desktop. PulseAudio's whole package would also start its own server
+  # at each login, by its entry in /etc/xdg/autostart.
+  pactl = pkgs.runCommand "rach2-pactl" { } ''
+    mkdir -p $out/bin $out/share/man/man1
+    ln -s ${pkgs.pulseaudio}/bin/pactl $out/bin/pactl
+    ln -s ${pkgs.pulseaudio}/share/man/man1/pactl.1.gz $out/share/man/man1/pactl.1.gz
   '';
 
   # What comes first in the session's XDG_DATA_DIRS: menu entries marked
@@ -451,6 +470,7 @@ in
 
         environment.systemPackages = [
           pkgs.adwaita-icon-theme-legacy
+          pkgs.brightnessctl
           pkgs.file-roller
           pkgs.foot
           # Without yt-dlp, which the wrapped mpv brings with 250 MB.
@@ -460,6 +480,7 @@ in
           pkgs.xdg-utils
           garcon
           keyboardMark
+          pactl
           pulsePlugin
           theme
           wallpapers
@@ -546,6 +567,17 @@ in
               <property name="general" type="empty">
                 <property name="WaylandLogoutCommand" type="string" value="true"/>
                 <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
+              </property>
+            </channel>
+          '';
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!-- logind powers the machine off at a press of the power
+                 button. The power manager takes the key from logind unless
+                 told not to, and under Wayland never sees it. -->
+            <channel name="xfce4-power-manager" version="1.0">
+              <property name="xfce4-power-manager" type="empty">
+                <property name="logind-handle-power-key" type="bool" value="true"/>
               </property>
             </channel>
           '';
