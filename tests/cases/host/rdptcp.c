@@ -31,6 +31,7 @@ static const char *const cases[] = {
     "backlog",
     "slow_link",
     "skipped_frames",
+    "round_trip_spikes",
     "suspended_acks",
     "reconnect_automatic",
     "reconnect_ordinary",

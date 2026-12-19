@@ -9,7 +9,7 @@
  * prints `rdp-relay: listening on port N` to stderr, and relays each
  * connection it accepts, one at a time, and the datagrams beside it, to
  * 127.0.0.1 at PORT, until it is killed. SIGUSR1 makes the delay five times
- * as long, as a line that fills does, and SIGUSR2 makes it DELAY-MS again.
+ * as long, as a line that fills does, and SIGUSR2 makes it as it was.
  * Each direction holds up to 4 MiB of TCP; with HOLD, in bytes, it holds no
  * more than that and keeps both sockets' receive buffers to it, so that what
  * the line cannot carry waits in the sender's socket, as behind a line with
@@ -18,6 +18,8 @@
  * Lines written to FIFO, which it makes, change the link and the datagrams'
  * part of it while it runs:
  *
+ *   delay N          make the delay N ms each way from now on, which SIGUSR1
+ *                    then makes five times as long; what waits keeps its own
  *   udp off, udp on  drop every datagram, or carry them again
  *   loss N           lose N datagrams of a thousand in each direction, by a
  *                    fixed sequence
@@ -255,7 +257,9 @@ static void commands(void)
         return;
     buf[n] = '\0';
     while ((line = strsep(&rest, "\n"))) {
-        if (strcmp(line, "udp off") == 0) {
+        if (strncmp(line, "delay ", 6) == 0) {
+            delay_ns = (uint64_t)atoi(line + 6) * 1000000ULL;
+        } else if (strcmp(line, "udp off") == 0) {
             udp_off = 1;
         } else if (strcmp(line, "udp on") == 0) {
             udp_off = 0;
@@ -385,7 +389,7 @@ static int loopback(int port, int listening)
     return fd;
 }
 
-/** SIGUSR1 and SIGUSR2: the longer delay, and the first one again. */
+/** SIGUSR1 and SIGUSR2: the longer delay, and the delay as it was. */
 static void on_delay(int sig)
 {
     longer = sig == SIGUSR1;

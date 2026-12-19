@@ -505,6 +505,47 @@ ended() {
     done
 }
 
+# Over a link of 30 ms each way, a round trip that jumps for a moment, as
+# over Wi-Fi or a tunnel, leaves the rate no lower than where it starts,
+# 2275 kbit/s for the client's 1024x768: four times, while two marks go out,
+# the link holds what enters it for 800 ms during a tenth of a second, and the
+# line then looks congested for less than half a second. A delay of 200 ms
+# each way that lasts three seconds lowers the rate.
+case_round_trip_spikes() {
+    serve || return 1
+    slow_link 30 20000 || return 1
+    set -- -e "frame 60000"
+    for y in 200 260 320 380; do
+        set -- "$@" -e "click 20 $y" -e "wait 20" -e "click 40 $y" -e "run echo delay 800 >$LINK" \
+            -e "wait 100" -e "run echo delay 30 >$LINK" -e "wait 750"
+        for x in $(seq 60 40 620); do
+            set -- "$@" -e "click $x $y" -e "wait 40"
+        done
+        set -- "$@" -e "wait 600"
+    done
+    probe spikes.log "" "$@" -e "click 660 380" -e "pixel 660 380 e03030 60000" ||
+        why "the picture did not follow through the spikes; see spikes.log" || return 1
+    ended 1 || why "the connection did not end" || return 1
+    end=$(rate 1 end)
+    [ -n "$end" ] && [ "$end" -ge 2275 ] ||
+        why "spikes of the round trip took the rate from 2275 to ${end:-none} kbit/s" || return 1
+    set -- -e "frame 60000"
+    for x in $(seq 40 40 400); do
+        set -- "$@" -e "click $x 440" -e "wait 100"
+    done
+    set -- "$@" -e "run echo delay 200 >$LINK"
+    for x in $(seq 40 40 800); do
+        set -- "$@" -e "click $x 500" -e "wait 150"
+    done
+    set -- "$@" -e "run echo delay 30 >$LINK" -e "click 840 500"
+    probe lasting.log "" "$@" -e "pixel 840 500 e03030 60000" ||
+        why "the picture did not follow through the delay; see lasting.log" || return 1
+    ended 2 || why "the connection did not end" || return 1
+    end=$(rate 2 end)
+    [ -n "$end" ] && [ "$end" -lt 2275 ] ||
+        why "a delay that lasted left the rate at ${end:-none} kbit/s" || return 1
+}
+
 # A client that suspends its frame acknowledgements, as Windows App does a
 # few seconds into a connection, still has the rate follow the link, from
 # what TCP says of it: the rate rises over the loopback while frames go, as
@@ -963,7 +1004,7 @@ case_account_nologin() {
 }
 
 ALL="login keyboard_pointer unicode layouts clipboard clipboard_ways sound microphone resize codecs widths backlog \
-slow_link skipped_frames suspended_acks reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
+slow_link skipped_frames round_trip_spikes suspended_acks reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
 certificate_trusted screen_permission udp_transports udp_declined udp_refused udp_lost_before \
 udp_lost_after udp_path_change udp_loss udp_avc_declined udp_idle udp_choice udp_mtu account_locked account_expired account_nologin"
