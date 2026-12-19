@@ -43,8 +43,8 @@
 # and who must act, is on it: `owner`, a decision of the owner's; WAIT_GO
 # below, a trial boot on the Lenovo that waits for the manager's go; WAIT_SIT,
 # a step for the owner's sitting; WAIT_BLOCK, an open blocker; WAIT_LENOVO, a
-# step on the Lenovo, labelled `lenovo`, while the Lenovo's lock is held or
-# another `lenovo` card is In progress. board.sh puts on and takes off
+# step on the Lenovo, labelled `lenovo`, while the Lenovo's lock is held.
+# board.sh puts on and takes off
 # WAIT_BLOCK and WAIT_LENOVO itself; the others are put on by a person or by
 # `release`. The Lenovo's lock is read on the machine by lenovo_lock.sh, with
 # one ssh; while it cannot be read, WAIT_LENOVO is left as it is.
@@ -65,11 +65,11 @@
 # whose wait has ended is offered before `settle` has set it Ready, so that
 # no work waits on the Status.
 # One task works the Lenovo at a time, so `next` leaves out an issue labelled
-# `lenovo` while another so labelled is In progress, whose loop takes the
-# Lenovo's lock once its session starts, and while that lock is held or
-# cannot be read; the loop then takes other work instead of waiting for the
-# machine. It reads the lock only when an open card is labelled `lenovo` and
-# none is In progress, so that a board with no step on the Lenovo costs no
+# `lenovo` while the Lenovo's lock is held or cannot be read; the loop then
+# takes other work instead of waiting for the machine. Of two loops that
+# take such cards, the one that takes the lock first runs its step, and the
+# other hands its card back. It reads the lock only when an open card is
+# labelled `lenovo`, so that a board with no step on the Lenovo costs no
 # ssh. The tasks are in the board's order,
 # whatever their milestones, so that the tasks of every open milestone are
 # one queue whose order the manager sets with `move`.
@@ -559,18 +559,18 @@ login()
 }
 
 # lenovo_busy: set `busy`, from the board read into `board`, to 1 when a step
-# on the Lenovo cannot start now, since a card labelled `lenovo` is In
-# progress or the Lenovo's lock is held, to 0 when one can, and to nothing
-# when the lock cannot be read or no open card is labelled `lenovo`, which
-# needs no answer and costs no ssh.
+# on the Lenovo cannot start now, since the Lenovo's lock is held, to 0 when
+# one can, and to nothing when the lock cannot be read or no open card is
+# labelled `lenovo`, which needs no answer and costs no ssh. The lock alone
+# decides: a card labelled `lenovo` In progress whose step is done, or not
+# yet begun, holds no lock and keeps no other step off the machine.
 lenovo_busy()
 {
     busy=
     lenovo_cards=$(printf '%s\n' "$board" | awk -F '\t' "$LIB"'
-        $4 == "OPEN" && has($5, "lenovo") { n = 1; if ($2 == "In progress") p = 1 }
-        END { print p ? "progress" : n ? "open" : "none" }')
+        $4 == "OPEN" && has($5, "lenovo") { n = 1 }
+        END { print n ? "open" : "none" }')
     case $lenovo_cards in
-        progress) busy=1; return 0 ;;
         none) return 0 ;;
     esac
     lenovo_rc=0
