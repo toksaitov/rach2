@@ -175,7 +175,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `system/module.nix` | what Rach2 and the reference share; a part that both run is imported here |
 | `system/rach2.nix` | what only Rach2 has: no Linux kernel, initrd, module loading or boot loader |
 | `system/default.nix` | the system for Rach2, `toplevel`, with `modules` to add to it |
-| `system/lenovo.nix` | what a release installs on the Lenovo: the desktop with every program of `apps/`, Docker, Tailscale, the remote desktop, pip and Wi-Fi |
+| `system/lenovo.nix` | what a release installs on the Lenovo: the desktop with every program of `apps/`, Docker, Tailscale, the remote desktop, pip, Wi-Fi and the memory settings |
 | `system/owner.nix` | who signs in to a real machine over SSH, which a release adds to it |
 | `system/installed.nix` | what `/etc/nixos` of an installed machine has |
 | `boot/default.nix` | `rach2-bootctl`, `rach2-generation`, and the program a switch runs; the SSH host keys' place |
@@ -183,11 +183,12 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `activation/` | `rach2-generation`, which keeps the records ([rach2-generation(8)](../man/man8/rach2-generation.8)), and the checks of a boot: `rach2.health.units`, `checks`, `timeout` and `restart` |
 | `immutable/` | the root in memory: `rach2.root.inMemory`, `size` and `keep` |
 | `reference/module.nix` | the reference's guest: its machine, its disk, the host's store |
-| `desktop/` | Xfce on labwc, its login window and the session of each account, the panel's mark of the keyboard layout, PipeWire, WirePlumber and the portals; `rach2.desktop.enable`, on by default, `rach2.desktop.autologin`, the account logged in at boot, and `rach2.desktop.wifi`, the Wi-Fi button on the panel at the machine, which `wifi/window.nix` sets |
+| `desktop/` | Xfce on labwc, its login window and the session of each account, the panel's mark of the keyboard layout, PipeWire, WirePlumber and the portals; `rach2.desktop.enable`, on by default, `rach2.desktop.autologin`, the account logged in at boot, and `rach2.desktop.wifi`, the Wi-Fi button on the panel at the machine, which `wifi/window.nix` sets, and `rach2.desktop.oomScoreAdjust`, the OOM killer's protection of each session's compositor and session manager, which `memory/` sets |
 | `desktop/logins.nix` | the development login over SSH and the console's passwords |
 | `locales/` | the three languages, their fonts and keyboards, `rach2-language`, and Firefox's Russian pack with `firefox.js`, which asks Firefox for the session's languages |
 | `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, `fusermount` and `fusermount3` in `/usr/bin`, and `rach2.apps` |
 | `devices/` | what the Lenovo's hardware adds: its VA-API driver |
+| `memory/` | swap on the partition labelled `swap` behind zswap, Linux's settings of reclaim, no killer in user space, and the services the OOM killer spares; `memory/reference.nix` boots them on the reference ([Readme](memory/Readme.md)) |
 | `wifi/` | wpa_supplicant on `wlan0` with the GNU root's networks, read in place from its partition, and this system's own; dhcpcd's address on whichever card has a link, the cable first; no wait for an address at boot ([Readme](wifi/Readme.md)) |
 | `wifi/window.nix` | the Wi-Fi window of `vendor/gnu/desktop` with its button and menu entry, `wifi`, and root's helper that runs it for the account at the screen ([Readme](wifi/Readme.md#the-window)) |
 | `wifi/hwsim.nix` | for the reference, Linux's simulated radios with two access points ([Readme](wifi/Readme.md#tests)) |
