@@ -8,7 +8,7 @@ the GNU root grown to 48 GiB, entry 7 a swap area labelled swap over the 16
 GiB after it, entry 6 the data partition, `Rach2 data`, with the inode count
 the Lenovo's has and a made-up home of some 3000 files, and entry 5 an ext4
 volume in Debian's place. OVMF boots it under KVM on AHCI, as the Lenovo's
-firmware does, with 8 GiB of memory.
+firmware does, with the Lenovo's 16 GiB of memory.
 
 tools/flow/release.sh then runs on it, as nix/boot/release_check.py --real
 runs it, with what a release builds: `make machine` with every agent and app,
@@ -39,7 +39,8 @@ back the same, tailscaled Running with its node key, the remote desktop,
 and the settings of nix/memory. Entries 1 to 7 must have the starts, sizes,
 types, names and GUIDs above in both tables, and entry 5 its bytes; the swap
 area must be all of entry 7, oomd and earlyoom off, logind and the bus at
--500, and no unit failed. Once 6 GiB of random bytes have pushed pages to
+-500, and no unit failed. Once a program has held as many GiB of random
+bytes as the machine has memory, which pushes pages to
 swap, a reboot must keep all of it and the swap area's label. Last, with the
 machine off, entries 3 and 6 and the root image must pass `e2fsck -fn`, read
 here.
@@ -53,10 +54,10 @@ Usage: python3 -I dev-log/92-apps/lenovo-swap/install.py [--keep] [--patient]
 
 Needs what release_check.py --real needs, KVM, OVMF in /usr/share/OVMF, and
 the tailnet that tests/system/tailscale/userspace/build_tailnet.sh builds.
-It writes some 24 GiB under TMPDIR, the 16 GiB of the GNU root among them: it
-starts only with that much free above the testing host's critical mark and
-MARGIN, and cuts the machine's power once the free space falls to the mark and
-MARGIN. It prints a line `rehearse: ...` for each step and `rehearse: result:
+It writes some 34 GiB under TMPDIR, the 16 GiB of the GNU root and the 6.4
+GiB of its archive among them: it starts only with that much free above the
+testing host's critical mark and MARGIN, and cuts the machine's power once
+the free space falls to the mark and MARGIN. It prints a line `rehearse: ...` for each step and `rehearse: result:
 pass` or `rehearse: result: fail: WHY` last. Its directory goes on a pass; on a
 failure it keeps only the files under 16 MiB, its logs and records. With
 --keep it keeps all of it.
@@ -153,9 +154,9 @@ BEFORE = """# The Lenovo's system before the memory list: no swap area and no zs
 
 # The testing host's disk is critical under 10% free or 40 GiB, as
 # tools/flow/status.sh says; the rehearsal stops 8 GiB above that, and starts
-# only with room for the 24 GiB it writes on top.
+# only with room for the 34 GiB it writes on top.
 MARGIN = 8 << 30
-NEED = 24 << 30
+NEED = 34 << 30
 
 
 def say(text):
@@ -454,7 +455,7 @@ class LenovoMachine(rc.RealMachine):
         shutil.copy(OVMF_VARS, self.work + "/vars.fd")
 
     def wiring(self):
-        return ["-machine", "q35", "-m", "8G", "-smp", "4",
+        return ["-machine", "q35", "-m", "16G", "-smp", "4",
                 "-drive", "if=pflash,format=raw,readonly=on,file=" + OVMF_CODE,
                 "-drive", "if=pflash,format=raw,file=%s/vars.fd" % self.work,
                 "-device", "virtio-vga,xres=1366,yres=768", "-device", "qemu-xhci",
@@ -657,13 +658,18 @@ def round_checks(r, kind, fallback, top, digest5):
     installcheck(r, "after", top)
     table(r, r.m.disk)
     memory(r)
-    out = ask(r, "grep pswpout /proc/vmstat; head -c 6G /dev/urandom | tail -c 6G | wc -c; "
+    # tail holds all it reads until the end: MemTotal's whole GiB, 15 of 16.
+    out = ask(r, "n=$(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo); echo gib $n; "
+                 "grep pswpout /proc/vmstat; head -c ${n}G /dev/urandom | tail -c ${n}G | wc -c; "
                  "grep pswpout /proc/vmstat; cat /proc/swaps", 1800)
+    words = out.split()
+    gib = int(words[words.index("gib") + 1]) if "gib" in words else 0
     outs = [int(l.split()[1]) for l in out.splitlines() if l.startswith("pswpout ")]
-    if len(outs) != 2 or outs[1] <= outs[0] or "6442450944" not in out.split():
-        raise Failed("6 GiB of random bytes sent nothing to swap, or did not pass: " + out)
-    say("result: 6 GiB of random bytes passed through memory, %d pages out to swap"
-        % (outs[1] - outs[0]))
+    if not gib or len(outs) != 2 or outs[1] <= outs[0] or str(gib << 30) not in words:
+        raise Failed("random bytes as many as the memory sent nothing to swap, or did not pass: "
+                     + out)
+    say("result: %d GiB of random bytes passed through memory, %d pages out to swap"
+        % (gib, outs[1] - outs[0]))
     r.reboot()
     r.wait_for("the checks passed", lambda: "recordfail: absent" in (
         r.ask("rach2-bootctl status") or ""))
