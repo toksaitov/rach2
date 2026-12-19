@@ -9,6 +9,7 @@
 #include "walkseq.h"
 #include "../lib/kirq.h"
 #include "../mm/filemap.h"
+#include "../mm/pressure.h"
 
 /* The kinds of ext2's locks, as `sleep_lock_records` lists them. */
 static struct sleep_lock_record write_record = SLEEP_LOCK_RECORD("ext2 write");
@@ -879,26 +880,56 @@ static int plan_lacks(struct ext2_mount *em, uint64_t blk)
     return !bcache_cached(em->dev, blk) || bcache_busy(em->dev, blk);
 }
 
+/** Whether the mount's device failed a write or is gone, which no wait for
+ * a buffer ends. */
+static int device_lost(const struct ext2_mount *em)
+{
+    return (em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) != 0;
+}
+
+struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc)
+{
+    struct bbuf *b;
+    int big;
+
+    for (;;) {
+        b = bcache_get_status(em->dev, blk, blank, rc);
+        if (b || *rc != -ENOMEM) {
+            return b;
+        }
+        if (device_lost(em)) {
+            *rc = -EIO;
+            return 0;
+        }
+        if (!kirq_enabled()) {
+            return 0;
+        }
+        if (current_proc && !current_proc->reclaiming) {
+            big = ext2_big_enter();
+            mem_balance();
+            ext2_big_exit(big);
+        }
+        sched_give_way();
+    }
+}
+
 /**
- * Cache block `blk` of the volume, held, as `bcache_get` gives it. While the
- * caller plans (`ext2_plan_begin`), a block the cache lacks or another holds
- * is not waited for: NULL with `*rc` -EAGAIN and the block in the thread's
- * `fs_missed`, for it to fetch with its locks let go. NULL with -EIO for a
- * failed read. Only the read primitive calls it (`ext2_block_get`,
+ * Cache block `blk` of the volume, held, as `ext2_cache_get` gives it. While
+ * the caller plans (`ext2_plan_begin`), a block the cache lacks or another
+ * holds is not waited for: NULL with `*rc` -EAGAIN and the block in the
+ * thread's `fs_missed`, for it to fetch with its locks let go. NULL with -EIO
+ * for a failed read, or -ENOMEM for a cache with no buffer to give a caller
+ * that may not sleep. Only the read primitive calls it (`ext2_block_get`,
  * `ext2_read_bytes`).
  */
 static struct bbuf *volume_get(struct ext2_mount *em, uint64_t blk, int *rc)
 {
-    struct bbuf *b;
-
     if (planning(em) && plan_lacks(em, blk)) {
         current_proc->fs_missed = (uint32_t)blk;
         *rc = -EAGAIN;
         return 0;
     }
-    b = bcache_get(em->dev, blk);
-    *rc = b ? 0 : -EIO;
-    return b;
+    return ext2_cache_get(em, blk, 0, rc);
 }
 
 /** Whether a plan may go on to write a block it read none of: -EAGAIN with
@@ -916,18 +947,20 @@ int ext2_plan_has(struct ext2_mount *em, uint32_t blk)
 }
 
 /** Bring cache block `blk` into the cache when neither it nor the batch has
- * it, and wait until no other process holds it, sleeping on the disk; the
- * caller holds no buffer, no group's lock and not `em->batch`. A failed read is
- * left for the caller's own read to meet. */
+ * it, and wait until no other process holds it, sleeping on the disk and, for
+ * a buffer, on reclaim (`ext2_cache_get`); the caller holds no buffer, no
+ * group's lock and not `em->batch`. A failed read is left for the caller's
+ * own read to meet. */
 void ext2_volume_fetch(struct ext2_mount *em, uint64_t blk)
 {
     struct bbuf *b;
+    int rc;
 
     bcache_wait_unheld(em->dev, blk);
     if (ext2_writeback_has(em, (uint32_t)blk) || bcache_cached(em->dev, blk)) {
         return;
     }
-    b = bcache_get(em->dev, blk);
+    b = ext2_cache_get(em, blk, 0, &rc);
     if (b) {
         bcache_release(b);
     }
@@ -3054,7 +3087,10 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
  * the only read a write makes, under the kind `sync` names (`WRITE_KIND`):
  * a failed read is logged and reported as the read primitive's of that kind
  * is (`read_failed`), and -EIO. Its zone was checked by the read of the
- * same block that gave the caller what it writes. 0, or -errno.
+ * same block that gave the caller what it writes. A cache with no buffer to
+ * give is waited for (`ext2_cache_get`), so that memory short fails no
+ * write, and is -ENOMEM, unreported, only for a caller that may not sleep.
+ * 0, or -errno.
  */
 /**
  * Write through or mark dirty the held buffer `b`, just changed by
@@ -3136,11 +3172,11 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
         if (take > len) {
             take = len;
         }
-        b = take == BCACHE_BLOCK_BYTES ? bcache_get_blank(em->dev, blk) : bcache_get(em->dev, blk);
+        b = ext2_cache_get(em, blk, take == BCACHE_BLOCK_BYTES, &rc);
         if (!b) {
-            rc = take == BCACHE_BLOCK_BYTES
-                     ? -EIO
-                     : read_failed(em, kind, 0, (uint32_t)(off >> em->block_shift), -EIO);
+            if (take < BCACHE_BLOCK_BYTES) {
+                (void)read_failed(em, kind, 0, (uint32_t)(off >> em->block_shift), rc);
+            }
             break;
         }
         if (at + take > b->bytes) {

@@ -6,8 +6,6 @@
 
 #include "ext2_internal.h"
 #include "../lib/ksignal.h"
-#include "../lib/kirq.h"
-#include "../mm/pressure.h"
 
 /** Give back a write batch and every buffer page it holds; NULL is nothing. */
 void ext2_writeback_free(struct ext2_writeback *wb)
@@ -931,42 +929,6 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
     }
 }
 
-/** Take a buffer for a staged image, as Linux's __getblk_slow waits for
- * memory. Keep the batch and the group's lock across a retry, and give
- * reclaim and the holders of cache buffers a turn, with no buffer of this
- * mount held. A failed or removed device terminates a refusal with EIO;
- * with interrupts off the refusal is returned unchanged. A caller that
- * is itself reclaiming does not enter reclaim again. */
-static struct bbuf *drain_buffer(struct ext2_mount *em, uint32_t block, int *rc)
-{
-    struct bbuf *b;
-
-    for (;;) {
-        b = bcache_get_status(em->dev, block, 1, rc);
-        if (b || *rc != -ENOMEM) {
-            return b;
-        }
-        if (em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) {
-            *rc = -EIO;
-            return 0;
-        }
-        if (!kirq_enabled()) {
-            return 0;
-        }
-        if (current_proc && !current_proc->reclaiming) {
-            int big = ext2_big_enter();
-
-            mem_balance();
-            ext2_big_exit(big);
-        }
-        sched_give_way();
-        if (em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) {
-            *rc = -EIO;
-            return 0;
-        }
-    }
-}
-
 /**
  * Write the batch out, stage by stage, under `em->batch`, which the caller
  * holds and keeps: the inodes encoded into their table images, then each
@@ -991,7 +953,7 @@ static struct bbuf *drain_buffer(struct ext2_mount *em, uint32_t block, int *rc)
  * made the cache's room and waited out others' holds of the blocks
  * (`drain_enter`); so the lock waits on the disk only for what others took
  * meanwhile. Every EXT2_SERVICE_BLOCKS copies the drain offers the big lock,
- * with no buffer held: the point is the one where the next `drain_buffer`
+ * with no buffer held: the point is the one where the next `ext2_cache_get`
  * may sleep, and `em->batch` keeps the batch while others run. A cache
  * refusal waits for reclaim and retries the same image. A strict
  * mount holds the lock across its ordered writes, as its option asks: each
@@ -1048,7 +1010,7 @@ static int drain_stages(struct ext2_mount *em, struct ext2_node **held, int *hel
                     goto fail;
                 }
             }
-            b = drain_buffer(em, im->block, &rc);
+            b = ext2_cache_get(em, im->block, 1, &rc);
             if (!b) {
                 if (g != em->groups) {
                     ext2_group_unlock(em, g);

@@ -597,6 +597,16 @@ The cpu file's
 .Ql full
 line is always 0, as Linux's is for the whole system.
 systemd-oomd will not start without the three files.
+.Pp
+The manual check
+.Pa tests/musl/psimusl.c ,
+run as
+.Ql exec /musl/psimusl /dev/disk0
+on a machine of 128 MiB with no swap area on and a disk of 512 MiB that
+holds an ext2 volume, on one processor and on two, judges the memory file's
+totals, and a group's
+.Pa memory.pressure ,
+against loads whose stall each thread times for itself.
 .It Pa /proc/locks
 A line for each advisory lock held, the newest first, in Linux's form:
 .Bd -literal -offset indent

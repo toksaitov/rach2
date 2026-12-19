@@ -28,6 +28,7 @@ musl/ptymusl manual pseudo-terminal test
 musl/rngmusl manual random device test
 musl/sockfillmusl manual listening-socket call test
 musl/wsetmusl manual check of the reclaim and the refault counts of an ext2 file's mapped pages, a file past the machine's memory beside a small one kept hot
+musl/psimusl manual check of memory's pressure stall totals against Linux's definition: memory.high's penalties that the stalled thread times, alone and beside a spinner, and readers of a file past memory beside a spinner on every processor (proc(5))
 musl/swapmusl manual swap check: a partition and a swap file on ext2 past the machine's memory, through fork and swapoff (swapon(2))
 musl/swapoffmusl manual swapoff check: no room, under overcommit 2 and 0, and swapoff while processes fork, fault and exit on swapped pages (swapon(2))
 musl/swapvmamusl manual swap check: pages out of memory moved, shrunk, grown and split by mremap and made read-only, PROT_NONE and writable by mprotect, alone, shared with a child and beside a thread, on both architectures (rach2/sys/mm/Readme.md)
