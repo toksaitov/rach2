@@ -1,4 +1,4 @@
-.Dd November 23, 2026
+.Dd December 20, 2026
 .Dt DEBUGFS 5
 .Os
 .Sh NAME
@@ -360,6 +360,11 @@ each slot of the profile gives the ticks with the same eight PCs and the
 command of the first.
 A read snapshots the ring and the profile once, before rendering them.
 A write empties both; a hold already under way can be sampled again.
+A write also has every later hold read the processor's cycle
+counter where it first enters reclaim or swap work, which bounds the
+running time that
+.Pa mem_lock
+gives.
 .It Pa bkl/trace
 Mode 0600.
 The scheduler's wakes of threads off the processor, selections and
