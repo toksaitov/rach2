@@ -17,7 +17,8 @@
 # goes to DIR/console.log. reboot powers it off and boots it again on the
 # same disk, as case 4's last part needs. down powers the guest off and
 # removes DIR. Build the kernel and the image first with
-# `make ARCH=x86_64 os-real-image`, or ARCH=i686 for that architecture.
+# `make ARCH=x86_64 os-real-image`, or ARCH=i686 for that architecture;
+# KERNEL names another kernel to boot with the tree's image.
 # Under KVM the guest's processor is the host's with an invariant TSC, which
 # the big lock's measurement needs; under TCG its holds read 0. Root logs in
 # with the clone's key, krffs/rach2_demo_ed25519:
@@ -89,7 +90,7 @@ boot()
         i686) qemu=qemu-system-i386 build=$T/build ;;
         *) usage ;;
     esac
-    kernel=$build/rach2/kernel image=$build/images/os-real.krffs
+    kernel=${KERNEL:-$build/rach2/kernel} image=$build/images/os-real.krffs
     [ -f "$kernel" ] && [ -f "$image" ] || {
         echo "guest: no $kernel or $image; build them with make ARCH=$ARCH os-real-image" >&2
         exit 1
