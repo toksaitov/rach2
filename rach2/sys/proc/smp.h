@@ -207,6 +207,8 @@ struct bkl_mem_stats {
     uint64_t run_spin_us; /* the counter's time it spun for spinlocks, not in run_us */
     uint64_t spin_us;     /* the most any hold of the work spun for them */
     uint64_t over;        /* the holds whose running time reached BKL_LONG_US */
+    uint64_t run_acq_us;  /* the run hold's take: from the lock to its marks */
+    uint64_t run_mark_us; /* and the marks (`bkl_mark_hold`) */
     const char *site, *longest;
     uint32_t vector;
     int32_t nr;

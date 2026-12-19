@@ -873,7 +873,7 @@ or swap work, since boot, after a header line, one line each for
 and
 .Ql swap :
 .Bd -literal -offset indent
-work holds max_us last_site longest_site span_us vector syscall steal_us gap_us run_us run_held_us run_site run_from run_spin_us spin_us over
+work holds max_us last_site longest_site span_us vector syscall steal_us gap_us run_us run_held_us run_site run_from run_spin_us spin_us over run_acq_us run_mark_us
 .Ed
 .Pp
 HOLDS counts the holds that included the work; MAX_US is the longest
@@ -896,6 +896,8 @@ RUN_HELD_US, RUN_SITE and RUN_FROM are that hold's length and its last and
 first named sites, and RUN_SPIN_US the counter's time it spun.
 SPIN_US is the most time any such hold spun waiting for spinlocks, and
 OVER the count of holds whose running time so bounded reached 16 ms.
+RUN_ACQ_US and RUN_MARK_US split the take of RUN_US's hold: from the
+lock's exchange to the hold's marks, and the marks themselves.
 Times are microseconds, and 0 without a calibrated invariant TSC.
 .It Pa zswap/
 The counts of zswap, the pool of compressed pages in front of swap
