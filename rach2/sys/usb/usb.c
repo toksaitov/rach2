@@ -561,30 +561,36 @@ static int hcfail_at(void)
 }
 
 #ifndef RACH2_HOSTTEST
+/** Put byte `c` at offset `at` of `buf` when it is below `cap`; return the
+ * offset after it, which counts a byte that did not fit. */
+static uint32_t put_byte(char *buf, uint32_t cap, uint32_t at, char c)
+{
+    if (at < cap) {
+        buf[at] = c;
+    }
+    return at + 1u;
+}
+
 /** Append `name`, a space, `value` in decimal and a newline to `buf` of
- * `cap` bytes at `at`, as far as they fit; return the new end. */
+ * `cap` bytes at `at`, as far as they fit; return the new end, counting what
+ * did not fit, since debugfs sizes the text by a call with no buffer. */
 static uint32_t put_figure(char *buf, uint32_t cap, uint32_t at, const char *name, uint32_t value)
 {
     char digits[12];
     int n = 0;
 
-    while (*name && at < cap) {
-        buf[at++] = *name++;
+    while (*name) {
+        at = put_byte(buf, cap, at, *name++);
     }
-    if (at < cap) {
-        buf[at++] = ' ';
-    }
+    at = put_byte(buf, cap, at, ' ');
     do {
         digits[n++] = (char)('0' + value % 10u);
         value /= 10u;
     } while (value != 0);
-    while (n > 0 && at < cap) {
-        buf[at++] = digits[--n];
+    while (n > 0) {
+        at = put_byte(buf, cap, at, digits[--n]);
     }
-    if (at < cap) {
-        buf[at++] = '\n';
-    }
-    return at;
+    return put_byte(buf, cap, at, '\n');
 }
 
 /** debugfs's usb/pump: the interrupts handled and the pump's figures. */
