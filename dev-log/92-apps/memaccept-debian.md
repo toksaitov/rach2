@@ -20,4 +20,20 @@ Read from the Lenovo on 20 December, with `debugfs` and `dumpe2fs` from the inst
 
 ## Results
 
-None yet: the step waits for task 6628 and the manager's go.
+On 20 December, from the Mac, in the Debian boot of task 6590 right after its carve of entry 7, with `accept.sh run -x rdp -u - -d /var/tmp -w 900`. Setup read `kernel: linux`, Debian 13's 6.12.115+deb13.1, `/dev/sda5` at `/`, 16272964 kB of memory and entry 7 as the one swap area, 16777212 kB at priority -2, with Debian's settings as above and no killer in user space. The run took 24 minutes and exited 1, as expected: cases 2 and 5 fail on Linux by design. Case 1's loads passed; its verdict reads FAIL only because the remote desktop probe was left out, Debian having none. Every case's ping and SSH probes were answered: no ping lost and no SSH probe failed. Case 4's last part, `e2fsck -fn` on entry 5 from the installed system after the boot back, exited 0. The run's directory is `build/runs/memaccept-debian-6630` of the main checkout.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | allocstall | pgsteal kswapd, direct | Ping, longest gap | SSH, longest | OOM kills |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 workload | loads PASS | 906 s | 0.0 s, 0.0 s | 0, 0 | 0 | 0, 0 | 0.21 s | 0.19 s | none |
+| 2 stall | FAIL by design | 201 s | 54.7 s, 52.1 s | 1750403, 5017434 | 2670 | 4136288, 1312080 | 0.21 s | 2.11 s | none |
+| 3 exhaust | PASS | 182 s | 71.4 s, 70.3 s | 766, 12558383 | 14136 | 6633161, 5975740 | 0.21 s | 1.53 s | 3 |
+| 4 data | PASS | 91 s | 19.2 s, 18.9 s | 379201, 2934887 | 3819 | 1626283, 1314280 | 0.21 s | 1.12 s | none |
+| 5 lock | FAIL by design | - | - | - | - | - | 0.21 s | 0.19 s | - |
+
+* Case 1: the cycler swept its 4 GiB 58879 times and the 2 GiB in tmpfs read back with no bad page; nothing went to swap, and MemAvailable stayed at 9535592 kB or more.
+* Case 2: 23836 MiB in 4 workers, 6% of it files, ran 60 s and wrote 19863 MiB, its slowest worker touching 2627 pages in 5 s; Linux killed nothing, as it has no stall rule, and 12280144 kB of swap was still free at the end.
+* Case 3: in each of three rounds the kernel's OOM killer chose the runaway alone, `memload` holding 31744 MiB with 15.9 GB resident, 60.5 s, 60.2 s and 58.3 s after the round began. sshd and journald lived through it.
+* Case 4: 4965 MiB in five kinds read back with no bad page after two rounds out to swap and after `swapoff`, which left 47184 kB to bring in.
+* Case 5: Debian's kernel has no `mem_lock` and no big lock in `/proc/stat`. Its counts since the boot, over 1497 s: PSI some 145.3 s, full 141.4 s, pswpin 2130571, pswpout 20510704.
+
+Rach2's figures, to set beside these, are task 6628's run of the same cases on the Lenovo; it has not run yet. Its case 2 has 50% files where this one had 6%, as above.
