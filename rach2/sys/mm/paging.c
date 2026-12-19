@@ -3537,11 +3537,35 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
     return resolved;
 }
 
+/** Run the OOM retry after a refused fault has released its region lock.
+ * Use the interrupted code's interrupt state, as fault_resolve does. */
+static void fault_oom(isr_params_t *params)
+{
+    uint32_t was_in_call = current_proc->in_syscall;
+    int taken = !bkl_held();
+
+    if (taken) {
+        bkl_enter();
+    }
+    current_proc->in_syscall = 1;
+    if (FRAME_IRQ_ON(params)) {
+        arch_irq_enable();
+    }
+    mem_oom_fault();
+    arch_irq_disable();
+    current_proc->in_syscall = was_in_call;
+    if (taken) {
+        bkl_exit();
+    }
+}
+
 /**
  * Resolve a fault at `addr`, a user address of the current process, which
  * has an address space (`fault_resolve`, whose `key` and `mapped` these
  * are). Returns 1 when nothing more is to be done: the page is mapped and
- * the instruction runs again, a user's fault is to run again after its
+ * the instruction runs again, an allocation refused during a sleepable
+ * kernel copy is to run again after OOM reclaim, or a user's fault is to
+ * run again after its
  * signals (`fault_retry`), or a kernel fault in a user copy resumes at the
  * copy's fixup, which returns the bytes it left (`arch_user_copy_fixup`);
  * 0 when the fault goes on to be ended.
@@ -3553,6 +3577,12 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
     }
     if (FAULT_USER(params)) {
         return current_proc->fault_retry != 0;
+    }
+    if (current_proc->frame_refused && FRAME_IRQ_ON(params) && current_proc->irq_depth == 0) {
+        fault_oom(params);
+        if (!current_proc->tg->exiting && !current_proc->mm->oom_victim) {
+            return 1;
+        }
     }
     return arch_user_copy_fixup(params);
 }
@@ -3651,15 +3681,7 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
             bkl_enter();
         }
         if (in_user_range && current_proc->frame_refused) {
-            uint32_t was_in_call = current_proc->in_syscall;
-
-            current_proc->in_syscall = 1;
-            if (FRAME_IRQ_ON(params)) {
-                arch_irq_enable();
-            }
-            mem_oom_fault();
-            arch_irq_disable();
-            current_proc->in_syscall = was_in_call;
+            fault_oom(params);
         } else {
             fault_signal(params, fault_address, write, in_user_range && current_proc->bus_fault,
                          in_user_range ? key : -1, mapped);
