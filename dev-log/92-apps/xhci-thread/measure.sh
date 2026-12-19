@@ -1,6 +1,6 @@
 #!/bin/sh
 # measure.sh LABEL: one run of the stall load on the Lenovo with its USB
-# readers, which read the SanDisk stick with O_DIRECT and take the USB
+# readers, which stream the UVC camera (camera.pl) and take the USB
 # keyboard's presses, and bkl/trace intervals during the hold; the readings
 # go to build/tmp/6621-trial/LABEL. Stops the load at once when a session
 # other than root's or the greeter's appears on the Lenovo.
@@ -10,7 +10,6 @@ T=${T:-build/tmp/6621-trial} # holds the built stall-load
 L=$(dirname "$0")/L
 R=$T/$1
 D=/data/trial/6621
-STICK_SECTORS=120164352 # the SanDisk 3.2Gen1's 61524148224 bytes
 mkdir -p "$R" || exit 1
 
 log() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$R/steps.log"; }
@@ -27,6 +26,8 @@ stop_all()
 {
     log "stopping: $1"
     timeout 30 "$L" "[ -f $D/load.pid ] && kill -KILL -- -\$(cat $D/load.pid)"
+    sleep 2
+    timeout 60 "$L" "rmdir /sys/fs/cgroup/6621-low /sys/fs/cgroup/6621-high /sys/fs/cgroup/6621-load; rm -rf $D/load $D/load.pid"
     exit 1
 }
 
@@ -42,17 +43,15 @@ if [ "$have" != "$want" ]; then
 fi
 log "load staged, sha256 $have"
 
-# The stick by its size, read only: the load opens $D/stick.
-stick=$(timeout 30 "$L" "for d in /sys/block/*; do [ \"\$(cat \$d/size 2>/dev/null)\" = $STICK_SECTORS ] && echo \${d##*/}; done" | head -1)
-[ -n "$stick" ] || { log "refused: no disk of $STICK_SECTORS sectors"; exit 1; }
-timeout 30 "$L" "[ -b /dev/$stick ] && ln -sfn /dev/$stick $D/stick" || { log "refused: /dev/$stick is no block device"; exit 1; }
-log "stick /dev/$stick"
+# The camera, which no other program may hold: the load streams it.
+timeout 30 "$L" "[ -c /dev/video0 ] && ! fuser /dev/video0 2>/dev/null | grep -q '[0-9]'" ||
+    { log "refused: no /dev/video0, or a program holds it"; exit 1; }
 
 timeout 60 "$L" "mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
 cat /proc/cmdline; uname -a; cat /etc/rach2/release; cat /proc/meminfo /proc/swaps; df -k /data
 cat /proc/usb; ls -l /dev/input; cat /proc/interrupts; cat /proc/stat; cat /sys/kernel/debug/bkl/calls
 echo ==pump; cat /sys/kernel/debug/usb/pump; dmesg | grep -e usb -e xhci; ps -eo pid,comm | grep -w kusbd" > "$R/pre.txt" 2>&1
-grep -q 'keyboard' "$R/pre.txt" || { log "refused: /proc/usb lists no keyboard, which the key reader waits for"; exit 1; }
+grep -q '^port .* class 3 protocol 1 ' "$R/pre.txt" || { log "refused: /proc/usb lists no keyboard, which the key reader waits for"; exit 1; }
 vector=$(sed -n 's/^ *\([0-9]*\):.*xhci$/\1/p' "$R/pre.txt" | head -1)
 ktid=$(awk '$2 == "kusbd" { print $1 }' "$R/pre.txt" | head -1)
 log "vector ${vector:-none} kusbd ${ktid:-none}"
@@ -101,5 +100,5 @@ log "$(grep -e '^.*usb \(baseline\|start\|hold\)' -e 'delay_max_us' -e 'wait_max
 timeout 60 "$L" "cat /sys/kernel/debug/bkl/calls; echo ==long; cat /sys/kernel/debug/bkl/long
 echo ==pump; cat /sys/kernel/debug/usb/pump; echo ==usb; cat /proc/usb; echo ==stat; cat /proc/stat
 echo ==interrupts; cat /proc/interrupts; echo ==dmesg; dmesg | tail -80" > "$R/post.txt" 2>&1
-timeout 60 "$L" "rmdir /sys/fs/cgroup/6621-low /sys/fs/cgroup/6621-high /sys/fs/cgroup/6621-load; rm -rf $D/load $D/load.pid $D/load.log $D/stick; ls -la $D"
+timeout 60 "$L" "rmdir /sys/fs/cgroup/6621-low /sys/fs/cgroup/6621-high /sys/fs/cgroup/6621-load; rm -rf $D/load $D/load.pid $D/load.log; ls -la $D"
 log "cleaned"
