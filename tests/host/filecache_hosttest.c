@@ -172,6 +172,14 @@ int mem_reclaim_due(void)
     return 0;
 }
 
+/** No hold of the big lock is timed, so no part of one is named. */
+const char *bkl_mem_scope(int kind, const char *site)
+{
+    (void)kind;
+    (void)site;
+    return NULL;
+}
+
 /** Pressure stall information is not the rows' concern. */
 void psi_memstall_enter(unsigned long *pflags)
 {

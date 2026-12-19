@@ -630,8 +630,7 @@ static uint32_t shrink_active(int anon, uint32_t nr)
 
     for (i = 0; i < nr && !mem_reclaim_due(); i++) {
         int referenced, exec = 0;
-        uint32_t f = take_tail(l, &referenced), ptes;
-        const char *outer;
+        uint32_t f = take_tail(l, &referenced);
 
         if (!f) {
             break;
@@ -640,10 +639,7 @@ static uint32_t shrink_active(int anon, uint32_t nr)
             put_back(f, TO_ACTIVE, referenced);
             continue;
         }
-        outer = bkl_mem_scope(BKL_MEM_RECLAIM, "referenced");
-        ptes = rmap_referenced((uintptr_t)f * PAGE_SIZE, &exec);
-        (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
-        if (ptes && exec && !anon) {
+        if (rmap_referenced((uintptr_t)f * PAGE_SIZE, &exec) && exec && !anon) {
             put_back(f, TO_ACTIVE, referenced);
             continue;
         }
@@ -693,9 +689,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
             continue;
         }
         judged++;
-        outer = bkl_mem_scope(BKL_MEM_RECLAIM, "referenced");
         ptes = rmap_referenced(phys, &exec);
-        (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
         if (ptes) {
             if (!group && (referenced || ptes > 1 || (exec && !anon))) {
                 activated++;
