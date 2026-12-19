@@ -402,8 +402,8 @@ tests/host/grubslot_hosttest.c:main lines 153 a test's rows, each a case, read a
 
 tests/host/hid_hosttest.c:main lines 134 a test's rows, each a case, read as one table
 
-tests/host/hub_hosttest.c:main complexity 86 a test's rows, each a case, read as one table
-tests/host/hub_hosttest.c:main lines 583 a test's rows, each a case, read as one table
+tests/host/hub_hosttest.c:main complexity 77 a test's rows, each a case, read as one table
+tests/host/hub_hosttest.c:main lines 556 a test's rows, each a case, read as one table
 tests/host/hub_hosttest.c:xhci_submit complexity 104 a test's rows, each a case, read as one table
 tests/host/hub_hosttest.c:xhci_submit lines 296 a test's rows, each a case, read as one table
 

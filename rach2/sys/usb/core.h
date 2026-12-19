@@ -184,6 +184,10 @@ struct usb_port_ops {
  */
 void usb_core_hub_port(int hub, int port, int connected);
 
+/** Whether a device below port `port` of hub `hub`, numbered from zero, is
+ * running, or running with its report endpoint halted: 1 or 0. */
+int usb_core_hub_port_running(int hub, int port);
+
 /**
  * Tell the controller, for the hub driver, that the device at `index` is a
  * hub with `ports` ports, whether it has a translator per port (`multi_tt`),
