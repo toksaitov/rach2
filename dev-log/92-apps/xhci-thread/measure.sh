@@ -2,14 +2,17 @@
 # measure.sh LABEL: one run of the stall load on the Lenovo with its USB
 # readers, which stream the UVC camera (camera.pl) and take the USB
 # keyboard's presses, and bkl/trace intervals during the hold; the readings
-# go to build/tmp/6621-trial/LABEL. Stops the load at once when a session
-# other than root's or the greeter's appears on the Lenovo.
+# and the kernel's log after the run go to T/LABEL. Stops the load at once
+# when a session other than root's or the greeter's appears on the Lenovo.
+# N, 6621 unless given, is the card whose names the load was built with: its
+# directory /data/trial/N and its groups N-low, N-high and N-load.
 
 set -u
-T=${T:-build/tmp/6621-trial} # holds the built stall-load
+N=${N:-6621}
+T=${T:-build/tmp/$N-trial} # holds the built stall-load
 L=$(dirname "$0")/L
 R=$T/$1
-D=/data/trial/6621
+D=/data/trial/$N
 mkdir -p "$R" || exit 1
 
 log() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$R/steps.log"; }
@@ -27,12 +30,12 @@ stop_all()
     log "stopping: $1"
     timeout 30 "$L" "[ -f $D/load.pid ] && kill -KILL -- -\$(cat $D/load.pid)"
     sleep 2
-    timeout 60 "$L" "rmdir /sys/fs/cgroup/6621-low /sys/fs/cgroup/6621-high /sys/fs/cgroup/6621-load; rm -rf $D/load $D/load.pid"
+    timeout 60 "$L" "rmdir /sys/fs/cgroup/$N-low /sys/fs/cgroup/$N-high /sys/fs/cgroup/$N-load; rm -rf $D/load $D/load.pid"
     exit 1
 }
 
 owner && stop_all "owner connected before the start"
-timeout 30 "$L" "[ ! -e $D/load ] && [ ! -e /sys/fs/cgroup/6621-low ] && [ ! -e /sys/fs/cgroup/6621-high ] && [ ! -e /sys/fs/cgroup/6621-load ]" ||
+timeout 30 "$L" "[ ! -e $D/load ] && [ ! -e /sys/fs/cgroup/$N-low ] && [ ! -e /sys/fs/cgroup/$N-high ] && [ ! -e /sys/fs/cgroup/$N-load ]" ||
     { log "refused: a load directory or group exists"; exit 1; }
 want=$(sha256sum "$T/stall-load" | cut -d' ' -f1)
 have=$(timeout 30 "$L" "sha256sum $D/stall-load 2>/dev/null | cut -d' ' -f1")
@@ -100,5 +103,6 @@ log "$(grep -e '^.*usb \(baseline\|start\|hold\)' -e 'delay_max_us' -e 'wait_max
 timeout 60 "$L" "cat /sys/kernel/debug/bkl/calls; echo ==long; cat /sys/kernel/debug/bkl/long
 echo ==pump; cat /sys/kernel/debug/usb/pump; echo ==usb; cat /proc/usb; echo ==stat; cat /proc/stat
 echo ==interrupts; cat /proc/interrupts; echo ==dmesg; dmesg | tail -80" > "$R/post.txt" 2>&1
-timeout 60 "$L" "rmdir /sys/fs/cgroup/6621-low /sys/fs/cgroup/6621-high /sys/fs/cgroup/6621-load; rm -rf $D/load $D/load.pid $D/load.log; ls -la $D"
+timeout 60 "$L" "rmdir /sys/fs/cgroup/$N-low /sys/fs/cgroup/$N-high /sys/fs/cgroup/$N-load; rm -rf $D/load $D/load.pid $D/load.log; ls -la $D"
+timeout 60 "$L" dmesg > "$R/dmesg.txt" 2>&1
 log "cleaned"
