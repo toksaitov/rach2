@@ -121,6 +121,19 @@ void smp_service(void)
     }
 }
 
+/** No hold of the big lock is measured here: the wait is not counted. */
+void bkl_spin_begin(struct bkl_spin *s)
+{
+    s->tsc = 0;
+    s->pmu = 0;
+}
+
+/** Nothing was counted to end. */
+void bkl_spin_end(const struct bkl_spin *s)
+{
+    (void)s;
+}
+
 /** The host is no guest: waiters queue, except in `row_virt`, which sets
  * `q_virt` itself. */
 int arch_spin_virt(void)
