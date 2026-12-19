@@ -865,6 +865,32 @@ given back; WRITTEN the dirty entries written back; FRUITLESS the passes
 that gave nothing; SKIPPED the passes not made because the source had
 not changed since a pass that gave nothing; and TIME_US the microseconds
 spent in its passes.
+.It Pa mem_lock
+Mode 0444; a Rach2 file with no Linux counterpart.
+The longest completed outer holds of the big lock that included reclaim
+or swap work, since boot, after a header line, one line each for
+.Ql reclaim
+and
+.Ql swap :
+.Bd -literal -offset indent
+work holds max_us last_site longest_site span_us vector syscall steal_us gap_us run_us run_held_us run_site
+.Ed
+.Pp
+HOLDS counts the holds that included the work; MAX_US is the longest
+from take to release; LAST_SITE the source or operation last named in it;
+LONGEST_SITE and SPAN_US the longest stretch in one named site, or
+.Ql outside
+the named work, and its length; VECTOR and SYSCALL the entry that took the
+lock, as in
+.Pa bkl/long ;
+STEAL_US the host's steal time in the hold and GAP_US its longest
+stretch without a tick.
+RUN_US is the longest time the processor can have run in a hold, the
+cycles of its performance counter from the last tick before the take to
+the release, at the TSC's rate, for a hold of 16 ms or more, and the
+whole hold for a shorter one or without a counter; RUN_HELD_US and
+RUN_SITE are that hold's length and its last named site.
+Times are microseconds, and 0 without a calibrated invariant TSC.
 .It Pa zswap/
 The counts of zswap, the pool of compressed pages in front of swap
 .Pq Xr swapon 2 ,
