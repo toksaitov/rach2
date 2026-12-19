@@ -499,11 +499,11 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     int passed = low_passed;
     const char *previous;
 
-    if (s->idle && s->changes && changes == s->idle_at) {
+    if (s->idle[can_write] && s->changes && changes == s->idle_at[can_write]) {
         s->counts.skipped++;
         return 0;
     }
-    s->idle = 0;
+    s->idle[can_write] = 0;
     k_memset(&sc, 0, sizeof(sc));
     sc.want = want;
     sc.scan = scan;
@@ -526,9 +526,9 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     s->counts.written += sc.written;
     if (freed == 0) {
         s->counts.fruitless++;
-        if (can_write && sc.same && s->changes && !low_passed) {
-            s->idle = 1;
-            s->idle_at = changes;
+        if (sc.same && s->changes && !low_passed) {
+            s->idle[can_write] = 1;
+            s->idle_at[can_write] = changes;
         }
     }
     low_passed |= passed;
@@ -865,10 +865,11 @@ uint32_t mem_reclaim_cache(uint32_t want)
     while (got < want) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         scanned = 0;
-        freed = filecache_scan(ask, KSWAPD_SCAN, &scanned, &same);
+        freed =
+            filecache_scan(ask, want <= RECLAIM_BATCH ? DIRECT_SCAN : KSWAPD_SCAN, &scanned, &same);
         scanned_direct += scanned;
         got += freed;
-        if (freed == 0) {
+        if (freed == 0 || want <= RECLAIM_BATCH) {
             break;
         }
     }
