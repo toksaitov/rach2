@@ -51,7 +51,7 @@ timeout 60 "$L" "mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/k
 cat /proc/cmdline; uname -a; cat /etc/rach2/release; cat /proc/meminfo /proc/swaps; df -k /data
 cat /proc/usb; ls -l /dev/input; cat /proc/interrupts; cat /proc/stat; cat /sys/kernel/debug/bkl/calls
 echo ==pump; cat /sys/kernel/debug/usb/pump; dmesg | grep -e usb -e xhci; ps -eo pid,comm | grep -w kusbd" > "$R/pre.txt" 2>&1
-grep -q '^port .* class 3 protocol 1 ' "$R/pre.txt" || { log "refused: /proc/usb lists no keyboard, which the key reader waits for"; exit 1; }
+grep -q '^port .* class 3 protocol 1 ' "$R/pre.txt" && log "keyboard present" || log "no keyboard in /proc/usb"
 vector=$(sed -n 's/^ *\([0-9]*\):.*xhci$/\1/p' "$R/pre.txt" | head -1)
 ktid=$(awk '$2 == "kusbd" { print $1 }' "$R/pre.txt" | head -1)
 log "vector ${vector:-none} kusbd ${ktid:-none}"

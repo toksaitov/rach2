@@ -149,4 +149,17 @@ $s =~ s{record\("usb %s keys %u lost %u longest %\.1f ms read %\.1f ms; stick %l
                ph->longest * 1e3, ph->dropped, ph->errors);}s
     or die "camera.pl: no results line\n";
 
+# The key reader records a keyboard that is absent or goes away and waits,
+# so that the load and the camera go on: nobody presses keys on the Lenovo,
+# and the release drops the keyboard when its endpoint will not reset.
+$s =~ s{    check\(0, "a USB keyboard"\);\n    return -1;}
+       {    record("usb: no USB keyboard");\n    return -1;}
+    or die "camera.pl: no keyboard check\n";
+$s =~ s{(    \(void\)__sync_fetch_and_add\(&shared->usb_ready, 1u\);\n)(    for \(;;\) \{\n        check\(read\(fd, &ev, sizeof\(ev\)\) == \(ssize_t\)sizeof\(ev\), "read a key"\);)}
+       {$1    while (fd < 0) {\n        pause();\n    }\n$2}
+    or die "camera.pl: no key loop\n";
+$s =~ s{        check\(read\(fd, &ev, sizeof\(ev\)\) == \(ssize_t\)sizeof\(ev\), "read a key"\);}
+       {        if (read(fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) {\n            record("usb: the keyboard went away at %.1f s: %s", now(), strerror(errno));\n            for (;;) {\n                pause();\n            }\n        }}
+    or die "camera.pl: no key read\n";
+
 print $s;
