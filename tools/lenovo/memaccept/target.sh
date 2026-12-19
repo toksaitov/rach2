@@ -258,6 +258,20 @@ klog()
         on { printf "%.6f %s\n", h[3] / 1000000, text }' "$KMSG"
 }
 
+# settle TEXT: write the marker TEXT to the kernel's log and wait, up to
+# 30 s, until the case's copy of the log holds it, and so every record the
+# kernel logged before it.
+settle()
+{
+    echo "$1" > /dev/kmsg
+    _n=0
+    until klog | tail -n 50 | grep -q -F "$1"; do
+        _n=$((_n + 1))
+        [ $_n -lt 30 ] || break
+        sleep 1
+    done
+}
+
 # verdict WHY FIGURES: the case's last line, PASS when WHY is empty and the
 # file system of DIR still takes writes.
 verdict()
@@ -467,6 +481,7 @@ do_workload()
     # Keep the editor's last picture of its run and leave out the rest.
     rm -f "$w"/unity/shot-[0-9]*.png
     t1=$(cut -d' ' -f1 /proc/uptime)
+    settle "memaccept: case 1: end"
     kills=$(kills 0)
     faults=$(faults 0)
     peak=$(awk '$3 - $4 > m { m = $3 - $4 } END { print m + 0 }' "$w/samples")
@@ -508,6 +523,7 @@ load_case()
     kids="$kids $p"
     wait "$p"
     unkid "$p"
+    settle "memaccept: case 2: $1: end"
     LOAD_S=$(klog | awk -v m="memaccept: case 2: $1" 'substr($0, index($0, " ") + 1) == m { t = $1 } END { print t + 0 }')
     LOAD_T0=$(klog | awk -v s="$LOAD_S" '$1 >= s && /memaccept: load: touching$/ { t = $1 } END { print t + 0 }')
 }
@@ -587,7 +603,6 @@ do_exhaust()
     round=1
     while [ $round -le "$1" ]; do
         echo "memaccept: case 3: round $round" > /dev/kmsg
-        t0=$(klog | awk -v m="memaccept: case 3: round $round" '$0 ~ m "$" { t = $1 } END { print t + 0 }')
         kill0=$(vmstat oom_kill)
         out=$DIR/runaway-$round.out
         "$ML" runaway 0 > "$out" 2>&1 &
@@ -612,6 +627,8 @@ do_exhaust()
         kill "$w" 2> /dev/null
         wait "$w" 2> /dev/null
         unkid "$w"
+        settle "memaccept: case 3: round $round: end"
+        t0=$(klog | awk -v m="memaccept: case 3: round $round" '$0 ~ m "$" { t = $1 } END { print t + 0 }')
         held=$(grep 'runaway: [0-9]* MiB$' "$out" | tail -n 1 | sed 's/.*runaway: //')
         kills=$(kills "$t0")
         n=$(printf '%s' "$kills" | grep -c .)
