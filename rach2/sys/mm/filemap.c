@@ -314,21 +314,24 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
 
 /** A page of a shared mapping of memory: shared anonymous memory has every
  * page, and a file in memory those its size reaches, as on Linux, where a
- * touch past a file's end, or one its quota has no room for, is SIGBUS.
- * Returns 0 with a reference in `phys`, ENXIO past EOF or with the quota
- * full, or ENOMEM when no frame can be had. */
+ * touch past a file's end, one its quota has no room for, or one whose page
+ * could not be read back from swap, is SIGBUS. Returns 0 with a reference
+ * in `phys`, 1 the same when the page was read from swap, which counts the
+ * fault as major, ENXIO past EOF, with the quota full or for a failed read,
+ * or ENOMEM when no frame can be had. The read from swap sleeps. */
 static int filemap_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
 {
     struct filemap *m = (struct filemap *)f;
+    int rc;
 
     if (m->sh != &m->own && (uint64_t)pgoff << 12 >= m->sh->size) {
         return -ENXIO;
     }
-    *phys = shmem_map_page(m->sh, pgoff);
-    if (*phys) {
-        return 0;
+    rc = shmem_get_page(m->sh, pgoff, phys);
+    if (rc >= 0) {
+        return rc;
     }
-    return shmem_quota_full(m->sh) ? -ENXIO : -ENOMEM;
+    return rc == -EIO || shmem_quota_full(m->sh) ? -ENXIO : -ENOMEM;
 }
 
 /** The KRFFS boot-root node the mapping's file is now, including through a
@@ -2073,6 +2076,7 @@ struct vm_file *filemap_anon_shared(void)
     }
     m->sh = &m->own;
     m->own.maps = 1;
+    shmem_set_swap(&m->own, 1);
     m->anon_ino = tmpfs_new_ino(vfs_memfd_mount());
     m->next = maps;
     maps = m;

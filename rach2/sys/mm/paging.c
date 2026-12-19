@@ -1943,28 +1943,40 @@ void paging_entry_gone(page_dir_t *dir, uintptr_t va, pte_t e)
     rmap_entry(dir, va, e, 0, RMAP_ANON);
 }
 
+/* What `take_file_entry` takes. */
+#define TAKE_CLEAN  0 /* `paging_take_clean`'s */
+#define TAKE_DISK   1 /* `paging_take_disk`'s */
+#define TAKE_MEMORY 2 /* `paging_take_shmem`'s */
+
 /**
  * Whether the entry `old` of region `r`, which maps the frame at `phys`,
- * may be taken: with `disk`, as `paging_take_disk` takes it, a page of a
+ * may be taken: for TAKE_DISK, as `paging_take_disk` takes it, a page of a
  * disk file's pages in memory, in a private or a shared region, not
- * writable; without, as `paging_take_clean`, a page a private region of a
- * file on a disk read, neither writable nor written. Never a private copy
- * or a region of a device.
+ * writable; for TAKE_MEMORY, a page of a file in memory, writable or not;
+ * for TAKE_CLEAN, as `paging_take_clean`, a page a private region of a file
+ * on a disk read, neither writable nor written. Never a private copy or a
+ * region of a device.
  */
-static int take_allowed(const vma_t *r, uintptr_t phys, pte_t old, int disk)
+static int take_allowed(const vma_t *r, uintptr_t phys, pte_t old, int kind)
 {
-    if (!r->file || r->file->device || (r->prot & VM_PROT_IO) || frame_is_anon(phys) ||
-        (old & PTE_W)) {
+    if (!r->file || r->file->device || (r->prot & VM_PROT_IO) || frame_is_anon(phys)) {
         return 0;
     }
-    if (disk) {
+    if (kind == TAKE_MEMORY) {
+        return r->file->share && filemap_in_memory(r->file);
+    }
+    if (old & PTE_W) {
+        return 0;
+    }
+    if (kind == TAKE_DISK) {
         return r->file->share && !filemap_in_memory(r->file);
     }
     return !r->file->share && r->type != VM_SHARED && !(old & PTE_DIRTY);
 }
 
-/** The body of `paging_take_clean` and, with `disk`, `paging_take_disk`. */
-static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, int disk)
+/** The body of `paging_take_clean`, `paging_take_disk` and
+ * `paging_take_shmem`, by `kind`. */
+static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, int kind)
 {
     page_dir_t *dir = mm->dir;
     const vma_t *r;
@@ -1996,7 +2008,7 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
         rc = RMAP_KEEP;
     } else if (r->prot & VM_PROT_LOCKED) {
         rc = RMAP_LOCKED;
-    } else if (!take_allowed(r, phys, old, disk) || mm->notify || frame_pinned(phys)) {
+    } else if (!take_allowed(r, phys, old, kind) || mm->notify || frame_pinned(phys)) {
         rc = RMAP_KEEP;
     }
     if (rc == 0) {
@@ -2017,13 +2029,19 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
 
 int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left)
 {
-    return take_file_entry(mm, va, phys, left, 0);
+    return take_file_entry(mm, va, phys, left, TAKE_CLEAN);
 }
 
 int paging_take_disk(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
 {
     (void)arg;
-    return take_file_entry(mm, va, phys, left, 1);
+    return take_file_entry(mm, va, phys, left, TAKE_DISK);
+}
+
+int paging_take_shmem(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
+{
+    (void)arg;
+    return take_file_entry(mm, va, phys, left, TAKE_MEMORY);
 }
 
 int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)

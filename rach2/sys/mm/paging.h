@@ -1120,6 +1120,17 @@ int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
 int paging_take_disk(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg);
 
 /**
+ * `paging_take_clean` for a page of a file in memory (shmem.h), which a
+ * shared region maps, or a private one until its first store, for the
+ * `rmap_unmap_as` of `shmem_reclaim`, which puts the page in swap: the
+ * entry may be writable and written, since the frame keeps the page until
+ * the swap writer has copied it, and the frame must be no private copy, not
+ * pinned, in an unlocked region of a space no driver mirrors. `arg` is
+ * unused. Answers as `paging_take_clean`.
+ */
+int paging_take_shmem(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg);
+
+/**
  * Put the swap entry of the slot `*(swap_slot_t *)arg` (swap.h) in place of
  * the entry of `mm` at `va` when it maps the frame at `phys`, for swap's
  * `rmap_unmap_as`: a page of private anonymous memory or a private copy,
