@@ -25,7 +25,8 @@
 # home makes under the home of the account numbered 1000 some 2,000 files in
 # 40 directories, with links, a fifo, an empty file, and names with spaces, a
 # backslash and a newline. ssh runs COMMAND as root. down switches the
-# machine off; clean also stops the tailnet and removes STATE.
+# machine off; clean also stops the tailnet and removes STATE. A STATE that
+# holds files guest.sh did not make is refused.
 #
 # installcheck.sh reaches the machine as root on 127.0.0.1 with
 # -k STATE/machine/key -p "$(cat STATE/machine/port)".
@@ -57,8 +58,13 @@ fail()
 [ $# -ge 2 ] || usage
 cmd=$1 S=$2
 shift 2
+# clean removes STATE, so it must be one that guest.sh made, or empty.
+if [ -d "$S" ] && [ ! -f "$S/.installcheck-guest" ] && [ -n "$(ls -A "$S")" ]; then
+    fail "$S holds files guest.sh did not make"
+fi
 mkdir -p "$S"
 S=$(cd "$S" && pwd)
+: > "$S/.installcheck-guest"
 
 run()
 {
