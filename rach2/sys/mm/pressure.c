@@ -44,8 +44,15 @@ static struct mem_shrinker *shrinkers;
 static const struct mem_charge_ops *charge_ops;
 
 /* Reclaim and victim selection update these under the big lock: the frames
- * direct reclaim and kswapd gave back and the victims chosen. */
+ * direct reclaim and kswapd gave back, the victims chosen, in all and for
+ * each reason, and the allocations refused with no victim to end. */
 static uint64_t reclaimed_frames, kswapd_frames, oom_kills;
+static uint64_t oom_kills_by[OOM_REASONS], oom_refused;
+
+/* The reasons as the kernel log names them, in the order of their OOM_
+ * values. */
+static const char *const oom_reason_names[OOM_REASONS] = {"stall", "no progress", "out of memory",
+                                                          "memory.max"};
 
 /* The spaces of the victims whose pages a choice waits for, the newest
  * first, under the big lock: each from its kill until its last user has
@@ -100,13 +107,17 @@ static struct mm *oom_spaces;
  * burst kills nothing and only a stall that lasts does. */
 #define OOM_STALL_TICKS TICK_HZ
 
-/* How long the free count may stay below the min watermark, with threads
- * stalled on memory half that time or more, before a victim is chosen
- * though reclaim still gives frames back: ten seconds, which a burst that
- * gives its memory back does not last, while a working set that no longer
- * fits, whose pages reclaim evicts and the faults read straight back,
- * does. */
-#define OOM_SUSTAIN_TICKS (10u * TICK_HZ)
+/* The rule of a sustained stall (`stall_note`), systemd-oomd's limit on a
+ * unit's memory pressure as Fedora sets it: memory's full pressure over ten
+ * seconds at STALL_FULL_PCT per cent or more for STALL_TICKS, read once a
+ * second, with the working set read back meanwhile at a STALL_REFAULT_PART
+ * of memory every STALL_TICKS at least. A burst that gives its memory back
+ * does not last that long, a load that writes its memory out once and
+ * goes on reads none of it back, and a working set that no longer fits,
+ * whose pages reclaim evicts and the faults read straight back, does both. */
+#define STALL_FULL_PCT     50u
+#define STALL_TICKS        (20u * TICK_HZ)
+#define STALL_REFAULT_PART 256u
 
 /* Linux's vm.min_free_kbytes: the kilobytes from the reserve up to the min
  * watermark, int_sqrt(16 x the managed kilobytes) clamped to 128 and 262144
@@ -144,11 +155,21 @@ static uint32_t direct_active; /* under the big lock */
 static uint64_t stall_since;
 static uint64_t scanned_direct, scanned_kswapd, throttles;
 
-/* Whether the free count has stayed below the min watermark since the tick
- * `short_since`, as the tick saw it, and the machine's memory stall then,
- * in microseconds (`psi_mem_stalled_us`). Under the big lock. */
-static int short_on;
-static uint64_t short_since, short_stall;
+/* The rule of a sustained stall (`stall_note`): the tick of its last
+ * reading of the pressure; whether the pressure and the free count have
+ * held since the tick `stall_since_tick`, and the working set read back by
+ * then; what the reading that made a victim due found, for the log; and
+ * whether one is due. Under the big lock. */
+static uint64_t stall_read_at, stall_since_tick, stall_base;
+static int stall_held;
+static uint32_t due_full, due_ticks;
+static uint64_t due_refaults;
+static volatile int stall_due;
+
+/* The refusals logged in the window that began at `refuse_start`, and
+ * those held back since: at most 10 in 5 seconds, as reclaim's records. */
+static uint64_t refuse_start;
+static uint32_t refuse_count, refuse_held;
 
 /* Throttled allocators sleep on `throttle_wq` until kswapd's next
  * productive batch moves `kswapd_progress`, the free count reaches the min
@@ -277,6 +298,8 @@ void mem_pressure_counts(struct mem_pressure_counts *counts)
     counts->throttled = throttles;
     counts->kswapd_runs = kswapds;
     counts->oom_kills = oom_kills;
+    k_memcpy(counts->oom_kills_by, oom_kills_by, sizeof(oom_kills_by));
+    counts->oom_refused = oom_refused;
 }
 
 void mem_shrinker_register(struct mem_shrinker *s)
@@ -817,21 +840,30 @@ uint32_t mem_reclaim_cache(uint32_t want)
     return got;
 }
 
-/** The working set read back since `*seen`, which moves to now: the pages
- * whose recent eviction the refault history found (`lru_refault`), what a
+/** The pages of the working set read back since boot: those whose recent
+ * eviction the refault history found (`lru_refault`), Linux's
+ * workingset_activate_anon and workingset_activate_file. Any context. */
+static uint64_t working_set_read_back(void)
+{
+    struct lru_counts c;
+
+    lru_counts(&c);
+    return c.activate_file + c.activate_anon;
+}
+
+/** The working set read back since `*seen`, which moves to now: what a
  * reclaim gave back that came back at once, so that reclaim that only
  * churns the working set makes no progress. */
 static uint64_t reclaim_churn(uint64_t *seen)
 {
-    struct lru_counts c;
-    uint64_t working, churn;
+    uint64_t working = working_set_read_back(), churn;
 
-    lru_counts(&c);
-    working = c.activate_file + c.activate_anon;
     churn = working - *seen;
     *seen = working;
     return churn;
 }
+
+static void stall_act(void);
 
 /** Whether kswapd has a wake to take; its wait's condition. */
 static int kswapd_due(void *arg)
@@ -856,6 +888,9 @@ static void kswapd_main(void)
     for (;;) {
         (void)wq_wait_event_idle(&kswapd_wq, kswapd_due, NULL);
         kswapd_woken = 0;
+        if (stall_due) {
+            stall_act();
+        }
         current_proc->in_syscall = 1;
         (void)reclaim_churn(&kswapd_refaults);
         got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
@@ -883,19 +918,67 @@ static void kswapd_note(size_t free)
     }
 }
 
-/** Start the window of `stall_sustained` when the free count goes below
- * the min watermark, and end it, with the row of direct reclaims without
- * progress, when the count is back, so that a shortage does not inherit an
+/** End the row of direct reclaims without progress when the free count is
+ * back at the min watermark, so that a shortage does not inherit an
  * earlier one's failures and their first tick. From the tick. */
 static void short_note(size_t free)
 {
     if (free >= wmark_min) {
-        short_on = 0;
         direct_failures = 0;
-    } else if (!short_on) {
-        short_on = 1;
-        short_since = tick_count();
-        short_stall = psi_mem_stalled_us();
+    }
+}
+
+/**
+ * Judge the rule of a sustained stall at the tick, as `mem_tick` says. The
+ * pressure is read once a second, and the rule's time starts again when a
+ * tick finds the free count at the low watermark or a reading finds the
+ * pressure under STALL_FULL_PCT. The pressure is the time some processor
+ * was full of the stall (`psi_mem_full_avg10`), as the stalled unit's own
+ * pressure counts it, whatever the other processors ran: the machine's
+ * figure, which weighs each processor's share, stays at half or under on
+ * two processors while kswapd waits for the big lock beside a thread that
+ * stalls throughout. A victim due wakes kswapd, whatever its failures, to
+ * end it (`stall_act`).
+ */
+static void stall_note(size_t free)
+{
+    uint64_t now = tick_count(), read, part;
+    uint32_t full;
+
+    if (free >= wmark_low) {
+        stall_held = 0;
+        stall_due = 0;
+        return;
+    }
+    if (now - stall_read_at < TICK_HZ) {
+        return;
+    }
+    stall_read_at = now;
+    full = psi_mem_full_avg10();
+    if (full < STALL_FULL_PCT) {
+        stall_held = 0;
+        stall_due = 0;
+        return;
+    }
+    read = working_set_read_back();
+    if (!stall_held) {
+        stall_held = 1;
+        stall_since_tick = now;
+        stall_base = read;
+        return;
+    }
+    part = frame_total_count() / STALL_REFAULT_PART;
+    if (stall_due || now - stall_since_tick < STALL_TICKS || read == stall_base ||
+        (read - stall_base) * STALL_TICKS < part * (now - stall_since_tick)) {
+        return;
+    }
+    due_full = full;
+    due_ticks = (uint32_t)(now - stall_since_tick);
+    due_refaults = read - stall_base;
+    stall_due = 1;
+    if (kswapd) {
+        kswapd_woken = 1;
+        wq_wake_all(&kswapd_wq);
     }
 }
 
@@ -907,37 +990,40 @@ void mem_tick(void)
 
         kswapd_note(free);
         short_note(free);
+        stall_note(free);
     }
 }
 
 /**
- * Whether the free count has stayed below the min watermark for
- * OOM_SUSTAIN_TICKS while some thread stalled on memory for half that time
- * or more: reclaim gives frames back, but they are taken again as fast, and
- * the stall does not end, as when a working set no longer fits and each
- * page reclaim evicts is read straight back. Linux leaves this thrashing
- * to systemd-oomd, which ends a unit whose memory pressure stays past its
- * limit. The stall is counted whatever the other processors ran
- * (`psi_mem_stalled_us`), as the stalled unit's own pressure counts it:
- * the machine's "some" weighs each processor, and on two it stayed under
- * half while one thread stalled throughout and kswapd waited for the big
- * lock beside it. A yes starts the window again, so that the next victim
- * waits for another. Under the big lock.
+ * End the victim of a sustained stall when one is due (`stall_note`),
+ * taking the big lock if the caller runs without it, and log what the rule
+ * read first. While an earlier victim's pages are still to come back, the
+ * choice waits for them (`mem_oom_dying_in`). A victim, or none that may be
+ * ended, starts the rule's time again, so that the next waits for another
+ * STALL_TICKS.
  */
-static int stall_sustained(void)
+static void stall_act(void)
 {
-    uint64_t now = tick_count(), stall;
+    int taken = !bkl_held();
 
-    if (!short_on || now - short_since < OOM_SUSTAIN_TICKS) {
-        return 0;
+    if (taken) {
+        bkl_enter();
     }
-    stall = psi_mem_stalled_us();
-    if (stall - short_stall < (now - short_since) * (1000000u / TICK_HZ) / 2u) {
-        return 0;
+    if (stall_due && !mem_oom_dying_in(NULL, NULL)) {
+        klog(KLOG_WARN, "memory",
+             "oom: stall: full %d%% over 10 s, held %d s, %lu pages of the working set read "
+             "back, %ld frames free under the low mark %ld",
+             (int)due_full, (int)(due_ticks / TICK_HZ), (unsigned long)due_refaults,
+             (long)frame_free_count(), (long)wmark_low);
+        if (mem_oom_kill_in(OOM_STALL, NULL, NULL, NULL) == 0) {
+            klog(KLOG_WARN, "memory", "oom: stall: no process may be ended");
+        }
+        stall_due = 0;
+        stall_held = 0;
     }
-    short_since = now;
-    short_stall = stall;
-    return 1;
+    if (taken) {
+        bkl_exit();
+    }
 }
 
 int mem_short(void)
@@ -953,16 +1039,16 @@ int mem_short(void)
     return free < wmark_min;
 }
 
-/** Choose a victim anywhere, taking the big lock if the caller runs
- * without it. */
-static void balance_kill(void)
+/** Choose a victim anywhere for `reason`, taking the big lock if the
+ * caller runs without it. */
+static void balance_kill(int reason)
 {
     int taken = !bkl_held();
 
     if (taken) {
         bkl_enter();
     }
-    (void)mem_oom_kill_in(NULL, NULL, NULL);
+    (void)mem_oom_kill_in(reason, NULL, NULL, NULL);
     if (taken) {
         bkl_exit();
     }
@@ -978,9 +1064,8 @@ static void balance_kill(void)
  * it returns 1, as Linux's should_reclaim_retry gives up after
  * MAX_RECLAIM_RETRIES loops without progress and the allocator calls the
  * OOM killer. A short burst, which reclaim keeps up with, never does.
- * It returns 1 too for a stall that lasts though reclaim gives frames back
- * (`stall_sustained`). Past DIRECT_MOST reclaimers the caller only waits
- * for kswapd, which counts neither way.
+ * Past DIRECT_MOST reclaimers the caller only waits for kswapd, which
+ * counts neither way.
  */
 static int direct_reclaim(void)
 {
@@ -989,12 +1074,6 @@ static int direct_reclaim(void)
 
     if (taken) {
         bkl_enter();
-    }
-    if (stall_sustained()) {
-        if (taken) {
-            bkl_exit();
-        }
-        return 1;
     }
     if (direct_active >= DIRECT_MOST) {
         if (taken) {
@@ -1037,21 +1116,26 @@ static int reserve_entitled(void)
            frame_free_count() > mem_reserve_frames() / 2u;
 }
 
-/** Below the min watermark the caller reclaims for itself, and chooses a
- * victim when the stall has lasted (`direct_reclaim`) and no pages are
- * being written to swap (`swap_writeback_wait`), whose writes free frames,
- * as `mem_oom_fault` does; a victim whose pages are still to come back is
- * waited for instead (`mem_oom_kill_in`). A caller the reserve is kept for
- * only wakes kswapd while it lasts, and swapoff's reading back chooses no
- * victim: its shortage fails the swapoff (`process.h`, `swapoff`). */
+/** A victim of a sustained stall is ended first when one is due
+ * (`stall_act`). Below the min watermark the caller reclaims for itself,
+ * and chooses a victim when reclaim has made no progress
+ * (`direct_reclaim`) and no pages are being written to swap
+ * (`swap_writeback_wait`), whose writes free frames, as `mem_oom_fault`
+ * does; a victim whose pages are still to come back is waited for instead
+ * (`mem_oom_kill_in`). A caller the reserve is kept for only wakes kswapd
+ * while it lasts, and swapoff's reading back chooses no victim: its
+ * shortage fails the swapoff (`process.h`, `swapoff`). */
 void mem_balance(void)
 {
+    if (stall_due && current_proc && !current_proc->swapoff) {
+        stall_act();
+    }
     if (!mem_short() || !current_proc || reserve_entitled()) {
         return;
     }
     if (direct_reclaim() && !current_proc->swapoff && !swap_writeback_wait()) {
         swap_log_counts();
-        balance_kill();
+        balance_kill(OOM_NO_PROGRESS);
     }
 }
 
@@ -1334,10 +1418,10 @@ static int oom_group_of(const process_t *p)
     return charge_ops ? charge_ops->group_of(p) : 0;
 }
 
-/** End `victim` and other processes using its space, and put the space on
- * the list a choice waits for, with the big lock held. A thread group takes
- * the signal once, even during a fork. */
-static void oom_kill(const process_t *victim)
+/** End `victim` and other processes using its space for `reason`, and put
+ * the space on the list a choice waits for, with the big lock held. A thread
+ * group takes the signal once, even during a fork. */
+static void oom_kill(const process_t *victim, int reason)
 {
     struct mm *mm = victim->mm;
     struct k_siginfo info = {0};
@@ -1350,10 +1434,14 @@ static void oom_kill(const process_t *victim)
     mm->oom_next = oom_spaces;
     oom_spaces = mm;
     oom_kills++;
+    oom_kills_by[reason]++;
     info.code = SI_KERNEL;
-    klog(KLOG_WARN, "memory", "oom: killed pid %d (%s), %lu kib resident, oom_score_adj %d",
-         victim->tgid, victim->comm, mm_resident(mm) * (PAGE_SIZE / 1024u),
-         victim->tg->oom_score_adj);
+    klog(KLOG_WARN, "memory",
+         "oom: killed pid %d (%s), reason %s, %lu kib resident, %lu kib swapped, "
+         "%lu kib page tables, oom_score_adj %d",
+         victim->tgid, victim->comm, oom_reason_names[reason],
+         mm_resident(mm) * (PAGE_SIZE / 1024u), mm_swapents(mm) * (PAGE_SIZE / 1024u),
+         mmu_user_table_pages(mm->dir) * (PAGE_SIZE / 1024u), victim->tg->oom_score_adj);
     for (p = proc_list; p; p = p->next) {
         if (signal_process_target(p)) {
             const process_t *t;
@@ -1488,7 +1576,36 @@ void mem_oom_freed(struct mm *mm)
     }
 }
 
-int mem_oom_kill_in(int (*member)(int group, const void *arg), const void *arg,
+/** Count the calling process's allocation refused for `reason`, since no
+ * victim may be ended, and log it with the process's sizes: at most 10
+ * lines in 5 seconds, with the count of those held back on the next, since
+ * a refused fault tries again at once. */
+static void oom_refuse(int reason)
+{
+    uint64_t now = tick_count();
+    const process_t *p = current_proc;
+
+    oom_refused++;
+    if (now - refuse_start >= 5u * TICK_HZ) {
+        refuse_start = now;
+        refuse_count = 0;
+    }
+    if (refuse_count >= 10u) {
+        refuse_held++;
+        return;
+    }
+    refuse_count++;
+    klog(KLOG_WARN, "memory",
+         "oom: refused pid %d (%s), reason %s, no process may be ended, %lu kib resident, "
+         "%lu kib swapped, %ld frames free, %d records held back",
+         p ? p->tgid : 0, p ? p->comm : "kernel", oom_reason_names[reason],
+         p && p->mm ? mm_resident(p->mm) * (PAGE_SIZE / 1024u) : 0ul,
+         p && p->mm ? mm_swapents(p->mm) * (PAGE_SIZE / 1024u) : 0ul, (long)frame_free_count(),
+         (int)refuse_held);
+    refuse_held = 0;
+}
+
+int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const void *arg,
                     const struct process **victim)
 {
     process_t *p;
@@ -1514,16 +1631,20 @@ int mem_oom_kill_in(int (*member)(int group, const void *arg), const void *arg,
         }
     }
     if (!chosen) {
+        if (reason != OOM_STALL) {
+            oom_refuse(reason);
+        }
         return 0;
     }
-    oom_kill(chosen);
+    oom_kill(chosen, reason);
     if (victim) {
         *victim = chosen;
     }
     return 2;
 }
 
-unsigned int mem_oom_kill_all_in(int (*member)(int group, const void *arg), const void *arg)
+unsigned int mem_oom_kill_all_in(int reason, int (*member)(int group, const void *arg),
+                                 const void *arg)
 {
     process_t *p;
     unsigned int n = 0;
@@ -1533,7 +1654,7 @@ unsigned int mem_oom_kill_all_in(int (*member)(int group, const void *arg), cons
 
         if (t && !t->mm->oom_victim && !p->tg->exiting && member(oom_group_of(p), arg) &&
             oom_may_kill_space(t->mm)) {
-            oom_kill(t);
+            oom_kill(t, reason);
             n++;
         }
     }
@@ -1572,13 +1693,16 @@ void mem_oom_fault(void)
     if (current_proc->tg->exiting || current_proc->mm->oom_victim) {
         return;
     }
+    if (stall_due) {
+        stall_act();
+    }
     if (!(charge_ops && charge_ops->oom()) && paging_frames_exhausted()) {
         wmark_ready();
         kswapd_wake();
         /* Pages on their way to swap free frames once written. */
         if (direct_reclaim() && paging_frames_exhausted() && !swap_writeback_wait()) {
             swap_log_counts();
-            (void)mem_oom_kill_in(NULL, NULL, NULL);
+            (void)mem_oom_kill_in(OOM_EXHAUSTED, NULL, NULL, NULL);
         }
     }
     if (!current_proc->mm->oom_victim) {
