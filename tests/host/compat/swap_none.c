@@ -6,6 +6,7 @@
 #include "../../../rach2/sys/mm/swapfile.h"
 
 int vm_swappiness = 60;
+int vm_page_cluster;
 
 /** The entry of slot `s`: the mark alone, since no slot exists. */
 pte_t swap_pte(swap_slot_t s)

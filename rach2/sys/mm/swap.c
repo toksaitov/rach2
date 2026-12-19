@@ -54,6 +54,7 @@
 
 struct swap_area swap_areas[SWAP_AREAS];
 int vm_swappiness = 60;
+int vm_page_cluster;
 
 /* The swap lock: the areas' maps and counts, the cache, the ring and the
  * counts below. Taken after a page-table lock and a chain lock of the

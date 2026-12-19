@@ -159,6 +159,8 @@ A file of `/proc/sys` is read and written as Linux 6.12.115's handler of it read
 | `kernel/ns_last_pid` | `pid_ns_ctl_handler`, of `proc_dointvec_minmax` | 0 to pid_max, `EPERM` without privilege over the namespace |
 | `user/max_mnt_namespaces` | `proc_doulongvec_minmax` | 0 to INT_MAX |
 | `vm/overcommit_memory` | `proc_dointvec_minmax` | 0 to 2 |
+| `vm/swappiness` | `proc_dointvec_minmax` | 0 to 200 |
+| `vm/page-cluster` | `proc_dointvec_minmax` | 0 to 31 |
 | `vm/overcommit_ratio` | `overcommit_ratio_handler`, of `proc_dointvec` | any int, setting `overcommit_kbytes` to 0 |
 | `vm/overcommit_kbytes` | `overcommit_kbytes_handler`, of `proc_doulongvec_minmax` | 0 to LONG_MAX, setting `overcommit_ratio` to 0 |
 | `vm/admin_reserve_kbytes`, `user_reserve_kbytes` | `proc_doulongvec_minmax` | 0 to LONG_MAX |
@@ -179,7 +181,7 @@ A file of `/proc/sys` is read and written as Linux 6.12.115's handler of it read
 | `net/ipv6/conf/*/accept_ra`, `autoconf`, `keep_addr_on_down`, `use_tempaddr` | `proc_dointvec` | any int |
 | `net/ipv6/conf/*/forwarding`, `disable_ipv6` | `addrconf_sysctl_forward`, `addrconf_sysctl_disable`, of `proc_dointvec` | any int |
 | `net/ipv6/conf/*/ra_defrtr_metric` | `proc_douintvec_minmax` | 1 to UINT_MAX |
-| `kernel/msgmax`, `msgmnb`, `msgmni`, `sem`, `shmall`, `shmmax`, `shmmni`, `cap_last_cap`, `fs/mqueue/*`, `vm/swappiness`, `crypto/fips_enabled` | numeric handlers, read only | |
+| `kernel/msgmax`, `msgmnb`, `msgmni`, `sem`, `shmall`, `shmmax`, `shmmni`, `cap_last_cap`, `fs/mqueue/*`, `crypto/fips_enabled` | numeric handlers, read only | |
 
 HZ is the kernel's tick rate, 250.
 

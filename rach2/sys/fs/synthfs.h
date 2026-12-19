@@ -579,6 +579,9 @@ int synth_sys_count(void);
  * `all`, `default` and each slot as net/ipv6/conf has, and the files of
  * each, in this order, which procfs reads and writes through netconf.h. */
 #define SYNTH_SYS_IPV4_CONF              96
+/* The entry of vm/page-cluster, whose value is mm/swap.h's
+ * `vm_page_cluster`, which takes a write. */
+#define SYNTH_SYS_PAGE_CLUSTER           97
 #define SYNTH_IPV4_PROMOTE_SECONDARIES   0
 #define SYNTH_IPV4_FORWARDING            1
 #define SYNTH_IPV4_KEYS                  2

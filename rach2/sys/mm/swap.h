@@ -97,6 +97,11 @@ unsigned long swap_total_pages(void);
  * the anonymous lists take against the file lists, out of 200 (lru.c). */
 extern int vm_swappiness;
 
+/** vm.page-cluster: from 0 to 31, the power of two of the pages Linux reads
+ * from swap at a fault. A fault here reads its own page alone, as 0 asks, so
+ * the value is kept and nothing reads it. */
+extern int vm_page_cluster;
+
 /**
  * Wait, for a fault or a reclaim that found no frame, until the writer has
  * written a run or freed frames, or for a second: 1 when it did, so that

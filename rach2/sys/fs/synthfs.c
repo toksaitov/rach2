@@ -295,29 +295,29 @@ static void synth_put_proc(char *out, int cap, int *pos, int pid, int tid)
  * namespace, whose texts procfs reads when the file is opened; the limits of
  * System V IPC (ipc/sysv.c), which util-linux's ipcs reads; IPv4 forwarding,
  * which this stack does not do; the limits of POSIX message queues
- * (ipc/mqueue.c); the overcommit policy (mm/commit.h); the swap's weight at
- * Linux's default, 60, which scripts read and nothing here acts on, there being
- * no swap; the regions a process may map (mm/vm.h); the ids an unmapped id
- * reads as (proc/ns.h); the boot's UUID and a new one for each open; the bounds
- * of descriptors and open files and the count of those open (fs/fd.h); whether
- * exec randomizes a new image's layout (mm/vm.h); net/ipv6/conf and
- * net/ipv4/conf, whose entries follow the table's (`synth_sys_ipv6`,
- * `synth_sys_ipv4`); TCP's keepalive defaults, black-hole detection and give-up
- * (tcp.h); Linux 6.12's highest capability, 40, and FIPS mode, off, which
- * libcap and libgcrypt read; the mount namespaces a user may own, the limit of
- * the reader's user namespace (proc/ns.h); the largest pipe an unprivileged
- * F_SETPIPE_SZ makes and the limits of one user's pipe pages (ipc/pipe.h); what
- * a panic does once its record is out and whether an oops panics (panic.h); the
- * settings of the lockup detectors (watchdog.h); the write-back's thresholds
- * and periods (bcache.h, writeback.h); whether the sleeping locks time their
- * holds (fs/sleeplock.h); the loopback backlog's limit (ip.h); the last process
- * ID the reader's PID namespace gave out (proc/ns.h); the budgets of a drain of
- * the loopback backlog (ip.h); whether the scheduler keeps its statistics
- * (proc/fair.h); whether it schedules sessions as groups, RR's slice and the
- * real-time bandwidth (proc/autogroup.h, proc/sched.h); and net/ipv4/conf's
- * directory (netconf.h). An entry whose text is empty is procfs's, which reads
- * its value when the file is opened. A new entry goes at the end, so that the
- * indices SYNTH_SYS_ names stay the same.
+ * (ipc/mqueue.c); the overcommit policy (mm/commit.h); the swap's weight
+ * against the file pages (mm/swap.h); the regions a process may map (mm/vm.h);
+ * the ids an unmapped id reads as (proc/ns.h); the boot's UUID and a new one
+ * for each open; the bounds of descriptors and open files and the count of
+ * those open (fs/fd.h); whether exec randomizes a new image's layout (mm/vm.h);
+ * net/ipv6/conf and net/ipv4/conf, whose entries follow the table's
+ * (`synth_sys_ipv6`, `synth_sys_ipv4`); TCP's keepalive defaults, black-hole
+ * detection and give-up (tcp.h); Linux 6.12's highest capability, 40, and FIPS
+ * mode, off, which libcap and libgcrypt read; the mount namespaces a user may
+ * own, the limit of the reader's user namespace (proc/ns.h); the largest pipe
+ * an unprivileged F_SETPIPE_SZ makes and the limits of one user's pipe pages
+ * (ipc/pipe.h); what a panic does once its record is out and whether an oops
+ * panics (panic.h); the settings of the lockup detectors (watchdog.h); the
+ * write-back's thresholds and periods (bcache.h, writeback.h); whether the
+ * sleeping locks time their holds (fs/sleeplock.h); the loopback backlog's
+ * limit (ip.h); the last process ID the reader's PID namespace gave out
+ * (proc/ns.h); the budgets of a drain of the loopback backlog (ip.h); whether
+ * the scheduler keeps its statistics (proc/fair.h); whether it schedules
+ * sessions as groups, RR's slice and the real-time bandwidth (proc/autogroup.h,
+ * proc/sched.h); net/ipv4/conf's directory (netconf.h); and the pages a swap
+ * fault reads (mm/swap.h). An entry whose text is empty is procfs's, which
+ * reads its value when the file is opened. A new entry goes at the end, so that
+ * the indices SYNTH_SYS_ names stay the same.
  */
 static const struct {
     int parent;
@@ -419,7 +419,8 @@ static const struct {
                {6, "sched_rt_period_us", ""},
                {6, "sched_rt_runtime_us", ""},
                {21, "ip_local_port_range", ""},
-               {21, "conf", 0}};
+               {21, "conf", 0},
+               {29, "page-cluster", ""}};
 
 /* The entries of the table. */
 #define SYNTH_SYS_TABLE ((int)(sizeof(sysents) / sizeof(sysents[0])))
@@ -592,7 +593,8 @@ static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,
                                         SYNTH_SYS_SCHED_RT_RUNTIME,
                                         SYNTH_SYS_IP_LOCAL_PORT_RANGE,
                                         SYNTH_SYS_OVERCOMMIT_MEMORY,
-                                        SYNTH_SYS_SWAPPINESS};
+                                        SYNTH_SYS_SWAPPINESS,
+                                        SYNTH_SYS_PAGE_CLUSTER};
 
 int synth_sys_writable(int entry)
 {
