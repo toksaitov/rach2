@@ -21,6 +21,7 @@
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 
@@ -472,7 +473,9 @@ static void page_decrypt(const struct aes_xts *xts, uint64_t lba, uintptr_t phys
     kunmap_cpu(va, flags);
 }
 
-int swap_read(swap_slot_t s, uintptr_t phys)
+/** Read a slot into a held frame and publish it in the swap cache, as
+ * swap_read does. */
+static int swap_read_slot(swap_slot_t s, uintptr_t phys)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     const struct aes_xts *xts;
@@ -549,6 +552,15 @@ int swap_read(swap_slot_t s, uintptr_t phys)
         lru_refault(SHADOW_SWAP, s, phys);
     }
     return drop ? -ENOENT : 0;
+}
+
+int swap_read(swap_slot_t s, uintptr_t phys)
+{
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "read");
+    int rc = swap_read_slot(s, phys);
+
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
+    return rc;
 }
 
 int swap_take(swap_slot_t s, uintptr_t phys)
@@ -662,7 +674,9 @@ static void evicted(uint32_t f)
 
 static int reclaim_settle(uint32_t f, swap_slot_t s);
 
-int swap_reclaim(uintptr_t phys, int *freed)
+/** Try to unmap an anonymous frame and give it a swap slot, as
+ * swap_reclaim does. */
+static int swap_reclaim_frame(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     swap_slot_t s;
@@ -744,6 +758,15 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s)
     cache_insert(f, *s, (uint8_t)(SC_DIRTY | (working ? SC_WORKING : 0u)));
     spin_unlock_irqrestore(&swap_lock, flags);
     return 0;
+}
+
+int swap_reclaim(uintptr_t phys, int *freed)
+{
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "reclaim");
+    int rc = swap_reclaim_frame(phys, freed);
+
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
+    return rc;
 }
 
 /* ---- the writer ---- */
@@ -1208,8 +1231,11 @@ static void writer_main(void)
         current_proc->in_syscall = 1;
         sched_mb();
         psi_memstall_enter(&pflags);
+        (void)bkl_mem_scope(BKL_MEM_SWAP, "writer");
         while (writer_pass() > 0) {
+            bkl_mem_break();
         }
+        (void)bkl_mem_scope(BKL_MEM_SWAP, NULL);
         psi_memstall_leave(&pflags);
         current_proc->in_syscall = 0;
         sched_mb();
