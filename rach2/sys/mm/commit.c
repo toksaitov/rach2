@@ -11,6 +11,7 @@
 #include "../proc/process.h"
 #include "../timer.h"
 #include "paging.h"
+#include "swap.h"
 #include "vm.h"
 
 /* The largest value a /proc/sys file of an unsigned long takes, LONG_MAX. */
@@ -48,10 +49,11 @@ uintptr_t commit_limit(void)
     unsigned long ratio = (unsigned long)overcommit_ratio;
 
     if (overcommit_kbytes) {
-        return (uintptr_t)(overcommit_kbytes / PAGE_KB);
+        return (uintptr_t)(overcommit_kbytes / PAGE_KB + swap_total_pages());
     }
-    /* Linux's total * ratio / 100, in parts that do not overflow on i686. */
-    return (uintptr_t)(total / 100u * ratio + total % 100u * ratio / 100u);
+    /* Linux's total * ratio / 100, in parts that do not overflow on i686,
+     * and the swap. */
+    return (uintptr_t)(total / 100u * ratio + total % 100u * ratio / 100u + swap_total_pages());
 }
 
 /** Log that the calling process was refused `pages`, Linux's line from
@@ -82,7 +84,7 @@ int commit_check(const struct vm_space *vm, uintptr_t pages, long pending)
         return 0;
     }
     if (vm_overcommit_memory == OVERCOMMIT_GUESS) {
-        if (pages <= (uintptr_t)frame_total_count()) {
+        if (pages <= (uintptr_t)frame_total_count() + swap_total_pages()) {
             return 0;
         }
         commit_refused(pages);

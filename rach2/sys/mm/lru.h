@@ -93,7 +93,12 @@ void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed));
 /**
  * Age the lists and reclaim up to `want` frames from their inactive tails,
  * as Linux's shrink_lruvec does at one priority: the file lists, and the
- * anonymous ones once `lru_set_anon_reclaim` gave a reclaimer. Returns the
+ * anonymous ones once `lru_set_anon_reclaim` gave a reclaimer, which first
+ * ask the file lists for the share of `want` that vm.swappiness leaves them,
+ * 200 less swappiness of 200, and the anonymous lists for the rest and what
+ * the file lists could not give, then the file lists again for what is
+ * still short. An anonymous page that goes to swap comes back to the
+ * allocator once it is written, so the count leaves it out. Returns the
  * frames given back to the allocator. Under the big lock, from a thread;
  * nothing here sleeps.
  */

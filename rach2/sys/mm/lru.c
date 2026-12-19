@@ -8,6 +8,7 @@
 #include "paging.h"
 #include "pressure.h"
 #include "rmap.h"
+#include "swap.h"
 #include "../klog.h"
 #include "../lib/kstring.h"
 #include "../lib/lockdep.h"
@@ -412,28 +413,44 @@ static void rescue(void)
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
+/** Age the lists of the kind `anon` and reclaim up to `want` frames from
+ * its inactive list: the frames freed. */
+static uint32_t shrink_kind(int anon, uint32_t want)
+{
+    uint32_t nr = want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u;
+    size_t have;
+
+    if (inactive_low(anon)) {
+        shrink_active(anon, nr);
+    }
+    nr = want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u;
+    have = list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
+    if (nr > have) {
+        nr = (uint32_t)have;
+    }
+    return shrink_inactive(anon, nr, want);
+}
+
 uint32_t lru_shrink(uint32_t want)
 {
-    uint32_t freed = 0, nr;
-    int anon;
+    uint32_t freed = 0, file_want = want;
 
     if (!_state || !current_proc || want == 0) {
         return 0;
     }
     bkl_assert_held();
-    for (anon = 0; anon < 2 && freed < want; anon++) {
-        if (anon && !_anon_reclaim) {
-            break;
-        }
-        nr = want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u;
-        if (inactive_low(anon)) {
-            shrink_active(anon, nr);
-        }
-        nr = want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u;
-        if (nr > list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE)) {
-            nr = (uint32_t)list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
-        }
-        freed += shrink_inactive(anon, nr, want - freed);
+    if (_anon_reclaim) {
+        /* Linux's get_scan_count: anon's share is swappiness of 200. */
+        file_want = want - (uint32_t)(((uint64_t)want * (uint32_t)vm_swappiness) / 200u);
+    }
+    if (file_want) {
+        freed = shrink_kind(0, file_want);
+    }
+    if (_anon_reclaim && freed < want) {
+        freed += shrink_kind(1, want - freed);
+    }
+    if (freed < want && file_want < want) {
+        freed += shrink_kind(0, want - freed);
     }
     if (freed < want) {
         rescue();
