@@ -218,6 +218,13 @@ and reads each device raw: no page may be found there as it was in memory,
 unless
 .Ql rach2.noswapcrypt
 is on the boot line, when some must be.
+Run as
+.Ql swapcryptmusl -c 256 /data/trial/swapcryptmusl.swap
+on a machine of any size, it makes the swap file, writes 256 MiB from a
+memory group whose
+.Pa memory.high
+is a quarter of that, reads it back, and gives the rate pages went to swap
+and came back, without the raw search.
 .Pp
 The manual check
 .Pa tests/musl/swapiomusl.c ,

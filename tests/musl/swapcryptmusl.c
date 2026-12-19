@@ -4,11 +4,21 @@
  * every page reads back as written across a full swap and a swapoff.
  *
  * Usage: swapcryptmusl DEVICE [EXT2DEVICE]
+ *        swapcryptmusl -c MIB AREA
  *
  * DEVICE is a disk that mkswap(8) has prepared, all zeros past its header.
  * EXT2DEVICE, when given, is an ext2 volume of 4 KiB blocks, which the
  * check mounts on /tmp/swapcryptmusl.mnt, makes a swap file of
  * SWAP_FILE_MIB on, and runs the same rows on.
+ *
+ * With -c, the check measures swap on a machine of any size: it turns AREA
+ * on ahead of any other area, writes MIB of memory from a memory group of
+ * its own (GROUP) whose memory.high is a quarter of MIB, so that the
+ * group's reclaim sends the rest to swap, and runs the same rows but the
+ * raw search, which the runs in QEMU make; then it leaves the group,
+ * removes it and turns AREA off. AREA is a block device that mkswap(8) has
+ * prepared, or else the path of a swap file of twice MIB that the check
+ * makes on an ext2 volume and removes at the end.
  *
  * Each page is written as 256 records of 16 bytes: the 8 bytes of MARK, the
  * page's number and the record's. For each area, in order: swapon adds it;
@@ -26,12 +36,18 @@
  * search counts the whole volume.
  *
  * It prints the time each fill and read took, and the rate at which pages
- * went to swap and came back, for the record, and SWAPCRYPTMUSL OK and exits
+ * went to swap and came back, for the record; the kernel's log has the
+ * cipher's own speed, in the line of `swap: crypt:`. It prints
+ * SWAPCRYPTMUSL OK and exits
  * 0 when every check held, or SWAPCRYPTMUSL FAIL with the reason of each
  * that failed and exits 1. Run it as root on a machine of 128 MiB with no
  * other area on, from the debug shell:
  *
  *     exec /musl/swapcryptmusl /dev/disk0 /dev/disk1
+ *
+ * or as root on any machine with an ext2 volume at /data:
+ *
+ *     swapcryptmusl -c 256 /data/trial/swapcryptmusl.swap
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -54,6 +70,8 @@
 #define MOUNT_DIR     "/tmp/swapcryptmusl.mnt"
 #define SWAP_FILE     MOUNT_DIR "/swapfile"
 #define MARK          0x31746d6b4d434253ull /* "SBCMkmt1" */
+#define CGROUP_ROOT   "/sys/fs/cgroup"
+#define GROUP         CGROUP_ROOT "/swapcryptmusl"
 
 /* The failed checks. */
 static int failures;
@@ -182,17 +200,26 @@ static void progress(const char *what)
     fflush(stdout);
 }
 
-/** Write chunks until SwapFree is under an eighth of the area of `swap_kb`,
- * or memory and seven eighths of the area are spent. */
-static void fill(long swap_kb)
+/**
+ * Write `mib` chunks, or, when `mib` is 0, chunks until SwapFree is under an
+ * eighth of the area of `swap_kb`, or memory and seven eighths of the area
+ * are spent. Half of what is past memory, or past the group's memory.high
+ * of a quarter of `mib`, must go to swap.
+ */
+static void fill(long swap_kb, unsigned long mib)
 {
     long out0 = field("/proc/vmstat", "pswpout"), out;
     unsigned long most =
         (unsigned long)(field("/proc/meminfo", "MemTotal") + swap_kb / 8 * 7) / (CHUNK / 1024ul);
+    long want = (long)(swap_kb / 2 / (PAGE / 1024));
     double t0 = now(), t;
 
+    if (mib != 0) {
+        most = mib;
+        want = (long)((mib - mib / 4) * (CHUNK / PAGE) / 2);
+    }
     while (chunk_count < most && chunk_count < CHUNKS_MOST &&
-           field("/proc/meminfo", "SwapFree") > swap_kb / 8) {
+           (mib != 0 || field("/proc/meminfo", "SwapFree") > swap_kb / 8)) {
         unsigned char *p =
             mmap(NULL, CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         unsigned long i;
@@ -211,8 +238,8 @@ static void fill(long swap_kb)
     printf("swapcryptmusl: fill: %lu MiB written in %.2f s, %ld pages out, %.1f MiB/s out\n",
            chunk_count, t, out, (double)out * PAGE / CHUNK / (t > 0 ? t : 1));
     fflush(stdout);
-    if (out < (long)(swap_kb / 2 / (PAGE / 1024))) {
-        miss("the fill moved less than half the area to swap");
+    if (out < want) {
+        miss("the fill moved less than half of what it should to swap");
     }
 }
 
@@ -385,26 +412,134 @@ static void judge_scan(const char *path, unsigned long from)
     }
 }
 
-/** The rows on the area at `path`, a prepared partition or swap file. 0
- * when it went on and off. */
-static int area_rows(const char *path)
+/** Write `text` to the file `path`: 0, or -1 with errno. */
+static int put(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY), rc = 0;
+
+    if (fd < 0) {
+        return -1;
+    }
+    if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) {
+        rc = -1;
+    }
+    close(fd);
+    return rc;
+}
+
+/* The group the check was in before it joined GROUP, as a path below
+ * CGROUP_ROOT, and whether it mounted CGROUP_ROOT itself. */
+static char home_group[512];
+static int mounted_cgroup;
+
+/**
+ * Move this process into GROUP, made here with memory.high of `high_mib`,
+ * mounting the cgroup2 hierarchy first if nothing is mounted at
+ * CGROUP_ROOT. 0, or -1 with the failure recorded.
+ */
+static int group_join(unsigned long high_mib)
+{
+    char text[64], why[200], line[600];
+    FILE *f;
+
+    if (access(CGROUP_ROOT "/cgroup.procs", F_OK) != 0) {
+        if (mount("cgroup2", CGROUP_ROOT, "cgroup2", 0, NULL) != 0) {
+            snprintf(why, sizeof(why), "mount cgroup2: errno %d", errno);
+            miss(why);
+            return -1;
+        }
+        mounted_cgroup = 1;
+    }
+    strcpy(home_group, CGROUP_ROOT);
+    f = fopen("/proc/self/cgroup", "r");
+    while (f && fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "0::", 3) == 0) {
+            line[strcspn(line, "\n")] = '\0';
+            snprintf(home_group, sizeof(home_group), "%s%s", CGROUP_ROOT,
+                     strcmp(line + 3, "/") == 0 ? "" : line + 3);
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    (void)put(CGROUP_ROOT "/cgroup.subtree_control", "+memory");
+    if (mkdir(GROUP, 0755) != 0 && errno != EEXIST) {
+        snprintf(why, sizeof(why), "mkdir %s: errno %d", GROUP, errno);
+        miss(why);
+        return -1;
+    }
+    snprintf(text, sizeof(text), "%luM", high_mib);
+    if (put(GROUP "/memory.high", text) != 0) {
+        snprintf(why, sizeof(why), "memory.high of %s: errno %d", GROUP, errno);
+        miss(why);
+        rmdir(GROUP);
+        return -1;
+    }
+    snprintf(text, sizeof(text), "%ld", (long)getpid());
+    if (put(GROUP "/cgroup.procs", text) != 0) {
+        snprintf(why, sizeof(why), "joining %s: errno %d", GROUP, errno);
+        miss(why);
+        rmdir(GROUP);
+        return -1;
+    }
+    printf("swapcryptmusl: in %s, memory.high %luM\n", GROUP, high_mib);
+    return 0;
+}
+
+/** Move this process back to the group it came from and remove GROUP. */
+static void group_leave(void)
+{
+    char path[600], text[32], why[200];
+
+    snprintf(path, sizeof(path), "%s/cgroup.procs", home_group);
+    snprintf(text, sizeof(text), "%ld", (long)getpid());
+    if (put(path, text) != 0 && put(CGROUP_ROOT "/cgroup.procs", text) != 0) {
+        snprintf(why, sizeof(why), "leaving %s: errno %d", GROUP, errno);
+        miss(why);
+        return;
+    }
+    if (rmdir(GROUP) != 0) {
+        snprintf(why, sizeof(why), "rmdir %s: errno %d", GROUP, errno);
+        miss(why);
+    }
+    if (mounted_cgroup) {
+        umount(CGROUP_ROOT);
+    }
+}
+
+/**
+ * The rows on the area at `path`, a prepared partition or swap file: the
+ * area all but filled when `mib` is 0, otherwise `mib` written from GROUP,
+ * with the area ahead of any other. 0 when it went on and off.
+ */
+static int area_rows(const char *path, unsigned long mib)
 {
     long total0 = field("/proc/meminfo", "SwapTotal"), size, wrong;
+    int flags = mib != 0 ? SWAP_FLAG_PREFER | (32767 & SWAP_FLAG_PRIO_MASK) : 0;
     char why[200];
 
     printf("swapcryptmusl: %s\n", path);
     fflush(stdout);
-    if (swapon(path, 0) != 0) {
+    if (mib != 0 && group_join(mib / 4) != 0) {
+        return -1;
+    }
+    if (swapon(path, flags) != 0) {
         snprintf(why, sizeof(why), "swapon %s: errno %d", path, errno);
         miss(why);
+        if (mib != 0) {
+            group_leave();
+        }
         return -1;
     }
     size = field("/proc/meminfo", "SwapTotal") - total0;
     progress("before the fill");
-    fill(size);
+    fill(size, mib);
     progress("after the fill");
     registers_row();
     read_back();
+    if (mib != 0) {
+        group_leave();
+    }
     unmap_from(chunk_count / 3);
     progress("before swapoff");
     if (swapoff(path) != 0) {
@@ -423,14 +558,13 @@ static int area_rows(const char *path)
     return 0;
 }
 
-/** Make the swap file of SWAP_FILE_MIB on the volume mounted at MOUNT_DIR:
- * zeros written whole, so that it has no holes, then Linux's header. 0 or
- * -1. */
-static int make_swap_file(void)
+/** Make the swap file `path` of `mib`: zeros written whole, so that it has
+ * no holes, then Linux's header. 0 or -1. */
+static int make_swap_file(const char *path, unsigned long mib)
 {
     static uint32_t page[PAGE / 4];
-    unsigned long i, pages = SWAP_FILE_MIB * (CHUNK / PAGE);
-    int fd = open(SWAP_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    unsigned long i, pages = mib * (CHUNK / PAGE);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 
     if (fd < 0) {
         return -1;
@@ -466,12 +600,12 @@ static void file_rows(const char *dev)
         rmdir(MOUNT_DIR);
         return;
     }
-    if (make_swap_file() != 0) {
+    if (make_swap_file(SWAP_FILE, SWAP_FILE_MIB) != 0) {
         snprintf(why, sizeof(why), "making the swap file: errno %d", errno);
         miss(why);
         on = -1;
     } else {
-        on = area_rows(SWAP_FILE);
+        on = area_rows(SWAP_FILE, 0);
     }
     if (umount(MOUNT_DIR) != 0) {
         miss("the volume of the swap file did not unmount");
@@ -483,17 +617,41 @@ static void file_rows(const char *dev)
     }
 }
 
+/** The rows of -c: `mib` written from GROUP to the area `path`, a prepared
+ * block device, or a swap file made here and removed after. */
+static void group_rows(unsigned long mib, const char *path)
+{
+    struct stat st;
+    char why[200];
+
+    if (stat(path, &st) == 0 && S_ISBLK(st.st_mode)) {
+        (void)area_rows(path, mib);
+        return;
+    }
+    if (make_swap_file(path, 2 * mib) != 0) {
+        snprintf(why, sizeof(why), "making %s: errno %d", path, errno);
+        miss(why);
+    } else {
+        (void)area_rows(path, mib);
+    }
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        fprintf(stderr, "usage: swapcryptmusl DEVICE [EXT2DEVICE]\n");
+    if (argc == 4 && strcmp(argv[1], "-c") == 0 && strtoul(argv[2], NULL, 10) >= 8) {
+        group_rows(strtoul(argv[2], NULL, 10), argv[3]);
+    } else if (argc == 2 || argc == 3) {
+        if (area_rows(argv[1], 0) == 0) {
+            judge_scan(argv[1], PAGE);
+        }
+        if (argc > 2) {
+            file_rows(argv[2]);
+        }
+    } else {
+        fprintf(stderr, "usage: swapcryptmusl DEVICE [EXT2DEVICE]\n"
+                        "       swapcryptmusl -c MIB AREA\n");
         return 2;
-    }
-    if (area_rows(argv[1]) == 0) {
-        judge_scan(argv[1], PAGE);
-    }
-    if (argc > 2) {
-        file_rows(argv[2]);
     }
     if (failures != 0) {
         return 1;
