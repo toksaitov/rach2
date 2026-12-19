@@ -625,6 +625,6 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-19, the testing host, milestone 92, task #6622, whose test of the Lenovo's lock races two takers of a lock that one mkdir makes.
 * Reproduction: on ext4 or tmpfs, 300 rounds of two background shells that wait for one file, then run `mkdir DIR && stat -c %i DIR`, with DIR removed between rounds, gave both an inode in 40 rounds on ext4 and 18 on tmpfs, each time the same inode.
 * Evidence: task #6622's comments; `tools/flow/test_lenovo_lock.sh` on a directory of the testing host.
-* Rach2: `tools/flow/lenovo_lock.sh` makes the holder's file with the shell's noclobber, which opens it with O_EXCL, after the mkdir, so that two callers whose mkdir both succeed still make one holder, in commit e66faf13b. The lock lives on the Lenovo's NixOS, whose mkdir is GNU's, but its test races takers on the testing host too.
+* Rach2: `tools/flow/lenovo_lock.sh` makes the holder's file with the shell's noclobber, which opens it with O_EXCL, after the mkdir, so that two callers whose mkdir both succeed still make one holder, in commit 160169256. The lock lives on the Lenovo's NixOS, whose mkdir is GNU's, but its test races takers on the testing host too.
 * Status: unreported.
 * Next: read uutils' `src/uu/mkdir/src/mkdir.rs` at 0.10.0 and at its main branch for the step that takes an existing directory for one it made, then report it with the reproduction above.
