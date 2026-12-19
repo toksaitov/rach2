@@ -470,7 +470,8 @@ static unsigned now_us(void)
  * each uname(2) and keep the count and the longest in `z`; exits 0. */
 static void zap_waiter(struct zap_share *z)
 {
-    static char uts[6 * 65];
+    static char uts[6 * 65]; /* struct new_utsname */
+    char *out = uts;         /* the kernel writes it through the cast */
     unsigned calls = 0, longest = 0, t0, took;
 
     z->started = 1;
@@ -479,7 +480,7 @@ static void zap_waiter(struct zap_share *z)
     }
     while (!z->stop) {
         t0 = now_us();
-        syscall1(SYS_UNAME, (long)uts);
+        syscall1(SYS_UNAME, (long)out);
         took = now_us() - t0;
         longest = took > longest ? took : longest;
         calls++;
