@@ -94,6 +94,9 @@ RECOVERY = (os.path.join(BUILD, "rach2-recovery/kernel"),
 # number, first sector, sectors, and for 5, 6 and 7 the type, GUID and name.
 SECTORS = 488397168
 DISK_GUID = "1ACEF00D-0F1E-4D2C-8B3A-C0FFEE000001"
+# The root image of the new system, on the data partition, entry 6, where
+# release_check.py's own disk has it on entry 5.
+rc.IMAGE = "GPTID=%s,6:%s" % (DISK_GUID.lower(), check.IMAGE)
 LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
 SWAP = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"
 TABLE = {
