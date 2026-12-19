@@ -419,7 +419,11 @@ static void check_small(void)
  * it. A change of 65,536 pixels coded at 30 in 8,192 bytes costs twice that
  * at RDP_SHARP_QP, 16,407 bytes by the steps of 57/64; learned again and
  * again, it is chosen again for the same bytes, and 36 for half of them.
- * What a refinement or a small change cost teaches nothing.
+ * What a refinement or a small change cost teaches nothing. A change a frame
+ * after another has a frame's share alone, however much of half a second's
+ * rate the line has left: at 1 Mbit/s and 30 frames a second 4,369 bytes,
+ * which take it to 36; an IDR, or a change once RDP_QPRATE_MOTION_NS has
+ * passed or after a refinement, has the rest of the half second.
  */
 static void check_qprate(void)
 {
@@ -448,6 +452,13 @@ static void check_qprate(void)
     rdp_qprate_coded(&r, 131072, 30, 65536, 8192, 0, now);
     assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == RDP_QPRATE_MAX);
     assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now + second / 2) == 30);
+    now += 40 * second;
+    rdp_qprate_coded(&r, 131072, 30, 65536, 8192, 0, now);
+    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 0, now + second / 30) == 36);
+    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 1, now + second / 30) == RDP_SHARP_QP);
+    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 0, now + RDP_QPRATE_MOTION_NS) == RDP_SHARP_QP);
+    rdp_qprate_coded(&r, 131072, RDP_SHARP_QP, 0, 8192, 0, now + second);
+    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 0, now + second + second / 30) == RDP_SHARP_QP);
 }
 
 /**
