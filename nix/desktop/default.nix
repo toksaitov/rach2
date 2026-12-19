@@ -130,6 +130,15 @@ let
       ./panel-markup.patch
     ];
   });
+  # Xfce's screenshot program, which captures the active window under
+  # Wayland too, as screenshooter-window.patch says. Its panel plugin is
+  # built against the patched panel's library, as the Whisker Menu is.
+  screenshooter =
+    (pkgs.xfce4-screenshooter.override { xfce4-panel = xfcePanel; }).overrideAttrs
+      (old: {
+        pname = "rach2-xfce4-screenshooter";
+        patches = (old.patches or [ ]) ++ [ ./screenshooter-window.patch ];
+      });
   pulsePlugin = pkgs.xfce4-pulseaudio-plugin.overrideAttrs (old: {
     pname = "rach2-xfce4-pulseaudio-plugin";
     patches = (old.patches or [ ]) ++ [ ./panel-rdp-playback.patch ];
@@ -224,24 +233,32 @@ let
   # The volume and brightness keys keep labwc's own bindings, which run pactl
   # and brightnessctl, but for the step down in brightness, which stops at a
   # twentieth of the maximum, as the GNU root's acpid action does, since
-  # labwc's reaches 0 and turns the panel off. The GNU root's own rc.xml and
-  # this one without that binding count among the former defaults, so a home
-  # that an earlier generation gave either takes this one. A change of the GNU
-  # root's rc.xml lists the digest of this one in its rc.xml.former too.
+  # labwc's reaches 0 and turns the panel off. Print, Alt+Print and
+  # Shift+Print run xfce4-screenshooter for the whole screen, the active window
+  # and a region, as Xfce's keyboard shortcuts do under X11, which labwc does
+  # not read. The GNU root's own rc.xml and this one without the step down or
+  # without the screenshot keys count among the former defaults, so a home
+  # that an earlier generation gave any of them takes this one. A change of
+  # the GNU root's rc.xml lists the digest of this one in its rc.xml.former too.
   labwcConfig = pkgs.runCommand "rach2-xfce-labwc" { } ''
     mkdir -p $out
     sed 's|^  <desktops number="4"/>$|  <desktops number="4">\n    <names>\n      <name>1</name>\n      <name>2</name>\n      <name>3</name>\n      <name>4</name>\n    </names>\n  </desktops>|' \
         ${defaults + "/labwc/rc.xml"} > named.xml
     grep -q '^      <name>4</name>$' named.xml
     sed 's|^  </keyboard>$|    <keybind key="XF86MonBrightnessDown">\n      <action name="Execute" command="sh -c '"'"'brightnessctl --min-value=$(($(brightnessctl max) / 20)) set 10%-'"'"'"/>\n    </keybind>\n  </keyboard>|' \
-        named.xml > $out/rc.xml
-    grep -q 'brightnessctl --min-value' $out/rc.xml
+        named.xml > bright.xml
+    grep -q 'brightnessctl --min-value' bright.xml
+    sed 's|^  </keyboard>$|    <keybind key="Print">\n      <action name="Execute" command="xfce4-screenshooter -f"/>\n    </keybind>\n    <keybind key="A-Print">\n      <action name="Execute" command="xfce4-screenshooter -w"/>\n    </keybind>\n    <keybind key="S-Print">\n      <action name="Execute" command="xfce4-screenshooter -r"/>\n    </keybind>\n  </keyboard>|' \
+        bright.xml > $out/rc.xml
+    grep -q 'xfce4-screenshooter -r' $out/rc.xml
     {
         cat ${defaults + "/labwc/rc.xml.former"}
         sum=$(sha256sum < ${defaults + "/labwc/rc.xml"})
         echo "''${sum%% *} the GNU root's, with labwc's names of the workspaces"
         sum=$(sha256sum < named.xml)
         echo "''${sum%% *} the system's, with labwc's step down in brightness"
+        sum=$(sha256sum < bright.xml)
+        echo "''${sum%% *} the system's, with no screenshot keys"
     } > $out/rc.xml.former
   '';
 
@@ -459,6 +476,7 @@ in
           pkgs.garcon
           pkgs.xfce4-panel
           pkgs.xfce4-pulseaudio-plugin
+          pkgs.xfce4-screenshooter
           pkgs.xfdesktop
           # Its picture and its controls are two windows under Wayland; mpv,
           # below, plays in one.
@@ -521,6 +539,7 @@ in
           keyboardMark
           pactl
           pulsePlugin
+          screenshooter
           theme
           wallpapers
           whiskerMenu
