@@ -3273,6 +3273,15 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
     return b;
 }
 
+/** Report a cache miss for which no buffer could be had. */
+static void buffer_refused(void)
+{
+    if (current_proc) {
+        current_proc->frame_refused = 1;
+    }
+    klog(KLOG_WARN, "bcache", "get: no free buffer");
+}
+
 /**
  * The two gets: `bcache_get`, and with `blank` set `bcache_get_blank`.
  *
@@ -3292,7 +3301,8 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
  * second one. Every buffer changes hands here, so here a discard mark left
  * by a device that went while the buffer was held is cleared. NULL for a
  * block past the device's end, a cache with no buffer to give, or a failed
- * read.
+ * read. A cache with no buffer to give marks the caller's frame refusal,
+ * so a mapped file's fault can retry through the OOM path.
  *
  * A hit and a miss that finds a clean victim near the head of the release
  * order (`victim_clean`) take `cache_spin` alone, so a caller reads a cached
@@ -3372,7 +3382,7 @@ again:
         }
         if (!victim) {
             cache_unlock(flags);
-            klog(KLOG_WARN, "bcache", "get: no free buffer");
+            buffer_refused();
             goto done;
         }
         if (victim->dirty) {
@@ -5477,18 +5487,19 @@ int bcache_device_holds(block_device_t *dev)
  * (`victim_fit`); or the image an unheld dirty buffer waits for, which the
  * eviction could write too, and whose page goes back to the heap once it
  * is written. `cache_spin` is held, taken with `*flags`, and let go every
- * WALK_BATCH buffers (`walk_pause`); the walk ends where the buffer it
+ * WALK_BATCH buffers (`walk_pause`) and examines at most `scan` buffers;
+ * the walk ends where the buffer it
  * goes on from has left the release order meanwhile. `wb_lock` is
  * held. A returned buffer is kept in its waiters until `shrink_written`
  * gives that reference back on every outcome of the write. */
-static struct bbuf *shrink_dirty(uint32_t *flags)
+static struct bbuf *shrink_dirty(uint32_t *flags, uint32_t scan)
 {
     struct first_ask ask = {0, 0};
     struct bbuf *b, *image;
     uint32_t n = 0;
     int fit;
 
-    for (b = lru_head; b; b = b->lru_next) {
+    for (b = lru_head; b && n < scan; b = b->lru_next) {
         if (++n % WALK_BATCH == 0) {
             *flags = walk_pause(b, 0, *flags);
             if (!on_lru(b)) {
@@ -5646,18 +5657,28 @@ static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t
 }
 
 /** The writing pass of `bcache_scan`: writes the dirty buffers back and
- * frees them until `want` came back or `budget` writes were made. Returns
+ * frees them until `want` came back, `scan` entries were examined or
+ * `budget` writes were made. Returns
  * the buffers freed and adds them to `*written`. Called without
  * `cache_spin`; takes `wb_lock`. */
-static uint32_t scan_dirty(uint32_t want, int budget, uint32_t *written)
+static uint32_t scan_dirty(uint32_t want, uint32_t scan, int budget, uint32_t *written)
 {
     struct bbuf *b;
     uint32_t got = 0, flags;
+    uint64_t visits, used;
 
     wb_take();
+    flags = cache_lock();
+    visits = stat_visits;
+    cache_unlock(flags);
     while (got < want && budget-- > 0) {
         flags = cache_lock();
-        b = shrink_dirty(&flags);
+        used = stat_visits - visits;
+        if (used >= scan) {
+            cache_unlock(flags);
+            break;
+        }
+        b = shrink_dirty(&flags, scan - (uint32_t)used);
         cache_unlock(flags);
         if (!b) {
             break;
@@ -5700,7 +5721,7 @@ uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *writ
         budget = (int)(want - got);
     }
     visits = stat_visits;
-    got += scan_dirty(want - got, budget, written);
+    got += scan_dirty(want - got, scan - seen, budget, written);
     *scanned += (uint32_t)(stat_visits - visits);
     return got;
 }
