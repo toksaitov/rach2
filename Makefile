@@ -932,6 +932,7 @@ LIFECYCLE_SCENARIOS = build/tests/cases/machine/acpi_scenario \
                       build/tests/cases/machine/man_scenario \
                       build/tests/cases/machine/memory_scenario \
                       build/tests/cases/machine/oompressure_scenario \
+                      build/tests/cases/machine/mempressure_scenario \
                       build/tests/cases/machine/levels_scenario \
                       build/tests/cases/machine/mixerkept_scenario \
                       build/tests/cases/machine/mount_scenario \

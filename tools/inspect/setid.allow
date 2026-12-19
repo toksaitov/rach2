@@ -42,6 +42,15 @@ trusted file 0755:0:0 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
 sentinel /sbin/init 0755:0:0
 init test/oompressure-guest
 
+# The six working sets and SSH listener run from a private test image.
+manifest memory-pressure
+trusted file 0755:0:0 /sbin/init build/utils/sbin/test/memory-pressure
+trusted file 0755:0:0 /bin/memory-pressure-init tests/kvm/memory-pressure-init.sh
+trusted file 0755:0:0 /bin/memory-pressure build/utils/sbin/test/memory-pressure
+trusted file 0755:0:0 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
+sentinel /sbin/init 0755:0:0
+init test/memory-pressure
+
 # The cgroup2 fixture runs its check as process 1 and nothing else.
 manifest cgroup2-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/test/cgroup2-guest

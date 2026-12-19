@@ -1901,6 +1901,30 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
                              $(ARCH_BUILD)/tests/memprobe | preflight krffs
 	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
 
+# `tests/run mempressure`: six anonymous working sets with real SSH logins,
+# on a RAM root and a private data disk with one ext2 partition. The partition
+# case formats the partition as swap; the file case puts swap on ext2.
+$(ARCH_BUILD)/utils/sbin/test/memory-pressure: tests/kvm/memory-pressure.c $(LIBC_STAMP)
+	@mkdir -p $(@D)
+	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
+	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
+
+$(IMAGES_DIR)/mempressure-test.krffs: krffs/manifests/memory-pressure.manifest \
+    tests/kvm/memory-pressure-init.sh $(IMAGE_TOOLS) $(BUSYBOX_BIN) $(DROPBEAR_BIN) \
+    $(ARCH_BUILD)/utils/sbin/test/memory-pressure | preflight krffs
+	$(MKIMAGE) krffs/manifests/memory-pressure.manifest $@ 8 1024
+
+$(IMAGES_DIR)/mempressure-swap.disk: $(MKMBR)
+	@mkdir -p $(@D)
+	@set -e; tmp=$@.tmp; trap 'rm -f "$$tmp"' EXIT INT TERM; \
+	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=145; \
+	    $(MKMBR) --lba "$$tmp" 2048:294912:83; \
+	    . tools/setup/e2fsprogs_path.sh; \
+	    E2FSPROGS_FAKE_TIME=1 mke2fs -q -F -t ext2 -b 4096 -I 128 \
+	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 36864; \
+	    mv "$$tmp" $@
+
 # `tests/run cgroup2`: the cgroup v2 hierarchy from process 1 of a machine of
 # its own: a service started into its group with clone3, whose worker stays a
 # member, with its thread, after its manager has gone; a threaded process moved
