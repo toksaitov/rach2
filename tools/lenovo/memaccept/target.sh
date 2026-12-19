@@ -38,8 +38,9 @@
 #             set of 1.5 times memory, half of it files each maps from DIR
 #             and half anonymous, with swap to spare; the kernel must end
 #             one, alone, with the reason stall, 20 to 40 s after the touches
-#             begin. Then a similar load whose hot pages fit memory must run
-#             60 s with no death, each worker touching pages every 5 s.
+#             begin. Then four workers that write 1.25 times memory once
+#             over 60 s, reading none of it back, must run with no death,
+#             each writing pages in every 5 s.
 #   exhaust   3: a runaway takes memory until the kernel ends it, ROUNDS
 #             times; each time it alone dies, by a kill the kernel logs, and
 #             the protected services keep their processes.
@@ -592,22 +593,20 @@ do_stall()
     fi
     [ "$swap_at" -gt $((MEM_KIB / 64)) ] || why="${why:+$why; }no swap to spare at the kill: SwapFree $swap_at kB"
     figures="stall: $total MiB in 4 workers, $file% of it files, on $mem MiB with $swapfree MiB of swap free; killed ${vpid:-nothing}${victim:+ $after s after the touches began, SwapFree $swap_at kB, \"$(echo "$victim" | cut -d' ' -f4-)\"}"
-    # The load that makes progress: its hot pages fit what memory offers.
-    avail=$(($(meminfo MemAvailable) / 1024))
+    # The load that makes progress writes its memory once and reads none of
+    # it back, as the progress row of tests/musl/stallkillmusl.c does.
     ptotal=$((mem * 5 / 4))
     [ $ptotal -le $((mem + swapfree / 2)) ] || ptotal=$((mem + swapfree / 2))
-    hot=$((avail * 70 / ptotal))
-    [ $hot -ge 1 ] || hot=1
     kill2=$(vmstat oom_kill)
-    load_case progress "$ptotal" "$file" "$hot" 60 0
+    load_case progress "$ptotal" 0 0 60 0
     pdeaths=$(grep -c 'load: died:' "$DIR/progress.out")
     pkills=$(kills "$LOAD_S" | grep -c .)
     least=$(sed -n 's/.*least touches of a living worker in 5 s \([0-9]*\)$/\1/p' "$DIR/progress.out")
     pswap=$(awk '/load: at [0-9]+ s:/ { n = split($0, w, " "); s = w[n - 1] } END { print s + 0 }' "$DIR/progress.out")
     [ "$pdeaths" -eq 0 ] || why="${why:+$why; }the load that makes progress lost $pdeaths workers"
     [ "$pkills" -eq 0 ] && [ "$(vmstat oom_kill)" -eq "$kill2" ] || why="${why:+$why; }the kernel killed during the load that makes progress"
-    [ "${least:-0}" -gt 0 ] || why="${why:+$why; }a worker of the load that makes progress touched nothing for 5 s"
-    figures="$figures; progress: $ptotal MiB with $hot% hot, 60 s, deaths $pdeaths, least touches in 5 s ${least:-0}, SwapFree at the end $pswap kB"
+    [ "${least:-0}" -gt 0 ] || why="${why:+$why; }a worker of the load that makes progress wrote nothing for 5 s"
+    figures="$figures; progress: $ptotal MiB written once over 60 s, deaths $pdeaths, least pages written in 5 s ${least:-0}, SwapFree at the end $pswap kB"
     verdict "$why" "$figures"
 }
 
