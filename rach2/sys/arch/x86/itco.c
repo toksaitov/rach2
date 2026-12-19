@@ -12,6 +12,9 @@
 #define TCO1_CNT          0x08
 #define TCO_TMR           0x12
 #define TCO_HALT          0x0800u
+/* TCO1_CNT's TCO_LOCK, bit 12, which firmware sets to keep TCO_EN in SMI_EN
+ * from changing until the next reset (Intel 8-series PCH datasheet, 12.9.6). */
+#define TCO_LOCK          0x1000u
 #define TCO_NO_REBOOT     0x20u
 #define TCO_MASK          0x03FFu
 /* SMI_EN at PMBASE + 0x30, and its TCO_EN, bit 13, through which the first
@@ -557,7 +560,9 @@ static int itco_bool(const char *key, int dflt)
  * `iTCO_wdt.turn_SMI_watchdog_clear_off` is at least the TCO's version, 2,
  * as iTCO_wdt_probe does (iTCO_wdt.c:131 and 541); Linux's default, 1,
  * leaves the firmware's SMI on the first stage's expiry, which on the
- * Lenovo leaves the machine down instead of reset.
+ * Lenovo leaves the machine down instead of reset. Linux does not read the
+ * bit back; this reads it and logs a clear that TCO_LOCK refused, since the
+ * first stage then still goes to the firmware.
  */
 static void itco_smi_option(uint16_t pm)
 {
@@ -568,6 +573,12 @@ static void itco_smi_option(uint16_t pm)
     }
     value = inl((uint16_t)(pm + SMI_EN));
     outl((uint16_t)(pm + SMI_EN), value & ~SMI_TCO_EN);
+    if (inl((uint16_t)(pm + SMI_EN)) & SMI_TCO_EN) {
+        klog(KLOG_WARN, "watchdog",
+             "refused: iTCO_wdt.turn_SMI_watchdog_clear_off: TCO_EN stays set, TCO_LOCK %d",
+             (itco_rd(NULL, TCO1_CNT) & TCO_LOCK) != 0);
+        return;
+    }
     klog(KLOG_INFO, "watchdog", "SMI_EN: TCO_EN cleared, was %d", (value & SMI_TCO_EN) != 0);
 }
 
