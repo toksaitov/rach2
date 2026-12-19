@@ -1387,6 +1387,7 @@ void _irq_router(isr_params_t *params)
     }
     if (params->vector == IRQ_VECTOR(0) && (timer_kind & APIC_HR_TICK) != 0) {
         if (!FRAME_USER(params) && FRAME_PC(params) != (unsigned long)arch_idle_resume) {
+            bkl_tick_hold((uintptr_t)FRAME_PC(params), fp);
             bkl_profile_sample((uintptr_t)FRAME_PC(params), fp);
         }
         watchdog_tick(params);

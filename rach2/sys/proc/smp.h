@@ -175,6 +175,8 @@ void bkl_mem_break(void);
 
 struct bkl_mem_stats {
     uint64_t holds, max_us, span_us;
+    uint64_t steal_us; /* the host's steal time in the longest hold */
+    uint64_t gap_us;   /* its longest stretch without a tick */
     const char *site, *longest;
     uint32_t vector;
     int32_t nr;
@@ -182,7 +184,8 @@ struct bkl_mem_stats {
 
 /** Return the number and longest duration (us) of completed outer holds
  * overlapping work of `kind`, the last named site, the longest interval's
- * site and duration in that hold, and the vector and system call of the
+ * site and duration in that hold, the host's steal time in it and its
+ * longest stretch without a tick, and the vector and system call of the
  * entry. The caller holds the big lock. Times are zero without a clock
  * calibrated for cycle measurements. */
 void bkl_mem_stats(int kind, struct bkl_mem_stats *stats);
@@ -292,6 +295,16 @@ void smp_call_end(uint32_t nr, int ioctl, uint64_t start);
  * the table has a spinlock of its own. Interrupts are off. */
 void bkl_profile_sample(uintptr_t pc, uintptr_t fp);
 
+/** Sample from the tick a hold of the big lock that the code it stopped at
+ * `pc`, with the frame pointer `fp`, has under way: note the stretch since
+ * the hold's take or its last tick, the longest of which shows a hold that
+ * ran with interrupts off or whose processor the host did not run, and,
+ * for a hold of 16 ms or more, keep the sample in bkl/long's ring and
+ * count it in the long holds' profile. Nothing when this processor holds no
+ * big lock. The tick calls it before it takes the lock, for any kernel-mode
+ * frame but an idle halt. Interrupts are off. */
+void bkl_tick_hold(uintptr_t pc, uintptr_t fp);
+
 /** Write the call counts as debugfs's `bkl/calls` shows them, as far as `cap`
  * bytes at `buf` go, and return the whole text's length: for each system call,
  * entry vector, kernel thread and ioctl request with any count, the calls,
@@ -327,12 +340,15 @@ int32_t smp_calls_store(void *data, const char __user *buf, uint32_t len);
 void bkl_note_switch(const struct process *old, const struct process *next, int yielded);
 
 /** Write debugfs's bkl/long, the latest interrupt sample of each of the
- * last 32 holds sampled at 16 ms or older. `buf` and `cap` are as for
- * smp_calls_show; a NULL buffer snapshots the ring for the output call.
+ * last 32 holds sampled at 16 ms or older, with the host's steal time and
+ * the longest stretch without a tick in each so far, then the profile of
+ * the ticks that found such a hold (`bkl_tick_hold`). `buf` and `cap` are
+ * as for smp_calls_show; a NULL buffer snapshots both for the output call.
  * The caller holds the big lock. */
 int32_t smp_long_show(void *data, char *buf, uint32_t cap);
 
-/** Zero the long-hold ring; `len`. The caller holds the big lock. */
+/** Zero the long-hold ring and its profile; `len`. The caller holds the
+ * big lock. */
 int32_t smp_long_store(void *data, const char __user *buf, uint32_t len);
 
 /* The scheduler's events in bkl/trace. */
