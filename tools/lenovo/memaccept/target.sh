@@ -9,7 +9,7 @@
 #   sh target.sh DIR exhaust ROUNDS
 #   sh target.sh DIR data
 #   sh target.sh DIR lock
-#   sh target.sh DIR enrol ACCOUNT < PASSWORD
+#   sh target.sh DIR enrol ACCOUNT PORT < PASSWORD
 #   sh target.sh DIR clock ACCOUNT
 #   sh target.sh DIR clean
 #   sh target.sh after BOOT DEVICE BLOCKS INODES
@@ -62,20 +62,23 @@
 #             are BLOCKS and INODES on DEVICE, mounted by Rach2's ext2 with
 #             no fault found.
 #
-# enrol enrols ACCOUNT for the remote desktop with the password on standard
-# input for this run, and is refused when ACCOUNT is enrolled already; clock
+# enrol starts the run's own remote desktop listener, a second rdpd with the
+# installed one's program, options and environment, on 127.0.0.1:PORT, and
+# enrols ACCOUNT there alone with the password on standard input, in a file of
+# credentials under DIR, so that the installed listener's credentials in
+# /var/lib/rdp are never written; accept.sh reaches it through SSH. clock
 # waits for ACCOUNT's remote desktop and shows a clock of seconds there;
-# clean stops what the run started, revokes what it enrolled, unmounts and
-# removes DIR. A case that finds a new session of the owner, at the machine
-# or remote, stops at once and exits 3; with no owner's account, every new
-# session at a seat and every new remote one of an account other than root
-# counts as the owner's. Case 1 stops at a window that asks
-# for a sign-in, a password or a licence and exits 4; every other end exits
-# 0, the verdict being in the last line. A case whose SSH session ends, as
-# when the connection is lost, stops within 5 s, and clean stops a case that
-# still runs. Each case removes its own scratch on every exit path. A case
-# that finds DIR's file system read-only fails, and one that finds it so at
-# the start runs nothing.
+# clean stops what the run started, the listener and the desktop it made
+# among them, unmounts and removes DIR. A case that finds a new session of
+# the owner, at the machine or remote, stops at once and exits 3; with no
+# owner's account, every new session at a seat and every new remote one of an
+# account other than root counts as the owner's. Case 1 stops at a window
+# that asks for a sign-in, a password or a licence and exits 4; every other
+# end exits 0, the verdict being in the last line. A case whose SSH session
+# ends, as when the connection is lost, stops within 5 s, and clean stops a
+# case that still runs. Each case removes its own scratch on every exit path.
+# A case that finds DIR's file system read-only fails, and one that finds it
+# so at the start runs nothing.
 
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
@@ -922,32 +925,105 @@ do_lock()
 
 # ------------------------------------------------------- remote desktop ----
 
+# The run's listener is the service UNIT and keeps its sessions' sockets in
+# RUNDIR, in memory, as the installed one keeps them in /run/rdp.
+UNIT=memaccept-rdpd.service
+RUNDIR=/run/memaccept-rdp
+
+# listening PORT: whether a socket listens on 127.0.0.1:PORT or on every
+# IPv4 address at PORT.
+listening()
+{
+    awk -v p="$(printf ':%04X' "$1")" '$4 == "0A" && ($2 == "0100007F" p || $2 == "00000000" p) { f = 1 }
+        END { exit !f }' /proc/net/tcp
+}
+
 do_enrol()
 {
-    [ $# -eq 1 ] || fail "usage: target.sh DIR enrol ACCOUNT < PASSWORD"
+    [ $# -eq 2 ] || fail "usage: target.sh DIR enrol ACCOUNT PORT < PASSWORD"
+    account=$1 port=$2
+    case $port in '' | *[!0-9]*) fail "enrol: a port number, please: $port" ;; esac
+    uid=$(id -u "$account") || fail "enrol: no account $account"
     command -v rdp-cred > /dev/null || fail "no rdp-cred on this machine"
-    ! rdp-cred list 2> /dev/null | grep -q "^$1\b" || fail "$1 is enrolled already; give accept.sh its password with -R"
-    rdp-cred add -s "$1" > /dev/null || fail "rdp-cred add $1 failed"
-    echo "$1" > "$DIR/enrolled"
-    loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$(id -u "$1")" '$2 == u { print $1 }' > "$DIR/rdp-before"
-    say "enrol: $1 for this run"
+    main=$(systemctl show -P MainPID rdpd 2> /dev/null)
+    [ -n "$main" ] && [ "$main" != 0 ] || main=$(pgrep -o -x rdpd)
+    r=$DIR/rdp
+    mkdir -m 700 "$r" || fail "enrol: cannot make $r"
+    # The installed listener's program and options, but those that name its
+    # address, port, credentials, run directory, pid file and UDP, which
+    # follow; every option of rdpd takes a value. Its environment, but what
+    # systemd gives a service of its own.
+    [ -n "$main" ] && tr '\0' '\n' < "/proc/$main/cmdline" > "$r/argv" 2> /dev/null && [ -s "$r/argv" ] ||
+        fail "enrol: no rdpd runs, whose program and options the run's listener takes"
+    ! listening "$port" || fail "enrol: port $port is taken on the machine"
+    rdp-cred -f "$r/credentials" -p "$r/rdpd.pid" add -s "$account" > /dev/null ||
+        fail "enrol: rdp-cred add $account failed"
+    echo "$account" > "$DIR/enrolled"
+    loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$uid" '$2 == u { print $1 }' > "$DIR/rdp-before"
+    tr '\0' '\n' < "/proc/$main/environ" |
+        grep -v -E '^(INVOCATION_ID|JOURNAL_STREAM|NOTIFY_SOCKET|MAINPID|MANAGERPID|SYSTEMD_EXEC_PID|LISTEN_[A-Z]+|WATCHDOG_[A-Z]+|MONITOR_[A-Z]+)=' > "$r/environ"
+    : > "$r/options"
+    skip='' prog=''
+    while IFS= read -r w; do
+        if [ -z "$prog" ]; then
+            prog=$w
+        elif [ -n "$skip" ]; then
+            skip=''
+        else
+            case $w in
+                -a | -p | -f | -r | -P | -U) skip=1 ;;
+                *) printf '%s\n' "$w" >> "$r/options" ;;
+            esac
+        fi
+    done < "$r/argv"
+    systemctl stop "$UNIT" 2> /dev/null
+    rm -rf "$RUNDIR"
+    # Each line of environ and options is one word, spaces and all.
+    nl='
+'
+    set -f
+    old=$IFS IFS=$nl
+    # shellcheck disable=SC2046 # one word per line
+    set -- $(cat "$r/environ") "$prog" $(cat "$r/options") -a 127.0.0.1 -p "$port" \
+        -f "$r/credentials" -r "$RUNDIR" -P "$r/rdpd.pid" -U off
+    IFS=$old
+    set +f
+    # A service, as the installed listener is: a desktop that a listener in
+    # this SSH session started would join the session, and pam_systemd would
+    # give it no login session of its own for clean to end. The memory list
+    # protects rdpd, and the run's listener with it.
+    systemd-run --quiet --collect --unit="$UNIT" -p OOMScoreAdjust=-1000 \
+        -p StandardOutput="append:$r/rdpd.log" -p StandardError="append:$r/rdpd.log" \
+        "$(command -v env)" -i "$@" || fail "enrol: systemd-run did not start the run's listener"
+    i=0
+    until listening "$port" && [ -s "$r/rdpd.pid" ]; do
+        i=$((i + 1))
+        if [ $i -ge 30 ] || ! systemctl -q is-active "$UNIT"; then
+            systemctl stop "$UNIT" 2> /dev/null
+            fail "enrol: the run's listener did not listen on port $port: $(tail -n 3 "$r/rdpd.log" | tr '\n' ' ')"
+        fi
+        sleep 1
+    done
+    say "enrol: $account for this run, on the run's listener at 127.0.0.1:$port, pid $(cat "$r/rdpd.pid"), oom_score_adj $(cat "/proc/$(cat "$r/rdpd.pid")/oom_score_adj")"
 }
 
 do_clock()
 {
     [ $# -eq 1 ] || fail "usage: target.sh DIR clock ACCOUNT"
-    uid=$(id -u "$1") || fail "no account $1"
-    home=$(home_of "$1")
+    account=$1
+    uid=$(id -u "$account") || fail "no account $account"
+    home=$(home_of "$account")
     [ -f "$DIR/rdp-before" ] || loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$uid" '$2 == u { print $1 }' > "$DIR/rdp-before"
     found='' i=0
     while [ -z "$found" ] && [ $i -lt 120 ]; do
-        for p in $(pgrep -u "$uid" -x xfce4-session 2> /dev/null); do
+        # NixOS runs it as .xfce4-session-wrapped, whose name is cut to 15.
+        for p in $(pgrep -u "$uid" -x '\.?xfce4-session-?' 2> /dev/null); do
             tr '\0' '\n' < "/proc/$p/environ" 2> /dev/null | grep -q '^XDG_CONFIG_HOME=.*/rdp-xfce$' && found=$p
         done
         [ -n "$found" ] || sleep 1
         i=$((i + 1))
     done
-    [ -n "$found" ] || fail "clock: no remote desktop of $1 in 120 s"
+    [ -n "$found" ] || fail "clock: no remote desktop of $account in 120 s"
     vars=$(tr '\0' '\n' < "/proc/$found/environ" | grep -E '^(WAYLAND_DISPLAY|DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|XDG_CONFIG_HOME|XDG_CACHE_HOME|XDG_DATA_DIRS)=' | tr '\n' ' ')
     term=''
     for t in xfce4-terminal xterm; do
@@ -961,10 +1037,10 @@ do_clock()
         xterm) set -- xterm -T memaccept-clock -geometry 24x3 -e sh -c "$script" ;;
     esac
     # shellcheck disable=SC2086 # vars is NAME=VALUE words without spaces
-    setsid runuser -u "$1" -- env -i HOME="$home" PATH="$PATH" $vars GDK_BACKEND=wayland,x11 "$@" \
+    setsid runuser -u "$account" -- env -i HOME="$home" PATH="$PATH" $vars GDK_BACKEND=wayland,x11 "$@" \
         < /dev/null > "$DIR/clock.log" 2>&1 &
     echo $! > "$DIR/clock.pid"
-    say "clock: $term in $1's remote desktop, session process $found"
+    say "clock: $term in $account's remote desktop, session process $found"
 }
 
 # ---------------------------------------------------------------- clean ----
@@ -997,12 +1073,23 @@ do_clean()
     pkill -TERM -f "^$ML " 2> /dev/null
     if [ -f "$DIR/enrolled" ]; then
         a=$(cat "$DIR/enrolled")
-        rdp-cred revoke "$a" > /dev/null 2>&1 || say "clean: rdp-cred revoke $a failed"
-        # The remote desktop the run's connections made ends with the run.
+        # The run's listener, and the remote desktops its connections made,
+        # end with the run; its credentials go with DIR. A desktop's FUSE
+        # mount of gvfs in RUNDIR goes when its session ends.
+        systemctl stop "$UNIT" 2> /dev/null
         for s in $(loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$(id -u "$a")" '$2 == u { print $1 }'); do
             grep -qx "$s" "$DIR/rdp-before" 2> /dev/null || loginctl terminate-session "$s" 2> /dev/null
         done
-        say "clean: revoked $a"
+        _n=0
+        while grep -q " $RUNDIR/" /proc/mounts && [ $_n -lt 30 ]; do
+            sleep 1
+            _n=$((_n + 1))
+        done
+        awk -v d="$RUNDIR/" 'index($2, d) == 1 { print $2 }' /proc/mounts | while read -r m; do
+            umount -l "$m"
+        done
+        rm -rf "$RUNDIR" || say "clean: $RUNDIR could not be removed"
+        say "clean: stopped the run's listener and $a's new sessions"
     fi
     awk -v d="$DIR/" 'index($2, d) == 1 { print $2 }' /proc/mounts | while read -r m; do
         umount "$m" 2> /dev/null || umount -l "$m"

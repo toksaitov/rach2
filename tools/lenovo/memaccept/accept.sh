@@ -1,8 +1,9 @@
 #!/bin/sh
 # shellcheck disable=SC2086,SC2046 # the options, lists and figures are words
 # accept.sh: the memory list's acceptance on the installed Lenovo, from the
-# Mac: probes of the machine from outside the whole time, the cases on the
-# machine one after another (target.sh), and a table of their verdicts.
+# Mac or the testing host: probes of the machine from outside the whole time,
+# the cases on the machine one after another (target.sh), and a table of their
+# verdicts.
 #
 #   sh accept.sh run [-c CASES] [-w SECONDS] [-n ROUNDS] [-s SHARE]
 #                    [-u OWNER] [-U PROJECT] [-D SOLUTION] [-L PROJECT]
@@ -30,12 +31,18 @@
 #          second, or it counts as dropped
 # -x leaves out the probes it names, as `-x ping,rdp`, for a machine that
 # the network passes no ICMP to or that has no remote desktop: a guest
-# under QEMU's user network. The connections go to HOST's own address on the
-# LAN, and the chat's tunnel and tailscale serve are not touched.
+# under QEMU's user network. The probes go to HOST, the machine's address on
+# the LAN from the Mac or its Tailscale name from the testing host, and the
+# chat's tunnel and tailscale serve are not touched.
 #
-# The remote desktop's account is enrolled for the run with a random password
-# that OUT/rdp-password keeps, and revoked at the end, unless -R names a file
-# of the password of an account enrolled already. RDP-PROBE is the client,
+# The remote desktop's connections go to the run's own listener, which
+# target.sh's enrol starts on the machine's 127.0.0.1, port 3390, with the
+# installed rdpd's program and options and a file of credentials of its own,
+# so that the installed listener's credentials in /var/lib/rdp are never
+# written; ACCOUNT is enrolled there alone, with a random password that
+# OUT/rdp-password keeps unless -R names a file of one. They reach it through
+# an SSH tunnel from a port of this host's 127.0.0.1, made again whenever it
+# ends (tunnel.log). RDP-PROBE is the client,
 # tests/system/rdp/tcp/rdp-probe.c, which `nix-build tools/lenovo/memaccept`
 # builds; run builds it into build/memaccept-rdp of the main checkout when -P
 # is not given.
@@ -115,6 +122,7 @@ while getopts c:w:n:s:u:U:D:L:A:R:P:F:x:d:p:k:o: o; do
 done
 shift $((OPTIND - 1))
 [ -n "$key" ] || key=$(sh "$T/tools/flow/machine_key.sh") || exit 1
+RDP_PORT=3390 # the run's listener on the machine's 127.0.0.1
 SSHO="-i $key -p $port -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o LogLevel=ERROR -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
 
 # ---------------------------------------------------------------- after ----
@@ -221,6 +229,24 @@ ssh_probe()
     done
 }
 
+# tunnel: forward LPORT of this host's 127.0.0.1 to the run's listener on
+# the machine, over a connection made again a second after it ends, until
+# the run stops it.
+tunnel()
+{
+    sp=''
+    trap 'kill "$sp" 2> /dev/null; exit 0' TERM
+    while :; do
+        $SSH $SSHO -N -o ExitOnForwardFailure=yes -L "127.0.0.1:$lport:127.0.0.1:$RDP_PORT" \
+            "root@$HOST" < /dev/null 2>> "$out/tunnel.err" &
+        sp=$!
+        echo "$(now) tunnel: started pid $sp"
+        wait "$sp"
+        echo "$(now) tunnel: ended: status $?"
+        sleep 1
+    done
+}
+
 # rdp_connect SECONDS SCRIPT...: one connection of the remote desktop's
 # client, the commands SCRIPT, its stderr's last line to OUT/rdp.last.
 rdp_connect()
@@ -270,9 +296,19 @@ for p in $probes; do
             if [ -z "$pwfile" ]; then
                 od -An -N12 -tx1 /dev/urandom | tr -d ' \n' > "$out/rdp-password"
                 pwfile=$out/rdp-password
-                t "sh $DIR/target.sh $DIR enrol $account" < "$pwfile" || exit 1
             fi
-            printf '/v:%s\n/u:%s\n/p:%s\n/cert:tofu\n/size:1280x720\n' "$HOST" "$account" \
+            t "sh $DIR/target.sh $DIR enrol $account $RDP_PORT" < "$pwfile" || exit 1
+            lport=$(perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(Listen => 1, LocalAddr => "127.0.0.1", LocalPort => 0)->sockport') ||
+                fail "no free port on this host for the remote desktop's tunnel"
+            tunnel > "$out/tunnel.log" &
+            pids="$pids $!"
+            i=0
+            until perl -MIO::Socket::INET -e 'exit !IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => shift)' "$lport"; do
+                i=$((i + 1))
+                [ $i -lt 30 ] || fail "the remote desktop's tunnel did not listen on port $lport"
+                nap 1
+            done
+            printf '/v:127.0.0.1:%s\n/u:%s\n/p:%s\n/cert:tofu\n/size:1280x720\n' "$lport" "$account" \
                 "$(cat "$pwfile")" > "$out/rdp-args"
             umask 022
             mkdir -p "$out/rdp-home"
