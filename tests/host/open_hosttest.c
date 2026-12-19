@@ -5508,6 +5508,13 @@ void sleep_lock_take(struct sleep_lock *l)
     fl_note("R");
 }
 
+/** Reclaim's try of a lock: refused, as no row reclaims. */
+int sleep_lock_try(struct sleep_lock *l)
+{
+    (void)l;
+    return 0;
+}
+
 /** Give back the rename lock. */
 void sleep_lock_give(struct sleep_lock *l)
 {

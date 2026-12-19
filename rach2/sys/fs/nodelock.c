@@ -72,6 +72,31 @@ void vfs_node_unlock(const struct vfs_ref *ref)
     }
 }
 
+/** The sleeping lock `vfs_node_lock` takes for `ref`: the node's own, which
+ * the type gives (`node_lock`), or the mount's namespace lock; NULL for a
+ * type that locks its files but does not give the lock. */
+static struct sleep_lock *node_sleep_lock(const struct vfs_ref *ref)
+{
+    struct vfs_mount *base = base_of(ref->mnt);
+
+    if (!base->type->file_locked) {
+        return &base->ns;
+    }
+    return base->type->ops->node_lock ? base->type->ops->node_lock(base, ref_node(ref)) : NULL;
+}
+
+int vfs_node_trylock(const struct vfs_ref *ref)
+{
+    struct sleep_lock *l = node_sleep_lock(ref);
+
+    return l && sleep_lock_try(l);
+}
+
+void vfs_node_untry(const struct vfs_ref *ref)
+{
+    sleep_lock_give(node_sleep_lock(ref));
+}
+
 void vfs_write_lock(const struct vfs_ref *ref)
 {
     struct vfs_mount *base = base_of(ref->mnt);

@@ -513,6 +513,11 @@ struct vfs_ops {
      * swap writes straight to the device. 0 or a negative errno. NULL for
      * a type that keeps no such map, whose files swapon(2) refuses. */
     int (*bmap)(struct vfs_mount *mnt, void *node, uint32_t index, uint32_t *block, uint32_t *size);
+    /* The sleeping lock `lock_node` takes for the held node `node`, for a
+     * caller that may only try it and must not reach the work the type's
+     * `unlock_node` does at a call's end (`vfs_node_trylock`). NULL for a
+     * type that does not set `file_locked`. */
+    struct sleep_lock *(*node_lock)(struct vfs_mount *mnt, void *node);
 };
 
 /* Whether a mount with no device is synced (`nodev_sync`): never, which is
@@ -1490,6 +1495,19 @@ int vfs_file_locked(const struct vfs_mount *mnt);
 void vfs_node_lock(const struct vfs_ref *ref);
 /** Give back one take of the lock `vfs_node_lock` took for `ref`. */
 void vfs_node_unlock(const struct vfs_ref *ref);
+
+/**
+ * Take the lock `vfs_node_lock` takes for `ref` only when it is free, as
+ * `sleep_lock_try` does: 1 with it held, or 0 when anyone holds it, the
+ * caller among them. For reclaim, which may run under any lock and must
+ * neither wait nor take again a lock whose holder is changing what it
+ * guards. The hold ends with `vfs_node_untry`, which does none of the work
+ * `vfs_node_unlock` does at the end of a call, such as reaping the nodes
+ * the call let go. Any context but an interrupt.
+ */
+int vfs_node_trylock(const struct vfs_ref *ref);
+/** Give back the hold `vfs_node_trylock` took for `ref`. */
+void vfs_node_untry(const struct vfs_ref *ref);
 
 /**
  * Take the write lock of the regular file `ref` (`vfs_ops.lock_write`) on a

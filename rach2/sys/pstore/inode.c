@@ -476,6 +476,7 @@ static const struct vfs_ops pstore_vops = {
     0,                       /* open_cut */
     0,                       /* create_open */
     0,                       /* bmap */
+    0,                       /* node_lock */
 };
 
 /**

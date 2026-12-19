@@ -108,6 +108,7 @@ struct sleep_lock {
     wait_queue_t wq;
 #ifdef RACH2_LOCKDEP
     struct lockdep_map dep; /* its class: its kind's, for the checker */
+    int dep_tried;          /* the hold came from `sleep_lock_try`, unseen */
 #endif
 };
 
@@ -154,6 +155,17 @@ void sleep_lock_take(struct sleep_lock *l);
  * itself after a take that needed no wait.
  */
 int sleep_lock_take_killable(struct sleep_lock *l);
+
+/**
+ * Take `l` only when it is free, without a wait: 1 with `l` held, or 0
+ * when anyone holds it, the caller among them, or a give has handed it to
+ * a waiter. For a caller that may not sleep or may not wait for the lock,
+ * such as reclaim, which a holder of any lock may enter. The lock checker
+ * does not see the hold, which orders nothing: its holder neither sleeps
+ * nor waits for another lock until it gives it back. Any context but an
+ * interrupt; the hold ends with `sleep_lock_give`.
+ */
+int sleep_lock_try(struct sleep_lock *l);
 
 /**
  * Give back one take of `l`. The last lets the next waiter in, and when

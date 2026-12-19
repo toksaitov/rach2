@@ -4092,6 +4092,14 @@ static void ext2_lock_node(struct vfs_mount *mnt, void *node)
     ext2_node_lock(node);
 }
 
+/** The `node_lock` of `vfs_ops`: the sleeping lock `ext2_node_lock` takes
+ * for the held node `node`. */
+static struct sleep_lock *ext2_node_lock_of(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return &((struct ext2_node *)node)->lock;
+}
+
 /** The `unlock_node` of `vfs_ops`: give back a take of `ext2_node_lock`. The
  * last file lock a system call held is where the final puts it made under them
  * are done (`em_reap`). */
@@ -4770,6 +4778,7 @@ static const struct vfs_ops ext2_ops = {
     0, /* open_cut */
     0, /* create_open */
     admit_bmap,
+    ext2_node_lock_of,
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,
