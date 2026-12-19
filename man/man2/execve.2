@@ -766,8 +766,12 @@ for an i386 program there.
 The exec workspace, the new address space, a page of the new image or its
 stack, a region record, the copy of a shared descriptor table, or storage
 needed to resolve or open the program could not be allocated; the
-interpreter would cover the program; or the image's regions exceed
-.Dv RLIMIT_AS .
+interpreter would cover the program; the image's regions exceed
+.Dv RLIMIT_AS ;
+or the overcommit policy refused the charge of the new image's writable
+segments, heap and stack, less the old image's when no other process
+shares it
+.Pq Xr brk 2 .
 .It Bq Er ENOTDIR
 A path component used as a directory is not a directory, or the path, a
 script's interpreter path or a

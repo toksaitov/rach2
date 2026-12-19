@@ -436,7 +436,10 @@ that gives a caller without effective user ID 0 the IDs of a set-ID
 program.
 .It Bq Er ENOMEM
 The kernel could not allocate the child's process record, page tables,
-user page state, kernel stack, memory region records, or descriptor table.
+user page state, kernel stack, memory region records, or descriptor table,
+or the overcommit policy refused the charge of the child's copy of the
+parent's private writable memory
+.Pq Xr brk 2 .
 The child's PID namespace, or one above it, has closed allocation after
 its init died or its last allocated PID was released by a failed fork.
 Failure to copy files or directories, before PID allocation, leaves a
