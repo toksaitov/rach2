@@ -28,9 +28,12 @@
  * inode's write (fs/fs-writeback.c:2003-2016). The block layer's requests
  * need no lock of the cache's: a miss reads with neither, and a driver that
  * needs the big lock, USB storage or loop, takes it itself (block/block.h).
- * A holder marks its buffer dirty only under `wb_lock` and `cache_spin`, so
- * a buffer that no one holds keeps its dirty bit while either is held, and a
- * dirty one keeps its key while `wb_lock` is.
+ * A sync and a reserve let a caller's big lock go for their length
+ * (`big_out`), since their walks of the dirty lists, under `wb_lock`, can
+ * take tens of milliseconds between two requests. A holder marks its
+ * buffer dirty only under `wb_lock` and `cache_spin`, so a buffer that no
+ * one holds keeps its dirty bit while either is held, and a dirty one
+ * keeps its key while `wb_lock` is.
  */
 
 #include "bcache.h"
@@ -124,6 +127,59 @@ static void wb_back(int held)
         mutex_lock(&wb_lock);
     }
 }
+
+#ifndef RACH2_HOSTTEST
+/**
+ * Let go of the big lock, whatever its depth, for a sync or a reserve,
+ * which needs none and can walk every dirty buffer between two of its
+ * requests, tens of milliseconds with a gigabyte dirty: the depth the
+ * caller held, for `big_back`, 0 for none. A request sleeps, which lets the
+ * lock go in any case, so the caller keeps nothing across the call that the
+ * lock alone guards; a failed write takes it again for its record
+ * (`device_failed`). Linux's writeback walks its lists under locks of their
+ * own and none of the whole kernel's.
+ */
+static int big_out(void)
+{
+    uint32_t flags;
+    int depth;
+
+    if (!bkl_held()) {
+        return 0;
+    }
+    flags = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(flags);
+    return depth;
+}
+
+/** Take the big lock back at the depth `big_out` let go, after `wb_lock`
+ * is given back, since the big lock comes first in the order. */
+static void big_back(int depth)
+{
+    uint32_t flags;
+
+    if (depth == 0) {
+        return;
+    }
+    flags = kirq_save();
+    bkl_take(depth);
+    kirq_restore(flags);
+}
+#else
+/** The host tests' stubs stand for a caller that holds the big lock
+ * throughout and cannot let it go at a depth: the cache keeps it. */
+static int big_out(void)
+{
+    return 0;
+}
+
+/** Nothing to take back in a host test. */
+static void big_back(int depth)
+{
+    (void)depth;
+}
+#endif
 
 static struct bbuf *bufs;     /* every buffer, newest first, linked both ways */
 static uint32_t nbufs;        /* how many */
@@ -4721,12 +4777,13 @@ static int sync_device(block_device_t *dev, int durable, uint64_t since)
 {
     int through = (block_flags(dev) & BLOCK_WRITE_THROUGH) != 0;
     struct sync_scope scope;
-    int rc, flushed;
+    int rc, flushed, big;
 
     if (dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
     }
     k_memset(&scope, 0, sizeof(scope));
+    big = big_out();
     wb_take();
     scope.since = since && since < marks ? since : marks;
     scope.flags = unflushed_flags(dev);
@@ -4739,11 +4796,12 @@ static int sync_device(block_device_t *dev, int durable, uint64_t since)
         rc = sync_passes(dev, &scope);
     }
     wb_give();
-    if (!through || !durable) {
-        return rc;
+    if (through && durable) {
+        flushed = bcache_flush(dev);
+        rc = rc != 0 ? rc : flushed;
     }
-    flushed = bcache_flush(dev);
-    return rc != 0 ? rc : flushed;
+    big_back(big);
+    return rc;
 }
 
 /* Set under both locks, as the failed-write mark is: a release reads it
@@ -4785,12 +4843,13 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
 {
     struct sync_scope scope;
 
-    int rc;
+    int rc, big;
 
     if (dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
     }
     k_memset(&scope, 0, sizeof(scope));
+    big = big_out();
     wb_take();
     scope.owner = owner;
     scope.since = marks;
@@ -4798,6 +4857,7 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
     scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
     wb_give();
+    big_back(big);
     return rc;
 }
 
@@ -5806,6 +5866,7 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     uint32_t ready = 0;
     int budget = (int)want * 2;
     const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1, 0};
+    int big = big_out();
 
     wb_take();
     for (;;) {
@@ -5836,6 +5897,7 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
         }
     }
     wb_give();
+    big_back(big);
     return ready;
 }
 

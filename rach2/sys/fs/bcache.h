@@ -30,7 +30,12 @@
  * A held buffer is busy: a second process that asks for it sleeps on the
  * buffer's queue and is woken at release, as Linux's `lock_buffer` sleeps.
  *
- * Locks: no call needs the big lock. A get that finds its block cached, or
+ * Locks: no call needs the big lock. A sync (`bcache_sync`,
+ * `bcache_sync_unflushed`, `bcache_writeback`, `bcache_sync_owned`) and a
+ * reserve let a caller's big lock go for their length and take it back
+ * before they return, as each of their requests' sleeps lets it go, so that
+ * their walks of the dirty buffers hold up no caller of the lock. A get that
+ * finds its block cached, or
  * a clean buffer to fill, a release, an invalidation and the questions
  * `bcache_cached`, `bcache_state`, `bcache_copy_cached`, `bcache_busy`,
  * `bcache_wait_unheld` and `bcache_wait_unheld_killable` take the cache's
