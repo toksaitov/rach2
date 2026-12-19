@@ -181,12 +181,16 @@ void bkl_take(int depth)
 }
 
 /** No clock or holds in the model. */
-void bkl_mem_stats(int kind, uint64_t *holds, uint64_t *max_us, const char **site)
+void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
 {
     (void)kind;
-    *holds = 0;
-    *max_us = 0;
-    *site = NULL;
+    stats->holds = 0;
+    stats->max_us = 0;
+    stats->site = NULL;
+    stats->longest = NULL;
+    stats->span_us = 0;
+    stats->vector = 0;
+    stats->nr = -1;
 }
 
 /** No kswapd: the rows reclaim in the caller alone. */

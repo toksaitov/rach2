@@ -85,9 +85,9 @@ static struct mm *oom_spaces;
 #define DIRECT_SCAN 128u
 
 /* The batches a reclaim for a memory group makes at most in a call
- * (`mem_reclaim_in`), each source looking at DIRECT_SCAN entries a batch,
+ * (`mem_reclaim_in`), each source looking at KSWAPD_SCAN entries a batch,
  * since its scans pass over the frames of every other group. */
-#define GROUP_PASSES 32u
+#define GROUP_PASSES 8u
 
 /* The processes that may reclaim for themselves at once. The scans run
  * under the big lock, so more would only queue for it, and every other
@@ -696,6 +696,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     uint32_t got = 0, ask, freed, seen, pass;
     unsigned long pflags;
     int same;
+    const char *previous;
 
     if (!current_proc || want == 0) {
         return 0;
@@ -703,20 +704,24 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     psi_memstall_limit_enter(&pflags);
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
+    bkl_mem_break();
+    previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memory.high");
     for (pass = 0; pass < GROUP_PASSES && got < want; pass++) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         seen = 0;
-        freed = filecache_scan(ask, DIRECT_SCAN, &seen, &same);
+        freed = filecache_scan(ask, KSWAPD_SCAN, &seen, &same);
         if (freed < ask) {
             bkl_mem_break();
-            freed += lru_shrink(ask - freed, DIRECT_SCAN, &seen);
+            freed += lru_shrink(ask - freed, KSWAPD_SCAN, &seen);
         }
         got += freed;
         scanned_direct += seen;
         if (seen == 0) {
             break;
         }
+        bkl_mem_break();
     }
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
     reclaimed_frames += got;
@@ -1500,8 +1505,7 @@ static const struct debugfs_text_ops reclaim_ops = {reclaim_show, NULL};
 static int32_t mem_lock_show(void *data, char *buf, uint32_t cap)
 {
     struct reclaim_text t;
-    uint64_t holds, us;
-    const char *site;
+    struct bkl_mem_stats stats;
     int kind, taken = !bkl_held();
 
     (void)data;
@@ -1511,14 +1515,23 @@ static int32_t mem_lock_show(void *data, char *buf, uint32_t cap)
     if (taken) {
         bkl_enter();
     }
-    rt_str(&t, "work holds max_us last_site\n");
+    rt_str(&t, "work holds max_us last_site longest_site span_us vector syscall\n");
     for (kind = 0; kind < 2; kind++) {
-        bkl_mem_stats(kind, &holds, &us, &site);
+        bkl_mem_stats(kind, &stats);
         rt_str(&t, kind == BKL_MEM_RECLAIM ? "reclaim" : "swap");
-        rt_dec(&t, holds);
-        rt_dec(&t, us);
+        rt_dec(&t, stats.holds);
+        rt_dec(&t, stats.max_us);
         rt_str(&t, " ");
-        rt_str(&t, site ? site : "-");
+        rt_str(&t, stats.site ? stats.site : "-");
+        rt_str(&t, " ");
+        rt_str(&t, stats.longest ? stats.longest : "-");
+        rt_dec(&t, stats.span_us);
+        rt_dec(&t, stats.vector);
+        if (stats.nr < 0) {
+            rt_str(&t, " -");
+        } else {
+            rt_dec(&t, (uint32_t)stats.nr);
+        }
         rt_str(&t, "\n");
     }
     if (taken) {

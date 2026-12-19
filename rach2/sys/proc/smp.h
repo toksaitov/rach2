@@ -173,11 +173,19 @@ const char *bkl_mem_scope(int kind, const char *site);
  * The caller holds no lock other than the big lock. */
 void bkl_mem_break(void);
 
+struct bkl_mem_stats {
+    uint64_t holds, max_us, span_us;
+    const char *site, *longest;
+    uint32_t vector;
+    int32_t nr;
+};
+
 /** Return the number and longest duration (us) of completed outer holds
- * overlapping work of `kind`, and the last site named in that hold.
- * The caller holds the big lock. The duration is zero without a clock
+ * overlapping work of `kind`, the last named site, the longest interval's
+ * site and duration in that hold, and the vector and system call of the
+ * entry. The caller holds the big lock. Times are zero without a clock
  * calibrated for cycle measurements. */
-void bkl_mem_stats(int kind, uint64_t *holds, uint64_t *max_us, const char **site);
+void bkl_mem_stats(int kind, struct bkl_mem_stats *stats);
 
 /* The keys of the holds by entry (`smp_entry_hold`): a system call's number
  * below `BKL_ENTRY_SYSCALLS`, then each interrupt vector's, then the system
