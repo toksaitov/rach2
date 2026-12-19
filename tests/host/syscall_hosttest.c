@@ -731,6 +731,15 @@ int tcp_shutdown(struct socket *s, int rd, int wr)
     return 0;
 }
 
+/** A stream's queues: empty, since no row asks for them. */
+int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
+{
+    (void)sock;
+    (void)which;
+    *out = 0;
+    return 0;
+}
+
 /**
  * A blocking connect whose handshake ends ESTABLISHED, or CLOSE_WAIT after
  * a FIN that came before the caller ran, returns 0, and one that ends

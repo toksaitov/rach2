@@ -483,6 +483,15 @@ int tcp_quickack_get(const struct socket *sock)
     return 1;
 }
 
+/** A stream's queues: empty, since no row asks for them. */
+int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
+{
+    (void)sock;
+    (void)which;
+    *out = 0;
+    return 0;
+}
+
 /** Report whether a user range lies inside `user`, as `user_buffer_ok`. */
 int user_range_ok(uintptr_t addr, size_t len)
 {
