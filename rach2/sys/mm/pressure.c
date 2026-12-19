@@ -30,6 +30,7 @@
 #include "psi.h"
 #include "regions.h"
 #include "swap.h"
+#include "zswap.h"
 
 /* The interrupt depth while no process is current, as at boot. While one is,
  * the depth is kept in its record instead: a handler that switches to another
@@ -110,22 +111,22 @@ static struct mm *oom_spaces;
 /* The rule of a sustained stall (`stall_note`), systemd-oomd's limit on a
  * unit's memory pressure as Fedora sets it: memory's full pressure over ten
  * seconds at STALL_FULL_PCT per cent or more for STALL_TICKS, read once a
- * second, while memory is short and the working set is thrown out, each
- * seen within the last STALL_WINDOW, and over the STALL_TICKS the working
- * set read back at a STALL_REFAULT_PART of memory at least, or left with no
- * frame to come back to. Short is the free count under the low watermark
- * at some tick. Thrown out is a page of the working set read back, or a
- * second with the free count under the min watermark at some tick and no
- * page written to swap; no frame to come back to is such a second within
- * every STALL_WINDOW of the STALL_TICKS. The free count is a sample of one
- * tick, which a batch of reclaim or of the swap writer lifts past a mark for
- * a moment, so it is judged over the window of the pressure itself. A burst
- * that gives its memory back does not last that long, a load that writes
- * its memory out as it goes reads none of it back and has its free count
- * under the min watermark only while it writes to swap, and a working set
- * that no longer fits, whose pages reclaim evicts and the faults read
- * straight back or wait for frames that reclaim gives a few at a time, does
- * both. */
+ * second, while memory is short and the working set is thrown out, each seen
+ * within the last STALL_WINDOW, and over the STALL_TICKS the working set
+ * read back at a STALL_REFAULT_PART of memory at least, or left with no
+ * frame to come back to. Short is the free count under the low watermark at
+ * some tick. Thrown out is a page of the working set read back, or a second
+ * with the free count under the min watermark at some tick and no page sent
+ * to swap, written to an area or stored in zswap's pool; no frame to come
+ * back to is such a second within every STALL_WINDOW of the STALL_TICKS. The
+ * free count is a sample of one tick, which a batch of reclaim or of the
+ * swap writer lifts past a mark for a moment, so it is judged over the
+ * window of the pressure itself. A burst that gives its memory back does not
+ * last that long, a load that writes its memory out as it goes reads none of
+ * it back and has its free count under the min watermark only while it
+ * writes to swap, and a working set that no longer fits, whose pages reclaim
+ * evicts and the faults read straight back or wait for frames that reclaim
+ * gives a few at a time, does both. */
 #define STALL_FULL_PCT     50u
 #define STALL_TICKS        (20u * TICK_HZ)
 #define STALL_WINDOW       (10u * TICK_HZ)
@@ -168,11 +169,11 @@ static uint64_t stall_since;
 static uint64_t scanned_direct, scanned_kswapd, throttles;
 
 /* The rule of a sustained stall (`stall_note`): the tick of its last
- * reading, the working set read back and the pages written to swap by then,
+ * reading, the working set read back and the pages sent to swap by then,
  * and whether a tick since found the free count under the low watermark and
  * under the min watermark; the last tick under the low watermark, and the
  * last readings that found the working set read back and found a second
- * under the min watermark with nothing written to swap; whether the rule
+ * under the min watermark with nothing sent to swap; whether the rule
  * has held since the tick `stall_since_tick`, the working set read back by
  * then, and whether no frame was left to come back to throughout; what the
  * reading that made a victim due found, for the log; and whether one is
@@ -962,7 +963,7 @@ static void short_note(size_t free)
  * whatever the other processors ran: the machine's figure, which weighs
  * each processor's share, stays at half or under on two processors while
  * kswapd waits for the big lock beside a thread that stalls throughout.
- * The free count under the min watermark with nothing written to swap
+ * The free count under the min watermark with nothing sent to swap
  * stands for the working set thrown out though none of it is read back:
  * the faults that would read it wait for frames, and the few that reclaim
  * gives each second end every row of direct reclaims without progress
@@ -973,6 +974,7 @@ static void stall_note(size_t free)
 {
     uint64_t now = tick_count(), read, part, sign;
     struct swap_counts swapped;
+    struct zswap_counts pooled;
     uint32_t full;
     int fresh;
 
@@ -989,6 +991,8 @@ static void stall_note(size_t free)
     full = psi_mem_full_avg10();
     read = working_set_read_back();
     swap_counts(&swapped);
+    zswap_counts(&pooled);
+    swapped.pswpout += pooled.zswpout;
     if (stall_short) {
         stall_short_at = now;
     }
