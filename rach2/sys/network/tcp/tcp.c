@@ -5366,7 +5366,7 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
  * refusal is logged. When free memory is inside the last quarter of the
  * reserve, the SYN is dropped, and the peer sends it again: a connection may
  * take from the rest, of which programs that are not privileged are refused
- * all and privileged ones the second half for their pages, so that a login
+ * all and the faults of privileged ones the second half, so that a login
  * reaches its server on a machine short of memory, though a runaway that
  * root started holds the free count at half the reserve, and a flood of SYNs
  * cannot take the last quarter. When no control block or socket can be had,
