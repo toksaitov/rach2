@@ -421,7 +421,8 @@ static void virtgpu_resource(struct virtgpu_create *c)
 /** Make a sixteenth of memory into virtio-gpu objects of 64 KiB, mapped and
  * written, and keep them busy as a compositor's buffers: sixteen of them
  * written and uploaded every 10 ms, each upload waited for. Records
- * `gpu none` and ends on a machine without virtio-gpu. */
+ * `gpu none` and idles on a machine without virtio-gpu, such as the Lenovo,
+ * since the load ends when a worker dies before the others are ready. */
 static void gpu(unsigned index)
 {
     unsigned count = (unsigned)(total_pages / 16u / (GPU_BYTES / PAGE)), i, made;
@@ -438,7 +439,9 @@ static void gpu(unsigned index)
     if (fd < 0) {
         record("gpu none");
         __sync_fetch_and_add(&shared->ready, 1u);
-        _exit(0);
+        for (;;) {
+            pause();
+        }
     }
     ordinary();
     for (made = 0; made < count; made++) {
@@ -518,7 +521,7 @@ static uint32_t i915_object(int fd)
  * them as Mesa's does: 64 objects a frame of 16 ms taken back with
  * WILLNEED, made again when reclaim purged them, written, and given back
  * with DONTNEED. Reclaim's i915 source walks every object. Records
- * `i915 none` and ends without the fake chip. */
+ * `i915 none` and idles without an i915 chip, as gpu does. */
 static void i915(unsigned index)
 {
     unsigned count = (unsigned)(total_pages / 128u), i, made, at = 0, n;
@@ -535,7 +538,9 @@ static void i915(unsigned index)
     if (fd < 0) {
         record("i915 none");
         __sync_fetch_and_add(&shared->ready, 1u);
-        _exit(0);
+        for (;;) {
+            pause();
+        }
     }
     ordinary();
     handles[0] = first.handle;
