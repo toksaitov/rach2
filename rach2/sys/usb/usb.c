@@ -26,6 +26,9 @@
 #include "core.h"
 #include "hcd.h"
 #include "xhci.h"
+#ifndef RACH2_HOSTTEST
+#include "../fs/debugfs.h"
+#endif
 
 /* The interface byte of a USB controller says which register interface it
  * presents. These are the four the standard defines for a host controller. */
@@ -164,6 +167,14 @@ static int pump_enabled_interrupts;
  * `timer_now_us`, for the latency record. */
 static uint32_t stamp_entry;
 
+/* The pump's figures for debugfs's usb/pump, in microseconds of
+ * `timer_now_us`, which a write there sets back to zero: the passes of the
+ * pump, the longest of them, which runs under the big lock, and the longest
+ * from an interrupt handler's entry to the end of the pass that served it. */
+static uint32_t pump_passes;
+static uint32_t pump_hold_max;
+static uint32_t pump_delay_max;
+
 /**
  * Let time pass at boot, which is the one place in this stack where that is
  * allowed.
@@ -263,9 +274,11 @@ static int usb_irq_on(void)
 static int usb_pump(uint32_t elapsed_ms, int from_interrupt)
 {
     uint32_t flags;
+    uint32_t start, end;
     int taken;
 
     flags = kirq_save();
+    start = timer_now_us();
     taken = 0;
     {
         int n;
@@ -292,6 +305,14 @@ static int usb_pump(uint32_t elapsed_ms, int from_interrupt)
     if (usb_irq_on() && !pump_enabled_interrupts) {
         pump_enabled_interrupts = 1;
         klog(KLOG_ERR, "usb", "pump: interrupts were enabled inside it");
+    }
+    end = timer_now_us();
+    pump_passes++;
+    if (end - start > pump_hold_max) {
+        pump_hold_max = end - start;
+    }
+    if (from_interrupt && end - stamp_entry > pump_delay_max) {
+        pump_delay_max = end - stamp_entry;
     }
     kirq_restore(flags);
     return taken;
@@ -381,6 +402,65 @@ static int hcfail_at(void)
     return i > 0 && value[i] == '\0' ? n : -1;
 }
 
+#ifndef RACH2_HOSTTEST
+/** Append `name`, a space, `value` in decimal and a newline to `buf` of
+ * `cap` bytes at `at`, as far as they fit; return the new end. */
+static uint32_t put_figure(char *buf, uint32_t cap, uint32_t at, const char *name, uint32_t value)
+{
+    char digits[12];
+    int n = 0;
+
+    while (*name && at < cap) {
+        buf[at++] = *name++;
+    }
+    if (at < cap) {
+        buf[at++] = ' ';
+    }
+    do {
+        digits[n++] = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value != 0);
+    while (n > 0 && at < cap) {
+        buf[at++] = digits[--n];
+    }
+    if (at < cap) {
+        buf[at++] = '\n';
+    }
+    return at;
+}
+
+/** debugfs's usb/pump: the interrupts handled and the pump's figures. */
+static int32_t pump_show(void *data, char *buf, uint32_t cap)
+{
+    uint32_t flags = kirq_save();
+    uint32_t at = 0;
+
+    (void)data;
+    at = put_figure(buf, cap, at, "interrupts", usb_messages);
+    at = put_figure(buf, cap, at, "passes", pump_passes);
+    at = put_figure(buf, cap, at, "hold_max_us", pump_hold_max);
+    at = put_figure(buf, cap, at, "delay_max_us", pump_delay_max);
+    kirq_restore(flags);
+    return (int32_t)at;
+}
+
+/** A write of anything to usb/pump sets the longest times back to zero, so
+ * that a run reads its own. */
+static int32_t pump_store(void *data, const char __user *buf, uint32_t len)
+{
+    uint32_t flags = kirq_save();
+
+    (void)data;
+    (void)buf;
+    pump_hold_max = 0;
+    pump_delay_max = 0;
+    kirq_restore(flags);
+    return (int32_t)len;
+}
+
+static const struct debugfs_text_ops pump_ops = {pump_show, pump_store};
+#endif
+
 /**
  * Each controller is brought up on its own. One whose bring-up fails is given
  * back to its firmware, which keeps whatever it was doing with it, and is
@@ -397,7 +477,7 @@ static int hcfail_at(void)
  * before the first process runs. The controllers' own interrupts come last,
  * since an interrupt raised while the rings were being built would have found
  * a stack that was not ready for it; a controller whose interrupts cannot be
- * enabled stays on the timer.
+ * enabled stays on the timer. debugfs's usb/pump follows them.
  */
 int usb_init(void)
 {
@@ -452,6 +532,11 @@ int usb_init(void)
     klog(KLOG_INFO, "usb", "devices: %d configured", usb_core_count());
 
     usb_interrupts_start();
+#ifndef RACH2_HOSTTEST
+    if (debugfs_create_text("usb/pump", 0644u, &pump_ops, NULL) != 0) {
+        klog(KLOG_WARN, "usb", "debugfs: usb/pump not registered");
+    }
+#endif
     return 0;
 }
 

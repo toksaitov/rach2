@@ -876,6 +876,22 @@ those the compressor failed; and
 .Pa reject_reclaim_fail ,
 the write-backs that could not take their page.
 Each refused page goes to its slot on disk.
+.It Pa usb/pump
+Mode 0644; a Rach2 file with no Linux counterpart.
+The USB stack's pump, which drains the xHCI controllers' event rings and
+steps the devices, from their interrupt and from the timer, as lines of a
+name and a decimal number:
+.Ql interrupts ,
+the controllers' interrupts taken;
+.Ql passes ,
+the pump's passes;
+.Ql hold_max_us ,
+the longest pass, in microseconds, all of which runs under the big lock;
+and
+.Ql delay_max_us ,
+the longest from the interrupt handler's entry to the end of the pass
+that served it.
+A write of anything sets the two longest times back to zero.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,
