@@ -119,6 +119,7 @@ static struct worker workers[ANON + READERS + 3];
 static unsigned nworkers;
 static unsigned long total_pages; /* MemTotal in pages */
 static unsigned file_pages[FILES], dirty_pages;
+static unsigned long anon_total; /* pages the working sets hold together */
 static int baseline_s = 30, hold_s = 120, floor64 = 3;
 static struct timespec started;
 
@@ -248,8 +249,10 @@ static uint32_t next(uint32_t *x)
     return *x;
 }
 
-/** Grow working set `index` to the pages the controller asks for, then sit
- * on it, as a large program's heap stays resident. */
+/** Hold working set `index` at the pages the controller asks for: grow it
+ * page by page, or give back the pages above the target, then sit on it, as
+ * a large program's heap stays resident. A smaller target stops a growth
+ * under way within 256 pages. */
 static void anon_worker(unsigned index)
 {
     unsigned capacity = (unsigned)(total_pages * weights[index] / WEIGHT_SUM);
@@ -266,11 +269,20 @@ static void anon_worker(unsigned index)
         if (target > capacity) {
             target = capacity;
         }
+        if (target < pages) {
+            check(madvise((void *)(memory + (size_t)target * PAGE), (size_t)(pages - target) * PAGE,
+                          MADV_DONTNEED) == 0,
+                  "give back working set");
+            pages = target;
+        }
         while (pages < target) {
             memory[(size_t)pages * PAGE] = (unsigned char)(pages | 1u);
             pages++;
             if ((pages & 255u) == 0) {
                 shared->held[index] = pages;
+                if (shared->target[index] < pages) {
+                    break;
+                }
             }
         }
         shared->held[index] = pages;
@@ -693,112 +705,165 @@ static void snapshot(int delta)
     }
 }
 
+/* What one look of the regulator did. */
+enum { SETTLING, IN_BAND, GREW, SHRANK };
+
+/* What the sampler does beside sampling. */
+enum { WATCH, GROW, HOLD };
+
+/** Give each live working set its share of `anon_total`, and a dead one
+ * none. */
+static void share_out(void)
+{
+    unsigned i;
+
+    for (i = 0; i < ANON; i++) {
+        shared->target[i] =
+            workers[i].pid == 0 ? 0u : (unsigned)(anon_total * weights[i] / WEIGHT_SUM);
+    }
+}
+
+/** Move the working sets' total so that the reclaimable memory stays at
+ * `floor_kib`: down at once by a shortfall of more than a step of `step`
+ * pages, up by half the excess while it is more than eight steps and by one
+ * step nearer, and not at all within two steps above the floor. A cut waits
+ * until the last one is given back, a growth until every working set holds
+ * its target, so that no look counts what an earlier one has yet to move.
+ * Returns what it did, with the reclaimable KiB it read in `reclaim`. */
+static int regulate(unsigned long long floor_kib, unsigned long step, unsigned long long *reclaim)
+{
+    unsigned long long step_kib = (unsigned long long)step * 4u;
+    unsigned i, above = 0, below = 0;
+
+    for (i = 0; i < ANON; i++) {
+        if (workers[i].pid != 0) {
+            above += shared->held[i] > shared->target[i];
+            below += shared->held[i] < shared->target[i];
+        }
+    }
+    if (above != 0) {
+        return SETTLING;
+    }
+    *reclaim = reclaimable_kib();
+    if (*reclaim + step_kib < floor_kib) {
+        unsigned long cut = (unsigned long)((floor_kib - *reclaim) / 4u);
+
+        anon_total = cut < anon_total ? anon_total - cut : 0;
+        share_out();
+        return SHRANK;
+    }
+    if (below != 0) {
+        return SETTLING;
+    }
+    if (*reclaim <= floor_kib + 2u * step_kib || anon_total >= total_pages) {
+        return IN_BAND;
+    }
+    if (*reclaim - floor_kib > 8u * step_kib) {
+        anon_total += (unsigned long)((*reclaim - floor_kib) / 8u);
+    } else {
+        anon_total += step;
+    }
+    if (anon_total > total_pages) {
+        anon_total = total_pages;
+    }
+    share_out();
+    return GREW;
+}
+
 /* The sampler's record of the five seconds behind it. */
 struct window {
     double longest; /* the longest sleep of 250 ms, as it ran */
     double begun;   /* when the window began */
     unsigned long long free_min, free_max;
     unsigned long touches, transfers, dirtied, reused, purged;
+    unsigned grew, shrank; /* the regulator's moves */
 };
 
-/** Sample free memory every 250 ms for `seconds`, or with `grow` until the
- * working sets bring the reclaimable memory down to the floor, and print a
- * line every five seconds: free memory's least and most, the reclaimable
- * memory, the work done and the longest of the sampler's own sleeps, which a
- * stall stretches. Returns the longest sleep. */
-static double sample(const char *phase, int seconds, int grow)
+/** Start window `w` at time `t` from the workers' counts. */
+static void window_start(struct window *w, double t)
 {
-    unsigned long long floor_kib = total_pages * 4u * (unsigned)floor64 / 64u;
-    unsigned long step = total_pages / 256u, anon = 0;
-    struct window w;
-    double end = now() + seconds, last = now(), longest = 0;
     unsigned i;
 
-    memset(&w, 0, sizeof(w));
-    w.begun = last;
-    w.free_min = ~0ull;
+    memset(w, 0, sizeof(*w));
+    w->begun = t;
+    w->free_min = ~0ull;
     for (i = 0; i < READERS; i++) {
-        w.touches += shared->touches[i];
+        w->touches += shared->touches[i];
     }
-    w.transfers = shared->transfers;
-    w.dirtied = shared->dirtied;
-    w.reused = shared->reused;
-    w.purged = shared->purged;
+    w->transfers = shared->transfers;
+    w->dirtied = shared->dirtied;
+    w->reused = shared->reused;
+    w->purged = shared->purged;
+}
+
+/** Print the record of window `w`, which ends at `t`. */
+static void window_print(const char *phase, const struct window *w, double t)
+{
+    unsigned long touches = 0;
+    unsigned held = 0, i;
+
+    for (i = 0; i < READERS; i++) {
+        touches += shared->touches[i];
+    }
+    for (i = 0; i < ANON; i++) {
+        held += shared->held[i];
+    }
+    record("%s %.1f s free %llu-%llu KiB reclaimable %llu KiB anon %u MiB grew %u shrank %u "
+           "reads %lu uploads %lu dirtied %lu reused %lu purged %lu longest sleep %.3f s",
+           phase, t, w->free_min, w->free_max, reclaimable_kib(), held / 256u, w->grew, w->shrank,
+           touches - w->touches, shared->transfers - w->transfers, shared->dirtied - w->dirtied,
+           shared->reused - w->reused, shared->purged - w->purged, w->longest);
+}
+
+/** Sample free memory every 250 ms for `seconds`; in `mode` GROW or HOLD,
+ * regulate the working sets at the floor too, GROW ending when the
+ * reclaimable memory first comes down to it. Print a line every five
+ * seconds: free memory's least and most, the reclaimable memory, the
+ * regulator's moves, the work done and the longest of the sampler's own
+ * sleeps, which a stall stretches. Returns the longest sleep. */
+static double sample(const char *phase, int seconds, int mode)
+{
+    unsigned long long floor_kib = total_pages * 4u * (unsigned)floor64 / 64u;
+    unsigned long step = total_pages / 256u;
+    struct window w;
+    double end = now() + seconds, last = now(), longest = 0;
+
+    window_start(&w, last);
     record("phase %s at %.1f s", phase, last);
     for (;;) {
-        unsigned long long free_kib, reclaim;
+        unsigned long long free_kib, reclaim = 0;
         double t, slept;
+        int did;
 
         pause_ms(250);
         t = now();
         slept = t - last;
         last = t;
-        if (slept > w.longest) {
-            w.longest = slept;
-        }
-        if (slept > longest) {
-            longest = slept;
-        }
+        w.longest = slept > w.longest ? slept : w.longest;
+        longest = slept > longest ? slept : longest;
         free_kib = field("/proc/meminfo", "MemFree");
-        if (free_kib < w.free_min) {
-            w.free_min = free_kib;
+        w.free_min = free_kib < w.free_min ? free_kib : w.free_min;
+        w.free_max = free_kib > w.free_max ? free_kib : w.free_max;
+        if (reap() != 0 && mode != WATCH) {
+            share_out();
         }
-        if (free_kib > w.free_max) {
-            w.free_max = free_kib;
+        did = mode == WATCH ? SETTLING : regulate(floor_kib, step, &reclaim);
+        w.grew += did == GREW;
+        w.shrank += did == SHRANK;
+        if (mode == GROW && (did == GREW || did == SHRANK)) {
+            record("%s to %lu MiB at %.1f s, reclaimable %llu KiB", did == GREW ? "grow" : "shrink",
+                   anon_total / 256u, t, reclaim);
         }
-        reap();
         if (t - w.begun >= 5.0) {
-            unsigned long touches = 0;
-            unsigned held = 0;
-
-            for (i = 0; i < READERS; i++) {
-                touches += shared->touches[i];
-            }
-            for (i = 0; i < ANON; i++) {
-                held += shared->held[i];
-            }
-            reclaim = reclaimable_kib();
-            record("%s %.1f s free %llu-%llu KiB reclaimable %llu KiB anon %u MiB reads %lu "
-                   "uploads %lu dirtied %lu reused %lu purged %lu longest sleep %.3f s",
-                   phase, t, w.free_min, w.free_max, reclaim, held / 256u, touches - w.touches,
-                   shared->transfers - w.transfers, shared->dirtied - w.dirtied,
-                   shared->reused - w.reused, shared->purged - w.purged, w.longest);
-            w.longest = 0;
-            w.begun = t;
-            w.free_min = ~0ull;
-            w.free_max = 0;
-            w.touches = touches;
-            w.transfers = shared->transfers;
-            w.dirtied = shared->dirtied;
-            w.reused = shared->reused;
-            w.purged = shared->purged;
+            window_print(phase, &w, t);
+            window_start(&w, t);
         }
-        if (grow) {
-            unsigned all = 1;
-
-            for (i = 0; i < ANON; i++) {
-                all = all && (shared->held[i] >= shared->target[i] || workers[i].pid == 0);
-            }
-            if (!all) {
-                continue;
-            }
-            reclaim = reclaimable_kib();
-            if (reclaim <= floor_kib + step * 4u || anon >= total_pages) {
-                record("grown to %lu MiB of working sets, reclaimable %llu KiB, floor %llu KiB",
-                       anon / 256u, reclaim, floor_kib);
-                return longest;
-            }
-            /* Half the way while it is far, then a step at a time. */
-            if ((reclaim - floor_kib) / 4u > step * 4u) {
-                anon += (unsigned long)((reclaim - floor_kib) / 8u);
-            } else {
-                anon += step;
-            }
-            for (i = 0; i < ANON; i++) {
-                shared->target[i] = (unsigned)(anon * weights[i] / WEIGHT_SUM);
-            }
-            record("grow to %lu MiB at %.1f s, reclaimable %llu KiB", anon / 256u, t, reclaim);
-        } else if (t >= end) {
+        if (mode == GROW && did == IN_BAND) {
+            record("grown to %lu MiB of working sets, reclaimable %llu KiB, floor %llu KiB",
+                   anon_total / 256u, reclaim, floor_kib);
+            return longest;
+        }
+        if (mode != GROW && t >= end) {
             return longest;
         }
     }
@@ -828,7 +893,7 @@ static int run(void)
     check(mlockall(MCL_CURRENT | MCL_FUTURE) == 0, "lock the controller's pages");
     record("memory %lu MiB, baseline %d s, hold %d s, floor %d/64", total_pages / 256u, baseline_s,
            hold_s, floor64);
-    sample("baseline", baseline_s, 0);
+    sample("baseline", baseline_s, WATCH);
     show("/proc/stat", "bkl_", "baseline");
 
     record("phase files at %.1f s", now());
@@ -838,7 +903,7 @@ static int run(void)
         file_path(path, sizeof(path), i);
         make_file(path, file_pages[i]);
     }
-    dirty_pages = (unsigned)(total_pages / 16u);
+    dirty_pages = (unsigned)(total_pages / 64u);
     make_file("/data/load/dirty", dirty_pages);
     make_file("/data/load/log", dirty_pages);
     record("files %lu MiB to map, %u MiB to dirty", total_pages * 3u / 4u / 256u,
@@ -867,9 +932,9 @@ static int run(void)
         start("reader", i, reader);
     }
     start("writer", 0, writer);
-    longest = sample("grow", 0, 1);
+    longest = sample("grow", 0, GROW);
     record("grow longest sleep %.3f s", longest);
-    longest = sample("hold", hold_s, 0);
+    longest = sample("hold", hold_s, HOLD);
     record("hold longest sleep %.3f s", longest);
 
     record("phase readings at %.1f s", now());
