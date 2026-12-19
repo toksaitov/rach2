@@ -545,7 +545,9 @@ static size_t list_size(int l)
  * Scan up to `nr` pages from the tail of the active list of the kind `anon`,
  * as Linux's shrink_active_list: each one's accessed bits are cleared, and
  * it goes to the inactive list unless it is referenced executable text of a
- * file, which goes round the active list again. Returns the pages scanned.
+ * file, which goes round the active list again. A page reclaim passes over,
+ * within memory.low or outside the group a reclaim is for, goes round
+ * untouched (`mem_frame_protected`). Returns the pages scanned.
  */
 static uint32_t shrink_active(int anon, uint32_t nr)
 {
@@ -558,6 +560,10 @@ static uint32_t shrink_active(int anon, uint32_t nr)
 
         if (!f) {
             break;
+        }
+        if (mem_frame_protected((uintptr_t)f * PAGE_SIZE)) {
+            put_back(f, TO_ACTIVE, referenced);
+            continue;
         }
         if (rmap_referenced((uintptr_t)f * PAGE_SIZE, &exec) && exec && !anon) {
             put_back(f, TO_ACTIVE, referenced);
@@ -572,19 +578,22 @@ static uint32_t shrink_active(int anon, uint32_t nr)
 }
 
 /**
- * Scan up to `nr` pages from the tail of the inactive list of the kind
- * `anon`, reclaiming those no entry reached since the last look, until
- * `want` frames have come back, as Linux's shrink_inactive_list with
- * folio_check_references: returns the frames freed and adds the pages
- * scanned to `*seen`. A page of a group within its memory.low goes round
- * the list again (`mem_frame_protected`).
+ * Judge up to `nr` pages from the tail of the inactive list of the kind
+ * `anon`, looking at no more than `room`, reclaiming those no entry reached
+ * since the last look, until `want` frames have come back, as Linux's
+ * shrink_inactive_list with folio_check_references: returns the frames
+ * freed and adds the pages looked at to `*seen`. A page reclaim passes
+ * over, within memory.low or outside the group a reclaim is for, goes round
+ * the list again with its accessed bits unread (`mem_frame_protected`), as
+ * Linux leaves such a group's lists alone, and counts against `room`
+ * alone, so that a batch reaches the pages past such pages.
  */
-static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want, uint32_t *seen)
+static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen)
 {
     int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
-    uint32_t i, freed = 0, activated = 0;
+    uint32_t i, judged = 0, freed = 0, activated = 0;
 
-    for (i = 0; i < nr && freed < want; i++) {
+    for (i = 0; judged < nr && i < room && freed < want; i++) {
         int referenced, exec = 0, gone = 0, to, rc;
         uint32_t f = take_tail(l, &referenced);
         uintptr_t phys = (uintptr_t)f * PAGE_SIZE;
@@ -593,6 +602,11 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want, uint32_t *
         if (!f) {
             break;
         }
+        if (mem_frame_protected(phys)) {
+            put_back(f, TO_INACTIVE, referenced);
+            continue;
+        }
+        judged++;
         ptes = rmap_referenced(phys, &exec);
         if (ptes) {
             if (referenced || ptes > 1 || (exec && !anon)) {
@@ -601,10 +615,6 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want, uint32_t *
             } else {
                 put_back(f, TO_INACTIVE, 1);
             }
-            continue;
-        }
-        if (mem_frame_protected(phys)) {
-            put_back(f, TO_INACTIVE, 0);
             continue;
         }
         rc = anon ? (_anon_reclaim ? _anon_reclaim(phys, &gone) : RMAP_KEEP)
@@ -668,23 +678,21 @@ static uint32_t budget(uint32_t n, uint32_t scan, uint32_t seen)
  * freed. */
 static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *seen)
 {
-    uint32_t nr = budget(want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u, scan, *seen);
+    uint32_t nr = budget(want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u, scan, *seen), room;
     size_t have;
 
     if (inactive_low(anon)) {
         *seen += shrink_active(anon, nr);
     }
-    nr = budget(want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u, scan, *seen);
     have = list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
-    if (nr > have) {
-        nr = (uint32_t)have;
-    }
-    return shrink_inactive(anon, nr, want, seen);
+    room = budget(have < 0xFFFFFFFFu ? (uint32_t)have : 0xFFFFFFFFu, scan, *seen);
+    nr = want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u;
+    return shrink_inactive(anon, nr < room ? nr : room, room, want, seen);
 }
 
 uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)
 {
-    uint32_t freed = 0, file_want = want, seen = 0;
+    uint32_t freed = 0, file_want = want, file_seen = 0, anon_seen = 0;
 
     if (!_state || !current_proc || want == 0) {
         return 0;
@@ -693,20 +701,21 @@ uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)
     if (_anon_reclaim) {
         /* Linux's get_scan_count: anon's share is swappiness of 200. */
         file_want = want - (uint32_t)(((uint64_t)want * (uint32_t)vm_swappiness) / 200u);
+        scan /= 2u;
     }
     if (file_want) {
-        freed = shrink_kind(0, file_want, scan, &seen);
+        freed = shrink_kind(0, file_want, scan, &file_seen);
     }
     if (_anon_reclaim && freed < want) {
-        freed += shrink_kind(1, want - freed, scan, &seen);
+        freed += shrink_kind(1, want - freed, scan, &anon_seen);
     }
     if (freed < want && file_want < want) {
-        freed += shrink_kind(0, want - freed, scan, &seen);
+        freed += shrink_kind(0, want - freed, scan, &file_seen);
     }
     if (freed < want) {
         rescue();
     }
-    *scanned += seen;
+    *scanned += file_seen + anon_seen;
     return freed;
 }
 
