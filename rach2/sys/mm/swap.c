@@ -79,12 +79,12 @@ static uint8_t *_buffer; /* CLUSTER pages the writer copies frames into */
 static process_t *_writer;
 static wait_queue_t _writer_wq;   /* the writer waits for work */
 static wait_queue_t _read_wq;     /* a fault waits for a read of its slot */
-static wait_queue_t _progress_wq; /* `swap_writeback_wait` waits for a pass */
+static wait_queue_t _progress_wq; /* `swap_writeback_wait` waits for progress */
 
 static int _active; /* areas that take pages */
 static uint64_t _cached, _pswpin, _pswpout, _write_errors, _read_errors;
-static uint32_t _writing; /* frames the writer is writing */
-static uint32_t _passes;  /* passes of the writer that wrote or freed a frame */
+static uint32_t _writing;  /* frames the writer is writing */
+static uint32_t _progress; /* runs the writer wrote and passes that freed a frame */
 
 pte_t swap_pte(swap_slot_t s)
 {
@@ -842,6 +842,10 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
              run++) {
         }
         write_run(&writes[i], run);
+        if (writes[i].status == 0) {
+            _progress++; /* a slow device's pass lasts seconds; a run is less */
+            wq_wake_all(&_progress_wq);
+        }
     }
     for (i = 0; i < w; i++) {
         writes[i].mapped = (int)rmap_mapcount((uintptr_t)writes[i].frame * PAGE_SIZE);
@@ -911,8 +915,8 @@ static int writer_pass(void)
     for (i = 0; i < n; i++) {
         freed += frame_unref((uintptr_t)_jobs[i].frame * PAGE_SIZE) == 0;
     }
-    if (w > errors || freed) {
-        _passes++;
+    if (freed) {
+        _progress++;
         wq_wake_all(&_progress_wq);
     }
     return w > errors || freed || drops;
@@ -951,13 +955,13 @@ static void writer_main(void)
     }
 }
 
-/** The condition of `swap_writeback_wait`: a pass since `*arg`, or its
- * deadline. */
+/** The condition of `swap_writeback_wait`: a run written or a frame freed
+ * since `*arg`, or its deadline. */
 static int progress_seen(void *arg)
 {
     const uint64_t *w = arg;
 
-    return _passes != (uint32_t)w[0] || tick_count() >= w[1];
+    return _progress != (uint32_t)w[0] || tick_count() >= w[1];
 }
 
 int swap_writeback_wait(void)
@@ -967,13 +971,13 @@ int swap_writeback_wait(void)
     if (!_writer || !current_proc || (_ring_count == 0 && _writing == 0)) {
         return 0;
     }
-    w[0] = _passes;
+    w[0] = _progress;
     w[1] = tick_count() + TICK_HZ;
     current_proc->wakeup_tick = w[1];
     writer_kick();
     (void)wq_wait_event_nointr(&_progress_wq, progress_seen, w);
     current_proc->wakeup_tick = 0;
-    return _passes != (uint32_t)w[0];
+    return _progress != (uint32_t)w[0];
 }
 
 int swap_setup(void)

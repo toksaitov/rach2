@@ -95,11 +95,11 @@ unsigned long swap_total_pages(void);
 extern int vm_swappiness;
 
 /**
- * Wait, for a fault that found no frame, until the writer has written or
- * freed frames, or for a second: 1 when it did, so that the fault tries
- * again before an OOM kill, as Linux's reclaim waits on writeback
- * (reclaim_throttle); 0 at once when nothing is being written, and after a
- * second with no progress. Sleeps; the caller holds no lock.
+ * Wait, for a fault or a reclaim that found no frame, until the writer has
+ * written a run or freed frames, or for a second: 1 when it did, so that
+ * the caller tries again before an OOM kill, as Linux's reclaim waits on
+ * writeback (reclaim_throttle); 0 at once when nothing is being written,
+ * and after a second with no progress. Sleeps; the caller holds no lock.
  */
 int swap_writeback_wait(void);
 
