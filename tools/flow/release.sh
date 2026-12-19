@@ -412,7 +412,8 @@
 # tools/flow/machine_key.sh names, the owner's and outside the repository,
 # which the machine's root and its recovery system must take before the
 # release starts. The build gets its public half: the recovery image's list is
-# that key alone, and so is root's of the new system, whose other accounts take
+# that key alone, and root's of the new system is that key and the team's,
+# which take root only from Tailscale's addresses; its other accounts take
 # none (nix/system/owner.nix).
 #
 # STATE, `build/flow/release` of the clone's main working tree unless given,
