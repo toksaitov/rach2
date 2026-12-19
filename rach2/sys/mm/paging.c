@@ -1699,10 +1699,7 @@ static uintptr_t huge_zero_get(void)
     if (!_huge_zero) {
         made = alloc_huge_frames();
         for (i = 0; made && i < HUGE_PAGES; i++) {
-            if (paging_zero_frame(made + (uintptr_t)i * PAGE_SIZE) != 0) {
-                huge_unref(made);
-                made = 0;
-            }
+            (void)paging_zero_frame(made + (uintptr_t)i * PAGE_SIZE);
         }
         thp_note(made ? THP_ZERO_PAGE_ALLOC : THP_ZERO_PAGE_ALLOC_FAILED);
     }
@@ -1812,10 +1809,7 @@ static int huge_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         }
         for (i = 0; base && i < HUGE_PAGES; i++) {
             frame_make_anon(base + (uintptr_t)i * PAGE_SIZE);
-            if (paging_zero_frame(base + (uintptr_t)i * PAGE_SIZE) != 0) {
-                huge_unref(base);
-                base = 0;
-            }
+            (void)paging_zero_frame(base + (uintptr_t)i * PAGE_SIZE);
         }
         flags |= PTE_ACCESSED | PTE_DIRTY | ((vma->prot & VM_PROT_WRITE) ? PTE_W : 0);
         if (!base) {
@@ -2399,7 +2393,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
  * `prot` with a zeroed frame of its own, read-only and marked PTE_ZEROFILL
  * for a read, and count the fault. 1 when the page is mapped, -1 when
  * another fault mapped it first and this frame is given back, and 0 when no
- * frame could be had or zeroed.
+ * frame could be had.
  */
 static int anon_fault(struct mm *mm, uintptr_t page, uint32_t prot, int write)
 {
@@ -2410,10 +2404,7 @@ static int anon_fault(struct mm *mm, uintptr_t page, uint32_t prot, int write)
         return 0;
     }
     frame_make_anon(phys);
-    if (paging_zero_frame(phys) != 0) {
-        free_frame(phys);
-        return 0;
-    }
+    (void)paging_zero_frame(phys);
     rc = install_new(mm, page, phys,
                      entry_for(prot, PTE_P | PTE_U | ((prot & VM_PROT_WRITE) ? PTE_W : 0) |
                                          (write ? 0 : PTE_ZEROFILL) | paging_prot_bits(prot)));
