@@ -83,6 +83,9 @@ struct swap_counts {
 /** Read the counts. Any context but an interrupt. */
 void swap_counts(struct swap_counts *c);
 
+/** Log the counts, for an OOM kill's record. Any context but an interrupt. */
+void swap_log_counts(void);
+
 /** SwapTotal in pages, read without the lock, for the commit limit, as
  * Linux's total_swap_pages. Any context. */
 unsigned long swap_total_pages(void);
