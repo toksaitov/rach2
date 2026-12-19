@@ -51,6 +51,20 @@ A run with `-q 0`, a backlog of one datagram, printed its first line and nothing
 * Without the fix, both releases failed: `RDWIRE FAIL: available: java.net.SocketException: Inappropriate ioctl for device (ioctl FIONREAD failed)` under Temurin 8 and the same without the parenthesis under Temurin 25.
 * With the fix, both passed: `RDWIRE OK 5000 messages, 86130542 bytes`, and three runs of 20,000 messages, 298,181,751 bytes, under Temurin 25.
 
+## On the Lenovo
+
+On 2026-12-19, 16:40 to 17:10, the Lenovo booted the x86-64 kernel of af9c0737bf, which holds the fix, once, from the release af6bf17e5d with its NixOS root image, and booted back. Each check ran as the account `test`, Rider on a headless labwc desktop with Xwayland, as a remote session's is drawn, for 90 s on the release kernel and 180 s on the trial kernel.
+
+| Check | Release kernel | Trial kernel |
+|---|---|---|
+| `fcntl.ioctl(s, FIONREAD)` on a TCP socket, in Python | `Inappropriate ioctl for device` | 0 |
+| `RdWire` under Temurin 25 | `RDWIRE FAIL: available: ... Inappropriate ioctl for device` | `RDWIRE OK 5000 messages, 86130542 bytes` |
+| `RdWire` under Temurin 8 | not run | `RDWIRE OK 5000 messages, 86130542 bytes` |
+| Rider's frontend and backend connection, `ss -tnp` twice 10 s apart | Recv-Q 0 | Recv-Q 0 |
+| `len > 0` in `idea.log`, `Inappropriate ioctl` in Rider's logs | none | none |
+
+Rider in an account that has never run it stops at JetBrains' User Agreement, whose acceptance is the owner's, and before activation. Its frontend and backend exchange little there, so neither kernel broke the connection in that time; the fault and its fix show in `RdWire`, which reads as rd does.
+
 ## Left
 
-The proof the card names is on the Lenovo: Rider starts and keeps its backend, and its New Solution dialog creates a .NET Console solution, over the remote desktop.
+The New Solution dialog's .NET Console solution, over the remote desktop, needs the owner's accepted and activated Rider. It moves to the owner's sitting.
