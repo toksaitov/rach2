@@ -2391,7 +2391,7 @@ static struct tcb *tcp_reuseport_pick(struct tcb *first, net_addr_t local_ip, ne
                                       uint16_t remote_port)
 {
     struct tcb *t;
-    uint32_t n = 0, pick;
+    uint32_t n = 0, h, pick;
 
     if (!first->sock || !(first->sock->sockflags & SOCK_F_REUSEPORT)) {
         return first;
@@ -2399,10 +2399,8 @@ static struct tcb *tcp_reuseport_pick(struct tcb *first, net_addr_t local_ip, ne
     for (t = tcbs; t && t != tw_first; t = t->next) {
         n += (uint32_t)tcp_reuseport_member(t, first);
     }
-    pick = (uint32_t)(((uint64_t)tcp_tuple_hash(&local_ip, &remote_ip, first->local_port,
-                                                remote_port) *
-                       n) >>
-                      32);
+    h = tcp_tuple_hash(&local_ip, &remote_ip, first->local_port, remote_port);
+    pick = (uint32_t)(((uint64_t)h * n) >> 32);
     for (t = tcbs; t && t != tw_first; t = t->next) {
         if (tcp_reuseport_member(t, first) && pick-- == 0) {
             return t;
