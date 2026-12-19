@@ -479,7 +479,7 @@ class Lenovo(rc.RealRelease):
 
     def release(self, *options, stop=None):
         # A record whose GNU root is done already starts at the step system.
-        done = " record done " in self.read(self.state + "/record")
+        done = "\nrecord done " in "\n" + self.read(self.state + "/record")
         self.set_peer(self.peer if done else "lenovo peer 10.0.2.2")
         return super().release(*options, stop=stop)
 
