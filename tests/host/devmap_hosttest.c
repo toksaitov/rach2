@@ -335,6 +335,10 @@ void arch_irq_disable(void)
 void sched_take_preempt(void)
 {}
 
+/** Nothing: an unmap's batches have no other thread to give way to. */
+void sched_give_way(void)
+{}
+
 /** Nothing: the test has no address space that counts its resident pages. */
 void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS])
 {

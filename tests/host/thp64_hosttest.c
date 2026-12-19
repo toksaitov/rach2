@@ -257,12 +257,12 @@ static void zero_rows(void)
           "a write splits it and gives the page written a frame of its own");
     check(PTE_ADDR(pte_of(&dir_a, A + 10 * P)) == zero + 10 * P,
           "the other pages map the zero page still");
-    check(huge_shrink(&_huge_shrinker, 1, 0) == 0 && _huge_zero == zero,
+    check(huge_shrink(&_huge_shrinker, 1, 1) == 0 && _huge_zero == zero,
           "the shrinker keeps it while an entry maps it");
     drop(&mm_a, A, A + H);
     drop(&mm_b, A, A + H);
     check(frame_maps(zero / P) == 1, "its own reference is left");
-    check(huge_shrink(&_huge_shrinker, 1, 0) == HUGE_PAGES && _huge_zero == 0 &&
+    check(huge_shrink(&_huge_shrinker, 1, 1) == HUGE_PAGES && _huge_zero == 0 &&
               frame_maps(zero / P) == 0,
           "the shrinker frees it once nothing maps it");
 }
