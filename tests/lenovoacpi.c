@@ -5,12 +5,19 @@
 #include "probe_report.h"
 #include "../rach2/sys/klog.h"
 
-#define BACKLIGHT     "/sys/class/backlight/intel_backlight/"
-#define EVIOCGNAME(n) (0x80004506L | (long)(n) << 16)
+#define BACKLIGHT           "/sys/class/backlight/intel_backlight/"
+/* The panel's connector, whose dpms says whether a CRTC drives it. */
+#define PANEL_DPMS          "/sys/class/drm/card0-eDP-1/dpms"
+#define O_NOCTTY            0400
+/* Linux's console requests (ioctl_console(2)) and two of their subcodes. */
+#define TIOCLINUX           0x541C
+#define TIOCL_UNBLANKSCREEN 4
+#define TIOCL_BLANKEDSCREEN 15
+#define EVIOCGNAME(n)       (0x80004506L | (long)(n) << 16)
 /* The lock acpid's brightness action holds while it runs (init(8)). */
-#define ACTION_LOCK   "/var/run/acpi.lock"
-#define O_CREAT       0100
-#define LOCK_EX       2
+#define ACTION_LOCK         "/var/run/acpi.lock"
+#define O_CREAT             0100
+#define LOCK_EX             2
 
 struct input_event {
     unsigned long sec, usec;
@@ -307,6 +314,44 @@ static void pause_observing(void)
 }
 
 /**
+ * Light the panel when the console's blank has turned it off, and wait for
+ * its display to come on; fail when something else, a DRM master such as a
+ * desktop's idle timer, keeps it off. The console blanks after ten minutes
+ * without a key, and a release reaches this case later than that after its
+ * boot; with the panel's pipe off, actual_brightness is 0, as on Linux. The
+ * unblank starts the console's countdown again, which outlasts the case;
+ * the console is not blanked again at the end, since a blank asked for is
+ * one that a key does not undo.
+ */
+static void light_panel(void)
+{
+    char text[8];
+    unsigned char sub = TIOCL_BLANKEDSCREEN;
+    long fd = syscall3(SYS_OPEN, (long)"/dev/console", O_NOCTTY, 0);
+    int unblanked = 0;
+
+    if (fd >= 0) {
+        if (syscall3(SYS_IOCTL, fd, TIOCLINUX, (long)&sub) == 1) {
+            sub = TIOCL_UNBLANKSCREEN;
+            unblanked = syscall3(SYS_IOCTL, fd, TIOCLINUX, (long)&sub) == 0;
+        }
+        syscall1(SYS_CLOSE, fd);
+    }
+    if (unblanked) {
+        probe_line("lenovoacpi: console: unblanked", 0, 0);
+        /* The console's worker turns the display on after the request. */
+        while (read_text(PANEL_DPMS, text, sizeof(text)) > 0 && same(text, "Off\n")) {
+            pause_observing();
+        }
+    }
+    /* Without i915 the panel has no connector, and its picture is the
+     * firmware's framebuffer, which no blank turns off. */
+    if (read_text(PANEL_DPMS, text, sizeof(text)) > 0 && !same(text, "On\n")) {
+        fail("the panel's display is off, and not by the console's blank");
+    }
+}
+
+/**
  * Fire method and require key pressed and released, then acpid's level
  * want, stepped from before.
  */
@@ -379,6 +424,7 @@ void probe_main(unsigned long *sp)
         fail("cannot make the video reader nonblocking");
     }
     report_held();
+    light_panel();
     saved = level(BACKLIGHT "brightness");
     if (saved < 0 || saved > 937 || level(BACKLIGHT "max_brightness") != 937 ||
         level(BACKLIGHT "bl_power") != 0) {
