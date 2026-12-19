@@ -15,7 +15,7 @@ runs it, with what a release builds: `make machine` with every agent and app,
 and the NixOS system of the modules that tools/flow/machines names.
 
 * Round 0 installs the system before the memory list, those modules with
-  swapDevices emptied, as the Lenovo has a system without swap now. On it the
+  neither swap nor zswap, as the Lenovo has a system without swap now. On it the
   owner's account takes number 1000 and the home, and made-up sign-ins go into
   /var/lib/tailscale and /var/lib/rdp of the root image, beside what tailscaled
   and the first certificate put there; their SHA-256 list is taken.
@@ -103,11 +103,13 @@ OWNER, OWNER_ID = "owner", 1000
 KEPT = "home/%s var/lib/tailscale var/lib/rdp" % OWNER
 SUMS = "cd / && find %s -type f -print0 | xargs -0 sha256sum | LC_ALL=C sort -k 2" % KEPT
 
-# The system before the memory list: the same modules without swap.
-BEFORE = """# The Lenovo's system before the memory list: no swap area.
+# The system before the memory list: the same modules without swap, and so
+# without zswap, which NixOS refuses with no swap area.
+BEFORE = """# The Lenovo's system before the memory list: no swap area and no zswap.
 { lib, ... }:
 {
   swapDevices = lib.mkForce [ ];
+  boot.zswap.enable = lib.mkForce false;
 }
 """
 
