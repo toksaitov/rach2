@@ -878,7 +878,14 @@ and
 give resident buffer-cache memory and the memory of the page caches: the
 disk window's, and the file page cache's, the pages of ext2 files that
 .Xr read 2 ,
-exec and private mappings read, kept while memory is free.
+exec and private mappings read, kept while memory is free, and the
+resident pages of tmpfs files, memfds and shared memory, as Linux counts
+them.
+.Li Shmem
+is the memory of those last pages alone, which reclaim sends to swap
+rather than drops, so that
+.Li MemAvailable
+does not count them.
 .Li MemAvailable
 is free memory plus both caches and
 .Li KReclaimable ,
@@ -900,6 +907,8 @@ give the memory on the kernel's page lists, which reclaim ages by the
 accessed bits of every mapping of a page, as Linux's are: a user page is
 anonymous or of a file, active or inactive, and a page of a locked region
 that reclaim met is unevictable.
+A resident page of tmpfs, a memfd or shared memory stays on the anonymous
+lists while no process maps it.
 These values have the suffix
 .Ql kB
 and are in kibibytes.
@@ -1349,7 +1358,8 @@ columns: the key and the id, the permission bits in octal, a segment's
 size, creator, last operator and attachments, a set's semaphores, or a
 queue's bytes, messages, last sender and last receiver, the four ids of
 the owner and the maker, and the times in seconds since the epoch, 0 for
-never; a segment's resident bytes are its size and its swapped bytes 0.
+never; the last two columns are the bytes of a segment that are resident
+and that are in swap.
 A segment of more than 4294967295 bytes, which x86-64 allows, shows that
 number as its size.
 See
