@@ -1,7 +1,7 @@
 /*
  * usb.h: the USB stack's entry points for the rest of the kernel: the
- * controller inventory, bring-up, the timer's turn, the stop, and the
- * keystroke latency record.
+ * controller inventory, bring-up, the USB thread, the timer's turn, the
+ * stop, and the keystroke latency record.
  */
 
 #ifndef _USB_H_
@@ -37,6 +37,15 @@ void usb_report_controllers(void);
  * that waits.
  */
 int usb_init(void);
+
+/**
+ * Start the USB thread, kusbd, which the controllers' interrupts wake to
+ * drain their event rings without the big lock and to step the devices
+ * under it. Called once init has its pid, as the other kernel threads are,
+ * under the big lock; does nothing when no controller came up. Until it
+ * runs, the timer's pump drains what each interrupt was raised for.
+ */
+void usb_thread_start(void);
 
 /**
  * Run the stack: advance each controller's clock by the ticks counted since

@@ -438,8 +438,8 @@ int xhci_interrupt_note(struct xhci_ctrl *hc);
  * its deadline.
  *
  * The clock times the port debounce, the port reset and the command
- * deadline. The pump calls this once a pass, with the time since the last:
- * 10 ms from the timer and none from an interrupt.
+ * deadline. The timer's pump calls this once a pass, with the time since its
+ * last; the USB thread's passes advance no clock.
  */
 void xhci_advance(struct xhci_ctrl *hc, uint32_t milliseconds);
 
