@@ -26,9 +26,11 @@
  * at its end with ENOSPC before it judges the buffer, and cuts a write that
  * crosses the end to the sectors before it; and the device, mounted while
  * its node is still open, is detached by the unmount after the node is
- * closed.
+ * closed, or, when another process such as udevd holds the node, at that
+ * holder's close, which the probe waits for.
  * LOOP_SET_FD of a file open for reading attaches it read-only, and
- * LOOP_CLR_FD detaches it.
+ * LOOP_CLR_FD detaches it, or sets it to clear itself at the last close
+ * while another process holds it.
  *
  * `loopdevprobe pull` is the stick's row: the image lives on a volume of a
  * stick, and the scenario pulls the stick while the image is mounted. The
@@ -79,12 +81,13 @@
 #include "probe.h"
 #include "probe_args.h"
 
-#define O_RDONLY 0
-#define O_WRONLY 1
-#define O_RDWR   2
-#define O_CREAT  0100
-#define O_TRUNC  01000
-#define O_DIRECT 040000
+#define O_RDONLY    0
+#define O_WRONLY    1
+#define O_RDWR      2
+#define O_CREAT     0100
+#define O_TRUNC     01000
+#define O_DIRECT    040000
+#define O_DIRECTORY 0200000
 
 #define MS_RDONLY 1
 
@@ -98,6 +101,10 @@
 
 #define PROT_READ   1
 #define MAP_PRIVATE 2
+
+/* A struct linux_dirent64's record length and name. */
+#define D_RECLEN 16
+#define D_NAME   19
 
 /* The writes the durable mode makes, each a sync point of KRFFS. */
 #define DURABLE_WRITES 128
@@ -672,21 +679,140 @@ static int open_loop(int index, int flags)
     return syscall3(SYS_OPEN, (long)node, flags, 0);
 }
 
+/** Append the string `s` to `out`, of PATH_CAP bytes, at `n`; the new
+ * length. */
+static int append(char *out, int n, const char *s)
+{
+    while (*s && n < PATH_CAP - 1) {
+        out[n++] = *s++;
+    }
+    out[n] = '\0';
+    return n;
+}
+
+/** Whether the descriptors of the process whose /proc/PID/fd directory is
+ * `fd_dir` include one whose link is `node`. */
+static int fds_name(const char *fd_dir, const char *node)
+{
+    static char dents[2048];
+    char path[PATH_CAP], target[PATH_CAP];
+    int dir = syscall3(SYS_OPEN, (long)fd_dir, O_RDONLY | O_DIRECTORY, 0);
+    int n, pos, reclen, len, found = 0;
+
+    while (dir >= 0 && !found &&
+           (n = syscall3(SYS_GETDENTS64, dir, (long)dents, (int)sizeof(dents))) > 0) {
+        for (pos = 0; pos < n && !found; pos += reclen) {
+            reclen = *(unsigned short *)(dents + pos + D_RECLEN);
+            if (reclen <= 0) {
+                break;
+            }
+            if (dents[pos + D_NAME] < '0' || dents[pos + D_NAME] > '9') {
+                continue;
+            }
+            append(path, append(path, append(path, 0, fd_dir), "/"), dents + pos + D_NAME);
+            len = syscall3(SYS_READLINK, (long)path, (long)target, PATH_CAP - 1);
+            if (len > 0) {
+                target[len] = '\0';
+                found = streq(target, node);
+            }
+        }
+    }
+    if (dir >= 0) {
+        syscall1(SYS_CLOSE, dir);
+    }
+    return found;
+}
+
+/**
+ * Whether a process other than the probe has a descriptor of `node`, such as
+ * "/dev/loop0", as the links of /proc/PID/fd name it, which is how fuser
+ * finds a device's holders. A process that ends or closes its descriptor
+ * while the scan reads it counts as no holder.
+ */
+static int held_elsewhere(const char *node)
+{
+    static char dents[2048];
+    char fd_dir[PATH_CAP];
+    const char *name;
+    int self = syscall0(SYS_GETPID);
+    int dir = syscall3(SYS_OPEN, (long)"/proc", O_RDONLY | O_DIRECTORY, 0);
+    int n, pos, reclen, found = 0;
+
+    while (dir >= 0 && !found &&
+           (n = syscall3(SYS_GETDENTS64, dir, (long)dents, (int)sizeof(dents))) > 0) {
+        for (pos = 0; pos < n && !found; pos += reclen) {
+            reclen = *(unsigned short *)(dents + pos + D_RECLEN);
+            if (reclen <= 0) {
+                break;
+            }
+            name = dents + pos + D_NAME;
+            if (*name < '0' || *name > '9' || read_number(name) == self) {
+                continue;
+            }
+            append(fd_dir, append(fd_dir, append(fd_dir, 0, "/proc/"), name), "/fd");
+            found = fds_name(fd_dir, node);
+        }
+    }
+    if (dir >= 0) {
+        syscall1(SYS_CLOSE, dir);
+    }
+    return found;
+}
+
+/**
+ * Whether device `index`, set to clear itself and with its node closed by
+ * the probe, is still attached once no other process holds the node.
+ * udevd opens each device an attach announces, to read what is on it, and
+ * the device is detached at the last close, as Linux's lo_release detaches
+ * it; so the probe waits for the other holders to close the node, as
+ * Linux's tests settle udev, yielding between looks at /proc/loop and the
+ * links of /proc/PID/fd. A holder's link goes before its close has detached
+ * the device, so the device counts as left attached only when it is still
+ * attached after a look that found no holder, and the next look finds none
+ * either. The case's watchdog ends a wait for a holder that never closes.
+ */
+static int attached_after_holders(int index)
+{
+    char lines[512], line[] = "loop0 ", node[] = "/dev/loop0";
+    int held, held_before = 1;
+
+    line[4] = (char)('0' + index);
+    node[9] = (char)('0' + index);
+    for (;;) {
+        loop_lines(lines, (int)sizeof(lines));
+        if (device_line(lines, line) == 0) {
+            return 0;
+        }
+        held = held_elsewhere(node);
+        if (!held && !held_before) {
+            return 1;
+        }
+        held_before = held;
+        syscall0(SYS_SCHED_YIELD);
+    }
+}
+
 /**
  * The rows after the unmount of the device LOOP_CONFIGURE attached, `index`:
- * the device set to clear itself has gone, LOOP_SET_FD of `image` open for
- * reading attaches it read-only, and LOOP_CLR_FD detaches it.
+ * the device set to clear itself has gone once no other process holds it,
+ * LOOP_SET_FD of `image` open for reading attaches it read-only, and
+ * LOOP_CLR_FD detaches it. When udevd has opened the device the attach
+ * announced, LOOP_CLR_FD sets it to clear itself instead, as Linux's
+ * loop_clr_fd does for a device with other openers, and the device must
+ * go once the probe and udevd have closed it.
  */
 static void set_fd_rows(int index)
 {
     unsigned char info[232];
-    int dev = open_loop(index, O_RDWR);
-    int file, rc;
+    char node[] = "/dev/loop0";
+    int dev, file, rc;
 
-    if (loop_status(dev, info) != -ENXIO) {
+    node[9] = (char)('0' + index);
+    if (attached_after_holders(index)) {
         fail("the device set to clear itself was still attached after the unmount");
     }
     attached &= ~(1u << index);
+    dev = open_loop(index, O_RDWR);
     file = syscall3(SYS_OPEN, (long)image, O_RDONLY, 0);
     rc = syscall3(SYS_IOCTL, dev, LOOP_SET_FD, file);
     if (rc != 0) {
@@ -696,11 +822,26 @@ static void set_fd_rows(int index)
     if (loop_status(dev, info) != 0 || info_flags(info) != LO_FLAGS_READ_ONLY) {
         fail("LOOP_SET_FD of a file open for reading did not attach it read-only");
     }
-    if (syscall3(SYS_IOCTL, dev, LOOP_CLR_FD, 0) != 0 || loop_status(dev, info) != -ENXIO) {
+    if (syscall3(SYS_IOCTL, dev, LOOP_CLR_FD, 0) != 0) {
         fail("LOOP_CLR_FD did not detach the device");
     }
+    rc = loop_status(dev, info);
+    if (rc != -ENXIO) {
+        if (rc != 0 || info_flags(info) != (LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR) ||
+            !held_elsewhere(node)) {
+            fail("LOOP_CLR_FD did not detach the device");
+        }
+        syscall1(SYS_CLOSE, dev);
+        dev = -1;
+        if (attached_after_holders(index)) {
+            fail("the device LOOP_CLR_FD set to clear itself was still attached after the last "
+                 "close");
+        }
+    }
     attached &= ~(1u << index);
-    syscall1(SYS_CLOSE, dev);
+    if (dev >= 0) {
+        syscall1(SYS_CLOSE, dev);
+    }
     syscall1(SYS_CLOSE, file);
 }
 
