@@ -481,6 +481,11 @@ class Lenovo(rc.RealRelease):
         self.peer, self.guestfwd = None, guestfwd
         super().__init__(work, patient, select, top)
 
+    def commit(self, text):
+        # Round 2 builds the kind that round 1 did, which must still commit.
+        self.commits = getattr(self, "commits", 0) + 1
+        return super().commit("%s, commit %d of the rehearsal" % (text, self.commits))
+
     def machine(self):
         m = LenovoMachine(self.work, self.port, self.top + "/lenovo.disk")
         m.guestfwd = self.guestfwd
