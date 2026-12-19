@@ -14,4 +14,6 @@ In the Linux reference, the Nova backend started with ICU available and CLion op
 
 On Rach2 in QEMU, with 8 GiB, CLion opened the same English User Agreement within 45 seconds, with its Nova backend started beside it, 1.1 GiB and 0.7 GiB resident, and both ended on Exit. `prove-toolchains.sh clion` built and ran both revisions, and GDB stopped in the Debug build at the print line and read `value = 42`.
 
+`sh nix/apps/clion/prove-debugger.sh` needs no activation: it builds a C++ program with CMake's Debug type inside CLion's sandbox, loads CLion's pretty printers and GDB/MI commands into the bundled GDB, as the IDE does, stops at a breakpoint and reads an `int`, a `std::string` and a `std::vector` through `-cidr-stack-list-frame-variables` and `-cidr-var-create`, the commands that fill the Variables view. On Rach2 in QEMU, on 2026-12-19, it passed with QEMU's processor as the host's and as a Haswell's, and the bundled GDB and LLDB also read the locals of a second thread and of a C program, inside the sandbox and outside it.
+
 On the Lenovo, on 2026-12-17, `prove-toolchains.sh clion` passed, and CLion opened the User Agreement, holding 1.0 GiB resident a minute after its start, with 0.6 GiB more in its backend.
