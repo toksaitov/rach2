@@ -4379,6 +4379,21 @@ static uint64_t admit_data_at(struct vfs_mount *mnt, void *handle, uint64_t offs
     return at;
 }
 
+/** The `bmap` of `vfs_ops`: block `index` of `node` through
+ * `ext2_block_at`, admitted, with the block size, for swapon(2). */
+static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint32_t *block,
+                      uint32_t *size)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    int rc;
+
+    em_enter_node(em, node);
+    rc = ext2_block_at(em, node, index, block);
+    em_finish_node(em, node);
+    *size = em->block_size;
+    return rc;
+}
+
 /** Read a node's external attribute block into a private checked copy, as
  * a block of kind READ_ATTR: one out of range is refused and reported, and a
  * failed read returned unreported, as Linux's `ext2_xattr_get` returns it.
@@ -4754,6 +4769,7 @@ static const struct vfs_ops ext2_ops = {
     0, /* umount_begin */
     0, /* open_cut */
     0, /* create_open */
+    admit_bmap,
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,
