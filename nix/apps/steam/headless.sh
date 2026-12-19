@@ -253,7 +253,7 @@ cd $(quote "$gamedir") || exit 1
 if [ -n '$steam_up' ]; then
     PULSE_SERVER=unix:$work/sound steam -silent > '$out/steam-run.log' 2>&1 &
     i=0
-    until p=\$(pgrep -o -u $uid -f $(quote "$steam/ubuntu12_32/steam")); do
+    until p=\$(pgrep -o -u $uid -f $(quote "$steam/(ubuntu12_32|steamrt64)/steam")); do
         i=\$((i + 1))
         [ \$i -lt 300 ] || break
         sleep 1
@@ -307,13 +307,13 @@ desktop=''
 # among them, by the path of the account's Steam directory, which no other
 # command line holds: a minute to end after its shutdown, then killed.
 if [ -n "$steam_up" ]; then
-    pkill -TERM -u "$uid" -f "$steam/ubuntu12_"
+    pkill -TERM -u "$uid" -f "$steam/(ubuntu12_|steamrt64/)"
     i=0
-    while pgrep -u "$uid" -f "$steam/ubuntu12_" > /dev/null && [ $i -lt 60 ]; do
+    while pgrep -u "$uid" -f "$steam/(ubuntu12_|steamrt64/)" > /dev/null && [ $i -lt 60 ]; do
         i=$((i + 1))
         sleep 1
     done
-    pkill -KILL -u "$uid" -f "$steam/ubuntu12_"
+    pkill -KILL -u "$uid" -f "$steam/(ubuntu12_|steamrt64/)"
 fi
 {
     echo "after:"
