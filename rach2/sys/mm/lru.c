@@ -15,6 +15,7 @@
 #include "../lib/lockdep.h"
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 
 /* A frame's state byte: the list it is on, plus one, or 0 for none, or
  * LRU_TAKEN while a scan holds it off every list; Linux's PG_referenced,
@@ -617,7 +618,8 @@ static uint32_t shrink_active(int anon, uint32_t nr)
 
     for (i = 0; i < nr && !mem_reclaim_due(); i++) {
         int referenced, exec = 0;
-        uint32_t f = take_tail(l, &referenced);
+        uint32_t f = take_tail(l, &referenced), ptes;
+        const char *outer;
 
         if (!f) {
             break;
@@ -626,7 +628,10 @@ static uint32_t shrink_active(int anon, uint32_t nr)
             put_back(f, TO_ACTIVE, referenced);
             continue;
         }
-        if (rmap_referenced((uintptr_t)f * PAGE_SIZE, &exec) && exec && !anon) {
+        outer = bkl_mem_scope(BKL_MEM_RECLAIM, "referenced");
+        ptes = rmap_referenced((uintptr_t)f * PAGE_SIZE, &exec);
+        (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
+        if (ptes && exec && !anon) {
             put_back(f, TO_ACTIVE, referenced);
             continue;
         }
@@ -663,6 +668,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         uint32_t f = take_tail(l, &referenced);
         uintptr_t phys = (uintptr_t)f * PAGE_SIZE;
         uint32_t ptes;
+        const char *outer;
 
         if (!f) {
             break;
@@ -673,7 +679,9 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
             continue;
         }
         judged++;
+        outer = bkl_mem_scope(BKL_MEM_RECLAIM, "referenced");
         ptes = rmap_referenced(phys, &exec);
+        (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
         if (ptes) {
             if (!group && (referenced || ptes > 1 || (exec && !anon))) {
                 activated++;
@@ -683,11 +691,13 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
             }
             continue;
         }
+        outer = bkl_mem_scope(BKL_MEM_RECLAIM, anon ? "unmap-anon" : "unmap-file");
         rc = anon ? (_anon_reclaim ? _anon_reclaim(phys, &gone) : RMAP_KEEP)
                   : filemap_reclaim(phys, &gone);
         if (rc < 0) {
             rc = rmap_unmap(phys, &gone);
         }
+        (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
         switch (rc) {
         case RMAP_UNMAPPED:
             to = GONE;
