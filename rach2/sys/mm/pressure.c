@@ -156,12 +156,13 @@ static uint64_t stall_since;
 static uint64_t scanned_direct, scanned_kswapd, throttles;
 
 /* The rule of a sustained stall (`stall_note`): the tick of its last
- * reading of the pressure; whether the pressure and the free count have
+ * reading of the pressure, and whether a tick since found the free count
+ * under the low watermark; whether the pressure and the free count have
  * held since the tick `stall_since_tick`, and the working set read back by
  * then; what the reading that made a victim due found, for the log; and
  * whether one is due. Under the big lock. */
 static uint64_t stall_read_at, stall_since_tick, stall_base;
-static int stall_held;
+static int stall_short, stall_held;
 static uint32_t due_full, due_ticks;
 static uint64_t due_refaults;
 static volatile int stall_due;
@@ -930,32 +931,35 @@ static void short_note(size_t free)
 
 /**
  * Judge the rule of a sustained stall at the tick, as `mem_tick` says. The
- * pressure is read once a second, and the rule's time starts again when a
- * tick finds the free count at the low watermark or a reading finds the
- * pressure under STALL_FULL_PCT. The pressure is the time some processor
- * was full of the stall (`psi_mem_full_avg10`), as the stalled unit's own
- * pressure counts it, whatever the other processors ran: the machine's
- * figure, which weighs each processor's share, stays at half or under on
- * two processors while kswapd waits for the big lock beside a thread that
- * stalls throughout. A victim due wakes kswapd, whatever its failures, to
- * end it (`stall_act`).
+ * pressure is read once a second, and the rule's time starts again at a
+ * reading that finds the pressure under STALL_FULL_PCT, or no tick since
+ * the last that found the free count under the low watermark: each batch
+ * of reclaim and of the swap writer's lifts the count past the mark for a
+ * moment while the working set is thrown out. The pressure is the time
+ * some processor was full of the stall (`psi_mem_full_avg10`), as the
+ * stalled unit's own pressure counts it, whatever the other processors
+ * ran: the machine's figure, which weighs each processor's share, stays at
+ * half or under on two processors while kswapd waits for the big lock
+ * beside a thread that stalls throughout. A victim due wakes kswapd,
+ * whatever its failures, to end it (`stall_act`).
  */
 static void stall_note(size_t free)
 {
     uint64_t now = tick_count(), read, part;
     uint32_t full;
+    int was_short;
 
-    if (free >= wmark_low) {
-        stall_held = 0;
-        stall_due = 0;
-        return;
+    if (free < wmark_low) {
+        stall_short = 1;
     }
     if (now - stall_read_at < TICK_HZ) {
         return;
     }
     stall_read_at = now;
+    was_short = stall_short;
+    stall_short = 0;
     full = psi_mem_full_avg10();
-    if (full < STALL_FULL_PCT) {
+    if (!was_short || full < STALL_FULL_PCT) {
         stall_held = 0;
         stall_due = 0;
         return;
