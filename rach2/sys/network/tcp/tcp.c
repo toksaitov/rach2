@@ -5363,13 +5363,15 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
  *
  * A listener takes only a SYN. When its accept backlog is full, the SYN is
  * answered with a reset before anything is allocated, and only the first such
- * refusal is logged. When free memory is inside the reserve, the SYN is
- * dropped, since the allocation would take from what root's login needs, and
- * the peer sends the SYN again. When no control block or socket can be had,
- * the SYN is answered with a reset: a dropped SYN would leave the peer
- * retransmitting and then reporting a timeout, as if the machine were not
- * there. The new connection is on the address the SYN was sent to, since a
- * listener answers whatever address the machine has, and a machine with two
+ * refusal is logged. When free memory is inside the last half of the
+ * reserve, the SYN is dropped, and the peer sends it again: a connection may
+ * take from the first half, which programs that are not privileged are
+ * refused, so that a login reaches its server on a machine short of memory,
+ * and a flood of SYNs cannot take the rest. When no control block or socket
+ * can be had, the SYN is answered with a reset: a dropped SYN would leave the
+ * peer retransmitting and then reporting a timeout, as if the machine were
+ * not there. The new connection is on the address the SYN was sent to, since
+ * a listener answers whatever address the machine has, and a machine with two
  * cards has two. Its socket is owned by the listener's owner, since a
  * segment received has no calling process, and takes the listener's
  * keepalive and TCP_USER_TIMEOUT, as on Linux.
@@ -5542,7 +5544,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
                                    ack_num, 1);
             return;
         }
-        if (frame_free_count() <= mem_reserve_frames()) {
+        if (frame_free_count() <= mem_reserve_frames() / 2u) {
             return;
         }
         /* The connection takes a copy of its listener's filter, as Linux's
