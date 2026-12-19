@@ -593,10 +593,11 @@ processors there are: avg10, avg60 and avg300 are the per cent of the
 last 10, 60 and 300 seconds, decayed every two seconds as Linux's load
 average is, and total the microseconds since boot.
 A task waits on io while it sleeps for a read or write of a disk, on
-memory while it reclaims the caches itself or reads again a file page
-that reclaim dropped recently enough to count in the working set, and on cpu
-while it is ready to run and no processor is free.
-The background reclaim thread's turns count on memory too.
+memory while it reclaims the caches itself or reads again a page of a file
+or of swap that reclaim dropped recently enough to count in the working
+set, and on cpu while it is ready to run and no processor is free.
+The turns of the background reclaim thread and the passes of the swap
+writer count on memory too.
 The cpu file's
 .Ql full
 line is always 0, as Linux's is for the whole system.
