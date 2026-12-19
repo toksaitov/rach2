@@ -80,9 +80,12 @@ void psi_group_free(void *group);
 uint32_t psi_text(const void *group, int res, char *buf);
 
 /** The microseconds since boot in which some thread of the machine stalled
- * on memory, the total of /proc/pressure/memory's "some" line, brought up
- * to now. Any context. */
-uint64_t psi_mem_some_us(void);
+ * on memory, whatever the other processors ran, brought up to now. The
+ * total of /proc/pressure/memory's "some" line weighs each processor's
+ * share instead, as Linux's does, so that on two processors it stays under
+ * half while a thread stalls throughout beside one that does not. Any
+ * context. */
+uint64_t psi_mem_stalled_us(void);
 
 /** Count the time since the last change, read again how many threads are
  * ready, fold the averages when two seconds have passed, and sample the
