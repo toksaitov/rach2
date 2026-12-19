@@ -66,6 +66,12 @@ With
 2 or more, clear TCO_EN in SMI_EN at PMBASE plus 0x30 at boot, so that
 the first stage's expiry raises no SMI to the firmware and the second
 stage resets the machine through the chipset alone.
+The kernel reads SMI_EN back and logs
+.Ql watchdog: SMI_EN: TCO_EN cleared, was N ,
+or, when TCO_EN stays set, as it does once the firmware has set TCO_LOCK,
+bit 12 of TCO1_CNT,
+.Ql watchdog: refused: iTCO_wdt.turn_SMI_watchdog_clear_off: TCO_EN stays set, TCO_LOCK N ;
+the first stage then still raises the SMI.
 The default, 1, leaves TCO_EN as the firmware set it, as Linux does on
 version 2; on the Lenovo the firmware's SMI handler then leaves the
 machine down at the first expiry, not reset.
