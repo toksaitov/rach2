@@ -687,9 +687,9 @@ the size and the use in kibibytes, the header's page left out, and the
 priority.
 util-linux's
 .Xr swapon 8
-and BusyBox's
-.Ql swapon -s
-list the areas from it.
+lists the areas from it, and BusyBox's
+.Ql swapoff -a
+stops each one it lists.
 .It Pa /proc/slabinfo
 Linux's version 2.1 header and one line for each size class of the kernel
 heap, kmalloc-16 to kmalloc-2048 by doubling, as procps-ng's
