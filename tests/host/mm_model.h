@@ -377,6 +377,14 @@ void bkl_enter(void)
 void bkl_exit(void)
 {}
 
+/** No hold of the big lock is measured here, so no scope is named. */
+const char *bkl_mem_scope(int kind, const char *site)
+{
+    (void)kind;
+    (void)site;
+    return NULL;
+}
+
 /* Set by a row whose counts went below zero, as the debug kernel stops. */
 static int model_rss_below;
 
