@@ -37,7 +37,9 @@
 # Xwayland, as a remote session's is (nix/rdp-server/xfce.nix), and sound
 # goes to a null sink of a private PulseAudio, so that neither the panel nor
 # the speakers change. The account's own session's runtime directory and bus
-# are used when they exist. OUT gets `game.log`, the command's output and its
+# are used when they exist; without a bus, as after a boot with no login of
+# the account, the desktop gets a private one from dbus-run-session, since
+# Steam's runtime launcher refuses to start without one. OUT gets `game.log`, the command's output and its
 # status; `trace`; `shot-N.png`; `labwc.log`; `kernel.log`, the kernel's
 # lines of the run; `steam.log`, what Steam's console log gained; `dumps/`,
 # the crash dumps written during the run; `stack.txt`, the stack permission
@@ -181,7 +183,29 @@ run=/run/user/$uid
     mkdir -m 0700 "$run"
 }
 bus=''
-[ -S "$run/bus" ] && bus="unix:path=$run/bus"
+private_bus=''
+if [ -S "$run/bus" ]; then
+    bus="unix:path=$run/bus"
+else
+    # A session bus of the desktop's own, on a socket in the scratch
+    # directory, which dbus-run-session ends with the desktop.
+    private_bus=$(command -v dbus-run-session || ls /nix/store/*-dbus-*/bin/dbus-run-session 2> /dev/null | head -n 1)
+    [ -n "$private_bus" ] || fail "$account has no session bus and this system has no dbus-run-session"
+    cat > "$work/bus.conf" << EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=$work/bus</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+fi
 
 # Sound goes to a null sink, as a remote session's goes, of the PulseAudio
 # that the remote desktop runs, and SDL is held to it, so that nothing
@@ -307,7 +331,7 @@ runuser -u "$account" -- env -i HOME="$home" USER="$account" LOGNAME="$account" 
     XDG_RUNTIME_DIR="$run" ${bus:+DBUS_SESSION_BUS_ADDRESS="$bus"} \
     WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman \
     WLR_LIBINPUT_NO_DEVICES=1 LABWC_UPDATE_ACTIVATION_ENV=0 \
-    timeout -k 10 $((seconds + 900)) labwc --config-dir "$work/config" -s "sh $work/inside" \
+    timeout -k 10 $((seconds + 900)) ${private_bus:+"$private_bus" --config-file="$work/bus.conf" --} labwc --config-dir "$work/config" -s "sh $work/inside" \
     > "$out/labwc.log" 2>&1 &
 desktop=$!
 wait "$desktop"
