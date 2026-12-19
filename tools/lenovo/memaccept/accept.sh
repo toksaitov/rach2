@@ -4,14 +4,15 @@
 # Mac: probes of the machine from outside the whole time, the cases on the
 # machine one after another (target.sh), and a table of their verdicts.
 #
-#   sh accept.sh run [-c CASES] [-w SECONDS] [-n ROUNDS] [-u OWNER]
-#                    [-U PROJECT] [-D SOLUTION] [-L PROJECT] [-A ACCOUNT]
-#                    [-R FILE] [-P RDP-PROBE] [-F SECONDS] [-x PROBES]
-#                    [-p PORT] [-k KEY] [-o OUT] HOST
+#   sh accept.sh run [-c CASES] [-w SECONDS] [-n ROUNDS] [-s SHARE]
+#                    [-u OWNER] [-U PROJECT] [-D SOLUTION] [-L PROJECT]
+#                    [-A ACCOUNT] [-R FILE] [-P RDP-PROBE] [-F SECONDS]
+#                    [-x PROBES] [-d BASE] [-p PORT] [-k KEY] [-o OUT] HOST
 #   sh accept.sh after [-p PORT] [-k KEY] OUT HOST
 #
 # run copies target.sh, memload.c and the programs' runners to a directory of
-# its own under /data/trial on HOST, starts the probes, runs the cases CASES,
+# its own, memaccept-TIME under BASE, /data/trial unless given, on HOST,
+# starts the probes, runs the cases CASES,
 # `1,2,3,4,5` unless given, in that order, fetches the directory into OUT,
 # build/runs/memaccept-TIME of the main checkout unless given, removes it from
 # HOST, and prints the table, which OUT/summary.txt keeps. after reads the
@@ -42,8 +43,10 @@
 # The cases are target.sh's: 1 the owner's workload for SECONDS, 1800 unless
 # given, in OWNER's account, the account numbered 1000 unless given, with
 # Unity's PROJECT (~OWNER/Ball unless given), Rider's SOLUTION and CLion's
-# PROJECT, each what the program opens by itself unless given; 2 the stall;
-# 3 exhaustion ROUNDS times, 3 unless given; 4 the data; 5 the big lock. A
+# PROJECT, each what the program opens by itself unless given, or with OWNER
+# `-` the workload's loads alone; 2 the stall, SHARE percent of its memory
+# files, 50 unless given, or less when BASE's volume lacks the room; 3
+# exhaustion ROUNDS times, 3 unless given; 4 the data; 5 the big lock. A
 # case passes when target.sh says PASS and, for case 1, the probes kept to
 # their bounds over its time: no ping gap over 1 s, every ssh probe done
 # within 3 s, no remote desktop connection dropped. Case 3 passes only when
@@ -51,7 +54,9 @@
 # every case's time are in the table.
 #
 # Nobody types anything: the run asks for no password, licence or key, and
-# stops when the owner connects to HOST or a program asks for one. KEY is
+# stops when the owner connects to HOST or a program asks for one; with OWNER
+# `-`, as on a Linux that has no owner's account, a new session at the
+# machine or a remote one of an account other than root is the owner's. KEY is
 # the key root takes on HOST, tools/flow/machine_key.sh's unless given; PORT
 # its SSH port, 22 unless given. The exit status is 0 when every case run
 # passed, 1 when one failed or could not run, 3 when the owner connected and
@@ -84,13 +89,14 @@ nap() { perl -MTime::HiRes=sleep -e 'sleep shift if $ARGV[0] > 0' -- "$1"; }
 [ $# -ge 1 ] || usage
 cmd=$1
 shift
-cases=1,2,3,4,5 seconds=1800 rounds=3 owner='' unity=- rider=- clion=- account=test
-pwfile='' probe='' gap=5 leave='' port=22 key='' out=''
-while getopts c:w:n:u:U:D:L:A:R:P:F:x:p:k:o: o; do
+cases=1,2,3,4,5 seconds=1800 rounds=3 share=50 owner='' unity=- rider=- clion=- account=test
+pwfile='' probe='' gap=5 leave='' base=/data/trial port=22 key='' out=''
+while getopts c:w:n:s:u:U:D:L:A:R:P:F:x:d:p:k:o: o; do
     case $o in
         c) cases=$OPTARG ;;
         w) seconds=$OPTARG ;;
         n) rounds=$OPTARG ;;
+        s) share=$OPTARG ;;
         u) owner=$OPTARG ;;
         U) unity=$OPTARG ;;
         D) rider=$OPTARG ;;
@@ -100,6 +106,7 @@ while getopts c:w:n:u:U:D:L:A:R:P:F:x:p:k:o: o; do
         P) probe=$OPTARG ;;
         F) gap=$OPTARG ;;
         x) leave=$OPTARG ;;
+        d) base=$OPTARG ;;
         p) port=$OPTARG ;;
         k) key=$OPTARG ;;
         o) out=$OPTARG ;;
@@ -135,7 +142,10 @@ fi
 [ "$cmd" = run ] && [ $# -eq 1 ] || usage
 HOST=$1
 case $cases in *[!1-5,]*) usage ;; esac
-case $seconds$rounds$gap$port in *[!0-9]*) usage ;; esac
+case $seconds$rounds$share$gap$port in *[!0-9]*) usage ;; esac
+[ "$share" -le 100 ] || usage
+case $base in /*) ;; *) usage ;; esac
+case $base in *..* | *[!A-Za-z0-9/._-]*) usage ;; esac
 probes=''
 for p in ping ssh rdp; do
     case ",$leave," in *",$p,"*) ;; *) probes="$probes $p" ;; esac
@@ -144,7 +154,7 @@ stamp=$(date +%Y%m%dT%H%M%S)
 [ -n "$out" ] || out=$M/build/runs/memaccept-$stamp
 mkdir -p "$out" || exit 1
 out=$(cd "$out" && pwd)
-DIR=/data/trial/memaccept-$stamp
+DIR=${base%/}/memaccept-$stamp
 SSHO="$SSHO -o UserKnownHostsFile=$out/known_hosts"
 t() { $SSH $SSHO "root@$HOST" "$@"; }
 
@@ -285,7 +295,7 @@ nap 10
 for n in $(echo "$cases" | tr , ' '); do
     case $n in
         1) set -- workload "$seconds" "$unity" "$rider" "$clion" ;;
-        2) set -- stall ;;
+        2) set -- stall "$share" ;;
         3) set -- exhaust "$rounds" ;;
         4) set -- data ;;
         5) set -- lock ;;
@@ -405,7 +415,13 @@ for n in $(echo "$cases" | tr , ' '); do
 done
 [ -z "$stopped" ] || echo "Stopped: $stopped." >> "$out/summary.txt"
 if grep -q '^4 ' "$out/windows"; then
-    echo "Case 4's last part: after the machine's next boot, sh $0 after -p $port -k $key $out $HOST" >> "$out/summary.txt"
+    if grep -q '^memaccept: setup: kernel: linux:' "$out/setup.txt"; then
+        # Linux logs no check of a volume at its mount that after can read.
+        vol=$(sed -n 's/^memaccept: setup: volume: \([^ ]*\) .*/\1/p' "$out/setup.txt")
+        echo "Case 4's last part: once no system has it mounted, e2fsck -fn $vol" >> "$out/summary.txt"
+    else
+        echo "Case 4's last part: after the machine's next boot, sh $0 after -p $port -k $key $out $HOST" >> "$out/summary.txt"
+    fi
 fi
 cat "$out/summary.txt"
 exit $status
