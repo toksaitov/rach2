@@ -79,6 +79,7 @@ tests/musl/smpmusl.c: the sleeps are the calls timed
 tests/musl/stampmusl.c: two stamps are 60 ms apart, so that they differ
 tests/musl/statmusl.c: the clock moves a second while /dev/null's time must stay
 tests/musl/swapvmamusl.c: the slots in use are read again every 100 ms
+tests/musl/shmswapmusl.c: the slots in use are read again every 100 ms
 tests/musl/threadmusl.c: a thread's state is looked at again every 10 ms
 tests/musl/threadmusl.c: the other handler is looked for again every 10 ms
 tests/musl/threadmusl.c: the takers' states are looked at again every 10 ms
