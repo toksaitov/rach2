@@ -27,6 +27,7 @@ musl/pollmusl manual poll test
 musl/ptymusl manual pseudo-terminal test
 musl/rngmusl manual random device test
 musl/sockfillmusl manual listening-socket call test
+musl/swapmusl manual swap check: a partition and a swap file on ext2 past the machine's memory, through fork and swapoff (swapon(2))
 musl/statushelper child status and signal fixture for musl/ishmusl
 musl/tcpsendrecv manual tcp peer test
 musl/ttymusl manual terminal test
