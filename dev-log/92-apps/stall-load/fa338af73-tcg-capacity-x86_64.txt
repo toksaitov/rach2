@@ -1,0 +1,844 @@
+stall-load.md: machine.stall.capacity on x86_64, the kernel of fa338af73, QEMU under tcg, etude run 20261219T121151Z.764353
+--- guest.1.console: the load's records and the kernel's log ---
+<6>[0.000000] boot: Rach2 Booting
+<6>[0.000000] boot: loader: qemu, by multiboot
+<6>[0.000000] boot: screen: text; the loader described none
+<7>[0.000000] module: found 1
+<7>[0.000000] module: 0: 0xB520C0 to 0x13520C0, 8388608 bytes [/home/toksaitov-m/rach2/build/worktrees/6603-before/build/tests/objects/objects/08372c859e433df88fa03bfc1c0ec369ed039403debf47c]
+<6>[0.000000] vga: font: loaded: code page 437 box drawing with Cyrillic
+<7>[0.000000] boot: Initializing system components
+<6>[0.000000] cpu: page attributes: 0x0007040600070106; the framebuffer is mapped write-combining
+<7>[0.000000] boot: gdt: ready
+<7>[0.000000] boot: tss: ready
+<7>[0.000000] boot: idt: ready
+<7>[0.000000] boot: isr: ready
+<7>[0.000000] fpu: fxsr: on, sse: on, xsave: on, xcr0: 0x207, area: 2696 bytes, pkeys: on
+<7>[0.000000] boot: memory manager: ready
+<7>[0.000000] memory: map: 0x0000000000000000-0x000000000009FC00 available
+<7>[0.000000] memory: map: 0x000000000009FC00-0x00000000000A0000 reserved
+<7>[0.000000] memory: map: 0x00000000000F0000-0x0000000000100000 reserved
+<7>[0.000000] memory: map: 0x0000000000100000-0x000000003FFDD000 available
+<7>[0.000000] memory: map: 0x000000003FFDD000-0x0000000040000000 reserved
+<7>[0.000000] memory: map: 0x00000000FFFC0000-0x0000000100000000 reserved
+<7>[0.000000] memory: map: 0x000000FD00000000-0x0000010000000000 reserved
+<6>[0.000000] rmap: ready: 262109 frames, up to 1059146 records
+<6>[0.000000] memory: usable 1048051 KiB, unreachable 0 KiB, reserved 20931 KiB, managed 1027120 KiB
+<7>[0.000000] boot: paging: ready
+<7>[0.000000] pci: list: 8 functions
+<7>[0.000000] boot: page cache: ready
+<7>[0.000000] acpi: rsdp: at 0xf5260, from the bios area
+<6>[0.000000] acpi: tables: rsdt at 0x3ffe23d6, revision 0, BOCHS : FACP APIC HPET WAET DSDT
+<6>[0.000000] acpi: madt: 4 processors (4 usable), 1 ioapics, 5 overrides, 1 nmi inputs, an 8259 pair
+<7>[0.000000] acpi: madt: override: isa 0 to gsi 2, flags 0x0
+<7>[0.000000] acpi: madt: override: isa 5 to gsi 5, flags 0xd
+<7>[0.000000] acpi: madt: override: isa 9 to gsi 9, flags 0xd
+<7>[0.000000] acpi: madt: override: isa 10 to gsi 10, flags 0xd
+<7>[0.000000] acpi: madt: override: isa 11 to gsi 11, flags 0xd
+<6>[0.000000] acpi: fadt: revision 1, pm1a 0x604, pm timer 0x608 (24-bit), reset none, 8042 yes, century 50
+<6>[0.000000] acpi: dsdt: \_S5 sleep types 0 and 0
+<6>[0.000000] acpi: hpet: at 0xfed00000
+<6>[0.000000] hpet: ready: 100000000 Hz, period 10000000 fs
+<7>[0.000000] lapic: ready: id 0, version 0x14, xapic mode
+<6>[0.000000] ioapic: ready: id 0 at 0xfec00000, version 0x20, gsi 0 to 23
+<6>[0.000000] lapic: tick: 249903 counts, measured against the hpet
+<6>[0.000000] ioapic: interrupts: lines through the ioapic, the 8259 masked
+<6>[0.004000] lapic: timer: vector 32 for ticks and events
+<7>[0.008000] boot: timer: ready
+<6>[0.008000] rtc: 2026-12-19 12:11:53 UTC
+<7>[0.008000] clock: ready
+<6>[0.008000] entropy: ready: RDSEED, trusted
+<6>[0.008000] board: ready: piix4
+<7>[0.012000] ioapic: route: line 1 to gsi 1, vector 33, edge, active high
+<6>[0.012000] console: blank: after 600 seconds without input
+<7>[0.012000] ioapic: route: line 4 to gsi 4, vector 36, edge, active high
+<7>[0.012000] boot: keyboard: ready
+<7>[0.016000] boot: syscall: ready
+<7>[0.016000] boot: process: ready
+<7>[0.016000] boot: scheduler: ready
+<7>[0.020000] acpi: acpica: RSDP 0x00000000000F5260 000014 (v00 BOCHS )
+<7>[0.020000] acpi: acpica: RSDT 0x000000003FFE23D6 000034 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.020000] acpi: acpica: FACP 0x000000003FFE2272 000074 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.020000] acpi: acpica: DSDT 0x000000003FFE0040 002232 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.020000] acpi: acpica: FACS 0x000000003FFE0000 000040
+<7>[0.024000] acpi: acpica: APIC 0x000000003FFE22E6 000090 (v03 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.024000] acpi: acpica: HPET 0x000000003FFE2376 000038 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.024000] acpi: acpica: WAET 0x000000003FFE23AE 000028 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.036000] acpi: acpica: 1 ACPI AML tables successfully acquired and loaded
+<7>[0.040000] ioapic: route: line 9 to gsi 9, vector 41, level, active high
+<7>[0.040000] acpi: sci: line 9
+<6>[0.052000] acpi: pnp: i8042 kbd: PNP: PNP0303
+<6>[0.052000] acpi: pnp: i8042 aux: PNP: PNP0f13
+<6>[0.060000] pci: hotplug: 29 slots on bus 0, 4 windows
+<7>[0.060000] acpi: acpica: Enabled 2 GPEs in block 00 to 0F
+<6>[0.060000] acpi: acpica: 354 objects, 0 errors
+<7>[0.060000] vtd: none: no DMAR table
+<7>[0.060000] mouse: started
+<7>[0.060000] ioapic: route: line 12 to gsi 12, vector 44, edge, active high
+<7>[0.464000] mouse: ready
+<7>[0.464000] audio: started
+<6>[0.464000] audio: ready: PC Speaker fallback
+<6>[0.464000] disk: policy: read-write
+<6>[0.464000] modules: found 1
+<6>[0.464000] modules: ram disk: 0xffffc180000000c0, 8388608 bytes
+<6>[0.464000] block: started
+<7>[0.464000] ahci: no match: 0:31.2 reads FFFF:FFFF class FF:FF prog-if FF
+<6>[0.464000] ahci: none: no SATA controller in AHCI mode on the bus
+<6>[0.464000] nvme: none: no NVMe controller on the bus
+<6>[0.468000] virtio: found: virtio0: 00:02.0 gpu, common bar 4+0x0, notify bar 4+0x3000 x4, isr bar 4+0x1000, device bar 4+0x2000, 2 queues
+<6>[0.472000] virtio: found: virtio1: 00:03.0 block, common bar 4+0x0, notify bar 4+0x3000 x4, isr bar 4+0x1000, device bar 4+0x2000, 4 queues
+<6>[0.472000] virtio: found: virtio2: 00:04.0 net, common bar 4+0x0, notify bar 4+0x3000 x4, isr bar 4+0x1000, device bar 4+0x2000, 3 queues
+<6>[0.476000] virtio: features: virtio1: offered 101:30007e54, taken 1:30007a44
+<6>[0.476000] virtio: interrupts: virtio1: msi-x, a vector for each of 4 queues and the configuration
+<6>[0.476000] virtio: queue: virtio1: 0 of 128 entries, vector 1, indirect
+<6>[0.476000] virtio: queue: virtio1: 1 of 128 entries, vector 2, indirect
+<6>[0.476000] virtio: queue: virtio1: 2 of 128 entries, vector 3, indirect
+<6>[0.476000] virtio: queue: virtio1: 3 of 128 entries, vector 4, indirect
+<6>[0.480000] virtio-blk: virtio1: 2048 MiB, 4 queues, 254 pieces of 4096 bytes, 2032 sectors a request, cache on, discard, write zeroes
+<6>[0.480000] disk: disk0: virtio 0: 4194304 sectors, and it gives no model
+<7>[0.480000] ioapic: route: line 14 to gsi 14, vector 46, edge, active high
+<7>[0.480000] ioapic: route: line 15 to gsi 15, vector 47, edge, active high
+<4>[0.484000] block: entry 0 is not a boot partition; /dev/bootpart absent
+<6>[0.488000] krffs: mounted: 19 files
+<6>[0.488000] usb: started
+<7>[0.488000] usb: controller: none
+<6>[0.488000] usb: absent: no xHCI controller on the bus
+<6>[0.488000] virtio-blk: virtio1: interrupts: 4 queues
+<6>[0.488000] net: started
+<6>[0.492000] virtio: features: virtio2: offered 101:30bf8024, taken 1:30878020
+<6>[0.492000] virtio: interrupts: virtio2: msi-x, a vector for each of 3 queues and the configuration
+<6>[0.492000] virtio: queue: virtio2: 0 of 128 entries, vector 1, indirect
+<6>[0.492000] virtio: queue: virtio2: 1 of 128 entries, vector 2, indirect
+<6>[0.492000] virtio: queue: virtio2: 2 of 64 entries, vector 3, indirect
+<6>[0.496000] net: eth0: IPv6 fe80::5054:ff:fe12:3456/64 added
+<6>[0.496000] net: ready: virtio_net
+<6>[0.496000] net: eth0: virtio_net, station 52:54:00:12:34:56
+<6>[0.496000] virtio_net: virtio2: rx 128, tx 64 buffers, mergeable, event index, control queue
+<6>[0.496000] virtio_net: link up
+<6>[0.496000] net: eth0: IPv4 10.0.2.15/24, gateway 10.0.2.2
+<6>[0.500000] drm: start
+<6>[0.504000] i915: fake: 00:05.0: edu stands in for 8086:0a16
+<6>[0.504000] i915: stolen: none
+<6>[0.520000] i915: gtt: 2048 MiB, 256 MiB of it through the aperture; 524288 entries to the scratch page, 0 kept
+<6>[0.520000] i915: vbt: no video BIOS table; Linux's defaults for each port
+<6>[0.520000] i915: gem: 32 fences, swizzle 9/10 for X tiles and 9 for Y
+<7>[0.520000] pci: msi: 0:5.0 on vector 57
+<6>[0.520000] i915: interrupts: messages on vector 57
+<6>[0.520000] i915: rps: RPn 200 MHz, RP1 200 MHz, RP0 1000 MHz, RPe 500 MHz, max 1000 MHz
+<6>[0.524000] i915: ppgtt: aliasing, 2048 MiB shared, directory at 0x7fde0000
+<6>[0.524000] i915: rings: rcs0, bcs0, vcs0 and vecs0 started: 16 KiB each at 0x7fffb000, 0x7fff6000, 0x7fff1000 and 0x7ffec000, status pages at 0x7ffff000, 0x7fffa000, 0x7fff5000 and 0x7fff0000
+<6>[0.524000] i915: workarounds: applied: 3 of the GT and 6 of rcs0, 0 lost
+<6>[0.524000] i915: found: 00:05.0: haswell/ult (device id 0a16), graphics 7.5, display version 7.00, gt2, revision 0b
+<6>[0.528000] i915: cdclk: 450000 kHz, the most 450000 kHz, pixel clocks to 450000 kHz
+<6>[0.528000] i915: wm: latencies 20, 4, 36, 90 and 160 (level 0 in 0.1 us, then 0.5 us)
+<6>[0.528000] i915: edp: no display detected on DDI A
+<7>[0.532000] drm: worker: kdrm is pid 2
+<6>[0.532000] drm: i915: card0
+<6>[0.532000] console: card0: a native display
+<6>[0.536000] i915: registered: i915 1.6.0 for pci:0000:00:05.0 on card 0
+<6>[0.536000] virtio_gpu: pci: virtio-gpu-pci detected at 0000:00:02.0
+<6>[0.536000] virtio: features: virtio0: offered 101:30000002, taken 1:30000002
+<6>[0.536000] virtio: interrupts: virtio0: msi-x, a vector for each of 2 queues and the configuration
+<6>[0.540000] virtio_gpu: features: -virgl +edid -resource_blob -host_visible
+<6>[0.540000] virtio_gpu: features: -context_init
+<6>[0.540000] virtio: queue: virtio0: 0 of 64 entries, vector 1, indirect
+<6>[0.540000] virtio: queue: virtio0: 1 of 16 entries, vector 2, indirect
+<6>[0.540000] virtio_gpu: number of scanouts: 1
+<6>[0.540000] virtio_gpu: number of cap sets: 0
+<6>[0.540000] virtio_gpu: display: scanout 0: 1280x800+0+0
+<6>[0.544000] drm: virtio_gpu: card1
+<6>[0.548000] drm: vgem: card2
+<6>[0.548000] vgem: registered: vgem, card 2
+<6>[0.548000] kvm: ready: svm
+<6>[0.548000] vfio: ready: 0 groups of 0 functions, no IOMMU unit translates
+<7>[0.552000] syscall: registered: open_tree
+<7>[0.552000] syscall: registered: move_mount
+<7>[0.552000] syscall: registered: fsopen
+<7>[0.552000] syscall: registered: fsconfig
+<7>[0.552000] syscall: registered: fsmount
+<7>[0.552000] syscall: registered: fspick
+<7>[0.552000] syscall: registered: mount_setattr
+<7>[0.556000] sysfs: kueventd: pid 4
+<7>[0.556000] syscall: registered: bpf
+<6>[0.560000] vfs: mounted: cgroup2 on /sys/fs/cgroup (cgroup2)
+<7>[0.560000] syscall: registered: io_uring_setup
+<7>[0.560000] syscall: registered: io_uring_enter
+<7>[0.560000] syscall: registered: io_uring_register
+<6>[0.844000] timing: tick 250 Hz, 200 ms delay measured 200 ms, 2000 us wait measured 2002 us
+<6>[0.844000] clock: reference: the hpet; a tick the timer misses or delays is counted
+<6>[0.860000] smp: cpu1: tsc: synchronized with cpu0
+<6>[0.876000] smp: cpu2: tsc: synchronized with cpu0
+<6>[0.888000] smp: cpu3: tsc: synchronized with cpu0
+<6>[0.888000] smp: processors: 4 online of 4
+<7>[0.892000] msr: registered: 4 processors
+<6>[0.904000] nmi_watchdog: no counter: the processor lists no cycles counter
+<6>[0.904000] watchdog: hard lockup: buddy check of the next processor
+<6>[0.908000] vdso: clock: the tsc, 16768139 counts a tick, watched against hpet
+<6>[0.916000] boot: starting /sbin/init
+<7>[0.920000] acpi: thread: kacpid is pid 12
+<7>[0.920000] mouse: worker: kpsmoused is pid 13
+<7>[0.924000] tty: echo: kconsoled is pid 14
+<7>[0.928000] input: sysfs: worker: kinputd is pid 16
+<6>[0.996000] ext2: mounted: 524032 blocks of 4096, 131072 inodes, 16 groups
+<6>[0.996000] vfs: mounted: /dev/disk0p1 on /data (ext2)
+<6>[1.096000] vfs: mounted: debugfs on /sys/kernel/debug (debugfs)
+Generating 256 bit ed25519 key, this may take a while...
+[23] Dec 19 12:11:54 Not backgrounding
+<6>[1.768000] net: eth0: IPv6 fec0::5054:ff:fe12:3456/64 added
+<6>[1.976000] vdso: clock: tsc: refined to 16767879 counts a tick
+stall-load: ready
+[28] Dec 19 12:11:55 Child connection from 10.0.2.2:54120
+[28] Dec 19 12:11:55 Exit before auth from <10.0.2.2:54120>: Exited normally
+stall-load: memory 1003 MiB, mode capacity, baseline 10 s, hold 90 s
+stall-load: phase baseline at 0.0 s
+[29] Dec 19 12:11:57 Child connection from 10.0.2.2:54122
+[29] Dec 19 12:11:57 Exit before auth from <10.0.2.2:54122>: Exited normally
+[30] Dec 19 12:11:59 Child connection from 10.0.2.2:54130
+[30] Dec 19 12:11:59 Exit before auth from <10.0.2.2:54130>: Exited normally
+stall-load: baseline 5.0 s free 1004076-1004080 KiB available 1007112 KiB holder 0 MiB reads 0 uploads 0 dirtied 0 purged 0 longest sleep 0.253 s
+[31] Dec 19 12:12:01 Child connection from 10.0.2.2:54136
+[31] Dec 19 12:12:01 Exit before auth from <10.0.2.2:54136>: Exited normally
+[32] Dec 19 12:12:03 Child connection from 10.0.2.2:54148
+[32] Dec 19 12:12:03 Exit before auth from <10.0.2.2:54148>: Exited normally
+<3>[10.644000] i915: sbi transfer: timeout after 102939 us: register 0xc6008 reads 0x601
+<3>[10.748000] i915: sbi ready: timeout after 104013 us: register 0xc6008 reads 0x601
+<3>[10.748000] i915: lcpll fclk: timeout after 1 us: register 0x130040 reads 0x200000
+<7>[10.748000] i915: pcode: write of command 0x11: error -6
+<4>[10.748000] i915: runtime pm: D_COMP not written
+[33] Dec 19 12:12:05 Child connection from 10.0.2.2:41810
+[33] Dec 19 12:12:05 Exit before auth from <10.0.2.2:41810>: Exited normally
+stall-load: baseline 10.1 s free 1004076-1004076 KiB available 1007112 KiB holder 0 MiB reads 0 uploads 0 dirtied 0 purged 0 longest sleep 0.252 s
+stall-load: baseline longest sleep 0.253 s
+stall-load: begin baseline /proc/stat
+stall-load: bkl_wait_us 0
+stall-load: bkl_wait_max_us 0
+stall-load: bkl_wait_max_holds 1
+stall-load: bkl_wait_max_hold take 0 0
+stall-load: bkl_hold_max_us 0
+stall-load: bkl_hold_max_entry take 0
+stall-load: bkl_hold_sample_us 0
+stall-load: bkl_hold_sample_pc ffffffff804944f4 ffffffff80492c31 ffffffff80492cad ffffffff8034c0d0 ffffffff8034d57e ffffffff8034d6f4 ffffffff803409c6 ffffffff8033d55d
+stall-load: bkl_hold_max_mark 1 0
+stall-load: bkl_hold_max_mark 2 0
+stall-load: bkl_hold_max_mark 4 0
+stall-load: bkl_hold_max_mark 8 0
+stall-load: bkl_hold_max_mark 16 0
+stall-load: bkl_hold_entry syscall 0 4538 0
+stall-load: bkl_hold_entry syscall 1 4483 0
+stall-load: bkl_hold_entry syscall 2 95 0
+stall-load: bkl_hold_entry syscall 3 119 0
+stall-load: bkl_hold_entry syscall 4 14 0
+stall-load: bkl_hold_entry syscall 5 1 0
+stall-load: bkl_hold_entry syscall 6 2 0
+stall-load: bkl_hold_entry syscall 8 43 0
+stall-load: bkl_hold_entry syscall 9 181 0
+stall-load: bkl_hold_entry syscall 11 70 0
+stall-load: bkl_hold_entry syscall 12 14 0
+stall-load: bkl_hold_entry syscall 13 39 0
+stall-load: bkl_hold_entry syscall 15 12 0
+stall-load: bkl_hold_entry syscall 16 11 0
+stall-load: bkl_hold_entry syscall 20 37 0
+stall-load: bkl_hold_entry syscall 22 12 0
+stall-load: end baseline /proc/stat
+[34] Dec 19 12:12:07 Child connection from 10.0.2.2:41820
+[34] Dec 19 12:12:07 Exit before auth from <10.0.2.2:41820>: Exited normally
+[35] Dec 19 12:12:09 Child connection from 10.0.2.2:41826
+[35] Dec 19 12:12:09 Exit before auth from <10.0.2.2:41826>: Exited normally
+stall-load: files 448 MiB to map, 31 MiB to dirty, heaps 327 MiB
+stall-load: groups low max high 74976 KiB
+[43] Dec 19 12:12:11 Child connection from 10.0.2.2:41828
+[43] Dec 19 12:12:11 Exit before auth from <10.0.2.2:41828>: Exited normally
+<7>[18.788000] i915: pcode: write of command 0x11: error -6
+<4>[18.788000] i915: runtime pm: D_COMP not written
+<3>[18.796000] i915: lcpll lock: timeout after 5000 us: register 0x130040 reads 0x200000
+<3>[18.896000] i915: sbi ready: timeout after 100994 us: register 0xc6008 reads 0x601
+<3>[19.000000] i915: sbi ready: timeout after 103253 us: register 0xc6008 reads 0x601
+<7>[19.004000] virtio_gpu: worker: pid 46
+stall-load: i915 2006 objects of 4 KiB, 0 writes refused
+[47] Dec 19 12:12:13 Child connection from 10.0.2.2:41840
+[47] Dec 19 12:12:13 Exit before auth from <10.0.2.2:41840>: Exited normally
+<6>[21.756000] memory: reclaim: 16064 frames from the caches, 0 written back, 16033 free before
+[48] Dec 19 12:12:15 Child connection from 10.0.2.2:58620
+[48] Dec 19 12:12:15 Exit before auth from <10.0.2.2:58620>: Exited normally
+<6>[23.196000] memory: reclaim: 16052 frames from the caches, 1 written back, 16045 free before
+[49] Dec 19 12:12:17 Child connection from 10.0.2.2:58624
+[49] Dec 19 12:12:17 Exit before auth from <10.0.2.2:58624>: Exited normally
+stall-load: gpu 1003 objects of 64 KiB
+stall-load: phase hold at 23.6 s
+[51] Dec 19 12:12:19 Child connection from 10.0.2.2:58630
+[51] Dec 19 12:12:19 Exit before auth from <10.0.2.2:58630>: Error writing: Broken pipe
+<6>[26.892000] memory: reclaim: 10463 frames from the caches, 75 written back, 16045 free before
+[stall-load.md: 2 more lines here; the run of 4 held 4 reclaims, which freed 11605 frames and wrote back 256 with 16044 to 16047 free before, and 0 waits for a request slot]
+<6>[27.004000] memory: reclaim: 121 frames from the caches, 40 written back, 16047 free before
+[52] Dec 19 12:12:21 Child connection from 10.0.2.2:58640
+[52] Dec 19 12:12:21 Exit before auth from <10.0.2.2:58640>: Exited normally
+[53] Dec 19 12:12:23 Child connection from 10.0.2.2:58642
+[53] Dec 19 12:12:23 Exit before auth from <10.0.2.2:58642>: Error writing: Broken pipe
+stall-load: hold 28.6 s free 64268-107540 KiB available 72288 KiB holder 34 MiB reads 27328 uploads 781 dirtied 2048 purged 645 longest sleep 0.632 s
+[54] Dec 19 12:12:25 Child connection from 10.0.2.2:54198
+[54] Dec 19 12:12:25 Exit before auth from <10.0.2.2:54198>: Exited normally
+<6>[33.236000] memory: reclaim: 4288 frames from the caches, 624 written back, 16039 free before
+<6>[33.244000] memory: reclaim: 1575 frames from the caches, 234 written back, 16046 free before
+<6>[33.256000] memory: reclaim: 2670 frames from the caches, 932 written back, 16047 free before
+[55] Dec 19 12:12:27 Child connection from 10.0.2.2:54210
+[55] Dec 19 12:12:27 Exit before auth from <10.0.2.2:54210>: Exited normally
+<6>[34.404000] memory: reclaim: 1024 frames from the caches, 165 written back, 16047 free before
+[stall-load.md: 392 more lines here; the run of 394 held 393 reclaims, which freed 7209 frames and wrote back 514 with 15716 to 16047 free before, and 1 waits for a request slot]
+<6>[37.632000] memory: reclaim: 18 frames from the caches, 0 written back, 15752 free before
+[56] Dec 19 12:12:30 Child connection from 10.0.2.2:54220
+<6>[37.640000] memory: reclaim: 3 frames from the caches, 0 written back, 15758 free before
+[stall-load.md: 154 more lines here; the run of 156 held 156 reclaims, which freed 1496 frames and wrote back 0 with 15634 to 15789 free before, and 0 waits for a request slot]
+<6>[38.768000] memory: reclaim: 2 frames from the caches, 0 written back, 15670 free before
+[56] Dec 19 12:12:31 Exit before auth from <10.0.2.2:54220>: Exited normally
+<6>[38.784000] memory: reclaim: 140 frames from the caches, 0 written back, 15630 free before
+[stall-load.md: 81 more lines here; the run of 83 held 83 reclaims, which freed 1520 frames and wrote back 0 with 15623 to 15730 free before, and 0 waits for a request slot]
+<6>[39.424000] memory: reclaim: 10 frames from the caches, 0 written back, 15655 free before
+[57] Dec 19 12:12:32 Child connection from 10.0.2.2:54222
+<6>[39.440000] memory: reclaim: 3 frames from the caches, 0 written back, 15658 free before
+[stall-load.md: 58 more lines here; the run of 60 held 60 reclaims, which freed 1388 frames and wrote back 0 with 15617 to 15693 free before, and 0 waits for a request slot]
+<6>[39.916000] memory: reclaim: 40 frames from the caches, 0 written back, 15678 free before
+[57] Dec 19 12:12:32 Exit before auth from <10.0.2.2:54222>: Exited normally
+<6>[39.932000] memory: reclaim: 23 frames from the caches, 0 written back, 15703 free before
+[stall-load.md: 180 more lines here; the run of 182 held 182 reclaims, which freed 2125 frames and wrote back 0 with 15609 to 15755 free before, and 0 waits for a request slot]
+<6>[41.220000] memory: reclaim: 3 frames from the caches, 0 written back, 15613 free before
+[58] Dec 19 12:12:34 Child connection from 10.0.2.2:54232
+<6>[41.228000] memory: reclaim: 1 frames from the caches, 0 written back, 15614 free before
+[stall-load.md: 43 more lines here; the run of 45 held 45 reclaims, which freed 201 frames and wrote back 0 with 15582 to 15614 free before, and 0 waits for a request slot]
+<6>[41.532000] memory: reclaim: 48 frames from the caches, 0 written back, 15582 free before
+[58] Dec 19 12:12:34 Exit before auth from <10.0.2.2:54232>: Exited normally
+<6>[41.548000] memory: reclaim: 8 frames from the caches, 0 written back, 15621 free before
+[stall-load.md: 233 more lines here; the run of 235 held 235 reclaims, which freed 2549 frames and wrote back 0 with 15445 to 15654 free before, and 0 waits for a request slot]
+<6>[43.308000] memory: reclaim: 8 frames from the caches, 0 written back, 15476 free before
+[59] Dec 19 12:12:36 Child connection from 10.0.2.2:57274
+<6>[43.316000] memory: reclaim: 8 frames from the caches, 0 written back, 15473 free before
+[stall-load.md: 46 more lines here; the run of 48 held 48 reclaims, which freed 1529 frames and wrote back 0 with 15407 to 15504 free before, and 0 waits for a request slot]
+<6>[43.704000] memory: reclaim: 6 frames from the caches, 0 written back, 15468 free before
+[59] Dec 19 12:12:36 Exit before auth from <10.0.2.2:57274>: Exited normally
+<6>[43.716000] memory: reclaim: 51 frames from the caches, 0 written back, 15464 free before
+[stall-load.md: 191 more lines here; the run of 193 held 193 reclaims, which freed 2869 frames and wrote back 0 with 15341 to 15541 free before, and 0 waits for a request slot]
+<6>[45.184000] memory: reclaim: 1 frames from the caches, 0 written back, 15403 free before
+[60] Dec 19 12:12:38 Child connection from 10.0.2.2:57284
+<6>[45.192000] memory: reclaim: 11 frames from the caches, 0 written back, 15364 free before
+[stall-load.md: 7311 more lines here; the run of 7313 held 7301 reclaims, which freed 34595 frames and wrote back 118 with 15327 to 15642 free before, and 12 waits for a request slot]
+<6>[95.472000] memory: reclaim: 4 frames from the caches, 0 written back, 15492 free before
+[60] Dec 19 12:13:26 Exit before auth from <10.0.2.2:57284>: Exited normally
+<6>[95.476000] memory: reclaim: 2 frames from the caches, 0 written back, 15494 free before
+[stall-load.md: 330 more lines here; the run of 332 held 332 reclaims, which freed 2455 frames and wrote back 0 with 15386 to 15495 free before, and 0 waits for a request slot]
+<6>[97.608000] memory: reclaim: 3 frames from the caches, 0 written back, 15483 free before
+[61] Dec 19 12:13:30 Child connection from 10.0.2.2:37022
+<6>[97.616000] memory: reclaim: 3 frames from the caches, 0 written back, 15483 free before
+[stall-load.md: 2975 more lines here; the run of 2977 held 2977 reclaims, which freed 8001 frames and wrote back 0 with 15380 to 15515 free before, and 0 waits for a request slot]
+<6>[115.256000] memory: reclaim: 3 frames from the caches, 0 written back, 15441 free before
+[61] Dec 19 12:13:48 Exit before auth from <10.0.2.2:37022>: Exited normally
+<6>[115.268000] memory: reclaim: 3 frames from the caches, 0 written back, 15438 free before
+[stall-load.md: 395 more lines here; the run of 397 held 397 reclaims, which freed 1095 frames and wrote back 0 with 15395 to 15489 free before, and 0 waits for a request slot]
+<6>[117.576000] memory: reclaim: 2 frames from the caches, 0 written back, 15461 free before
+[62] Dec 19 12:13:49 Child connection from 10.0.2.2:40818
+<6>[117.584000] memory: reclaim: 2 frames from the caches, 0 written back, 15485 free before
+[stall-load.md: 3077 more lines here; the run of 3079 held 3079 reclaims, which freed 8698 frames and wrote back 0 with 15353 to 15488 free before, and 0 waits for a request slot]
+<6>[135.120000] memory: reclaim: 8 frames from the caches, 0 written back, 15386 free before
+[62] Dec 19 12:14:06 Exit before auth from <10.0.2.2:40818>: Exited normally
+<6>[135.132000] memory: reclaim: 4 frames from the caches, 0 written back, 15379 free before
+[stall-load.md: 74 more lines here; the run of 76 held 76 reclaims, which freed 333 frames and wrote back 0 with 15342 to 15391 free before, and 0 waits for a request slot]
+<6>[135.556000] memory: reclaim: 1 frames from the caches, 0 written back, 15368 free before
+[63] Dec 19 12:14:08 Child connection from 10.0.2.2:51692
+<6>[135.560000] memory: reclaim: 4 frames from the caches, 0 written back, 15369 free before
+[stall-load.md: 1140 more lines here; the run of 1142 held 1142 reclaims, which freed 2772 frames and wrote back 0 with 15338 to 15441 free before, and 0 waits for a request slot]
+<6>[142.132000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[63] Dec 19 12:14:15 
+<6>[142.140000] memory: reclaim: 5 frames from the caches, 0 written back, 15362 free before
+<6>[142.148000] memory: reclaim: 2 frames from the caches, 0 written back, 15364 free before
+<6>[142.152000] memory: reclaim: 1 frames from the caches, 0 written back, 15364 free before
+Exit before auth from <10.0.2.2:51692>: Error writing: Broken pipe
+<6>[142.160000] memory: reclaim: 2 frames from the caches, 0 written back, 15364 free before
+[stall-load.md: 5 more lines here; the run of 7 held 7 reclaims, which freed 11 frames and wrote back 0 with 15346 to 15365 free before, and 0 waits for a request slot]
+<6>[142.192000] memory: reclaim: 3 frames from the caches, 0 written back, 15346 free before
+
+<6>[142.200000] memory: reclaim: 2 frames from the caches, 0 written back, 15347 free before
+[stall-load.md: 993 more lines here; the run of 995 held 995 reclaims, which freed 3148 frames and wrote back 0 with 15331 to 15449 free before, and 0 waits for a request slot]
+<6>[147.888000] memory: reclaim: 1 frames from the caches, 0 written back, 15411 free before
+[64] Dec 19 12:14:18 Child connection from 10.0.2.2:36190
+<6>[147.896000] memory: reclaim: 6 frames from the caches, 0 written back, 15431 free before
+[stall-load.md: 2305 more lines here; the run of 2307 held 2307 reclaims, which freed 9378 frames and wrote back 0 with 15256 to 15435 free before, and 0 waits for a request slot]
+<6>[161.476000] memory: reclaim: 4 frames from the caches, 0 written back, 15351 free before
+[65] Dec 19 12:14:34 Child connection from 10.0.2.2:55682
+<6>[161.484000] memory: reclaim: 3 frames from the caches, 0 written back, 15352 free before
+<6>[161.492000] memory: reclaim: 1 frames from the caches, 0 written back, 15353 free before
+<6>[161.504000] memory: reclaim: 9 frames from the caches, 0 written back, 15351 free before
+[64] Dec 19 12:14:33 Exit before auth from <10.0.2.2:36190>: Exited normally
+<6>[161.508000] memory: reclaim: 1 frames from the caches, 0 written back, 15359 free before
+[stall-load.md: 693 more lines here; the run of 695 held 695 reclaims, which freed 2779 frames and wrote back 0 with 15296 to 15396 free before, and 0 waits for a request slot]
+<6>[165.860000] memory: reclaim: 2 frames from the caches, 0 written back, 15336 free before
+[65] Dec 19 12:14:38 Exit before auth from <10.0.2.2:55682>: Exited normally
+<6>[165.868000] memory: reclaim: 3 frames from the caches, 0 written back, 15348 free before
+[stall-load.md: 218 more lines here; the run of 220 held 220 reclaims, which freed 1657 frames and wrote back 0 with 15299 to 15395 free before, and 0 waits for a request slot]
+<6>[167.344000] memory: reclaim: 7 frames from the caches, 0 written back, 15338 free before
+[66] Dec 19 12:14:39 Child connection from 10.0.2.2:36984
+<6>[167.356000] memory: reclaim: 130 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 1598 more lines here; the run of 1600 held 1600 reclaims, which freed 9572 frames and wrote back 0 with 15246 to 15394 free before, and 0 waits for a request slot]
+<6>[177.868000] memory: reclaim: 4 frames from the caches, 0 written back, 15327 free before
+[66] Dec 19 12:14:50 Exit before auth from <10.0.2.2:36984>: Exited normally
+<6>[177.876000] memory: reclaim: 4 frames from the caches, 0 written back, 15331 free before
+[stall-load.md: 179 more lines here; the run of 181 held 181 reclaims, which freed 834 frames and wrote back 0 with 15313 to 15376 free before, and 0 waits for a request slot]
+<6>[179.036000] memory: reclaim: 4 frames from the caches, 0 written back, 15365 free before
+[67] Dec 19 12:14:51 Child connection from 10.0.2.2:53094
+<6>[179.040000] memory: reclaim: 1 frames from the caches, 0 written back, 15378 free before
+[stall-load.md: 728 more lines here; the run of 730 held 730 reclaims, which freed 3155 frames and wrote back 0 with 15264 to 15378 free before, and 0 waits for a request slot]
+<6>[183.780000] memory: reclaim: 6 frames from the caches, 0 written back, 15327 free before
+[67] Dec 19 12:14:56 Exit before auth from <10.0.2.2:53094>: Exited normally
+<6>[183.792000] memory: reclaim: 2 frames from the caches, 0 written back, 15330 free before
+[stall-load.md: 387 more lines here; the run of 389 held 389 reclaims, which freed 2690 frames and wrote back 0 with 15273 to 15368 free before, and 0 waits for a request slot]
+<6>[186.252000] memory: reclaim: 5 frames from the caches, 0 written back, 15332 free before
+[68] Dec 19 12:14:59 Child connection from 10.0.2.2:52718
+<6>[186.260000] memory: reclaim: 131 frames from the caches, 0 written back, 15334 free before
+[stall-load.md: 770 more lines here; the run of 772 held 772 reclaims, which freed 4869 frames and wrote back 0 with 15214 to 15368 free before, and 0 waits for a request slot]
+<6>[191.152000] memory: reclaim: 3 frames from the caches, 0 written back, 15323 free before
+[68] Dec 19 12:15:04 Exit before auth from <10.0.2.2:52718>: Exited normally
+<6>[191.164000] memory: reclaim: 3 frames from the caches, 0 written back, 15323 free before
+[stall-load.md: 359 more lines here; the run of 361 held 361 reclaims, which freed 2438 frames and wrote back 0 with 15276 to 15366 free before, and 0 waits for a request slot]
+<6>[193.568000] memory: reclaim: 1 frames from the caches, 0 written back, 15366 free before
+[69] Dec 19 12:15:06 Child connection from 10.0.2.2:52720
+<6>[193.576000] memory: reclaim: 1 frames from the caches, 0 written back, 15366 free before
+[stall-load.md: 487 more lines here; the run of 489 held 489 reclaims, which freed 2660 frames and wrote back 0 with 15237 to 15366 free before, and 0 waits for a request slot]
+<6>[196.736000] memory: reclaim: 6 frames from the caches, 0 written back, 15323 free before
+[69] Dec 19 12:15:09 Exit before auth from <10.0.2.2:52720>: Exited normally
+<6>[196.744000] memory: reclaim: 130 frames from the caches, 0 written back, 15261 free before
+[stall-load.md: 502 more lines here; the run of 504 held 504 reclaims, which freed 3232 frames and wrote back 0 with 15248 to 15368 free before, and 0 waits for a request slot]
+<6>[200.096000] memory: reclaim: 5 frames from the caches, 0 written back, 15364 free before
+[70] Dec 19 12:15:13 Child connection from 10.0.2.2:55734
+<6>[200.108000] memory: reclaim: 2 frames from the caches, 0 written back, 15367 free before
+[stall-load.md: 599 more lines here; the run of 601 held 601 reclaims, which freed 3282 frames and wrote back 0 with 15274 to 15367 free before, and 0 waits for a request slot]
+<6>[204.024000] memory: reclaim: 3 frames from the caches, 0 written back, 15324 free before
+[70] Dec 19 12:15:17 Exit before auth from <10.0.2.2:55734>: Exited normally
+<6>[204.028000] memory: reclaim: 1 frames from the caches, 0 written back, 15325 free before
+[stall-load.md: 224 more lines here; the run of 226 held 226 reclaims, which freed 1864 frames and wrote back 0 with 15281 to 15365 free before, and 0 waits for a request slot]
+<6>[205.488000] memory: reclaim: 3 frames from the caches, 0 written back, 15330 free before
+[71] Dec 19 12:15:18 Child connection from 10.0.2.2:38964
+<6>[205.496000] memory: reclaim: 130 frames from the caches, 0 written back, 15331 free before
+[stall-load.md: 459 more lines here; the run of 461 held 461 reclaims, which freed 1468 frames and wrote back 0 with 15277 to 15366 free before, and 0 waits for a request slot]
+<6>[208.488000] memory: reclaim: 5 frames from the caches, 0 written back, 15321 free before
+[71] Dec 19 12:15:21 Exit before auth from <10.0.2.2:38964>: Exited normally
+<6>[208.500000] memory: reclaim: 2 frames from the caches, 0 written back, 15321 free before
+[stall-load.md: 325 more lines here; the run of 327 held 327 reclaims, which freed 2005 frames and wrote back 0 with 15275 to 15365 free before, and 0 waits for a request slot]
+<6>[210.596000] memory: reclaim: 5 frames from the caches, 0 written back, 15351 free before
+[72] Dec 19 12:15:23 Child connection from 10.0.2.2:38978
+<6>[210.608000] memory: reclaim: 4 frames from the caches, 0 written back, 15361 free before
+[stall-load.md: 357 more lines here; the run of 359 held 359 reclaims, which freed 1635 frames and wrote back 0 with 15226 to 15363 free before, and 0 waits for a request slot]
+<6>[212.968000] memory: reclaim: 4 frames from the caches, 0 written back, 15321 free before
+[72] Dec 19 12:15:25 Exit before auth from <10.0.2.2:38978>: Exited normally
+<6>[212.980000] memory: reclaim: 4 frames from the caches, 0 written back, 15321 free before
+[stall-load.md: 134 more lines here; the run of 136 held 136 reclaims, which freed 1032 frames and wrote back 0 with 15277 to 15363 free before, and 0 waits for a request slot]
+<6>[213.940000] memory: reclaim: 4 frames from the caches, 0 written back, 15359 free before
+[73] Dec 19 12:15:26 Child connection from 10.0.2.2:43838
+<6>[213.944000] memory: reclaim: 3 frames from the caches, 0 written back, 15360 free before
+[stall-load.md: 374 more lines here; the run of 376 held 376 reclaims, which freed 2322 frames and wrote back 0 with 15217 to 15363 free before, and 0 waits for a request slot]
+<6>[216.356000] memory: reclaim: 3 frames from the caches, 0 written back, 15278 free before
+[73] Dec 19 12:15:29 
+<6>[216.360000] memory: reclaim: 1 frames from the caches, 0 written back, 15288 free before
+[stall-load.md: 6 more lines here; the run of 8 held 8 reclaims, which freed 18 frames and wrote back 0 with 15270 to 15288 free before, and 0 waits for a request slot]
+<6>[216.404000] memory: reclaim: 3 frames from the caches, 0 written back, 15270 free before
+Exit before auth from <10.0.2.2:43838>: Error writing: Broken pipe
+<6>[216.412000] memory: reclaim: 2 frames from the caches, 0 written back, 15269 free before
+[stall-load.md: 8 more lines here; the run of 10 held 10 reclaims, which freed 20 frames and wrote back 0 with 15268 to 15271 free before, and 0 waits for a request slot]
+<6>[216.460000] memory: reclaim: 4 frames from the caches, 0 written back, 15268 free before
+
+<6>[216.468000] memory: reclaim: 2 frames from the caches, 0 written back, 15271 free before
+[stall-load.md: 84 more lines here; the run of 86 held 86 reclaims, which freed 460 frames and wrote back 0 with 15212 to 15340 free before, and 0 waits for a request slot]
+<6>[217.000000] memory: reclaim: 7 frames from the caches, 0 written back, 15340 free before
+[74] Dec 19 12:15:30 Child connection from 10.0.2.2:43844
+<6>[217.008000] memory: reclaim: 4 frames from the caches, 0 written back, 15361 free before
+[stall-load.md: 333 more lines here; the run of 335 held 335 reclaims, which freed 1839 frames and wrote back 0 with 15269 to 15364 free before, and 0 waits for a request slot]
+<6>[219.196000] memory: reclaim: 3 frames from the caches, 0 written back, 15324 free before
+[74] Dec 19 12:15:32 Exit before auth from <10.0.2.2:43844>: Exited normally
+<6>[219.204000] memory: reclaim: 2 frames from the caches, 0 written back, 15324 free before
+[stall-load.md: 188 more lines here; the run of 190 held 190 reclaims, which freed 1265 frames and wrote back 0 with 15296 to 15363 free before, and 0 waits for a request slot]
+<6>[220.528000] memory: reclaim: 5 frames from the caches, 0 written back, 15360 free before
+[75] Dec 19 12:15:33 Child connection from 10.0.2.2:43846
+<6>[220.536000] memory: reclaim: 2 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 386 more lines here; the run of 388 held 388 reclaims, which freed 2762 frames and wrote back 0 with 15269 to 15364 free before, and 0 waits for a request slot]
+<6>[223.104000] memory: reclaim: 3 frames from the caches, 0 written back, 15292 free before
+[75] Dec 19 12:15:36 
+<6>[223.112000] memory: reclaim: 1 frames from the caches, 0 written back, 15293 free before
+[stall-load.md: 4 more lines here; the run of 6 held 6 reclaims, which freed 7 frames and wrote back 0 with 15292 to 15293 free before, and 0 waits for a request slot]
+<6>[223.132000] memory: reclaim: 1 frames from the caches, 0 written back, 15292 free before
+Exit before auth from <10.0.2.2:43846>: Error writing: Broken pipe
+<6>[223.140000] memory: reclaim: 1 frames from the caches, 0 written back, 15292 free before
+<6>[223.144000] memory: reclaim: 1 frames from the caches, 0 written back, 15292 free before
+
+<6>[223.148000] memory: reclaim: 2 frames from the caches, 0 written back, 15292 free before
+[stall-load.md: 170 more lines here; the run of 172 held 172 reclaims, which freed 454 frames and wrote back 0 with 15289 to 15364 free before, and 0 waits for a request slot]
+<6>[224.276000] memory: reclaim: 4 frames from the caches, 0 written back, 15345 free before
+[76] Dec 19 12:15:37 Child connection from 10.0.2.2:40604
+<6>[224.288000] memory: reclaim: 2 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 409 more lines here; the run of 411 held 411 reclaims, which freed 1358 frames and wrote back 0 with 15275 to 15363 free before, and 0 waits for a request slot]
+<6>[226.992000] memory: reclaim: 3 frames from the caches, 0 written back, 15289 free before
+[76] Dec 19 12:15:39 
+<6>[227.004000] memory: reclaim: 3 frames from the caches, 0 written back, 15289 free before
+[stall-load.md: 3 more lines here; the run of 5 held 5 reclaims, which freed 9 frames and wrote back 0 with 15289 to 15289 free before, and 0 waits for a request slot]
+<6>[227.032000] memory: reclaim: 2 frames from the caches, 0 written back, 15289 free before
+Exit before auth from <10.0.2.2:40604>: Error writing: Broken pipe
+<6>[227.040000] memory: reclaim: 2 frames from the caches, 0 written back, 15290 free before
+<6>[227.052000] memory: reclaim: 3 frames from the caches, 0 written back, 15288 free before
+<6>[227.060000] memory: reclaim: 2 frames from the caches, 0 written back, 15273 free before
+
+<6>[227.068000] memory: reclaim: 2 frames from the caches, 0 written back, 15268 free before
+[stall-load.md: 119 more lines here; the run of 121 held 121 reclaims, which freed 352 frames and wrote back 0 with 15264 to 15365 free before, and 0 waits for a request slot]
+<6>[227.852000] memory: reclaim: 4 frames from the caches, 0 written back, 15344 free before
+[77] Dec 19 12:15:40 Child connection from 10.0.2.2:40620
+<6>[227.856000] memory: reclaim: 1 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 340 more lines here; the run of 342 held 342 reclaims, which freed 820 frames and wrote back 0 with 15266 to 15363 free before, and 0 waits for a request slot]
+<6>[230.060000] memory: reclaim: 3 frames from the caches, 0 written back, 15321 free before
+[77] Dec 19 12:15:43 Exit before auth from <10.0.2.2:40620>: Exited normally
+<6>[230.068000] memory: reclaim: 1 frames from the caches, 0 written back, 15323 free before
+[stall-load.md: 175 more lines here; the run of 177 held 177 reclaims, which freed 1188 frames and wrote back 0 with 15244 to 15366 free before, and 0 waits for a request slot]
+<6>[231.204000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[78] Dec 19 12:15:44 Child connection from 10.0.2.2:40628
+<6>[231.208000] memory: reclaim: 1 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 359 more lines here; the run of 361 held 361 reclaims, which freed 1212 frames and wrote back 0 with 15270 to 15363 free before, and 0 waits for a request slot]
+<6>[233.548000] memory: reclaim: 4 frames from the caches, 0 written back, 15324 free before
+[78] Dec 19 12:15:46 Exit before auth from <10.0.2.2:40628>: Exited normally
+<6>[233.556000] memory: reclaim: 2 frames from the caches, 0 written back, 15325 free before
+[stall-load.md: 162 more lines here; the run of 164 held 164 reclaims, which freed 406 frames and wrote back 0 with 15321 to 15364 free before, and 0 waits for a request slot]
+<6>[234.628000] memory: reclaim: 4 frames from the caches, 0 written back, 15345 free before
+[79] Dec 19 12:15:47 Child connection from 10.0.2.2:52618
+<6>[234.636000] memory: reclaim: 2 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 318 more lines here; the run of 320 held 320 reclaims, which freed 1011 frames and wrote back 0 with 15290 to 15363 free before, and 0 waits for a request slot]
+<6>[236.692000] memory: reclaim: 3 frames from the caches, 0 written back, 15327 free before
+[79] Dec 19 12:15:49 Exit before auth from <10.0.2.2:52618>: Exited normally
+<6>[236.704000] memory: reclaim: 3 frames from the caches, 0 written back, 15327 free before
+[stall-load.md: 155 more lines here; the run of 157 held 157 reclaims, which freed 385 frames and wrote back 0 with 15309 to 15364 free before, and 0 waits for a request slot]
+<6>[237.780000] memory: reclaim: 2 frames from the caches, 0 written back, 15361 free before
+[80] Dec 19 12:15:50 Child connection from 10.0.2.2:52632
+<6>[237.788000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 347 more lines here; the run of 349 held 349 reclaims, which freed 2885 frames and wrote back 0 with 15237 to 15363 free before, and 0 waits for a request slot]
+<6>[240.088000] memory: reclaim: 1 frames from the caches, 0 written back, 15328 free before
+[80] Dec 19 12:15:53 Exit before auth from <10.0.2.2:52632>: Exited normally
+<6>[240.096000] memory: reclaim: 3 frames from the caches, 0 written back, 15326 free before
+[stall-load.md: 148 more lines here; the run of 150 held 150 reclaims, which freed 377 frames and wrote back 0 with 15308 to 15365 free before, and 0 waits for a request slot]
+<6>[241.088000] memory: reclaim: 4 frames from the caches, 0 written back, 15357 free before
+[81] Dec 19 12:15:54 Child connection from 10.0.2.2:52644
+<6>[241.100000] memory: reclaim: 4 frames from the caches, 0 written back, 15358 free before
+[stall-load.md: 360 more lines here; the run of 362 held 362 reclaims, which freed 1959 frames and wrote back 0 with 15256 to 15363 free before, and 0 waits for a request slot]
+<6>[243.428000] memory: reclaim: 5 frames from the caches, 0 written back, 15312 free before
+[81] Dec 19 12:15:56 Exit before auth from <10.0.2.2:52644>: Error writing: Broken pipe
+<6>[243.444000] memory: reclaim: 5 frames from the caches, 0 written back, 15317 free before
+[stall-load.md: 161 more lines here; the run of 163 held 163 reclaims, which freed 800 frames and wrote back 0 with 15246 to 15365 free before, and 0 waits for a request slot]
+<6>[244.460000] memory: reclaim: 5 frames from the caches, 0 written back, 15360 free before
+[82] Dec 19 12:15:57 Child connection from 10.0.2.2:38172
+<6>[244.472000] memory: reclaim: 3 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 337 more lines here; the run of 339 held 339 reclaims, which freed 1897 frames and wrote back 0 with 15275 to 15363 free before, and 0 waits for a request slot]
+<6>[246.724000] memory: reclaim: 2 frames from the caches, 0 written back, 15325 free before
+[82] Dec 19 12:15:59 Exit before auth from <10.0.2.2:38172>: Exited normally
+<6>[246.732000] memory: reclaim: 1 frames from the caches, 0 written back, 15327 free before
+[stall-load.md: 150 more lines here; the run of 152 held 152 reclaims, which freed 1153 frames and wrote back 0 with 15275 to 15365 free before, and 0 waits for a request slot]
+<6>[247.732000] memory: reclaim: 4 frames from the caches, 0 written back, 15345 free before
+[83] Dec 19 12:16:00 Child connection from 10.0.2.2:38180
+<6>[247.744000] memory: reclaim: 3 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 366 more lines here; the run of 368 held 368 reclaims, which freed 1701 frames and wrote back 0 with 15278 to 15363 free before, and 0 waits for a request slot]
+<6>[250.152000] memory: reclaim: 1 frames from the caches, 0 written back, 15327 free before
+[83] Dec 19 12:16:03 Exit before auth from <10.0.2.2:38180>: Exited normally
+<6>[250.160000] memory: reclaim: 3 frames from the caches, 0 written back, 15326 free before
+[stall-load.md: 149 more lines here; the run of 151 held 151 reclaims, which freed 771 frames and wrote back 0 with 15295 to 15364 free before, and 0 waits for a request slot]
+<6>[251.156000] memory: reclaim: 4 frames from the caches, 0 written back, 15345 free before
+[84] Dec 19 12:16:04 Child connection from 10.0.2.2:38192
+<6>[251.168000] memory: reclaim: 2 frames from the caches, 0 written back, 15360 free before
+[stall-load.md: 377 more lines here; the run of 379 held 379 reclaims, which freed 2312 frames and wrote back 0 with 15254 to 15363 free before, and 0 waits for a request slot]
+<6>[253.736000] memory: reclaim: 103 frames from the caches, 0 written back, 15254 free before
+[84] Dec 19 12:16:06 Exit before auth from <10.0.2.2:38192>: Exited normally
+<6>[253.748000] memory: reclaim: 131 frames from the caches, 0 written back, 15322 free before
+[stall-load.md: 171 more lines here; the run of 173 held 173 reclaims, which freed 1086 frames and wrote back 0 with 15273 to 15365 free before, and 0 waits for a request slot]
+<6>[254.872000] memory: reclaim: 4 frames from the caches, 0 written back, 15345 free before
+[85] Dec 19 12:16:07 Child connection from 10.0.2.2:46958
+<6>[254.880000] memory: reclaim: 1 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 378 more lines here; the run of 380 held 380 reclaims, which freed 3421 frames and wrote back 0 with 15241 to 15363 free before, and 0 waits for a request slot]
+<6>[257.364000] memory: reclaim: 3 frames from the caches, 0 written back, 15327 free before
+[85] Dec 19 12:16:10 Exit before auth from <10.0.2.2:46958>: Exited normally
+<6>[257.372000] memory: reclaim: 2 frames from the caches, 0 written back, 15328 free before
+[stall-load.md: 203 more lines here; the run of 205 held 205 reclaims, which freed 1220 frames and wrote back 0 with 15277 to 15366 free before, and 0 waits for a request slot]
+<6>[258.580000] memory: reclaim: 3 frames from the caches, 0 written back, 15358 free before
+[86] Dec 19 12:16:11 Child connection from 10.0.2.2:46974
+<6>[258.592000] memory: reclaim: 2 frames from the caches, 0 written back, 15358 free before
+[stall-load.md: 309 more lines here; the run of 311 held 311 reclaims, which freed 3408 frames and wrote back 0 with 15261 to 15363 free before, and 0 waits for a request slot]
+<6>[260.644000] memory: reclaim: 132 frames from the caches, 0 written back, 15288 free before
+[86] Dec 19 12:16:13 
+<6>[260.652000] memory: reclaim: 5 frames from the caches, 0 written back, 15292 free before
+[stall-load.md: 3 more lines here; the run of 5 held 5 reclaims, which freed 15 frames and wrote back 0 with 15292 to 15294 free before, and 0 waits for a request slot]
+<6>[260.680000] memory: reclaim: 4 frames from the caches, 0 written back, 15292 free before
+Exit before auth from <10.0.2.2:46974>: Error writing: Broken pipe
+<6>[260.688000] memory: reclaim: 3 frames from the caches, 0 written back, 15293 free before
+[stall-load.md: 6 more lines here; the run of 8 held 8 reclaims, which freed 16 frames and wrote back 0 with 15292 to 15295 free before, and 0 waits for a request slot]
+<6>[260.732000] memory: reclaim: 2 frames from the caches, 0 written back, 15293 free before
+
+<6>[260.736000] memory: reclaim: 3 frames from the caches, 0 written back, 15292 free before
+[stall-load.md: 178 more lines here; the run of 180 held 180 reclaims, which freed 444 frames and wrote back 0 with 15291 to 15364 free before, and 0 waits for a request slot]
+<6>[261.828000] memory: reclaim: 4 frames from the caches, 0 written back, 15361 free before
+[87] Dec 19 12:16:14 Child connection from 10.0.2.2:46980
+<6>[261.840000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 368 more lines here; the run of 370 held 370 reclaims, which freed 857 frames and wrote back 0 with 15272 to 15363 free before, and 0 waits for a request slot]
+<6>[264.084000] memory: reclaim: 1 frames from the caches, 0 written back, 15326 free before
+[87] Dec 19 12:16:17 Exit before auth from <10.0.2.2:46980>: Exited normally
+<6>[264.092000] memory: reclaim: 1 frames from the caches, 0 written back, 15326 free before
+[stall-load.md: 158 more lines here; the run of 160 held 160 reclaims, which freed 737 frames and wrote back 0 with 15285 to 15364 free before, and 0 waits for a request slot]
+<6>[265.120000] memory: reclaim: 4 frames from the caches, 0 written back, 15344 free before
+[88] Dec 19 12:16:18 Child connection from 10.0.2.2:51446
+<6>[265.128000] memory: reclaim: 2 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 380 more lines here; the run of 382 held 382 reclaims, which freed 2581 frames and wrote back 0 with 15251 to 15363 free before, and 0 waits for a request slot]
+<6>[267.516000] memory: reclaim: 1 frames from the caches, 0 written back, 15324 free before
+[88] Dec 19 12:16:20 Exit before auth from <10.0.2.2:51446>: Exited normally
+<6>[267.524000] memory: reclaim: 129 frames from the caches, 0 written back, 15290 free before
+[stall-load.md: 184 more lines here; the run of 186 held 186 reclaims, which freed 1174 frames and wrote back 0 with 15290 to 15368 free before, and 0 waits for a request slot]
+<6>[268.656000] memory: reclaim: 4 frames from the caches, 0 written back, 15361 free before
+[89] Dec 19 12:16:21 Child connection from 10.0.2.2:51462
+<6>[268.664000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 346 more lines here; the run of 348 held 348 reclaims, which freed 1917 frames and wrote back 0 with 15273 to 15363 free before, and 0 waits for a request slot]
+<6>[270.864000] memory: reclaim: 2 frames from the caches, 0 written back, 15327 free before
+[89] Dec 19 12:16:23 Exit before auth from <10.0.2.2:51462>: Exited normally
+<6>[270.872000] memory: reclaim: 3 frames from the caches, 0 written back, 15327 free before
+[stall-load.md: 201 more lines here; the run of 203 held 203 reclaims, which freed 1288 frames and wrote back 0 with 15274 to 15363 free before, and 0 waits for a request slot]
+<6>[272.156000] memory: reclaim: 5 frames from the caches, 0 written back, 15344 free before
+[90] Dec 19 12:16:25 Child connection from 10.0.2.2:51476
+<6>[272.164000] memory: reclaim: 1 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 407 more lines here; the run of 409 held 409 reclaims, which freed 2237 frames and wrote back 0 with 15285 to 15364 free before, and 0 waits for a request slot]
+<6>[274.668000] memory: reclaim: 131 frames from the caches, 0 written back, 15323 free before
+[90] Dec 19 12:16:27 Exit before auth from <10.0.2.2:51476>: Exited normally
+<6>[274.676000] memory: reclaim: 4 frames from the caches, 0 written back, 15355 free before
+[stall-load.md: 188 more lines here; the run of 190 held 190 reclaims, which freed 1491 frames and wrote back 0 with 15266 to 15364 free before, and 0 waits for a request slot]
+<6>[275.852000] memory: reclaim: 6 frames from the caches, 0 written back, 15343 free before
+[91] Dec 19 12:16:28 Child connection from 10.0.2.2:57872
+<6>[275.864000] memory: reclaim: 2 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 402 more lines here; the run of 404 held 404 reclaims, which freed 1407 frames and wrote back 0 with 15287 to 15363 free before, and 0 waits for a request slot]
+<6>[278.508000] memory: reclaim: 1 frames from the caches, 0 written back, 15293 free before
+[91] Dec 19 12:16:31 Exit before auth from <10.0.2.2:57872>: Exited normally
+<6>[278.512000] memory: reclaim: 37 frames from the caches, 0 written back, 15293 free before
+[stall-load.md: 158 more lines here; the run of 160 held 160 reclaims, which freed 464 frames and wrote back 0 with 15293 to 15365 free before, and 0 waits for a request slot]
+<6>[279.496000] memory: reclaim: 3 frames from the caches, 0 written back, 15353 free before
+[92] Dec 19 12:16:32 Child connection from 10.0.2.2:57878
+<6>[279.504000] memory: reclaim: 5 frames from the caches, 0 written back, 15323 free before
+[stall-load.md: 305 more lines here; the run of 307 held 307 reclaims, which freed 1606 frames and wrote back 0 with 15268 to 15363 free before, and 0 waits for a request slot]
+<6>[281.396000] memory: reclaim: 35 frames from the caches, 0 written back, 15323 free before
+[92] Dec 19 12:16:34 Exit before auth from <10.0.2.2:57878>: Exited normally
+<6>[281.404000] memory: reclaim: 1 frames from the caches, 0 written back, 15357 free before
+[stall-load.md: 159 more lines here; the run of 161 held 161 reclaims, which freed 1215 frames and wrote back 0 with 15305 to 15365 free before, and 0 waits for a request slot]
+<6>[282.440000] memory: reclaim: 4 frames from the caches, 0 written back, 15340 free before
+[93] Dec 19 12:16:35 Child connection from 10.0.2.2:57888
+<6>[282.448000] memory: reclaim: 3 frames from the caches, 0 written back, 15357 free before
+[stall-load.md: 358 more lines here; the run of 360 held 360 reclaims, which freed 2314 frames and wrote back 0 with 15264 to 15363 free before, and 0 waits for a request slot]
+<6>[284.620000] memory: reclaim: 2 frames from the caches, 0 written back, 15355 free before
+[93] Dec 19 12:16:37 Exit before auth from <10.0.2.2:57888>: Exited normally
+<6>[284.624000] memory: reclaim: 2 frames from the caches, 0 written back, 15328 free before
+[stall-load.md: 205 more lines here; the run of 207 held 207 reclaims, which freed 513 frames and wrote back 0 with 15316 to 15364 free before, and 0 waits for a request slot]
+<6>[285.888000] memory: reclaim: 2 frames from the caches, 0 written back, 15342 free before
+[94] Dec 19 12:16:38 Child connection from 10.0.2.2:54120
+<6>[285.900000] memory: reclaim: 2 frames from the caches, 0 written back, 15358 free before
+[stall-load.md: 356 more lines here; the run of 358 held 358 reclaims, which freed 1712 frames and wrote back 0 with 15235 to 15363 free before, and 0 waits for a request slot]
+<6>[288.276000] memory: reclaim: 6 frames from the caches, 0 written back, 15320 free before
+[94] Dec 19 12:16:41 Exit before auth from <10.0.2.2:54120>: Exited normally
+<6>[288.284000] memory: reclaim: 5 frames from the caches, 0 written back, 15322 free before
+[stall-load.md: 168 more lines here; the run of 170 held 170 reclaims, which freed 1044 frames and wrote back 0 with 15277 to 15365 free before, and 0 waits for a request slot]
+<6>[289.316000] memory: reclaim: 1 frames from the caches, 0 written back, 15363 free before
+[95] Dec 19 12:16:42 Child connection from 10.0.2.2:54124
+<6>[289.324000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 311 more lines here; the run of 313 held 313 reclaims, which freed 1561 frames and wrote back 0 with 15236 to 15363 free before, and 0 waits for a request slot]
+<6>[291.364000] memory: reclaim: 5 frames from the caches, 0 written back, 15322 free before
+[95] Dec 19 12:16:44 Exit before auth from <10.0.2.2:54124>: Exited normally
+<6>[291.368000] memory: reclaim: 2 frames from the caches, 0 written back, 15327 free before
+[stall-load.md: 147 more lines here; the run of 149 held 149 reclaims, which freed 343 frames and wrote back 0 with 15312 to 15364 free before, and 0 waits for a request slot]
+<6>[292.308000] memory: reclaim: 3 frames from the caches, 0 written back, 15344 free before
+[96] Dec 19 12:16:45 Child connection from 10.0.2.2:54126
+<6>[292.316000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 368 more lines here; the run of 370 held 370 reclaims, which freed 2351 frames and wrote back 0 with 15215 to 15363 free before, and 0 waits for a request slot]
+<6>[294.644000] memory: reclaim: 3 frames from the caches, 0 written back, 15291 free before
+[96] Dec 19 12:16:47 
+<6>[294.648000] memory: reclaim: 1 frames from the caches, 0 written back, 15292 free before
+[stall-load.md: 3 more lines here; the run of 5 held 5 reclaims, which freed 8 frames and wrote back 0 with 15292 to 15293 free before, and 0 waits for a request slot]
+<6>[294.672000] memory: reclaim: 2 frames from the caches, 0 written back, 15292 free before
+Exit before auth from <10.0.2.2:54126>: Error writing: Broken pipe
+<6>[294.680000] memory: reclaim: 1 frames from the caches, 0 written back, 15292 free before
+[stall-load.md: 157 more lines here; the run of 159 held 159 reclaims, which freed 419 frames and wrote back 0 with 15274 to 15365 free before, and 0 waits for a request slot]
+<6>[295.684000] memory: reclaim: 7 frames from the caches, 0 written back, 15358 free before
+[97] Dec 19 12:16:48 Child connection from 10.0.2.2:45930
+<6>[295.696000] memory: reclaim: 3 frames from the caches, 0 written back, 15361 free before
+[stall-load.md: 380 more lines here; the run of 382 held 382 reclaims, which freed 2086 frames and wrote back 0 with 15222 to 15363 free before, and 0 waits for a request slot]
+<6>[298.184000] memory: reclaim: 131 frames from the caches, 0 written back, 15222 free before
+[97] Dec 19 12:16:51 Exit before auth from <10.0.2.2:45930>: Exited normally
+<6>[298.196000] memory: reclaim: 36 frames from the caches, 0 written back, 15285 free before
+[stall-load.md: 134 more lines here; the run of 136 held 136 reclaims, which freed 806 frames and wrote back 0 with 15271 to 15365 free before, and 0 waits for a request slot]
+<6>[299.068000] memory: reclaim: 2 frames from the caches, 0 written back, 15359 free before
+[98] Dec 19 12:16:52 Child connection from 10.0.2.2:45940
+<6>[299.076000] memory: reclaim: 3 frames from the caches, 0 written back, 15360 free before
+[stall-load.md: 315 more lines here; the run of 317 held 317 reclaims, which freed 2228 frames and wrote back 0 with 15273 to 15363 free before, and 0 waits for a request slot]
+<6>[301.084000] memory: reclaim: 4 frames from the caches, 0 written back, 15321 free before
+[98] Dec 19 12:16:54 Exit before auth from <10.0.2.2:45940>: Exited normally
+<6>[301.092000] memory: reclaim: 35 frames from the caches, 0 written back, 15321 free before
+[stall-load.md: 198 more lines here; the run of 200 held 200 reclaims, which freed 520 frames and wrote back 0 with 15321 to 15367 free before, and 0 waits for a request slot]
+<6>[302.332000] memory: reclaim: 5 frames from the caches, 0 written back, 15360 free before
+[99] Dec 19 12:16:55 Child connection from 10.0.2.2:45948
+<6>[302.344000] memory: reclaim: 1 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 394 more lines here; the run of 396 held 396 reclaims, which freed 2027 frames and wrote back 0 with 15272 to 15364 free before, and 0 waits for a request slot]
+<6>[304.792000] memory: reclaim: 34 frames from the caches, 0 written back, 15275 free before
+[99] Dec 19 12:16:57 Exit before auth from <10.0.2.2:45948>: Exited normally
+<6>[304.800000] memory: reclaim: 2 frames from the caches, 0 written back, 15306 free before
+[stall-load.md: 132 more lines here; the run of 134 held 134 reclaims, which freed 1512 frames and wrote back 0 with 15282 to 15363 free before, and 0 waits for a request slot]
+<6>[305.656000] memory: reclaim: 3 frames from the caches, 0 written back, 15355 free before
+[100] Dec 19 12:16:58 Child connection from 10.0.2.2:44442
+<6>[305.668000] memory: reclaim: 5 frames from the caches, 0 written back, 15355 free before
+[stall-load.md: 311 more lines here; the run of 313 held 313 reclaims, which freed 1555 frames and wrote back 0 with 15238 to 15363 free before, and 0 waits for a request slot]
+<6>[307.660000] memory: reclaim: 4 frames from the caches, 0 written back, 15313 free before
+[100] Dec 19 12:17:00 Exit before auth from <10.0.2.2:44442>: Exited normally
+<6>[307.672000] memory: reclaim: 38 frames from the caches, 0 written back, 15314 free before
+[stall-load.md: 220 more lines here; the run of 222 held 222 reclaims, which freed 1579 frames and wrote back 0 with 15274 to 15363 free before, and 0 waits for a request slot]
+<6>[309.072000] memory: reclaim: 4 frames from the caches, 0 written back, 15361 free before
+[101] Dec 19 12:17:02 Child connection from 10.0.2.2:44444
+<6>[309.084000] memory: reclaim: 2 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 329 more lines here; the run of 331 held 331 reclaims, which freed 1805 frames and wrote back 0 with 15260 to 15364 free before, and 0 waits for a request slot]
+<6>[311.372000] memory: reclaim: 3 frames from the caches, 0 written back, 15356 free before
+[101] Dec 19 12:17:04 Exit before auth from <10.0.2.2:44444>: Exited normally
+<6>[311.376000] memory: reclaim: 2 frames from the caches, 0 written back, 15356 free before
+[stall-load.md: 172 more lines here; the run of 174 held 174 reclaims, which freed 416 frames and wrote back 0 with 15327 to 15363 free before, and 0 waits for a request slot]
+<6>[312.476000] memory: reclaim: 7 frames from the caches, 0 written back, 15357 free before
+[102] Dec 19 12:17:05 Child connection from 10.0.2.2:44448
+<6>[312.484000] memory: reclaim: 1 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 368 more lines here; the run of 370 held 370 reclaims, which freed 906 frames and wrote back 0 with 15272 to 15363 free before, and 0 waits for a request slot]
+<6>[314.796000] memory: reclaim: 1 frames from the caches, 0 written back, 15324 free before
+[102] Dec 19 12:17:07 Exit before auth from <10.0.2.2:44448>: Exited normally
+<6>[314.800000] memory: reclaim: 2 frames from the caches, 0 written back, 15323 free before
+[stall-load.md: 116 more lines here; the run of 118 held 118 reclaims, which freed 1092 frames and wrote back 0 with 15279 to 15360 free before, and 0 waits for a request slot]
+<6>[315.584000] memory: reclaim: 3 frames from the caches, 0 written back, 15344 free before
+[103] Dec 19 12:17:08 Child connection from 10.0.2.2:37482
+<6>[315.592000] memory: reclaim: 4 frames from the caches, 0 written back, 15361 free before
+[stall-load.md: 315 more lines here; the run of 317 held 317 reclaims, which freed 1698 frames and wrote back 0 with 15243 to 15363 free before, and 0 waits for a request slot]
+<6>[317.684000] memory: reclaim: 1 frames from the caches, 0 written back, 15324 free before
+[103] Dec 19 12:17:10 Exit before auth from <10.0.2.2:37482>: Exited normally
+<6>[317.692000] memory: reclaim: 1 frames from the caches, 0 written back, 15323 free before
+[stall-load.md: 146 more lines here; the run of 148 held 148 reclaims, which freed 355 frames and wrote back 0 with 15311 to 15365 free before, and 0 waits for a request slot]
+<6>[318.596000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[104] Dec 19 12:17:11 Child connection from 10.0.2.2:37496
+<6>[318.604000] memory: reclaim: 1 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 330 more lines here; the run of 332 held 332 reclaims, which freed 1987 frames and wrote back 0 with 15269 to 15363 free before, and 0 waits for a request slot]
+<6>[320.700000] memory: reclaim: 1 frames from the caches, 0 written back, 15326 free before
+[104] Dec 19 12:17:13 Exit before auth from <10.0.2.2:37496>: Exited normally
+<6>[320.712000] memory: reclaim: 3 frames from the caches, 0 written back, 15326 free before
+[stall-load.md: 152 more lines here; the run of 154 held 154 reclaims, which freed 1148 frames and wrote back 0 with 15269 to 15365 free before, and 0 waits for a request slot]
+<6>[321.676000] memory: reclaim: 4 frames from the caches, 0 written back, 15356 free before
+[105] Dec 19 12:17:14 Child connection from 10.0.2.2:37500
+<6>[321.684000] memory: reclaim: 2 frames from the caches, 0 written back, 15355 free before
+[stall-load.md: 398 more lines here; the run of 400 held 400 reclaims, which freed 1354 frames and wrote back 0 with 15273 to 15363 free before, and 0 waits for a request slot]
+<6>[324.116000] memory: reclaim: 1 frames from the caches, 0 written back, 15327 free before
+[105] Dec 19 12:17:17 Exit before auth from <10.0.2.2:37500>: Exited normally
+<6>[324.124000] memory: reclaim: 2 frames from the caches, 0 written back, 15326 free before
+[stall-load.md: 163 more lines here; the run of 165 held 165 reclaims, which freed 794 frames and wrote back 0 with 15302 to 15365 free before, and 0 waits for a request slot]
+<6>[325.184000] memory: reclaim: 3 frames from the caches, 0 written back, 15346 free before
+[106] Dec 19 12:17:18 Child connection from 10.0.2.2:42072
+<6>[325.192000] memory: reclaim: 3 frames from the caches, 0 written back, 15362 free before
+[stall-load.md: 397 more lines here; the run of 399 held 399 reclaims, which freed 3429 frames and wrote back 0 with 15265 to 15363 free before, and 0 waits for a request slot]
+<6>[327.828000] memory: reclaim: 3 frames from the caches, 0 written back, 15325 free before
+[106] Dec 19 12:17:20 Exit before auth from <10.0.2.2:42072>: Exited normally
+<6>[327.836000] memory: reclaim: 2 frames from the caches, 0 written back, 15326 free before
+[stall-load.md: 146 more lines here; the run of 148 held 148 reclaims, which freed 387 frames and wrote back 0 with 15306 to 15365 free before, and 0 waits for a request slot]
+<6>[328.792000] memory: reclaim: 2 frames from the caches, 0 written back, 15362 free before
+[107] Dec 19 12:17:21 Child connection from 10.0.2.2:42086
+<6>[328.800000] memory: reclaim: 1 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 365 more lines here; the run of 367 held 367 reclaims, which freed 1278 frames and wrote back 0 with 15275 to 15363 free before, and 0 waits for a request slot]
+<6>[331.112000] memory: reclaim: 1 frames from the caches, 0 written back, 15327 free before
+[107] Dec 19 12:17:24 Exit before auth from <10.0.2.2:42086>: Exited normally
+<6>[331.120000] memory: reclaim: 3 frames from the caches, 0 written back, 15327 free before
+[stall-load.md: 161 more lines here; the run of 163 held 163 reclaims, which freed 374 frames and wrote back 0 with 15311 to 15365 free before, and 0 waits for a request slot]
+<6>[332.080000] memory: reclaim: 5 frames from the caches, 0 written back, 15344 free before
+[108] Dec 19 12:17:25 Child connection from 10.0.2.2:42092
+<6>[332.088000] memory: reclaim: 2 frames from the caches, 0 written back, 15363 free before
+[stall-load.md: 265 more lines here; the run of 267 held 267 reclaims, which freed 890 frames and wrote back 0 with 15265 to 15363 free before, and 0 waits for a request slot]
+<6>[333.696000] memory: reclaim: 6 frames from the caches, 0 written back, 15351 free before
+--- peer.1.out ---
+stall_peer: ready
+stall_peer: so far: probes 5 answered 5 failed 0 longest 0.037 s mean 0.011 s; echo sent 2848 KiB returned 2848 KiB longest wait 0.015 s failed 0
+stall_peer: so far: probes 10 answered 10 failed 0 longest 0.037 s mean 0.017 s; echo sent 5712 KiB returned 5712 KiB longest wait 0.061 s failed 0
+stall_peer: so far: probes 15 answered 15 failed 0 longest 0.164 s mean 0.038 s; echo sent 8304 KiB returned 8037 KiB longest wait 0.490 s failed 0
+stall_peer: probe 18 took 2.472 s
+stall_peer: probe 19 took 1.148 s
+stall_peer: so far: probes 20 answered 20 failed 0 longest 2.472 s mean 0.261 s; echo sent 9104 KiB returned 8834 KiB longest wait 0.490 s failed 0
+stall_peer: so far: probes 22 answered 21 failed 0 longest 2.472 s mean 0.293 s; echo sent 9248 KiB returned 8990 KiB longest wait 0.490 s failed 0
+stall_peer: so far: probes 22 answered 21 failed 0 longest 2.472 s mean 0.293 s; echo sent 9504 KiB returned 9243 KiB longest wait 0.490 s failed 0
+stall_peer: so far: probes 22 answered 21 failed 0 longest 2.472 s mean 0.293 s; echo sent 9760 KiB returned 9490 KiB longest wait 0.490 s failed 0
+stall_peer: so far: probes 22 answered 21 failed 0 longest 2.472 s mean 0.293 s; echo sent 10016 KiB returned 9755 KiB longest wait 0.490 s failed 0
+stall_peer: probe 22 took 44.131 s
+stall_peer: so far: probes 23 answered 22 failed 0 longest 44.131 s mean 2.286 s; echo sent 10288 KiB returned 10022 KiB longest wait 0.490 s failed 0
+stall_peer: so far: probes 23 answered 22 failed 0 longest 44.131 s mean 2.286 s; echo sent 10560 KiB returned 10293 KiB longest wait 0.490 s failed 0
+stall_peer: so far: probes 23 answered 22 failed 0 longest 44.131 s mean 2.286 s; echo sent 10848 KiB returned 10591 KiB longest wait 0.490 s failed 0
+stall_peer: probe 23 took 24.875 s
+stall_peer: so far: probes 24 answered 23 failed 0 longest 44.131 s mean 3.268 s; echo sent 11168 KiB returned 10898 KiB longest wait 0.490 s failed 0
+stall_peer: probe 24 took 16.681 s
+stall_peer: so far: probes 25 answered 24 failed 0 longest 44.131 s mean 3.827 s; echo sent 11424 KiB returned 11165 KiB longest wait 0.490 s failed 0
+stall_peer: probe 25 took 10.660 s
+stall_peer: so far: probes 26 answered 25 failed 0 longest 44.131 s mean 4.100 s; echo sent 11728 KiB returned 11458 KiB longest wait 0.490 s failed 0
+stall_peer: so far: probes 26 answered 25 failed 0 longest 44.131 s mean 4.100 s; echo sent 12032 KiB returned 11764 KiB longest wait 0.490 s failed 0
+stall_peer: probe 26 took 16.980 s
+stall_peer: so far: probes 27 answered 26 failed 0 longest 44.131 s mean 4.595 s; echo sent 12288 KiB returned 12027 KiB longest wait 0.490 s failed 0
+stall_peer: probe 27 took 6.822 s
+stall_peer: so far: probes 28 answered 27 failed 0 longest 44.131 s mean 4.678 s; echo sent 12528 KiB returned 12262 KiB longest wait 0.490 s failed 0
+stall_peer: probe 28 took 10.286 s
+stall_peer: so far: probes 29 answered 28 failed 0 longest 44.131 s mean 4.878 s; echo sent 12768 KiB returned 12509 KiB longest wait 0.490 s failed 0
+stall_peer: probe 29 took 8.024 s
+stall_peer: probe 30 took 6.958 s
+stall_peer: so far: probes 31 answered 30 failed 0 longest 44.131 s mean 5.052 s; echo sent 13024 KiB returned 12767 KiB longest wait 0.490 s failed 0
+stall_peer: probe 31 took 6.047 s
+stall_peer: so far: probes 32 answered 31 failed 0 longest 44.131 s mean 5.084 s; echo sent 13296 KiB returned 13034 KiB longest wait 0.490 s failed 0
+stall_peer: probe 32 took 7.275 s
+stall_peer: probe 33 took 4.500 s
+stall_peer: so far: probes 34 answered 33 failed 0 longest 44.131 s mean 5.133 s; echo sent 13536 KiB returned 13268 KiB longest wait 0.490 s failed 0
+stall_peer: probe 34 took 4.530 s
+stall_peer: probe 35 took 3.428 s
+stall_peer: probe 36 took 2.884 s
+stall_peer: so far: probes 37 answered 36 failed 0 longest 44.131 s mean 5.007 s; echo sent 13792 KiB returned 13529 KiB longest wait 0.490 s failed 0
+stall_peer: probe 37 took 3.935 s
+stall_peer: probe 38 took 3.781 s
+stall_peer: probe 39 took 3.123 s
+stall_peer: so far: probes 40 answered 39 failed 0 longest 44.131 s mean 4.899 s; echo sent 14064 KiB returned 13797 KiB longest wait 0.490 s failed 0
+stall_peer: probe 40 took 3.523 s
+stall_peer: probe 41 took 3.169 s
+stall_peer: probe 42 took 3.383 s
+stall_peer: so far: probes 43 answered 42 failed 0 longest 44.131 s mean 4.789 s; echo sent 14320 KiB returned 14053 KiB longest wait 0.490 s failed 0
+stall_peer: probe 43 took 3.332 s
+stall_peer: probe 44 took 3.261 s
+stall_peer: probe 45 took 3.488 s
+stall_peer: so far: probes 46 answered 45 failed 0 longest 44.131 s mean 4.694 s; echo sent 14576 KiB returned 14313 KiB longest wait 0.490 s failed 0
+stall_peer: probe 46 took 3.676 s
+stall_peer: probe 47 took 3.542 s
+stall_peer: probe 48 took 3.317 s
+stall_peer: so far: probes 49 answered 48 failed 0 longest 44.131 s mean 4.620 s; echo sent 14848 KiB returned 14581 KiB longest wait 0.490 s failed 0
+stall_peer: probe 49 took 3.416 s
+stall_peer: probe 50 took 3.590 s
+stall_peer: probe 51 took 3.194 s
+stall_peer: so far: probes 52 answered 51 failed 0 longest 44.131 s mean 4.548 s; echo sent 15136 KiB returned 14867 KiB longest wait 0.490 s failed 0
+stall_peer: probe 52 took 3.784 s
+stall_peer: probe 53 took 3.859 s
+stall_peer: probe 54 took 2.941 s
+stall_peer: so far: probes 55 answered 54 failed 0 longest 44.131 s mean 4.492 s; echo sent 15408 KiB returned 15142 KiB longest wait 0.490 s failed 0
+stall_peer: probe 55 took 3.248 s
+stall_peer: probe 56 took 3.530 s
+stall_peer: probe 57 took 3.076 s
+stall_peer: so far: probes 58 answered 57 failed 0 longest 44.131 s mean 4.428 s; echo sent 15680 KiB returned 15411 KiB longest wait 0.490 s failed 0
+stall_peer: probe 58 took 3.246 s
+stall_peer: probe 59 took 3.603 s
+stall_peer: probe 60 took 3.073 s
+stall_peer: so far: probes 61 answered 60 failed 0 longest 44.131 s mean 4.372 s; echo sent 15904 KiB returned 15640 KiB longest wait 0.490 s failed 0
+stall_peer: probe 61 took 3.503 s
+stall_peer: probe 62 took 3.034 s
+stall_peer: probe 63 took 3.509 s
+stall_peer: so far: probes 64 answered 63 failed 0 longest 44.131 s mean 4.323 s; echo sent 16160 KiB returned 15904 KiB longest wait 0.490 s failed 0
+stall_peer: probe 64 took 3.458 s
+stall_peer: probe 65 took 2.915 s
+stall_peer: probe 66 took 3.071 s
+stall_peer: so far: probes 67 answered 66 failed 0 longest 44.131 s mean 4.270 s; echo sent 16416 KiB returned 16157 KiB longest wait 0.490 s failed 0
+stall_peer: probe 67 took 3.371 s
+stall_peer: probe 68 took 3.565 s
+stall_peer: probe 69 took 3.486 s
+stall_peer: so far: probes 70 answered 69 failed 0 longest 44.131 s mean 4.235 s; echo sent 16640 KiB returned 16415 KiB longest wait 0.490 s failed 0
+stall_peer: probe 70 took 2.895 s
+stall_peer: result: probes 70 answered 70 failed 0 longest 44.131 s mean 4.216 s; echo sent 16640 KiB returned 16451 KiB longest wait 0.490 s failed 0
+--- etude ---
+@etude 1 begin machine.stall.capacity
+@etude 1 notrun load the wait for 'stall-load: ': stopped
+@etude 1 notrun answered the wait for 'stall-load: ': stopped
+@etude 1 notrun victim the wait for 'stall-load: ': stopped
+@etude 1 notrun high the wait for 'stall-load: ': stopped
+@etude 1 notrun low the wait for 'stall-load: ': stopped
+run: x86_64:stall: machine.stall.capacity on x86_64: incomplete: it ran past its gap bound of 300000 ms: load was not run: the wait for 'stall-load: ': stopped
