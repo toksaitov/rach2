@@ -195,6 +195,7 @@ void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int
 #ifdef RACH2_LOCKDEP
     lockdep_init_map(&l->dep, record ? record->kind : "sleep_lock",
                      record ? &record->key : &unrecorded_key);
+    l->dep_tried = 0;
 #endif
     l->holder = -1;
     l->depth = 0;
@@ -264,6 +265,25 @@ static int sleep_spin(const struct sleep_waiter *w)
     }
 }
 
+/** Make the caller, thread `me`, the holder of `l`, which it has just been
+ * given or taken free, with one take. */
+static void sleep_own(struct sleep_lock *l, int me)
+{
+    l->holder = me;
+    l->owner = current_proc;
+    l->owner_cpu = arch_cpu_id();
+    l->depth = 1;
+    l->timed = *(volatile int *)&sleep_lock_stat != 0;
+    if (l->timed) {
+        l->taken_by_cycles = timer_cycles_agree();
+        l->taken_at = l->taken_by_cycles ? arch_cycles() : timer_now_us();
+        l->taken_waits = current_proc ? current_proc->disk_waits : 0;
+    }
+    if ((l->flags & SLEEP_LOCK_FILE) && current_proc) {
+        current_proc->file_locks++;
+    }
+}
+
 /**
  * Take `l` for `sleep_lock_take` or, `killable`, for
  * `sleep_lock_take_killable`, the checker told of the take at `caller`. A
@@ -324,19 +344,7 @@ static int sleep_take(struct sleep_lock *l, int killable, uintptr_t caller)
 #endif
         return -EINTR;
     }
-    l->holder = me;
-    l->owner = current_proc;
-    l->owner_cpu = arch_cpu_id();
-    l->depth = 1;
-    l->timed = *(volatile int *)&sleep_lock_stat != 0;
-    if (l->timed) {
-        l->taken_by_cycles = timer_cycles_agree();
-        l->taken_at = l->taken_by_cycles ? arch_cycles() : timer_now_us();
-        l->taken_waits = current_proc ? current_proc->disk_waits : 0;
-    }
-    if ((l->flags & SLEEP_LOCK_FILE) && current_proc) {
-        current_proc->file_locks++;
-    }
+    sleep_own(l, me);
     return 0;
 }
 
@@ -348,6 +356,18 @@ void sleep_lock_take(struct sleep_lock *l)
 int sleep_lock_take_killable(struct sleep_lock *l)
 {
     return sleep_take(l, 1, DEP_CALLER);
+}
+
+int sleep_lock_try(struct sleep_lock *l)
+{
+    if (arch_atomic_cmpxchg(&l->state, SLEEP_LOCK_FREE, SLEEP_LOCK_HELD) != SLEEP_LOCK_FREE) {
+        return 0;
+    }
+#ifdef RACH2_LOCKDEP
+    l->dep_tried = 1;
+#endif
+    sleep_own(l, sleep_caller());
+    return 1;
 }
 
 /** Count the hold of `l` that is ending in its record when it was timed
@@ -410,7 +430,11 @@ void sleep_lock_give(struct sleep_lock *l)
     l->owner = 0;
     l->holder = -1;
 #ifdef RACH2_LOCKDEP
-    lockdep_release(&l->dep, DEP_CALLER);
+    if (l->dep_tried) {
+        l->dep_tried = 0;
+    } else {
+        lockdep_release(&l->dep, DEP_CALLER);
+    }
 #endif
     if (arch_atomic_cmpxchg(&l->state, SLEEP_LOCK_HELD, SLEEP_LOCK_FREE) != SLEEP_LOCK_HELD) {
         sleep_pass(l);
