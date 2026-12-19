@@ -4,7 +4,7 @@
 # its own that no screen shows, and keep what it printed, pictures of that
 # desktop and, with -t, a trace of every call it made.
 #
-#   sh -s -- [-t] [-s] [-a] ACCOUNT APPID OUT SECONDS GAME [ARG...] < headless.sh
+#   sh -s -- [-t] [-s] [-a] [-e NAME=VALUE]... ACCOUNT APPID OUT SECONDS GAME [ARG...] < headless.sh
 #
 # Run as root on the machine. ACCOUNT is the account, numbered 1000 or above,
 # whose Steam library under ~/.local/share/Steam holds the game, the Steam
@@ -17,6 +17,9 @@
 # one Steam runs for a native game of the scout runtime, without Steam's
 # wrapper, reaper and overlay, through steam-run, in the game's directory,
 # with Steam's variables that name the game and the runtimes' verbose logs on.
+#
+# -e puts NAME=VALUE in the command's environment, as a game's launch
+# options would, for a variable the game or the runtime reads.
 #
 # -t runs that command under `strace -f`, whose trace goes to OUT/trace, and
 # prints the end of each process that ran a file of the game's directory and
@@ -74,7 +77,7 @@ trap 'exit 143' TERM
 
 usage()
 {
-    echo 'usage: headless.sh [-t] [-s] [-a] ACCOUNT APPID OUT SECONDS GAME [ARG...]' >&2
+    echo 'usage: headless.sh [-t] [-s] [-a] [-e NAME=VALUE]... ACCOUNT APPID OUT SECONDS GAME [ARG...]' >&2
     exit 2
 }
 
@@ -117,10 +120,15 @@ stack()
     echo "none $1"
 }
 
-trace='' start_steam='' applaunch=''
+trace='' start_steam='' applaunch='' environment=''
 while [ $# -gt 0 ]; do
     case $1 in
         -t) trace=1 ;;
+        -e)
+            case $2 in [A-Za-z_]*=*) ;; *) usage ;; esac
+            environment="$environment export $(quote "$2");"
+            shift
+            ;;
         -s) start_steam=1 ;;
         -a) applaunch=1 ;;
         --)
@@ -220,6 +228,7 @@ done > "$out/stack.txt"
     echo "export STEAM_COMPAT_APP_ID=$appid STEAM_COMPAT_CLIENT_INSTALL_PATH=$(quote "$steam")"
     echo "export STEAM_COMPAT_INSTALL_PATH=$(quote "$top") STEAM_COMPAT_LIBRARY_PATHS=$(quote "$steam/steamapps")"
     echo "export STEAM_LINUX_RUNTIME_VERBOSE=1 PRESSURE_VESSEL_VERBOSE=1"
+    [ -z "$environment" ] || echo "$environment"
     echo "export PULSE_SERVER=unix:$work/sound SDL_AUDIODRIVER=pulseaudio"
     if [ -n "$applaunch" ]; then
         printf 'steam -applaunch %s' "$appid"
