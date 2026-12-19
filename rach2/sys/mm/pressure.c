@@ -208,11 +208,10 @@ static uint32_t refuse_count, refuse_held;
 static wait_queue_t throttle_wq, high_wq;
 static volatile uint32_t kswapd_progress;
 
-/* The entries that the rounds in a row, over every batch, that passed
- * frames within memory.low over and gave nothing were let look at
- * (`reclaim_batch`). Under the big lock. The calling thread keeps its own
- * round's state. */
-static uint64_t low_scan;
+/* The rounds of the sources, by any thread, that gave a frame back: each
+ * starts every thread's count of fruitless rounds again (`mem_low_state`,
+ * `reclaim_batch`). Under the big lock. */
+static uint32_t low_epoch;
 static struct mem_low_state boot_low;
 
 /** The calling reclaim's memory.low state, even if its scan sleeps. */
@@ -596,9 +595,7 @@ static uint32_t sources_round(uint32_t want, uint32_t scan, int can_write, uint3
  * twice, as a page an entry reached is judged again before it goes: a round
  * lets the file cache's scan look at `scan` entries and the page lists' at
  * `scan` of the file lists or, while swap takes pages, at half of it on each
- * kind's; the unevictable list is not scanned. The count is of entries and
- * not of rounds, so that kswapd's rounds and direct reclaim's, which look
- * at different numbers, add to one count. */
+ * kind's; the unevictable list is not scanned. */
 static uint64_t protect_scan(uint32_t scan)
 {
     struct lru_counts c;
@@ -655,18 +652,21 @@ static int reclaim_depth_reached(const struct reclaim_depth *d)
  * whole pass gave nothing (mm/vmscan.c, the return of nr_reclaimed before
  * the memcg_low_skipped retry) and kswapd's balance_pgdat never does. A
  * round that gave nothing but passed such frames over, which go to the
- * young end, adds what it was let look at to the count of the fruitless
- * rounds in a row, of this batch and those before it (`low_scan`), until
- * they have looked at every entry of the file cache and the page lists
- * twice (`protect_scan`), so that frames past the protected ones are found
- * first. kswapd, the caller that writes, makes its rounds again until then
- * and gives up; direct reclaim makes one round a batch and, once the count
- * is reached, takes the protected frames, so that while nothing but they
- * are left each of its batches takes them after one round. A round that
- * gives any frame starts the count again and ends its batch, so that
- * protected frames go only while the rest gives nothing. While pages wait
- * for their writes to swap, whose frames go when the writes end, a
- * fruitless round ends the batch with nothing and is not counted, as
+ * young end, adds what it was let look at to the thread's count of its
+ * fruitless rounds, of this batch and those before it (`low->scanned`),
+ * until they have looked at every entry of the file cache and the page
+ * lists twice (`protect_scan`), so that frames past the protected ones are
+ * found first. The count is the thread's own, as Linux's retry follows the
+ * caller's own pass: kswapd's fruitless rounds, which never take protected
+ * frames, do not bring direct reclaim to take them. kswapd, the caller
+ * that writes, makes its rounds again until then and gives up; direct
+ * reclaim makes one round a batch and, once its count is reached, takes the
+ * protected frames, so that while nothing but they are left each of its
+ * batches takes them after one round. A round by any thread that gives a
+ * frame starts every thread's count again (`low_epoch`) and ends its batch,
+ * so that protected frames go only while the rest gives nothing. While
+ * pages wait for their writes to swap, whose frames go when the writes end,
+ * a fruitless round ends the batch with nothing and is not counted, as
  * Linux's reclaim waits on writeback before it turns to memcg_low_reclaim;
  * the choice of a victim waits for those writes too (`mem_balance`).
  */
@@ -681,7 +681,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
         low->passed = 0;
         got = sources_round(want, scan, can_write, written, scanned);
         if (got != 0) {
-            low_scan = 0;
+            low_epoch++;
             return got;
         }
         /* The round marks it through `low_state` (`mem_frame_protected`). */
@@ -695,14 +695,18 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
         if (need == 0) {
             need = protect_scan(scan);
         }
-        low_scan += scan;
+        if (low->epoch != low_epoch) {
+            low->epoch = low_epoch;
+            low->scanned = 0;
+        }
+        low->scanned += scan;
         if (!can_write) {
-            if (low_scan < need) {
+            if (low->scanned < need) {
                 return 0;
             }
             break;
         }
-        if (low_scan >= need) {
+        if (low->scanned >= need) {
             return 0;
         }
         bkl_mem_break();
@@ -716,7 +720,8 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
     return got;
 }
 
-/** Reclaim one batch, preserving a containing round's memory.low state. */
+/** Reclaim one batch, preserving a containing round's memory.low state but
+ * for the thread's count of fruitless rounds, which is the thread's own. */
 static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
                               uint64_t *scanned)
 {
@@ -726,6 +731,8 @@ static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint3
     low->passed = 0;
     low->override = 0;
     got = reclaim_batch_round(low, want, scan, can_write, written, scanned);
+    saved.epoch = low->epoch;
+    saved.scanned = low->scanned;
     *low = saved;
     return got;
 }
