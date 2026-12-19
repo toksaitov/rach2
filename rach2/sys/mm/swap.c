@@ -914,10 +914,18 @@ static int writer_pass(void)
     return w > errors || freed || drops;
 }
 
-/** The writer's thread: passes while they write or free frames, then a
+/**
+ * The writer's thread: passes while they write or free frames, then a
  * wait for a kick or a second, after which it looks again, for frames the
  * reverse map queued without a kick and for writes that failed, so that a
- * disk that refuses every write is asked once a second. */
+ * disk that refuses every write is asked once a second.
+ *
+ * It is marked as inside a call while it passes, as the flusher is
+ * (fs/writeback.c), so that a disk sleeps it for each answer: outside a
+ * call an IDE disk is polled with the processor held, which on one
+ * processor starves the faults whose pages it writes, and a disk that
+ * cannot be polled stops the kernel (`block_request`).
+ */
 static void writer_main(void)
 {
     uint64_t deadline;
@@ -926,8 +934,12 @@ static void writer_main(void)
     current_proc->reclaiming++; /* its requests may take from the reserve */
     for (;;) {
         _kicked = 0;
+        current_proc->in_syscall = 1;
+        sched_mb();
         while (writer_pass() > 0) {
         }
+        current_proc->in_syscall = 0;
+        sched_mb();
         deadline = tick_count() + TICK_HZ;
         current_proc->wakeup_tick = deadline;
         (void)wq_wait_event_idle(&_writer_wq, writer_due, &deadline);
