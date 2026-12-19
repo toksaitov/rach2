@@ -1009,7 +1009,8 @@ static void share_failed(int got)
  * writable when allowed, except that a file with `mkwrite` has a read map
  * it read-only and a store first call `mkwrite`; a private region maps it
  * copy-on-write and copies immediately when resolving a store. ENXIO
- * raises SIGBUS past EOF.
+ * raises SIGBUS past EOF, as does an I/O error. A refused allocation
+ * goes to the OOM path instead.
  *
  * The share of a disk file's pages reads a page from the file the first
  * time, which may sleep, so it runs as `file_fault`'s fill does, with the
@@ -1122,8 +1123,12 @@ static int shared_mkwrite(struct mm *mm, const vma_t *vma, uintptr_t addr)
     }
     vm_file_put(f);
     if (rc < 0 || got != 0) {
-        if (rc > 0 && got == -ENOMEM) {
-            table_refused();
+        if (rc > 0 && current_proc) {
+            if (got == -ENOMEM) {
+                table_refused();
+            } else {
+                current_proc->bus_fault = 1;
+            }
         }
         return rc < 0 ? -1 : 0;
     }
