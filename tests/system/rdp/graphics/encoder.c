@@ -414,16 +414,16 @@ static void check_small(void)
 /**
  * Check the quantizer that a VA path whose driver takes one for each picture
  * chooses for the rate: RDP_SHARP_QP for what fits, six steps coarser for
- * each halving of the bytes left for a change, none coarser than
- * RDP_QPRATE_MAX, and the line's backlog counted until the rate has carried
- * it. A change of 65,536 pixels coded at 30 in 8,192 bytes costs twice that
- * at RDP_SHARP_QP, 16,407 bytes by the steps of 57/64; learned again and
- * again, it is chosen again for the same bytes, and 36 for half of them.
- * What a refinement or a small change cost teaches nothing. A change a frame
- * after another has a frame's share alone, however much of half a second's
- * rate the line has left: at 1 Mbit/s and 30 frames a second 4,369 bytes,
- * which take it to 36; an IDR, or a change once RDP_QPRATE_MOTION_NS has
- * passed or after a refinement, has the rest of the half second.
+ * each halving of the bytes left for a picture, none coarser than
+ * RDP_QPRATE_MAX. A change of 65,536 pixels coded at 30 in 8,192 bytes
+ * costs twice that at RDP_SHARP_QP, 16,407 bytes by the steps of 57/64;
+ * learned again and again, it is chosen again for the same bytes, a frame's
+ * share at 131,072 bit/s and 2 frames a second, and 36 for half of them.
+ * What a refinement or a small change cost teaches nothing. A change has a
+ * frame's share alone however long the line was idle: at 30 frames a second
+ * 546 bytes, which take it to RDP_QPRATE_MAX, and at 1 Mbit/s 4,369, which
+ * take it to 36. An IDR has half a second of the rate less the line's
+ * backlog, counted until the rate has carried it.
  */
 static void check_qprate(void)
 {
@@ -439,26 +439,21 @@ static void check_qprate(void)
     for (i = 0; i < 40; i++) {
         now += 11 * second;
         rdp_qprate_coded(&r, 131072, 30, 65536, 8192, 0, now);
+        rdp_qprate_coded(&r, 131072, 30, 65536, 8192, 1, now);
     }
     now += 11 * second;
-    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == 30);
-    assert(rdp_qprate_pick(&r, 65536, 30, 65536, 0, now) == 36);
+    assert(rdp_qprate_pick(&r, 131072, 2, 65536, 0, now) == 30);
+    assert(rdp_qprate_pick(&r, 65536, 2, 65536, 0, now) == 36);
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == RDP_QPRATE_MAX);
+    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 0, now) == 36);
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 1, now) == 30);
     rdp_qprate_coded(&r, 131072, RDP_SHARP_QP, 0, 500000, 0, now);
     rdp_qprate_coded(&r, 131072, RDP_SHARP_QP, 100, 1000, 0, now);
-    /* The 501,000 bytes just counted leave a frame's share, 546 bytes. */
-    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == RDP_QPRATE_MAX);
+    /* The 501,000 bytes just counted leave an IDR a frame's share. */
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 1, now) == RDP_QPRATE_MAX);
     now += 40 * second;
-    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == 30);
-    rdp_qprate_coded(&r, 131072, 30, 65536, 8192, 0, now);
-    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == RDP_QPRATE_MAX);
-    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now + second / 2) == 30);
-    now += 40 * second;
-    rdp_qprate_coded(&r, 131072, 30, 65536, 8192, 0, now);
-    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 0, now + second / 30) == 36);
-    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 1, now + second / 30) == RDP_SHARP_QP);
-    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 0, now + RDP_QPRATE_MOTION_NS) == RDP_SHARP_QP);
-    rdp_qprate_coded(&r, 131072, RDP_SHARP_QP, 0, 8192, 0, now + second);
-    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 0, now + second + second / 30) == RDP_SHARP_QP);
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 1, now) == 30);
+    assert(rdp_qprate_pick(&r, 1048576, 30, 65536, 1, now) == RDP_SHARP_QP);
 }
 
 /**

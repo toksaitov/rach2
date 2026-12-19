@@ -19,7 +19,6 @@ void rdp_qprate_init(struct rdp_qprate *r)
     r->cost[0] = r->cost[1] = COST_START;
     r->level = 0;
     r->at_ns = 0;
-    r->change_ns = 0;
 }
 
 /**
@@ -47,7 +46,7 @@ int rdp_qprate_pick(const struct rdp_qprate *r, uint32_t bitrate, uint32_t fps, 
     uint64_t bytes = area * r->cost[!!key] / 4096 / 16;
     int qp = RDP_SHARP_QP;
 
-    if (budget < share || (!key && r->change_ns && now_ns - r->change_ns < RDP_QPRATE_MOTION_NS))
+    if (!key || budget < share)
         budget = share;
     /* 57/64 is 2 to the -1/6 within a thousandth. */
     for (; bytes > budget && qp < RDP_QPRATE_MAX; qp++)
@@ -66,8 +65,6 @@ void rdp_qprate_coded(struct rdp_qprate *r, uint32_t bitrate, int qp, uint64_t a
 
     r->level = held(r, bitrate, now_ns) + bytes;
     r->at_ns = now_ns;
-    if (area || key)
-        r->change_ns = now_ns;
     if (area < LEARN_AREA)
         return;
     for (; qp > RDP_SHARP_QP; qp--)
