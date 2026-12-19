@@ -977,7 +977,7 @@ static void pages_release(struct vm_file *f)
 }
 
 static struct pages_file memfd, disk;
-static struct tgroup tg_b;
+static struct tgroup tg_a, tg_b;
 
 /** Give `pf` two pages and map it shared at `at` in B, its only holder,
  * with both pages faulted in. */
@@ -1054,6 +1054,8 @@ static void reap_rows(void)
 int main(int argc, char **argv)
 {
     model_start(NAME);
+    tg_a.threads = &proc_a; /* the frame allocator reads the thread group's exit */
+    proc_a.tg = &tg_a;
     if (argc == 2 && __builtin_strcmp(argv[1], "--lock-only") == 0) {
         lock_rows();
         whole_rows();
