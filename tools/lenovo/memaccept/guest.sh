@@ -1,0 +1,140 @@
+#!/bin/sh
+# guest.sh: a QEMU guest that accept.sh can run cases 2 to 5 against, off the
+# Lenovo: the tree's kernel with the os-real image as its root, a disk whose
+# first partition is an ext2 volume mounted at /data and whose second is a
+# swap area, and SSH on a port of the host.
+#
+#   sh guest.sh up DIR [MEMORY [SWAP [PORT [CPUS]]]]
+#   sh guest.sh down DIR
+#
+# up makes DIR, which must not exist, writes DIR/disk.img, boots the guest
+# with MEMORY MiB (1024 unless given) and a swap area of SWAP MiB (2048),
+# forwards 127.0.0.1:PORT (2222) to its SSH, gives it CPUS processors (4),
+# logs in as root on the serial console with the clone's demo password and
+# starts dropbear, since os-real's init runs no SSH server, mounts /data,
+# turns the swap area on, and returns with the guest running; its console
+# goes to DIR/console.log. down powers the guest off and removes DIR. Build
+# the kernel and the image first with `make ARCH=x86_64 os-real-image`, or
+# ARCH=i686 for that architecture.
+# Under KVM the guest's processor is the host's with an invariant TSC, which
+# the big lock's measurement needs; under TCG its holds read 0. Root logs in
+# with the clone's key, krffs/rach2_demo_ed25519:
+#
+#   sh tools/lenovo/memaccept/accept.sh run -x ping,rdp -c 2,3,4,5 \
+#       -k krffs/rach2_demo_ed25519 -p 2222 127.0.0.1
+
+set -eu
+D=$(cd "$(dirname "$0")" && pwd)
+T=$(cd "$D/../../.." && pwd)
+ARCH=${ARCH:-x86_64}
+KEY=$T/krffs/rach2_demo_ed25519
+
+usage()
+{
+    echo 'usage: guest.sh up DIR [MEMORY [SWAP [PORT [CPUS]]]]' >&2
+    echo '       guest.sh down DIR' >&2
+    exit 2
+}
+
+[ $# -ge 2 ] || usage
+cmd=$1 dir=$2
+port=$(cat "$dir/port" 2> /dev/null || echo "${5:-2222}")
+g() { ssh -i "$KEY" -p "$port" -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1 "$@"; }
+
+if [ "$cmd" = down ]; then
+    [ $# -eq 2 ] || usage
+    g 'sync; poweroff -f' > /dev/null 2>&1 || :
+    pid=$(cat "$dir/qemu.pid" 2> /dev/null || :)
+    i=0
+    while [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null && [ $i -lt 20 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    [ -z "$pid" ] || ! kill -0 "$pid" 2> /dev/null || kill "$pid"
+    for f in reader.pid holder.pid; do
+        p=$(cat "$dir/$f" 2> /dev/null || :)
+        [ -z "$p" ] || kill "$p" 2> /dev/null || :
+    done
+    rm -rf "$dir"
+    echo "guest: down"
+    exit 0
+fi
+
+[ "$cmd" = up ] && [ $# -le 6 ] || usage
+memory=${3:-1024} swap=${4:-2048} port=${5:-2222} cpus=${6:-4}
+case $ARCH in
+    x86_64) qemu=qemu-system-x86_64 build=$T/build/x86_64 ;;
+    i686) qemu=qemu-system-i386 build=$T/build ;;
+    *) usage ;;
+esac
+kernel=$build/rach2/kernel image=$build/images/os-real.krffs
+[ -f "$kernel" ] && [ -f "$image" ] || {
+    echo "guest: no $kernel or $image; build them with make ARCH=$ARCH os-real-image" >&2
+    exit 1
+}
+mkdir "$dir"
+dir=$(cd "$dir" && pwd)
+echo "$port" > "$dir/port"
+chmod 600 "$KEY"
+
+# The disk: an MBR whose first partition, 1 GiB from 1 MiB, holds ext2 and
+# whose second, after it, a swap area that mkswap writes on the host, since
+# the kernel takes no raw write of a partition.
+make -s -C "$T" build/tools/image/mkmbr
+# shellcheck source=SCRIPTDIR/../../setup/e2fsprogs_path.sh
+. "$T/tools/setup/e2fsprogs_path.sh"
+disk=$dir/disk.img
+dd if=/dev/zero of="$disk" bs=1048576 count=0 seek=$((1026 + swap)) 2> /dev/null
+"$T/build/tools/image/mkmbr" --lba "$disk" 2048:2097152:83 2099200:$((swap * 2048)):82
+mke2fs -q -F -t ext2 -b 4096 -E offset=1048576 "$disk" 262144
+mkswap -q -o $((2099200 * 512)) "$disk" $((swap * 1024)) > /dev/null
+
+# The serial port is a pair of FIFOs: what the guest prints is copied to
+# console.log, and a holder keeps the input open between the lines typed.
+mkfifo "$dir/serial.in" "$dir/serial.out"
+accel='-accel tcg -cpu max'
+[ -r /dev/kvm ] && [ -w /dev/kvm ] && accel='-accel kvm -cpu host,invtsc=on'
+# shellcheck disable=SC2086 # accel is two options
+$qemu $accel -m "$memory" -smp "$cpus" -kernel "$kernel" -initrd "$image" \
+    -drive "file=$disk,format=raw,if=ide,index=0,media=disk" \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n0 \
+    -display none -chardev "pipe,id=s0,path=$dir/serial" -serial chardev:s0 \
+    -pidfile "$dir/qemu.pid" -daemonize
+# Neither helper keeps the caller's output open, so that a pipe from up ends.
+cat "$dir/serial.out" > "$dir/console.log" 2> /dev/null < /dev/null &
+echo $! > "$dir/reader.pid"
+sleep 86400 > "$dir/serial.in" 2> /dev/null &
+echo $! > "$dir/holder.pid"
+
+# expect TEXT: wait up to 120 s for TEXT at the console's end.
+expect()
+{
+    i=0
+    until tail -c 200 "$dir/console.log" | tr -d '\r' | grep -q "$1"; do
+        i=$((i + 1))
+        [ $i -lt 240 ] || {
+            echo "guest: no \"$1\" on the console in 120 s; see $dir/console.log" >&2
+            exit 1
+        }
+        sleep 0.5
+    done
+}
+expect 'login: *$'
+printf 'root\r' > "$dir/serial.in"
+expect 'assword: *$'
+printf '%s\r' "$(cat "$T/krffs/rach2_demo_password")" > "$dir/serial.in"
+expect '# *$'
+printf 'mkdir -p /etc/dropbear && /bin/dropbearmulti dropbear -R -p 22\r' > "$dir/serial.in"
+
+i=0
+until g true 2> /dev/null; do
+    i=$((i + 1))
+    [ $i -lt 120 ] || {
+        echo "guest: no SSH in 120 s; see $dir/console.log" >&2
+        exit 1
+    }
+    sleep 1
+done
+g 'mkdir -p /data && mount -t ext2 /dev/disk0p1 /data && mkdir -p /data/trial && swapon /dev/disk0p2 && cat /proc/swaps'
+echo "guest: up on port $port, $memory MiB, $cpus processors, swap $swap MiB, $(echo "$accel" | cut -d' ' -f2)"
