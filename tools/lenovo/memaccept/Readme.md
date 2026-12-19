@@ -76,6 +76,17 @@ Cases 2 to 4 ran again on both architectures at task 6625's kernel: the mileston
 
 On both, `e2fsck -fn` found `/data` clean after the next boot, and `dumpe2fs -h` read its state as clean with no error recorded.
 
+Cases 2 to 4 then ran twice on each architecture at the milestone head fc13754a3, which holds task 6613's merged work, with task 6625's changes on it. Each guest's disk was in `/dev/shm`, since the host's own disk was stalled 12 to 16% of the time. Each run then had its next boot, `e2fsck -fn` and `dumpe2fs -h`; `dumpe2fs` takes no `?offset=`, so it read a sparse copy of the partition.
+
+| Case | x86_64 | i686 |
+|---|---|---|
+| 2 stall | PASS twice: the worker at `oom_score_adj` 500 alone killed, with reason stall, 31.4 and 31.2 s after the touches began. The load that makes progress: no death, at least 6286 pages by each worker in every 5 s | PASS twice: the same at 31.8 and 26.4 s, at least 6340 pages |
+| 3 exhaust | PASS twice: the runaway alone killed in all six rounds, at 1280 to 1792 MiB, with reasons no progress and out of memory with swap full, or stall with 474 to 699 MiB swapped | PASS twice: the same in all six rounds, at 1280 to 1792 MiB, the stall kills with 500 and 641 MiB swapped |
+| 4 data | PASS twice: 76,800 pages checked three times, none bad. The next boot: PASS | PASS twice: the same. The next boot: PASS |
+| SSH probes | 0 of 201 failed, the longest 0.59 s | 0 of 206 failed, the longest 0.94 s |
+
+On both, `e2fsck -fn` found `/data` clean after each next boot, and `dumpe2fs -h` read its state as clean with no error count.
+
 What the cases found in the kernel:
 
 * Case 4 ran the guest out of frames with 780 MB of swap free and no OOM kill; the holder at `oom_score_adj` 1000 lived. The buffer cache then refused ext2 a buffer for a bitmap block. A refused read set the volume's error bit (`ext2: bitmap block 196608 cannot be read`), and the batch drain passed the refusal to `ext2_writeback_error` as -EIO, which made the mount read-only with no log line. Task 6615's comments on GitHub hold the trace and the steps that repeat it; case 4 in this guest repeated it in both of its runs. Task 6617 fixed it: at 59c7406a0 and bfca5084f neither architecture's `/data` went read-only.
