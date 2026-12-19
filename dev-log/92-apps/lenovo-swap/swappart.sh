@@ -7,13 +7,15 @@
 #
 # Runs as root on Debian booted from entry 5, with entries 3, 6 and 7
 # unmounted and no swap on. SWAPPART_DISK names another disk with the same
-# table, a loop device for a rehearsal, and drops the check that / is entry 5. Each step is skipped when an earlier run did it,
-# so a run that stopped may be run again. The table is written once, from a
-# dump of the table as found, which keeps the disk's GUID and every entry's
-# GUID, type and name; only entry 3's size changes and entry 7 is added. The
-# data partition, entry 6, and Debian's, entry 5, are read and never
-# written. Exits 0 when every check at the end holds; stops with a message
-# and changes nothing more when a figure differs from what is written here.
+# table, a loop device for a rehearsal, and drops the check that / is entry 5.
+# Each step is skipped when an earlier run did it, so a run that stopped may
+# be run again. The table is written once, from a dump of the table as found,
+# which keeps the disk's GUID and every entry's GUID, type and name; only
+# entry 3's size changes and entry 7 is added, and only after e2fsck -fn has
+# found entry 3's shrunk file system clean. The data partition, entry 6, and
+# Debian's, entry 5, are read and never written. Exits 0 when every check at
+# the end holds; stops with a message and changes nothing more when a figure
+# differs from what is written here.
 set -eu
 
 DISK=${SWAPPART_DISK:-/dev/sda}
@@ -111,6 +113,12 @@ say "result: ${P}3 has $blocks blocks of $bsize, $((blocks * bsize / 512)) secto
 # ---- the table: entry 3 shortened and entry 7 added ----
 if [ "$p3" = "$P3_OLD" ]; then
     [ -z "$(entry 7 start)" ] || die "entry 7 is used already"
+    # The table is never written over a file system the shrink damaged,
+    # since entry 3 holds the system both boot slots fall back to.
+    say "checking ${P}3 after the shrink"
+    e2fsck -fn "${P}3" > "$STATE/e2fsck-p3-shrunk.txt" 2>&1 ||
+        die "e2fsck -fn ${P}3 found faults after the shrink: $STATE/e2fsck-p3-shrunk.txt; nothing in the table changed: tell the manager"
+    say "result: ${P}3 checks clean at $blocks blocks"
     uuid=$(cat /proc/sys/kernel/random/uuid)
     sed "s|^\(${P}3 : .*size= *\)$P3_OLD,|\1$P3_NEW,|" "$STATE/before.sfdisk" > "$STATE/after.sfdisk"
     printf '%s7 : start=%s, size=%s, type=%s, uuid=%s, name="swap"\n' \
