@@ -552,7 +552,7 @@ static void check_va(void)
     AVCodecContext *decoder = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_H264));
     struct rdp_encoder *encoder = NULL;
     struct rdp_encoded encoded;
-    double coarse, fine;
+    double coarse = 0, fine;
     size_t change, pass;
     int i, qp, rc;
 
@@ -577,9 +577,8 @@ static void check_va(void)
         source.damage[0] = (struct rdp_rect){0, 0, PAGE_W, PAGE_H};
         assert(encoder->ops->encode(encoder, &source, 0, &encoded) == 0);
         assert(encoded.keyframe == (i == 0) && encoded.nstreams == 1);
-        (void)distance(decoder, &encoded, luma);
+        coarse = distance(decoder, &encoded, luma);
     }
-    coarse = distance(decoder, &encoded, luma);
     qp = encoded.qp;
     change = encoded.stream[0].size;
     assert(qp > RDP_SHARP_QP && !encoded.sharp);
