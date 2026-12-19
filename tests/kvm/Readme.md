@@ -107,6 +107,10 @@ The case judges counts: the load reaches its readings with status 0; every probe
     ARCH=i686 RACH2_CASES=machine.stall.capacity tests/run stall
     RACH2_QEMU_ACCEL=kvm ARCH=x86_64 RACH2_CASES=machine.stall.bursts tests/run stall
 
+`machine.stall.usb` is the capacity case with a USB keyboard and a 64 MiB USB stick on qemu-xhci, and `stall.usb=100` on the boot line. The load starts two readers, locked in memory at oom_score_adj -1000: one reads the keyboard's `/dev/input/eventN`, stamped by the monotonic clock, and the other reads the stick, `/dev/disk1`, 64 KiB at a time with O_DIRECT, from its start to its end and again. Once both have their devices the load prints `usb ready keys every 100 ms`, and from then until its status the scenario presses and releases a key every 100 ms through QMP's `input-send-event`, the 36 keys 1 to 0, q to p, a to l and z to m in turn, and prints how many it sent and the longest it sent one past its time. Each press is late by its stamp, less its place in that order times the period; its delay is that lateness less the least lateness of the run, which needs no clock shared with the host. A press that skips places in the order counts them as lost, as QEMU's queue of 16 key events drops presses that a stalled guest has not taken. For the baseline, the start of the workers and the hold, the load prints the presses, those lost, the longest delay at the stamp and at the reader's read, the KiB read from the stick, its longest read and its failed reads, and `/sys/kernel/debug/usb/pump` at the end of the baseline and of the hold, its maxima set back to zero at each one's start. The case judges the capacity case's load, probes and victim, and in place of memory.high and memory.low, which the other two cases judge without the USB load beside them, that presses came in the baseline and the hold and the stick was read in the hold, with no read failing. The delays are printed, not judged.
+
+    RACH2_QEMU_ACCEL=kvm ARCH='i686 x86_64' RACH2_CASES=machine.stall.usb tests/run stall
+
 
 ## Results
 

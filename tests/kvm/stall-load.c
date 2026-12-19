@@ -1,7 +1,9 @@
 /* The stall suite's load (tests/cases/machine.stall.json): six programs that
  * map their libraries and archives and hold heaps, a writer, virtio-gpu and
  * i915 objects and a holder of memory, under memory.low and memory.high,
- * with the kernel's counts of what reclaim did. */
+ * with the kernel's counts of what reclaim did; with `stall.usb=MS`, the
+ * delays of the scenario's key presses on a USB keyboard and the reads of a
+ * USB stick beside it. */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -97,6 +99,27 @@ struct gem_close {
 #define I915_MADV_WILLNEED 0
 #define I915_MADV_DONTNEED 1
 
+/* The phases the USB readers count apart: the baseline, the start of the
+ * workers between it and the hold, and the hold. */
+#define USB_BASELINE 0u
+#define USB_START    1u
+#define USB_HOLD     2u
+#define USB_PHASES   3u
+#define PUMP         "/sys/kernel/debug/usb/pump"
+
+/* The USB keyboard's presses and the USB stick's reads in one phase. A
+ * press's lateness is the time the kernel stamped it, or the reader read
+ * it, less its place in the scenario's order times the period; its delay
+ * is that lateness less the least of the run's. */
+struct usb_phase {
+    unsigned keys;          /* presses read */
+    unsigned lost;          /* places in the order that no press filled */
+    double late, read_late; /* the greatest lateness at the stamp and at the read, s */
+    unsigned long long kib; /* read from the stick */
+    double longest;         /* the longest read, s */
+    unsigned errors;        /* reads that failed */
+};
+
 /* What the workers and the controller share, in a shared anonymous page. */
 struct shared {
     volatile unsigned long touches[PROGRAMS];
@@ -109,6 +132,10 @@ struct shared {
     volatile unsigned holder;         /* pages the holder holds */
     volatile unsigned ready;          /* workers that have made what they hold */
     volatile unsigned go;             /* the holder may begin */
+    volatile unsigned phase;          /* USB_BASELINE, USB_START or USB_HOLD */
+    volatile unsigned usb_ready;      /* USB readers that have found their device */
+    double key_first, read_first;     /* the least of every press's lateness */
+    struct usb_phase usb[USB_PHASES];
 };
 
 struct worker {
@@ -122,6 +149,8 @@ static unsigned nworkers, first_program; /* the programs follow the holder */
 static unsigned long total_pages;        /* MemTotal in pages */
 static unsigned file_pages, heap_pages, dirty_pages;
 static int baseline_s = 10, hold_s = 60, capacity;
+static unsigned usb_period; /* ms between the scenario's key presses, 0 for none */
+static pid_t usb_pids[2];   /* the key reader and the stick reader */
 static struct timespec started;
 
 /** Stop at the first failed step, with what failed. */
@@ -659,6 +688,14 @@ static void cleanup(void)
             workers[i].pid = 0;
         }
     }
+    for (i = 0; i < 2; i++) {
+        if (usb_pids[i] > 0) {
+            kill(usb_pids[i], SIGKILL);
+            while (waitpid(usb_pids[i], NULL, 0) < 0 && errno == EINTR) {
+            }
+            usb_pids[i] = 0;
+        }
+    }
 }
 
 /** Reap the workers that have died and record each with its signal: a kill
@@ -718,6 +755,8 @@ static void settings(void)
             hold_s = atoi(word + 11);
         } else if (strcmp(word, "stall.mode=capacity") == 0) {
             capacity = 1;
+        } else if (strncmp(word, "stall.usb=", 10) == 0) {
+            usb_period = (unsigned)atoi(word + 10);
         }
     }
     fclose(fp);
@@ -934,6 +973,219 @@ static void results(void)
     record("result: bursts %lu", shared->bursts);
 }
 
+/* The keys stall_scenario.c presses in turn, by Linux's codes: 1 to 0, q to
+ * p, a to l and z to m, the order of its qcodes. */
+static const unsigned char key_codes[] = {2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 16, 17,
+                                          18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33,
+                                          34, 35, 36, 37, 38, 44, 45, 46, 47, 48, 49, 50};
+#define KEYS ((unsigned)sizeof(key_codes))
+
+/* Linux's struct input_event as this program's ABI reads it, and the event
+ * device's calls the key reader makes. */
+struct key_event {
+    unsigned long sec, usec;
+    unsigned short type, code;
+    int value;
+};
+#define EVIOCGID_      _IOR('E', 0x02, unsigned short[4])
+#define EVIOCGBIT_KEY  _IOC(_IOC_READ, 'E', 0x21, 96)
+#define EVIOCSCLOCKID_ _IOW('E', 0xa0, int)
+#define BUS_USB_       0x03
+#define EV_KEY_        1
+
+/** Open the event device of the USB keyboard, its records stamped by the
+ * monotonic clock: the first /dev/input/eventN on the USB bus that has the
+ * key 1. Wait up to 30 s for the keyboard to come. */
+static int keyboard(void)
+{
+    unsigned char bits[96];
+    unsigned short id[4];
+    char path[32];
+    int fd, n, tries, clock = CLOCK_MONOTONIC;
+
+    for (tries = 0; tries < 300; tries++) {
+        for (n = 0; n < 32; n++) {
+            snprintf(path, sizeof(path), "/dev/input/event%d", n);
+            fd = open(path, O_RDONLY);
+            if (fd < 0) {
+                continue;
+            }
+            memset(bits, 0, sizeof(bits));
+            if (ioctl(fd, EVIOCGID_, id) == 0 && id[0] == BUS_USB_ &&
+                ioctl(fd, EVIOCGBIT_KEY, bits) >= 0 &&
+                (bits[key_codes[0] / 8] >> key_codes[0] % 8 & 1)) {
+                check(ioctl(fd, EVIOCSCLOCKID_, &clock) == 0, "EVIOCSCLOCKID");
+                return fd;
+            }
+            close(fd);
+        }
+        pause_ms(100);
+    }
+    errno = ENODEV;
+    check(0, "a USB keyboard");
+    return -1;
+}
+
+/** The place of key `code` in key_codes, or -1 for another key. */
+static int key_place(unsigned code)
+{
+    unsigned i;
+
+    for (i = 0; i < KEYS; i++) {
+        if (key_codes[i] == code) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/** The phase whose figures a USB reader adds to now. */
+static struct usb_phase *phase_figures(void)
+{
+    unsigned phase = shared->phase;
+
+    return &shared->usb[phase < USB_PHASES ? phase : USB_HOLD];
+}
+
+/** The key reader: take each press of the scenario's keys, which come one
+ * every `period` ms in key_codes's order, and count its lateness against its
+ * place in the order. A press that skips places counts them as lost and
+ * takes the place it names, so that a run of lost presses shorter than the
+ * order leaves the count in step. */
+static void keys(unsigned period)
+{
+    struct key_event ev;
+    struct usb_phase *ph;
+    unsigned long place = 0; /* the press's place in the scenario's order */
+    unsigned skip;
+    int fd = keyboard(), first = 1, at;
+    double late, read_late;
+
+    (void)__sync_fetch_and_add(&shared->usb_ready, 1u);
+    for (;;) {
+        check(read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev), "read a key");
+        if (ev.type != EV_KEY_ || ev.value != 1 || (at = key_place(ev.code)) < 0) {
+            continue;
+        }
+        skip = first ? 0u : ((unsigned)at + KEYS - (unsigned)((place + 1u) % KEYS)) % KEYS;
+        place = first ? (unsigned long)at : place + 1u + skip;
+        late = (double)ev.sec + (double)ev.usec / 1e6 - (double)place * period / 1e3;
+        read_late = now() - (double)place * period / 1e3;
+        if (first || late < shared->key_first) {
+            shared->key_first = late;
+        }
+        if (first || read_late < shared->read_first) {
+            shared->read_first = read_late;
+        }
+        ph = phase_figures();
+        if (ph->keys == 0 || late > ph->late) {
+            ph->late = late;
+        }
+        if (ph->keys == 0 || read_late > ph->read_late) {
+            ph->read_late = read_late;
+        }
+        ph->keys++;
+        ph->lost += skip;
+        first = 0;
+    }
+}
+
+/** The stick reader: read the USB stick, /dev/disk1 beside the data disk,
+ * around the cache with O_DIRECT, 64 KiB a read from its start to its end
+ * and again, timing each read. Wait up to 30 s for the stick to come. */
+static void stick(unsigned index)
+{
+    unsigned char *buf =
+        mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct usb_phase *ph;
+    off_t at = 0;
+    ssize_t n;
+    double t;
+    int fd = -1, tries;
+
+    (void)index;
+    check(buf != MAP_FAILED, "the stick's buffer");
+    for (tries = 0; fd < 0 && tries < 300; tries++) {
+        fd = open("/dev/disk1", O_RDONLY | O_DIRECT);
+        if (fd < 0) {
+            pause_ms(100);
+        }
+    }
+    check(fd >= 0, "/dev/disk1");
+    (void)__sync_fetch_and_add(&shared->usb_ready, 1u);
+    for (;;) {
+        t = now();
+        n = pread(fd, buf, 65536, at);
+        t = now() - t;
+        ph = phase_figures();
+        if (n < 0) {
+            ph->errors++;
+            pause_ms(100);
+            continue;
+        }
+        at = n == 0 ? 0 : at + n;
+        ph->kib += (unsigned long long)n / 1024u;
+        ph->longest = t > ph->longest ? t : ph->longest;
+    }
+}
+
+/** Start the USB readers, each locked in memory so that reclaim does not
+ * slow its own reads, wait until both have their device, and tell the
+ * scenario to press a key every `usb_period` ms. */
+static void usb_start(void)
+{
+    void (*const body[2])(unsigned) = {keys, stick};
+    unsigned i, waited;
+
+    for (i = 0; i < 2; i++) {
+        usb_pids[i] = fork();
+        check(usb_pids[i] >= 0, "fork a USB reader");
+        if (usb_pids[i] == 0) {
+            (void)mlockall(MCL_CURRENT | MCL_FUTURE);
+            body[i](usb_period);
+            _exit(0);
+        }
+    }
+    for (waited = 0; shared->usb_ready < 2u; waited++) {
+        for (i = 0; i < 2; i++) {
+            if (waitpid(usb_pids[i], NULL, WNOHANG) == usb_pids[i]) {
+                usb_pids[i] = 0;
+                record("a USB reader died before it was ready");
+                exit(1);
+            }
+        }
+        errno = ETIMEDOUT;
+        check(waited < 400u, "the USB readers' devices");
+        pause_ms(100);
+    }
+    record("usb ready keys every %u ms", usb_period);
+}
+
+/** Stop the USB readers and record each phase's presses and reads: the
+ * longest delay of a press at its stamp and at its read, and the longest
+ * read of the stick. */
+static void usb_results(void)
+{
+    static const char *const names[USB_PHASES] = {"baseline", "start", "hold"};
+    const struct usb_phase *ph;
+    unsigned i;
+
+    for (i = 0; i < 2; i++) {
+        kill(usb_pids[i], SIGKILL);
+        while (waitpid(usb_pids[i], NULL, 0) < 0 && errno == EINTR) {
+        }
+        usb_pids[i] = 0;
+    }
+    for (i = 0; i < USB_PHASES; i++) {
+        ph = &shared->usb[i];
+        record("usb %s keys %u lost %u longest %.1f ms read %.1f ms; stick %llu KiB longest %.1f "
+               "ms errors %u",
+               names[i], ph->keys, ph->lost, ph->keys ? (ph->late - shared->key_first) * 1e3 : 0.0,
+               ph->keys ? (ph->read_late - shared->read_first) * 1e3 : 0.0, ph->kib,
+               ph->longest * 1e3, ph->errors);
+    }
+}
+
 /** Make the files and groups and start the workers: the holder, which
  * waits for the go, the programs, the graphics workers and the writer. */
 static void begin(void)
@@ -985,14 +1237,30 @@ static int run(void)
     signal(SIGPIPE, SIG_IGN);
     record("memory %lu MiB, mode %s, baseline %d s, hold %d s", total_pages / 256u,
            capacity ? "capacity" : "bursts", baseline_s, hold_s);
+    if (usb_period != 0) {
+        usb_start();
+        (void)put(PUMP, "0\n");
+    }
     sample("baseline", baseline_s);
     show("/proc/stat", "bkl_", "baseline");
+    if (usb_period != 0) {
+        show(PUMP, NULL, "baseline");
+    }
+    shared->phase = USB_START;
     begin();
     snapshot(0);
     show("/proc/pressure/memory", NULL, "start");
+    if (usb_period != 0) {
+        (void)put(PUMP, "0\n");
+    }
+    shared->phase = USB_HOLD;
     shared->go = 1;
     sample("hold", hold_s);
     record("phase readings at %.1f s", now());
+    if (usb_period != 0) {
+        show(PUMP, NULL, "hold");
+        usb_results();
+    }
     snapshot(1);
     show("/proc/pressure/memory", NULL, "end");
     show("/proc/pressure/io", NULL, "end");
