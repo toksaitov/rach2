@@ -24,6 +24,7 @@
 #include "pagecache.h"
 #include "paging.h"
 #include "regions.h"
+#include "swap.h"
 
 /* The interrupt depth while no process is current, as at boot. While one is,
  * the depth is kept in its record instead: a handler that switches to another
@@ -324,11 +325,12 @@ int mem_oom_adjust(struct process *p, int value)
     return 0;
 }
 
-/** Linux 6.12's badness in pages. There are no swap entries. */
+/** Linux 6.12's badness in pages: the resident pages, the swap entries and
+ * the page tables. */
 static int64_t oom_badness(const process_t *p, size_t total)
 {
     struct mm *mm = p->mm;
-    unsigned long pages = mm_resident(mm) + mmu_user_table_pages(mm->dir);
+    unsigned long pages = mm_resident(mm) + mm_swapents(mm) + mmu_user_table_pages(mm->dir);
 
     return (int64_t)pages + (int64_t)p->tg->oom_score_adj * (int64_t)(total / 1000u);
 }
@@ -640,7 +642,8 @@ void mem_oom_fault(void)
     }
     if (!(charge_ops && charge_ops->oom()) && paging_frames_exhausted()) {
         mem_reclaim();
-        if (paging_frames_exhausted()) {
+        /* Pages on their way to swap free frames once written. */
+        if (paging_frames_exhausted() && !swap_writeback_wait()) {
             (void)mem_oom_kill_in(NULL, NULL, NULL);
         }
     }

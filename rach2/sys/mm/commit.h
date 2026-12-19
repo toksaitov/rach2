@@ -22,8 +22,8 @@ struct vm_space;
 extern int vm_overcommit_memory;
 
 /** CommitLimit, in pages: vm.overcommit_kbytes when it is not 0, and
- * otherwise vm.overcommit_ratio percent of managed memory, with the swap's
- * pages added, of which there are none. */
+ * otherwise vm.overcommit_ratio percent of managed memory, with the pages
+ * of the swap areas on added (`swap_total_pages`). */
 uintptr_t commit_limit(void);
 
 /**

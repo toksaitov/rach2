@@ -59,8 +59,10 @@ void mem_start(void);
 
 /** Handle a refused user fault, with the big lock held and no other lock:
  * a fault a group's memory.max refused ends a victim inside the group
- * (`mem_charge_ops`), another reclaims and ends a victim anywhere. The
- * instruction can retry after reclaim or while a victim exits. */
+ * (`mem_charge_ops`), another reclaims, waits while pages are being written
+ * to swap (`swap_writeback_wait`), and ends a victim anywhere when that
+ * gave nothing back. The instruction can retry after reclaim, while the
+ * writes go on, or while a victim exits. */
 void mem_oom_fault(void);
 
 /** Frames the caches together aim to hold at most while memory is short, a
