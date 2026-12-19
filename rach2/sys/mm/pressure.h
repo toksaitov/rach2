@@ -124,10 +124,11 @@ size_t mem_wmark_high(void);
  * Fedora's limit of 50% for 20 s: once memory's full pressure over ten
  * seconds (`psi_mem_full_avg10`) has stood at 50% or more for 20 s, with
  * the free count under the low watermark at some tick of every second and
- * the working set read back meanwhile (workingset_activate_anon and _file,
- * `lru_counts`), a 256th of memory every 20 s at least, a victim is due,
- * and kswapd or the next caller of `mem_balance` ends it. The big lock is
- * held.
+ * the working set thrown out meanwhile, read back (workingset_activate_anon
+ * and _file, `lru_counts`) at a 256th of memory every 20 s at least or left
+ * with the free count under the min watermark at every second's reading, a
+ * victim is due, and kswapd or the next caller of `mem_balance` ends it.
+ * The big lock is held.
  */
 void mem_tick(void);
 

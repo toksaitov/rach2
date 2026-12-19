@@ -110,11 +110,14 @@ static struct mm *oom_spaces;
 /* The rule of a sustained stall (`stall_note`), systemd-oomd's limit on a
  * unit's memory pressure as Fedora sets it: memory's full pressure over ten
  * seconds at STALL_FULL_PCT per cent or more for STALL_TICKS, read once a
- * second, with the working set read back meanwhile at a STALL_REFAULT_PART
- * of memory every STALL_TICKS at least. A burst that gives its memory back
- * does not last that long, a load that writes its memory out once and
- * goes on reads none of it back, and a working set that no longer fits,
- * whose pages reclaim evicts and the faults read straight back, does both. */
+ * second, with the working set thrown out meanwhile: read back at a
+ * STALL_REFAULT_PART of memory every STALL_TICKS at least, or left with no
+ * frame to come back to, the free count under the min watermark at every
+ * reading. A burst that gives its memory back does not last that long, a
+ * load that writes its memory out once and goes on reads none of it back
+ * and keeps the count above the min watermark, and a working set that no
+ * longer fits, whose pages reclaim evicts and the faults read straight
+ * back or wait for frames that reclaim gives a few at a time, does both. */
 #define STALL_FULL_PCT     50u
 #define STALL_TICKS        (20u * TICK_HZ)
 #define STALL_REFAULT_PART 256u
@@ -158,13 +161,15 @@ static uint64_t scanned_direct, scanned_kswapd, throttles;
 /* The rule of a sustained stall (`stall_note`): the tick of its last
  * reading of the pressure, and whether a tick since found the free count
  * under the low watermark; whether the pressure and the free count have
- * held since the tick `stall_since_tick`, and the working set read back by
- * then; what the reading that made a victim due found, for the log; and
- * whether one is due. Under the big lock. */
+ * held since the tick `stall_since_tick`, the working set read back by
+ * then, and whether every reading since found the count under the min
+ * watermark; what the reading that made a victim due found, for the log;
+ * and whether one is due. Under the big lock. */
 static uint64_t stall_read_at, stall_since_tick, stall_base;
-static int stall_short, stall_held;
+static int stall_short, stall_held, stall_starved;
 static uint32_t due_full, due_ticks;
 static uint64_t due_refaults;
+static int due_starved;
 static volatile int stall_due;
 
 /* The refusals logged in the window that began at `refuse_start`, and
@@ -940,8 +945,13 @@ static void short_note(size_t free)
  * stalled unit's own pressure counts it, whatever the other processors
  * ran: the machine's figure, which weighs each processor's share, stays at
  * half or under on two processors while kswapd waits for the big lock
- * beside a thread that stalls throughout. A victim due wakes kswapd,
- * whatever its failures, to end it (`stall_act`).
+ * beside a thread that stalls throughout. The free count under the min
+ * watermark at every reading stands for the working set thrown out though
+ * none of it is read back: the faults that would read it wait for frames,
+ * and the few that reclaim gives each second end every row of direct
+ * reclaims without progress before it is long enough to choose a victim
+ * (`direct_reclaim`). A victim due wakes kswapd, whatever its failures, to
+ * end it (`stall_act`).
  */
 static void stall_note(size_t free)
 {
@@ -969,16 +979,22 @@ static void stall_note(size_t free)
         stall_held = 1;
         stall_since_tick = now;
         stall_base = read;
+        stall_starved = free < wmark_min;
         return;
     }
+    if (free >= wmark_min) {
+        stall_starved = 0;
+    }
     part = frame_total_count() / STALL_REFAULT_PART;
-    if (stall_due || now - stall_since_tick < STALL_TICKS || read == stall_base ||
-        (read - stall_base) * STALL_TICKS < part * (now - stall_since_tick)) {
+    if (stall_due || now - stall_since_tick < STALL_TICKS ||
+        (!stall_starved && (read == stall_base ||
+                            (read - stall_base) * STALL_TICKS < part * (now - stall_since_tick)))) {
         return;
     }
     due_full = full;
     due_ticks = (uint32_t)(now - stall_since_tick);
     due_refaults = read - stall_base;
+    due_starved = stall_starved;
     stall_due = 1;
     if (kswapd) {
         kswapd_woken = 1;
@@ -1016,9 +1032,10 @@ static void stall_act(void)
     if (stall_due && !mem_oom_dying_in(NULL, NULL)) {
         klog(KLOG_WARN, "memory",
              "oom: stall: full %d%% over 10 s, held %d s, %lu pages of the working set read "
-             "back, %ld frames free under the low mark %ld",
+             "back, %ld frames free under the %s mark %ld",
              (int)due_full, (int)(due_ticks / TICK_HZ), (unsigned long)due_refaults,
-             (long)frame_free_count(), (long)wmark_low);
+             (long)frame_free_count(), due_starved ? "min" : "low",
+             (long)(due_starved ? wmark_min : wmark_low));
         if (mem_oom_kill_in(OOM_STALL, NULL, NULL, NULL) == 0) {
             klog(KLOG_WARN, "memory", "oom: stall: no process may be ended");
         }
