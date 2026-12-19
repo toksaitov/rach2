@@ -35,6 +35,10 @@
  * looks for. A swap file's volume is unmounted before it is read, and the
  * search counts the whole volume.
  *
+ * The check turns zswap off while it runs and back on after, when it was
+ * on, so that every page goes to the area and not to the pool of compressed
+ * pages, which keeps them in memory.
+ *
  * It prints the time each fill and read took, and the rate at which pages
  * went to swap and came back, for the record; the kernel's log has the
  * cipher's own speed, in the line of `swap: crypt:`. It prints
@@ -72,6 +76,7 @@
 #define MARK          0x31746d6b4d434253ull /* "SBCMkmt1" */
 #define CGROUP_ROOT   "/sys/fs/cgroup"
 #define GROUP         CGROUP_ROOT "/swapcryptmusl"
+#define ZSWAP_ENABLED "/sys/module/zswap/parameters/enabled"
 
 /* The failed checks. */
 static int failures;
@@ -637,8 +642,60 @@ static void group_rows(unsigned long mib, const char *path)
     unlink(path);
 }
 
+/**
+ * Turn zswap off, so that every page reclaim swaps reaches the area. 1 when
+ * it was on and is now off, for zswap_restore; 0 when it was off or the
+ * kernel has none; -1, with the failure recorded, when it stays on.
+ */
+static int zswap_off(void)
+{
+    char text[8] = "";
+    char why[160];
+    int fd = open(ZSWAP_ENABLED, O_RDONLY);
+
+    if (fd < 0) {
+        return 0;
+    }
+    if (read(fd, text, sizeof(text) - 1) < 0) {
+        text[0] = '\0';
+    }
+    close(fd);
+    if (text[0] != 'Y') {
+        return 0;
+    }
+    if (put(ZSWAP_ENABLED, "N") != 0) {
+        snprintf(why, sizeof(why), "turning zswap off: errno %d", errno);
+        miss(why);
+        return -1;
+    }
+    return 1;
+}
+
+/** Turn zswap on again after zswap_off turned it off. */
+static void zswap_restore(void)
+{
+    char why[160];
+
+    if (put(ZSWAP_ENABLED, "Y") != 0) {
+        snprintf(why, sizeof(why), "turning zswap on again: errno %d", errno);
+        miss(why);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    int zswap;
+
+    if (argc < 2 || argc > 4 ||
+        (argc == 4 && (strcmp(argv[1], "-c") != 0 || strtoul(argv[2], NULL, 10) < 8))) {
+        fprintf(stderr, "usage: swapcryptmusl DEVICE [EXT2DEVICE]\n"
+                        "       swapcryptmusl -c MIB AREA\n");
+        return 2;
+    }
+    zswap = zswap_off();
+    if (zswap < 0) {
+        return 1;
+    }
     if (argc == 4 && strcmp(argv[1], "-c") == 0 && strtoul(argv[2], NULL, 10) >= 8) {
         group_rows(strtoul(argv[2], NULL, 10), argv[3]);
     } else if (argc == 2 || argc == 3) {
@@ -648,10 +705,9 @@ int main(int argc, char **argv)
         if (argc > 2) {
             file_rows(argv[2]);
         }
-    } else {
-        fprintf(stderr, "usage: swapcryptmusl DEVICE [EXT2DEVICE]\n"
-                        "       swapcryptmusl -c MIB AREA\n");
-        return 2;
+    }
+    if (zswap > 0) {
+        zswap_restore();
     }
     if (failures != 0) {
         return 1;
