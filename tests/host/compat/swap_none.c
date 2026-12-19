@@ -1,6 +1,7 @@
 /* Swap for a host test (mm/swap.h, mm/swapfile.h) that has no swap area:
  * no entry ever names a slot, no slot is taken, and swapon is refused. */
 #include "../../../rach2/sys/lib/kerrno.h"
+#include "../../../rach2/sys/mm/rmap.h"
 #include "../../../rach2/sys/mm/swap.h"
 #include "../../../rach2/sys/mm/swapfile.h"
 
@@ -80,6 +81,14 @@ int swap_take(swap_slot_t s, uintptr_t phys)
     (void)s;
     (void)phys;
     return 1;
+}
+
+/** Put a frame in the cache under a new slot: kept, there being no area. */
+int swap_cache_add(uintptr_t phys, swap_slot_t *s)
+{
+    (void)phys;
+    (void)s;
+    return RMAP_KEEP;
 }
 
 /** Whether the cache gave up a frame: it holds none. */
