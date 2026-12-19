@@ -979,6 +979,27 @@ static int share_unlocked(struct mm *mm, struct vm_file *f, uint32_t pgoff, uint
 }
 
 /**
+ * Mark the fault whose share of a file page gave `got` for the handler:
+ * SIGBUS past EOF (-ENXIO), and out of memory for -ENOMEM or any error while
+ * the free count is under the min watermark, since the buffer cache reports
+ * its shortage as -EIO, as Linux's filemap_fault answers a failed
+ * allocation with VM_FAULT_OOM, so that the handler makes room and the
+ * access runs again (`mem_oom_fault`) instead of raising SIGSEGV.
+ */
+static void share_failed(int got)
+{
+    if (got >= 0 || !current_proc) {
+        return;
+    }
+    if (got == -ENXIO) {
+        current_proc->bus_fault = 1;
+    } else if (got == -ENOMEM || frame_free_count() < mem_wmark_min() ||
+               paging_frames_exhausted()) {
+        table_refused();
+    }
+}
+
+/**
  * Borrow a resident file or shared-memory page. A shared region maps it
  * writable when allowed, except that a file with `mkwrite` has a read map
  * it read-only and a store first call `mkwrite`; a private region maps it
@@ -1026,8 +1047,8 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
         rc = -1;
     }
     vm_file_put(f);
-    if (rc == 1 && got == -ENXIO && current_proc) {
-        current_proc->bus_fault = 1;
+    if (rc == 1) {
+        share_failed(got);
     }
     if (got < 0) {
         return rc < 0 ? -1 : 0;
