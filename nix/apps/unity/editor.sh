@@ -3,7 +3,8 @@
 # its own that no screen shows, drawn on a GPU's render node, and keep the
 # editor's log, pictures of that desktop and what drew it.
 #
-#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
+#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H | -h] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
+#   sh -s -- -x OUT COMMAND [ARG...] < editor.sh
 #
 # Run as root on the machine. ACCOUNT is the account, numbered 1000 or above,
 # whose project and Unity it is. PROJECT is the project's directory, which
@@ -15,18 +16,25 @@
 # given, or `pixman` for a desktop drawn by the processor. EDITOR is the
 # editor's program; without it, the version that the project's
 # ProjectVersion.txt names is looked for where the Hub installs editors, in
-# ~/Unity/Hub/Editor and the directory the Hub's secondaryInstallPath.json
-# names. WxH is the desktop's size, 1920x1080 unless given. -r gives the
+# ~/Unity/Hub/Editor and the directory that the Hub's secondaryInstallPath.json
+# names, Hub 4's in unityhub/ of the configuration directory or Hub 3's in
+# UnityHub/. WxH is the desktop's size, 1920x1080 unless given. -r gives the
 # editor the configuration and cache directories of a remote desktop's
 # session, ~/.config/rdp-xfce and ~/.cache/rdp-xfce (nix/rdp-server/xfce.nix),
 # where a Unity started by remote desktop keeps its settings and licence, in
 # place of ~/.config and ~/.cache. -H starts Unity Hub on the desktop first,
-# when no Hub of the account runs, gives it 30 s, and stops it afterwards. -e
-# puts NAME=VALUE in the editor's environment. -a adds ARG to the editor's
+# when no Hub of the account runs, gives it 30 s, and stops it afterwards. -h
+# has the Hub open the project in place of the run, as its user opens it from
+# the Hub's list: the run starts `unityhub --projectPath PROJECT`, which must
+# find the project in the Hub's registry and no Hub of the account running,
+# and the Hub starts the editor with its own options and the project's
+# command-line arguments. -e puts NAME=VALUE in the editor's environment, or
+# with -h the Hub's, which the editor inherits. -a adds ARG to the editor's
 # command line, after its own options, as `-a -force-vulkan` has it draw
-# with Vulkan in place of OpenGL. -c closes each window titled TITLE as it
-# opens, such as a New Scene dialog that the project's saved layout opens
-# over the Scene view; nobody is at the desktop to close it.
+# with Vulkan in place of OpenGL; with -h the project's arguments in the Hub
+# do that. -c closes each window titled TITLE as it opens, such as a New Scene
+# dialog that the project's saved layout opens over the Scene view; nobody is
+# at the desktop to close it.
 #
 # The desktop is labwc's headless output with Xwayland, as a remote session's
 # is: wlroots draws with GLES2 on NODE, Xwayland gets glamor on it, and the
@@ -38,9 +46,18 @@
 # that nothing reaches the speakers. It is started as
 # `EDITOR -projectPath PROJECT -logFile OUT/Editor.log ARG...`, so that the
 # account's own Editor.log and Editor-prev.log stay as they are; the home and
-# the project are written only by Unity itself.
+# the project are written only by Unity itself. With -h the editor writes the
+# account's own Editor.log, as the Hub has it, and the run copies it to OUT.
 #
-# OUT gets `Editor.log`; `editor.out`, what the editor printed; `glxinfo.txt`,
+# -x runs COMMAND as the account on the running desktop of OUT, with its
+# DISPLAY, WAYLAND_DISPLAY, runtime directory and D-Bus, and LIBX11 and
+# LIBXTST set for nix/apps/rider/xtest.py, which presses keys and clicks
+# there, such as Ctrl+P for the editor's Play mode.
+#
+# OUT gets `Editor.log`; `editor.out`, what the editor printed, or with -h
+# what the Hub printed; `cmdline.txt`, with -h the editor's command line as
+# the Hub gave it; `env`, the desktop's variables for -x, while the run
+# lasts; `glxinfo.txt`,
 # `glxinfo -B` through the desktop's X; `renderer.txt`, the log's lines that
 # name the renderer, OpenGL's or Vulkan's device and driver; `licence.txt`, its
 # lines on the licence and sign-in; `nodes.txt`, the files under /dev/dri that
@@ -52,10 +69,13 @@
 # that was not there at the start, is its owner connecting: the run is stopped
 # at once and leaves the machine to them. The status is 0 when the editor ran
 # for SECONDS and was then stopped, the editor's own when it ended sooner, 3
-# when the account's owner connected, 1 when the run could not start and 2 for
-# a wrong usage. The scratch directory and every process of the run, the
-# editor's licensing client, import workers and shader compilers among them,
-# are removed on every exit, and the editor dumps no core.
+# when the account's owner connected, 1 when the run could not start, and with
+# -h also when the Hub started no editor within 180 s or the editor ended
+# sooner, whose status only the Hub sees, and 2 for a wrong usage. The scratch
+# directory and every process of the run, the editor's licensing client,
+# import workers and shader compilers among them, and with -H or -h the Hub's
+# processes that the run started, are removed on every exit, and the editor
+# dumps no core.
 
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
 work=''
@@ -93,20 +113,27 @@ pids()
     done
 }
 
-# sweep PATH: end the processes that pids PATH lists, by TERM and after 30 s
-# by KILL.
+# left PATH [KEEP]: the processes that pids PATH lists, but those in KEEP, a
+# list of pids one a line.
+left()
+{
+    pids "$1" | grep -v -x -F -e "${2:-}"
+}
+
+# sweep PATH [KEEP]: end the processes that left PATH KEEP lists, by TERM and
+# after 30 s by KILL.
 sweep()
 {
-    p=$(pids "$1")
+    p=$(left "$1" "${2:-}")
     [ -n "$p" ] || return 0
     # shellcheck disable=SC2086 # p is a list of pids
     kill -TERM $p 2> /dev/null
     i=0
-    while [ -n "$(pids "$1")" ] && [ $i -lt 30 ]; do
+    while [ -n "$(left "$1" "${2:-}")" ] && [ $i -lt 30 ]; do
         i=$((i + 1))
         sleep 1
     done
-    p=$(pids "$1")
+    p=$(left "$1" "${2:-}")
     # shellcheck disable=SC2086 # p is a list of pids
     [ -z "$p" ] || kill -KILL $p 2> /dev/null
 }
@@ -124,7 +151,8 @@ cleanup()
         kill "$pulse" 2> /dev/null
         wait "$pulse" 2> /dev/null
     fi
-    [ -z "${hub_up:-}" ] || sweep '/usr/lib/unityhub/unityhub'
+    [ -z "${hub_up:-}" ] || sweep '/usr/lib/unityhub/' "$hub_before"
+    [ -z "${out:-}" ] || rm -f "$out/env"
     [ -z "$work" ] || rm -rf "$work"
 }
 trap cleanup EXIT
@@ -134,8 +162,18 @@ trap 'exit 143' TERM
 
 usage()
 {
-    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS' >&2
+    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H | -h] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS' >&2
+    echo '       editor.sh -x OUT COMMAND [ARG...]' >&2
     exit 2
+}
+
+# library PATTERN: the first 64-bit library that the glob PATTERN finds in the
+# store, for xtest.py, since the store holds i686 builds of the same names.
+library()
+{
+    for f in $1; do
+        [ "$(od -An -tx1 -j4 -N1 "$f" 2> /dev/null | tr -d ' ')" = 02 ] && echo "$f" && return
+    done
 }
 
 # quote WORD: WORD as one word of sh.
@@ -153,7 +191,19 @@ remote_sessions()
         done
 }
 
-node=/dev/dri/renderD128 editor='' size=1920x1080 remote='' hub='' environment='' rules='' arguments=''
+# -x: COMMAND as OUT's account on OUT's running desktop.
+if [ "${1:-}" = -x ]; then
+    [ $# -ge 3 ] || usage
+    [ -s "$2/env" ] || fail "no desktop runs for $2"
+    owner=$(stat -c %U "$2") || exit 1
+    env=$2/env
+    shift 2
+    # shellcheck disable=SC2046 # env holds NAME=VALUE words without spaces
+    exec runuser -u "$owner" -- env -i HOME="$(getent passwd "$owner" | cut -d: -f6)" \
+        PATH="$PATH" $(cat "$env") "$@"
+fi
+
+node=/dev/dri/renderD128 editor='' size=1920x1080 remote='' hub='' opens='' environment='' rules='' arguments=''
 while [ $# -gt 0 ]; do
     case $1 in
         -n | -u | -g | -e | -a | -c) [ $# -ge 2 ] || usage ;;
@@ -188,6 +238,7 @@ while [ $# -gt 0 ]; do
             ;;
         -r) remote=1 ;;
         -H) hub=1 ;;
+        -h) opens=1 ;;
         --)
             shift
             break
@@ -198,6 +249,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ $# -eq 4 ] || usage
+[ -z "$opens" ] || [ -z "$hub$arguments" ] || usage
 account=$1 project=$2 out=$3 seconds=$4
 case $seconds in '' | *[!0-9]*) usage ;; esac
 [ "$(id -u)" -eq 0 ] || fail "run as root"
@@ -214,6 +266,7 @@ if [ -z "$editor" ]; then
     version=$(sed -n 's/^m_EditorVersion: *//p' "$project/ProjectSettings/ProjectVersion.txt" 2> /dev/null | tr -d '\r')
     [ -n "$version" ] || fail "$project/ProjectSettings/ProjectVersion.txt names no editor version"
     for dir in "$home/Unity/Hub/Editor" \
+        "$(sed 's/^"//; s/"$//; s,\\/,/,g' "$config/unityhub/secondaryInstallPath.json" 2> /dev/null)" \
         "$(sed 's/^"//; s/"$//; s,\\/,/,g' "$config/UnityHub/secondaryInstallPath.json" 2> /dev/null)"; do
         [ -n "$dir" ] && [ -x "$dir/$version/Editor/Unity" ] && editor=$dir/$version/Editor/Unity && break
     done
@@ -238,6 +291,17 @@ case $node in
 esac
 hub_up=''
 [ -z "$hub" ] || pgrep -u "$uid" -f '/usr/lib/unityhub/unityhub' > /dev/null || hub_up=1
+if [ -n "$opens" ]; then
+    # A Hub of the account that runs would open the project on its own desktop.
+    ! pgrep -u "$uid" -f '/usr/lib/unityhub/unityhub' > /dev/null ||
+        fail "a Unity Hub of $account runs, and -h needs none"
+    hub_up=1
+fi
+# The Hub's helpers, such as its licensing client, may outlive a Hub of the
+# account; the run stops only those it started.
+hub_before=$(pids '/usr/lib/unityhub/')
+x11=$(library '/nix/store/*-libx11-*/lib/libX11.so.6')
+xtst=$(library '/nix/store/*-libxtst-*/lib/libXtst.so.6')
 before=$(remote_sessions)
 
 mkdir "$out" || exit 1
@@ -276,14 +340,18 @@ done
     # A crash would otherwise leave a core of some 20 GiB in the project.
     echo "ulimit -c 0"
     [ -z "$environment" ] || echo "$environment"
-    printf 'exec %s -projectPath %s -logFile %s%s\n' "$(quote "$editor")" "$(quote "$project")" \
-        "$(quote "$out/Editor.log")" "$arguments"
+    if [ -n "$opens" ]; then
+        printf 'exec unityhub --projectPath %s\n' "$(quote "$project")"
+    else
+        printf 'exec %s -projectPath %s -logFile %s%s\n' "$(quote "$editor")" "$(quote "$project")" \
+            "$(quote "$out/Editor.log")" "$arguments"
+    fi
 } > "$work/editor.sh"
 
-# What runs inside the desktop: its size, glxinfo, the Hub with -H, then the
-# editor, a picture every 15 s, the nodes held a minute in and at the end, and
-# the editor's end. The desktop as a whole is bounded by SECONDS and 10
-# minutes.
+# What runs inside the desktop: its size, its variables for -x, glxinfo, the
+# Hub with -H, then the editor, or with -h the Hub and the editor it starts, a
+# picture every 15 s, the nodes held a minute in and at the end, and the
+# editor's end. The desktop as a whole is bounded by SECONDS and 10 minutes.
 cat > "$work/inside" << EOF
 . /etc/set-environment
 for fragment in /etc/rach2/session.d/*; do
@@ -295,7 +363,7 @@ nodes()
 {
     echo "\$1:"
     x=\$(pgrep -u $uid -f "^[^ ]*Xwayland \$DISPLAY( |\\\$)")
-    for p in \$LABWC_PID \$x \$(pgrep -g "\$(cat '$work/editor.pid' 2> /dev/null)" 2> /dev/null); do
+    for p in \$LABWC_PID \$x \$(pgrep -g "\$(cat '$work/editor.pid' 2> /dev/null)" 2> /dev/null) \$hubbed; do
         echo "\$p \$(cat /proc/\$p/comm 2> /dev/null): \$(ls -l /proc/\$p/fd 2> /dev/null | grep -o '/dev/dri/.*' | sort | uniq -c | tr -s ' \n' ' ')"
     done
 }
@@ -304,17 +372,46 @@ if command -v wlr-randr > /dev/null; then
 else
     echo "editor: no wlr-randr, so the desktop keeps wlroots' 1280x720" >&2
 fi
+echo "DISPLAY=\$DISPLAY WAYLAND_DISPLAY=\$WAYLAND_DISPLAY XDG_RUNTIME_DIR=\$XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS LIBX11=$x11 LIBXTST=$xtst" > '$out/env'
 timeout -k 5 60 glxinfo -B > '$out/glxinfo.txt' 2>&1
-if [ -n '$hub_up' ]; then
+if [ -z '$opens' ] && [ -n '$hub_up' ]; then
     PULSE_SERVER=unix:$work/sound XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache") \\
         unityhub > '$out/hub.log' 2>&1 &
     sleep 30
 fi
 begin=\$(date +%s)
+touch '$work/begin'
 setsid sh '$work/editor.sh' > '$out/editor.out' 2>&1 &
 editor=\$!
+hubbed=''
+if [ -n '$opens' ]; then
+    # The Hub starts the editor in a group of its own; the oldest of the
+    # account's processes that run the editor's program is its main one.
+    while kill -0 \$editor 2> /dev/null && [ \$((\$(date +%s) - begin)) -lt 180 ]; do
+        for p in \$(pgrep -u $uid -x Unity); do
+            case \$(readlink /proc/\$p/exe 2> /dev/null) in
+                $(quote "$editordir")/*)
+                    hubbed=\$p
+                    break
+                    ;;
+            esac
+        done
+        [ -z "\$hubbed" ] || break
+        sleep 1
+    done
+    if [ -z "\$hubbed" ]; then
+        echo "editor: the Hub started no editor" >> '$out/editor.out'
+        echo 1 > '$work/status'
+        labwc --exit
+        exit
+    fi
+    tr '\\0' ' ' < /proc/\$hubbed/cmdline > '$out/cmdline.txt'
+    echo >> '$out/cmdline.txt'
+    begin=\$(date +%s)
+fi
+watched=\${hubbed:-\$editor}
 n=0 held=''
-while kill -0 \$editor 2> /dev/null && [ \$((\$(date +%s) - begin)) -lt $seconds ]; do
+while kill -0 \$watched 2> /dev/null && [ \$((\$(date +%s) - begin)) -lt $seconds ]; do
     sleep 1
     if [ \$(((\$(date +%s) - begin) / 15)) -gt \$n ]; then
         n=\$((n + 1))
@@ -325,9 +422,17 @@ while kill -0 \$editor 2> /dev/null && [ \$((\$(date +%s) - begin)) -lt $seconds
         held=1
     fi
 done
-if kill -0 \$editor 2> /dev/null; then
+if kill -0 \$watched 2> /dev/null; then
     nodes 'at the end' >> '$out/nodes.txt'
     timeout -k 5 30 xfce4-screenshooter -f -s '$out/shot-end.png' > /dev/null 2>&1
+    if [ -n "\$hubbed" ]; then
+        kill -TERM \$hubbed
+        i=0
+        while kill -0 \$hubbed 2> /dev/null && [ \$i -lt 30 ]; do
+            i=\$((i + 1))
+            sleep 1
+        done
+    fi
     kill -TERM -- -\$(cat '$work/editor.pid') 2> /dev/null
     i=0
     while kill -0 \$editor 2> /dev/null && [ \$i -lt 30 ]; do
@@ -339,8 +444,13 @@ if kill -0 \$editor 2> /dev/null; then
     status=0
 else
     timeout -k 5 30 xfce4-screenshooter -f -s '$out/shot-end.png' > /dev/null 2>&1
-    wait \$editor
-    status=\$?
+    if [ -n "\$hubbed" ]; then
+        kill -TERM -- -\$(cat '$work/editor.pid') 2> /dev/null
+        status=1
+    else
+        wait \$editor
+        status=\$?
+    fi
 fi
 echo "editor: the editor's status: \$status" >> '$out/editor.out'
 echo \$status > '$work/status'
@@ -383,9 +493,19 @@ desktop=''
 rm -f "$work/labwc.pid" "$work/editor.pid"
 [ -z "$connected" ] || echo 3 > "$work/status"
 sweep "$editordir/"
-[ -z "$hub_up" ] || sweep '/usr/lib/unityhub/unityhub'
+[ -z "$hub_up" ] || sweep '/usr/lib/unityhub/' "$hub_before"
 
 dmesg | tail -n +$((kernel_lines + 1)) > "$out/kernel.log"
+# With -h the editor wrote the account's own log, under the configuration
+# directory it was given, or ~/.config when it reads no XDG_CONFIG_HOME.
+if [ -n "$opens" ]; then
+    for log in "$config/unity3d/Editor.log" "$home/.config/unity3d/Editor.log"; do
+        if [ -e "$work/begin" ] && [ "$log" -nt "$work/begin" ]; then
+            cp "$log" "$out/Editor.log"
+            break
+        fi
+    done
+fi
 # Vulkan's start lists every extension and function it loads; leave them out.
 grep -E 'Renderer:|Vendor:|Version:|GfxDevice|OpenGL|Vulkan' "$out/Editor.log" 2> /dev/null |
     grep -v -E 'extensions: name=|Loaded (instance|device) function' | head -n 40 > "$out/renderer.txt"
