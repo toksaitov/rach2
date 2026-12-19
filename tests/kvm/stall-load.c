@@ -1006,6 +1006,8 @@ static int run(void)
     show("/sys/kernel/debug/mem_lock", NULL, "end");
     show("/proc/stat", "bkl_", "end");
     show("/proc/meminfo", NULL, "end");
+    show("/proc/swaps", NULL, "end");
+    show("/proc/vmstat", "pswp", "end");
     results();
     cleanup();
     reap();
