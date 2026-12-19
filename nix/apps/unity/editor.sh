@@ -3,7 +3,7 @@
 # its own that no screen shows, drawn on a GPU's render node, and keep the
 # editor's log, pictures of that desktop and what drew it.
 #
-#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
+#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
 #
 # Run as root on the machine. ACCOUNT is the account, numbered 1000 or above,
 # whose project and Unity it is. PROJECT is the project's directory, which
@@ -22,7 +22,9 @@
 # where a Unity started by remote desktop keeps its settings and licence, in
 # place of ~/.config and ~/.cache. -H starts Unity Hub on the desktop first,
 # when no Hub of the account runs, gives it 30 s, and stops it afterwards. -e
-# puts NAME=VALUE in the editor's environment.
+# puts NAME=VALUE in the editor's environment. -c closes each window titled
+# TITLE as it opens, such as a New Scene dialog that the project's saved layout
+# opens over the Scene view; nobody is at the desktop to close it.
 #
 # The desktop is labwc's headless output with Xwayland, as a remote session's
 # is: wlroots draws with GLES2 on NODE, Xwayland gets glamor on it, and the
@@ -50,8 +52,8 @@
 # for SECONDS and was then stopped, the editor's own when it ended sooner, 3
 # when the account's owner connected, 1 when the run could not start and 2 for
 # a wrong usage. The scratch directory and every process of the run, the
-# editor's licensing client and shader compilers among them, are removed on
-# every exit.
+# editor's licensing client, import workers and shader compilers among them,
+# are removed on every exit, and the editor dumps no core.
 
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
 work=''
@@ -77,17 +79,34 @@ stop_editor()
     kill -KILL -- -"$(cat "$work/editor.pid")" 2> /dev/null
 }
 
-# sweep PATTERN: end the account's processes whose command line matches
-# PATTERN, a path no other command line holds, by TERM and after 30 s by KILL.
+# pids PATH: the account's processes whose program or command line holds
+# PATH, a path no other process holds. The program counts too, since the
+# editor starts its import workers as a bare `Unity` in sessions of their own.
+pids()
+{
+    for p in $(pgrep -u "$uid"); do
+        case "$(readlink "/proc/$p/exe" 2> /dev/null) $(tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null)" in
+            *"$1"*) echo "$p" ;;
+        esac
+    done
+}
+
+# sweep PATH: end the processes that pids PATH lists, by TERM and after 30 s
+# by KILL.
 sweep()
 {
-    pkill -TERM -u "$uid" -f "$1" 2> /dev/null || return 0
+    p=$(pids "$1")
+    [ -n "$p" ] || return 0
+    # shellcheck disable=SC2086 # p is a list of pids
+    kill -TERM $p 2> /dev/null
     i=0
-    while pgrep -u "$uid" -f "$1" > /dev/null && [ $i -lt 30 ]; do
+    while [ -n "$(pids "$1")" ] && [ $i -lt 30 ]; do
         i=$((i + 1))
         sleep 1
     done
-    pkill -KILL -u "$uid" -f "$1" 2> /dev/null
+    p=$(pids "$1")
+    # shellcheck disable=SC2086 # p is a list of pids
+    [ -z "$p" ] || kill -KILL $p 2> /dev/null
 }
 
 # shellcheck disable=SC2329 # the exit trap runs it
@@ -113,7 +132,7 @@ trap 'exit 143' TERM
 
 usage()
 {
-    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... ACCOUNT PROJECT OUT SECONDS' >&2
+    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H] [-e NAME=VALUE]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS' >&2
     exit 2
 }
 
@@ -132,10 +151,10 @@ remote_sessions()
         done
 }
 
-node=/dev/dri/renderD128 editor='' size=1920x1080 remote='' hub='' environment=''
+node=/dev/dri/renderD128 editor='' size=1920x1080 remote='' hub='' environment='' rules=''
 while [ $# -gt 0 ]; do
     case $1 in
-        -n | -u | -g | -e) [ $# -ge 2 ] || usage ;;
+        -n | -u | -g | -e | -c) [ $# -ge 2 ] || usage ;;
     esac
     case $1 in
         -n)
@@ -154,6 +173,11 @@ while [ $# -gt 0 ]; do
         -e)
             case $2 in [A-Za-z_]*=*) ;; *) usage ;; esac
             environment="$environment export $(quote "$2");"
+            shift
+            ;;
+        -c)
+            title=$(printf '%s' "$2" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g')
+            rules="$rules<windowRule title=\"$title\"><action name=\"Close\"/></windowRule>"
             shift
             ;;
         -r) remote=1 ;;
@@ -192,7 +216,7 @@ fi
 [ -f "$editor" ] && [ -x "$editor" ] || fail "$editor is no program"
 editordir=$(cd "$(dirname "$editor")" && pwd)
 editor=$editordir/$(basename "$editor")
-if pgrep -u "$uid" -f "$editordir/" > /dev/null; then
+if [ -n "$(pids "$editordir/")" ]; then
     editordir=''
     fail "a Unity of $account already runs from that directory; it is left alone"
 fi
@@ -214,6 +238,8 @@ mkdir "$out" || exit 1
 out=$(cd "$out" && pwd)
 work=$(mktemp -d /run/rach2-unity.XXXXXX) || exit 1
 mkdir -m 0700 "$work/config" "$work/run" "$work/pa"
+# labwc runs a window rule's actions when its window first maps.
+[ -z "$rules" ] || echo "<labwc_config><windowRules>$rules</windowRules></labwc_config>" > "$work/config/rc.xml"
 chown -R "$account:" "$work" "$out" || fail "the scratch directory could not be given to $account"
 kernel_lines=$(dmesg | wc -l)
 
@@ -241,6 +267,8 @@ done
     echo "echo \$\$ > $(quote "$work/editor.pid")"
     echo "export XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache")"
     echo "export PULSE_SERVER=unix:$work/sound"
+    # A crash would otherwise leave a core of some 20 GiB in the project.
+    echo "ulimit -c 0"
     [ -z "$environment" ] || echo "$environment"
     printf 'exec %s -projectPath %s -logFile %s\n' "$(quote "$editor")" "$(quote "$project")" \
         "$(quote "$out/Editor.log")"
