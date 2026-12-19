@@ -1,40 +1,32 @@
 #!/bin/sh
-# Prepare the stall load's machine: its data disk, its SSH listener running
-# from that disk and the kernel's tracing; then run the load and power off.
+# Prepare the stall suite's machine: its data disk, its SSH listener and echo
+# service running from that disk, debugfs and the kernel's tracing; then run
+# the load. The scenario reads the status line and stops the machine.
 
 set -eu
 export PATH=/bin:/sbin
 server=
+echo=
 
-# The status line ends the host's probe; the restart ends QEMU (-no-reboot).
 finish()
 {
     rc=$?
     trap - EXIT
     [ -z "$server" ] || kill "$server" || :
+    [ -z "$echo" ] || kill "$echo" || :
     echo "stall-load: status $rc"
     busybox sync || :
-    busybox reboot -f
     while :; do busybox sleep 60; done
 }
 trap finish EXIT
-key=
-cmdline=$(busybox cat /proc/cmdline)
-for arg in $cmdline; do
-    case "$arg" in
-        stall.key=*) key=${arg#stall.key=} ;;
-    esac
-done
-[ -n "$key" ]
 
-# The listener and the shell its sessions run are read from the ext2 disk,
-# as the installed system's are, so that reclaim can evict their pages.
+# The listener, the echo service and the programs they start are read from
+# the ext2 disk, as the installed system's are, so that reclaim can evict
+# their pages.
 busybox mount -t ext2 /dev/disk0p1 /data
 busybox cp /bin/busybox /data/busybox
 busybox cp /bin/dropbearmulti /data/dropbearmulti
-busybox ln -f /data/busybox /data/sh
-echo "root::0:0:root:/root:/data/sh" > /etc/passwd
-echo "ssh-ed25519 $key stall-load" > /root/.ssh/authorized_keys
+[ -f /sys/kernel/debug/reclaim ] || busybox mount -t debugfs debugfs /sys/kernel/debug || :
 
 # Tracing: time the sleeping locks' holds, report a task blocked for 10 s
 # with its stack, and back trace every processor at a soft lockup.
@@ -44,13 +36,16 @@ for setting in kernel/lock_stat=1 kernel/hung_task_timeout_secs=10 \
     [ ! -w "$file" ] || echo "${setting#*=}" > "$file" || :
 done
 
-# sshd is protected, as on the installed system; the load's workers set their
-# own adjustment back to zero.
+# The services are protected, as sshd is on the installed system; the load's
+# workers set their own adjustment back to zero. The host times sshd's
+# identification on port 22 and streams through the echo service on port 7.
 echo -1000 > /proc/self/oom_score_adj
 /data/dropbearmulti dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key > /dev/null
 /data/dropbearmulti dropbear -F -s -p 22 -r /etc/dropbear/dropbear_ed25519_host_key \
     -P /tmp/stall-server &
 server=$!
+/data/busybox inetd -f /etc/inetd.conf &
+echo=$!
 while [ ! -f /tmp/stall-server ]; do
     kill -0 "$server"
     busybox sleep 1

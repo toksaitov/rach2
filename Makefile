@@ -947,6 +947,7 @@ LIFECYCLE_SCENARIOS = build/tests/cases/machine/acpi_scenario \
                       build/tests/cases/machine/servicelog_scenario \
                       build/tests/cases/machine/shutdown_scenario \
                       build/tests/cases/machine/soleinit_scenario \
+                      build/tests/cases/machine/stall_scenario \
                       build/tests/cases/machine/vblk_scenario \
                       build/tests/cases/machine/watchdog_scenario \
                       build/tests/cases/machine/smp_scenario
@@ -1117,6 +1118,12 @@ build/tests/cases/machine/sshpeer: tests/cases/machine/sshpeer.c
 
 # The clock case's reference, which answers the guest with the host's clocks.
 build/tests/cases/machine/clockpeer: tests/cases/machine/clockpeer.c
+	@mkdir -p $(@D)
+	$(ETUDE_LINK) -std=c99 -D_DEFAULT_SOURCE
+
+# The stall suite's peer, which probes the guest's sshd and streams through
+# its echo service while the load runs.
+build/tests/cases/machine/stall_peer: tests/cases/machine/stall_peer.c
 	@mkdir -p $(@D)
 	$(ETUDE_LINK) -std=c99 -D_DEFAULT_SOURCE
 
@@ -2032,7 +2039,8 @@ HOST_TOOLS = $(BINFIND) $(CHECKRECOVERY) $(ELFCHECK) $(SETIDCHECK) $(CFGCHECK) $
              $(ETUDEVOLUME) $(PECHECK) $(MKUNIFONT) \
              $(MACHINE_SCENARIOS) $(PROBE_SCENARIOS) $(NET_SCENARIOS) $(NETPROBE_SCENARIOS) \
              $(USB_SCENARIOS) $(CONSOLE_SCENARIOS) \
-             build/tests/cases/machine/sshpeer build/tests/cases/machine/clockpeer
+             build/tests/cases/machine/sshpeer build/tests/cases/machine/clockpeer \
+             build/tests/cases/machine/stall_peer
 .PHONY: host-tools print-host-tools
 host-tools: $(HOST_TOOLS)
 print-host-tools:
