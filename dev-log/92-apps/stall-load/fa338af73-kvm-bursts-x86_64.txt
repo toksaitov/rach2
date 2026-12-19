@@ -1,0 +1,544 @@
+stall-load.md: machine.stall.bursts on x86_64, the kernel of fa338af73, QEMU under kvm, etude run 20261219T122144Z.830121
+--- guest.1.console: the load's records and the kernel's log ---
+<6>[0.000000] boot: Rach2 Booting
+<6>[0.000000] boot: loader: qemu, by multiboot
+<6>[0.000000] boot: screen: text; the loader described none
+<7>[0.000000] module: found 1
+<7>[0.000000] module: 0: 0xB520C0 to 0x13520C0, 8388608 bytes [/home/toksaitov-m/rach2/build/worktrees/6603-before/build/tests/objects/objects/08372c859e433df88fa03bfc1c0ec369ed039403debf47c]
+<6>[0.000000] vga: font: loaded: code page 437 box drawing with Cyrillic
+<7>[0.000000] boot: Initializing system components
+<6>[0.000000] cpu: page attributes: 0x0007040600070106; the framebuffer is mapped write-combining
+<7>[0.000000] boot: gdt: ready
+<7>[0.000000] boot: tss: ready
+<7>[0.000000] boot: idt: ready
+<7>[0.000000] boot: isr: ready
+<7>[0.000000] fpu: fxsr: on, sse: on, xsave: on, xcr0: 0xe7, area: 2432 bytes, pkeys: off
+<7>[0.000000] boot: memory manager: ready
+<7>[0.000000] memory: map: 0x0000000000000000-0x000000000009FC00 available
+<7>[0.000000] memory: map: 0x000000000009FC00-0x00000000000A0000 reserved
+<7>[0.000000] memory: map: 0x00000000000F0000-0x0000000000100000 reserved
+<7>[0.000000] memory: map: 0x0000000000100000-0x000000003FFDD000 available
+<7>[0.000000] memory: map: 0x000000003FFDD000-0x0000000040000000 reserved
+<7>[0.000000] memory: map: 0x00000000FEFFC000-0x00000000FF000000 reserved
+<7>[0.000000] memory: map: 0x00000000FFFC0000-0x0000000100000000 reserved
+<7>[0.000000] memory: map: 0x000000FD00000000-0x0000010000000000 reserved
+<6>[0.000000] rmap: ready: 262109 frames, up to 1059146 records
+<6>[0.000000] memory: usable 1048051 KiB, unreachable 0 KiB, reserved 20931 KiB, managed 1027120 KiB
+<7>[0.000000] boot: paging: ready
+<7>[0.000000] pci: list: 8 functions
+<7>[0.000000] boot: page cache: ready
+<7>[0.000000] acpi: rsdp: at 0xf5260, from the bios area
+<6>[0.000000] acpi: tables: rsdt at 0x3ffe23d6, revision 0, BOCHS : FACP APIC HPET WAET DSDT
+<6>[0.000000] acpi: madt: 4 processors (4 usable), 1 ioapics, 5 overrides, 1 nmi inputs, an 8259 pair
+<7>[0.000000] acpi: madt: override: isa 0 to gsi 2, flags 0x0
+<7>[0.000000] acpi: madt: override: isa 5 to gsi 5, flags 0xd
+<7>[0.000000] acpi: madt: override: isa 9 to gsi 9, flags 0xd
+<7>[0.000000] acpi: madt: override: isa 10 to gsi 10, flags 0xd
+<7>[0.000000] acpi: madt: override: isa 11 to gsi 11, flags 0xd
+<6>[0.000000] acpi: fadt: revision 1, pm1a 0x604, pm timer 0x608 (24-bit), reset none, 8042 yes, century 50
+<6>[0.000000] acpi: dsdt: \_S5 sleep types 0 and 0
+<6>[0.000000] acpi: hpet: at 0xfed00000
+<6>[0.000000] hpet: ready: 100000000 Hz, period 10000000 fs
+<7>[0.000000] lapic: ready: id 0, version 0x14, x2apic mode
+<6>[0.000000] ioapic: ready: id 0 at 0xfec00000, version 0x11, gsi 0 to 23
+<6>[0.000000] lapic: tick: 250000 counts, measured against the hpet
+<6>[0.000000] ioapic: interrupts: lines through the ioapic, the 8259 masked
+<6>[0.004000] lapic: timer: vector 32 for ticks and events
+<7>[0.004000] boot: timer: ready
+<6>[0.004000] rtc: 2026-12-19 12:21:45 UTC
+<7>[0.004000] clock: ready
+<6>[0.008000] entropy: ready: RDSEED, trusted
+<6>[0.008000] board: ready: piix4
+<7>[0.012000] ioapic: route: line 1 to gsi 1, vector 33, edge, active high
+<6>[0.012000] console: blank: after 600 seconds without input
+<7>[0.012000] ioapic: route: line 4 to gsi 4, vector 36, edge, active high
+<7>[0.016000] boot: keyboard: ready
+<7>[0.016000] boot: syscall: ready
+<7>[0.016000] boot: process: ready
+<7>[0.016000] boot: scheduler: ready
+<7>[0.016000] acpi: acpica: RSDP 0x00000000000F5260 000014 (v00 BOCHS )
+<7>[0.020000] acpi: acpica: RSDT 0x000000003FFE23D6 000034 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.020000] acpi: acpica: FACP 0x000000003FFE2272 000074 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.024000] acpi: acpica: DSDT 0x000000003FFE0040 002232 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.024000] acpi: acpica: FACS 0x000000003FFE0000 000040
+<7>[0.028000] acpi: acpica: APIC 0x000000003FFE22E6 000090 (v03 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.028000] acpi: acpica: HPET 0x000000003FFE2376 000038 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.032000] acpi: acpica: WAET 0x000000003FFE23AE 000028 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+<7>[0.036000] acpi: acpica: 1 ACPI AML tables successfully acquired and loaded
+<7>[0.036000] ioapic: route: line 9 to gsi 9, vector 41, level, active high
+<7>[0.036000] acpi: sci: line 9
+<6>[0.040000] acpi: pnp: i8042 kbd: PNP: PNP0303
+<6>[0.040000] acpi: pnp: i8042 aux: PNP: PNP0f13
+<6>[0.040000] pci: hotplug: 29 slots on bus 0, 4 windows
+<7>[0.044000] acpi: acpica: Enabled 2 GPEs in block 00 to 0F
+<6>[0.044000] acpi: acpica: 354 objects, 0 errors
+<7>[0.044000] vtd: none: no DMAR table
+<7>[0.044000] mouse: started
+<7>[0.048000] ioapic: route: line 12 to gsi 12, vector 44, edge, active high
+<7>[0.048000] mouse: ready
+<7>[0.048000] audio: started
+<6>[0.052000] audio: ready: PC Speaker fallback
+<6>[0.052000] disk: policy: read-write
+<6>[0.056000] modules: found 1
+<6>[0.056000] modules: ram disk: 0xffffc180000000c0, 8388608 bytes
+<6>[0.056000] block: started
+<7>[0.056000] ahci: no match: 0:31.2 reads FFFF:FFFF class FF:FF prog-if FF
+<6>[0.060000] ahci: none: no SATA controller in AHCI mode on the bus
+<6>[0.060000] nvme: none: no NVMe controller on the bus
+<6>[0.064000] virtio: found: virtio0: 00:02.0 gpu, common bar 4+0x0, notify bar 4+0x3000 x4, isr bar 4+0x1000, device bar 4+0x2000, 2 queues
+<6>[0.068000] virtio: found: virtio1: 00:03.0 block, common bar 4+0x0, notify bar 4+0x3000 x4, isr bar 4+0x1000, device bar 4+0x2000, 4 queues
+<6>[0.072000] virtio: found: virtio2: 00:04.0 net, common bar 4+0x0, notify bar 4+0x3000 x4, isr bar 4+0x1000, device bar 4+0x2000, 3 queues
+<6>[0.076000] virtio: features: virtio1: offered 101:30007e54, taken 1:30007a44
+<6>[0.076000] virtio: interrupts: virtio1: msi-x, a vector for each of 4 queues and the configuration
+<6>[0.080000] virtio: queue: virtio1: 0 of 128 entries, vector 1, indirect
+<6>[0.080000] virtio: queue: virtio1: 1 of 128 entries, vector 2, indirect
+<6>[0.084000] virtio: queue: virtio1: 2 of 128 entries, vector 3, indirect
+<6>[0.084000] virtio: queue: virtio1: 3 of 128 entries, vector 4, indirect
+<6>[0.088000] virtio-blk: virtio1: 2048 MiB, 4 queues, 254 pieces of 4096 bytes, 2032 sectors a request, cache on, discard, write zeroes
+<6>[0.088000] disk: disk0: virtio 0: 4194304 sectors, and it gives no model
+<7>[0.092000] ioapic: route: line 14 to gsi 14, vector 46, edge, active high
+<7>[0.092000] ioapic: route: line 15 to gsi 15, vector 47, edge, active high
+<4>[0.096000] block: entry 0 is not a boot partition; /dev/bootpart absent
+<6>[0.096000] krffs: mounted: 19 files
+<6>[0.096000] usb: started
+<7>[0.096000] usb: controller: none
+<6>[0.100000] usb: absent: no xHCI controller on the bus
+<6>[0.100000] virtio-blk: virtio1: interrupts: 4 queues
+<6>[0.104000] net: started
+<6>[0.104000] virtio: features: virtio2: offered 101:30bf8024, taken 1:30878020
+<6>[0.104000] virtio: interrupts: virtio2: msi-x, a vector for each of 3 queues and the configuration
+<6>[0.108000] virtio: queue: virtio2: 0 of 128 entries, vector 1, indirect
+<6>[0.108000] virtio: queue: virtio2: 1 of 128 entries, vector 2, indirect
+<6>[0.112000] virtio: queue: virtio2: 2 of 64 entries, vector 3, indirect
+<6>[0.112000] net: eth0: IPv6 fe80::5054:ff:fe12:3456/64 added
+<6>[0.112000] net: ready: virtio_net
+<6>[0.116000] net: eth0: virtio_net, station 52:54:00:12:34:56
+<6>[0.116000] virtio_net: virtio2: rx 128, tx 64 buffers, mergeable, event index, control queue
+<6>[0.116000] virtio_net: link up
+<6>[0.120000] net: eth0: IPv4 10.0.2.15/24, gateway 10.0.2.2
+<6>[0.120000] drm: start
+<6>[0.120000] i915: fake: 00:05.0: edu stands in for 8086:0a16
+<6>[0.124000] i915: stolen: none
+<6>[0.124000] i915: gtt: 2048 MiB, 256 MiB of it through the aperture; 524288 entries to the scratch page, 0 kept
+<6>[0.128000] i915: vbt: no video BIOS table; Linux's defaults for each port
+<6>[0.128000] i915: gem: 32 fences, swizzle 9/10 for X tiles and 9 for Y
+<7>[0.128000] pci: msi: 0:5.0 on vector 57
+<6>[0.128000] i915: interrupts: messages on vector 57
+<6>[0.132000] i915: rps: RPn 200 MHz, RP1 200 MHz, RP0 1000 MHz, RPe 500 MHz, max 1000 MHz
+<6>[0.132000] i915: ppgtt: aliasing, 2048 MiB shared, directory at 0x7fde0000
+<6>[0.136000] i915: rings: rcs0, bcs0, vcs0 and vecs0 started: 16 KiB each at 0x7fffb000, 0x7fff6000, 0x7fff1000 and 0x7ffec000, status pages at 0x7ffff000, 0x7fffa000, 0x7fff5000 and 0x7fff0000
+<6>[0.136000] i915: workarounds: applied: 3 of the GT and 6 of rcs0, 0 lost
+<6>[0.140000] i915: found: 00:05.0: haswell/ult (device id 0a16), graphics 7.5, display version 7.00, gt2, revision 0b
+<6>[0.140000] i915: cdclk: 450000 kHz, the most 450000 kHz, pixel clocks to 450000 kHz
+<6>[0.144000] i915: wm: latencies 20, 4, 36, 90 and 160 (level 0 in 0.1 us, then 0.5 us)
+<6>[0.144000] i915: edp: no display detected on DDI A
+<7>[0.148000] drm: worker: kdrm is pid 2
+<6>[0.148000] drm: i915: card0
+<6>[0.148000] console: card0: a native display
+<6>[0.148000] i915: registered: i915 1.6.0 for pci:0000:00:05.0 on card 0
+<6>[0.152000] virtio_gpu: pci: virtio-gpu-pci detected at 0000:00:02.0
+<6>[0.152000] virtio: features: virtio0: offered 101:30000002, taken 1:30000002
+<6>[0.156000] virtio: interrupts: virtio0: msi-x, a vector for each of 2 queues and the configuration
+<6>[0.156000] virtio_gpu: features: -virgl +edid -resource_blob -host_visible
+<6>[0.160000] virtio_gpu: features: -context_init
+<6>[0.160000] virtio: queue: virtio0: 0 of 64 entries, vector 1, indirect
+<6>[0.160000] virtio: queue: virtio0: 1 of 16 entries, vector 2, indirect
+<6>[0.164000] virtio_gpu: number of scanouts: 1
+<6>[0.164000] virtio_gpu: number of cap sets: 0
+<6>[0.164000] virtio_gpu: display: scanout 0: 1280x800+0+0
+<6>[0.168000] drm: virtio_gpu: card1
+<6>[0.168000] drm: vgem: card2
+<6>[0.168000] vgem: registered: vgem, card 2
+<6>[0.168000] kvm: ready: svm
+<6>[0.168000] vfio: ready: 0 groups of 0 functions, no IOMMU unit translates
+<7>[0.172000] syscall: registered: open_tree
+<7>[0.172000] syscall: registered: move_mount
+<7>[0.172000] syscall: registered: fsopen
+<7>[0.172000] syscall: registered: fsconfig
+<7>[0.176000] syscall: registered: fsmount
+<7>[0.176000] syscall: registered: fspick
+<7>[0.176000] syscall: registered: mount_setattr
+<7>[0.176000] sysfs: kueventd: pid 4
+<7>[0.176000] syscall: registered: bpf
+<6>[0.180000] vfs: mounted: cgroup2 on /sys/fs/cgroup (cgroup2)
+<7>[0.180000] syscall: registered: io_uring_setup
+<7>[0.180000] syscall: registered: io_uring_enter
+<7>[0.180000] syscall: registered: io_uring_register
+<6>[0.464000] timing: tick 250 Hz, 200 ms delay measured 200 ms, 2000 us wait measured 2000 us
+<6>[0.468000] clock: reference: the kvm-clock; a tick the timer misses or delays is counted
+<6>[0.480000] smp: cpu1: tsc: synchronized with cpu0
+<6>[0.496000] smp: cpu2: tsc: synchronized with cpu0
+<6>[0.508000] smp: cpu3: tsc: synchronized with cpu0
+<6>[0.508000] smp: processors: 4 online of 4
+<7>[0.512000] msr: registered: 4 processors
+<6>[0.512000] nmi_watchdog: counter: amd core version 0, counter 0, 48 bits, 4192 MHz
+<6>[0.516000] nmi_watchdog: enabled: permanently consumes one hw-PMU counter
+<6>[0.516000] vdso: clock: the tsc, 16768084 counts a tick, watched against kvm-clock
+<6>[0.520000] boot: starting /sbin/init
+<7>[0.520000] acpi: thread: kacpid is pid 12
+<7>[0.520000] mouse: worker: kpsmoused is pid 13
+<7>[0.524000] tty: echo: kconsoled is pid 14
+<7>[0.524000] input: sysfs: worker: kinputd is pid 16
+<6>[0.532000] ext2: mounted: 524032 blocks of 4096, 131072 inodes, 16 groups
+<6>[0.560000] vfs: mounted: /dev/disk0p1 on /data (ext2)
+<6>[0.564000] vfs: mounted: debugfs on /sys/kernel/debug (debugfs)
+Generating 256 bit ed25519 key, this may take a while...
+[23] Dec 19 12:21:45 Not backgrounding
+<6>[1.404000] net: eth0: IPv6 fec0::5054:ff:fe12:3456/64 added
+stall-load: ready
+stall-load: memory 1003 MiB, mode bursts, baseline 10 s, hold 60 s
+stall-load: phase baseline at 0.0 s
+[28] Dec 19 12:21:46 Child connection from 10.0.2.2:35714
+[28] Dec 19 12:21:46 Exit before auth from <10.0.2.2:35714>: Exited normally
+[29] Dec 19 12:21:48 Child connection from 10.0.2.2:35724
+[29] Dec 19 12:21:48 Exit before auth from <10.0.2.2:35724>: Exited normally
+[30] Dec 19 12:21:50 Child connection from 10.0.2.2:35740
+[30] Dec 19 12:21:50 Exit before auth from <10.0.2.2:35740>: Exited normally
+stall-load: baseline 5.0 s free 1004060-1004068 KiB available 1007112 KiB holder 0 MiB reads 0 uploads 0 dirtied 0 purged 0 longest sleep 0.251 s
+[31] Dec 19 12:21:52 Child connection from 10.0.2.2:35750
+[31] Dec 19 12:21:52 Exit before auth from <10.0.2.2:35750>: Exited normally
+[32] Dec 19 12:21:54 Child connection from 10.0.2.2:35752
+[32] Dec 19 12:21:54 Exit before auth from <10.0.2.2:35752>: Exited normally
+<3>[10.260000] i915: sbi transfer: timeout after 103991 us: register 0xc6008 reads 0x601
+<3>[10.360000] i915: sbi ready: timeout after 100017 us: register 0xc6008 reads 0x601
+<3>[10.360000] i915: lcpll fclk: timeout after 1 us: register 0x130040 reads 0x200000
+<7>[10.360000] i915: pcode: write of command 0x11: error -6
+<4>[10.360000] i915: runtime pm: D_COMP not written
+stall-load: baseline 10.0 s free 1004060-1004060 KiB available 1007112 KiB holder 0 MiB reads 0 uploads 0 dirtied 0 purged 0 longest sleep 0.254 s
+stall-load: baseline longest sleep 0.254 s
+stall-load: begin baseline /proc/stat
+stall-load: bkl_wait_us 86590
+stall-load: bkl_wait_max_us 38980
+stall-load: bkl_wait_max_holds 1
+stall-load: bkl_wait_max_hold take 0 321113
+stall-load: bkl_hold_max_us 321113
+stall-load: bkl_hold_max_entry take 0
+stall-load: bkl_hold_sample_us 194879
+stall-load: bkl_hold_sample_pc ffffffff803cd2c9 ffffffff8034c09e ffffffff8034d59c ffffffff8034d6f4 ffffffff803409c6 ffffffff8033d55d ffffffff8010907b ffffffff804665a8
+stall-load: bkl_hold_max_mark 1 0
+stall-load: bkl_hold_max_mark 2 0
+stall-load: bkl_hold_max_mark 4 0
+stall-load: bkl_hold_max_mark 8 0
+stall-load: bkl_hold_max_mark 16 0
+stall-load: bkl_hold_entry take 0 5 321113
+stall-load: bkl_hold_entry vector 54 1279 30929
+stall-load: bkl_hold_entry syscall 20 39 28333
+stall-load: bkl_hold_entry vector 0 2452 14594
+stall-load: bkl_hold_entry syscall 1 4933 6519
+stall-load: bkl_hold_entry take 1 1111 5620
+[33] Dec 19 12:21:56 Child connection from 10.0.2.2:38236
+stall-load: bkl_hold_entry syscall 165 2 2382
+stall-load: bkl_hold_entry vector 32 772 1734
+stall-load: bkl_hold_entry syscall 0 4987 1445
+stall-load: bkl_hold_entry syscall 2 93 1164
+stall-load: bkl_hold_entry vector 14 262 1115
+stall-load: bkl_hold_entry syscall 40 4 864
+stall-load: bkl_hold_entry syscall 57 15 805
+stall-load: bkl_hold_entry syscall 231 11 507
+[33] Dec 19 12:21:56 Exit before auth from <10.0.2.2:38236>: Exited normally
+stall-load: bkl_hold_entry syscall 59 10 486
+stall-load: bkl_hold_entry syscall 61 11 268
+stall-load: end baseline /proc/stat
+[34] Dec 19 12:21:58 Child connection from 10.0.2.2:38244
+[34] Dec 19 12:21:58 Exit before auth from <10.0.2.2:38244>: Exited normally
+stall-load: files 448 MiB to map, 31 MiB to dirty, heaps 327 MiB
+stall-load: groups low max high 74976 KiB
+<7>[13.848000] i915: pcode: write of command 0x11: error -6
+<4>[13.848000] i915: runtime pm: D_COMP not written
+<3>[13.860000] i915: lcpll lock: timeout after 5000 us: register 0x130040 reads 0x200000
+<3>[13.964000] i915: sbi ready: timeout after 102014 us: register 0xc6008 reads 0x601
+<3>[14.064000] i915: sbi ready: timeout after 100062 us: register 0xc6008 reads 0x601
+<7>[14.064000] virtio_gpu: worker: pid 44
+stall-load: i915 2006 objects of 4 KiB, 0 writes refused
+<6>[14.520000] memory: reclaim: 16064 frames from the caches, 0 written back, 16033 free before
+stall-load: gpu 1003 objects of 64 KiB
+stall-load: phase hold at 13.1 s
+<6>[14.740000] memory: reclaim: 16050 frames from the caches, 0 written back, 16047 free before
+[stall-load.md: 2 more lines here; the run of 4 held 4 reclaims, which freed 29063 frames and wrote back 513 with 16043 to 16047 free before, and 0 waits for a request slot]
+<6>[14.980000] memory: reclaim: 171 frames from the caches, 73 written back, 16045 free before
+[46] Dec 19 12:22:00 Child connection from 10.0.2.2:38252
+[46] Dec 19 12:22:00 Exit before auth from <10.0.2.2:38252>: Exited normally
+<6>[16.596000] memory: reclaim: 13644 frames from the caches, 3839 written back, 16043 free before
+<6>[16.952000] memory: reclaim: 11188 frames from the caches, 512 written back, 16046 free before
+[47] Dec 19 12:22:02 Child connection from 10.0.2.2:38260
+[47] Dec 19 12:22:02 Exit before auth from <10.0.2.2:38260>: Exited normally
+<6>[18.380000] memory: reclaim: 11059 frames from the caches, 4094 written back, 16019 free before
+[48] Dec 19 12:22:04 Child connection from 10.0.2.2:38276
+[48] Dec 19 12:22:04 Exit before auth from <10.0.2.2:38276>: Exited normally
+stall-load: hold 18.2 s free 64580-124376 KiB available 115276 KiB holder 0 MiB reads 118912 uploads 6018 dirtied 22016 purged 15313 longest sleep 0.281 s
+<6>[20.580000] memory: reclaim: 17472 frames from the caches, 2791 written back, 16045 free before
+[49] Dec 19 12:22:06 Child connection from 10.0.2.2:47830
+[49] Dec 19 12:22:06 Exit before auth from <10.0.2.2:47830>: Exited normally
+<6>[22.640000] memory: reclaim: 18279 frames from the caches, 2109 written back, 15636 free before
+[50] Dec 19 12:22:08 Child connection from 10.0.2.2:47844
+[50] Dec 19 12:22:08 Exit before auth from <10.0.2.2:47844>: Exited normally
+<6>[24.468000] memory: reclaim: 16526 frames from the caches, 4353 written back, 16047 free before
+stall-load: hold 23.2 s free 67088-108932 KiB available 100920 KiB holder 13 MiB reads 130176 uploads 6370 dirtied 25088 purged 16106 longest sleep 0.255 s
+<6>[25.424000] memory: reclaim: 15940 frames from the caches, 2049 written back, 16045 free before
+[51] Dec 19 12:22:10 Child connection from 10.0.2.2:47858
+[51] Dec 19 12:22:10 Exit before auth from <10.0.2.2:47858>: Exited normally
+<6>[26.712000] memory: reclaim: 13585 frames from the caches, 1793 written back, 15771 free before
+[52] Dec 19 12:22:12 Child connection from 10.0.2.2:47864
+[52] Dec 19 12:22:12 Exit before auth from <10.0.2.2:47864>: Exited normally
+<6>[28.704000] memory: reclaim: 16857 frames from the caches, 4609 written back, 16047 free before
+[53] Dec 19 12:22:14 Child connection from 10.0.2.2:47876
+[53] Dec 19 12:22:14 Exit before auth from <10.0.2.2:47876>: Exited normally
+stall-load: hold 28.2 s free 67620-109728 KiB available 110456 KiB holder 0 MiB reads 130304 uploads 6482 dirtied 24064 purged 16256 longest sleep 0.255 s
+<6>[30.304000] memory: reclaim: 17691 frames from the caches, 3655 written back, 15946 free before
+[54] Dec 19 12:22:16 Child connection from 10.0.2.2:55566
+[54] Dec 19 12:22:16 Exit before auth from <10.0.2.2:55566>: Exited normally
+<6>[32.004000] memory: reclaim: 15470 frames from the caches, 1252 written back, 15701 free before
+<6>[33.628000] memory: reclaim: 14499 frames from the caches, 3841 written back, 16046 free before
+[55] Dec 19 12:22:18 Child connection from 10.0.2.2:55582
+[55] Dec 19 12:22:18 Exit before auth from <10.0.2.2:55582>: Exited normally
+<6>[34.448000] memory: reclaim: 13595 frames from the caches, 1793 written back, 15753 free before
+stall-load: hold 33.2 s free 64264-120724 KiB available 106780 KiB holder 13 MiB reads 128896 uploads 6445 dirtied 23552 purged 16011 longest sleep 0.257 s
+<6>[35.284000] memory: reclaim: 10738 frames from the caches, 257 written back, 16038 free before
+[56] Dec 19 12:22:20 Child connection from 10.0.2.2:55584
+[56] Dec 19 12:22:20 Exit before auth from <10.0.2.2:55584>: Exited normally
+<6>[36.252000] memory: reclaim: 11775 frames from the caches, 1727 written back, 15907 free before
+<6>[37.432000] memory: reclaim: 14458 frames from the caches, 1793 written back, 16037 free before
+[57] Dec 19 12:22:22 Child connection from 10.0.2.2:55598
+[57] Dec 19 12:22:22 Exit before auth from <10.0.2.2:55598>: Exited normally
+<6>[38.900000] memory: reclaim: 14182 frames from the caches, 3073 written back, 16039 free before
+[58] Dec 19 12:22:24 Child connection from 10.0.2.2:55602
+[58] Dec 19 12:22:24 Exit before auth from <10.0.2.2:55602>: Exited normally
+stall-load: hold 38.2 s free 64264-102512 KiB available 101884 KiB holder 0 MiB reads 136832 uploads 6482 dirtied 23552 purged 16496 longest sleep 0.255 s
+<6>[40.300000] memory: reclaim: 13649 frames from the caches, 3329 written back, 16038 free before
+<6>[41.468000] memory: reclaim: 14551 frames from the caches, 2817 written back, 16044 free before
+[59] Dec 19 12:22:26 Child connection from 10.0.2.2:48332
+[59] Dec 19 12:22:26 Exit before auth from <10.0.2.2:48332>: Exited normally
+<6>[42.756000] memory: reclaim: 13358 frames from the caches, 2561 written back, 16046 free before
+<6>[43.236000] memory: reclaim: 10171 frames from the caches, 513 written back, 16021 free before
+[60] Dec 19 12:22:28 Child connection from 10.0.2.2:48348
+[60] Dec 19 12:22:28 Exit before auth from <10.0.2.2:48348>: Exited normally
+<6>[44.400000] memory: reclaim: 10372 frames from the caches, 2558 written back, 16011 free before
+stall-load: hold 43.2 s free 65072-98984 KiB available 93236 KiB holder 12 MiB reads 139136 uploads 6509 dirtied 21504 purged 16192 longest sleep 0.256 s
+<6>[44.924000] memory: reclaim: 8050 frames from the caches, 0 written back, 16047 free before
+[61] Dec 19 12:22:30 Child connection from 10.0.2.2:48360
+[61] Dec 19 12:22:30 Exit before auth from <10.0.2.2:48360>: Exited normally
+<6>[45.908000] memory: reclaim: 12166 frames from the caches, 769 written back, 16042 free before
+<6>[46.776000] memory: reclaim: 11208 frames from the caches, 1025 written back, 16047 free before
+<6>[47.592000] memory: reclaim: 10769 frames from the caches, 512 written back, 16043 free before
+[62] Dec 19 12:22:32 Child connection from 10.0.2.2:48364
+[62] Dec 19 12:22:32 Exit before auth from <10.0.2.2:48364>: Exited normally
+<6>[48.336000] memory: reclaim: 11100 frames from the caches, 513 written back, 16045 free before
+<6>[49.116000] memory: reclaim: 9886 frames from the caches, 0 written back, 16047 free before
+[63] Dec 19 12:22:34 Child connection from 10.0.2.2:48378
+[63] Dec 19 12:22:34 Exit before auth from <10.0.2.2:48378>: Exited normally
+stall-load: hold 48.2 s free 67048-107884 KiB available 98404 KiB holder 0 MiB reads 144000 uploads 6510 dirtied 23040 purged 16256 longest sleep 0.254 s
+<6>[49.904000] memory: reclaim: 10127 frames from the caches, 513 written back, 16047 free before
+<6>[51.140000] memory: reclaim: 12489 frames from the caches, 2774 written back, 15989 free before
+<6>[51.552000] memory: reclaim: 9398 frames from the caches, 256 written back, 16044 free before
+[64] Dec 19 12:22:36 Child connection from 10.0.2.2:55312
+[64] Dec 19 12:22:36 Exit before auth from <10.0.2.2:55312>: Exited normally
+<6>[52.896000] memory: reclaim: 12539 frames from the caches, 4093 written back, 16039 free before
+<6>[53.180000] memory: reclaim: 7654 frames from the caches, 0 written back, 16020 free before
+[65] Dec 19 12:22:38 Child connection from 10.0.2.2:55318
+[65] Dec 19 12:22:38 Exit before auth from <10.0.2.2:55318>: Exited normally
+<6>[54.180000] memory: reclaim: 8295 frames from the caches, 2047 written back, 16036 free before
+stall-load: hold 53.2 s free 64592-102636 KiB available 95764 KiB holder 0 MiB reads 141824 uploads 6416 dirtied 20992 purged 16188 longest sleep 0.255 s
+<6>[55.644000] memory: reclaim: 13053 frames from the caches, 1660 written back, 15860 free before
+[66] Dec 19 12:22:40 Child connection from 10.0.2.2:55328
+[66] Dec 19 12:22:40 Exit before auth from <10.0.2.2:55328>: Exited normally
+<6>[56.352000] memory: reclaim: 10907 frames from the caches, 1537 written back, 16047 free before
+<6>[57.272000] memory: reclaim: 10242 frames from the caches, 283 written back, 15614 free before
+[67] Dec 19 12:22:42 Child connection from 10.0.2.2:55336
+[67] Dec 19 12:22:42 Exit before auth from <10.0.2.2:55336>: Exited normally
+<6>[58.028000] memory: reclaim: 9033 frames from the caches, 1019 written back, 16045 free before
+<6>[59.232000] memory: reclaim: 10434 frames from the caches, 3067 written back, 16023 free before
+[68] Dec 19 12:22:44 Child connection from 10.0.2.2:55348
+[68] Dec 19 12:22:44 Exit before auth from <10.0.2.2:55348>: Exited normally
+stall-load: hold 58.3 s free 64580-92212 KiB available 91632 KiB holder 0 MiB reads 143040 uploads 6319 dirtied 19456 purged 16117 longest sleep 0.255 s
+<6>[60.728000] memory: reclaim: 5220 frames from the caches, 877 written back, 16047 free before
+<6>[60.736000] memory: reclaim: 8807 frames from the caches, 5001 written back, 16045 free before
+[69] Dec 19 12:22:46 Child connection from 10.0.2.2:36832
+[69] Dec 19 12:22:46 Exit before auth from <10.0.2.2:36832>: Exited normally
+<6>[61.872000] memory: reclaim: 10609 frames from the caches, 4347 written back, 16043 free before
+<6>[62.168000] memory: reclaim: 6782 frames from the caches, 30 written back, 16005 free before
+<6>[63.272000] memory: reclaim: 9951 frames from the caches, 3326 written back, 16034 free before
+[70] Dec 19 12:22:48 Child connection from 10.0.2.2:36848
+[70] Dec 19 12:22:48 Exit before auth from <10.0.2.2:36848>: Exited normally
+<6>[64.016000] memory: reclaim: 8486 frames from the caches, 2808 written back, 16029 free before
+stall-load: hold 63.3 s free 68216-95076 KiB available 95040 KiB holder 0 MiB reads 139136 uploads 6322 dirtied 19456 purged 16042 longest sleep 0.254 s
+<6>[65.232000] memory: reclaim: 9548 frames from the caches, 2558 written back, 16011 free before
+[71] Dec 19 12:22:50 Child connection from 10.0.2.2:36856
+[71] Dec 19 12:22:50 Exit before auth from <10.0.2.2:36856>: Exited normally
+<6>[66.456000] memory: reclaim: 11704 frames from the caches, 1346 written back, 15500 free before
+<6>[66.912000] memory: reclaim: 8227 frames from the caches, 318 written back, 15811 free before
+[72] Dec 19 12:22:52 Child connection from 10.0.2.2:36858
+[72] Dec 19 12:22:52 Exit before auth from <10.0.2.2:36858>: Exited normally
+<6>[68.024000] memory: reclaim: 9477 frames from the caches, 2557 written back, 16033 free before
+<6>[69.172000] memory: reclaim: 11008 frames from the caches, 1104 written back, 15477 free before
+[73] Dec 19 12:22:54 Child connection from 10.0.2.2:36862
+[73] Dec 19 12:22:54 Exit before auth from <10.0.2.2:36862>: Exited normally
+<6>[69.772000] memory: reclaim: 3661 frames from the caches, 177 written back, 16024 free before
+<6>[69.772000] memory: reclaim: 3493 frames from the caches, 169 written back, 16047 free before
+stall-load: hold 68.3 s free 65288-86688 KiB available 79824 KiB holder 10 MiB reads 140736 uploads 6221 dirtied 18944 purged 15954 longest sleep 0.255 s
+<6>[70.576000] memory: reclaim: 6058 frames from the caches, 2049 written back, 15952 free before
+[stall-load.md: 2 more lines here; the run of 4 held 4 reclaims, which freed 20408 frames and wrote back 4758 with 15803 to 16044 free before, and 0 waits for a request slot]
+<6>[71.668000] memory: reclaim: 8002 frames from the caches, 2560 written back, 16044 free before
+[74] Dec 19 12:22:56 Child connection from 10.0.2.2:49386
+[74] Dec 19 12:22:56 Exit before auth from <10.0.2.2:49386>: Exited normally
+<6>[72.632000] memory: reclaim: 4159 frames from the caches, 176 written back, 16012 free before
+<6>[72.636000] memory: reclaim: 5643 frames from the caches, 4168 written back, 16030 free before
+<6>[73.316000] memory: reclaim: 9004 frames from the caches, 547 written back, 15827 free before
+[75] Dec 19 12:22:58 Child connection from 10.0.2.2:49402
+[75] Dec 19 12:22:58 Exit before auth from <10.0.2.2:49402>: Exited normally
+<6>[74.384000] memory: reclaim: 9090 frames from the caches, 2811 written back, 16031 free before
+stall-load: hold 73.3 s free 65488-86816 KiB available 88996 KiB holder 0 MiB reads 139648 uploads 6194 dirtied 20992 purged 16067 longest sleep 0.257 s
+stall-load: hold longest sleep 0.281 s
+stall-load: phase readings at 73.3 s
+stall-load: count pgpgin 355036 4097856 delta 3742820
+stall-load: count pgpgout 493892 1499676 delta 1005784
+stall-load: count pgscan_kswapd 0 0 delta 0
+stall-load: count pgscan_direct 0 0 delta 0
+stall-load: count pgscan_direct_throttle 0 0 delta 0
+stall-load: count pgsteal_kswapd 0 0 delta 0
+stall-load: count pgsteal_direct 16064 686813 delta 670749
+stall-load: count pageoutrun 0 0 delta 0
+stall-load: count pgscan_file 0 449233 delta 449233
+stall-load: count pgsteal_file 0 109244 delta 109244
+stall-load: count workingset_refault_file 0 108714 delta 108714
+stall-load: count workingset_activate_file 0 10146 delta 10146
+stall-load: count unevictable_pgs_culled 0 0 delta 0
+stall-load: count oom_kill 0 0 delta 0
+stall-load: count bkl_wait_us 984389 25156982 delta 24172593
+stall-load: count bkl_wait_max_us 39892 39892 delta 0
+stall-load: count bkl_hold_max_us 321113 321113 delta 0
+stall-load: count majflt0 580 10922 delta 10342
+stall-load: count majflt1 551 9899 delta 9348
+stall-load: count majflt2 569 10754 delta 10185
+stall-load: count majflt3 599 11195 delta 10596
+stall-load: count majflt4 627 9951 delta 9324
+stall-load: count majflt5 755 7543 delta 6788
+stall-load: begin end /proc/stat
+stall-load: bkl_wait_us 25216268
+stall-load: bkl_wait_max_us 39892
+stall-load: bkl_wait_max_holds 1
+stall-load: bkl_wait_max_hold 128 16 39897
+stall-load: bkl_hold_max_us 321113
+stall-load: bkl_hold_max_entry take 0
+stall-load: bkl_hold_sample_us 194879
+stall-load: bkl_hold_sample_pc ffffffff803cd2c9 ffffffff8034c09e ffffffff8034d59c ffffffff8034d6f4 ffffffff803409c6 ffffffff8033d55d ffffffff8010907b ffffffff804665a8
+stall-load: bkl_hold_max_mark 1 0
+stall-load: bkl_hold_max_mark 2 0
+stall-load: bkl_hold_max_mark 4 0
+stall-load: bkl_hold_max_mark 8 0
+stall-load: bkl_hold_max_mark 16 0
+stall-load: bkl_hold_entry syscall 16 543797 12990292
+stall-load: bkl_hold_entry take 1 512519 8709941
+stall-load: bkl_hold_entry syscall 17 203207 4357732
+stall-load: bkl_hold_entry take 0 5 321113
+stall-load: bkl_hold_entry vector 0 122084 291544
+stall-load: bkl_hold_entry syscall 20 437 275754
+stall-load: bkl_hold_entry vector 14 19269 196604
+stall-load: bkl_hold_entry vector 54 9674 172077
+stall-load: bkl_hold_entry syscall 35 34343 141074
+stall-load: bkl_hold_entry syscall 1 158534 136446
+stall-load: bkl_hold_entry syscall 18 131330 71312
+stall-load: bkl_hold_entry vector 32 18660 59466
+stall-load: bkl_hold_entry syscall 0 36082 49383
+stall-load: bkl_hold_entry syscall 2 529 16433
+stall-load: bkl_hold_entry syscall 9 2621 6068
+stall-load: bkl_hold_entry syscall 57 57 3349
+stall-load: end end /proc/stat
+stall-load: begin end /proc/meminfo
+stall-load: MemTotal:       1027120 kB
+stall-load: MemFree:        78364 kB
+stall-load: MemAvailable:   89888 kB
+stall-load: Buffers:        11296 kB
+stall-load: Cached:         0 kB
+stall-load: SwapCached:     0 kB
+stall-load: Active:         964 kB
+stall-load: Inactive:       341540 kB
+stall-load: Active(anon):   0 kB
+stall-load: Inactive(anon): 336440 kB
+stall-load: Active(file):   964 kB
+stall-load: Inactive(file): 5100 kB
+stall-load: Unevictable:    0 kB
+stall-load: HeapPages:      17363
+stall-load: HeapUsed:       33571800
+stall-load: RcuPending:     0
+stall-load: RmapRecords:    85681
+stall-load: RmapLost:       0
+stall-load: RmapStale:      0
+stall-load: LowTotal:       45284 kB
+stall-load: LowFree:        45244 kB
+stall-load: SwapTotal:      0 kB
+stall-load: SwapFree:       0 kB
+stall-load: CommitLimit:    513560 kB
+stall-load: Committed_AS:   338324 kB
+stall-load: AnonHugePages:  0 kB
+stall-load: KReclaimable:   228 kB
+stall-load: Slab:           58156 kB
+stall-load: end end /proc/meminfo
+stall-load: begin end /sys/fs/cgroup/stall-low/memory.events
+stall-load: low 0
+stall-load: high 0
+stall-load: max 0
+stall-load: oom 0
+stall-load: oom_kill 0
+stall-load: oom_group_kill 0
+stall-load: end end /sys/fs/cgroup/stall-low/memory.events
+stall-load: begin end /sys/fs/cgroup/stall-low/memory.current
+stall-load: 134090752
+stall-load: end end /sys/fs/cgroup/stall-low/memory.current
+stall-load: begin end /sys/fs/cgroup/stall-low/memory.peak
+stall-load: 134160384
+stall-load: end end /sys/fs/cgroup/stall-low/memory.peak
+stall-load: begin end /sys/fs/cgroup/stall-high/memory.events
+stall-load: low 0
+stall-load: high 1
+stall-load: max 0
+stall-load: oom 0
+stall-load: oom_kill 0
+stall-load: oom_group_kill 0
+stall-load: end end /sys/fs/cgroup/stall-high/memory.events
+stall-load: begin end /sys/fs/cgroup/stall-high/memory.current
+stall-load: 134320128
+stall-load: end end /sys/fs/cgroup/stall-high/memory.current
+stall-load: begin end /sys/fs/cgroup/stall-high/memory.peak
+stall-load: 134348800
+stall-load: end end /sys/fs/cgroup/stall-high/memory.peak
+stall-load: begin end /sys/fs/cgroup/stall-load/memory.events
+stall-load: low 0
+stall-load: high 0
+stall-load: max 0
+stall-load: oom 0
+stall-load: oom_kill 0
+stall-load: oom_group_kill 0
+stall-load: end end /sys/fs/cgroup/stall-load/memory.events
+stall-load: begin end /sys/fs/cgroup/stall-load/memory.current
+stall-load: 625549312
+stall-load: end end /sys/fs/cgroup/stall-load/memory.current
+stall-load: begin end /sys/fs/cgroup/stall-load/memory.peak
+stall-load: 655126528
+stall-load: end end /sys/fs/cgroup/stall-load/memory.peak
+stall-load: result: kills 0
+stall-load: result: high events 1 current 134324224 high 76775424
+stall-load: result: low events 0 majflt 10342 others 9224
+stall-load: result: bursts 7
+<6>[75.676000] memory: reclaim: 6163 frames from the caches, 2353 written back, 16020 free before
+stall-load: load stopped at 74.1 s
+stall-load: status 0
+[23] Dec 19
+--- peer.1.out ---
+stall_peer: ready
+stall_peer: so far: probes 5 answered 5 failed 0 longest 0.004 s mean 0.002 s; echo sent 3152 KiB returned 3152 KiB longest wait 0.002 s failed 0
+stall_peer: so far: probes 10 answered 10 failed 0 longest 0.022 s mean 0.004 s; echo sent 6256 KiB returned 6256 KiB longest wait 0.026 s failed 0
+stall_peer: so far: probes 15 answered 15 failed 0 longest 0.022 s mean 0.004 s; echo sent 9376 KiB returned 9376 KiB longest wait 0.026 s failed 0
+stall_peer: so far: probes 20 answered 20 failed 0 longest 0.022 s mean 0.004 s; echo sent 12480 KiB returned 12480 KiB longest wait 0.026 s failed 0
+stall_peer: so far: probes 25 answered 25 failed 0 longest 0.022 s mean 0.004 s; echo sent 15600 KiB returned 15600 KiB longest wait 0.026 s failed 0
+stall_peer: so far: probes 30 answered 30 failed 0 longest 0.022 s mean 0.004 s; echo sent 18688 KiB returned 18688 KiB longest wait 0.026 s failed 0
+stall_peer: so far: probes 35 answered 35 failed 0 longest 0.022 s mean 0.003 s; echo sent 21792 KiB returned 21792 KiB longest wait 0.026 s failed 0
+stall_peer: result: probes 37 answered 37 failed 0 longest 0.022 s mean 0.003 s; echo sent 23056 KiB returned 23056 KiB longest wait 0.026 s failed 0
+--- etude ---
+@etude 1 begin machine.stall.bursts
+@etude 1 assert load pass
+@etude 1 assert answered pass
+@etude 1 assert victim pass
+@etude 1 assert high fail memory.high 76775424, 1 events, memory.current 134324224
+@etude 1 assert low fail 10342 major faults under memory.low against 9224 of the others
+@etude 1 end 5
+run: x86_64:stall: machine.stall.bursts on x86_64: failure: high failed: memory.high 76775424, 1 events, memory.current 134324224
