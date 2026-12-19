@@ -54,7 +54,8 @@
 #   data      4: pages of five kinds (anonymous, shared, memfd, tmpfs, System
 #             V) go to swap and come back intact twice; then swapoff takes
 #             every area away with every page back intact, and swapon puts
-#             the areas back with their priorities.
+#             the areas back with their priorities, as the case's exit does
+#             when it is stopped between the two.
 #   lock      5: the longest hold of the big lock that included reclaim or
 #             swap since the boot, from /sys/kernel/debug/mem_lock, at most
 #             16 ms. Its kernel's counts are those since the boot.
@@ -212,8 +213,20 @@ echo 0 > /proc/self/oom_score_adj
 # kids: what this case started in the background, stopped on every exit.
 kids=''
 mounts=''
+# swapback: the areas case 4 has turned off, as PATH:PRIORITY words.
+swapback=''
 case_n=''
 case_name=''
+
+# swap_on PATH:PRIORITY: turn an area on again at its priority. An area of a
+# negative priority had the kernel's own, which swapon without -p gives again.
+swap_on()
+{
+    case ${1#*:} in
+        -*) swapon "${1%:*}" ;;
+        *) swapon -p "${1#*:}" "${1%:*}" ;;
+    esac
+}
 
 # shellcheck disable=SC2329 # the traps run it
 finish()
@@ -223,6 +236,7 @@ finish()
     for p in $kids; do kill -TERM "$p" 2> /dev/null; done
     for p in $kids; do wait "$p" 2> /dev/null; done
     for m in $mounts; do umount "$m" 2> /dev/null || umount -l "$m" 2> /dev/null; done
+    for a in $swapback; do swap_on "$a"; done
     [ "$(cat "$DIR/case.pid" 2> /dev/null)" != $$ ] || rm -f "$DIR/case.pid"
     [ ! -f "$DIR/owner" ] || rc=3
     exit "$rc"
@@ -846,6 +860,7 @@ do_data()
         why="${why:+$why; }too little memory to take swap back: MemAvailable $avail kB, swap used $used kB"
     else
         off=''
+        swapback=$areas
         for a in $areas; do
             swapoff "${a%:*}" || off="$off ${a%:*}"
         done
@@ -859,15 +874,11 @@ do_data()
         [ "$stored" = 0 ] || [ "$stored" = - ] || why="${why:+$why; }zswap still holds $stored pages"
         [ "$(meminfo SwapTotal)" -eq 0 ] || why="${why:+$why; }SwapTotal is $(meminfo SwapTotal) kB after swapoff"
         case "$ANSWER" in *', 0 bad') ;; *) why="${why:+$why; }after swapoff: $ANSWER" ;; esac
-        # An area of a negative priority had the kernel's own, which swapon
-        # without -p gives again.
         back=''
         for a in $areas; do
-            case ${a#*:} in
-                -*) swapon "${a%:*}" || back="$back ${a%:*}" ;;
-                *) swapon -p "${a#*:}" "${a%:*}" || back="$back ${a%:*}" ;;
-            esac
+            swap_on "$a" || back="$back ${a%:*}"
         done
+        swapback=''
         now=$(tail -n +2 /proc/swaps | awk '{ printf "%s%s:%s used %s", s, $1, $5, $4; s = ", " }')
         figures="$figures; back on: $now"
         [ -z "$back" ] || why="${why:+$why; }swapon failed on$back"
