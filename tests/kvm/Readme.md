@@ -83,6 +83,20 @@ With `-g BDF`, on the Lenovo, which needs `-k` or `-w`, since the GPU's MSIs rea
 
 [`kvm-boot.sh`](kvm-boot.sh) boots a kernel and initramfs, or a raw disk under SeaBIOS, with `-accel kvm,kernel-irqchip=on`, or `-accel tcg`, and the console on a serial port it reads once a second. It passes on the token, `KVMGUEST OK` by default, and fails when QEMU ends without it or the console stays silent for 600 s, a bound on silence that `-w` changes, not on the boot's length. `-I split` keeps the PIC, IOAPIC and PIT in QEMU; `-I off` also keeps the local APIC there. Its header lists the options. [`corpus.sh`](corpus.sh) runs each test that a list runs, kvm-unit-tests' each through its own run of `run_tests.sh` with no timeout, except a test the list expects to fail, which keeps `unittests.cfg`'s limit so that a hang ends as that failure, and judges each result against the list; each test's line ends with the seconds it took, for the record, and its last line is `kvm-corpus: result: pass` or `fail` with the names of the tests that gave another result.
 
+### Memory pressure
+
+`tests/run mempressure` runs four cases on each architecture in a 256 MiB QEMU guest. The RAM root and the data disk are private to each case. `none` runs with no swap; `partition` formats the disk's partition as swap, `file` makes a 128 MiB nonsparse file on ext2, and `zram` sets the device's size to 128 MiB and enables it as swap. No disk or process outside the guest is changed.
+
+The [workload](memory-pressure.c) uses the proportions of the six largest processes recorded on the Lenovo on December 19 (CLion, Unity, dotnet, Steam, AssetImportWorker and steamwebhelper), first committing 75% of managed RAM across all six anonymous working sets, then growing them in size order toward 125%. The unprivileged workers have equal OOM adjustments. The test's controller and Dropbear are protected. A fresh authenticated SSH session across loopback runs at least once per growth or readback operation, and repeats until that operation finishes. Each login's guest monotonic elapsed seconds and the longest login are printed for the record. The case judges successful replies, completion of the load and kernel counter increments. There is no kernel count for the time an SSH login takes, so each login under load must finish within forty times the longest of three unloaded logins in the same boot. Etude bounds a lost reply as a loss of progress. This exercises SSH session setup and the TCP stack inside the guest.
+
+With swap, the first growth must succeed with no OOM kill, `pswpout` must increase, and verification of every word of each mapping must increase `pswpin`. The zram case also requires its recorded compressed backing to be smaller than its original data. The workers then grow beyond the sum of RAM and swap. In every case the first victim must be the largest worker, reaped with SIGKILL, and the kernel must count exactly one OOM kill. Each smaller worker must then read back all of its pages and a fresh SSH session must answer after the kill. The controller then kills and reaps its workers, and init disables swap and removes the swap file if it made one. Etude stops the machine and keeps the console if the case fails.
+
+To run one of the new cases alone, for example:
+
+    ARCH=i686 RACH2_CASES=machine.mempressure.none tests/run mempressure
+    ARCH=x86_64 RACH2_CASES=machine.mempressure.zram tests/run mempressure
+
+
 ## Results
 
 The processor profiles were qualified on the testing PC, Linux 6.18.58 (WSL's) with QEMU 10.2.1, by kvm-unit-tests' own SVM tests, `svm.flat` and `svm_npt.flat` at the KVM layer's revision, each test run alone by the outer QEMU, under TCG on `max-svm` and under KVM on `host-svm`. Their statuses are in [`ref/`](ref): 0 a pass, 77 a skip, 3 a failure, 127 a crash and 2 QEMU stopped without the test's exit. [`qualify.sh`](qualify.sh) runs the qualification again on any host, `sh tests/kvm/qualify.sh tcg max-svm`, the tests one at a time as [`svm-tests.list`](svm-tests.list) names them, and writes the same statuses.

@@ -1,0 +1,727 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.mempressure",
+  "summary": "Memory exhaustion and SSH responsiveness, with no swap, partition swap, ext2 file swap and zram",
+  "cases": [
+    {
+      "case_id": "machine.mempressure.none",
+      "behavior": "Six anonymous working sets exceed physical RAM with swap mode none; SSH responds, the largest is the only OOM victim, and swapped data survives",
+      "units": [
+        "tests/kvm/memory-pressure.c",
+        "tests/kvm/memory-pressure-init.sh",
+        "tests/cases/machine/mempressure_scenario.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "swap": "none"
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "mempressure_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "root in a disposable guest only",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "swap-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the guest and removes its disk overlay, retaining evidence on failure"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "guest",
+          "does": "boot the private RAM root with a fresh data disk"
+        },
+        {
+          "step_id": "pressure",
+          "stage": "execute",
+          "machine": "guest",
+          "does": "run the selected memory and SSH load, read the result and stop the machine"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "guest",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "pressure-image",
+            "disks": [
+              {
+                "name": "swap-disk",
+                "base": "swap-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 2,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "pressure=none"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "workload",
+          "checks": "The guest completed the workload, all SSH logins and, with swap, byte readback and swap counters",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "victim",
+          "checks": "The controller reaped the largest working set with SIGKILL and counted exactly one OOM kill",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cleanup",
+          "checks": "The guest reports status zero after releasing its workers and disabling swap",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        },
+        {"witness_id": "operation", "kind": "counter", "means": "a working set finished a growth or a readback", "limit": 29}
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 1200000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 120000000,
+            "ceiling_us": 360000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 2000,
+        "cpu_ceiling_millis": 2000,
+        "memory_bytes": 536870912,
+        "disk_bytes": 201326592,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "pressure-image",
+          "node": "images/mempressure-test.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "swap-image",
+          "node": "images/mempressure-swap.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "mempressure_scenario",
+          "node": "tests/cases/machine/mempressure_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "image",
+        "reason": "the fixture deliberately exhausts memory on a private QEMU machine with a disposable swap device"
+      }
+    },
+    {
+      "case_id": "machine.mempressure.partition",
+      "behavior": "Six anonymous working sets exceed physical RAM with swap mode partition; SSH responds, the largest is the only OOM victim, and swapped data survives",
+      "units": [
+        "tests/kvm/memory-pressure.c",
+        "tests/kvm/memory-pressure-init.sh",
+        "tests/cases/machine/mempressure_scenario.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "swap": "partition"
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "mempressure_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "root in a disposable guest only",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "swap-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the guest and removes its disk overlay, retaining evidence on failure"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "guest",
+          "does": "boot the private RAM root with a fresh data disk"
+        },
+        {
+          "step_id": "pressure",
+          "stage": "execute",
+          "machine": "guest",
+          "does": "run the selected memory and SSH load, read the result and stop the machine"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "guest",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "pressure-image",
+            "disks": [
+              {
+                "name": "swap-disk",
+                "base": "swap-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 2,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "pressure=partition"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "workload",
+          "checks": "The guest completed the workload, all SSH logins and, with swap, byte readback and swap counters",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "victim",
+          "checks": "The controller reaped the largest working set with SIGKILL and counted exactly one OOM kill",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cleanup",
+          "checks": "The guest reports status zero after releasing its workers and disabling swap",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        },
+        {"witness_id": "operation", "kind": "counter", "means": "a working set finished a growth or a readback", "limit": 29}
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 1200000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 120000000,
+            "ceiling_us": 360000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 2000,
+        "cpu_ceiling_millis": 2000,
+        "memory_bytes": 536870912,
+        "disk_bytes": 201326592,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "pressure-image",
+          "node": "images/mempressure-test.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "swap-image",
+          "node": "images/mempressure-swap.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "mempressure_scenario",
+          "node": "tests/cases/machine/mempressure_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "image",
+        "reason": "the fixture deliberately exhausts memory on a private QEMU machine with a disposable swap device"
+      }
+    },
+    {
+      "case_id": "machine.mempressure.file",
+      "behavior": "Six anonymous working sets exceed physical RAM with swap mode file; SSH responds, the largest is the only OOM victim, and swapped data survives",
+      "units": [
+        "tests/kvm/memory-pressure.c",
+        "tests/kvm/memory-pressure-init.sh",
+        "tests/cases/machine/mempressure_scenario.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "swap": "file"
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "mempressure_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "root in a disposable guest only",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "swap-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the guest and removes its disk overlay, retaining evidence on failure"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "guest",
+          "does": "boot the private RAM root with a fresh data disk"
+        },
+        {
+          "step_id": "pressure",
+          "stage": "execute",
+          "machine": "guest",
+          "does": "run the selected memory and SSH load, read the result and stop the machine"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "guest",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "pressure-image",
+            "disks": [
+              {
+                "name": "swap-disk",
+                "base": "swap-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 2,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "pressure=file"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "workload",
+          "checks": "The guest completed the workload, all SSH logins and, with swap, byte readback and swap counters",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "victim",
+          "checks": "The controller reaped the largest working set with SIGKILL and counted exactly one OOM kill",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cleanup",
+          "checks": "The guest reports status zero after releasing its workers and disabling swap",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        },
+        {"witness_id": "operation", "kind": "counter", "means": "a working set finished a growth or a readback", "limit": 29}
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 1200000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 120000000,
+            "ceiling_us": 360000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 2000,
+        "cpu_ceiling_millis": 2000,
+        "memory_bytes": 536870912,
+        "disk_bytes": 201326592,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "pressure-image",
+          "node": "images/mempressure-test.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "swap-image",
+          "node": "images/mempressure-swap.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "mempressure_scenario",
+          "node": "tests/cases/machine/mempressure_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "image",
+        "reason": "the fixture deliberately exhausts memory on a private QEMU machine with a disposable swap device"
+      }
+    },
+    {
+      "case_id": "machine.mempressure.zram",
+      "behavior": "Six anonymous working sets exceed physical RAM with swap mode zram; SSH responds, the largest is the only OOM victim, and swapped data survives",
+      "units": [
+        "tests/kvm/memory-pressure.c",
+        "tests/kvm/memory-pressure-init.sh",
+        "tests/cases/machine/mempressure_scenario.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "swap": "zram"
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "mempressure_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "root in a disposable guest only",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "swap-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the guest and removes its disk overlay, retaining evidence on failure"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "guest",
+          "does": "boot the private RAM root with a fresh data disk"
+        },
+        {
+          "step_id": "pressure",
+          "stage": "execute",
+          "machine": "guest",
+          "does": "run the selected memory and SSH load, read the result and stop the machine"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "guest",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "pressure-image",
+            "disks": [
+              {
+                "name": "swap-disk",
+                "base": "swap-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 2,
+            "memory_bytes": 268435456,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "pressure=zram"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "workload",
+          "checks": "The guest completed the workload, all SSH logins and, with swap, byte readback and swap counters",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "victim",
+          "checks": "The controller reaped the largest working set with SIGKILL and counted exactly one OOM kill",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cleanup",
+          "checks": "The guest reports status zero after releasing its workers and disabling swap",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        },
+        {"witness_id": "operation", "kind": "counter", "means": "a working set finished a growth or a readback", "limit": 29}
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 600000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 1200000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 120000000,
+            "ceiling_us": 360000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 2000,
+        "cpu_ceiling_millis": 2000,
+        "memory_bytes": 536870912,
+        "disk_bytes": 201326592,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "pressure-image",
+          "node": "images/mempressure-test.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "swap-image",
+          "node": "images/mempressure-swap.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "mempressure_scenario",
+          "node": "tests/cases/machine/mempressure_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "image",
+        "reason": "the fixture deliberately exhausts memory on a private QEMU machine with a disposable swap device"
+      }
+    }
+  ]
+}

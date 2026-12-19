@@ -113,6 +113,7 @@ installed-desktop|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unsh
 installed-rdp|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
 bigmem|qemu|full||8320|x86_64
 memory|qemu|core||4096
+mempressure|qemu,mke2fs|full||512
 parts|qemu,mformat,mtype|core
 bootpart|qemu|full
 loopdev|qemu,mformat,mcopy,mtype,mke2fs|full
