@@ -2262,11 +2262,11 @@ static void kin_meet(const struct bbuf *w, int last, uint64_t *out, int *n, int 
     uint64_t first, k, count = kin_owners(w, last, &first);
     struct bbuf *d;
 
-    for (k = 0; k <= count; k++) {
+    for (k = 0; k <= count && *n < WAY_LEVEL; k++) {
         const struct dirty_list *kin =
             k == count ? &kin_shared : &kin_owned[(first + k) % KIN_BUCKETS];
 
-        for (d = kin->tail; d && d->dirtied <= w->touched; d = d->kin_prev) {
+        for (d = kin->tail; d && d->dirtied <= w->touched && *n < WAY_LEVEL; d = d->kin_prev) {
             stat_visits++;
             if (must_precede(d, w, last)) {
                 way_meet(d, out, n, sp);
@@ -2287,8 +2287,11 @@ static void kin_meet(const struct bbuf *w, int last, uint64_t *out, int *n, int 
  * for each, which waits for that name's own block. The lists of the
  * classes are read for the keyed buffer of a block alone, whose last mark
  * is the latest of its images', so that a block of a thousand images costs
- * one walk of them. Returns how many, at most WAY_LEVEL. `wb_lock` is
- * held.
+ * one walk of them. Returns how many, at most WAY_LEVEL, and stops once it
+ * has that many, since the rest of the look could add none: a pointer
+ * block of a file a gigabyte long would otherwise read every dirty block
+ * of the file at each look, as `way_sweep` makes one for each WAY_LEVEL
+ * blocks it writes. `wb_lock` is held.
  */
 static int way_level(struct bbuf *b, uint64_t *out)
 {
@@ -2297,7 +2300,7 @@ static int way_level(struct bbuf *b, uint64_t *out)
     way_look++;
     b->seen = way_look;
     way_stack[sp++] = b;
-    while (sp > 0) {
+    while (sp > 0 && n < WAY_LEVEL) {
         struct bbuf *w = way_stack[--sp];
         struct bbuf *d;
         uint32_t i;
@@ -2312,7 +2315,7 @@ static int way_level(struct bbuf *b, uint64_t *out)
             continue;
         }
         last = block_last(w);
-        for (d = firsts.tail; d && d->dirtied <= w->touched; d = d->dirty_prev) {
+        for (d = firsts.tail; d && d->dirtied <= w->touched && n < WAY_LEVEL; d = d->dirty_prev) {
             stat_visits++;
             if (must_precede(d, w, last)) {
                 way_meet(d, out, &n, &sp);
