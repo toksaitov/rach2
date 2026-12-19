@@ -556,6 +556,56 @@ millisecond later, which no reading of the clock may see; it fails with
 for a thread of another process.
 Another text fails with
 .Er EINVAL .
+.It Pa block/lag
+Mode 0600; a Rach2 file with no Linux counterpart, made only when
+.Ql rach2.blocklag
+is on the boot line: the control of the lag device that the option puts
+over disk 0's partitions, for the tests of swap's error paths.
+Reads a line
+.Ql NAME VALUE
+for each of
+.Ql lag ,
+the lag in hundredths of a second;
+.Ql held ,
+1 while the answers are held;
+.Ql waiting ,
+the transfers and flushes whose answer is not delivered;
+.Ql reads
+and
+.Ql writes ,
+the transfers submitted since the boot;
+.Ql completions ,
+the answers delivered;
+.Ql fail_writes
+and
+.Ql fail_reads ,
+the choices below; and
+.Ql writes_failed
+and
+.Ql reads_failed ,
+the transfers they failed.
+A write of
+.Ql lag N
+sets the lag to N hundredths of a second, 1 to 1000000, for the
+transfers made from then on;
+.Ql hold 1
+holds every answer until
+.Ql hold 0 ,
+after which each comes due after the lag;
+.Ql fail_writes N
+fails every Nth write from then on, and 0 none; and
+.Ql fail_reads PID
+fails every read a thread of process PID makes, and 0 none, as Linux's
+fail_make_request limits its failures to the tasks whose make-it-fail is
+set.
+A failed transfer moves nothing and is answered with
+.Er EIO
+after the lag, a read's buffer left full of 0xEE.
+Another text fails with
+.Er EINVAL ,
+and a read or a write with
+.Er ENODEV
+when the machine has no disk 0.
 .It Pa vfs/bind_trace
 Mode 0600; a Rach2 file with no Linux counterpart, for the mount suite's
 rows on a bind whose source moves while it waits.
