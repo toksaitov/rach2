@@ -252,3 +252,27 @@ On the Lenovo, from 16:17 to 16:34, the same server ran beside the installed one
 | the release, af6bf17e5d | memory | 7.1, 4, 1586 ms | 29.1, 212 ms |
 
 Drawing on the GPU costs nothing that this measure sees. The branch's server sends fewer frames than the release's, more of them sharpening passes, and is sharp within 0.3 s at 2992x1692 where the release took 1.6 s. Neither reaches the 19.1 frames a second that #6390 measured at 2992x1692 on 2026-12-17. The editor itself on the new server waits for the owner, whose account alone has Unity's sign-in.
+
+## Scrolling's frame rate against the release, 2026-12-19
+
+From 18:44 to 19:34 each server ran in turn beside the installed one on the Lenovo, as for #6586, with the desktop in memory, Firefox in kiosk on `page.html#scroll` and `rdp-measure -n 30 -e 30 scroll` on the Lenovo at 2992x1692 and 200%, then at 1496x846 and 100%, AVC420 coded by `vaapi-upload`. The test account's session ended between servers. The release's server, row A, gave #6586's figures again.
+
+| Row | Server | 2992x1692: frames a second, freezes over 250 ms, sharp after | 1496x846: frames a second, freezes, sharp after |
+|---|---|---|---|
+| A | the release, af6bf17e5d | 7.1, 4, 1611 ms | 29.0, 0, 237 ms |
+| B | the branch, d7a4817af | 6.0, 22, 178 ms | 25.7, 0, 213 ms |
+| C | the branch at a constant bit rate (`RDP_VAAPI_CBR`) | 8.8, 3, 207 ms (p95 1736) | 29.0, 0, 0 ms |
+| D | 42e6c17bde: a motion's change a frame's share, passes after a longer rest | 6.7, 1, 417 ms | 26.1, 0, 207 ms |
+| E | 42e6c17bde at a constant bit rate | 10.1, 0, 285 ms (p95 1651) | 28.9, 0, 228 ms |
+| X2 | 42e6c17bde with a frame's share for every change | 8.2, 0, 388 ms | 25.9, 0, 214 ms |
+| F | eb7f30c884, three runs at 2992x1692 | 6.8, 6, 0 ms; 7.1, 1, 393 ms; 7.3, 1, 381 ms | 28.6, 0, 109 ms |
+
+Coding at the encoder's own quantizers cost the frames, and the rate rules did not: at a constant bit rate the branch's server, C and E, gave as many frames as the release or more. Three things made the quantizer path slower:
+
+* A change after a rest had half a second of the rate, so a scroll's first picture was 47 to 65 KB at 2992x1692, three times the rest, and held back the next while the client decoded it. X2 gave every change but an IDR a frame's share, and the frames rose from 6.7 to 8.2.
+* On the HD 4400 a picture at the encoder's own quantizers takes half as long again to code: over 1,000 pictures at 1496x846, 24.5 ms against 15.5 at a constant bit rate, though its pictures were no bigger, 14 to 17 KB against 12 to 26. No change to the rate rules recovers that, so at 1496x846 the quantizer path stayed a tenth short of the release.
+* Every fall of the rate in the quantizer path's runs and the constant bit rate's alike came from the round trip: the client reported no queue, and TCP lost nothing. The link's best, set by a small picture sent alone, was 5 to 6 ms at 1496x846 and 18 to 65 ms at 2992x1692, so a motion's 90 to 250 ms, mostly the client decoding on the same two cores, read as congestion. That is the same for both, so it does not set them apart.
+
+At a constant bit rate the passes after a scroll at 2992x1692 took up to 1.7 s to make the text sharp, as the release's did; at the quantizers they take under 0.5 s. The server therefore codes at its own quantizers only a desktop larger than 1920x1080, and a smaller one at a constant bit rate (eb7f30c884). F measures it: at 2992x1692 a mean of 7.35 frames a second against the release's 7.1, freezes no more than the release's in two of three runs, and sharp text in under 0.4 s against 1.6; at 1496x846 the release's coding, 28.6 frames a second against 29.0, which is the spread of runs at the 30-frame ceiling, and sharp in 0.11 s. 1920x1080 itself was not measured. `encoder-case --vaapi`, which now asks for the quantizers by `RDP_VAAPI_QP` at its 320x240 page, passed on the HD 4400. The GPU's four engines kept a reset count of 0. [Task 6604](https://github.com/toksaitov/rach2/issues/6604)
+
+In #6586's runs the journal had at 2992x1692 about 20 MiB a minute from the branch's server and 5.4 MiB in the first minute from the release's, which started 8 to 11 new streams as its rate fell.
