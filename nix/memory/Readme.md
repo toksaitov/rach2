@@ -22,7 +22,7 @@ The swap partition is made once, as root, with `mkswap -L swap /dev/diskNpM`; th
 | `vm.overcommit_memory` | 0 | Linux's heuristic: only a single charge larger than memory and swap together fails |
 | systemd-oomd, earlyoom | off | the kernel alone ends a process, when memory runs out or a stall lasts |
 
-NixOS writes zswap's parameters to `/sys/module/zswap/parameters` through path units that wait for each file, so a kernel without zswap leaves the units waiting and sends pages to the partition as they are.
+NixOS writes zswap's parameters to `/sys/module/zswap/parameters` through path units, each of which waits for its file. The kernel's zswap has no `shrinker_enabled`, so that unit waits for good; a kernel without zswap leaves them all waiting and sends pages to the partition as they are.
 
 The OOM killer never chooses a process at -1000, and takes half of memory off the score of one at -500, so that it goes before a process at 0 only when it holds half of memory more. journald, rdpd and tailscaled are at -1000, set by their units. sshd sets -1000 on its listener itself, and gives each login the value it started with, so its unit sets none, which every login would otherwise inherit. logind, the system bus, and each session's compositor, Xwayland and session manager are at -500, through `rach2.desktop.oomScoreAdjust`.
 
