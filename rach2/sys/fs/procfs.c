@@ -43,6 +43,8 @@
 #include "../mm/pagecache.h"
 #include "../mm/pressure.h"
 #include "../mm/rmap.h"
+#include "../mm/swap.h"
+#include "../mm/swapfile.h"
 #include "bcache.h"
 #include "dcache.h"
 #include "ext2.h"
@@ -2832,8 +2834,9 @@ static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
  * written since, the ones Linux has copied from the file; gdb's gcore leaves
  * the others out of a core and reads them from the file. The kernel does not
  * count the processes that map a page, so Pss is Rss, a page another process
- * also maps being counted whole to each; there is no swap, so its fields
- * are 0. AnonHugePages is what transparent huge pages map in the region,
+ * also maps being counted whole to each. Swap is the region's entries that
+ * name a slot of swap (`paging_user_swapped`), and SwapPss the same, as Pss
+ * is Rss. AnonHugePages is what transparent huge pages map in the region,
  * the huge zero page aside (`paging_user_huge`), and THPeligible whether a
  * fault may map one there (`thp_region_eligible`), after Locked, as in
  * Linux's order. Locked is Rss for a locked region,
@@ -2864,7 +2867,7 @@ static int procfs_gen_smaps(struct procfs_text *t, int pid)
         return -EINTR;
     }
     for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
-        unsigned long present, clean, dirty, anon;
+        unsigned long present, clean, dirty, anon, swapped;
         int shared = r->type == VM_SHARED;
         int of_file = r->file || r->type == VM_CODE || r->type == VM_DATA;
 
@@ -2883,8 +2886,9 @@ static int procfs_gen_smaps(struct procfs_text *t, int pid)
         ap_smaps_kb(t, "Referenced:", clean + dirty);
         ap_smaps_kb(t, "Anonymous:", !of_file ? clean + dirty : shared ? 0 : anon);
         ap_smaps_kb(t, "AnonHugePages:", paging_user_huge(mm->dir, r->start, r->end));
-        ap_smaps_kb(t, "Swap:", 0);
-        ap_smaps_kb(t, "SwapPss:", 0);
+        swapped = paging_user_swapped(mm, r->start, r->end);
+        ap_smaps_kb(t, "Swap:", swapped);
+        ap_smaps_kb(t, "SwapPss:", swapped);
         ap_smaps_kb(t, "Locked:", (r->prot & VM_PROT_LOCKED) ? clean + dirty : 0);
         ap_str(t, "THPeligible:    ");
         ap_u32_width(t, (uint32_t)thp_region_eligible(mm, r), 8);
@@ -3283,7 +3287,7 @@ static void procfs_status_memory(struct procfs_text *t, struct mm *mm)
     ap_kb(t, "VmStk", mm_bytes(mm, VM_STACK));
     ap_kb(t, "VmExe", mm_bytes(mm, VM_CODE));
     ap_kb(t, "VmLib", mm_bytes(mm, VM_FILE));
-    ap_kb(t, "VmSwap", 0);
+    ap_kb(t, "VmSwap", mm_swapents(mm) * PAGE_SIZE);
 }
 
 /** Append the lines of `p`'s status record that follow its memory sizes,
@@ -5130,8 +5134,9 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * (`kheap_reclaimable`), all of which reclaim gives back under pressure, so
  * MemAvailable is the free count and the three together, as Linux's
  * si_mem_available adds its reclaimable kernel memory. SwapCached, which IGT
- * adds to Cached, is 0, as SwapTotal and SwapFree are, since nothing is
- * swapped. Active and Inactive, with their anon and file parts, and
+ * adds to Cached, is the frames the swap cache holds, and SwapTotal and
+ * SwapFree the slots of the swap areas and the free ones (mm/swap.h).
+ * Active and Inactive, with their anon and file parts, and
  * Unevictable are the page lists (mm/lru.h), which hold the pages processes
  * map: Linux's lists hold its page cache's unmapped pages too, which here
  * Cached counts alone. HeapPages and HeapUsed are the kernel heap's pages
@@ -5173,10 +5178,12 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     size_t committed = vm_commit_pages();
     struct lru_counts lru;
     struct rmap_counts rmap;
+    struct swap_counts swap;
 
     kheap_stats(&heap_pages, &heap_bytes);
     lru_counts(&lru);
     rmap_counts(&rmap);
+    swap_counts(&swap);
 
     ap_str(t, "MemTotal:       ");
     ap_frames_as_kb(t, total);
@@ -5188,7 +5195,8 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_frames_as_kb(t, buffers);
     ap_str(t, "Cached:         ");
     ap_frames_as_kb(t, cached);
-    ap_str(t, "SwapCached:            0 kB\n");
+    ap_str(t, "SwapCached:     ");
+    ap_frames_as_kb(t, (size_t)swap.cached);
     ap_str(t, "Active:         ");
     ap_frames_as_kb(t, lru.pages[LRU_ACTIVE_ANON] + lru.pages[LRU_ACTIVE_FILE]);
     ap_str(t, "Inactive:       ");
@@ -5222,8 +5230,10 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_frames_as_kb(t, low_total);
     ap_str(t, "LowFree:        ");
     ap_frames_as_kb(t, low_free);
-    ap_str(t, "SwapTotal:             0 kB\n");
-    ap_str(t, "SwapFree:              0 kB\n");
+    ap_str(t, "SwapTotal:      ");
+    ap_frames_as_kb(t, (size_t)swap.total);
+    ap_str(t, "SwapFree:       ");
+    ap_frames_as_kb(t, (size_t)swap.free);
     ap_str(t, "CommitLimit:    ");
     ap_frames_as_kb(t, commit_limit_frames);
     ap_str(t, "Committed_AS:   ");
@@ -5238,13 +5248,60 @@ static int procfs_gen_meminfo(struct procfs_text *t)
 }
 
 /**
+ * Render /proc/swaps as Linux's swap_show does: its header, then a row for
+ * each swap area, its name with a space, a tab, a newline and a backslash
+ * written in octal and padded to 40 columns, "partition" or "file", its
+ * size and use in kilobytes, each followed by a second tab below 10000000,
+ * and its priority. The name is the one swapon was given.
+ */
+static int procfs_gen_swaps(struct procfs_text *t)
+{
+    struct swap_row row;
+    int i;
+
+    ap_str(t, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    for (i = 0; i < SWAP_AREAS; i++) {
+        const char *c;
+        int width = 0;
+
+        if (!swap_area_row(i, &row)) {
+            continue;
+        }
+        for (c = row.path; *c; c++) {
+            if (*c == ' ' || *c == '\t' || *c == '\n' || *c == '\\') {
+                ap_ch(t, '\\');
+                ap_ch(t, (char)('0' + ((unsigned char)*c >> 6)));
+                ap_ch(t, (char)('0' + (((unsigned char)*c >> 3) & 7)));
+                ap_ch(t, (char)('0' + ((unsigned char)*c & 7)));
+                width += 4;
+            } else {
+                ap_ch(t, *c);
+                width++;
+            }
+        }
+        do {
+            ap_ch(t, ' ');
+        } while (++width < 40);
+        ap_str(t, row.partition ? "partition\t" : "file\t\t");
+        ap_u64(t, row.size_kib);
+        ap_str(t, row.size_kib < 10000000u ? "\t\t" : "\t");
+        ap_u64(t, row.used_kib);
+        ap_str(t, row.used_kib < 10000000u ? "\t\t" : "\t");
+        ap_int(t, row.prio);
+        ap_ch(t, '\n');
+    }
+    return t->len;
+}
+
+/**
  * Render /proc/vmstat: the counters of Linux's file that procps's vmstat
  * reads, of those the kernel keeps. nr_free_pages and nr_file_pages are the
  * free pages and those of the page caches and the buffer cache; pgpgin and
  * pgpgout the kilobytes read from and written to the disks since boot, counted
  * over the whole disks, as Linux counts them; nr_anon_transparent_hugepages
- * the transparent huge pages mapped, each once (`thp_mapped`); pswpin and
- * pswpout 0, since nothing is swapped; pgsteal_direct the frames reclaim
+ * the transparent huge pages mapped, each once (`thp_mapped`); nr_swapcached
+ * the frames of the swap cache, and pswpin and pswpout the pages read from
+ * and written to swap since boot (mm/swap.h); pgsteal_direct the frames reclaim
  * has given back to the processes that asked for them and oom_kill the
  * victims the out-of-memory path has chosen (`mem_pressure_counts`); the
  * sizes of the page lists, nr_inactive_anon to nr_unevictable, and the
@@ -5272,6 +5329,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     uint32_t in = 0, out = 0, major, minor;
     struct mem_pressure_counts pressure;
     struct lru_counts lru;
+    struct swap_counts swap;
     const block_device_t *dev, *alias;
     const char *name;
     int i, got;
@@ -5286,6 +5344,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
         out += dev->stats.write_sectors / 2u + (alias ? alias->stats.write_sectors / 2u : 0);
     }
     lru_counts(&lru);
+    swap_counts(&swap);
     ap_str(t, "nr_free_pages ");
     ap_ulong(t, (unsigned long)free_frames);
     ap_str(t, "\nnr_inactive_anon ");
@@ -5306,7 +5365,13 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     ap_u32(t, out);
     ap_str(t, "\nnr_anon_transparent_hugepages ");
     ap_u32(t, thp_mapped());
-    ap_str(t, "\npswpin 0\npswpout 0\npgactivate ");
+    ap_str(t, "\nnr_swapcached ");
+    ap_u64(t, swap.cached);
+    ap_str(t, "\npswpin ");
+    ap_u64(t, swap.pswpin);
+    ap_str(t, "\npswpout ");
+    ap_u64(t, swap.pswpout);
+    ap_str(t, "\npgactivate ");
     ap_u64(t, lru.activate);
     ap_str(t, "\npgdeactivate ");
     ap_u64(t, lru.deactivate);
@@ -11048,6 +11113,7 @@ static const struct {
     {SYNTH_SYS_INOTIFY_WATCHES, &inotify_max_user_watches, SYSCTL_ULONG, 0, 0x7FFFFFFF},
     {SYNTH_SYS_MAX_MAP_COUNT, &vm_max_map_count, SYSCTL_INT, 0, 0x7FFFFFFF},
     {SYNTH_SYS_OVERCOMMIT_MEMORY, &vm_overcommit_memory, SYSCTL_INT, 0, 2},
+    {SYNTH_SYS_SWAPPINESS, &vm_swappiness, SYSCTL_INT, 0, 200},
     {SYNTH_SYS_OVERFLOWGID, &ns_overflowgid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_OVERFLOWUID, &ns_overflowuid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_NR_OPEN, &fd_nr_open, SYSCTL_UINT, FD_NR_OPEN_MIN, FD_NR_OPEN_MAX},
@@ -13258,9 +13324,7 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
         len = procfs_gen_lockdep(t, vp->kind == VNODE_PROC_LOCKDEP);
 #endif
     } else if (vp->kind == VNODE_PROC_SWAPS) {
-        /* Linux's header, and no area under it, there being no swap. */
-        ap_str(t, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
-        len = t->len;
+        len = procfs_gen_swaps(t);
     } else if (vp->kind == VNODE_PROC_VERSION) {
         /* Linux's "Linux version", then uname's release and version. */
         ap_str(t, UTS_SYSNAME " version " UTS_RELEASE " " UTS_VERSION "\n");

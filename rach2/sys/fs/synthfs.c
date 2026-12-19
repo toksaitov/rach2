@@ -354,7 +354,7 @@ static const struct {
                {23, "queues_max", "256\n"},
                {0, "vm", 0},
                {29, "overcommit_memory", ""},
-               {29, "swappiness", "60\n"},
+               {29, "swappiness", ""},
                {29, "max_map_count", ""},
                {6, "overflowgid", ""},
                {6, "overflowuid", ""},
@@ -591,7 +591,8 @@ static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,
                                         SYNTH_SYS_SCHED_RT_PERIOD,
                                         SYNTH_SYS_SCHED_RT_RUNTIME,
                                         SYNTH_SYS_IP_LOCAL_PORT_RANGE,
-                                        SYNTH_SYS_OVERCOMMIT_MEMORY};
+                                        SYNTH_SYS_OVERCOMMIT_MEMORY,
+                                        SYNTH_SYS_SWAPPINESS};
 
 int synth_sys_writable(int entry)
 {

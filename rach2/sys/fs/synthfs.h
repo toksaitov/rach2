@@ -464,6 +464,9 @@ int synth_sys_count(void);
 /* The entry of vm/overcommit_memory, whose value is mm/commit.h's
  * `vm_overcommit_memory`, which procfs reads and writes. */
 #define SYNTH_SYS_OVERCOMMIT_MEMORY      30
+/* The entry of vm/swappiness, whose value is mm/swap.h's `vm_swappiness`,
+ * which takes a write. */
+#define SYNTH_SYS_SWAPPINESS             31
 #define SYNTH_SYS_OVERFLOWGID            33
 #define SYNTH_SYS_OVERFLOWUID            34
 #define SYNTH_SYS_BOOT_ID                36
