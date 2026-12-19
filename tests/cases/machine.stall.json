@@ -166,7 +166,7 @@
           "witness_id": "window",
           "kind": "counter",
           "means": "the load printed a five-second record of its baseline or hold",
-          "limit": 14
+          "limit": 20
         }
       ],
       "bounds": {
@@ -634,7 +634,7 @@
           "witness_id": "window",
           "kind": "counter",
           "means": "the load printed a five-second record of its baseline or hold",
-          "limit": 14
+          "limit": 20
         }
       ],
       "bounds": {

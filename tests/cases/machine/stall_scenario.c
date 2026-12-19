@@ -53,6 +53,20 @@ static void take(struct result *r, const char *text)
     }
 }
 
+/** Whether `text` is a five-second record of the baseline or the hold, such
+ * as "hold 19.3 s free ...", and not the phase's closing "longest sleep". */
+static int window_record(const char *text)
+{
+    if (strncmp(text, "baseline ", 9) == 0) {
+        text += 9;
+    } else if (strncmp(text, "hold ", 5) == 0) {
+        text += 5;
+    } else {
+        return 0;
+    }
+    return strncmp(text, "longest ", 8) != 0;
+}
+
 /** Read and print each of the load's records until its status, marking
  * progress at each five-second record of the baseline and the hold. */
 static void records(struct lc *l, struct etude_case_machine *guest, uint64_t at, struct result *r)
@@ -72,8 +86,7 @@ static void records(struct lc *l, struct etude_case_machine *guest, uint64_t at,
         }
         printf("%s", line);
         fflush(stdout);
-        if (strncmp(line + sizeof(prefix) - 1, "baseline ", 9) == 0 ||
-            strncmp(line + sizeof(prefix) - 1, "hold ", 5) == 0) {
+        if (window_record(line + sizeof(prefix) - 1)) {
             etude_progress(l->c, "window", ++windows);
         }
         take(r, line + sizeof(prefix) - 1);
