@@ -69,6 +69,17 @@ static UINT32 pixel_format(uint32_t format)
     }
 }
 
+/**
+ * The format a surface command names on the wire, XRGB or ARGB, whatever the
+ * order of the frame's bytes. The codecs read the frame in its own format and
+ * give the client its colours; FreeRDP refuses a command of any other format,
+ * such as the red-first pictures a compositor on GLES gives.
+ */
+static UINT32 wire_format(uint32_t format)
+{
+    return format == RDP_FORMAT_ARGB8888 ? PIXEL_FORMAT_BGRA32 : PIXEL_FORMAT_BGRX32;
+}
+
 /** Whether the software H.264 encoder works here. */
 int video_h264_available(void)
 {
@@ -952,7 +963,7 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full, int pas
     start.timestamp = (UINT32)(conn_now_ns() / 1000000ULL);
     cmd.surfaceId = g->surface_id;
     cmd.codecId = codec_id(g->codec);
-    cmd.format = fmt;
+    cmd.format = wire_format(f->format);
     cmd.right = f->width;
     cmd.bottom = f->height;
     cmd.width = f->width;
