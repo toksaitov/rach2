@@ -661,6 +661,10 @@ int swap_reclaim(uintptr_t phys, int *freed)
         if (gone) {
             *freed = frame_unref(phys) == 0;
         }
+    } else {
+        /* An entry stayed, locked, pinned or busy: a slot that none names
+         * goes, as Linux frees an mlocked page's swap after try_to_unmap. */
+        (void)swap_cache_exclusive(phys);
     }
     writer_kick();
     return rc;
