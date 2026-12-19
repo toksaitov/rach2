@@ -1,4 +1,4 @@
-.Dd December 19, 2026
+.Dd December 20, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -2928,12 +2928,15 @@ The text is made at the open and again by a read from offset 0; the file
 has mode 0444, and a listing of the directory leaves it out.
 .Pp
 When a fault finds no frame, the kernel first takes back what the caches
-and the drivers can give.
-If that is not enough, it ends the process of the highest badness of
-those whose address space no spared process shares, with
+and the drivers can give and sends pages to swap.
+If that is not enough, or memory stalls as
+.Xr memory 7
+describes, it ends the process of the highest badness of those whose
+address space no spared process shares, with
 .Dv SIGKILL
-to every process that uses that space, and logs
-.Dl memory: oom: killed pid PID (COMM), N kib resident, oom_score_adj ADJ
+to every process that uses that space, and logs the choice, as
+.Xr memory 7
+shows.
 The process that faulted tries its access again; while the chosen process
 ends, no other is chosen.
 .It Pa /proc/PID/oom_score_adj

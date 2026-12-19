@@ -1,4 +1,4 @@
-.Dd December 19, 2026
+.Dd December 20, 2026
 .Dt MEMORY 7
 .Os
 .Sh NAME
@@ -45,7 +45,8 @@ pages of file mappings, private and shared, that no access has touched
 lately, by the kernel's active and inactive page lists, and the next access
 to such a page reads it from the file again; a page a shared mapping has
 written goes back to the file first; while a swap area is on, it also writes
-private anonymous pages to swap, which the next access reads back, as
+private anonymous pages, and those of shared memory, tmpfs files and
+memfds, to swap, which the next access reads back, as
 .Xr swapon 2
 describes, and waits for those writes before it ends a process.
 It also ends one, the same way, when memory's full pressure over ten
@@ -58,7 +59,8 @@ watermark and nothing sent to swap, or with no free frame at all, within
 every 10 seconds, as
 systemd-oomd ends a unit with Fedora's limit.
 The kernel log names each process ended, with the reason: stall, no
-progress, out of memory or memory.max.
+progress, out of memory or memory.max; see
+.Sx DIAGNOSTICS .
 .Dv RLIMIT_AS
 bounds the bytes covered by the regions; see
 .Xr limits 7 .
@@ -120,6 +122,39 @@ Usable is the available memory below the reach and unreachable the
 available memory at or above it, so on x86-64 unreachable is 0 on any
 machine of less than 64 TiB, or 64 GiB without 1 GiB pages; reserved is what the boot took of the usable
 memory, and managed what the frame allocator offers.
+It then reports reclaim's watermarks and the reserve, in frames:
+.Dl memory: watermarks: min N low N high N frames, reserve N
+.Pp
+A process ended to free memory is logged on one line as
+.Bd -literal -offset indent
+memory: oom: killed pid PID (COMM), reason REASON, N kib resident,
+N kib swapped, N kib page tables, oom_score_adj ADJ
+.Ed
+.Pp
+with its resident memory, its memory in swap and its page tables, and
+REASON
+.Ql stall ,
+.Ql no progress ,
+.Ql out of memory
+or
+.Ql memory.max .
+The victim of a sustained stall follows what the rule read, the free
+frames against the min or the low watermark:
+.Bd -literal -offset indent
+memory: oom: stall: full N% over 10 s, held N s, N pages of the working
+set read back, N frames free under the MARK mark N
+.Ed
+.Pp
+or, when no process may be ended,
+.Dl memory: oom: stall: no process may be ended
+An allocation refused when no process may be ended is logged, at most ten
+times in five seconds, as
+.Bd -literal -offset indent
+memory: oom: refused pid PID (COMM), reason REASON, no process may be
+ended, N kib resident, N kib swapped, N frames free, N records held back
+.Ed
+.Pp
+where the last count is the lines left out since the last one written.
 .Pp
 A kernel stack that runs out stops the machine with a record that says
 .Dl pid N ran past the end of its kernel stack
