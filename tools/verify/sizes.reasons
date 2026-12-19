@@ -165,6 +165,8 @@ rach2/sys/kvm/xen.c:area_rw params 7 the parameters are one access to guest or c
 rach2/sys/kvm/xen.c:mem_page params 7 the parameters are one access to guest or caller memory: the VM, the vCPU that logs its writes, the place, the buffer, its length and the operation
 rach2/sys/kvm/xen.c:mem_rw params 7 the parameters are one access to guest or caller memory: the VM, the vCPU that logs its writes, the place, the buffer, its length and the operation
 
+rach2/sys/lib/aes.c:sbox lines 150 a published circuit of 113 gates, transcribed gate by gate in its authors' order
+
 rach2/sys/lib/kfmt.c:k_vprintf nesting 5 a parser over an external format, one check per field in the format's order
 rach2/sys/lib/kfmt.c:k_vprintf lines 112 a parser over an external format, one check per field in the format's order
 

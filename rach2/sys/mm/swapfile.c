@@ -10,15 +10,20 @@
 #include "kheap.h"
 #include "mm.h"
 #include "swap.h"
+#include "../arch/arch.h"
 #include "../block/block.h"
+#include "../cmdline.h"
 #include "../fs/devfs.h"
 #include "../fs/fd.h"
 #include "../fs/vfs.h"
 #include "../klog.h"
+#include "../lib/aes.h"
 #include "../lib/kerrno.h"
+#include "../lib/krandom.h"
 #include "../lib/kstring.h"
 #include "../proc/mutex.h"
 #include "../proc/process.h"
+#include "../rtc.h"
 
 /* Linux's swap header (include/linux/swap.h, union swap_header): the
  * signature in the last ten bytes of the first page, and from byte 1024 the
@@ -58,6 +63,7 @@ static struct swap_file _files[SWAP_AREAS];
 static struct mutex _swapon_mutex;
 static int _mutex_ready;
 static int _least_prio = -1; /* the next default priority is one below */
+static int _crypt;           /* 1 when the AES code answers right, -1 when not, 0 before asked */
 
 /** Read a little-endian word of the header. */
 static uint32_t hdr_word(const uint8_t *h, uint32_t at)
@@ -354,7 +360,7 @@ static int map_file(const struct swap_file *sf, struct swap_area *a)
     return rc;
 }
 
-/** Free the tables of `a`. */
+/** Free the tables of `a`, and wipe and free its key. */
 static void area_free(struct swap_area *a)
 {
     if (a->map) {
@@ -362,14 +368,148 @@ static void area_free(struct swap_area *a)
                     (uint32_t)(((size_t)a->pages * sizeof(uint16_t) + PAGE_SIZE - 1) / PAGE_SIZE));
     }
     kfree(a->extents);
+    if (a->xts) {
+        aes_xts_wipe(a->xts);
+        kfree(a->xts);
+    }
     k_memset(a, 0, sizeof(*a));
+}
+
+/* Pages each code encrypts to time it: 1/4 MiB. */
+#define SPEED_PAGES 64
+
+/**
+ * Time the AES code in use over `SPEED_PAGES` pages of `page`, encrypted
+ * in place with the key `xts`. MiB/s, or 0 when the clock did not move or
+ * the run took past four seconds.
+ */
+static uint32_t crypt_speed(const struct aes_xts *xts, uint8_t *page)
+{
+    int64_t t0, ns;
+    uint32_t i;
+
+    t0 = rtc_monotonic_ns();
+    for (i = 0; i < SPEED_PAGES; i++) {
+        aes_xts_encrypt(xts, i, page, page, PAGE_SIZE);
+    }
+    ns = rtc_monotonic_ns() - t0;
+    if (ns <= 0 || ns > (int64_t)0xffffffffu) {
+        return 0;
+    }
+    /* 1/4 MiB in ns nanoseconds is 10^9 / 4 / ns MiB/s */
+    return 250000000u / (uint32_t)ns;
+}
+
+/**
+ * Log the speed of the code in use, and of the portable code too when
+ * AES-NI is in use, as Linux logs its RAID code's speed at boot: what
+ * encryption costs a page that swap writes or reads. Logs nothing when no
+ * memory is free. Under swapon's lock, before any area has a key, so that
+ * switching the code for the portable code's run touches no page.
+ */
+static void crypt_log(void)
+{
+    struct aes_xts *xts;
+    uint8_t *page;
+    uint32_t ni, ct;
+
+    xts = kmalloc(sizeof(*xts));
+    page = kmalloc(PAGE_SIZE);
+    if (xts && page) {
+        k_memset(page, 0, PAGE_SIZE);
+        aes_xts_setkey(xts, page);
+        ct = crypt_speed(xts, page);
+        if (aes_ni()) {
+            ni = ct;
+            (void)aes_use_ni(0);
+            ct = crypt_speed(xts, page);
+            (void)aes_use_ni(1);
+            klog(KLOG_INFO, "swap",
+                 "crypt: XTS-AES-256 by AES-NI, its known answers right, %u MiB/s; the "
+                 "portable code %u MiB/s",
+                 ni, ct);
+        } else {
+            klog(KLOG_INFO, "swap",
+                 "crypt: XTS-AES-256 by the portable code, its known answers right, %u MiB/s", ct);
+        }
+    }
+    kfree(page);
+    kfree(xts);
+}
+
+/**
+ * Choose the AES code at the first swapon that encrypts, and check it
+ * against its known answers (`aes_selftest`): AES-NI where `arch_aes_ni`
+ * allows it, otherwise, or when AES-NI answers wrong, the portable code.
+ * 0, or -EIO when no code answers right, so that no area takes a page it
+ * could not read back. Under swapon's lock.
+ */
+static int crypt_ready(void)
+{
+    int rc;
+
+    if (_crypt != 0) {
+        return _crypt > 0 ? 0 : -EIO;
+    }
+    if (aes_use_ni(arch_aes_ni())) {
+        rc = aes_selftest();
+        if (rc != 0) {
+            klog(KLOG_ERR, "swap",
+                 "crypt: AES-NI gives wrong answer %d; the portable code takes over", rc);
+            (void)aes_use_ni(0);
+        }
+    }
+    if (!aes_ni()) {
+        rc = aes_selftest();
+        if (rc != 0) {
+            klog(KLOG_ERR, "swap", "crypt: the portable AES gives wrong answer %d; swap is refused",
+                 rc);
+            _crypt = -1;
+            return -EIO;
+        }
+    }
+    _crypt = 1;
+    crypt_log();
+    return 0;
+}
+
+/**
+ * Give the area `a` a key of its own from the kernel's random generator,
+ * which is kept nowhere else and dies with the area, unless
+ * `rach2.noswapcrypt` is on the boot line. 0, -ENOMEM, or `crypt_ready`'s
+ * -EIO. In swapon's system call, as `krandom` needs.
+ */
+static int area_key(struct swap_area *a)
+{
+    uint8_t key[AES_XTS_KEY_LEN];
+    int rc;
+
+    if (kcmdline_has("rach2.noswapcrypt")) {
+        return 0;
+    }
+    rc = crypt_ready();
+    if (rc != 0) {
+        return rc;
+    }
+    a->xts = kmalloc(sizeof(*a->xts));
+    if (!a->xts) {
+        return -ENOMEM;
+    }
+    krandom_bytes(key, sizeof(key));
+    aes_xts_setkey(a->xts, key);
+    k_memset(key, 0, sizeof(key));
+    if (!krandom_is_trusted()) {
+        klog(KLOG_WARN, "swap", "on: the key comes from boot timing, not hardware entropy");
+    }
+    return 0;
 }
 
 /**
  * Make the tables of the area at `index` from the header `h` of the
  * partition or file `sf`, whose size is `bytes`: the map with the header's
- * page and the bad pages marked, and the runs of pages on the device. 0, or
- * -EINVAL, -ENOMEM, or the map's error, with nothing made.
+ * page and the bad pages marked, the runs of pages on the device, and the
+ * key (`area_key`). 0, or -EINVAL, -ENOMEM, -EIO, or the map's error, with
+ * nothing made.
  */
 static int area_make(int index, const struct swap_file *sf, const uint8_t *h, uint64_t bytes,
                      int prio)
@@ -427,6 +567,11 @@ static int area_make(int index, const struct swap_file *sf, const uint8_t *h, ui
     }
     a.cursor = 1;
     a.prio = prio;
+    rc = area_key(&a);
+    if (rc != 0) {
+        area_free(&a);
+        return rc;
+    }
     swap_areas[index] = a;
     return 0;
 }
@@ -546,9 +691,10 @@ int swap_on(const char *path, int flags)
     sf->used = 1;
     swap_area_publish(index);
     mutex_unlock(&_swapon_mutex);
-    klog(KLOG_INFO, "swap", "on: %s, %lu KiB, priority %d, %u runs", sf->path,
+    klog(KLOG_INFO, "swap", "on: %s, %lu KiB, priority %d, %u runs, %s", sf->path,
          (unsigned long)swap_areas[index].usable * (PAGE_SIZE / 1024u), prio,
-         (unsigned)swap_areas[index].extent_count);
+         (unsigned)swap_areas[index].extent_count,
+         swap_areas[index].xts ? "encrypted" : "not encrypted");
     return 0;
 }
 

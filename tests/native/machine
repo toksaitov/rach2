@@ -43,6 +43,7 @@ musl/wsetmusl a disposable ext2 volume of 256 MiB and a machine of 128 MiB that 
 musl/swapmusl a disposable disk prepared by mkswap and a second with an ext2 volume, and a machine of 128 MiB that its fill takes past memory
 musl/swapoffmusl a disposable disk of 96 MiB prepared by mkswap, and a machine of 128 MiB whose memory and swap its fills exhaust
 musl/swapvmamusl a disposable disk of 1 GiB prepared by mkswap, and a machine of 128 MiB that its ballast takes past memory eight times over
+musl/swapcryptmusl a disposable disk prepared by mkswap and a second with an ext2 volume, and a machine of 128 MiB that its fill takes past memory; with -c, root, cgroup2 and room for a swap file on an ext2 volume
 musl/swapiomusl rach2.blocklag on the boot line, whose lag device fails and holds the transfers of a disposable disk's swap partition, and a machine of 128 MiB that its fills take past memory and swap
 musl/shmswapmusl a disposable disk prepared by mkswap with room for twice the memory, and a machine of 128 MiB that its cycler takes past memory
 musl/zswapmusl a disposable disk of 512 MiB prepared by mkswap, and a machine of 128 MiB that its workers take past memory
