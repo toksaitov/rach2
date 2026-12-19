@@ -188,7 +188,7 @@ static int pci_present = 1;
    line, for the rows that expect one. The argument list is read with the
    compiler's own header, which names no type the kernel's disagree with. */
 #include <stdarg.h>
-#include <string.h>
+extern int strcmp(const char *a, const char *b);
 static const char *last_klog;
 static int last_link_mbps;
 static const char *last_link_duplex;
