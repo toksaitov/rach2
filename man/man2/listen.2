@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 20, 2026
 .Dt LISTEN 2
 .Os
 .Sh NAME
@@ -27,7 +27,13 @@ port of the ephemeral range,
 as on Linux, and
 .Xr getsockname 2
 reports it.
-Listeners may share a port at disjoint addresses.
+Listeners may share a port at disjoint addresses, and at one address when
+each has
+.Dv SO_REUSEPORT
+set and one user owns them all; each connection then goes to one of them,
+as
+.Xr setsockopt 2
+says.
 A dual-stack listener on :: covers both IPv4 and IPv6; IPV6_V6ONLY
 allows a separate IPv4 listener on the same port.
 A socket that is already listening or has any attached TCP control block
@@ -91,7 +97,9 @@ bound to port zero, are given an ephemeral port.
 .Sh ERRORS
 .Bl -tag -width "[EOPNOTSUPP]"
 .It Bq Er EADDRINUSE
-A live listener already uses the local port, or no ephemeral port is free.
+A live listener already uses the local port and does not share it by
+.Dv SO_REUSEPORT ,
+or no ephemeral port is free.
 .It Bq Er EBADF
 .Fa fd
 is not an open descriptor.

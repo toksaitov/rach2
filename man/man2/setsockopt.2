@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 20, 2026
 .Dt SETSOCKOPT 2
 .Os
 .Sh NAME
@@ -66,16 +66,31 @@ Set or get a boolean.
 A UDP bind may reuse a port when every socket already bound to it
 and the new socket have this option set, regardless of their owners.
 TCP listener ports can be reused after the listener closes without
-this option, but two live listeners cannot share a port.
+this option, but two live listeners share a port only by
+.Dv SO_REUSEPORT .
 .It Dv SO_REUSEPORT
-Set or get a boolean.
-UDP sockets of one owner, the effective user that made each, that all
-have it set may bind the same address and port.
-Each datagram for them goes to one of them, chosen by a hash of its
-addresses and ports, so that one sender's datagrams keep to one socket,
-as Linux spreads them.
-A stream socket refuses it with
-.Er ENOPROTOOPT .
+Set or get a boolean, on a socket of any type.
+Sockets of one owner, the effective user that made each, that all have it
+set share an address and port, as on Linux: UDP sockets may bind it, and
+TCP sockets may bind and listen on it.
+Each datagram for UDP sockets that share, and each connection for TCP
+listeners that share, goes to one of them, chosen by a keyed hash of its
+addresses and ports, as Linux spreads them, so that one sender's datagrams
+keep to one socket.
+TCP listeners share connections only with those of the same family,
+.Dv IPV6_V6ONLY ,
+address and
+.Dv SO_BINDTODEVICE ;
+a connection is never moved to another listener once its handshake has
+begun, and closing a listener ends the connections queued on it, as
+.Xr listen 2
+says.
+A socket of another user, or one without the option, gets
+.Er EADDRINUSE
+from
+.Xr bind 2
+or
+.Xr listen 2 .
 .It Dv SO_BROADCAST
 Set or get permission to send UDP to the limited or subnet broadcast
 address.
