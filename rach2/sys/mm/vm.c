@@ -27,6 +27,9 @@ static struct spinlock vm_dead_lock = SPINLOCK_INIT_NAMED("vm_dead_lock");
 /* Gap candidates examined since boot, which searches in different address
  * spaces add to at once (`gap_count`). */
 static volatile uint32_t gap_steps;
+/* The pages committed in every address space (`vm_commit_pages`), which
+ * changes of the regions of different spaces move at once. */
+static volatile uintptr_t commit_pages;
 
 /** Read the number of gap candidates examined since boot. */
 uint32_t vm_gap_steps(void)
@@ -564,6 +567,20 @@ int vm_guard_copy(vm_space_t *vm, uintptr_t from, uintptr_t len, uintptr_t to)
     return 0;
 }
 
+uintptr_t vm_commit_pages(void)
+{
+    return commit_pages;
+}
+
+void vm_commit_add(long pages)
+{
+    uintptr_t old;
+
+    do {
+        old = commit_pages;
+    } while (arch_atomic_cmpxchg_ptr(&commit_pages, old, old + (uintptr_t)pages) != old);
+}
+
 int vm_reserve(vm_space_t *vm, uint32_t n)
 {
     uint32_t limit = vm_max_map_count > 0 ? (uint32_t)vm_max_map_count : 0;
@@ -586,6 +603,10 @@ static void vm_grew(vm_space_t *vm, vm_type_t type, uint32_t prot, uintptr_t byt
     if (prot & VM_PROT_LOCKED) {
         vm->locked += bytes;
     }
+    if (prot & VM_PROT_ACCOUNT) {
+        vm->committed += bytes;
+        vm_commit_add((long)(bytes >> VM_PAGE_SHIFT));
+    }
 }
 
 /** Count `bytes` fewer covered by regions of type `type` and protection
@@ -597,10 +618,14 @@ static void vm_shrank(vm_space_t *vm, vm_type_t type, uint32_t prot, uintptr_t b
     if (prot & VM_PROT_LOCKED) {
         vm->locked -= bytes;
     }
+    if (prot & VM_PROT_ACCOUNT) {
+        vm->committed -= bytes;
+        vm_commit_add(-(long)(bytes >> VM_PAGE_SHIFT));
+    }
 }
 
-/** Give the region `r` of `vm` the protection `prot`, keeping the count of
- * locked bytes. */
+/** Give the region `r` of `vm` the protection `prot`, keeping the counts of
+ * locked and committed bytes. */
 static void vm_set_prot(vm_space_t *vm, vma_t *r, uint32_t prot)
 {
     vm_shrank(vm, r->type, r->prot, r->end - r->start);
@@ -608,13 +633,15 @@ static void vm_set_prot(vm_space_t *vm, vma_t *r, uint32_t prot)
     vm_grew(vm, r->type, r->prot, r->end - r->start);
 }
 
-/** Count no byte covered by any region of `vm`. */
+/** Count no byte covered by any region of `vm`, whose committed bytes the
+ * caller has taken from `vm_commit_pages` or never added to it. */
 static void vm_uncounted(vm_space_t *vm)
 {
     int type;
 
     vm->total = 0;
     vm->locked = 0;
+    vm->committed = 0;
     for (type = 0; type < VM_TYPES; type++) {
         vm->type_total[type] = 0;
     }
@@ -863,6 +890,7 @@ void vm_init(vm_space_t *vm)
     }
     vm->root = vm->first = vm->last = NULL;
     vm->count = 0;
+    vm_commit_add(-(long)(vm->committed >> VM_PAGE_SHIFT));
     vm_uncounted(vm);
     vm->nguards = 0;
     vm->gap_len = 0;
@@ -1434,6 +1462,49 @@ uintptr_t vm_covered(const vm_space_t *vm, uintptr_t start, uintptr_t end)
         total += e - s;
     }
     return total;
+}
+
+uintptr_t vm_committed(const vm_space_t *vm)
+{
+    return vm->committed;
+}
+
+uintptr_t vm_committed_in(const vm_space_t *vm, uintptr_t start, uintptr_t end)
+{
+    uintptr_t total = 0;
+    const vma_t *r;
+
+    if (start >= end) {
+        return 0;
+    }
+    for (r = vm_lower(vm, start); r && r->start < end; r = vm_next(r)) {
+        if (r->prot & VM_PROT_ACCOUNT) {
+            uintptr_t s = r->start > start ? r->start : start;
+            uintptr_t e = r->end < end ? r->end : end;
+
+            total += e - s;
+        }
+    }
+    return total;
+}
+
+uintptr_t vm_fork_committed(const vm_space_t *vm)
+{
+    uintptr_t total = 0;
+    const vma_t *r;
+
+    for (r = vm->first; r; r = r->next) {
+        if ((r->prot & (VM_PROT_ACCOUNT | VM_PROT_DONTFORK)) == VM_PROT_ACCOUNT) {
+            total += r->end - r->start;
+        }
+    }
+    return total;
+}
+
+int vm_protect_charges(const vma_t *r, uint32_t prot)
+{
+    return (prot & VM_PROT_WRITE) && r->type != VM_SHARED &&
+           !(r->prot & (VM_PROT_WRITE | VM_PROT_NORESERVE | VM_PROT_ACCOUNT));
 }
 
 uintptr_t vm_total(const vm_space_t *vm)

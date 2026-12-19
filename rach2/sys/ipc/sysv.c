@@ -29,7 +29,9 @@
 #include "../fs/krffs.h"
 #include "../fs/vfs.h"
 #include "../fs/tmpfs.h"
+#include "../mm/commit.h"
 #include "../mm/kheap.h"
+#include "../mm/shmem.h"
 #include "../mm/usercopy.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
@@ -438,16 +440,19 @@ static struct sysv_perm *sysv_target(int kind, int32_t id, int by_place, int any
 /* ------------------------------------------------------------------ */
 /* Shared memory */
 
-#define SHM_RDONLY   010000
-#define SHM_RND      020000
-#define SHM_REMAP    040000
-#define SHM_EXEC     0100000
-#define SHM_DEST     01000
-#define SHM_STAT     13
-#define SHM_INFO     14
-#define SHM_STAT_ANY 15
-#define SHM_LOCK     11
-#define SHM_UNLOCK   12
+#define SHM_RDONLY    010000
+#define SHM_RND       020000
+#define SHM_REMAP     040000
+#define SHM_EXEC      0100000
+#define SHM_DEST      01000
+/* shmget's: charge the segment's pages one by one as they are touched, and
+ * not its size when it is made, unless overcommit_memory is 2. */
+#define SHM_NORESERVE 010000
+#define SHM_STAT      13
+#define SHM_INFO      14
+#define SHM_STAT_ANY  15
+#define SHM_LOCK      11
+#define SHM_UNLOCK    12
 
 /* A segment: its size in bytes, the open file description of its tmpfs
  * file, its attach, detach and change times in seconds, and the pids of its
@@ -521,13 +526,16 @@ static void shm_reap(void)
 }
 
 /**
- * A new segment of `size` bytes in a tmpfs file; NULL with no memory, or
- * when tmpfs cannot give the file that size. The open file description
- * takes the node and its open once the node is opened, so a failure to set
- * the size after that gives both back through the description's release,
- * and a node not yet opened is put alone.
+ * A new segment of `size` bytes in a tmpfs file, whose size is charged to
+ * the committed memory unless shmget's `flag` has SHM_NORESERVE and
+ * overcommit_memory is not 2, as Linux's newseg charges it
+ * (`shmem_commit`); NULL with no memory, when the overcommit policy
+ * refuses the charge, or when tmpfs cannot give the file that size. The
+ * open file description takes the node and its open once the node is
+ * opened, so a failure to set the size after that gives both back through
+ * the description's release, and a node not yet opened is put alone.
  */
-static struct shm_seg *shm_new(size_t size)
+static struct shm_seg *shm_new(size_t size, uint32_t flag)
 {
     struct shm_seg *s = kzalloc(sizeof(*s));
     struct vfs_mount *mnt = vfs_memfd_mount();
@@ -551,7 +559,9 @@ static struct shm_seg *shm_new(size_t size)
     vfs_desc_open(mnt);
     k_memset(&st, 0, sizeof(st));
     st.size = size;
-    if (vfs_setattr(mnt, node, VFS_SET_SIZE, &st) != 0) {
+    if (vfs_setattr(mnt, node, VFS_SET_SIZE, &st) != 0 ||
+        ((!(flag & SHM_NORESERVE) || vm_overcommit_memory == OVERCOMMIT_NEVER) &&
+         shmem_commit(tmpfs_shmem(node), (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE)) != 0)) {
         fd_ofd_unref(s->ofd);
         kfree(s);
         return NULL;
@@ -586,7 +596,7 @@ static int32_t shm_get(int32_t key, size_t size, uint32_t flag)
     if (size < SHMMIN || size > SHMMAX) {
         return -EINVAL;
     }
-    s = shm_new(size);
+    s = shm_new(size, flag);
     if (!s) {
         return -ENOMEM;
     }

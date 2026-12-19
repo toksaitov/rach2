@@ -30,7 +30,7 @@
  * host-deps: rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/tick.c
  * host-deps: tests/host/compat/fd_flat.c
- * host-deps: tests/host/compat/mmap_lock_host.c
+ * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/commit_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -634,6 +634,12 @@ isr_params_t *proc_user_frame(const process_t *t)
 process_t *proc_named(uint32_t pid)
 {
     return get_process(pid);
+}
+
+/** The pages committed, which /proc/meminfo gives and no row reads: 0. */
+uintptr_t vm_commit_pages(void)
+{
+    return 0;
 }
 
 /** The size of an address space, which a stat line gives and no row

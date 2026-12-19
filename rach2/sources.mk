@@ -126,6 +126,7 @@ C_SRC_SHARED = kernel.c \
     sys/latency.c \
     sys/mm/usercopy.c \
     sys/mm/vm.c \
+    sys/mm/commit.c \
     sys/mm/mm.c \
     sys/mm/regions.c \
     sys/mm/notify.c \

@@ -13,7 +13,8 @@
  * the bytes of all the regions, of each type and of the locked ones kept
  * beside them and checked against a walk after each change; the charge
  * (VM_PROT_ACCOUNT) a private region takes when mprotect first makes it
- * writable and keeps after once a page of it was written (`anon`), or
+ * writable and keeps after once a page of it was written (`anon`), with
+ * the committed bytes of each space and the pages of all, or
  * loses when anonymous memory never written stops being writable, `anon`
  * through splits, merges and a fork's copy, and its failure for a gap and
  * for write to a region that may never be written and for execute to one
@@ -337,12 +338,13 @@ static unsigned int tree_height(const vma_t *r, const vma_t *parent)
     return 1 + (l > h ? l : h);
 }
 
-/** Check ordered links, the cached byte counts, the whole, of each type and
- * of the locked regions, and a logarithmic tree height. */
+/** Check ordered links, the cached byte counts, the whole, of each type, of
+ * the locked regions and of the charged ones, and a logarithmic tree
+ * height. */
 static void tree_check(vm_space_t *vm)
 {
     const vma_t *r, *prev = NULL;
-    uintptr_t total = 0, locked = 0, types[VM_TYPES] = {0};
+    uintptr_t total = 0, locked = 0, committed = 0, types[VM_TYPES] = {0};
     uint32_t count = 0, n = vm->count;
     unsigned int bound = 0;
     int type;
@@ -357,6 +359,9 @@ static void tree_check(vm_space_t *vm)
         if (r->prot & VM_PROT_LOCKED) {
             locked += r->end - r->start;
         }
+        if (r->prot & VM_PROT_ACCOUNT) {
+            committed += r->end - r->start;
+        }
         count++;
         prev = r;
     }
@@ -370,6 +375,7 @@ static void tree_check(vm_space_t *vm)
     CHECK(tree_height(vm->root, NULL) <= bound);
     CHECK(count == vm->count && total == vm_total(vm) && prev == vm->last);
     CHECK(locked == vm_locked(vm));
+    CHECK(committed == vm_committed(vm) && committed == vm_committed_in(vm, 0, ~(uintptr_t)0));
 }
 
 /** Insert in descending and permuted order, split and merge the middle,
@@ -479,23 +485,33 @@ static void limit_rows(void)
  * an anonymous region with no anon_vma, and that making it writable charges
  * it again; a split, a merge and a fork's copy keep `anon`, but not a copy of
  * a VM_PROT_WIPEONFORK region, whose charge an mprotect that leaves its
- * protection as it was keeps, as mprotect_fixup returns first then.
+ * protection as it was keeps, as mprotect_fixup returns first then. The
+ * pages committed in every space (`vm_commit_pages`) follow each change,
+ * a fork's copy charges what `vm_fork_committed` names, and the spaces'
+ * frees give every page back.
  */
 static void run_account_drop(void)
 {
     const uint32_t rw = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_ACCOUNT;
+    const uintptr_t base = vm_commit_pages();
     vm_space_t p = {0}, c = {0};
     vma_t *r;
 
     vm_init(&p);
     CHECK(vm_insert(&p, 0x70000, 0x74000, rw, VM_ANON) == 0);
+    CHECK(vm_committed(&p) == 4 * PG && vm_commit_pages() == base + 4);
     CHECK(vm_protect(&p, 0x71000, 0x72000, VM_PROT_READ) == 0);
     r = vm_find(&p, 0x71000);
     CHECK(p.count == 3 && r != NULL && r->end == 0x72000 && r->prot == VM_PROT_READ);
+    CHECK(vm_committed(&p) == 3 * PG && vm_commit_pages() == base + 3);
+    CHECK(vm_protect_charges(r, VM_PROT_READ | VM_PROT_WRITE) &&
+          !vm_protect_charges(r, VM_PROT_READ) && !vm_protect_charges(r->next, VM_PROT_WRITE));
     CHECK(vm_protect(&p, 0x71000, 0x72000, VM_PROT_READ | VM_PROT_WRITE) == 0);
     CHECK(p.count == 1 && region_at(&p, 0)->prot == rw);
+    CHECK(vm_committed(&p) == 4 * PG && vm_commit_pages() == base + 4);
     CHECK(vm_protect(&p, 0x70000, 0x74000, VM_PROT_READ) == 0);
     CHECK(p.count == 1 && region_at(&p, 0)->prot == VM_PROT_READ);
+    CHECK(vm_committed(&p) == 0 && vm_commit_pages() == base);
     CHECK(vm_protect(&p, 0x70000, 0x74000, VM_PROT_READ | VM_PROT_WRITE) == 0);
     region_at(&p, 0)->anon = 1;
     CHECK(vm_protect(&p, 0x71000, 0x72000, VM_PROT_READ) == 0);
@@ -513,12 +529,20 @@ static void run_account_drop(void)
     vm_find(&p, 0x7A000)->anon = 1;
     CHECK(vm_protect(&p, 0x7A000, 0x7B000, VM_PROT_READ) == 0);
     CHECK(vm_find(&p, 0x7A000)->prot & VM_PROT_ACCOUNT);
+    CHECK(vm_committed_in(&p, 0x73000, 0x7B000) == 3 * PG);
     CHECK(vm_copy(&c, &p) == 0 && c.count == p.count);
+    CHECK(vm_committed(&c) == vm_fork_committed(&p) && vm_committed(&c) == vm_committed(&p));
+    CHECK(vm_commit_pages() == base + (vm_committed(&p) + vm_committed(&c)) / PG);
     CHECK(vm_find(&c, 0x70000)->anon && !vm_find(&c, 0x7A000)->anon);
     CHECK(vm_protect(&c, 0x7A000, 0x7B000, VM_PROT_READ) == 0);
     CHECK(vm_find(&c, 0x7A000)->prot & VM_PROT_ACCOUNT);
+    CHECK(vm_remove(&c, 0x70000, 0x72000) == 0);
+    CHECK(vm_commit_pages() == base + (vm_committed(&p) + vm_committed(&c)) / PG);
+    tree_check(&c);
+    tree_check(&p);
     vm_free(&c);
     vm_free(&p);
+    CHECK(vm_commit_pages() == base);
 }
 
 /**
