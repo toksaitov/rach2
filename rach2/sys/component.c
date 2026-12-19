@@ -10,6 +10,7 @@
 #include "fs/vfs.h"
 #include "mm/commit.h"
 #include "mm/pressure.h"
+#include "mm/zswap.h"
 #include "proc/ns.h"
 
 void components_start(void)
@@ -17,6 +18,7 @@ void components_start(void)
     ns_start();
     mem_start();
     commit_start();
+    zswap_start();
     mountapi_start();
     sysfs_dev_start();
     cgroup_start();

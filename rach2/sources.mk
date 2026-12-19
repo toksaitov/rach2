@@ -146,6 +146,7 @@ C_SRC_SHARED = kernel.c \
     sys/mm/lru.c \
     sys/mm/swap.c \
     sys/mm/swapfile.c \
+    sys/mm/zswap.c \
     sys/proc/process.c \
     sys/proc/exit.c \
     sys/proc/child_signal.c \
