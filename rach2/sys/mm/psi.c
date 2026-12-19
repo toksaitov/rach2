@@ -163,16 +163,23 @@ static void psi_count(void)
  * some of memory holds where a thread stalled on memory is, full of memory
  * where no thread that does work is, and the like for the disks; some of
  * the processors where more threads are ready than processors. Linux has
- * no full of the processors for the whole machine. Under `psi_lock`.
+ * no full of the processors for the whole machine. The threads stalled on
+ * memory that are not asleep in a throttle or a disk's wait are taken to be
+ * among the ready, as many as there are, and the rest to sleep on the big
+ * lock or another wait inside the stall: those still have work, as Linux
+ * counts a task's TSK_MEMSTALL whether or not it runs, and without them a
+ * stall whose threads all waited for the big lock counted nothing. Under
+ * `psi_lock`.
  */
 static void psi_share(uint32_t ready_less)
 {
-    uint32_t cpus = (uint32_t)smp_cpu_count(), ready = sched_nr_running(), mem, work, n;
+    uint32_t cpus = (uint32_t)smp_cpu_count(), ready = sched_nr_running(), mem, work, asleep, n;
 
     ready = ready > ready_less ? ready - ready_less : 0;
     mem = nr_mem_run + nr_mem_io + nr_mem_sleep;
     work = ready > nr_mem_run ? ready - nr_mem_run : 0;
-    n = lesser(ready + nr_io + nr_mem_sleep, cpus);
+    asleep = nr_mem_run > ready ? nr_mem_run - ready : 0;
+    n = lesser(ready + asleep + nr_io + nr_mem_sleep, cpus);
     share_of = n;
     share[STATE_SOME(PSI_MEM)] = lesser(mem, n);
     share[STATE_FULL(PSI_MEM)] = lesser(mem, n - lesser(work, n));
