@@ -14,8 +14,11 @@
  *
  * At most `rach2.blockpool=N` requests, sixteen unless set, are live at once,
  * and a caller that finds the limit reached waits; running out is not an
- * error. A transfer that failed answers `EIO`, and so does a request the heap
- * cannot hold even at one page. The deadline of a request starts when it is
+ * error. Nor is memory short: a request the heap cannot hold is asked again
+ * at half the size, and one of a page with a buffer that the heap or the DMA
+ * pool refuses takes the one request kept back for it, or waits until that
+ * one is free, as Linux's mempools keep writeback going. A transfer that
+ * failed answers `EIO`. The deadline of a request starts when it is
  * taken, not when its caller began to wait. A request past its deadline is
  * still waited for: the deadline is a period, and only a request unanswered
  * through a bounded number of periods in a row is given up.
@@ -139,6 +142,17 @@ static uint32_t req_keep_shrink(struct mem_shrinker *s, uint32_t want, int may_s
 static struct mem_shrinker keep_shrinker =
     MEM_SHRINKER_INIT("request", req_keep_shrink, NULL, NULL);
 
+/* The request kept back for a transfer of a page or less with a buffer, a
+ * flush among them, when the heap or the DMA pool refuses one: its record
+ * and its frame, taken at the first request, as Linux's mempools keep
+ * elements back so that a write-back is never refused for memory
+ * (mm/mempool.c). A sleeping caller that finds it in use waits for its
+ * request to end, so that memory short makes a write wait and never fail.
+ * `reserve_busy` while a request uses it. Under `req_lock`. */
+static struct block_request *reserve_rec;
+static uint8_t *reserve_page;
+static int reserve_busy;
+
 /** The deadlines' clock as it stands now: `req_ticks` and the ticks
  * `kernel_ticks` has counted since the tick's last call, which a boot
  * processor's tick that found the big lock held left out. */
@@ -188,16 +202,19 @@ static void pool_unlock(uint32_t flags)
 }
 
 /**
- * The share of each device, half of the limit, is stored before the limit:
- * a caller from the USB pump may read both between the two stores, and a
- * limit with no share would refuse it.
+ * Set the pool up at its first request: the limit, the share of each
+ * device and the reserved request (`reserve_rec`). The share, half of the
+ * limit, is stored before the limit: a caller from the USB pump may read
+ * both between the two stores, and a limit with no share would refuse it.
  */
 void block_request_init(void)
 {
     char value[8];
     uint32_t n = REQ_LIMIT;
-    uint32_t cap;
-    int i;
+    uint32_t cap, flags;
+    struct block_request *rec;
+    uint8_t *page;
+    int i, kept;
 
     if (pool_size) {
         return;
@@ -232,6 +249,24 @@ void block_request_init(void)
     cap = n / 2;
     if (cap == 0) {
         cap = 1;
+    }
+    rec = kzalloc(sizeof(*rec));
+    page = alloc_kernel_frame();
+    flags = pool_lock();
+    if (rec && page && !reserve_rec) { /* two first callers make one */
+        reserve_rec = rec;
+        reserve_page = page;
+        rec = NULL;
+        page = NULL;
+    }
+    kept = reserve_rec != NULL;
+    pool_unlock(flags);
+    kfree(rec);
+    if (page) {
+        free_kernel_frame(page);
+    }
+    if (!kept) {
+        klog(KLOG_WARN, "block", "request pool: no reserved request");
     }
     mem_shrinker_register(&keep_shrinker);
     device_cap = cap;
@@ -284,7 +319,7 @@ static uint32_t req_keep_shrink(struct mem_shrinker *s, uint32_t want, int may_s
 
 /** `req_lock` held. Take `r` off the list and give its page and record back:
  * a buffer of REQ_KEEP_PAGES to the kept ones while they are fewer than
- * REQ_KEEP. */
+ * REQ_KEEP, and the reserved request to the pool. */
 static void req_drop(struct block_request *r)
 {
     struct block_request **link;
@@ -293,6 +328,10 @@ static void req_drop(struct block_request *r)
     }
     *link = r->next;
     live--;
+    if (r == reserve_rec) {
+        reserve_busy = 0;
+        return;
+    }
     if (r->frames) {
         uint32_t i, n = (r->count + BLOCK_REQ_SECTORS - 1) / BLOCK_REQ_SECTORS;
 
@@ -379,6 +418,43 @@ static int nothing_pending(void)
     return 1;
 }
 
+/** `req_lock` held. Put the fresh request `r` on the list, held by its
+ * caller and its device. */
+static void req_link(struct block_request *r)
+{
+    r->held_by_caller = 1;
+    r->held_by_device = 1;
+    r->next = reqs;
+    reqs = r;
+    live++;
+}
+
+/** Whether a request for `count` sectors, into `frames` when not NULL, may
+ * take the reserved request (`reserve_rec`): one of a page or less with a
+ * buffer, when the pool has one. */
+static int reserve_fits(uint32_t count, const uintptr_t *frames)
+{
+    return reserve_rec && !frames && count <= BLOCK_REQ_SECTORS;
+}
+
+/** `req_lock` held. The reserved request, fresh on the list for `count`
+ * sectors, when it fits (`reserve_fits`) and no request uses it; else
+ * NULL. */
+static struct block_request *reserve_take(uint32_t count, const uintptr_t *frames)
+{
+    struct block_request *r = reserve_rec;
+
+    if (!reserve_fits(count, frames) || reserve_busy) {
+        return NULL;
+    }
+    k_memset(r, 0, sizeof(*r));
+    r->page = reserve_page;
+    r->pages = 1;
+    reserve_busy = 1;
+    req_link(r);
+    return r;
+}
+
 /**
  * `req_lock` held. A fresh request on the list for `count` sectors, held by
  * its caller and its device, or NULL when the heap or the DMA pool has no
@@ -388,6 +464,8 @@ static int nothing_pending(void)
  * take: AHCI and NVMe, up to 2048 sectors, and USB mass storage, up to 1024.
  * One of REQ_KEEP_PAGES or fewer takes a kept buffer of REQ_KEEP_PAGES, or a
  * new one of that size, and only when the heap has none its own length.
+ * One of a page or less with a buffer that the heap or the pool refuses
+ * takes the reserved request when it is free (`reserve_take`).
  *
  * A read into page frames, `frames` not NULL, takes no buffer: the request
  * keeps a copy of the list, with a reference on each frame, which
@@ -403,7 +481,7 @@ static struct block_request *req_new(uint32_t count, const uintptr_t *frames)
     uint32_t pages = (count * BLOCK_SECTOR_SIZE + PAGE_SIZE - 1) / PAGE_SIZE, i;
 
     if (!r) {
-        return NULL;
+        return reserve_take(count, frames);
     }
     if (frames) {
         r->frames = kmalloc(pages * sizeof(*r->frames));
@@ -434,14 +512,10 @@ static struct block_request *req_new(uint32_t count, const uintptr_t *frames)
     }
     if (!r->page && !r->frames) {
         kfree(r);
-        return NULL;
+        return reserve_take(count, frames);
     }
     r->pages = pages;
-    r->held_by_caller = 1;
-    r->held_by_device = 1;
-    r->next = reqs;
-    reqs = r;
-    live++;
+    req_link(r);
     return r;
 }
 
@@ -456,6 +530,19 @@ static int slot_ready(void *arg)
     uint32_t flags = pool_lock();
     int ready = owner->stalled || nothing_pending() ||
                 (live < pool_size && device_held(owner) < device_cap);
+
+    pool_unlock(flags);
+    return ready;
+}
+
+/** What a waiter for the reserved request wakes on (`reserve_take`): the
+ * request free, its device stalled, or nothing left in flight that could
+ * free one. `arg` is the owner. */
+static int reserve_ready(void *arg)
+{
+    block_device_t *owner = arg;
+    uint32_t flags = pool_lock();
+    int ready = owner->stalled || nothing_pending() || !reserve_busy;
 
     pool_unlock(flags);
     return ready;
@@ -479,9 +566,11 @@ static uint32_t req_periods(const block_device_t *device)
  * NULL.
  *
  * A caller that may sleep passes `why`, and sleeps until a request is its
- * to take; NULL then means the device is stalled, the limit is reached with
- * nothing in flight, so only a late answer could free one, or there is no
- * memory for one, and `*why` is `-ENOMEM` for no memory and `-EIO`
+ * to take, the reserved one among them when there is no memory for one of
+ * a page or less with a buffer (`reserve_take`); NULL then means the
+ * device is stalled, the limit is reached with nothing in flight, so only a
+ * late answer could free one, or there is no memory for a larger request
+ * or one into frames, and `*why` is `-ENOMEM` for no memory and `-EIO`
  * otherwise. A caller that cannot sleep passes NULL, and NULL means no
  * request now. A read into page frames names them in `frames`, and NULL
  * takes a buffer. `how` is 1 for a write and 0 for a read, with
@@ -504,7 +593,7 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
     for (;;) {
         uint32_t flags = pool_lock();
         struct block_request *r = NULL;
-        int share_taken;
+        int share_taken, starved = 0;
 
         if (owner->stalled) {
             if (waited) {
@@ -519,7 +608,8 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
         share_taken = device_held(owner) >= device_cap;
         if (!share_taken && live < pool_size) {
             r = req_new(count, frames);
-            if (!r) {
+            starved = !r && reserve_fits(count, frames);
+            if (!r && !starved) {
                 pool_unlock(flags);
                 if (why) {
                     *why = -ENOMEM; /* the caller asks again at half the size */
@@ -560,10 +650,12 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
         pool_unlock(flags);
         if (!waited && !(how & REQ_TAKE_QUIET)) {
             klog(KLOG_INFO, "block", "request pool: waiting for a slot: %s",
-                 share_taken ? "the device holds its share" : "the pool is full");
+                 starved       ? "no memory, and the reserved request is in use"
+                 : share_taken ? "the device holds its share"
+                               : "the pool is full");
         }
         waited = 1;
-        wq_wait_event_nointr(&pool_wq, slot_ready, owner);
+        wq_wait_event_nointr(&pool_wq, starved ? reserve_ready : slot_ready, owner);
     }
 }
 
@@ -883,8 +975,10 @@ int block_read_frames(block_device_t *device, uint64_t lba, uint32_t count, cons
             most = most < BLOCK_REQ_SECTORS ? BLOCK_REQ_SECTORS : most;
             continue;
         }
+        if (rc == -ENOMEM) { /* no list even for a page: through a buffer */
+            rc = read_frames_copied(device, lba + done, chunk, frames + done / BLOCK_REQ_SECTORS);
+        }
         if (rc != 0) {
-            rc = rc == -ENOMEM ? -EIO : rc;
             break;
         }
         done += chunk;
@@ -1009,7 +1103,7 @@ int block_read_frames_async(block_device_t *device, uint64_t lba, uint32_t count
         started += chunk;
     }
     if (started == 0) {
-        return rc == -ENOMEM ? -EIO : rc;
+        return rc == -ENOMEM ? -EAGAIN : rc; /* the caller reads it with a wait */
     }
     return (int)started;
 }
@@ -1153,9 +1247,6 @@ static int transfer(block_device_t *device, int write, uint64_t lba, uint32_t co
             most = chunk / 2 < BLOCK_REQ_SECTORS ? BLOCK_REQ_SECTORS : chunk / 2;
             continue;
         }
-        if (rc == -ENOMEM) {
-            return -EIO; /* no buffer even at a page's size */
-        }
         if (rc != 0) {
             return rc;
         }
@@ -1193,7 +1284,7 @@ static int flush_device(block_device_t *device)
     }
     r = req_take(device, 1, 0, 1, NULL, &status);
     if (!r) {
-        return -EIO;
+        return status;
     }
     r->flags = BLOCK_REQ_FLUSH;
     if (device->flush(device, r) != 0) {
