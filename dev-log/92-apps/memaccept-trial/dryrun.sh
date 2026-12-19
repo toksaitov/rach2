@@ -11,8 +11,9 @@
 #   hold      make the namespace and its tap, 10.77.0.1/24, and keep them
 #             until `down`; run it under etude-launch, which books the guest
 #   up        a swap disk of SWAP_GIB GiB, 8 unless given, whose one GPT
-#             partition mkswap labels swap, and a boot of the guest with
-#             MEMORY of memory, 8G unless given, on an overlay of the disk
+#             partition mkswap labels swap, or none for 0, and a boot of the
+#             guest with MEMORY of memory, 8G unless given, on an overlay of
+#             the disk; with no swap disk, systemd waits 90 s for one
 #   in CMD    run CMD in the namespace, with RACH2_MACHINE_ADDRESS and
 #             RACH2_MACHINE_KEY naming the guest and root's key there
 #   reboot    reboot the guest as trial.sh does the Lenovo, then boot it again
@@ -52,9 +53,10 @@ ns()
 # desktop VERB [WORD...]: the installed system's driver on this guest.
 desktop()
 {
+    devices="-netdev tap,id=t0,ifname=tap0,script=no,downscript=no -device virtio-net-pci,netdev=t0,mac=$TAP_MAC"
+    [ ! -f "$S/swap.img" ] || devices="$devices -drive file=$S/swap.img,format=raw,if=virtio"
     ns env RACH2_DESKTOP="$S/guest" RACH2_DESKTOP_DISK="$PWD/$DISK" \
-        RACH2_DESKTOP_MEMORY="${MEMORY:-8G}" RACH2_DESKTOP_SOUND=none \
-        RACH2_DESKTOP_DEVICES="-netdev tap,id=t0,ifname=tap0,script=no,downscript=no -device virtio-net-pci,netdev=t0,mac=$TAP_MAC -drive file=$S/swap.img,format=raw,if=virtio" \
+        RACH2_DESKTOP_MEMORY="${MEMORY:-8G}" RACH2_DESKTOP_SOUND=none RACH2_DESKTOP_DEVICES="$devices" \
         sh tests/system/installed-desktop/run.sh "$@"
 }
 
@@ -90,10 +92,12 @@ case ${1:-} in
     up)
         [ -f "$DISK" ] || fail "no $DISK: build first"
         rm -f "$S/swap.img"
-        truncate -s $((SWAP_GIB * 1024 + 2))M "$S/swap.img"
-        printf 'label: gpt\nstart=2048, size=%d, type=swap\n' $((SWAP_GIB * 1024 * 2048)) |
-            sfdisk -q "$S/swap.img" || fail "sfdisk failed"
-        mkswap -q -L swap -o 1048576 "$S/swap.img" $((SWAP_GIB * 1048576)) || fail "mkswap failed"
+        if [ "$SWAP_GIB" -gt 0 ]; then
+            truncate -s $((SWAP_GIB * 1024 + 2))M "$S/swap.img"
+            printf 'label: gpt\nstart=2048, size=%d, type=swap\n' $((SWAP_GIB * 1024 * 2048)) |
+                sfdisk -q "$S/swap.img" || fail "sfdisk failed"
+            mkswap -q -L swap -o 1048576 "$S/swap.img" $((SWAP_GIB * 1048576)) || fail "mkswap failed"
+        fi
         boot
         ;;
     in)
