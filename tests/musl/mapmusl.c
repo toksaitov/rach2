@@ -481,7 +481,8 @@ static int truncated_shared(void)
  * memory, as mincore reports of each. The kernel numbers the pages of a file
  * or of shared memory in 32 bits, so a mapping of either is EOVERFLOW at 2^32
  * pages, 16 TiB, as Linux's sum of the offset and the pages is at 32 bits,
- * and is made at a page less.
+ * and is made at a page less. The shared anonymous mapping reserves no
+ * memory, so the overcommit policy does not preempt the page-number check.
  */
 static int truncated_wide(void)
 {
@@ -511,12 +512,13 @@ static int truncated_wide(void)
     row_held();
     munmap(m, four + PAGE);
     if (mmap(NULL, huge, PROT_READ, MAP_PRIVATE, fd, 0) != MAP_FAILED || errno != EOVERFLOW ||
-        mmap(NULL, huge, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0) != MAP_FAILED ||
+        mmap(NULL, huge, PROT_READ, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) !=
+            MAP_FAILED ||
         errno != EOVERFLOW) {
         return fail("a mapping of a file or of shared memory of 2^32 pages is not EOVERFLOW");
     }
     row_held();
-    m = mmap(NULL, huge - PAGE, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    m = mmap(NULL, huge - PAGE, PROT_READ, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED || munmap(m, huge - PAGE) != 0) {
         return fail("a mapping of shared memory of 2^32 pages less one");
     }
