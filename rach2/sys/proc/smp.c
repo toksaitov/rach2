@@ -96,7 +96,7 @@ static int32_t bkl_hold_nr = -1;     /* its entry's system call, -1 or BKL_NR_* 
 /* The completed holds overlapping reclaim or swap work, under the big
  * lock. Each duration includes the entire uninterrupted hold. */
 static struct {
-    uint64_t holds, cycles, span, steal_ns, gap, run, run_held;
+    uint64_t holds, cycles, span, steal_ns, gap, run, run_held, run_spin, spin;
     const char *site, *longest, *run_site, *run_from;
     uint32_t vector;
     int32_t nr;
@@ -685,7 +685,8 @@ static void bkl_mem_interval(struct bkl_mem_hold *m, uint64_t now)
 /** The cycles the processor ran in the hold of `held` cycles that ends now
  * on `cpu`, at most: `held` for a hold shorter than BKL_LONG_US or without
  * a cycle count, else the counter's cycles since the hold first entered
- * named memory work (`run_base`), if fewer. */
+ * named memory work (`run_base`), less those it spun for spinlocks
+ * (`bkl_spin_end`), if fewer. */
 static uint64_t hold_run(struct percpu *cpu, uint64_t held)
 {
     uint64_t cycles;
@@ -697,6 +698,7 @@ static uint64_t hold_run(struct percpu *cpu, uint64_t held)
         return held;
     }
     cycles -= cpu->bkl_run_cycles;
+    cycles = cycles > cpu->bkl_spin_cycles ? cycles - cpu->bkl_spin_cycles : 0;
     return cycles < held ? cycles : held;
 }
 
@@ -740,6 +742,10 @@ static void bkl_hold_end(struct percpu *cpu)
                 bkl_mem_max[kind].run_held = held;
                 bkl_mem_max[kind].run_site = m->last;
                 bkl_mem_max[kind].run_from = m->first;
+                bkl_mem_max[kind].run_spin = cpu->bkl_spin_cycles;
+            }
+            if (cpu->bkl_spin_tsc > bkl_mem_max[kind].spin) {
+                bkl_mem_max[kind].spin = cpu->bkl_spin_tsc;
             }
             if (held > bkl_mem_max[kind].cycles) {
                 uint64_t gap = now - cpu->bkl_tick_seen;
@@ -986,6 +992,44 @@ const char *bkl_mem_scope(int kind, const char *site)
     return previous;
 }
 
+void bkl_spin_begin(struct bkl_spin *s)
+{
+    uint32_t flags = kirq_save();
+    struct percpu *cpu = this_cpu();
+
+    s->tsc = 0;
+    s->pmu = 0;
+    if (cpu->bkl_depth > 0 && !cpu->bkl_spinning &&
+        (cpu->bkl_mem[0].last || cpu->bkl_mem[1].last)) {
+        cpu->bkl_spinning = 1;
+        s->tsc = arch_cycles();
+        s->pmu = cpu->bkl_run_ok && platform_pmu_cycles(&s->cycles, &s->epoch) &&
+                 s->epoch == cpu->bkl_run_epoch;
+    }
+    kirq_restore(flags);
+}
+
+void bkl_spin_end(const struct bkl_spin *s)
+{
+    uint32_t flags;
+    struct percpu *cpu;
+    uint64_t cycles;
+    uint32_t epoch;
+
+    if (s->tsc == 0) {
+        return;
+    }
+    flags = kirq_save();
+    cpu = this_cpu();
+    cpu->bkl_spin_tsc += arch_cycles() - s->tsc;
+    if (s->pmu && platform_pmu_cycles(&cycles, &epoch) && epoch == s->epoch &&
+        cycles >= s->cycles) {
+        cpu->bkl_spin_cycles += cycles - s->cycles;
+    }
+    cpu->bkl_spinning = 0;
+    kirq_restore(flags);
+}
+
 void bkl_mem_break(void)
 {
     uint32_t flags = kirq_save();
@@ -1011,6 +1055,8 @@ void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
     stats->run_held_us = timer_cycles_us(bkl_mem_max[kind].run_held);
     stats->run_site = bkl_mem_max[kind].run_site;
     stats->run_from = bkl_mem_max[kind].run_from;
+    stats->run_spin_us = timer_cycles_us(bkl_mem_max[kind].run_spin);
+    stats->spin_us = timer_cycles_us(bkl_mem_max[kind].spin);
     stats->vector = bkl_mem_max[kind].vector;
     stats->nr = stats->holds ? bkl_mem_max[kind].nr : -1;
 }
@@ -2050,6 +2096,8 @@ static void bkl_mark_hold(struct percpu *cpu)
     cpu->bkl_tick_seen = cpu->bkl_since;
     cpu->bkl_tick_gap = 0;
     cpu->bkl_run_ok = 0;
+    cpu->bkl_spin_cycles = 0;
+    cpu->bkl_spin_tsc = 0;
     if (cpu->bkl_mem[0].active || cpu->bkl_mem[1].active) {
         run_base(cpu);
     }
