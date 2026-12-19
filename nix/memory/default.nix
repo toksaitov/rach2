@@ -14,7 +14,7 @@ let
 in
 {
   # 16 GiB on the Lenovo, made with `mkswap -L swap`. A machine without it
-  # boots without swap, and its swap unit fails.
+  # boots without swap, 90 s late, after systemd's wait for the device.
   swapDevices = [
     {
       device = "/dev/disk/by-label/swap";
