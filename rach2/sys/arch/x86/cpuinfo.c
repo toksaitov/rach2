@@ -7,8 +7,10 @@
 
 #include "kcpu.h"
 #include "lapic.h"
+#include "pit.h"
 #include "smpboot.h"
 #include "../../lib/kstring.h"
+#include "../../timer.h"
 #include "../../proc/percpu.h"
 
 /* Linux's names of the feature bits (arch/x86/include/asm/cpufeatures.h),
@@ -183,6 +185,23 @@ static void put_u32(struct text *t, uint32_t v)
         c[1] = '\0';
         put(t, c);
     }
+}
+
+/** Append `whole`, a point and `frac` padded with zeros to `places` digits,
+ * as Linux's "%u.%03u" for 3. */
+static void put_point(struct text *t, uint32_t whole, uint32_t frac, uint32_t places)
+{
+    uint32_t pad = 1;
+
+    put_u32(t, whole);
+    put(t, ".");
+    while (places-- > 1u) {
+        pad *= 10u;
+    }
+    for (; pad > 1u && frac < pad; pad /= 10u) {
+        put(t, "0");
+    }
+    put_u32(t, frac);
 }
 
 /** Append a line of `name`, which has the tab and colon, and `v`. */
@@ -597,13 +616,65 @@ uint64_t cpuinfo_llc_shared(int cpu)
     return shared ? shared : cpuinfo_siblings(cpu, CPUINFO_PACKAGE) | (uint64_t)1 << cpu;
 }
 
+/** The TSC's rate in kHz, as Linux's tsc_khz, or 0 when the kernel has none
+ * (`tsc_counts_per_tick`). */
+static uint32_t tsc_khz(void)
+{
+    uint32_t per_tick = tsc_counts_per_tick();
+
+    return per_tick / 1000u * TICK_HZ + per_tick % 1000u * TICK_HZ / 1000u;
+}
+
+/** Append Linux's "cpu MHz" line, the TSC's rate to three places, when
+ * there is one. */
+static void put_mhz(struct text *t)
+{
+    uint32_t khz = tsc_khz();
+
+    if (khz) {
+        put(t, "cpu MHz\t\t: ");
+        put_point(t, khz / 1000u, khz % 1000u, 3);
+        put(t, "\n");
+    }
+}
+
+/** Append Linux's "bogomips" line when there is a TSC rate: twice the rate
+ * in MHz to two places, since Linux's loops_per_jiffy is tsc_khz * 1000 /
+ * HZ on a TSC. */
+static void put_bogomips(struct text *t)
+{
+    uint32_t khz = tsc_khz();
+
+    if (khz) {
+        put(t, "bogomips\t: ");
+        put_point(t, khz / 500u, khz / 5u % 100u, 2);
+        put(t, "\n");
+    }
+}
+
+/** The displayed family and model of leaf 1's EAX, `a`, into `*family` and
+ * `*model`. */
+static void signature(uint32_t a, uint32_t *family, uint32_t *model)
+{
+    *family = (a >> 8) & 0xFu;
+    *model = (a >> 4) & 0xFu;
+    if (*family == 0xFu) {
+        *family += (a >> 20) & 0xFFu;
+    }
+    if (*family == 6u || *family >= 0xFu) {
+        *model += ((a >> 16) & 0xFu) << 4;
+    }
+}
+
 /**
  * The family and model are the displayed ones of the processor manuals: the
  * extended family is added to a family of 15, and the extended model is put
  * above the model of family 6 and of 15 and up. An extended leaf count
  * outside 0x80000000 to 0x8000FFFF is another leaf's data, and is taken as
  * no extended leaves. `nox2apic` leaves out `x2apic` where it took effect
- * (`lapic_nox2apic`).
+ * (`lapic_nox2apic`). "cpu MHz" and "bogomips" come from the TSC's rate, as
+ * Linux's do from tsc_khz, and are left out when the kernel has none
+ * (`tsc_counts_per_tick`).
  */
 uint32_t cpuinfo_text(char *out, uint32_t cap, int cpu)
 {
@@ -631,14 +702,7 @@ uint32_t cpuinfo_text(char *out, uint32_t cap, int cpu)
         ext_max = 0;
     }
     kcpu_id(1, &a, &b, &c, &d);
-    family = (a >> 8) & 0xFu;
-    model = (a >> 4) & 0xFu;
-    if (family == 0xFu) {
-        family += (a >> 20) & 0xFFu;
-    }
-    if (family == 6u || family >= 0xFu) {
-        model += ((a >> 16) & 0xFu) << 4;
-    }
+    signature(a, &family, &model);
     brand_string(ext_max, brand);
 
     put_field(&t, "processor\t: ", (uint32_t)cpu);
@@ -651,6 +715,7 @@ uint32_t cpuinfo_text(char *out, uint32_t cap, int cpu)
     put(&t, brand[0] ? brand : "unknown");
     put(&t, "\n");
     put_field(&t, "stepping\t: ", a & 0xFu);
+    put_mhz(&t);
     cache = cache_kb(max, ext_max, same(vendor, "GenuineIntel"));
     if (cache) {
         put(&t, "cache size\t: ");
@@ -695,6 +760,7 @@ uint32_t cpuinfo_text(char *out, uint32_t cap, int cpu)
     put_flags(&t, svm_edx, svm);
     put_flags(&t, leaf7_ecx, l7c);
     put(&t, "\n");
+    put_bogomips(&t);
     put_field(&t, "clflush size\t: ", ((b >> 8) & 0xFFu) * 8u);
     put_field(&t, "cache_alignment\t: ", ((b >> 8) & 0xFFu) * 8u);
     if (ext_max >= 0x80000008u) {
