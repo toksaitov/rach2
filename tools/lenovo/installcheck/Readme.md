@@ -54,7 +54,7 @@ Off the Lenovo, `guest.sh` gives the check a made-up installed system in QEMU an
 
 ## Results
 
-The proof ran on 20 December 2026 on the testing host under WSL, under KVM, in a guest of 2 GiB and four processors that booted the kernel of the milestone head f0f3c9f5c. `prove.sh` at 7eb47826c passed all eleven runs in about five minutes: each failed exactly the lines below and passed the rest of its 19 checks.
+The proof ran on 20 December 2026 on the testing host under WSL, under KVM, in a guest of 2 GiB and four processors that booted the kernel of the milestone head f0f3c9f5c. `prove.sh` at 4a4ceb38e passed all eleven runs in about five minutes: each failed exactly the lines below and passed the rest of its 19 checks.
 
 | Run | Forced | Lines that failed |
 |---|---|---|
