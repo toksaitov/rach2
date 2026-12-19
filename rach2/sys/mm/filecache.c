@@ -583,17 +583,24 @@ static int fc_read(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, void
  * fit in an eighth of the heap; past either, the least recently used page's
  * record, whose frame goes back, while the free count is at the min
  * watermark or above; NULL otherwise, so that below it the cache gives way
- * to what allocations need. Under `fc_lock`. */
+ * to what allocations need. A page charged to a group within its memory.low
+ * goes to the young end instead, as reclaim passes it over, and NULL comes
+ * back when the FC_DROP_BATCH oldest pages were all such. Under `fc_lock`. */
 static struct fc_page *fc_record(void)
 {
     struct fc_page *p;
     size_t free_frames = frame_free_count();
+    uint32_t looked;
 
     if (pages < most && free_frames > mem_wmark_high()) {
         return kzalloc(sizeof(*p));
     }
-    if (oldest && free_frames >= mem_wmark_min()) {
+    for (looked = 0; oldest && free_frames >= mem_wmark_min() && looked < FC_DROP_BATCH; looked++) {
         p = oldest;
+        if (mem_frame_low(fc_phys(p))) {
+            fc_use(p);
+            continue;
+        }
         lru_remember(lru_file_key(p->file->mnt, p->file->ino), p->pgoff, 0);
         fc_unlink(p);
         /* A reader of the page holds a reference of its own. */
