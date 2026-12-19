@@ -44,6 +44,19 @@ static void le32_put(uint8_t *p, uint32_t v)
         (y) = ((a_ & (uint32_t)(ch)) >> (s)) | (b_ & (uint32_t)(ch)); \
     } while (0)
 
+/** Zero the `n` bytes at `p` through a volatile pointer, so that a store
+ * to memory nothing reads afterwards, such as key material on the stack,
+ * is not left out by the compiler. */
+static void wipe(void *p, uint32_t n)
+{
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        v[i] = 0;
+    }
+}
+
 /** Move the eight words of `q` between the block form and the bit form. */
 static void ortho(uint32_t *q)
 {
@@ -496,12 +509,8 @@ static void expand(const uint8_t *key, uint32_t *sk, uint8_t *ek, uint8_t *dk)
             inv_mix_key(ek + 16 * (ROUNDS - r), dk + 16 * r);
         }
     }
-    for (i = 0; i < WORDS; i++) {
-        w[i] = 0;
-    }
-    for (i = 0; i < 8; i++) {
-        q[i] = 0;
-    }
+    wipe(w, sizeof(w));
+    wipe(q, sizeof(q));
 }
 
 void aes_xts_setkey(struct aes_xts *x, const uint8_t *key)
@@ -512,12 +521,7 @@ void aes_xts_setkey(struct aes_xts *x, const uint8_t *key)
 
 void aes_xts_wipe(struct aes_xts *x)
 {
-    volatile uint8_t *p = (volatile uint8_t *)x;
-    uint32_t i;
-
-    for (i = 0; i < sizeof(*x); i++) {
-        p[i] = 0;
-    }
+    wipe(x, sizeof(*x));
 }
 
 /* ---- XTS ---- */
@@ -606,9 +610,7 @@ static void xts(const struct aes_xts *x, uint64_t unit, uint8_t *dst, const uint
     if (use_ni) {
         arch_aes_end(save);
     }
-    for (i = 0; i < 16 * STEP; i++) {
-        b[i] = 0;
-    }
+    wipe(b, sizeof(b));
 }
 
 void aes_xts_encrypt(const struct aes_xts *x, uint64_t unit, void *dst, const void *src,
