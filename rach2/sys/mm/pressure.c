@@ -141,7 +141,7 @@ static uint64_t scanned_direct, scanned_kswapd, throttles;
 
 /* Whether the free count has stayed below the min watermark since the tick
  * `short_since`, as the tick saw it, and the machine's memory stall then,
- * in microseconds (`psi_mem_some_us`). Under the big lock. */
+ * in microseconds (`psi_mem_stalled_us`). Under the big lock. */
 static int short_on;
 static uint64_t short_since, short_stall;
 
@@ -792,7 +792,7 @@ static void short_note(size_t free)
     } else if (!short_on) {
         short_on = 1;
         short_since = tick_count();
-        short_stall = psi_mem_some_us();
+        short_stall = psi_mem_stalled_us();
     }
 }
 
@@ -809,13 +809,17 @@ void mem_tick(void)
 
 /**
  * Whether the free count has stayed below the min watermark for
- * OOM_SUSTAIN_TICKS while threads stalled on memory for half that time or
- * more: reclaim gives frames back, but they are taken again as fast, and
+ * OOM_SUSTAIN_TICKS while some thread stalled on memory for half that time
+ * or more: reclaim gives frames back, but they are taken again as fast, and
  * the stall does not end, as when a working set no longer fits and each
  * page reclaim evicts is read straight back. Linux leaves this thrashing
  * to systemd-oomd, which ends a unit whose memory pressure stays past its
- * limit. A yes starts the window again, so that the next victim waits for
- * another. Under the big lock.
+ * limit. The stall is counted whatever the other processors ran
+ * (`psi_mem_stalled_us`), as the stalled unit's own pressure counts it:
+ * the machine's "some" weighs each processor, and on two it stayed under
+ * half while one thread stalled throughout and kswapd waited for the big
+ * lock beside it. A yes starts the window again, so that the next victim
+ * waits for another. Under the big lock.
  */
 static int stall_sustained(void)
 {
@@ -824,7 +828,7 @@ static int stall_sustained(void)
     if (!short_on || now - short_since < OOM_SUSTAIN_TICKS) {
         return 0;
     }
-    stall = psi_mem_some_us();
+    stall = psi_mem_stalled_us();
     if (stall - short_stall < (now - short_since) * (1000000u / TICK_HZ) / 2u) {
         return 0;
     }

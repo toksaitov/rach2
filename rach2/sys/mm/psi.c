@@ -81,10 +81,12 @@ static uint32_t clock_us;
 static uint64_t clock_tick;
 static int clock_started;
 
-/* The whole machine's states, and the clock when their totals were last
- * brought up to date. Under `psi_lock`. */
+/* The whole machine's states, the clock when their totals were last
+ * brought up to date, and the microseconds in which a thread stalled on
+ * memory, whatever ran beside it (`psi_mem_stalled_us`). Under `psi_lock`. */
 static struct psi_avgs sys;
 static uint64_t counted_at;
+static uint64_t mem_stalled;
 
 /* Every group's record, the ticks since the last sample of them and the
  * clock at it. Under the big lock. */
@@ -146,6 +148,9 @@ static void psi_count(void)
 
     counted_at = now;
     psi_add(&sys, share, share_of, d);
+    if (share[STATE_SOME(PSI_MEM)] != 0) {
+        mem_stalled += d;
+    }
 }
 
 /**
@@ -455,13 +460,13 @@ void psi_tick(void)
     psi_groups_sample(now);
 }
 
-uint64_t psi_mem_some_us(void)
+uint64_t psi_mem_stalled_us(void)
 {
     uint32_t flags = spin_lock_irqsave(&psi_lock);
     uint64_t total;
 
     psi_update();
-    total = sys.total[STATE_SOME(PSI_MEM)];
+    total = mem_stalled;
     spin_unlock_irqrestore(&psi_lock, flags);
     return total;
 }
