@@ -299,9 +299,12 @@ static const volatile unsigned char *map_file(const char *path, int jar, int *ke
 }
 
 /** Program `index`, as CLion or Unity runs: in its group, map its library
- * and archive, fill its heap, then read its files at random, 64 pages every
- * 10 ms, every eighth through read() as an importer reads its assets, and
- * write a page of its heap each time. */
+ * and archive and read each of their pages once, as a program that starts
+ * loads its code and indexes its project, fill its heap, then read its files
+ * at random, 64 pages every 10 ms, every eighth through read() as an
+ * importer reads its assets, and write a page of its heap each time. The
+ * first reads put the files in memory before the hold, so that its major
+ * faults count the pages reclaim took, not pages never read. */
 static void program(unsigned index)
 {
     const volatile unsigned char *lib, *jar;
@@ -319,6 +322,9 @@ static void program(unsigned index)
     file_path(path, sizeof(path), index, 1);
     jar = map_file(path, 1, &fd);
     ordinary();
+    for (i = 0; i < file_pages; i++) {
+        sum += lib[(size_t)i * PAGE] + jar[(size_t)i * PAGE];
+    }
     heap = mmap(NULL, (size_t)heap_pages * PAGE, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(heap != MAP_FAILED, "map heap");
@@ -593,7 +599,7 @@ static void fill(volatile unsigned char *memory, unsigned from, unsigned to)
  * adjustment of 500 that a desktop gives the work it would end first, so
  * that the kernel's victim, when it ends one, is certain. With
  * `stall.mode=capacity`, grow a MiB every 10 ms past what memory holds, as a
- * build that runs away does; otherwise burst: take an eighth of what
+ * build that runs away does; otherwise burst: take a quarter of what
  * MemAvailable offers, hold it three seconds and give it back, every nine
  * seconds. */
 static void holder(unsigned index)
@@ -619,7 +625,7 @@ static void holder(unsigned index)
         pause_ms(10);
     }
     for (;;) {
-        unsigned to = (unsigned)(field("/proc/meminfo", "MemAvailable") / 32u);
+        unsigned to = (unsigned)(field("/proc/meminfo", "MemAvailable") / 16u);
 
         fill(memory, 0, to);
         shared->bursts++;
