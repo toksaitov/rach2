@@ -124,10 +124,11 @@ $(BUILD)/mkhash.krffs : $(BUILD)/mkhash.krffs.o $(BUILD)/crypt_sha512.o
 # The one object compiled from a vendored source, and the one compiled
 # without the host warning flags: musl's code is written for musl's flags,
 # and `-Werror` on it would make an upgrade of the pinned tarball a patching
-# job.
+# job. Its includes are system headers. The explicit source prerequisite
+# suffices, and a .d file would name the previous architecture's tree.
 $(BUILD)/crypt_sha512.o : $(MUSL_CRYPT)
 	@mkdir -p $(dir $@)
-	$(CC) $(filter-out $(HOSTCFLAGS),$(CFLAGS)) -O2 -c $< -o $@
+	$(CC) $(filter-out $(HOSTCFLAGS) $(DEPFLAGS),$(CFLAGS)) -O2 -c $< -o $@
 
 # The compile rules: the two mount objects get the FUSE flags, and the others
 # do not.
@@ -144,7 +145,7 @@ $(TOOL_OBJS) : $(BUILD)/%.o : %.c
 CFLAGS_fsviz.krffs = -Wno-error=unused-result
 
 # The header dependencies the compiler wrote beside each object (-MMD).
--include $(OBJECTS:.o=.d)
+-include $(filter-out $(BUILD)/crypt_sha512.d,$(OBJECTS:.o=.d))
 
 .PHONY : clean
 clean :
