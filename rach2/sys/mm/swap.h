@@ -234,9 +234,11 @@ void swap_area_publish(int index);
 
 /**
  * Stop the area at `index` taking pages, bring back every page on it into
- * memory and take it away, for swapoff: 0, -ENOMEM when memory has no room
- * for them, after which the area takes pages again, or -EINTR on a signal.
- * The caller holds no lock; this sleeps.
+ * memory and take it away, for swapoff: 0, -ENOMEM when memory above the
+ * reserve has no room for them, which ends no process, -EINTR on a signal,
+ * or -EIO for a page that cannot be read; on an error the area takes pages
+ * again and those read back stay in memory. The caller holds no lock; this
+ * sleeps.
  */
 int swap_area_drain(int index);
 

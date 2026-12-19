@@ -1083,6 +1083,7 @@ int swap_area_drain(int index)
     int rc = 0;
 
     area_write(index, 0);
+    current_proc->swapoff++; /* no reserve and no victim for the pages read back */
     while (area_inuse(index) != 0) {
         process_t *p;
         uint32_t mark;
@@ -1125,6 +1126,7 @@ int swap_area_drain(int index)
             break;
         }
     }
+    current_proc->swapoff--;
     if (rc != 0) {
         area_write(index, 1);
     }

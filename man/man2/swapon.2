@@ -184,8 +184,10 @@ The kernel has no room for the area's tables; or, for
 .Va vm.overcommit_memory
 is 2 and the memory committed would not fit under the commit limit without
 the area, which is checked before any page is read back, or no free memory
-was left for a page it must read back.
-The area stays on.
+above the reserve kept for root and the kernel was left for a page it must
+read back.
+The area stays on and takes pages again, and the pages read back stay in
+memory; no process is ended to make room.
 .It Er EINTR
 A signal interrupted
 .Fn swapoff ;
