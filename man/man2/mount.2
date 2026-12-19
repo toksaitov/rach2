@@ -682,6 +682,9 @@ inode's, as
 .Ql e2fsck -p
 does after a create a power cut stopped,
 keeps what only e2fsck can repair, and leaves the mount writable.
+A check waits for the memory it needs while memory is short, reclaim
+making room, and SIGKILL ends that wait and the call with
+.Er EINTR .
 A check that stops, at a structural fault, which sets the error bit, or at
 a limit of its own, which leaves the volume's state as it was, leaves the
 mount read-only and logs
@@ -852,6 +855,9 @@ A required string pointer is null or a string cannot be read from
 user memory.
 .It Bq Er EFBIG
 A KRFFS source device exceeds the size the file system can address.
+.It Bq Er EINTR
+SIGKILL ended an ext2 mount's or remount's wait for the memory of its
+check of the volume, whose state is left as it was.
 .It Bq Er EINVAL
 A flag is unsupported, two changes of propagation are asked at once, a bind,
 a move or an unmount is of a mount that may not take it, as DESCRIPTION says,

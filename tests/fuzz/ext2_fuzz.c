@@ -47,6 +47,13 @@ uint32_t timer_now_us(void)
 void mem_balance(void)
 {}
 
+/** Reclaim gives nothing back: the model's memory never runs short. */
+uint32_t mem_reclaim_room(size_t frames)
+{
+    (void)frames;
+    return 0;
+}
+
 /** The service point, as the kernel's with interrupts on: the code under
  * test runs with them on here. */
 void sched_give_way(void)

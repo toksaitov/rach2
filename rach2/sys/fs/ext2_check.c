@@ -6,6 +6,9 @@
  */
 
 #include "ext2_internal.h"
+#include "../lib/kirq.h"
+#include "../lib/ksignal.h"
+#include "../mm/pressure.h"
 
 /* ---- the mount-time check ---- */
 
@@ -79,17 +82,23 @@
  * of each directory level, the hard links, the live orphans and the shared
  * attribute blocks met with their expected and found counts, the
  * reached-inode set, one bit per inode of the volume, and one bitmap
- * block; the block bitmap is the one the FAT walks share. A dirty volume
- * whose set or bitmap the free memory cannot hold, a directory deeper than
- * the levels, more shared attribute blocks than its table holds, or hard
- * links and orphans the heap cannot record stop the check, which says
- * which: none is a fault of the volume, whose state, which called for the
- * check, is left as it is. Hard-link and orphan records are allocated as
- * files are met.
+ * block; the block bitmap is the one the FAT walks share. Hard-link,
+ * orphan and repair records are allocated as they are met. A part of the
+ * workspace or a record that the free memory cannot give now is waited
+ * for, reclaim making room meanwhile, as Linux's allocator retries after
+ * reclaim (`check_memory_wait`), so that memory short at boot or at a
+ * remount leaves no volume unchecked; SIGKILL ends the wait, and the
+ * mount, with EINTR and the volume as it was, as a fatal signal ends
+ * Linux's vmalloc. A workspace larger than the share of the machine the
+ * check may take (EXT2_CHECK_SHARE), which reclaim could never give, a
+ * directory deeper than the levels and more shared attribute blocks than
+ * its table holds stop the check, which says which: none is a fault of the
+ * volume, whose state, which called for the check, is left as it is.
  */
 #define EXT2_CHECK_DEPTH        32  /* the directory levels the walk holds */
 #define EXT2_CHECK_LINK_BUCKETS 512 /* the index, not a limit on linked files */
 #define EXT2_CHECK_ATTRS        512 /* the shared attribute blocks it counts */
+#define EXT2_CHECK_SHARE        4   /* workspace at most 1/4 of frames and heap */
 
 /* An entry or a link count the check repairs once it ends (`check_fixes`):
  * the byte on the device of the entry, or of the inode's link count; the
@@ -139,44 +148,153 @@ struct ext2_check {
     struct ext2_fix *given;
     uint64_t at;
     uint32_t root;
-    int keep; /* the inode being marked keeps a mismatch for e2fsck */
-    int past; /* and `check_level` met a pointer block past its size */
-    int dir;  /* the inode being marked is a directory, its blocks past the size read */
-    int link_nomem;
+    int keep;     /* the inode being marked keeps a mismatch for e2fsck */
+    int past;     /* and `check_level` met a pointer block past its size */
+    int dir;      /* the inode being marked is a directory, its blocks past the size read */
+    int said;     /* a wait for memory is logged (`check_memory_wait`) */
     int unmarked; /* the walk bitmap is given back (`check_again`) */
     struct ext2_link *link[EXT2_CHECK_LINK_BUCKETS];
     struct ext2_attr attr[EXT2_CHECK_ATTRS];
     struct ext2_node node[EXT2_CHECK_DEPTH];
-    uint8_t *seen; /* `(inodes + 7) / 8` bytes */
+    uint8_t *seen; /* `check_seen_bytes` bytes */
     uint8_t bitmap[4096];
 };
 
+/** Whether the calling thread has SIGKILL pending, which ends a wait for
+ * memory, as Linux's `fatal_signal_pending` ends a vmalloc's. */
+static int check_killed(void)
+{
+    return current_proc && (current_proc->sig_pending & KSIG_BIT(SIGKILL)) != 0;
+}
+
+/**
+ * Wait once for room for `frames` frames after the heap or the walk bitmap
+ * refused one of the check's allocations: the allocator's balance, which
+ * below the min watermark reclaims and chooses a victim when that makes no
+ * progress, as an allocation under pressure does (`mem_balance`), then a
+ * batch of reclaim of the caches toward the frames free beside the reserve,
+ * which waits up to a tenth of a second for kswapd when it gives nothing
+ * (`mem_reclaim_room`), then a turn for the others. The first wait of a
+ * check is logged, `*said` set once it is. 0 for the caller to try again;
+ * -EINTR for a caller with SIGKILL pending; -ENOMEM with interrupts off,
+ * where nothing may sleep. The caller holds no buffer of the cache.
+ */
+static int check_memory_wait(uint32_t frames, int *said)
+{
+    int big;
+
+    if (check_killed()) {
+        return -EINTR;
+    }
+    if (!kirq_enabled()) {
+        return -ENOMEM;
+    }
+    if (!*said) {
+        klog(KLOG_INFO, "ext2", "check: waiting for memory: %d KiB",
+             (int)(frames * (PAGE_SIZE / 1024)));
+        *said = 1;
+    }
+    if (!current_proc || !current_proc->reclaiming) {
+        big = ext2_big_enter();
+        mem_balance();
+        (void)mem_reclaim_room(frames);
+        ext2_big_exit(big);
+    }
+    sched_give_way();
+    return check_killed() ? -EINTR : 0;
+}
+
+/** The pages the heap takes for an object of `bytes`, its header among them. */
+static uint32_t check_heap_pages(uint32_t bytes)
+{
+    return (bytes + 16u + PAGE_SIZE - 1u) / PAGE_SIZE;
+}
+
+/** The bytes of the set of the inodes of `em` the walk reached, one bit for
+ * each, which an inode count near 2^32 does not wrap. */
+static uint32_t check_seen_bytes(const struct ext2_mount *em)
+{
+    return em->inodes / 8u + ((em->inodes & 7u) != 0u);
+}
+
+/** The pages of the walk bitmap for the blocks of `em`. */
+static uint32_t check_walk_pages(const struct ext2_mount *em)
+{
+    return (fat_walk_bytes(em->blocks) + PAGE_SIZE - 1u) / PAGE_SIZE;
+}
+
+/** `size` bytes from the heap, zeroed, waited for while the heap refuses
+ * them (`check_memory_wait`), which takes `said`. NULL with `*rc` the
+ * wait's -EINTR or -ENOMEM. */
+static void *check_zalloc(uint32_t size, int *said, int *rc)
+{
+    void *p;
+
+    while ((p = kzalloc(size)) == 0) {
+        *rc = check_memory_wait(check_heap_pages(size), said);
+        if (*rc != 0) {
+            return 0;
+        }
+    }
+    return p;
+}
+
+/** Take the walk bitmap for the blocks of `em`, waited for while it is
+ * refused (`check_memory_wait`), which takes `said`. 0, or the wait's
+ * -EINTR or -ENOMEM with nothing held. */
+static int check_walk_take(const struct ext2_mount *em, int *said)
+{
+    int rc;
+
+    while (fat_walk_acquire(em->blocks) != 0) {
+        rc = check_memory_wait(check_walk_pages(em), said);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
 /**
  * The check's state and both bitmaps, taken together and given back
- * together: the block bitmap through `fat_walk_acquire`, which counts the
- * free frames first, and the state and inode set from the heap. NULL when
- * the heap cannot give any of them, with nothing held.
+ * together: the state and inode set from the heap and the block bitmap
+ * through `fat_walk_acquire`, which counts the free frames first, each
+ * waited for while memory is short (`check_memory_wait`). NULL with nothing
+ * held, and `*rc` 1 for a workspace above EXT2_CHECK_SHARE of the frames
+ * the allocator manages or of the heap's region, which reclaim could never
+ * give, logged, or the wait's -EINTR or -ENOMEM.
  */
-static struct ext2_check *check_state(struct ext2_mount *em)
+static struct ext2_check *check_state(struct ext2_mount *em, int *rc)
 {
     struct ext2_check *c;
+    uint32_t pages = check_walk_pages(em) + check_heap_pages((uint32_t)sizeof(*c)) +
+                     check_heap_pages(check_seen_bytes(em));
+    int said = 0;
 
-    if (fat_walk_acquire(em->blocks) != 0) {
+    if (pages > frame_total_count() / EXT2_CHECK_SHARE ||
+        pages > kheap_region_pages() / EXT2_CHECK_SHARE) {
+        klog(KLOG_WARN, "ext2",
+             "check: the %d KiB of workspace the volume needs is more than it may take",
+             (int)(pages * (PAGE_SIZE / 1024)));
+        *rc = 1;
         return 0;
     }
-    c = kzalloc(sizeof(*c));
-    if (c) {
-        c->seen = kzalloc((em->inodes + 7) / 8);
+    c = check_zalloc((uint32_t)sizeof(*c), &said, rc);
+    if (!c) {
+        return 0;
     }
-    if (!c || !c->seen) {
-        fat_walk_release();
-        if (c) {
-            kfree(c);
-        }
+    c->seen = check_zalloc(check_seen_bytes(em), &said, rc);
+    if (c->seen) {
+        *rc = check_walk_take(em, &said);
+    }
+    if (!c->seen || *rc != 0) {
+        kfree(c->seen);
+        kfree(c);
         return 0;
     }
     c->em = em;
     c->fix_tail = &c->fix;
+    c->said = said;
     return c;
 }
 
@@ -538,15 +656,15 @@ static int check_dir(struct ext2_check *c, uint32_t ino, uint32_t parent, int de
 
 /**
  * Append a zeroed repair of byte `at` for inode `ino` to the check's list,
- * written once the check ends (`check_fixes`). The record, or NULL with the
- * check's limit recorded when the heap cannot hold it.
+ * written once the check ends (`check_fixes`). The record, waited for while
+ * memory is short (`check_zalloc`), or NULL with `*rc` the -errno of a wait
+ * that ended.
  */
-static struct ext2_fix *check_fix_new(struct ext2_check *c, uint64_t at, uint32_t ino)
+static struct ext2_fix *check_fix_new(struct ext2_check *c, uint64_t at, uint32_t ino, int *rc)
 {
-    struct ext2_fix *fix = kzalloc(sizeof(*fix));
+    struct ext2_fix *fix = check_zalloc((uint32_t)sizeof(*fix), &c->said, rc);
 
     if (!fix) {
-        (void)check_limit(c, ino, "no memory to record the entries it repairs");
         return 0;
     }
     fix->at = at;
@@ -560,15 +678,16 @@ static struct ext2_fix *check_fix_new(struct ext2_check *c, uint64_t at, uint32_
 /**
  * Record the repair of the entry at byte `at` of directory `dir`, which
  * names inode `ino`: its type byte set to `ft`, or with `ft` 0 its inode
- * number cleared, written once the check ends (`check_fixes`). 0, or -EIO
- * with the check's limit recorded when the heap cannot hold the record.
+ * number cleared, written once the check ends (`check_fixes`). 0, or the
+ * -errno of a wait for the record's memory that ended (`check_fix_new`).
  */
 static int check_fix_add(struct ext2_check *c, uint64_t at, uint32_t ino, uint32_t dir, uint32_t ft)
 {
-    struct ext2_fix *fix = check_fix_new(c, at, ino);
+    int rc;
+    struct ext2_fix *fix = check_fix_new(c, at, ino, &rc);
 
     if (!fix) {
-        return -EIO;
+        return rc;
     }
     fix->dir = dir;
     fix->ft = ft;
@@ -580,8 +699,9 @@ static int check_fix_add(struct ext2_check *c, uint64_t at, uint32_t ino, uint32
  * the walk found, or 0 for an empty orphan directory (`check_orphan_parents`),
  * written once the check ends (`check_fixes`), as `e2fsck -p` sets a count in
  * its pass 4. A `was` of 0, which `e2fsck` reads as a deleted inode, and a
- * `links` past the 16 bits of `i_links_count` are faults. 0, or -EIO with the
- * fault or the check's limit recorded.
+ * `links` past the 16 bits of `i_links_count` are faults. 0, -EIO with the
+ * fault recorded, or the -errno of a failed read or of a wait for the
+ * record's memory that ended (`check_fix_new`).
  */
 static int check_count_add(struct ext2_check *c, uint32_t ino, uint32_t was, uint32_t links)
 {
@@ -596,9 +716,9 @@ static int check_count_add(struct ext2_check *c, uint32_t ino, uint32_t was, uin
     if (rc != 0) {
         return rc;
     }
-    fix = check_fix_new(c, at + 26, ino);
+    fix = check_fix_new(c, at + 26, ino, &rc);
     if (!fix) {
-        return -EIO;
+        return rc;
     }
     fix->links = links;
     fix->was = was;
@@ -663,14 +783,16 @@ static void check_link_put(struct ext2_check *c, struct ext2_link *link)
     c->link[bucket] = link;
 }
 
-/** Remember a linked file once; no fixed number of such files is corrupt. */
+/** Remember a linked file once; no fixed number of such files is corrupt.
+ * 0, or the -errno of a wait for the record's memory that ended
+ * (`check_zalloc`). */
 static int check_link_add(struct ext2_check *c, const struct ext2_node *n)
 {
-    struct ext2_link *link = kzalloc(sizeof(*link));
+    int rc;
+    struct ext2_link *link = check_zalloc((uint32_t)sizeof(*link), &c->said, &rc);
 
     if (!link) {
-        c->link_nomem = 1;
-        return -ENOMEM;
+        return rc;
     }
     link->ino = n->ino;
     link->expect = n->nlink;
@@ -793,13 +915,15 @@ static int check_up_ok(const struct ext2_mount *em, uint32_t ino)
 
 /** Record that the `..` of directory `ino`, whose inode number is at byte
  * `at` of the device, where `check_parent` or `check_dots` found it, is to
- * name directory `dir`. 0, or -EIO with the check's limit recorded. */
+ * name directory `dir`. 0, or the -errno of a wait for the record's memory
+ * that ended (`check_fix_new`). */
 static int check_up_add(struct ext2_check *c, uint64_t at, uint32_t ino, uint32_t dir)
 {
-    struct ext2_fix *fix = check_fix_new(c, at, ino);
+    int rc;
+    struct ext2_fix *fix = check_fix_new(c, at, ino, &rc);
 
     if (!fix) {
-        return -EIO;
+        return rc;
     }
     fix->dir = dir;
     fix->up = 1;
@@ -837,7 +961,8 @@ static uint32_t check_given(const struct ext2_check *c, uint32_t ino)
  * is cleared so too, since the name that stays reaches the directory: its name
  * below itself, one name twice in a directory, and a name of another type. 1
  * when the entry is recorded to be cleared, 0 when `n` is to be judged by it,
- * or -EIO with the fault or the check's limit recorded or for a failed read.
+ * -EIO with the fault recorded or for a failed read, or the -errno of a wait
+ * for a record's memory that ended (`check_fix_new`).
  */
 static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t dir)
 {
@@ -867,9 +992,9 @@ static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t
     if (given != 0 && !seen) {
         return check_up_add(c, up_at, n->ino, dir);
     }
-    fix = check_fix_new(c, c->at, n->ino);
+    fix = check_fix_new(c, c->at, n->ino, &rc);
     if (!fix) {
-        return -EIO;
+        return rc;
     }
     fix->dir = dir;
     fix->extra = 1;
@@ -1233,16 +1358,17 @@ static int check_block_bitmaps(struct ext2_check *c, int repair)
  * is live, with a mode and a link, as an orphan: counted, in the index with
  * its link count and no name found, and with `used` clear its bit to be
  * set (`check_inode_bits`). A file has its blocks marked; a directory's are
- * marked when its entries are walked (`check_orphan_dirs`). 0, -ENOMEM
- * with `c->link_nomem` set, or what `check_blocks` returns.
+ * marked when its entries are walked (`check_orphan_dirs`). 0, the -errno
+ * of a wait for the record's memory that ended (`check_zalloc`), or what
+ * `check_blocks` returns.
  */
 static int check_orphan(struct ext2_check *c, const struct ext2_node *n, int used)
 {
-    struct ext2_link *link = kzalloc(sizeof(*link));
+    int rc;
+    struct ext2_link *link = check_zalloc((uint32_t)sizeof(*link), &c->said, &rc);
 
     if (!link) {
-        c->link_nomem = 1;
-        return -ENOMEM;
+        return rc;
     }
     link->ino = n->ino;
     link->expect = n->nlink;
@@ -1269,7 +1395,8 @@ static int check_orphan(struct ext2_check *c, const struct ext2_node *n, int use
  * such an inode. A reached inode the bitmap calls free is a fault. The free
  * inode counts, a live orphan counting as used, are recounted into the
  * descriptors in memory and into the mount's total. 0, or -EIO with the
- * fault recorded, or the -errno of a failed read or -ENOMEM.
+ * fault recorded, or the -errno of a failed read or of a wait for memory
+ * that ended (`check_memory_wait`).
  */
 static int check_inodes(struct ext2_check *c)
 {
@@ -1328,7 +1455,8 @@ static int check_inodes(struct ext2_check *c)
  * counts as a name of the inode it names (`check_child`), so that a free
  * through the tree from the root cannot take an inode an orphan directory
  * still names, and an orphan file or directory it names is no orphan. 0, or
- * -EIO with the fault recorded, or the -errno of a failed read or -ENOMEM.
+ * -EIO with the fault recorded, or the -errno of a failed read or of a wait
+ * for memory that ended (`check_memory_wait`).
  */
 static int check_orphan_dirs(struct ext2_check *c)
 {
@@ -1512,7 +1640,7 @@ static int check_inode_bits(struct ext2_check *c)
  * (`check_block_bitmaps`), first for a fault and then to set the bits of
  * blocks a file names and recount, and the bits of live orphans set. 0, or
  * -EIO with the fault recorded, or the -errno of a failed read or write or
- * -ENOMEM.
+ * of a wait for memory that ended (`check_memory_wait`).
  */
 static int check_bitmaps(struct ext2_check *c)
 {
@@ -1772,28 +1900,31 @@ static int check_tree(struct ext2_check *c)
 /**
  * Make the check's state and both bitmaps what they were before the walk,
  * but for the directories `check_settle` gave a name (`c->given`), for
- * another. 0, or -EIO with the check's limit recorded when the memory of the
- * block bitmap, which is given back and taken again, went elsewhere.
+ * another. The block bitmap is given back and taken again, waited for while
+ * memory is short (`check_walk_take`). 0, or the -errno of a wait that
+ * ended, with `c->unmarked` set and no bitmap held.
  */
 static int check_again(struct ext2_check *c)
 {
     struct ext2_mount *em = c->em;
     struct ext2_fix *given = c->given;
     uint8_t *seen = c->seen;
+    int said = c->said, rc;
 
     check_walk_free(c);
     k_memset(c, 0, sizeof(*c));
-    k_memset(seen, 0, (em->inodes + 7) / 8);
+    k_memset(seen, 0, check_seen_bytes(em));
     c->em = em;
     c->given = given;
     c->seen = seen;
+    c->said = said;
     c->fix_tail = &c->fix;
     fat_walk_release();
-    if (fat_walk_acquire(em->blocks) != 0) {
+    rc = check_walk_take(em, &c->said);
+    if (rc != 0) {
         c->unmarked = 1;
-        return check_limit(c, 0, "no memory to walk the volume again");
     }
-    return 0;
+    return rc;
 }
 
 /**
@@ -1817,10 +1948,14 @@ static int check_again(struct ext2_check *c)
  *
  * Returns 1 when the check stops, and the volume must stay read-only
  * (`check_stopped`): a fault is logged as `ext2: check: inode N: WHY` and
- * sets the error bit on the disk; a limit of the check's, its workspace
- * among them, is logged by name and leaves the state as it is. Either then
- * logs `ext2: SOURCE: read-only with errors, run e2fsck` or `ext2: SOURCE:
- * read-only unchecked, run e2fsck`. -errno when the device failed.
+ * sets the error bit on the disk; a limit of the check's, a workspace above
+ * the share of the machine it may take among them (`check_state`), is
+ * logged by name and leaves the state as it is. Either then logs `ext2:
+ * SOURCE: read-only with errors, run e2fsck` or `ext2: SOURCE: read-only
+ * unchecked, run e2fsck`. Memory short is waited for, as the section above
+ * says, and never stops it. -errno when the device failed, -EINTR when
+ * SIGKILL ended a wait for memory and -ENOMEM for one with interrupts off,
+ * each with the volume's state as it was.
  */
 static int check_volume(struct ext2_mount *em)
 {
@@ -1829,12 +1964,12 @@ static int check_volume(struct ext2_mount *em)
     uint32_t g;
     int rc;
 
-    c = check_state(em);
+    c = check_state(em, &rc);
     if (!c) {
-        klog(KLOG_WARN, "ext2", "check: no memory for the %d KiB of workspace the volume needs",
-             (int)((fat_walk_bytes(em->blocks) + (em->inodes + 7) / 8 + sizeof(*c)) / 1024));
-        check_readonly(em, 1);
-        return 1;
+        if (rc > 0) {
+            check_readonly(em, 1);
+        }
+        return rc;
     }
     rc = check_tree(c);
     while (rc == 1) {
@@ -1848,9 +1983,6 @@ static int check_volume(struct ext2_mount *em)
     }
     if (!c->unmarked) {
         fat_walk_release();
-    }
-    if (rc == -ENOMEM && c->link_nomem && !c->fault) {
-        (void)check_limit(c, 0, "no memory to count the hard links and orphans");
     }
     if (rc != 0 && !c->fault) {
         check_state_free(c);
