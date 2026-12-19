@@ -1080,9 +1080,8 @@ int swap_area_drain(int index)
             break;
         }
         pass++;
-        if (++_drain_mark == 0) {
-            _drain_mark = 1; /* a new space's mark is 0 */
-        }
+        /* 0 is a new space's mark, which no pass takes. */
+        _drain_mark = _drain_mark == 0xFFFFFFFFu ? 1u : _drain_mark + 1u;
         mark = _drain_mark;
     again:
         for (p = proc_list; p; p = p->next) {
