@@ -219,10 +219,14 @@ struct css_set;
 struct cgroup;
 struct mem_target;
 
-/* A reclaim round's memory.low state, kept across a sleep. */
+/* A reclaim round's memory.low state, kept across a sleep, and the
+ * thread's count of its fruitless rounds before it may take protected
+ * frames, kept across its batches (`reclaim_batch`). */
 struct mem_low_state {
-    int passed;   /* a source passed over a protected frame */
-    int override; /* the unprotected pass found too little */
+    int passed;       /* a source passed over a protected frame */
+    int override;     /* the unprotected pass found too little */
+    uint32_t epoch;   /* `low_epoch` (pressure.c) as `scanned` began */
+    uint64_t scanned; /* entries its fruitless rounds were let look at since */
 };
 
 /* A record on a wait queue: one is in every process record, for the one
