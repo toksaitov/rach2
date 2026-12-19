@@ -435,6 +435,7 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     uint64_t changes = s->changes ? s->changes(s) : 0;
     uint32_t freed, start;
     int passed = low_passed;
+    const char *previous;
 
     if (s->idle && s->changes && changes == s->idle_at) {
         s->counts.skipped++;
@@ -446,6 +447,7 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     sc.scan = scan;
     sc.may_sleep = can_write;
     low_passed = 0;
+    previous = bkl_mem_scope(BKL_MEM_RECLAIM, s->name ? s->name : "shrinker");
     start = timer_now_us();
     if (s->scan) {
         freed = s->scan(s, &sc);
@@ -455,6 +457,7 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
         sc.same = 1;
     }
     s->counts.time_us += (uint32_t)(timer_now_us() - start);
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     s->counts.calls++;
     s->counts.scanned += sc.scanned;
     s->counts.freed += freed;
@@ -602,7 +605,7 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
         if (!give_way) {
             break;
         }
-        sched_give_way();
+        bkl_mem_break();
     }
     if (current_proc) {
         current_proc->reclaiming--;
@@ -697,6 +700,7 @@ uint32_t mem_reclaim_cache(uint32_t want)
 {
     uint32_t got = 0, freed, scanned, ask;
     int same;
+    const char *previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memcg");
 
     if (current_proc) {
         current_proc->reclaiming++;
@@ -715,6 +719,7 @@ uint32_t mem_reclaim_cache(uint32_t want)
         current_proc->reclaiming--;
     }
     reclaimed_frames += got;
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     return got;
 }
 
@@ -1185,6 +1190,40 @@ static int32_t reclaim_show(void *data, char *buf, uint32_t cap)
 
 static const struct debugfs_text_ops reclaim_ops = {reclaim_show, NULL};
 
+/** The longest completed outer lock holds involving reclaim or swap.
+ * Also count the holds, so an empty row cannot be mistaken for a pass. */
+static int32_t mem_lock_show(void *data, char *buf, uint32_t cap)
+{
+    struct reclaim_text t;
+    uint64_t holds, us;
+    const char *site;
+    int kind, taken = !bkl_held();
+
+    (void)data;
+    t.buf = buf;
+    t.cap = cap;
+    t.len = 0;
+    if (taken) {
+        bkl_enter();
+    }
+    rt_str(&t, "work holds max_us last_site\n");
+    for (kind = 0; kind < 2; kind++) {
+        bkl_mem_stats(kind, &holds, &us, &site);
+        rt_str(&t, kind == BKL_MEM_RECLAIM ? "reclaim" : "swap");
+        rt_dec(&t, holds);
+        rt_dec(&t, us);
+        rt_str(&t, " ");
+        rt_str(&t, site ? site : "-");
+        rt_str(&t, "\n");
+    }
+    if (taken) {
+        bkl_exit();
+    }
+    return (int32_t)t.len;
+}
+
+static const struct debugfs_text_ops mem_lock_ops = {mem_lock_show, NULL};
+
 /** Also the watermarks' files under /proc/sys/vm, kswapd and
  * /sys/kernel/debug/reclaim. */
 void mem_start(void)
@@ -1203,6 +1242,9 @@ void mem_start(void)
     wait_queue_init_named(&high_wq, "memcg_high_wq");
     if (debugfs_create_text("reclaim", 0444u, &reclaim_ops, NULL) != 0) {
         klog(KLOG_ERR, "memory", "refused: /sys/kernel/debug/reclaim");
+    }
+    if (debugfs_create_text("mem_lock", 0444u, &mem_lock_ops, NULL) != 0) {
+        klog(KLOG_ERR, "memory", "refused: /sys/kernel/debug/mem_lock");
     }
     kswapd = kthread_create("kswapd0", kswapd_main);
     if (!kswapd) {
