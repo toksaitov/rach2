@@ -313,6 +313,7 @@ C_SRC_SHARED = kernel.c \
     sys/lib/rbtree.c \
     sys/lib/krandom.c \
     sys/lib/ksha256.c \
+    sys/lib/aes.c \
     sys/lib/crc32.c \
     sys/lib/lz4.c \
     sys/component.c \
