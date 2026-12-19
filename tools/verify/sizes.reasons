@@ -594,8 +594,8 @@ tests/host/wsim_hosttest.c:send_frame params 7 the parameters are the arguments 
 tests/host/xhci_hosttest.c:doorbell_rung complexity 29 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:endpoint_doorbell complexity 38 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:endpoint_doorbell nesting 6 a test's rows, each a case, read as one table
-tests/host/xhci_hosttest.c:main complexity 117 a test's rows, each a case, read as one table
-tests/host/xhci_hosttest.c:main lines 1736 a test's rows, each a case, read as one table
+tests/host/xhci_hosttest.c:main complexity 112 a test's rows, each a case, read as one table
+tests/host/xhci_hosttest.c:main lines 1696 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:model_reset lines 109 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:model_w32 complexity 40 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:model_w32 lines 125 a test's rows, each a case, read as one table
