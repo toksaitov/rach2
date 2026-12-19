@@ -32,8 +32,10 @@
  * `net_lock` and `net_unlock`, which disable interrupts for the bracket; in a
  * handler, where interrupts are already off, the bracket changes nothing. A
  * system call transmits, allocates a control block or a socket, or touches
- * the ARP cache only inside one. Each driver's transmit takes `net_lock`
- * around its descriptors as well.
+ * the ARP cache only inside one. Most drivers' transmits take `net_lock`
+ * around their descriptors as well. The RTL8168 serializes its descriptors
+ * with its own lock, and its deferred poll takes the big lock only around
+ * the input of a batch.
  */
 
 /* The address, mask and gateway the first interface takes when the boot
