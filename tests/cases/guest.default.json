@@ -7489,6 +7489,38 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}, {"fixture": "root", "type": "krffs"}]}
     },
     {
+      "case_id": "guest.default.lrumusl",
+      "behavior": "The page lists show in /proc/meminfo and /proc/vmstat under Linux's names, and once memory runs short reclaim takes a clean page of a private file mapping from its entry through the reverse map, which reads the file's bytes again at its next access, while a written private page and a locked one stay.",
+      "units": ["default", "musl/lrumusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "lrumusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the probe removes its file and unmaps its memory"},
+      "assertions": [
+        {"assertion_id": "report", "checks": "/proc/meminfo has Active, Inactive, Active(anon), Inactive(anon), Active(file), Inactive(file) and Unevictable, Active and Inactive the sums of their parts, and /proc/vmstat has nr_inactive_anon, nr_active_anon, nr_inactive_file, nr_active_file, nr_unevictable, pgactivate, pgdeactivate, pgrefill, pgscan_file and pgsteal_file.", "source": "program"},
+        {"assertion_id": "anon-listed", "checks": "4 MiB of anonymous memory written puts at least 3 MiB more on the anonymous lists.", "source": "program"},
+        {"assertion_id": "file-listed", "checks": "A file of 4 MiB on a disk file system, mapped private and read whole, puts at least three quarters of its pages on the file lists and in RssFile.", "source": "program"},
+        {"assertion_id": "reclaimed", "checks": "Anonymous memory written until reclaim runs takes a quarter of the file's pages from the mapping, by pgsteal_file and by RssFile, before free memory falls to the reserve.", "source": "program"},
+        {"assertion_id": "refault", "checks": "Every page of the file mapping reads the file's bytes after, and reading them takes faults again.", "source": "program"},
+        {"assertion_id": "kept", "checks": "A page of a second private mapping written before the pressure keeps what was written, and the pages of a third, locked with mlock, read the file's bytes with no fault.", "source": "program"},
+        {"assertion_id": "consistent", "checks": "The reverse map met no record naming another frame than its entry maps, RmapStale in /proc/meminfo, and lost no mapping, RmapLost.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "lrumusl", "node": "tests/musl/lrumusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "exhaustion", "reason": "the probe writes anonymous memory until reclaim runs, which on the native machine would take its services' pages first"}
+    },
+    {
       "case_id": "guest.default.pkeymusl",
       "behavior": "Memory protection keys give what Linux 6.12 gives: on the x86-64 kernel under QEMU's max processor, which has them, real keys kept in regions and page tables, PKRU kept through faults, signals, fork, threads, exec and ptrace, and the kernel's copies honouring it; on a processor without them, and on the i686 kernel, the answers of one without them; for x86-64 and i386 programs alike.",
       "units": ["default", "musl/pkeymusl"],
