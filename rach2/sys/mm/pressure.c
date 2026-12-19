@@ -658,17 +658,32 @@ int mem_reclaim_due(void)
     return mem_reclaim_group() && bkl_hold_us() >= GROUP_SLICE_US;
 }
 
-/** One scan of `source`, the file cache (0) or the page lists (1), for up to
+/**
+ * One scan of `source`, the file cache (0) or the page lists (1), for up to
  * `want` frames within what is left of `*budget` entries, which it takes
  * what it looked at from; a scan that looked at nothing ends the budget.
- * Returns the frames freed. */
+ * Returns the frames freed. The file cache's scan runs without the big
+ * lock, which the cache does not need, as its readers do not: a wait for
+ * `fc_lock`, whose holder may itself wait for the heap's lock and another
+ * processor's flush, then keeps no other processor from the big lock.
+ */
 static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
 {
-    uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed;
+    uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed, irq;
     const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, source == 0 ? "high-filecache" : "high-lru");
-    int same;
+    int same, depth;
 
-    freed = source == 0 ? filecache_scan(want, scan, &seen, &same) : lru_shrink(want, scan, &seen);
+    if (source == 0) {
+        irq = kirq_save();
+        depth = bkl_drop();
+        kirq_restore(irq);
+        freed = filecache_scan(want, scan, &seen, &same);
+        irq = kirq_save();
+        bkl_take(depth);
+        kirq_restore(irq);
+    } else {
+        freed = lru_shrink(want, scan, &seen);
+    }
     (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
     *budget = seen == 0 || seen >= *budget ? 0 : *budget - seen;
     scanned_direct += seen;

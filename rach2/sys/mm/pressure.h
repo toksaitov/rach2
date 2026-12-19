@@ -274,7 +274,8 @@ struct mem_target {
  * (`mem_reclaim_in`), or the frame is charged to a group within its
  * memory.low (`protected`) and the round under way has not yet found every
  * other source empty. A source asks before it judges a frame, and so before
- * it reads the frame's accessed bits. Under the big lock; takes no lock.
+ * it reads the frame's accessed bits. Under the big lock, or in
+ * `mem_reclaim_in`'s scan of the file cache; takes the controller's lock.
  */
 int mem_frame_protected(uintptr_t phys);
 
@@ -310,7 +311,8 @@ int mem_frame_low(uintptr_t phys);
  * stalls on memory meanwhile. Returns the frames freed, which leaves out an
  * anonymous page whose write to swap has only begun: its frame goes, and
  * its charge with it, once the write ends. With the big lock held and
- * interrupts on, in a process.
+ * interrupts on, in a process; the lock is let go between the scans and
+ * for the scan of the file cache, so `t->in` may be called without it.
  */
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
