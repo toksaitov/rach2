@@ -113,13 +113,9 @@ struct percpu {
     uint64_t bkl_steal_ns;              /* the host's steal time at the take, ns */
     uint64_t bkl_tick_seen;             /* cycle count at the take or the hold's last tick */
     uint64_t bkl_tick_gap;              /* the hold's longest cycles between those */
-    uint64_t run_cycles;                /* the counter's cycles at the last read */
-    uint64_t run_tsc;                   /* the cycle count at that read */
-    uint32_t run_epoch;                 /* their epoch (platform_pmu_cycles) */
-    int run_ok;                         /* whether the two were read */
-    uint64_t bkl_run_cycles;            /* the three as the hold was taken */
-    uint32_t bkl_run_epoch;
-    int bkl_run_ok;
+    uint64_t bkl_run_cycles;            /* the counter's cycles as the hold first */
+    uint32_t bkl_run_epoch;             /* entered memory work, their epoch */
+    int bkl_run_ok;                     /* (platform_pmu_cycles), and whether read */
     uint64_t bkl_since;                 /* cycle count when it last took the big lock */
     uint32_t bkl_vector;                /* the vector of the entry that holds it, or 0 */
     int32_t bkl_nr;                     /* its system call, -1 or BKL_NR_* (smp.h) */

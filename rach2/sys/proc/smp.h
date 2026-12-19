@@ -165,7 +165,10 @@ void smp_hold_stats(uint64_t *max_us, uint32_t *vector, int32_t *nr);
 /** Set the running thread's reclaim or swap scope, named by a static
  * string or NULL. Returns the previous scope, which the caller restores.
  * A hold that overlaps this scope counts even if the scope ends before
- * the lock is released, or the lock is taken again after a sleep. */
+ * the lock is released, or the lock is taken again after a sleep. Once
+ * bkl/long has been written, the first scope a hold enters, or the take
+ * inside one, reads the processor's cycle count, which bounds the time
+ * the processor ran in the rest of the hold (`platform_pmu_cycles`). */
 const char *bkl_mem_scope(int kind, const char *site);
 
 /** End a background memory worker's outer hold between batches, then
@@ -305,13 +308,8 @@ void bkl_profile_sample(uintptr_t pc, uintptr_t fp);
  * the hold's take or its last tick, the longest of which shows a hold that
  * ran with interrupts off or whose processor the host did not run, and,
  * for a hold of 16 ms or more, keep the sample in bkl/long's ring and
- * count it in the long holds' profile. Once bkl/long has been written,
- * also read the processor's cycle count (`platform_pmu_cycles`), which the
- * next take keeps, reading it again if this is more than 6 ms old: the
- * cycles from it to the end of a hold of 16 ms or more bound the time the
- * processor ran in that hold, whatever the host did, as cycles at the TSC's
- * rate. The tick calls it on every tick, before it takes the lock.
- * Interrupts are off. */
+ * count it in the long holds' profile. The tick calls it on every tick,
+ * before it takes the lock. Interrupts are off. */
 void bkl_tick_hold(uintptr_t pc, uintptr_t fp);
 
 /** Write the call counts as debugfs's `bkl/calls` shows them, as far as `cap`
@@ -356,8 +354,9 @@ void bkl_note_switch(const struct process *old, const struct process *next, int 
  * The caller holds the big lock. */
 int32_t smp_long_show(void *data, char *buf, uint32_t cap);
 
-/** Zero the long-hold ring and its profile, and arm the cycle bound of
- * `bkl_tick_hold`; `len`. The caller holds the big lock. */
+/** Zero the long-hold ring and its profile, and arm the cycle bound of the
+ * holds in memory work (`bkl_mem_scope`); `len`. The caller holds the big
+ * lock. */
 int32_t smp_long_store(void *data, const char __user *buf, uint32_t len);
 
 /* The scheduler's events in bkl/trace. */
