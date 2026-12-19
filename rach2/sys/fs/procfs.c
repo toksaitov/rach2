@@ -5751,7 +5751,7 @@ static const char *procfs_mount_source(int i, const struct vfs_mount *m)
     if (i == 0 && m->type == &vfs_krffs_type) {
         return krffs_mount_source();
     }
-    return i == 1 ? "devfs" : i == 2 ? "proc" : m->source;
+    return i == 1 ? "devtmpfs" : i == 2 ? "proc" : m->source;
 }
 
 /* The flags of a mount alone that its options name, Linux's
@@ -6525,9 +6525,9 @@ static int procfs_gen_loop(struct procfs_text *t)
     return t->nomem ? -1 : t->len;
 }
 
-/* The types /proc/filesystems lists ahead of those of `vfs_type_at`:
- * /dev's, which mount(2) takes by Linux's name for it, devtmpfs, and proc. */
-static const char *const procfs_fixed_types[] = {"devfs", "proc", "devtmpfs"};
+/* The types /proc/filesystems lists ahead of those of `vfs_type_at`: /dev's,
+ * devtmpfs, and proc. */
+static const char *const procfs_fixed_types[] = {"devtmpfs", "proc"};
 
 /** The types /proc/filesystems lists: the fixed ones, then every other type
  * mount(2) accepts (`vfs_type_at`), KRFFS volumes among them. The type of
