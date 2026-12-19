@@ -1,0 +1,47 @@
+Rach2's change to xfce4-panel 4.20.8: the tasklist's and the window
+menu's menus escape the names of windows and workspaces that they set
+in bold or italics, which they passed to Pango's markup as they were.
+
+A window title with markup's characters in it, such as Unity's
+"<OpenGL 4.5>", failed to parse, and its menu item showed no name.
+---
+--- a/plugins/tasklist/tasklist-widget.c
++++ b/plugins/tasklist/tasklist-widget.c
+@@ -3448,9 +3448,9 @@
+   gtk_label_set_ellipsize (GTK_LABEL (label), tasklist->ellipsize_mode);
+ 
+   if (xfw_window_is_active (child->window))
+-    label_text = g_strdup_printf ("<b><i>%s</i></b>", gtk_label_get_text (GTK_LABEL (label)));
++    label_text = g_markup_printf_escaped ("<b><i>%s</i></b>", gtk_label_get_text (GTK_LABEL (label)));
+   else if (xfw_window_is_urgent (child->window))
+-    label_text = g_strdup_printf ("<b>%s</b>", gtk_label_get_text (GTK_LABEL (label)));
++    label_text = g_markup_printf_escaped ("<b>%s</b>", gtk_label_get_text (GTK_LABEL (label)));
+ 
+   if (label_text != NULL)
+     {
+--- a/plugins/windowmenu/windowmenu.c
++++ b/plugins/windowmenu/windowmenu.c
+@@ -994,9 +994,9 @@
+ 
+   /* modify the label font if needed */
+   if (bold)
+-    label_text = g_strdup_printf ("<b>%s</b>", name);
++    label_text = g_markup_printf_escaped ("<b>%s</b>", name);
+   else
+-    label_text = g_strdup_printf ("<i>%s</i>", name);
++    label_text = g_markup_printf_escaped ("<i>%s</i>", name);
+   if (label_text)
+     {
+       gtk_label_set_markup (GTK_LABEL (label), label_text);
+@@ -1121,9 +1121,9 @@
+   panel_return_val_if_fail (GTK_IS_LABEL (label), NULL);
+   /* modify the label font if needed */
+   if (xfw_window_is_active (window))
+-    label_text = g_strdup_printf ("<b><i>%s</i></b>", name);
++    label_text = g_markup_printf_escaped ("<b><i>%s</i></b>", name);
+   else if (xfw_window_is_urgent (window))
+-    label_text = g_strdup_printf ("<b>%s</b>", name);
++    label_text = g_markup_printf_escaped ("<b>%s</b>", name);
+   if (label_text)
+     {
+       gtk_label_set_markup (GTK_LABEL (label), label_text);
