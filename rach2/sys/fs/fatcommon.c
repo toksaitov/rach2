@@ -448,7 +448,7 @@ int fat_walk_test_set(uint32_t c)
 
 uint32_t fat_walk_bytes(uint32_t cluster_count)
 {
-    return (cluster_count + 2 + 7) / 8;
+    return cluster_count / 8u + ((cluster_count & 7u) + 2u + 7u) / 8u;
 }
 
 /* The bitmap is taken in whole pages after the free frames are counted
