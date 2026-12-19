@@ -317,10 +317,11 @@ and leaves the profile as it was.
 .It Pa bkl/long
 Mode 0644.
 The latest interrupt sample of each of the last 32 holds of the big lock
-sampled at 16 ms or older, oldest first.
+sampled at 16 ms or older, oldest first, from a nested interrupt or from
+the tick.
 The header names the columns:
 .Bd -literal -offset indent
-clock_us age_us cpu pid comm vector syscall pc[8]
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
 .Ed
 .Pp
 The first two are the sample's TSC timestamp and the hold's age,
@@ -329,6 +330,13 @@ The timestamp uses the same clock as
 .Pa /proc/audio Ns 's
 service clock-us, not uptime.
 Without calibration there are no records.
+.Ar steal_us
+is the time the host took the processor from the guest since the hold
+began, by KVM's steal-time record, and 0 without one;
+.Ar gap_us
+is the hold's longest stretch so far without a tick, which the tick's
+period of 4 ms bounds while interrupts are on and the host runs the
+processor.
 The next columns name the processor, the interrupted thread (0 for none),
 its command (a dash for none, spaces and nonprinting characters replaced
 by question marks), and the hold's entry as
@@ -342,8 +350,16 @@ The eight hexadecimal PCs are the interrupted instruction and its
 callers, zero after the end of the bounded kernel-stack walk.
 Later interrupts during a hold replace its sample.
 A hold that ends without an interrupt can leave no sample.
-A read snapshots the ring once, before rendering it.
-A write empties it; a hold already under way can be sampled again.
+.Pp
+After the ring, a line
+.Ql ticks N lost M
+counts the ticks that found a hold of 16 ms or older and those the
+profile had no slot for, and under the header
+.Ql count comm pc[8]
+each slot of the profile gives the ticks with the same eight PCs and the
+command of the first.
+A read snapshots the ring and the profile once, before rendering them.
+A write empties both; a hold already under way can be sampled again.
 .It Pa bkl/trace
 Mode 0600.
 The scheduler's wakes of threads off the processor, selections and
