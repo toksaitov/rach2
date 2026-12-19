@@ -874,11 +874,16 @@ spent in its passes.
 Mode 0444; a Rach2 file with no Linux counterpart.
 The longest completed outer holds of the big lock that included reclaim
 or swap work, since boot, after a header line, one line each for
-.Ql reclaim
+.Ql reclaim ,
+.Ql swap
 and
-.Ql swap :
+.Ql high ,
+the reclaim that
+.Pa memory.high
+asks for a cgroup, which also counts under
+.Ql reclaim :
 .Bd -literal -offset indent
-work holds max_us last_site longest_site span_us vector syscall steal_us gap_us run_us run_held_us run_site run_from run_spin_us spin_us over run_acq_us run_mark_us
+work holds max_us last_site longest_site span_us vector syscall steal_us gap_us irq_us run_us run_held_us run_site run_from run_spin_us spin_us over run_acq_us run_mark_us
 .Ed
 .Pp
 HOLDS counts the holds that included the work; MAX_US is the longest
@@ -888,8 +893,9 @@ LONGEST_SITE and SPAN_US the longest stretch in one named site, or
 the named work, and its length; VECTOR and SYSCALL the entry that took the
 lock, as in
 .Pa bkl/long ;
-STEAL_US the host's steal time in the hold and GAP_US its longest
-stretch without a tick.
+STEAL_US the host's steal time in the hold, GAP_US its longest
+stretch without a tick and IRQ_US the time its processor spent in
+interrupt handlers.
 RUN_US is the longest time the processor can have run the work in one
 hold: the lesser of the hold's time in named work and, for a hold of 16 ms
 or more once
