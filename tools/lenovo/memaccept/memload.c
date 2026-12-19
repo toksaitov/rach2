@@ -345,13 +345,16 @@ static const unsigned char *map_file(const char *path, unsigned long pages)
 /** A worker of a load: write and map the file `path` of `file` MiB, take
  * `mib` MiB of anonymous memory and fill it, say it is ready, wait for the
  * go, then touch random pages until killed: by turns a word of one among
- * the first `hot` percent of the file's pages, read, and of the anonymous
- * pages, read and written, counting each touch. */
+ * the last `hot` percent of the file's pages, read, and of the anonymous
+ * pages, read and written, counting each touch. The hot pages are the last
+ * written, so reclaim during the fill takes the cold ones first, as it
+ * would those of a program that has gone on to other work. */
 static void worker(struct board *b, unsigned n, const char *path, unsigned long file,
                    unsigned long mib, unsigned long hot)
 {
     unsigned long fpages = file * (MIB / PAGE), apages = mib * (MIB / PAGE);
     unsigned long fhot = fpages * hot / 100u, ahot = apages * hot / 100u;
+    unsigned long fcold = fpages - fhot, acold = apages - ahot;
     const unsigned char *f = fpages ? map_file(path, fpages) : NULL;
     unsigned char *p = apages ? anon(mib) : NULL;
     uint64_t x = 0x1234567u + n, sum = 0;
@@ -363,15 +366,49 @@ static void worker(struct board *b, unsigned n, const char *path, unsigned long 
     }
     for (;;) {
         if (fhot && (!ahot || b->touches[n] % 2u)) {
-            const volatile uint64_t *r = (const volatile uint64_t *)(f + (next(&x) % fhot) * PAGE);
+            const volatile uint64_t *r =
+                (const volatile uint64_t *)(f + (fcold + next(&x) % fhot) * PAGE);
 
             sum += r[next(&x) % WORDS];
         } else if (ahot) {
-            volatile uint64_t *w = (volatile uint64_t *)(p + (next(&x) % ahot) * PAGE);
+            volatile uint64_t *w = (volatile uint64_t *)(p + (acold + next(&x) % ahot) * PAGE);
 
             w[next(&x) % WORDS] += w[0] | sum | 1u;
         }
         b->touches[n]++;
+    }
+}
+
+/** A streaming worker of a load: take `mib` MiB of anonymous memory, say
+ * it is ready, and from the go write each of its pages once, evenly over
+ * `seconds`, counting each page as a touch, then wait to be killed. It
+ * reads nothing back, as a program that goes through its data once does,
+ * the progress row of tests/musl/stallkillmusl.c. */
+static void streamer(struct board *b, unsigned n, unsigned long mib, int seconds)
+{
+    unsigned long long pages = (unsigned long long)mib * (MIB / PAGE), done = 0, due, ms;
+    unsigned char *p = anon(mib);
+    struct timespec t0, now;
+
+    b->filled[n] = 1;
+    while (!b->go) {
+        usleep(10000);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (done < pages) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        ms = (unsigned long long)(now.tv_sec - t0.tv_sec) * 1000u +
+             (unsigned long long)(now.tv_nsec / 1000000) -
+             (unsigned long long)(t0.tv_nsec / 1000000);
+        due = pages * ms / ((unsigned long long)seconds * 1000u);
+        for (; done < due && done < pages; done++) {
+            pattern((uint64_t *)(p + done * PAGE), n + 200u, ANON, (unsigned long)done, 0);
+            b->touches[n]++;
+        }
+        usleep(100000);
+    }
+    for (;;) {
+        pause();
     }
 }
 
@@ -433,8 +470,13 @@ static unsigned long load_prev[MOST_WORKER], load_mark[MOST_WORKER];
 static unsigned long load_least = (unsigned long)-1;
 static char load_path[MOST_WORKER][512];
 
+/* The seconds of a load's touches, which a streaming worker spreads its
+ * writes over. */
+static int load_seconds;
+
 /** Start the workers, each of `mib` MiB, `file` of it its file, touching
- * the first `hot` percent, at oom_score_adj `adj`. */
+ * the last `hot` percent, or each a streamer when `hot` is 0, at
+ * oom_score_adj `adj`. */
 static void load_start(struct board *b, unsigned long mib, unsigned long file, unsigned long hot,
                        const char *adj)
 {
@@ -447,6 +489,9 @@ static void load_start(struct board *b, unsigned long mib, unsigned long file, u
         }
         if (load_pid[i] == 0) {
             set_adj(adj);
+            if (!hot) {
+                streamer(b, i, mib, load_seconds);
+            }
             worker(b, i, load_path[i], file, mib - file, hot);
         }
         say("load: worker %u pid %ld", i, (long)load_pid[i]);
@@ -499,7 +544,8 @@ static void load_end(void)
 /* load DIR TOTAL FILE HOT WORKERS ADJ SECONDS FIRST: WORKERS workers at ADJ
  * take TOTAL MiB in all, FILE percent of it as a file of each one's own in
  * DIR, DIR/load-N, and the rest anonymous, and touch random pages of the
- * first HOT percent of each; the touches start once all are filled, and run
+ * last HOT percent of each, or with HOT 0 and FILE 0 write each page once
+ * over SECONDS (`streamer`); the touches start once all are filled, and run
  * SECONDS or, with FIRST 1, until 2 s after the first death. A line each
  * second gives each worker's touches in that second, with MemAvailable and
  * SwapFree; a death gives a line of its own; the last line is the result,
@@ -521,8 +567,9 @@ static int cmd_load(int argc, char **argv)
     load_workers = (unsigned)strtoul(argv[6], NULL, 10);
     seconds = atoi(argv[8]);
     first = atoi(argv[9]);
-    if (load_workers < 1 || load_workers > MOST_WORKER || hot < 1 || hot > 100 || file > 100 ||
-        total < load_workers) {
+    load_seconds = seconds;
+    if (load_workers < 1 || load_workers > MOST_WORKER || hot > 100 || file > 100 ||
+        (!hot && file) || seconds < 1 || total < load_workers) {
         return 2;
     }
     mib = total / load_workers;
@@ -535,9 +582,14 @@ static int cmd_load(int argc, char **argv)
         die("mmap");
     }
     memset((void *)b, 0, sizeof(*b));
-    say("load: %u workers of %lu MiB, %lu MiB of it a mapped file, at oom_score_adj %s, "
-        "touching the first %lu%%",
-        load_workers, mib, file, argv[7], hot);
+    if (hot) {
+        say("load: %u workers of %lu MiB, %lu MiB of it a mapped file, at oom_score_adj %s, "
+            "touching the last %lu%%",
+            load_workers, mib, file, argv[7], hot);
+    } else {
+        say("load: %u workers of %lu MiB at oom_score_adj %s, writing each page once over %d s",
+            load_workers, mib, argv[7], seconds);
+    }
     load_start(b, mib, file, hot, argv[7]);
     catch_stop();
     while (filled(b, load_workers) + load_dead < load_workers && !stop) {
