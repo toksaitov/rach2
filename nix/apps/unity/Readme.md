@@ -22,7 +22,9 @@ Set the three checked directories in the Hub under Settings, Projects and Instal
 
     ssh -i "$(sh tools/flow/machine_key.sh)" root@LENOVO 'sh -s -- -r OWNER ~OWNER/Ball /data/trial/unity 420' < nix/apps/unity/editor.sh
 
-`-r` gives the Editor the remote desktop's configuration directory, `~/.config/rdp-xfce`, where a Unity started by remote desktop keeps its settings and licence. Without a licence the Editor asks for a sign-in, which only the owner gives.
+`-r` gives the Editor the remote desktop's configuration directory, `~/.config/rdp-xfce`, where a Unity started by remote desktop keeps its settings and licence. Without a licence the Editor asks for a sign-in, which only the owner gives. `-c TITLE` closes each window of that title as it opens, such as the New Scene dialog that a project's saved layout may open over the Scene view.
+
+The Editor's text engine reads the system's fonts from `/usr/share/fonts`, which `default.nix` links to them.
 
 ## Tests
 
@@ -35,3 +37,5 @@ On the Lenovo, on 2026-12-17, the Hub opened its software terms. `check-editor.s
 At the Lenovo sitting, the owner signs in, installs the selected Editor and opens a small 3D project. Add a cube to the scene, enter and leave Play mode, save the scene, close the Editor and reopen the project. Build a Linux player for that scene and run it. Record the renderer, peak storage during installation, memory use and whether the saved project reopened.
 
 `editor.sh` ran in the Linux reference with `reference.nix`, which gives the guest a second GPU, virtio-gpu-gl on the host's llvmpipe. A stand-in for the Editor at the Hub's install path wrote the renderer to its log, left a helper in a session of its own, as the licensing client does, and ran glxgears. On the virgl node, labwc, Xwayland and the stand-in held `renderD129`, and the log and `glxinfo` named `virgl`, accelerated. With `-n pixman` they held no node and named llvmpipe. The stand-in's PulseAudio default sink was the runner's null sink. Each run removed the helper and its scratch and left the account's own desktop running. An SSH login of the account 45 s into a run stopped it with status 3.
+
+On the Lenovo, on 2026-12-19, `editor.sh -r` opened the owner's 3D project in Editor 6000.7.1f1 on `renderD128`. The Editor's log named `Mesa Intel(R) HD Graphics 4400 (HSW GT2)`, OpenGL 4.6 core profile with a 4.5 context, and `glxinfo` called the renderer accelerated; labwc, Xwayland and the Editor held the node. No sign-in or activation was asked. Without `/usr/share/fonts` the Editor ended on a null pointer in `FontAsset::GetLineGap` as its window opened, with only its menu bar drawn, and the kernel wrote a core of 22 GB into the project. Given the fonts as `default.nix` links them, through a mount namespace of the run, the main window drew in full, and with `-c 'New Scene'` the Scene view drew its grid, gizmo and toolbars. The scene itself drew wrong: its red channel alternates between about 195 and 0 in bands two rows high, while green and blue are smooth. The GPU's reset counts stayed at 0 and the kernel logged nothing from the GPU. With `-n pixman` the Editor named llvmpipe, and its window was still black after 240 s.
