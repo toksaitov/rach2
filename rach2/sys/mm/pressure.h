@@ -172,15 +172,15 @@ struct mem_shrinker {
     const char *name;
     uint32_t (*scan)(struct mem_shrinker *s, struct mem_shrink_control *sc);
     uint64_t (*changes)(struct mem_shrinker *s);
-    int idle;                          /* the last pass gave nothing, `same` set */
-    uint64_t idle_at;                  /* `changes` before that pass */
+    int idle[2];                       /* direct and background passes gave nothing */
+    uint64_t idle_at[2];               /* `changes` before each pass */
     struct mem_shrinker_counts counts; /* since boot */
 };
 
 /* The initializer of a shrinker's record, reclaim's own members zero;
  * `scan` and `changes` may be NULL. */
 #define MEM_SHRINKER_INIT(name, shrink, scan, changes) \
-    {(shrink), NULL, (name), (scan), (changes), 0, 0, {0, 0, 0, 0, 0, 0, 0}}
+    {(shrink), NULL, (name), (scan), (changes), {0, 0}, {0, 0}, {0, 0, 0, 0, 0, 0, 0}}
 
 /** Register `s`, which reclaim then asks after the caches, the later
  * registered first; `s` must not be registered already. */

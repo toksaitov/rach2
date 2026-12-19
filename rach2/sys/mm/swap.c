@@ -1115,6 +1115,7 @@ int swap_area_drain(int index)
 {
     uint32_t pass = 0;
     int rc = 0;
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "swapoff");
 
     area_write(index, 0);
     current_proc->swapoff++; /* no reserve and no victim for the pages read back */
@@ -1164,6 +1165,7 @@ int swap_area_drain(int index)
     if (rc != 0) {
         area_write(index, 1);
     }
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
     return rc;
 }
 
