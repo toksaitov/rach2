@@ -62,15 +62,17 @@
 # name the renderer, OpenGL's or Vulkan's device and driver; `licence.txt`, its
 # lines on the licence and sign-in; `nodes.txt`, the files under /dev/dri that
 # labwc, Xwayland and the editor hold, read a minute into the run and at its
-# end; `shot-N.png` and `shot-end.png`; `labwc.log`; `pulse.log`; `kernel.log`,
-# the kernel's lines of the run; and `status`. OUT is the account's.
+# end; `shot-N.png` and `shot-end.png`, or `shot-keyring.png` when the
+# keyring asked; `labwc.log`; `pulse.log`; `kernel.log`, the kernel's lines of
+# the run; and `status`. OUT is the account's.
 #
 # A new remote session of the account, one that loginctl lists as remote and
 # that was not there at the start, is its owner connecting: the run is stopped
 # at once and leaves the machine to them. The status is 0 when the editor ran
 # for SECONDS and was then stopped, the editor's own when it ended sooner, 3
-# when the account's owner connected, 1 when the run could not start, and with
-# -h also when the Hub started no editor within 180 s or the editor ended
+# when the account's owner connected, 4 when the account's keyring asked for
+# its password, which nobody types here, 1 when the run could not start, and
+# with -h also when the Hub started no editor within 180 s or the editor ended
 # sooner, whose status only the Hub sees, and 2 for a wrong usage. The scratch
 # directory and every process of the run, the editor's licensing client,
 # import workers and shader compilers among them, and with -H or -h the Hub's
@@ -384,6 +386,16 @@ touch '$work/begin'
 setsid sh '$work/editor.sh' > '$out/editor.out' 2>&1 &
 editor=\$!
 hubbed=''
+# The keyring's prompt asks for the account's password: picture it and stop.
+asked()
+{
+    pgrep -u $uid -x gcr-prompter > /dev/null || return 1
+    timeout -k 5 30 xfce4-screenshooter -f -s '$out/shot-keyring.png' > /dev/null 2>&1
+    echo "editor: the keyring asks for $account's password, which nobody types here" >> '$out/editor.out'
+    echo 4 > '$work/status'
+    kill -TERM -- -\$(cat '$work/editor.pid' 2> /dev/null) 2> /dev/null
+    labwc --exit
+}
 if [ -n '$opens' ]; then
     # The Hub starts the editor in a group of its own; the oldest of the
     # account's processes that run the editor's program is its main one.
@@ -397,6 +409,7 @@ if [ -n '$opens' ]; then
             esac
         done
         [ -z "\$hubbed" ] || break
+        ! asked || exit
         sleep 1
     done
     if [ -z "\$hubbed" ]; then
@@ -413,6 +426,7 @@ watched=\${hubbed:-\$editor}
 n=0 held=''
 while kill -0 \$watched 2> /dev/null && [ \$((\$(date +%s) - begin)) -lt $seconds ]; do
     sleep 1
+    ! asked || exit
     if [ \$(((\$(date +%s) - begin) / 15)) -gt \$n ]; then
         n=\$((n + 1))
         timeout -k 5 30 xfce4-screenshooter -f -s '$out/shot-'\$n.png > /dev/null 2>&1
