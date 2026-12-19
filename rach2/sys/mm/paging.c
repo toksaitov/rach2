@@ -898,6 +898,8 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
                 !vm_guarded(&mm->vm, from + i * PAGE_SIZE)) {
                 table[MMU_INDEX(from + i * PAGE_SIZE)] =
                     PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
+                rmap_entry(mm->dir, from + i * PAGE_SIZE, 0, table[MMU_INDEX(from + i * PAGE_SIZE)],
+                           rmap_list(vma, phys[i]));
                 rss_count(mm->dir, rss_kind(vma, phys[i]), 1);
                 mapped |= from + i * PAGE_SIZE == page;
                 phys[i] = 0;
