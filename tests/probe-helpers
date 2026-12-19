@@ -33,6 +33,7 @@ musl/swapoffmusl manual swapoff check: no room, under overcommit 2 and 0, and sw
 musl/swapvmamusl manual swap check: pages out of memory moved, shrunk, grown and split by mremap and made read-only, PROT_NONE and writable by mprotect, alone, shared with a child and beside a thread, on both architectures (rach2/sys/mm/Readme.md)
 musl/swapiomusl manual swap check: a full swap, and swap writes and reads that the lag device fails or holds, lose no page and hold no lock across the wait (swapon(2))
 musl/shmswapmusl manual swap check: the pages of a tmpfs file, a memfd, a System V segment and shared anonymous memory out to swap and back, cut, punched and freed while out (rach2/sys/mm/Readme.md)
+musl/zswapmusl manual zswap check: pages of one word, text, half text and random through the pool of compressed pages, its write-back once full and the disk, and swapoff with pages in the pool, on both architectures (swapon(2))
 musl/statushelper child status and signal fixture for musl/ishmusl
 musl/tcpsendrecv manual tcp peer test
 musl/ttymusl manual terminal test

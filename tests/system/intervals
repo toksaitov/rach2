@@ -127,3 +127,6 @@ tests/musl/nswaitmusl.c: a failed fork or open is tried again after 100 ms
 tests/musl/nswaitmusl.c: the watchdog wakes every 100 ms
 tests/musl/nswaitmusl.c: the waiters are looked at every 100 ms
 tests/musl/swapiomusl.c: counts and thread states are looked at every 10 ms
+tests/musl/zswapmusl.c: the pool's counts are read every 50 ms
+tests/musl/zswapmusl.c: the emptied pool is looked at again every 100 ms
+tests/musl/zswapmusl.c: the pool's pages are counted again every 100 ms
