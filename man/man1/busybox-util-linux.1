@@ -1,4 +1,4 @@
-.Dd October 30, 2026
+.Dd December 20, 2026
 .Dt BUSYBOX-UTIL-LINUX 1
 .Os
 .Sh NAME
@@ -404,8 +404,13 @@ made in a file and mounted through a loop device; see
 .It Nm mkfs.minix
 Create a MINIX file system.
 .It Nm mkswap
-Prepare a device as a swap partition.
-Rach2 does not support swap.
+Prepare a device or a file as a swap area, writing Linux's swap header,
+version 1, with the label
+.Fl L
+gives.
+The ordinary kernel writes no disk node, so outside recovery it prepares
+a swap file alone; see
+.Xr swapon 2 .
 .It Nm more
 Display files, or standard input, one screen at a time.
 .It Nm mount
@@ -481,8 +486,20 @@ Without
 the program has no controlling terminal and keyboard signals such as
 Ctrl-C do not affect it.
 .It Nm swapoff , Nm swapon
-Request that swapping on a device stop or start, respectively.
-Rach2 does not support swap.
+Stop or start swapping to a device or a file, through
+.Xr swapon 2 .
+.Fl a
+takes the swap entries of
+.Pa /etc/fstab ,
+and for
+.Nm swapoff
+every area
+.Pa /proc/swaps
+lists as well;
+.Fl p
+gives the area a priority, and
+.Fl d
+asks for discards, which the kernel accepts and does not make.
 .It Nm taskset
 Set or get the processors a process may run on, as a hexadecimal mask or
 with
@@ -998,6 +1015,7 @@ Find a device by its file system label:
 .Dl findfs LABEL=MyDevice
 .Sh SEE ALSO
 .Xr mixer 1 ,
+.Xr swapon 2 ,
 .Xr disk 4 ,
 .Xr input 4 ,
 .Xr init 8 ,
