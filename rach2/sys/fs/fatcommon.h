@@ -109,7 +109,8 @@ uint32_t fat_hint_next(uint32_t c, uint32_t cluster_count);
 int fat_walk_acquire(uint32_t cluster_count);
 
 /** The bytes of the bitmap for `cluster_count` clusters, for the caller
- * that reports a refusal of `fat_walk_acquire`. */
+ * that reports a refusal of `fat_walk_acquire`; a count near 2^32, which an
+ * ext2 volume's block count may be, does not wrap it. */
 uint32_t fat_walk_bytes(uint32_t cluster_count);
 
 /** Free the bitmap that `fat_walk_acquire` took and wake the next walk. */
