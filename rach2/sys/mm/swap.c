@@ -278,6 +278,22 @@ void swap_counts(struct swap_counts *c)
     spin_unlock_irqrestore(&swap_lock, flags);
 }
 
+void swap_log_counts(void)
+{
+    struct swap_counts c;
+
+    if (!_active) {
+        return;
+    }
+    swap_counts(&c);
+    klog(KLOG_WARN, "swap",
+         "counts: %lu of %lu slots free, %lu cached, %lu queued or writing, "
+         "%lu out, %lu in, %lu write errors",
+         (unsigned long)c.free, (unsigned long)c.total, (unsigned long)c.cached,
+         (unsigned long)c.writeback, (unsigned long)c.pswpout, (unsigned long)c.pswpin,
+         (unsigned long)c.write_errors);
+}
+
 unsigned long swap_total_pages(void)
 {
     unsigned long total = 0;

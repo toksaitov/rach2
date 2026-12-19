@@ -644,6 +644,7 @@ void mem_oom_fault(void)
         mem_reclaim();
         /* Pages on their way to swap free frames once written. */
         if (paging_frames_exhausted() && !swap_writeback_wait()) {
+            swap_log_counts();
             (void)mem_oom_kill_in(NULL, NULL, NULL);
         }
     }

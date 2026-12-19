@@ -108,6 +108,10 @@ int swap_writeback_wait(void)
     return 0;
 }
 
+/** Nothing: there are no counts to log. */
+void swap_log_counts(void)
+{}
+
 /** SwapTotal: none. */
 unsigned long swap_total_pages(void)
 {
