@@ -41,6 +41,7 @@ static int reading_first, reading_count;
 static wait_queue_t flusher_wait;
 static volatile unsigned int flusher_gen; /* moved by every kick */
 static volatile int flusher_busy;         /* in a turn, which needs no wake */
+static volatile int mapped_wanted;        /* reclaim met a dirty mapped page */
 static process_t *flusher;
 
 /** The expiry period in ticks. */
@@ -170,6 +171,10 @@ static void flusher_main(void)
         period = expire_ticks();
         interval = tick_centisecs((uint32_t)dirty_writeback_interval);
         reading_add(now, bcache_marks());
+        if (mapped_wanted) {
+            mapped_wanted = 0;
+            filemap_sync_all();
+        }
         if (interval != 0 && now - last_turn >= interval) {
             last_turn = now;
             if (now - last_pages >= period) {
@@ -233,6 +238,12 @@ static void flusher_kick(void)
     if (!flusher_busy) {
         wq_wake_all(&flusher_wait);
     }
+}
+
+void writeback_kick_mapped(void)
+{
+    mapped_wanted = 1;
+    flusher_kick();
 }
 
 /** A kernel thread named `name` that begins at `entry`, ready; NULL when

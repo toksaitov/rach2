@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
+ * host-deps: tests/host/compat/reclaim_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * filemap.c is included whole, so that a row reads the list of mappings.
@@ -198,6 +199,19 @@ void vfs_node_lock(const struct vfs_ref *ref)
 {
     (void)ref;
     file_locked++;
+}
+
+/** Reclaim's try of the file's lock: refused, as no row reclaims. */
+int vfs_node_trylock(const struct vfs_ref *ref)
+{
+    (void)ref;
+    return 0;
+}
+
+/** Not reached: no try succeeds. */
+void vfs_node_untry(const struct vfs_ref *ref)
+{
+    (void)ref;
 }
 
 /** Give the file's lock back, and once it is free run what waited for it

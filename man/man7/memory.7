@@ -41,9 +41,10 @@ allocated ends the process with
 .Dv SIGKILL ,
 as Linux's OOM killer ends one.
 Before it ends one, reclaim takes back the caches' pages and the clean
-pages of private file mappings that no access has touched lately, by the
-kernel's active and inactive page lists, and the next access to such a page
-reads it from the file again; while a swap area is on, it also writes
+pages of file mappings, private and shared, that no access has touched
+lately, by the kernel's active and inactive page lists, and the next access
+to such a page reads it from the file again; a page a shared mapping has
+written goes back to the file first; while a swap area is on, it also writes
 private anonymous pages to swap, which the next access reads back, as
 .Xr swapon 2
 describes, and waits for those writes before it ends a process.

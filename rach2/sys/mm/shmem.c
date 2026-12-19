@@ -393,6 +393,18 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     return *e;
 }
 
+int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+{
+    uintptr_t *e = slot(sh, pgoff, 0);
+
+    if (!e || *e != phys || !phys) {
+        return 0;
+    }
+    *e = 0;
+    give_page(sh);
+    return 1;
+}
+
 int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
 {
     uint32_t i, last;

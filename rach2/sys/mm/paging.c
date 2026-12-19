@@ -1944,7 +1944,28 @@ void paging_entry_gone(page_dir_t *dir, uintptr_t va, pte_t e)
     rmap_entry(dir, va, e, 0, RMAP_ANON);
 }
 
-int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left)
+/**
+ * Whether the entry `old` of region `r`, which maps the frame at `phys`,
+ * may be taken: with `disk`, as `paging_take_disk` takes it, a page of a
+ * disk file's pages in memory, in a private or a shared region, not
+ * writable; without, as `paging_take_clean`, a page a private region of a
+ * file on a disk read, neither writable nor written. Never a private copy
+ * or a region of a device.
+ */
+static int take_allowed(const vma_t *r, uintptr_t phys, pte_t old, int disk)
+{
+    if (!r->file || r->file->device || (r->prot & VM_PROT_IO) || frame_is_anon(phys) ||
+        (old & PTE_W)) {
+        return 0;
+    }
+    if (disk) {
+        return r->file->share && !filemap_in_memory(r->file);
+    }
+    return !r->file->share && r->type != VM_SHARED && !(old & PTE_DIRTY);
+}
+
+/** The body of `paging_take_clean` and, with `disk`, `paging_take_disk`. */
+static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, int disk)
 {
     page_dir_t *dir = mm->dir;
     const vma_t *r;
@@ -1976,9 +1997,7 @@ int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         rc = RMAP_KEEP;
     } else if (r->prot & VM_PROT_LOCKED) {
         rc = RMAP_LOCKED;
-    } else if (!r->file || r->file->share || r->file->device || r->type == VM_SHARED ||
-               (r->prot & VM_PROT_IO) || filemap_in_memory(r->file) || frame_is_anon(phys) ||
-               (old & (PTE_W | PTE_DIRTY)) || mm->notify || frame_pinned(phys)) {
+    } else if (!take_allowed(r, phys, old, disk) || mm->notify || frame_pinned(phys)) {
         rc = RMAP_KEEP;
     }
     if (rc == 0) {
@@ -1995,6 +2014,17 @@ int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     }
     *left = frame_unref(phys);
     return 0;
+}
+
+int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left)
+{
+    return take_file_entry(mm, va, phys, left, 0);
+}
+
+int paging_take_disk(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
+{
+    (void)arg;
+    return take_file_entry(mm, va, phys, left, 1);
 }
 
 int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
@@ -5074,6 +5104,7 @@ static void frame_freed(uintptr_t frame)
     _frees++;
 #endif
     _free_frames++;
+    lru_freed(frame * PAGE_SIZE);
     frame_index_put(frame);
     if (frame < _window_frames) {
         _free_window_frames++;

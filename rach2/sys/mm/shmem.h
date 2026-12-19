@@ -126,6 +126,15 @@ int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff);
  * given back, when the table cannot reach the page. */
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
 
+/**
+ * Take page `pgoff` out of the table when it holds the frame `phys`, the
+ * table's reference passing to the caller, as reclaim evicts a file's clean
+ * page: 1, or 0 with nothing changed. The caller holds the file's lock and
+ * the big lock, as a truncation does, so that no fault and no reader of the
+ * table meets the page meanwhile.
+ */
+int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
+
 /** Give every page of [off, off + len) a frame, zeroed where there was none,
  * as fallocate(2) does, and leave the size as it is; 0, or -ENOSPC when a
  * frame or the quota's room runs out, or -EFBIG past SHMEM_MAX_SIZE. */

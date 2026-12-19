@@ -18,10 +18,13 @@
  * one entry, or referenced again since the scan last marked it, goes to the
  * active list; one referenced once is marked and kept; one not referenced
  * is reclaimed (folio_check_references). A file page is reclaimed by taking
- * it from every entry that maps it (rmap_unmap), after which its next
- * access reads it again from its file; a page in a locked region goes to
- * the unevictable list, and one that may not be taken now, written or
- * pinned, to the active list. The inactive file list is refilled from the
+ * it from every entry that maps it, after which its next access reads it
+ * again from its file: a page of an ext2 file's mappings also leaves the
+ * file's pages in memory, once clean (`filemap_reclaim`), and any other by
+ * `rmap_unmap`. A page in a locked region goes to the unevictable list, a
+ * dirty page of an ext2 file's shared mapping back to the inactive list
+ * while the flusher writes it, and one that may not be taken now, written
+ * or pinned, to the active list. The inactive file list is refilled from the
  * active one when it is the smaller by Linux's inactive ratio, the square
  * root of ten times the gigabytes the two lists hold.
  *
@@ -59,6 +62,13 @@ struct lru_counts {
     uint64_t steal_file; /* pgsteal_file: file frames given back */
     uint64_t culled;     /* unevictable_pgs_culled: to the unevictable list */
     uint64_t rescued;    /* unevictable_pgs_rescued: back from it */
+    /* workingset_refault_*: pages that came back and found their eviction
+     * remembered; workingset_activate_*: of them, those near enough to join
+     * an active list; workingset_restore_*: of those, the ones that were in
+     * the working set when they went (`lru_refault`). */
+    uint64_t refault_anon, refault_file;
+    uint64_t activate_anon, activate_file;
+    uint64_t restore_anon, restore_file;
 };
 
 /**
@@ -89,6 +99,48 @@ void lru_make_anon(uintptr_t phys);
  * it. NULL turns the anonymous scans off again. Swap registers it.
  */
 void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed));
+
+/*
+ * The refault history, Linux's workingset (mm/workingset.c). Whoever evicts
+ * a page that may come back, a disk file's page or an anonymous page
+ * written to swap, records it under two words that name it, the file and
+ * the page or the swap slot, when its frame goes (`lru_remember`), with the
+ * bits `lru_shadow_bits` read from the frame before its last entry went.
+ * Whoever brings such a page back from the disk tells the lists
+ * (`lru_refault`) before it maps the new frame: when the page went no
+ * longer ago, in evictions and activations since, than the active lists
+ * hold, it joins an active list at once, as a page that would have stayed
+ * had it been active. /proc/vmstat counts both under Linux's names.
+ */
+
+/* What `lru_shadow_bits` gives: a swap-backed page, and one that was in
+ * the working set, on an active list, since it was last mapped. */
+#define LRU_SHADOW_ANON       1u
+#define LRU_SHADOW_WORKINGSET 2u
+
+/** The first word that names a page of a disk file for `lru_remember` and
+ * `lru_refault`, from its base mount `mnt` and inode number `ino`, the same
+ * in the file page cache and in the pages its mappings hold. */
+uint32_t lru_file_key(const void *mnt, uint64_t ino);
+
+/** The kind and the working-set mark of the frame at `phys`, which a list
+ * or a scan holds, for `lru_remember`. Any context. */
+uint32_t lru_shadow_bits(uintptr_t phys);
+
+/** Forget the marks `lru_refault` left on the frame at `phys`, which went
+ * back to the allocator before any entry mapped it, so that its next use
+ * starts inactive. Under the frame lock or none. */
+void lru_freed(uintptr_t phys);
+
+/** Remember that the page named by `a` and `b` was evicted with `bits` from
+ * `lru_shadow_bits`, and move the clock. Any context. */
+void lru_remember(uint32_t a, uint32_t b, uint32_t bits);
+
+/** The page named by `a` and `b` is back in the frame at `phys`, read from
+ * the disk and not yet mapped: count the refault when its eviction is
+ * remembered, and have the frame join an active list when the eviction was
+ * recent. Any context. */
+void lru_refault(uint32_t a, uint32_t b, uintptr_t phys);
 
 /**
  * Age the lists and reclaim up to `want` frames from their inactive tails,
