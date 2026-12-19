@@ -68,6 +68,7 @@ C_SRC_SHARED = kernel.c \
     sys/block/loop.c \
     sys/block/request.c \
     sys/block/lag.c \
+    sys/block/lagctl.c \
     sys/fs/bcache.c \
     sys/fs/writeback.c \
     sys/fs/vfs.c \

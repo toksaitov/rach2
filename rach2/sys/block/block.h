@@ -723,13 +723,55 @@ block_device_t *block_lag_wrap(block_device_t *backing);
 void block_lag_tick(void);
 
 /**
- * Hold timer delivery when `hold` is nonzero, or resume it otherwise.
- * Kernel test fixtures only, under the kernel lock; -ENODEV before a lag
- * wrapper exists, 0 otherwise. Holding does not stop backing transfers or
- * request deadlines. Fixtures advance deadlines with `block_request_tick`
- * in a host model and must not mix its clock with real timer interrupts.
+ * Hold timer delivery when `hold` is nonzero, or resume it otherwise, when
+ * the answers held come due after the lag. For kernel test fixtures and the
+ * control file (lagctl.c); -ENODEV before a lag wrapper exists, 0
+ * otherwise. Holding does not stop backing transfers or request deadlines.
+ * Fixtures advance deadlines with `block_request_tick` in a host model and
+ * must not mix its clock with real timer interrupts.
  */
 int block_lag_hold(int hold);
+
+/**
+ * The lag wrapper's choice of the transfers to fail, for its control file
+ * (lagctl.c): called in the submitting caller's context, with interrupts on
+ * and no lock of the wrapper's held, before the transfer runs, with `write`
+ * 1 for a write and 0 for a read; nonzero to answer the transfer with EIO
+ * after the lag without moving a byte. With none set, as at boot, the
+ * wrapper fails only `rach2.blockfail`'s write.
+ */
+typedef int (*block_lag_fail_fn)(int write);
+
+/** Set the wrapper's choice of the transfers to fail, or NULL for none. */
+void block_lag_set_fail(block_lag_fail_fn fail);
+
+/**
+ * Set the lag to `hundredths` of a second, from 1 to 1000000, for the
+ * transfers made ready from now on: 0, -EINVAL for another count, or
+ * -ENODEV before a lag wrapper exists.
+ */
+int block_lag_set_delay(uint32_t hundredths);
+
+/* What the lag wrapper has done since it was installed, for its control
+ * file. */
+struct block_lag_stats {
+    uint32_t delay;       /* the lag, in hundredths of a second */
+    int held;             /* 1 while timer delivery is held */
+    uint32_t waiting;     /* transfers and flushes whose answer is not delivered */
+    uint32_t reads;       /* reads submitted, those failed among them */
+    uint32_t writes;      /* writes submitted, those failed among them */
+    uint32_t completions; /* answers delivered, duplicates left out */
+};
+
+/** Fill `s`: 0, or -ENODEV, with `s` zeroed, before a lag wrapper exists. */
+int block_lag_stats(struct block_lag_stats *s);
+
+/**
+ * Under `rach2.blocklag`, register the wrapper's control file,
+ * /sys/kernel/debug/block/lag (lagctl.c), and its choice of the transfers
+ * to fail; nothing otherwise. The boot calls it once, under the big lock.
+ */
+void block_lag_ctl_init(void);
 
 /**
  * Deliver the held answer captured with `generation`, or its error duplicate
