@@ -1038,6 +1038,11 @@ static void area_flush_cache(int index)
     writer_kick();
 }
 
+/* The mark of the last pass of any swapoff, which `mm->swap_pass` records,
+ * counted across calls so that one call's marks never pass a space over in
+ * the next; swapon's mutex keeps one call at a time. */
+static uint32_t _drain_mark;
+
 int swap_area_drain(int index)
 {
     uint32_t pass = 0;
@@ -1052,7 +1057,11 @@ int swap_area_drain(int index)
             rc = -EINTR;
             break;
         }
-        mark = ++pass;
+        pass++;
+        if (++_drain_mark == 0) {
+            _drain_mark = 1; /* a new space's mark is 0 */
+        }
+        mark = _drain_mark;
     again:
         for (p = proc_list; p; p = p->next) {
             struct mm *mm = p->mm;
