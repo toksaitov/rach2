@@ -14,6 +14,7 @@
 #include "zswap.h"
 #include "../block/block.h"
 #include "../klog.h"
+#include "../lib/aes.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
@@ -453,9 +454,27 @@ uint64_t swap_area_lba(const struct swap_area *a, uint32_t page)
     return 0;
 }
 
+/** Decrypt in place with the key `xts` the page that frame `phys` read from
+ * sector `lba`. Sleeps for nothing. */
+static void page_decrypt(const struct aes_xts *xts, uint64_t lba, uintptr_t phys)
+{
+    uint32_t flags;
+    void *va = kmap_temp(phys);
+
+    if (va) {
+        aes_xts_decrypt(xts, lba, va, va, PAGE_SIZE);
+        kunmap_temp(va);
+        return;
+    }
+    va = kmap_cpu(phys, &flags); /* every temporary slot is held */
+    aes_xts_decrypt(xts, lba, va, va, PAGE_SIZE);
+    kunmap_cpu(va, flags);
+}
+
 int swap_read(swap_slot_t s, uintptr_t phys)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
+    const struct aes_xts *xts;
     struct block_device *dev;
     uint64_t lba;
     uint16_t *m;
@@ -472,6 +491,7 @@ int swap_read(swap_slot_t s, uintptr_t phys)
         return -EEXIST;
     }
     dev = swap_areas[SWAP_AREA_OF(s)].dev;
+    xts = swap_areas[SWAP_AREA_OF(s)].xts;
     lba = swap_area_lba(&swap_areas[SWAP_AREA_OF(s)], SWAP_PAGE_OF(s));
     frame_ref(phys); /* the cache's */
     cache_insert(f, s, SC_READING);
@@ -483,6 +503,9 @@ int swap_read(swap_slot_t s, uintptr_t phys)
     pooled = zswap_load(s, phys, 0);
     if (pooled == 0) {
         rc = lba ? block_read_frames(dev, lba, PAGE_SIZE / BLOCK_SECTOR_SIZE, &phys) : -EIO;
+        if (rc == 0 && xts) {
+            page_decrypt(xts, lba, phys);
+        }
     } else {
         rc = pooled > 0 ? 0 : -EIO;
     }
@@ -851,9 +874,9 @@ static void jobs_sort(struct job *jobs, uint32_t n)
 /**
  * Write the run of `n` jobs from `jobs`, whose slots follow one another on
  * one area and on its device, in one request: each frame is copied into the
- * writer's buffer, which the request copies again into its own. The frames
- * do not change meanwhile: no entry maps them writable (swap.h). Sets each
- * job's status.
+ * writer's buffer, encrypted when the area has a key, and the request copies
+ * the buffer again into its own. The frames do not change meanwhile: no
+ * entry maps them writable (swap.h). Sets each job's status.
  */
 static void write_run(struct job *jobs, uint32_t n)
 {
@@ -864,8 +887,14 @@ static void write_run(struct job *jobs, uint32_t n)
 
     for (i = 0; i < n; i++) {
         void *src = kmap_temp((uintptr_t)jobs[i].frame * PAGE_SIZE);
+        uint8_t *dst = _buffer + (size_t)i * PAGE_SIZE;
 
-        k_memcpy(_buffer + (size_t)i * PAGE_SIZE, src, PAGE_SIZE);
+        if (a->xts) {
+            aes_xts_encrypt(a->xts, lba + (uint64_t)i * (PAGE_SIZE / BLOCK_SECTOR_SIZE), dst, src,
+                            PAGE_SIZE);
+        } else {
+            k_memcpy(dst, src, PAGE_SIZE);
+        }
         kunmap_temp(src);
     }
     rc = lba ? block_request(a->dev, 1, lba, n * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer) : -EIO;
