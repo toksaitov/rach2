@@ -1,0 +1,18 @@
+diff --git a/winpr/libwinpr/sspi/NTLM/ntlm_message.c b/winpr/libwinpr/sspi/NTLM/ntlm_message.c
+--- a/winpr/libwinpr/sspi/NTLM/ntlm_message.c
++++ b/winpr/libwinpr/sspi/NTLM/ntlm_message.c
+@@ -579,9 +579,12 @@ SECURITY_STATUS ntlm_read_NegotiateMessage(NTLM_CONTEXT* context, PSecBuffer buffer)
+ 	if (!ntlm_read_message_header(s, &message->header, MESSAGE_TYPE_NEGOTIATE))
+ 		goto fail;
+ 
++	/* MS-NLMP leaves NTLMSSP_REQUEST_TARGET to the client, and Jump Desktop
++	 * sends none; the target info goes out either way. The server reads every
++	 * name as UTF-16, so it still requires NTLMSSP_NEGOTIATE_UNICODE: Rach2's
++	 * change. */
+ 	if (!ntlm_read_negotiate_flags(s, &message->NegotiateFlags,
+-	                               NTLMSSP_REQUEST_TARGET | NTLMSSP_NEGOTIATE_NTLM |
+-	                                   NTLMSSP_NEGOTIATE_UNICODE,
++	                               NTLMSSP_NEGOTIATE_NTLM | NTLMSSP_NEGOTIATE_UNICODE,
+ 	                               "NTLM_NEGOTIATE_MESSAGE"))
+ 		goto fail;
+ 
