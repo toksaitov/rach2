@@ -223,6 +223,15 @@ void mem_shrinker_unregister(struct mem_shrinker *s);
 uint32_t mem_reclaim(void);
 
 /**
+ * `mem_reclaim`, but its batch below `frames` frames above the reserve when
+ * that is more than the high watermark: for a caller that waits for a large
+ * allocation which the free count must hold beside the reserve, as an ext2
+ * check's workspace (`fat_walk_acquire`), and calls it again until it has
+ * the room. With the big lock held or not, in a process or not.
+ */
+uint32_t mem_reclaim_room(size_t frames);
+
+/**
  * For the callers about to allocate, fork, exec, mmap, brk and the backing
  * of a user page: end the victim of a sustained stall when one is due
  * (`mem_tick`); below the low watermark, wake kswapd; below the min one,
