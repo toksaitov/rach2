@@ -9,6 +9,7 @@
 #include "lru.h"
 #include "mm.h"
 #include "pressure.h"
+#include "psi.h"
 #include "rmap.h"
 #include "shmem.h"
 #include "zswap.h"
@@ -478,7 +479,8 @@ int swap_read(swap_slot_t s, uintptr_t phys)
     struct block_device *dev;
     uint64_t lba;
     uint16_t *m;
-    int rc, drop, pooled;
+    int rc, drop, pooled, stall;
+    unsigned long pflags;
 
     flags = spin_lock_irqsave(&swap_lock);
     m = map_of(s);
@@ -498,6 +500,12 @@ int swap_read(swap_slot_t s, uintptr_t phys)
     *m |= SWAP_MAP_CACHE;
     spin_unlock_irqrestore(&swap_lock, flags);
 
+    /* Reading back the working set is a stall of memory, as Linux's
+     * swap_read_folio marks it, the pool's load among it. */
+    stall = lru_refault_recent(SHADOW_SWAP, s);
+    if (stall) {
+        psi_memstall_enter(&pflags);
+    }
     /* The pool first: a page it held is in memory once, here, and its
      * slot may never have been written. */
     pooled = zswap_load(s, phys, 0);
@@ -508,6 +516,9 @@ int swap_read(swap_slot_t s, uintptr_t phys)
         }
     } else {
         rc = pooled > 0 ? 0 : -EIO;
+    }
+    if (stall) {
+        psi_memstall_leave(&pflags);
     }
 
     flags = spin_lock_irqsave(&swap_lock);
@@ -1182,11 +1193,13 @@ static int writer_pass(void)
  * (fs/writeback.c), so that a disk sleeps it for each answer: outside a
  * call an IDE disk is polled with the processor held, which on one
  * processor starves the faults whose pages it writes, and a disk that
- * cannot be polled stops the kernel (`block_request`).
+ * cannot be polled stops the kernel (`block_request`). Its passes count as
+ * a stall of memory in /proc/pressure, as kswapd's pageout does in Linux.
  */
 static void writer_main(void)
 {
     uint64_t deadline;
+    unsigned long pflags;
 
     arch_irq_enable();
     current_proc->reclaiming++; /* its requests may take from the reserve */
@@ -1194,8 +1207,10 @@ static void writer_main(void)
         _kicked = 0;
         current_proc->in_syscall = 1;
         sched_mb();
+        psi_memstall_enter(&pflags);
         while (writer_pass() > 0) {
         }
+        psi_memstall_leave(&pflags);
         current_proc->in_syscall = 0;
         sched_mb();
         deadline = tick_count() + TICK_HZ;
