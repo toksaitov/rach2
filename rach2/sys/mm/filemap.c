@@ -94,8 +94,9 @@ int32_t filemap_check(const fd_entry_t *e, int shared, uint32_t prot)
  * Linux's filemap_fault finds the folio and locks it (mm/filemap.c:3326-3370).
  *
  * A failed write of a record's pages keeps the page's dirty bit for the
- * next pass, and the pass records its failure in the file's own error
- * sequence and for syncfs (`vfs_ino_err_set`), which each description of
+ * next pass, and, except for a refusal of memory, the pass records its
+ * failure in the file's own error sequence and for syncfs
+ * (`vfs_ino_err_set`), which each description of
  * the file, whenever it was opened, reports once through its next fsync,
  * fdatasync or MS_SYNC even when a later pass has written the page, as
  * Linux keeps a write-back's error in the mapping's `wb_err` and reports it
@@ -853,7 +854,8 @@ static int dshare_span_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t
  * after that word, or to `end` when no page is dirty. Returns the pages
  * written, or the first failure,
  * -EBUSY for a loop device's file or the write's error, with the pages
- * after it still written.
+ * after it still written. A failure other than -ENOMEM takes precedence
+ * over -ENOMEM, so a refusal of memory cannot hide a failed write.
  */
 static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uint32_t *next)
 {
@@ -910,7 +912,7 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
             }
             if (page_rc == 0) {
                 wrote++;
-            } else if (rc == 0) {
+            } else if (rc == 0 || rc == -ENOMEM) {
                 rc = page_rc;
             }
         }
@@ -929,8 +931,10 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
  * writable mapping lives. `passes` keeps the writer while the pass sleeps.
  * A page whose write fails keeps its bit for a later pass, as Rach2 retries
  * a failed write where Linux drops the folio's dirty bit
- * (fs/buffer.c:1959-1996), and a failed pass records its first failure, every
- * time, in the file's own error sequence and for syncfs (`vfs_ino_err_set`),
+ * (fs/buffer.c:1959-1996). A refusal of memory leaves the page dirty and
+ * records no error; a later pass that writes it can succeed. The first
+ * other failure takes precedence and is recorded in the file's own error
+ * sequence and for syncfs (`vfs_ino_err_set`),
  * which each description of the file reports once through its next fsync,
  * fdatasync or MS_SYNC whatever later passes do, as Linux's inode keeps it
  * in its mapping's `wb_err` (mm/filemap.c:726). What was written
@@ -958,7 +962,7 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
 
         if (word_rc > 0) {
             wrote = 1;
-        } else if (word_rc != 0 && rc == 0) {
+        } else if (word_rc != 0 && (rc == 0 || rc == -ENOMEM)) {
             rc = word_rc;
         }
     }
@@ -968,7 +972,7 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
     if (rc == 0 && first == 0 && end >= ds->sh.npages) {
         ds->clean = start;
     }
-    if (rc != 0) {
+    if (rc != 0 && rc != -ENOMEM) {
         vfs_ino_err_set(ds->mnt, ds->ino, rc);
     }
     if (rc != 0 && ds->writers == 0 && vfs_mount_gone(ds->mnt)) {
@@ -993,7 +997,8 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
  * (`dshare_settle`).
  *
  * A failed page write is the answer, with or without `flush`, and is
- * recorded in the file's own error sequence (`dshare_pass`), so `own`'s
+ * recorded in the file's own error sequence (`dshare_pass`) unless it is
+ * -ENOMEM, so `own`'s
  * cursor into the file system's errors does not move for it. With `flush`,
  * `own`'s description reports a failure recorded in the file's sequence
  * since it last looked (`vfs_ino_err_check`) when nothing else failed, as
