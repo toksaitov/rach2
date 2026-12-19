@@ -143,6 +143,10 @@ void mem_tick(void);
  */
 int mem_may_take(int user_page);
 
+/** Note that a user page found no free frame at all, the reserve spent,
+ * for the rule of a sustained stall (`stall_note`). Any context. */
+void mem_frames_ran_out(void);
+
 /*
  * A driver's memory that reclaim may take back, as Linux's struct shrinker:
  * a GPU driver's purgeable buffers, whose contents the program said it can
