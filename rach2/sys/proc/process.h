@@ -494,6 +494,7 @@ struct process {
      * 0, its own allocations, the requests a writeback needs, may take from
      * the reserve. */
     uint32_t reclaiming;
+    const char *bkl_mem_site[2]; /* reclaim and swap work under way, across sleeps */
     /* The depth of swapoff's reading back of an area's pages the thread is
      * in (`swap_area_drain`): meanwhile its frames come from above the
      * reserve, as an unprivileged process's do, and its reclaim chooses no

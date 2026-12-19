@@ -159,6 +159,26 @@ void bkl_note_entry(uint32_t vector, int32_t nr, int locked);
  * time is zero without a calibrated invariant TSC. */
 void smp_hold_stats(uint64_t *max_us, uint32_t *vector, int32_t *nr);
 
+#define BKL_MEM_RECLAIM 0
+#define BKL_MEM_SWAP    1
+
+/** Set the running thread's reclaim or swap scope, named by a static
+ * string or NULL. Returns the previous scope, which the caller restores.
+ * A hold that overlaps this scope counts even if the scope ends before
+ * the lock is released, or the lock is taken again after a sleep. */
+const char *bkl_mem_scope(int kind, const char *site);
+
+/** End a background memory worker's outer hold between batches, then
+ * give other threads a turn and restore the lock at the former depth.
+ * The caller holds no lock other than the big lock. */
+void bkl_mem_break(void);
+
+/** Return the number and longest duration (us) of completed outer holds
+ * overlapping work of `kind`, and the last site named in that hold.
+ * The caller holds the big lock. The duration is zero without a clock
+ * calibrated for cycle measurements. */
+void bkl_mem_stats(int kind, uint64_t *holds, uint64_t *max_us, const char **site);
+
 /* The keys of the holds by entry (`smp_entry_hold`): a system call's number
  * below `BKL_ENTRY_SYSCALLS`, then each interrupt vector's, then the system
  * calls numbered past the first range, the takes after an idle wait and the

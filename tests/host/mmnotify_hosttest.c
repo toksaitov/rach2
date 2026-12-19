@@ -156,6 +156,27 @@ uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)
 
 /* ---- the kernel's services reclaim starts with: none runs ---- */
 
+/** The model has no measured holds of the big lock. */
+const char *bkl_mem_scope(int kind, const char *site)
+{
+    (void)kind;
+    (void)site;
+    return NULL;
+}
+
+/** No background reclaimer runs in the model. */
+void bkl_mem_break(void)
+{}
+
+/** No clock or holds in the model. */
+void bkl_mem_stats(int kind, uint64_t *holds, uint64_t *max_us, const char **site)
+{
+    (void)kind;
+    *holds = 0;
+    *max_us = 0;
+    *site = NULL;
+}
+
 /** No kswapd: the rows reclaim in the caller alone. */
 process_t *kthread_create(const char *name, void (*entry)(void))
 {

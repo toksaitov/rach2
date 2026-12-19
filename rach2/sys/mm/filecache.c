@@ -1321,24 +1321,6 @@ static void fc_async_ra(struct open_file *ofd, const struct fc_file *f, uint32_t
     fc_read_async(ofd, f, ra->start, ra->size, ra->start, *fc_changes(f->mnt, f->ino));
 }
 
-/** Read `left` bytes at `at` of the file open as `ofd`, which stay inside
- * one page, straight into the user buffer `dst`, under the big lock, since
- * the file system then writes the user's buffer itself; the type's answer. */
-static int32_t fc_read_direct(struct open_file *ofd, uint64_t at, char __user *dst, uint32_t left)
-{
-    int big = !bkl_held();
-    int32_t rc;
-
-    if (big) {
-        bkl_enter();
-    }
-    rc = vfs_read(ofd->vmnt, ofd->fhandle, (void __force *)dst, left, at);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
-}
-
 /* A reader's wait for a locked page: the file, the page and its frame. */
 struct fc_wait {
     const struct fc_file *f;
@@ -1444,16 +1426,15 @@ static uintptr_t fc_get(struct open_file *ofd, const struct fc_file *f, uint32_t
 }
 
 /**
- * Read page `pgoff` of `f`, open as `ofd`, into the frame of `p`, which
- * `fc_new` gave, in the call (`fc_fill`), for a reader whose window did not
- * bring it. The bytes of `pgoff` the file has after the read
- * (`fc_size_now`), which stop short of a page only at its end; 0 past the
+ * Read page `pgoff` of `f`, open as `ofd`, into `phys` in the call
+ * (`fc_fill`), for a reader whose window did not bring it. The bytes of
+ * `pgoff` the file has after the read (`fc_size_now`), which stop short of
+ * a page only at its end; 0 past the
  * end; or a negative errno.
  */
 static int32_t fc_read_one(struct open_file *ofd, const struct fc_file *f, uint32_t pgoff,
-                           struct fc_page *p)
+                           uintptr_t phys)
 {
-    uintptr_t phys = fc_phys(p);
     uint64_t end = (uint64_t)pgoff * PAGE_SIZE, size;
     int32_t got = fc_fill(ofd, pgoff, 1, &phys);
 
@@ -1472,11 +1453,12 @@ static int32_t fc_read_one(struct open_file *ofd, const struct fc_file *f, uint3
  * into the user buffer `dst`, for a read that wants pages up to `last`:
  * from the cache's frame, with a reference taken so that a drop meanwhile
  * does not free it (`fc_get`), or into a new frame read from the file
- * (`fc_read_one`), which then joins the cache. With no frame to be had the
- * file system reads the page's part into `dst` itself (`fc_read_direct`).
+ * (`fc_read_one`), which then joins the cache. If no cache frame is had,
+ * wait for reclaim and retry. When only a temporary frame is available,
+ * read into it through the same file system operation.
  * The bytes read, which stop short of the page's end or of `left` only at
  * the end of the file, as its size reads once the page is had
- * (`fc_size_now`); -EFAULT; or the file system's error.
+ * (`fc_size_now`); -EFAULT, -ENOMEM, or the file system's error.
  */
 static int32_t fc_read_page(struct open_file *ofd, const struct fc_file *f, uint64_t at,
                             char __user *dst, uint32_t left, uint32_t last)
@@ -1487,7 +1469,16 @@ static int32_t fc_read_page(struct open_file *ofd, const struct fc_file *f, uint
     uintptr_t phys = fc_get(ofd, f, pgoff, last, &p);
     int32_t got = PAGE_SIZE, rc = 0;
     uint8_t *page;
+    int temporary = 0;
 
+    if (!phys) {
+        (void)mem_reclaim();
+        phys = fc_get(ofd, f, pgoff, last, &p);
+        if (!phys) {
+            phys = alloc_user_frame();
+            temporary = 1;
+        }
+    }
     page = phys ? kmap_temp(phys) : NULL;
     if (!page) {
         if (p) {
@@ -1495,11 +1486,13 @@ static int32_t fc_read_page(struct open_file *ofd, const struct fc_file *f, uint
         } else if (phys) {
             free_frame(phys);
         }
-        return fc_read_direct(ofd, at, dst, take);
+        return -ENOMEM;
     }
-    if (p) {
-        epoch = *fc_changes(f->mnt, f->ino);
-        got = fc_read_one(ofd, f, pgoff, p);
+    if (p || temporary) {
+        if (p) {
+            epoch = *fc_changes(f->mnt, f->ino);
+        }
+        got = fc_read_one(ofd, f, pgoff, phys);
         if (got < 0) {
             rc = got;
         } else if ((uint32_t)got <= in) {
