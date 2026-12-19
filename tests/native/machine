@@ -5,6 +5,7 @@ blankprobe the console blanked and shown again, judged by QEMU's screen dumps
 blockprobe a root mounted by rach2.fsdisk or rach2.root=disk, and the IDE controller
 bootlogprobe a boot line of its own, and the kernel's ring holding every record since that boot
 busprobe the IDE driver's two channels and its 48-bit commands
+commitprobe a machine whose other processes leave Committed_AS still, and overcommit_memory 2 with 8 MiB of room, which would refuse a running desktop's own allocations
 conloadprobe lines typed at the serial console, which the Lenovo lacks
 drmcapture a frame drawn for the graphics runners in a guest beside the same frame of the Debian guest; with -p it takes the display as the card's master
 drmcompatprobe an i386 program's DRM calls through the x86-64 kernel's compat path, which the i686 build alone makes and the ia32 cases run in QEMU

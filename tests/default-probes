@@ -21,6 +21,7 @@ schedattrprobe
 membarrierprobe
 errnoprobe
 vmprobe
+commitprobe
 mmapdevprobe
 forkro
 cowregrant
