@@ -17,10 +17,13 @@ those of nix/apps, whose 30 GiB of programs the install only copies. QEMU
 makes holes of the blocks of zeros the machine writes.
 
 * Round 0 installs the system before the memory list, those modules with
-  neither swap nor zswap, as the Lenovo has a system without swap now. On it the
-  owner's account takes number 1000 and the home, and made-up sign-ins go into
-  /var/lib/tailscale and /var/lib/rdp of the root image, beside what tailscaled
-  and the first certificate put there; their SHA-256 list is taken.
+  neither swap nor zswap, as the Lenovo has a system without swap now. On it
+  tailscaled joins the test tailnet of tests/system/tailscale/userspace, which
+  runs on this computer as tools/lenovo/installcheck/guest.sh runs it, the
+  owner's account takes number 1000 and the home, a made-up file goes into
+  each of /var/lib/tailscale and /var/lib/rdp of the root image, beside what
+  tailscaled and the first certificate put there, and `installcheck before`
+  takes its list.
 * Round 1 is the install: release.sh from the new system, with every step from
   recovery to the close, the GNU root's acceptance and native cases left out,
   as on no other machine but the Lenovo they can pass: recovery, the transfer,
@@ -30,13 +33,16 @@ makes holes of the blocks of zeros the machine writes.
   workloads but `apps`, commit and reboot, and the collection.
 * Round 2 is the same install again, over the system round 1 installed.
 
-After each round the list must read back the same; entries 3 to 7 must have
-the starts, sizes, types, names and GUIDs above, and entry 5 its bytes; swap
-must be on entry 7 at priority 10 and encrypted, behind zswap with LZ4 and 20%,
-and the four settings of nix/memory must read back from /proc. Once 6 GiB of
-random bytes have pushed pages to swap, a reboot must keep all of it and the
-swap area's label. Last, with the machine off, entries 3 and 6 and the root
-image must pass `e2fsck -fn`, read here.
+After each round `installcheck after` must pass every check: the list read
+back the same, tailscaled Running with its node key, the remote desktop,
+/data, swap by its label at priority 10 and encrypted, zswap with LZ4 and 20%,
+and the settings of nix/memory. Entries 1 to 7 must have the starts, sizes,
+types, names and GUIDs above in both tables, and entry 5 its bytes; the swap
+area must be all of entry 7, oomd and earlyoom off, logind and the bus at
+-500, and no unit failed. Once 6 GiB of random bytes have pushed pages to
+swap, a reboot must keep all of it and the swap area's label. Last, with the
+machine off, entries 3 and 6 and the root image must pass `e2fsck -fn`, read
+here.
 
 QEMU's network puts the machine behind 10.0.2.2, the only address its ARP
 table can hold, so `lenovo peer` is 10.0.2.2 while release.sh writes the
@@ -45,7 +51,8 @@ step `system` comes, whose native cases need a peer this computer has.
 
 Usage: python3 -I dev-log/92-apps/lenovo-swap/install.py [--keep] [--patient]
 
-Needs what release_check.py --real needs, KVM, and OVMF in /usr/share/OVMF.
+Needs what release_check.py --real needs, KVM, OVMF in /usr/share/OVMF, and
+the tailnet that tests/system/tailscale/userspace/build_tailnet.sh builds.
 It writes some 24 GiB under TMPDIR, the 16 GiB of the GNU root among them: it
 starts only with that much free above the testing host's critical mark and
 MARGIN, and cuts the machine's power once the free space falls to the mark and
@@ -105,6 +112,9 @@ DATA_INODES = 2242560
 # Debian's root, whose UUID the Lenovo's p5 has.
 DEBIAN_UUID = "96e538c4-e118-47a5-ad63-ddbd0e67f846"
 
+INSTALLCHECK = os.path.join(REPO, "tools/lenovo/installcheck/installcheck.sh")
+TAILNET = os.path.join(REPO, "build/tests/system/tailscale/tailnet")
+
 OWNER, OWNER_ID = "owner", 1000
 # What the step reads back, as the Lenovo's step 2 copies it.
 KEPT = "home/%s var/lib/tailscale var/lib/rdp" % OWNER
@@ -116,6 +126,16 @@ SUMS = "cd / && find %s -type f -print0 | xargs -0 sha256sum | LC_ALL=C sort -k 
 APP_PROGRAMS = set("blender chatgpt claude-desktop clion code idea libreoffice prismlauncher "
                    "rach2-game rider slack steam telegram-desktop unityhub vlc with-java25 "
                    "with-java8".split())
+
+# The system of the release, the copy of lenovo.nix in TOP, whose tailscaled
+# trusts the test tailnet's certificate authority, as installcheck's guest.nix
+# has it.
+LENOVO = """# The Lenovo's system without nix/apps, in the test tailnet.
+{
+  imports = [ %s/system.nix ];
+  systemd.services.tailscaled.environment.SSL_CERT_FILE = "/var/lib/tailscale/test-ca.pem";
+}
+"""
 
 # The system before the memory list: the same modules without swap, and so
 # without zswap, which NixOS refuses with no swap area.
@@ -138,6 +158,12 @@ NEED = 24 << 30
 def say(text):
     """Print a line of the rehearsal's progress."""
     print("rehearse: " + text, flush=True)
+
+
+def text(path):
+    """Return a file's text."""
+    with open(path, encoding="utf-8") as f:
+        return f.read()
 
 
 def lenovo_module():
@@ -436,7 +462,7 @@ class LenovoMachine(rc.RealMachine):
                 "-drive", "file=%s,format=raw,if=none,id=disk,discard=unmap,detect-zeroes=unmap"
                 % self.disk,
                 "-device", "ide-hd,drive=disk,serial=" + rc.SERIAL,
-                "-netdev", "user,id=net,hostfwd=tcp:127.0.0.1:%d-:22" % self.port,
+                "-netdev", "user,id=net,hostfwd=tcp:127.0.0.1:%d-:22%s" % (self.port, self.guestfwd),
                 "-device", "virtio-net-pci,netdev=net,mac=" + rc.station()]
 
 
@@ -444,12 +470,14 @@ class Lenovo(rc.RealRelease):
     """release_check.py's real release on the Lenovo's disk, with the module
     of each kind of system in TOP and the peer that each step needs."""
 
-    def __init__(self, work, patient, select, top):
-        self.peer = None
+    def __init__(self, work, patient, select, top, guestfwd):
+        self.peer, self.guestfwd = None, guestfwd
         super().__init__(work, patient, select, top)
 
     def machine(self):
-        return LenovoMachine(self.work, self.port, self.top + "/lenovo.disk")
+        m = LenovoMachine(self.work, self.port, self.top + "/lenovo.disk")
+        m.guestfwd = self.guestfwd
+        return m
 
     def make_store(self):
         super().make_store()
@@ -510,6 +538,66 @@ def ask(r, command, seconds=120):
     return said
 
 
+class Tailnet:
+    """The test tailnet of tests/system/tailscale/userspace, its control server
+    and relay on this computer, which the machine reaches at 10.0.2.100 through
+    QEMU's network, as installcheck's guest.sh runs it."""
+
+    def __init__(self, top):
+        self.dir = top + "/tailnet"
+        os.makedirs(self.dir)
+        with open(top + "/tailnet.out", "w") as out, open(top + "/tailnet.log", "w") as err:
+            self.p = subprocess.Popen([TAILNET, "serve", self.dir, "0", "0", "0", "0", "0"],
+                                      stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                      start_new_session=True)
+        end = time.monotonic() + 60
+        while "tailnet: ready" not in text(top + "/tailnet.out"):
+            if self.p.poll() is not None or time.monotonic() > end:
+                self.stop()
+                raise Failed("the test tailnet did not start; see %s/tailnet.log" % top)
+            time.sleep(0.5)
+        control, relay = text(self.dir + "/ports").split()[:2]
+        self.guestfwd = "".join(",guestfwd=tcp:10.0.2.100:%s-cmd:%s pipe %s" % (p, TAILNET, port)
+                                for p, port in (("443", control), ("8443", relay)))
+
+    def stop(self):
+        """End the control server and relay."""
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+
+
+def enrol(r, tailnet):
+    """Join the machine to the test tailnet, as the Lenovo is to the owner's."""
+    ca, key = text(tailnet.dir + "/ca.pem"), text(tailnet.dir + "/authkey").strip()
+    said = ask(r, "umask 077 && printf '%%s' '%s' > /var/lib/tailscale/test-ca.pem && "
+                  "printf '%%s' '%s' > /run/authkey && systemctl restart tailscaled && "
+                  "tailscale up --login-server=https://10.0.2.100 --auth-key=file:/run/authkey "
+                  "--hostname=lenovo --timeout=60s; s=$?; rm -f /run/authkey; echo enrol: $s; "
+                  "tailscale status --self --peers=false" % (ca, key), 180)
+    if "enrol: 0" not in said.splitlines():
+        raise Failed("the machine did not join the test tailnet: " + said)
+    say("machine: " + said.splitlines()[-1])
+
+
+def installcheck(r, verb, top):
+    """Run tools/lenovo/installcheck `verb`, before or after, against the
+    machine with its list in TOP/installcheck; fail unless it passes."""
+    done = subprocess.run(["sh", INSTALLCHECK, verb, "-p", str(r.port), "-k",
+                           r.work + "/machine-key", top + "/installcheck", "127.0.0.1"],
+                          cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, check=False, timeout=1800)
+    said = done.stdout.decode(errors="replace").strip()
+    for line in said.splitlines():
+        say("machine: " + line)
+    if done.returncode != 0:
+        raise Failed("installcheck %s ended %d" % (verb, done.returncode))
+
+
 def sums(r):
     """The SHA-256 list of the owner's home and the two state directories, as
     the machine reads them, by path."""
@@ -520,53 +608,26 @@ def sums(r):
     return got
 
 
-def same_sums(r, want):
-    """Fail unless the machine reads every file of `want` with its SHA-256 and
-    has no other file there; print what changed of the services' own."""
-    got = sums(r)
-    lost = [p for p in want if p not in got]
-    changed = [p for p in want if p in got and got[p] != want[p]]
-    added = [p for p in got if p not in want]
-    if lost or changed or added:
-        raise Failed("of %d files, %d are gone, %d changed and %d are new: %s" % (
-            len(want), len(lost), len(changed), len(added), (lost + changed + added)[:8]))
-    say("result: %d files of the home and the state directories read back whole" % len(want))
-
-
-def memory(r, swapped=False):
-    """Fail unless swap, zswap and the settings of nix/memory are as the list
-    says on the system the machine runs; return what was read."""
-    said = ask(r, "cat /proc/swaps; echo label $(readlink -f /dev/disk/by-label/swap); "
-               "blkid -o export /dev/disk0p7; grep -r . /sys/module/zswap/parameters; "
-               "for k in swappiness page-cluster watermark_scale_factor overcommit_memory; do "
-               "echo vm.$k $(cat /proc/sys/vm/$k); done; dmesg | grep 'swap: '; "
-               "echo oomd $(systemctl is-active systemd-oomd earlyoom); "
-               "for u in systemd-journald sshd rdpd tailscaled systemd-logind dbus-broker; do "
+def memory(r):
+    """Fail unless what installcheck leaves out of the memory list holds on
+    the system the machine runs: the swap area is all of entry 7, oomd and
+    earlyoom are off, logind and the bus at -500, and no unit failed."""
+    said = ask(r, "cat /proc/swaps; echo oomd $(systemctl is-active systemd-oomd earlyoom); "
+               "for u in systemd-logind dbus-broker; do "
                "echo adj $u $(cat /proc/$(systemctl show -P MainPID $u)/oom_score_adj); done; "
-               "echo failed $(systemctl --failed --plain --no-legend | wc -l)")
+               "echo failed $(systemctl --failed --plain --no-legend | wc -l); "
+               "systemctl --failed --plain --no-legend")
     lines = said.splitlines()
     area = [l.split() for l in lines if l.startswith("/dev/disk0p7 ")]
-    want = {"label /dev/disk0p7", "TYPE=swap", "LABEL=swap",
-            "/sys/module/zswap/parameters/enabled:Y",
-            "/sys/module/zswap/parameters/compressor:lz4",
-            "/sys/module/zswap/parameters/max_pool_percent:20",
-            "vm.swappiness 100", "vm.page-cluster 0", "vm.watermark_scale_factor 125",
-            "vm.overcommit_memory 0", "oomd inactive inactive", "failed 0",
-            "adj systemd-journald -1000", "adj sshd -1000", "adj rdpd -1000",
-            "adj tailscaled -1000", "adj systemd-logind -500", "adj dbus-broker -500"}
+    want = {"oomd inactive inactive", "failed 0", "adj systemd-logind -500",
+            "adj dbus-broker -500"}
     missing = sorted(w for w in want if w not in lines)
-    if not area or area[0][1:3] != ["partition", "16777212"] or area[0][4] != "10":
-        missing.insert(0, "/dev/disk0p7 partition 16777212 at priority 10 in /proc/swaps")
-    elif swapped and area[0][3] == "0":
-        missing.insert(0, "pages on /dev/disk0p7")
-    if not [l for l in lines if "swap: on: " in l and " 16777212 KiB, priority 10," in l
-            and l.endswith(", encrypted") and not l.endswith("not encrypted")]:
-        missing.append("swap: on: ..., 16777212 KiB, priority 10, ..., encrypted")
+    if not area or area[0][1:3] != ["partition", "16777212"]:
+        missing.insert(0, "/dev/disk0p7, a partition of 16777212 KiB, in /proc/swaps")
     if missing:
-        raise Failed("the memory settings lack %s in:\n%s" % (missing, said))
-    say("result: swap on /dev/disk0p7 at priority 10, %s KiB used, encrypted; zswap lz4 20%%; "
-        "the four settings; no oomd or earlyoom; the services' protection" % area[0][3])
-    return said
+        raise Failed("the memory list lacks %s in:\n%s" % (missing, said))
+    say("result: swap on all of entry 7; no oomd or earlyoom; logind and the bus at -500; "
+        "no unit failed")
 
 
 def table(r, disk):
@@ -581,16 +642,16 @@ def table(r, disk):
     say("result: /proc/disk and both tables have entries 1 to 7 as the Lenovo's")
 
 
-def round_checks(r, kind, fallback, sums0, digest5):
+def round_checks(r, kind, fallback, top, digest5):
     """What a round leaves: the system `kind` running and committed with the
-    system `fallback` as its fallback, the files, the table and the memory
-    settings, also after a reboot that follows a load which sends pages to
-    swap."""
+    system `fallback` as its fallback, installcheck's checks, the table and the
+    rest of the memory list, also after a reboot that follows a load which
+    sends pages to swap."""
     r.on_new(kind, fallback)
     said = ask(r, "rach2-generation status; rach2-bootctl status; cat /etc/rach2/release")
     for line in said.splitlines():
         say("machine: " + line)
-    same_sums(r, sums0)
+    installcheck(r, "after", top)
     table(r, r.m.disk)
     memory(r)
     out = ask(r, "grep pswpout /proc/vmstat; head -c 6G /dev/urandom | tail -c 6G | wc -c; "
@@ -604,7 +665,7 @@ def round_checks(r, kind, fallback, sums0, digest5):
     r.wait_for("the checks passed", lambda: "recordfail: absent" in (
         r.ask("rach2-bootctl status") or ""))
     r.on_new(kind, fallback)
-    same_sums(r, sums0)
+    installcheck(r, "after", top)
     memory(r)
     if swap_label(r.m.disk) != "swap":
         raise Failed("entry 7's swap area lost its label")
@@ -615,7 +676,7 @@ def round_checks(r, kind, fallback, sums0, digest5):
 
 def signins(r):
     """On the system before the list: give the owner's account number 1000, put
-    made-up sign-ins beside the services' own in the two directories, and
+    a made-up file beside the services' own in each of the two directories, and
     return the list of what is kept."""
     ask(r, "useradd -u %d -M -d /home/%s -s /run/current-system/sw/bin/bash %s && "
            "mkdir -p /var/lib/tailscale /var/lib/rdp && "
@@ -658,11 +719,17 @@ def rehearse(top, patient):
     begun = time.monotonic()
     sums_home, digest5 = lenovo_disk(top)
     say("the disk: %d s" % (time.monotonic() - begun))
-    rc.write(top + "/lenovo.nix", lenovo_module())
+    rc.write(top + "/system.nix", lenovo_module())
+    rc.write(top + "/lenovo.nix", LENOVO % top)
     rc.write(top + "/before.nix", BEFORE % top)
     work = top + "/release"
     os.makedirs(work)
-    r = Lenovo(work, patient, small_select(rc.real_select()), top)
+    tailnet = Tailnet(top)
+    try:
+        r = Lenovo(work, patient, small_select(rc.real_select()), top, tailnet.guestfwd)
+    except BaseException:
+        tailnet.stop()
+        raise
     guard = Guard(top, r)
     guard.start()
     try:
@@ -673,17 +740,19 @@ def rehearse(top, patient):
         r.proved()
         r.passes()
         r.on_new("before")
+        enrol(r, tailnet)
         sums0 = signins(r)
         home = {p: d for p, d in sums0.items() if p.startswith("home/")}
         if home != sums_home:
             raise Failed("the home does not read on the machine as it was written")
         say("result: the home reads on the machine as written; %d files kept" % len(sums0))
+        installcheck(r, "before", top)
         for n in (1, 2):
             say("round %d: the release's install" % n)
             r.build("lenovo")
             r.whole()
             r.passes()
-            round_checks(r, "lenovo", "before", sums0, digest5)
+            round_checks(r, "lenovo", "before", top, digest5)
         say("off: " + poweroff(r))
         same_table(r.m.disk, r.table)
         if part_digest(r.m.disk, 5) != digest5:
@@ -696,6 +765,7 @@ def rehearse(top, patient):
     finally:
         guard.done.set()
         r.m.cut()
+        tailnet.stop()
 
 
 def main(args):
@@ -707,7 +777,7 @@ def main(args):
         return 2
     # The rounds take hours under KVM; QEMU refuses to start without it.
     os.environ["RACH2_QEMU_ACCEL"] = "kvm"
-    for f in (OVMF_CODE, OVMF_VARS, GNU_ROOT, rc.KERNEL, rc.KEY, *RECOVERY):
+    for f in (OVMF_CODE, OVMF_VARS, GNU_ROOT, rc.KERNEL, rc.KEY, TAILNET, *RECOVERY):
         if not os.path.exists(f):
             print("rehearse: %s: missing" % f, file=sys.stderr)
             return 2
