@@ -329,7 +329,7 @@ static int pvm_may_read(const process_t *t)
  * that rounds up to 0 or a range that wraps is -EINVAL, an empty range 0, a
  * page in no region -ENOMEM, and a region the advice may not touch
  * (`madvise_refused`) -EINVAL. None of the four advice kinds changes
- * anything here, there being no swap and no huge pages of user memory.
+ * anything here, since the kernel takes no page out on advice.
  */
 static long pvm_advise(struct mm *mm, uintptr_t start, uintptr_t len, uint32_t advice)
 {

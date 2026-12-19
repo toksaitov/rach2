@@ -37,8 +37,8 @@ The advice is one that discards nothing, as on Linux:
 (21) or
 .Dv MADV_COLLAPSE
 (25).
-None changes anything here, there being no swap and no huge pages of user
-memory, but
+None changes anything here, since the kernel takes no page out on advice
+and has no huge pages of user memory that a collapse could make, but
 .Dv MADV_COLD
 and
 .Dv MADV_PAGEOUT

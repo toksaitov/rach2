@@ -69,7 +69,7 @@ Each thread is a `struct process` (`sys/proc/process.h`), and the threads of one
 
 ### Memory
 
-`sys/mm/` gives out physical memory a 4 KiB frame at a time, from a table with a reference count for each frame. The kernel's heap allocates objects in eight sizes, from 16 to 2048 bytes, and whole pages for larger ones. Each process has page tables and a sorted array of regions, the ranges it may use; a page is backed when it is first touched, and a forked child shares its parent's pages until one of them writes. The page cache keeps the pages of files and of a KRFFS disk root in free frames, and gives them back when memory runs short; there is no swap ([memory](sys/mm/Readme.md), [memory(7)](../man/man7/memory.7)).
+`sys/mm/` gives out physical memory a 4 KiB frame at a time, from a table with a reference count for each frame. The kernel's heap allocates objects in eight sizes, from 16 to 2048 bytes, and whole pages for larger ones. Each process has page tables and a sorted array of regions, the ranges it may use; a page is backed when it is first touched, and a forked child shares its parent's pages until one of them writes. The page cache keeps the pages of files and of a KRFFS disk root in free frames, and gives them back when memory runs short, as it writes private anonymous pages to a swap partition or file when one is on ([memory](sys/mm/Readme.md), [memory(7)](../man/man7/memory.7)).
 
 ### Files
 
@@ -106,7 +106,7 @@ The cross compiler of `mk/arch.mk` compiles the kernel with `-ansi -nostdlib -no
 ## Limits
 
 * The kernel calls no UEFI service, since GRUB leaves the firmware's boot services first ([the PC platform](sys/arch/x86/Readme.md)).
-* It has no swap and no loadable modules.
+* It has no loadable modules.
 * Most kernel code runs under one big lock, on one processor at a time; the few system calls that run without it are listed in [the process Readme](sys/proc/Readme.md).
 * The scheduler reads real-time and inherited PI priorities, and no nice value or I/O priority.
 * The root is never a USB stick.

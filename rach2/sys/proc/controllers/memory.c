@@ -2,7 +2,7 @@
  * memory.c: the memory controller, which charges each group the user frames
  * its processes are given, refuses a frame past memory.max and then ends a
  * victim inside the group, as Linux's mm/memcontrol.c does for anonymous
- * memory without swap.
+ * memory; a page in swap is charged to no group.
  */
 
 #include "controllers.h"
@@ -574,8 +574,8 @@ static int32_t swap_max_read(struct cgroup *g, void *s, void *buf, uint32_t n, u
     return value_read(g, buf, n, off, V_SWAP_MAX);
 }
 
-/** memory.swap.current, memory.swap.peak and memory.zswap.current: there is
- * no swap. */
+/** memory.swap.current, memory.swap.peak and memory.zswap.current: 0, since
+ * a page in swap is charged to no group. */
 static int32_t zero_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
 {
     struct ctl_text t;
@@ -703,7 +703,8 @@ static int32_t min_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
     return limit_write(g, buf, n, V_MIN);
 }
 
-/** Set memory.swap.max, which bounds nothing, there being no swap. */
+/** Set memory.swap.max, which bounds nothing, since a page in swap is
+ * charged to no group. */
 static int32_t swap_max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
     (void)s;
@@ -735,7 +736,7 @@ static int32_t zswap_writeback_read(struct cgroup *g, void *s, void *buf, uint32
 }
 
 /** Accept memory.zswap.max and memory.zswap.writeback, which change
- * nothing, there being no swap. */
+ * nothing, there being no zswap. */
 static int32_t zswap_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
     uint64_t v;

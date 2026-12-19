@@ -40,7 +40,7 @@ memory or a System V segment, is removed as
 .Xr munmap 2
 removes it, so that the file's pages are freed too unless another process
 has the file; Linux's call leaves such a mapping, whose pages it may swap
-out, and here there is no swap.
+out, and here swap takes no page of these.
 A shared mapping of a disk file is left, its pages the file cache's.
 The address space is given no page again, as Linux's
 .Dv MMF_UNSTABLE

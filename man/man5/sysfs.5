@@ -1762,7 +1762,8 @@ a range it collapses;
 .Pa max_ptes_shared ,
 256, the pages another process shares that it copies;
 .Pa max_ptes_swap ,
-64, which nothing reads, since there is no swap;
+64, which nothing reads, since a collapse refuses a range with a page in
+swap;
 .Pa defrag ,
 1;
 and the read-only
