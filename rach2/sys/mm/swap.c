@@ -11,6 +11,7 @@
 #include "pressure.h"
 #include "rmap.h"
 #include "shmem.h"
+#include "zswap.h"
 #include "../block/block.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -29,6 +30,7 @@
 #define SC_DROP    0x10u /* no entry names its slot: leave the cache after the I/O */
 #define SC_ERROR   0x20u /* its last write failed */
 #define SC_WORKING 0x40u /* in the working set when reclaim took it (lru.h) */
+#define SC_NOPOOL  0x80u /* the pool refused it or wrote it back: it goes to disk */
 
 /* The first word of a slot's name in the refault history (`lru_remember`),
  * the slot being the second; a disk file's pages are named by their file. */
@@ -128,12 +130,14 @@ static uint16_t *map_of(swap_slot_t s)
     return &a->map[page];
 }
 
-/** Clear the map word `*m` of slot `s` to free when it holds nothing, and
- * count the slot out of its area's use. The lock is held. */
+/** Clear the map word `*m` of slot `s` to free when it holds nothing:
+ * count the slot out of its area's use and drop its page from the pool, as
+ * Linux's swap_entry_free calls zswap_invalidate. The lock is held. */
 static void map_settle(swap_slot_t s, uint16_t *m)
 {
     if (*m == 0) {
         swap_areas[SWAP_AREA_OF(s)].inuse--;
+        zswap_invalidate(s);
     }
 }
 
@@ -287,17 +291,20 @@ void swap_counts(struct swap_counts *c)
 void swap_log_counts(void)
 {
     struct swap_counts c;
+    struct zswap_counts z;
 
     if (!_active) {
         return;
     }
     swap_counts(&c);
+    zswap_counts(&z);
     klog(KLOG_WARN, "swap",
          "counts: %lu of %lu slots free, %lu cached, %lu queued or writing, "
-         "%lu out, %lu in, %lu write errors",
+         "%lu out, %lu in, %lu write errors; pool: %lu pages in %lu, %lu written back",
          (unsigned long)c.free, (unsigned long)c.total, (unsigned long)c.cached,
          (unsigned long)c.writeback, (unsigned long)c.pswpout, (unsigned long)c.pswpin,
-         (unsigned long)c.write_errors);
+         (unsigned long)c.write_errors, (unsigned long)z.stored, (unsigned long)z.pool_pages,
+         (unsigned long)z.zswpwb);
 }
 
 unsigned long swap_total_pages(void)
@@ -451,7 +458,7 @@ int swap_read(swap_slot_t s, uintptr_t phys)
     struct block_device *dev;
     uint64_t lba;
     uint16_t *m;
-    int rc, drop;
+    int rc, drop, pooled;
 
     flags = spin_lock_irqsave(&swap_lock);
     m = map_of(s);
@@ -470,17 +477,27 @@ int swap_read(swap_slot_t s, uintptr_t phys)
     *m |= SWAP_MAP_CACHE;
     spin_unlock_irqrestore(&swap_lock, flags);
 
-    rc = lba ? block_read_frames(dev, lba, PAGE_SIZE / BLOCK_SECTOR_SIZE, &phys) : -EIO;
+    /* The pool first: a page it held is in memory once, here, and its
+     * slot may never have been written. */
+    pooled = zswap_load(s, phys, 0);
+    if (pooled == 0) {
+        rc = lba ? block_read_frames(dev, lba, PAGE_SIZE / BLOCK_SECTOR_SIZE, &phys) : -EIO;
+    } else {
+        rc = pooled > 0 ? 0 : -EIO;
+    }
 
     flags = spin_lock_irqsave(&swap_lock);
     _cache_state[f] &= (uint8_t)~SC_READING;
+    if (pooled > 0) {
+        _cache_state[f] |= SC_DIRTY;
+    }
     drop = rc != 0 || (_cache_state[f] & SC_DROP);
     if (drop) {
         cache_remove(f);
     }
     if (rc != 0) {
         _read_errors++;
-    } else {
+    } else if (pooled == 0) {
         _pswpin++;
     }
     spin_unlock_irqrestore(&swap_lock, flags);
@@ -608,11 +625,13 @@ static void evicted(uint32_t f)
                  LRU_SHADOW_ANON | ((_cache_state[f] & SC_WORKING) ? LRU_SHADOW_WORKINGSET : 0u));
 }
 
+static int reclaim_settle(uint32_t f, swap_slot_t s);
+
 int swap_reclaim(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     swap_slot_t s;
-    int rc, gone = 0, working;
+    int rc, working;
 
     *freed = 0;
     if (!_active || !_cache_slot || f >= _cache_frames) {
@@ -652,18 +671,7 @@ int swap_reclaim(uintptr_t phys, int *freed)
     rc = rmap_unmap_as(phys, paging_swap_entry, &s, NULL);
 
     if (rc == RMAP_UNMAPPED) {
-        flags = spin_lock_irqsave(&swap_lock);
-        if (_cache_slot[f] == s &&
-            !(_cache_state[f] & (SC_DIRTY | SC_READING | SC_WRITING | SC_DROP)) &&
-            paging_frame_refs(phys) == 1) {
-            evicted(f);
-            cache_remove(f); /* written before: the slot holds it; a ring entry is passed */
-            gone = 1;
-        }
-        spin_unlock_irqrestore(&swap_lock, flags);
-        if (gone) {
-            *freed = frame_unref(phys) == 0;
-        }
+        *freed = reclaim_settle(f, s);
     } else {
         /* An entry stayed, locked, pinned or busy: a slot that none names
          * goes, as Linux frees an mlocked page's swap after try_to_unmap. */
@@ -709,8 +717,11 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s)
 struct job {
     uint32_t frame;
     swap_slot_t slot;
-    int mapped; /* entries that map it, read outside the lock */
-    int status; /* the write's answer */
+    int mapped;      /* entries that map it, read outside the lock */
+    int status;      /* the write's answer, or the pool's */
+    uint8_t pool;    /* the pool may take it (zswap.h) */
+    uint8_t pooled;  /* the pool took it, in place of a write */
+    uint8_t refused; /* the pool refused it: it is not offered again */
 };
 
 static struct job _jobs[BATCH];
@@ -752,6 +763,73 @@ static int settle(const struct job *j)
         ring_push(f, j->slot);
     }
     return 0;
+}
+
+/**
+ * Whether frame `f` of slot `s` may go to the pool: dirty, neither read nor
+ * written now, named by an entry, not refused by the pool before, and of an
+ * area that takes pages, while the pool is on. The lock is held.
+ */
+static int pool_may_take(uint32_t f, swap_slot_t s)
+{
+    uint8_t st = _cache_state[f];
+
+    return _cache_slot[f] == s && (st & SC_DIRTY) &&
+           !(st & (SC_READING | SC_WRITING | SC_DROP | SC_NOPOOL)) && map_count(map_of(s)) > 0 &&
+           (swap_areas[SWAP_AREA_OF(s)].flags & SWAP_AREA_WRITE) && zswap_enabled();
+}
+
+/**
+ * Settle frame `f` of slot `s`, which reclaim has just taken from every
+ * entry: give its page to the pool when it may go there, as a write the
+ * writer would make, then let the frame go as the writer does after a write
+ * (`settle`), so that reclaim has it back at once, as Linux's pageout has a
+ * folio back from zswap_store. A page the pool does not take stays queued
+ * for the writer. 1 when the frame was freed.
+ */
+static int reclaim_settle(uint32_t f, swap_slot_t s)
+{
+    uintptr_t phys = (uintptr_t)f * PAGE_SIZE;
+    struct job j;
+    uint32_t flags;
+    int drop;
+
+    k_memset(&j, 0, sizeof(j));
+    j.frame = f;
+    j.slot = s;
+    frame_ref(phys); /* the pass's, as the writer takes one */
+    flags = spin_lock_irqsave(&swap_lock);
+    j.pool = (uint8_t)pool_may_take(f, s);
+    if (j.pool) {
+        _cache_state[f] = (uint8_t)((_cache_state[f] & ~SC_DIRTY) | SC_WRITING);
+        _writing++;
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    if (j.pool) {
+        j.status = zswap_store(s, phys);
+        j.pooled = j.status == 0;
+        j.refused = j.status != 0 && j.status != -EAGAIN;
+    }
+    flags = spin_lock_irqsave(&swap_lock);
+    if (j.pool) {
+        _writing--;
+        _cache_state[f] &= (uint8_t)~SC_WRITING;
+        if (j.pooled) {
+            _cache_state[f] &= (uint8_t)~SC_ERROR;
+            _progress++;
+        } else {
+            _cache_state[f] |= (uint8_t)(SC_DIRTY | (j.refused ? SC_NOPOOL : 0u));
+        }
+    }
+    drop = settle(&j);
+    spin_unlock_irqrestore(&swap_lock, flags);
+    if (j.pooled) {
+        wq_wake_all(&_progress_wq);
+    }
+    if (drop) {
+        frame_unref(phys);
+    }
+    return frame_unref(phys) == 0;
 }
 
 /** Order the jobs to write by slot, so that neighbours meet. */
@@ -849,9 +927,9 @@ static uint32_t jobs_take(void)
         }
         _cache_state[e.frame] &= (uint8_t)~SC_QUEUED;
         frame_ref((uintptr_t)e.frame * PAGE_SIZE); /* the pass's, across the lock's gaps */
+        k_memset(&_jobs[n], 0, sizeof(_jobs[n]));
         _jobs[n].frame = e.frame;
         _jobs[n].slot = e.slot;
-        _jobs[n].status = 0;
         n++;
     }
     spin_unlock_irqrestore(&swap_lock, flags);
@@ -859,19 +937,41 @@ static uint32_t jobs_take(void)
 }
 
 /**
- * Write the `w` jobs of `writes` in runs of neighbouring slots, with the
- * lock let go, since each request sleeps, then settle each, adding to
+ * Give each of the `w` jobs of `writes` that may go to the pool to it, write
+ * the rest in runs of neighbouring slots, with the lock let go, since the
+ * pool compresses and each request sleeps, then settle each, adding to
  * `drop` the frames whose cache reference is to be dropped (`settle`).
  * Returns the writes that failed.
  */
 static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint32_t *drops)
 {
-    uint32_t i, run, flags, errors = 0;
+    uint32_t i, run, flags, errors = 0, disk = 0;
+    struct job t;
 
-    jobs_sort(writes, w);
-    for (i = 0; i < w; i += run) {
+    for (i = 0; i < w; i++) {
+        struct job *j = &writes[i];
+
+        if (j->pool) {
+            j->status = zswap_store(j->slot, (uintptr_t)j->frame * PAGE_SIZE);
+            j->pooled = j->status == 0;
+            j->refused = j->status != 0 && j->status != -EAGAIN;
+            j->status = 0;
+        }
+        if (!j->pooled) { /* the disk's go first */
+            t = writes[disk];
+            writes[disk] = *j;
+            *j = t;
+            disk++;
+        }
+    }
+    if (disk < w) {
+        _progress++;
+        wq_wake_all(&_progress_wq);
+    }
+    jobs_sort(writes, disk);
+    for (i = 0; i < disk; i += run) {
         for (run = 1;
-             i + run < w && run < CLUSTER && run_follows(&writes[i + run - 1], &writes[i + run]);
+             i + run < disk && run < CLUSTER && run_follows(&writes[i + run - 1], &writes[i + run]);
              run++) {
         }
         write_run(&writes[i], run);
@@ -895,7 +995,10 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
             errors++;
         } else {
             _cache_state[j->frame] &= (uint8_t)~SC_ERROR;
-            _pswpout++;
+            _pswpout += !j->pooled;
+        }
+        if (j->refused) {
+            _cache_state[j->frame] |= SC_NOPOOL;
         }
         if (settle(j)) {
             drop[(*drops)++] = j->frame;
@@ -906,19 +1009,102 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
 }
 
 /**
- * One pass of the writer: take up to BATCH frames from the ring, write the
- * dirty ones in runs of neighbouring slots, and let go of each that is
- * written and that nothing maps. 1 when it wrote or freed a frame.
+ * Bring slot `s`'s page from the pool into the frame `phys`, a new frame of
+ * the writer's, and queue it in the cache to be written to its slot, as
+ * Linux's zswap_writeback_entry reads an entry into the swap cache and
+ * writes it: the frame is marked as being read while the pool decompresses
+ * into it, so that a fault on the slot waits for it and then maps it, and
+ * then dirty and kept from the pool. 0; -EBUSY when the cache has a frame of
+ * the slot or no entry names it; -ENOENT or -EIO when the pool no longer has
+ * the page or cannot decompress it. The frame is the cache's or free after.
+ */
+static int pool_unload(swap_slot_t s, uintptr_t phys)
+{
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
+    uint16_t *m;
+    int rc, drop = 0;
+
+    flags = spin_lock_irqsave(&swap_lock);
+    m = map_of(s);
+    if (!m || map_count(m) == 0 || cache_find(s)) {
+        spin_unlock_irqrestore(&swap_lock, flags);
+        free_frame(phys);
+        return -EBUSY;
+    }
+    cache_insert(f, s, SC_READING); /* the frame's reference is the cache's */
+    *m |= SWAP_MAP_CACHE;
+    spin_unlock_irqrestore(&swap_lock, flags);
+
+    rc = zswap_load(s, phys, 1);
+
+    flags = spin_lock_irqsave(&swap_lock);
+    _cache_state[f] &= (uint8_t)~SC_READING;
+    if (rc > 0 && !(_cache_state[f] & SC_DROP)) {
+        _cache_state[f] |= SC_DIRTY | SC_NOPOOL;
+        ring_push(f, s);
+    } else {
+        cache_remove(f);
+        drop = 1;
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    wq_wake_all(&_read_wq);
+    if (drop) {
+        frame_unref(phys);
+    }
+    return !drop ? 0 : rc < 0 ? rc : -ENOENT;
+}
+
+/**
+ * Move up to CLUSTER of the pool's oldest pages into the cache for this
+ * pass to write to their slots, while the pool is to write back after it
+ * filled (`zswap_oldest`), as Linux's shrink_worker writes zswap's oldest
+ * entries back. Each takes a frame until its write, which the writer, a
+ * reclaimer, may take from the reserve. Returns the pages moved.
+ */
+static uint32_t pool_writeback(void)
+{
+    uint32_t moved = 0, n;
+
+    for (n = 0; n < CLUSTER && _ring_count + 2u * CLUSTER < RING_SIZE; n++) {
+        swap_slot_t s = zswap_oldest();
+        uintptr_t phys;
+        int ok;
+
+        if (s == 0) {
+            break;
+        }
+        phys = alloc_frame();
+        if (phys == 0) {
+            zswap_writeback_failed();
+            break;
+        }
+        ok = pool_unload(s, phys) == 0;
+        if (!ok) {
+            zswap_writeback_failed();
+        }
+        moved += (uint32_t)ok;
+    }
+    return moved;
+}
+
+/**
+ * One pass of the writer: move the pool's oldest pages into the cache while
+ * the pool is to write back, take up to BATCH frames from the ring, give
+ * the dirty ones to the pool or write them in runs of neighbouring slots,
+ * and let go of each that is written and that nothing maps. 1 when it
+ * moved, wrote or freed a frame.
  */
 static int writer_pass(void)
 {
-    uint32_t n = jobs_take(), w = 0, i, flags, freed = 0, errors = 0;
+    uint32_t moved, n, w = 0, i, flags, freed = 0, errors = 0;
     uint32_t drop[BATCH];
     uint32_t drops = 0;
     struct job writes[BATCH];
 
+    moved = pool_writeback();
+    n = jobs_take();
     if (n == 0) {
-        return 0;
+        return moved > 0;
     }
     for (i = 0; i < n; i++) {
         _jobs[i].mapped = (int)rmap_mapcount((uintptr_t)_jobs[i].frame * PAGE_SIZE);
@@ -931,6 +1117,7 @@ static int writer_pass(void)
 
         if (_cache_slot[j->frame] == j->slot && (st & SC_DIRTY) &&
             !(st & (SC_DROP | SC_READING | SC_WRITING)) && map_count(map_of(j->slot)) > 0) {
+            j->pool = (uint8_t)pool_may_take(j->frame, j->slot);
             _cache_state[j->frame] = (uint8_t)((st & ~SC_DIRTY) | SC_WRITING);
             writes[w++] = *j;
             _writing++;
@@ -952,7 +1139,7 @@ static int writer_pass(void)
         _progress++;
         wq_wake_all(&_progress_wq);
     }
-    return w > errors || freed || drops;
+    return moved || w > errors || freed || drops;
 }
 
 /**
@@ -1183,5 +1370,6 @@ void swap_area_forget(int index)
     uint32_t flags = spin_lock_irqsave(&swap_lock);
 
     swap_areas[index].flags = 0;
+    zswap_area_off(index);
     spin_unlock_irqrestore(&swap_lock, flags);
 }
