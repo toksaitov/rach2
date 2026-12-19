@@ -787,6 +787,19 @@ void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint32_t ext2_plan_end(struct ext2_mount *em);
 int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, uint32_t b);
 struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc);
+/**
+ * Cache block `blk` of the volume, held, as `bcache_get` gives it, or as
+ * `bcache_get_blank` with `blank` set, waiting while the cache has no buffer
+ * to give, as Linux's `__getblk_slow` waits for memory: reclaim and the
+ * holders of the cache's buffers are given a turn (`mem_balance`,
+ * `sched_give_way`) and the get is made again, the caller's locks and
+ * buffers kept. A caller that is itself reclaiming does not enter reclaim
+ * again. NULL with `*rc` -EIO for a failed read, a block outside the device,
+ * or a refusal once the device has failed or gone, which no wait ends; or
+ * -ENOMEM with interrupts off, where no wait may be made. A refusal is never
+ * a fault of the volume: the callers report only -EIO.
+ */
+struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc);
 int ext2_plan_has(struct ext2_mount *em, uint32_t blk);
 void ext2_volume_fetch(struct ext2_mount *em, uint64_t blk);
 int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off, void *dst,

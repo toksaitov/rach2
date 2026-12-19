@@ -159,12 +159,13 @@ static int read_fetch(struct vfs_mount *mnt, struct ext2_node *n, uint64_t at)
     struct ext2_mount *em = ext2_em_of(mnt);
     uint64_t blk;
     struct bbuf *b;
+    int rc;
 
     if (!read_missing(em, n, at, &blk)) {
         return 0;
     }
     ext2_node_unlock(n);
-    b = bcache_get(em->dev, blk);
+    b = ext2_cache_get(em, blk, 0, &rc);
     if (b) {
         bcache_release(b);
     }
@@ -177,9 +178,10 @@ static int read_fetch(struct vfs_mount *mnt, struct ext2_node *n, uint64_t at)
  * hole as zeros. The block, or the batch's image of it, is had first, and
  * the check that `dst` is present (`vm_resident`) and the copy follow it
  * with no sleep between, so that a page of a user buffer that went is found
- * before the copy and not by a fault under `n`'s lock. 0; -EFAULT, with
- * nothing copied, for a page of `dst` that is not present; or the errors of
- * `ext2_block_at`.
+ * before the copy and not by a fault under `n`'s lock; a cache with no
+ * buffer to give is waited for (`ext2_cache_get`). 0; -EFAULT, with nothing
+ * copied, for a page of `dst` that is not present; or the errors of
+ * `ext2_block_at` and `ext2_cache_get`.
  */
 static int read_piece(struct ext2_mount *em, const struct ext2_node *n, uint64_t at, uint8_t *dst,
                       uint32_t len)
@@ -209,9 +211,9 @@ static int read_piece(struct ext2_mount *em, const struct ext2_node *n, uint64_t
             return 0;
         }
     }
-    buf = bcache_get(em->dev, off >> BCACHE_BLOCK_SHIFT);
+    buf = ext2_cache_get(em, off >> BCACHE_BLOCK_SHIFT, 0, &rc);
     if (!buf) {
-        return -EIO;
+        return rc;
     }
     if (in + len > buf->bytes) {
         rc = -EIO;
@@ -236,7 +238,9 @@ static int read_piece(struct ext2_mount *em, const struct ext2_node *n, uint64_t
  * that finds them (`ext2_writeback_copy`), and a drain puts an image in the
  * cache before it lets the image go. A fenced node (`n->fenced`), whose
  * pointers cannot be trusted, is -EIO under its lock, for a handle opened
- * before the fence was set. The bytes read, -EISDIR, -EFAULT, or -EIO.
+ * before the fence was set. The bytes read, -EISDIR, -EFAULT, -EIO, or
+ * -ENOMEM for a cache with no buffer to give a caller that may not sleep
+ * (`ext2_cache_get`).
  */
 int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
