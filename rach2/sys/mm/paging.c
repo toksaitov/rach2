@@ -4319,13 +4319,11 @@ void kunmap_cpu(void *va, uint32_t flags)
 
 int paging_zero_frame(uintptr_t phys)
 {
-    void *va = kmap_temp(phys);
+    uint32_t flags;
+    void *va = kmap_cpu(phys, &flags);
 
-    if (!va) {
-        return -1;
-    }
     k_memset(va, 0, PAGE_SIZE);
-    kunmap_temp(va);
+    kunmap_cpu(va, flags);
     return 0;
 }
 

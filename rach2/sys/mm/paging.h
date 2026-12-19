@@ -741,8 +741,14 @@ int paging_frame_is_device(uintptr_t phys);
  */
 void kunmap_temp(void *va);
 
-/** Zero the frame at physical `phys`; -1 when no temporary mapping was
- * free, and then the frame is untouched. */
+/**
+ * Zero the frame at physical `phys`. It maps the frame on this processor
+ * alone (`kmap_cpu`), as Linux's clear_highpage maps by kmap_local, so it
+ * takes no slot of `kmap_temp`, whose sweep waits for every processor with
+ * the big lock held, and it cannot fail: returns 0. Any context but
+ * between `kmap_cpu` and `kunmap_cpu`, since a processor maps one frame so
+ * at a time.
+ */
 int paging_zero_frame(uintptr_t phys);
 
 /** Copy the frame at physical `src` into the one at physical `dst`; -1
