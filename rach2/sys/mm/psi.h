@@ -18,8 +18,9 @@
  *
  * A cgroup's pressure, its memory.pressure, io.pressure and cpu.pressure,
  * is taken from samples of its threads' states every second tick, since
- * the scheduler keeps no count by group; the root group's is the
- * machine's.
+ * the scheduler keeps no count by group, and from the start and end of
+ * each of its threads' stalls on memory, so that a short one counts; the
+ * root group's is the machine's.
  */
 #ifndef _PSI_H_
 #define _PSI_H_
@@ -32,17 +33,20 @@
 #define PSI_CPU 2
 
 /* The bits of a thread's `psi_flags`: stalled on memory, waiting for a
- * disk, asleep while stalled on memory, and stalled on memory for its
- * group's limit (`psi_memstall_limit_enter`). */
+ * disk, asleep while stalled on memory, stalled on memory for its group's
+ * limit (`psi_memstall_limit_enter`), and ready or running while stalled on
+ * memory and marked asleep or waiting for a disk (`psi_sched_note`). */
 #define PSI_TF_MEM   1u
 #define PSI_TF_IO    2u
 #define PSI_TF_SLEEP 4u
 #define PSI_TF_LIMIT 8u
+#define PSI_TF_WOKEN 16u
 
 /* The most bytes `psi_text` writes, its terminating 0 among them. */
 #define PSI_TEXT_MAX 160
 
 struct procfs_text;
+struct process;
 
 /** Mark the calling thread as stalled on memory, as Linux's
  * psi_memstall_enter: `*pflags` keeps whether it was already, for the
@@ -105,10 +109,26 @@ uint32_t psi_text(const void *group, int res, char *buf);
  * Any context. */
 uint32_t psi_mem_full_avg10(void);
 
+/**
+ * Follow a change of the scheduler's: `p` was made ready or switched away
+ * from, and the threads ready to run may have changed in number. `p`'s
+ * PSI_TF_WOKEN is set while it is ready or running, stalled on memory and
+ * marked asleep or waiting for a disk, so that it counts as stalled and not
+ * as work, as Linux counts a woken task in its stall as
+ * TSK_MEMSTALL_RUNNING; and when the states move, the time since the last
+ * change is added to the states that held, as Linux's psi_task_change and
+ * psi_task_switch count at every enqueue, dequeue and switch. A processor
+ * that goes idle and stops its tick is such a switch, and so is its wake,
+ * so no stall time waits for a tick that does not come. The run queues'
+ * lock is held, with interrupts off; a note that changes nothing takes no
+ * lock and reads no clock.
+ */
+void psi_sched_note(struct process *p);
+
 /** Count the time since the last change, read again how many threads are
- * ready, fold the averages when two seconds have passed, and sample the
- * groups' threads every second call. From the tick, with the big lock
- * held. */
+ * ready and how many processors spun for the big lock, fold the averages
+ * when two seconds have passed, and sample the groups' threads every second
+ * call. From the tick, with the big lock held. */
 void psi_tick(void);
 
 /** Append /proc/pressure's text of resource `res`, PSI_IO, PSI_MEM or

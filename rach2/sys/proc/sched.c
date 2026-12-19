@@ -29,6 +29,7 @@
 #include "../lib/rcu.h"
 #include "../lib/spinlock.h"
 #include "../mm/pressure.h"
+#include "../mm/psi.h"
 #include "smp.h"
 #include "../usb/usb.h"
 #include "../network/ip/ip.h"
@@ -1587,7 +1588,7 @@ static void sched_ttwu_stat(process_t *p, int cpu, int wf)
  * (requeue_delayed_entity, kernel/sched/fair.c:6981), unless its affinity
  * has left that processor or a suspend to idle holds it.
  */
-static int sched_ready_locked(process_t *p, int wf)
+static int sched_ready_queue(process_t *p, int wf)
 {
     int target, why = wf & FAIR_WF_FORK ? FAIR_ENQ_NEW : FAIR_ENQ_WAKE;
     int waking = p->state != PROC_READY && p->state != PROC_RUNNING;
@@ -1641,6 +1642,16 @@ static int sched_ready_locked(process_t *p, int wf)
     fair_balance_woken(target);
     sched_ttwu_stat(p, target, (why & FAIR_ENQ_MIGRATED) ? wf | SCHED_WF_MIGRATED : wf);
     return sched_wake_preempt(p, target, wf);
+}
+
+/** Make `p` ready (`sched_ready_queue`) and have PSI follow the change
+ * (`psi_sched_note`), as Linux's psi_enqueue follows each wake. */
+static int sched_ready_locked(process_t *p, int wf)
+{
+    int kick = sched_ready_queue(p, wf);
+
+    psi_sched_note(p);
+    return kick;
 }
 
 void sched_make_ready(process_t *p)
@@ -2391,6 +2402,7 @@ void schedule(void)
     if (!next) {
         if (old == cpu->idle || old->state == PROC_RUNNING || !cpu->idle) {
             sched_stay(old, me);
+            psi_sched_note(old);
             spin_unlock_irqrestore(&sched_lock, saved_flags);
             return;
         }
@@ -2411,6 +2423,7 @@ void schedule(void)
     if (next == old) {
         next->state = PROC_RUNNING;
         next->slice_ns = sched_clock_ns();
+        psi_sched_note(old);
         spin_unlock_irqrestore(&sched_lock, saved_flags);
         return;
     }
@@ -2434,6 +2447,7 @@ void schedule(void)
     cpu->current = next;
     cpu->switch_prev = old;
     bkl_trace_sched(BKL_TRACE_SELECT, next->pid, old->pid);
+    psi_sched_note(old);
     spin_unlock(&sched_lock);
     if (old == cpu->idle) {
         sched_idle_leave(cpu);
@@ -3332,13 +3346,19 @@ static uint32_t load_avg[3];
 static uint32_t load_wait = LOAD_FREQ;
 static uint32_t load_tick; /* the tick count at the last call */
 
-unsigned int sched_nr_running(void)
+unsigned int sched_nr_runnable(void)
 {
+    const process_t *cur;
     unsigned int n = 0;
     int c, cpus = smp_cpu_count();
 
     for (c = 0; c < cpus && c < NR_CPUS; c++) {
-        n += sched_balance_nr(c);
+        cur = cpu_table[c].current;
+        n += run_queues[c].count + sched_fair_runnable(c);
+        if (cur && cur != cpu_table[c].idle && !sched_fair_class(cur) &&
+            (cur->state == PROC_RUNNING || cur->state == PROC_READY)) {
+            n++;
+        }
     }
     return n;
 }

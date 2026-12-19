@@ -8,7 +8,7 @@
  * host-deps: rach2/sys/proc/fair_group.c rach2/sys/proc/pelt.c
  * host-deps: rach2/sys/proc/balance.c rach2/sys/proc/autogroup.c
  * host-deps: tests/host/compat/kheap_host.c
- * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: rach2/sys/proc/proc_hooks.c tests/host/compat/psi_none.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The interrupt flag, the floating-point saves and the switch of stacks are

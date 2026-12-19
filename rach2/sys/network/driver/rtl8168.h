@@ -23,8 +23,9 @@
  * sequence step by step.
  *
  * The card's messages are taken on a vector of the driver's own where the
- * machine routes them, with the timer tick as the fallback; on a machine
- * that cannot route them the tick alone serves the card. Not supported:
+ * machine routes them, scheduling a poll in a kernel thread. The tick
+ * schedules the same poll when the machine cannot route messages or misses
+ * one, and serves it directly before the thread starts. Not supported:
  * MSI-X, jumbo frames, every offload, RSS, VLAN, Wake-on-LAN and runtime
  * power management.
  *
@@ -201,5 +202,8 @@ struct r8168_desc {
 
 /** This driver's entry in the driver table (netdev.c). */
 extern const struct netdev_ops rtl8168_netdev;
+
+/** Start the card's deferred poll thread once init has its pid. */
+void rtl8168_thread_start(void);
 
 #endif /* _RTL8168_H_ */
