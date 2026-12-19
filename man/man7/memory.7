@@ -63,10 +63,13 @@ The first write to a shared writable page copies it for the writer.
 The page cache provides a window of 4096-byte pages over a disk root.
 Pages are filled on demand and evicted under memory pressure.
 .Pp
-A frame reserve is kept for root's login so that a machine short of memory
-can still be entered.
-The TCP listener drops an incoming SYN when the free-frame count is at
-or below the reserve.
+A frame reserve, a thirty-second of memory, is kept for root's login so
+that a machine short of memory can still be entered.
+A process that is not privileged is refused a frame of it.
+The TCP listener takes an incoming SYN from the first half of the
+reserve, so that a login can reach its server, and drops one when the
+free-frame count is at or below half of the reserve, for the peer to send
+again.
 .Ss Kernel heap
 The kernel heap supplies process records, sockets, requests and buffers.
 Its region is 256 MiB on i686.
