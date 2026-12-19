@@ -69,7 +69,7 @@ Each thread is a `struct process` (`sys/proc/process.h`), and the threads of one
 
 ### Memory
 
-`sys/mm/` gives out physical memory a 4 KiB frame at a time, from a table with a reference count for each frame. The kernel's heap allocates objects in eight sizes, from 16 to 2048 bytes, and whole pages for larger ones. Each process has page tables and a sorted array of regions, the ranges it may use; a page is backed when it is first touched, and a forked child shares its parent's pages until one of them writes. The page cache keeps the pages of files and of a KRFFS disk root in free frames, and gives them back when memory runs short, as it writes private anonymous pages to a swap partition or file when one is on ([memory](sys/mm/Readme.md), [memory(7)](../man/man7/memory.7)).
+`sys/mm/` gives out physical memory a 4 KiB frame at a time, from a table with a reference count for each frame. The kernel's heap allocates objects in eight sizes, from 16 to 2048 bytes, and whole pages for larger ones. Each process has page tables and a sorted array of regions, the ranges it may use; a page is backed when it is first touched, and a forked child shares its parent's pages until one of them writes. The page cache keeps the pages of files and of a KRFFS disk root in free frames, and gives them back when memory runs short, as it writes anonymous pages and those of shared memory and tmpfs to a swap partition or file when one is on, through a pool of compressed pages ([memory](sys/mm/Readme.md), [memory(7)](../man/man7/memory.7)).
 
 ### Files
 
