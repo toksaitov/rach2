@@ -20,6 +20,7 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../pci.h"
@@ -303,6 +304,21 @@ struct xhci_slot {
 struct xhci_ctrl {
     int used;
     int number; /* its place in the table, and the name it is logged by */
+
+    /* The controller's lock, taken with interrupts off by every call of
+     * xhci.h after bring-up, around everything the event ring's drain
+     * reads or writes: the rings, the command, the slots, their transfer
+     * records and endpoint states, the ports' state and the completions.
+     * The interrupt and its deferred drain run without the big lock beside
+     * the core's calls under it, so this, and not the big lock, keeps them
+     * apart, as Linux's `xhci->lock` does. Nothing is called with it held
+     * that takes the big lock or a lock of the core's. */
+    struct spinlock lock;
+    /* An interrupt was acknowledged and no drain has run since
+     * (`xhci_interrupt_note`): the next drain writes the dequeue pointer
+     * back with the busy bit whatever it takes, as the interrupt's own
+     * drain does. */
+    int drain_wanted;
 
     /* Where the legacy-support capability is, and what it held before this
      * kernel touched it. Taking a controller from the firmware and then
@@ -783,6 +799,14 @@ static int discover_one(struct xhci_ctrl *hc, pci_device_t *dev)
     return 0;
 }
 
+/** Make `hc`'s lock free, as one lock class for every controller, for a
+ * record just cleared or just moved in the table, which no other processor
+ * reaches while bring-up runs. */
+static void ctrl_lock_init(struct xhci_ctrl *hc)
+{
+    spin_lock_init(&hc->lock, "xhci");
+}
+
 /**
  * The EHCI controllers are quieted in a walk of their own, before any xHCI
  * routes their pins away. The second walk goes on past a controller it does
@@ -830,6 +854,7 @@ int xhci_discover(void)
 
             ctrl_free_tables(hc);
             k_memset(hc, 0, sizeof(*hc));
+            ctrl_lock_init(hc);
             hc->number = nctrls;
             hc->io = xhci_default_io;
             hc->err = "not tried";
@@ -876,6 +901,7 @@ void xhci_forget(struct xhci_ctrl *hc)
     ctrl_free_tables(&ctrls[at]);
     for (i = at; i + 1 < nctrls; i++) {
         ctrls[i] = ctrls[i + 1];
+        ctrl_lock_init(&ctrls[i]);
         ctrls[i].number = i;
     }
     nctrls--;
@@ -1395,6 +1421,7 @@ static int past(struct xhci_ctrl *hc, uint32_t deadline)
 #define TRB_COMPLETION_MISSED        23
 
 static void command_abort(struct xhci_ctrl *hc);
+static int command_busy(struct xhci_ctrl *hc);
 
 /**
  * The command is aborted whether or not anyone still waits for it. The
@@ -1403,7 +1430,7 @@ static void command_abort(struct xhci_ctrl *hc);
  * after it: an Address Device that is never completed would otherwise cost
  * the controller every device.
  */
-void xhci_advance(struct xhci_ctrl *hc, uint32_t milliseconds)
+static void advance(struct xhci_ctrl *hc, uint32_t milliseconds)
 {
     hc->now_ms += milliseconds;
     if (hc->command_running && !hc->command_aborting && past(hc, hc->command_deadline)) {
@@ -1496,7 +1523,8 @@ int xhci_ports(struct xhci_ctrl *hc)
     return hc ? (int)hc->caps.max_ports : 0;
 }
 
-int xhci_port_status(struct xhci_ctrl *hc, int port, struct usb_port_status *out)
+/** `xhci_port_status`, with the controller's lock held. */
+static int port_status(struct xhci_ctrl *hc, int port, struct usb_port_status *out)
 {
     uint32_t value;
 
@@ -1510,7 +1538,8 @@ int xhci_port_status(struct xhci_ctrl *hc, int port, struct usb_port_status *out
     return 0;
 }
 
-int xhci_port_reset_begin(struct xhci_ctrl *hc, int port)
+/** `xhci_port_reset_begin`, with the controller's lock held. */
+static int port_reset_begin(struct xhci_ctrl *hc, int port)
 {
     uint32_t value;
 
@@ -1530,7 +1559,8 @@ int xhci_port_reset_begin(struct xhci_ctrl *hc, int port)
     return 0;
 }
 
-int xhci_port_reset_done(struct xhci_ctrl *hc, int port)
+/** `xhci_port_reset_done`, with the controller's lock held. */
+static int port_reset_done(struct xhci_ctrl *hc, int port)
 {
     uint32_t value;
 
@@ -1559,7 +1589,7 @@ int xhci_port_reset_done(struct xhci_ctrl *hc, int port)
  * giving it the current cycle hands it to the controller, and its toggle bit
  * makes both sides change cycle at the same place.
  */
-int xhci_command_issue(struct xhci_ctrl *hc, uint32_t type, uint64_t parameter, uint32_t slot)
+static int command_issue(struct xhci_ctrl *hc, uint32_t type, uint64_t parameter, uint32_t slot)
 {
     uint32_t *trb;
 
@@ -1606,7 +1636,8 @@ int xhci_command_issue(struct xhci_ctrl *hc, uint32_t type, uint64_t parameter, 
     return 0;
 }
 
-void xhci_state_record(struct xhci_ctrl *hc)
+/** `xhci_state_record`, with the controller's lock held. */
+static void state_record(struct xhci_ctrl *hc)
 {
     static int recorded;
 
@@ -1629,7 +1660,8 @@ void xhci_state_record(struct xhci_ctrl *hc)
         trb_at(hc->event_ring, hc->event_index == 0 ? XHCI_RING_TRBS - 1 : hc->event_index - 1)[3]);
 }
 
-int xhci_command_done(struct xhci_ctrl *hc, struct usb_command_result *out)
+/** `xhci_command_done`, with the controller's lock held. */
+static int command_done(struct xhci_ctrl *hc, struct usb_command_result *out)
 {
     if (!hc->command_running && !hc->command_finished) {
         return -1;
@@ -1663,7 +1695,8 @@ static void command_abort(struct xhci_ctrl *hc)
     klog(KLOG_ERR, "usb", "command: no answer; the ring was asked back");
 }
 
-int xhci_command_free(struct xhci_ctrl *hc)
+/** `xhci_command_free`, with the controller's lock held. */
+static int command_free(struct xhci_ctrl *hc)
 {
     if (!hc->running || hc->command_running) {
         return 0;
@@ -1916,7 +1949,8 @@ static void port_scan(struct xhci_ctrl *hc)
     hc->port_settling = settling;
 }
 
-int xhci_port_connected(struct xhci_ctrl *hc, int port)
+/** `xhci_port_connected`, with the controller's lock held. */
+static int port_connected(struct xhci_ctrl *hc, int port)
 {
     if (port < 0 || (uint32_t)port >= hc->caps.max_ports) {
         return 0;
@@ -1924,7 +1958,8 @@ int xhci_port_connected(struct xhci_ctrl *hc, int port)
     return hc->port_connected[port];
 }
 
-int xhci_port_settled(struct xhci_ctrl *hc, int port)
+/** `xhci_port_settled`, with the controller's lock held. */
+static int port_settled(struct xhci_ctrl *hc, int port)
 {
     if (port < 0 || (uint32_t)port >= hc->caps.max_ports) {
         return 0;
@@ -1949,7 +1984,7 @@ int xhci_port_settled(struct xhci_ctrl *hc, int port)
  * bit is written back as zero: writing it as one clears it, and an interrupt
  * already pending is the handler's to acknowledge.
  */
-int xhci_interrupts_enable(struct xhci_ctrl *hc, uint8_t vector)
+static int interrupts_enable(struct xhci_ctrl *hc, uint8_t vector)
 {
     uint32_t iman;
 
@@ -1985,7 +2020,7 @@ int xhci_line_irq(struct xhci_ctrl *hc)
  * alone. The Interrupt Disable bit is cleared because firmware that set MSI
  * up leaves it set.
  */
-int xhci_interrupts_enable_line(struct xhci_ctrl *hc)
+static int interrupts_enable_line(struct xhci_ctrl *hc)
 {
     uint32_t iman;
 
@@ -2007,7 +2042,7 @@ int xhci_interrupts_enable_line(struct xhci_ctrl *hc)
  * message can be raised between the two. A controller on its line needs only
  * the enables cleared.
  */
-void xhci_interrupts_disable(struct xhci_ctrl *hc)
+static void interrupts_disable(struct xhci_ctrl *hc)
 {
     uint32_t iman;
 
@@ -2024,7 +2059,8 @@ void xhci_interrupts_disable(struct xhci_ctrl *hc)
     hc->line_on = 0;
 }
 
-int xhci_interrupts_on(struct xhci_ctrl *hc)
+/** `xhci_interrupts_on`, with the controller's lock held. */
+static int interrupts_on(struct xhci_ctrl *hc)
 {
     return hc->msi_on || hc->line_on;
 }
@@ -2037,7 +2073,7 @@ int xhci_interrupts_on(struct xhci_ctrl *hc)
  * a zero leaves them. A controller on messages has its status register left
  * alone. The timer's pump does not call this: it has nothing to acknowledge.
  */
-void xhci_interrupt_ack(struct xhci_ctrl *hc)
+static void interrupt_ack(struct xhci_ctrl *hc)
 {
     uint32_t iman;
 
@@ -2051,6 +2087,8 @@ void xhci_interrupt_ack(struct xhci_ctrl *hc)
     w32(hc, hc->caps.rtsoff + XHCI_IR0 + IR_IMAN, iman | IMAN_IP);
 }
 
+static int events_drain(struct xhci_ctrl *hc, int from_interrupt);
+
 /**
  * With the acknowledgement first there is no window: whatever the controller
  * writes after it is either taken by this drain or raises an interrupt of its
@@ -2058,12 +2096,35 @@ void xhci_interrupt_ack(struct xhci_ctrl *hc)
  * acknowledgement would wait for the timer's pump with no interrupt coming
  * for it.
  */
-static int events_drain(struct xhci_ctrl *hc, int from_interrupt);
-
 int xhci_interrupt_take(struct xhci_ctrl *hc)
 {
-    xhci_interrupt_ack(hc);
-    return events_drain(hc, 1);
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int taken;
+
+    interrupt_ack(hc);
+    hc->drain_wanted = 0;
+    taken = events_drain(hc, 1);
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return taken;
+}
+
+/**
+ * The same order as `xhci_interrupt_take`'s, in two calls: an event the
+ * controller writes after the acknowledgement is taken by the drain still to
+ * come, which writes the busy bit back whatever it takes, so the controller
+ * raises its next interrupt only after that drain.
+ */
+int xhci_interrupt_note(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int running = hc->running;
+
+    if (running) {
+        interrupt_ack(hc);
+        hc->drain_wanted = 1;
+    }
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return running;
 }
 
 /**
@@ -2075,23 +2136,40 @@ int xhci_interrupt_take(struct xhci_ctrl *hc)
  * that never comes. One drain takes at most one ring's worth.
  *
  * The event ring's dequeue pointer is then written back with the busy bit,
- * after a drain that took events and after the interrupt handler's drain
- * while the interrupter is on: the controller sets that bit when it raises
- * an interrupt and raises no other until the bit is written back as one, so
- * a handler that drained nothing, because the timer's pump took the event
- * first, would otherwise leave the controller silent from then on. A timer's
- * drain that took nothing writes nothing: the bit it would clear is set only
- * by an interrupt whose events a drain took, which wrote it, or whose
- * handler is still to run and will. Linux writes the pointer in its
- * interrupt handler alone (drivers/usb/host/xhci-ring.c:3139-3187).
+ * after a drain that took events and after the first drain to follow an
+ * interrupt's acknowledgement while the interrupter is on: the controller
+ * sets that bit when it raises an interrupt and raises no other until the
+ * bit is written back as one, so a drain that took nothing, because the
+ * timer's pump took the event first, would otherwise leave the controller
+ * silent from then on. A timer's drain that took nothing, with no
+ * acknowledgement before it, writes nothing: the bit it would clear is set
+ * only by an interrupt whose events a drain took, which wrote it, or whose
+ * acknowledgement is still to come and is followed by a drain that will.
+ * Linux writes the pointer in its interrupt handler alone
+ * (drivers/usb/host/xhci-ring.c:3139-3187).
  */
-int xhci_events(struct xhci_ctrl *hc)
+int xhci_drain(struct xhci_ctrl *hc, int *noted)
 {
-    return events_drain(hc, 0);
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int from_interrupt = hc->drain_wanted;
+    int taken;
+
+    hc->drain_wanted = 0;
+    taken = events_drain(hc, from_interrupt);
+    spin_unlock_irqrestore(&hc->lock, flags);
+    if (noted) {
+        *noted = from_interrupt;
+    }
+    return taken;
 }
 
-/** The drain of `xhci_events`, from the interrupt handler when
- * `from_interrupt`, from a timer otherwise. */
+int xhci_events(struct xhci_ctrl *hc)
+{
+    return xhci_drain(hc, 0);
+}
+
+/** The drain of `xhci_events`, after an interrupt's acknowledgement when
+ * `from_interrupt`, from a timer otherwise. The caller holds the lock. */
 static int events_drain(struct xhci_ctrl *hc, int from_interrupt)
 {
     uint32_t taken = 0;
@@ -2160,6 +2238,7 @@ int xhci_start(struct xhci_ctrl *hc)
     hc->pending_port = -1;
     hc->completion_head = 0;
     hc->completion_tail = 0;
+    hc->drain_wanted = 0;
     late_free(hc);
     if (hc->reconf.active) {
         reconf_end(hc, 0); /* gives back what the command was to install */
@@ -2242,7 +2321,8 @@ void xhci_release(struct xhci_ctrl *hc)
     klog(KLOG_INFO, "usb", "handoff: the controller was given back to the firmware");
 }
 
-void xhci_stop(struct xhci_ctrl *hc)
+/** `xhci_stop`, with the controller's lock held. */
+static void stop(struct xhci_ctrl *hc)
 {
     uint32_t polls;
 
@@ -2346,7 +2426,7 @@ static uint32_t interval_for(int speed, int b_interval)
  * against the command rather than a slot; `event_dispatch` records them in
  * the slot.
  */
-int xhci_device_open(struct xhci_ctrl *hc, const struct usb_location *where, int speed)
+static int device_open(struct xhci_ctrl *hc, const struct usb_location *where, int speed)
 {
     if (where == 0 || where->root_port < 0 || (uint32_t)where->root_port >= hc->caps.max_ports) {
         return -1;
@@ -2364,7 +2444,7 @@ int xhci_device_open(struct xhci_ctrl *hc, const struct usb_location *where, int
     hc->pending_port = where->root_port;
     hc->pending_speed = speed;
     hc->pending_where = *where;
-    return xhci_command_issue(hc, TRB_TYPE_ENABLE_SLOT, 0, 0);
+    return command_issue(hc, TRB_TYPE_ENABLE_SLOT, 0, 0);
 }
 
 /**
@@ -2391,15 +2471,15 @@ static void slot_words(const struct xhci_slot *s, uint32_t *slot, uint32_t last_
               (((uint32_t)s->hub_think_time & 3u) << 16);
 }
 
-int xhci_device_hub(struct xhci_ctrl *hc, int device, int ports, int multi_tt, int think_time)
+/** `xhci_device_hub`, with the controller's lock held. */
+static int device_hub(struct xhci_ctrl *hc, int device, int ports, int multi_tt, int think_time)
 {
     uint32_t *control;
     uint32_t *slot;
     struct xhci_slot *s;
     uint32_t i;
 
-    if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used ||
-        xhci_command_busy(hc)) {
+    if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used || command_busy(hc)) {
         return -1;
     }
     if (ports < 1 || ports > 255 || think_time < 0 || think_time > 3) {
@@ -2417,8 +2497,8 @@ int xhci_device_hub(struct xhci_ctrl *hc, int device, int ports, int multi_tt, i
     slot = context_entry(hc, hc->input_ctx, 1);
     slot_words(s, slot, 1u);
     xhci_barrier();
-    return xhci_command_issue(hc, TRB_TYPE_EVALUATE_CTX, (uint64_t)virt_to_phys(hc->input_ctx),
-                              (uint32_t)device);
+    return command_issue(hc, TRB_TYPE_EVALUATE_CTX, (uint64_t)virt_to_phys(hc->input_ctx),
+                         (uint32_t)device);
 }
 
 /** The pages of `dci`'s ring. */
@@ -2661,7 +2741,7 @@ static void slot_pages_free(struct xhci_ctrl *hc, struct xhci_slot *s)
  * the cycle value the controller looks for and addresses that are no longer
  * anybody's.
  */
-int xhci_device_address(struct xhci_ctrl *hc, int device)
+static int device_address(struct xhci_ctrl *hc, int device)
 {
     uint32_t *control;
     uint32_t *slot;
@@ -2672,7 +2752,7 @@ int xhci_device_address(struct xhci_ctrl *hc, int device)
     if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used) {
         return -1;
     }
-    if (xhci_command_busy(hc)) {
+    if (command_busy(hc)) {
         return -1;
     }
     s = &hc->slots[device];
@@ -2704,18 +2784,18 @@ int xhci_device_address(struct xhci_ctrl *hc, int device)
 
     hc->dcbaa[device] = (uint64_t)s->ctx_phys;
     xhci_barrier();
-    return xhci_command_issue(hc, TRB_TYPE_ADDRESS_DEVICE, (uint64_t)virt_to_phys(hc->input_ctx),
-                              (uint32_t)device);
+    return command_issue(hc, TRB_TYPE_ADDRESS_DEVICE, (uint64_t)virt_to_phys(hc->input_ctx),
+                         (uint32_t)device);
 }
 
-int xhci_device_packet_size(struct xhci_ctrl *hc, int device, int max_packet)
+/** `xhci_device_packet_size`, with the controller's lock held. */
+static int device_packet_size(struct xhci_ctrl *hc, int device, int max_packet)
 {
     uint32_t *control;
     uint32_t *ep0;
     uint32_t i;
 
-    if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used ||
-        xhci_command_busy(hc)) {
+    if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used || command_busy(hc)) {
         return -1;
     }
     for (i = 0; i <= XHCI_MAX_DCI; i++) {
@@ -2729,11 +2809,12 @@ int xhci_device_packet_size(struct xhci_ctrl *hc, int device, int max_packet)
         hc->slots[device].max_packet[1] = (uint32_t)max_packet;
     }
     xhci_barrier();
-    return xhci_command_issue(hc, TRB_TYPE_EVALUATE_CTX, (uint64_t)virt_to_phys(hc->input_ctx),
-                              (uint32_t)device);
+    return command_issue(hc, TRB_TYPE_EVALUATE_CTX, (uint64_t)virt_to_phys(hc->input_ctx),
+                         (uint32_t)device);
 }
 
-int xhci_device_close(struct xhci_ctrl *hc, int device)
+/** `xhci_device_close`, with the controller's lock held. */
+static int device_close(struct xhci_ctrl *hc, int device)
 {
     uint32_t i;
 
@@ -2743,10 +2824,11 @@ int xhci_device_close(struct xhci_ctrl *hc, int device)
     for (i = 0; i < XHCI_MAX_DCI; i++) {
         hc->slots[device].open[i] = 0;
     }
-    return xhci_command_issue(hc, TRB_TYPE_DISABLE_SLOT, 0, (uint32_t)device);
+    return command_issue(hc, TRB_TYPE_DISABLE_SLOT, 0, (uint32_t)device);
 }
 
-void xhci_device_closed(struct xhci_ctrl *hc, int device)
+/** `xhci_device_closed`, with the controller's lock held. */
+static void device_closed(struct xhci_ctrl *hc, int device)
 {
     uint32_t dci;
 
@@ -2763,7 +2845,8 @@ void xhci_device_closed(struct xhci_ctrl *hc, int device)
     slot_pages_free(hc, &hc->slots[device]);
 }
 
-int xhci_command_busy(struct xhci_ctrl *hc)
+/** `xhci_command_busy`, with the controller's lock held. */
+static int command_busy(struct xhci_ctrl *hc)
 {
     return hc->command_running || hc->command_aborting;
 }
@@ -2888,7 +2971,7 @@ static void ep_start(struct xhci_slot *s, uint32_t dci, const struct xhci_ep_kin
  * context above it as valid. An endpoint reopened as another kind, bulk
  * where it was isochronous or the reverse, is given a new ring and records.
  */
-int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoint *ep)
+static int endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoint *ep)
 {
     uint32_t dci = dci_of(ep);
     uint32_t last_ctx = dci;
@@ -2900,7 +2983,7 @@ int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoi
     int iso = ep->type == USB_EP_ISOCHRONOUS;
 
     if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used || dci == 0 ||
-        xhci_command_busy(hc)) {
+        command_busy(hc)) {
         return -1;
     }
     s = &hc->slots[device];
@@ -2931,11 +3014,12 @@ int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoi
     ep_fill(s, context_entry(hc, hc->input_ctx, dci + 1u), ep, s->ring_phys[dci], &kind);
     ep_start(s, dci, &kind);
     xhci_barrier();
-    return xhci_command_issue(hc, TRB_TYPE_CONFIG_EP, (uint64_t)virt_to_phys(hc->input_ctx),
-                              (uint32_t)device);
+    return command_issue(hc, TRB_TYPE_CONFIG_EP, (uint64_t)virt_to_phys(hc->input_ctx),
+                         (uint32_t)device);
 }
 
-int xhci_endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint)
+/** `xhci_endpoint_reset`, with the controller's lock held. */
+static int endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint)
 {
     if (device <= 0 || device > (int)hc->nslots || endpoint <= 0 || endpoint >= XHCI_MAX_DCI) {
         return -1;
@@ -2943,8 +3027,7 @@ int xhci_endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint)
     if (!hc->slots[device].used) {
         return -1;
     }
-    return xhci_command_issue(hc, TRB_TYPE_RESET_EP, 0,
-                              (uint32_t)device | ((uint32_t)endpoint << 16));
+    return command_issue(hc, TRB_TYPE_RESET_EP, 0, (uint32_t)device | ((uint32_t)endpoint << 16));
 }
 
 /**
@@ -3322,7 +3405,8 @@ static uint32_t *put_pieces(struct xhci_ctrl *hc, int device, uint32_t dci, stru
  * doorbell follows. Endpoint zero is opened by `xhci_device_address` and not
  * by `xhci_endpoint_open`, so its records are taken here.
  */
-int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb_transfer *transfer)
+static int submit(struct xhci_ctrl *hc, int device, int endpoint,
+                  const struct usb_transfer *transfer)
 {
     struct xhci_slot *s;
     struct xhci_td *t;
@@ -3883,8 +3967,8 @@ static uint32_t *iso_put(struct xhci_ctrl *hc, int device, uint32_t dci, struct 
  * written, as for `xhci_submit`, and the first block's cycle bit is written
  * last, so the controller sees the transfer whole or not at all.
  */
-int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
-                    const struct usb_iso_transfer *xfer)
+static int iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
+                      const struct usb_iso_transfer *xfer)
 {
     struct xhci_slot *s;
     struct xhci_td *t;
@@ -4093,8 +4177,8 @@ static void reconf_input(struct xhci_ctrl *hc, const struct xhci_slot *s,
  * controller has agreed; `reconf_end` settles them when the command
  * answers.
  */
-int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
-                               const struct usb_endpoint *add, int adds)
+static int endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
+                                 const struct usb_endpoint *add, int adds)
 {
     struct xhci_slot *s;
     int rc;
@@ -4103,7 +4187,7 @@ int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop
         adds < 0 || drops + adds == 0 || (drops > 0 && !drop) || (adds > 0 && !add)) {
         return -EINVAL;
     }
-    if (xhci_command_busy(hc) || hc->reconf.active) {
+    if (command_busy(hc) || hc->reconf.active) {
         return -EBUSY;
     }
     s = &hc->slots[device];
@@ -4118,8 +4202,8 @@ int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop
     hc->reconf.active = 1;
     hc->reconf.device = device;
     xhci_barrier();
-    if (xhci_command_issue(hc, TRB_TYPE_CONFIG_EP, (uint64_t)virt_to_phys(hc->input_ctx),
-                           (uint32_t)device) != 0) {
+    if (command_issue(hc, TRB_TYPE_CONFIG_EP, (uint64_t)virt_to_phys(hc->input_ctx),
+                      (uint32_t)device) != 0) {
         reconf_end(hc, 0);
         return -EBUSY;
     }
@@ -4128,7 +4212,7 @@ int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop
 
 /** Completions are taken from the queue, then from the late list, which
  * holds only completions newer than any in the queue. */
-int xhci_poll(struct xhci_ctrl *hc, struct usb_completion *out)
+static int completion_take(struct xhci_ctrl *hc, struct usb_completion *out)
 {
     if (hc->completion_head != hc->completion_tail) {
         *out = hc->completions[hc->completion_tail % XHCI_COMPLETIONS];
@@ -4176,7 +4260,8 @@ static struct xhci_td *td_by_generation(struct xhci_ctrl *hc, int device, uint32
     return 0;
 }
 
-int xhci_td_retired(struct xhci_ctrl *hc, int device, uint32_t generation)
+/** `xhci_td_retired`, with the controller's lock held. */
+static int td_retired(struct xhci_ctrl *hc, int device, uint32_t generation)
 {
     struct xhci_td *t = td_by_generation(hc, device, generation);
 
@@ -4186,7 +4271,8 @@ int xhci_td_retired(struct xhci_ctrl *hc, int device, uint32_t generation)
     return t->retired ? 1 : 0;
 }
 
-int xhci_td_hold(struct xhci_ctrl *hc, int device, uint32_t generation)
+/** `xhci_td_hold`, with the controller's lock held. */
+static int td_hold(struct xhci_ctrl *hc, int device, uint32_t generation)
 {
     struct xhci_td *t = td_by_generation(hc, device, generation);
 
@@ -4197,7 +4283,8 @@ int xhci_td_hold(struct xhci_ctrl *hc, int device, uint32_t generation)
     return 0;
 }
 
-void xhci_td_release(struct xhci_ctrl *hc, int device, uint32_t generation)
+/** `xhci_td_release`, with the controller's lock held. */
+static void td_release(struct xhci_ctrl *hc, int device, uint32_t generation)
 {
     struct xhci_td *t = td_by_generation(hc, device, generation);
 
@@ -4209,7 +4296,8 @@ void xhci_td_release(struct xhci_ctrl *hc, int device, uint32_t generation)
     }
 }
 
-int xhci_endpoint_state(struct xhci_ctrl *hc, int device, int endpoint)
+/** `xhci_endpoint_state`, with the controller's lock held. */
+static int endpoint_state(struct xhci_ctrl *hc, int device, int endpoint)
 {
     if (device <= 0 || device > (int)hc->nslots || endpoint <= 0 || endpoint >= XHCI_MAX_DCI ||
         !hc->slots[device].used) {
@@ -4218,7 +4306,8 @@ int xhci_endpoint_state(struct xhci_ctrl *hc, int device, int endpoint)
     return hc->slots[device].ep_state[endpoint];
 }
 
-void xhci_endpoint_quiescing(struct xhci_ctrl *hc, int device, int endpoint, int on)
+/** `xhci_endpoint_quiescing`, with the controller's lock held. */
+static void endpoint_quiescing(struct xhci_ctrl *hc, int device, int endpoint, int on)
 {
     if (device <= 0 || device > (int)hc->nslots || endpoint <= 0 || endpoint >= XHCI_MAX_DCI) {
         return;
@@ -4226,14 +4315,14 @@ void xhci_endpoint_quiescing(struct xhci_ctrl *hc, int device, int endpoint, int
     hc->slots[device].quiescing[endpoint] = on ? 1 : 0;
 }
 
-int xhci_endpoint_stop(struct xhci_ctrl *hc, int device, int endpoint)
+/** `xhci_endpoint_stop`, with the controller's lock held. */
+static int endpoint_stop(struct xhci_ctrl *hc, int device, int endpoint)
 {
     if (device <= 0 || device > (int)hc->nslots || endpoint <= 0 || endpoint >= XHCI_MAX_DCI ||
         !hc->slots[device].used) {
         return -1;
     }
-    return xhci_command_issue(hc, TRB_TYPE_STOP_EP, 0,
-                              (uint32_t)device | ((uint32_t)endpoint << 16));
+    return command_issue(hc, TRB_TYPE_STOP_EP, 0, (uint32_t)device | ((uint32_t)endpoint << 16));
 }
 
 /**
@@ -4241,7 +4330,7 @@ int xhci_endpoint_stop(struct xhci_ctrl *hc, int device, int endpoint)
  * driver's, so the controller pointed there finds nothing to fetch until the
  * driver writes it; the driver's own enqueue and cycle stay as they are.
  */
-int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
+static int endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
 {
     struct xhci_slot *s;
     uint64_t where;
@@ -4252,11 +4341,12 @@ int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
     }
     s = &hc->slots[device];
     where = ring_addr(s, (uint32_t)endpoint, s->enqueue[endpoint]) | (uint64_t)s->cycle[endpoint];
-    return xhci_command_issue(hc, TRB_TYPE_SET_TR_DEQUEUE, where,
-                              (uint32_t)device | ((uint32_t)endpoint << 16));
+    return command_issue(hc, TRB_TYPE_SET_TR_DEQUEUE, where,
+                         (uint32_t)device | ((uint32_t)endpoint << 16));
 }
 
-void xhci_endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint)
+/** `xhci_endpoint_retire_all`, with the controller's lock held. */
+static void endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint)
 {
     struct xhci_td *r;
     int i;
@@ -4282,10 +4372,357 @@ void xhci_endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint)
     hc->slots[device].ep_state[endpoint] = XHCI_EP_STOPPED;
 }
 
-uint32_t xhci_dropped_events(struct xhci_ctrl *hc, int device)
+/** `xhci_dropped_events`, with the controller's lock held. */
+static uint32_t dropped_events(struct xhci_ctrl *hc, int device)
 {
     if (device <= 0 || device > (int)hc->nslots) {
         return 0;
     }
     return hc->slots[device].dropped_events;
+}
+
+/*
+ * The calls of xhci.h after bring-up. Each takes the controller's lock with
+ * interrupts off around the driver's own function of the same name, so that
+ * the core's calls under the big lock and the interrupt's drain without it
+ * (`xhci_drain`) never meet inside the rings, the slots or the completion
+ * queue. The lock is not held across calls: what a caller learns from one,
+ * such as whether a command is busy, holds until its next call only because
+ * the core alone issues commands and submits transfers, under the big lock,
+ * and the drain only ends them.
+ */
+
+int xhci_port_status(struct xhci_ctrl *hc, int port, struct usb_port_status *out)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = port_status(hc, port, out);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_port_connected(struct xhci_ctrl *hc, int port)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = port_connected(hc, port);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_port_settled(struct xhci_ctrl *hc, int port)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = port_settled(hc, port);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_port_reset_begin(struct xhci_ctrl *hc, int port)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = port_reset_begin(hc, port);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_port_reset_done(struct xhci_ctrl *hc, int port)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = port_reset_done(hc, port);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+void xhci_advance(struct xhci_ctrl *hc, uint32_t milliseconds)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    advance(hc, milliseconds);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+int xhci_command_issue(struct xhci_ctrl *hc, uint32_t type, uint64_t parameter, uint32_t slot)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = command_issue(hc, type, parameter, slot);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_command_done(struct xhci_ctrl *hc, struct usb_command_result *out)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = command_done(hc, out);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_command_free(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = command_free(hc);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_command_busy(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = command_busy(hc);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+void xhci_state_record(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    state_record(hc);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+int xhci_interrupts_enable(struct xhci_ctrl *hc, uint8_t vector)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = interrupts_enable(hc, vector);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_interrupts_enable_line(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = interrupts_enable_line(hc);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+void xhci_interrupts_disable(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    interrupts_disable(hc);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+int xhci_interrupts_on(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = interrupts_on(hc);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+void xhci_interrupt_ack(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    interrupt_ack(hc);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+void xhci_stop(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    stop(hc);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+int xhci_device_open(struct xhci_ctrl *hc, const struct usb_location *where, int speed)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = device_open(hc, where, speed);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_device_address(struct xhci_ctrl *hc, int device)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = device_address(hc, device);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_device_hub(struct xhci_ctrl *hc, int device, int ports, int multi_tt, int think_time)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = device_hub(hc, device, ports, multi_tt, think_time);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_device_packet_size(struct xhci_ctrl *hc, int device, int max_packet)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = device_packet_size(hc, device, max_packet);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_device_close(struct xhci_ctrl *hc, int device)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = device_close(hc, device);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+void xhci_device_closed(struct xhci_ctrl *hc, int device)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    device_closed(hc, device);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoint *endpoint)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = endpoint_open(hc, device, endpoint);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = endpoint_reset(hc, device, endpoint);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb_transfer *transfer)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = submit(hc, device, endpoint, transfer);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
+                    const struct usb_iso_transfer *xfer)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = iso_submit(hc, device, endpoint, xfer);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
+                               const struct usb_endpoint *add, int adds)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = endpoints_reconfigure(hc, device, drop, drops, add, adds);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_poll(struct xhci_ctrl *hc, struct usb_completion *out)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = completion_take(hc, out);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_td_retired(struct xhci_ctrl *hc, int device, uint32_t generation)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = td_retired(hc, device, generation);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_td_hold(struct xhci_ctrl *hc, int device, uint32_t generation)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = td_hold(hc, device, generation);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+void xhci_td_release(struct xhci_ctrl *hc, int device, uint32_t generation)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    td_release(hc, device, generation);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+int xhci_endpoint_state(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = endpoint_state(hc, device, endpoint);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+void xhci_endpoint_quiescing(struct xhci_ctrl *hc, int device, int endpoint, int on)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    endpoint_quiescing(hc, device, endpoint, on);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+int xhci_endpoint_stop(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = endpoint_stop(hc, device, endpoint);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    int rc = endpoint_dequeue_here(hc, device, endpoint);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
+}
+
+void xhci_endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+
+    endpoint_retire_all(hc, device, endpoint);
+    spin_unlock_irqrestore(&hc->lock, flags);
+}
+
+uint32_t xhci_dropped_events(struct xhci_ctrl *hc, int device)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    uint32_t rc = dropped_events(hc, device);
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return rc;
 }
