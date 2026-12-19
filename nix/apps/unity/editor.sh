@@ -36,17 +36,17 @@
 # and a D-Bus of its own, and none of the account's sessions. Its sound goes
 # to a null sink of a PulseAudio of its own, as a remote session's does, so
 # that nothing reaches the speakers. It is started as
-# `EDITOR -projectPath PROJECT -logFile OUT/Editor.log ARG...`, so that the account's
-# own Editor.log and Editor-prev.log stay as they are; the home and the project
-# are written only by Unity itself.
+# `EDITOR -projectPath PROJECT -logFile OUT/Editor.log ARG...`, so that the
+# account's own Editor.log and Editor-prev.log stay as they are; the home and
+# the project are written only by Unity itself.
 #
 # OUT gets `Editor.log`; `editor.out`, what the editor printed; `glxinfo.txt`,
 # `glxinfo -B` through the desktop's X; `renderer.txt`, the log's lines that
-# name the renderer, OpenGL's or Vulkan's; `licence.txt`, its lines on the licence and sign-in;
-# `nodes.txt`, the files under /dev/dri that labwc, Xwayland and the editor
-# hold, read a minute into the run and at its end; `shot-N.png` and
-# `shot-end.png`; `labwc.log`; `pulse.log`; `kernel.log`, the kernel's lines
-# of the run; and `status`. OUT is the account's.
+# name the renderer, OpenGL's or Vulkan's; `licence.txt`, its lines on the
+# licence and sign-in; `nodes.txt`, the files under /dev/dri that labwc,
+# Xwayland and the editor hold, read a minute into the run and at its end;
+# `shot-N.png` and `shot-end.png`; `labwc.log`; `pulse.log`; `kernel.log`, the
+# kernel's lines of the run; and `status`. OUT is the account's.
 #
 # A new remote session of the account, one that loginctl lists as remote and
 # that was not there at the start, is its owner connecting: the run is stopped
