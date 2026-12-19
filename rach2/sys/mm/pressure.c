@@ -217,7 +217,7 @@ static uint64_t kswapd_refaults;
 
 /* The records of reclaim logged in the window that began at `log_start`,
  * and those held back since: at most 10 in 5 seconds, as kheap limits its
- * refusals, but for one that wrote dirty pages back. */
+ * refusals. */
 static uint64_t log_start;
 static uint32_t log_count, log_held;
 
@@ -377,7 +377,10 @@ size_t mem_cache_target(void)
 
 size_t mem_reserve_frames(void)
 {
-    return frame_total_count() / 32u;
+    size_t reserve = frame_total_count() / 32u;
+    size_t limit = (64u * 1024u * 1024u) / PAGE_SIZE;
+
+    return reserve < limit ? reserve : limit;
 }
 
 size_t mem_wmark_min(void)
@@ -520,7 +523,7 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     s->counts.written += sc.written;
     if (freed == 0) {
         s->counts.fruitless++;
-        if (sc.same && s->changes && !low_passed) {
+        if (can_write && sc.same && s->changes && !low_passed) {
             s->idle = 1;
             s->idle_at = changes;
         }
@@ -684,7 +687,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
 
 /** Log a reclaim that gave `got` frames back, `written` of them written
  * back, from `before` free: at most 10 such lines in 5 seconds, with the
- * count of those held back on the next, but every one that wrote back. */
+ * count of those held back on the next. */
 static void reclaim_log(uint32_t got, uint32_t written, size_t before)
 {
     uint64_t now = tick_count();
@@ -693,7 +696,7 @@ static void reclaim_log(uint32_t got, uint32_t written, size_t before)
         log_start = now;
         log_count = 0;
     }
-    if (written == 0 && log_count >= 10u) {
+    if (log_count >= 10u) {
         log_held++;
         return;
     }
@@ -753,9 +756,10 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             kswapd_progress++;
             wq_wake_all(&throttle_wq);
         }
-        if (give_way) {
-            sched_give_way();
+        if (!give_way) {
+            break;
         }
+        sched_give_way();
     }
     if (current_proc) {
         current_proc->reclaiming--;
@@ -768,13 +772,13 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             kswapd_failures = 0;
         }
     }
+    if (got) {
+        reclaim_log(got, written, before);
+    }
     if (taken) {
         bkl_exit();
     }
     psi_memstall_leave(&pflags);
-    if (got) {
-        reclaim_log(got, written, before);
-    }
     return got;
 }
 
@@ -784,18 +788,19 @@ static int throttle_done(void *arg)
     const uint64_t *until = arg;
 
     return tick_count() >= until[0] || kswapd_progress != (uint32_t)until[1] ||
-           frame_free_count() >= wmark_min;
+           (until[2] == 0 && frame_free_count() >= wmark_min);
 }
 
 /**
  * Wait up to `ticks` for kswapd's next productive batch, as Linux's
  * reclaim_throttle, stalled on memory meanwhile. Not in a kernel thread,
  * which kswapd may need, nor with interrupts off, where the caller only
- * gives way. The wait lets the big lock go; a fatal signal ends it.
+ * gives way. A refused allocation waits even above min. The wait lets
+ * the big lock go; a fatal signal ends it.
  */
-static void reclaim_throttle(uint32_t ticks)
+static void reclaim_throttle(uint32_t ticks, int refused)
 {
-    uint64_t until[2];
+    uint64_t until[3];
     unsigned long pflags;
     int asleep;
 
@@ -805,6 +810,7 @@ static void reclaim_throttle(uint32_t ticks)
     }
     until[0] = tick_count() + ticks;
     until[1] = kswapd_progress;
+    until[2] = refused;
     throttles++;
     psi_memstall_enter(&pflags);
     asleep = psi_memsleep_enter();
@@ -828,18 +834,16 @@ static void kswapd_wake(void)
     wq_wake_all(&kswapd_wq);
 }
 
-/** Rounds up to the high watermark, as kswapd's, but writing nothing back:
- * kswapd is woken for that, and the caller waits for its progress when the
- * rounds gave nothing. */
+/** One direct batch, with kswapd woken to write back. */
 uint32_t mem_reclaim(void)
 {
     uint32_t got;
 
     wmark_ready();
     kswapd_wake();
-    got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
-    if (got == 0) {
-        reclaim_throttle(THROTTLE_WRITEBACK_TICKS);
+    got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
+    if (got == 0 || frame_free_count() < wmark_min) {
+        reclaim_throttle(THROTTLE_WRITEBACK_TICKS, 1);
     }
     return got;
 }
@@ -1160,7 +1164,7 @@ static int direct_reclaim(void)
         if (taken) {
             bkl_exit();
         }
-        reclaim_throttle(THROTTLE_TICKS);
+        reclaim_throttle(THROTTLE_TICKS, 0);
         return 0;
     }
     direct_active++;
@@ -1176,7 +1180,7 @@ static int direct_reclaim(void)
     if (direct_failures++ == 0) {
         stall_since = tick_count();
     }
-    reclaim_throttle(THROTTLE_TICKS);
+    reclaim_throttle(THROTTLE_TICKS, 0);
     if (direct_failures < RECLAIM_RETRIES || tick_count() - stall_since < OOM_STALL_TICKS ||
         frame_free_count() >= wmark_min) {
         return 0;
@@ -1792,6 +1796,7 @@ void mem_oom_fault(void)
         }
     }
     if (!current_proc->mm->oom_victim) {
+        reclaim_throttle(THROTTLE_TICKS, 1);
         current_proc->sched_yielded = 1;
         schedule();
     }

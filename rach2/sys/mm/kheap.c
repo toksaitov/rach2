@@ -610,12 +610,15 @@ static uint32_t kept_drain(void)
  * It does not sleep. */
 static uint32_t kept_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
-    uint32_t flags = spin_lock_irqsave(&heap_lock);
-    uint32_t pages = kept_drain();
+    uint32_t flags, pages;
 
     (void)s;
     (void)want;
-    (void)may_sleep;
+    if (!may_sleep) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&heap_lock);
+    pages = kept_drain();
     spin_unlock_irqrestore(&heap_lock, flags);
     return pages;
 }

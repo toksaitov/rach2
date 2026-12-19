@@ -134,8 +134,8 @@ uint32_t i915_gem_shrink(struct drm_i915_private *i915, uint32_t want)
  * (gem/i915_gem_shrinker.c:212-213), then the pool's idle shadows dropped,
  * as Linux's pool_retire makes an idle shadow purgeable for its shrinker
  * (gt/intel_gt_buffer_pool.c:107-112), then the purgeable objects purged.
- * None sleeps, and their unbinds give no way (`i915_gem_object_unbind`),
- * so `may_sleep` changes nothing and the big lock stays held throughout.
+ * Only background reclaim frees whole objects. Their unbinds give no way
+ * (`i915_gem_object_unbind`), so the big lock stays held throughout.
  * It only tries the GEM lock, as Linux's shrinker only tries each object's
  * lock (gem/i915_gem_shrinker.c:216-220), and frees nothing while another
  * holds it; a caller that holds it already, whose allocation reclaims,
@@ -155,6 +155,9 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
     int taken = 0, awake;
     uint8_t no_yield;
 
+    if (!sc->may_sleep) {
+        return 0;
+    }
     if (!mutex_held(&i915->gem.lock)) {
         if (!mutex_trylock(&i915->gem.lock)) {
             return 0;
