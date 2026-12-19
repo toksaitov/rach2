@@ -40,9 +40,10 @@ int swap_on(const char *path, int flags);
 
 /**
  * Take the swap area at `path` away, reading every page it holds back into
- * memory first. 0, -EINVAL when `path` is no area, -ENOMEM when memory has
- * no room for its pages, -EINTR on a signal, or -EIO when a page cannot be
- * read; on an error the area stays on. Process context; sleeps.
+ * memory first. 0, -EINVAL when `path` is no area, -ENOMEM when the commit
+ * policy refuses the area's pages before any is read, as Linux's does, or
+ * memory has no room for them, -EINTR on a signal, or -EIO when a page
+ * cannot be read; on an error the area stays on. Process context; sleeps.
  */
 int swap_off(const char *path);
 

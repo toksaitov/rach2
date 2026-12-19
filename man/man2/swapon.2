@@ -179,9 +179,13 @@ A component of
 .Fa path
 does not exist.
 .It Er ENOMEM
-The kernel has no room for the area's tables, or
-.Fn swapoff
-found no free memory for a page it must read back; the area stays on.
+The kernel has no room for the area's tables; or, for
+.Fn swapoff ,
+.Va vm.overcommit_memory
+is 2 and the memory committed would not fit under the commit limit without
+the area, which is checked before any page is read back, or no free memory
+was left for a page it must read back.
+The area stays on.
 .It Er EINTR
 A signal interrupted
 .Fn swapoff ;

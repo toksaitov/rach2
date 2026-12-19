@@ -6,7 +6,9 @@
 
 #include "swapfile.h"
 
+#include "commit.h"
 #include "kheap.h"
+#include "mm.h"
 #include "swap.h"
 #include "../block/block.h"
 #include "../fs/devfs.h"
@@ -568,6 +570,14 @@ int swap_off(const char *path)
     if (rc != 0 || index < 0) {
         mutex_unlock(&_swapon_mutex);
         return rc ? rc : -EINVAL;
+    }
+    /* Linux's swapoff asks first whether what is committed fits without the
+     * area (security_vm_enough_memory_mm), which only overcommit 2 refuses. */
+    rc = commit_check(current_proc && current_proc->mm ? &current_proc->mm->vm : NULL,
+                      swap_areas[index].usable, 0);
+    if (rc != 0) {
+        mutex_unlock(&_swapon_mutex);
+        return rc;
     }
     rc = swap_area_drain(index);
     if (rc == 0) {
