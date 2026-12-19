@@ -1,0 +1,85 @@
+Rach2's change to xfce4-panel 4.20.8: a panel that restarts lets go of
+its D-Bus name before the new panel asks for it, and runs the new panel
+in its own process.
+
+The panel spawned its new self while it still held org.xfce.Panel, and
+the new panel quits when it finds the name held. During a memory stall a
+new panel quit so, with "There is already a running instance", and the
+remote desktop was left with no panel.
+Run in place, the new panel also stays the child of the session's
+panel-keeper, which restarts a panel that dies.
+---
+--- a/panel/main.c
++++ b/panel/main.c
+@@ -39,6 +39,10 @@
+ #include <libxfce4util/libxfce4util.h>
+ #include <libxfce4windowing/libxfce4windowing.h>
+ 
++#include <errno.h>
++#include <glib-unix.h>
++#include <unistd.h>
++
+ static PanelApplication *application = NULL;
+ 
+ static gint opt_preferences = -1;
+@@ -224,6 +228,7 @@
+   gboolean succeed = FALSE;
+   gboolean remote_succeed;
+   guint i;
++  guint owner_id;
+   const gint signums[] = { SIGINT, SIGQUIT, SIGTERM, SIGABRT, SIGUSR1 };
+   const gchar *error_msg;
+ #ifdef ENABLE_X11
+@@ -344,13 +349,13 @@
+       return EXIT_FAILURE;
+     }
+ 
+-  g_bus_own_name (G_BUS_TYPE_SESSION,
+-                  PANEL_DBUS_NAME,
+-                  G_BUS_NAME_OWNER_FLAGS_NONE,
+-                  NULL,
+-                  panel_dbus_name_acquired,
+-                  panel_dbus_name_lost,
+-                  NULL, NULL);
++  owner_id = g_bus_own_name (G_BUS_TYPE_SESSION,
++                             PANEL_DBUS_NAME,
++                             G_BUS_NAME_OWNER_FLAGS_NONE,
++                             NULL,
++                             panel_dbus_name_acquired,
++                             panel_dbus_name_lost,
++                             NULL, NULL);
+ 
+   /* start dbus service */
+   dbus_service = panel_dbus_service_get ();
+@@ -402,14 +407,27 @@
+     g_object_unref (G_OBJECT (sm_client));
+ #endif
+ 
++  xfconf_shutdown ();
++
+   if (panel_dbus_service_get_restart ())
+     {
+-      /* spawn ourselfs again */
++      gchar *restart_argv[] = { argv[0], NULL };
++
++      /* release the bus name before the new panel asks for it, since a new
++       * panel that finds it held quits, and run the new panel in this
++       * process, with only the standard streams open as a spawned one would
++       * have, so that whoever waits for the panel goes on waiting for it */
++      g_bus_unown_name (owner_id);
+       g_print ("%s: %s\n\n", G_LOG_DOMAIN, _("Restarting..."));
+-      g_spawn_command_line_async (argv[0], NULL);
+-    }
++      /* GLib 2.80's, past the version the panel's build allows */
++      G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++      g_fdwalk_set_cloexec (3);
++      G_GNUC_END_IGNORE_DEPRECATIONS
++      execvp (argv[0], restart_argv);
++      g_warning ("Failed to restart the panel: %s", g_strerror (errno));
+ 
+-  xfconf_shutdown ();
++      return EXIT_FAILURE;
++    }
+ 
+   return EXIT_SUCCESS;
+ 

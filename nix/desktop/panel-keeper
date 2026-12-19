@@ -1,0 +1,57 @@
+#!/bin/sh
+#
+# panel-keeper: run Xfce's panel, and start it again when it dies, while the
+# session's compositor runs.
+#
+# Usage: panel-keeper
+#
+# xfce4-session starts it in the panel's place in every Xfce session under
+# Wayland, rach2-xfce at the machine and rdp-xfce over the remote desktop, by
+# the failsafe session of /etc/xdg/rach2-xfce's xfce4-session.xml. Under X11
+# the panel asks the session manager to restart it at once when it dies, and
+# xfce4-session does; under Wayland the panel speaks to no session manager,
+# and xfce4-session 4.20 starts it once and forgets it.
+#
+# A panel that ends by a signal, the OOM killer's SIGKILL or a fault's, or
+# with a status other than 0, such as a panel whose display went away, is
+# started again a second later if the compositor's socket is still there.
+# Status 0 is a panel that was asked to end, by `xfce4-panel --quit` or
+# SIGTERM, or that found another panel on the session's bus; it is left
+# ended, as under X11. A panel asked to restart runs its new self in its own
+# process (panel-restart.patch), which goes on being this one's child. As
+# xfce4-session counts, the panel is restarted five times at most, and the
+# count starts again once a panel has run for five minutes. The exit status
+# is the last panel's.
+
+set -u
+
+# A session without Wayland is X11's, whose session manager restarts the panel.
+case ${WAYLAND_DISPLAY:-} in
+    /*) socket=$WAYLAND_DISPLAY ;;
+    ?*) socket=${XDG_RUNTIME_DIR:-}/$WAYLAND_DISPLAY ;;
+    *) exec xfce4-panel ;;
+esac
+
+# uptime: print the seconds since boot, which a change of the clock leaves be.
+uptime()
+{
+    read -r seconds _ < /proc/uptime
+    echo "${seconds%%.*}"
+}
+
+restarts=0
+while :; do
+    started=$(uptime)
+    status=0
+    xfce4-panel || status=$?
+    [ "$status" -ne 0 ] || exit 0
+    sleep 1
+    [ -S "$socket" ] || exit "$status"
+    [ $(($(uptime) - started)) -lt 300 ] || restarts=0
+    if [ "$restarts" -ge 5 ]; then
+        echo "panel-keeper: panel ended: status $status, after $restarts restarts within five minutes of each other; not restarted" >&2
+        exit "$status"
+    fi
+    restarts=$((restarts + 1))
+    echo "panel-keeper: restarting the panel, which ended with status $status" >&2
+done

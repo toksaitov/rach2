@@ -116,7 +116,9 @@ let
         patches = (old.patches or [ ]) ++ [ ./whisker-icons.patch ];
       });
 
-  # The Wayland panel leaves the keyboard with the active window.
+  # The Wayland panel leaves the keyboard with the active window, and restarts
+  # in its own process once it has let go of its name on the bus; the patches
+  # say why.
   # Its package replaces NixOS's panel and provides the panel's library
   # to its plugins. The cache serves this build under its own name.
   xfcePanel = (pkgs.xfce4-panel.override { inherit garcon; }).overrideAttrs (old: {
@@ -124,6 +126,7 @@ let
     patches = (old.patches or [ ]) ++ [
       ./panel-keyboard.patch
       ./panel-launcher-translations.patch
+      ./panel-restart.patch
     ];
   });
   pulsePlugin = pkgs.xfce4-pulseaudio-plugin.overrideAttrs (old: {
@@ -302,6 +305,41 @@ let
   # The step of a session at the machine that puts the Wi-Fi button there.
   wifiStep = pkgs.writeShellScript "rach2-wifi-button" ''
     exec ${pkgs.runtimeShell} ${./wifi-button}
+  '';
+  # What xfce4-session starts in the panel's place in every session, which
+  # starts the panel again when it dies.
+  panelKeeper = pkgs.writeShellScript "rach2-panel-keeper" ''
+    exec ${pkgs.runtimeShell} ${./panel-keeper}
+  '';
+  # xfce4-session's settings, which replace the command of the failsafe
+  # session's Client1 under Wayland. The build fails unless that client of
+  # xfce4-session's own is the panel.
+  sessionSettings = pkgs.runCommand "rach2-xfce4-session.xml" { } ''
+    sed -n '/name="FailsafeWayland"/,/name="Client2_Command"/p' \
+        ${pkgs.xfce4-session}/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml |
+        grep -A1 'name="Client1_Command"' | grep -q 'value="xfce4-panel"'
+    cat > $out << 'EOF'
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!-- Lock Screen runs swaylock, through xflock4. A logout runs nothing
+         of Xfce's own, whose default has the session's programs killed
+         together, the compositor among them, before rach2-xfce has stopped
+         the portals. The failsafe session under Wayland, which every session
+         runs, starts the panel through panel-keeper, which starts it again
+         when it dies, as xfce4-session does under X11 alone. -->
+    <channel name="xfce4-session" version="1.0">
+      <property name="general" type="empty">
+        <property name="WaylandLogoutCommand" type="string" value="true"/>
+        <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
+      </property>
+      <property name="sessions" type="empty">
+        <property name="FailsafeWayland" type="empty">
+          <property name="Client1_Command" type="array">
+            <value type="string" value="/etc/xdg/rach2-xfce/panel-keeper"/>
+          </property>
+        </property>
+      </property>
+    </channel>
+    EOF
   '';
 
   # Labwc for the login window: one client, no menu, no key that starts a
@@ -557,19 +595,7 @@ in
               </property>
             </channel>
           '';
-          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml".text = ''
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!-- Lock Screen runs swaylock, through xflock4. A logout runs
-                 nothing of Xfce's own, whose default has the session's
-                 programs killed together, the compositor among them, before
-                 rach2-xfce has stopped the portals. -->
-            <channel name="xfce4-session" version="1.0">
-              <property name="general" type="empty">
-                <property name="WaylandLogoutCommand" type="string" value="true"/>
-                <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
-              </property>
-            </channel>
-          '';
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml".source = sessionSettings;
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-power-manager.xml".text = ''
             <?xml version="1.0" encoding="UTF-8"?>
             <!-- logind powers the machine off at a press of the power
@@ -584,6 +610,7 @@ in
           "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";
           "xdg/rach2-xfce/dark-scheme".source = darkScheme;
           "xdg/rach2-xfce/keyboard-mark".source = keyboardStep;
+          "xdg/rach2-xfce/panel-keeper".source = panelKeeper;
           "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
           # Mesa otherwise keeps each shader in a file of its own, written
           # beside its place and renamed into it. Some fifty of them at an
