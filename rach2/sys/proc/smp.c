@@ -97,6 +97,7 @@ static int32_t bkl_hold_nr = -1;     /* its entry's system call, -1 or BKL_NR_* 
  * lock. Each duration includes the entire uninterrupted hold. */
 static struct {
     uint64_t holds, cycles, span, steal_ns, gap, run, run_held, run_spin, spin, over;
+    uint64_t run_acq, run_mark; /* the run hold's take: after the lock, and its marks */
     const char *site, *longest, *run_site, *run_from;
     uint32_t vector;
     int32_t nr;
@@ -746,6 +747,8 @@ static void bkl_hold_end(struct percpu *cpu)
                 bkl_mem_max[kind].run_site = m->last;
                 bkl_mem_max[kind].run_from = m->first;
                 bkl_mem_max[kind].run_spin = cpu->bkl_spin_cycles;
+                bkl_mem_max[kind].run_acq = cpu->bkl_mark_at - cpu->bkl_since;
+                bkl_mem_max[kind].run_mark = cpu->bkl_marked - cpu->bkl_mark_at;
             }
             if (cpu->bkl_spin_tsc > bkl_mem_max[kind].spin) {
                 bkl_mem_max[kind].spin = cpu->bkl_spin_tsc;
@@ -1061,6 +1064,8 @@ void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
     stats->run_spin_us = timer_cycles_us(bkl_mem_max[kind].run_spin);
     stats->spin_us = timer_cycles_us(bkl_mem_max[kind].spin);
     stats->over = bkl_mem_max[kind].over;
+    stats->run_acq_us = timer_cycles_us(bkl_mem_max[kind].run_acq);
+    stats->run_mark_us = timer_cycles_us(bkl_mem_max[kind].run_mark);
     stats->vector = bkl_mem_max[kind].vector;
     stats->nr = stats->holds ? bkl_mem_max[kind].nr : -1;
 }
@@ -2085,8 +2090,10 @@ static void bkl_mark_hold(struct percpu *cpu)
     const struct process *p = cpu->current;
     uint32_t cmd;
     int kind;
-    int key = (int)entry_of(p, &cmd) - 1;
+    int key;
 
+    cpu->bkl_mark_at = arch_cycles();
+    key = (int)entry_of(p, &cmd) - 1;
     for (kind = 0; kind < 2; kind++) {
         struct bkl_mem_hold *m = &cpu->bkl_mem[kind];
 
@@ -2125,6 +2132,7 @@ static void bkl_mark_hold(struct percpu *cpu)
     } else if (key >= BKL_ENTRY_SYSCALLS && key < BKL_KEY_BIGCALL) {
         cpu->bkl_vector = (uint32_t)(key - BKL_ENTRY_SYSCALLS);
     }
+    cpu->bkl_marked = arch_cycles();
 }
 
 void bkl_enter(void)
