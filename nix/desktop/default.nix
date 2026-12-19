@@ -236,10 +236,16 @@ let
   # labwc's reaches 0 and turns the panel off. Print, Alt+Print and
   # Shift+Print run xfce4-screenshooter for the whole screen, the active window
   # and a region, as Xfce's keyboard shortcuts do under X11, which labwc does
-  # not read. The GNU root's own rc.xml and this one without the step down or
-  # without the screenshot keys count among the former defaults, so a home
-  # that an earlier generation gave any of them takes this one. A change of
-  # the GNU root's rc.xml lists the digest of this one in its rc.xml.former too.
+  # not read. For keyboards with no Print key, Super+Shift+S takes a region,
+  # as on Windows, and Super+Shift+3 and 4 the screen and a region, as on
+  # macOS. labwc finds a key of the remote desktop's virtual keyboard by the
+  # symbol of the layout in use alone, so S is bound by its Russian and
+  # Kyrgyz symbol too; the digits are the same in every layout the system
+  # offers. The GNU root's own rc.xml and this one without the step down,
+  # without the screenshot keys or with Print's alone count among the former
+  # defaults, so a home that an earlier generation gave any of them takes this
+  # one. A change of the GNU root's rc.xml lists the digest of this one in its
+  # rc.xml.former too.
   labwcConfig = pkgs.runCommand "rach2-xfce-labwc" { } ''
     mkdir -p $out
     sed 's|^  <desktops number="4"/>$|  <desktops number="4">\n    <names>\n      <name>1</name>\n      <name>2</name>\n      <name>3</name>\n      <name>4</name>\n    </names>\n  </desktops>|' \
@@ -249,8 +255,11 @@ let
         named.xml > bright.xml
     grep -q 'brightnessctl --min-value' bright.xml
     sed 's|^  </keyboard>$|    <keybind key="Print">\n      <action name="Execute" command="xfce4-screenshooter -f"/>\n    </keybind>\n    <keybind key="A-Print">\n      <action name="Execute" command="xfce4-screenshooter -w"/>\n    </keybind>\n    <keybind key="S-Print">\n      <action name="Execute" command="xfce4-screenshooter -r"/>\n    </keybind>\n  </keyboard>|' \
-        bright.xml > $out/rc.xml
-    grep -q 'xfce4-screenshooter -r' $out/rc.xml
+        bright.xml > print.xml
+    grep -q 'xfce4-screenshooter -r' print.xml
+    sed 's|^  </keyboard>$|    <keybind key="W-S-s">\n      <action name="Execute" command="xfce4-screenshooter -r"/>\n    </keybind>\n    <keybind key="W-S-Cyrillic_yeru">\n      <action name="Execute" command="xfce4-screenshooter -r"/>\n    </keybind>\n    <keybind key="W-S-3">\n      <action name="Execute" command="xfce4-screenshooter -f"/>\n    </keybind>\n    <keybind key="W-S-4">\n      <action name="Execute" command="xfce4-screenshooter -r"/>\n    </keybind>\n  </keyboard>|' \
+        print.xml > $out/rc.xml
+    grep -q 'key="W-S-4"' $out/rc.xml
     {
         cat ${defaults + "/labwc/rc.xml.former"}
         sum=$(sha256sum < ${defaults + "/labwc/rc.xml"})
@@ -259,6 +268,8 @@ let
         echo "''${sum%% *} the system's, with labwc's step down in brightness"
         sum=$(sha256sum < bright.xml)
         echo "''${sum%% *} the system's, with no screenshot keys"
+        sum=$(sha256sum < print.xml)
+        echo "''${sum%% *} the system's, with Print's screenshot keys alone"
     } > $out/rc.xml.former
   '';
 
