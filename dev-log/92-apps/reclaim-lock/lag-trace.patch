@@ -1,0 +1,214 @@
+diff --git a/rach2/sys/arch/x86/isr.c b/rach2/sys/arch/x86/isr.c
+index 830e62fb8..3a7a68247 100644
+--- a/rach2/sys/arch/x86/isr.c
++++ b/rach2/sys/arch/x86/isr.c
+@@ -387,7 +387,9 @@ static void _hardware_fault_handler(isr_params_t *params)
+ 
+     if (params->vector == 2) {
+         this_cpu()->in_nmi++;
+-        ours = watchdog_nmi(params);
++        ours = smp_lag_nmi((uintptr_t)FRAME_PC(params), (uintptr_t)FRAME_FP(params),
++                           (unsigned long)FRAME_FLAGS(params), FRAME_USER(params));
++        ours |= watchdog_nmi(params);
+         this_cpu()->in_nmi--;
+         if (ours) {
+             return;
+diff --git a/rach2/sys/proc/smp.c b/rach2/sys/proc/smp.c
+index 48b1a02e9..b4f9d63ad 100644
+--- a/rach2/sys/proc/smp.c
++++ b/rach2/sys/proc/smp.c
+@@ -881,6 +881,84 @@ static void sample_chain(uintptr_t out[BKL_SAMPLE_PCS], uintptr_t pc, uintptr_t
+     }
+ }
+ 
++/* TRACE 6631: a flush wait past LAG_US on one processor, with that
++ * processor's NMI sample. */
++#define LAG_US    50000u
++#define LAG_SLOTS 16u
++struct lag_record {
++    uint64_t start, sent, nmi, end;
++    uint64_t steal_sent, steal_nmi, steal_end, own_steal_start, own_steal_end;
++    uint32_t holder, cpu, pid, flags, user, spins;
++    char comm[16];
++    uintptr_t pc[BKL_SAMPLE_PCS];
++};
++static struct lag_record lag_ring[LAG_SLOTS];
++static unsigned int lag_head, lag_count;
++static struct lag_record *volatile lag_want[NR_CPUS];
++static volatile unsigned int lag_pending[NR_CPUS];
++
++static void lag_add(volatile unsigned int *p, unsigned int d)
++{
++    unsigned int o;
++
++    do {
++        o = *p;
++    } while (arch_atomic_cmpxchg(p, o, o + d) != o);
++}
++
++static struct lag_record *lag_begin(int c, uint64_t t0)
++{
++    struct lag_record *r = &lag_ring[lag_head];
++
++    lag_head = (lag_head + 1u) % LAG_SLOTS;
++    if (lag_count < LAG_SLOTS)
++        lag_count++;
++    k_memset(r, 0, sizeof(*r));
++    r->start = t0;
++    r->holder = arch_cpu_id();
++    r->cpu = (uint32_t)c;
++    r->own_steal_start = arch_cpu_steal_ns((int)r->holder);
++    r->steal_sent = arch_cpu_steal_ns(c);
++    lag_want[c] = r;
++    lag_add(&lag_pending[c], 1u);
++    k_barrier();
++    r->sent = arch_cycles();
++    platform_cpu_nmi(c);
++    return r;
++}
++
++static void lag_end(struct lag_record *r, int c, uint32_t spins)
++{
++    r->end = arch_cycles();
++    r->steal_end = arch_cpu_steal_ns(c);
++    r->own_steal_end = arch_cpu_steal_ns((int)r->holder);
++    r->spins = spins;
++    lag_want[c] = NULL;
++}
++
++int smp_lag_nmi(uintptr_t pc, uintptr_t fp, unsigned long flags, int user)
++{
++    int me = (int)arch_cpu_id();
++    struct percpu *cpu = this_cpu();
++    struct lag_record *r;
++
++    if (lag_pending[me] == 0)
++        return 0;
++    lag_add(&lag_pending[me], ~0u);
++    r = lag_want[me];
++    if (r && !r->nmi) {
++        r->nmi = arch_cycles();
++        r->steal_nmi = arch_cpu_steal_ns(me);
++        r->flags = (uint32_t)flags;
++        r->user = (uint32_t)user;
++        r->pid = cpu->current ? cpu->current->pid : 0;
++        if (cpu->current)
++            k_memcpy(r->comm, cpu->current->comm, sizeof(r->comm) - 1);
++        sample_chain(r->pc, pc, user ? 0 : fp, user || !cpu->current ? 0 : cpu->current->kernel_stack);
++    }
++    return 1;
++}
++
+ /** Keep `chain`, sampled at `now`, `held` cycles into the hold under way
+  * on processor `c`, as that hold's record in the long-hold ring: the hold's
+  * first sample takes the oldest slot, and its later ones replace it. */
+@@ -1874,6 +1952,8 @@ int32_t smp_long_show(void *data, char *buf, uint32_t cap)
+     static struct bkl_long_prof_slot prof[BKL_LONG_PROF_SLOTS];
+     static unsigned int count;
+     static uint32_t ticks, lost;
++    static struct lag_record lsnap[LAG_SLOTS];
++    static unsigned int lcount;
+     struct bkl_text t;
+     unsigned int i, j, first;
+     uint32_t flags;
+@@ -1888,6 +1968,9 @@ int32_t smp_long_show(void *data, char *buf, uint32_t cap)
+         k_memcpy(prof, bkl_long_prof, sizeof(prof));
+         ticks = bkl_long_ticks;
+         lost = bkl_long_prof_lost;
++        lcount = lag_count;
++        for (i = 0; i < lcount; i++)
++            lsnap[i] = lag_ring[(lag_head + LAG_SLOTS - lcount + i) % LAG_SLOTS];
+         kirq_restore(flags);
+     }
+     t.buf = buf;
+@@ -1958,6 +2041,49 @@ int32_t smp_long_show(void *data, char *buf, uint32_t cap)
+         }
+         text_ch(&t, '\n');
+     }
++    text_str(&t, "lag holder cpu wait_us sent_us nmi_us steal_us own_steal_us spins flags user pid comm pc[8]\n");
++    for (i = 0; i < lcount; i++) {
++        const struct lag_record *r = &lsnap[i];
++
++        text_str(&t, "lag ");
++        text_dec(&t, r->holder);
++        text_ch(&t, ' ');
++        text_dec(&t, r->cpu);
++        text_ch(&t, ' ');
++        text_dec(&t, timer_cycles_us(r->end - r->start));
++        text_ch(&t, ' ');
++        text_dec(&t, timer_cycles_us(r->sent - r->start));
++        text_ch(&t, ' ');
++        if (r->nmi)
++            text_dec(&t, timer_cycles_us(r->nmi - r->start));
++        else
++            text_ch(&t, '-');
++        text_ch(&t, ' ');
++        text_dec(&t, tick_div64(r->steal_end - r->steal_sent, 1000u, NULL));
++        text_ch(&t, ' ');
++        text_dec(&t, tick_div64(r->own_steal_end - r->own_steal_start, 1000u, NULL));
++        text_ch(&t, ' ');
++        text_dec(&t, r->spins);
++        text_ch(&t, ' ');
++        text_hex(&t, r->flags);
++        text_ch(&t, ' ');
++        text_dec(&t, r->user);
++        text_ch(&t, ' ');
++        text_dec(&t, r->pid);
++        text_ch(&t, ' ');
++        if (!r->comm[0])
++            text_ch(&t, '-');
++        for (j = 0; j < sizeof(r->comm) && r->comm[j]; j++) {
++            unsigned char ch = (unsigned char)r->comm[j];
++
++            text_ch(&t, ch > ' ' && ch <= '~' ? (char)ch : '?');
++        }
++        for (j = 0; j < BKL_SAMPLE_PCS; j++) {
++            text_ch(&t, ' ');
++            text_hex(&t, r->pc[j]);
++        }
++        text_ch(&t, '\n');
++    }
+     return (int32_t)t.len;
+ }
+ 
+@@ -1973,6 +2099,7 @@ int32_t smp_long_store(void *data, const char __user *buf, uint32_t len)
+     k_memset(bkl_long_valid, 0, sizeof(bkl_long_valid));
+     k_memset(bkl_long_prof, 0, sizeof(bkl_long_prof));
+     bkl_long_ticks = bkl_long_prof_lost = 0;
++    lag_head = lag_count = 0;
+     bkl_long_armed = 1;
+     kirq_restore(flags);
+     return (int32_t)len;
+@@ -2493,10 +2620,18 @@ static void tlb_wait(void)
+     int c;
+ 
+     for (c = 0; c < NR_CPUS; c++) {
++        uint64_t t0 = arch_cycles();
++        uint32_t n = 0;
++        struct lag_record *lr = NULL;
++
+         while (cpu_table[c].tlb_request && cpu_table[c].online) {
+             smp_service();
+             arch_relax();
++            if ((++n & 255u) == 0 && !lr && timer_cycles_us(arch_cycles() - t0) >= LAG_US)
++                lr = lag_begin(c, t0);
+         }
++        if (lr)
++            lag_end(lr, c, n);
+     }
+ }
+ 
+diff --git a/rach2/sys/proc/smp.h b/rach2/sys/proc/smp.h
+index 0fefe301d..b7d15ccbb 100644
+--- a/rach2/sys/proc/smp.h
++++ b/rach2/sys/proc/smp.h
+@@ -639,6 +639,9 @@ void smp_stop_others(void);
+  */
+ int smp_stop_nmi(void);
+ 
++/* TRACE 6631 */
++int smp_lag_nmi(uintptr_t pc, uintptr_t fp, unsigned long flags, int user);
++
+ /** Make the boot processor's idle task and start the others the firmware
+  * lists, as many as `maxcpus=` allows, the boot one counted; a panic when
+  * the heap has no room for the boot processor's idle task. A processor

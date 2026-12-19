@@ -17,17 +17,19 @@ HOST is the Lenovo's address on the LAN; the chat's tunnel on port 3391 and tail
 | `-c CASES` | the cases to run, in this order | `1,2,3,4,5` |
 | `-w SECONDS` | case 1's length | 1800 |
 | `-n ROUNDS` | case 3's rounds | 3 |
-| `-u OWNER` | the account whose programs case 1 runs | the account numbered 1000 |
+| `-s SHARE` | the percent of case 2's stall that is files, less when the volume lacks room | 50 |
+| `-u OWNER` | the account whose programs case 1 runs and whose sessions stop the run; `-` for none | the account numbered 1000 |
 | `-U PROJECT`, `-D SOLUTION`, `-L PROJECT` | Unity's project, Rider's solution and CLion's project | `~OWNER/Ball`; what Rider and CLion open by themselves |
 | `-A ACCOUNT` | the remote desktop's account | `test` |
 | `-R FILE` | the password of ACCOUNT, enrolled already | a random one, enrolled for the run and revoked after |
 | `-P RDP-PROBE` | the remote desktop's client | built by `nix-build tools/lenovo/memaccept` |
 | `-F SECONDS` | the longest wait for a new picture | 5 |
 | `-x PROBES` | probes left out, as `ping,rdp` | none |
+| `-d BASE` | the directory under which the run makes its own, `memaccept-TIME` | `/data/trial` |
 | `-p PORT`, `-k KEY` | root's SSH port and key on HOST | 22, `tools/flow/machine_key.sh`'s |
 | `-o OUT` | the run's records | `build/runs/memaccept-TIME` |
 
-Nobody types anything during the run. It asks for no password, licence or key, opens the owner's projects only to read them as the programs do, creates nothing outside its directory under `/data/trial`, and stops at once when the owner connects to the machine, at the machine or remotely, or when a program shows a window that asks for a sign-in, a password, a licence or terms. Its directory is removed on every exit path; `OUT/target` keeps a copy.
+Nobody types anything during the run. It asks for no password, licence or key, opens the owner's projects only to read them as the programs do, creates nothing outside its directory under BASE, and stops at once when the owner connects to the machine, at the machine or remotely, or when a program shows a window that asks for a sign-in, a password, a licence or terms. Its directory is removed on every exit path; `OUT/target` keeps a copy.
 
 Off the Lenovo, `guest.sh` gives cases 2 to 5 a QEMU guest of the tree's kernel, or of the kernel `KERNEL` names, and os-real's image, with a 1 GiB ext2 volume at `/data` and a swap partition, here of 1 GiB in a guest of 1 GiB; `reboot` boots the guest again on the same disk for case 4's last part, and `check` powers it off and checks the volume with `e2fsck -fn`:
 
@@ -42,6 +44,15 @@ Off the Lenovo, `guest.sh` gives cases 2 to 5 a QEMU guest of the tree's kernel,
     sh tools/lenovo/memaccept/guest.sh down build/tmp/guest
 
 `ARCH=i686` before `guest.sh` boots the i686 build. QEMU's user network passes no ping and os-real has no remote desktop, hence `-x ping,rdp`; it has no desktop either, so case 1 cannot run there. Cases 2 to 4 take about 4 minutes under KVM: case 2 about 2, case 3's three rounds about 90 s and case 4 under a minute.
+
+On a Linux beside Rach2, such as the Lenovo's Debian, the same run gives the reference for Rach2's figures. That system has no owner's account and no remote desktop, so it runs with `-u -` and `-x rdp`, and `-d` puts the run's directory on its own volume. With `-u -`, case 1 runs its loads alone, the 2 GiB tmpfs and the 4 GiB cycler, from the start for SECONDS, and every new session at a seat, and every new remote one of an account other than root, counts as the owner's. Setup names the kernel, `rach2` or `linux`. Linux's kills are read from its own lines, but case 2's reason `stall` and case 5's `mem_lock` are Rach2's alone, so on Linux those cases fail by design and their figures are the reference. Case 4's last part there is `e2fsck -fn` of the volume once no system has it mounted, as the table's last line says.
+
+Off the Lenovo, `debian.sh` gives the same a Debian 13 guest: an overlay of the graphics tests' prepared image, which `sh tests/graphics/debian-ref/debian-ref.sh prepare` makes, with Debian's kernel and settings, and a second disk as its swap partition, here of 4 GiB in a guest of 4 GiB:
+
+    sh tools/lenovo/memaccept/debian.sh up build/tmp/debian 4096 4096
+    sh tools/lenovo/memaccept/accept.sh run -x ping,rdp -u - -d /var/tmp -w 120 \
+        -k build/tmp/debian/key -p 2223 -o build/tmp/memaccept-debian 127.0.0.1
+    sh tools/lenovo/memaccept/debian.sh down build/tmp/debian
 
 ## Results
 
@@ -87,6 +98,18 @@ Cases 2 to 4 then ran twice on each architecture at the milestone head fc13754a3
 
 On both, `e2fsck -fn` found `/data` clean after each next boot, and `dumpe2fs -h` read its state as clean with no error count.
 
+Every case ran on 20 December under KVM on the testing host against `debian.sh`'s guest of 4 GiB with a 4 GiB swap disk: Debian 13's kernel 6.12.115+deb13.1, the Lenovo's Debian's, with Debian's settings, swappiness 60, page-cluster 3, watermark_scale_factor 10, zswap off and no killer in user space, and the scripts of task 6630 under `-u - -d /var/tmp -w 120`. These are Linux's figures, not a proof of Rach2.
+
+| Case | Debian 13 |
+|---|---|
+| 1 workload, the loads alone | PASS: no kill, the tmpfs read back whole, 10 sweeps of the cycler, at most 2.5 GiB in swap; PSI full 22.9 s of 135 s |
+| 2 stall | FAIL, as Linux has no stall rule: no kill in 90 s of 5881 MiB, half of it files, beside 4 GiB of free swap; PSI full 19.5 s of 154 s. The load that makes progress: no death |
+| 3 exhaust | PASS on the machine: the runaway alone killed in each round, at 7680 MiB, by `Out of memory: Killed process`; FAIL from the host: 2 of 24 SSH probes timed out in the banner exchange, at 10 s |
+| 4 data | PASS: 313,600 pages checked three times, none bad; swapoff left no area and SwapTotal 0 |
+| 5 lock | FAIL, as Linux has no `mem_lock`: since the boot, PSI full 65.8 s of 416 s |
+
+A login of `gfx` over SSH during a second run's case 1 counted as the owner's: the case stopped, the run exited 3, and `clean` removed its directory. The swap disk read `LABEL="swap" TYPE="swap"` after `swapoff`. Without a display device the guest reset in GRUB's graphical terminal before its kernel started, hence `debian.sh`'s VGA device.
+
 What the cases found in the kernel:
 
 * Case 4 ran the guest out of frames with 780 MB of swap free and no OOM kill; the holder at `oom_score_adj` 1000 lived. The buffer cache then refused ext2 a buffer for a bitmap block. A refused read set the volume's error bit (`ext2: bitmap block 196608 cannot be read`), and the batch drain passed the refusal to `ext2_writeback_error` as -EIO, which made the mount read-only with no log line. Task 6615's comments on GitHub hold the trace and the steps that repeat it; case 4 in this guest repeated it in both of its runs. Task 6617 fixed it: at 59c7406a0 and bfca5084f neither architecture's `/data` went read-only.
@@ -102,12 +125,13 @@ What the cases found in the kernel:
 * `accept.sh` runs on the Mac and calls `target.sh` once for each case over SSH, so that a case's verdict reaches the Mac on its standard output even when the machine's disk takes no more writes. `target.sh` is copied with `memload.c`, which its setup builds with the machine's compiler, and the runners of case 1's programs: `nix/apps/rider/desktop.sh`, `nix/apps/rider/xtest.py` and `nix/apps/unity/editor.sh`.
 * The probes run beside every case. Ping sends five a second, and a gap is the time between two replies, taken from ping's own clock. SSH opens a new connection every 2 s and runs `true`, timed from the connect to the command's end. The remote desktop shows a clock of seconds in a terminal of the account's Xfce session, which `target.sh clock` starts there, and connects anew every minute through `rdp-probe`; a connection that shows no first picture within 30 s, or then no new picture within `-F` seconds, until its 55th second, counts as dropped. A clock that changes every second makes every picture new.
 * Every program the run starts writes 0 to its `oom_score_adj` first, since the shell that sshd starts inherits its -1000: a protected sshd must not protect the load.
-* The kernel's log is the record of kills. Each case copies `/dev/kmsg` to its own file from its start (`memload kmsg`) and writes markers into the log, `memaccept: case N: begin` and the load's `memaccept: load: touching`, so that a case reads its events and the kernel's on one clock. Before it reads the kills of a load or a round, it writes a closing marker and waits until its copy holds it, and with it every record the kernel logged before. A kill is a line with `killed pid N` and the process's name in parentheses; a bad-access kill, `fault: killing pid`, fails every case, since a refused allocation must never end a process that way.
+* The kernel's log is the record of kills. Each case copies `/dev/kmsg` to its own file from its start (`memload kmsg`, whose pages are locked, since a read into a buffer the kernel cannot bring back fails with EFAULT and drops its record) and writes markers into the log, `memaccept: case N: begin` and the load's `memaccept: load: touching`, so that a case reads its events and the kernel's on one clock. Before it reads the kills of a load or a round, it writes a closing marker and waits until its copy holds it, and with it every record the kernel logged before. A kill is a line with `killed pid N`, or Linux's `Killed process N`, and the process's name in parentheses; a bad-access kill, `fault: killing pid`, fails every case, since a refused allocation must never end a process that way.
 * Case 1 runs Unity's editor by `editor.sh`, Rider and CLion by `desktop.sh -r` and Steam by `desktop.sh`, each in the owner's account on a headless desktop drawn on the GPU, and checks for windows that ask for what nobody types every 30 s. From the half on it adds a tmpfs of 2 GiB, filled, and a cycler of 4 GiB that sweeps its pages in order, the order that defeats an LRU. It passes when every program lasts to the end, the kernel kills nothing, swap is used and the tmpfs reads back whole, and the probes keep to their bounds: no ping gap over 1 s, every SSH probe within 3 s, no remote desktop connection dropped.
 * Case 2's stall is memload's load: four workers at `oom_score_adj` 500, the work a desktop gives up first, that together take 1.5 times memory, at most memory and half the free swap, half of it a file each writes and maps read-only from the run's directory, less when the volume has under twice that free, and the rest anonymous, and then read and write a random page of each by turns. The working set does not fit, swap has room to spare, and the kernel must end one worker, alone, with the reason `stall`, 20 to 40 s after the touches begin. The load that makes progress is four workers at 500 that write 1.25 times memory, each page once and evenly over 60 s, and read none of it back, as the progress row of `tests/musl/stallkillmusl.c` does: reclaim writes it out as it comes, and the stall rule, which needs the working set read back, must leave it alone. It must run with no kill and every worker writing pages in every 5 s. A load that touches hot pages at random within memory is no such load in the guest: its working set is read back while reclaim takes the cold pages, and the kernel counts it a stall. It follows the shape of the stall load of `tests/kvm` ([its Readme](../../../tests/kvm/Readme.md)), programs that map their files and hold a heap beside a disposable holder, but not its program, which reads its parts from the boot line, runs from fixed paths and drives QEMU's devices.
 * Case 3 starts a runaway at `oom_score_adj` 0 that takes 16 MiB of random bytes at a time until the kernel ends it, ROUNDS times in one boot, with a watchdog that ends a round after 300 s without progress. Each round passes when the runaway dies of SIGKILL, every kill the kernel logs names it, `oom_kill` counts it, and sshd, rdpd, journald and tailscaled keep their processes. The case fails on the Mac when an SSH probe over its time failed.
 * Case 4 writes pages of five kinds, anonymous, shared anonymous, memfd, tmpfs and System V, a sixteenth of memory each, in a checker at -1000, and pushes them to swap with a balloon at 1000 that takes 0.9 of memory. Each page holds a pattern its number and version give, a quarter of them one word repeated, a quarter text and half random, so that zswap stores some, refuses others and swap writes them to the disk. Twice the pages are pushed out and checked, and written again; then `swapoff` takes every area away, which must leave no area, no zswap entry and every page intact, and `swapon` puts the areas back with their priorities. The volume at `/data` must mount with no fault at the next boot, which `after` reads from that boot's log: the trial does not check an unmounted `/data` from its own boot.
 * Case 5 reads `/sys/kernel/debug/mem_lock`, whose rows `reclaim` and `swap` give the longest hold of the big lock that included reclaim or swap since the boot, and needs each to have been measured and to be at most 16 ms. The holds read 0 without a calibrated invariant TSC, which `guest.sh` gives its guest under KVM.
+* Each case's figures end with what the kernel counted over the case, `kernel: over N s`, from two readings, at its begin and at its verdict: memory's some and full stall time from `/proc/pressure/memory`, and `/proc/vmstat`'s scans and steals by kswapd and by direct reclaim, direct reclaim's stalls (Linux's `allocstall_*` summed), refaults, pages swapped in and out, zswap's, and OOM kills. Case 5's are those since the boot, and setup prints the same. Rach2 and Linux keep these counts by the same names, so the two systems' cases read side by side; a count a kernel lacks is left out.
 * A case that finds the run's file system read-only fails and says so, and one that finds it so at its start runs nothing, since it could keep no record.
 * A case stops within 5 s of losing its SSH session, the parent it started under, and ends the run's memload processes; `clean` ends a case that still runs before it removes the directory. Without this, a case whose connection dropped went on after the run, holding memory and switching swap off and on.
 
@@ -120,7 +144,8 @@ What the cases found in the kernel:
 * Case 5 needs task 6613's `/sys/kernel/debug/mem_lock`, and fails without it.
 * The ping and remote desktop probes have not run against the Lenovo. The remote desktop probe ran against a local `rdpd` on Linux; the Mac's ping, which takes `--apple-time`, has not run at all.
 * In the guest, os-real's init supervises no service and its dropbear, which runs as `dropbearmulti` from the login shell, is not protected, so case 3 watches no service there.
+* `after` reads Rach2's ext2 alone. Linux logs no check of a volume at its mount that it could read, so on Linux case 4's last part is `e2fsck -fn` by hand.
 
 ## Tests
 
-The proof of a change is the guest's run of cases 2 to 5 under Use, which needs no Lenovo.
+The proof of a change is the guest's run of cases 2 to 5 under Use, which needs no Lenovo, and of a change to what Linux runs, a run of every case against `debian.sh`'s guest.
