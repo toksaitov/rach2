@@ -291,6 +291,19 @@ uint32_t sock_tstamp_put(uint8_t bits, int64_t sec, int32_t nsec, int *type, uin
 int32_t socket_gettstamp(const struct socket *sock, uint32_t request, uintptr_t arg, int *handled);
 
 /**
+ * The queue requests of the AF_INET, AF_INET6 or AF_PACKET socket `sock`,
+ * as Linux's tcp_ioctl and udp_ioctl answer them: FIONREAD, which is
+ * SIOCINQ, the bytes a read would take now, for a datagram socket the
+ * length of the next datagram; TIOCOUTQ, which is SIOCOUTQ, the bytes sent
+ * and not yet acknowledged; and on a stream SIOCOUTQNSD, those not yet
+ * sent, and SIOCATMARK, whether the next byte is urgent data. Each writes
+ * an int at `arg`. Sets `*handled` for those requests and clears it
+ * otherwise, and for any socket of another family. Returns 0, -EINVAL on a
+ * listener or -EFAULT.
+ */
+int32_t socket_queue_ioctl(struct socket *sock, uint32_t request, uintptr_t arg, int *handled);
+
+/**
  * Return `rc`, the result of a send on a TCP stream, after posting SIGPIPE
  * to the calling thread when it is -EPIPE and `post` is set, as Linux's
  * sk_stream_error does for send, sendmsg, write and sendfile: `post` is

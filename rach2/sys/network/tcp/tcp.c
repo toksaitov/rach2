@@ -3790,6 +3790,33 @@ int tcp_is_connected(struct socket *sock)
     return tcb->state >= TCP_ESTABLISHED;
 }
 
+int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
+{
+    uint32_t flags = net_lock(), n = 0;
+    struct tcb *tcb = sock->tcb;
+    int fin;
+
+    if (sock->listening || (tcb && tcb->state == TCP_LISTEN)) {
+        net_unlock(flags);
+        return -EINVAL;
+    }
+    if (tcb && tcb->state != TCP_SYN_SENT && tcb->state != TCP_SYN_RCVD) {
+        if (which == TCP_QUEUE_IN) {
+            n = tcb->recv_buf ? tcb->recv_tail - tcb->recv_head : 0;
+        } else if (tcb->state != TCP_CLOSED && tcb->state != TCP_TIME_WAIT) {
+            /* A FIN is sent and unacknowledged in these three states. */
+            fin = tcb->state == TCP_FIN_WAIT_1 || tcb->state == TCP_CLOSING ||
+                  tcb->state == TCP_LAST_ACK;
+            n = which == TCP_QUEUE_OUT
+                    ? tcb->send_tail - tcb->send_ack + (uint32_t)(tcb->fin_pending || fin)
+                    : tcb->send_tail - tcb->send_head + (uint32_t)(tcb->fin_pending != 0);
+        }
+    }
+    net_unlock(flags);
+    *out = n;
+    return 0;
+}
+
 /**
  * A segment received sets `rcv_wnd` again, so the peer learns of a window
  * that shrank. A window grows when the reader moves `recv_head` in a system
