@@ -1251,7 +1251,11 @@ void mem_tick(void)
  * read first. While an earlier victim's pages are still to come back, the
  * choice waits for them (`mem_oom_dying_in`). A victim, or none that may be
  * ended, starts the rule's time again, so that the next waits for another
- * STALL_TICKS.
+ * STALL_TICKS. With the free count at the high watermark or above, the
+ * shortage the rule read is over, and no victim is chosen; the rule stays
+ * held for the next reading to judge, as systemd-oomd ends no unit whose
+ * memory nothing reclaims: the averages hold a stall for some seconds after
+ * its end, and the loads that brought it may have ended already.
  */
 static void stall_act(void)
 {
@@ -1259,6 +1263,9 @@ static void stall_act(void)
 
     if (taken) {
         bkl_enter();
+    }
+    if (stall_due && frame_free_count() >= wmark_high) {
+        stall_due = 0;
     }
     if (stall_due && !mem_oom_dying_in(NULL, NULL)) {
         klog(KLOG_WARN, "memory",
