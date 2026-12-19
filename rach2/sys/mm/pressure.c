@@ -981,7 +981,11 @@ static void short_note(size_t free)
  * frame keeps the rule's time but does not start it, which a load that
  * spends the reserve as it fills memory would otherwise do before any of
  * the working set is thrown out. A victim due wakes kswapd, whatever its
- * failures, to end it (`stall_act`).
+ * failures, to end it (`stall_act`). A victim chosen for the machine's
+ * shortage for any reason starts the rule's time again (`oom_kill`): the
+ * averages hold for some seconds the stall its end relieved, and the rule
+ * ended a second program a few seconds after reclaim's victim of no
+ * progress.
  */
 static void stall_note(size_t free)
 {
@@ -1512,6 +1516,11 @@ static void oom_kill(const process_t *victim, int reason)
     oom_spaces = mm;
     oom_kills++;
     oom_kills_by[reason]++;
+    if (reason != OOM_MEMORY_MAX) {
+        /* The stall rule's time starts again (`stall_note`). */
+        stall_held = 0;
+        stall_due = 0;
+    }
     info.code = SI_KERNEL;
     klog(KLOG_WARN, "memory",
          "oom: killed pid %d (%s), reason %s, %lu kib resident, %lu kib swapped, "
