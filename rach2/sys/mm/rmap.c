@@ -34,10 +34,6 @@
  * often is in use and is left. */
 #define RMAP_UNMAP_MOST 32u
 
-/* The x86 accessed bit, which the processor sets in an entry it reaches
- * the page through: the same bit on i686 and x86-64. */
-#define RMAP_ACCESSED ((pte_t)0x020u)
-
 /* One mapping: the entry of `dir` at `va`. */
 struct rmap_rec {
     struct page_dir *dir;
@@ -377,10 +373,10 @@ static int young_one(struct mm *mm, void *arg)
         pte_t leaf = mmu_user_huge(dir, yg->va);
 
         if (leaf) {
-            if (leaf & RMAP_ACCESSED) {
+            if (leaf & PTE_ACCESSED) {
                 yg->referenced++;
                 if (spin_trylock(&mm->ptl)) {
-                    mmu_user_huge_change(dir, yg->va, RMAP_ACCESSED, 0);
+                    mmu_user_huge_change(dir, yg->va, PTE_ACCESSED, 0);
                     spin_unlock(&mm->ptl);
                 }
             }
@@ -388,9 +384,9 @@ static int young_one(struct mm *mm, void *arg)
         }
     }
 #endif
-    while (PTE_MAPPED(old) && PTE_ADDR(old) == yg->phys && (old & RMAP_ACCESSED)) {
+    while (PTE_MAPPED(old) && PTE_ADDR(old) == yg->phys && (old & PTE_ACCESSED)) {
         pte_t was = (pte_t)arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old,
-                                                   (uintptr_t)(old & ~RMAP_ACCESSED));
+                                                   (uintptr_t)(old & ~PTE_ACCESSED));
 
         if (was == old) {
             yg->referenced++;
