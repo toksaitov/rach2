@@ -37,6 +37,7 @@ struct page_dir;
 #define IDLE_POLL_CHECK_US 10u /* between two looks for a device's or timer's interrupt */
 
 struct bkl_mem_hold {
+    const char *first;   /* first named scope, or NULL if none ran */
     const char *last;    /* last named scope, or NULL if none ran */
     const char *active;  /* scope under way, NULL outside memory work */
     const char *longest; /* longest uninterrupted interval's scope */

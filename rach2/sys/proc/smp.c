@@ -97,7 +97,7 @@ static int32_t bkl_hold_nr = -1;     /* its entry's system call, -1 or BKL_NR_* 
  * lock. Each duration includes the entire uninterrupted hold. */
 static struct {
     uint64_t holds, cycles, span, steal_ns, gap, run, run_held;
-    const char *site, *longest, *run_site;
+    const char *site, *longest, *run_site, *run_from;
     uint32_t vector;
     int32_t nr;
 } bkl_mem_max[2];
@@ -739,6 +739,7 @@ static void bkl_hold_end(struct percpu *cpu)
                 bkl_mem_max[kind].run = m->inside < run ? m->inside : run;
                 bkl_mem_max[kind].run_held = held;
                 bkl_mem_max[kind].run_site = m->last;
+                bkl_mem_max[kind].run_from = m->first;
             }
             if (held > bkl_mem_max[kind].cycles) {
                 uint64_t gap = now - cpu->bkl_tick_seen;
@@ -974,6 +975,9 @@ const char *bkl_mem_scope(int kind, const char *site)
             m->active = site;
         }
         if (site) {
+            if (!m->last) {
+                m->first = site;
+            }
             m->last = site;
             run_base(cpu);
         }
@@ -1006,6 +1010,7 @@ void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
     stats->run_us = timer_cycles_us(bkl_mem_max[kind].run);
     stats->run_held_us = timer_cycles_us(bkl_mem_max[kind].run_held);
     stats->run_site = bkl_mem_max[kind].run_site;
+    stats->run_from = bkl_mem_max[kind].run_from;
     stats->vector = bkl_mem_max[kind].vector;
     stats->nr = stats->holds ? bkl_mem_max[kind].nr : -1;
 }
@@ -2035,7 +2040,7 @@ static void bkl_mark_hold(struct percpu *cpu)
     for (kind = 0; kind < 2; kind++) {
         struct bkl_mem_hold *m = &cpu->bkl_mem[kind];
 
-        m->last = m->active = p ? p->bkl_mem_site[kind] : NULL;
+        m->first = m->last = m->active = p ? p->bkl_mem_site[kind] : NULL;
         m->longest = NULL;
         m->since = cpu->bkl_since;
         m->span = 0;

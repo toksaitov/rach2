@@ -183,6 +183,7 @@ struct bkl_mem_stats {
     uint64_t run_us;      /* the most a hold ran in the work, by `hold_run` */
     uint64_t run_held_us; /* that hold's whole length */
     const char *run_site; /* and its last named site */
+    const char *run_from; /* and its first */
     const char *site, *longest;
     uint32_t vector;
     int32_t nr;
