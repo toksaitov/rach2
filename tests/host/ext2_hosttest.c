@@ -489,6 +489,19 @@ void sched_service_point(void)
     }
 }
 
+/* A refusal row gives the heap pages back at the first reclaim. */
+extern long kheap_host_pages_left;
+static int pressure_grant, pressure_reclaims;
+
+/** The pressure row's reclaim makes the next allocation possible. */
+void mem_balance(void)
+{
+    if (pressure_grant && kheap_host_pages_left == 0) {
+        pressure_reclaims++;
+        kheap_host_pages_left = -1;
+    }
+}
+
 /** The service point, as the kernel's with interrupts on: the code under
  * test runs with them on here. */
 void sched_give_way(void)
@@ -4720,7 +4733,77 @@ static uint64_t node_table_lba(void *node, uint32_t *slot)
  * allocations it grants before it fails, -1 for no limit
  * (compat/kheap_host.c). */
 extern unsigned long kheap_host_largest;
-extern long kheap_host_pages_left;
+
+/** Empty the clean cache, then refuse the next allocation until reclaim
+ * runs. The batch's private images are independent of the buffer cache. */
+static void pressure_refuse(void)
+{
+    uint32_t written;
+
+    check(bcache_sync(&dev) == 0, "the cache's existing writes reach the disk");
+    bcache_shrink(bcache_resident(), 0, &written);
+    check(bcache_resident() == 0, "no buffer is available for the next miss");
+    kheap_host_pages_left = 0;
+}
+
+/** Force the cache's buffer allocation to fail during a batch drain.
+ * Reclaim ends the refusal; the data and metadata must reach the disk and
+ * the volume must pass e2fsck after unmount. */
+static void pressure_writeback_row(void)
+{
+    static unsigned char data[8192];
+    struct ext2_mount *em;
+    struct ext2_node *n;
+    void *handle = 0;
+    uint8_t state[2];
+    int rc;
+
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    rw_flags = 0;
+    if ((rc = mount_rw()) != 0) {
+        check(0, "the pressure volume mounts writable");
+        rw_flags = VFS_MS_DIRSYNC;
+        return;
+    }
+    em = ext2_em_of(&mnt);
+    n = make_file(mnt.root, "pressure", &rc);
+    memset(data, 0x6b, sizeof(data));
+    if (!n || OPS->open(&mnt, n, 2, &handle) != 0) {
+        check(0, "the pressure file opens");
+        goto out;
+    }
+    check(OPS->write(&mnt, handle, data, sizeof(data), 0) == sizeof(data) && ext2_batch_pending(em),
+          "two data blocks wait in the batch");
+    pressure_grant = 1;
+    pressure_reclaims = 0;
+    pressure_refuse();
+    check(ext2_writeback_drain(em) == 0 && pressure_reclaims == 1 && !ext2_batch_pending(em),
+          "a refused blank buffer is retried during a drain");
+    kheap_host_pages_left = -1;
+    pressure_grant = 0;
+    check(!(mnt.flags & VFS_MS_RDONLY) && !mnt.write_error && !(em->state & EXT2_ERROR_FS),
+          "the resource refusal is no file-system error");
+    check(OPS->fsync(&mnt, handle) == 0, "the file syncs after the refusal");
+out:
+    if (handle) {
+        OPS->release(&mnt, handle);
+    }
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    check(unmount_rw() == 0 && e2fsck_clean(wimg) &&
+              host_read(wimg, state, sizeof(state), 1024 + 58) == sizeof(state) &&
+              ext2_le16(state) == EXT2_VALID_FS,
+          "e2fsck finds a clean volume with no error bit");
+    rc = mount_rw();
+    check(rc == 0 && file_is("/pressure", data, sizeof(data)),
+          "both blocks read back after remount");
+    if (rc == 0) {
+        check(unmount_rw() == 0, "the pressure volume unmounts again");
+    }
+    rw_flags = VFS_MS_DIRSYNC;
+}
 
 /**
  * Mount read-write under a heap that grants no allocation longer than a
@@ -4826,6 +4909,7 @@ static void batch_rows(void)
     unlocked_reader_row();
     held_block_row();
     drain_victims_row();
+    pressure_writeback_row();
     overlap_punch_row();
     lock_rows();
 }
@@ -11101,6 +11185,7 @@ static const struct {
     {"--dir-scale-only", dir_hint_scale_row},
     {"--times-only", time_rows},
     {"--cache-partial-only", cache_partial_row},
+    {"--pressure-only", pressure_writeback_row},
     {"--xattr-only", xattr_rows},
     {"--acl-only", acl_rows},
     {"--dirty-only", dirty_rows},
