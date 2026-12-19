@@ -998,18 +998,28 @@ static void kswapd_wake(void)
     wq_wake_all(&kswapd_wq);
 }
 
-/** One direct batch, with kswapd woken to write back. */
-uint32_t mem_reclaim(void)
+/** One direct batch, below the high watermark or below `frames` above the
+ * reserve when that is more, with kswapd woken to write back; a batch that
+ * gave nothing, or left the free count below min, waits for its progress. */
+uint32_t mem_reclaim_room(size_t frames)
 {
+    size_t room;
     uint32_t got;
 
     wmark_ready();
     kswapd_wake();
-    got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
+    room = mem_reserve_frames() + frames;
+    got = reclaim_to(room < wmark_high ? wmark_high : room, RECLAIM_BATCH, DIRECT_SCAN, 0);
     if (got == 0 || frame_free_count() < wmark_min) {
         reclaim_throttle(THROTTLE_WRITEBACK_TICKS, 1);
     }
     return got;
+}
+
+/** One direct batch below the high watermark (`mem_reclaim_room`). */
+uint32_t mem_reclaim(void)
+{
+    return mem_reclaim_room(0);
 }
 
 /** The caller holds the big lock and is marked as reclaiming, as in
