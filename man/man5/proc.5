@@ -564,7 +564,11 @@ background thread instead of reclaiming; pgscan_anon, pgscan_file,
 pgsteal_anon and pgsteal_file, the pages the scans of the inactive lists
 looked at and freed, of each kind; pageoutrun, the background thread's
 turns; oom_kill, the processes the kernel has chosen to end when memory
-ran out; and unevictable_pgs_culled and unevictable_pgs_rescued, the pages
+ran out; oom_kill_stall, oom_kill_no_progress, oom_kill_out_of_memory and
+oom_kill_memory_max, which Linux does not have, those of them chosen for a
+sustained stall, for reclaim that made no progress, for a fault that found
+no memory left and for a group's memory.max; oom_refused, the allocations
+refused when no process could be ended; and unevictable_pgs_culled and unevictable_pgs_rescued, the pages
 put on the unevictable list and taken back off it, since boot; then the
 events of transparent huge pages the kernel counts:
 thp_fault_alloc, thp_fault_fallback, thp_collapse_alloc,
