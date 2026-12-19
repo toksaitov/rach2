@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 19, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -531,15 +531,22 @@ reads it to find the disks
 .Fl l
 lists.
 .It Pa /proc/vmstat
-Linux's names and values of the counters the kernel keeps: nr_free_pages,
+Linux's names and values of the counters the kernel keeps: nr_free_pages;
+nr_inactive_anon, nr_active_anon, nr_inactive_file, nr_active_file and
+nr_unevictable, the pages on each of the page lists;
 nr_file_pages, the pages of the page and buffer caches, pgpgin and pgpgout,
 the kibibytes read from and written to the whole disks since boot,
 nr_anon_transparent_hugepages, the transparent huge pages mapped, each
 once however many processes map it, the huge zero page aside, and pswpin and pswpout, 0, since nothing is
-swapped; pgsteal_direct, the frames reclaim has taken back from the
-caches and the drivers for the processes that needed them, and oom_kill,
-the processes the kernel has chosen to end when memory ran out, since
-boot; then the events of transparent huge pages the kernel counts:
+swapped; pgactivate and pgdeactivate, the pages the scans of the page lists
+moved to an active list and to an inactive one, and pgrefill, the pages the
+scans of the active lists looked at; pgsteal_direct, the frames reclaim has
+taken back from the caches and the drivers for the processes that needed
+them; pgscan_anon, pgscan_file, pgsteal_anon and pgsteal_file, the pages the
+scans of the inactive lists looked at and freed, of each kind; oom_kill,
+the processes the kernel has chosen to end when memory ran out; and
+unevictable_pgs_culled and unevictable_pgs_rescued, the pages put on the
+unevictable list and taken back off it, since boot; then the events of transparent huge pages the kernel counts:
 thp_fault_alloc, thp_fault_fallback, thp_collapse_alloc,
 thp_collapse_alloc_failed, thp_split_page, thp_underused_split_page,
 thp_split_pmd, thp_zero_page_alloc and thp_zero_page_alloc_failed.
@@ -831,6 +838,18 @@ is free memory plus both caches and
 is
 .Ql 0 kB ,
 since nothing is swapped.
+.Li Active ,
+.Li Inactive ,
+.Li Active(anon) ,
+.Li Inactive(anon) ,
+.Li Active(file) ,
+.Li Inactive(file)
+and
+.Li Unevictable
+give the memory on the kernel's page lists, which reclaim ages by the
+accessed bits of every mapping of a page, as Linux's are: a user page is
+anonymous or of a file, active or inactive, and a page of a locked region
+that reclaim met is unevictable.
 These values have the suffix
 .Ql kB
 and are in kibibytes.
@@ -841,6 +860,16 @@ is the number of bytes in use within it.
 .Li RcuPending
 is the number of read-copy update callbacks queued or running across all
 processors, sampled before the heap counts and printed without a unit.
+.Li RmapRecords
+is the number of records of the reverse map, one for each user page-table
+entry that maps a page on the lists;
+.Li RmapLost
+the mappings since boot that no record could be had for, whose pages reclaim
+keeps; and
+.Li RmapStale
+the records a scan found naming an entry that no longer maps the page, which
+should stay 0.
+All three are printed without a unit.
 .Li LowTotal
 and
 .Li LowFree
@@ -3131,8 +3160,7 @@ Linux's
 .Ql mapmax=
 and
 .Ql active=
-are not written, since the kernel counts no mappings of a page and keeps
-no active list.
+are not written.
 The file needs what
 .Pa maps
 needs.
