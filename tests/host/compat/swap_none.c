@@ -1,9 +1,11 @@
-/* Swap for a host test (mm/swap.h, mm/swapfile.h) that has no swap area:
- * no entry ever names a slot, no slot is taken, and swapon is refused. */
+/* Swap for a host test (mm/swap.h, mm/swapfile.h, mm/zswap.h) that has no
+ * swap area: no entry ever names a slot, no slot is taken, swapon is
+ * refused, and zswap's pool holds nothing. */
 #include "../../../rach2/sys/lib/kerrno.h"
 #include "../../../rach2/sys/mm/rmap.h"
 #include "../../../rach2/sys/mm/swap.h"
 #include "../../../rach2/sys/mm/swapfile.h"
+#include "../../../rach2/sys/mm/zswap.h"
 
 int vm_swappiness = 60;
 int vm_page_cluster;
@@ -155,6 +157,14 @@ int swap_area_row(int i, struct swap_row *row)
 void swap_counts(struct swap_counts *c)
 {
     struct swap_counts none = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    *c = none;
+}
+
+/** zswap's counts: all 0. */
+void zswap_counts(struct zswap_counts *c)
+{
+    static const struct zswap_counts none;
 
     *c = none;
 }

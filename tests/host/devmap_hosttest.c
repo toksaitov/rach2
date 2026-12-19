@@ -672,6 +672,12 @@ int mem_may_take(int user_page)
     return 1;
 }
 
+/** 0: no watermark, so the free count is never under it. */
+size_t mem_wmark_min(void)
+{
+    return 0;
+}
+
 /** 0: no memory controller charges a frame. */
 int mem_charge(uint32_t pages)
 {
