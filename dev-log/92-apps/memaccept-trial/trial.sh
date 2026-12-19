@@ -174,9 +174,13 @@ run)
     rc=$?
     L "kill \$(cat $D/long.pid); cat $D/long.log" > "$out/bkl-long.log" ||
         echo "trial: bkl/long's records could not be fetched; they are in $D/long.log"
-    awk '$1 ~ /^[0-9]+$/ && NF >= 9 {
-            if ($7 == "writeback" && $2 > wb) wb = $2
-            if ($2 > m) { m = $2; c = $7 }
+    # Each reading is a header, the holds' rows, `ticks` and the rows of
+    # counts by place, whose second field is a name.
+    awk '/^clock_us / { s = 1; next }
+        /^(ticks|count) / { s = 0; next }
+        s && $2 ~ /^[0-9]+$/ && NF >= 9 {
+            if ($7 == "writeback" && $2 + 0 > wb) wb = $2 + 0
+            if ($2 + 0 > m) { m = $2 + 0; c = $7 }
         }
         END {
             printf "trial: bkl/long: the writeback thread'"'"'s longest hold %s; the longest of any, %s\n",
