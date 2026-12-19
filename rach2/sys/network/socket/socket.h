@@ -110,7 +110,8 @@ int net_rxerror_fatal(const struct net_rxerror *e);
  * (`tcp_output`); whether SO_SNDBUF and SO_RCVBUF were set, which then
  * bound a stream's queue and window; SO_RXQ_OVFL, with which a receive
  * reports the datagrams the queue dropped (`drops`); and SO_REUSEPORT,
- * with which UDP sockets of one owner share a port (`udp_bind`). */
+ * with which UDP sockets or TCP listeners of one owner share a port
+ * (`socket_reuseport_shares`). */
 #define SOCK_F_DEBUG     0x001
 #define SOCK_F_OOBINLINE 0x002
 #define SOCK_F_PASSCRED  0x004
@@ -522,8 +523,12 @@ void socket_close(struct socket *sock);
 int socket_address_matches(const struct socket *sock, net_addr_t dst);
 /** Whether the bindings of two sockets cover any common local address. */
 int socket_bind_conflict(const struct socket *a, const struct socket *b);
-/** Whether another bound stream socket conflicts with sock at port.
- * The caller holds net_lock; sock is excluded. */
+/** Whether `a` and `b` may share a port: both set SO_REUSEPORT and have
+ * one owner. */
+int socket_reuseport_shares(const struct socket *a, const struct socket *b);
+/** Whether another bound stream socket of the other family conflicts with
+ * sock at port, one that shares by SO_REUSEPORT aside. The caller holds
+ * net_lock; sock is excluded. */
 int socket_stream_conflict(const struct socket *sock, uint16_t port);
 
 /** Start with no sockets; called once from init_network. */

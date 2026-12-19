@@ -1559,13 +1559,23 @@ int socket_bind_conflict(const struct socket *a, const struct socket *b)
             net_addr_any(b->local_ip));
 }
 
+/** Whether `a` and `b` may share a port by SO_REUSEPORT: both set it and
+ * one user owns both, as Linux's inet_bind_conflict lets them, so that no
+ * other user can take a share of a server's connections or datagrams. */
+int socket_reuseport_shares(const struct socket *a, const struct socket *b)
+{
+    return (a->sockflags & SOCK_F_REUSEPORT) && (b->sockflags & SOCK_F_REUSEPORT) &&
+           a->uid == b->uid;
+}
+
 /** Check every live bound stream, including one not yet listening. */
 int socket_stream_conflict(const struct socket *sock, uint16_t port)
 {
     const struct socket *s;
     for (s = sockets; s; s = s->next) {
         if (s != sock && s->type == SOCK_STREAM && s->family != sock->family &&
-            s->local_port == port && socket_bind_conflict(sock, s))
+            s->local_port == port && socket_bind_conflict(sock, s) &&
+            !socket_reuseport_shares(sock, s))
             return 1;
     }
     return 0;

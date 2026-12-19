@@ -96,6 +96,14 @@ int socket_bind_conflict(const struct socket *a, const struct socket *b)
            net_addr_equal(a->local_ip, b->local_ip);
 }
 
+/** Whether two model sockets share a port by SO_REUSEPORT, as socket.c
+ * answers. */
+int socket_reuseport_shares(const struct socket *a, const struct socket *b)
+{
+    return (a->sockflags & SOCK_F_REUSEPORT) && (b->sockflags & SOCK_F_REUSEPORT) &&
+           a->uid == b->uid;
+}
+
 /* The searches of the sockets for a conflicting binding, which a row
  * counts. */
 static unsigned stream_conflict_calls;

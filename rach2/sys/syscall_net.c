@@ -3586,9 +3586,8 @@ static int32_t sock_value_set(struct socket *sock, int optname, uintptr_t optval
  * `optlen` holds one, as Linux's sk_setsockopt takes each:
  *
  * The flags SO_REUSEADDR, SO_BROADCAST, SO_KEEPALIVE, SO_OOBINLINE,
- * SO_PASSCRED, SO_RXQ_OVFL and, but on a stream, the timestamps; SO_DEBUG,
- * which needs CAP_NET_ADMIN to set; and SO_REUSEPORT, but on a stream. The
- * buffers,
+ * SO_PASSCRED, SO_RXQ_OVFL, SO_REUSEPORT and, but on a stream, the
+ * timestamps; and SO_DEBUG, which needs CAP_NET_ADMIN to set. The buffers,
  * SO_PRIORITY, SO_MARK and SO_LINGER (`sock_value_set`). SO_RCVTIMEO and
  * SO_SNDTIMEO, old and new (`sock_timeo_set`). The interface, by name or index.
  * A classic BPF filter, attached, detached or locked, which a stream runs on
@@ -3622,9 +3621,6 @@ static int32_t sol_socket_set(struct socket *sock, int optname, uintptr_t optval
     if (bit) {
         if (optname == SO_DEBUG && val && !sock_net_admin()) {
             return -EACCES;
-        }
-        if (optname == SO_REUSEPORT && sock->type == SOCK_STREAM) {
-            return -ENOPROTOOPT;
         }
         flags = net_lock();
         sock->sockflags = (uint16_t)(val ? sock->sockflags | bit : sock->sockflags & ~bit);

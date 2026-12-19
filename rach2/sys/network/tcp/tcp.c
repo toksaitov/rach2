@@ -2225,11 +2225,13 @@ uint16_t tcp_bind_ephemeral(void)
 }
 
 /**
- * Whether a LISTEN block has `port` at an address that meets `ip`: either is
- * any address (0), or both are the same one. The caller holds `net_lock`.
+ * Whether a LISTEN block has `port` at an address that meets that of `sock`:
+ * either is any address (0), or both are the same one. The caller holds
+ * `net_lock`.
  *
  * A block in another state does not keep a new listener off its local port,
- * and `SO_REUSEADDR` changes nothing here.
+ * `SO_REUSEADDR` changes nothing here, and a listener that shares the port
+ * with `sock` by `SO_REUSEPORT` (`socket_reuseport_shares`) does not count.
  */
 static int tcp_port_has_listener(const struct socket *sock, uint16_t port)
 {
@@ -2239,8 +2241,8 @@ static int tcp_port_has_listener(const struct socket *sock, uint16_t port)
         return 0; /* every listener counts its port there */
     }
     for (t = tcbs; t && t != tw_first; t = t->next) {
-        if (t->state == TCP_LISTEN && t->local_port == port &&
-            (t->sock && socket_bind_conflict(t->sock, sock))) {
+        if (t->state == TCP_LISTEN && t->local_port == port && t->sock &&
+            socket_bind_conflict(t->sock, sock) && !socket_reuseport_shares(t->sock, sock)) {
             return 1;
         }
     }
@@ -2358,11 +2360,6 @@ void tcp_ns_gone(const struct netns *ns, const struct netns *to)
     }
 }
 
-/**
- * The LISTEN block for a segment to `local_ip`:`local_port` in the network
- * namespace `ip_ns`: the one bound to that address, else the one bound to
- * any, else NULL.
- */
 /** Whether a segment that came by the card `ip_rx_ifindex` is for `t`: one
  * bound to a card takes only what came by it, or off the loopback backlog,
  * as Linux's socket lookup compares the binding with the arriving card. */
@@ -2371,29 +2368,89 @@ static int tcp_rx_card_ok(const struct tcb *t)
     return t->ifindex == 0 || ip_rx_ifindex == 0 || t->ifindex == ip_rx_ifindex;
 }
 
-static struct tcb *tcp_find_listener(net_addr_t local_ip, uint16_t local_port)
+/** Whether the block `t` is a listener of the SO_REUSEPORT group of the
+ * listener `first`, as Linux's inet_reuseport_add_sock groups them: of one
+ * family, IPV6_V6ONLY, card, address and port, sharing by the option
+ * (`socket_reuseport_shares`). `first` is a member when it has the option. */
+static int tcp_reuseport_member(const struct tcb *t, const struct tcb *first)
+{
+    return t->state == TCP_LISTEN && t->sock && t->local_port == first->local_port &&
+           t->ns == first->ns && t->family == first->family && t->ifindex == first->ifindex &&
+           t->sock->v6only == first->sock->v6only && net_addr_equal(t->local_ip, first->local_ip) &&
+           socket_reuseport_shares(t->sock, first->sock);
+}
+
+/**
+ * The listener of the SO_REUSEPORT group of `first` that takes a SYN from
+ * `remote_ip`:`remote_port` to `local_ip`, or `first` when it has no group:
+ * one chosen by a keyed hash of the four, as Linux's reuseport_select_sock
+ * spreads connections by reciprocal_scale, so that a SYN sent again goes
+ * where the first one went. The caller holds `net_lock`.
+ */
+static struct tcb *tcp_reuseport_pick(struct tcb *first, net_addr_t local_ip, net_addr_t remote_ip,
+                                      uint16_t remote_port)
 {
     struct tcb *t;
-    struct tcb *any = NULL;
+    uint32_t n = 0, pick;
+
+    if (!first->sock || !(first->sock->sockflags & SOCK_F_REUSEPORT)) {
+        return first;
+    }
+    for (t = tcbs; t && t != tw_first; t = t->next) {
+        n += (uint32_t)tcp_reuseport_member(t, first);
+    }
+    pick = (uint32_t)(((uint64_t)tcp_tuple_hash(&local_ip, &remote_ip, first->local_port,
+                                                remote_port) *
+                       n) >>
+                      32);
+    for (t = tcbs; t && t != tw_first; t = t->next) {
+        if (tcp_reuseport_member(t, first) && pick-- == 0) {
+            return t;
+        }
+    }
+    return first;
+}
+
+/**
+ * The LISTEN block for a SYN from `remote_ip`:`remote_port` to `local_ip`:
+ * `local_port` in the network namespace `ip_ns`, or NULL. A listener bound
+ * to that address comes before one bound to any; then, as Linux's
+ * compute_score ranks them, one bound to a card before one that is not, and
+ * one of the segment's family before a dual-stack one. Listeners that share
+ * the port by SO_REUSEPORT give the SYN to one of them (`tcp_reuseport_pick`).
+ */
+static struct tcb *tcp_find_listener(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
+                                     uint16_t remote_port)
+{
+    struct tcb *t;
+    struct tcb *best = NULL;
+    int score, high = -1;
 
     for (t = tcbs; t && t != tw_first; t = t->next) {
         if (t->state != TCP_LISTEN || t->local_port != local_port || t->ns != ip_ns ||
             !tcp_rx_card_ok(t))
             continue;
         if (net_addr_equal(t->local_ip, local_ip))
-            return t;
-        if (t->sock && socket_address_matches(t->sock, local_ip))
-            any = t;
+            score = 4;
+        else if (t->sock && socket_address_matches(t->sock, local_ip))
+            score = 0;
+        else
+            continue;
+        score += (t->ifindex != 0) * 2 + (t->family == local_ip.family);
+        if (score > high) {
+            best = t;
+            high = score;
+        }
     }
-    return any;
+    return best ? tcp_reuseport_pick(best, local_ip, remote_ip, remote_port) : NULL;
 }
 
 /**
  * Find the TCB for an incoming segment in the network namespace `ip_ns`: a
  * block in any state but LISTEN with the same local address and port,
  * remote address and remote port, from its bucket of `tcp_hash`, else the
- * listener for its local address and port; of those bound to a card, only
- * one the segment came by (`tcp_rx_card_ok`).
+ * listener for its local address and port (`tcp_find_listener`); of those
+ * bound to a card, only one the segment came by (`tcp_rx_card_ok`).
  */
 static struct tcb *tcp_find(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                             uint16_t remote_port)
@@ -2408,7 +2465,7 @@ static struct tcb *tcp_find(net_addr_t local_ip, uint16_t local_port, net_addr_t
             return t;
         }
     }
-    return tcp_find_listener(local_ip, local_port);
+    return tcp_find_listener(local_ip, local_port, remote_ip, remote_port);
 }
 
 /**
@@ -3118,7 +3175,8 @@ void tcp_tick(void)
 
 /**
  * `bind` reports the collision where a server expects to hear of it. The
- * check is advisory: `tcp_listen` is what keeps one listener to a port.
+ * check is advisory: `tcp_listen` is what keeps a second listener off a
+ * port unless the two share it by SO_REUSEPORT.
  */
 int tcp_port_listening(const struct socket *sock, uint16_t port)
 {
@@ -3142,6 +3200,8 @@ static int backlog_refusal_logged;
  * makes, and leaves two LISTEN blocks on one port for `tcp_find` and
  * the passive handshake to disagree about. So the search and the new block
  * are one `net_lock` region, and the check `bind` still makes is advisory.
+ * Listeners of one owner that set SO_REUSEPORT share a port, and
+ * `tcp_find_listener` gives each SYN to one of them.
  *
  * A socket that never bound a port listens on the next ephemeral one, as a
  * `listen` on Linux binds it, and `getsockname` reports the port chosen.
@@ -3648,19 +3708,19 @@ static int tcp_rx_time_wait(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32
 }
 
 /**
- * Open the pair of `tcb`, in TIME_WAIT, again for a SYN to `dst_ip`:
- * `dst_port` that `tcp_rx_time_wait` let through, as Linux's tcp_v4_rcv
- * and tcp_v6_rcv take TCP_TW_SYN: when a listener has the port
- * (`tcp_find_listener`), the TIME_WAIT ends (`tcp_time_wait_kill`) and the
+ * Open the pair of `tcb`, in TIME_WAIT, again for a SYN from `src_ip`:
+ * `src_port` to `dst_ip`:`dst_port` that `tcp_rx_time_wait` let through, as
+ * Linux's tcp_v4_rcv and tcp_v6_rcv take TCP_TW_SYN: when a listener has the
+ * port (`tcp_find_listener`), the TIME_WAIT ends (`tcp_time_wait_kill`) and the
  * listener is returned, with in `*isn` the initial sequence number its
  * connection must take, 65537 past the last one sent here, so that the new
  * connection's numbers lie above the old one's. With none the
  * SYN is acknowledged and NULL returned. The caller holds `net_lock`.
  */
 static struct tcb *tcp_time_wait_reopen(struct tcb *tcb, net_addr_t dst_ip, uint16_t dst_port,
-                                        uint32_t *isn)
+                                        net_addr_t src_ip, uint16_t src_port, uint32_t *isn)
 {
-    struct tcb *listener = tcp_find_listener(dst_ip, dst_port);
+    struct tcb *listener = tcp_find_listener(dst_ip, dst_port, src_ip, src_port);
 
     if (!listener) {
         tcp_send_flags(tcb, TCP_ACK);
@@ -5517,7 +5577,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
         if (!tcp_rx_time_wait(tcb, flags, seq,
                               seq + (uint32_t)(len - hdr_len) + ((flags & TCP_SYN) != 0) +
                                   ((flags & TCP_FIN) != 0)) ||
-            !(tcb = tcp_time_wait_reopen(tcb, dst_ip, dst_port, &tw_isn))) {
+            !(tcb = tcp_time_wait_reopen(tcb, dst_ip, dst_port, src_ip, src_port, &tw_isn))) {
             return;
         }
         reopened = 1;
