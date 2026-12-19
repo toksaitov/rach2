@@ -29,7 +29,8 @@
 # `swap: on:` and `swap: crypt:`, the processor's aes flag and the boot
 # line's words that turn encryption or AES-NI off; zswap's parameters; each
 # SYSCTL, a name such as vm.swappiness; the main process of each systemd
-# UNIT and its oom_score_adj; Tailscale's state and its unit; a listener on
+# UNIT and its oom_score_adj; Tailscale's state, once it has left Starting or
+# in 60 s, and its unit; a listener on
 # TCP port PORT and whether it is rdpd's; /data's mount and what dumpe2fs
 # reads in its superblock. installcheck.sh judges them.
 #
@@ -193,8 +194,17 @@ facts()
     done
     state=-
     if command -v tailscale > /dev/null; then
-        state=$(tailscale status --json 2> /dev/null |
-            sed -n 's/^ *"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1)
+        # A backend says Starting, or NoState, for some seconds after a
+        # boot before it runs; it has 60 s to settle.
+        i=0
+        while :; do
+            state=$(tailscale status --json 2> /dev/null |
+                sed -n 's/^ *"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1)
+            case $state in Starting | NoState) ;; *) break ;; esac
+            i=$((i + 1))
+            [ $i -lt 60 ] || break
+            sleep 1
+        done
     fi
     active=-
     command -v systemctl > /dev/null && active=$(systemctl is-active tailscaled 2> /dev/null)
