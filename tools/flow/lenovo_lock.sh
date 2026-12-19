@@ -33,13 +33,14 @@
 # taker is still writing it.
 #
 # Each command is one ssh, as root, to RACH2_MACHINE_ADDRESS, 192.168.0.106
-# by default, with the private key RACH2_MACHINE_KEY, ~/.ssh/rach2-machine by
-# default, bounded to 30 seconds by bound.pl. The team's accounts on the
-# testing host name the Lenovo's Tailscale name and their own keys in these
-# two variables. A command exits 3, with the reason on stderr, when the lock
-# cannot be read or changed: there is no key, the machine does not answer, it
-# runs a system that has not mounted /data, or the ssh fails; a caller counts
-# that as held. Exit 2 is a usage error.
+# by default, with the private key RACH2_MACHINE_KEY,
+# ~/.ssh/id_ed25519_rach2_lenovo by default, bounded to 30 seconds by
+# bound.pl. The team's accounts on the testing host name the Lenovo's
+# Tailscale name and their own keys in these two variables. A command exits
+# 3, with the reason on stderr, when the lock cannot be read or changed: there
+# is no key, the machine does not answer, it runs a system that has not
+# mounted /data, or the ssh fails; a caller counts that as held. Exit 2 is a
+# usage error.
 #
 # RACH2_LENOVO_LOCK, when set, names a directory of this machine that stands
 # for the lock, and the command runs here, with no ssh and no mount checked,
@@ -151,7 +152,7 @@ if [ -n "${RACH2_LENOVO_LOCK:-}" ]; then
     rc=$?
 else
     address=${RACH2_MACHINE_ADDRESS:-192.168.0.106}
-    key=${RACH2_MACHINE_KEY:-$HOME/.ssh/rach2-machine}
+    key=${RACH2_MACHINE_KEY:-$HOME/.ssh/id_ed25519_rach2_lenovo}
     if [ ! -f "$key" ]; then
         echo "lenovo-lock: no key at $key; name it in RACH2_MACHINE_KEY" >&2
         exit 3

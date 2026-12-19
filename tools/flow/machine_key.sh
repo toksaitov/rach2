@@ -4,11 +4,13 @@
 #
 # Usage: machine_key.sh [-p]
 #
-# RACH2_MACHINE_KEY names the key, ~/.ssh/rach2-machine when it is not set.
+# RACH2_MACHINE_KEY names the key, ~/.ssh/id_ed25519_rach2_lenovo when it is
+# not set.
 # The owner makes it once, outside the repository, whose keys a real machine
 # never takes:
 #
-#     ssh-keygen -t ed25519 -N '' -C rach2-machine -f ~/.ssh/rach2-machine
+#     ssh-keygen -t ed25519 -N '' -C rach2-lenovo \
+#         -f ~/.ssh/id_ed25519_rach2_lenovo
 #
 # -p prints instead the public half, TYPE KEY without its comment, which a
 # release gives the systems it builds for the machine. Exit 0; 1 with the
@@ -27,7 +29,7 @@ case $# in
     1) public=1; [ "$1" = -p ] || { echo 'usage: machine_key.sh [-p]' >&2; exit 2; } ;;
     *) echo 'usage: machine_key.sh [-p]' >&2; exit 2 ;;
 esac
-key=${RACH2_MACHINE_KEY:-$HOME/.ssh/rach2-machine}
+key=${RACH2_MACHINE_KEY:-$HOME/.ssh/id_ed25519_rach2_lenovo}
 [ -f "$key" ] && [ -f "$key.pub" ] ||
     fail "no key pair at $key: make the machine's own, as this script's header says, or name it in RACH2_MACHINE_KEY"
 found=0
