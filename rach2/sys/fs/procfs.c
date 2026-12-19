@@ -46,6 +46,7 @@
 #include "../mm/rmap.h"
 #include "../mm/shmem.h"
 #include "../mm/swap.h"
+#include "../mm/zswap.h"
 #include "../mm/swapfile.h"
 #include "bcache.h"
 #include "dcache.h"
@@ -5185,7 +5186,9 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * which Cached includes, as Linux's does, but not MemAvailable, since only
  * swap can take them. SwapCached, which IGT
  * adds to Cached, is the frames the swap cache holds, and SwapTotal and
- * SwapFree the slots of the swap areas and the free ones (mm/swap.h).
+ * SwapFree the slots of the swap areas and the free ones (mm/swap.h), and
+ * Zswap and Zswapped the frames zswap's pool takes and the pages it holds
+ * in them (mm/zswap.h).
  * Active and Inactive, with their anon and file parts, and
  * Unevictable are the page lists (mm/lru.h), which hold the pages processes
  * map: Linux's lists hold its page cache's unmapped pages too, which here
@@ -5231,12 +5234,14 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     struct rmap_counts rmap;
     struct swap_counts swap;
     struct shmem_counts shmem;
+    struct zswap_counts zswap;
 
     kheap_stats(&heap_pages, &heap_bytes);
     lru_counts(&lru);
     rmap_counts(&rmap);
     swap_counts(&swap);
     shmem_counts(&shmem);
+    zswap_counts(&zswap);
 
     ap_str(t, "MemTotal:       ");
     ap_frames_as_kb(t, total);
@@ -5288,6 +5293,10 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_frames_as_kb(t, (size_t)swap.total);
     ap_str(t, "SwapFree:       ");
     ap_frames_as_kb(t, (size_t)swap.free);
+    ap_str(t, "Zswap:          ");
+    ap_frames_as_kb(t, (size_t)zswap.pool_pages);
+    ap_str(t, "Zswapped:       ");
+    ap_frames_as_kb(t, (size_t)zswap.stored);
     ap_str(t, "CommitLimit:    ");
     ap_frames_as_kb(t, commit_limit_frames);
     ap_str(t, "Committed_AS:   ");
@@ -5414,7 +5423,9 @@ static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
  * over the whole disks, as Linux counts them; nr_anon_transparent_hugepages
  * the transparent huge pages mapped, each once (`thp_mapped`); nr_swapcached
  * the frames of the swap cache, and pswpin and pswpout the pages read from
- * and written to swap since boot (mm/swap.h); the sizes of the page lists,
+ * and written to swap since boot (mm/swap.h); zswpin, zswpout and zswpwb
+ * the pages zswap's pool gave back to faults, took in place of a write and
+ * wrote back to their slots (mm/zswap.h); the sizes of the page lists,
  * nr_inactive_anon to nr_unevictable, the refaults that their history of
  * evictions found (`gen_workingset`), and the events of their scans,
  * pgactivate to unevictable_pgs_rescued, in pages (mm/lru.h), among which
@@ -5446,6 +5457,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     uint32_t in = 0, out = 0, major, minor;
     struct lru_counts lru;
     struct swap_counts swap;
+    struct zswap_counts zswap;
     const block_device_t *dev, *alias;
     const char *name;
     int i, got;
@@ -5461,6 +5473,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     }
     lru_counts(&lru);
     swap_counts(&swap);
+    zswap_counts(&zswap);
     ap_str(t, "nr_free_pages ");
     ap_ulong(t, (unsigned long)free_frames);
     ap_str(t, "\nnr_inactive_anon ");
@@ -5488,6 +5501,12 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     ap_u64(t, swap.pswpin);
     ap_str(t, "\npswpout ");
     ap_u64(t, swap.pswpout);
+    ap_str(t, "\nzswpin ");
+    ap_u64(t, zswap.zswpin);
+    ap_str(t, "\nzswpout ");
+    ap_u64(t, zswap.zswpout);
+    ap_str(t, "\nzswpwb ");
+    ap_u64(t, zswap.zswpwb);
     ap_str(t, "\npgactivate ");
     ap_u64(t, lru.activate);
     ap_str(t, "\npgdeactivate ");
@@ -5732,7 +5751,7 @@ static const char *procfs_mount_source(int i, const struct vfs_mount *m)
     if (i == 0 && m->type == &vfs_krffs_type) {
         return krffs_mount_source();
     }
-    return i == 1 ? "devfs" : i == 2 ? "proc" : m->source;
+    return i == 1 ? "devtmpfs" : i == 2 ? "proc" : m->source;
 }
 
 /* The flags of a mount alone that its options name, Linux's
@@ -6506,9 +6525,9 @@ static int procfs_gen_loop(struct procfs_text *t)
     return t->nomem ? -1 : t->len;
 }
 
-/* The types /proc/filesystems lists ahead of those of `vfs_type_at`:
- * /dev's, which mount(2) takes by Linux's name for it, devtmpfs, and proc. */
-static const char *const procfs_fixed_types[] = {"devfs", "proc", "devtmpfs"};
+/* The types /proc/filesystems lists ahead of those of `vfs_type_at`: /dev's,
+ * devtmpfs, and proc. */
+static const char *const procfs_fixed_types[] = {"devtmpfs", "proc"};
 
 /** The types /proc/filesystems lists: the fixed ones, then every other type
  * mount(2) accepts (`vfs_type_at`), KRFFS volumes among them. The type of
@@ -11219,6 +11238,7 @@ static const struct {
     {SYNTH_SYS_MAX_MAP_COUNT, &vm_max_map_count, SYSCTL_INT, 0, 0x7FFFFFFF},
     {SYNTH_SYS_OVERCOMMIT_MEMORY, &vm_overcommit_memory, SYSCTL_INT, 0, 2},
     {SYNTH_SYS_SWAPPINESS, &vm_swappiness, SYSCTL_INT, 0, 200},
+    {SYNTH_SYS_PAGE_CLUSTER, &vm_page_cluster, SYSCTL_INT, 0, 31},
     {SYNTH_SYS_OVERFLOWGID, &ns_overflowgid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_OVERFLOWUID, &ns_overflowuid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_NR_OPEN, &fd_nr_open, SYSCTL_UINT, FD_NR_OPEN_MIN, FD_NR_OPEN_MAX},

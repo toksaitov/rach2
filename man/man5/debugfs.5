@@ -849,6 +849,33 @@ given back; WRITTEN the dirty entries written back; FRUITLESS the passes
 that gave nothing; SKIPPED the passes not made because the source had
 not changed since a pass that gave nothing; and TIME_US the microseconds
 spent in its passes.
+.It Pa zswap/
+The counts of zswap, the pool of compressed pages in front of swap
+.Pq Xr swapon 2 ,
+as Linux's zswap gives them, mode 0444, each a decimal number and a
+newline:
+.Pa stored_pages ,
+the pages the pool holds;
+.Pa same_filled_pages ,
+those of them of one repeated word, which keep no object, as Linux's zswap
+counted them while it kept such pages;
+.Pa pool_total_size ,
+the bytes of the pool's frames and of the heap pages of its records;
+.Pa written_back_pages ,
+the pages it wrote back to their slots since boot;
+.Pa pool_limit_hit ,
+the stores that found it full;
+.Pa reject_compress_poor ,
+the pages that LZ4 could not bring to 3264 bytes;
+.Pa reject_alloc_fail ,
+the stores with no frame for the object;
+.Pa reject_kmemcache_fail ,
+those with no record or index page;
+.Pa reject_compress_fail ,
+those the compressor failed; and
+.Pa reject_reclaim_fail ,
+the write-backs that could not take their page.
+Each refused page goes to its slot on disk.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,

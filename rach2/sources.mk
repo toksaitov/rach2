@@ -146,6 +146,7 @@ C_SRC_SHARED = kernel.c \
     sys/mm/lru.c \
     sys/mm/swap.c \
     sys/mm/swapfile.c \
+    sys/mm/zswap.c \
     sys/proc/process.c \
     sys/proc/exit.c \
     sys/proc/child_signal.c \
@@ -312,7 +313,9 @@ C_SRC_SHARED = kernel.c \
     sys/lib/rbtree.c \
     sys/lib/krandom.c \
     sys/lib/ksha256.c \
+    sys/lib/aes.c \
     sys/lib/crc32.c \
+    sys/lib/lz4.c \
     sys/component.c \
     $(DRM_C_SRC) \
     $(DMABUF_C_SRC) \

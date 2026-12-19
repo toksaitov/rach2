@@ -27,9 +27,13 @@ void rdp_qprate_init(struct rdp_qprate *r);
 /**
  * The quantizer, from RDP_SHARP_QP to RDP_QPRATE_MAX, at which a change of
  * `area` pixels, an IDR when `key`, is expected to fit what `bitrate` bits a
- * second leave for it at `now_ns`: half a second of the rate less what the
- * pictures before it still hold of that, and no less than a frame's share at
- * `fps` frames a second. Each quantizer six steps coarser halves the bytes.
+ * second leave for it at `now_ns`. A change has a frame's share at `fps`
+ * frames a second, as a constant bit rate gives it, however long the
+ * picture stood before it: a bigger picture takes the client longer to
+ * decode and holds back the next, and the passes that follow make it sharp.
+ * An IDR has half a second of the rate less what the pictures before it
+ * still hold of that, and no less than a frame's share. Each quantizer six
+ * steps coarser halves the bytes.
  */
 int rdp_qprate_pick(const struct rdp_qprate *r, uint32_t bitrate, uint32_t fps, uint64_t area,
                     int key, uint64_t now_ns);

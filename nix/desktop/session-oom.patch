@@ -1,0 +1,145 @@
+Rach2's change to xfce4-session 4.20.4: a session client and an autostart
+entry begin with oom_score_adj 0 when the session's own is below 0, so that
+they do not inherit the session manager's protection from the OOM killer.
+
+The session's service protects the compositor, Xwayland and the session
+manager in part (nix/memory), and a child inherits the value at fork. Without
+this the panel, the desktop and every program they and the autostart start
+would be spared before programs started elsewhere. GLib and libxfce4ui offer
+no step in the child for every way the session starts a program, so the
+session lowers its own protection for the moment of the fork and takes it
+back after.
+---
+--- a/xfce4-session/xfsm-global.h
++++ b/xfce4-session/xfsm-global.h
+@@ -74,4 +74,9 @@
+ xfsm_launch_desktop_files_on_run_hook (gboolean start_at_spi,
+                                        XfsmRunHook run_hook);
+ 
++gint
++xfsm_oom_unprotect (void);
++void
++xfsm_oom_protect (gint value);
++
+ #endif /* !__XFSM_GLOBAL_H__ */
+--- a/xfce4-session/xfsm-global.c
++++ b/xfce4-session/xfsm-global.c
+@@ -216,6 +216,56 @@
+ 
+ 
+ 
++/*
++ * The programs the session starts do not keep its protection from the OOM
++ * killer. The session's service gives xfce4-session a negative oom_score_adj,
++ * which a child inherits at fork. Around each start of a session client or an
++ * autostart entry, xfsm_oom_unprotect () sets the session's value to 0 and
++ * returns the value it had, which xfsm_oom_protect () puts back once the child
++ * is forked, so that the child begins at 0, as a program started from the
++ * panel does.
++ */
++static gboolean
++xfsm_oom_write (gint value)
++{
++  gboolean written;
++  FILE *fp = fopen ("/proc/self/oom_score_adj", "w");
++
++  if (fp == NULL)
++    return FALSE;
++  written = fprintf (fp, "%d\n", value) > 0;
++  return fclose (fp) == 0 && written;
++}
++
++
++
++gint
++xfsm_oom_unprotect (void)
++{
++  gint value = 0;
++  FILE *fp = fopen ("/proc/self/oom_score_adj", "r");
++
++  if (fp == NULL)
++    return 0;
++  if (fscanf (fp, "%d", &value) != 1)
++    value = 0;
++  fclose (fp);
++  if (value < 0 && !xfsm_oom_write (0))
++    value = 0;
++  return value;
++}
++
++
++
++void
++xfsm_oom_protect (gint value)
++{
++  if (value < 0 && !xfsm_oom_write (value))
++    g_warning ("Unable to set the session's oom_score_adj back to %d", value);
++}
++
++
++
+ gint
+ xfsm_launch_desktop_files_on_login (gboolean start_at_spi)
+ {
+@@ -245,6 +295,8 @@
+   gchar *filename;
+   const gchar *pattern;
+   gchar *uri;
++  gint oom_score_adj;
++  gboolean spawned;
+ 
+   /* pattern for only at-spi desktop files or everything */
+   if (start_at_spi)
+@@ -366,12 +418,15 @@
+ 
+           /* try to launch the command */
+           xfsm_verbose ("Autostart: running command \"%s\"\n", exec);
+-          if (!xfce_spawn_command_line (gdk_screen_get_default (),
+-                                        exec,
+-                                        terminal,
+-                                        startup_notify,
+-                                        TRUE,
+-                                        &error))
++          oom_score_adj = xfsm_oom_unprotect ();
++          spawned = xfce_spawn_command_line (gdk_screen_get_default (),
++                                             exec,
++                                             terminal,
++                                             startup_notify,
++                                             TRUE,
++                                             &error);
++          xfsm_oom_protect (oom_score_adj);
++          if (!spawned)
+             {
+               g_warning ("Unable to launch \"%s\" (specified by %s): %s", exec, files[n], error->message);
+               xfsm_verbose ("Unable to launch \"%s\" (specified by %s): %s\n", exec, files[n], error->message);
+--- a/xfce4-session/xfsm-startup.c
++++ b/xfce4-session/xfsm-startup.c
+@@ -538,6 +538,8 @@
+   const gchar *current_directory;
+   GPid pid;
+   GError *error = NULL;
++  gint oom_score_adj;
++  gboolean spawned;
+ 
+   /* release any possible old resources related to a previous startup */
+   xfsm_properties_set_default_child_watch (properties);
+@@ -552,11 +554,14 @@
+ 
+   current_directory = xfsm_properties_get_string (properties, SmCurrentDirectory);
+ 
+-  if (!g_spawn_async (current_directory,
+-                      argv, NULL,
+-                      G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_SEARCH_PATH,
+-                      NULL, NULL,
+-                      &pid, &error))
++  oom_score_adj = xfsm_oom_unprotect ();
++  spawned = g_spawn_async (current_directory,
++                           argv, NULL,
++                           G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_SEARCH_PATH,
++                           NULL, NULL,
++                           &pid, &error);
++  xfsm_oom_protect (oom_score_adj);
++  if (!spawned)
+     {
+       g_warning ("Unable to launch \"%s\": %s",
+                  *argv, error->message);

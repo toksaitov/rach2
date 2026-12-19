@@ -29,7 +29,8 @@
 /** Register what the kernel's own files add through the same points, the
  * namespaces' /proc/sys files (`ns_start`, proc/ns.h), /proc/PID/oom_score
  * (`mem_start`, mm/pressure.h), the overcommit policy's /proc/sys files
- * (`commit_start`, mm/commit.h) and the calls that make a mount in steps
+ * (`commit_start`, mm/commit.h), zswap's parameters and counts
+ * (`zswap_start`, mm/zswap.h) and the calls that make a mount in steps
  * (`mountapi_start`, fs/vfs.h), start kueventd (`sysfs_dev_start`,
  * fs/sysfs_dev.h), then start each part below, in the order of this list. */
 void components_start(void);

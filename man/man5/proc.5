@@ -550,7 +550,9 @@ the kibibytes read from and written to the whole disks since boot,
 nr_anon_transparent_hugepages, the transparent huge pages mapped, each
 once however many processes map it, the huge zero page aside;
 nr_swapcached, the pages of the swap cache, and pswpin and pswpout, the
-pages read from swap and written to it since boot; pgactivate and
+pages read from swap's disks and written to them since boot; zswpin,
+zswpout and zswpwb, the pages zswap's pool gave back to faults, took in
+place of a write and wrote back to their slots since boot; pgactivate and
 pgdeactivate, the pages the scans of the page lists moved to an active
 list and to an inactive one, and pgrefill, the pages the scans of the
 active lists looked at; pgsteal_kswapd and pgsteal_direct, the frames the
@@ -595,6 +597,16 @@ The cpu file's
 .Ql full
 line is always 0, as Linux's is for the whole system.
 systemd-oomd will not start without the three files.
+.Pp
+The manual check
+.Pa tests/musl/psimusl.c ,
+run as
+.Ql exec /musl/psimusl /dev/disk0
+on a machine of 128 MiB with no swap area on and a disk of 512 MiB that
+holds an ext2 volume, on one processor and on two, judges the memory file's
+totals, and a group's
+.Pa memory.pressure ,
+against loads whose stall each thread times for itself.
 .It Pa /proc/locks
 A line for each advisory lock held, the newest first, in Linux's form:
 .Bd -literal -offset indent
@@ -752,11 +764,10 @@ systemd names a class of devices by it, as
 .Ql DeviceAllow=char-pts .
 .It Pa /proc/filesystems
 One file system type per line.
-The first three have the lines
-.Ql nodev devfs ,
-.Ql nodev proc
+The first two have the lines
+.Ql nodev devtmpfs
 and
-.Ql nodev devtmpfs ,
+.Ql nodev proc ,
 with a tab between fields.
 Each remaining line is a type accepted for mounting after a tab, and
 after
@@ -942,6 +953,13 @@ and
 are the size and the free room of the swap areas that take pages, as
 .Pa /proc/swaps
 lists them.
+.Li Zswap
+is the memory that zswap's pool of compressed pages takes, its frames and
+the heap pages of its records, and
+.Li Zswapped
+the memory of the pages it holds, as
+.Xr swapon 2
+describes it.
 .Li CommitLimit
 is the most memory that may be committed under
 .Pa vm/overcommit_memory
@@ -1647,6 +1665,10 @@ from 1 to 3000;
 60, from 0 to 200, the share of each reclaim, in two-hundredths, that the
 anonymous page lists are asked for while a swap area takes pages, the file
 lists being asked for the rest;
+.Pa vm/page-cluster ,
+0, from 0 to 31, the power of two of the pages Linux reads from swap at a
+fault, which a write sets and nothing here acts on, since a fault reads its
+own page alone, as 0 asks;
 .Pa vm/overcommit_memory ,
 0, the policy that commits memory, from 0 to 2: 0 refuses a single
 request for more memory than the machine and its swap have, 1 grants every request, and

@@ -467,6 +467,36 @@ int arch_cpu_tlb_deferred(int cpu);
  * Returns 1, or 0 when the source has none to give. */
 int arch_random(uint32_t *out, int seed);
 
+/** Whether the AES instructions may run: the processor has AES-NI, its SSE
+ * registers are on (`fpu_has_sse` on a PC), and `rach2.noaesni` is not on
+ * the boot line (lib/aes.h). */
+int arch_aes_ni(void);
+
+/*
+ * AES-NI for lib/aes.c, where `arch_aes_ni` allows it (x86/aesni.c). The
+ * round keys are AES-256's fifteen of 16 bytes, in the order AESENC takes
+ * them or, for decryption, in the inverse cipher's order that AESDEC takes;
+ * a call works on four blocks of 16 bytes in place. The calls use SSE
+ * registers, which hold the running thread's state while it is in the
+ * kernel (fpu.h), so a run of them goes between `arch_aes_begin`, which
+ * keeps those registers in the ARCH_AES_SAVE bytes it is given, and
+ * `arch_aes_end`, which puts them back. The kernel's own code uses none of
+ * them in between.
+ */
+#define ARCH_AES_SAVE 80
+
+/** Keep the registers the AES calls use in `save`. */
+void arch_aes_begin(uint8_t *save);
+
+/** Put back the registers `arch_aes_begin` kept in `save`. */
+void arch_aes_end(const uint8_t *save);
+
+/** Encrypt the four blocks at `b` with the round keys `ek`. */
+void arch_aes_encrypt4(const uint8_t *ek, uint8_t *b);
+
+/** Decrypt the four blocks at `b` with the round keys `dk`. */
+void arch_aes_decrypt4(const uint8_t *dk, uint8_t *b);
+
 /**
  * Copy `n` bytes from `src` to `dst`, one of them a user address, by the
  * processor's string moves, and return the bytes not copied, 0 when all

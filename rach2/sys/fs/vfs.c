@@ -7558,8 +7558,10 @@ static int sysfs_option(const char *key, const char *value)
     return -EINVAL;
 }
 
-const struct vfs_type vfs_devfs_type = {"devfs", devfs_mount,     &devfs_vops,    0, 1, 0, 0, 0, 0,
-                                        0,       VFS_DIRECT_NONE, devtmpfs_option};
+/* /dev's type, by Linux's name for it, which the mount tables show: systemd
+ * reads it there to judge whether udev's events will come. */
+const struct vfs_type vfs_devfs_type = {
+    "devtmpfs", devfs_mount, &devfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, devtmpfs_option};
 const struct vfs_type vfs_devpts_type = {"devpts", devpts_mount,    &devfs_vops,  0, 1, 0, 0, 0, 0,
                                          0,        VFS_DIRECT_NONE, devpts_option};
 const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 0, 1, 0, 0, 0, 0,

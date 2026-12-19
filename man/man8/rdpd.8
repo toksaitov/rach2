@@ -271,7 +271,11 @@ the processor.
 .It Ev RDP_VAAPI_CBR
 Set and not empty, VA-API codes at a constant bit rate, which it changes
 only by starting a new stream, though the driver takes a quantizer for
-each picture.
+each picture and the desktop is larger than 1920x1080.
+.It Ev RDP_VAAPI_QP
+Set and not empty, VA-API codes at quantizers it chooses for each picture
+on a desktop of any size, where the driver takes them; otherwise only on
+one larger than 1920x1080.
 .It Ev XKB_DEFAULT_LAYOUT , XKB_DEFAULT_VARIANT , XKB_DEFAULT_OPTIONS
 The system's keyboards and their options, which each desktop's keymap
 takes before the client's layout.

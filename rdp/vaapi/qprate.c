@@ -46,7 +46,7 @@ int rdp_qprate_pick(const struct rdp_qprate *r, uint32_t bitrate, uint32_t fps, 
     uint64_t bytes = area * r->cost[!!key] / 4096 / 16;
     int qp = RDP_SHARP_QP;
 
-    if (budget < share)
+    if (!key || budget < share)
         budget = share;
     /* 57/64 is 2 to the -1/6 within a thousandth. */
     for (; bytes > budget && qp < RDP_QPRATE_MAX; qp++)

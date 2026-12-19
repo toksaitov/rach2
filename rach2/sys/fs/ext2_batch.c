@@ -735,13 +735,17 @@ fail:
  * `write_error` set when it has none, and the failure recorded for each
  * description's next fsync and syncfs to report (`vfs_wb_err_set`). The
  * mount's flags and `write_error` are the VFS's, which the big lock keeps,
- * so it is taken for them. Returns `rc`.
+ * so it is taken for them. A memory refusal alone is returned without
+ * recording a failure. Returns `rc`.
  */
 int ext2_writeback_error(struct ext2_mount *em, int rc)
 {
     struct ext2_writeback *wb = em->wb;
     int big;
 
+    if (rc == -ENOMEM && !(em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED))) {
+        return rc;
+    }
     if (wb) {
         uint32_t flags = spin_lock_irqsave(&wb->lock);
 
@@ -752,6 +756,9 @@ int ext2_writeback_error(struct ext2_mount *em, int rc)
     }
     (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
     big = ext2_big_enter();
+    if (!(em->mnt->flags & VFS_MS_RDONLY)) {
+        klog(KLOG_WARN, "ext2", "writeback: error %d: remounting read-only", -rc);
+    }
     em->mnt->flags |= VFS_MS_RDONLY;
     if (!em->mnt->write_error) {
         em->mnt->write_error = rc;
@@ -946,8 +953,9 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
  * made the cache's room and waited out others' holds of the blocks
  * (`drain_enter`); so the lock waits on the disk only for what others took
  * meanwhile. Every EXT2_SERVICE_BLOCKS copies the drain offers the big lock,
- * with no buffer held: the point is the one where the next `bcache_get_blank`
- * may sleep, and `em->batch` keeps the batch while others run. A strict
+ * with no buffer held: the point is the one where the next `ext2_cache_get`
+ * may sleep, and `em->batch` keeps the batch while others run. A cache
+ * refusal waits for reclaim and retries the same image. A strict
  * mount holds the lock across its ordered writes, as its option asks: each
  * stage is synced and flushed before the next enters the cache, so that a
  * sync or an eviction can write only a stage whose dependencies are on the
@@ -1002,12 +1010,11 @@ static int drain_stages(struct ext2_mount *em, struct ext2_node **held, int *hel
                     goto fail;
                 }
             }
-            b = bcache_get_blank(em->dev, im->block);
+            b = ext2_cache_get(em, im->block, 1, &rc);
             if (!b) {
                 if (g != em->groups) {
                     ext2_group_unlock(em, g);
                 }
-                rc = -EIO;
                 goto fail;
             }
             k_memcpy(b->data, im->data, BCACHE_BLOCK_BYTES);

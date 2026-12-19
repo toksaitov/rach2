@@ -2,7 +2,7 @@
 # that there is no initrd, no loadable module and no boot loader of NixOS's.
 # NixOS would leave out the same for a container, but udev and the services of
 # the hardware with it; here they stay, to be chosen by their own options.
-{ lib, ... }:
+{ lib, pkgs, ... }:
 {
   imports = [
     ../activation
@@ -49,6 +49,25 @@
       DefaultDependencies=no
     '';
   };
+
+  # The kernel names a disk diskN and its partitions diskNpM, which systemd's
+  # 60-persistent-storage.rules passes over. These give them the links that
+  # file gives Linux's names, by the UUID and label of a file system or a swap
+  # area and by a partition's UUID and GPT name, so that /etc/fstab and
+  # swapDevices name a volume as on Linux.
+  services.udev.packages = [
+    (pkgs.writeTextDir "lib/udev/rules.d/60-rach2-storage.rules" ''
+      ACTION=="remove", GOTO="rach2_storage_end"
+      SUBSYSTEM!="block", GOTO="rach2_storage_end"
+      KERNEL!="disk[0-9]*", GOTO="rach2_storage_end"
+      IMPORT{builtin}="blkid"
+      ENV{ID_FS_USAGE}=="filesystem|other|crypto", ENV{ID_FS_UUID_ENC}=="?*", SYMLINK+="disk/by-uuid/$env{ID_FS_UUID_ENC}"
+      ENV{ID_FS_USAGE}=="filesystem|other|crypto", ENV{ID_FS_LABEL_ENC}=="?*", SYMLINK+="disk/by-label/$env{ID_FS_LABEL_ENC}"
+      ENV{ID_PART_ENTRY_UUID}=="?*", SYMLINK+="disk/by-partuuid/$env{ID_PART_ENTRY_UUID}"
+      ENV{ID_PART_ENTRY_SCHEME}=="gpt", ENV{ID_PART_ENTRY_NAME}=="?*", SYMLINK+="disk/by-partlabel/$env{ID_PART_ENTRY_NAME}"
+      LABEL="rach2_storage_end"
+    '')
+  ];
 
   nixpkgs.hostPlatform = "x86_64-linux";
   networking.hostName = lib.mkDefault "rach2";

@@ -1091,6 +1091,35 @@ and
 keep what is written and change nothing: suspend to idle leaves every
 console running, no oops is survived to raise the screen's level, and
 ramoops writes the log at a panic alone.
+.It Pa /sys/module/zswap/parameters
+The parameters of zswap, the pool of compressed pages in front of swap
+.Pq Xr swapon 2 ,
+as Linux has them, mode 0644, each a value and a newline.
+.Pa enabled ,
+.Ql Y ,
+whether the pool takes pages, which root sets as
+.Pa printk Ns 's
+are set; a page the pool holds stays there when it is turned off.
+.Pa compressor ,
+.Ql lz4 ,
+takes lz4 alone, with spaces around it, and refuses any other name with
+.Er ENOENT .
+.Pa max_pool_percent ,
+.Ql 20 ,
+is the share of the managed memory the pool may take, its frames and the
+heap pages of its records together.
+.Pa accept_threshold_percent ,
+.Ql 90 ,
+is the share of that limit the pool must come down to, once it is full,
+before it takes pages again.
+The two shares take what Linux's
+.Fn kstrtouint
+takes, a share above 100 counting as 100, and refuse other text with
+.Er EINVAL .
+The command line sets each as
+.Cm zswap. Ns Ar name Ns = .
+.Xr debugfs 5
+gives the pool's counts.
 .It Pa /sys/class/net/IF
 A directory for each network interface, named as
 .Xr ip 8

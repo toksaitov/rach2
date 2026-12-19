@@ -90,6 +90,10 @@ void fpu_cpu_setup(void);
  * `fnsave`. */
 int fpu_has_fxsr(void);
 
+/** Nonzero when CR4.OSFXSR is on, so that the SSE instructions run, and
+ * the state of their registers is saved with the rest. */
+int fpu_has_sse(void);
+
 /** The bytes of the XSAVE image, NT_X86_XSTATE's size, or 0 without
  * XSAVE. */
 uint32_t fpu_xstate_size(void);

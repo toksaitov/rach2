@@ -43,8 +43,14 @@
 #define ACK_STALL_NS  2000000000ULL
 /* A frame answered this long after twice the link's best round trip is late. */
 #define LATE_NS       100000000ULL
-/* How long, in ns, the picture stands still before it is coded again finer. */
-#define SHARPEN_IDLE_NS 150000000ULL
+/* How long, in ns, the picture stands still before it is coded again finer:
+ * at least SHARPEN_IDLE_NS, and a quarter more than the longest it stood
+ * between two changes of the motion that came before, up to
+ * SHARPEN_IDLE_MAX_NS. A pass in the middle of a motion that only paused, as
+ * a browser's scrolling does at 2992x1692 on two cores, would delay the next
+ * change by a whole picture coded finely. */
+#define SHARPEN_IDLE_NS     150000000ULL
+#define SHARPEN_IDLE_MAX_NS 500000000ULL
 /* The most passes that sharpen one picture: two seconds' at 30 a second. */
 #define SHARPEN_PASSES  60
 /* The passes in flight at least, whatever the frames in flight: one need not
@@ -605,12 +611,12 @@ int video_can_send(struct conn *c)
  * client shows: 0 when it may be now, UINT64_MAX when it needs no sharpening
  * or waits for an acknowledgement, which wakes the loop itself, and
  * TCP_POLL_NS when it waits for TCP to send. The first pass waits until no
- * change has come for SHARPEN_IDLE_NS and the client has taken the last, as
- * frames_out() counts; the passes then go at the frame ceiling, which the
- * caller keeps, with as many out as a round trip holds at that rate, and no
- * fewer than other frames or SHARPEN_IN_FLIGHT. The bytes out stay within
- * what the rate carries in a round trip, a pass at a time when one is
- * bigger, so that a change waits behind no queue on the link.
+ * change has come for the time SHARPEN_IDLE_NS describes and the client has
+ * taken the last, as frames_out() counts; the passes then go at the frame
+ * ceiling, which the caller keeps, with as many out as a round trip holds at
+ * that rate, and no fewer than other frames or SHARPEN_IN_FLIGHT. The bytes
+ * out stay within what the rate carries in a round trip, a pass at a time
+ * when one is bigger, so that a change waits behind no queue on the link.
  */
 uint64_t video_sharpen_ns(struct conn *c, uint64_t now)
 {
@@ -619,12 +625,14 @@ uint64_t video_sharpen_ns(struct conn *c, uint64_t now)
     uint64_t most = rtt * (g->fps ? g->fps : 30) / 1000000000ULL + 1;
     uint64_t bytes = 0, round = g->bitrate / 8 * rtt / 1000000000ULL;
     uint64_t wait = g->acks_suspended ? TCP_POLL_NS : UINT64_MAX;
+    uint64_t idle = g->motion_gap_ns + g->motion_gap_ns / 4;
     uint32_t id, out;
 
     if (!using_gfx(c) || !g->caps_confirmed || !g->coarse || !g->hw || g->keyframe)
         return UINT64_MAX;
-    if (now - g->change_ns < SHARPEN_IDLE_NS)
-        return g->change_ns + SHARPEN_IDLE_NS - now;
+    idle = idle < SHARPEN_IDLE_NS ? SHARPEN_IDLE_NS : idle > SHARPEN_IDLE_MAX_NS ? SHARPEN_IDLE_MAX_NS : idle;
+    if (now - g->change_ns < idle)
+        return g->change_ns + idle - now;
     if (video_blocked(c))
         return 10000000ULL;
     if (most < g->in_flight_max)
@@ -898,16 +906,27 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
  * passes again; a fine or small one leaves both as they were, so that a
  * blinking cursor neither ends nor renews the passes. A pass leaves the
  * picture coarse until the encoder calls it sharp or the pass is the last
- * that SHARPEN_PASSES allows.
+ * that SHARPEN_PASSES allows. A pass that the encoder found to be a change,
+ * since the picture moved again before the session took it whole, counts as
+ * a change: the next pass waits for the picture to stand still again.
  */
 static void sharpen_note(struct graphics *g, int pass, const struct rdp_encoded *out,
                          uint32_t bytes)
 {
     uint32_t small = rdp_small_bytes(g->hw_rate, g->fps);
+    uint64_t now = conn_now_ns();
 
-    if (!pass) {
+    if (!pass || (out && out->changed)) {
+        /* A pass between two changes ended the motion: the picture stood. */
+        if (g->change_ns && g->change_id + 1 == g->frame_id &&
+            now - g->change_ns < SHARPEN_IDLE_MAX_NS) {
+            if (now - g->change_ns > g->motion_gap_ns)
+                g->motion_gap_ns = now - g->change_ns;
+        } else {
+            g->motion_gap_ns = 0;
+        }
         g->change_id = g->frame_id;
-        g->change_ns = conn_now_ns();
+        g->change_ns = now;
         if (!out) {
             g->coarse = 0;
         } else if (out->qp > RDP_SHARP_QP || (out->qp < 0 && bytes >= small)) {

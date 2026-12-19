@@ -26,6 +26,10 @@ in
 writeShellScript "rdp-xfce" ''
   set -eu
   if [ "$#" -eq 0 ]; then
+    # rdpd's protection from the OOM killer ends here: the session's bus, its
+    # sound and what they start begin at 0, as at the machine.
+    read -r adj < /proc/self/oom_score_adj
+    [ "$adj" -ge 0 ] || echo 0 > /proc/self/oom_score_adj
     export XDG_STATE_HOME="$HOME/.local/state"
     export TERM=dumb
     . /etc/set-environment
@@ -79,6 +83,12 @@ writeShellScript "rdp-xfce" ''
     done
     echo 'rdp-xfce: the private audio server did not start' >&2
   ) &
+  # The compositor, Xwayland and the session manager take the protection
+  # that desktop-session@ gives them at the machine; the programs they start
+  # go back to 0.
+  { read -r adj < /etc/xdg/rach2-xfce/oom-score-adj &&
+      echo "$adj" > /proc/self/oom_score_adj; } ||
+    echo 'rdp-xfce: oom-score-adj: not given to the compositor' >&2
   exec ${labwc}/bin/labwc \
     --config-dir /etc/xdg/rach2-xfce/labwc --session ${session} >&2
 ''

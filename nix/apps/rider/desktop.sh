@@ -67,6 +67,15 @@ usage()
     exit 2
 }
 
+# library PATTERN: the first 64-bit library that the glob PATTERN finds in the
+# store, for xtest.py, since the store holds i686 builds of the same names.
+library()
+{
+    for f in $1; do
+        [ "$(od -An -tx1 -j4 -N1 "$f" 2> /dev/null | tr -d ' ')" = 02 ] && echo "$f" && return
+    done
+}
+
 # quote WORD: WORD as one word of sh.
 quote()
 {
@@ -195,8 +204,8 @@ case $node in
         ;;
     *) usage ;;
 esac
-x11=$(ls /nix/store/*-libx11-*/lib/libX11.so.6 2> /dev/null | head -n 1)
-xtst=$(ls /nix/store/*-libxtst-*/lib/libXtst.so.6 2> /dev/null | head -n 1)
+x11=$(library '/nix/store/*-libx11-*/lib/libX11.so.6')
+xtst=$(library '/nix/store/*-libxtst-*/lib/libXtst.so.6')
 [ -n "$x11" ] && [ -n "$xtst" ] || fail "no libX11 or libXtst in the store for xtest.py"
 pa=$(ls /nix/store/*-pulseaudio-*/bin/pulseaudio 2> /dev/null | head -n 1)
 [ -n "$pa" ] || fail "no PulseAudio in the store for a null sink, and the program could play aloud"

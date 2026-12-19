@@ -203,6 +203,11 @@ int fpu_has_fxsr(void)
     return use_fxsr;
 }
 
+int fpu_has_sse(void)
+{
+    return have_sse;
+}
+
 uint32_t fpu_xstate_size(void)
 {
     return use_xsave ? area_size : 0u;

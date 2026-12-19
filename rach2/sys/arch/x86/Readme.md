@@ -25,7 +25,7 @@ The platform defines what these shared headers declare. Each header states its c
 | `sys/iommu.h` | the VT-d units: domains for a device given to a VM, interrupt remapping, fault counts; x86-64 alone | `iommu/` ([VT-d](iommu/Readme.md)) |
 | `sys/fs/cpuinfo.h` | the text of `/proc/cpuinfo`, each processor's package, core and thread, and its caches | `cpuinfo.c` |
 | `sys/lib/kirq.h` | the interrupt flag saved around a section | `kirq.c` |
-| `sys/arch/arch.h` | the processor primitives and the hardware breakpoints | `cpu.c`, `debugreg.c` |
+| `sys/arch/arch.h` | the processor primitives, the AES instructions and the hardware breakpoints | `cpu.c`, `aesni.c`, `debugreg.c` |
 
 The walk of the PCI buses above configuration space is shared code, `sys/pci.c`, which also lists a hot plugged card's functions and gives their BARs addresses for ACPI's hot plug ([ACPI](../../acpi/Readme.md)). The drivers of the other devices only a PC has are kept by their subsystems and listed in this directory's `sources.mk`, and they alone include one of its headers, `portio.h`: the ATA channels ([block storage](../../block/Readme.md)), the Sound Blaster 16 and its ISA DMA ([audio](../../audio/Readme.md)), and the VGA text console, mode 13h and the framebuffer console ([display](../../display/Readme.md)).
 
@@ -71,7 +71,7 @@ The record keeps copies of what it points at, since the loader's memory goes to 
 
 ### The processor and its vectors
 
-`platform_cpu_init` writes the page attribute table, loads the architecture's GDT, TSS and IDT, and installs the exception handlers (`init_isr`), which enables interrupts. `pat_setup` (`pat.c`) makes entry 1 of `IA32_PAT` write-combining in place of write-through, for the framebuffer's mapping (`PTE_WC`), and leaves the other seven at their reset types. `init_idt` programs the 8259 pair (`pic.c`) to vectors 32 to 47 with every line unmasked but the keyboard's, whose byte would be lost if it came before its handler. `cpu.c`, `kcpu.c`, `kirq.c` and `portio.c` are the instructions: the primitives of `arch.h`, `cpuid` and the model-specific registers, the interrupt flag, and the I/O ports.
+`platform_cpu_init` writes the page attribute table, loads the architecture's GDT, TSS and IDT, and installs the exception handlers (`init_isr`), which enables interrupts. `pat_setup` (`pat.c`) makes entry 1 of `IA32_PAT` write-combining in place of write-through, for the framebuffer's mapping (`PTE_WC`), and leaves the other seven at their reset types. `init_idt` programs the 8259 pair (`pic.c`) to vectors 32 to 47 with every line unmasked but the keyboard's, whose byte would be lost if it came before its handler. `cpu.c`, `kcpu.c`, `kirq.c` and `portio.c` are the instructions: the primitives of `arch.h`, `cpuid` and the model-specific registers, the interrupt flag, and the I/O ports. `aesni.c` runs AES-256 on four blocks at a time with AES-NI for `lib/aes.c`, the instructions given as bytes, which TinyCC's assembler lacks, and keeps and puts back the five SSE registers it uses, since a fault that decrypts a swapped page runs with the faulting thread's registers live.
 
 | Vectors | Use |
 | --- | --- |
