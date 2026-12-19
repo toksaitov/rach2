@@ -409,6 +409,50 @@ void mm_rss_snapshot(struct mm *mm, unsigned long pages[MM_RSS_KINDS])
     }
 }
 
+/** Nothing: the test keeps no reverse map. */
+void rmap_init(size_t frames)
+{
+    (void)frames;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
+{
+    (void)dir;
+    (void)va;
+    (void)phys;
+    (void)list;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys)
+{
+    (void)dir;
+    (void)va;
+    (void)phys;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_move(struct page_dir *dir, uintptr_t from, uintptr_t to, uintptr_t phys)
+{
+    (void)dir;
+    (void)from;
+    (void)to;
+    (void)phys;
+}
+
+/** Nothing: the test keeps no page lists. */
+void lru_init(size_t frames)
+{
+    (void)frames;
+}
+
+/** Nothing: the test keeps no page lists. */
+void lru_make_anon(uintptr_t phys)
+{
+    (void)phys;
+}
+
 /* The file a row counts as in memory, a tmpfs file's or a memfd's. */
 static const struct vm_file *model_shmem;
 
