@@ -617,3 +617,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing; `nix/apps/unity/Readme.md` names the two ways around it.
 * Status: reported, by others: [UUM-44222](https://issuetracker.unity.com/issues/16678/scene-view-has-a-red-texture-overlay-when-the-project-is-using-urp-and-openglcore-graphics-api), closed Won't Fix; [UUM-139022](https://issuetracker.unity.com/issues/13400/scene-view-is-flickering-with-artifacts-and-redblue-color-when-graphics-api-is-set-to-openglcore-on-linux), red and blue in the Scene view on OpenGL core with Mesa on an Intel UHD 630, closed as not reproduced.
 * Next: a report with a reproduction on a current 6000.x release, Mesa's version and the Vulkan comparison; the [Unity Discussions thread](https://discussions.unity.com/t/corruption-in-scene-view-when-using-urp-in-opengl-on-linux-2022-2-3f1-2022-2-5f1-2022-2-6f1/909019) has more cases, up to 6000.3.22f1.
+
+## uutils' mkdir lets two processes make the same directory
+
+* Project: uutils coreutils 0.10.0, Ubuntu 26.04's `rust-coreutils` 0.10.0-1ubuntu2~26.04.2, whose `/usr/bin/mkdir` links to `/usr/lib/cargo/bin/coreutils/mkdir`; Rach2 keeps no source.
+* Fails: two processes that run `mkdir DIR` at once, with no `-p`, both exit 0 for one directory of one inode, where mkdir(2) lets one of them make it and POSIX's mkdir utility fails for the other. The code that does it was not read.
+* Found: 2026-12-19, the testing host, milestone 92, task #6622, whose test of the Lenovo's lock races two takers of a lock that one mkdir makes.
+* Reproduction: on ext4 or tmpfs, 300 rounds of two background shells that wait for one file, then run `mkdir DIR && stat -c %i DIR`, with DIR removed between rounds, gave both an inode in 40 rounds on ext4 and 18 on tmpfs, each time the same inode.
+* Evidence: task #6622's comments; `tools/flow/test_lenovo_lock.sh` on a directory of the testing host.
+* Rach2: `tools/flow/lenovo_lock.sh` makes the holder's file with the shell's noclobber, which opens it with O_EXCL, after the mkdir, so that two callers whose mkdir both succeed still make one holder, in commit e66faf13b. The lock lives on the Lenovo's NixOS, whose mkdir is GNU's, but its test races takers on the testing host too.
+* Status: unreported.
+* Next: read uutils' `src/uu/mkdir/src/mkdir.rs` at 0.10.0 and at its main branch for the step that takes an existing directory for one it made, then report it with the reproduction above.
