@@ -10,7 +10,7 @@
 # host's OpenSSL, and rdp-connection the pinned FreeRDP that
 # vendor/freerdp/build_freerdp.sh stages under build/vendor/freerdp/.
 # `probe` builds rdp-probe and rdp-relay, the client and the slow link of
-# tests/system/rdp/tcp/.
+# tests/system/rdp/tcp/, and ntlm-case, its check of FreeRDP's NTLM server.
 
 COMPONENT = rdp
 BUILDROOT = $(TOP)/build
@@ -177,6 +177,7 @@ OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o $(RDPD_OBJ) $(RELAY_OBJ) $(C
 
 PROBE_SRC = ../tests/system/rdp/tcp/rdp-probe.c ../tests/system/rdp/tcp/probe-clip.c
 RELAY_SRC = ../tests/system/rdp/tcp/rdp-relay.c
+NTLM_CASE_SRC = ../tests/system/rdp/tcp/ntlm-case.c
 
 .PHONY: all capture server probe freerdp clean
 
@@ -186,7 +187,7 @@ capture: $(CAPTURE_LIB) $(BUILD)/rdp-capdump $(TOOLS)
 
 server: $(PROGRAMS)
 
-probe: $(BUILD)/rdp-probe $(BUILD)/rdp-relay
+probe: $(BUILD)/rdp-probe $(BUILD)/rdp-relay $(BUILD)/ntlm-case
 
 freerdp: $(FREERDP_STAMP)
 
@@ -230,6 +231,11 @@ $(BUILD)/rdp-probe: $(PROBE_SRC) ../tests/system/rdp/tcp/probe.h $(FREERDP_STAMP
 	$(CC) $(filter-out -MMD -MP,$(CFLAGS)) $(FREERDP_CFLAGS) -o $@ $(PROBE_SRC) \
 	    -L $(FREERDP_DIR)/lib -Wl,-rpath,'$$ORIGIN/../vendor/freerdp/lib' -lfreerdp-client3 -lfreerdp3 \
 	    -lwinpr3 -lpthread
+
+$(BUILD)/ntlm-case: $(NTLM_CASE_SRC) $(BUILD)/auth/ntlm.o auth/auth.h $(FREERDP_STAMP)
+	$(CC) $(filter-out -MMD -MP,$(CFLAGS)) $(FREERDP_CFLAGS) -o $@ $(NTLM_CASE_SRC) \
+	    $(BUILD)/auth/ntlm.o -L $(FREERDP_DIR)/lib -Wl,-rpath,'$$ORIGIN/../vendor/freerdp/lib' \
+	    -lwinpr3 -lcrypto
 
 $(BUILD)/rdp-relay: $(RELAY_SRC)
 	@mkdir -p $(dir $@)

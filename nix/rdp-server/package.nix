@@ -62,7 +62,7 @@ stdenv.mkDerivation {
     ln -s ../libexec/rdpd "$out/bin/rdpd"
     install -Dm644 build/unifont.font "$out/unifont/unifont.font"
     install -Dm644 -t "$out/share/man/man8" man/man8/{rdpd,rdp-cred}.8
-    install -Dm755 -t "$tools/bin" build/rdp/{rdp-probe,rdp-relay,damage-case,encoder-case}
+    install -Dm755 -t "$tools/bin" build/rdp/{rdp-probe,rdp-relay,ntlm-case,damage-case,encoder-case}
     install -Dm755 -t "$tools/bin" build/rdp/{rdp-encodebench,rdp-portal}
     runHook postInstall
   '';

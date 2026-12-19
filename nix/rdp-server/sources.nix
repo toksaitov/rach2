@@ -13,6 +13,7 @@ lib:
     ../../man/man8/rdp-cred.8
     ../../tests/system/rdp/graphics/damage.c
     ../../tests/system/rdp/graphics/encoder.c
+    ../../tests/system/rdp/tcp/ntlm-case.c
     ../../tests/system/rdp/tcp/probe.h
     ../../tests/system/rdp/tcp/probe-clip.c
     ../../tests/system/rdp/tcp/rdp-probe.c

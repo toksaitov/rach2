@@ -45,6 +45,7 @@ static const char *const cases[] = {
     "credentials_open",
     "certificate_refused",
     "certificate_trusted",
+    "ntlm_clients",
     "screen_permission",
     "udp_transports",
     "udp_declined",
