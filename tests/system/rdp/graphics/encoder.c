@@ -1,5 +1,5 @@
 /* Check AVC delivery, padding, colour, fallback, refinement and a change of
- * rate, with one H.264 decoder. */
+ * rate, with one H.264 decoder, and the quantizers a VA path chooses. */
 
 #include <assert.h>
 #include <errno.h>
@@ -14,6 +14,7 @@
 #include "capture.h"
 #include "convert.h"
 #include "headers.h"
+#include "qprate.h"
 
 #define WIDTH   66
 #define HEIGHT  34
@@ -411,6 +412,45 @@ static void check_small(void)
 }
 
 /**
+ * Check the quantizer that a VA path whose driver takes one for each picture
+ * chooses for the rate: RDP_SHARP_QP for what fits, six steps coarser for
+ * each halving of the bytes left for a change, none coarser than
+ * RDP_QPRATE_MAX, and the line's backlog counted until the rate has carried
+ * it. A change of 65,536 pixels coded at 30 in 8,192 bytes costs twice that
+ * at RDP_SHARP_QP, 16,407 bytes by the steps of 57/64; learned again and
+ * again, it is chosen again for the same bytes, and 36 for half of them.
+ * What a refinement or a small change cost teaches nothing.
+ */
+static void check_qprate(void)
+{
+    const uint64_t second = 1000000000ULL;
+    struct rdp_qprate r;
+    uint64_t now = second;
+    int i;
+
+    rdp_qprate_init(&r);
+    assert(rdp_qprate_pick(&r, 8000000, 30, PAGE_W * PAGE_H, 1, now) == RDP_SHARP_QP);
+    assert(rdp_qprate_pick(&r, 8000000, 30, 8 * 16, 0, now) == RDP_SHARP_QP);
+    assert(rdp_qprate_pick(&r, 100000, 30, 8192ULL * 8192, 1, now) == RDP_QPRATE_MAX);
+    for (i = 0; i < 40; i++) {
+        now += 11 * second;
+        rdp_qprate_coded(&r, 131072, 30, 65536, 8192, 0, now);
+    }
+    now += 11 * second;
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == 30);
+    assert(rdp_qprate_pick(&r, 65536, 30, 65536, 0, now) == 36);
+    rdp_qprate_coded(&r, 131072, RDP_SHARP_QP, 0, 500000, 0, now);
+    rdp_qprate_coded(&r, 131072, RDP_SHARP_QP, 100, 1000, 0, now);
+    /* The 501,000 bytes just counted leave a frame's share, 546 bytes. */
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == RDP_QPRATE_MAX);
+    now += 40 * second;
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == 30);
+    rdp_qprate_coded(&r, 131072, 30, 65536, 8192, 0, now);
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now) == RDP_QPRATE_MAX);
+    assert(rdp_qprate_pick(&r, 131072, 30, 65536, 0, now + second / 2) == 30);
+}
+
+/**
  * Code a page of text and a new one over it, as a window opens, then the
  * new one again as refinements: the first within its share of the rate, the
  * whole picture sharp in PAGE_PASSES, its luma nearer the page than the
@@ -486,6 +526,88 @@ static void check_refine(enum rdp_codec codec)
     avcodec_free_context(&decoder);
 }
 
+/**
+ * On a GPU whose driver takes a quantizer for each picture, as i965 does for
+ * the HD 4400, with `vaapi-upload` and AVC420: a page drawn over another at
+ * 100 kbit/s comes out coarser than sharp; one refinement codes the whole
+ * picture at RDP_SHARP_QP, calls it sharp and brings its luma over 6 dB
+ * nearer the page; a change of rate starts no new stream; and a letter typed
+ * then, at 2 Mbit/s, is coded sharp at once. The figures are printed.
+ */
+static void check_va(void)
+{
+    static uint8_t pixels[PAGE_W * PAGE_H * 4], luma[PAGE_W * PAGE_H], uv[PAGE_W * PAGE_H / 2];
+    struct rdp_encoder_config config = {RDP_CODEC_AVC420,    RDP_FRAME_MEMORY, PAGE_W, PAGE_H,
+                                        RDP_FORMAT_XRGB8888, PAGE_FPS,         100000, 0};
+    struct rdp_frame source = {.width = PAGE_W,
+                               .height = PAGE_H,
+                               .stride = PAGE_W * 4,
+                               .data = pixels,
+                               .kind = RDP_FRAME_MEMORY,
+                               .format = RDP_FORMAT_XRGB8888,
+                               .fence_fd = -1,
+                               .memfd = -1};
+    struct rdp_nv12 nv12 = {luma, uv, PAGE_W, PAGE_W};
+    const struct rdp_encoder_ops *ops = rdp_encoder_find("vaapi-upload");
+    AVCodecContext *decoder = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_H264));
+    struct rdp_encoder *encoder = NULL;
+    struct rdp_encoded encoded;
+    double coarse, fine;
+    size_t change, pass;
+    int i, qp, rc;
+
+    assert(ops && decoder);
+    decoder->thread_count = 1;
+    assert(avcodec_open2(decoder, NULL, NULL) == 0);
+    rc = ops->open(&config, &encoder);
+    if (rc) {
+        fprintf(stderr, "rdp-graphics: vaapi: %s does not open: %s\n", ops->name, strerror(-rc));
+        exit(1);
+    }
+    if (encoder->rate_restarts) {
+        fputs("rdp-graphics: vaapi: the driver takes no quantizer for each picture\n", stderr);
+        exit(1);
+    }
+    for (i = 0; i < 2; i++) {
+        page(pixels, (unsigned)i + 1);
+        rdp_pack_nv12(&source, RDP_CODEC_AVC420, PAGE_W, PAGE_H, &nv12, NULL);
+        source.seq = (uint64_t)i + 1;
+        source.flags = i == 0 ? RDP_FRAME_FULL : 0;
+        source.ndamage = i;
+        source.damage[0] = (struct rdp_rect){0, 0, PAGE_W, PAGE_H};
+        assert(encoder->ops->encode(encoder, &source, 0, &encoded) == 0);
+        assert(encoded.keyframe == (i == 0) && encoded.nstreams == 1);
+        (void)distance(decoder, &encoded, luma);
+    }
+    coarse = distance(decoder, &encoded, luma);
+    qp = encoded.qp;
+    change = encoded.stream[0].size;
+    assert(qp > RDP_SHARP_QP && !encoded.sharp);
+    source.seq++;
+    source.ndamage = 0;
+    assert(encoder->ops->encode(encoder, &source, RDP_ENCODE_REFINE, &encoded) == 0);
+    assert(!encoded.keyframe && encoded.qp == RDP_SHARP_QP && encoded.sharp);
+    pass = encoded.stream[0].size;
+    fine = distance(decoder, &encoded, luma);
+    assert(encoder->ops->set_rate(encoder, 2000000, PAGE_FPS) == 0);
+    memset(pixels + (100 * PAGE_W + 100) * 4, 16, 8 * 4);
+    rdp_pack_nv12(&source, RDP_CODEC_AVC420, PAGE_W, PAGE_H, &nv12, NULL);
+    source.seq++;
+    source.ndamage = 1;
+    source.damage[0] = (struct rdp_rect){100, 100, 8, 1};
+    assert(encoder->ops->encode(encoder, &source, 0, &encoded) == 0);
+    printf("rdp-graphics: vaapi: %s: a new page at quantizer %d in %zu bytes, %.1f dB; refined at "
+           "%d in %zu bytes, %.1f dB; a letter at %d in %zu bytes\n",
+           ops->name, qp, change, coarse, RDP_SHARP_QP, pass, fine, encoded.qp,
+           encoded.stream[0].size);
+    fflush(stdout);
+    assert(!encoded.keyframe && encoded.qp == RDP_SHARP_QP && encoded.sharp);
+    assert(fine > coarse + 6);
+    (void)distance(decoder, &encoded, luma);
+    encoder->ops->close(encoder);
+    avcodec_free_context(&decoder);
+}
+
 /** Check headers alone, or also test conversion, recovery and refinement. */
 int main(int argc, char **argv)
 {
@@ -506,6 +628,13 @@ int main(int argc, char **argv)
         puts("rdp-graphics: conversion damage: pass");
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--vaapi") == 0) {
+        av_log_set_level(AV_LOG_QUIET);
+        check_qprate();
+        check_va();
+        puts("rdp-graphics: vaapi: pass");
+        return 0;
+    }
     check_headers();
     if (argc == 2 && strcmp(argv[1], "--headers") == 0) {
         puts("rdp-graphics: headers: pass");
@@ -519,6 +648,7 @@ int main(int argc, char **argv)
     paint(pixels);
     chroma(&source);
     check_small();
+    check_qprate();
     check_encoder(RDP_CODEC_AVC420, &source, 30);
     check_encoder(RDP_CODEC_AVC444, &source, 30);
     check_encoder(RDP_CODEC_AVC444V2, &source, 60);

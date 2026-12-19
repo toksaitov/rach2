@@ -23,6 +23,7 @@
 #include "egl.h"
 #include "encoder.h"
 #include "headers.h"
+#include "qprate.h"
 #include "vpp.h"
 
 #define MAX_SIDE 8192
@@ -69,6 +70,14 @@ struct h264 {
     uint8_t *last[2];
     int qp[2];      /* each view's quantizer when last coded, or -1 */
     int fine[2];    /* each view refined as far as it goes, as in sharp */
+    /* The driver takes a quantizer for a region of each picture, so that a
+     * VA path at a bit rate codes at constant quantizers it chooses itself,
+     * a refinement at RDP_SHARP_QP, and keeps its stream through a change of
+     * rate; without it the path codes at the constant bit rate it opened
+     * with. */
+    int roi;
+    struct rdp_qprate rate;
+    int held[2]; /* on the paths that choose: each view's coarsest quantizer at the client */
     int passes[2];  /* each view's refinements since it last changed */
     unsigned coded; /* the view coded last */
     uint64_t cpu_seq; /* sequence of the picture now in the CPU views */
@@ -129,6 +138,34 @@ static const char *render_node(void)
     return node && *node ? node : "/dev/dri/renderD128";
 }
 
+/**
+ * Whether the driver takes a quantizer delta for a region of a picture in
+ * the profile and entry point that FFmpeg's h264_vaapi opens, High and
+ * EncSlice. At a constant quantizer FFmpeg then passes each picture's
+ * AV_FRAME_DATA_REGIONS_OF_INTEREST to it. RDP_VAAPI_CBR, set and not
+ * empty, keeps the constant bit rate.
+ */
+static int takes_qp(VADisplay display)
+{
+    const char *cbr = getenv("RDP_VAAPI_CBR");
+    VAConfigAttrib attr = {.type = VAConfigAttribEncROI};
+    VAConfigAttribValEncROI roi;
+
+    if ((cbr && *cbr) ||
+        vaGetConfigAttributes(display, VAProfileH264High, VAEntrypointEncSlice, &attr, 1) !=
+            VA_STATUS_SUCCESS ||
+        attr.value == VA_ATTRIB_NOT_SUPPORTED)
+        return 0;
+    roi.value = attr.value;
+    return roi.bits.num_roi_regions > 0;
+}
+
+/** Whether this encoder chooses each picture's quantizer for its bit rate. */
+static int own_qp(const struct h264 *h)
+{
+    return h->roi && h->config.bitrate;
+}
+
 /** Open the render node and a pool of NV12 hardware frames. */
 static int open_device(struct h264 *h)
 {
@@ -138,6 +175,8 @@ static int open_device(struct h264 *h)
     if (av_hwdevice_ctx_create(&h->device, AV_HWDEVICE_TYPE_VAAPI, node, NULL, 0) < 0)
         return -ENOTSUP;
     h->display = ((AVVAAPIDeviceContext *)((AVHWDeviceContext *)h->device->data)->hwctx)->display;
+    h->roi = takes_qp(h->display);
+    h->base.rate_restarts = !h->roi;
     h->surfaces = av_hwframe_ctx_alloc(h->device);
     if (!h->surfaces)
         return -ENOMEM;
@@ -171,7 +210,9 @@ static int buffer_bits(const struct h264 *h, int refine)
  * Configure the same non-reordering H.264 encoder for both views. At a bit
  * rate libx264 codes at a constant rate factor, that of sharp text, within
  * that rate; refinements need its cap on the rate factor, which only that
- * mode has. VA-API codes at a constant bit rate.
+ * mode has. VA-API codes at a constant quantizer, RDP_SHARP_QP for every
+ * slice, which each picture's region of interest moves to the one chosen,
+ * or, where the driver takes no regions, at a constant bit rate.
  */
 static int open_codec(struct h264 *h)
 {
@@ -179,7 +220,7 @@ static int open_codec(struct h264 *h)
     const AVCodec *codec = avcodec_find_encoder_by_name(h->path == SOFTWARE ? "libx264" : "h264_vaapi");
     AVCodecContext *ctx;
     unsigned rate = c->fps * h->views;
-    int rc;
+    int rc, own = own_qp(h), cbr = c->bitrate && !own;
 
     if (!codec)
         return -ENOTSUP;
@@ -200,9 +241,9 @@ static int open_codec(struct h264 *h)
     /* A view's picture may follow one of the other view's; the second
      * reference keeps its own last picture in reach. */
     ctx->refs = h->path == SOFTWARE ? (int)h->views : 1;
-    ctx->bit_rate = h->path == SOFTWARE ? 0 : c->bitrate;
+    ctx->bit_rate = h->path == SOFTWARE || own ? 0 : c->bitrate;
     ctx->thread_count = 1;
-    if (c->bitrate) {
+    if (c->bitrate && !own) {
         ctx->rc_max_rate = c->bitrate;
         ctx->rc_buffer_size = buffer_bits(h, 0);
         /* Finer than sharp text spends the rate on nothing one sees, and
@@ -225,7 +266,7 @@ static int open_codec(struct h264 *h)
             return -ENOMEM;
         }
         av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
-        rc = av_opt_set(ctx->priv_data, "rc_mode", c->bitrate ? "CBR" : "CQP", 0);
+        rc = av_opt_set(ctx->priv_data, "rc_mode", cbr ? "CBR" : "CQP", 0);
         /* Timing SEI adds HRD fields to the SPS when coding at CBR. */
         if (rc >= 0)
             rc = av_opt_set(ctx->priv_data, "sei", "-timing", 0);
@@ -233,8 +274,8 @@ static int open_codec(struct h264 *h)
             avcodec_free_context(&ctx);
             return encode_error(rc);
         }
-        if (!c->bitrate)
-            av_opt_set_int(ctx->priv_data, "qp", c->qp, 0);
+        if (!cbr)
+            av_opt_set_int(ctx->priv_data, "qp", own ? RDP_SHARP_QP : c->qp, 0);
     }
     rc = avcodec_open2(ctx, codec, NULL);
     if (rc < 0) {
@@ -302,6 +343,7 @@ static int encoder_open(enum path path, const struct rdp_encoder_ops *ops,
     h->base.ops = ops;
     h->path = path;
     h->config = *c;
+    rdp_qprate_init(&h->rate);
     h->views = c->codec == RDP_CODEC_AVC420 ? 1 : 2;
     h->width = (c->width + 15) & ~15u;
     h->height = (c->height + 15) & ~15u;
@@ -646,16 +688,43 @@ static int wait_fence(int fd)
 }
 
 /**
- * Send a view and read exactly its Annex B picture. Sets *qp to the
+ * Have the whole of a VA picture coded at quantizer `qp`: a region of
+ * interest over all of it moves each macroblock's quantizer from the slice's,
+ * RDP_SHARP_QP, by `qp` less that, in FFmpeg's units of 1/51 for H.264.
+ */
+static int set_qp(const struct h264 *h, AVFrame *f, int qp)
+{
+    AVFrameSideData *sd =
+        av_frame_new_side_data(f, AV_FRAME_DATA_REGIONS_OF_INTEREST, sizeof(AVRegionOfInterest));
+    AVRegionOfInterest *roi;
+
+    if (!sd)
+        return -ENOMEM;
+    roi = (AVRegionOfInterest *)sd->data;
+    *roi = (AVRegionOfInterest){
+        .self_size = sizeof(*roi),
+        .bottom = (int)h->height,
+        .right = (int)h->width,
+        .qoffset = {qp - RDP_SHARP_QP, 51},
+    };
+    return 0;
+}
+
+/**
+ * Send a view and read exactly its Annex B picture. Codes it at quantizer
+ * `want`, or, when that is -1, as the rate control chooses. Sets *qp to the
  * picture's quantizer, or to -1 when the encoder does not report one.
  */
-static int encode_view(struct h264 *h, unsigned i, int key, int *qp)
+static int encode_view(struct h264 *h, unsigned i, int key, int want, int *qp)
 {
     AVFrame *f = h->path == SOFTWARE ? h->cpu[i] : h->gpu[i];
     const uint8_t *stats;
     size_t size;
     int rc;
 
+    av_frame_remove_side_data(f, AV_FRAME_DATA_REGIONS_OF_INTEREST);
+    if (want >= 0 && (rc = set_qp(h, f, want)) < 0)
+        return rc;
     f->pts = h->pts++;
     f->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     f->color_range = AVCOL_RANGE_MPEG;
@@ -680,8 +749,49 @@ static int encode_view(struct h264 *h, unsigned i, int key, int *qp)
     }
     /* libx264 reports the average quantizer, in lambda's units. */
     stats = av_packet_get_side_data(h->packet[i], AV_PKT_DATA_QUALITY_STATS, &size);
-    *qp = !stats || size < 4 ? -1 : (int)((AV_RL32(stats) + FF_QP2LAMBDA / 2) / FF_QP2LAMBDA);
+    *qp = want >= 0 ? want
+          : !stats || size < 4 ? -1
+                               : (int)((AV_RL32(stats) + FF_QP2LAMBDA / 2) / FF_QP2LAMBDA);
     return 0;
+}
+
+/**
+ * The pixels that a picture changes, for the quantizer that fits it: all of
+ * them for an IDR or a frame of a new size, none for a refinement, and those
+ * of the damage otherwise.
+ */
+static uint64_t change_area(const struct h264 *h, const struct rdp_frame *src, int key, int refine)
+{
+    uint64_t whole = (uint64_t)h->width * h->height, area = 0;
+    int i;
+
+    if (key || (src->flags & RDP_FRAME_FULL))
+        return whole;
+    if (refine)
+        return 0;
+    for (i = 0; i < src->ndamage; i++)
+        area += (uint64_t)src->damage[i].w * src->damage[i].h;
+    return area < whole ? area : whole;
+}
+
+/**
+ * Choose the quantizer of each view to code, `want`, on a path that chooses
+ * them: RDP_SHARP_QP for a refinement, which so brings the whole view there;
+ * for an IDR the one that fits the rate; for a change no finer than the
+ * coarsest the view holds at the client, so that the unchanged rest of it is
+ * not coded again, finer, with the change. Returns the pixels chosen for.
+ */
+static uint64_t choose_qp(struct h264 *h, const struct rdp_frame *src, int key, unsigned code,
+                          int refine, int want[2])
+{
+    uint64_t area = change_area(h, src, key, refine) * (code == 3 ? 2 : 1);
+    int qp = refine ? RDP_SHARP_QP
+                    : rdp_qprate_pick(&h->rate, h->config.bitrate, h->config.fps, area, key, now_ns());
+    unsigned i;
+
+    for (i = 0; i < h->views; i++)
+        want[i] = !key && !refine && h->held[i] > qp ? h->held[i] : qp;
+    return area;
 }
 
 /**
@@ -697,7 +807,9 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
     struct h264 *h = (struct h264 *)enc;
     const struct rdp_encoder_config *c = &h->config;
     unsigned i, code = 0;
-    int key, refine, rc, small = (int)rdp_small_bytes(c->bitrate, c->fps);
+    int key, refine, rc, small = (int)rdp_small_bytes(c->bitrate, c->fps), own = own_qp(h);
+    int want[2] = {-1, -1};
+    uint64_t area = 0, bytes = 0;
     AVFrame borrowed = {0};
     const AVFrame *main = h->cpu[0];
 
@@ -738,13 +850,16 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
             view_rows(h, i, i ? h->cpu[i] : main, 1);
     if (enc->input_done)
         enc->input_done(enc->input_arg);
+    if (own)
+        area = choose_qp(h, src, key, code, refine, want);
     /* libx264 takes a new rate, buffer and cap with the next picture. It
      * counts pictures at the views' rate, so one view alone is given the
      * rate of both. Within a buffer of one picture it keeps the top rows of
      * a refinement coarse, since the rest of the picture looks costly from
      * there, and they would stay so; the cap comes down over the passes, so
-     * that every row is coded finer in time. VA-API keeps what it opened
-     * with, so that its refinement is the plain picture again. */
+     * that every row is coded finer in time. VA-API at a constant bit rate
+     * keeps what it opened with, so that its refinement is the plain
+     * picture again. */
     if (h->path == SOFTWARE && c->bitrate) {
         int cap = REFINE_START - REFINE_STEP * h->passes[code == 2];
 
@@ -756,16 +871,22 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
     for (i = 0; i < h->views; i++) {
         if (!(code & (1u << i)))
             continue;
-        rc = encode_view(h, i, i == 0 && key, &h->qp[i]);
+        rc = encode_view(h, i, i == 0 && key, want[i], &h->qp[i]);
         if (rc < 0)
             goto fail;
-        /* A refinement under rdp_small_bytes() found little left to code;
-         * for the encoder that does not say the quantizer, the size alone
-         * counts. */
-        if (refine)
+        bytes += (uint64_t)h->packet[i]->size;
+        /* A view coded whole at one quantizer holds that one, and none
+         * coarser. Elsewhere a refinement under rdp_small_bytes() found
+         * little left to code; for the encoder that does not say the
+         * quantizer, the size alone counts. */
+        if (own) {
+            h->held[i] = h->qp[i];
+            h->fine[i] = h->held[i] <= RDP_SHARP_QP;
+        } else if (refine) {
             h->fine[i] = h->qp[i] <= RDP_SHARP_QP && h->packet[i]->size < small;
-        else if (h->qp[i] > RDP_SHARP_QP || (h->qp[i] < 0 && h->packet[i]->size >= small))
+        } else if (h->qp[i] > RDP_SHARP_QP || (h->qp[i] < 0 && h->packet[i]->size >= small)) {
             h->fine[i] = 0;
+        }
         h->passes[i] = refine ? h->passes[i] + 1 : 0;
         h->coded = i;
         out->qp = coarser(out->qp, h->qp[i]);
@@ -773,6 +894,8 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
         out->stream[out->nstreams++].size = h->packet[i]->size;
     }
     h->time.encoded_ns = now_ns();
+    if (own)
+        rdp_qprate_coded(&h->rate, c->bitrate, out->qp, area, bytes, key, h->time.encoded_ns);
     out->keyframe = !!(h->packet[0]->flags & AV_PKT_FLAG_KEY);
     /* Bit 0 of code is the luma view and bit 1 the chroma view, as in LC. */
     out->lc = h->views == 1 || code == 3 ? 0 : (int)code;
@@ -787,7 +910,8 @@ fail:
 
 /**
  * Reconfigure rate control. libx264 takes a new bit rate within its stream,
- * from encode(); otherwise the encoder opens again, keeping the old one if
+ * from encode(), and a VA path that chooses its quantizers takes it from the
+ * next picture; otherwise the encoder opens again, keeping the old one if
  * that fails.
  */
 static int encoder_rate(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps)
@@ -802,7 +926,7 @@ static int encoder_rate(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps)
         return 0;
     h->config.bitrate = bitrate;
     h->config.fps = fps;
-    if (h->path == SOFTWARE && old.bitrate && bitrate && old.fps == fps && !h->reset)
+    if ((h->path == SOFTWARE || h->roi) && old.bitrate && bitrate && old.fps == fps && !h->reset)
         return 0;
     rc = open_codec(h);
     if (rc)
@@ -812,7 +936,6 @@ static int encoder_rate(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps)
 
 const struct rdp_encoder_ops rdp_encoder_va_egl = {
     .name = "vaapi-egl",
-    .rate_restarts = 1,
     .open = export_open,
     .encode = encoder_encode,
     .set_rate = encoder_rate,
@@ -821,7 +944,6 @@ const struct rdp_encoder_ops rdp_encoder_va_egl = {
 
 const struct rdp_encoder_ops rdp_encoder_va_prime = {
     .name = "vaapi-prime",
-    .rate_restarts = 1,
     .open = prime_open,
     .encode = encoder_encode,
     .set_rate = encoder_rate,
@@ -830,7 +952,6 @@ const struct rdp_encoder_ops rdp_encoder_va_prime = {
 
 const struct rdp_encoder_ops rdp_encoder_va_upload = {
     .name = "vaapi-upload",
-    .rate_restarts = 1,
     .open = upload_open,
     .encode = encoder_encode,
     .set_rate = encoder_rate,
