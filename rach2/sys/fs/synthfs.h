@@ -461,6 +461,9 @@ int synth_sys_count(void);
 #define SYNTH_SYS_INOTIFY_INSTANCES      4
 #define SYNTH_SYS_INOTIFY_WATCHES        5
 #define SYNTH_SYS_MAX_MAP_COUNT          32
+/* The entry of vm/overcommit_memory, whose value is mm/commit.h's
+ * `vm_overcommit_memory`, which procfs reads and writes. */
+#define SYNTH_SYS_OVERCOMMIT_MEMORY      30
 #define SYNTH_SYS_OVERFLOWGID            33
 #define SYNTH_SYS_OVERFLOWUID            34
 #define SYNTH_SYS_BOOT_ID                36

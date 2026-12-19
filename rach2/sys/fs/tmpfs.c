@@ -212,7 +212,9 @@ static int removed(const struct tmpfs_node *d)
 
 /** A new node of `mode` for the directory `dir`, or of no directory for the
  * root and a memfd, with no hold, no name, the next inode number, the seal
- * TMPFS_SEAL_SEAL and the inode flags of `dir` that FL_INHERITED names; NULL
+ * TMPFS_SEAL_SEAL and the inode flags of `dir` that FL_INHERITED names,
+ * whose pages are charged to the committed memory one by one as they are
+ * taken, as Linux's shmem inodes have VM_NORESERVE (shmem.h); NULL
  * when the heap has no room or the mount no inode left (`ispace_take`). It
  * is owned as Linux's `inode_init_owner` owns one: by the caller's
  * file-system ids, but with the group of a setgid directory, which passes
@@ -246,6 +248,7 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
     n->seals = TMPFS_SEAL_SEAL;
     n->ino = ++tm->next_ino;
     n->data.quota = &tm->quota;
+    n->data.commit_each = 1;
     stamp(n, STAMP_A | STAMP_M | STAMP_C);
     return n;
 }
@@ -1877,6 +1880,7 @@ int tmpfs_secret_file(struct vfs_mount *mnt, void **node)
         return -ENOMEM;
     }
     n->data.quota = &n->secret->quota;
+    n->data.commit_each = 0;
     n->refs = 1;
     *node = n;
     return 0;

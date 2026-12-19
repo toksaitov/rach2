@@ -4,6 +4,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
+ * host-deps: tests/host/compat/commit_none.c
  *
  * The test includes both sources whole, with a pool of host pages for the
  * frames. A frame comes filled with 0xA5, as a real one comes with what its
@@ -36,6 +37,12 @@ static process_t process = {.fs = &process_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 
 static unsigned service_points;
+
+/** Count `pages` committed: nothing reads the count here. */
+void vm_commit_add(long pages)
+{
+    (void)pages;
+}
 
 /** The kernel's id of a user of the caller's namespace, which maps all. */
 int64_t uid_named(uint32_t id)

@@ -2,6 +2,7 @@
  * Check System V detach errors and metadata against a model unmapper.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/commit_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  *
  * Unused exports are declared private before including sysv.c, so the host
@@ -70,6 +71,14 @@ int32_t munmap_shm(uintptr_t addr, const struct shmem *sh, size_t size)
     CHECK(addr == ATTACHMENT && size == PAGE_SIZE, "unmap arguments");
     unmaps++;
     return replies[i];
+}
+
+/** A segment's charge, which the rows never refuse. */
+int shmem_commit(struct shmem *sh, uint32_t pages)
+{
+    (void)sh;
+    (void)pages;
+    return 0;
 }
 
 /** A removed segment has no attachment after a successful detach. */

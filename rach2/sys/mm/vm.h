@@ -109,11 +109,13 @@
  * writable, except on anonymous memory no page of which was written while
  * the region, or the one it was split from, held it (`vma_t`'s `anon`), as
  * Linux's mprotect_fixup drops it from a region with no anon_vma when the
- * protection changes. This kernel keeps no commit count; only smaps reads
- * it. */
+ * protection changes. The region's pages count in the committed memory,
+ * Linux's vm_committed_as (`vm_commit_pages`), for as long as it has the
+ * mark. */
 #define VM_PROT_ACCOUNT     0x80000u
-/* Kept the same way: the mapping was made with MAP_NORESERVE, as Linux's
- * VM_NORESERVE under overcommit_memory 0, and is never VM_PROT_ACCOUNT. */
+/* Kept the same way: the mapping was made with MAP_NORESERVE while
+ * overcommit_memory was not 2, as Linux's VM_NORESERVE, and is never
+ * VM_PROT_ACCOUNT. */
 #define VM_PROT_NORESERVE   0x100000u
 /* Kept the same way: the region is the vDSO's data page and KVM's clock
  * page, [vvar], which Linux maps VM_IO | VM_PFNMAP and without VM_MAYEXEC.
@@ -340,6 +342,9 @@ typedef struct vm_space {
     /* The bytes of the regions with VM_PROT_LOCKED, kept and read as
      * `type_total`. */
     uintptr_t locked;
+    /* The bytes of the regions with VM_PROT_ACCOUNT, kept and read as
+     * `type_total`; the space's share of `vm_commit_pages`. */
+    uintptr_t committed;
     uintptr_t heap_start;  /* initial program break (base of the heap VMA) */
     uintptr_t brk;         /* current program break (top of the heap VMA)  */
     uintptr_t stack_limit; /* lowest address the stack VMA may grow down to */
@@ -691,6 +696,40 @@ uintptr_t vm_find_mmap(vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t ba
 
 /** Bytes of [start, end) that regions cover. */
 uintptr_t vm_covered(const vm_space_t *vm, uintptr_t start, uintptr_t end);
+
+/** Bytes the regions with VM_PROT_ACCOUNT cover together, the space's
+ * charge to the committed memory, read as `vm_total`. */
+uintptr_t vm_committed(const vm_space_t *vm);
+
+/** Bytes of [start, end) that regions with VM_PROT_ACCOUNT cover: the
+ * charge a MAP_FIXED mapping over the range takes back, as Linux's
+ * mmap_region subtracts the pages of the regions it replaces. */
+uintptr_t vm_committed_in(const vm_space_t *vm, uintptr_t start, uintptr_t end);
+
+/** Bytes a fork's copy of `vm` charges (`vm_copy`): those of its regions
+ * with VM_PROT_ACCOUNT but VM_PROT_DONTFORK, as Linux's dup_mmap charges
+ * each region it copies. */
+uintptr_t vm_fork_committed(const vm_space_t *vm);
+
+/** Whether `vm_protect` with the access bits `prot` gives the region `r`
+ * VM_PROT_ACCOUNT, which it lacks: write asked of a private region that is
+ * neither writable, charged nor VM_PROT_NORESERVE, as Linux's
+ * mprotect_fixup charges one. 1 or 0. */
+int vm_protect_charges(const vma_t *r, uint32_t prot);
+
+/**
+ * The pages committed in every address space, Linux's vm_committed_as,
+ * which /proc/meminfo gives as Committed_AS: those of the regions with
+ * VM_PROT_ACCOUNT, which the regions' changes add and take away themselves,
+ * and the charges of memory without a region, shared memory's
+ * (`vm_commit_add`). Read without a lock, as a hint.
+ */
+uintptr_t vm_commit_pages(void);
+
+/** Add `pages`, of either sign, to `vm_commit_pages` in one step, for
+ * memory charged apart from the regions: shared anonymous memory, a System
+ * V segment and a tmpfs file's pages (shmem.h). */
+void vm_commit_add(long pages);
 
 /** Bytes the regions cover together: what RLIMIT_AS is measured against.
  * The word is read once, and the caller need not hold the regions' lock. */

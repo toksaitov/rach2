@@ -3,12 +3,15 @@
  */
 
 #include "shmem.h"
+#include "commit.h"
 
 #include "filemap.h"
 #include "kheap.h"
+#include "mm.h"
 #include "paging.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../proc/process.h"
 #include "../proc/sched.h"
 
 /* The most pages a file in memory has, SHMEM_MAX_SIZE of them. */
@@ -78,14 +81,39 @@ int shmem_quota_full(const struct shmem *sh)
     return q->limit && q->used >= q->limit;
 }
 
+/** The address space of the calling process, whose size the overcommit
+ * policy reads, or NULL for a kernel thread. */
+static const vm_space_t *caller_space(void)
+{
+    return current_proc && current_proc->mm ? &current_proc->mm->vm : NULL;
+}
+
+int shmem_commit(struct shmem *sh, uint32_t pages)
+{
+    int rc = commit_take(caller_space(), pages);
+
+    if (rc != 0) {
+        return rc;
+    }
+    sh->commit += pages;
+    sh->commit_each = 0;
+    return 0;
+}
+
 /** Count a frame the table takes: 1, or 0 when the quota has no room for
- * it. */
+ * it or the overcommit policy refuses its charge (`commit_each`). */
 static int take_page(struct shmem *sh)
 {
-    if (sh->quota) {
-        if (shmem_quota_full(sh)) {
+    if (sh->quota && shmem_quota_full(sh)) {
+        return 0;
+    }
+    if (sh->commit_each) {
+        if (commit_take(caller_space(), 1) != 0) {
             return 0;
         }
+        sh->commit++;
+    }
+    if (sh->quota) {
         sh->quota->used++;
     }
     sh->held++;
@@ -97,6 +125,10 @@ static void give_page(struct shmem *sh)
 {
     if (sh->quota) {
         sh->quota->used--;
+    }
+    if (sh->commit_each) {
+        sh->commit--;
+        vm_commit_add(-1);
     }
     sh->held--;
 }
@@ -351,6 +383,10 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
         if (sh->quota) {
             sh->quota->used++;
         }
+        if (sh->commit_each) {
+            sh->commit++;
+            vm_commit_add(1);
+        }
         *e = phys;
     }
     frame_ref(*e);
@@ -424,6 +460,8 @@ static void free_all(struct shmem *sh, int give_way)
         sh->policies = n->next;
         kfree(n);
     }
+    vm_commit_add(-(long)sh->commit);
+    sh->commit = 0;
 }
 
 void shmem_free(struct shmem *sh)

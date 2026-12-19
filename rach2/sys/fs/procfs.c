@@ -33,6 +33,7 @@
 #include "../network/ip6/ip6.h"
 #include "../network/ip6/route6.h"
 #include "../network/ip6/nd6.h"
+#include "../mm/commit.h"
 #include "../mm/filecache.h"
 #include "../mm/filemap.h"
 #include "../mm/kheap.h"
@@ -5146,7 +5147,9 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * test watches LowFree for the pool whose end makes a driver's allocation
  * fail. AnonHugePages is the memory transparent huge pages map, 2 MiB for each
  * one however many address spaces map it, the huge zero page aside
- * (`thp_mapped`). Slab, last, is the
+ * (`thp_mapped`). CommitLimit and Committed_AS are the overcommit policy's
+ * limit and the pages committed (mm/commit.h, `vm_commit_pages`), which
+ * Linux gives under the same names whatever the policy. Slab, last, is the
  * heap's pages but the buffer cache's, which the heap holds and Buffers
  * counts, in kilobytes: the kernel's own objects as Linux's slab holds them,
  * which BusyBox's nmeter adds to MemFree, Buffers and Cached, and subtracts
@@ -5166,6 +5169,8 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     uint32_t rcu_pending = rcu_callbacks_pending();
     uint32_t heap_pages = 0;
     size_t heap_bytes = 0;
+    size_t commit_limit_frames = commit_limit();
+    size_t committed = vm_commit_pages();
     struct lru_counts lru;
     struct rmap_counts rmap;
 
@@ -5219,6 +5224,10 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_frames_as_kb(t, low_free);
     ap_str(t, "SwapTotal:             0 kB\n");
     ap_str(t, "SwapFree:              0 kB\n");
+    ap_str(t, "CommitLimit:    ");
+    ap_frames_as_kb(t, commit_limit_frames);
+    ap_str(t, "Committed_AS:   ");
+    ap_frames_as_kb(t, committed);
     ap_str(t, "AnonHugePages:  ");
     ap_frames_as_kb(t, (size_t)anon_huge * 512u);
     ap_str(t, "KReclaimable:   ");
@@ -11019,8 +11028,8 @@ static int sysctl_get_long(const char *s, uint32_t len, uint32_t *at, unsigned l
 /* The /proc/sys files whose values are their owners' int variables: the
  * family of each one's handler in Linux 6.12.115 and the range a write must
  * fall in, its `extra1` and `extra2`, or an int's whole range where it has
- * none (kernel/sysctl.c, fs/file_table.c, fs/namei.c, mm/page-writeback.c,
- * kernel/watchdog.c, kernel/hung_task.c, kernel/panic.c,
+ * none (kernel/sysctl.c, mm/util.c, fs/file_table.c, fs/namei.c,
+ * mm/page-writeback.c, kernel/watchdog.c, kernel/hung_task.c, kernel/panic.c,
  * kernel/locking/lockdep.c, fs/notify/inotify/inotify_user.c,
  * net/ipv4/sysctl_net_ipv4.c, net/core/sysctl_net_core.c,
  * kernel/sched/core.c). The procfs
@@ -11038,6 +11047,7 @@ static const struct {
     {SYNTH_SYS_INOTIFY_INSTANCES, &inotify_max_user_instances, SYSCTL_ULONG, 0, 0x7FFFFFFF},
     {SYNTH_SYS_INOTIFY_WATCHES, &inotify_max_user_watches, SYSCTL_ULONG, 0, 0x7FFFFFFF},
     {SYNTH_SYS_MAX_MAP_COUNT, &vm_max_map_count, SYSCTL_INT, 0, 0x7FFFFFFF},
+    {SYNTH_SYS_OVERCOMMIT_MEMORY, &vm_overcommit_memory, SYSCTL_INT, 0, 2},
     {SYNTH_SYS_OVERFLOWGID, &ns_overflowgid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_OVERFLOWUID, &ns_overflowuid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_NR_OPEN, &fd_nr_open, SYSCTL_UINT, FD_NR_OPEN_MIN, FD_NR_OPEN_MAX},

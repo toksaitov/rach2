@@ -62,11 +62,26 @@ struct shmem {
     uint32_t maps;             /* the mappings of it, which a truncation reaches */
     struct shmem_quota *quota; /* the count its pages are held against, or NULL */
     struct shmem_policy *policies;
+    /* The pages it has charged to the committed memory (`vm_commit_pages`),
+     * which `shmem_free` gives back: its size, charged when it was made
+     * (`shmem_commit`), or with `commit_each` set, each page the table
+     * holds, charged as the table takes it, as Linux charges a shmem file
+     * with VM_NORESERVE (shmem_acct_blocks). */
+    uint32_t commit;
+    uint8_t commit_each;
 };
 
 /** Whether the quota of `sh` has no room for another page, which a mapping
  * that touches a page it lacks answers with SIGBUS, as Linux does. */
 int shmem_quota_full(const struct shmem *sh);
+
+/**
+ * Charge `pages` to the committed memory for `sh`, which holds no page, as
+ * Linux's shmem_acct_size charges the size of shared anonymous memory and
+ * of a System V segment when it is made, in place of a charge for each
+ * page: 0, or -ENOMEM when the overcommit policy refuses it (commit.h).
+ */
+int shmem_commit(struct shmem *sh, uint32_t pages);
 
 /** Read `count` bytes at `off` into `buf`, a hole as zeros: the bytes read,
  * fewer at the end of the data, or -EIO when no temporary mapping was free

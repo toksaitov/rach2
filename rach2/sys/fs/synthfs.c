@@ -295,8 +295,8 @@ static void synth_put_proc(char *out, int cap, int *pos, int pid, int tid)
  * namespace, whose texts procfs reads when the file is opened; the limits of
  * System V IPC (ipc/sysv.c), which util-linux's ipcs reads; IPv4 forwarding,
  * which this stack does not do; the limits of POSIX message queues
- * (ipc/mqueue.c); the swap's weight and the overcommit policy at Linux's
- * defaults, 60 and 0, which scripts read and nothing here acts on, there being
+ * (ipc/mqueue.c); the overcommit policy (mm/commit.h); the swap's weight at
+ * Linux's default, 60, which scripts read and nothing here acts on, there being
  * no swap; the regions a process may map (mm/vm.h); the ids an unmapped id
  * reads as (proc/ns.h); the boot's UUID and a new one for each open; the bounds
  * of descriptors and open files and the count of those open (fs/fd.h); whether
@@ -313,8 +313,8 @@ static void synth_put_proc(char *out, int cap, int *pos, int pid, int tid)
  * holds (fs/sleeplock.h); the loopback backlog's limit (ip.h); the last process
  * ID the reader's PID namespace gave out (proc/ns.h); the budgets of a drain of
  * the loopback backlog (ip.h); whether the scheduler keeps its statistics
- * (proc/fair.h); whether it schedules sessions as groups, RR's slice and
- * the real-time bandwidth (proc/autogroup.h, proc/sched.h); and net/ipv4/conf's
+ * (proc/fair.h); whether it schedules sessions as groups, RR's slice and the
+ * real-time bandwidth (proc/autogroup.h, proc/sched.h); and net/ipv4/conf's
  * directory (netconf.h). An entry whose text is empty is procfs's, which reads
  * its value when the file is opened. A new entry goes at the end, so that the
  * indices SYNTH_SYS_ names stay the same.
@@ -353,7 +353,7 @@ static const struct {
                {23, "msgsize_max", "8192\n"},
                {23, "queues_max", "256\n"},
                {0, "vm", 0},
-               {29, "overcommit_memory", "0\n"},
+               {29, "overcommit_memory", ""},
                {29, "swappiness", "60\n"},
                {29, "max_map_count", ""},
                {6, "overflowgid", ""},
@@ -570,17 +570,28 @@ int synth_sys_ipv4(int entry, const char **dir, int *key)
 }
 
 /* The entries outside a range of `synth_sys_writable`'s that take a write. */
-static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,           SYNTH_SYS_DOMAINNAME,
-                                        SYNTH_SYS_IP_FORWARD,         SYNTH_SYS_NR_OPEN,
-                                        SYNTH_SYS_FILE_MAX,           SYNTH_SYS_RANDOMIZE_VA_SPACE,
-                                        SYNTH_SYS_MAX_MNT_NAMESPACES, SYNTH_SYS_PANIC,
-                                        SYNTH_SYS_PANIC_ON_OOPS,      SYNTH_SYS_LOCK_STAT,
-                                        SYNTH_SYS_NETDEV_MAX_BACKLOG, SYNTH_SYS_NS_LAST_PID,
-                                        SYNTH_SYS_NETDEV_BUDGET,      SYNTH_SYS_NETDEV_BUDGET_USECS,
-                                        SYNTH_SYS_SCHED_SCHEDSTATS,   SYNTH_SYS_PID_MAX,
-                                        SYNTH_SYS_SCHED_AUTOGROUP,    SYNTH_SYS_SCHED_RR_TIMESLICE,
-                                        SYNTH_SYS_SCHED_RT_PERIOD,    SYNTH_SYS_SCHED_RT_RUNTIME,
-                                        SYNTH_SYS_IP_LOCAL_PORT_RANGE};
+static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,
+                                        SYNTH_SYS_DOMAINNAME,
+                                        SYNTH_SYS_IP_FORWARD,
+                                        SYNTH_SYS_NR_OPEN,
+                                        SYNTH_SYS_FILE_MAX,
+                                        SYNTH_SYS_RANDOMIZE_VA_SPACE,
+                                        SYNTH_SYS_MAX_MNT_NAMESPACES,
+                                        SYNTH_SYS_PANIC,
+                                        SYNTH_SYS_PANIC_ON_OOPS,
+                                        SYNTH_SYS_LOCK_STAT,
+                                        SYNTH_SYS_NETDEV_MAX_BACKLOG,
+                                        SYNTH_SYS_NS_LAST_PID,
+                                        SYNTH_SYS_NETDEV_BUDGET,
+                                        SYNTH_SYS_NETDEV_BUDGET_USECS,
+                                        SYNTH_SYS_SCHED_SCHEDSTATS,
+                                        SYNTH_SYS_PID_MAX,
+                                        SYNTH_SYS_SCHED_AUTOGROUP,
+                                        SYNTH_SYS_SCHED_RR_TIMESLICE,
+                                        SYNTH_SYS_SCHED_RT_PERIOD,
+                                        SYNTH_SYS_SCHED_RT_RUNTIME,
+                                        SYNTH_SYS_IP_LOCAL_PORT_RANGE,
+                                        SYNTH_SYS_OVERCOMMIT_MEMORY};
 
 int synth_sys_writable(int entry)
 {

@@ -8,6 +8,7 @@
 #include "fs/cgroup2/cgroup2.h"
 #include "fs/sysfs_dev.h"
 #include "fs/vfs.h"
+#include "mm/commit.h"
 #include "mm/pressure.h"
 #include "proc/ns.h"
 
@@ -15,6 +16,7 @@ void components_start(void)
 {
     ns_start();
     mem_start();
+    commit_start();
     mountapi_start();
     sysfs_dev_start();
     cgroup_start();

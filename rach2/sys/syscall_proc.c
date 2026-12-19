@@ -9,6 +9,7 @@
 #include "fpu.h"
 #include "lib/lockdep.h"
 #include "../kernel.h"
+#include "mm/commit.h"
 #include "mm/filecache.h"
 #include "mm/kheap.h"
 #include "mm/regions.h"
@@ -90,6 +91,7 @@
 #include "network/net.h"
 #include "cmdline.h" /* kcmdline_has, for the rach2.stackoverrun test switch */
 #include "mm/filemap.h"
+#include "mm/shmem.h"
 #include "mm/mm.h"
 #include "fs/tmpfs.h"
 #include "fs/devfs.h"
@@ -2170,6 +2172,21 @@ typedef char
  * every failure is an error execve returns. 0, -ENOEXEC, -ENOMEM, -EIO, or an
  * error of `exec_interp` or of a mount's read.
  */
+/**
+ * Whether the overcommit policy takes the charges of the new image in `s`,
+ * which its regions have made: the committed memory must fit once the
+ * caller's image goes, whose charges go with it unless another process
+ * shares the address space, as Linux's exec drops the old mm before it maps
+ * the new image's segments (exec_mmap). 0, or -ENOMEM.
+ */
+static int exec_commit_check(const struct exec_state *s)
+{
+    const struct mm *old = current_proc->mm;
+    long leaving = old && old->users == 1 ? (long)(vm_committed(&old->vm) / PAGE_SIZE) : 0;
+
+    return commit_check(&s->mm->vm, 0, -leaving);
+}
+
 static int32_t exec_build(struct exec_state *s)
 {
     struct uimage_aux aux;
@@ -2217,7 +2234,7 @@ static int32_t exec_build(struct exec_state *s)
         (s->layout.interp[0] != '\0' && elf_add_vmas(&s->mm->vm, &s->iimg) != 0) ||
         (ehdr = vdso_map(&s->mm->vm, vdso_at, abi)) < 0 ||
         (base < s->stack_top - PAGE_SIZE && !vm_grow_stack(&s->mm->vm, base, RLIM_INFINITY)) ||
-        vm_total(&s->mm->vm) > current_proc->rlim[RLIM_AS].cur) {
+        vm_total(&s->mm->vm) > current_proc->rlim[RLIM_AS].cur || exec_commit_check(s) != 0) {
         return -ENOMEM;
     }
     aux.sysinfo_ehdr = (uintptr_t)ehdr;
@@ -2907,6 +2924,29 @@ void proc_vfork_release(process_t *p)
 }
 
 /**
+ * Whether the overcommit policy takes the charges of a fork's copy of
+ * `vm`: those of its regions with VM_PROT_ACCOUNT but VM_PROT_DONTFORK, each
+ * judged beside those before it, as Linux's dup_mmap charges the regions it
+ * copies one after another (`vm_fork_committed`). 0, or -ENOMEM.
+ */
+static int fork_commit_check(const vm_space_t *vm)
+{
+    uintptr_t pending = 0;
+    const vma_t *r;
+
+    for (r = vm_first(vm); r; r = vm_next(r)) {
+        if ((r->prot & (VM_PROT_ACCOUNT | VM_PROT_DONTFORK)) != VM_PROT_ACCOUNT) {
+            continue;
+        }
+        if (commit_check(vm, (r->end - r->start) / PAGE_SIZE, (long)(pending / PAGE_SIZE)) != 0) {
+            return -ENOMEM;
+        }
+        pending += r->end - r->start;
+    }
+    return 0;
+}
+
+/**
  * The address space of the child `do_fork` makes: `mm` itself, with one
  * more reference, under CLONE_VM, and otherwise a copy-on-write copy of its
  * pages and regions; an empty one for a kernel thread's child. NULL when no
@@ -2929,7 +2969,8 @@ static struct mm *fork_mm(struct mm *mm, uint32_t flags)
     }
     mmap_write_lock(mm);
     mm_note_anon(mm, 0, ~(uintptr_t)0);
-    failed = paging_fork_copy(mm, copy->dir) != 0 || vm_copy(&copy->vm, &mm->vm) != 0;
+    failed = fork_commit_check(&mm->vm) != 0 || paging_fork_copy(mm, copy->dir) != 0 ||
+             vm_copy(&copy->vm, &mm->vm) != 0;
     if (!failed) {
         mm_copy_info(copy, mm);
         failed = arch_mm_copy(copy, mm) != 0;
@@ -8623,6 +8664,9 @@ static long brk_change(vm_space_t *vm, uintptr_t req, uintptr_t *old_top_out,
             !mem_lock_room(vm_locked(vm) / PAGE_SIZE, (new_top - old_top) / PAGE_SIZE)) {
             return (long)vm->brk;
         }
+        if (commit_check(vm, (new_top - old_top) / PAGE_SIZE, 0) != 0) {
+            return (long)vm->brk;
+        }
         mm_note_anon(current_proc->mm, old_top, new_top);
         if (vm_insert(vm, old_top, new_top,
                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_ACCOUNT | vm->def_prot,
@@ -9014,6 +9058,14 @@ static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, str
     return 0;
 }
 
+/** Whether a mapping with mmap's `flags` is charged to the committed
+ * memory as Linux charges one: always under overcommit_memory 2, which
+ * ignores MAP_NORESERVE, and otherwise without MAP_NORESERVE. */
+static int mmap_reserves(uint32_t flags)
+{
+    return !(flags & MAP_NORESERVE) || vm_overcommit_memory == OVERCOMMIT_NEVER;
+}
+
 /**
  * The file or shared memory a new mapping of `len` bytes maps, with the
  * region kind it makes, into `src`, whose protection and page offset the
@@ -9027,8 +9079,11 @@ static int32_t mmap_object(fd_entry_t *e, int fd, int shared, uintptr_t len, str
  * Anonymous memory has its pages from its own first on, so its offset is
  * set to 0, as Linux ignores it. The alignment is MAP_THP_ANON for private
  * anonymous memory but /dev/zero's, `mmap_file`'s for a file, and
- * MAP_THP_NONE for any other. It may sleep, finding the path of an object
- * that maps itself.
+ * MAP_THP_NONE for any other. Shared anonymous memory charges its length to
+ * the committed memory, or each page as it is touched when the policy
+ * takes MAP_NORESERVE (`mmap_reserves`), as Linux's shmem_zero_setup does,
+ * and is -ENOMEM when the overcommit policy refuses the charge. It may
+ * sleep, finding the path of an object that maps itself.
  */
 static int32_t mmap_backing(uint32_t flags, int fd, uintptr_t len, struct map_source *src)
 {
@@ -9060,7 +9115,18 @@ static int32_t mmap_backing(uint32_t flags, int fd, uintptr_t len, struct map_so
     if (shared) {
         src->file = filemap_anon_shared();
         src->type = VM_SHARED;
-        return src->file ? 0 : -ENOMEM;
+        if (!src->file) {
+            return -ENOMEM;
+        }
+        if (!mmap_reserves(flags)) {
+            filemap_shmem(src->file)->commit_each = 1;
+        } else if ((rc = shmem_commit(filemap_shmem(src->file), (uint32_t)(len / PAGE_SIZE))) !=
+                   0) {
+            vm_file_put(src->file);
+            src->file = NULL;
+            return rc;
+        }
+        return 0;
     }
     if (flags & MAP_ANONYMOUS) {
         src->thp = MAP_THP_ANON;
@@ -9245,6 +9311,11 @@ static long mmap_install(uintptr_t addr, uintptr_t len, uint32_t flags, uint32_t
     if (rc == 0 && (flags & MAP_FIXED) && vm_sealed_at(vm, base, base + len) < base + len) {
         rc = -EPERM;
     }
+    if (rc == 0 && (src->prot & VM_PROT_ACCOUNT)) {
+        uintptr_t held = (flags & MAP_FIXED) ? vm_committed_in(vm, base, base + len) : 0;
+
+        rc = commit_check(vm, (len - held) / PAGE_SIZE, 0);
+    }
     if (rc == 0 && (flags & MAP_FIXED)) {
         if (vm_reserve(vm, 2) == 0) {
             (void)regions_unmap(mm, base, base + len);
@@ -9268,14 +9339,14 @@ static long mmap_install(uintptr_t addr, uintptr_t len, uint32_t flags, uint32_t
 
 /**
  * The charge mark of a new mapping with mmap's `flags` and the kind and
- * protection in `src`: VM_PROT_NORESERVE for MAP_NORESERVE, as Linux sets
- * VM_NORESERVE under overcommit_memory 0; VM_PROT_ACCOUNT for any other
- * private writable mapping, as Linux's accountable_mapping charges one; or
- * none.
+ * protection in `src`: VM_PROT_NORESERVE for MAP_NORESERVE that the policy
+ * takes, as Linux sets VM_NORESERVE (`mmap_reserves`); VM_PROT_ACCOUNT for
+ * any other private writable mapping, as Linux's accountable_mapping
+ * charges one; or none.
  */
 static uint32_t mmap_charge(uint32_t flags, const struct map_source *src)
 {
-    if (flags & MAP_NORESERVE) {
+    if (!mmap_reserves(flags)) {
         return VM_PROT_NORESERVE;
     }
     return src->type != VM_SHARED && (src->prot & VM_PROT_WRITE) ? VM_PROT_ACCOUNT : 0u;
@@ -9679,6 +9750,36 @@ static long mprotect_refused(const struct mm *mm, uintptr_t addr, uintptr_t leng
  * arch_override_mprotect_pkey chooses. The caller holds the regions' lock
  * to write.
  */
+/**
+ * Where mprotect's change of [addr, stop) to the access bits `prot` stops
+ * for the overcommit policy: the start, `addr` at the least, of the first
+ * region that the change charges (`vm_protect_charges`) and whose charge
+ * the policy refuses beside those of the regions before it, with `*why` -1,
+ * as Linux's mprotect_fixup answers ENOMEM for that region after it changed
+ * those before; `stop` when every charge fits.
+ */
+static uintptr_t mprotect_commit_stop(const vm_space_t *vm, uintptr_t addr, uintptr_t stop,
+                                      uint32_t prot, int *why)
+{
+    uintptr_t pending = 0;
+    const vma_t *r;
+
+    for (r = vm_lower(vm, addr); r && r->start < stop; r = vm_next(r)) {
+        uintptr_t s = r->start > addr ? r->start : addr;
+        uintptr_t e = r->end < stop ? r->end : stop;
+
+        if (!vm_protect_charges(r, prot)) {
+            continue;
+        }
+        if (commit_check(vm, (e - s) / PAGE_SIZE, (long)(pending / PAGE_SIZE)) != 0) {
+            *why = -1;
+            return s;
+        }
+        pending += e - s;
+    }
+    return stop;
+}
+
 static long mprotect_key_locked(isr_params_t *params, int key)
 {
     uintptr_t addr = SC_ARG(params, 0);
@@ -9726,6 +9827,7 @@ static long mprotect_key_locked(isr_params_t *params, int key)
         exec_key = mm->pkey_exec;
     }
     stop = vm_protect_stop(&mm->vm, addr, end, vmprot, &why);
+    stop = mprotect_commit_stop(&mm->vm, addr, stop, vmprot, &why);
     mm_note_anon(mm, addr, stop);
     rc = vm_protect_key(&mm->vm, addr, stop, vmprot, key, exec_key);
     if (rc != 0) {
@@ -9953,6 +10055,10 @@ static long mremap_locked(isr_params_t *params, vm_space_t *vm, int *populate)
     if ((r->prot & VM_PROT_LOCKED) && new_len > old_len &&
         !mem_lock_room(vm_locked(vm) / PAGE_SIZE, (new_len - old_len) / PAGE_SIZE)) {
         return -EAGAIN;
+    }
+    if ((r->prot & VM_PROT_ACCOUNT) && new_len > old_len &&
+        commit_check(vm, (new_len - old_len) / PAGE_SIZE, 0) != 0) {
+        return -ENOMEM;
     }
     rc = remap_resize(r, addr, old_len, new_len, flags, to);
     *populate = locked && new_len > old_len;

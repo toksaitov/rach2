@@ -23,6 +23,7 @@
 #include "../proc/smp.h"
 #include "../proc/tgroup.h"
 #include "../lib/spinlock.h"
+#include "commit.h"
 #include "mm.h"
 #include "filemap.h"
 #include "notify.h"
@@ -1289,16 +1290,24 @@ static int pkey_allows(const struct mm *mm, const vma_t *vma, int write)
 /**
  * Grow the stack down to `page` for a fault outside every region, as
  * `vm_grow_stack` does under RLIMIT_AS `as_limit`; a locked stack's growth
- * also counts against RLIMIT_MEMLOCK, as Linux's acct_stack_growth checks
- * it. 1 if grown, 0 if not. The caller holds `vm`'s lock to write, which
+ * also counts against RLIMIT_MEMLOCK, and a charged one's must fit the
+ * overcommit policy (commit.h), as Linux's acct_stack_growth checks both.
+ * 1 if grown, 0 if not. The caller holds `vm`'s lock to write, which
  * guards every change of the regions (mm.h).
  */
 static int grow_stack(vm_space_t *vm, uintptr_t page, uintptr_t as_limit)
 {
     const vma_t *above = vm_lower(vm, page);
 
-    if (above && above->type == VM_STACK && (above->prot & VM_PROT_LOCKED) && page < above->start &&
+    if (!above || above->type != VM_STACK || page >= above->start) {
+        return vm_grow_stack(vm, page, as_limit);
+    }
+    if ((above->prot & VM_PROT_LOCKED) &&
         !mem_lock_room(vm_locked(vm) / PAGE_SIZE, (above->start - page) / PAGE_SIZE)) {
+        return 0;
+    }
+    if ((above->prot & VM_PROT_ACCOUNT) &&
+        commit_check(vm, (above->start - page) / PAGE_SIZE, 0) != 0) {
         return 0;
     }
     return vm_grow_stack(vm, page, as_limit);
