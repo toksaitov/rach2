@@ -457,18 +457,14 @@ uint64_t swap_area_lba(const struct swap_area *a, uint32_t page)
 }
 
 /** Decrypt in place with the key `xts` the page that frame `phys` read from
- * sector `lba`. Sleeps for nothing. */
+ * sector `lba`. Sleeps for nothing. The frame is mapped with `kmap_cpu`, as
+ * `write_run` maps it, since a sweep of `kmap_temp`'s slots waits for every
+ * processor's answer with the big lock held. */
 static void page_decrypt(const struct aes_xts *xts, uint64_t lba, uintptr_t phys)
 {
     uint32_t flags;
-    void *va = kmap_temp(phys);
+    void *va = kmap_cpu(phys, &flags);
 
-    if (va) {
-        aes_xts_decrypt(xts, lba, va, va, PAGE_SIZE);
-        kunmap_temp(va);
-        return;
-    }
-    va = kmap_cpu(phys, &flags); /* every temporary slot is held */
     aes_xts_decrypt(xts, lba, va, va, PAGE_SIZE);
     kunmap_cpu(va, flags);
 }
@@ -911,16 +907,21 @@ static void jobs_sort(struct job *jobs, uint32_t n)
  * writer's buffer, encrypted when the area has a key, and the request copies
  * the buffer again into its own. The frames do not change meanwhile: no
  * entry maps them writable (swap.h). Sets each job's status.
+ *
+ * Each frame is mapped on this processor alone (`kmap_cpu`), with
+ * interrupts off for its copy. A slot of `kmap_temp` may need a sweep,
+ * which drops every processor's translations and waits for each to answer
+ * with the big lock held, for as long as a virtual processor is not run.
  */
 static void write_run(struct job *jobs, uint32_t n)
 {
     const struct swap_area *a = &swap_areas[SWAP_AREA_OF(jobs[0].slot)];
     uint64_t lba = swap_area_lba(a, SWAP_PAGE_OF(jobs[0].slot));
-    uint32_t i;
+    uint32_t i, flags;
     int rc;
 
     for (i = 0; i < n; i++) {
-        void *src = kmap_temp((uintptr_t)jobs[i].frame * PAGE_SIZE);
+        void *src = kmap_cpu((uintptr_t)jobs[i].frame * PAGE_SIZE, &flags);
         uint8_t *dst = _buffer + (size_t)i * PAGE_SIZE;
 
         if (a->xts) {
@@ -929,7 +930,7 @@ static void write_run(struct job *jobs, uint32_t n)
         } else {
             k_memcpy(dst, src, PAGE_SIZE);
         }
-        kunmap_temp(src);
+        kunmap_cpu(src, flags);
     }
     rc = lba ? block_request(a->dev, 1, lba, n * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer) : -EIO;
     for (i = 0; i < n; i++) {
