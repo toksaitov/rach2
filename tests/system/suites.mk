@@ -1925,6 +1925,35 @@ $(IMAGES_DIR)/mempressure-swap.disk: $(MKMBR)
 	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 36864; \
 	    mv "$$tmp" $@
 
+# tests/kvm/stall-load.sh, run by hand: working sets that hold free memory
+# between the reclaim marks beside mapped files, dirty pages, graphics objects
+# and SSH, on a RAM root and a private data disk of 2 GiB, sparse, with one
+# ext2 partition; and the host's probe of SSH.
+$(ARCH_BUILD)/utils/sbin/test/stall-load: tests/kvm/stall-load.c $(LIBC_STAMP)
+	@mkdir -p $(@D)
+	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
+	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
+
+$(IMAGES_DIR)/stall-load.krffs: krffs/manifests/stall-load.manifest \
+    tests/kvm/stall-load-init.sh $(IMAGE_TOOLS) $(BUSYBOX_BIN) $(DROPBEAR_BIN) \
+    $(ARCH_BUILD)/utils/sbin/test/stall-load | preflight krffs
+	$(MKIMAGE) krffs/manifests/stall-load.manifest $@ 8 1024
+
+$(IMAGES_DIR)/stall-load.disk: $(MKMBR)
+	@mkdir -p $(@D)
+	@set -e; tmp=$@.tmp; trap 'rm -f "$$tmp"' EXIT INT TERM; \
+	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=2048; \
+	    $(MKMBR) --lba "$$tmp" 2048:4192256:83; \
+	    . tools/setup/e2fsprogs_path.sh; \
+	    E2FSPROGS_FAKE_TIME=1 mke2fs -q -F -t ext2 -b 4096 -I 128 \
+	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 524032; \
+	    mv "$$tmp" $@
+
+build/tests/kvm/stall-probe: tests/kvm/stall-probe.c
+	@mkdir -p $(@D)
+	$(HOST_LINK) -std=c99 -D_POSIX_C_SOURCE=200809L
+
 # `tests/run cgroup2`: the cgroup v2 hierarchy from process 1 of a machine of
 # its own: a service started into its group with clone3, whose worker stays a
 # member, with its thread, after its manager has gone; a threaded process moved
