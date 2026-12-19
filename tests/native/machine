@@ -42,6 +42,7 @@ musl/ip6optmusl fixed UDP ports, and a group joined and sent to on the card, eth
 musl/wsetmusl a disposable ext2 volume of 256 MiB and a machine of 128 MiB that its large file goes past
 musl/swapmusl a disposable disk prepared by mkswap and a second with an ext2 volume, and a machine of 128 MiB that its fill takes past memory
 musl/swapoffmusl a disposable disk of 96 MiB prepared by mkswap, and a machine of 128 MiB whose memory and swap its fills exhaust
+musl/swapvmamusl a disposable disk of 1 GiB prepared by mkswap, and a machine of 128 MiB that its ballast takes past memory eight times over
 musl/keygennoent a processor without RDSEED and RDRAND, by QEMU's -cpu qemu64
 musl/wakemusl a measure run by hand beside Linux booted in the same QEMU, whose figures are compared, not judged
 musl/mutexmusl a measure run by hand beside Linux booted in the same QEMU, whose figures are compared, not judged
