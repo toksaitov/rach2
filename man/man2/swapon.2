@@ -150,7 +150,10 @@ disk once it is off, nor while it is on.
 The kernel uses AES-NI where the processor has it, and otherwise a code
 that looks up no table; the first
 .Fn swapon
-checks the cipher against the known answers of FIPS 197 and IEEE 1619.
+checks the cipher against the known answers of FIPS 197 and IEEE 1619,
+and logs its speed, and the speed of the code without AES-NI beside it,
+in the kernel's line of
+.Ql swap: crypt: .
 .Ql rach2.noswapcrypt
 on the boot line writes pages as they are, and
 .Ql rach2.noaesni
