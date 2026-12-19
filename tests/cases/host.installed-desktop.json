@@ -230,7 +230,7 @@
     },
     {
       "case_id": "host.installed-desktop.java",
-      "behavior": "Java 8 and Java 25 compile, run and debug a program in the account's session",
+      "behavior": "Java 8 and Java 25 compile, run and debug a program in the account's session, and read a loopback TCP stream through available() as JetBrains rd does",
       "units": ["nix/apps/java", "nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -238,7 +238,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "nix/apps/java/prove.py passes for each version: javac's class runs under that version, and a debugger attached to it reads a variable at a breakpoint", "source": "program"}
+        {"assertion_id": "passed", "checks": "nix/apps/java/prove.py passes for each version: javac's class runs under that version, a debugger attached to it reads a variable at a breakpoint, and RdWire.java reads every message of a loopback stream through a BufferedInputStream, whose available() is FIONREAD, as JetBrains rd's socket wire does", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
