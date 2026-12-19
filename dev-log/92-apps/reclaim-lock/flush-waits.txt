@@ -1,0 +1,179 @@
+reclaim-lock.md: every wait past 50 ms of tlb_wait for one processor to drop its translations, in the traced runs of #6631, longest first in each run. "waiter W waited T us for P" is processor W waiting for processor P; the NMI went to P at the first time and P took it at the second, both from the wait's start; "its steal" is the steal time P gained in the wait; flags are P's EFLAGS where the NMI found it, and the place is its user address or its kernel return chain. 0x804bd47 in stall-load and 0x80ee8b6 in busybox are each an `int $0x80` followed by `ret`. Runs with no wait are listed with 0.
+
+set 2, head, run 1: bursts, 1 waits
+  waiter 2 waited 229463 us for 1; NMI sent at 50001 us, taken at 229430 us; its steal 18 us; flags 0x286; busybox: user 0x80ee8b6
+set 2, head, run 2: bursts, 3 waits
+  waiter 1 waited 356912 us for 2; NMI sent at 50002 us, taken at 356862 us; its steal 25 us; flags 0x292; stall-load: user 0x804bd47
+  waiter 1 waited 172686 us for 2; NMI sent at 50002 us, taken at 172653 us; its steal 84 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 50079 us for 0; NMI sent at 50000 us, taken at 50039 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 2, head, run 3: bursts, 3 waits
+  waiter 0 waited 297967 us for 3; NMI sent at 50002 us, taken at 297924 us; its steal 49 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 251190 us for 1; NMI sent at 55532 us, taken at 251096 us; its steal 106 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 114880 us for 1; NMI sent at 50006 us, taken at 114831 us; its steal 0 us; flags 0x202; stall-load: user 0x804bd47
+set 2, head, run 4: capacity-swap, 8 waits
+  waiter 2 waited 467275 us for 1; NMI sent at 50000 us, taken at 467209 us; its steal 20 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 403793 us for 2; NMI sent at 50001 us, taken at 403758 us; its steal 22 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 3 waited 369789 us for 2; NMI sent at 50007 us, taken at 369760 us; its steal 19 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 280100 us for 2; NMI sent at 50029 us, taken at 279445 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 272965 us for 3; NMI sent at 50023 us, taken at 272887 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 180317 us for 0; NMI sent at 50000 us, taken at 180145 us; its steal 0 us; flags 0x292; stall-load: user 0x804bd47
+  waiter 0 waited 108013 us for 2; NMI sent at 50002 us, taken at 107902 us; its steal 124 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 1 waited 56870 us for 3; NMI sent at 50406 us, taken at 53064 us; its steal 0 us; flags 0x82; stall-load: ipi_isr
+set 2, head, run 5: capacity-swap, 1 waits
+  waiter 1 waited 120873 us for 3; NMI sent at 50002 us, taken at 120832 us; its steal 205 us; flags 0x282; stall-load: user 0x804bd47
+set 2, head, run 6: bursts, 2 waits
+  waiter 3 waited 2657090 us for 2; NMI sent at 50006 us, taken at 2657050 us; its steal 47 us; flags 0x286; stall-load: user 0x804bd47
+  waiter 1 waited 104790 us for 3; NMI sent at 50002 us, taken at 104733 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 2, head, run 7: bursts, 0 waits
+set 2, head, run 8: capacity-swap, 3 waits
+  waiter 0 waited 854546 us for 2; NMI sent at 50002 us, taken at 854509 us; its steal 117 us; flags 0x286; stall-load: user 0x804bd47
+  waiter 0 waited 351621 us for 2; NMI sent at 50009 us, taken at 351577 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 340364 us for 3; NMI sent at 50003 us, taken at 340318 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 2, head, run 9: capacity-swap, 0 waits
+set 2, head, run 10: capacity-swap, 1 waits
+  waiter 1 waited 839174 us for 3; NMI sent at 50000 us, taken at 839141 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 3, a27e1cb86c, run 1: bursts, 7 waits
+  waiter 2 waited 2516402 us for 3; NMI sent at 50001 us, taken at 2516341 us; its steal 42 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 1651565 us for 1; NMI sent at 50033 us, taken at 1651504 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 1380019 us for 2; NMI sent at 50001 us, taken at 1379984 us; its steal 48 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 1115336 us for 3; NMI sent at 50004 us, taken at 1115302 us; its steal 130 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 613805 us for 2; NMI sent at 50007 us, taken at 613695 us; its steal 273 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 93021 us for 2; NMI sent at 50001 us, taken at 92983 us; its steal 0 us; flags 0x292; stall-load: user 0x804bd47
+  waiter 3 waited 64559 us for 0; NMI sent at 50005 us, taken at 64506 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 3, a27e1cb86c, run 2: capacity-swap, 3 waits
+  waiter 2 waited 1444389 us for 0; NMI sent at 50001 us, taken at 1444352 us; its steal 23 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 470986 us for 0; NMI sent at 50006 us, taken at 470957 us; its steal 16 us; flags 0x286; stall-load: user 0x804bd47
+  waiter 0 waited 50062 us for 2; NMI sent at 50002 us, taken at 50020 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 3, a27e1cb86c, run 3: capacity-swap, 3 waits
+  waiter 3 waited 139043 us for 2; NMI sent at 50002 us, taken at 139015 us; its steal 18 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 50090 us for 1; NMI sent at 50007 us, taken at 50052 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 50051 us for 1; NMI sent at 50001 us, taken at 50021 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 3, a27e1cb86c, run 4: capacity-swap, 7 waits
+  waiter 0 waited 2213352 us for 3; NMI sent at 50023 us, taken at 2213276 us; its steal 39 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 1724057 us for 2; NMI sent at 50006 us, taken at 1724027 us; its steal 89 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 1141081 us for 0; NMI sent at 64639 us, taken at 1141049 us; its steal 142 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 508323 us for 3; NMI sent at 55338 us, taken at 508292 us; its steal 49 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 363480 us for 1; NMI sent at 50001 us, taken at 363396 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 196533 us for 2; NMI sent at 50009 us, taken at 196493 us; its steal 142 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 50055 us for 2; NMI sent at 50003 us, taken at 50024 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 3, a27e1cb86c, run 5: capacity-swap, 15 waits
+  waiter 0 waited 1929731 us for 3; NMI sent at 50074 us, taken at 1929698 us; its steal 85 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 1626213 us for 1; NMI sent at 50009 us, taken at 1626180 us; its steal 126 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 1575247 us for 3; NMI sent at 50050 us, taken at 1575178 us; its steal 363 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 1396573 us for 2; NMI sent at 50002 us, taken at 1396540 us; its steal 229 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 1321094 us for 2; NMI sent at 50001 us, taken at 1321063 us; its steal 58 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 618562 us for 2; NMI sent at 50000 us, taken at 618462 us; its steal 23 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 617678 us for 3; NMI sent at 83750 us, taken at 617629 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 315379 us for 1; NMI sent at 50005 us, taken at 315348 us; its steal 381 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 215870 us for 2; NMI sent at 50002 us, taken at 215830 us; its steal 25 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 211741 us for 2; NMI sent at 50000 us, taken at 211702 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 2 waited 66323 us for 3; NMI sent at 50003 us, taken at 66229 us; its steal 0 us; flags 0x286; busybox: user 0x80ee8b6
+  waiter 1 waited 63538 us for 0; NMI sent at 50002 us, taken at 63490 us; its steal 805 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 53470 us for 1; NMI sent at 50014 us, taken at 53380 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 50228 us for 2; NMI sent at 50028 us, taken at 50073 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 50089 us for 2; NMI sent at 50005 us, taken at 50050 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 3, a27e1cb86c, run 6: bursts, 7 waits
+  waiter 3 waited 3304685 us for 2; NMI sent at 50003 us, taken at 3304642 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 1 waited 1660591 us for 2; NMI sent at 50008 us, taken at 1660556 us; its steal 119 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 1076727 us for 2; NMI sent at 50029 us, taken at 1076687 us; its steal 17 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 3 waited 780497 us for 2; NMI sent at 50008 us, taken at 780456 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 595964 us for 2; NMI sent at 50001 us, taken at 595862 us; its steal 438 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 437004 us for 2; NMI sent at 50020 us, taken at 436972 us; its steal 38 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 207855 us for 2; NMI sent at 50003 us, taken at 207092 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 3, a27e1cb86c, run 7: bursts, 0 waits
+set 3, a27e1cb86c, run 8: bursts, 0 waits
+set 3, a27e1cb86c, run 9: bursts, 7 waits
+  waiter 0 waited 1952554 us for 2; NMI sent at 50001 us, taken at 1952506 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 3 waited 1233934 us for 2; NMI sent at 50002 us, taken at 1233879 us; its steal 35 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 1098941 us for 3; NMI sent at 50021 us, taken at 1098911 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 757699 us for 2; NMI sent at 50012 us, taken at 757649 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 646502 us for 2; NMI sent at 64272 us, taken at 646467 us; its steal 88 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 517871 us for 2; NMI sent at 50021 us, taken at 517829 us; its steal 15 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 2 waited 306397 us for 3; NMI sent at 50001 us, taken at 306359 us; its steal 51 us; flags 0x282; stall-load: user 0x804bd47
+set 3, a27e1cb86c, run 10: capacity-swap, 8 waits
+  waiter 2 waited 979959 us for 3; NMI sent at 50037 us, taken at 979926 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 791800 us for 1; NMI sent at 50000 us, taken at 791765 us; its steal 138 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 534506 us for 1; NMI sent at 50002 us, taken at 534473 us; its steal 39 us; flags 0x286; stall-load: user 0x804bd47
+  waiter 2 waited 235869 us for 3; NMI sent at 50006 us, taken at 233836 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 150247 us for 0; NMI sent at 50001 us, taken at 150203 us; its steal 19 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 136724 us for 3; NMI sent at 50006 us, taken at 136652 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 79214 us for 2; NMI sent at 50001 us, taken at 79185 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 50125 us for 2; NMI sent at 50004 us, taken at 50069 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+set 3, head on x86_64, run 1: bursts, 0 waits
+set 3, head on x86_64, run 2: capacity-swap, 0 waits
+set 3, head on x86_64, run 3: capacity-swap, 0 waits
+set 3, head on x86_64, run 4: capacity-swap, 0 waits
+set 3, head on x86_64, run 5: capacity-swap, 0 waits
+set 3, head on x86_64, run 6: bursts, 0 waits
+set 3, head on x86_64, run 7: bursts, 0 waits
+set 3, head on x86_64, run 8: bursts, 0 waits
+set 3, head on x86_64, run 9: bursts, 0 waits
+set 3, head on x86_64, run 10: capacity-swap, 0 waits
+set 4, head, run 1: bursts, 3 waits
+  waiter 0 waited 276679 us for 1; NMI sent at 50001 us, taken at 276639 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 241874 us for 2; NMI sent at 50971 us, taken at 241694 us; its steal 68 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 2 waited 50048 us for 3; NMI sent at 50002 us, taken at 50021 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, run 2: capacity-swap, 6 waits
+  waiter 1 waited 467555 us for 0; NMI sent at 50741 us, taken at 467454 us; its steal 66 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 406246 us for 0; NMI sent at 50003 us, taken at 406200 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 294338 us for 3; NMI sent at 50002 us, taken at 294295 us; its steal 36 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 157010 us for 1; NMI sent at 50004 us, taken at 156971 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 130764 us for 3; NMI sent at 67368 us, taken at 130724 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 50178 us for 3; NMI sent at 50002 us, taken at 50048 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, run 3: bursts, 1 waits
+  waiter 2 waited 209784 us for 3; NMI sent at 50001 us, taken at 209755 us; its steal 19 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, run 4: capacity-swap, 1 waits
+  waiter 1 waited 544799 us for 2; NMI sent at 50000 us, taken at 544762 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, run 5: bursts, 2 waits
+  waiter 0 waited 579060 us for 2; NMI sent at 50001 us, taken at 579020 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 444730 us for 3; NMI sent at 50001 us, taken at 444689 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, run 6: capacity-swap, 1 waits
+  waiter 2 waited 127338 us for 3; NMI sent at 50000 us, taken at 127294 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, run 7: capacity-swap, 3 waits
+  waiter 3 waited 470805 us for 2; NMI sent at 50003 us, taken at 470755 us; its steal 22 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 431872 us for 3; NMI sent at 50004 us, taken at 431835 us; its steal 25 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 369795 us for 1; NMI sent at 50000 us, taken at 369748 us; its steal 27 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, run 8: bursts, 2 waits
+  waiter 3 waited 939665 us for 2; NMI sent at 50000 us, taken at 939625 us; its steal 59 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 3 waited 282222 us for 2; NMI sent at 50004 us, taken at 282181 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+set 4, head, run 9: capacity-swap, 2 waits
+  waiter 0 waited 346458 us for 1; NMI sent at 50000 us, taken at 346415 us; its steal 80 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 211232 us for 2; NMI sent at 50002 us, taken at 211196 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, run 10: bursts, 4 waits
+  waiter 2 waited 443984 us for 1; NMI sent at 50001 us, taken at 443948 us; its steal 44 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 280756 us for 0; NMI sent at 50002 us, taken at 280725 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 129107 us for 1; NMI sent at 50001 us, taken at 129078 us; its steal 20 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 50052 us for 1; NMI sent at 50001 us, taken at 50021 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, APIC IPI, run 1: bursts, 5 waits
+  waiter 1 waited 1320306 us for 3; NMI sent at 50001 us, taken at 1320235 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 447217 us for 3; NMI sent at 50000 us, taken at 447187 us; its steal 27 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 291020 us for 1; NMI sent at 50000 us, taken at 290966 us; its steal 24 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 282314 us for 0; NMI sent at 50054 us, taken at 282278 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 0 waited 50055 us for 2; NMI sent at 50000 us, taken at 50022 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+set 4, head, APIC IPI, run 2: capacity-swap, 2 waits
+  waiter 3 waited 498196 us for 2; NMI sent at 50003 us, taken at 498121 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 2 waited 419499 us for 3; NMI sent at 50001 us, taken at 419451 us; its steal 84 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, APIC IPI, run 3: bursts, 3 waits
+  waiter 1 waited 213577 us for 0; NMI sent at 50001 us, taken at 213543 us; its steal 37 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 205622 us for 2; NMI sent at 50001 us, taken at 205588 us; its steal 16 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 3 waited 50048 us for 2; NMI sent at 50003 us, taken at 50021 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+set 4, head, APIC IPI, run 4: capacity-swap, 3 waits
+  waiter 2 waited 727930 us for 0; NMI sent at 50002 us, taken at 727841 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 485511 us for 3; NMI sent at 50000 us, taken at 485471 us; its steal 44 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 50128 us for 3; NMI sent at 50000 us, taken at 50061 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, APIC IPI, run 5: bursts, 3 waits
+  waiter 1 waited 1544494 us for 3; NMI sent at 50001 us, taken at 1544461 us; its steal 71 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 1 waited 665274 us for 3; NMI sent at 50018 us, taken at 665242 us; its steal 82 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 2 waited 96944 us for 1; NMI sent at 50001 us, taken at 96909 us; its steal 0 us; flags 0x296; stall-load: arch_fill_words < k_memset < paging_zero_frame < vm_resolve_in
+set 4, head, APIC IPI, run 6: capacity-swap, 1 waits
+  waiter 1 waited 184984 us for 3; NMI sent at 50001 us, taken at 184949 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, APIC IPI, run 7: capacity-swap, 4 waits
+  waiter 2 waited 870294 us for 1; NMI sent at 50002 us, taken at 870255 us; its steal 192 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 0 waited 172737 us for 3; NMI sent at 50001 us, taken at 172706 us; its steal 17 us; flags 0x282; stall-load: user 0x804bd47
+  waiter 3 waited 161148 us for 2; NMI sent at 50002 us, taken at 161109 us; its steal 0 us; flags 0x282; busybox: user 0x80ee8b6
+  waiter 1 waited 50050 us for 2; NMI sent at 50001 us, taken at 50021 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, APIC IPI, run 8: bursts, 0 waits
+set 4, head, APIC IPI, run 9: capacity-swap, 1 waits
+  waiter 2 waited 50046 us for 1; NMI sent at 50001 us, taken at 50018 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
+set 4, head, APIC IPI, run 10: bursts, 1 waits
+  waiter 1 waited 53793 us for 3; NMI sent at 50711 us, taken at 51654 us; its steal 0 us; flags 0x282; stall-load: user 0x804bd47
