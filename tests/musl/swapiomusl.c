@@ -24,7 +24,7 @@
  *   full on the way, and the region reads back whole.
  * * write errors: with every write of the area failing, a child fills
  *   memory until it is killed; the writes failed and the region reads back
- *   whole, its pages kept in memory. Then with every third write failing,
+ *   whole, its pages kept in memory. Then with every 100th write failing,
  *   and then with none, children push the region to swap, and it reads back
  *   whole each time.
  * * read errors: a region is pushed to swap, and a child whose reads fail
@@ -45,7 +45,14 @@
  *
  * It prints SWAPIOMUSL OK and exits 0 when every check held, or SWAPIOMUSL
  * FAIL with the reason of each that failed and exits 1. Run it as root on a
- * machine of 128 MiB with no other area on, from the debug shell:
+ * machine of 128 MiB with no other area on, from the debug shell, with an
+ * area of 4 MiB, which the full row's filler fills before the 10 seconds of
+ * stall after which the kernel ends a workload (rach2/sys/mm/Readme.md).
+ * Boot with
+ *
+ *     rach2.blocklag=1 rach2.lagdeadline=100000 rach2.rescue
+ *
+ * and at the shell's prompt type
  *
  *     exec /musl/swapiomusl /dev/disk0p1
  */
@@ -69,7 +76,8 @@
 
 #define PAGE       4096ul
 #define CHUNK      (1024ul * 1024ul)
-#define REGION_MIB 8ul
+#define REGION_MIB 1ul /* the rows' regions, pushed out in a few seconds */
+#define HOLDER_MIB 2ul /* the full row's, a half of the area */
 #define LAG_FILE   "/sys/kernel/debug/block/lag"
 
 /* The failed checks. */
@@ -365,8 +373,8 @@ static void row_full(void)
     int status;
     char why[160];
 
-    say("full: a region of 8 MiB, then a filler past RAM and swap");
-    if (region_make(&r, REGION_MIB, 0x13579bdfu) != 0) {
+    say("full: a region of 2 MiB, then a filler past RAM and swap");
+    if (region_make(&r, HOLDER_MIB, 0x13579bdfu) != 0) {
         miss("full: the region could not be mapped");
         return;
     }
@@ -388,8 +396,11 @@ static void row_full(void)
     region_drop(&r);
 }
 
-/** Writes that fail: every one, then every third, then none; the region
- * reads back whole after each. */
+/** Writes that fail: every one, then every 100th, then none; the region
+ * reads back whole after each. The lag device moves a page a request, and a
+ * run the writer gathers fails whole when one of its pages does, so with
+ * every 100th failing about a third of the runs of 32 pages are tried
+ * again. */
 static void row_write_errors(void)
 {
     long mem = field("/proc/meminfo", "MemTotal") / 1024,
@@ -399,7 +410,7 @@ static void row_write_errors(void)
     int status;
     char why[160];
 
-    say("write errors: a region of 8 MiB, then a filler while every write fails");
+    say("write errors: a region of 1 MiB, then a filler while every write fails");
     if (region_make(&r, REGION_MIB, 0x5a5a1234u) != 0) {
         miss("write errors: the region could not be mapped");
         return;
@@ -422,15 +433,15 @@ static void row_write_errors(void)
     }
     region_check(&r, "write errors: the region while every write fails");
 
-    say("write errors: every third write fails while a filler pushes the region out");
+    say("write errors: every 100th write fails while a filler pushes the region out");
     failed0 = lag("writes_failed");
-    lag_must("fail_writes 3");
-    push((long)r.pages, "write errors: every third");
-    progress("write errors: every third write failing");
+    lag_must("fail_writes 100");
+    push((long)r.pages, "write errors: every 100th");
+    progress("write errors: every 100th write failing");
     if (lag("writes_failed") <= failed0) {
-        miss("write errors: no third write failed");
+        miss("write errors: no 100th write failed");
     }
-    region_check(&r, "write errors: the region while every third write fails");
+    region_check(&r, "write errors: the region while every 100th write fails");
 
     say("write errors: no write fails while a filler pushes the region out");
     lag_must("fail_writes 0");
@@ -558,12 +569,12 @@ static void row_read_errors(void)
     char why[200], cmd[32];
     pid_t pid;
 
-    say("read errors: a region of 8 MiB pushed to swap");
+    say("read errors: a region of 1 MiB pushed to swap");
     if (region_make(&r, REGION_MIB, 0x0badf00du) != 0) {
         miss("read errors: the region could not be mapped");
         return;
     }
-    push((long)r.pages * 2, "read errors");
+    push((long)r.pages, "read errors");
     n = region_out(&r, out, sizeof(out) / sizeof(out[0]));
     snprintf(why, sizeof(why), "read errors: %lu pages of the region are not in memory", n);
     say(why);
@@ -931,12 +942,12 @@ static void row_held(void)
     char why[160];
     pid_t child = -1;
 
-    say("held read: a region of 8 MiB pushed to swap");
+    say("held read: a region of 1 MiB pushed to swap");
     if (region_make(&r, REGION_MIB, 0x600dcafeu) != 0) {
         miss("held read: the region could not be mapped");
         return;
     }
-    push((long)r.pages * 2, "held read");
+    push((long)r.pages, "held read");
     held_seed = r.seed;
     quiet();
     lag_must("hold 1");
@@ -1047,6 +1058,11 @@ int main(int argc, char **argv)
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    /* Its own pages stay out of swap, so that the end finds every slot
+     * free. */
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+        miss("mlockall of the first process");
+    }
     pid = fork();
     if (pid == 0) {
         _exit(checker(argv[1]));
