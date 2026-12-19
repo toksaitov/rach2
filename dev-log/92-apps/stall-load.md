@@ -83,7 +83,7 @@ Both fail in every run, on both kernels. The second program's group has memory.h
 
 * At capacity under TCG sshd waits 6 to 9 s, and a sleep of 250 ms takes 6 to 11 s, in the seconds before the kill; under KVM 0.4 to 1.9 s and 0.4 to 2.2 s.
 * On i686 under KVM the big lock was held 2.10 s in one take, in the buffer cache's reclaim, as above.
-* PSI memory "full" reads 54 to 62% at the end of every KVM run, bursts among them, against 0.04 to 5.2% under TCG.
+* PSI memory "full" reads 54 to 62% at the end of every KVM run, bursts among them, against 0.04 to 5.2% under TCG. It is the throttle of the group `memory.high` holds, counted as Linux counts it ([stall-rule.md](stall-rule.md)).
 * memory.high and memory.low, as above.
 
 ## Evidence
