@@ -35,6 +35,7 @@ musl/swapcryptmusl manual swap check: no swapped page reaches the disk as it is 
 musl/swapiomusl manual swap check: a full swap, and swap writes and reads that the lag device fails or holds, lose no page and hold no lock across the wait (swapon(2))
 musl/shmswapmusl manual swap check: the pages of a tmpfs file, a memfd, a System V segment and shared anonymous memory out to swap and back, cut, punched and freed while out (rach2/sys/mm/Readme.md)
 musl/zswapmusl manual zswap check: pages of one word, text, half text and random through the pool of compressed pages, its write-back once full and the disk, and swapoff with pages in the pool, on both architectures (swapon(2))
+musl/stallkillmusl manual check of the rule of a sustained stall: a working set past memory costs one victim of reason stall 20 to 40 s in, and a load that writes as much out once survives (rach2/sys/mm/Readme.md)
 musl/statushelper child status and signal fixture for musl/ishmusl
 musl/tcpsendrecv manual tcp peer test
 musl/ttymusl manual terminal test
