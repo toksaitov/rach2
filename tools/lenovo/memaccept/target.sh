@@ -567,7 +567,11 @@ do_workload()
             cycler=$BG
             say "case 1: from $elapsed s: 2 GiB in a tmpfs and a cycler of 4 GiB, pid $cycler"
         fi
-        sleep 30
+        # A wait, which the watcher's TERM ends at once, as a sleep's would
+        # not.
+        bg sleep 30
+        wait "$BG"
+        unkid "$BG"
         elapsed=$((elapsed + 30))
         [ -z "$alone" ] || continue
         for d in rider clion steam; do
