@@ -1774,6 +1774,12 @@ int main(int argc, char **argv)
 
     if (argc == 2 && strcmp(argv[1], "--deferred-only") == 0) {
         deferred_rows();
+        model_reset();
+        CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP, "deferred: start with messages");
+        message_rows();
+        rtl8168_stop(model_iface.dev);
+        CHECK(!model_bad_lock && !model_big_lock && !model_ring_lock,
+              "deferred: message lock order and balance");
         return fails > 255 ? 255 : fails;
     }
 
