@@ -822,7 +822,8 @@ static void window_start(struct window *w, double t)
     w->purged = shared->purged;
 }
 
-/** Print the record of window `w`, which ends at `t`. */
+/** Print the record of window `w`, which ends at `t`, with memory.low's
+ * events and the protected program's major faults so far. */
 static void window_print(const char *phase, const struct window *w, double t)
 {
     unsigned long touches = 0;
@@ -832,10 +833,12 @@ static void window_print(const char *phase, const struct window *w, double t)
         touches += shared->touches[i];
     }
     record("%s %.1f s free %llu-%llu KiB available %llu KiB holder %u MiB reads %lu uploads %lu "
-           "dirtied %lu purged %lu longest sleep %.3f s",
+           "dirtied %lu purged %lu longest sleep %.3f s low %llu majflt %llu",
            phase, t, w->free_min, w->free_max, field("/proc/meminfo", "MemAvailable"),
            shared->holder / 256u, touches - w->touches, shared->transfers - w->transfers,
-           shared->dirtied - w->dirtied, shared->purged - w->purged, w->longest);
+           shared->dirtied - w->dirtied, shared->purged - w->purged, w->longest,
+           field(LOW_GROUP "/memory.events", "low"),
+           workers[first_program].pid ? majflt(workers[first_program].pid) : 0);
 }
 
 /** Sample free memory every 250 ms for `seconds`, reaping the workers that
