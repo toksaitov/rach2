@@ -42,11 +42,11 @@
 #
 # OUT gets `Editor.log`; `editor.out`, what the editor printed; `glxinfo.txt`,
 # `glxinfo -B` through the desktop's X; `renderer.txt`, the log's lines that
-# name the renderer, OpenGL's or Vulkan's; `licence.txt`, its lines on the
-# licence and sign-in; `nodes.txt`, the files under /dev/dri that labwc,
-# Xwayland and the editor hold, read a minute into the run and at its end;
-# `shot-N.png` and `shot-end.png`; `labwc.log`; `pulse.log`; `kernel.log`, the
-# kernel's lines of the run; and `status`. OUT is the account's.
+# name the renderer, OpenGL's or Vulkan's device and driver; `licence.txt`, its
+# lines on the licence and sign-in; `nodes.txt`, the files under /dev/dri that
+# labwc, Xwayland and the editor hold, read a minute into the run and at its
+# end; `shot-N.png` and `shot-end.png`; `labwc.log`; `pulse.log`; `kernel.log`,
+# the kernel's lines of the run; and `status`. OUT is the account's.
 #
 # A new remote session of the account, one that loginctl lists as remote and
 # that was not there at the start, is its owner connecting: the run is stopped
@@ -386,7 +386,9 @@ sweep "$editordir/"
 [ -z "$hub_up" ] || sweep '/usr/lib/unityhub/unityhub'
 
 dmesg | tail -n +$((kernel_lines + 1)) > "$out/kernel.log"
-grep -E 'Renderer:|Vendor:|Version:|GfxDevice|OpenGL|Vulkan' "$out/Editor.log" 2> /dev/null | head -n 40 > "$out/renderer.txt"
+# Vulkan's start lists every extension and function it loads; leave them out.
+grep -E 'Renderer:|Vendor:|Version:|GfxDevice|OpenGL|Vulkan' "$out/Editor.log" 2> /dev/null |
+    grep -v -E 'extensions: name=|Loaded (instance|device) function' | head -n 40 > "$out/renderer.txt"
 grep -i -E 'licen[cs]|entitlement|sign.?in|activat' "$out/Editor.log" 2> /dev/null | head -n 40 > "$out/licence.txt"
 status=$(cat "$work/status" 2> /dev/null || echo 1)
 echo "$status" > "$out/status"
