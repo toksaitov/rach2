@@ -23,6 +23,7 @@
 #include "../proc/smp.h"
 #include "../proc/tgroup.h"
 #include "../lib/spinlock.h"
+#include "../timer.h"
 #include "commit.h"
 #include "mm.h"
 #include "filemap.h"
@@ -789,7 +790,11 @@ static int file_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
     if (!region_same(mm, page, f, prot, pgoff, seq)) {
         rc = -1;
     } else if (rc == 0 && current_proc) {
-        current_proc->bus_fault = 1; /* filemap_fault's VM_FAULT_SIGBUS for a failed read */
+        if (filled == -ENOMEM) {
+            table_refused();
+        } else {
+            current_proc->bus_fault = 1;
+        }
     }
     vm_file_put(f);
     if (rc == 1 && write) {
@@ -1004,7 +1009,8 @@ static void share_failed(int got)
  * writable when allowed, except that a file with `mkwrite` has a read map
  * it read-only and a store first call `mkwrite`; a private region maps it
  * copy-on-write and copies immediately when resolving a store. ENXIO
- * raises SIGBUS past EOF.
+ * raises SIGBUS past EOF, as does an I/O error. A refused allocation
+ * goes to the OOM path instead.
  *
  * The share of a disk file's pages reads a page from the file the first
  * time, which may sleep, so it runs as `file_fault`'s fill does, with the
@@ -1117,6 +1123,13 @@ static int shared_mkwrite(struct mm *mm, const vma_t *vma, uintptr_t addr)
     }
     vm_file_put(f);
     if (rc < 0 || got != 0) {
+        if (rc > 0 && current_proc) {
+            if (got == -ENOMEM) {
+                table_refused();
+            } else {
+                current_proc->bus_fault = 1;
+            }
+        }
         return rc < 0 ? -1 : 0;
     }
     lock = mm_ptl_lock(mm);
@@ -1259,6 +1272,8 @@ static int device_fault(struct mm *mm, const vma_t *vma, uintptr_t addr)
         if (current_proc) {
             if (got > 0) {
                 current_proc->fault_retry = 1;
+            } else if (got == -ENOMEM) {
+                table_refused();
             } else {
                 current_proc->bus_fault = 1;
             }
@@ -1737,10 +1752,13 @@ static uint32_t huge_shrink_underused(uint32_t want);
  * (`huge_shrink_underused`). Under the big lock; nothing here sleeps. */
 static uint32_t huge_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
-    uint32_t got = huge_zero_shrink();
+    uint32_t got;
 
     (void)s;
-    (void)may_sleep;
+    if (!may_sleep) {
+        return 0;
+    }
+    got = huge_zero_shrink();
     return got >= want ? got : got + huge_shrink_underused(want - got);
 }
 
@@ -3524,11 +3542,35 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
     return resolved;
 }
 
+/** Run the OOM retry after a refused fault has released its region lock.
+ * Use the interrupted code's interrupt state, as fault_resolve does. */
+static void fault_oom(isr_params_t *params)
+{
+    uint32_t was_in_call = current_proc->in_syscall;
+    int taken = !bkl_held();
+
+    if (taken) {
+        bkl_enter();
+    }
+    current_proc->in_syscall = 1;
+    if (FRAME_IRQ_ON(params)) {
+        arch_irq_enable();
+    }
+    mem_oom_fault();
+    arch_irq_disable();
+    current_proc->in_syscall = was_in_call;
+    if (taken) {
+        bkl_exit();
+    }
+}
+
 /**
  * Resolve a fault at `addr`, a user address of the current process, which
  * has an address space (`fault_resolve`, whose `key` and `mapped` these
  * are). Returns 1 when nothing more is to be done: the page is mapped and
- * the instruction runs again, a user's fault is to run again after its
+ * the instruction runs again, an allocation refused during a sleepable
+ * kernel copy is to run again after OOM reclaim, or a user's fault is to
+ * run again after its
  * signals (`fault_retry`), or a kernel fault in a user copy resumes at the
  * copy's fixup, which returns the bytes it left (`arch_user_copy_fixup`);
  * 0 when the fault goes on to be ended.
@@ -3540,6 +3582,12 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
     }
     if (FAULT_USER(params)) {
         return current_proc->fault_retry != 0;
+    }
+    if (current_proc->frame_refused && FRAME_IRQ_ON(params) && current_proc->irq_depth == 0) {
+        fault_oom(params);
+        if (!current_proc->tg->exiting && !current_proc->mm->oom_victim) {
+            return 1;
+        }
     }
     return arch_user_copy_fixup(params);
 }
@@ -3638,7 +3686,7 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
             bkl_enter();
         }
         if (in_user_range && current_proc->frame_refused) {
-            mem_oom_fault();
+            fault_oom(params);
         } else {
             fault_signal(params, fault_address, write, in_user_range && current_proc->bus_fault,
                          in_user_range ? key : -1, mapped);
@@ -5278,29 +5326,44 @@ int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags,
                              kind == MM_RSS_FILE ? RMAP_FILE : RMAP_ANON);
 }
 
-/**
- * The selection and the claim are one step under `frame_lock`, as in
- * `alloc_frame`; the refusals come first, so that a refused selection does
- * not move the hint past a free frame. When no frame is free, the record
- * says who holds the pool, so that a machine that runs out shows what
- * filled it: the boot's reservations below the user frames, the kernel's
- * frames from the top, and the user frames between, with the shared ones
- * counted apart.
- */
+/** Limit the two user-frame refusal messages together to ten in five
+ * seconds; callable without the big lock. */
+static int user_refusal_log(void)
+{
+    static struct spinlock lock = SPINLOCK_INIT_NAMED("user_refusal_log");
+    static uint64_t since;
+    static uint32_t count;
+#ifdef RACH2_HOSTTEST
+    uint64_t now = 0;
+#else
+    uint64_t now = tick_count();
+#endif
+    uint32_t flags = spin_lock_irqsave(&lock);
+    int log;
+
+    if (now - since >= 5u * TICK_HZ) {
+        since = now;
+        count = 0;
+    }
+    log = count < 10u;
+    if (log) {
+        count++;
+    }
+    spin_unlock_irqrestore(&lock, flags);
+    return log;
+}
+
+/** Allocate and charge a user frame, marking a refusal for the fault path. */
 uintptr_t alloc_user_frame(void)
 {
-    static uint32_t refusals;
     uintptr_t frame;
     uint32_t flags;
     int charge;
 
     if (!mem_may_take(1)) {
-        /* One line for every 256 refusals, which a process held at the
-         * reserve would otherwise write at every retry of its fault. */
-        if ((refusals++ & 255u) == 0) {
-            klog(KLOG_WARN, "vm",
-                 "user page: refused: the free frames are the reserve's, pid %d, refusal %d",
-                 current_proc ? (int)current_proc->pid : 0, (int)refusals);
+        if (user_refusal_log()) {
+            klog(KLOG_WARN, "vm", "user page: refused: free frames are the reserve's, pid %d",
+                 current_proc ? (int)current_proc->pid : 0);
         }
         if (current_proc) {
             current_proc->frame_refused = 1;
@@ -5325,24 +5388,11 @@ uintptr_t alloc_user_frame(void)
     spin_unlock_irqrestore(&frame_lock, flags);
 
     if (frame >= _frames_number) {
-        size_t user_used = 0, user_shared = 0;
-        uintptr_t f;
-
-        for (f = _user_frames_start; f < _frames_number; f++) {
-            if (_frames[f] != 0 && _frames[f] < FRAME_REF_MAX) {
-                user_used++;
-            }
-            if (frame_maps(f) > 1) {
-                user_shared++;
-            }
+        if (user_refusal_log()) {
+            klog(KLOG_ERR, "vm", "user page: no free frames available, free %ld, pid %d",
+                 (long)frame_free_count(), current_proc ? current_proc->pid : 0);
         }
-        user_used -= user_used < _kernel_frames_reserved ? user_used : _kernel_frames_reserved;
         mem_frames_ran_out();
-        klog(KLOG_ERR, "vm",
-             "user page: no free frames in %ld: %ld boot, %d kernel, %ld user of which %ld shared, "
-             "pid %d",
-             (long)_frames_number, (long)_user_frames_start, (int)_kernel_frames_reserved,
-             (long)user_used, (long)user_shared, current_proc ? current_proc->pid : 0);
         if (current_proc) {
             current_proc->frame_refused = 1;
         }

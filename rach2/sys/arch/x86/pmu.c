@@ -92,14 +92,19 @@ static uint64_t late_window;
 
 /* Each processor's period and what is left of it: a period longer than
  * `max_period` is counted in loads of at most that, as Linux's
- * x86_perf_event_set_period counts `period_left`; and the TSC at which its
- * window for a late NMI closes (`platform_pmu_late`). */
+ * x86_perf_event_set_period counts `period_left`; the TSC at which its
+ * window for a late NMI closes (`platform_pmu_late`); and, for
+ * `platform_pmu_cycles`, the cycles of the loads that ran out since the
+ * counter was armed, and the number of armings and stops, which the NMI and
+ * the arming change under a reader on the same processor. */
 static struct {
     uint64_t period;
     uint64_t left;
     uint64_t chunk;
     int on;
     uint64_t late_until;
+    volatile uint64_t done;
+    volatile uint32_t epoch;
 } pmc[NR_CPUS];
 
 /* Each processor's count of the writes below, which `platform_pmu_writes`
@@ -440,6 +445,8 @@ void platform_pmu_enable(uint64_t cycles)
         open_window(me);
     }
     stop();
+    pmc[me].epoch++;
+    pmc[me].done = 0;
     pmc[me].period = cycles;
     pmc[me].left = cycles;
     pmc[me].chunk = cycles < max_period ? cycles : max_period;
@@ -463,6 +470,7 @@ void platform_pmu_disable(void)
     }
     open_window(me);
     pmc[me].on = 0;
+    pmc[me].epoch++;
     stop();
     if (kind == PMU_INTEL && version >= 2) {
         wrmsr64(IA32_PERF_GLOBAL_CTRL, 0);
@@ -509,6 +517,7 @@ int platform_pmu_overflow(int *due)
         hit = (count & ((uint64_t)1 << (width - 1))) == 0;
     }
     if (hit) {
+        pmc[me].done += pmc[me].chunk;
         if (pmc[me].left <= pmc[me].chunk) {
             *due = 1;
             pmc[me].left = pmc[me].period;
@@ -520,6 +529,28 @@ int platform_pmu_overflow(int *due)
     }
     lapic_set_lvtpc(LAPIC_LVT_NMI);
     return hit;
+}
+
+int platform_pmu_cycles(uint64_t *cycles, uint32_t *epoch)
+{
+    int me = (int)arch_cpu_id();
+    uint64_t done, chunk, count;
+    uint32_t e;
+
+    if (kind == PMU_NONE || !pmc[me].on) {
+        return 0;
+    }
+    do {
+        e = pmc[me].epoch;
+        done = pmc[me].done;
+        chunk = pmc[me].chunk;
+        k_barrier();
+        count = rdmsr64(read_msr()) & width_mask();
+        k_barrier();
+    } while (e != pmc[me].epoch || done != pmc[me].done);
+    *cycles = done + ((count + chunk) & width_mask());
+    *epoch = e;
+    return 1;
 }
 
 /**

@@ -166,7 +166,7 @@
           "witness_id": "window",
           "kind": "counter",
           "means": "the load printed a five-second record of its baseline or hold",
-          "limit": 20
+          "limit": 24
         }
       ],
       "bounds": {
@@ -654,7 +654,7 @@
           "witness_id": "window",
           "kind": "counter",
           "means": "the load printed a five-second record of its baseline or hold",
-          "limit": 14
+          "limit": 18
         }
       ],
       "bounds": {
@@ -704,6 +704,476 @@
         {
           "name": "data-image",
           "node": "images/stall-load.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "stall_peer",
+          "node": "tests/cases/machine/stall_peer",
+          "per_architecture": false
+        },
+        {
+          "name": "stall_scenario",
+          "node": "tests/cases/machine/stall_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "image",
+        "reason": "the fixture deliberately exhausts memory on a private QEMU machine with a disposable data disk"
+      }
+    },
+    {
+      "case_id": "machine.stall.capacity-swap",
+      "behavior": "A holder marked with oom_score_adj 500 grows past memory's capacity beside the load; the kernel ends the holder alone while sshd answers every probe, memory.high holds its group near the limit and memory.low keeps its program's pages with a 128 MiB swap partition enabled",
+      "units": [
+        "tests/kvm/stall-load.c",
+        "tests/kvm/stall-load-init.sh",
+        "tests/cases/machine/stall_scenario.c",
+        "tests/cases/machine/stall_peer.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "mode": "capacity",
+          "swap": "partition"
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "stall_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "root in a disposable guest only",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "data-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the guest and the peer and removes the disk overlay, retaining evidence on failure"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "guest",
+          "does": "boot the private RAM root with a fresh data disk until sshd and the echo service listen"
+        },
+        {
+          "step_id": "load",
+          "stage": "execute",
+          "machine": "guest",
+          "does": "start the peer, run the load to its readings and status, and stop the peer"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "guest",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "stall-image",
+            "disks": [
+              {
+                "name": "data-disk",
+                "base": "data-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 1073741824,
+            "firmware": "direct",
+            "devices": [
+              {
+                "model": "virtio-net-pci",
+                "restrict": true,
+                "forwards": [
+                  {
+                    "protocol": "tcp",
+                    "port": 0,
+                    "guest_port": 22
+                  },
+                  {
+                    "protocol": "tcp",
+                    "port": 1,
+                    "guest_port": 7
+                  }
+                ]
+              },
+              {
+                "model": "edu"
+              }
+            ],
+            "display": "virtio-gpu",
+            "boot_options": [
+              "rach2.i915fake",
+              "stall.mode=capacity",
+              "stall.baseline=10",
+              "stall.hold=90",
+              "stall.swap=partition"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [
+        {
+          "service_id": "peer",
+          "program": "stall_peer",
+          "ready": "stall_peer: ready",
+          "does": "time sshd's identification on a new connection every two seconds and stream through the echo service, printing the result on SIGTERM"
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "load",
+          "checks": "The load reached its readings and the guest reported status zero",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "answered",
+          "checks": "Every probe of sshd from the host had the server's identification, and the echo stream returned bytes and was never lost",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "victim",
+          "checks": "The holder alone died, of SIGKILL, and the kernel counted exactly one OOM kill",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "high",
+          "checks": "memory.high counted events in the second program's group and held its memory.current within an eighth above the limit",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "low",
+          "checks": "The program under memory.low took at most a quarter of the major faults of the mean program in the load's group, which took some",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        },
+        {
+          "witness_id": "window",
+          "kind": "counter",
+          "means": "the load printed a five-second record of its baseline or hold",
+          "limit": 24
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 900000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 1200000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 120000000,
+            "ceiling_us": 360000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 1610612736,
+        "disk_bytes": 939524096,
+        "locks": [],
+        "ports": 2,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "stall-image",
+          "node": "images/stall-load.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "data-image",
+          "node": "images/stall-load-swap.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "stall_peer",
+          "node": "tests/cases/machine/stall_peer",
+          "per_architecture": false
+        },
+        {
+          "name": "stall_scenario",
+          "node": "tests/cases/machine/stall_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "image",
+        "reason": "the fixture deliberately exhausts memory on a private QEMU machine with a disposable data disk"
+      }
+    },
+    {
+      "case_id": "machine.stall.bursts-swap",
+      "behavior": "A holder marked with oom_score_adj 500 takes an eighth of what MemAvailable offers for three seconds in every nine beside the load; no worker but the holder is ended, sshd answers every probe, memory.high holds its group near the limit and memory.low keeps its program's pages with a 128 MiB swap partition enabled",
+      "units": [
+        "tests/kvm/stall-load.c",
+        "tests/kvm/stall-load-init.sh",
+        "tests/cases/machine/stall_scenario.c",
+        "tests/cases/machine/stall_peer.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "mode": "bursts",
+          "swap": "partition"
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "stall_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "root in a disposable guest only",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "data-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the guest and the peer and removes the disk overlay, retaining evidence on failure"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "guest",
+          "does": "boot the private RAM root with a fresh data disk until sshd and the echo service listen"
+        },
+        {
+          "step_id": "load",
+          "stage": "execute",
+          "machine": "guest",
+          "does": "start the peer, run the load to its readings and status, and stop the peer"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "guest",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "stall-image",
+            "disks": [
+              {
+                "name": "data-disk",
+                "base": "data-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 1073741824,
+            "firmware": "direct",
+            "devices": [
+              {
+                "model": "virtio-net-pci",
+                "restrict": true,
+                "forwards": [
+                  {
+                    "protocol": "tcp",
+                    "port": 0,
+                    "guest_port": 22
+                  },
+                  {
+                    "protocol": "tcp",
+                    "port": 1,
+                    "guest_port": 7
+                  }
+                ]
+              },
+              {
+                "model": "edu"
+              }
+            ],
+            "display": "virtio-gpu",
+            "boot_options": [
+              "rach2.i915fake",
+              "stall.mode=bursts",
+              "stall.baseline=10",
+              "stall.hold=60",
+              "stall.swap=partition"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [
+        {
+          "service_id": "peer",
+          "program": "stall_peer",
+          "ready": "stall_peer: ready",
+          "does": "time sshd's identification on a new connection every two seconds and stream through the echo service, printing the result on SIGTERM"
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "load",
+          "checks": "The load reached its readings and the guest reported status zero",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "answered",
+          "checks": "Every probe of sshd from the host had the server's identification, and the echo stream returned bytes and was never lost",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "victim",
+          "checks": "No worker but the holder died, and the kernel counted an OOM kill for each worker that died",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "high",
+          "checks": "memory.high counted events in the second program's group and held its memory.current within an eighth above the limit",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "low",
+          "checks": "The program under memory.low took at most a quarter of the major faults of the mean program in the load's group, which took some",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        },
+        {
+          "witness_id": "window",
+          "kind": "counter",
+          "means": "the load printed a five-second record of its baseline or hold",
+          "limit": 18
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 900000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 1200000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 120000000,
+            "ceiling_us": 360000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 1610612736,
+        "disk_bytes": 939524096,
+        "locks": [],
+        "ports": 2,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "stall-image",
+          "node": "images/stall-load.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "data-image",
+          "node": "images/stall-load-swap.disk",
           "per_architecture": true
         },
         {

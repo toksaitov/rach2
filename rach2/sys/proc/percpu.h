@@ -36,6 +36,16 @@ struct page_dir;
 #define IDLE_POLL_START_US 50u
 #define IDLE_POLL_CHECK_US 10u /* between two looks for a device's or timer's interrupt */
 
+struct bkl_mem_hold {
+    const char *first;   /* first named scope, or NULL if none ran */
+    const char *last;    /* last named scope, or NULL if none ran */
+    const char *active;  /* scope under way, NULL outside memory work */
+    const char *longest; /* longest uninterrupted interval's scope */
+    uint64_t since;      /* cycle count when the active interval began */
+    uint64_t span;       /* cycles in the longest interval */
+    uint64_t inside;     /* cycles in named scopes in this hold */
+};
+
 /*
  * What the shared kernel keeps for each processor: the process it runs and
  * its idle task, the page directory it translates through, its depth in the
@@ -100,6 +110,18 @@ struct percpu {
     uint64_t idle_cycles;               /* cycle count as its last idle wait began */
     uint64_t idle_end_cycles;           /* and as its halt ended */
     int64_t tick_late_ns;               /* average delay of its tick's interrupt, ns */
+    struct bkl_mem_hold bkl_mem[2];     /* reclaim and swap intervals in this hold */
+    uint64_t bkl_steal_ns;              /* the host's steal time at the take, ns */
+    uint64_t bkl_tick_seen;             /* cycle count at the take or the hold's last tick */
+    uint64_t bkl_tick_gap;              /* the hold's longest cycles between those */
+    uint64_t bkl_run_cycles;            /* the counter's cycles as the hold first */
+    uint32_t bkl_run_epoch;             /* entered memory work, their epoch */
+    int bkl_run_ok;                     /* (platform_pmu_cycles), and whether read */
+    uint64_t bkl_spin_cycles;           /* the counter's cycles the hold spun for spinlocks */
+    uint64_t bkl_spin_tsc;              /* the cycle count it spun for them */
+    int bkl_spinning;                   /* 1 inside a counted spin (`bkl_spin_begin`) */
+    uint64_t bkl_mark_at;               /* cycle count as the take began its hold's marks */
+    uint64_t bkl_marked;                /* and as it ended them (`bkl_mark_hold`) */
     uint64_t bkl_since;                 /* cycle count when it last took the big lock */
     uint32_t bkl_vector;                /* the vector of the entry that holds it, or 0 */
     int32_t bkl_nr;                     /* its system call, -1 or BKL_NR_* (smp.h) */

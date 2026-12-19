@@ -21,6 +21,7 @@
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 
@@ -456,23 +457,21 @@ uint64_t swap_area_lba(const struct swap_area *a, uint32_t page)
 }
 
 /** Decrypt in place with the key `xts` the page that frame `phys` read from
- * sector `lba`. Sleeps for nothing. */
+ * sector `lba`. Sleeps for nothing. The frame is mapped with `kmap_cpu`, as
+ * `write_run` maps it, since a sweep of `kmap_temp`'s slots waits for every
+ * processor's answer with the big lock held. */
 static void page_decrypt(const struct aes_xts *xts, uint64_t lba, uintptr_t phys)
 {
     uint32_t flags;
-    void *va = kmap_temp(phys);
+    void *va = kmap_cpu(phys, &flags);
 
-    if (va) {
-        aes_xts_decrypt(xts, lba, va, va, PAGE_SIZE);
-        kunmap_temp(va);
-        return;
-    }
-    va = kmap_cpu(phys, &flags); /* every temporary slot is held */
     aes_xts_decrypt(xts, lba, va, va, PAGE_SIZE);
     kunmap_cpu(va, flags);
 }
 
-int swap_read(swap_slot_t s, uintptr_t phys)
+/** Read a slot into a held frame and publish it in the swap cache, as
+ * swap_read does. */
+static int swap_read_slot(swap_slot_t s, uintptr_t phys)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     const struct aes_xts *xts;
@@ -549,6 +548,15 @@ int swap_read(swap_slot_t s, uintptr_t phys)
         lru_refault(SHADOW_SWAP, s, phys);
     }
     return drop ? -ENOENT : 0;
+}
+
+int swap_read(swap_slot_t s, uintptr_t phys)
+{
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "read");
+    int rc = swap_read_slot(s, phys);
+
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
+    return rc;
 }
 
 int swap_take(swap_slot_t s, uintptr_t phys)
@@ -662,7 +670,9 @@ static void evicted(uint32_t f)
 
 static int reclaim_settle(uint32_t f, swap_slot_t s);
 
-int swap_reclaim(uintptr_t phys, int *freed)
+/** Try to unmap an anonymous frame and give it a swap slot, as
+ * swap_reclaim does. */
+static int swap_reclaim_frame(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     swap_slot_t s;
@@ -744,6 +754,15 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s)
     cache_insert(f, *s, (uint8_t)(SC_DIRTY | (working ? SC_WORKING : 0u)));
     spin_unlock_irqrestore(&swap_lock, flags);
     return 0;
+}
+
+int swap_reclaim(uintptr_t phys, int *freed)
+{
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "reclaim");
+    int rc = swap_reclaim_frame(phys, freed);
+
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
+    return rc;
 }
 
 /* ---- the writer ---- */
@@ -888,16 +907,21 @@ static void jobs_sort(struct job *jobs, uint32_t n)
  * writer's buffer, encrypted when the area has a key, and the request copies
  * the buffer again into its own. The frames do not change meanwhile: no
  * entry maps them writable (swap.h). Sets each job's status.
+ *
+ * Each frame is mapped on this processor alone (`kmap_cpu`), with
+ * interrupts off for its copy. A slot of `kmap_temp` may need a sweep,
+ * which drops every processor's translations and waits for each to answer
+ * with the big lock held, for as long as a virtual processor is not run.
  */
 static void write_run(struct job *jobs, uint32_t n)
 {
     const struct swap_area *a = &swap_areas[SWAP_AREA_OF(jobs[0].slot)];
     uint64_t lba = swap_area_lba(a, SWAP_PAGE_OF(jobs[0].slot));
-    uint32_t i;
+    uint32_t i, flags;
     int rc;
 
     for (i = 0; i < n; i++) {
-        void *src = kmap_temp((uintptr_t)jobs[i].frame * PAGE_SIZE);
+        void *src = kmap_cpu((uintptr_t)jobs[i].frame * PAGE_SIZE, &flags);
         uint8_t *dst = _buffer + (size_t)i * PAGE_SIZE;
 
         if (a->xts) {
@@ -906,7 +930,7 @@ static void write_run(struct job *jobs, uint32_t n)
         } else {
             k_memcpy(dst, src, PAGE_SIZE);
         }
-        kunmap_temp(src);
+        kunmap_cpu(src, flags);
     }
     rc = lba ? block_request(a->dev, 1, lba, n * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer) : -EIO;
     for (i = 0; i < n; i++) {
@@ -1208,8 +1232,11 @@ static void writer_main(void)
         current_proc->in_syscall = 1;
         sched_mb();
         psi_memstall_enter(&pflags);
+        (void)bkl_mem_scope(BKL_MEM_SWAP, "writer");
         while (writer_pass() > 0) {
+            bkl_mem_break();
         }
+        (void)bkl_mem_scope(BKL_MEM_SWAP, NULL);
         psi_memstall_leave(&pflags);
         current_proc->in_syscall = 0;
         sched_mb();
@@ -1355,6 +1382,7 @@ int swap_area_drain(int index)
 {
     uint32_t pass = 0;
     int rc = 0;
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "swapoff");
 
     area_write(index, 0);
     current_proc->swapoff++; /* no reserve and no victim for the pages read back */
@@ -1407,6 +1435,7 @@ int swap_area_drain(int index)
     if (rc != 0) {
         area_write(index, 1);
     }
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
     return rc;
 }
 

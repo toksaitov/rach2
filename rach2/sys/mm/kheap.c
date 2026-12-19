@@ -607,16 +607,27 @@ static uint32_t kept_drain(void)
 
 /** Reclaim's call of the heap (`struct mem_shrinker`): every kept run given
  * back, whatever `want` is, since they are few; the frames that came back.
- * It does not sleep. */
+ * Only kswapd calls this with `may_sleep`. The heap's own lock protects the
+ * runs, so the big lock need not be held while flushing their mappings. */
 static uint32_t kept_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
-    uint32_t flags = spin_lock_irqsave(&heap_lock);
-    uint32_t pages = kept_drain();
+    uint32_t irq, flags, pages;
+    int depth;
 
     (void)s;
     (void)want;
-    (void)may_sleep;
+    if (!may_sleep) {
+        return 0;
+    }
+    irq = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(irq);
+    flags = spin_lock_irqsave(&heap_lock);
+    pages = kept_drain();
     spin_unlock_irqrestore(&heap_lock, flags);
+    irq = kirq_save();
+    bkl_take(depth);
+    kirq_restore(irq);
     return pages;
 }
 

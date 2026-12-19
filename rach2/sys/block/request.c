@@ -66,6 +66,7 @@
 #include "../mm/pressure.h"
 #include "../mm/psi.h"
 #include "../panic.h"
+#include "../proc/smp.h"
 #include "../timer.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
@@ -272,28 +273,37 @@ static void *keep_take(void)
 }
 
 /**
- * Reclaim's call of the request pool (`struct mem_shrinker`): every kept
- * buffer given back, whatever `want` is, since they are few; the frames
- * that came back. It does not sleep.
+ * Reclaim the request pool's kept buffers until `want` frames came back.
+ * Only kswapd calls this with `may_sleep`; it can release the big lock
+ * since the pool's lock protects the list and the heap has its own lock.
  */
 static uint32_t req_keep_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
-    uint32_t pages = 0;
+    uint32_t pages = 0, irq;
+    int depth;
 
     (void)s;
-    (void)want;
-    (void)may_sleep;
-    for (;;) {
+    if (!may_sleep) {
+        return 0;
+    }
+    irq = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(irq);
+    while (pages < want) {
         uint32_t flags = pool_lock();
         void *buf = keep_take();
 
         pool_unlock(flags);
         if (!buf) {
-            return pages;
+            break;
         }
         kfree_pages(buf, REQ_KEEP_PAGES);
         pages += REQ_KEEP_PAGES;
     }
+    irq = kirq_save();
+    bkl_take(depth);
+    kirq_restore(irq);
+    return pages;
 }
 
 /** `req_lock` held. Take `r` off the list and give its page and record back:

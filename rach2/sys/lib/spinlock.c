@@ -349,9 +349,12 @@ static void q_lock_slow(struct spinlock *lock, unsigned int val)
 void raw_spin_lock(struct spinlock *lock)
 {
     unsigned int val = arch_atomic_cmpxchg(&lock->locked, 0, Q_LOCKED);
+    struct bkl_spin spin;
 
     if (val != 0) {
+        bkl_spin_begin(&spin);
         q_lock_slow(lock, val);
+        bkl_spin_end(&spin);
     }
 }
 

@@ -219,6 +219,12 @@ struct css_set;
 struct cgroup;
 struct mem_target;
 
+/* A reclaim round's memory.low state, kept across a sleep. */
+struct mem_low_state {
+    int passed;   /* a source passed over a protected frame */
+    int override; /* the unprotected pass found too little */
+};
+
 /* A record on a wait queue: one is in every process record, for the one
  * queue a process sleeps on, `poll` supplies one per watched object from an
  * array it took before it began, so entering a queue allocates nothing, and
@@ -494,6 +500,8 @@ struct process {
      * 0, its own allocations, the requests a writeback needs, may take from
      * the reserve. */
     uint32_t reclaiming;
+    struct mem_low_state reclaim_low;
+    const char *bkl_mem_site[2]; /* reclaim and swap work under way, across sleeps */
     /* The depth of swapoff's reading back of an area's pages the thread is
      * in (`swap_area_drain`): meanwhile its frames come from above the
      * reserve, as an unprivileged process's do, and its reclaim chooses no

@@ -317,10 +317,11 @@ and leaves the profile as it was.
 .It Pa bkl/long
 Mode 0644.
 The latest interrupt sample of each of the last 32 holds of the big lock
-sampled at 16 ms or older, oldest first.
+sampled at 16 ms or older, oldest first, from a nested interrupt or from
+the tick.
 The header names the columns:
 .Bd -literal -offset indent
-clock_us age_us cpu pid comm vector syscall pc[8]
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
 .Ed
 .Pp
 The first two are the sample's TSC timestamp and the hold's age,
@@ -329,6 +330,13 @@ The timestamp uses the same clock as
 .Pa /proc/audio Ns 's
 service clock-us, not uptime.
 Without calibration there are no records.
+.Ar steal_us
+is the time the host took the processor from the guest since the hold
+began, by KVM's steal-time record, and 0 without one;
+.Ar gap_us
+is the hold's longest stretch so far without a tick, which the tick's
+period of 4 ms bounds while interrupts are on and the host runs the
+processor.
 The next columns name the processor, the interrupted thread (0 for none),
 its command (a dash for none, spaces and nonprinting characters replaced
 by question marks), and the hold's entry as
@@ -342,8 +350,16 @@ The eight hexadecimal PCs are the interrupted instruction and its
 callers, zero after the end of the bounded kernel-stack walk.
 Later interrupts during a hold replace its sample.
 A hold that ends without an interrupt can leave no sample.
-A read snapshots the ring once, before rendering it.
-A write empties it; a hold already under way can be sampled again.
+.Pp
+After the ring, a line
+.Ql ticks N lost M
+counts the ticks that found a hold of 16 ms or older and those the
+profile had no slot for, and under the header
+.Ql count comm pc[8]
+each slot of the profile gives the ticks with the same eight PCs and the
+command of the first.
+A read snapshots the ring and the profile once, before rendering them.
+A write empties both; a hold already under way can be sampled again.
 .It Pa bkl/trace
 Mode 0600.
 The scheduler's wakes of threads off the processor, selections and
@@ -849,6 +865,40 @@ given back; WRITTEN the dirty entries written back; FRUITLESS the passes
 that gave nothing; SKIPPED the passes not made because the source had
 not changed since a pass that gave nothing; and TIME_US the microseconds
 spent in its passes.
+.It Pa mem_lock
+Mode 0444; a Rach2 file with no Linux counterpart.
+The longest completed outer holds of the big lock that included reclaim
+or swap work, since boot, after a header line, one line each for
+.Ql reclaim
+and
+.Ql swap :
+.Bd -literal -offset indent
+work holds max_us last_site longest_site span_us vector syscall steal_us gap_us run_us run_held_us run_site run_from run_spin_us spin_us over run_acq_us run_mark_us
+.Ed
+.Pp
+HOLDS counts the holds that included the work; MAX_US is the longest
+from take to release; LAST_SITE the source or operation last named in it;
+LONGEST_SITE and SPAN_US the longest stretch in one named site, or
+.Ql outside
+the named work, and its length; VECTOR and SYSCALL the entry that took the
+lock, as in
+.Pa bkl/long ;
+STEAL_US the host's steal time in the hold and GAP_US its longest
+stretch without a tick.
+RUN_US is the longest time the processor can have run the work in one
+hold: the lesser of the hold's time in named work and, for a hold of 16 ms
+or more once
+.Pa bkl/long
+has been written, the cycles of the processor's performance counter from
+the hold's first entry into named work to the release, less those it spun
+waiting for spinlocks, at the TSC's rate;
+RUN_HELD_US, RUN_SITE and RUN_FROM are that hold's length and its last and
+first named sites, and RUN_SPIN_US the counter's time it spun.
+SPIN_US is the most time any such hold spun waiting for spinlocks, and
+OVER the count of holds whose running time so bounded reached 16 ms.
+RUN_ACQ_US and RUN_MARK_US split the take of RUN_US's hold: from the
+lock's exchange to the hold's marks, and the marks themselves.
+Times are microseconds, and 0 without a calibrated invariant TSC.
 .It Pa zswap/
 The counts of zswap, the pool of compressed pages in front of swap
 .Pq Xr swapon 2 ,

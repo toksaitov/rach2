@@ -99,6 +99,19 @@ void smp_service(void)
 void arch_relax(void)
 {}
 
+/** No hold of the big lock is measured here: the wait is not counted. */
+void bkl_spin_begin(struct bkl_spin *s)
+{
+    s->tsc = 0;
+    s->pmu = 0;
+}
+
+/** Nothing was counted to end. */
+void bkl_spin_end(const struct bkl_spin *s)
+{
+    (void)s;
+}
+
 /** No processor is preempted by a hypervisor in these rows. */
 int arch_cpu_preempted(int cpu)
 {

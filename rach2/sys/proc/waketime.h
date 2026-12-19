@@ -64,8 +64,10 @@ void waketime_state(struct process *p, unsigned int phase, int cpu);
  * with the big lock held and interrupts off. */
 void waketime_return(void);
 
-/** Charge a completed big-lock acquisition to the running timed wake.
- * The caller has just taken the big lock with interrupts off. */
-void waketime_lock(uint32_t waited);
+/** Charge a completed big-lock acquisition of `waited` microseconds, which
+ * ended at `now` on `waketime_clock`'s scale, to the running timed wake.
+ * The caller has just taken the big lock with interrupts off, and passes
+ * `now` so that the holder reads no clock. */
+void waketime_lock(uint32_t waited, uint32_t now);
 
 #endif

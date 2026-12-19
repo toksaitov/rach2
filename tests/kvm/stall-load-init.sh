@@ -7,6 +7,7 @@ set -eu
 export PATH=/bin:/sbin
 server=
 echo=
+swap=
 
 finish()
 {
@@ -14,6 +15,7 @@ finish()
     trap - EXIT
     [ -z "$server" ] || kill "$server" || :
     [ -z "$echo" ] || kill "$echo" || :
+    [ -z "$swap" ] || busybox swapoff "$swap" || rc=1
     echo "stall-load: status $rc"
     busybox sync || :
     while :; do busybox sleep 60; done
@@ -24,6 +26,15 @@ trap finish EXIT
 # the ext2 disk, as the installed system's are, so that reclaim can evict
 # their pages.
 busybox mount -t ext2 /dev/disk0p1 /data
+cmdline=$(busybox cat /proc/cmdline)
+for arg in $cmdline; do
+    case "$arg" in
+        stall.swap=partition)
+            busybox swapon /dev/disk0p2
+            swap=/dev/disk0p2
+            ;;
+    esac
+done
 busybox cp /bin/busybox /data/busybox
 busybox cp /bin/dropbearmulti /data/dropbearmulti
 [ -f /sys/kernel/debug/reclaim ] || busybox mount -t debugfs debugfs /sys/kernel/debug || :

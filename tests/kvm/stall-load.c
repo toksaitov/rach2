@@ -1252,6 +1252,7 @@ static int run(void)
         show(PUMP, NULL, "baseline");
     }
     shared->phase = USB_START;
+    (void)put("/sys/kernel/debug/bkl/long", "0\n"); /* the boot's holds out */
     begin();
     snapshot(0);
     show("/proc/pressure/memory", NULL, "start");
@@ -1271,8 +1272,12 @@ static int run(void)
     show("/proc/pressure/io", NULL, "end");
     show("/proc/pressure/cpu", NULL, "end");
     show("/sys/kernel/debug/reclaim", NULL, "end");
+    show("/sys/kernel/debug/mem_lock", NULL, "end");
+    show("/sys/kernel/debug/bkl/long", NULL, "end");
     show("/proc/stat", "bkl_", "end");
     show("/proc/meminfo", NULL, "end");
+    show("/proc/swaps", NULL, "end");
+    show("/proc/vmstat", "pswp", "end");
     results();
     cleanup();
     reap();

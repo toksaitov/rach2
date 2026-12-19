@@ -107,7 +107,7 @@ void mem_oom_fault(void);
 size_t mem_cache_target(void);
 
 /** Frames kept back for the kernel and root, a thirty-second of what the
- * frame allocator manages. */
+ * frame allocator manages, at most 64 MiB. */
 size_t mem_reserve_frames(void);
 
 /** The min, low and high watermarks, in free frames: each is the reserve
@@ -197,15 +197,15 @@ struct mem_shrinker {
     const char *name;
     uint32_t (*scan)(struct mem_shrinker *s, struct mem_shrink_control *sc);
     uint64_t (*changes)(struct mem_shrinker *s);
-    int idle;                          /* the last pass gave nothing, `same` set */
-    uint64_t idle_at;                  /* `changes` before that pass */
+    int idle[2];                       /* direct and background passes gave nothing */
+    uint64_t idle_at[2];               /* `changes` before each pass */
     struct mem_shrinker_counts counts; /* since boot */
 };
 
 /* The initializer of a shrinker's record, reclaim's own members zero;
  * `scan` and `changes` may be NULL. */
 #define MEM_SHRINKER_INIT(name, shrink, scan, changes) \
-    {(shrink), NULL, (name), (scan), (changes), 0, 0, {0, 0, 0, 0, 0, 0, 0}}
+    {(shrink), NULL, (name), (scan), (changes), {0, 0}, {0, 0}, {0, 0, 0, 0, 0, 0, 0}}
 
 /** Register `s`, which reclaim then asks after the caches, the later
  * registered first; `s` must not be registered already. */
@@ -215,15 +215,10 @@ void mem_shrinker_register(struct mem_shrinker *s);
 void mem_shrinker_unregister(struct mem_shrinker *s);
 
 /**
- * Give the caches' frames back while the free count is below the high
- * watermark, a batch at a time with the big lock let go between, until a
- * whole round of the sources gives nothing: the buffer cache's first, then
- * the file cache's, then the page cache's, then each registered shrinker's.
- * Nothing is written back here; kswapd is woken for that, and a caller that
- * got nothing waits for its progress for up to a tenth of a second, as
- * Linux's reclaim_throttle waits on writeback. Returns how many frames came
- * back. For a caller that failed an allocation already: a refused fault and
- * the GPU's objects.
+ * Reclaim one batch of at most 32 frames below the high watermark, without
+ * writeback. Wake kswapd and wait up to a tenth of a second for its progress
+ * if the batch gave nothing or free memory remains below min. Returns the
+ * frames reclaimed. For a caller whose allocation failed.
  */
 uint32_t mem_reclaim(void);
 
