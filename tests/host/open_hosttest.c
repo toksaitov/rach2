@@ -1861,12 +1861,13 @@ int shmem_quota_full(const struct shmem *sh)
 }
 
 /** Fail the row: no shared page is mapped. */
-uintptr_t shmem_map_page(struct shmem *sh, uint32_t pgoff)
+int shmem_get_page(struct shmem *sh, uint32_t pgoff, uintptr_t *phys)
 {
     (void)sh;
     (void)pgoff;
     check(0, "unexpected shared page");
-    return 0;
+    *phys = 0;
+    return -ENOMEM;
 }
 
 /** Fail the row: no shared pages are released. */
