@@ -38,6 +38,8 @@ A regular file's bytes are a `struct shmem` (`../mm/shmem.c`, in [../mm/Readme.m
 
 A mount has at most the inodes `nr_inodes=` gives, half the machine's pages by default, as Linux's `shmem_default_max_inodes` on a machine with no high memory. As in Linux 6.12, the limit is kept as space, `free_ispace`, of `INODE_SPACE`, 1024 bytes, for each inode: a node takes one from its making to its free, the root's among them, a name of a file past its first another until it is removed, and an extended attribute 40 bytes and its name and value (`XATTR_SPACE`, Linux's `simple_xattr_space`). What does not fit is `ENOSPC`. `statfs` gives the limit and the whole inodes left. A remount refuses a limit below what is taken and one on a mount with none; `nr_inodes=0` lifts it, after which no space is counted. Entry 4, the mount of memfds, has no limit, as Linux's internal `shm_mnt` has none.
 
+A regular file's pages may go to swap ([Swap](../mm/Readme.md#swap)), unless its mount was made with `noswap` or it is memfd_secret's; `cachestat` counts those in swap as evicted.
+
 ### Calls and locking
 
 `vfs_tmpfs_type` sets `ns_serialised`, so the calls that use a description of a tmpfs file, a read, a write and a truncation among them, take the mount's namespace lock before the description's ([Readme.md](Readme.md)); the operations take no lock of their own. A read advances the access time. `tmpfs_open` answers `ENXIO` for a device node, since `open(2)` opens the `/dev` device with the node's number before it calls the type. `fsync`, `sync` and the first half of an unmount do nothing and succeed; the unmount then frees the tree in a loop over the parent links (`free_tree`), not by recursion, since a tree may be as deep as a path is long and the kernel stack is 16 KiB.

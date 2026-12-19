@@ -96,10 +96,9 @@ What does not fit fails with
 .Er ENOSPC .
 .It Ql noswap
 Keep the files' pages from a swap device.
-There is none, so this is so of every tmpfs, and the option is only shown
-in
-.Pa /proc/mounts ;
-a remount cannot add it, as on Linux.
+Without it a regular file's pages go to swap under memory pressure, as
+those of shared memory do.
+A remount cannot add it, as on Linux.
 .It Ql inode64
 Changes nothing: inode numbers have 64 bits.
 .El
