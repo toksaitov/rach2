@@ -1,0 +1,443 @@
+Rach2's change to xfce4-screenshooter 1.11.4: capture the active window
+under Wayland, which it refused as not supported.
+
+labwc offers ext-image-copy-capture with a toplevel of
+ext-foreign-toplevel-list as its source, and says which toplevel is
+active only through wlr-foreign-toplevel-management. The two lists
+announce the same windows in the same order, and the capture takes the
+toplevel in the active one's place once its title and application id
+agree. Alt+Print in the desktop's labwc runs xfce4-screenshooter -w.
+---
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -3,6 +3,7 @@
+ 
+   protocols = {
+     'wlr-screencopy-unstable-v1': wlr_protocols_pkgdatadir / 'unstable' / 'wlr-screencopy-unstable-v1.xml',
++    'wlr-foreign-toplevel-management-unstable-v1': wlr_protocols_pkgdatadir / 'unstable' / 'wlr-foreign-toplevel-management-unstable-v1.xml',
+     'ext-foreign-toplevel-list-v1': wl_protocols_pkgdatadir / 'staging' / 'ext-foreign-toplevel-list' / 'ext-foreign-toplevel-list-v1.xml',
+     'ext-image-capture-source-v1': wl_protocols_pkgdatadir / 'staging' / 'ext-image-capture-source' / 'ext-image-capture-source-v1.xml',
+     'ext-image-copy-source-v1': wl_protocols_pkgdatadir / 'staging' / 'ext-image-copy-capture' / 'ext-image-copy-capture-v1.xml',
+--- a/lib/screenshooter-capture-wayland.c
++++ b/lib/screenshooter-capture-wayland.c
+@@ -25,6 +25,8 @@
+ #include <protocols/wlr-screencopy-unstable-v1-client.h>
+ #include <protocols/ext-image-capture-source-v1-client.h>
+ #include <protocols/ext-image-copy-source-v1-client.h>
++#include <protocols/ext-foreign-toplevel-list-v1-client.h>
++#include <protocols/wlr-foreign-toplevel-management-unstable-v1-client.h>
+ #include <libxfce4util/libxfce4util.h>
+ 
+ #include "screenshooter-global.h"
+@@ -44,9 +46,30 @@
+   struct zwlr_screencopy_manager_v1 *screencopy_manager;
+   struct ext_output_image_capture_source_manager_v1 *output_image_capture_source_manager;
+   struct ext_image_copy_capture_manager_v1 *image_copy_capture_manager;
++  /* for a capture of the active window alone: the two lists of toplevels,
++   * and their toplevels in the order each list announced them */
++  gboolean want_toplevels;
++  struct ext_foreign_toplevel_list_v1 *toplevel_list;
++  struct zwlr_foreign_toplevel_manager_v1 *toplevel_manager;
++  struct ext_foreign_toplevel_image_capture_source_manager_v1 *toplevel_image_capture_source_manager;
++  GList *ext_toplevels;
++  GList *wlr_toplevels;
+ }
+ ClientData;
+ 
++/* A toplevel of one of the two lists: ext-foreign-toplevel-list names the
++ * toplevel that a capture takes, and wlr-foreign-toplevel-management says
++ * which toplevel is active */
++typedef struct {
++  ClientData *client_data;
++  struct ext_foreign_toplevel_handle_v1 *ext_handle;
++  struct zwlr_foreign_toplevel_handle_v1 *wlr_handle;
++  gchar *title;
++  gchar *app_id;
++  gboolean activated;
++}
++ToplevelData;
++
+ typedef struct {
+   ClientData *client_data;
+   GdkMonitor *monitor;
+@@ -95,9 +118,39 @@
+ 
+ 
+ 
++static void
++screenshooter_free_toplevel_data (gpointer data)
++{
++  ToplevelData *toplevel = data;
++
++  if (toplevel->ext_handle != NULL)
++    ext_foreign_toplevel_handle_v1_destroy (toplevel->ext_handle);
++  if (toplevel->wlr_handle != NULL)
++    zwlr_foreign_toplevel_handle_v1_destroy (toplevel->wlr_handle);
++  g_free (toplevel->title);
++  g_free (toplevel->app_id);
++  g_free (toplevel);
++}
++
++
++
+ void
+ screenshooter_free_client_data (ClientData *client_data)
+ {
++  g_list_free_full (client_data->ext_toplevels, screenshooter_free_toplevel_data);
++  g_list_free_full (client_data->wlr_toplevels, screenshooter_free_toplevel_data);
++  if (client_data->toplevel_list != NULL)
++    {
++      ext_foreign_toplevel_list_v1_stop (client_data->toplevel_list);
++      ext_foreign_toplevel_list_v1_destroy (client_data->toplevel_list);
++    }
++  if (client_data->toplevel_manager != NULL)
++    {
++      zwlr_foreign_toplevel_manager_v1_stop (client_data->toplevel_manager);
++      zwlr_foreign_toplevel_manager_v1_destroy (client_data->toplevel_manager);
++    }
++  if (client_data->toplevel_image_capture_source_manager != NULL)
++    ext_foreign_toplevel_image_capture_source_manager_v1_destroy (client_data->toplevel_image_capture_source_manager);
+   if (client_data->compositor != NULL)
+     wl_compositor_destroy (client_data->compositor);
+   if (client_data->shm != NULL)
+@@ -136,6 +189,213 @@
+ 
+ 
+ 
++/* toplevel list functions */
++
++
++
++static void
++handle_ext_toplevel_closed (void *data, struct ext_foreign_toplevel_handle_v1 *handle)
++{
++  ToplevelData *toplevel = data;
++  ClientData *client_data = toplevel->client_data;
++
++  client_data->ext_toplevels = g_list_remove (client_data->ext_toplevels, toplevel);
++  screenshooter_free_toplevel_data (toplevel);
++}
++
++
++
++static void
++handle_ext_toplevel_done (void *data, struct ext_foreign_toplevel_handle_v1 *handle)
++{
++  /* do nothing */
++}
++
++
++
++static void
++handle_ext_toplevel_title (void *data, struct ext_foreign_toplevel_handle_v1 *handle, const char *title)
++{
++  ToplevelData *toplevel = data;
++
++  g_free (toplevel->title);
++  toplevel->title = g_strdup (title);
++}
++
++
++
++static void
++handle_ext_toplevel_app_id (void *data, struct ext_foreign_toplevel_handle_v1 *handle, const char *app_id)
++{
++  ToplevelData *toplevel = data;
++
++  g_free (toplevel->app_id);
++  toplevel->app_id = g_strdup (app_id);
++}
++
++
++
++static void
++handle_ext_toplevel_identifier (void *data, struct ext_foreign_toplevel_handle_v1 *handle, const char *identifier)
++{
++  /* do nothing */
++}
++
++
++
++static const struct ext_foreign_toplevel_handle_v1_listener ext_toplevel_listener = {
++  .closed = handle_ext_toplevel_closed,
++  .done = handle_ext_toplevel_done,
++  .title = handle_ext_toplevel_title,
++  .app_id = handle_ext_toplevel_app_id,
++  .identifier = handle_ext_toplevel_identifier,
++};
++
++
++
++static void
++handle_toplevel_list_toplevel (void *data, struct ext_foreign_toplevel_list_v1 *list, struct ext_foreign_toplevel_handle_v1 *handle)
++{
++  ClientData *client_data = data;
++  ToplevelData *toplevel = g_new0 (ToplevelData, 1);
++
++  toplevel->client_data = client_data;
++  toplevel->ext_handle = handle;
++  client_data->ext_toplevels = g_list_append (client_data->ext_toplevels, toplevel);
++  ext_foreign_toplevel_handle_v1_add_listener (handle, &ext_toplevel_listener, toplevel);
++}
++
++
++
++static void
++handle_toplevel_list_finished (void *data, struct ext_foreign_toplevel_list_v1 *list)
++{
++  /* do nothing */
++}
++
++
++
++static const struct ext_foreign_toplevel_list_v1_listener toplevel_list_listener = {
++  .toplevel = handle_toplevel_list_toplevel,
++  .finished = handle_toplevel_list_finished,
++};
++
++
++
++static void
++handle_wlr_toplevel_title (void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, const char *title)
++{
++  ToplevelData *toplevel = data;
++
++  g_free (toplevel->title);
++  toplevel->title = g_strdup (title);
++}
++
++
++
++static void
++handle_wlr_toplevel_app_id (void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, const char *app_id)
++{
++  ToplevelData *toplevel = data;
++
++  g_free (toplevel->app_id);
++  toplevel->app_id = g_strdup (app_id);
++}
++
++
++
++static void
++handle_wlr_toplevel_output (void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_output *output)
++{
++  /* do nothing */
++}
++
++
++
++static void
++handle_wlr_toplevel_state (void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_array *state)
++{
++  ToplevelData *toplevel = data;
++  uint32_t *entry;
++
++  toplevel->activated = FALSE;
++  wl_array_for_each (entry, state)
++    if (*entry == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED)
++      toplevel->activated = TRUE;
++}
++
++
++
++static void
++handle_wlr_toplevel_done (void *data, struct zwlr_foreign_toplevel_handle_v1 *handle)
++{
++  /* do nothing */
++}
++
++
++
++static void
++handle_wlr_toplevel_closed (void *data, struct zwlr_foreign_toplevel_handle_v1 *handle)
++{
++  ToplevelData *toplevel = data;
++  ClientData *client_data = toplevel->client_data;
++
++  client_data->wlr_toplevels = g_list_remove (client_data->wlr_toplevels, toplevel);
++  screenshooter_free_toplevel_data (toplevel);
++}
++
++
++
++static void
++handle_wlr_toplevel_parent (void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct zwlr_foreign_toplevel_handle_v1 *parent)
++{
++  /* do nothing */
++}
++
++
++
++static const struct zwlr_foreign_toplevel_handle_v1_listener wlr_toplevel_listener = {
++  .title = handle_wlr_toplevel_title,
++  .app_id = handle_wlr_toplevel_app_id,
++  .output_enter = handle_wlr_toplevel_output,
++  .output_leave = handle_wlr_toplevel_output,
++  .state = handle_wlr_toplevel_state,
++  .done = handle_wlr_toplevel_done,
++  .closed = handle_wlr_toplevel_closed,
++  .parent = handle_wlr_toplevel_parent,
++};
++
++
++
++static void
++handle_toplevel_manager_toplevel (void *data, struct zwlr_foreign_toplevel_manager_v1 *manager, struct zwlr_foreign_toplevel_handle_v1 *handle)
++{
++  ClientData *client_data = data;
++  ToplevelData *toplevel = g_new0 (ToplevelData, 1);
++
++  toplevel->client_data = client_data;
++  toplevel->wlr_handle = handle;
++  client_data->wlr_toplevels = g_list_append (client_data->wlr_toplevels, toplevel);
++  zwlr_foreign_toplevel_handle_v1_add_listener (handle, &wlr_toplevel_listener, toplevel);
++}
++
++
++
++static void
++handle_toplevel_manager_finished (void *data, struct zwlr_foreign_toplevel_manager_v1 *manager)
++{
++  /* do nothing */
++}
++
++
++
++static const struct zwlr_foreign_toplevel_manager_v1_listener toplevel_manager_listener = {
++  .toplevel = handle_toplevel_manager_toplevel,
++  .finished = handle_toplevel_manager_finished,
++};
++
++
++
+ /* global registry functions */
+ 
+ 
+@@ -155,7 +415,20 @@
+     client_data->output_image_capture_source_manager = wl_registry_bind (wl_registry, name, &ext_output_image_capture_source_manager_v1_interface, 1);
+   else if (g_strcmp0 (interface, ext_image_copy_capture_manager_v1_interface.name) == 0)
+     client_data->image_copy_capture_manager = wl_registry_bind(wl_registry, name, &ext_image_copy_capture_manager_v1_interface, 1);
+-
++  else if (!client_data->want_toplevels)
++    return;
++  else if (g_strcmp0 (interface, ext_foreign_toplevel_list_v1_interface.name) == 0)
++    {
++      client_data->toplevel_list = wl_registry_bind (wl_registry, name, &ext_foreign_toplevel_list_v1_interface, 1);
++      ext_foreign_toplevel_list_v1_add_listener (client_data->toplevel_list, &toplevel_list_listener, client_data);
++    }
++  else if (g_strcmp0 (interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0)
++    {
++      client_data->toplevel_manager = wl_registry_bind (wl_registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 1);
++      zwlr_foreign_toplevel_manager_v1_add_listener (client_data->toplevel_manager, &toplevel_manager_listener, client_data);
++    }
++  else if (g_strcmp0 (interface, ext_foreign_toplevel_image_capture_source_manager_v1_interface.name) == 0)
++    client_data->toplevel_image_capture_source_manager = wl_registry_bind (wl_registry, name, &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1);
+ }
+ 
+ 
+@@ -782,6 +1055,94 @@
+ 
+ 
+ 
++/* The active window: the toplevel that wlr-foreign-toplevel-management marks
++ * activated, captured through the toplevel of ext-foreign-toplevel-list in
++ * the same place of its list. Neither protocol says both, and no request
++ * links one's toplevel to the other's. A compositor that makes and drops the
++ * two toplevels of each window together, as labwc does, and announces each
++ * list oldest first, as wlroots does, has them in the same order; a pair whose
++ * titles or application ids differ, or lists of different lengths, are
++ * refused rather than taken for the active window. */
++static GdkPixbuf
++*screenshooter_capture_active_window (gboolean show_mouse)
++{
++  ClientData client_data = {};
++  ToplevelData *active = NULL, *toplevel;
++  OutputData *output;
++  GdkPixbuf *screenshot = NULL, *pixbuf;
++  struct ext_image_capture_source_v1 *source;
++  guint options = show_mouse ? EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS : 0;
++  guint index = 0;
++
++  TRACE ("Get the screenshot of the active window");
++
++  client_data.want_toplevels = TRUE;
++  if (!screenshooter_initialize_client_data (&client_data))
++    {
++      screenshooter_free_client_data (&client_data);
++      return NULL;
++    }
++  if (client_data.toplevel_list == NULL || client_data.toplevel_manager == NULL
++      || client_data.toplevel_image_capture_source_manager == NULL || client_data.image_copy_capture_manager == NULL)
++    {
++      screenshooter_error (_("The selected mode is not supported in Wayland"));
++      screenshooter_free_client_data (&client_data);
++      return NULL;
++    }
++
++  /* the toplevels, which each list announces once bound, and their details */
++  wl_display_roundtrip (client_data.display);
++  wl_display_roundtrip (client_data.display);
++
++  for (GList *iter = client_data.wlr_toplevels; iter != NULL; iter = iter->next, index++)
++    if (((ToplevelData *) iter->data)->activated)
++      {
++        active = iter->data;
++        break;
++      }
++  toplevel = g_list_nth_data (client_data.ext_toplevels, index);
++  if (active == NULL || toplevel == NULL
++      || g_list_length (client_data.ext_toplevels) != g_list_length (client_data.wlr_toplevels)
++      || g_strcmp0 (toplevel->title, active->title) != 0
++      || g_strcmp0 (toplevel->app_id, active->app_id) != 0)
++    {
++      screenshooter_error (_("Failed to find the active window"));
++      screenshooter_free_client_data (&client_data);
++      return NULL;
++    }
++
++  output = g_new0 (OutputData, 1);
++  output->client_data = &client_data;
++  source = ext_foreign_toplevel_image_capture_source_manager_v1_create_source (client_data.toplevel_image_capture_source_manager, toplevel->ext_handle);
++  output->image_copy_capture_session = ext_image_copy_capture_manager_v1_create_session (client_data.image_copy_capture_manager, source, options);
++  ext_image_copy_capture_session_v1_add_listener (output->image_copy_capture_session, &image_copy_capture_session_listener, output);
++  ext_image_capture_source_v1_destroy (source);
++
++  while (!output->capture_done && !output->capture_failed)
++    if (wl_display_dispatch (client_data.display) == -1)
++      break;
++
++  if (output->capture_done)
++    {
++      /* the pixels are in the buffer, which goes with the output's data */
++      pixbuf = screenshooter_convert_buffer_to_pixbuf (output);
++      if (pixbuf != NULL)
++        {
++          screenshot = gdk_pixbuf_copy (pixbuf);
++          g_object_unref (pixbuf);
++        }
++    }
++  else
++    screenshooter_error (_("Failed to capture"));
++
++  screenshooter_free_output_data (output);
++  screenshooter_free_client_data (&client_data);
++
++  return screenshot;
++}
++
++
++
+ static GdkPixbuf
+ *screenshooter_capture_region (gint     delay,
+                                gboolean show_mouse)
+@@ -833,8 +1194,7 @@
+     }
+   else if (region == ACTIVE_WINDOW)
+     {
+-      TRACE ("Get the screenshot of the active window");
+-      screenshooter_error (_("The selected mode is not supported in Wayland"));
++      screenshot = screenshooter_capture_active_window (show_mouse);
+     }
+   else if (region == SELECT)
+     {
