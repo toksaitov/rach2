@@ -171,6 +171,26 @@ void smp_hold_stats(uint64_t *max_us, uint32_t *vector, int32_t *nr);
  * the processor ran in the rest of the hold (`platform_pmu_cycles`). */
 const char *bkl_mem_scope(int kind, const char *site);
 
+/* What `bkl_spin_begin` read as a spinlock's wait began. */
+struct bkl_spin {
+    uint64_t tsc;    /* the cycle count, 0 when the wait is not counted */
+    uint64_t cycles; /* the processor's counter (`platform_pmu_cycles`) */
+    uint32_t epoch;  /* and its epoch */
+    int pmu;         /* whether the counter was read */
+};
+
+/** Begin counting a spinlock's wait into the big lock's hold under way on
+ * this processor, when the hold is in reclaim or swap work and the wait
+ * is not inside another counted one; `bkl_spin_end` ends it. The spin's
+ * cycles are left out of the hold's running time (`hold_run`) and its
+ * time is reported apart, since they are the holder's of the spinlock
+ * and, under a hypervisor, the time that holder's processor did not run.
+ * Any context, interrupts on or off. */
+void bkl_spin_begin(struct bkl_spin *s);
+
+/** End the count `bkl_spin_begin` began in `s`. */
+void bkl_spin_end(const struct bkl_spin *s);
+
 /** End a background memory worker's outer hold between batches, then
  * give other threads a turn and restore the lock at the former depth.
  * The caller holds no lock other than the big lock. */
@@ -184,6 +204,8 @@ struct bkl_mem_stats {
     uint64_t run_held_us; /* that hold's whole length */
     const char *run_site; /* and its last named site */
     const char *run_from; /* and its first */
+    uint64_t run_spin_us; /* the counter's time it spun for spinlocks, not in run_us */
+    uint64_t spin_us;     /* the most any hold of the work spun for them */
     const char *site, *longest;
     uint32_t vector;
     int32_t nr;

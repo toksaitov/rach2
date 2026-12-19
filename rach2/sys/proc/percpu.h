@@ -117,6 +117,9 @@ struct percpu {
     uint64_t bkl_run_cycles;            /* the counter's cycles as the hold first */
     uint32_t bkl_run_epoch;             /* entered memory work, their epoch */
     int bkl_run_ok;                     /* (platform_pmu_cycles), and whether read */
+    uint64_t bkl_spin_cycles;           /* the counter's cycles the hold spun for spinlocks */
+    uint64_t bkl_spin_tsc;              /* the cycle count it spun for them */
+    int bkl_spinning;                   /* 1 inside a counted spin (`bkl_spin_begin`) */
     uint64_t bkl_since;                 /* cycle count when it last took the big lock */
     uint32_t bkl_vector;                /* the vector of the entry that holds it, or 0 */
     int32_t bkl_nr;                     /* its system call, -1 or BKL_NR_* (smp.h) */
