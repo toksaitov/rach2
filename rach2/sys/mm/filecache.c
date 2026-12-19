@@ -1832,7 +1832,7 @@ uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *sa
     struct fc_page *p;
 
     held = pages;
-    while (oldest && given < want && seen < scan) {
+    while (oldest && given < want && seen < scan && !mem_reclaim_due()) {
         p = oldest;
         seen++;
         if (mem_frame_protected(fc_phys(p))) {
