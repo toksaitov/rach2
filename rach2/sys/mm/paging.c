@@ -2015,6 +2015,48 @@ static int take_allowed(const vma_t *r, uintptr_t phys, pte_t old, int kind)
     return !r->file->share && r->type != VM_SHARED && !(old & PTE_DIRTY);
 }
 
+/** Name `site` as the work under way of the caller's reclaim, when it
+ * reclaims, so that mem_lock tells an unmap's wait for a page table lock or
+ * for the other processors' flush from the rest of it. Returns the name for
+ * `take_unscope` to put back. */
+static const char *take_scope(const char *site)
+{
+    const char *outer = current_proc ? current_proc->bkl_mem_site[BKL_MEM_RECLAIM] : NULL;
+
+    if (outer) {
+        (void)bkl_mem_scope(BKL_MEM_RECLAIM, site);
+    }
+    return outer;
+}
+
+/** Put back the reclaim's name that `take_scope` returned. */
+static void take_unscope(const char *outer)
+{
+    if (outer) {
+        (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
+    }
+}
+
+/** Lock `mm`'s page tables, the wait named `ptl` in a reclaim. */
+static uint32_t take_lock(struct mm *mm)
+{
+    const char *outer = take_scope("ptl");
+    uint32_t lock = mm_ptl_lock(mm);
+
+    take_unscope(outer);
+    return lock;
+}
+
+/** Flush the page `va` of `dir` that an unmap took, named `flush` in a
+ * reclaim. */
+static void take_flush(const page_dir_t *dir, uintptr_t va)
+{
+    const char *outer = take_scope("flush");
+
+    paging_flush_dir(dir, va);
+    take_unscope(outer);
+}
+
 /** The body of `paging_take_clean`, `paging_take_disk` and
  * `paging_take_shmem`, by `kind`. */
 static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, int kind)
@@ -2031,7 +2073,7 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
         return RMAP_BUSY;
     }
     r = vm_find(&mm->vm, va);
-    lock = mm_ptl_lock(mm);
+    lock = take_lock(mm);
     e = user_pte(dir, va);
     old = e ? *e : 0;
     if (rmap_frame(old) != phys) {
@@ -2062,7 +2104,7 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
         return rc;
     }
     if (old & PTE_P) {
-        paging_flush_dir(dir, va);
+        take_flush(dir, va);
     }
     *left = frame_unref(phys);
     return 0;
@@ -2101,7 +2143,7 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         return RMAP_BUSY;
     }
     r = vm_find(&mm->vm, va);
-    lock = mm_ptl_lock(mm);
+    lock = take_lock(mm);
     e = user_pte(dir, va);
     old = e ? *e : 0;
     if (rmap_frame(old) != phys) {
@@ -2148,7 +2190,7 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         return rc;
     }
     if (old & PTE_P) {
-        paging_flush_dir(dir, va);
+        take_flush(dir, va);
     }
     *left = frame_unref(phys);
     return 0;

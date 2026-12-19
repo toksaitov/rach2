@@ -556,6 +556,14 @@ void bkl_enter(void)
 void bkl_exit(void)
 {}
 
+/** No hold of the big lock is measured here, so no scope is named. */
+const char *bkl_mem_scope(int kind, const char *site)
+{
+    (void)kind;
+    (void)site;
+    return NULL;
+}
+
 /** Nothing: the test has no interrupt flag. */
 void arch_irq_enable(void)
 {}
