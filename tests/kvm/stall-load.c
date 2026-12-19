@@ -987,6 +987,7 @@ static int run(void)
            capacity ? "capacity" : "bursts", baseline_s, hold_s);
     sample("baseline", baseline_s);
     show("/proc/stat", "bkl_", "baseline");
+    (void)put("/sys/kernel/debug/bkl/long", "0\n"); /* the boot's holds out */
     begin();
     snapshot(0);
     show("/proc/pressure/memory", NULL, "start");
