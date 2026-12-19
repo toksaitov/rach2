@@ -1,4 +1,4 @@
-.Dd November 13, 2026
+.Dd December 20, 2026
 .Dt SYNC 2
 .Os
 .Sh NAME
@@ -264,6 +264,14 @@ as
 is returned, and
 .Fn syncfs
 returns the same error from a failed write of any file's pages.
+.It Bq Er ENOMEM
+For
+.Fn fsync
+and
+.Fn fdatasync ,
+the write of the file's shared-mapping pages was refused for want of
+memory and nothing else failed; the pages stay dirty for a later
+write-back, and no later call reports the refusal.
 .It Bq Er ESRCH
 There is no current process.
 .El

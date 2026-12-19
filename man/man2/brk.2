@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 20, 2026
 .Dt BRK 2
 .Os
 .Sh NAME
@@ -764,6 +764,10 @@ description of the file and is the answer, with
 or
 .Dv MS_SYNC ,
 and the mapping's description is not told it again;
+a page write refused for want of memory is the answer,
+.Er ENOMEM ,
+when nothing else fails, and is not recorded: the page stays dirty for a
+later write-back;
 with
 .Dv MS_SYNC ,
 a failed write-back of the file's pages since that description last
@@ -1081,7 +1085,9 @@ A page of an
 .Fn madvise
 or
 .Fn msync
-range belongs to no VMA, an
+range belongs to no VMA, or
+.Fn msync
+was refused memory to write a page back; an
 .Fn mprotect
 range lies outside user space, or its split cannot obtain its entries;
 .Fn mremap
