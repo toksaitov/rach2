@@ -282,7 +282,9 @@ static uint32_t req_keep_shrink(struct mem_shrinker *s, uint32_t want, int may_s
 
     (void)s;
     (void)want;
-    (void)may_sleep;
+    if (!may_sleep) {
+        return 0;
+    }
     for (;;) {
         uint32_t flags = pool_lock();
         void *buf = keep_take();
