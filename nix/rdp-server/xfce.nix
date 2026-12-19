@@ -48,7 +48,17 @@ writeShellScript "rdp-xfce" ''
     } || echo 'rdp-xfce: no bookmark of the client' >&2
     exec ${dbus}/bin/dbus-run-session -- "$0" session
   fi
-  export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman
+  export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1
+  # The compositor draws on the GPU that rdpd codes on, so that it takes the
+  # GPU buffers of programs that draw with Vulkan or OpenGL: on Pixman it
+  # offers none, Vulkan finds no queue that can present to it, and the
+  # window of such a program, Telegram's among them, never maps. wlroots
+  # chooses GLES2 on that node, then Vulkan, and Pixman when neither starts.
+  case ''${RDP_RENDER_NODE:-} in
+  /dev/dri/*) export WLR_RENDER_DRM_DEVICE="$RDP_RENDER_NODE" ;;
+  *) export WLR_RENDERER=pixman ;;
+  esac
+  unset RDP_RENDER_NODE
   export LABWC_UPDATE_ACTIVATION_ENV=0
   # PulseAudio's config does not expand environment variables.
   umask 077

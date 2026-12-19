@@ -51,7 +51,10 @@ in
       type = lib.types.nullOr pemPath;
       default = null;
       example = "/dev/dri/renderD128";
-      description = "The DRM render node for VA-API encoding. Null selects software.";
+      description = ''
+        The DRM render node for VA-API encoding and for drawing each private
+        desktop. Null selects software for both.
+      '';
     };
     arguments = lib.mkOption {
       type = lib.types.listOf lib.types.str;
