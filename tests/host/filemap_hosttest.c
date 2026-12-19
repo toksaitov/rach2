@@ -661,11 +661,19 @@ int proc_in_syscall(void)
 }
 
 /** Not reached. */
-uintptr_t shmem_map_page(struct shmem *sh, uint32_t pgoff)
+int shmem_get_page(struct shmem *sh, uint32_t pgoff, uintptr_t *phys)
 {
     (void)sh;
     (void)pgoff;
-    return 0;
+    *phys = 0;
+    return -ENOMEM;
+}
+
+/** Nothing: no row swaps. */
+void shmem_set_swap(struct shmem *sh, int on)
+{
+    (void)sh;
+    (void)on;
 }
 
 /** Not reached. */

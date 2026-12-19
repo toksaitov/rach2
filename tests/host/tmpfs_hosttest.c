@@ -4,7 +4,8 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
- * host-deps: tests/host/compat/commit_none.c
+ * host-deps: tests/host/compat/commit_none.c tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/bkl_none.c tests/host/compat/shmem_swap_none.c
  *
  * The test includes both sources whole, with a pool of host pages for the
  * frames. A frame comes filled with 0xA5, as a real one comes with what its
@@ -180,6 +181,12 @@ void free_frame(uintptr_t phys)
 void frame_ref(uintptr_t phys)
 {
     refs[frame_index(phys)]++;
+}
+
+/** Drop a reference to the frame at `phys`. Returns the references left. */
+uint32_t frame_unref(uintptr_t phys)
+{
+    return (uint32_t)--refs[frame_index(phys)];
 }
 
 /** The pool page of the frame at `phys`. */

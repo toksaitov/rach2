@@ -10,6 +10,7 @@
 #include "mm.h"
 #include "pressure.h"
 #include "rmap.h"
+#include "shmem.h"
 #include "../block/block.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -632,7 +633,9 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
         return RMAP_KEEP;
     }
     if (!paging_frame_anon(phys)) {
-        return RMAP_KEEP; /* a page of a file in memory: shmem, not swapped here */
+        rc = shmem_reclaim(phys, freed); /* a page of a file in memory */
+        writer_kick();
+        return rc;
     }
     working = (lru_shadow_bits(phys) & LRU_SHADOW_WORKINGSET) != 0;
     flags = spin_lock_irqsave(&swap_lock);
@@ -691,6 +694,36 @@ int swap_reclaim(uintptr_t phys, int *freed)
 
     (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
     return rc;
+}
+
+int swap_cache_add(uintptr_t phys, swap_slot_t *s)
+{
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
+    int working;
+
+    if (!_active || !_cache_slot || f >= _cache_frames) {
+        return RMAP_KEEP;
+    }
+    working = (lru_shadow_bits(phys) & LRU_SHADOW_WORKINGSET) != 0;
+    flags = spin_lock_irqsave(&swap_lock);
+    if (_cache_slot[f]) {
+        spin_unlock_irqrestore(&swap_lock, flags);
+        return RMAP_BUSY; /* its last slot is still being let go */
+    }
+    if (_ring_count >= RING_SIZE - CLUSTER) {
+        spin_unlock_irqrestore(&swap_lock, flags);
+        writer_kick();
+        return RMAP_BUSY;
+    }
+    *s = slot_alloc();
+    if (!*s) {
+        spin_unlock_irqrestore(&swap_lock, flags);
+        return RMAP_KEEP;
+    }
+    frame_ref(phys); /* the cache's */
+    cache_insert(f, *s, (uint8_t)(SC_DIRTY | (working ? SC_WORKING : 0u)));
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return 0;
 }
 
 /* ---- the writer ---- */
@@ -1041,6 +1074,7 @@ int swap_setup(void)
         _cache_frames = frames;
         _cache_slot = slots; /* last: `swap_cache_has` looks at it */
     }
+    (void)shmem_swap_setup(frames); /* which logs a failure: shmem stays in memory */
     wait_queue_init_named(&_writer_wq, "swap_writer_wq");
     wait_queue_init_named(&_read_wq, "swap_read_wq");
     wait_queue_init_named(&_progress_wq, "swap_progress_wq");
@@ -1146,6 +1180,9 @@ int swap_area_drain(int index)
                 break;
             }
             goto again; /* the list may have changed while the space was read */
+        }
+        if (rc == 0) {
+            rc = shmem_swap_unuse(index);
         }
         if (rc != 0) {
             break;

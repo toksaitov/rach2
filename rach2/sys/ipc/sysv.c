@@ -445,6 +445,7 @@ static struct sysv_perm *sysv_target(int kind, int32_t id, int by_place, int any
 #define SHM_REMAP     040000
 #define SHM_EXEC      0100000
 #define SHM_DEST      01000
+#define SHM_LOCKED    02000
 /* shmget's: charge the segment's pages one by one as they are touched, and
  * not its size when it is made, unless overcommit_memory is 2. */
 #define SHM_NORESERVE 010000
@@ -805,14 +806,16 @@ static int32_t shm_info_out(int cmd, void __user *buf, int rec)
         if (s && sysv_mine(&s->perm)) {
             used.used_ids++;
             used.shm_tot += (s->size + 4095u) / 4096u;
+            used.shm_rss += shm_mem(s)->held;
+            used.shm_swp += shm_mem(s)->swapped;
         }
     }
-    used.shm_rss = used.shm_tot;
     if (sysv_compat()) {
         k_memset(&used32, 0, sizeof(used32));
         used32.used_ids = used.used_ids;
         used32.shm_tot = (uint32_t)used.shm_tot;
         used32.shm_rss = (uint32_t)used.shm_rss;
+        used32.shm_swp = (uint32_t)used.shm_swp;
         return copy_to_user(buf, &used32, sizeof(used32)) != 0 ? -EFAULT : sysv_highest(SYSV_SHM);
     }
     return copy_to_user(buf, &used, sizeof(used)) != 0 ? -EFAULT : sysv_highest(SYSV_SHM);
@@ -823,10 +826,12 @@ static int32_t shm_info_out(int cmd, void __user *buf, int rec)
  * the last two by place, returning its id; IPC_SET changes its owner, group
  * and bits; IPC_RMID removes it, at once when nothing is attached and else
  * once the last attachment goes (`shm_reap`), giving it the key IPC_PRIVATE
- * meanwhile; IPC_INFO and SHM_INFO give the limits and the use. SHM_LOCK
- * and SHM_UNLOCK do nothing, since no page is ever swapped. EPERM for a
- * caller that neither owns nor made the segment, EINVAL for another
- * command. The records have the layout of `version` (`sysv_rec`).
+ * meanwhile; IPC_INFO and SHM_INFO give the limits and the use, the
+ * pages in memory and in swap among it. SHM_LOCK keeps the segment's pages
+ * out of swap until SHM_UNLOCK, with SHM_LOCKED in its mode, as Linux's
+ * shmem_lock; a page already in swap stays there until it is touched.
+ * EPERM for a caller that neither owns nor made the segment, EINVAL for
+ * another command. The records have the layout of `version` (`sysv_rec`).
  */
 static int32_t shm_ctl(int32_t id, int cmd, void __user *buf, int version)
 {
@@ -876,7 +881,16 @@ static int32_t shm_ctl(int32_t id, int cmd, void __user *buf, int version)
         return 0;
     case SHM_LOCK:
     case SHM_UNLOCK:
-        return sysv_owner(&s->perm) ? 0 : -EPERM;
+        if (!sysv_owner(&s->perm)) {
+            return -EPERM;
+        }
+        shm_mem(s)->locked = cmd == SHM_LOCK;
+        if (cmd == SHM_LOCK) {
+            s->perm.mode |= SHM_LOCKED;
+        } else {
+            s->perm.mode &= ~(uint32_t)SHM_LOCKED;
+        }
+        return 0;
     default:
         return -EINVAL;
     }
@@ -2254,6 +2268,8 @@ int sysv_row_at(int kind, int i, struct sysv_row *row)
         struct shm_seg *s = (struct shm_seg *)tables[kind][i];
 
         row->a = (uint32_t)s->size == s->size ? (uint32_t)s->size : 0xFFFFFFFFu;
+        row->rss = (uint64_t)shm_mem(s)->held * 4096u;
+        row->swap = (uint64_t)shm_mem(s)->swapped * 4096u;
         row->b = (uint32_t)sysv_pid_seen(s->cpid);
         row->c = (uint32_t)sysv_pid_seen(s->lpid);
         row->d = shm_nattch(s);

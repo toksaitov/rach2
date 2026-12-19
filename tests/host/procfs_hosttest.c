@@ -2752,6 +2752,29 @@ const struct open_file *filemap_ofd(const struct vm_file *f)
     return NULL;
 }
 
+/** No region of the rows maps a file in memory whose pages count in swap. */
+int filemap_in_memory(const struct vm_file *f)
+{
+    (void)f;
+    return 0;
+}
+
+/** Not reached, `filemap_in_memory` being 0. */
+struct shmem *filemap_shmem(const struct vm_file *f)
+{
+    (void)f;
+    return NULL;
+}
+
+/** Not reached, as `filemap_shmem`. */
+uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last)
+{
+    (void)sh;
+    (void)first;
+    (void)last;
+    return 0;
+}
+
 /* The mount of memfds and shared anonymous memory, which the mount table
  * of these rows does not hold, so that its device reads 00:00. */
 static struct vfs_mount memfd_mount;

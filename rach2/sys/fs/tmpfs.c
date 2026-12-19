@@ -136,7 +136,7 @@ struct tmpfs_mount {
     uint32_t mount_mode;      /* initial mode from mode= */
     uint32_t mount_uid;       /* the root's first owner when uid= gave it, else 0 */
     uint32_t mount_gid;       /* its group when gid= did */
-    int noswap;               /* given, and true of every tmpfs: no page goes to a disk */
+    int noswap;               /* given: no page of its files goes to swap */
     uint64_t max_inodes;
     uint64_t free_ispace;
 };
@@ -249,6 +249,7 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
     n->ino = ++tm->next_ino;
     n->data.quota = &tm->quota;
     n->data.commit_each = 1;
+    shmem_set_swap(&n->data, (mode & T_IFMT) == T_IFREG && !tm->noswap);
     stamp(n, STAMP_A | STAMP_M | STAMP_C);
     return n;
 }
@@ -257,6 +258,7 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
  * pages, and give back its inode. */
 static void discard(struct tmpfs_node *n)
 {
+    shmem_set_swap(&n->data, 0);
     ispace_give(n->tm, INODE_SPACE);
     posix_acl_new_free(&n->acl);
     kfree(n->target);
@@ -1881,6 +1883,7 @@ int tmpfs_secret_file(struct vfs_mount *mnt, void **node)
     }
     n->data.quota = &n->secret->quota;
     n->data.commit_each = 0;
+    shmem_set_swap(&n->data, 0); /* secret memory never leaves memory */
     n->refs = 1;
     *node = n;
     return 0;
@@ -1928,9 +1931,10 @@ const char *tmpfs_label(void *node)
     return ((struct tmpfs_node *)node)->label;
 }
 
-/** Count allocated pages, skipping absent shmem leaves. Linux's shmem
- * folios may be dirty, but have no PAGECACHE_TAG_DIRTY mark, which is what
- * cachestat counts; secret-memory pages likewise count as clean. */
+/** Count allocated pages, skipping absent shmem leaves, and the pages in
+ * swap as evicted, as Linux's cachestat counts a shmem swap entry. Linux's
+ * shmem folios may be dirty, but have no PAGECACHE_TAG_DIRTY mark, which is
+ * what cachestat counts; secret-memory pages likewise count as clean. */
 static void tmpfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, uint64_t last,
                             struct vfs_cachestat *cs)
 {
@@ -1944,6 +1948,7 @@ static void tmpfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, u
         last = 0xFFFFFFFFu;
     }
     cs->cache = shmem_count(&n->data, (uint32_t)first, (uint32_t)last);
+    cs->evicted = shmem_swapped_in(&n->data, (uint32_t)first, (uint32_t)last);
 }
 
 /** Whether `name` begins with `prefix`; the part after it in `*rest`. */

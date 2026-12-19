@@ -92,7 +92,15 @@ the limits and the use, and
 .Dv SHM_LOCK
 and
 .Dv SHM_UNLOCK ,
-which do nothing, since no page is swapped.
+which keep the segment's pages out of swap and let them go again,
+setting and clearing
+.Dv SHM_LOCKED
+in its mode.
+.Dv SHM_INFO
+gives the resident pages of every segment in
+.Va shm_rss
+and the pages in swap in
+.Va shm_swp .
 .Dv IPC_RMID
 removes an unattached segment at once; an attached one is marked
 .Dv SHM_DEST
