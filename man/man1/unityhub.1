@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 19, 2026
 .Dt UNITYHUB 1
 .Os
 .Sh NAME
@@ -15,3 +15,21 @@ Sign in with a Unity account and select a license to use the Editor.
 On the Lenovo, keep the Editor, the downloads and the project's files
 on the data partition.
 Check the available space before installing the Editor.
+.Pp
+Before the Hub starts, the launcher adds
+.Fl force-vulkan
+to the command line arguments of each project in the Hub's list
+whose arguments choose no graphics API,
+so that the Editor draws with Vulkan:
+on OpenGL it draws the Scene view wrong on the Lenovo's Intel HD 4400.
+To keep a project on OpenGL, open its menu in the Hub,
+choose Add command line arguments and give it
+.Fl force-glcore .
+On a desktop drawn by Pixman the launcher adds nothing.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.config/unityhub/projectsInfo.json
+Each project's command line arguments, which the Hub gives the Editor.
+A remote desktop's Hub keeps its own under
+.Pa ~/.config/rdp-xfce .
+.El

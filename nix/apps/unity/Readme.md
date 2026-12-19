@@ -16,7 +16,7 @@ After the game has been installed and its peak recorded, create writable directo
 
 Set the three checked directories in the Hub under Settings, Projects and Installs. On the vendor release page choose Install for 6000.3.30f1 and let the Hub open the link. Check the version and destinations in the Hub before accepting the download. [Hub settings](https://docs.unity.com/en-us/hub/settings) [Vendor installation procedure](https://docs.unity.com/en-us/hub/add-editor)
 
-Under the Universal Render Pipeline on OpenGL, the Editor draws the Scene view's red in bands two rows high on the Lenovo's HD 4400, as it does on Linux with Mesa's Intel drivers; its panels, gizmo and grid draw right. Two ways around it: start the Editor on Vulkan, by adding `-force-vulkan` to the project's command-line arguments in the Hub, or turn off Post-Processing and Skybox in the Scene view's effects menu. On Vulkan the Lenovo's Editor drew the Scene view right, on the HD 4400 through Mesa's Intel Vulkan driver, which warns that its support of Haswell is incomplete. The menu's way is what Unity's users report and was not tried here.
+Under the Universal Render Pipeline on OpenGL, the Editor draws the Scene view's red in bands two rows high on the Lenovo's HD 4400, as it does on Linux with Mesa's Intel drivers; its panels, gizmo and grid draw right. On Vulkan the Lenovo's Editor drew the Scene view right, on the HD 4400 through Mesa's Intel Vulkan driver, which warns that its support of Haswell is incomplete. The launcher therefore starts the Editor on Vulkan. Before the Hub starts, [vulkan.py](vulkan.py) adds `-force-vulkan` to the command-line arguments of each project in the Hub's list whose arguments choose no graphics API. The Hub keeps those arguments in `unityhub/projectsInfo.json` of the configuration directory, `~/.config` or a remote desktop's `~/.config/rdp-xfce`, shows them under the project's menu, Add command line arguments, and gives them to the Editor each time it opens the project. To keep a project on OpenGL, give it `-force-glcore` there: the launcher leaves alone a project whose arguments name a graphics API. Turning off Post-Processing and Skybox in the Scene view's effects menu also clears the bands on OpenGL, as Unity's users report; that was not tried here.
 
 ### The Editor on a desktop of its own
 
@@ -29,6 +29,12 @@ Under the Universal Render Pipeline on OpenGL, the Editor draws the Scene view's
 [`bands.py`](bands.py) measures whether a channel of a picture alternates in bands of rows: `python3 -I nix/apps/unity/bands.py shot-8.png X Y W H` averages each row of the rectangle and prints, for red, green and blue, the means of the rows by y modulo 4 and the mean difference between rows two apart and between neighbours. A channel in bands two rows high shows two of the four means far from the other two.
 
 The Editor's text engine reads the system's fonts from `/usr/share/fonts`, which `default.nix` links to them.
+
+## Limits
+
+A project made or added while the Hub runs opens on OpenGL until the launcher runs again, which it does each time Unity Hub is opened from the menu, also while the Hub runs.
+
+Vulkan cannot present to a desktop that wlroots draws with Pixman, as a remote desktop without `rach2.rdp.renderNode` is, and the Editor's window would not show there. On such a desktop, which sets `WLR_RENDERER=pixman`, the launcher adds nothing; a project that has `-force-vulkan` from another session needs `-force-glcore` there.
 
 ## Tests
 
