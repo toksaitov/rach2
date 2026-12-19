@@ -37,9 +37,10 @@ void waketime_return(void)
 {}
 
 /** The modeled lock has no elapsed wait. */
-void waketime_lock(uint32_t waited)
+void waketime_lock(uint32_t waited, uint32_t now)
 {
     (void)waited;
+    (void)now;
 }
 
 #endif
