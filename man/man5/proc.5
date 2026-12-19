@@ -2726,7 +2726,13 @@ gives it, and to its root directory,
 .Pa /
 unless
 .Xr chroot 2
-moved it, for the path of the directory it moved it to.
+or
+.Xr pivot_root 2
+moved it, for the path of the directory it moved it to, as the reader
+sees it from its own root.
+A process in a container that reads its own root, or another's that
+shares it, reads
+.Pa / .
 A path that ends at either reaches the directory itself.
 .Pp
 A path that goes on past one of these links, or past a link under
