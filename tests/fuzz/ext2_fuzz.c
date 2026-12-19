@@ -43,6 +43,10 @@ uint32_t timer_now_us(void)
     return 0;
 }
 
+/** No VM reclaim in the model. */
+void mem_balance(void)
+{}
+
 /** The service point, as the kernel's with interrupts on: the code under
  * test runs with them on here. */
 void sched_give_way(void)
