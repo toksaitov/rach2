@@ -54,13 +54,14 @@ Usage: python3 -I dev-log/92-apps/lenovo-swap/install.py [--keep] [--patient]
 
 Needs what release_check.py --real needs, KVM, OVMF in /usr/share/OVMF, and
 the tailnet that tests/system/tailscale/userspace/build_tailnet.sh builds.
-It writes some 34 GiB under TMPDIR, the 16 GiB of the GNU root and the 6.4
-GiB of its archive among them: it starts only with that much free above the
-testing host's critical mark and MARGIN, and cuts the machine's power once
-the free space falls to the mark and MARGIN. It prints a line `rehearse: ...` for each step and `rehearse: result:
-pass` or `rehearse: result: fail: WHY` last. Its directory goes on a pass; on a
-failure it keeps only the files under 16 MiB, its logs and records. With
---keep it keeps all of it.
+It writes some 28 GiB under TMPDIR, the 16 GiB of the GNU root among them,
+and links the 6.4 GiB of its archive to the build's: it starts only with that
+much free above the testing host's critical mark and MARGIN, and cuts the
+machine's power once the free space falls to the mark and MARGIN. It prints a
+line `rehearse: ...` for each step and `rehearse: result: pass` or `rehearse:
+result: fail: WHY` last, with the least free space the disk had. Its
+directory goes on a pass; on a failure it keeps only the files under 16 MiB,
+its logs and records. With --keep it keeps all of it.
 """
 
 import hashlib
@@ -155,9 +156,9 @@ BEFORE = """# The Lenovo's system before the memory list: no swap area and no zs
 
 # The testing host's disk is critical under 10% free or 40 GiB, as
 # tools/flow/status.sh says; the rehearsal stops 8 GiB above that, and starts
-# only with room for the 34 GiB it writes on top.
+# only with room for the 28 GiB it writes on top.
 MARGIN = 8 << 30
-NEED = 34 << 30
+NEED = 28 << 30
 
 
 def say(text):
@@ -208,16 +209,19 @@ def free(path):
 
 class Guard(threading.Thread):
     """Cut the machine's power once the disk of `top` falls to the floor, so
-    that the release fails at once; `tripped` then says why."""
+    that the release fails at once; `tripped` then says why, and `least` is
+    the fewest bytes free it read."""
 
     def __init__(self, top, release):
         super().__init__(daemon=True)
         self.top, self.release, self.tripped = top, release, None
+        self.least = free(top)[0]
         self.done = threading.Event()
 
     def run(self):
         while not self.done.wait(30):
             have, floor = free(self.top)
+            self.least = min(self.least, have)
             if have < floor:
                 self.tripped = "the disk fell to %d GiB free, under %d" % (have >> 30, floor >> 30)
                 self.release.m.cut()
@@ -493,8 +497,19 @@ class Lenovo(rc.RealRelease):
 
     def make_store(self):
         super().make_store()
-        rc.write(self.top + "/build.sh", self.fill(rc.BUILD_SH).replace(
-            "module=$PWD/nix/boot/release/$kind.nix", "module=%s/$kind.nix" % self.top))
+        # The GNU root's archive, 6.4 GiB, is linked, not copied, and the
+        # build's own copy made one with the first, so that one is kept.
+        text = rc.BUILD_SH.replace(
+            "module=$PWD/nix/boot/release/$kind.nix", "module=%s/$kind.nix" % self.top).replace(
+            '        cp "$out/$f" "$kept/$out/$f"\n',
+            '        if [ "$f" = images/os-real-gnu.ext2.gz ]; then ln -f "$out/$f" "$kept/$out/$f"; '
+            'else cp "$out/$f" "$kept/$out/$f"; fi\n').replace(
+            '        ln -f @TOP@/gnu.gz "$kept/$out/images/os-real-gnu.ext2.gz"\n',
+            '        ln -f @TOP@/gnu.gz "$kept/$out/images/os-real-gnu.ext2.gz"\n'
+            '        ln -f @TOP@/gnu.gz "$out/images/os-real-gnu.ext2.gz"\n')
+        if text.count("ln -f") != 3:
+            raise Failed("release_check.py's BUILD_SH changed; install.py must follow it")
+        rc.write(self.top + "/build.sh", self.fill(text))
 
     def make_repo(self, select):
         super().make_repo(select)
@@ -775,6 +790,7 @@ def rehearse(top, patient):
         if part_digest(r.m.disk, 5) != digest5:
             raise Failed("entry 5's bytes changed")
         fsck(top, r.m.disk)
+        say("the disk's free space at its least: %d GiB" % (guard.least >> 30))
     except Failed:
         if guard.tripped:
             raise Failed(guard.tripped)
