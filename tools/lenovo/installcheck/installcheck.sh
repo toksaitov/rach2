@@ -83,13 +83,17 @@ case $port$rdp in *[!0-9]*) usage ;; esac
 case $owner in *[!A-Za-z0-9._-]* | '') usage ;; esac
 [ -n "$key" ] || key=$(sh "$T/tools/flow/machine_key.sh") || exit 1
 
-umask 077
-mkdir -p "$DIR" || exit 1
-DIR=$(cd "$DIR" && pwd -P)
-# The lists name the owner's files: never where git would take them.
-top=$(git -C "$DIR" rev-parse --show-toplevel 2> /dev/null) &&
+# The lists name the owner's files: never where git would take them. DIR
+# need not exist yet, so its nearest directory that does is asked.
+case $DIR in /*) ;; *) DIR=$PWD/$DIR ;; esac
+p=$DIR
+until [ -d "$p" ]; do p=$(dirname "$p"); done
+DIR=$(cd "$p" && pwd -P)${DIR#"$p"}
+top=$(git -C "$p" rev-parse --show-toplevel 2> /dev/null) &&
     ! git -C "$top" check-ignore -q "$DIR" &&
     fail "$DIR is in the work tree of $top, where git would take the lists; use build/ or a directory outside it"
+umask 077
+mkdir -p "$DIR" || exit 1
 
 # t KNOWN-HOSTS ARGS...: run target.sh on HOST as root with ARGS.
 t()
@@ -350,8 +354,8 @@ END {
     else if (!(("a", k) in meta))
         line("tailscale node key", 0, "no " k " now")
     else
-        line("tailscale node key", sum["b", k] == sum["a", k], "the state file\x27s sum " \
-            (sum["b", k] == sum["a", k] ? "as before" : "differs from the list\x27s"))
+        line("tailscale node key", sum["b", k] == sum["a", k], "the state file\047s sum " \
+            (sum["b", k] == sum["a", k] ? "as before" : "differs from the list\047s"))
 
     # Swap.
     if (flabel == "" || flabel ~ /^\/dev\/disk\/by-label\//) {
@@ -372,7 +376,7 @@ END {
         fig = swapon[flabel]
         if (crypt != "")
             fig = fig ", " crypt
-        if (cpuaes == "yes" && !ni)
+        if (enc && !ni)
             fig = fig "; the processor has AES-NI"
         if (words != "")
             fig = fig "; the boot line has" words
@@ -432,7 +436,7 @@ END {
     if (derror != "")
         fig = fig ", the first in " derror
     line("/data", ok, fig)
-    exit failed > 0
+    exit (failed > 0)
 }' "$DIR/before" "$DIR/after" "$DIR/facts" > "$DIR/report"
 rc=$?
 sort "$DIR/differences.new" > "$DIR/differences" 2> /dev/null
