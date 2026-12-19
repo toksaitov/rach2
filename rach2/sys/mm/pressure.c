@@ -110,16 +110,25 @@ static struct mm *oom_spaces;
 /* The rule of a sustained stall (`stall_note`), systemd-oomd's limit on a
  * unit's memory pressure as Fedora sets it: memory's full pressure over ten
  * seconds at STALL_FULL_PCT per cent or more for STALL_TICKS, read once a
- * second, with the working set thrown out meanwhile: read back at a
- * STALL_REFAULT_PART of memory every STALL_TICKS at least, or left with no
- * frame to come back to, the free count under the min watermark at every
- * reading. A burst that gives its memory back does not last that long, a
- * load that writes its memory out once and goes on reads none of it back
- * and keeps the count above the min watermark, and a working set that no
- * longer fits, whose pages reclaim evicts and the faults read straight
- * back or wait for frames that reclaim gives a few at a time, does both. */
+ * second, while memory is short and the working set is thrown out, each
+ * seen within the last STALL_WINDOW, and over the STALL_TICKS the working
+ * set read back at a STALL_REFAULT_PART of memory at least, or left with no
+ * frame to come back to. Short is the free count under the low watermark
+ * at some tick. Thrown out is a page of the working set read back, or a
+ * second with the free count under the min watermark at some tick and no
+ * page written to swap; no frame to come back to is such a second within
+ * every STALL_WINDOW of the STALL_TICKS. The free count is a sample of one
+ * tick, which a batch of reclaim or of the swap writer lifts past a mark for
+ * a moment, so it is judged over the window of the pressure itself. A burst
+ * that gives its memory back does not last that long, a load that writes
+ * its memory out as it goes reads none of it back and has its free count
+ * under the min watermark only while it writes to swap, and a working set
+ * that no longer fits, whose pages reclaim evicts and the faults read
+ * straight back or wait for frames that reclaim gives a few at a time, does
+ * both. */
 #define STALL_FULL_PCT     50u
 #define STALL_TICKS        (20u * TICK_HZ)
+#define STALL_WINDOW       (10u * TICK_HZ)
 #define STALL_REFAULT_PART 256u
 
 /* Linux's vm.min_free_kbytes: the kilobytes from the reserve up to the min
@@ -159,14 +168,20 @@ static uint64_t stall_since;
 static uint64_t scanned_direct, scanned_kswapd, throttles;
 
 /* The rule of a sustained stall (`stall_note`): the tick of its last
- * reading of the pressure, and whether a tick since found the free count
- * under the low watermark; whether the pressure and the free count have
- * held since the tick `stall_since_tick`, the working set read back by
- * then, and whether every reading since found the count under the min
- * watermark; what the reading that made a victim due found, for the log;
- * and whether one is due. Under the big lock. */
-static uint64_t stall_read_at, stall_since_tick, stall_base;
-static int stall_short, stall_held, stall_starved;
+ * reading, the working set read back and the pages written to swap by then,
+ * and whether a tick since found the free count under the low watermark and
+ * under the min watermark; the last tick under the low watermark, and the
+ * last readings that found the working set read back and found a second
+ * under the min watermark with nothing written to swap; whether the rule
+ * has held since the tick `stall_since_tick`, the working set read back by
+ * then, and whether no frame was left to come back to throughout; what the
+ * reading that made a victim due found, for the log; and whether one is
+ * due. Under the big lock. */
+static uint64_t stall_read_at, stall_last, stall_out;
+static int stall_short, stall_scant;
+static uint64_t stall_short_at, stall_back_at, stall_scant_at;
+static uint64_t stall_since_tick, stall_base;
+static int stall_held, stall_starved;
 static uint32_t due_full, due_ticks;
 static uint64_t due_refaults;
 static int due_starved;
@@ -634,7 +649,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     if (!current_proc || want == 0) {
         return 0;
     }
-    psi_memstall_enter(&pflags);
+    psi_memstall_limit_enter(&pflags);
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
     for (pass = 0; pass < GROUP_PASSES && got < want; pass++) {
@@ -653,7 +668,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
     reclaimed_frames += got;
-    psi_memstall_leave(&pflags);
+    psi_memstall_limit_leave(&pflags);
     return got;
 }
 
@@ -937,58 +952,77 @@ static void short_note(size_t free)
 /**
  * Judge the rule of a sustained stall at the tick, as `mem_tick` says. The
  * pressure is read once a second, and the rule's time starts again at a
- * reading that finds the pressure under STALL_FULL_PCT, or no tick since
- * the last that found the free count under the low watermark: each batch
- * of reclaim and of the swap writer's lifts the count past the mark for a
- * moment while the working set is thrown out. The pressure is the time
- * some processor was full of the stall (`psi_mem_full_avg10`), as the
- * stalled unit's own pressure counts it, whatever the other processors
- * ran: the machine's figure, which weighs each processor's share, stays at
- * half or under on two processors while kswapd waits for the big lock
- * beside a thread that stalls throughout. The free count under the min
- * watermark at every reading stands for the working set thrown out though
- * none of it is read back: the faults that would read it wait for frames,
- * and the few that reclaim gives each second end every row of direct
- * reclaims without progress before it is long enough to choose a victim
- * (`direct_reclaim`). A victim due wakes kswapd, whatever its failures, to
- * end it (`stall_act`).
+ * reading that finds the pressure under STALL_FULL_PCT, or no tick under
+ * the low watermark, or neither sign of the working set thrown out, within
+ * the last STALL_WINDOW; it starts only at a reading that finds a sign of
+ * its own second, so that a load that held the pressure past the limit
+ * while it wrote memory out does not bring its time to a stall that
+ * follows. The pressure is the time some processor was full of the stall
+ * (`psi_mem_full_avg10`), as the stalled unit's own pressure counts it,
+ * whatever the other processors ran: the machine's figure, which weighs
+ * each processor's share, stays at half or under on two processors while
+ * kswapd waits for the big lock beside a thread that stalls throughout.
+ * The free count under the min watermark with nothing written to swap
+ * stands for the working set thrown out though none of it is read back:
+ * the faults that would read it wait for frames, and the few that reclaim
+ * gives each second end every row of direct reclaims without progress
+ * before it is long enough to choose a victim (`direct_reclaim`). A victim
+ * due wakes kswapd, whatever its failures, to end it (`stall_act`).
  */
 static void stall_note(size_t free)
 {
-    uint64_t now = tick_count(), read, part;
+    uint64_t now = tick_count(), read, part, sign;
+    struct swap_counts swapped;
     uint32_t full;
-    int was_short;
+    int fresh;
 
     if (free < wmark_low) {
         stall_short = 1;
+    }
+    if (free < wmark_min) {
+        stall_scant = 1;
     }
     if (now - stall_read_at < TICK_HZ) {
         return;
     }
     stall_read_at = now;
-    was_short = stall_short;
-    stall_short = 0;
     full = psi_mem_full_avg10();
-    if (!was_short || full < STALL_FULL_PCT) {
+    read = working_set_read_back();
+    swap_counts(&swapped);
+    if (stall_short) {
+        stall_short_at = now;
+    }
+    if (read != stall_last) {
+        stall_back_at = now;
+    }
+    if (stall_scant && swapped.pswpout == stall_out) {
+        stall_scant_at = now;
+    }
+    stall_short = 0;
+    stall_scant = 0;
+    stall_last = read;
+    stall_out = swapped.pswpout;
+    fresh = stall_back_at == now || stall_scant_at == now;
+    sign = stall_back_at > stall_scant_at ? stall_back_at : stall_scant_at;
+    if (full < STALL_FULL_PCT || now - stall_short_at >= STALL_WINDOW ||
+        now - sign >= STALL_WINDOW || (!stall_held && !fresh)) {
         stall_held = 0;
         stall_due = 0;
         return;
     }
-    read = working_set_read_back();
     if (!stall_held) {
         stall_held = 1;
         stall_since_tick = now;
         stall_base = read;
-        stall_starved = free < wmark_min;
+        stall_starved = stall_scant_at == now;
         return;
     }
-    if (free >= wmark_min) {
+    if (now - stall_scant_at >= STALL_WINDOW) {
         stall_starved = 0;
     }
     part = frame_total_count() / STALL_REFAULT_PART;
     if (stall_due || now - stall_since_tick < STALL_TICKS ||
-        (!stall_starved && (read == stall_base ||
-                            (read - stall_base) * STALL_TICKS < part * (now - stall_since_tick)))) {
+        (!stall_starved && (read - stall_base) * STALL_TICKS < part * (now - stall_since_tick))) {
         return;
     }
     due_full = full;
@@ -1182,13 +1216,13 @@ void mem_high_return(void)
         return;
     }
     until = tick_count() + ticks;
-    psi_memstall_enter(&pflags);
+    psi_memstall_limit_enter(&pflags);
     asleep = psi_memsleep_enter();
     (void)proc_wait_set(until, 0, 0, 0);
     (void)wq_wait_event_killable(&high_wq, high_done, &until, "memcg_high");
     (void)proc_wait_set(0, 0, 0, 0);
     psi_memsleep_leave(asleep);
-    psi_memstall_leave(&pflags);
+    psi_memstall_limit_leave(&pflags);
 }
 
 /** Whether `p` is process 1 or a kernel thread. */

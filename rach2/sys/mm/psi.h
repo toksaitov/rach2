@@ -32,10 +32,12 @@
 #define PSI_CPU 2
 
 /* The bits of a thread's `psi_flags`: stalled on memory, waiting for a
- * disk, and asleep while stalled on memory. */
+ * disk, asleep while stalled on memory, and stalled on memory for its
+ * group's limit (`psi_memstall_limit_enter`). */
 #define PSI_TF_MEM   1u
 #define PSI_TF_IO    2u
 #define PSI_TF_SLEEP 4u
+#define PSI_TF_LIMIT 8u
 
 /* The most bytes `psi_text` writes, its terminating 0 among them. */
 #define PSI_TEXT_MAX 160
@@ -50,6 +52,17 @@ void psi_memstall_enter(unsigned long *pflags);
 /** End the stall `psi_memstall_enter` began, unless it found one already
  * begun. */
 void psi_memstall_leave(unsigned long *pflags);
+
+/** Mark the calling thread as stalled on memory for its group's limit, as
+ * `psi_memstall_enter` does, while it reclaims for the group or sleeps in
+ * memory.high's throttle: the stall counts in /proc/pressure and in each
+ * group's memory.pressure, as Linux counts it, but not in the figure of
+ * the machine's shortage (`psi_mem_full_avg10`). A thread already stalled
+ * stays as it was. */
+void psi_memstall_limit_enter(unsigned long *pflags);
+
+/** End the stall `psi_memstall_limit_enter` began. */
+void psi_memstall_limit_leave(unsigned long *pflags);
 
 /** Mark the calling thread as waiting for a disk, as Linux's
  * io_schedule_prepare: returns what `psi_io_leave` takes. Nothing in an
@@ -87,7 +100,9 @@ uint32_t psi_text(const void *group, int res, char *buf);
  * "full" line weighs each processor's share instead, as Linux's does, so
  * that on two processors it stays at half or under while a thread stalls
  * throughout beside one that does not, as a stalled unit's own pressure
- * would not. Any context. */
+ * would not. A stall for a group's limit counts here as the work or the
+ * idle sleep it is to the machine, which is not short of memory for it.
+ * Any context. */
 uint32_t psi_mem_full_avg10(void);
 
 /** Count the time since the last change, read again how many threads are
