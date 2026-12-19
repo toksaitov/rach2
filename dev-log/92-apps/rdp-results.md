@@ -221,7 +221,7 @@ The manager measured the server with the overlap, `6ee2720240`, on the Lenovo be
 
 At about 13:09 the owner saw Unity 6.7 LTS (6000.7.1f1) over the remote desktop with its menu drawn, its main window white and its New Scene window black, while CLion loaded the Lenovo, just before the machine stopped answering (#6586, #6584). The Lenovo was not read: the owner was working there.
 
-The remote desktop gave Unity no GPU. Its labwc drew with Pixman (`WLR_RENDERER=pixman` in `nix/rdp-server/xfce.nix`), and labwc 0.20.2 offers `linux-dmabuf` and `wl_drm` only with a renderer that takes DMA-BUFs (`src/server.c`), so Xwayland found no device for glamor and Mesa gave every X program llvmpipe. Unity's editor then drew all its windows on the i3-4030U's two cores, at 2992x1692, beside CLion and the encoder. At the machine's own desktop, labwc draws on the HD 4400 and so does Unity. Whether the editor draws on llvmpipe at rest is not known: it needs the owner's Unity sign-in, which only the owner's account on the Lenovo has.
+The remote desktop gave Unity no GPU. Its labwc drew with Pixman (`WLR_RENDERER=pixman` in `nix/rdp-server/xfce.nix`), and labwc 0.20.2 offers `linux-dmabuf` and `wl_drm` only with a renderer that takes DMA-BUFs (`src/server.c`), so Xwayland found no device for glamor and Mesa gave every X program llvmpipe. Unity's editor then drew all its windows on the i3-4030U's two cores, at 2992x1692, beside CLion and the encoder. At the machine's own desktop, labwc draws on the HD 4400 and so does Unity. The editor's log of its start at 13:01, in the project's `Logs/Editor.log`, names `Renderer: llvmpipe (LLVM 21.1.8, 256 bits)` on OpenGL 4.6 Core.
 
 The private desktop now draws on the GPU of the listener's render node, which `nix/system/lenovo.nix` names, by f091edfff4 of #6582, which Telegram's Vulkan windows needed: `rdp-xfce` gives wlroots a node under `/dev/dri` as `WLR_RENDER_DRM_DEVICE`. labwc's renderer is GLES2 there, Xwayland has glamor and DRI3, and X programs' OpenGL runs on the GPU. Rach2 makes render nodes 0666 (`rach2/sys/drm/drm.c`), as udev does on Linux. With no node, or with one the account cannot open or neither GLES2 nor Vulkan can use, wlroots 0.20.2 draws with Pixman as before (`render/wlr_renderer.c`), and says `Failed to open` in the account's journal when the open failed. This task had first chosen the node itself, with a check that the account could open it and a line `rdp-xfce: drawing on NODE` in the journal. The check repeats wlroots' own, and the line named the node even where wlroots then fell back to Pixman, so the merged choice stays.
 
@@ -236,3 +236,19 @@ The proof, at both changes together, was the Linux reference in QEMU under KVM, 
 | a third, after a new login with the node 0600 and root's | none | `llvmpipe (LLVM 21.1.8, 256 bits)`, not accelerated | 21; the account's journal had wlroots' `Failed to open '/dev/dri/renderD129': Permission denied` |
 
 In each picture saved, glxgears drew its red, green and blue gears in their own colours. An earlier run of this task, whose `rdp-xfce` set the same variables in these cases, found the same fallback with the first GPU's node, which has no virgl, and with `/dev/null`: llvmpipe, and no render node in Xwayland. The Lenovo's HD 4400 is the next proof, with the editor itself.
+
+On the Lenovo, from 16:17 to 16:34, the same server ran beside the installed one, on 127.0.0.1:3390 with a credential of its own in `/run`, for the account `test`; the installed rdpd and the owner's session were not touched. The client was `rdp-measure` on the Lenovo, at 2992x1692 and 200%, AVC420, the frames coded by `vaapi-upload`:
+
+* labwc held `renderD128` ten times and Xwayland five times; wlroots logged nothing, and rdpd no `Format ... not supported!`.
+* `glxinfo -B` through X: `Mesa Intel(R) HD Graphics 4400 (HSW GT2)`, accelerated, direct rendering. glxgears ran at 43 to 62 frames a second, and 259 pictures came in 11 s while it ran, its gears in their own colours.
+* The GPU's four engines had a reset count of 0 before and after, and the kernel logged no hang.
+
+`rdp-measure -n 30 -e 30 scroll` on `page.html#scroll` in Firefox, with the desktop on the GPU and, through an `rdp-xfce` that chose Pixman, in memory with the same server, against the installed release's server, af6bf17e5d, which draws in memory:
+
+| Server | Desktop | 2992x1692: frames a second, freezes over 250 ms, sharp after | 1496x846: frames a second, sharp after |
+|---|---|---|---|
+| this branch, d7a4817af | GPU | 6.1, 20, 282 ms | 20.5, 233 ms |
+| this branch, d7a4817af | memory | 5.9, 34, 266 ms | 19.9, 195 ms |
+| the release, af6bf17e5d | memory | 7.1, 4, 1586 ms | 29.1, 212 ms |
+
+Drawing on the GPU costs nothing that this measure sees. The branch's server sends fewer frames than the release's, more of them sharpening passes, and is sharp within 0.3 s at 2992x1692 where the release took 1.6 s. Neither reaches the 19.1 frames a second that #6390 measured at 2992x1692 on 2026-12-17. The editor itself on the new server waits for the owner, whose account alone has Unity's sign-in.
