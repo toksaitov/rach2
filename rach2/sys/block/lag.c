@@ -18,6 +18,9 @@
  * on the same pool.
  * The wrapper has a `flush` too, answered after the lag with nothing under it
  * to flush, so a sync takes a request of the pool as a stick's flush does.
+ * Its control file, /sys/kernel/debug/block/lag (lagctl.c), changes the lag,
+ * holds the answers and fails the transfers it chooses while the system
+ * runs.
  * The block layer calls it without the big lock: its queue, its clock and
  * its counts are under `lag_lock`, and the transfer it runs at submit calls
  * the disk's polled functions, which take the disk's own locks.
@@ -56,9 +59,10 @@ struct lag_entry {
     uint8_t staged[BLOCK_REQ_SECTORS * BLOCK_SECTOR_SIZE];
 };
 
-/* The queue, `lag_ticks`, `lag_seen`, `lag_held`, `lag_completions` and
- * `writes_seen`, taken with interrupts off by a submit and by the tick; an
- * answer is delivered under it, the request pool's lock nesting inside. */
+/* The queue, `lag_ticks`, `lag_seen`, `lag_delay`, `lag_held`,
+ * `lag_completions`, `writes_seen` and `reads_seen`, taken with interrupts
+ * off by a submit and by the tick; an answer is delivered under it, the
+ * request pool's lock nesting inside. */
 static struct spinlock lag_lock = SPINLOCK_INIT_NAMED("block_lag_lock");
 static block_device_t lag_device;
 static block_device_t *lag_backing;
@@ -68,8 +72,11 @@ static uint32_t lag_seen;  /* `kernel_ticks` at the last tick's call */
 static uint32_t lag_delay;
 static int lag_held;             /* explicit completion control for kernel test fixtures */
 static uint32_t lag_completions; /* answers delivered after their lag, for /proc/disk */
+static uint32_t lag_hundredths;  /* the lag as the option or the control file gave it */
 static uint32_t fail_write_at;   /* rach2.blockfail=N: the Nth write answers EIO */
 static uint32_t writes_seen;
+static uint32_t reads_seen;
+static block_lag_fail_fn lag_fail; /* the control file's choice, or NULL */
 static block_device_t dead_device; /* rach2.blockdead=P: the partition's own device */
 static uint64_t dead_start;        /* where that partition starts, or 0 for none */
 static int dead_set;
@@ -152,7 +159,9 @@ static int dead_submit(block_device_t *device, struct block_request *request)
  * may put to sleep, and hold back only the answer. The timer must not touch
  * the disk: a polled ATA read inside the tick handler waits on a clock that
  * cannot advance there. A read's page is filled with 0xEE until the answer
- * is delivered, and the bytes wait in the slot.
+ * is delivered, and the bytes wait in the slot. A transfer the boot option
+ * or the control file fails moves nothing and is answered with EIO after
+ * the lag, a read's page left full of 0xEE.
  */
 static int lag_submit(block_device_t *device, struct block_request *request)
 {
@@ -164,17 +173,24 @@ static int lag_submit(block_device_t *device, struct block_request *request)
     if (!e) {
         return -EIO;
     }
-    if (request->write && fail_write_at) {
-        flags = spin_lock_irqsave(&lag_lock);
-        fail = ++writes_seen == fail_write_at;
-        spin_unlock_irqrestore(&lag_lock, flags);
+    flags = spin_lock_irqsave(&lag_lock);
+    if (request->write) {
+        fail = ++writes_seen == fail_write_at && fail_write_at != 0;
+    } else {
+        reads_seen++;
+    }
+    spin_unlock_irqrestore(&lag_lock, flags);
+    if (!fail && lag_fail) {
+        fail = lag_fail(request->write);
+    }
+    if (!request->write) {
+        k_memset(request->page, 0xEE, request->count * BLOCK_SECTOR_SIZE);
     }
     if (fail) {
-        status = -EIO; /* the write the boot option fails */
+        status = -EIO; /* the boot option's write, or the control file's choice */
     } else if (request->write) {
         status = lag_backing->write(lag_backing, request->lba, request->count, request->page);
     } else {
-        k_memset(request->page, 0xEE, request->count * BLOCK_SECTOR_SIZE);
         status = lag_backing->read(lag_backing, request->lba, request->count, e->staged);
     }
     lag_ready(e, status);
@@ -273,6 +289,53 @@ void block_lag_tick(void)
     spin_unlock_irqrestore(&lag_lock, flags);
 }
 
+void block_lag_set_fail(block_lag_fail_fn fail)
+{
+    lag_fail = fail;
+}
+
+int block_lag_set_delay(uint32_t hundredths)
+{
+    uint32_t flags;
+
+    if (hundredths == 0 || hundredths > 1000000u) {
+        return -EINVAL;
+    }
+    flags = spin_lock_irqsave(&lag_lock);
+    if (!lag_backing) {
+        spin_unlock_irqrestore(&lag_lock, flags);
+        return -ENODEV;
+    }
+    lag_hundredths = hundredths;
+    lag_delay = LAG_TICKS(hundredths);
+    spin_unlock_irqrestore(&lag_lock, flags);
+    return 0;
+}
+
+int block_lag_stats(struct block_lag_stats *s)
+{
+    uint32_t flags = spin_lock_irqsave(&lag_lock);
+    int i;
+
+    k_memset(s, 0, sizeof(*s));
+    if (!lag_backing) {
+        spin_unlock_irqrestore(&lag_lock, flags);
+        return -ENODEV;
+    }
+    s->delay = lag_hundredths;
+    s->held = lag_held;
+    s->reads = reads_seen;
+    s->writes = writes_seen;
+    s->completions = lag_completions;
+    for (i = 0; i < LAG_QUEUE; i++) {
+        if (queue[i].used && !queue[i].delivered) {
+            s->waiting++;
+        }
+    }
+    spin_unlock_irqrestore(&lag_lock, flags);
+    return 0;
+}
+
 uint32_t block_lag_completions(void)
 {
     uint32_t flags = spin_lock_irqsave(&lag_lock);
@@ -352,6 +415,7 @@ block_device_t *block_lag_wrap(block_device_t *backing)
     }
     lag_backing = backing;
     delay = n;
+    lag_hundredths = n;
     lag_delay = LAG_TICKS(n);
     if (lag_knob("rach2.blockfail", &fail_write_at)) {
         klog(KLOG_INFO, "block", "lag: write %u fails", (unsigned)fail_write_at);
