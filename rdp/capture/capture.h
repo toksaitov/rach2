@@ -243,18 +243,22 @@ struct rdp_encoded {
     /* Each view of the client's picture is refined as far as it goes: its
      * last refinement came out under rdp_small_bytes(), at RDP_SHARP_QP or
      * finer when the encoder says, and no change since was coded coarser.
-     * An average can hide rows that the rate control coded coarser. */
+     * An average can hide rows that the rate control coded coarser; an
+     * encoder that codes each view whole at one quantizer calls it sharp
+     * once every part of it was last coded at RDP_SHARP_QP or finer. */
     int sharp;
 };
 
 /* encode() flags */
 #define RDP_ENCODE_KEYFRAME 0x1 /* code an IDR picture, as after a loss */
 /* The frame shows what the last one did: code it again, finer where the last
- * was coarse. The first refinements keep within the frame's share of the
- * rate, a second's bits over the frames a second, so that a change that
- * follows waits behind little; later ones may take more, to finish what the
- * rate control kept coarse. With AVC444 the luma view is refined until it is
- * sharp, then the chroma view. */
+ * was coarse. An encoder that chooses each picture's quantizer codes it at
+ * RDP_SHARP_QP, which makes it sharp in one pass. libx264's first
+ * refinements keep within the frame's share of the rate, a second's bits
+ * over the frames a second, so that a change that follows waits behind
+ * little; later ones may take more, to finish what the rate control kept
+ * coarse. With AVC444 the luma view is refined until it is sharp, then the
+ * chroma view. */
 #define RDP_ENCODE_REFINE 0x2
 
 /* The quantizer at which text is sharp, where refinement may stop. */
@@ -275,6 +279,11 @@ static inline uint32_t rdp_small_bytes(uint32_t bitrate, uint32_t fps)
 /** What every encoder's state begins with. */
 struct rdp_encoder {
     const struct rdp_encoder_ops *ops;
+    /* 1 when set_rate() starts a new stream, whose first picture is an IDR
+     * that the driver codes afresh: a VA-API encoder whose driver takes no
+     * quantizer for each picture, which codes at the constant bit rate that
+     * FFmpeg gives it only when it opens. */
+    int rate_restarts;
     /* Called after the encoder has finished reading the input frame. */
     void (*input_done)(void *);
     void *input_arg;
@@ -283,10 +292,6 @@ struct rdp_encoder {
 /** The operations of an encoder. */
 struct rdp_encoder_ops {
     const char *name; /* what rdp_encoder_find() takes */
-    /* 1 when set_rate() starts a new stream, whose first picture is an IDR
-     * that the driver codes afresh: VA-API's encoders, which FFmpeg gives a
-     * rate only when they open. */
-    int rate_restarts;
 
     /**
      * Open an encoder for `config`. Returns 0 and sets *out, or -ENOTSUP
@@ -306,7 +311,7 @@ struct rdp_encoder_ops {
     /**
      * Change the rate the encoder aims for, from the next frame. An encoder
      * that cannot change it within its stream starts a new one, whose first
-     * picture is an IDR, and sets rate_restarts.
+     * picture is an IDR, and sets the encoder's rate_restarts.
      */
     int (*set_rate)(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps);
 

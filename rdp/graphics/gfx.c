@@ -91,7 +91,7 @@ static void hw_rate_set(struct graphics *g)
 {
     if (g->hw->ops->set_rate(g->hw, g->bitrate, g->fps) == 0) {
         g->hw_rate = g->bitrate;
-        g->hw_restarts += g->hw->ops->rate_restarts;
+        g->hw_restarts += g->hw->rate_restarts;
     }
 }
 
@@ -105,7 +105,7 @@ static void apply_rate(struct graphics *g)
     if (g->h264)
         h264_context_set_option(g->h264, H264_CONTEXT_OPTION_BITRATE, g->bitrate);
     if (g->hw && g->bitrate != g->hw_rate &&
-        (!g->hw->ops->rate_restarts || g->bitrate < g->hw_rate))
+        (!g->hw->rate_restarts || g->bitrate < g->hw_rate))
         hw_rate_set(g);
 }
 
@@ -125,7 +125,7 @@ static void rate_rise(struct graphics *g, uint64_t area, int key)
 {
     uint32_t top = scaled_rate(RATE_MAX, g->width, g->height);
 
-    if (!g->hw || !g->hw->ops->rate_restarts || g->bitrate <= g->hw_rate)
+    if (!g->hw || !g->hw->rate_restarts || g->bitrate <= g->hw_rate)
         return;
     if (g->bitrate < 2ULL * g->hw_rate && g->bitrate < top)
         return;

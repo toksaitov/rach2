@@ -267,6 +267,10 @@ The Xfce desktop's compositor draws on it when it names a node under
 .Pa /dev/dri
 and the GPU can draw, and otherwise with Pixman, on which a program that
 draws with Vulkan on a GPU shows no window.
+.It Ev RDP_VAAPI_CBR
+Set and not empty, VA-API codes at a constant bit rate, which it changes
+only by starting a new stream, though the driver takes a quantizer for
+each picture.
 .It Ev XKB_DEFAULT_LAYOUT , XKB_DEFAULT_VARIANT , XKB_DEFAULT_OPTIONS
 The system's keyboards and their options, which each desktop's keymap
 takes before the client's layout.

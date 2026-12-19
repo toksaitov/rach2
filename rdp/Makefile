@@ -85,7 +85,7 @@ endif
 
 ENCODER_PKGS = libavcodec libavutil libva libdrm egl glesv2 gbm
 ifeq ($(shell $(PKG_CONFIG) --exists $(ENCODER_PKGS) && echo yes),yes)
-CAPTURE_SRC += vaapi/encoder.c vaapi/headers.c vaapi/convert.c vaapi/vpp.c vaapi/egl.c
+CAPTURE_SRC += vaapi/encoder.c vaapi/headers.c vaapi/convert.c vaapi/vpp.c vaapi/egl.c vaapi/qprate.c
 CFLAGS += -DRDP_HAVE_ENCODERS -I vaapi $(shell $(PKG_CONFIG) --cflags $(ENCODER_PKGS))
 LDLIBS += $(shell $(PKG_CONFIG) --libs $(ENCODER_PKGS))
 TOOLS += $(BUILD)/rdp-encodebench
