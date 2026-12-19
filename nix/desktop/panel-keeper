@@ -49,7 +49,7 @@ while :; do
     [ -S "$socket" ] || exit "$status"
     [ $(($(uptime) - started)) -lt 300 ] || restarts=0
     if [ "$restarts" -ge 5 ]; then
-        echo "panel-keeper: panel ended: status $status, after $restarts restarts within five minutes of each other; not restarted" >&2
+        echo "panel-keeper: giving up: the panel ended with status $status after $restarts restarts, none of which ran five minutes" >&2
         exit "$status"
     fi
     restarts=$((restarts + 1))
