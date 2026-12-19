@@ -449,6 +449,18 @@ unsigned long mm_resident_peak(const struct mm *mm);
 void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS]);
 
 /**
+ * Call `fn` with the address space whose directory is `dir`, under the lock
+ * of the table of spaces by directory, which the last user's put takes to
+ * take the directory out before it frees the pages and the tables: while
+ * `fn` runs, the space, its directory and its tables stay. `fn` runs with
+ * interrupts off, must not sleep, and must not count resident pages
+ * (`mm_resident_add`), which takes the lock. Returns what `fn` returned, or
+ * 0 when no space has `dir`, as during its last put. For the reverse map
+ * (rmap.h), whose records name a directory.
+ */
+int mm_dir_call(const struct page_dir *dir, int (*fn)(struct mm *mm, void *arg), void *arg);
+
+/**
  * A description of the file at `ref` for an address space to keep its
  * program by, one that opens nothing, as an O_PATH open makes: it has a hold
  * of its own on the node and a reference on the mount, so that a volume is

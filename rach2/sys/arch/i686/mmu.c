@@ -507,6 +507,7 @@ void free_user_pages(page_dir_t *dir)
                 continue;
             }
 
+            paging_entry_gone(dir, virt_addr, pte);
             frame_unref(phys_addr);
             table->pages[page_idx] = 0;
         }

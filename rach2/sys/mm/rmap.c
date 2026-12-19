@@ -1,0 +1,504 @@
+/*
+ * rmap.c: the reverse map of user entries to frames, as rmap.h says.
+ */
+
+#include "rmap.h"
+
+#include "kheap.h"
+#include "lru.h"
+#include "mm.h"
+#include "paging.h"
+#include "../klog.h"
+#include "../lib/lockdep.h"
+#include "../lib/spinlock.h"
+#include "../proc/process.h"
+#include "../proc/smp.h"
+
+/* The locks of the chains, one for each frame whose number leaves this
+ * remainder, so that faults on different frames seldom wait for each other.
+ * A chain's lock is taken after the page-table lock and before the pool's
+ * and the page lists' locks; a walk takes the lock of the table of spaces by
+ * directory under it (`mm_dir_call`) and a page-table lock only by a try. */
+#define RMAP_LOCKS 64u
+
+/* The pages of one block of records the pool takes from the heap. */
+#define RMAP_BLOCK_PAGES 4u
+
+/* The records the pool may make, for each frame: a library mapped by many
+ * processes has many records, and anonymous memory one. Past it a mapping
+ * is lost. */
+#define RMAP_PER_FRAME 4u
+
+/* The records `rmap_unmap` takes in one pass at most; a frame mapped more
+ * often is in use and is left. */
+#define RMAP_UNMAP_MOST 32u
+
+/* The x86 accessed bit, which the processor sets in an entry it reaches
+ * the page through: the same bit on i686 and x86-64. */
+#define RMAP_ACCESSED ((pte_t)0x020u)
+
+/* One mapping: the entry of `dir` at `va`. */
+struct rmap_rec {
+    struct page_dir *dir;
+    uintptr_t va;  /* page-aligned */
+    uint32_t next; /* the next record of the chain or of the free list, 0 for none */
+};
+
+/* Each frame's first record, 0 for none; and its mappings with no record,
+ * at most 255, which then stays. Both under the frame's chain lock. */
+static uint32_t *_heads;
+static uint8_t *_lost;
+static size_t _frame_count;
+
+/* The blocks of records. Record i, from 1, is the ((i - 1) % per)th of block
+ * (i - 1) / per. `_blocks` is read without the pool's lock by a holder of a
+ * record of a block, which was published before the record. */
+static struct rmap_rec **_blocks;
+static uint32_t _block_count;
+static uint32_t _block_most;
+static uint32_t _per_block;
+static uint32_t _free_list;
+static size_t _in_use;
+static uint64_t _lost_total;
+static uint64_t _stale_total;
+
+static struct spinlock _locks[RMAP_LOCKS];
+/* The pool's lock: the free list, the blocks and the counts. Taken last. */
+static struct spinlock pool_lock = SPINLOCK_INIT_NAMED("rmap_pool_lock");
+
+/** The chain lock of frame number `frame`. */
+static struct spinlock *chain_lock(size_t frame)
+{
+    return &_locks[frame % RMAP_LOCKS];
+}
+
+/** Record number `i`, from 1. */
+static struct rmap_rec *rec_at(uint32_t i)
+{
+    return &_blocks[(i - 1u) / _per_block][(i - 1u) % _per_block];
+}
+
+void rmap_init(size_t frames)
+{
+    uint32_t head_pages = (uint32_t)((frames * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint32_t lost_pages = (uint32_t)((frames + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint32_t block_pages;
+    uint32_t *heads;
+    uint8_t *lost;
+    struct rmap_rec **blocks;
+    size_t most;
+    uint32_t i;
+
+    _per_block = (uint32_t)(RMAP_BLOCK_PAGES * PAGE_SIZE / sizeof(struct rmap_rec));
+    most = frames * RMAP_PER_FRAME / _per_block + 16u;
+    if (most > 0xFFFFFFFFu / _per_block - 1u) {
+        most = 0xFFFFFFFFu / _per_block - 1u;
+    }
+    block_pages = (uint32_t)((most * sizeof(*blocks) + PAGE_SIZE - 1) / PAGE_SIZE);
+    heads = kalloc_pages(head_pages, NULL);
+    lost = kalloc_pages(lost_pages, NULL);
+    blocks = kalloc_pages(block_pages, NULL);
+    if (!heads || !lost || !blocks) {
+        if (heads) {
+            kfree_pages(heads, head_pages);
+        }
+        if (lost) {
+            kfree_pages(lost, lost_pages);
+        }
+        if (blocks) {
+            kfree_pages(blocks, block_pages);
+        }
+        klog(KLOG_WARN, "rmap", "off: no room in the heap for %lu frames", (unsigned long)frames);
+        return;
+    }
+    k_memset(heads, 0, (size_t)head_pages * PAGE_SIZE);
+    k_memset(lost, 0, (size_t)lost_pages * PAGE_SIZE);
+    k_memset(blocks, 0, (size_t)block_pages * PAGE_SIZE);
+    for (i = 0; i < RMAP_LOCKS; i++) {
+        spin_lock_init(&_locks[i], "rmap_chain_lock");
+    }
+    _blocks = blocks;
+    _block_most = (uint32_t)most;
+    _lost = lost;
+    _frame_count = frames;
+    _heads = heads; /* last: the hooks look at it */
+    klog(KLOG_INFO, "rmap", "ready: %lu frames, up to %lu records", (unsigned long)frames,
+         (unsigned long)most * _per_block);
+}
+
+int rmap_ready(void)
+{
+    return _heads != NULL;
+}
+
+/**
+ * Add a block to the pool, with no lock held across the heap's call: 1 when
+ * the free list has a record after, 0 when the pool is at its most or the
+ * heap has no room.
+ */
+static int pool_grow(void)
+{
+    struct rmap_rec *block;
+    uint32_t flags, base, i;
+
+    flags = spin_lock_irqsave(&pool_lock);
+    if (_free_list) {
+        spin_unlock_irqrestore(&pool_lock, flags);
+        return 1;
+    }
+    if (_block_count >= _block_most) {
+        spin_unlock_irqrestore(&pool_lock, flags);
+        return 0;
+    }
+    spin_unlock_irqrestore(&pool_lock, flags);
+    block = kalloc_pages_try(RMAP_BLOCK_PAGES, NULL);
+    if (!block) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&pool_lock);
+    if (_block_count >= _block_most) {
+        spin_unlock_irqrestore(&pool_lock, flags);
+        kfree_pages(block, RMAP_BLOCK_PAGES);
+        return _free_list != 0;
+    }
+    _blocks[_block_count] = block;
+    base = _block_count * _per_block + 1u;
+    _block_count++;
+    for (i = 0; i < _per_block; i++) {
+        block[i].dir = NULL;
+        block[i].va = 0;
+        block[i].next = _free_list;
+        _free_list = base + i;
+    }
+    spin_unlock_irqrestore(&pool_lock, flags);
+    return 1;
+}
+
+/** A free record, taken from the pool, or 0 when none can be had. */
+static uint32_t rec_alloc(void)
+{
+    uint32_t flags, i;
+
+    for (;;) {
+        flags = spin_lock_irqsave(&pool_lock);
+        i = _free_list;
+        if (i) {
+            _free_list = rec_at(i)->next;
+            _in_use++;
+        }
+        spin_unlock_irqrestore(&pool_lock, flags);
+        if (i || !pool_grow()) {
+            return i;
+        }
+    }
+}
+
+/** Give record `i` back to the pool. */
+static void rec_free(uint32_t i)
+{
+    uint32_t flags = spin_lock_irqsave(&pool_lock);
+
+    rec_at(i)->dir = NULL;
+    rec_at(i)->next = _free_list;
+    _free_list = i;
+    _in_use--;
+    spin_unlock_irqrestore(&pool_lock, flags);
+}
+
+/** The frame number of `phys` when the map keeps its chain, or
+ * `_frame_count`. */
+static size_t frame_of(uintptr_t phys)
+{
+    size_t frame = phys / PAGE_SIZE;
+
+    return _heads && frame < _frame_count ? frame : _frame_count;
+}
+
+void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
+{
+    size_t frame = frame_of(phys);
+    uint32_t i, flags;
+    int first;
+
+    if (frame >= _frame_count) {
+        return;
+    }
+    i = rec_alloc();
+    flags = spin_lock_irqsave(chain_lock(frame));
+    first = _heads[frame] == 0 && _lost[frame] == 0;
+    if (i) {
+        struct rmap_rec *r = rec_at(i);
+
+        r->dir = dir;
+        r->va = va & ~(uintptr_t)(PAGE_SIZE - 1);
+        r->next = _heads[frame];
+        _heads[frame] = i;
+    } else {
+        if (_lost[frame] < 0xFFu) {
+            _lost[frame]++;
+        }
+        _lost_total++;
+    }
+    if (first) {
+        lru_add(phys, list);
+    }
+    spin_unlock_irqrestore(chain_lock(frame), flags);
+}
+
+/** Unlink and free the record of `frame`'s chain whose link is `*link`,
+ * with the chain lock held; the frame leaves the page lists when nothing
+ * maps it after. */
+static void chain_drop(size_t frame, uint32_t *link)
+{
+    uint32_t i = *link;
+
+    *link = rec_at(i)->next;
+    rec_free(i);
+    if (_heads[frame] == 0 && _lost[frame] == 0) {
+        lru_del((uintptr_t)frame * PAGE_SIZE);
+    }
+}
+
+/** The link that names the record of `dir` at `va` in `frame`'s chain, or
+ * NULL; the chain lock is held. */
+static uint32_t *chain_find(size_t frame, const struct page_dir *dir, uintptr_t va)
+{
+    uint32_t *link = &_heads[frame];
+
+    va &= ~(uintptr_t)(PAGE_SIZE - 1);
+    while (*link) {
+        const struct rmap_rec *r = rec_at(*link);
+
+        if (r->dir == dir && r->va == va) {
+            return link;
+        }
+        link = &rec_at(*link)->next;
+    }
+    return NULL;
+}
+
+void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys)
+{
+    size_t frame = frame_of(phys);
+    uint32_t *link, flags;
+
+    if (frame >= _frame_count) {
+        return;
+    }
+    flags = spin_lock_irqsave(chain_lock(frame));
+    link = chain_find(frame, dir, va);
+    if (link) {
+        chain_drop(frame, link);
+    } else if (_lost[frame] > 0 && _lost[frame] < 0xFFu) {
+        _lost[frame]--;
+        if (_heads[frame] == 0 && _lost[frame] == 0) {
+            lru_del(phys);
+        }
+    }
+    spin_unlock_irqrestore(chain_lock(frame), flags);
+}
+
+void rmap_move(struct page_dir *dir, uintptr_t from, uintptr_t to, uintptr_t phys)
+{
+    size_t frame = frame_of(phys);
+    uint32_t *link, flags;
+
+    if (frame >= _frame_count) {
+        return;
+    }
+    flags = spin_lock_irqsave(chain_lock(frame));
+    link = chain_find(frame, dir, from);
+    if (link) {
+        rec_at(*link)->va = to & ~(uintptr_t)(PAGE_SIZE - 1);
+    }
+    spin_unlock_irqrestore(chain_lock(frame), flags);
+}
+
+uint32_t rmap_mapcount(uintptr_t phys)
+{
+    size_t frame = frame_of(phys);
+    uint32_t n = 0, i, flags;
+
+    if (frame >= _frame_count) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(chain_lock(frame));
+    for (i = _heads[frame]; i; i = rec_at(i)->next) {
+        n++;
+    }
+    n += _lost[frame];
+    spin_unlock_irqrestore(chain_lock(frame), flags);
+    return n;
+}
+
+/* What `young_one` reads and counts for one record. */
+struct young {
+    uintptr_t va;
+    uintptr_t phys;
+    uint32_t referenced;
+    int exec;
+};
+
+/**
+ * Clear the accessed bit of the entry of `mm` at `y->va` when it maps
+ * `y->phys`, under the lock of the table of spaces by directory, which keeps
+ * the directory and its tables: in one exchange, so that a store another
+ * processor makes to the entry meanwhile is not lost. A huge page's bit is
+ * in its directory entry, which is changed only under the page-table lock,
+ * taken by a try; when the try fails the page counts as referenced and its
+ * bit stays.
+ */
+static int young_one(struct mm *mm, void *arg)
+{
+    struct young *yg = arg;
+    struct page_dir *dir = mm->dir;
+    pte_t *table = dir ? mmu_user_table(dir, yg->va, 0) : NULL;
+    volatile pte_t *e;
+    pte_t old;
+
+    if (!table) {
+        return 0;
+    }
+    e = &table[MMU_INDEX(yg->va)];
+    old = *e;
+    if (!PTE_MAPPED(old) || PTE_ADDR(old) != yg->phys) {
+        return 0;
+    }
+    if (PTE_NOEXEC && (old & PTE_U) && !(old & PTE_NOEXEC)) {
+        yg->exec = 1;
+    }
+#if MMU_HUGE
+    {
+        pte_t leaf = mmu_user_huge(dir, yg->va);
+
+        if (leaf) {
+            if (leaf & RMAP_ACCESSED) {
+                yg->referenced++;
+                if (spin_trylock(&mm->ptl)) {
+                    mmu_user_huge_change(dir, yg->va, RMAP_ACCESSED, 0);
+                    spin_unlock(&mm->ptl);
+                }
+            }
+            return 0;
+        }
+    }
+#endif
+    while (PTE_MAPPED(old) && PTE_ADDR(old) == yg->phys && (old & RMAP_ACCESSED)) {
+        pte_t was = (pte_t)arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old,
+                                                   (uintptr_t)(old & ~RMAP_ACCESSED));
+
+        if (was == old) {
+            yg->referenced++;
+            break;
+        }
+        old = was;
+    }
+    return 0;
+}
+
+uint32_t rmap_referenced(uintptr_t phys, int *exec)
+{
+    size_t frame = frame_of(phys);
+    struct young yg;
+    uint32_t i, flags;
+
+    yg.phys = phys & ~(uintptr_t)(PAGE_SIZE - 1);
+    yg.referenced = 0;
+    yg.exec = 0;
+    if (frame < _frame_count) {
+        flags = spin_lock_irqsave(chain_lock(frame));
+        for (i = _heads[frame]; i; i = rec_at(i)->next) {
+            yg.va = rec_at(i)->va;
+            mm_dir_call(rec_at(i)->dir, young_one, &yg);
+        }
+        spin_unlock_irqrestore(chain_lock(frame), flags);
+    }
+    if (exec) {
+        *exec = yg.exec;
+    }
+    return yg.referenced;
+}
+
+/** `mm_dir_call`'s function for `rmap_unmap`: the space itself. */
+static int space_of(struct mm *mm, void *arg)
+{
+    *(struct mm **)arg = mm;
+    return 1;
+}
+
+int rmap_unmap(uintptr_t phys, int *freed)
+{
+    size_t frame = frame_of(phys);
+    uint32_t pass, flags;
+
+    phys &= ~(uintptr_t)(PAGE_SIZE - 1);
+    if (freed) {
+        *freed = 0;
+    }
+    if (frame >= _frame_count) {
+        return RMAP_KEEP;
+    }
+    bkl_assert_held();
+    if (!current_proc || !mmap_hold_free()) {
+        return RMAP_BUSY; /* no thread to hold a regions' lock, or two held */
+    }
+    if (frame_pinned(phys)) {
+        return RMAP_KEEP;
+    }
+    for (pass = 0; pass < RMAP_UNMAP_MOST; pass++) {
+        struct page_dir *dir;
+        struct mm *mm = NULL;
+        uintptr_t va;
+        uint32_t left = 1;
+        int rc;
+
+        flags = spin_lock_irqsave(chain_lock(frame));
+        if (_lost[frame]) {
+            spin_unlock_irqrestore(chain_lock(frame), flags);
+            return RMAP_KEEP;
+        }
+        if (_heads[frame] == 0) {
+            spin_unlock_irqrestore(chain_lock(frame), flags);
+            return RMAP_UNMAPPED;
+        }
+        dir = rec_at(_heads[frame])->dir;
+        va = rec_at(_heads[frame])->va;
+        spin_unlock_irqrestore(chain_lock(frame), flags);
+
+        /* The space stays while the big lock is held and nothing sleeps:
+         * its last put takes the directory out of the table first. */
+        if (!mm_dir_call(dir, space_of, &mm) || !mm) {
+            return RMAP_BUSY;
+        }
+        if (mmap_held(mm, 0) || !mmap_read_trylock(mm)) {
+            return RMAP_BUSY;
+        }
+        rc = paging_take_clean(mm, va, phys, &left);
+        mmap_unlock(mm);
+        if (rc < 0) {
+            _stale_total++;
+            continue; /* the record named another frame and is gone */
+        }
+        if (rc > 0) {
+            return rc;
+        }
+        if (left == 0) {
+            if (freed) {
+                *freed = 1;
+            }
+            return RMAP_UNMAPPED;
+        }
+    }
+    return RMAP_BUSY;
+}
+
+void rmap_counts(struct rmap_counts *c)
+{
+    uint32_t flags = spin_lock_irqsave(&pool_lock);
+
+    c->records = _in_use;
+    c->capacity = (size_t)_block_count * _per_block;
+    c->lost = _lost_total;
+    c->stale = _stale_total;
+    spin_unlock_irqrestore(&pool_lock, flags);
+}

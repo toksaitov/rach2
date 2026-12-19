@@ -36,6 +36,7 @@
 #include "../mm/filecache.h"
 #include "../mm/filemap.h"
 #include "../mm/kheap.h"
+#include "../mm/lru.h"
 #include "../mm/thp.h"
 #include "../mm/mempolicy.h"
 #include "../mm/pagecache.h"
@@ -5128,11 +5129,14 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * MemAvailable is the free count and the three together, as Linux's
  * si_mem_available adds its reclaimable kernel memory. SwapCached, which IGT
  * adds to Cached, is 0, as SwapTotal and SwapFree are, since nothing is
- * swapped. HeapPages and HeapUsed are the kernel heap's pages and the bytes in
- * use inside it, for a test that makes and frees objects and requires the heap
- * back where it started. RcuPending counts queued callbacks that have yet
- * to return. LowTotal and LowFree are the window's frames, the
- * memory below HARD_MEMORY_LIMIT that a device can be given and
+ * swapped. Active and Inactive, with their anon and file parts, and
+ * Unevictable are the page lists (mm/lru.h), which hold the pages processes
+ * map: Linux's lists hold its page cache's unmapped pages too, which here
+ * Cached counts alone. HeapPages and HeapUsed are the kernel heap's pages
+ * and the bytes in use inside it, for a test that makes and frees objects and
+ * requires the heap back where it started. RcuPending counts queued
+ * callbacks that have yet to return. LowTotal and LowFree are the window's
+ * frames, the memory below HARD_MEMORY_LIMIT that a device can be given and
  * `alloc_kernel_frame` takes from, under Linux's names for its low memory: a
  * test watches LowFree for the pool whose end makes a driver's allocation
  * fail. AnonHugePages is the memory transparent huge pages map, 2 MiB for each
@@ -5157,8 +5161,10 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     uint32_t rcu_pending = rcu_callbacks_pending();
     uint32_t heap_pages = 0;
     size_t heap_bytes = 0;
+    struct lru_counts lru;
 
     kheap_stats(&heap_pages, &heap_bytes);
+    lru_counts(&lru);
 
     ap_str(t, "MemTotal:       ");
     ap_frames_as_kb(t, total);
@@ -5171,6 +5177,20 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_str(t, "Cached:         ");
     ap_frames_as_kb(t, cached);
     ap_str(t, "SwapCached:            0 kB\n");
+    ap_str(t, "Active:         ");
+    ap_frames_as_kb(t, lru.pages[LRU_ACTIVE_ANON] + lru.pages[LRU_ACTIVE_FILE]);
+    ap_str(t, "Inactive:       ");
+    ap_frames_as_kb(t, lru.pages[LRU_INACTIVE_ANON] + lru.pages[LRU_INACTIVE_FILE]);
+    ap_str(t, "Active(anon):   ");
+    ap_frames_as_kb(t, lru.pages[LRU_ACTIVE_ANON]);
+    ap_str(t, "Inactive(anon): ");
+    ap_frames_as_kb(t, lru.pages[LRU_INACTIVE_ANON]);
+    ap_str(t, "Active(file):   ");
+    ap_frames_as_kb(t, lru.pages[LRU_ACTIVE_FILE]);
+    ap_str(t, "Inactive(file): ");
+    ap_frames_as_kb(t, lru.pages[LRU_INACTIVE_FILE]);
+    ap_str(t, "Unevictable:    ");
+    ap_frames_as_kb(t, lru.pages[LRU_UNEVICTABLE]);
     ap_str(t, "HeapPages:      ");
     ap_u32(t, heap_pages);
     ap_str(t, "\n");
@@ -5204,10 +5224,12 @@ static int procfs_gen_meminfo(struct procfs_text *t)
  * the transparent huge pages mapped, each once (`thp_mapped`); pswpin and
  * pswpout 0, since nothing is swapped; pgsteal_direct the frames reclaim
  * has given back to the processes that asked for them and oom_kill the
- * victims the out-of-memory path has chosen (`mem_pressure_counts`); and
- * last the events of transparent huge pages the kernel counts (thp.h), in
- * Linux's order. A counter Linux has and the kernel does not keep is not
- * listed, and procps reads it as 0.
+ * victims the out-of-memory path has chosen (`mem_pressure_counts`); the
+ * sizes of the page lists, nr_inactive_anon to nr_unevictable, and the
+ * events of their scans, pgactivate to unevictable_pgs_rescued, in pages
+ * (mm/lru.h); and last the events of transparent huge pages the kernel
+ * counts (thp.h), in Linux's order. A counter Linux has and the kernel does
+ * not keep is not listed, and procps reads it as 0.
  */
 static int procfs_gen_vmstat(struct procfs_text *t)
 {
@@ -5227,6 +5249,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     uint32_t file_pages = bcache_resident() + pc_resident() + filecache_pages();
     uint32_t in = 0, out = 0, major, minor;
     struct mem_pressure_counts pressure;
+    struct lru_counts lru;
     const block_device_t *dev, *alias;
     const char *name;
     int i, got;
@@ -5240,8 +5263,19 @@ static int procfs_gen_vmstat(struct procfs_text *t)
         in += dev->stats.read_sectors / 2u + (alias ? alias->stats.read_sectors / 2u : 0);
         out += dev->stats.write_sectors / 2u + (alias ? alias->stats.write_sectors / 2u : 0);
     }
+    lru_counts(&lru);
     ap_str(t, "nr_free_pages ");
     ap_ulong(t, (unsigned long)free_frames);
+    ap_str(t, "\nnr_inactive_anon ");
+    ap_ulong(t, (unsigned long)lru.pages[LRU_INACTIVE_ANON]);
+    ap_str(t, "\nnr_active_anon ");
+    ap_ulong(t, (unsigned long)lru.pages[LRU_ACTIVE_ANON]);
+    ap_str(t, "\nnr_inactive_file ");
+    ap_ulong(t, (unsigned long)lru.pages[LRU_INACTIVE_FILE]);
+    ap_str(t, "\nnr_active_file ");
+    ap_ulong(t, (unsigned long)lru.pages[LRU_ACTIVE_FILE]);
+    ap_str(t, "\nnr_unevictable ");
+    ap_ulong(t, (unsigned long)lru.pages[LRU_UNEVICTABLE]);
     ap_str(t, "\nnr_file_pages ");
     ap_u32(t, file_pages);
     ap_str(t, "\npgpgin ");
@@ -5250,11 +5284,29 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     ap_u32(t, out);
     ap_str(t, "\nnr_anon_transparent_hugepages ");
     ap_u32(t, thp_mapped());
-    ap_str(t, "\npswpin 0\npswpout 0\npgsteal_direct ");
+    ap_str(t, "\npswpin 0\npswpout 0\npgactivate ");
+    ap_u64(t, lru.activate);
+    ap_str(t, "\npgdeactivate ");
+    ap_u64(t, lru.deactivate);
+    ap_str(t, "\npgrefill ");
+    ap_u64(t, lru.refill);
+    ap_str(t, "\npgsteal_direct ");
     mem_pressure_counts(&pressure);
     ap_u64(t, pressure.reclaimed);
+    ap_str(t, "\npgscan_anon ");
+    ap_u64(t, lru.scan_anon);
+    ap_str(t, "\npgscan_file ");
+    ap_u64(t, lru.scan_file);
+    ap_str(t, "\npgsteal_anon ");
+    ap_u64(t, lru.steal_anon);
+    ap_str(t, "\npgsteal_file ");
+    ap_u64(t, lru.steal_file);
     ap_str(t, "\noom_kill ");
     ap_u64(t, pressure.oom_kills);
+    ap_str(t, "\nunevictable_pgs_culled ");
+    ap_u64(t, lru.culled);
+    ap_str(t, "\nunevictable_pgs_rescued ");
+    ap_u64(t, lru.rescued);
     ap_ch(t, '\n');
     for (i = 0; i < (int)(sizeof(thp_events) / sizeof(thp_events[0])); i++) {
         ap_str(t, thp_events[i].name);
