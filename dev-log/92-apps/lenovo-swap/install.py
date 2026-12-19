@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""install.py: rehearse in QEMU the release's install of the Lenovo with the
+swap partition that swappart.sh carves from entry 3, keeping /data whole.
+
+The machine is a sparse disk of the Lenovo's 488397168 sectors with the table
+as swappart.sh leaves it: entries 1, 2 and 4 of the installed disk, entry 3
+the GNU root grown to 48 GiB, entry 7 a swap area labelled swap over the 16
+GiB after it, entry 6 the data partition, `Rach2 data`, with the inode count
+the Lenovo's has and a made-up home of some 3000 files, and entry 5 an ext4
+volume in Debian's place. OVMF boots it under KVM on AHCI, as the Lenovo's
+firmware does, with 8 GiB of memory.
+
+tools/flow/release.sh then runs on it, as nix/boot/release_check.py --real
+runs it, with what a release builds: `make machine` with every agent and app,
+and the NixOS system of the modules that tools/flow/machines names.
+
+* Round 0 installs the system before the memory list, those modules with
+  swapDevices emptied, as the Lenovo has a system without swap now. On it the
+  owner's account takes number 1000 and the home, and made-up sign-ins go into
+  /var/lib/tailscale and /var/lib/rdp of the root image, beside what tailscaled
+  and the first certificate put there; their SHA-256 list is taken.
+* Round 1 is the install: release.sh from the new system, with every step from
+  recovery to the close, the GNU root's acceptance and native cases left out,
+  as on no other machine but the Lenovo they can pass: recovery, the transfer,
+  `rach2-install --slots`, `bootctl kernel`, `rach2-install --console term
+  --i915 --zone --root-key --update`, the trial of the GNU root, its commit
+  and record, then the system of the modules as they are, its trial, native
+  cases, workloads, commit and reboot, and the collection.
+* Round 2 is the same install again, over the system round 1 installed.
+
+After each round the list must read back the same; entries 3 to 7 must have
+the starts, sizes, types, names and GUIDs above, and entry 5 its bytes; swap
+must be on entry 7 at priority 10 and encrypted, behind zswap with LZ4 and 20%,
+and the four settings of nix/memory must read back from /proc. Once 6 GiB of
+random bytes have pushed pages to swap, a reboot must keep all of it and the
+swap area's label. Last, with the machine off, entries 3 and 6 and the root
+image must pass `e2fsck -fn`, read here.
+
+QEMU's network puts the machine behind 10.0.2.2, the only address its ARP
+table can hold, so `lenovo peer` is 10.0.2.2 while release.sh writes the
+netconsole words of the GNU root's lines, and this computer's address once the
+step `system` comes, whose native cases need a peer this computer has.
+
+Usage: python3 -I dev-log/92-apps/lenovo-swap/install.py [--keep] [--patient]
+
+Needs what release_check.py --real needs, KVM, about 70 GB free under TMPDIR,
+and OVMF in /usr/share/OVMF. It prints a line `rehearse: ...` for each step and
+`rehearse: result: pass` or `rehearse: result: fail: WHY` last, keeping its
+directory on a failure, or always with --keep.
+"""
+
+import hashlib
+import importlib.util
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+spec = importlib.util.spec_from_file_location(
+    "release_check", os.path.join(REPO, "nix/boot/release_check.py"))
+rc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rc)
+check = rc.check
+Failed, run, BUILD, MIB = check.Failed, check.run, check.BUILD, check.MIB
+
+OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+GNU_ROOT = os.path.join(BUILD, "images/os-real-gnu.ext2")
+RECOVERY = (os.path.join(BUILD, "rach2-recovery/kernel"),
+            os.path.join(BUILD, "images/rach2-recovery-with-key.krffs"))
+
+# The Lenovo's disk and table once swappart.sh has run (lenovo-swap.md): entry
+# number, first sector, sectors, and for 5, 6 and 7 the type, GUID and name.
+SECTORS = 488397168
+DISK_GUID = "1ACEF00D-0F1E-4D2C-8B3A-C0FFEE000001"
+LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+SWAP = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"
+TABLE = {
+    4: (34, 2014),
+    1: (2048, 131072),
+    2: (133120, 131072),
+    3: (266240, 100663296),
+    7: (100929536, 33554432, SWAP, "6632A7A7-0000-4000-8000-000000000007", "swap"),
+    6: (134483968, 286803968, LINUX, "6632A6A6-0000-4000-8000-000000000006", "Rach2 data"),
+    5: (421287936, 67108864, LINUX, "F640712E-B236-4C5A-B7D8-1B149D598EC0", "Rach2 trial root"),
+}
+# The GNU root's blocks of 4096 once swappart.sh has shrunk it to 48 GiB, and
+# the data partition's inodes, as mke2fs made them on the Lenovo.
+ROOT_BLOCKS = 12582912
+DATA_INODES = 2242560
+# Debian's root, whose UUID the Lenovo's p5 has.
+DEBIAN_UUID = "96e538c4-e118-47a5-ad63-ddbd0e67f846"
+
+OWNER, OWNER_ID = "owner", 1000
+# What the step reads back, as the Lenovo's step 2 copies it.
+KEPT = "home/%s var/lib/tailscale var/lib/rdp" % OWNER
+SUMS = "cd / && find %s -type f -print0 | xargs -0 sha256sum | LC_ALL=C sort -k 2" % KEPT
+
+# The system before the memory list: the same modules without swap.
+BEFORE = """# The Lenovo's system before the memory list: no swap area.
+{ lib, ... }:
+{
+  swapDevices = lib.mkForce [ ];
+}
+"""
+
+
+def say(text):
+    """Print a line of the rehearsal's progress."""
+    print("rehearse: " + text, flush=True)
+
+
+def made_home(top):
+    """Make the owner's home under TOP/data and return its files' SHA-256 by
+    their path below /: some 3000 files of random bytes and sizes in nested
+    directories, and one of 64 MiB."""
+    rnd = random.Random(6632)
+    base = os.path.join(top, "data/home", OWNER)
+    places = [".config/app%02d" % i for i in range(24)] + \
+        ["Documents/year%d/month%02d" % (2020 + i // 12, i % 12 + 1) for i in range(60)] + \
+        ["Projects/p%d/src/m%d" % (i, j) for i in range(12) for j in range(8)] + \
+        [".local/share/state%d" % i for i in range(16)]
+    sums = {}
+
+    def put(rel, data):
+        path = os.path.join(base, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        sums["home/%s/%s" % (OWNER, rel)] = hashlib.sha256(data).hexdigest()
+
+    for n in range(3000):
+        size = rnd.choice((0, 1, 511, 4096, 4097, 65536, rnd.randrange(1, 262144)))
+        put("%s/f%04d" % (rnd.choice(places), n), rnd.randbytes(size))
+    put("vm/disk.img", rnd.randbytes(64 * MIB))
+    return sums
+
+
+def installed_entries(small):
+    """Entries 1 to 4 of the installed disk `small`, each (start, sectors,
+    type, GUID, name); fail unless they begin where the Lenovo's do, and but
+    for 3 have their sizes."""
+    dump = run("sfdisk", "-d", small)
+    found = {}
+    for line in dump.splitlines():
+        if " : " not in line:
+            continue
+        name, fields = line.split(" : ", 1)
+        n = int(name.rstrip().rsplit("disk", 1)[1])
+        f = dict(p.strip().split("=", 1) for p in fields.split(","))
+        found[n] = (int(f["start"]), int(f["size"]), f["type"], f["uuid"], f["name"].strip('"'))
+    # Entry 3 has the installed disk's size; swappart.sh's comes below.
+    for n in (1, 2, 3, 4):
+        if n not in found or found[n][0] != TABLE[n][0] or n != 3 and found[n][1] != TABLE[n][1]:
+            raise Failed("the installed disk's entry %d is %s, not the Lenovo's" % (n, found.get(n)))
+    return found
+
+
+def write_table(disk, found):
+    """Give `disk` the Lenovo's length and table, entries 1 to 4 with the types,
+    GUIDs and names that `found` gives them."""
+    os.truncate(disk, SECTORS * 512)
+    lines = ["label: gpt", "label-id: " + DISK_GUID, "first-lba: 34",
+             "last-lba: %d" % (SECTORS - 34), ""]
+    for n in sorted(TABLE):
+        start, size = TABLE[n][:2]
+        kind, guid, name = TABLE[n][2:] if len(TABLE[n]) > 2 else found[n][2:]
+        lines.append('%s%d : start=%d, size=%d, type=%s, uuid=%s, name="%s"'
+                     % (disk, n, start, size, kind, guid, name))
+    run("sfdisk", "-q", "--wipe", "never", "--no-reread", disk,
+        input=("\n".join(lines) + "\n").encode())
+
+
+def copy_range(src, dst, at, count):
+    """Copy `count` bytes at byte `at` of `src` to the same place in `dst`,
+    leaving a hole where the source has only zeros."""
+    chunk = 4 * MIB
+    with open(src, "rb") as i, open(dst, "r+b") as o:
+        i.seek(at)
+        done = 0
+        while done < count:
+            data = i.read(min(chunk, count - done))
+            if not data:
+                raise Failed("%s ends before byte %d" % (src, at + done))
+            if data.count(0) != len(data):
+                o.seek(at + done)
+                o.write(data)
+            done += len(data)
+
+
+def lenovo_disk(top):
+    """Make TOP/lenovo.disk, the Lenovo's disk after swappart.sh, and return
+    the owner's files' SHA-256 and entry 5's."""
+    small = top + "/small.disk"
+    env = dict(os.environ, RACH2_ARCH="x86_64", RACH2_DISK_BOOT_MB="64",
+               RACH2_DISK_RECOVERY_MB="64", RACH2_DISK_EXT2_MB="16384",
+               RACH2_DISK_EXT2_IMAGE=GNU_ROOT, RACH2_DISK_DESKTOPS="xfce",
+               RACH2_DISK_RECOVERY_KERNEL=RECOVERY[0], RACH2_DISK_RECOVERY_IMAGE=RECOVERY[1])
+    run("sh", REPO + "/tools/image/mkdisk_grub.sh", rc.KERNEL, small, env=env, cwd=REPO)
+    found = installed_entries(small)
+    disk = top + "/lenovo.disk"
+    with open(disk, "wb"):
+        pass
+    os.truncate(disk, SECTORS * 512)
+    # GRUB's boot code for BIOS, before the table's protective entry.
+    with open(small, "rb") as i:
+        code = i.read(440)
+    for n in (4, 1, 2):
+        copy_range(small, disk, TABLE[n][0] * 512, TABLE[n][1] * 512)
+    copy_range(small, disk, TABLE[3][0] * 512, os.path.getsize(GNU_ROOT))
+    os.remove(small)
+    root = "%s?offset=%d" % (disk, TABLE[3][0] * 512)
+    run("e2fsck", "-fp", root)
+    run("resize2fs", root, str(ROOT_BLOCKS))
+    say("entry 3: the GNU root, grown to %d blocks of 4096" % ROOT_BLOCKS)
+
+    deb = top + "/debian"
+    os.makedirs(deb + "/etc")
+    with open(deb + "/etc/os-release", "w", encoding="ascii") as f:
+        f.write('PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\n')
+    with open(deb + "/payload", "wb") as f:
+        f.write(random.Random(5).randbytes(32 * MIB))
+    run("mke2fs", "-q", "-F", "-t", "ext4", "-L", "debian", "-U", DEBIAN_UUID,
+        "-E", "root_owner=0:0,offset=%d" % (TABLE[5][0] * 512), "-d", deb, disk,
+        "%dK" % (TABLE[5][1] // 2))
+    shutil.rmtree(deb)
+
+    sums = made_home(top)
+    run("mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-N", str(DATA_INODES),
+        "-L", "Rach2 data", "-O", check.PROFILE,
+        "-E", "root_owner=0:0,offset=%d" % (TABLE[6][0] * 512), "-d", top + "/data", disk,
+        "%dK" % (TABLE[6][1] // 2))
+    script = top + "/owner.debugfs"
+    with open(script, "w", encoding="ascii") as f:
+        for d, dirs, files in os.walk(top + "/data/home/" + OWNER):
+            at = d[len(top + "/data"):]
+            for name in [""] + dirs + files:
+                path = os.path.join(at, name) if name else at
+                f.write("sif %s uid %d\nsif %s gid %d\n" % (path, OWNER_ID, path, OWNER_ID))
+    run("debugfs", "-w", "-f", script, "%s?offset=%d" % (disk, TABLE[6][0] * 512))
+    shutil.rmtree(top + "/data")
+    os.remove(script)
+    say("entry 6: Rach2 data, %d inodes, the owner's home of %d files" % (DATA_INODES, len(sums)))
+
+    area = top + "/swap.area"
+    with open(area, "wb"):
+        pass
+    os.truncate(area, TABLE[7][1] * 512)
+    run("mkswap", "-L", "swap", area)
+    with open(area, "rb") as i, open(disk, "r+b") as o:
+        o.seek(TABLE[7][0] * 512)
+        o.write(i.read(4096))
+    os.remove(area)
+    if swap_label(disk) != "swap":
+        raise Failed("entry 7 has no swap area labelled swap")
+    say("entry 7: a swap area labelled swap")
+    # mke2fs ends a file at the end of the volume it makes at an offset, so the
+    # disk takes its length and its table last.
+    write_table(disk, found)
+    with open(disk, "r+b") as o:
+        o.write(code)
+    if os.path.getsize(disk) != SECTORS * 512:
+        raise Failed("the disk has %d bytes" % os.path.getsize(disk))
+    return sums, part_digest(disk, 5)
+
+
+def swap_label(disk):
+    """The label of the swap area on entry 7, or None when its first page is
+    not one."""
+    with open(disk, "rb") as f:
+        f.seek(TABLE[7][0] * 512)
+        page = f.read(4096)
+    if page[4086:4096] != b"SWAPSPACE2":
+        return None
+    return page[1052:1068].rstrip(b"\0").decode(errors="replace")
+
+
+def part_digest(disk, n):
+    """The SHA-256 of entry `n` of `disk`, read here."""
+    h = hashlib.sha256()
+    left = TABLE[n][1] * 512
+    with open(disk, "rb") as f:
+        f.seek(TABLE[n][0] * 512)
+        while left:
+            data = f.read(min(16 * MIB, left))
+            if not data:
+                raise Failed("entry %d does not read whole" % n)
+            h.update(data)
+            left -= len(data)
+    return h.hexdigest()
+
+
+def read_table(disk):
+    """The used entries of `disk`'s primary and backup GUID tables, each a
+    map of entry number to (start, sectors, type, GUID, name)."""
+    def entries(f, header_lba):
+        f.seek(header_lba * 512)
+        head = f.read(92)
+        if head[:8] != b"EFI PART":
+            raise Failed("no GUID table header at sector %d" % header_lba)
+        first, count, size = struct.unpack_from("<QII", head, 72)
+        f.seek(first * 512)
+        raw = f.read(count * size)
+        got = {}
+        for n in range(count):
+            e = raw[n * size:(n + 1) * size]
+            if e[:16] == bytes(16):
+                continue
+            start, last = struct.unpack_from("<QQ", e, 32)
+            name = e[56:128].decode("utf-16-le").rstrip("\0")
+            got[n + 1] = (start, last - start + 1, str(uuid.UUID(bytes_le=e[:16])).upper(),
+                          str(uuid.UUID(bytes_le=e[16:32])).upper(), name)
+        return got
+
+    with open(disk, "rb") as f:
+        return entries(f, 1), entries(f, SECTORS - 1)
+
+
+def same_table(disk, want):
+    """Fail unless both tables of `disk` are `want`, entry for entry."""
+    primary, backup = read_table(disk)
+    for which, got in (("primary", primary), ("backup", backup)):
+        if got != want:
+            raise Failed("the %s table is %s, not %s" % (which, got, want))
+
+
+class LenovoMachine(rc.RealMachine):
+    """The Lenovo's disk itself, booted by OVMF, on AHCI as its disk is."""
+
+    def build(self):
+        self.disk = self.base
+        shutil.copy(OVMF_VARS, self.work + "/vars.fd")
+
+    def wiring(self):
+        return ["-machine", "q35", "-m", "8G", "-smp", "4",
+                "-drive", "if=pflash,format=raw,readonly=on,file=" + OVMF_CODE,
+                "-drive", "if=pflash,format=raw,file=%s/vars.fd" % self.work,
+                "-device", "virtio-vga,xres=1366,yres=768", "-device", "qemu-xhci",
+                "-device", "usb-kbd", "-device", "usb-tablet",
+                "-audiodev", "none,id=silent", "-device", "intel-hda",
+                "-device", "hda-duplex,audiodev=silent",
+                "-drive", "file=%s,format=raw,if=none,id=disk" % self.disk,
+                "-device", "ide-hd,drive=disk,serial=" + rc.SERIAL,
+                "-netdev", "user,id=net,hostfwd=tcp:127.0.0.1:%d-:22" % self.port,
+                "-device", "virtio-net-pci,netdev=net,mac=" + rc.station()]
+
+
+class Lenovo(rc.RealRelease):
+    """release_check.py's real release on the Lenovo's disk, with the module
+    of each kind of system in TOP and the peer that each step needs."""
+
+    def __init__(self, work, patient, select, top):
+        self.peer = None
+        super().__init__(work, patient, select, top)
+
+    def machine(self):
+        return LenovoMachine(self.work, self.port, self.top + "/lenovo.disk")
+
+    def make_store(self):
+        super().make_store()
+        rc.write(self.top + "/build.sh", self.fill(rc.BUILD_SH).replace(
+            "module=$PWD/nix/boot/release/$kind.nix", "module=%s/$kind.nix" % self.top))
+
+    def make_repo(self, select):
+        super().make_repo(select)
+        # What the steps of the GNU root run from the release's worktree.
+        for f in ("tools/dev/machine_identity.sh", "tests/graphics/bootscreen.sh"):
+            os.makedirs(os.path.dirname(os.path.join(self.repo, f)), exist_ok=True)
+            shutil.copy(os.path.join(REPO, f), os.path.join(self.repo, f))
+        with open(self.repo + "/tools/flow/machines", encoding="ascii") as f:
+            self.peer = [l for l in f.read().splitlines() if l.startswith("lenovo peer ")][0]
+        self.set_peer("lenovo peer 10.0.2.2")
+
+    def set_peer(self, line):
+        """Make the machines file's `lenovo peer` line `line`."""
+        path = self.repo + "/tools/flow/machines"
+        with open(path, encoding="ascii") as f:
+            lines = [line if l.startswith("lenovo peer ") else l for l in f.read().splitlines()]
+        rc.write(path, "\n".join(lines) + "\n")
+
+    def watch(self):
+        if " release: record: done: " in self.read(os.path.join(self.work, "release")):
+            self.set_peer(self.peer)
+
+    def release(self, *options, stop=None):
+        # A record whose GNU root is done already starts at the step system.
+        done = " record done " in self.read(self.state + "/record")
+        self.set_peer(self.peer if done else "lenovo peer 10.0.2.2")
+        return super().release(*options, stop=stop)
+
+    def wait_for(self, what, test):
+        """Wait for `test`, ten minutes unless the run is patient: a desktop's
+        boot under OVMF takes more than the three of a console's."""
+        end = time.monotonic() + 600
+        while not test():
+            if not self.patient and time.monotonic() > end:
+                raise Failed("ten minutes passed before " + what)
+            time.sleep(1)
+
+    def whole(self):
+        """Write the record of a release that has run nothing on the machine
+        yet, with the GNU root's acceptance and native cases left out."""
+        rc.write(self.state + "/record", "".join(
+            ["milestone %d\nsha %s\nbranch milestone/99-made-up\nchosen 2026-12-20T00:00:00Z\n"
+             % (self.milestone, self.sha), "only wsl lenovo\n"]
+            + ["%s done 2026-12-20T00:00:00Z left out: the Lenovo's alone\n" % s
+               for s in ("full", "accept", "lenovo")]))
+
+
+def ask(r, command, seconds=120):
+    """Run `command` on the machine; fail when it does not answer."""
+    said = r.ask(command, seconds)
+    if said is None:
+        raise Failed("the machine did not answer: " + command[:60])
+    return said
+
+
+def sums(r):
+    """The SHA-256 list of the owner's home and the two state directories, as
+    the machine reads them, by path."""
+    got = {}
+    for line in ask(r, SUMS, 600).splitlines():
+        digest, path = line.split(None, 1)
+        got[path] = digest
+    return got
+
+
+def same_sums(r, want):
+    """Fail unless the machine reads every file of `want` with its SHA-256 and
+    has no other file there; print what changed of the services' own."""
+    got = sums(r)
+    lost = [p for p in want if p not in got]
+    changed = [p for p in want if p in got and got[p] != want[p]]
+    added = [p for p in got if p not in want]
+    if lost or changed or added:
+        raise Failed("of %d files, %d are gone, %d changed and %d are new: %s" % (
+            len(want), len(lost), len(changed), len(added), (lost + changed + added)[:8]))
+    say("result: %d files of the home and the state directories read back whole" % len(want))
+
+
+def memory(r, swapped=False):
+    """Fail unless swap, zswap and the settings of nix/memory are as the list
+    says on the system the machine runs; return what was read."""
+    said = ask(r, "cat /proc/swaps; echo label $(readlink -f /dev/disk/by-label/swap); "
+               "blkid -o export /dev/disk0p7; grep -r . /sys/module/zswap/parameters; "
+               "for k in swappiness page-cluster watermark_scale_factor overcommit_memory; do "
+               "echo vm.$k $(cat /proc/sys/vm/$k); done; dmesg | grep 'swap: '; "
+               "echo oomd $(systemctl is-active systemd-oomd earlyoom); "
+               "for u in systemd-journald sshd rdpd tailscaled systemd-logind dbus-broker; do "
+               "echo adj $u $(cat /proc/$(systemctl show -P MainPID $u)/oom_score_adj); done; "
+               "echo failed $(systemctl --failed --plain --no-legend | wc -l)")
+    lines = said.splitlines()
+    area = [l.split() for l in lines if l.startswith("/dev/disk0p7 ")]
+    want = {"label /dev/disk0p7", "TYPE=swap", "LABEL=swap",
+            "/sys/module/zswap/parameters/enabled:Y",
+            "/sys/module/zswap/parameters/compressor:lz4",
+            "/sys/module/zswap/parameters/max_pool_percent:20",
+            "vm.swappiness 100", "vm.page-cluster 0", "vm.watermark_scale_factor 125",
+            "vm.overcommit_memory 0", "oomd inactive inactive", "failed 0",
+            "adj systemd-journald -1000", "adj sshd -1000", "adj rdpd -1000",
+            "adj tailscaled -1000", "adj systemd-logind -500", "adj dbus-broker -500"}
+    missing = sorted(w for w in want if w not in lines)
+    if not area or area[0][1:3] != ["partition", "16777212"] or area[0][4] != "10":
+        missing.insert(0, "/dev/disk0p7 partition 16777212 at priority 10 in /proc/swaps")
+    elif swapped and area[0][3] == "0":
+        missing.insert(0, "pages on /dev/disk0p7")
+    if not [l for l in lines if "swap: on: " in l and " 16777212 KiB, priority 10," in l
+            and l.endswith(", encrypted") and not l.endswith("not encrypted")]:
+        missing.append("swap: on: ..., 16777212 KiB, priority 10, ..., encrypted")
+    if missing:
+        raise Failed("the memory settings lack %s in:\n%s" % (missing, said))
+    say("result: swap on /dev/disk0p7 at priority 10, %s KiB used, encrypted; zswap lz4 20%%; "
+        "the four settings; no oomd or earlyoom; the services' protection" % area[0][3])
+    return said
+
+
+def table(r, disk):
+    """Fail unless the machine's /proc/disk and the disk's two tables are the
+    Lenovo's, and entry 5 has its bytes; read while the machine runs."""
+    said = ask(r, "cat /proc/disk")
+    for n, e in TABLE.items():
+        if not [l for l in said.splitlines()
+                if l.split()[:5] == ["part", "0", str(n), str(e[0]), str(e[1])]]:
+            raise Failed("/proc/disk has no entry %d at %d, %d sectors: %s" % (n, e[0], e[1], said))
+    same_table(disk, r.table)
+    say("result: /proc/disk and both tables have entries 1 to 7 as the Lenovo's")
+
+
+def round_checks(r, kind, fallback, sums0, digest5):
+    """What a round leaves: the system `kind` running and committed with the
+    system `fallback` as its fallback, the files, the table and the memory
+    settings, also after a reboot that follows a load which sends pages to
+    swap."""
+    r.on_new(kind, fallback)
+    said = ask(r, "rach2-generation status; rach2-bootctl status; cat /etc/rach2/release")
+    for line in said.splitlines():
+        say("machine: " + line)
+    same_sums(r, sums0)
+    table(r, r.m.disk)
+    memory(r)
+    out = ask(r, "grep pswpout /proc/vmstat; head -c 6G /dev/urandom | tail -c 6G | wc -c; "
+                 "grep pswpout /proc/vmstat; cat /proc/swaps", 1800)
+    outs = [int(l.split()[1]) for l in out.splitlines() if l.startswith("pswpout ")]
+    if len(outs) != 2 or outs[1] <= outs[0] or "6442450944" not in out.split():
+        raise Failed("6 GiB of random bytes sent nothing to swap, or did not pass: " + out)
+    say("result: 6 GiB of random bytes passed through memory, %d pages out to swap"
+        % (outs[1] - outs[0]))
+    r.reboot()
+    r.wait_for("the checks passed", lambda: "recordfail: absent" in (
+        r.ask("rach2-bootctl status") or ""))
+    r.on_new(kind, fallback)
+    same_sums(r, sums0)
+    memory(r)
+    if swap_label(r.m.disk) != "swap":
+        raise Failed("entry 7's swap area lost its label")
+    if part_digest(r.m.disk, 5) != digest5:
+        raise Failed("entry 5's bytes changed")
+    say("result: after a reboot the same, entry 7 still labelled swap, entry 5 unchanged")
+
+
+def signins(r):
+    """On the system before the list: give the owner's account number 1000, put
+    made-up sign-ins beside the services' own in the two directories, and
+    return the list of what is kept."""
+    ask(r, "useradd -u %d -M -d /home/%s -s /run/current-system/sw/bin/bash %s && "
+           "mkdir -p /var/lib/tailscale /var/lib/rdp && "
+           "head -c 4096 /dev/urandom > /var/lib/tailscale/owner-login.state && "
+           "head -c 3243 /dev/urandom > /var/lib/rdp/owner-client.pem && "
+           "chmod 600 /var/lib/tailscale/owner-login.state /var/lib/rdp/owner-client.pem && sync"
+           % (OWNER_ID, OWNER, OWNER))
+    said = ask(r, "id %s; ls -ln /home; find /var/lib/tailscale /var/lib/rdp -type f" % OWNER)
+    for line in said.splitlines():
+        say("machine: " + line)
+    return sums(r)
+
+
+def poweroff(r):
+    """Switch the machine off from the system it runs, or cut its power when it
+    has not gone in five minutes; returns how it went."""
+    r.ask("sync; (sleep 1; systemctl poweroff) > /dev/null 2>&1 &")
+    try:
+        r.m.qemu.wait(timeout=300)
+        return "powered off"
+    except subprocess.TimeoutExpired:
+        r.ask("sync")
+        r.m.cut()
+        return "cut after sync, since it did not power off in five minutes"
+
+
+def fsck(top, disk):
+    """Entries 3 and 6 and the root image in 6 pass e2fsck -fn, read here."""
+    for n in (3, 6):
+        run("e2fsck", "-fn", "%s?offset=%d" % (disk, TABLE[n][0] * 512))
+    image = top + "/root.ext2"
+    run("debugfs", "-R", "dump /nixos/root.ext2 " + image, "%s?offset=%d" % (disk, TABLE[6][0] * 512))
+    run("e2fsck", "-fn", image)
+    os.remove(image)
+    say("result: entries 3 and 6 and /data/nixos/root.ext2 check clean")
+
+
+def rehearse(top, patient):
+    """Make the disk and run the three rounds; fail with why."""
+    begun = time.monotonic()
+    sums_home, digest5 = lenovo_disk(top)
+    say("the disk: %d s" % (time.monotonic() - begun))
+    rc.write(top + "/before.nix", BEFORE)
+    work = top + "/release"
+    os.makedirs(work)
+    r = Lenovo(work, patient, rc.real_select(), top)
+    try:
+        r.table = dict((n, (e[0], e[1]) + read_table(r.m.disk)[0][n][2:]) for n, e in TABLE.items())
+        same_table(r.m.disk, r.table)
+        say("round 0: the system before the memory list")
+        r.build("before")
+        r.proved()
+        r.passes()
+        r.on_new("before")
+        sums0 = signins(r)
+        home = {p: d for p, d in sums0.items() if p.startswith("home/")}
+        if home != sums_home:
+            raise Failed("the home does not read on the machine as it was written")
+        say("result: the home reads on the machine as written; %d files kept" % len(sums0))
+        for n in (1, 2):
+            say("round %d: the release's install" % n)
+            r.build("lenovo")
+            r.whole()
+            r.passes()
+            round_checks(r, "lenovo", "before", sums0, digest5)
+        say("off: " + poweroff(r))
+        same_table(r.m.disk, r.table)
+        if part_digest(r.m.disk, 5) != digest5:
+            raise Failed("entry 5's bytes changed")
+        fsck(top, r.m.disk)
+    finally:
+        r.m.cut()
+
+
+def main(args):
+    """Rehearse; returns the exit status."""
+    keep = "--keep" in args
+    patient = "--patient" in args
+    if [a for a in args if a not in ("--keep", "--patient")]:
+        print("usage: install.py [--keep] [--patient]", file=sys.stderr)
+        return 2
+    # The rounds take hours under KVM; QEMU refuses to start without it.
+    os.environ["RACH2_QEMU_ACCEL"] = "kvm"
+    for f in (OVMF_CODE, OVMF_VARS, GNU_ROOT, rc.KERNEL, rc.KEY, *RECOVERY):
+        if not os.path.exists(f):
+            print("rehearse: %s: missing" % f, file=sys.stderr)
+            return 2
+    top = tempfile.mkdtemp(prefix="rach2-swaprehearse.", dir=os.environ.get("TMPDIR"))
+    say("in " + top)
+    begun = time.monotonic()
+    try:
+        rehearse(top, patient)
+    except Failed as e:
+        say("result: fail: %s (%s)" % (e, top))
+        return 1
+    say("result: pass, %d s" % (time.monotonic() - begun))
+    if not keep:
+        shutil.rmtree(top)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
