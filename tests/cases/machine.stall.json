@@ -166,7 +166,7 @@
           "witness_id": "window",
           "kind": "counter",
           "means": "the load printed a five-second record of its baseline or hold",
-          "limit": 14
+          "limit": 20
         }
       ],
       "bounds": {
@@ -414,7 +414,7 @@
           "witness_id": "window",
           "kind": "counter",
           "means": "the load printed a five-second record of its baseline or hold",
-          "limit": 14
+          "limit": 20
         }
       ],
       "bounds": {
@@ -480,7 +480,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/stall_scenario.c:129",
+          "where": "tests/cases/machine/stall_scenario.c:130",
           "assumes": "the scenario presses a key every 100 ms as the stimulus, waiting for each press's time on the host's monotonic clock; the case judges only that presses and reads came, and prints the delays, never judging elapsed time",
           "uncertainty_us": null
         }

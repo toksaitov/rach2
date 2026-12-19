@@ -5,6 +5,7 @@
  * host while it runs, and in machine.stall.usb keys pressed on a USB
  * keyboard at a steady pace, judged by the kernel's counts and the peer's.
  */
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,6 +149,15 @@ static int press(struct lc *l, struct etude_case_machine *guest, uint64_t at, st
     return 1;
 }
 
+/** Whether record `text`, after `stall-load: `, is a five-second record of the
+ * baseline or the hold, such as `hold 21.6 s ...`, and not the phase's
+ * longest sleep. */
+static int window_record(const char *text)
+{
+    return (strncmp(text, "baseline ", 9) == 0 && isdigit((unsigned char)text[9])) ||
+           (strncmp(text, "hold ", 5) == 0 && isdigit((unsigned char)text[5]));
+}
+
 /** Read and print each of the load's records until its status, marking
  * progress at each five-second record of the baseline and the hold; once
  * the load asks for keys, press them between its records. */
@@ -169,8 +179,7 @@ static void records(struct lc *l, struct etude_case_machine *guest, uint64_t at,
         }
         printf("%s", line);
         fflush(stdout);
-        if (strncmp(line + sizeof(prefix) - 1, "baseline ", 9) == 0 ||
-            strncmp(line + sizeof(prefix) - 1, "hold ", 5) == 0) {
+        if (window_record(line + sizeof(prefix) - 1)) {
             etude_progress(l->c, "window", ++windows);
         }
         take(r, line + sizeof(prefix) - 1);
