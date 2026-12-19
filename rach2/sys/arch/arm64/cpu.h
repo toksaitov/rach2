@@ -72,6 +72,7 @@ typedef uint64_t pte_t;
 #define PTE_NONE          0x040u
 #define PTE_NOEXEC        0x080u
 #define PTE_ZEROFILL      0x100u
+#define PTE_ACCESSED      0x400u /* 0x200 is the shared code's swap mark */
 /* No protection keys. */
 #define PTE_PKEY          0u
 #define PTE_PKEY_SHIFT    0

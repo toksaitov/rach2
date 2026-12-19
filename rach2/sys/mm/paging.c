@@ -1389,7 +1389,6 @@ static int balance_unlocked(struct mm *mm)
  * changes the entries of a table that no one makes a page again meanwhile.
  */
 #define HUGE_PAGES             MMU_TABLE_ENTRIES
-#define PTE_ACCESSED           0x020UL
 /* The bits the processor sets in an entry as it reaches and writes the
  * page, which the entries of one huge page need not share. */
 #define HUGE_AD                ((pte_t)(PTE_ACCESSED | PTE_DIRTY))
@@ -5931,7 +5930,10 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
  * its source was, as Linux's copy_present_page makes a new anonymous page
  * of a page that may be pinned at fork: a write by the parent would
  * otherwise move the parent to a copy and leave the device with the frame
- * the child has. A
+ * the child has. The child's entry starts with its accessed bit clear, as
+ * Linux's copy_present_ptes makes it old, so that a scan of the page lists
+ * finds a page the fork shares referenced through the parent's entry alone
+ * and does not take it for one in use by two (lru.h). A
  * parent's page made read-only is added to the batch `b`, which the caller
  * flushes.
  */
@@ -5939,6 +5941,7 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
                           const vma_t *r)
 {
     pte_t pte = *e;
+    pte_t child = pte & (pte_t)PTE_FLAGS & ~(pte_t)PTE_ACCESSED;
     uintptr_t parent_phys = PTE_ADDR(pte);
     uintptr_t copy;
     vm_type_t type = r->type;
@@ -5965,7 +5968,7 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
         }
         frame_make_anon(copy);
         if (paging_copy_frame(copy, parent_phys) != 0 ||
-            map_user_frame(child_dir, va, copy, pte & PTE_FLAGS, MM_RSS_ANON) != 0) {
+            map_user_frame(child_dir, va, copy, child, MM_RSS_ANON) != 0) {
             free_frame(copy);
             return -1;
         }
@@ -5973,7 +5976,7 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
     }
     list = rmap_list(r, parent_phys);
     if (type == VM_SHARED) {
-        if (map_user_frame_on(child_dir, va, parent_phys, pte & PTE_FLAGS, kind, list) != 0) {
+        if (map_user_frame_on(child_dir, va, parent_phys, child, kind, list) != 0) {
             return -1;
         }
         frame_ref(parent_phys);
@@ -5989,7 +5992,7 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
         }
         *e = (pte & ~(pte_t)PTE_W) | PTE_COW;
         batch_add(b, va);
-    } else if (map_user_frame_on(child_dir, va, parent_phys, pte & PTE_FLAGS, kind, list) != 0) {
+    } else if (map_user_frame_on(child_dir, va, parent_phys, child, kind, list) != 0) {
         return -1;
     }
     frame_ref(parent_phys);
