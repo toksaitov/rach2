@@ -927,17 +927,19 @@ static int reserve_entitled(void)
 }
 
 /** Below the min watermark the caller reclaims for itself, and chooses a
- * victim when the stall has lasted (`direct_reclaim`); a victim whose pages
- * are still to come back is waited for instead (`mem_oom_kill_in`). A
- * caller the reserve is kept for only wakes kswapd while it lasts, and
- * swapoff's reading back chooses no victim: its shortage fails the swapoff
- * (`process.h`, `swapoff`). */
+ * victim when the stall has lasted (`direct_reclaim`) and no pages are
+ * being written to swap (`swap_writeback_wait`), whose writes free frames,
+ * as `mem_oom_fault` does; a victim whose pages are still to come back is
+ * waited for instead (`mem_oom_kill_in`). A caller the reserve is kept for
+ * only wakes kswapd while it lasts, and swapoff's reading back chooses no
+ * victim: its shortage fails the swapoff (`process.h`, `swapoff`). */
 void mem_balance(void)
 {
     if (!mem_short() || !current_proc || reserve_entitled()) {
         return;
     }
-    if (direct_reclaim() && !current_proc->swapoff) {
+    if (direct_reclaim() && !current_proc->swapoff && !swap_writeback_wait()) {
+        swap_log_counts();
         balance_kill();
     }
 }
