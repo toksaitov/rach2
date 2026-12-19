@@ -16,7 +16,8 @@
 #   run       the acceptance, all five cases (memaccept's accept.sh run),
 #             with bkl/long drained every second on the machine; its last
 #             line gives the writeback thread's longest hold of the big lock
-#             of 16 ms or more, and the longest of any thread
+#             of 16 ms or more, and the longest of any thread. Words after
+#             `run` go to accept.sh before the machine, as `-w 600`
 #   back      empty the menu and put the release's kernel in the candidate
 #   commit    on the release booted as the candidate: end Weston, commit,
 #             copy to the fallback, check both slots
@@ -163,7 +164,8 @@ run)
         setsid nohup sh -c 'echo \$\$ > long.pid; while :; do cat /sys/kernel/debug/bkl/long; echo 0 > /sys/kernel/debug/bkl/long; sleep 1; done' \
             > long.log 2>&1 < /dev/null &
         sleep 2; kill -0 \$(cat long.pid)" || fail "bkl/long's drain did not start"
-    sh tools/lenovo/memaccept/accept.sh run -k "$key" -o "$out" "$RACH2_MACHINE_ADDRESS"
+    shift
+    sh tools/lenovo/memaccept/accept.sh run -k "$key" -o "$out" "$@" "$RACH2_MACHINE_ADDRESS"
     rc=$?
     L "kill \$(cat $D/long.pid); cat $D/long.log" > "$out/bkl-long.log" ||
         echo "trial: bkl/long's records could not be fetched; they are in $D/long.log"
