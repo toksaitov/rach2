@@ -619,6 +619,33 @@ void k_udelay(uint32_t us)
     udelay_calls++;
 }
 
+#include "../../rach2/sys/lib/spinlock.h"
+
+/* The controller's lock, as the driver takes it around each call of xhci.h:
+ * the rows run on one thread, so a lock already held here is a call of
+ * xhci.h made with the lock held, which would deadlock in the kernel. */
+static int lock_held;
+static int lock_nested;
+
+/** Take the lock, noting a second take while it is held. */
+uint32_t spin_lock_irqsave(struct spinlock *lock)
+{
+    (void)lock;
+    if (lock_held) {
+        lock_nested++;
+    }
+    lock_held = 1;
+    return 0;
+}
+
+/** Give the lock back. */
+void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
+{
+    (void)lock;
+    (void)flags;
+    lock_held = 0;
+}
+
 /* The messages that the controller halted at a stop, and that it did not. */
 static int stop_halted;
 static int stop_timeout;
@@ -4912,6 +4939,7 @@ int main(int argc, char **argv)
 
     dma32_rows();
     iso_select(0);
+    CHECK("no call of xhci.h took the controller's lock while it was held", lock_nested == 0);
 
     if (fails == 0) {
         printf("xhci_hosttest: OK\n");

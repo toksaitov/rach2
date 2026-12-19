@@ -10,10 +10,18 @@
  *
  * Bring-up runs once at boot, with interrupts on, and it and the stop at
  * shutdown are the only parts of the driver that wait. Every other call
- * returns at once: work is queued, and a later call finds it finished. The
- * pump makes those calls with interrupts off, from the timer tick and from the
- * controller's interrupt, and a caller in process context turns interrupts
- * off around its own.
+ * returns at once: work is queued, and a later call finds it finished.
+ *
+ * After bring-up every call about a controller takes its lock, with
+ * interrupts off, for the call's length, and takes no other lock but the
+ * heap's, the PCI configuration space's and the log's. The drain
+ * (`xhci_drain`) and the interrupt's acknowledgement (`xhci_interrupt_note`)
+ * run without the big lock, from the interrupt and from the USB thread; the
+ * core and the class drivers make the other calls under the big lock, which
+ * keeps their own state, so a caller must not hold the controller's lock
+ * where it takes the big lock. The calls that only read what bring-up set,
+ * `xhci_ports`, `xhci_capabilities`, `xhci_error`, `xhci_line_irq` and the
+ * table's, take no lock.
  */
 
 #ifndef _XHCI_H_
@@ -315,7 +323,8 @@ int xhci_command_issue(struct xhci_ctrl *hc, uint32_t type, uint64_t parameter, 
 int xhci_command_done(struct xhci_ctrl *hc, struct usb_command_result *out);
 
 /**
- * Drain the event ring, scan the root ports, and return the events taken.
+ * Drain the event ring, scan the root ports, and return the events taken,
+ * as `xhci_drain` does, without saying whether an interrupt waited for it.
  *
  * A command completion ends the command in flight; a transfer event is
  * matched to its transfer, whose completion is queued for `xhci_poll`; a port
@@ -327,6 +336,18 @@ int xhci_command_done(struct xhci_ctrl *hc, struct usb_command_result *out);
  * Returns 0 on a controller that is not running.
  */
 int xhci_events(struct xhci_ctrl *hc);
+
+/**
+ * Drain the event ring as `xhci_events` does, and set `*noted`, when
+ * `noted` is not NULL, to 1 when an interrupt's acknowledgement
+ * (`xhci_interrupt_note`) waited for this drain and 0 otherwise. The first
+ * drain after an acknowledgement writes the dequeue pointer back with the
+ * busy bit whether or not it takes an event, since the controller raises no
+ * further interrupt until that bit is written; it may be the USB thread's,
+ * for which the acknowledgement was made, or the timer's, which came first.
+ * Without the big lock or with it.
+ */
+int xhci_drain(struct xhci_ctrl *hc, int *noted);
 
 /**
  * Have the controller send its interrupts as messages on `vector`.
@@ -388,19 +409,29 @@ int xhci_interrupts_on(struct xhci_ctrl *hc);
  * Clears `IMAN.IP` and leaves the enable beside it set: a bare write of the
  * pending bit would clear the enable too, and no later interrupt would be
  * raised. A controller on its line has `USBSTS.EINT` cleared first. Does
- * nothing on a controller that is not running. For the interrupt handler,
- * through `xhci_interrupt_take`.
+ * nothing on a controller that is not running. The interrupt handler's
+ * acknowledgement is `xhci_interrupt_note`'s.
  */
 void xhci_interrupt_ack(struct xhci_ctrl *hc);
 
 /**
  * Acknowledge the interrupt and drain the ring, in that order.
  *
- * What a handler calls. An event written between a drain and an
- * acknowledgement that came after it would be left unread with its pending
- * bit cleared, which is why the two are one call. Returns what was drained.
+ * An event written between a drain and an acknowledgement that came after
+ * it would be left unread with its pending bit cleared, which is why the
+ * two are one call. Returns what was drained.
  */
 int xhci_interrupt_take(struct xhci_ctrl *hc);
+
+/**
+ * Acknowledge the interrupt and leave the drain to a later call of
+ * `xhci_drain`: what the interrupt handler calls, without the big lock,
+ * before it wakes the USB thread. The order is `xhci_interrupt_take`'s, so
+ * an event the controller writes after the acknowledgement is taken by that
+ * drain, and the drain writes the busy bit back whatever it takes. Returns
+ * 1, or 0 on a controller that is not running, which is not acknowledged.
+ */
+int xhci_interrupt_note(struct xhci_ctrl *hc);
 
 /**
  * Advance the controller's clock by `milliseconds`, and abort a command past
