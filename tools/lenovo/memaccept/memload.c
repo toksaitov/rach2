@@ -713,7 +713,9 @@ static int cmd_pages(int argc, char **argv)
 
 /* kmsg FILE: copy the kernel's log, from its oldest record, to FILE until a
  * signal; a read that lost records says so in FILE and goes on, where cat
- * would end. */
+ * would end. The copier locks its pages, if it may, since a read whose
+ * buffer the kernel cannot bring back under the cases' loads fails with
+ * EFAULT and drops its record; such a read is counted as lost too. */
 static int cmd_kmsg(int argc, char **argv)
 {
     char record[8192];
@@ -723,6 +725,7 @@ static int cmd_kmsg(int argc, char **argv)
         return 2;
     }
     catch_stop();
+    (void)mlockall(MCL_CURRENT | MCL_FUTURE);
     in = open("/dev/kmsg", O_RDONLY);
     out = open(argv[2], O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (in < 0 || out < 0) {
@@ -735,7 +738,7 @@ static int cmd_kmsg(int argc, char **argv)
             if (write(out, record, (size_t)n) < 0) {
                 die("write");
             }
-        } else if (n < 0 && errno == EPIPE) {
+        } else if (n < 0 && (errno == EPIPE || errno == EFAULT)) {
             static const char lost[] = "0,0,0,-;memload: kmsg: records lost\n";
 
             if (write(out, lost, sizeof(lost) - 1u) < 0) {
