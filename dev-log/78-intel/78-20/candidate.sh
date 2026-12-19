@@ -13,16 +13,24 @@
 # candidate entry does. It prints the block, and `bootctl config` stages it
 # in place of the menu; `bootctl config` of a file with one comment line
 # empties the menu afterwards.
+#
+# On a system with a root image, whose `bootctl` is systemd's, the script
+# runs `rach2-bootctl` and leaves out the `rach2.generation=` word, which
+# names a record meant for one boot. A WORD the line already holds, such as
+# the release's own `netconsole=`, is not added again. The kernel keeps a
+# line of up to 1022 bytes (KERNEL_LINE_MAX).
 set -eu
 
 [ $# -ge 1 ] || { echo "usage: candidate.sh WORD..." >&2; exit 2; }
+bootctl=bootctl
+command -v rach2-bootctl > /dev/null && bootctl=rach2-bootctl
 serial=1ACE-F00D
 cfg=/dev/shm/candidate.cfg
 
 line=
 for word in $(cat /proc/cmdline); do
     case $word in
-        /*) ;;
+        /* | rach2.generation=*) ;;
         *) line="$line $word" ;;
     esac
 done
@@ -30,9 +38,15 @@ case " $line " in
     *" rach2.slot=candidate "*) ;;
     *) echo "candidate: this boot is not the candidate's: $line" >&2; exit 1 ;;
 esac
-line="${line# } $*"
-[ ${#line} -le 510 ] || { echo "candidate: the line is ${#line} bytes, past 510" >&2; exit 1; }
-bootctl env next_entry | grep -q 'candidate' ||
+for word in "$@"; do
+    case " $line " in
+        *" $word "*) ;;
+        *) line="$line $word" ;;
+    esac
+done
+line="${line# }"
+[ ${#line} -le 1022 ] || { echo "candidate: the line is ${#line} bytes, past 1022" >&2; exit 1; }
+$bootctl env next_entry | grep -q 'candidate' ||
     { echo "candidate: no trial of the candidate is armed; run bootctl kernel first" >&2; exit 1; }
 
 {
@@ -47,5 +61,5 @@ bootctl env next_entry | grep -q 'candidate' ||
     printf 'fi\n'
 } > "$cfg"
 cat "$cfg"
-bootctl config "$cfg"
-bootctl status
+$bootctl config "$cfg"
+$bootctl status
