@@ -266,7 +266,8 @@ The render node of the GPU that codes H.264 through VA-API, by default
 The Xfce desktop's compositor draws on it when it names a node under
 .Pa /dev/dri
 and the GPU can draw, and otherwise with Pixman, on which a program that
-draws with Vulkan on a GPU shows no window.
+draws with Vulkan on a GPU shows no window and X programs' OpenGL runs on
+the processor.
 .It Ev RDP_VAAPI_CBR
 Set and not empty, VA-API codes at a constant bit rate, which it changes
 only by starting a new stream, though the driver takes a quantizer for
