@@ -1768,6 +1768,45 @@ static void retry_rows(void)
     }
 }
 
+/** A refused write-back keeps the page dirty without recording an error
+ * for later fsync and syncfs. A sync that cannot write it still fails, and
+ * the next fsync writes the whole page and succeeds. */
+static void refusal_retry(void)
+{
+    struct vfs_mount mnt;
+    struct open_file ofd;
+    struct vm_file *f;
+    struct dshare *ds;
+    uint32_t i;
+
+    k_memset(&mnt, 0, sizeof(mnt));
+    k_memset(&ofd, 0, sizeof(ofd));
+    f = writeback_file(&mnt, &ofd);
+    if (!f) {
+        return;
+    }
+    ds = record_of(f);
+    disk_error = -ENOMEM;
+    vm_file_put(f);
+    vm_file_reap();
+    check(!maps && ds->ndirty == 1 && ds->wr_handle,
+          "a refused release keeps the dirty page and its writer");
+    check(model_fsync(&ofd) == -ENOMEM && ds->ndirty == 1,
+          "fsync fails while memory is still refused");
+    check(model_ino_errno(&mnt, ofd.ino) == 0 && sb_records == 0 && err_records == 0,
+          "the refused writes record no write-back error");
+    disk_error = 0;
+    check(model_fsync(&ofd) == 0 && model_syncfs(&ofd) == 0,
+          "fsync and syncfs succeed after the refusal ends");
+    for (i = 0; i < PAGE_SIZE; i++) {
+        if (disk_bytes[i] != 0x65) {
+            break;
+        }
+    }
+    check(i == PAGE_SIZE && dshare_count == 0 && writers_open() == 0,
+          "fsync wrote the whole page and released the writer");
+}
+
 /** A truncation to zero takes a failed release's dirty page with the rest,
  * and the next pass lets the record and its writer go, writing nothing. */
 static void truncate_rows(void)
@@ -2436,8 +2475,13 @@ static void device_noexec(void)
           "a device mapping needs a readable descriptor");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && __builtin_strcmp(argv[1], "--refusal-only") == 0) {
+        refusal_retry();
+        printf("filemap-hosttest: refusal retry: %s\n", fails ? "fail" : "pass");
+        return fails != 0;
+    }
     mapping_permission();
     device_noexec();
     anon_shared_rows();
@@ -2452,6 +2496,7 @@ int main(void)
     release_order_rows();
     sync_order_rows();
     retry_rows();
+    refusal_retry();
     truncate_rows();
     written_copy_rows();
     gone_rows();
