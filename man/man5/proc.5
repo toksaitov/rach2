@@ -451,11 +451,16 @@ gives;
 counts the processors started in the package, and
 .Li cpu cores
 its cores that have one.
-It has no
 .Li cpu MHz
-or
+is the time-stamp counter's rate, which the kernel measured at boot or KVM
+stated, in megahertz to three places, and
 .Li bogomips
-line, since the kernel does not measure the processor's clock.
+twice it to two places, as Linux computes it from the same rate; neither
+line is there when the kernel has no such rate, as under
+.Ql rach2.notsc .
+Source-engine games read
+.Li cpu MHz
+for their clock, and exit at their start without it.
 .It Pa /proc/console
 Serial console and speaker counters, one
 .Ql name value

@@ -7,8 +7,8 @@
  * the last-level cache, the APIC ID, the feature flags by Linux's names, the
  * cache line and the address sizes, a block for each processor. The
  * processors are taken to be alike, so `cpuid` on the running one answers
- * for each but its APIC ID. It has no "cpu MHz" or "bogomips" line, since
- * the kernel does not measure the processor's clock.
+ * for each but its APIC ID. "cpu MHz" and "bogomips" give the TSC's rate,
+ * which the kernel measured or KVM stated, and are left out without one.
  *
  * The topology, which /proc/cpuinfo and /sys/devices/system/cpu/cpuN/topology
  * show, cuts a processor's APIC ID into its package, its core in the package
