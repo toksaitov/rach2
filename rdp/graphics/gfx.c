@@ -234,8 +234,10 @@ static void measure(struct graphics *g, uint64_t rtt, int alone, uint64_t now)
  * exceeds the link's best by more than its own delay, by the client or the
  * line holding frames back (`held`) or by TCP sending again (`lost`); more
  * of both, slowly, while `grow` allows it and the round trip stays near the
- * link's best. Readings further apart than CONGESTED_NS start the count
- * again. Returns whether it changed them.
+ * link's best. Readings further apart than CONGESTED_NS and the smoothed
+ * round trip start the count again: on a slow line each acknowledgement
+ * comes about a round trip after the last, since a frame takes most of it to
+ * cross. Returns whether it changed them.
  */
 static int adapt(struct conn *c, int held, int lost, int grow)
 {
@@ -251,7 +253,7 @@ static int adapt(struct conn *c, int held, int lost, int grow)
     congested = lost || held || g->rtt_ns > 2 * g->rtt_min_ns + 80000000ULL;
     if (!congested)
         g->congested_ns = 0;
-    else if (!g->congested_ns || now - g->congested_at_ns > CONGESTED_NS)
+    else if (!g->congested_ns || now - g->congested_at_ns > CONGESTED_NS + g->rtt_ns)
         g->congested_ns = now;
     if (congested)
         g->congested_at_ns = now;
