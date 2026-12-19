@@ -19,6 +19,7 @@
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 
@@ -453,7 +454,9 @@ uint64_t swap_area_lba(const struct swap_area *a, uint32_t page)
     return 0;
 }
 
-int swap_read(swap_slot_t s, uintptr_t phys)
+/** Read a slot into a held frame and publish it in the swap cache, as
+ * swap_read does. */
+static int swap_read_slot(swap_slot_t s, uintptr_t phys)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     struct block_device *dev;
@@ -515,6 +518,15 @@ int swap_read(swap_slot_t s, uintptr_t phys)
         lru_refault(SHADOW_SWAP, s, phys);
     }
     return drop ? -ENOENT : 0;
+}
+
+int swap_read(swap_slot_t s, uintptr_t phys)
+{
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "read");
+    int rc = swap_read_slot(s, phys);
+
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
+    return rc;
 }
 
 int swap_take(swap_slot_t s, uintptr_t phys)
@@ -628,7 +640,9 @@ static void evicted(uint32_t f)
 
 static int reclaim_settle(uint32_t f, swap_slot_t s);
 
-int swap_reclaim(uintptr_t phys, int *freed)
+/** Try to unmap an anonymous frame and give it a swap slot, as
+ * swap_reclaim does. */
+static int swap_reclaim_frame(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     swap_slot_t s;
@@ -679,6 +693,15 @@ int swap_reclaim(uintptr_t phys, int *freed)
         (void)swap_cache_exclusive(phys);
     }
     writer_kick();
+    return rc;
+}
+
+int swap_reclaim(uintptr_t phys, int *freed)
+{
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "reclaim");
+    int rc = swap_reclaim_frame(phys, freed);
+
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
     return rc;
 }
 
@@ -1165,8 +1188,11 @@ static void writer_main(void)
         _kicked = 0;
         current_proc->in_syscall = 1;
         sched_mb();
+        (void)bkl_mem_scope(BKL_MEM_SWAP, "writer");
         while (writer_pass() > 0) {
+            bkl_mem_break();
         }
+        (void)bkl_mem_scope(BKL_MEM_SWAP, NULL);
         current_proc->in_syscall = 0;
         sched_mb();
         deadline = tick_count() + TICK_HZ;
@@ -1311,6 +1337,7 @@ int swap_area_drain(int index)
 {
     uint32_t pass = 0;
     int rc = 0;
+    const char *previous = bkl_mem_scope(BKL_MEM_SWAP, "swapoff");
 
     area_write(index, 0);
     current_proc->swapoff++; /* no reserve and no victim for the pages read back */
@@ -1363,6 +1390,7 @@ int swap_area_drain(int index)
     if (rc != 0) {
         area_write(index, 1);
     }
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
     return rc;
 }
 

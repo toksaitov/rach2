@@ -1951,6 +1951,22 @@ $(IMAGES_DIR)/stall-load.disk: $(MKMBR)
 	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 524032; \
 	    mv "$$tmp" $@
 
+# The swap cases extend the same data disk by a 128 MiB swap partition.
+# An ordinary kernel cannot write a raw partition. Write the version 1
+# header, last page 32767, and signature at the host's image preparation.
+$(IMAGES_DIR)/stall-load-swap.disk: $(MKMBR) tests/system/suites.mk
+	@mkdir -p $(@D)
+	@set -e; tmp=$@.tmp; trap 'rm -f "$$tmp"' EXIT INT TERM; \
+	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=2176; \
+	    $(MKMBR) --lba "$$tmp" 2048:4192256:83 4194304:262144:82; \
+	    . tools/setup/e2fsprogs_path.sh; \
+	    E2FSPROGS_FAKE_TIME=1 mke2fs -q -F -t ext2 -b 4096 -I 128 \
+	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 524032; \
+	    printf '\001\000\000\000\377\177\000\000' | \
+	        dd of="$$tmp" bs=1 seek=2147484672 conv=notrunc 2>/dev/null; \
+	    printf SWAPSPACE2 | dd of="$$tmp" bs=1 seek=2147487734 conv=notrunc 2>/dev/null; \
+	    mv "$$tmp" $@
+
 # `tests/run cgroup2`: the cgroup v2 hierarchy from process 1 of a machine of
 # its own: a service started into its group with clone3, whose worker stays a
 # member, with its thread, after its manager has gone; a threaded process moved

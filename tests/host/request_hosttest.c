@@ -119,6 +119,24 @@ void bkl_exit(void)
     bkl_depth--;
 }
 
+/** Drop the model lock and return its depth. */
+int bkl_drop(void)
+{
+    int depth = bkl_depth;
+
+    bkl_depth = 0;
+    return depth;
+}
+
+/** Restore the model lock's earlier depth. */
+void bkl_take(int depth)
+{
+    bkl_depth = depth;
+    if (depth > 0) {
+        bkl_entries++;
+    }
+}
+
 /** Run with the scheduler on, so that a caller-sync device must be reached
  *  from a system call, as it is once the boot has started init. */
 int sched_is_enabled(void)

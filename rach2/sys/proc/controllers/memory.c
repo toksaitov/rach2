@@ -434,24 +434,24 @@ static int group_oom(struct memcg *over)
  * them, until `pages` more fit `m` and each record above it, as Linux's
  * try_charge reclaims before it ends a victim; at most RECLAIM_PASSES
  * passes, each asking for what the first record over its limit is short of
- * and RECLAIM_BATCH pages more. Returns the record still over its limit,
+ * and RECLAIM_BATCH pages more, or one batch of 32 for a refused fault.
+ * Returns the record still over its limit,
  * or NULL. With the big lock held.
  */
-static struct memcg *reclaim_until(struct memcg *m, uint64_t pages)
+static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
 {
     struct memcg *over;
     uint64_t short_by;
-    uint32_t flags;
-    int pass;
+    uint32_t flags, want;
+    int pass, passes = direct ? 1 : RECLAIM_PASSES;
 
     for (pass = 0;; pass++) {
         flags = spin_lock_irqsave(&memcg_lock);
         over = over_limit(m, pages);
         short_by = over ? over->usage + pages - over->max : 0;
         spin_unlock_irqrestore(&memcg_lock, flags);
-        if (!over || pass == RECLAIM_PASSES ||
-            !mem_reclaim_cache(short_by < RECLAIM_MOST ? (uint32_t)short_by + RECLAIM_BATCH
-                                                       : RECLAIM_MOST)) {
+        want = short_by < RECLAIM_MOST ? (uint32_t)short_by + RECLAIM_BATCH : RECLAIM_MOST;
+        if (!over || pass == passes || !mem_reclaim_cache(direct ? 32u : want)) {
             return over;
         }
     }
@@ -476,7 +476,7 @@ static int mc_oom(void)
     if (!over) {
         return 0;
     }
-    over = reclaim_until(m, 1);
+    over = reclaim_until(m, 1, 1);
     if (over) {
         (void)group_oom(over);
     }
@@ -874,7 +874,7 @@ static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
         return rc;
     }
     for (;;) {
-        over = reclaim_until(rec_of(g), 0);
+        over = reclaim_until(rec_of(g), 0, 0);
         if (!over || !group_oom(over) || signal_pending()) {
             break;
         }

@@ -63,7 +63,7 @@ The first write to a shared writable page copies it for the writer.
 The page cache provides a window of 4096-byte pages over a disk root.
 Pages are filled on demand and evicted under memory pressure.
 .Pp
-A frame reserve, a thirty-second of memory, is kept for root's login so
+A frame reserve, a thirty-second of memory up to 64 MiB, is kept for root's login so
 that a machine short of memory can still be entered.
 A process that is not privileged is refused a frame of it.
 The TCP listener takes an incoming SYN from the first half of the

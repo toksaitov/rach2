@@ -36,6 +36,14 @@ struct page_dir;
 #define IDLE_POLL_START_US 50u
 #define IDLE_POLL_CHECK_US 10u /* between two looks for a device's or timer's interrupt */
 
+struct bkl_mem_hold {
+    const char *last;    /* last named scope, or NULL if none ran */
+    const char *active;  /* scope under way, NULL outside memory work */
+    const char *longest; /* longest uninterrupted interval's scope */
+    uint64_t since;      /* cycle count when the active interval began */
+    uint64_t span;       /* cycles in the longest interval */
+};
+
 /*
  * What the shared kernel keeps for each processor: the process it runs and
  * its idle task, the page directory it translates through, its depth in the
@@ -100,6 +108,7 @@ struct percpu {
     uint64_t idle_cycles;               /* cycle count as its last idle wait began */
     uint64_t idle_end_cycles;           /* and as its halt ended */
     int64_t tick_late_ns;               /* average delay of its tick's interrupt, ns */
+    struct bkl_mem_hold bkl_mem[2];     /* reclaim and swap intervals in this hold */
     uint64_t bkl_since;                 /* cycle count when it last took the big lock */
     uint32_t bkl_vector;                /* the vector of the entry that holds it, or 0 */
     int32_t bkl_nr;                     /* its system call, -1 or BKL_NR_* (smp.h) */

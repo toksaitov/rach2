@@ -940,7 +940,9 @@ static uint32_t cache_shrink(struct mem_shrinker *s, uint32_t want, int may_slee
     uint32_t freed = 0;
 
     (void)s;
-    (void)may_sleep;
+    if (!may_sleep) {
+        return 0;
+    }
     for (; freed < want && p; p = newer) {
         newer = p->newer;
         if (page_clean(p)) {

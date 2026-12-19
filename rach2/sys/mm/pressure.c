@@ -157,12 +157,17 @@ static uint64_t short_since, short_stall;
 static wait_queue_t throttle_wq, high_wq;
 static volatile uint32_t kswapd_progress;
 
-/* Whether the round under way passes over frames within memory.low, and
- * whether a source has passed one over since `low_passed` was cleared; and
- * the rounds in a row, over every batch, that passed such frames over and
- * gave less than their batch wanted (`reclaim_batch`). Under the big lock. */
-static int low_protect = 1, low_passed;
+/* The rounds in a row, over every batch, that passed frames within
+ * memory.low over and gave less than their batch wanted (`reclaim_batch`).
+ * Under the big lock. The calling thread keeps its own round's state. */
 static uint64_t low_rounds;
+static struct mem_low_state boot_low;
+
+/** The calling reclaim's memory.low state, even if its scan sleeps. */
+static struct mem_low_state *low_state(void)
+{
+    return current_proc ? &current_proc->reclaim_low : &boot_low;
+}
 
 /* The file cache's refaults of the working set as kswapd last read them
  * (`reclaim_churn`). */
@@ -170,7 +175,7 @@ static uint64_t kswapd_refaults;
 
 /* The records of reclaim logged in the window that began at `log_start`,
  * and those held back since: at most 10 in 5 seconds, as kheap limits its
- * refusals, but for one that wrote dirty pages back. */
+ * refusals. */
 static uint64_t log_start;
 static uint32_t log_count, log_held;
 
@@ -328,7 +333,10 @@ size_t mem_cache_target(void)
 
 size_t mem_reserve_frames(void)
 {
-    return frame_total_count() / 32u;
+    size_t reserve = frame_total_count() / 32u;
+    size_t limit = (64u * 1024u * 1024u) / PAGE_SIZE;
+
+    return reserve < limit ? reserve : limit;
 }
 
 size_t mem_wmark_min(void)
@@ -365,12 +373,26 @@ int mem_may_take(int user_page)
 }
 
 /** The buffer cache as a source: its walks start at its oldest buffer, so
- * a second pass at once would look at the same buffers. */
+ * a second pass at once would look at the same buffers. Kswapd can leave
+ * the big lock while the cache walks and frees under its own locks. */
 static uint32_t bcache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
+    uint32_t irq, got;
+    int depth;
+
     (void)s;
     sc->same = 1;
-    return bcache_scan(sc->want, sc->scan, sc->may_sleep, &sc->written, &sc->scanned);
+    if (!sc->may_sleep) {
+        return bcache_scan(sc->want, sc->scan, 0, &sc->written, &sc->scanned);
+    }
+    irq = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(irq);
+    got = bcache_scan(sc->want, sc->scan, 1, &sc->written, &sc->scanned);
+    irq = kirq_save();
+    bkl_take(depth);
+    kirq_restore(irq);
+    return got;
 }
 
 /** The buffer cache's count of changes (`bcache_changes`). */
@@ -437,20 +459,23 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
                            uint32_t *written, uint64_t *scanned)
 {
     struct mem_shrink_control sc;
+    struct mem_low_state *low = low_state();
     uint64_t changes = s->changes ? s->changes(s) : 0;
     uint32_t freed, start;
-    int passed = low_passed;
+    int passed = low->passed;
+    const char *previous;
 
-    if (s->idle && s->changes && changes == s->idle_at) {
+    if (s->idle[can_write] && s->changes && changes == s->idle_at[can_write]) {
         s->counts.skipped++;
         return 0;
     }
-    s->idle = 0;
+    s->idle[can_write] = 0;
     k_memset(&sc, 0, sizeof(sc));
     sc.want = want;
     sc.scan = scan;
     sc.may_sleep = can_write;
-    low_passed = 0;
+    low->passed = 0;
+    previous = bkl_mem_scope(BKL_MEM_RECLAIM, s->name ? s->name : "shrinker");
     start = timer_now_us();
     if (s->scan) {
         freed = s->scan(s, &sc);
@@ -460,18 +485,19 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
         sc.same = 1;
     }
     s->counts.time_us += (uint32_t)(timer_now_us() - start);
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     s->counts.calls++;
     s->counts.scanned += sc.scanned;
     s->counts.freed += freed;
     s->counts.written += sc.written;
     if (freed == 0) {
         s->counts.fruitless++;
-        if (sc.same && s->changes && !low_passed) {
-            s->idle = 1;
-            s->idle_at = changes;
+        if (sc.same && s->changes && !low->passed) {
+            s->idle[can_write] = 1;
+            s->idle_at[can_write] = changes;
         }
     }
-    low_passed |= passed;
+    low->passed |= passed;
     *written += sc.written;
     *scanned += sc.scanned;
     return freed;
@@ -536,21 +562,21 @@ static uint64_t protect_rounds(uint32_t scan)
  * Linux's reclaim waits on writeback before it turns to memcg_low_reclaim;
  * the choice of a victim waits for those writes too (`mem_balance`).
  */
-static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
-                              uint64_t *scanned)
+static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, uint32_t scan,
+                                    int can_write, uint32_t *written, uint64_t *scanned)
 {
     struct swap_counts swapped;
     uint64_t rounds = 0;
     uint32_t got;
 
     for (;;) {
-        low_passed = 0;
+        low->passed = 0;
         got = sources_round(want, scan, can_write, written, scanned);
         if (got >= want) {
             low_rounds = 0;
             return got;
         }
-        if (!low_passed) {
+        if (!low->passed) {
             return got;
         }
         if (got != 0) {
@@ -567,30 +593,49 @@ static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint3
         if (++low_rounds >= rounds) {
             break;
         }
+        if (!can_write) {
+            return 0;
+        }
+        bkl_mem_break();
     }
-    low_protect = 0;
+    low->override = 1;
     got = sources_round(want, scan, can_write, written, scanned);
-    low_protect = 1;
+    low->override = 0;
     if (got != 0 && charge_ops && charge_ops->low_breached) {
         charge_ops->low_breached();
     }
     return got;
 }
 
+/** Reclaim one batch, preserving a containing round's memory.low state. */
+static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                              uint64_t *scanned)
+{
+    struct mem_low_state *low = low_state(), saved = *low;
+    uint32_t got;
+
+    low->passed = 0;
+    low->override = 0;
+    got = reclaim_batch_round(low, want, scan, can_write, written, scanned);
+    *low = saved;
+    return got;
+}
+
 int mem_frame_protected(uintptr_t phys)
 {
     const struct mem_target *t = current_proc ? current_proc->reclaim_for : NULL;
+    struct mem_low_state *low = low_state();
     int id;
 
     if (t) {
         return !t->in(paging_frame_group(phys), t->arg);
     }
-    if (!low_protect || !charge_ops || !charge_ops->protected) {
+    if (low->override || !charge_ops || !charge_ops->protected) {
         return 0;
     }
     id = paging_frame_group(phys);
     if (id > 0 && charge_ops->protected(id)) {
-        low_passed = 1;
+        low->passed = 1;
         return 1;
     }
     return 0;
@@ -601,6 +646,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     uint32_t got = 0, ask, freed, seen, pass;
     unsigned long pflags;
     int same;
+    const char *previous;
 
     if (!current_proc || want == 0) {
         return 0;
@@ -608,11 +654,14 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     psi_memstall_enter(&pflags);
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
+    bkl_mem_break();
+    previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memory.high");
     for (pass = 0; pass < GROUP_PASSES && got < want; pass++) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         seen = 0;
         freed = filecache_scan(ask, KSWAPD_SCAN, &seen, &same);
         if (freed < ask) {
+            bkl_mem_break();
             freed += lru_shrink(ask - freed, KSWAPD_SCAN, &seen);
         }
         got += freed;
@@ -620,7 +669,9 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
         if (seen == 0) {
             break;
         }
+        bkl_mem_break();
     }
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
     reclaimed_frames += got;
@@ -630,7 +681,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
 
 /** Log a reclaim that gave `got` frames back, `written` of them written
  * back, from `before` free: at most 10 such lines in 5 seconds, with the
- * count of those held back on the next, but every one that wrote back. */
+ * count of those held back on the next. */
 static void reclaim_log(uint32_t got, uint32_t written, size_t before)
 {
     uint64_t now = tick_count();
@@ -639,7 +690,7 @@ static void reclaim_log(uint32_t got, uint32_t written, size_t before)
         log_start = now;
         log_count = 0;
     }
-    if (written == 0 && log_count >= 10u) {
+    if (log_count >= 10u) {
         log_held++;
         return;
     }
@@ -699,9 +750,10 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             kswapd_progress++;
             wq_wake_all(&throttle_wq);
         }
-        if (give_way) {
-            sched_give_way();
+        if (!give_way) {
+            break;
         }
+        bkl_mem_break();
     }
     if (current_proc) {
         current_proc->reclaiming--;
@@ -714,13 +766,13 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             kswapd_failures = 0;
         }
     }
+    if (got) {
+        reclaim_log(got, written, before);
+    }
     if (taken) {
         bkl_exit();
     }
     psi_memstall_leave(&pflags);
-    if (got) {
-        reclaim_log(got, written, before);
-    }
     return got;
 }
 
@@ -730,18 +782,19 @@ static int throttle_done(void *arg)
     const uint64_t *until = arg;
 
     return tick_count() >= until[0] || kswapd_progress != (uint32_t)until[1] ||
-           frame_free_count() >= wmark_min;
+           (until[2] == 0 && frame_free_count() >= wmark_min);
 }
 
 /**
  * Wait up to `ticks` for kswapd's next productive batch, as Linux's
  * reclaim_throttle, stalled on memory meanwhile. Not in a kernel thread,
  * which kswapd may need, nor with interrupts off, where the caller only
- * gives way. The wait lets the big lock go; a fatal signal ends it.
+ * gives way. A refused allocation waits even above min. The wait lets
+ * the big lock go; a fatal signal ends it.
  */
-static void reclaim_throttle(uint32_t ticks)
+static void reclaim_throttle(uint32_t ticks, int refused)
 {
-    uint64_t until[2];
+    uint64_t until[3];
     unsigned long pflags;
     int asleep;
 
@@ -751,6 +804,7 @@ static void reclaim_throttle(uint32_t ticks)
     }
     until[0] = tick_count() + ticks;
     until[1] = kswapd_progress;
+    until[2] = refused;
     throttles++;
     psi_memstall_enter(&pflags);
     asleep = psi_memsleep_enter();
@@ -774,18 +828,16 @@ static void kswapd_wake(void)
     wq_wake_all(&kswapd_wq);
 }
 
-/** Rounds up to the high watermark, as kswapd's, but writing nothing back:
- * kswapd is woken for that, and the caller waits for its progress when the
- * rounds gave nothing. */
+/** One direct batch, with kswapd woken to write back. */
 uint32_t mem_reclaim(void)
 {
     uint32_t got;
 
     wmark_ready();
     kswapd_wake();
-    got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
-    if (got == 0) {
-        reclaim_throttle(THROTTLE_WRITEBACK_TICKS);
+    got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
+    if (got == 0 || frame_free_count() < wmark_min) {
+        reclaim_throttle(THROTTLE_WRITEBACK_TICKS, 1);
     }
     return got;
 }
@@ -796,6 +848,7 @@ uint32_t mem_reclaim_cache(uint32_t want)
 {
     uint32_t got = 0, freed, scanned, ask;
     int same;
+    const char *previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memcg");
 
     if (current_proc) {
         current_proc->reclaiming++;
@@ -803,10 +856,11 @@ uint32_t mem_reclaim_cache(uint32_t want)
     while (got < want) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         scanned = 0;
-        freed = filecache_scan(ask, KSWAPD_SCAN, &scanned, &same);
+        freed =
+            filecache_scan(ask, want <= RECLAIM_BATCH ? DIRECT_SCAN : KSWAPD_SCAN, &scanned, &same);
         scanned_direct += scanned;
         got += freed;
-        if (freed == 0) {
+        if (freed == 0 || want <= RECLAIM_BATCH) {
             break;
         }
     }
@@ -814,6 +868,7 @@ uint32_t mem_reclaim_cache(uint32_t want)
         current_proc->reclaiming--;
     }
     reclaimed_frames += got;
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     return got;
 }
 
@@ -1000,7 +1055,7 @@ static int direct_reclaim(void)
         if (taken) {
             bkl_exit();
         }
-        reclaim_throttle(THROTTLE_TICKS);
+        reclaim_throttle(THROTTLE_TICKS, 0);
         return 0;
     }
     direct_active++;
@@ -1016,7 +1071,7 @@ static int direct_reclaim(void)
     if (direct_failures++ == 0) {
         stall_since = tick_count();
     }
-    reclaim_throttle(THROTTLE_TICKS);
+    reclaim_throttle(THROTTLE_TICKS, 0);
     if (direct_failures < RECLAIM_RETRIES || tick_count() - stall_since < OOM_STALL_TICKS ||
         frame_free_count() >= wmark_min) {
         return 0;
@@ -1284,6 +1339,48 @@ static int32_t reclaim_show(void *data, char *buf, uint32_t cap)
 
 static const struct debugfs_text_ops reclaim_ops = {reclaim_show, NULL};
 
+/** The longest completed outer lock holds involving reclaim or swap.
+ * Also count the holds, so an empty row cannot be mistaken for a pass. */
+static int32_t mem_lock_show(void *data, char *buf, uint32_t cap)
+{
+    struct reclaim_text t;
+    struct bkl_mem_stats stats;
+    int kind, taken = !bkl_held();
+
+    (void)data;
+    t.buf = buf;
+    t.cap = cap;
+    t.len = 0;
+    if (taken) {
+        bkl_enter();
+    }
+    rt_str(&t, "work holds max_us last_site longest_site span_us vector syscall\n");
+    for (kind = 0; kind < 2; kind++) {
+        bkl_mem_stats(kind, &stats);
+        rt_str(&t, kind == BKL_MEM_RECLAIM ? "reclaim" : "swap");
+        rt_dec(&t, stats.holds);
+        rt_dec(&t, stats.max_us);
+        rt_str(&t, " ");
+        rt_str(&t, stats.site ? stats.site : "-");
+        rt_str(&t, " ");
+        rt_str(&t, stats.longest ? stats.longest : "-");
+        rt_dec(&t, stats.span_us);
+        rt_dec(&t, stats.vector);
+        if (stats.nr < 0) {
+            rt_str(&t, " -");
+        } else {
+            rt_dec(&t, (uint32_t)stats.nr);
+        }
+        rt_str(&t, "\n");
+    }
+    if (taken) {
+        bkl_exit();
+    }
+    return (int32_t)t.len;
+}
+
+static const struct debugfs_text_ops mem_lock_ops = {mem_lock_show, NULL};
+
 /** Also the watermarks' files under /proc/sys/vm, kswapd and
  * /sys/kernel/debug/reclaim. */
 void mem_start(void)
@@ -1302,6 +1399,9 @@ void mem_start(void)
     wait_queue_init_named(&high_wq, "memcg_high_wq");
     if (debugfs_create_text("reclaim", 0444u, &reclaim_ops, NULL) != 0) {
         klog(KLOG_ERR, "memory", "refused: /sys/kernel/debug/reclaim");
+    }
+    if (debugfs_create_text("mem_lock", 0444u, &mem_lock_ops, NULL) != 0) {
+        klog(KLOG_ERR, "memory", "refused: /sys/kernel/debug/mem_lock");
     }
     kswapd = kthread_create("kswapd0", kswapd_main);
     if (!kswapd) {
@@ -1582,6 +1682,7 @@ void mem_oom_fault(void)
         }
     }
     if (!current_proc->mm->oom_victim) {
+        reclaim_throttle(THROTTLE_TICKS, 1);
         current_proc->sched_yielded = 1;
         schedule();
     }

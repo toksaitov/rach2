@@ -146,6 +146,12 @@ size_t mem_wmark_high(void)
     return FRAMES / 4u - 1u;
 }
 
+/** No background reclaim in this model. */
+uint32_t mem_reclaim(void)
+{
+    return 0;
+}
+
 /** No frame is within a group's memory.low in these rows. */
 int mem_frame_protected(uintptr_t phys)
 {
