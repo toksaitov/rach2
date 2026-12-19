@@ -1,12 +1,24 @@
-# Unity Hub and the libraries used by it and by the editor it starts.
-{ pkgs, ... }:
+# Unity Hub, the libraries used by it and by the editor it starts, and the
+# fonts where that editor looks for them.
+{ config, pkgs, ... }:
 let
   package = import ./package.nix { inherit pkgs; };
+
+  # The system's fonts in one tree of directories and linked files.
+  fonts = pkgs.symlinkJoin {
+    name = "rach2-usr-share-fonts";
+    paths = config.fonts.packages;
+  };
 in
 {
   nixpkgs.config.allowUnfreePackages = [ "unityhub" ];
 
   environment.systemPackages = [ pkgs.mesa-demos ];
+
+  # The Editor's text engine looks for the system's fonts in /usr/share/fonts
+  # and not through fontconfig. Without them its built-in LegacyRuntime font
+  # has no face, and the Editor ends on a null pointer as its window opens.
+  systemd.tmpfiles.settings.rach2-unity."/usr/share/fonts"."L+".argument = "${fonts}/share/fonts";
 
   rach2.apps.unityhub = {
     inherit package;
