@@ -1220,16 +1220,21 @@ static int transfer(block_device_t *device, int write, uint64_t lba, uint32_t co
 {
     uint8_t *bytes = buffer;
     uint32_t most;
+    int cached = write && (req_flags & BLOCK_REQ_VOLATILE) && device->write_cached;
 
     if (!in_range(device, lba, count)) {
         return -EIO;
+    }
+    if (req_flags & BLOCK_REQ_VOLATILE) {
+        req_flags |= BLOCK_REQ_NOFLUSH;
     }
     if (block_flags(device) & BLOCK_FAULT_SAFE) {
         most = block_max_sectors(device);
         while (count > 0) {
             uint32_t chunk = count > most ? most : count;
-            int rc = write ? device->write(device, lba, chunk, bytes)
-                           : device->read(device, lba, chunk, bytes);
+            int rc = cached  ? device->write_cached(device, lba, chunk, bytes)
+                     : write ? device->write(device, lba, chunk, bytes)
+                             : device->read(device, lba, chunk, bytes);
 
             if (rc != 0) {
                 return rc;

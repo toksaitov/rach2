@@ -906,7 +906,11 @@ static void jobs_sort(struct job *jobs, uint32_t n)
  * one area and on its device, in one request: each frame is copied into the
  * writer's buffer, encrypted when the area has a key, and the request copies
  * the buffer again into its own. The frames do not change meanwhile: no
- * entry maps them writable (swap.h). Sets each job's status.
+ * entry maps them writable (swap.h). The request is `BLOCK_REQ_VOLATILE`:
+ * swap's pages need not outlive a power loss, so no flush of the disk's cache
+ * follows it, as none follows Linux's swap writes, and a flush after each run
+ * held the writer to about 150 pages a second under QEMU's IDE disk. Sets
+ * each job's status.
  *
  * Each frame is mapped on this processor alone (`kmap_cpu`), with
  * interrupts off for its copy. A slot of `kmap_temp` may need a sweep,
@@ -932,7 +936,9 @@ static void write_run(struct job *jobs, uint32_t n)
         }
         kunmap_cpu(src, flags);
     }
-    rc = lba ? block_request(a->dev, 1, lba, n * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer) : -EIO;
+    rc = lba ? block_request_flags(a->dev, 1, lba, n * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer,
+                                   BLOCK_REQ_VOLATILE)
+             : -EIO;
     for (i = 0; i < n; i++) {
         jobs[i].status = rc;
     }
