@@ -120,6 +120,7 @@ void k_panic(const char *s)
 static char last_log[160];
 /* The frames the machine has free, which pressure_host.c answers with. */
 extern uint32_t host_free_frames;
+extern uint32_t host_total_frames;
 static char last_warn[160];
 /* The last record of the mount's check, which precedes a read-only reason. */
 static char last_check[160];
@@ -500,6 +501,28 @@ void mem_balance(void)
         pressure_reclaims++;
         kheap_host_pages_left = -1;
     }
+}
+
+/* A memory row's reclaim gives the free frames back at its first call, and
+ * counts the calls that did, or delivers SIGKILL to the waiting process. */
+static int room_grant, room_grants, room_kill;
+
+/** Reclaim toward the room the check's workspace needs: the balance's, and
+ * with `room_grant` set the free frames back once they ran out, or with
+ * `room_kill` set SIGKILL in the middle of the wait. */
+uint32_t mem_reclaim_room(size_t frames)
+{
+    (void)frames;
+    mem_balance();
+    if (room_kill) {
+        current_proc->sig_pending |= KSIG_BIT(SIGKILL);
+    }
+    if (room_grant && host_free_frames == 0) {
+        room_grants++;
+        host_free_frames = 1u << 20;
+        return 1;
+    }
+    return 0;
 }
 
 /** The service point, as the kernel's with interrupts on: the code under
@@ -7189,8 +7212,11 @@ static void entry_rows(void)
  *
  * - a consistent volume is checked, mounts writable, and is valid again
  *   at unmount;
- * - on a machine too short of memory for the check's workspace it mounts
- *   read-only unchecked, by name, and writes nothing;
+ * - on a machine short of memory the check waits for reclaim and then
+ *   mounts writable, and SIGKILL ends that wait and the mount with EINTR,
+ *   having written nothing;
+ * - on a machine too small for the check's workspace it mounts read-only
+ *   unchecked, by name, and writes nothing;
  * - a tree deeper than the check walks mounts read-only unchecked as well;
  * - wrong free counts are recounted from the bitmaps, not used, and
  *   written back;
@@ -7661,10 +7687,10 @@ static void stopped_memory_row(const char *img, long blk);
  * its bit. At a fault, /dir/big.bin's inode bit clear, the volume must mount
  * read-only and leave the bit clear, since it repairs nothing, until
  * `e2fsck -p` has repaired the volume, which then mounts writable unchecked.
- * On a machine too short of memory for the check, the volume without the
+ * On a machine too small for the check's workspace, the volume without the
  * fault must mount read-only unchecked and write nothing, and a remount
- * writable once the memory is back must check it, set the bit and make it
- * writable.
+ * writable on a machine that holds it must check it, set the bit and make
+ * it writable.
  */
 static void stopped_rows(void)
 {
@@ -7711,8 +7737,9 @@ static void stopped_rows(void)
 
 /**
  * The second row of `stopped_rows`: the dirty volume `img` whose block
- * `blk`, which /hello.txt names, has its bit clear, on a machine too short
- * of memory for the check.
+ * `blk`, which /hello.txt names, has its bit clear, on a machine too small
+ * for the check's workspace, of four frames, of which the check takes a
+ * quarter at most.
  */
 static void stopped_memory_row(const char *img, long blk)
 {
@@ -7727,13 +7754,13 @@ static void stopped_memory_row(const char *img, long blk)
     use_image(img, bytes);
     last_check[0] = 0;
     last_warn[0] = 0;
-    host_free_frames = 0;
+    host_total_frames = 4;
     rc = mount_rw();
-    host_free_frames = 1u << 20;
+    host_total_frames = 1u << 20;
     check(rc == 0 && (mnt.flags & VFS_MS_RDONLY) != 0 &&
-              strstr(last_check, "check: no memory for the") != 0 &&
+              strstr(last_check, "of workspace the volume needs is more than it may take") != 0 &&
               streq(last_warn, UNCHECKED_WARN),
-          "a dirty volume on a machine short of memory mounts read-only unchecked by name");
+          "a dirty volume on a machine too small for the check mounts read-only unchecked by name");
     if (rc != 0) {
         return;
     }
@@ -7746,7 +7773,7 @@ static void stopped_memory_row(const char *img, long blk)
     check_log[0] = 0;
     check(OPS->remount(&mnt, rw_flags, NULL) == 0 &&
               strstr(check_log, "check: 1 blocks named by files were free, marked used\n") != 0,
-          "and a remount writable with the memory back checks it and sets the bit");
+          "and a remount writable on a machine that holds the check checks it and sets the bit");
     mnt.flags = rw_flags;
     n = make_file(mnt.root, "new", &rc);
     check(n != 0, "and makes the mount write again");
@@ -8454,9 +8481,58 @@ static void orphan_named_row(const char *img, long blk, long ino, long links)
           "and filling the volume takes neither its inode nor its block");
 }
 
-/** A volume whose valid bit is clear: checked at a writable mount, mounted
- * read-only unchecked by name when memory is short, and marked valid again
- * only by an unmount that follows a clean check. */
+/** A dirty volume's check short of memory: it waits for reclaim and mounts
+ * writable once reclaim gives the room back, and fails with EINTR, writing
+ * nothing, when SIGKILL ends that wait. */
+static void dirty_memory_rows(const char *img)
+{
+    uint64_t bytes;
+    int rc, ok;
+
+    bytes = dirty_image(img, "");
+    snapshot(img, bytes);
+    use_image(img, bytes);
+    last_check[0] = 0;
+    check_log[0] = 0;
+    host_free_frames = 0;
+    room_kill = 1;
+    rc = mount_rw();
+    room_kill = 0;
+    current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
+    host_free_frames = 1u << 20;
+    ok = rc == -EINTR && strstr(check_log, "check: waiting for memory: ") &&
+         image_equals_snap(img, bytes);
+    if (!ok) {
+        printf("  mount %d, check: %s\n", rc, check_log);
+    }
+    check(ok, "a dirty volume's check that waits for memory ends at SIGKILL with EINTR, "
+              "nothing written");
+
+    use_image(img, bytes);
+    last_check[0] = 0;
+    check_log[0] = 0;
+    host_free_frames = 0;
+    room_grant = 1;
+    room_grants = 0;
+    rc = mount_rw();
+    room_grant = 0;
+    host_free_frames = 1u << 20;
+    ok = rc == 0 && (mnt.flags & VFS_MS_RDONLY) == 0 && room_grants == 1 &&
+         strstr(check_log, "check: waiting for memory: ") && streq(last_check, "check: clean");
+    if (!ok) {
+        printf("  mount %d, flags 0x%x, reclaims %d, check: %s\n", rc, (unsigned)mnt.flags,
+               room_grants, check_log);
+    }
+    check(ok, "a dirty volume on a machine short of memory waits for reclaim and mounts writable");
+    if (rc == 0) {
+        check(unmount_rw() == 0 && disk_state(img) == 1 && e2fsck_clean(img),
+              "and its unmount marks it valid again");
+    }
+}
+
+/** A volume whose valid bit is clear: checked at a writable mount, short of
+ * memory too (`dirty_memory_rows`), and marked valid again only by an
+ * unmount that follows a clean check. */
 static void dirty_rows(void)
 {
     const char *img = fix_path("dirty.ext2");
@@ -8476,26 +8552,7 @@ static void dirty_rows(void)
     check(rc == 0 && disk_state(img) == 1 && e2fsck_clean(img),
           "and its unmount marks it valid again");
 
-    bytes = dirty_image(img, "");
-    use_image(img, bytes);
-    last_check[0] = 0;
-    last_warn[0] = 0;
-    host_free_frames = 0;
-    rc = mount_rw();
-    host_free_frames = 1u << 20;
-    if (rc != 0 || (mnt.flags & VFS_MS_RDONLY) == 0 ||
-        !strstr(last_check, "check: no memory for the") || !streq(last_warn, UNCHECKED_WARN)) {
-        printf("  mount %d, flags 0x%x, check: %s, warn: %s\n", rc, (unsigned)mnt.flags, last_check,
-               last_warn);
-        check(0, "a dirty volume on a machine short of memory mounts read-only unchecked by name");
-    } else {
-        check(1, "a dirty volume on a machine short of memory mounts read-only unchecked by name");
-    }
-    if (rc == 0) {
-        check(unmount_rw() == 0 && disk_state(img) == 0,
-              "and its unmount leaves the valid bit clear for the next mount to check");
-    }
-
+    dirty_memory_rows(img);
     deep_row(img);
     stopped_rows();
 

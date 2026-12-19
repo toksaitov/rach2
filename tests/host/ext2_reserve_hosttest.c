@@ -313,6 +313,25 @@ void sched_service_point(void)
 void mem_balance(void)
 {}
 
+/** Reclaim gives nothing back: the model's memory never runs short. */
+uint32_t mem_reclaim_room(size_t frames)
+{
+    (void)frames;
+    return 0;
+}
+
+/** The machine's frames, 4 GiB of 4 KiB, which bound the check's workspace. */
+size_t frame_total_count(void)
+{
+    return 1u << 20;
+}
+
+/** The heap's region, 256 MiB, which bounds the check's workspace too. */
+uint32_t kheap_region_pages(void)
+{
+    return 65536;
+}
+
 /** Give another thread a turn: the model has only one. */
 void sched_give_way(void)
 {}
