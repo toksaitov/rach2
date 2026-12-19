@@ -101,7 +101,7 @@ As a host, the x86-64 kernel has Linux's KVM interface, so Debian's own QEMU sta
 
 ## Status and limitations
 
-Rach2 runs in QEMU and on one real machine, a Lenovo G50-70 laptop, which boots the x86-64 kernel by UEFI from a SATA disk. Programs run on up to 64 processors at once; most kernel code runs under one big lock, on one processor at a time, which every sleep and switch gives up. The network has IPv4 and IPv6, USB works only through xHCI controllers, and there is no swap. [`limits(7)`](man/man7/limits.7) lists the numeric limits.
+Rach2 runs in QEMU and on one real machine, a Lenovo G50-70 laptop, which boots the x86-64 kernel by UEFI from a SATA disk. Programs run on up to 64 processors at once; most kernel code runs under one big lock, on one processor at a time, which every sleep and switch gives up. The network has IPv4 and IPv6, and USB works only through xHCI controllers. [`limits(7)`](man/man7/limits.7) lists the numeric limits.
 
 Graphics support limits what hardware such a system can use. Rach2 has its own driver for Intel's Haswell graphics, the laptop's HD 4400. For the GPUs whose vendors will write no driver for it, and whose Linux drivers cannot be ported, Linux runs in a virtual machine as a driver service for those devices alone; Intel works both ways today, and NVIDIA and AMD are next.
 
