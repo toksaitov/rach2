@@ -97,6 +97,7 @@ static int32_t bkl_hold_nr = -1;     /* its entry's system call, -1 or BKL_NR_* 
  * lock. Each duration includes the entire uninterrupted hold. */
 static struct {
     uint64_t holds, cycles, span;
+    uint64_t steal; /* ns the hypervisor ran something else in the hold */
     const char *site, *longest;
     uint32_t vector;
     int32_t nr;
@@ -697,6 +698,7 @@ static void bkl_hold_end(struct percpu *cpu)
                 bkl_mem_max[kind].site = m->last;
                 bkl_mem_max[kind].longest = m->longest;
                 bkl_mem_max[kind].span = m->span;
+                bkl_mem_max[kind].steal = arch_steal_ns() - cpu->bkl_steal;
                 bkl_mem_max[kind].vector = cpu->bkl_vector;
                 bkl_mem_max[kind].nr = nr;
             }
@@ -934,6 +936,7 @@ void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
     stats->site = bkl_mem_max[kind].site;
     stats->longest = bkl_mem_max[kind].longest;
     stats->span_us = timer_cycles_us(bkl_mem_max[kind].span);
+    stats->steal_us = tick_div64(bkl_mem_max[kind].steal, 1000u, NULL);
     stats->vector = bkl_mem_max[kind].vector;
     stats->nr = stats->holds ? bkl_mem_max[kind].nr : -1;
 }
@@ -1875,6 +1878,7 @@ static void bkl_mark_hold(struct percpu *cpu)
         m->since = cpu->bkl_since;
         m->span = 0;
     }
+    cpu->bkl_steal = arch_steal_ns();
     cpu->bkl_vector = 0;
     cpu->bkl_nr = -1;
     cpu->bkl_ioctl = 0;

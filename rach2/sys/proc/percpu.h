@@ -110,6 +110,7 @@ struct percpu {
     int64_t tick_late_ns;               /* average delay of its tick's interrupt, ns */
     struct bkl_mem_hold bkl_mem[2];     /* reclaim and swap intervals in this hold */
     uint64_t bkl_since;                 /* cycle count when it last took the big lock */
+    uint64_t bkl_steal;                 /* its steal time then, ns (`arch_steal_ns`) */
     uint32_t bkl_vector;                /* the vector of the entry that holds it, or 0 */
     int32_t bkl_nr;                     /* its system call, -1 or BKL_NR_* (smp.h) */
     uint64_t bkl_waited;                /* cycles the hold under way waited for the lock */

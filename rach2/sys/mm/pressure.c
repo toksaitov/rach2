@@ -1381,7 +1381,7 @@ static int32_t mem_lock_show(void *data, char *buf, uint32_t cap)
     if (taken) {
         bkl_enter();
     }
-    rt_str(&t, "work holds max_us last_site longest_site span_us vector syscall\n");
+    rt_str(&t, "work holds max_us last_site longest_site span_us vector syscall steal_us\n");
     for (kind = 0; kind < 2; kind++) {
         bkl_mem_stats(kind, &stats);
         rt_str(&t, kind == BKL_MEM_RECLAIM ? "reclaim" : "swap");
@@ -1398,6 +1398,7 @@ static int32_t mem_lock_show(void *data, char *buf, uint32_t cap)
         } else {
             rt_dec(&t, (uint32_t)stats.nr);
         }
+        rt_dec(&t, stats.steal_us);
         rt_str(&t, "\n");
     }
     if (taken) {
