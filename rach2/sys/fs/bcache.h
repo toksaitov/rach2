@@ -168,6 +168,11 @@ struct bbuf *bcache_get(block_device_t *dev, uint64_t blk);
  */
 struct bbuf *bcache_get_blank(block_device_t *dev, uint64_t blk);
 
+/** Get a held buffer as `bcache_get`, or `bcache_get_blank` with `blank`
+ * set. In `*error`, 0, -ENOMEM when the cache has no buffer to give, or
+ * -EIO for a failed read or a block outside the device. */
+struct bbuf *bcache_get_status(block_device_t *dev, uint64_t blk, int blank, int *error);
+
 /** Let a held buffer go and wake whoever waits for it; it becomes the most
  * recently released. A buffer of a device that went while it was held is
  * dropped. Panics when the caller does not hold it. */

@@ -2689,7 +2689,7 @@ static uint32_t block_bytes(block_device_t *dev, uint64_t blk)
     return (uint32_t)left * BLOCK_SECTOR_SIZE;
 }
 
-static struct bbuf *get(block_device_t *dev, uint64_t blk, int blank, int *fresh);
+static struct bbuf *get(block_device_t *dev, uint64_t blk, int blank, int *fresh, int *error);
 static int fill_run(block_device_t *dev, uint64_t blk);
 static int fill_run_checked(block_device_t *dev, uint64_t blk);
 static int firsts_pending(const block_device_t *dev);
@@ -3210,14 +3210,36 @@ int bcache_wait_unheld_killable(block_device_t *dev, uint64_t blk)
     return wait_block_unheld(dev, blk, 1);
 }
 
+/** The pointer-only gets log an exhausted search as before. */
+static struct bbuf *get_legacy(block_device_t *dev, uint64_t blk, int blank, int *fresh)
+{
+    int error;
+    struct bbuf *b = get(dev, blk, blank, fresh, &error);
+
+    if (!b && error == -ENOMEM) {
+        klog(KLOG_WARN, "bcache", "get: no free buffer");
+    }
+    return b;
+}
+
 struct bbuf *bcache_get(block_device_t *dev, uint64_t blk)
 {
-    return get(dev, blk, 0, 0);
+    return get_legacy(dev, blk, 0, 0);
 }
 
 struct bbuf *bcache_get_blank(block_device_t *dev, uint64_t blk)
 {
-    return get(dev, blk, 1, 0);
+    return get_legacy(dev, blk, 1, 0);
+}
+
+struct bbuf *bcache_get_status(block_device_t *dev, uint64_t blk, int blank, int *error)
+{
+    struct bbuf *b = get(dev, blk, blank, 0, error);
+
+    if (b) {
+        *error = 0;
+    }
+    return b;
 }
 
 /**
@@ -3292,7 +3314,8 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
  * second one. Every buffer changes hands here, so here a discard mark left
  * by a device that went while the buffer was held is cleared. NULL for a
  * block past the device's end, a cache with no buffer to give, or a failed
- * read.
+ * read. On failure `*error` is -ENOMEM for a cache with no buffer to
+ * give, or -EIO for a failed or out-of-range read.
  *
  * A hit and a miss that finds a clean victim near the head of the release
  * order (`victim_clean`) take `cache_spin` alone, so a caller reads a cached
@@ -3310,13 +3333,14 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
  * fault taken with page faults off (`faulthandler_disabled`,
  * arch/x86/mm/fault.c:1270-1273).
  */
-static struct bbuf *get(block_device_t *dev, uint64_t blk, int blank, int *fresh)
+static struct bbuf *get(block_device_t *dev, uint64_t blk, int blank, int *fresh, int *error)
 {
     struct victim_search search = {0, 0, 0, 0, 0};
     struct bbuf *victim, *b;
     uint32_t flags;
     int wb = 0, filled = blank, more, grow;
 
+    *error = -EIO;
     if (fresh) {
         *fresh = 0;
     }
@@ -3372,7 +3396,7 @@ again:
         }
         if (!victim) {
             cache_unlock(flags);
-            klog(KLOG_WARN, "bcache", "get: no free buffer");
+            *error = -ENOMEM;
             goto done;
         }
         if (victim->dirty) {
@@ -3475,7 +3499,7 @@ static int fill_run(block_device_t *dev, uint64_t blk)
         if (bcache_cached(dev, blk + i)) {
             continue;
         }
-        b = get(dev, blk + i, 1, &fresh);
+        b = get_legacy(dev, blk + i, 1, &fresh);
         if (!b) {
             break;
         }

@@ -6,6 +6,8 @@
 
 #include "ext2_internal.h"
 #include "../lib/ksignal.h"
+#include "../lib/kirq.h"
+#include "../mm/pressure.h"
 
 /** Give back a write batch and every buffer page it holds; NULL is nothing. */
 void ext2_writeback_free(struct ext2_writeback *wb)
@@ -735,13 +737,17 @@ fail:
  * `write_error` set when it has none, and the failure recorded for each
  * description's next fsync and syncfs to report (`vfs_wb_err_set`). The
  * mount's flags and `write_error` are the VFS's, which the big lock keeps,
- * so it is taken for them. Returns `rc`.
+ * so it is taken for them. A memory refusal alone is returned without
+ * recording a failure. Returns `rc`.
  */
 int ext2_writeback_error(struct ext2_mount *em, int rc)
 {
     struct ext2_writeback *wb = em->wb;
     int big;
 
+    if (rc == -ENOMEM && !(em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED))) {
+        return rc;
+    }
     if (wb) {
         uint32_t flags = spin_lock_irqsave(&wb->lock);
 
@@ -752,6 +758,9 @@ int ext2_writeback_error(struct ext2_mount *em, int rc)
     }
     (void)ext2_state_change(em, EXT2_ERROR_FS, 0);
     big = ext2_big_enter();
+    if (!(em->mnt->flags & VFS_MS_RDONLY)) {
+        klog(KLOG_WARN, "ext2", "writeback: error %d: remounting read-only", -rc);
+    }
     em->mnt->flags |= VFS_MS_RDONLY;
     if (!em->mnt->write_error) {
         em->mnt->write_error = rc;
@@ -922,6 +931,42 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
     }
 }
 
+/** Take a buffer for a staged image, as Linux's __getblk_slow waits for
+ * memory. Keep the batch and the group's lock across a retry, and give
+ * reclaim and the holders of cache buffers a turn, with no buffer of this
+ * mount held. A failed or removed device terminates a refusal with EIO;
+ * with interrupts off the refusal is returned unchanged. A caller that
+ * is itself reclaiming does not enter reclaim again. */
+static struct bbuf *drain_buffer(struct ext2_mount *em, uint32_t block, int *rc)
+{
+    struct bbuf *b;
+
+    for (;;) {
+        b = bcache_get_status(em->dev, block, 1, rc);
+        if (b || *rc != -ENOMEM) {
+            return b;
+        }
+        if (em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) {
+            *rc = -EIO;
+            return 0;
+        }
+        if (!kirq_enabled()) {
+            return 0;
+        }
+        if (current_proc && !current_proc->reclaiming) {
+            int big = ext2_big_enter();
+
+            mem_balance();
+            ext2_big_exit(big);
+        }
+        sched_give_way();
+        if (em->dev->flags & (BLOCK_GONE | BLOCK_WRITE_FAILED)) {
+            *rc = -EIO;
+            return 0;
+        }
+    }
+}
+
 /**
  * Write the batch out, stage by stage, under `em->batch`, which the caller
  * holds and keeps: the inodes encoded into their table images, then each
@@ -946,8 +991,9 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
  * made the cache's room and waited out others' holds of the blocks
  * (`drain_enter`); so the lock waits on the disk only for what others took
  * meanwhile. Every EXT2_SERVICE_BLOCKS copies the drain offers the big lock,
- * with no buffer held: the point is the one where the next `bcache_get_blank`
- * may sleep, and `em->batch` keeps the batch while others run. A strict
+ * with no buffer held: the point is the one where the next `drain_buffer`
+ * may sleep, and `em->batch` keeps the batch while others run. A cache
+ * refusal waits for reclaim and retries the same image. A strict
  * mount holds the lock across its ordered writes, as its option asks: each
  * stage is synced and flushed before the next enters the cache, so that a
  * sync or an eviction can write only a stage whose dependencies are on the
@@ -1002,12 +1048,11 @@ static int drain_stages(struct ext2_mount *em, struct ext2_node **held, int *hel
                     goto fail;
                 }
             }
-            b = bcache_get_blank(em->dev, im->block);
+            b = drain_buffer(em, im->block, &rc);
             if (!b) {
                 if (g != em->groups) {
                     ext2_group_unlock(em, g);
                 }
-                rc = -EIO;
                 goto fail;
             }
             k_memcpy(b->data, im->data, BCACHE_BLOCK_BYTES);

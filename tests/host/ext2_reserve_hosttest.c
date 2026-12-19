@@ -41,6 +41,8 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
 #include "fs/posixacl.c"
 
 extern int memcmp(const void *a, const void *b, unsigned long size);
+extern int strcmp(const char *a, const char *b);
+
 extern int printf(const char *format, ...);
 extern void exit(int status);
 extern void free(void *ptr);
@@ -95,6 +97,7 @@ static int reserve_calls;
 static int dirty_level, unflushed_syncs, writebacks;
 static uint32_t reserve_n;
 static int events, reserve_at, blank_at;
+static int refused_blank, refusal_hits;
 static void (*fetch_hook)(void);
 
 /* A hook run once in place of the next sleep, which gives back the lock
@@ -306,6 +309,14 @@ int timer_cycles_agree(void)
 void sched_service_point(void)
 {}
 
+/** The next cache request can succeed, as after reclaim. */
+void mem_balance(void)
+{}
+
+/** Give another thread a turn: the model has only one. */
+void sched_give_way(void)
+{}
+
 /** Return 0: no row closes the mount, whose wait for its writers alone
  * reads the clock. */
 uint64_t tick_count(void)
@@ -511,10 +522,25 @@ struct bbuf *bcache_get(block_device_t *dev, uint64_t block)
  * a `bcache_reserve` is noted in `blank_at`. */
 struct bbuf *bcache_get_blank(block_device_t *dev, uint64_t block)
 {
+    if (refused_blank > 0) {
+        refused_blank--;
+        refusal_hits++;
+        return 0;
+    }
     if (reserve_at && !blank_at) {
         blank_at = ++events;
     }
     return bcache_get(dev, block);
+}
+
+/** Model resource refusals separately from a failed read or a bad block. */
+struct bbuf *bcache_get_status(block_device_t *dev, uint64_t block, int blank, int *error)
+{
+    struct bbuf *b;
+
+    b = blank ? bcache_get_blank(dev, block) : bcache_get(dev, block);
+    *error = b ? 0 : (block < TEST_BLOCKS ? -ENOMEM : -EIO);
+    return b;
 }
 
 /** Note the call and the buffers asked for; the model has every one. */
@@ -788,6 +814,7 @@ static void reset(uint32_t available)
     misses = reserve_calls = 0;
     reserve_n = 0;
     events = reserve_at = blank_at = 0;
+    refused_blank = refusal_hits = 0;
     fetch_hook = 0;
     k_memset(&mount, 0, sizeof(mount));
     k_memset(&batch, 0, sizeof(batch));
@@ -1073,6 +1100,28 @@ static void drain_reserve_row(void)
     check(ext2_writeback_drain(&volume) == 0 && reserve_calls == 1 && reserve_n == 4,
           "a drain reserves a buffer for each changed image");
     check(reserve_at != 0 && blank_at > reserve_at, "before its first copy");
+}
+
+/** A refused buffer during a drain must leave the mount writable and
+ * every accepted byte in the cache after the drain completes. */
+static void pressure_row(void)
+{
+    reset(20);
+    check(ext2_write(&mount, &file, payload, sizeof(payload), 0) == sizeof(payload),
+          "accept two pieces before the drain");
+    refused_blank = 3;
+    check(ext2_writeback_drain(&volume) == 0, "the drain succeeds after buffer refusals");
+    check(refusal_hits == 3 && !mount.write_error && !(mount.flags & VFS_MS_RDONLY) &&
+              !(volume.state & EXT2_ERROR_FS) && batch.count == 0,
+          "all refusals passed without a write error or a stopped mount");
+    check(ext2_read_data(&volume, &file, 0, result, sizeof(result), 0) == 0 &&
+              memcmp(result, payload, sizeof(result)) == 0,
+          "both pieces read back after the drain");
+    check(ext2_writeback_error(&volume, -ENOMEM) == -ENOMEM && !ext2_failed(&volume),
+          "an allocation refusal reported by a caller leaves the mount writable");
+    check(ext2_writeback_error(&volume, -EIO) == -EIO && ext2_failed(&volume) &&
+              (mount.flags & VFS_MS_RDONLY) && (volume.state & EXT2_ERROR_FS),
+          "a real write error still stops the mount");
 }
 
 /**
@@ -1418,8 +1467,12 @@ static void killed_rows(void)
 }
 
 /** Run the rows; 0 when every row passed. */
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--pressure-only") == 0) {
+        pressure_row();
+        return failures != 0;
+    }
     boundary_rows();
     existing_rows();
     reservation_rows();
@@ -1427,6 +1480,7 @@ int main(void)
     busy_rows();
     held_block_rows();
     drain_reserve_row();
+    pressure_row();
     balance_rows();
     overlap_punch_row();
     inode_rows();
