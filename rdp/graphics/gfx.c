@@ -917,7 +917,9 @@ static void sharpen_note(struct graphics *g, int pass, const struct rdp_encoded 
     uint64_t now = conn_now_ns();
 
     if (!pass || (out && out->changed)) {
-        if (g->change_ns && now - g->change_ns < SHARPEN_IDLE_MAX_NS) {
+        /* A pass between two changes ended the motion: the picture stood. */
+        if (g->change_ns && g->change_id + 1 == g->frame_id &&
+            now - g->change_ns < SHARPEN_IDLE_MAX_NS) {
             if (now - g->change_ns > g->motion_gap_ns)
                 g->motion_gap_ns = now - g->change_ns;
         } else {
@@ -933,7 +935,6 @@ static void sharpen_note(struct graphics *g, int pass, const struct rdp_encoded 
         }
         return;
     }
-    g->motion_gap_ns = 0;
     g->passes++;
     g->passes_sent++;
     if (!out || out->sharp || g->passes >= SHARPEN_PASSES)
