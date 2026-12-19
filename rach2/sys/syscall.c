@@ -3060,7 +3060,9 @@ long sys_vhangup(isr_params_t *params)
  * which answers -EIO, or -ENOTTY to TIOCSPGRP; FS_IOC_GETFLAGS and the other
  * file attribute requests (`fs_flags_ioctl`); FICLONE and FICLONERANGE
  * (`fs_clone_ioctl`); SIOCGSTAMP and SIOCGSTAMPNS on an Internet or packet
- * socket (`socket_gettstamp`); the interface requests of
+ * socket (`socket_gettstamp`), and the queue requests FIONREAD, TIOCOUTQ,
+ * SIOCOUTQNSD and SIOCATMARK on one (`socket_queue_ioctl`), as Linux's
+ * protocol ioctls come before the interfaces'; the interface requests of
  * `netif_ioctl` on a socket of any family, as on Linux, where glibc's
  * if_nametoindex uses an AF_UNIX one and a DHCP client sets the machine's
  * address; the termios and session requests of `tty_common_ioctl` on the
@@ -3140,6 +3142,9 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
         int handled;
         int32_t r = socket_gettstamp(entry->sock, request, arg, &handled);
 
+        if (!handled) {
+            r = socket_queue_ioctl(entry->sock, request, arg, &handled);
+        }
         if (handled) {
             return r;
         }

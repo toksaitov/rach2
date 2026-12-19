@@ -4566,6 +4566,62 @@ int32_t socket_gettstamp(const struct socket *sock, uint32_t request, uintptr_t 
     return copy_to_user((void __user *)arg, out, len) != 0 ? -EFAULT : 0;
 }
 
+/* The queue requests of a socket. FIONREAD is SIOCINQ and TIOCOUTQ is
+ * SIOCOUTQ, as Linux numbers them. */
+#define SOCK_FIONREAD    0x541Bu
+#define SOCK_TIOCOUTQ    0x5411u
+#define SOCK_SIOCATMARK  0x8905u
+#define SOCK_SIOCOUTQNSD 0x894Bu
+
+/**
+ * A stream's counts are TCP's (`tcp_queue_bytes`); no urgent data is ever
+ * held, so SIOCATMARK is 0. A datagram socket's SIOCINQ is the length of
+ * the datagram a receive would take next, as Linux's udp_ioctl and
+ * raw_ioctl give it, and its SIOCOUTQ is 0, since a send here has left the
+ * socket by the time it returns; SIOCATMARK and SIOCOUTQNSD are not a
+ * datagram socket's, as udp_ioctl does not answer them.
+ */
+int32_t socket_queue_ioctl(struct socket *sock, uint32_t request, uintptr_t arg, int *handled)
+{
+    uint32_t n = 0, flags;
+    int32_t rc = 0;
+    int v;
+
+    *handled = 0;
+    if (sock->family != AF_INET && sock->family != AF_INET6 && sock->family != AF_PACKET) {
+        return 0;
+    }
+    if (sock->type == SOCK_STREAM) {
+        switch (request) {
+        case SOCK_FIONREAD:
+            rc = tcp_queue_bytes(sock, TCP_QUEUE_IN, &n);
+            break;
+        case SOCK_TIOCOUTQ:
+            rc = tcp_queue_bytes(sock, TCP_QUEUE_OUT, &n);
+            break;
+        case SOCK_SIOCOUTQNSD:
+            rc = tcp_queue_bytes(sock, TCP_QUEUE_UNSENT, &n);
+            break;
+        case SOCK_SIOCATMARK:
+            break;
+        default:
+            return 0;
+        }
+    } else if (request == SOCK_FIONREAD) {
+        flags = net_lock();
+        n = sock->rq.head ? sock->rq.head->len : 0;
+        net_unlock(flags);
+    } else if (request != SOCK_TIOCOUTQ) {
+        return 0;
+    }
+    *handled = 1;
+    if (rc != 0) {
+        return rc;
+    }
+    v = n > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)n;
+    return copy_to_user((void __user *)arg, &v, sizeof(v)) != 0 ? -EFAULT : 0;
+}
+
 /**
  * Write the timestamp control message the socket `sock` asked for about the
  * datagram `info` describes, the time it was queued (`sock_tstamp_put`).

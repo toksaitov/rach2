@@ -477,6 +477,23 @@ TCPMTUPFail and TCPMTUPSuccess.
 .Pa /proc/net/snmp
 counts the segments and the connections ended; see
 .Xr proc 5 .
+.Ss Queues
+.Xr ioctl 2
+reads a connection's queues as on Linux:
+.Dv FIONREAD ,
+or
+.Dv SIOCINQ ,
+the unread bytes received in order;
+.Dv TIOCOUTQ ,
+or
+.Dv SIOCOUTQ ,
+the bytes written and not yet acknowledged;
+.Dv SIOCOUTQNSD ,
+those not yet sent; and
+.Dv SIOCATMARK ,
+always 0, since no urgent data is kept.
+A listening socket fails them with
+.Er EINVAL .
 .Ss Errors
 .Xr setsockopt 2
 fails with
@@ -499,6 +516,7 @@ acknowledgement, as when its local address is gone.
 .Xr accept 2 ,
 .Xr connect 2 ,
 .Xr getsockopt 2 ,
+.Xr ioctl 2 ,
 .Xr listen 2 ,
 .Xr setsockopt 2 ,
 .Xr socket 2 ,

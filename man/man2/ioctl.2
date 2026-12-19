@@ -1037,6 +1037,39 @@ fail with
 .Er ENOPKG ,
 as Linux's do when neither module is in its kernel: there are no
 bridges or VLANs.
+.Ss Socket queues
+On an AF_INET, AF_INET6 or packet socket each of these writes an
+.Vt int
+count through
+.Fa arg ,
+as Linux's TCP and UDP answer them.
+.Bl -tag -width SIOCOUTQNSD
+.It Dv FIONREAD , SIOCINQ
+The bytes a read would take now: on a TCP socket the unread bytes
+received in order, on a datagram socket the length of the datagram a
+receive would take next, 0 with none.
+Java's
+.Fn available
+and .NET's
+.Va Socket.Available
+are this request.
+.It Dv TIOCOUTQ , SIOCOUTQ
+On a TCP socket the bytes written and not yet acknowledged by the peer;
+on a datagram socket 0, since a send has left the socket by the time it
+returns.
+.It Dv SIOCOUTQNSD
+On a TCP socket the bytes written and not yet sent.
+.It Dv SIOCATMARK
+On a TCP socket whether the next byte to read is urgent data: always 0,
+since none is kept.
+.El
+.Pp
+The TCP counts are 0 for a socket with no connection or one in its
+handshake; a connection that has ended counts its unread bytes alone; and
+a FIN that a shutdown or close queued counts as one byte until it is
+acknowledged, or sent, as Linux counts it.
+A listening socket fails them with
+.Er EINVAL .
 .Ss Socket timestamps
 .Bl -tag -width SIOCGSTAMPNS_NEW
 .It Dv SIOCGSTAMP , SIOCGSTAMPNS
@@ -1112,8 +1145,9 @@ group posted
 .Dv SIGTTOU .
 .It Bq Er EINVAL
 The flush selector is outside 0 through 2, the foreground group ID
-is not positive, or an interface address, mask, broadcast address, or
-gateway is invalid.
+is not positive, an interface address, mask, broadcast address, or
+gateway is invalid, or a socket queue request was made on a listening
+socket.
 Adding a default route with gateway zero is invalid.
 The audio driver refused the arguments of
 .Dv AUDIO_START :

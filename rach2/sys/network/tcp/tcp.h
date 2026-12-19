@@ -801,6 +801,24 @@ void tcp_forget_queued(struct socket *sock);
  * in ESTABLISHED or a later state, the closing states included. */
 int tcp_is_connected(struct socket *sock);
 
+/* What `tcp_queue_bytes` counts. */
+#define TCP_QUEUE_IN     0 /* bytes a read would take now: SIOCINQ */
+#define TCP_QUEUE_OUT    1 /* bytes the peer has not acknowledged: SIOCOUTQ */
+#define TCP_QUEUE_UNSENT 2 /* bytes not yet sent: SIOCOUTQNSD */
+
+/**
+ * The bytes of the stream socket `sock` that `which`, a TCP_QUEUE_* value,
+ * counts, as Linux's tcp_ioctl answers SIOCINQ, SIOCOUTQ and SIOCOUTQNSD:
+ * the unread bytes of the receive ring; the bytes written and not yet
+ * acknowledged; or those not yet sent; the last two count a FIN that a
+ * shutdown or a close queued, as Linux's write_seq does, until it is
+ * acknowledged or sent. A connection in its handshake and a socket with
+ * no connection count 0, and one whose connection has ended counts only
+ * the bytes still unread. Stores the count in `*out` and returns 0, or
+ * returns -EINVAL for a listener. Takes `net_lock` itself.
+ */
+int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out);
+
 /**
  * After a read that took bytes from the ring, send a held acknowledgement
  * that the read makes due, or announce a receive window that reopened.
