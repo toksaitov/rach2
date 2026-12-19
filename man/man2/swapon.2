@@ -1,4 +1,4 @@
-.Dd December 19, 2026
+.Dd December 20, 2026
 .Dt SWAPON 2
 .Os
 .Sh NAME
@@ -16,7 +16,7 @@
 adds the swap area at
 .Fa path ,
 a block device or a regular file that
-.Xr mkswap 8
+.Xr mkswap 1
 has given Linux's swap header: the signature
 .Ql SWAPSPACE2
 in the last ten bytes of the first page, and from byte 1024 version 1, the
@@ -28,7 +28,7 @@ is refused.
 The ordinary kernel takes no raw write to a disk node, as
 .Xr disk 4
 says, so
-.Xr mkswap 8
+.Xr mkswap 1
 prepares a partition on the recovery kernel or on another machine; a swap
 file is prepared in place.
 A block device must be a partition or a whole disk whose sectors no mount
@@ -81,8 +81,24 @@ is mapped read-only and copied on a write.
 A slot that cannot be read gives the faulting process
 .Dv SIGBUS ;
 the page is never replaced by zeros.
-Shared anonymous memory, tmpfs and memfd files, System V segments, locked
-regions and pages a device has pinned stay in memory.
+.Pp
+The pages of shared anonymous memory, of regular tmpfs files and memfds,
+and of System V segments go to swap the same way, whether a process maps
+them or not, and come back on the next
+.Xr read 2 ,
+.Xr write 2
+or fault; a tmpfs mounted with
+.Ql noswap
+.Pq Xr tmpfs 5 ,
+a segment that
+.Dv SHM_LOCK
+locked
+.Pq Xr shmget 2 ,
+and
+.Xr memfd_secret 2
+keep theirs.
+Locked regions, pages a device has pinned, huge pages and the memory of
+drivers and GPU objects stay in memory.
 .Pp
 Before a page is written to its slot it goes to zswap, a pool of
 compressed pages in memory, as on Linux: the pool compresses it with LZ4
@@ -183,7 +199,7 @@ The manual check
 run from the debug shell of a QEMU machine of 128 MiB as
 .Ql exec /musl/swapmusl /dev/disk0 /dev/disk1
 with a disk that
-.Xr mkswap 8
+.Xr mkswap 1
 has prepared and a second that holds an ext2 volume of 4 KiB blocks, fills
 more memory than the machine has with distinct patterns, through a fork
 and its copies, on the partition and then on a swap file it makes on the
@@ -197,7 +213,7 @@ The manual check
 run as
 .Ql exec /musl/swapoffmusl /dev/disk0
 on a machine of 128 MiB with a disk of 96 MiB that
-.Xr mkswap 8
+.Xr mkswap 1
 has prepared, checks that a
 .Fn swapoff
 with no room fails with
@@ -233,7 +249,7 @@ run from the debug shell of a QEMU machine of 128 MiB booted with
 as
 .Ql exec /musl/swapiomusl /dev/disk0p1
 with a partition of 4 MiB that
-.Xr mkswap 8
+.Xr mkswap 1
 has prepared, drives the lag device's control file
 .Pa /sys/kernel/debug/block/lag
 .Pq Xr debugfs 5 :
@@ -250,7 +266,7 @@ The manual check
 run as
 .Ql exec /musl/zswapmusl /dev/disk0
 on a machine of 128 MiB with a disk of 512 MiB that
-.Xr mkswap 8
+.Xr mkswap 1
 has prepared, on one processor and on two, lowers
 .Pa max_pool_percent
 to 8 and pushes pages of one word, text, half text and random through the
