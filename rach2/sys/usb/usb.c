@@ -266,6 +266,35 @@ static void pump_note(uint32_t held)
     }
 }
 
+#ifndef RACH2_HOSTTEST
+/* The USB thread, kusbd, and the queue it sleeps on until an interrupt
+ * leaves it work; NULL until init's first exec starts it. */
+static process_t *usb_thread;
+static wait_queue_t usb_wq;
+
+/* The thread's priority under SCHED_FIFO: that of Linux's interrupt
+ * threads (`sched_set_fifo`, kernel/sched/syscalls.c). */
+#define USB_THREAD_PRIORITY 50
+#endif
+
+/* How long the timer's pump leaves the drain an interrupt noted to the USB
+ * thread, in microseconds: above the thread's slowest wake seen, 1.5 ms on
+ * a path QEMU had not yet translated, and below a delay a user notices. */
+#define USB_NOTE_GRACE_US 10000u
+
+/** The grace the timer's pump gives the USB thread for a drain an interrupt
+ * noted (`xhci_drain_timer`): `USB_NOTE_GRACE_US` once the thread runs, and
+ * none before init's first exec starts it, or in the host test, which has
+ * none. */
+static uint32_t thread_grace(void)
+{
+#ifndef RACH2_HOSTTEST
+    return usb_thread ? USB_NOTE_GRACE_US : 0;
+#else
+    return 0;
+#endif
+}
+
 /**
  * The timer's pump: advance every controller's clock, drain its event ring
  * and step the devices, under the big lock, which the boot processor's tick
@@ -278,9 +307,14 @@ static void pump_note(uint32_t held)
  * the flag says so once, since one that does it does it every tick.
  *
  * Every controller is advanced and drained in each pass, so a machine with
- * two keeps both moving. A drain that follows an interrupt's acknowledgement
- * (`xhci_drain`) takes the events that interrupt was raised for, before the
- * USB thread it woke has run.
+ * two keeps both moving. While the USB thread runs, the pump leaves it the
+ * drain an interrupt's acknowledgement waits for, for a grace
+ * (`xhci_drain_timer`), so that the pass the interrupt asked for delivers
+ * its events: a pump that took them first left that pass to find nothing
+ * between a keystroke's delivery and its reader's dispatch. Past the grace,
+ * and before the thread starts, the pump takes that drain itself, since the
+ * thread does not run under the debug shell, with the scheduler off, or
+ * while a suspend to idle holds it, when a key must still wake the machine.
  *
  * After a drain that took events, `pump_saw_pending` records whether an
  * interrupt for this stack was raised for them: one acknowledged whose
@@ -311,7 +345,8 @@ static int usb_pump(uint32_t elapsed_ms)
         int took, one;
 
         xhci_advance(hc, elapsed_ms);
-        took = xhci_drain(hc, &one);
+        one = 0;
+        took = xhci_drain_timer(hc, start, thread_grace(), &one);
         if (took > 0) {
             taken += took;
         }
@@ -357,17 +392,6 @@ static int interrupt_pending(void)
     return 0;
 }
 
-#ifndef RACH2_HOSTTEST
-/* The USB thread, kusbd, and the queue it sleeps on until an interrupt
- * leaves it work; NULL until init's first exec starts it. */
-static process_t *usb_thread;
-static wait_queue_t usb_wq;
-
-/* The thread's priority under SCHED_FIFO: that of Linux's interrupt
- * threads (`sched_set_fifo`, kernel/sched/syscalls.c). */
-#define USB_THREAD_PRIORITY 50
-#endif
-
 /**
  * The controllers' interrupt, as a message or on its line, which runs
  * without the big lock (ISR_UNLOCKED): acknowledge each controller's, which
@@ -396,7 +420,7 @@ static void usb_msi_handler(isr_params_t *params)
 
     (void)params;
     for (n = 0; n < xhci_controllers(); n++) {
-        (void)xhci_interrupt_note(xhci_controller(n));
+        (void)xhci_interrupt_note(xhci_controller(n), now);
     }
     flags = spin_lock_irqsave(&usb_lock);
     count = ++usb_messages;
@@ -440,13 +464,23 @@ static int usb_work_waiting(void *arg)
  * with interrupts off, as the timer's pump does, and both run under the big
  * lock, which keeps the core's state, so they never run at once. No clock
  * is advanced: the timer's pump does that.
+ *
+ * Interrupts go off before the drain, which runs with them off under each
+ * controller's lock anyway: a tick that fell due during the drain would
+ * otherwise run at the lock's release, and its pump would step what this
+ * drain queued and deliver a keystroke under its own figures. The pass
+ * returns with them off, so that the thread goes to sleep and a reader the
+ * step woke is switched in before an interrupt that fell due meanwhile,
+ * such as the timer's, runs, as the switch at an interrupt's exit came
+ * first when the interrupt made the step.
  */
 static void usb_serve(uint32_t entry)
 {
-    uint32_t flags, drained, got, end;
+    uint32_t drained, got, end;
     int taken = 0;
     int n;
 
+    arch_irq_disable();
     for (n = 0; n < xhci_controllers(); n++) {
         int took = xhci_drain(xhci_controller(n), NULL);
 
@@ -455,7 +489,6 @@ static void usb_serve(uint32_t entry)
         }
     }
     drained = timer_now_us();
-    flags = kirq_save();
     bkl_enter();
     got = timer_now_us();
     usb_stamp_pump(entry, taken > 0 ? drained : 0, 1, taken > 0);
@@ -473,7 +506,6 @@ static void usb_serve(uint32_t entry)
         pump_delay_max = end - entry;
     }
     bkl_exit();
-    kirq_restore(flags);
 }
 
 /**
@@ -484,6 +516,10 @@ static void usb_serve(uint32_t entry)
  * big lock it starts with and takes it only for each pass's step. As a
  * kernel thread it takes the switch the tick asked for at the service point
  * after each pass (`sched_service_point`).
+ *
+ * From a pass's drain to the switch of its sleep interrupts stay off
+ * (`usb_serve`); the wait files the thread and switches with them off, and
+ * they go on again when it returns.
  */
 static void usb_thread_main(void)
 {
@@ -493,6 +529,7 @@ static void usb_thread_main(void)
         uint32_t flags, entry;
 
         (void)wq_wait_event_idle(&usb_wq, usb_work_waiting, NULL);
+        arch_irq_enable();
         flags = spin_lock_irqsave(&usb_lock);
         entry = work_entry;
         usb_work = 0;
