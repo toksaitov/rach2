@@ -29,7 +29,9 @@
 # editor's OpenGL, which is GLX, runs on that GPU. The editor gets the
 # environment a session of the system gives every program, /etc/set-environment
 # and /etc/rach2/session.d, which hold nix-ld's variables, a runtime directory
-# and a D-Bus of its own, and none of the account's sessions. It is started as
+# and a D-Bus of its own, and none of the account's sessions. Its sound goes
+# to a null sink of a PulseAudio of its own, as a remote session's does, so
+# that nothing reaches the speakers. It is started as
 # `EDITOR -projectPath PROJECT -logFile OUT/Editor.log`, so that the account's
 # own Editor.log and Editor-prev.log stay as they are; the home and the project
 # are written only by Unity itself.
@@ -39,8 +41,8 @@
 # name the renderer; `licence.txt`, its lines on the licence and sign-in;
 # `nodes.txt`, the files under /dev/dri that labwc, Xwayland and the editor
 # hold, read a minute into the run and at its end; `shot-N.png` and
-# `shot-end.png`; `labwc.log`; `kernel.log`, the kernel's lines of the run;
-# and `status`. OUT is the account's.
+# `shot-end.png`; `labwc.log`; `pulse.log`; `kernel.log`, the kernel's lines
+# of the run; and `status`. OUT is the account's.
 #
 # A new remote session of the account, one that loginctl lists as remote and
 # that was not there at the start, is its owner connecting: the run is stopped
@@ -54,6 +56,7 @@
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
 work=''
 desktop=''
+pulse=''
 
 fail()
 {
@@ -96,6 +99,10 @@ cleanup()
     fi
     [ -z "$desktop" ] || kill "$desktop" 2> /dev/null
     [ -z "${editordir:-}" ] || sweep "$editordir/"
+    if [ -n "$pulse" ]; then
+        kill "$pulse" 2> /dev/null
+        wait "$pulse" 2> /dev/null
+    fi
     [ -z "${hub_up:-}" ] || sweep '/usr/lib/unityhub/unityhub'
     [ -z "$work" ] || rm -rf "$work"
 }
@@ -206,15 +213,34 @@ before=$(remote_sessions)
 mkdir "$out" || exit 1
 out=$(cd "$out" && pwd)
 work=$(mktemp -d /run/rach2-unity.XXXXXX) || exit 1
-mkdir -m 0700 "$work/config" "$work/run"
+mkdir -m 0700 "$work/config" "$work/run" "$work/pa"
 chown -R "$account:" "$work" "$out" || fail "the scratch directory could not be given to $account"
 kernel_lines=$(dmesg | wc -l)
+
+# The sound server, the PulseAudio the remote desktop runs, with a null sink.
+pa=$(ls /nix/store/*-pulseaudio-*/bin/pulseaudio 2> /dev/null | head -n 1)
+[ -n "$pa" ] || fail "no PulseAudio in the store for a null sink, and the editor could play aloud"
+printf '%s\n' "load-module module-native-protocol-unix socket=$work/sound" \
+    'load-module module-null-sink sink_name=editor rate=48000 channels=2' \
+    'set-default-sink editor' > "$work/pulse.pa"
+chown "$account:" "$work/pulse.pa"
+runuser -u "$account" -- env -i HOME="$work/pa" XDG_RUNTIME_DIR="$work/pa" \
+    "$pa" -nF "$work/pulse.pa" --daemonize=no --use-pid-file=no \
+    --exit-idle-time=-1 > "$out/pulse.log" 2>&1 &
+pulse=$!
+i=0
+until [ -S "$work/sound" ]; do
+    i=$((i + 1))
+    [ $i -lt 100 ] && kill -0 "$pulse" 2> /dev/null || fail "the null sink did not start: $(tail -n 1 "$out/pulse.log")"
+    sleep 0.1
+done
 
 # The editor's command, with the session's environment, in a file that the
 # desktop runs in a process group of its own, so that all of it can be stopped.
 {
     echo "echo \$\$ > $(quote "$work/editor.pid")"
     echo "export XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache")"
+    echo "export PULSE_SERVER=unix:$work/sound"
     [ -z "$environment" ] || echo "$environment"
     printf 'exec %s -projectPath %s -logFile %s\n' "$(quote "$editor")" "$(quote "$project")" \
         "$(quote "$out/Editor.log")"
@@ -246,7 +272,8 @@ else
 fi
 timeout -k 5 60 glxinfo -B > '$out/glxinfo.txt' 2>&1
 if [ -n '$hub_up' ]; then
-    XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache") unityhub > '$out/hub.log' 2>&1 &
+    PULSE_SERVER=unix:$work/sound XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache") \\
+        unityhub > '$out/hub.log' 2>&1 &
     sleep 30
 fi
 begin=\$(date +%s)
