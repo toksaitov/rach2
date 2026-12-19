@@ -17,7 +17,8 @@
 #   leave             leave.sh --now on Debian: end state, rtcwake
 #   restore           from Rach2: put p1 back as arm found it and check it
 #   rehearse-up | rehearse-down   the rehearsal guest
-# REHEARSE=1 points push, run, sh and fetch at the rehearsal guest.
+# REHEARSE=1 points push, run, sh and fetch at the rehearsal guest. CARD, #2560
+# unless given, is the card the Lenovo's lock names.
 set -eu
 D=$(cd "$(dirname "$0")" && pwd)
 T=$(cd "$D/../../.." && pwd)
@@ -27,6 +28,7 @@ K2=$M/build/flow/coordinator/graphics-research/run2
 C=$M/build/cache/80-2
 OUTDIR=$M/build/runs/80-2
 LOCK="sh $T/tools/flow/lenovo_lock.sh"
+CARD=${CARD:-#2560}
 HOST=192.168.0.106
 SSHO="-i $KEY -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15"
 rssh() { /usr/bin/ssh -o StrictHostKeyChecking=yes $SSHO -o UserKnownHostsFile=$K2/lenovo-known root@$HOST "$@"; }
@@ -65,12 +67,13 @@ grubmods() {
 case ${1:-} in
 grubmods) grubmods ;;
 lock)
-	$LOCK take '#2560'; say "lock taken for 2560" ;;
-unlock) $LOCK free '#2560'; say "lock given back" ;;
+	$LOCK take "$CARD" && say "lock taken for $CARD" ;;
+unlock) $LOCK free "$CARD" && say "lock given back" ;;
 arm)
-	[ "${REHEARSE:-0}" != 1 ] && $LOCK take '#2560' || exit 1
+	[ "${REHEARSE:-0}" != 1 ] && $LOCK take "$CARD" || exit 1
 	grubmods
-	rssh 'cat /etc/rach2/release; bootctl status' > "$C/rach2-before.txt"
+	rssh 'cat /etc/rach2/release; if command -v rach2-bootctl > /dev/null; then rach2-bootctl status; else bootctl status; fi' \
+	    > "$C/rach2-before.txt"
 	cat "$C/rach2-before.txt"
 	stage_cmd=$(cat <<'REMOTE'
 set -eu
@@ -121,7 +124,7 @@ fetch)
 	;;
 leave) tssh 'sh /root/ref80/leave.sh --now' ;;
 restore)
-	[ "${REHEARSE:-0}" != 1 ] && $LOCK take '#2560' || exit 1
+	[ "${REHEARSE:-0}" != 1 ] && $LOCK take "$CARD" || exit 1
 	if ! rssh 'sh -s restore' < "$D/bootpart.sh" > "$C/restore.txt"; then
 	    cat "$C/restore.txt" >&2
 	    exit 1
@@ -134,5 +137,5 @@ restore)
 	;;
 rehearse-up) sh $D/rehearse.sh up ;;
 rehearse-down) sh $D/rehearse.sh down ;;
-*) sed -n '2,22p' "$0" >&2; exit 1 ;;
+*) sed -n '2,23p' "$0" >&2; exit 1 ;;
 esac
