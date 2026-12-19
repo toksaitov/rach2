@@ -60,9 +60,11 @@
 # removes DIR. A case that finds a new session of the owner, at the machine
 # or remote, stops at once and exits 3, and case 1 stops at a window that asks
 # for a sign-in, a password or a licence and exits 4; every other end exits
-# 0, the verdict being in the last line. Each case removes its own scratch on
-# every exit path. A case that finds DIR's file system read-only fails, and
-# one that finds it so at the start runs nothing.
+# 0, the verdict being in the last line. A case whose SSH session ends, as
+# when the connection is lost, stops within 5 s, and clean stops a case that
+# still runs. Each case removes its own scratch on every exit path. A case
+# that finds DIR's file system read-only fails, and one that finds it so at
+# the start runs nothing.
 
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
@@ -154,16 +156,18 @@ case_name=''
 finish()
 {
     rc=$?
-    trap - EXIT HUP INT TERM
+    trap - EXIT HUP INT PIPE TERM
     for p in $kids; do kill -TERM "$p" 2> /dev/null; done
     for p in $kids; do wait "$p" 2> /dev/null; done
     for m in $mounts; do umount "$m" 2> /dev/null || umount -l "$m" 2> /dev/null; done
+    [ "$(cat "$DIR/case.pid" 2> /dev/null)" != $$ ] || rm -f "$DIR/case.pid"
     [ ! -f "$DIR/owner" ] || rc=3
     exit "$rc"
 }
 trap finish EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
+trap 'exit 141' PIPE
 trap 'exit 143' TERM
 
 # bg COMMAND...: start COMMAND in the background and keep its pid in kids;
@@ -197,15 +201,23 @@ owner_sessions()
         done
 }
 
-# watch_owner: every 5 s, look for a session of the owner that setup did not
-# see; on one, write DIR/owner and end this case.
-watch_owner()
+# watch: every 5 s, look for a session of the owner that setup did not see,
+# and see that the case's parent, the SSH session that started it, is still
+# there. On a session of the owner, write DIR/owner and end this case; on a
+# lost parent, end the run's memload processes and this case, so that no case
+# goes on after its connection ends.
+watch()
 {
-    [ -n "${OWNER_UID-}" ] || return 0
-    main=$$
+    main=$$ parent=$PPID
     (
         while :; do
             sleep 5
+            if ! kill -0 "$parent" 2> /dev/null; then
+                pkill -TERM -f "^$ML " 2> /dev/null
+                kill -TERM "$main"
+                exit 0
+            fi
+            [ -n "${OWNER_UID-}" ] || continue
             for s in $(owner_sessions); do
                 case " $OWNER_SESSIONS " in *" $s "*) continue ;; esac
                 echo "$s" > "$DIR/owner"
@@ -244,7 +256,8 @@ begin()
     bg "$ML" kmsg "$KMSG"
     sleep 1
     echo "memaccept: case $case_n: begin" > /dev/kmsg
-    watch_owner
+    echo $$ > "$DIR/case.pid"
+    watch
     say "case $case_n $case_name: begin at $(date '+%Y-%m-%d %H:%M:%S %z')"
 }
 
@@ -853,6 +866,23 @@ do_clean()
     if [ -f "$DIR/clock.pid" ]; then
         p=$(cat "$DIR/clock.pid")
         pkill -TERM -s "$p" 2> /dev/null || kill -TERM "$p" 2> /dev/null
+    fi
+    # A case whose connection was lost may still run; it ends its own
+    # processes and mounts on TERM, once the memload it waits on is gone.
+    p=$(cat "$DIR/case.pid" 2> /dev/null)
+    if [ -n "$p" ] && grep -q target.sh "/proc/$p/cmdline" 2> /dev/null; then
+        kill -TERM "$p" 2> /dev/null
+        pkill -TERM -f "^$ML " 2> /dev/null
+        _n=0
+        while kill -0 "$p" 2> /dev/null && [ $_n -lt 60 ]; do
+            sleep 1
+            _n=$((_n + 1))
+        done
+        if kill -0 "$p" 2> /dev/null; then
+            say "clean: the case at pid $p, still running, did not end in 60 s"
+        else
+            say "clean: the case at pid $p was still running; it ended in $_n s"
+        fi
     fi
     pkill -TERM -f "^$ML " 2> /dev/null
     if [ -f "$DIR/enrolled" ]; then

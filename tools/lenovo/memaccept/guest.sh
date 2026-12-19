@@ -6,6 +6,7 @@
 #
 #   sh guest.sh up DIR [MEMORY [SWAP [PORT [CPUS]]]]
 #   sh guest.sh reboot DIR
+#   sh guest.sh check DIR
 #   sh guest.sh down DIR
 #
 # up makes DIR, which must not exist, writes DIR/disk.img, boots the guest
@@ -15,8 +16,10 @@
 # starts dropbear, since os-real's init runs no SSH server, mounts /data,
 # turns the swap area on, and returns with the guest running; its console
 # goes to DIR/console.log. reboot powers it off and boots it again on the
-# same disk, as case 4's last part needs. down powers the guest off and
-# removes DIR. Build the kernel and the image first with
+# same disk, as case 4's last part needs. check powers it off and checks
+# /data's volume with `e2fsck -fn`, changing nothing, and exits with
+# e2fsck's status; DIR stays. down powers the guest off and removes DIR.
+# Build the kernel and the image first with
 # `make ARCH=x86_64 os-real-image`, or ARCH=i686 for that architecture;
 # KERNEL names another kernel to boot with the tree's image.
 # Under KVM the guest's processor is the host's with an invariant TSC, which
@@ -36,6 +39,7 @@ usage()
 {
     echo 'usage: guest.sh up DIR [MEMORY [SWAP [PORT [CPUS]]]]' >&2
     echo '       guest.sh reboot DIR' >&2
+    echo '       guest.sh check DIR' >&2
     echo '       guest.sh down DIR' >&2
     exit 2
 }
@@ -143,6 +147,15 @@ case $cmd in
         [ $# -eq 2 ] && [ -f "$dir/config" ] || usage
         stop
         boot
+        ;;
+    check)
+        [ $# -eq 2 ] && [ -f "$dir/disk.img" ] || usage
+        stop
+        # shellcheck source=SCRIPTDIR/../../setup/e2fsprogs_path.sh
+        . "$T/tools/setup/e2fsprogs_path.sh"
+        # e2fsck takes io options after a question mark: the partition's
+        # offset in the disk.
+        e2fsck -fn "$dir/disk.img?offset=1048576"
         ;;
     up)
         [ $# -le 6 ] || usage

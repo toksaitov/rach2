@@ -29,7 +29,7 @@ HOST is the Lenovo's address on the LAN; the chat's tunnel on port 3391 and tail
 
 Nobody types anything during the run. It asks for no password, licence or key, opens the owner's projects only to read them as the programs do, creates nothing outside its directory under `/data/trial`, and stops at once when the owner connects to the machine, at the machine or remotely, or when a program shows a window that asks for a sign-in, a password, a licence or terms. Its directory is removed on every exit path; `OUT/target` keeps a copy.
 
-Off the Lenovo, `guest.sh` gives cases 2 to 5 a QEMU guest of the tree's kernel, or of the kernel `KERNEL` names, and os-real's image, with a 1 GiB ext2 volume at `/data` and a swap partition, here of 1 GiB in a guest of 1 GiB; `reboot` boots the guest again on the same disk for case 4's last part:
+Off the Lenovo, `guest.sh` gives cases 2 to 5 a QEMU guest of the tree's kernel, or of the kernel `KERNEL` names, and os-real's image, with a 1 GiB ext2 volume at `/data` and a swap partition, here of 1 GiB in a guest of 1 GiB; `reboot` boots the guest again on the same disk for case 4's last part, and `check` powers it off and checks the volume with `e2fsck -fn`:
 
     make ARCH=x86_64 os-real-image
     sh tools/lenovo/memaccept/guest.sh up build/tmp/guest 1024 1024
@@ -38,9 +38,10 @@ Off the Lenovo, `guest.sh` gives cases 2 to 5 a QEMU guest of the tree's kernel,
     sh tools/lenovo/memaccept/guest.sh reboot build/tmp/guest
     sh tools/lenovo/memaccept/accept.sh after -p 2222 \
         -k krffs/rach2_demo_ed25519 build/tmp/memaccept 127.0.0.1
+    sh tools/lenovo/memaccept/guest.sh check build/tmp/guest
     sh tools/lenovo/memaccept/guest.sh down build/tmp/guest
 
-QEMU's user network passes no ping and os-real has no remote desktop, hence `-x ping,rdp`; it has no desktop either, so case 1 cannot run there. The run takes about 25 minutes, most of it case 3's exhaustion, which swaps out at a few MiB a second in the guest.
+`ARCH=i686` before `guest.sh` boots the i686 build. QEMU's user network passes no ping and os-real has no remote desktop, hence `-x ping,rdp`; it has no desktop either, so case 1 cannot run there. The run takes about 25 minutes, most of it case 3's exhaustion, which swaps out at a few MiB a second in the guest.
 
 ## Results
 
@@ -53,9 +54,20 @@ The proof off the Lenovo ran on 19 December 2026 on the testing host under WSL, 
 | 4 data | FAIL: `/data` went read-only | 76,800 pages of the five kinds checked three times, none bad; swapoff left no area, no zswap page and SwapTotal 0; the area came back at the kernel's priority. The next boot's check found one lost block |
 | 5 lock | FAIL on the head: `/data` was read-only after case 4, so nothing ran, and the head has no `mem_lock`; FAIL on task 6613's kernel | on task 6613's kernel after case 2: swap 171,797 holds, the longest 25,917 us at `writer`; reclaim 89,999 holds, the longest 9,735 us |
 
+The cases ran again on both architectures at the milestone head 59c7406a0, which has task 6617's fix of the fault below, with the scripts at 20cd5fa2d, in the same guests. Each guest's `/data` held a 64 MiB file of patterns written before the run.
+
+| Case | x86_64 | i686 |
+|---|---|---|
+| 2 stall | FAIL: no kill. The load that makes progress: no death in 60 s, at least 1818 touches by each worker in every 5 s | FAIL: no kill. The load that makes progress: no death in 60 s, at least 1412 touches |
+| 3 exhaust | PASS on the machine, the runaway alone killed at 768, 1792 and 1792 MiB; FAIL from the Mac, 119 SSH probes failed | FAIL: the guest ran out of frames in round 1 and killed nothing for over 20 minutes, so the run stopped |
+| 4 data | FAIL: no verdict. The guest ran out of frames from 1858 s to 2313 s of its boot and killed nothing, and the case's SSH session ended in round 2. The next boot: PASS | not run |
+| 5 lock | FAIL: no `mem_lock` | not run |
+| `/data` | writable throughout; the 64 MiB file and the run's records read back whole; `e2fsck -fn` clean after a clean shutdown | the 64 MiB file read back whole; `e2fsck -fn` after the power cut found 214 blocks marked in use that no file holds and wrong free counts, what an unclean stop leaves on ext2 |
+
 What the cases found in the kernel:
 
-* Case 4 ran the guest out of frames with 780 MB of swap free and no OOM kill; the holder at `oom_score_adj` 1000 lived. The buffer cache then refused ext2 a buffer for a bitmap block. A refused read set the volume's error bit (`ext2: bitmap block 196608 cannot be read`), and the batch drain passed the refusal to `ext2_writeback_error` as -EIO, which made the mount read-only with no log line. Task 6615's comments on GitHub hold the trace and the steps that repeat it; case 4 in this guest repeated it in both of its runs.
+* Case 4 ran the guest out of frames with 780 MB of swap free and no OOM kill; the holder at `oom_score_adj` 1000 lived. The buffer cache then refused ext2 a buffer for a bitmap block. A refused read set the volume's error bit (`ext2: bitmap block 196608 cannot be read`), and the batch drain passed the refusal to `ext2_writeback_error` as -EIO, which made the mount read-only with no log line. Task 6615's comments on GitHub hold the trace and the steps that repeat it; case 4 in this guest repeated it in both of its runs. Task 6617 fixed it: at 59c7406a0 neither architecture's `/data` went read-only.
+* A guest out of frames may kill nothing, on the head and at 918bc9d19. On i686, case 3's first round left init and the run's processes retrying their faults for over 20 minutes, with a writer to `/data` asleep in `bcache_wait_unheld` under `ext2_volume_fetch`; on x86_64, case 4's push did the same for 455 s. Task 6617's comments on GitHub hold the traces.
 * SSH probes fail while the guest thrashes because os-real's dropbear is not protected; on the Lenovo, sshd is.
 
 ## Design
@@ -70,6 +82,7 @@ What the cases found in the kernel:
 * Case 4 writes pages of five kinds, anonymous, shared anonymous, memfd, tmpfs and System V, a sixteenth of memory each, in a checker at -1000, and pushes them to swap with a balloon at 1000 that takes 0.9 of memory. Each page holds a pattern its number and version give, a quarter of them one word repeated, a quarter text and half random, so that zswap stores some, refuses others and swap writes them to the disk. Twice the pages are pushed out and checked, and written again; then `swapoff` takes every area away, which must leave no area, no zswap entry and every page intact, and `swapon` puts the areas back with their priorities. The volume at `/data` must mount with no fault at the next boot, which `after` reads from that boot's log: the trial does not check an unmounted `/data` from its own boot.
 * Case 5 reads `/sys/kernel/debug/mem_lock`, whose rows `reclaim` and `swap` give the longest hold of the big lock that included reclaim or swap since the boot, and needs each to have been measured and to be at most 16 ms. The holds read 0 without a calibrated invariant TSC, which `guest.sh` gives its guest under KVM.
 * A case that finds the run's file system read-only fails and says so, and one that finds it so at its start runs nothing, since it could keep no record.
+* A case stops within 5 s of losing its SSH session, the parent it started under, and ends the run's memload processes; `clean` ends a case that still runs before it removes the directory. Without this, a case whose connection dropped went on after the run, holding memory and switching swap off and on.
 
 ## Building
 
