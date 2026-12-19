@@ -201,12 +201,13 @@ The sleep counts as a stall in
 .It Pa memory.low
 While the cgroup and each above it that has one is within its
 .Pa memory.low ,
-global reclaim passes over its pages as long as others can be taken, and
-counts
+global reclaim passes over its pages as long as others can be taken.
+Once it has looked at every page, the reclaim of a process that asks for
+memory takes them anyway and counts
 .Li low
 in
-.Pa memory.events
-when it has looked at every page and takes them anyway.
+.Pa memory.events ;
+the kernel's own reclaim thread never takes them.
 .It Pa memory.min
 Kept as written.
 .It Pa memory.oom.group
