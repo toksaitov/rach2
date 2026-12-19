@@ -40,6 +40,7 @@ musl/clockloadmusl the emulator stopped by the host and the clocks compared with
 musl/creddisk three boots of one disk image after _exit
 musl/ip6optmusl fixed UDP ports, and a group joined and sent to on the card, eth0, of a machine of its own
 musl/wsetmusl a disposable ext2 volume of 256 MiB and a machine of 128 MiB that its large file goes past
+musl/psimusl a disposable disk of 512 MiB with an ext2 volume, a machine of 128 MiB that its file goes past, and no swap area on
 musl/swapmusl a disposable disk prepared by mkswap and a second with an ext2 volume, and a machine of 128 MiB that its fill takes past memory
 musl/swapoffmusl a disposable disk of 96 MiB prepared by mkswap, and a machine of 128 MiB whose memory and swap its fills exhaust
 musl/swapvmamusl a disposable disk of 1 GiB prepared by mkswap, and a machine of 128 MiB that its ballast takes past memory eight times over
