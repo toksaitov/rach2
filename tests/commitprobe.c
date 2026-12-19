@@ -99,6 +99,7 @@
 static int fails;
 static long saved_mode = -1, saved_ratio = -1, saved_kbytes = -1, saved_user = -1;
 static char page_bytes[PAGE];
+static int fds[2]; /* the pipe a fork's child reports its readings on */
 
 /** The length of the string `s`. */
 static long length(const char *s)
@@ -317,7 +318,6 @@ static long deep(int depth)
 static long fork_charge(long addr, long pages, long *charge, long *cow)
 {
     long before = committed();
-    int fds[2];
     long seen[2] = {-1, -1};
     long pid;
     int status = 0;
