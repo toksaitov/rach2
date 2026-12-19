@@ -1958,17 +1958,17 @@ int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     }
 #if MMU_HUGE
     if (mmu_user_huge(dir, va)) {
-        rc = RMAP_KEEP;
+        mm_ptl_unlock(mm, lock);
+        return RMAP_KEEP;
     }
 #endif
-    if (rc == 0 && (!r || va < r->start)) {
+    if (!r || va < r->start) {
         rc = RMAP_KEEP;
-    } else if (rc == 0 && (r->prot & VM_PROT_LOCKED)) {
+    } else if (r->prot & VM_PROT_LOCKED) {
         rc = RMAP_LOCKED;
-    } else if (rc == 0 &&
-               (!r->file || r->file->share || r->file->device || r->type == VM_SHARED ||
-                (r->prot & VM_PROT_IO) || filemap_in_memory(r->file) || frame_is_anon(phys) ||
-                (old & (PTE_W | PTE_DIRTY)) || mm->notify || frame_pinned(phys))) {
+    } else if (!r->file || r->file->share || r->file->device || r->type == VM_SHARED ||
+               (r->prot & VM_PROT_IO) || filemap_in_memory(r->file) || frame_is_anon(phys) ||
+               (old & (PTE_W | PTE_DIRTY)) || mm->notify || frame_pinned(phys)) {
         rc = RMAP_KEEP;
     }
     if (rc == 0) {

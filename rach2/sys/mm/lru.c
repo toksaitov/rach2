@@ -76,7 +76,7 @@ void lru_init(size_t frames)
     struct lru_link *links;
     uint8_t *state;
 
-    if (!rmap_ready() || frames > 0xFFFFFFFFu) {
+    if (!rmap_ready() || frames / 2u > 0x7FFFFFFFu) {
         klog(KLOG_WARN, "lru", "off: no reverse map");
         return;
     }
