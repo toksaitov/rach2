@@ -30,10 +30,6 @@
  * is lost. */
 #define RMAP_PER_FRAME 4u
 
-/* The records `rmap_unmap` takes in one pass at most; a frame mapped more
- * often is in use and is left. */
-#define RMAP_UNMAP_MOST 32u
-
 /* One mapping: the entry of `dir` at `va`. */
 struct rmap_rec {
     struct page_dir *dir;

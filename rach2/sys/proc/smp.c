@@ -2501,26 +2501,28 @@ static void tlb_wait(void)
 }
 
 /**
- * A processor that runs `dir` is in user mode, in the kernel with
- * interrupts on, or spinning with them off and answering requests: each
- * answers. While this one waits it answers its own requests, a stop among
- * them. Taking `ipi_lock`, whose exchange is a full barrier, orders the
- * caller's changes to the entries before the reads of each processor's
- * `space` and `current`: a processor that loads `dir` after the read does so
- * with a write of CR3, which serializes, and its walks see the new entries.
+ * A processor that runs one of the `n` spaces of `dirs` is in user mode, in
+ * the kernel with interrupts on, or spinning with them off and answering
+ * requests: each answers. While this one waits it answers its own requests,
+ * a stop among them. Taking `ipi_lock`, whose exchange is a full barrier,
+ * orders the caller's changes to the entries before the reads of each
+ * processor's `space` and `current`: a processor that loads a space after
+ * the read does so with a write of CR3, which serializes, and its walks see
+ * the new entries. With `n` -1 every processor online but this one is asked,
+ * whatever it runs.
  *
  * A processor whose thread has no address space, an idle task or a kernel
- * thread that kept `dir` loaded, is not interrupted: it is marked to load
- * `dir` again at its next switch to one of its threads (`space_stale`), as
- * Linux skips a processor in lazy TLB mode. The switch no longer holds the
- * big lock, so the mark is a handshake: the mark, a full barrier, and a
- * second read of that processor's `current`, against the switch's store of
- * `current`, the full barrier of letting the run queues' lock go, and its
- * read of the mark (`switch_space`, context.c). Either the switch sees the
- * mark and loads `dir` again, or the second read sees the new thread and
- * the processor is interrupted. This spares an idle processor a wake for
- * each page that `fork` or `munmap` changes in a process that last ran
- * there.
+ * thread that kept the space loaded, is not interrupted: it is marked to
+ * load the space again at its next switch to one of its threads
+ * (`space_stale`), as Linux skips a processor in lazy TLB mode. The switch
+ * no longer holds the big lock, so the mark is a handshake: the mark, a full
+ * barrier, and a second read of that processor's `current`, against the
+ * switch's store of `current`, the full barrier of letting the run queues'
+ * lock go, and its read of the mark (`switch_space`, context.c). Either the
+ * switch sees the mark and loads the space again, or the second read sees
+ * the new thread and the processor is interrupted. This spares an idle
+ * processor a wake for each page that `fork` or `munmap` changes in a
+ * process that last ran there.
  *
  * A processor the hypervisor has preempted is not interrupted either when
  * the hypervisor takes a mark to flush its TLB before it runs again
@@ -2532,27 +2534,31 @@ static void tlb_wait(void)
  * `ipi_lock`, which a record's free takes after the record left every
  * processor (`smp_record_quiesce`), so a record read here stays until the
  * scan ends, whether or not the caller holds the big lock, as a fault's
- * copy-on-write break does not. The caller has changed the pages' entries;
- * it frees a frame they named only after this returns.
+ * copy-on-write break does not.
  */
-void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t end)
+static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start, uintptr_t end)
 {
     int me = (int)arch_cpu_id();
-    int c, sent = 0;
+    int c, d, sent = 0;
     uint32_t flags;
     uint64_t send = 0;
 
-    if (cpus_online < 2) {
+    if (cpus_online < 2 || n == 0) {
         return;
     }
     flags = spin_lock_irqsave(&ipi_lock);
     for (c = 0; c < NR_CPUS; c++) {
         struct percpu *other = &cpu_table[c];
 
-        if (c == me || !other->online || other->space != dir) {
+        if (c == me || !other->online) {
             continue;
         }
-        if (other->current->space_root == 0) {
+        for (d = 0; d < n && other->space != dirs[d]; d++) {
+        }
+        if (n > 0 && d == n) {
+            continue;
+        }
+        if (n > 0 && other->current->space_root == 0) {
             other->space_stale = 1;
             sched_mb();
             if (other->current->space_root == 0) {
@@ -2573,6 +2579,17 @@ void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t en
     }
     tlb_wait();
     spin_unlock_irqrestore(&ipi_lock, flags);
+}
+
+/** `tlb_shoot` for the pages [`start`, `end`) of one space. */
+void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t end)
+{
+    tlb_shoot(&dir, 1, start, end);
+}
+
+void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n)
+{
+    tlb_shoot(dirs, n, CPU_TLB_ALL, 0);
 }
 
 void smp_record_quiesce(void)

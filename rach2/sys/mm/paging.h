@@ -1159,7 +1159,61 @@ unsigned long paging_user_swapped(struct mm *mm, uintptr_t start, uintptr_t end)
  * swap may take: the mark `frame_make_anon` sets. */
 int paging_frame_anon(uintptr_t phys);
 
-/** The references of the frame at `phys` that are not pins. */
+/** The references of the frame at `phys` that are not pins, less those the
+ * running thread's unmap batch holds (`struct unmap_batch`). */
 uint32_t paging_frame_refs(uintptr_t phys);
+
+/** Drop a reference of the frame at `phys`, as `frame_unref` does: the
+ * references left besides those the running thread's unmap batch holds, 0
+ * when the frame is free or will be at the batch's flush. */
+uint32_t paging_unref_left(uintptr_t phys);
+
+/* The most frame references, spaces and swap frames an unmap batch holds. */
+#define UNMAP_BATCH_HELD   128u
+#define UNMAP_BATCH_SPACES 16u
+#define UNMAP_BATCH_SWAP   16u
+
+/*
+ * The entries reclaim took from their address spaces with their
+ * translations left on other processors, as Linux's tlbflush_unmap_batch
+ * gathers the unmaps of try_to_unmap (TTU_BATCH_FLUSH, mm/rmap.c), so that
+ * one flush serves them all and its wait runs without the big lock: the
+ * scan of the page lists opens one for each call and flushes it every few
+ * pages (`lru_shrink`). A take of a reclaim whose thread has one open
+ * clears the entry, drops its translation on this
+ * processor, and leaves the entry's reference of the frame to the batch
+ * instead of dropping it; a frame whose other references are gone is
+ * counted reclaimed then, and goes back to the pool only at the flush.
+ * Until then no frame of the batch is reused, so no processor reads or
+ * writes another's page through a translation it still holds.
+ *
+ * A frame of the swap cache (swap.h) whose entries may be written through
+ * such a translation is marked meanwhile, so that its page is neither
+ * copied out nor mapped again before the flush (`swap_unmap_flushed`).
+ */
+struct unmap_batch {
+    const struct page_dir *space[UNMAP_BATCH_SPACES]; /* those whose entries went */
+    uintptr_t held[UNMAP_BATCH_HELD];                 /* a frame for each reference held */
+    struct {
+        uintptr_t phys; /* a frame of the swap cache marked for the flush */
+        int unmapped;   /* every entry that mapped it went */
+    } swap[UNMAP_BATCH_SWAP];
+    uint32_t spaces, helds, swaps;
+    int all;                   /* more spaces than `space` holds went: flush every processor */
+    struct unmap_batch *outer; /* the batch open when this one began */
+};
+
+/** Whether the running thread's batch has room for the unmap of one more
+ * page, which takes at most RMAP_UNMAP_MOST entries (rmap.h): 0 when it has
+ * none or no room. */
+int unmap_batch_room(void);
+
+/**
+ * Add the frame at `phys` of the swap cache, which the caller marked while
+ * its entries go, to the running thread's batch, with `unmapped` 1 when no
+ * entry maps it after: at the flush `swap_unmap_flushed` settles it. -1
+ * when the thread has no batch or it has no room, and nothing changes.
+ */
+int unmap_batch_swap(uintptr_t phys, int unmapped);
 
 #endif

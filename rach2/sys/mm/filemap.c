@@ -1908,7 +1908,7 @@ int filemap_reclaim(uintptr_t phys, int *freed)
      * after: the page stays, so that its store's mark finds it. */
     if (rc == RMAP_UNMAPPED && held && (!ds->stores || paging_frame_refs(phys) == 1) &&
         shmem_take(&ds->sh, p.pgoff, phys)) {
-        if (frame_unref(phys) == 0) {
+        if (paging_unref_left(phys) == 0) {
             lru_remember(dshare_key(ds), p.pgoff, bits);
             *freed = 1;
         }

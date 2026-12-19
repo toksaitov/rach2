@@ -40,6 +40,10 @@ struct page_dir;
 #define RMAP_KEEP     2 /* an entry may not be taken: written, private, pinned */
 #define RMAP_LOCKED   3 /* an entry is in a locked region (mlock) */
 
+/* The entries `rmap_unmap` takes from one frame at most; a frame mapped more
+ * often is in use and is left. */
+#define RMAP_UNMAP_MOST 32u
+
 /* The counts /proc/vmstat and the Readme's tests read. */
 struct rmap_counts {
     size_t records;  /* records in use: user entries that map a counted frame */
@@ -105,7 +109,9 @@ uint32_t rmap_referenced(uintptr_t phys, int *exec);
  * driver mirrors (notify.h), and the frame must be no private copy and
  * unpinned. Each space's regions' lock is taken to read without a wait.
  * `*freed`, when not NULL, is set to 1 when the last reference of the frame
- * went with the last entry. Returns RMAP_UNMAPPED, RMAP_BUSY, RMAP_KEEP or
+ * went with the last entry, or, in a reclaim with an unmap batch open,
+ * when only the batch's references are left (`struct unmap_batch`), which
+ * go at its flush. Returns RMAP_UNMAPPED, RMAP_BUSY, RMAP_KEEP or
  * RMAP_LOCKED; on any but the first, entries taken before the one that
  * stopped the walk stay taken, which costs their next access a fault. The
  * caller holds the big lock, is a thread, holds no page-table lock, and

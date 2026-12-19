@@ -27,7 +27,7 @@
 
 /* A frame's state in the cache. */
 #define SC_DIRTY   0x01u /* its slot does not hold what it holds */
-#define SC_READING 0x02u /* a read is filling it; a fault waits */
+#define SC_READING 0x02u /* a read fills it, or a flush is due: a fault waits */
 #define SC_WRITING 0x04u /* the writer is writing it */
 #define SC_QUEUED  0x08u /* on the writer's ring */
 #define SC_DROP    0x10u /* no entry names its slot: leave the cache after the I/O */
@@ -676,7 +676,7 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     swap_slot_t s;
-    int rc, working;
+    int rc, working, batched;
 
     *freed = 0;
     if (!_active || !_cache_slot || f >= _cache_frames) {
@@ -711,11 +711,17 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
     }
     _cache_state[f] =
         (uint8_t)(working ? _cache_state[f] | SC_WORKING : _cache_state[f] & ~SC_WORKING);
+    batched = unmap_batch_room();
+    if (batched) {
+        _cache_state[f] |= SC_READING; /* until `swap_unmap_flushed` */
+    }
     spin_unlock_irqrestore(&swap_lock, flags);
 
     rc = rmap_unmap_as(phys, paging_swap_entry, &s, NULL);
 
-    if (rc == RMAP_UNMAPPED) {
+    if (batched) {
+        (void)unmap_batch_swap(phys, rc == RMAP_UNMAPPED);
+    } else if (rc == RMAP_UNMAPPED) {
         *freed = reclaim_settle(f, s);
     } else {
         /* An entry stayed, locked, pinned or busy: a slot that none names
@@ -726,7 +732,7 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
     return rc;
 }
 
-int swap_cache_add(uintptr_t phys, swap_slot_t *s)
+int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     int working;
@@ -751,7 +757,8 @@ int swap_cache_add(uintptr_t phys, swap_slot_t *s)
         return RMAP_KEEP;
     }
     frame_ref(phys); /* the cache's */
-    cache_insert(f, *s, (uint8_t)(SC_DIRTY | (working ? SC_WORKING : 0u)));
+    cache_insert(f, *s,
+                 (uint8_t)(SC_DIRTY | (working ? SC_WORKING : 0u) | (batched ? SC_READING : 0u)));
     spin_unlock_irqrestore(&swap_lock, flags);
     return 0;
 }
@@ -763,6 +770,54 @@ int swap_reclaim(uintptr_t phys, int *freed)
 
     (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
     return rc;
+}
+
+/**
+ * The mark is what keeps the page from the pool and the writer while
+ * another processor may still store into it, and keeps a fault from mapping
+ * it, and so from copying it on a store, meanwhile: SC_READING, which
+ * `swap_cache_get` answers with a wait for the frame and the writer, the
+ * ring and the pool pass over. With the mark gone the frame is settled as
+ * reclaim would have settled it at once: an anonymous frame no entry maps
+ * as `reclaim_settle` settles it, one an entry still maps as
+ * `swap_cache_exclusive` leaves it, and a page of a file in memory goes to
+ * the writer (`swap_unmapped`). One whose slot no entry names leaves the
+ * cache.
+ */
+uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
+{
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags, freed = 0;
+    int anon = paging_frame_anon(phys), drop = 0;
+    const char *previous;
+    swap_slot_t s;
+
+    if (!_cache_slot || f >= _cache_frames) {
+        return 0;
+    }
+    previous = bkl_mem_scope(BKL_MEM_SWAP, "reclaim");
+    flags = spin_lock_irqsave(&swap_lock);
+    s = _cache_slot[f];
+    if (s) {
+        _cache_state[f] &= (uint8_t)~SC_READING;
+        if (_cache_state[f] & SC_DROP) {
+            cache_remove(f);
+            drop = 1;
+        } else if (unmapped && !anon) {
+            ring_push(f, s);
+        }
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    wq_wake_all(&_read_wq);
+    if (drop) {
+        freed = frame_unref(phys) == 0;
+    } else if (s && unmapped && anon) {
+        freed = (uint32_t)reclaim_settle(f, s);
+    } else if (s && !unmapped) {
+        (void)swap_cache_exclusive(phys);
+    }
+    writer_kick();
+    (void)bkl_mem_scope(BKL_MEM_SWAP, previous);
+    return freed;
 }
 
 /* ---- the writer ---- */

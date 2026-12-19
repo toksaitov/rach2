@@ -87,11 +87,20 @@ int swap_take(swap_slot_t s, uintptr_t phys)
 }
 
 /** Put a frame in the cache under a new slot: kept, there being no area. */
-int swap_cache_add(uintptr_t phys, swap_slot_t *s)
+int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched)
 {
     (void)phys;
     (void)s;
+    (void)batched;
     return RMAP_KEEP;
+}
+
+/** Settle a frame after an unmap batch's flush: none is in the cache. */
+uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
+{
+    (void)phys;
+    (void)unmapped;
+    return 0;
 }
 
 /** Whether the cache gave up a frame: it holds none. */

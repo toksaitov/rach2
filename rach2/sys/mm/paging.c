@@ -2057,6 +2057,77 @@ static void take_flush(const page_dir_t *dir, uintptr_t va)
     take_unscope(outer);
 }
 
+/** The references of the frame at `phys` that the running thread's unmap
+ * batch holds. */
+static uint32_t batch_held(uintptr_t phys)
+{
+    const struct unmap_batch *b = current_proc ? current_proc->unmap_batch : NULL;
+    uint32_t i, n = 0;
+
+    for (i = 0; b && i < b->helds; i++) {
+        n += b->held[i] == phys;
+    }
+    return n;
+}
+
+/**
+ * Leave the flush of the entry of `dir` at `va`, which a take has just
+ * cleared, and the reference of the frame at `phys` that the entry held, to
+ * the running thread's unmap batch, dropping the translation on this
+ * processor alone: 1, with the references left besides the batch's in
+ * `*left`; 0 when the thread has no batch, it has no room or the frame is
+ * no counted one, and the caller flushes and drops the reference itself.
+ */
+static int take_defer(const page_dir_t *dir, uintptr_t va, uintptr_t phys, uint32_t *left)
+{
+    struct unmap_batch *b = current_proc ? current_proc->unmap_batch : NULL;
+    uintptr_t frame = phys / PAGE_SIZE;
+    uint32_t refs, d;
+
+    if (!b || b->helds == UNMAP_BATCH_HELD || frame >= _frames_number) {
+        return 0;
+    }
+    refs = *(volatile uint32_t *)&_frames[frame]; /* the entry's reference keeps it above 0 */
+    if (refs == 0 || refs >= FRAME_REF_MAX) {
+        return 0;
+    }
+    for (d = 0; d < b->spaces && b->space[d] != dir; d++) {
+    }
+    if (d == b->spaces) {
+        if (b->spaces < UNMAP_BATCH_SPACES) {
+            b->space[b->spaces++] = dir;
+        } else {
+            b->all = 1;
+        }
+    }
+    if (dir == _curr_dir) {
+        arch_tlb_flush_page(va);
+    }
+    b->held[b->helds++] = phys;
+    *left = refs - batch_held(phys);
+    return 1;
+}
+
+int unmap_batch_room(void)
+{
+    const struct unmap_batch *b = current_proc ? current_proc->unmap_batch : NULL;
+
+    return b && b->helds + RMAP_UNMAP_MOST <= UNMAP_BATCH_HELD && b->swaps < UNMAP_BATCH_SWAP;
+}
+
+int unmap_batch_swap(uintptr_t phys, int unmapped)
+{
+    struct unmap_batch *b = current_proc ? current_proc->unmap_batch : NULL;
+
+    if (!b || b->swaps == UNMAP_BATCH_SWAP) {
+        return -1;
+    }
+    b->swap[b->swaps].phys = phys & ~(uintptr_t)(PAGE_SIZE - 1);
+    b->swap[b->swaps].unmapped = unmapped;
+    b->swaps++;
+    return 0;
+}
+
 /** The body of `paging_take_clean`, `paging_take_disk` and
  * `paging_take_shmem`, by `kind`. */
 static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, int kind)
@@ -2103,10 +2174,13 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
     if (rc != 0) {
         return rc;
     }
+    if ((old & PTE_P) && take_defer(dir, va, phys, left)) {
+        return 0;
+    }
     if (old & PTE_P) {
         take_flush(dir, va);
     }
-    *left = frame_unref(phys);
+    *left = paging_unref_left(phys);
     return 0;
 }
 
@@ -2189,10 +2263,13 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     if (rc != 0) {
         return rc;
     }
+    if ((old & PTE_P) && take_defer(dir, va, phys, left)) {
+        return 0;
+    }
     if (old & PTE_P) {
         take_flush(dir, va);
     }
-    *left = frame_unref(phys);
+    *left = paging_unref_left(phys);
     return 0;
 }
 
@@ -2203,7 +2280,12 @@ int paging_frame_anon(uintptr_t phys)
 
 uint32_t paging_frame_refs(uintptr_t phys)
 {
-    return frame_maps(phys / PAGE_SIZE);
+    return frame_maps(phys / PAGE_SIZE) - batch_held(phys & ~(uintptr_t)(PAGE_SIZE - 1));
+}
+
+uint32_t paging_unref_left(uintptr_t phys)
+{
+    return frame_unref(phys) - batch_held(phys & ~(uintptr_t)(PAGE_SIZE - 1));
 }
 
 /**

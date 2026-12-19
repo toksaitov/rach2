@@ -195,9 +195,21 @@ int swap_cache_exclusive(uintptr_t phys);
  * `shmem_reclaim`, which counts its table's entry with `swap_slot_use` and
  * takes it out again with `swap_cache_exclusive`: 0 with `*s` the slot;
  * RMAP_BUSY while the frame is in the cache or the writer is behind;
- * RMAP_KEEP when no area takes pages or has a free slot. Any context.
+ * RMAP_KEEP when no area takes pages or has a free slot. With `batched` the
+ * frame is marked for the flush of the caller's unmap batch, which the
+ * caller then adds it to (`unmap_batch_swap`). Any context.
  */
-int swap_cache_add(uintptr_t phys, swap_slot_t *s);
+int swap_cache_add(uintptr_t phys, swap_slot_t *s, int batched);
+
+/**
+ * Settle the frame `phys` of the swap cache, which a reclaim marked while
+ * its entries went and added to its unmap batch (paging.h), once the batch's
+ * flush has dropped every processor's translations of it: `unmapped` is 1
+ * when no entry maps it after. The mark goes and a fault waiting for it
+ * goes on. Returns 1 when the frame was freed. The caller holds the big
+ * lock and has no batch open.
+ */
+uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped);
 
 /** Whether the frame `phys` is in the swap cache. Any context. */
 int swap_cache_has(uintptr_t phys);

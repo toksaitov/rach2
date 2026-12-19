@@ -99,3 +99,10 @@ uint32_t frame_unref(uintptr_t phys)
     (void)phys;
     return 1;
 }
+
+/** The frame keeps its other references, no unmap batch holding any. */
+uint32_t paging_unref_left(uintptr_t phys)
+{
+    (void)phys;
+    return 1;
+}

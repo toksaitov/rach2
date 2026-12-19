@@ -72,6 +72,20 @@ uint32_t paging_frame_refs(uintptr_t phys)
     return 0;
 }
 
+/** No unmap batch is open. */
+int unmap_batch_room(void)
+{
+    return 0;
+}
+
+/** No unmap batch takes a frame. */
+int unmap_batch_swap(uintptr_t phys, int unmapped)
+{
+    (void)phys;
+    (void)unmapped;
+    return -1;
+}
+
 /** No signal is pending. */
 int signal_pending(void)
 {

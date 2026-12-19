@@ -218,6 +218,7 @@ struct fd_gone_hold;
 struct css_set;
 struct cgroup;
 struct mem_target;
+struct unmap_batch;
 
 /* A reclaim round's memory.low state, kept across a sleep, and the
  * thread's count of its fruitless rounds before it may take protected
@@ -609,6 +610,9 @@ struct process {
     /* The memory group the thread reclaims for (`mem_reclaim_in`), whose
      * frames alone its scans may take, or NULL. */
     const struct mem_target *reclaim_for;
+    /* The batch of the thread's reclaim whose unmaps wait for one flush
+     * (`struct unmap_batch`, paging.h), or NULL. */
+    struct unmap_batch *unmap_batch;
     /* The frame allocator refused this thread a user page since its last
      * page fault began: the fault is one of memory, not of the address. */
     uint32_t frame_refused;

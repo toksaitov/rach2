@@ -527,6 +527,18 @@ void smp_kick_many(uint64_t cpus);
 void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t end);
 
 /**
+ * Drop every user translation on each other processor that translates
+ * through one of the `n` spaces of `dirs`, or on every other processor
+ * online when `n` is -1, with one request to each and one wait for them
+ * all, as Linux's arch_tlbbatch_flush flushes the processors a batch of
+ * unmaps gathered (arch/x86/mm/tlb.c); `smp_tlb_shootdown` says which are
+ * asked and which marked instead. Reclaim calls it for its batch of unmaps
+ * with the big lock let go (`lru_shrink`), so that the wait for a
+ * processor the host does not run holds no other.
+ */
+void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n);
+
+/**
  * Wait until no TLB shootdown is reading the processors' current threads:
  * `free_process` calls it once the record has left every processor and
  * before the record is freed, since a shootdown reads another processor's

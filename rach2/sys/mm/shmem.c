@@ -797,7 +797,7 @@ int shmem_reclaim(uintptr_t phys, int *freed)
     uintptr_t *e;
     swap_slot_t s;
     uint32_t i;
-    int rc;
+    int rc, batched;
 
     *freed = 0;
     if (!_owner || f >= _owner_frames || (sh = _owner[f]) == NULL) {
@@ -816,7 +816,10 @@ int shmem_reclaim(uintptr_t phys, int *freed)
     if (frame_pinned(phys) || paging_frame_refs(phys) != 1u + rmap_mapcount(phys)) {
         return RMAP_KEEP;
     }
-    rc = swap_cache_add(phys, &s);
+    /* In a batch the writer takes the frame only after the batch's flush,
+     * since a store may still reach it until then (`swap_unmap_flushed`). */
+    batched = unmap_batch_room();
+    rc = swap_cache_add(phys, &s, batched);
     if (rc != 0) {
         return rc;
     }
@@ -824,12 +827,18 @@ int shmem_reclaim(uintptr_t phys, int *freed)
      * which the writer may take the frame. */
     if (swap_slot_use(s) != 0) {
         (void)swap_cache_exclusive(phys);
+        if (batched) {
+            (void)unmap_batch_swap(phys, 0);
+        }
         return RMAP_KEEP;
     }
     rc = rmap_unmap_as(phys, paging_take_shmem, NULL, NULL);
     if (rc != RMAP_UNMAPPED) {
         swap_slot_unuse(s);
         (void)swap_cache_exclusive(phys);
+        if (batched) {
+            (void)unmap_batch_swap(phys, 0);
+        }
         return rc;
     }
     *e = (uintptr_t)swap_pte(s);
@@ -838,7 +847,11 @@ int shmem_reclaim(uintptr_t phys, int *freed)
     _swapped++;
     disown(sh, phys);
     frame_unref(phys); /* the table's; the cache keeps its own until the write */
-    swap_unmapped(phys);
+    if (batched) {
+        (void)unmap_batch_swap(phys, 1);
+    } else {
+        swap_unmapped(phys);
+    }
     return RMAP_UNMAPPED;
 }
 

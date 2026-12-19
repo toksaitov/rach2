@@ -11,10 +11,12 @@
 #include "rmap.h"
 #include "swap.h"
 #include "../klog.h"
+#include "../lib/kirq.h"
 #include "../lib/kstring.h"
 #include "../lib/lockdep.h"
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
+#include "../proc/sched.h"
 #include "../proc/smp.h"
 
 /* A frame's state byte: the list it is on, plus one, or 0 for none, or
@@ -39,10 +41,8 @@
 /* The pages a scan looks at, at the least, as Linux's SWAP_CLUSTER_MAX. */
 #define LRU_BATCH 32u
 
-/* The pages kswapd tries to reclaim between two turns it gives other
- * threads at the big lock (`lru_shrink`): each may wait for every other
- * processor to drop its translations, and under a hypervisor for one that
- * does not run. */
+/* The pages reclaim tries between two flushes of its unmap batch, at which
+ * kswapd also gives other threads a turn at the big lock (`lru_shrink`). */
 #define LRU_GIVE_WAY 4u
 
 /* The pages of the unevictable list a scan puts back on the inactive list
@@ -611,10 +611,91 @@ static size_t list_size(int l)
 
 /* What one call of `lru_shrink` keeps across its passes. */
 struct shrink_call {
-    size_t left[LRU_LISTS]; /* the pages each list may still give the call */
-    uint32_t passed;        /* pages the last inactive scan passed over */
-    int give_way;           /* `lru_shrink`'s: let the big lock go at times */
+    size_t left[LRU_LISTS];   /* the pages each list may still give the call */
+    uint32_t passed;          /* pages the last inactive scan passed over */
+    int give_way;             /* `lru_shrink`'s: let other threads run at times */
+    struct unmap_batch batch; /* the unmaps whose flush waits (paging.h) */
 };
+
+/** Open the empty batch `b` for the running thread's unmaps (paging.h); a
+ * batch already open waits for this one's end. */
+static void batch_begin(struct unmap_batch *b)
+{
+    k_memset(b, 0, sizeof(*b));
+    b->outer = current_proc->unmap_batch;
+    current_proc->unmap_batch = b;
+}
+
+/**
+ * Flush the running thread's batch `b`, as Linux's try_to_unmap_flush ends
+ * a batch of unmaps: the big lock is let go, every processor that runs one
+ * of the batch's spaces drops its translations with one wait for them all
+ * (`smp_tlb_shootdown_spaces`), with `give_way` other threads may run
+ * (`sched_give_way`), and the lock is taken back. Then the batch's frame
+ * references go and its frames of the swap cache are settled
+ * (`swap_unmap_flushed`). Returns the frames those settles freed; the batch
+ * is empty and open after.
+ *
+ * The flush is the invariant's guarantee: each frame reference the batch
+ * holds goes only after every processor that ran one of its spaces has
+ * dropped its translations, or was marked to load the space again before it
+ * next runs a thread of it, so no frame goes back to the pool while a
+ * processor may still reach it through an entry the batch took. The lock is
+ * kept with interrupts off or in an interrupt, where reclaim never gives it
+ * up (`sched_give_way`), since a caller there may hold a spinlock taken
+ * after it. The batch is closed while its swap frames settle, whose stores
+ * to the pool may allocate and reclaim.
+ */
+static uint32_t batch_flush(struct unmap_batch *b, int give_way)
+{
+    uint32_t i, irq, freed = 0;
+    int depth = 0, drop;
+
+    if (b->spaces == 0 && !b->all && b->helds == 0 && b->swaps == 0) {
+        if (give_way) {
+            bkl_mem_break();
+        }
+        return 0;
+    }
+    drop = kirq_enabled() && !in_interrupt();
+    if (drop) {
+        irq = kirq_save();
+        depth = bkl_drop();
+        kirq_restore(irq);
+    }
+    smp_tlb_shootdown_spaces(b->space, b->all ? -1 : (int)b->spaces);
+    if (drop) {
+        if (give_way) {
+            sched_give_way();
+        }
+        irq = kirq_save();
+        bkl_take(depth);
+        kirq_restore(irq);
+    }
+    for (i = 0; i < b->helds; i++) {
+        frame_unref(b->held[i]);
+    }
+    b->spaces = 0;
+    b->helds = 0;
+    b->all = 0;
+    current_proc->unmap_batch = b->outer;
+    for (i = 0; i < b->swaps; i++) {
+        freed += swap_unmap_flushed(b->swap[i].phys, b->swap[i].unmapped);
+    }
+    b->swaps = 0;
+    current_proc->unmap_batch = b;
+    return freed;
+}
+
+/** Flush `b` without giving way and close it, the batch open before it open
+ * again: the frames freed. */
+static uint32_t batch_end(struct unmap_batch *b)
+{
+    uint32_t freed = batch_flush(b, 0);
+
+    current_proc->unmap_batch = b->outer;
+    return freed;
+}
 
 /**
  * Scan up to `nr` pages from the tail of the active list of the kind `anon`,
@@ -667,9 +748,12 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
  * `c->passed`. Reclaim for a group keeps the group's referenced pages on the
  * inactive list, as their group's own lists in Linux would be short of
  * inactive pages and give up active ones. Each page taken counts against
- * what the list may still give the call `c`. With `c->give_way`, every
- * LRU_GIVE_WAY pages it tries to reclaim let other threads have the big
- * lock (`bkl_mem_break`); each page is back on a list by then.
+ * what the list may still give the call `c`. The unmaps of the pages
+ * it tries wait in the call's batch, which is flushed with the big lock let
+ * go every LRU_GIVE_WAY pages, sooner when it has no room for the next, and
+ * at the end; with `c->give_way` other threads may run at each flush. Each
+ * page is back on a list by then. The frames freed count those the flush
+ * gives back: a frame of the swap cache is settled only then.
  */
 static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen,
                                 struct shrink_call *c)
@@ -680,11 +764,15 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
     for (i = 0; judged < nr && i < room && freed < want && c->left[l] != 0 && !mem_reclaim_due();
          i++) {
         int referenced, exec = 0, gone = 0, to, rc;
-        uint32_t f = take_tail(l, &referenced);
-        uintptr_t phys = (uintptr_t)f * PAGE_SIZE;
-        uint32_t ptes;
+        uint32_t f, ptes;
+        uintptr_t phys;
         const char *outer;
 
+        if (!unmap_batch_room()) {
+            freed += batch_flush(&c->batch, c->give_way);
+        }
+        f = take_tail(l, &referenced);
+        phys = (uintptr_t)f * PAGE_SIZE;
         if (!f) {
             break;
         }
@@ -729,10 +817,11 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         }
         put_back(f, to, 0);
         freed += (uint32_t)gone;
-        if (c->give_way && ++tried % LRU_GIVE_WAY == 0) {
-            bkl_mem_break();
+        if (++tried % LRU_GIVE_WAY == 0) {
+            freed += batch_flush(&c->batch, c->give_way);
         }
     }
+    freed += batch_flush(&c->batch, 0);
     count(anon ? &_events.scan_anon : &_events.scan_file, i);
     count(anon ? &_events.steal_anon : &_events.steal_file, freed);
     count(&_events.activate, activated);
@@ -820,6 +909,7 @@ uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanne
     spin_unlock_irqrestore(&lru_lock, flags);
     c.passed = 0;
     c.give_way = give_way;
+    batch_begin(&c.batch);
     if (_anon_reclaim) {
         /* Linux's get_scan_count: anon's share is swappiness of 200. */
         file_want = want - (uint32_t)(((uint64_t)want * (uint32_t)vm_swappiness) / 200u);
@@ -837,6 +927,7 @@ uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanne
     if (freed < want && !mem_reclaim_due()) {
         rescue();
     }
+    freed += batch_end(&c.batch);
     *scanned += file_seen + anon_seen;
     return freed;
 }
