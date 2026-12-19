@@ -16,8 +16,8 @@ void rdp_close_from(int low);
  * session's listening socket, on 3, and run `program`, rdp-session, for
  * `desktop`. Its environment is `runtime` as the runtime directory, what
  * every login has, the caller's XKB_DEFAULT_* variables, the system's
- * keyboards, and those of `more`, which may be NULL, that are not among
- * them. Does not return.
+ * keyboards, its RDP_RENDER_NODE, and those of `more`, which may be NULL,
+ * that are not among them. Does not return.
  */
 void rdp_session_become(const struct passwd *pw, int lfd, const char *runtime, const char *program,
                         const char *desktop, char **more) __attribute__((noreturn));
