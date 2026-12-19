@@ -168,6 +168,12 @@ const char *bkl_mem_scope(int kind, const char *site)
 void bkl_mem_break(void)
 {}
 
+/** No hold of the big lock is timed in the model, so no scan stops for one. */
+uint32_t bkl_hold_us(void)
+{
+    return 0;
+}
+
 /** There is no lock to drop in the model. */
 int bkl_drop(void)
 {

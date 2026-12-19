@@ -159,6 +159,19 @@ int mem_frame_protected(uintptr_t phys)
     return 0;
 }
 
+/** Nor is one when the cache recycles a record. */
+int mem_frame_low(uintptr_t phys)
+{
+    (void)phys;
+    return 0;
+}
+
+/** No reclaim for a group runs, so no scan stops to let a lock go. */
+int mem_reclaim_due(void)
+{
+    return 0;
+}
+
 /** Pressure stall information is not the rows' concern. */
 void psi_memstall_enter(unsigned long *pflags)
 {
