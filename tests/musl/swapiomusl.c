@@ -40,8 +40,8 @@
  *   loopback TCP connection. Once let go, one read has answered all three
  *   faults, and each reads the page whole.
  * * end: with every region unmapped, every slot is free and the swap cache
- *   empty, free memory is back where it was, swapoff succeeds and the
- *   reverse map has no stale or lost record.
+ *   empty, free memory with the kernel's caches is back where it was,
+ *   swapoff succeeds and the reverse map has no stale or lost record.
  *
  * It prints SWAPIOMUSL OK and exits 0 when every check held, or SWAPIOMUSL
  * FAIL with the reason of each that failed and exits 1. Run it as root on a
@@ -83,7 +83,7 @@
 /* The failed checks. */
 static int failures;
 
-/* MemFree, in kB, once the area is on and before any region. */
+/* `free_or_cached`, in kB, once the area is on and before any region. */
 static long free_at_start;
 
 /** Record the failed check `what`. */
@@ -176,6 +176,27 @@ static void progress(const char *what)
            field("/proc/meminfo", "SwapCached"), field("/proc/meminfo", "MemFree"), lag("reads"),
            lag("writes"), lag("writes_failed"), lag("reads_failed"));
     fflush(stdout);
+}
+
+/** Print where memory is after `what`: the free frames and the kernel's
+ * caches, which grow as the rows open files, sockets and pipes. */
+static void memory(const char *what)
+{
+    printf("swapiomusl: %s: MemFree %ld kB, Buffers %ld, Cached %ld, Slab %ld, anon %ld, "
+           "Unevictable %ld\n",
+           what, field("/proc/meminfo", "MemFree"), field("/proc/meminfo", "Buffers"),
+           field("/proc/meminfo", "Cached"), field("/proc/meminfo", "Slab"),
+           field("/proc/meminfo", "Active(anon)") + field("/proc/meminfo", "Inactive(anon)"),
+           field("/proc/meminfo", "Unevictable"));
+    fflush(stdout);
+}
+
+/** Free memory with the kernel's caches, in kB: what every frame the rows
+ * took comes back to, though the heap keeps the pages it grew by. */
+static long free_or_cached(void)
+{
+    return field("/proc/meminfo", "MemFree") + field("/proc/meminfo", "Buffers") +
+           field("/proc/meminfo", "Cached") + field("/proc/meminfo", "Slab");
 }
 
 /* ---- regions and their patterns ---- */
@@ -982,8 +1003,8 @@ static void row_held(void)
     region_drop(&r);
 }
 
-/** The end: every slot free, the swap cache empty, free memory back, and
- * swapoff gives the area back. */
+/** The end: every slot free, the swap cache empty, free memory with the
+ * kernel's caches back, and swapoff gives the area back. */
 static void row_end(const char *device)
 {
     long total = field("/proc/meminfo", "SwapTotal"), looks = 0, mem_free;
@@ -997,10 +1018,12 @@ static void row_end(const char *device)
         }
         nap();
     }
-    mem_free = field("/proc/meminfo", "MemFree");
+    mem_free = free_or_cached();
     progress("end: before swapoff");
-    if (mem_free < free_at_start - 1024) {
-        snprintf(why, sizeof(why), "end: MemFree %ld kB, %ld kB below the start's", mem_free,
+    memory("end: before swapoff");
+    if (mem_free < free_at_start - 256) {
+        snprintf(why, sizeof(why),
+                 "end: free memory and the caches %ld kB, %ld kB below the start's", mem_free,
                  free_at_start - mem_free);
         miss(why);
     }
@@ -1038,8 +1061,9 @@ static int checker(const char *device)
         swapoff(device);
         return 1;
     }
-    free_at_start = field("/proc/meminfo", "MemFree");
+    free_at_start = free_or_cached();
     progress("start");
+    memory("start");
     row_full();
     row_write_errors();
     row_read_errors();
