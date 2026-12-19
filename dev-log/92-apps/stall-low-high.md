@@ -12,8 +12,8 @@ The result: at the milestone's 48243eaa7 with this work on it, the suite's four 
 ## memory.high
 
 * Fault-around mapped file pages without entries in the reverse map, so reclaim did not find them on the page lists and the group's mapped file pages stayed charged. `share_around` now records them.
-* The machine has one set of page lists, so the group's reclaim found the group's pages among everyone's and its referenced pages went to the active list, where the scan for the group did not reach them. It now keeps the group's referenced pages inactive and deactivates the group's active pages, as the group's own lists in Linux would.
-* The reclaim held the big lock 45 to 134 ms while its scan of the file cache waited for `fc_lock`, and 42 and 265 ms in unmaps that waited for a page table's lock and for the other processors' flush. The file cache's scan now runs without the big lock, and the page lists' scan stops at the entry it reached once it has held the lock 2 ms, so the reclaim holds it in slices.
+* The machine has one set of page lists, where Linux keeps one for each group. The group's reclaim now gives half its entries to the active list, deactivating what it finds there, and keeps the group's referenced pages on the inactive list, as the group's own lists in Linux would be short of inactive pages.
+* The reclaim held the big lock 45 to 134 ms while its scan of the file cache waited for `fc_lock`. That scan now runs without the big lock, and the page lists' scan stops at the entry it reached once it has held the lock 2 ms, so that the reclaim holds it in slices. `mem_lock`'s `high` row names the reclaim's sites, the waits of its unmaps for a page table's lock and for the other processors' flush among them, and the time its processor spent in interrupt handlers.
 
 ## memory.low
 
@@ -23,4 +23,4 @@ The result: at the milestone's 48243eaa7 with this work on it, the suite's four 
 
 ## Left for others
 
-* Holds of the machine's reclaim, outside memory.high's, whose running time passed 16 ms: in 3 of the 16 stall runs, 21 to 37 ms in direct reclaim and the heap's shrink, at the file cache's and the buffer cache's locks. Runs before this work had them at 18 to 26 ms. They were not read against `bkl/long`'s samples, which tell the hosts' time from the kernel's.
+* Holds of the machine's reclaim, outside memory.high's, whose running time passed 16 ms: in 3 of the 16 stall runs, 21 to 37 ms in direct reclaim and the heap's shrink, at the file cache's and the buffer cache's locks. Runs of this work without its last change, the count for each thread, had them at 18 to 26 ms. They were not read against `bkl/long`'s samples, which tell the hosts' time from the kernel's.
