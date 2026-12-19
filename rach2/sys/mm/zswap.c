@@ -845,8 +845,8 @@ static int parse_uint(const char *buf, uint32_t len, uint32_t *v)
 /**
  * A write of a parameter's file: `len`, or -EINVAL for a value the
  * parameter does not take, as Linux's param_set_bool and param_set_uint
- * refuse one, and the accept threshold one above 100; -ENOENT for a
- * compressor other than lz4, as Linux's answers one the kernel lacks.
+ * refuse one; -ENOENT for a compressor other than lz4, as Linux's answers
+ * one the kernel lacks. A share above 100 is taken and counts as 100.
  */
 static int32_t param_store(void *obj, int arg, const char *buf, uint32_t len)
 {
@@ -857,7 +857,7 @@ static int32_t param_store(void *obj, int arg, const char *buf, uint32_t len)
     (void)obj;
     switch (arg) {
     case PARAM_ACCEPT:
-        if (parse_uint(buf, len, &v) != 0 || v > 100u) {
+        if (parse_uint(buf, len, &v) != 0) {
             return -EINVAL;
         }
         _accept_percent = v;
@@ -967,15 +967,11 @@ void zswap_start(void)
     char name[16];
     int added[PARAMS];
     int made, dir, i, h = 0;
-    uint32_t v;
 
     classes_init();
     _enabled = kcmdline_param_bool("zswap.enabled", _enabled);
     _max_pool_percent = kcmdline_param_uint("zswap.max_pool_percent", _max_pool_percent);
-    v = kcmdline_param_uint("zswap.accept_threshold_percent", _accept_percent);
-    if (v <= 100u) {
-        _accept_percent = v;
-    }
+    _accept_percent = kcmdline_param_uint("zswap.accept_threshold_percent", _accept_percent);
     if (kcmdline_value("zswap.compressor", name, sizeof(name)) &&
         !is_lz4(name, (uint32_t)k_strlen(name))) {
         klog(KLOG_WARN, "zswap", "compressor %s not available, using lz4", name);
