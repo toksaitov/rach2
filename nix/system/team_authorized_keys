@@ -1,0 +1,8 @@
+# The team's keys, which take root on a real machine from Tailscale's
+# addresses alone: one line for each team account on the testing host, whose
+# loops run the machine's steps. Delete a line to revoke its key.
+from="100.64.0.0/10,fd7a:115c:a1e0::/48",no-agent-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG3hKj6ctDNUAzPzl7UWb/hvjNuXEM/AlM1xz2ySuA/D rach2-team-a
+from="100.64.0.0/10,fd7a:115c:a1e0::/48",no-agent-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILRltB3SjFyg/zQI0/S7wyeWHw37eQcCnTLcROJajcY8 rach2-team-d
+from="100.64.0.0/10,fd7a:115c:a1e0::/48",no-agent-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPKgWs8SxyeJ1xBtkta9zv6VxVzPfPoxR2rdd6uui0Ov rach2-team-m
+from="100.64.0.0/10,fd7a:115c:a1e0::/48",no-agent-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJWrZ0bvYQKdQHphUDmxiCALt0wlQAjWd1EX2SDEzDJ5 rach2-team-s
+from="100.64.0.0/10,fd7a:115c:a1e0::/48",no-agent-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMy//MH6rJGIlwVeCSLDDpMEejrEKjoVdp+gwQEp19ZN rach2-team-v
