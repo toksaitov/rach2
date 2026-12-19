@@ -85,9 +85,9 @@ static struct mm *oom_spaces;
 #define DIRECT_SCAN 128u
 
 /* The batches a reclaim for a memory group makes at most in a call
- * (`mem_reclaim_in`), each source looking at KSWAPD_SCAN entries a batch,
+ * (`mem_reclaim_in`), each source looking at DIRECT_SCAN entries a batch,
  * since its scans pass over the frames of every other group. */
-#define GROUP_PASSES 8u
+#define GROUP_PASSES 32u
 
 /* The processes that may reclaim for themselves at once. The scans run
  * under the big lock, so more would only queue for it, and every other
@@ -204,12 +204,17 @@ static uint32_t refuse_count, refuse_held;
 static wait_queue_t throttle_wq, high_wq;
 static volatile uint32_t kswapd_progress;
 
-/* Whether the round under way passes over frames within memory.low, and
- * whether a source has passed one over since `low_passed` was cleared; and
- * the rounds in a row, over every batch, that passed such frames over and
- * gave less than their batch wanted (`reclaim_batch`). Under the big lock. */
-static int low_protect = 1, low_passed;
+/* The rounds in a row, over every batch, that passed frames within
+ * memory.low over and gave less than their batch wanted (`reclaim_batch`).
+ * Under the big lock. The calling thread keeps its own round's state. */
 static uint64_t low_rounds;
+static struct mem_low_state boot_low;
+
+/** The calling reclaim's memory.low state, even if its scan sleeps. */
+static struct mem_low_state *low_state(void)
+{
+    return current_proc ? &current_proc->reclaim_low : &boot_low;
+}
 
 /* The file cache's refaults of the working set as kswapd last read them
  * (`reclaim_churn`). */
@@ -422,12 +427,26 @@ int mem_may_take(int user_page)
 }
 
 /** The buffer cache as a source: its walks start at its oldest buffer, so
- * a second pass at once would look at the same buffers. */
+ * a second pass at once would look at the same buffers. Kswapd can leave
+ * the big lock while the cache walks and frees under its own locks. */
 static uint32_t bcache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
+    uint32_t irq, got;
+    int depth;
+
     (void)s;
     sc->same = 1;
-    return bcache_scan(sc->want, sc->scan, sc->may_sleep, &sc->written, &sc->scanned);
+    if (!sc->may_sleep) {
+        return bcache_scan(sc->want, sc->scan, 0, &sc->written, &sc->scanned);
+    }
+    irq = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(irq);
+    got = bcache_scan(sc->want, sc->scan, 1, &sc->written, &sc->scanned);
+    irq = kirq_save();
+    bkl_take(depth);
+    kirq_restore(irq);
+    return got;
 }
 
 /** The buffer cache's count of changes (`bcache_changes`). */
@@ -494,9 +513,10 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
                            uint32_t *written, uint64_t *scanned)
 {
     struct mem_shrink_control sc;
+    struct mem_low_state *low = low_state();
     uint64_t changes = s->changes ? s->changes(s) : 0;
     uint32_t freed, start;
-    int passed = low_passed;
+    int passed = low->passed;
     const char *previous;
 
     if (s->idle[can_write] && s->changes && changes == s->idle_at[can_write]) {
@@ -508,7 +528,7 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     sc.want = want;
     sc.scan = scan;
     sc.may_sleep = can_write;
-    low_passed = 0;
+    low->passed = 0;
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, s->name ? s->name : "shrinker");
     start = timer_now_us();
     if (s->scan) {
@@ -526,12 +546,12 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     s->counts.written += sc.written;
     if (freed == 0) {
         s->counts.fruitless++;
-        if (sc.same && s->changes && !low_passed) {
+        if (sc.same && s->changes && !low->passed) {
             s->idle[can_write] = 1;
             s->idle_at[can_write] = changes;
         }
     }
-    low_passed |= passed;
+    low->passed |= passed;
     *written += sc.written;
     *scanned += sc.scanned;
     return freed;
@@ -596,21 +616,21 @@ static uint64_t protect_rounds(uint32_t scan)
  * Linux's reclaim waits on writeback before it turns to memcg_low_reclaim;
  * the choice of a victim waits for those writes too (`mem_balance`).
  */
-static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
-                              uint64_t *scanned)
+static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, uint32_t scan,
+                                    int can_write, uint32_t *written, uint64_t *scanned)
 {
     struct swap_counts swapped;
     uint64_t rounds = 0;
     uint32_t got;
 
     for (;;) {
-        low_passed = 0;
+        low->passed = 0;
         got = sources_round(want, scan, can_write, written, scanned);
         if (got >= want) {
             low_rounds = 0;
             return got;
         }
-        if (!low_passed) {
+        if (!low->passed) {
             return got;
         }
         if (got != 0) {
@@ -628,29 +648,44 @@ static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint3
             break;
         }
     }
-    low_protect = 0;
+    low->override = 1;
     got = sources_round(want, scan, can_write, written, scanned);
-    low_protect = 1;
+    low->override = 0;
     if (got != 0 && charge_ops && charge_ops->low_breached) {
         charge_ops->low_breached();
     }
     return got;
 }
 
+/** Reclaim one batch, preserving a containing round's memory.low state. */
+static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                              uint64_t *scanned)
+{
+    struct mem_low_state *low = low_state(), saved = *low;
+    uint32_t got;
+
+    low->passed = 0;
+    low->override = 0;
+    got = reclaim_batch_round(low, want, scan, can_write, written, scanned);
+    *low = saved;
+    return got;
+}
+
 int mem_frame_protected(uintptr_t phys)
 {
     const struct mem_target *t = current_proc ? current_proc->reclaim_for : NULL;
+    struct mem_low_state *low = low_state();
     int id;
 
     if (t) {
         return !t->in(paging_frame_group(phys), t->arg);
     }
-    if (!low_protect || !charge_ops || !charge_ops->protected) {
+    if (low->override || !charge_ops || !charge_ops->protected) {
         return 0;
     }
     id = paging_frame_group(phys);
     if (id > 0 && charge_ops->protected(id)) {
-        low_passed = 1;
+        low->passed = 1;
         return 1;
     }
     return 0;
@@ -671,9 +706,10 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     for (pass = 0; pass < GROUP_PASSES && got < want; pass++) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         seen = 0;
-        freed = filecache_scan(ask, KSWAPD_SCAN, &seen, &same);
+        freed = filecache_scan(ask, DIRECT_SCAN, &seen, &same);
         if (freed < ask) {
-            freed += lru_shrink(ask - freed, KSWAPD_SCAN, &seen);
+            bkl_mem_break();
+            freed += lru_shrink(ask - freed, DIRECT_SCAN, &seen);
         }
         got += freed;
         scanned_direct += seen;

@@ -168,6 +168,18 @@ const char *bkl_mem_scope(int kind, const char *site)
 void bkl_mem_break(void)
 {}
 
+/** There is no lock to drop in the model. */
+int bkl_drop(void)
+{
+    return 0;
+}
+
+/** Nothing to take again. */
+void bkl_take(int depth)
+{
+    (void)depth;
+}
+
 /** No clock or holds in the model. */
 void bkl_mem_stats(int kind, uint64_t *holds, uint64_t *max_us, const char **site)
 {
