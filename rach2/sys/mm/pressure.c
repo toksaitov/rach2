@@ -647,6 +647,10 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
         if (++low_rounds >= rounds) {
             break;
         }
+        if (!can_write) {
+            return 0;
+        }
+        bkl_mem_break();
     }
     low->override = 1;
     got = sources_round(want, scan, can_write, written, scanned);
