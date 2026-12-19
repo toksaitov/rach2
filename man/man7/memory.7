@@ -57,7 +57,8 @@ seconds while free memory went under the low watermark and the working set
 was thrown out, its pages read back or left with free memory under the min
 watermark and nothing sent to swap, or with no free frame at all, within
 every 10 seconds, as
-systemd-oomd ends a unit with Fedora's limit.
+systemd-oomd ends a unit with Fedora's limit; it ends none while free
+memory is back at the high watermark, since the shortage is over.
 The kernel log names each process ended, with the reason: stall, no
 progress, out of memory or memory.max; see
 .Sx DIAGNOSTICS .
