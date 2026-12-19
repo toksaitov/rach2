@@ -16,7 +16,7 @@
 
 ## Proof
 
-All runs were under KVM on the testing host on 2026-12-19, with the kernels of 436fc9cea.
+All runs were under KVM on the testing host on 2026-12-19, with kernels built from the change on bfca5084f, the milestone's head then.
 
 psimusl, booted as the one program of a RAM root, `/musl/psimusl /dev/disk0`, in a guest of 128 MiB with a disk of 512 MiB holding ext2 with 4 KiB blocks. Seconds the machine's file counted, of what the load's own counts give by Linux's definition:
 
