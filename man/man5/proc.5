@@ -550,7 +550,9 @@ the kibibytes read from and written to the whole disks since boot,
 nr_anon_transparent_hugepages, the transparent huge pages mapped, each
 once however many processes map it, the huge zero page aside;
 nr_swapcached, the pages of the swap cache, and pswpin and pswpout, the
-pages read from swap and written to it since boot; pgactivate and
+pages read from swap's disks and written to them since boot; zswpin,
+zswpout and zswpwb, the pages zswap's pool gave back to faults, took in
+place of a write and wrote back to their slots since boot; pgactivate and
 pgdeactivate, the pages the scans of the page lists moved to an active
 list and to an inactive one, and pgrefill, the pages the scans of the
 active lists looked at; pgsteal_kswapd and pgsteal_direct, the frames the
@@ -942,6 +944,13 @@ and
 are the size and the free room of the swap areas that take pages, as
 .Pa /proc/swaps
 lists them.
+.Li Zswap
+is the memory that zswap's pool of compressed pages takes, its frames and
+the heap pages of its records, and
+.Li Zswapped
+the memory of the pages it holds, as
+.Xr swapon 2
+describes it.
 .Li CommitLimit
 is the most memory that may be committed under
 .Pa vm/overcommit_memory

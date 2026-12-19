@@ -84,6 +84,31 @@ the page is never replaced by zeros.
 Shared anonymous memory, tmpfs and memfd files, System V segments, locked
 regions and pages a device has pinned stay in memory.
 .Pp
+Before a page is written to its slot it goes to zswap, a pool of
+compressed pages in memory, as on Linux: the pool compresses it with LZ4
+and keeps it, and the frame comes back with no write.
+A page of one repeated word takes no room but its record.
+A page that LZ4 cannot bring to 3264 bytes, and one that comes when the
+pool has no room, goes to its slot as before.
+A fault finds the page in the pool first and takes it out as it reads it.
+The pool takes at most
+.Pa /sys/module/zswap/parameters/max_pool_percent
+of memory, 20 at boot; once it is full, the writer writes its oldest pages
+to their slots until it is down to
+.Pa accept_threshold_percent ,
+90, of that, when it takes pages again.
+.Pa enabled
+turns it on and off,
+.Pa compressor
+takes lz4 alone, and the boot line sets each as
+.Ql zswap.NAME=VALUE ;
+.Xr sysfs 5
+lists the parameters and
+.Xr debugfs 5
+the pool's counts.
+.Fn swapoff
+brings the pool's pages of the area back with the rest.
+.Pp
 .Va vm.swappiness ,
 in
 .Pa /proc/sys/vm/swappiness ,
@@ -103,9 +128,9 @@ let go.
 lists the areas on, with their size and use in kilobytes and their
 priorities;
 .Pa /proc/meminfo
-gives SwapTotal, SwapFree and SwapCached,
+gives SwapTotal, SwapFree, SwapCached, Zswap and Zswapped,
 .Pa /proc/vmstat
-nr_swapcached, pswpin and pswpout,
+nr_swapcached, pswpin, pswpout, zswpin, zswpout and zswpwb,
 .Pa /proc/PID/status
 VmSwap, and
 .Pa /proc/PID/smaps
@@ -178,6 +203,20 @@ ends in
 and a call that needs the page in
 .Er EFAULT ,
 that no lock is held across a held read, and that every slot comes back.
+.Pp
+The manual check
+.Pa tests/musl/zswapmusl.c ,
+run as
+.Ql exec /musl/zswapmusl /dev/disk0
+on a machine of 128 MiB with a disk of 512 MiB that
+.Xr mkswap 8
+has prepared, on one processor and on two, lowers
+.Pa max_pool_percent
+to 8 and pushes pages of one word, text, half text and random through the
+pool, its write-back and the disk again and again, checks every page and
+the pool's counts, and has
+.Fn swapoff
+bring back pages the pool holds.
 .Sh ERRORS
 .Bl -tag -width ETXTBSY
 .It Er EPERM
