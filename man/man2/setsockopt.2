@@ -69,7 +69,7 @@ TCP listener ports can be reused after the listener closes without
 this option, but two live listeners share a port only by
 .Dv SO_REUSEPORT .
 .It Dv SO_REUSEPORT
-Set or get a boolean, on a socket of any type.
+Set or get a boolean, on a TCP or UDP socket of either family.
 Sockets of one owner, the effective user that made each, that all have it
 set share an address and port, as on Linux: UDP sockets may bind it, and
 TCP sockets may bind and listen on it.
