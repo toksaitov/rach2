@@ -313,6 +313,7 @@ C_SRC_SHARED = kernel.c \
     sys/lib/krandom.c \
     sys/lib/ksha256.c \
     sys/lib/crc32.c \
+    sys/lib/lz4.c \
     sys/component.c \
     $(DRM_C_SRC) \
     $(DMABUF_C_SRC) \
