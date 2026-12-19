@@ -565,8 +565,12 @@ static void port_link_change(struct hub *h, int port, uint16_t status, uint16_t 
  * status and nothing more. The reported change bits are acknowledged after
  * they have been processed.
  *
- * A connection change closes the previous device even when the port remains
- * connected, and cancels a warm reset owed or in flight. Later reads close
+ * A connection change closes the previous device, and cancels a warm reset
+ * owed or in flight, unless the port of a USB 2 hub still reads connected and
+ * enabled with a running device below and no reset of ours in flight: a
+ * device that left disables its port, so that change left nothing to
+ * enumerate, and the device is kept, as Linux's hub_port_connect_change
+ * keeps it. Each connection change logs the port's status. Later reads close
  * an old connection before power or link recovery. Power-off prevents
  * enumeration and warm resets. A completed warm reset is processed before a
  * new link fault. A new warm reset waits until the old change bits have been
@@ -600,6 +604,18 @@ static void port_read(struct hub *h, int port)
     h->change_reading = 0;
     p->recheck = 0;
     p->to_clear = change & change_mask(h);
+    if (change & C_PORT_CONNECTION_BIT) {
+        klog(KLOG_INFO, "usb", "hub: device %d port %d: connection change, status 0x%x change 0x%x",
+             h->device, port, (unsigned)status, (unsigned)change);
+    }
+    if ((change & C_PORT_CONNECTION_BIT) && !h->super && now && (status & PORT_STAT_ENABLE) &&
+        p->reset == RESET_NONE && usb_core_hub_port_running(h->index, port - 1)) {
+        klog(KLOG_WARN, "usb",
+             "hub: device %d port %d: connection change on an enabled port; "
+             "the device is kept",
+             h->device, port);
+        change = (uint16_t)(change & ~C_PORT_CONNECTION_BIT);
+    }
     if (change & C_PORT_CONNECTION_BIT) {
         p->warm = 0;
         p->warm_pending = 0;

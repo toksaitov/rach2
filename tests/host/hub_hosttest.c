@@ -1538,9 +1538,7 @@ static void concurrent_changes(void)
         model.port_kind[1] = KIND_KBD;
         pump(2000);
         kbd = slot_of_kind(KIND_KBD);
-        if (bits == 2) {
-            model.port_enabled[1] = 0;
-        }
+        model.port_enabled[1] = 0; /* a device that left, or lost its enable */
         model.port_change[1] = (unsigned int)bits | 8u;
         model_change(2);
         pump(2000);
@@ -1763,6 +1761,43 @@ static void address_retries(void)
           model.addresses == 4 && model.reset_requests == 4);
     CHECK("and its slot is given back with the hub alone running",
           closes == 1 && running_count() == 1);
+}
+
+/**
+ * A connection change on a port that still reads connected: a swap, whose
+ * port the departure disabled, closes the old device and enumerates the new
+ * one; a change on a port still enabled keeps the running device, as Linux's
+ * hub_port_connect_change does.
+ */
+static void connection_change_rows(void)
+{
+    int kbd;
+
+    model_reset();
+    model.port_kind[1] = KIND_KBD;
+    pump(2000);
+    kbd = slot_of_kind(KIND_KBD);
+    CHECK("a keyboard is running on port 2", kbd != 0);
+    model.port_enabled[1] = 0;
+    model.port_change[1] |= 1u;
+    model_change(2);
+    pump(2000);
+    CHECK("a connection change on a disabled port closes the old device",
+          closes == 1 && close_order[0] == kbd);
+    CHECK("before a new one is enumerated in its place",
+          slots_given == 3 && slot_of[3].kind == KIND_KBD && slot_of[3].open);
+
+    model_reset();
+    model.port_kind[1] = KIND_KBD;
+    pump(2000);
+    kbd = slot_of_kind(KIND_KBD);
+    CHECK("a keyboard is running on port 2 again", kbd != 0);
+    model.port_change[1] |= 1u;
+    model_change(2);
+    pump(2000);
+    CHECK("a connection change on a port still enabled keeps the device",
+          closes == 0 && slots_given == 2 && slot_of_kind(KIND_KBD) == kbd);
+    CHECK("and clears C_PORT_CONNECTION", cleared(16, 2));
 }
 
 int main(void)
@@ -2093,19 +2128,7 @@ int main(void)
     CHECK("a hub whose read after an acknowledgement comes back short is closed",
           cleared(16, 2) && closes == 1 && running_count() == 0 && slot_of_kind(KIND_KBD) == 0);
 
-    /* A swap: a connection change with the port still connected. */
-    model_reset();
-    model.port_kind[1] = KIND_KBD;
-    pump(2000);
-    kbd = slot_of_kind(KIND_KBD);
-    CHECK("a keyboard is running on port 2", kbd != 0);
-    model.port_change[1] |= 1u;
-    model_change(2);
-    pump(2000);
-    CHECK("a connection change with the device still there closes the old device",
-          closes == 1 && close_order[0] == kbd);
-    CHECK("before a new one is enumerated in its place",
-          slots_given == 3 && slot_of[3].kind == KIND_KBD && slot_of[3].open);
+    connection_change_rows();
 
     /* A port that loses its enable. */
     model_reset();
