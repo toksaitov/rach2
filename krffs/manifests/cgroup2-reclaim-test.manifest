@@ -1,0 +1,4 @@
+# RAM root of the cgroup2 suite's reclaim cases, whose process 1 is the check itself.
+dir 0755 /sbin
+dir 0755 /data
+file 0755 /sbin/init build/utils/sbin/test/cgroup2-reclaim-guest

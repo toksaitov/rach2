@@ -1,0 +1,637 @@
+/*
+ * Prove memory.high's throttle and reclaim and memory.low's protection, as
+ * Linux's cgroup v2 gives them, in a disposable RAM boot with swap off or on
+ * a partition, and power off.
+ */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/swap.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CG   "/sys/fs/cgroup"
+#define DATA "/data"
+#define KIB  1024L
+#define MIB  (1024L * 1024L)
+#define PAGE 4096L
+
+/* The disk: an ext2 partition for the files whose pages the groups read
+ * into the cache, and a swap area, which the swap case turns on. */
+#define FILES_DEV "/dev/disk0p1"
+#define SWAP_DEV  "/dev/disk0p2"
+
+/* memory.high of the throttled groups, and how far past it each grows: a
+ * file read through, anonymous memory that swap can take, and anonymous
+ * memory that, with no swap, only the throttle holds back. */
+#define HIGH_MIB      8
+#define HIGH_FILE_MIB 12
+#define HIGH_SWAP_MIB 12
+#define HIGH_RAM_KIB  (9 * 1024)
+
+/* The slack a group reclaimed toward memory.high may stay above it: what a
+ * charge batch and the pages a reclaim finds under writeback leave. */
+#define HIGH_SLACK (1 * MIB)
+
+/* The neighbour of the throttled groups: its file and anonymous memory. */
+#define NEAR_MIB 4
+
+/* memory.low of the protected group, and what it and its unprotected
+ * neighbour each hold: a file read into the cache and anonymous memory. */
+#define LOW_MIB      24
+#define LOW_FILE_MIB 8
+#define LOW_ANON_MIB 8
+
+/* What the unprotected neighbour gives up before the protected group's
+ * pages are judged, and the most the locked load may take. */
+#define LOW_GIVEN (4 * MIB)
+#define LOAD_MOST 160
+
+/* A child of the check: its ID, the pipe process 1 writes it commands on,
+ * and the one it answers on. */
+struct kid {
+    pid_t pid;
+    int to, from;
+};
+
+/* Whether swap is on a partition, from reclaim=partition on the command
+ * line. */
+static int swapping;
+
+/* The passes of the neighbour's loop, in memory shared with process 1. */
+static volatile long *passes;
+
+/** Print the first error and stop the machine. */
+static void fail(const char *what)
+{
+    int error = errno;
+
+    dprintf(2, "RECLAIM FAIL: %s: %s\n", what, strerror(error));
+    if (getpid() == 1) {
+        reboot(RB_POWER_OFF);
+    }
+    _exit(1);
+}
+
+/** End the check at its first unmet assertion. */
+static void check(int ok, const char *what)
+{
+    if (!ok) {
+        fail(what);
+    }
+}
+
+/** Write a whole record to a control file. Return 0 or the negative errno. */
+static int put(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY);
+    int rc = 0;
+
+    if (fd < 0) {
+        return -errno;
+    }
+    if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) {
+        rc = -errno;
+    }
+    close(fd);
+    return rc;
+}
+
+/** Read the file `name` of the group `grp`, "" for the root, into buf. */
+static void get(const char *grp, const char *name, char *buf, size_t cap)
+{
+    char path[256];
+    ssize_t n;
+    int fd;
+
+    snprintf(path, sizeof(path), CG "%s/%s", grp, name);
+    fd = open(path, O_RDONLY);
+    check(fd >= 0, path);
+    n = read(fd, buf, cap - 1);
+    check(n >= 0, path);
+    buf[n] = 0;
+    close(fd);
+}
+
+/** The number in the file `name` of the group `grp`, or after `key` in it
+ * when key is given. */
+static long long number(const char *grp, const char *name, const char *key)
+{
+    char buf[1024], *at = buf;
+
+    get(grp, name, buf, sizeof(buf));
+    if (key) {
+        at = strstr(buf, key);
+        check(at != NULL, key);
+        at += strlen(key);
+    }
+    return strtoll(at, NULL, 10);
+}
+
+/** The group's memory.current. */
+static long long current(const char *grp)
+{
+    return number(grp, "memory.current", NULL);
+}
+
+/** A count of the group's memory.events. */
+static long long events(const char *grp, const char *key)
+{
+    return number(grp, "memory.events", key);
+}
+
+/** The total of the "some" line of the group's memory.pressure, the first
+ * line, in microseconds of stall. */
+static long long stalled(const char *grp)
+{
+    return number(grp, "memory.pressure", " total=");
+}
+
+/** Set the file `name` of the group `grp` to `value`. */
+static void set(const char *grp, const char *name, const char *value)
+{
+    char path[256];
+
+    snprintf(path, sizeof(path), CG "%s/%s", grp, name);
+    check(put(path, value) == 0, path);
+}
+
+/** The count `key` of /proc/vmstat. */
+static long long vmstat(const char *key)
+{
+    char buf[8192], *at;
+    ssize_t n;
+    int fd = open("/proc/vmstat", O_RDONLY);
+
+    check(fd >= 0, "/proc/vmstat");
+    n = read(fd, buf, sizeof(buf) - 1);
+    check(n > 0, "/proc/vmstat");
+    buf[n] = 0;
+    close(fd);
+    at = strstr(buf, key);
+    check(at != NULL, key);
+    return strtoll(at + strlen(key), NULL, 10);
+}
+
+/** Send `c` down `fd`. */
+static void say(int fd, char c)
+{
+    if (write(fd, &c, 1) != 1) {
+        _exit(92);
+    }
+}
+
+/** The next byte from `fd`, or 0 at its end. */
+static char hear(int fd)
+{
+    char c;
+
+    return read(fd, &c, 1) == 1 ? c : 0;
+}
+
+/** Fork a child into the group `grp` that runs fn with its two pipe ends
+ * once it is there. */
+static struct kid spawn(const char *grp, void (*fn)(int in, int out, long arg), long arg)
+{
+    int down[2], up[2];
+    struct kid k;
+    char procs[256], text[32];
+
+    check(pipe(down) == 0 && pipe(up) == 0, "pipe");
+    k.pid = fork();
+    check(k.pid >= 0, "fork");
+    if (k.pid == 0) {
+        close(down[1]);
+        close(up[0]);
+        if (hear(down[0]) != 'g') {
+            _exit(90);
+        }
+        fn(down[0], up[1], arg);
+        _exit(0);
+    }
+    close(down[0]);
+    close(up[1]);
+    k.to = down[1];
+    k.from = up[0];
+    snprintf(procs, sizeof(procs), CG "%s/cgroup.procs", grp);
+    snprintf(text, sizeof(text), "%d\n", (int)k.pid);
+    check(put(procs, text) == 0, procs);
+    say(k.to, 'g');
+    return k;
+}
+
+/** Whether the child `k` lives. */
+static int alive(const struct kid *k)
+{
+    int status;
+
+    return waitpid(k->pid, &status, WNOHANG) == 0;
+}
+
+/** End the child `k` and reap it. */
+static void retire(struct kid *k)
+{
+    int status;
+
+    kill(k->pid, SIGKILL);
+    check(waitpid(k->pid, &status, 0) == k->pid, "reap");
+    close(k->to);
+    close(k->from);
+}
+
+/** Wait until the group holds no process, then remove it. */
+static void remove_group(const char *grp)
+{
+    char path[256], buf[256];
+
+    for (;;) {
+        get(grp, "cgroup.events", buf, sizeof(buf));
+        if (strstr(buf, "populated 0")) {
+            break;
+        }
+        usleep(10000);
+    }
+    snprintf(path, sizeof(path), CG "%s", grp);
+    check(rmdir(path) == 0, path);
+}
+
+/** Make the group `grp` below the root. */
+static void group(const char *grp)
+{
+    char path[256];
+
+    snprintf(path, sizeof(path), CG "%s", grp);
+    check(mkdir(path, 0755) == 0, path);
+}
+
+/** Write the file `name` of `mib` MiB on the data partition, its pages
+ * numbered, and sync it, so that the reads below find clean pages to
+ * cache. */
+static void make_file(const char *name, long mib)
+{
+    static uint32_t block[16384];
+    char path[128];
+    long i, j;
+    int fd;
+
+    snprintf(path, sizeof(path), DATA "/%s", name);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0, path);
+    for (i = 0; i < mib * MIB / (long)sizeof(block); i++) {
+        for (j = 0; j < (long)(sizeof(block) / sizeof(block[0])); j++) {
+            block[j] = (uint32_t)(i * 16 + j / 1024);
+        }
+        check(write(fd, block, sizeof(block)) == (ssize_t)sizeof(block), path);
+    }
+    check(fsync(fd) == 0, path);
+    close(fd);
+}
+
+/** Read the file `name` through, a little at a time, so that its pages are
+ * cached and charged to the reader's group and the reader keeps no copy. */
+static void read_file(const char *name)
+{
+    static char buf[65536];
+    char path[128];
+    ssize_t n;
+    int fd;
+
+    snprintf(path, sizeof(path), DATA "/%s", name);
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        _exit(93);
+    }
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+    }
+    if (n < 0) {
+        _exit(94);
+    }
+    close(fd);
+}
+
+/** Map `bytes` of new anonymous memory and write each page's number into
+ * it. */
+static uint32_t *touch(long bytes)
+{
+    uint32_t *p =
+        mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    long i;
+
+    if (p == MAP_FAILED) {
+        _exit(95);
+    }
+    for (i = 0; i < bytes / PAGE; i++) {
+        p[i * (PAGE / 4)] = (uint32_t)i;
+        p[i * (PAGE / 4) + 1] = ~(uint32_t)i;
+    }
+    return p;
+}
+
+/** Whether each page of `p` holds what `touch` wrote. */
+static int intact(const uint32_t *p, long bytes)
+{
+    long i;
+
+    for (i = 0; i < bytes / PAGE; i++) {
+        if (p[i * (PAGE / 4)] != (uint32_t)i || p[i * (PAGE / 4) + 1] != ~(uint32_t)i) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** A throttled group's reader: read its file through, say so, and wait. */
+static void file_reader(int in, int out, long unused)
+{
+    (void)unused;
+    read_file("high");
+    say(out, 'r');
+    (void)hear(in);
+}
+
+/** A throttled group's grower: touch `kib` KiB of anonymous memory, say
+ * so, and on 'v' say whether it still holds what was written. */
+static void grower(int in, int out, long kib)
+{
+    uint32_t *p = touch(kib * KIB);
+
+    say(out, 'r');
+    while (hear(in) == 'v') {
+        say(out, intact(p, kib * KIB) ? 'y' : 'n');
+    }
+}
+
+/** The throttled groups' neighbour: read its file and touch its memory,
+ * say so, and then read and write both again without end, counting each
+ * pass. */
+static void neighbour(int in, int out, long unused)
+{
+    long bytes = NEAR_MIB * MIB, i;
+    uint32_t *p;
+
+    (void)in;
+    (void)unused;
+    read_file("near");
+    p = touch(bytes);
+    say(out, 'r');
+    for (;;) {
+        read_file("near");
+        for (i = 0; i < bytes / PAGE; i++) {
+            p[i * (PAGE / 4) + 2]++;
+        }
+        (*passes)++;
+    }
+}
+
+/** A holder of memory.low's check: read its file into the cache, touch its
+ * anonymous memory, say so, and wait. */
+static void holder(int in, int out, long which)
+{
+    read_file(which ? "protected" : "open");
+    (void)touch(LOW_ANON_MIB * MIB);
+    say(out, 'r');
+    (void)hear(in);
+}
+
+/** The load: take and lock a MiB of new memory for each byte read, and
+ * answer each, so that the global reclaim must find its frames elsewhere. */
+static void load(int in, int out, long unused)
+{
+    (void)unused;
+    while (hear(in) == 'm') {
+        char *p = mmap(NULL, MIB, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED | MAP_POPULATE, -1, 0);
+
+        if (p == MAP_FAILED) {
+            _exit(96);
+        }
+        if (mlock(p, MIB) != 0) {
+            _exit(97);
+        }
+        memset(p, 0x5a, MIB);
+        say(out, 'm');
+    }
+}
+
+/** Wait for the child `k` to say it is ready. */
+static void ready(const struct kid *k, const char *what)
+{
+    check(hear(k->from) == 'r', what);
+}
+
+/** Whether the group's memory.events count no OOM and no kill. */
+static int no_oom(const char *grp)
+{
+    return events(grp, "\noom ") == 0 && events(grp, "oom_kill ") == 0;
+}
+
+/**
+ * memory.high throttles and reclaims a group that grows past it, with no
+ * OOM kill, counts high in memory.events and the stall in memory.pressure,
+ * and leaves a neighbour under its own memory.high alone: its cached pages
+ * stay, it counts no high and no stall.
+ */
+static void check_high(void)
+{
+    char high[32];
+    struct kid near, reader, grow;
+    long long near0, kills = vmstat("oom_kill ");
+    long grown = swapping ? HIGH_SWAP_MIB * 1024L : HIGH_RAM_KIB;
+
+    snprintf(high, sizeof(high), "%dM\n", HIGH_MIB);
+    group("/near");
+    group("/file");
+    group("/anon");
+    set("/near", "memory.high", "64M\n");
+    set("/file", "memory.high", high);
+    set("/anon", "memory.high", high);
+
+    near = spawn("/near", neighbour, 0);
+    ready(&near, "the neighbour reads its file and touches its memory");
+    near0 = current("/near");
+    check(near0 >= 2 * NEAR_MIB * MIB, "the neighbour's file and memory are charged to it");
+
+    /* A file read past memory.high: the cache charged to the group is
+     * reclaimed back toward it. */
+    reader = spawn("/file", file_reader, 0);
+    ready(&reader, "the reader reads its file through");
+    check(alive(&reader), "the reader lives past memory.high");
+    check(events("/file", "high ") >= 1, "memory.events counts high for the file's group");
+    check(current("/file") <= HIGH_MIB * MIB + HIGH_SLACK,
+          "the file's cache is reclaimed back toward memory.high");
+    check(no_oom("/file"), "the file's group counts no OOM");
+    retire(&reader);
+
+    /* Anonymous memory past memory.high: with swap the group is reclaimed
+     * back toward it, and without swap it is throttled. */
+    grow = spawn("/anon", grower, grown);
+    ready(&grow, "the grower touches its memory");
+    check(alive(&grow), "the grower lives past memory.high");
+    check(events("/anon", "high ") >= 1, "memory.events counts high for the grower's group");
+    check(no_oom("/anon"), "the grower's group counts no OOM");
+    dprintf(1,
+            "reclaim: the grower touched %ld KiB under memory.high of %d MiB and holds %lld KiB, "
+            "with high %lld and a stall of %lld us\n",
+            grown, HIGH_MIB, current("/anon") / KIB, events("/anon", "high "), stalled("/anon"));
+    check(stalled("/anon") > 0, "memory.pressure shows the grower's stall");
+    if (swapping) {
+        check(current("/anon") <= HIGH_MIB * MIB + HIGH_SLACK,
+              "the grower's memory is reclaimed back toward memory.high");
+    } else {
+        check(current("/anon") >= grown * KIB, "with no swap the grower's memory stays charged");
+    }
+    set("/anon", "memory.high", "max\n");
+    say(grow.to, 'v');
+    check(hear(grow.from) == 'y', "the grower's memory holds what it wrote");
+    retire(&grow);
+
+    check(alive(&near), "the neighbour lives");
+    check(*passes > 0, "the neighbour's loop goes on");
+    check(current("/near") >= near0, "the neighbour keeps its cached pages and memory");
+    check(events("/near", "high ") == 0, "the neighbour counts no high");
+    check(stalled("/near") == 0, "the neighbour shows no stall");
+    retire(&near);
+    check(vmstat("oom_kill ") == kills, "no process is ended for memory");
+    remove_group("/near");
+    remove_group("/file");
+    remove_group("/anon");
+}
+
+/** Take a MiB more for the load `k`. */
+static void step(const struct kid *k)
+{
+    say(k->to, 'm');
+    check(hear(k->from) == 'm', "the load takes and locks a MiB");
+}
+
+/**
+ * Under the global pressure of a locked load, a group within its
+ * memory.low keeps its pages while an unprotected neighbour gives its up,
+ * and memory.events counts low once only protected pages are left.
+ */
+static void check_low(void)
+{
+    char low[32];
+    struct kid kept, open, heavy;
+    long long kept0, open0, kills = vmstat("oom_kill ");
+    long taken = 0;
+
+    snprintf(low, sizeof(low), "%dM\n", LOW_MIB);
+    group("/kept");
+    group("/open");
+    group("/load");
+    set("/kept", "memory.low", low);
+    check(number("/kept", "memory.low", NULL) == LOW_MIB * MIB, "read memory.low");
+    kept = spawn("/kept", holder, 1);
+    ready(&kept, "the protected group reads its file and touches its memory");
+    open = spawn("/open", holder, 0);
+    ready(&open, "the open group reads its file and touches its memory");
+    kept0 = current("/kept");
+    open0 = current("/open");
+    check(kept0 >= (LOW_FILE_MIB + LOW_ANON_MIB) * MIB && kept0 <= LOW_MIB * MIB,
+          "the protected group's charge lies within memory.low");
+    check(open0 >= (LOW_FILE_MIB + LOW_ANON_MIB) * MIB, "the open group's pages are charged");
+
+    heavy = spawn("/load", load, 0);
+    while (current("/open") > open0 - LOW_GIVEN) {
+        check(taken < LOAD_MOST, "the open group gives up its pages under pressure");
+        step(&heavy);
+        taken++;
+    }
+    dprintf(1,
+            "reclaim: the load took %ld MiB for the open group to give %ld MiB; the protected "
+            "group holds %lld KiB of %lld\n",
+            taken, LOW_GIVEN / MIB, current("/kept") / KIB, kept0 / KIB);
+    check(current("/kept") >= kept0, "the protected group keeps its pages");
+    check(events("/kept", "low ") == 0, "memory.events counts no low while others give");
+    dprintf(1, "reclaim: low passed\n");
+
+    while (events("/kept", "low ") == 0) {
+        check(taken < LOAD_MOST, "the protection is overrun once only it is left");
+        step(&heavy);
+        taken++;
+        dprintf(1, "reclaim: the load holds %ld MiB; the open group %lld KiB, the protected %lld\n",
+                taken, current("/open") / KIB, current("/kept") / KIB);
+    }
+    check(alive(&heavy), "no process is ended for memory");
+    retire(&heavy);
+    dprintf(1, "reclaim: the load took %ld MiB to overrun the protection\n", taken);
+    check(current("/kept") < kept0, "the overrun protection gives pages");
+    check(alive(&kept) && alive(&open), "no process is ended for memory");
+    check(no_oom("/kept") && no_oom("/open") && no_oom("/load"), "the groups count no OOM");
+    retire(&kept);
+    retire(&open);
+    check(vmstat("oom_kill ") == kills, "no process is ended for memory");
+    remove_group("/kept");
+    remove_group("/open");
+    remove_group("/load");
+}
+
+/** Whether the command line asks for swap on its partition. */
+static int swap_asked(void)
+{
+    char line[1024];
+    ssize_t n;
+    int fd = open("/proc/cmdline", O_RDONLY);
+
+    check(fd >= 0, "/proc/cmdline");
+    n = read(fd, line, sizeof(line) - 1);
+    check(n >= 0, "/proc/cmdline");
+    line[n] = 0;
+    close(fd);
+    return strstr(line, "reclaim=partition") != NULL;
+}
+
+/** Turn on the swap partition, whose header the disk's rule wrote. */
+static void swap_on(void)
+{
+    check(swapon(SWAP_DEV, 0) == 0, "swapon");
+}
+
+/** Prove memory.high and memory.low, report to the console and power off.
+ * Exits with failure when a check or the power-off fails. */
+int main(void)
+{
+    int fd = open("/dev/console", O_RDWR);
+
+    if (fd >= 0) {
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2) {
+            close(fd);
+        }
+    }
+    passes = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    check(passes != MAP_FAILED, "shared counts");
+    swapping = swap_asked();
+    if (swapping) {
+        swap_on();
+    }
+    check(mount(FILES_DEV, DATA, "ext2", 0, NULL) == 0, "mount the data partition");
+    make_file("high", HIGH_FILE_MIB);
+    make_file("near", NEAR_MIB);
+    make_file("protected", LOW_FILE_MIB);
+    make_file("open", LOW_FILE_MIB);
+    check(put(CG "/cgroup.subtree_control", "+memory\n") == 0, "enable the memory controller");
+    dprintf(1, "reclaim: ready with swap %s\n", swapping ? "on a partition" : "off");
+
+    check_high();
+    dprintf(1, "reclaim: high passed\n");
+    check_low();
+
+    check(umount(DATA) == 0, "unmount the data partition");
+    dprintf(1, "RECLAIM OK\n");
+    reboot(RB_POWER_OFF);
+    fail("power off");
+    return 1;
+}

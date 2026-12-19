@@ -216,6 +216,7 @@ struct mm;
 struct tgroup;
 struct fd_gone_hold;
 struct css_set;
+struct mem_target;
 
 /* A record on a wait queue: one is in every process record, for the one
  * queue a process sleeps on, `poll` supplies one per watched object from an
@@ -580,6 +581,14 @@ struct process {
      * user mode, whose penalty that return takes (WORK_MEMHIGH,
      * `mem_high_return`); the memory controller adds, the thread clears. */
     uint32_t memcg_high;
+    /* The pages left of the thread's last charge batch, which the memory
+     * controller judges against memory.high only when a charge takes a new
+     * batch, as Linux's per-processor stock of charged pages; the thread's
+     * own charges alone change it. */
+    uint32_t memcg_stock;
+    /* The memory group the thread reclaims for (`mem_reclaim_in`), whose
+     * frames alone its scans may take, or NULL. */
+    const struct mem_target *reclaim_for;
     /* The frame allocator refused this thread a user page since its last
      * page fault began: the fault is one of memory, not of the address. */
     uint32_t frame_refused;

@@ -76,6 +76,11 @@ static struct mm *oom_spaces;
 #define KSWAPD_SCAN 512u
 #define DIRECT_SCAN 128u
 
+/* The batches a reclaim for a memory group makes at most in a call
+ * (`mem_reclaim_in`), each source looking at KSWAPD_SCAN entries a batch,
+ * since its scans pass over the frames of every other group. */
+#define GROUP_PASSES 8u
+
 /* The processes that may reclaim for themselves at once. The scans run
  * under the big lock, so more would only queue for it, and every other
  * thread with them; the rest wait for kswapd instead, as Linux throttles
@@ -153,8 +158,11 @@ static wait_queue_t throttle_wq, high_wq;
 static volatile uint32_t kswapd_progress;
 
 /* Whether the round under way passes over frames within memory.low, and
- * whether a source has passed one over since `low_passed` was cleared. */
+ * whether a source has passed one over since `low_passed` was cleared; and
+ * the rounds in a row, over every batch, that passed such frames over and
+ * gave less than their batch wanted (`reclaim_batch`). Under the big lock. */
 static int low_protect = 1, low_passed;
+static uint64_t low_rounds;
 
 /* The file cache's refaults of the working set as kswapd last read them
  * (`reclaim_churn`). */
@@ -495,31 +503,98 @@ static uint32_t sources_round(uint32_t want, uint32_t scan, int can_write, uint3
     return got;
 }
 
-/** One batch: a round of the sources that passes over frames within
- * memory.low, and when it gave nothing and passed some over, a round that
- * takes them, as Linux's shrink_node retries with memcg_low_reclaim. */
+/** The rounds of the sources after which they have looked at each entry of
+ * the file cache and of the page lists they scan twice, as a page an entry
+ * reached is judged again before it goes: the file cache's scan looks at
+ * `scan` entries a round and the page lists' at `scan` of the file lists or,
+ * while swap takes pages, at half of it on each kind's, when they find
+ * nothing but frames to pass over; the unevictable list is not scanned. */
+static uint64_t protect_rounds(uint32_t scan)
+{
+    struct lru_counts c;
+    uint64_t rounds;
+    uint32_t room = swap_active() ? scan / 2u : scan;
+
+    lru_counts(&c);
+    rounds =
+        filecache_pages() / scan + (c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE]) / room;
+    if (swap_active()) {
+        rounds += (c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON]) / room;
+    }
+    return 2u * (rounds + 1u);
+}
+
+/**
+ * One batch: rounds of the sources that pass over frames within memory.low,
+ * and when they gave nothing, one that takes them, as Linux's
+ * do_try_to_free_pages retries with memcg_low_reclaim only once its whole
+ * pass gave too little. A round that gave nothing but passed such frames
+ * over, which go to the young end, is made again until the rounds in a row
+ * that gave less than their batch wanted, of this batch and those before it
+ * (`low_rounds`), have looked at every entry of the file cache and the page
+ * lists (`protect_rounds`), so that frames past the protected ones are found
+ * first; while nothing but protected frames is left, each batch then takes
+ * them after one round. A round that gives all its batch wants starts the
+ * count again; one that gives less ends its batch and is counted, so that a
+ * trickle of frames does not hold off the protected ones. While pages wait
+ * for their writes to swap, whose frames go when the writes end, a
+ * fruitless round ends the batch with nothing and is not counted, as
+ * Linux's reclaim waits on writeback before it turns to memcg_low_reclaim;
+ * the choice of a victim waits for those writes too (`mem_balance`).
+ */
 static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
                               uint64_t *scanned)
 {
+    struct swap_counts swapped;
+    uint64_t rounds = 0;
     uint32_t got;
 
-    low_passed = 0;
-    got = sources_round(want, scan, can_write, written, scanned);
-    if (got == 0 && low_passed) {
-        low_protect = 0;
+    for (;;) {
+        low_passed = 0;
         got = sources_round(want, scan, can_write, written, scanned);
-        low_protect = 1;
-        if (got != 0 && charge_ops && charge_ops->low_breached) {
-            charge_ops->low_breached();
+        if (got >= want) {
+            low_rounds = 0;
+            return got;
         }
+        if (!low_passed) {
+            return got;
+        }
+        if (got != 0) {
+            low_rounds++;
+            return got;
+        }
+        swap_counts(&swapped);
+        if (swapped.writeback != 0) {
+            return 0;
+        }
+        if (rounds == 0) {
+            rounds = protect_rounds(scan);
+        }
+        if (++low_rounds >= rounds) {
+            break;
+        }
+        if (!can_write) {
+            return 0;
+        }
+        bkl_mem_break();
+    }
+    low_protect = 0;
+    got = sources_round(want, scan, can_write, written, scanned);
+    low_protect = 1;
+    if (got != 0 && charge_ops && charge_ops->low_breached) {
+        charge_ops->low_breached();
     }
     return got;
 }
 
 int mem_frame_protected(uintptr_t phys)
 {
+    const struct mem_target *t = current_proc ? current_proc->reclaim_for : NULL;
     int id;
 
+    if (t) {
+        return !t->in(paging_frame_group(phys), t->arg);
+    }
     if (!low_protect || !charge_ops || !charge_ops->protected) {
         return 0;
     }
@@ -529,6 +604,42 @@ int mem_frame_protected(uintptr_t phys)
         return 1;
     }
     return 0;
+}
+
+uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
+{
+    uint32_t got = 0, ask, freed, seen, pass;
+    unsigned long pflags;
+    int same;
+    const char *previous;
+
+    if (!current_proc || want == 0) {
+        return 0;
+    }
+    psi_memstall_enter(&pflags);
+    current_proc->reclaiming++;
+    current_proc->reclaim_for = t;
+    previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memory.high");
+    for (pass = 0; pass < GROUP_PASSES && got < want; pass++) {
+        ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
+        seen = 0;
+        freed = filecache_scan(ask, KSWAPD_SCAN, &seen, &same);
+        if (freed < ask) {
+            freed += lru_shrink(ask - freed, KSWAPD_SCAN, &seen);
+        }
+        got += freed;
+        scanned_direct += seen;
+        if (seen == 0) {
+            break;
+        }
+        bkl_mem_break();
+    }
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
+    current_proc->reclaim_for = NULL;
+    current_proc->reclaiming--;
+    reclaimed_frames += got;
+    psi_memstall_leave(&pflags);
+    return got;
 }
 
 /** Log a reclaim that gave `got` frames back, `written` of them written
