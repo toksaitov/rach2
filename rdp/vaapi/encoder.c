@@ -70,8 +70,9 @@ struct h264 {
     uint8_t *last[2];
     int qp[2];      /* each view's quantizer when last coded, or -1 */
     int fine[2];    /* each view refined as far as it goes, as in sharp */
-    /* The driver takes a quantizer for a region of each picture, so that a
-     * VA path at a bit rate codes at constant quantizers it chooses itself,
+    /* The driver takes a quantizer for a region of each picture and the
+     * picture is large enough, as takes_qp() says, so that a VA path at a
+     * bit rate codes at constant quantizers it chooses itself,
      * a refinement at RDP_SHARP_QP, and keeps its stream through a change of
      * rate; without it the path codes at the constant bit rate it opened
      * with. */
@@ -138,20 +139,32 @@ static const char *render_node(void)
     return node && *node ? node : "/dev/dri/renderD128";
 }
 
+/* The least picture, in pixels, that codes at its own quantizers: one
+ * larger than 1920x1080. On the HD 4400, i965 takes half as long again to
+ * code a picture at its own quantizers as at a constant bit rate, 24.5 ms
+ * against 15.5 at 1496x846, and a scroll there lost a tenth of its frames to
+ * it; at 2992x1692 the client's decoding sets the pace, and passes at a
+ * constant bit rate took up to 1.7 s to make text sharp where passes at its
+ * own quantizers took under 0.5 s. */
+#define OWN_QP_AREA (1920u * 1080u + 1u)
+
 /**
- * Whether the driver takes a quantizer delta for a region of a picture in
- * the profile and entry point that FFmpeg's h264_vaapi opens, High and
- * EncSlice. At a constant quantizer FFmpeg then passes each picture's
- * AV_FRAME_DATA_REGIONS_OF_INTEREST to it. RDP_VAAPI_CBR, set and not
- * empty, keeps the constant bit rate.
+ * Whether to code a picture of `area` pixels at quantizers of our own: when
+ * the driver takes a quantizer delta for a region of a picture in the
+ * profile and entry point that FFmpeg's h264_vaapi opens, High and
+ * EncSlice, and the picture is OWN_QP_AREA or larger. At a constant
+ * quantizer FFmpeg then passes each picture's
+ * AV_FRAME_DATA_REGIONS_OF_INTEREST to it. RDP_VAAPI_CBR, set and not empty,
+ * keeps the constant bit rate at every size, and RDP_VAAPI_QP, set and not
+ * empty, takes its own quantizers at every size.
  */
-static int takes_qp(VADisplay display)
+static int takes_qp(VADisplay display, uint64_t area)
 {
-    const char *cbr = getenv("RDP_VAAPI_CBR");
+    const char *cbr = getenv("RDP_VAAPI_CBR"), *own = getenv("RDP_VAAPI_QP");
     VAConfigAttrib attr = {.type = VAConfigAttribEncROI};
     VAConfigAttribValEncROI roi;
 
-    if ((cbr && *cbr) ||
+    if ((cbr && *cbr) || (area < OWN_QP_AREA && !(own && *own)) ||
         vaGetConfigAttributes(display, VAProfileH264High, VAEntrypointEncSlice, &attr, 1) !=
             VA_STATUS_SUCCESS ||
         attr.value == VA_ATTRIB_NOT_SUPPORTED)
@@ -175,7 +188,7 @@ static int open_device(struct h264 *h)
     if (av_hwdevice_ctx_create(&h->device, AV_HWDEVICE_TYPE_VAAPI, node, NULL, 0) < 0)
         return -ENOTSUP;
     h->display = ((AVVAAPIDeviceContext *)((AVHWDeviceContext *)h->device->data)->hwctx)->display;
-    h->roi = takes_qp(h->display);
+    h->roi = takes_qp(h->display, (uint64_t)h->config.width * h->config.height);
     h->base.rate_restarts = !h->roi;
     h->surfaces = av_hwframe_ctx_alloc(h->device);
     if (!h->surfaces)
@@ -212,7 +225,7 @@ static int buffer_bits(const struct h264 *h, int refine)
  * that rate; refinements need its cap on the rate factor, which only that
  * mode has. VA-API codes at a constant quantizer, RDP_SHARP_QP for every
  * slice, which each picture's region of interest moves to the one chosen,
- * or, where the driver takes no regions, at a constant bit rate.
+ * or, where takes_qp() says not to, at a constant bit rate.
  */
 static int open_codec(struct h264 *h)
 {

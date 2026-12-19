@@ -538,7 +538,9 @@ static void check_refine(enum rdp_codec codec)
  * 100 kbit/s comes out coarser than sharp; one refinement codes the whole
  * picture at RDP_SHARP_QP, calls it sharp and brings its luma over 6 dB
  * nearer the page; a change of rate starts no new stream; and a letter typed
- * then, at 2 Mbit/s, is coded sharp at once. The figures are printed.
+ * then, at 2 Mbit/s, is coded sharp at once. RDP_VAAPI_QP has the page
+ * coded at the encoder's own quantizers, which it takes alone only for a
+ * picture larger than 1920x1080. The figures are printed.
  */
 static void check_va(void)
 {
@@ -565,6 +567,7 @@ static void check_va(void)
     assert(ops && decoder);
     decoder->thread_count = 1;
     assert(avcodec_open2(decoder, NULL, NULL) == 0);
+    setenv("RDP_VAAPI_QP", "1", 1);
     rc = ops->open(&config, &encoder);
     if (rc) {
         fprintf(stderr, "rdp-graphics: vaapi: %s does not open: %s\n", ops->name, strerror(-rc));
