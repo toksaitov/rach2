@@ -1042,18 +1042,25 @@ do_clock()
         command -v $t > /dev/null && term=$t && break
     done
     [ -n "$term" ] || fail "clock: no terminal to show a clock in"
-    # The clock's shell keeps its errors in clock.err, which the account
-    # writes, since the terminal shows them on the screen alone.
+    # The terminal shows the clock's errors on the screen alone, so its
+    # loop's errors and end go to clock.err, which the account writes, and
+    # clock.log ends with the terminal's; a status is 128 and the number of
+    # the signal that ended it.
     : > "$DIR/clock.err"
     chown "$account" "$DIR/clock.err"
-    # shellcheck disable=SC2016 # the clock's shell expands it
-    script="exec 2>> $DIR/clock.err; "'while :; do printf "\033[2J\033[H  %s" "$(date +%T)"; sleep 1; done'
+    cat > "$DIR/clock.sh" << EOF
+exec 2>> $DIR/clock.err
+sh -c 'while :; do printf "\\033[2J\\033[H  %s" "\$(date +%T)"; sleep 1; done'
+s=\$?
+echo "clock: the loop ended at \$(date +%T): status \$s" >&2
+EOF
     case $term in
-        xfce4-terminal) set -- xfce4-terminal --disable-server --title=memaccept-clock --geometry=24x3 -x sh -c "$script" ;;
-        xterm) set -- xterm -T memaccept-clock -geometry 24x3 -e sh -c "$script" ;;
+        xfce4-terminal) set -- xfce4-terminal --disable-server --title=memaccept-clock --geometry=24x3 -x sh "$DIR/clock.sh" ;;
+        xterm) set -- xterm -T memaccept-clock -geometry 24x3 -e sh "$DIR/clock.sh" ;;
     esac
-    # shellcheck disable=SC2086 # vars is NAME=VALUE words without spaces
-    setsid runuser -u "$account" -- env -i HOME="$home" PATH="$PATH" $vars GDK_BACKEND=wayland,x11 "$@" \
+    # shellcheck disable=SC2086,SC2016 # vars is NAME=VALUE words; sh expands
+    setsid runuser -u "$account" -- env -i HOME="$home" PATH="$PATH" $vars GDK_BACKEND=wayland,x11 \
+        sh -c '"$@"; s=$?; echo "clock: the terminal ended at $(date +%T): status $s"' sh "$@" \
         < /dev/null > "$DIR/clock.log" 2>&1 &
     echo $! > "$DIR/clock.pid"
     say "clock: $term in $account's remote desktop, session process $found"

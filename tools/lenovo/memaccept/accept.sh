@@ -373,7 +373,7 @@ for n in $(echo "$cases" | tr , ' '); do
     case " $probes " in
         *" rdp "*)
             t "kill -0 \$(cat $DIR/clock.pid)" 2> /dev/null || {
-                echo "memaccept: case $n $1: the clock ended: $(t "tail -n 2 $DIR/clock.err" 2> /dev/null | tr '\n' ' ')" |
+                echo "memaccept: case $n $1: the clock ended: $(t "tail -qn 2 $DIR/clock.log $DIR/clock.err" 2> /dev/null | tr '\n' ' ')" |
                     tee -a "$out/case-$n.txt"
                 t "sh $DIR/target.sh $DIR clock $account" | tee -a "$out/case-$n.txt"
             }
