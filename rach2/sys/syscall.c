@@ -56,6 +56,7 @@
 #include "fs/procfs.h"
 #include "mm/paging.h"
 #include "mm/pressure.h"
+#include "mm/swap.h"
 #include "mm/pagecache.h"
 #include "mm/heap.h"
 #include "mm/usercopy.h"
@@ -3327,8 +3328,10 @@ long sys_times(isr_params_t *params)
  * as Linux gives them, the count of process records including unreaped
  * children, total and free RAM from the frame counts, the buffer cache's
  * pages as the buffer RAM, which free(1) adds to /proc/meminfo's Cached for
- * its buff/cache, mem_unit = 1; shared and swap figures are reported as zero
- * (not tracked). Its argument is struct sysinfo *.
+ * its buff/cache, and the swap areas' slots and the free ones (mm/swap.h);
+ * sharedram is 0. As Linux's do_sysinfo, the sizes are in bytes, mem_unit 1,
+ * when their sum fits a long, and in pages, mem_unit the page size, when it
+ * does not. Its argument is struct sysinfo *.
  *
  * The structure is Linux's, whose tail pads it to 64 bytes where a long has
  * 32 bits and to nothing where it has 64: 64 bytes on i686 and 112 on
@@ -3350,6 +3353,8 @@ long sys_sysinfo(isr_params_t *params)
         char bytes[64];
     } u;
     uint32_t avg[3];
+    struct swap_counts swap;
+    uint64_t ram, bytes;
     int n = 0;
 
     if (!SC_ARG(params, 0)) {
@@ -3368,17 +3373,23 @@ long sys_sysinfo(isr_params_t *params)
     u.si.loads[0] = avg[0] << (16 - SCHED_LOAD_SHIFT);
     u.si.loads[1] = avg[1] << (16 - SCHED_LOAD_SHIFT);
     u.si.loads[2] = avg[2] << (16 - SCHED_LOAD_SHIFT);
-    u.si.totalram = (unsigned long)frame_total_count() * PAGE_SIZE;
-    u.si.freeram = (unsigned long)frame_free_count() * PAGE_SIZE;
+    swap_counts(&swap);
+    ram = frame_total_count();
+    u.si.mem_unit = PAGE_SIZE;
+    bytes = (ram + swap.total) * PAGE_SIZE;
+    if (bytes / PAGE_SIZE == ram + swap.total && (unsigned long)bytes == bytes) {
+        u.si.mem_unit = 1;
+    }
+    u.si.totalram = (unsigned long)(ram * (PAGE_SIZE / u.si.mem_unit));
+    u.si.freeram = (unsigned long)((uint64_t)frame_free_count() * (PAGE_SIZE / u.si.mem_unit));
     u.si.sharedram = 0;
-    u.si.bufferram = (unsigned long)bcache_resident() * PAGE_SIZE;
-    u.si.totalswap = 0;
-    u.si.freeswap = 0;
+    u.si.bufferram = (unsigned long)((uint64_t)bcache_resident() * (PAGE_SIZE / u.si.mem_unit));
+    u.si.totalswap = (unsigned long)(swap.total * (PAGE_SIZE / u.si.mem_unit));
+    u.si.freeswap = (unsigned long)(swap.free * (PAGE_SIZE / u.si.mem_unit));
     u.si.procs = (uint16_t)n;
     u.si.pad = 0;
     u.si.totalhigh = 0;
     u.si.freehigh = 0;
-    u.si.mem_unit = 1;
     if (copy_to_user((void __user *)SC_ARG(params, 0), &u, sizeof(u)) != 0) {
         return -EFAULT;
     }
