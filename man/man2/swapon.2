@@ -25,6 +25,12 @@ The area holds pages of 4 KiB; its first page and the bad pages are never
 used, and a header whose last page lies past the end of the device or file
 is refused.
 .Pp
+The ordinary kernel takes no raw write to a disk node, as
+.Xr disk 4
+says, so
+.Xr mkswap 8
+prepares a partition on the recovery kernel or on another machine; a swap
+file is prepared in place.
 A block device must be a partition or a whole disk whose sectors no mount
 and no other area holds; swapping claims them, so that a mount of them
 answers
@@ -127,10 +133,16 @@ cat /proc/swaps
 swapoff -a
 .Ed
 .Pp
-The default suite's
-.Pa tests/musl/swapmusl.c
-fills more memory than the machine has with distinct patterns, through a
-fork and its copies, and checks every page, the counts in
+The manual check
+.Pa tests/musl/swapmusl.c ,
+run from the debug shell of a QEMU machine of 128 MiB as
+.Ql exec /musl/swapmusl /dev/disk0 /dev/disk1
+with a disk that
+.Xr mkswap 8
+has prepared and a second that holds an ext2 volume of 4 KiB blocks, fills
+more memory than the machine has with distinct patterns, through a fork
+and its copies, on the partition and then on a swap file it makes on the
+volume, and checks every page, the counts in
 .Pa /proc ,
 and that
 .Fn swapoff
@@ -181,5 +193,6 @@ reads back, could not be read.
 .El
 .Sh SEE ALSO
 .Xr busybox-util-linux 1 ,
+.Xr disk 4 ,
 .Xr proc 5 ,
 .Xr memory 7
