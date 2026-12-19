@@ -167,10 +167,12 @@ let
       '';
 
   # labwc that moves its keyboards to the next layout on SIGUSR1, which the
-  # panel's mark sends at the machine, on a wlroots that brings back an output
-  # without a fixed mode; the two patches say why. It takes the place of
-  # NixOS's everywhere, the remote desktop's and the login window's too.
-  # wlroots 0.20.3 needs no patch.
+  # panel's mark sends at the machine, and gives a program it starts no
+  # protection from the OOM killer, on a wlroots that brings back an output
+  # without a fixed mode; the patches say why. It takes the place of NixOS's
+  # everywhere, the remote desktop's and the login window's too. wlroots
+  # 0.20.3 needs no patch. xfce4-session, which also takes NixOS's place
+  # everywhere, gives the programs it starts no protection either.
   labwcPatched = final: prev: {
     labwc = (prev.labwc.override {
       wlroots_0_20 = prev.wlroots_0_20.overrideAttrs (old: {
@@ -178,7 +180,14 @@ let
       });
     }).overrideAttrs (old: {
       pname = "rach2-labwc";
-      patches = (old.patches or [ ]) ++ [ ./labwc-layout.patch ];
+      patches = (old.patches or [ ]) ++ [
+        ./labwc-layout.patch
+        ./labwc-oom.patch
+      ];
+    });
+    xfce4-session = prev.xfce4-session.overrideAttrs (old: {
+      pname = "rach2-xfce4-session";
+      patches = (old.patches or [ ]) ++ [ ./session-oom.patch ];
     });
   };
 
@@ -470,6 +479,17 @@ in
       the Wi-Fi window's button on the top panel, before the keyboard's mark,
       in the sessions at the machine; the remote desktop's panel has none.
       ../wifi/window.nix sets it'';
+    oomScoreAdjust = lib.mkOption {
+      type = lib.types.ints.between (-1000) 1000;
+      default = 0;
+      example = -500;
+      description = ''
+        The oom_score_adj of each session's compositor, Xwayland and session
+        manager, at the machine and over the remote desktop. The programs
+        they start, the panel's and the autostart's among them, begin at 0
+        when it is below 0. ../memory sets it.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable (
@@ -642,6 +662,11 @@ in
           "xdg/rach2-xfce/dark-scheme".source = darkScheme;
           "xdg/rach2-xfce/keyboard-mark".source = keyboardStep;
           "xdg/rach2-xfce/panel-keeper".source = panelKeeper;
+          # What rdp-xfce gives the remote desktop's compositor and session
+          # manager, which desktop-session@ gives those at the machine.
+          "xdg/rach2-xfce/oom-score-adj".text = ''
+            ${toString cfg.oomScoreAdjust}
+          '';
           "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
           # Mesa otherwise keeps each shader in a file of its own, written
           # beside its place and renamed into it. Some fifty of them at an
@@ -748,6 +773,9 @@ in
             ExecStart = "${pkgs.util-linux}/bin/setpriv --inh-caps=-all --ambient-caps=-all -- ${pkgs.runtimeShell} -lc 'exec ${launcher}'";
             # What the session prints, by the launcher's name, not setpriv's.
             SyslogIdentifier = "rach2-xfce";
+            # Set as root, so that the session's programs may come back to it
+            # after going to 0.
+            OOMScoreAdjust = cfg.oomScoreAdjust;
             # As root, which may end any session.
             ExecStopPost = "+${sessionEnd} %i";
           };
