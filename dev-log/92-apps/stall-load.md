@@ -71,6 +71,8 @@ The holder takes an eighth of what MemAvailable offers for 3 s in every 9, over 
 
 Both fail in every run, on both kernels. The second program's group has memory.high at 76,771,328 bytes (76,763,136 on i686).
 
+These are the runs before [#6616](https://github.com/toksaitov/rach2/issues/6616), whose causes and proof [stall-low-high.md](stall-low-high.md) records.
+
 * On the old kernel the group ends at 128 to 135 MB, 67 to 76% over its limit, and memory.low counts no event; the protected program takes as many major faults as the others (361 against 350 in x86_64's bursts under TCG).
 * On the new kernel the group ends 16 to 20% over the limit, at 89.1 to 92.3 MB, with one or two high events in the run. memory.low counts events in capacity, 887 to 22,351, but the protected program still takes 64 to 97% of the others' major faults: 1,071 against 1,108 in x86_64's run under TCG, 23,090 against 36,074 under KVM.
 
