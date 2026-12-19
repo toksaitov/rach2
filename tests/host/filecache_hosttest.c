@@ -44,11 +44,13 @@
  * several holds of `fc_lock`. The interrupt flag's model clears the flag at
  * each save and puts back what was saved at each restore, and counts the
  * pages each outermost hold drops. A whole-file drop of 14 pages and the
- * range walks of POSIX_FADV_DONTNEED and of a truncation drop at most a
- * batch in a hold, give way with interrupts on after each batch of entries
- * examined, those out of the range included, and keep their place while
- * another processor drops the page after the walk's place, adds a page or
- * drops the whole file during a give.
+ * range walks of POSIX_FADV_DONTNEED to the file's end and of a truncation
+ * drop at most a batch in a hold, give way with interrupts on after each
+ * batch of entries examined, those out of the range included, and keep
+ * their place while another processor drops the page after the walk's
+ * place, adds a page or drops the whole file during a give. A DONTNEED or
+ * a write of fewer pages than the file has looks up only its own pages, a
+ * batch of them to a hold, and goes on past a page dropped during a give.
  *
  * The walk rows check that a range walk waits while another walk of its
  * file runs, and holds the record though reclaim empties its list; that a
@@ -932,11 +934,23 @@ static void forget_wide(void)
     filecache_forget(&mount, &wide_file);
 }
 
+/** Cache pages `from` to `to` of the wide file, page `i` filled with
+ *  `i + 1`. */
+static void fill_wide_pages(uint32_t from, uint32_t to)
+{
+    uint32_t i;
+
+    for (i = from; i <= to; i++) {
+        check(insert_page(&wide_file, i, (int)i + 1, 0), "the wide file's page is kept");
+    }
+}
+
 /**
  * The batch rows. The list of a file's pages has the newest first, so a
- * walk of the full file examines pages 13, 12, ... and gives way after 13
- * to 10, 9 to 6 and 5 to 2; the second DONTNEED gives way before page 9,
- * which the hook drops.
+ * walk of pages 1 to 13 examines 13, 12, ... and gives way after 13 to 10,
+ * 9 to 6 and 5 to 2; the walk of pages 1 to 12 gives way before page 8,
+ * which the hook drops. The lookups of pages 2 to 11 give way after page 5,
+ * before page 6, which the hook drops, and after page 9.
  */
 static void row_batched_holds(void)
 {
@@ -959,23 +973,48 @@ static void row_batched_holds(void)
     count_holds();
     filecache_dontneed(&ofd, 0, PAGE_SIZE);
     check(wide_holds(all & ~1u), "DONTNEED drops only the page of its range");
-    check(gives >= 3 && hold_most <= 1u && irq_on,
-          "DONTNEED gives way after each batch of pages examined, kept pages included");
+    check(gives == 0 && hold_most <= 1u && irq_on,
+          "DONTNEED of fewer pages than the file has looks up its page, with no give");
 
     count_holds();
-    drop_pgoff = 9;
+    filecache_dontneed(&ofd, 13u * PAGE_SIZE, 0);
+    check(wide_holds(all & ~1u & ~(1u << 13)), "DONTNEED to the end drops only its range's page");
+    check(gives >= 3 && hold_most <= 1u && irq_on,
+          "and walks the list, giving way after each batch of entries, kept pages included");
+
+    count_holds();
+    drop_pgoff = 8;
     give_way_at = 1;
     give_way_hook = drop_next_and_add;
-    filecache_dontneed(&ofd, 8u * PAGE_SIZE, 4u * PAGE_SIZE);
-    check(!give_way_hook && wide_holds(all & ~(0xFu << 8)),
-          "DONTNEED goes on past a page dropped during its give, and keeps a page added");
+    filecache_dontneed(&ofd, 6u * PAGE_SIZE, 0);
+    check(!give_way_hook && wide_holds(0x3Fu),
+          "the walk goes on past a page dropped during its give, and keeps a page added");
     check(hold_most <= FC_DROP_BATCH && irq_on, "and drops at most a batch in a hold");
 
+    fill_wide_pages(6u, WIDE_PAGES - 1u);
+    filecache_dontneed(&ofd, 0, PAGE_SIZE);
+    count_holds();
+    drop_pgoff = 6;
+    give_way_at = 1;
+    give_way_hook = drop_next_and_add;
+    filecache_dontneed(&ofd, 2u * PAGE_SIZE, 10u * PAGE_SIZE);
+    check(!give_way_hook && wide_holds(all & ~(0x3FFu << 2)),
+          "the lookups go on past a page dropped during their give, and keep a page added");
+    check(gives == 2 && hold_most <= FC_DROP_BATCH && irq_on,
+          "and give way after each batch of pages looked up");
+
+    filecache_before(&mount, &wide_file, &was);
+    count_holds();
+    give_way_at = 0;
+    filecache_changed(&mount, &wide_file, &was, 12u * PAGE_SIZE, 13u * PAGE_SIZE + 1u);
+    check(wide_holds(0x3u) && gives == 0 && irq_on,
+          "a write drops the pages it wrote by looking them up, with no give");
+
+    fill_wide_pages(2u, WIDE_PAGES - 1u);
     filecache_before(&mount, &wide_file, &was);
     wide_file.size = 4u * PAGE_SIZE;
     count_holds();
-    give_way_at = 0;
-    filecache_changed(&mount, &wide_file, &was, 4u * PAGE_SIZE, WIDE_PAGES * PAGE_SIZE);
+    filecache_changed(&mount, &wide_file, &was, 4u * PAGE_SIZE, ~(uint64_t)0);
     check(wide_holds(0xFu), "a truncation drops the pages past its new size and keeps the others");
     check(gives >= 2 && hold_most <= FC_DROP_BATCH && irq_on,
           "a truncation's range walk gives way after each batch of pages examined");
@@ -989,7 +1028,7 @@ static void row_batched_holds(void)
     count_holds();
     give_way_at = 1;
     give_way_hook = forget_wide;
-    filecache_changed(&mount, &wide_file, &was, 2u * PAGE_SIZE, WIDE_PAGES * PAGE_SIZE);
+    filecache_changed(&mount, &wide_file, &was, 2u * PAGE_SIZE, ~(uint64_t)0);
     check(!give_way_hook && filecache_pages() == 0 && frame_free_count() == FRAMES,
           "a whole-file drop during a truncation's give drains the record the walk holds");
     check(hold_most <= FC_DROP_BATCH && irq_on, "and each drops at most a batch in a hold");

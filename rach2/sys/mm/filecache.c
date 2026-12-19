@@ -98,8 +98,9 @@ struct fc_inode {
     int64_t mtime;
     uint32_t generation;
     uint32_t walks;   /* range walks that hold the record: one walking, the rest waiting */
-    uint32_t walking; /* 1 while a range walk's cursor is on `pages` */
+    uint32_t walking; /* 1 while a range walk runs */
     uint32_t drained; /* 1 once a detached record's drain has ended */
+    uint32_t count;   /* the pages on `pages`, cursors left out */
     struct fc_page *pages;
 };
 
@@ -350,6 +351,7 @@ static void fc_unlink(struct fc_page *p)
     if (p->sibling) {
         p->sibling->sibling_link = p->sibling_link;
     }
+    file->count--;
     fc_unlink_use(p);
     pages--;
     if (!file->pages && file->link && !file->walks) {
@@ -432,6 +434,33 @@ static void fc_walk(struct fc_inode *file, struct fc_page *c, uint64_t first, ui
     fc_cursor_take(c);
 }
 
+/**
+ * Drop the pages of `file` from `first` to `last` by looking each up in the
+ * table of pages, for a range shorter than the file's list, so that a write
+ * of a few pages costs those pages and not the length of the list, which
+ * for the mapped-file pass's writes of 32 pages would cost the square of a
+ * large file's size. Each page looked for counts against `*steps`, as
+ * `fc_walk` counts each entry. A page of the range added while the lock is
+ * out may be dropped too, and one dropped meanwhile is not found. Called
+ * and returned with `fc_lock` held.
+ */
+static void fc_seek(struct fc_inode *file, uint64_t first, uint64_t last, uint32_t *steps,
+                    uint32_t *flags)
+{
+    struct fc_page *p;
+    uint64_t pgoff;
+
+    for (pgoff = first; pgoff <= last && pgoff <= 0xFFFFFFFFu; pgoff++) {
+        for (p = *fc_bucket(file->mnt, file->ino, (uint32_t)pgoff); p; p = p->next) {
+            if (p->file == file && p->pgoff == pgoff) {
+                fc_drop(p);
+                break;
+            }
+        }
+        fc_drop_step(steps, flags);
+    }
+}
+
 /** Drop every page of the detached `file` (`fc_walk`) and free its record,
  * or leave the record to its last range walk when one holds it. No page
  * joins a detached record, so one pass leaves its list empty but for the
@@ -498,18 +527,20 @@ static void fc_walk_put(struct fc_inode *file)
 }
 
 /**
- * Drop the pages of `file` from `first` to `last` (`fc_walk`), examining at
- * most FC_DROP_BATCH entries of its list in one hold of `fc_lock`, as
- * Linux's truncate and invalidate loops give way between batches. One
- * range walk of a file runs at a time, and the others wait with the lock
- * let go, as Linux's truncations of a file take its `i_rwsem`: walks that
- * passed each other's cursors would each count the others against their
- * batch, and with more than a batch of them on a list that reclaim had
- * emptied, the walks at the head could pass the others to the tail in turn
- * and never reach it. A walk, running or waiting, holds the record, which
- * lives while one does (`fc_walk_put`), and a drain leaves it to the last.
- * Called and returned with `fc_lock` held; may sleep, so the caller holds
- * no other spinlock.
+ * Drop the pages of `file` from `first` to `last`, by looking each up
+ * (`fc_seek`) when the range is shorter than the file's list and by walking
+ * the list (`fc_walk`) when it is not, examining at most FC_DROP_BATCH
+ * pages or entries in one hold of `fc_lock`, as Linux's truncate and
+ * invalidate loops look up only the range's folios and give way between
+ * batches. One range walk of a file runs at a time, and the others wait
+ * with the lock let go, as Linux's truncations of a file take its
+ * `i_rwsem`: walks that passed each other's cursors would each count the
+ * others against their batch, and with more than a batch of them on a list
+ * that reclaim had emptied, the walks at the head could pass the others to
+ * the tail in turn and never reach it. A walk, running or waiting, holds
+ * the record, which lives while one does (`fc_walk_put`), and a drain
+ * leaves it to the last. Called and returned with `fc_lock` held; may
+ * sleep, so the caller holds no other spinlock.
  */
 static void fc_drop_range(struct fc_inode *file, uint64_t first, uint64_t last, uint32_t *flags)
 {
@@ -525,7 +556,11 @@ static void fc_drop_range(struct fc_inode *file, uint64_t first, uint64_t last, 
         *flags = spin_lock_irqsave(&fc_lock);
     }
     file->walking = 1;
-    fc_walk(file, &cursor, first, last, &steps, flags);
+    if (last - first < file->count) {
+        fc_seek(file, first, last, &steps, flags);
+    } else {
+        fc_walk(file, &cursor, first, last, &steps, flags);
+    }
     file->walking = 0;
     waiting = file->walks > 1;
     fc_walk_put(file);
@@ -736,6 +771,7 @@ static int fc_insert(const struct fc_file *f, uint32_t pgoff, struct fc_page *p,
         p->sibling->sibling_link = &p->sibling;
     }
     file->pages = p;
+    file->count++;
     fc_add_use(p);
     pages++;
     inserted++;
