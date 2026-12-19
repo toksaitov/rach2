@@ -46,8 +46,8 @@
  * It prints SWAPIOMUSL OK and exits 0 when every check held, or SWAPIOMUSL
  * FAIL with the reason of each that failed and exits 1. Run it as root on a
  * machine of 128 MiB with no other area on, from the debug shell, with an
- * area of 4 MiB, which the full row's filler fills before the 10 seconds of
- * stall after which the kernel ends a workload (rach2/sys/mm/Readme.md).
+ * area of 4 MiB, which the full row's filler fills long before the 20 seconds
+ * of stall after which the kernel ends a workload (rach2/sys/mm/Readme.md).
  * Boot with
  *
  *     rach2.blocklag=1 rach2.lagdeadline=100000 rach2.rescue

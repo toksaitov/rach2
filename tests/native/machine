@@ -48,6 +48,7 @@ musl/swapcryptmusl a disposable disk prepared by mkswap and a second with an ext
 musl/swapiomusl rach2.blocklag on the boot line, whose lag device fails and holds the transfers of a disposable disk's swap partition, and a machine of 128 MiB that its fills take past memory and swap
 musl/shmswapmusl a disposable disk prepared by mkswap with room for twice the memory, and a machine of 128 MiB that its cycler takes past memory
 musl/zswapmusl a disposable disk of 512 MiB prepared by mkswap, and a machine of 128 MiB that its workers take past memory
+musl/stallkillmusl a disposable disk of 1 GiB prepared by mkswap, and a machine of 128 MiB that its thrasher takes past memory until the kernel ends it
 musl/keygennoent a processor without RDSEED and RDRAND, by QEMU's -cpu qemu64
 musl/wakemusl a measure run by hand beside Linux booted in the same QEMU, whose figures are compared, not judged
 musl/mutexmusl a measure run by hand beside Linux booted in the same QEMU, whose figures are compared, not judged
