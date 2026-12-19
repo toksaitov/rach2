@@ -212,7 +212,7 @@ static void show_counts(void);
 static void backlog_restore(void);
 static pid_t parent_pid;
 
-static void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 
 /** Print the first failure of either process, with the stack's counts, and
  * end this one; the parent gives the backlog back first. */
