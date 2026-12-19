@@ -40,8 +40,8 @@ stage)
     slots candidate $D/release.kernel
     have=$(timeout 30 "$L" "sha256sum $D/release.kernel" | cut -c 1-64)
     [ "$have" = "$RELEASE" ] || { echo "trial: saved release kernel $have"; exit 1; }
-    size=$(timeout 30 "$L" "rach2-bootctl status" | awk '$1 == "candidate:" { print }')
-    echo "trial: $size; trial kernel $(wc -c < "$K") bytes"
+    size=$(timeout 30 "$L" "rach2-bootctl status" | awk '$2 == "slot" && $3 == "size:" { print $4 }')
+    echo "trial: slot $size bytes; trial kernel $(wc -c < "$K") bytes"
     want=$(sha256sum "$K" | cut -c 1-64)
     timeout 60 "$L" "cat > $D/trial.kernel" < "$K" || exit 1
     have=$(timeout 30 "$L" "sha256sum $D/trial.kernel" | cut -c 1-64)
