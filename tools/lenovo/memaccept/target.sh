@@ -120,7 +120,7 @@ if [ "${1-}" = after ]; then
             if (fsck != "" && fsck != 0) why = why (why ? "; " : "") "e2fsck status " fsck
             what = (saw == "" ? "valid at the mount, so no check ran" : "check: " saw)
             if (fsck != "") what = what ", e2fsck status " fsck
-            print (why ? "FAIL: " why "; " : "PASS: ") what
+            print (why ? "FAIL: " why : "PASS: " what)
         }' /tmp/memaccept-after.$$ > /tmp/memaccept-verdict.$$
     verdict=$(cat /tmp/memaccept-verdict.$$)
     rm -f /tmp/memaccept-after.$$ /tmp/memaccept-verdict.$$
@@ -866,8 +866,13 @@ do_clean()
         umount "$m" 2> /dev/null || umount -l "$m"
     done
     [ ! -f "$DIR/debugfs" ] || umount /sys/kernel/debug 2> /dev/null
-    rm -rf "$DIR"
-    say "clean: removed $DIR"
+    if rm -rf "$DIR" && [ ! -e "$DIR" ]; then
+        say "clean: removed $DIR"
+    else
+        ro=$(rofs)
+        say "clean: $DIR could not be removed${ro:+, since $ro is read-only}; remove it by hand"
+        exit 1
+    fi
 }
 
 case $CASE in
