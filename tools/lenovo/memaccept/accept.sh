@@ -118,7 +118,11 @@ if [ "$cmd" = after ]; then
     [ -f "$out/target/state" ] || fail "no $out/target/state: that run did not record /data"
     # shellcheck disable=SC1091 # the run's own record
     . "$out/target/state"
-    line=$($SSH $SSHO -o UserKnownHostsFile="$out/known_hosts" "root@$HOST" \
+    # The next boot may be another root, or a RAM root with a new host key,
+    # so it gets a known-hosts file of its own; the boot's ID and /data's
+    # counts say which machine and volume answered.
+    rm -f "$out/known_hosts.after"
+    line=$($SSH $SSHO -o UserKnownHostsFile="$out/known_hosts.after" "root@$HOST" \
         "sh -s -- after $BOOT $DATA $DATA_BLOCKS $DATA_INODES" < "$D/target.sh") ||
         fail "the machine did not answer"
     echo "$line"
