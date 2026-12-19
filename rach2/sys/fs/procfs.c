@@ -11238,6 +11238,7 @@ static const struct {
     {SYNTH_SYS_MAX_MAP_COUNT, &vm_max_map_count, SYSCTL_INT, 0, 0x7FFFFFFF},
     {SYNTH_SYS_OVERCOMMIT_MEMORY, &vm_overcommit_memory, SYSCTL_INT, 0, 2},
     {SYNTH_SYS_SWAPPINESS, &vm_swappiness, SYSCTL_INT, 0, 200},
+    {SYNTH_SYS_PAGE_CLUSTER, &vm_page_cluster, SYSCTL_INT, 0, 31},
     {SYNTH_SYS_OVERFLOWGID, &ns_overflowgid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_OVERFLOWUID, &ns_overflowuid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_NR_OPEN, &fd_nr_open, SYSCTL_UINT, FD_NR_OPEN_MIN, FD_NR_OPEN_MAX},

@@ -1656,6 +1656,10 @@ from 1 to 3000;
 60, from 0 to 200, the share of each reclaim, in two-hundredths, that the
 anonymous page lists are asked for while a swap area takes pages, the file
 lists being asked for the rest;
+.Pa vm/page-cluster ,
+0, from 0 to 31, the power of two of the pages Linux reads from swap at a
+fault, which a write sets and nothing here acts on, since a fault reads its
+own page alone, as 0 asks;
 .Pa vm/overcommit_memory ,
 0, the policy that commits memory, from 0 to 2: 0 refuses a single
 request for more memory than the machine and its swap have, 1 grants every request, and
