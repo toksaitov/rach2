@@ -210,6 +210,7 @@ struct bkl_mem_stats {
     uint64_t holds, max_us, span_us;
     uint64_t steal_us;    /* the host's steal time in the longest hold */
     uint64_t gap_us;      /* its longest stretch without a tick */
+    uint64_t irq_us;      /* its processor's time in interrupt handlers */
     uint64_t run_us;      /* the most a hold ran in the work, by `hold_run` */
     uint64_t run_held_us; /* that hold's whole length */
     const char *run_site; /* and its last named site */
@@ -226,11 +227,12 @@ struct bkl_mem_stats {
 
 /** Return the number and longest duration (us) of completed outer holds
  * overlapping work of `kind`, the last named site, the longest interval's
- * site and duration in that hold, the host's steal time in it and its
- * longest stretch without a tick, and the vector and system call of the
- * entry; and the hold in which the processor can have run longest in the
- * work, the lesser of the hold's time in named scopes and the bound of
- * `bkl_tick_hold`, with its length and site. The caller holds the big lock.
+ * site and duration in that hold, the host's steal time in it, its
+ * longest stretch without a tick and its processor's time in interrupt
+ * handlers, and the vector and system call of the entry; and the hold in
+ * which the processor can have run longest in the work, the lesser of the
+ * hold's time in named scopes and the bound of `bkl_tick_hold`, with its
+ * length and site. The caller holds the big lock.
  * Times are zero without a clock calibrated for cycle measurements. */
 void bkl_mem_stats(int kind, struct bkl_mem_stats *stats);
 
