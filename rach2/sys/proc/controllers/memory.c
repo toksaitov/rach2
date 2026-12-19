@@ -405,7 +405,7 @@ static int group_oom(struct memcg *over)
     int rc;
 
     if (over->oom_group) {
-        killed = mem_oom_kill_all_in(in_group, over->group);
+        killed = mem_oom_kill_all_in(OOM_MEMORY_MAX, in_group, over->group);
         rc = killed != 0 || mem_oom_dying_in(in_group, over->group);
         flags = spin_lock_irqsave(&memcg_lock);
         if (killed) {
@@ -417,7 +417,7 @@ static int group_oom(struct memcg *over)
         }
         spin_unlock_irqrestore(&memcg_lock, flags);
     } else {
-        rc = mem_oom_kill_in(in_group, over->group, &victim);
+        rc = mem_oom_kill_in(OOM_MEMORY_MAX, in_group, over->group, &victim);
         flags = spin_lock_irqsave(&memcg_lock);
         if (rc == 2) {
             event(over, EV_OOM);

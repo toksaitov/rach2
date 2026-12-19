@@ -39,7 +39,7 @@ void psi_io_leave(int token)
 }
 
 /** No time stalled on memory. */
-uint64_t psi_mem_stalled_us(void)
+uint32_t psi_mem_full_avg10(void)
 {
     return 0;
 }

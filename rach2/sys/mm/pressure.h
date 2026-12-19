@@ -53,18 +53,28 @@
 #define OOM_SCORE_ADJ_MIN (-1000)
 #define OOM_SCORE_ADJ_MAX 1000
 
+/* Why a victim is chosen, or an allocation refused when none may be, as the
+ * kernel log names it and /proc/vmstat counts it. */
+#define OOM_STALL       0 /* "stall": a sustained stall (`mem_tick`) */
+#define OOM_NO_PROGRESS 1 /* "no progress": reclaims gave nothing (`mem_balance`) */
+#define OOM_EXHAUSTED   2 /* "out of memory": a fault found no frame left */
+#define OOM_MEMORY_MAX  3 /* "memory.max": a group's limit (`mem_charge_ops`) */
+#define OOM_REASONS     4
+
 struct process;
 struct mm;
 
 struct mem_pressure_counts {
-    size_t charged;            /* managed frames currently in use */
-    uint64_t reclaimed;        /* frames direct reclaim returned since boot */
-    uint64_t reclaimed_kswapd; /* frames kswapd returned since boot */
-    uint64_t scanned;          /* entries direct reclaim looked at */
-    uint64_t scanned_kswapd;   /* entries kswapd looked at */
-    uint64_t throttled;        /* direct reclaims that waited for kswapd */
-    uint64_t kswapd_runs;      /* turns kswapd took since boot */
-    uint64_t oom_kills;        /* address spaces selected since boot */
+    size_t charged;                     /* managed frames currently in use */
+    uint64_t reclaimed;                 /* frames direct reclaim returned since boot */
+    uint64_t reclaimed_kswapd;          /* frames kswapd returned since boot */
+    uint64_t scanned;                   /* entries direct reclaim looked at */
+    uint64_t scanned_kswapd;            /* entries kswapd looked at */
+    uint64_t throttled;                 /* direct reclaims that waited for kswapd */
+    uint64_t kswapd_runs;               /* turns kswapd took since boot */
+    uint64_t oom_kills;                 /* address spaces selected since boot */
+    uint64_t oom_kills_by[OOM_REASONS]; /* of them, for each reason */
+    uint64_t oom_refused;               /* allocations refused with no victim to end */
 };
 
 /** Read the system-wide pressure counters. The caller holds the big lock. */
@@ -84,11 +94,11 @@ void mem_start(void);
 /** Handle a refused user fault, with the big lock held and no other lock:
  * a fault a group's memory.max refused ends a victim inside the group
  * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd
- * when that gave nothing, and ends a victim anywhere only once reclaim has
- * made no progress for a second or the stall has lasted (`mem_balance`),
- * and no pages are being written to swap (`swap_writeback_wait`), whose
- * writes free frames. The instruction retries after reclaim, while the
- * writes go on, or while a victim exits. */
+ * when that gave nothing, and ends a victim anywhere when the stall has
+ * lasted (`mem_tick`), or once reclaim has made no progress for a second
+ * with no frame left and no pages being written to swap
+ * (`swap_writeback_wait`), whose writes free frames. The instruction
+ * retries after reclaim, while the writes go on, or while a victim exits. */
 void mem_oom_fault(void);
 
 /** Frames the caches together aim to hold at most while memory is short, a
@@ -107,8 +117,17 @@ size_t mem_wmark_min(void);
 size_t mem_wmark_low(void);
 size_t mem_wmark_high(void);
 
-/** Wake kswapd from the tick if the free count is below the low watermark,
- * for an allocation that passed no `mem_short`. The big lock is held. */
+/**
+ * Wake kswapd from the tick if the free count is below the low watermark,
+ * for an allocation that passed no `mem_short`, and judge the rule of a
+ * sustained stall, as systemd-oomd judges a unit's memory pressure with
+ * Fedora's limit of 50% for 20 s: once memory's full pressure over ten
+ * seconds (`psi_mem_full_avg10`) has stood at 50% or more for 20 s, with
+ * the free count below the low watermark at every tick and the working set
+ * read back meanwhile (workingset_activate_anon and _file, `lru_counts`), a
+ * 256th of memory every 20 s at least, a victim is due, and kswapd or the
+ * next caller of `mem_balance` ends it. The big lock is held.
+ */
 void mem_tick(void);
 
 /**
@@ -204,7 +223,8 @@ uint32_t mem_reclaim(void);
 
 /**
  * For the callers about to allocate, fork, exec, mmap, brk and the backing
- * of a user page: below the low watermark, wake kswapd; below the min one,
+ * of a user page: end the victim of a sustained stall when one is due
+ * (`mem_tick`); below the low watermark, wake kswapd; below the min one,
  * reclaim a batch of frames first, waiting a tick for kswapd when that gave
  * nothing, and choose a victim when such reclaims have made no progress
  * sixteen times in a row over a second. With the big lock held and no
@@ -346,18 +366,22 @@ int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg)
 
 /**
  * Choose a victim as `mem_oom_fault` does among `member`'s processes and end
- * it, with the big lock held. Returns 2 when one was ended, with its record
- * in `*victim` when `victim` is not NULL, 1 when the pages of an earlier
- * victim among them are still to come back (`mem_oom_dying_in`), and 0 when
- * none may be ended.
+ * it for `reason`, an OOM_ value, with the big lock held. Returns 2 when one
+ * was ended, with its record in `*victim` when `victim` is not NULL, 1 when
+ * the pages of an earlier victim among them are still to come back
+ * (`mem_oom_dying_in`), and 0 when none may be ended. The kernel log records
+ * the victim with its sizes and the reason, and for 0 the calling process,
+ * whose allocation is refused, but for OOM_STALL, which refuses none; at
+ * most 10 such refusals in 5 seconds are logged, every one counted.
  */
-int mem_oom_kill_in(int (*member)(int group, const void *arg), const void *arg,
+int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const void *arg,
                     const struct process **victim);
 
 /** End every process that `mem_oom_kill_in` could choose among `member`'s,
- * as memory.oom.group asks, with the big lock held. Returns how many were
- * ended. */
-unsigned int mem_oom_kill_all_in(int (*member)(int group, const void *arg), const void *arg);
+ * as memory.oom.group asks, for `reason`, with the big lock held. Returns
+ * how many were ended. */
+unsigned int mem_oom_kill_all_in(int reason, int (*member)(int group, const void *arg),
+                                 const void *arg);
 
 /**
  * Free the pages of `mm` that no one else needs once its users end, as

@@ -5384,15 +5384,29 @@ static void gen_workingset(struct procfs_text *t, const struct lru_counts *lru)
 
 /** Append /proc/vmstat's lines of reclaim, pgsteal_kswapd to oom_kill, from
  * `mem_pressure_counts` and the scans of the page lists in `lru`, in
- * Linux's order. */
+ * Linux's order; then, which Linux does not have, the victims of each
+ * reason (pressure.h, OOM_STALL to OOM_MEMORY_MAX) and the allocations
+ * refused with no victim to end. */
 static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
 {
-    static const char *const names[] = {
-        "pgsteal_kswapd",         "pgsteal_direct", "pgscan_kswapd", "pgscan_direct",
-        "pgscan_direct_throttle", "pgscan_anon",    "pgscan_file",   "pgsteal_anon",
-        "pgsteal_file",           "pageoutrun",     "oom_kill"};
+    static const char *const names[] = {"pgsteal_kswapd",
+                                        "pgsteal_direct",
+                                        "pgscan_kswapd",
+                                        "pgscan_direct",
+                                        "pgscan_direct_throttle",
+                                        "pgscan_anon",
+                                        "pgscan_file",
+                                        "pgsteal_anon",
+                                        "pgsteal_file",
+                                        "pageoutrun",
+                                        "oom_kill",
+                                        "oom_kill_stall",
+                                        "oom_kill_no_progress",
+                                        "oom_kill_out_of_memory",
+                                        "oom_kill_memory_max",
+                                        "oom_refused"};
     struct mem_pressure_counts pressure;
-    uint64_t n[11];
+    uint64_t n[16];
     int i;
 
     mem_pressure_counts(&pressure);
@@ -5407,7 +5421,12 @@ static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
     n[8] = lru->steal_file;
     n[9] = pressure.kswapd_runs;
     n[10] = pressure.oom_kills;
-    for (i = 0; i < 11; i++) {
+    n[11] = pressure.oom_kills_by[OOM_STALL];
+    n[12] = pressure.oom_kills_by[OOM_NO_PROGRESS];
+    n[13] = pressure.oom_kills_by[OOM_EXHAUSTED];
+    n[14] = pressure.oom_kills_by[OOM_MEMORY_MAX];
+    n[15] = pressure.oom_refused;
+    for (i = 0; i < 16; i++) {
         ap_ch(t, '\n');
         ap_str(t, names[i]);
         ap_ch(t, ' ');
@@ -5432,11 +5451,13 @@ static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
  * pgsteal_kswapd and pgsteal_direct are the frames kswapd and the processes
  * that asked for them have given back, pgscan_kswapd and pgscan_direct the
  * entries each looked at in every source, pgscan_direct_throttle the times
- * a process waited for kswapd, pageoutrun kswapd's turns and
- * oom_kill the victims the out-of-memory path has chosen
- * (`mem_pressure_counts`); and last the events of transparent huge pages
- * the kernel counts (thp.h), in Linux's order. A counter Linux has and the
- * kernel does not keep is not listed, and procps reads it as 0.
+ * a process waited for kswapd, pageoutrun kswapd's turns, oom_kill the
+ * victims the out-of-memory path has chosen, and the kernel's own
+ * oom_kill_stall to oom_refused the victims of each reason and the
+ * allocations refused with no victim (`mem_pressure_counts`); and last the
+ * events of transparent huge pages the kernel counts (thp.h), in Linux's
+ * order. A counter Linux has and the kernel does not keep is not listed,
+ * and procps reads it as 0.
  */
 static int procfs_gen_vmstat(struct procfs_text *t)
 {

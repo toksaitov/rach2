@@ -79,13 +79,15 @@ void psi_group_free(void *group);
  * PSI_TEXT_MAX bytes; returns its length. NULL is the machine's. */
 uint32_t psi_text(const void *group, int res, char *buf);
 
-/** The microseconds since boot in which some thread of the machine stalled
- * on memory, whatever the other processors ran, brought up to now. The
- * total of /proc/pressure/memory's "some" line weighs each processor's
- * share instead, as Linux's does, so that on two processors it stays under
- * half while a thread stalls throughout beside one that does not. Any
- * context. */
-uint64_t psi_mem_stalled_us(void);
+/** The per cent of the last ten seconds in which some processor was full
+ * of memory's stall, whatever the other processors ran: a thread stalled on
+ * memory and no thread that does work had that processor, the avg10 of a
+ * "full" line folded as /proc/pressure's are. /proc/pressure/memory's
+ * "full" line weighs each processor's share instead, as Linux's does, so
+ * that on two processors it stays at half or under while a thread stalls
+ * throughout beside one that does not, as a stalled unit's own pressure
+ * would not. Any context. */
+uint32_t psi_mem_full_avg10(void);
 
 /** Count the time since the last change, read again how many threads are
  * ready, fold the averages when two seconds have passed, and sample the
