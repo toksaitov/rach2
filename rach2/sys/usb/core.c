@@ -4534,22 +4534,6 @@ void usb_core_hub_port(int hub, int port, int connected)
     }
 }
 
-int usb_core_hub_port_running(int hub, int port)
-{
-    int i;
-
-    if (hub < 0 || hub >= USB_MAX_DEVICES || port < 0 || port >= 32) {
-        return 0;
-    }
-    for (i = 0; i < USB_MAX_DEVICES; i++) {
-        if (dev_at(i)->owner == hub && dev_at(i)->port == port &&
-            (dev_at(i)->state == ST_RUNNING || dev_at(i)->state == ST_HALTED)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 int usb_core_hub_tell(int index, int ports, int multi_tt, int think_time)
 {
     struct usb_device_state *d;
