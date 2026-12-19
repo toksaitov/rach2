@@ -24,10 +24,11 @@
  *   quarter more than MemAvailable and touches its pages in a random order
  *   from THRASH_THREADS threads, as a program of many threads does whose
  *   working set no longer fits, until it dies. The stall begins when the
- *   working set read back since the fill (workingset_activate_anon and
- *   _file) reaches a 256th of memory, the rule's own unit. The thrasher
- *   must die of SIGKILL, with one victim counted, of reason stall
- *   (oom_kill_stall in /proc/vmstat), 20 to 40 seconds into the stall, and
+ *   first page of the working set is read back after the fill
+ *   (workingset_activate_anon and _file), where the rule's 20 seconds
+ *   begin. The thrasher must die of SIGKILL, with one victim counted, of
+ *   reason stall (oom_kill_stall in /proc/vmstat), 20 to 40 seconds into
+ *   the stall, less the 100 ms by which the row may see its start late, and
  *   the kernel log must name it with reason stall after the rule's own
  *   line. The holder must still live.
  *
@@ -63,6 +64,7 @@
 #define STREAM_SECONDS 70ul /* the progress row's length */
 #define THRASH_THREADS 4u   /* the stall row's thrasher's threads */
 #define STALL_FIRST    20.0 /* the rule's least time into the stall */
+#define POLL_LATE      0.1  /* the most by which a row sees the stall late */
 #define STALL_LAST     40.0 /* its most */
 #define STALL_WAIT     120  /* seconds the stall row waits for its victim */
 #define LOG_BYTES      (128 * 1024)
@@ -334,11 +336,11 @@ static int logged_stall(pid_t pid)
 /**
  * Watch the thrasher `pid` until it dies or STALL_WAIT passes, when it is
  * ended here and the row fails. `fd` gives its byte once it has filled its
- * memory; the stall starts at the first reading after that which finds
- * `unit` KiB of the working set read back, and goes in `stalled`, in seconds
- * after `start` as is the return value, the time of the death.
+ * memory; the stall starts at the first reading after that which finds a
+ * page of the working set read back, and goes in `stalled`, in seconds after
+ * `start` as is the return value, the time of the death.
  */
-static double watch(pid_t pid, int fd, double start, long long unit, int *status, double *stalled)
+static double watch(pid_t pid, int fd, double start, int *status, double *stalled)
 {
     double filled = 0, died = 0, next = 5.0;
     long long base = 0;
@@ -356,7 +358,7 @@ static double watch(pid_t pid, int fd, double start, long long unit, int *status
             base = read_back();
             printf("stallkillmusl: stall: the thrasher filled its memory in %.1f s\n", filled);
         }
-        if (filled != 0 && *stalled == 0 && read_back() - base >= unit) {
+        if (filled != 0 && *stalled == 0 && read_back() > base) {
             *stalled = now() - start;
             printf("stallkillmusl: stall: its working set is read back from %.1f s\n", *stalled);
         }
@@ -377,12 +379,11 @@ static double watch(pid_t pid, int fd, double start, long long unit, int *status
     return died;
 }
 
-/** The stall row, as the header says, on a machine of `total_kib`. */
-static void row_stall(long long total_kib, long long avail_kib)
+/** The stall row, as the header says, with `avail_kib` available. */
+static void row_stall(long long avail_kib)
 {
     size_t bytes = (size_t)avail_kib * 1024u / 4u * 5u;
     long long stalls = vmstat("oom_kill_stall"), kills = vmstat("oom_kill");
-    long long unit = total_kib / 4 / 256;
     double start, stalled = 0, died;
     int status = 0, pipefd[2];
     pid_t holder, pid;
@@ -419,7 +420,7 @@ static void row_stall(long long total_kib, long long avail_kib)
         waitpid(holder, NULL, 0);
         return;
     }
-    died = watch(pid, pipefd[0], start, unit, &status, &stalled);
+    died = watch(pid, pipefd[0], start, &status, &stalled);
     close(pipefd[0]);
     printf("stallkillmusl: stall: the thrasher died %.1f s after its start, %.1f s into the "
            "stall\n",
@@ -430,7 +431,7 @@ static void row_stall(long long total_kib, long long avail_kib)
     if (vmstat("oom_kill_stall") != stalls + 1 || vmstat("oom_kill") != kills + 1) {
         fail("stall: not one victim of reason stall");
     }
-    if (stalled == 0 || died - stalled < STALL_FIRST || died - stalled > STALL_LAST) {
+    if (stalled == 0 || died - stalled < STALL_FIRST - POLL_LATE || died - stalled > STALL_LAST) {
         fail("stall: the victim was not chosen 20 to 40 s into the stall");
     }
     if (!logged_stall(pid)) {
@@ -468,7 +469,7 @@ int main(int argc, char **argv)
         fail("/proc/vmstat has no oom_kill_stall or oom_refused");
     }
     row_progress(total);
-    row_stall(total, field("/proc/meminfo", "MemAvailable"));
+    row_stall(field("/proc/meminfo", "MemAvailable"));
     if (swapoff(argv[1]) != 0) {
         printf("stallkillmusl: fail: swapoff: %s\n", strerror(errno));
         failures++;
