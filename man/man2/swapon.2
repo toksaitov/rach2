@@ -139,6 +139,23 @@ SwapTotal adds to CommitLimit, as
 .Xr proc 5
 describes.
 .Pp
+Each page goes to its slot encrypted with XTS-AES-256, under a key of 64
+bytes that
+.Fn swapon
+draws for the area from the kernel's random generator, keeps in memory
+alone and wipes at
+.Fn swapoff ,
+as Linux's crypttab sets up swap with a random key: what an area held cannot be read from the
+disk once it is off, nor while it is on.
+The kernel uses AES-NI where the processor has it, and otherwise a code
+that looks up no table; the first
+.Fn swapon
+checks the cipher against the known answers of FIPS 197 and IEEE 1619.
+.Ql rach2.noswapcrypt
+on the boot line writes pages as they are, and
+.Ql rach2.noaesni
+keeps the code without AES-NI.
+.Pp
 The i386 system call numbers are 87 for
 .Fn swapon
 and 115 for
@@ -184,6 +201,20 @@ with no room fails with
 .Er ENOMEM
 and loses no page, and that one run while processes fork, fault and exit
 on swapped pages brings every page back as it was written.
+.Pp
+The manual check
+.Pa tests/musl/swapcryptmusl.c ,
+run as
+.Ql exec /musl/swapcryptmusl /dev/disk0 /dev/disk1
+on a machine of 128 MiB with the disks
+.Pa swapmusl
+takes, fills the partition and then a swap file on the volume all but full
+with marked pages, reads every page back before and after
+.Fn swapoff ,
+and reads each device raw: no page may be found there as it was in memory,
+unless
+.Ql rach2.noswapcrypt
+is on the boot line, when some must be.
 .Pp
 The manual check
 .Pa tests/musl/swapiomusl.c ,
@@ -265,7 +296,8 @@ the area stays on.
 .It Er EIO
 The header, or a page
 .Fn swapoff
-reads back, could not be read.
+reads back, could not be read; or neither AES code gave the known answers,
+and no area encrypts.
 .El
 .Sh SEE ALSO
 .Xr busybox-util-linux 1 ,
