@@ -1,0 +1,105 @@
+/*
+ * lru: the page lists, Linux's active and inactive lists of anonymous and
+ * file pages, by which reclaim ages the pages processes map and takes the
+ * ones least used.
+ *
+ * A frame joins a list when a user entry first maps it and leaves when the
+ * last one goes (rmap.h): a swap-backed frame, anonymous memory, a private
+ * copy or a page of a file in memory, joins the inactive anonymous list,
+ * and a page of a file on a disk the inactive file list, as Linux 6.12
+ * adds a new folio to its inactive list. A frame that becomes a private copy
+ * where it stands moves to the anonymous list of the same age.
+ *
+ * Aging is Linux's second chance by the accessed bits (rmap_referenced).
+ * The scan of an active list moves each page from its tail to the inactive
+ * list, but for a referenced page of executable file text, which goes round
+ * the active list once more (shrink_active_list). The scan of an inactive
+ * list takes each page from its tail: a page referenced through more than
+ * one entry, or referenced again since the scan last marked it, goes to the
+ * active list; one referenced once is marked and kept; one not referenced
+ * is reclaimed (folio_check_references). A file page is reclaimed by taking
+ * it from every entry that maps it (rmap_unmap), after which its next
+ * access reads it again from its file; a page in a locked region goes to
+ * the unevictable list, and one that may not be taken now, written or
+ * pinned, to the active list. The inactive file list is refilled from the
+ * active one when it is the smaller by Linux's inactive ratio, the square
+ * root of ten times the gigabytes the two lists hold.
+ *
+ * Anonymous pages are aged and reclaimed only once something can take
+ * them, a swap device (`lru_set_anon_reclaim`), as Linux leaves its
+ * anonymous lists alone without swap (can_age_anon_pages).
+ *
+ * The scans run as a shrinker of reclaim (pressure.h), after the caches,
+ * under the big lock, and never sleep.
+ */
+#ifndef _LRU_H_
+#define _LRU_H_
+
+#include "../lib/kdef.h"
+#include "../lib/kint.h"
+
+/* The lists, Linux's enum lru_list. */
+#define LRU_INACTIVE_ANON 0
+#define LRU_ACTIVE_ANON   1
+#define LRU_INACTIVE_FILE 2
+#define LRU_ACTIVE_FILE   3
+#define LRU_UNEVICTABLE   4
+#define LRU_LISTS         5
+
+/* The sizes of the lists and the events of the scans since boot, which
+ * /proc/meminfo and /proc/vmstat give under Linux's names. */
+struct lru_counts {
+    size_t pages[LRU_LISTS];
+    uint64_t activate;   /* pgactivate: to an active list */
+    uint64_t deactivate; /* pgdeactivate: from an active list to an inactive one */
+    uint64_t refill;     /* pgrefill: active pages scanned */
+    uint64_t scan_anon;  /* pgscan_anon: inactive anonymous pages scanned */
+    uint64_t scan_file;  /* pgscan_file: inactive file pages scanned */
+    uint64_t steal_anon; /* pgsteal_anon: anonymous frames given back */
+    uint64_t steal_file; /* pgsteal_file: file frames given back */
+    uint64_t culled;     /* unevictable_pgs_culled: to the unevictable list */
+    uint64_t rescued;    /* unevictable_pgs_rescued: back from it */
+};
+
+/**
+ * Make the lists' links for `frames` frames, from the heap, and register
+ * the scans as a shrinker. `init_paging` calls it once, after `rmap_init`
+ * made the reverse map; without the map, or when the heap cannot give the
+ * links, it logs a warning and the lists stay empty.
+ */
+void lru_init(size_t frames);
+
+/** Put the frame at `phys` at the head of the inactive list of the kind
+ * `list` names (rmap.h, RMAP_ANON or RMAP_FILE) unless it is on a list.
+ * Any context. */
+void lru_add(uintptr_t phys, int list);
+
+/** Take the frame at `phys` off its list. Any context. */
+void lru_del(uintptr_t phys);
+
+/** Move the frame at `phys`, which has just become a private copy where it
+ * stands (`frame_make_anon`), from a file list to the anonymous list of
+ * the same age. Any context. */
+void lru_make_anon(uintptr_t phys);
+
+/**
+ * Let `reclaim` take anonymous pages: it is given a frame from the tail of
+ * the inactive anonymous list that no entry has reached since the last
+ * scan, and returns what `rmap_unmap` returns, with `*freed` as it sets
+ * it. NULL turns the anonymous scans off again. Swap registers it.
+ */
+void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed));
+
+/**
+ * Age the lists and reclaim up to `want` frames from their inactive tails,
+ * as Linux's shrink_lruvec does at one priority: the file lists, and the
+ * anonymous ones once `lru_set_anon_reclaim` gave a reclaimer. Returns the
+ * frames given back to the allocator. Under the big lock, from a thread;
+ * nothing here sleeps.
+ */
+uint32_t lru_shrink(uint32_t want);
+
+/** Read the sizes and the events. */
+void lru_counts(struct lru_counts *c);
+
+#endif /* _LRU_H_ */

@@ -773,6 +773,10 @@ void free_user_pages(page_dir_t *dir)
                         continue;
                     }
                     if (PTE_ADDR(pte) != 0) {
+                        paging_entry_gone(dir,
+                                          ((uintptr_t)i4 << 39) | ((uintptr_t)i3 << 30) |
+                                              ((uintptr_t)i2 << 21) | ((uintptr_t)i1 << 12),
+                                          pte);
                         frame_unref(PTE_ADDR(pte));
                     }
                     pt[i1] = 0;

@@ -621,6 +621,22 @@ void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS]
     spin_unlock_irqrestore(&dir_lock, flags);
 }
 
+int mm_dir_call(const struct page_dir *dir, int (*fn)(struct mm *mm, void *arg), void *arg)
+{
+    uint32_t flags = spin_lock_irqsave(&dir_lock);
+    struct mm *mm = *dir_chain(dir);
+    int rc = 0;
+
+    while (mm && mm->dir != dir) {
+        mm = mm->dir_next;
+    }
+    if (mm) {
+        rc = fn(mm, arg);
+    }
+    spin_unlock_irqrestore(&dir_lock, flags);
+    return rc;
+}
+
 void mm_rss_snapshot(struct mm *mm, unsigned long pages[MM_RSS_KINDS])
 {
     uint32_t flags = spin_lock_irqsave(&mm->rss_lock);

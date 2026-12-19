@@ -1,0 +1,118 @@
+/*
+ * rmap: the reverse map, which finds every user page-table entry that maps
+ * a frame, as Linux's rmap finds every mapping of a folio.
+ *
+ * Each frame a user entry maps has a chain of records, one for each entry:
+ * the page directory and the user address. paging.c adds a record where it
+ * puts a frame in an entry and takes it out where it takes the frame out
+ * (`paging.c`, `rmap_entry`), and the frame joins the page lists (lru.h)
+ * with its first record and leaves them with its last. A walk reads each
+ * entry before it acts on it and passes one that no longer names the frame,
+ * so a record left behind by mistake costs a step and never touches another
+ * page. A record that could not be had, when the heap had no room, is
+ * counted on its frame as lost; a frame with a lost mapping is one reclaim
+ * never takes, since it cannot find every entry.
+ *
+ * Linux finds an anonymous page's mappings through its anon_vma and a
+ * file page's through its mapping's tree of regions. Here every mapping is
+ * a record of its own, as Linux 2.5's pte_chain and FreeBSD's pv entries
+ * keep them: 12 bytes on i686 and 24 on x86-64 for each entry, and a word
+ * and a byte for each frame. Records are kept for frames the allocator
+ * counts, and not for device memory, the huge zero page or a region of a
+ * device (VM_PROT_IO), which reclaim never takes.
+ */
+#ifndef _RMAP_H_
+#define _RMAP_H_
+
+#include "../lib/kdef.h"
+#include "../lib/kint.h"
+
+struct page_dir;
+
+/* The page list a frame joins with its first record (`rmap_add`). */
+#define RMAP_ANON 0 /* swap-backed: anonymous memory, a private copy, shmem */
+#define RMAP_FILE 1 /* a page a disk file can give again */
+
+/* What `rmap_unmap` found. */
+#define RMAP_UNMAPPED 0 /* no entry maps the frame now */
+#define RMAP_BUSY     1 /* an entry could not be reached now; try later */
+#define RMAP_KEEP     2 /* an entry may not be taken: written, private, pinned */
+#define RMAP_LOCKED   3 /* an entry is in a locked region (mlock) */
+
+/* The counts /proc/vmstat and the Readme's tests read. */
+struct rmap_counts {
+    size_t records;  /* records in use: user entries that map a counted frame */
+    size_t capacity; /* records the pool has made, in use or free */
+    uint64_t lost;   /* mappings no record could be had for, since boot */
+    uint64_t stale;  /* records a walk found naming another frame, since boot */
+};
+
+/**
+ * Make the tables of the reverse map for `frames` frames, the frame
+ * allocator's count, from the heap. `init_paging` calls it once, after
+ * the heap is made and before the first user entry; when the heap cannot give
+ * them it logs a warning, and the map, the page lists and the reclaim of
+ * mapped pages stay off.
+ */
+void rmap_init(size_t frames);
+
+/** Whether `rmap_init` made the tables. */
+int rmap_ready(void);
+
+/**
+ * Record that the entry of `dir` at the page `va` maps the frame at `phys`,
+ * which joins the page list `list` (RMAP_ANON or RMAP_FILE) if it is on
+ * none. When no record can be had the mapping is counted as lost. Any
+ * context; the caller keeps the entry from changing meanwhile (the
+ * page-table lock, or the regions' lock to write).
+ */
+void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list);
+
+/**
+ * Take out the record of the entry of `dir` at `va` for the frame at
+ * `phys`, before the entry's reference on the frame is dropped; the frame
+ * leaves the page lists with its last record. A mapping with no record
+ * takes one lost mapping off the count instead. Any context.
+ */
+void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys);
+
+/** Move the record of the entry of `dir` at `from`, which maps the frame at
+ * `phys`, to the entry at `to`, as mremap moves the entry. Any context. */
+void rmap_move(struct page_dir *dir, uintptr_t from, uintptr_t to, uintptr_t phys);
+
+/** The entries known to map the frame at `phys`, its lost mappings among
+ * them: Linux's folio_mapcount. */
+uint32_t rmap_mapcount(uintptr_t phys);
+
+/**
+ * Clear the accessed bit of every entry that maps the frame at `phys`, as
+ * Linux's folio_referenced clears the young bit of each mapping, and return
+ * how many had it set. No translation is flushed: a processor that still
+ * caches one may reach the page without setting the bit again until it
+ * drops it, which Linux's x86 accepts too. `*exec`, when not NULL, is set
+ * to 1 when an entry lets the page be fetched as code, which only a
+ * processor with an execute-disable bit tells. Any context but an
+ * interrupt; it takes no regions' lock.
+ */
+uint32_t rmap_referenced(uintptr_t phys, int *exec);
+
+/**
+ * Take every entry that maps the frame at `phys` away, so that the next
+ * access reads the page again from its file, as Linux's try_to_unmap takes
+ * a clean file page from its mappings: each entry must be in a private
+ * region of a file on a disk, not writable and not written, of a space no
+ * driver mirrors (notify.h), and the frame must be no private copy and
+ * unpinned. Each space's regions' lock is taken to read without a wait.
+ * `*freed`, when not NULL, is set to 1 when the last reference of the frame
+ * went with the last entry. Returns RMAP_UNMAPPED, RMAP_BUSY, RMAP_KEEP or
+ * RMAP_LOCKED; on any but the first, entries taken before the one that
+ * stopped the walk stay taken, which costs their next access a fault. The
+ * caller holds the big lock, is a thread, holds no page-table lock, and
+ * may not sleep here; nothing here sleeps.
+ */
+int rmap_unmap(uintptr_t phys, int *freed);
+
+/** Read the counts. */
+void rmap_counts(struct rmap_counts *c);
+
+#endif /* _RMAP_H_ */

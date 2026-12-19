@@ -1,0 +1,462 @@
+/*
+ * lru.c: the page lists and their scans, as lru.h says.
+ */
+
+#include "lru.h"
+
+#include "kheap.h"
+#include "paging.h"
+#include "pressure.h"
+#include "rmap.h"
+#include "../klog.h"
+#include "../lib/kstring.h"
+#include "../lib/lockdep.h"
+#include "../lib/spinlock.h"
+#include "../proc/process.h"
+
+/* A frame's state byte: the list it is on, plus one, or 0 for none, or
+ * LRU_TAKEN while a scan holds it off every list; Linux's PG_referenced,
+ * which the scan of an inactive list sets on a page it keeps; and whether
+ * the page is swap-backed, which the anonymous lists set and the file
+ * lists clear, so that a page on the unevictable list or a scan's goes
+ * back to a list of its kind. */
+#define LRU_LIST_MASK  0x07u
+#define LRU_TAKEN      0x07u
+#define LRU_REFERENCED 0x08u
+#define LRU_ANON       0x10u
+
+/* The pages a scan looks at, at the least, as Linux's SWAP_CLUSTER_MAX. */
+#define LRU_BATCH 32u
+
+/* The pages of the unevictable list a scan puts back on the inactive list
+ * to be looked at again, when the others gave too little. */
+#define LRU_RESCUE 16u
+
+/* What a scan does with a page it took. */
+#define TO_INACTIVE 0
+#define TO_ACTIVE   1
+#define TO_LOCKED   2
+#define GONE        3
+
+/* Each frame's neighbours on its list, by frame number, 0 for none: frame 0
+ * is never a user page. */
+struct lru_link {
+    uint32_t prev;
+    uint32_t next;
+};
+
+/* A list: its head, where pages join, and its tail, where scans take them. */
+struct lru_list {
+    uint32_t head;
+    uint32_t tail;
+    size_t count;
+};
+
+static struct lru_link *_links;
+static uint8_t *_state;
+static size_t _frame_count;
+static struct lru_list _lists[LRU_LISTS];
+static struct lru_counts _events; /* the events alone; the sizes are `_lists` */
+static int (*_anon_reclaim)(uintptr_t phys, int *freed);
+
+/* The lists' lock: the links, the states, the lists and the events. Taken
+ * last, under a chain's lock (rmap.c) or the frame allocator's lock
+ * (`frame_make_anon`), and it takes no other. */
+static struct spinlock lru_lock = SPINLOCK_INIT_NAMED("lru_lock");
+
+static uint32_t lru_shrinker_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep);
+
+static struct mem_shrinker _shrinker = {lru_shrinker_shrink, NULL};
+
+void lru_init(size_t frames)
+{
+    uint32_t link_pages =
+        (uint32_t)((frames * sizeof(struct lru_link) + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint32_t state_pages = (uint32_t)((frames + PAGE_SIZE - 1) / PAGE_SIZE);
+    struct lru_link *links;
+    uint8_t *state;
+
+    if (!rmap_ready() || frames > 0xFFFFFFFFu) {
+        klog(KLOG_WARN, "lru", "off: no reverse map");
+        return;
+    }
+    links = kalloc_pages(link_pages, NULL);
+    state = kalloc_pages(state_pages, NULL);
+    if (!links || !state) {
+        if (links) {
+            kfree_pages(links, link_pages);
+        }
+        if (state) {
+            kfree_pages(state, state_pages);
+        }
+        klog(KLOG_WARN, "lru", "off: no room in the heap for %lu frames", (unsigned long)frames);
+        return;
+    }
+    k_memset(links, 0, (size_t)link_pages * PAGE_SIZE);
+    k_memset(state, 0, (size_t)state_pages * PAGE_SIZE);
+    _links = links;
+    _frame_count = frames;
+    _state = state; /* last: the hooks look at it */
+    mem_shrinker_register(&_shrinker);
+}
+
+/** The frame number of `phys` when the lists keep it, or 0. */
+static uint32_t frame_of(uintptr_t phys)
+{
+    size_t frame = phys / PAGE_SIZE;
+
+    return _state && frame > 0 && frame < _frame_count ? (uint32_t)frame : 0;
+}
+
+/** The list frame `f` is on, or -1 for none or a scan's; the lock is held. */
+static int list_of(uint32_t f)
+{
+    uint32_t s = _state[f] & LRU_LIST_MASK;
+
+    return s == 0 || s == LRU_TAKEN ? -1 : (int)s - 1;
+}
+
+/** Put frame `f`, on no list, at the head of list `l`; the lock is held. */
+static void link_head(uint32_t f, int l)
+{
+    struct lru_list *list = &_lists[l];
+
+    _links[f].prev = 0;
+    _links[f].next = list->head;
+    if (list->head) {
+        _links[list->head].prev = f;
+    } else {
+        list->tail = f;
+    }
+    list->head = f;
+    list->count++;
+    _state[f] = (uint8_t)((_state[f] & ~LRU_LIST_MASK) | (uint32_t)(l + 1));
+    if (l == LRU_INACTIVE_ANON || l == LRU_ACTIVE_ANON) {
+        _state[f] |= LRU_ANON;
+    } else if (l != LRU_UNEVICTABLE) {
+        _state[f] &= (uint8_t)~LRU_ANON;
+    }
+}
+
+/** Take frame `f` off its list `l`, leaving its state; the lock is held. */
+static void unlink(uint32_t f, int l)
+{
+    struct lru_list *list = &_lists[l];
+    uint32_t p = _links[f].prev, n = _links[f].next;
+
+    if (p) {
+        _links[p].next = n;
+    } else {
+        list->head = n;
+    }
+    if (n) {
+        _links[n].prev = p;
+    } else {
+        list->tail = p;
+    }
+    _links[f].prev = _links[f].next = 0;
+    list->count--;
+}
+
+void lru_add(uintptr_t phys, int list)
+{
+    uint32_t f = frame_of(phys), flags;
+
+    if (!f) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    if ((_state[f] & LRU_LIST_MASK) == 0) {
+        _state[f] = 0;
+        link_head(f, list == RMAP_ANON ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+void lru_del(uintptr_t phys)
+{
+    uint32_t f = frame_of(phys), flags;
+    int l;
+
+    if (!f) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    l = list_of(f);
+    if (l >= 0) {
+        unlink(f, l);
+    }
+    _state[f] = 0; /* a scan's frame too: its put back finds it gone */
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+void lru_make_anon(uintptr_t phys)
+{
+    uint32_t f = frame_of(phys), flags;
+    int l;
+
+    if (!f) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    l = list_of(f);
+    if (l == LRU_INACTIVE_FILE || l == LRU_ACTIVE_FILE) {
+        unlink(f, l);
+        link_head(f, l == LRU_ACTIVE_FILE ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON);
+    } else if (_state[f] != 0) {
+        _state[f] |= LRU_ANON; /* a scan's, or unevictable: its kind for later */
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed))
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+
+    _anon_reclaim = reclaim;
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+/** Take the frame at the tail of list `l` off it for a scan, marked taken,
+ * with its referenced mark in `*referenced`, which it loses: its number, or
+ * 0 when the list is empty. */
+static uint32_t take_tail(int l, int *referenced)
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+    uint32_t f = _lists[l].tail;
+
+    if (f) {
+        unlink(f, l);
+        *referenced = (_state[f] & LRU_REFERENCED) != 0;
+        _state[f] = (uint8_t)(LRU_TAKEN | (_state[f] & LRU_ANON));
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+    return f;
+}
+
+/**
+ * Put frame `f`, which `take_tail` took, where `to` says, on the list of its
+ * kind, which may have become anonymous meanwhile (`lru_make_anon`), with
+ * the referenced mark when `referenced`; nothing when its last entry went
+ * meanwhile (`lru_del`), and a frame since mapped again is on a list
+ * already.
+ */
+static void put_back(uint32_t f, int to, int referenced)
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+    int anon = (_state[f] & LRU_ANON) != 0;
+    int l;
+
+    if ((_state[f] & LRU_LIST_MASK) == LRU_TAKEN && to != GONE) {
+        if (to == TO_LOCKED) {
+            l = LRU_UNEVICTABLE;
+            _events.culled++;
+        } else if (to == TO_ACTIVE) {
+            l = anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE;
+        } else {
+            l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
+        }
+        _state[f] &= (uint8_t)LRU_ANON;
+        link_head(f, l);
+        if (referenced) {
+            _state[f] |= LRU_REFERENCED;
+        }
+    } else if ((_state[f] & LRU_LIST_MASK) == LRU_TAKEN) {
+        _state[f] = 0;
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+/** Count `n` more of the event `*e` under the lock. */
+static void count(uint64_t *e, uint32_t n)
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+
+    *e += n;
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+/**
+ * Whether the inactive list of the kind `anon` is short beside its active
+ * list, as Linux's inactive_is_low: with g the gigabytes the two hold, the
+ * inactive list times the square root of 10g, or times 1 below a gigabyte,
+ * is less than the active list.
+ */
+static int inactive_low(int anon)
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+    size_t inactive = _lists[anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE].count;
+    size_t active = _lists[anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE].count;
+    size_t gb = (inactive + active) / (0x40000000u / PAGE_SIZE);
+    size_t ratio = 1, r;
+
+    spin_unlock_irqrestore(&lru_lock, flags);
+    if (gb) {
+        for (r = 1; (r + 1) * (r + 1) <= 10 * gb; r++) {
+        }
+        ratio = r;
+    }
+    return inactive * ratio < active;
+}
+
+/** The pages list `l` holds now. */
+static size_t list_size(int l)
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+    size_t n = _lists[l].count;
+
+    spin_unlock_irqrestore(&lru_lock, flags);
+    return n;
+}
+
+/**
+ * Scan up to `nr` pages from the tail of the active list of the kind `anon`,
+ * as Linux's shrink_active_list: each one's accessed bits are cleared, and
+ * it goes to the inactive list unless it is referenced executable text of a
+ * file, which goes round the active list again.
+ */
+static void shrink_active(int anon, uint32_t nr)
+{
+    int l = anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE;
+    uint32_t i, deactivated = 0;
+
+    for (i = 0; i < nr; i++) {
+        int referenced, exec = 0;
+        uint32_t f = take_tail(l, &referenced);
+
+        if (!f) {
+            break;
+        }
+        if (rmap_referenced((uintptr_t)f * PAGE_SIZE, &exec) && exec && !anon) {
+            put_back(f, TO_ACTIVE, referenced);
+            continue;
+        }
+        put_back(f, TO_INACTIVE, referenced);
+        deactivated++;
+    }
+    count(&_events.refill, i);
+    count(&_events.deactivate, deactivated);
+}
+
+/**
+ * Scan up to `nr` pages from the tail of the inactive list of the kind
+ * `anon`, reclaiming those no entry reached since the last look, until
+ * `want` frames have come back, as Linux's shrink_inactive_list with
+ * folio_check_references: returns the frames freed.
+ */
+static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want)
+{
+    int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
+    uint32_t i, freed = 0, activated = 0;
+
+    for (i = 0; i < nr && freed < want; i++) {
+        int referenced, exec = 0, gone = 0, to, rc;
+        uint32_t f = take_tail(l, &referenced);
+        uintptr_t phys = (uintptr_t)f * PAGE_SIZE;
+        uint32_t ptes;
+
+        if (!f) {
+            break;
+        }
+        ptes = rmap_referenced(phys, &exec);
+        if (ptes) {
+            if (referenced || ptes > 1 || (exec && !anon)) {
+                activated++;
+                put_back(f, TO_ACTIVE, 0);
+            } else {
+                put_back(f, TO_INACTIVE, 1);
+            }
+            continue;
+        }
+        rc = anon ? (_anon_reclaim ? _anon_reclaim(phys, &gone) : RMAP_KEEP)
+                  : rmap_unmap(phys, &gone);
+        switch (rc) {
+        case RMAP_UNMAPPED:
+            to = GONE;
+            break;
+        case RMAP_LOCKED:
+            to = TO_LOCKED;
+            break;
+        case RMAP_KEEP:
+            to = TO_ACTIVE;
+            activated++;
+            break;
+        default:
+            to = TO_INACTIVE;
+            break;
+        }
+        put_back(f, to, 0);
+        freed += (uint32_t)gone;
+    }
+    count(anon ? &_events.scan_anon : &_events.scan_file, i);
+    count(anon ? &_events.steal_anon : &_events.steal_file, freed);
+    count(&_events.activate, activated);
+    return freed;
+}
+
+/** Put up to LRU_RESCUE pages of the unevictable list back on their
+ * inactive lists, to be looked at again, as Linux puts back the pages that
+ * munlock leaves (check_move_unevictable_folios). */
+static void rescue(void)
+{
+    uint32_t i, flags;
+
+    flags = spin_lock_irqsave(&lru_lock);
+    for (i = 0; i < LRU_RESCUE && _lists[LRU_UNEVICTABLE].tail; i++) {
+        uint32_t f = _lists[LRU_UNEVICTABLE].tail;
+
+        unlink(f, LRU_UNEVICTABLE);
+        link_head(f, (_state[f] & LRU_ANON) ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
+    }
+    _events.rescued += i;
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+uint32_t lru_shrink(uint32_t want)
+{
+    uint32_t freed = 0, nr;
+    int anon;
+
+    if (!_state || !current_proc || want == 0) {
+        return 0;
+    }
+    bkl_assert_held();
+    for (anon = 0; anon < 2 && freed < want; anon++) {
+        if (anon && !_anon_reclaim) {
+            break;
+        }
+        nr = want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u;
+        if (inactive_low(anon)) {
+            shrink_active(anon, nr);
+        }
+        nr = want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u;
+        if (nr > list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE)) {
+            nr = (uint32_t)list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
+        }
+        freed += shrink_inactive(anon, nr, want - freed);
+    }
+    if (freed < want) {
+        rescue();
+    }
+    return freed;
+}
+
+/** `lru_shrink` as reclaim's shrinker, which may run inside a fault. */
+static uint32_t lru_shrinker_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
+{
+    (void)s;
+    (void)may_sleep;
+    return lru_shrink(want);
+}
+
+void lru_counts(struct lru_counts *c)
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+    int l;
+
+    *c = _events;
+    for (l = 0; l < LRU_LISTS; l++) {
+        c->pages[l] = _lists[l].count;
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+}

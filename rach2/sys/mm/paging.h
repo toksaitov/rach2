@@ -1070,4 +1070,28 @@ void frame_unpin(uintptr_t phys);
 /** Whether the frame at `phys` has a pin. */
 int frame_pinned(uintptr_t phys);
 
+/**
+ * Tell the reverse map (rmap.h) that the user entry `e` of `dir` at `va`
+ * is taken away, before the frame's reference is dropped: for a walk that
+ * frees a space's pages outside paging.c (`free_user_pages`).
+ */
+void paging_entry_gone(page_dir_t *dir, uintptr_t va, pte_t e);
+
+struct mm;
+
+/**
+ * Take the entry of `mm` at the user page `va` away when it maps the frame
+ * at `phys` and the page can be read again from its file, for `rmap_unmap`:
+ * a page of a private region of a file on a disk, mapped neither writable
+ * nor written, of an unlocked region, that is no private copy, is not
+ * pinned and is in a space no driver mirrors (notify.h). The entry is
+ * cleared, its record and its count of resident pages go, its translation
+ * is flushed and its reference dropped, with the references left in
+ * `*left`. 0 when taken; RMAP_KEEP or RMAP_LOCKED (rmap.h) when the entry
+ * stays; RMAP_BUSY for a space being freed; -1 when the entry names another
+ * frame, whose record is then taken out. The caller holds the regions' lock
+ * to read and the big lock, and holds no page-table lock.
+ */
+int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left);
+
 #endif

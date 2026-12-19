@@ -28,6 +28,8 @@
 #include "notify.h"
 #include "pin.h"
 #include "pressure.h"
+#include "lru.h"
+#include "rmap.h"
 #include "thp.h"
 
 /* SIGBUS's code for an address with no object behind it (Linux's). */
@@ -59,6 +61,8 @@ static void frame_make_anon(uintptr_t phys);
 static int frame_is_anon(uintptr_t phys);
 static int rss_kind(const vma_t *r, uintptr_t phys);
 static void rss_count(const page_dir_t *dir, int kind, long pages);
+static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int list);
+static int rmap_list(const vma_t *r, uintptr_t phys);
 /* Where the next scan of the window for a free frame starts: no frame of
  * the window from `_user_frames_start` up to it is free. A scan from the
  * bottom of a million-frame table for every page would cost the table's
@@ -465,6 +469,8 @@ void init_paging(struct frame_map *map)
 
     mmu_heap_ready();
     kheap_init(kheap_size_for((uint64_t)_managed_frames * PAGE_SIZE, KVA_HEAP_SIZE));
+    rmap_init(_frames_number); /* before the first user entry */
+    lru_init(_frames_number);
 }
 
 void frame_take_boot(uintptr_t frame)
@@ -610,8 +616,11 @@ static int install_entry(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t fl
     if (table) {
         rc = table[MMU_INDEX(page)] != 0 || (seq && mm->zaps != *seq);
         if (rc == 0) {
+            const vma_t *r = vm_find(&mm->vm, page);
+
             table[MMU_INDEX(page)] = PTE_ADDR((pte_t)phys) | (flags & (pte_t)PTE_FLAGS);
-            rss_count(mm->dir, rss_kind(vm_find(&mm->vm, page), phys), 1);
+            rmap_entry(mm->dir, page, 0, table[MMU_INDEX(page)], rmap_list(r, phys));
+            rss_count(mm->dir, rss_kind(r, phys), 1);
         }
     }
     mm_ptl_unlock(mm, lock);
@@ -1614,6 +1623,7 @@ static int huge_install(struct mm *mm, uintptr_t start, uintptr_t base, pte_t fl
             for (i = 0; i < HUGE_PAGES; i++) {
                 table[i] =
                     PTE_ADDR((pte_t)(base + (uintptr_t)i * PAGE_SIZE)) | (flags & (pte_t)PTE_FLAGS);
+                rmap_entry(mm->dir, start + (uintptr_t)i * PAGE_SIZE, 0, table[i], RMAP_ANON);
             }
             if (!(flags & PTE_ZEROFILL)) {
                 rss_count(mm->dir, rss_kind(vm_find(&mm->vm, start), base), HUGE_PAGES);
@@ -1866,6 +1876,115 @@ static const vma_t *rss_region(struct mm *mm, uintptr_t va, const vma_t **hint)
     }
     *hint = r;
     return r;
+}
+
+/** The physical address of the frame the entry `e` maps, when the reverse
+ * map keeps a record of the entry: a mapped page of a frame the allocator
+ * counts, the huge zero page's aside; 0 for any other. */
+static uintptr_t rmap_frame(pte_t e)
+{
+    uintptr_t phys = PTE_ADDR(e), frame = phys / PAGE_SIZE;
+
+    if (!PTE_MAPPED(e) || !pte_resident(e) || phys == 0 || frame >= _frames_number ||
+        _frames[frame] == 0 || _frames[frame] >= FRAME_REF_MAX) {
+        return 0;
+    }
+    return phys;
+}
+
+/**
+ * The page list (rmap.h) the frame `phys` joins when an entry of the region
+ * `r` maps it, by its resident kind (`rss_kind`): a page of a file on a
+ * disk, the file list; anonymous memory, a private copy and a page of a file
+ * in memory, the anonymous list, as Linux keeps shmem on its anonymous
+ * lists; -1, no list and no record, for a device's region.
+ */
+static int rmap_list(const vma_t *r, uintptr_t phys)
+{
+    if (r && ((r->prot & VM_PROT_IO) || (r->file && r->file->device))) {
+        return -1;
+    }
+    return rss_kind(r, phys) == MM_RSS_FILE ? RMAP_FILE : RMAP_ANON;
+}
+
+/**
+ * Tell the reverse map that the entry of `dir` at `va` went from `old` to
+ * `now`: the record of the frame `old` mapped goes, and one for the frame
+ * `now` maps comes, which joins the page list `list` with its first record,
+ * or none with -1. Called where the entry changes, under the lock that
+ * keeps it, before the old frame's reference is dropped.
+ */
+static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int list)
+{
+    uintptr_t was = rmap_frame(old), is = rmap_frame(now);
+
+    if (was == is) {
+        return;
+    }
+    if (was) {
+        rmap_remove(dir, va, was);
+    }
+    if (is && list >= 0) {
+        rmap_add(dir, va, is, list);
+    }
+}
+
+void paging_entry_gone(page_dir_t *dir, uintptr_t va, pte_t e)
+{
+    rmap_entry(dir, va, e, 0, RMAP_ANON);
+}
+
+int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left)
+{
+    page_dir_t *dir = mm->dir;
+    const vma_t *r;
+    uint32_t lock;
+    pte_t *e;
+    pte_t old;
+    int rc = 0;
+
+    va &= ~(uintptr_t)(PAGE_SIZE - 1);
+    if (!dir || mm->reaped) {
+        return RMAP_BUSY;
+    }
+    r = vm_find(&mm->vm, va);
+    lock = mm_ptl_lock(mm);
+    e = user_pte(dir, va);
+    old = e ? *e : 0;
+    if (rmap_frame(old) != phys) {
+        rmap_remove(dir, va, phys); /* a record left behind: its entry names another frame */
+        mm_ptl_unlock(mm, lock);
+        return -1;
+    }
+#if MMU_HUGE
+    if (mmu_user_huge(dir, va)) {
+        rc = RMAP_KEEP;
+    }
+#endif
+    if (rc == 0 && (!r || va < r->start)) {
+        rc = RMAP_KEEP;
+    } else if (rc == 0 && (r->prot & VM_PROT_LOCKED)) {
+        rc = RMAP_LOCKED;
+    } else if (rc == 0 &&
+               (!r->file || r->file->share || r->file->device || r->type == VM_SHARED ||
+                (r->prot & VM_PROT_IO) || filemap_in_memory(r->file) || frame_is_anon(phys) ||
+                (old & (PTE_W | PTE_DIRTY)) || mm->notify || frame_pinned(phys))) {
+        rc = RMAP_KEEP;
+    }
+    if (rc == 0) {
+        *e = 0;
+        rmap_entry(dir, va, old, 0, RMAP_FILE);
+        rss_count(dir, rss_kind(r, phys), -pte_resident(old));
+    }
+    mm_ptl_unlock(mm, lock);
+    if (rc != 0) {
+        return rc;
+    }
+    if (old & PTE_P) {
+        paging_flush_dir(dir, va);
+    }
+    *left = frame_unref(phys);
+    return 0;
 }
 
 /**
@@ -2669,6 +2788,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
             paging_flush_dir(dir, addr);
         } else {
             *e = (pte_t)new_phys | PTE_P | PTE_W | PTE_U | (pte & (PTE_NOEXEC | PTE_PKEY));
+            rmap_entry(dir, addr, pte, *e, RMAP_ANON);
             paging_flush_dir(dir, addr);
         }
         if (rc > 0 && (new_phys || pte_resident(pte))) {
@@ -2761,6 +2881,7 @@ static int page_private(struct mm *mm, uintptr_t addr, int writable)
             if (*e == pte) {
                 frame_make_anon(new_phys);
                 *e = (pte_t)new_phys | (pte & PTE_FLAGS & ~(pte_t)(PTE_COW | PTE_ZEROFILL));
+                rmap_entry(dir, addr, pte, *e, RMAP_ANON);
                 paging_flush_dir(dir, addr);
                 if (new_phys != old_phys || pte_resident(pte)) {
                     rss_change(dir, kind, pte_resident(pte), rss_kind(r, new_phys));
@@ -3834,11 +3955,16 @@ static void frame_make_anon(uintptr_t phys)
 {
     uintptr_t frame = phys / PAGE_SIZE;
     uint32_t flags = spin_lock_irqsave(&frame_lock);
+    int made = 0;
 
     if (frame < _frames_number && _frames[frame] && _frames[frame] < FRAME_REF_MAX) {
+        made = !(_frame_anon[frame / 8u] & (1u << (frame % 8u)));
         _frame_anon[frame / 8u] |= (uint8_t)(1u << (frame % 8u));
     }
     spin_unlock_irqrestore(&frame_lock, flags);
+    if (made) {
+        lru_make_anon(phys); /* a mapped page made a private copy where it stands */
+    }
 }
 
 /** Whether a mapped frame is anonymous. The caller keeps the frame mapped
@@ -4773,7 +4899,10 @@ uint32_t frame_unref(uintptr_t phys)
     return left;
 }
 
-int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags, int kind)
+/** `map_user_frame`, whose frame joins the page list `list` (rmap.h), or
+ * no list and no record for -1, with its first mapping. */
+static int map_user_frame_on(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags, int kind,
+                             int list)
 {
     pte_t *table;
     pte_t old;
@@ -4789,12 +4918,19 @@ int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags,
 
     old = table[MMU_INDEX(virt)];
     table[MMU_INDEX(virt)] = PTE_ADDR((pte_t)phys) | (flags & (pte_t)PTE_FLAGS);
+    rmap_entry(dir, virt, old, table[MMU_INDEX(virt)], list);
     rss_count(dir, kind, pte_resident(PTE_ADDR((pte_t)phys) | flags) - pte_resident(old));
     /* x86 caches no translation of an entry that is not present. */
     if (old & PTE_P) {
         paging_flush_dir(dir, virt);
     }
     return 0;
+}
+
+int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags, int kind)
+{
+    return map_user_frame_on(dir, virt, phys, flags, kind,
+                             kind == MM_RSS_FILE ? RMAP_FILE : RMAP_ANON);
 }
 
 /**
@@ -4888,6 +5024,7 @@ uintptr_t alloc_user_page(page_dir_t *dir, uintptr_t virt_addr)
     frame_make_anon(phys_addr);
     old = table[MMU_INDEX(virt_addr)];
     table[MMU_INDEX(virt_addr)] = (pte_t)phys_addr | PTE_P | PTE_W | PTE_U;
+    rmap_entry(dir, virt_addr, old, table[MMU_INDEX(virt_addr)], RMAP_ANON);
     rss_count(dir, MM_RSS_ANON, 1 - ((old & PTE_P) ? pte_resident(old) : 0));
     if (old & PTE_P) {
         paging_flush_dir(dir, virt_addr);
@@ -4952,6 +5089,7 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
             }
             gone[rss_kind(like ? like : rss_region(mm, addr, &hint), PTE_ADDR(*e))] -=
                 pte_resident(*e);
+            rmap_entry(dir, addr, *e, 0, RMAP_ANON);
             *e = PTE_ADDR(*e) | PTE_NONE | PTE_U;
             lo = addr < lo ? addr : lo;
             hi = addr + PAGE_SIZE;
@@ -5270,6 +5408,10 @@ int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len
                 if (pte_resident(*dst)) {
                     gone[rss_kind(rss_region(mm, to + (addr - from), &hint), PTE_ADDR(*dst))]--;
                 }
+                rmap_entry(dir, to + (addr - from), *dst, 0, RMAP_ANON);
+                if (pte_resident(*e) && PTE_MAPPED(*e)) {
+                    rmap_move(dir, addr, to + (addr - from), PTE_ADDR(*e));
+                }
                 *dst = *e;
                 if (*e & PTE_P) {
                     batch_add(&moved, addr);
@@ -5474,7 +5616,7 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
     uintptr_t parent_phys = PTE_ADDR(pte);
     uintptr_t copy;
     vm_type_t type = r->type;
-    int kind;
+    int kind, list;
 
     if (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE)) || parent_phys == 0) {
         return 0;
@@ -5493,23 +5635,25 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
         }
         return 0;
     }
+    list = rmap_list(r, parent_phys);
     if (type == VM_SHARED) {
-        if (map_user_frame(child_dir, va, parent_phys, pte & PTE_FLAGS, kind) != 0) {
+        if (map_user_frame_on(child_dir, va, parent_phys, pte & PTE_FLAGS, kind, list) != 0) {
             return -1;
         }
         frame_ref(parent_phys);
         return 0;
     }
     if (pte & PTE_W) {
-        if (map_user_frame(child_dir, va, parent_phys,
-                           PTE_P | PTE_U | PTE_COW | (pte & (PTE_NOEXEC | PTE_PKEY | PTE_DIRTY)) |
-                               (PTE_IS_ZERO(pte) ? PTE_ZEROFILL : 0),
-                           kind) != 0) {
+        if (map_user_frame_on(child_dir, va, parent_phys,
+                              PTE_P | PTE_U | PTE_COW |
+                                  (pte & (PTE_NOEXEC | PTE_PKEY | PTE_DIRTY)) |
+                                  (PTE_IS_ZERO(pte) ? PTE_ZEROFILL : 0),
+                              kind, list) != 0) {
             return -1;
         }
         *e = (pte & ~(pte_t)PTE_W) | PTE_COW;
         batch_add(b, va);
-    } else if (map_user_frame(child_dir, va, parent_phys, pte & PTE_FLAGS, kind) != 0) {
+    } else if (map_user_frame_on(child_dir, va, parent_phys, pte & PTE_FLAGS, kind, list) != 0) {
         return -1;
     }
     frame_ref(parent_phys);
@@ -5751,8 +5895,12 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
 
         table[i] = PTE_ADDR((pte_t)(base + (uintptr_t)i * PAGE_SIZE)) | (flags & (pte_t)PTE_FLAGS);
         if (old != 0) {
+            /* a going entry holds its frame still, whose record goes too */
+            rmap_entry(dir, start + (uintptr_t)i * PAGE_SIZE,
+                       PTE_GOING(old) ? (old & ~(pte_t)PTE_NONE) | PTE_P : old, 0, RMAP_ANON);
             frame_unref(PTE_ADDR(old));
         }
+        rmap_entry(dir, start + (uintptr_t)i * PAGE_SIZE, 0, table[i], RMAP_ANON);
     }
     if (mmu_user_huge_set(dir, start, (pte_t)base | (flags & (pte_t)PTE_FLAGS)) == 0) {
         paging_huge_mapped((pte_t)base | flags, 1);
@@ -5836,6 +5984,8 @@ static uint32_t huge_underused_split(struct mm *mm, uintptr_t start)
         }
         if (frame_is_zero(PTE_ADDR(table[i]))) {
             gone[rss_kind(r, PTE_ADDR(table[i]))]--;
+            rmap_entry(dir, start + (uintptr_t)i * PAGE_SIZE, (table[i] & ~(pte_t)PTE_NONE) | PTE_P,
+                       0, RMAP_ANON);
             frame_unref(PTE_ADDR(table[i]));
             table[i] = 0;
             freed++;
