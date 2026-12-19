@@ -182,15 +182,21 @@ or
 suffix.
 A lower limit than the charge ends processes at once.
 .It Pa memory.high
-A charge past it counts
+A process whose charge batch of 64 pages is taken while the cgroup or one
+above it is past its
+.Pa memory.high
+reclaims, on its way back to user mode, the pages charged inside each such
+cgroup, its file cache and, while swap takes pages, its anonymous memory,
+counting
 .Li high
 in
-.Pa memory.events ,
-and the process that made it drops as many pages of the file cache and
-then sleeps on its way back to user mode, for longer the further the
-cgroup or one above it is over its
+.Pa memory.events
+of each, and goes on while the reclaim frees pages; when it can free no
+more, it sleeps for longer the further the cgroup is over its
 .Pa memory.high ,
 at most two seconds, as Linux throttles it.
+The sleep counts as a stall in
+.Pa memory.pressure .
 .It Pa memory.low
 While the cgroup and each above it that has one is within its
 .Pa memory.low ,
@@ -199,7 +205,7 @@ counts
 .Li low
 in
 .Pa memory.events
-when it takes them anyway.
+when it has looked at every page and takes them anyway.
 .It Pa memory.min
 Kept as written.
 .It Pa memory.oom.group

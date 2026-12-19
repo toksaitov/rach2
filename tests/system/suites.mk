@@ -1960,10 +1960,31 @@ $(IMAGES_DIR)/stall-load.disk: $(MKMBR)
 # and spares its sibling; and, on a second machine, the pids, memory and cpu
 # controllers' limits, a victim's pages, a memfd's among them, given back
 # while a reader of its memory holds its address space, and the freezer, by
-# the counts their files give.
+# the counts their files give; and, on two more, with swap off and on a
+# partition, memory.high's throttle and reclaim and memory.low's protection
+# under global pressure.
 # They are the cases of tests/cases/machine.cgroup2.json, and their RAM roots
-# are made below, whose /sbin/init are tests/cases/machine/cgroup2_guest.c and
-# tests/system/limits/check.c.
+# are made below, whose /sbin/init are tests/cases/machine/cgroup2_guest.c,
+# tests/system/limits/check.c and tests/system/limits/reclaim.c.
+#
+# The reclaim cases' disk: an ext2 partition of 48 MiB for the files whose
+# pages the groups read into the cache, and a swap area of 64 MiB, which the
+# swap case turns on. An ordinary kernel writes no partition raw, so the
+# area's header is written here, as mkswap writes it: version 1 and the last
+# page, 16383, at byte 1024 of the partition, which starts at byte 51380224,
+# and the signature in the last ten bytes of its first page.
+$(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
+	@mkdir -p $(@D)
+	@set -e; tmp=$@.tmp; trap 'rm -f "$$tmp"' EXIT INT TERM; \
+	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=113; \
+	    $(MKMBR) --lba "$$tmp" 2048:98304:83 100352:131072:82; \
+	    . tools/setup/e2fsprogs_path.sh; \
+	    E2FSPROGS_FAKE_TIME=1 mke2fs -q -F -t ext2 -b 4096 -I 128 \
+	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 12288; \
+	    printf '\001\000\000\000\377\077\000\000' | \
+	        dd of="$$tmp" bs=1 seek=51381248 conv=notrunc 2>/dev/null; \
+	    printf SWAPSPACE2 | dd of="$$tmp" bs=1 seek=51384310 conv=notrunc 2>/dev/null; \
+	    mv "$$tmp" $@
 
 # `tests/run devbpf`: the BPF programs of a cgroup, by bpf(2) from process 1 of
 # a machine of its own: unsafe programs refused by the checker, an array and
@@ -2065,12 +2086,13 @@ $(IMAGES_DIR)/stall-load.disk: $(MKMBR)
 # of damage, at which it must stop. They are the cases of
 # tests/cases/host.ext2cut.json, each a case of tests/system/ext2cut/check.py,
 # whose guest boots the RAM root made below.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-io fuse-uring \
-             overlay uring virtiofs virtiofs-store virtiofs-write
+SOLE_INITS = cgroup2 cgroup2-limits cgroup2-reclaim containers devbpf ext2cut fuse fuse-cache \
+             fuse-io fuse-uring overlay uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/test/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/test/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/test/cgroup2-limits-guest: tests/system/limits/check.c \
     tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/test/cgroup2-reclaim-guest: tests/system/limits/reclaim.c
 $(ARCH_BUILD)/utils/sbin/test/containers-guest: tests/system/containers/runtime/check.c
 $(ARCH_BUILD)/utils/sbin/test/containers-probe: tests/system/containers/runtime/probe.c
 $(ARCH_BUILD)/utils/sbin/test/devbpf-guest: tests/cases/machine/devbpf_guest.c

@@ -267,10 +267,11 @@ int mem_short(void);
  *   from inside a source's walk; it takes no lock.
  * low_breached: reclaim found nothing but protected frames and took them,
  *   as Linux's memcg_low_reclaim; count the event. With the big lock held.
- * high_delay: the calling process's charges went `pages` past memory.high
- *   (`memcg_high` in its record): reclaim for its group and return the
- *   ticks it should sleep, Linux's penalty, or 0. With the big lock held
- *   and interrupts on, at the process's return to user mode.
+ * high_delay: the calling process took `pages` in charge batches while its
+ *   group or one above it was past memory.high (`memcg_high` in its
+ *   record): reclaim those groups' own frames (`mem_reclaim_in`) and return
+ *   the ticks it should sleep, Linux's penalty, or 0. With the big lock
+ *   held and interrupts on, at the process's return to user mode.
  */
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
@@ -283,13 +284,39 @@ struct mem_charge_ops {
     uint32_t (*high_delay)(uint32_t pages);
 };
 
+/*
+ * The frames a reclaim for a memory group may take: those whose group's id
+ * `in` answers nonzero for, given `arg` (`mem_reclaim_in`).
+ */
+struct mem_target {
+    int (*in)(int group, const void *arg);
+    const void *arg;
+};
+
 /**
- * Whether reclaim should pass over the frame at `phys` now: it is charged to
- * a group within its memory.low (`protected`), and the round under way has
- * not yet found every other source empty. A source asks before it frees a
- * frame. Under the big lock; takes no lock.
+ * Whether reclaim should pass over the frame at `phys` now: the calling
+ * thread reclaims for a memory group and the frame is charged outside it
+ * (`mem_reclaim_in`), or the frame is charged to a group within its
+ * memory.low (`protected`) and the round under way has not yet found every
+ * other source empty. A source asks before it judges a frame, and so before
+ * it reads the frame's accessed bits. Under the big lock; takes no lock.
  */
 int mem_frame_protected(uintptr_t phys);
+
+/**
+ * Take back up to `want` frames charged inside the group `t` names, from the
+ * file cache and from the page lists, an anonymous page to swap while an
+ * area takes pages, whatever the free count, as Linux's
+ * try_to_free_mem_cgroup_pages reclaims a memory cgroup's own lists. The
+ * scans pass over every other frame to the young end, and over no frame
+ * for memory.low, which guards only against the machine's reclaim; they
+ * look at no more than GROUP_PASSES batches of entries. The caller
+ * stalls on memory meanwhile. Returns the frames freed, which leaves out an
+ * anonymous page whose write to swap has only begun: its frame goes, and
+ * its charge with it, once the write ends. With the big lock held and
+ * interrupts on, in a process.
+ */
+uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
 /**
  * At the return to user mode of a process whose charges went past

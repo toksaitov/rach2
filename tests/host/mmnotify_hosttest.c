@@ -112,6 +112,12 @@ uint64_t filecache_changes(void)
     return 0;
 }
 
+/** No page held. */
+uint32_t filecache_pages(void)
+{
+    return 0;
+}
+
 /** Nothing. */
 uint32_t pc_shrink(uint32_t want, int can_write, uint32_t *written)
 {
@@ -137,6 +143,15 @@ uint32_t pc_changes(void)
 void lru_counts(struct lru_counts *c)
 {
     k_memset(c, 0, sizeof(*c));
+}
+
+/** Nothing, from empty lists. */
+uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)
+{
+    (void)want;
+    (void)scan;
+    (void)scanned;
+    return 0;
 }
 
 /* ---- the kernel's services reclaim starts with: none runs ---- */

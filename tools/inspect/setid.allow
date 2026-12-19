@@ -72,11 +72,16 @@ trusted file 0755:0:0 /sbin/init build/utils/sbin/test/devbpf-guest
 sentinel /sbin/init 0755:0:0
 init test/devbpf-guest
 
-# So do the limits, fuse, virtiofs and ext2cut fixtures.
+# So do the limits, reclaim, fuse, virtiofs and ext2cut fixtures.
 manifest cgroup2-limits-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/test/cgroup2-limits-guest
 sentinel /sbin/init 0755:0:0
 init test/cgroup2-limits-guest
+
+manifest cgroup2-reclaim-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/test/cgroup2-reclaim-guest
+sentinel /sbin/init 0755:0:0
+init test/cgroup2-reclaim-guest
 
 manifest fuse-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/test/fuse-guest
