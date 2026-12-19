@@ -88,6 +88,7 @@
 #include "sys/block/disk.h"
 #include "sys/block/recovery.h"
 #include "sys/network/driver/netdev.h"
+#include "sys/network/driver/rtl8168.h"
 #include "sys/network/driver/tap.h"
 #include "sys/network/driver/vhost_net.h"
 #include "sys/network/driver/virtio_net.h"
@@ -2028,6 +2029,7 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
         user_proc->tg->unkillable = !debug_shell_is_home;
         platform_threads_start();
         hda_thread_start();
+        rtl8168_thread_start();
         tty_console_thread_start();
         virtio_console_thread_start();
         evdev_sysfs_start();

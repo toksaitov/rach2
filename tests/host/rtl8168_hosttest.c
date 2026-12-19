@@ -40,6 +40,11 @@
 static unsigned char rx_last[2048];
 static unsigned rx_last_len;
 static unsigned rx_calls;
+static int model_big_lock;
+static int model_ring_lock;
+static int model_irq_depth;
+static int model_bad_lock;
+static unsigned model_big_takes;
 
 /* The interface a frame arrived on, which this model does not look
  * inside. */
@@ -56,6 +61,9 @@ void ethernet_rx(struct netdev *nd, const unsigned char *data, unsigned short le
     unsigned i;
 
     (void)nd;
+    if (!model_big_lock || model_ring_lock || !model_irq_depth) {
+        model_bad_lock++;
+    }
     if (rx_calls == 0) {
         rx_first_at = model_log_len;
     }
@@ -938,6 +946,135 @@ static void m_udelay(unsigned usec)
 
 #include "network/driver/rtl8168.c"
 
+/** Mark the driver's lock in the model. */
+void spin_lock(struct spinlock *lock)
+{
+    (void)lock;
+    if (model_ring_lock++) {
+        model_bad_lock++;
+    }
+}
+
+/** A try succeeds only when the driver lock is free. */
+int spin_trylock(struct spinlock *lock)
+{
+    if (model_ring_lock) {
+        return 0;
+    }
+    spin_lock(lock);
+    return 1;
+}
+
+/** Give back the driver's lock. */
+void spin_unlock(struct spinlock *lock)
+{
+    (void)lock;
+    if (--model_ring_lock != 0) {
+        model_bad_lock++;
+    }
+}
+
+/** Disable model interrupts and take the lock. */
+uint32_t spin_lock_irqsave(struct spinlock *lock)
+{
+    uint32_t flags = net_lock();
+
+    spin_lock(lock);
+    return flags;
+}
+
+/** Give the lock and the interrupt bracket back. */
+void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
+{
+    spin_unlock(lock);
+    net_unlock(flags);
+}
+
+/** Count each big lock take and check the order. */
+void bkl_enter(void)
+{
+    if (model_ring_lock) {
+        model_bad_lock++;
+    }
+    model_big_lock++;
+    model_big_takes++;
+}
+
+/** Give the model's big lock back. */
+void bkl_exit(void)
+{
+    if (--model_big_lock < 0) {
+        model_bad_lock++;
+    }
+}
+
+/** Record the non-sleeping input context. */
+void irq_enter(void)
+{
+    model_irq_depth++;
+}
+
+/** Leave the non-sleeping input context. */
+void irq_leave(void)
+{
+    model_irq_depth--;
+}
+
+/** No panic in the model. */
+int k_panicking(void)
+{
+    return 0;
+}
+
+/** Record that the message can arrive without the big lock. */
+static int model_unlocked;
+void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
+{
+    model_unlocked =
+        vector == model_handler_vector && handler == model_handler && (flags & ISR_UNLOCKED);
+}
+
+/** The model drives the worker one poll at a time itself. */
+process_t *kthread_create(const char *name, void (*entry)(void))
+{
+    (void)name;
+    (void)entry;
+    return NULL;
+}
+
+/** The model does not run the scheduler. */
+void arch_irq_enable(void)
+{}
+
+/** No scheduler switch in the model. */
+void sched_service_point(void)
+{}
+
+/** The model drives the worker without sleeps. */
+int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    (void)cond;
+    (void)arg;
+    return 0;
+}
+
+/** A wake may come from an interrupt, without the driver lock. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    (void)wq;
+    if (model_ring_lock) {
+        model_bad_lock++;
+    }
+}
+
+/** Take a message, then run one scheduled poll as the worker would. */
+static void model_message(void)
+{
+    model_handler(0);
+    r8168_run_poll();
+}
+
 /**
  * While `model_arrive_during_drain` counts frames, fill the next receive
  * descriptor with a 64-byte frame and raise the receive source again: a frame
@@ -1074,6 +1211,10 @@ static void model_reset(void)
     model_msi_vector = -1;
     model_handler = 0;
     model_handler_vector = -1;
+    model_unlocked = 0;
+    model_big_takes = 0;
+    r8168_pending = 0;
+    r8168_threaded = 0;
     model_freed_vector = -1;
     model_msi_enabled_with_handler = 0;
     model_msi_disable_at = 0xffffffffu;
@@ -1278,33 +1419,26 @@ void mmio_unmap(uintptr_t va, size_t size)
  *     is stripped; an error descriptor is counted and not delivered; a frame
  *     split across descriptors and a length shorter than the checksum are
  *     dropped;
- *   * a full receive ring is drained in one pass and wraps back to its first
- *     descriptor, and both rings keep the end-of-ring mark on the last
- *     descriptor alone;
+ *   * a full receive ring is drained in successive budgets and wraps back
+ *     to its first descriptor, and both rings keep the end-of-ring mark on
+ *     the last descriptor alone;
  *   * a driver that never came up neither sends nor receives;
- *   * the driver's table, and every network lock taken is released;
+ *   * the driver's table and the balance and order of its locks;
  *   * the card's messages: the vector the machine gave, the handler registered
- *     before the device is enabled, and the sources unmasked after it. A
- *     handler acknowledges the status before it drains the ring, and counts an
- *     entry with nothing to do as idle. A frame that arrives while the first is
- *     handed up is taken by the next round; frames that keep coming past the
- *     budget of both rounds are deferred to the tick and counted, which is not
- *     a storm;
- *   * the chip's message is an edge: it is sent when the masked sources go from
- *     none set to one set. A source set again as the acknowledgement lands
- *     stays set, and a handler that returned with the sources unmasked and one
- *     of them set would never be entered again, so every frame after it would
- *     wait for the tick. The handler masks the sources while it runs and
- *     unmasks them at its end, and that unmask is the edge the next frame is
- *     announced by; an unmask that changes nothing sends nothing;
- *   * a status that will not clear while frames arrive is not stuck, since the
- *     entry's first round did work. With nothing in the rings,
- *     R8168_STORM_ENTRIES such entries in a row mask the sources and count a
- *     storm, and the tick still drains the ring. Stop masks the sources before
- *     it turns the messages off. A card whose messages do not enable, or a
- *     machine with no usable APIC, is polled, and its summary says so; the
- *     summary of a card with messages on that has had none says that none has
- *     arrived;
+ *     without the big lock before the device is enabled, and the sources
+ *     unmasked after it. The handler masks the sources and schedules the poll.
+ *     The poll acknowledges before draining, and takes the big lock once per
+ *     receive budget, with no driver lock held during input;
+ *   * an arrival during input or an acknowledgement leaves a source set,
+ *     which the under-budget poll's unmask turns into the edge of another
+ *     message. A poll that exhausts its budget keeps the sources masked and
+ *     schedules another pass;
+ *   * R8168_STORM_ENTRIES polls with a sticky source and no receive work
+ *     count a storm and leave the sources masked. The tick still schedules
+ *     the poll. Stop masks the sources before turning messages off, and a
+ *     late poll cannot affect the rings of a new bring-up;
+ *   * a card whose messages do not enable, or a machine with no usable APIC,
+ *     uses the tick, which its summary says;
  *   * the link: the port advertises pause in both directions with its speeds,
  *     so a switch with a slower far port asks it to wait rather than drop a run
  *     of frames, and the advertisement is written before negotiation is
@@ -1317,10 +1451,8 @@ void mmio_unmap(uintptr_t va, size_t size)
  *     acknowledgement does not clear and nothing received, a frame of the
  *     driver's own that the chip returns meanwhile, the log's netconsole line
  *     among them, is no evidence that the source clears, so the entry counts as
- *     stuck. When a frame arrives during the first round, the second and last
- *     round acknowledges the receive source again, and the link changes after
- *     that acknowledgement, the acknowledgement after the rounds logs the
- *     change rather than clearing it unseen;
+ *     stuck. A link change during a poll is announced by the next message
+ *     and logged by the next poll;
  *   * on a polled card the tick reads the status, logs a link change as the
  *     handler would, and acknowledges it;
  *   * the card's own counts: the bring-up zeroes a tally a warm restart kept; a
@@ -1482,10 +1614,168 @@ static void check_buffers(void)
     CHECK(bufs_none(), "buffers: nor does its stop give back what it never took");
 }
 
-int main(void)
+/** Exercise the deferred poll independently of the early boot tick. */
+static void deferred_rows(void)
+{
+    struct r8168_batch batch;
+    static const uint8_t frame[64] = {0};
+    unsigned i;
+    unsigned before;
+
+    model_reset();
+    CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP, "deferred: start the card");
+    r8168_threaded = 1;
+    model_swallow_doorbell = 1;
+    CHECK(rtl8168_tx(model_iface.dev, frame, sizeof(frame)) == NETDEV_TX_OK,
+          "deferred: give the chip a transmit descriptor");
+    model_swallow_doorbell = 0;
+    model_tx_drain();
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_TXOK;
+    model_handler(0);
+    CHECK(r8168_pending && r8168_tx_tail != r8168_tx_head && model_big_takes == 0,
+          "deferred: the interrupt does no ring work");
+    r8168_run_poll();
+    CHECK(r8168_tx_tail == r8168_tx_head && model_big_takes == 0,
+          "deferred: transmit completion takes no big lock");
+
+    for (i = 0; i < R8168_RING_SIZE; i++) {
+        r8168_rx_ring[i].opts1 = R8168_DESC_FS | R8168_DESC_LS | 68;
+    }
+    rtl8168_poll(model_iface.dev);
+    CHECK(r8168_pending && rx_calls == 0 && model_big_takes == 0,
+          "deferred: the tick schedules the poll without running input");
+    CHECK(r8168_collect(&batch) && batch.count == R8168_POLL_BUDGET && rx_calls == 0 &&
+              model_big_takes == 0,
+          "deferred: collect a budget without the big lock");
+    bkl_enter();
+    irq_enter();
+    r8168_deliver(&batch);
+    irq_leave();
+    bkl_exit();
+    CHECK(rx_calls == R8168_POLL_BUDGET && model_big_takes == 1,
+          "deferred: deliver the batch with a single hold");
+    r8168_complete(&batch);
+    CHECK(r8168_pending && (r8168_rx_ring[0].opts1 & R8168_DESC_OWN) && m_r16(R8168_INTRMASK) == 0,
+          "deferred: recycle the batch and keep the poll pending");
+    CHECK(r8168_collect(&batch) && batch.count == R8168_POLL_BUDGET,
+          "deferred: collect the next budget");
+    rtl8168_stop(model_iface.dev);
+    CHECK(!r8168_pending && m_r16(R8168_INTRMASK) == 0, "deferred: stop cancels a pending poll");
+    CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP, "deferred: restart the card");
+    before = rx_calls;
+    bkl_enter();
+    irq_enter();
+    r8168_deliver(&batch);
+    irq_leave();
+    bkl_exit();
+    r8168_complete(&batch);
+    CHECK(rx_calls == before && r8168_rx_cur == 0 && !r8168_pending &&
+              m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED,
+          "deferred: stale batch leaves the restarted ring untouched");
+    rtl8168_stop(model_iface.dev);
+    CHECK(!model_bad_lock && !model_big_lock && !model_ring_lock,
+          "deferred: lock order and balance");
+}
+
+/** Exercise the message, its deferred input, rearming and storm handling. */
+static void message_rows(void)
+{
+    unsigned i;
+    unsigned len = 64;
+    unsigned before;
+    int ack_at;
+
+    CHECK(model_unlocked, "the message handler is registered without the big lock");
+    for (i = 0; i < len; i++) {
+        r8168_rx_buf[0][i] = (unsigned char)(i + 3);
+    }
+    r8168_rx_ring[0].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
+    before = model_log_len;
+    model_handler(0);
+    CHECK(rx_calls == 0 && model_big_takes == 0 && r8168_pending && m_r16(R8168_INTRMASK) == 0,
+          "the message only masks and schedules the poll");
+    r8168_run_poll();
+    ack_at = find_write(before, 16, R8168_INTRSTATUS);
+    CHECK(rx_calls == 1 && !r8168_pending && m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED,
+          "a short poll delivers the frame and rearms the sources");
+    CHECK(ack_at >= 0 && (unsigned)ack_at < rx_first_at,
+          "the poll acknowledged before delivering the frame");
+    CHECK(model_big_takes == 1, "the poll took the big lock once");
+    model_message();
+    CHECK(r8168_msi_idle == 1, "an idle message is counted");
+
+    rx_calls = 0;
+    rx_hook = arrive_during_drain;
+    r8168_rx_ring[1].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    model_arrive_slot = 2;
+    model_arrive_during_drain = 1;
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
+    model_edges = 0;
+    model_message();
+    CHECK(rx_calls == 1 && model_edges == 1, "a frame during input raises a new message");
+    model_message();
+    CHECK(rx_calls == 2 && !r8168_pending && m_r16(R8168_INTRSTATUS) == 0,
+          "the next poll delivers the frame that arrived meanwhile");
+    rx_hook = 0;
+    rx_calls = 0;
+    model_big_takes = 0;
+    for (i = 0; i < R8168_RING_SIZE; i++) {
+        r8168_rx_ring[(r8168_rx_cur + i) % R8168_RING_SIZE].opts1 =
+            R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    }
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
+    model_message();
+    CHECK(rx_calls == R8168_POLL_BUDGET && r8168_pending && m_r16(R8168_INTRMASK) == 0,
+          "a full budget keeps the sources masked");
+    for (i = R8168_POLL_BUDGET; i <= R8168_RING_SIZE; i += R8168_POLL_BUDGET) {
+        r8168_run_poll();
+    }
+    CHECK(rx_calls == R8168_RING_SIZE && !r8168_pending &&
+              model_big_takes == R8168_RING_SIZE / R8168_POLL_BUDGET &&
+              m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED,
+          "a full ring takes one big lock per budget and rearms");
+
+    rx_calls = 0;
+    model_source_after_ack = R8168_INTR_RXOK;
+    model_edges = 0;
+    r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
+    model_message();
+    model_source_after_ack = 0;
+    CHECK(rx_calls == 1 && (m_r16(R8168_INTRSTATUS) & R8168_INTR_RXOK) != 0 && model_edges == 1,
+          "a source set at the acknowledgement raises another message");
+    model_message();
+
+    model_sticky_status = 1;
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
+    r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    model_message();
+    CHECK(r8168_msi_stuck == 0, "receive work prevents a false storm");
+    for (i = 0; i < R8168_STORM_ENTRIES - 1; i++) {
+        model_message();
+    }
+    CHECK(r8168_msi_storms == 0, "a sticky source must persist before masking it");
+    model_message();
+    CHECK(r8168_msi_storms == 1 && m_r16(R8168_INTRMASK) == 0 && !r8168_pending,
+          "a storm leaves the sources masked without spinning in the worker");
+    model_sticky_status = 0;
+    model_reg[R8168_INTRSTATUS] = 0;
+    rx_calls = 0;
+    r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    rtl8168_poll(model_iface.dev);
+    CHECK(rx_calls == 1, "the tick still requests a poll after a storm");
+}
+
+int main(int argc, char **argv)
 {
     int a, b, c, d, e;
     unsigned i;
+
+    if (argc == 2 && strcmp(argv[1], "--deferred-only") == 0) {
+        deferred_rows();
+        return fails > 255 ? 255 : fails;
+    }
 
     model_reset();
     {
@@ -1805,7 +2095,12 @@ int main(void)
                                      ((n == R8168_RING_SIZE - 1) ? R8168_DESC_EOR : 0) | 68;
         }
         rtl8168_poll(model_iface.dev);
-        CHECK(rx_calls == R8168_RING_SIZE, "a full ring is drained in one pass");
+        CHECK(rx_calls == R8168_POLL_BUDGET && r8168_pending, "one pass drains only its budget");
+        for (n = R8168_POLL_BUDGET; n <= R8168_RING_SIZE; n += R8168_POLL_BUDGET) {
+            r8168_run_poll();
+        }
+        CHECK(rx_calls == R8168_RING_SIZE && !r8168_pending,
+              "the deferred polls drain a full ring and rearm");
         CHECK(r8168_rx_cur == R8168_RING_SIZE, "the ring index advanced by the ring size");
         CHECK((r8168_rx_ring[R8168_RING_SIZE - 1].opts1 & R8168_DESC_EOR) != 0,
               "the end-of-ring mark survives the refill");
@@ -1873,100 +2168,7 @@ int main(void)
           "the sources are unmasked once the messages are on");
     CHECK(find_write_value(0, 16, R8168_INTRMASK, R8168_INTR_ENABLED) >= (int)model_msi_enable_at,
           "and not before the device was enabled");
-    {
-        unsigned len = 64;
-        int ack_at;
-
-        for (i = 0; i < len; i++) {
-            r8168_rx_buf[0][i] = (unsigned char)(i + 3);
-        }
-        r8168_rx_ring[0].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
-        model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
-        {
-            unsigned before = model_log_len;
-
-            model_handler(0);
-            ack_at = find_write(before, 16, R8168_INTRSTATUS);
-        }
-        CHECK(rx_calls == 1, "a message delivers the frame on the ring");
-        CHECK(m_r16(R8168_INTRSTATUS) == 0, "and the status is acknowledged");
-        CHECK(ack_at >= 0 && (unsigned)ack_at < rx_first_at,
-              "the status was acknowledged before the ring was drained");
-        CHECK(r8168_msi_entries == 1 && r8168_msi_idle == 0, "the message was counted as work");
-        model_handler(0);
-        CHECK(r8168_msi_entries == 2 && r8168_msi_idle == 1,
-              "a message with nothing to do is counted as idle");
-
-        rx_calls = 0;
-        rx_hook = arrive_during_drain;
-        r8168_rx_ring[1].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
-        model_arrive_slot = 2;
-        model_arrive_during_drain = 1;
-        model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
-        model_handler(0);
-        CHECK(rx_calls == 2 && m_r16(R8168_INTRSTATUS) == 0 && r8168_msi_deferred == 0,
-              "a frame arriving during the drain is taken by the next round");
-
-        rx_calls = 0;
-        r8168_rx_ring[3].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
-        model_arrive_slot = 4;
-        model_arrive_during_drain = 3 * R8168_RING_SIZE;
-        model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
-        model_handler(0);
-        CHECK(r8168_msi_storms == 0 && r8168_msi_deferred == 1 && rx_calls == 2 * R8168_RING_SIZE &&
-                  m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED && m_r16(R8168_INTRSTATUS) == 0,
-              "a bound reached with work still announced is deferred, not a storm");
-        rx_calls = 0;
-        rtl8168_poll(model_iface.dev);
-        CHECK(rx_calls >= 1 && r8168_tick_work >= 1, "and the tick takes what was left, counted");
-        model_arrive_during_drain = 0;
-
-        rx_calls = 0;
-        model_edges = 0;
-        model_source_after_ack = R8168_INTR_RXOK;
-        r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 =
-            R8168_DESC_FS | R8168_DESC_LS | (len + 4);
-        model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
-        model_handler(0);
-        model_source_after_ack = 0;
-        CHECK(rx_calls == 1 && (m_r16(R8168_INTRSTATUS) & R8168_INTR_RXOK) != 0,
-              "a source set as the acknowledgement lands stands after the handler");
-        CHECK(m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED && model_edges == 1,
-              "and the handler's unmask is the edge that arms the next message");
-        model_edges = 0;
-        m_w16(R8168_INTRMASK, R8168_INTR_ENABLED);
-        CHECK(model_edges == 0, "an unmask that changes nothing is not an edge");
-        model_reg[R8168_INTRSTATUS] = 0;
-    }
-    {
-        unsigned before = model_log_len;
-
-        model_sticky_status = 1;
-        rx_calls = 0;
-        r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 =
-            R8168_DESC_FS | R8168_DESC_LS | (64 + 4);
-        model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
-        model_handler(0);
-        CHECK(rx_calls == 1 && r8168_msi_stuck == 0,
-              "an entry that did work in its first round is not counted as stuck");
-
-        model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
-        for (i = 0; i < R8168_STORM_ENTRIES - 1; i++) {
-            model_handler(0);
-        }
-        CHECK(r8168_msi_storms == 0, "entries whose status will not clear are counted first");
-        model_handler(0);
-        CHECK(r8168_msi_storms == 1, "a status that will not clear is a storm");
-        CHECK(find_write_value(before, 16, R8168_INTRMASK, 0) >= 0 && m_r16(R8168_INTRMASK) == 0,
-              "which leaves the sources masked");
-        model_sticky_status = 0;
-        model_reg[R8168_INTRSTATUS] = 0;
-        rx_calls = 0;
-        r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 =
-            R8168_DESC_FS | R8168_DESC_LS | (64 + 4);
-        rtl8168_poll(model_iface.dev);
-        CHECK(rx_calls == 1, "and the tick still drains the ring");
-    }
+    message_rows();
     stop_rows();
     model_reset();
     model_msi_refuse = 1;
@@ -2016,7 +2218,7 @@ int main(void)
         last_klog = 0;
         r8168_msi_stuck = 0;
         r8168_msi_storms = 0;
-        model_handler(0);
+        model_message();
         CHECK(has(last_klog, "link %d Mb/s"), "a link change the card reports is logged");
         CHECK(last_link_mbps == 1000 && has(last_link_duplex, "full") &&
                   has(last_link_pause, "both"),
@@ -2025,17 +2227,17 @@ int main(void)
         model_reg[R8168_PHYSTATUS] = 0;
         model_reg[R8168_INTRSTATUS] = (unsigned char)R8168_INTR_LINKCHG;
         last_klog = 0;
-        model_handler(0);
+        model_message();
         CHECK(has(last_klog, "link down"), "a link that dropped is logged as down");
 
         r8168_txerr_reports = 0;
         r8168_rxerr_reports = 0;
         model_reg[R8168_INTRSTATUS] = (unsigned char)(R8168_INTR_TXERR | R8168_INTR_TXOK);
-        model_handler(0);
+        model_message();
         CHECK(r8168_txerr_reports == 1 && r8168_rxerr_reports == 0,
               "a message with the transmit error source is counted");
         model_reg[R8168_INTRSTATUS] = (unsigned char)R8168_INTR_RXERR;
-        model_handler(0);
+        model_message();
         CHECK(r8168_txerr_reports == 1 && r8168_rxerr_reports == 1,
               "and one with the receive error source");
     } else {
@@ -2057,7 +2259,7 @@ int main(void)
         model_reg[R8168_INTRSTATUS] = R8168_INTR_TXOK;
         model_reg[R8168_INTRSTATUS + 1] = 0;
         model_tx_drain(); /* the chip returns the frame as the handler runs */
-        model_handler(0);
+        model_message();
         CHECK(r8168_msi_stuck == 1,
               "a source that stays set is stuck though the driver's own frame came back");
         model_sticky_status = 0;
@@ -2071,18 +2273,17 @@ int main(void)
         model_arrive_during_drain = 1;
         model_arrive_slot = r8168_rx_cur + 1;
         model_acks = 0;
-        model_link_change_at_ack = R8168_ISR_ROUNDS;
+        model_link_change_at_ack = 1;
         last_klog = 0;
         r8168_msi_deferred = 0;
         rx_hook = arrive_during_drain;
-        model_handler(0);
+        model_message();
         rx_hook = 0;
         model_arrive_during_drain = 0;
         model_link_change_at_ack = 0;
-        CHECK(model_acks == R8168_ISR_ROUNDS + 1 && r8168_msi_deferred == 1 &&
-                  has(last_klog, "link %d Mb/s") && last_link_mbps == 100,
-              "a link change after the last round's acknowledgement is logged by the "
-              "acknowledgement after the rounds");
+        model_message();
+        CHECK(model_acks == 2 && has(last_klog, "link %d Mb/s") && last_link_mbps == 100,
+              "a link change during a poll is logged by the next poll");
     } else {
         CHECK(0, "the bring-up registered a handler for the storm rows");
     }
@@ -2158,7 +2359,10 @@ int main(void)
               "a stopped card is not asked");
     }
 
+    deferred_rows();
     check_buffers();
+    CHECK(!model_bad_lock && !model_ring_lock && !model_big_lock,
+          "driver and network lock ordering and balance");
 
     return fails > 255 ? 255 : fails;
 }
