@@ -402,9 +402,11 @@ do_workload()
     mkdir -p "$w" && chmod 755 "$w"
     why=''
     [ "$OWNER" != - ] || why="no owner's account was named"
+    missing=''
     for c in labwc Xwayland python3 runuser; do
-        command -v "$c" > /dev/null || why="${why:+$why; }no $c: this machine has no desktop to run the programs on"
+        command -v "$c" > /dev/null || missing="${missing:+$missing, }$c"
     done
+    [ -z "$missing" ] || why="${why:+$why; }no $missing: this machine has no desktop to run the programs on"
     if [ -z "$why" ]; then
         for p in rider clion Unity steam; do
             ! pgrep -u "$OWNER_UID" -f "$p" > /dev/null || why="${why:+$why; }the owner's $p runs already"
