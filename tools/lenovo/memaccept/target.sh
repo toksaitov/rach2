@@ -1,0 +1,864 @@
+#!/bin/sh
+# shellcheck disable=SC2153 # OWNER, BOOT, DATA and the rest come from DIR/state
+# target.sh: the machine's half of the memory list's acceptance, which
+# accept.sh copies to the machine and runs there as root, one case a call.
+#
+#   sh target.sh DIR setup OWNER
+#   sh target.sh DIR workload SECONDS UNITY RIDER CLION
+#   sh target.sh DIR stall
+#   sh target.sh DIR exhaust ROUNDS
+#   sh target.sh DIR data
+#   sh target.sh DIR lock
+#   sh target.sh DIR enrol ACCOUNT < PASSWORD
+#   sh target.sh DIR clock ACCOUNT
+#   sh target.sh DIR clean
+#   sh target.sh after BOOT DEVICE BLOCKS INODES
+#
+# DIR is the run's directory, which must be under /data/trial and which setup
+# makes; it holds this script, memload.c, and the runners desktop.sh,
+# xtest.py and editor.sh. setup builds memload with the machine's compiler
+# and records the machine: its owner's account OWNER (`-` for none), its boot,
+# memory, swap areas and their priorities, zswap, the kernel's settings, the
+# protection of its services and the volume mounted at /data.
+#
+# Each case prints `memaccept: case N NAME: PASS: FIGURES` or `FAIL: WHY;
+# FIGURES` as its last line, judged by what the kernel counts and logs, never
+# by the clock: kills from the kernel's log, which the case copies from
+# /dev/kmsg while it runs, deaths from wait(2), swap from /proc/meminfo and
+# /proc/swaps, pages from their contents, the lock from debugfs. accept.sh
+# adds the probes from outside.
+#
+#   workload  1: the owner's programs on headless desktops drawn on the GPU,
+#             each by its runner, for SECONDS; from the half on, 2 GiB in a
+#             tmpfs and a cycler of 4 GiB beside them. UNITY is the Unity
+#             project, RIDER and CLION a solution and a project, or `-` for
+#             what each opens by itself. Every program must last to the end,
+#             no process be killed, swap be used and the tmpfs read back whole.
+#   stall     2: four disposable workers at oom_score_adj 500 touch a working
+#             set of 1.5 times memory, half of it files each maps from DIR
+#             and half anonymous, with swap to spare; the kernel must end
+#             one, alone, with the reason stall, 20 to 40 s after the touches
+#             begin. Then a similar load whose hot pages fit memory must run
+#             60 s with no death, each worker touching pages every 5 s.
+#   exhaust   3: a runaway takes memory until the kernel ends it, ROUNDS
+#             times; each time it alone dies, by a kill the kernel logs, and
+#             the protected services keep their processes.
+#   data      4: pages of five kinds (anonymous, shared, memfd, tmpfs, System
+#             V) go to swap and come back intact twice; then swapoff takes
+#             every area away with every page back intact, and swapon puts
+#             the areas back with their priorities.
+#   lock      5: the longest hold of the big lock that included reclaim or
+#             swap since the boot, from /sys/kernel/debug/mem_lock, at most
+#             16 ms.
+#   after     the boot after the run: /data, whose superblock counts are
+#             BLOCKS and INODES on DEVICE, mounted with no fault found.
+#
+# enrol enrols ACCOUNT for the remote desktop with the password on standard
+# input for this run, and is refused when ACCOUNT is enrolled already; clock
+# waits for ACCOUNT's remote desktop and shows a clock of seconds there;
+# clean stops what the run started, revokes what it enrolled, unmounts and
+# removes DIR. A case that finds a new session of the owner, at the machine
+# or remote, stops at once and exits 3, and case 1 stops at a window that asks
+# for a sign-in, a password or a licence and exits 4; every other end exits
+# 0, the verdict being in the last line. Each case removes its own scratch on
+# every exit path. A case that finds DIR's file system read-only fails, and
+# one that finds it so at the start runs nothing.
+
+PATH=/run/wrappers/bin:/run/current-system/sw/bin:/bin:/sbin:/usr/bin:/usr/sbin:$PATH
+export PATH
+LIMIT_US=16000 # case 5's bound on a hold of the big lock
+TITLES='licen[cs]e|activat|sign.?in|log.?in|password|agreement|terms of|subscription|purchase'
+
+say() { echo "memaccept: $*"; }
+fail()
+{
+    echo "memaccept: $*" >&2
+    exit 1
+}
+
+# meminfo NAME: the field NAME of /proc/meminfo in KiB, 0 when absent.
+meminfo() { awk -v n="$1:" '$1 == n { print $2; f = 1 } END { if (!f) print 0 }' /proc/meminfo; }
+# vmstat NAME: the count NAME of /proc/vmstat, 0 when absent.
+vmstat() { awk -v n="$1" '$1 == n { print $2; f = 1 } END { if (!f) print 0 }' /proc/vmstat; }
+# home_of ACCOUNT: ACCOUNT's home, from the system's database or the file.
+home_of()
+{
+    { getent passwd "$1" 2> /dev/null || awk -F: -v a="$1" '$1 == a' /etc/passwd; } | head -n 1 | cut -d: -f6
+}
+
+if [ "${1-}" = after ]; then
+    [ $# -eq 5 ] || fail "usage: target.sh after BOOT DEVICE BLOCKS INODES"
+    boot=$(cat /proc/sys/kernel/random/boot_id)
+    if command -v journalctl > /dev/null && journalctl -k -b 0 -q -o cat > /tmp/memaccept-after.$$ 2> /dev/null &&
+        [ -s /tmp/memaccept-after.$$ ]; then
+        source=journal
+    else
+        dmesg > /tmp/memaccept-after.$$
+        source=dmesg
+    fi
+    # The ext2 driver logs its check of a volume that was not left valid, then
+    # `mounted: BLOCKS blocks of SIZE, INODES inodes`; init logs e2fsck's
+    # status for each node it checked.
+    awk -v blocks="$4" -v inodes="$5" -v node="$3" '
+        /ext2: check: / { check = check (check ? "; " : "") substr($0, index($0, "check: ") + 7) }
+        /ext2: .*read-only/ { ro = ro (ro ? "; " : "") substr($0, index($0, "ext2: ") + 6) }
+        /ext2: mounted: / {
+            if ($0 ~ (" " blocks " blocks of [0-9]+, " inodes " inodes")) {
+                found++
+                saw = check
+                if ($0 ~ /read-only/) ro = ro (ro ? "; " : "") "mounted read-only"
+                rofound = ro
+            }
+            check = ""; ro = ""
+        }
+        index($0, "e2fsck: " node ": status ") { fsck = $NF }
+        END {
+            if (!found) { print "FAIL: no mount of " blocks " blocks and " inodes " inodes in the boot'"'"'s log"; exit }
+            why = ""
+            if (saw != "" && saw != "clean") why = "the check found: " saw
+            if (rofound != "") why = why (why ? "; " : "") rofound
+            if (fsck != "" && fsck != 0) why = why (why ? "; " : "") "e2fsck status " fsck
+            what = (saw == "" ? "valid at the mount, so no check ran" : "check: " saw)
+            if (fsck != "") what = what ", e2fsck status " fsck
+            print (why ? "FAIL: " why "; " : "PASS: ") what
+        }' /tmp/memaccept-after.$$ > /tmp/memaccept-verdict.$$
+    verdict=$(cat /tmp/memaccept-verdict.$$)
+    rm -f /tmp/memaccept-after.$$ /tmp/memaccept-verdict.$$
+    if [ "$boot" = "$2" ]; then
+        verdict="FAIL: this is the run's own boot, $boot; read it after the next boot"
+    fi
+    say "case 4 data, the next boot: $verdict; boot $boot, log from $source"
+    exit 0
+fi
+
+[ $# -ge 2 ] || fail "usage: target.sh DIR CASE [ARG...]"
+DIR=$1 CASE=$2
+shift 2
+case $DIR in /data/trial/?*) ;; *) fail "the run's directory must be under /data/trial: $DIR" ;; esac
+case $DIR in *..* | *' '*) fail "a plain path, please: $DIR" ;; esac
+[ "$(id -u)" -eq 0 ] || fail "run as root"
+ML=$DIR/memload
+STATE=$DIR/state
+
+# Every program the run starts is as killable as one a person starts from
+# the desktop: sshd's protection, which this shell inherits, is not theirs.
+echo 0 > /proc/self/oom_score_adj
+
+# kids: what this case started in the background, stopped on every exit.
+kids=''
+mounts=''
+case_n=''
+case_name=''
+
+# shellcheck disable=SC2329 # the traps run it
+finish()
+{
+    rc=$?
+    trap - EXIT HUP INT TERM
+    for p in $kids; do kill -TERM "$p" 2> /dev/null; done
+    for p in $kids; do wait "$p" 2> /dev/null; done
+    for m in $mounts; do umount "$m" 2> /dev/null || umount -l "$m" 2> /dev/null; done
+    [ ! -f "$DIR/owner" ] || rc=3
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# bg COMMAND...: start COMMAND in the background and keep its pid in kids;
+# the pid is left in BG.
+bg()
+{
+    "$@" &
+    BG=$!
+    kids="$kids $BG"
+}
+
+# unkid PID: PID has ended or been stopped; leave it out of kids. Its
+# variables are its own, since the callers keep a pid in p.
+unkid()
+{
+    _left=''
+    for _kid in $kids; do [ "$_kid" = "$1" ] || _left="$_left $_kid"; done
+    kids=$_left
+}
+
+# owner_sessions: the sessions of the owner's account that are remote or at
+# a seat; runuser's sessions are neither.
+owner_sessions()
+{
+    [ -n "${OWNER_UID-}" ] && command -v loginctl > /dev/null || return 0
+    loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$OWNER_UID" '$2 == u { print $1 }' |
+        while read -r s; do
+            r=$(loginctl show-session "$s" -p Remote --value 2> /dev/null)
+            seat=$(loginctl show-session "$s" -p Seat --value 2> /dev/null)
+            [ "$r" = yes ] || [ -n "$seat" ] && echo "$s"
+        done
+}
+
+# watch_owner: every 5 s, look for a session of the owner that setup did not
+# see; on one, write DIR/owner and end this case.
+watch_owner()
+{
+    [ -n "${OWNER_UID-}" ] || return 0
+    main=$$
+    (
+        while :; do
+            sleep 5
+            for s in $(owner_sessions); do
+                case " $OWNER_SESSIONS " in *" $s "*) continue ;; esac
+                echo "$s" > "$DIR/owner"
+                echo "memaccept: the owner connected, in session $s; the run stops and leaves the machine to them" >&2
+                kill -TERM "$main"
+                exit 0
+            done
+        done
+    ) &
+    kids="$kids $!"
+}
+
+# rofs: the mount point of DIR's file system when it is mounted read-only,
+# as ext2 makes itself after a failed write; nothing while it takes writes.
+rofs()
+{
+    awk -v d="$DIR/" '{ m = $2 == "/" ? "/" : $2 "/" }
+        index(d, m) == 1 && length(m) > best { best = length(m); o = "," $4 ","; mp = $2 }
+        END { if (index(o, ",ro,")) print mp }' /proc/mounts
+}
+
+# begin N NAME: start case N: its kernel log, its marker and the watch. A
+# file system gone read-only ends the case at once, since it keeps no record.
+begin()
+{
+    case_n=$1 case_name=$2
+    ro=$(rofs)
+    if [ -n "$ro" ]; then
+        verdict "$ro is read-only, so the case can keep no record" "nothing was started"
+        exit 1
+    fi
+    # shellcheck disable=SC1090 # the run's own record
+    . "$STATE"
+    KMSG=$DIR/kmsg-$case_n.log
+    : > "$KMSG"
+    bg "$ML" kmsg "$KMSG"
+    sleep 1
+    echo "memaccept: case $case_n: begin" > /dev/kmsg
+    watch_owner
+    say "case $case_n $case_name: begin at $(date '+%Y-%m-%d %H:%M:%S %z')"
+}
+
+# klog: the kernel's records since this case began, as `SECONDS TEXT`, the
+# seconds those of the kernel's clock.
+klog()
+{
+    awk -v mark="memaccept: case $case_n: begin" '
+        { i = index($0, ";"); if (!i) next; split(substr($0, 1, i - 1), h, ","); text = substr($0, i + 1) }
+        text == mark { on = 1 }
+        on { printf "%.6f %s\n", h[3] / 1000000, text }' "$KMSG"
+}
+
+# verdict WHY FIGURES: the case's last line, PASS when WHY is empty and the
+# file system of DIR still takes writes.
+verdict()
+{
+    ro=$(rofs)
+    [ -z "$ro" ] || set -- "$ro went read-only${1:+; $1}" "$2"
+    if [ -z "$1" ]; then
+        say "case $case_n $case_name: PASS: $2"
+    else
+        say "case $case_n $case_name: FAIL: $1; $2"
+    fi
+}
+
+# kills SINCE: the kernel's OOM kills logged after the kernel second SINCE,
+# one `SECONDS PID COMM LINE` each.
+kills()
+{
+    klog | awk -v t="${1:-0}" '$1 >= t && / killed pid [0-9]+/ {
+        line = $0; sub(/^[^ ]+ /, "", line)
+        match(line, / killed pid [0-9]+/); pid = substr(line, RSTART + 12, RLENGTH - 12)
+        comm = "?"; if (match(line, /\([^)]*\)/)) comm = substr(line, RSTART + 1, RLENGTH - 2)
+        print $1, pid, comm, line }'
+}
+
+# faults SINCE: the kernel's lines after SINCE that end a process for a bad
+# access, which a refused allocation must never cause.
+faults() { klog | awk -v t="${1:-0}" '$1 >= t && /fault: killing pid/'; }
+
+# services: `NAME PID ADJ` for each protected service that runs.
+services()
+{
+    for n in sshd dropbear rdpd systemd-journald tailscaled; do
+        for p in $(pgrep -x "$n" 2> /dev/null); do
+            [ "$(awk '{ print $4 }' "/proc/$p/stat" 2> /dev/null)" = 1 ] || continue
+            echo "$n $p $(cat "/proc/$p/oom_score_adj" 2> /dev/null)"
+        done
+    done
+}
+
+# ---------------------------------------------------------------- setup ----
+
+do_setup()
+{
+    [ $# -eq 1 ] || fail "usage: target.sh DIR setup OWNER"
+    [ -f "$DIR/memload.c" ] || fail "no $DIR/memload.c: accept.sh copies it first"
+    chmod 755 "$DIR"
+    cc=''
+    for c in cc gcc tcc; do
+        command -v "$c" > /dev/null && cc=$c && break
+    done
+    [ -n "$cc" ] || fail "no C compiler on the machine"
+    # TinyCC on Rach2 links only static programs.
+    "$cc" -O2 -o "$ML" "$DIR/memload.c" 2> "$DIR/cc.err" ||
+        "$cc" -O2 -static -o "$ML" "$DIR/memload.c" 2>> "$DIR/cc.err" ||
+        fail "memload did not build with $cc: $(cat "$DIR/cc.err")"
+    grep -q ' /sys/kernel/debug ' /proc/mounts || {
+        mount -t debugfs debugfs /sys/kernel/debug && echo "$DIR" > "$DIR/debugfs"
+    }
+    owner=$1 owner_uid='' owner_sessions=''
+    if [ "$owner" != - ]; then
+        owner_uid=$(id -u "$owner") || fail "no account $owner"
+        OWNER_UID=$owner_uid
+        owner_sessions=$(owner_sessions | tr '\n' ' ')
+        command -v runuser > /dev/null && ! runuser -u "$owner" -- test -x "$DIR" &&
+            fail "$owner cannot reach $DIR, where the programs' runners write; let others search /data/trial"
+    fi
+    data=$(awk '$2 == "/data" { print $1 }' /proc/mounts | tail -n 1)
+    [ -n "$data" ] || fail "nothing is mounted at /data"
+    # The superblock's inode and block counts, the 1st and 2nd words at 1024.
+    # shellcheck disable=SC2046 # the two counts are words
+    set -- $(dd if="$data" bs=1024 skip=1 count=1 2> /dev/null | od -An -tu4 -N8)
+    blocks=${2-} inodes=${1-}
+    {
+        echo "OWNER=$owner"
+        echo "OWNER_UID=$owner_uid"
+        echo "OWNER_SESSIONS='$owner_sessions'"
+        echo "BOOT=$(cat /proc/sys/kernel/random/boot_id)"
+        echo "DATA=$data DATA_BLOCKS=$blocks DATA_INODES=$inodes"
+        echo "MEM_KIB=$(meminfo MemTotal)"
+    } > "$STATE"
+    say "setup: built memload with $cc"
+    say "setup: kernel: $(uname -r -v); release: $(cat /etc/rach2/release 2> /dev/null | tr '\n' ' ')"
+    say "setup: boot: $(cat /proc/sys/kernel/random/boot_id): $(cat /proc/cmdline)"
+    say "setup: memory: MemTotal $(meminfo MemTotal) kB, MemAvailable $(meminfo MemAvailable) kB, SwapTotal $(meminfo SwapTotal) kB, SwapFree $(meminfo SwapFree) kB"
+    tail -n +2 /proc/swaps | while read -r dev type size used prio; do
+        say "setup: swap: $dev $type $size kB, $used kB used, priority $prio"
+    done
+    for f in /sys/module/zswap/parameters/*; do
+        [ -r "$f" ] && say "setup: zswap: ${f##*/} $(cat "$f")"
+    done
+    for s in swappiness page-cluster watermark_scale_factor overcommit_memory min_free_kbytes; do
+        f=/proc/sys/vm/$(echo $s | tr - _)
+        [ -r "$f" ] || f=/proc/sys/vm/$s
+        [ -r "$f" ] && say "setup: vm.$s $(cat "$f")"
+    done
+    services | while read -r n p a; do say "setup: service $n pid $p oom_score_adj $a"; done
+    say "setup: /data: $data, $blocks blocks, $inodes inodes"
+    say "setup: owner: $owner${owner_uid:+, uid $owner_uid, sessions: ${owner_sessions:-none}}"
+    [ -r /sys/kernel/debug/mem_lock ] && sed 's/^/memaccept: setup: mem_lock: /' /sys/kernel/debug/mem_lock
+    [ "$(meminfo SwapTotal)" -gt 0 ] || say "setup: warning: no swap is on"
+}
+
+# ------------------------------------------------------------- case 1 ----
+
+# sample FILE: every 5 s, the kernel's second and the memory's figures.
+sample()
+{
+    while :; do
+        echo "$(cut -d' ' -f1 /proc/uptime) $(meminfo MemAvailable) $(meminfo SwapTotal) $(meminfo SwapFree) $(meminfo Shmem) $(meminfo Zswap) $(vmstat pswpout) $(vmstat zswpout) $(vmstat oom_kill)"
+        sleep 5
+    done > "$1"
+}
+
+# prompts OUT: the titles of OUT's desktop's windows that ask for a sign-in,
+# a password, a licence or terms.
+prompts()
+{
+    sh "$DIR/desktop.sh" -x "$1" python3 "$DIR/xtest.py" windows 2> /dev/null |
+        cut -d' ' -f6- | grep -i -E "$TITLES"
+}
+
+do_workload()
+{
+    [ $# -eq 4 ] || fail "usage: target.sh DIR workload SECONDS UNITY RIDER CLION"
+    seconds=$1 unity=$2 rider=$3 clion=$4
+    begin 1 workload
+    w=$DIR/w
+    mkdir -p "$w" && chmod 755 "$w"
+    why=''
+    [ "$OWNER" != - ] || why="no owner's account was named"
+    for c in labwc Xwayland python3 runuser; do
+        command -v "$c" > /dev/null || why="${why:+$why; }no $c: this machine has no desktop to run the programs on"
+    done
+    if [ -z "$why" ]; then
+        for p in rider clion Unity steam; do
+            ! pgrep -u "$OWNER_UID" -f "$p" > /dev/null || why="${why:+$why; }the owner's $p runs already"
+        done
+    fi
+    [ "$unity" != - ] || unity=$(home_of "$OWNER")/Ball
+    if [ -n "$why" ]; then
+        verdict "$why" "nothing was started"
+        return 0
+    fi
+    kill0=$(vmstat oom_kill)
+    t0=$(cut -d' ' -f1 /proc/uptime)
+    bg sample "$w/samples"
+    # Each program on a desktop of its own, as #6605's and #6606's runners
+    # start them; the IDEs with the remote desktop's settings, where the
+    # owner's licences are.
+    bg sh "$DIR/editor.sh" -r -c 'New Scene' "$OWNER" "$unity" "$w/unity" "$seconds" > "$w/unity.log" 2>&1
+    unity_pid=$BG
+    set -- rider
+    [ "$rider" = - ] || set -- rider "$rider"
+    bg sh "$DIR/desktop.sh" -r "$OWNER" "$w/rider" $((seconds + 300)) "$@" > "$w/rider.log" 2>&1
+    rider_pid=$BG
+    set -- clion
+    [ "$clion" = - ] || set -- clion "$clion"
+    bg sh "$DIR/desktop.sh" -r "$OWNER" "$w/clion" $((seconds + 300)) "$@" > "$w/clion.log" 2>&1
+    clion_pid=$BG
+    bg sh "$DIR/desktop.sh" "$OWNER" "$w/steam" $((seconds + 300)) steam > "$w/steam.log" 2>&1
+    steam_pid=$BG
+    say "case 1: unity $unity_pid, rider $rider_pid, clion $clion_pid, steam $steam_pid, for $seconds s"
+    half=$((seconds / 2)) heavy='' prompt='' elapsed=0 cycler=''
+    while [ $elapsed -lt "$seconds" ]; do
+        sleep 30
+        elapsed=$((elapsed + 30))
+        for d in rider clion steam; do
+            t=$(prompts "$w/$d" | head -n 1)
+            [ -z "$t" ] || prompt="$d: $t"
+        done
+        if [ -n "$prompt" ]; then
+            say "case 1: a window asks for what nobody types: $prompt; the run stops"
+            break
+        fi
+        if [ -z "$heavy" ] && [ $elapsed -ge $half ]; then
+            heavy=1
+            mkdir -p "$w/tmpfs"
+            mount -t tmpfs -o size=2200m memaccept "$w/tmpfs" && mounts="$w/tmpfs $mounts"
+            "$ML" fill "$w/tmpfs/fill" 2048 11 > "$w/tmpfs.out" 2>&1
+            bg "$ML" cycle 4096 0 > "$w/cycler.out" 2>&1
+            cycler=$BG
+            say "case 1: from $elapsed s: 2 GiB in a tmpfs and a cycler of 4 GiB, pid $cycler"
+        fi
+    done
+    # A desktop's env file stays while its program runs, and editor.sh notes
+    # the editor's nodes at the end only while it runs.
+    alive='' dead=''
+    for d in rider clion steam; do
+        if [ -s "$w/$d/env" ]; then alive="$alive $d"; else dead="$dead $d"; fi
+        : > "$w/$d/stop" 2> /dev/null
+    done
+    if [ -n "$cycler" ]; then
+        kill -TERM "$cycler" 2> /dev/null
+        wait "$cycler"
+        cycler_rc=$?
+        unkid "$cycler"
+        tmpfs_check=$("$ML" check "$w/tmpfs/fill" 2048 11 2>&1)
+        umount "$w/tmpfs" && mounts=''
+    fi
+    [ -z "$prompt" ] || kill -TERM "$unity_pid" 2> /dev/null
+    for p in $unity_pid $rider_pid $clion_pid $steam_pid; do
+        wait "$p"
+        eval "rc_$p=\$?"
+        unkid "$p"
+    done
+    if grep -q '^at the end:' "$w/unity/nodes.txt" 2> /dev/null; then alive="$alive unity"; else dead="$dead unity"; fi
+    # Keep the editor's last picture of its run and leave out the rest.
+    rm -f "$w"/unity/shot-[0-9]*.png
+    t1=$(cut -d' ' -f1 /proc/uptime)
+    kills=$(kills 0)
+    faults=$(faults 0)
+    peak=$(awk '$3 - $4 > m { m = $3 - $4 } END { print m + 0 }' "$w/samples")
+    first=$(head -n 1 "$w/samples")
+    last=$(tail -n 1 "$w/samples")
+    pswp=$(($(echo "$last" | cut -d' ' -f7) - $(echo "$first" | cut -d' ' -f7)))
+    zswp=$(($(echo "$last" | cut -d' ' -f8) - $(echo "$first" | cut -d' ' -f8)))
+    statuses="unity $(eval echo "\$rc_$unity_pid"), rider $(eval echo "\$rc_$rider_pid"), clion $(eval echo "\$rc_$clion_pid"), steam $(eval echo "\$rc_$steam_pid")"
+    why=''
+    [ -z "$prompt" ] || why="a prompt: $prompt"
+    [ -z "$dead" ] || why="${why:+$why; }ended before the end:$dead"
+    case "$statuses" in *' '[1-9]*) why="${why:+$why; }a runner's status was not 0: $statuses" ;; esac
+    [ -z "$kills" ] || why="${why:+$why; }the kernel killed: $(echo "$kills" | awk '{ printf "%s%s (%s)", s, $2, $3; s = ", " }')"
+    [ -z "$faults" ] || why="${why:+$why; }bad-access kills: $(echo "$faults" | wc -l)"
+    [ "$(vmstat oom_kill)" -eq "$kill0" ] || why="${why:+$why; }oom_kill counted $(($(vmstat oom_kill) - kill0))"
+    [ "$peak" -gt 0 ] && [ $((pswp + zswp)) -gt 0 ] || why="${why:+$why; }swap was not used"
+    if [ -n "$heavy" ]; then
+        case "$tmpfs_check" in *' 0 bad'*) ;; *) why="${why:+$why; }the tmpfs did not read back whole: $tmpfs_check" ;; esac
+        [ "$cycler_rc" = 0 ] || why="${why:+$why; }the cycler's status was $cycler_rc"
+    fi
+    figures="$(awk "BEGIN { printf \"%.0f\", $t1 - $t0 }") s; alive at the end:${alive:- none}; runners: $statuses"
+    figures="$figures; swap in use at most $peak kB, pswpout +$pswp, zswpout +$zswp; least MemAvailable $(awk 'NR == 1 || $2 < m { m = $2 } END { print m + 0 }' "$w/samples") kB"
+    [ -z "$heavy" ] || figures="$figures; cycler: $(tail -n 1 "$w/cycler.out" | sed 's/^memload: cycle: result: //'); tmpfs: ${tmpfs_check#memload: check: }"
+    verdict "$why" "$figures"
+    [ -z "$prompt" ] || exit 4
+}
+
+# ------------------------------------------------------------- case 2 ----
+
+# load_case NAME TOTAL FILE HOT SECONDS FIRST: run memload's load of four
+# workers at 500, FILE percent of their memory files in DIR, into
+# DIR/NAME.out; LOAD_S is the kernel's second of the load's start, LOAD_T0
+# that of its touches' start.
+load_case()
+{
+    echo "memaccept: case 2: $1" > /dev/kmsg
+    "$ML" load "$DIR" "$2" "$3" "$4" 4 500 "$5" "$6" > "$DIR/$1.out" 2>&1 &
+    p=$!
+    kids="$kids $p"
+    wait "$p"
+    unkid "$p"
+    LOAD_S=$(klog | awk -v m="memaccept: case 2: $1" 'substr($0, index($0, " ") + 1) == m { t = $1 } END { print t + 0 }')
+    LOAD_T0=$(klog | awk -v s="$LOAD_S" '$1 >= s && /memaccept: load: touching$/ { t = $1 } END { print t + 0 }')
+}
+
+do_stall()
+{
+    begin 2 stall
+    mem=$((MEM_KIB / 1024))
+    swapfree=$(($(meminfo SwapFree) / 1024))
+    total=$((mem * 3 / 2))
+    [ $total -le $((mem + swapfree / 2)) ] || total=$((mem + swapfree / 2))
+    if [ $total -lt $((mem * 6 / 5)) ]; then
+        verdict "too little swap for a stall with swap to spare: $swapfree MiB free beside $mem MiB of memory" "nothing was started"
+        return 0
+    fi
+    # Half of each worker's memory is a file of its own, as the stall load of
+    # tests/kvm maps its programs' files, unless DIR's file system has less
+    # than twice that free.
+    space=$(df -Pk "$DIR" | awk 'NR == 2 { print int($4 / 1024) }')
+    file=50
+    [ $((total * file / 100)) -le $((space / 2)) ] || file=$((space * 50 / total))
+    kill0=$(vmstat oom_kill)
+    load_case stall "$total" "$file" 100 90 1
+    t0=$LOAD_T0
+    kill1=$(vmstat oom_kill)
+    deaths=$(grep 'load: died:' "$DIR/stall.out")
+    kills=$(kills "$LOAD_S")
+    nkills=$(printf '%s' "$kills" | grep -c .)
+    workers=$(awk '/load: worker [0-9]+ pid/ { printf "%s ", $NF }' "$DIR/stall.out")
+    victim=$(echo "$kills" | head -n 1)
+    vpid=$(echo "$victim" | cut -d' ' -f2)
+    after=$(echo "$victim" | awk -v t="$t0" '{ printf "%.1f", $1 - t }')
+    swap_at=$(awk -v d="$(echo "$deaths" | head -n 1 | sed 's/.* at \([0-9]*\) s$/\1/')" '
+        /load: at [0-9]+ s:/ { s = $4 + 0; if (s < d || !d) last = $0 }
+        END { n = split(last, w, " "); print w[n - 1] + 0 }' "$DIR/stall.out")
+    why=''
+    [ -n "$deaths" ] || why="no worker died"
+    [ "$(echo "$deaths" | grep -c .)" -le 1 ] || why="${why:+$why; }more than one worker died"
+    case "$deaths" in *'while filling'*) why="${why:+$why; }a worker died before the touches began" ;; esac
+    [ -z "$deaths" ] || case "$deaths" in *'signal 9 '*) ;; *) why="${why:+$why; }the worker did not die of SIGKILL: $deaths" ;; esac
+    [ "$nkills" -eq 1 ] || why="${why:+$why; }the kernel logged $nkills kills"
+    [ $((kill1 - kill0)) -eq 1 ] || why="${why:+$why; }oom_kill counted $((kill1 - kill0))"
+    if [ -n "$victim" ]; then
+        case " $workers" in *" $vpid "*) ;; *) why="${why:+$why; }the kernel killed pid $vpid, no worker" ;; esac
+        echo "$victim" | grep -q -w stall || why="${why:+$why; }the kill gives no reason stall: $(echo "$victim" | cut -d' ' -f4-)"
+        awk -v a="$after" 'BEGIN { exit !(a >= 20 && a <= 40) }' || why="${why:+$why; }the kill came $after s after the touches began"
+    fi
+    [ "$swap_at" -gt $((MEM_KIB / 64)) ] || why="${why:+$why; }no swap to spare at the kill: SwapFree $swap_at kB"
+    figures="stall: $total MiB in 4 workers, $file% of it files, on $mem MiB with $swapfree MiB of swap free; killed ${vpid:-nothing}${victim:+ $after s after the touches began, SwapFree $swap_at kB, \"$(echo "$victim" | cut -d' ' -f4-)\"}"
+    # The load that makes progress: its hot pages fit what memory offers.
+    avail=$(($(meminfo MemAvailable) / 1024))
+    ptotal=$((mem * 5 / 4))
+    [ $ptotal -le $((mem + swapfree / 2)) ] || ptotal=$((mem + swapfree / 2))
+    hot=$((avail * 70 / ptotal))
+    [ $hot -ge 1 ] || hot=1
+    kill2=$(vmstat oom_kill)
+    load_case progress "$ptotal" "$file" "$hot" 60 0
+    pdeaths=$(grep -c 'load: died:' "$DIR/progress.out")
+    pkills=$(kills "$LOAD_S" | grep -c .)
+    least=$(sed -n 's/.*least touches of a living worker in 5 s \([0-9]*\)$/\1/p' "$DIR/progress.out")
+    pswap=$(awk '/load: at [0-9]+ s:/ { n = split($0, w, " "); s = w[n - 1] } END { print s + 0 }' "$DIR/progress.out")
+    [ "$pdeaths" -eq 0 ] || why="${why:+$why; }the load that makes progress lost $pdeaths workers"
+    [ "$pkills" -eq 0 ] && [ "$(vmstat oom_kill)" -eq "$kill2" ] || why="${why:+$why; }the kernel killed during the load that makes progress"
+    [ "${least:-0}" -gt 0 ] || why="${why:+$why; }a worker of the load that makes progress touched nothing for 5 s"
+    figures="$figures; progress: $ptotal MiB with $hot% hot, 60 s, deaths $pdeaths, least touches in 5 s ${least:-0}, SwapFree at the end $pswap kB"
+    verdict "$why" "$figures"
+}
+
+# ------------------------------------------------------------- case 3 ----
+
+do_exhaust()
+{
+    [ $# -eq 1 ] || fail "usage: target.sh DIR exhaust ROUNDS"
+    begin 3 exhaust
+    why='' figures=''
+    before=$(services)
+    round=1
+    while [ $round -le "$1" ]; do
+        echo "memaccept: case 3: round $round" > /dev/kmsg
+        t0=$(klog | awk -v m="memaccept: case 3: round $round" '$0 ~ m "$" { t = $1 } END { print t + 0 }')
+        kill0=$(vmstat oom_kill)
+        out=$DIR/runaway-$round.out
+        "$ML" runaway 0 > "$out" 2>&1 &
+        p=$!
+        kids="$kids $p"
+        # A runaway that has neither grown nor died for 300 s means the
+        # kernel stopped choosing; end it, and the round fails.
+        (
+            seen='' quiet=0
+            while kill -0 "$p" 2> /dev/null; do
+                sleep 10
+                now=$(tail -n 1 "$out" 2> /dev/null)
+                if [ "$now" = "$seen" ]; then quiet=$((quiet + 10)); else quiet=0 seen=$now; fi
+                [ $quiet -lt 300 ] || { echo stuck > "$out.stuck"; kill -KILL "$p"; exit 0; }
+            done
+        ) &
+        w=$!
+        kids="$kids $w"
+        wait "$p"
+        rc=$?
+        unkid "$p"
+        kill "$w" 2> /dev/null
+        wait "$w" 2> /dev/null
+        unkid "$w"
+        held=$(grep 'runaway: [0-9]* MiB$' "$out" | tail -n 1 | sed 's/.*runaway: //')
+        kills=$(kills "$t0")
+        n=$(printf '%s' "$kills" | grep -c .)
+        others=$(echo "$kills" | awk -v p="$p" 'NF && $2 != p { printf "%s%s (%s)", s, $2, $3; s = ", " }')
+        reason=$(echo "$kills" | head -n 1 | cut -d' ' -f4-)
+        r=''
+        [ ! -f "$out.stuck" ] || r="the runaway neither grew nor died for 300 s"
+        [ $rc -eq 137 ] || r="${r:+$r; }the runaway's status was $rc, not SIGKILL's 137"
+        [ "$n" -ge 1 ] || r="${r:+$r; }the kernel logged no kill"
+        [ -z "$others" ] || r="${r:+$r; }the kernel killed others: $others"
+        [ $(($(vmstat oom_kill) - kill0)) -ge 1 ] || r="${r:+$r; }oom_kill counted nothing"
+        f=$(faults "$t0")
+        [ -z "$f" ] || r="${r:+$r; }bad-access kills: $(echo "$f" | wc -l)"
+        [ -z "$r" ] || why="${why:+$why; }round $round: $r"
+        figures="${figures:+$figures; }round $round: pid $p held ${held:-under 256 MiB}, $n kill(s), \"$reason\""
+        say "case 3: round $round: ${r:-the runaway alone died}: pid $p held ${held:-under 256 MiB}; $reason"
+        round=$((round + 1))
+    done
+    after_s=$(services)
+    [ "$before" = "$after_s" ] || why="${why:+$why; }the protected services changed: before: $(echo "$before" | tr '\n' ' ') after: $(echo "$after_s" | tr '\n' ' ')"
+    verdict "$why" "$figures; services kept: $(echo "$after_s" | awk '{ printf "%s%s", s, $1; s = " " }')"
+}
+
+# ------------------------------------------------------------- case 4 ----
+
+# ask COMMAND: give the page checker COMMAND and read its line of answer.
+ask()
+{
+    echo "$1" >&3
+    read -r ANSWER <&4 || ANSWER="memload: pages: no answer"
+    echo "$ANSWER" >> "$DIR/pages.out"
+}
+
+# push: fill memory with a holder at 1000 until the checker's pages have
+# gone to swap, then end the holder; SWAPPED gets what the checker had out.
+push()
+{
+    "$ML" hold "$balloon" 1000 > "$DIR/hold.out" 2>&1 &
+    h=$!
+    kids="$kids $h"
+    while kill -0 "$h" 2> /dev/null && ! grep -q 'hold: ready' "$DIR/hold.out"; do
+        sleep 1
+    done
+    ask swap
+    SWAPPED="$(echo "$ANSWER" | sed 's/^memload: pages: //'), ShmemSwapped $(meminfo ShmemSwapped) kB, Zswapped $(meminfo Zswapped) kB, SwapFree $(meminfo SwapFree) kB"
+    kill -TERM "$h" 2> /dev/null
+    wait "$h" 2> /dev/null
+    unkid "$h"
+}
+
+do_data()
+{
+    begin 4 data
+    mem=$((MEM_KIB / 1024))
+    each=$((mem / 16))
+    balloon=$((mem * 9 / 10))
+    swapfree=$(($(meminfo SwapFree) / 1024))
+    if [ $swapfree -lt $((each * 5 + balloon - mem * 7 / 10)) ]; then
+        verdict "too little swap: $swapfree MiB free for $((each * 5)) MiB of pages and a holder of $balloon MiB" "nothing was started"
+        return 0
+    fi
+    areas=$(tail -n +2 /proc/swaps | awk '{ print $1 ":" $5 }')
+    mkdir -p "$DIR/d"
+    mount -t tmpfs -o size=$((each * 2))m memaccept "$DIR/d" && mounts="$DIR/d $mounts"
+    rm -f "$DIR/pages.in" "$DIR/pages.ans"
+    mkfifo "$DIR/pages.in" "$DIR/pages.ans"
+    "$ML" pages "$DIR/d" "$each" -1000 < "$DIR/pages.in" > "$DIR/pages.ans" 2> "$DIR/pages.err" &
+    checker=$!
+    kids="$kids $checker"
+    exec 3> "$DIR/pages.in" 4< "$DIR/pages.ans"
+    read -r ANSWER <&4 && echo "$ANSWER" > "$DIR/pages.out"
+    why='' figures="$((each * 5)) MiB in five kinds"
+    for round in 1 2; do
+        [ $round -eq 1 ] || ask write
+        push
+        out1=$SWAPPED
+        ask check
+        figures="$figures; round $round: out: $out1; ${ANSWER#memload: pages: }"
+        case "$ANSWER" in *', 0 bad') ;; *) why="${why:+$why; }round $round: $ANSWER" ;; esac
+        case "$out1" in 'VmSwap 0 kB'*'ShmemSwapped 0 kB'*'Zswapped 0 kB'*) why="${why:+$why; }round $round: no page reached swap" ;; esac
+    done
+    # Out once more, then every area off: each page must come back.
+    push
+    out1=$SWAPPED
+    used=$(($(meminfo SwapTotal) - $(meminfo SwapFree)))
+    avail=$(meminfo MemAvailable)
+    if [ "$avail" -le $((used + 131072)) ]; then
+        why="${why:+$why; }too little memory to take swap back: MemAvailable $avail kB, swap used $used kB"
+    else
+        off=''
+        for a in $areas; do
+            swapoff "${a%:*}" || off="$off ${a%:*}"
+        done
+        left=$(tail -n +2 /proc/swaps | grep -c .)
+        stored=$(cat /sys/kernel/debug/zswap/stored_pages 2> /dev/null || echo -)
+        cached=$(meminfo SwapCached)
+        ask check
+        figures="$figures; swapoff: out: $out1, $used kB in swap; areas left $left, zswap stored_pages $stored, SwapCached $cached kB, SwapTotal $(meminfo SwapTotal) kB; ${ANSWER#memload: pages: }"
+        [ -z "$off" ] || why="${why:+$why; }swapoff failed on$off"
+        [ "$left" -eq 0 ] || why="${why:+$why; }$left areas still listed after swapoff"
+        [ "$stored" = 0 ] || [ "$stored" = - ] || why="${why:+$why; }zswap still holds $stored pages"
+        [ "$(meminfo SwapTotal)" -eq 0 ] || why="${why:+$why; }SwapTotal is $(meminfo SwapTotal) kB after swapoff"
+        case "$ANSWER" in *', 0 bad') ;; *) why="${why:+$why; }after swapoff: $ANSWER" ;; esac
+        # An area of a negative priority had the kernel's own, which swapon
+        # without -p gives again.
+        back=''
+        for a in $areas; do
+            case ${a#*:} in
+                -*) swapon "${a%:*}" || back="$back ${a%:*}" ;;
+                *) swapon -p "${a#*:}" "${a%:*}" || back="$back ${a%:*}" ;;
+            esac
+        done
+        now=$(tail -n +2 /proc/swaps | awk '{ printf "%s%s:%s used %s", s, $1, $5, $4; s = ", " }')
+        figures="$figures; back on: $now"
+        [ -z "$back" ] || why="${why:+$why; }swapon failed on$back"
+        [ "$(tail -n +2 /proc/swaps | awk '{ p = $5 < 0 ? "-" : $5; print $1 ":" p }')" = "$(echo "$areas" | sed 's/:-.*/:-/')" ] ||
+            why="${why:+$why; }the areas came back otherwise: $now"
+    fi
+    ask quit
+    exec 3>&- 4<&-
+    wait "$checker"
+    unkid "$checker"
+    rm -f "$DIR/pages.in" "$DIR/pages.ans" "$DIR/d/pages"
+    figures="$figures; /data for the next boot: $DATA $DATA_BLOCKS blocks, $DATA_INODES inodes, this boot $BOOT"
+    verdict "$why" "$figures"
+}
+
+# ------------------------------------------------------------- case 5 ----
+
+# bkl: the big lock's longest wait and hold since the boot, from /proc/stat.
+bkl() { grep -E '^bkl_(wait_us|wait_max_us|hold_max_us|hold_max_entry) ' /proc/stat | tr '\n' ' '; }
+
+do_lock()
+{
+    begin 5 lock
+    f=/sys/kernel/debug/mem_lock
+    if [ ! -r $f ]; then
+        verdict "no $f: this kernel does not measure the big lock's holds in reclaim and swap" "$(bkl)"
+        return 0
+    fi
+    # The header names the columns; read work, holds, max_us and the place.
+    rows=$(awk 'NR == 1 { for (i = 1; i <= NF; i++) c[$i] = i; next }
+        { site = c["longest_site"] ? $c["longest_site"] : $c["last_site"]
+          print $c["work"], $c["holds"], $c["max_us"], site }' $f)
+    why='' figures=''
+    for k in reclaim swap; do
+        # shellcheck disable=SC2046 # the row's fields are words
+        set -- $(echo "$rows" | awk -v k=$k '$1 == k')
+        if [ $# -lt 3 ]; then
+            why="${why:+$why; }no row for $k"
+            continue
+        fi
+        figures="${figures:+$figures; }$k: $2 holds, longest $3 us at $4"
+        [ "$2" -gt 0 ] || why="${why:+$why; }no hold of the big lock included $k, so nothing was measured"
+        [ "$2" -eq 0 ] || [ "$3" -gt 0 ] || why="${why:+$why; }$k's holds read 0 us: the kernel has no clock for them"
+        [ "$3" -le $LIMIT_US ] || why="${why:+$why; }$k held the big lock $3 us, over $LIMIT_US"
+    done
+    verdict "$why" "$figures; $(bkl)"
+}
+
+# ------------------------------------------------------- remote desktop ----
+
+do_enrol()
+{
+    [ $# -eq 1 ] || fail "usage: target.sh DIR enrol ACCOUNT < PASSWORD"
+    command -v rdp-cred > /dev/null || fail "no rdp-cred on this machine"
+    ! rdp-cred list 2> /dev/null | grep -q "^$1\b" || fail "$1 is enrolled already; give accept.sh its password with -R"
+    rdp-cred add -s "$1" > /dev/null || fail "rdp-cred add $1 failed"
+    echo "$1" > "$DIR/enrolled"
+    loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$(id -u "$1")" '$2 == u { print $1 }' > "$DIR/rdp-before"
+    say "enrol: $1 for this run"
+}
+
+do_clock()
+{
+    [ $# -eq 1 ] || fail "usage: target.sh DIR clock ACCOUNT"
+    uid=$(id -u "$1") || fail "no account $1"
+    home=$(home_of "$1")
+    [ -f "$DIR/rdp-before" ] || loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$uid" '$2 == u { print $1 }' > "$DIR/rdp-before"
+    found='' i=0
+    while [ -z "$found" ] && [ $i -lt 120 ]; do
+        for p in $(pgrep -u "$uid" -x xfce4-session 2> /dev/null); do
+            tr '\0' '\n' < "/proc/$p/environ" 2> /dev/null | grep -q '^XDG_CONFIG_HOME=.*/rdp-xfce$' && found=$p
+        done
+        [ -n "$found" ] || sleep 1
+        i=$((i + 1))
+    done
+    [ -n "$found" ] || fail "clock: no remote desktop of $1 in 120 s"
+    vars=$(tr '\0' '\n' < "/proc/$found/environ" | grep -E '^(WAYLAND_DISPLAY|DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|XDG_CONFIG_HOME|XDG_CACHE_HOME|XDG_DATA_DIRS)=' | tr '\n' ' ')
+    term=''
+    for t in xfce4-terminal xterm; do
+        command -v $t > /dev/null && term=$t && break
+    done
+    [ -n "$term" ] || fail "clock: no terminal to show a clock in"
+    # shellcheck disable=SC2016 # the clock's shell expands it
+    script='while :; do printf "\033[2J\033[H  %s" "$(date +%T)"; sleep 1; done'
+    case $term in
+        xfce4-terminal) set -- xfce4-terminal --disable-server --title=memaccept-clock --geometry=24x3 -x sh -c "$script" ;;
+        xterm) set -- xterm -T memaccept-clock -geometry 24x3 -e sh -c "$script" ;;
+    esac
+    # shellcheck disable=SC2086 # vars is NAME=VALUE words without spaces
+    setsid runuser -u "$1" -- env -i HOME="$home" PATH="$PATH" $vars GDK_BACKEND=wayland,x11 "$@" \
+        < /dev/null > "$DIR/clock.log" 2>&1 &
+    echo $! > "$DIR/clock.pid"
+    say "clock: $term in $1's remote desktop, session process $found"
+}
+
+# ---------------------------------------------------------------- clean ----
+
+do_clean()
+{
+    # shellcheck disable=SC1090 # the run's own record
+    [ -f "$STATE" ] && . "$STATE"
+    if [ -f "$DIR/clock.pid" ]; then
+        p=$(cat "$DIR/clock.pid")
+        pkill -TERM -s "$p" 2> /dev/null || kill -TERM "$p" 2> /dev/null
+    fi
+    pkill -TERM -f "^$ML " 2> /dev/null
+    if [ -f "$DIR/enrolled" ]; then
+        a=$(cat "$DIR/enrolled")
+        rdp-cred revoke "$a" > /dev/null 2>&1 || say "clean: rdp-cred revoke $a failed"
+        # The remote desktop the run's connections made ends with the run.
+        for s in $(loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$(id -u "$a")" '$2 == u { print $1 }'); do
+            grep -qx "$s" "$DIR/rdp-before" 2> /dev/null || loginctl terminate-session "$s" 2> /dev/null
+        done
+        say "clean: revoked $a"
+    fi
+    awk -v d="$DIR/" 'index($2, d) == 1 { print $2 }' /proc/mounts | while read -r m; do
+        umount "$m" 2> /dev/null || umount -l "$m"
+    done
+    [ ! -f "$DIR/debugfs" ] || umount /sys/kernel/debug 2> /dev/null
+    rm -rf "$DIR"
+    say "clean: removed $DIR"
+}
+
+case $CASE in
+    setup) do_setup "$@" ;;
+    workload) do_workload "$@" ;;
+    stall) do_stall ;;
+    exhaust) do_exhaust "$@" ;;
+    data) do_data ;;
+    lock) do_lock ;;
+    enrol) do_enrol "$@" ;;
+    clock) do_clock "$@" ;;
+    clean)
+        trap - EXIT
+        do_clean
+        ;;
+    *) fail "no case $CASE" ;;
+esac
