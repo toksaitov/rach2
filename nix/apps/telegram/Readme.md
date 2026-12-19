@@ -16,6 +16,8 @@ On Rach2, on the installed system's desktop in QEMU, the script passed. Telegram
 
 On the Lenovo, on 2026-12-17, the script passed with the same offers, and Kyrgyz was kept after a restart. Telegram fetches a language pack once it is applied, so the window changes its language some seconds later.
 
+Over the remote desktop Telegram draws with Vulkan on the Lenovo's GPU, which shows its window only when the private desktop's compositor draws on that GPU too ([rdp](../../../rdp/Readme.md)). On 2026-12-19, in the test account's private Xfce session on the Lenovo with its compositor on the HD 4400, the menu entry opened the welcome window, with its button in the panel and its icon in the tray, at the first start and again after a quit. The same session with its compositor on Pixman showed the icon in the tray alone.
+
 ## Tests
 
 In a disposable desktop session, run `sh nix/apps/slack/prove.sh telegram-desktop`. Open the app, select Start Messaging and check that sign-in is offered. Follow the local `tg:` test link in the browser, quit and reopen the app. Sending text and a picture to Saved Messages, inspecting them from the phone and choosing a file to send wait for the owner's sign-in.
