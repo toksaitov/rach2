@@ -129,11 +129,12 @@ static volatile int kswapd_woken;
 static volatile uint32_t kswapd_failures;
 
 /* The turns kswapd has taken since boot, for /proc/vmstat's pageoutrun;
- * the direct reclaims in a row that made no progress and the tick the first
- * of them ran at; the entries direct reclaim and kswapd have looked at; and
- * the direct reclaims that waited for kswapd. */
+ * the direct reclaims in a row that made no progress, a row the free count's
+ * return to the min watermark ends, and the tick the first of them ran at;
+ * the entries direct reclaim and kswapd have looked at; and the direct
+ * reclaims that waited for kswapd. */
 static uint64_t kswapds;
-static uint32_t direct_failures;
+static volatile uint32_t direct_failures;
 static uint32_t direct_active; /* under the big lock */
 static uint64_t stall_since;
 static uint64_t scanned_direct, scanned_kswapd, throttles;
@@ -780,11 +781,14 @@ static void kswapd_note(size_t free)
 }
 
 /** Start the window of `stall_sustained` when the free count goes below
- * the min watermark, and end it when the count is back. From the tick. */
+ * the min watermark, and end it, with the row of direct reclaims without
+ * progress, when the count is back, so that a shortage does not inherit an
+ * earlier one's failures and their first tick. From the tick. */
 static void short_note(size_t free)
 {
     if (free >= wmark_min) {
         short_on = 0;
+        direct_failures = 0;
     } else if (!short_on) {
         short_on = 1;
         short_since = tick_count();
