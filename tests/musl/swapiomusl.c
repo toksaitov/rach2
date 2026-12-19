@@ -473,7 +473,7 @@ static void row_write_errors(void)
 }
 
 static sigjmp_buf bus_jump;
-static volatile void *bus_addr;
+static void *volatile bus_addr;
 static volatile int bus_code;
 
 /** The SIGBUS handler: record the address and the code, and go back. */
@@ -693,10 +693,14 @@ static uint32_t held_seed;
 static volatile pid_t held_tid[2];
 static volatile int held_ok[2] = {-1, -1};
 
-/** A thread of the held read: fault the page, then check it whole. */
+/* The index each thread of the held read is given. */
+static int held_index[2] = {0, 1};
+
+/** A thread of the held read, `arg` pointing to its index: fault the page,
+ * then check it whole. */
 static void *held_thread(void *arg)
 {
-    int k = (int)(intptr_t)arg;
+    int k = *(int *)arg;
     unsigned long at;
     uint32_t got;
 
@@ -867,7 +871,7 @@ static int held_first(const struct region *r, const unsigned long *out, unsigned
         held_ok[0] = -1;
         held_tid[0] = 0;
         *reads0 = lag("reads");
-        if (pthread_create(t, NULL, held_thread, (void *)0) != 0) {
+        if (pthread_create(t, NULL, held_thread, &held_index[0]) != 0) {
             miss("held read: no thread");
             return 0;
         }
@@ -921,7 +925,7 @@ static int held_share(pthread_t *t, pid_t *child, long reads0)
         return -1;
     }
     *child = held_child(go[0]);
-    if (pthread_create(t, NULL, held_thread, (void *)1) != 0 || *child < 0 ||
+    if (pthread_create(t, NULL, held_thread, &held_index[1]) != 0 || *child < 0 ||
         write(go[1], "g", 1) != 1) {
         miss("held read: no second thread or child");
         return -1;
