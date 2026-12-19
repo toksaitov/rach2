@@ -754,11 +754,10 @@ systemd names a class of devices by it, as
 .Ql DeviceAllow=char-pts .
 .It Pa /proc/filesystems
 One file system type per line.
-The first three have the lines
-.Ql nodev devfs ,
-.Ql nodev proc
+The first two have the lines
+.Ql nodev devtmpfs
 and
-.Ql nodev devtmpfs ,
+.Ql nodev proc ,
 with a tab between fields.
 Each remaining line is a type accepted for mounting after a tab, and
 after
