@@ -177,7 +177,8 @@ finish()
     for p in $pids; do wait "$p" 2> /dev/null; done
     if [ -n "$pushed" ]; then
         mkdir -p "$out/target"
-        t "cd $DIR && tar -cf - ." 2> /dev/null | (cd "$out/target" && tar -xf -) ||
+        # The owners' numbers are the machine's, which this host may not have.
+        t "cd $DIR && tar -cf - ." 2> /dev/null | (cd "$out/target" && tar --no-same-owner -xf -) ||
             say "the machine's records could not be fetched"
         t "sh $DIR/target.sh $DIR clean" || say "clean did not finish; remove $DIR on the machine"
     fi
