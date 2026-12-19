@@ -14,6 +14,18 @@ void psi_memstall_leave(unsigned long *pflags)
     (void)pflags;
 }
 
+/** Mark a memory stall for a group's limit: nothing counted. */
+void psi_memstall_limit_enter(unsigned long *pflags)
+{
+    *pflags = 1;
+}
+
+/** End a memory stall for a group's limit. */
+void psi_memstall_limit_leave(unsigned long *pflags)
+{
+    (void)pflags;
+}
+
 /** Mark a sleep inside a memory stall: nothing counted. */
 int psi_memsleep_enter(void)
 {
