@@ -41,7 +41,7 @@ Off the Lenovo, `guest.sh` gives cases 2 to 5 a QEMU guest of the tree's kernel,
     sh tools/lenovo/memaccept/guest.sh check build/tmp/guest
     sh tools/lenovo/memaccept/guest.sh down build/tmp/guest
 
-`ARCH=i686` before `guest.sh` boots the i686 build. QEMU's user network passes no ping and os-real has no remote desktop, hence `-x ping,rdp`; it has no desktop either, so case 1 cannot run there. The run takes about 25 minutes, most of it case 3's exhaustion, which swaps out at a few MiB a second in the guest.
+`ARCH=i686` before `guest.sh` boots the i686 build. QEMU's user network passes no ping and os-real has no remote desktop, hence `-x ping,rdp`; it has no desktop either, so case 1 cannot run there. Cases 2 to 4 take about 4 minutes under KVM: case 2 about 2, case 3's three rounds about 90 s and case 4 under a minute.
 
 ## Results
 
@@ -65,12 +65,26 @@ The cases ran again on both architectures at the milestone head bfca5084f, which
 
 On both, `/data` took writes to the end, the 64 MiB file read back whole after the run and after a reboot, and `e2fsck -fn` found the volume clean.
 
+Cases 2 to 4 ran again on both architectures at task 6625's kernel: the milestone head 3651b4cb3 with task 6613's branch and the changes to swap's writes, reclaim, the reserve and the stall rule that the list below gives. The guests were fresh ones of the same kind, the scripts were those of the head, and `/data` held no file of patterns. Each run then had its next boot, `e2fsck -fn` and `dumpe2fs -h` of the stopped guest's `/data`.
+
+| Case | x86_64 | i686 |
+|---|---|---|
+| 2 stall | PASS: the worker at `oom_score_adj` 500 alone killed, with reason stall, 36.0 s after the touches began. The load that makes progress: no death, at least 6177 pages written by each worker in every 5 s | PASS: the same at 29.4 s. The load that makes progress: no death, at least 6205 pages |
+| 3 exhaust | PASS: the runaway alone killed in each round, at 1792, 1280 and 1280 MiB. Round 1 had reason no progress with swap full, and rounds 2 and 3 reason stall with 464 and 561 MB swapped | PASS: the runaway alone killed at 1792, 1280 and 1792 MiB. Rounds 1 and 3 had reason no progress with swap full, and round 2 reason stall with 432 MB swapped |
+| 4 data | PASS: 76,800 pages of five kinds checked three times, none bad; swapoff left no area, no zswap page and SwapTotal 0. The next boot: PASS | PASS: the same; the stall rule ended the holder at `oom_score_adj` 1000 in its third fill. The next boot: PASS |
+| SSH probes | 0 of 125 failed, the longest 0.94 s | 0 of 127 failed, the longest 0.98 s |
+
+On both, `e2fsck -fn` found `/data` clean after the next boot, and `dumpe2fs -h` read its state as clean with no error recorded.
+
 What the cases found in the kernel:
 
 * Case 4 ran the guest out of frames with 780 MB of swap free and no OOM kill; the holder at `oom_score_adj` 1000 lived. The buffer cache then refused ext2 a buffer for a bitmap block. A refused read set the volume's error bit (`ext2: bitmap block 196608 cannot be read`), and the batch drain passed the refusal to `ext2_writeback_error` as -EIO, which made the mount read-only with no log line. Task 6615's comments on GitHub hold the trace and the steps that repeat it; case 4 in this guest repeated it in both of its runs. Task 6617 fixed it: at 59c7406a0 and bfca5084f neither architecture's `/data` went read-only.
 * Before the stall rule, at 918bc9d19 and 59c7406a0, a guest out of frames could kill nothing: on i686, case 3's first round left init and the run's processes retrying their faults for over 20 minutes, with a writer to `/data` asleep in `bcache_wait_unheld` under `ext2_volume_fetch`; on x86_64, case 4 did the same for 455 s. At bfca5084f the stall rule ended each such case. Task 6617's comments on GitHub hold the traces.
 * When the guest ran out of frames, dropbear's `select` failed with an error other than EINTR, with no refusal of the kernel heap logged, and dropbear ended the session: case 4's on x86_64 at 59c7406a0 and on i686 at bfca5084f. A system call's copy of user memory whose page finds no frame ends short with EFAULT (`user_fault_done` in `mm/paging.c` goes to `arch_user_copy_fixup`), where a fault in user mode waits in `mem_oom_fault`.
-* SSH probes fail while the guest thrashes because os-real's dropbear is not protected; on the Lenovo, sshd is.
+* Case 3's SSH probes failed because the runaway, which root starts, held the free count at half the reserve, where TCP then dropped every SYN, and a probe waited 6 to 12 s for its connection. Run as uid 1000, the same runaway let every probe in within 1.3 s. A privileged process's faults now stop at half the reserve, and TCP drops a SYN only in the last quarter. The pages a system call takes, exec's and the file cache's, still come from the whole reserve. A first try that refused those too left dropbear's child unable to start the shell in 4 of 33 probes.
+* The swap writer flushed QEMU's IDE disk after each run of slots, which held it to some 150 pages a second. With it, case 3's second runaway went 15 minutes without a kill. Swap's writes now owe no flush (`BLOCK_REQ_VOLATILE`), as Linux's carry neither a preflush nor FUA.
+* kswapd ended its turn at the first batch that gave nothing, and a page touched once goes only at its second look. With the faster writer, 5 of 6 rounds of case 3 killed the runaway in 2 s with nothing in swap. kswapd now looks at the lists twice before it counts a failure, and the no-progress verdict waits for that failure.
+* The stall rule chose its victim seconds after case 4's holder had ended, with two thirds of memory free, and killed the case's shell on both architectures. It now chooses none while the free count is at the high watermark or above.
 
 ## Design
 
@@ -94,7 +108,7 @@ What the cases found in the kernel:
 
 * Case 5 needs task 6613's `/sys/kernel/debug/mem_lock`, and fails without it.
 * The ping and remote desktop probes have not run against the Lenovo. The remote desktop probe ran against a local `rdpd` on Linux; the Mac's ping, which takes `--apple-time`, has not run at all.
-* In the guest, os-real's init supervises no service and its dropbear, which runs as `dropbearmulti` from the login shell, is not protected: SSH probes fail while the guest thrashes, and case 3 watches no service there.
+* In the guest, os-real's init supervises no service and its dropbear, which runs as `dropbearmulti` from the login shell, is not protected, so case 3 watches no service there.
 
 ## Tests
 
