@@ -29,8 +29,9 @@
 # machine. The release's part is the last line of `build/flow/release/record`
 # and whether its tmux session `rach2-release` runs on the default tmux
 # server, whichever server the caller is in. The Lenovo's line says who holds
-# the lock the `machine` skill describes, `build/flow/lenovo` of the main
-# working tree, and since when in UTC, or that it is free.
+# the lock the `machine` skill describes, which lenovo_lock.sh reads on the
+# machine with one ssh, for what and since when in UTC, that it is free, or
+# that it cannot be read.
 #
 # The resources are the free space of this machine's disk, of the testing
 # host's WSL root and /tmp, whose tmpfs is the host's memory, and of its
@@ -49,7 +50,11 @@
 #
 # After the verdict comes the total of the run files that GitHub keeps for the
 # repository, the artifacts of full.yml, with a warning above 1 GiB, since the
-# owner's account must not be seen to abuse GitHub's storage.
+# owner's account must not be seen to abuse GitHub's storage, and the date
+# until which only collaborators may comment, open issues or open pull
+# requests, with a warning when that limit is off or ends within 14 days,
+# since GitHub ends it after six months and a stranger's post once asked the
+# loops to run a download.
 #
 # `sizes` prints the sizes of the build trees, the GNU caches, the ci checkouts,
 # the loops' state, the copies under `build/worktrees` and /tmp on the testing
@@ -172,6 +177,31 @@ runfiles()
     fi
 }
 
+# posts: print until when the header's limit on posts holds, or that it cannot
+# be read.
+posts()
+{
+    if left=$(gh api "repos/$REPO/interaction-limits" --jq '
+        if .limit == "collaborators_only" then
+            "\(((.expires_at | fromdateiso8601) - now) / 86400 | floor) \(.expires_at[0:10])"
+        else "off" end' 2> /dev/null); then
+        renew="gh api -X PUT repos/$REPO/interaction-limits -f limit=collaborators_only -f expiry=six_months"
+        case $left in
+        off) echo "github: posts open to everyone; warning: limit them with $renew" ;;
+        *)
+            days=${left%% *} until=${left#* }
+            if [ "$days" -lt 14 ]; then
+                echo "github: posts by collaborators only until $until; warning: renew with $renew"
+            else
+                echo "github: posts by collaborators only until $until"
+            fi
+            ;;
+        esac
+    else
+        echo "github: posts: did not answer"
+    fi
+}
+
 # sizes: print the sizes the header names, in GiB, largest first.
 sizes()
 {
@@ -251,18 +281,14 @@ if [ -f "$r" ]; then
 else
     echo "no release record"
 fi
-l=$here/build/flow/lenovo
-if [ -d "$l" ]; then
-    holder=$(cat "$l/issue" 2> /dev/null) || holder=
-    case $holder in
-        '') holder='?' ;;
-        *[!0-9]*) ;;
-        *) holder="#$holder" ;;
-    esac
-    echo "lenovo: held by $holder since $(date -u -r "$l" '+%Y-%m-%d %H:%M')"
-else
-    echo "lenovo: free"
-fi
+l_rc=0
+l_out=$(sh "$(dirname "$0")/lenovo_lock.sh" read 2>&1) || l_rc=$?
+case $l_rc in
+    0) echo "lenovo: free" ;;
+    1) echo "lenovo: held by $l_out" ;;
+    *) echo "lenovo: its lock cannot be read: $(printf '%s\n' "$l_out" | tail -n 1)" ;;
+esac
 echo "== resources"
 resources
 runfiles
+posts

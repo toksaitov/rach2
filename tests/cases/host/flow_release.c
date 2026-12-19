@@ -734,8 +734,8 @@ static int git_ancestor(int argc, char **argv)
 }
 static int git_mock(int argc, char **argv)
 {
-    /* The tree's own .git, whose parent holds build/flow/lenovo, the lock;
-     * a read the rows do not count among the calls. */
+    /* The tree's own .git, whose parent holds build/flow, the state; a read
+     * the rows do not count among the calls. */
     if (argc == 3 && !strcmp(argv[1], "rev-parse") && !strcmp(argv[2], "--git-common-dir")) {
         puts(".git");
         return 0;
@@ -994,6 +994,12 @@ static int setup(struct release *r, struct fixture *f)
     flow_put(f, "machine-key", "the private half\n");
     flow_put(f, "machine-key.pub", "ssh-ed25519 AAAAfixture machine\n");
     fx_env("RACH2_MACHINE_KEY", flow_path(f, "machine-key"));
+    /* The Lenovo's lock, which lenovo_lock.sh keeps in a directory here
+     * that stands for the machine's; each run starts with it free. */
+    snprintf(path, sizeof(path), "%s/tools/flow/lenovo_lock.sh", r->tree);
+    if (!fx_copy(flow_source(f, "tools/flow/lenovo_lock.sh"), path))
+        return 0;
+    fx_env("RACH2_LENOVO_LOCK", flow_path(f, "tree/build/flow/lenovo"));
     flow_put(f, "tree/tools/flow/board.sh", "# native board fixture\n");
     flow_put(f, "tree/tools/flow/sweep.sh", "# native sweep fixture\n");
     if (!fx_mkdir(flow_path(f, "tree/.git")) || !fx_mkdir(flow_path(f, "tree/build/flow")))
