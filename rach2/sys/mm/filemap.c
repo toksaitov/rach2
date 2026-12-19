@@ -28,6 +28,9 @@
 #include "../lib/kuser.h"
 #include "../lib/spinlock.h"
 #include "filecache.h"
+#include "lru.h"
+#include "rmap.h"
+#include "../fs/writeback.h"
 #include "../network/socket/socket.h"
 #include "../syscall_internal.h"
 
@@ -329,6 +332,15 @@ static void *filemap_node(const struct filemap *m)
 static uint32_t dshare_index(uint64_t ino)
 {
     return (uint32_t)(ino ^ (ino >> 32)) % DSHARE_BUCKETS;
+}
+
+/** The first word of the name of a page of the file of `ds` in the refault
+ * history (`lru_remember`), the page's number being the second: the file
+ * system and the inode number, so that it outlives the record, as Linux's
+ * shadow entries live in the file's own pages. */
+static uint32_t dshare_key(const struct dshare *ds)
+{
+    return lru_file_key(ds->mnt, ds->ino);
 }
 
 /** The bucket of `dshares` that holds the file of inode number `ino`. */
@@ -1011,12 +1023,17 @@ static int dshare_sync(struct dshare *ds, uint32_t first, uint32_t end, struct f
  * the pages in memory of the disk file of `m` as page `pgoff`, under the
  * file's lock, which the caller holds, and under the big lock as well when
  * the page's leaf of the table must be made, since readers under the big
- * lock alone walk the table's arrays (struct dshare). Returns the frame
- * with a mapping reference, or 0 when no leaf could be had. */
+ * lock alone walk the table's arrays (struct dshare). A page that reclaim
+ * evicted from the table counts as a refault (`lru_refault`), whether the
+ * file cache still had it or the file was read. Returns the frame with a
+ * mapping reference, or 0 when no leaf could be had. */
 static uintptr_t disk_adopt(struct filemap *m, uint32_t pgoff, uintptr_t phys)
 {
     int big = !bkl_held() && !shmem_has_leaf(m->sh, pgoff);
 
+    if (!shmem_resident(m->sh, pgoff)) {
+        lru_refault(dshare_key(m->ds), pgoff, phys);
+    }
     if (big) {
         bkl_enter();
     }
@@ -1795,6 +1812,79 @@ void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t of
         off += take;
         len -= take;
     }
+}
+
+/* What `disk_probe` found of a frame's first mapping. */
+struct disk_probe {
+    struct filemap *m; /* its mapping of a disk file, NULL for any other */
+    uint32_t pgoff;    /* the file's page it maps there */
+};
+
+/** The `rmap_unmap_as` take of `filemap_reclaim`'s first walk, which takes no
+ * entry: the mapping of a disk file and its page that the region over `va`
+ * of `mm` names, from the frame's first record, in `*(struct disk_probe
+ * *)arg`, and RMAP_KEEP to end the walk. The record may be stale; the caller
+ * checks under the file's lock that the file's page is the frame. */
+static int disk_probe(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
+{
+    struct disk_probe *p = arg;
+    const vma_t *r;
+
+    (void)phys;
+    (void)left;
+    va &= ~(uintptr_t)(PAGE_SIZE - 1);
+    r = vm_find(&mm->vm, va);
+    if (r && va >= r->start && r->file && r->file->share == filemap_share_disk) {
+        p->m = (struct filemap *)r->file;
+        p->pgoff = r->pgoff + (uint32_t)((va - r->start) / PAGE_SIZE);
+    }
+    return RMAP_KEEP;
+}
+
+int filemap_reclaim(uintptr_t phys, int *freed)
+{
+    struct disk_probe p;
+    struct vfs_ref file;
+    struct dshare *ds;
+    uint32_t bits;
+    int rc, held;
+
+    *freed = 0;
+    p.m = NULL;
+    p.pgoff = 0;
+    rc = rmap_unmap_as(phys, disk_probe, &p, NULL);
+    if (!p.m) {
+        return rc == RMAP_BUSY ? RMAP_BUSY : -1;
+    }
+    ds = p.m->ds;
+    file.mnt = p.m->entry.ofd->vmnt;
+    file.node = p.m->entry.ofd->vnode;
+    if (frame_pinned(phys)) {
+        return RMAP_KEEP;
+    }
+    if (!vfs_node_trylock(&file)) {
+        return RMAP_BUSY;
+    }
+    held = shmem_resident(&ds->sh, p.pgoff) == phys;
+    if (held && dshare_stored(ds, p.pgoff)) {
+        vfs_node_untry(&file);
+        writeback_kick_mapped(); /* the flusher writes it; a later scan takes it */
+        return RMAP_BUSY;
+    }
+    bits = lru_shadow_bits(phys);
+    rc = rmap_unmap_as(phys, paging_take_disk, NULL, held ? NULL : freed);
+    /* With a writable shared mapping, a reference besides the table's may be
+     * a fault's that read the page before the lock was taken and will map it
+     * after: the page stays, so that its store's mark finds it. */
+    if (rc == RMAP_UNMAPPED && held && (!ds->stores || paging_frame_refs(phys) == 1) &&
+        shmem_take(&ds->sh, p.pgoff, phys)) {
+        if (frame_unref(phys) == 0) {
+            lru_remember(dshare_key(ds), p.pgoff, bits);
+            *freed = 1;
+        }
+    }
+    vfs_node_untry(&file);
+    return rc;
 }
 
 void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff, uintptr_t phys)

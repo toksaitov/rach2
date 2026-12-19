@@ -4,6 +4,7 @@
 
 #include "lru.h"
 
+#include "filemap.h"
 #include "kheap.h"
 #include "paging.h"
 #include "pressure.h"
@@ -17,14 +18,19 @@
 
 /* A frame's state byte: the list it is on, plus one, or 0 for none, or
  * LRU_TAKEN while a scan holds it off every list; Linux's PG_referenced,
- * which the scan of an inactive list sets on a page it keeps; and whether
+ * which the scan of an inactive list sets on a page it keeps; whether
  * the page is swap-backed, which the anonymous lists set and the file
  * lists clear, so that a page on the unevictable list or a scan's goes
- * back to a list of its kind. */
+ * back to a list of its kind; Linux's PG_workingset, set when the page
+ * joins an active list and kept until it leaves the lists; and, on a frame
+ * on no list, that it joins an active list with its first entry, since its
+ * page came back soon after an eviction (`lru_refault`). */
 #define LRU_LIST_MASK  0x07u
 #define LRU_TAKEN      0x07u
 #define LRU_REFERENCED 0x08u
 #define LRU_ANON       0x10u
+#define LRU_WORKINGSET 0x20u
+#define LRU_ACTIVATE   0x40u
 
 /* The pages a scan looks at, at the least, as Linux's SWAP_CLUSTER_MAX. */
 #define LRU_BATCH 32u
@@ -32,6 +38,13 @@
 /* The pages of the unevictable list a scan puts back on the inactive list
  * to be looked at again, when the others gave too little. */
 #define LRU_RESCUE 16u
+
+/* The most evictions the shadow table remembers, a power of two: 2 MiB of
+ * the heap. */
+#define LRU_SHADOWS_MOST 262144u
+
+/* The bits below the clock in a shadow's value (LRU_SHADOW_*, lru.h). */
+#define SHADOW_CLOCK 2
 
 /* What a scan does with a page it took. */
 #define TO_INACTIVE 0
@@ -60,6 +73,26 @@ static struct lru_list _lists[LRU_LISTS];
 static struct lru_counts _events; /* the events alone; the sizes are `_lists` */
 static int (*_anon_reclaim)(uintptr_t phys, int *freed);
 
+/*
+ * The evictions remembered, Linux's shadow entries (mm/workingset.c): for
+ * each page evicted, its key, a hash of what names the page, never 0, and
+ * the clock when it went. The clock, Linux's nonresident_age, moves at each
+ * eviction and at each activation of a page that came back. A page that
+ * comes back finds its record and measures how far the clock has moved
+ * since: the evictions and activations in between, the refault distance,
+ * which against the pages of the active lists tells whether it would have
+ * stayed had it been active. A slot keeps the last eviction that hashes to
+ * it, as Linux's shadow nodes give way under their own shrinker. NULL when
+ * the heap had no room, and nothing is remembered.
+ */
+struct lru_shadow {
+    uint32_t key;
+    uint32_t value; /* the clock above SHADOW_CLOCK bits, and LRU_SHADOW_* */
+};
+static struct lru_shadow *_shadows;
+static uint32_t _shadow_mask;
+static uint32_t _clock;
+
 /* The lists' lock: the links, the states, the lists and the events. Taken
  * last, under a chain's lock (rmap.c) or the frame allocator's lock
  * (`frame_make_anon`), and it takes no other. */
@@ -68,6 +101,28 @@ static struct spinlock lru_lock = SPINLOCK_INIT_NAMED("lru_lock");
 static uint32_t lru_shrinker_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep);
 
 static struct mem_shrinker _shrinker = {lru_shrinker_shrink, NULL};
+
+/** Make the shadow table, two slots for each frame up to LRU_SHADOWS_MOST,
+ * since a page evicted later takes the slot of any it hashes with, or none
+ * when the heap has no room for it. */
+static void shadows_init(size_t frames)
+{
+    uint32_t n = 1, pages;
+    struct lru_shadow *t;
+
+    while (n < 2 * frames && n < LRU_SHADOWS_MOST) {
+        n <<= 1;
+    }
+    pages = (uint32_t)((n * sizeof(struct lru_shadow) + PAGE_SIZE - 1) / PAGE_SIZE);
+    t = kalloc_pages(pages, NULL);
+    if (!t) {
+        klog(KLOG_WARN, "lru", "workingset: off: no room in the heap");
+        return;
+    }
+    k_memset(t, 0, (size_t)pages * PAGE_SIZE);
+    _shadow_mask = n - 1u;
+    _shadows = t;
+}
 
 void lru_init(size_t frames)
 {
@@ -95,6 +150,7 @@ void lru_init(size_t frames)
     }
     k_memset(links, 0, (size_t)link_pages * PAGE_SIZE);
     k_memset(state, 0, (size_t)state_pages * PAGE_SIZE);
+    shadows_init(frames);
     _links = links;
     _frame_count = frames;
     _state = state; /* last: the hooks look at it */
@@ -132,6 +188,9 @@ static void link_head(uint32_t f, int l)
     list->head = f;
     list->count++;
     _state[f] = (uint8_t)((_state[f] & ~LRU_LIST_MASK) | (uint32_t)(l + 1));
+    if (l == LRU_ACTIVE_ANON || l == LRU_ACTIVE_FILE) {
+        _state[f] |= LRU_WORKINGSET;
+    }
     if (l == LRU_INACTIVE_ANON || l == LRU_ACTIVE_ANON) {
         _state[f] |= LRU_ANON;
     } else if (l != LRU_UNEVICTABLE) {
@@ -168,8 +227,14 @@ void lru_add(uintptr_t phys, int list)
     }
     flags = spin_lock_irqsave(&lru_lock);
     if ((_state[f] & LRU_LIST_MASK) == 0) {
-        _state[f] = 0;
-        link_head(f, list == RMAP_ANON ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
+        int active = (_state[f] & LRU_ACTIVATE) != 0;
+
+        _state[f] &= (uint8_t)LRU_WORKINGSET;
+        if (list == RMAP_ANON) {
+            link_head(f, active ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON);
+        } else {
+            link_head(f, active ? LRU_ACTIVE_FILE : LRU_INACTIVE_FILE);
+        }
     }
     spin_unlock_irqrestore(&lru_lock, flags);
 }
@@ -188,6 +253,20 @@ void lru_del(uintptr_t phys)
         unlink(f, l);
     }
     _state[f] = 0; /* a scan's frame too: its put back finds it gone */
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+void lru_freed(uintptr_t phys)
+{
+    uint32_t f = frame_of(phys), flags;
+
+    if (!f || _state[f] == 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    if ((_state[f] & LRU_LIST_MASK) == 0) {
+        _state[f] = 0;
+    }
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
@@ -218,6 +297,130 @@ void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed))
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
+uint32_t lru_file_key(const void *mnt, uint64_t ino)
+{
+    return (uint32_t)(uintptr_t)mnt ^ (uint32_t)ino ^ (uint32_t)(ino >> 32) * 0x9E3779B1u;
+}
+
+/** The shadow table's slot and key for the page named by `a` and `b`: a
+ * hash of the two that spreads neighbouring pages of one file. */
+static struct lru_shadow *shadow_slot(uint32_t a, uint32_t b, uint32_t *key)
+{
+    uint32_t h = a * 0x9E3779B1u ^ b * 0x85EBCA77u;
+
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    *key = (h * 0x297A2D39u) | 1u;
+    return &_shadows[h & _shadow_mask];
+}
+
+uint32_t lru_shadow_bits(uintptr_t phys)
+{
+    uint32_t f = frame_of(phys), flags, bits = 0;
+
+    if (!f) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    if (_state[f] & LRU_ANON) {
+        bits |= LRU_SHADOW_ANON;
+    }
+    if (_state[f] & LRU_WORKINGSET) {
+        bits |= LRU_SHADOW_WORKINGSET;
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+    return bits;
+}
+
+void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
+{
+    struct lru_shadow *e;
+    uint32_t key, flags;
+
+    if (!_shadows) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    e = shadow_slot(a, b, &key);
+    e->key = key;
+    e->value = _clock << SHADOW_CLOCK | (bits & (LRU_SHADOW_ANON | LRU_SHADOW_WORKINGSET));
+    _clock++;
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+/** The pages a page that comes back measures its refault distance against,
+ * as Linux 6.12's workingset_test_recent: the active file list; for an
+ * anonymous page the inactive file list too; and, while swap takes pages,
+ * the active anonymous list, and for a file page the inactive anonymous
+ * one. The lock is held. */
+static size_t workingset_size(int anon)
+{
+    size_t n = _lists[LRU_ACTIVE_FILE].count;
+
+    if (anon) {
+        n += _lists[LRU_INACTIVE_FILE].count;
+    }
+    if (_anon_reclaim) {
+        n += _lists[LRU_ACTIVE_ANON].count;
+        if (!anon) {
+            n += _lists[LRU_INACTIVE_ANON].count;
+        }
+    }
+    return n;
+}
+
+void lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
+{
+    struct lru_shadow *e;
+    uint32_t key, flags, value, distance, f = frame_of(phys);
+    int anon;
+
+    if (!_shadows) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    e = shadow_slot(a, b, &key);
+    if (e->key != key) {
+        spin_unlock_irqrestore(&lru_lock, flags);
+        return;
+    }
+    value = e->value;
+    e->key = 0;
+    anon = (value & LRU_SHADOW_ANON) != 0;
+    if (anon) {
+        _events.refault_anon++;
+    } else {
+        _events.refault_file++;
+    }
+    distance = (_clock - (value >> SHADOW_CLOCK)) & (0xFFFFFFFFu >> SHADOW_CLOCK);
+    if (distance <= workingset_size(anon)) {
+        _clock++;
+        if (anon) {
+            _events.activate_anon++;
+        } else {
+            _events.activate_file++;
+        }
+        if (value & LRU_SHADOW_WORKINGSET) {
+            if (anon) {
+                _events.restore_anon++;
+            } else {
+                _events.restore_file++;
+            }
+        }
+        if (f && (_state[f] & LRU_LIST_MASK) == 0) {
+            _state[f] = (uint8_t)(LRU_ACTIVATE | LRU_WORKINGSET);
+        } else if (f && list_of(f) == LRU_INACTIVE_ANON) {
+            unlink(f, LRU_INACTIVE_ANON);
+            link_head(f, LRU_ACTIVE_ANON);
+        } else if (f && list_of(f) == LRU_INACTIVE_FILE) {
+            unlink(f, LRU_INACTIVE_FILE);
+            link_head(f, LRU_ACTIVE_FILE);
+        }
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
 /** Take the frame at the tail of list `l` off it for a scan, marked taken,
  * with its referenced mark in `*referenced`, which it loses: its number, or
  * 0 when the list is empty. */
@@ -229,7 +432,7 @@ static uint32_t take_tail(int l, int *referenced)
     if (f) {
         unlink(f, l);
         *referenced = (_state[f] & LRU_REFERENCED) != 0;
-        _state[f] = (uint8_t)(LRU_TAKEN | (_state[f] & LRU_ANON));
+        _state[f] = (uint8_t)(LRU_TAKEN | (_state[f] & (LRU_ANON | LRU_WORKINGSET)));
     }
     spin_unlock_irqrestore(&lru_lock, flags);
     return f;
@@ -257,7 +460,7 @@ static void put_back(uint32_t f, int to, int referenced)
         } else {
             l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
         }
-        _state[f] &= (uint8_t)LRU_ANON;
+        _state[f] &= (uint8_t)(LRU_ANON | LRU_WORKINGSET);
         link_head(f, l);
         if (referenced) {
             _state[f] |= LRU_REFERENCED;
@@ -370,7 +573,10 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t want)
             continue;
         }
         rc = anon ? (_anon_reclaim ? _anon_reclaim(phys, &gone) : RMAP_KEEP)
-                  : rmap_unmap(phys, &gone);
+                  : filemap_reclaim(phys, &gone);
+        if (rc < 0) {
+            rc = rmap_unmap(phys, &gone);
+        }
         switch (rc) {
         case RMAP_UNMAPPED:
             to = GONE;

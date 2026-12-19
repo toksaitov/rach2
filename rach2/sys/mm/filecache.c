@@ -46,6 +46,7 @@
 #include "filecache.h"
 
 #include "kheap.h"
+#include "lru.h"
 #include "../lib/kstring.h"
 #include "paging.h"
 #include "usercopy.h"
@@ -628,7 +629,9 @@ static void fc_free(struct fc_page *p)
  * just read, into the cache, unless a change of the file has been recorded
  * since `epoch` or the cache holds that page of the file already; a page
  * read from the file as it was before is dropped with the rest of the
- * file's pages. 1, or 0 when `p` stays the caller's.
+ * file's pages. 1, or 0 when `p` stays the caller's. A page put in tells
+ * the refault history it is back (`lru_refault`), as Linux's
+ * `filemap_add_folio` calls `workingset_refault`.
  *
  * A page already held is kept, since a change of the file drops its pages
  * and so the one there is as current as `p`: two readers that miss the same
@@ -718,6 +721,7 @@ static int fc_insert(const struct fc_file *f, uint32_t pgoff, struct fc_page *p,
     file->pages = p;
     fc_add_use(p);
     pages++;
+    lru_refault(lru_file_key(f->mnt, f->ino), pgoff, fc_phys(p));
     if (stale) {
         fc_drain_file(stale, &steps, &flags);
     }
@@ -1785,7 +1789,12 @@ uint32_t filecache_shrink(uint32_t want)
     uint32_t given = 0, flags = spin_lock_irqsave(&fc_lock);
 
     while (oldest && given < want) {
-        given += (uint32_t)fc_drop(oldest);
+        uint32_t key = lru_file_key(oldest->file->mnt, oldest->file->ino), pgoff = oldest->pgoff;
+
+        if (fc_drop(oldest)) {
+            lru_remember(key, pgoff, 0);
+            given++;
+        }
     }
     spin_unlock_irqrestore(&fc_lock, flags);
     return given;

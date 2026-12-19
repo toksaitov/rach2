@@ -417,6 +417,27 @@ static struct fake_file file_a = {7, 1, 3 * PAGE_SIZE, 100};
 static struct fake_file file_b = {8, 1, 2 * PAGE_SIZE, 100};
 static struct fake_file file_c = {9, 1, 3 * PAGE_SIZE, 100};
 static struct fake_file large_file = {10, 1, (FC_DROP_BATCH + 3u) * PAGE_SIZE, 100};
+/** The refault history, which the cache's tests do not read. */
+uint32_t lru_file_key(const void *mnt, uint64_t ino)
+{
+    (void)mnt;
+    return (uint32_t)ino;
+}
+
+void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
+{
+    (void)a;
+    (void)b;
+    (void)bits;
+}
+
+void lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
+{
+    (void)a;
+    (void)b;
+    (void)phys;
+}
+
 static void (*give_way_hook)(void);
 static uint32_t give_way_below;
 static uint32_t give_way_at; /* when not 0, the give that runs the hook */

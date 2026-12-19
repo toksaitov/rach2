@@ -51,4 +51,11 @@ void writeback_init(void);
  * after a write of one of the settings. Does not sleep. */
 void writeback_kick(void);
 
+/** Have the flusher's next turn, which this wakes, write the pages that
+ * shared mappings of disk files stored into, without waiting for their
+ * expiry, as Linux's reclaim wakes the flusher when it meets dirty file
+ * pages (wakeup_flusher_threads, mm/vmscan.c). For reclaim; any context
+ * but an interrupt, and it does not sleep. */
+void writeback_kick_mapped(void);
+
 #endif

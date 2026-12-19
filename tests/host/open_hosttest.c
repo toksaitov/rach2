@@ -13,7 +13,7 @@
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/fsize_none.c
- * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/swap_none.c tests/host/compat/reclaim_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:

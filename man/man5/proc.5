@@ -534,6 +534,12 @@ lists.
 Linux's names and values of the counters the kernel keeps: nr_free_pages;
 nr_inactive_anon, nr_active_anon, nr_inactive_file, nr_active_file and
 nr_unevictable, the pages on each of the page lists;
+workingset_refault_anon and workingset_refault_file, the pages read back
+from swap or a file after an eviction the kernel remembers,
+workingset_activate_anon and workingset_activate_file, those of them evicted
+recently enough to join an active list at once, and workingset_restore_anon
+and workingset_restore_file, those of the activated that were on an active
+list when they went, since boot;
 nr_file_pages, the pages of the page and buffer caches, pgpgin and pgpgout,
 the kibibytes read from and written to the whole disks since boot,
 nr_anon_transparent_hugepages, the transparent huge pages mapped, each

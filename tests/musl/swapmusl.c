@@ -162,15 +162,16 @@ static long first_wrong(unsigned long from, unsigned long to, int child)
     return -1;
 }
 
-/** Print the counts of swap and of the anonymous scans after `what`. */
+/** Print the counts of swap, of the anonymous scans and of their refaults
+ * after `what`. */
 static void progress(const char *what)
 {
     printf("swapmusl: %s: pswpout %ld, pswpin %ld, pgscan_anon %ld, pgsteal_anon %ld, "
-           "SwapFree %ld kB, SwapCached %ld kB, MemFree %ld kB\n",
+           "workingset_refault_anon %ld, SwapFree %ld kB, SwapCached %ld kB, MemFree %ld kB\n",
            what, field("/proc/vmstat", "pswpout"), field("/proc/vmstat", "pswpin"),
            field("/proc/vmstat", "pgscan_anon"), field("/proc/vmstat", "pgsteal_anon"),
-           field("/proc/meminfo", "SwapFree"), field("/proc/meminfo", "SwapCached"),
-           field("/proc/meminfo", "MemFree"));
+           field("/proc/vmstat", "workingset_refault_anon"), field("/proc/meminfo", "SwapFree"),
+           field("/proc/meminfo", "SwapCached"), field("/proc/meminfo", "MemFree"));
     fflush(stdout);
 }
 

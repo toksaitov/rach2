@@ -5293,6 +5293,30 @@ static int procfs_gen_swaps(struct procfs_text *t)
     return t->len;
 }
 
+/** Append /proc/vmstat's lines of the refault history of `lru` (mm/lru.h),
+ * workingset_refault_anon to workingset_restore_file, in Linux's order. */
+static void gen_workingset(struct procfs_text *t, const struct lru_counts *lru)
+{
+    static const char *const names[] = {"workingset_refault_anon",  "workingset_refault_file",
+                                        "workingset_activate_anon", "workingset_activate_file",
+                                        "workingset_restore_anon",  "workingset_restore_file"};
+    uint64_t n[6];
+    int i;
+
+    n[0] = lru->refault_anon;
+    n[1] = lru->refault_file;
+    n[2] = lru->activate_anon;
+    n[3] = lru->activate_file;
+    n[4] = lru->restore_anon;
+    n[5] = lru->restore_file;
+    for (i = 0; i < 6; i++) {
+        ap_ch(t, '\n');
+        ap_str(t, names[i]);
+        ap_ch(t, ' ');
+        ap_u64(t, n[i]);
+    }
+}
+
 /**
  * Render /proc/vmstat: the counters of Linux's file that procps's vmstat
  * reads, of those the kernel keeps. nr_free_pages and nr_file_pages are the
@@ -5304,8 +5328,9 @@ static int procfs_gen_swaps(struct procfs_text *t)
  * and written to swap since boot (mm/swap.h); pgsteal_direct the frames reclaim
  * has given back to the processes that asked for them and oom_kill the
  * victims the out-of-memory path has chosen (`mem_pressure_counts`); the
- * sizes of the page lists, nr_inactive_anon to nr_unevictable, and the
- * events of their scans, pgactivate to unevictable_pgs_rescued, in pages
+ * sizes of the page lists, nr_inactive_anon to nr_unevictable, the
+ * refaults that their history of evictions found (`gen_workingset`), and
+ * the events of their scans, pgactivate to unevictable_pgs_rescued, in pages
  * (mm/lru.h); and last the events of transparent huge pages the kernel
  * counts (thp.h), in Linux's order. A counter Linux has and the kernel does
  * not keep is not listed, and procps reads it as 0.
@@ -5357,6 +5382,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     ap_ulong(t, (unsigned long)lru.pages[LRU_ACTIVE_FILE]);
     ap_str(t, "\nnr_unevictable ");
     ap_ulong(t, (unsigned long)lru.pages[LRU_UNEVICTABLE]);
+    gen_workingset(t, &lru);
     ap_str(t, "\nnr_file_pages ");
     ap_u32(t, file_pages);
     ap_str(t, "\npgpgin ");

@@ -378,6 +378,11 @@ void lru_make_anon(uintptr_t phys)
     (void)phys;
 }
 
+void lru_freed(uintptr_t phys)
+{
+    (void)phys;
+}
+
 /** Nothing: the test keeps no swap entries. */
 void mm_swap_add(const struct page_dir *dir, long change)
 {

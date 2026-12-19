@@ -109,6 +109,25 @@ struct vm_file *filemap_disk_shared(const fd_entry_t *e);
  * has finished (mm/pin.c, drm/i915/i915_gem_userptr.c). */
 int filemap_disk_pages(const struct vm_file *f);
 
+/**
+ * Reclaim the frame at `phys` when it holds a page of an ext2 file's pages in
+ * memory, which its private and shared mappings map, for the scan of the
+ * inactive file list (lru.c), as Linux's shrink_folio_list frees a clean
+ * page cache folio: under the file's lock, taken only when free, every
+ * entry that maps the page is taken (`paging_take_disk`), the page leaves
+ * the file's pages, and its eviction is remembered (`lru_remember`), so
+ * that the next access reads it again and counts as a refault. A page a
+ * shared mapping has stored into stays, and the flusher is asked to write
+ * it, as Linux's reclaim leaves dirty file pages to the flusher; once
+ * written it is clean for a later scan. A frame the file's pages no longer
+ * hold, which a fault mapped as reclaim took it out, is only taken from its
+ * entries. Returns what `rmap_unmap` returns, with `*freed` 1 when the frame
+ * went back to the allocator, or -1 for a frame that is no such page. Under
+ * the big lock, from a thread that holds no page-table lock; nothing here
+ * sleeps.
+ */
+int filemap_reclaim(uintptr_t phys, int *freed);
+
 /** Whether the file `ino` of `mnt` has resident pages for any private or
  * shared mapping, or dirty pages its last mapping left, which descriptor
  * writes must update and fsync writes (`filemap_sync_file`). With or

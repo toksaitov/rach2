@@ -159,8 +159,9 @@ void filecache_forget_mount(const struct vfs_mount *mnt);
 uint32_t filecache_pages(void);
 
 /** Drop pages, the least recently used first, until `want` frames have gone
- * back to the pool or the cache is empty. Returns the frames freed, which
- * leaves out a frame a reader still holds. */
+ * back to the pool or the cache is empty, and remember each page whose
+ * frame went (`lru_remember`) for the refault counts. Returns the frames
+ * freed, which leaves out a frame a reader still holds. */
 uint32_t filecache_shrink(uint32_t want);
 
 #endif /* _FILECACHE_H_ */

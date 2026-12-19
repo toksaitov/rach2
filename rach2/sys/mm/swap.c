@@ -27,6 +27,11 @@
 #define SC_QUEUED  0x08u /* on the writer's ring */
 #define SC_DROP    0x10u /* no entry names its slot: leave the cache after the I/O */
 #define SC_ERROR   0x20u /* its last write failed */
+#define SC_WORKING 0x40u /* in the working set when reclaim took it (lru.h) */
+
+/* The first word of a slot's name in the refault history (`lru_remember`),
+ * the slot being the second; a disk file's pages are named by their file. */
+#define SHADOW_SWAP 0x53574150u
 
 /* The ring of frames for the writer. A frame is on it at most once while
  * SC_QUEUED is set; an entry whose frame lost the mark, or the cache, is
@@ -487,6 +492,9 @@ int swap_read(swap_slot_t s, uintptr_t phys)
              SWAP_AREA_OF(s), rc);
         return -EIO;
     }
+    if (!drop) {
+        lru_refault(SHADOW_SWAP, s, phys);
+    }
     return drop ? -ENOENT : 0;
 }
 
@@ -590,11 +598,20 @@ static void writer_kick(void)
     }
 }
 
+/** Remember that frame `f` of the cache leaves memory with its page in its
+ * slot, which an entry still names: the page's eviction, for the refault
+ * history. The lock is held; the lists' lock is taken inside it. */
+static void evicted(uint32_t f)
+{
+    lru_remember(SHADOW_SWAP, _cache_slot[f],
+                 LRU_SHADOW_ANON | ((_cache_state[f] & SC_WORKING) ? LRU_SHADOW_WORKINGSET : 0u));
+}
+
 int swap_reclaim(uintptr_t phys, int *freed)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
     swap_slot_t s;
-    int rc, gone = 0;
+    int rc, gone = 0, working;
 
     *freed = 0;
     if (!_active || !_cache_slot || f >= _cache_frames) {
@@ -603,6 +620,7 @@ int swap_reclaim(uintptr_t phys, int *freed)
     if (!paging_frame_anon(phys)) {
         return RMAP_KEEP; /* a page of a file in memory: shmem, not swapped here */
     }
+    working = (lru_shadow_bits(phys) & LRU_SHADOW_WORKINGSET) != 0;
     flags = spin_lock_irqsave(&swap_lock);
     s = _cache_slot[f];
     if (s) {
@@ -624,6 +642,8 @@ int swap_reclaim(uintptr_t phys, int *freed)
         frame_ref(phys); /* the cache's */
         cache_insert(f, s, SC_DIRTY);
     }
+    _cache_state[f] =
+        (uint8_t)(working ? _cache_state[f] | SC_WORKING : _cache_state[f] & ~SC_WORKING);
     spin_unlock_irqrestore(&swap_lock, flags);
 
     rc = rmap_unmap_as(phys, paging_swap_entry, &s, NULL);
@@ -633,6 +653,7 @@ int swap_reclaim(uintptr_t phys, int *freed)
         if (_cache_slot[f] == s &&
             !(_cache_state[f] & (SC_DIRTY | SC_READING | SC_WRITING | SC_DROP)) &&
             paging_frame_refs(phys) == 1) {
+            evicted(f);
             cache_remove(f); /* written before: the slot holds it; a ring entry is passed */
             gone = 1;
         }
@@ -687,6 +708,7 @@ static int settle(const struct job *j)
     }
     if (j->mapped == 0) {
         if (paging_frame_refs((uintptr_t)f * PAGE_SIZE) == 2) {
+            evicted(f);
             cache_remove(f);
             return 1;
         }
