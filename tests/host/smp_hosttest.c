@@ -382,6 +382,40 @@ uint64_t timer_cycles_us(uint64_t cycles)
     return 0;
 }
 
+/** Zero: with no calibrated counter, no span of cycles is timed. */
+int timer_cycles_agree(void)
+{
+    return 0;
+}
+
+/** Zero: no hypervisor here takes time from a processor. */
+uint64_t arch_cpu_steal_ns(int cpu)
+{
+    (void)cpu;
+    return 0;
+}
+
+/** 0: no performance counter runs in the model. */
+int platform_pmu_cycles(uint64_t *cycles, uint32_t *epoch)
+{
+    *cycles = 0;
+    *epoch = 0;
+    return 0;
+}
+
+/** `n` over `d`, with the remainder in `*rem` when asked for. */
+uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
+{
+    if (rem) {
+        *rem = n % d;
+    }
+    return n / d;
+}
+
+/** Nothing: the model has no other thread to give way to. */
+void sched_give_way(void)
+{}
+
 /** Nothing: no row reads the log. */
 void klog(int level, const char *subsystem, const char *format, ...)
 {

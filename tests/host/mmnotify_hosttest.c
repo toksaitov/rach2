@@ -146,10 +146,11 @@ void lru_counts(struct lru_counts *c)
 }
 
 /** Nothing, from empty lists. */
-uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)
+uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanned)
 {
     (void)want;
     (void)scan;
+    (void)give_way;
     (void)scanned;
     return 0;
 }
