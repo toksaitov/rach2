@@ -123,6 +123,7 @@ struct percpu {
     uint64_t bkl_mark_at;               /* cycle count as the take began its hold's marks */
     uint64_t bkl_marked;                /* and as it ended them (`bkl_mark_hold`) */
     uint64_t bkl_since;                 /* cycle count when it last took the big lock */
+    uint64_t bkl_irq;                   /* its `irq_cycles` then */
     uint32_t bkl_vector;                /* the vector of the entry that holds it, or 0 */
     int32_t bkl_nr;                     /* its system call, -1 or BKL_NR_* (smp.h) */
     uint64_t bkl_waited;                /* cycles the hold under way waited for the lock */

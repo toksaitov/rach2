@@ -97,6 +97,7 @@ static int32_t bkl_hold_nr = -1;     /* its entry's system call, -1 or BKL_NR_* 
  * lock. Each duration includes the entire uninterrupted hold. */
 static struct {
     uint64_t holds, cycles, span, steal_ns, gap, run, run_held, run_spin, spin, over;
+    uint64_t irq;               /* cycles of its processor's interrupt handlers in it */
     uint64_t run_acq, run_mark; /* the run hold's take: after the lock, and its marks */
     const char *site, *longest, *run_site, *run_from;
     uint32_t vector;
@@ -769,6 +770,7 @@ static void bkl_hold_end(struct percpu *cpu)
                 bkl_mem_max[kind].span = m->span;
                 bkl_mem_max[kind].steal_ns = arch_cpu_steal_ns(c) - cpu->bkl_steal_ns;
                 bkl_mem_max[kind].gap = gap > cpu->bkl_tick_gap ? gap : cpu->bkl_tick_gap;
+                bkl_mem_max[kind].irq = cpu->irq_cycles - cpu->bkl_irq;
                 bkl_mem_max[kind].vector = cpu->bkl_vector;
                 bkl_mem_max[kind].nr = nr;
             }
@@ -1078,6 +1080,7 @@ void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
     stats->run_us = timer_cycles_us(bkl_mem_max[kind].run);
     stats->run_held_us = timer_cycles_us(bkl_mem_max[kind].run_held);
     stats->run_site = bkl_mem_max[kind].run_site;
+    stats->irq_us = timer_cycles_us(bkl_mem_max[kind].irq);
     stats->run_from = bkl_mem_max[kind].run_from;
     stats->run_spin_us = timer_cycles_us(bkl_mem_max[kind].run_spin);
     stats->spin_us = timer_cycles_us(bkl_mem_max[kind].spin);
@@ -2130,6 +2133,7 @@ static void bkl_mark_hold(struct percpu *cpu)
     if (cpu->bkl_mem[0].active || cpu->bkl_mem[1].active) {
         run_base(cpu);
     }
+    cpu->bkl_irq = cpu->irq_cycles;
     cpu->bkl_vector = 0;
     cpu->bkl_nr = -1;
     cpu->bkl_ioctl = 0;
