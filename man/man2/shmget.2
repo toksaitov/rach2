@@ -38,6 +38,14 @@ whose low nine bits are its permissions, or always for
 with
 .Dv IPC_EXCL
 refuses a key in use.
+A new segment is charged its size in the committed memory of
+.Pa /proc/meminfo ,
+or with
+.Dv SHM_NORESERVE ,
+unless
+.Pa /proc/sys/vm/overcommit_memory
+is 2, each page as it is added, as on Linux
+.Pq Xr brk 2 .
 An id names one segment: its place in a table of 64, plus a sequence
 number times 32768, as Linux builds it.
 .Pp
@@ -175,7 +183,8 @@ and no
 .Dv IPC_CREAT .
 .It Bq Er ENOMEM
 No memory for the segment or the mapping, or for the regions needed to
-unmap an attachment.
+unmap an attachment, or the overcommit policy refused the segment's
+charge.
 .It Bq Er ENOSPC
 All 64 places are taken.
 .It Bq Er EPERM

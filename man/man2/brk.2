@@ -106,7 +106,8 @@ shrinkage work on the range all the same.
 A request below the heap base, above the stack limit, overlapping
 another area, exceeding
 .Dv RLIMIT_AS ,
-or requiring a VMA that cannot be allocated leaves the break unchanged.
+refused by the overcommit policy, below, or requiring a VMA that cannot be
+allocated leaves the break unchanged.
 The break itself need not be page-aligned.
 .Pp
 Musl's public
@@ -316,15 +317,45 @@ and the others as a read would, and stops at the first page no memory can
 be had for, leaving the rest to their first touch.
 A device object's pages are always mapped at their first touch.
 .Pp
+The kernel counts committed memory as Linux does, in the
+.Li Committed_AS
+of
+.Pa /proc/meminfo
+.Pq Xr proc 5 :
+a private mapping that is writable when made, the growth of the heap and
+of the stack, a private mapping that
+.Fn mprotect
+first makes writable and the growth by
+.Fn mremap
+of one counted are charged their length, and shared anonymous memory its
+whole length;
+.Fn munmap ,
+and an
+.Fn mprotect
+that takes write away before any page of anonymous memory was written,
+give the charge back.
+A
+.Dv MAP_FIXED
+mapping is charged only what the range it replaces was not.
 .Dv MAP_NORESERVE
-reserves nothing, and nothing else does, since the kernel keeps no commit
-count; it marks the mapping
+charges a private mapping nothing, ever, and shared anonymous memory each
+page as it is added, and marks the mapping
 .Ql nr
 and never
 .Ql ac
 in the VmFlags of
 .Pa /proc/PID/smaps ,
-as Linux's default overcommit policy does.
+unless
+.Pa /proc/sys/vm/overcommit_memory
+is 2, which takes no notice of it.
+Each charge passes the policy that file names first: under 0, the default,
+a single charge of more memory than the machine has fails, under 1 none
+does, and under 2 one that would pass
+.Li CommitLimit
+does, and the call fails with
+.Er ENOMEM ,
+changing nothing; a stack that cannot grow raises
+.Dv SIGSEGV .
 .Pp
 Shared memory, anonymous, a file on tmpfs or the pages in memory of a file
 on ext2, has pages up to 16 TiB less a page, the most a file in memory
@@ -1035,6 +1066,12 @@ A mapping has no suitable address range, would exceed
 .Dv RLIMIT_AS ,
 or cannot obtain a VMA entry, or a fixed mapping lies outside user
 space.
+A charge of
+.Fn mmap2 ,
+.Fn mprotect
+or
+.Fn mremap
+was refused by the overcommit policy.
 Unmapping, or
 .Fn madvise Ns 's
 fork advice, cannot obtain an entry needed to split an area, or its

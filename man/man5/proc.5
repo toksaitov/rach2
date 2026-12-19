@@ -882,6 +882,15 @@ and
 .Li SwapFree
 are both
 .Ql 0 kB .
+.Li CommitLimit
+is the most memory that may be committed under
+.Pa vm/overcommit_memory
+2, below, and
+.Li Committed_AS
+the memory committed now, as Linux counts it: the private writable
+mappings, heaps, stacks and writable program segments of every process,
+shared anonymous memory and System V segments, and the pages of tmpfs and
+memfd files.
 .Li AnonHugePages
 is the memory transparent huge pages map, 2 MiB for each, however many
 processes map it, the huge zero page aside.
@@ -1562,9 +1571,36 @@ a new one at each read;
 counts them, which a write sets for the next mapping; a process already
 past a value written keeps what it has;
 .Pa vm/swappiness ,
-60, and
+60, Linux's default, which nothing here acts on, there being no swap;
 .Pa vm/overcommit_memory ,
-0, Linux's defaults, which nothing here acts on, there being no swap;
+0, the policy that commits memory, from 0 to 2: 0 refuses a single
+request for more memory than the machine has, 1 grants every request, and
+2 refuses a request that would take
+.Li Committed_AS
+to
+.Li CommitLimit ,
+less
+.Pa vm/admin_reserve_kbytes
+for a caller without
+.Dv CAP_SYS_ADMIN
+and less the smaller of a thirty-second of the caller's address space and
+.Pa vm/user_reserve_kbytes ,
+and takes no notice of
+.Dv MAP_NORESERVE
+or
+.Dv SHM_NORESERVE ;
+.Pa vm/overcommit_ratio ,
+50, the per cent of memory that makes
+.Li CommitLimit ,
+any int, and
+.Pa vm/overcommit_kbytes ,
+0, the limit in kibibytes, which counts in place of the ratio when not 0:
+a write of either sets the other to 0, as on Linux;
+.Pa vm/admin_reserve_kbytes
+and
+.Pa vm/user_reserve_kbytes ,
+a thirty-second of the memory free at boot, at most 8192 and 131072, from 0
+to LONG_MAX; each a privileged caller's write sets;
 the settings of the kernel's write-back of dirty file data, at Linux's
 defaults, which a privileged caller's write sets at once:
 .Pa vm/dirty_expire_centisecs ,
