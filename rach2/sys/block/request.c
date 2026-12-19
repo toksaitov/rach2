@@ -144,11 +144,11 @@ static struct mem_shrinker keep_shrinker =
 
 /* The request kept back for a transfer of a page or less with a buffer, a
  * flush among them, when the heap or the DMA pool refuses one: its record
- * and its frame, taken at the first request, as Linux's mempools keep
- * elements back so that a write-back is never refused for memory
- * (mm/mempool.c). A sleeping caller that finds it in use waits for its
- * request to end, so that memory short makes a write wait and never fail.
- * `reserve_busy` while a request uses it. Under `req_lock`. */
+ * and its frame, taken at the first request (`reserve_make`), as Linux's
+ * mempools keep elements back so that a write-back is never refused for
+ * memory (mm/mempool.c). A sleeping caller that finds it in use waits for
+ * its request to end, so that memory short makes a write wait and never
+ * fail. `reserve_busy` while a request uses it. Under `req_lock`. */
 static struct block_request *reserve_rec;
 static uint8_t *reserve_page;
 static int reserve_busy;
@@ -202,19 +202,16 @@ static void pool_unlock(uint32_t flags)
 }
 
 /**
- * Set the pool up at its first request: the limit, the share of each
- * device and the reserved request (`reserve_rec`). The share, half of the
- * limit, is stored before the limit: a caller from the USB pump may read
- * both between the two stores, and a limit with no share would refuse it.
+ * The share of each device, half of the limit, is stored before the limit:
+ * a caller from the USB pump may read both between the two stores, and a
+ * limit with no share would refuse it.
  */
 void block_request_init(void)
 {
     char value[8];
     uint32_t n = REQ_LIMIT;
-    uint32_t cap, flags;
-    struct block_request *rec;
-    uint8_t *page;
-    int i, kept;
+    uint32_t cap;
+    int i;
 
     if (pool_size) {
         return;
@@ -249,26 +246,6 @@ void block_request_init(void)
     cap = n / 2;
     if (cap == 0) {
         cap = 1;
-    }
-    rec = kzalloc(sizeof(*rec));
-    page = alloc_kernel_frame();
-    flags = pool_lock();
-    if (rec && page && !reserve_rec) { /* two first callers make one */
-        reserve_rec = rec;
-        reserve_page = page;
-        rec = NULL;
-        page = NULL;
-    }
-    kept = reserve_rec != NULL;
-    pool_unlock(flags);
-    if (rec) {
-        kfree(rec);
-    }
-    if (page) {
-        free_kernel_frame(page);
-    }
-    if (!kept) {
-        klog(KLOG_WARN, "block", "request pool: no reserved request");
     }
     mem_shrinker_register(&keep_shrinker);
     device_cap = cap;
@@ -418,6 +395,31 @@ static int nothing_pending(void)
         }
     }
     return 1;
+}
+
+/** Take the reserved request (`reserve_rec`) while the pool has none: at
+ * its first request, since the boot sets the pool up before the heap
+ * (`block_request_init`), and at each later one until the heap gives it.
+ * `req_lock` not held. */
+static void reserve_make(void)
+{
+    struct block_request *rec = kzalloc(sizeof(*rec));
+    uint8_t *page = rec ? alloc_kernel_frame() : NULL;
+    uint32_t flags = pool_lock();
+
+    if (rec && page && !reserve_rec) { /* two first callers make one */
+        reserve_rec = rec;
+        reserve_page = page;
+        rec = NULL;
+        page = NULL;
+    }
+    pool_unlock(flags);
+    if (rec) {
+        kfree(rec);
+    }
+    if (page) {
+        free_kernel_frame(page);
+    }
 }
 
 /** `req_lock` held. Put the fresh request `r` on the list, held by its
@@ -592,6 +594,9 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
     }
 
     block_request_init();
+    if (!reserve_rec) {
+        reserve_make();
+    }
     for (;;) {
         uint32_t flags = pool_lock();
         struct block_request *r = NULL;
