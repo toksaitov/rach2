@@ -161,7 +161,10 @@ static int take_file(struct swap_file *sf, struct vfs_ref *ref)
         rc = vfs_open_node(ref->mnt, ref->node, 2 /* O_RDWR */, &handle);
     }
     if (rc == 0) {
-        rc = vfs_fsync(ref->mnt, handle, NULL);
+        uint32_t seen, fs_seen;
+
+        vfs_wb_err_sample(ref->mnt, &seen, &fs_seen);
+        rc = vfs_fsync(ref->mnt, handle, &seen);
         if (rc != 0) {
             vfs_release(ref->mnt, handle);
         }
