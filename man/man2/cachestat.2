@@ -57,11 +57,13 @@ Holes and uncached map branches are skipped, and no disk read is made.
 Long walks allow other kernel work to run.
 Rach2 keeps no record of pages it has dropped, and writes a block back
 without a state between dirty and clean, so
-.Va nr_writeback ,
-.Va nr_evicted
+.Va nr_writeback
 and
 .Va nr_recently_evicted
-are always 0.
+are always 0, and
+.Va nr_evicted
+is 0 but on tmpfs, where it counts the pages of the range that are in
+swap.
 What is not a file of a mounted file system, a pipe or a socket among
 them, counts no page.
 .Pp
