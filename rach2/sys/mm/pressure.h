@@ -135,11 +135,10 @@ void mem_tick(void);
 /**
  * Whether a frame may be taken now: 1 unless the free count is at or below
  * the reserve and the caller acts for a process without privilege that is
- * neither reclaiming nor exiting, as an OOM victim or of its own accord. An
+ * neither reclaiming nor exiting, as an OOM victim or of its own accord. A
+ * privileged process is refused a user page, `user_page` nonzero, once the
+ * count is at or below half the reserve, and a kernel object never. An
  * interrupt handler and the kernel outside any process may always take one.
- * `user_page` says
- * the frame is for a user page rather than a kernel object, both refused
- * alike.
  */
 int mem_may_take(int user_page);
 

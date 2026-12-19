@@ -414,14 +414,17 @@ void mem_frames_ran_out(void)
 /** A process that is reclaiming may take from the reserve, since the
  * writeback a reclaim starts needs requests, and so may one on its way out,
  * whose exit gives its memory back, as Linux lets an exiting task reach the
- * reserves (oom_reserves_allowed). */
+ * reserves (oom_reserves_allowed). A privileged process takes user pages
+ * from the first half alone, so that a runaway that root started stops
+ * above the quarter where TCP drops a SYN and a login still gets in. */
 int mem_may_take(int user_page)
 {
-    (void)user_page;
-    if (in_interrupt() || !current_proc ||
-        (proc_privileged(current_proc) && !current_proc->swapoff) || current_proc->reclaiming ||
+    if (in_interrupt() || !current_proc || current_proc->reclaiming ||
         (current_proc->mm && current_proc->mm->oom_victim) || current_proc->tg->exiting) {
         return 1;
+    }
+    if (proc_privileged(current_proc) && !current_proc->swapoff) {
+        return !user_page || frame_free_count() > mem_reserve_frames() / 2u;
     }
     return frame_free_count() > mem_reserve_frames();
 }
