@@ -1,0 +1,56 @@
+Rach2's change to labwc 0.20.2: a program that labwc starts for a key binding,
+a menu or its autostart begins with oom_score_adj 0 when labwc's own is below
+0, so that it does not inherit the compositor's protection from the OOM
+killer.
+
+The session's service protects the compositor, Xwayland and the session
+manager in part (nix/memory), and a child inherits the value at fork. Without
+this a terminal opened with Super+Return, and every program started from it,
+would be spared before programs started from the panel. Xwayland, which
+wlroots starts, and the primary client, the session manager, keep labwc's.
+---
+--- a/src/common/spawn.c
++++ b/src/common/spawn.c
+@@ -24,6 +24,34 @@
+ 	signal(SIGPIPE, SIG_DFL);
+ }
+ 
++/*
++ * A program labwc starts for a key, a menu or its autostart does not keep
++ * labwc's protection from the OOM killer: a negative oom_score_adj, which the
++ * session's service gives the compositor, goes back to 0 in the child, so that
++ * the killer weighs the program by its size. Xwayland and the session's
++ * primary client keep labwc's. Only calls that are safe after fork are made.
++ */
++static void
++reset_oom_score_adj(void)
++{
++	char value[8];
++	ssize_t n;
++	int fd = open("/proc/self/oom_score_adj", O_RDONLY | O_CLOEXEC);
++	if (fd < 0) {
++		return;
++	}
++	n = read(fd, value, sizeof(value));
++	close(fd);
++	if (n <= 0 || value[0] != '-') {
++		return;
++	}
++	fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
++	if (fd >= 0) {
++		n = write(fd, "0\n", 2);
++		close(fd);
++	}
++}
++
+ static bool
+ set_cloexec(int fd)
+ {
+@@ -92,6 +120,7 @@
+ 		setsid();
+ 		grandchild = fork();
+ 		if (grandchild == 0) {
++			reset_oom_score_adj();
+ 			execvp(argv[0], argv);
+ 			_exit(0);
+ 		} else if (grandchild < 0) {
