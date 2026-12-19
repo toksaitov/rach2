@@ -4,7 +4,8 @@
  * with MIB MiB and check the four numbers of the memory report against the map
  * the kernel printed and the size QEMU gave, and bigmem's `size-8192` compares
  * memprobe's MemTotal with them too; `memprobe-MIB` runs memprobe at the two
- * ends of the range and past 4 GiB, and `framefail-64` with every frame
+ * ends of the range and past 4 GiB, `zap-MIB` its zap of half the machine
+ * with no long hold of the big lock, and `framefail-64` with every frame
  * allocation of a fork and an exec failed in turn; `boundary-73728` boots
  * 72 GiB without 1 GiB pages, past the direct map's 64 GiB; `strings` sweeps
  * the kernel's copy, fill and move routines; `refused` boots the recovery
@@ -385,6 +386,9 @@ int etude_scenario(struct etude_case *c)
     } else if (strcmp(id, "machine.bigmem.memprobe-8192") == 0) {
         lc_begin(&l, c, memprobe_ids);
         memprobe(&l, "5120", 0);
+    } else if (strcmp(id, "machine.bigmem.zap-8192") == 0) {
+        lc_begin(&l, c, memprobe_ids);
+        memprobe(&l, "zap 4096", 0);
     } else if (strcmp(id, "machine.bigmem.boundary-73728") == 0) {
         lc_begin(&l, c, boundary_ids);
         boundary(&l);
@@ -399,6 +403,9 @@ int etude_scenario(struct etude_case *c)
          * where the probe's mapping, the 16 MiB its fresh image reads and the
          * kernel's own allocations, some 4 MiB, must fit */
         memprobe(&l, strcmp(name, "memprobe-64") == 0 ? "24" : "1024", 0);
+    } else if (strcmp(name, "zap-4096") == 0) {
+        lc_begin(&l, c, memprobe_ids);
+        memprobe(&l, "zap 2048", 0);
     } else if (strncmp(name, "framefail-", 10) == 0) {
         lc_begin(&l, c, framefail_ids);
         memprobe(&l, "fail", 1);

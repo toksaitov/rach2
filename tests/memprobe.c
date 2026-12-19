@@ -36,6 +36,23 @@
  * `memprobe total` prints the MemTotal `/proc/meminfo` reports, in KiB, as
  * `MEMPROBE MemTotal N kB`, for a suite to judge against the machine's size.
  *
+ * `memprobe zap MIB`: the probe forks a waiter, which times each uname(2),
+ * a call that takes the big lock, from the go until the stop. It maps MIB
+ * megabytes anonymously and writes each page, has the kernel count the big
+ * lock's holds of its own thread alone (`bkl/calls`, debugfs(5)) and empty
+ * its record of long holds (`bkl/long`), and gives the go; it lets the pages
+ * go with one madvise(MADV_DONTNEED), finds them zero, writes each again and
+ * unmaps the range with one munmap. The kernel lets the big lock go between
+ * bounded batches of a zap, so each of the two calls must have taken it at
+ * least once for each 16 MiB, by the holds `bkl/calls` charges to it, and
+ * where the holds are timed, by a calibrated invariant counter, which
+ * `bkl_hold_max_us` of /proc/stat shows, no record of `bkl/long` may be a
+ * hold of 16 ms or more charged to either; under QEMU's emulator nothing is
+ * timed, and the probe says so. Each call must give back the frame of every
+ * page of the range, by the free memory just before and after it. It prints
+ * the holds, the waiter's calls and the longest of them for the record, as
+ * `MEMPROBE ZAP: ...`; a time is not judged.
+ *
  * `memprobe hog`: the probe takes anonymous memory a page at a time, each
  * page backed through a `read` of `/dev/zero` into it, until the kernel
  * refuses a page, which it does with EFAULT from the read once the free
@@ -67,6 +84,19 @@
 #define ENOMEM        12
 
 #define PAGE 4096u
+
+/* madvise(2) and the munmap(2) the kernel's records name, by their numbers
+ * on the architecture; MADV_DONTNEED; the system call entry's vector in
+ * `bkl/long`; and the clock `now_us` reads. */
+#if defined __x86_64__
+#define SYS_MADVISE 28
+#else
+#define SYS_MADVISE 219
+#endif
+#define MADV_DONTNEED   4
+#define MAP_SHARED      0x01
+#define VECTOR_SYSCALL  128
+#define CLOCK_MONOTONIC 1
 
 /* The KiB of page tables a mapping of `pages` pages keeps until the process
  * exits, by the kernel's architecture, which an i386 program on the x86-64
@@ -416,6 +446,343 @@ static void run_fail(void)
     sys_exit(0);
 }
 
+/* The page `run_zap` shares with its waiter: the go and the stop, which the
+ * parent sets, and the waiter's start, its count of calls and the longest of
+ * them in microseconds, which the waiter sets. */
+struct zap_share {
+    volatile unsigned go, stop, started, calls, longest_us;
+};
+
+/** The monotonic clock in microseconds, modulo 2^32, so that a difference of
+ * two readings less than an hour apart is exact without libgcc's 64-bit
+ * division, which the freestanding i386 probe has not. */
+static unsigned now_us(void)
+{
+    struct {
+        long sec, nsec;
+    } ts;
+
+    syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&ts);
+    return (unsigned)ts.sec * 1000000u + (unsigned)ts.nsec / 1000u;
+}
+
+/** The waiter of `memprobe zap`: from the go until the stop in `z`, time
+ * each uname(2) and keep the count and the longest in `z`; exits 0. */
+static void zap_waiter(struct zap_share *z)
+{
+    static char uts[6 * 65];
+    unsigned calls = 0, longest = 0, t0, took;
+
+    z->started = 1;
+    while (!z->go && !z->stop) {
+        syscall0(SYS_SCHED_YIELD);
+    }
+    while (!z->stop) {
+        t0 = now_us();
+        syscall1(SYS_UNAME, (long)uts);
+        took = now_us() - t0;
+        longest = took > longest ? took : longest;
+        calls++;
+    }
+    z->calls = calls;
+    z->longest_us = longest;
+    sys_exit(0);
+}
+
+/* The text `read_text` read last: `bkl/long`'s ring of 32 records and its
+ * profile of 256 slots fit, as does /proc/stat. */
+static char text[65536];
+
+/** Read the file `path` into `text`, as much as fits, ended by a NUL: its
+ * length, or -1 when it cannot be opened. */
+static int read_text(const char *path)
+{
+    int fd = syscall3(SYS_OPEN, (long)path, O_RDONLY, 0);
+    int n = 0, got;
+
+    if (fd < 0) {
+        return -1;
+    }
+    while (n < (int)sizeof(text) - 1 &&
+           (got = syscall3(SYS_READ, fd, (long)(text + n), (int)sizeof(text) - 1 - n)) > 0) {
+        n += got;
+    }
+    syscall1(SYS_CLOSE, fd);
+    text[n] = 0;
+    return n;
+}
+
+/** The decimal number at `*p`, past spaces, with `*p` moved past it; -1 for
+ * a word that is not one, such as `take`, with `*p` past the word. */
+static long next_number(const char **p)
+{
+    const char *s = *p;
+    long v = 0;
+    int digits = 0;
+
+    while (*s == ' ') {
+        s++;
+    }
+    if (*s == '-' && s[1] >= '0' && s[1] <= '9') {
+        s++;
+        v = -1; /* a negative number is no system call */
+    }
+    while (*s >= '0' && *s <= '9') {
+        v = v < 0 ? -1 : v * 10 + (*s - '0');
+        s++;
+        digits++;
+    }
+    while (*s != ' ' && *s != '\n' && *s != 0) {
+        s++;
+        digits = 0;
+    }
+    *p = s;
+    return digits ? v : -1;
+}
+
+/** Fail when `bkl/long` has a record of a hold charged to madvise or
+ * munmap: each record line is `clock_us age_us steal_us gap_us cpu pid comm
+ * vector syscall pc[8]`, and the ring ends at the line `ticks N lost M`. */
+static void zap_holds(void)
+{
+    const char *line, *p;
+    long vector, nr;
+    int field;
+
+    if (read_text("/sys/kernel/debug/bkl/long") < 0) {
+        fail("bkl/long cannot be read");
+    }
+    line = text;
+    while (*line != 0 && *line != '\n') {
+        line++; /* the header */
+    }
+    while (*line == '\n' && line[1] != 0 && line[1] != 't') {
+        p = ++line;
+        for (field = 0; field < 7; field++) {
+            (void)next_number(&p);
+        }
+        vector = next_number(&p);
+        nr = next_number(&p);
+        if (vector == VECTOR_SYSCALL && (nr == SYS_MADVISE || nr == SYS_MUNMAP)) {
+            while (*p != '\n' && *p != 0) {
+                p++;
+            }
+            syscall3(SYS_WRITE, 1, (long)line, (int)(p - line + 1));
+            fail(nr == SYS_MADVISE ? "madvise held the big lock 16 ms or more"
+                                   : "munmap held the big lock 16 ms or more");
+        }
+        while (*line != '\n' && *line != 0) {
+            line++;
+        }
+    }
+}
+
+/** Whether the holds of the big lock are timed: `bkl_hold_max_us` of
+ * /proc/stat is past 0, as it is from the boot's holds when a calibrated
+ * invariant counter times them. */
+static int holds_timed(void)
+{
+    static const char key[] = "\nbkl_hold_max_us ";
+    const char *p = text;
+    int k;
+
+    if (read_text("/proc/stat") < 0) {
+        return 0;
+    }
+    for (; *p != 0; p++) {
+        for (k = 0; key[k] && p[k] == key[k]; k++) {
+        }
+        if (!key[k]) {
+            p += k;
+            return *p >= '1' && *p <= '9';
+        }
+    }
+    return 0;
+}
+
+/** Write `v` in decimal at `out`, with no NUL: the digits written. */
+static int format_num(char *out, unsigned long v)
+{
+    char tmp[21];
+    int n = 0, k = 0;
+
+    do {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n) {
+        out[k++] = tmp[--n];
+    }
+    return k;
+}
+
+/** Write `what` to the debugfs file `path`, or fail with `why`. */
+static void debug_write(const char *path, const char *what, const char *why)
+{
+    int fd = syscall3(SYS_OPEN, (long)path, O_WRONLY, 0);
+    int n = (int)strlen(what);
+
+    if (fd < 0 || syscall3(SYS_WRITE, fd, (long)what, n) != n) {
+        fail(why);
+    }
+    syscall1(SYS_CLOSE, fd);
+}
+
+/** The holds of the big lock that `bkl/calls` charges to system call `nr`:
+ * the fifth field of its line `syscall NR calls wall_us holds held_us
+ * wait_us`, or 0 when it has no line; its held_us in `*held_us`. */
+static unsigned long call_holds(long nr, unsigned long *held_us)
+{
+    const char *p;
+    long holds;
+
+    *held_us = 0;
+    if (read_text("/sys/kernel/debug/bkl/calls") < 0) {
+        fail("bkl/calls cannot be read");
+    }
+    for (p = text; *p != 0; p++) {
+        if ((p == text || p[-1] == '\n') && p[0] == 's' && p[1] == 'y' && p[2] == 's' &&
+            p[3] == 'c' && p[4] == 'a' && p[5] == 'l' && p[6] == 'l' && p[7] == ' ') {
+            const char *q = p + 8;
+
+            if (next_number(&q) != nr) {
+                continue;
+            }
+            (void)next_number(&q); /* calls */
+            (void)next_number(&q); /* wall_us */
+            holds = next_number(&q);
+            *held_us = (unsigned long)next_number(&q);
+            return holds > 0 ? (unsigned long)holds : 0;
+        }
+    }
+    return 0;
+}
+
+/** Fail unless system call `nr`, named `name`, took the big lock at least
+ * once for each 16 MiB of `mib` by `bkl/calls`, and print its holds. */
+static void zap_count(long nr, const char *name, unsigned mib)
+{
+    unsigned long held_us, holds = call_holds(nr, &held_us);
+
+    print("MEMPROBE ZAP: ");
+    print(name);
+    print(" of ");
+    print_num(mib);
+    print(" MiB took the big lock ");
+    print_num(holds);
+    print(" times, ");
+    print_num(held_us);
+    print(" us in all\n");
+    if (holds < mib / 16) {
+        fail(nr == SYS_MADVISE ? "madvise held the big lock across more than 16 MiB at once"
+                               : "munmap held the big lock across more than 16 MiB at once");
+    }
+}
+
+/** Fail with `why` unless the free memory has grown since `before` KiB by
+ * the `mib` MiB a zap let go, less 256 KiB: the zap gave back the frame of
+ * every page of its range. The range's page tables and the kernel's blocks
+ * of reverse-map records stay, so the memory free before the range was
+ * written is no measure. */
+static void check_zap_freed(unsigned long before, unsigned mib, const char *why)
+{
+    unsigned long after = mem_free_kib();
+
+    if (after + 256 < before + ((unsigned long)mib << 10)) {
+        print("MEMPROBE MemFree ");
+        print_num(before);
+        print(" kB before the zap, ");
+        print_num(after);
+        print(" kB after\n");
+        fail(why);
+    }
+}
+
+/** `memprobe zap MIB`, the rows of the opening comment. */
+static void run_zap(unsigned mib)
+{
+    unsigned long len = (unsigned long)mib << 20, pages = len / PAGE, base, before, i;
+    static const char thread[] = "thread ";
+    struct zap_share *z;
+    char filter[32];
+    int pid, timed, n;
+
+    if (mib == 0) {
+        fail("a size in MiB");
+    }
+    timed = holds_timed();
+    z = (struct zap_share *)probe_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS,
+                                       -1, 0);
+    if (sys_failed((long)z)) {
+        fail("the shared page");
+    }
+    pid = syscall1(SYS_FORK, 0);
+    if (pid < 0) {
+        fail("fork the waiter");
+    }
+    if (pid == 0) {
+        zap_waiter(z);
+    }
+    base = mmap_anon(len);
+    if (sys_failed((long)base)) {
+        fail("the mapping");
+    }
+    for (i = 0; i < pages; i++) {
+        write_page((unsigned *)(base + i * PAGE), (unsigned)i);
+    }
+    while (!z->started) {
+        syscall0(SYS_SCHED_YIELD);
+    }
+    for (n = 0; thread[n] != 0; n++) {
+        filter[n] = thread[n];
+    }
+    n += format_num(filter + n, (unsigned long)syscall0(SYS_GETPID));
+    filter[n++] = '\n';
+    filter[n] = 0;
+    debug_write("/sys/kernel/debug/bkl/calls", filter, "bkl/calls cannot count this thread");
+    debug_write("/sys/kernel/debug/bkl/long", "0\n", "bkl/long cannot be emptied");
+    z->go = 1;
+    before = mem_free_kib();
+    if (syscall3(SYS_MADVISE, (long)base, (long)len, MADV_DONTNEED) != 0) {
+        fail("madvise(MADV_DONTNEED)");
+    }
+    check_zap_freed(before, mib, "madvise did not give back the frames of its range");
+    for (i = 0; i < pages; i += 64) {
+        const unsigned *p = (const unsigned *)(base + i * PAGE);
+
+        if (p[0] != 0 || p[PAGE / 4 - 1] != 0) {
+            fail("a page read what was written before MADV_DONTNEED");
+        }
+    }
+    for (i = 0; i < pages; i++) {
+        write_page((unsigned *)(base + i * PAGE), (unsigned)i);
+    }
+    before = mem_free_kib();
+    if (syscall2(SYS_MUNMAP, (long)base, (long)len) != 0) {
+        fail("munmap");
+    }
+    check_zap_freed(before, mib, "munmap did not give back the frames of its range");
+    z->stop = 1;
+    if (wait_status(pid) != 0) {
+        fail("the waiter");
+    }
+    zap_count(SYS_MADVISE, "madvise", mib);
+    zap_count(SYS_MUNMAP, "munmap", mib);
+    debug_write("/sys/kernel/debug/bkl/calls", "0\n", "bkl/calls cannot count every thread");
+    if (timed) {
+        zap_holds();
+    } else {
+        puts("MEMPROBE ZAP: the big lock's holds are not timed here: bkl/long not read");
+    }
+    print("MEMPROBE ZAP: the waiter's unames ");
+    print_num(z->calls);
+    print(", the longest ");
+    print_num(z->longest_us);
+    print(" us\n");
+    puts("MEMPROBE OK");
+    sys_exit(0);
+}
+
 #define SIGHUP 1
 #define EFAULT 14
 
@@ -484,9 +851,30 @@ void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
 
-/** The probe's entry, given the initial stack `sp`: `fresh`, `hog`, `total`
- * and `fail` by the first letters of the first positional argument, and
- * otherwise `memprobe MIB`, 64 MiB by default. */
+/** Run the mode `mode` names by its first letters, `fresh`, `hog`, `total`,
+ * `zap` or `fail`, none of which returns; return for any other word. */
+static void run_named(const char *mode)
+{
+    if (mode[0] == 'f' && mode[1] == 'r') {
+        run_fresh();
+    }
+    if (mode[0] == 'h') {
+        run_hog();
+    }
+    if (mode[0] == 't') {
+        run_total();
+    }
+    if (mode[0] == 'z') {
+        run_zap(probe_word(2) != 0 ? parse_mib(probe_word(2)) : 0);
+    }
+    if (mode[0] == 'f') {
+        run_fail();
+    }
+}
+
+/** The probe's entry, given the initial stack `sp`: a mode by the first
+ * positional argument (`run_named`), and otherwise `memprobe MIB`, 64 MiB
+ * by default. */
 void probe_main(unsigned long *sp)
 {
     const char *mode;
@@ -497,17 +885,8 @@ void probe_main(unsigned long *sp)
     probe_args((int)sp[0], (char **)(sp + 1));
     mode = probe_word(1);
     mib = mode != 0 ? parse_mib(mode) : 64;
-    if (mode != 0 && mode[0] == 'f' && mode[1] == 'r') {
-        run_fresh();
-    }
-    if (mode != 0 && mode[0] == 'h') {
-        run_hog();
-    }
-    if (mode != 0 && mode[0] == 't') {
-        run_total();
-    }
-    if (mode != 0 && mode[0] == 'f') {
-        run_fail();
+    if (mode != 0) {
+        run_named(mode);
     }
     if (mib == 0) {
         fail("a size in MiB");
