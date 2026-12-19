@@ -1,13 +1,16 @@
-.Dd December 16, 2026
+.Dd December 20, 2026
 .Dt TMPFS 5
 .Os
 .Sh NAME
 .Nm tmpfs
 .Nd a file system in memory
 .Sh DESCRIPTION
-A tmpfs keeps its files in memory: it has no device, nothing of it is
-written to a disk, and its files go when it is unmounted or the machine
-stops.
+A tmpfs keeps its files in memory: it has no device, and its files go
+when it is unmounted or the machine stops.
+While a swap area is on, the pages of its regular files may go to swap,
+unless it is mounted with
+.Ql noswap ,
+below; nothing else of it is written to a disk.
 It has every kind of node: regular files, directories, symbolic links,
 hard links, FIFOs, socket files and device nodes, as Linux's tmpfs has.
 .Pp
@@ -97,7 +100,8 @@ What does not fit fails with
 .It Ql noswap
 Keep the files' pages from a swap device.
 Without it a regular file's pages go to swap under memory pressure, as
-those of shared memory do.
+those of shared memory do
+.Pq Xr swapon 2 .
 A remount cannot add it, as on Linux.
 .It Ql inode64
 Changes nothing: inode numbers have 64 bits.
@@ -175,6 +179,7 @@ As root:
 .Xr memfd_create 2 ,
 .Xr mount 2 ,
 .Xr statfs 2 ,
+.Xr swapon 2 ,
 .Xr debugfs 5 ,
 .Xr proc 5 ,
 .Xr sysfs 5 ,
