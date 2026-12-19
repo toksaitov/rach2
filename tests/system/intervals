@@ -131,3 +131,5 @@ tests/musl/psimusl.c: the spinners and readers run for their row's seconds
 tests/musl/zswapmusl.c: the pool's counts are read every 50 ms
 tests/musl/zswapmusl.c: the emptied pool is looked at again every 100 ms
 tests/musl/zswapmusl.c: the pool's pages are counted again every 100 ms
+tests/musl/stallkillmusl.c: the streamer writes a MiB every 100 ms
+tests/musl/stallkillmusl.c: the rows read the machine every 100 ms
