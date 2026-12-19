@@ -18,6 +18,10 @@ The installed root, af6bf17e5, predates `nix/memory` (task 6590), and its kernel
 
 On 20 December `settings.sh` ran on the Linux reference with `nix/memory/reference.nix`, once with its partition labelled `swap` and once with a 256 MiB file of zeros on an ext2 volume at `/data/trial/6628`: each area came on at priority 10, every value read back, and it exited 0.
 
+## The writeback thread's holds
+
+Case 5 judges the big lock's holds in reclaim and swap, the rows of `mem_lock`. The card also asks for the longest hold of the writeback thread, which task 6626 bounds: `trial.sh run` drains `bkl/long`, the last 32 holds of 16 ms or more with their thread, every second through the run, keeps the records as `bkl-long.log` beside the run's, and adds the writeback thread's longest hold and the longest of any thread to the table.
+
 ## Results
 
 None yet: the trial waits for the list's last tasks and the manager's go.

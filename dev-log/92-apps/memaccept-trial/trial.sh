@@ -13,7 +13,10 @@
 #   show      the running kernel, its line, its sessions and slots, swap and
 #             mem_lock; the backlight and the volume to their lowest
 #   settings  the list's settings for this boot (settings.sh)
-#   run       the acceptance, all five cases (memaccept's accept.sh run)
+#   run       the acceptance, all five cases (memaccept's accept.sh run),
+#             with bkl/long drained every second on the machine; its last
+#             line gives the writeback thread's longest hold of the big lock
+#             of 16 ms or more, and the longest of any thread
 #   back      empty the menu and put the release's kernel in the candidate
 #   commit    on the release booted as the candidate: end Weston, commit,
 #             copy to the fallback, check both slots
@@ -155,7 +158,24 @@ run)
     owner
     out=$M/build/runs/memaccept-6628-$(date +%Y%m%dT%H%M%S)
     echo "$out" > "$T/out"
+    L "grep -q ' /sys/kernel/debug ' /proc/mounts || mount -t debugfs debugfs /sys/kernel/debug
+        echo 0 > /sys/kernel/debug/bkl/long && cd $D || exit 1
+        setsid nohup sh -c 'echo \$\$ > long.pid; while :; do cat /sys/kernel/debug/bkl/long; echo 0 > /sys/kernel/debug/bkl/long; sleep 1; done' \
+            > long.log 2>&1 < /dev/null &
+        sleep 2; kill -0 \$(cat long.pid)" || fail "bkl/long's drain did not start"
     sh tools/lenovo/memaccept/accept.sh run -k "$key" -o "$out" "$RACH2_MACHINE_ADDRESS"
+    rc=$?
+    L "kill \$(cat $D/long.pid); cat $D/long.log" > "$out/bkl-long.log" ||
+        echo "trial: bkl/long's records could not be fetched; they are in $D/long.log"
+    awk '$1 ~ /^[0-9]+$/ && NF >= 9 {
+            if ($7 == "writeback" && $2 > wb) wb = $2
+            if ($2 > m) { m = $2; c = $7 }
+        }
+        END {
+            printf "trial: bkl/long: the writeback thread'"'"'s longest hold %s; the longest of any, %s\n",
+                wb ? wb " us" : "none of 16 ms or more", m ? m " us by " c : "none of 16 ms or more"
+        }' "$out/bkl-long.log" | tee -a "$out/summary.txt"
+    exit $rc
     ;;
 after)
     [ -s "$T/out" ] || fail "no run's records named in $T/out"
