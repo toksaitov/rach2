@@ -47,3 +47,11 @@ sh $t login
 ```
 
 Start Steam from Games and take a picture with `sh $t shot FILE.png` every few seconds until the sign-in window shows. `journalctl -b _UID=1000` names the updater's stages: `Using update UI`, `Show window`, `Download Complete`, `Installing update`, `Update complete`. Close the sign-in window and start Steam again. Remove `~/.local/share/Steam` and `~/.steam` for another first start. Sign in to no account and accept no agreement.
+
+`headless.sh` starts a native game of an account's library on a machine, as root, without a screen: on labwc's headless output with Xwayland, drawn by the processor as a remote session's desktop is, with its sound in a null sink. It runs the command Steam runs for a game of the scout runtime, through the Steam Linux Runtime's container, or with `-a` has Steam start the game, and keeps the game's output, a picture every 15 s, the kernel's lines and Steam's log of the run, and the crash dumps it left. `-t` traces every call of the game's processes with strace and prints how each ended; `-s` starts the account's Steam on that desktop for the run when none runs. Its header gives the rest. For Portal 2, at most 120 s, under a trace:
+
+```sh
+sh -s -- -t ACCOUNT 620 /data/trial/portal2 120 'Portal 2/portal2.sh' -game portal2 -steam < nix/apps/steam/headless.sh
+```
+
+The game needs a Steam of the account to get past its start; a Steam in another session of the account serves, and is left as it is.
