@@ -896,6 +896,7 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
     h->time.encoded_ns = now_ns();
     if (own)
         rdp_qprate_coded(&h->rate, c->bitrate, out->qp, area, bytes, key, h->time.encoded_ns);
+    out->changed = (flags & RDP_ENCODE_REFINE) && !refine;
     out->keyframe = !!(h->packet[0]->flags & AV_PKT_FLAG_KEY);
     /* Bit 0 of code is the luma view and bit 1 the chroma view, as in LC. */
     out->lc = h->views == 1 || code == 3 ? 0 : (int)code;
