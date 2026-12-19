@@ -492,13 +492,19 @@ struct block_request {
  * for a caller that flushes once after several writes, and a request that
  * is only that flush, with no transfer. A device that is not write-through
  * ignores the first and never sees the second. */
-#define BLOCK_REQ_NOFLUSH 0x1u
-#define BLOCK_REQ_FLUSH   0x2u
+#define BLOCK_REQ_NOFLUSH  0x1u
+#define BLOCK_REQ_FLUSH    0x2u
 /* A request that moves no data: let the device forget `count` sectors at
  * `lba`, which then read as anything, or write zeroes over them, each on a
  * device whose `max_discard` or `max_zeroes` allows it (`block_discard`). */
-#define BLOCK_REQ_DISCARD 0x4u
-#define BLOCK_REQ_ZEROES  0x8u
+#define BLOCK_REQ_DISCARD  0x4u
+#define BLOCK_REQ_ZEROES   0x8u
+/* A write whose sectors need not outlive a power loss, swap's pages: it
+ * goes as with BLOCK_REQ_NOFLUSH, a fault-safe disk with `write_cached`
+ * writes it with that and sends no flush, and nobody owes a flush after it,
+ * as Linux's swap writes carry neither a preflush nor FUA. Only `transfer`
+ * reads it. */
+#define BLOCK_REQ_VOLATILE 0x10u
 
 /* A request of a device whose `max_sectors` is 0: one page. */
 #define BLOCK_REQ_SECTORS     8u
@@ -539,6 +545,8 @@ int block_request(block_device_t *device, int write, uint64_t lba, uint32_t coun
  * out of its cache, and the caller then owes a `block_flush` before anything
  * that must follow the write on the medium. A disk answering by polling, a
  * device that is not write-through and a read ignore it.
+ * `BLOCK_REQ_VOLATILE` is `BLOCK_REQ_NOFLUSH` for a write that owes no
+ * flush, which a fault-safe disk with `write_cached` honours too.
  */
 int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_t count,
                         void *buffer, uint32_t flags);
