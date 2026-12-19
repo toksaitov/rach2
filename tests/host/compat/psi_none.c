@@ -59,3 +59,9 @@ uint32_t psi_mem_full_avg10(void)
 /** Nothing to count. */
 void psi_tick(void)
 {}
+
+/** Nothing to follow. */
+void psi_sched_note(struct process *p)
+{
+    (void)p;
+}
