@@ -492,6 +492,13 @@ struct process {
      * 0, its own allocations, the requests a writeback needs, may take from
      * the reserve. */
     uint32_t reclaiming;
+    /* The depth of swapoff's reading back of an area's pages the thread is
+     * in (`swap_area_drain`): meanwhile its frames come from above the
+     * reserve, as an unprivileged process's do, and its reclaim chooses no
+     * victim, so that a swapoff with no room fails with ENOMEM and leaves
+     * the reserve to login and exit, as Linux's allocates without the
+     * reserves and fails with ENOMEM where a page cannot be had. */
+    uint32_t swapoff;
     /* A switch asked of the process while it runs, as Linux's
      * TIF_NEED_RESCHED: by an interrupt it could not take it in, being
      * inside a system call, a fault or klog, or deferring the tick's switch

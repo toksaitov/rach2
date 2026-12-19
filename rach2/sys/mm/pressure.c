@@ -347,9 +347,9 @@ size_t mem_wmark_high(void)
 int mem_may_take(int user_page)
 {
     (void)user_page;
-    if (in_interrupt() || !current_proc || proc_privileged(current_proc) ||
-        current_proc->reclaiming || (current_proc->mm && current_proc->mm->oom_victim) ||
-        current_proc->tg->exiting) {
+    if (in_interrupt() || !current_proc ||
+        (proc_privileged(current_proc) && !current_proc->swapoff) || current_proc->reclaiming ||
+        (current_proc->mm && current_proc->mm->oom_victim) || current_proc->tg->exiting) {
         return 1;
     }
     return frame_free_count() > mem_reserve_frames();
@@ -916,11 +916,12 @@ static int direct_reclaim(void)
 
 /** Whether the caller may take from the reserve without reclaiming first
  * while more than half of it is left: a process with privilege, as the
- * login and the kernel's helpers run, one that reclaims, and one on its way
- * out, as `mem_may_take` lets them take from it. */
+ * login and the kernel's helpers run, but not while it reads pages back for
+ * swapoff, one that reclaims, and one on its way out, as `mem_may_take`
+ * lets them take from it. */
 static int reserve_entitled(void)
 {
-    return (proc_privileged(current_proc) || current_proc->reclaiming ||
+    return ((proc_privileged(current_proc) && !current_proc->swapoff) || current_proc->reclaiming ||
             current_proc->tg->exiting || (current_proc->mm && current_proc->mm->oom_victim)) &&
            frame_free_count() > mem_reserve_frames() / 2u;
 }
@@ -928,13 +929,15 @@ static int reserve_entitled(void)
 /** Below the min watermark the caller reclaims for itself, and chooses a
  * victim when the stall has lasted (`direct_reclaim`); a victim whose pages
  * are still to come back is waited for instead (`mem_oom_kill_in`). A
- * caller the reserve is kept for only wakes kswapd while it lasts. */
+ * caller the reserve is kept for only wakes kswapd while it lasts, and
+ * swapoff's reading back chooses no victim: its shortage fails the swapoff
+ * (`process.h`, `swapoff`). */
 void mem_balance(void)
 {
     if (!mem_short() || !current_proc || reserve_entitled()) {
         return;
     }
-    if (direct_reclaim()) {
+    if (direct_reclaim() && !current_proc->swapoff) {
         balance_kill();
     }
 }
