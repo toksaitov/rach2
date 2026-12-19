@@ -778,8 +778,10 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     int taken = !bkl_held();
     uint64_t *scanned = is_kswapd ? &scanned_kswapd : &scanned_direct;
     unsigned long pflags;
+    const char *previous;
 
     psi_memstall_enter(&pflags);
+    previous = bkl_mem_scope(BKL_MEM_RECLAIM, is_kswapd ? "kswapd" : "direct");
     if (taken) {
         bkl_enter();
     }
@@ -822,6 +824,7 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     if (taken) {
         bkl_exit();
     }
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
     psi_memstall_leave(&pflags);
     return got;
 }

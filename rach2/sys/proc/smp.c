@@ -137,6 +137,12 @@ struct bkl_long_prof_slot {
 };
 static struct bkl_long_prof_slot bkl_long_prof[BKL_LONG_PROF_SLOTS];
 static uint32_t bkl_long_ticks, bkl_long_prof_lost;
+/* Set by a write of bkl/long: from then on the tick reads each processor's
+ * cycle count, and a take reads it again when the tick's is older than
+ * `bkl_stale_cycles`, 6 ms, so that a long hold's running time is bounded
+ * (`hold_run`). */
+static volatile int bkl_long_armed;
+static uint64_t bkl_stale_cycles;
 
 /* Each processor's first sample past 1, 2, 4, 8 and 16 s into its hold under
  * way, each with its age in cycles, 0 until taken, and the longest hold's,
@@ -672,13 +678,16 @@ static void bkl_mem_interval(struct bkl_mem_hold *m, uint64_t now)
         m->span = span;
         m->longest = m->active ? m->active : "outside";
     }
+    if (m->active) {
+        m->inside += span;
+    }
     m->since = now;
 }
 
 /** The cycles the processor ran in the hold of `held` cycles that ends now
  * on `cpu`, at most: `held` for a hold shorter than BKL_LONG_US or without
- * a cycle count, else the counter's cycles since the tick before the take,
- * if fewer. */
+ * a cycle count, else the counter's cycles since its last read before the
+ * take, if fewer. */
 static uint64_t hold_run(struct percpu *cpu, uint64_t held)
 {
     uint64_t cycles;
@@ -728,8 +737,8 @@ static void bkl_hold_end(struct percpu *cpu)
                 run = hold_run(cpu, held);
                 ran = 1;
             }
-            if (run > bkl_mem_max[kind].run) {
-                bkl_mem_max[kind].run = run;
+            if ((m->inside < run ? m->inside : run) > bkl_mem_max[kind].run) {
+                bkl_mem_max[kind].run = m->inside < run ? m->inside : run;
                 bkl_mem_max[kind].run_held = held;
                 bkl_mem_max[kind].run_site = m->last;
             }
@@ -1276,11 +1285,14 @@ void bkl_tick_hold(uintptr_t pc, uintptr_t fp)
     uint64_t now, gap, held;
     int c = arch_cpu_id();
 
-    cpu->run_ok = platform_pmu_cycles(&cpu->run_cycles, &cpu->run_epoch);
+    now = arch_cycles();
+    if (bkl_long_armed) {
+        cpu->run_ok = platform_pmu_cycles(&cpu->run_cycles, &cpu->run_epoch);
+        cpu->run_tsc = now;
+    }
     if (cpu->bkl_depth < 1) {
         return;
     }
-    now = arch_cycles();
     gap = now - cpu->bkl_tick_seen;
     if (gap > cpu->bkl_tick_gap) {
         cpu->bkl_tick_gap = gap;
@@ -1876,6 +1888,8 @@ int32_t smp_long_store(void *data, const char __user *buf, uint32_t len)
     k_memset(bkl_long_valid, 0, sizeof(bkl_long_valid));
     k_memset(bkl_long_prof, 0, sizeof(bkl_long_prof));
     bkl_long_ticks = bkl_long_prof_lost = 0;
+    bkl_stale_cycles = tick_div64(platform_cpu_hz() * 6u, 1000u, NULL);
+    bkl_long_armed = 1;
     kirq_restore(flags);
     return (int32_t)len;
 }
@@ -2022,10 +2036,15 @@ static void bkl_mark_hold(struct percpu *cpu)
         m->longest = NULL;
         m->since = cpu->bkl_since;
         m->span = 0;
+        m->inside = 0;
     }
     cpu->bkl_steal_ns = arch_cpu_steal_ns(arch_cpu_id());
     cpu->bkl_tick_seen = cpu->bkl_since;
     cpu->bkl_tick_gap = 0;
+    if (bkl_long_armed && cpu->bkl_since - cpu->run_tsc > bkl_stale_cycles) {
+        cpu->run_ok = platform_pmu_cycles(&cpu->run_cycles, &cpu->run_epoch);
+        cpu->run_tsc = arch_cycles();
+    }
     cpu->bkl_run_cycles = cpu->run_cycles;
     cpu->bkl_run_epoch = cpu->run_epoch;
     cpu->bkl_run_ok = cpu->run_ok;
