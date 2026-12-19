@@ -51,6 +51,15 @@ trusted file 0755:0:0 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
 sentinel /sbin/init 0755:0:0
 init test/memory-pressure
 
+# The stall load runs its workers and SSH listener from a private test image.
+manifest stall-load
+trusted file 0755:0:0 /sbin/init build/utils/sbin/test/stall-load
+trusted file 0755:0:0 /bin/stall-load-init tests/kvm/stall-load-init.sh
+trusted file 0755:0:0 /bin/stall-load build/utils/sbin/test/stall-load
+trusted file 0755:0:0 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
+sentinel /sbin/init 0755:0:0
+init test/stall-load
+
 # The cgroup2 fixture runs its check as process 1 and nothing else.
 manifest cgroup2-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/test/cgroup2-guest
