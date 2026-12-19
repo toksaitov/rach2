@@ -41,6 +41,7 @@
 #include "../mm/mempolicy.h"
 #include "../mm/pagecache.h"
 #include "../mm/pressure.h"
+#include "../mm/rmap.h"
 #include "bcache.h"
 #include "dcache.h"
 #include "ext2.h"
@@ -5135,7 +5136,11 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * Cached counts alone. HeapPages and HeapUsed are the kernel heap's pages
  * and the bytes in use inside it, for a test that makes and frees objects and
  * requires the heap back where it started. RcuPending counts queued
- * callbacks that have yet to return. LowTotal and LowFree are the window's
+ * callbacks that have yet to return. RmapRecords counts the reverse map's
+ * records, one for each user entry that maps a counted frame, RmapLost the
+ * mappings since boot that no record could be had for, and RmapStale the
+ * records a walk found naming another frame, which a missed change of an
+ * entry would leave (mm/rmap.h). LowTotal and LowFree are the window's
  * frames, the memory below HARD_MEMORY_LIMIT that a device can be given and
  * `alloc_kernel_frame` takes from, under Linux's names for its low memory: a
  * test watches LowFree for the pool whose end makes a driver's allocation
@@ -5162,9 +5167,11 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     uint32_t heap_pages = 0;
     size_t heap_bytes = 0;
     struct lru_counts lru;
+    struct rmap_counts rmap;
 
     kheap_stats(&heap_pages, &heap_bytes);
     lru_counts(&lru);
+    rmap_counts(&rmap);
 
     ap_str(t, "MemTotal:       ");
     ap_frames_as_kb(t, total);
@@ -5199,6 +5206,12 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_str(t, "\n");
     ap_str(t, "RcuPending:     ");
     ap_u32(t, rcu_pending);
+    ap_str(t, "\nRmapRecords:    ");
+    ap_ulong(t, (unsigned long)rmap.records);
+    ap_str(t, "\nRmapLost:       ");
+    ap_u64(t, rmap.lost);
+    ap_str(t, "\nRmapStale:      ");
+    ap_u64(t, rmap.stale);
     ap_str(t, "\n");
     ap_str(t, "LowTotal:       ");
     ap_frames_as_kb(t, low_total);
