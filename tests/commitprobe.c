@@ -236,17 +236,19 @@ static long sysctl_get(const char *path)
 /** Write `v` to the /proc/sys file `path`: the write's result. */
 static long sysctl_put(const char *path, long v)
 {
-    char buf[25];
-    char *s = decimal(buf, v);
+    char buf[24], line[25];
+    const char *s = decimal(buf, v);
     long fd = syscall3(SYS_OPEN, (long)path, O_WRONLY, 0);
-    long rc;
+    long n, rc;
 
     if (fd < 0) {
         return fd;
     }
-    buf[23] = '\n';
-    buf[24] = '\0';
-    rc = syscall3(SYS_WRITE, fd, (long)s, length(s));
+    for (n = 0; s[n] != '\0'; n++) {
+        line[n] = s[n];
+    }
+    line[n++] = '\n';
+    rc = syscall3(SYS_WRITE, fd, (long)line, n);
     syscall1(SYS_CLOSE, fd);
     return rc;
 }
@@ -315,17 +317,14 @@ static long deep(int depth)
 static long fork_charge(long addr, long pages, long *charge, long *cow)
 {
     long before = committed();
-    long fds[2];
-    int pipefd[2];
+    int fds[2];
     long seen[2] = {-1, -1};
     long pid;
     int status = 0;
 
-    if (syscall1(SYS_PIPE, (long)pipefd) != 0) {
+    if (syscall1(SYS_PIPE, (long)fds) != 0) {
         return -1;
     }
-    fds[0] = pipefd[0];
-    fds[1] = pipefd[1];
     pid = syscall0(SYS_FORK);
     if (pid == 0) {
         seen[0] = committed();
