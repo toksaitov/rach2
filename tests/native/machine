@@ -39,6 +39,7 @@ musl/audioclientsmusl rach2.audio.loopback on the boot line, and QEMU's recordin
 musl/clockloadmusl the emulator stopped by the host and the clocks compared with its time
 musl/creddisk three boots of one disk image after _exit
 musl/ip6optmusl fixed UDP ports, and a group joined and sent to on the card, eth0, of a machine of its own
+musl/swapmusl a disposable disk prepared by mkswap and a second with an ext2 volume, and a machine of 128 MiB that its fill takes past memory
 musl/keygennoent a processor without RDSEED and RDRAND, by QEMU's -cpu qemu64
 musl/wakemusl a measure run by hand beside Linux booted in the same QEMU, whose figures are compared, not judged
 musl/mutexmusl a measure run by hand beside Linux booted in the same QEMU, whose figures are compared, not judged
