@@ -414,9 +414,13 @@ void mem_frames_ran_out(void)
 /** A process that is reclaiming may take from the reserve, since the
  * writeback a reclaim starts needs requests, and so may one on its way out,
  * whose exit gives its memory back, as Linux lets an exiting task reach the
- * reserves (oom_reserves_allowed). A privileged process takes user pages
- * from the first half alone, so that a runaway that root started stops
- * above the quarter where TCP drops a SYN and a login still gets in. */
+ * reserves (oom_reserves_allowed). A privileged process takes the user
+ * pages of its faults from user mode from the first half alone: a runaway
+ * that root started grows by such faults, which wait for reclaim when
+ * refused (`mem_oom_fault`), and so stops above the quarter where TCP drops
+ * a SYN. The pages a system call takes, exec's and the file cache's among
+ * them, which fail at once when refused, come from all of it, so that a
+ * login still starts its shell beside such a runaway. */
 int mem_may_take(int user_page)
 {
     if (in_interrupt() || !current_proc || current_proc->reclaiming ||
@@ -424,7 +428,8 @@ int mem_may_take(int user_page)
         return 1;
     }
     if (proc_privileged(current_proc) && !current_proc->swapoff) {
-        return !user_page || frame_free_count() > mem_reserve_frames() / 2u;
+        return !user_page || !current_proc->in_fault ||
+               frame_free_count() > mem_reserve_frames() / 2u;
     }
     return frame_free_count() > mem_reserve_frames();
 }

@@ -77,7 +77,8 @@ Pages are filled on demand and evicted under memory pressure.
 A frame reserve, a thirty-second of memory up to 64 MiB, is kept for root's login so
 that a machine short of memory can still be entered.
 A process that is not privileged is refused a frame of it, and a
-privileged one a page of its own memory from the second half.
+privileged one, in the second half, a page that a fault of its own
+program asks for.
 The TCP listener takes an incoming SYN from the first three quarters of the
 reserve, so that a login can reach its server, and drops one when the
 free-frame count is at or below a quarter of the reserve, for the peer to
