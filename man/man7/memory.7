@@ -48,6 +48,15 @@ written goes back to the file first; while a swap area is on, it also writes
 private anonymous pages to swap, which the next access reads back, as
 .Xr swapon 2
 describes, and waits for those writes before it ends a process.
+It also ends one, the same way, when memory's full pressure over ten
+seconds, as
+.Pa /proc/pressure/memory
+counts it for the processor that stalls, has stood at 50% or more for 20
+seconds while free memory stayed under the low watermark and the pages
+read back were of the working set, as systemd-oomd ends a unit with
+Fedora's limit.
+The kernel log names each process ended, with the reason: stall, no
+progress, out of memory or memory.max.
 .Dv RLIMIT_AS
 bounds the bytes covered by the regions; see
 .Xr limits 7 .
