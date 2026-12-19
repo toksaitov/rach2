@@ -1,20 +1,18 @@
 #!/bin/sh
 # Prepare the stall suite's machine: its data disk, its SSH listener and echo
 # service running from that disk, debugfs and the kernel's tracing; then run
-# the load. The scenario reads the status line and stops the machine.
+# the load. The scenario reads the status line, stops the peer and then the
+# machine, so the listener and the echo service run until the machine stops.
 
 set -eu
 export PATH=/bin:/sbin
 server=
-echo=
 swap=
 
 finish()
 {
     rc=$?
     trap - EXIT
-    [ -z "$server" ] || kill "$server" || :
-    [ -z "$echo" ] || kill "$echo" || :
     [ -z "$swap" ] || busybox swapoff "$swap" || rc=1
     echo "stall-load: status $rc"
     busybox sync || :
@@ -56,7 +54,6 @@ echo -1000 > /proc/self/oom_score_adj
     -P /tmp/stall-server &
 server=$!
 /data/busybox inetd -f /etc/inetd.conf &
-echo=$!
 while [ ! -f /tmp/stall-server ]; do
     kill -0 "$server"
     busybox sleep 1
