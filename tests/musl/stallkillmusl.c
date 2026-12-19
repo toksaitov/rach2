@@ -34,6 +34,9 @@
  *
  * Every 5 seconds of each row it prints free memory, swap in use, the
  * machine's memory pressure and the working set read back, for the record.
+ * The check turns zswap off while it runs and back on after, when it was
+ * on, so that the pages reclaim swaps go to the area, as the rows count
+ * them, and not to the pool of compressed pages, which keeps them in memory.
  * It prints STALLKILLMUSL OK and exits 0 when every check held, or
  * STALLKILLMUSL FAIL with the reason of each that failed and exits 1. Run it
  * as root on a machine of 128 MiB and two processors with no other area on,
@@ -68,6 +71,7 @@
 #define STALL_LAST     40.0 /* its most */
 #define STALL_WAIT     120  /* seconds the stall row waits for its victim */
 #define LOG_BYTES      (128 * 1024)
+#define ZSWAP_ENABLED  "/sys/module/zswap/parameters/enabled"
 
 /* The failed checks. */
 static int failures;
@@ -136,6 +140,44 @@ static int set_adj(int v)
     }
     rc = fprintf(fp, "%d\n", v) > 0 ? 0 : -1;
     return fclose(fp) == 0 ? rc : -1;
+}
+
+/** Write `text` to the file `path`; 0 or -1 with errno set. */
+static int put(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY);
+    ssize_t n;
+
+    if (fd < 0) {
+        return -1;
+    }
+    n = write(fd, text, strlen(text));
+    close(fd);
+    return n == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+/** Turn zswap off: 1 when it was on and is now off, 0 when it was off or
+ * the kernel has none, -1, with the failure recorded, when it stays on. */
+static int zswap_off(void)
+{
+    char text[8] = "";
+    int fd = open(ZSWAP_ENABLED, O_RDONLY);
+
+    if (fd < 0) {
+        return 0;
+    }
+    if (read(fd, text, sizeof(text) - 1) < 0) {
+        text[0] = '\0';
+    }
+    close(fd);
+    if (text[0] != 'Y') {
+        return 0;
+    }
+    if (put(ZSWAP_ENABLED, "N") != 0) {
+        fail("turn zswap off");
+        return -1;
+    }
+    return 1;
 }
 
 /** Print the machine's figures at `t` seconds into the row `row`. */
@@ -447,6 +489,7 @@ static void row_stall(long long avail_kib)
 int main(int argc, char **argv)
 {
     long long total, avail;
+    int zswap;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc != 2) {
@@ -456,8 +499,12 @@ int main(int argc, char **argv)
     if (set_adj(-1000) != 0 || mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
         fail("protect the checker");
     }
+    zswap = zswap_off();
     if (swapon(argv[1], 0) != 0) {
         printf("stallkillmusl: fail: swapon %s: %s\n", argv[1], strerror(errno));
+        if (zswap > 0) {
+            (void)put(ZSWAP_ENABLED, "Y");
+        }
         printf("STALLKILLMUSL FAIL\n");
         return 1;
     }
@@ -473,6 +520,9 @@ int main(int argc, char **argv)
     if (swapoff(argv[1]) != 0) {
         printf("stallkillmusl: fail: swapoff: %s\n", strerror(errno));
         failures++;
+    }
+    if (zswap > 0 && put(ZSWAP_ENABLED, "Y") != 0) {
+        fail("turn zswap on again");
     }
     printf(failures ? "STALLKILLMUSL FAIL\n" : "STALLKILLMUSL OK\n");
     return failures ? 1 : 0;
