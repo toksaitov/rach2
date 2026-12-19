@@ -8,6 +8,7 @@
  */
 
 #include "exits.h"
+#include "fpu.h"
 #include "kcpu.h"
 #include "kvmclock.h"
 
@@ -363,6 +364,21 @@ int arch_random(uint32_t *out, int seed)
     }
     *out = v;
     return 1;
+}
+
+/* Leaf 1's ECX bit for the AES instructions. */
+#define CPUID1_ECX_AES (1u << 25)
+
+int arch_aes_ni(void)
+{
+    uint32_t max = 0, a, b, c = 0, d;
+
+    kcpu_id(0, &max, &b, &c, &d);
+    c = 0;
+    if (max >= 1) {
+        kcpu_id(1, &a, &b, &c, &d);
+    }
+    return (c & CPUID1_ECX_AES) && fpu_has_sse() && !kcmdline_has("rach2.noaesni");
 }
 
 /* Whether the processor has CLFLUSH (CPUID leaf 1, EDX bit 19), -1 until
