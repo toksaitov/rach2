@@ -8,6 +8,8 @@
 #   windows             each mapped top-level window: id, x, y, width, height
 #                       and title
 #   move X Y            put the pointer at X, Y of the screen
+#   rel DX DY [N]       move the pointer by DX, DY, N times, 1 unless given,
+#                       as a mouse does, for a game that reads its motion
 #   click X Y [BUTTON]  move there and press and release BUTTON, 1 unless given
 #   double X Y          move there and click button 1 twice
 #   key SPEC...         press each SPEC in turn: a keysym name such as Return,
@@ -81,6 +83,8 @@ xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int,
 xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
 xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                       ctypes.c_ulong]
+xtst.XTestFakeRelativeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                              ctypes.c_ulong]
 
 
 class XWindowAttributes(ctypes.Structure):
@@ -208,6 +212,10 @@ def run(words):
             windows()
         elif command == "move" and len(args) == 2:
             move(int(args[0]), int(args[1]))
+        elif command == "rel" and len(args) in (2, 3):
+            for _ in range(int(args[2]) if len(args) == 3 else 1):
+                xtst.XTestFakeRelativeMotionEvent(display, int(args[0]), int(args[1]), 0)
+                flush()
         elif command == "click" and len(args) in (2, 3):
             move(int(args[0]), int(args[1]))
             click(int(args[2]) if len(args) == 3 else 1)
