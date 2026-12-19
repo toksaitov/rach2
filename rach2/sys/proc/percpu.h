@@ -110,7 +110,7 @@ struct percpu {
     uint64_t idle_cycles;               /* cycle count as its last idle wait began */
     uint64_t idle_end_cycles;           /* and as its halt ended */
     int64_t tick_late_ns;               /* average delay of its tick's interrupt, ns */
-    struct bkl_mem_hold bkl_mem[2];     /* reclaim and swap intervals in this hold */
+    struct bkl_mem_hold bkl_mem[3];     /* intervals of each BKL_MEM_ kind in this hold */
     uint64_t bkl_steal_ns;              /* the host's steal time at the take, ns */
     uint64_t bkl_tick_seen;             /* cycle count at the take or the hold's last tick */
     uint64_t bkl_tick_gap;              /* the hold's longest cycles between those */

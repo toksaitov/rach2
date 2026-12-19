@@ -159,8 +159,13 @@ void bkl_note_entry(uint32_t vector, int32_t nr, int locked);
  * time is zero without a calibrated invariant TSC. */
 void smp_hold_stats(uint64_t *max_us, uint32_t *vector, int32_t *nr);
 
+/* The kinds of memory work whose holds of the big lock are measured:
+ * reclaim, swap, and memory.high's reclaim for a group, which is reclaim
+ * too and is also measured apart. */
 #define BKL_MEM_RECLAIM 0
 #define BKL_MEM_SWAP    1
+#define BKL_MEM_HIGH    2
+#define BKL_MEM_KINDS   3
 
 /** Set the running thread's reclaim or swap scope, named by a static
  * string or NULL. Returns the previous scope, which the caller restores.
