@@ -96,7 +96,7 @@ static int32_t bkl_hold_nr = -1;     /* its entry's system call, -1 or BKL_NR_* 
 /* The completed holds overlapping reclaim or swap work, under the big
  * lock. Each duration includes the entire uninterrupted hold. */
 static struct {
-    uint64_t holds, cycles, span, steal_ns, gap, run, run_held, run_spin, spin;
+    uint64_t holds, cycles, span, steal_ns, gap, run, run_held, run_spin, spin, over;
     const char *site, *longest, *run_site, *run_from;
     uint32_t vector;
     int32_t nr;
@@ -737,6 +737,9 @@ static void bkl_hold_end(struct percpu *cpu)
                 run = hold_run(cpu, held);
                 ran = 1;
             }
+            if (timer_cycles_us(m->inside < run ? m->inside : run) >= BKL_LONG_US) {
+                bkl_mem_max[kind].over++;
+            }
             if ((m->inside < run ? m->inside : run) > bkl_mem_max[kind].run) {
                 bkl_mem_max[kind].run = m->inside < run ? m->inside : run;
                 bkl_mem_max[kind].run_held = held;
@@ -1057,6 +1060,7 @@ void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
     stats->run_from = bkl_mem_max[kind].run_from;
     stats->run_spin_us = timer_cycles_us(bkl_mem_max[kind].run_spin);
     stats->spin_us = timer_cycles_us(bkl_mem_max[kind].spin);
+    stats->over = bkl_mem_max[kind].over;
     stats->vector = bkl_mem_max[kind].vector;
     stats->nr = stats->holds ? bkl_mem_max[kind].nr : -1;
 }
