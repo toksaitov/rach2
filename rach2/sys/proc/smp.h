@@ -175,8 +175,11 @@ void bkl_mem_break(void);
 
 struct bkl_mem_stats {
     uint64_t holds, max_us, span_us;
-    uint64_t steal_us; /* the host's steal time in the longest hold */
-    uint64_t gap_us;   /* its longest stretch without a tick */
+    uint64_t steal_us;    /* the host's steal time in the longest hold */
+    uint64_t gap_us;      /* its longest stretch without a tick */
+    uint64_t run_us;      /* the longest hold's time the processor ran, at most */
+    uint64_t run_held_us; /* that hold's whole length */
+    const char *run_site; /* and its last named site */
     const char *site, *longest;
     uint32_t vector;
     int32_t nr;
@@ -186,8 +189,9 @@ struct bkl_mem_stats {
  * overlapping work of `kind`, the last named site, the longest interval's
  * site and duration in that hold, the host's steal time in it and its
  * longest stretch without a tick, and the vector and system call of the
- * entry. The caller holds the big lock. Times are zero without a clock
- * calibrated for cycle measurements. */
+ * entry; and the hold in which the processor ran longest, by the bound of
+ * `bkl_tick_hold`, with its length and site. The caller holds the big lock.
+ * Times are zero without a clock calibrated for cycle measurements. */
 void bkl_mem_stats(int kind, struct bkl_mem_stats *stats);
 
 /* The keys of the holds by entry (`smp_entry_hold`): a system call's number
@@ -300,9 +304,12 @@ void bkl_profile_sample(uintptr_t pc, uintptr_t fp);
  * the hold's take or its last tick, the longest of which shows a hold that
  * ran with interrupts off or whose processor the host did not run, and,
  * for a hold of 16 ms or more, keep the sample in bkl/long's ring and
- * count it in the long holds' profile. Nothing when this processor holds no
- * big lock. The tick calls it before it takes the lock, for any kernel-mode
- * frame but an idle halt. Interrupts are off. */
+ * count it in the long holds' profile. Also read the processor's cycle
+ * count (`platform_pmu_cycles`), which the next take keeps: the cycles from
+ * it to the end of a hold of 16 ms or more bound the time the processor ran
+ * in that hold, whatever the host did, as cycles at the TSC's rate. The
+ * tick calls it on every tick, before it takes the lock. Interrupts are
+ * off. */
 void bkl_tick_hold(uintptr_t pc, uintptr_t fp);
 
 /** Write the call counts as debugfs's `bkl/calls` shows them, as far as `cap`

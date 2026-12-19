@@ -222,6 +222,18 @@ void platform_pmu_disable(void);
  */
 int platform_pmu_overflow(int *due);
 
+/**
+ * The unhalted core cycles this processor has run since its counter was
+ * last armed, into `*cycles`, and the arming's number into `*epoch`; 1, or
+ * 0 while no counter runs. A count is comparable only with one of the same
+ * epoch. Under a hypervisor whose counters count the guest alone, as KVM's
+ * do, the cycles stand still while the host runs something else, so that
+ * a stretch of time with few cycles is one the processor did not run. A
+ * load's cycles past its overflow, before the NMI loads it again, are lost.
+ * Any context but the NMI; interrupts are off.
+ */
+int platform_pmu_cycles(uint64_t *cycles, uint32_t *epoch);
+
 /** In the NMI handler, after the callback of an overflow that
  * `platform_pmu_overflow` took has run: on AMD, open the window for a late
  * NMI (`platform_pmu_late`) from now. */

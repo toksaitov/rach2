@@ -96,8 +96,8 @@ static int32_t bkl_hold_nr = -1;     /* its entry's system call, -1 or BKL_NR_* 
 /* The completed holds overlapping reclaim or swap work, under the big
  * lock. Each duration includes the entire uninterrupted hold. */
 static struct {
-    uint64_t holds, cycles, span, steal_ns, gap;
-    const char *site, *longest;
+    uint64_t holds, cycles, span, steal_ns, gap, run, run_held;
+    const char *site, *longest, *run_site;
     uint32_t vector;
     int32_t nr;
 } bkl_mem_max[2];
@@ -675,6 +675,24 @@ static void bkl_mem_interval(struct bkl_mem_hold *m, uint64_t now)
     m->since = now;
 }
 
+/** The cycles the processor ran in the hold of `held` cycles that ends now
+ * on `cpu`, at most: `held` for a hold shorter than BKL_LONG_US or without
+ * a cycle count, else the counter's cycles since the tick before the take,
+ * if fewer. */
+static uint64_t hold_run(struct percpu *cpu, uint64_t held)
+{
+    uint64_t cycles;
+    uint32_t epoch;
+
+    if (!cpu->bkl_run_ok || timer_cycles_us(held) < BKL_LONG_US ||
+        !platform_pmu_cycles(&cycles, &epoch) || epoch != cpu->bkl_run_epoch ||
+        cycles < cpu->bkl_run_cycles) {
+        return held;
+    }
+    cycles -= cpu->bkl_run_cycles;
+    return cycles < held ? cycles : held;
+}
+
 /** Count the hold that ends now on `cpu`, which still holds the lock, under
  * its entry and against the longest. The first hold to end, the boot
  * processor's start-up, which nobody waits on, is left out. A take after an
@@ -683,8 +701,9 @@ static void bkl_hold_end(struct percpu *cpu)
 {
     uint64_t now = arch_cycles(), held = now - cpu->bkl_since, waited;
     int c = arch_cpu_id();
-    int key = hold_key(cpu), ioctl, kind;
+    int key = hold_key(cpu), ioctl, kind, ran = 0;
     int32_t nr = cpu->bkl_nr;
+    uint64_t run = 0;
 
     bkl_recent[bkl_releases % BKL_WAIT_HOLDS].cycles = held;
     bkl_recent[bkl_releases % BKL_WAIT_HOLDS].vector = cpu->bkl_vector;
@@ -705,6 +724,15 @@ static void bkl_hold_end(struct percpu *cpu)
 
             bkl_mem_interval(m, now);
             bkl_mem_max[kind].holds++;
+            if (!ran) {
+                run = hold_run(cpu, held);
+                ran = 1;
+            }
+            if (run > bkl_mem_max[kind].run) {
+                bkl_mem_max[kind].run = run;
+                bkl_mem_max[kind].run_held = held;
+                bkl_mem_max[kind].run_site = m->last;
+            }
             if (held > bkl_mem_max[kind].cycles) {
                 uint64_t gap = now - cpu->bkl_tick_seen;
 
@@ -958,6 +986,9 @@ void bkl_mem_stats(int kind, struct bkl_mem_stats *stats)
     stats->span_us = timer_cycles_us(bkl_mem_max[kind].span);
     stats->steal_us = tick_div64(bkl_mem_max[kind].steal_ns, 1000u, NULL);
     stats->gap_us = timer_cycles_us(bkl_mem_max[kind].gap);
+    stats->run_us = timer_cycles_us(bkl_mem_max[kind].run);
+    stats->run_held_us = timer_cycles_us(bkl_mem_max[kind].run_held);
+    stats->run_site = bkl_mem_max[kind].run_site;
     stats->vector = bkl_mem_max[kind].vector;
     stats->nr = stats->holds ? bkl_mem_max[kind].nr : -1;
 }
@@ -1245,6 +1276,7 @@ void bkl_tick_hold(uintptr_t pc, uintptr_t fp)
     uint64_t now, gap, held;
     int c = arch_cpu_id();
 
+    cpu->run_ok = platform_pmu_cycles(&cpu->run_cycles, &cpu->run_epoch);
     if (cpu->bkl_depth < 1) {
         return;
     }
@@ -1994,6 +2026,9 @@ static void bkl_mark_hold(struct percpu *cpu)
     cpu->bkl_steal_ns = arch_cpu_steal_ns(arch_cpu_id());
     cpu->bkl_tick_seen = cpu->bkl_since;
     cpu->bkl_tick_gap = 0;
+    cpu->bkl_run_cycles = cpu->run_cycles;
+    cpu->bkl_run_epoch = cpu->run_epoch;
+    cpu->bkl_run_ok = cpu->run_ok;
     cpu->bkl_vector = 0;
     cpu->bkl_nr = -1;
     cpu->bkl_ioctl = 0;
