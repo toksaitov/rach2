@@ -12,7 +12,9 @@ firmware does, with 8 GiB of memory.
 
 tools/flow/release.sh then runs on it, as nix/boot/release_check.py --real
 runs it, with what a release builds: `make machine` with every agent and app,
-and the NixOS system of the modules that tools/flow/machines names.
+and the NixOS system of the modules that tools/flow/machines names, without
+those of nix/apps, whose 30 GiB of programs the install only copies. QEMU
+makes holes of the blocks of zeros the machine writes.
 
 * Round 0 installs the system before the memory list, those modules with
   neither swap nor zswap, as the Lenovo has a system without swap now. On it the
@@ -24,8 +26,8 @@ and the NixOS system of the modules that tools/flow/machines names.
   as on no other machine but the Lenovo they can pass: recovery, the transfer,
   `rach2-install --slots`, `bootctl kernel`, `rach2-install --console term
   --i915 --zone --root-key --update`, the trial of the GNU root, its commit
-  and record, then the system of the modules as they are, its trial, native
-  cases, workloads, commit and reboot, and the collection.
+  and record, then the system of the modules, its trial, native cases,
+  workloads but `apps`, commit and reboot, and the collection.
 * Round 2 is the same install again, over the system round 1 installed.
 
 After each round the list must read back the same; entries 3 to 7 must have
@@ -43,10 +45,14 @@ step `system` comes, whose native cases need a peer this computer has.
 
 Usage: python3 -I dev-log/92-apps/lenovo-swap/install.py [--keep] [--patient]
 
-Needs what release_check.py --real needs, KVM, about 70 GB free under TMPDIR,
-and OVMF in /usr/share/OVMF. It prints a line `rehearse: ...` for each step and
-`rehearse: result: pass` or `rehearse: result: fail: WHY` last, keeping its
-directory on a failure, or always with --keep.
+Needs what release_check.py --real needs, KVM, and OVMF in /usr/share/OVMF.
+It writes some 24 GiB under TMPDIR, the 16 GiB of the GNU root among them: it
+starts only with that much free above the testing host's critical mark and
+MARGIN, and cuts the machine's power once the free space falls to the mark and
+MARGIN. It prints a line `rehearse: ...` for each step and `rehearse: result:
+pass` or `rehearse: result: fail: WHY` last. Its directory goes on a pass; on a
+failure it keeps only the files under 16 MiB, its logs and records. With
+--keep it keeps all of it.
 """
 
 import hashlib
@@ -58,6 +64,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -103,20 +110,97 @@ OWNER, OWNER_ID = "owner", 1000
 KEPT = "home/%s var/lib/tailscale var/lib/rdp" % OWNER
 SUMS = "cd / && find %s -type f -print0 | xargs -0 sha256sum | LC_ALL=C sort -k 2" % KEPT
 
+# The programs of nix/apps, which the rehearsal's system leaves out with their
+# modules and the check `apps` that runs them: 30 of the closure's 37 GiB, and
+# no part of the install.
+APP_PROGRAMS = set("blender chatgpt claude-desktop clion code idea libreoffice prismlauncher "
+                   "rach2-game rider slack steam telegram-desktop unityhub vlc with-java25 "
+                   "with-java8".split())
+
 # The system before the memory list: the same modules without swap, and so
 # without zswap, which NixOS refuses with no swap area.
 BEFORE = """# The Lenovo's system before the memory list: no swap area and no zswap.
 { lib, ... }:
 {
+  imports = [ %s/lenovo.nix ];
   swapDevices = lib.mkForce [ ];
   boot.zswap.enable = lib.mkForce false;
 }
 """
 
+# The testing host's disk is critical under 10% free or 40 GiB, as
+# tools/flow/status.sh says; the rehearsal stops 8 GiB above that, and starts
+# only with room for the 24 GiB it writes on top.
+MARGIN = 8 << 30
+NEED = 24 << 30
+
 
 def say(text):
     """Print a line of the rehearsal's progress."""
     print("rehearse: " + text, flush=True)
+
+
+def lenovo_module():
+    """Return nix/system/lenovo.nix without the modules of nix/apps, its other
+    imports by their paths in this tree, since the build copies the module
+    alone to the store."""
+    with open(os.path.join(REPO, "nix/system/lenovo.nix"), encoding="ascii") as f:
+        lines = [l for l in f.read().splitlines() if "../apps/" not in l]
+    text = "\n".join(lines).replace("../", os.path.join(REPO, "nix") + "/")
+    return "# nix/system/lenovo.nix without nix/apps, for install.py.\n" + text + "\n"
+
+
+def small_select(select):
+    """Return the lines of tools/flow/machines that select the new system,
+    `select`, for the system without nix/apps: its modules owner.nix, and
+    lenovo.nix's copy as the module of each kind, its programs and checks
+    without the apps'."""
+    out = []
+    for line in select.splitlines():
+        words = line.split()
+        if words[1] == "system-modules":
+            words = [w for w in words if w != "nix/system/lenovo.nix"]
+        elif words[1] == "system-programs":
+            words = [w for w in words if w not in APP_PROGRAMS]
+        elif words[1] == "system-checks":
+            words = [w for w in words if w != "apps"]
+        out.append(" ".join(words))
+    return "\n".join(out)
+
+
+def free(path):
+    """Return the bytes free on the file system of `path` and the floor of the
+    testing host's critical mark plus MARGIN."""
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize, max(st.f_blocks * st.f_frsize // 10, 40 << 30) + MARGIN
+
+
+class Guard(threading.Thread):
+    """Cut the machine's power once the disk of `top` falls to the floor, so
+    that the release fails at once; `tripped` then says why."""
+
+    def __init__(self, top, release):
+        super().__init__(daemon=True)
+        self.top, self.release, self.tripped = top, release, None
+        self.done = threading.Event()
+
+    def run(self):
+        while not self.done.wait(30):
+            have, floor = free(self.top)
+            if have < floor:
+                self.tripped = "the disk fell to %d GiB free, under %d" % (have >> 30, floor >> 30)
+                self.release.m.cut()
+                return
+
+
+def shed(top):
+    """Remove from TOP every file of 16 MiB or more, the disk and the builds,
+    and keep the logs and records."""
+    for d, _, files in os.walk(top):
+        for f in files:
+            p = os.path.join(d, f)
+            if not os.path.islink(p) and os.path.getsize(p) >= 16 * MIB:
+                os.remove(p)
 
 
 def made_home(top):
@@ -348,7 +432,9 @@ class LenovoMachine(rc.RealMachine):
                 "-device", "usb-kbd", "-device", "usb-tablet",
                 "-audiodev", "none,id=silent", "-device", "intel-hda",
                 "-device", "hda-duplex,audiodev=silent",
-                "-drive", "file=%s,format=raw,if=none,id=disk" % self.disk,
+                # Blocks of zeros the machine writes become holes in the file.
+                "-drive", "file=%s,format=raw,if=none,id=disk,discard=unmap,detect-zeroes=unmap"
+                % self.disk,
                 "-device", "ide-hd,drive=disk,serial=" + rc.SERIAL,
                 "-netdev", "user,id=net,hostfwd=tcp:127.0.0.1:%d-:22" % self.port,
                 "-device", "virtio-net-pci,netdev=net,mac=" + rc.station()]
@@ -572,10 +658,13 @@ def rehearse(top, patient):
     begun = time.monotonic()
     sums_home, digest5 = lenovo_disk(top)
     say("the disk: %d s" % (time.monotonic() - begun))
-    rc.write(top + "/before.nix", BEFORE)
+    rc.write(top + "/lenovo.nix", lenovo_module())
+    rc.write(top + "/before.nix", BEFORE % top)
     work = top + "/release"
     os.makedirs(work)
-    r = Lenovo(work, patient, rc.real_select(), top)
+    r = Lenovo(work, patient, small_select(rc.real_select()), top)
+    guard = Guard(top, r)
+    guard.start()
     try:
         r.table = dict((n, (e[0], e[1]) + read_table(r.m.disk)[0][n][2:]) for n, e in TABLE.items())
         same_table(r.m.disk, r.table)
@@ -600,7 +689,12 @@ def rehearse(top, patient):
         if part_digest(r.m.disk, 5) != digest5:
             raise Failed("entry 5's bytes changed")
         fsck(top, r.m.disk)
+    except Failed:
+        if guard.tripped:
+            raise Failed(guard.tripped)
+        raise
     finally:
+        guard.done.set()
         r.m.cut()
 
 
@@ -617,12 +711,19 @@ def main(args):
         if not os.path.exists(f):
             print("rehearse: %s: missing" % f, file=sys.stderr)
             return 2
+    have, floor = free(os.environ.get("TMPDIR", "/tmp"))
+    if have < floor + NEED:
+        print("rehearse: %d GiB free, and the rehearsal needs %d" % (have >> 30, (floor + NEED) >> 30),
+              file=sys.stderr)
+        return 2
     top = tempfile.mkdtemp(prefix="rach2-swaprehearse.", dir=os.environ.get("TMPDIR"))
     say("in " + top)
     begun = time.monotonic()
     try:
         rehearse(top, patient)
     except Failed as e:
+        if not keep:
+            shed(top)
         say("result: fail: %s (%s)" % (e, top))
         return 1
     say("result: pass, %d s" % (time.monotonic() - begun))
