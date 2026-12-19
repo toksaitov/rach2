@@ -357,10 +357,12 @@ void swap_entry_free(pte_t e)
             _cache_state[f] |= SC_DROP; /* the reader or the writer lets it go */
             f = 0;
         } else {
-            cache_remove(f);
+            cache_remove(f); /* which settles the slot */
         }
     }
-    map_settle(s, m);
+    if (!f) {
+        map_settle(s, m);
+    }
     spin_unlock_irqrestore(&swap_lock, flags);
     if (f) {
         frame_unref((uintptr_t)f * PAGE_SIZE);
@@ -488,12 +490,14 @@ int swap_take(swap_slot_t s, uintptr_t phys)
                 if (_cache_state[f] & (SC_WRITING | SC_QUEUED)) {
                     _cache_state[f] |= SC_DROP;
                 } else {
-                    cache_remove(f);
+                    cache_remove(f); /* which settles the slot */
                     drop = 1;
                 }
             }
         }
-        map_settle(s, m);
+        if (!drop) {
+            map_settle(s, m);
+        }
     }
     spin_unlock_irqrestore(&swap_lock, flags);
     if (drop) {
