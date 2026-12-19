@@ -30,7 +30,6 @@ cmdline=$(busybox cat /proc/cmdline)
 for arg in $cmdline; do
     case "$arg" in
         stall.swap=partition)
-            busybox mkswap /dev/disk0p2
             busybox swapon /dev/disk0p2
             swap=/dev/disk0p2
             ;;
