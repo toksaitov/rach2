@@ -159,12 +159,12 @@ void waketime_state(process_t *p, unsigned int phase, int cpu)
 
 /** Charge `waited` microseconds to the current running wake after taking
  * the big lock, with interrupts off. A switch may have begun this stage. */
-void waketime_lock(uint32_t waited)
+void waketime_lock(uint32_t waited, uint32_t now)
 {
     process_t *p = current_proc;
 
     if (p && p->wake_time.phase == 2) {
-        uint32_t elapsed = waketime_clock() - p->wake_time.since;
+        uint32_t elapsed = now - p->wake_time.since;
 
         p->wake_time.part[WAKE_RETURN_BKL] += waited < elapsed ? waited : elapsed;
     }

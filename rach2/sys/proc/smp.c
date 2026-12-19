@@ -462,10 +462,17 @@ static void bkl_acquire(struct percpu *cpu)
         (void)arch_atomic_cmpxchg(&bkl_claim, me, 0u);
     }
     cpu->bkl_since = arch_cycles();
-    wake_wait = waketime_clock() - wake_start;
+    /* Timed by the counter where it can be, so that the holder reads no
+     * clock: the clock's read takes `rtc_mono_lock` and may exit, and held
+     * one take 13.6 ms under KVM within Hyper-V. */
+    if (timer_cycles_agree()) {
+        wake_wait = (uint32_t)timer_cycles_us(cpu->bkl_since - start);
+    } else {
+        wake_wait = waketime_clock() - wake_start;
+    }
     cpu->wake_bkl_total += wake_wait;
     cpu->wake_bkl_waiting = 0;
-    waketime_lock(wake_wait);
+    waketime_lock(wake_wait, wake_start + wake_wait);
     k_memset(bkl_early_cycles[arch_cpu_id()], 0, sizeof(bkl_early_cycles[0]));
     waited = cpu->bkl_since - start;
     cpu->bkl_waited = waited;
