@@ -1,0 +1,98 @@
+/*
+ * psi: pressure stall information, the share of time in which threads
+ * waited for memory, for the disks or for a processor, as Linux's
+ * kernel/sched/psi.c counts it and /proc/pressure shows it.
+ *
+ * A resource's "some" time is time in which at least one thread that had
+ * work stalled on it, and its "full" time is time in which every such
+ * thread did, so that no work was done at all. Each counts on every
+ * processor that has a thread to run or a thread stalled, weighted by how
+ * many processors had one, so that on one processor the times are Linux's
+ * own and on several they are what Linux's per-processor sum gives with
+ * the threads spread evenly. A thread stalls on memory while it reclaims
+ * (kswapd and direct reclaim) or reads back a page of its working set that
+ * the file cache evicted; on the disks while it waits for a request; on a
+ * processor while it is ready and another runs. The averages over 10, 60
+ * and 300 seconds are folded every two seconds, as Linux folds them.
+ *
+ * A cgroup's pressure, its memory.pressure, io.pressure and cpu.pressure,
+ * is taken from samples of its threads' states every second tick, since
+ * the scheduler keeps no count by group; the root group's is the
+ * machine's.
+ */
+#ifndef _PSI_H_
+#define _PSI_H_
+
+#include "../lib/kint.h"
+
+/* The resources, in Linux's order (enum psi_res). */
+#define PSI_IO  0
+#define PSI_MEM 1
+#define PSI_CPU 2
+
+/* The bits of a thread's `psi_flags`: stalled on memory, waiting for a
+ * disk, and asleep while stalled on memory. */
+#define PSI_TF_MEM   1u
+#define PSI_TF_IO    2u
+#define PSI_TF_SLEEP 4u
+
+/* The most bytes `psi_text` writes, its terminating 0 among them. */
+#define PSI_TEXT_MAX 160
+
+struct procfs_text;
+
+/** Mark the calling thread as stalled on memory, as Linux's
+ * psi_memstall_enter: `*pflags` keeps whether it was already, for the
+ * `psi_memstall_leave` that ends the stall. Nothing in an interrupt. */
+void psi_memstall_enter(unsigned long *pflags);
+
+/** End the stall `psi_memstall_enter` began, unless it found one already
+ * begun. */
+void psi_memstall_leave(unsigned long *pflags);
+
+/** Mark the calling thread as waiting for a disk, as Linux's
+ * io_schedule_prepare: returns what `psi_io_leave` takes. Nothing in an
+ * interrupt. */
+int psi_io_enter(void);
+
+/** End the wait `psi_io_enter` began. */
+void psi_io_leave(int token);
+
+/** Mark the calling thread, stalled on memory, as asleep, as a throttle's
+ * wait is, so that it counts as a thread with work although it is not
+ * ready: returns what `psi_memsleep_leave` takes. */
+int psi_memsleep_enter(void);
+
+/** End the sleep `psi_memsleep_enter` began. */
+void psi_memsleep_leave(int token);
+
+/** A cgroup's record of pressure, which its group keeps in `psi` and
+ * frees with `psi_group_free`: NULL when the heap has no room. The big
+ * lock is held. */
+void *psi_group_new(void);
+
+/** Free the record `psi_group_new` gave. The big lock is held. */
+void psi_group_free(void *group);
+
+/** Write the text of resource `res` that /proc/pressure shows, or, for a
+ * group's record, its cgroup's file shows, into `buf`, which has room for
+ * PSI_TEXT_MAX bytes; returns its length. NULL is the machine's. */
+uint32_t psi_text(const void *group, int res, char *buf);
+
+/** The microseconds since boot in which some thread of the machine stalled
+ * on memory, the total of /proc/pressure/memory's "some" line, brought up
+ * to now. Any context. */
+uint64_t psi_mem_some_us(void);
+
+/** Count the time since the last change, read again how many threads are
+ * ready, fold the averages when two seconds have passed, and sample the
+ * groups' threads every second call. From the tick, with the big lock
+ * held. */
+void psi_tick(void);
+
+/** Append /proc/pressure's text of resource `res`, PSI_IO, PSI_MEM or
+ * PSI_CPU, to `t`: a "some" line and a "full" line, each with the averages
+ * as percentages and the total in microseconds. Returns 0. */
+int psi_show(struct procfs_text *t, int res);
+
+#endif /* _PSI_H_ */

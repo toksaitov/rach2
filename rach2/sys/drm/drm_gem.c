@@ -460,6 +460,9 @@ void drm_gem_object_put(struct drm_gem_object *obj)
     import = obj->import;
     flags = spin_lock_irqsave(&dev->object_lock);
     unlink_obj(&dev->objects, obj, 0);
+    if (dev->shrink_cursor == obj) {
+        dev->shrink_cursor = obj->dev_next;
+    }
     if (obj->mmap_offset) {
         unlink_obj(&dev->mmap_objects, obj, 1);
     }
@@ -492,6 +495,31 @@ struct drm_gem_object *drm_gem_object_next(struct drm_device *dev, struct drm_ge
     spin_unlock_irqrestore(&dev->object_lock, flags);
     drm_gem_object_put(prev);
     return o;
+}
+
+struct drm_gem_object *drm_gem_object_resume(struct drm_device *dev, int *first)
+{
+    struct drm_gem_object *o;
+    uint32_t flags = spin_lock_irqsave(&dev->object_lock);
+
+    o = dev->shrink_cursor;
+    *first = o == 0;
+    if (!o) {
+        o = dev->objects;
+    }
+    while (o && !refs_get_unless_zero(&o->refs)) {
+        o = o->dev_next;
+    }
+    spin_unlock_irqrestore(&dev->object_lock, flags);
+    return o;
+}
+
+void drm_gem_object_park(struct drm_device *dev, struct drm_gem_object *obj)
+{
+    uint32_t flags = spin_lock_irqsave(&dev->object_lock);
+
+    dev->shrink_cursor = obj;
+    spin_unlock_irqrestore(&dev->object_lock, flags);
 }
 
 /** Take `h` off `obj`'s handles and drop the hold it gave: the last handle

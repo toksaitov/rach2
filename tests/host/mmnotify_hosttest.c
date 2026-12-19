@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/psi_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
@@ -29,10 +30,10 @@
  * region (MMN_PROTECT), each copy a write makes of a shared page (MMN_COW)
  * and a device's taking back of its pages (MMN_TRUNCATE), the last two
  * counted under way across the notice (`mmn_change_begin`) and the first,
- * under the write lock, not. Below the low
- * mark, reclaim asks the shrinkers, the last registered first, for what the
- * caches did not give, until the high mark, and says whether they may
- * sleep; above it no one is asked. Two faults of one page interleaved
+ * under the write lock, not. Below the min
+ * mark, direct reclaim asks the shrinkers, the last registered first, for
+ * what the caches did not give, one batch of 32 frames at most, and lets
+ * none sleep; above it no one is asked. Two faults of one page interleaved
  * across a file's fill, which lets the regions' lock go, map it once, and a
  * device's page taken back during the device's call is asked for again.
  * The first fault of an object that asks it maps its whole region, up to
@@ -52,11 +53,14 @@
 #define MM_MODEL_PRESSURE
 #include "mm_model.h"
 
+#include "fs/debugfs.h"
 #include "fs/procfs.h"
 #include "fs/synthfs.h"
+#include "mm/lru.h"
 #include "proc/ns.h"
 #include "proc/sched.h"
 #include "proc/tgroup.h"
+#include "proc/wait_queue.h"
 #include "timer.h"
 
 #define VA (WIN_BASE)
@@ -74,19 +78,37 @@
 
 static int irq_on, in_call;
 
-/** Nothing. */
-uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written)
+/** Nothing, and nothing looked at. */
+uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                     uint32_t *scanned)
 {
     (void)want;
+    (void)scan;
     (void)can_write;
     (void)written;
+    (void)scanned;
     return 0;
 }
 
-/** Nothing. */
-uint32_t filecache_shrink(uint32_t want)
+/** No change. */
+uint64_t bcache_changes(void)
+{
+    return 0;
+}
+
+/** Nothing, from a cache that holds no page. */
+uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
 {
     (void)want;
+    (void)scan;
+    (void)scanned;
+    *same = 1;
+    return 0;
+}
+
+/** No change. */
+uint64_t filecache_changes(void)
+{
     return 0;
 }
 
@@ -97,6 +119,101 @@ uint32_t pc_shrink(uint32_t want, int can_write, uint32_t *written)
     (void)can_write;
     (void)written;
     return 0;
+}
+
+/** No page held. */
+uint32_t pc_resident(void)
+{
+    return 0;
+}
+
+/** No change. */
+uint32_t pc_changes(void)
+{
+    return 0;
+}
+
+/** Empty lists. */
+void lru_counts(struct lru_counts *c)
+{
+    k_memset(c, 0, sizeof(*c));
+}
+
+/* ---- the kernel's services reclaim starts with: none runs ---- */
+
+/** No kswapd: the rows reclaim in the caller alone. */
+process_t *kthread_create(const char *name, void (*entry)(void))
+{
+    (void)name;
+    (void)entry;
+    return NULL;
+}
+
+/** Nothing: sysctl is not part of the model. */
+int sysctl_register(const struct sysctl_def *def)
+{
+    (void)def;
+    return 0;
+}
+
+/** Nothing: debugfs is not part of the model. */
+int32_t debugfs_create_text(const char *path, uint32_t mode, const struct debugfs_text_ops *ops,
+                            void *data)
+{
+    (void)path;
+    (void)mode;
+    (void)ops;
+    (void)data;
+    return 0;
+}
+
+/** A clock that does not move. */
+uint32_t timer_now_us(void)
+{
+    return 0;
+}
+
+/** No timed wait. */
+int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
+{
+    (void)tick;
+    (void)ns;
+    (void)steps;
+    (void)fresh;
+    return 0;
+}
+
+/** Nothing to set up. */
+void wait_queue_init_key(wait_queue_t *wq, const char *name, const struct lockdep_key *key)
+{
+    (void)wq;
+    (void)name;
+    (void)key;
+}
+
+/** No wait: the model runs one thread, so a throttle's wait ends at once. */
+int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
+{
+    (void)wq;
+    (void)cond;
+    (void)arg;
+    (void)name;
+    return 0;
+}
+
+/** No wait. */
+int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    (void)cond;
+    (void)arg;
+    return 0;
+}
+
+/** Nobody to wake. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    (void)wq;
 }
 
 /** As a row sets. */
@@ -429,25 +546,27 @@ static void hold(struct holder *h, uint32_t n)
     }
 }
 
-/** Take frames until fewer than the low mark are free; they go in `taken`,
+/** Take frames until fewer than the min mark are free; they go in `taken`,
  * whose count is returned. */
 static uint32_t drain(uintptr_t *taken, uint32_t most)
 {
     uint32_t n = 0;
 
-    while (n < most && frame_free_count() >= frame_total_count() / 16u) {
+    while (n < most && frame_free_count() >= mem_wmark_min()) {
         taken[n++] = alloc_frame();
     }
     return n;
 }
 
-/** Reclaim asks the shrinkers, the last registered first, for what the
- * caches did not give, until the high mark; above the low mark none. */
+/** Direct reclaim, below the min mark, asks the shrinkers, the last
+ * registered first, for what the caches did not give, one batch of 32
+ * frames at most and short of the high mark, and lets none sleep, since
+ * only kswapd writes back; above the min mark none is asked. */
 static void shrinker_rows(void)
 {
     static uintptr_t taken[FRAMES];
     uint32_t n, i;
-    size_t high = frame_total_count() / 8u;
+    size_t before, batch;
 
     sh1.s.shrink = shrink;
     sh2.s.shrink = shrink;
@@ -456,19 +575,21 @@ static void shrinker_rows(void)
     hold(&sh1, 200);
     hold(&sh2, 8);
     mem_balance();
-    check(sh1.asked == 0 && sh2.asked == 0, "above the low mark no shrinker is asked");
+    check(sh1.asked == 0 && sh2.asked == 0, "above the min mark no shrinker is asked");
 
     n = drain(taken, FRAMES);
-    check(frame_free_count() < frame_total_count() / 16u, "free frames are below the low mark");
+    check(frame_free_count() < mem_wmark_min(), "free frames are below the min mark");
+    before = frame_free_count();
+    batch = mem_wmark_high() - before < 32u ? mem_wmark_high() - before : 32u;
     logged = 0;
     irq_on = in_call = 1;
     mem_balance();
-    check(sh2.asked == 1 && sh2.held == 0 && sh2.last_sleep == 1 && sh1.asked == 1 &&
-              sh1.last_want == sh2.last_want - 8,
-          "the last registered is asked first, and the other for the rest, from a call that may"
-          " sleep");
-    check(frame_free_count() >= high && logged == 1,
-          "reclaim stops at the high mark and says what it got");
+    check(sh2.asked == 1 && sh2.held == 0 && sh2.last_sleep == 0 && sh1.asked == 1 &&
+              sh1.last_want == sh2.last_want - 8 && sh2.last_want == batch,
+          "the last registered is asked first, and the other for the rest of a batch, and"
+          " neither may sleep");
+    check(frame_free_count() == before + batch && logged == 1,
+          "a direct reclaim gives back one batch and says what it got");
 
     for (i = 0; i < n; i++) {
         free_frame(taken[i]);

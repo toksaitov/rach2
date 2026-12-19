@@ -74,20 +74,26 @@ static int purgeable(const struct drm_i915_gem_object *obj)
  * the walk's that is an object's last frees it here, under the lock the
  * free takes again, and waits on nothing, since a request that has not
  * retired holds every object it uses. */
-uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uint32_t flags)
+uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint32_t flags,
+                              uint32_t scan, uint32_t *seen, struct i915_shrink_lap *lap)
 {
     struct drm_gem_object *base;
     uint32_t got = 0;
 
     lockdep_assert_held(&i915->gem.lock);
-    for (base = drm_gem_object_next(&i915->drm, 0); base;
-         base = drm_gem_object_next(&i915->drm, base)) {
+    base =
+        lap ? drm_gem_object_resume(&i915->drm, &lap->first) : drm_gem_object_next(&i915->drm, 0);
+    for (; base; base = drm_gem_object_next(&i915->drm, base)) {
         struct drm_i915_gem_object *obj = (struct drm_i915_gem_object *)base;
 
-        if (got >= want) {
+        if (got >= want || *seen >= scan) {
+            if (lap) {
+                drm_gem_object_park(&i915->drm, base);
+            }
             drm_gem_object_put(base);
             break;
         }
+        ++*seen;
         /* The object's lock, which MADVISE takes, only tried, as Linux's
          * shrinker tries it (gem/i915_gem_shrinker.c:216-220). */
         if (base->funcs != &i915_gem_object_funcs || !dma_resv_trylock(base->resv)) {
@@ -100,7 +106,20 @@ uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uin
         }
         dma_resv_unlock(base->resv);
     }
+    if (lap) {
+        lap->end = base == 0;
+        if (lap->end) {
+            drm_gem_object_park(&i915->drm, 0);
+        }
+    }
     return got;
+}
+
+uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uint32_t flags)
+{
+    uint32_t seen = 0;
+
+    return i915_gem_shrink_walk(i915, want, flags, ~0u, &seen, 0);
 }
 
 uint32_t i915_gem_shrink(struct drm_i915_private *i915, uint32_t want)
@@ -108,7 +127,7 @@ uint32_t i915_gem_shrink(struct drm_i915_private *i915, uint32_t want)
     return i915_gem_shrink_flags(i915, want, I915_SHRINK_BOUND | I915_SHRINK_UNBOUND);
 }
 
-/** The shrinker's `shrink`, which reclaim calls under the big kernel lock:
+/** The shrinker's `scan`, which reclaim calls under the big kernel lock:
  * the objects on `gem.freed` undone first, in place of Linux's free
  * worker, which runs beside the holder (gem/i915_gem_object.c:471-472),
  * since Linux's shrinker skips every object whose last reference has gone
@@ -124,15 +143,18 @@ uint32_t i915_gem_shrink(struct drm_i915_private *i915, uint32_t want)
  * would run beside it. An object whose last put comes here is freed at
  * once, with no give-way (`gem.no_yield`), so that its frames count now,
  * and the lock goes back with the list empty. A device asleep keeps its
- * bound objects. */
-static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, uint32_t want, int may_sleep)
+ * bound objects. The walk looks at no more than `sc->scan` objects and
+ * goes on where the last stopped, so that a long list is looked at a part
+ * at a time; `sc->same` says a whole walk from the first object freed
+ * nothing, which a pass at once would repeat. */
+static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
-    struct drm_i915_private *i915 = ((struct i915_shrinker *)s)->i915;
-    uint32_t got;
+    struct i915_shrinker *sh = (struct i915_shrinker *)s;
+    struct drm_i915_private *i915 = sh->i915;
+    uint32_t got, want = sc->want;
     int taken = 0, awake;
     uint8_t no_yield;
 
-    (void)may_sleep;
     if (!mutex_held(&i915->gem.lock)) {
         if (!mutex_trylock(&i915->gem.lock)) {
             return 0;
@@ -147,9 +169,20 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, uint32_t want, in
     got = i915_gem_free_deferred_atomic(i915);
     got += i915_gem_pool_trim(i915, I915_POOL_IDLE);
     if (got < want) {
-        got += i915_gem_shrink_flags(i915, want - got,
-                                     awake ? I915_SHRINK_BOUND | I915_SHRINK_UNBOUND
-                                           : I915_SHRINK_UNBOUND);
+        struct i915_shrink_lap lap = {0, 0};
+        uint32_t freed;
+
+        freed = i915_gem_shrink_walk(
+            i915, want - got, awake ? I915_SHRINK_BOUND | I915_SHRINK_UNBOUND : I915_SHRINK_UNBOUND,
+            sc->scan, &sc->scanned, &lap);
+        if (lap.first) {
+            sh->lap_dry = 1;
+        }
+        if (freed) {
+            sh->lap_dry = 0;
+        }
+        sc->same = lap.end && sh->lap_dry;
+        got += freed;
     }
     if (awake) {
         i915_rpm_put(i915);
@@ -159,17 +192,33 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, uint32_t want, in
     return got;
 }
 
+/** The shrinker's `changes`: the objects marked DONTNEED and the requests
+ * retired, either of which may leave an object purgeable. */
+static uint64_t i915_gem_shrinker_changes(struct mem_shrinker *s)
+{
+    struct drm_i915_private *i915 = ((struct i915_shrinker *)s)->i915;
+    uint64_t n = ((struct i915_shrinker *)s)->madvised;
+    int i;
+
+    for (i = 0; i < I915_NUM_ENGINES; i++) {
+        n += i915->gt.engine[i].retired;
+    }
+    return n;
+}
+
 void i915_gem_shrinker_register(struct drm_i915_private *i915)
 {
-    i915->gem.shrinker.base.shrink = i915_gem_shrinker_scan;
+    i915->gem.shrinker.base.name = "i915";
+    i915->gem.shrinker.base.scan = i915_gem_shrinker_scan;
+    i915->gem.shrinker.base.changes = i915_gem_shrinker_changes;
     i915->gem.shrinker.i915 = i915;
     mem_shrinker_register(&i915->gem.shrinker.base);
 }
 
 void i915_gem_shrinker_unregister(struct drm_i915_private *i915)
 {
-    if (i915->gem.shrinker.base.shrink) {
+    if (i915->gem.shrinker.base.scan) {
         mem_shrinker_unregister(&i915->gem.shrinker.base);
-        i915->gem.shrinker.base.shrink = 0;
+        i915->gem.shrinker.base.scan = 0;
     }
 }

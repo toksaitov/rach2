@@ -712,6 +712,18 @@ int bcache_device_holds(block_device_t *dev);
  */
 uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written);
 
+/**
+ * `bcache_shrink` that looks at no more than about `scan` buffers, those it
+ * leaves included, and writes no more than `want` back: reclaim's batch.
+ * Adds the buffers it looked at to `*scanned`.
+ */
+uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                     uint32_t *scanned);
+
+/** A count that moves whenever a buffer may have become one a shrink can
+ * give back: one made, let go by its holder or written clean. */
+uint64_t bcache_changes(void);
+
 /** Buffers the cache holds now. */
 uint32_t bcache_resident(void);
 

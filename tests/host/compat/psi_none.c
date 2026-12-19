@@ -1,0 +1,49 @@
+/* Pressure stall information for a host test that counts no stalls
+ * (mm/psi.h): every mark is taken and given back with nothing counted. */
+#include "../../../rach2/sys/mm/psi.h"
+
+/** Mark a memory stall: nothing counted. */
+void psi_memstall_enter(unsigned long *pflags)
+{
+    *pflags = 1;
+}
+
+/** End a memory stall. */
+void psi_memstall_leave(unsigned long *pflags)
+{
+    (void)pflags;
+}
+
+/** Mark a sleep inside a memory stall: nothing counted. */
+int psi_memsleep_enter(void)
+{
+    return 0;
+}
+
+/** End a sleep inside a memory stall. */
+void psi_memsleep_leave(int token)
+{
+    (void)token;
+}
+
+/** Mark a wait for a disk: nothing counted. */
+int psi_io_enter(void)
+{
+    return 1;
+}
+
+/** End a wait for a disk. */
+void psi_io_leave(int token)
+{
+    (void)token;
+}
+
+/** No time stalled on memory. */
+uint64_t psi_mem_some_us(void)
+{
+    return 0;
+}
+
+/** Nothing to count. */
+void psi_tick(void)
+{}

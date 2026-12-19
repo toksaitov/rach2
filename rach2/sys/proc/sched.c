@@ -3332,6 +3332,17 @@ static uint32_t load_avg[3];
 static uint32_t load_wait = LOAD_FREQ;
 static uint32_t load_tick; /* the tick count at the last call */
 
+unsigned int sched_nr_running(void)
+{
+    unsigned int n = 0;
+    int c, cpus = smp_cpu_count();
+
+    for (c = 0; c < cpus && c < NR_CPUS; c++) {
+        n += sched_balance_nr(c);
+    }
+    return n;
+}
+
 void sched_task_counts(uint32_t *active, uint32_t *total)
 {
     const process_t *p;

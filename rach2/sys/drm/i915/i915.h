@@ -903,10 +903,15 @@ struct i915_fence {
 extern const struct dma_fence_ops i915_fence_ops;
 
 /* The device's shrinker: reclaim's record first, so that reclaim's
- * pointer is this one's, and the device it purges. */
+ * pointer is this one's, and the device it purges. `lap_dry` says its
+ * walk has freed nothing since it last started at the device's first
+ * object, the GEM lock's; `madvised` counts the objects marked DONTNEED,
+ * a change that may make one purgeable. */
 struct i915_shrinker {
     struct mem_shrinker base;
     struct drm_i915_private *i915;
+    uint8_t lap_dry;
+    uint64_t madvised;
 };
 
 /*
@@ -3098,6 +3103,21 @@ void i915_gem_lock_retake(struct drm_i915_private *i915, int dropped);
  * give their pages back. Does not sleep. Returns the frames freed.
  */
 uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uint32_t flags);
+
+/* Where a walk of `i915_gem_shrink_walk` that goes on from the last one
+ * went. */
+struct i915_shrink_lap {
+    int first; /* it started at the device's first object */
+    int end;   /* it reached the last */
+};
+
+/* `i915_gem_shrink_flags` looking at no more than `scan` objects, adding
+ * those it looked at to `*seen`. With `lap` NULL it starts at the device's
+ * first object; otherwise it goes on where the last such walk stopped
+ * (`drm_gem_object_resume`), stops there in turn, and says in `*lap` where
+ * it went. */
+uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint32_t flags,
+                              uint32_t scan, uint32_t *seen, struct i915_shrink_lap *lap);
 
 /** Register the device's shrinker with reclaim, once it is bound. */
 void i915_gem_shrinker_register(struct drm_i915_private *i915);

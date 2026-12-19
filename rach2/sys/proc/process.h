@@ -564,6 +564,14 @@ struct process {
     /* Whether that sleep ends on SIGKILL (`wq_wait_event_killable`), which
      * the hung-task detector does not report. */
     uint32_t killable;
+    /* What the thread stalls on now, for pressure stall information
+     * (mm/psi.h): PSI_TF_MEM while it reclaims or reads back its working
+     * set, PSI_TF_IO while it waits for a disk. Only the thread changes it. */
+    uint32_t psi_flags;
+    /* The frames charged past memory.high since the thread last returned to
+     * user mode, whose penalty that return takes (WORK_MEMHIGH,
+     * `mem_high_return`); the memory controller adds, the thread clears. */
+    uint32_t memcg_high;
     /* The frame allocator refused this thread a user page since its last
      * page fault began: the fault is one of memory, not of the address. */
     uint32_t frame_refused;
@@ -1077,6 +1085,8 @@ typedef struct process process_t;
  * thread put on the loopback backlog, delivered at its return to user mode.
  * WORK_DEBUGREG: the processor's debug registers may not be the thread's.
  * WORK_WAKETIME: a timed wake's record to finish (waketime.h).
+ * WORK_MEMHIGH: charges past memory.high to reclaim for and sleep off
+ * (`memcg_high`, `mem_high_return`).
  */
 #define WORK_SIGNAL   0x01u
 #define WORK_RESCHED  0x02u
@@ -1086,10 +1096,11 @@ typedef struct process process_t;
 #define WORK_LOOP     0x20u
 #define WORK_DEBUGREG 0x40u
 #define WORK_WAKETIME 0x80u
+#define WORK_MEMHIGH  0x100u
 #define WORK_ENTRY    (WORK_TRACE | WORK_SECCOMP)
 #define WORK_EXIT                                                                      \
     (WORK_SIGNAL | WORK_RESCHED | WORK_TRACE | WORK_RSEQ | WORK_LOOP | WORK_DEBUGREG | \
-     WORK_WAKETIME)
+     WORK_WAKETIME | WORK_MEMHIGH)
 
 /** Set the work `bits` on thread `t`, after the work they stand for is
  * made, from any processor and in any context; a NULL `t` is no one's. A

@@ -62,6 +62,7 @@ struct lru_counts {
     uint64_t steal_file; /* pgsteal_file: file frames given back */
     uint64_t culled;     /* unevictable_pgs_culled: to the unevictable list */
     uint64_t rescued;    /* unevictable_pgs_rescued: back from it */
+    uint64_t unmapped;   /* frames whose last user entry went (`lru_del`) */
     /* workingset_refault_*: pages that came back and found their eviction
      * remembered; workingset_activate_*: of them, those near enough to join
      * an active list; workingset_restore_*: of those, the ones that were in
@@ -139,22 +140,29 @@ void lru_remember(uint32_t a, uint32_t b, uint32_t bits);
 /** The page named by `a` and `b` is back in the frame at `phys`, read from
  * the disk and not yet mapped: count the refault when its eviction is
  * remembered, and have the frame join an active list when the eviction was
- * recent. Any context. */
-void lru_refault(uint32_t a, uint32_t b, uintptr_t phys);
+ * recent. Returns 1 when it was recent, 0 otherwise. Any context. */
+int lru_refault(uint32_t a, uint32_t b, uintptr_t phys);
+
+/** Whether the page named by `a` and `b`, about to be read from the disk,
+ * went recently enough that `lru_refault` would activate it, so that the
+ * read is a stall of memory (psi.h). Looks, and changes nothing. Any
+ * context. */
+int lru_refault_recent(uint32_t a, uint32_t b);
 
 /**
  * Age the lists and reclaim up to `want` frames from their inactive tails,
- * as Linux's shrink_lruvec does at one priority: the file lists, and the
- * anonymous ones once `lru_set_anon_reclaim` gave a reclaimer, which first
- * ask the file lists for the share of `want` that vm.swappiness leaves them,
- * 200 less swappiness of 200, and the anonymous lists for the rest and what
- * the file lists could not give, then the file lists again for what is
- * still short. An anonymous page that goes to swap comes back to the
- * allocator once it is written, so the count leaves it out. Returns the
- * frames given back to the allocator. Under the big lock, from a thread;
- * nothing here sleeps.
+ * looking at no more than `scan` pages, as Linux's shrink_lruvec does at
+ * one priority: the file lists, and the anonymous ones once
+ * `lru_set_anon_reclaim` gave a reclaimer, which first ask the file lists
+ * for the share of `want` that vm.swappiness leaves them, 200 less
+ * swappiness of 200, and the anonymous lists for the rest and what the file
+ * lists could not give, then the file lists again for what is still short.
+ * An anonymous page that goes to swap comes back to the allocator once it is
+ * written, so the count leaves it out. Returns the frames given back to the
+ * allocator and adds the pages looked at to `*scanned`. Under the big lock,
+ * from a thread; nothing here sleeps.
  */
-uint32_t lru_shrink(uint32_t want);
+uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned);
 
 /** Read the sizes and the events. */
 void lru_counts(struct lru_counts *c);

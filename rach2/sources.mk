@@ -123,6 +123,7 @@ C_SRC_SHARED = kernel.c \
     sys/mm/paging.c \
     sys/mm/kheap.c \
     sys/mm/pressure.c \
+    sys/mm/psi.c \
     sys/latency.c \
     sys/mm/usercopy.c \
     sys/mm/vm.c \

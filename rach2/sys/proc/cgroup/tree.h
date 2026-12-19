@@ -41,6 +41,7 @@ struct cgroup {
     unsigned int subtree;     /* Controllers distributed to the children. */
     unsigned int frozen;      /* cgroup.events' frozen, which freezer.c sets. */
     int removed;
+    void *psi; /* its pressure (mm/psi.c), NULL at the root, the machine's */
     void *states[CGROUP_CONTROLLERS];
     char name[CGROUP_NAME_MAX + 1];
 };

@@ -2098,6 +2098,13 @@ uint32_t procfs_ino_swaps(void)
     return 0;
 }
 
+/** The inode number of a /proc/pressure file, which no row reads: 0. */
+uint32_t procfs_ino_pressure(int res)
+{
+    (void)res;
+    return 0;
+}
+
 /** The inode number of /proc/locks, which no row reads: 0. */
 uint32_t procfs_ino_locks(void)
 {

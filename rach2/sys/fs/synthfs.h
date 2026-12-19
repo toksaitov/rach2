@@ -90,8 +90,12 @@ enum vnode_kind {
     VNODE_PROC_BUS_DIR,
     /* a file of /proc/bus/input, pid = evdev.h's EVDEV_PROC_ */
     VNODE_PROC_BUS_INPUT,
-    VNODE_ENOENT, /* under a synthetic mount, but no such entry */
-    VNODE_ENOTDIR /* under a synthetic mount, a non-dir used as a directory */
+    VNODE_PROC_PRESSURE_DIR, /* /proc/pressure: the stalls of each resource (mm/psi.h) */
+    VNODE_PROC_PRESSURE_IO,  /* /proc/pressure/io */
+    VNODE_PROC_PRESSURE_MEM, /* /proc/pressure/memory */
+    VNODE_PROC_PRESSURE_CPU, /* /proc/pressure/cpu */
+    VNODE_ENOENT,            /* under a synthetic mount, but no such entry */
+    VNODE_ENOTDIR            /* under a synthetic mount, a non-dir used as a directory */
 };
 
 /** The name of /proc/<pid>/ns's link of the namespace kind `kind`, NULL
@@ -205,6 +209,8 @@ const char *synth_ns_name(int kind);
  * group, whose nice value a write sets. */
 #define SYNTH_PROC_AUTOGROUP     78
 #define SYNTH_PROC_DEVICES       79
+/* /proc/pressure/io, memory and cpu, in psi.h's order of resources. */
+#define SYNTH_PROC_PRESSURE      80
 
 /* The pid of /proc/self and /dev/fd, which procfs takes as the caller's
  * (`procfs_resolve_pid`), and the tid of /proc/thread-self, which it takes

@@ -7,22 +7,27 @@
 
 #include "../arch/arch.h"
 #include "../fs/bcache.h"
+#include "../fs/debugfs.h"
 #include "../fs/procfs.h"
 #include "../fs/synthfs.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
+#include "../lib/kstring.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../proc/tgroup.h"
+#include "../proc/wait_queue.h"
 #include "../timer.h"
 #include "filecache.h"
 #include "filemap.h"
+#include "lru.h"
 #include "mm.h"
 #include "notify.h"
 #include "pagecache.h"
 #include "paging.h"
+#include "psi.h"
 #include "regions.h"
 #include "swap.h"
 
@@ -35,8 +40,12 @@ static volatile uint32_t irq_depth;
 /* The registered shrinkers, the last registered first. */
 static struct mem_shrinker *shrinkers;
 
-/* Direct reclaim and victim selection update these under the big lock. */
-static uint64_t reclaimed_frames, oom_kills;
+/* The registered controller's charges, or NULL. */
+static const struct mem_charge_ops *charge_ops;
+
+/* Reclaim and victim selection update these under the big lock: the frames
+ * direct reclaim and kswapd gave back and the victims chosen. */
+static uint64_t reclaimed_frames, kswapd_frames, oom_kills;
 
 /* The spaces of the victims whose pages a choice waits for, the newest
  * first, under the big lock: each from its kill until its last user has
@@ -50,10 +59,214 @@ static struct mm *oom_spaces;
  * (mm/oom_kill.c). */
 #define OOM_REAP_WAIT TICK_HZ
 
+/* SWAP_CLUSTER_MAX, the frames a batch of reclaim asks for: a direct
+ * reclaim's one batch before the allocation that asked for it goes on, and
+ * each of kswapd's, between which it lets the big lock go (mm/vmscan.c). */
+#define RECLAIM_BATCH 32u
+
+/* MAX_RECLAIM_RETRIES (mm/internal.h): the turns in a row that give nothing
+ * back after which kswapd is woken no more until frames come back, as
+ * Linux counts `kswapd_failures`, and the direct reclaims in a row without
+ * progress after which, with OOM_STALL_TICKS gone, a victim is chosen. */
+#define RECLAIM_RETRIES 16u
+
+/* The entries each source may look at in one batch, those it keeps
+ * included: kswapd's, and a direct reclaim's, which runs in the thread that
+ * allocates and so looks at fewer. */
+#define KSWAPD_SCAN 512u
+#define DIRECT_SCAN 128u
+
+/* The processes that may reclaim for themselves at once. The scans run
+ * under the big lock, so more would only queue for it, and every other
+ * thread with them; the rest wait for kswapd instead, as Linux throttles
+ * direct reclaim while too many pages are isolated (too_many_isolated). */
+#define DIRECT_MOST 2u
+
+/* How long a direct reclaim that got nothing waits for kswapd's progress,
+ * a tick, as Linux's VMSCAN_THROTTLE_NOPROGRESS waits a jiffy; and how long
+ * a caller of `mem_reclaim`, whose allocation failed, waits for kswapd's
+ * writeback, a tenth of a second, as VMSCAN_THROTTLE_WRITEBACK
+ * (reclaim_throttle, mm/vmscan.c). */
+#define THROTTLE_TICKS           1u
+#define THROTTLE_WRITEBACK_TICKS (TICK_HZ / 10u)
+
+/* How long direct reclaim must have made no progress, beside the
+ * RECLAIM_RETRIES reclaims, before it chooses a victim: a second, so that a
+ * burst kills nothing and only a stall that lasts does. */
+#define OOM_STALL_TICKS TICK_HZ
+
+/* How long the free count may stay below the min watermark, with threads
+ * stalled on memory half that time or more, before a victim is chosen
+ * though reclaim still gives frames back: ten seconds, which a burst that
+ * gives its memory back does not last, while a working set that no longer
+ * fits, whose pages reclaim evicts and the faults read straight back,
+ * does. */
+#define OOM_SUSTAIN_TICKS (10u * TICK_HZ)
+
+/* Linux's vm.min_free_kbytes: the kilobytes from the reserve up to the min
+ * watermark, int_sqrt(16 x the managed kilobytes) clamped to 128 and 262144
+ * at boot (calculate_min_free_kbytes, mm/page_alloc.c:6699), or what root
+ * wrote since; -1 until `wmark_setup` first runs. */
+static long min_free_kbytes = -1;
+
+/* Linux's vm.watermark_scale_factor: the distance from the min watermark to
+ * the low one, and from the low to the high, in ten-thousandths of the
+ * managed frames, or a quarter of min_free_kbytes when that is more
+ * (__setup_per_zone_wmarks, mm/page_alloc.c:6587). */
+static long watermark_scale_factor = 10;
+
+/* The min, low and high watermarks in free frames, each the reserve plus
+ * Linux's own, since the reserve is no memory an ordinary allocation may
+ * have: below the low one kswapd reclaims up to the high one, and below the
+ * min one the allocation reclaims for itself. Set by `wmark_setup`. */
+static size_t wmark_min, wmark_low, wmark_high;
+
+/* kswapd: its record, its sleep, a wake it has not taken yet, and the
+ * turns in a row that gave nothing back. */
+static process_t *kswapd;
+static wait_queue_t kswapd_wq;
+static volatile int kswapd_woken;
+static volatile uint32_t kswapd_failures;
+
+/* The turns kswapd has taken since boot, for /proc/vmstat's pageoutrun;
+ * the direct reclaims in a row that made no progress and the tick the first
+ * of them ran at; the entries direct reclaim and kswapd have looked at; and
+ * the direct reclaims that waited for kswapd. */
+static uint64_t kswapds;
+static uint32_t direct_failures;
+static uint32_t direct_active; /* under the big lock */
+static uint64_t stall_since;
+static uint64_t scanned_direct, scanned_kswapd, throttles;
+
+/* Whether the free count has stayed below the min watermark since the tick
+ * `short_since`, as the tick saw it, and the machine's memory stall then,
+ * in microseconds (`psi_mem_some_us`). Under the big lock. */
+static int short_on;
+static uint64_t short_since, short_stall;
+
+/* Throttled allocators sleep on `throttle_wq` until kswapd's next
+ * productive batch moves `kswapd_progress`, the free count reaches the min
+ * watermark, or their time is up. A process sleeps its memory.high penalty
+ * on `high_wq`, which only the timer ends. */
+static wait_queue_t throttle_wq, high_wq;
+static volatile uint32_t kswapd_progress;
+
+/* Whether the round under way passes over frames within memory.low, and
+ * whether a source has passed one over since `low_passed` was cleared. */
+static int low_protect = 1, low_passed;
+
+/* The file cache's refaults of the working set as kswapd last read them
+ * (`reclaim_churn`). */
+static uint64_t kswapd_refaults;
+
+/* The records of reclaim logged in the window that began at `log_start`,
+ * and those held back since: at most 10 in 5 seconds, as kheap limits its
+ * refusals, but for one that wrote dirty pages back. */
+static uint64_t log_start;
+static uint32_t log_count, log_held;
+
+/** Linux's int_sqrt: the integer square root of `n`, by bits, with no
+ * division. */
+static unsigned long isqrt(unsigned long n)
+{
+    unsigned long m = 1ul << (sizeof(unsigned long) * 8u - 2u), root = 0, b;
+
+    while (m > n) {
+        m >>= 2;
+    }
+    while (m != 0) {
+        b = root + m;
+        root >>= 1;
+        if (n >= b) {
+            n -= b;
+            root += m;
+        }
+        m >>= 2;
+    }
+    return root;
+}
+
+/** Set the watermarks from min_free_kbytes and watermark_scale_factor, the
+ * first from the managed memory if no one has set it. The scale is taken
+ * without a 64-bit division, which the i686 kernel has no helper for. */
+static void wmark_setup(void)
+{
+    size_t total = frame_total_count(), min, step;
+    unsigned long kib = (unsigned long)total * (PAGE_SIZE / 1024u);
+    long scale = watermark_scale_factor;
+
+    if (min_free_kbytes < 0) {
+        min_free_kbytes = (long)isqrt(kib * 16u);
+        min_free_kbytes = min_free_kbytes < 128      ? 128
+                          : min_free_kbytes > 262144 ? 262144
+                                                     : min_free_kbytes;
+    }
+    min = (size_t)((unsigned long)min_free_kbytes / (PAGE_SIZE / 1024u));
+    step = total / 10000u * (size_t)scale + total % 10000u * (size_t)scale / 10000u;
+    if (step < min / 4u) {
+        step = min / 4u;
+    }
+    wmark_min = mem_reserve_frames() + min;
+    wmark_low = wmark_min + step;
+    wmark_high = wmark_low + step;
+}
+
+/** The watermarks, set first at the first use. */
+static void wmark_ready(void)
+{
+    if (wmark_high == 0) {
+        wmark_setup();
+    }
+}
+
+/** /proc/sys/vm/min_free_kbytes: its value. */
+static long min_free_get(struct userns *uns)
+{
+    (void)uns;
+    wmark_ready();
+    return min_free_kbytes;
+}
+
+/** A write sets the value and the watermarks again, as Linux's
+ * min_free_kbytes_sysctl_handler does, without the boot's clamp. */
+static int min_free_set(struct userns *uns, long v)
+{
+    (void)uns;
+    min_free_kbytes = v;
+    wmark_setup();
+    return 0;
+}
+
+/** /proc/sys/vm/watermark_scale_factor: its value. */
+static long scale_get(struct userns *uns)
+{
+    (void)uns;
+    return watermark_scale_factor;
+}
+
+/** A write sets the value and the watermarks again. */
+static int scale_set(struct userns *uns, long v)
+{
+    (void)uns;
+    watermark_scale_factor = v;
+    wmark_setup();
+    return 0;
+}
+
+static const struct sysctl_def min_free_def = {"vm/min_free_kbytes", 0644,         SYSCTL_INT,  0,
+                                               0x7FFFFFFF,           min_free_get, min_free_set};
+static const struct sysctl_def scale_def = {
+    "vm/watermark_scale_factor", 0644, SYSCTL_INT, 1, 3000, scale_get, scale_set};
+
 void mem_pressure_counts(struct mem_pressure_counts *counts)
 {
     counts->charged = frame_total_count() - frame_free_count();
     counts->reclaimed = reclaimed_frames;
+    counts->reclaimed_kswapd = kswapd_frames;
+    counts->scanned = scanned_direct;
+    counts->scanned_kswapd = scanned_kswapd;
+    counts->throttled = throttles;
+    counts->kswapd_runs = kswapds;
     counts->oom_kills = oom_kills;
 }
 
@@ -74,21 +287,6 @@ void mem_shrinker_unregister(struct mem_shrinker *s)
             return;
         }
     }
-}
-
-/** Ask each shrinker for frames until `want` came back or each was asked;
- * returns how many came back. The next is read before the call, so a
- * shrinker may unregister itself. */
-static uint32_t shrinkers_shrink(uint32_t want, int may_sleep)
-{
-    struct mem_shrinker *s, *next;
-    uint32_t got = 0;
-
-    for (s = shrinkers; s && got < want; s = next) {
-        next = s->next;
-        got += s->shrink(s, want - got, may_sleep);
-    }
-    return got;
 }
 
 void irq_enter(void)
@@ -124,113 +322,390 @@ size_t mem_reserve_frames(void)
     return frame_total_count() / 32u;
 }
 
-/**
- * The free-frame count below which `mem_balance` starts reclaim: a sixteenth
- * of managed memory. Reclaim stops at `high_mark`, an eighth, so it runs in
- * bursts and not on every allocation.
- */
-static size_t low_mark(void)
+size_t mem_wmark_min(void)
 {
-    return frame_total_count() / 16u;
+    wmark_ready();
+    return wmark_min;
 }
 
-/**
- * The free-frame count at which `mem_reclaim` stops: an eighth of managed
- * memory.
- */
-static size_t high_mark(void)
+size_t mem_wmark_low(void)
 {
-    return frame_total_count() / 8u;
+    wmark_ready();
+    return wmark_low;
 }
 
-/** A process that is reclaiming may take from the reserve: the writeback a
- * reclaim starts needs requests, and the reserve is kept for them. */
+size_t mem_wmark_high(void)
+{
+    wmark_ready();
+    return wmark_high;
+}
+
+/** A process that is reclaiming may take from the reserve, since the
+ * writeback a reclaim starts needs requests, and so may one on its way out,
+ * whose exit gives its memory back, as Linux lets an exiting task reach the
+ * reserves (oom_reserves_allowed). */
 int mem_may_take(int user_page)
 {
     (void)user_page;
     if (in_interrupt() || !current_proc || proc_privileged(current_proc) ||
-        current_proc->reclaiming || (current_proc->mm && current_proc->mm->oom_victim)) {
+        current_proc->reclaiming || (current_proc->mm && current_proc->mm->oom_victim) ||
+        current_proc->tg->exiting) {
         return 1;
     }
     return frame_free_count() > mem_reserve_frames();
 }
 
-/**
- * Whether reclaim may write dirty pages back from here: inside a system call
- * with interrupts on, where a writeback may sleep.
- *
- * A page fault enters with interrupts off and outside any call, and
- * `block_request` panics when a device that sleeps its caller is reached
- * there.
- */
-static int may_write_back(void)
+/** The buffer cache as a source: its walks start at its oldest buffer, so
+ * a second pass at once would look at the same buffers. */
+static uint32_t bcache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
-    return kirq_enabled() && proc_in_syscall();
+    (void)s;
+    sc->same = 1;
+    return bcache_scan(sc->want, sc->scan, sc->may_sleep, &sc->written, &sc->scanned);
 }
 
-/** The calling process is marked as reclaiming meanwhile, so that the
+/** The buffer cache's count of changes (`bcache_changes`). */
+static uint64_t bcache_source_changes(struct mem_shrinker *s)
+{
+    (void)s;
+    return bcache_changes();
+}
+
+/** The file cache as a source. */
+static uint32_t filecache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
+{
+    (void)s;
+    return filecache_scan(sc->want, sc->scan, &sc->scanned, &sc->same);
+}
+
+/** The file cache's changes, and every frame whose last user entry went,
+ * since a page of the cache that a program mapped is freed only then. */
+static uint64_t filecache_source_changes(struct mem_shrinker *s)
+{
+    struct lru_counts lru;
+
+    (void)s;
+    lru_counts(&lru);
+    return filecache_changes() + lru.unmapped;
+}
+
+/** The disk page cache as a source: a pass short of `want` has looked at
+ * each page it holds, and its walk always starts at the first slot. */
+static uint32_t pagecache_source(struct mem_shrinker *s, struct mem_shrink_control *sc)
+{
+    uint32_t held = pc_resident(), freed = pc_shrink(sc->want, sc->may_sleep, &sc->written);
+
+    (void)s;
+    sc->scanned = freed < sc->want ? held : freed;
+    sc->same = 1;
+    return freed;
+}
+
+/** The disk page cache's count of changes (`pc_changes`). */
+static uint64_t pagecache_source_changes(struct mem_shrinker *s)
+{
+    (void)s;
+    return pc_changes();
+}
+
+/* The caches, which reclaim asks before the registered shrinkers. */
+#define CACHE_SOURCES 3
+static struct mem_shrinker cache_sources[CACHE_SOURCES] = {
+    MEM_SHRINKER_INIT("bcache", NULL, bcache_source, bcache_source_changes),
+    MEM_SHRINKER_INIT("filecache", NULL, filecache_source, filecache_source_changes),
+    MEM_SHRINKER_INIT("pagecache", NULL, pagecache_source, pagecache_source_changes)};
+
+/**
+ * Ask the source `s` for `want` frames, letting it look at `scan` entries;
+ * returns the frames it freed and adds what it wrote back to `*written` and
+ * what it looked at to `*scanned`. A source that gave nothing on its last
+ * pass, which would look at the same entries again, is not asked while its
+ * `changes` stands where it stood before that pass, nor marked so when it
+ * passed over frames within memory.low, which the round may take next.
+ * The big lock is held.
+ */
+static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan, int can_write,
+                           uint32_t *written, uint64_t *scanned)
+{
+    struct mem_shrink_control sc;
+    uint64_t changes = s->changes ? s->changes(s) : 0;
+    uint32_t freed, start;
+    int passed = low_passed;
+
+    if (s->idle && s->changes && changes == s->idle_at) {
+        s->counts.skipped++;
+        return 0;
+    }
+    s->idle = 0;
+    k_memset(&sc, 0, sizeof(sc));
+    sc.want = want;
+    sc.scan = scan;
+    sc.may_sleep = can_write;
+    low_passed = 0;
+    start = timer_now_us();
+    if (s->scan) {
+        freed = s->scan(s, &sc);
+    } else {
+        freed = s->shrink(s, want, can_write);
+        sc.scanned = freed ? freed : 1u;
+        sc.same = 1;
+    }
+    s->counts.time_us += (uint32_t)(timer_now_us() - start);
+    s->counts.calls++;
+    s->counts.scanned += sc.scanned;
+    s->counts.freed += freed;
+    s->counts.written += sc.written;
+    if (freed == 0) {
+        s->counts.fruitless++;
+        if (sc.same && s->changes && !low_passed) {
+            s->idle = 1;
+            s->idle_at = changes;
+        }
+    }
+    low_passed |= passed;
+    *written += sc.written;
+    *scanned += sc.scanned;
+    return freed;
+}
+
+/** Ask the caches and then each registered shrinker until `want` frames
+ * came back; returns how many did. The next shrinker is read before the
+ * call, so a shrinker may unregister itself. */
+static uint32_t sources_round(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                              uint64_t *scanned)
+{
+    struct mem_shrinker *s, *next;
+    uint32_t got = 0;
+    int i;
+
+    for (i = 0; i < CACHE_SOURCES && got < want; i++) {
+        got += source_ask(&cache_sources[i], want - got, scan, can_write, written, scanned);
+    }
+    for (s = shrinkers; s && got < want; s = next) {
+        next = s->next;
+        got += source_ask(s, want - got, scan, can_write, written, scanned);
+    }
+    return got;
+}
+
+/** One batch: a round of the sources that passes over frames within
+ * memory.low, and when it gave nothing and passed some over, a round that
+ * takes them, as Linux's shrink_node retries with memcg_low_reclaim. */
+static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
+                              uint64_t *scanned)
+{
+    uint32_t got;
+
+    low_passed = 0;
+    got = sources_round(want, scan, can_write, written, scanned);
+    if (got == 0 && low_passed) {
+        low_protect = 0;
+        got = sources_round(want, scan, can_write, written, scanned);
+        low_protect = 1;
+        if (got != 0 && charge_ops && charge_ops->low_breached) {
+            charge_ops->low_breached();
+        }
+    }
+    return got;
+}
+
+int mem_frame_protected(uintptr_t phys)
+{
+    int id;
+
+    if (!low_protect || !charge_ops || !charge_ops->protected) {
+        return 0;
+    }
+    id = paging_frame_group(phys);
+    if (id > 0 && charge_ops->protected(id)) {
+        low_passed = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/** Log a reclaim that gave `got` frames back, `written` of them written
+ * back, from `before` free: at most 10 such lines in 5 seconds, with the
+ * count of those held back on the next, but every one that wrote back. */
+static void reclaim_log(uint32_t got, uint32_t written, size_t before)
+{
+    uint64_t now = tick_count();
+
+    if (now - log_start >= 5u * TICK_HZ) {
+        log_start = now;
+        log_count = 0;
+    }
+    if (written == 0 && log_count >= 10u) {
+        log_held++;
+        return;
+    }
+    log_count++;
+    klog(KLOG_INFO, "memory",
+         "reclaim: %d frames from the caches, %d written back, %ld free before", (int)got,
+         (int)written, (long)before);
+    if (log_held != 0) {
+        klog(KLOG_INFO, "memory", "reclaim: %d records held back", (int)log_held);
+        log_held = 0;
+    }
+}
+
+/**
+ * Give frames back in batches of RECLAIM_BATCH, each source looking at no
+ * more than `scan` entries a batch, until the free count reaches `target`,
+ * `most` came back or a batch gave nothing; returns how many came back.
+ * `give_way` lets other threads and interrupts have the big lock between
+ * two batches (`sched_give_way`). Only kswapd writes dirty entries back.
+ * Frames another thread gives back let kswapd be woken again, as Linux's
+ * shrink_node clears `kswapd_failures`. The caller stalls on memory
+ * meanwhile (psi.h).
+ *
+ * The calling process is marked as reclaiming meanwhile, so that the
  * requests a writeback needs come from the reserve even when the caller
  * itself may not take from it: the writeback is what the reserve is kept
  * for. The caches and the shrinkers are walked under the big lock, taken
- * when the caller runs without it, until each has a lock of its own. */
-uint32_t mem_reclaim(void)
+ * when the caller runs without it, until each has a lock of its own.
+ */
+static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give_way)
 {
-    size_t before = frame_free_count();
-    uint32_t got = 0, written = 0;
-    int can_write = may_write_back();
+    size_t before = frame_free_count(), free;
+    uint32_t got = 0, written = 0, want, freed;
+    int is_kswapd = current_proc && current_proc == kswapd;
     int taken = !bkl_held();
+    uint64_t *scanned = is_kswapd ? &scanned_kswapd : &scanned_direct;
+    unsigned long pflags;
 
+    psi_memstall_enter(&pflags);
     if (taken) {
         bkl_enter();
     }
-
     if (current_proc) {
         current_proc->reclaiming++;
     }
-    while (frame_free_count() < high_mark()) {
-        size_t short_by = high_mark() - frame_free_count();
-        uint32_t want = (uint32_t)short_by == short_by ? (uint32_t)short_by : 0xFFFFFFFFu;
-        uint32_t freed = bcache_shrink(want, can_write, &written);
-
-        if (freed < want) {
-            freed += filecache_shrink(want - freed);
+    while (got < most && (free = frame_free_count()) < target) {
+        want = target - free < (size_t)RECLAIM_BATCH ? (uint32_t)(target - free) : RECLAIM_BATCH;
+        if (want > most - got) {
+            want = most - got;
         }
-        if (freed < want) {
-            freed += pc_shrink(want - freed, can_write, &written);
-        }
-        if (freed < want) {
-            freed += shrinkers_shrink(want - freed, can_write);
-        }
+        freed = reclaim_batch(want, scan, is_kswapd, &written, scanned);
         if (freed == 0) {
             break;
         }
         got += freed;
+        if (is_kswapd) {
+            kswapd_progress++;
+            wq_wake_all(&throttle_wq);
+        }
+        if (give_way) {
+            sched_give_way();
+        }
     }
     if (current_proc) {
         current_proc->reclaiming--;
     }
-    reclaimed_frames += got;
+    if (is_kswapd) {
+        kswapd_frames += got;
+    } else {
+        reclaimed_frames += got;
+        if (got != 0) {
+            kswapd_failures = 0;
+        }
+    }
     if (taken) {
         bkl_exit();
     }
+    psi_memstall_leave(&pflags);
     if (got) {
-        klog(KLOG_INFO, "memory",
-             "reclaim: %d frames from the caches, %d written back, %ld free before", (int)got,
-             (int)written, (long)before);
+        reclaim_log(got, written, before);
+    }
+    return got;
+}
+
+/** Whether a throttled allocator may go on; its wait's condition. */
+static int throttle_done(void *arg)
+{
+    const uint64_t *until = arg;
+
+    return tick_count() >= until[0] || kswapd_progress != (uint32_t)until[1] ||
+           frame_free_count() >= wmark_min;
+}
+
+/**
+ * Wait up to `ticks` for kswapd's next productive batch, as Linux's
+ * reclaim_throttle, stalled on memory meanwhile. Not in a kernel thread,
+ * which kswapd may need, nor with interrupts off, where the caller only
+ * gives way. The wait lets the big lock go; a fatal signal ends it.
+ */
+static void reclaim_throttle(uint32_t ticks)
+{
+    uint64_t until[2];
+    unsigned long pflags;
+    int asleep;
+
+    if (!current_proc || proc_is_kthread(current_proc) || !kirq_enabled() || in_interrupt()) {
+        sched_give_way();
+        return;
+    }
+    until[0] = tick_count() + ticks;
+    until[1] = kswapd_progress;
+    throttles++;
+    psi_memstall_enter(&pflags);
+    asleep = psi_memsleep_enter();
+    (void)proc_wait_set(until[0], 0, 0, 0);
+    (void)wq_wait_event_killable(&throttle_wq, throttle_done, until, "reclaim_throttle");
+    (void)proc_wait_set(0, 0, 0, 0);
+    psi_memsleep_leave(asleep);
+    psi_memstall_leave(&pflags);
+}
+
+/** Wake kswapd, unless it is awake already or the last RECLAIM_RETRIES
+ * turns in a row gave nothing back, as Linux's wakeup_kswapd leaves a node
+ * whose `kswapd_failures` reached MAX_RECLAIM_RETRIES to direct reclaim.
+ * Any context. */
+static void kswapd_wake(void)
+{
+    if (!kswapd || kswapd_woken || kswapd_failures >= RECLAIM_RETRIES) {
+        return;
+    }
+    kswapd_woken = 1;
+    wq_wake_all(&kswapd_wq);
+}
+
+/** Rounds up to the high watermark, as kswapd's, but writing nothing back:
+ * kswapd is woken for that, and the caller waits for its progress when the
+ * rounds gave nothing. */
+uint32_t mem_reclaim(void)
+{
+    uint32_t got;
+
+    wmark_ready();
+    kswapd_wake();
+    got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
+    if (got == 0) {
+        reclaim_throttle(THROTTLE_WRITEBACK_TICKS);
     }
     return got;
 }
 
 /** The caller holds the big lock and is marked as reclaiming, as in
- * `mem_reclaim`. */
+ * `mem_reclaim`; the cache is asked a batch at a time. */
 uint32_t mem_reclaim_cache(uint32_t want)
 {
-    uint32_t got;
+    uint32_t got = 0, freed, scanned, ask;
+    int same;
 
     if (current_proc) {
         current_proc->reclaiming++;
     }
-    got = filecache_shrink(want);
+    while (got < want) {
+        ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
+        scanned = 0;
+        freed = filecache_scan(ask, KSWAPD_SCAN, &scanned, &same);
+        scanned_direct += scanned;
+        got += freed;
+        if (freed == 0) {
+            break;
+        }
+    }
     if (current_proc) {
         current_proc->reclaiming--;
     }
@@ -238,17 +713,261 @@ uint32_t mem_reclaim_cache(uint32_t want)
     return got;
 }
 
-int mem_short(void)
+/** The working set read back since `*seen`, which moves to now: the pages
+ * whose recent eviction the refault history found (`lru_refault`), what a
+ * reclaim gave back that came back at once, so that reclaim that only
+ * churns the working set makes no progress. */
+static uint64_t reclaim_churn(uint64_t *seen)
 {
-    return !in_interrupt() && frame_free_count() < low_mark();
+    struct lru_counts c;
+    uint64_t working, churn;
+
+    lru_counts(&c);
+    working = c.activate_file + c.activate_anon;
+    churn = working - *seen;
+    *seen = working;
+    return churn;
 }
 
+/** Whether kswapd has a wake to take; its wait's condition. */
+static int kswapd_due(void *arg)
+{
+    (void)arg;
+    return kswapd_woken;
+}
+
+/**
+ * kswapd0: sleep until woken, then give frames back up to the high
+ * watermark, RECLAIM_BATCH at a time with the big lock let go between, as
+ * Linux's kswapd balances a node from the low watermark up to the high one
+ * (balance_pgdat, mm/vmscan.c). The thread is marked inside a call, as the
+ * writeback flusher is, so that the writes reclaim starts may sleep. Each
+ * productive batch wakes the throttled allocators.
+ */
+static void kswapd_main(void)
+{
+    uint32_t got;
+
+    arch_irq_enable();
+    for (;;) {
+        (void)wq_wait_event_idle(&kswapd_wq, kswapd_due, NULL);
+        kswapd_woken = 0;
+        current_proc->in_syscall = 1;
+        (void)reclaim_churn(&kswapd_refaults);
+        got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
+        current_proc->in_syscall = 0;
+        kswapds++;
+        if ((got == 0 || got <= reclaim_churn(&kswapd_refaults)) &&
+            frame_free_count() < wmark_low) {
+            kswapd_failures++;
+        } else {
+            kswapd_failures = 0;
+        }
+        wq_wake_all(&throttle_wq);
+    }
+}
+
+/** Mark the reclaim of the last turns as good again once the free count
+ * is back at the high watermark, as Linux clears `kswapd_failures` when a
+ * node is balanced again. */
+static void kswapd_note(size_t free)
+{
+    if (free < wmark_low) {
+        kswapd_wake();
+    } else if (free >= wmark_high) {
+        kswapd_failures = 0;
+    }
+}
+
+/** Start the window of `stall_sustained` when the free count goes below
+ * the min watermark, and end it when the count is back. From the tick. */
+static void short_note(size_t free)
+{
+    if (free >= wmark_min) {
+        short_on = 0;
+    } else if (!short_on) {
+        short_on = 1;
+        short_since = tick_count();
+        short_stall = psi_mem_some_us();
+    }
+}
+
+void mem_tick(void)
+{
+    psi_tick();
+    if (wmark_high != 0) {
+        size_t free = frame_free_count();
+
+        kswapd_note(free);
+        short_note(free);
+    }
+}
+
+/**
+ * Whether the free count has stayed below the min watermark for
+ * OOM_SUSTAIN_TICKS while threads stalled on memory for half that time or
+ * more: reclaim gives frames back, but they are taken again as fast, and
+ * the stall does not end, as when a working set no longer fits and each
+ * page reclaim evicts is read straight back. Linux leaves this thrashing
+ * to systemd-oomd, which ends a unit whose memory pressure stays past its
+ * limit. A yes starts the window again, so that the next victim waits for
+ * another. Under the big lock.
+ */
+static int stall_sustained(void)
+{
+    uint64_t now = tick_count(), stall;
+
+    if (!short_on || now - short_since < OOM_SUSTAIN_TICKS) {
+        return 0;
+    }
+    stall = psi_mem_some_us();
+    if (stall - short_stall < (now - short_since) * (1000000u / TICK_HZ) / 2u) {
+        return 0;
+    }
+    short_since = now;
+    short_stall = stall;
+    return 1;
+}
+
+int mem_short(void)
+{
+    size_t free;
+
+    if (in_interrupt()) {
+        return 0;
+    }
+    wmark_ready();
+    free = frame_free_count();
+    kswapd_note(free);
+    return free < wmark_min;
+}
+
+/** Choose a victim anywhere, taking the big lock if the caller runs
+ * without it. */
+static void balance_kill(void)
+{
+    int taken = !bkl_held();
+
+    if (taken) {
+        bkl_enter();
+    }
+    (void)mem_oom_kill_in(NULL, NULL, NULL);
+    if (taken) {
+        bkl_exit();
+    }
+}
+
+/**
+ * Reclaim RECLAIM_BATCH frames for a process that needs memory, as Linux's
+ * direct reclaim asks for SWAP_CLUSTER_MAX, and say whether to choose a
+ * victim. A reclaim makes progress when it gave back a frame, as Linux's
+ * did_some_progress; one without waits a tick for kswapd. After
+ * RECLAIM_RETRIES reclaims in a row without progress, by any process, over
+ * at least OOM_STALL_TICKS, with the count still below the min watermark,
+ * it returns 1, as Linux's should_reclaim_retry gives up after
+ * MAX_RECLAIM_RETRIES loops without progress and the allocator calls the
+ * OOM killer. A short burst, which reclaim keeps up with, never does.
+ * It returns 1 too for a stall that lasts though reclaim gives frames back
+ * (`stall_sustained`). Past DIRECT_MOST reclaimers the caller only waits
+ * for kswapd, which counts neither way.
+ */
+static int direct_reclaim(void)
+{
+    uint32_t got;
+    int taken = !bkl_held();
+
+    if (taken) {
+        bkl_enter();
+    }
+    if (stall_sustained()) {
+        if (taken) {
+            bkl_exit();
+        }
+        return 1;
+    }
+    if (direct_active >= DIRECT_MOST) {
+        if (taken) {
+            bkl_exit();
+        }
+        reclaim_throttle(THROTTLE_TICKS);
+        return 0;
+    }
+    direct_active++;
+    got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
+    direct_active--;
+    if (taken) {
+        bkl_exit();
+    }
+    if (got != 0 || frame_free_count() >= wmark_min) {
+        direct_failures = 0;
+        return 0;
+    }
+    if (direct_failures++ == 0) {
+        stall_since = tick_count();
+    }
+    reclaim_throttle(THROTTLE_TICKS);
+    if (direct_failures < RECLAIM_RETRIES || tick_count() - stall_since < OOM_STALL_TICKS ||
+        frame_free_count() >= wmark_min) {
+        return 0;
+    }
+    direct_failures = 0;
+    return 1;
+}
+
+/** Whether the caller may take from the reserve without reclaiming first
+ * while more than half of it is left: a process with privilege, as the
+ * login and the kernel's helpers run, one that reclaims, and one on its way
+ * out, as `mem_may_take` lets them take from it. */
+static int reserve_entitled(void)
+{
+    return (proc_privileged(current_proc) || current_proc->reclaiming ||
+            current_proc->tg->exiting || (current_proc->mm && current_proc->mm->oom_victim)) &&
+           frame_free_count() > mem_reserve_frames() / 2u;
+}
+
+/** Below the min watermark the caller reclaims for itself, and chooses a
+ * victim when the stall has lasted (`direct_reclaim`); a victim whose pages
+ * are still to come back is waited for instead (`mem_oom_kill_in`). A
+ * caller the reserve is kept for only wakes kswapd while it lasts. */
 void mem_balance(void)
 {
-    if (!mem_short()) {
+    if (!mem_short() || !current_proc || reserve_entitled()) {
         return;
     }
-    mem_reclaim();
+    if (direct_reclaim()) {
+        balance_kill();
+    }
+}
+
+/** Whether `mem_high_return`'s sleep is over; its wait's condition. */
+static int high_done(void *arg)
+{
+    return tick_count() >= *(const uint64_t *)arg;
+}
+
+void mem_high_return(void)
+{
+    uint32_t pages = current_proc->memcg_high, ticks;
+    uint64_t until;
+    unsigned long pflags;
+    int asleep;
+
+    current_proc->memcg_high = 0;
+    if (pages == 0 || !charge_ops || !charge_ops->high_delay || current_proc->tg->exiting) {
+        return;
+    }
+    ticks = charge_ops->high_delay(pages);
+    if (ticks == 0) {
+        return;
+    }
+    until = tick_count() + ticks;
+    psi_memstall_enter(&pflags);
+    asleep = psi_memsleep_enter();
+    (void)proc_wait_set(until, 0, 0, 0);
+    (void)wq_wait_event_killable(&high_wq, high_done, &until, "memcg_high");
+    (void)proc_wait_set(0, 0, 0, 0);
+    psi_memsleep_leave(asleep);
+    psi_memstall_leave(&pflags);
 }
 
 /** Whether `p` is process 1 or a kernel thread. */
@@ -367,6 +1086,90 @@ static int oom_score_show(struct procfs_text *t, int pid)
  * Linux's `proc_oom_score` (fs/proc/base.c) gives it. */
 static const struct proc_file_def oom_score_def = {"oom_score", oom_score_show};
 
+/* The text of /sys/kernel/debug/reclaim as it is made: `len` counts every
+ * byte, those past `cap` too, so that a call with no buffer sizes it. */
+struct reclaim_text {
+    char *buf;
+    uint32_t cap;
+    uint32_t len;
+};
+
+/** Append `s` to `t`. */
+static void rt_str(struct reclaim_text *t, const char *s)
+{
+    for (; *s; s++, t->len++) {
+        if (t->buf && t->len < t->cap) {
+            t->buf[t->len] = *s;
+        }
+    }
+}
+
+/** Append a space and `v` in decimal to `t`, by subtracting powers of ten,
+ * since i686's kernel has no 64-bit division. */
+static void rt_dec(struct reclaim_text *t, uint64_t v)
+{
+    uint64_t powers[20];
+    char digit[2] = {0, 0};
+    int n, shown = 0;
+
+    powers[0] = 1u;
+    for (n = 1; n < 20; n++) {
+        powers[n] = powers[n - 1] * 10u;
+    }
+    rt_str(t, " ");
+    for (n = 19; n >= 0; n--) {
+        for (digit[0] = '0'; v >= powers[n]; digit[0]++) {
+            v -= powers[n];
+        }
+        if (digit[0] != '0' || shown || n == 0) {
+            rt_str(t, digit);
+            shown = 1;
+        }
+    }
+}
+
+/** Append the line of the source `s` to `t`. */
+static void reclaim_row(struct reclaim_text *t, const struct mem_shrinker *s)
+{
+    const struct mem_shrinker_counts *c = &s->counts;
+
+    rt_str(t, s->name ? s->name : "shrinker");
+    rt_dec(t, c->calls);
+    rt_dec(t, c->scanned);
+    rt_dec(t, c->freed);
+    rt_dec(t, c->written);
+    rt_dec(t, c->fruitless);
+    rt_dec(t, c->skipped);
+    rt_dec(t, c->time_us);
+    rt_str(t, "\n");
+}
+
+/** /sys/kernel/debug/reclaim: a header, then a line for each source, the
+ * caches first and then the shrinkers in the order reclaim asks them. */
+static int32_t reclaim_show(void *data, char *buf, uint32_t cap)
+{
+    struct reclaim_text t;
+    const struct mem_shrinker *s;
+    int i;
+
+    (void)data;
+    t.buf = buf;
+    t.cap = cap;
+    t.len = 0;
+    rt_str(&t, "source calls scanned freed written fruitless skipped time_us\n");
+    for (i = 0; i < CACHE_SOURCES; i++) {
+        reclaim_row(&t, &cache_sources[i]);
+    }
+    for (s = shrinkers; s; s = s->next) {
+        reclaim_row(&t, s);
+    }
+    return (int32_t)t.len;
+}
+
+static const struct debugfs_text_ops reclaim_ops = {reclaim_show, NULL};
+
+/** Also the watermarks' files under /proc/sys/vm, kswapd and
+ * /sys/kernel/debug/reclaim. */
 void mem_start(void)
 {
     int rc = proc_file_register(&oom_score_def);
@@ -374,6 +1177,22 @@ void mem_start(void)
     if (rc != 0) {
         klog(KLOG_ERR, "memory", "refused: oom_score: %d", rc);
     }
+    wmark_ready();
+    if (sysctl_register(&min_free_def) != 0 || sysctl_register(&scale_def) != 0) {
+        klog(KLOG_ERR, "memory", "refused: vm/min_free_kbytes or vm/watermark_scale_factor");
+    }
+    wait_queue_init_named(&kswapd_wq, "kswapd_wq");
+    wait_queue_init_named(&throttle_wq, "reclaim_throttle_wq");
+    wait_queue_init_named(&high_wq, "memcg_high_wq");
+    if (debugfs_create_text("reclaim", 0444u, &reclaim_ops, NULL) != 0) {
+        klog(KLOG_ERR, "memory", "refused: /sys/kernel/debug/reclaim");
+    }
+    kswapd = kthread_create("kswapd0", kswapd_main);
+    if (!kswapd) {
+        klog(KLOG_ERR, "memory", "refused: kswapd0: no record");
+    }
+    klog(KLOG_INFO, "memory", "watermarks: min %ld low %ld high %ld frames, reserve %ld",
+         (long)wmark_min, (long)wmark_low, (long)wmark_high, (long)mem_reserve_frames());
 }
 
 /** Whether every process sharing `mm` may be killed with its owner. The
@@ -392,9 +1211,6 @@ static int oom_may_kill_space(const struct mm *mm)
     }
     return 1;
 }
-
-/* The registered controller's charges, or NULL. */
-static const struct mem_charge_ops *charge_ops;
 
 /** The id of `p`'s memory group, or 0 before a controller registers. */
 static int oom_group_of(const process_t *p)
@@ -641,9 +1457,10 @@ void mem_oom_fault(void)
         return;
     }
     if (!(charge_ops && charge_ops->oom()) && paging_frames_exhausted()) {
-        mem_reclaim();
+        wmark_ready();
+        kswapd_wake();
         /* Pages on their way to swap free frames once written. */
-        if (paging_frames_exhausted() && !swap_writeback_wait()) {
+        if (direct_reclaim() && paging_frames_exhausted() && !swap_writeback_wait()) {
             swap_log_counts();
             (void)mem_oom_kill_in(NULL, NULL, NULL);
         }

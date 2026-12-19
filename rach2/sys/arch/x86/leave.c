@@ -7,6 +7,7 @@
 #include "debugreg.h"
 #include "../../syscall.h"
 #include "../../lib/kirq.h"
+#include "../../mm/pressure.h"
 #include "../../proc/process.h"
 #include "../../proc/ptrace.h"
 #include "../../proc/rseq.h"
@@ -37,6 +38,30 @@ static int leave_rseq_unlocked(isr_params_t *params, process_t *p, int *failed)
 }
 
 /**
+ * The penalty of the frames the thread `p` was charged past memory.high
+ * (`mem_high_return`), under the big lock, taken here when the entry ran
+ * without it (`locked` 0), with interrupts on and the thread marked in a
+ * call, as the signal work runs. Interrupts are off again at the return,
+ * and the big lock is held: returns 1, the caller's new `locked`.
+ */
+static int leave_memhigh(process_t *p, int locked)
+{
+    uint32_t was_in_call = p->in_syscall;
+    uint32_t flags;
+
+    if (!locked) {
+        bkl_enter();
+    }
+    p->in_syscall = 1;
+    flags = kirq_save();
+    kirq_restore(flags | 0x200u);
+    mem_high_return();
+    (void)kirq_save();
+    p->in_syscall = was_in_call;
+    return 1;
+}
+
+/**
  * The return to user mode's work, which the thread's work bits or threads
  * ended and not yet freed (`proc_dead_threads`) call for, with interrupts
  * off and the big lock held when `locked` says the entry took it, which
@@ -50,10 +75,13 @@ static int leave_rseq_unlocked(isr_params_t *params, process_t *p, int *failed)
  * (`proc_tick_signals_own`), a signal to deliver and the thread's rseq
  * area (`rseq_return`), when `signal_return_work` or `rseq_notify` says so;
  * then the debug registers (`debugreg_resume`) and a timed wake's record
- * (`waketime_return`). An entry that ran without the big lock and has only
- * the rseq area to update does so without it (`rseq_return_unlocked`), as
- * Linux's rseq_handle_notify_resume takes no lock, and takes the lock only
- * for a signal that came meanwhile or for the area's failure.
+ * (`waketime_return`). Before all of them comes the penalty of charges past
+ * memory.high (`leave_memhigh`), whose sleep a signal ends, so that the
+ * signal is delivered after it. An entry that ran without the big lock and
+ * has only the rseq area to update does so without it
+ * (`rseq_return_unlocked`), as Linux's rseq_handle_notify_resume takes no
+ * lock, and takes the lock only for a signal that came meanwhile or for the
+ * area's failure.
  *
  * The user copies of signal and rseq work run with interrupts on, and may
  * sleep on a fault. When interrupts go off again, a migration, a tick's
@@ -84,6 +112,9 @@ K_NOINLINE void isr_leave_work(isr_params_t *params, process_t *p, int locked)
     int signalled = 0;
     int rseq_failed = 0;
 
+    if ((work & WORK_MEMHIGH) && p->memcg_high != 0) {
+        locked = leave_memhigh(p, locked);
+    }
     for (;;) {
         if (work & WORK_LOOP) {
             syscall_loop_drain();

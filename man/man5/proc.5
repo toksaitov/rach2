@@ -543,23 +543,53 @@ list when they went, since boot;
 nr_file_pages, the pages of the page and buffer caches, pgpgin and pgpgout,
 the kibibytes read from and written to the whole disks since boot,
 nr_anon_transparent_hugepages, the transparent huge pages mapped, each
-once however many processes map it, the huge zero page aside; nr_swapcached, the pages of the swap cache, and
-pswpin and pswpout, the pages read from swap and written to it since boot;
-pgactivate and pgdeactivate, the pages the scans of the page lists
-moved to an active list and to an inactive one, and pgrefill, the pages the
-scans of the active lists looked at; pgsteal_direct, the frames reclaim has
-taken back from the caches and the drivers for the processes that needed
-them; pgscan_anon, pgscan_file, pgsteal_anon and pgsteal_file, the pages the
-scans of the inactive lists looked at and freed, of each kind; oom_kill,
-the processes the kernel has chosen to end when memory ran out; and
-unevictable_pgs_culled and unevictable_pgs_rescued, the pages put on the
-unevictable list and taken back off it, since boot; then the events of transparent huge pages the kernel counts:
+once however many processes map it, the huge zero page aside;
+nr_swapcached, the pages of the swap cache, and pswpin and pswpout, the
+pages read from swap and written to it since boot; pgactivate and
+pgdeactivate, the pages the scans of the page lists moved to an active
+list and to an inactive one, and pgrefill, the pages the scans of the
+active lists looked at; pgsteal_kswapd and pgsteal_direct, the frames the
+background reclaim thread and the processes that needed them have taken
+back from the caches and the drivers; pgscan_kswapd and pgscan_direct, the
+entries each looked at in the caches, the drivers' shrinkers and the page
+lists; pgscan_direct_throttle, the times a process waited for the
+background thread instead of reclaiming; pgscan_anon, pgscan_file,
+pgsteal_anon and pgsteal_file, the pages the scans of the inactive lists
+looked at and freed, of each kind; pageoutrun, the background thread's
+turns; oom_kill, the processes the kernel has chosen to end when memory
+ran out; and unevictable_pgs_culled and unevictable_pgs_rescued, the pages
+put on the unevictable list and taken back off it, since boot; then the
+events of transparent huge pages the kernel counts:
 thp_fault_alloc, thp_fault_fallback, thp_collapse_alloc,
 thp_collapse_alloc_failed, thp_split_page, thp_underused_split_page,
 thp_split_pmd, thp_zero_page_alloc and thp_zero_page_alloc_failed.
 procps-ng's
 .Xr vmstat 8
 reads it, and takes a counter it does not find as 0.
+.It Pa /proc/pressure/io , /proc/pressure/memory , /proc/pressure/cpu
+The time tasks lost waiting for a resource, in Linux's form:
+.Bd -literal -offset indent
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+.Ed
+.Pp
+The
+.Ql some
+line counts the time at least one task waited, and
+.Ql full
+the time every task that could have run waited at once, each against the
+processors there are: avg10, avg60 and avg300 are the per cent of the
+last 10, 60 and 300 seconds, decayed every two seconds as Linux's load
+average is, and total the microseconds since boot.
+A task waits on io while it sleeps for a read or write of a disk, on
+memory while it reclaims the caches itself or reads again a file page
+that reclaim dropped recently enough to count in the working set, and on cpu
+while it is ready to run and no processor is free.
+The background reclaim thread's turns count on memory too.
+The cpu file's
+.Ql full
+line is always 0, as Linux's is for the whole system.
+systemd-oomd will not start without the three files.
 .It Pa /proc/locks
 A line for each advisory lock held, the newest first, in Linux's form:
 .Bd -literal -offset indent
@@ -846,7 +876,10 @@ disk window's, and the file page cache's, the pages of ext2 files that
 exec and private mappings read, kept while memory is free.
 .Li MemAvailable
 is free memory plus both caches and
-.Li KReclaimable .
+.Li KReclaimable ,
+less the memory kept back below the high watermark, the reserve among
+it, which no program is given, as Linux subtracts it; it is never below 0.
+Linux also keeps back up to half of the caches, which Rach2 does not.
 .Li SwapCached
 is the memory of the swap cache: pages that a swap slot also holds or is
 about to hold.
@@ -1583,6 +1616,18 @@ a new one at each read;
 .Xr mmap 2
 counts them, which a write sets for the next mapping; a process already
 past a value written keeps what it has;
+.Pa vm/min_free_kbytes ,
+the kibibytes of memory the kernel keeps free for its own needs, Linux's
+square root of 16 times the kibibytes managed, at least 128 and at most
+262144, from 0 to 2147483647, kept above the kernel's own reserve: below
+the reserve, this and one step the background reclaim thread wakes and
+reclaims up to a step more, and below the reserve and this an allocation
+reclaims for itself; a write moves the marks at once;
+.Pa vm/watermark_scale_factor ,
+10, the step between the marks in ten-thousandths of memory, used when
+it is larger than a quarter of
+.Pa vm/min_free_kbytes ,
+from 1 to 3000;
 .Pa vm/swappiness ,
 60, from 0 to 200, the share of each reclaim, in two-hundredths, that the
 anonymous page lists are asked for while a swap area takes pages, the file

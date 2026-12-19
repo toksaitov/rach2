@@ -10,6 +10,7 @@
 #include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../mm/psi.h"
 #include "../../panic.h"
 #include "../proc_hooks.h"
 #include "../process.h"
@@ -122,6 +123,7 @@ static void refs_put(struct cgroup *group, uint32_t count)
         for (i = controller_count; i != 0; i--) {
             state_drop(group, i - 1);
         }
+        psi_group_free(group->psi);
         kfree(group->nodes);
         kfree(group);
         group = parent;
@@ -344,12 +346,18 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out)
     group->css.group = group;
     group->parent = parent;
     k_memcpy(group->name, name, k_strlen(name) + 1);
+    group->psi = psi_group_new();
+    if (!group->psi) {
+        kfree(group);
+        return -ENOMEM;
+    }
     for (i = 0; i < controller_count; i++) {
         rc = state_make(group, i);
         if (rc) {
             while (i != 0) {
                 state_drop(group, --i);
             }
+            psi_group_free(group->psi);
             kfree(group);
             return rc;
         }

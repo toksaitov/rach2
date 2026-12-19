@@ -31,11 +31,12 @@ void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
 }
 
 /** No eviction is remembered, so no page refaults. */
-void lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
+int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
 {
     (void)a;
     (void)b;
     (void)phys;
+    return 0;
 }
 
 /** No entry maps the frame. */

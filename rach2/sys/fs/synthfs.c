@@ -762,6 +762,8 @@ static const char *synth_fixed_proc_dir(int kind, int pid)
         return "/proc/acpi";
     case VNODE_PROC_FS_DIR:
         return "/proc/fs";
+    case VNODE_PROC_PRESSURE_DIR:
+        return "/proc/pressure";
     case VNODE_PROC_BUS_DIR:
         return pid < 0 ? "/proc/bus" : "/proc/bus/input";
     default:
@@ -2598,6 +2600,30 @@ static int synth_classify_irq(const struct comp *c, int n, struct vpath *vp)
     return vp->kind;
 }
 
+/** Classify the components `c` of `n` below /proc/pressure: the directory
+ * and its files of the resources (mm/psi.h). */
+static int synth_classify_pressure(const struct comp *c, int n, struct vpath *vp)
+{
+    vp->kind = n == 0                    ? VNODE_PROC_PRESSURE_DIR
+               : comp_eq(c[0], "io")     ? VNODE_PROC_PRESSURE_IO
+               : comp_eq(c[0], "memory") ? VNODE_PROC_PRESSURE_MEM
+               : comp_eq(c[0], "cpu")    ? VNODE_PROC_PRESSURE_CPU
+                                         : VNODE_ENOENT;
+    if (n > 1 && vp->kind != VNODE_ENOENT) {
+        vp->kind = VNODE_ENOTDIR;
+    }
+    return vp->kind;
+}
+
+/* The directories of /proc whose classifiers take the components below
+ * them. */
+static const struct {
+    const char *name;
+    int (*classify)(const struct comp *c, int n, struct vpath *vp);
+} synth_proc_dirs[] = {{"sys", synth_classify_sys},         {"net", synth_classify_net},
+                       {"sysvipc", synth_classify_sysvipc}, {"pressure", synth_classify_pressure},
+                       {"asound", synth_classify_asound},   {"bus", synth_classify_bus}};
+
 /** Classify the components `c` of `n` from "proc": its fixed names first,
  * since `cmdline`, `self` and the rest are not numbers, then a process by
  * its pid; a pid of 0, the kernel's idle context, is no process's. Below
@@ -2605,6 +2631,7 @@ static int synth_classify_irq(const struct comp *c, int n, struct vpath *vp)
 static int synth_classify_proc(const struct comp *c, int n, struct vpath *vp)
 {
     int pid;
+    size_t i;
 
     if (n == 1) {
         vp->kind = VNODE_PROC_DIR;
@@ -2624,14 +2651,10 @@ static int synth_classify_proc(const struct comp *c, int n, struct vpath *vp)
             vp->kind = VNODE_ENOTDIR;
         return vp->kind;
     }
-    if (comp_eq(c[1], "sys")) {
-        return synth_classify_sys(c + 2, n - 2, vp);
-    }
-    if (comp_eq(c[1], "net")) {
-        return synth_classify_net(c + 2, n - 2, vp);
-    }
-    if (comp_eq(c[1], "sysvipc")) {
-        return synth_classify_sysvipc(c + 2, n - 2, vp);
+    for (i = 0; i < sizeof(synth_proc_dirs) / sizeof(synth_proc_dirs[0]); i++) {
+        if (comp_eq(c[1], synth_proc_dirs[i].name)) {
+            return synth_proc_dirs[i].classify(c + 2, n - 2, vp);
+        }
     }
     if (comp_eq(c[1], "irq")) {
         return synth_classify_irq(c, n, vp);
@@ -2649,12 +2672,6 @@ static int synth_classify_proc(const struct comp *c, int n, struct vpath *vp)
                    : n == 3                     ? VNODE_PROC_FS_LOCKWAIT
                                                 : VNODE_ENOTDIR;
         return vp->kind;
-    }
-    if (comp_eq(c[1], "asound")) {
-        return synth_classify_asound(c + 2, n - 2, vp);
-    }
-    if (comp_eq(c[1], "bus")) {
-        return synth_classify_bus(c + 2, n - 2, vp);
     }
     if (comp_eq(c[1], "thread-self")) {
         vp->pid = SYNTH_PID_SELF;

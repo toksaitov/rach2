@@ -3,27 +3,46 @@
  * gives frames up when they run short.
  *
  * The page cache and the buffer cache together have a target of a quarter
- * of managed memory, half each, which is the most either grows to; they
- * take frames as they fill and give them back under pressure: when free
- * frames fall below the low mark, reclaim evicts clean cached pages and
- * buffers and, from a system call, writes dirty ones back, then asks the
- * shrinkers drivers registered, until the free count is above the high
- * mark or nothing is left to give. It runs before
- * the allocation that needed the room: in fork, exec, mmap and brk, and
- * before a user page is backed for a fault or a copy. After a refused user
- * fault has dropped its address-space locks, `mem_oom_fault` reclaims clean
- * frames and chooses a victim if the caller's usable pools are still empty.
- * The allocators themselves never sleep.
+ * of managed memory, half each, which is the most either grows to; the file
+ * cache takes what free memory is left above the high watermark. They give
+ * frames back under pressure, as Linux's zones do at their watermarks: below
+ * the low watermark kswapd, a kernel thread, evicts clean cached pages and
+ * buffers, writes dirty ones back and asks the shrinkers drivers registered,
+ * a batch at a time with the big lock let go between, until the free count
+ * is at the high watermark or a whole round gives nothing. Each source looks
+ * at a bounded number of entries in a batch, those it keeps included, and
+ * one that looked at all it had and gave nothing is passed over until it
+ * says something changed (`changes`), so no pass walks an unchanged list
+ * again. An allocation that finds the count below the min watermark
+ * reclaims a small batch for itself first, writing nothing back, as Linux's
+ * direct reclaim leaves writeback to kswapd: in fork, exec, mmap and brk,
+ * and before a user page is backed for a fault or a copy. One that gets
+ * nothing back waits a tick for kswapd's progress, with no lock of its own
+ * held, as Linux's reclaim_throttle. Only when such reclaims have given
+ * nothing back, or only the working set's refaults, sixteen times in a row
+ * and for a second, with the count still below min, does the caller choose
+ * a victim, as Linux's allocator calls the OOM killer once its retries make
+ * no progress, and the next victim waits for the last one's pages. After a
+ * refused user fault has dropped its address-space locks, `mem_oom_fault`
+ * reclaims clean frames and chooses a victim if the caller's usable pools
+ * are still empty. The allocators themselves never sleep.
+ *
+ * The watermarks lie above the reserve: min is the reserve plus
+ * vm.min_free_kbytes, int_sqrt(16 x managed KiB) at boot, and low and high
+ * each a step above the one before, vm.watermark_scale_factor ten-
+ * thousandths of managed memory or a quarter of min_free_kbytes, whichever
+ * is more. A machine of 16 GiB has them at about 528, 544 and 561 MiB.
  *
  * A reserve, a thirty-second of managed memory, is kept for the kernel's
- * own completion and writeback and for an administrator: a frame taken on
- * behalf of a process without privilege (`proc_privileged`) is refused once
- * the free count is inside the reserve, so a user that has used everything
- * else finds its fork refused with ENOMEM while root can still log in and
- * act. Interrupt handlers and the kernel outside any process take from the
- * reserve. The size is enough for a login: on the console that is a fork by
- * init and the pages two programs touch, and a machine of 128 MiB keeps
- * back 4 MiB.
+ * own completion and writeback, for reclaim, for an administrator and for
+ * a process on its way out: a frame taken on behalf of a process without
+ * privilege (`proc_privileged`) is refused once the free count is inside
+ * the reserve, unless the process is reclaiming or exiting, so a user that
+ * has used everything else finds its fork refused with ENOMEM while root
+ * can still log in and act and a dying process can still finish. Interrupt
+ * handlers and the kernel outside any process take from the reserve. The
+ * size is enough for a login: on the console that is a fork by init and the
+ * pages two programs touch, and a machine of 128 MiB keeps back 4 MiB.
  */
 #ifndef _PRESSURE_H_
 #define _PRESSURE_H_
@@ -38,9 +57,14 @@ struct process;
 struct mm;
 
 struct mem_pressure_counts {
-    size_t charged;     /* managed frames currently in use */
-    uint64_t reclaimed; /* frames returned by direct reclaim since boot */
-    uint64_t oom_kills; /* address spaces selected since boot */
+    size_t charged;            /* managed frames currently in use */
+    uint64_t reclaimed;        /* frames direct reclaim returned since boot */
+    uint64_t reclaimed_kswapd; /* frames kswapd returned since boot */
+    uint64_t scanned;          /* entries direct reclaim looked at */
+    uint64_t scanned_kswapd;   /* entries kswapd looked at */
+    uint64_t throttled;        /* direct reclaims that waited for kswapd */
+    uint64_t kswapd_runs;      /* turns kswapd took since boot */
+    uint64_t oom_kills;        /* address spaces selected since boot */
 };
 
 /** Read the system-wide pressure counters. The caller holds the big lock. */
@@ -59,9 +83,11 @@ void mem_start(void);
 
 /** Handle a refused user fault, with the big lock held and no other lock:
  * a fault a group's memory.max refused ends a victim inside the group
- * (`mem_charge_ops`), another reclaims, waits while pages are being written
- * to swap (`swap_writeback_wait`), and ends a victim anywhere when that
- * gave nothing back. The instruction can retry after reclaim, while the
+ * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd
+ * when that gave nothing, and ends a victim anywhere only once reclaim has
+ * made no progress for a second or the stall has lasted (`mem_balance`),
+ * and no pages are being written to swap (`swap_writeback_wait`), whose
+ * writes free frames. The instruction retries after reclaim, while the
  * writes go on, or while a victim exits. */
 void mem_oom_fault(void);
 
@@ -74,11 +100,23 @@ size_t mem_cache_target(void);
  * frame allocator manages. */
 size_t mem_reserve_frames(void);
 
+/** The min, low and high watermarks, in free frames: each is the reserve
+ * plus Linux's watermark of the same name, which vm.min_free_kbytes and
+ * vm.watermark_scale_factor set (__setup_per_zone_wmarks). */
+size_t mem_wmark_min(void);
+size_t mem_wmark_low(void);
+size_t mem_wmark_high(void);
+
+/** Wake kswapd from the tick if the free count is below the low watermark,
+ * for an allocation that passed no `mem_short`. The big lock is held. */
+void mem_tick(void);
+
 /**
  * Whether a frame may be taken now: 1 unless the free count is at or below
  * the reserve and the caller acts for a process without privilege that is
- * neither reclaiming nor exiting as an OOM victim. An interrupt handler
- * and the kernel outside any process may always take one. `user_page` says
+ * neither reclaiming nor exiting, as an OOM victim or of its own accord. An
+ * interrupt handler and the kernel outside any process may always take one.
+ * `user_page` says
  * the frame is for a user page rather than a kernel object, both refused
  * alike.
  */
@@ -87,16 +125,62 @@ int mem_may_take(int user_page);
 /*
  * A driver's memory that reclaim may take back, as Linux's struct shrinker:
  * a GPU driver's purgeable buffers, whose contents the program said it can
- * lose. `shrink` frees up to `want` frames of it and returns how many it
- * freed; `may_sleep` is 1 only from a system call with interrupts on, and
- * with 0 it must not sleep, since reclaim also runs inside a page fault.
- * The record is the driver's, embedded in its own, and is called under the
- * big kernel lock.
+ * lose, or a cache's clean entries. The record is the driver's, embedded in
+ * its own, and is called under the big kernel lock.
+ *
+ * shrink: free up to `want` frames and return how many were freed;
+ *   `may_sleep` is 1 only for kswapd, and with 0 it must not sleep, since
+ *   reclaim also runs inside a page fault. Reclaim calls it when `scan` is
+ *   NULL, for a shrinker whose memory is a few entries freed whole.
+ * name: what /sys/kernel/debug/reclaim calls it.
+ * scan: free up to `sc->want` frames, looking at no more than `sc->scan`
+ *   entries, those it keeps included, as Linux's scan_objects looks at
+ *   nr_to_scan; set `sc->scanned` and `sc->written`, and `sc->same` when a
+ *   pass made at once would look at the same entries again: its walk starts
+ *   from the same place, or it looked at every entry it has. Returns the
+ *   frames freed. `sc->may_sleep` is as `may_sleep` above.
+ * changes: a count that moves whenever an entry may have become freeable,
+ *   or NULL. A pass that gave nothing with `same` set leaves the shrinker
+ *   alone until the count moves.
+ *
+ * The rest is reclaim's own.
  */
+struct mem_shrink_control {
+    uint32_t want;    /* frames asked for */
+    uint32_t scan;    /* the most entries to look at */
+    uint32_t scanned; /* entries looked at, set by `scan` */
+    uint32_t written; /* dirty entries written back, set by `scan` */
+    int may_sleep;    /* 1 for kswapd, which may sleep and write back */
+    int same;         /* set by `scan`; see above */
+};
+
+/* What reclaim has asked of one source since boot, for
+ * /sys/kernel/debug/reclaim. */
+struct mem_shrinker_counts {
+    uint64_t calls;     /* passes made */
+    uint64_t scanned;   /* entries looked at */
+    uint64_t freed;     /* frames given back */
+    uint64_t written;   /* dirty entries written back */
+    uint64_t fruitless; /* passes that gave nothing */
+    uint64_t skipped;   /* passes not made, since nothing changed */
+    uint64_t time_us;   /* microseconds spent in its passes */
+};
+
 struct mem_shrinker {
     uint32_t (*shrink)(struct mem_shrinker *s, uint32_t want, int may_sleep);
     struct mem_shrinker *next; /* the next registered, kept by pressure.c */
+    const char *name;
+    uint32_t (*scan)(struct mem_shrinker *s, struct mem_shrink_control *sc);
+    uint64_t (*changes)(struct mem_shrinker *s);
+    int idle;                          /* the last pass gave nothing, `same` set */
+    uint64_t idle_at;                  /* `changes` before that pass */
+    struct mem_shrinker_counts counts; /* since boot */
 };
+
+/* The initializer of a shrinker's record, reclaim's own members zero;
+ * `scan` and `changes` may be NULL. */
+#define MEM_SHRINKER_INIT(name, shrink, scan, changes) \
+    {(shrink), NULL, (name), (scan), (changes), 0, 0, {0, 0, 0, 0, 0, 0, 0}}
 
 /** Register `s`, which reclaim then asks after the caches, the later
  * registered first; `s` must not be registered already. */
@@ -106,24 +190,32 @@ void mem_shrinker_register(struct mem_shrinker *s);
 void mem_shrinker_unregister(struct mem_shrinker *s);
 
 /**
- * Give the caches' frames back while the free count is below the high mark,
- * an eighth of managed memory, or until they give nothing: the buffer
- * cache's first, then the file cache's, then the page cache's, then each
- * registered shrinker's. Dirty ones are written back, which sleeps, only
- * from a system call with interrupts on. Returns how many frames came back.
- * `mem_balance` calls it only below the low mark.
+ * Give the caches' frames back while the free count is below the high
+ * watermark, a batch at a time with the big lock let go between, until a
+ * whole round of the sources gives nothing: the buffer cache's first, then
+ * the file cache's, then the page cache's, then each registered shrinker's.
+ * Nothing is written back here; kswapd is woken for that, and a caller that
+ * got nothing waits for its progress for up to a tenth of a second, as
+ * Linux's reclaim_throttle waits on writeback. Returns how many frames came
+ * back. For a caller that failed an allocation already: a refused fault and
+ * the GPU's objects.
  */
 uint32_t mem_reclaim(void);
 
-/** `mem_reclaim` if the free count is below the low mark, a sixteenth of
- * managed memory, and the caller is not an interrupt handler; for the
- * callers about to allocate: fork, exec, mmap, brk and the backing of a
- * user page. */
+/**
+ * For the callers about to allocate, fork, exec, mmap, brk and the backing
+ * of a user page: below the low watermark, wake kswapd; below the min one,
+ * reclaim a batch of frames first, waiting a tick for kswapd when that gave
+ * nothing, and choose a victim when such reclaims have made no progress
+ * sixteen times in a row over a second. With the big lock held and no
+ * spinlock; nothing in an interrupt handler.
+ */
 void mem_balance(void);
 
 /** Whether `mem_balance` would reclaim now: the free count is below the
- * low mark and the caller is not an interrupt handler. A fault asks first,
- * so that it lets its regions' lock go only when the caches will run. */
+ * min watermark and the caller is not an interrupt handler; below the low
+ * one it wakes kswapd. A fault asks first, so that it lets its regions'
+ * lock go only when the caches will run. */
 int mem_short(void);
 
 /*
@@ -149,6 +241,16 @@ int mem_short(void);
  *   fault to the machine's own path.
  * group_of: the id of the group of the process `p`, whose frames `charge`
  *   charges there, with the big lock held.
+ * protected: whether the frames charged to `id` lie within memory.low, of
+ *   their group and of each group above it but the root, so that reclaim
+ *   passes them over while it finds other frames. With the big lock held,
+ *   from inside a source's walk; it takes no lock.
+ * low_breached: reclaim found nothing but protected frames and took them,
+ *   as Linux's memcg_low_reclaim; count the event. With the big lock held.
+ * high_delay: the calling process's charges went `pages` past memory.high
+ *   (`memcg_high` in its record): reclaim for its group and return the
+ *   ticks it should sleep, Linux's penalty, or 0. With the big lock held
+ *   and interrupts on, at the process's return to user mode.
  */
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
@@ -156,7 +258,26 @@ struct mem_charge_ops {
     void (*uncharge)(int id, uint32_t pages);
     int (*oom)(void);
     int (*group_of)(const struct process *p);
+    int (*protected)(int id);
+    void (*low_breached)(void);
+    uint32_t (*high_delay)(uint32_t pages);
 };
+
+/**
+ * Whether reclaim should pass over the frame at `phys` now: it is charged to
+ * a group within its memory.low (`protected`), and the round under way has
+ * not yet found every other source empty. A source asks before it frees a
+ * frame. Under the big lock; takes no lock.
+ */
+int mem_frame_protected(uintptr_t phys);
+
+/**
+ * At the return to user mode of a process whose charges went past
+ * memory.high (WORK_MEMHIGH): reclaim for its group and sleep the penalty
+ * the controller gives, at most two seconds, as Linux's
+ * mem_cgroup_handle_over_high. With the big lock held and interrupts on.
+ */
+void mem_high_return(void);
 
 /**
  * Drop up to `want` clean pages of the file cache, the least recently used

@@ -608,6 +608,13 @@ int drm_gem_object_put_unless_last(struct drm_gem_object *obj);
  * over. A walk that may sleep is `for (o = drm_gem_object_next(dev, NULL);
  * o; o = drm_gem_object_next(dev, o))`; one that leaves early puts `o`. */
 struct drm_gem_object *drm_gem_object_next(struct drm_device *dev, struct drm_gem_object *prev);
+/** The object of `dev` at which its shrinker's walk goes on, with a
+ * reference taken: the one `drm_gem_object_park` left, or the first when
+ * that is NULL, which sets `*first`; NULL when there is none. */
+struct drm_gem_object *drm_gem_object_resume(struct drm_device *dev, int *first);
+/** Leave the shrinker's walk of `dev` at `obj`, which the caller holds and
+ * then puts, or at the end for NULL. */
+void drm_gem_object_park(struct drm_device *dev, struct drm_gem_object *obj);
 /** Give `file` a new handle to `obj`, the lowest free from 1, in `*handle`,
  * with a reference of its own, and run the object's `open` hook: 0, or
  * -ENOMEM, or the hook's -errno, which leaves no handle. */
@@ -2188,10 +2195,13 @@ struct drm_device {
      * or NULL; `drm_node_open` gives it to the file its opener opens. */
     struct drm_lease_open *lease_open;
     uint32_t open_count;
-    struct drm_file *files;              /* its open files, through `dev_next` */
-    uint32_t next_master_id;             /* the last master record's id */
-    struct spinlock object_lock;         /* the three lists below and their objects' names */
-    struct drm_gem_object *objects;      /* its buffer objects, through `dev_next` */
+    struct drm_file *files;         /* its open files, through `dev_next` */
+    uint32_t next_master_id;        /* the last master record's id */
+    struct spinlock object_lock;    /* the three lists below and their objects' names */
+    struct drm_gem_object *objects; /* its buffer objects, through `dev_next` */
+    /* Where the driver's shrinker goes on (`drm_gem_object_resume`), not
+     * held: the last put of the object moves it to the next. */
+    struct drm_gem_object *shrink_cursor;
     struct drm_gem_object *mmap_objects; /* those with an mmap offset, by offset */
     struct drm_mmap_node *mmap_nodes;    /* drivers' further offsets, by offset */
     struct spinlock event_lock;          /* its files' events, its CRTCs' queued events and flips */

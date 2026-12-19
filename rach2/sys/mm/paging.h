@@ -79,6 +79,11 @@ int paging_frames_exhausted(void);
  * boot, for `mem_charge_register` (pressure.h). Returns 0 or -ENOMEM. */
 int paging_charge_start(void);
 
+/** The memory cgroup id the user frame at `phys` is charged to, 0 for none
+ * or before the table is made. Any context; the answer may be stale by the
+ * time the caller acts on it. */
+int paging_frame_group(uintptr_t phys);
+
 /**
  * The first user address at or after `va` whose leaf table `dir` may have
  * of its own: `va` when it has one there, and otherwise the end of the

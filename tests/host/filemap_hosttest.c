@@ -6,6 +6,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/reclaim_none.c
+ * host-deps: tests/host/compat/psi_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * filemap.c is included whole, so that a row reads the list of mappings.
@@ -347,6 +348,14 @@ int filecache_read(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys)
           "the cache fills the frame under the file's lock");
     k_memset(model_bytes, 0xa5, sizeof(model_bytes));
     return 1;
+}
+
+/** No refault: no row reads an evicted page back. */
+int filecache_refault(const struct fd_entry *e, uint32_t pgoff)
+{
+    (void)e;
+    (void)pgoff;
+    return 0;
 }
 
 /** Count a cache look; on a hit lend MODEL_FRAME, which then holds bytes of

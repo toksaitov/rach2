@@ -519,6 +519,12 @@ static void finish(void)
 void smp_service(void)
 {}
 
+/** One processor. */
+int smp_cpu_count(void)
+{
+    return 1;
+}
+
 /** Privileged: no row here sets an autogroup's nice value. */
 int cred_privileged(void)
 {

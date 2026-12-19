@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/blockmax_host.c
  * host-deps: tests/host/compat/pressure_host.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/psi_none.c
  *
  * The fake devices are polled and fault-safe, and each is backed by a memory
  * image. `block_request` is stubbed to call the device's own read or write,

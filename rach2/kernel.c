@@ -27,6 +27,7 @@
 #include "sys/mm/kheap.h"
 #include "sys/mm/frame.h"
 #include "sys/mm/pagecache.h"
+#include "sys/mm/pressure.h"
 #include "sys/mm/filecache.h"
 #include "sys/mm/filemap.h"
 #include "sys/mm/modlayout.h"
@@ -495,12 +496,14 @@ static void timer_service_rearm(void);
 
 /**
  * The boot processor's work under the big lock, from the cycle count `t`:
- * the load average and the idle count of the loopback backlog, then the
- * periodic services, each charged to its row. The caller holds the lock.
+ * the load average, kswapd's wake and the idle count of the loopback
+ * backlog, then the periodic services, each charged to its row. The caller
+ * holds the lock.
  */
 static void timer_locked_work(uint64_t t)
 {
     sched_load_tick();
+    mem_tick();
     if (sched_all_idle()) {
         ip_loop_count_idle();
     }

@@ -207,6 +207,7 @@ static uint32_t pc_pass; /* the last pass given out (`pc_new_pass`) */
 static uint8_t pc_run_buf[PC_RUN_PAGES * PC_PAGE_SIZE] __attribute__((aligned(4096)));
 static int pc_run_busy;
 static uint32_t pc_resident_frames; /* slots holding a frame */
+static uint32_t pc_freeable;        /* pins let go and pages cleaned */
 /* The releases of pins a sync passed (`waited`), which `pc_sync_wait` waits
  * on; it wraps. */
 static volatile uint32_t pc_waited_releases;
@@ -345,6 +346,7 @@ static void pc_mark_clean(struct pc_entry *e)
     if (e->dirty) {
         e->dirty = 0;
         --pc_dirty_pages;
+        ++pc_freeable;
     }
 }
 
@@ -457,6 +459,7 @@ static void pc_hash_remove(uint32_t disk_off)
 static void pc_unpin(struct pc_entry *e)
 {
     e->pinned = 0;
+    ++pc_freeable;
     if (e->waited) {
         e->waited = 0;
         ++pc_waited_releases;
@@ -838,6 +841,11 @@ int pc_copy_in(uint32_t off, const void *buf, uint32_t size)
 int pc_copy_in_checked(uint32_t off, const void *buf, uint32_t size, int (*halted)(void))
 {
     return pc_copy(off, 0, (const uint8_t *)buf, size, halted);
+}
+
+uint32_t pc_changes(void)
+{
+    return pc_freeable + pc_resident_frames;
 }
 
 uint32_t pc_shrink(uint32_t want, int can_write, uint32_t *written)

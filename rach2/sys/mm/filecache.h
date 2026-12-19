@@ -158,10 +158,28 @@ void filecache_forget_mount(const struct vfs_mount *mnt);
 /** The frames the cache holds, which `mem_reclaim` can have back. */
 uint32_t filecache_pages(void);
 
+/** Whether page `pgoff` of the file `e` opens, about to be read, went
+ * recently enough that the refault history counts it of the working set
+ * (`lru_refault_recent`), so that its read is a stall of memory (psi.h).
+ * Looks, and changes nothing. */
+int filecache_refault(const struct fd_entry *e, uint32_t pgoff);
+
 /** Drop pages, the least recently used first, until `want` frames have gone
  * back to the pool or the cache is empty, and remember each page whose
  * frame went (`lru_remember`) for the refault counts. Returns the frames
  * freed, which leaves out a frame a reader still holds. */
 uint32_t filecache_shrink(uint32_t want);
+
+/**
+ * `filecache_shrink` that looks at no more than `scan` pages, the oldest
+ * first, passing over a page within its group's memory.low
+ * (`mem_frame_protected`): reclaim's batch. Adds the pages it looked at to
+ * `*scanned`, and sets `*same` when it looked at every page the cache held.
+ * Under the big lock; interrupts are let in between batches.
+ */
+uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same);
+
+/** A count that moves whenever a page is put in the cache. */
+uint64_t filecache_changes(void);
 
 #endif /* _FILECACHE_H_ */

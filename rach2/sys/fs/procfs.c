@@ -42,6 +42,7 @@
 #include "../mm/mempolicy.h"
 #include "../mm/pagecache.h"
 #include "../mm/pressure.h"
+#include "../mm/psi.h"
 #include "../mm/rmap.h"
 #include "../mm/swap.h"
 #include "../mm/swapfile.h"
@@ -170,6 +171,7 @@
 #define PROCFS_INO_LOCKDEP       0x1F4u
 #define PROCFS_INO_LOCKDEP_STATS 0x1F5u
 #define PROCFS_INO_DEVICES       0x1F6u
+#define PROCFS_INO_PRESSURE      0x1F7u   /* /proc/pressure, and io, memory and cpu after it */
 #define PROCFS_INO_SELF          0x3F000u /* /proc/self, above /proc/bus's */
 #define PROCFS_INO_THREAD_SELF   0x3F001u
 
@@ -214,6 +216,9 @@ static const struct procfs_global procfs_globals[] = {
     {VNODE_PROC_NET_TCP, SYNTH_PROC_NETTCP, PROCFS_INO_NETTCP},
     {VNODE_PROC_ACPI_CALL, SYNTH_PROC_ACPI_CALL, PROCFS_INO_ACPI_CALL},
     {VNODE_PROC_FS_LOCKWAIT, SYNTH_PROC_LOCKWAIT, PROCFS_INO_LOCKWAIT},
+    {VNODE_PROC_PRESSURE_IO, SYNTH_PROC_PRESSURE + PSI_IO, PROCFS_INO_PRESSURE + 1u + PSI_IO},
+    {VNODE_PROC_PRESSURE_MEM, SYNTH_PROC_PRESSURE + PSI_MEM, PROCFS_INO_PRESSURE + 1u + PSI_MEM},
+    {VNODE_PROC_PRESSURE_CPU, SYNTH_PROC_PRESSURE + PSI_CPU, PROCFS_INO_PRESSURE + 1u + PSI_CPU},
     {VNODE_PROC_UPTIME, SYNTH_PROC_UPTIME, PROCFS_INO_UPTIME},
     {VNODE_PROC_STAT_SYS, SYNTH_PROC_STATSYS, PROCFS_INO_STATSYS},
     {VNODE_PROC_MEMINFO, SYNTH_PROC_MEMINFO, PROCFS_INO_MEMINFO},
@@ -3639,6 +3644,12 @@ static const char *procfs_global_fd_path(int origin)
         return "/proc/lockdep_stats";
     case SYNTH_PROC_LOCKWAIT:
         return "/proc/fs/lockwait";
+    case SYNTH_PROC_PRESSURE + PSI_IO:
+        return "/proc/pressure/io";
+    case SYNTH_PROC_PRESSURE + PSI_MEM:
+        return "/proc/pressure/memory";
+    case SYNTH_PROC_PRESSURE + PSI_CPU:
+        return "/proc/pressure/cpu";
     case SYNTH_PROC_SYSVIPC:
         return "/proc/sysvipc/shm";
     case SYNTH_PROC_SYSVIPC + 1:
@@ -4258,6 +4269,16 @@ uint32_t procfs_ino_fsdir(void)
 uint32_t procfs_ino_lockwait(void)
 {
     return PROCFS_INO_LOCKWAIT;
+}
+
+uint32_t procfs_ino_pressure(int res)
+{
+    return PROCFS_INO_PRESSURE + (res < 0 ? 0u : 1u + (uint32_t)res);
+}
+
+uint32_t procfs_ino_pressuredir(void)
+{
+    return PROCFS_INO_PRESSURE;
 }
 
 uint32_t procfs_ino_asound(int file, int card)
@@ -5133,7 +5154,12 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * KReclaimable the heap's freed runs it keeps mapped for reuse
  * (`kheap_reclaimable`), all of which reclaim gives back under pressure, so
  * MemAvailable is the free count and the three together, as Linux's
- * si_mem_available adds its reclaimable kernel memory. SwapCached, which IGT
+ * si_mem_available adds its reclaimable kernel memory, less the high
+ * watermark, the reserve among it, which no program is given, as Linux
+ * takes off `totalreserve_pages`; never below 0. Linux keeps back up to half
+ * of the caches as well, for the working set they hold, which here would
+ * move the figure as frames pass between the free count and the caches, and
+ * the leak probes judge it across such moves. SwapCached, which IGT
  * adds to Cached, is the frames the swap cache holds, and SwapTotal and
  * SwapFree the slots of the swap areas and the free ones (mm/swap.h).
  * Active and Inactive, with their anon and file parts, and
@@ -5165,6 +5191,7 @@ static int procfs_gen_meminfo(struct procfs_text *t)
 {
     size_t total = frame_total_count();
     size_t free_frames = frame_free_count();
+    size_t kept = mem_wmark_high();
     size_t low_total = frame_window_total_count();
     size_t low_free = frame_window_free_count();
     uint32_t buffers = bcache_resident();
@@ -5173,7 +5200,7 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     uint32_t anon_huge = thp_mapped();
     uint32_t rcu_pending = rcu_callbacks_pending();
     uint32_t heap_pages = 0;
-    size_t heap_bytes = 0;
+    size_t heap_bytes = 0, available;
     size_t commit_limit_frames = commit_limit();
     size_t committed = vm_commit_pages();
     struct lru_counts lru;
@@ -5190,7 +5217,8 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_str(t, "MemFree:        ");
     ap_frames_as_kb(t, free_frames);
     ap_str(t, "MemAvailable:   ");
-    ap_frames_as_kb(t, free_frames + buffers + cached + kreclaim);
+    available = free_frames + buffers + cached + kreclaim;
+    ap_frames_as_kb(t, available > kept ? available - kept : 0);
     ap_str(t, "Buffers:        ");
     ap_frames_as_kb(t, buffers);
     ap_str(t, "Cached:         ");
@@ -5317,6 +5345,39 @@ static void gen_workingset(struct procfs_text *t, const struct lru_counts *lru)
     }
 }
 
+/** Append /proc/vmstat's lines of reclaim, pgsteal_kswapd to oom_kill, from
+ * `mem_pressure_counts` and the scans of the page lists in `lru`, in
+ * Linux's order. */
+static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
+{
+    static const char *const names[] = {
+        "pgsteal_kswapd",         "pgsteal_direct", "pgscan_kswapd", "pgscan_direct",
+        "pgscan_direct_throttle", "pgscan_anon",    "pgscan_file",   "pgsteal_anon",
+        "pgsteal_file",           "pageoutrun",     "oom_kill"};
+    struct mem_pressure_counts pressure;
+    uint64_t n[11];
+    int i;
+
+    mem_pressure_counts(&pressure);
+    n[0] = pressure.reclaimed_kswapd;
+    n[1] = pressure.reclaimed;
+    n[2] = pressure.scanned_kswapd;
+    n[3] = pressure.scanned;
+    n[4] = pressure.throttled;
+    n[5] = lru->scan_anon;
+    n[6] = lru->scan_file;
+    n[7] = lru->steal_anon;
+    n[8] = lru->steal_file;
+    n[9] = pressure.kswapd_runs;
+    n[10] = pressure.oom_kills;
+    for (i = 0; i < 11; i++) {
+        ap_ch(t, '\n');
+        ap_str(t, names[i]);
+        ap_ch(t, ' ');
+        ap_u64(t, n[i]);
+    }
+}
+
 /**
  * Render /proc/vmstat: the counters of Linux's file that procps's vmstat
  * reads, of those the kernel keeps. nr_free_pages and nr_file_pages are the
@@ -5325,15 +5386,18 @@ static void gen_workingset(struct procfs_text *t, const struct lru_counts *lru)
  * over the whole disks, as Linux counts them; nr_anon_transparent_hugepages
  * the transparent huge pages mapped, each once (`thp_mapped`); nr_swapcached
  * the frames of the swap cache, and pswpin and pswpout the pages read from
- * and written to swap since boot (mm/swap.h); pgsteal_direct the frames reclaim
- * has given back to the processes that asked for them and oom_kill the
- * victims the out-of-memory path has chosen (`mem_pressure_counts`); the
- * sizes of the page lists, nr_inactive_anon to nr_unevictable, the
- * refaults that their history of evictions found (`gen_workingset`), and
- * the events of their scans, pgactivate to unevictable_pgs_rescued, in pages
- * (mm/lru.h); and last the events of transparent huge pages the kernel
- * counts (thp.h), in Linux's order. A counter Linux has and the kernel does
- * not keep is not listed, and procps reads it as 0.
+ * and written to swap since boot (mm/swap.h); the sizes of the page lists,
+ * nr_inactive_anon to nr_unevictable, the refaults that their history of
+ * evictions found (`gen_workingset`), and the events of their scans,
+ * pgactivate to unevictable_pgs_rescued, in pages (mm/lru.h), among which
+ * pgsteal_kswapd and pgsteal_direct are the frames kswapd and the processes
+ * that asked for them have given back, pgscan_kswapd and pgscan_direct the
+ * entries each looked at in every source, pgscan_direct_throttle the times
+ * a process waited for kswapd, pageoutrun kswapd's turns and
+ * oom_kill the victims the out-of-memory path has chosen
+ * (`mem_pressure_counts`); and last the events of transparent huge pages
+ * the kernel counts (thp.h), in Linux's order. A counter Linux has and the
+ * kernel does not keep is not listed, and procps reads it as 0.
  */
 static int procfs_gen_vmstat(struct procfs_text *t)
 {
@@ -5352,7 +5416,6 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     size_t free_frames = frame_free_count();
     uint32_t file_pages = bcache_resident() + pc_resident() + filecache_pages();
     uint32_t in = 0, out = 0, major, minor;
-    struct mem_pressure_counts pressure;
     struct lru_counts lru;
     struct swap_counts swap;
     const block_device_t *dev, *alias;
@@ -5403,19 +5466,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     ap_u64(t, lru.deactivate);
     ap_str(t, "\npgrefill ");
     ap_u64(t, lru.refill);
-    ap_str(t, "\npgsteal_direct ");
-    mem_pressure_counts(&pressure);
-    ap_u64(t, pressure.reclaimed);
-    ap_str(t, "\npgscan_anon ");
-    ap_u64(t, lru.scan_anon);
-    ap_str(t, "\npgscan_file ");
-    ap_u64(t, lru.scan_file);
-    ap_str(t, "\npgsteal_anon ");
-    ap_u64(t, lru.steal_anon);
-    ap_str(t, "\npgsteal_file ");
-    ap_u64(t, lru.steal_file);
-    ap_str(t, "\noom_kill ");
-    ap_u64(t, pressure.oom_kills);
+    gen_reclaim(t, &lru);
     ap_str(t, "\nunevictable_pgs_culled ");
     ap_u64(t, lru.culled);
     ap_str(t, "\nunevictable_pgs_rescued ");
@@ -13290,7 +13341,8 @@ static int procfs_needs_pid(int kind)
         VNODE_PROC_IRQ_FILE,      VNODE_SYS_FILE,         VNODE_PROC_SYSVIPC,
         VNODE_PROC_ACPI_CALL,     VNODE_PROC_FS_LOCKWAIT, VNODE_PROC_LOCKDEP,
         VNODE_PROC_LOCKDEP_STATS, VNODE_PROC_ASOUND,      VNODE_PROC_BUS_INPUT,
-        VNODE_PROC_DEVICES};
+        VNODE_PROC_DEVICES,       VNODE_PROC_PRESSURE_IO, VNODE_PROC_PRESSURE_MEM,
+        VNODE_PROC_PRESSURE_CPU};
     uint32_t i;
 
     for (i = 0; i < sizeof(global) / sizeof(global[0]); i++) {
@@ -13299,6 +13351,70 @@ static int procfs_needs_pid(int kind)
         }
     }
     return 1;
+}
+
+/** Render /proc/pressure/io (mm/psi.h). */
+static int procfs_gen_pressure_io(struct procfs_text *t)
+{
+    (void)psi_show(t, PSI_IO);
+    return t->len;
+}
+
+/** Render /proc/pressure/memory. */
+static int procfs_gen_pressure_mem(struct procfs_text *t)
+{
+    (void)psi_show(t, PSI_MEM);
+    return t->len;
+}
+
+/** Render /proc/pressure/cpu. */
+static int procfs_gen_pressure_cpu(struct procfs_text *t)
+{
+    (void)psi_show(t, PSI_CPU);
+    return t->len;
+}
+
+/* The files of the whole system whose text a generator makes from nothing
+ * but `t`, by the kind of their node. */
+static const struct {
+    int kind;
+    int (*gen)(struct procfs_text *t);
+} procfs_plain[] = {{VNODE_PROC_DISK, procfs_gen_disk},
+                    {VNODE_PROC_NET_DEV, procfs_gen_netdev},
+                    {VNODE_PROC_UPTIME, procfs_gen_uptime},
+                    {VNODE_PROC_STAT_SYS, procfs_gen_statsys},
+                    {VNODE_PROC_MEMINFO, procfs_gen_meminfo},
+                    {VNODE_PROC_LOADAVG, procfs_gen_loadavg},
+                    {VNODE_PROC_DISKSTATS, procfs_gen_diskstats},
+                    {VNODE_PROC_PARTITIONS, procfs_gen_partitions},
+                    {VNODE_PROC_VMSTAT, procfs_gen_vmstat},
+                    {VNODE_PROC_SLABINFO, procfs_gen_slabinfo},
+                    {VNODE_PROC_LOCKS, procfs_gen_locks},
+                    {VNODE_PROC_FS_LOCKWAIT, procfs_gen_lockwait},
+                    {VNODE_PROC_PRESSURE_IO, procfs_gen_pressure_io},
+                    {VNODE_PROC_PRESSURE_MEM, procfs_gen_pressure_mem},
+                    {VNODE_PROC_PRESSURE_CPU, procfs_gen_pressure_cpu},
+                    {VNODE_PROC_CPUINFO, procfs_gen_cpuinfo},
+                    {VNODE_PROC_USB, procfs_gen_usb},
+                    {VNODE_PROC_LOOP, procfs_gen_loop},
+                    {VNODE_PROC_INTERRUPTS, procfs_gen_interrupts},
+                    {VNODE_PROC_CONSOLE, procfs_gen_console},
+                    {VNODE_PROC_FILESYSTEMS, procfs_gen_filesystems},
+                    {VNODE_PROC_DEVICES, procfs_gen_devices},
+                    {VNODE_PROC_NET_ROUTE, procfs_gen_netroute},
+                    {VNODE_PROC_NET_ARP, procfs_gen_netarp}};
+
+/** The generator of `procfs_plain` for a node of `kind`, or NULL. */
+static int (*procfs_plain_gen(int kind))(struct procfs_text *t)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(procfs_plain) / sizeof(procfs_plain[0]); i++) {
+        if (procfs_plain[i].kind == kind) {
+            return procfs_plain[i].gen;
+        }
+    }
+    return NULL;
 }
 
 /**
@@ -13311,40 +13427,19 @@ static int procfs_needs_pid(int kind)
  */
 static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pid, int *key)
 {
+    int (*plain)(struct procfs_text *t) = procfs_plain_gen(vp->kind);
     int len;
 
-    if (vp->kind == VNODE_PROC_CMDLINE) {
+    if (plain) {
+        len = plain(t);
+    } else if (vp->kind == VNODE_PROC_CMDLINE) {
         /* The boot line and a newline, as Linux's /proc/cmdline has it. */
         const char *line = kcmdline_get();
         ap_str(t, line);
         ap_ch(t, '\n');
         len = t->len;
-    } else if (vp->kind == VNODE_PROC_DISK) {
-        len = procfs_gen_disk(t);
     } else if (vp->kind == VNODE_PROC_FDINFO) {
         len = procfs_gen_fdinfo(t, pid, vp->procfd, vp->view.pidns_ino);
-    } else if (vp->kind == VNODE_PROC_NET_DEV) {
-        len = procfs_gen_netdev(t);
-    } else if (vp->kind == VNODE_PROC_UPTIME) {
-        len = procfs_gen_uptime(t);
-    } else if (vp->kind == VNODE_PROC_STAT_SYS) {
-        len = procfs_gen_statsys(t);
-    } else if (vp->kind == VNODE_PROC_MEMINFO) {
-        len = procfs_gen_meminfo(t);
-    } else if (vp->kind == VNODE_PROC_LOADAVG) {
-        len = procfs_gen_loadavg(t);
-    } else if (vp->kind == VNODE_PROC_DISKSTATS) {
-        len = procfs_gen_diskstats(t);
-    } else if (vp->kind == VNODE_PROC_PARTITIONS) {
-        len = procfs_gen_partitions(t);
-    } else if (vp->kind == VNODE_PROC_VMSTAT) {
-        len = procfs_gen_vmstat(t);
-    } else if (vp->kind == VNODE_PROC_SLABINFO) {
-        len = procfs_gen_slabinfo(t);
-    } else if (vp->kind == VNODE_PROC_LOCKS) {
-        len = procfs_gen_locks(t);
-    } else if (vp->kind == VNODE_PROC_FS_LOCKWAIT) {
-        len = procfs_gen_lockwait(t);
 #ifdef RACH2_LOCKDEP
     } else if (vp->kind == VNODE_PROC_LOCKDEP || vp->kind == VNODE_PROC_LOCKDEP_STATS) {
         len = procfs_gen_lockdep(t, vp->kind == VNODE_PROC_LOCKDEP);
@@ -13355,30 +13450,12 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
         /* Linux's "Linux version", then uname's release and version. */
         ap_str(t, UTS_SYSNAME " version " UTS_RELEASE " " UTS_VERSION "\n");
         len = t->len;
-    } else if (vp->kind == VNODE_PROC_CPUINFO) {
-        len = procfs_gen_cpuinfo(t);
     } else if (vp->kind == VNODE_PROC_SYS_FILE) {
         len = procfs_sysctl_text(t, vp->sysent, NULL);
         len = len < 0 ? len : t->len;
         *key = vp->sysent;
     } else if (procfs_is_device_text(vp->kind)) {
         len = procfs_gen_device_text(t, vp, key);
-    } else if (vp->kind == VNODE_PROC_USB) {
-        len = procfs_gen_usb(t);
-    } else if (vp->kind == VNODE_PROC_LOOP) {
-        len = procfs_gen_loop(t);
-    } else if (vp->kind == VNODE_PROC_INTERRUPTS) {
-        len = procfs_gen_interrupts(t);
-    } else if (vp->kind == VNODE_PROC_CONSOLE) {
-        len = procfs_gen_console(t);
-    } else if (vp->kind == VNODE_PROC_FILESYSTEMS) {
-        len = procfs_gen_filesystems(t);
-    } else if (vp->kind == VNODE_PROC_DEVICES) {
-        len = procfs_gen_devices(t);
-    } else if (vp->kind == VNODE_PROC_NET_ROUTE) {
-        len = procfs_gen_netroute(t);
-    } else if (vp->kind == VNODE_PROC_NET_ARP) {
-        len = procfs_gen_netarp(t);
     } else if (vp->kind == VNODE_PROC_NET_TCP) {
         len = procfs_gen_nettcp(t, AF_INET);
     } else if (vp->kind == VNODE_PROC_NET_FILE) {
