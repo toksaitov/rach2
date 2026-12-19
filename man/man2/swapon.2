@@ -147,6 +147,18 @@ volume, and checks every page, the counts in
 and that
 .Fn swapoff
 gives every slot back.
+The manual check
+.Pa tests/musl/swapoffmusl.c ,
+run as
+.Ql exec /musl/swapoffmusl /dev/disk0
+on a machine of 128 MiB with a disk of 96 MiB that
+.Xr mkswap 8
+has prepared, checks that a
+.Fn swapoff
+with no room fails with
+.Er ENOMEM
+and loses no page, and that one run while processes fork, fault and exit
+on swapped pages brings every page back as it was written.
 .Sh ERRORS
 .Bl -tag -width ETXTBSY
 .It Er EPERM
