@@ -472,7 +472,8 @@ def case_programs(m):
 
 
 def case_java(m):
-    """Java 8 and Java 25 each compile, run and debug a program."""
+    """Java 8 and Java 25 each compile, run and debug a program, and read a
+    loopback stream through available() as JetBrains rd does."""
     m.start()
     m.run("login")
     for version, name in (("8", "1.8"), ("25", "25")):

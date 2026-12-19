@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-# Compile, run and inspect a local variable with the JDK selected for this project.
+# Compile, run and inspect a local variable with the JDK selected for this
+# project, and read a loopback stream as JetBrains rd does.
 import os
 import selectors
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +51,17 @@ def debug(directory):
                 debugger.terminate()
 
 
+def stream(directory):
+    """Compile and run RdWire.java, which reads a loopback TCP stream through
+    available() as JetBrains rd's socket wire does, and check every message."""
+    shutil.copy(Path(__file__).resolve().with_name("RdWire.java"), directory)
+    subprocess.run(["javac", "RdWire.java"], cwd=directory, check=True)
+    done = subprocess.run(["java", "RdWire"], cwd=directory, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, check=False)
+    print(done.stdout, end="", flush=True)
+    assert done.returncode == 0 and (done.stdout.splitlines() or [""])[-1].startswith("RDWIRE OK")
+
+
 def main():
     """Run the same source under either selected Temurin release."""
     version = sys.argv[1]
@@ -66,6 +79,7 @@ def main():
         subprocess.run(["javac", "-g", "Hello.java"], cwd=directory, check=True)
         assert subprocess.check_output(["java", "Hello"], cwd=directory) == f"42:{version}\n".encode()
         debug(directory)
+        stream(directory)
     print(f"java-proof: {version}: compile, run and debug passed")
 
 
