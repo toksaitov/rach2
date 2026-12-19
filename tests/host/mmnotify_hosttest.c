@@ -366,6 +366,13 @@ void signal_post_multi(process_t *target, int signo, const struct k_siginfo *inf
     oom_signals += target == oom_target && signo == SIGKILL;
 }
 
+/** None: the model's thread, which no row ends, waits for no frame in a
+ * system call (`mem_call_wait`). */
+int signal_kill_pending(void)
+{
+    return 0;
+}
+
 /** Nothing: the model runs one thread. */
 void schedule(void)
 {}

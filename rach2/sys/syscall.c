@@ -3917,6 +3917,43 @@ static void syscall_holds_release(const process_t *p)
     }
 }
 
+/** End what the call of thread `p`, the current one, kept for its length:
+ * the descriptors it held (`syscall_holds_release`) and its walks' keeps. */
+static void syscall_call_end(process_t *p)
+{
+    syscall_holds_release(p);
+    if (p->walk_keeps) {
+        vfs_walk_keeps_end();
+    }
+}
+
+/**
+ * Whether the call of thread `p`, the current one, which returned `ret`,
+ * runs again: one that failed with ENOMEM after a frame was refused it
+ * (`call_refused`) waits for reclaim first, as a refused fault does
+ * (`mem_call_wait`), so that a shortage that reclaim or the OOM killer
+ * ends fails no fork, exec or read, as Linux's allocator waits in reclaim
+ * where it would fail a small allocation. The call has unwound; what it
+ * kept for its length is let go before the wait, and it runs again with
+ * the restart state of a new call. A tracer sees one call, as on Linux.
+ * Not once SIGKILL is pending.
+ */
+static int syscall_refused_wait(process_t *p, long ret)
+{
+    int relock, again;
+
+    if (ret != -ENOMEM || !p->call_refused || signal_kill_pending()) {
+        return 0;
+    }
+    syscall_call_end(p);
+    relock = syscall_relock();
+    again = mem_call_wait();
+    syscall_relock_end(relock);
+    p->restart_kind = RESTART_SYS;
+    p->restart_due = 0;
+    return again;
+}
+
 void syscall_loop_drain(void)
 {
     if (!ip_loop_pending()) {
@@ -4074,6 +4111,8 @@ static void syscall_futex_unlock(void)
  * it set one.
  * The thread's seccomp filters then judge the call the tracer left, as
  * Linux runs them after the stop, and may answer it without running it.
+ * A call that fails with ENOMEM after a frame was refused it waits for
+ * reclaim and runs again within the same entry (`syscall_refused_wait`).
  *
  * An interrupted call's result is translated into Linux's restart code
  * before the exit stop, or left as -EINTR for a call Linux never restarts.
@@ -4181,20 +4220,20 @@ static void _syscall_handler(isr_params_t *params)
     if (skip) {
         ret = (long)SC_RET(params);
     } else {
-        relock = relock_call ? syscall_relock() : 0;
-        if (syscall_num < size && table[syscall_num]) {
-            fn = table[syscall_num];
-            ret = fn(params);
-        } else {
-            syscall_missing(syscall_num, SC_COMPAT(params));
-        }
-        syscall_relock_end(relock);
+        do {
+            relock = relock_call ? syscall_relock() : 0;
+            p->call_refused = 0;
+            if (syscall_num < size && table[syscall_num]) {
+                fn = table[syscall_num];
+                ret = fn(params);
+            } else {
+                syscall_missing(syscall_num, SC_COMPAT(params));
+            }
+            syscall_relock_end(relock);
+        } while (syscall_refused_wait(p, ret));
     }
 
-    syscall_holds_release(p);
-    if (p->walk_keeps) {
-        vfs_walk_keeps_end();
-    }
+    syscall_call_end(p);
     if (ret == -EINTR) {
         ret = restart_result(params, fn, ret);
     }

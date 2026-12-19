@@ -57,6 +57,22 @@ with
 Linux asks for a capability in each such place, and this kernel asks for
 .Dv CAP_SYS_ADMIN
 in every one.
+.Pp
+A call that the kernel refuses a page frame, because free memory is down
+to the reserve kept for privileged threads and for reclaim or no frame is
+free, does not fail with
+.Er ENOMEM
+for it, as on Linux: it waits until reclaim has made room, which may end
+a process as the out-of-memory killer does, and runs again.
+It fails with
+.Er ENOMEM
+for a refused frame only once its process has been chosen to end, is
+exiting or has
+.Dv SIGKILL
+pending, and in
+.Fn swapoff ,
+whose pages read back find no room
+.Pq Xr swapon 2 .
 .Ss System call numbers
 On i686 the kernel registers the following 346 calls.
 .Bl -column "Number" "System call" -compact

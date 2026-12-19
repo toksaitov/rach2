@@ -410,9 +410,20 @@ size_t mem_wmark_high(void)
     return wmark_high;
 }
 
+/** Mark the current thread's system call as refused a frame, for
+ * `mem_call_wait`, unless it reads pages back for swapoff, whose shortage
+ * fails the swapoff (`process.h`, `swapoff`). */
+static void call_refused(void)
+{
+    if (current_proc && !in_interrupt() && !current_proc->swapoff) {
+        current_proc->call_refused = 1;
+    }
+}
+
 void mem_frames_ran_out(void)
 {
     stall_bare = 1;
+    call_refused();
 }
 
 /** A process that is reclaiming may take from the reserve, since the
@@ -423,19 +434,27 @@ void mem_frames_ran_out(void)
  * that root started grows by such faults, which wait for reclaim when
  * refused (`mem_oom_fault`), and so stops above the quarter where TCP drops
  * a SYN. The pages a system call takes, exec's and the file cache's among
- * them, which fail at once when refused, come from all of it, so that a
- * login still starts its shell beside such a runaway. */
+ * them, come from all of it, so that a login starts its shell beside such a
+ * runaway without waiting for reclaim; an unprivileged process's call that
+ * is refused one waits (`mem_call_wait`). */
 int mem_may_take(int user_page)
 {
+    int may;
+
     if (in_interrupt() || !current_proc || current_proc->reclaiming ||
         (current_proc->mm && current_proc->mm->oom_victim) || current_proc->tg->exiting) {
         return 1;
     }
     if (proc_privileged(current_proc) && !current_proc->swapoff) {
-        return !user_page || !current_proc->in_fault ||
-               frame_free_count() > mem_reserve_frames() / 2u;
+        may =
+            !user_page || !current_proc->in_fault || frame_free_count() > mem_reserve_frames() / 2u;
+    } else {
+        may = frame_free_count() > mem_reserve_frames();
     }
-    return frame_free_count() > mem_reserve_frames();
+    if (!may) {
+        call_refused();
+    }
+    return may;
 }
 
 /** The buffer cache as a source: its walks start at its oldest buffer, so
@@ -2091,11 +2110,13 @@ void mem_uncharge(int id, uint32_t pages)
     }
 }
 
-void mem_oom_fault(void)
+/** The reclaim of a refused fault or call: a victim of a sustained stall
+ * first when one is due, then the group's own path for a refusal of
+ * memory.max (`mem_charge_ops`), or else, while the caller may take no
+ * frame, a direct batch, and a victim anywhere once reclaim has made no
+ * progress with no frame left and no pages being written to swap. */
+static void refused_reclaim(void)
 {
-    if (current_proc->tg->exiting || current_proc->mm->oom_victim) {
-        return;
-    }
     if (stall_due) {
         stall_act();
     }
@@ -2108,9 +2129,44 @@ void mem_oom_fault(void)
             (void)mem_oom_kill_in(OOM_EXHAUSTED, NULL, NULL, NULL);
         }
     }
+}
+
+void mem_oom_fault(void)
+{
+    if (current_proc->tg->exiting || current_proc->mm->oom_victim) {
+        return;
+    }
+    refused_reclaim();
     if (!current_proc->mm->oom_victim) {
         reclaim_throttle(THROTTLE_TICKS, 1);
         current_proc->sched_yielded = 1;
         schedule();
     }
+}
+
+/** Whether the current thread's wait for frames is over without them: its
+ * process is a victim or on its way out, or SIGKILL is pending for it. */
+static int call_wait_ended(void)
+{
+    const process_t *p = current_proc;
+
+    return p->tg->exiting || (p->mm && p->mm->oom_victim) || signal_kill_pending();
+}
+
+int mem_call_wait(void)
+{
+    if (current_proc->swapoff) {
+        return 0;
+    }
+    do {
+        if (call_wait_ended()) {
+            return 0;
+        }
+        refused_reclaim();
+        if (call_wait_ended()) {
+            return 0;
+        }
+        reclaim_throttle(THROTTLE_TICKS, 1);
+    } while (!mem_may_take(0));
+    return !call_wait_ended();
 }

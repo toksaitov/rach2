@@ -620,6 +620,11 @@ struct process {
     /* The frame allocator refused this thread a user page since its last
      * page fault began: the fault is one of memory, not of the address. */
     uint32_t frame_refused;
+    /* A frame was refused this thread at the reserve (`mem_may_take`), or
+     * none was free for its user page, since its system call's handler last
+     * began: a call that then fails with ENOMEM waits for reclaim and runs
+     * again (`mem_call_wait`). Only the thread itself reads or writes it. */
+    uint32_t call_refused;
     /* A device object had no page for this thread's access since its last
      * page fault began (`device_fault`): the fault raises SIGBUS. */
     uint32_t bus_fault;

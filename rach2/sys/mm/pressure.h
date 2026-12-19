@@ -101,6 +101,20 @@ void mem_start(void);
  * retries after reclaim, while the writes go on, or while a victim exits. */
 void mem_oom_fault(void);
 
+/**
+ * Wait for frames for a system call of the current process that failed with
+ * ENOMEM after a frame was refused it (`call_refused` in its record), as
+ * `mem_oom_fault` waits for a refused fault: reclaim, the end of a victim
+ * when reclaim makes no progress, and a wait of a tick for kswapd, until
+ * the reserve no longer refuses the process a frame. Returns 1 when the
+ * call should run again, as Linux's allocator waits in reclaim and fails no
+ * small allocation; 0 once the process is a victim or on its way out or
+ * SIGKILL is pending, and at once for one reading pages back for swapoff,
+ * whose shortage fails the swapoff. With the big lock held, interrupts on
+ * and no other lock.
+ */
+int mem_call_wait(void);
+
 /** Frames the caches together aim to hold at most while memory is short, a
  * quarter of what the frame allocator manages; the buffer cache and the
  * page cache are each given half. */
@@ -139,12 +153,14 @@ void mem_tick(void);
  * privileged process is refused a user page, `user_page` nonzero, for a
  * fault from user mode (`in_fault`) once the count is at or below half the
  * reserve, and any other frame never. An interrupt handler and the kernel
- * outside any process may always take one.
+ * outside any process may always take one. A refusal marks the process's
+ * system call (`call_refused`, `mem_call_wait`).
  */
 int mem_may_take(int user_page);
 
 /** Note that a user page found no free frame at all, the reserve spent,
- * for the rule of a sustained stall (`stall_note`). Any context. */
+ * for the rule of a sustained stall (`stall_note`), and mark the process's
+ * system call as refused (`mem_call_wait`). Any context. */
 void mem_frames_ran_out(void);
 
 /*
