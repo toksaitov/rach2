@@ -48,11 +48,12 @@ static void lag_tick(void)
     req_seen = (uint32_t)kernel_ticks;
 }
 
-/* Reuse freed addresses immediately, and count records and DMA pages apart. */
-static struct block_request records[16];
-static uint8_t frames[16][PAGE_SIZE];
-static int record_used[16];
-static int frame_used[16];
+/* Reuse freed addresses immediately, and count records and DMA pages apart;
+ * one of each beyond the pool's sixteen is the reserved request's. */
+static struct block_request records[17];
+static uint8_t frames[17][PAGE_SIZE];
+static int record_used[17];
+static int frame_used[17];
 static int record_count;
 static int frame_count;
 static uint32_t irq_depth;
@@ -134,7 +135,7 @@ void *kzalloc(size_t size)
     if (size != sizeof(records[0])) {
         abort();
     }
-    for (i = 0; i < 16; i++) {
+    for (i = 0; i < 17; i++) {
         if (!record_used[i]) {
             record_used[i] = 1;
             record_count++;
@@ -178,7 +179,7 @@ void kfree(void *p)
 {
     int i;
 
-    for (i = 0; i < 16; i++) {
+    for (i = 0; i < 17; i++) {
         if (p == &records[i] && record_used[i]) {
             record_used[i] = 0;
             record_count--;
@@ -248,7 +249,7 @@ void *alloc_kernel_frame(void)
 {
     int i;
 
-    for (i = 0; i < 16; i++) {
+    for (i = 0; i < 17; i++) {
         if (!frame_used[i]) {
             frame_used[i] = 1;
             frame_count++;
@@ -263,7 +264,7 @@ void free_kernel_frame(void *p)
 {
     int i;
 
-    for (i = 0; i < 16; i++) {
+    for (i = 0; i < 17; i++) {
         if (p == frames[i] && frame_used[i]) {
             frame_used[i] = 0;
             frame_count--;
@@ -1073,6 +1074,34 @@ static void kept_drain(uint8_t *last)
           "with none kept, reclaim gets nothing");
 }
 
+/** With no record or DMA page to give, a read of a page takes the reserved
+ *  request and gives it back at its end; a second one finds it taken. */
+static void reserve_taken(void)
+{
+    struct block_request *r;
+    uint32_t gen;
+    int i, status, used[17];
+
+    for (i = 0; i < 17; i++) {
+        used[i] = frame_used[i];
+        frame_used[i] = 1;
+    }
+    r = block_request_begin(&other, 0, 8, &gen);
+    check(r && r == reserve_rec && r->page == reserve_page && reserve_busy && frame_count == 0,
+          "a page the DMA pool refuses takes the reserved request");
+    check(!block_request_begin(&other, 8, 8, &gen) && live == 1,
+          "a second such page finds the reserved request taken");
+    block_request_complete(r, gen, 0);
+    check(block_request_ended(r, gen, big_output, &status) && status == 0 &&
+              big_output[8 * BLOCK_SECTOR_SIZE - 1] == 0x6B,
+          "the reserved request reads the device's bytes");
+    check(!reserve_busy && live == 0 && record_count == 0 && frame_count == 0,
+          "its end gives the reserved request back, record and page kept");
+    for (i = 0; i < 17; i++) {
+        frame_used[i] = used[i];
+    }
+}
+
 /** With no kept buffer and no run of 32 pages, a read takes its own length,
  *  which is never kept; with no run of that either, it is refused. */
 static void kept_fallback(void)
@@ -1464,6 +1493,11 @@ int main(void)
     other = *lag;
     other.submit = accept;
     other.flags = 0;
+    block_request_init();
+    check(reserve_rec && reserve_page && record_count == 1 && frame_count == 1,
+          "the pool takes its reserved request at its first use");
+    record_count = 0; /* the reserved request's record and page stay taken */
+    frame_count = 0;
     completion();
     write_and_flush();
     unlocked_path();
@@ -1473,6 +1507,7 @@ int main(void)
     flush_deadlines();
     pool_deadline();
     kept_buffers();
+    reserve_taken();
     frames_read();
     async_quarantine();
     async_settle();

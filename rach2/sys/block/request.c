@@ -261,7 +261,9 @@ void block_request_init(void)
     }
     kept = reserve_rec != NULL;
     pool_unlock(flags);
-    kfree(rec);
+    if (rec) {
+        kfree(rec);
+    }
     if (page) {
         free_kernel_frame(page);
     }
