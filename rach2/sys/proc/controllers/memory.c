@@ -313,18 +313,21 @@ static void mc_uncharge(int id, uint32_t pages)
 }
 
 /** Whether the record of the id `group` is the group `arg`'s or one below
- * it. With the big lock held, which keeps the records (`reap`). */
+ * it. The caller holds `arg`, which keeps its record; `memcg_lock` keeps the
+ * others while they are read, since memory.high's scan of the file cache
+ * asks without the big lock (`reap`). Any context but an interrupt. */
 static int in_group(int group, const void *arg)
 {
     const struct memcg *top = rec_of((const struct cgroup *)arg), *m;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    int in = 0;
 
     m = group > 0 && (uint32_t)group < MEMCG_IDS ? ids[group] : NULL;
-    for (; m; m = m->parent) {
-        if (m == top) {
-            return 1;
-        }
+    for (; m && !in; m = m->parent) {
+        in = m == top;
     }
-    return 0;
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    return in;
 }
 
 /** `group_of` of mem_charge_ops: the id of `p`'s record. */
