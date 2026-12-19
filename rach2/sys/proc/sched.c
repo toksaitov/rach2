@@ -2434,10 +2434,10 @@ void schedule(void)
     next->pcount++;
     next->slice_ns = sched_clock_ns();
 
-    if (old != cpu->idle) {
+    if (old != cpu->idle && !old->fpu_taking) {
         fpu_save(old->fpu);
     }
-    if (next != cpu->idle) {
+    if (next != cpu->idle && !next->fpu_taking) {
         fpu_restore(next->fpu);
     }
     arch_debug_switch(next);

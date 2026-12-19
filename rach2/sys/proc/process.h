@@ -471,6 +471,10 @@ struct process {
      * every switch to: an area of `fpu_area_size` bytes from
      * `fpu_area_alloc`, which the record owns. */
     uint8_t *fpu;
+    /* Nonzero while a signal return builds `fpu` from the frame in place
+     * (`fpu_frame_load`): the registers are not the thread's then, and a
+     * switch neither saves them over the area nor loads the area. */
+    int fpu_taking;
     /* The page directory `space_root` names, or NULL for none: the record
      * of it, since a directory lives in the heap and its physical address
      * says nothing about where the kernel reads it. The switch compares it

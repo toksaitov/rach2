@@ -203,9 +203,10 @@ int fpu_frame_put(uintptr_t fp, const void *area);
  */
 int fpu_frame_take(uintptr_t fp, void *area);
 
-/** Load the live state from the frame's state at the user address `fp`,
- * through an area from the heap that `fpu_frame_take` builds. Returns 0, or
- * -1 for a frame it refuses or an area the heap cannot give. */
+/** Load the current thread's live state from the frame's state at the
+ * user address `fp`, which `fpu_frame_take` builds in the thread's own
+ * area, with no memory taken. Returns 0, or -1 for a frame it refuses,
+ * after which the thread has the initial state. */
 int fpu_frame_load(uintptr_t fp);
 
 #if defined(FPU_X86_64)

@@ -10,6 +10,9 @@
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
+#if !defined(RACH2_HOSTTEST)
+#include "../../proc/process.h"
+#endif
 
 #define CR0_MP         0x00000002u
 #define CR0_EM         0x00000004u
@@ -1047,27 +1050,31 @@ void fpu_reset(void)
 }
 
 /**
- * Load the live state from the frame's state at the user address `fp`, as
- * `take` builds it, through an area from the heap: 0, or -1 for a frame
- * `take` refuses or an area the heap cannot give.
+ * Load the live state from the frame's state at the user address `fp`,
+ * which `take` builds in the current thread's own area: 0, or -1 for a
+ * frame `take` refuses, which leaves the thread the initial state, as
+ * Linux's `fpu__clear_user_states` does.
  *
- * The frame cannot be taken into the process's own area: the copy from the
- * stack may sleep for a page, and the switch away would save the registers
- * over what it had copied.
+ * The copy from the stack may sleep for a page, and the switch away would
+ * save the registers over what it had copied, and the switch back load an
+ * area half built. So `fpu_taking` is set meanwhile, and the switch does
+ * neither (`schedule`). It is cleared once the area is loaded, with no
+ * sleep between, since a system call is switched away from only where it
+ * sleeps. No memory is taken, so a return under memory pressure succeeds
+ * whenever its frame can be read, as Linux's does.
  */
 static int frame_load(uintptr_t fp, int (*take)(uintptr_t, void *))
 {
-    void *area = fpu_area_alloc();
+    process_t *p = current_proc;
     int rc;
 
-    if (!area) {
-        return -1;
+    p->fpu_taking = 1;
+    rc = take(fp, p->fpu);
+    if (rc != 0) {
+        fpu_init_area(p->fpu);
     }
-    rc = take(fp, area);
-    if (rc == 0) {
-        load_state(area);
-    }
-    fpu_area_free(area);
+    load_state(p->fpu);
+    p->fpu_taking = 0;
     return rc;
 }
 
