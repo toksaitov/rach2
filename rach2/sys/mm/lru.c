@@ -15,6 +15,7 @@
 #include "../lib/lockdep.h"
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 
 /* A frame's state byte: the list it is on, plus one, or 0 for none, or
  * LRU_TAKEN while a scan holds it off every list; Linux's PG_referenced,
@@ -37,6 +38,12 @@
 
 /* The pages a scan looks at, at the least, as Linux's SWAP_CLUSTER_MAX. */
 #define LRU_BATCH 32u
+
+/* The pages kswapd tries to reclaim between two turns it gives other
+ * threads at the big lock (`lru_shrink`): each may wait for every other
+ * processor to drop its translations, and under a hypervisor for one that
+ * does not run. */
+#define LRU_GIVE_WAY 4u
 
 /* The pages of the unevictable list a scan puts back on the inactive list
  * to be looked at again, when the others gave too little. */
@@ -647,12 +654,16 @@ static uint32_t shrink_active(int anon, uint32_t nr)
  * over, within memory.low or outside the group a reclaim is for, goes round
  * the list again with its accessed bits unread (`mem_frame_protected`), as
  * Linux leaves such a group's lists alone, and counts against `room`
- * alone, so that a batch reaches the pages past such pages.
+ * alone, so that a batch reaches the pages past such pages. With
+ * `give_way`, every LRU_GIVE_WAY pages it tries to reclaim let other
+ * threads have the big lock (`bkl_mem_break`); each page is back on a list
+ * by then.
  */
-static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen)
+static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, int give_way,
+                                uint32_t *seen)
 {
     int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
-    uint32_t i, judged = 0, freed = 0, activated = 0;
+    uint32_t i, judged = 0, freed = 0, activated = 0, tried = 0;
 
     for (i = 0; judged < nr && i < room && freed < want; i++) {
         int referenced, exec = 0, gone = 0, to, rc;
@@ -700,6 +711,9 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         }
         put_back(f, to, 0);
         freed += (uint32_t)gone;
+        if (give_way && ++tried % LRU_GIVE_WAY == 0) {
+            bkl_mem_break();
+        }
     }
     count(anon ? &_events.scan_anon : &_events.scan_file, i);
     count(anon ? &_events.steal_anon : &_events.steal_file, freed);
@@ -735,9 +749,9 @@ static uint32_t budget(uint32_t n, uint32_t scan, uint32_t seen)
 
 /** Age the lists of the kind `anon` and reclaim up to `want` frames from
  * its inactive list, looking at no more than what the budget `scan` has
- * left past `*seen`, to which it adds the pages looked at: the frames
- * freed. */
-static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *seen)
+ * left past `*seen`, to which it adds the pages looked at, giving way as
+ * `shrink_inactive` does: the frames freed. */
+static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, int give_way, uint32_t *seen)
 {
     uint32_t nr = budget(want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u, scan, *seen), room;
     size_t have;
@@ -748,10 +762,10 @@ static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *se
     have = list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
     room = budget(have < 0xFFFFFFFFu ? (uint32_t)have : 0xFFFFFFFFu, scan, *seen);
     nr = want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u;
-    return shrink_inactive(anon, nr < room ? nr : room, room, want, seen);
+    return shrink_inactive(anon, nr < room ? nr : room, room, want, give_way, seen);
 }
 
-uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)
+uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanned)
 {
     uint32_t freed = 0, file_want = want, file_seen = 0, anon_seen = 0;
 
@@ -765,13 +779,13 @@ uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)
         scan /= 2u;
     }
     if (file_want) {
-        freed = shrink_kind(0, file_want, scan, &file_seen);
+        freed = shrink_kind(0, file_want, scan, give_way, &file_seen);
     }
     if (_anon_reclaim && freed < want) {
-        freed += shrink_kind(1, want - freed, scan, &anon_seen);
+        freed += shrink_kind(1, want - freed, scan, give_way, &anon_seen);
     }
     if (freed < want && file_want < want) {
-        freed += shrink_kind(0, want - freed, scan, &file_seen);
+        freed += shrink_kind(0, want - freed, scan, give_way, &file_seen);
     }
     if (freed < want) {
         rescue();
@@ -786,7 +800,7 @@ static uint32_t lru_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_cont
 {
     (void)s;
     sc->same = 0;
-    return lru_shrink(sc->want, sc->scan, &sc->scanned);
+    return lru_shrink(sc->want, sc->scan, sc->may_sleep, &sc->scanned);
 }
 
 void lru_counts(struct lru_counts *c)

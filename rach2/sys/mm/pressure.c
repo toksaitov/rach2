@@ -716,7 +716,7 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
         freed = filecache_scan(ask, KSWAPD_SCAN, &seen, &same);
         if (freed < ask) {
             bkl_mem_break();
-            freed += lru_shrink(ask - freed, KSWAPD_SCAN, &seen);
+            freed += lru_shrink(ask - freed, KSWAPD_SCAN, 0, &seen);
         }
         got += freed;
         scanned_direct += seen;

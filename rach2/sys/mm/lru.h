@@ -181,9 +181,13 @@ int lru_refault_recent(uint32_t a, uint32_t b);
  * An anonymous page that goes to swap comes back to the allocator once it is
  * written, so the count leaves it out. Returns the frames given back to the
  * allocator and adds the pages looked at to `*scanned`. Under the big lock,
- * from a thread; nothing here sleeps.
+ * from a thread; nothing here sleeps. With `give_way`, which kswapd's pass
+ * sets, it lets other threads have the big lock every few pages that
+ * reclaim tries, and may switch to one (`bkl_mem_break`), since each page
+ * may wait for every processor's flush of its translations; the caller then
+ * holds no lock but the big lock.
  */
-uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned);
+uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanned);
 
 /** Read the sizes and the events. */
 void lru_counts(struct lru_counts *c);
