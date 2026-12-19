@@ -601,6 +601,10 @@ static void port_read(struct hub *h, int port)
     p->recheck = 0;
     p->to_clear = change & change_mask(h);
     if (change & C_PORT_CONNECTION_BIT) {
+        klog(KLOG_INFO, "usb", "hub: device %d port %d: connection change, status 0x%x change 0x%x",
+             h->device, port, (unsigned)status, (unsigned)change);
+    }
+    if (change & C_PORT_CONNECTION_BIT) {
         p->warm = 0;
         p->warm_pending = 0;
         p->connect_ms = hub_ms;

@@ -1381,7 +1381,7 @@ static int past(struct xhci_ctrl *hc, uint32_t deadline)
 #define TRB_COMPLETION_STALL         6
 #define TRB_COMPLETION_TXN_ERROR     4
 #define TRB_COMPLETION_BABBLE        3
-#define TRB_COMPLETION_SPLIT_ERROR   17
+#define TRB_COMPLETION_SPLIT_ERROR   36
 #define TRB_COMPLETION_CTX_STATE     19
 #define TRB_COMPLETION_RING_STOPPED  24
 #define TRB_COMPLETION_STOPPED       26
@@ -1824,6 +1824,8 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
                                 code == TRB_COMPLETION_BABBLE || code == TRB_COMPLETION_SPLIT_ERROR)
                                    ? XHCI_EP_HALTED
                                    : XHCI_EP_ERROR;
+            klog(KLOG_DEBUG, "usb", "endpoint: slot %d endpoint %u: transfer failed with code %u",
+                 device, dci, code);
             if (t->outcome < 0) {
                 t->moved = before;
                 if ((code == TRB_COMPLETION_STALL || code == TRB_COMPLETION_TXN_ERROR) &&
@@ -4209,13 +4211,47 @@ void xhci_td_release(struct xhci_ctrl *hc, int device, uint32_t generation)
     }
 }
 
+/* The EP State field, the low bits of an endpoint context's first word,
+ * which the controller writes at each change of the endpoint's state (xHCI
+ * 1.2, 6.2.3); 0 is Disabled, which a context this driver zeroed also reads. */
+#define EP_CTX_STATE_MASK    7u
+#define EP_CTX_STATE_RUNNING 1u
+#define EP_CTX_STATE_HALTED  2u
+#define EP_CTX_STATE_STOPPED 3u
+#define EP_CTX_STATE_ERROR   4u
+
+/**
+ * Return the state in an endpoint's output context, which decides the
+ * commands the controller takes, or this driver's own record when the context
+ * gives none. A failed transfer's completion code does not say on every
+ * controller whether the endpoint halted, so the context is read, as Linux's
+ * xhci_requires_manual_halt_cleanup does.
+ */
 int xhci_endpoint_state(struct xhci_ctrl *hc, int device, int endpoint)
 {
+    struct xhci_slot *s;
+
     if (device <= 0 || device > (int)hc->nslots || endpoint <= 0 || endpoint >= XHCI_MAX_DCI ||
         !hc->slots[device].used) {
         return -1;
     }
-    return hc->slots[device].ep_state[endpoint];
+    s = &hc->slots[device];
+    if (s->ctx && s->open[endpoint]) {
+        switch (*(volatile uint32_t *)context_entry(hc, s->ctx, (uint32_t)endpoint) &
+                EP_CTX_STATE_MASK) {
+        case EP_CTX_STATE_RUNNING:
+            return XHCI_EP_RUNNING;
+        case EP_CTX_STATE_HALTED:
+            return XHCI_EP_HALTED;
+        case EP_CTX_STATE_STOPPED:
+            return XHCI_EP_STOPPED;
+        case EP_CTX_STATE_ERROR:
+            return XHCI_EP_ERROR;
+        default:
+            break;
+        }
+    }
+    return s->ep_state[endpoint];
 }
 
 void xhci_endpoint_quiescing(struct xhci_ctrl *hc, int device, int endpoint, int on)
