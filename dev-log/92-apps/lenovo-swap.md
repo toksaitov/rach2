@@ -24,3 +24,12 @@ On 20 December, on the testing host, the check between the shrink and the table:
 * With the real `resize2fs`, the script exited 0 after 7 s, the new check clean at 12582912 blocks; the table's diff was entry 3's size and entry 7's line, and a second run did nothing and exited 0. The 690 files on entry 3 and the file on entry 6 read back with their SHA-256, and both file systems checked clean.
 
 What the rehearsal does not show: how long `resize2fs` takes on the Lenovo's root, which holds the GNU system; and Debian's refusal to re-read a table while entry 5 is mounted, after which the script tells the kernel the new entries through `partx`, as 76-15c's did.
+
+## On the Lenovo
+
+On 20 December, from the Mac, in one Debian boot that #6630's reference run shared, under the Lenovo's lock for task 6590:
+
+* Before the boot, the owner's home, `/var/lib/tailscale` and `/var/lib/rdp` were copied to the Mac with a tar, 40 GB of 203198 files, which `build/runs/6590-keep` of the main checkout keeps beside the SHA-256 of each file as read on the machine. Every file unpacked with its hash but one: the Mac's file system, which ignores case, wrote a Python runtime's `terminfo/e/eterm` over its `E/Eterm`, which the tar holds with the machine's hash.
+* Debian's root took only the key the repository once published, `rach2-root`, and none of the Mac's. The step signed in with it once and replaced it with the Mac's own key, `tools/flow/machine_key.sh -p`, which every later Debian session uses.
+* The table read as the script expects. `swappart.sh` exited 0 after 42 s. `e2fsck -f -p` found entry 3 clean at 4925315 of 16777216 blocks used; `resize2fs -P` gave 4734627 blocks, within the 12582912 that 48 GiB gives; the shrink and the new check after it took 17 s, clean. `sfdisk` wrote the table, and the kernel learnt the new entries through `partx`. The diff of the table was entry 3's size and entry 7's line, entry 7 with partition UUID 55D1C2EF-D7FC-4DC0-996C-A63E4F2C00B5, and `mkswap` made the area with UUID be5cac85-61ef-460a-b6a1-b47625e92b25. Entries 3 and 6 then checked clean with `e2fsck -fn`.
+* Debian's `swapon` took entry 7 as one area of 16777212 KiB.
