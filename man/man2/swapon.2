@@ -64,6 +64,8 @@ and
 .Dv SWAP_FLAG_DISCARD_PAGES
 are accepted and discard nothing.
 At most 32 areas are on at once.
+An area uses no more than its first 512 GiB, 4 GiB on i686, which is
+what a swap entry can name; the kernel logs the pages it leaves unused.
 .Pp
 Reclaim then takes private anonymous pages from the tail of the inactive
 anonymous list: the memory of the heap, the stack, a private anonymous
