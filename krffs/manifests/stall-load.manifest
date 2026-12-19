@@ -1,4 +1,4 @@
-# Dedicated RAM root of tests/kvm/stall-load.sh; the data disk belongs to the run alone.
+# RAM root of the stall suite (tests/cases/machine.stall.json); the data disk belongs to the case alone.
 dir 0755 /bin
 dir 0755 /sbin
 dir 0755 /etc/dropbear
@@ -13,6 +13,6 @@ file 0755 /bin/sh build/vendor/busybox/busybox
 file 0755 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
 text 0644 /etc/passwd root::0:0:root:/root:/bin/sh\n
 text 0644 /etc/group root:x:0:\n
-text 0644 /etc/shells /bin/sh\n/data/sh\n
+text 0644 /etc/services echo 7/tcp\n
+text 0644 /etc/inetd.conf echo stream tcp nowait root internal\n
 dir 0700 /root
-dir 0700 /root/.ssh

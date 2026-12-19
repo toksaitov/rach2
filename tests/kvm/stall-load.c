@@ -1,5 +1,7 @@
-/* Hold free memory between the reclaim marks under the kinds of load the
- * Lenovo carried when it stalled, and print the kernel's counts. */
+/* The stall suite's load (tests/cases/machine.stall.json): six programs that
+ * map their libraries and archives and hold heaps, a writer, virtio-gpu and
+ * i915 objects and a holder of memory, under memory.low and memory.high,
+ * with the kernel's counts of what reclaim did. */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,32 +21,31 @@
 
 #define PAGE     4096u
 #define MIB      1048576u
-#define ANON     6u /* the anonymous working sets */
-#define FILES    8u /* the mapped files, four libraries and four archives */
-#define READERS  8u
+#define PROGRAMS 6u /* the programs that map files and hold heaps */
 #define LOAD_UID 1000
+#define CG       "/sys/fs/cgroup"
 
-/* The resident sizes in hundredths of GiB of the six largest programs on the
- * Lenovo at 13:17 on 2026-12-19: CLion, Unity, dotnet, Steam, Unity's
- * AssetImportWorker and steamwebhelper. */
-static const unsigned weights[ANON] = {510, 250, 110, 85, 75, 65};
-#define WEIGHT_SUM 1095u
+/* The groups: the first program's, protected by memory.low; the second's,
+ * held by memory.high; and the rest of the load's. */
+#define LOW_GROUP  CG "/stall-low"
+#define HIGH_GROUP CG "/stall-high"
+#define LOAD_GROUP CG "/stall-load"
 
-/* The counters of /proc/vmstat that the run's record compares between the
- * start of the load and the end of the hold. */
+/* The counters of /proc/vmstat that the record compares between the start
+ * of the load and its end. */
 static const char *const counted[] = {"pgpgin",
                                       "pgpgout",
-                                      "pgscan_file",
-                                      "pgscan_anon",
-                                      "pgsteal_file",
-                                      "pgsteal_anon",
+                                      "pgscan_kswapd",
+                                      "pgscan_direct",
+                                      "pgscan_direct_throttle",
+                                      "pgsteal_kswapd",
                                       "pgsteal_direct",
-                                      "pgactivate",
-                                      "pgdeactivate",
-                                      "pgrefill",
+                                      "pageoutrun",
+                                      "pgscan_file",
+                                      "pgsteal_file",
                                       "workingset_refault_file",
                                       "workingset_activate_file",
-                                      "workingset_restore_file",
+                                      "unevictable_pgs_culled",
                                       "oom_kill",
                                       NULL};
 
@@ -70,7 +71,7 @@ struct virtgpu_wait {
 #define VIRTGPU_RESOURCE_CREATE  _IOWR('d', 0x44, struct virtgpu_create)
 #define VIRTGPU_TRANSFER_TO_HOST _IOWR('d', 0x47, struct virtgpu_transfer)
 #define VIRTGPU_WAIT             _IOWR('d', 0x48, struct virtgpu_wait)
-#define GPU_SIDE                 256u /* pixels on a side of each object */
+#define GPU_SIDE                 128u /* pixels on a side of each object */
 #define GPU_BYTES                (GPU_SIDE * GPU_SIDE * 4u)
 
 /* Linux's i915_drm.h and drm.h, the calls the i915 worker makes on the fake
@@ -98,15 +99,16 @@ struct gem_close {
 
 /* What the workers and the controller share, in a shared anonymous page. */
 struct shared {
-    volatile unsigned target[ANON]; /* pages each working set is to hold */
-    volatile unsigned held[ANON];   /* pages it holds */
-    volatile unsigned long touches[READERS];
+    volatile unsigned long touches[PROGRAMS];
     volatile unsigned long transfers; /* graphics transfers waited for */
     volatile unsigned long dirtied;   /* pages the writer has dirtied */
     volatile unsigned long reused;    /* i915 objects taken from the cache */
     volatile unsigned long purged;    /* of those, the ones reclaim purged */
     volatile unsigned long refused;   /* i915 writes refused for want of memory */
-    volatile unsigned ready[2];       /* virtio-gpu's and i915's objects are made */
+    volatile unsigned long bursts;    /* the holder's bursts held */
+    volatile unsigned holder;         /* pages the holder holds */
+    volatile unsigned ready;          /* workers that have made what they hold */
+    volatile unsigned go;             /* the holder may begin */
 };
 
 struct worker {
@@ -115,12 +117,11 @@ struct worker {
 };
 
 static struct shared *shared;
-static struct worker workers[ANON + READERS + 3];
-static unsigned nworkers;
-static unsigned long total_pages; /* MemTotal in pages */
-static unsigned file_pages[FILES], dirty_pages;
-static unsigned long anon_total; /* pages the working sets hold together */
-static int baseline_s = 30, hold_s = 120, floor64 = 3;
+static struct worker workers[PROGRAMS + 4];
+static unsigned nworkers, first_program; /* the programs follow the holder */
+static unsigned long total_pages;        /* MemTotal in pages */
+static unsigned file_pages, heap_pages, dirty_pages;
+static int baseline_s = 10, hold_s = 60, capacity;
 static struct timespec started;
 
 /** Stop at the first failed step, with what failed. */
@@ -163,8 +164,8 @@ static void pause_ms(unsigned ms)
     }
 }
 
-/** The value of the line `name` of a proc file of named counts, the name
- * followed by a space or a colon; 0 when the file or the line is missing. */
+/** The value of the line `name` of a file of named counts, the name followed
+ * by a space or a colon; 0 when the file or the line is missing. */
 static unsigned long long field(const char *path, const char *name)
 {
     FILE *fp = fopen(path, "r");
@@ -185,33 +186,39 @@ static unsigned long long field(const char *path, const char *name)
     return value;
 }
 
-/** The KiB that are free or held by file pages, which reclaim can give back
- * without swap: what is left between the anonymous memory and the floor. */
-static unsigned long long reclaimable_kib(void)
+/** The number a file of one value such as memory.current holds; 0 when it
+ * cannot be read. */
+static unsigned long long value(const char *path)
 {
-    static const char *const names[] = {"MemFree",      "Buffers",        "Cached",
-                                        "Active(file)", "Inactive(file)", NULL};
-    FILE *fp = fopen("/proc/meminfo", "r");
-    char line[256];
-    unsigned long long sum = 0;
-    unsigned i;
+    FILE *fp = fopen(path, "r");
+    unsigned long long v = 0;
 
-    check(fp != NULL, "/proc/meminfo");
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        for (i = 0; names[i] != NULL; i++) {
-            size_t n = strlen(names[i]);
-
-            if (strncmp(line, names[i], n) == 0 && line[n] == ':') {
-                sum += strtoull(line + n + 1, NULL, 10);
-            }
+    if (fp != NULL) {
+        if (fscanf(fp, "%llu", &v) != 1) {
+            v = 0;
         }
+        fclose(fp);
     }
-    fclose(fp);
-    return sum;
+    return v;
 }
 
-/** Copy the lines of `path` that begin with `prefix`, all for NULL, between
- * marks the host's script reads; nothing for a file the kernel lacks. */
+/** Write `text` to the file `path`, as a shell's echo does; 0, or -1. */
+static int put(const char *path, const char *text)
+{
+    FILE *fp = fopen(path, "w");
+
+    if (fp == NULL) {
+        return -1;
+    }
+    if (fputs(text, fp) < 0) {
+        fclose(fp);
+        return -1;
+    }
+    return fclose(fp) == 0 ? 0 : -1;
+}
+
+/** Record the lines of `path` that begin with `prefix`, all for NULL,
+ * between marks; nothing for a file the kernel lacks. */
 static void show(const char *path, const char *prefix, const char *when)
 {
     FILE *fp = fopen(path, "r");
@@ -223,21 +230,37 @@ static void show(const char *path, const char *prefix, const char *when)
     record("begin %s %s", when, path);
     while (fgets(line, sizeof(line), fp) != NULL) {
         if (prefix == NULL || strncmp(line, prefix, strlen(prefix)) == 0) {
-            fputs(line, stdout);
+            line[strcspn(line, "\n")] = '\0';
+            record("%s", line);
         }
     }
     fclose(fp);
     record("end %s %s", when, path);
 }
 
-/** Give a worker the ordinary OOM score and an ordinary user's rights, as the
- * Lenovo's programs run, so that the reserve is closed to it. */
+/** Move the calling process into the group at `path`, while it is root. */
+static void join(const char *path)
+{
+    char file[128], text[32];
+
+    snprintf(file, sizeof(file), "%s/cgroup.procs", path);
+    snprintf(text, sizeof(text), "%d\n", (int)getpid());
+    check(put(file, text) == 0, file);
+}
+
+/** Give a worker the OOM score adjustment `adj` and an ordinary user's
+ * rights, as the Lenovo's programs run, so that the reserve is closed to
+ * it. */
+static void ordinary_as(const char *adj)
+{
+    check(put("/proc/self/oom_score_adj", adj) == 0, "oom adjustment");
+    check(setgid(LOAD_UID) == 0 && setuid(LOAD_UID) == 0, "drop credentials");
+}
+
+/** Make a worker ordinary, with the adjustment 0 the Lenovo's programs had. */
 static void ordinary(void)
 {
-    FILE *fp = fopen("/proc/self/oom_score_adj", "w");
-
-    check(fp != NULL && fputs("0", fp) >= 0 && fclose(fp) == 0, "oom adjustment");
-    check(setgid(LOAD_UID) == 0 && setuid(LOAD_UID) == 0, "drop credentials");
+    ordinary_as("0");
 }
 
 /** A step of a 32-bit xorshift, the workers' cheap source of places. */
@@ -249,104 +272,78 @@ static uint32_t next(uint32_t *x)
     return *x;
 }
 
-/** Hold working set `index` at the pages the controller asks for: grow it
- * page by page, or give back the pages above the target, then sit on it, as
- * a large program's heap stays resident. A smaller target stops a growth
- * under way within 256 pages. */
-static void anon_worker(unsigned index)
+/** The path of program `index`'s library, or with `jar` its archive. */
+static void file_path(char *path, size_t size, unsigned index, int jar)
 {
-    unsigned capacity = (unsigned)(total_pages * weights[index] / WEIGHT_SUM);
-    volatile unsigned char *memory;
-    unsigned pages = 0;
+    snprintf(path, size, "/data/load/%s%u", jar ? "jar" : "lib", index);
+}
 
-    ordinary();
-    memory = mmap(NULL, (size_t)capacity * PAGE, PROT_READ | PROT_WRITE,
-                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    check(memory != MAP_FAILED, "map working set");
-    for (;;) {
-        unsigned target = shared->target[index];
+/** Map file `path` whole: a library privately and executable, as the
+ * dynamic linker maps code, or with `jar` an archive shared, as a JVM maps
+ * its jars. The descriptor is kept in `*keep` when it is not NULL. */
+static const volatile unsigned char *map_file(const char *path, int jar, int *keep)
+{
+    int fd = open(path, O_RDONLY);
+    void *p;
 
-        if (target > capacity) {
-            target = capacity;
-        }
-        if (target < pages) {
-            check(madvise((void *)(memory + (size_t)target * PAGE), (size_t)(pages - target) * PAGE,
-                          MADV_DONTNEED) == 0,
-                  "give back working set");
-            pages = target;
-        }
-        while (pages < target) {
-            memory[(size_t)pages * PAGE] = (unsigned char)(pages | 1u);
-            pages++;
-            if ((pages & 255u) == 0) {
-                shared->held[index] = pages;
-                if (shared->target[index] < pages) {
-                    break;
-                }
-            }
-        }
-        shared->held[index] = pages;
-        pause_ms(50);
+    check(fd >= 0, path);
+    p = mmap(NULL, (size_t)file_pages * PAGE, PROT_READ | (jar ? 0 : PROT_EXEC),
+             jar ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+    check(p != MAP_FAILED, path);
+    if (keep != NULL) {
+        *keep = fd;
+    } else {
+        close(fd);
     }
+    return p;
 }
 
-/** The path of load file `i`: the libraries first, then the archives. */
-static void file_path(char *path, size_t size, unsigned i)
+/** Program `index`, as CLion or Unity runs: in its group, map its library
+ * and archive, fill its heap, then read its files at random, 64 pages every
+ * 10 ms, every eighth through read() as an importer reads its assets, and
+ * write a page of its heap each time. */
+static void program(unsigned index)
 {
-    snprintf(path, size, "/data/load/%s%u", i < FILES / 2 ? "lib" : "jar", i % (FILES / 2));
-}
-
-/** Read the mapped files at random places, as a program and its JIT run
- * through their libraries and archives, 64 pages at a time with a pause of
- * 10 ms; every eighth read goes through read() instead, as an importer reads
- * its assets. */
-static void reader(unsigned index)
-{
-    const volatile unsigned char *maps[FILES];
-    char path[64];
+    const volatile unsigned char *lib, *jar;
+    volatile unsigned char *heap;
     unsigned char page[PAGE];
+    char path[64];
     unsigned i, n;
     unsigned long sum = 0;
     uint32_t x = 2463534242u ^ (index * 2654435761u);
-    int fd = -1;
+    int fd;
 
-    for (i = 0; i < FILES; i++) {
-        int f;
-        int lib = i < FILES / 2;
-
-        file_path(path, sizeof(path), i);
-        f = open(path, O_RDONLY);
-        check(f >= 0, path);
-        maps[i] = mmap(NULL, (size_t)file_pages[i] * PAGE, PROT_READ | (lib ? PROT_EXEC : 0),
-                       lib ? MAP_PRIVATE : MAP_SHARED, f, 0);
-        check(maps[i] != MAP_FAILED, "map load file");
-        if (i == FILES / 2 + index % (FILES / 2)) {
-            fd = f;
-        } else {
-            close(f);
-        }
-    }
+    join(index == 0 ? LOW_GROUP : index == 1 ? HIGH_GROUP : LOAD_GROUP);
+    file_path(path, sizeof(path), index, 0);
+    lib = map_file(path, 0, NULL);
+    file_path(path, sizeof(path), index, 1);
+    jar = map_file(path, 1, &fd);
     ordinary();
+    heap = mmap(NULL, (size_t)heap_pages * PAGE, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(heap != MAP_FAILED, "map heap");
+    for (i = 0; i < heap_pages; i++) {
+        heap[(size_t)i * PAGE] = (unsigned char)(i | 1u);
+    }
+    __sync_fetch_and_add(&shared->ready, 1u);
     for (;;) {
         for (n = 0; n < 64; n++) {
-            unsigned f = next(&x) % FILES;
-            unsigned at = next(&x) % file_pages[f];
+            unsigned at = next(&x) % file_pages;
 
             if ((n & 7u) == 7u) {
-                unsigned jar = FILES / 2 + index % (FILES / 2);
-
-                at = next(&x) % file_pages[jar];
                 if (pread(fd, page, sizeof(page), (off_t)at * PAGE) == (ssize_t)sizeof(page)) {
                     sum += page[index];
                 }
+            } else if (n & 1u) {
+                sum += jar[(size_t)at * PAGE + (index * 64u) % PAGE];
             } else {
-                sum += maps[f][(size_t)at * PAGE + (index * 64u) % PAGE];
+                sum += lib[(size_t)at * PAGE + (index * 64u) % PAGE];
             }
         }
+        heap[(size_t)(next(&x) % heap_pages) * PAGE] = (unsigned char)sum;
         shared->touches[index] += 64;
         pause_ms(10);
     }
-    (void)sum;
 }
 
 /** Dirty a shared mapping of a file and write another through write(), a
@@ -361,6 +358,7 @@ static void writer(unsigned index)
     int fd, log;
 
     (void)index;
+    join(LOAD_GROUP);
     check(chunk != NULL, "writer buffer");
     fd = open("/data/load/dirty", O_RDWR);
     log = open("/data/load/log", O_WRONLY);
@@ -420,36 +418,34 @@ static void virtgpu_resource(struct virtgpu_create *c)
     c->size = GPU_BYTES;
 }
 
-/** Make a thirty-second of memory into virtio-gpu objects of 256 KiB and
- * keep them busy, as a game engine uploads its textures: four uploads a
- * frame of 16 ms, each written to first and waited for. Prints `gpu none`
- * and returns on a machine without virtio-gpu. */
+/** Make a sixteenth of memory into virtio-gpu objects of 64 KiB, mapped and
+ * written, and keep them busy as a compositor's buffers: sixteen of them
+ * written and uploaded every 10 ms, each upload waited for. Records
+ * `gpu none` and ends on a machine without virtio-gpu. */
 static void gpu(unsigned index)
 {
-    unsigned count = (unsigned)(total_pages / 32u / (GPU_BYTES / PAGE)), i, made = 0;
+    unsigned count = (unsigned)(total_pages / 16u / (GPU_BYTES / PAGE)), i, made;
     uint32_t *handles = calloc(count, sizeof(*handles));
     volatile uint32_t **maps = calloc(count, sizeof(*maps));
-    struct virtgpu_create first;
+    struct virtgpu_create c;
     int fd;
 
     (void)index;
+    join(LOAD_GROUP);
     check(handles != NULL && maps != NULL, "gpu tables");
-    virtgpu_resource(&first);
-    fd = render_node(VIRTGPU_RESOURCE_CREATE, &first);
+    virtgpu_resource(&c);
+    fd = render_node(VIRTGPU_RESOURCE_CREATE, &c);
     if (fd < 0) {
         record("gpu none");
-        shared->ready[0] = 1;
+        __sync_fetch_and_add(&shared->ready, 1u);
         _exit(0);
     }
     ordinary();
-    for (i = 0; i < count; i++) {
-        struct virtgpu_create c;
+    for (made = 0; made < count; made++) {
         struct virtgpu_map m;
         void *p;
 
-        if (i == 0) {
-            c = first;
-        } else {
+        if (made > 0) {
             virtgpu_resource(&c);
             if (ioctl(fd, VIRTGPU_RESOURCE_CREATE, &c) != 0) {
                 break;
@@ -463,20 +459,15 @@ static void gpu(unsigned index)
         memset(p, 0, GPU_BYTES);
         handles[made] = c.bo_handle;
         maps[made] = p;
-        made++;
     }
     record("gpu %u objects of %u KiB", made, GPU_BYTES / 1024u);
     check(made > 0, "gpu objects");
-    shared->ready[0] = 1;
+    __sync_fetch_and_add(&shared->ready, 1u);
     for (i = 0;; i = (i + 1u) % made) {
         struct virtgpu_transfer t;
         struct virtgpu_wait w;
-        unsigned row;
 
-        for (row = 0; row < GPU_SIDE; row++) {
-            maps[i][row * GPU_SIDE + (unsigned)shared->transfers % GPU_SIDE] =
-                (uint32_t)shared->transfers;
-        }
+        maps[i][(unsigned)shared->transfers % (GPU_SIDE * GPU_SIDE)] = (uint32_t)shared->transfers;
         memset(&t, 0, sizeof(t));
         t.bo_handle = handles[i];
         t.w = GPU_SIDE;
@@ -488,8 +479,8 @@ static void gpu(unsigned index)
             (void)ioctl(fd, VIRTGPU_WAIT, &w);
             shared->transfers++;
         }
-        if ((i & 3u) == 3u) {
-            pause_ms(16);
+        if ((i & 15u) == 15u) {
+            pause_ms(10);
         }
     }
 }
@@ -522,27 +513,28 @@ static uint32_t i915_object(int fd)
     return ioctl(fd, I915_GEM_CREATE, &c) == 0 ? c.handle : 0;
 }
 
-/** Hold a thirty-second of memory in i915 objects of a page each, as Mesa's
+/** Hold a 128th of memory in i915 objects of a page each, as Mesa's
  * buffers on the Lenovo's HD 4400, and run a buffer cache over a quarter of
  * them as Mesa's does: 64 objects a frame of 16 ms taken back with
  * WILLNEED, made again when reclaim purged them, written, and given back
- * with DONTNEED. Reclaim walks every object (i915_gem_shrinker.c). Prints
- * `i915 none` and returns without the fake chip. */
+ * with DONTNEED. Reclaim's i915 source walks every object. Records
+ * `i915 none` and ends without the fake chip. */
 static void i915(unsigned index)
 {
-    unsigned count = (unsigned)(total_pages / 32u), i, made = 0, at = 0, n;
+    unsigned count = (unsigned)(total_pages / 128u), i, made, at = 0, n;
     uint32_t *handles = calloc(count, sizeof(*handles));
     struct i915_create first;
     int fd;
 
     (void)index;
+    join(LOAD_GROUP);
     check(handles != NULL, "i915 tables");
     memset(&first, 0, sizeof(first));
     first.size = PAGE;
     fd = render_node(I915_GEM_CREATE, &first);
     if (fd < 0) {
         record("i915 none");
-        shared->ready[1] = 1;
+        __sync_fetch_and_add(&shared->ready, 1u);
         _exit(0);
     }
     ordinary();
@@ -559,7 +551,7 @@ static void i915(unsigned index)
 
         check(ioctl(fd, I915_GEM_MADVISE, &a) == 0, "i915 madvise");
     }
-    shared->ready[1] = 1;
+    __sync_fetch_and_add(&shared->ready, 1u);
     for (;;) {
         for (n = 0; n < 64; n++) {
             struct i915_madvise a = {handles[at], I915_MADV_WILLNEED, 0};
@@ -583,16 +575,69 @@ static void i915(unsigned index)
     }
 }
 
-/** Start a worker that runs `body(index)`, named for the record, without
- * the controller's lock on its pages. The writer and the graphics workers,
- * of which there is one each, take no index. */
+/** Touch pages `from` up to `to` of `memory`, keeping the count shared. */
+static void fill(volatile unsigned char *memory, unsigned from, unsigned to)
+{
+    unsigned i;
+
+    for (i = from; i < to; i++) {
+        memory[(size_t)i * PAGE] = (unsigned char)(i | 1u);
+        if ((i & 255u) == 255u) {
+            shared->holder = i + 1u;
+        }
+    }
+    shared->holder = to;
+}
+
+/** The holder of memory, which waits for the go, with the OOM score
+ * adjustment of 500 that a desktop gives the work it would end first, so
+ * that the kernel's victim, when it ends one, is certain. With
+ * `stall.mode=capacity`, grow a MiB every 10 ms past what memory holds, as a
+ * build that runs away does; otherwise burst: take an eighth of what
+ * MemAvailable offers, hold it three seconds and give it back, every nine
+ * seconds. */
+static void holder(unsigned index)
+{
+    volatile unsigned char *memory;
+    unsigned pages = 0;
+
+    (void)index;
+    join(LOAD_GROUP);
+    ordinary_as("500");
+    memory = mmap(NULL, (size_t)total_pages * PAGE, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    check(memory != MAP_FAILED, "map holder");
+    __sync_fetch_and_add(&shared->ready, 1u);
+    while (!shared->go) {
+        pause_ms(50);
+    }
+    while (capacity) {
+        unsigned to = pages + MIB / PAGE < total_pages ? pages + MIB / PAGE : (unsigned)total_pages;
+
+        fill(memory, pages, to);
+        pages = to;
+        pause_ms(10);
+    }
+    for (;;) {
+        unsigned to = (unsigned)(field("/proc/meminfo", "MemAvailable") / 32u);
+
+        fill(memory, 0, to);
+        shared->bursts++;
+        pause_ms(3000);
+        check(madvise((void *)memory, (size_t)total_pages * PAGE, MADV_DONTNEED) == 0,
+              "give back the burst");
+        shared->holder = 0;
+        pause_ms(6000);
+    }
+}
+
+/** Start a worker that runs `body(index)`, named for the record. */
 static void start(const char *name, unsigned index, void (*body)(unsigned))
 {
     pid_t pid = fork();
 
     check(pid >= 0, "fork worker");
     if (pid == 0) {
-        munlockall();
         body(index);
         _exit(0);
     }
@@ -635,7 +680,7 @@ static unsigned reap(void)
     return died;
 }
 
-/** Write load file `path` of `pages` pages, every byte its own, so that
+/** Write load file `path` of `pages` pages, every word its own, so that
  * each page read back comes from the disk. */
 static void make_file(const char *path, unsigned pages)
 {
@@ -671,18 +716,45 @@ static void settings(void)
             baseline_s = atoi(word + 15);
         } else if (strncmp(word, "stall.hold=", 11) == 0) {
             hold_s = atoi(word + 11);
-        } else if (strncmp(word, "stall.floor=", 12) == 0) {
-            floor64 = atoi(word + 12);
+        } else if (strcmp(word, "stall.mode=capacity") == 0) {
+            capacity = 1;
         }
     }
     fclose(fp);
 }
 
 /* The counts taken at the start of the load, for the deltas at its end. */
-static unsigned long long counts_at[32], locks_at[8];
+static unsigned long long counts_at[32], locks_at[8], faults_at[PROGRAMS], kills_at;
 
-/** Take the counts of `counted` and `locked`, and with `delta` record each
- * against those taken before. */
+/** The major faults of process `pid` so far, from its stat line; 0 when it
+ * has gone. */
+static unsigned long long majflt(pid_t pid)
+{
+    char path[64], line[1024], *at;
+    unsigned long long v = 0;
+    FILE *fp;
+    int i;
+
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+    fp = fopen(path, "r");
+    if (fp == NULL) {
+        return 0;
+    }
+    at = fgets(line, sizeof(line), fp) != NULL ? strrchr(line, ')') : NULL;
+    fclose(fp);
+    /* majflt is the tenth field after the name: state, ppid, pgrp, session,
+     * tty_nr, tpgid, flags, minflt, cminflt, majflt. */
+    for (i = 0; at != NULL && i < 10; i++) {
+        at = strchr(at + 1, ' ');
+    }
+    if (at != NULL) {
+        v = strtoull(at + 1, NULL, 10);
+    }
+    return v;
+}
+
+/** Take the counts of `counted`, `locked` and the programs' major faults,
+ * and with `delta` record each against those taken before. */
 static void snapshot(int delta)
 {
     unsigned i;
@@ -703,71 +775,21 @@ static void snapshot(int delta)
         }
         locks_at[i] = v;
     }
-}
+    for (i = 0; i < PROGRAMS; i++) {
+        pid_t pid = workers[first_program + i].pid;
 
-/* What one look of the regulator did. */
-enum { SETTLING, IN_BAND, GREW, SHRANK };
-
-/* What the sampler does beside sampling. */
-enum { WATCH, GROW, HOLD };
-
-/** Give each live working set its share of `anon_total`, and a dead one
- * none. */
-static void share_out(void)
-{
-    unsigned i;
-
-    for (i = 0; i < ANON; i++) {
-        shared->target[i] =
-            workers[i].pid == 0 ? 0u : (unsigned)(anon_total * weights[i] / WEIGHT_SUM);
-    }
-}
-
-/** Move the working sets' total so that the reclaimable memory stays at
- * `floor_kib`: down at once by a shortfall of more than a step of `step`
- * pages, up by half the excess while it is more than eight steps and by one
- * step nearer, and not at all within two steps above the floor. A cut waits
- * until the last one is given back, a growth until every working set holds
- * its target, so that no look counts what an earlier one has yet to move.
- * Returns what it did, with the reclaimable KiB it read in `reclaim`. */
-static int regulate(unsigned long long floor_kib, unsigned long step, unsigned long long *reclaim)
-{
-    unsigned long long step_kib = (unsigned long long)step * 4u;
-    unsigned i, above = 0, below = 0;
-
-    for (i = 0; i < ANON; i++) {
-        if (workers[i].pid != 0) {
-            above += shared->held[i] > shared->target[i];
-            below += shared->held[i] < shared->target[i];
+        if (!delta) {
+            faults_at[i] = majflt(pid);
+        } else if (pid == 0) {
+            record("count majflt%u %llu gone", i, faults_at[i]);
+        } else {
+            record("count majflt%u %llu %llu delta %llu", i, faults_at[i], majflt(pid),
+                   majflt(pid) - faults_at[i]);
         }
     }
-    if (above != 0) {
-        return SETTLING;
+    if (!delta) {
+        kills_at = field("/proc/vmstat", "oom_kill");
     }
-    *reclaim = reclaimable_kib();
-    if (*reclaim + step_kib < floor_kib) {
-        unsigned long cut = (unsigned long)((floor_kib - *reclaim) / 4u);
-
-        anon_total = cut < anon_total ? anon_total - cut : 0;
-        share_out();
-        return SHRANK;
-    }
-    if (below != 0) {
-        return SETTLING;
-    }
-    if (*reclaim <= floor_kib + 2u * step_kib || anon_total >= total_pages) {
-        return IN_BAND;
-    }
-    if (*reclaim - floor_kib > 8u * step_kib) {
-        anon_total += (unsigned long)((*reclaim - floor_kib) / 8u);
-    } else {
-        anon_total += step;
-    }
-    if (anon_total > total_pages) {
-        anon_total = total_pages;
-    }
-    share_out();
-    return GREW;
 }
 
 /* The sampler's record of the five seconds behind it. */
@@ -775,8 +797,7 @@ struct window {
     double longest; /* the longest sleep of 250 ms, as it ran */
     double begun;   /* when the window began */
     unsigned long long free_min, free_max;
-    unsigned long touches, transfers, dirtied, reused, purged;
-    unsigned grew, shrank; /* the regulator's moves */
+    unsigned long touches, transfers, dirtied, purged;
 };
 
 /** Start window `w` at time `t` from the workers' counts. */
@@ -787,12 +808,11 @@ static void window_start(struct window *w, double t)
     memset(w, 0, sizeof(*w));
     w->begun = t;
     w->free_min = ~0ull;
-    for (i = 0; i < READERS; i++) {
+    for (i = 0; i < PROGRAMS; i++) {
         w->touches += shared->touches[i];
     }
     w->transfers = shared->transfers;
     w->dirtied = shared->dirtied;
-    w->reused = shared->reused;
     w->purged = shared->purged;
 }
 
@@ -800,40 +820,32 @@ static void window_start(struct window *w, double t)
 static void window_print(const char *phase, const struct window *w, double t)
 {
     unsigned long touches = 0;
-    unsigned held = 0, i;
+    unsigned i;
 
-    for (i = 0; i < READERS; i++) {
+    for (i = 0; i < PROGRAMS; i++) {
         touches += shared->touches[i];
     }
-    for (i = 0; i < ANON; i++) {
-        held += shared->held[i];
-    }
-    record("%s %.1f s free %llu-%llu KiB reclaimable %llu KiB anon %u MiB grew %u shrank %u "
-           "reads %lu uploads %lu dirtied %lu reused %lu purged %lu longest sleep %.3f s",
-           phase, t, w->free_min, w->free_max, reclaimable_kib(), held / 256u, w->grew, w->shrank,
-           touches - w->touches, shared->transfers - w->transfers, shared->dirtied - w->dirtied,
-           shared->reused - w->reused, shared->purged - w->purged, w->longest);
+    record("%s %.1f s free %llu-%llu KiB available %llu KiB holder %u MiB reads %lu uploads %lu "
+           "dirtied %lu purged %lu longest sleep %.3f s",
+           phase, t, w->free_min, w->free_max, field("/proc/meminfo", "MemAvailable"),
+           shared->holder / 256u, touches - w->touches, shared->transfers - w->transfers,
+           shared->dirtied - w->dirtied, shared->purged - w->purged, w->longest);
 }
 
-/** Sample free memory every 250 ms for `seconds`; in `mode` GROW or HOLD,
- * regulate the working sets at the floor too, GROW ending when the
- * reclaimable memory first comes down to it. Print a line every five
- * seconds: free memory's least and most, the reclaimable memory, the
- * regulator's moves, the work done and the longest of the sampler's own
- * sleeps, which a stall stretches. Returns the longest sleep. */
-static double sample(const char *phase, int seconds, int mode)
+/** Sample free memory every 250 ms for `seconds`, reaping the workers that
+ * die, and print a line every five seconds: free memory's least and most,
+ * what MemAvailable offers, the holder, the work done and the longest of the
+ * sampler's own sleeps, which a stall stretches. */
+static void sample(const char *phase, int seconds)
 {
-    unsigned long long floor_kib = total_pages * 4u * (unsigned)floor64 / 64u;
-    unsigned long step = total_pages / 256u;
     struct window w;
     double end = now() + seconds, last = now(), longest = 0;
 
     window_start(&w, last);
     record("phase %s at %.1f s", phase, last);
-    for (;;) {
-        unsigned long long free_kib, reclaim = 0;
+    while (last < end) {
+        unsigned long long free_kib;
         double t, slept;
-        int did;
 
         pause_ms(250);
         t = now();
@@ -844,108 +856,151 @@ static double sample(const char *phase, int seconds, int mode)
         free_kib = field("/proc/meminfo", "MemFree");
         w.free_min = free_kib < w.free_min ? free_kib : w.free_min;
         w.free_max = free_kib > w.free_max ? free_kib : w.free_max;
-        if (reap() != 0 && mode != WATCH) {
-            share_out();
-        }
-        did = mode == WATCH ? SETTLING : regulate(floor_kib, step, &reclaim);
-        w.grew += did == GREW;
-        w.shrank += did == SHRANK;
-        if (mode == GROW && (did == GREW || did == SHRANK)) {
-            record("%s to %lu MiB at %.1f s, reclaimable %llu KiB", did == GREW ? "grow" : "shrink",
-                   anon_total / 256u, t, reclaim);
-        }
+        (void)reap();
         if (t - w.begun >= 5.0) {
             window_print(phase, &w, t);
             window_start(&w, t);
         }
-        if (mode == GROW && did == IN_BAND) {
-            record("grown to %lu MiB of working sets, reclaimable %llu KiB, floor %llu KiB",
-                   anon_total / 256u, reclaim, floor_kib);
-            return longest;
+    }
+    record("%s longest sleep %.3f s", phase, longest);
+}
+
+/** Make the three groups with the memory controller on: memory.low over all
+ * the first program's memory, its read cache among it, and memory.high over
+ * the second's heap and a quarter of its files. */
+static void groups(void)
+{
+    unsigned long long high = (unsigned long long)(heap_pages + file_pages / 2u) * PAGE;
+    char text[32];
+
+    check(put(CG "/cgroup.subtree_control", "+memory\n") == 0, "enable the memory controller");
+    check(mkdir(LOW_GROUP, 0755) == 0 && mkdir(HIGH_GROUP, 0755) == 0 &&
+              mkdir(LOAD_GROUP, 0755) == 0,
+          "make the groups");
+    check(put(LOW_GROUP "/memory.low", "max\n") == 0, "memory.low");
+    snprintf(text, sizeof(text), "%llu\n", high);
+    check(put(HIGH_GROUP "/memory.high", text) == 0, "memory.high");
+    record("groups low max high %llu KiB", high / 1024u);
+}
+
+/** Wait until `n` workers say they are ready; end the load when one dies
+ * first. */
+static void wait_ready(unsigned n)
+{
+    while (shared->ready < n) {
+        if (reap() != 0) {
+            record("a worker died before it was ready");
+            exit(1);
         }
-        if (mode != GROW && t >= end) {
-            return longest;
-        }
+        pause_ms(100);
     }
 }
 
-/** Run the load: a quiet baseline, the files, the readers, the writer and the
- * graphics worker, the working sets grown to the floor, a hold, and the
- * readings. */
-static int run(void)
+/** Record the groups' counts and the lines the scenario judges: the OOM
+ * kills, memory.high's events and the group's memory against it, and
+ * memory.low's events with the protected program's major faults against the
+ * mean of the four in the load's group. */
+static void results(void)
+{
+    static const char *const names[] = {LOW_GROUP, HIGH_GROUP, LOAD_GROUP, NULL};
+    static const char *const files[] = {"memory.events", "memory.pressure", "memory.current",
+                                        "memory.peak", NULL};
+    char path[128];
+    unsigned long long others = 0;
+    unsigned i, j;
+
+    for (i = 0; names[i] != NULL; i++) {
+        for (j = 0; files[j] != NULL; j++) {
+            snprintf(path, sizeof(path), "%s/%s", names[i], files[j]);
+            show(path, NULL, "end");
+        }
+    }
+    for (i = 2; i < PROGRAMS; i++) {
+        others += workers[first_program + i].pid
+                      ? majflt(workers[first_program + i].pid) - faults_at[i]
+                      : 0;
+    }
+    record("result: kills %llu", field("/proc/vmstat", "oom_kill") - kills_at);
+    record("result: high events %llu current %llu high %llu",
+           field(HIGH_GROUP "/memory.events", "high"), value(HIGH_GROUP "/memory.current"),
+           value(HIGH_GROUP "/memory.high"));
+    if (workers[first_program].pid != 0) {
+        record("result: low events %llu majflt %llu others %llu",
+               field(LOW_GROUP "/memory.events", "low"),
+               majflt(workers[first_program].pid) - faults_at[0], others / (PROGRAMS - 2u));
+    } else {
+        record("result: low events %llu majflt gone", field(LOW_GROUP "/memory.events", "low"));
+    }
+    record("result: bursts %lu", shared->bursts);
+}
+
+/** Make the files and groups and start the workers: the holder, which
+ * waits for the go, the programs, the graphics workers and the writer. */
+static void begin(void)
 {
     char path[64];
     unsigned i;
-    double longest;
 
+    check(mkdir("/data/load", 0755) == 0 || errno == EEXIST, "/data/load");
+    for (i = 0; i < PROGRAMS; i++) {
+        file_path(path, sizeof(path), i, 0);
+        make_file(path, file_pages);
+        file_path(path, sizeof(path), i, 1);
+        make_file(path, file_pages);
+    }
+    make_file("/data/load/dirty", dirty_pages);
+    make_file("/data/load/log", dirty_pages);
+    record("files %u MiB to map, %u MiB to dirty, heaps %u MiB", PROGRAMS * file_pages / 128u,
+           dirty_pages / 128u, PROGRAMS * heap_pages / 256u);
+    groups();
+    start("holder", 0, holder);
+    wait_ready(1u);
+    first_program = nworkers;
+    for (i = 0; i < PROGRAMS; i++) {
+        start("program", i, program);
+    }
+    wait_ready(1u + PROGRAMS);
+    start("gpu", 0, gpu);
+    start("i915", 0, i915);
+    wait_ready(3u + PROGRAMS);
+    start("writer", 0, writer);
+}
+
+/** Run the load: a quiet baseline, the workers, the holder, the hold and
+ * the readings. */
+static int run(void)
+{
     clock_gettime(CLOCK_MONOTONIC, &started);
     settings();
     total_pages = (unsigned long)(field("/proc/meminfo", "MemTotal") / 4u);
     check(total_pages > 0, "MemTotal");
+    /* At 1 GiB: 458 MiB of files in twelve and 334 MiB of heaps in six. */
+    file_pages = (unsigned)(total_pages * 458u / 1024u / (2u * PROGRAMS));
+    heap_pages = (unsigned)(total_pages * 334u / 1024u / PROGRAMS);
+    dirty_pages = (unsigned)(total_pages / 64u);
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     check(shared != MAP_FAILED, "shared page");
     memset((void *)shared, 0, sizeof(*shared));
     check(atexit(cleanup) == 0, "register cleanup");
     signal(SIGPIPE, SIG_IGN);
-    /* The controller's pages stay put, so that what it records is the
-     * kernel's waits and not its own refaults; each worker lets go of the
-     * lock as it starts. */
-    check(mlockall(MCL_CURRENT | MCL_FUTURE) == 0, "lock the controller's pages");
-    record("memory %lu MiB, baseline %d s, hold %d s, floor %d/64", total_pages / 256u, baseline_s,
-           hold_s, floor64);
-    sample("baseline", baseline_s, WATCH);
+    record("memory %lu MiB, mode %s, baseline %d s, hold %d s", total_pages / 256u,
+           capacity ? "capacity" : "bursts", baseline_s, hold_s);
+    sample("baseline", baseline_s);
     show("/proc/stat", "bkl_", "baseline");
-
-    record("phase files at %.1f s", now());
-    check(mkdir("/data/load", 0755) == 0 || errno == EEXIST, "/data/load");
-    for (i = 0; i < FILES; i++) {
-        file_pages[i] = (unsigned)(total_pages * 3u / 4u / FILES);
-        file_path(path, sizeof(path), i);
-        make_file(path, file_pages[i]);
-    }
-    dirty_pages = (unsigned)(total_pages / 64u);
-    make_file("/data/load/dirty", dirty_pages);
-    make_file("/data/load/log", dirty_pages);
-    record("files %lu MiB to map, %u MiB to dirty", total_pages * 3u / 4u / 256u,
-           dirty_pages / 128u);
-
+    begin();
     snapshot(0);
     show("/proc/pressure/memory", NULL, "start");
-    show("/proc/pressure/io", NULL, "start");
-    /* The working sets wait at no pages for their targets. The graphics
-     * objects are made first, as the Lenovo's programs had theirs before
-     * memory ran short. */
-    for (i = 0; i < ANON; i++) {
-        start("anon", i, anon_worker);
-    }
-    start("gpu", 0, gpu);
-    start("i915", 0, i915);
-    for (;;) {
-        reap();
-        if ((shared->ready[0] || workers[ANON].pid == 0) &&
-            (shared->ready[1] || workers[ANON + 1].pid == 0)) {
-            break;
-        }
-        pause_ms(100);
-    }
-    for (i = 0; i < READERS; i++) {
-        start("reader", i, reader);
-    }
-    start("writer", 0, writer);
-    longest = sample("grow", 0, GROW);
-    record("grow longest sleep %.3f s", longest);
-    longest = sample("hold", hold_s, HOLD);
-    record("hold longest sleep %.3f s", longest);
-
+    shared->go = 1;
+    sample("hold", hold_s);
     record("phase readings at %.1f s", now());
     snapshot(1);
     show("/proc/pressure/memory", NULL, "end");
     show("/proc/pressure/io", NULL, "end");
     show("/proc/pressure/cpu", NULL, "end");
+    show("/sys/kernel/debug/reclaim", NULL, "end");
     show("/proc/stat", "bkl_", "end");
-    show("/proc/fs/lockwait", NULL, "end");
     show("/proc/meminfo", NULL, "end");
-    show("/proc/vmstat", NULL, "end");
+    results();
     cleanup();
     reap();
     record("load stopped at %.1f s", now());

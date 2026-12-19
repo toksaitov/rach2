@@ -114,6 +114,7 @@ installed-rdp|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|
 bigmem|qemu|full||8320|x86_64
 memory|qemu|core||4096
 mempressure|qemu,mke2fs|full||512
+stall|qemu,mke2fs|full||1024
 parts|qemu,mformat,mtype|core
 bootpart|qemu|full
 loopdev|qemu,mformat,mcopy,mtype,mke2fs|full
