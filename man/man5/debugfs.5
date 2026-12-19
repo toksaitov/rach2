@@ -878,20 +878,23 @@ the write-backs that could not take their page.
 Each refused page goes to its slot on disk.
 .It Pa usb/pump
 Mode 0644; a Rach2 file with no Linux counterpart.
-The USB stack's pump, which drains the xHCI controllers' event rings and
-steps the devices, from their interrupt and from the timer, as lines of a
-name and a decimal number:
+The USB stack's passes, which drain the xHCI controllers' event rings
+and step the devices: the timer's, and those of the USB thread, kusbd,
+which the controllers' interrupt wakes.
+Lines of a name and a decimal number, the times in microseconds:
 .Ql interrupts ,
 the controllers' interrupts taken;
 .Ql passes ,
-the pump's passes;
+the passes made;
 .Ql hold_max_us ,
-the longest pass, in microseconds, all of which runs under the big lock;
-and
+the longest a pass held the big lock, which is the whole of a timer's
+pass and the step of a thread's, whose drain runs without it;
+.Ql wait_max_us ,
+the longest the thread waited for the big lock after its drain; and
 .Ql delay_max_us ,
-the longest from the interrupt handler's entry to the end of the pass
-that served it.
-A write of anything sets the two longest times back to zero.
+the longest from the interrupt handler's entry to the end of the
+thread's pass that served it.
+A write of anything sets the three longest times back to zero.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,

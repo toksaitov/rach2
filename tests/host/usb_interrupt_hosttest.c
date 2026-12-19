@@ -20,6 +20,7 @@ struct xhci_ctrl {
     int messages;     /* whether enabling messages succeeds */
     int line_enabled; /* whether enabling the line succeeds */
     int events;       /* events waiting for the next drain */
+    int noted;        /* an interrupt was acknowledged and no drain has run */
 };
 
 static struct xhci_ctrl controllers[XHCI_MAX_CONTROLLERS];
@@ -197,12 +198,43 @@ void isr_free_vector(int vector)
     vector_handlers[vector] = 0;
 }
 
-/** Count the handler on `vector`; no row raises an interrupt. */
+/* The handlers registered, and those of them marked to run without the big
+ * lock. */
+static int registered_handlers;
+static int unlocked_handlers;
+
+/** Count the handler on `vector`; a row that raises an interrupt calls
+ * the handler itself. */
 void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
 {
     (void)handler;
     (void)name;
     vector_handlers[vector]++;
+    registered_handlers++;
+}
+
+/** Count the mark: the handler must run without the big lock. */
+void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
+{
+    (void)vector;
+    (void)handler;
+    if (flags & ISR_UNLOCKED) {
+        unlocked_handlers++;
+    }
+}
+
+/** Take nothing: the rows run on one processor. */
+uint32_t spin_lock_irqsave(struct spinlock *lock)
+{
+    (void)lock;
+    return kirq_save();
+}
+
+/** Give back what `spin_lock_irqsave` took. */
+void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
+{
+    (void)lock;
+    kirq_restore(flags);
 }
 
 /** Return the number of controllers the row set up. */
@@ -258,19 +290,25 @@ void xhci_advance(struct xhci_ctrl *hc, uint32_t elapsed_ms)
     advanced_ms += elapsed_ms;
 }
 
-/** Take and return the controller's waiting events. */
-int xhci_events(struct xhci_ctrl *hc)
+/** Take and return the controller's waiting events, and say whether an
+ * acknowledgement waited for this drain. */
+int xhci_drain(struct xhci_ctrl *hc, int *noted)
 {
     int events = hc->events;
 
     hc->events = 0;
+    if (noted) {
+        *noted = hc->noted;
+    }
+    hc->noted = 0;
     return events;
 }
 
-/** Take the events, as `xhci_events` does; there is nothing to acknowledge. */
-int xhci_interrupt_take(struct xhci_ctrl *hc)
+/** Acknowledge the interrupt, leaving the drain to `xhci_drain`. */
+int xhci_interrupt_note(struct xhci_ctrl *hc)
 {
-    return xhci_events(hc);
+    hc->noted = 1;
+    return 1;
 }
 
 /** Count the milliseconds passed on, and make `late_vector` pending, as a
@@ -411,7 +449,11 @@ static void reset(int count)
         controllers[n].messages = 0;
         controllers[n].line_enabled = 0;
         controllers[n].events = 0;
+        controllers[n].noted = 0;
     }
+    registered_handlers = 0;
+    unlocked_handlers = 0;
+    usb_work = 0;
     for (n = 0; n < 256; n++) {
         vector_queries[n] = 0;
         vector_held[n] = 0;
@@ -461,8 +503,10 @@ static void check_sources(void)
  * whose enable failed, which must not be asked about and whose vector is
  * given back for the next controller to take; then a message that becomes
  * pending only during the pump's step, a controller polled with no
- * interrupt configured, and a poll after a gap of five ticks, which passes
- * their milliseconds on. Return 1 when a row failed.
+ * interrupt configured, an interrupt the handler acknowledged whose events
+ * the timer's drain takes before the USB thread runs, and a poll after a
+ * gap of five ticks, which passes their milliseconds on. Return 1 when a
+ * row failed.
  */
 int main(void)
 {
@@ -522,6 +566,24 @@ int main(void)
     controllers[0].events = 1;
     usb_poll();
     CHECK("polling without configured interrupts does not count", usb_fallback_count() == 0);
+
+    reset(2);
+    controllers[0].messages = 1;
+    controllers[1].irq = 11;
+    controllers[1].line_enabled = 1;
+    usb_interrupts_start();
+    CHECK("each handler is marked to run without the big lock",
+          registered_handlers == 3 && unlocked_handlers == 3);
+    usb_msi_handler(NULL);
+    CHECK("the handler acknowledges every controller",
+          controllers[0].noted && controllers[1].noted);
+    CHECK("and leaves work for the thread", usb_work == 1);
+    CHECK("the pump preserves the interrupt flag", irq_flags == 0x200u);
+    controllers[1].events = 1;
+    usb_poll();
+    CHECK("a timer's drain that answers an acknowledgement is no fallback",
+          usb_fallback_count() == 0);
+    CHECK("and takes each acknowledgement", !controllers[0].noted && !controllers[1].noted);
 
     reset(1);
     advanced_ms = stepped_ms = 0;
