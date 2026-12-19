@@ -8,6 +8,7 @@
 #include "lru.h"
 #include "mm.h"
 #include "paging.h"
+#include "swap.h"
 #include "../klog.h"
 #include "../lib/lockdep.h"
 #include "../lib/spinlock.h"
@@ -258,6 +259,7 @@ static void chain_drop(size_t frame, uint32_t *link)
     rec_free(i);
     if (_heads[frame] == 0 && _lost[frame] == 0) {
         lru_del((uintptr_t)frame * PAGE_SIZE);
+        swap_unmapped((uintptr_t)frame * PAGE_SIZE);
     }
 }
 
@@ -295,6 +297,7 @@ void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys)
         _lost[frame]--;
         if (_heads[frame] == 0 && _lost[frame] == 0) {
             lru_del(phys);
+            swap_unmapped(phys);
         }
     }
     spin_unlock_irqrestore(chain_lock(frame), flags);
@@ -428,7 +431,22 @@ static int space_of(struct mm *mm, void *arg)
     return 1;
 }
 
+/** `paging_take_clean` as `rmap_unmap_as` calls it. */
+static int take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
+{
+    (void)arg;
+    return paging_take_clean(mm, va, phys, left);
+}
+
 int rmap_unmap(uintptr_t phys, int *freed)
+{
+    return rmap_unmap_as(phys, take_clean, NULL, freed);
+}
+
+int rmap_unmap_as(uintptr_t phys,
+                  int (*take)(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left,
+                              void *arg),
+                  void *arg, int *freed)
 {
     size_t frame = frame_of(phys);
     uint32_t pass, flags;
@@ -475,7 +493,7 @@ int rmap_unmap(uintptr_t phys, int *freed)
         if (mmap_held(mm, 0) || !mmap_read_trylock(mm)) {
             return RMAP_BUSY;
         }
-        rc = paging_take_clean(mm, va, phys, &left);
+        rc = take(mm, va, phys, &left, arg);
         mmap_unlock(mm);
         if (rc < 0) {
             flags = spin_lock_irqsave(&pool_lock);

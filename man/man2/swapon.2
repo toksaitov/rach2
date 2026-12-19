@@ -1,0 +1,185 @@
+.Dd December 19, 2026
+.Dt SWAPON 2
+.Os
+.Sh NAME
+.Nm swapon ,
+.Nm swapoff
+.Nd start and stop swapping to a partition or a file
+.Sh SYNOPSIS
+.In sys/swap.h
+.Ft int
+.Fn swapon "const char *path" "int swapflags"
+.Ft int
+.Fn swapoff "const char *path"
+.Sh DESCRIPTION
+.Fn swapon
+adds the swap area at
+.Fa path ,
+a block device or a regular file that
+.Xr mkswap 8
+has given Linux's swap header: the signature
+.Ql SWAPSPACE2
+in the last ten bytes of the first page, and from byte 1024 version 1, the
+last page and the list of bad pages.
+The area holds pages of 4 KiB; its first page and the bad pages are never
+used, and a header whose last page lies past the end of the device or file
+is refused.
+.Pp
+A block device must be a partition or a whole disk whose sectors no mount
+and no other area holds; swapping claims them, so that a mount of them
+answers
+.Er EBUSY
+while the area is on.
+A regular file must lie on a file system that maps its blocks to the
+device, which ext2 does, and must have no holes, as
+.Xr fallocate 1
+or
+.Xr dd 1
+from
+.Pa /dev/zero
+leaves it.
+Swap reads and writes the file's sectors directly, through the map of its
+blocks taken when the area is added; a page whose blocks are not
+neighbours on the device is left unused.
+While the area is on, the file cannot be opened for writing, which answers
+.Er ETXTBSY .
+.Pp
+.Fa swapflags
+gives the area a priority with
+.Dv SWAP_FLAG_PREFER
+and a value from 0 to 32767 in
+.Dv SWAP_FLAG_PRIO_MASK .
+Without it the area takes the next priority below the last one given by
+default, -2, -3 and so on, as Linux numbers them.
+Pages go to the area of the highest priority that has room.
+.Dv SWAP_FLAG_DISCARD ,
+.Dv SWAP_FLAG_DISCARD_ONCE
+and
+.Dv SWAP_FLAG_DISCARD_PAGES
+are accepted and discard nothing.
+At most 32 areas are on at once.
+.Pp
+Reclaim then takes private anonymous pages from the tail of the inactive
+anonymous list: the memory of the heap, the stack, a private anonymous
+mapping, and the pages of a private file mapping that a process has
+written.
+Each such page gets a slot, every entry that maps it becomes a swap entry
+naming the slot, and the page stays in the swap cache until a writer
+thread has written it, with neighbouring slots in one request of up to
+128 KiB; the frame comes back once the slot holds the page and nothing
+maps it.
+A write that fails leaves the page in memory and is tried again.
+A fault on a swap entry takes the page from the cache or reads its slot
+and maps it again; a page that another entry still names, after a fork,
+is mapped read-only and copied on a write.
+A slot that cannot be read gives the faulting process
+.Dv SIGBUS ;
+the page is never replaced by zeros.
+Shared anonymous memory, tmpfs and memfd files, System V segments, locked
+regions and pages a device has pinned stay in memory.
+.Pp
+.Va vm.swappiness ,
+in
+.Pa /proc/sys/vm/swappiness ,
+from 0 to 200 and 60 at boot, is the share, out of 200, of each reclaim
+that the anonymous lists are asked for; the file lists are asked for the
+rest, and either gives what the other could not.
+.Pp
+.Fn swapoff
+stops the area at
+.Fa path ,
+named as it was or by another path to the same device or file: no page
+goes to it from then on, every page it holds is read back into memory, in
+each process that has an entry for it, and the area's partition or file is
+let go.
+.Pp
+.Pa /proc/swaps
+lists the areas on, with their size and use in kilobytes and their
+priorities;
+.Pa /proc/meminfo
+gives SwapTotal, SwapFree and SwapCached,
+.Pa /proc/vmstat
+nr_swapcached, pswpin and pswpout,
+.Pa /proc/PID/status
+VmSwap, and
+.Pa /proc/PID/smaps
+each region's Swap.
+SwapTotal adds to CommitLimit, as
+.Xr proc 5
+describes.
+.Pp
+The i386 system call numbers are 87 for
+.Fn swapon
+and 115 for
+.Fn swapoff ,
+and the x86-64 ones 167 and 168.
+.Sh RETURN VALUES
+.Rv -std swapon swapoff
+.Sh EXAMPLES
+.Bd -literal -offset indent
+mkswap /dev/disk0p3
+swapon -p 10 /dev/disk0p3
+dd if=/dev/zero of=/swapfile bs=1M count=256
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+cat /proc/swaps
+swapoff -a
+.Ed
+.Pp
+The default suite's
+.Pa tests/musl/swapmusl.c
+fills more memory than the machine has with distinct patterns, through a
+fork and its copies, and checks every page, the counts in
+.Pa /proc ,
+and that
+.Fn swapoff
+gives every slot back.
+.Sh ERRORS
+.Bl -tag -width ETXTBSY
+.It Er EPERM
+The caller lacks
+.Dv CAP_SYS_ADMIN ,
+or 32 areas are on.
+.It Er EINVAL
+.Fa swapflags
+has an unknown bit; the header is missing, of another version or larger
+than the device or file; the file has holes or lies on a file system that
+does not map its blocks;
+.Fa path
+is neither a block device nor a regular file; or, for
+.Fn swapoff ,
+.Fa path
+is no area that is on.
+.It Er EBUSY
+The area is on already, or a mount or another claim holds the device's
+sectors; or
+.Fn swapoff
+found pages it could not take back after 64 passes.
+.It Er ETXTBSY
+The file is open for writing.
+.It Er EROFS
+The device refuses writes.
+.It Er ENODEV
+The device node names no device.
+.It Er ENOENT
+A component of
+.Fa path
+does not exist.
+.It Er ENOMEM
+The kernel has no room for the area's tables, or
+.Fn swapoff
+found no free memory for a page it must read back; the area stays on.
+.It Er EINTR
+A signal interrupted
+.Fn swapoff ;
+the area stays on.
+.It Er EIO
+The header, or a page
+.Fn swapoff
+reads back, could not be read.
+.El
+.Sh SEE ALSO
+.Xr busybox-util-linux 1 ,
+.Xr proc 5 ,
+.Xr memory 7

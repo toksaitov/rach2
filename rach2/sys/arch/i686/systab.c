@@ -336,6 +336,8 @@ void arch_syscall_init(syscall_fn_t *table, void (*dispatch)(isr_params_t *param
     table[SYS_LREMOVEXATTR] = sys_lremovexattr;
     table[SYS_FREMOVEXATTR] = sys_fremovexattr;
     table[SYS_REBOOT] = sys_reboot;
+    table[SYS_SWAPON] = sys_swapon;
+    table[SYS_SWAPOFF] = sys_swapoff;
     table[SYS_FSYNC] = sys_fsync;
     table[SYS_TRUNCATE] = sys_truncate;
     table[SYS_TRUNCATE64] = sys_ia32_truncate64;

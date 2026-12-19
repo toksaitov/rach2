@@ -6,7 +6,8 @@
  * the page directory and the user address. paging.c adds a record where it
  * puts a frame in an entry and takes it out where it takes the frame out
  * (`paging.c`, `rmap_entry`), and the frame joins the page lists (lru.h)
- * with its first record and leaves them with its last. A walk reads each
+ * with its first record and leaves them with its last, when a frame of the
+ * swap cache goes to the swap writer (`swap_unmapped`). A walk reads each
  * entry before it acts on it and passes one that no longer names the frame,
  * so a record left behind by mistake costs a step and never touches another
  * page. A record that could not be had, when the heap had no room, is
@@ -111,6 +112,20 @@ uint32_t rmap_referenced(uintptr_t phys, int *exec);
  * may not sleep here; nothing here sleeps.
  */
 int rmap_unmap(uintptr_t phys, int *freed);
+
+struct mm;
+
+/**
+ * `rmap_unmap` with `take` in place of `paging_take_clean`: called for each
+ * entry, with the space's regions' lock held to read, the entry's address,
+ * the frame, where to put the references the frame has left, and `arg`,
+ * it answers as `paging_take_clean` does. Swap takes anonymous pages so
+ * (`paging_swap_entry`).
+ */
+int rmap_unmap_as(uintptr_t phys,
+                  int (*take)(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left,
+                              void *arg),
+                  void *arg, int *freed);
 
 /** Read the counts. */
 void rmap_counts(struct rmap_counts *c);

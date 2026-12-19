@@ -340,6 +340,7 @@ static void rss_clear(struct mm *mm)
         mm->rss[k] = 0;
     }
     mm->resident = 0;
+    mm->swapents = 0;
     spin_unlock_irqrestore(&mm->rss_lock, flags);
 }
 
@@ -619,6 +620,52 @@ void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS]
         spin_unlock(&mm->rss_lock);
     }
     spin_unlock_irqrestore(&dir_lock, flags);
+}
+
+/** Add `change` to the swap entries of `mm`, whose `rss_lock` is held; a
+ * count that would go below zero stays at zero. */
+static void swap_add(struct mm *mm, long change)
+{
+    unsigned long less = change < 0 ? (unsigned long)-change : 0;
+
+    if (change >= 0) {
+        mm->swapents += (unsigned long)change;
+    } else {
+        mm->swapents -= less < mm->swapents ? less : mm->swapents;
+    }
+}
+
+/** As `mm_resident_add` finds the space. */
+void mm_swap_add(const struct page_dir *dir, long change)
+{
+    struct mm *mm = current_proc ? current_proc->mm : NULL;
+    uint32_t flags;
+
+    if (change == 0) {
+        return;
+    }
+    if (mm && mm->dir == dir) {
+        flags = spin_lock_irqsave(&mm->rss_lock);
+        swap_add(mm, change);
+        spin_unlock_irqrestore(&mm->rss_lock, flags);
+        return;
+    }
+    flags = spin_lock_irqsave(&dir_lock);
+    mm = *dir_chain(dir);
+    while (mm && mm->dir != dir) {
+        mm = mm->dir_next;
+    }
+    if (mm) {
+        spin_lock(&mm->rss_lock);
+        swap_add(mm, change);
+        spin_unlock(&mm->rss_lock);
+    }
+    spin_unlock_irqrestore(&dir_lock, flags);
+}
+
+unsigned long mm_swapents(const struct mm *mm)
+{
+    return *(const volatile unsigned long *)&mm->swapents;
 }
 
 int mm_dir_call(const struct page_dir *dir, int (*fn)(struct mm *mm, void *arg), void *arg)

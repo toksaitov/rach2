@@ -1,0 +1,1078 @@
+/*
+ * swap.c: swap entries, the swap cache, the reads of slots and their writer,
+ * as swap.h says.
+ */
+
+#include "swap.h"
+
+#include "kheap.h"
+#include "lru.h"
+#include "mm.h"
+#include "pressure.h"
+#include "rmap.h"
+#include "../block/block.h"
+#include "../klog.h"
+#include "../lib/kerrno.h"
+#include "../lib/kstring.h"
+#include "../lib/spinlock.h"
+#include "../proc/process.h"
+#include "../proc/sched.h"
+#include "../proc/wait_queue.h"
+#include "../timer.h"
+
+/* A frame's state in the cache. */
+#define SC_DIRTY   0x01u /* its slot does not hold what it holds */
+#define SC_READING 0x02u /* a read is filling it; a fault waits */
+#define SC_WRITING 0x04u /* the writer is writing it */
+#define SC_QUEUED  0x08u /* on the writer's ring */
+#define SC_DROP    0x10u /* no entry names its slot: leave the cache after the I/O */
+#define SC_ERROR   0x20u /* its last write failed */
+
+/* The ring of frames for the writer. A frame is on it at most once while
+ * SC_QUEUED is set; an entry whose frame lost the mark, or the cache, is
+ * passed. */
+#define RING_SIZE 2048u
+
+/* The pages the writer moves in one request at most, from neighbouring
+ * slots: 128 KiB. */
+#define CLUSTER 32u
+
+/* The ring entries one pass of the writer takes. */
+#define BATCH 128u
+
+/* The slots one search for a free slot looks at, at most, so that a nearly
+ * full area holds the lock for a bounded time. */
+#define SEARCH_MOST 8192u
+
+struct swap_area swap_areas[SWAP_AREAS];
+int vm_swappiness = 60;
+
+/* The swap lock: the areas' maps and counts, the cache, the ring and the
+ * counts below. Taken after a page-table lock and a chain lock of the
+ * reverse map, and before the frame allocator's lock. */
+static struct spinlock swap_lock = SPINLOCK_INIT_NAMED("swap_lock");
+
+/* The cache, by frame number: the slot it holds or 0, the next frame in its
+ * bucket's chain or 0, and its SC_ state. Frame 0 is never a user page. */
+static uint32_t *_cache_slot;
+static uint32_t *_cache_next;
+static uint8_t *_cache_state;
+static uint32_t *_buckets;
+static uint32_t _bucket_mask;
+static size_t _cache_frames;
+
+struct ring_entry {
+    uint32_t frame;
+    swap_slot_t slot;
+};
+
+static struct ring_entry *_ring;
+static uint32_t _ring_head, _ring_count;
+static int _ring_lost; /* a frame found no room on the ring: look at every frame */
+
+static uint8_t *_buffer; /* CLUSTER pages the writer copies frames into */
+static process_t *_writer;
+static wait_queue_t _writer_wq;   /* the writer waits for work */
+static wait_queue_t _read_wq;     /* a fault waits for a read of its slot */
+static wait_queue_t _progress_wq; /* `swap_writeback_wait` waits for a pass */
+
+static int _active; /* areas that take pages */
+static uint64_t _cached, _pswpin, _pswpout, _write_errors, _read_errors;
+static uint32_t _writing; /* frames the writer is writing */
+static uint32_t _passes;  /* passes of the writer that wrote or freed a frame */
+
+pte_t swap_pte(swap_slot_t s)
+{
+    pte_t page = (pte_t)SWAP_PAGE_OF(s) * (pte_t)PAGE_SIZE;
+
+    return (~page & ~(pte_t)PTE_FLAGS) | ((pte_t)SWAP_AREA_OF(s) << PTE_SWAP_AREA_SHIFT) |
+           PTE_SWAPMARK;
+}
+
+swap_slot_t swap_slot_of(pte_t e)
+{
+    pte_t page = (~e & ~(pte_t)PTE_FLAGS) / (pte_t)PAGE_SIZE;
+    uint32_t area = (uint32_t)((e & PTE_SWAP_AREA_MASK) >> PTE_SWAP_AREA_SHIFT);
+
+    if (!PTE_IS_SWAP(e) || page == 0 || page > SWAP_PAGE_MASK || area >= SWAP_AREAS) {
+        return 0;
+    }
+    return SWAP_SLOT(area, page);
+}
+
+int swap_active(void)
+{
+    return _active != 0;
+}
+
+/** The map word of slot `s` in its area, or NULL for a slot no area in use
+ * has. The lock is held. */
+static uint16_t *map_of(swap_slot_t s)
+{
+    struct swap_area *a;
+    uint32_t page = SWAP_PAGE_OF(s);
+
+    if (s == 0 || SWAP_AREA_OF(s) >= SWAP_AREAS) {
+        return NULL;
+    }
+    a = &swap_areas[SWAP_AREA_OF(s)];
+    if (!(a->flags & SWAP_AREA_USED) || page == 0 || page >= a->pages) {
+        return NULL;
+    }
+    return &a->map[page];
+}
+
+/** Clear the map word `*m` of slot `s` to free when it holds nothing, and
+ * count the slot out of its area's use. The lock is held. */
+static void map_settle(swap_slot_t s, uint16_t *m)
+{
+    if (*m == 0) {
+        swap_areas[SWAP_AREA_OF(s)].inuse--;
+    }
+}
+
+/** The bucket of slot `s`. */
+static uint32_t bucket_of(swap_slot_t s)
+{
+    return (uint32_t)(s * 2654435761u) & _bucket_mask;
+}
+
+/** The frame number the cache holds for slot `s`, or 0. The lock is held. */
+static uint32_t cache_find(swap_slot_t s)
+{
+    uint32_t f;
+
+    if (!_buckets) {
+        return 0;
+    }
+    for (f = _buckets[bucket_of(s)]; f; f = _cache_next[f]) {
+        if (_cache_slot[f] == s) {
+            return f;
+        }
+    }
+    return 0;
+}
+
+/** Put frame `f` in the cache for slot `s` with the state `state`. The
+ * lock is held, and the caller gives the cache its reference. */
+static void cache_insert(uint32_t f, swap_slot_t s, uint8_t state)
+{
+    uint32_t b = bucket_of(s);
+
+    _cache_slot[f] = s;
+    _cache_state[f] = state;
+    _cache_next[f] = _buckets[b];
+    _buckets[b] = f;
+    _cached++;
+}
+
+/** Take frame `f` out of the cache, clear its slot's cache mark and free
+ * the slot when nothing else holds it. The lock is held; the caller drops
+ * the cache's reference after it lets the lock go. */
+static void cache_remove(uint32_t f)
+{
+    swap_slot_t s = _cache_slot[f];
+    uint32_t *link = &_buckets[bucket_of(s)];
+    uint16_t *m = map_of(s);
+
+    while (*link && *link != f) {
+        link = &_cache_next[*link];
+    }
+    if (*link) {
+        *link = _cache_next[f];
+    }
+    _cache_slot[f] = 0;
+    _cache_next[f] = 0;
+    _cache_state[f] = 0;
+    _cached--;
+    if (m && (*m & SWAP_MAP_CACHE)) {
+        *m &= (uint16_t)~SWAP_MAP_CACHE;
+        map_settle(s, m);
+    }
+}
+
+/** Put frame `f` of slot `s` on the writer's ring unless it is there. The
+ * lock is held. */
+static void ring_push(uint32_t f, swap_slot_t s)
+{
+    if (_cache_state[f] & SC_QUEUED) {
+        return;
+    }
+    if (_ring_count == RING_SIZE) {
+        _ring_lost = 1;
+        return;
+    }
+    _ring[(_ring_head + _ring_count) % RING_SIZE].frame = f;
+    _ring[(_ring_head + _ring_count) % RING_SIZE].slot = s;
+    _ring_count++;
+    _cache_state[f] |= SC_QUEUED;
+}
+
+/** The count of entries that name the slot of map word `m`. */
+static uint32_t map_count(const uint16_t *m)
+{
+    return m && *m != SWAP_MAP_BAD ? (uint32_t)(*m & SWAP_MAP_COUNT) : 0;
+}
+
+/**
+ * A free slot of the area that takes pages and has the highest priority,
+ * marked as held by the cache: the next free one from the area's cursor, so
+ * that pages taken together go to neighbouring slots and the writer moves
+ * them in one request, as Linux's allocator fills a cluster. 0 when no area
+ * has one within SEARCH_MOST slots of its cursor. The lock is held.
+ */
+static swap_slot_t slot_alloc(void)
+{
+    struct swap_area *best = NULL;
+    uint32_t i, n, page;
+    int index = -1;
+
+    for (i = 0; i < SWAP_AREAS; i++) {
+        struct swap_area *a = &swap_areas[i];
+
+        if ((a->flags & (SWAP_AREA_USED | SWAP_AREA_WRITE)) == (SWAP_AREA_USED | SWAP_AREA_WRITE) &&
+            a->inuse < a->usable && (!best || a->prio > best->prio)) {
+            best = a;
+            index = (int)i;
+        }
+    }
+    if (!best) {
+        return 0;
+    }
+    page = best->cursor;
+    for (n = 0; n < SEARCH_MOST && n < best->pages; n++, page++) {
+        if (page >= best->pages) {
+            page = 1;
+        }
+        if (best->map[page] == 0) {
+            best->map[page] = SWAP_MAP_CACHE;
+            best->inuse++;
+            best->cursor = page + 1;
+            return SWAP_SLOT(index, page);
+        }
+    }
+    best->cursor = page;
+    return 0;
+}
+
+void swap_counts(struct swap_counts *c)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint32_t i;
+
+    k_memset(c, 0, sizeof(*c));
+    for (i = 0; i < SWAP_AREAS; i++) {
+        const struct swap_area *a = &swap_areas[i];
+
+        if (a->flags & SWAP_AREA_WRITE) {
+            c->total += a->usable;
+            c->free += a->usable - a->inuse;
+        }
+    }
+    c->cached = _cached;
+    c->pswpin = _pswpin;
+    c->pswpout = _pswpout;
+    c->write_errors = _write_errors;
+    c->read_errors = _read_errors;
+    c->writeback = _ring_count + _writing;
+    spin_unlock_irqrestore(&swap_lock, flags);
+}
+
+unsigned long swap_total_pages(void)
+{
+    unsigned long total = 0;
+    uint32_t i;
+
+    for (i = 0; i < SWAP_AREAS; i++) {
+        if (swap_areas[i].flags & SWAP_AREA_WRITE) {
+            total += swap_areas[i].usable;
+        }
+    }
+    return total;
+}
+
+int swap_slot_use(swap_slot_t s)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint16_t *m = map_of(s);
+    int rc = -ENOMEM;
+
+    if (m && *m != SWAP_MAP_BAD && *m != 0 && (*m & SWAP_MAP_COUNT) < SWAP_MAP_MAX) {
+        (*m)++;
+        rc = 0;
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return rc;
+}
+
+void swap_slot_unuse(swap_slot_t s)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint16_t *m = map_of(s);
+
+    if (m && map_count(m) > 0) {
+        (*m)--;
+        map_settle(s, m);
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+}
+
+int swap_dup(pte_t e)
+{
+    swap_slot_t s = swap_slot_of(e);
+    uint32_t flags;
+    uint16_t *m;
+    int rc = -ENOMEM;
+
+    flags = spin_lock_irqsave(&swap_lock);
+    m = map_of(s);
+    if (m && map_count(m) > 0 && map_count(m) < SWAP_MAP_MAX) {
+        (*m)++;
+        rc = 0;
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return rc;
+}
+
+void swap_entry_free(pte_t e)
+{
+    swap_slot_t s = swap_slot_of(e);
+    uint32_t flags, f = 0;
+    uint16_t *m;
+
+    flags = spin_lock_irqsave(&swap_lock);
+    m = map_of(s);
+    if (!m || map_count(m) == 0) {
+        spin_unlock_irqrestore(&swap_lock, flags);
+        klog(KLOG_WARN, "swap", "free: an entry names slot %u of area %d, which is not in use",
+             (unsigned)SWAP_PAGE_OF(s), SWAP_AREA_OF(s));
+        return;
+    }
+    (*m)--;
+    if (map_count(m) == 0 && (*m & SWAP_MAP_CACHE)) {
+        f = cache_find(s);
+        if (!f) {
+            *m &= (uint16_t)~SWAP_MAP_CACHE;
+        } else if (_cache_state[f] & (SC_READING | SC_WRITING | SC_QUEUED)) {
+            _cache_state[f] |= SC_DROP; /* the reader or the writer lets it go */
+            f = 0;
+        } else {
+            cache_remove(f);
+        }
+    }
+    map_settle(s, m);
+    spin_unlock_irqrestore(&swap_lock, flags);
+    if (f) {
+        frame_unref((uintptr_t)f * PAGE_SIZE);
+    }
+}
+
+int swap_cache_get(swap_slot_t s, uintptr_t *phys)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint32_t f = cache_find(s);
+    int rc = 0;
+
+    if (f && (_cache_state[f] & SC_READING)) {
+        rc = -1;
+    } else if (f && !(_cache_state[f] & SC_DROP)) {
+        frame_ref((uintptr_t)f * PAGE_SIZE);
+        *phys = (uintptr_t)f * PAGE_SIZE;
+        rc = 1;
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return rc;
+}
+
+/** The condition of `swap_wait_read`: no read of the slot `arg` points to is
+ * under way. */
+static int read_done(void *arg)
+{
+    swap_slot_t s = *(const swap_slot_t *)arg;
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint32_t f = cache_find(s);
+    int done = !f || !(_cache_state[f] & SC_READING);
+
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return done;
+}
+
+void swap_wait_read(swap_slot_t s)
+{
+    (void)wq_wait_event_nointr(&_read_wq, read_done, &s);
+}
+
+uint64_t swap_area_lba(const struct swap_area *a, uint32_t page)
+{
+    uint32_t lo = 0, hi = a->extent_count;
+
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        const struct swap_extent *run = &a->extents[mid];
+
+        if (page < run->page) {
+            hi = mid;
+        } else if (page >= run->page + run->pages) {
+            lo = mid + 1u;
+        } else {
+            return run->lba + (uint64_t)(page - run->page) * (PAGE_SIZE / BLOCK_SECTOR_SIZE);
+        }
+    }
+    return 0;
+}
+
+int swap_read(swap_slot_t s, uintptr_t phys)
+{
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
+    struct block_device *dev;
+    uint64_t lba;
+    uint16_t *m;
+    int rc, drop;
+
+    flags = spin_lock_irqsave(&swap_lock);
+    m = map_of(s);
+    if (!m || map_count(m) == 0) {
+        spin_unlock_irqrestore(&swap_lock, flags);
+        return -ENOENT;
+    }
+    if (cache_find(s)) {
+        spin_unlock_irqrestore(&swap_lock, flags);
+        return -EEXIST;
+    }
+    dev = swap_areas[SWAP_AREA_OF(s)].dev;
+    lba = swap_area_lba(&swap_areas[SWAP_AREA_OF(s)], SWAP_PAGE_OF(s));
+    frame_ref(phys); /* the cache's */
+    cache_insert(f, s, SC_READING);
+    *m |= SWAP_MAP_CACHE;
+    spin_unlock_irqrestore(&swap_lock, flags);
+
+    rc = lba ? block_read_frames(dev, lba, PAGE_SIZE / BLOCK_SECTOR_SIZE, &phys) : -EIO;
+
+    flags = spin_lock_irqsave(&swap_lock);
+    _cache_state[f] &= (uint8_t)~SC_READING;
+    drop = rc != 0 || (_cache_state[f] & SC_DROP);
+    if (drop) {
+        cache_remove(f);
+    }
+    if (rc != 0) {
+        _read_errors++;
+    } else {
+        _pswpin++;
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    wq_wake_all(&_read_wq);
+    if (drop) {
+        frame_unref(phys);
+    }
+    if (rc != 0) {
+        klog(KLOG_ERR, "swap", "read: slot %u of area %d: error %d", (unsigned)SWAP_PAGE_OF(s),
+             SWAP_AREA_OF(s), rc);
+        return -EIO;
+    }
+    return drop ? -ENOENT : 0;
+}
+
+int swap_take(swap_slot_t s, uintptr_t phys)
+{
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
+    uint16_t *m;
+    int alone = 0, drop = 0;
+
+    flags = spin_lock_irqsave(&swap_lock);
+    m = map_of(s);
+    if (m && map_count(m) > 0) {
+        (*m)--;
+        if (map_count(m) == 0) {
+            alone = 1;
+            if (_cache_slot[f] == s) {
+                if (_cache_state[f] & (SC_WRITING | SC_QUEUED)) {
+                    _cache_state[f] |= SC_DROP;
+                } else {
+                    cache_remove(f);
+                    drop = 1;
+                }
+            }
+        }
+        map_settle(s, m);
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    if (drop) {
+        frame_unref(phys);
+    }
+    return alone;
+}
+
+int swap_cache_has(uintptr_t phys)
+{
+    size_t f = phys / PAGE_SIZE;
+
+    return _cache_slot && f < _cache_frames && *(volatile uint32_t *)&_cache_slot[f] != 0;
+}
+
+int swap_cache_exclusive(uintptr_t phys)
+{
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
+    swap_slot_t s;
+    int left = 0;
+
+    if (!swap_cache_has(phys)) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&swap_lock);
+    s = _cache_slot[f];
+    if (s && map_count(map_of(s)) == 0) {
+        if (_cache_state[f] & (SC_READING | SC_WRITING | SC_QUEUED)) {
+            _cache_state[f] |= SC_DROP;
+        } else {
+            cache_remove(f);
+            left = 1;
+        }
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    if (left) {
+        frame_unref(phys);
+    }
+    return left;
+}
+
+void swap_unmapped(uintptr_t phys)
+{
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
+
+    if (!swap_cache_has(phys)) {
+        return;
+    }
+    flags = spin_lock_irqsave(&swap_lock);
+    if (_cache_slot[f] && !(_cache_state[f] & SC_READING)) {
+        ring_push(f, _cache_slot[f]);
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+}
+
+/* Set by `writer_kick`, cleared by the writer before it looks. */
+static volatile int _kicked;
+
+/** Whether the writer is to look again: it was kicked, or its deadline
+ * `*arg` passed. */
+static int writer_due(void *arg)
+{
+    uint64_t deadline = *(const uint64_t *)arg;
+
+    return _kicked || tick_count() >= deadline;
+}
+
+/** Wake the writer when it has work. */
+static void writer_kick(void)
+{
+    if (_writer && (_ring_count || _ring_lost)) {
+        _kicked = 1;
+        wq_wake_all(&_writer_wq);
+    }
+}
+
+int swap_reclaim(uintptr_t phys, int *freed)
+{
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags;
+    swap_slot_t s;
+    int rc, gone = 0;
+
+    *freed = 0;
+    if (!_active || !_cache_slot || f >= _cache_frames) {
+        return RMAP_KEEP;
+    }
+    if (!paging_frame_anon(phys)) {
+        return RMAP_KEEP; /* a page of a file in memory: shmem, not swapped here */
+    }
+    flags = spin_lock_irqsave(&swap_lock);
+    s = _cache_slot[f];
+    if (s) {
+        if (_cache_state[f] & (SC_READING | SC_WRITING | SC_DROP)) {
+            spin_unlock_irqrestore(&swap_lock, flags);
+            return RMAP_BUSY;
+        }
+    } else {
+        if (_ring_count >= RING_SIZE - CLUSTER) {
+            spin_unlock_irqrestore(&swap_lock, flags);
+            writer_kick();
+            return RMAP_BUSY; /* the writer is behind; Linux throttles on writeback */
+        }
+        s = slot_alloc();
+        if (!s) {
+            spin_unlock_irqrestore(&swap_lock, flags);
+            return RMAP_KEEP; /* swap is full */
+        }
+        frame_ref(phys); /* the cache's */
+        cache_insert(f, s, SC_DIRTY);
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+
+    rc = rmap_unmap_as(phys, paging_swap_entry, &s, NULL);
+
+    if (rc == RMAP_UNMAPPED) {
+        flags = spin_lock_irqsave(&swap_lock);
+        if (_cache_slot[f] == s &&
+            !(_cache_state[f] & (SC_DIRTY | SC_READING | SC_WRITING | SC_DROP)) &&
+            paging_frame_refs(phys) == 1) {
+            cache_remove(f); /* written before: the slot holds it; a ring entry is passed */
+            gone = 1;
+        }
+        spin_unlock_irqrestore(&swap_lock, flags);
+        if (gone) {
+            *freed = frame_unref(phys) == 0;
+        }
+    }
+    writer_kick();
+    return rc;
+}
+
+/* ---- the writer ---- */
+
+/* A frame the writer took from its ring. */
+struct job {
+    uint32_t frame;
+    swap_slot_t slot;
+    int mapped; /* entries that map it, read outside the lock */
+    int status; /* the write's answer */
+};
+
+static struct job _jobs[BATCH];
+
+/**
+ * Settle frame `j` after a look or a write, with the lock held: it leaves
+ * the cache when no entry names its slot (SC_DROP), or when it is written,
+ * no entry maps it and nothing holds it but the cache and the writer's pass,
+ * the slot keeping its page; a frame that is unmapped and written but held
+ * for now goes back on the ring, for a later pass. 1 when the cache's
+ * reference is the caller's to drop.
+ */
+static int settle(const struct job *j)
+{
+    uint32_t f = j->frame;
+    uint8_t st;
+
+    if (_cache_slot[f] != j->slot) {
+        return 0;
+    }
+    st = _cache_state[f];
+    if (st & (SC_READING | SC_WRITING)) {
+        return 0;
+    }
+    if ((st & SC_DROP) || map_count(map_of(j->slot)) == 0) {
+        cache_remove(f);
+        return 1;
+    }
+    if (st & SC_DIRTY) {
+        ring_push(f, j->slot); /* a failed write: tried again */
+        return 0;
+    }
+    if (j->mapped == 0) {
+        if (paging_frame_refs((uintptr_t)f * PAGE_SIZE) == 2) {
+            cache_remove(f);
+            return 1;
+        }
+        ring_push(f, j->slot);
+    }
+    return 0;
+}
+
+/** Order the jobs to write by slot, so that neighbours meet. */
+static void jobs_sort(struct job *jobs, uint32_t n)
+{
+    uint32_t i, k;
+
+    for (i = 1; i < n; i++) {
+        struct job t = jobs[i];
+
+        for (k = i; k > 0 && jobs[k - 1].slot > t.slot; k--) {
+            jobs[k] = jobs[k - 1];
+        }
+        jobs[k] = t;
+    }
+}
+
+/**
+ * Write the run of `n` jobs from `jobs`, whose slots follow one another on
+ * one area and on its device, in one request: each frame is copied into the
+ * writer's buffer, which the request copies again into its own. The frames
+ * do not change meanwhile: no entry maps them writable (swap.h). Sets each
+ * job's status.
+ */
+static void write_run(struct job *jobs, uint32_t n)
+{
+    const struct swap_area *a = &swap_areas[SWAP_AREA_OF(jobs[0].slot)];
+    uint64_t lba = swap_area_lba(a, SWAP_PAGE_OF(jobs[0].slot));
+    uint32_t i;
+    int rc;
+
+    for (i = 0; i < n; i++) {
+        void *src = kmap_temp((uintptr_t)jobs[i].frame * PAGE_SIZE);
+
+        k_memcpy(_buffer + (size_t)i * PAGE_SIZE, src, PAGE_SIZE);
+        kunmap_temp(src);
+    }
+    rc = lba ? block_request(a->dev, 1, lba, n * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer) : -EIO;
+    for (i = 0; i < n; i++) {
+        jobs[i].status = rc;
+    }
+    if (rc != 0) {
+        klog(KLOG_ERR, "swap", "write: %u pages at slot %u of area %d: error %d", (unsigned)n,
+             (unsigned)SWAP_PAGE_OF(jobs[0].slot), SWAP_AREA_OF(jobs[0].slot), rc);
+    }
+}
+
+/** Whether job `b` writes the slot after job `a`'s, next to it on the
+ * device. */
+static int run_follows(const struct job *a, const struct job *b)
+{
+    const struct swap_area *area = &swap_areas[SWAP_AREA_OF(a->slot)];
+
+    return b->slot == a->slot + 1u && SWAP_AREA_OF(b->slot) == SWAP_AREA_OF(a->slot) &&
+           swap_area_lba(area, SWAP_PAGE_OF(b->slot)) ==
+               swap_area_lba(area, SWAP_PAGE_OF(a->slot)) + PAGE_SIZE / BLOCK_SECTOR_SIZE;
+}
+
+/**
+ * Put every frame of the cache that no entry maps and that is not on the
+ * ring there, after the ring had no room for one (`_ring_lost`). The lock
+ * is held.
+ */
+static void ring_refill(void)
+{
+    uint32_t f;
+
+    _ring_lost = 0;
+    for (f = 1; f < _cache_frames && _ring_count < RING_SIZE; f++) {
+        if (_cache_slot[f] && !(_cache_state[f] & (SC_QUEUED | SC_READING | SC_WRITING))) {
+            ring_push(f, _cache_slot[f]);
+        }
+    }
+    if (f < _cache_frames) {
+        _ring_lost = 1;
+    }
+}
+
+/** Take up to BATCH frames from the ring into `_jobs`, each with a
+ * reference of the pass's: the count taken. */
+static uint32_t jobs_take(void)
+{
+    uint32_t n = 0, flags = spin_lock_irqsave(&swap_lock);
+
+    if (_ring_lost && _ring_count < RING_SIZE / 2u) {
+        ring_refill();
+    }
+    while (_ring_count && n < BATCH) {
+        struct ring_entry e = _ring[_ring_head];
+
+        _ring_head = (_ring_head + 1u) % RING_SIZE;
+        _ring_count--;
+        if (_cache_slot[e.frame] != e.slot || !(_cache_state[e.frame] & SC_QUEUED)) {
+            continue; /* the frame left the cache, or this entry is a stale one */
+        }
+        _cache_state[e.frame] &= (uint8_t)~SC_QUEUED;
+        frame_ref((uintptr_t)e.frame * PAGE_SIZE); /* the pass's, across the lock's gaps */
+        _jobs[n].frame = e.frame;
+        _jobs[n].slot = e.slot;
+        _jobs[n].status = 0;
+        n++;
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return n;
+}
+
+/**
+ * Write the `w` jobs of `writes` in runs of neighbouring slots, with the
+ * lock let go, since each request sleeps, then settle each, adding to
+ * `drop` the frames whose cache reference is to be dropped (`settle`).
+ * Returns the writes that failed.
+ */
+static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint32_t *drops)
+{
+    uint32_t i, run, flags, errors = 0;
+
+    jobs_sort(writes, w);
+    for (i = 0; i < w; i += run) {
+        for (run = 1;
+             i + run < w && run < CLUSTER && run_follows(&writes[i + run - 1], &writes[i + run]);
+             run++) {
+        }
+        write_run(&writes[i], run);
+    }
+    for (i = 0; i < w; i++) {
+        writes[i].mapped = (int)rmap_mapcount((uintptr_t)writes[i].frame * PAGE_SIZE);
+    }
+    flags = spin_lock_irqsave(&swap_lock);
+    for (i = 0; i < w; i++) {
+        struct job *j = &writes[i];
+
+        _writing--;
+        _cache_state[j->frame] &= (uint8_t)~SC_WRITING;
+        if (j->status != 0) {
+            _cache_state[j->frame] |= SC_DIRTY | SC_ERROR;
+            _write_errors++;
+            errors++;
+        } else {
+            _cache_state[j->frame] &= (uint8_t)~SC_ERROR;
+            _pswpout++;
+        }
+        if (settle(j)) {
+            drop[(*drops)++] = j->frame;
+        }
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return errors;
+}
+
+/**
+ * One pass of the writer: take up to BATCH frames from the ring, write the
+ * dirty ones in runs of neighbouring slots, and let go of each that is
+ * written and that nothing maps. 1 when it wrote or freed a frame.
+ */
+static int writer_pass(void)
+{
+    uint32_t n = jobs_take(), w = 0, i, flags, freed = 0, errors = 0;
+    uint32_t drop[BATCH];
+    uint32_t drops = 0;
+    struct job writes[BATCH];
+
+    if (n == 0) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        _jobs[i].mapped = (int)rmap_mapcount((uintptr_t)_jobs[i].frame * PAGE_SIZE);
+    }
+    /* Choose the writes; settle the rest. */
+    flags = spin_lock_irqsave(&swap_lock);
+    for (i = 0; i < n; i++) {
+        struct job *j = &_jobs[i];
+        uint8_t st = _cache_state[j->frame];
+
+        if (_cache_slot[j->frame] == j->slot && (st & SC_DIRTY) &&
+            !(st & (SC_DROP | SC_READING | SC_WRITING)) && map_count(map_of(j->slot)) > 0) {
+            _cache_state[j->frame] = (uint8_t)((st & ~SC_DIRTY) | SC_WRITING);
+            writes[w++] = *j;
+            _writing++;
+        } else if (settle(j)) {
+            drop[drops++] = j->frame;
+        }
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    if (w) {
+        errors = jobs_write(writes, w, drop, &drops);
+    }
+    for (i = 0; i < drops; i++) {
+        frame_unref((uintptr_t)drop[i] * PAGE_SIZE);
+    }
+    for (i = 0; i < n; i++) {
+        freed += frame_unref((uintptr_t)_jobs[i].frame * PAGE_SIZE) == 0;
+    }
+    if (w > errors || freed) {
+        _passes++;
+        wq_wake_all(&_progress_wq);
+    }
+    return w > errors || freed || drops;
+}
+
+/** The writer's thread: passes while they write or free frames, then a
+ * wait for a kick or a second, after which it looks again, for frames the
+ * reverse map queued without a kick and for writes that failed, so that a
+ * disk that refuses every write is asked once a second. */
+static void writer_main(void)
+{
+    uint64_t deadline;
+
+    arch_irq_enable();
+    current_proc->reclaiming++; /* its requests may take from the reserve */
+    for (;;) {
+        _kicked = 0;
+        while (writer_pass() > 0) {
+        }
+        deadline = tick_count() + TICK_HZ;
+        current_proc->wakeup_tick = deadline;
+        (void)wq_wait_event_idle(&_writer_wq, writer_due, &deadline);
+        current_proc->wakeup_tick = 0;
+    }
+}
+
+/** The condition of `swap_writeback_wait`: a pass since `*arg`, or its
+ * deadline. */
+static int progress_seen(void *arg)
+{
+    const uint64_t *w = arg;
+
+    return _passes != (uint32_t)w[0] || tick_count() >= w[1];
+}
+
+int swap_writeback_wait(void)
+{
+    uint64_t w[2];
+
+    if (!_writer || !current_proc || (_ring_count == 0 && _writing == 0)) {
+        return 0;
+    }
+    w[0] = _passes;
+    w[1] = tick_count() + TICK_HZ;
+    current_proc->wakeup_tick = w[1];
+    writer_kick();
+    (void)wq_wait_event_nointr(&_progress_wq, progress_seen, w);
+    current_proc->wakeup_tick = 0;
+    return _passes != (uint32_t)w[0];
+}
+
+int swap_setup(void)
+{
+    size_t frames = _frames_number;
+    uint32_t buckets = 1, pages;
+
+    if (_cache_slot) {
+        return 0;
+    }
+    while (buckets < frames / 4u) {
+        buckets <<= 1;
+    }
+    _ring =
+        kalloc_pages((uint32_t)((RING_SIZE * sizeof(*_ring) + PAGE_SIZE - 1) / PAGE_SIZE), NULL);
+    _buffer = kalloc_pages(CLUSTER, NULL);
+    _buckets =
+        kalloc_pages((uint32_t)((buckets * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE), NULL);
+    pages = (uint32_t)((frames * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    _cache_next = kalloc_pages(pages, NULL);
+    _cache_state = kalloc_pages((uint32_t)((frames + PAGE_SIZE - 1) / PAGE_SIZE), NULL);
+    {
+        uint32_t *slots = kalloc_pages(pages, NULL);
+
+        if (!_ring || !_buffer || !_buckets || !_cache_next || !_cache_state || !slots) {
+            klog(KLOG_ERR, "swap", "setup: no room in the heap for the cache of %lu frames",
+                 (unsigned long)frames);
+            return -ENOMEM; /* what was had stays for the next try */
+        }
+        k_memset(_buckets, 0, (size_t)buckets * sizeof(uint32_t));
+        k_memset(_cache_next, 0, frames * sizeof(uint32_t));
+        k_memset(_cache_state, 0, frames);
+        k_memset(slots, 0, frames * sizeof(uint32_t));
+        _bucket_mask = buckets - 1u;
+        _cache_frames = frames;
+        _cache_slot = slots; /* last: `swap_cache_has` looks at it */
+    }
+    wait_queue_init_named(&_writer_wq, "swap_writer_wq");
+    wait_queue_init_named(&_read_wq, "swap_read_wq");
+    wait_queue_init_named(&_progress_wq, "swap_progress_wq");
+    _writer = kthread_create("swapwrite", writer_main);
+    if (!_writer) {
+        klog(KLOG_ERR, "swap", "setup: no record or stack for the writer");
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+void swap_area_publish(int index)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+
+    swap_areas[index].flags = SWAP_AREA_USED | SWAP_AREA_WRITE;
+    _active++;
+    spin_unlock_irqrestore(&swap_lock, flags);
+    lru_set_anon_reclaim(swap_reclaim);
+}
+
+/** Set whether the area at `index` takes pages. */
+static void area_write(int index, int write)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    struct swap_area *a = &swap_areas[index];
+
+    if (write && !(a->flags & SWAP_AREA_WRITE)) {
+        a->flags |= SWAP_AREA_WRITE;
+        _active++;
+    } else if (!write && (a->flags & SWAP_AREA_WRITE)) {
+        a->flags &= ~SWAP_AREA_WRITE;
+        _active--;
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    lru_set_anon_reclaim(_active ? swap_reclaim : NULL);
+}
+
+/** The slots of the area at `index` still in use. */
+static uint32_t area_inuse(int index)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint32_t n = swap_areas[index].inuse;
+
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return n;
+}
+
+/** Queue every frame of the cache on the area at `index` for the writer,
+ * which lets go of those no entry names. */
+static void area_flush_cache(int index)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint32_t f;
+
+    for (f = 1; f < _cache_frames; f++) {
+        if (_cache_slot[f] && SWAP_AREA_OF(_cache_slot[f]) == index &&
+            !(_cache_state[f] & SC_READING)) {
+            ring_push(f, _cache_slot[f]);
+        }
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    writer_kick();
+}
+
+int swap_area_drain(int index)
+{
+    uint32_t pass = 0;
+    int rc = 0;
+
+    area_write(index, 0);
+    while (area_inuse(index) != 0) {
+        process_t *p;
+        uint32_t mark;
+
+        if (signal_pending()) {
+            rc = -EINTR;
+            break;
+        }
+        mark = ++pass;
+    again:
+        for (p = proc_list; p; p = p->next) {
+            struct mm *mm = p->mm;
+
+            if (!mm || !mm->dir || mm->swap_pass == mark) {
+                continue;
+            }
+            mm->swap_pass = mark;
+            mm_get(mm);
+            rc = paging_swap_unuse(mm, index);
+            mm_put(mm);
+            if (rc != 0) {
+                break;
+            }
+            goto again; /* the list may have changed while the space was read */
+        }
+        if (rc != 0) {
+            break;
+        }
+        area_flush_cache(index);
+        if (area_inuse(index) != 0) {
+            (void)swap_writeback_wait();
+        }
+        if (pass > 64 && area_inuse(index) != 0) {
+            klog(KLOG_WARN, "swap", "off: area %d keeps %u slots after %u passes", index,
+                 (unsigned)area_inuse(index), (unsigned)pass);
+            rc = -EBUSY;
+            break;
+        }
+    }
+    if (rc != 0) {
+        area_write(index, 1);
+    }
+    return rc;
+}
+
+void swap_area_forget(int index)
+{
+    uint32_t flags = spin_lock_irqsave(&swap_lock);
+
+    swap_areas[index].flags = 0;
+    spin_unlock_irqrestore(&swap_lock, flags);
+}

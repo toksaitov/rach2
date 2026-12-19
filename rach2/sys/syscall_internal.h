@@ -665,6 +665,10 @@ long sys_fchdir(isr_params_t *params);
 
 long sys_chroot(isr_params_t *params);
 
+long sys_swapon(isr_params_t *params);
+
+long sys_swapoff(isr_params_t *params);
+
 long sys_getcwd(isr_params_t *params);
 
 long sys_readlink(isr_params_t *params);

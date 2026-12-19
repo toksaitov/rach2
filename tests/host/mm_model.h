@@ -453,6 +453,20 @@ void lru_make_anon(uintptr_t phys)
     (void)phys;
 }
 
+/** Nothing: the test keeps no swap entries. */
+void mm_swap_add(const struct page_dir *dir, long change)
+{
+    (void)dir;
+    (void)change;
+}
+
+/** The swap entries of `mm`: none. */
+unsigned long mm_swapents(const struct mm *mm)
+{
+    (void)mm;
+    return 0;
+}
+
 /* The file a row counts as in memory, a tmpfs file's or a memfd's. */
 static const struct vm_file *model_shmem;
 

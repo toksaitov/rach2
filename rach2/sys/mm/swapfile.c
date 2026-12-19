@@ -1,0 +1,606 @@
+/*
+ * swapfile.c: the swap areas, which swapon(2) adds from a partition or a
+ * file of Linux's swap format and swapoff(2) takes away, and their rows
+ * of /proc/swaps.
+ */
+
+#include "swapfile.h"
+
+#include "kheap.h"
+#include "swap.h"
+#include "../block/block.h"
+#include "../fs/devfs.h"
+#include "../fs/fd.h"
+#include "../fs/vfs.h"
+#include "../klog.h"
+#include "../lib/kerrno.h"
+#include "../lib/kstring.h"
+#include "../proc/mutex.h"
+#include "../proc/process.h"
+
+/* Linux's swap header (include/linux/swap.h, union swap_header): the
+ * signature in the last ten bytes of the first page, and from byte 1024 the
+ * version, the last page, the bad pages and their list. */
+#define HDR_MAGIC     "SWAPSPACE2"
+#define HDR_MAGIC_LEN 10u
+#define HDR_INFO      1024u
+#define HDR_VERSION   (HDR_INFO + 0u)
+#define HDR_LAST_PAGE (HDR_INFO + 4u)
+#define HDR_NR_BAD    (HDR_INFO + 8u)
+#define HDR_BADPAGES  (HDR_INFO + 4u * 3u + 16u + 16u + 4u * 117u)
+#define HDR_MAX_BAD   ((PAGE_SIZE - HDR_MAGIC_LEN - HDR_BADPAGES) / 4u)
+
+/* The most pages an area uses: what its slots and its entries can name. */
+#define AREA_MOST_PAGES                                            \
+    ((uint32_t)(((~(pte_t)PTE_FLAGS) / PAGE_SIZE) < SWAP_PAGE_MASK \
+                    ? (~(pte_t)PTE_FLAGS) / PAGE_SIZE              \
+                    : SWAP_PAGE_MASK))
+
+/* What holds an area's partition or file while it is on. */
+struct swap_file {
+    int used;
+    int partition; /* 1 for a block device, 0 for a file */
+    char path[SWAP_PATH_MAX];
+    /* A partition: its view and the claim of its sectors (devfs.h). */
+    struct block_device *view;
+    int claim;
+    /* A file: its mount, node and open, and the description that reserves
+     * it against writes, as an exec does (`fd_ofd_access`). */
+    struct vfs_mount *mnt;
+    void *node;
+    void *handle;
+    struct open_file *wres;
+};
+
+static struct swap_file _files[SWAP_AREAS];
+static struct mutex _swapon_mutex;
+static int _mutex_ready;
+static int _least_prio = -1; /* the next default priority is one below */
+
+/** Read a little-endian word of the header. */
+static uint32_t hdr_word(const uint8_t *h, uint32_t at)
+{
+    return (uint32_t)h[at] | ((uint32_t)h[at + 1u] << 8) | ((uint32_t)h[at + 2u] << 16) |
+           ((uint32_t)h[at + 3u] << 24);
+}
+
+/** Take the lock of swapon and swapoff, made at the first call, which holds
+ * the big lock. */
+static void swapon_lock(void)
+{
+    if (!_mutex_ready) {
+        mutex_init(&_swapon_mutex, "swapon_mutex");
+        _mutex_ready = 1;
+    }
+    mutex_lock(&_swapon_mutex);
+}
+
+/** Let go of what `sf` holds and clear it. */
+static void file_release(struct swap_file *sf)
+{
+    if (sf->partition && sf->claim >= 0) {
+        devfs_release_claim(sf->claim);
+    }
+    if (sf->wres) {
+        fd_ofd_unref(sf->wres);
+    }
+    if (sf->mnt) {
+        vfs_desc_close(sf->mnt, sf->node, sf->handle);
+    }
+    k_memset(sf, 0, sizeof(*sf));
+    sf->claim = -1;
+}
+
+/**
+ * Take the partition whose node `st` describes for `sf`: its window's view,
+ * with its sectors claimed, so that no mount or writer of the raw node
+ * meets them while swap is on. 0; -ENODEV for no such device; -EINVAL for
+ * a device that is no window or a loop device, whose transfers go through
+ * a file system; -EROFS for a medium that refuses writes; -EBUSY for a
+ * range a mount or another area holds.
+ */
+static int take_partition(struct swap_file *sf, const struct vfs_stat *st)
+{
+    const char *name = devfs_name_of(1, st->rdev);
+    struct block_device *view, *backing;
+    char dev[64];
+    uint64_t first, count;
+    int rc;
+
+    if (!name || k_strlen(name) + 6u > sizeof(dev)) {
+        return -ENODEV;
+    }
+    k_strncpy(dev, "/dev/", sizeof(dev));
+    k_strncpy(dev + 5, name, sizeof(dev) - 5u);
+    rc = devfs_window_of(dev, &view, &backing, &first, &count);
+    if (rc != 0) {
+        return rc == -ENOENT ? -ENODEV : rc;
+    }
+    if (!backing || (view->flags & BLOCK_CALLER_SYNC)) {
+        return -EINVAL;
+    }
+    if (view->flags & BLOCK_READ_ONLY) {
+        return -EROFS;
+    }
+    rc = devfs_claim(backing, first, first + count - 1u);
+    if (rc < 0) {
+        return rc;
+    }
+    sf->partition = 1;
+    sf->view = view;
+    sf->claim = rc;
+    return 0;
+}
+
+/**
+ * Take the regular file `ref` holds, locked, for `sf`: open it, reserve it
+ * against writes, which then answer ETXTBSY as Linux answers them for a
+ * swap file, and write out what its file system holds of it dirty, so that
+ * no write-back of the file system lands on a slot after swap has written
+ * it. The mount and the node stay held until the area goes. 0, -EINVAL on
+ * a type with no map of its blocks, -ETXTBSY for a file open for writing,
+ * or the open's or the sync's error; `ref` is the caller's to unlock and
+ * release on an error, and is taken over on success.
+ */
+static int take_file(struct swap_file *sf, struct vfs_ref *ref)
+{
+    void *handle = NULL;
+    struct open_file *wres;
+    const struct vfs_mount *base = vfs_mount_base(ref->mnt);
+    int rc;
+
+    if (!base->type->ops->bmap || !base->dev || (base->dev->flags & BLOCK_CALLER_SYNC)) {
+        return -EINVAL;
+    }
+    wres = fd_ofd_new();
+    if (!wres) {
+        return -ENOMEM;
+    }
+    rc = fd_ofd_access(wres, ref, 2);
+    if (rc == 0) {
+        rc = vfs_open_node(ref->mnt, ref->node, 2 /* O_RDWR */, &handle);
+    }
+    if (rc == 0) {
+        rc = vfs_fsync(ref->mnt, handle, NULL);
+        if (rc != 0) {
+            vfs_release(ref->mnt, handle);
+        }
+    }
+    if (rc != 0) {
+        fd_ofd_unref(wres);
+        return rc;
+    }
+    vfs_desc_open(ref->mnt);
+    sf->partition = 0;
+    sf->mnt = ref->mnt;
+    sf->node = ref->node;
+    sf->handle = handle;
+    sf->wres = wres;
+    return 0;
+}
+
+/** Read the first page of the area `sf` holds into `page`: 0 or -EIO. */
+static int read_header(const struct swap_file *sf, uint8_t *page)
+{
+    if (sf->partition) {
+        return block_request(sf->view, 0, 0, PAGE_SIZE / BLOCK_SECTOR_SIZE, page) == 0 ? 0 : -EIO;
+    }
+    return vfs_read(sf->mnt, sf->handle, page, PAGE_SIZE, 0) == (int32_t)PAGE_SIZE ? 0 : -EIO;
+}
+
+/**
+ * Check the header `h` as Linux's read_swap_header does and give the pages
+ * the area uses, `*pages`, the header's among them: at most its last page
+ * plus one, the size of the partition or file in pages, `have`, and what
+ * an entry can name, AREA_MOST_PAGES. -EINVAL without the signature, of
+ * another version, with a last page past `have`, with too many bad pages or
+ * one out of range.
+ */
+static int check_header(const uint8_t *h, uint64_t have, uint32_t *pages)
+{
+    uint32_t last, bad, i;
+    uint64_t most;
+
+    for (i = 0; i < HDR_MAGIC_LEN; i++) {
+        if (h[PAGE_SIZE - HDR_MAGIC_LEN + i] != (uint8_t)HDR_MAGIC[i]) {
+            break;
+        }
+    }
+    if (i < HDR_MAGIC_LEN) {
+        klog(KLOG_ERR, "swap", "on: no swap-space signature");
+        return -EINVAL;
+    }
+    if (hdr_word(h, HDR_VERSION) != 1u) {
+        klog(KLOG_ERR, "swap", "on: version %u, not 1", (unsigned)hdr_word(h, HDR_VERSION));
+        return -EINVAL;
+    }
+    last = hdr_word(h, HDR_LAST_PAGE);
+    bad = hdr_word(h, HDR_NR_BAD);
+    most = (uint64_t)last + 1u;
+    if (most > have) {
+        klog(KLOG_ERR, "swap", "on: area shorter than its signature says");
+        return -EINVAL;
+    }
+    if (most > AREA_MOST_PAGES) {
+        klog(KLOG_WARN, "swap", "on: only %u of %lu pages are used", (unsigned)AREA_MOST_PAGES,
+             (unsigned long)most);
+        most = AREA_MOST_PAGES;
+    }
+    if (most < 2u || bad > HDR_MAX_BAD) {
+        return -EINVAL;
+    }
+    for (i = 0; i < bad; i++) {
+        uint32_t b = hdr_word(h, HDR_BADPAGES + 4u * i);
+
+        if (b == 0 || b > last) {
+            return -EINVAL;
+        }
+    }
+    *pages = (uint32_t)most;
+    return 0;
+}
+
+/* The `bmap` of `vfs_ops`. */
+typedef int (*bmap_fn)(struct vfs_mount *mnt, void *node, uint32_t index, uint32_t *block,
+                       uint32_t *size);
+
+/**
+ * The first sector of page `page` of the file `node`, whose blocks are `bs`
+ * bytes, into `*lba`, 0 for a hole: 0, 1 when the blocks of the page are not
+ * neighbours on the device, or `bmap`'s error.
+ */
+static int page_sector(bmap_fn bmap, struct vfs_mount *mnt, void *node, uint32_t page, uint32_t bs,
+                       uint64_t *lba)
+{
+    uint32_t first = 0, b = 0, j, per;
+    int rc, apart = 0;
+
+    if (bs > PAGE_SIZE) {
+        per = bs / PAGE_SIZE;
+        rc = bmap(mnt, node, page / per, &first, &bs);
+        *lba = first ? (uint64_t)first * (bs / BLOCK_SECTOR_SIZE) +
+                           (uint64_t)(page % per) * (PAGE_SIZE / BLOCK_SECTOR_SIZE)
+                     : 0;
+        return rc;
+    }
+    per = PAGE_SIZE / bs;
+    for (j = 0; j < per; j++) {
+        rc = bmap(mnt, node, page * per + j, &b, &bs);
+        if (rc != 0) {
+            return rc;
+        }
+        if (j == 0) {
+            first = b;
+        }
+        if (b == 0) {
+            *lba = 0;
+            return 0;
+        }
+        apart |= b != first + j;
+    }
+    *lba = (uint64_t)first * (bs / BLOCK_SECTOR_SIZE);
+    return apart;
+}
+
+/** Add page `page`, at sector `lba`, to the runs of `a`, which has room for
+ * `*cap`: 0 or -ENOMEM. */
+static int runs_add(struct swap_area *a, uint32_t *cap, uint32_t page, uint64_t lba)
+{
+    struct swap_extent *last = a->extent_count ? &a->extents[a->extent_count - 1u] : NULL;
+
+    if (last && last->page + last->pages == page &&
+        last->lba + (uint64_t)last->pages * (PAGE_SIZE / BLOCK_SECTOR_SIZE) == lba) {
+        last->pages++;
+        return 0;
+    }
+    if (a->extent_count == *cap) {
+        uint32_t more = *cap ? *cap * 2u : 16u;
+        struct swap_extent *runs = kmalloc(more * sizeof(*runs));
+
+        if (!runs) {
+            return -ENOMEM;
+        }
+        if (a->extents) {
+            k_memcpy(runs, a->extents, a->extent_count * sizeof(*runs));
+            kfree(a->extents);
+        }
+        a->extents = runs;
+        *cap = more;
+    }
+    a->extents[a->extent_count].page = page;
+    a->extents[a->extent_count].pages = 1;
+    a->extents[a->extent_count].lba = lba;
+    a->extent_count++;
+    return 0;
+}
+
+/**
+ * Map each page of the swap file `sf` to its sectors through its file
+ * system's map of blocks (`bmap`), as Linux's generic_swapfile_activate,
+ * into the runs of `a`, marking in `a->map` a page whose blocks are not
+ * neighbours on the device, which swap then never uses. 0, -EINVAL for a
+ * file with a hole, or -ENOMEM; on an error the runs are the caller's to
+ * free with the area.
+ */
+static int map_file(const struct swap_file *sf, struct swap_area *a)
+{
+    struct vfs_mount *mnt = sf->mnt->bind_of ? sf->mnt->bind_of : sf->mnt;
+    bmap_fn bmap = mnt->type->ops->bmap;
+    uint32_t cap = 0, page, bs = 0, b;
+    int rc = bmap(mnt, sf->node, 0, &b, &bs);
+
+    if (rc == 0 && (bs < BLOCK_SECTOR_SIZE || (bs & (bs - 1u)) != 0)) {
+        rc = -EINVAL;
+    }
+    for (page = 0; rc == 0 && page < a->pages; page++) {
+        uint64_t lba = 0;
+
+        rc = page_sector(bmap, mnt, sf->node, page, bs, &lba);
+        if (rc == 0 && lba == 0) {
+            klog(KLOG_ERR, "swap", "on: %s: the file has holes", sf->path);
+            rc = -EINVAL;
+        } else if (rc == 1) {
+            a->map[page] = SWAP_MAP_BAD; /* not one run of sectors */
+            rc = 0;
+        } else if (rc == 0 && page > 0 && a->map[page] != SWAP_MAP_BAD) {
+            rc = runs_add(a, &cap, page, lba);
+        }
+    }
+    return rc;
+}
+
+/** Free the tables of `a`. */
+static void area_free(struct swap_area *a)
+{
+    if (a->map) {
+        kfree_pages(a->map,
+                    (uint32_t)(((size_t)a->pages * sizeof(uint16_t) + PAGE_SIZE - 1) / PAGE_SIZE));
+    }
+    kfree(a->extents);
+    k_memset(a, 0, sizeof(*a));
+}
+
+/**
+ * Make the tables of the area at `index` from the header `h` of the
+ * partition or file `sf`, whose size is `bytes`: the map with the header's
+ * page and the bad pages marked, and the runs of pages on the device. 0, or
+ * -EINVAL, -ENOMEM, or the map's error, with nothing made.
+ */
+static int area_make(int index, const struct swap_file *sf, const uint8_t *h, uint64_t bytes,
+                     int prio)
+{
+    struct swap_area a;
+    uint32_t pages, i, bad = 0, map_pages;
+    int rc;
+
+    k_memset(&a, 0, sizeof(a));
+    rc = check_header(h, bytes / PAGE_SIZE, &pages);
+    if (rc != 0) {
+        return rc;
+    }
+    map_pages = (uint32_t)(((size_t)pages * sizeof(uint16_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    a.map = kalloc_pages(map_pages, NULL);
+    if (!a.map) {
+        return -ENOMEM;
+    }
+    k_memset(a.map, 0, (size_t)map_pages * PAGE_SIZE);
+    a.pages = pages;
+    a.map[0] = SWAP_MAP_BAD;
+    for (i = 0; i < hdr_word(h, HDR_NR_BAD); i++) {
+        uint32_t b = hdr_word(h, HDR_BADPAGES + 4u * i);
+
+        if (b < pages) {
+            a.map[b] = SWAP_MAP_BAD;
+        }
+    }
+    if (sf->partition) {
+        a.extents = kmalloc(sizeof(*a.extents));
+        if (!a.extents) {
+            area_free(&a);
+            return -ENOMEM;
+        }
+        a.extents[0].page = 0;
+        a.extents[0].pages = pages;
+        a.extents[0].lba = 0;
+        a.extent_count = 1;
+        a.dev = sf->view;
+    } else {
+        rc = map_file(sf, &a);
+        if (rc != 0) {
+            area_free(&a);
+            return rc;
+        }
+        a.dev = vfs_mount_base(sf->mnt)->dev;
+    }
+    for (i = 0; i < pages; i++) {
+        bad += a.map[i] == SWAP_MAP_BAD;
+    }
+    a.usable = pages - bad;
+    if (a.usable == 0) {
+        area_free(&a);
+        return -EINVAL;
+    }
+    a.cursor = 1;
+    a.prio = prio;
+    swap_areas[index] = a;
+    return 0;
+}
+
+/** Whether `ref` names what an area in use holds: its partition's device or
+ * its file. The index, or -1. */
+static int area_of(const struct vfs_ref *ref, const struct vfs_stat *st)
+{
+    int i;
+
+    for (i = 0; i < SWAP_AREAS; i++) {
+        const struct swap_file *sf = &_files[i];
+
+        if (!sf->used) {
+            continue;
+        }
+        if (sf->partition && (st->mode & 0170000u) == 0060000u) {
+            const char *name = devfs_name_of(1, st->rdev);
+            struct block_device *view, *backing;
+            uint64_t first, count;
+            char dev[64];
+
+            if (name && k_strlen(name) + 6u <= sizeof(dev)) {
+                k_strncpy(dev, "/dev/", sizeof(dev));
+                k_strncpy(dev + 5, name, sizeof(dev) - 5u);
+                if (devfs_window_of(dev, &view, &backing, &first, &count) == 0 &&
+                    view == sf->view) {
+                    return i;
+                }
+            }
+        } else if (!sf->partition && vfs_mount_base(ref->mnt) == vfs_mount_base(sf->mnt) &&
+                   ref->node == sf->node) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int swap_on(const char *path, int flags)
+{
+    struct swap_file *sf = NULL;
+    struct vfs_ref ref;
+    struct vfs_stat st;
+    uint8_t *page = NULL;
+    int index, rc, prio;
+
+    if (flags & ~(SWAP_FLAG_PREFER | SWAP_FLAG_PRIO_MASK | SWAP_FLAG_DISCARD |
+                  SWAP_FLAG_DISCARD_ONCE | SWAP_FLAG_DISCARD_PAGES)) {
+        return -EINVAL;
+    }
+    rc = swap_setup();
+    if (rc != 0) {
+        return rc;
+    }
+    swapon_lock();
+    for (index = 0; index < SWAP_AREAS && _files[index].used; index++) {
+    }
+    if (index == SWAP_AREAS) {
+        mutex_unlock(&_swapon_mutex);
+        return -EPERM; /* Linux's answer once MAX_SWAPFILES are on */
+    }
+    rc = vfs_resolve(0, path, 0, &ref, 0, 0);
+    if (rc != 0) {
+        mutex_unlock(&_swapon_mutex);
+        return rc;
+    }
+    vfs_node_lock(&ref);
+    rc = vfs_getattr(ref.mnt, ref.node, &st);
+    if (rc == 0 && area_of(&ref, &st) >= 0) {
+        rc = -EBUSY;
+    }
+    sf = &_files[index];
+    k_memset(sf, 0, sizeof(*sf));
+    sf->claim = -1;
+    k_strncpy(sf->path, path, sizeof(sf->path));
+    sf->path[sizeof(sf->path) - 1] = '\0';
+    if (rc == 0 && (st.mode & 0170000u) == 0060000u) {
+        rc = take_partition(sf, &st);
+        vfs_node_unlock(&ref);
+        vfs_ref_release(&ref);
+        if (rc == 0) {
+            st.size = block_sectors(sf->view) * BLOCK_SECTOR_SIZE;
+        }
+    } else if (rc == 0 && (st.mode & 0170000u) == 0100000u) {
+        rc = take_file(sf, &ref);
+        if (rc == 0) {
+            vfs_leave(ref.mnt); /* the open keeps the mount; the node's hold moved to it */
+        }
+        vfs_node_unlock(&ref);
+        if (rc != 0) {
+            vfs_ref_release(&ref);
+        }
+    } else {
+        vfs_node_unlock(&ref);
+        vfs_ref_release(&ref);
+        rc = rc ? rc : -EINVAL;
+    }
+    if (rc == 0) {
+        page = kalloc_pages(1, NULL);
+        rc = page ? read_header(sf, page) : -ENOMEM;
+    }
+    prio = (flags & SWAP_FLAG_PREFER) ? (flags & SWAP_FLAG_PRIO_MASK) : _least_prio - 1;
+    if (rc == 0) {
+        rc = area_make(index, sf, page, st.size, prio);
+    }
+    if (page) {
+        kfree_pages(page, 1);
+    }
+    if (rc != 0) {
+        file_release(sf);
+        mutex_unlock(&_swapon_mutex);
+        return rc;
+    }
+    if (!(flags & SWAP_FLAG_PREFER)) {
+        _least_prio = prio;
+    }
+    sf->used = 1;
+    swap_area_publish(index);
+    mutex_unlock(&_swapon_mutex);
+    klog(KLOG_INFO, "swap", "on: %s, %lu KiB, priority %d, %u runs", sf->path,
+         (unsigned long)swap_areas[index].usable * (PAGE_SIZE / 1024u), prio,
+         (unsigned)swap_areas[index].extent_count);
+    return 0;
+}
+
+int swap_off(const char *path)
+{
+    struct vfs_ref ref;
+    struct vfs_stat st;
+    int index, rc;
+
+    swapon_lock();
+    rc = vfs_resolve(0, path, 0, &ref, 0, 0);
+    if (rc != 0) {
+        mutex_unlock(&_swapon_mutex);
+        return rc;
+    }
+    rc = vfs_getattr(ref.mnt, ref.node, &st);
+    index = rc == 0 ? area_of(&ref, &st) : -1;
+    vfs_ref_release(&ref);
+    if (rc != 0 || index < 0) {
+        mutex_unlock(&_swapon_mutex);
+        return rc ? rc : -EINVAL;
+    }
+    rc = swap_area_drain(index);
+    if (rc == 0) {
+        struct swap_area a = swap_areas[index];
+        int i;
+
+        swap_area_forget(index);
+        if (a.prio < 0) {
+            /* The areas below close the gap, as Linux's swapoff moves them. */
+            for (i = 0; i < SWAP_AREAS; i++) {
+                if (_files[i].used && i != index && swap_areas[i].prio < a.prio) {
+                    swap_areas[i].prio++;
+                }
+            }
+            _least_prio++;
+        }
+        area_free(&a);
+        klog(KLOG_INFO, "swap", "off: %s", _files[index].path);
+        file_release(&_files[index]);
+    }
+    mutex_unlock(&_swapon_mutex);
+    return rc;
+}
+
+int swap_area_row(int i, struct swap_row *row)
+{
+    const struct swap_area *a;
+
+    if (i < 0 || i >= SWAP_AREAS || !_files[i].used) {
+        return 0;
+    }
+    a = &swap_areas[i];
+    row->path = _files[i].path;
+    row->partition = _files[i].partition;
+    row->size_kib = (uint64_t)a->usable * (PAGE_SIZE / 1024u);
+    row->used_kib = (uint64_t)a->inuse * (PAGE_SIZE / 1024u);
+    row->prio = a->prio;
+    return 1;
+}

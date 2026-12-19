@@ -182,7 +182,13 @@ struct mm {
     unsigned long rss[MM_RSS_KINDS];
     unsigned long resident;
     unsigned long resident_peak;
+    /* The swap entries of the page tables (swap.h), VmSwap, as Linux's
+     * MM_SWAPENTS, kept under `rss_lock` by `mm_swap_add`. */
+    unsigned long swapents;
     struct spinlock rss_lock;
+    /* The pass of swapoff that last brought this space's pages back
+     * (`swap_area_drain`), so that each pass reads each space once. */
+    uint32_t swap_pass;
     /* Whether process_mrelease or the choice of a victim has freed the
      * private pages of the space of a dying process (`mem_oom_reap`), as
      * Linux's MMF_OOM_SKIP and MMF_UNSTABLE: no fault backs a page in it
@@ -447,6 +453,14 @@ unsigned long mm_resident_peak(const struct mm *mm);
  * kernel (RACH2_RSS_CHECK).
  */
 void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS]);
+
+/** Count `change` more swap entries, or fewer, in the address space whose
+ * directory is `dir`, as `mm_resident_add` counts resident pages: any
+ * context, and nothing for a directory no space has. */
+void mm_swap_add(const struct page_dir *dir, long change);
+
+/** The swap entries of `mm`, VmSwap. Needs no lock. */
+unsigned long mm_swapents(const struct mm *mm);
 
 /**
  * Call `fn` with the address space whose directory is `dir`, under the lock

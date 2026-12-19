@@ -21,6 +21,7 @@
 #include "../../panic.h"
 #include "../../mm/heap.h"
 #include "../../mm/paging.h"
+#include "../../mm/swap.h"
 #include "../../lib/kstring.h"
 #include "../../proc/sched.h"
 
@@ -723,10 +724,11 @@ static pte_t *entry_table(pte_t e)
 /**
  * Only the lower half is walked. Each present user page loses its frame
  * reference and its entry; a PROT_NONE page counts, though it has no user
- * bit. An entry naming frame 0 is corrupt and is cleared without touching a
- * frame. No other processor translates through `dir` (`smp_space_release`),
- * so the pages are flushed once, at the end. The walk gives way after each
- * leaf table, 512 pages, as Linux's zap_pmd_range calls cond_resched after
+ * bit. A swap entry gives its slot back (`swap_entry_free`). An entry naming
+ * frame 0 is corrupt and is cleared without touching a frame. No other
+ * processor translates through `dir` (`smp_space_release`), so the pages are
+ * flushed once, at the end. The walk gives way after each leaf table, 512
+ * pages, as Linux's zap_pmd_range calls cond_resched after
  * each PMD entry (mm/memory.c:1740); `dir` is unreachable then (paging.h),
  * so the pointers into it stay valid. A 2 MiB page gives its directory
  * entry back to the table it keeps, whose entries hold the references, and
@@ -769,6 +771,11 @@ void free_user_pages(page_dir_t *dir)
                 for (i1 = 0; i1 < MMU_TABLE_ENTRIES; i1++) {
                     pte_t pte = pt[i1];
 
+                    if (PTE_IS_SWAP(pte)) {
+                        swap_entry_free(pte);
+                        pt[i1] = 0;
+                        continue;
+                    }
                     if (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE))) {
                         continue;
                     }
