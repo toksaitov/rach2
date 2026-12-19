@@ -67,7 +67,8 @@
 # enrols ACCOUNT there alone with the password on standard input, in a file of
 # credentials under DIR, so that the installed listener's credentials in
 # /var/lib/rdp are never written; accept.sh reaches it through SSH. clock
-# waits for ACCOUNT's remote desktop and shows a clock of seconds there;
+# waits for ACCOUNT's remote desktop and shows a clock of seconds there, whose
+# shell's errors DIR/clock.err keeps, and starts it again when called again;
 # clean stops what the run started, the listener and the desktop it made
 # among them, unmounts and removes DIR. A case that finds a new session of
 # the owner, at the machine or remote, stops at once and exits 3; with no
@@ -1030,8 +1031,12 @@ do_clock()
         command -v $t > /dev/null && term=$t && break
     done
     [ -n "$term" ] || fail "clock: no terminal to show a clock in"
+    # The clock's shell keeps its errors in clock.err, which the account
+    # writes, since the terminal shows them on the screen alone.
+    : > "$DIR/clock.err"
+    chown "$account" "$DIR/clock.err"
     # shellcheck disable=SC2016 # the clock's shell expands it
-    script='while :; do printf "\033[2J\033[H  %s" "$(date +%T)"; sleep 1; done'
+    script="exec 2>> $DIR/clock.err; "'while :; do printf "\033[2J\033[H  %s" "$(date +%T)"; sleep 1; done'
     case $term in
         xfce4-terminal) set -- xfce4-terminal --disable-server --title=memaccept-clock --geometry=24x3 -x sh -c "$script" ;;
         xterm) set -- xterm -T memaccept-clock -geometry 24x3 -e sh -c "$script" ;;

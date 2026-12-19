@@ -29,7 +29,8 @@
 #          connection must show its first picture within 30 s and then,
 #          54 times, a new picture within SECONDS, 5 unless given, of 0.9 s
 #          after the last, or it counts as dropped; the clock's picture each
-#          second takes a connection to about its 55th second
+#          second takes a connection to about its 55th second, and a clock
+#          that ended in a case is named in its row and started again
 # -x leaves out the probes it names, as `-x ping,rdp`, for a machine that
 # the network passes no ICMP to or that has no remote desktop: a guest
 # under QEMU's user network. The probes go to HOST, the machine's address on
@@ -366,6 +367,18 @@ for n in $(echo "$cases" | tr , ' '); do
         stopped="the machine stopped answering after case $n"
         break
     }
+    # Every picture the probe waits for is the clock's, so a clock that
+    # ended would drop every later connection: the case says so, and the
+    # next case has a new clock.
+    case " $probes " in
+        *" rdp "*)
+            t "kill -0 \$(cat $DIR/clock.pid)" 2> /dev/null || {
+                echo "memaccept: case $n $1: the clock ended: $(t "tail -n 2 $DIR/clock.err" 2> /dev/null | tr '\n' ' ')" |
+                    tee -a "$out/case-$n.txt"
+                t "sh $DIR/target.sh $DIR clock $account" | tee -a "$out/case-$n.txt"
+            }
+            ;;
+    esac
 done
 nap 5
 for p in $pids; do kill "$p" 2> /dev/null; done
@@ -438,6 +451,7 @@ while read -r n s e; do
     if on rdp; then
         set -- $(rdpfig "$s" "$e")
         rf="$1, $2 dropped"
+        ! grep -q "^memaccept: case $n [a-z]*: the clock ended" "$out/case-$n.txt" || rf="$rf, the clock ended"
         [ "$n" != 1 ] || [ "$2" -eq 0 ] || why="${why:+$why, }$2 remote desktop connections dropped"
         [ "$n" != 1 ] || [ "$1" -gt 0 ] || why="${why:+$why, }no remote desktop connection"
     elif [ "$n" = 1 ]; then
