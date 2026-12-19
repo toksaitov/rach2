@@ -196,10 +196,12 @@ int procfs_readlink_self(const struct vpath *vp, char *buf, int cap);
 /**
  * The text of /proc/<pid>/cwd, or of /proc/<pid>/root with `root` set, into
  * `buf` of `cap` bytes: the working directory's path as getcwd gives it, or
- * the path of the directory chroot made the root, "/" when it made none.
- * Returns the length, -ENOENT for a process that is gone, -EACCES for a
- * caller that may not read its memory, as Linux asks of these links what it
- * asks of exe, or the error of finding the root's path (`vfs_node_path`).
+ * the path of the directory chroot or pivot_root made the root, from the
+ * caller's own root as exe's is, so "/" for a caller that shares it, and "/"
+ * when neither made one. Returns the length, -ENOENT for a process that is
+ * gone, -EACCES for a caller that may not read its memory, as Linux asks of
+ * these links what it asks of exe, -ENOMEM, or the error of finding the
+ * root's path (`vfs_node_path`).
  */
 int procfs_readlink_dir(int pid, int root, char *buf, int cap);
 

@@ -1555,9 +1555,21 @@ int procfs_readlink_dir(int pid, int root, char *buf, int cap)
         return -EACCES;
     }
     if (root && p->fs->root_mnt) {
-        int rc = vfs_node_path(p->fs->root_mnt, p->fs->root_node, buf, (uint32_t)cap);
+        char *path = kmalloc(VFS_PATH_MAX);
+        int rc;
 
-        return rc != 0 ? rc : (int)k_strlen(buf);
+        if (!path) {
+            return -ENOMEM;
+        }
+        vfs_ns_lock(p->fs->root_mnt);
+        rc = vfs_node_path(p->fs->root_mnt, p->fs->root_node, path, VFS_PATH_MAX);
+        vfs_ns_unlock(p->fs->root_mnt);
+        if (rc == 0) {
+            exe_relative(path);
+            rc = exe_put(buf, cap, 0, path);
+        }
+        kfree(path);
+        return rc;
     }
     return exe_put(buf, cap, 0, root ? "/" : proc_cwd(p));
 }
