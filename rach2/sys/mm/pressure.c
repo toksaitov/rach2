@@ -765,10 +765,12 @@ int mem_reclaim_due(void)
 static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
 {
     uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed;
+    const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, source == 0 ? "high-filecache" : "high-lru");
     int same;
 
     freed =
         source == 0 ? filecache_scan(want, scan, &seen, &same) : lru_shrink(want, scan, 0, &seen);
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
     *budget = seen == 0 || seen >= *budget ? 0 : *budget - seen;
     scanned_direct += seen;
     return freed;
