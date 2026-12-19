@@ -148,8 +148,13 @@ show)
         $B \$b status | grep -e saved_entry -e next_entry -e booted -e 'root image'
         pgrep -x weston || echo 'no weston'; cat /proc/swaps; grep -E '^(MemTotal|SwapTotal):' /proc/meminfo
         grep -q ' /sys/kernel/debug ' /proc/mounts && ls /sys/kernel/debug/mem_lock
-        echo 1 > /sys/class/backlight/intel_backlight/brightness
-        if command -v mixer > /dev/null; then mixer vol 1; else echo 'no mixer'; fi"
+        echo 1 > /sys/class/backlight/intel_backlight/brightness"
+    # NixOS has no mixer(1), but python3 sets the kernel's master volume by
+    # OSS's SOUND_MIXER_WRITE_VOLUME on /dev/mixer, as mixer(1) does.
+    L 'if command -v mixer > /dev/null; then mixer vol 1
+        elif [ -c /dev/mixer ] && command -v python3 > /dev/null; then
+            python3 -c "import fcntl, struct; f = open(\"/dev/mixer\", \"rb\", buffering=0); print(\"mixer: vol\", struct.unpack(\"i\", fcntl.ioctl(f, 0xC0044D00, struct.pack(\"i\", 0x0101)))[0] & 255)"
+        else echo "no mixer"; fi'
     ;;
 settings)
     owner
