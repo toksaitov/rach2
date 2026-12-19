@@ -29,6 +29,17 @@
  * a write succeeds. A read that fails is an error, SIGBUS for the faulting
  * thread; the slot is never read as zeros.
  *
+ * Each page goes to its slot encrypted, as Linux's crypttab sets up swap
+ * with a random key and OpenBSD encrypts its swap: swapon makes the area a
+ * key from the kernel's random generator, keeps it in memory alone and
+ * wipes it at swapoff, so that what an area held cannot be read after it
+ * is gone, nor from the disk while it is on. The writer encrypts a page as
+ * it copies it for its write, and a read decrypts it in its frame before
+ * any fault sees it, with XTS-AES-256 (lib/aes.h), a page being a data unit
+ * whose tweak is the sector it starts at on the area's device. A path that
+ * writes or reads a slot does it through `write_run` and `swap_read`, which
+ * do both. `rach2.noswapcrypt` on the boot line writes pages as they are.
+ *
  * Slots are numbered by area and page: `swap_slot_t` is the area's index in
  * the high bits and the page in the low SWAP_PAGE_BITS, so that an area is
  * used up to 512 GiB, and 4 GiB on i686, whose entries keep 20 bits of the
@@ -220,6 +231,7 @@ struct swap_extent {
 #define SWAP_AREA_USED  1u
 #define SWAP_AREA_WRITE 2u
 
+struct aes_xts;
 struct block_device;
 
 struct swap_area {
@@ -233,6 +245,7 @@ struct swap_area {
     uint16_t *map;               /* each slot's count, SWAP_MAP_* */
     struct swap_extent *extents; /* the runs of pages on the device, by page */
     uint32_t extent_count;
+    struct aes_xts *xts; /* the area's key, or NULL: its pages go as they are */
 };
 
 /** The areas, by index, under the swap lock. */
