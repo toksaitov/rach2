@@ -26,9 +26,10 @@
 #          connect to the command's end
 #   rdp    the remote desktop of ACCOUNT, `test` unless given, showing a
 #          clock of seconds, a new connection every minute (rdp.log); each
-#          connection must show its first picture within 30 s and then a new
-#          picture at least every SECONDS, 5 unless given, to its 55th
-#          second, or it counts as dropped
+#          connection must show its first picture within 30 s and then,
+#          54 times, a new picture within SECONDS, 5 unless given, of 0.9 s
+#          after the last, or it counts as dropped; the clock's picture each
+#          second takes a connection to about its 55th second
 # -x leaves out the probes it names, as `-x ping,rdp`, for a machine that
 # the network passes no ICMP to or that has no remote desktop: a guest
 # under QEMU's user network. The probes go to HOST, the machine's address on
@@ -259,10 +260,13 @@ rdp_connect()
 
 rdp_probe()
 {
+    # A picture counts from 0.9 s after the last, so that the clock's one
+    # each second, and not every other the desktop draws, sets how long a
+    # connection lasts.
     set -- -e 'frame 30000'
     i=0
-    while [ $i -lt $((55 / gap)) ]; do
-        set -- "$@" -e "frame $((gap * 1000))"
+    while [ $i -lt 54 ]; do
+        set -- "$@" -e 'wait 900' -e "frame $((gap * 1000))"
         i=$((i + 1))
     done
     set -- "$@" -e "save $out/rdp-last.ppm"
