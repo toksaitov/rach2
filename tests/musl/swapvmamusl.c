@@ -406,6 +406,7 @@ static int ballast_main(unsigned long most, unsigned long extra)
 {
     struct pollfd in = {0, POLLIN, 0};
     unsigned long k = 0, stop = most;
+    int told = 0;
 
     while (k < stop) {
         unsigned char *p =
@@ -416,8 +417,11 @@ static int ballast_main(unsigned long most, unsigned long extra)
         }
         memset(p, (int)((k * 2u + 1u) & 0xFFu), BALLAST_CHUNK);
         k++;
-        if (stop == most && poll(&in, 1, 0) == 1) {
-            stop = k + extra < most ? k + extra : most;
+        if (!told && poll(&in, 1, 0) == 1) {
+            told = 1;
+            if (k + extra < most) {
+                stop = k + extra;
+            }
         }
     }
     printf("%lu\n", k);
