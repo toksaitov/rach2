@@ -6,11 +6,14 @@
 #
 # It builds the program with CMake's Debug type, as a new CLion project is
 # built, loads CLion's pretty printers and its GDB/MI commands into the
-# bundled GDB, stops at a breakpoint and asks for the frame's variables and
-# their values with -cidr-stack-list-frame-variables and -cidr-var-create,
-# which fill the IDE's Variables view. It needs no activation and no display.
-# The exit status is 0 when the three locals read right; otherwise GDB's
-# transcript goes to stderr.
+# bundled GDB, and runs the program on a terminal of its own, as the IDE's
+# console does. The program reads two numbers there, which the check types
+# after it has started, and stops at a breakpoint after the read. The check
+# asks for the frame's variables and their values with
+# -cidr-stack-list-frame-variables and -cidr-var-create, which fill the IDE's
+# Variables view, and reads what the program printed. It needs no activation
+# and no display. The exit status is 0 when the five locals and the output
+# read right; otherwise GDB's transcript goes to stderr.
 set -eu
 work=
 trap '[ -z "$work" ] || rm -rf "$work"' EXIT
@@ -37,7 +40,9 @@ int main() {
     int value = 6 * 7;
     std::string name = "Rach2";
     std::vector<int> numbers = {1, 2, 3};
-    std::cout << value << name << numbers.size() << std::endl;
+    int a, b;
+    std::cin >> a >> b;
+    std::cout << value << name << numbers.size() << a + b << std::endl;
     return 0;
 }
 EOF
@@ -62,6 +67,41 @@ bash "$work/sandbox" sh -c "cmake -S . -B cmake-build-debug -G Ninja \
     cmake --build cmake-build-debug" > "$work/build.log" 2>&1 ||
     { cat "$work/build.log" >&2; echo "clion-debugger: the build failed" >&2; exit 1; }
 
+# The program's terminal: GDB starts the program on the slave side of a
+# pseudo-terminal, and a thread types the input on the master side a second
+# after this script is read. When the program has not stopped a minute
+# later, the thread closes the master side, so that the read ends and the
+# check fails instead of waiting.
+cat > "$work/terminal.py" <<'EOF'
+import os
+import threading
+import gdb
+
+master, slave = os.openpty()
+gdb.execute("set inferior-tty " + os.ttyname(slave))
+os.close(slave)
+stopped = threading.Event()
+gdb.events.stop.connect(lambda event: stopped.set())
+
+
+def type_input():
+    os.write(master, b"3 4\n")
+    if not stopped.wait(60):
+        os.close(master)
+
+
+def program_output():
+    os.set_blocking(master, False)
+    try:
+        data = os.read(master, 4096)
+    except OSError:
+        data = b""
+    gdb.write("program output: %r\n" % data)
+
+
+threading.Timer(1, type_input).start()
+EOF
+
 # GDB's synchronous mode runs each command after the one before has ended,
 # so the commands after -exec-run see the stop.
 cat > "$work/commands" <<EOF
@@ -69,22 +109,29 @@ cat > "$work/commands" <<EOF
 -interpreter-exec console "python from default.commands import register_commands; register_commands();"
 -enable-pretty-printing
 -file-exec-and-symbols $work/cmake-build-debug/proof
--break-insert main.cpp:9
+-interpreter-exec console "source $work/terminal.py"
+-break-insert main.cpp:12
 -exec-run
 -cidr-stack-list-frame-variables 1 0
 -cidr-var-create value
 -cidr-var-create name
 -cidr-var-create numbers
+-cidr-var-create a
+-cidr-var-create b
 -exec-continue
+-interpreter-exec console "python program_output()"
 -gdb-exit
 EOF
 bash "$work/sandbox" "$gdb" -nx --interpreter=mi2 < "$work/commands" > "$work/gdb.log" 2>&1 || true
 
-if grep -q '^\^done,variables=\[{name="value"},{name="name"},{name="numbers"}\]' "$work/gdb.log" &&
+if grep -q '^\^done,variables=\[{name="value"},{name="name"},{name="numbers"},{name="a"},{name="b"}\]' "$work/gdb.log" &&
     grep -q '^\^done,cidr-id="0",.*exp="value",value="42"' "$work/gdb.log" &&
     grep -q '^\^done,cidr-id="1",.*exp="name",.*value="\\"Rach2\\""' "$work/gdb.log" &&
-    grep -q '^\^done,cidr-id="2",.*exp="numbers",.*value="{length 3' "$work/gdb.log"; then
-    printf 'clion-debugger: %s read value, name and numbers\n' "$("$gdb" --version | head -n 1)"
+    grep -q '^\^done,cidr-id="2",.*exp="numbers",.*value="{length 3' "$work/gdb.log" &&
+    grep -q '^\^done,cidr-id="3",.*exp="a",value="3"' "$work/gdb.log" &&
+    grep -q '^\^done,cidr-id="4",.*exp="b",value="4"' "$work/gdb.log" &&
+    grep -q '^~"program output: .*42Rach237' "$work/gdb.log"; then
+    printf 'clion-debugger: %s read the input, value, name, numbers, a, b and the output\n' "$("$gdb" --version | head -n 1)"
     exit 0
 fi
 cat "$work/gdb.log" >&2
