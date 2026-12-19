@@ -18,8 +18,9 @@
  *
  * A cgroup's pressure, its memory.pressure, io.pressure and cpu.pressure,
  * is taken from samples of its threads' states every second tick, since
- * the scheduler keeps no count by group; the root group's is the
- * machine's.
+ * the scheduler keeps no count by group, and from the start and end of
+ * each of its threads' stalls on memory, so that a short one counts; the
+ * root group's is the machine's.
  */
 #ifndef _PSI_H_
 #define _PSI_H_

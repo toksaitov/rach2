@@ -112,7 +112,8 @@ line and a
 .Li full
 line, each with its averages over 10, 60 and 300 seconds and its total in
 microseconds.
-A cgroup's are taken from samples of its threads every second tick;
+A cgroup's are taken from samples of its threads every second tick and
+from the start and end of each of its threads' stalls on memory;
 .Li full
 of
 .Pa cpu.pressure

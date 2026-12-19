@@ -50,19 +50,29 @@ struct psi_avgs {
 /*
  * A cgroup's pressure, which `psi_tick` finds by sampling the states of its
  * threads and its descendants' every PSI_GROUP_TICKS, since the scheduler
- * keeps no count by group: `nonidle` had work, ready or stalled; `mem`
- * stalled on memory; `io` waited for a disk; `queued` were ready to run
- * and `oncpu` of them ran; `work` were ready and not stalled on memory.
- * The shares of each state, set from them, hold until the next sample. All
- * under the big lock, which the tick holds and every change of the groups
- * and of their members takes.
+ * keeps no count by group, and which a thread's stall on memory changes at
+ * its start and end (`psi_group_stall`): `nonidle` had work, ready or
+ * stalled; `mem` stalled on memory; `io` waited for a disk; `queued` were
+ * ready to run and `oncpu` of them ran; `work` were ready and not stalled
+ * on memory. The shares of each state, set from them, hold until the next
+ * change. All under the big lock, which the tick holds and every change of
+ * the groups and of their members takes.
  */
 struct psi_group {
     struct psi_group *next; /* on `groups` */
     uint32_t nonidle, mem, io, queued, oncpu, work;
     uint32_t share[PSI_STATES], share_of;
+    uint64_t at; /* the clock when the shares were last added in */
     struct psi_avgs avgs;
 };
+
+/* What a thread counts for in its groups (`psi_group_bits`). */
+#define GB_NONIDLE 1u
+#define GB_MEM     2u
+#define GB_IO      4u
+#define GB_QUEUED  8u
+#define GB_ONCPU   16u
+#define GB_WORK    32u
 
 static struct spinlock psi_lock = SPINLOCK_INIT_NAMED("psi");
 
@@ -115,10 +125,10 @@ static struct psi_avgs sys, any;
 static uint64_t counted_at;
 
 /* Every group's record, the ticks since the last sample of them and the
- * clock at it. Under the big lock. */
+ * number of that sample. Under the big lock. */
 static struct psi_group *groups;
 static uint32_t group_ticks;
-static uint64_t groups_at;
+static uint32_t group_gen;
 
 /** The smaller of `a` and `b`. */
 static uint32_t lesser(uint32_t a, uint32_t b)
@@ -406,11 +416,14 @@ static void psi_mark(process_t *p, uint32_t f, int ready)
     psi_change();
 }
 
+static void psi_group_stall(uint64_t now);
+
 /** Mark the calling thread stalled on memory, with `lim` PSI_TF_LIMIT for
  * a stall for its group's limit or 0, as `psi_memstall_enter` says. */
 static void psi_stall_enter(unsigned long *pflags, uint32_t lim)
 {
     uint32_t flags;
+    uint64_t now;
 
     *pflags = 1;
     if (!psi_may_mark() || (current_proc->psi_flags & PSI_TF_MEM)) {
@@ -419,7 +432,9 @@ static void psi_stall_enter(unsigned long *pflags, uint32_t lim)
     *pflags = 0;
     flags = spin_lock_irqsave(&psi_lock);
     psi_mark(current_proc, current_proc->psi_flags | PSI_TF_MEM | lim, 1);
+    now = psi_clock();
     spin_unlock_irqrestore(&psi_lock, flags);
+    psi_group_stall(now);
 }
 
 void psi_memstall_enter(unsigned long *pflags)
@@ -430,13 +445,16 @@ void psi_memstall_enter(unsigned long *pflags)
 void psi_memstall_leave(unsigned long *pflags)
 {
     uint32_t flags;
+    uint64_t now;
 
     if (*pflags || !psi_may_mark() || !(current_proc->psi_flags & PSI_TF_MEM)) {
         return;
     }
     flags = spin_lock_irqsave(&psi_lock);
     psi_mark(current_proc, current_proc->psi_flags & ~(PSI_TF_MEM | PSI_TF_LIMIT), 1);
+    now = psi_clock();
     spin_unlock_irqrestore(&psi_lock, flags);
+    psi_group_stall(now);
 }
 
 void psi_memstall_limit_enter(unsigned long *pflags)
@@ -513,28 +531,112 @@ void psi_sched_note(struct process *p)
     spin_unlock_irqrestore(&psi_lock, flags);
 }
 
-/** Add thread `p`'s state to the counts of its group and of each group
- * above it that has a record. */
-static void psi_group_count(const process_t *p)
+/** What thread `p` counts for in its groups now: GB_ bits, or 0 when it
+ * has no work and no stall. */
+static uint32_t psi_group_bits(const process_t *p)
 {
     uint32_t mem = (p->psi_flags & PSI_TF_MEM) != 0, io = (p->psi_flags & PSI_TF_IO) != 0;
     uint32_t oncpu = p->state == PROC_RUNNING, queued = oncpu || p->state == PROC_READY;
-    struct cgroup *c;
-    struct psi_group *g;
+    uint32_t bits = GB_NONIDLE;
 
     if (!queued && !mem && !io) {
+        return 0;
+    }
+    bits |= mem ? GB_MEM : 0u;
+    bits |= io ? GB_IO : 0u;
+    bits |= queued ? GB_QUEUED : 0u;
+    bits |= oncpu ? GB_ONCPU : 0u;
+    bits |= queued && !mem ? GB_WORK : 0u;
+    return bits;
+}
+
+/** `n` with one added when `bits` holds `bit`, or one taken off when `off`
+ * as well, never below 0. */
+static uint32_t psi_counted(uint32_t n, uint32_t bits, uint32_t bit, int off)
+{
+    if (!(bits & bit)) {
+        return n;
+    }
+    if (!off) {
+        return n + 1u;
+    }
+    return n != 0 ? n - 1u : 0u;
+}
+
+/** Add the counts `bits` to group `g`, or take them off when `off`. */
+static void psi_group_add(struct psi_group *g, uint32_t bits, int off)
+{
+    g->nonidle = psi_counted(g->nonidle, bits, GB_NONIDLE, off);
+    g->mem = psi_counted(g->mem, bits, GB_MEM, off);
+    g->io = psi_counted(g->io, bits, GB_IO, off);
+    g->queued = psi_counted(g->queued, bits, GB_QUEUED, off);
+    g->oncpu = psi_counted(g->oncpu, bits, GB_ONCPU, off);
+    g->work = psi_counted(g->work, bits, GB_WORK, off);
+}
+
+/** Add thread `p`'s state to the counts of its group and of each group
+ * above it that has a record, and keep what was counted in `p`. */
+static void psi_group_count(process_t *p)
+{
+    struct cgroup *c;
+
+    p->psi_group_bits = psi_group_bits(p);
+    p->psi_group_gen = group_gen;
+    p->psi_group_in = cgroup_member(p);
+    if (p->psi_group_bits == 0) {
         return;
     }
     for (c = cgroup_member(p); c; c = c->parent) {
-        g = (struct psi_group *)c->psi;
-        if (g) {
-            g->nonidle++;
-            g->mem += mem;
-            g->io += io;
-            g->queued += queued;
-            g->oncpu += oncpu;
-            g->work += queued && !mem;
+        if (c->psi) {
+            psi_group_add((struct psi_group *)c->psi, p->psi_group_bits, 0);
         }
+    }
+}
+
+static void psi_group_share(struct psi_group *g, uint32_t cpus);
+
+/**
+ * Count the calling thread's stall on memory, begun or ended at `now`, in
+ * its groups at once: add to each the time since its last change at the
+ * shares it had, take off what the thread counted for and put on what it
+ * counts for now. The other threads stay as the last sample found them. A
+ * stall shorter than the samples' period otherwise fell between two of
+ * them and counted nothing in the group, and so did most of one that held
+ * the big lock on another processor, since the sample needs the lock:
+ * memory.high's reclaim showed no stall in its group's memory.pressure.
+ * The groups are under the big lock; a change made without it is left to
+ * the next sample. What the thread counted for is taken off only when this
+ * period's sample, or a change since, counted it in the same group.
+ */
+static void psi_group_stall(uint64_t now)
+{
+    process_t *p = current_proc;
+    struct cgroup *c, *in;
+    struct psi_group *g;
+    uint32_t cpus, bits, was;
+
+    if (!groups || proc_is_kthread(p) || !bkl_held()) {
+        return;
+    }
+    in = cgroup_member(p);
+    bits = psi_group_bits(p);
+    was = p->psi_group_gen == group_gen && p->psi_group_in == in ? p->psi_group_bits : 0u;
+    cpus = (uint32_t)smp_cpu_count();
+    p->psi_group_bits = bits;
+    p->psi_group_gen = group_gen;
+    p->psi_group_in = in;
+    for (c = in; c; c = c->parent) {
+        g = (struct psi_group *)c->psi;
+        if (!g) {
+            continue;
+        }
+        if (now > g->at) {
+            psi_add(&g->avgs, g->share, g->share_of, now - g->at);
+            g->at = now;
+        }
+        psi_group_add(g, was, 1);
+        psi_group_add(g, bits, 0);
+        psi_group_share(g, cpus);
     }
 }
 
@@ -561,17 +663,20 @@ static void psi_groups_sample(uint64_t now)
 {
     uint32_t cpus = (uint32_t)smp_cpu_count();
     struct psi_group *g;
-    const process_t *p;
+    process_t *p;
 
     if (!groups || ++group_ticks < PSI_GROUP_TICKS) {
         return;
     }
     group_ticks = 0;
+    group_gen++;
     for (g = groups; g; g = g->next) {
-        psi_add(&g->avgs, g->share, g->share_of, now - groups_at);
+        if (now > g->at) {
+            psi_add(&g->avgs, g->share, g->share_of, now - g->at);
+            g->at = now;
+        }
         g->nonidle = g->mem = g->io = g->queued = g->oncpu = g->work = 0;
     }
-    groups_at = now;
     for (p = proc_list; p; p = p->next) {
         if (p->state != PROC_ZOMBIE && p->state != PROC_UNUSED && !proc_is_kthread(p)) {
             psi_group_count(p);
@@ -639,9 +744,7 @@ void *psi_group_new(void)
     struct psi_group *g = kzalloc(sizeof(*g));
 
     if (g) {
-        if (!groups) {
-            groups_at = counted_at;
-        }
+        g->at = counted_at;
         g->next = groups;
         groups = g;
     }
