@@ -537,8 +537,9 @@ nr_unevictable, the pages on each of the page lists;
 nr_file_pages, the pages of the page and buffer caches, pgpgin and pgpgout,
 the kibibytes read from and written to the whole disks since boot,
 nr_anon_transparent_hugepages, the transparent huge pages mapped, each
-once however many processes map it, the huge zero page aside, and pswpin and pswpout, 0, since nothing is
-swapped; pgactivate and pgdeactivate, the pages the scans of the page lists
+once however many processes map it, the huge zero page aside; nr_swapcached, the pages of the swap cache, and
+pswpin and pswpout, the pages read from swap and written to it since boot;
+pgactivate and pgdeactivate, the pages the scans of the page lists
 moved to an active list and to an inactive one, and pgrefill, the pages the
 scans of the active lists looked at; pgsteal_direct, the frames reclaim has
 taken back from the caches and the drivers for the processes that needed
@@ -617,14 +618,20 @@ or
 .Ql checking: off:
 and the pool whose filling stopped the checker.
 .It Pa /proc/swaps
-Linux's header line and no line under it, since the kernel swaps nothing
-and has no
-.Xr swapon 2 ,
-which answers
-.Er ENOSYS ;
+Linux's header line and a line for each swap area that
+.Xr swapon 2
+added, in its columns: the path, with a space, tab, newline or backslash
+written as a backslash and three octal digits, the type,
+.Ql partition
+or
+.Ql file ,
+the size and the use in kibibytes, the header's page left out, and the
+priority.
 util-linux's
 .Xr swapon 8
-lists the areas from it.
+and BusyBox's
+.Ql swapon -s
+list the areas from it.
 .It Pa /proc/slabinfo
 Linux's version 2.1 header and one line for each size class of the kernel
 heap, kmalloc-16 to kmalloc-2048 by doubling, as procps-ng's
@@ -835,9 +842,8 @@ exec and private mappings read, kept while memory is free.
 is free memory plus both caches and
 .Li KReclaimable .
 .Li SwapCached
-is
-.Ql 0 kB ,
-since nothing is swapped.
+is the memory of the swap cache: pages that a swap slot also holds or is
+about to hold.
 .Li Active ,
 .Li Inactive ,
 .Li Active(anon) ,
@@ -880,8 +886,9 @@ pages only once the memory above it is gone, as Linux's low memory is.
 .Li SwapTotal
 and
 .Li SwapFree
-are both
-.Ql 0 kB .
+are the size and the free room of the swap areas that take pages, as
+.Pa /proc/swaps
+lists them.
 .Li CommitLimit
 is the most memory that may be committed under
 .Pa vm/overcommit_memory
@@ -1571,10 +1578,12 @@ a new one at each read;
 counts them, which a write sets for the next mapping; a process already
 past a value written keeps what it has;
 .Pa vm/swappiness ,
-60, Linux's default, which nothing here acts on, there being no swap;
+60, from 0 to 200, the share of each reclaim, in two-hundredths, that the
+anonymous page lists are asked for while a swap area takes pages, the file
+lists being asked for the rest;
 .Pa vm/overcommit_memory ,
 0, the policy that commits memory, from 0 to 2: 0 refuses a single
-request for more memory than the machine has, 1 grants every request, and
+request for more memory than the machine and its swap have, 1 grants every request, and
 2 refuses a request that would take
 .Li Committed_AS
 to
@@ -1591,10 +1600,12 @@ or
 .Dv SHM_NORESERVE ;
 .Pa vm/overcommit_ratio ,
 50, the per cent of memory that makes
-.Li CommitLimit ,
+.Li CommitLimit
+with the swap areas' size,
 any int, and
 .Pa vm/overcommit_kbytes ,
-0, the limit in kibibytes, which counts in place of the ratio when not 0:
+0, the limit in kibibytes, which counts in place of the ratio's share of
+memory when not 0:
 a write of either sets the other to 0, as on Linux;
 .Pa vm/admin_reserve_kbytes
 and
@@ -2801,9 +2812,9 @@ A thread that has ended is
 .Er ESRCH .
 .It Pa /proc/PID/oom_score
 The score by which the kernel chooses a process to end when memory runs
-out, from 0 to 2000, in decimal and a newline, as Linux 6.12 counts it
-with no swap: the badness is the pages the process has resident and the
-frames of its page tables, plus its
+out, from 0 to 2000, in decimal and a newline, as Linux 6.12 counts it:
+the badness is the pages the process has resident, its pages in swap and
+the frames of its page tables, plus its
 .Pa oom_score_adj
 times a thousandth of the frames the kernel manages, and the score is two
 thirds of 1000 plus the badness in thousandths of those frames.
@@ -3131,8 +3142,9 @@ with no such page out of a core.
 The frame keeps this classification across fork and copy-on-write,
 independently of the page-table dirty bit.
 The kernel does not count the processes that map a page, so Pss is Rss.
-Swap and SwapPss read 0, and Locked is Rss for a locked region and 0
-for another.
+Swap is the region's pages in swap, and SwapPss the same, since the
+kernel does not count the processes that name a slot; Locked is Rss for a
+locked region and 0 for another.
 BusyBox's
 .Xr pmap 1
 and smemcap read it.

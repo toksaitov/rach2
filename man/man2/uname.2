@@ -106,9 +106,16 @@ Seconds since boot.
 .It Va procs
 The number of process records, including unreaped children.
 .It Va totalram , freeram
-Total managed and free physical RAM, from the frame counts, in bytes.
+Total managed and free physical RAM, from the frame counts, in units of
+.Va mem_unit .
+.It Va totalswap , freeswap
+The size and the free room of the swap areas that take pages, in units of
+.Va mem_unit ;
+see
+.Xr swapon 2 .
 .It Va mem_unit
-1.
+1, so that the sizes are in bytes, when the RAM and the swap together fit
+an unsigned long, and the page size, 4096, when they do not, as on Linux.
 .It Va loads
 The load averages over one, five and fifteen minutes, with 16 bits of
 fraction, as
@@ -119,8 +126,10 @@ reports them; see
 The pages the buffer cache holds, in bytes, which
 .Pa /proc/meminfo
 gives as
-.Li Buffers .
-.It Va sharedram , totalswap , freeswap , totalhigh , freehigh
+.Li Buffers ,
+in units of
+.Va mem_unit .
+.It Va sharedram , totalhigh , freehigh
 Zero.
 .El
 .Pp
