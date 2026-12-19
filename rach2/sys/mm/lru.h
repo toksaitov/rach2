@@ -151,8 +151,9 @@ int lru_refault_recent(uint32_t a, uint32_t b);
 
 /**
  * Age the lists and reclaim up to `want` frames from their inactive tails,
- * looking at no more than `scan` pages, as Linux's shrink_lruvec does at
- * one priority: the file lists, and the anonymous ones once
+ * looking at no more than `scan` pages, half of them on each kind's lists
+ * while both are scanned, as Linux's shrink_lruvec does at one priority:
+ * the file lists, and the anonymous ones once
  * `lru_set_anon_reclaim` gave a reclaimer, which first ask the file lists
  * for the share of `want` that vm.swappiness leaves them, 200 less
  * swappiness of 200, and the anonymous lists for the rest and what the file
