@@ -4,7 +4,9 @@
  * ones least used.
  *
  * A frame joins a list when a user entry first maps it and leaves when the
- * last one goes (rmap.h): a swap-backed frame, anonymous memory, a private
+ * last one goes (rmap.h), but for a page of a file in memory that may go to
+ * swap, which is on a list while its file holds it (`lru_hold`): a
+ * swap-backed frame, anonymous memory, a private
  * copy or a page of a file in memory, joins the inactive anonymous list,
  * and a page of a file on a disk the inactive file list, as Linux 6.12
  * adds a new folio to its inactive list. A frame that becomes a private copy
@@ -87,6 +89,24 @@ void lru_add(uintptr_t phys, int list);
 
 /** Take the frame at `phys` off its list. Any context. */
 void lru_del(uintptr_t phys);
+
+/** Keep the frame at `phys`, a page of a file in memory that may go to
+ * swap (shmem.h), on the anonymous lists whether or not an entry maps it,
+ * as Linux keeps every shmem folio on its lists: it joins the inactive
+ * anonymous list now if it is on none, and stays when its last entry goes,
+ * until `lru_unhold`. Any context. */
+void lru_hold(uintptr_t phys);
+
+/** Let the frame at `phys` go off the lists with its last entry again, at
+ * once when none maps it now. Any context but under a chain lock of the
+ * reverse map. */
+void lru_unhold(uintptr_t phys);
+
+/** Count a read or a write of the page at `phys` through a call, as
+ * Linux's folio_mark_accessed: a page on an inactive list that was marked
+ * referenced moves to the active list, any other on a list is marked. Any
+ * context. */
+void lru_mark_accessed(uintptr_t phys);
 
 /** Move the frame at `phys`, which has just become a private copy where it
  * stands (`frame_make_anon`), from a file list to the anonymous list of

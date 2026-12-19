@@ -22,15 +22,18 @@
  * the page is swap-backed, which the anonymous lists set and the file
  * lists clear, so that a page on the unevictable list or a scan's goes
  * back to a list of its kind; Linux's PG_workingset, set when the page
- * joins an active list and kept until it leaves the lists; and, on a frame
- * on no list, that it joins an active list with its first entry, since its
- * page came back soon after an eviction (`lru_refault`). */
+ * joins an active list and kept until it leaves the lists; on a frame on
+ * no list, that it joins an active list with its first entry, since its
+ * page came back soon after an eviction (`lru_refault`); and that a file
+ * in memory holds it, so that it stays on its list when its last entry
+ * goes (`lru_hold`). */
 #define LRU_LIST_MASK  0x07u
 #define LRU_TAKEN      0x07u
 #define LRU_REFERENCED 0x08u
 #define LRU_ANON       0x10u
 #define LRU_WORKINGSET 0x20u
 #define LRU_ACTIVATE   0x40u
+#define LRU_HELD       0x80u
 
 /* The pages a scan looks at, at the least, as Linux's SWAP_CLUSTER_MAX. */
 #define LRU_BATCH 32u
@@ -229,7 +232,7 @@ void lru_add(uintptr_t phys, int list)
     if ((_state[f] & LRU_LIST_MASK) == 0) {
         int active = (_state[f] & LRU_ACTIVATE) != 0;
 
-        _state[f] &= (uint8_t)LRU_WORKINGSET;
+        _state[f] &= (uint8_t)(LRU_WORKINGSET | LRU_HELD);
         if (list == RMAP_ANON) {
             link_head(f, active ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON);
         } else {
@@ -248,12 +251,70 @@ void lru_del(uintptr_t phys)
         return;
     }
     flags = spin_lock_irqsave(&lru_lock);
+    _events.unmapped++;
+    if (_state[f] & LRU_HELD) {
+        spin_unlock_irqrestore(&lru_lock, flags); /* a file in memory keeps it listed */
+        return;
+    }
     l = list_of(f);
     if (l >= 0) {
         unlink(f, l);
     }
     _state[f] = 0; /* a scan's frame too: its put back finds it gone */
-    _events.unmapped++;
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+void lru_hold(uintptr_t phys)
+{
+    uint32_t f = frame_of(phys), flags;
+
+    if (!f) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    _state[f] |= LRU_HELD;
+    if ((_state[f] & LRU_LIST_MASK) == 0) {
+        int active = (_state[f] & LRU_ACTIVATE) != 0;
+
+        _state[f] &= (uint8_t)(LRU_WORKINGSET | LRU_HELD);
+        link_head(f, active ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON);
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+void lru_unhold(uintptr_t phys)
+{
+    uint32_t f = frame_of(phys), flags;
+
+    if (!f) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    _state[f] &= (uint8_t)~LRU_HELD;
+    spin_unlock_irqrestore(&lru_lock, flags);
+    if (rmap_mapcount(phys) == 0) {
+        lru_del(phys);
+    }
+}
+
+void lru_mark_accessed(uintptr_t phys)
+{
+    uint32_t f = frame_of(phys), flags;
+    int l;
+
+    if (!f) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    l = list_of(f);
+    if ((l == LRU_INACTIVE_ANON || l == LRU_INACTIVE_FILE) && (_state[f] & LRU_REFERENCED)) {
+        unlink(f, l);
+        _state[f] &= (uint8_t)~LRU_REFERENCED;
+        link_head(f, l == LRU_INACTIVE_ANON ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE);
+        _events.activate++;
+    } else if (l >= 0) {
+        _state[f] |= LRU_REFERENCED;
+    }
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
@@ -460,7 +521,7 @@ static uint32_t take_tail(int l, int *referenced)
     if (f) {
         unlink(f, l);
         *referenced = (_state[f] & LRU_REFERENCED) != 0;
-        _state[f] = (uint8_t)(LRU_TAKEN | (_state[f] & (LRU_ANON | LRU_WORKINGSET)));
+        _state[f] = (uint8_t)(LRU_TAKEN | (_state[f] & (LRU_ANON | LRU_WORKINGSET | LRU_HELD)));
     }
     spin_unlock_irqrestore(&lru_lock, flags);
     return f;
@@ -488,7 +549,7 @@ static void put_back(uint32_t f, int to, int referenced)
         } else {
             l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
         }
-        _state[f] &= (uint8_t)(LRU_ANON | LRU_WORKINGSET);
+        _state[f] &= (uint8_t)(LRU_ANON | LRU_WORKINGSET | LRU_HELD);
         link_head(f, l);
         if (referenced) {
             _state[f] |= LRU_REFERENCED;

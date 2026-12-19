@@ -7,15 +7,42 @@
 
 #include "filemap.h"
 #include "kheap.h"
+#include "lru.h"
 #include "mm.h"
 #include "paging.h"
+#include "rmap.h"
+#include "swap.h"
+#include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
+#include "../proc/wait_queue.h"
 
 /* The most pages a file in memory has, SHMEM_MAX_SIZE of them. */
 #define SHMEM_MAX_PAGES ((uint32_t)(SHMEM_MAX_SIZE / PAGE_SIZE))
+
+/* Whether the table's entry `v` names a slot of swap, its swap entry
+ * (`swap_pte`), and not a frame, whose low bits are 0. */
+#define IS_SWAP(v) (((pte_t)(v) & PTE_SWAPMARK) != 0)
+
+/* The tables that are `swap`, under the big lock. */
+static struct shmem *_swappable;
+
+/* The table and the page of each frame such a table holds, by frame number,
+ * from the first swapon (`shmem_swap_setup`); NULL before. Under the big
+ * lock. */
+static struct shmem **_owner;
+static uint32_t *_owner_page;
+static size_t _owner_frames;
+
+/* Their frames and their entries in swap, /proc/meminfo's Shmem. */
+static size_t _resident, _swapped;
+
+/* A free waits here for swapoff's hold (`unuse`). */
+static wait_queue_t _unuse_wq;
+static uint32_t _unuse_pass;
 
 /** Make the directory reach leaf `n - 1`; 0, or -ENOSPC. The length doubles
  * from 4; the largest file's directory has 4194304 entries, 16 MiB on i686
@@ -66,6 +93,66 @@ static uintptr_t *slot(struct shmem *sh, uint32_t i, int make)
         }
     }
     return &sh->leaves[leaf][i % SHMEM_LEAF];
+}
+
+void shmem_set_swap(struct shmem *sh, int on)
+{
+    if (!on == !sh->swap) {
+        return;
+    }
+    if (on) {
+        sh->swap_prev = NULL;
+        sh->swap_next = _swappable;
+        if (_swappable) {
+            _swappable->swap_prev = sh;
+        }
+        _swappable = sh;
+        sh->swap = 1;
+        return;
+    }
+    if (sh->swap_prev) {
+        sh->swap_prev->swap_next = sh->swap_next;
+    } else {
+        _swappable = sh->swap_next;
+    }
+    if (sh->swap_next) {
+        sh->swap_next->swap_prev = sh->swap_prev;
+    }
+    sh->swap_prev = sh->swap_next = NULL;
+    sh->swap = 0;
+}
+
+/** Count the frame `phys`, which the table of `sh` has just taken as page
+ * `i`, and, once swap is set up, record its owner and keep it on the page
+ * lists while nothing maps it. */
+static void own(struct shmem *sh, uint32_t i, uintptr_t phys)
+{
+    size_t f = phys / PAGE_SIZE;
+
+    if (!sh->swap) {
+        return;
+    }
+    _resident++;
+    if (_owner && f < _owner_frames) {
+        _owner[f] = sh;
+        _owner_page[f] = i;
+        lru_hold(phys);
+    }
+}
+
+/** Undo `own` for the frame `phys`, which the table of `sh` lets go. */
+static void disown(struct shmem *sh, uintptr_t phys)
+{
+    size_t f = phys / PAGE_SIZE;
+
+    if (!sh->swap) {
+        return;
+    }
+    _resident--;
+    if (_owner && f < _owner_frames && _owner[f] == sh) {
+        _owner[f] = NULL;
+        lru_unhold(phys);
+    }
 }
 
 int shmem_quota_full(const struct shmem *sh)
@@ -120,8 +207,9 @@ static int take_page(struct shmem *sh)
     return 1;
 }
 
-/** Count a frame the table gives back. */
-static void give_page(struct shmem *sh)
+/** Count a page the table gives back: a frame, or with `swapped` an entry
+ * that named a slot of swap. */
+static void give_entry(struct shmem *sh, int swapped)
 {
     if (sh->quota) {
         sh->quota->used--;
@@ -130,32 +218,145 @@ static void give_page(struct shmem *sh)
         sh->commit--;
         vm_commit_add(-1);
     }
-    sh->held--;
+    if (swapped) {
+        sh->swapped--;
+        _swapped--;
+    } else {
+        sh->held--;
+    }
 }
 
-/** The frame of page `i`, made and zeroed when there is none; 0 when none
- * can be had, the quota has no room, or `i` is past the pages a file in
- * memory may have: a mapping asks for its page by an offset the caller
- * chose. */
-static uintptr_t page_at(struct shmem *sh, uint32_t i)
+/** Count a frame the table gives back. */
+static void give_page(struct shmem *sh)
 {
-    uintptr_t *e = slot(sh, i, 1);
-    uintptr_t phys;
+    give_entry(sh, 0);
+}
 
-    if (!e || *e != 0 || !take_page(sh)) {
-        return e ? *e : 0;
-    }
-    phys = alloc_user_frame();
-    if (phys != 0 && paging_zero_frame(phys) != 0) {
-        free_frame(phys);
-        phys = 0;
-    }
-    if (phys == 0) {
-        give_page(sh);
+/** Give back the slot of swap the entry `*e` of `sh` names, which goes. */
+static void drop_swap(struct shmem *sh, uintptr_t *e)
+{
+    swap_entry_free((pte_t)*e);
+    *e = 0;
+    give_entry(sh, 1);
+}
+
+/**
+ * Bring page `i` of `sh` back from swap when its entry names a slot: from
+ * the swap cache, or read from the slot into a new frame, which sleeps and
+ * lets the big lock go, after which the entry is looked up again. 1 when
+ * this call read the page from its slot, 0 when the entry names no slot
+ * now, whoever brought the page back or freed it; -ENOMEM when no frame
+ * could be had, -EIO when the slot could not be read. The caller holds the
+ * big lock and looks the entry up again after.
+ */
+static int swap_in(struct shmem *sh, uint32_t i)
+{
+    uintptr_t *e = slot(sh, i, 0);
+    uintptr_t v, phys = 0;
+    swap_slot_t s;
+    int rc, major = 0;
+
+    if (!e || !IS_SWAP(*e)) {
         return 0;
     }
-    *e = phys;
-    return phys;
+    v = *e;
+    s = swap_slot_of((pte_t)v);
+    if (s == 0) {
+        klog(KLOG_ERR, "shmem", "swap: a bad entry 0x%lx at page %u", (unsigned long)v,
+             (unsigned)i);
+        return -EIO;
+    }
+    rc = swap_cache_get(s, &phys);
+    if (rc < 0) {
+        swap_wait_read(s);
+        return 0;
+    }
+    if (rc == 0) {
+        phys = alloc_user_frame();
+        if (phys == 0) {
+            return -ENOMEM;
+        }
+        rc = swap_read(s, phys);
+        if (rc == -EEXIST || rc == -ENOENT) {
+            free_frame(phys);
+            return 0;
+        }
+        if (rc != 0) {
+            free_frame(phys);
+            return -EIO;
+        }
+        major = 1;
+    }
+    e = slot(sh, i, 0);
+    if (!e || *e != v) {
+        frame_unref(phys);
+        swap_unmapped(phys); /* the cache's frame, for the writer to let go */
+        return 0;
+    }
+    *e = phys; /* the table takes the caller's reference */
+    sh->swapped--;
+    _swapped--;
+    sh->held++;
+    own(sh, i, phys);
+    (void)swap_take(s, phys);
+    return major;
+}
+
+/** The frame of page `i`, made and zeroed when there is none and read back
+ * when it is in swap (`swap_in`), with `*major` set when it was read from
+ * its slot; 0 with `*err` -ENOSPC when the quota or the table has no room
+ * or `i` is past the pages a file in memory may have, since a mapping asks
+ * for its page by an offset the caller chose, -ENOMEM when no frame can be
+ * had, or -EIO. An allocation may sleep, so the entry is looked up again
+ * after one. */
+static uintptr_t page_at(struct shmem *sh, uint32_t i, int *err, int *major)
+{
+    uintptr_t *e;
+    uintptr_t phys;
+    int rc;
+
+    for (;;) {
+        e = slot(sh, i, 1);
+        if (!e) {
+            *err = -ENOSPC;
+            return 0;
+        }
+        if (IS_SWAP(*e)) {
+            rc = swap_in(sh, i);
+            if (rc < 0) {
+                *err = rc;
+                return 0;
+            }
+            *major |= rc;
+            continue;
+        }
+        if (*e != 0) {
+            return *e;
+        }
+        if (!take_page(sh)) {
+            *err = -ENOSPC;
+            return 0;
+        }
+        phys = alloc_user_frame();
+        if (phys != 0 && paging_zero_frame(phys) != 0) {
+            free_frame(phys);
+            phys = 0;
+        }
+        if (phys == 0) {
+            give_page(sh);
+            *err = -ENOMEM;
+            return 0;
+        }
+        e = slot(sh, i, 1);
+        if (!e || *e != 0) {
+            free_frame(phys); /* another took the page, or the table, meanwhile */
+            give_page(sh);
+            continue;
+        }
+        *e = phys;
+        own(sh, i, phys);
+        return phys;
+    }
 }
 
 int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off)
@@ -174,17 +375,42 @@ int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off)
         uint32_t in = (uint32_t)((off + done) % PAGE_SIZE);
         uint32_t take = PAGE_SIZE - in;
 
+        uintptr_t *e = slot(sh, i, 0);
+        uintptr_t phys;
+
         if (take > count - done) {
             take = count - done;
         }
-        if (shmem_resident(sh, i)) {
-            uint8_t *page = kmap_temp(shmem_resident(sh, i));
+        if (e && IS_SWAP(*e)) {
+            int rc = swap_in(sh, i);
 
+            if (rc < 0) {
+                return done ? (int32_t)done : rc;
+            }
+            if (off + done >= sh->size) {
+                break; /* cut while the page was read */
+            }
+            if (count - done > sh->size - off - done) {
+                count = (uint32_t)(sh->size - off);
+            }
+            continue;
+        }
+        phys = e ? *e : 0;
+        if (phys) {
+            uint8_t *page;
+
+            frame_ref(phys); /* kept from reclaim across a fault on `buf` */
+            page = kmap_temp(phys);
             if (!page) {
+                frame_unref(phys);
                 return done ? (int32_t)done : -EIO;
             }
             k_memcpy(out + done, page + in, take);
             kunmap_temp(page);
+            if (sh->swap) {
+                lru_mark_accessed(phys);
+            }
+            frame_unref(phys);
         } else {
             k_memset(out + done, 0, take);
         }
@@ -197,6 +423,7 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
 {
     const uint8_t *in = (const uint8_t *)buf;
     uint32_t done = 0;
+    int err = -ENOSPC, major = 0;
 
     if (off >= SHMEM_MAX_SIZE || count > SHMEM_MAX_SIZE - off) {
         return -EFBIG;
@@ -205,24 +432,37 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
         uint32_t i = (uint32_t)((off + done) / PAGE_SIZE);
         uint32_t at = (uint32_t)((off + done) % PAGE_SIZE);
         uint32_t take = PAGE_SIZE - at;
-        uintptr_t phys = page_at(sh, i);
+        uintptr_t phys = page_at(sh, i, &err, &major);
         uint8_t *page;
 
         if (take > count - done) {
             take = count - done;
         }
-        page = phys ? kmap_temp(phys) : NULL;
+        if (!phys) {
+            break;
+        }
+        frame_ref(phys); /* kept from reclaim across a fault on `buf` */
+        page = kmap_temp(phys);
         if (!page) {
+            frame_unref(phys);
+            err = -ENOSPC;
             break;
         }
         k_memcpy(page + at, in + done, take);
         kunmap_temp(page);
+        if (sh->swap) {
+            lru_mark_accessed(phys);
+        }
+        frame_unref(phys);
         done += take;
         if (off + done > sh->size) {
             sh->size = off + done;
         }
     }
-    return done || count == 0 ? (int32_t)done : -ENOSPC;
+    if (done || count == 0) {
+        return (int32_t)done;
+    }
+    return err == -EIO ? -EIO : -ENOSPC;
 }
 
 /**
@@ -251,7 +491,10 @@ static void cut_pages(struct shmem *sh, uint32_t keep, int give_way)
         }
         work += SHMEM_LEAF;
         for (i = leaf == keep / SHMEM_LEAF ? keep % SHMEM_LEAF : 0; i < SHMEM_LEAF; i++) {
-            if (frames[i]) {
+            if (frames[i] && IS_SWAP(frames[i])) {
+                drop_swap(sh, &frames[i]);
+            } else if (frames[i]) {
+                disown(sh, frames[i]);
                 free_frame(frames[i]);
                 frames[i] = 0;
                 give_page(sh);
@@ -264,10 +507,11 @@ static void cut_pages(struct shmem *sh, uint32_t keep, int give_way)
     }
 }
 
-/** Whether the table holds a page from page `first` on. A shared mapping
- * maps only the table's frames, so a truncation that frees none, as a growth
- * of the file does unless a read-around from the disk put a page past its
- * end, need not walk every process's regions (`filemap_shmem_cut`). */
+/** Whether the table holds a frame from page `first` on. A shared mapping
+ * maps only the table's frames, never a page in swap, so a truncation that
+ * frees none, as a growth of the file does unless a read-around from the
+ * disk put a page past its end, need not walk every process's regions
+ * (`filemap_shmem_cut`). */
 static int holds_from(const struct shmem *sh, uint32_t first)
 {
     uint32_t i, leaf;
@@ -279,7 +523,7 @@ static int holds_from(const struct shmem *sh, uint32_t first)
             continue;
         }
         for (i = leaf == first / SHMEM_LEAF ? first % SHMEM_LEAF : 0; i < SHMEM_LEAF; i++) {
-            if (frames[i]) {
+            if (frames[i] && !IS_SWAP(frames[i])) {
                 return 1;
             }
         }
@@ -300,6 +544,13 @@ int shmem_truncate(struct shmem *sh, uint64_t size)
         filemap_shmem_cut(sh, keep);
     }
     cut_pages(sh, keep, 0);
+    if (size % PAGE_SIZE) {
+        uintptr_t *e;
+
+        /* The tail is zeroed in the frame, so a page in swap comes back. */
+        while ((e = slot(sh, keep - 1u, 0)) != NULL && IS_SWAP(*e) && swap_in(sh, keep - 1u) >= 0) {
+        }
+    }
     last = keep ? shmem_resident(sh, keep - 1u) : 0;
     if (size % PAGE_SIZE && last) {
         uint32_t flags;
@@ -312,24 +563,35 @@ int shmem_truncate(struct shmem *sh, uint64_t size)
     return 0;
 }
 
+int shmem_get_page(struct shmem *sh, uint32_t pgoff, uintptr_t *phys)
+{
+    int err = -ENOSPC, major = 0;
+
+    *phys = page_at(sh, pgoff, &err, &major);
+    if (!*phys) {
+        return err;
+    }
+    frame_ref(*phys);
+    return major;
+}
+
 uintptr_t shmem_map_page(struct shmem *sh, uint32_t pgoff)
 {
-    uintptr_t phys = page_at(sh, pgoff);
+    uintptr_t phys;
 
-    if (phys) {
-        frame_ref(phys);
-    }
-    return phys;
+    return shmem_get_page(sh, pgoff, &phys) >= 0 ? phys : 0;
 }
 
 uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
 {
     uint32_t leaf = pgoff / SHMEM_LEAF;
+    uintptr_t v;
 
     if (leaf >= sh->nleaves || !sh->leaves[leaf]) {
         return 0;
     }
-    return sh->leaves[leaf][pgoff % SHMEM_LEAF];
+    v = sh->leaves[leaf][pgoff % SHMEM_LEAF];
+    return IS_SWAP(v) ? 0 : v;
 }
 
 int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
@@ -339,7 +601,9 @@ int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
     return pgoff < SHMEM_MAX_PAGES && leaf < sh->nleaves && sh->leaves[leaf] != NULL;
 }
 
-uint64_t shmem_count(const struct shmem *sh, uint32_t first, uint32_t last)
+/** Count the entries of [first, last] that hold a frame, or with `swapped`
+ * those that name a slot of swap, as `shmem_count` says. */
+static uint64_t count_range(const struct shmem *sh, uint32_t first, uint32_t last, int swapped)
 {
     uint32_t leaf = first / SHMEM_LEAF;
     uint32_t end = last / SHMEM_LEAF;
@@ -354,7 +618,7 @@ uint64_t shmem_count(const struct shmem *sh, uint32_t first, uint32_t last)
 
         if (frames) {
             for (i = from; i <= to; i++) {
-                count += frames[i] != 0;
+                count += frames[i] != 0 && !IS_SWAP(frames[i]) == !swapped;
             }
             work += SHMEM_LEAF;
         } else {
@@ -368,6 +632,16 @@ uint64_t shmem_count(const struct shmem *sh, uint32_t first, uint32_t last)
     return count;
 }
 
+uint64_t shmem_count(const struct shmem *sh, uint32_t first, uint32_t last)
+{
+    return count_range(sh, first, last, 0);
+}
+
+uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last)
+{
+    return sh->swapped ? count_range(sh, first, last, 1) : 0;
+}
+
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     uintptr_t *e = slot(sh, pgoff, 1);
@@ -375,6 +649,9 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     if (!e) {
         free_frame(phys);
         return 0;
+    }
+    if (*e && IS_SWAP(*e)) {
+        drop_swap(sh, e); /* the caller's frame is the page now */
     }
     if (*e) {
         free_frame(phys);
@@ -388,6 +665,7 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
             vm_commit_add(1);
         }
         *e = phys;
+        own(sh, pgoff, phys);
     }
     frame_ref(*e);
     return *e;
@@ -401,6 +679,7 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
         return 0;
     }
     *e = 0;
+    disown(sh, phys);
     give_page(sh);
     return 1;
 }
@@ -414,8 +693,10 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
     }
     last = (uint32_t)((off + len - 1u) >> 12);
     for (i = (uint32_t)(off >> 12); i <= last; i++) {
-        if (page_at(sh, i) == 0) {
-            return -ENOSPC;
+        int err = -ENOSPC, major = 0;
+
+        if (page_at(sh, i, &err, &major) == 0) {
+            return err == -EIO ? -EIO : -ENOSPC;
         }
     }
     return 0;
@@ -441,7 +722,18 @@ void shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
         if (!*e) {
             continue;
         }
+        if (IS_SWAP(*e) && from == 0 && to == PAGE_SIZE) {
+            drop_swap(sh, e); /* no entry maps a page in swap */
+            continue;
+        }
+        if (IS_SWAP(*e)) {
+            if (swap_in(sh, (uint32_t)i) >= 0) {
+                i--; /* zero it in its frame; the table may have moved */
+            }
+            continue;
+        }
         if (from == 0 && to == PAGE_SIZE && sh->maps == 0) {
+            disown(sh, *e);
             free_frame(*e);
             *e = 0;
             give_page(sh);
@@ -453,8 +745,16 @@ void shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
     }
 }
 
+/** The condition of the wait of `free_all`: no swapoff reads `arg`. */
+static int unuse_done(void *arg)
+{
+    return ((const struct shmem *)arg)->unuse == 0;
+}
+
 /** Free what `shmem_free` frees, the pages with or without giving way, as
- * `shmem_truncate` to 0 frees them. */
+ * `shmem_truncate` to 0 frees them; a free that gives way first waits for
+ * a swapoff that reads the table, which holds it meanwhile, and the table
+ * leaves the list of those that are `swap`. */
 static void free_all(struct shmem *sh, int give_way)
 {
     struct shmem_policy *n;
@@ -463,6 +763,10 @@ static void free_all(struct shmem *sh, int give_way)
         filemap_shmem_cut(sh, 0);
     }
     cut_pages(sh, 0, give_way);
+    if (sh->unuse && give_way) {
+        (void)wq_wait_event_nointr(&_unuse_wq, unuse_done, sh);
+    }
+    shmem_set_swap(sh, 0);
     sh->size = 0;
     kfree(sh->leaves);
     sh->leaves = NULL;
@@ -484,4 +788,185 @@ void shmem_free(struct shmem *sh)
 void shmem_free_yielding(struct shmem *sh)
 {
     free_all(sh, 1);
+}
+
+int shmem_reclaim(uintptr_t phys, int *freed)
+{
+    size_t f = phys / PAGE_SIZE;
+    struct shmem *sh;
+    uintptr_t *e;
+    swap_slot_t s;
+    uint32_t i;
+    int rc;
+
+    *freed = 0;
+    if (!_owner || f >= _owner_frames || (sh = _owner[f]) == NULL) {
+        return RMAP_KEEP; /* a driver's page: no table that is `swap` holds it */
+    }
+    i = _owner_page[f];
+    e = slot(sh, i, 0);
+    if (!e || *e != phys) {
+        return RMAP_KEEP;
+    }
+    if (sh->locked) {
+        return RMAP_LOCKED;
+    }
+    /* Only the table and the entries may hold it: a device's pin, a
+     * driver's mapping or a copy under way keeps it. */
+    if (frame_pinned(phys) || paging_frame_refs(phys) != 1u + rmap_mapcount(phys)) {
+        return RMAP_KEEP;
+    }
+    rc = swap_cache_add(phys, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    /* The table's entry names the slot before the last mapping goes, at
+     * which the writer may take the frame. */
+    if (swap_slot_use(s) != 0) {
+        (void)swap_cache_exclusive(phys);
+        return RMAP_KEEP;
+    }
+    rc = rmap_unmap_as(phys, paging_take_shmem, NULL, NULL);
+    if (rc != RMAP_UNMAPPED) {
+        swap_slot_unuse(s);
+        (void)swap_cache_exclusive(phys);
+        return rc;
+    }
+    *e = (uintptr_t)swap_pte(s);
+    sh->held--;
+    sh->swapped++;
+    _swapped++;
+    disown(sh, phys);
+    frame_unref(phys); /* the table's; the cache keeps its own until the write */
+    swap_unmapped(phys);
+    return RMAP_UNMAPPED;
+}
+
+int shmem_swap_setup(size_t frames)
+{
+    uint32_t owner_pages =
+        (uint32_t)((frames * sizeof(struct shmem *) + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint32_t page_pages = (uint32_t)((frames * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    struct shmem **owner;
+    uint32_t *page;
+    struct shmem *sh;
+    uint32_t leaf, i;
+    int big;
+
+    if (_owner) {
+        return 0;
+    }
+    owner = kalloc_pages(owner_pages, NULL);
+    page = kalloc_pages(page_pages, NULL);
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
+    if (!owner || !page || _owner) {
+        if (owner) {
+            kfree_pages(owner, owner_pages);
+        }
+        if (page) {
+            kfree_pages(page, page_pages);
+        }
+        if (big) {
+            bkl_exit();
+        }
+        if (_owner) {
+            return 0; /* another swapon made them meanwhile */
+        }
+        klog(KLOG_ERR, "shmem", "swap: off: no room in the heap for %lu frames",
+             (unsigned long)frames);
+        return -ENOMEM;
+    }
+    k_memset(owner, 0, frames * sizeof(*owner));
+    k_memset(page, 0, frames * sizeof(*page));
+    wait_queue_init_named(&_unuse_wq, "shmem_unuse_wq");
+    _owner_page = page;
+    _owner_frames = frames;
+    _owner = owner;
+    for (sh = _swappable; sh; sh = sh->swap_next) {
+        for (leaf = 0; leaf < sh->nleaves; leaf++) {
+            const uintptr_t *frames_of = sh->leaves[leaf];
+
+            for (i = 0; frames_of && i < SHMEM_LEAF; i++) {
+                uintptr_t v = frames_of[i];
+
+                if (v && !IS_SWAP(v) && v / PAGE_SIZE < frames) {
+                    owner[v / PAGE_SIZE] = sh;
+                    page[v / PAGE_SIZE] = leaf * SHMEM_LEAF + i;
+                    lru_hold(v);
+                }
+            }
+        }
+    }
+    if (big) {
+        bkl_exit();
+    }
+    return 0;
+}
+
+/** Read back the pages of `sh` whose slots are on the area `area`; `sh` is
+ * held (`unuse`). 0, -EINTR, -ENOMEM or -EIO. */
+static int unuse_table(struct shmem *sh, int area)
+{
+    uint32_t leaf, i;
+    int rc;
+
+    for (leaf = 0; leaf < sh->nleaves && sh->swapped; leaf++) {
+        for (i = 0; sh->leaves[leaf] && i < SHMEM_LEAF; i++) {
+            uintptr_t v = sh->leaves[leaf][i];
+
+            if (!v || !IS_SWAP(v) || SWAP_AREA_OF(swap_slot_of((pte_t)v)) != area) {
+                continue;
+            }
+            if (signal_pending()) {
+                return -EINTR;
+            }
+            rc = swap_in(sh, leaf * SHMEM_LEAF + i);
+            if (rc < 0) {
+                return rc;
+            }
+            /* It slept: the directory may have moved and the leaf gone. */
+            if (leaf >= sh->nleaves) {
+                return 0;
+            }
+            i--;
+        }
+    }
+    return 0;
+}
+
+int shmem_swap_unuse(int area)
+{
+    struct shmem *sh;
+    int rc = 0;
+
+    bkl_enter();
+    _unuse_pass = _unuse_pass == 0xFFFFFFFFu ? 1u : _unuse_pass + 1u;
+    for (sh = _swappable; sh && rc == 0;) {
+        struct shmem *next;
+
+        if (sh->swapped == 0 || sh->unuse_mark == _unuse_pass) {
+            sh = sh->swap_next;
+            continue;
+        }
+        sh->unuse_mark = _unuse_pass;
+        sh->unuse++;
+        rc = unuse_table(sh, area);
+        /* Held, it stayed on the list, whose next is current. */
+        next = sh->swap_next;
+        if (--sh->unuse == 0) {
+            wq_wake_all(&_unuse_wq);
+        }
+        sh = next;
+    }
+    bkl_exit();
+    return rc;
+}
+
+void shmem_counts(struct shmem_counts *c)
+{
+    c->resident = _resident;
+    c->swapped = _swapped;
 }

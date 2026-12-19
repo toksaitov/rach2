@@ -12,7 +12,10 @@
  * Reclaim takes a private anonymous page from the tail of the inactive
  * anonymous list (lru.h): it gives the page's frame a slot and puts it in
  * the swap cache, then replaces every entry that maps the frame with a swap
- * entry naming the slot (`paging_swap_entry`). Once no entry maps it, the
+ * entry naming the slot (`paging_swap_entry`). A page of a file in memory
+ * (shmem.h) goes the same way, but its entries are taken away and its
+ * file's table names the slot, as the one entry the slot counts
+ * (`shmem_reclaim`). Once no entry maps it, the
  * writer, a kernel thread, writes the frame to its slot, in runs of
  * neighbouring slots, and frees it. An access to a swap entry faults: the
  * fault finds the frame in the cache, or reads it from its slot into a new
@@ -167,6 +170,16 @@ int swap_take(swap_slot_t s, uintptr_t phys);
  * write may reuse it: 1 when it was in the cache and left it; 0 otherwise.
  */
 int swap_cache_exclusive(uintptr_t phys);
+
+/**
+ * Give the frame `phys`, a page of a file in memory, a free slot and put it
+ * in the swap cache, dirty, with a reference of the cache's, for
+ * `shmem_reclaim`, which counts its table's entry with `swap_slot_use` and
+ * takes it out again with `swap_cache_exclusive`: 0 with `*s` the slot;
+ * RMAP_BUSY while the frame is in the cache or the writer is behind;
+ * RMAP_KEEP when no area takes pages or has a free slot. Any context.
+ */
+int swap_cache_add(uintptr_t phys, swap_slot_t *s);
 
 /** Whether the frame `phys` is in the swap cache. Any context. */
 int swap_cache_has(uintptr_t phys);
