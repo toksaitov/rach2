@@ -162,7 +162,7 @@ static wait_queue_t throttle_wq, high_wq;
 static volatile uint32_t kswapd_progress;
 
 /* The rounds in a row, over every batch, that passed frames within
- * memory.low over and gave less than their batch wanted (`reclaim_batch`).
+ * memory.low over and gave nothing (`reclaim_batch`).
  * Under the big lock. The calling thread keeps its own round's state. */
 static uint64_t low_rounds;
 static struct mem_low_state boot_low;
@@ -552,15 +552,15 @@ static uint64_t protect_rounds(uint32_t scan)
  * One batch: rounds of the sources that pass over frames within memory.low,
  * and when they gave nothing, one that takes them, as Linux's
  * do_try_to_free_pages retries with memcg_low_reclaim only once its whole
- * pass gave too little. A round that gave nothing but passed such frames
- * over, which go to the young end, is made again until the rounds in a row
- * that gave less than their batch wanted, of this batch and those before it
- * (`low_rounds`), have looked at every entry of the file cache and the page
- * lists (`protect_rounds`), so that frames past the protected ones are found
- * first; while nothing but protected frames is left, each batch then takes
- * them after one round. A round that gives all its batch wants starts the
- * count again; one that gives less ends its batch and is counted, so that a
- * trickle of frames does not hold off the protected ones. While pages wait
+ * pass gave nothing (mm/vmscan.c, the return of nr_reclaimed before the
+ * memcg_low_skipped retry). A round that gave nothing but passed such frames
+ * over, which go to the young end, is made again until the fruitless rounds
+ * in a row, of this batch and those before it (`low_rounds`), have looked at
+ * every entry of the file cache and the page lists (`protect_rounds`), so
+ * that frames past the protected ones are found first; while nothing but
+ * protected frames is left, each batch then takes them after one round. A
+ * round that gives any frame starts the count again and ends its batch, so
+ * that protected frames go only while the rest gives nothing. While pages wait
  * for their writes to swap, whose frames go when the writes end, a
  * fruitless round ends the batch with nothing and is not counted, as
  * Linux's reclaim waits on writeback before it turns to memcg_low_reclaim;
@@ -576,15 +576,11 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
     for (;;) {
         low->passed = 0;
         got = sources_round(want, scan, can_write, written, scanned);
-        if (got >= want) {
+        if (got != 0) {
             low_rounds = 0;
             return got;
         }
         if (!low->passed) {
-            return got;
-        }
-        if (got != 0) {
-            low_rounds++;
             return got;
         }
         swap_counts(&swapped);

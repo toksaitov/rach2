@@ -647,12 +647,13 @@ static uint32_t shrink_active(int anon, uint32_t nr)
  * over, within memory.low or outside the group a reclaim is for, goes round
  * the list again with its accessed bits unread (`mem_frame_protected`), as
  * Linux leaves such a group's lists alone, and counts against `room`
- * alone, so that a batch reaches the pages past such pages. Reclaim for a
- * group keeps the group's referenced pages on the inactive list, as their
- * group's own lists in Linux would be short of inactive pages and give up
- * active ones.
+ * alone, so that a batch reaches the pages past such pages; it adds them to
+ * `*passed`. Reclaim for a group keeps the group's referenced pages on the
+ * inactive list, as their group's own lists in Linux would be short of
+ * inactive pages and give up active ones.
  */
-static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen)
+static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen,
+                                uint32_t *passed)
 {
     int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE, group = mem_reclaim_group();
     uint32_t i, judged = 0, freed = 0, activated = 0;
@@ -668,6 +669,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         }
         if (mem_frame_protected(phys)) {
             put_back(f, TO_INACTIVE, referenced);
+            (*passed)++;
             continue;
         }
         judged++;
@@ -741,16 +743,20 @@ static uint32_t budget(uint32_t n, uint32_t scan, uint32_t seen)
  * its inactive list, looking at no more than what the budget `scan` has
  * left past `*seen`, to which it adds the pages looked at: the frames
  * freed. Reclaim for a group gives half the budget to the active list and
- * always deactivates.
+ * always deactivates. Pages of groups within memory.low lie on the same
+ * lists as the rest, where Linux keeps each group's apart: when the inactive
+ * scan gave too little and passed such pages over, the active list is aged
+ * by as many pages again, as Linux would find the other groups' inactive
+ * lists short of what those pages make the shared one seem to hold.
  */
 static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *seen)
 {
     int group = mem_reclaim_group();
-    uint32_t nr = budget(group                  ? scan / 2u
+    uint32_t nr = budget(group                   ? scan / 2u
                          : want * 2u < LRU_BATCH ? LRU_BATCH
                                                  : want * 2u,
                          scan, *seen),
-             room;
+             room, passed = 0, freed;
     size_t have;
 
     if (group || inactive_low(anon)) {
@@ -759,7 +765,11 @@ static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *se
     have = list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
     room = budget(have < 0xFFFFFFFFu ? (uint32_t)have : 0xFFFFFFFFu, scan, *seen);
     nr = want * 4u < LRU_BATCH ? LRU_BATCH : want * 4u;
-    return shrink_inactive(anon, nr < room ? nr : room, room, want, seen);
+    freed = shrink_inactive(anon, nr < room ? nr : room, room, want, seen, &passed);
+    if (!group && freed < want && passed) {
+        *seen += shrink_active(anon, passed);
+    }
+    return freed;
 }
 
 uint32_t lru_shrink(uint32_t want, uint32_t scan, uint32_t *scanned)

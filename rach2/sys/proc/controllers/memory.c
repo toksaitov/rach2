@@ -503,10 +503,21 @@ static int low_protected(const struct memcg *m)
     return any;
 }
 
-/** `protected` of mem_charge_ops. */
+/** `protected` of mem_charge_ops, under `memcg_lock`, which keeps a record's
+ * group while it is read, since the file cache asks without the big lock. */
 static int mc_protected(int id)
 {
-    return id > 0 && (uint32_t)id < MEMCG_IDS && ids && low_protected(ids[id]);
+    uint32_t flags;
+    int protected;
+
+    if (id <= 0 || (uint32_t)id >= MEMCG_IDS || !ids) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&memcg_lock);
+  protected
+    = ids[id] && low_protected(ids[id]);
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    return protected;
 }
 
 /** `low_breached` of mem_charge_ops: count `low` at each protected group,
