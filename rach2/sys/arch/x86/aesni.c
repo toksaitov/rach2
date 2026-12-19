@@ -29,10 +29,12 @@
 #define ROUND(off, op) "movups " #off "(%1), %%xmm4\n\t" OP4(op)
 
 /* Rounds 1 to 13 of AES-256. */
-#define MIDDLE(op)                                                                       \
-    ROUND(16, op)                                                                        \
-    ROUND(32, op) ROUND(48, op) ROUND(64, op) ROUND(80, op) ROUND(96, op) ROUND(112, op) \
-        ROUND(128, op) ROUND(144, op) ROUND(160, op) ROUND(176, op) ROUND(192, op) ROUND(208, op)
+#define MIDDLE(op)                                                                         \
+    ROUND(16, op)                                                                          \
+    ROUND(32, op)                                                                          \
+    ROUND(48, op)                                                                          \
+    ROUND(64, op) ROUND(80, op) ROUND(96, op) ROUND(112, op) ROUND(128, op) ROUND(144, op) \
+        ROUND(160, op) ROUND(176, op) ROUND(192, op) ROUND(208, op)
 
 /* Load the four blocks at %0 and XOR round key 0 into each. */
 #define LOAD                    \
