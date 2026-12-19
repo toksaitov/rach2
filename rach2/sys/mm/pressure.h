@@ -126,7 +126,7 @@ size_t mem_wmark_high(void);
  * the free count under the low watermark and the working set thrown out
  * within every 10 s of them, a page of it read back (workingset_activate_anon
  * and _file, `lru_counts`) or a second under the min watermark with nothing
- * written to swap, and over the 20 s read back at a 256th of memory at
+ * sent to swap, and over the 20 s read back at a 256th of memory at
  * least or left with such a second within every 10 s, a victim is due, and
  * kswapd or the next caller of `mem_balance` ends it. The big lock is held.
  */
