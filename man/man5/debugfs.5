@@ -885,11 +885,13 @@ lock, as in
 .Pa bkl/long ;
 STEAL_US the host's steal time in the hold and GAP_US its longest
 stretch without a tick.
-RUN_US is the longest time the processor can have run in a hold, the
-cycles of its performance counter from the last tick before the take to
-the release, at the TSC's rate, for a hold of 16 ms or more, and the
-whole hold for a shorter one or without a counter; RUN_HELD_US and
-RUN_SITE are that hold's length and its last named site.
+RUN_US is the longest time the processor can have run the work in one
+hold: the lesser of the hold's time in named work and, for a hold of 16 ms
+or more once
+.Pa bkl/long
+has been written, the cycles of the processor's performance counter from
+its last read before the take to the release, at the TSC's rate;
+RUN_HELD_US and RUN_SITE are that hold's length and its last named site.
 Times are microseconds, and 0 without a calibrated invariant TSC.
 .It Pa zswap/
 The counts of zswap, the pool of compressed pages in front of swap

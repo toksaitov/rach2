@@ -42,6 +42,7 @@ struct bkl_mem_hold {
     const char *longest; /* longest uninterrupted interval's scope */
     uint64_t since;      /* cycle count when the active interval began */
     uint64_t span;       /* cycles in the longest interval */
+    uint64_t inside;     /* cycles in named scopes in this hold */
 };
 
 /*
@@ -112,7 +113,8 @@ struct percpu {
     uint64_t bkl_steal_ns;              /* the host's steal time at the take, ns */
     uint64_t bkl_tick_seen;             /* cycle count at the take or the hold's last tick */
     uint64_t bkl_tick_gap;              /* the hold's longest cycles between those */
-    uint64_t run_cycles;                /* the counter's cycles at the last tick */
+    uint64_t run_cycles;                /* the counter's cycles at the last read */
+    uint64_t run_tsc;                   /* the cycle count at that read */
     uint32_t run_epoch;                 /* their epoch (platform_pmu_cycles) */
     int run_ok;                         /* whether the two were read */
     uint64_t bkl_run_cycles;            /* the three as the hold was taken */
