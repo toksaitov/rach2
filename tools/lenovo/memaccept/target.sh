@@ -664,14 +664,20 @@ ask()
 
 # push: fill memory with a holder at 1000 until the checker's pages have
 # gone to swap, then end the holder; SWAPPED gets what the checker had out.
+# The holder says it is ready in a file of DIR, so the wait ends too when
+# DIR's file system goes read-only, and after 600 s.
 push()
 {
     "$ML" hold "$balloon" 1000 > "$DIR/hold.out" 2>&1 &
     h=$!
     kids="$kids $h"
-    while kill -0 "$h" 2> /dev/null && ! grep -q 'hold: ready' "$DIR/hold.out"; do
+    _n=0
+    while kill -0 "$h" 2> /dev/null && ! grep -q 'hold: ready' "$DIR/hold.out" &&
+        [ -z "$(rofs)" ] && [ $_n -lt 600 ]; do
         sleep 1
+        _n=$((_n + 1))
     done
+    [ $_n -lt 600 ] || why="${why:+$why; }the holder was not ready after 600 s, at VmRSS $(awk '/VmRSS/ { print $2 }' "/proc/$h/status" 2> /dev/null) kB"
     ask swap
     SWAPPED="$(echo "$ANSWER" | sed 's/^memload: pages: //'), ShmemSwapped $(meminfo ShmemSwapped) kB, Zswapped $(meminfo Zswapped) kB, SwapFree $(meminfo SwapFree) kB"
     kill -TERM "$h" 2> /dev/null
