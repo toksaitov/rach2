@@ -5337,6 +5337,7 @@ uintptr_t alloc_user_frame(void)
             }
         }
         user_used -= user_used < _kernel_frames_reserved ? user_used : _kernel_frames_reserved;
+        mem_frames_ran_out();
         klog(KLOG_ERR, "vm",
              "user page: no free frames in %ld: %ld boot, %d kernel, %ld user of which %ld shared, "
              "pid %d",

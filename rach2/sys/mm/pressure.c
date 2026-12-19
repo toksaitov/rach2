@@ -117,16 +117,17 @@ static struct mm *oom_spaces;
  * frame to come back to. Short is the free count under the low watermark at
  * some tick. Thrown out is a page of the working set read back, or a second
  * with the free count under the min watermark at some tick and no page sent
- * to swap, written to an area or stored in zswap's pool; no frame to come
- * back to is such a second within every STALL_WINDOW of the STALL_TICKS. The
- * free count is a sample of one tick, which a batch of reclaim or of the
- * swap writer lifts past a mark for a moment, so it is judged over the
- * window of the pressure itself. A burst that gives its memory back does not
- * last that long, a load that writes its memory out as it goes reads none of
- * it back and has its free count under the min watermark only while it
- * writes to swap, and a working set that no longer fits, whose pages reclaim
- * evicts and the faults read straight back or wait for frames that reclaim
- * gives a few at a time, does both. */
+ * to swap, written to an area or stored in zswap's pool, or a second in which
+ * a user page found no free frame at all; no frame to come back to is one of
+ * the last two within every STALL_WINDOW of the STALL_TICKS. The free count
+ * is a sample of one tick, which a batch of reclaim or of the swap writer
+ * lifts past a mark for a moment, so it is judged over the window of the
+ * pressure itself. A burst that gives its memory back does not last that
+ * long, a load that writes its memory out as it goes reads none of it back
+ * and has its free count under the min watermark only while it writes to
+ * swap, and a working set that no longer fits, whose pages reclaim evicts
+ * and the faults read straight back or wait for frames that reclaim gives a
+ * few at a time, does both. */
 #define STALL_FULL_PCT     50u
 #define STALL_TICKS        (20u * TICK_HZ)
 #define STALL_WINDOW       (10u * TICK_HZ)
@@ -172,15 +173,18 @@ static uint64_t scanned_direct, scanned_kswapd, throttles;
  * reading, the working set read back and the pages sent to swap by then,
  * and whether a tick since found the free count under the low watermark and
  * under the min watermark; the last tick under the low watermark, and the
- * last readings that found the working set read back and found a second
- * under the min watermark with nothing sent to swap; whether the rule
- * has held since the tick `stall_since_tick`, the working set read back by
- * then, and whether no frame was left to come back to throughout; what the
- * reading that made a victim due found, for the log; and whether one is
- * due. Under the big lock. */
+ * last readings that found the working set read back, found a second
+ * under the min watermark with nothing sent to swap, and found a second in
+ * which a user page had no frame; whether the rule has held since the tick
+ * `stall_since_tick`, the working set read back by then, and whether no
+ * frame was left to come back to throughout; what the reading that made a
+ * victim due found, for the log; and whether one is due. Under the big
+ * lock, but for `stall_bare`, which `mem_frames_ran_out` sets in any
+ * context. */
 static uint64_t stall_read_at, stall_last, stall_out;
 static int stall_short, stall_scant;
-static uint64_t stall_short_at, stall_back_at, stall_scant_at;
+static volatile int stall_bare;
+static uint64_t stall_short_at, stall_back_at, stall_scant_at, stall_bare_at;
 static uint64_t stall_since_tick, stall_base;
 static int stall_held, stall_starved;
 static uint32_t due_full, due_ticks;
@@ -392,6 +396,11 @@ size_t mem_wmark_high(void)
 {
     wmark_ready();
     return wmark_high;
+}
+
+void mem_frames_ran_out(void)
+{
+    stall_bare = 1;
 }
 
 /** A process that is reclaiming may take from the reserve, since the
@@ -963,16 +972,20 @@ static void short_note(size_t free)
  * whatever the other processors ran: the machine's figure, which weighs
  * each processor's share, stays at half or under on two processors while
  * kswapd waits for the big lock beside a thread that stalls throughout.
- * The free count under the min watermark with nothing sent to swap
- * stands for the working set thrown out though none of it is read back:
- * the faults that would read it wait for frames, and the few that reclaim
- * gives each second end every row of direct reclaims without progress
- * before it is long enough to choose a victim (`direct_reclaim`). A victim
- * due wakes kswapd, whatever its failures, to end it (`stall_act`).
+ * The free count under the min watermark with nothing sent to swap, or a
+ * user page that found no frame at all, stands for the working set thrown
+ * out though little of it is read back: the faults that would read it wait
+ * for frames, and the few that reclaim gives each second, writing a few
+ * pages to swap, end every row of direct reclaims without progress before
+ * it is long enough to choose a victim (`direct_reclaim`). A second with no
+ * frame keeps the rule's time but does not start it, which a load that
+ * spends the reserve as it fills memory would otherwise do before any of
+ * the working set is thrown out. A victim due wakes kswapd, whatever its
+ * failures, to end it (`stall_act`).
  */
 static void stall_note(size_t free)
 {
-    uint64_t now = tick_count(), read, part, sign;
+    uint64_t now = tick_count(), read, part, sign, bare;
     struct swap_counts swapped;
     struct zswap_counts pooled;
     uint32_t full;
@@ -1002,12 +1015,17 @@ static void stall_note(size_t free)
     if (stall_scant && swapped.pswpout == stall_out) {
         stall_scant_at = now;
     }
+    if (stall_bare) {
+        stall_bare_at = now;
+    }
     stall_short = 0;
     stall_scant = 0;
+    stall_bare = 0;
     stall_last = read;
     stall_out = swapped.pswpout;
     fresh = stall_back_at == now || stall_scant_at == now;
-    sign = stall_back_at > stall_scant_at ? stall_back_at : stall_scant_at;
+    bare = stall_scant_at > stall_bare_at ? stall_scant_at : stall_bare_at;
+    sign = stall_back_at > bare ? stall_back_at : bare;
     if (full < STALL_FULL_PCT || now - stall_short_at >= STALL_WINDOW ||
         now - sign >= STALL_WINDOW || (!stall_held && !fresh)) {
         stall_held = 0;
@@ -1018,10 +1036,10 @@ static void stall_note(size_t free)
         stall_held = 1;
         stall_since_tick = now;
         stall_base = read;
-        stall_starved = stall_scant_at == now;
+        stall_starved = 1;
         return;
     }
-    if (now - stall_scant_at >= STALL_WINDOW) {
+    if (now - (bare > stall_since_tick ? bare : stall_since_tick) >= STALL_WINDOW) {
         stall_starved = 0;
     }
     part = frame_total_count() / STALL_REFAULT_PART;

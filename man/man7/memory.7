@@ -54,7 +54,8 @@ seconds, as
 counts it for the processor that stalls, has stood at 50% or more for 20
 seconds while free memory went under the low watermark and the working set
 was thrown out, its pages read back or left with free memory under the min
-watermark and nothing sent to swap, within every 10 seconds, as
+watermark and nothing sent to swap, or with no free frame at all, within
+every 10 seconds, as
 systemd-oomd ends a unit with Fedora's limit.
 The kernel log names each process ended, with the reason: stall, no
 progress, out of memory or memory.max.
