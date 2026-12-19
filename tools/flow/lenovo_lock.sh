@@ -36,7 +36,9 @@
 # by default, with the private key RACH2_MACHINE_KEY,
 # ~/.ssh/id_ed25519_rach2_lenovo by default, bounded to 30 seconds by
 # bound.pl. The team's accounts on the testing host name the Lenovo's
-# Tailscale name and their own keys in these two variables. A command exits
+# Tailscale name and their own keys in these two variables, or, when the
+# address is not set, as shell assignments in ~/.config/rach2/machine,
+# which a loop reads since it starts without the login shell. A command exits
 # 3, with the reason on stderr, when the lock cannot be read or changed: there
 # is no key, the machine does not answer, it runs a system that has not
 # mounted /data, or the ssh fails; a caller counts that as held. Exit 2 is a
@@ -151,6 +153,13 @@ if [ -n "${RACH2_LENOVO_LOCK:-}" ]; then
     out=$(printf '%s\n' "$script" | sh -s -- "$RACH2_LENOVO_LOCK" '')
     rc=$?
 else
+    # An account's loops run without its login shell, so the account names
+    # the machine in this file as well as in its environment.
+    conf=$HOME/.config/rach2/machine
+    if [ -z "${RACH2_MACHINE_ADDRESS:-}" ] && [ -f "$conf" ]; then
+        # shellcheck source=/dev/null
+        . "$conf"
+    fi
     address=${RACH2_MACHINE_ADDRESS:-192.168.0.106}
     key=${RACH2_MACHINE_KEY:-$HOME/.ssh/id_ed25519_rach2_lenovo}
     if [ ! -f "$key" ]; then
