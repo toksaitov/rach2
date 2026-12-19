@@ -17,7 +17,7 @@
 #   in CMD    run CMD in the namespace, with RACH2_MACHINE_ADDRESS and
 #             RACH2_MACHINE_KEY naming the guest and root's key there
 #   reboot    reboot the guest as trial.sh does the Lenovo, then boot it again
-#             on the same disks
+#             on the same disks, with MEMORY as up takes it
 #   down      stop the guest, end the holder, and remove the overlay and the
 #             swap disk
 #

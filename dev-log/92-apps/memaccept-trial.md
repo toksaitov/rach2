@@ -22,6 +22,44 @@ On 20 December `settings.sh` ran on the Linux reference with `nix/memory/referen
 
 Case 5 judges the big lock's holds in reclaim and swap, the rows of `mem_lock`. The card also asks for the longest hold of the writeback thread, which task 6626 bounds: `trial.sh run` drains `bkl/long`, the last 32 holds of 16 ms or more with their thread, every second through the run, keeps the records as `bkl-long.log` beside the run's, and adds the writeback thread's longest hold and the longest of any thread to the table.
 
+## The dry run in QEMU
+
+Task 6634 ran the step in QEMU on the testing host on 20 December, so that the Lenovo's hour goes to figures and not to faults of the runner. [`memaccept-trial/dryrun.sh`](memaccept-trial/dryrun.sh) builds the installed system with `nix/memory`, `nix/python` and [`dryrun.nix`](memaccept-trial/dryrun.nix): the remote desktop with its Xfce sessions, `test` at 1099, an owner's account at 1000 and gcc, but none of the owner's programs. `tests/system/installed-desktop/run.sh` boots it under KVM on four processors with the milestone head's kernel. Its second network card is a tap in a network namespace of the testing host's account, so that ping, SSH and the remote desktop reach the guest as they reach the Lenovo. `qemu`, `show`, `settings`, `run`, `after` and `clean` ran as on the Lenovo; `stage`, `back` and `commit` need the Lenovo's boot slots and did not run, and `dryrun.sh reboot` stood in for its reboot.
+
+* `qemu` passed. `show` printed the boot's state. `settings` exited 0 with every value read back, once with a partition labelled `swap` and once with a 4 GiB swap file at `/data/trial/6628/swapfile`, written in 1 GiB pieces by `stage`'s commands.
+* `run` brought every case to its verdict, with the kernel's kills and stall readings, the probes over the guest's network and `bkl/long`'s drain. `after` passed on the boot after each run that had case 4. `clean` left `/data/trial` empty.
+* When the guest's `owner` logged in over SSH during case 1, the run said so, stopped with status 3 and cleaned up, 1 s after the login once the fixes below were in.
+
+The figures are QEMU's on a host other loops share. They are not the acceptance, and the Lenovo's decide.
+
+| Case | 8 GiB, a swap partition of 8 GiB, at 310b2c0bf | 4 GiB, the 4 GiB swap file, at c2b875c8c |
+|---|---|---|
+| 1 workload, 600 s and 120 s | FAIL by its runners, whose programs the guest lacks; no kill and no swap used; ping's longest gap 1.00 s over 2977 replies; 302 SSH probes, none failed, the longest 0.32 s; 11 remote desktop connections, none dropped | FAIL by its runners; no kill, at most 2953972 kB of swap in use, PSI full 39.3 s of 224 s; ping 0.71 s over 1108 replies; 73 SSH probes, 9 failed at the 10 s connect limit; 4 connections, 3 dropped, and the clock ended |
+| 2 stall | FAIL: no worker died; 12255 MiB in four workers on 8170 MiB with 8191 MiB of swap free, the least touches of a worker 3473 pages in 5 s, PSI full 44.2 s of 184 s; the same with zswap off | FAIL: the worker at 500 alone killed, reason stall, 46.8 s after the touches began, past the 40 s bound; the load that makes progress had no death. At 310b2c0bf the kill came 38.6 s in, a PASS |
+| 3 exhaust | the runaway alone killed in each round, reason stall, 32.4, 26.4 and 26.3 s in; FAIL by 6 of 20 SSH probes | the same, 28.1, 20.6 and 20.6 s in; FAIL by 4 of 15 SSH probes; the clock ended |
+| 4 data | PASS: 652,800 pages checked three times, none bad; swapoff left no area and SwapTotal 0. The next boot: PASS | PASS: 325,120 pages checked three times, none bad; swapoff left no area, no zswap page and SwapTotal 0. The next boot: PASS |
+| 5 lock | FAIL: reclaim's and swap's longest hold 180 ms | FAIL: reclaim's longest hold 87.7 ms, swap's 362 ms. By the cycle counter they ran 12.5 and 25.1 ms, one hold over 16 ms; interrupt handlers took 86 and 361 ms of them |
+| `bkl/long` | the writeback thread's longest hold 54.7 ms; the longest of any 177 ms, by `sleep` | over cases 4 and 5: no hold of the writeback thread of 16 ms or more; the longest of any 362 ms, by `swapwrite` |
+
+What the dry run found in the runner and the step, and what changed:
+
+* The remote desktop's connections ended at their 10th second: each waited for eleven pictures, which the clock gives in 10 s, so the probe watched 10 s of each minute. A connection now waits 54 times for a new picture within `-F` seconds of 0.9 s after the last, and lasts about 55 s.
+* A connection that case 2's stall ended 17 s in counted as a drop in case 1, where it began. A probe now counts in the case in whose time it ended.
+* The fetch of the run's directory failed where the testing host's tar could not give the files the machine's owners, and the run said its records could not be fetched.
+* The table's `bkl/long` line read the rows of counts by place as holds and named a program counter as a thread.
+* `show` left the volume as it was, since the installed root has no `mixer`. It sets the master volume through `/dev/mixer` with python3.
+* The clock in the remote desktop ended under load in six runs at 4 GiB, and every connection after it counted as dropped. `accept.sh` now looks for the clock after each case, names one that ended in the case's row with its terminal's status and its loop's last words, and starts a new one; the clock's loop keeps its errors and status in `clock.err`. Its deaths were the kernel's, below.
+* A run stopped during case 4, between its `swapoff` and `swapon`, left the next run with no swap. The case's exit turns the areas on again.
+* A case went on for 45 to 49 s after the owner logged in: case 1 slept in steps of 30 s that the watcher's signal did not end, and `desktop.sh`'s sweep always waited its full 30 s, since the subshell of its command substitution was itself a member of the group it waited to empty. Both are fixed.
+* `run` passes the words after it to `accept.sh`, as `run -c 2 -s 6`.
+
+Two kernel faults went to cards of their own, with their traces:
+
+* #6640: under memory pressure, a process that returns from a signal handler can die with SIGSEGV and no line in the kernel's log. rt_sigreturn takes an area from the kernel heap for the floating-point state, and the heap is refused a frame at the reserve. It ended the clock's shell, status 139.
+* #6641: at the reserve, fork and the read of a file fail with ENOMEM in an unprivileged process, where Linux's wait for reclaim. It ended the clock's shell on a failed fork, status 254, and `date` could not read libc.
+
+The dry run did not test `stage`, `back`, `commit` or the Lenovo's boot slots, the owner's programs, the netconsole listener, the Lenovo's disk, or the probes over Tailscale.
+
 ## Results
 
 None yet: the trial waits for the list's last tasks and the manager's go.
