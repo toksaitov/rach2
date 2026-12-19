@@ -943,7 +943,10 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
  * moves `clean` to its own start. A failed pass with no writable mapping
  * left drops the dirty bits (`dshare_drop`) when the device has gone.
  * Returns 0, also when the record has no writer, which leaves no page dirty,
- * or the first failure. Under the big lock; nothing but the record of a
+ * or the first failure. Under the big lock, which it gives to a waiter
+ * between words (`sched_service_point`), as each word's sleeps let it go, so
+ * that a pass over a large file whose writes all find their blocks in the
+ * cache holds the lock for a word at a time; nothing but the record of a
  * failure allocates, and a refusal of that is answered (`vfs_ino_err_set`).
  */
 static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
@@ -965,6 +968,7 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
         } else if (word_rc != 0 && (rc == 0 || rc == -ENOMEM)) {
             rc = word_rc;
         }
+        sched_service_point();
     }
     if (wrote) {
         vfs_writeback_aged(ds->mnt, ds->clean);

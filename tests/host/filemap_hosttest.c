@@ -115,6 +115,11 @@ void shmem_free(struct shmem *sh)
     shmem_frees++;
 }
 
+/** The service point between the words of a write-back pass: no other
+ * thread waits here. */
+void sched_service_point(void)
+{}
+
 /** Count the release of shared anonymous memory's pages that gives way. */
 void shmem_free_yielding(struct shmem *sh)
 {
