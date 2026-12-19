@@ -1494,6 +1494,8 @@ int main(void)
     other.submit = accept;
     other.flags = 0;
     block_request_init();
+    check(!reserve_rec && record_count == 0, "the pool's set-up takes nothing from the heap");
+    reserve_make();
     check(reserve_rec && reserve_page && record_count == 1 && frame_count == 1,
           "the pool takes its reserved request at its first use");
     record_count = 0; /* the reserved request's record and page stay taken */
