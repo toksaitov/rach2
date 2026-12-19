@@ -6,7 +6,7 @@
 # Usage: board.sh next
 #        board.sh take N
 #        board.sh mine N
-#        board.sh release N [owner|owner-only|trial]
+#        board.sh release N [owner|lenovo|trial]
 #        board.sh branch N
 #        board.sh milestone M
 #        board.sh ready N...
@@ -28,12 +28,12 @@
 # go into a command line as it is. A task is an issue in a milestone with no
 # parent issue, and a subtask is a sub-issue of a task. Workers take tasks; a
 # subtask is closed by the worker of its task and is never taken by itself.
-# An issue labelled `owner-only` has work that only the owner's accounts can
-# do, such as a step on the Lenovo, which only the owner's computer reaches;
-# `next` and `take` offer it only to the account OWNER below. An issue
-# labelled `linux-host` builds the GNU layer, which builds on an x86-64 Linux
-# host only (vendor/gnu/Readme.md); they offer it only to an account on Linux
-# or one whose loop names a copy on the testing host in RACH2_TESTING_COPY.
+# An issue labelled `lenovo` has a step on the Lenovo, unless its comment
+# says otherwise, which the owner's computer reaches on its network and the
+# team's accounts over Tailscale. An issue labelled `linux-host` builds the
+# GNU layer, which builds on an x86-64 Linux host only (vendor/gnu/Readme.md);
+# `next` and `take` offer it only to an account on Linux or one whose loop
+# names a copy on the testing host in RACH2_TESTING_COPY.
 # A subtask with no open milestone of its own counts as being in its task's.
 #
 # The Status of a card is Backlog, filed but not yet given out by the
@@ -43,11 +43,11 @@
 # and who must act, is on it: `owner`, a decision of the owner's; WAIT_GO
 # below, a trial boot on the Lenovo that waits for the manager's go; WAIT_SIT,
 # a step for the owner's sitting; WAIT_BLOCK, an open blocker; WAIT_LENOVO, a
-# step on the Lenovo, labelled `owner-only`, while the Lenovo's lock is held
-# or another `owner-only` card is In progress. board.sh puts on and takes off
+# step on the Lenovo, labelled `lenovo`, while the Lenovo's lock is held or
+# another `lenovo` card is In progress. board.sh puts on and takes off
 # WAIT_BLOCK and WAIT_LENOVO itself; the others are put on by a person or by
-# `release`. Only the owner's account on the Mac can see the Lenovo's lock,
-# so only it judges WAIT_LENOVO; elsewhere the label is left as it is.
+# `release`. The Lenovo's lock is read on the machine by lenovo_lock.sh, with
+# one ssh; while it cannot be read, WAIT_LENOVO is left as it is.
 #
 # Each subcommand that reads the board fails, with a diagnostic on stderr and
 # nothing on stdout, when a page of the answer is lost five times, as `ask`
@@ -60,18 +60,17 @@
 # `next` prints the tasks a worker may take, one line each with the number, a
 # tab and the title. Each is open, Ready or Waiting, unassigned, in an open
 # milestone whose description names a branch, with no parent and no open
-# blocker, labelled neither `owner`, WAIT_GO nor WAIT_SIT, labelled
-# `owner-only` only when this account is OWNER, and labelled `linux-host`
-# only when this account can build the GNU layer. A Waiting card whose wait
-# has ended is offered before `settle` has set it Ready, so that no work
-# waits on the Status.
-# An issue labelled `owner-only` is a step on the Lenovo unless its comment
-# says otherwise, and one task works the Lenovo at a time, so `next` leaves
-# it out while the Lenovo's lock, `build/flow/lenovo` of the main working
-# tree as the machine skill says, is held or cannot be read, and while
-# another issue labelled `owner-only` is In progress, whose loop takes the
-# lock once its session starts; a loop of the owner's then takes other work
-# instead of waiting for the machine. The tasks are in the board's order,
+# blocker, labelled neither `owner`, WAIT_GO nor WAIT_SIT, and labelled
+# `linux-host` only when this account can build the GNU layer. A Waiting card
+# whose wait has ended is offered before `settle` has set it Ready, so that
+# no work waits on the Status.
+# One task works the Lenovo at a time, so `next` leaves out an issue labelled
+# `lenovo` while another so labelled is In progress, whose loop takes the
+# Lenovo's lock once its session starts, and while that lock is held or
+# cannot be read; the loop then takes other work instead of waiting for the
+# machine. It reads the lock only when an open card is labelled `lenovo` and
+# none is In progress, so that a board with no step on the Lenovo costs no
+# ssh. The tasks are in the board's order,
 # whatever their milestones, so that the tasks of every open milestone are
 # one queue whose order the manager sets with `move`.
 # `gh project item-list` does not return that order, so the query asks for
@@ -84,20 +83,20 @@
 # progress. Before it assigns anything, it also refuses an issue that is not
 # on the board, a subtask, an issue in no open milestone or in one that names
 # no branch, one with an open blocker, one labelled `owner`, WAIT_GO or
-# WAIT_SIT, one labelled `owner-only` when this account is not OWNER, one
-# labelled `linux-host` when this account cannot build the GNU layer, and one
-# whose Status is not Ready, Waiting or In progress. Otherwise it assigns N to
-# this account and
-# reads the issue's timeline. Of the accounts assigned now, the one whose
-# latest assignment is the earliest keeps the issue. When that is another
-# account, `take` unassigns this one and exits 1, so that no issue has two
-# writers; otherwise it sets N In progress and reads N's state again, since a
-# close that lands during the take, after GitHub's workflow has set the card
-# Done, would leave a closed card In progress: a closed N is set Done and
-# refused, and a state that cannot be read leaves the take standing. A step
-# that fails after the assignment unassigns this account again, unless N was
-# this account's before, so that a failed take leaves the issue as it found
-# it. A take that stands removes WAIT_BLOCK and WAIT_LENOVO from N.
+# WAIT_SIT, one labelled `linux-host` when this account cannot build the GNU
+# layer, and one whose Status is not Ready, Waiting or In progress. It reads
+# no lock: of two loops that take steps on the Lenovo, the one whose session
+# finds the lock held hands its task back. Otherwise it assigns N to this
+# account and reads the issue's timeline. Of the accounts assigned now, the
+# one whose latest assignment is the earliest keeps the issue. When that is
+# another account, `take` unassigns this one and exits 1, so that no issue
+# has two writers; otherwise it sets N In progress and reads N's state again,
+# since a close that lands during the take, after GitHub's workflow has set
+# the card Done, would leave a closed card In progress: a closed N is set Done
+# and refused, and a state that cannot be read leaves the take standing. A
+# step that fails after the assignment unassigns this account again, unless N
+# was this account's before, so that a failed take leaves the issue as it
+# found it. A take that stands removes WAIT_BLOCK and WAIT_LENOVO from N.
 #
 # `mine N` prints `yes` while N is open and assigned to this account and `no`
 # otherwise; it prints nothing and fails when GitHub cannot be reached, so
@@ -111,16 +110,15 @@
 # unassigns this account. It fails and changes nothing while an account other
 # than this one is assigned to N, since that account's worker may be writing
 # it. `release N owner` adds the label `owner`, which marks a decision that
-# AGENTS.md gives the owner. `release N owner-only` adds the label
-# `owner-only`, for work that is no decision but that only the owner's
-# accounts can do, and removes `linux-host`, since the step left runs on the
-# Mac. `release N trial` does the same and adds WAIT_GO, for a step that boots
-# code never run on the Lenovo, which waits for the manager's go and
-# `ready N`. A card labelled `owner-only` is handed back Waiting with
-# WAIT_LENOVO, besides its other waits, and N is then settled as `settle N`
-# does, which sets it Ready at once when this is the owner's account and the
-# Lenovo is free; on a team member's account it stays Waiting until a loop of
-# the owner's settles it. When RACH2_WORKER_STATE names a loop's state
+# AGENTS.md gives the owner. `release N lenovo` adds the label `lenovo`, for
+# a step on the Lenovo that is left, and removes `linux-host`, since the step
+# needs no build of the GNU layer. `release N trial` does the same and adds
+# WAIT_GO, for a step that boots code never run on the Lenovo, which waits
+# for the manager's go and `ready N`. A card labelled `lenovo` is handed back
+# Waiting with WAIT_LENOVO, besides its other waits, and N is then settled as
+# `settle N` does, which sets it Ready at once when the Lenovo's lock reads
+# free and leaves it Waiting while the lock cannot be read. When
+# RACH2_WORKER_STATE names a loop's state
 # directory, as it does in the loop's sessions, `release` takes that loop's
 # claim lock, as worker.sh's `claim` does, and changes nothing unless the
 # loop's `issue` file holds N; under the lock it empties the file and
@@ -231,10 +229,10 @@
 #
 # `watch [FILE]` runs until it is stopped and prints a line for each event on
 # an issue the board holds, one in an open milestone or labelled `owner`,
-# `owner-only` or `bug`, as it reads them: `#N: comment: LOGIN: LINE` for a
+# `lenovo` or `bug`, as it reads them: `#N: comment: LOGIN: LINE` for a
 # new comment, LINE being its first line that is not blank, and `#N: EVENT:
 # LOGIN: TITLE` for EVENT `closed`, `reopened`, `labeled owner`, `unlabeled
-# owner`, the same two for `owner-only`, and `handed back`, an account's
+# owner`, the same two for `lenovo`, and `handed back`, an account's
 # removal of itself from an open issue whose Status it set since it was
 # assigned, as `release` does; a `take` that loses its race sets none.
 # LOGIN is the account that made the event. It reads the repository's issue
@@ -247,8 +245,8 @@
 # same place.
 #
 # The repository and the board's owner and number are below. The board's
-# owner is the owner's account, the one that may take an issue labelled
-# `owner-only`. The ids of the board, its Status field and the field's
+# owner is the owner's account, to which `card` assigns the cards it files.
+# The ids of the board, its Status field and the field's
 # options are looked up by name on each call, so another board needs only
 # these three lines changed.
 
@@ -278,17 +276,18 @@ esac
 # The awk function has(L, X) is true when the comma-joined list L has X, and
 # waits(L, B, BUSY) prints, joined by commas, the waits of a card whose labels
 # are L and which has B open blockers: `owner` and the labels of the waits,
-# and WAIT_LENOVO for one labelled `owner-only` when BUSY is 1, or when BUSY
-# is empty, since the caller cannot judge the Lenovo, and the card has
-# WAIT_LENOVO already. The labels' names come in the variables that `wawk` sets.
+# and WAIT_LENOVO for one labelled `lenovo` when BUSY is 1, or when BUSY is
+# empty, since the caller cannot judge the Lenovo, and the card has
+# WAIT_LENOVO already. The waits' labels come in the variables that `wawk`
+# sets, WAIT_LENOVO's as `machine`.
 LIB='function has(l, x) { return index("," l ",", "," x ",") > 0 }
 function waits(l, b, busy,   w) {
     if (has(l, "owner")) w = w ",owner"
     if (has(l, go)) w = w "," go
     if (has(l, sit)) w = w "," sit
     if (b > 0) w = w "," block
-    if (has(l, "owner-only") && (busy == 1 || (busy == "" && has(l, lenovo))))
-        w = w "," lenovo
+    if (has(l, "lenovo") && (busy == 1 || (busy == "" && has(l, machine))))
+        w = w "," machine
     return substr(w, 2)
 }'
 
@@ -296,7 +295,7 @@ function waits(l, b, busy,   w) {
 # variables of LIB's waits.
 wawk()
 {
-    awk -F '\t' -v block="$WAIT_BLOCK" -v lenovo="$WAIT_LENOVO" \
+    awk -F '\t' -v block="$WAIT_BLOCK" -v machine="$WAIT_LENOVO" \
         -v go="$WAIT_GO" -v sit="$WAIT_SIT" "$@"
 }
 
@@ -559,31 +558,27 @@ login()
     }
 }
 
-# lenovo_held: succeed when the Lenovo's lock is held, as a directory
-# `build/flow/lenovo` in the main working tree of this clone, or when that
-# tree cannot be found, so that a doubt offers no step on the Lenovo.
-lenovo_held()
-{
-    held_common=$(git rev-parse --path-format=absolute --git-common-dir 2> /dev/null) ||
-        return 0
-    [ -d "$held_common/../build/flow/lenovo" ]
-}
-
-# lenovo_busy: set `busy`, from the board read into `board` and `me` being
-# this account, to 1 when a step on the Lenovo cannot start now, since its
-# lock is held or a card labelled `owner-only` is In progress, to 0 when one
-# can, and to nothing when this account cannot judge it: it is not OWNER, or
-# the main working tree that holds the lock cannot be found.
+# lenovo_busy: set `busy`, from the board read into `board`, to 1 when a step
+# on the Lenovo cannot start now, since a card labelled `lenovo` is In
+# progress or the Lenovo's lock is held, to 0 when one can, and to nothing
+# when the lock cannot be read or no open card is labelled `lenovo`, which
+# needs no answer and costs no ssh.
 lenovo_busy()
 {
     busy=
-    [ "$me" = "$OWNER" ] && git rev-parse --git-common-dir > /dev/null 2>&1 || return 0
-    busy=0
-    if lenovo_held || printf '%s\n' "$board" | awk -F '\t' "$LIB"'
-            $4 == "OPEN" && $2 == "In progress" && has($5, "owner-only") { f = 1 }
-            END { exit !f }'; then
-        busy=1
-    fi
+    lenovo_cards=$(printf '%s\n' "$board" | awk -F '\t' "$LIB"'
+        $4 == "OPEN" && has($5, "lenovo") { n = 1; if ($2 == "In progress") p = 1 }
+        END { print p ? "progress" : n ? "open" : "none" }')
+    case $lenovo_cards in
+        progress) busy=1; return 0 ;;
+        none) return 0 ;;
+    esac
+    lenovo_rc=0
+    sh "$(dirname "$0")/lenovo_lock.sh" read > /dev/null 2>&1 || lenovo_rc=$?
+    case $lenovo_rc in
+        0) busy=0 ;;
+        1) busy=1 ;;
+    esac
 }
 
 next()
@@ -591,10 +586,10 @@ next()
     login
     read_board open
     lenovo_busy
-    printf '%s\n' "$board" | wawk -v me="$me" -v owner="$OWNER" -v host="$host" -v busy="$busy" "$LIB"'
+    printf '%s\n' "$board" | wawk -v host="$host" -v busy="$busy" "$LIB"'
         $4 != "OPEN" || ($2 != "Ready" && $2 != "Waiting") || $6 != "" || $7 > 0 || $8 != "" { next }
         $10 != "OPEN" || $11 == "" || has($5, "owner") || has($5, go) || has($5, sit) { next }
-        has($5, "owner-only") && (me != owner || busy != 0) { next }
+        has($5, "lenovo") && busy != 0 { next }
         has($5, "linux-host") && host != 1 { next }
         { print $3 "\t" $12 }'
     [ "$me" != "$OWNER" ] || settle_board > /dev/null || true
@@ -619,12 +614,12 @@ settle_board()
             want = w == "" ? "Ready" : "Waiting"
             if ($7 > 0 && !has($5, block)) add = add "," block
             if ($7 == 0 && has($5, block)) del = del "," block
-            if (has($5, lenovo) && !has(w, lenovo)) del = del "," lenovo
-            if (!has($5, lenovo) && has(w, lenovo)) add = add "," lenovo
+            if (has($5, machine) && !has(w, machine)) del = del "," machine
+            if (!has($5, machine) && has(w, machine)) add = add "," machine
         }
         want == "In progress" {
             if (has($5, block)) del = del "," block
-            if (has($5, lenovo)) del = del "," lenovo
+            if (has($5, machine)) del = del "," machine
         }
         want != $2 || add != "" || del != "" {
             print $3 us $2 us $6 us want us substr(add, 2) us substr(del, 2) }')
@@ -674,7 +669,6 @@ END
 # Ns, as the header says.
 settle()
 {
-    [ -n "$me" ] || login
     read_board open
     lenovo_busy
     settle_board "$@"
@@ -768,7 +762,7 @@ refuse()
 # `me` being this account; print nothing when nothing does.
 kind()
 {
-    printf '%s\n' "$board" | wawk -v n="$1" -v me="$me" -v owner="$OWNER" -v host="$host" "$LIB"'
+    printf '%s\n' "$board" | wawk -v n="$1" -v host="$host" "$LIB"'
         $3 != n { next }
         { found = 1 }
         $8 != "" { print "it is a subtask of #" $8 "; take its task"; exit }
@@ -778,8 +772,6 @@ kind()
         has($5, "owner") { print "it waits for the owner"; exit }
         has($5, go) { print "it waits for the manager'"'"'s go"; exit }
         has($5, sit) { print "it waits for the owner'"'"'s sitting"; exit }
-        has($5, "owner-only") && me != owner {
-            print "only the owner'"'"'s accounts can do its work"; exit }
         has($5, "linux-host") && host != 1 {
             print "it builds the GNU layer, which needs a Linux host"; exit }
         $2 != "Ready" && $2 != "Waiting" && $2 != "In progress" {
@@ -817,7 +809,7 @@ take()
         refuse "$1" "it was closed while it was taken"
     fi
     stale=$(printf '%s\n' "$board" | wawk -v n="$1" "$LIB"'
-        $3 == n { if (has($5, block)) l = l "," block; if (has($5, lenovo)) l = l "," lenovo; exit }
+        $3 == n { if (has($5, block)) l = l "," block; if (has($5, machine)) l = l "," machine; exit }
         END { print substr(l, 2) }')
     [ -z "$stale" ] || gh issue edit "$1" --repo "$REPO" --remove-label "$stale" > /dev/null ||
         echo "board: #$1: taken, but cannot remove the label $stale" >&2
@@ -840,8 +832,8 @@ release()
     label=
     case $2 in
         owner) label=owner ;;
-        owner-only) label=owner-only ;;
-        trial) label="owner-only,$WAIT_GO" ;;
+        lenovo) label=lenovo ;;
+        trial) label="lenovo,$WAIT_GO" ;;
     esac
     others=$(gh issue view "$1" --repo "$REPO" --json assignees --jq '.assignees[].login') || {
         echo "board: #$1: cannot read its assignees, so it is left as it is" >&2
@@ -884,9 +876,9 @@ release()
     } 9>> "$lock"
 }
 
-# hand_back N: add $label to N, removing `linux-host` with `owner-only`, then
+# hand_back N: add $label to N, removing `linux-host` with `lenovo`, then
 # add the labels of N's waits that board.sh keeps, taking a card labelled
-# `owner-only` to wait for the Lenovo, and set N's Status, which it leaves in
+# `lenovo` to wait for the Lenovo, and set N's Status, which it leaves in
 # `status`: Waiting when N waits and Ready when it does not, for `release`.
 # Exit 1 with N unchanged in its assignees when a step fails.
 hand_back()
@@ -896,7 +888,7 @@ hand_back()
         exit 1
     fi
     case ,$label, in
-        *,owner-only,*)
+        *,lenovo,*)
             if ! gh issue edit "$1" --repo "$REPO" --remove-label linux-host > /dev/null 2>&1; then
                 if ! labels=$(gh issue view "$1" --repo "$REPO" --json labels --jq '.labels[].name') ||
                     printf '%s\n' "$labels" | grep -qx linux-host; then
@@ -917,7 +909,7 @@ hand_back()
     add=$(printf '%s\n' "$facts" | wawk "$LIB"'
         { w = waits($1, $2, 1)
           if (has(w, block) && !has($1, block)) a = a "," block
-          if (has(w, lenovo) && !has($1, lenovo)) a = a "," lenovo
+          if (has(w, machine) && !has($1, machine)) a = a "," machine
           print (w == "" ? "Ready" : "Waiting") "\t" substr(a, 2) }')
     status=${add%%"$TAB"*} add=${add#*"$TAB"}
     if [ -n "$add" ] && ! gh issue edit "$1" --repo "$REPO" --add-label "$add" > /dev/null; then
@@ -1198,10 +1190,10 @@ milestones()
 US=$(printf '\037')
 
 # BOARDED is the jq filter that is true when the issue `.` is on the board: not
-# a pull request, and in an open milestone or labelled `owner`, `owner-only`
-# or `bug`.
+# a pull request, and in an open milestone or labelled `owner`, `lenovo` or
+# `bug`.
 BOARDED='(.pull_request == null and ((.milestone.state // "") == "open" or
-    any(.labels[]; .name == "owner" or .name == "owner-only" or .name == "bug")))'
+    any(.labels[]; .name == "owner" or .name == "lenovo" or .name == "bug")))'
 
 # newest: print the ids of the repository's newest issue event and newest
 # issue comment, or fail.
@@ -1311,7 +1303,7 @@ watch()
             case $event in
                 comment|closed|reopened) say "$n" "$event" "$who" "$text" ;;
                 labeled|unlabeled)
-                    case $what in owner|owner-only) say "$n" "$event $what" "$who" "$text" ;; esac ;;
+                    case $what in owner|lenovo) say "$n" "$event $what" "$who" "$text" ;; esac ;;
                 unassigned)
                     [ "$who" = "$what" ] && [ "$state" = open ] && handed "$n" "$who" "$id" &&
                         say "$n" "handed back" "$who" "$text" ;;
@@ -1330,7 +1322,7 @@ case "$1" in
     mine) [ -n "$2" ] || exit 2; mine "$2" ;;
     release)
         [ -n "$2" ] || exit 2
-        case $3 in ''|owner|owner-only|trial) ;; *) exit 2 ;; esac
+        case $3 in ''|owner|lenovo|trial) ;; *) exit 2 ;; esac
         board_ids=$(ids); release "$2" "$3"
         settle "$2" > /dev/null || echo "board: #$2: handed back, but cannot settle it" >&2 ;;
     branch) [ -n "$2" ] || exit 2; branch "$2" ;;

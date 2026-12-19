@@ -526,8 +526,8 @@ int flow_board_mock(int argc, char **argv)
 
 /* Milestones 1 and 2 are open with a branch, 3 open with none, and 4
  * closed, as milestone_table says. The tasks a worker may take are 30, 31,
- * 33, 36 and, on Linux, 55, in the board's order whatever their milestones:
- * 40, 30, 31, 33, 36 and 55. */
+ * 33, 36, on Linux 55, and 47 while the Lenovo's lock reads free, in the
+ * board's order whatever their milestones: 40, 30, 31, 47, 33, 36 and 55. */
 static const char board_main[] = "40|OPEN|Ready|bug|-|0|-|2|second milestone, first\n"
                                  "30|OPEN|Ready|bug|-|0|-|1|first milestone, first\n"
                                  "41|OPEN|Ready|bug|-|0|30|1|subtask of 30\n"
@@ -537,7 +537,7 @@ static const char board_main[] = "40|OPEN|Ready|bug|-|0|-|2|second milestone, fi
                                  "44|OPEN|Ready|bug|-|0|-|-|no milestone\n"
                                  "45|OPEN|Ready|bug|-|1|-|1|blocked\n"
                                  "46|OPEN|Ready|bug,owner|-|0|-|1|waits for the owner\n"
-                                 "47|OPEN|Ready|bug,owner-only|-|0|-|1|owner-only\n"
+                                 "47|OPEN|Ready|bug,lenovo|-|0|-|1|a step on the Lenovo\n"
                                  "48|OPEN|Backlog|bug|-|0|-|1|in Backlog\n"
                                  "49|OPEN|In_progress|bug|alpha|0|-|1|In progress\n"
                                  "50|OPEN|Ready|bug|zed|0|-|1|assigned\n"
@@ -560,10 +560,19 @@ static int use(struct fixture *f, const char *data)
         snprintf(name, sizeof(name), "BOARD_TEST_%s", names[i]);
         fx_env(name, values[i]);
     }
-    /* The main working tree of the clone, whose Lenovo lock is free. */
+    /* The main working tree of the clone, which keeps the board's passes. */
     fx_env("BOARD_TEST_GIT", flow_path(f, "main/.git"));
+    /* The Lenovo's lock, which cannot be read until a row makes main/lenovo,
+     * as when the machine does not answer; lenovo_lock() sets it. */
+    fx_env("RACH2_LENOVO_LOCK", flow_path(f, "main/lenovo/rach2-lock"));
     return fx_remove(flow_path(f, "main")) && fx_mkdir(flow_path(f, "main/.git")) &&
            flow_put(f, "data", data);
+}
+
+/* Make the Lenovo's lock read free, or held when HELD is set. */
+static int lenovo_lock(struct fixture *f, int held)
+{
+    return fx_mkdir(flow_path(f, held ? "main/lenovo/rach2-lock" : "main/lenovo"));
 }
 
 static int run(struct fixture *f, const char *const args[])
@@ -651,10 +660,10 @@ static int next_rows(struct fixture *f)
     static const struct {
         const char *name, *me, *setup, *words;
     } rows[] = {{"next-order", "alpha", "", "40 30 31 33 36 55"},
-                {"next-owner", "toksaitov", "", "40 30 31 47 33 36 55"},
-                {"next-owner-lenovo", "toksaitov", "lenovo", "40 30 31 33 36 55"},
-                {"next-owner-busy", "toksaitov", "busy", "40 30 31 33 36 55"},
-                {"next-owner-no-clone", "toksaitov", "no-clone", "40 30 31 33 36 55"},
+                {"next-lenovo-free", "alpha", "free", "40 30 31 47 33 36 55"},
+                {"next-lenovo-owner", "toksaitov", "free", "40 30 31 47 33 36 55"},
+                {"next-lenovo-held", "alpha", "held", "40 30 31 33 36 55"},
+                {"next-lenovo-busy", "alpha", "busy", "40 30 31 33 36 55"},
                 {"next-waiting", "alpha", "waiting", "40 30 31 48 33 36 55"},
                 {"next-flaky", "alpha", "flaky", "40 30 31 33 36 55"},
                 {"next-lost", "alpha", "board", NULL},
@@ -673,15 +682,16 @@ static int next_rows(struct fixture *f)
         if ((!strcmp(rows[i].setup, "unlisted") || !strcmp(rows[i].setup, "repo")) &&
             !alter("31", F_UNLISTED, "unlisted"))
             return 0;
-        /* The Lenovo's lock is held, another owner-only task is In
-         * progress, or no main working tree is found: each offers no step
-         * on the Lenovo. */
-        if (!strcmp(rows[i].setup, "lenovo") && !fx_mkdir(flow_path(f, "main/build/flow/lenovo")))
+        /* Any account is offered the step on the Lenovo while its lock
+         * reads free; not while it is held, cannot be read, as in the rows
+         * that set nothing, or another `lenovo` task is In progress. */
+        if (!strcmp(rows[i].setup, "free") && !lenovo_lock(f, 0))
             return 0;
-        if (!strcmp(rows[i].setup, "busy") && !alter("49", F_LABELS, "bug,owner-only"))
+        if (!strcmp(rows[i].setup, "held") && !lenovo_lock(f, 1))
             return 0;
-        if (!strcmp(rows[i].setup, "no-clone"))
-            fx_env("BOARD_TEST_GIT", "");
+        if (!strcmp(rows[i].setup, "busy") &&
+            (!lenovo_lock(f, 0) || !alter("49", F_LABELS, "bug,lenovo")))
+            return 0;
         /* 48's blocker has closed, but no settle has set it Ready yet. */
         if (!strcmp(rows[i].setup, "waiting") &&
             (!alter("48", F_STATUS, "Waiting") || !alter("48", F_LABELS, "bug,waits: blocker")))
@@ -705,7 +715,6 @@ static int take_refusals(struct fixture *f)
                 {"take-no-branch", "42", "its milestone names no branch"},
                 {"take-blocked", "45", "it has an open blocker"},
                 {"take-owner", "46", "it waits for the owner"},
-                {"take-only", "47", "only the owner's accounts can do its work"},
                 {"take-backlog", "48", "its Status is Backlog, not Ready"},
                 {"take-go", "31", "it waits for the manager's go"},
                 {"take-sitting", "36", "it waits for the owner's sitting"},
@@ -746,7 +755,7 @@ static int take_rows(struct fixture *f)
         int keep;
     } rows[] = {{"take-ready", "alpha", "30", "-", "alpha", "alpha", 1},
                 {"take-resume", "alpha", "49", "alpha", "alpha", "alpha", 1},
-                {"take-owner-only", "toksaitov", "47", "-", "toksaitov", "toksaitov", 1},
+                {"take-lenovo", "alpha", "47", "-", "alpha", "alpha", 1},
                 {"yield-later", "alpha", "30", "zed", "zed,alpha", "zed", 0},
                 {"keep-earlier", "zed", "30", "zed,alpha", "zed,alpha", "zed,alpha", 1},
                 {"yield-again", "alpha", "30", "zed", "alpha,zed,alpha", "zed", 0},
@@ -798,9 +807,9 @@ static int release_rows(struct fixture *f)
     } rows[] = {
         {"release-open", "49", NULL, "Ready", "bug", "-"},
         {"release-owner", "49", "owner", "Waiting", "bug,owner", "-"},
-        {"release-only", "49", "owner-only", "Waiting", "bug,owner-only,waits: lenovo", "-"},
-        {"release-trial", "49", "trial", "Waiting", "bug,owner-only,waits: go,waits: lenovo", "-"},
-        {"release-only-linux", "55", "owner-only", "Waiting", "bug,owner-only,waits: lenovo", "-"},
+        {"release-lenovo", "49", "lenovo", "Waiting", "bug,lenovo,waits: lenovo", "-"},
+        {"release-trial", "49", "trial", "Waiting", "bug,lenovo,waits: go,waits: lenovo", "-"},
+        {"release-lenovo-linux", "55", "lenovo", "Waiting", "bug,lenovo,waits: lenovo", "-"},
         {"release-blocked", "45", NULL, "Waiting", "bug,waits: blocker", "-"},
         {"release-closed", "51", NULL, "Done", "bug", "alpha"}};
     unsigned i;
@@ -819,7 +828,7 @@ static int release_rows(struct fixture *f)
     if (!use(f, board_main))
         return 0;
     fx_env("BOARD_TEST_ME", "zed");
-    call(f, "release", "49", "owner-only");
+    call(f, "release", "49", "lenovo");
     ok =
         fx_check(f,
                  f->status && is_field("49", F_STATUS, "In_progress") &&
@@ -840,18 +849,16 @@ static int release_rows(struct fixture *f)
     return ok;
 }
 
-/* The owner's account sees the Lenovo free and hands a step back Ready. */
+/* An account that reads the Lenovo's lock free hands a step back Ready. */
 static int release_free_row(struct fixture *f)
 {
-    if (!use(f, board_main) || !alter("49", F_ASSIGNEES, "toksaitov"))
+    if (!use(f, board_main) || !lenovo_lock(f, 0))
         return 0;
-    fx_env("BOARD_TEST_ME", "toksaitov");
-    call(f, "release", "49", "owner-only");
+    call(f, "release", "49", "lenovo");
     return fx_check(f,
                     !f->status && is_field("49", F_STATUS, "Ready") &&
-                        is_field("49", F_LABELS, "bug,owner-only") &&
-                        is_field("49", F_ASSIGNEES, "-"),
-                    "release-only-free");
+                        is_field("49", F_LABELS, "bug,lenovo") && is_field("49", F_ASSIGNEES, "-"),
+                    "release-lenovo-free");
 }
 
 static int small_rows(struct fixture *f)
@@ -906,25 +913,32 @@ static int settle_row(struct fixture *f)
         "settle");
 }
 
-/* While the Lenovo's lock is held, the owner's account sets the step 47
- * Waiting; a team account, which cannot see the lock, leaves it so. */
+/* While the Lenovo's lock is held, settle sets the step 47 Waiting; while
+ * the lock cannot be read, it leaves it so; once the lock is free, it sets
+ * 47 Ready again. */
 static int settle_lenovo_rows(struct fixture *f)
 {
     int ok;
-    if (!use(f, board_main) || !fx_mkdir(flow_path(f, "main/build/flow/lenovo")))
+    if (!use(f, board_main) || !lenovo_lock(f, 1))
         return 0;
-    fx_env("BOARD_TEST_ME", "toksaitov");
     call(f, "settle", "47", NULL);
     ok = fx_check(f,
                   !f->status && !strcmp(f->out, "47 \n") && is_field("47", F_STATUS, "Waiting") &&
-                      is_field("47", F_LABELS, "bug,owner-only,waits: lenovo") &&
+                      is_field("47", F_LABELS, "bug,lenovo,waits: lenovo") &&
                       is_field("45", F_STATUS, "Ready"),
                   "settle-lenovo");
-    fx_env("BOARD_TEST_ME", "alpha");
-    if (!fx_remove(flow_path(f, "main/build/flow/lenovo")))
+    if (!fx_remove(flow_path(f, "main/lenovo")))
         return 0;
     call(f, "settle", NULL, NULL);
-    return fx_check(f, !f->status && is_field("47", F_STATUS, "Waiting"), "settle-team") && ok;
+    ok = fx_check(f, !f->status && is_field("47", F_STATUS, "Waiting"), "settle-unread") && ok;
+    if (!lenovo_lock(f, 0))
+        return 0;
+    call(f, "settle", "47", NULL);
+    return fx_check(f,
+                    !f->status && is_field("47", F_STATUS, "Ready") &&
+                        is_field("47", F_LABELS, "bug,lenovo"),
+                    "settle-lenovo-free") &&
+           ok;
 }
 
 /* A task reopened by hand keeps Status Done; check reports it, and settle
@@ -990,14 +1004,14 @@ static int check_row(struct fixture *f)
  * Waiting. */
 static int ready_row(struct fixture *f)
 {
-    if (!use(f, board_main) || !alter("48", F_LABELS, "bug,owner-only,waits: go") ||
+    if (!use(f, board_main) || !alter("48", F_LABELS, "bug,lenovo,waits: go") ||
         !alter("48", F_BLOCKERS, "1"))
         return 0;
     fx_env("BOARD_TEST_ME", "toksaitov");
     call(f, "ready", "48", NULL);
     return fx_check(f,
                     !f->status && is_field("48", F_STATUS, "Waiting") &&
-                        is_field("48", F_LABELS, "bug,owner-only,waits: blocker"),
+                        is_field("48", F_LABELS, "bug,lenovo,waits: blocker"),
                     "ready-waits");
 }
 
@@ -1167,6 +1181,7 @@ int flow_board(struct fixture *f)
     /* release's rows are a person's, outside a worker loop. */
     fx_env("RACH2_WORKER_STATE", NULL);
     if (!flow_copy(f, "tools/flow/board.sh", "board.sh") ||
+        !flow_copy(f, "tools/flow/lenovo_lock.sh", "lenovo_lock.sh") ||
         !flow_copy(f, "tools/flow/bound.pl", "bound.pl") || !fx_mock(f, "gh") ||
         !fx_mock(f, "git") || !fx_mkdir(flow_path(f, "state")))
         return 0;

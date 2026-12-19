@@ -29,8 +29,9 @@
 # machine. The release's part is the last line of `build/flow/release/record`
 # and whether its tmux session `rach2-release` runs on the default tmux
 # server, whichever server the caller is in. The Lenovo's line says who holds
-# the lock the `machine` skill describes, `build/flow/lenovo` of the main
-# working tree, and since when in UTC, or that it is free.
+# the lock the `machine` skill describes, which lenovo_lock.sh reads on the
+# machine with one ssh, for what and since when in UTC, that it is free, or
+# that it cannot be read.
 #
 # The resources are the free space of this machine's disk, of the testing
 # host's WSL root and /tmp, whose tmpfs is the host's memory, and of its
@@ -280,18 +281,13 @@ if [ -f "$r" ]; then
 else
     echo "no release record"
 fi
-l=$here/build/flow/lenovo
-if [ -d "$l" ]; then
-    holder=$(cat "$l/issue" 2> /dev/null) || holder=
-    case $holder in
-        '') holder='?' ;;
-        *[!0-9]*) ;;
-        *) holder="#$holder" ;;
-    esac
-    echo "lenovo: held by $holder since $(date -u -r "$l" '+%Y-%m-%d %H:%M')"
-else
-    echo "lenovo: free"
-fi
+l_rc=0
+l_out=$(sh "$(dirname "$0")/lenovo_lock.sh" read 2>&1) || l_rc=$?
+case $l_rc in
+    0) echo "lenovo: free" ;;
+    1) echo "lenovo: held by $l_out" ;;
+    *) echo "lenovo: its lock cannot be read: $(printf '%s\n' "$l_out" | tail -n 1)" ;;
+esac
 echo "== resources"
 resources
 runfiles

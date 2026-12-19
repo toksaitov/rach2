@@ -205,13 +205,13 @@
 #   Lenovo; it says the file's line and exits 75, and is started again once a
 #   person's check of a trial boot there has ended and the file is removed.
 # * lock: each time it comes to the Lenovo, before the preflight and again
-#   before its first step there, the release takes the Lenovo's lock,
-#   `build/flow/lenovo` of the main working tree as the machine skill says,
-#   with `release M` in its `issue`, or finds it its own, and exits 75 while
-#   a task holds it. An exit 75 before the release has touched the Lenovo
-#   removes the lock. It keeps the lock through a failure, which may leave a
-#   trial armed, and through a release started again, and removes it once
-#   the Lenovo runs the committed release and names SHA.
+#   before its first step there, the release takes the Lenovo's lock with
+#   lenovo_lock.sh, as the machine skill says, for `release M`, or finds it
+#   its own, and exits 75 while another holds it or it cannot be read. An
+#   exit 75 before the release has touched the Lenovo removes the lock. It
+#   keeps the lock through a failure, which may leave a trial armed, and
+#   through a release started again, and removes it once the Lenovo runs the
+#   committed release and names SHA.
 # * recovery: the Lenovo boots its recovery system from its recovery
 #   partition; the recovery kernel and image on that partition are replaced
 #   when they differ from the build's, keeping the partition's recovery key
@@ -3373,25 +3373,30 @@ check()
     done
 }
 
-# take_lenovo: take the Lenovo's lock as `release M`, or keep it when this
-# release already holds it; exit 75 while another holder has it.
+# take_lenovo: take the Lenovo's lock for `release M`, or keep it when this
+# release already holds it; exit 75 while another holder has it or it cannot
+# be read.
 take_lenovo()
 {
-    if mkdir "$lock" 2> /dev/null; then
-        echo "release $milestone" > "$lock/issue" || later "the Lenovo's lock could not be written"
-    elif [ "$(cat "$lock/issue" 2> /dev/null)" != "release $milestone" ]; then
-        later "the Lenovo's lock is held by $(cat "$lock/issue" 2> /dev/null || echo 'an unnamed holder')"
-    fi
+    lock_rc=0
+    lock_err=$(sh "$repo/tools/flow/lenovo_lock.sh" take "release $milestone" 2>&1) || lock_rc=$?
+    case $lock_rc in
+        0) ;;
+        1) later "the Lenovo's lock is ${lock_err#lenovo-lock: }" ;;
+        *) later "the Lenovo's lock cannot be read: $(printf '%s\n' "$lock_err" | tail -n 1)" ;;
+    esac
     lenovo_mine=1
 }
 
 # free_lenovo: remove the Lenovo's lock when this run of the release took it
 # or found it its own, so that a second run of M that stops on STATE/lock
-# leaves the first one's alone.
+# leaves the first one's alone; lenovo_lock.sh removes it only while it is
+# this release's.
 free_lenovo()
 {
     [ -n "$lenovo_mine" ] || return 0
-    [ "$(cat "$lock/issue" 2> /dev/null)" != "release $milestone" ] || rm -rf "$lock"
+    sh "$repo/tools/flow/lenovo_lock.sh" free "release $milestone" > /dev/null 2>&1 ||
+        say "lenovo: its lock could not be removed; the manager removes it"
     lenovo_mine=
 }
 
@@ -4216,7 +4221,6 @@ close()
 main()
 {
     state=
-    lock=
     lenovo_mine=
     listening=
     stands='' stands_gnu=''
@@ -4275,8 +4279,6 @@ main()
     repo=$(cd "$(dirname "$0")/../.." && pwd)
     [ -n "$state" ] ||
         state=$(cd "$repo" && cd "$(git rev-parse --git-common-dir)/.." && pwd)/build/flow/release ||
-        exit 1
-    lock=$(cd "$repo" && cd "$(git rev-parse --git-common-dir)/.." && pwd)/build/flow/lenovo ||
         exit 1
     address=${RACH2_MACHINE_ADDRESS:-192.168.0.106}
     mac=${RACH2_MACHINE_MAC:-28:d2:44:7e:e0:af}

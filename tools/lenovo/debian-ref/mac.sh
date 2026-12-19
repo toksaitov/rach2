@@ -2,7 +2,7 @@
 # shellcheck disable=SC2086,SC2046 # no path or word list here has a space
 # mac.sh CMD: the Mac's side of the 80-2 session on the Lenovo's Debian, and of
 # its rehearsal in a Debian 13 guest under QEMU.
-#   lock | unlock     take or give back the Lenovo (build/flow/lenovo)
+#   lock | unlock     take or give back the Lenovo's lock (lenovo_lock.sh)
 #   arm               from Rach2: save p1, copy GRUB's linux and ext2
 #                     modules into its current FAT, stage boot.cfg, which
 #                     boots Debian's kernel and initrd from p5, with
@@ -26,7 +26,7 @@ KEY=$(sh "$T/tools/flow/machine_key.sh")
 K2=$M/build/flow/coordinator/graphics-research/run2
 C=$M/build/cache/80-2
 OUTDIR=$M/build/runs/80-2
-LOCK=$M/build/flow/lenovo
+LOCK="sh $T/tools/flow/lenovo_lock.sh"
 HOST=192.168.0.106
 SSHO="-i $KEY -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15"
 rssh() { /usr/bin/ssh -o StrictHostKeyChecking=yes $SSHO -o UserKnownHostsFile=$K2/lenovo-known root@$HOST "$@"; }
@@ -65,11 +65,10 @@ grubmods() {
 case ${1:-} in
 grubmods) grubmods ;;
 lock)
-	mkdir "$LOCK" || { echo "mac: the Lenovo is taken: $(cat "$LOCK/issue")" >&2; exit 1; }
-	echo 2560 > "$LOCK/issue"; say "lock taken for 2560" ;;
-unlock) rm -rf "$LOCK"; say "lock given back" ;;
+	$LOCK take '#2560'; say "lock taken for 2560" ;;
+unlock) $LOCK free '#2560'; say "lock given back" ;;
 arm)
-	[ "${REHEARSE:-0}" != 1 ] && [ -s "$LOCK/issue" ] || exit 1
+	[ "${REHEARSE:-0}" != 1 ] && $LOCK take '#2560' || exit 1
 	grubmods
 	rssh 'cat /etc/rach2/release; bootctl status' > "$C/rach2-before.txt"
 	cat "$C/rach2-before.txt"
@@ -122,7 +121,7 @@ fetch)
 	;;
 leave) tssh 'sh /root/ref80/leave.sh --now' ;;
 restore)
-	[ "${REHEARSE:-0}" != 1 ] && [ -s "$LOCK/issue" ] || exit 1
+	[ "${REHEARSE:-0}" != 1 ] && $LOCK take '#2560' || exit 1
 	if ! rssh 'sh -s restore' < "$D/bootpart.sh" > "$C/restore.txt"; then
 	    cat "$C/restore.txt" >&2
 	    exit 1
