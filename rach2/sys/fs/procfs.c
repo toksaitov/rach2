@@ -44,6 +44,7 @@
 #include "../mm/pressure.h"
 #include "../mm/psi.h"
 #include "../mm/rmap.h"
+#include "../mm/shmem.h"
 #include "../mm/swap.h"
 #include "../mm/swapfile.h"
 #include "bcache.h"
@@ -2846,22 +2847,24 @@ static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
  * BusyBox's pmap and smemcap read. The pages in memory are the present pages
  * of the region's page tables, counted past the tables it lacks
  * (`paging_user_count`), clean or dirty by the entry's dirty bit, and
- * shared or private by the region's type. A private region read from a file,
- * a mapping or a segment of the image, has as anonymous memory the pages
- * written since, the ones Linux has copied from the file; gdb's gcore leaves
- * the others out of a core and reads them from the file. The kernel does not
- * count the processes that map a page, so Pss is Rss, a page another process
- * also maps being counted whole to each. Swap is the region's entries that
- * name a slot of swap (`paging_user_swapped`), and SwapPss the same, as Pss
- * is Rss. AnonHugePages is what transparent huge pages map in the region,
- * the huge zero page aside (`paging_user_huge`), and THPeligible whether a
- * fault may map one there (`thp_region_eligible`), after Locked, as in
- * Linux's order. Locked is Rss for a locked region,
- * flagged `lo`, and `lf` when it is locked on fault; a mapping of
- * memfd_secret is flagged `dd`, left out of a core file, and a sealed region
- * `sl`, last, as Linux's highest bit. Where the protection keys are on, the
- * region's key comes before the flags, as `ProtectionKey:`.
- * -EACCES for a caller `procfs_may_read_mem` refuses, as for maps.
+ * shared or private by the region's type. A private region read from a file, a
+ * mapping or a segment of the image, has as anonymous memory the pages written
+ * since, the ones Linux has copied from the file; gdb's gcore leaves the others
+ * out of a core and reads them from the file. The kernel does not count the
+ * processes that map a page, so Pss is Rss, a page another process also maps
+ * being counted whole to each. Swap is the region's entries that name a slot of
+ * swap (`paging_user_swapped`), and for a mapping of memory shared or not
+ * writable, the pages of its file that it covers and that are in swap
+ * (`shmem_swapped_in`), as Linux's smaps counts shmem_swap_usage; SwapPss is
+ * the same, as Pss is Rss. AnonHugePages is what transparent huge pages map in
+ * the region, the huge zero page aside (`paging_user_huge`), and THPeligible
+ * whether a fault may map one there (`thp_region_eligible`), after Locked, as
+ * in Linux's order. Locked is Rss for a locked region, flagged `lo`, and `lf`
+ * when it is locked on fault; a mapping of memfd_secret is flagged `dd`, left
+ * out of a core file, and a sealed region `sl`, last, as Linux's highest bit.
+ * Where the protection keys are on, the region's key comes before the flags, as
+ * `ProtectionKey:`. -EACCES for a caller `procfs_may_read_mem` refuses, as for
+ * maps.
  */
 static int procfs_gen_smaps(struct procfs_text *t, int pid)
 {
@@ -2904,6 +2907,12 @@ static int procfs_gen_smaps(struct procfs_text *t, int pid)
         ap_smaps_kb(t, "Anonymous:", !of_file ? clean + dirty : shared ? 0 : anon);
         ap_smaps_kb(t, "AnonHugePages:", paging_user_huge(mm->dir, r->start, r->end));
         swapped = paging_user_swapped(mm, r->start, r->end);
+        if (r->file && filemap_in_memory(r->file) && (shared || !(r->prot & VM_PROT_WRITE)) &&
+            filemap_shmem(r->file)) {
+            swapped += (unsigned long)shmem_swapped_in(
+                filemap_shmem(r->file), r->pgoff,
+                r->pgoff + (uint32_t)((r->end - r->start) / PAGE_SIZE) - 1u);
+        }
         ap_smaps_kb(t, "Swap:", swapped);
         ap_smaps_kb(t, "SwapPss:", swapped);
         ap_smaps_kb(t, "Locked:", (r->prot & VM_PROT_LOCKED) ? clean + dirty : 0);
@@ -5171,7 +5180,10 @@ static void ap_frames_as_kb(struct procfs_text *t, size_t frames)
  * takes off `totalreserve_pages`; never below 0. Linux keeps back up to half
  * of the caches as well, for the working set they hold, which here would
  * move the figure as frames pass between the free count and the caches, and
- * the leak probes judge it across such moves. SwapCached, which IGT
+ * the leak probes judge it across such moves. Shmem is the frames of tmpfs
+ * files, memfds, System V segments and shared anonymous memory (mm/shmem.h),
+ * which Cached includes, as Linux's does, but not MemAvailable, since only
+ * swap can take them. SwapCached, which IGT
  * adds to Cached, is the frames the swap cache holds, and SwapTotal and
  * SwapFree the slots of the swap areas and the free ones (mm/swap.h).
  * Active and Inactive, with their anon and file parts, and
@@ -5218,11 +5230,13 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     struct lru_counts lru;
     struct rmap_counts rmap;
     struct swap_counts swap;
+    struct shmem_counts shmem;
 
     kheap_stats(&heap_pages, &heap_bytes);
     lru_counts(&lru);
     rmap_counts(&rmap);
     swap_counts(&swap);
+    shmem_counts(&shmem);
 
     ap_str(t, "MemTotal:       ");
     ap_frames_as_kb(t, total);
@@ -5234,7 +5248,7 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_str(t, "Buffers:        ");
     ap_frames_as_kb(t, buffers);
     ap_str(t, "Cached:         ");
-    ap_frames_as_kb(t, cached);
+    ap_frames_as_kb(t, cached + shmem.resident);
     ap_str(t, "SwapCached:     ");
     ap_frames_as_kb(t, (size_t)swap.cached);
     ap_str(t, "Active:         ");
@@ -5280,6 +5294,8 @@ static int procfs_gen_meminfo(struct procfs_text *t)
     ap_frames_as_kb(t, committed);
     ap_str(t, "AnonHugePages:  ");
     ap_frames_as_kb(t, (size_t)anon_huge * 512u);
+    ap_str(t, "Shmem:          ");
+    ap_frames_as_kb(t, shmem.resident);
     ap_str(t, "KReclaimable:   ");
     ap_frames_as_kb(t, kreclaim);
     ap_str(t, "Slab:           ");
@@ -6281,8 +6297,8 @@ static int procfs_gen_slabinfo(struct procfs_text *t)
 /**
  * Render /proc/sysvipc/shm, sem or msg, for `origin`: Linux's heading and a
  * line for each object of that kind, in its columns, from the key, the id
- * and the bits in octal to the times, which ipcs reads. A segment's
- * resident and swapped bytes are its size and 0, since nothing is swapped.
+ * and the bits in octal to the times, which ipcs reads, and a segment's
+ * bytes in memory and in swap.
  */
 static int procfs_gen_sysvipc(struct procfs_text *t, int origin)
 {
@@ -6330,8 +6346,8 @@ static int procfs_gen_sysvipc(struct procfs_text *t, int origin)
             ap_u32_width(t, (uint32_t)r.t2, 11);
         }
         if (kind == SYSV_SHM) {
-            ap_u32_width(t, r.a, 22);
-            ap_u32_width(t, 0, 22);
+            ap_u64_width(t, r.rss, 22);
+            ap_u64_width(t, r.swap, 22);
         }
         ap_ch(t, '\n');
     }

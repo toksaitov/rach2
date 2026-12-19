@@ -31,6 +31,7 @@ struct sysv_row {
     uint32_t uid, gid, cuid, cgid;
     uint32_t a, b, c, d, e;
     int64_t t0, t1, t2;
+    uint64_t rss, swap; /* a segment's bytes in memory and in swap */
 };
 
 /* The handlers of the System V calls, which arch_syscall_init enters in the
