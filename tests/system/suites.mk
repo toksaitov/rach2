@@ -1929,7 +1929,8 @@ $(IMAGES_DIR)/mempressure-swap.disk: $(MKMBR)
 # files and hold heaps beside a dirtying writer, virtio-gpu and i915 objects
 # and a holder of memory, under memory.low and memory.high, with sshd probed
 # from the host, on a RAM root and a private data disk of 2 GiB, sparse, with
-# one ext2 partition.
+# one ext2 partition; and the same with keys pressed on a USB keyboard and a
+# USB stick read beside it.
 $(ARCH_BUILD)/utils/sbin/test/stall-load: tests/kvm/stall-load.c $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.stall",
-  "summary": "The load that stalled the Lenovo: six programs mapping files and holding heaps, a dirtying writer, virtio-gpu and i915 objects and a holder of memory, with sshd probed from the host, under memory.low and memory.high",
+  "summary": "The load that stalled the Lenovo: six programs mapping files and holding heaps, a dirtying writer, virtio-gpu and i915 objects and a holder of memory, with sshd probed from the host, under memory.low and memory.high, and keys pressed on a USB keyboard and a USB stick read beside it",
   "cases": [
     {
       "case_id": "machine.stall.capacity",
@@ -230,6 +230,261 @@
         }
       ],
       "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "image",
+        "reason": "the fixture deliberately exhausts memory on a private QEMU machine with a disposable data disk"
+      }
+    },
+    {
+      "case_id": "machine.stall.usb",
+      "behavior": "The capacity case with a USB keyboard and a USB stick on qemu-xhci: the scenario presses a key every 100 ms through QMP while the load reads the stick around the cache; the kernel ends the holder alone while sshd answers every probe, and keys come and the stick is read in the baseline and the hold with no read failing; each press's delay, the stick's longest read and the USB pump's longest hold of the big lock are printed",
+      "units": [
+        "tests/kvm/stall-load.c",
+        "tests/kvm/stall-load-init.sh",
+        "tests/cases/machine/stall_scenario.c",
+        "tests/cases/machine/stall_peer.c"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "mode": "capacity"
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "stall_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "root in a disposable guest only",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          },
+          {
+            "fixture": "disk",
+            "names": [
+              "data-disk"
+            ]
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case ends the guest and the peer and removes the disk overlay, retaining evidence on failure"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "guest",
+          "does": "boot the private RAM root with a fresh data disk until sshd and the echo service listen"
+        },
+        {
+          "step_id": "load",
+          "stage": "execute",
+          "machine": "guest",
+          "does": "start the peer, run the load to its readings and status while pressing a key every 100 ms, and stop the peer"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "guest",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": "stall-image",
+            "disks": [
+              {
+                "name": "data-disk",
+                "base": "data-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              },
+              {
+                "name": "stick",
+                "bus": "device",
+                "id": "stick",
+                "size_bytes": 67108864
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 1073741824,
+            "firmware": "direct",
+            "devices": [
+              {
+                "model": "virtio-net-pci",
+                "restrict": true,
+                "forwards": [
+                  {
+                    "protocol": "tcp",
+                    "port": 0,
+                    "guest_port": 22
+                  },
+                  {
+                    "protocol": "tcp",
+                    "port": 1,
+                    "guest_port": 7
+                  }
+                ]
+              },
+              {
+                "model": "edu"
+              },
+              {
+                "model": "qemu-xhci",
+                "id": "xhci"
+              },
+              {
+                "model": "usb-kbd",
+                "bus": "xhci.0"
+              },
+              {
+                "model": "usb-storage",
+                "bus": "xhci.0",
+                "drive": "stick"
+              }
+            ],
+            "display": "virtio-gpu",
+            "boot_options": [
+              "rach2.i915fake",
+              "stall.mode=capacity",
+              "stall.baseline=10",
+              "stall.hold=90",
+              "stall.usb=100"
+            ]
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [
+        {
+          "service_id": "peer",
+          "program": "stall_peer",
+          "ready": "stall_peer: ready",
+          "does": "time sshd's identification on a new connection every two seconds and stream through the echo service, printing the result on SIGTERM"
+        }
+      ],
+      "assertions": [
+        {
+          "assertion_id": "load",
+          "checks": "The load reached its readings and the guest reported status zero",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "answered",
+          "checks": "Every probe of sshd from the host had the server's identification, and the echo stream returned bytes and was never lost",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "victim",
+          "checks": "The holder alone died, of SIGKILL, and the kernel counted exactly one OOM kill",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "usb",
+          "checks": "Key presses on the USB keyboard reached the load's reader in the baseline and the hold, and the USB stick was read in the hold, with no read failing",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        },
+        {
+          "witness_id": "window",
+          "kind": "counter",
+          "means": "the load printed a five-second record of its baseline or hold",
+          "limit": 14
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 900000000,
+          "ceiling_us": 1800000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 1200000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 120000000,
+            "ceiling_us": 360000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 1610612736,
+        "disk_bytes": 872415232,
+        "locks": [],
+        "ports": 2,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "stall-image",
+          "node": "images/stall-load.krffs",
+          "per_architecture": true
+        },
+        {
+          "name": "data-image",
+          "node": "images/stall-load.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "stall_peer",
+          "node": "tests/cases/machine/stall_peer",
+          "per_architecture": false
+        },
+        {
+          "name": "stall_scenario",
+          "node": "tests/cases/machine/stall_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/stall_scenario.c:129",
+          "assumes": "the scenario presses a key every 100 ms as the stimulus, waiting for each press's time on the host's monotonic clock; the case judges only that presses and reads came, and prints the delays, never judging elapsed time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "image",
