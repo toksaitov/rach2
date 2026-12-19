@@ -595,3 +595,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the case waits, by the desktop's primary selection, until the paste has replaced the selected text, and again until Ctrl+A has selected the pasted text, before it sends Ctrl+C (facf02833). Nothing in the system.
 * Status: unreported.
 * Next: try GTK 3's main branch, and the same keys on X11, where the same nested loop runs. A report can carry the key sequence above. GTK 4's text widgets, which paste through `GdkClipboard`, were not read.
+
+## FreeRDP's NTLM server refuses a client that does not ask for the server's name
+
+* Project: FreeRDP 3.34.2, `freerdp-3.34.2.tar.gz`, SHA-256 `190007b45a08cccc9a46cd1f792e7e67680a2c545398a3a9a3e99b142e64ba94`.
+* Fails: WinPR's NTLM server refuses a NEGOTIATE_MESSAGE without `NTLMSSP_REQUEST_TARGET`, which MS-NLMP 2.2.2.5 leaves to the client. `ntlm_read_NegotiateMessage()` requires that flag with `NTLMSSP_NEGOTIATE_NTLM` and `NTLMSSP_NEGOTIATE_UNICODE` (`winpr/libwinpr/sspi/NTLM/ntlm_message.c:582`), `ntlm_read_negotiate_flags()` fails the message when one is missing (`:491`), and AcceptSecurityContext returns `SEC_E_INTERNAL_ERROR`, upon which CredSSP ends the connection before any password is checked. Nothing else needs the flag: the CHALLENGE_MESSAGE carries the target info whatever the client asked (`:934`), and the target's name only when it asked (`:928`).
+* Found: 2026-12-19, on the Lenovo, in milestone 92, when the owner's Jump Desktop could not sign in to the remote desktop with the right name and password while Windows App could. rdpd's log has `NTLM_NEGOTIATE_MESSAGE::NegotiateFlags invalid flags 0xe0080231, 0x00000205 required` at 11:21:52, 11:21:56, 11:22:11, 11:22:18 and 12:39 (UTC+6).
+* Reproduction: give the server a NEGOTIATE_MESSAGE with Jump Desktop's flags, `0xe0080231`: UNICODE, SIGN, SEAL, NTLM, extended session security, 128, KEY_EXCH and 56. `build/rdp/ntlm-case` does, and against the library without the patch below its cases `jump-desktop` and `jump-desktop-no-mic` fail with the log line above.
+* Evidence: task #6598, which holds rdpd's log lines; `tests/system/rdp/tcp/ntlm-case.c`, the case `ntlm_clients` of `tests/system/rdp/tcp/cases.sh`.
+* Rach2: `vendor/freerdp/ntlm-negotiate-flags.patch` requires only `NTLMSSP_NEGOTIATE_NTLM` and `NTLMSSP_NEGOTIATE_UNICODE`, in the commit that adds it. It keeps Unicode, which MS-NLMP lets a client replace with OEM, since the server reads every name of the AUTHENTICATE_MESSAGE as UTF-16 (`:1166` to `:1187`) and would misread an OEM one.
+* Status: unreported.
+* Next: check FreeRDP's current master for the same check, then send the change, with OEM either refused or read as OEM.
