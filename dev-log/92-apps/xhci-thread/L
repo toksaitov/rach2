@@ -1,0 +1,6 @@
+#!/bin/sh
+# L CMD: run CMD as root on the Lenovo over Tailscale, bounded by ssh's keep-alive.
+exec ssh -i "$RACH2_MACHINE_KEY" -o BatchMode=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o LogLevel=ERROR \
+    -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no \
+    "root@$RACH2_MACHINE_ADDRESS" "$@"
