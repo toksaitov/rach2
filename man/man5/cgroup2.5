@@ -188,7 +188,8 @@ event.
 .It Pa memory.stat
 The charge as anonymous memory.
 .It Pa memory.swap.* , memory.zswap.*
-Take their writes and report no swap.
+Take their writes and report no swap, since a group is charged no page in
+swap.
 .It Pa pids.current , pids.peak
 The live threads in the cgroup and its descendants, and the most since
 the cgroup was made.

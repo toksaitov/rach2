@@ -11757,9 +11757,9 @@ static long do_mlock(uintptr_t addr, uintptr_t len, uint32_t bits)
 
 /**
  * mlock(addr, len): lock the pages of a range in memory, as `do_mlock`
- * says. There is no swap, so a page stays in memory whether or not it is
- * locked; the lock brings the pages in, counts them in VmLck, holds them to
- * RLIMIT_MEMLOCK and keeps madvise from dropping them.
+ * says. Swap passes a locked page over; the lock brings the pages in,
+ * counts them in VmLck, holds them to RLIMIT_MEMLOCK and keeps madvise from
+ * dropping them.
  */
 long sys_mlock(isr_params_t *params)
 {

@@ -777,8 +777,8 @@ given, before rounding it up to a page boundary: a range that runs past
 the top of user space is refused, a length that would round up to 0 among
 them.
 .Ss Locking and residency
-There is no swap, so every page a process has stays in memory; locking
-brings the pages in and counts them, as Linux does.
+Swap passes a locked page over, so every page of a locked region stays in
+memory; locking brings the pages in and counts them, as Linux does.
 .Fn mlock ,
 call 150, brings in each page of the range and marks its regions locked;
 .Fn mlock2 ,
