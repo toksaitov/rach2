@@ -98,19 +98,11 @@ struct obj {
     struct page_model *model;
 };
 
-/* SHM_INFO's record, as musl lays out struct shm_info. */
-struct shm_use {
-    int used_ids;
-    unsigned long tot, rss, swp, attempts, successes;
-};
-
-struct cachestat_range {
-    uint64_t off, len;
-};
-
-struct cachestat_out {
-    uint64_t cache, dirty, writeback, evicted, recently_evicted;
-};
+/* cachestat's struct cachestat is five 64-bit words, the evicted pages the
+ * fourth, and its range two, the offset and the length; 0 and 0 is the whole
+ * file. */
+#define CS_WORDS   5
+#define CS_EVICTED 3
 
 static int failures;
 static struct obj objs[OBJS];
@@ -208,11 +200,12 @@ static long long sysvipc_swap(int id)
     }
     while (fgets(line, sizeof(line), f)) {
         long long col[16];
+        unsigned long long mode;
         int key, shmid, n;
 
         n = sscanf(line,
                    "%d %d %llo %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld",
-                   &key, &shmid, &col[0], &col[1], &col[2], &col[3], &col[4], &col[5], &col[6],
+                   &key, &shmid, &mode, &col[1], &col[2], &col[3], &col[4], &col[5], &col[6],
                    &col[7], &col[8], &col[9], &col[10], &col[11], &col[12], &col[13]);
         if (n == 16 && shmid == id) {
             v = col[13];
@@ -226,13 +219,12 @@ static long long sysvipc_swap(int id)
 /** cachestat's evicted pages of the file `fd`, or -1. */
 static long long evicted_pages(int fd)
 {
-    struct cachestat_range r = {0, 0};
-    struct cachestat_out out;
+    uint64_t r[2] = {0, 0}, out[CS_WORDS];
 
-    if (syscall(SYS_CACHESTAT, fd, &r, &out, 0) != 0) {
+    if (syscall(SYS_CACHESTAT, fd, r, out, 0) != 0) {
         return -1;
     }
-    return (long long)out.evicted;
+    return (long long)out[CS_EVICTED];
 }
 
 /** The pattern's word `i` of page `page` of object `o` in version `ver`,
@@ -545,7 +537,7 @@ static int push(long unit_kb, long base_kb, long made_kb, const char *when)
 /** Check that each object has pages in swap by its own count. */
 static void check_out(void)
 {
-    struct shm_use use;
+    struct shm_info use;
     char what[160];
     long long ev;
     long sw;
@@ -564,12 +556,12 @@ static void check_out(void)
     }
     sw = smaps_swap_kb(objs[OBJ_SHM].map);
     memset(&use, 0, sizeof(use));
-    if (shmctl(0, SHM_INFO, (struct shmid_ds *)(void *)&use) < 0 || use.swp == 0 || sw <= 0 ||
+    if (shmctl(0, SHM_INFO, (struct shmid_ds *)(void *)&use) < 0 || use.shm_swp == 0 || sw <= 0 ||
         sysvipc_swap(shm_id) <= 0) {
         snprintf(what, sizeof(what),
                  "shm: SHM_INFO gives %lu pages in swap and %lu in memory, smaps %ld kB, "
                  "/proc/sysvipc/shm %lld bytes",
-                 use.swp, use.rss, sw, sysvipc_swap(shm_id));
+                 use.shm_swp, use.shm_rss, sw, sysvipc_swap(shm_id));
         fail(what);
     }
     sw = smaps_swap_kb(objs[OBJ_ANON].map);
