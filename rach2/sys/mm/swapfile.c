@@ -23,6 +23,7 @@
 #include "../lib/kstring.h"
 #include "../proc/mutex.h"
 #include "../proc/process.h"
+#include "../rtc.h"
 
 /* Linux's swap header (include/linux/swap.h, union swap_header): the
  * signature in the last ten bytes of the first page, and from byte 1024 the
@@ -374,6 +375,68 @@ static void area_free(struct swap_area *a)
     k_memset(a, 0, sizeof(*a));
 }
 
+/* Pages each code encrypts to time it: 1/4 MiB. */
+#define SPEED_PAGES 64
+
+/**
+ * Time the AES code in use over `SPEED_PAGES` pages of `page`, encrypted
+ * in place with the key `xts`. MiB/s, or 0 when the clock did not move or
+ * the run took past four seconds.
+ */
+static uint32_t crypt_speed(const struct aes_xts *xts, uint8_t *page)
+{
+    int64_t t0, ns;
+    uint32_t i;
+
+    t0 = rtc_monotonic_ns();
+    for (i = 0; i < SPEED_PAGES; i++) {
+        aes_xts_encrypt(xts, i, page, page, PAGE_SIZE);
+    }
+    ns = rtc_monotonic_ns() - t0;
+    if (ns <= 0 || ns > (int64_t)0xffffffffu) {
+        return 0;
+    }
+    /* 1/4 MiB in ns nanoseconds is 10^9 / 4 / ns MiB/s */
+    return 250000000u / (uint32_t)ns;
+}
+
+/**
+ * Log the speed of the code in use, and of the portable code too when
+ * AES-NI is in use, as Linux logs its RAID code's speed at boot: what
+ * encryption costs a page that swap writes or reads. Logs nothing when no
+ * memory is free. Under swapon's lock, before any area has a key, so that
+ * switching the code for the portable code's run touches no page.
+ */
+static void crypt_log(void)
+{
+    struct aes_xts *xts;
+    uint8_t *page;
+    uint32_t ni, ct;
+
+    xts = kmalloc(sizeof(*xts));
+    page = kmalloc(PAGE_SIZE);
+    if (xts && page) {
+        k_memset(page, 0, PAGE_SIZE);
+        aes_xts_setkey(xts, page);
+        ct = crypt_speed(xts, page);
+        if (aes_ni()) {
+            ni = ct;
+            (void)aes_use_ni(0);
+            ct = crypt_speed(xts, page);
+            (void)aes_use_ni(1);
+            klog(KLOG_INFO, "swap",
+                 "crypt: XTS-AES-256 by AES-NI, its known answers right, %u MiB/s; the "
+                 "portable code %u MiB/s",
+                 ni, ct);
+        } else {
+            klog(KLOG_INFO, "swap",
+                 "crypt: XTS-AES-256 by the portable code, its known answers right, %u MiB/s", ct);
+        }
+    }
+    kfree(page);
+    kfree(xts);
+}
+
 /**
  * Choose the AES code at the first swapon that encrypts, and check it
  * against its known answers (`aes_selftest`): AES-NI where `arch_aes_ni`
@@ -406,8 +469,7 @@ static int crypt_ready(void)
         }
     }
     _crypt = 1;
-    klog(KLOG_INFO, "swap", "crypt: XTS-AES-256 by %s, its known answers right",
-         aes_ni() ? "AES-NI" : "the portable code");
+    crypt_log();
     return 0;
 }
 
