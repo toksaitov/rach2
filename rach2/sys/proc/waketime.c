@@ -25,10 +25,7 @@ uint32_t waketime_clock(void)
     return (uint32_t)sec * 1000000u + (uint32_t)ns / 1000u;
 }
 
-/** Read `cpu`'s completed and current lock waits at `now`. Completed
- * waits change under the big lock. A new waiter publishes its start
- * before its flag; it cannot complete while this reader holds the lock. */
-static uint32_t queue_lock(int cpu, uint32_t now)
+uint32_t waketime_lock_waits(int cpu, uint32_t now)
 {
     const struct percpu *c = &cpu_table[cpu];
     uint32_t us = c->wake_bkl_total;
@@ -49,7 +46,7 @@ static void account(struct wake_record *w, uint32_t now)
     uint32_t elapsed = now - w->since;
 
     if (w->phase == 1) {
-        uint32_t locked = queue_lock(w->cpu, now) - w->queue_bkl;
+        uint32_t locked = waketime_lock_waits(w->cpu, now) - w->queue_bkl;
 
         w->part[WAKE_QUEUE] += elapsed;
         w->part[WAKE_QUEUE_BKL] += locked < elapsed ? locked : elapsed;
@@ -156,7 +153,7 @@ void waketime_state(process_t *p, unsigned int phase, int cpu)
     w->phase = phase;
     w->cpu = cpu;
     if (phase == 1) {
-        w->queue_bkl = queue_lock(cpu, now);
+        w->queue_bkl = waketime_lock_waits(cpu, now);
     }
 }
 

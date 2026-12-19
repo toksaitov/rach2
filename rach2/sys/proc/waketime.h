@@ -33,6 +33,13 @@ struct process;
  * whatever reads it underneath, or 0 before the scheduler runs. */
 uint32_t waketime_clock(void);
 
+/** The microseconds, modulo 2^32, that processor `cpu` has spent waiting for
+ * the big lock, its completed waits and the one under way at `now`.
+ * Completed waits change under the big lock. A new waiter publishes its
+ * start before its flag; it cannot complete while the caller holds the
+ * lock. */
+uint32_t waketime_lock_waits(int cpu, uint32_t now);
+
 /** Start a timed wake of blocked user thread `p` at tick `due`.
  * A kernel thread has no user return and starts no record.
  * The caller holds the run queues' lock, under which a wake moves the

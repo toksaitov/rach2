@@ -9,9 +9,11 @@
 #include "../fs/procfs.h"
 #include "../lib/spinlock.h"
 #include "../proc/cgroup/tree.h"
+#include "../proc/percpu.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
+#include "../proc/waketime.h"
 #include "../timer.h"
 #include "pressure.h"
 
@@ -71,6 +73,18 @@ static struct spinlock psi_lock = SPINLOCK_INIT_NAMED("psi");
  * their group's limit (PSI_TF_LIMIT). Under `psi_lock`. */
 static uint32_t nr_mem_run, nr_mem_io, nr_mem_sleep, nr_io;
 static uint32_t lim_run, lim_io, lim_sleep;
+
+/* The threads stalled on memory and asleep in a throttle or a disk's wait
+ * that the last tick found ready or running, woken but not yet past their
+ * mark, and those of them that stall for their group's limit
+ * (`psi_woken_sample`). Under `psi_lock`. */
+static uint32_t mem_woken, mem_woken_lim;
+
+/* The processors that spun for the big lock over the last tick, rounded,
+ * and the waits for it that every processor had made and the clock at that
+ * tick (`psi_spin_sample`). `spinning` is under `psi_lock`; the others are
+ * the tick's. */
+static uint32_t spinning, spin_total, spin_clock;
 
 /* The processors in each state, of `share_of` that have a thread to run
  * or one stalled, as the counts stood at the last change; and the
@@ -174,27 +188,37 @@ static void psi_count(void)
  * among the ready, as many as there are, and the rest to sleep on the big
  * lock or another wait inside the stall: those still have work, as Linux
  * counts a task's TSK_MEMSTALL whether or not it runs, and without them a
- * stall whose threads all waited for the big lock counted nothing. The
- * same is done again with the stalls for a group's limit left out, those
- * that run counted as work and those that sleep as idle, for `any`. Under
- * `psi_lock`.
+ * stall whose threads all waited for the big lock counted nothing. Those
+ * asleep in a throttle or a disk's wait that the tick found woken
+ * (`psi_woken_sample`) are taken to be among the ready too, ahead of the
+ * rest, and not as work, and as many as processors spun for the big lock
+ * (`psi_spin_sample`) are left out of the ready. The same is done again
+ * with the stalls for a group's limit left out, those that run counted as
+ * work and those that sleep as idle, for `any`. Under `psi_lock`.
  */
 static void psi_share(uint32_t ready_less)
 {
     uint32_t cpus = (uint32_t)smp_cpu_count(), ready = sched_nr_running(), mem, work, asleep, n;
     uint32_t run = nr_mem_run - lim_run, sleep = nr_mem_sleep - lim_sleep;
+    uint32_t waits = nr_mem_io - lim_io + sleep, woken, others;
 
+    ready_less += spinning;
     ready = ready > ready_less ? ready - ready_less : 0;
-    mem = run + nr_mem_io - lim_io + sleep;
-    work = ready > run ? ready - run : 0;
-    asleep = run > ready ? run - ready : 0;
-    n = lesser(ready + asleep + nr_io + sleep, cpus);
+    woken = lesser(lesser(mem_woken - mem_woken_lim, waits), ready);
+    others = ready - woken;
+    mem = run + waits;
+    work = others > run ? others - run : 0;
+    asleep = run > others ? run - others : 0;
+    n = lesser(ready + asleep + nr_io + sleep - woken, cpus);
     short_some = lesser(mem, n);
     short_full = lesser(mem, n - lesser(work, n));
-    mem = nr_mem_run + nr_mem_io + nr_mem_sleep;
-    work = ready > nr_mem_run ? ready - nr_mem_run : 0;
-    asleep = nr_mem_run > ready ? nr_mem_run - ready : 0;
-    n = lesser(ready + asleep + nr_io + nr_mem_sleep, cpus);
+    waits = nr_mem_io + nr_mem_sleep;
+    woken = lesser(lesser(mem_woken, waits), ready);
+    others = ready - woken;
+    mem = nr_mem_run + waits;
+    work = others > nr_mem_run ? others - nr_mem_run : 0;
+    asleep = nr_mem_run > others ? nr_mem_run - others : 0;
+    n = lesser(ready + asleep + nr_io + nr_mem_sleep - woken, cpus);
     share_of = n;
     share[STATE_SOME(PSI_MEM)] = lesser(mem, n);
     share[STATE_FULL(PSI_MEM)] = lesser(mem, n - lesser(work, n));
@@ -511,11 +535,70 @@ static void psi_groups_sample(uint64_t now)
     }
 }
 
+/**
+ * Count in `*all` the threads stalled on memory and asleep in a throttle or
+ * a disk's wait that are ready or running, woken but not yet past their
+ * mark, and in `*lim` those of them that stall for their group's limit.
+ * Linux counts such a thread as stalled and runnable (TSK_MEMSTALL_RUNNING)
+ * from its wake; here it marks the wait's end only once it runs, and a
+ * throttle's wake makes many ready at once. The big lock is held.
+ */
+static void psi_woken_sample(uint32_t *all, uint32_t *lim)
+{
+    const process_t *p;
+
+    *all = 0;
+    *lim = 0;
+    if (nr_mem_io == 0 && nr_mem_sleep == 0) {
+        return; /* read without the lock: a sample */
+    }
+    for (p = proc_list; p; p = p->next) {
+        if ((p->psi_flags & PSI_TF_MEM) && (p->psi_flags & (PSI_TF_SLEEP | PSI_TF_IO)) &&
+            (p->state == PROC_READY || p->state == PROC_RUNNING)) {
+            ++*all;
+            *lim += (p->psi_flags & PSI_TF_LIMIT) != 0;
+        }
+    }
+}
+
+/**
+ * The processors that spun for the big lock since the last call, on
+ * average, rounded: every processor's waits for it (`waketime_lock_waits`)
+ * over the time between. A thread that waits for the lock is blocked, as
+ * Linux, having no big lock, would have it asleep on a lock of its own,
+ * and a stall whose holder reclaims under the big lock otherwise counted
+ * the threads queued behind it as work. Every slot is read, since a
+ * processor that did not start leaves a gap, and its slot reads 0. From
+ * the tick, which holds the lock, so that no wait ends while it reads them.
+ */
+static uint32_t psi_spin_sample(uint32_t cpus)
+{
+    uint32_t now = waketime_clock(), total = 0, dt, spun, i;
+
+    for (i = 0; i < NR_CPUS; i++) {
+        total += waketime_lock_waits((int)i, now);
+    }
+    dt = now - spin_clock;
+    spun = total - spin_total;
+    spin_clock = now;
+    spin_total = total;
+    if (dt == 0 || dt > 1000000u || spun > dt * cpus) {
+        return 0; /* the first call, a gap, or a wait a slow reading split */
+    }
+    return (spun + dt / 2u) / dt;
+}
+
 void psi_tick(void)
 {
-    uint32_t flags = spin_lock_irqsave(&psi_lock);
+    uint32_t woken, woken_lim, spun, flags;
     uint64_t now;
 
+    psi_woken_sample(&woken, &woken_lim);
+    spun = psi_spin_sample((uint32_t)smp_cpu_count());
+    flags = spin_lock_irqsave(&psi_lock);
+    mem_woken = woken;
+    mem_woken_lim = woken_lim;
+    spinning = spun;
     psi_update();
     now = counted_at;
     spin_unlock_irqrestore(&psi_lock, flags);
