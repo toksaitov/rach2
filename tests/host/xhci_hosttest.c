@@ -3207,6 +3207,109 @@ static int iso_main(const char *arg)
     return 1;
 }
 
+/**
+ * Failures that halt an endpoint, and its recovery by Reset Endpoint and Set
+ * TR Dequeue: a transaction error on a transfer's second block, and a Split
+ * Transaction Error, xHCI's code 36, after which the state the controller
+ * wrote in the endpoint's context decides over the driver's own record,
+ * which chooses the commands that recover it.
+ */
+static void halt_rows(void)
+{
+    /* A failure on the second block. */
+    {
+        struct usb_transfer transfer;
+        struct usb_completion completion;
+        struct usb_command_result result;
+
+        bulk_pair_up();
+        transfer.setup = 0;
+        transfer.buffer = big + 2048;
+        transfer.length = 32768;
+        transfer.direction = USB_DIR_IN;
+        transfer.generation = 0x107;
+        fail_at = 2;
+        fail_code = TRB_COMPLETION_TXN_ERROR;
+        fail_left = 500;
+        CHECK("a transfer is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
+        CHECK("and held", xhci_td_hold(hc, 1, 0x107) == 0);
+        xhci_events(hc);
+        CHECK("the failure is reported once",
+              xhci_poll(hc, &completion) == 1 && xhci_poll(hc, &completion) == 0);
+        CHECK("with the bytes through the block before and the failing block's own",
+              completion.status == USB_XFER_FAILED && completion.residual == 32768 - (2048 + 3596));
+        CHECK("the endpoint is halted", xhci_endpoint_state(hc, 1, 3) == 1);
+        CHECK("and the transfer is owned", xhci_td_retired(hc, 1, 0x107) == 0);
+        CHECK("Reset Endpoint is issued", xhci_endpoint_reset(hc, 1, 3) == 0);
+        xhci_events(hc);
+        CHECK("and answered", xhci_command_done(hc, &result) == 1 && result.status == USB_XFER_OK);
+        CHECK("the transfer is owned between the reset and the dequeue",
+              xhci_td_retired(hc, 1, 0x107) == 0);
+        CHECK("Set TR Dequeue is issued", xhci_endpoint_dequeue_here(hc, 1, 3) == 0);
+        xhci_events(hc);
+        CHECK("and answered", xhci_command_done(hc, &result) == 1 && result.status == USB_XFER_OK);
+        xhci_endpoint_retire_all(hc, 1, 3);
+        CHECK("and retired after", xhci_td_retired(hc, 1, 0x107) == 1);
+        xhci_td_release(hc, 1, 0x107);
+        transfer.generation = 0x108;
+        CHECK("a transfer after the recovery is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
+        xhci_events(hc);
+        CHECK("and completes whole",
+              xhci_poll(hc, &completion) == 1 && completion.status == USB_XFER_OK);
+    }
+
+    /* A Split Transaction Error. */
+    {
+        struct usb_transfer transfer;
+        struct usb_completion completion;
+        struct usb_command_result result;
+        uint32_t *ep;
+
+        bulk_pair_up();
+        transfer.setup = 0;
+        transfer.buffer = big + 2048;
+        transfer.length = 32768;
+        transfer.direction = USB_DIR_IN;
+        transfer.generation = 0x130;
+        fail_at = 2;
+        fail_code = 36;
+        fail_left = 500;
+        CHECK("a transfer is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
+        CHECK("and held", xhci_td_hold(hc, 1, 0x130) == 0);
+        xhci_events(hc);
+        CHECK("a split transaction error is reported",
+              xhci_poll(hc, &completion) == 1 && completion.status == USB_XFER_FAILED);
+        CHECK("and halts the endpoint", xhci_endpoint_state(hc, 1, 3) == XHCI_EP_HALTED);
+        ep = context_entry(hc, hc->slots[1].ctx, 3);
+        ep[0] = (ep[0] & ~7u) | 3u;
+        CHECK("a context that says Stopped is believed over the record",
+              xhci_endpoint_state(hc, 1, 3) == XHCI_EP_STOPPED);
+        ep[0] = (ep[0] & ~7u) | 1u;
+        CHECK("and one that says Running", xhci_endpoint_state(hc, 1, 3) == XHCI_EP_RUNNING);
+        ep[0] = (ep[0] & ~7u) | 4u;
+        CHECK("and one that says Error", xhci_endpoint_state(hc, 1, 3) == XHCI_EP_ERROR);
+        ep[0] = (ep[0] & ~7u) | 2u;
+        CHECK("and one that says Halted", xhci_endpoint_state(hc, 1, 3) == XHCI_EP_HALTED);
+        ep[0] &= ~7u;
+        CHECK("a context that says nothing leaves the record",
+              xhci_endpoint_state(hc, 1, 3) == XHCI_EP_HALTED);
+        CHECK("Reset Endpoint is issued", xhci_endpoint_reset(hc, 1, 3) == 0);
+        xhci_events(hc);
+        CHECK("and answered", xhci_command_done(hc, &result) == 1 && result.status == USB_XFER_OK);
+        CHECK("Set TR Dequeue is issued", xhci_endpoint_dequeue_here(hc, 1, 3) == 0);
+        xhci_events(hc);
+        CHECK("and answered", xhci_command_done(hc, &result) == 1 && result.status == USB_XFER_OK);
+        xhci_endpoint_retire_all(hc, 1, 3);
+        CHECK("and the transfer is retired", xhci_td_retired(hc, 1, 0x130) == 1);
+        xhci_td_release(hc, 1, 0x130);
+        transfer.generation = 0x131;
+        CHECK("a transfer after the recovery is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
+        xhci_events(hc);
+        CHECK("and completes whole",
+              xhci_poll(hc, &completion) == 1 && completion.status == USB_XFER_OK);
+    }
+}
+
 /** Run every row, or with `--iso-only` the isochronous rows alone, or with
  * `--iso=NAME` the one named. */
 int main(int argc, char **argv)
@@ -4627,47 +4730,7 @@ int main(int argc, char **argv)
                                          completion.generation == 0x106);
     }
 
-    /* A failure on the second block. */
-    {
-        struct usb_transfer transfer;
-        struct usb_completion completion;
-        struct usb_command_result result;
-
-        bulk_pair_up();
-        transfer.setup = 0;
-        transfer.buffer = big + 2048;
-        transfer.length = 32768;
-        transfer.direction = USB_DIR_IN;
-        transfer.generation = 0x107;
-        fail_at = 2;
-        fail_code = TRB_COMPLETION_TXN_ERROR;
-        fail_left = 500;
-        CHECK("a transfer is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
-        CHECK("and held", xhci_td_hold(hc, 1, 0x107) == 0);
-        xhci_events(hc);
-        CHECK("the failure is reported once",
-              xhci_poll(hc, &completion) == 1 && xhci_poll(hc, &completion) == 0);
-        CHECK("with the bytes through the block before and the failing block's own",
-              completion.status == USB_XFER_FAILED && completion.residual == 32768 - (2048 + 3596));
-        CHECK("the endpoint is halted", xhci_endpoint_state(hc, 1, 3) == 1);
-        CHECK("and the transfer is owned", xhci_td_retired(hc, 1, 0x107) == 0);
-        CHECK("Reset Endpoint is issued", xhci_endpoint_reset(hc, 1, 3) == 0);
-        xhci_events(hc);
-        CHECK("and answered", xhci_command_done(hc, &result) == 1 && result.status == USB_XFER_OK);
-        CHECK("the transfer is owned between the reset and the dequeue",
-              xhci_td_retired(hc, 1, 0x107) == 0);
-        CHECK("Set TR Dequeue is issued", xhci_endpoint_dequeue_here(hc, 1, 3) == 0);
-        xhci_events(hc);
-        CHECK("and answered", xhci_command_done(hc, &result) == 1 && result.status == USB_XFER_OK);
-        xhci_endpoint_retire_all(hc, 1, 3);
-        CHECK("and retired after", xhci_td_retired(hc, 1, 0x107) == 1);
-        xhci_td_release(hc, 1, 0x107);
-        transfer.generation = 0x108;
-        CHECK("a transfer after the recovery is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
-        xhci_events(hc);
-        CHECK("and completes whole",
-              xhci_poll(hc, &completion) == 1 && completion.status == USB_XFER_OK);
-    }
+    halt_rows();
 
     /* A failed translation, and a third transfer with no record free. */
     {
