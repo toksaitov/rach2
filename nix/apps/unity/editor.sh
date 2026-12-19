@@ -241,6 +241,8 @@ nodes()
 }
 if command -v wlr-randr > /dev/null; then
     wlr-randr --output "\$(wlr-randr | awk 'NR == 1 { print \$1 }')" --custom-mode $size
+else
+    echo "editor: no wlr-randr, so the desktop keeps wlroots' 1280x720" >&2
 fi
 timeout -k 5 60 glxinfo -B > '$out/glxinfo.txt' 2>&1
 if [ -n '$hub_up' ]; then

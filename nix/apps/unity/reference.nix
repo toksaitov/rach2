@@ -1,7 +1,7 @@
 # A second GPU for the reference guest (nix/reference/run.sh), virtio-gpu-gl
 # under QEMU's egl-headless display on the host's llvmpipe, so that editor.sh
 # can be tried there on a render node whose OpenGL is virgl's.
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
 let
   mesa = pkgs.mesa;
   # QEMU's EGL is libglvnd's, which finds Mesa only through these variables on
@@ -21,8 +21,8 @@ let
 in
 {
   virtualisation.qemu.package = qemu;
-  # The last -display is QEMU's, and the module's own is `none`.
-  virtualisation.qemu.options = [
+  # The last -display is QEMU's, and the reference's own is `none`.
+  virtualisation.qemu.options = lib.mkAfter [
     "-device virtio-gpu-gl-pci"
     "-display egl-headless,rendernode=/dev/dri/renderD128"
   ];
