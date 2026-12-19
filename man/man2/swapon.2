@@ -159,6 +159,25 @@ with no room fails with
 .Er ENOMEM
 and loses no page, and that one run while processes fork, fault and exit
 on swapped pages brings every page back as it was written.
+.Pp
+The manual check
+.Pa tests/musl/swapiomusl.c ,
+run from the debug shell of a QEMU machine of 128 MiB booted with
+.Ql rach2.blocklag=1 rach2.lagdeadline=100000
+as
+.Ql exec /musl/swapiomusl /dev/disk0p1
+with a partition of 4 MiB that
+.Xr mkswap 8
+has prepared, drives the lag device's control file
+.Pa /sys/kernel/debug/block/lag
+.Pq Xr debugfs 5 :
+it fills the swap, fails its writes and then the reads of one process, and
+holds its reads, and checks that no page is lost, that a read that failed
+ends in
+.Dv SIGBUS
+and a call that needs the page in
+.Er EFAULT ,
+that no lock is held across a held read, and that every slot comes back.
 .Sh ERRORS
 .Bl -tag -width ETXTBSY
 .It Er EPERM
