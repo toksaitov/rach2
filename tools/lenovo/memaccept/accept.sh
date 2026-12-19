@@ -59,7 +59,9 @@
 # their bounds over its time: no ping gap over 1 s, every ssh probe done
 # within 3 s, no remote desktop connection dropped. Case 3 passes only when
 # every ssh probe over its time was answered too. The probes' figures over
-# every case's time are in the table.
+# every case's time are in the table. A probe counts in the case in whose
+# time it ended, so that a connection the next case's load ends fails that
+# case and not the one it began in.
 #
 # Nobody types anything: the run asks for no password, licence or key, and
 # stops when the owner connects to HOST or a program asks for one; with OWNER
@@ -394,17 +396,18 @@ pinggap()
         END { if (e - p > g) g = e - p; printf "%.2f %d\n", g, n }' "$out/ping.log"
 }
 
-# sshfig S E: the probes started in [S, E]: `COUNT FAILED LONGEST`.
+# sshfig S E: the probes that ended in [S, E]: `COUNT FAILED LONGEST`.
 sshfig()
 {
-    awk -v s="$1" -v e="$2" '$1 >= s && $1 <= e { n++; if ($3 != 0) f++; if ($2 - $1 > m) m = $2 - $1 }
+    awk -v s="$1" -v e="$2" '$2 >= s && $2 <= e { n++; if ($3 != 0) f++; if ($2 - $1 > m) m = $2 - $1 }
         END { printf "%d %d %.2f\n", n, f, m }' "$out/ssh.log"
 }
 
-# rdpfig S E: the connections that overlapped [S, E]: `COUNT DROPPED`.
+# rdpfig S E: the connections that overlapped [S, E] and those of them that
+# were dropped in it: `COUNT DROPPED`. A connection is dropped when it ends.
 rdpfig()
 {
-    awk -v s="$1" -v e="$2" '$2 >= s && $1 <= e { n++; if ($3 != 0) f++ } END { printf "%d %d\n", n, f }' "$out/rdp.log"
+    awk -v s="$1" -v e="$2" '$2 >= s && $1 <= e { n++; if ($3 != 0 && $2 <= e) f++ } END { printf "%d %d\n", n, f }' "$out/rdp.log"
 }
 
 on() { case " $probes " in *" $1 "*) return 0 ;; esac; return 1; }
