@@ -22,11 +22,18 @@
  * page mapped over a present one costs one; an unmap costs one for the
  * call, of the span unmapped up to 33 pages and of every user translation
  * past that, and frees no frame before it, and an unmap of nothing costs
- * none; an mprotect of many pages costs one, and so does a fork, for the
- * parent's pages it makes copy-on-write.
+ * none; with the big lock free, as munmap and madvise call it, an unmap
+ * costs one for each batch of a table's entries, of that batch's pages,
+ * outside the lock, after which it frees that batch's frames and gives way
+ * before the next; an mprotect of many pages costs one, and so does a fork,
+ * for the parent's pages it makes copy-on-write.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
+
+/* A batch of an unmap without the big lock is one leaf table here, so that
+ * the model's four tables make four (paging.c). */
+#define ZAP_BATCH MMU_TABLE_ENTRIES
 
 #include "mm_model.h"
 
@@ -114,6 +121,75 @@ static void unmap_rows(unsigned int count)
     check(shootdowns == before + 1, "an unmap of nothing costs none");
 }
 
+/* The shootdowns `batch_check` has seen in the row under way. */
+static unsigned int batch_shots;
+
+/** At a shootdown of an unmap in batches, the `batch_shots`-th: the big
+ * lock is free, the span is the batch's one page, the batch's frame keeps
+ * its reference, the earlier batches' frames are freed and their entries
+ * clear, and the later batches' pages are still present. */
+static void batch_check(const struct page_dir *dir, uintptr_t start, uintptr_t end)
+{
+    unsigned int i, n = batch_shots++;
+
+    check(!bkl_held(), "a batch's shootdown is outside the big lock");
+    check(start == WIN_BASE + n * MMU_TABLE_SPAN && end == start + P, "of the batch's page");
+    for (i = 0; i < held_count; i++) {
+        pte_t e = pte_of((page_dir_t *)dir, WIN_BASE + i * MMU_TABLE_SPAN);
+
+        if (i < n) {
+            check(frame_maps(held[i] / PAGE_SIZE) == 0 && e == 0,
+                  "an earlier batch's frame is freed before the next shootdown");
+        } else if (i == n) {
+            check(frame_maps(held[i] / PAGE_SIZE) == 1 && !(e & PTE_P),
+                  "the batch's frame keeps its reference until its shootdown");
+        } else {
+            check((e & PTE_P) != 0, "a later batch's page is present at a shootdown");
+        }
+    }
+}
+
+/** An unmap of the window's four tables, a page at the start of each,
+ * made with the big lock free, costs a shootdown for each table, holds the
+ * lock over none, gives way between them, gives the lock back and frees
+ * every frame; the same unmap under the lock is one batch. */
+static void batch_rows(void)
+{
+    uintptr_t end = WIN_BASE + WIN_TABLES * MMU_TABLE_SPAN;
+    unsigned int i, ways;
+    uint32_t before;
+
+    for (i = 0; i < WIN_TABLES; i++) {
+        held[i] = alloc_user_page(&dir_a, WIN_BASE + i * MMU_TABLE_SPAN);
+        check(held[i] != 0, "a page at the start of each table");
+    }
+    held_count = WIN_TABLES;
+    shot_check = batch_check;
+    batch_shots = 0;
+    model_bkl_free = 1;
+    before = shootdowns;
+    ways = model_give_ways;
+    unmap_user_range(&mm_a, WIN_BASE, end);
+    model_bkl_free = 0;
+    shot_check = NULL;
+    held_count = 0;
+    check(shootdowns == before + WIN_TABLES, "a shootdown for each batch");
+    check(model_give_ways == ways + WIN_TABLES - 1, "a give-way between two batches");
+    check(model_bkl_depth == 0, "the big lock is given back");
+    for (i = 0; i < WIN_TABLES; i++) {
+        check(frame_maps(held[i] / PAGE_SIZE) == 0 &&
+                  pte_of(&dir_a, WIN_BASE + i * MMU_TABLE_SPAN) == 0,
+              "each frame is freed and its entry cleared");
+        held[i] = alloc_user_page(&dir_a, WIN_BASE + i * MMU_TABLE_SPAN);
+        check(held[i] != 0, "a page at the start of each table again");
+    }
+    before = shootdowns;
+    ways = model_give_ways;
+    unmap_user_range(&mm_a, WIN_BASE, end);
+    check(shootdowns == before + 1 && model_give_ways == ways,
+          "under the big lock the unmap is one batch");
+}
+
 /** An mprotect of 8 pages costs one shootdown, and a fork one, for the
  * parent's pages it makes copy-on-write. */
 static void protect_fork_rows(void)
@@ -172,6 +248,7 @@ int main(void)
     unmap_rows(PAGING_FLUSH_CEILING);
     unmap_rows(PAGING_FLUSH_CEILING + 1);
     unmap_rows(80);
+    batch_rows();
     protect_fork_rows();
     return model_end();
 }

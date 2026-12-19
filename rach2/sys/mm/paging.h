@@ -536,15 +536,18 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how);
 /**
  * Unmap the present user pages of [start, end) in `mm`, page-aligned: each
  * has its entry cleared and its translation dropped wherever a processor
- * has it, with one flush of the span of pages unmapped
- * (`paging_flush_range`), and then drops its frame's reference, which frees
- * the frame with its last. A page never backed is passed, and a range with
- * no page present costs no flush. A NULL `mm`, or one without a directory,
- * changes nothing. munmap and a brk that shrinks the heap call it, with the
- * space's regions' lock held to write or the space no thread's; it takes
- * the big lock. Each page leaves the resident count of its kind, which its
- * region gives it: a live region of `mm`, or one that `vm_detach` took out
- * and `vm_release_detached` has not yet let go.
+ * has it, with one flush of the span of pages unmapped in each batch of the
+ * range (`paging_flush_range`), and then drops its frame's reference, which
+ * frees the frame with its last. A page never backed is passed, and a batch
+ * with no page present costs no flush. A NULL `mm`, or one without a
+ * directory, changes nothing. munmap, madvise and a brk that shrinks the
+ * heap call it, with the space's regions' lock held to write or the space no
+ * thread's; it takes the big lock over each batch of 8 MiB of entries and
+ * lets it go, flushes and frees the batch and gives way before the next, or
+ * keeps a caller's hold of the big lock over the whole range as one batch.
+ * Each page leaves the resident count of its kind, which its region gives
+ * it: a live region of `mm`, or one that `vm_detach` took out and
+ * `vm_release_detached` has not yet let go.
  */
 void unmap_user_range(struct mm *mm, uintptr_t start, uintptr_t end);
 

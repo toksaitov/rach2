@@ -363,19 +363,32 @@ void smp_kernel_flush(uintptr_t start, uintptr_t end)
     kernel_flushes++;
 }
 
-/** 1: the test runs as the kernel, under the big lock. */
+/* Set by a row that calls as a caller without the big lock does, as munmap
+ * and madvise do, and the depth of the code's own takes meanwhile. */
+static int model_bkl_free, model_bkl_depth;
+
+/** Whether the test holds the big lock: always, as the kernel under it,
+ * unless a row reports it free and the code has not taken it. */
 int bkl_held(void)
 {
-    return 1;
+    return !model_bkl_free || model_bkl_depth > 0;
 }
 
-/** Nothing: there is no big lock. */
+/** Take the big lock: counted while a row reports it free. */
 void bkl_enter(void)
-{}
+{
+    if (model_bkl_free) {
+        model_bkl_depth++;
+    }
+}
 
-/** Nothing: there is no big lock. */
+/** Give back a take of the big lock. */
 void bkl_exit(void)
-{}
+{
+    if (model_bkl_free) {
+        model_bkl_depth--;
+    }
+}
 
 /** No hold of the big lock is measured here, so no scope is named. */
 const char *bkl_mem_scope(int kind, const char *site)
@@ -699,9 +712,14 @@ int mm_get_live(struct mm *mm)
     return mm->users != 0;
 }
 
-/** No other thread to give way to. */
+/* The calls to `sched_give_way`, which a row may read. */
+static unsigned int model_give_ways;
+
+/** No other thread to give way to: counted. */
 void sched_give_way(void)
-{}
+{
+    model_give_ways++;
+}
 
 /** Release the files whose last region went, as mm.c's does with no lock
  * held. */

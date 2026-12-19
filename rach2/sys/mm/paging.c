@@ -5550,49 +5550,60 @@ uintptr_t alloc_user_page(page_dir_t *dir, uintptr_t virt_addr)
     return phys_addr;
 }
 
-/**
- * Two walks: the first marks each entry that holds a page, present or
- * PROT_NONE, as one going (PTE_GOING), which takes its present bit and
- * leaves its frame in it, and the second, after the one flush, clears those
- * entries and drops their frames. So no processor can
- * reach a frame after it is freed, and a large unmap costs one shootdown,
- * not one a page. The caller holds the space's lock to write, or the space
- * is no thread's, so no fault installs an entry meanwhile, or holds it to
- * read under the big lock for a zap (`paging_zap_where`); a walk under the
- * lock to read takes a marked entry for one not present. The big lock is
- * taken over the first walk alone: code that reads user memory under it
- * after a residency check that took no regions' lock expects a page it
- * found to stay until it sleeps (`vm_resident`), and such code that takes
- * the big lock after the first walk finds the page gone, whatever another
- * processor's translation still holds until the flush. Each table's
- * entries are marked under the page-table lock, which a fault of a space
- * held to read changes an entry and its count under (`rss_change`), and
- * each page goes, under that lock, from the count of the kind its region
- * gave it (`rss_kind`), the live or detached region that holds it
- * (`rss_region`) or `like`, while its entry still names its frame.
+/*
+ * The entries an unmap visits under one hold of the big lock, an absent
+ * span of the directory counting as one, before it lets the lock go,
+ * flushes the pages it marked and frees their frames: 2048 pages, 8 MiB,
+ * rounded up to a whole leaf table, so that an unmap of 4 GiB is 512 holds
+ * and as many flushes. Linux's zap gives way after each page table
+ * (zap_pmd_range's cond_resched) and flushes when its gather of pages fills
+ * (tlb_flush_mmu).
  */
-void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const struct vma *like)
-{
-    page_dir_t *dir = mm ? mm->dir : NULL;
-    const vma_t *hint = NULL;
-    struct flush_batch b;
-    uintptr_t addr, next, lo = end, hi = start;
-    long swapped = 0;
+#ifndef ZAP_BATCH /* a host test's model has fewer tables */
+#define ZAP_BATCH 2048u
+#endif
 
-    if (!dir) {
-        return;
-    }
-    bkl_enter();
-    batch_start(&b, dir);
-    for (addr = start; addr < end; addr = next) {
-        pte_t *table = user_span(dir, addr, end, &next);
+/* The walk of one unmap (`unmap_user_range_as`), which `zap_mark` moves on
+ * batch by batch. `like` is the region of every page, or NULL for each
+ * page's own, and `hint` the region of the last page counted
+ * (`rss_region`); [lo, hi) is the span of the batch's marked pages, for
+ * `zap_free`. */
+struct zap {
+    struct mm *mm;
+    const struct vma *like;
+    const vma_t *hint;
+    struct flush_batch b; /* the batch's pages that were present */
+    uintptr_t at, end;    /* where the walk is, and where it ends */
+    uintptr_t lo, hi;
+};
+
+/**
+ * Mark the entries of [`z->at`, `z->end`) that hold a page as going, for
+ * `unmap_user_range_as`, until `most` entries have been visited, counted as
+ * `ZAP_BATCH` counts them, or to the end for `most` 0, and leave `z->at`
+ * where the walk stopped, at a leaf table's boundary or the end. Each
+ * present page is added to `z->b`, and the span of the pages marked to
+ * [`z->lo`, `z->hi`). A swap entry gives its slot back at once, since no
+ * TLB holds it. The caller holds the big lock.
+ */
+static void zap_mark(struct zap *z, uint32_t most)
+{
+    page_dir_t *dir = z->mm->dir;
+    uintptr_t addr, next;
+    uint32_t visited = 0;
+
+    for (addr = z->at; addr < z->end && (most == 0 || visited < most); addr = next) {
+        pte_t *table = user_span(dir, addr, z->end, &next);
         long gone[MM_RSS_KINDS] = {0, 0, 0};
+        long swapped = 0;
         uint32_t lock;
 
         if (!table) {
+            visited++;
             continue;
         }
-        lock = mm_ptl_lock(mm);
+        visited += (uint32_t)((next - addr) / PAGE_SIZE);
+        lock = mm_ptl_lock(z->mm);
 #if MMU_HUGE
         huge_split(dir, addr);
 #endif
@@ -5609,22 +5620,29 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
                 continue;
             }
             if (*e & PTE_P) {
-                batch_add(&b, addr); /* a PROT_NONE entry is in no TLB */
+                batch_add(&z->b, addr); /* a PROT_NONE entry is in no TLB */
             }
-            gone[rss_kind(like ? like : rss_region(mm, addr, &hint), PTE_ADDR(*e))] -=
+            gone[rss_kind(z->like ? z->like : rss_region(z->mm, addr, &z->hint), PTE_ADDR(*e))] -=
                 pte_resident(*e);
             rmap_entry(dir, addr, *e, 0, RMAP_ANON);
             *e = PTE_ADDR(*e) | PTE_NONE | PTE_U;
-            lo = addr < lo ? addr : lo;
-            hi = addr + PAGE_SIZE;
+            z->lo = addr < z->lo ? addr : z->lo;
+            z->hi = addr + PAGE_SIZE;
         }
         mm_resident_add(dir, gone);
         mm_swap_add(dir, -swapped);
-        swapped = 0;
-        mm_ptl_unlock(mm, lock);
+        mm_ptl_unlock(z->mm, lock);
     }
-    bkl_exit();
-    batch_flush(&b);
+    z->at = addr;
+}
+
+/** Clear each entry of [lo, hi) of `dir` that `zap_mark` marked going and
+ * drop its frame's reference, once its translation has been flushed
+ * everywhere. Without the big lock. */
+static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
+{
+    uintptr_t addr, next;
+
     for (addr = lo; addr < hi; addr = next) {
         pte_t *table = user_span(dir, addr, hi, &next);
 
@@ -5641,6 +5659,62 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
             }
         }
     }
+}
+
+/**
+ * Two walks for each batch of the range: the first marks each entry that
+ * holds a page, present or PROT_NONE, as one going (PTE_GOING), which takes
+ * its present bit and leaves its frame in it, and the second, after the
+ * batch's one flush, clears those entries and drops their frames. So no
+ * processor can reach a frame after it is freed, and a batch costs one
+ * shootdown, not one a page. The caller holds the space's lock to write, or
+ * the space is no thread's, so no fault installs an entry meanwhile, or
+ * holds it to read under the big lock for a zap (`paging_zap_where`); a
+ * walk under the lock to read takes a marked entry for one not present.
+ * The big lock is taken over each batch's first walk alone: code that reads
+ * user memory under it after a residency check that took no regions' lock
+ * expects a page it found to stay until it sleeps (`vm_resident`), and such
+ * code that takes the big lock after a batch's first walk finds that
+ * batch's pages gone, whatever another processor's translation still holds
+ * until the flush, and the rest of the range as it was. A batch is
+ * `ZAP_BATCH` entries, after which the walk lets the big lock go, flushes,
+ * frees and gives way to the tick's switch (`sched_give_way`) before the
+ * next, as Linux's zap_pte_range flushes and frees each full gather; a
+ * caller that holds the big lock already keeps it over the whole range in
+ * one batch, as `paging_zap_where` needs its pass whole. Each table's
+ * entries are marked under the page-table lock, which a fault of a space
+ * held to read changes an entry and its count under (`rss_change`), and
+ * each page goes, under that lock, from the count of the kind its region
+ * gave it (`rss_kind`), the live or detached region that holds it
+ * (`rss_region`) or `like`, while its entry still names its frame.
+ */
+void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const struct vma *like)
+{
+    struct zap z;
+    uint32_t most;
+
+    if (!mm || !mm->dir) {
+        return;
+    }
+    z.mm = mm;
+    z.like = like;
+    z.hint = NULL;
+    z.at = start;
+    z.end = end;
+    most = bkl_held() ? 0 : ZAP_BATCH;
+    do {
+        z.lo = end;
+        z.hi = start;
+        bkl_enter();
+        batch_start(&z.b, mm->dir);
+        zap_mark(&z, most);
+        bkl_exit();
+        batch_flush(&z.b);
+        zap_free(mm->dir, z.lo, z.hi);
+        if (z.at < end) {
+            sched_give_way();
+        }
+    } while (z.at < end);
 }
 
 void unmap_user_range(struct mm *mm, uintptr_t start, uintptr_t end)
