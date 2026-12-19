@@ -28,10 +28,15 @@
 #define CLIENT_FD 3
 
 /* The bits a second H.264 aims for: at first, and the bounds adaptation
- * keeps to, for a desktop of 1920x1080; other sizes scale by area. */
+ * keeps to, for a desktop of 1920x1080; other sizes scale by area, and none
+ * goes below RATE_MIN. */
 #define RATE_START    6000000u
-#define RATE_MIN      500000u
+#define RATE_MIN      1500000u
 #define RATE_MAX      24000000u
+/* How long, in ns, each reading of the line must find it congested before
+ * the rate falls: a spike of the round trip, as Wi-Fi or a tunnel gives a
+ * remote link, passes sooner, while a queue that the rate builds stays. */
+#define CONGESTED_NS  500000000ULL
 /* How long, in ns, the link's best round trip stands before a new one replaces it. */
 #define LINK_AGE_NS   10000000000ULL
 /* How long a client that never acknowledged waits for its next frame. */
@@ -224,12 +229,13 @@ static void measure(struct graphics *g, uint64_t rtt, int alone, uint64_t now)
 
 /**
  * Adapt to the link after an acknowledgement, or before a frame while they
- * are suspended: fewer frames in flight and a lower rate when the round
- * trip exceeds the link's best by more than its own delay, when the client
- * or the line holds frames back (`held`) or TCP sends again (`lost`); more
+ * are suspended: fewer frames in flight and a lower rate once the line has
+ * looked congested at every reading for CONGESTED_NS, by a round trip that
+ * exceeds the link's best by more than its own delay, by the client or the
+ * line holding frames back (`held`) or by TCP sending again (`lost`); more
  * of both, slowly, while `grow` allows it and the round trip stays near the
- * link's best.
- * Returns whether it changed them.
+ * link's best. Readings further apart than CONGESTED_NS start the count
+ * again. Returns whether it changed them.
  */
 static int adapt(struct conn *c, int held, int lost, int grow)
 {
@@ -238,10 +244,20 @@ static int adapt(struct conn *c, int held, int lost, int grow)
     uint64_t now = conn_now_ns();
     uint32_t max = scaled_rate(RATE_MAX, g->width, g->height);
     uint32_t min = scaled_rate(RATE_MIN, g->width, g->height);
+    int congested;
 
-    if (!g->rtt_min_ns || now - last_change < 500000000ULL)
+    if (!g->rtt_min_ns)
         return 0;
-    if (lost || held || g->rtt_ns > 2 * g->rtt_min_ns + 80000000ULL) {
+    congested = lost || held || g->rtt_ns > 2 * g->rtt_min_ns + 80000000ULL;
+    if (!congested)
+        g->congested_ns = 0;
+    else if (!g->congested_ns || now - g->congested_at_ns > CONGESTED_NS)
+        g->congested_ns = now;
+    if (congested)
+        g->congested_at_ns = now;
+    if (now - last_change < 500000000ULL)
+        return 0;
+    if (congested && now - g->congested_ns >= CONGESTED_NS) {
         if (g->in_flight_max > CONN_MIN_IN_FLIGHT)
             g->in_flight_max--;
         g->bitrate = g->bitrate * 3 / 4 < min ? min : g->bitrate * 3 / 4;
@@ -269,7 +285,7 @@ static int adapt(struct conn *c, int held, int lost, int grow)
  * held the frames back that long since
  * the last. The first round trip is the best until a lower one comes, since
  * a busy line may never be idle; an idle one replaces an old best. A wait
- * that ran late counts until adapt() has acted on it.
+ * that ran late counts at the next reading, though it ended before it.
  */
 static void follow_line(struct conn *c, uint64_t now, int blocked)
 {
@@ -328,8 +344,8 @@ static void follow_line(struct conn *c, uint64_t now, int blocked)
         g->rtt_min_ns = rtt;
         g->rtt_min_at = now;
     }
-    held = held || g->held;
-    g->held = adapt(c, held, lost, !blocked) ? 0 : held;
+    adapt(c, held || g->held, lost, !blocked);
+    g->held = 0;
 }
 
 /** Check the send limit and measure a TCP block through the first clear poll. */

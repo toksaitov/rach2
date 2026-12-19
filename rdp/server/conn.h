@@ -94,7 +94,9 @@ struct graphics {
     uint64_t wait_ns;  /* since when bytes written to TCP wait unsent, 0 if none */
     uint64_t wait_pos; /* the bytes TCP had been given by then */
     uint64_t blocked_at_ns; /* first poll that found TCP blocked, 0 when clear */
-    int held;          /* a wait ran late and adapt() has not yet acted on it */
+    int held;          /* a wait ran late and adapt() has not yet seen it */
+    uint64_t congested_ns;    /* since when each reading found the line congested, 0 if not */
+    uint64_t congested_at_ns; /* the last reading that did */
     uint64_t blocked_seen_ns; /* the tunnel's link.blocked_total_ns when last read */
     int followed;      /* 1 + whether the tunnel's figures were read last, 0 before */
     uint32_t bitrate;    /* what H.264 aims for, bits a second */
