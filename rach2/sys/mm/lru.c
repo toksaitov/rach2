@@ -622,7 +622,7 @@ static uint32_t shrink_active(int anon, uint32_t nr)
     int l = anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE;
     uint32_t i, deactivated = 0;
 
-    for (i = 0; i < nr; i++) {
+    for (i = 0; i < nr && !mem_reclaim_due(); i++) {
         int referenced, exec = 0;
         uint32_t f = take_tail(l, &referenced);
 
@@ -654,18 +654,20 @@ static uint32_t shrink_active(int anon, uint32_t nr)
  * over, within memory.low or outside the group a reclaim is for, goes round
  * the list again with its accessed bits unread (`mem_frame_protected`), as
  * Linux leaves such a group's lists alone, and counts against `room`
- * alone, so that a batch reaches the pages past such pages. With
- * `give_way`, every LRU_GIVE_WAY pages it tries to reclaim let other
- * threads have the big lock (`bkl_mem_break`); each page is back on a list
- * by then.
+ * alone, so that a batch reaches the pages past such pages. Reclaim for a
+ * group keeps the group's referenced pages on the inactive list, as their
+ * group's own lists in Linux would be short of inactive pages and give up
+ * active ones. With `give_way`, every LRU_GIVE_WAY pages it tries to
+ * reclaim let other threads have the big lock (`bkl_mem_break`); each page
+ * is back on a list by then.
  */
 static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, int give_way,
                                 uint32_t *seen)
 {
-    int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
+    int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE, group = mem_reclaim_group();
     uint32_t i, judged = 0, freed = 0, activated = 0, tried = 0;
 
-    for (i = 0; judged < nr && i < room && freed < want; i++) {
+    for (i = 0; judged < nr && i < room && freed < want && !mem_reclaim_due(); i++) {
         int referenced, exec = 0, gone = 0, to, rc;
         uint32_t f = take_tail(l, &referenced);
         uintptr_t phys = (uintptr_t)f * PAGE_SIZE;
@@ -681,7 +683,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         judged++;
         ptes = rmap_referenced(phys, &exec);
         if (ptes) {
-            if (referenced || ptes > 1 || (exec && !anon)) {
+            if (!group && (referenced || ptes > 1 || (exec && !anon))) {
                 activated++;
                 put_back(f, TO_ACTIVE, 0);
             } else {
@@ -747,16 +749,24 @@ static uint32_t budget(uint32_t n, uint32_t scan, uint32_t seen)
     return seen >= scan ? 0 : n < scan - seen ? n : scan - seen;
 }
 
-/** Age the lists of the kind `anon` and reclaim up to `want` frames from
+/**
+ * Age the lists of the kind `anon` and reclaim up to `want` frames from
  * its inactive list, looking at no more than what the budget `scan` has
  * left past `*seen`, to which it adds the pages looked at, giving way as
- * `shrink_inactive` does: the frames freed. */
+ * `shrink_inactive` does: the frames freed. Reclaim for a group gives half
+ * the budget to the active list and always deactivates.
+ */
 static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, int give_way, uint32_t *seen)
 {
-    uint32_t nr = budget(want * 2u < LRU_BATCH ? LRU_BATCH : want * 2u, scan, *seen), room;
+    int group = mem_reclaim_group();
+    uint32_t nr = budget(group                   ? scan / 2u
+                         : want * 2u < LRU_BATCH ? LRU_BATCH
+                                                 : want * 2u,
+                         scan, *seen),
+             room;
     size_t have;
 
-    if (inactive_low(anon)) {
+    if (group || inactive_low(anon)) {
         *seen += shrink_active(anon, nr);
     }
     have = list_size(anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
@@ -787,7 +797,7 @@ uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanne
     if (freed < want && file_want < want) {
         freed += shrink_kind(0, want - freed, scan, give_way, &file_seen);
     }
-    if (freed < want) {
+    if (freed < want && !mem_reclaim_due()) {
         rescue();
     }
     *scanned += file_seen + anon_seen;

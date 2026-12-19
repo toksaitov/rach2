@@ -86,8 +86,12 @@ static struct mm *oom_spaces;
 
 /* The batches a reclaim for a memory group makes at most in a call
  * (`mem_reclaim_in`), each source looking at KSWAPD_SCAN entries a batch,
- * since its scans pass over the frames of every other group. */
-#define GROUP_PASSES 8u
+ * since its scans pass over the frames of every other group; and the
+ * longest it holds the big lock in one go, in microseconds, after which a
+ * scan stops at the entry it reached (`mem_reclaim_due`) and the lock is
+ * let go before it goes on. */
+#define GROUP_PASSES   8u
+#define GROUP_SLICE_US 2000u
 
 /* The processes that may reclaim for themselves at once. The scans run
  * under the big lock, so more would only queue for it, and every other
@@ -741,11 +745,44 @@ int mem_frame_protected(uintptr_t phys)
     return 0;
 }
 
+int mem_frame_low(uintptr_t phys)
+{
+    int id = paging_frame_group(phys);
+
+    return id > 0 && charge_ops && charge_ops->protected && charge_ops->protected(id);
+}
+
+int mem_reclaim_group(void)
+{
+    return current_proc && current_proc->reclaim_for;
+}
+
+int mem_reclaim_due(void)
+{
+    return mem_reclaim_group() && bkl_hold_us() >= GROUP_SLICE_US;
+}
+
+/** One scan of `source`, the file cache (0) or the page lists (1), for up to
+ * `want` frames within what is left of `*budget` entries, which it takes
+ * what it looked at from; a scan that looked at nothing ends the budget.
+ * Returns the frames freed. */
+static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
+{
+    uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed;
+    int same;
+
+    freed =
+        source == 0 ? filecache_scan(want, scan, &seen, &same) : lru_shrink(want, scan, 0, &seen);
+    *budget = seen == 0 || seen >= *budget ? 0 : *budget - seen;
+    scanned_direct += seen;
+    return freed;
+}
+
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
 {
-    uint32_t got = 0, ask, freed, seen, pass;
+    uint32_t got = 0, ask, freed;
+    uint32_t budget[2] = {GROUP_PASSES * KSWAPD_SCAN, GROUP_PASSES * KSWAPD_SCAN};
     unsigned long pflags;
-    int same;
     const char *previous;
 
     if (!current_proc || want == 0) {
@@ -756,19 +793,14 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
     current_proc->reclaim_for = t;
     bkl_mem_break();
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, "memory.high");
-    for (pass = 0; pass < GROUP_PASSES && got < want; pass++) {
+    while (got < want && (budget[0] != 0 || budget[1] != 0)) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
-        seen = 0;
-        freed = filecache_scan(ask, KSWAPD_SCAN, &seen, &same);
-        if (freed < ask) {
+        freed = budget[0] != 0 ? group_scan(0, ask, &budget[0]) : 0;
+        if (freed < ask && budget[1] != 0) {
             bkl_mem_break();
-            freed += lru_shrink(ask - freed, KSWAPD_SCAN, 0, &seen);
+            freed += group_scan(1, ask - freed, &budget[1]);
         }
         got += freed;
-        scanned_direct += seen;
-        if (seen == 0) {
-            break;
-        }
         bkl_mem_break();
     }
     (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);

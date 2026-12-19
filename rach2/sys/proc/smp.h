@@ -171,6 +171,11 @@ void smp_hold_stats(uint64_t *max_us, uint32_t *vector, int32_t *nr);
  * the processor ran in the rest of the hold (`platform_pmu_cycles`). */
 const char *bkl_mem_scope(int kind, const char *site);
 
+/** How long, in microseconds, the calling processor has held the big lock
+ * since it last took it: 0 when it does not hold it, or without a
+ * calibrated invariant TSC. Any context. */
+uint32_t bkl_hold_us(void);
+
 /* What `bkl_spin_begin` read as a spinlock's wait began. */
 struct bkl_spin {
     uint64_t tsc;    /* the cycle count, 0 when the wait is not counted */
