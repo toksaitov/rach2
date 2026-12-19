@@ -546,7 +546,8 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     s->counts.written += sc.written;
     if (freed == 0) {
         s->counts.fruitless++;
-        if (sc.same && s->changes && !low->passed) {
+        /* The pass marks it through `low_state` (`mem_frame_protected`). */
+        if (sc.same && s->changes && !low_state()->passed) {
             s->idle[can_write] = 1;
             s->idle_at[can_write] = changes;
         }
@@ -630,7 +631,8 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
             low_rounds = 0;
             return got;
         }
-        if (!low->passed) {
+        /* The round marks it through `low_state` (`mem_frame_protected`). */
+        if (!low_state()->passed) {
             return got;
         }
         if (got != 0) {
