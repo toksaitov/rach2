@@ -975,11 +975,11 @@ static void reap_rows(void)
     proc_b.tgid = 2;
     proc_b.state = PROC_READY;
     oom_target = &proc_b;
-    rc = mem_oom_kill_in(NULL, NULL, &victim);
+    rc = mem_oom_kill_in(OOM_NO_PROGRESS, NULL, NULL, &victim);
     check(rc == 2 && victim == &proc_b && mm_b.oom_victim && oom_signals == 1, "the killer ends B");
 
     proc_b.mm = NULL;
-    rc = mem_oom_kill_in(NULL, NULL, &victim);
+    rc = mem_oom_kill_in(OOM_NO_PROGRESS, NULL, NULL, &victim);
     check(rc == 1 && mm_b.reaped && !mmap_held(&mm_b, 0),
           "once B has let its space go to a reader, the next choice reaps the space and waits");
     check(vm_find(&mm_b.vm, VO) != NULL && pte_of(&dir_b, VO) == 0 && frame_word(priv) == 0u,
@@ -991,7 +991,7 @@ static void reap_rows(void)
               disk.released == 0 && frame_word(disk.frames[0]) == 2u,
           "the disk file's region stays, with its pages");
 
-    rc = mem_oom_kill_in(NULL, NULL, &victim);
+    rc = mem_oom_kill_in(OOM_NO_PROGRESS, NULL, NULL, &victim);
     check(rc == 0 && oom_signals == 1,
           "the reaped space is waited for no more, and no other process is ended");
     oom_target = NULL;
