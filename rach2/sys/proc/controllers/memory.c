@@ -508,16 +508,15 @@ static int low_protected(const struct memcg *m)
 static int mc_protected(int id)
 {
     uint32_t flags;
-    int protected;
+    int kept;
 
     if (id <= 0 || (uint32_t)id >= MEMCG_IDS || !ids) {
         return 0;
     }
     flags = spin_lock_irqsave(&memcg_lock);
-  protected
-    = ids[id] && low_protected(ids[id]);
+    kept = ids[id] && low_protected(ids[id]);
     spin_unlock_irqrestore(&memcg_lock, flags);
-    return protected;
+    return kept;
 }
 
 /** `low_breached` of mem_charge_ops: count `low` at each protected group,
