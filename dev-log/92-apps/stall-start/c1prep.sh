@@ -12,9 +12,9 @@ prep()
        dd if=/dev/urandom of=/run/cold/raw bs=1M count=1536 2> /dev/null &&
        dd if=/dev/urandom bs=1M count=864 2> /dev/null | base64 > /run/cold/text
        du -sh /run/cold' > "$R/prep.log" 2>&1
-    g 'mkdir -p /data/t && chown test:test /data/t && cat > /data/t/gcstorm &&
+    g 'mkdir -p /data/t && chown test /data/t && cat > /data/t/gcstorm &&
        chmod 755 /data/t/gcstorm' < "$GCSTORM" >> "$R/prep.log" 2>&1
-    g "setsid sh -c 'cd /data/t; busybox chpst -u test:test /data/t/gcstorm /data/t 2400 24 4096 2048 > out 2> err; echo \$? > status' > /dev/null 2>&1 < /dev/null &"
+    g "setsid sh -c 'cd /data/t; setpriv --reuid=test --regid=users --clear-groups /data/t/gcstorm /data/t 2400 24 4096 2048 > out 2> err; echo \$? > status' > /dev/null 2>&1 < /dev/null &"
     sleep 15
     g 'tail -n 2 /data/t/out; free -m' >> "$R/prep.log" 2>&1
 }
