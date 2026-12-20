@@ -192,9 +192,10 @@ int lru_refault_recent(uint32_t a, uint32_t b);
  * looked at and kept. Returns the frames given back to the allocator and adds
  * the pages looked at to `*scanned`. Under the big lock, from a thread; nothing
  * here sleeps. With `give_way`, which kswapd's pass sets, it lets other threads
- * have the big lock every few pages that reclaim tries, and may switch to one
- * (`bkl_mem_break`), since each page may wait for every processor's flush of
- * its translations; the caller then holds no lock but the big lock.
+ * have the big lock every few pages that reclaim tries, since each page may
+ * wait for every processor's flush of its translations, and every 32 pages a
+ * scan looks at, and may switch to one (`bkl_mem_break`); the caller then holds
+ * no lock but the big lock.
  */
 uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned);
 

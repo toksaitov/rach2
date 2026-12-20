@@ -43,7 +43,9 @@
 #define LRU_BATCH 32u
 
 /* The pages reclaim tries between two flushes of its unmap batch, at which
- * kswapd also gives other threads a turn at the big lock (`lru_shrink`). */
+ * kswapd also gives other threads a turn at the big lock (`lru_shrink`).
+ * kswapd gives one at least every LRU_BATCH pages a scan looks at, tried or
+ * not, as Linux's scans reschedule between batches. */
 #define LRU_GIVE_WAY 4u
 
 /* The pages of the unevictable list a scan puts back on the inactive list
@@ -777,7 +779,11 @@ static uint32_t batch_end(struct unmap_batch *b)
  * side's cost (`lru_note_cost`). A page reclaim passes over, within
  * memory.low or outside the group a reclaim is for, goes round untouched
  * (`mem_frame_protected`). Each page taken counts against what the list may
- * still give the call `c`. Returns the pages scanned.
+ * still give the call `c`. With `c->give_way` other threads may have the big
+ * lock every LRU_BATCH pages (`bkl_mem_break`), as Linux's
+ * shrink_active_list reschedules at each folio: each page is back on a list
+ * then, and the call's batch is empty, since nothing here unmaps and
+ * `shrink_inactive` ends with its batch flushed. Returns the pages scanned.
  */
 static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
 {
@@ -786,8 +792,12 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
 
     for (i = 0; i < nr && c->left[l] != 0 && !mem_reclaim_due(); i++) {
         int referenced, exec = 0;
-        uint32_t f = take_tail(l, &referenced);
+        uint32_t f;
 
+        if (c->give_way && i != 0 && i % LRU_BATCH == 0) {
+            bkl_mem_break();
+        }
+        f = take_tail(l, &referenced);
         if (!f) {
             break;
         }
@@ -850,12 +860,14 @@ static int pass_ends(int anon, int rc)
  * what the list may still give the call `c`. The unmaps of the pages
  * it tries wait in the call's batch, which is flushed with the big lock let
  * go every LRU_GIVE_WAY pages, sooner when it has no room for the next, and
- * at the end; with `c->give_way` other threads may run at each flush. Each
- * page is back on a list by then. The frames freed count those the flush
- * gives back: a frame of the swap cache is settled only then. An anonymous
- * page kept for want of a slot ends the pass once no slot is free
- * (`pass_ends`), since every page after it would have its entries read
- * under the big lock only to be kept too. The scan's
+ * at the end; with `c->give_way` other threads may run at each flush, and a
+ * flush comes too once LRU_BATCH pages were looked at since the last, tried
+ * or not, as Linux's shrink_folio_list reschedules at each folio. Each page
+ * is back on a list by then. The frames freed count those the flush gives
+ * back: a frame of the swap cache is settled only then. An anonymous page
+ * kept for want of a slot ends the pass once no slot is free (`pass_ends`),
+ * since every page after it would have its entries read under the big lock
+ * only to be kept too. The scan's
  * cost is the pages it sent to swap and the pages it judged less the frames
  * freed (`lru_note_cost`), as Linux's shrink_inactive_list notes
  * nr_pageout and nr_scanned less nr_reclaimed.
@@ -864,7 +876,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
                                 struct shrink_call *c)
 {
     int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE, group = mem_reclaim_group();
-    uint32_t i, judged = 0, freed = 0, activated = 0, tried = 0, out = 0;
+    uint32_t i, judged = 0, freed = 0, activated = 0, tried = 0, out = 0, looked = 0;
 
     for (i = 0; judged < nr && i < room && freed < want && c->left[l] != 0 && !mem_reclaim_due();
          i++) {
@@ -872,14 +884,16 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         uint32_t f, ptes;
         uintptr_t phys;
 
-        if (!unmap_batch_room()) {
+        if (!unmap_batch_room() || (c->give_way && looked == LRU_BATCH)) {
             freed += batch_flush(&c->batch, c->give_way);
+            looked = 0;
         }
         f = take_tail(l, &referenced);
         phys = (uintptr_t)f * PAGE_SIZE;
         if (!f) {
             break;
         }
+        looked++;
         c->left[l]--;
         if (mem_frame_protected(phys)) {
             put_back(f, TO_INACTIVE, referenced);
@@ -922,6 +936,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         }
         if (++tried % LRU_GIVE_WAY == 0) {
             freed += batch_flush(&c->batch, c->give_way);
+            looked = 0;
         }
     }
     freed += batch_flush(&c->batch, 0);
