@@ -7,6 +7,7 @@
     pkgs.pulseaudio
     pkgs.python3
     pkgs.swayidle
+    pkgs.wev
     pkgs.wl-clipboard
     pkgs.wlopm
     pkgs.wlrctl

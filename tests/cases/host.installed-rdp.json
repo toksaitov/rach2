@@ -39,7 +39,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the clients and removes its overlay of the disk"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "the panel starts and the login window stays; text typed into Mousepad is copied both ways and a tone is heard; the desktop and its unsaved text outlive the connection's death; and the headless output is resized", "source": "program"}
+        {"assertion_id": "passed", "checks": "the panel starts and the login window stays; text typed into Mousepad is copied both ways and a tone is heard; the desktop and its unsaved text outlive the connection's death; the headless output is resized; and Home, End, Page Up, Page Down, Insert and Delete by their extended codes, and the keypad's keys with Num Lock on and off, edit Mousepad's text as each says and reach a program with their keysyms", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

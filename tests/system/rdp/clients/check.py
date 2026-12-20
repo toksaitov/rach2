@@ -410,6 +410,134 @@ def keyboard(guest):
     print("rdp-installed: the keyboards follow a reconnection and the client's layout")
 
 
+# The keys of navigation() by scan code, each with the Linux key code plus 8
+# that the desktop's programs read and the keysym they read for it. The
+# extended codes are what Windows App and Jump Desktop on a Mac send for
+# Fn+Left, Fn+Right, Fn+Up, Fn+Down and Fn+Delete, and a compact keyboard's
+# Fn layer for its navigation keys; the plain codes are the keypad's.
+NAVIGATION = (("e0x47", 110, "Home", 0xff50), ("e0x4f", 115, "End", 0xff57),
+              ("e0x49", 112, "Prior", 0xff55), ("e0x51", 117, "Next", 0xff56),
+              ("e0x52", 118, "Insert", 0xff63), ("e0x53", 119, "Delete", 0xffff))
+KEYPAD_NUM = (("0x47", 79, "KP_7", 0xffb7), ("0x4f", 87, "KP_1", 0xffb1),
+              ("0x49", 81, "KP_9", 0xffb9), ("0x51", 89, "KP_3", 0xffb3),
+              ("0x52", 90, "KP_0", 0xffb0), ("0x53", 91, "KP_Decimal", 0xffae))
+KEYPAD = (("0x47", 79, "KP_Home", 0xff95), ("0x4f", 87, "KP_End", 0xff9c),
+          ("0x49", 81, "KP_Prior", 0xff9a), ("0x51", 89, "KP_Next", 0xff9b),
+          ("0x52", 90, "KP_Insert", 0xff9e), ("0x53", 91, "KP_Delete", 0xff9f))
+# Option and right Option, as Alt, and right Command, as Super; the left
+# Command's Super_L is labwc's key for the menu alone and is read by the
+# modifier it holds over x.
+MODIFIERS = (("0x38", 64, "Alt_L", 0xffe9), ("e0x38", 108, "Alt_R", 0xffea),
+             ("e0x5c", 134, "Super_R", 0xffec))
+
+
+def wev_events(log):
+    """The events of a wev log as (name, header, lines below it)."""
+    events = []
+    for line in log.splitlines():
+        if line.startswith("["):
+            name = line.split("] ", 1)[-1].split(":", 1)[0]
+            events.append((name, line, []))
+        elif events:
+            events[-1][2].append(line.strip())
+    return events
+
+
+def navigation(guest):
+    """Send Home, End, Page Up, Page Down, Insert and Delete by their extended
+    scan codes, the keypad's 7, 1, 9, 3, 0 and period by theirs with Num Lock
+    on and off, and Option and Command, as a Mac's Windows App sends them.
+    Require Mousepad to move, overwrite and delete as each key says, and
+    wev, a program of the desktop, to read each key's code and keysym.
+
+    Characters come by their codes between the keys, as from a Mac's client
+    in its Unicode mode. Mousepad is stopped while they are sent, so that it
+    reads them all at once: GTK finds a key's binding by its code in the
+    keymap it holds when it gets to the key, which is then the keymap of the
+    characters' keyboard, and a key whose code means nothing there is lost."""
+    select = "chord 0x1d 0x1e"
+    options = ("/size:1366x768", "/kbd:layout:0x0409,unicode:on")
+    top = guest.state
+
+    def held(*commands):
+        """`commands` with Mousepad stopped, and a second for the server to
+        take them all before it goes on; the check needs none of the
+        second, which makes the loss certain where it would happen."""
+        stop, cont = ("run " + shlex.join([*guest.ssh, f"pkill -{how} -u {USER} -f ^mousepad"])
+                      for how in ("STOP", "CONT"))
+        return (stop, *commands, "wait 1000", cont)
+
+    def text(mark, name):
+        """Wait until Mousepad's text, selected whole, holds `mark`, and
+        write it to the file `name` here."""
+        script = (f"until s=$(wl-paste -p -n 2>/dev/null) && case $s in *{mark}*) true ;; "
+                  "*) false ;; esac; do pgrep -u \"$(id -u)\" -x rdp-session > /dev/null || "
+                  "exit 1; sleep 0.2; done; printf %s \"$s\"")
+        return desktop_command(guest, script) + f" > {shlex.quote(str(top / name))}"
+
+    def edited(name, want):
+        """Require the text that text() wrote to the file `name` to be `want`."""
+        got = (top / name).read_text()
+        if got != want:
+            raise RuntimeError(f"navigation: Mousepad holds {got!r}, not {want!r}")
+
+    # With Num Lock on, as Windows App on a Mac sets it: the extended keys
+    # move and delete, Insert overwrites, and the keypad types digits. Page
+    # Up and Page Down go to the start and the end of a text too short to
+    # scroll.
+    guest.client("frame", "click 550 375", "locks num", select, *held(
+                 "unicode bc", "key e0x47", "unicode a", "key e0x4f", "unicode d",
+                 "key e0x47 e0x53", "key e0x52", "unicode B", "key e0x52", "key e0x4f",
+                 "key 0x47 0x4f 0x49 0x51 0x52 0x53", "key 0x1c", "unicode two", "key 0x1c",
+                 "unicode three", "key e0x49", "unicode P", "key e0x51", "unicode N\u2713"),
+                 select, text("\u2713", "num-on"), options=options)
+    edited("num-on", "PBcd71930.\ntwo\nthreeN\u2713")
+    # With Num Lock off the keypad's keys move, overwrite and delete.
+    guest.client("frame", "click 550 375", "locks", select, *held(
+                 "unicode 12345", "key 0x47", "unicode a", "key 0x4f", "unicode z",
+                 "key 0x47 0x53", "key 0x52", "unicode X", "key 0x52", "key 0x4f 0x1c",
+                 "unicode two", "key 0x49", "unicode P", "key 0x51", "unicode N\u2714"),
+                 select, text("\u2714", "num-off"), options=options)
+    edited("num-off", "PX2345z\ntwoN\u2714")
+    print("rdp-installed: Home, End, Page Up, Page Down, Insert, Delete and the keypad edit text")
+
+    log = "/run/rdp-wev.log"
+    guest.command(f"rm -f {log}; setsid -f /run/as {USER} stdbuf -oL wev -f wl_keyboard "
+                  f"> {log} 2>&1 < /dev/null")
+    focused = f"until grep -q 'wl_keyboard] enter' {log}; do sleep 0.2; done"
+    ended = f"until grep -q 'sym: space ' {log}; do sleep 0.2; done"
+    keys = (*NAVIGATION, *KEYPAD_NUM, *NAVIGATION, *KEYPAD, *MODIFIERS)
+    try:
+        guest.client("frame", "serve " + shlex.join([*guest.ssh, focused]), "locks num",
+                     "key " + " ".join(k[0] for k in (*NAVIGATION, *KEYPAD_NUM)), "locks",
+                     "key " + " ".join(k[0] for k in (*NAVIGATION, *KEYPAD, *MODIFIERS)),
+                     "chord e0x5b 0x2d", "key 0x39",
+                     "serve " + shlex.join([*guest.ssh, ended]), options=options)
+        events = wev_events(guest.command(f"cat {log}"))
+    finally:
+        guest.command(f"pkill -u {USER} -x wev; rm -f {log}; true")
+    pressed = []
+    held = ""
+    for name, header, lines in events:
+        if name == "modifiers":
+            held = next((l for l in lines if l.startswith("depressed:")), "")
+        elif name == "key" and header.endswith("(pressed)"):
+            code = int(header.split("; key: ", 1)[1].split(";", 1)[0])
+            sym = lines[0].split()
+            pressed.append((code, sym[1], int(sym[2].strip("(),")), held))
+    # xkb may name a keysym by another of its names, as Page_Up for Prior,
+    # so the codes and keysyms are compared by number.
+    want = [(k[1], k[3]) for k in keys] + [(53, ord("x")), (65, ord(" "))]
+    if [(p[0], p[2]) for p in pressed] != want:
+        raise RuntimeError("navigation: wev read " +
+                           " ".join(f"{p[0]}:{p[1]}" for p in pressed) + ", not " +
+                           " ".join(f"{k[1]}:{k[2]}" for k in keys) + " 53:x 65:space")
+    if not {"Mod4", "Super"} & set(pressed[-2][3].split()):
+        raise RuntimeError(f"navigation: x was typed with {pressed[-2][3]!r} held, not Super")
+    print("rdp-installed: wev reads each navigation key, the keypad's by Num Lock, "
+          "Alt and Super")
+
+
 def png_make(width, height, rows):
     """A PNG file of 8-bit RGB `rows`, each of width * 3 bytes, stored with
     little compression, so that noise makes it as large as its pixels."""
@@ -595,7 +723,7 @@ def idle(guest):
 # The disk of each case that boots a machine, and its parts in order.
 CASES = {
     "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
-    "xfce": ("xfce.disk", (accounts, xfce, keyboard, clipboard)),
+    "xfce": ("xfce.disk", (accounts, xfce, keyboard, navigation, clipboard)),
     "sessions": ("xfce.disk", (sessions,)),
     "idle": ("xfce.disk", (idle,)),
 }
