@@ -35,17 +35,21 @@
  *
  * A reserve, a thirty-second of managed memory, is kept for the kernel's
  * own completion and writeback, for reclaim, for an administrator and for
- * a process on its way out: a frame taken on behalf of a process without
- * privilege (`proc_privileged`) is refused once the free count is inside
- * the reserve, unless the process is reclaiming or exiting, so a user that
- * has used everything else finds its fork refused with ENOMEM while root
- * can still log in and act and a dying process can still finish. Interrupt
- * handlers and the kernel outside any process take from the reserve. The
- * size is enough for a login: on the console that is a fork by init and the
- * pages two programs touch, and a machine of 128 MiB keeps back 4 MiB.
- * Every process's faults from user mode stop at the reserve, root's too, so
- * a runaway's frames come only as the others' do, and a thread refused one
- * is given a turn at those reclaim gives back before a thread that was not.
+ * a process on its way out. The process whose space took the most frames
+ * in the last seconds is refused every frame of it, and the others its
+ * lower half: a frame of a process without privilege (`proc_privileged`)
+ * and a user page of any process's fault from user mode, unless the
+ * process is reclaiming or exiting. So a runaway waits for reclaim at the
+ * reserve while the services beside it still take their frames, a dying
+ * process can still finish, and root's login, whose system calls take from
+ * all of it, starts its shell. A process at an oom_score_adj of -500 or
+ * below, as the installed system runs tailscaled, logind and the bus, is
+ * never the one kept from the whole reserve. Interrupt handlers and the
+ * kernel outside any process take from the reserve. The size is enough for
+ * a login: on the console that is a fork by init and the pages two
+ * programs touch, and a machine of 128 MiB keeps back 4 MiB. A thread
+ * refused a frame is given a turn at those reclaim gives back before a
+ * thread that was not.
  */
 #ifndef _PRESSURE_H_
 #define _PRESSURE_H_
@@ -153,17 +157,21 @@ size_t mem_wmark_high(void);
 void mem_tick(void);
 
 /**
- * Whether a frame may be taken now: 1 unless the free count is at or below
- * the reserve and the caller acts for a process without privilege that is
- * neither reclaiming nor exiting, as an OOM victim or of its own accord. A
+ * Whether a frame may be taken now: 1 unless the caller acts for a process
+ * without privilege that is neither reclaiming nor exiting, as an OOM
+ * victim or of its own accord, and the free count is at or below its
+ * floor: the reserve for the process whose space took the most frames in
+ * the last seconds, unless its oom_score_adj is -500 or below, and for one
+ * reading pages back for swapoff, and half the reserve for any other. A
  * privileged process is refused the same way a user page, `user_page`
  * nonzero, for a fault from user mode (`in_fault`), and any other frame
  * never. An interrupt handler and the kernel outside any process may always
- * take one. A refusal gives the thread a turn (`frame_turn` in its record)
- * and marks its system call (`call_refused`, `mem_call_wait`); a refusal at
- * the reserve also keeps a sixteenth of the reserve above it for a few
- * ticks, in which those the reserve is kept from take a frame there only
- * with a turn, and each such frame uses one of it.
+ * take one. A frame given counts toward the space's rank. A refusal gives
+ * the thread a turn (`frame_turn` in its record) and marks its system call
+ * (`call_refused`, `mem_call_wait`); a refusal at the floor also keeps a
+ * sixteenth of the reserve above each floor for a few ticks, in which those
+ * refused at that floor take a frame there only with a turn, and each such
+ * frame uses one of it.
  */
 int mem_may_take(int user_page);
 

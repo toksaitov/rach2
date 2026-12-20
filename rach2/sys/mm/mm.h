@@ -205,6 +205,18 @@ struct mm {
     struct mm *oom_next;
     int oom_group;
     uint64_t oom_refused;
+    /* The reserve's ranking of the spaces by the frames their threads take
+     * (pressure.c, `rank_note`): the frames taken in the ranking's second
+     * `rank_second`, the score, half the last score and the frames of the
+     * second that ended, the second whose end last scored the space, and
+     * the second in which it ranks first, the only one the reserve itself
+     * is kept from. Written without a lock; a lost count only shifts the
+     * ranking. 0 in a new space and in a fork's copy. */
+    uint32_t rank_taken;
+    uint32_t rank_second;
+    uint32_t rank_score;
+    uint32_t rank_scored;
+    uint32_t rank_first;
     /* The protection keys the space has allocated, bit k for key k, and the
      * key it gives an execute-only mapping, or -1 before it has one, as
      * Linux's pkey_allocation_map and execute_only_pkey (../fpu.h): key 0,

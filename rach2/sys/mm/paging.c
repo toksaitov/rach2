@@ -5660,8 +5660,9 @@ uintptr_t alloc_user_frame(void)
 
     if (!mem_may_take(1)) {
         if (user_refusal_log()) {
-            klog(KLOG_WARN, "vm", "user page: refused: free frames are the reserve's, pid %d",
-                 current_proc ? (int)current_proc->pid : 0);
+            klog(KLOG_WARN, "vm",
+                 "user page: refused: free frames are the reserve's, pid %d, %ld free",
+                 current_proc ? (int)current_proc->pid : 0, (long)frame_free_count());
         }
         if (current_proc) {
             current_proc->frame_refused = 1;

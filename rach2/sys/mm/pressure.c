@@ -114,6 +114,12 @@ static struct mm *oom_spaces;
 #define FRAME_TURN       32u
 #define FRAME_KEEP_TICKS 4u
 
+/* The oom_score_adj at or below which a process is never the one the reserve
+ * itself is kept from (`rank_first`): the installed system's late value,
+ * which logind and the system bus have, and the -1000 of tailscaled, rdpd,
+ * journald and sshd's listener (nix/memory). */
+#define RESERVE_SPARED_ADJ (-500)
+
 /* How long direct reclaim must have made no progress, beside the
  * RECLAIM_RETRIES reclaims, before it chooses a victim: a second, so that a
  * burst kills nothing and only a stall that lasts does. */
@@ -241,6 +247,12 @@ static volatile uint32_t kswapd_progress;
  * are kept for threads with a turn (`mem_may_take`). Written by any
  * processor without a lock; a lost write keeps them a tick less. */
 static volatile uint32_t frames_kept_until;
+
+/* The reserve's ranking (`rank_note`): the number of its current second,
+ * from 1 so that a new space's 0 never matches, and the tick of its last
+ * reading. Under the big lock, but read by any thread that takes a frame. */
+static volatile uint32_t rank_second = 1;
+static uint64_t rank_read_at;
 
 /* The rounds of the sources, by any thread, that gave a frame back: each
  * starts every thread's count of fruitless rounds again (`mem_low_state`,
@@ -460,55 +472,100 @@ void mem_frames_ran_out(void)
     call_refused();
 }
 
-/** Whether the reserve is kept from the current thread's frame: a user
- * page, `user_page` nonzero, for a fault from user mode (`in_fault`), and
- * every frame of a process without privilege or one reading pages back for
- * swapoff. A process that is reclaiming may take from the reserve, since
- * the writeback a reclaim starts needs requests, and so may one on its way
- * out, whose exit gives its memory back, as Linux lets an exiting task
- * reach the reserves (oom_reserves_allowed). A privileged process's other
- * frames, the pages a system call takes, exec's and the file cache's among
- * them, come from all of it, so that a login starts its shell beside a
- * runaway without waiting for reclaim. A fault from user mode has no such
- * right, as Linux gives root none for user pages: a runaway that root
- * started grows by such faults, and stops at the reserve as any other. */
-static int reserve_kept(int user_page)
+static int oom_system_task(const process_t *p);
+
+/** Whether the current thread's space ranks first among those that take
+ * frames (`rank_note`) and its process is not one the ranking spares: pid
+ * 1, a kernel thread, or one at RESERVE_SPARED_ADJ or below. */
+static int rank_first(const process_t *p)
+{
+    return p->mm && p->mm->rank_first == rank_second && p->tg->oom_score_adj > RESERVE_SPARED_ADJ &&
+           !oom_system_task(p);
+}
+
+/** Count a frame given to the current thread toward its space's rank. */
+static void rank_count(void)
+{
+    struct mm *mm = current_proc && !in_interrupt() ? current_proc->mm : NULL;
+    uint32_t second = rank_second;
+
+    if (!mm) {
+        return;
+    }
+    if (mm->rank_second != second) {
+        mm->rank_second = second;
+        mm->rank_taken = 0;
+    }
+    mm->rank_taken++;
+}
+
+/**
+ * The free count at or below which the current thread is refused a frame,
+ * or 0 when it is never refused one; `user_page` is nonzero for a user page
+ * of a fault from user mode (`in_fault`).
+ *
+ * An interrupt handler, the kernel outside any process, a process that is
+ * reclaiming, since the writeback a reclaim starts needs requests, and one
+ * on its way out, whose exit gives its memory back, as Linux lets an
+ * exiting task reach the reserves (oom_reserves_allowed), take from all of
+ * the reserve. So do a privileged process's frames but the user pages of
+ * its faults: the pages a system call takes, exec's and the file cache's
+ * among them, so that a login starts its shell beside a runaway without
+ * waiting for reclaim. A fault from user mode has no such right, as Linux
+ * gives root none for user pages.
+ *
+ * Of the rest, the whole reserve is kept from the space that took the most
+ * frames in the last seconds (`rank_note`) and from swapoff's reading back,
+ * whose shortage fails the swapoff, and only its lower half from every
+ * other thread. A runaway, whose faults would otherwise take each frame the
+ * swap writer gives back before a program that waits for one, so waits for
+ * reclaim at the reserve, while sshd's new processes, tailscaled and logind
+ * take their frames below it, as Linux's direct reclaim throttles the task
+ * that allocates and not the others. The lower half stays above the quarter
+ * where TCP drops a SYN (`tcp.c`).
+ */
+static size_t reserve_floor(int user_page)
 {
     const process_t *p = current_proc;
+    size_t reserve = mem_reserve_frames();
 
     if (in_interrupt() || !p || p->reclaiming || (p->mm && p->mm->oom_victim) || p->tg->exiting) {
         return 0;
     }
-    return !proc_privileged(p) || p->swapoff || (user_page && p->in_fault);
+    if (proc_privileged(p) && !p->swapoff && !(user_page && p->in_fault)) {
+        return 0;
+    }
+    return p->swapoff || rank_first(p) ? reserve : reserve / 2u;
 }
 
-/** Whether the frames just above the reserve are kept for the threads with
- * a turn: a refusal at the reserve came within FRAME_KEEP_TICKS. */
+/** Whether the frames just above a floor are kept for the threads with a
+ * turn: a refusal at a floor came within FRAME_KEEP_TICKS. */
 static int frames_kept(void)
 {
     return (int32_t)(frames_kept_until - (uint32_t)tick_count()) > 0;
 }
 
-/** The frames above the reserve kept for threads with a turn while a
- * refusal keeps them, a sixteenth of the reserve. */
+/** The frames above a floor kept for threads with a turn while a refusal
+ * keeps them, a sixteenth of the reserve. */
 static size_t keep_frames(void)
 {
     return mem_reserve_frames() / 16u;
 }
 
 /** Whether the current thread may take a frame now, as `mem_may_take`
- * answers without its marks; `*turn` says that only the thread's turn can
- * let it, the frames above the reserve being kept. */
-static int may_take(int user_page, int *turn)
+ * answers without its marks; `*floor` is the thread's (`reserve_floor`),
+ * and `*turn` says that only the thread's turn can let it, the frames just
+ * above the floor being kept. */
+static int may_take(int user_page, size_t *floor, int *turn)
 {
-    size_t reserve = mem_reserve_frames();
     size_t free = frame_free_count();
 
+    *floor = reserve_floor(user_page);
     *turn = 0;
-    if (!reserve_kept(user_page) || free > reserve + keep_frames()) {
+    if (*floor == 0 || free > *floor + keep_frames()) {
         return 1;
     }
-    if (free <= reserve) {
+    if (free <= *floor) {
         return 0;
     }
     if (!frames_kept()) {
@@ -518,30 +575,31 @@ static int may_take(int user_page, int *turn)
     return current_proc->frame_turn > 0;
 }
 
-/** `may_take`'s answer, with its marks: a refusal gives the thread a turn
- * of FRAME_TURN frames, and one at the reserve itself keeps a sixteenth of
- * the reserve above it for such turns for FRAME_KEEP_TICKS, in which a
+/** `may_take`'s answer, with its marks: a frame given counts toward the
+ * space's rank (`rank_count`), and a refusal gives the thread a turn of
+ * FRAME_TURN frames, and one at the floor itself keeps a sixteenth of the
+ * reserve above each floor for such turns for FRAME_KEEP_TICKS, in which a
  * thread with no turn left is refused below it. Frames come back from the
  * swap writer as its writes end, a few hundred at a time, and whoever asks
- * first takes them: a runaway asks without pause and a refused thread a
- * tick later, so without turns the runaway takes them all and every other
- * program waits for its end. Linux's direct reclaim frees most pages for
- * the caller itself, as zswap stores them; here only the writer frees
- * them. With turns the runaway takes its own and waits with the rest, and
- * what the writer gives back meanwhile goes to the threads it would have
- * starved. */
+ * first takes them: a program that takes memory without pause asks at once
+ * and a refused thread a tick later, so without turns the first takes them
+ * all and the others wait for its end. Linux's direct reclaim frees most
+ * pages for the caller itself, as zswap stores them; here only the writer
+ * frees them. */
 int mem_may_take(int user_page)
 {
+    size_t floor;
     int turn;
 
-    if (may_take(user_page, &turn)) {
+    if (may_take(user_page, &floor, &turn)) {
         if (turn) {
             current_proc->frame_turn--;
         }
+        rank_count();
         return 1;
     }
     current_proc->frame_turn = FRAME_TURN;
-    if (frame_free_count() <= mem_reserve_frames()) {
+    if (frame_free_count() <= floor) {
         frames_kept_until = (uint32_t)tick_count() + FRAME_KEEP_TICKS;
     }
     call_refused();
@@ -550,9 +608,10 @@ int mem_may_take(int user_page)
 
 int mem_would_take(int user_page)
 {
+    size_t floor;
     int turn;
 
-    return may_take(user_page, &turn);
+    return may_take(user_page, &floor, &turn);
 }
 
 /** The buffer cache as a source: its walks start at its oldest buffer, so
@@ -1560,12 +1619,54 @@ static void stall_note(size_t free)
     }
 }
 
+/**
+ * Rank the spaces by the frames their threads took, once a second from the
+ * tick (`rank_count`): each space's score is half its last and the frames
+ * of the second that ended, so that it follows a load over a few seconds,
+ * and the space with the highest ranks first for the next second, the one
+ * the whole reserve is kept from (`reserve_floor`). A space that took
+ * nothing ranks nowhere. A spared process's space, pid 1's, a kernel
+ * thread's or one at RESERVE_SPARED_ADJ or below, may rank first, and then
+ * the reserve is kept from none: the next would be a program that only
+ * waits beside it. The big lock is held.
+ */
+static void rank_note(void)
+{
+    uint64_t now = tick_count();
+    uint32_t second = rank_second, best = 0, taken;
+    const process_t *p;
+    struct mm *first = NULL, *mm;
+
+    if (now - rank_read_at < TICK_HZ) {
+        return;
+    }
+    rank_read_at = now;
+    for (p = proc_list; p; p = p->next) {
+        mm = p->mm;
+        if (!mm || p->state == PROC_UNUSED || mm->rank_scored == second) {
+            continue;
+        }
+        taken = mm->rank_second == second ? mm->rank_taken : 0;
+        mm->rank_score = mm->rank_score / 2u + taken;
+        mm->rank_scored = second;
+        if (mm->rank_score > best) {
+            best = mm->rank_score;
+            first = mm;
+        }
+    }
+    if (first) {
+        first->rank_first = second + 1u;
+    }
+    rank_second = second + 1u;
+}
+
 void mem_tick(void)
 {
     psi_tick();
     if (wmark_high != 0) {
         size_t free = frame_free_count();
 
+        rank_note();
         kswapd_note(free);
         short_note(free);
         stall_note(free);
@@ -1701,13 +1802,13 @@ static int direct_reclaim(void)
 }
 
 /** Whether the caller may take from the reserve without reclaiming first
- * while more than half of it is left: one the reserve is not kept from
- * (`reserve_kept`), a process with privilege outside a fault from user mode
- * and swapoff's reading back, as the login and the kernel's helpers run,
- * one that reclaims and one on its way out. */
+ * while more than half of it is left: one never refused a frame
+ * (`reserve_floor`), a process with privilege outside a fault from user
+ * mode and swapoff's reading back, as the login and the kernel's helpers
+ * run, one that reclaims and one on its way out. */
 static int reserve_entitled(void)
 {
-    return !reserve_kept(1) && frame_free_count() > mem_reserve_frames() / 2u;
+    return reserve_floor(1) == 0 && frame_free_count() > mem_reserve_frames() / 2u;
 }
 
 /** A victim of a sustained stall is ended first when one is due
