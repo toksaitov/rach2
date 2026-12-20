@@ -841,10 +841,10 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want,
     return got;
 }
 
-/** Reclaim one batch of `want` frames as `a` says, preserving a containing
- * round's memory.low state but for the thread's count of fruitless rounds,
- * which is the thread's own. */
-static uint32_t reclaim_batch(uint32_t want, const struct reclaim_ask *a)
+/** Reclaim one batch of `want` frames as `a` says, adding to the counts it
+ * points to, preserving a containing round's memory.low state but for the
+ * thread's count of fruitless rounds, which is the thread's own. */
+static uint32_t reclaim_batch(uint32_t want, struct reclaim_ask *a)
 {
     struct mem_low_state *low = low_state(), saved = *low;
     uint32_t got;
@@ -1092,10 +1092,10 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
         if (want > most - got) {
             want = most - got;
         }
-        start = *scanned;
+        start = *ask.scanned;
         freed = reclaim_batch(want, &ask);
         if (freed == 0) {
-            if (!is_kswapd || *scanned == start) {
+            if (!is_kswapd || *ask.scanned == start) {
                 break;
             }
             ask.equal = 1;
