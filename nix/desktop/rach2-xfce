@@ -89,8 +89,10 @@ export DESKTOP_SESSION=xfce
 export GDK_BACKEND=wayland,x11
 export QT_QPA_PLATFORM=wayland
 export CLUTTER_BACKEND=gdk
-export SDL_VIDEODRIVER=wayland
 export MOZ_ENABLE_WAYLAND=1
+# SDL_VIDEODRIVER stays unset, as over the remote desktop, so that SDL 2 takes
+# X11 through Xwayland: under SDL's Wayland driver Portal 2's OpenGL layer
+# gets no extension list and reads address 0 before its menu.
 
 config=$XDG_CONFIG_HOME/xfce4/labwc
 mkdir -p "$config"

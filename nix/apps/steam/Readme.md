@@ -35,6 +35,8 @@ Nothing is on screen for about 13 s while Steam restarts between its two updates
 
 Once, the second update's window did not show, and nothing was on screen for 9 minutes. Xwayland had quit 10 s after the first updater closed, and the second updater's connection started it again. labwc's X window manager managed the window, but labwc never drew it, and it was not in the panel. Thirteen starts of Xwayland made to repeat it showed their windows: a whole first start, Steam's updaters, and xlogo and xfce4-about at the same timing, with the same clients connected. The cause is not known.
 
+Portal 2 starts on SDL's X11 driver, through Xwayland, which SDL 2 takes while `SDL_VIDEODRIVER` is unset, as the desktop leaves it at the machine and over the remote desktop. With `SDL_VIDEODRIVER=wayland`, in the session's environment or in the game's launch options, its OpenGL layer gets no extension list and the game ends on a read of address 0 before its menu. [Upstream record](../../../dev-log/92-apps/upstream.md#portal-2s-opengl-layer-reads-a-null-extension-list-under-sdls-wayland-driver)
+
 ## Tests
 
 Build the desktop's disk with the module, boot it on Rach2 in QEMU and log in:
