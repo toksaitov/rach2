@@ -130,6 +130,15 @@ struct fc_page {
 #define FC_WS       0x20000000u
 #define FC_PFN_MASK 0x1FFFFFFFu
 
+/** What the refault history keeps of `p` as it goes (`lru_remember`): the
+ * working set's mark of a page read in again, as Linux's workingset_eviction
+ * keeps PG_workingset, so that its next return counts in the file pages'
+ * cost of reclaim (`lru_note_cost`). */
+static uint32_t fc_shadow_bits(const struct fc_page *p)
+{
+    return (p->pfn & FC_WS) ? LRU_SHADOW_WORKINGSET : 0u;
+}
+
 /** The address of the frame of `p`. */
 static uintptr_t fc_phys(const struct fc_page *p)
 {
@@ -636,7 +645,7 @@ static struct fc_page *fc_record(void)
             fc_use(p);
             continue;
         }
-        lru_remember(lru_file_key(p->file->mnt, p->file->ino), p->pgoff, 0);
+        lru_remember(lru_file_key(p->file->mnt, p->file->ino), p->pgoff, fc_shadow_bits(p));
         fc_unlink(p);
         /* A reader of the page holds a reference of its own. */
         free_frame(fc_phys(p));
@@ -1872,7 +1881,7 @@ uint32_t filecache_shrink(uint32_t want)
  * `fc_lock` are named `fc_lock` among reclaim's holds of the big lock. */
 uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
 {
-    uint32_t given = 0, seen = 0, steps = 0, held, key, pgoff, flags;
+    uint32_t given = 0, seen = 0, steps = 0, held, key, pgoff, bits, flags;
     const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, "fc_lock");
     struct fc_page *p;
 
@@ -1887,8 +1896,9 @@ uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *sa
         } else {
             key = lru_file_key(p->file->mnt, p->file->ino);
             pgoff = p->pgoff;
+            bits = fc_shadow_bits(p);
             if (fc_drop(p)) {
-                lru_remember(key, pgoff, 0);
+                lru_remember(key, pgoff, bits);
                 given++;
             }
         }
