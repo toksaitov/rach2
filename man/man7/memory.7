@@ -60,8 +60,13 @@ watermark and nothing sent to swap, or with no free frame at all, within
 every 10 seconds, as
 systemd-oomd ends a unit with Fedora's limit; it ends none while free
 memory is back at the high watermark, since the shortage is over.
+It ends one at once when 90% of swap is used while free memory is under
+the low watermark, or under the high one while kswapd reclaims, as
+systemd-oomd's SwapUsedLimit ends a unit, choosing among the processes
+whose memory holds more than a twentieth of swap; then it ends no other
+for swap until less than 90% of swap is used again.
 The kernel log names each process ended, with the reason: stall, no
-progress, out of memory or memory.max; see
+progress, out of memory, memory.max or swap; see
 .Sx DIAGNOSTICS .
 .Dv RLIMIT_AS
 bounds the bytes covered by the regions; see
@@ -150,9 +155,10 @@ with its resident memory, its memory in swap and its page tables, and
 REASON
 .Ql stall ,
 .Ql no progress ,
-.Ql out of memory
+.Ql out of memory ,
+.Ql memory.max
 or
-.Ql memory.max .
+.Ql swap .
 The victim of a sustained stall follows what the rule read, the free
 frames against the min or the low watermark:
 .Bd -literal -offset indent
@@ -160,8 +166,16 @@ memory: oom: stall: full N% over 10 s, held N s, N pages of the working
 set read back, N frames free, the MARK mark N
 .Ed
 .Pp
+and the victim of swap nearly full follows the swap used and its size:
+.Dl memory: oom: swap: N of N MiB used, N frames free, the low mark N
+.Pp
 or, when no process may be ended,
 .Dl memory: oom: stall: no process may be ended
+with
+.Ql swap
+in place of
+.Ql stall
+for swap's rule.
 An allocation refused when no process may be ended is logged, at most ten
 times in five seconds, as
 .Bd -literal -offset indent

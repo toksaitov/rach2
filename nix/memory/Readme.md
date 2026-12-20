@@ -20,7 +20,7 @@ The swap partition is made once, as root, with `mkswap -L swap` on another syste
 | `vm.page-cluster` | 0 | a fault reads its own page and no neighbours |
 | `vm.watermark_scale_factor` | 125 | kswapd wakes with 1.25% of memory free above the minimum, in place of 0.1%, and frees as much again |
 | `vm.overcommit_memory` | 0 | Linux's heuristic: only a single charge larger than memory and swap together fails |
-| systemd-oomd, earlyoom | off | the kernel alone ends a process, when memory runs out or a stall lasts |
+| systemd-oomd, earlyoom | off | the kernel alone ends a process, when memory runs out, a stall lasts or swap is 90% used |
 
 NixOS writes zswap's parameters to `/sys/module/zswap/parameters` through path units, each of which waits for its file. The kernel's zswap has no `shrinker_enabled`, so that unit waits for good; a kernel without zswap leaves them all waiting and sends pages to the partition as they are.
 
