@@ -4,6 +4,7 @@
 # each machine, install it on the Lenovo, move master to it and close M.
 #
 # Usage: release.sh [-r] [-o] [-c N]... [-s STATE] M SHA
+#        release.sh -i [-r] [-o] -f DETAIL [-s STATE] M SHA
 #        release.sh -p [-o] [-s STATE] M SHA
 #        release.sh -a MACHINE [-s STATE] M SHA
 #
@@ -158,6 +159,13 @@
 #   done with DETAIL and no run of `full.yml` is started. Where the machines
 #   file has `release full wsl`, a release whose full step is not yet done
 #   stops there without -f, with status 75, and says so.
+# * -i: install only, on the owner's order to put SHA on the Lenovo before
+#   the suites or the review have passed. The release runs as without -i up
+#   to its close, its full step taken as done by -f, and then frees the Lenovo
+#   and ends with `release: installed SHA`: it files no card, needs no SHA that
+#   contains origin/master, and neither moves master nor closes a milestone. A
+#   STATE of its own keeps its record apart from the release's. Every later
+#   start of the same install, -r among them, takes -i again.
 # * -x MACHINE: leave out MACHINE, mac or windows, as -o leaves out both, and
 #   file no card for it. The record says `skip MACHINE`. Every later start of
 #   the same release takes the same -x again; the owner decides when a release
@@ -468,6 +476,7 @@ ARCH_DIR=build/x86_64
 RECOVERY_IMAGE=images/rach2-recovery-with-key.krffs
 WSL='MSYS_NO_PATHCONV=1 wsl.exe -- bash -s'
 USAGE='usage: release.sh [-r] [-o] [-x MACHINE]... [-c N]... [-f DETAIL] [-s STATE] M SHA
+       release.sh -i [-r] [-o] [-x MACHINE]... -f DETAIL [-s STATE] M SHA
        release.sh -p [-o] [-x MACHINE]... [-s STATE] M SHA
        release.sh -a MACHINE [-s STATE] M SHA'
 PREPARE_COPY=$OWNER/build/worktrees/prepare
@@ -569,6 +578,7 @@ report()
 # each step the record has done.
 cards()
 {
+    [ -z "$installonly" ] || return 0
     board=$repo/tools/flow/board.sh
     if ! grep -q '^card release ' "$state/record"; then
         n=$(sh "$board" card "$milestone" - \
@@ -3357,7 +3367,7 @@ check()
     esac
     git -C "$repo" merge-base --is-ancestor "$sha" "refs/remotes/origin/$branch" 2> /dev/null ||
         refuse "$sha is not on $branch"
-    [ -n "$prepare" ] ||
+    [ -n "$prepare$installonly" ] ||
         git -C "$repo" merge-base --is-ancestor refs/remotes/origin/master "$sha" 2> /dev/null ||
         refuse "$sha does not contain origin/master"
     for n in $also; do
@@ -4234,7 +4244,8 @@ main()
     only=
     skip=
     byhand=
-    while getopts a:c:f:m:oprs:w:x: o; do
+    installonly=
+    while getopts a:c:f:im:oprs:w:x: o; do
         case $o in
             a) restart=$OPTARG ;;
             c)
@@ -4248,6 +4259,7 @@ main()
 '*) echo "release.sh: -f takes one line that names the run" >&2; exit 2 ;;
                 esac
                 byhand=$OPTARG ;;
+            i) installonly=1 ;;
             m) macrun=$OPTARG ;;
             o) only=1 ;;
             p) prepare=1 ;;
@@ -4264,6 +4276,7 @@ main()
     done
     shift $((OPTIND - 1))
     if [ $# -ne 2 ] || { [ -n "$prepare" ] && [ -n "$rerun$also$byhand" ]; } ||
+        { [ -n "$installonly" ] && { [ -n "$prepare$restart$also" ] || [ -z "$byhand" ]; }; } ||
         { [ -n "$restart" ] && [ -n "$prepare$rerun$macrun$detached$also$only$skip$byhand" ]; }; then
         echo "$USAGE" >&2
         exit 2
@@ -4560,6 +4573,11 @@ main()
     ! new_system || done_ collect || collect_system
 
     free_lenovo
+    if [ -n "$installonly" ]; then
+        grep -q '^installed ' "$state/record" || note "installed $(date -u '+%FT%TZ')"
+        finish "installed $sha; master and milestone $milestone are unchanged"
+        return 0
+    fi
     grep -q '^closing ' "$state/record" || note "closing $(date -u '+%FT%TZ')"
     close
     note "closed $(date -u '+%FT%TZ')"
