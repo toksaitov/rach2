@@ -23,7 +23,9 @@
 # `make ARCH=x86_64 os-real-image`, or ARCH=i686 for that architecture;
 # KERNEL names another kernel to boot with the tree's image.
 # Under KVM the guest's processor is the host's with an invariant TSC, which
-# the big lock's measurement needs; under TCG its holds read 0. Root logs in
+# the big lock's measurement needs, or CPU, QEMU's -cpu, when given, such as
+# `host,invtsc=on,avx512f=off,pku=off` for the Lenovo's floating-point state;
+# under TCG its holds read 0. Root logs in
 # with the clone's key, krffs/rach2_demo_ed25519:
 #
 #   sh tools/lenovo/memaccept/accept.sh run -x ping,rdp -c 2,3,4,5 \
@@ -103,7 +105,7 @@ boot()
     # console.log, and a holder keeps the input open between the lines typed.
     mkfifo "$dir/serial.in" "$dir/serial.out"
     accel='-accel tcg -cpu max'
-    [ -r /dev/kvm ] && [ -w /dev/kvm ] && accel='-accel kvm -cpu host,invtsc=on'
+    [ -r /dev/kvm ] && [ -w /dev/kvm ] && accel="-accel kvm -cpu ${CPU:-host,invtsc=on}"
     # shellcheck disable=SC2086 # accel is two options
     $qemu $accel -m "$memory" -smp "$cpus" -kernel "$kernel" -initrd "$image" \
         -drive "file=$dir/disk.img,format=raw,if=ide,index=0,media=disk" \
