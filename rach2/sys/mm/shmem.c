@@ -966,7 +966,8 @@ static int unuse_table(struct shmem *sh, int area, uint32_t *work)
                 return rc;
             }
             unuse_give_way(work, UNUSE_PAGE);
-            /* It slept: the directory may have moved and the leaf gone. */
+            /* It slept or gave way: the directory may have moved and the
+             * leaf gone. */
             if (leaf >= sh->nleaves) {
                 return 0;
             }
