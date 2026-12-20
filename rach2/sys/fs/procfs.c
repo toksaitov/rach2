@@ -10022,7 +10022,7 @@ static void pcibar_put(void *obj)
     (void)obj;
 }
 
-static const struct vm_device_ops pcibar_vm_ops = {pcibar_page, pcibar_put, NULL, 0};
+static const struct vm_device_ops pcibar_vm_ops = {pcibar_page, pcibar_put, NULL, 0, NULL};
 
 /**
  * mmap of a resourceN or resourceN_wc file, as Linux's pci_mmap_resource:

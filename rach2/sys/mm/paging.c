@@ -1163,6 +1163,102 @@ static pte_t device_cache(uint32_t prot)
  * when a fault maps the whole region (`device_map_rest`), on the stack. */
 #define DEVICE_BATCH 64u
 
+/** Take the space at `i` off the list `s`, letting go of its hold; the last
+ * space takes its place. */
+static void spaces_drop(struct vm_spaces *s, uint32_t i)
+{
+    struct mm *mm = s->mm[i];
+
+    s->mm[i] = s->mm[--s->count];
+    mm_unhold(mm);
+}
+
+/**
+ * Add `mm` to the list `s` of a device object's spaces (vm.h) unless it is
+ * on it, taking off first the spaces whose last user has gone: 0, or
+ * -ENOMEM when the list could not grow. The array grows by a new one, which
+ * the allocation may sleep for, so the list is read again after it. The
+ * big lock is held.
+ */
+static int spaces_add(struct vm_spaces *s, struct mm *mm)
+{
+    struct mm **grown;
+    uint32_t i, cap;
+
+    for (;;) {
+        for (i = 0; i < s->count;) {
+            if (s->mm[i] == mm) {
+                return 0;
+            }
+            if (!s->mm[i]->dir) {
+                spaces_drop(s, i);
+            } else {
+                i++;
+            }
+        }
+        if (s->count < s->cap) {
+            mm_hold(mm);
+            s->mm[s->count++] = mm;
+            return 0;
+        }
+        cap = s->cap ? 2u * s->cap : 4u;
+        grown = kmalloc(cap * sizeof(*grown));
+        if (!grown) {
+            return -ENOMEM;
+        }
+        if (s->cap >= cap) {
+            kfree(grown); /* another thread grew it during the allocation */
+            continue;
+        }
+        if (s->count) {
+            k_memcpy(grown, s->mm, s->count * sizeof(*grown));
+        }
+        kfree(s->mm);
+        s->mm = grown;
+        s->cap = cap;
+    }
+}
+
+/** Add `mm` to the list of spaces of the object the device region's file
+ * `f` maps, when it keeps one, under the big lock: 0, or -ENOMEM. */
+static int spaces_join(struct mm *mm, const struct vm_file *f)
+{
+    struct vm_spaces *s = vm_device_spaces(f);
+    int rc;
+
+    if (!s) {
+        return 0;
+    }
+    bkl_enter();
+    rc = spaces_add(s, mm);
+    bkl_exit();
+    return rc;
+}
+
+void paging_spaces_free(struct vm_spaces *s)
+{
+    bkl_enter();
+    while (s->count) {
+        spaces_drop(s, s->count - 1u);
+    }
+    kfree(s->mm);
+    s->mm = NULL;
+    s->cap = 0;
+    bkl_exit();
+}
+
+int paging_spaces_fork(struct mm *child)
+{
+    const vma_t *r;
+
+    for (r = vm_first(&child->vm); r; r = vm_next(r)) {
+        if (spaces_join(child, r->file) != 0) {
+            return -ENOMEM;
+        }
+    }
+    return 0;
+}
+
 /**
  * Map every page of the device region around `page` that is not yet
  * present, after a fault has mapped `page` itself, for an object whose
@@ -1242,12 +1338,15 @@ static void device_map_rest(struct mm *mm, uintptr_t page, struct vm_file *f, ui
  * only a frame the allocator counts and which unmapping drops. The object's
  * `page` may sleep, so it runs as `file_fault`'s fill does, and the region
  * is looked up again after, with the count of unmaps of device pages, so
- * that a page the object took back meanwhile is not mapped. 1 with the page
- * mapped; 0 when the object has no page there, with `bus_fault` set for the
- * fault handler's SIGBUS, when it cannot give the page yet, with
+ * that a page the object took back meanwhile is not mapped. An object that
+ * keeps a list of the spaces that map it has `mm` added to it before the
+ * count is read, so that a zap that walks the list alone
+ * (`paging_zap_spaces`) moves the count of a fault under way. 1 with the
+ * page mapped; 0 when the object has no page there, with `bus_fault` set
+ * for the fault handler's SIGBUS, when it cannot give the page yet, with
  * `fault_retry` set for the handler's return to user mode, when no page
- * table could be had, or when the lock could not be let go; -1 to resolve
- * again.
+ * table or room on the list could be had, or when the lock could not be
+ * let go; -1 to resolve again.
  */
 static int device_fault(struct mm *mm, const vma_t *vma, uintptr_t addr)
 {
@@ -1255,10 +1354,15 @@ static int device_fault(struct mm *mm, const vma_t *vma, uintptr_t addr)
     uintptr_t page = addr & ~(PAGE_SIZE - 1);
     uint32_t pgoff = vma->pgoff + (uint32_t)((page - vma->start) / PAGE_SIZE);
     uint32_t prot = vma->prot;
-    uint32_t seq = mm->zaps;
+    uint32_t seq;
     uintptr_t phys = 0;
     int got, bkl, rc;
 
+    if (spaces_join(mm, f) != 0) {
+        table_refused();
+        return 0;
+    }
+    seq = mm->zaps;
     vm_file_get(f);
     if (!callback_begin(mm, f, &bkl)) {
         vm_file_put(f);
@@ -5954,6 +6058,76 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
     z.first = pgoff;
     z.end = count > 0xFFFFFFFFu - pgoff ? 0xFFFFFFFFu : pgoff + count;
     paging_zap_where(zap_device_match, &z);
+}
+
+/** What `paging_zap_spaces` unmaps in a space: each region of an object of
+ * the list `s`, whole, or with `z.obj` set the part `zap_device_match`
+ * picks; `seen` says a region of an object of the list was met. */
+struct zap_listed {
+    const struct vm_spaces *s;
+    struct zap_device z;
+    int seen;
+};
+
+/** The `walk_space` match of `paging_zap_spaces`, given a `struct
+ * zap_listed`. */
+static int zap_listed_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *hi)
+{
+    struct zap_listed *l = arg;
+
+    if (vm_device_spaces(r->file) != l->s) {
+        return 0;
+    }
+    l->seen = 1;
+    if (l->z.obj) {
+        return zap_device_match(r, &l->z, lo, hi);
+    }
+    *lo = r->start;
+    *hi = r->end;
+    return 1;
+}
+
+/** As `walk_where`, over the spaces of the list alone: a wait for a space's
+ * lock lets the big lock go, and the walk starts again from the first, so
+ * that its last pass runs whole under the big lock. The list changes only
+ * under the big lock, and a fault adds its space under it before it reads
+ * the count of zaps (`device_fault`), so a space taken off here, which has
+ * no region of the objects, is added again before its next such fault
+ * reads the count. */
+void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
+{
+    struct zap_listed l;
+    struct mm *mm;
+    uint32_t i;
+    int taken;
+
+    bkl_assert_held();
+    l.s = s;
+    l.z.obj = obj;
+    l.z.first = pgoff;
+    l.z.end = count > 0xFFFFFFFFu - pgoff ? 0xFFFFFFFFu : pgoff + count;
+again:
+    for (i = 0; i < s->count;) {
+        mm = s->mm[i];
+        if (!mm->dir) {
+            spaces_drop(s, i);
+            continue;
+        }
+        if (zap_lock(mm, &taken) < 0) {
+            goto again;
+        }
+        mm->zaps++;
+        l.seen = 0;
+        walk_space(mm, zap_listed_match, &l, MMN_TRUNCATE);
+        if (taken) {
+            mmap_unlock(mm);
+        }
+        if (l.seen) {
+            i++;
+        } else {
+            spaces_drop(s, i);
+        }
+    }
 }
 
 /** The tables of the new range are made first, so that the move cannot

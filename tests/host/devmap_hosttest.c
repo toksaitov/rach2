@@ -628,6 +628,18 @@ void mm_put(struct mm *mm)
     (void)mm;
 }
 
+/** Nothing, as `mm_get`. */
+void mm_hold(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_get`. */
+void mm_unhold(struct mm *mm)
+{
+    (void)mm;
+}
+
 /** Release the files whose last region went, as mm.c's does with no lock
  * held. */
 void mm_reap(void)
@@ -767,7 +779,7 @@ static int obj_access(void *o, uint64_t offset, void *buf, uint32_t len, int wri
     return 0;
 }
 
-static const struct vm_device_ops obj_ops = {obj_page, obj_put, obj_access, 0};
+static const struct vm_device_ops obj_ops = {obj_page, obj_put, obj_access, 0, 0};
 
 static struct obj dev_obj, ram_obj;
 

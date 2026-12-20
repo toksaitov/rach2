@@ -222,6 +222,7 @@ void frame_take_boot(uintptr_t frame);
 
 struct mm;
 struct vma;
+struct vm_spaces;
 
 /**
  * Give the directory `child` the user pages of `from`, the address space in
@@ -237,6 +238,17 @@ struct vma;
  * a page table of the child cannot be had.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child);
+
+/**
+ * Add the child `child` of a fork, whose regions are made, to the list of
+ * spaces (`struct vm_spaces`, vm.h) of each device object its regions map
+ * that keeps one, since the fork gave it the entries of the parent's pages
+ * (`paging_fork_copy`). The caller holds the parent's regions' lock to
+ * write, under which a zap of such an object, which walks the parent, waits
+ * for the fork and then finds the child on the list. 0, or -ENOMEM. May
+ * sleep.
+ */
+int paging_spaces_fork(struct mm *child);
 
 /**
  * Build the frame table and the kernel's directory, turn translation on and
@@ -566,6 +578,24 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
  * regions' lock (`paging_zap_where`), so never under a spinlock.
  */
 void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count);
+
+/**
+ * `paging_zap_device` for a device object that keeps the list `s` of the
+ * spaces that may map it (`struct vm_spaces`, vm.h), which walks those
+ * spaces alone, once: with `obj` NULL every page of each region that maps
+ * an object whose list is `s`, as a driver whose object has several
+ * mappable parts takes all of them back at once, and otherwise the pages
+ * `pgoff` to `pgoff + count - 1` of `obj` alone. A space with no such
+ * region left, or whose last user has gone, leaves the list. Each space is
+ * changed under its regions' lock held to write, which the walk may wait
+ * for, and its count of zaps moves, as `paging_zap_where` says. The caller
+ * holds the big lock.
+ */
+void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count);
+
+/** Let go of the spaces on the list `s` and of its array, for the free of
+ * an object that no region maps. Takes the big lock. */
+void paging_spaces_free(struct vm_spaces *s);
 
 /**
  * Unmap from every address space the part of each region that `match`

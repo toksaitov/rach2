@@ -882,7 +882,7 @@ static void pages_map_put(void *obj)
     pages_put(obj);
 }
 
-static const struct vm_device_ops pages_vm_ops = {pages_page, pages_map_put, NULL, 1};
+static const struct vm_device_ops pages_vm_ops = {pages_page, pages_map_put, NULL, 1, NULL};
 
 /** Page `pgoff` of an exported buffer mapped through its DMA-BUF. */
 static int export_vm_page(void *obj, uint32_t pgoff, uintptr_t *phys)
@@ -896,7 +896,7 @@ static void export_vm_put(void *obj)
     dma_buf_put(obj);
 }
 
-static const struct vm_device_ops export_vm_ops = {export_vm_page, export_vm_put, NULL, 1};
+static const struct vm_device_ops export_vm_ops = {export_vm_page, export_vm_put, NULL, 1, NULL};
 
 /** Map an exported buffer through its DMA-BUF, holding the DMA-BUF. */
 static int32_t export_mmap(struct dma_buf *buf, vma_t *vma)

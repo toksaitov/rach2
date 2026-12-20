@@ -245,13 +245,38 @@ struct vm_file {
  * of a region then maps each page of it not yet present, as Linux's
  * remap_pfn_range maps a whole region at mmap for virtio-gpu's blobs of
  * host memory (virtgpu_vram.c:32-67) and i915's fault maps the whole
- * object (i915_gem_mman.c:253-295). Called under the big kernel lock.
+ * object (i915_gem_mman.c:253-295). `spaces`, or NULL, gives the list of
+ * the address spaces that may map the object's pages (`struct vm_spaces`),
+ * which the object keeps for as long as a region maps it, and whose zaps
+ * then walk those spaces alone (`paging_zap_spaces`). Called under the big
+ * kernel lock.
  */
+struct vm_spaces;
 struct vm_device_ops {
     int (*page)(void *obj, uint32_t pgoff, uintptr_t *phys);
     void (*put)(void *obj);
     int (*access)(void *obj, uint64_t offset, void *buf, uint32_t len, int write);
     int whole;
+    struct vm_spaces *(*spaces)(void *obj);
+};
+
+/*
+ * The address spaces that may hold entries of a device object's pages, as
+ * Linux finds the regions that map an object through its address space's
+ * tree (unmap_mapping_range, mm/memory.c): a zap of the object walks these
+ * and no other (`paging_zap_spaces`). A fault adds its space before it asks
+ * the object for a page (`device_fault`), and a fork adds the child of a
+ * space that maps the object (`paging_spaces_fork`), so that a space with
+ * an entry of the object, or a fault under way that may make one, is on
+ * the list. Each space on it has a hold (`mm_hold`); a zap takes off a
+ * space with no region of the object left, and a zap or an add one whose
+ * last user has gone. `mm` holds `count` spaces in room for `cap`. Under
+ * the big lock.
+ */
+struct mm;
+struct vm_spaces {
+    struct mm **mm;
+    uint32_t count, cap;
 };
 
 /* The nodes a mask given to the memory policy calls may name, Linux's
@@ -532,6 +557,11 @@ void *vm_device_object(const struct vm_file *f);
 /** Whether a fault in a device region of the file `f` may map every page
  * of the region at once, its object's `whole`: 1 or 0. */
 int vm_device_whole(const struct vm_file *f);
+
+/** The list of the address spaces that may map the object a device
+ * region's file `f` maps, as its `spaces` gave it at the map, or NULL when
+ * the object keeps none or `f` is NULL or no device's. */
+struct vm_spaces *vm_device_spaces(const struct vm_file *f);
 
 /** Read or write `len` bytes at the byte `offset` of the object a device
  * region's file `f` maps, through its `access`: 0, its error, or -EIO when

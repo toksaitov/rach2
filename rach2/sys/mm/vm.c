@@ -109,11 +109,13 @@ int vm_file_dead(void)
 }
 
 /* The file of a device region: the object it maps and what the object
- * does, which the record's reference to the object keeps alive. */
+ * does, which the record's reference to the object keeps alive, and the
+ * object's list of the spaces that may map it, NULL for none. */
 struct vm_device {
     struct vm_file vf; /* first, so that the file is the record */
     const struct vm_device_ops *ops;
     void *obj;
+    struct vm_spaces *spaces;
 };
 
 /** The `device` operation of a device region's file: the object's page. */
@@ -158,6 +160,7 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
     d->vf.same = NULL;
     d->ops = ops;
     d->obj = obj;
+    d->spaces = ops->spaces ? ops->spaces(obj) : NULL;
     vma->file = &d->vf;
     vma->prot |= VM_PROT_IO | (cache & (VM_PROT_WC | VM_PROT_UC));
     return 0;
@@ -171,6 +174,11 @@ void *vm_device_object(const struct vm_file *f)
 int vm_device_whole(const struct vm_file *f)
 {
     return f && f->device == vm_device_page && ((const struct vm_device *)f)->ops->whole;
+}
+
+struct vm_spaces *vm_device_spaces(const struct vm_file *f)
+{
+    return f && f->device == vm_device_page ? ((const struct vm_device *)f)->spaces : NULL;
 }
 
 int vm_device_access(struct vm_file *f, uint64_t offset, void *buf, uint32_t len, int write)

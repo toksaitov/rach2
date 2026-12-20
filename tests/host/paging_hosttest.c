@@ -155,6 +155,18 @@ void kfree_pages(void *p, uint32_t count)
     free(p);
 }
 
+/** The heap, for a device object's list of spaces, which no row keeps. */
+void *kmalloc(size_t size)
+{
+    return calloc(1, size);
+}
+
+/** Free what `kmalloc` gave. */
+void kfree(void *p)
+{
+    free(p);
+}
+
 /** The boot allocator: counts the call and gives 0. */
 uintptr_t mem_reserve(size_t size, bool align)
 {
@@ -310,6 +322,13 @@ int vm_device_whole(const struct vm_file *f)
     return 0;
 }
 
+/** NULL: no row maps a device object. */
+struct vm_spaces *vm_device_spaces(const struct vm_file *f)
+{
+    (void)f;
+    return 0;
+}
+
 /* The processes whose address spaces a walk changes: none, but for the
  * fault-race rows' one. */
 process_t *proc_list;
@@ -373,6 +392,18 @@ void mm_get(struct mm *mm)
 
 /** Nothing, as `mm_get`. */
 void mm_put(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_get`. */
+void mm_hold(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_get`. */
+void mm_unhold(struct mm *mm)
 {
     (void)mm;
 }

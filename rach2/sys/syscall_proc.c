@@ -2952,7 +2952,9 @@ static int fork_commit_check(const vm_space_t *vm)
  * pages and regions; an empty one for a kernel thread's child. NULL when no
  * memory was left for a copy. The copy holds `mm`'s regions' lock to write,
  * as Linux's dup_mmap holds the parent's (kernel/fork.c:644), so that no
- * other thread changes the regions or faults a page in between the two.
+ * other thread changes the regions or faults a page in between the two,
+ * and the copy joins the lists of the device objects it maps before the
+ * lock goes (`paging_spaces_fork`).
  */
 static struct mm *fork_mm(struct mm *mm, uint32_t flags)
 {
@@ -2970,7 +2972,7 @@ static struct mm *fork_mm(struct mm *mm, uint32_t flags)
     mmap_write_lock(mm);
     mm_note_anon(mm, 0, ~(uintptr_t)0);
     failed = fork_commit_check(&mm->vm) != 0 || paging_fork_copy(mm, copy->dir) != 0 ||
-             vm_copy(&copy->vm, &mm->vm) != 0;
+             vm_copy(&copy->vm, &mm->vm) != 0 || paging_spaces_fork(copy) != 0;
     if (!failed) {
         mm_copy_info(copy, mm);
         failed = arch_mm_copy(copy, mm) != 0;
