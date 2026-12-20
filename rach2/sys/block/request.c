@@ -928,6 +928,7 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
         reserve_make();
     }
     wait_queue_init(&w.wq);
+    w.turn = WAITER_WAITING;
     for (;;) {
         uint32_t flags = pool_lock();
         struct block_request *r = NULL;
