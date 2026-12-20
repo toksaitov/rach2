@@ -1549,21 +1549,24 @@ static int transfer_caller_sync(block_device_t *device, int write, uint64_t lba,
 
 /**
  * The most sectors the next request of a write of `req_flags` to `device`
- * may carry, of `most`: VOLATILE_SHORT for a volatile write while the disk
- * that answers for `device` has had a read in the last READ_RECENT_US, as
- * Linux's writeback throttling lowers the depth of background writes while
- * reads wait (block/blk-wbt.c), and `most` otherwise. A disk that runs one
- * command at a time, AHCI without queued commands among them, makes a read
+ * may carry, of `most`: VOLATILE_SHORT for a volatile write to a disk that
+ * runs one command at a time (`BLOCK_ONE_AT_A_TIME`) while the disk that
+ * answers for `device` has had a read in the last READ_RECENT_US, as Linux's
+ * writeback throttling lowers the depth of background writes while reads
+ * wait (block/blk-wbt.c), and `most` otherwise. Such a disk makes a read
  * wait for the whole write before it: 17 ms for swap's 1 MiB at 60 MB/s,
- * about 2 ms for 128 KiB. In case 3's guest so throttled, sshd-auth spent
- * 4.7 s of its 6.4 to 7.3 s waiting for 600 such reads.
+ * about 2 ms for 128 KiB. In case 3's guest so throttled, with AHCI's
+ * queued commands off, sshd-auth spent 4.7 s of its 6.4 to 7.3 s waiting
+ * for 600 such reads. A disk with queued commands runs the read beside the
+ * write, and the write keeps its length.
  */
 static uint32_t volatile_most(block_device_t *device, uint32_t req_flags, uint32_t most)
 {
     block_device_t *owner = block_submitter(device);
     uint32_t flags, since;
 
-    if (!(req_flags & BLOCK_REQ_VOLATILE) || most <= VOLATILE_SHORT) {
+    if (!(req_flags & BLOCK_REQ_VOLATILE) || most <= VOLATILE_SHORT ||
+        !(block_flags(device) & BLOCK_ONE_AT_A_TIME)) {
         return most;
     }
     flags = pool_lock();

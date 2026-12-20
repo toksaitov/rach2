@@ -56,7 +56,8 @@
  * request carries over the time a request takes: with 32 slots a request
  * carried about 15 pages and the writer spent 87% of its time waiting for
  * requests. A device that takes less splits the request (`transfer`), and
- * so does a disk that has had a read in the last 100 ms (`volatile_most`). */
+ * so does a disk that runs one command at a time and has had a read in the
+ * last 100 ms (`volatile_most`). */
 #define RUN_MOST 256u
 
 /* The ring entries one pass of the writer takes. */

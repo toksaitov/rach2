@@ -2386,6 +2386,8 @@ void ahci_start(void)
         }
         if (d->depth > 0) {
             klog(KLOG_INFO, "ahci", "port %d: NCQ, %d commands at once", d->port, d->depth);
+        } else {
+            d->dev.flags |= BLOCK_ONE_AT_A_TIME;
         }
     }
     ahci_write32(AHCI_IS, 0xFFFFFFFFu);

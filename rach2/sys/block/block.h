@@ -63,6 +63,11 @@ struct block_request;
 #define BLOCK_WRITES_HALTED 0x200u
 /* While repairing metadata, the first cache write error halts the device. */
 #define BLOCK_RECOVERING    0x400u
+/* The device runs one command at a time, so that a read waits for the whole
+ * transfer ahead of it: an AHCI disk on its interrupts without queued
+ * commands. The request pool sends a volatile write to it in shorter pieces
+ * while it has reads (request.c, `volatile_most`). */
+#define BLOCK_ONE_AT_A_TIME 0x800u
 
 /**
  * A sector-addressed storage device behind a small table of functions.
@@ -571,9 +576,9 @@ int block_request(block_device_t *device, int write, uint64_t lba, uint32_t coun
  * device that is not write-through and a read ignore it.
  * `BLOCK_REQ_VOLATILE` is `BLOCK_REQ_NOFLUSH` for a write that owes no
  * flush, which a fault-safe disk with `write_cached` honours too; through
- * the request pool such a write goes in pieces of 128 KiB while its disk
- * has had a read in the last 100 ms, so that a read waits for one piece
- * and not for the whole write.
+ * the request pool such a write to a `BLOCK_ONE_AT_A_TIME` disk goes in
+ * pieces of 128 KiB while the disk has had a read in the last 100 ms, so
+ * that a read waits for one piece and not for the whole write.
  */
 int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_t count,
                         void *buffer, uint32_t flags);
