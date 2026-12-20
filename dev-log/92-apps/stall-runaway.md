@@ -86,7 +86,7 @@ The records are in /var/tmp/6658 on the testing host: each run's files, the read
 
 ## Task 6667's balance
 
-Task 6667 divides each batch of reclaim between the file pages, the caches among them, and the anonymous pages as Linux's `get_scan_count` does (`lru_file_share`, lru.c): by each kind's cost of refaults and rotations (`lru_note_cost`), with `file_is_tiny` and `cache_trim_mode`. Its second commit divides the file side's share among the buffer cache, the file page cache, the disk page cache and the file lists by their sizes, and carries what comes to less than a frame to the next batch (`sources_round`, pressure.c). Each run below was a fresh boot of the guest on 20 December (UTC+6), with ds.py logging the counters.
+Task 6667 divides each batch of reclaim between the file pages, the caches among them, and the anonymous pages as Linux's `get_scan_count` does (`lru_file_share`, lru.c): by each kind's cost of refaults and rotations (`lru_note_cost`), with `file_is_tiny` and `cache_trim_mode`. Its second commit divides the file side's share among the buffer cache, the file page cache, the disk page cache and the file lists by their sizes, and carries what comes to less than a frame to the next batch (`sources_round`, pressure.c). The runs below were of its commits before the rebase, c138cced0 and 9731099c8, which the milestone branch has as 4a7c83fd9 and 2faca1d67; each was a fresh boot of the guest on 20 December from 15:43 (UTC+6), with ds.py logging the counters.
 
 | Kernel | Case | SSH probes, failed, longest | Cached and Buffers | File refaults |
 |---|---|---|---|---|
