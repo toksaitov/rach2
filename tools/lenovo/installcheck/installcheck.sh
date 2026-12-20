@@ -189,9 +189,9 @@ summary()
             printf "profile: %d packages in %s, by %s\n", packages, pgen, pstate
         else
             printf "profile: %s, at %s, cannot be read: %s\n", plink, pgen,
-                pstate == "gone" ? "its generation is not in the store" : "it has no manifest"
+                (pstate == "gone" ? "its generation is not in the store" : "it has no manifest")
         printf "programs: %d of %d commands found%s\n", found, commands,
-            missing != "" ? "; not found: " substr(missing, 3) : ""
+            (missing != "" ? "; not found: " substr(missing, 3) : "")
     }' "$programs" "$1"
 }
 
