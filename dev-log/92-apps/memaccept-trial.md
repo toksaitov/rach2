@@ -62,4 +62,35 @@ The dry run did not test `stage`, `back`, `commit` or the Lenovo's boot slots, t
 
 ## Results
 
-None yet: the trial waits for the list's last tasks and the manager's go.
+The acceptance failed on 20 December. The kernel ran was built before the fixes of the faults this run found: #6646, #6647 and #6648 were merged during the run, and #6653 is open.
+
+**The run.** The boot was the milestone head a5ba6ea03 (kernel SHA-256 f6010f28d404a928ed5dd80f05357257fb58aad25689f495dddf474d6c182925), once from the candidate slot, on the installed root af6bf17e5.
+* QEMU first: the kernel booted os-real's image and ran case 5, and it booted the NixOS desktop-check disk through `rach2.rootimage=` on a loop device, the LENOVO's root path, with every unit started.
+* Swap was task 6590's partition labelled `swap`, 16777212 kB at priority 10, so `stage` wrote no file. The other settings are as above, each read back.
+* `trial.sh run -s 6` ran from the testing host over Tailscale from 07:16 to 09:17 (UTC+6). Then the tool that ran it stopped it at its 2-hour limit, in case 4's first minutes, while the machine was not answering.
+* Case 5 did not run as a case. Its row gives `mem_lock` read at the end of the boot.
+* The boot back to the release took 4 minutes, and both slots then read b3f35e973a60.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | pgsteal kswapd, direct | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped | OOM kills | Debian (memaccept-debian.md) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 workload | FAIL | 2302 s | 19.5 s, 4.7 s | 7, 2710 | 1323734, 80002 | 1.86 s | 1143, 0, 3.97 s | 38, 1 | none | loads PASS in 906 s |
+| 2 stall | FAIL | 1412 s | 1302.4 s, 104.4 s | 28183, 1097994 | 3249572, 7461594 | 257.86 s | 161, 142, 47.69 s | 9, 5 | none | FAIL by design in 201 s; full 52.1 s; ping 0.21 s |
+| 3 exhaust | FAIL | 2652 s | 2567.6 s, 975.8 s | 87, 2040437 | 3296893, 16317611 | 229.41 s | 213, 206, 272.39 s | 6, 5 | 3 | PASS in 182 s |
+| 4 data | no verdict | stopped | - | - | - | 131.56 s | 5, 0, 75.02 s | 6, 5 | - | PASS in 91 s |
+| 5 lock | FAIL, from `mem_lock` | - | - | - | - | - | - | - | - | FAIL by design |
+| 4, the next boot | PASS | - | - | - | - | - | - | - | - | e2fsck 0 |
+
+* Case 1 failed by its programs and its probes. Its loads passed: no kill, the 2 GiB tmpfs read back with 0 bad pages, and the cycler made 32912 sweeps of 4096 MiB.
+  * Unity's editor ended at 07:28 with status 139 on a null font asset (`Unable to load font face for [LegacyRuntime]`). The installed root lacks 0b4e945d4's fonts link, which the milestone has.
+  * Rider, CLion and Steam ran to their runners' bound of 2100 s by the clock. The case counted its 1800 s as 30 s per wait, and under load that took 2302 s, so it read them as ended before its end; 47febe672 (#6643) counts the case by the clock.
+  * Ping had gaps of 1.86 s at 07:21 and 1.59 s at 07:50. SSH probes took 3.68, 3.11, 3.97 and 3.45 s. One remote desktop connection had no new picture for 5 s at 07:25.
+  * At 07:27 the load average was 63, with 88 runnable while the IDEs indexed, 5.7 GB available and no swap in use.
+* Case 2 killed nothing, with 24296 MiB in 4 workers, 6% of it files, on 16245 MiB with 16103 MiB of swap free. Its least touches of a living worker in 5 s were 439. The load that makes progress wrote 20306 MiB with no death. Direct reclaim scanned 291541247 entries for those frames. The machine answered nearly nothing from 07:55:45 to 08:19. This is #6646's hang.
+* Case 3 killed the runaway alone in each round. Rounds 1 and 3 ended with reason stall, 50.0 and 51.9 s in, at 15360 MiB with 37 and 64 MiB in swap. Round 2 ended with reason no progress after 2522.9 s, at 30976 MiB with 16210936 kB in swap. The case failed by one bad-access kill: the remote desktop's terminal ended on a null pointer at 08:33, after `memfd_create` failed with EFAULT while its pages were refused at the reserve (#6653). sshd, rdpd, journald and tailscaled lived.
+* Case 4 wrote 1299200 pages, checked them with 0 bad and wrote them again. Then the run was stopped.
+* Case 5: `mem_lock`'s reclaim row gave a longest hold of 145588 us at the site `i915`, which #6648 bounds. 137879 us of it ran, and 78 holds took 16 ms or more. Swap's longest hold was 5771 us.
+* `bkl/long`: the writeback thread had no hold of 16 ms or more. The longest of any thread was 1742066 us, by a GLib `pool-spawner` thread in write.
+* The kernel's log took 320637 lines of `block: request pool: waiting for a slot` in case 2 and 246853 in case 3, about 227 a second. klog writes each line to the framebuffer console and netconsole under the big lock. 438fd3afc (#6647) logs the wait at most once in 5 s.
+* After the stall, logind stopped answering on the system bus, so every login waited 25 s for its session's scope. `trial.sh`'s ssh gave up after 15 s, and now waits 60 s. #6652's last comment has the readings.
+
+The run's records are in /var/tmp/6628-m/run on the testing host, readable by every team account: each case's kernel log, the probes' logs, `bkl-long.log` and the counters at the end. The rerun boots a kernel with those fixes, which needs a new go. Start its `run` detached with `setsid nohup` and wait on its PID in background commands of under 2 hours each, since a stall can stretch the run past the tool's limit.
