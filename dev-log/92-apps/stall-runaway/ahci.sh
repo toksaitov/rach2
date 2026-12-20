@@ -34,12 +34,17 @@ fail()
 }
 
 # The two copies run from $S, three levels under the worktree, where run.sh
-# finds the tree it belongs to.
+# finds the tree it belongs to. Each is written aside and renamed, since two
+# calls at once, as `in` beside a run, would otherwise read the other's half.
 sed "s|-drive file=disk.qcow2,format=qcow2,if=virtio|-drive file=disk.qcow2,format=qcow2,if=none,id=d0${WRITE_BPS:+,throttling.bps-write=$WRITE_BPS} -device ahci,id=ahci0 -device ide-hd,drive=d0,bus=ahci0.0|" \
-    tests/system/installed-desktop/run.sh > "$S/run.sh"
-grep -q 'bus=ahci0.0' "$S/run.sh" || fail "run.sh's drive line has changed"
+    tests/system/installed-desktop/run.sh > "$S/run.sh.$$"
+grep -q 'bus=ahci0.0' "$S/run.sh.$$" || {
+    rm -f "$S/run.sh.$$"
+    fail "run.sh's drive line has changed"
+}
+mv -f "$S/run.sh.$$" "$S/run.sh"
 sed "s|sh tests/system/installed-desktop/run.sh|sh $S/run.sh|; s|^here=.*|here=$here/../memaccept-trial|; s|\"rach2.ifaddr=\$TAP_MAC,\$GUEST/24\"|& ${WORDS:-}|" \
-    "$here/../memaccept-trial/dryrun.sh" > "$S/dryrun.sh"
+    "$here/../memaccept-trial/dryrun.sh" > "$S/dryrun.sh.$$" && mv -f "$S/dryrun.sh.$$" "$S/dryrun.sh"
 
 case ${1:-} in
     disk)
