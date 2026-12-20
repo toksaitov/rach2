@@ -82,6 +82,9 @@ struct desktop {
     const char *layout;           /* the client's layout, which chose the keymap */
     char names[LAYOUTS][32];      /* the keymap's layouts by xkb's names, as "ru" */
     char *mark;                   /* the file that names the layout in use, or NULL */
+    char *unimap;                 /* the keymap's text, for the second keyboard's, */
+    size_t uniat;                 /* the offset of the end of its symbols, */
+    xkb_keycode_t unikey;         /* and a key it leaves empty, or 0 for none */
     xkb_layout_index_t shown;     /* the layout it names, or XKB_LAYOUT_INVALID */
     unsigned char down[RDP_KEY_MAX + 1];
     uint32_t buttons;
@@ -293,6 +296,41 @@ static xkb_layout_index_t keymap_layouts(const char *layout, char names[LAYOUTS]
 }
 
 /**
+ * Keep the keymap's `text`, which passes to the desktop, for the second
+ * keyboard, which types each character on a key that the keymap leaves
+ * empty and the main keyboard never presses. A program such as GTK reads a
+ * key's symbol when the key comes, but finds its bindings by key code in the
+ * keymap current when it handles the key, which may by then be the second
+ * keyboard's; with the main keymap in both, Home or Page Up typed between
+ * two characters keeps its meaning. The key is below 256, which X programs
+ * under Xwayland can read. Without such a key, or without the end of the
+ * symbols in the text, the second keyboard's keymap holds its key alone.
+ */
+static void keep_keymap(struct desktop *d, struct xkb_keymap *keymap, char *text)
+{
+    xkb_keycode_t kc, top = xkb_keymap_max_keycode(keymap);
+    char *end = NULL, *p;
+    int closes = 0;
+
+    free(d->unimap);
+    d->unimap = text;
+    d->unikey = 0;
+    /* The symbols are the text's last section, so they close at the last
+     * line "};" but one, the keymap's own. */
+    for (p = text + strlen(text); p > text && closes < 2; p--)
+        if (p[-1] == '\n' && strncmp(p, "};", 2) == 0 && ++closes == 2)
+            end = p;
+    if (!end)
+        return;
+    for (kc = top < 255 ? top : 255; kc > xkb_keymap_min_keycode(keymap) && kc > 8; kc--)
+        if (xkb_keymap_key_get_name(keymap, kc) && xkb_keymap_num_layouts_for_key(keymap, kc) == 0) {
+            d->uniat = (size_t)(end - text);
+            d->unikey = kc;
+            return;
+        }
+}
+
+/**
  * Install the keymap of the system's layouts and the client's `layout`,
  * with XKB_DEFAULT_OPTIONS, such as Alt+Shift to the next layout, and begin
  * on the client's. A client of the layout already chosen keeps the keymap
@@ -339,6 +377,8 @@ static void desktop_layout(struct rdp_desktop *base, const char *layout)
             memcpy(d->names, names, sizeof(names));
             d->shown = XKB_LAYOUT_INVALID;
             state = NULL;
+            keep_keymap(d, xkb_state_get_keymap(d->state), text);
+            text = NULL;
             modifiers(d);
             show_layout(d);
         }
@@ -393,7 +433,11 @@ static void desktop_locks(struct rdp_desktop *base, uint32_t locks)
     show_layout(d);
 }
 
-/** Type a Unicode scalar on a second virtual keyboard, independent of layout. */
+/**
+ * Type a Unicode scalar on a second virtual keyboard, independent of layout
+ * and of the modifiers held on the first, on the key that keep_keymap()
+ * chose, or alone in a keymap of its own.
+ */
 static void desktop_unicode(struct rdp_desktop *base, uint32_t code)
 {
     static const char format[] =
@@ -401,8 +445,10 @@ static void desktop_unicode(struct rdp_desktop *base, uint32_t code)
         " xkb_types { type \"ONE_LEVEL\" { modifiers=None; map[None]=Level1; }; };"
         " xkb_compatibility {}; xkb_symbols { key <K> { [ U%04X ] }; }; };";
     struct desktop *d = (struct desktop *)base;
-    char text[sizeof(format) + 8];
-    uint32_t now = event_time();
+    char own[sizeof(format) + 8], *text = own;
+    const char *name;
+    uint32_t now = event_time(), key = 1;
+    size_t size;
 
     if (code >= 0xd800 && code <= 0xdbff) {
         d->high_surrogate = code;
@@ -414,11 +460,24 @@ static void desktop_unicode(struct rdp_desktop *base, uint32_t code)
     d->high_surrogate = 0;
     if (!code || code > 0x10ffff)
         return;
-    snprintf(text, sizeof(text), format, code);
-    if (set_keymap(d->unicode, text) == 0) {
-        zwp_virtual_keyboard_v1_key(d->unicode, now, 1, WL_KEYBOARD_KEY_STATE_PRESSED);
-        zwp_virtual_keyboard_v1_key(d->unicode, now, 1, WL_KEYBOARD_KEY_STATE_RELEASED);
+    name = d->unikey && d->state ?
+        xkb_keymap_key_get_name(xkb_state_get_keymap(d->state), d->unikey) : NULL;
+    size = name ? strlen(d->unimap) + strlen(name) + 32 : 0;
+    if (name && (text = malloc(size))) {
+        memcpy(text, d->unimap, d->uniat);
+        snprintf(text + d->uniat, size - d->uniat, "\tkey <%s> { [ U%04X ] };\n%s", name,
+                 (unsigned)code, d->unimap + d->uniat);
+        key = d->unikey - 8;
+    } else {
+        text = own;
+        snprintf(own, sizeof(own), format, (unsigned)code);
     }
+    if (set_keymap(d->unicode, text) == 0) {
+        zwp_virtual_keyboard_v1_key(d->unicode, now, key, WL_KEYBOARD_KEY_STATE_PRESSED);
+        zwp_virtual_keyboard_v1_key(d->unicode, now, key, WL_KEYBOARD_KEY_STATE_RELEASED);
+    }
+    if (text != own)
+        free(text);
 }
 
 /**
@@ -933,6 +992,7 @@ static void desktop_close(struct rdp_desktop *base)
     if (d->mark)
         unlink(d->mark);
     free(d->mark);
+    free(d->unimap);
     xkb_state_unref(d->state);
     xkb_context_unref(d->xkb);
     free(d);
