@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 21, 2026
 .Dt RDPD 8
 .Os
 .Sh NAME
@@ -19,7 +19,7 @@
 .Op Fl F Ar fps
 .Op Fl U Cm off | auto | on
 .Op Fl C Cm both | in | out | off
-.Op Fl S Ar service
+.Op Fl S Ar service Op Fl K Ar service
 .Sh DESCRIPTION
 .Nm
 listens for RDP clients over TCP, and for their datagrams over UDP where
@@ -65,6 +65,20 @@ leaves them alone, and the session's end kills those that are left, undoes
 the session's mounts and removes the directory.
 Several users have their desktops at the same time, and none can reach
 another's sockets, files or clipboard.
+.Pp
+With
+.Fl K
+as well, a new session opens the user's login keyring, as a login window
+does.
+The client delegates its password after the authentication;
+.Nm
+keeps it only when it is the RDP password the client proved, and
+.Nm rdp-login
+gives it to the keyring through PAM when it is also the account's own
+password.
+A program of the desktop that keeps its secrets in the keyring then asks
+for no password.
+With another RDP password the keyring is left shut and unchanged.
 .Pp
 An RDP credential is not the account's password: it is enrolled with
 .Xr rdp-cred 8 ,
@@ -206,6 +220,11 @@ it.
 Send at most 30 frames a second by default, or 60 when selected.
 .It Fl k Ar key
 The certificate's private key, in PEM.
+.It Fl K Ar service
+With
+.Fl S ,
+open the login keyring of each new session through this PAM service, whose
+authentication gets the password the client delegated.
 .It Fl L Ar libexec
 The directory of
 .Nm rdp-connection ,

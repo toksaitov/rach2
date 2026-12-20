@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 21, 2026
 .Dt RDP-CRED 8
 .Os
 .Sh NAME
@@ -37,6 +37,11 @@ The hash is as good as the password to anyone who reads it: the file is
 written with mode 0600, and
 .Xr rdpd 8
 refuses a file other users may open.
+.Pp
+A user enrolled with the account's own password has the login keyring
+opened in each new remote desktop, as at the login window; with another
+password the keyring stays shut, and programs that keep secrets there ask
+for its password.
 .Pp
 After a change,
 .Nm
