@@ -113,7 +113,7 @@ case $out in /data/* | /home/*) fail "OUT must be outside /data" ;; esac
 owner ''
 ! systemctl is-active -q "desktop-session@$account.service" ||
     fail "desktop-session@$account runs"
-! pgrep -u "$uid" -x steam > /dev/null || fail "a Steam of $account runs"
+! pgrep -u "$uid" -f "$steam_dir/(ubuntu12_|steamrt64/)" > /dev/null || fail "a Steam of $account runs"
 
 # The installed launcher: the file that the unit's wrapper runs.
 wrapper=$(systemctl show "desktop-session@$account.service" -p ExecStart --value |
@@ -181,7 +181,8 @@ until [ -e "/run/user/$uid/rach2-shown.$session" ]; do
     [ $i -lt 180 ] || fail "the panel of session $session did not load in 180 s"
     sleep 1
 done
-panel=$(pgrep -n -u "$uid" -x xfce4-panel) || fail "no panel of $account"
+# The panel's program is a wrapper's, named xfce4-panel by its argv[0] alone.
+panel=$(pgrep -n -u "$uid" -f '^xfce4-panel( |$)') || fail "no panel of $account"
 cp "/proc/$panel/environ" "$work/pa/environ"
 chown "$account:" "$work/pa/environ"
 {
