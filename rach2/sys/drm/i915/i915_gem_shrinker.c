@@ -16,17 +16,17 @@
 uint32_t i915_gem_object_truncate(struct drm_i915_gem_object *obj)
 {
     uint32_t freed = obj->pages.held;
-    int i, big = !bkl_held();
+    int big = !bkl_held();
 
-    /* As Linux's __i915_gem_object_put_pages: the programs' maps go first,
-     * so that the next touch faults to an object that has no pages; the
-     * walk of the address spaces under the big lock (mm/paging.c). */
+    /* As Linux's __i915_gem_object_put_pages: the programs' maps of every
+     * kind go first, so that the next touch faults to an object that has
+     * no pages, in one walk of the spaces that map the object, under the
+     * big lock (mm/paging.c), as Linux's unmap_mapping_range finds them
+     * through the object's address space. */
     if (big) {
         bkl_enter();
     }
-    for (i = 0; i < I915_MMAP_TYPES; i++) {
-        paging_zap_device(&obj->mmo[i], 0, (uint32_t)(obj->base.size >> PAGE_SHIFT));
-    }
+    paging_zap_spaces(&obj->spaces, 0, 0, 0);
     if (big) {
         bkl_exit();
     }

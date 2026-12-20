@@ -414,8 +414,8 @@ static uint32_t pressure_purge(struct pressure_set *ps)
     CHECK(reclaims > 0 && dev_a->gem.purged == 1 && po->madv == __I915_MADV_PURGED && !po->frames &&
               !po->vmas && po->pages.held == 0,
           "pressure: reclaim purged the DONTNEED object, binding and pages gone");
-    CHECK(zaps >= I915_MMAP_TYPES && fault(&ps->cpu, 3) == 0,
-          "pressure: its maps revoked, a touch after it SIGBUS");
+    CHECK(zaps == 1 && zap_list == &po->spaces && zapped == 0 && fault(&ps->cpu, 3) == 0,
+          "pressure: its maps of every kind revoked in one walk, a touch after it SIGBUS");
     CHECK(madvise(ps->p, I915_MADV_WILLNEED, &kept) == 0 && kept == 0, "pressure: not retained");
     CHECK(ps->bo->frames && ps->bo->madv == I915_MADV_DONTNEED && ps->ko->frames &&
               whole(ps->ko) == ps->kv,

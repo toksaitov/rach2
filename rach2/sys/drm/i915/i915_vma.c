@@ -616,13 +616,14 @@ void i915_vma_revoke_mmap(struct i915_vma *vma)
     if (!vma->userfault) {
         return;
     }
-    /* The walk of every address space is the big lock's (mm/paging.c),
-     * which EXECBUFFER2's eviction, under the GEM lock alone, takes. */
+    /* The walk of the spaces that map the object is the big lock's
+     * (mm/paging.c), which EXECBUFFER2's eviction, under the GEM lock
+     * alone, takes. */
     big = !bkl_held();
     if (big) {
         bkl_enter();
     }
-    paging_zap_device(&obj->mmo[I915_MMAP_OFFSET_GTT], vma->view_offset, pages);
+    paging_zap_spaces(&obj->spaces, &obj->mmo[I915_MMAP_OFFSET_GTT], vma->view_offset, pages);
     if (big) {
         bkl_exit();
     }

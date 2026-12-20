@@ -1010,7 +1010,8 @@ static void table_and_unplug(void)
     zaps = 0;
     dev_a->drm.unplugged = 1;
     i915_gem_unplug(dev_a);
-    CHECK(zaps == I915_MMAP_TYPES, "unplug: every kind of map revoked");
+    CHECK(zaps == 1 && zap_list == &object(&file_a, h)->spaces && zapped == 0,
+          "unplug: every kind of map revoked in one walk");
     CHECK(fault(&gtt, 0) == 0, "unplug: a fault after it, SIGBUS");
     dev_a->drm.unplugged = 0;
     unmap(&gtt);

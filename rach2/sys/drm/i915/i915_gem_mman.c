@@ -31,6 +31,13 @@ static void mmo_vm_put(void *data)
     i915_gem_object_put(mmo_object((struct i915_mmap_offset *)data));
 }
 
+/** The `spaces` of every mapping of an object: the object's one list, for
+ * each kind of mapping, so that a purge walks the spaces that map it once. */
+static struct vm_spaces *mmo_vm_spaces(void *data)
+{
+    return &mmo_object((struct i915_mmap_offset *)data)->spaces;
+}
+
 static int mmo_access(struct drm_i915_gem_object *obj, uint64_t offset, uint8_t *b, uint32_t len,
                       int write);
 
@@ -124,7 +131,8 @@ static int cpu_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
     return 0;
 }
 
-static const struct vm_device_ops cpu_vm_ops = {cpu_vm_page, mmo_vm_put, mmo_vm_access, 0};
+static const struct vm_device_ops cpu_vm_ops = {cpu_vm_page, mmo_vm_put, mmo_vm_access, 0,
+                                                mmo_vm_spaces};
 
 int32_t i915_gem_object_mmap_cpu(struct drm_gem_object *base, vma_t *vma)
 {
@@ -255,7 +263,8 @@ static int gtt_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
     return err == 0 ? 0 : gtt_fault_error(err);
 }
 
-static const struct vm_device_ops gtt_vm_ops = {gtt_vm_page, mmo_vm_put, mmo_vm_access, 0};
+static const struct vm_device_ops gtt_vm_ops = {gtt_vm_page, mmo_vm_put, mmo_vm_access, 0,
+                                                mmo_vm_spaces};
 
 void i915_gem_object_release_mmap_gtt(struct drm_i915_gem_object *obj)
 {

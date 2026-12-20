@@ -343,6 +343,7 @@ static void object_release(struct drm_i915_gem_object *obj, int may_yield)
     for (i = 0; i < I915_MMAP_TYPES; i++) {
         drm_mmap_node_remove(&obj->mmo[i].node);
     }
+    paging_spaces_free(&obj->spaces);
     unpin(obj->pin);
     kfree(obj->frames);
     if (may_yield) {
@@ -1822,7 +1823,6 @@ void i915_gem_lock_retake(struct drm_i915_private *i915, int dropped)
 void i915_gem_unplug(struct drm_i915_private *i915)
 {
     struct drm_gem_object *base;
-    int i;
 
     /* Every program's mapping goes, so that its next access faults to a
      * device that refuses it. The walk holds each object it is at, since
@@ -1834,9 +1834,7 @@ void i915_gem_unplug(struct drm_i915_private *i915)
         if (base->funcs != &i915_gem_object_funcs) {
             continue;
         }
-        for (i = 0; i < I915_MMAP_TYPES; i++) {
-            paging_zap_device(&obj->mmo[i], 0, (uint32_t)(base->size >> PAGE_SHIFT));
-        }
+        paging_zap_spaces(&obj->spaces, 0, 0, 0);
     }
 }
 

@@ -1037,6 +1037,21 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
     zaps++;
 }
 
+/* The list of spaces the last listed zap walked. */
+static const struct vm_spaces *zap_list;
+
+void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
+{
+    zap_list = s;
+    paging_zap_device(obj, pgoff, count);
+}
+
+/** Nothing: the model's maps join no list. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    (void)s;
+}
+
 /** What the mapping `vma`'s `page` gives for its page `page`: 0, -1 for
  * SIGBUS or 1 to run the access again. */
 static int fault_code(vma_t *vma, uint32_t page)

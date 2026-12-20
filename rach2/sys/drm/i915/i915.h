@@ -694,7 +694,7 @@ struct pin;
  * Linux's i915_mmap_offset. `node.offset` is 0 until MMAP_OFFSET first
  * asks for it. A mapping of it is a device region whose object is this
  * record, so that the mappings of one kind are revoked by themselves
- * (paging_zap_device); the region holds a reference to the object.
+ * (paging_zap_spaces); the region holds a reference to the object.
  */
 struct i915_mmap_offset {
     struct drm_mmap_node node;
@@ -842,8 +842,10 @@ struct i915_userptr {
  * last moved to (SET_DOMAIN). `tiling` and `stride` are its layout
  * (SET_TILING), fixed while `fb_refs`, the framebuffers made of it, is
  * above 0, as Linux's frontbuffer fixes it. `vmas` are its bindings,
- * `mmo` its mmap offsets by kind, and `userfault_count` how many of its
- * bindings programs map through the aperture. `madv` is the I915_MADV_
+ * `mmo` its mmap offsets by kind, `spaces` the address spaces that may map
+ * it through any of them, whose walk alone takes its pages from programs
+ * (`paging_zap_spaces`), and `userfault_count` how many of its bindings
+ * programs map through the aperture. `madv` is the I915_MADV_
  * state of its pages: WILLNEED, or DONTNEED when reclaim may purge them,
  * or __I915_MADV_PURGED once it did. `dumb` says it was made as a dumb
  * buffer, whose processor maps are write-combined. The device's list of
@@ -865,6 +867,7 @@ struct drm_i915_gem_object {
     uint32_t fb_refs;
     struct i915_vma *vmas;
     struct i915_mmap_offset mmo[I915_MMAP_TYPES];
+    struct vm_spaces spaces;
     uint32_t userfault_count;
     uint8_t madv;
     uint8_t dumb;
