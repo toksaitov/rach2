@@ -1,11 +1,12 @@
 /*
  * nixcheck.c: a case of one of the scripts that boot a NixOS on Rach2 in QEMU
- * and type at its console, that share the host's files and store with
- * guests, or that cut the power at points of a logged run of a load. The
- * arguments name the suite, a row of `scripts` below, and the script's case,
- * which is the case host.SUITE.NAME of tests/cases/host.SUITE.json, NAME
- * having a dash where the script's has an underscore; the script's pass, its
- * last line `SAYS: NAME: pass` and the status 0, is the case's assertion.
+ * and type at its console, that share the host's files and store with guests,
+ * that cut the power at points of a logged run of a load, or that fault a disk
+ * under a load of numbered blocks. The arguments name the suite, a row of
+ * `scripts` below, and the script's case, which is the case host.SUITE.NAME of
+ * tests/cases/host.SUITE.json, NAME having a dash where the script's has an
+ * underscore; the script's pass, its last line `SAYS: NAME: pass` and the
+ * status 0, is the case's assertion.
  *
  * A Python script waits for a machine as long as it runs, --patient being
  * given, so that the bounds of the case are etude's alone; a shell script,
@@ -40,6 +41,7 @@ static const struct script {
     {"installed-rdp", "tests/system/rdp/clients/check.py", "build/nix/rdp", "rdp-installed"},
     {"virtiofs", "tests/system/virtiofs/run.sh", NULL, "virtiofs"},
     {"ext2cut", "tests/system/ext2cut/check.py", NULL, "ext2cut"},
+    {"ahcisafe", "tests/system/ahcisafe/check.py", NULL, "ahcisafe"},
 };
 
 /** Copy the last line the script printed, its verdict, into `why` of `size`

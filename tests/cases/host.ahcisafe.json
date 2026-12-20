@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "family_id": "host.ahcisafe",
+  "summary": "the data a disk on QEMU's AHCI controller keeps through an aborted write, a write held past the request deadline, a reset and a power cut that come while several writers have commands queued",
+  "cases": [
+    {
+      "case_id": "host.ahcisafe.abort",
+      "behavior": "eight writers of numbered blocks on an ext2 volume of QEMU's AHCI disk, the even ones through the page cache with an fdatasync after every eighth write and the odd ones with O_DIRECT, each block read back at once, until QEMU's blkdebug fails writer 1's write 64 with EIO, which the disk reports as an aborted command while the others' commands wait; every block is then read back",
+      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
+      "domain": "host",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": ["ahcisafe", "abort"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-i386", "qemu-system-x86_64", "python3", "mke2fs", "debugfs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its directory on every exit but a failure, whose directory the program keeps with the console, the volume before and after and, for the cut, the log and the acknowledgements read"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: no block of any writer's file, read back by the guest from the volume mounted afresh and read by the script from the volume QEMU left, holds a torn record, another writer's, block's or sector's record, or a sequence other than 0 or that of a write to that block, and every block holds a write at least as new as the last a sync acknowledged; writer 1's write 64 was not acknowledged and writer 1 was answered EIO, by the write or by the fdatasync after it; every writer said how it ended", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 4000, "memory_bytes": 536870912, "disk_bytes": 268435456, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ahcisafe-image", "node": "images/ahcisafe-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ahcisafe.stall",
+      "behavior": "the same writers until each has 32 writes acknowledged, then QEMU's blkdebug holds the next write the disk takes past the request deadline of 2 s a period, while the others wait behind it, until every writer has stopped, when the write goes on; every block is then read back",
+      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
+      "domain": "host",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": ["ahcisafe", "stall"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-i386", "qemu-system-x86_64", "python3", "mke2fs", "debugfs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its directory on every exit but a failure, whose directory the program keeps with the console, the volume before and after and, for the cut, the log and the acknowledgements read"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: no block of any writer's file, read back by the guest from the volume mounted afresh and read by the script from the volume QEMU left, holds a torn record, another writer's, block's or sector's record, or a sequence other than 0 or that of a write to that block, and every block holds a write at least as new as the last a sync acknowledged; every writer ended with an error, EIO or, for a write the read-only mount refused, EROFS, at least one with EIO; QEMU let go of a held write", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 4000, "memory_bytes": 536870912, "disk_bytes": 268435456, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ahcisafe-image", "node": "images/ahcisafe-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ahcisafe.reset",
+      "behavior": "the same writers until each has 32 writes acknowledged, then QEMU's system_reset with commands in flight; the next boot reads every block back against the writes acknowledged before the reset",
+      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
+      "domain": "host",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": ["ahcisafe", "reset"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-i386", "qemu-system-x86_64", "python3", "mke2fs", "debugfs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its directory on every exit but a failure, whose directory the program keeps with the console, the volume before and after and, for the cut, the log and the acknowledgements read"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: no block of any writer's file, read back by the guest from the volume mounted afresh and read by the script from the volume QEMU left, holds a torn record, another writer's, block's or sector's record, or a sequence other than 0 or that of a write to that block, and every block holds a write at least as new as the last a sync acknowledged, at the boot after the reset; the machine started twice and no more", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 4000, "memory_bytes": 536870912, "disk_bytes": 268435456, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ahcisafe-image", "node": "images/ahcisafe-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ahcisafe.cut",
+      "behavior": "the same writers, with QEMU's blklogwrites logging every write and flush, until each has 32 writes acknowledged, then QEMU killed the moment an even writer says its fdatasync has returned, the volume kept; the log is cut at the last flush before each acknowledgement the script read, and the next boot reads every block back",
+      "units": ["ahcisafe", "rach2/sys/block/ahci.c", "rach2/sys/block/request.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "tests/system/ahcisafe/check.py", "tests/system/ahcisafe/load.c"],
+      "domain": "host",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": ["ahcisafe", "cut"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-i386", "qemu-system-x86_64", "python3", "mke2fs", "debugfs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its directory on every exit but a failure, whose directory the program keeps with the console, the volume before and after and, for the cut, the log and the acknowledgements read"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: no block of any writer's file, read back by the guest from the volume mounted afresh and read by the script from the volume QEMU left, holds a torn record, another writer's, block's or sector's record, or a sequence other than 0 or that of a write to that block, and every block holds a write at least as new as the last a sync acknowledged, on the volume QEMU left and at the boot after the cut; and at each cut of the log, every write before that flush kept and none after, each write the acknowledgement covered is there", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 4000, "memory_bytes": 536870912, "disk_bytes": 268435456, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ahcisafe-image", "node": "images/ahcisafe-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    }
+  ]
+}

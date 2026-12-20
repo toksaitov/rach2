@@ -2106,6 +2106,19 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # of damage, at which it must stop. They are the cases of
 # tests/cases/host.ext2cut.json, each a case of tests/system/ext2cut/check.py,
 # whose guest boots the RAM root made below.
+#
+# `tests/run ahcisafe`: the data a disk on QEMU's AHCI controller keeps while
+# eight writers, half through the page cache with an fdatasync after every
+# eighth write and half with O_DIRECT, write numbered blocks of their own files,
+# each sector holding its writer, block, write and checksum: through a write
+# QEMU's blkdebug fails, which only its writer may see as EIO, a write held past
+# the request deadline until every writer has stopped with EIO, a reset of the
+# machine with commands in flight, and a power cut the moment an fdatasync
+# returns, judged at every flush of QEMU's log of the writes; every block is
+# read back by the guest and the host and must hold a whole record of its own,
+# at least as new as the last write a sync acknowledged. They are the cases of
+# tests/cases/host.ahcisafe.json, each a case of tests/system/ahcisafe/check.py,
+# whose guest boots the RAM root made below.
 SOLE_INITS = ahcisafe cgroup2 cgroup2-limits cgroup2-reclaim containers devbpf ext2cut fuse \
              fuse-cache fuse-io fuse-uring overlay uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/test/,$(SOLE_INITS:%=%-guest) containers-probe)
