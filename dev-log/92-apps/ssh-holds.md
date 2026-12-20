@@ -34,7 +34,7 @@ Neither is shown. The trial drained `bkl/long` every second into `/data/trial/66
 
 ## Tests
 
-The x86-64 kernel at milestone head 0f0a40cdf, in QEMU under KVM on the testing host, with dropbear in place of NixOS's sshd:
+The x86-64 kernel at milestone head 0f0a40cdf, byte for byte the trial's (SHA-256 f6010f28d404), in QEMU under KVM on the testing host, with dropbear in place of NixOS's sshd:
 
 | Load | SSH probes | Longest | Tick's longest wait | Longest hold of the big lock |
 |---|---|---|---|---|
@@ -47,5 +47,5 @@ The first load reclaimed directly (pgscan_direct 1.38 million), swapped through 
 
 ## Limits
 
-* The holder of probe 3's stop needs `/data/trial/6628/long.log` from the Lenovo, copied to `/var/tmp/6628-case1/bkl-long.log`, with `w/samples`, `w/cycler.out` and `w/tmpfs.out` of `/data/trial/memaccept-20261220T061559` beside it, and the trial kernel's ELF to resolve its addresses.
+* The holder of probe 3's stop needs `/data/trial/6628/long.log` from the Lenovo, copied to `/var/tmp/6628-case1/bkl-long.log`, with `w/samples`, `w/cycler.out` and `w/tmpfs.out` of `/data/trial/memaccept-20261220T061559` beside it, and `build/x86_64/rach2/kernel.debug` of `make ARCH=x86_64 rach2` at a5ba6ea03 or 0f0a40cdf, whose `kernel` has the trial kernel's SHA-256, to resolve its addresses.
 * A load that reproduces the stop in QEMU needs i915's objects, which only the Lenovo has; virtio-gpu's shrinker is a different path.
