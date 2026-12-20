@@ -3,14 +3,29 @@
 # its own, in the environment that a given rach2-xfce launcher gives its
 # session, and keep what shows whether the game reached its menu (task 6678).
 #
-#   sh -s -- DESKTOP ACCOUNT LAUNCHER OUT < run.sh
+#   sh run.sh DESKTOP ACCOUNT LAUNCHER OUT
 #
-# Run as root on the LENOVO. DESKTOP is a copy of nix/apps/rider/desktop.sh,
+# Run as root on the LENOVO, from a file, since the run starts it again in
+# namespaces of its own. DESKTOP is a copy of nix/apps/rider/desktop.sh,
 # which gives the desktop: labwc's headless output at 1920x1080 drawn on the
 # GPU, with Xwayland, a runtime directory and a D-Bus of its own, sound in a
 # null sink and no core dumps. LAUNCHER is the rach2-xfce to take the
 # environment from: the installed one, whose path the desktop-session@
-# unit's wrapper names, or another. OUT is a directory to make outside /data.
+# unit's wrapper names, or another. OUT is a directory to make under
+# /var/tmp.
+#
+# No file of the account's is written. The run is in a mount and a network
+# namespace of its own, in which the account's home is bound read only and
+# what Steam writes goes to copies in a scratch directory under /var/tmp:
+# Steam's directory is an overlay whose lower layer is the account's, bound
+# read only; ~/.steam, ~/.local/share/vulkan and ~/.config/xfce4 are copies
+# bound over theirs, and ~/.cache is an empty directory. /data shows Steam's
+# overlay, since the Steam module's check wants Steam on /data's device. /tmp
+# and /dev/shm are file systems of the run's own, so that a Steam that the
+# account starts elsewhere meanwhile shares no socket or memory with this one.
+# The network is the loopback alone, and the copy of loginusers.vdf asks for
+# offline mode, so that Steam signs in from what is on disk and renews no
+# sign-in token.
 #
 # The environment is the launcher's own: the wrapper of the unit, with
 # LAUNCHER in place of the installed one, runs in a login shell as the account
@@ -18,15 +33,20 @@
 # stand-ins for labwc, which writes down the environment it was given and
 # returns, and for systemctl, which does nothing. Of what it wrote, the
 # desktop's own display, runtime directory, bus and sound server stay the
-# desktop's; Steam gets the rest. The launcher writes nothing that the
+# desktop's; Steam gets the rest, and EGL_LOG_LEVEL=debug, which has Mesa's
+# EGL print each error of an EGL call. The launcher writes nothing that the
 # account's login at the machine has not already made.
 #
 # OUT gets `env`, the variables Steam got; `desktop/`, desktop.sh's output
 # with `shot-N.png`, a picture every 15 s of the game's first 120 s;
 # `steam.log`, what Steam's console log gained, with the game's `SDL video
-# target`; `journal.log`; `game.txt`, how the watch ended. The run stops at
-# once when a logind session of ACCOUNT appears that was not there at its
-# start, and leaves no process, binding or file of its own behind.
+# target`; `journal.log`; `game.txt`, how the watch ended; `home.txt`, the
+# files of the account's own Steam directories and ~/.config/xfce4 changed
+# during the run, which the run cannot have written. The run stops at once
+# when a logind session of ACCOUNT appears that was not there at its start, or
+# a Steam of the account runs outside the run's desktop, and when less than
+# 1 GiB is free under /var/tmp. It leaves no process, mount or file of its own
+# behind.
 #
 # The status is 0 when the game ran for the whole watch with no fault of the
 # kernel's for it, 1 when it did not, 2 for a wrong usage and 3 when the run
@@ -35,6 +55,7 @@
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
 work=''
 run=''
+scratch=''
 
 fail()
 {
@@ -56,15 +77,19 @@ cleanup()
         wait "$run" 2> /dev/null
     fi
     [ -z "$work" ] || rm -rf "$work"
+    # Outside the run's namespaces, where nothing is mounted in the scratch.
+    [ -z "$scratch" ] || rm -rf --one-file-system "$scratch"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# owner: exit 3 when a session of the account appears that was not there at
-# the start.
-owner()
+# guard: exit 3 when a session of the account appears that was not there at
+# the start, or a Steam of the account runs outside the run's desktop, whose
+# control group is /rach2-desktop-PID; exit 1 when less than 1 GiB is free
+# for the copies.
+guard()
 {
     now=$(loginctl list-sessions --no-legend | awk -v u="$uid" '$2 == u { print $1 }' | sort)
     new=$(echo "$now" | grep -vxF "$before")
@@ -72,10 +97,18 @@ owner()
         echo "run: a new session of $account: $new; stopping" >&2
         exit 3
     fi
+    for p in $(pgrep -u "$uid" -f "$steam_dir/(ubuntu12_|steamrt64/)"); do
+        grep -q "^0::/rach2-desktop-$run\(/\|\$\)" "/proc/$p/cgroup" 2> /dev/null && continue
+        [ -d "/proc/$p" ] || continue
+        echo "run: a Steam of $account runs outside the run, as $p; stopping" >&2
+        exit 3
+    done
+    free=$(df -Pk /var/tmp | awk 'NR == 2 { print $4 }')
+    [ "${free:-0}" -ge 1048576 ] || fail "less than 1 GiB is free under /var/tmp"
 }
 
 [ $# -eq 4 ] || {
-    echo "usage: sh -s -- DESKTOP ACCOUNT LAUNCHER OUT < run.sh" >&2
+    echo "usage: sh run.sh DESKTOP ACCOUNT LAUNCHER OUT" >&2
     exit 2
 }
 desktop=$1 account=$2 launcher=$3 out=$4
@@ -90,11 +123,71 @@ bash=$(command -v bash) || fail "no bash"
 steam_dir=$home/.local/share/Steam
 game="$steam_dir/steamapps/common/Portal 2/portal2_linux"
 [ -f "$game" ] || fail "no Portal 2 in $steam_dir"
-case $out in /data/* | /home/*) fail "OUT must be outside /data" ;; esac
-before=$(loginctl list-sessions --no-legend | awk -v u="$uid" '$2 == u { print $1 }' | sort)
+case $out in /var/tmp/?*) ;; *) fail "OUT must be under /var/tmp" ;; esac
 # A Steam of another session would take the request and open the game there.
 ! pgrep -u "$uid" -f "$steam_dir/(ubuntu12_|steamrt64/)" > /dev/null ||
     fail "a Steam of $account runs"
+copied=$home/.steam' '$home/.local/share/vulkan' '$home/.config/xfce4
+
+# The first start makes OUT and the scratch directory, starts the run again
+# in its namespaces, and lists afterwards what changed in the account's own
+# directories.
+if [ -z "${RACH2_PORTAL2_COPIES:-}" ]; then
+    self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    mkdir "$out" || exit 1
+    scratch=$(mktemp -d /var/tmp/rach2-portal2.XXXXXX) || exit 1
+    chmod 0711 "$scratch"
+    touch "$scratch/mark"
+    RACH2_PORTAL2_COPIES=$scratch unshare -m -n --propagation private \
+        sh "$self" "$desktop" "$account" "$launcher" "$out"
+    status=$?
+    # shellcheck disable=SC2086 # copied is a list of paths without spaces
+    find "$steam_dir" $copied -newer "$scratch/mark" > "$out/home.txt" 2>&1
+    echo "run: files of $account's that changed during the run: $(wc -l < "$out/home.txt")"
+    exit $status
+fi
+
+# The run's namespaces: the copies, the loopback, /tmp and /dev/shm.
+copies=$RACH2_PORTAL2_COPIES
+ip link set lo up || echo "run: the run's network has no loopback" >&2
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp || fail "no /tmp of the run's own"
+mkdir -m 1777 /tmp/.X11-unix /tmp/.ICE-unix || exit 1
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm || fail "no /dev/shm of the run's own"
+mkdir "$copies/lower" "$copies/upper" "$copies/work" "$copies/copy" || exit 1
+# The overlay's root takes the upper directory's owner and mode.
+chown "$account:" "$copies/upper" && chmod 0700 "$copies/upper" || exit 1
+{ mount --bind "$steam_dir" "$copies/lower" && mount -o remount,bind,ro "$copies/lower"; } ||
+    fail "Steam's directory could not be bound read only"
+{ mount --bind "$home" "$home" && mount -o remount,bind,ro "$home"; } ||
+    fail "the home could not be bound read only"
+case ,$(findmnt -no OPTIONS --mountpoint "$home"), in
+    *,ro,*) ;;
+    *) fail "the home is not read only" ;;
+esac
+mount -t overlay overlay -o "lowerdir=$copies/lower,upperdir=$copies/upper,workdir=$copies/work" \
+    "$steam_dir" || fail "no overlay over Steam's directory"
+mount --bind "$steam_dir" /data || fail "Steam's copy could not be bound at /data"
+for d in $copied; do
+    [ -d "$d" ] || continue
+    c=$copies/copy/$(echo "${d#"$home"/}" | tr / _)
+    { cp -a "$d" "$c" && mount --bind "$c" "$d"; } || fail "no copy of $d"
+done
+if [ -d "$home/.cache" ]; then
+    { mkdir -m 0700 "$copies/cache" && chown "$account:" "$copies/cache" &&
+        mount --bind "$copies/cache" "$home/.cache"; } || fail "no ~/.cache of the run's own"
+fi
+vdf=$steam_dir/config/loginusers.vdf
+runuser -u "$account" -- sed -i \
+    -e 's/^\([[:space:]]*"WantsOfflineMode"[[:space:]]*\)"0"/\1"1"/' \
+    -e 's/^\([[:space:]]*"SkipOfflineModeWarning"[[:space:]]*\)"0"/\1"1"/' "$vdf" ||
+    fail "the copy of loginusers.vdf could not be changed"
+{ grep -q '"WantsOfflineMode"[[:space:]]*"1"' "$vdf" &&
+    grep -q '"SkipOfflineModeWarning"[[:space:]]*"1"' "$vdf"; } ||
+    fail "the copy of loginusers.vdf does not ask for offline mode"
+[ "$(stat -c %d /data)" = "$(stat -c %d "$steam_dir/steamapps/common")" ] ||
+    fail "Steam's copy is not on /data's device"
+echo "run: the home is read only, Steam's directory a copy, the network the loopback"
+before=$(loginctl list-sessions --no-legend | awk -v u="$uid" '$2 == u { print $1 }' | sort)
 
 wrapper=$(systemctl show "desktop-session@$account.service" -p ExecStart --value |
     grep -o "/nix/store/[^ ']*-rach2-xfce" | head -n 1)
@@ -102,7 +195,6 @@ wrapper=$(systemctl show "desktop-session@$account.service" -p ExecStart --value
 installed=$(sed -n 's|^exec [^ ]* \(/nix/store/[^ ]*-rach2-xfce\) "\$@"$|\1|p' "$wrapper")
 [ -f "$installed" ] || fail "$wrapper runs no rach2-xfce of the store"
 
-mkdir "$out" || exit 1
 work=$(mktemp -d /run/rach2-portal2.XXXXXX) || exit 1
 chmod 0711 "$work"
 mkdir "$work/shims"
@@ -142,6 +234,7 @@ for word in open(sys.argv[1], "rb").read().split(b"\0"):
     if name and name not in own:
         print("export %s=%s" % (name, shlex.quote(value)))
 EOF
+echo 'export EGL_LOG_LEVEL=debug' >> "$work/acct/program"
 echo 'exec steam -applaunch 620 -novid' >> "$work/acct/program"
 chown "$account:" "$work/acct/program"
 grep -v '^exec ' "$work/acct/program" | sed 's/^export //' | sort > "$out/env"
@@ -156,7 +249,7 @@ run=$!
 pid=''
 i=0
 until pid=$(pgrep -o -u "$uid" -f "$game"); do
-    owner
+    guard
     kill -0 "$run" 2> /dev/null || break
     i=$((i + 1))
     [ $i -lt 300 ] || break
@@ -170,7 +263,7 @@ if [ -n "$pid" ]; then
     begin=$(date +%s)
     while :; do
         sleep 1
-        owner
+        guard
         now=$(($(date +%s) - begin))
         if ! kill -0 "$pid" 2> /dev/null; then
             result="the game ended after $now s"
