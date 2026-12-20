@@ -3,10 +3,11 @@
 # on the Lenovo: in build/tmp/6638 the stall load with its camera reader held
 # at 30 frames a second (../xhci-thread/camera.pl, rate.pl) and its names
 # under /data/trial/6638, and camload; and the trial kernels that KERNELS
-# names, all three by default, each in a worktree of build/worktrees: kusbd,
-# the xHCI thread's at origin/task/6638-kusbd; ab, the comparison without it
-# at origin/task/6621-ab; and head, the milestone's at 0f163d117, with the
-# thread and #6626's writeback fixes. Prints the SHA-256 of each.
+# names, all three when it is unset, none when it is empty, each in a
+# worktree of build/worktrees: kusbd, the xHCI thread's at
+# origin/task/6638-kusbd; ab, the comparison without it at origin/task/6621-ab;
+# and head, the milestone's at 0f163d117, with the thread and #6626's
+# writeback fixes. Prints the SHA-256 of each.
 
 set -eu
 N=6638
@@ -22,7 +23,7 @@ RACH2_ARCH=x86_64 vendor/musl/muslgcc -std=c99 -Os -static -I"$H" "$H/camload.c"
 git fetch -q origin task/6638-kusbd task/6621-ab milestone/92-apps-rdpfix
 built=
 for k in kusbd:origin/task/6638-kusbd ab:origin/task/6621-ab head:0f163d117; do
-    case " ${KERNELS:-kusbd ab head} " in *" ${k%%:*} "*) ;; *) continue ;; esac
+    case " ${KERNELS-kusbd ab head} " in *" ${k%%:*} "*) ;; *) continue ;; esac
     w=build/worktrees/$N-${k%%:*}
     [ -d "$w" ] || git worktree add -q --detach "$w" "${k#*:}"
     git -C "$w" checkout -q --detach "${k#*:}"
