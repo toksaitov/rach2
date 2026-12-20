@@ -1,6 +1,6 @@
 # 92 everyday apps: the user test
 
-The plan of the user test of `milestone/92-apps`, as `AGENTS.md`'s Testing section asks before the review. Two loops that wrote none of the features do it at the branch's head once every task that holds the release is merged: a team loop in QEMU on WSL (#6208) and a loop of the manager's on a Lenovo trial boot (#6209). Both halves run at the same time, and each takes an hour at most.
+The plan of the user test of `milestone/92-apps`, as `AGENTS.md`'s Testing section asks before the review. Two loops that wrote none of the features do it at the branch's head once every task that holds the release is merged: a team loop in QEMU on WSL (#6208) and a loop of the manager's on a Lenovo trial boot (#6209). Both halves run at the same time, and each takes an hour at most. [The round after the fresh install](#the-round-after-the-fresh-install), below, tests what the owner met on the Lenovo after rounds 1 to 4 and the work that followed.
 
 The test asks one thing of each feature: would the owner, meeting it for the first time, find the thing asked for, starting the way a user expects, working, and looking correct, reliable, safe and decently fast? A corner case no user would see is left to the review. Each feature's own cases already judge the figures; this test judges what a person sees.
 
@@ -373,6 +373,195 @@ These need the owner's accounts or the owner's yes, and no agent does any of the
 * Faults forced on purpose, such as a power cut in the middle of an update, and long or fast runs. They are in the features' own cases and the release's.
 * What does not hold the release: io_uring, FUSE's writeback and passthrough, the remote desktop over UDP or for two users at once, and the kernel's overlay.
 * The GNU root's programs: Zoom, OBS, the browsers and the games. They stay on that root, which remains the machine's fallback, and the release's native cases run them there. The plan names no task that brings them to the new system.
+
+## The round after the fresh install
+
+The Lenovo was installed afresh at 18:57 (UTC+6) on 20 December, at 12aa68c3a, with the memory list's swap partition and settings. Rounds 1 to 4 had passed by then, but the owner had since used the machine for a day, and what the owner met there became the memory, remote desktop, driver and program work of 19 and 20 December. This round tests that work as the owner meets it, at the milestone's head once the last memory fixes are merged, on the manager's go. U1 to U21 are not done again, but for the parts of them that the scenarios below repeat. Both halves are done by loops that wrote none of the features below and none of the memory list's rules.
+
+### The owner's words
+
+* R10, the memory list. The Lenovo stopped answering at 13:09 on 19 December while the owner ran Unity and CLion on it by remote desktop: Windows App lost the connection several times, showed a black screen, and then took no new connection, and the machine waited for a hand at its power button. The owner approved the memory list at 18:23 that day, its "Lenovo settings" and its "Kill rules", with "the Lenovo trial of the whole list, against the list's acceptance, then the fresh install". What the owner must find: under a load as heavy, the desktop and SSH keep answering, a runaway is ended, and nothing of the owner's is lost.
+* R11, Rider: "rider fails to create a project", on 19 December.
+* R12, CLion: its debugger showed no local variables, at 13:09 on 19 December.
+* R13, Unity: the Editor's main window was white and its New Scene window black, at 13:09 on 19 December; once it drew, its Scene view drew red in bands. The owner starts the Editor from Unity Hub.
+* R14, Telegram: only its icon in the tray, and no window, at 12:13 on 19 December.
+* R15, a Source game in place of Counter-Strike 2: "If Portal 2 works, I don't care, it is probably the same Source engine" and "I just need proof, Source games do work".
+* R16, the remote desktop, on 19 and 20 December: a picture far worse than a remote session to the Mac over the same network, at 12:14; Print Screen did nothing; Jump Desktop could not sign in with the right name and password, where Windows App could; Home, End, Page Up and Page Down from keyboards without them and from a Mac's small keyboard; and a session left with no panel after the stall.
+* R17, the owner's USB keyboard and mouse, which share a hub's translator, while the camera streams: in the driver's trials the mouse left the hub for 1.3 s at a time, a pointer that stops for a second and a half.
+* R18, Tailscale: the Lenovo on the owner's tailnet again after a restart, by its name and with no new sign-in, as R6 asked ("make it part of our net").
+
+The owner handed the machine and its signed-in accounts to testing on 19 December: "so that you can do testing on the machine", "the notebook is yours".
+
+### The machines
+
+#### QEMU on WSL
+
+The machine of rounds 1 to 4 with the Lenovo's memory settings: [machine/qemu.nix](../../tests/fixtures/user-test/machine/qemu.nix) imports `nix/memory`, and a second disk of 8 GiB holds a swap partition labelled `swap`, as the Lenovo's 16 GiB of memory have 16 of swap. [qemu.sh](../../tests/fixtures/user-test/qemu.sh) makes it, starts it with that disk and the forwards of U7 to U9, prepares it with `prepare.sh`, takes its pictures, probes it over SSH and drives the remote desktop's client on the host:
+
+```sh
+sh tests/fixtures/user-test/qemu.sh make
+sh tests/fixtures/user-test/qemu.sh start
+sh tests/fixtures/user-test/qemu.sh prepare
+```
+
+The preparation ends with a restart, after which the hour begins at the login window.
+
+* A machine made and prepared before the go takes a later head's kernel: `make ARCH=x86_64 rach2`, `qemu.sh stop`, `qemu.sh start build/x86_64/rach2/kernel`, which starts the menu's line with that kernel. When the head has changed anything under `nix/`, `utils/` or `tests/fixtures/` since the machine was made, it is made and prepared again.
+* `qemu.sh shot NAME` keeps a picture of the machine's own screen as `build/user-test/round-5/qemu/NAME.png`, and `qemu.sh run keys|type|click|move` works its keyboard and pointer, as run.sh and `nix/reference/run.sh` describe them.
+* `qemu.sh client start` connects the client of [rdp/measure](../../rdp/measure/Readme.md)'s "A client to use by hand" as `second`, on a screen of the host; `qemu.sh client xdotool ...` gives it keys and the pointer, `qemu.sh client shot NAME` keeps a picture of the remote session under the same directory, and `qemu.sh client measure ...` runs `rdp-measure`, which takes the desktop from the client's window; `client start` connects it again.
+* `qemu.sh probe SECONDS` opens a new SSH connection every 2 s, prints the time each took, and ends with the count of those over 3 s and of those that failed.
+
+#### The Lenovo
+
+The installed system of the fresh install, started once on a trial boot of the head's kernel, as the `machine` skill says. Nothing is switched or committed, and U24's restart, the round's last step, returns the machine to the installed kernel.
+
+* The owner's account, OWNER, numbered 1000, has what no test account has: Rider and CLion activated, Unity's licence and the project `~/Ball`, and Steam signed in with Portal 2 installed. The scenarios that need them run its programs as the cards of 19 and 20 December did, on a desktop of its own drawn on the GPU that no screen shows: Rider and CLion by [desktop.sh](../../nix/apps/rider/desktop.sh) `-r`, Unity's Editor by [editor.sh](../../nix/apps/unity/editor.sh) `-r`, and Portal 2 by [headless.sh](../../nix/apps/steam/headless.sh) `-s -a`. Keys and the pointer reach that desktop by `desktop.sh -x OUT python3 xtest.py ...`, and `desktop.sh -p OUT NAME` keeps its pictures; the other two runners take the same `-x`, and keep pictures every 15 s.
+* The remote desktop is that of `test`, the development login, with a password made for the round and kept in `build/flow/user-test/passwords` on the Mac. It is enrolled on a listener of the round's own by `sh tools/lenovo/memaccept/target.sh DIR enrol test PORT < PASSWORD`, which `target.sh DIR clean` stops, so that `/var/lib/rdp` stays as it is. Its clients are on the Mac: Windows App, Jump Desktop, and `rdp-measure` for the figures.
+* The probes are from the Mac: `ping -i 0.2 LENOVO`, and an SSH command on a new connection every 2 s, timed as `qemu.sh probe` times it.
+* The machine is the owner's. Every step stops, and the machine is left, the moment the owner connects at the machine or remotely; the runners stop by themselves then. Nobody types a password, licence or key of the owner's or accepts terms: a step that asks for one stops at its prompt, and its picture is the result. Nothing of the owner's is written but what the programs write themselves, and what a scenario makes, a solution or a copy of a project, is removed at its end; the owner's files on `/data`, `/var/lib/tailscale` and `/var/lib/rdp` are never written. Sound goes to the runners' null sinks, the machine stays at `mixer vol 1`, and no step takes the machine's own screen.
+
+### Order
+
+* QEMU: U22, U27, U25, U23, then U24, whose restart ends the hour.
+* The Lenovo: U22, U32, U27, U25, U26, U28, U29, U30, U31, U23, then U24, whose restart ends the trial boot.
+
+### Pictures and faults
+
+The pictures are named as in rounds 1 to 4, under `build/user-test/round-5/HALF/`, with no password, name or address in them; the owner's projects are not private, but nothing else of the owner's home is pictured. A fault is what "What counts as a fault" says, and in U23 also: an SSH probe over 3 s or one that fails, a gap of ping's over 1 s, a click or a letter that the screen shows over a second late, a process ended other than the runaway, and a line typed and not saved that is gone. Each fault becomes a card at once, at the top of the board.
+
+### Scenarios of the round
+
+| ID | Scenario | Requests | Q min | L min |
+|---|---|---|---:|---:|
+| U22 | The installed system and its memory settings | R10 | 3 | 2 |
+| U23 | A heavy load and a runaway | R10 | 12 | 10 |
+| U24 | Back on the tailnet after a restart | R18 | 6 | 4 |
+| U25 | The remote desktop's picture, screenshots, keys and panel | R16 | 15 | 8 |
+| U26 | Jump Desktop | R16 | | 3 |
+| U27 | Telegram's window | R14 | 4 | 3 |
+| U28 | Rider: a new solution | R11 | | 7 |
+| U29 | CLion's debugger | R12 | | 6 |
+| U30 | Unity's Editor on Vulkan | R13 | | 7 |
+| U31 | Portal 2 from Steam | R15 | | 6 |
+| U32 | The keyboard and the mouse while the camera streams | R17 | | 4 |
+| | Total | | 40 | 60 |
+
+### U22: the installed system and its memory settings
+
+* Steps: Q: from GRUB's menu, log in as `desktop` and open the terminal. L: the trial boot's login window, then SSH from the Mac. In the terminal or over SSH: `swapon --show`, `sysctl vm.swappiness vm.page-cluster vm.watermark_scale_factor vm.overcommit_memory`, `grep -r . /sys/module/zswap/parameters`, `free -m` and `systemctl --failed`; as the administrator, `cat /proc/$(pidof -s rdpd)/oom_score_adj`, and the same for `tailscaled` and `systemd-journald`. L also: `uname -v`, which names the head's kernel, and `tailscale status`.
+* Sees: the login window as before, with no wait for the swap. The swap partition labelled `swap` at priority 10, Q of 8 GiB on the second disk and L of 16 GiB, empty. zswap on, with `lz4` and 20 percent. The settings 100, 0, 125 and 0. rdpd, tailscaled and journald at -1000. No unit failed. L: LENOVO on the tailnet, signed in.
+* Pictures: `u22-settings` (Q, the terminal); L keeps the session's text as `u22-settings.txt`.
+
+### U23: a heavy load and a runaway
+
+The load that stopped the Lenovo on 19 December was Unity and CLion, opened by remote desktop beside the day's other programs. The runaway is a program that takes memory without end, as a program with a leak does: `python3 -c 'import os; a = [os.urandom(1 << 20) for _ in iter(int, 1)]'` keeps one more mebibyte of random bytes, which nothing can compress, for as long as it lives.
+
+* Steps:
+  1. From the host or the Mac, start the probes and leave them to the end: Q: `qemu.sh probe 900`; L: ping and the SSH probe.
+  2. The load. Q: as `desktop`, open Firefox with three pages of the outside, LibreOffice Writer with a line typed and not saved, VS Code on `~/user-test/c`, Telegram, and Mousepad with a line typed and not saved. L: start in OWNER's account Unity's Editor on `~/Ball` as U30 does, CLion on the project of U29 and Rider as U28 does, each on its own desktop; then connect `test`'s remote desktop from the Mac with Windows App, and open Firefox with three pages and Mousepad with a line typed and not saved.
+  3. In a terminal of the session, Q the machine's and L the remote one, start the runaway. In a second terminal, `free -m` from time to time. Every 15 s, until the runaway ends: move the pointer over the panel, open the menu and close it, type a word into Mousepad, and look at the panel's clock. Take the picture `u23-load` once `free -m` shows swap in use.
+  4. When the runaway's terminal says `Killed`, as the administrator: `journalctl -k -b --since -10min | grep -i -E 'kill|stall|out of memory'`, `free -m`, `swapon --show`.
+  5. Q: save Writer's document as `heavy.odt` with Ctrl+S. Start the runaway once more, and while it grows, type a second line into Writer and save again. L: start it once more too, with its Unity, CLion and Rider still open.
+  6. Stop the probes. Q: close Writer and open `heavy.odt` from the file manager. L: read each runner's status and last picture.
+* Sees: the desktop goes on answering the whole time: the pointer, the menu and each letter within a second, and the clock moves on each minute. Each runaway is ended by itself, alone, within about two minutes of the first slowing and before swap is full; its terminal says `Killed`, and the kernel's line names it, its sizes and its reason, `stall`, `no progress` or `out of memory`. Every other program is still there with its lines not saved, and the remote session (L) never drops. No SSH probe takes over 3 s or fails, and ping (L) has no gap over 1 s. Swap holds pages under the load and gives most of them back after it. The document saved under the load opens with both its lines.
+* Time: from each runaway's start to its kill; the longest SSH probe and, L, ping's longest gap.
+* Pictures: `u23-load`, `u23-killed` (the terminal that says `Killed` and the programs beside it), `u23-reopened` (Q, the saved document).
+
+### U24: back on the tailnet after a restart
+
+* Steps, Q: join the machine to the test's control server and log in from `allowed`, as U7 does, with `sh tests/fixtures/user-test/qemu.sh run ssh` in place of `sh $run ssh`. As the administrator, `systemctl reboot`. At the login window, and with no join again, log in from `allowed` with the same `ssh -p 18446`, and there `tailscale status` and `ping -c 3 allowed`. Log in as `desktop` and open `http://allowed/` in Firefox.
+* Steps, L, the round's last: clean the round's listener, then from the Mac `ssh` to LENOVO by its Tailscale name and `tailscale status` there. `systemctl reboot`. Once the machine is back: `ssh` by the same name, `tailscale status`, `uname -v`, and `nc -z` on the remote desktop's port by that name.
+* Sees: the machine is back on the tailnet by itself, with the same address and name, within a minute of its login window, and asks for no new sign-in or key; names resolve. L: the installed kernel, not the trial's, runs after the restart.
+* Time: from the login window, or the boot's end, to the first login by name.
+* Pictures: `u24-allowed` (Q, Firefox at `http://allowed/` after the restart); each half keeps the text of the logins by name as `u24-before.txt` and `u24-after.txt`, with no address in them.
+
+### U25: the remote desktop's picture, screenshots, keys and panel
+
+As U8, at a login window with nobody logged in. Q: `second` with `second-rdp`, by `qemu.sh client`; its pictures are the client's screen. L: `test` with the round's password, from the Mac's Windows App over the local network, at the size of the Mac's screen.
+
+* Steps:
+  1. Connect. Copy `rdp/measure/page.html` to the machine and open it in Firefox (Q: `qemu.sh run ssh 'cat > /tmp/page.html' < rdp/measure/page.html`). Scroll it by the wheel for a few seconds, stop, and look at the text.
+  2. `rdp-measure -n 30 -e 30 scroll` against `page.html#scroll` at its top (Q: `qemu.sh client measure -n 30 -e 30 scroll`), then connect the window again.
+  3. Open Mousepad and press Print, and in the screenshot's window save into Pictures. Then Alt+Print with Mousepad in front, and Shift+Print, dragging a region. Then the keys for keyboards without Print: Q, Super+Shift+S, Super+Shift+3 and Super+Shift+4; L, Command+Shift+3 and Command+Shift+4 on the Mac's keyboard, which Windows App sends as Super. Q also at the machine, in `desktop`'s own session: `qemu.sh run keys print`.
+  4. In Mousepad type five lines of a few words. With Num Lock off: Home, End, Page Up, Page Down, Delete at a line's start, and Insert followed by a word. With Num Lock on: the keypad's 7, 1, 9, 3 and its point. L: from the Mac's keyboard Fn+Left, Fn+Right, Fn+Up, Fn+Down and Fn+Delete.
+  5. In a terminal, `pkill -x xfce4-panel`, as a panel that dies. Wait, then open the panel's menu and its volume control.
+  6. Close the client, connect again (L: by the Tailscale name), and log out from the menu.
+* Sees: text at rest is sharp within half a second of the scroll's end, with no blocks or smear, and the scroll moves evenly. L: at least the frames a second of the release's server and text sharp in under 0.5 s, as task 6604 measured at the same size ([rdp-results.md](rdp-results.md)); Q codes in software, and its figures are recorded. Each screenshot key opens the screenshot's window with what it names: the whole screen, the window in front, or the region dragged, and the saved file is in Pictures; the same at the machine. Each navigation key does what its name says, Delete takes the character after the cursor, and the keypad types digits and a point with Num Lock on. The panel comes back by itself within seconds, with every plugin and its volume control working. The second connection finds the same windows; the log out ends it.
+* Time: rdp-measure's frames a second, freezes and time to sharp text; the panel's return.
+* Pictures: `u25-still`, `u25-print` (the screenshot's window in the remote session), `u25-keys` (Mousepad after the keys), `u25-panel`, and Q `u25-print-local`.
+
+### U26: Jump Desktop
+
+L, from the Mac.
+
+* Steps: in Jump Desktop, add a connection to LENOVO's round listener by RDP with `test` and the round's password; connect over the local network, then by the Tailscale name. Type a line in Mousepad, press Fn+Left and Fn+Right in it, and disconnect.
+* Sees: the sign-in is accepted the first time, and the desktop comes in seconds, as in Windows App. If Jump Desktop is not on the Mac, or adding a connection needs the owner's account, the scenario goes to the owner's list.
+* Pictures: `u26-jump`.
+
+### U27: Telegram's window
+
+To its sign-in page and no further.
+
+* Steps: Q: as `desktop` at the machine, start Telegram from the menu; close its window, open it again from its tray icon, and quit from the tray's menu. Then the same in `second`'s remote session. L: the same in `test`'s remote session, whose desktop is drawn on the GPU.
+* Sees: the window opens within seconds, whole, with the sign-in page; a closed window comes back from the tray; quitting leaves no process. In the remote sessions the window shows as at the machine, not only the tray's icon.
+* Time: menu to window, for each.
+* Pictures: `u27-local` (Q), `u27-remote`.
+
+### U28: Rider: a new solution
+
+L, in OWNER's account, by `desktop.sh -r` with Rider and no project.
+
+* Steps: Rider opens at its welcome window. New Solution, Console, the default name and the installed SDK, and Create. Build, then Run. Close the solution and quit Rider. Remove the solution it made.
+* Sees: the welcome window with no project, and the templates listed. The solution opens with `Program.cs`, with no "Unable to expand project template". Build succeeds with no error, and Run prints `Hello, World!` and exit code 0. If Rider asks for a licence or terms, that window is the result and the rest goes to the owner's list.
+* Time: start to the welcome window; Create to the open solution; Run to its output.
+* Pictures: `u28-templates`, `u28-solution`, `u28-run`.
+
+### U29: CLion's debugger
+
+L, in OWNER's account, by `desktop.sh -r` with CLion, on a copy of `tests/fixtures/user-test/cmake` that OWNER owns, under `/data/trial/user-test`, removed at the end.
+
+* Steps: open the project, and take the Debug profile and the toolchain CLion finds. Click beside `return sum;` for a breakpoint and start Debug. Read the Variables view; step over once; resume. Quit CLion.
+* Sees: the program stops on the line, and the Variables view shows `sum = 42` and `prices` with its three numbers. Resuming prints `C++: total: 42 som`. As in U28 for a licence.
+* Time: start to the project's window; Debug to the stop.
+* Pictures: `u29-variables`, `u29-output`.
+
+### U30: Unity's Editor on Vulkan
+
+L, in OWNER's account.
+
+* Steps: start Unity Hub on `~/Ball` as its user does, by `editor.sh -h -r`; it stops at the login keyring's prompt, as task 6614 found, which only the owner's own session has unlocked. Then open `~/Ball` in the Editor by `editor.sh -r -a -force-vulkan -c 'New Scene'`. Look at the Scene view, enter Play mode for a few seconds with Ctrl+P, and leave it. Close the Editor without saving.
+* Sees: the main window drawn whole, not white, and the Scene view drawn, not black, with no red bands, which [bands.py](../../nix/apps/unity/bands.py) confirms on the picture. Play mode starts and stops. The Editor's log names Vulkan on the HD 4400, and the GPU's reset counts stay as they were. The Hub's keyring prompt is recorded and goes to the owner's list.
+* Time: start to the main window.
+* Pictures: `u30-keyring`, `u30-scene`, `u30-play`.
+
+### U31: Portal 2 from Steam
+
+L, in OWNER's account, by `headless.sh -s -a OWNER 620 OUT 300 'Portal 2/portal2.sh' -game portal2 -steam`.
+
+* Steps: at the game's menu, New Game, and play the first chamber for a minute by keyboard and pointer, with `cl_showfps 1` from the console. Quit the game from its menu.
+* Sees: the menu within a minute of the start, the chamber drawn whole with no holes or wrong colours, the player follows the keys and the pointer, the game's sound runs on the runner's sink, and quitting ends every process of the game.
+* Time: start to the menu; the frame rate after a minute of play.
+* Pictures: `u31-menu`, `u31-play`.
+
+### U32: the keyboard and the mouse while the camera streams
+
+L, with the owner's keyboard and mouse on the hub as the owner left them.
+
+* Steps: show the camera for two minutes in a window of `test`'s remote session, `mpv av://v4l2:/dev/video0`, while `/data` takes a large file, `dd if=/dev/urandom of=/data/trial/user-test/big bs=1M count=3072 conv=fsync`, removed after. Over SSH meanwhile, `journalctl -k -f` and `ls -l /dev/input/by-id`.
+* Sees: the camera's picture moves evenly, at its rate; the kernel logs no disconnect of the keyboard's or the mouse's port, and both stay in `/dev/input/by-id` throughout. Whether the pointer and the keys answer in that time needs a hand on them, and goes to the owner's list.
+* Pictures: `u32-camera`.
+
+### For the owner, after this round
+
+The chat sends the owner the pictures and these to try. None needs anything the owner has not already set up.
+
+* Open the remote desktop from the Mac, by Windows App or Jump Desktop, scroll a page, and read the text when it stops (U25, U26).
+* Press Command+Shift+3 and Fn+Left in a remote session (U25).
+* In Rider, make a new console solution and run it (U28).
+* Open Ball from Unity Hub and look at the Scene view (U30).
+* Play a minute of Portal 2 (U31).
+
+What only the owner can do goes to the final sitting: opening a project from Unity Hub in the owner's own session, with its keyring unlocked, and finding Vulkan in the Editor's log; moving the mouse and typing while the camera streams (U32); Jump Desktop if it needed the owner's account (U26); and the load of 19 December itself, Unity and CLion in the owner's own remote session.
 
 ## Rounds
 
