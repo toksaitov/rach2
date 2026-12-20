@@ -1,17 +1,17 @@
 # The installed RDP listener
 
-`check.py` boots the installed system with the RDP service, the local greeter and a root in memory, and drives its remote desktops. `memory.nix` creates two disposable accounts, enrols them with randomly generated RDP passwords and makes a test TLS certificate. `xfce.nix` uses the same fixture with the private Xfce desktop. The client forwards the guest's loopback port through SSH and pins that certificate.
+`check.py` boots the installed system with the RDP service, the local greeter and a root in memory, and drives its remote desktops. `memory.nix` creates two disposable accounts, enrols them with randomly generated RDP passwords and makes a test TLS certificate. `xfce.nix` uses the same fixture with the private Xfce desktop, and `blender.nix` adds Blender to it. The client forwards the guest's loopback port through SSH and pins that certificate.
 
 ## Running
 
-`tests/run installed-rdp` runs the five cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
+`tests/run installed-rdp` runs the six cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
 
 ```sh
 make ARCH=x86_64 nix-rdp-check NIX_CASES=memory
 make ARCH=x86_64 nix-rdp-check
 ```
 
-The rule has Nix build the two disks, the probe and the checks of [`graphics/`](../graphics/Readme.md) into `build/nix/rdp`, and runs `check.py` on them.
+The rule has Nix build the three disks, the probe and the checks of [`graphics/`](../graphics/Readme.md) into `build/nix/rdp`, and runs `check.py` on them.
 
 ### One user
 
@@ -44,6 +44,10 @@ The case `idle`, whose checks are in `idle.py`, uses the disk of `xfce.nix` too.
 * The remote desktop's output is switched off with `wlopm` and removed with `wlr-randr`, and the connections to its compositor are shut down. Each is done under a connected client, which then types on and copies what it typed, and with no client, after which the next one finds that text. The compositor, the panel and the editor are the same processes to the end.
 
 The run takes about three minutes.
+
+### Blender's transforms
+
+The case `blender` boots the disk of `blender.nix` and works Blender's default cube with the pointer, as a user does with G, R and S, first over the remote desktop and then at the machine's own screen, whose pointer is QEMU's tablet. Each transform locks the pointer, and Blender then reads only relative motion, which labwc makes of the change in the position of each of those pointers. Blender runs [`grab.py`](grab.py), which writes the cube's location, rotation and scale and Blender's last operator to a file five times a second. For each transform the pointer moves 200 pixels in ten steps and the left button ends it, and the check waits for its operator. Each must have changed the cube: the grab its location, the turn its rotation and the scale its size. The run takes about three minutes.
 
 ### The capture and the encoders
 

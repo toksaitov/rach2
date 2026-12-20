@@ -7,8 +7,10 @@ Usage: python3 -I tests/system/rdp/clients/check.py [--patient] DIR [CASE ...]
 listener with the desktop of memory.nix or of xfce.nix, and connect DIR/rdp-probe
 to it through a private SSH forward. `sessions` boots xfce.disk too and serves
 two users at once, and `idle` boots it and lets a screen's timer run out.
-`graphics` boots nothing: it runs DIR/damage-case and DIR/encoder-case, the
-cases of ../graphics, on this host. All five run by default. Each prints `rdp-installed: CASE: pass` or
+`blender` boots DIR/blender.disk, xfce.disk's system with Blender, and works
+its default cube by the pointer. `graphics` boots nothing: it runs
+DIR/damage-case and DIR/encoder-case, the cases of ../graphics, on this host.
+All six run by default. Each prints `rdp-installed: CASE: pass` or
 `rdp-installed: CASE: fail: WHY`, and the status is 0 when all passed; a
 failure's journal, or the machine's log, goes to standard error. `--patient`,
 which the suite's runner gives every such script, changes nothing here.
@@ -720,12 +722,90 @@ def idle(guest):
     both(guest)
 
 
+# Blender's transforms by their keys' scan codes and QEMU's names, and the
+# operators they register.
+TRANSFORMS = (("0x22", "g", "TRANSFORM_OT_translate"), ("0x13", "r", "TRANSFORM_OT_rotate"),
+              ("0x1f", "s", "TRANSFORM_OT_resize"))
+# Where the pointer starts each transform, in the 3D view of a window maximized
+# on 1366x768, with the cube's centre at 563 by 390, and the ten steps of 20
+# pixels it then moves by: right for the grab, which takes the cube 200
+# pixels with it, up for the turn about the centre, and away from the centre
+# for the scale.
+STROKES = ((450, 350, 20, 0), (400, 350, 0, -20), (400, 350, -20, 0))
+
+
+def blender(guest):
+    """Grab, rotate and scale Blender's default cube with the pointer, as G, R
+    and S with a mouse do, over the remote desktop and at the machine's own
+    tablet, and read the cube from Blender after each.
+
+    Each transform locks the pointer, and Blender then reads only relative
+    motion, which the compositor makes of the virtual pointer's and the
+    tablet's positions. The press of the left button that ends a transform
+    registers its operator however far the pointer went, so the wait for it
+    ends either way, and the cube's numbers judge it. Escape before each
+    closes the Quick Setup splash that a first start shows over the view."""
+    script = "/run/rdp-grab.py"
+    with (HERE / "grab.py").open("rb") as data:
+        subprocess.run([*guest.ssh, f"cat > {script}; chmod 644 {script}"], cwd=guest.state,
+                       stdin=data, check=True)
+    start = ("blender --factory-startup --window-maximized --python-exit-code 1 "
+             f"--python {script} --")
+
+    def done(user, operator):
+        """A shell command that waits until Blender's last operator is
+        `operator`, and fails when Blender has ended."""
+        report = f"/tmp/rdp-grab.{user}"
+        return (f'until [ "$(cut -d " " -f 1 {report} 2>/dev/null)" = {operator} ]; do '
+                f"pgrep -u {user} -x blender > /dev/null || exit 1; sleep 0.2; done")
+
+    def judge(user, where):
+        """Require each transform to have changed the cube: the grab its
+        location, the turn its rotation and the scale its size."""
+        words = guest.command(f"cat /tmp/rdp-grab.{user}").split()
+        if words[0] != TRANSFORMS[-1][2]:
+            raise RuntimeError(f"blender: {where}: the last operator is {words[0]}")
+        numbers = [float(w) for w in words[1:]]
+        for (_, key, _), part, rest in zip(TRANSFORMS, (numbers[0:3], numbers[3:6], numbers[6:9]),
+                                           (0, 0, 1)):
+            if max(abs(n - rest) for n in part) < 0.05:
+                raise RuntimeError(f"blender: {where}: {key.upper()} left the cube at {words[1:]}")
+        print(f"rdp-installed: {where}: G, R and S moved, turned and scaled the cube: "
+              + " ".join(words[1:]))
+
+    options = ("/size:1366x768",)
+    remote = ["frame", desktop_command(guest, f"setsid -f {start} /tmp/rdp-grab.{USER} "
+                                     f"> /tmp/rdp-blender.{USER}.log 2>&1 < /dev/null"),
+              desktop_command(guest, f"until [ -s /tmp/rdp-grab.{USER} ]; do sleep 0.2; done")]
+    for (code, _, operator), (x, y, dx, dy) in zip(TRANSFORMS, STROKES):
+        remote += [f"move {x} {y}", "key 0x01", f"key {code}"]
+        remote += [f"move {x + dx * i} {y + dy * i}" for i in range(1, 11)]
+        remote += [f"click {x + dx * 10} {y + dy * 10}",
+                   "serve " + shlex.join([*guest.ssh, done(USER, operator)])]
+    guest.client(*remote, options=options)
+    judge(USER, "remote desktop")
+
+    local = "test"
+    guest.driver("login")
+    guest.driver("app", *start.split(), f"/tmp/rdp-grab.{local}")
+    guest.command(f"until [ -s /tmp/rdp-grab.{local} ]; do sleep 0.2; done")
+    for (_, key, operator), (x, y, dx, dy) in zip(TRANSFORMS, STROKES):
+        guest.driver("move", str(x), str(y))
+        guest.driver("keys", "esc", key)
+        for i in range(1, 11):
+            guest.driver("move", str(x + dx * i), str(y + dy * i))
+        guest.driver("click", str(x + dx * 10), str(y + dy * 10))
+        guest.command(done(local, operator))
+    judge(local, "the machine's tablet")
+
+
 # The disk of each case that boots a machine, and its parts in order.
 CASES = {
     "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
     "xfce": ("xfce.disk", (accounts, xfce, keyboard, navigation, clipboard)),
     "sessions": ("xfce.disk", (sessions,)),
     "idle": ("xfce.disk", (idle,)),
+    "blender": ("blender.disk", (blender,)),
 }
 
 
@@ -762,7 +842,8 @@ def main(args):
     args = [a for a in args if a != "--patient"]
     names = (*CASES, "graphics")
     if not args or [a for a in args[1:] if a not in names]:
-        print("usage: check.py [--patient] DIR [memory | xfce | sessions | idle | graphics ...]", file=sys.stderr)
+        print("usage: check.py [--patient] DIR [memory | xfce | sessions | idle | blender | "
+              "graphics ...]", file=sys.stderr)
         return 2
     top = Path(args[0]).resolve()
     signal.signal(signal.SIGHUP, stop_on_signal)
