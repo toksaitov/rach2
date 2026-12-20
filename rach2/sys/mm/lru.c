@@ -1036,20 +1036,27 @@ void lru_snapshot_refaults(void)
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
-uint32_t lru_file_share(uint32_t want, size_t caches, int equal)
+int lru_anon_reclaimable(void)
 {
     struct swap_counts slots;
+
+    if (!_anon_reclaim) {
+        return 0;
+    }
+    swap_counts(&slots);
+    return slots.free != 0;
+}
+
+uint32_t lru_file_share(size_t caches, int equal, size_t *lists)
+{
     size_t n[LRU_LISTS], file, anon, free_frames, high;
     uint64_t anon_cost, file_cost, total, ap, fp, num, den;
     int l, deactivate_anon, deactivate_file, swappiness = vm_swappiness;
     uint32_t flags;
 
-    if (!_state || want == 0 || !_anon_reclaim) {
-        return want;
-    }
-    swap_counts(&slots);
-    if (slots.free == 0) {
-        return want;
+    *lists = 0;
+    if (!_state) {
+        return LRU_SHARE_ONE;
     }
     free_frames = frame_free_count();
     high = mem_wmark_high();
@@ -1063,8 +1070,12 @@ uint32_t lru_file_share(uint32_t want, size_t caches, int equal)
     deactivate_anon = _events.activate_anon != _refaults_seen[0];
     deactivate_file = _events.activate_file != _refaults_seen[1];
     spin_unlock_irqrestore(&lru_lock, flags);
+    *lists = n[LRU_INACTIVE_FILE] + n[LRU_ACTIVE_FILE];
+    if (!lru_anon_reclaimable()) {
+        return LRU_SHARE_ONE;
+    }
     anon = n[LRU_INACTIVE_ANON] + n[LRU_ACTIVE_ANON];
-    file = caches + n[LRU_INACTIVE_FILE] + n[LRU_ACTIVE_FILE];
+    file = caches + *lists;
     deactivate_anon |= low_by(n[LRU_INACTIVE_ANON], n[LRU_ACTIVE_ANON]);
     deactivate_file |= low_by(caches + n[LRU_INACTIVE_FILE], n[LRU_ACTIVE_FILE]);
     if (equal && swappiness != 0) {
@@ -1073,7 +1084,7 @@ uint32_t lru_file_share(uint32_t want, size_t caches, int equal)
                (n[LRU_INACTIVE_ANON] >> LRU_PRIORITY) != 0) {
         return 0;
     } else if (((caches + n[LRU_INACTIVE_FILE]) >> LRU_PRIORITY) != 0 && !deactivate_file) {
-        return want;
+        return LRU_SHARE_ONE;
     } else {
         /* Each kind's cost has the sum of both added, so that neither
          * kind takes less than a third of the pressure before the weights
@@ -1089,10 +1100,14 @@ uint32_t lru_file_share(uint32_t want, size_t caches, int equal)
     num = (uint64_t)file * fp;
     den = num + (uint64_t)anon * ap;
     if (den == 0) {
-        return want;
+        return LRU_SHARE_ONE;
     }
-    num = tick_div64(num * want + den - 1u, den, NULL);
-    return num < want ? (uint32_t)num : want;
+    /* Room for the shift below. */
+    while ((den >> (63 - LRU_SHARE_SHIFT)) != 0) {
+        num >>= 1;
+        den >>= 1;
+    }
+    return (uint32_t)tick_div64(num << LRU_SHARE_SHIFT, den, NULL);
 }
 
 void lru_counts(struct lru_counts *c)

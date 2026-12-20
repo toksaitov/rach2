@@ -626,32 +626,86 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
     return freed;
 }
 
-/** The pages the caches hold, which reclaim counts with the file lists
- * (`lru_file_share`), as /proc/meminfo counts them in Buffers and Cached. */
-static size_t cache_pages(void)
+/** The pages the cache source `i` of `cache_sources` holds, which reclaim
+ * counts with the file lists (`lru_file_share`), as /proc/meminfo counts
+ * them in Buffers and Cached. */
+static size_t cache_pages(int i)
 {
-    return (size_t)bcache_resident() + pc_resident() + filecache_pages();
+    switch (i) {
+    case 0:
+        return bcache_resident();
+    case 1:
+        return filecache_pages();
+    default:
+        return pc_resident();
+    }
 }
 
-/** Ask the caches for the file side's share of `want` (`lru_file_share`,
- * with `a->equal`), and then each registered shrinker until `want` frames
- * came back, the page lists' file lists for what the caches did not give of
- * the share and their anonymous lists for the rest; returns how many came
- * back. The next shrinker is read before the call, so a shrinker may
- * unregister itself. */
+/* What each source of the file side owes of a frame from the batches before,
+ * in 1/LRU_SHARE_ONE frames: the caches', in their order, then the file
+ * lists' (`file_part`). Under the big lock. */
+static uint32_t file_carry[CACHE_SOURCES + 1];
+
+/** The frames of a batch of `want` that a source of the file side, which
+ * holds `size` of the side's `file` pages, owes of the side's `share`
+ * (`lru_file_share`), with what comes to less than a frame carried in
+ * `*carry` to the next batch. */
+static uint32_t file_part(uint32_t want, uint32_t share, size_t size, size_t file, uint32_t *carry)
+{
+    uint64_t owed;
+
+    if (size == 0 || file == 0) {
+        return 0;
+    }
+    owed = (uint64_t)want * tick_div64((uint64_t)share * size, file, NULL) + *carry;
+    *carry = (uint32_t)owed & (LRU_SHARE_ONE - 1u);
+    return (uint32_t)(owed >> LRU_SHARE_SHIFT);
+}
+
+/**
+ * Ask the caches and then each registered shrinker until `want` frames
+ * came back, the page lists last; returns how many came back. While the
+ * anonymous lists can be reclaimed (`lru_anon_reclaimable`), each cache is
+ * asked for its part of the file side's share (`lru_file_share`, with
+ * `a->equal`), by its size, and the page lists for their file lists' part
+ * and the rest of `want` of their anonymous lists, so that every source of
+ * the file side turns over at one rate, as Linux's page cache and its
+ * buffers age on the same file lists. Otherwise the caches are asked in
+ * their order for all of `want`, then the page lists' file lists, since
+ * nothing is weighed against them. The next shrinker is read before the
+ * call, so a shrinker may unregister itself.
+ */
 static uint32_t sources_round(uint32_t want, const struct reclaim_ask *a)
 {
     struct mem_shrinker *s, *next;
-    uint32_t got = 0, file = lru_file_share(want, cache_pages(), a->equal), cached;
+    size_t size[CACHE_SOURCES], caches = 0, lists;
+    uint32_t got = 0, share, part, file = want;
     int i;
 
-    for (i = 0; i < CACHE_SOURCES && got < file; i++) {
-        got += source_ask(&cache_sources[i], file - got, 0, a);
+    if (!lru_anon_reclaimable()) {
+        for (i = 0; i < CACHE_SOURCES && got < want; i++) {
+            got += source_ask(&cache_sources[i], want - got, 0, a);
+        }
+    } else {
+        for (i = 0; i < CACHE_SOURCES; i++) {
+            size[i] = cache_pages(i);
+            caches += size[i];
+        }
+        share = lru_file_share(caches, a->equal, &lists);
+        for (i = 0; i < CACHE_SOURCES; i++) {
+            part = file_part(want, share, size[i], caches + lists, &file_carry[i]);
+            if (part > want - got) {
+                part = want - got;
+            }
+            if (part != 0) {
+                got += source_ask(&cache_sources[i], part, 0, a);
+            }
+        }
+        file = file_part(want, share, lists, caches + lists, &file_carry[CACHE_SOURCES]);
     }
-    cached = got;
     for (s = shrinkers; s && got < want; s = next) {
         next = s->next;
-        got += source_ask(s, want - got, file > cached ? file - cached : 0, a);
+        got += source_ask(s, want - got, file, a);
     }
     return got;
 }

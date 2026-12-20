@@ -216,20 +216,29 @@ uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, u
  * looked at and kept, as Linux's lru_note_cost. Any context. */
 void lru_note_cost(int file, uint32_t io, uint32_t rotated);
 
+/* A whole batch in the fractions that `lru_file_share` gives. */
+#define LRU_SHARE_SHIFT 16
+#define LRU_SHARE_ONE   (1u << LRU_SHARE_SHIFT)
+
+/** Whether the anonymous lists can be reclaimed: a reclaimer is registered
+ * and swap has a free slot, Linux's can_reclaim_anon_pages. Any context. */
+int lru_anon_reclaimable(void);
+
 /**
- * The frames of `want` that a batch of reclaim asks of the file side, whose
- * caches hold `caches` pages, the rest going to the anonymous lists, as
- * Linux's prepare_scan_control and get_scan_count choose:
+ * The fraction of a batch of reclaim, out of LRU_SHARE_ONE, that goes to
+ * the file side, whose caches hold `caches` pages, the rest going to the
+ * anonymous lists, as Linux's prepare_scan_control and get_scan_count
+ * choose; sets `*lists` to the pages of the file lists. It is:
  *
- * * all of them while the anonymous lists cannot be reclaimed, with no
- *   reclaimer or no free slot of swap (can_reclaim_anon_pages);
+ * * all of it while the anonymous lists cannot be reclaimed
+ *   (`lru_anon_reclaimable`);
  * * with `equal`, which kswapd sets after a batch that gave nothing, a
  *   share by the kinds' sizes alone, as Linux scans at priority 0
  *   (SCAN_EQUAL), unless vm.swappiness is 0;
  * * none while the file side and the free frames together are at the high
  *   watermark or below, the inactive anonymous list holds 4096 pages or
  *   more and the anonymous side is not being deactivated (file_is_tiny);
- * * all of them while the caches and the inactive file list hold 4096
+ * * all of it while the caches and the inactive file list hold 4096
  *   pages or more and the file side is not being deactivated
  *   (cache_trim_mode);
  * * otherwise a share by each kind's size times its weight, vm.swappiness
@@ -239,11 +248,14 @@ void lru_note_cost(int file, uint32_t io, uint32_t rotated);
  * A kind is being deactivated, Linux's DEACTIVATE_ANON and DEACTIVATE_FILE,
  * while its pages of the working set came back since the last snapshot
  * (`lru_snapshot_refaults`) or its inactive pages are few beside its active
- * ones, the caches counting as inactive file pages. A share is rounded up,
- * so that a batch asks the file side for a frame at least whenever its
- * weight is not 0. Under the big lock, from a thread.
+ * ones, the caches counting as inactive file pages. The fraction is not
+ * rounded to frames: the caller divides it among the file side's sources by
+ * their sizes and carries what comes to less than a frame on to its next
+ * batch, as Linux's scan of each list grows with the list, so that a small
+ * source gives frames in proportion over many batches, instead of one a
+ * batch or none. Under the big lock, from a thread.
  */
-uint32_t lru_file_share(uint32_t want, size_t caches, int equal);
+uint32_t lru_file_share(size_t caches, int equal, size_t *lists);
 
 /** Take the counts of the working set read back as the snapshot that
  * `lru_file_share` compares them with, at the end of a reclaim, as Linux's
