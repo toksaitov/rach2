@@ -2106,9 +2106,10 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # of damage, at which it must stop. They are the cases of
 # tests/cases/host.ext2cut.json, each a case of tests/system/ext2cut/check.py,
 # whose guest boots the RAM root made below.
-SOLE_INITS = cgroup2 cgroup2-limits cgroup2-reclaim containers devbpf ext2cut fuse fuse-cache \
-             fuse-io fuse-uring overlay uring virtiofs virtiofs-store virtiofs-write
+SOLE_INITS = ahcisafe cgroup2 cgroup2-limits cgroup2-reclaim containers devbpf ext2cut fuse \
+             fuse-cache fuse-io fuse-uring overlay uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/test/,$(SOLE_INITS:%=%-guest) containers-probe)
+$(ARCH_BUILD)/utils/sbin/test/ahcisafe-guest: tests/system/ahcisafe/load.c
 $(ARCH_BUILD)/utils/sbin/test/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/test/cgroup2-limits-guest: tests/system/limits/check.c \
     tests/system/fuse/core/wire.h

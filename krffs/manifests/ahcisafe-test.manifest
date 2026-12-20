@@ -1,0 +1,3 @@
+# RAM root of the ahcisafe suite, whose process 1 is the load of numbered blocks the host faults.
+dir 0755 /sbin
+file 0755 /sbin/init build/utils/sbin/test/ahcisafe-guest

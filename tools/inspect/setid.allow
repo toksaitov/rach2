@@ -72,7 +72,7 @@ trusted file 0755:0:0 /sbin/init build/utils/sbin/test/devbpf-guest
 sentinel /sbin/init 0755:0:0
 init test/devbpf-guest
 
-# So do the limits, reclaim, fuse, virtiofs and ext2cut fixtures.
+# So do the limits, reclaim, fuse, virtiofs, ext2cut and ahcisafe fixtures.
 manifest cgroup2-limits-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/test/cgroup2-limits-guest
 sentinel /sbin/init 0755:0:0
@@ -122,6 +122,11 @@ manifest ext2cut-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/test/ext2cut-guest
 sentinel /sbin/init 0755:0:0
 init test/ext2cut-guest
+
+manifest ahcisafe-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/test/ahcisafe-guest
+sentinel /sbin/init 0755:0:0
+init test/ahcisafe-guest
 
 # The overlay fixture runs a single init from a RAM root.
 manifest overlay-test
