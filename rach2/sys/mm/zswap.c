@@ -703,6 +703,19 @@ void zswap_invalidate(swap_slot_t s)
     spin_unlock_irqrestore(&zswap_lock, flags);
 }
 
+int zswap_holds(swap_slot_t s)
+{
+    uint32_t flags, n;
+
+    if (!_ready) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&zswap_lock);
+    n = index_get(s);
+    spin_unlock_irqrestore(&zswap_lock, flags);
+    return n != 0;
+}
+
 swap_slot_t zswap_oldest(void)
 {
     uint32_t flags, n;

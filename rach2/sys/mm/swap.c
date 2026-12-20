@@ -51,6 +51,11 @@
 /* The ring entries one pass of the writer takes. */
 #define BATCH 128u
 
+/* The spare slots, at most, a run may cross between two of its pages
+ * (`run_gap`): 32 KiB more to write costs a disk less than a request of its
+ * own does. */
+#define GAP_MOST 8u
+
 /* The slots one search for a free slot looks at, at most, so that a nearly
  * full area holds the lock for a bounded time. */
 #define SEARCH_MOST 8192u
@@ -957,32 +962,39 @@ static void jobs_sort(struct job *jobs, uint32_t n)
 }
 
 /**
- * Write the run of `n` jobs from `jobs`, whose slots follow one another on
- * one area and on its device, in one request: each frame is copied into the
- * writer's buffer, encrypted when the area has a key, and the request copies
- * the buffer again into its own. The frames do not change meanwhile: no
- * entry maps them writable (swap.h). The request is `BLOCK_REQ_VOLATILE`:
- * swap's pages need not outlive a power loss, so no flush of the disk's cache
- * follows it, as none follows Linux's swap writes, and a flush after each run
- * held the writer to about 150 pages a second under QEMU's IDE disk. Sets
- * each job's status.
+ * Write the run of `n` jobs from `jobs`, sorted by slot, in one request of
+ * the `span` slots from the first job's on, which lie one after another on
+ * one area and on its device: each frame is copied into the writer's
+ * buffer at its slot's place, encrypted when the area has a key, a slot
+ * between two jobs being a spare one written as zeroes (`run_gap`), and the
+ * request copies the buffer again into its own. The frames do not change
+ * meanwhile: no entry maps them writable (swap.h). The request is
+ * `BLOCK_REQ_VOLATILE`: swap's pages need not outlive a power loss, so no
+ * flush of the disk's cache follows it, as none follows Linux's swap
+ * writes, and a flush after each run held the writer to about 150 pages a
+ * second under QEMU's IDE disk. Sets each job's status.
  *
  * Each frame is mapped on this processor alone (`kmap_cpu`), with
  * interrupts off for its copy. A slot of `kmap_temp` may need a sweep,
  * which drops every processor's translations and waits for each to answer
  * with the big lock held, for as long as a virtual processor is not run.
  */
-static void write_run(struct job *jobs, uint32_t n)
+static void write_run(struct job *jobs, uint32_t n, uint32_t span)
 {
     const struct swap_area *a = &swap_areas[SWAP_AREA_OF(jobs[0].slot)];
     uint64_t lba = swap_area_lba(a, SWAP_PAGE_OF(jobs[0].slot));
-    uint32_t i, flags;
+    uint32_t i, k = 0, flags;
     int rc;
 
-    for (i = 0; i < n; i++) {
-        void *src = kmap_cpu((uintptr_t)jobs[i].frame * PAGE_SIZE, &flags);
+    for (i = 0; i < span; i++) {
         uint8_t *dst = _buffer + (size_t)i * PAGE_SIZE;
+        void *src;
 
+        if (k == n || jobs[k].slot != jobs[0].slot + i) {
+            k_memset(dst, 0, PAGE_SIZE);
+            continue;
+        }
+        src = kmap_cpu((uintptr_t)jobs[k].frame * PAGE_SIZE, &flags);
         if (a->xts) {
             aes_xts_encrypt(a->xts, lba + (uint64_t)i * (PAGE_SIZE / BLOCK_SECTOR_SIZE), dst, src,
                             PAGE_SIZE);
@@ -990,28 +1002,55 @@ static void write_run(struct job *jobs, uint32_t n)
             k_memcpy(dst, src, PAGE_SIZE);
         }
         kunmap_cpu(src, flags);
+        k++;
     }
-    rc = lba ? block_request_flags(a->dev, 1, lba, n * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer,
+    rc = lba ? block_request_flags(a->dev, 1, lba, span * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer,
                                    BLOCK_REQ_VOLATILE)
              : -EIO;
     for (i = 0; i < n; i++) {
         jobs[i].status = rc;
     }
     if (rc != 0) {
-        klog(KLOG_ERR, "swap", "write: %u pages at slot %u of area %d: error %d", (unsigned)n,
+        klog(KLOG_ERR, "swap", "write: %u slots at slot %u of area %d: error %d", (unsigned)span,
              (unsigned)SWAP_PAGE_OF(jobs[0].slot), SWAP_AREA_OF(jobs[0].slot), rc);
     }
 }
 
-/** Whether job `b` writes the slot after job `a`'s, next to it on the
- * device. */
-static int run_follows(const struct job *a, const struct job *b)
+/**
+ * The spare slots between job `a`'s slot and job `b`'s, later on the same
+ * area, that a run of `a` may cross to take in `b`, or -1 when it may not:
+ * when they are more than GAP_MOST, when a slot of them or `b`'s does not
+ * follow the one before on the device, or when one of them is not spare. A
+ * slot is spare when its page on the device is never read: it is free, or
+ * no entry names it, or the pool holds its page, which a fault loads from
+ * the pool and marks dirty and which the pool writes back to the slot
+ * before letting it go (`pool_unload`). Only the writer writes a slot, so
+ * none becomes one whose page is on the device before the run is written.
+ * Takes the lock.
+ */
+static int run_gap(const struct job *a, const struct job *b)
 {
     const struct swap_area *area = &swap_areas[SWAP_AREA_OF(a->slot)];
+    uint64_t lba = swap_area_lba(area, SWAP_PAGE_OF(a->slot));
+    uint32_t gap, i, flags;
+    int spare = 1;
 
-    return b->slot == a->slot + 1u && SWAP_AREA_OF(b->slot) == SWAP_AREA_OF(a->slot) &&
-           swap_area_lba(area, SWAP_PAGE_OF(b->slot)) ==
-               swap_area_lba(area, SWAP_PAGE_OF(a->slot)) + PAGE_SIZE / BLOCK_SECTOR_SIZE;
+    if (SWAP_AREA_OF(b->slot) != SWAP_AREA_OF(a->slot) || b->slot <= a->slot ||
+        b->slot - a->slot - 1u > GAP_MOST) {
+        return -1;
+    }
+    gap = b->slot - a->slot - 1u;
+    flags = spin_lock_irqsave(&swap_lock);
+    for (i = 1; i <= gap + 1u && spare; i++) {
+        swap_slot_t s = a->slot + i;
+        const uint16_t *m = map_of(s);
+
+        spare = swap_area_lba(area, SWAP_PAGE_OF(s)) ==
+                    lba + (uint64_t)i * (PAGE_SIZE / BLOCK_SECTOR_SIZE) &&
+                (i > gap || (m && *m != SWAP_MAP_BAD && (map_count(m) == 0 || zswap_holds(s))));
+    }
+    spin_unlock_irqrestore(&swap_lock, flags);
+    return spare ? (int)gap : -1;
 }
 
 /**
@@ -1071,7 +1110,8 @@ static uint32_t jobs_take(void)
  */
 static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint32_t *drops)
 {
-    uint32_t i, run, flags, errors = 0, disk = 0;
+    uint32_t i, run, span, flags, errors = 0, disk = 0;
+    int gap;
     struct job t;
 
     for (i = 0; i < w; i++) {
@@ -1096,11 +1136,14 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
     }
     jobs_sort(writes, disk);
     for (i = 0; i < disk; i += run) {
-        for (run = 1;
-             i + run < disk && run < CLUSTER && run_follows(&writes[i + run - 1], &writes[i + run]);
-             run++) {
+        for (run = 1, span = 1; i + run < disk; run++) {
+            gap = run_gap(&writes[i + run - 1], &writes[i + run]);
+            if (gap < 0 || span + (uint32_t)gap + 1u > CLUSTER) {
+                break;
+            }
+            span += (uint32_t)gap + 1u;
         }
-        write_run(&writes[i], run);
+        write_run(&writes[i], run, span);
         if (writes[i].status == 0) {
             _progress++; /* a slow device's pass lasts seconds; a run is less */
             wq_wake_all(&_progress_wq);

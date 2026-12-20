@@ -89,6 +89,10 @@ int zswap_load(swap_slot_t s, uintptr_t phys, int writeback);
  * lock, or with no lock. */
 void zswap_invalidate(swap_slot_t s);
 
+/** Whether the pool holds the page of slot `s`. Under swap's lock, or with
+ * no lock. */
+int zswap_holds(swap_slot_t s);
+
 /**
  * The slot of the pool's oldest page while the pool is to write back, after
  * it filled and until it is down to the accept threshold, which is moved to
