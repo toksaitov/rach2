@@ -38,6 +38,12 @@
 #            Without a GPU of Intel's, in QEMU, it says that it leaves out the
 #            GPU's and the video engine's steps. trial.sh has ten minutes.
 #
+# The test account is the system's `test`, or, on a system without one, as the
+# owner's machine is, an account `test` made for the check, with its home in
+# /home, which the exit removes with its home once its sessions have ended. A
+# check finds one that an earlier check made and could not remove, as a power
+# cut leaves, by its comment, and removes it first.
+#
 # Each workload runs without a person, in minutes at most, from what the system
 # has, or desktop's from what the release brought: nothing is downloaded. It
 # removes what it made on every exit path. Each verb prints `nixcheck: VERB:
@@ -45,6 +51,9 @@
 
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
 user='test'
+# The comment of an account the check made, and whether this run made it.
+mark='made by nixcheck.sh'
+made=''
 work=''
 image=''
 # What desktop changed, for the exit to put back: the directory of what it
@@ -69,6 +78,7 @@ cleanup()
         rm -rf "$work"
     fi
     [ -z "$kept" ] || undo
+    [ -z "$made" ] || drop
 }
 
 # undo: put back what desktop changed, the check's password first and the home
@@ -114,6 +124,39 @@ signout()
         sleep 1
         i=$((i + 1))
     done
+}
+
+# account: have the test account for the check: the system's own, or one made
+# here when it has none, after the removal of one an earlier check left.
+account()
+{
+    if id "$user" > /dev/null 2>&1; then
+        [ "$(getent passwd "$user" | cut -d : -f 5)" = "$mark" ] || return 0
+        drop || return 1
+    fi
+    # Before the account exists, so that the exit removes one made in part.
+    made=1
+    useradd -m -g users -s /run/current-system/sw/bin/bash -c "$mark" "$user" > /dev/null
+}
+
+# drop: remove the account the check made and its home, once its sessions,
+# its manager and its other processes have ended.
+drop()
+{
+    id "$user" > /dev/null 2>&1 || { made='' && return 0; }
+    gone=$(getent passwd "$user" | cut -d : -f 6)
+    signout
+    pkill -KILL -u "$user" 2> /dev/null
+    userdel -f -r "$user" 2> /dev/null
+    if id "$user" > /dev/null 2>&1; then
+        echo "nixcheck: the account $user that the check made could not be removed" >&2
+        return 1
+    fi
+    case $gone in
+        /home/?*) rm -rf --one-file-system "$gone" ;;
+    esac
+    rm -f "/var/lib/AccountsService/users/$user" "/var/lib/AccountsService/icons/$user"
+    made=''
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -163,7 +206,7 @@ running()
 # directory and go with it, so the account keeps its packages and their history.
 packages()
 {
-    id "$user" > /dev/null 2>&1 || fail "packages: no account $user"
+    account || fail "packages: no account $user could be made"
     path=$(readlink -f /run/current-system/sw/bin/true) || fail "packages: no true in the system"
     path=${path%/bin/*}
     case $path in
@@ -218,7 +261,7 @@ docker()
 # fuse: see the header. fuse-overlayfs comes with the system's containers.
 fuse()
 {
-    id "$user" > /dev/null 2>&1 || fail "fuse: no account $user"
+    account || fail "fuse: no account $user could be made"
     overlay=$(nix-store -qR /run/current-system | grep -- '-fuse-overlayfs-[0-9][^/]*$' | head -n 1)
     [ -x "$overlay/bin/fuse-overlayfs" ] || fail "fuse: the system has no fuse-overlayfs"
     scratch || fail "fuse: no directory for $user"
@@ -236,7 +279,7 @@ fuse()
 # scratch directory, which goes with it, and not in the account's.
 apps()
 {
-    id "$user" > /dev/null 2>&1 || fail "apps: no account $user"
+    account || fail "apps: no account $user could be made"
     scratch || fail "apps: no directory for $user"
     as 'with-java8 java -version' 2>&1 | grep -q 'version "1\.8\.' ||
         fail "apps: with-java8 runs no Java 8"
@@ -266,7 +309,7 @@ EOF
 # desktop: see the header.
 desktop()
 {
-    id "$user" > /dev/null 2>&1 || fail "desktop: no account $user"
+    account || fail "desktop: no account $user could be made"
     trial=$checks/share/rach2-checks/trial.sh
     { [ -r "$trial" ] && [ -x "$checks/bin/guest-python" ]; } ||
         fail "desktop: no trial.sh and its programs at $checks, which the release links on the trial boot"
@@ -336,4 +379,11 @@ case $verb in
     packages | docker | fuse | apps | desktop) "$verb" ;;
     *) fail "usage: nixcheck.sh running TOPLEVEL | packages | docker | fuse | apps | desktop" ;;
 esac
+# What desktop changed goes back, and the account the check made goes, before
+# the verb passes, so that one that stays fails it.
+if [ -n "$kept" ]; then
+    undo
+    kept=''
+fi
+[ -z "$made" ] || drop || fail "$verb: the account $user that the check made could not be removed"
 echo "nixcheck: $verb: ok"
