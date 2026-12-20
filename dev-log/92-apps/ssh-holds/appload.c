@@ -1,5 +1,6 @@
-/* appload: a stand-in for one of case 1's programs in QEMU (ssh-holds.md),
- * and a probe that times a call taking the big lock every 10 ms. */
+/* appload: a stand-in for one of case 1's programs in QEMU, a probe that
+ * times a call taking the big lock every 10 ms, and the disk loads that
+ * bring back the SSH probe's wait for a request slot (ssh-holds.md). */
 
 #define _GNU_SOURCE
 #include <dirent.h>
