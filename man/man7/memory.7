@@ -80,8 +80,10 @@ Pages are filled on demand and evicted under memory pressure.
 .Pp
 A frame reserve, a thirty-second of memory up to 64 MiB, is kept for root's login so
 that a machine short of memory can still be entered.
-The process whose address space took the most frames in the last
-seconds is refused all of it, and every other process its lower half,
+Of the processes that asked for frames in the last seconds, the one
+the rule of a sustained stall would end first, by the pages it holds in
+memory and in swap, is refused all of it, and every other process its
+lower half,
 so that a runaway waits for reclaim at the reserve while the programs
 beside it still take their frames.
 A process at an oom_score_adj of -500 or below is never the one refused
