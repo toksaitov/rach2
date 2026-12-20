@@ -20,9 +20,11 @@
 # Steam's directory is an overlay whose lower layer is the account's, bound
 # read only; ~/.steam, ~/.local/share/vulkan and ~/.config/xfce4 are copies
 # bound over theirs, and ~/.cache is an empty directory. /data shows Steam's
-# overlay, since the Steam module's check wants Steam on /data's device. /tmp
-# and /dev/shm are file systems of the run's own, so that a Steam that the
-# account starts elsewhere meanwhile shares no socket or memory with this one.
+# overlay, since the Steam module's check wants Steam on /data's device.
+# /dev/shm is a file system of the run's own, so that a Steam that the account
+# starts elsewhere meanwhile shares no memory with this one. /tmp stays the
+# system's: Steam's sandbox binds the X server's socket there onto itself, and
+# on tmpfs the kernel refused that bind with ENOTDIR.
 # The network is the loopback alone, and the copy of loginusers.vdf asks for
 # offline mode, so that Steam signs in from what is on disk and renews no
 # sign-in token.
@@ -147,11 +149,9 @@ if [ -z "${RACH2_PORTAL2_COPIES:-}" ]; then
     exit $status
 fi
 
-# The run's namespaces: the copies, the loopback, /tmp and /dev/shm.
+# The run's namespaces: the copies, the loopback and /dev/shm.
 copies=$RACH2_PORTAL2_COPIES
 ip link set lo up || echo "run: the run's network has no loopback" >&2
-mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp || fail "no /tmp of the run's own"
-mkdir -m 1777 /tmp/.X11-unix /tmp/.ICE-unix || exit 1
 mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm || fail "no /dev/shm of the run's own"
 mkdir "$copies/lower" "$copies/upper" "$copies/work" "$copies/copy" || exit 1
 # The overlay's root takes the upper directory's owner and mode.
