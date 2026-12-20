@@ -102,6 +102,10 @@ struct rdp_msg_checked {
 #define RDP_PERM_FILES      0x4 /* files are copied and pasted, not text and pictures alone */
 #define RDP_PERM_DRIVES     0x8 /* the drives the client shares reach the desktop */
 
+/* The longest password a connection passes on, in UTF-8 with its terminator:
+ * rdp-cred's limit of 511 bytes. */
+#define RDP_PASSWORD_MAX 512
+
 /** What the client asked for, when the connection asks for its session. */
 struct rdp_msg_attach {
     uint32_t width;
@@ -109,6 +113,9 @@ struct rdp_msg_attach {
     uint32_t layout; /* the client's keyboard layout, a Windows input locale */
     uint32_t flags;  /* RDP_ATTACH_* */
     char client[64]; /* the client's computer name */
+    /* The password the client delegated, or "": a new session opens the
+     * login keyring with it. Wiped by each side once read. */
+    char password[RDP_PASSWORD_MAX];
 };
 #define RDP_ATTACH_SCREEN 0x1 /* the machine's own screen, not the private desktop */
 

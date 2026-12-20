@@ -161,8 +161,9 @@ fail:
     return -1;
 }
 
-/** A name of an SSPI identity in UTF-8, into `out` of `size` bytes. */
-static int identity_name(const UINT16 *name, ULONG len, ULONG flags, char *out, size_t size)
+/** A string of an SSPI identity, a name or the password, in UTF-8, into `out`
+ * of `size` bytes. */
+static int identity_text(const UINT16 *name, ULONG len, ULONG flags, char *out, size_t size)
 {
     out[0] = '\0';
     if (!name || len == 0)
@@ -201,8 +202,8 @@ static SECURITY_STATUS on_ntlm_response(void *arg, const SEC_WINNT_AUTH_IDENTITY
     q = calloc(1, sizeof(*q));
     if (!q)
         return SEC_E_INSUFFICIENT_MEMORY;
-    if (identity_name(id->User, id->UserLength, id->Flags, q->user, sizeof(q->user)) < 0 ||
-        identity_name(id->Domain, id->DomainLength, id->Flags, q->domain, sizeof(q->domain)) < 0)
+    if (identity_text(id->User, id->UserLength, id->Flags, q->user, sizeof(q->user)) < 0 ||
+        identity_text(id->Domain, id->DomainLength, id->Flags, q->domain, sizeof(q->domain)) < 0)
         goto out;
     memcpy(q->ntproofstr, ntproofstr, sizeof(q->ntproofstr));
     memcpy(q->proof, proof->pvBuffer, proof->cbBuffer);
@@ -244,7 +245,9 @@ static const char *bare_user(const char *name)
 /**
  * FreeRDP's Logon, after the network-level authentication: agree only when
  * rdpd accepted the response and the credentials the client delegated name
- * the same user. Their password is wiped here; nothing uses it.
+ * the same user. Their password is kept in `c` for the request for the
+ * session, by which a new session opens the login keyring, and wiped where
+ * FreeRDP holds it.
  */
 static BOOL on_logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity, BOOL automatic)
 {
@@ -255,12 +258,21 @@ static BOOL on_logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity
     char user[RDP_NAME_MAX];
     BOOL ok = automatic && c->checked;
 
+    if (identity && identity->Password && identity->PasswordLength) {
+        if (ok && identity_text(identity->Password, identity->PasswordLength, identity->Flags,
+                                c->password, sizeof(c->password)) < 0)
+            memset(c->password, 0, sizeof(c->password));
+        memset(identity->Password, 0, identity->PasswordLength *
+                                          (identity->Flags & SEC_WINNT_AUTH_IDENTITY_ANSI
+                                               ? 1
+                                               : sizeof(WCHAR)));
+    }
     if (pw) {
+        if (ok && !c->password[0] && strlen(pw) < sizeof(c->password))
+            strcpy(c->password, pw);
         memset((char *)pw, 0, strlen(pw));
         (void)!freerdp_settings_set_string(s, FreeRDP_Password, NULL);
     }
-    if (identity && identity->Password && identity->PasswordLength)
-        memset(identity->Password, 0, identity->PasswordLength * sizeof(WCHAR));
     if (ok && name && name[0]) {
         char *at;
 
@@ -273,6 +285,8 @@ static BOOL on_logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity
             ok = FALSE;
         }
     }
+    if (!ok)
+        memset(c->password, 0, sizeof(c->password));
     c->logged_on = ok;
     return ok;
 }
@@ -454,7 +468,11 @@ static int attach(struct conn *c)
     if (shell && strcmp(shell, "screen") == 0)
         q.flags |= RDP_ATTACH_SCREEN;
     snprintf(q.client, sizeof(q.client), "%s", host ? host : "");
-    if (rdp_msg_send(c->ctl, RDP_MSG_ATTACH, &q, sizeof(q), NULL, 0) < 0)
+    memcpy(q.password, c->password, sizeof(q.password));
+    memset(c->password, 0, sizeof(c->password));
+    r = rdp_msg_send(c->ctl, RDP_MSG_ATTACH, &q, sizeof(q), NULL, 0);
+    memset(q.password, 0, sizeof(q.password));
+    if (r < 0)
         return -1;
     r = conn_wait_msg(c->ctl, c->msg, ANSWER_MS);
     if (r <= 0 || c->msg->hdr.type != RDP_MSG_ATTACHED || !rdp_msg_fits(c->msg, sizeof(*a))) {
@@ -751,6 +769,7 @@ static void conn_context_free(freerdp_peer *peer, rdpContext *context)
     if (c->ctl_event)
         CloseHandle(c->ctl_event);
     rdp_msg_buf_reset(&c->cursor_buf);
+    memset(c->password, 0, sizeof(c->password));
     free(c->msg);
 }
 

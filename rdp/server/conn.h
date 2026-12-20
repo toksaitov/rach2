@@ -261,6 +261,9 @@ struct conn {
     struct rdp_msg *msg; /* the receive buffer */
 
     char user[RDP_NAME_MAX]; /* the local user rdpd accepted, "" before */
+    /* The password the client delegated, from the logon to the request for
+     * the session, which passes it on and wipes it; "" otherwise. */
+    char password[RDP_PASSWORD_MAX];
     uint32_t perms;          /* RDP_PERM_* rdpd gave that user */
     int checked;             /* rdpd accepted a response */
     int logged_on;           /* FreeRDP called Logon and it agreed */

@@ -79,6 +79,7 @@ struct options {
     const char *rundir;
     const char *pidfile;
     const char *pam; /* the PAM service of the sessions, or NULL for none */
+    const char *keyring; /* the PAM service that opens the login keyring, or NULL */
     uint32_t fps;
     uint32_t clip; /* RDP_CLIP_IN and RDP_CLIP_OUT */
     enum udp_mode udp;
@@ -432,13 +433,37 @@ static int make_dir(const char *path, mode_t mode, uid_t uid, gid_t gid)
 }
 
 /**
- * In the child of a new session that PAM and logind are to know: run
- * rdp-login for the client at `addr`, with the listening socket on 3.
+ * Make a pipe that holds `password` and is closed for writing, so that a
+ * reader finds the password and then the end. Returns its reading end, or -1.
  */
-static void exec_login(const struct passwd *pw, int lfd, const char *runtime, const uint8_t *addr)
+static int password_pipe(const char *password)
+{
+    size_t len = strlen(password);
+    int p[2];
+
+    /* Under PIPE_BUF the write goes whole and never waits for a reader. */
+    if (len >= PIPE_BUF || pipe(p) < 0)
+        return -1;
+    if (write(p[1], password, len) != (ssize_t)len) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
+    close(p[1]);
+    return p[0];
+}
+
+/**
+ * In the child of a new session that PAM and logind are to know: run
+ * rdp-login for the client at `addr`, with the listening socket on 3 and,
+ * when rdpd has a keyring service, `password` on its standard input.
+ */
+static void exec_login(const struct passwd *pw, int lfd, const char *runtime, const uint8_t *addr,
+                       const char *password)
 {
     char host[INET6_ADDRSTRLEN] = "", program[PATH_MAX];
     int null = open("/dev/null", O_RDWR);
+    int in = opt.keyring ? password_pipe(password) : null;
     struct in6_addr a;
 
     memcpy(&a, addr, sizeof(a));
@@ -446,23 +471,28 @@ static void exec_login(const struct passwd *pw, int lfd, const char *runtime, co
         inet_ntop(AF_INET, addr + 12, host, sizeof(host));
     else
         inet_ntop(AF_INET6, addr, host, sizeof(host));
-    if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(lfd, 3) < 0)
+    if (null < 0 || in < 0 || dup2(in, 0) < 0 || dup2(null, 1) < 0 || dup2(lfd, 3) < 0)
         _exit(127);
     rdp_close_from(4);
     setsid();
     snprintf(program, sizeof(program), "%s", libexec_path("rdp-session"));
-    execl(libexec_path("rdp-login"), "rdp-login", "-s", opt.pam, "-p", program, "-d", opt.desktop,
-          "-r", runtime, "-h", host, pw->pw_name, (char *)NULL);
+    if (opt.keyring)
+        execl(libexec_path("rdp-login"), "rdp-login", "-s", opt.pam, "-k", opt.keyring, "-p",
+              program, "-d", opt.desktop, "-r", runtime, "-h", host, pw->pw_name, (char *)NULL);
+    else
+        execl(libexec_path("rdp-login"), "rdp-login", "-s", opt.pam, "-p", program, "-d",
+              opt.desktop, "-r", runtime, "-h", host, pw->pw_name, (char *)NULL);
     fprintf(stderr, "rdpd: %s: %s\n", libexec_path("rdp-login"), strerror(errno));
     _exit(127);
 }
 
 /**
  * Start a session for `pw`, whose client is at `addr`: a listening socket at
- * `path`, which the session takes, and its runtime directory. Returns 0 or
- * -errno.
+ * `path`, which the session takes, and its runtime directory. `password`, ""
+ * for none, goes to rdp-login for the login keyring. Returns 0 or -errno.
  */
-static int start_session(const struct passwd *pw, const char *path, const uint8_t *addr)
+static int start_session(const struct passwd *pw, const char *path, const uint8_t *addr,
+                         const char *password)
 {
     struct sockaddr_un sa;
     char runtime[PATH_MAX];
@@ -502,7 +532,7 @@ static int start_session(const struct passwd *pw, const char *path, const uint8_
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
         if (opt.pam && geteuid() == 0)
-            exec_login(pw, lfd, runtime, addr);
+            exec_login(pw, lfd, runtime, addr, password);
         rdp_session_become(pw, lfd, runtime, libexec_path("rdp-session"), opt.desktop, NULL);
     }
     close(lfd);
@@ -516,12 +546,12 @@ static int start_session(const struct passwd *pw, const char *path, const uint8_
 }
 
 /**
- * Connect to the session of `uid`, starting one when it has none. Only rdpd
- * makes the sockets of the sessions' directory, which nobody else may enter,
- * so whatever answers there is the user's session. Returns the connected
- * socket or -errno.
+ * Connect to the session of `uid`, starting one when it has none, to which
+ * `password` goes. Only rdpd makes the sockets of the sessions' directory,
+ * which nobody else may enter, so whatever answers there is the user's
+ * session. Returns the connected socket or -errno.
  */
-static int reach_session(const struct passwd *pw, const uint8_t *addr)
+static int reach_session(const struct passwd *pw, const uint8_t *addr, const char *password)
 {
     struct sockaddr_un sa;
     char path[PATH_MAX];
@@ -544,7 +574,7 @@ static int reach_session(const struct passwd *pw, const uint8_t *addr)
         if (err != -ENOENT && err != -ECONNREFUSED)
             return err;
         if (tries == 0) {
-            err = start_session(pw, path, addr);
+            err = start_session(pw, path, addr, password);
             if (err)
                 return err;
         }
@@ -552,10 +582,37 @@ static int reach_session(const struct passwd *pw, const uint8_t *addr)
     return err;
 }
 
-/** Give an authenticated connection its user's session. */
-static void handle_attach(struct conn *c, const struct rdp_msg *m)
+/**
+ * Take from `q` the password a connection passes on, wiping it there, into
+ * `out` of RDP_PASSWORD_MAX bytes. It is kept only when it is the RDP
+ * password that the user proved, so that what opens the login keyring has
+ * passed the same check as the logon; otherwise `out` is "".
+ */
+static void take_password(struct conn *c, struct rdp_msg_attach *q, char *out)
 {
-    const struct rdp_msg_attach *q = (const void *)m->body;
+    const struct rdp_cred *cred;
+    uint8_t nthash[16];
+
+    memcpy(out, q->password, RDP_PASSWORD_MAX);
+    OPENSSL_cleanse(q->password, sizeof(q->password));
+    out[RDP_PASSWORD_MAX - 1] = '\0';
+    if (!out[0])
+        return;
+    cred = rdp_creds_find(&creds, c->user);
+    if (!cred || cred->uid != c->uid || rdp_nt_hash(out, nthash) < 0 ||
+        CRYPTO_memcmp(nthash, cred->nthash, sizeof(nthash)) != 0) {
+        fprintf(stderr, "rdpd: connection %d: %s delegated another password than the one proved\n",
+                (int)c->pid, c->user);
+        OPENSSL_cleanse(out, RDP_PASSWORD_MAX);
+    }
+    OPENSSL_cleanse(nthash, sizeof(nthash));
+}
+
+/** Give an authenticated connection its user's session. */
+static void handle_attach(struct conn *c, struct rdp_msg *m)
+{
+    struct rdp_msg_attach *q = (void *)m->body;
+    char password[RDP_PASSWORD_MAX];
     struct rdp_msg_attached a;
     struct passwd *pw;
     int fd;
@@ -566,6 +623,7 @@ static void handle_attach(struct conn *c, const struct rdp_msg *m)
         kill(c->pid, SIGTERM);
         return;
     }
+    take_password(c, q, password);
     if (q->flags & RDP_ATTACH_SCREEN) {
         /* The machine's own screen is a desktop of its own, which a user
          * reaches only by a permission rdp-cred allow grants. */
@@ -574,15 +632,18 @@ static void handle_attach(struct conn *c, const struct rdp_msg *m)
                                             : "no permission for the machine's screen");
         fprintf(stderr, "rdpd: connection %d: %s: %s\n", (int)c->pid, c->user, a.reason);
         conn_send(c, RDP_MSG_ATTACHED, &a, sizeof(a), NULL, 0);
+        OPENSSL_cleanse(password, sizeof(password));
         return;
     }
     pw = getpwnam(c->user);
     if (!pw || pw->pw_uid != c->uid) {
         snprintf(a.reason, sizeof(a.reason), "the account changed");
         conn_send(c, RDP_MSG_ATTACHED, &a, sizeof(a), NULL, 0);
+        OPENSSL_cleanse(password, sizeof(password));
         return;
     }
-    fd = reach_session(pw, c->addr);
+    fd = reach_session(pw, c->addr, password);
+    OPENSSL_cleanse(password, sizeof(password));
     if (fd < 0) {
         snprintf(a.reason, sizeof(a.reason), "no session: %s", strerror(-fd));
         fprintf(stderr, "rdpd: connection %d: %s: %s\n", (int)c->pid, c->user, a.reason);
@@ -680,12 +741,9 @@ static int conn_readable(struct conn *c)
         c->ctl = -1;
         return -1;
     }
-    if (c->deny_at) {
-        /* Nothing is read from a connection while it waits for a denial. */
-        rdp_msg_close_fds(&m);
-        return 0;
-    }
-    if (m.hdr.type == RDP_MSG_PATH)
+    if (c->deny_at)
+        ; /* nothing is read from a connection while it waits for a denial */
+    else if (m.hdr.type == RDP_MSG_PATH)
         handle_path(c, &m);
     else if (c->gone)
         ; /* nobody waits for the answer */
@@ -698,6 +756,8 @@ static int conn_readable(struct conn *c)
     else
         fprintf(stderr, "rdpd: connection %d: an unknown message %u\n", (int)c->pid, m.hdr.type);
     rdp_msg_close_fds(&m);
+    if (m.hdr.type == RDP_MSG_ATTACH) /* it carries a password */
+        OPENSSL_cleanse(m.body, sizeof(m.body));
     return 0;
 }
 
@@ -766,7 +826,7 @@ static void usage(void)
 {
     fprintf(stderr, "usage: rdpd -c CERT -k KEY [-a ADDR] [-p PORT] [-f CREDENTIALS] [-u USER]\n"
                     "            [-d DESKTOP] [-L LIBEXEC] [-r RUNDIR] [-P PIDFILE] [-F 30|60]\n"
-                    "            [-U off|auto|on] [-C both|in|out|off] [-S SERVICE]\n");
+                    "            [-U off|auto|on] [-C both|in|out|off] [-S SERVICE [-K SERVICE]]\n");
     exit(2);
 }
 
@@ -799,7 +859,7 @@ static void parse_options(int argc, char **argv)
     opt.pidfile = NULL;
     opt.fps = 30;
     opt.clip = RDP_CLIP_IN | RDP_CLIP_OUT;
-    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:F:U:C:S:")) != -1) {
+    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:F:U:C:S:K:")) != -1) {
         switch (o) {
         case 'a':
             opt.addr = optarg;
@@ -850,6 +910,9 @@ static void parse_options(int argc, char **argv)
             break;
         case 'S':
             opt.pam = optarg;
+            break;
+        case 'K':
+            opt.keyring = optarg;
             break;
         case 'U':
             if (strcmp(optarg, "off") == 0)
