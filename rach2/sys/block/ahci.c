@@ -387,15 +387,15 @@ struct ahci_bounce {
    switch `rach2.dma32` says to treat it as one that does not. */
 static int ahci_dma64;
 
-/* Typed overlays on the DMA byte regions: one command-list header (the HBA
-   reads 32 bytes per slot, of which only the first 16 are software-set; the
-   rest stay zero), the H2D FIS at the command-table head, and one PRDT
-   entry. */
+/* Typed overlays on the DMA byte regions: one command-list header, 32 bytes
+   a slot, so that the list indexed by slot finds the slot's header; the
+   H2D FIS at the command-table head; and one PRDT entry. */
 typedef struct {
-    uint32_t dw0;   /* CFL[4:0], W[6], PRDTL[31:16] */
-    uint32_t prdbc; /* byte count the HBA writes back */
-    uint32_t ctba;  /* command table base, low 32 */
-    uint32_t ctbau; /* command table base, high 32 */
+    uint32_t dw0;         /* CFL[4:0], W[6], PRDTL[31:16] */
+    uint32_t prdbc;       /* byte count the HBA writes back */
+    uint32_t ctba;        /* command table base, low 32 */
+    uint32_t ctbau;       /* command table base, high 32 */
+    uint32_t reserved[4]; /* zero */
 } __attribute__((packed)) ahci_cmd_header_t;
 
 typedef struct {
