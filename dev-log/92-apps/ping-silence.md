@@ -74,3 +74,46 @@ The head differs from 96d0cb52a in reclaim by task 6667's balance (stall-runaway
 * A trial on the LENOVO of the milestone head, with its ping through Tailscale, is the proof of both.
 
 The records are in /var/tmp/6672 on the testing host: each run's console (`serial.log`), the runner's output (`out`), the pings (`tunping.log`, `wgping.log`), the snapshots (`threads.log`, `threads-fwd.log`), the guest's counters (`ds.log`, and in run 3 `guest.txt`, with /proc/stat's lock counters) and bkl/long's records, beside the LENOVO's log of case 3 cut out as `lenovo-case3.log`.
+
+
+## The reserve kept from the runaway alone
+
+Task 6676 keeps the whole reserve only from one address space, the one that ranks first, and only its lower half from every other process, and never ranks pid 1, a kernel thread or a process at an oom_score_adj of -500 or below: tailscaled, rdpd, journald and sshd's listener at -1000, logind and the bus at -500 ([nix/memory](../../nix/memory/Readme.md)). At the head every process without privilege, and every process's faults, stopped at the reserve. Its first ranking, a2af86d4b and 89b1f424d, counted the frames each space took or was refused, losing a sixteenth each second. d367c07a7 ranks instead by the stall rule's own measure, the pages a space holds in memory and in swap with oom_score_adj weighing a thousandth of memory each, among the spaces whose threads asked for a frame in the last 8 seconds, so that the space that waits at the reserve is the one the rule would end.
+
+The guest is the one above, 16 GiB with 16 GiB of swap on the AHCI disk, its writes held to 58 MB/s by QEMU's throttling, with the list's settings (`trial.sh settings`) and wireguard-go started by [ping-silence/wg.sh](ping-silence/wg.sh) in each fresh boot. [ping-silence/proof.sh](ping-silence/proof.sh) runs a case of `trial.sh run -x rdp` beside wg.sh's ping every 0.2 s; with WATCH=1 [ping-silence/watch.sh](ping-silence/watch.sh) takes snapshots of every thread through QEMU's gdb stub when that ping has had no reply for 6 s. [ping-silence/u23.sh](ping-silence/u23.sh) is the user test's U23 in this guest: as `owner`, python3 keeping 1 MiB of os.urandom at a time, beside [ping-silence/u23beat.py](ping-silence/u23beat.py), a program of `owner`'s that runs `true` twice a second, as a desktop program needs frames for its work, and writes the time; SSH every 2 s and the WireGuard ping run from its start to 20 s after the kill. Case 1 ran beside the stand-ins of stall-runaway.md's "Case 1", which [ping-silence/standins.sh](ping-silence/standins.sh) starts.
+
+The runs were on 20 December from 21:43 to 23:52 (UTC+6), two guests at once from two worktrees, beside another loop's guest of 16 GiB on the testing host. The head is c342dc620, whose kernel's SHA-256, 88e148419eb3, is the user test's; 89b1f424d is the task's first ranking merged with it, 5baf917fc334; d367c07a7 is the ranking by the stall rule's measure, 71ebeea66671. Each row is a fresh boot. SSH counts the probes over the run, those that failed, those over 3 s and the longest; WireGuard the ping's gaps over 1 s and the longest. The refusals are `vm: user page: refused` lines, which the kernel samples at 10 in 5 s.
+
+| Kernel | Run | Kills, each round's time from its start | SSH | WireGuard | Refused |
+|---|---|---|---|---|---|
+| head | case 3 | the runaway: stall 395.7 s; no progress 334.1 and 335.1 s | 377, 3 failed, 76 over 3 s, 26.87 s | 17, 16.66 s | 70 lines, 28 processes |
+| head | case 2 | none: FAIL | 173, 2 failed, 17 over 3 s, 17.44 s | 10, 13.78 s | none |
+| head | U23 | python3: stall 469.1 s | 211, 5 failed, 9 over 3 s, 10.21 s | 10, 23.53 s | 50 lines, 15 processes |
+| 89b1f424d | case 3, 1 | the runaway: stall 353.2, 321.1, 334.0 s | 380, 3 failed, 50 over 3 s, 25.26 s | 22, 11.45 s | 90, the runaway |
+| 89b1f424d | case 3, 2 | the runaway: stall 363.9, 389.2, 352.8 s | 336, 1 failed, 77 over 3 s, 71.49 s | 38, 27.21 s | 100, the runaway; 10, systemd-timesyncd |
+| 89b1f424d | U23 | python3: stall 408.6 s | 181, 5 failed, 9 over 3 s, 10.08 s | 10, 16.99 s | 40, python3 |
+| d367c07a7 | case 3, 1 | the runaway: stall 358.3, 343.6, 358.7 s | 350, 7 failed, 69 over 3 s, 29.22 s | 27, 13.83 s | 124, the runaway |
+| d367c07a7 | case 3, 2 | the runaway: stall 338.4, 350.0, 343.6 s | 317, 3 failed, 103 over 3 s, 29.95 s | 17, 15.69 s | 110, the runaway |
+| d367c07a7 | case 3, 3 | the runaway: stall 416.0, 331.9, 298.5 s | 393, 5 failed, 57 over 3 s, 29.38 s | 22, 16.81 s | 110, the runaway |
+| d367c07a7 | case 2, 1 | none: FAIL | 152, 2 failed, 19 over 3 s, 10.10 s | 9, 4.51 s | 10, a worker of the fill |
+| d367c07a7 | case 2, 2 | none: FAIL | 151, 0 failed, 15 over 3 s, 10.72 s | 0, 0.78 s | none |
+| d367c07a7 | case 2, 3 | none: FAIL | 153, 1 failed, 18 over 3 s, 10.08 s | 7, 4.75 s | none |
+| d367c07a7 | U23 | python3: stall 432.2 s | 200, 3 failed, 5 over 3 s, 10.35 s | 11, 4.76 s | 30, python3 |
+| d367c07a7 | case 4 | none: PASS, 1,308,160 pages checked each round, none bad | 204, 0 failed, 4 over 3 s, 8.86 s | 1, 8.72 s | none |
+| d367c07a7 | case 1 | none: the case on the machine passed | 875, 7 failed, 15 over 3 s, 12.34 s | 33, 11.30 s | none |
+
+* At the head the reserve refused the programs beside the runaway: 70 lines in case 3 named 28 processes, sshd's, journald's and wireguard-go's among them, and 50 in U23 named 15. With the task's change every refusal named the runaway, but for one: in run 2 of 89b1f424d, 15 s before round 2's kill with swap full, systemd-timesyncd ranked first by the frames it took reading its pages back, and was refused at 779.4 s of uptime while the runaway took the reserve's lower half, down to 14,721 free frames. d367c07a7 keeps the runaway first to its kill: in its runs the runaway alone was refused, or in case 2 a worker of the fill, at 15,570 to 16,384 free frames.
+* Every round of case 3 and every U23 ended with the runaway alone killed, with 16.6 GB swapped: by the stall rule, but for rounds 2 and 3 of case 3 at the head, by no progress. Case 2 killed nothing at the head and at d367c07a7, as at task 6667's balance (stall-runaway.md): its 24,531 MiB in four workers stalled 124.7 to 131.7 s of some 340 s with 16 GB of swap free, and the rule's time never ran out.
+* SSH still failed at the head and at both rankings, 1 to 7 probes a case 3 run and 3 to 5 in each U23, and U23's heartbeat stopped for 20 to 25.7 s. The figures do not separate the kernels: run to run they differ by more than between kernels. The failures fall in three stops of all of user space that the refusals do not explain, in each fill on every kernel:
+  * 10 to 60 s after the runaway starts, as reclaim begins. In U23 at 89b1f424d the console logged nothing from 76.5 to 112.0 s of uptime, when reclaim logs a line each 5 s, and the heartbeat stopped for 25.45 s.
+  * once or twice in the middle of a fill: snapshots 1 and 2 of run 2 at 89b1f424d, 286 and 296 s into round 1 with 21,310 and 22,402 frames free, found wireguard-go's and sshd-session's threads runnable but off the processors, which ran kswapd0 or swapwrite holding the big lock and threads waiting for it.
+  * with swap full, from 20 to 40 s before the stall rule's kill, its 10 s average and its 20 s held: the free count sits between the reserve and the min mark, 20,476 frames, so every faulting thread reclaims for itself and reads its file pages back. Snapshots 5 to 7 of the same run, 342 to 362 s into round 2 with 17,316 to 17,380 free, found wireguard-go and sshd-session in direct reclaim's throttle or in a fault, and systemd, journald and gmain on a file's node lock or the request pool. No refusal is in that path.
+* Case 1 at d367c07a7 killed nothing and refused nothing. Reclaim's lines found at least 72,737 frames free, the low mark, over four times the reserve, and no frame was refused; its check on the machine passed: swap in use at most 1,370,520 kB, PSI full 3.4 s over 1844 s, the tmpfs read back with 0 bad pages, gcstorm with 0 wrong values. From outside it failed: 7 of 875 SSH probes timed out in the banner exchange at 10 s, from 9 s after the case began to its last minutes, and WireGuard's longest gap was 11.30 s, while the kernel's ping had no gap over 1.34 s and no hold of the big lock passed 0.61 s. Case 1 failed from outside in this guest before this task too, at a2435c3fb by a ping gap of 13.58 s and two probes ([stall-runaway.md](stall-runaway.md)). What held user space here is not traced.
+
+## What is left after task 6676
+
+* The three stops are task 6665's kind and hold U23 and case 3's SSH probes on every kernel here. Task 6665's 9cde40758, which chooses a victim at once once no reclaim can reach the min mark with swap full, is not in these kernels.
+* Case 2 kills nothing in this guest, as before.
+* Case 1 stops user space for up to 11 s with over 280 MiB free and no hold of the big lock over 0.61 s, which no record here explains.
+
+The records are in /var/tmp/6676 on the testing host: each run's directory under its tag, with the runner's output (`TAG.out`, as accept.sh writes it), the console (`TAG.serial`), the WireGuard ping (`TAG.wgping`), the snapshots of run 2 at 89b1f424d (`c3-2.watch`), and for U23 the probes (`TAG.ssh`), the heartbeat (`TAG.beat`) and the summary (`TAG.sum`); the kernels and their debug files are in `kernel-*`.
