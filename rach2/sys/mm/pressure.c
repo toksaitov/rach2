@@ -785,6 +785,26 @@ static size_t cache_pages(int i)
     }
 }
 
+/** The pages reclaim could give back: the file lists and the caches, and
+ * the anonymous lists while swap has a slot free (`lru_anon_reclaimable`),
+ * as Linux's zone_reclaimable_pages counts them. */
+static size_t reclaimable_frames(void)
+{
+    struct lru_counts c;
+    size_t n;
+    int i;
+
+    lru_counts(&c);
+    n = c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE];
+    if (lru_anon_reclaimable()) {
+        n += c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON];
+    }
+    for (i = 0; i < CACHE_SOURCES; i++) {
+        n += cache_pages(i);
+    }
+    return n;
+}
+
 /* What each source of the file side owes of a frame from the batches before,
  * in 1/LRU_SHARE_ONE frames: the caches', in their order, then the file
  * lists' (`file_part`). Under the big lock. */
@@ -1778,6 +1798,17 @@ static void balance_kill(int reason)
  * not fail, it returns 0 too: a direct reclaim looks at a few entries at the
  * tail alone, where Linux's looks at whole lists before it counts no progress,
  * and kswapd's turn looks at them for it (`reclaim_to`).
+ *
+ * A reclaim without progress returns 1 at once, whatever came before it, when
+ * the free count and every page reclaim could give back
+ * (`reclaimable_frames`) come to less than the min watermark, as Linux's
+ * should_reclaim_retry gives up when no zone could reach it even with all
+ * of zone_reclaimable_pages back. Once swap is full nothing else ends the
+ * shortage: kswapd's turn ends only at a batch that gives nothing, and in
+ * case 3's guest, with 20 pages on the file lists and the free count at the
+ * reserve, the caches gave it a few frames a batch for 20 s, which kept its
+ * failures at 0 and every program waiting until the rule of a sustained
+ * stall chose the runaway.
  */
 static int direct_reclaim(void)
 {
@@ -1805,6 +1836,10 @@ static int direct_reclaim(void)
     if (got > churn || frame_free_count() >= wmark_min) {
         direct_failures = 0;
         return 0;
+    }
+    if (frame_free_count() + reclaimable_frames() < wmark_min) {
+        direct_failures = 0;
+        return 1;
     }
     if (direct_failures++ == 0) {
         stall_since = tick_count();
