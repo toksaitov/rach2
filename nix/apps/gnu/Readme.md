@@ -30,7 +30,7 @@ So the program reaches what the session's programs reach: the Wayland socket and
 
 The launcher drops every variable whose value names the Nix store, a profile or NixOS's `/run/current-system`, `/run/wrappers` and `/run/opengl-driver`, and the loader's and NixOS's own, `LD_*`, `LOCALE_ARCHIVE` and `NIX_*`, since a library of the root would load a module of another glibc, GTK or Qt that one names. `PATH` and `XDG_DATA_DIRS` are the root's defaults, and `XDG_CONFIG_DIRS` is `/etc/xdg/rach2-xfce:/etc/xdg`, as the GNU root's Xfce session gives its programs. The session's other variables stay: `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `PULSE_SERVER` over the remote desktop, `XDG_CONFIG_HOME`, `XDG_CURRENT_DESKTOP`, `QT_QPA_PLATFORM`, `GDK_BACKEND`, the language and the keyboard's.
 
-The program starts in the directory it was started from when that is in the home, `/data`, `/tmp`, `/mnt`, `/media` or `/run/user`, and in the home otherwise.
+The program starts in the directory it was started from, in which a terminal program's arguments name their files, wherever the file system has the system's directory there: in the home, `/data`, `/tmp`, `/nix` or `/run`, among others. At `/`, and under `/etc` and the root's own directories, which hold the root's files in place of the system's, it starts in the home, and says so on stderr but at `/`.
 
 ## Limits
 

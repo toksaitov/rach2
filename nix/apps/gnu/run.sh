@@ -108,11 +108,22 @@ else
     zone=
 fi
 
-# The directory the program starts in, where the file system has it.
-case $PWD/ in
-    /home/* | /data/* | /tmp/* | /mnt/* | /media/* | /run/user/*) args+=(--chdir "$PWD") ;;
-    *) args+=(--chdir "${HOME:-/}") ;;
+# The directory the program starts in: the one it was started from, in which
+# a terminal program's arguments name their files, wherever the file system
+# has the system's directory; the home at / and under the root's own
+# directories and /etc, which hold other files than the system's.
+top=${PWD#/}
+top=${top%%/*}
+start=${HOME:-/}
+case " etc$own" in
+    *" $top "*)
+        echo "rach2-gnu: $PWD: the GNU root's files in the program's file system; starting in $start" >&2
+        ;;
+    *)
+        [ -z "$top" ] || [ ! -d "/$top" ] || [ -L "/$top" ] || start=$PWD
+        ;;
 esac
+args+=(--chdir "$start")
 
 names=()
 while IFS= read -r -d '' entry; do
