@@ -1,0 +1,86 @@
+--- a/rach2/sys/mm/swap.c
++++ b/rach2/sys/mm/swap.c
+@@ -107,6 +107,9 @@
+ static uint64_t _cached, _pswpin, _pswpout, _write_errors, _read_errors;
+ static uint32_t _writing;  /* frames the writer is writing */
+ static uint32_t _progress; /* runs the writer wrote and passes that freed a frame */
++/* The writer's time over the last 5 s, for the trace line. */
++static uint64_t tr_io, tr_enc, tr_pass, tr_brk, tr_idle, tr_runs, tr_pages, tr_passes, tr_span;
++static uint32_t tr_start;
+ 
+ pte_t swap_pte(swap_slot_t s)
+ {
+@@ -995,6 +998,7 @@
+     uint64_t lba = swap_area_lba(a, SWAP_PAGE_OF(jobs[0].slot));
+     uint32_t i, k = 0, flags;
+     int rc;
++    uint32_t t0 = timer_now_us(), t1;
+ 
+     for (i = 0; i < span; i++) {
+         uint8_t *dst = _buffer + (size_t)i * PAGE_SIZE;
+@@ -1014,9 +1018,15 @@
+         kunmap_cpu(src, flags);
+         k++;
+     }
++    t1 = timer_now_us();
++    tr_enc += t1 - t0;
+     rc = lba ? block_request_flags(a->dev, 1, lba, span * (PAGE_SIZE / BLOCK_SECTOR_SIZE), _buffer,
+                                    BLOCK_REQ_VOLATILE)
+              : -EIO;
++    tr_io += timer_now_us() - t1;
++    tr_runs++;
++    tr_pages += n;
++    tr_span += span;
+     for (i = 0; i < n; i++) {
+         jobs[i].status = rc;
+     }
+@@ -1348,8 +1358,34 @@
+         sched_mb();
+         psi_memstall_enter(&pflags);
+         (void)bkl_mem_scope(BKL_MEM_SWAP, "writer");
+-        while (writer_pass() > 0) {
++        for (;;) {
++            uint32_t a = timer_now_us(), b;
++            int more;
++
++            if (tr_start == 0) {
++                tr_start = a;
++            }
++            more = writer_pass() > 0;
++            b = timer_now_us();
++            tr_pass += b - a;
++            tr_passes++;
++            if (!more) {
++                break;
++            }
+             bkl_mem_break();
++            tr_brk += timer_now_us() - b;
++            if (timer_now_us() - tr_start >= 5000000u) {
++                klog(KLOG_INFO, "swap",
++                     "trace: passes %lu runs %lu pages %lu span %lu pass %lu enc %lu io %lu "
++                     "brk %lu idle %lu ms",
++                     (unsigned long)tr_passes, (unsigned long)tr_runs, (unsigned long)tr_pages,
++                     (unsigned long)tr_span, (unsigned long)(tr_pass / 1000u),
++                     (unsigned long)(tr_enc / 1000u), (unsigned long)(tr_io / 1000u),
++                     (unsigned long)(tr_brk / 1000u), (unsigned long)(tr_idle / 1000u));
++                tr_passes = tr_runs = tr_pages = tr_pass = tr_enc = tr_io = tr_brk = tr_idle = 0;
++                tr_span = 0;
++                tr_start = timer_now_us();
++            }
+         }
+         (void)bkl_mem_scope(BKL_MEM_SWAP, NULL);
+         psi_memstall_leave(&pflags);
+@@ -1357,7 +1393,12 @@
+         sched_mb();
+         deadline = tick_count() + TICK_HZ;
+         current_proc->wakeup_tick = deadline;
+-        (void)wq_wait_event_idle(&_writer_wq, writer_due, &deadline);
++        {
++            uint32_t a = timer_now_us();
++
++            (void)wq_wait_event_idle(&_writer_wq, writer_due, &deadline);
++            tr_idle += timer_now_us() - a;
++        }
+         current_proc->wakeup_tick = 0;
+     }
+ }
