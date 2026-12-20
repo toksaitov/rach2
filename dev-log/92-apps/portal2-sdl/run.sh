@@ -52,9 +52,11 @@
 # files of the account's own Steam directories and ~/.config/xfce4 changed
 # during the run, which the run cannot have written. The run stops at once
 # when a logind session of ACCOUNT appears that was not there at its start, or
-# a Steam of the account runs outside the run's desktop, and when less than
-# 1 GiB is free under /var/tmp. It leaves no process, mount or file of its own
-# behind.
+# a Steam of the account runs that is not the run's, and when less than 1 GiB
+# is free under /var/tmp. A process is the run's when it has the desktop's
+# runtime directory, since Steam starts each game in a scope of the account's
+# systemd, outside the desktop's control group. The run leaves no process,
+# scope, mount or file of its own behind.
 #
 # The status is 0 when the game ran for the whole watch with no fault of the
 # kernel's for it, 1 when it did not, 2 for a wrong usage and 3 when the run
@@ -64,6 +66,7 @@ PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH
 work=''
 run=''
 scratch=''
+rt=''
 
 fail()
 {
@@ -83,6 +86,7 @@ cleanup()
         done
         kill "$run" 2> /dev/null
         wait "$run" 2> /dev/null
+        strays
     fi
     [ -z "$work" ] || rm -rf "$work"
     # Outside the run's mount namespace, where the scratch holds no mount.
@@ -93,20 +97,43 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# outside PID: true when the process PID runs with a control group, cg, that
-# is not the run desktop's.
-outside()
+# ours PID: true when the process PID has the run desktop's runtime
+# directory, rt, which desktop.sh names in OUT/desktop/env while it runs.
+ours()
 {
-    cg=$(cat "/proc/$1/cgroup" 2> /dev/null)
-    case $cg in
-        '' | *"::/rach2-desktop-$run" | *"::/rach2-desktop-$run/"*) return 1 ;;
-    esac
+    [ -n "$rt" ] || rt=$(sed -n 's/.*XDG_RUNTIME_DIR=\([^ ]*\).*/\1/p' "$out/desktop/env" 2> /dev/null)
+    [ -n "$rt" ] && tr '\0' '\n' < "/proc/$1/environ" 2> /dev/null | grep -qxF "XDG_RUNTIME_DIR=$rt"
+}
+
+# strays: end the processes of each of the account's app-steam scopes that
+# holds one of the run's.
+# shellcheck disable=SC2013 # cgroup.procs holds one number a line
+strays()
+{
+    [ -n "$rt" ] || return 0
+    for s in /sys/fs/cgroup/user.slice/user-"$uid".slice/user@"$uid".service/app.slice/app-steam-*.scope; do
+        mine=''
+        for p in $(cat "$s/cgroup.procs" 2> /dev/null); do
+            ! ours "$p" || mine=$p
+        done
+        [ -n "$mine" ] || continue
+        echo "run: ending ${s##*/}, which holds $mine" >&2
+        for sig in TERM KILL; do
+            for p in $(cat "$s/cgroup.procs" 2> /dev/null); do
+                kill -s "$sig" "$p" 2> /dev/null
+            done
+            i=0
+            while [ -n "$(cat "$s/cgroup.procs" 2> /dev/null)" ] && [ $i -lt 15 ]; do
+                i=$((i + 1))
+                sleep 1
+            done
+        done
+    done
 }
 
 # guard: exit 3 when a session of the account appears that was not there at
-# the start, or a Steam of the account runs outside the run's desktop, whose
-# control group is /rach2-desktop-PID; exit 1 when less than 1 GiB is free
-# for the copies.
+# the start, or a Steam of the account runs that is not the run's; exit 1 when
+# less than 1 GiB is free for the copies.
 guard()
 {
     now=$(loginctl list-sessions --no-legend | awk -v u="$uid" '$2 == u { print $1 }' | sort)
@@ -115,13 +142,13 @@ guard()
         echo "run: a new session of $account: $new; stopping" >&2
         exit 3
     fi
-    # A process that is ending may show no group, so a stranger counts only
-    # when it is still outside a second later.
+    # A process that is ending may show no environment, so a stranger counts
+    # only when it still runs a second later.
     for p in $(pgrep -u "$uid" -f "$steam_dir/(ubuntu12_|steamrt64/)"); do
-        outside "$p" || continue
+        ours "$p" && continue
         sleep 1
-        outside "$p" || continue
-        echo "run: a Steam of $account runs outside the run, as $p in $cg:" \
+        ! ours "$p" && [ -n "$(tr -d '\0' < "/proc/$p/environ" 2> /dev/null)" ] || continue
+        echo "run: a Steam of $account that is not the run's runs as $p:" \
             "$(tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | cut -c1-200); stopping" >&2
         exit 3
     done
@@ -311,6 +338,7 @@ fi
 touch "$out/desktop/stop"
 wait "$run"
 run=''
+strays
 journalctl --since "$since" --no-pager -o short-precise > "$out/journal.log" 2>&1
 if [ -n "$pid" ] && grep -q "vm: fault: killing pid $pid:" "$out/journal.log"; then
     result="$result; the kernel killed it"
