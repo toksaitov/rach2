@@ -16,12 +16,13 @@
 # for.
 #
 # It waits up to WAIT seconds for a toplevel that was not there before, one
-# whose title or application id matches the extended expression TITLE when
-# that is given, then SETTLE seconds more while the program draws, prints
-# the new toplevels, writes the screen to MENU_OUT/NAME.png, with the
-# program's output in MENU_OUT/NAME.log, asks each new toplevel to close, and stops
-# the program's unit. It prints `start: NAME: window after N s` or `start:
-# NAME: no window: ...`, and exits 0 when a window came, 1 otherwise.
+# whose title and application id, separated by a tab, match the extended
+# expression TITLE when that is given, then SETTLE seconds more while the
+# program draws, prints the new toplevels, writes the screen to
+# MENU_OUT/NAME.png, with the program's output in MENU_OUT/NAME.log, asks
+# each new toplevel to close, and stops the program's unit. It prints
+# `start: NAME: window after N s` or `start: NAME: no window: ...`, and exits
+# 0 when a window came, 1 otherwise.
 
 set -u
 
