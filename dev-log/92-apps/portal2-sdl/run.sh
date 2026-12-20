@@ -48,16 +48,18 @@
 # OUT gets `env`, the variables Steam got; `desktop/`, desktop.sh's output with
 # `shot-N.png`, a picture every 15 s of the game's first 120 s; `steam.log`,
 # what Steam's console log gained, with the game's `SDL video target`;
-# `steam-logs/`, the logs Steam wrote in the run, which hold the account's name
-# and number and stay on the machine; `journal.log`; `game.txt`, how the watch
-# ended; `home.txt`, the files of the account's own Steam directories and
-# ~/.config/xfce4 changed during the run, which the run cannot have written. The
-# run stops at once when a logind session of ACCOUNT appears that was not there
-# at its start, or a Steam of the account runs that is not the run's, and when
-# less than 1 GiB is free under /var/tmp. A process is the run's when it or a
-# parent is in the desktop's control group or has its runtime directory, since
-# Steam starts each game in a scope of the account's systemd, outside that
-# group. The run leaves no process, scope, mount or file of its own behind.
+# `strace.txt`, the trace of the game's script and the game from when the script
+# or the game appears; `steam-logs/`, the logs Steam wrote in the run, which
+# hold the account's name and number and stay on the machine; `journal.log`;
+# `game.txt`, how the watch ended; `home.txt`, the files of the account's own
+# Steam directories and ~/.config/xfce4 changed during the run, which the run
+# cannot have written. The run stops at once when a logind session of ACCOUNT
+# appears that was not there at its start, or a Steam of the account runs that
+# is not the run's, and when less than 1 GiB is free under /var/tmp. A process
+# is the run's when it or a parent is in the desktop's control group or has its
+# runtime directory, since Steam starts each game in a scope of the account's
+# systemd, outside that group. The run leaves no process, scope, mount or file
+# of its own behind.
 #
 # The status is 0 when the game ran for the whole watch with no fault of the
 # kernel's for it, 1 when it did not, 2 for a wrong usage and 3 when the run
@@ -68,6 +70,7 @@ work=''
 run=''
 scratch=''
 rt=''
+tracer=''
 
 fail()
 {
@@ -80,6 +83,8 @@ cleanup()
 {
     if [ -n "$run" ]; then
         [ ! -d "$out/desktop" ] || touch "$out/desktop/stop"
+kill "$tracer" 2> /dev/null
+tracer=''
         i=0
         while kill -0 "$run" 2> /dev/null && [ "$i" -lt 120 ]; do
             i=$((i + 1))
@@ -89,6 +94,7 @@ cleanup()
         wait "$run" 2> /dev/null
         strays
     fi
+    [ -z "$tracer" ] || kill "$tracer" 2> /dev/null
     [ -z "$work" ] || rm -rf "$work"
     # Outside the run's mount namespace, where the scratch holds no mount.
     [ -z "$scratch" ] || rm -rf --one-file-system "$scratch"
@@ -112,7 +118,7 @@ ours()
         case $(cat "/proc/$_p/cgroup" 2> /dev/null) in
             *"::/rach2-desktop-$run" | *"::/rach2-desktop-$run/"*) return 0 ;;
         esac
-        [ -z "$rt" ] || ! tr '\0' '\n' < "/proc/$_p/environ" 2> /dev/null |
+        [ -z "$rt" ] || ! tr '\0' '\n' 2> /dev/null < "/proc/$_p/environ" |
             grep -qxF "XDG_RUNTIME_DIR=$rt" || return 0
         _p=$(awk '/^PPid:/ { print $2 }' "/proc/$_p/status" 2> /dev/null)
         _n=$((_n + 1))
@@ -162,7 +168,7 @@ guard()
     for p in $(pgrep -u "$uid" -f "$steam_dir/(ubuntu12_|steamrt64/)"); do
         ours "$p" && continue
         sleep 1
-        ! ours "$p" && [ -n "$(tr -d '\0' < "/proc/$p/environ" 2> /dev/null)" ] || continue
+        ! ours "$p" && [ -n "$(tr -d '\0' 2> /dev/null < "/proc/$p/environ")" ] || continue
         echo "run: a Steam of $account that is not the run's runs as $p:" \
             "$(tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | cut -c1-200); stopping" >&2
         exit 3
@@ -316,6 +322,17 @@ since=$(date '+%Y-%m-%d %H:%M:%S')
 sh "$desktop" "$account" "$out/desktop" 900 sh "$work/acct/program" > "$out/desktop.log" 2>&1 &
 run=$!
 
+# The trace of the game from its script on, the first of them to appear,
+# which shows how the game ends when no signal ends it.
+(
+    while kill -0 "$run" 2> /dev/null; do
+        p=$(pgrep -o -u "$uid" -f "^([^ ]*/)?(ba)?sh [^ ]*/common/Portal 2/portal2\.sh|/common/Portal 2/portal2_linux")
+        [ -z "$p" ] || exec strace -f -tt -s 128 -o "$out/strace.txt" -p "$p" 2> "$out/strace.err"
+        sleep 0.1
+    done
+) &
+tracer=$!
+
 pid=''
 i=0
 until pid=$(pgrep -o -u "$uid" -f "$game"); do
@@ -351,6 +368,8 @@ if [ -n "$pid" ]; then
     done
 fi
 touch "$out/desktop/stop"
+kill "$tracer" 2> /dev/null
+tracer=''
 wait "$run"
 run=''
 strays
