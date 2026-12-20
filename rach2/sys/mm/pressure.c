@@ -254,9 +254,9 @@ static struct mem_low_state *low_state(void)
     return current_proc ? &current_proc->reclaim_low : &boot_low;
 }
 
-/* The file cache's refaults of the working set as kswapd last read them
+/* The working set read back as kswapd and as direct reclaim last read it
  * (`reclaim_churn`). */
-static uint64_t kswapd_refaults;
+static uint64_t kswapd_refaults, direct_refaults;
 
 /* The records of reclaim logged in the window that began at `log_start`,
  * and those held back since: at most 10 in 5 seconds, as kheap limits its
@@ -1642,23 +1642,29 @@ static void balance_kill(int reason)
 
 /**
  * Reclaim RECLAIM_BATCH frames for a process that needs memory, as Linux's
- * direct reclaim asks for SWAP_CLUSTER_MAX, and say whether to choose a
- * victim. A reclaim makes progress when it gave back a frame, as Linux's
- * did_some_progress; one without waits a tick for kswapd. After
- * RECLAIM_RETRIES reclaims in a row without progress, by any process, over
- * at least OOM_STALL_TICKS, with the count still below the min watermark,
- * it returns 1, as Linux's should_reclaim_retry gives up after
- * MAX_RECLAIM_RETRIES loops without progress and the allocator calls the
- * OOM killer. A short burst, which reclaim keeps up with, never does.
- * Past DIRECT_MOST reclaimers the caller only waits for kswapd, which
- * counts neither way. While kswapd's last turn did not fail, it returns 0
- * too: a direct reclaim looks at a few entries at the tail alone, where
- * Linux's looks at whole lists before it counts no progress, and kswapd's
- * turn looks at them for it (`reclaim_to`).
+ * direct reclaim asks for SWAP_CLUSTER_MAX, and say whether to choose a victim.
+ * A reclaim makes progress when it gave back more frames than the working set
+ * read back since the last direct reclaim (`reclaim_churn`), as kswapd's turn
+ * is judged: Linux's did_some_progress counts any frame, but reclaim that only
+ * churns the working set keeps no program running, and Linux's MGLRU ends it
+ * with the OOM killer when the working set of lru_gen_min_ttl cannot be kept.
+ * With swap full, case 3's guest freed file pages that came straight back,
+ * 71,566 in three rounds, and answered no SSH probe for up to 24 s before each
+ * runaway's kill. One without waits a tick for kswapd. After RECLAIM_RETRIES
+ * reclaims in a row without progress, by any process, over at least
+ * OOM_STALL_TICKS, with the count still below the min watermark, it returns 1,
+ * as Linux's should_reclaim_retry gives up after MAX_RECLAIM_RETRIES loops
+ * without progress and the allocator calls the OOM killer. A short burst, which
+ * reclaim keeps up with, never does. Past DIRECT_MOST reclaimers the caller
+ * only waits for kswapd, which counts neither way. While kswapd's last turn did
+ * not fail, it returns 0 too: a direct reclaim looks at a few entries at the
+ * tail alone, where Linux's looks at whole lists before it counts no progress,
+ * and kswapd's turn looks at them for it (`reclaim_to`).
  */
 static int direct_reclaim(void)
 {
     uint32_t got;
+    uint64_t churn;
     int taken = !bkl_held();
 
     if (taken) {
@@ -1674,10 +1680,11 @@ static int direct_reclaim(void)
     direct_active++;
     got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
     direct_active--;
+    churn = reclaim_churn(&direct_refaults);
     if (taken) {
         bkl_exit();
     }
-    if (got != 0 || frame_free_count() >= wmark_min) {
+    if (got > churn || frame_free_count() >= wmark_min) {
         direct_failures = 0;
         return 0;
     }
