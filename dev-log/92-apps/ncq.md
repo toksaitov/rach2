@@ -68,9 +68,32 @@ With the Lenovo's 16 GiB and 16 GiB of swap, each kernel on a fresh boot, `accep
 
 **The suites on an AHCI disk**, the ext2 ones and the driver's own, `ARCH='i686 x86_64' tests/run grow large bootorder metal installer-repair diskpolicy queue stress-ahci disk-q35 parts bus fatwrite` under TCG: all 24 passed. save-update, which needs the GNU root's Wine, and assign, a suite of VFIO, did not run.
 
+## At the milestone head, at the Lenovo's rate
+
+Task 6674 found the cause of the early kills that task 6669's soak met in case 2 with queued commands: task 6668's slow ticks, not the driver ([first-pass.md](first-pass.md)). The task was then proved again on 20 and 21 December from 23:10 (UTC+6), merged into the milestone head 6b767654d as cb49e43e5, whose x86-64 kernel's SHA-256 is 35d8f4ac885b, and, for the last boot, into the head addbb7455 as 9d182d560, whose kernel's is 72f8d2105220, which adds task 6676's ranking of the reserve.
+
+**The data-safety cases** at cb49e43e5, `ARCH='i686 x86_64' tests/run ahcisafe` under TCG: abort, stall, reset and cut passed on both. `check.py --keep abort` on x86-64 logged `NCQ, 8 commands at once` and `queued commands failed: status 0x40000000, no log; the port was reset, and 1 failed`, with 1,088 commands queued, 262 beside others, at most 5 at once and 1 queued error.
+
+**The memory list's cases 2 and 3** in [`stall-runaway/ahci.sh`](stall-runaway/ahci.sh)'s guest, its disk's writes held to 60 MB/s, near the Lenovo's 58 MB/s, by [`stall-runaway/soak.sh`](stall-runaway/soak.sh), each boot fresh, with `ahci: port 0: NCQ, 8 commands at once`. The columns give the case's kill, ping's longest gap and the SSH probes, those failed and the longest.
+
+| Kernel, boot | Case 2: the stall load's kill; the load that makes progress | Ping | SSH | Case 3: each round's kill, s after it began | Ping | SSH |
+|---|---|---|---|---|---|---|
+| cb49e43e5, 1 | its worker 21.6 s after the touches began, PASS; no death | 0.71 s | 121, 1, 24.18 s | the runaway alone: no progress 321.4, out of memory 308.5, no progress 335.3, each with 16.6 GB swapped | 1.63 s | 458, 4, 11.52 s |
+| cb49e43e5, 2 | its worker 46.1 s after, FAIL on the case's 40 s; no death | 0.52 s | 138, 2, 19.96 s | | | |
+| cb49e43e5, 3 | its worker 46.1 s after, FAIL on the case's 40 s; no death | 0.94 s | 148, 2, 10.13 s | | | |
+| cb49e43e5, `rach2.noncq` | no kill, FAIL; no death; the stall load's least touches in 5 s 615 | | | | | |
+| 9d182d560 | its worker 36.5 s after, PASS; no death | 0.60 s | 134, 0, 24.10 s | the runaway alone: stall 326.5, 315.1, 314.7, each with 16.6 GB swapped | 0.59 s | 447, 4, 22.42 s |
+
+* No kill took a wrong process. In case 2 the stall rule ended a worker of the stall load each time with queued commands, and none of the load that makes progress died; in case 3 it ended the runaway alone in every round, and each round filled swap, where task 6669's soak with queued commands ended its rounds by stall at 1.0 to 1.9 GiB.
+* The two late kills of case 2 are the stall rule's test of progress (`stall_progress`, pressure.c) at this disk's rate. From the touches on, its window held about 131,000 pages sent to swap against 3,300 to 7,500 of the working set read back, a ratio of about 36 falling to 16; each reading of 16 or more starts the rule's 20 s again, so its time began 27 and 26 s after the touches, when the ratio fell under 16, and the kill came 20 s later. With one command at a time the same window read 10.7 to 134.1 and the rule killed nothing, as at the head c342dc620 in task 6673's soak; with queued commands before this head, task 6673's soak killed 48.7 and 75.7 s after the touches.
+* Case 3's failed SSH probes fell in the last 22 s of rounds 1 and 3 at cb49e43e5, and of rounds 2 and 3 at 9d182d560, as swap filled, and once 133 s into round 3 at cb49e43e5: the stops through case 3's fill that task 6665 owns.
+* No guest logged a queued-command failure, an overdue request, a quarantine, a soft lockup or a BUG.
+
+The records are in /var/tmp/6663 on the testing host: c23-1, c2-2 and c2-3 for cb49e43e5, c2-noncq for its control and h2-c23 for 9d182d560, each with the run's files, `rule.log`, `serial.log` and `bkl-long.log`.
+
 ## The step on the Lenovo
 
-The step, a boot of the task's kernel and one round of case 3, is written on #6663 for the manager's go. It reads the round's time against 224.7 to 283.6 s, the pool's answers in 5 s against 11,906, and `/proc/disk`'s queued counters, with no queued error, overdue request or quarantine.
+The step, a boot of the task's kernel and one round of case 3, is written on #6663. It reads the round's time against 224.7 to 283.6 s, the pool's answers in 5 s against 11,906, and `/proc/disk`'s queued counters, with no queued error, overdue request or quarantine. The change reaches the Lenovo with a later update, after its trial there.
 
 ## Left
 
