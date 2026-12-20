@@ -1919,20 +1919,24 @@ $(IMAGES_DIR)/mempressure-test.krffs: krffs/manifests/memory-pressure.manifest \
     $(ARCH_BUILD)/utils/sbin/test/memory-pressure | preflight krffs
 	$(MKIMAGE) krffs/manifests/memory-pressure.manifest $@ 8 1024
 
-# An ordinary kernel cannot write a raw partition. Write the swap partition's
-# version 1 header, last page 32767, and signature at the host's image
-# preparation, as for stall-load-swap.disk.
+# Each swap is 256 MiB, the guest's memory, as the LENOVO's swap is its
+# memory: a smaller one is over 90% used before the load exceeds memory and
+# swap, and the kernel's rule of swap nearly full ends a worker. The ext2
+# partition of 288 MiB holds the file case's swap file. An ordinary kernel
+# cannot write a raw partition, so the host writes the swap partition's
+# version 1 header, last page 65535, and signature, as for
+# stall-load-swap.disk.
 $(IMAGES_DIR)/mempressure-swap.disk: $(MKMBR) tests/system/suites.mk
 	@mkdir -p $(@D)
 	@set -e; tmp=$@.tmp; trap 'rm -f "$$tmp"' EXIT INT TERM; \
-	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=273; \
-	    $(MKMBR) --lba "$$tmp" 2048:294912:83 296960:262144:82; \
+	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=545; \
+	    $(MKMBR) --lba "$$tmp" 2048:589824:83 591872:524288:82; \
 	    . tools/setup/e2fsprogs_path.sh; \
 	    E2FSPROGS_FAKE_TIME=1 mke2fs -q -F -t ext2 -b 4096 -I 128 \
-	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 36864; \
-	    printf '\001\000\000\000\377\177\000\000' | \
-	        dd of="$$tmp" bs=1 seek=152044544 conv=notrunc 2>/dev/null; \
-	    printf SWAPSPACE2 | dd of="$$tmp" bs=1 seek=152047606 conv=notrunc 2>/dev/null; \
+	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 73728; \
+	    printf '\001\000\000\000\377\377\000\000' | \
+	        dd of="$$tmp" bs=1 seek=303039488 conv=notrunc 2>/dev/null; \
+	    printf SWAPSPACE2 | dd of="$$tmp" bs=1 seek=303042550 conv=notrunc 2>/dev/null; \
 	    mv "$$tmp" $@
 
 # `tests/run stall`: the load that stalled the Lenovo, six programs that map
@@ -1962,18 +1966,22 @@ $(IMAGES_DIR)/stall-load.disk: $(MKMBR)
 	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 524032; \
 	    mv "$$tmp" $@
 
-# The swap cases extend the same data disk by a 128 MiB swap partition.
-# An ordinary kernel cannot write a raw partition. Write the version 1
-# header, last page 32767, and signature at the host's image preparation.
+# The swap cases extend the same data disk by a 1 GiB swap partition, the
+# guest's memory, as the LENOVO's swap is its memory. With less swap than the
+# workers' heaps the holder's pages never reach it, and the kernel's rule of
+# swap nearly full, which chooses among the processes holding a twentieth of
+# swap, ends a worker in its place. An ordinary kernel cannot write a raw
+# partition. Write the version 1 header, last page 262143, and signature at
+# the host's image preparation.
 $(IMAGES_DIR)/stall-load-swap.disk: $(MKMBR) tests/system/suites.mk
 	@mkdir -p $(@D)
 	@set -e; tmp=$@.tmp; trap 'rm -f "$$tmp"' EXIT INT TERM; \
-	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=2176; \
-	    $(MKMBR) --lba "$$tmp" 2048:4192256:83 4194304:262144:82; \
+	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=3072; \
+	    $(MKMBR) --lba "$$tmp" 2048:4192256:83 4194304:2097152:82; \
 	    . tools/setup/e2fsprogs_path.sh; \
 	    E2FSPROGS_FAKE_TIME=1 mke2fs -q -F -t ext2 -b 4096 -I 128 \
 	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 524032; \
-	    printf '\001\000\000\000\377\177\000\000' | \
+	    printf '\001\000\000\000\377\377\003\000' | \
 	        dd of="$$tmp" bs=1 seek=2147484672 conv=notrunc 2>/dev/null; \
 	    printf SWAPSPACE2 | dd of="$$tmp" bs=1 seek=2147487734 conv=notrunc 2>/dev/null; \
 	    mv "$$tmp" $@

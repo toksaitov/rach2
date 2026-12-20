@@ -44,7 +44,7 @@ case "$mode" in
         echo N > /sys/module/zswap/parameters/enabled
         busybox mount -t ext2 /dev/disk0p1 /swapdata
         mounted=yes
-        busybox dd if=/dev/zero of=/swapdata/swap bs=1048576 count=128
+        busybox dd if=/dev/zero of=/swapdata/swap bs=1048576 count=256
         busybox chmod 600 /swapdata/swap
         busybox sync
         busybox mkswap /swapdata/swap
