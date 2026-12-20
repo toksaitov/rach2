@@ -256,7 +256,8 @@ static void space(int gfd, unsigned long regions, int ready, int go)
     write(ready, (const char *)&c, 1);
     while (read(go, (char *)&c, 1) > 0) {
     }
-    _exit(sum == 0 ? 0 : 0);
+    (void)sum;
+    _exit(0);
 }
 
 /* Read the file `path` of `len` bytes and count the pages whose first byte
