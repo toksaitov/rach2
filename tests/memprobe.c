@@ -11,10 +11,15 @@
  * wrote it, which is the copy-on-write copy through the kernel's temporary
  * mappings. Then a child executes `memprobe fresh`, which maps 16 MiB and
  * requires every byte zero, since a frame that held the pattern a moment ago
- * must come back clean. Then the mapping is unmapped, and the free memory
- * `/proc/meminfo` reports must not have fallen by more than 256 KiB, the
- * mapping's page tables aside, which stay with the process until it exits,
- * so the frames came back. The mapping and the pattern come first and the
+ * must come back clean. Then the mapping is unmapped, and the available
+ * memory `/proc/meminfo` reports must not have fallen by more than 256 KiB,
+ * the mapping's page tables aside, which stay with the process until it
+ * exits, so the frames came back, and the kernel's records of the pages,
+ * the reverse map's among them, went with them. It is MemAvailable, which
+ * counts the runs the kernel heap keeps mapped for reuse (KReclaimable),
+ * and not MemFree, which falls as the heap keeps the runs the records were
+ * in. A failure prints MemFree, MemAvailable and HeapPages before the
+ * mapping and after the unmap. The mapping and the pattern come first and the
  * fork after, so that the fork's page tables and directory, which the kernel
  * takes from its heap, are taken while the frames below the window are in
  * use. On x86-64 MIB may pass 4096, and a mapping of more memory than lies
@@ -65,8 +70,8 @@
  * The probe executes itself as `/memprobe`, or by the absolute path it was
  * started by (probe_args.h), as a native run starts it from its workspace.
  * Given `machine=native` as well, `memprobe MIB` leaves out the fall of the
- * free memory after the unmap, since on a machine that is already up the
- * other processes move it.
+ * available memory after the unmap, since on a machine that is already up
+ * the other processes move it.
  *
  * Prints "MEMPROBE OK" or "MEMPROBE FAIL: reason". Freestanding; direct
  * system calls (probe.h).
@@ -248,13 +253,34 @@ static unsigned long mem_available_kib(void)
     return meminfo_kib("MemAvailable:");
 }
 
-/** Fail unless the free memory has come back after the unmap of `pages`
- * pages to within 256 KiB of `before`, the mapping's page tables
+/* MemFree, MemAvailable and HeapPages before the mapping, for the record
+ * a failed `check_frames_back` prints. */
+static unsigned long free_before, available_before, heap_before;
+
+/** Print a line `MEMPROBE WHEN: MemFree F MemAvailable A HeapPages H`. */
+static void print_memory(const char *when, unsigned long f, unsigned long a, unsigned long h)
+{
+    print("MEMPROBE ");
+    print(when);
+    print(": MemFree ");
+    print_num(f);
+    print(" MemAvailable ");
+    print_num(a);
+    print(" HeapPages ");
+    print_num(h);
+    print("\n");
+}
+
+/** Fail unless the available memory has come back after the unmap of
+ * `pages` pages to within 256 KiB of `before`, the mapping's page tables
  * (TABLE_KIB), which stay with the process, aside; given `machine=native`,
- * whose other processes move the free memory, make no comparison. */
+ * whose other processes move it, make no comparison. A failure prints the
+ * counts before the mapping and now. */
 static void check_frames_back(unsigned long before, unsigned long pages)
 {
-    if (!probe_native() && mem_free_kib() + 256 + TABLE_KIB(pages) < before) {
+    if (!probe_native() && mem_available_kib() + 256 + TABLE_KIB(pages) < before) {
+        print_memory("before", free_before, available_before, heap_before);
+        print_memory("after", mem_free_kib(), mem_available_kib(), meminfo_kib("HeapPages:"));
         fail("the frames did not come back");
     }
 }
@@ -894,10 +920,13 @@ void probe_main(unsigned long *sp)
     }
     len = (unsigned long)mib << 20;
     pages = len / PAGE;
-    before = mem_free_kib();
+    before = mem_available_kib();
     if (before == 0) {
-        fail("MemFree");
+        fail("MemAvailable");
     }
+    free_before = mem_free_kib();
+    available_before = before;
+    heap_before = meminfo_kib("HeapPages:");
     base = mmap_anon(len);
     if (sys_failed((long)base)) {
         fail("the mapping");
