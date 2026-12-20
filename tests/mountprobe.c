@@ -24,7 +24,9 @@
  * name relative to a descriptor or the working directory is walked from
  * that directory though a mount made since covers it (`rows_covered`),
  * /dev/pts among them, and though one comes while the walk is under way,
- * and a walk follows 40 links and no more (`rows_walks`).
+ * and a walk follows 40 links and no more (`rows_walks`); and a file and a
+ * socket of tmpfs that openat2 opened bind through /proc/self/fd onto a file
+ * there, as bubblewrap binds them (`rows_fd_binds`).
  * `mountprobe claim` runs the boot partition's rows alone (`rows_claim`),
  * and `mountprobe reloc` the rows of a bind whose KRFFS source moves while
  * it waits (`rows_reloc`), on disks of their own.
@@ -56,6 +58,8 @@
 #define O_CLOEXEC   02000000
 #define O_NONBLOCK  04000
 #define O_DIRECTORY 0200000
+#define O_NOFOLLOW  0400000
+#define O_PATH      010000000
 #define AT_FDCWD    (-100)
 #define F_DUPFD     0
 #define S_IFIFO     0010000
@@ -83,6 +87,7 @@
 #define MS_REMOUNT      32
 #define MS_BIND         4096
 #define MS_MOVE         8192
+#define MS_REC          16384
 #define UMOUNT_NOFOLLOW 8
 #define MNT_FORCE       1
 #define MNT_EXPIRE      4
@@ -2901,6 +2906,261 @@ static void rows_walks(void)
     row_undo = 0;
 }
 
+/* openat2(2)'s RESOLVE_ flags, and a Unix socket's family and type. */
+#define RESOLVE_BENEATH       0x08
+#define RESOLVE_IN_ROOT       0x10
+#define RESOLVE_NO_MAGICLINKS 0x02
+#define AF_UNIX               1
+#define SOCK_STREAM           1
+
+/* openat2(2)'s struct open_how, 24 bytes in both ABIs. */
+struct open_how {
+    unsigned long long flags;
+    unsigned long long mode;
+    unsigned long long resolve;
+};
+
+/* A Unix socket's address. */
+struct sockaddr_un {
+    unsigned short family;
+    char path[108];
+};
+
+static int fdb_dir = -1;    /* the directory's descriptor of the bind rows, or -1 */
+static int fdb_src = -1;    /* a row's source, or -1 */
+static int fdb_dst = -1;    /* a row's target, or -1 */
+static int fdb_listen = -1; /* the listening socket, or -1 */
+static int fdb_client = -1; /* the socket that connects through the bind, or -1 */
+static int fdb_bound;       /* whether the target is bound */
+
+/** Close `*fd` when it is open, and mark it closed. */
+static void close_kept(int *fd)
+{
+    if (*fd >= 0) {
+        syscall1(SYS_CLOSE, *fd);
+    }
+    *fd = -1;
+}
+
+/** Undo what the bind rows made, for `fail`: the bind, the descriptors,
+ * the sockets, the files and the tmpfs. */
+static void fd_binds_undo(void)
+{
+    if (fdb_bound) {
+        syscall2(SYS_UMOUNT2, (long)abs_mnt("/t"), MNT_DETACH);
+    }
+    fdb_bound = 0;
+    close_kept(&fdb_client);
+    close_kept(&fdb_listen);
+    close_kept(&fdb_dst);
+    close_kept(&fdb_src);
+    close_kept(&fdb_dir);
+    syscall1(SYS_UNLINK, (long)abs_mnt("/s"));
+    syscall1(SYS_UNLINK, (long)abs_mnt("/t"));
+    syscall1(SYS_UNLINK, (long)abs_mnt("/x"));
+    syscall2(SYS_UMOUNT2, (long)abs_mnt(""), MNT_DETACH);
+}
+
+/** `name` relative to the bind rows' directory, opened by openat2(2) with
+ * `flags` and `resolve`: the descriptor, or a negated errno. */
+static long fdb_openat2(const char *name, long flags, long resolve)
+{
+    struct open_how how;
+
+    how.flags = (unsigned long long)flags;
+    how.mode = 0;
+    how.resolve = (unsigned long long)resolve;
+    return syscall4(SYS_OPENAT2, fdb_dir, (long)name, (long)&how, (long)sizeof(how));
+}
+
+/** "/proc/self/fd/" and the number `fd`, in `out` of 32 bytes. */
+static const char *self_fd(char *out, int fd)
+{
+    char digits[12];
+    int i = 0, k = 0;
+
+    do {
+        digits[i++] = (char)('0' + fd % 10);
+        fd /= 10;
+    } while (fd > 0);
+    join3(out, 32, "/proc/self/fd/", "", "");
+    k = (int)strlen(out);
+    while (i > 0) {
+        out[k++] = digits[--i];
+    }
+    out[k] = '\0';
+    return out;
+}
+
+/**
+ * A new Unix stream socket given to `call`, SC_BIND or SC_CONNECT, with the
+ * address of the path `path`. The socket, which the caller closes, or a
+ * negated errno, with the socket closed when the call failed.
+ */
+static long unix_socket(int call, const char *path)
+{
+    struct sockaddr_un a;
+    unsigned long args[3];
+    long fd, rc;
+    int i;
+
+    a.family = AF_UNIX;
+    for (i = 0; i < (int)sizeof(a.path); i++) {
+        a.path[i] = '\0';
+    }
+    for (i = 0; path[i] != '\0' && i < (int)sizeof(a.path) - 1; i++) {
+        a.path[i] = path[i];
+    }
+    args[0] = AF_UNIX;
+    args[1] = SOCK_STREAM;
+    args[2] = 0;
+    fd = sock_call(SC_SOCKET, args);
+    if (fd < 0) {
+        return fd;
+    }
+    args[0] = (unsigned long)fd;
+    args[1] = (unsigned long)&a;
+    args[2] = sizeof(a);
+    rc = sock_call(call, args);
+    if (rc != 0) {
+        syscall1(SYS_CLOSE, fd);
+        return rc;
+    }
+    return fd;
+}
+
+/**
+ * Bind the source `fdb_src` over t through both descriptors' links of
+ * /proc/self/fd, as bubblewrap's `bind_mount_fd` names them, with t opened
+ * by openat(2) O_PATH and O_NOFOLLOW from the rows' directory, as
+ * bubblewrap opens its target; fail `why` when the mount fails.
+ */
+static void fd_bind(const char *why)
+{
+    char from[32], to[32];
+
+    fdb_dst = syscall4(SYS_OPENAT, fdb_dir, (long)"t", O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fdb_dst < 0) {
+        fail("open the target of a bind row O_PATH");
+    }
+    if (syscall5(SYS_MOUNT, (long)self_fd(from, fdb_src), (long)self_fd(to, fdb_dst), 0,
+                 MS_BIND | MS_REC, 0) != 0) {
+        fail(why);
+    }
+    fdb_bound = 1;
+}
+
+/** Take the bind over t away and close the row's descriptors, and fail
+ * unless t holds its own byte again. */
+static void fd_unbind(void)
+{
+    if (syscall2(SYS_UMOUNT2, (long)abs_mnt("/t"), 0) != 0) {
+        fail("the bind over t unmounts");
+    }
+    fdb_bound = 0;
+    close_kept(&fdb_dst);
+    close_kept(&fdb_src);
+    expect_byte(AT_FDCWD, abs_mnt("/t"), 't', "t is its own file once the bind is gone");
+}
+
+/**
+ * A file of tmpfs that openat2(2) opened, O_PATH under RESOLVE_IN_ROOT and
+ * RESOLVE_NO_MAGICLINKS, as bubblewrap opens a bind's source, and then for
+ * reading under RESOLVE_BENEATH, binds through /proc/self/fd onto t, which
+ * then reads the source's byte. Linux binds the descriptor's own file; a
+ * kernel that names a file by its path must still find the path of one that
+ * openat2 opened on a type that keeps no parent for a file.
+ */
+static void fd_bind_file_rows(void)
+{
+    fdb_src = fdb_openat2("s", O_PATH | O_CLOEXEC, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS);
+    if (fdb_src < 0) {
+        fail("openat2 opens s O_PATH under RESOLVE_IN_ROOT");
+    }
+    fd_bind("an O_PATH descriptor of a tmpfs file that openat2 opened binds through "
+            "/proc/self/fd onto a file");
+    expect_byte(AT_FDCWD, abs_mnt("/t"), 's', "t shows s through the bind of s's descriptor");
+    fd_unbind();
+    fdb_src = fdb_openat2("s", O_RDONLY | O_CLOEXEC, RESOLVE_BENEATH);
+    if (fdb_src < 0) {
+        fail("openat2 opens s for reading under RESOLVE_BENEATH");
+    }
+    fd_bind("a descriptor reading a tmpfs file that openat2 opened binds through "
+            "/proc/self/fd onto a file");
+    expect_byte(AT_FDCWD, abs_mnt("/t"), 's', "t shows s through the bind of s's descriptor");
+    fd_unbind();
+}
+
+/**
+ * The listening Unix socket x of tmpfs, opened by openat2(2) O_PATH under
+ * RESOLVE_IN_ROOT, binds through /proc/self/fd onto the file t, as
+ * bubblewrap binds the X server's socket into a sandbox, and a client that
+ * connects to t reaches x's listener, which accepts it.
+ */
+static void fd_bind_socket_row(void)
+{
+    unsigned long args[3];
+    long accepted;
+
+    fdb_listen = (int)unix_socket(SC_BIND, abs_mnt("/x"));
+    args[0] = (unsigned long)fdb_listen;
+    args[1] = 4;
+    if (fdb_listen < 0 || sock_call(SC_LISTEN, args) != 0) {
+        fail("a listening Unix socket x on the tmpfs");
+    }
+    fdb_src = fdb_openat2("x", O_PATH | O_CLOEXEC, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS);
+    if (fdb_src < 0) {
+        fail("openat2 opens the socket x O_PATH under RESOLVE_IN_ROOT");
+    }
+    fd_bind("an O_PATH descriptor of a tmpfs socket that openat2 opened binds through "
+            "/proc/self/fd onto a file");
+    fdb_client = (int)unix_socket(SC_CONNECT, abs_mnt("/t"));
+    if (fdb_client < 0) {
+        fail("a client connects to the socket bound over t");
+    }
+    args[1] = args[2] = 0;
+    accepted = sock_call(SC_ACCEPT, args);
+    if (accepted < 0) {
+        fail("the socket x accepts the client that connected through the bind");
+    }
+    syscall1(SYS_CLOSE, accepted);
+    close_kept(&fdb_client);
+    fd_unbind();
+    close_kept(&fdb_listen);
+}
+
+/**
+ * The rows of a bind through /proc/self/fd of a file and a socket that
+ * openat2 opened on a tmpfs at the mount point (`fd_bind_file_rows`,
+ * `fd_bind_socket_row`), onto the file t there: s holds "s" and t holds
+ * "t". A failure undoes them (`fd_binds_undo`).
+ */
+static void rows_fd_binds(void)
+{
+    if (mount_tmpfs_on(mnt) != 0) {
+        fail("a tmpfs for the bind rows");
+    }
+    row_undo = fd_binds_undo;
+    put_byte(abs_mnt("/s"), 's', "the source file of the bind rows");
+    put_byte(abs_mnt("/t"), 't', "the target file of the bind rows");
+    fdb_dir = syscall3(SYS_OPEN, (long)abs_mnt(""), O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fdb_dir < 0) {
+        fail("open the directory of the bind rows O_PATH");
+    }
+    fd_bind_file_rows();
+    fd_bind_socket_row();
+    close_kept(&fdb_dir);
+    if (syscall1(SYS_UNLINK, (long)abs_mnt("/s")) != 0 ||
+        syscall1(SYS_UNLINK, (long)abs_mnt("/t")) != 0 ||
+        syscall1(SYS_UNLINK, (long)abs_mnt("/x")) != 0) {
+        fail("what the bind rows made is there to remove");
+    }
+    if (syscall2(SYS_UMOUNT2, (long)mnt, 0) != 0) {
+        fail("the tmpfs of the bind rows unmounts");
+    }
+    row_undo = 0;
+}
+
 /*
  * The `reloc` rows: a file of a mounted KRFFS volume moves while a bind of
  * it waits, the source named by a descriptor and by its path, and the bind
@@ -2945,7 +3205,6 @@ static void rows_walks(void)
  * order likely, and the bind's wait is printed for the record.
  */
 
-#define O_PATH       010000000
 #define SIGKILL      9
 #define TRACE_EVENTS 64
 #define TRACE_PATH   "/sys/kernel/debug/vfs/bind_trace"
@@ -3596,6 +3855,7 @@ void probe_main(unsigned long *sp)
     rows_copies();
     rows_covered();
     rows_walks();
+    rows_fd_binds();
     syscall1(SYS_RMDIR, (long)mnt2);
     syscall1(SYS_RMDIR, (long)mnt);
     puts("MOUNTPROBE OK");
