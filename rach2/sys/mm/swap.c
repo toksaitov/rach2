@@ -44,9 +44,19 @@
  * passed. */
 #define RING_SIZE 2048u
 
-/* The pages the writer moves in one request at most, from neighbouring
- * slots: 128 KiB. */
+/* The pool's oldest pages one pass moves back to their slots at most
+ * (`pool_writeback`), and the room the ring keeps for them. */
 #define CLUSTER 32u
+
+/* The slots one request of the writer spans at most, its pages and the
+ * spare slots it crosses between them (`run_gap`): 1 MiB, the most one
+ * AHCI or NVMe request moves (BLOCK_REQ_MAX_SECTORS). The disk's pages of a
+ * load that fills memory lie about every other slot, between the pool's,
+ * and the writer keeps one request in flight, so its rate is the pages a
+ * request carries over the time a request takes: with 32 slots a request
+ * carried about 15 pages and the writer spent 87% of its time waiting for
+ * requests. A device that takes less splits the request (`transfer`). */
+#define RUN_MOST 256u
 
 /* The ring entries one pass of the writer takes. */
 #define BATCH 128u
@@ -87,7 +97,7 @@ static struct ring_entry *_ring;
 static uint32_t _ring_head, _ring_count;
 static int _ring_lost; /* a frame found no room on the ring: look at every frame */
 
-static uint8_t *_buffer; /* CLUSTER pages the writer copies frames into */
+static uint8_t *_buffer; /* RUN_MOST pages the writer copies frames into */
 static process_t *_writer;
 static wait_queue_t _writer_wq;   /* the writer waits for work */
 static wait_queue_t _read_wq;     /* a fault waits for a read of its slot */
@@ -1139,7 +1149,7 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
         span = 1;
         for (run = 1; i + run < disk; run++) {
             gap = run_gap(&writes[i + run - 1], &writes[i + run]);
-            if (gap < 0 || span + (uint32_t)gap + 1u > CLUSTER) {
+            if (gap < 0 || span + (uint32_t)gap + 1u > RUN_MOST) {
                 break;
             }
             span += (uint32_t)gap + 1u;
@@ -1390,7 +1400,7 @@ int swap_setup(void)
     }
     _ring =
         kalloc_pages((uint32_t)((RING_SIZE * sizeof(*_ring) + PAGE_SIZE - 1) / PAGE_SIZE), NULL);
-    _buffer = kalloc_pages(CLUSTER, NULL);
+    _buffer = kalloc_pages(RUN_MOST, NULL);
     _buckets =
         kalloc_pages((uint32_t)((buckets * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE), NULL);
     pages = (uint32_t)((frames * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE);
