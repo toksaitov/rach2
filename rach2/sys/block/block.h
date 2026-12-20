@@ -164,6 +164,11 @@ struct block_device {
      * a turn and not yet at their request (request.c). Under the pool's
      * lock. */
     uint32_t pool_waiting, pool_turns;
+    /* `timer_now_us` when the request pool last gave a read on this device,
+     * as the device that answers, which sends a volatile write in shorter
+     * pieces for a while after (request.c, `volatile_most`). Under the
+     * pool's lock. */
+    uint32_t read_us;
     /* What /proc/diskstats reports of the device: the transfers that ended
      * well, their sectors and their milliseconds, each way, and the requests
      * in progress. Counted by `block_request_flags`, on the device asked
@@ -565,7 +570,10 @@ int block_request(block_device_t *device, int write, uint64_t lba, uint32_t coun
  * that must follow the write on the medium. A disk answering by polling, a
  * device that is not write-through and a read ignore it.
  * `BLOCK_REQ_VOLATILE` is `BLOCK_REQ_NOFLUSH` for a write that owes no
- * flush, which a fault-safe disk with `write_cached` honours too.
+ * flush, which a fault-safe disk with `write_cached` honours too; through
+ * the request pool such a write goes in pieces of 128 KiB while its disk
+ * has had a read in the last 100 ms, so that a read waits for one piece
+ * and not for the whole write.
  */
 int block_request_flags(block_device_t *device, int write, uint64_t lba, uint32_t count,
                         void *buffer, uint32_t flags);

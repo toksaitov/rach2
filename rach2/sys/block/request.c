@@ -93,6 +93,12 @@
 #define REQ_DEADLINE_MAX_S    600u
 static uint32_t default_deadline = REQ_DEFAULT_DEADLINE;
 
+/* The sectors of one piece of a volatile write, 128 KiB, and how long after
+ * a read of its disk, in microseconds, the write is sent in such pieces
+ * (`volatile_most`). */
+#define VOLATILE_SHORT 256u
+#define READ_RECENT_US 100000u
+
 /* The pool's lock: the list of live requests and every field the pool
  * keeps on one, the counts and the clock below, the kept buffers, each
  * device's `stalled` and `stats`, and each request's `waiter`. Taken with
@@ -876,6 +882,9 @@ static void req_start(struct block_request *r, block_device_t *device, block_dev
     r->overdue = 0;
     r->taken_us = timer_now_us();
     r->flags = 0;
+    if (!write) {
+        owner->read_us = r->taken_us;
+    }
 }
 
 /** Why a caller waits for room, for the log: no memory with the reserved
@@ -1539,6 +1548,31 @@ static int transfer_caller_sync(block_device_t *device, int write, uint64_t lba,
 }
 
 /**
+ * The most sectors the next request of a write of `req_flags` to `device`
+ * may carry, of `most`: VOLATILE_SHORT for a volatile write while the disk
+ * that answers for `device` has had a read in the last READ_RECENT_US, as
+ * Linux's writeback throttling lowers the depth of background writes while
+ * reads wait (block/blk-wbt.c), and `most` otherwise. A disk that runs one
+ * command at a time, AHCI without queued commands among them, makes a read
+ * wait for the whole write before it: 17 ms for swap's 1 MiB at 60 MB/s,
+ * about 2 ms for 128 KiB. In case 3's guest so throttled, sshd-auth spent
+ * 4.7 s of its 6.4 to 7.3 s waiting for 600 such reads.
+ */
+static uint32_t volatile_most(block_device_t *device, uint32_t req_flags, uint32_t most)
+{
+    block_device_t *owner = block_submitter(device);
+    uint32_t flags, since;
+
+    if (!(req_flags & BLOCK_REQ_VOLATILE) || most <= VOLATILE_SHORT) {
+        return most;
+    }
+    flags = pool_lock();
+    since = timer_now_us() - owner->read_us;
+    pool_unlock(flags);
+    return since < READ_RECENT_US ? VOLATILE_SHORT : most;
+}
+
+/**
  * `block_request_flags` without the counting: choose the path by the
  * device's flags. A device that sleeps its caller and answers in the same
  * call takes no request, since the device under it takes one while it
@@ -1594,7 +1628,8 @@ static int transfer(block_device_t *device, int write, uint64_t lba, uint32_t co
     }
     most = block_max_sectors(device);
     while (count > 0) {
-        uint32_t chunk = count > most ? most : count;
+        uint32_t piece = write ? volatile_most(device, req_flags, most) : most;
+        uint32_t chunk = count > piece ? piece : count;
         int rc = req_run_one(device, write, lba, chunk, bytes, req_flags);
 
         if (rc == -ENOMEM && chunk > BLOCK_REQ_SECTORS) {
