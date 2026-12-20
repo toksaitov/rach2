@@ -276,8 +276,16 @@ def lenovo(name, parent):
 
 
 def main(row):
-    """Run one row and print its success marker."""
-    require(os.getuid() == 1001, "expected the desktop user (uid 1001)")
+    """Run one row and print its success marker.
+
+    The suite's rows run as the GNU guest's desktop user, uid 1001, whose
+    PipeWire `pipewire` reads; `lenovo` runs as any account but root, which
+    native/camera.sh makes for its run.
+    """
+    if row == "lenovo":
+        require(os.getuid() != 0, "expected an account other than root")
+    else:
+        require(os.getuid() == 1001, "expected the desktop user (uid 1001)")
     kind = row if row in ("vtest", "lenovo") else "usb"
     name, parent = find_camera(kind)
     print("camera: device: %s under %s" % (name, parent), flush=True)
