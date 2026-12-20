@@ -261,6 +261,27 @@ let
               runScript = pkgs.writeShellScript "${name}-run" ''
                 exec ${run} ${words} "$@"
               '';
+              # Java names the time zone by the text of the /etc/localtime
+              # link after zoneinfo/, or else by the identical file under
+              # /usr/share/zoneinfo, and takes GMT without either. nixpkgs
+              # links the root's /etc/localtime to /.host-etc/localtime and
+              # gives the root no /usr/share/zoneinfo, so the root gets the
+              # system's link, into the system's /etc/zoneinfo that nixpkgs
+              # links there too. This text runs before nixpkgs' bwrap script
+              # links /etc's entries, and sets two of its arrays: the entries
+              # it leaves out, and the links bwrap makes.
+              extraPreBwrapCmds = ''
+                zone=$(${pkgs.coreutils}/bin/readlink /etc/localtime) || zone=
+                case $zone in
+                    */zoneinfo/?*)
+                        zone=''${zone##*/zoneinfo/}
+                        if [[ -f /etc/zoneinfo/$zone ]]; then
+                            etc_ignored+=(/etc/localtime)
+                            symlinks+=(--symlink "/etc/zoneinfo/$zone" /etc/localtime)
+                        fi
+                        ;;
+                esac
+              '';
             }
             // lib.optionalAttrs (config.opt != { }) {
               extraBwrapArgs = [
