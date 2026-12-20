@@ -3,8 +3,8 @@
 # WAIT is how long the first window may take, SETTLE how long it draws before
 # the picture, NET `net` when the program has the network during its start,
 # TITLE an extended expression for the title and application id, separated
-# by a tab, of the window to wait for, `-` for any, and ENTRY the menu entry's file,
-# or `-` and a command for a program the menu has no entry for.
+# by a tab, of the window to wait for, `-` for any, and ENTRY the menu
+# entry's file, or `-` and a command for a program the menu has no entry for.
 pavucontrol   60   5 -   - org.pulseaudio.pavucontrol.desktop
 mpv           60   5 -   - mpv.desktop
 mousepad      60   5 -   - org.xfce.mousepad.desktop
