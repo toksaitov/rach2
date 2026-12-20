@@ -19,7 +19,11 @@
 # what Steam writes goes to copies in a scratch directory under /var/tmp:
 # Steam's directory is an overlay whose lower layer is the account's, bound
 # read only; ~/.steam, ~/.local/share/vulkan and ~/.config/xfce4 are copies
-# bound over theirs, and ~/.cache is an empty directory. /data shows Steam's
+# bound over theirs, and ~/.cache is an empty directory. The var directories
+# of Steam's two container runtimes are empty directories too, outside the
+# overlay: pressure-vessel makes each start's copy of its runtime there by
+# hard links, and the overlay can link a file of the lower layer only after
+# copying it up and syncing it, at about 2 MB/s. /data shows Steam's
 # overlay, since the Steam module's check wants Steam on /data's device.
 # /dev/shm is a file system of the run's own, so that a Steam that the account
 # starts elsewhere meanwhile shares no memory with this one. /tmp stays the
@@ -167,6 +171,15 @@ esac
 mount -t overlay overlay -o "lowerdir=$copies/lower,upperdir=$copies/upper,workdir=$copies/work" \
     "$steam_dir" || fail "no overlay over Steam's directory"
 mount --bind "$steam_dir" /data || fail "Steam's copy could not be bound at /data"
+n=0
+for v in "$steam_dir/steamrt64/pv-runtime/steam-runtime-steamrt/var" \
+    "$steam_dir/steamapps/common/SteamLinuxRuntime_soldier/var"; do
+    [ -d "$v" ] || continue
+    n=$((n + 1))
+    { mkdir "$copies/var-$n" && chown "$account:" "$copies/var-$n" &&
+        chmod --reference="$v" "$copies/var-$n" && mount --bind "$copies/var-$n" "$v"; } ||
+        fail "no directory of the run's own for $v"
+done
 for d in $copied; do
     [ -d "$d" ] || continue
     c=$copies/copy/$(echo "${d#"$home"/}" | tr / _)
@@ -252,10 +265,10 @@ until pid=$(pgrep -o -u "$uid" -f "$game"); do
     guard
     kill -0 "$run" 2> /dev/null || break
     i=$((i + 1))
-    [ $i -lt 300 ] || break
+    [ $i -lt 600 ] || break
     sleep 1
 done
-result='the game did not start in 300 s'
+result="the game did not start in $i s"
 status=1
 if [ -n "$pid" ]; then
     echo "run: the game runs as $pid after $i s"
