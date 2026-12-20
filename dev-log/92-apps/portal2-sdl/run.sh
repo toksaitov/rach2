@@ -5,8 +5,8 @@
 #
 #   sh run.sh DESKTOP ACCOUNT LAUNCHER OUT
 #
-# Run as root on the LENOVO, from a file, since the run starts it again in
-# namespaces of its own. DESKTOP is a copy of nix/apps/rider/desktop.sh,
+# Run as root on the LENOVO, from a file, since the run starts it again in a
+# mount namespace of its own. DESKTOP is a copy of nix/apps/rider/desktop.sh,
 # which gives the desktop: labwc's headless output at 1920x1080 drawn on the
 # GPU, with Xwayland, a runtime directory and a D-Bus of its own, sound in a
 # null sink and no core dumps. LAUNCHER is the rach2-xfce to take the
@@ -14,8 +14,8 @@
 # unit's wrapper names, or another. OUT is a directory to make under
 # /var/tmp.
 #
-# No file of the account's is written. The run is in a mount and a network
-# namespace of its own, in which the account's home is bound read only and
+# No file of the account's is written. The run is in a mount namespace of its
+# own, in which the account's home is bound read only and
 # what Steam writes goes to copies in a scratch directory under /var/tmp:
 # Steam's directory is an overlay whose lower layer is the account's, bound
 # read only; ~/.steam, ~/.local/share/vulkan and ~/.config/xfce4 are copies
@@ -29,9 +29,11 @@
 # starts elsewhere meanwhile shares no memory with this one. /tmp stays the
 # system's: Steam's sandbox binds the X server's socket there onto itself, and
 # on tmpfs the kernel refused that bind with ENOTDIR.
-# The network is the loopback alone, and the copy of loginusers.vdf asks for
-# offline mode, so that Steam signs in from what is on disk and renews no
-# sign-in token.
+# The copy of loginusers.vdf asks for offline mode, so that Steam signs in
+# from what is on disk and renews no sign-in token. The network is the
+# system's: in a network namespace of its own, whose /proc/net/tcp listed none
+# of its sockets, Steam's client rejected every loopback connection of its web
+# helper.
 #
 # The environment is the launcher's own: the wrapper of the unit, with
 # LAUNCHER in place of the installed one, runs in a login shell as the account
@@ -83,7 +85,7 @@ cleanup()
         wait "$run" 2> /dev/null
     fi
     [ -z "$work" ] || rm -rf "$work"
-    # Outside the run's namespaces, where nothing is mounted in the scratch.
+    # Outside the run's mount namespace, where nothing is mounted in the scratch.
     [ -z "$scratch" ] || rm -rf --one-file-system "$scratch"
 }
 trap cleanup EXIT
@@ -136,7 +138,7 @@ case $out in /var/tmp/?*) ;; *) fail "OUT must be under /var/tmp" ;; esac
 copied=$home/.steam' '$home/.local/share/vulkan' '$home/.config/xfce4
 
 # The first start makes OUT and the scratch directory, starts the run again
-# in its namespaces, and lists afterwards what changed in the account's own
+# in its mount namespace, and lists afterwards what changed in the account's own
 # directories.
 if [ -z "${RACH2_PORTAL2_COPIES:-}" ]; then
     self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
@@ -144,7 +146,7 @@ if [ -z "${RACH2_PORTAL2_COPIES:-}" ]; then
     scratch=$(mktemp -d /var/tmp/rach2-portal2.XXXXXX) || exit 1
     chmod 0711 "$scratch"
     touch "$scratch/mark"
-    RACH2_PORTAL2_COPIES=$scratch unshare -m -n --propagation private \
+    RACH2_PORTAL2_COPIES=$scratch unshare -m --propagation private \
         sh "$self" "$desktop" "$account" "$launcher" "$out"
     status=$?
     # shellcheck disable=SC2086 # copied is a list of paths without spaces
@@ -153,9 +155,8 @@ if [ -z "${RACH2_PORTAL2_COPIES:-}" ]; then
     exit $status
 fi
 
-# The run's namespaces: the copies, the loopback and /dev/shm.
+# The run's mount namespace: the copies and /dev/shm.
 copies=$RACH2_PORTAL2_COPIES
-ip link set lo up || echo "run: the run's network has no loopback" >&2
 mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm || fail "no /dev/shm of the run's own"
 mkdir "$copies/lower" "$copies/upper" "$copies/work" "$copies/copy" || exit 1
 # The overlay's root takes the upper directory's owner and mode.
@@ -199,7 +200,7 @@ runuser -u "$account" -- sed -i \
     fail "the copy of loginusers.vdf does not ask for offline mode"
 [ "$(stat -c %d /data)" = "$(stat -c %d "$steam_dir/steamapps/common")" ] ||
     fail "Steam's copy is not on /data's device"
-echo "run: the home is read only, Steam's directory a copy, the network the loopback"
+echo "run: the home is read only, Steam's directory a copy in offline mode"
 before=$(loginctl list-sessions --no-legend | awk -v u="$uid" '$2 == u { print $1 }' | sort)
 
 wrapper=$(systemctl show "desktop-session@$account.service" -p ExecStart --value |
