@@ -3,7 +3,7 @@
 # its own, in the environment that a given rach2-xfce launcher gives its
 # session, and keep what shows whether the game reached its menu (task 6678).
 #
-#   sh run.sh DESKTOP ACCOUNT LAUNCHER OUT
+#   sh run.sh [-m] DESKTOP ACCOUNT LAUNCHER OUT
 #
 # Run as root on the LENOVO, from a file, since the run starts it again in a
 # mount namespace of its own. DESKTOP is a copy of nix/apps/rider/desktop.sh,
@@ -12,7 +12,9 @@
 # null sink and no core dumps. LAUNCHER is the rach2-xfce to take the
 # environment from: the installed one, whose path the desktop-session@
 # unit's wrapper names, or another. OUT is a directory to make under
-# /var/tmp.
+# /var/tmp. With -m, Steam starts by the command of the menu's Steam entry,
+# the first steam.desktop in the session's XDG_DATA_HOME and XDG_DATA_DIRS,
+# as Xfce's menu finds it, and not by `steam` on the session's PATH.
 #
 # No file of the account's is written. The run is in a mount namespace of its
 # own, in which the account's home is bound read only and
@@ -45,7 +47,8 @@
 # EGL print each error of an EGL call. The launcher writes nothing that the
 # account's login at the machine has not already made.
 #
-# OUT gets `env`, the variables Steam got; `desktop/`, desktop.sh's output with
+# OUT gets `env`, the variables Steam got; `start.txt`, the menu's Steam
+# entry, its command and the `steam` of the session's PATH; `desktop/`, desktop.sh's output with
 # `shot-N.png`, a picture every 15 s of the game's first 120 s; `steam.log`,
 # what Steam's console log gained, with the game's `SDL video target`;
 # `strace.txt`, the trace of the game's script and the game from when the script
@@ -83,8 +86,8 @@ cleanup()
 {
     if [ -n "$run" ]; then
         [ ! -d "$out/desktop" ] || touch "$out/desktop/stop"
-kill "$tracer" 2> /dev/null
-tracer=''
+        kill "$tracer" 2> /dev/null
+        tracer=''
         i=0
         while kill -0 "$run" 2> /dev/null && [ "$i" -lt 120 ]; do
             i=$((i + 1))
@@ -177,8 +180,13 @@ guard()
     [ "${free:-0}" -ge 1048576 ] || fail "less than 1 GiB is free under /var/tmp"
 }
 
+menu=''
+if [ "${1:-}" = -m ]; then
+    menu=-m
+    shift
+fi
 [ $# -eq 4 ] || {
-    echo "usage: sh run.sh DESKTOP ACCOUNT LAUNCHER OUT" >&2
+    echo "usage: sh run.sh [-m] DESKTOP ACCOUNT LAUNCHER OUT" >&2
     exit 2
 }
 desktop=$1 account=$2 launcher=$3 out=$4
@@ -209,7 +217,7 @@ if [ -z "${RACH2_PORTAL2_COPIES:-}" ]; then
     chmod 0711 "$scratch"
     touch "$scratch/mark"
     RACH2_PORTAL2_COPIES=$scratch unshare -m --propagation private \
-        sh "$self" "$desktop" "$account" "$launcher" "$out"
+        sh "$self" $menu "$desktop" "$account" "$launcher" "$out"
     status=$?
     # shellcheck disable=SC2086 # copied is a list of paths without spaces
     find "$steam_dir" $copied -newer "$scratch/mark" > "$out/home.txt" 2>&1
@@ -310,8 +318,33 @@ for word in open(sys.argv[1], "rb").read().split(b"\0"):
     if name and name not in own:
         print("export %s=%s" % (name, shlex.quote(value)))
 EOF
+# The menu's Steam entry and the session's steam, found as the account.
+# shellcheck disable=SC2016 # the account's shell expands them
+runuser -u "$account" -- env -i HOME="$home" sh -c '
+    . "$1"
+    IFS=:
+    for d in "${XDG_DATA_HOME:-$HOME/.local/share}" $XDG_DATA_DIRS; do
+        [ ! -f "$d/applications/steam.desktop" ] || {
+            echo "entry $d/applications/steam.desktop"
+            break
+        }
+    done
+    echo "path $(command -v steam)"' sh "$work/acct/program" > "$out/start.txt"
+entry=$(sed -n 's/^entry //p' "$out/start.txt")
+[ -n "$entry" ] || [ -z "$menu" ] || fail "the session's menu has no Steam entry"
+if [ -n "$entry" ]; then
+    # The entry's own command, with its field code for URLs left out.
+    cmd=$(sed -n '/^\[Desktop Entry\]/,/^\[/s/^Exec=//p' "$entry" | head -n 1 |
+        sed 's/ %[A-Za-z]//g')
+    echo "exec $cmd" >> "$out/start.txt"
+fi
+cat "$out/start.txt"
 echo 'export EGL_LOG_LEVEL=debug' >> "$work/acct/program"
-echo 'exec steam -applaunch 620 -novid' >> "$work/acct/program"
+if [ -n "$menu" ]; then
+    echo "exec $cmd -applaunch 620 -novid" >> "$work/acct/program"
+else
+    echo 'exec steam -applaunch 620 -novid' >> "$work/acct/program"
+fi
 chown "$account:" "$work/acct/program"
 grep -v '^exec ' "$work/acct/program" | sed 's/^export //' | sort > "$out/env"
 echo "run: SDL_VIDEODRIVER: $(grep '^SDL_VIDEODRIVER=' "$out/env" || echo unset)"
@@ -368,7 +401,7 @@ if [ -n "$pid" ]; then
     done
 fi
 touch "$out/desktop/stop"
-kill "$tracer" 2> /dev/null
+        kill "$tracer" 2> /dev/null
 tracer=''
 wait "$run"
 run=''
