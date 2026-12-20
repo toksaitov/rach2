@@ -30,17 +30,22 @@
 #define DISKCMD_READ_WRITE 0
 #define DISKCMD_READ_ONLY  1
 
-/* ATA commands by their numbers on the wire: the reads and IDENTIFY, which
-   the read-only policy allows, and writes and flushes, which it does not. */
-#define DISKCMD_READ_SECTORS     0x20u
-#define DISKCMD_READ_SECTORS_EXT 0x24u
-#define DISKCMD_READ_DMA         0xC8u
-#define DISKCMD_READ_DMA_EXT     0x25u
-#define DISKCMD_WRITE_SECTORS    0x30u
-#define DISKCMD_WRITE_DMA_EXT    0x35u
-#define DISKCMD_FLUSH_CACHE      0xE7u
-#define DISKCMD_FLUSH_CACHE_EXT  0xEAu
-#define DISKCMD_IDENTIFY         0xECu
+/* ATA commands by their numbers on the wire: the reads, READ LOG EXT and
+   IDENTIFY, which the read-only policy allows, and writes and flushes, which
+   it does not. READ LOG EXT reads the device's logs, never its medium; the
+   AHCI driver reads the queued-command error log with it. */
+#define DISKCMD_READ_SECTORS       0x20u
+#define DISKCMD_READ_SECTORS_EXT   0x24u
+#define DISKCMD_READ_DMA           0xC8u
+#define DISKCMD_READ_DMA_EXT       0x25u
+#define DISKCMD_READ_FPDMA_QUEUED  0x60u
+#define DISKCMD_READ_LOG_EXT       0x2Fu
+#define DISKCMD_WRITE_SECTORS      0x30u
+#define DISKCMD_WRITE_DMA_EXT      0x35u
+#define DISKCMD_WRITE_FPDMA_QUEUED 0x61u
+#define DISKCMD_FLUSH_CACHE        0xE7u
+#define DISKCMD_FLUSH_CACHE_EXT    0xEAu
+#define DISKCMD_IDENTIFY           0xECu
 
 /** The policy this kernel was built with: `DISKCMD_READ_WRITE` or
  * `DISKCMD_READ_ONLY`. */
@@ -50,10 +55,10 @@ int diskcmd_policy(void);
  * Whether the ATA command `command` may be issued to a disk.
  *
  * Under the read-write policy every command is allowed. Under the read-only
- * policy only the four reads and IDENTIFY named above are; every other
- * command number, named here or not, is not, since what an unknown command
- * would do to the disk is not known. It reads no state and may be called
- * from any context.
+ * policy only the five reads, READ LOG EXT and IDENTIFY named above are;
+ * every other command number, named here or not, is not, since what an
+ * unknown command would do to the disk is not known. It reads no state and
+ * may be called from any context.
  *
  * @return 1 when the command may go to the device, 0 when it may not.
  */

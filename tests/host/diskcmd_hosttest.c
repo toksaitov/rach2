@@ -6,8 +6,8 @@
  *
  * The read-only policy is for a kernel on a machine whose disk must not be
  * written, so the commands it refuses matter more than those it permits. The
- * test offers all 256 command bytes under it, and exactly five may be
- * permitted: the four reads and IDENTIFY.
+ * test offers all 256 command bytes under it, and exactly seven may be
+ * permitted: the five reads, READ LOG EXT and IDENTIFY.
  *
  * The policy compiled into this test is the host build's, so the table is
  * run through `diskcmd_allowed_under`, which takes the policy as an argument.
@@ -54,7 +54,8 @@ int main(void)
         int allowed = diskcmd_allowed_under(DISKCMD_READ_ONLY, (uint8_t)c);
         int expected =
             (c == DISKCMD_READ_SECTORS || c == DISKCMD_READ_SECTORS_EXT || c == DISKCMD_READ_DMA ||
-             c == DISKCMD_READ_DMA_EXT || c == DISKCMD_IDENTIFY);
+             c == DISKCMD_READ_DMA_EXT || c == DISKCMD_READ_FPDMA_QUEUED ||
+             c == DISKCMD_READ_LOG_EXT || c == DISKCMD_IDENTIFY);
 
         if (allowed) {
             permitted++;
@@ -65,7 +66,7 @@ int main(void)
             break;
         }
     }
-    CHECK(permitted == 5, "read-only permits exactly five of the 256 command bytes");
+    CHECK(permitted == 7, "read-only permits exactly seven of the 256 command bytes");
 
     CHECK(!diskcmd_allowed_under(DISKCMD_READ_ONLY, DISKCMD_WRITE_DMA_EXT),
           "WRITE DMA EXT is refused");
@@ -74,6 +75,12 @@ int main(void)
     CHECK(!diskcmd_allowed_under(DISKCMD_READ_ONLY, DISKCMD_FLUSH_CACHE_EXT),
           "FLUSH CACHE EXT is refused");
     CHECK(!diskcmd_allowed_under(DISKCMD_READ_ONLY, DISKCMD_FLUSH_CACHE), "FLUSH CACHE is refused");
+    CHECK(!diskcmd_allowed_under(DISKCMD_READ_ONLY, DISKCMD_WRITE_FPDMA_QUEUED),
+          "WRITE FPDMA QUEUED is refused");
+    CHECK(diskcmd_allowed_under(DISKCMD_READ_ONLY, DISKCMD_READ_FPDMA_QUEUED),
+          "READ FPDMA QUEUED is permitted, the queued read of a disk with NCQ");
+    CHECK(diskcmd_allowed_under(DISKCMD_READ_ONLY, DISKCMD_READ_LOG_EXT),
+          "READ LOG EXT is permitted, since it reads a log and not the medium");
     CHECK(diskcmd_allowed_under(DISKCMD_READ_ONLY, DISKCMD_READ_DMA),
           "read-only allows READ DMA, the 28-bit form the driver uses below 2^28");
     CHECK(diskcmd_allowed_under(DISKCMD_READ_ONLY, DISKCMD_READ_DMA_EXT),

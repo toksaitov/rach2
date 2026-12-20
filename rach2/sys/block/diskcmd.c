@@ -36,6 +36,8 @@ int diskcmd_allowed_under(int policy, uint8_t command)
     case DISKCMD_READ_SECTORS_EXT:
     case DISKCMD_READ_DMA:
     case DISKCMD_READ_DMA_EXT:
+    case DISKCMD_READ_FPDMA_QUEUED:
+    case DISKCMD_READ_LOG_EXT:
     case DISKCMD_IDENTIFY:
         return 1;
     default:
