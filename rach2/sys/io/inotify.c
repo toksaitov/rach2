@@ -11,6 +11,7 @@
 #include "../fs/file.h"
 #include "../fs/vfs.h"
 #include "../proc/process.h"
+#include "../proc/sched.h"
 #include "../proc/wait_queue.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
@@ -37,10 +38,31 @@ int inotify_max_queued_events = 16384;
  * of the record's size. */
 #define EVENT_HEAD 16u
 
+/* The slots of each of the two tables a watch is found by, `by_file` and
+ * `by_wd`: 2048, a chain of 49 at 100000 watches. */
+#define WATCH_BITS  11
+#define WATCH_SLOTS (1u << WATCH_BITS)
+
+/* The watches, or the events, the last close frees between two chances it
+ * gives another processor to take the big lock (`inotify_close`). */
+#define CLOSE_BATCH 256u
+
 struct inotify;
 
+/*
+ * A watch is on three lists, each doubly linked through the link that
+ * points at it, so that it leaves each at once: the chain of its file's slot
+ * in `by_file`, where the events look; the chain of its descriptor's slot in
+ * `by_wd`, where inotify_rm_watch and a new descriptor look; and its
+ * instance's own list, which its last close frees.
+ */
 struct watch {
-    struct watch *next; /* the list of every watch of the machine */
+    struct watch *fnext;
+    struct watch **fprev;
+    struct watch *wnext;
+    struct watch **wprev;
+    struct watch *inext;
+    struct watch **iprev;
     struct inotify *owner;
     const struct vfs_mount *mnt; /* the base mount of the file system (vfs.h) */
     uint64_t ino;
@@ -60,7 +82,9 @@ struct event {
 
 struct inotify {
     struct anon_obj anon;
-    struct inotify *next; /* the list of every instance, for the limits */
+    struct inotify *next;  /* the list of every instance, for the limits */
+    struct watch *watches; /* its own, the newest first */
+    uint32_t nwatches;
     wait_queue_t wq;
     struct event *head;
     struct event *tail;
@@ -74,9 +98,94 @@ struct inotify {
 };
 
 int inotify_watches;
-static struct watch *watches;
+static struct watch *by_file[WATCH_SLOTS];
+static struct watch *by_wd[WATCH_SLOTS];
 static struct inotify *instances;
 static uint32_t cookies;
+
+/** The slot of `by_file` for the file `ino` of the base mount `mnt`. */
+static uint32_t file_slot(const struct vfs_mount *mnt, uint64_t ino)
+{
+    uint32_t h = (uint32_t)ino ^ (uint32_t)(ino >> 32) ^ (uint32_t)((uintptr_t)mnt >> 4);
+
+    return (h * 0x9E3779B1u) >> (32 - WATCH_BITS);
+}
+
+/** The slot of `by_wd` for the watch descriptor `wd` of `in`. */
+static uint32_t wd_slot(const struct inotify *in, int32_t wd)
+{
+    uint32_t h = (uint32_t)wd ^ (uint32_t)((uintptr_t)in >> 4);
+
+    return (h * 0x9E3779B1u) >> (32 - WATCH_BITS);
+}
+
+/** The watch of `in` whose descriptor is `wd`, or NULL. */
+static struct watch *find_wd(const struct inotify *in, int32_t wd)
+{
+    struct watch *w;
+
+    for (w = by_wd[wd_slot(in, wd)]; w; w = w->wnext) {
+        if (w->owner == in && w->wd == wd) {
+            return w;
+        }
+    }
+    return NULL;
+}
+
+/** Put `w`, whose owner, file and descriptor are set, at the head of its
+ * file's chain, its descriptor's chain and its instance's list, and count
+ * it. */
+static void link_watch(struct watch *w)
+{
+    struct watch **head = &by_file[file_slot(w->mnt, w->ino)];
+
+    w->fnext = *head;
+    w->fprev = head;
+    if (*head) {
+        (*head)->fprev = &w->fnext;
+    }
+    *head = w;
+    head = &by_wd[wd_slot(w->owner, w->wd)];
+    w->wnext = *head;
+    w->wprev = head;
+    if (*head) {
+        (*head)->wprev = &w->wnext;
+    }
+    *head = w;
+    head = &w->owner->watches;
+    w->inext = *head;
+    w->iprev = head;
+    if (*head) {
+        (*head)->iprev = &w->inext;
+    }
+    *head = w;
+    w->owner->nwatches++;
+    inotify_watches++;
+    vfs_mount_watches(w->mnt, 1);
+}
+
+/** Take `w` off its chains and its instance's list, uncount it and free
+ * it; the other watches stay where they are, so a walk that has read
+ * `w`'s successor goes on. */
+static void free_watch(struct watch *w)
+{
+    *w->fprev = w->fnext;
+    if (w->fnext) {
+        w->fnext->fprev = w->fprev;
+    }
+    *w->wprev = w->wnext;
+    if (w->wnext) {
+        w->wnext->wprev = w->wprev;
+    }
+    *w->iprev = w->inext;
+    if (w->inext) {
+        w->inext->iprev = w->iprev;
+    }
+    w->owner->nwatches--;
+    inotify_watches--;
+    vfs_mount_watches(w->mnt, -1);
+    kfree(w);
+}
 
 /** Put `ev` at the tail of the queue of `in` and wake its readers. */
 static void append(struct inotify *in, struct event *ev)
@@ -158,18 +267,8 @@ static void queue_event(struct inotify *in, int32_t wd, uint32_t mask, uint32_t 
 /** Remove the watch `w`, telling its instance with IN_IGNORED. */
 static void drop(struct watch *w)
 {
-    struct watch **link = &watches;
-
     queue_event(w->owner, w->wd, IN_IGNORED, 0, NULL);
-    while (*link && *link != w) {
-        link = &(*link)->next;
-    }
-    if (*link) {
-        *link = w->next;
-    }
-    inotify_watches--;
-    vfs_mount_watches(w->mnt, -1);
-    kfree(w);
+    free_watch(w);
 }
 
 /**
@@ -194,11 +293,12 @@ static int deliver(struct watch *w, uint32_t mask, uint32_t cookie, const char *
 
 void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
 {
+    const struct vfs_mount *base = vfs_mount_base(mnt);
     struct watch *w, *next;
 
-    for (w = watches; w; w = next) {
-        next = w->next;
-        if (w->mnt == vfs_mount_base(mnt) && w->ino == ino) {
+    for (w = by_file[file_slot(base, ino)]; w; w = next) {
+        next = w->fnext;
+        if (w->mnt == base && w->ino == ino) {
             (void)deliver(w, mask | (w->isdir ? IN_ISDIR : 0u), 0, NULL);
         }
     }
@@ -207,11 +307,12 @@ void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
 void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, uint32_t mask,
                    uint32_t cookie)
 {
+    const struct vfs_mount *base = vfs_mount_base(mnt);
     struct watch *w, *next;
 
-    for (w = watches; w; w = next) {
-        next = w->next;
-        if (w->mnt == vfs_mount_base(mnt) && w->ino == dir_ino && w->isdir) {
+    for (w = by_file[file_slot(base, dir_ino)]; w; w = next) {
+        next = w->fnext;
+        if (w->mnt == base && w->ino == dir_ino && w->isdir) {
             (void)deliver(w, mask, cookie, name);
         }
     }
@@ -261,11 +362,12 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
 
 void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
 {
+    const struct vfs_mount *base = vfs_mount_base(mnt);
     struct watch *w, *next;
 
-    for (w = watches; w; w = next) {
-        next = w->next;
-        if (w->mnt == vfs_mount_base(mnt) && w->ino == ino &&
+    for (w = by_file[file_slot(base, ino)]; w; w = next) {
+        next = w->fnext;
+        if (w->mnt == base && w->ino == ino &&
             !deliver(w, IN_DELETE_SELF | (w->isdir ? IN_ISDIR : 0u), 0, NULL)) {
             drop(w);
         }
@@ -274,13 +376,16 @@ void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
 
 void inotify_unmount(struct vfs_mount *mnt)
 {
+    struct inotify *in;
     struct watch *w, *next;
 
-    for (w = watches; w; w = next) {
-        next = w->next;
-        if (w->mnt == mnt) {
-            queue_event(w->owner, w->wd, IN_UNMOUNT, 0, NULL);
-            drop(w);
+    for (in = instances; in; in = in->next) {
+        for (w = in->watches; w; w = next) {
+            next = w->inext;
+            if (w->mnt == mnt) {
+                queue_event(in, w->wd, IN_UNMOUNT, 0, NULL);
+                drop(w);
+            }
         }
     }
 }
@@ -380,23 +485,27 @@ static int32_t inotify_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return copy_to_user((void __user *)arg, &in->bytes, sizeof(in->bytes)) == 0 ? 0 : -EFAULT;
 }
 
-/** The last close: the watches go without events, then the queue. */
+/**
+ * The last close: the instance's own watches go without events, then its
+ * queue, then the instance, at the cost of what it has alone. After each
+ * CLOSE_BATCH watches or events it lets a processor that waits have the big
+ * lock (`sched_give_way`), as Linux frees a group's marks under the group's
+ * own mutex (fsnotify_clear_marks_by_group), which no other group waits for.
+ * Meanwhile a watch not yet freed still takes events and may go by another
+ * call, so each watch freed is the head of the list as it is then; and the
+ * instance stays on `instances` until its last watch is gone, so that an
+ * unmount meanwhile finds that watch.
+ */
 static void inotify_close(fd_entry_t *e)
 {
     struct inotify *in = (struct inotify *)e->priv;
-    struct watch **wlink = &watches;
     struct inotify **ilink = &instances;
+    uint32_t done = 0;
 
-    while (*wlink) {
-        struct watch *w = *wlink;
-
-        if (w->owner == in) {
-            *wlink = w->next;
-            inotify_watches--;
-            vfs_mount_watches(w->mnt, -1);
-            kfree(w);
-        } else {
-            wlink = &w->next;
+    while (in->watches) {
+        free_watch(in->watches);
+        if (++done % CLOSE_BATCH == 0) {
+            sched_give_way();
         }
     }
     while (in->head) {
@@ -405,6 +514,9 @@ static void inotify_close(fd_entry_t *e)
         in->head = ev->next;
         if (ev != &in->overflow) {
             kfree(ev);
+        }
+        if (++done % CLOSE_BATCH == 0) {
+            sched_give_way();
         }
     }
     while (*ilink && *ilink != in) {
@@ -430,11 +542,13 @@ int inotify_is(int fd)
 /** The watches of the instances of `uid`. */
 static uint32_t user_watches(uint32_t uid)
 {
-    struct watch *w;
+    struct inotify *in;
     uint32_t n = 0;
 
-    for (w = watches; w; w = w->next) {
-        n += w->owner->uid == uid;
+    for (in = instances; in; in = in->next) {
+        if (in->uid == uid) {
+            n += in->nwatches;
+        }
     }
     return n;
 }
@@ -443,27 +557,20 @@ static uint32_t user_watches(uint32_t uid)
  * past any still in use when the count comes round. */
 static int32_t next_wd(struct inotify *in)
 {
-    struct watch *w;
     int32_t wd;
 
-    for (;;) {
+    do {
         wd = in->next_wd;
         in->next_wd = wd == 0x7FFFFFFF ? 1 : wd + 1;
-        for (w = watches; w; w = w->next) {
-            if (w->owner == in && w->wd == wd) {
-                break;
-            }
-        }
-        if (!w) {
-            return wd;
-        }
-    }
+    } while (find_wd(in, wd));
+    return wd;
 }
 
 int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask)
 {
     fd_entry_t *e = fd_get(current_proc->fds, fd);
     uint32_t keep = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
+    const struct vfs_mount *base = vfs_mount_base(mnt);
     struct inotify *in;
     struct watch *w;
 
@@ -471,8 +578,8 @@ int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, ui
         return -EINVAL;
     }
     in = (struct inotify *)e->priv;
-    for (w = watches; w; w = w->next) {
-        if (w->owner == in && w->mnt == vfs_mount_base(mnt) && w->ino == ino) {
+    for (w = by_file[file_slot(base, ino)]; w; w = w->fnext) {
+        if (w->owner == in && w->mnt == base && w->ino == ino) {
             if (mask & IN_MASK_CREATE) {
                 return -EEXIST;
             }
@@ -488,22 +595,18 @@ int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, ui
         return -ENOMEM;
     }
     w->owner = in;
-    w->mnt = vfs_mount_base(mnt);
+    w->mnt = base;
     w->ino = ino;
     w->isdir = isdir;
     w->mask = keep;
     w->wd = next_wd(in);
-    w->next = watches;
-    watches = w;
-    inotify_watches++;
-    vfs_mount_watches(w->mnt, 1);
+    link_watch(w);
     return w->wd;
 }
 
 long sys_inotify_rm_watch(struct isr_params *params)
 {
     fd_entry_t *e = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
-    int32_t wd = (int32_t)SC_ARG(params, 1);
     struct watch *w;
 
     if (!e) {
@@ -512,13 +615,12 @@ long sys_inotify_rm_watch(struct isr_params *params)
     if (e->ops != &inotify_ops) {
         return -EINVAL;
     }
-    for (w = watches; w; w = w->next) {
-        if (w->owner == (struct inotify *)e->priv && w->wd == wd) {
-            drop(w);
-            return 0;
-        }
+    w = find_wd((struct inotify *)e->priv, (int32_t)SC_ARG(params, 1));
+    if (!w) {
+        return -EINVAL;
     }
-    return -EINVAL;
+    drop(w);
+    return 0;
 }
 
 /** A new instance with the flags `flags`, and a descriptor of the caller's
