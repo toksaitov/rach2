@@ -191,7 +191,8 @@ struct dshare {
 struct filemap {
     struct vm_file vf;
     fd_entry_t entry;
-    struct filemap *next;
+    struct filemap *next;   /* the next on `maps` */
+    struct filemap **pprev; /* the link on `maps` that points here; NULL off it */
     struct shmem *sh;
     struct shmem own;
     struct dshare *ds;
@@ -201,7 +202,38 @@ struct filemap {
     uint64_t anon_ino;
 };
 
+/* Every file mapping, newest first, which a system call walks to ask
+ * whether a file is mapped (`filemap_holds`, `filemap_disk_shared_mapped`,
+ * `filemap_memory_shared_writable`). A mapping leaves it through its own
+ * link (`pprev`) without a walk, as Linux takes a region off its file's
+ * i_mmap tree without a search, since an exit releases each of its mappings
+ * in one hold of the big lock. Under the big lock. */
 static struct filemap *maps;
+
+/** Put `m` at the head of `maps`, under the big lock. */
+static void maps_add(struct filemap *m)
+{
+    m->next = maps;
+    if (maps) {
+        maps->pprev = &m->next;
+    }
+    maps = m;
+    m->pprev = &maps;
+}
+
+/** Take `m` off `maps`, if it is on it, under the big lock. */
+static void maps_del(struct filemap *m)
+{
+    if (!m->pprev) {
+        return;
+    }
+    *m->pprev = m->next;
+    if (m->next) {
+        m->next->pprev = m->pprev;
+    }
+    m->next = NULL;
+    m->pprev = NULL;
+}
 /* The disk files shared mappings hold pages of, in buckets by inode
  * number, since every read and write of a disk file asks whether its file
  * is among them: Linux reaches a file's pages from its inode
@@ -1473,7 +1505,6 @@ static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t 
 static void filemap_release(struct vm_file *f)
 {
     struct filemap *m = (struct filemap *)f;
-    struct filemap **link = &maps;
     struct dshare *ds = m->ds;
     struct vfs_mount *locked;
     int writes = filemap_writes(m);
@@ -1487,12 +1518,7 @@ static void filemap_release(struct vm_file *f)
         }
     }
     locked = m->entry.ofd ? fd_release_lock(&m->entry) : NULL;
-    while (*link && *link != m) {
-        link = &(*link)->next;
-    }
-    if (*link) {
-        *link = m->next;
-    }
+    maps_del(m);
     if (m->sh) {
         m->sh->maps--;
     }
@@ -1580,8 +1606,7 @@ struct vm_file *filemap_new(const fd_entry_t *e)
     m->entry = *e;
     m->entry.flags &= ~(uint32_t)FD_FLAG_CLOEXEC;
     fd_ofd_ref(m->entry.ofd);
-    m->next = maps;
-    maps = m;
+    maps_add(m);
     return &m->vf;
 }
 
@@ -2087,8 +2112,7 @@ struct vm_file *filemap_anon_shared(void)
     m->own.maps = 1;
     shmem_set_swap(&m->own, 1);
     m->anon_ino = tmpfs_new_ino(vfs_memfd_mount());
-    m->next = maps;
-    maps = m;
+    maps_add(m);
     return &m->vf;
 }
 
