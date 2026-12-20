@@ -46,10 +46,13 @@
 # thousands of places; five of its fifteen cases took 567 s under TCG, and the
 # loads were proved under KVM on both architectures (issues 6317, 6319, 6327).
 # The other suites of milestone 92 that boot Rach2 in QEMU, cgroup2, devbpf,
-# fuse, containers, overlay, uring, virtiofs, nix-init and tailscale, run
-# under KVM as its plan says (dev-log/92-apps/plan-final-2026-12-16.md, The
-# end); none was timed under TCG. Its host suite rdp boots no guest and stays
-# in the site's run.
+# fuse, containers, overlay, uring, virtiofs, nix-init, tailscale, stall,
+# mempressure and ahcisafe, run under KVM as its plan says
+# (dev-log/92-apps/plan-final-2026-12-16.md, The end). Of them only stall was
+# run under TCG, where its capacity, capacity-swap and usb cases failed on
+# both architectures: the holder grew about 5 MiB a second and was not ended
+# within its hold of 90 s, while all ten cases passed under KVM (issue 6641).
+# Its host suite rdp boots no guest and stays in the site's run.
 # The netguest suite boots its FreeBSD and Debian gateways under Rach2's KVM
 # inside a guest its Readme gives KVM; with Rach2 under TCG the FreeBSD
 # guest is emulated twice and its cases lost the guest in the release's run
@@ -200,6 +203,9 @@ uring
 virtiofs
 nix-init
 tailscale
+stall
+mempressure
+ahcisafe
 host
 etudeexec
 ext2stop
