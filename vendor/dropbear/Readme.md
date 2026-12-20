@@ -32,7 +32,7 @@ The source is the release tarball from [the Dropbear site](https://matt.ucc.asn.
 
 ## Local changes
 
-The source is not patched: [`patches/series`](patches/series) lists no patch. The changes are the build options.
+[`patches/series`](patches/series) names one patch, applied after the extract. [`0001-end-the-client-once-channelio-closes-its-last-channel.patch`](patches/0001-end-the-client-once-channelio-closes-its-last-channel.patch) runs the session loop's handler again when `channelio` removes a channel, since `dbclient` ends in that handler and otherwise waited 8 hours in select when the server's close came while a write to its nonblocking output was held back ([dev-log/upstream.md](../../dev-log/upstream.md)). The other changes are the build options.
 
 [`localoptions.h`](localoptions.h), copied into the tree before the build, turns on Curve25519, ECDH, ChaCha20-Poly1305, AES-128 and AES-256 in CTR mode, HMAC-SHA256, Ed25519, and the server's public-key and password authentication, and turns off the message of the day. Every option the header does not name keeps its upstream default, RSA and ECDSA among them.
 

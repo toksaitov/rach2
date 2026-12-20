@@ -1,3 +1,4 @@
 # The patch manifest: build_dropbear.sh applies exactly the patches
 # named here, in this order. A named patch that is absent, or a
-# patches/*.patch file not named here, fails the build. Empty today.
+# patches/*.patch file not named here, fails the build.
+0001-end-the-client-once-channelio-closes-its-last-channel.patch

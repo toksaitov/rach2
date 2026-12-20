@@ -1,0 +1,40 @@
+dbclient: end the client once channelio closes its last channel
+
+session_loop runs the loop handler before channelio, and dbclient ends in
+its handler (cli_sessionloop) once no channel is left. A session channel
+whose peer's close came while a write to the client's standard output was
+held back, as a nonblocking write to a full terminal or pipe holds it, is
+removed in channelio when that write goes out (check_close). The handler
+then runs only when select returns, and nothing may come: the server has
+sent its close and waits for the client to end the connection, so both
+sleep until select's timeout, 8 hours. The loop now runs the handler again
+when channelio removed a channel.
+
+--- a/common-session.c
++++ b/common-session.c
+@@ -159,6 +159,7 @@
+ 	fd_set readfd, writefd;
+ 	struct timeval timeout;
+ 	int val;
++	unsigned int chancount;
+ 
+ 	/* main loop, select()s for all sockets in use */
+ 	for(;;) {
+@@ -267,8 +268,17 @@
+ 
+ 		/* process pipes etc for the channels, ses.dataallowed == 0
+ 		 * during rekeying ) */
++		chancount = ses.chancount;
+ 		channelio(&readfd, &writefd);
+ 
++		/* A channel that channelio removed, once the write it held back
++		 * went out, is one the loop handler has not seen. Run the handler
++		 * again, since the client ends there when its last channel is
++		 * gone, and nothing may come to wake select() again. */
++		if (ses.chancount < chancount) {
++			loophandler();
++		}
++
+ 		/* process session socket's outgoing data */
+ 		if (ses.sock_out != -1) {
+ 			if (!isempty(&ses.writequeue)) {
