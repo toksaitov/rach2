@@ -119,7 +119,11 @@ static struct mm *oom_spaces;
  * within the last STALL_WINDOW, and over the STALL_TICKS the working set
  * read back at a STALL_REFAULT_PART of memory at least, or left with no
  * frame to come back to. Short is the free count under the low watermark at
- * some tick. Thrown out is a page of the working set read back, or a second
+ * some tick, or under the high watermark while kswapd reclaims toward it:
+ * the allocation that takes the count under the low watermark wakes
+ * kswapd, which keeps it between the two marks while the working set is
+ * thrown out, so that a tick seldom finds it under the low one. Thrown out
+ * is a page of the working set read back, or a second
  * with the free count under the min watermark at some tick and no page sent
  * to swap, written to an area or stored in zswap's pool, or a second in which
  * a user page found no free frame at all; no frame to come back to is one of
@@ -170,6 +174,9 @@ static process_t *kswapd;
 static wait_queue_t kswapd_wq;
 static volatile int kswapd_woken;
 static volatile uint32_t kswapd_failures;
+/* Whether kswapd is in a turn's reclaim, for the stall rule's sign that
+ * memory is short (`stall_note`). */
+static volatile int kswapd_busy;
 
 /* The turns kswapd has taken since boot, for /proc/vmstat's pageoutrun;
  * the direct reclaims in a row that made no progress, a row the free count's
@@ -184,9 +191,9 @@ static uint64_t scanned_direct, scanned_kswapd, throttles;
 
 /* The rule of a sustained stall (`stall_note`): the tick of its last
  * reading, the working set read back and the pages sent to swap by then,
- * and whether a tick since found the free count under the low watermark and
- * under the min watermark; the last tick under the low watermark, and the
- * last readings that found the working set read back, found a second
+ * and whether a tick since found memory short and the free count under the
+ * min watermark; the last tick that found memory short, and the last
+ * readings that found the working set read back, found a second
  * under the min watermark with nothing sent to swap, and found a second in
  * which a user page had no frame; whether the rule has held since the tick
  * `stall_since_tick`, the working set read back by then, and whether no
@@ -1204,7 +1211,9 @@ static void kswapd_main(void)
         }
         current_proc->in_syscall = 1;
         (void)reclaim_churn(&kswapd_refaults);
+        kswapd_busy = 1;
         got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
+        kswapd_busy = 0;
         current_proc->in_syscall = 0;
         kswapds++;
         if ((got == 0 || got <= reclaim_churn(&kswapd_refaults)) &&
@@ -1293,8 +1302,8 @@ static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
 /**
  * Judge the rule of a sustained stall at the tick, as `mem_tick` says. The
  * pressure is read once a second, and the rule's time starts again at a
- * reading that finds the pressure under STALL_FULL_PCT, or no tick under
- * the low watermark, or neither sign of the working set thrown out, within
+ * reading that finds the pressure under STALL_FULL_PCT, or no tick that
+ * found memory short, or neither sign of the working set thrown out, within
  * the last STALL_WINDOW, or a window of progress (`stall_progress`); it
  * starts only at a reading that finds a sign of its own second, so that a
  * load that held the pressure past the limit while it wrote memory out
@@ -1327,7 +1336,7 @@ static void stall_note(size_t free)
     uint32_t full;
     int fresh, progress;
 
-    if (free < wmark_low) {
+    if (free < wmark_low || (kswapd_busy && free < wmark_high)) {
         stall_short = 1;
     }
     if (free < wmark_min) {
@@ -1416,7 +1425,7 @@ static void stall_act(void)
     if (stall_due && !mem_oom_dying_in(NULL, NULL)) {
         klog(KLOG_WARN, "memory",
              "oom: stall: full %d%% over 10 s, held %d s, %lu pages of the working set read "
-             "back, %ld frames free under the %s mark %ld",
+             "back, %ld frames free, the %s mark %ld",
              (int)due_full, (int)(due_ticks / TICK_HZ), (unsigned long)due_refaults,
              (long)frame_free_count(), due_starved ? "min" : "low",
              (long)(due_starved ? wmark_min : wmark_low));

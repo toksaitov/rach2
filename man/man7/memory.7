@@ -53,8 +53,9 @@ It also ends one, the same way, when memory's full pressure over ten
 seconds, as
 .Pa /proc/pressure/memory
 counts it for the processor that stalls, has stood at 50% or more for 20
-seconds while free memory went under the low watermark and the working set
-was thrown out, its pages read back or left with free memory under the min
+seconds while free memory went under the low watermark, or stood under the
+high watermark while kswapd reclaimed toward it, and the working set was
+thrown out, its pages read back or left with free memory under the min
 watermark and nothing sent to swap, or with no free frame at all, within
 every 10 seconds, as
 systemd-oomd ends a unit with Fedora's limit; it ends none while free
@@ -143,7 +144,7 @@ The victim of a sustained stall follows what the rule read, the free
 frames against the min or the low watermark:
 .Bd -literal -offset indent
 memory: oom: stall: full N% over 10 s, held N s, N pages of the working
-set read back, N frames free under the MARK mark N
+set read back, N frames free, the MARK mark N
 .Ed
 .Pp
 or, when no process may be ended,
