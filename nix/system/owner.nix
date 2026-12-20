@@ -1,29 +1,60 @@
-# Who signs in to a real machine over SSH: its owner and the team, as root,
-# and nobody by a key of the clone that built the system. tools/flow/machines
-# names this file beside lenovo.nix, release.sh writes the owner's public keys
-# to krffs/machine_authorized_keys before the build, and team_authorized_keys
+# Who signs in to a real machine: over SSH its owner and the team, as root,
+# and nobody by a key of the clone that built the system; at the screen only
+# the accounts its owner made. tools/flow/machines names this file beside
+# lenovo.nix, release.sh writes the owner's public keys to
+# krffs/machine_authorized_keys before the build, and team_authorized_keys
 # holds the team's, each taken only from Tailscale's addresses.
-{ lib, ... }:
+{ config, lib, ... }:
 let
   owner = ../../krffs/machine_authorized_keys;
+
+  # The accounts that the desktop and the development logins give every other
+  # system, a demonstration's and the tests'. A test that needs one on this
+  # machine makes it for its run and removes it.
+  gone = [
+    "desktop"
+    "test"
+  ];
+  greeter = config.users.users.greeter.home or "/var/lib/rach2-greeter";
 in
 {
-  users.users.root.openssh.authorizedKeys.keyFiles = lib.mkForce [
-    (
-      if builtins.pathExists owner then
-        owner
-      else
-        throw "krffs/machine_authorized_keys, the public keys of the machine's owner, is missing"
-    )
-    ./team_authorized_keys
-  ];
-  # The test account keeps its password, which only the screen's logins take.
-  # Its number leaves 1000 to the owner's account, which has that number on
-  # the machine's other system, with which this one shares /data; `useradd -u
-  # 1000` makes it, since useradd alone gives one more than the highest
-  # number in use.
-  users.users.test = {
-    openssh.authorizedKeys.keyFiles = lib.mkForce [ ];
-    uid = lib.mkForce 1099;
+  users.users = {
+    root.openssh.authorizedKeys.keyFiles = lib.mkForce [
+      (
+        if builtins.pathExists owner then
+          owner
+        else
+          throw "krffs/machine_authorized_keys, the public keys of the machine's owner, is missing"
+      )
+      ./team_authorized_keys
+    ];
+  }
+  // lib.genAttrs gone (_: {
+    enable = false;
+  });
+
+  # A generation that declared one of them made it, and NixOS removes such an
+  # account from the account files when a later generation drops it, but
+  # leaves its home and what the system kept of it. This removes those once
+  # the account is gone, at the activation of each boot and switch, and an
+  # earlier generation's activation makes the account and its home again.
+  # The login window's remembered name goes too when it is one of them, so
+  # that the window does not offer it.
+  system.activationScripts.rach2-gone-accounts = {
+    deps = [ "users" ];
+    text = ''
+      for name in ${lib.escapeShellArgs gone}; do
+        ! grep -q "^$name:" /etc/passwd || continue
+        if [ -d "/home/$name" ] && [ ! -L "/home/$name" ]; then
+          rm -rf --one-file-system "/home/$name"
+          echo "rach2: removed /home/$name, the home of the account $name, which this system has not"
+        fi
+        rm -f "/var/lib/AccountsService/users/$name" "/var/lib/AccountsService/icons/$name"
+        last=${lib.escapeShellArg greeter}/.cache/rach2-greeter/last
+        if [ -f "$last" ] && [ "$(head -n 1 "$last")" = "$name" ]; then
+          rm -f "$last"
+        fi
+      done
+    '';
   };
 }
