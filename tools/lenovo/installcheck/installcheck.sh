@@ -133,7 +133,7 @@ summary()
         if (launcher == "-" || launcher == "")
             print "remote desktop settings: no launcher found"
         else
-            printf "remote desktop settings: XDG_CONFIG_HOME %s, from %s\n", remote == "-" ? "not set" : remote, launcher
+            printf "remote desktop settings: XDG_CONFIG_HOME %s, from %s\n", (remote == "-" ? "not set" : remote), launcher
     }' "$1"
 }
 
