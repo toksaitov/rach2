@@ -4054,15 +4054,16 @@ static int scope_text(const struct vfs_scope *scope, const char *path, char *out
 }
 
 int vfs_resolve_scoped(const struct vfs_scope *scope, const char *path, int flags,
-                       struct vfs_ref *out, char *leaf, char *real)
+                       struct vfs_ref *out, char *leaf, char *real, struct vfs_name **entry)
 {
     int scoped = (scope->resolve & (VFS_RESOLVE_BENEATH | VFS_RESOLVE_IN_ROOT)) != 0;
     struct walk_record record;
     char *joined;
     int rc;
 
+    *entry = NULL;
     record.real = real;
-    record.entry = NULL;
+    record.entry = entry;
     record.scope = scope;
     record.dir = NULL;
     flags &= VFS_WALK_NOFOLLOW | VFS_WALK_LOCK | VFS_WALK_CREATE;

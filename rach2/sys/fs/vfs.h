@@ -1124,12 +1124,14 @@ struct vfs_scope {
  * EXDEV.
  *
  * `flags` takes VFS_WALK_NOFOLLOW, VFS_WALK_LOCK and VFS_WALK_CREATE, whose
- * missing name goes in `leaf`, of VFS_NAME_MAX + 1 bytes.
+ * missing name goes in `leaf`, of VFS_NAME_MAX + 1 bytes. The final entry
+ * of a file that is no directory goes in `*entry`, as `vfs_resolve_entry`
+ * captures it, NULL for none, for the caller to put.
  * Returns 0 or VFS_MISSING with `out` held, or `vfs_resolve`'s errors and
  * those above.
  */
 int vfs_resolve_scoped(const struct vfs_scope *scope, const char *path, int flags,
-                       struct vfs_ref *out, char *leaf, char *real);
+                       struct vfs_ref *out, char *leaf, char *real, struct vfs_name **entry);
 
 /** Move the walk sequence (`vfs_seq_begin`, walkseq.h) for a change of
  * what a mount namespace sees mounted where: a mount, an unmount, a copy, a
@@ -1140,14 +1142,14 @@ void vfs_mounts_changed(void);
  * Make every walk of the calling thread a replay of the walk an openat2
  * checked, until `vfs_replay_end`: the path it is given is the real path
  * that walk took, whose page keeps the node the walk reached, or the parent
- * of a last name it may create, as its start (`path_buf_set_dir`), so that
- * the replay goes on from that node and no change elsewhere can show it
- * another file. It may follow no link but those of /proc to an object,
- * which `magic` allows; one that meets another link, which only a change of
- * that last name puts there, answers -EAGAIN instead of going where the
- * checked walk did not. A non-NULL `xdev`, which the caller keeps held, is
- * the mount NO_XDEV preserves, including when a descriptor link changes its
- * target before the replay follows it.
+ * of a last name it may create or of a file's entry it recorded, as its
+ * start (`path_buf_set_dir`), so that the replay goes on from that node and
+ * no change elsewhere can show it another file. It may follow no link but
+ * those of /proc to an object, which `magic` allows; one that meets another
+ * link, which only a change of that last name puts there, answers -EAGAIN
+ * instead of going where the checked walk did not. A non-NULL `xdev`, which
+ * the caller keeps held, is the mount NO_XDEV preserves, including when a
+ * descriptor link changes its target before the replay follows it.
  */
 void vfs_replay(int magic, struct vfs_mount *xdev);
 

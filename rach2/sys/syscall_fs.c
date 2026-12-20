@@ -7334,18 +7334,20 @@ int32_t mount_place_open(const struct vfs_place *at, int flags)
 
 /**
  * Finish the path `real`, `len` bytes, that an openat2's walk reached: the
- * missing name `leaf` the open may create after it when `rc` is
- * VFS_MISSING, and "//" before it when the walk began `outside` the
- * caller's root, as `copy_path_at` marks such a path. 0, or -ENAMETOOLONG.
+ * last name `leaf` after it when `append` is set, the missing name the open
+ * may create or the file's name the replay looks up again
+ * (`openat2_entry_start`), and "//" before it when the walk began `outside`
+ * the caller's root, as `copy_path_at` marks such a path. 0, or
+ * -ENAMETOOLONG.
  */
-static int32_t openat2_real(char *real, uint32_t len, int rc, const char *leaf, int outside)
+static int32_t openat2_real(char *real, uint32_t len, int append, const char *leaf, int outside)
 {
     uint32_t ll = (uint32_t)k_strlen(leaf);
 
     if (real[0] == '\0') {
         return -ENAMETOOLONG;
     }
-    if (rc == VFS_MISSING) {
+    if (append) {
         if (len + 1 + ll + 1 > VFS_PATH_MAX) {
             return -ENAMETOOLONG;
         }
@@ -7446,26 +7448,52 @@ struct openat2_checked {
 };
 
 /**
+ * Keep the directory of `entry`, the entry of the file whose path is
+ * `real` that the checked walk recorded, as the start of the replay's walk,
+ * and move the path's last name to `leaf`, which the replay looks up again
+ * there. The open then records the entry as an open of a file by its name
+ * always does (`vfs_resolve_entry`): a file of a type whose `path` gives no
+ * file's, tmpfs among them, is named by its entry alone, as a bind through
+ * /proc/self/fd names its source (`mount_fd_path`).
+ */
+static void openat2_entry_start(char *real, struct vfs_name *entry, char *leaf)
+{
+    char *slash = real + k_strlen(real);
+    struct vfs_ref dir;
+
+    while (slash > real && *slash != '/') {
+        slash--;
+    }
+    k_strncpy(leaf, slash + 1, VFS_NAME_MAX + 1);
+    slash[slash == real ? 1 : 0] = '\0';
+    vfs_name_dir(entry, &dir);
+    path_buf_set_dir(real, dir.mnt, dir.node, real);
+    vfs_desc_close(dir.mnt, dir.node, NULL);
+}
+
+/**
  * The walk of an openat2 path `name` under `resolve` (`vfs_resolve_scoped`),
  * from the directory `dirfd` names: the path it reaches, from the caller's
- * root, into `real`, with the last name it may create after it, and the
- * node it reached, or the parent of that name, kept in the page as the
- * start of the replay's walk (`path_buf_set_dir`). `walk` has the walk's
- * VFS_WALK_ flags. A link of /proc to an object at the end of the path,
- * /proc/PID/fd/N or a namespace's, which the system call layer follows
- * itself, is judged here as the walk judges one on the way. Under NO_XDEV
- * keep the mount's root in `checked->xdev`, to put after the replay.
- * Returns 0, or the walk's error.
+ * root, into `real`, and the start of the replay's walk kept in the page
+ * (`path_buf_set_dir`): the parent of the last name the open may create,
+ * the directory of a file's entry the walk recorded, whose name the replay
+ * looks up again (`openat2_entry_start`), or else the node the walk
+ * reached. `walk` has the walk's VFS_WALK_ flags. A link of /proc to an
+ * object at the end of the path, /proc/PID/fd/N or a namespace's, which the
+ * system call layer follows itself, is judged here as the walk judges one
+ * on the way. Under NO_XDEV keep the mount's root in `checked->xdev`, to
+ * put after the replay. Returns 0, or the walk's error.
  */
 static int32_t openat2_walk(int dirfd, const char *name, uint32_t resolve, int walk, char *real,
                             struct openat2_checked *checked)
 {
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_scope scope;
+    struct vfs_name *entry;
     struct vfs_ref ref;
     char *anchor = path_buf_get();
     const struct vpath *vp;
-    int outside = 0;
+    int outside = 0, named, append;
     int32_t rc;
 
     rc = anchor ? openat2_anchor(dirfd, name, resolve, &scope, anchor, &outside) : -ENOMEM;
@@ -7473,13 +7501,15 @@ static int32_t openat2_walk(int dirfd, const char *name, uint32_t resolve, int w
         path_buf_put(anchor);
         return rc;
     }
-    rc = vfs_resolve_scoped(&scope, name, walk, &ref, leaf, real);
+    rc = vfs_resolve_scoped(&scope, name, walk, &ref, leaf, real, &entry);
     vfs_ref_release(&scope.anchor);
     path_buf_put(anchor);
     if (rc < 0) {
         return rc;
     }
     vp = rc == 0 && !(walk & VFS_WALK_NOFOLLOW) ? vfs_synth_vpath(ref.mnt, ref.node) : NULL;
+    named = rc == 0 && entry != NULL;
+    append = rc == VFS_MISSING || named;
     if (rc == 0) {
         rc = openat2_magic(vp, ref.mnt, resolve);
     }
@@ -7489,15 +7519,21 @@ static int32_t openat2_walk(int dirfd, const char *name, uint32_t resolve, int w
         vfs_ref_hold(&checked->xdev);
         vfs_desc_open(checked->xdev.mnt);
     }
-    path_buf_set_dir(real, ref.mnt, ref.node, real);
+    if (!named) {
+        path_buf_set_dir(real, ref.mnt, ref.node, real);
+    }
     if (walk & VFS_WALK_LOCK) {
         vfs_walk_unlock(ref.mnt);
     }
+    if (named) {
+        openat2_entry_start(real, entry, leaf);
+    }
     vfs_ref_release(&ref);
+    vfs_name_put(entry);
     if (rc < 0) {
         return rc;
     }
-    return openat2_real(real, (uint32_t)k_strlen(real), rc, leaf, outside);
+    return openat2_real(real, (uint32_t)k_strlen(real), append, leaf, outside);
 }
 
 /** Release the mount and root kept across an openat2 replay, if any. */
