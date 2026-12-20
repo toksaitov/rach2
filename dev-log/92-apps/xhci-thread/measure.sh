@@ -2,8 +2,10 @@
 # measure.sh LABEL: one run of the stall load on the Lenovo with its USB
 # readers, which stream the UVC camera (camera.pl) and take the USB
 # keyboard's presses, and bkl/trace intervals during the hold; the readings
-# and the kernel's log after the run go to T/LABEL. Stops the load at once
-# when a session other than root's or the greeter's appears on the Lenovo.
+# and the kernel's log after the run go to T/LABEL, and its USB and hub lines
+# as they come to T/LABEL/usb.txt, since the lines of reclaim can overrun the
+# kernel's ring before the run ends. Stops the load at once when a session
+# other than root's or the greeter's appears on the Lenovo.
 # N, 6621 unless given, is the card whose names the load was built with: its
 # directory /data/trial/N and its groups N-low, N-high and N-load.
 
@@ -28,6 +30,7 @@ owner()
 stop_all()
 {
     log "stopping: $1"
+    [ -z "${follow:-}" ] || kill "$follow" 2>/dev/null
     timeout 30 "$L" "[ -f $D/load.pid ] && kill -KILL -- -\$(cat $D/load.pid)"
     sleep 2
     timeout 60 "$L" "rmdir /sys/fs/cgroup/$N-low /sys/fs/cgroup/$N-high /sys/fs/cgroup/$N-load; rm -rf $D/load $D/load.pid"
@@ -46,8 +49,9 @@ if [ "$have" != "$want" ]; then
 fi
 log "load staged, sha256 $have"
 
-# The camera, which no other program may hold: the load streams it.
-timeout 30 "$L" "[ -c /dev/video0 ] && ! fuser /dev/video0 2>/dev/null | grep -q '[0-9]'" ||
+# The camera, which no other program may hold: the load streams it. The
+# installed root has no fuser, so the open files are read from /proc.
+timeout 30 "$L" "[ -c /dev/video0 ] && ! ls -l /proc/[0-9]*/fd 2>/dev/null | grep -q ' /dev/video0\$'" ||
     { log "refused: no /dev/video0, or a program holds it"; exit 1; }
 
 timeout 60 "$L" "mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
@@ -58,6 +62,8 @@ grep -q '^port .* class 3 protocol 1 ' "$R/pre.txt" && log "keyboard present" ||
 vector=$(sed -n 's/^ *\([0-9]*\):.*xhci$/\1/p' "$R/pre.txt" | head -1)
 ktid=$(awk '$2 == "kusbd" { print $1 }' "$R/pre.txt" | head -1)
 log "vector ${vector:-none} kusbd ${ktid:-none}"
+"$L" 'dmesg -w | grep --line-buffered -e usb -e hub' > "$R/usb.txt" 2>&1 &
+follow=$!
 
 timeout 30 "$L" "echo 0 > /sys/kernel/debug/bkl/calls; echo 0 > /sys/kernel/debug/bkl/long"
 timeout 30 "$L" "cd $D; setsid nohup sh -c 'echo -1000 > /proc/self/oom_score_adj; exec ./stall-load run' > load.log 2>&1 < /dev/null & echo \$! > $D/load.pid"
@@ -105,4 +111,5 @@ echo ==pump; cat /sys/kernel/debug/usb/pump; echo ==usb; cat /proc/usb; echo ==s
 echo ==interrupts; cat /proc/interrupts; echo ==dmesg; dmesg | tail -80" > "$R/post.txt" 2>&1
 timeout 60 "$L" "rmdir /sys/fs/cgroup/$N-low /sys/fs/cgroup/$N-high /sys/fs/cgroup/$N-load; rm -rf $D/load $D/load.pid $D/load.log; ls -la $D"
 timeout 60 "$L" dmesg > "$R/dmesg.txt" 2>&1
+kill "$follow" 2>/dev/null
 log "cleaned"

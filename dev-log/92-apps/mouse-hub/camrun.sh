@@ -10,7 +10,9 @@
 # the mouse without pause as Rach2 does, records USB traffic other than
 # isochronous with usbmon, and reads the controller's slot and endpoint
 # contexts from debugfs before and after. With STOP=1 the run ends 20 s
-# after the first time a hub port's device leaves. It stops at once, and
+# after the first time a hub port's device leaves. On Rach2 the kernel's USB
+# and hub lines go to usb.txt as they come, since the lines of reclaim can
+# overrun the kernel's ring before the run ends. It stops at once, and
 # removes what it started, when a session of the owner's appears.
 # CAMRUN_SSH, when set, is the command that runs a command on the system in
 # place of the two above, for a rehearsal in a guest.
@@ -49,6 +51,7 @@ owner()
 
 finish()
 {
+    [ -z "${follow:-}" ] || kill "$follow" 2>/dev/null
     run 30 "[ -f $D/camload.pid ] && kill -TERM -- -\$(cat $D/camload.pid); sleep 2; [ -f $D/usbmon.pid ] && kill -- -\$(cat $D/usbmon.pid); true"
     run 60 "cat $D/camload.log" > "$R/camload.log" 2>&1
     run 60 dmesg > "$R/dmesg.txt" 2>&1
@@ -78,7 +81,7 @@ if [ "$have" != "$want" ]; then
     [ "$have" = "$want" ] || { log "staged camload's hash $have is not $want"; exit 1; }
 fi
 log "camload staged, sha256 $have"
-run 30 "[ -c /dev/video0 ] && ! fuser /dev/video0 2>/dev/null | grep -q '[0-9]'" ||
+run 30 "[ -c /dev/video0 ] && ! ls -l /proc/[0-9]*/fd 2>/dev/null | grep -q ' /dev/video0\$'" ||
     { log "refused: no /dev/video0, or a program holds it"; exit 1; }
 
 run 60 "uname -a; cat /proc/cmdline; df -k $D; cat /proc/meminfo | head -3
@@ -90,6 +93,10 @@ cat /sys/kernel/debug/usb/xhci/*/devices/*/slot-context /sys/kernel/debug/usb/xh
     run 30 "for p in /sys/bus/usb/devices/*/power/control; do echo \$p \$(cat \$p); done > $D/power.txt; for p in /sys/bus/usb/devices/*/power/control; do echo on > \$p; done"
     run 30 "modprobe usbmon && cd $D || exit 1; setsid nohup sh -c 'cat /sys/kernel/debug/usb/usbmon/0u | grep --line-buffered -v \" Z[io]:\" > usbmon.txt' > /dev/null 2>&1 < /dev/null & echo \$! > $D/usbmon.pid" ||
         stop_all "usbmon would not start"
+fi
+if [ "$SYSTEM" = rach2 ]; then
+    ${CAMRUN_SSH:-sh "$H/../xhci-thread/L"} 'dmesg -w | grep --line-buffered -e usb -e hub' > "$R/usb.txt" 2>&1 &
+    follow=$!
 fi
 run 30 "cd $D || exit 1; setsid nohup ./camload $SECONDS_ $D $MIB > camload.log 2>&1 < /dev/null & echo \$! > $D/camload.pid"
 log "camload started: $SECONDS_ s, $MIB MiB files"
