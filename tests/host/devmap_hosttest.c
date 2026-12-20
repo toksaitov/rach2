@@ -339,6 +339,10 @@ void sched_take_preempt(void)
 void sched_give_way(void)
 {}
 
+/** Nothing: no other thread waits for the big lock. */
+void bkl_mem_break(void)
+{}
+
 /** Nothing: the test has no address space that counts its resident pages. */
 void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS])
 {

@@ -90,6 +90,10 @@ void sched_give_way(void)
     }
 }
 
+/** Nothing: swapoff's walk has no other thread to let the big lock go to. */
+void bkl_mem_break(void)
+{}
+
 /* When positive, the allocation that counts it down to zero fails. */
 static int heap_fails_in;
 

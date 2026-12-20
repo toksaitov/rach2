@@ -721,6 +721,11 @@ void sched_give_way(void)
     model_give_ways++;
 }
 
+/** No other thread waits for the big lock in the model, and no background
+ * reclaimer runs: nothing. */
+void bkl_mem_break(void)
+{}
+
 /** Release the files whose last region went, as mm.c's does with no lock
  * held. */
 void mm_reap(void)

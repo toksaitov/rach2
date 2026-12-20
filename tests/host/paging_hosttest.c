@@ -1480,6 +1480,10 @@ void sched_give_way(void)
     give_ways++;
 }
 
+/** Nothing: no other thread waits for the big lock. */
+void bkl_mem_break(void)
+{}
+
 /**
  * The give-ways of the walks that free an address space of 1,000 page
  * tables: `free_user_pages` gives way after each table, and
