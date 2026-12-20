@@ -19,6 +19,7 @@ in
     ../apps/claude
     ../apps/clion
     ../apps/games
+    ../apps/git
     ../apps/idea
     ../apps/java
     ../apps/libreoffice

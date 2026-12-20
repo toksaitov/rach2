@@ -1,0 +1,16 @@
+# Git
+
+The module gives the installed system Git, which it otherwise lacks: the GNU root's own `git`, run from that root by [the GNU root's launcher](../gnu), the build that the root's GitHub CLI (`gh`) and Git LFS (`git-lfs`) run with and call.
+
+## Use
+
+Run `git` from a terminal, with the same arguments as on the GNU root, or from a program that runs `git` from `PATH`, as an editor does. `git lfs` runs the root's Git LFS. The credential helper that `gh auth login` or `gh auth setup-git` writes in `~/.gitconfig`, `/usr/bin/gh auth git-credential`, is the root's `gh`, which this `git` finds.
+
+## Design
+
+Git comes from the root, as `gh` and `git-lfs` do, and not from nixpkgs, since each of the three names the others by their paths in the root: `gh` writes its own path there, `/usr/bin/gh`, as Git's credential helper, and Git LFS runs the root's `git`. A `git` of the system would find no `/usr/bin/gh`.
+
+## Limits
+
+* What `git` starts is the root's: its hooks, `!` aliases, `ssh` and editor, with the root's `/etc/gitconfig`.
+* Started under `/etc` or a directory of the root, such as `/usr` or `/opt`, it starts in the home, as the launcher says on stderr.
