@@ -120,13 +120,11 @@ static struct mm *oom_spaces;
  * journald and sshd's listener (nix/memory). */
 #define RESERVE_SPARED_ADJ (-500)
 
-/* The part of its score a space loses each second of the reserve's ranking
- * (`rank_note`), so that the score holds about the frames of the last 16
- * seconds: a runaway whose faults stop when swap is full stays first through
- * the stall rule's 20 s to its kill, where a score halved each second fell
- * below systemd-timesyncd's in case 3's guest, which was then refused at the
- * reserve while the runaway took from it. */
-#define RANK_DECAY_PART 16u
+/* How many seconds after a thread of a space last asked for a frame the
+ * reserve's ranking still counts the space (`rank_note`): a runaway refused
+ * at the reserve asks again within ticks, and one waiting out a long reclaim
+ * within seconds, so that it stays first to its kill. */
+#define RANK_RECENT 8u
 
 /* How long direct reclaim must have made no progress, beside the
  * RECLAIM_RETRIES reclaims, before it chooses a victim: a second, so that a
@@ -482,31 +480,30 @@ void mem_frames_ran_out(void)
 
 static int oom_system_task(const process_t *p);
 
-/** Whether the current thread's space ranks first among those that take
- * frames (`rank_note`) and its process is not one the ranking spares: pid
- * 1, a kernel thread, or one at RESERVE_SPARED_ADJ or below. */
-static int rank_first(const process_t *p)
+/** Whether the process of `p` is one the reserve's ranking spares: pid 1, a
+ * kernel thread, or one at RESERVE_SPARED_ADJ or below. */
+static int rank_spared(const process_t *p)
 {
-    return p->mm && p->mm->rank_first == rank_second && p->tg->oom_score_adj > RESERVE_SPARED_ADJ &&
-           !oom_system_task(p);
+    return p->tg->oom_score_adj <= RESERVE_SPARED_ADJ || oom_system_task(p);
 }
 
-/** Count a frame given to the current thread, or refused it, toward its
- * space's rank: a refused fault asks again a tick later, so a runaway that
- * waits at the reserve still counts what it asks for. */
+/** Whether the current thread's space ranks first among those that ask for
+ * frames (`rank_note`) and its process is not one the ranking spares. */
+static int rank_first(const process_t *p)
+{
+    return p->mm && p->mm->rank_first == rank_second && !rank_spared(p);
+}
+
+/** Mark the current thread's space as one that asks for frames, for the
+ * reserve's ranking: a frame given or refused. A refused fault asks again
+ * within ticks, so a runaway that waits at the reserve stays marked. */
 static void rank_count(void)
 {
     struct mm *mm = current_proc && !in_interrupt() ? current_proc->mm : NULL;
-    uint32_t second = rank_second;
 
-    if (!mm) {
-        return;
+    if (mm) {
+        mm->rank_asked = rank_second;
     }
-    if (mm->rank_second != second) {
-        mm->rank_second = second;
-        mm->rank_taken = 0;
-    }
-    mm->rank_taken++;
 }
 
 /**
@@ -524,8 +521,9 @@ static void rank_count(void)
  * waiting for reclaim. A fault from user mode has no such right, as Linux
  * gives root none for user pages.
  *
- * Of the rest, the whole reserve is kept from the space that took the most
- * frames in the last seconds (`rank_note`) and from swapoff's reading back,
+ * Of the rest, the whole reserve is kept from the space that ranks first,
+ * the one the rule of a sustained stall would end of those that asked for
+ * frames in the last seconds (`rank_note`), and from swapoff's reading back,
  * whose shortage fails the swapoff, and only its lower half from every
  * other thread. A runaway, whose faults would otherwise take each frame the
  * swap writer gives back before a program that waits for one, so waits for
@@ -1631,20 +1629,24 @@ static void stall_note(size_t free)
 }
 
 /**
- * Rank the spaces by the frames their threads took or were refused, once a
- * second from the tick (`rank_count`): each space's score loses a
- * RANK_DECAY_PART and gains the frames of the second that ended, and the
- * space with the highest ranks first for the next second, the one
- * the whole reserve is kept from (`reserve_floor`). A space that took
- * nothing ranks nowhere. A spared process's space, pid 1's, a kernel
- * thread's or one at RESERVE_SPARED_ADJ or below, may rank first, and then
- * the reserve is kept from none: the next would be a program that only
- * waits beside it. The big lock is held.
+ * Rank the spaces once a second from the tick: of those a thread of which
+ * asked for a frame in the last RANK_RECENT seconds (`rank_count`), the one
+ * the rule of a sustained stall would end first ranks first for the next
+ * second, the one the whole reserve is kept from (`reserve_floor`). Its
+ * measure is the stall rule's (`oom_badness`), the pages the space holds in
+ * memory and in swap, each oom_score_adj point weighing a thousandth of
+ * memory, less the pages of its tables, whose count walks them. So a
+ * runaway stays first while it asks, through the minute or more in which
+ * swap is full and its faults are refused, and the space that waits at the
+ * reserve is the one the rule ends. A spared process (`rank_spared`) never
+ * ranks. The big lock is held.
  */
 static void rank_note(void)
 {
     uint64_t now = tick_count();
-    uint32_t second = rank_second, best = 0, taken;
+    uint32_t second = rank_second;
+    size_t total = frame_total_count();
+    int64_t best = 0, score;
     const process_t *p;
     struct mm *first = NULL, *mm;
 
@@ -1657,11 +1659,15 @@ static void rank_note(void)
         if (!mm || p->state == PROC_UNUSED || mm->rank_scored == second) {
             continue;
         }
-        taken = mm->rank_second == second ? mm->rank_taken : 0;
-        mm->rank_score = mm->rank_score - mm->rank_score / RANK_DECAY_PART + taken;
         mm->rank_scored = second;
-        if (mm->rank_score > best) {
-            best = mm->rank_score;
+        if (mm->rank_asked == 0 || second - mm->rank_asked >= RANK_RECENT || mm->oom_victim ||
+            p->tg->exiting || rank_spared(p)) {
+            continue;
+        }
+        score = (int64_t)(mm_resident(mm) + mm_swapents(mm)) +
+                (int64_t)p->tg->oom_score_adj * (int64_t)(total / 1000u);
+        if (!first || score > best) {
+            best = score;
             first = mm;
         }
     }

@@ -35,9 +35,10 @@
  *
  * A reserve, a thirty-second of managed memory, is kept for the kernel's
  * own completion and writeback, for reclaim, for an administrator and for
- * a process on its way out. The process whose space took the most frames
- * in the last seconds is refused every frame of it, and the others its
- * lower half: a frame of a process without privilege (`proc_privileged`)
+ * a process on its way out. The process whose space the rule of a
+ * sustained stall would end first, of those that asked for frames in the
+ * last seconds, is refused every frame of it, and the others its lower
+ * half: a frame of a process without privilege (`proc_privileged`)
  * and a user page of any process's fault from user mode, unless the
  * process is reclaiming or exiting. So a runaway waits for reclaim at the
  * reserve while the services beside it still take their frames, a dying
@@ -160,18 +161,19 @@ void mem_tick(void);
  * Whether a frame may be taken now: 1 unless the caller acts for a process
  * without privilege that is neither reclaiming nor exiting, as an OOM
  * victim or of its own accord, and the free count is at or below its
- * floor: the reserve for the process whose space took the most frames in
- * the last seconds, unless its oom_score_adj is -500 or below, and for one
+ * floor: the reserve for the process whose space ranks first, the one the
+ * rule of a sustained stall would end of those that asked for frames in the
+ * last seconds, unless its oom_score_adj is -500 or below, and for one
  * reading pages back for swapoff, and half the reserve for any other. A
  * privileged process is refused the same way a user page, `user_page`
  * nonzero, for a fault from user mode (`in_fault`), and any other frame
  * never. An interrupt handler and the kernel outside any process may always
- * take one. A frame given counts toward the space's rank. A refusal gives
- * the thread a turn (`frame_turn` in its record) and marks its system call
- * (`call_refused`, `mem_call_wait`); a refusal at the floor also keeps a
- * sixteenth of the reserve above each floor for a few ticks, in which those
- * refused at that floor take a frame there only with a turn, and each such
- * frame uses one of it.
+ * take one. A frame given or refused marks the space for the ranking. A
+ * refusal gives the thread a turn (`frame_turn` in its record) and marks
+ * its system call (`call_refused`, `mem_call_wait`); a refusal at the floor
+ * also keeps a sixteenth of the reserve above each floor for a few ticks,
+ * in which those refused at that floor take a frame there only with a
+ * turn, and each such frame uses one of it.
  */
 int mem_may_take(int user_page);
 

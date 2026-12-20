@@ -205,17 +205,13 @@ struct mm {
     struct mm *oom_next;
     int oom_group;
     uint64_t oom_refused;
-    /* The reserve's ranking of the spaces by the frames their threads take
-     * or are refused (pressure.c, `rank_note`): the frames of the ranking's
-     * second `rank_second`, the score, which loses a sixteenth each second
-     * and gains the frames of the second that ended, the second whose end
-     * last scored the space, and the second in which it ranks first, the
-     * only one the reserve itself is kept from. Written without a lock; a
-     * lost count only shifts the ranking. 0 in a new space and in a fork's
-     * copy. */
-    uint32_t rank_taken;
-    uint32_t rank_second;
-    uint32_t rank_score;
+    /* The reserve's ranking of the spaces that ask for frames (pressure.c,
+     * `rank_note`), in its seconds: the last in which a thread of the space
+     * was given or refused a frame, the last whose ranking read the space,
+     * and the one in which it ranks first, the only one the reserve itself
+     * is kept from. Written without a lock; a lost write only shifts the
+     * ranking a second. 0 in a new space and in a fork's copy. */
+    uint32_t rank_asked;
     uint32_t rank_scored;
     uint32_t rank_first;
     /* The protection keys the space has allocated, bit k for key k, and the
