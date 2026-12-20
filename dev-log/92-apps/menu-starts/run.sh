@@ -9,7 +9,12 @@
 #   sh run.sh machine          log the account in at the login window
 #   sh run.sh remote           connect the remote desktop's client as it
 #   sh run.sh starts SESSION [NAME...]
-#                              start the programs of programs.list, or NAMEs
+#                              start the programs of programs.list, or NAMEs,
+#                              each with the network when MENU_NET is set
+#   sh run.sh in COMMAND       run COMMAND in the account's session
+#   sh run.sh shot FILE        a picture of the account's session
+#   sh run.sh keys CHORD...    press keys at the machine
+#   sh run.sh type TEXT        type TEXT at the machine
 #   sh run.sh reset            end the account's sessions, restore its home
 #   sh run.sh ssh [COMMAND]    a root shell or COMMAND in the machine
 #   sh run.sh stop             stop the client and the machine
@@ -30,10 +35,17 @@
 # desktop account, with a password of the run's own in the state directory,
 # enrolled for the remote desktop, and gives it the fixture home and
 # Blender's preferences, made by Blender itself in the background with no
-# splash screen. It removes the default route, so that no program reaches
-# beyond the machine but Steam, whose start has the route back (NET `net`).
+# splash screen. It has rdpd draw the remote session in software, since the
+# render node of the LENOVO's module is QEMU's virtio-gpu here, which cannot
+# give the compositor buffers. It removes the default route, so that no
+# program reaches beyond the machine but Steam, whose start has the route back
+# (NET `net`).
+# `in` and `shot` act in the session of the account's oldest panel, as
+# start.sh does; `keys` and `type` are the installed desktop's.
 # `reset` ends every session of the account and gives it the fixture home
-# again, so that each session starts from the same files.
+# again, so that each session starts from the same files. It waits until
+# logind has let the account go, about 10 s after its last session: a login
+# at the window before then fails, task 6701.
 
 set -eu
 
@@ -116,6 +128,13 @@ do_prepare()
     on "id $account > /dev/null 2>&1 || useradd -m -u 1500 -g users -G audio,video,input,render \
         -s /run/current-system/sw/bin/bash $account; id $account"
     printf '%s:%s\n' "$account" "$(cat "$state/password")" | machine ssh chpasswd
+    # The LENOVO's render node is its HD 4400; QEMU's is virtio-gpu, on which
+    # Mesa falls back to kms_swrast, whose dumb buffers a render node refuses,
+    # so the remote session's output never comes. rdpd draws in software, as
+    # on a machine whose module names no node.
+    on 'mkdir -p /run/systemd/system/rdpd.service.d &&
+        printf "[Service]\nEnvironment=RDP_RENDER_NODE=/dev/null\n" > /run/systemd/system/rdpd.service.d/menu-6696.conf &&
+        systemctl daemon-reload'
     machine ssh "rdp-cred add -s $account && systemctl restart rdpd && systemctl is-active rdpd" < "$state/password"
     # Blender's preferences, saved by Blender in a scratch home, with its
     # splash screen off, which a first start without preferences shows.
@@ -202,6 +221,7 @@ do_starts()
             esac
         fi
         [ "$title" != - ] || title=
+        [ -z "${MENU_NET:-}" ] || net=net
         [ "$net" != net ] || on 'ip route add default via 10.0.2.2'
         quoted=$(printf '%s' "$entry" | sed "s/'/'\\\\''/g")
         machine ssh "MENU_OUT=/tmp/menu/shots/$session sh /tmp/menu/start.sh $name '$quoted' $wait $settle '$title'" \
@@ -213,11 +233,33 @@ do_starts()
     done
 }
 
+# panel_env: the shell words that set e to the environ file of the account's
+# oldest panel.
+panel_env="pid=\$(pgrep -o -u $account xfce4-panel) && e=/proc/\$pid/environ"
+
+do_in()
+{
+    quoted=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+    on "$panel_env && cp \$e /tmp/menu/in.env && : > /tmp/menu/in.log &&
+        chown $account /tmp/menu/in.env /tmp/menu/in.log && chmod 600 /tmp/menu/in.env &&
+        systemd-run -q --user -M $account@ --collect -p ExitType=cgroup -- \
+            /run/current-system/sw/bin/python3 /tmp/menu/spawn.py /tmp/menu/in.env /tmp/menu/in.log '$quoted'"
+}
+
+do_shot()
+{
+    on "$panel_env && XDG_RUNTIME_DIR=\$(tr '\0' '\n' < \$e | sed -n 's/^XDG_RUNTIME_DIR=//p') \
+        WAYLAND_DISPLAY=\$(tr '\0' '\n' < \$e | sed -n 's/^WAYLAND_DISPLAY=//p') \
+        python3 /tmp/menu/wl.py shot /tmp/menu/in.png" &&
+        on 'cat /tmp/menu/in.png' > "$1"
+}
+
 do_reset()
 {
     on "loginctl terminate-user $account 2> /dev/null || :
         for i in \$(seq 60); do pgrep -u $account > /dev/null || break; sleep 1; done
-        pgrep -u $account -a || echo 'menu: no process of $account left'"
+        pgrep -u $account -a || echo 'menu: no process of $account left'
+        for i in \$(seq 30); do loginctl show-user $account > /dev/null 2>&1 || break; sleep 1; done"
     do_client_stop
     home
 }
@@ -236,6 +278,15 @@ case $command in
         [ $# -ge 1 ] || fail "starts SESSION [NAME...]"
         do_starts "$@"
         ;;
+    in)
+        [ $# -eq 1 ] || fail "in COMMAND"
+        do_in "$1"
+        ;;
+    shot)
+        [ $# -eq 1 ] || fail "shot FILE"
+        do_shot "$1"
+        ;;
+    keys | type) machine "$command" "$@" ;;
     reset) do_reset ;;
     ssh) machine ssh "$@" ;;
     stop)

@@ -2,7 +2,8 @@
 # order: NAME WAIT SETTLE NET TITLE ENTRY..., as run.sh `starts` reads them.
 # WAIT is how long the first window may take, SETTLE how long it draws before
 # the picture, NET `net` when the program has the network during its start,
-# TITLE the window to wait for, `-` for any, and ENTRY the menu entry's file,
+# TITLE an extended expression for the title and application id, separated
+# by a tab, of the window to wait for, `-` for any, and ENTRY the menu entry's file,
 # or `-` and a command for a program the menu has no entry for.
 pavucontrol   60   5 -   - org.pulseaudio.pavucontrol.desktop
 mpv           60   5 -   - mpv.desktop
@@ -39,4 +40,4 @@ supertuxkart 180  20 -   - supertuxkart.desktop
 glmark2       60   5 -   - glmark2-wayland.desktop
 vkcube        60   5 -   - vkcube.desktop
 crysis        60  10 -   - crysis.sh.desktop
-steam        900  30 net - steam.desktop
+steam        900  30 net [[:space:]]steam$ steam.desktop
