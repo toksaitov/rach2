@@ -16,13 +16,15 @@ Card #6711 brought this brief to `5b28b7811`, the head of `milestone/92-apps-rdp
 
 * #6707, `task/6707`: 3 commits, 8 files of tests, +96 -60, no kernel or system code. 618547556 writes `mempressure`'s swap header on the host, since the kernel refuses a raw write of the partition, and replaces its zram case with one through zswap's pool; ec188d64e puts `stall`, `mempressure` and `ahcisafe` in `tools/ci/kvm-suites`, so that a full run takes them under KVM; 22c05918b gives the stall and mempressure guests as much swap as memory, as the LENOVO has. Its comment of 04:58 reports that mempressure's partition and file cases then hang: an SSH session in which neither dropbear nor dbclient sends the next message, every byte sent and acknowledged. Not yet traced. If its fix changes the kernel, read that with the review's last part.
 * No other branch on origin holds code the head lacks. `task/6628`'s and `task/6698-system`'s commits are on the milestone under new hashes, and `task/6632`'s `install.py` merged as 64ff35af3 to 1b7521554 (#6709).
-* Steps on the LENOVO with no code of their own: #6628, the memory acceptance; #6710, U25, U28 and U33 again on the installed head; and #6703's trial of queued AHCI commands in the window of the next install ([ncq-trial.md](ncq-trial.md)). That trial decides whether the LENOVO keeps `rach2.noncq`.
+* Steps on the LENOVO with no code of their own: #6628, the memory acceptance, and #6710, U25, U28 and U33 again on the installed head. #6703's trial of queued AHCI commands passed on the LENOVO on 21 December from 05:11 (UTC+6), with 1687f4b54 installed ([ncq-trial.md](ncq-trial.md); the record is on #6663): 8 commands at once, 32,000 writes and a 4 GiB soak read back byte for byte, 0 queued errors, and `e2fsck -fn` of entries 6 and 3 from recovery with status 0.
 
 ## Questions to answer first
 
 The letters name the [areas](#the-areas). File systems and the block layer come first, then memory, then the installer's writes and recovery, then security.
 
 ### 1. The block layer: AHCI's queued commands (B)
+
+The plan: the release boots the LENOVO with queued commands, without the `rach2.noncq` that the updates of 21 December used, unless this review or the full run finds a fault in them. `tools/flow/machines` gives the LENOVO no such word.
 
 The AHCI driver queues up to eight commands on a disk whose IDENTIFY reports native command queuing (#6663: acb3be0fd, d473b83f9, b3cec616a, accd64163, 05c385282; contract in `rach2/sys/block/Readme.md`; record [ncq.md](ncq.md)). It claims:
 
