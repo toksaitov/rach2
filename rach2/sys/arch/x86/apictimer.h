@@ -51,7 +51,8 @@ void apic_hr_init(uint32_t counts);
 #define APIC_HR_EVENT 2
 
 /** Classify a timer interrupt as a scheduler tick, an event, or both, and
- * advance its deadlines. Zero acknowledges a stale idle interrupt only.
+ * advance its deadlines. Zero acknowledges a stale idle interrupt, or one
+ * raised before a hold-off (`apic_hr_leave`) that has not ended, only.
  * Other vectors and periodic mode return APIC_HR_TICK for normal dispatch.
  * Interrupts are off, before the router takes the big lock. */
 int apic_hr_entry(uint32_t vector);

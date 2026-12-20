@@ -549,9 +549,15 @@ int apic_hr_entry(uint32_t vector)
     if (!c->oneshot) {
         return APIC_HR_TICK;
     }
+    now = rtc_monotonic_ns();
+    /* The device raised it before `apic_hr_leave` moved it to the hold-off,
+     * and reprogramming does not withdraw a raised interrupt. */
+    if (!c->idle && c->hold_off != 0 && c->programmed >= c->hold_off &&
+        now + HR_SLACK_NS < c->hold_off) {
+        return 0;
+    }
     programmed = c->programmed;
     c->programmed = 0;
-    now = rtc_monotonic_ns();
     c->entered = now;
     c->hold_off = 0;
     if (!c->idle && (now >= c->tick || (programmed == c->tick && now + HR_SLACK_NS >= c->tick))) {
@@ -589,8 +595,9 @@ int apic_hr_entry(uint32_t vector)
  * twice when it finds the next expiry passed, and then holds its device off
  * in the same way (kernel/time/hrtimer.c:1891-1937, 6.12.115); new times
  * asked do not program the device earlier meanwhile (hrtimer.c:686). The
- * hold-off lasts until the next timer interrupt or a stop of the tick for
- * an idle wait. Interrupts are off.
+ * hold-off lasts until the device fires at its end, or the tick stops for
+ * an idle wait; the interrupt the device raised before it, still pending,
+ * serves nothing (`apic_hr_entry`). Interrupts are off.
  */
 void apic_hr_leave(uint32_t vector)
 {

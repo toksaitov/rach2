@@ -950,11 +950,12 @@ static void hr_hold_rows(void)
 
 /** Timer interrupts whose handlers end past the next expiry, from a start
  * again at 50 ticks: the third in a row holds the device off for as long
- * as the three took, which a time asked meanwhile does not shorten; the
- * next interrupt ends the hold-off, one that ends in time starts the count
- * again, and no hold-off is longer than 100 ms, 25 ticks, as Linux's
- * hrtimer_interrupt holds its device off (kernel/time/hrtimer.c:1891-1937).
- * Without it, each of those interrupts would come again at once. */
+ * as the three took, which neither the interrupt the device raised before
+ * it, still pending, nor a time asked meanwhile shortens; the interrupt at
+ * its end ends the hold-off, and one that ends in time starts the count
+ * again, as Linux's hrtimer_interrupt holds its device off
+ * (kernel/time/hrtimer.c:1891-1937). Without it, each of those interrupts
+ * would come again at once. */
 static void hr_late_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
@@ -987,6 +988,11 @@ static void hr_late_rows(void)
     CHECK(c->late == 0 && c->hold_off == (int64_t)EDGE(54.9) + took && apic_writes == writes + 1u &&
               apic_initial == APIC_COUNTS(took),
           "the third holds the device off for the 3.9 ticks the three took");
+    now_ns = EDGE(54.95);
+    writes = apic_writes;
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == 0 && c->hold_off == (int64_t)EDGE(54.9) + took &&
+              c->programmed == c->hold_off && c->tick == (int64_t)EDGE(54) && apic_writes == writes,
+          "the interrupt raised at 54 ticks, still pending, serves nothing and keeps the hold-off");
 
     now_ns = EDGE(55);
     writes = apic_writes;
@@ -1000,6 +1006,13 @@ static void hr_late_rows(void)
     now_ns = EDGE(58.85);
     apic_hr_leave(APIC_TIMER_VECTOR);
     CHECK(c->late == 0 && c->hold_off == 0, "one that ends in time holds nothing off");
+}
+
+/** Check, after `hr_late_rows`, that no hold-off is longer than 100 ms,
+ * 25 ticks, and that the interrupt raised before it serves nothing. */
+static void hr_late_cap_rows(void)
+{
+    struct hr_state *c = &hr_cpu[0];
 
     now_ns = EDGE(59);
     CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(60), "the tick at 59 ticks");
@@ -1013,6 +1026,9 @@ static void hr_late_rows(void)
     apic_hr_leave(APIC_TIMER_VECTOR);
     CHECK(c->hold_off == (int64_t)EDGE(115) && apic_initial == APIC_COUNTS(EDGE(25)),
           "three that took 31 ticks hold the device off 25 ticks, 100 ms");
+    now_ns = EDGE(90.1);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == 0 && c->hold_off == (int64_t)EDGE(115),
+          "the interrupt raised at 81 ticks serves nothing");
     now_ns = EDGE(115);
     CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->hold_off == 0 && c->tick == (int64_t)EDGE(116),
           "whose end's interrupt is the tick");
@@ -1387,6 +1403,7 @@ static void hr_rows(void)
     hr_switch_rows();
     hr_hold_rows();
     hr_late_rows();
+    hr_late_cap_rows();
     hr_model = 0;
     ref_kind = REF_NONE;
     hr_vector = 0;
