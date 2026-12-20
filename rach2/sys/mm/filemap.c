@@ -179,10 +179,22 @@ struct dshare {
     void *wr_node;
     void *wr_handle;
     uint32_t passes; /* the passes using `wr_handle` now, under the big lock */
+    /* The address spaces that may hold writable entries of its pages, the
+     * write-back list (`wb_spaces`) of each shared mapping of it through a
+     * description open for writing, which a store's fault joins before its
+     * mark and a pass's walk alone visits (`paging_wrprotect_spaces`), as
+     * Linux reaches a folio's mappings through its file's tree of regions.
+     * Freed with the record. Under the big lock. */
+    struct vm_spaces spaces;
 };
 
 /* The words of a leaf of `stored`. */
 #define DSHARE_STORED_WORDS (SHMEM_LEAF / 32u)
+
+/* The longest a write-back pass holds the big lock over its words before it
+ * lets the lock go, in microseconds, as the kernel's other long walks bound
+ * their holds (`pressure.c`, `i915_gem_shrinker.c`). */
+#define DSHARE_SLICE_US 2000u
 
 /* The record: the region map's part first, so the one is found from the
  * other, and the copy of the descriptor; for a shared mapping, the pages it
@@ -625,7 +637,8 @@ static uint32_t dshare_unmark_from(struct dshare *ds, uint32_t first)
  * (`wr_handle`), and once none is left and no page is dirty take the record out
  * of its bucket and free it, its pages and its marks. A dirty page keeps
  * its record, whose writer then holds it, as Linux frees no dirty folio
- * (mm/vmscan.c:761, mm/truncate.c:293). Nothing here sleeps. */
+ * (mm/vmscan.c:761, mm/truncate.c:293), and the spaces on its write-back
+ * list go with it. Nothing here sleeps. */
 static void dshare_put(struct dshare *ds)
 {
     uint32_t **dir, flags;
@@ -634,6 +647,7 @@ static void dshare_put(struct dshare *ds)
         return;
     }
     dshare_unlink(ds);
+    paging_spaces_free(&ds->spaces);
     shmem_free(&ds->sh);
     (void)dshare_unmark_from(ds, 0);
     flags = spin_lock_irqsave(&ds->bits);
@@ -812,51 +826,22 @@ static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
 
 static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
 
-/* What a write-back's walk takes write access from: the pages `first` to
- * `end` of the file whose record is `ds`, in its shared mappings. */
-struct dshare_span {
-    const struct dshare *ds;
-    uint32_t first, end;
-};
-
-/** The `paging_wrprotect_where` match of `dshare_write_word`: the part of
- * the region `r` that maps the pages of `arg`, a `struct dshare_span`,
- * through a shared mapping of its file, the only kind whose entries store
- * into the file's pages; a private mapping's writable page is a copy. */
-static int dshare_span_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *hi)
-{
-    const struct dshare_span *s = arg;
-    const struct filemap *m = (const struct filemap *)r->file;
-    uint32_t last, from, to;
-
-    if (!m || r->file->share != filemap_share_disk || m->ds != s->ds || !m->shared) {
-        return 0;
-    }
-    last = r->pgoff + (uint32_t)((r->end - r->start) / PAGE_SIZE);
-    from = r->pgoff > s->first ? r->pgoff : s->first;
-    to = last < s->end ? last : s->end;
-    if (from >= to) {
-        return 0;
-    }
-    *lo = r->start + (uintptr_t)(from - r->pgoff) * PAGE_SIZE;
-    *hi = r->start + (uintptr_t)(to - r->pgoff) * PAGE_SIZE;
-    return 1;
-}
-
 /**
  * Write back through the writer of `ds` (`wr_handle`) the dirty pages of
  * `ds` in the word of `stored` that holds the first dirty page from `from`
  * up to `end` (`dshare_next`), cleaning them for the write as Linux's
  * folio_clear_dirty_for_io does
  * (mm/page-writeback.c:2987-3040). Under the file's lock (`vfs_node_lock`),
- * under which `mkwrite` marks a page, every entry of every address space
- * that maps one of the pages loses its write access first
- * (`paging_wrprotect_where`), as folio_mkclean takes it (mm/rmap.c:1014-1118),
- * and then each page's bit is cleared and the page written: a store after
- * the walk faults, waits for the lock and marks the page again, for the next
- * pass, so that no store reaches a page after its bit is cleared without
- * setting it again. A walk per word and not per page keeps a pass over a
- * large file to one walk of the address spaces for each 32 pages.
+ * under which `mkwrite` marks a page, every entry that maps one of the pages
+ * in a space on the record's write-back list loses its write access first
+ * (`paging_wrprotect_spaces`), as folio_mkclean takes it through the file's
+ * tree of regions (mm/rmap.c:1014-1118), and then each page's bit is cleared
+ * and the page written: a store after the walk faults, waits for the lock
+ * and marks the page again, for the next pass, so that no store reaches a
+ * page after its bit is cleared without setting it again. Only a space on
+ * the list can hold a writable entry of the file, since a store's fault
+ * joins it before its mark. A walk per word and not per page keeps a pass
+ * over a large file to one walk of those spaces for each 32 pages.
  *
  * The lock is held from before the file's size is read to the end of the
  * last write, so a truncation, which takes it too, runs wholly before or
@@ -892,7 +877,6 @@ static int dshare_span_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t
 static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uint32_t *next)
 {
     struct vfs_mount *mnt = ds->mnt;
-    struct dshare_span span;
     struct vfs_ref file;
     struct vfs_stat st;
     uint32_t word = 0, lo, hi, i, len, flags;
@@ -920,10 +904,7 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
     } else if (vfs_getattr(mnt, ds->wr_node, &st) != 0) {
         rc = -EIO;
     } else {
-        span.ds = ds;
-        span.first = lo;
-        span.end = hi;
-        paging_wrprotect_where(dshare_span_match, &span);
+        paging_wrprotect_spaces(&ds->spaces, lo, hi);
         for (i = lo; i < hi; i++) {
             if (!(word >> (i - lo) & 1u)) {
                 continue;
@@ -976,10 +957,13 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
  * left drops the dirty bits (`dshare_drop`) when the device has gone.
  * Returns 0, also when the record has no writer, which leaves no page dirty,
  * or the first failure. Under the big lock, which it gives to a waiter
- * between words (`sched_service_point`), as each word's sleeps let it go, so
- * that a pass over a large file whose writes all find their blocks in the
- * cache holds the lock for a word at a time; nothing but the record of a
- * failure allocates, and a refusal of that is answered (`vfs_ino_err_set`).
+ * between words (`sched_service_point`), as each word's sleeps let it go,
+ * and lets go between words once it has held it DSHARE_SLICE_US
+ * (`bkl_mem_break`), so that a pass over a large file whose writes all
+ * find their blocks in the cache holds the lock for a few words at a time
+ * whether or not another processor has claimed it; nothing but the record
+ * of a failure allocates, and a refusal of that is answered
+ * (`vfs_ino_err_set`).
  */
 static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
 {
@@ -1000,7 +984,11 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
         } else if (word_rc != 0 && (rc == 0 || rc == -ENOMEM)) {
             rc = word_rc;
         }
-        sched_service_point();
+        if (bkl_hold_us() >= DSHARE_SLICE_US) {
+            bkl_mem_break();
+        } else {
+            sched_service_point();
+        }
     }
     if (wrote) {
         vfs_writeback_aged(ds->mnt, ds->clean);
@@ -1581,7 +1569,7 @@ static int filemap_same(const struct vm_file *a, const struct vm_file *b)
         ma->sh != mb->sh || ma->sh == &ma->own || ma->ds != mb->ds || ma->shared != mb->shared ||
         a->fill != b->fill || a->share != b->share || a->device != b->device ||
         a->around != b->around || a->mkwrite != b->mkwrite || a->unlocked != b->unlocked ||
-        !p != !q) {
+        a->wb_spaces != b->wb_spaces || !p != !q) {
         return 0;
     }
     while (p && *p && *p == *q) {
@@ -1698,6 +1686,7 @@ static struct vm_file *filemap_disk_map(const fd_entry_t *e, int shared)
     ds->sh.maps++;
     if (writes) {
         ds->writers++;
+        m->vf.wb_spaces = &ds->spaces;
     }
     if (writes && !ds->stores) {
         flags = spin_lock_irqsave(&dshare_lock);

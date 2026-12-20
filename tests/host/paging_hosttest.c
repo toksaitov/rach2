@@ -79,13 +79,17 @@
  * run the resolution again and not end in SIGSEGV; and a present read-only
  * page that is not copy-on-write, which stays refused.
  *
- * Three rows run a write-back's walk (`paging_wrprotect_where`) between a
- * shared store's mark and its entry, through the real walk and both fault
- * paths: a fault of an absent page installs nothing (`install_entry`), and
- * one of a read-only page leaves it read-only (`shared_mkwrite`), each
- * because the walk moved the space's count of zaps under the page-table
- * lock; and a walk over two regions of a space takes write access from
- * both with one flush of the span it changed, as paging.h says.
+ * Five rows run a write-back's walk of the file's list
+ * (`paging_wrprotect_spaces`) between a shared store's mark and its entry,
+ * through the real walk and both fault paths: the store's fault adds its
+ * space to the list before the mark; a fault of an absent page installs
+ * nothing (`install_entry`), and one of a read-only page leaves it
+ * read-only (`shared_mkwrite`), each because the walk moved the space's
+ * count of zaps under the page-table lock; a walk over two regions of a
+ * space takes write access from both with one flush of the span it
+ * changed, as paging.h says, and leaves alone a space that maps the file
+ * but never stored to it; and a space on the list with no region of the
+ * file left leaves the list.
  *
  * Two rows give a /proc reader's `paging_access` with
  * PAGING_ACCESS_KILLABLE a page of a shared file that is not present,
@@ -1222,9 +1226,10 @@ static void cow_race_rows(void)
 /* The page-table lock's hook, from mmap_lock_host.c. */
 extern void (*host_ptl_hook)(struct mm *mm);
 
-/* The file of the fault-race rows, the frame its page has, and the marks
- * its `mkwrite` made. */
+/* The file of the fault-race rows, its write-back list, the frame its page
+ * has, and the marks its `mkwrite` made. */
 static struct vm_file race_file;
+static struct vm_spaces race_spaces;
 #define RACE_FRAME 0x7000000u
 static int race_marks;
 
@@ -1237,24 +1242,12 @@ static int race_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
     return 0;
 }
 
-/** The `match` of the walk: the whole of a region that maps `race_file`. */
-static int race_match(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi)
-{
-    (void)arg;
-    if (r->file != &race_file) {
-        return 0;
-    }
-    *lo = r->start;
-    *hi = r->end;
-    return 1;
-}
-
-/** A write-back's walk of every space, as filemap.c's pass makes it after
- * the mark, run from the page-table lock's hook. */
+/** A write-back's walk of the file's list over every page, as filemap.c's
+ * pass makes it after the mark, run from the page-table lock's hook. */
 static void race_walk(struct mm *mm)
 {
     (void)mm;
-    paging_wrprotect_where(race_match, 0);
+    paging_wrprotect_spaces(&race_spaces, 0, 0xFFFFFFFFu);
 }
 
 /** Count the mark and have the walk run before the fault's next take of
@@ -1271,28 +1264,35 @@ static int race_mkwrite(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
 }
 
 /**
- * A write-back's walk (`paging_wrprotect_where`) that runs after a shared
- * store's fault had its file's `mkwrite` mark the page, and after the fault
- * found its region unchanged, but before the fault takes the page-table
- * lock for its entry: the walk moves the space's count of zaps and the
+ * A write-back's walk of the file's list (`paging_wrprotect_spaces`) that
+ * runs after a shared store's fault had its file's `mkwrite` mark the page,
+ * and after the fault found its region unchanged, but before the fault
+ * takes the page-table lock for its entry: the fault added its space to the
+ * list before the mark, so the walk moves the space's count of zaps and the
  * fault makes no entry writable, as the mark it made is the one the
  * write-back cleared. A write fault of an absent page installs nothing
  * (`install_entry`), and one of a present read-only page leaves it
  * read-only (`shared_mkwrite`); each answers -1, so the store faults and
- * marks again. Without the recheck under the lock, either would leave a
- * writable entry whose stores no mark records. The real walk, the real
- * fault paths and one address space on the process list.
+ * marks again. Without the space on the list, or without the recheck under
+ * the lock, either would leave a writable entry whose stores no mark
+ * records. A space that maps the file and never stored to it, on the
+ * process list, is not walked; one on the list with no region of the file
+ * leaves it. The real walk and the real fault paths.
  */
 static void fault_race_rows(void)
 {
     static process_t proc;
-    static struct mm mm;
-    static vma_t vma, other;
+    static struct mm mm, reader, gone;
+    static vma_t vma, other, read_vma;
     page_dir_t *dir = calloc(1, sizeof(*dir));
     page_table_t *table = calloc(1, sizeof(*table));
+    page_dir_t *reader_dir = calloc(1, sizeof(*reader_dir));
+    page_table_t *reader_table = calloc(1, sizeof(*reader_table));
+    page_dir_t *gone_dir = calloc(1, sizeof(*gone_dir));
     uintptr_t addr = USER_ADDR_MIN + 0x400000u;
     pte_t *e = &table->pages[MMU_INDEX(addr)];
     pte_t *o = &table->pages[MMU_INDEX(addr + 8u * PAGE_SIZE)];
+    pte_t *r = &reader_table->pages[MMU_INDEX(addr)];
     int rc;
 
     dir->logical_page_tables[(uint32_t)addr / PAGE_SIZE / 1024u] = table;
@@ -1311,14 +1311,24 @@ static void fault_race_rows(void)
     mm.vm.last = &other;
     race_file.share = race_share;
     race_file.mkwrite = race_mkwrite;
+    race_file.wb_spaces = &race_spaces;
     race_vma = &vma;
     race_space = &mm.vm;
-    proc.mm = &mm;
+    reader_dir->logical_page_tables[(uint32_t)addr / PAGE_SIZE / 1024u] = reader_table;
+    reader.dir = reader_dir;
+    read_vma = vma;
+    read_vma.next = 0;
+    reader.vm.first = &read_vma;
+    reader.vm.last = &read_vma;
+    *r = (pte_t)RACE_FRAME | PTE_P | PTE_U;
+    proc.mm = &reader;
     proc_list = &proc;
 
     mmap_read_lock(&mm);
     race_marks = 0;
     rc = shared_fault(&mm, &vma, addr, 1);
+    check(race_spaces.count == 1 && race_spaces.mm[0] == &mm,
+          "a store's fault adds its space to the file's write-back list before its mark");
     check(rc == -1 && race_marks == 1 && *e == 0 && mm.zaps == 1 && !host_ptl_hook,
           "a store's fault of an absent page that a write-back's walk passes between its mark "
           "and its entry installs nothing and resolves again");
@@ -1331,17 +1341,29 @@ static void fault_race_rows(void)
     *e = (pte_t)RACE_FRAME | PTE_P | PTE_U | PTE_W;
     *o = (pte_t)RACE_FRAME | PTE_P | PTE_U | PTE_W;
     shootdowns = 0;
-    paging_wrprotect_where(race_match, 0);
+    paging_wrprotect_spaces(&race_spaces, 0, 0xFFFFFFFFu);
     check(*e == ((pte_t)RACE_FRAME | PTE_P | PTE_U) && *o == ((pte_t)RACE_FRAME | PTE_P | PTE_U) &&
               mm.zaps == 3 && mm.changing == 0 && mm.changes == 3,
           "the walk takes write access from both regions' entries, the space under way once");
     check(shootdowns == 1 && shot_start == addr && shot_end == addr + 9u * PAGE_SIZE,
           "with one flush for the space, over the span of the pages it changed");
+    check(reader.zaps == 0 && reader.changes == 0 && *r == ((pte_t)RACE_FRAME | PTE_P | PTE_U),
+          "and leaves alone a space that maps the file but never stored to it");
+    gone.dir = gone_dir;
+    check(spaces_join(&gone, &race_file) == 0 && race_spaces.count == 2,
+          "a second space joins the list");
+    paging_wrprotect_spaces(&race_spaces, 0, 0xFFFFFFFFu);
+    check(race_spaces.count == 1 && race_spaces.mm[0] == &mm && gone.zaps == 0 && mm.zaps == 4,
+          "a space on the list with no region of the file leaves it at the next walk");
     mmap_unlock(&mm);
 
+    paging_spaces_free(&race_spaces);
     proc_list = 0;
     race_vma = 0;
     race_space = 0;
+    free(gone_dir);
+    free(reader_table);
+    free(reader_dir);
     free(table);
     free(dir);
 }
@@ -1483,6 +1505,12 @@ void sched_give_way(void)
 /** Nothing: no other thread waits for the big lock. */
 void bkl_mem_break(void)
 {}
+
+/** No hold of the big lock is timed, so no walk lets it go for time. */
+uint32_t bkl_hold_us(void)
+{
+    return 0;
+}
 
 /**
  * The give-ways of the walks that free an address space of 1,000 page

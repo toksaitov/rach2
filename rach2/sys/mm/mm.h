@@ -80,7 +80,7 @@ struct mm {
     struct spinlock ptl;
     /* Changed by `paging_zap_device` and a truncation's cut, under the
      * write lock, and by a write-back's write-protecting walk under the
-     * page-table lock as well (`paging_wrprotect_where`): a fault that let
+     * page-table lock as well (`paging_wrprotect_spaces`): a fault that let
      * the lock go across a file's or a device's operation maps nothing if
      * it moved meanwhile, and a fault that makes a shared page writable
      * reads it again under the page-table lock. */

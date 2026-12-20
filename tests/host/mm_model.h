@@ -726,6 +726,13 @@ void sched_give_way(void)
 void bkl_mem_break(void)
 {}
 
+/** No hold of the big lock is timed in the model, so no walk or scan stops
+ * for one. */
+uint32_t bkl_hold_us(void)
+{
+    return 0;
+}
+
 /** Release the files whose last region went, as mm.c's does with no lock
  * held. */
 void mm_reap(void)

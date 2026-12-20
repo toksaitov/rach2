@@ -158,6 +158,7 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
     d->vf.around = NULL;
     d->vf.mkwrite = NULL;
     d->vf.same = NULL;
+    d->vf.wb_spaces = NULL;
     d->ops = ops;
     d->obj = obj;
     d->spaces = ops->spaces ? ops->spaces(obj) : NULL;

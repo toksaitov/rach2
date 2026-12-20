@@ -157,12 +157,6 @@ uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanne
 
 /* ---- the kernel's services reclaim starts with: none runs ---- */
 
-/** No hold of the big lock is timed in the model, so no scan stops for one. */
-uint32_t bkl_hold_us(void)
-{
-    return 0;
-}
-
 /** There is no lock to drop in the model. */
 int bkl_drop(void)
 {

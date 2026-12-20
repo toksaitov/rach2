@@ -204,6 +204,7 @@ typedef enum {
  * call it too. It may
  * sleep, and runs as `share` does.
  */
+struct vm_spaces;
 struct vm_file {
     uint32_t refs;
     int (*fill)(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
@@ -222,6 +223,14 @@ struct vm_file {
      * offsets continue merge, as Linux merges regions of one struct file;
      * NULL for a file that merges only with its own regions. */
     int (*same)(const struct vm_file *a, const struct vm_file *b);
+    /* The address spaces that may hold writable entries of the pages of a
+     * file with `mkwrite`, which the owner keeps for every mapping of the
+     * file whose stores it counts, and whose write-back takes write access
+     * through this list alone (`paging_wrprotect_spaces`): a store's fault
+     * adds its space before it calls `mkwrite` (`shared_fault`,
+     * `shared_mkwrite`), and a fork adds the child (`paging_spaces_fork`).
+     * NULL for none. */
+    struct vm_spaces *wb_spaces;
 };
 
 /*
@@ -271,7 +280,9 @@ struct vm_device_ops {
  * the list. Each space on it has a hold (`mm_hold`); a zap takes off a
  * space with no region of the object left, and a zap or an add one whose
  * last user has gone. `mm` holds `count` spaces in room for `cap`. Under
- * the big lock.
+ * the big lock. A disk file whose shared mappings' stores it counts keeps
+ * one list of the same kind for its write-back (`struct vm_file`'s
+ * `wb_spaces`), which a store's fault fills instead of every fault.
  */
 struct mm;
 struct vm_spaces {

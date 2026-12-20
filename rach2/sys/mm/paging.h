@@ -242,11 +242,12 @@ int paging_fork_copy(struct mm *from, page_dir_t *child);
 /**
  * Add the child `child` of a fork, whose regions are made, to the list of
  * spaces (`struct vm_spaces`, vm.h) of each device object its regions map
- * that keeps one, since the fork gave it the entries of the parent's pages
- * (`paging_fork_copy`). The caller holds the parent's regions' lock to
- * write, under which a zap of such an object, which walks the parent, waits
- * for the fork and then finds the child on the list. 0, or -ENOMEM. May
- * sleep.
+ * that keeps one, and to the write-back list of each file they map that
+ * keeps one (`wb_spaces`), since the fork gave it the entries of the
+ * parent's pages (`paging_fork_copy`), writable ones among them. The
+ * caller holds the parent's regions' lock to write, under which a zap of
+ * such an object or a write-back's walk, which walks the parent, waits for
+ * the fork and then finds the child on the list. 0, or -ENOMEM. May sleep.
  */
 int paging_spaces_fork(struct mm *child);
 
@@ -611,20 +612,24 @@ void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo
                       void *arg);
 
 /**
- * Take write access from every entry of the part of each region that
- * `match` picks, as `paging_zap_where` picks it, in every address space, as
- * Linux's folio_mkclean does to each mapping of a folio before its write-back
- * (mm/rmap.c:1014-1118): the next store to such a page faults and calls its
- * file's `mkwrite`. The registered ranges hear MMN_PROTECT first, and each
- * space has one flush. Each space is changed under its regions' lock held
- * to write, which the walk may wait for, and its count of zaps moves under
- * the page-table lock, so that a fault that marked a page before the walk
- * makes it writable only by marking it again. The caller holds the big lock,
- * and holds the file's lock, under which its `mkwrite` marks a page.
+ * Take write access from every entry of the pages `first` to `end - 1` of
+ * the file whose write-back list is `s` (`struct vm_file`'s `wb_spaces`),
+ * in each region whose file keeps that list, in the spaces on the list
+ * alone, as Linux's folio_mkclean finds each mapping of a folio through
+ * its file's tree of regions before its write-back (mm/rmap.c:1014-1118):
+ * the next store to such a page faults and calls its file's `mkwrite`. The
+ * registered ranges hear MMN_PROTECT first, and each space has one flush.
+ * Each space is changed under its regions' lock held to write, which the
+ * walk may wait for, and its count of zaps moves under the page-table lock,
+ * so that a fault that marked a page before the walk makes it writable only
+ * by marking it again; a store's fault joins the list before it marks, so
+ * the walk meets every such fault. A space with no region of the file left,
+ * or whose last user has gone, leaves the list. After a wait the walk
+ * starts again from the first space, and lets the big lock go first once
+ * it has held it 2 ms. The caller holds the big lock, and holds the file's
+ * lock, under which its `mkwrite` marks a page.
  */
-void paging_wrprotect_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo,
-                                         uintptr_t *hi),
-                            void *arg);
+void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end);
 
 /**
  * Move the entries of [from, from + len) in `mm` to [to, to + len), for

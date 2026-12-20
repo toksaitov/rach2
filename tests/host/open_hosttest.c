@@ -1600,6 +1600,16 @@ void *kmap_temp(uintptr_t phys)
 void sched_service_point(void)
 {}
 
+/** No hold of the big lock is timed: a pass never lets it go for time. */
+uint32_t bkl_hold_us(void)
+{
+    return 0;
+}
+
+/** Not reached, `bkl_hold_us` being 0. */
+void bkl_mem_break(void)
+{}
+
 /** Unmap nothing: `kmap_temp` maps nothing. */
 void kunmap_temp(void *va)
 {
@@ -1895,12 +1905,21 @@ void unmap_user_range(struct mm *mm, uintptr_t start, uintptr_t end)
 
 /** No address space of the rows maps a page writable: a write-back's walk
  * has no entry to change. */
-void paging_wrprotect_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo,
-                                         uintptr_t *hi),
-                            void *arg)
+void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end)
 {
-    (void)match;
-    (void)arg;
+    (void)s;
+    (void)first;
+    (void)end;
+}
+
+/** No fault of the rows fills a record's write-back list: its array alone
+ * goes, as paging.c frees it. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    kfree(s->mm);
+    s->mm = NULL;
+    s->count = 0;
+    s->cap = 0;
 }
 
 /** No device holds a frame of the rows. */

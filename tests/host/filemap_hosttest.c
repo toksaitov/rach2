@@ -120,6 +120,26 @@ void shmem_free(struct shmem *sh)
 void sched_service_point(void)
 {}
 
+/** No hold of the big lock is timed: a pass never lets it go for time. */
+uint32_t bkl_hold_us(void)
+{
+    return 0;
+}
+
+/** Not reached, `bkl_hold_us` being 0. */
+void bkl_mem_break(void)
+{}
+
+/** Let go of a record's write-back list, which no fault of the rows fills,
+ * as paging.c frees it. */
+void paging_spaces_free(struct vm_spaces *s)
+{
+    kfree(s->mm);
+    s->mm = NULL;
+    s->count = 0;
+    s->cap = 0;
+}
+
 /** Count the release of shared anonymous memory's pages that gives way. */
 void shmem_free_yielding(struct shmem *sh)
 {
@@ -611,29 +631,21 @@ static uint32_t model_zaps;
 static int wrprotects, wrprotect_maps;
 
 /**
- * The walk of every address space, under the file's lock, as paging.c makes
- * it: each mapping on the list stands for a region of four pages at
- * 0x400000 that maps the file from page 0, and each region `match` picks has
- * its entries made read-only and its space's count of zaps moved.
+ * The walk of a record's write-back list, under the file's lock, as paging.c
+ * makes it: each mapping on `maps` whose file keeps the list `s` stands for
+ * a region of four pages at 0x400000 that maps the file from page 0, and
+ * each such region that maps one of the pages `first` to `end - 1` has its
+ * entries made read-only and its space's count of zaps moved.
  */
-void paging_wrprotect_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo,
-                                         uintptr_t *hi),
-                            void *arg)
+void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end)
 {
     struct filemap *m;
-    vma_t r;
-    uintptr_t lo, hi;
 
     check(file_locked > 0, "a write-back's walk runs under the file's lock");
+    check(s != NULL && first < end, "a write-back walks its record's list over the pass's pages");
     wrprotects++;
     for (m = maps; m; m = m->next) {
-        k_memset(&r, 0, sizeof(r));
-        r.start = 0x400000u;
-        r.end = r.start + 4u * PAGE_SIZE;
-        r.file = &m->vf;
-        if (match(&r, arg, &lo, &hi)) {
-            check(lo == r.start && hi > lo && hi <= r.end,
-                  "the walk takes the part of the region that maps the pass's pages");
+        if (m->vf.wb_spaces == s && first < 4u) {
             wrprotect_maps++;
             model_zaps++;
             model_pte_w = 0;

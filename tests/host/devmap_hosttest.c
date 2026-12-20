@@ -343,6 +343,12 @@ void sched_give_way(void)
 void bkl_mem_break(void)
 {}
 
+/** No hold of the big lock is timed, so no walk lets it go for time. */
+uint32_t bkl_hold_us(void)
+{
+    return 0;
+}
+
 /** Nothing: the test has no address space that counts its resident pages. */
 void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS])
 {
