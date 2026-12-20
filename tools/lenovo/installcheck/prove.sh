@@ -18,9 +18,11 @@
 #   forced            a file of the home changed in contents, mode, owner and
 #                     time, one removed and one added; a file's mode in
 #                     /var/lib/tailscale and a time in /var/lib/rdp; p5's size
-#                     in the list; swap at priority 5; zswap off at 10%; the
-#                     four vm settings; the four services at oom_score_adj 0
-#   stopped           rdpd and tailscaled stopped
+#                     and the remote desktop's ~/.config/rdp-xfce in the list;
+#                     swap at priority 5; zswap off at 10%; the four vm
+#                     settings; the four services at oom_score_adj 0
+#   stopped           rdpd and tailscaled stopped, the remote desktop's
+#                     launcher found through rdpd's unit
 #   listener          sshd on the remote desktop's port, rdpd stopped
 #   down              `tailscale down`, which rewrites the state file
 #   noswapcrypt       a boot with rach2.noswapcrypt
@@ -119,7 +121,8 @@ step reboot
 judge reboot L1
 
 cp -R "$S/L1" "$S/LB"
-sed 's/^part 5 \([^ ]*\) \([0-9]*\) [0-9]*$/part 5 \1 \2 1/' "$S/L1/before" > "$S/LB/before"
+sed -e 's/^part 5 \([^ ]*\) \([0-9]*\) [0-9]*$/part 5 \1 \2 1/' \
+    -e 's,^\(remote [^ ]*\) .*,\1 $HOME/.config/rdp-xfce,' "$S/L1/before" > "$S/LB/before"
 step in_guest 'set -e
     h=$(getent passwd 1000 | cut -d: -f6)
     cd "$h"
@@ -139,7 +142,7 @@ step in_guest 'set -e
     for u in systemd-journald rdpd tailscaled sshd; do
         echo 0 > "/proc/$(systemctl show -p MainPID --value $u)/oom_score_adj"
     done'
-judge forced LB home tailscale rdp partitions swap zswap vm.swappiness vm.page-cluster \
+judge forced LB home tailscale rdp partitions "remote desktop settings" swap zswap vm.swappiness vm.page-cluster \
     vm.watermark_scale_factor vm.overcommit_memory "$OOM systemd-journald" "$OOM rdpd" \
     "$OOM tailscaled" "$OOM sshd"
 

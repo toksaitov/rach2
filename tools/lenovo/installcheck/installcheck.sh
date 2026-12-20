@@ -11,8 +11,9 @@
 # before writes to DIR, on the machine that runs this script, the list of
 # every name under the home of OWNER, the account numbered 1000 unless given,
 # under /var/lib/tailscale and under /var/lib/rdp, with its kind, mode,
-# owner, size and time and the SHA-256 of each file, and the starts and sizes
-# of partitions 5 and 6 of the disk that holds /data (target.sh says how).
+# owner, size and time and the SHA-256 of each file, the starts and sizes of
+# partitions 5 and 6 of the disk that holds /data, and the XDG_CONFIG_HOME
+# that the remote desktop's launcher gives its programs (target.sh says how).
 # The list holds names and sums, never a file's contents; DIR must be outside
 # the repository, or in a part of it that git ignores, such as build/. before
 # refuses a DIR that holds a list already, so that a list taken after the
@@ -31,8 +32,10 @@
 # journald, rdpd and tailscaled, as the module sets it, and of sshd's
 # listener, -1000; tailscaled up, Running and active, and its node key kept,
 # by its state file's sum against the list's; rdpd listening on TCP port RDP,
-# 3389 unless given; /data mounted read-write with no error in its
-# superblock by dumpe2fs. Each check is a line, PASS or FAIL with its figure;
+# 3389 unless given; the remote desktop's launcher giving its programs the
+# XDG_CONFIG_HOME it gave them before, where their settings and sign-ins
+# are; /data mounted read-write with no error in its superblock by dumpe2fs.
+# Each check is a line, PASS or FAIL with its figure;
 # no line prints a sum. DIR keeps the lists, the facts read, the differences
 # and the report.
 #
@@ -107,7 +110,7 @@ t()
 }
 
 # summary LIST: a line for each area of LIST, with its names, files and bytes,
-# and one for the partitions.
+# one for the partitions and one for the remote desktop's settings.
 summary()
 {
     awk '
@@ -117,6 +120,7 @@ summary()
     $1 == "stat" { n[$2]++; if (substr($3, 1, 1) == "-") { f[$2]++; b[$2] += $7 } }
     $1 == "data" { data = $2 }
     $1 == "part" { part = part ", p" $2 " " ($3 == "-" ? "missing" : $3 " at sector " $4 ", " $5 " sectors") }
+    $1 == "remote" { launcher = $2; remote = substr($0, length($1 $2) + 3) }
     END {
         split("home tailscale rdp", areas, " ")
         for (i = 1; i <= 3; i++) {
@@ -126,6 +130,10 @@ summary()
                 (a in odd) ? "; names with a newline left out: " odd[a] : ""
         }
         printf "partitions: /data on %s%s\n", data, part
+        if (launcher == "-" || launcher == "")
+            print "remote desktop settings: no launcher found"
+        else
+            printf "remote desktop settings: XDG_CONFIG_HOME %s, from %s\n", remote == "-" ? "not set" : remote, launcher
     }' "$1"
 }
 
@@ -136,7 +144,7 @@ if [ "$cmd" = before ]; then
         fail "the machine did not answer or its list failed"
     mv "$DIR/before.new" "$DIR/before"
     summary "$DIR/before" | sed 's/^/installcheck: before: /'
-    ! grep -q -e '^missing ' -e '^data -$' -e '^part [0-9]* - ' "$DIR/before" || exit 1
+    ! grep -q -e '^missing ' -e '^data -$' -e '^part [0-9]* - ' -e '^remote - ' "$DIR/before" || exit 1
     exit 0
 fi
 
@@ -278,6 +286,7 @@ $1 == "sum" {
 $1 == "link" { sum[side, $2 "/" rel(rest($0, 3))] = $3 }
 $1 == "data" { data[side] = $2 }
 $1 == "part" { part[side, $2] = $3 " " $4 " " $5 }
+$1 == "remote" { launcher[side] = $2; remote[side] = rest($0, 2) }
 END {
     # The lists, name by name.
     for (k in seen) {
@@ -419,6 +428,17 @@ END {
             (rpid == "-" ? ", which has no main process" : " (pid " rpid ")"))
     else
         line("remote desktop", 1, "rdpd, pid " rpid ", listens on TCP port " rdp)
+
+    # Where the programs of the remote desktop keep their settings and sign-ins.
+    if (launcher["a"] == "" || launcher["a"] == "-")
+        line("remote desktop settings", 0, "no launcher of the remote desktop beside rdpd")
+    else if (remote["a"] == "-")
+        line("remote desktop settings", 0, launcher["a"] " sets no XDG_CONFIG_HOME")
+    else if (launcher["b"] == "" || launcher["b"] == "-" || remote["b"] == "-")
+        line("remote desktop settings", 0, "XDG_CONFIG_HOME " remote["a"] ", where the list before has none")
+    else
+        line("remote desktop settings", remote["a"] == remote["b"], "XDG_CONFIG_HOME " remote["a"] \
+            (remote["a"] == remote["b"] ? ", as before" : ", before " remote["b"]))
 
     # /data. A volume mounted writable reads `not clean`, since the kernel
     # clears the valid bit while it writes, as the ext2 of Linux does; one left

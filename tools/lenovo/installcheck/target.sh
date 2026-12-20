@@ -6,10 +6,11 @@
 #   sh target.sh facts LABEL PORT 'SYSCTL...' 'UNIT...'
 #
 # list prints a line for each name under the home of the account OWNER, a
-# name or a number, under /var/lib/tailscale and under /var/lib/rdp, and the
-# starts and sizes of partitions 5 and 6 of the disk that holds /data. Names
-# and sums only: it prints no file's contents, and of a link only the SHA-256
-# of its text.
+# name or a number, under /var/lib/tailscale and under /var/lib/rdp, the
+# starts and sizes of partitions 5 and 6 of the disk that holds /data, and
+# where the remote desktop's session keeps its programs' settings. Names and
+# sums only: it prints no file's contents, and of a link only the SHA-256 of
+# its text.
 #
 #   root AREA PATH             the directory listed as AREA: home, tailscale
 #                              or rdp
@@ -23,6 +24,11 @@
 #   data NAME                  the partition mounted at /data
 #   part N NAME START SIZE     partition N of its disk, in 512-byte sectors,
 #                              or `part N - - -` when the disk has none
+#   remote LAUNCHER VALUE      the remote desktop's launcher, rdp-xfce, and
+#                              the XDG_CONFIG_HOME its text gives the
+#                              session's programs, such as $HOME/.config;
+#                              VALUE is - when it sets none, and both are -
+#                              when there is no launcher
 #
 # facts prints `fact WHAT ...` lines with what the installed system's checks
 # read: the swap areas and the partition labelled LABEL; the kernel's lines
@@ -148,6 +154,29 @@ main_pid()
     [ "${m:-0}" = 0 ] || echo "$m"
 }
 
+# remote_settings: the launcher of the remote desktop's session, rdp-xfce
+# beside the program of rdpd's main process, or of the program that rdpd's
+# unit starts when it has none, and the XDG_CONFIG_HOME that its text exports.
+remote_settings()
+{
+    prog=''
+    pid=$(main_pid rdpd)
+    [ -z "$pid" ] || prog=$(readlink "/proc/$pid/exe" 2> /dev/null)
+    if [ -z "$prog" ] && command -v systemctl > /dev/null; then
+        start=$(systemctl show -p ExecStart --value rdpd 2> /dev/null |
+            sed -n 's/^{ path=\([^ ;]*\).*/\1/p')
+        [ -z "$start" ] || prog=$(sed -n 's,^exec \(/[^ ]*/rdpd\) .*,\1,p' "$start" 2> /dev/null | head -n 1)
+        [ -z "$prog" ] || prog=$(real "$prog")
+    fi
+    launcher=${prog%/*}/rdp-xfce
+    if [ -z "$prog" ] || [ ! -f "$launcher" ]; then
+        echo "remote - -"
+        return 0
+    fi
+    value=$(sed -n 's/^[[:space:]]*export XDG_CONFIG_HOME="\([^"]*\)"[[:space:]]*$/\1/p' "$launcher" | head -n 1)
+    echo "remote $(real "$launcher") ${value:--}"
+}
+
 facts()
 {
     label=$1 port=$2 sysctls=$3 units=$4
@@ -244,6 +273,7 @@ case $1 in
         list_area tailscale /var/lib/tailscale
         list_area rdp /var/lib/rdp
         table
+        remote_settings
         ;;
     facts)
         [ $# -eq 5 ] || usage
