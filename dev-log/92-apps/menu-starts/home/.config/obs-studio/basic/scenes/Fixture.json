@@ -1,0 +1,14 @@
+{
+    "name": "Fixture",
+    "current_scene": "Fixture scene",
+    "current_program_scene": "Fixture scene",
+    "scene_order": [{"name": "Fixture scene"}],
+    "sources": [
+        {
+            "name": "Fixture scene",
+            "id": "scene",
+            "versioned_id": "scene",
+            "settings": {"id_counter": 0, "custom_size": false, "items": []}
+        }
+    ]
+}

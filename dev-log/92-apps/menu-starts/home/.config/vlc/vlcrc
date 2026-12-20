@@ -1,0 +1,3 @@
+# The fixture's VLC settings: no question about network access at the start.
+[qt]
+qt-privacy-ask=0

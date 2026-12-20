@@ -1,0 +1,42 @@
+# The programs of owner-apps.md that task 6696 starts in each session, in
+# order: NAME WAIT SETTLE NET TITLE ENTRY..., as run.sh `starts` reads them.
+# WAIT is how long the first window may take, SETTLE how long it draws before
+# the picture, NET `net` when the program has the network during its start,
+# TITLE the window to wait for, `-` for any, and ENTRY the menu entry's file,
+# or `-` and a command for a program the menu has no entry for.
+pavucontrol   60   5 -   - org.pulseaudio.pavucontrol.desktop
+mpv           60   5 -   - mpv.desktop
+mousepad      60   5 -   - org.xfce.mousepad.desktop
+ristretto     60   5 -   - org.xfce.ristretto.desktop
+thunar        60   5 -   - thunar.desktop
+file-roller   60   5 -   - org.gnome.FileRoller.desktop
+foot          60   5 -   - foot.desktop
+terminal      60   5 -   - xfce4-terminal.desktop
+screenshot    60   5 -   - xfce4-screenshooter.desktop
+settings      60   5 -   - xfce-settings-manager.desktop
+power         60   5 -   - xfce4-power-manager-settings.desktop
+wifi          60   5 -   - rach2-wifi.desktop
+htop          60   5 -   - htop.desktop
+top           60   5 -   - - exo-open --launch TerminalEmulator top
+firefox      120  15 -   - firefox.desktop
+vlc          120  10 -   - vlc.desktop
+libreoffice  120  10 -   - libreoffice.desktop
+code         120  15 -   - code.desktop
+prism        120  10 -   - prismlauncher.desktop
+telegram     120  10 -   - org.telegram.desktop.desktop
+slack        120  15 -   - slack.desktop
+chatgpt      120  15 -   - chatgpt.desktop
+claude       120  15 -   - claude-desktop.desktop
+unityhub     180  20 -   - unityhub.desktop
+blender      180  20 -   - blender.desktop
+clion        300  40 -   - clion.desktop
+idea         300  40 -   - idea.desktop
+obs          120  10 -   - com.obsproject.Studio.desktop
+zoom         120  15 -   - Zoom.desktop
+chromium     120  15 -   - chromium.desktop
+supertuxkart 180  20 -   - supertuxkart.desktop
+0ad          180  20 -   - 0ad.desktop
+glmark2       60   5 -   - glmark2-wayland.desktop
+vkcube        60   5 -   - vkcube.desktop
+crysis        60  10 -   - crysis.sh.desktop
+steam        900  30 net - steam.desktop

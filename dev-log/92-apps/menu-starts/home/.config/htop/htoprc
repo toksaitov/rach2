@@ -1,0 +1,4 @@
+# The fixture's htop settings: black on white.
+htop_version=3.5.3
+config_reader_min_version=3
+color_scheme=2

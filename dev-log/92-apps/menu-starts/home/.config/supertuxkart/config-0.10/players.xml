@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<players version="1" >
+    <current player="Fixture"/>
+    <player name="Fixture" guest="false" use-frequency="1" is-default="true" icon-filename="" remember-password="false" default-kart-color="0.000000" last-online-name="" last-was-online="false" >
+    </player>
+</players>
