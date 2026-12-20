@@ -781,6 +781,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "i915_shrink",
+          "checks": "tests/host/i915_shrink_hosttest.c runs the Intel graphics driver's shrinker as kswapd calls it on the chip of i915_gem_model.c: a scan of 40 DONTNEED objects gives way between each batch of purges with the GEM lock let go, revokes each object's maps in one walk of its list of spaces, gives way after its first object when its hold of the big lock is a slice long already, ends parked where it stopped when another thread took the GEM lock during a give-way, the next scan going on there, and ends at the list's end when the object it parked at went meanwhile, under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "intel_bios",
           "checks": "tests/host/intel_bios_hosttest.c finds the Lenovo's OpRegion through ASLS and refuses a bad one, and decodes the VBT it holds to the outputs and panel timings Linux reported, with Linux's defaults when there is no table, under ASan and UBSan and exits 0",
           "source": "scenario"
@@ -1936,6 +1941,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "zapspaces",
+          "checks": "tests/host/zapspaces_hosttest.c zaps a device object of two parts through its own list of address spaces: a fault and a fork add their spaces, a zap unmaps every part's pages in the listed spaces alone and moves their counts, a zap of one part's range unmaps that alone, a space with no region of the object or with no user left leaves the list, a fault whose call meets such a zap asks again, and over 64 spaces of 2,000 regions a scan of 64 objects takes a tenth of the time of four walks of every space each, under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "xsaves",
           "checks": "tests/host/xsaves_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
@@ -1957,7 +1967,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 380
+          "limit": 382
         }
       ],
       "bounds": {

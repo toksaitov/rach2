@@ -671,13 +671,15 @@ static int bkl_breaks;
 static void (*bkl_break_hook)(void);
 static uint32_t model_hold_us;
 
-/** A give-way of the big lock: counted, and the row's other thread run. */
+/** A give-way of the big lock: counted, the row's other thread run, and
+ * the hold begun again. */
 void bkl_mem_break(void)
 {
     bkl_breaks++;
     if (bkl_break_hook) {
         bkl_break_hook();
     }
+    model_hold_us = 0;
 }
 
 /** The hold of the big lock the row sets. */
