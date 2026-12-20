@@ -56,12 +56,13 @@ fail()
     exit 1
 }
 
-# L CMD: run CMD as root on the Lenovo, bounded by ssh's keep-alive.
+# L CMD: run CMD as root on the Lenovo, bounded by ssh's keep-alive, which
+# outlasts a login that waits 25 s for logind's scope.
 L()
 {
     [ -n "${RACH2_MACHINE_ADDRESS-}" ] || fail "RACH2_MACHINE_ADDRESS names no machine"
     ssh -i "$key" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 \
-        -o ServerAliveCountMax=3 -o LogLevel=ERROR -o UserKnownHostsFile=/dev/null \
+        -o ServerAliveCountMax=12 -o LogLevel=ERROR -o UserKnownHostsFile=/dev/null \
         -o StrictHostKeyChecking=no "root@$RACH2_MACHINE_ADDRESS" "$@"
 }
 
@@ -107,7 +108,7 @@ stage)
     have=$(L "sha256sum $D/release.kernel" | cut -c 1-64)
     [ "$have" = "$RELEASE" ] || fail "the saved release kernel reads $have"
     want=$(sha256sum "$K" | cut -c 1-64)
-    echo "trial: $(L "$B \$b status" | awk '$1 == "candidate:"'); trial kernel $(wc -c < "$K") bytes"
+    echo "trial: $(L "$B \$b status" | awk '$2 == "candidate:" && $3 == "first"'); trial kernel $(wc -c < "$K") bytes"
     # The swap file, written in GiB with a look for the owner between, and
     # taken up again where an earlier stage stopped; none when the disk has
     # a partition labelled swap, which settings.sh then takes.
