@@ -9,7 +9,9 @@
 #             and add the swap partition, which mkswap labels swap
 #   hold, up, in CMD, reboot, down
 #             dryrun.sh's verbs on this guest: up boots it with MEMORY of
-#             memory, 16G unless given, and no swap disk of its own
+#             memory, 16G unless given, and no swap disk of its own, the
+#             kernel RACH2_DESKTOP_KERNEL names or the worktree's, and makes
+#             the directory /data/trial/6628 that trial.sh's run needs
 #
 # The rest is dryrun.sh's: the namespace's tap, 10.77.0.2 for the guest, and
 # the guest's state in build/tmp/6634. The exit status is dryrun.sh's, or 1
@@ -50,7 +52,13 @@ case ${1:-} in
         sfdisk -q -l "$DISK"
         ;;
     up)
-        MEMORY=${MEMORY:-16G} SWAP_GIB=0 exec sh "$S/dryrun.sh" up
+        MEMORY=${MEMORY:-16G} SWAP_GIB=0 sh "$S/dryrun.sh" up || exit 1
+        # trial.sh's run drains bkl/long in the directory that stage makes
+        # on the LENOVO.
+        # shellcheck disable=SC2016 # the namespace's shell expands them
+        sh "$S/dryrun.sh" in sh -c 'ssh -i "$RACH2_MACHINE_KEY" -o BatchMode=yes -o LogLevel=ERROR \
+            -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no "root@$RACH2_MACHINE_ADDRESS" \
+            "mkdir -p /data/trial/6628 && chmod a+x /data/trial /data/trial/6628"'
         ;;
     reboot)
         MEMORY=${MEMORY:-16G} exec sh "$S/dryrun.sh" reboot
