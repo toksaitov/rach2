@@ -177,18 +177,20 @@ static struct mm *oom_spaces;
 #define STALL_PROGRESS_PART 16u
 #define STALL_SENT_PART     2560u
 
-/* The rule of swap nearly full (`stall_note`), systemd-oomd's SwapUsedLimit
- * of 90%: a reading that finds SWAP_FULL_TENTHS of swap's slots used, with
- * memory short in its second, makes a victim due at once. A runaway fills
- * swap as it fills memory, and each page it sends out is progress to the
- * rule of a sustained stall, whose time starts only once swap is full and
- * nothing more goes out; in its 20 s the runaway takes every frame reclaim
- * gives back, and the desktop beside it takes no input. systemd-oomd asks
- * for memory 90% used as well; short is the kernel's own sign of that, and
- * a machine whose memory has room loses nothing, whatever its swap holds.
- * After a victim the rule waits until a reading finds swap under the limit
- * again, since pages in swap that no process owns, a tmpfs file's, would
- * otherwise end a process each second. */
+/* The rule of swap nearly full (`stall_note`), systemd-oomd's SwapUsedLimit of
+ * 90%: a reading that finds SWAP_FULL_TENTHS of swap's slots used, with memory
+ * short in its second, makes a victim due at once, chosen among the spaces that
+ * hold more than a twentieth of swap, as systemd-oomd chooses among the groups
+ * that hold over 5% of it (`mem_oom_kill_in`). A runaway fills swap as it fills
+ * memory, and each page it sends out is progress to the rule of a sustained
+ * stall, whose time starts only once swap is full and nothing more goes out; in
+ * its 20 s the runaway takes every frame reclaim gives back, and the desktop
+ * beside it takes no input. systemd-oomd asks for memory 90% used as well;
+ * short is the kernel's own sign of that, and a machine whose memory has room
+ * loses nothing, whatever its swap holds. After a victim, or none, the rule
+ * waits until a reading finds swap under the limit again, since pages in swap
+ * that no process owns, a tmpfs file's, would otherwise end a process each
+ * second. */
 #define SWAP_FULL_TENTHS 9u
 
 /* Linux's vm.min_free_kbytes: the kilobytes from the reserve up to the min
@@ -2499,7 +2501,8 @@ int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const
         int64_t score;
 
         if (!t || t->mm->oom_victim || p->tg->exiting ||
-            (member && !member(oom_group_of(p), arg))) {
+            (member && !member(oom_group_of(p), arg)) ||
+            (reason == OOM_SWAP && mm_swapents(t->mm) * 20u <= swap_total_pages())) {
             continue;
         }
         score = oom_badness(t, total);
