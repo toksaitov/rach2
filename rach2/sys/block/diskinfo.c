@@ -123,6 +123,10 @@ static void put_hex(char *buf, int *n, int cap, uint32_t v, int width)
  */
 static void put_counters(char *buf, int *n, int cap)
 {
+    uint64_t queued, beside, errors;
+    uint32_t most;
+
+    block_queued_counts(&queued, &beside, &most, &errors);
     put(buf, n, cap, "disk-commands ");
     put_dec(buf, n, cap, block_commands());
     put(buf, n, cap, "\ndisk-flushes ");
@@ -137,6 +141,14 @@ static void put_counters(char *buf, int *n, int cap)
     put_dec(buf, n, cap, block_overlaps());
     put(buf, n, cap, "\ndisk-drains ");
     put_dec(buf, n, cap, block_drains());
+    put(buf, n, cap, "\ndisk-queued ");
+    put_dec(buf, n, cap, queued);
+    put(buf, n, cap, "\ndisk-queued-beside ");
+    put_dec(buf, n, cap, beside);
+    put(buf, n, cap, "\ndisk-queued-most ");
+    put_dec(buf, n, cap, most);
+    put(buf, n, cap, "\ndisk-queued-errors ");
+    put_dec(buf, n, cap, errors);
     put(buf, n, cap, "\ndisk-quarantines ");
     put_dec(buf, n, cap, block_quarantines());
     put(buf, n, cap, "\ndisk-releases ");

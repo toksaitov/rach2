@@ -214,6 +214,10 @@ static uint64_t flush_count;
 static uint64_t poll_count;
 static uint64_t wait_tick_count;
 static uint64_t drain_count;
+static uint64_t queued_count;
+static uint64_t queued_beside_count;
+static uint64_t queued_error_count;
+static uint32_t queued_most;
 
 /** Add `n` to the counter `*c` under `count_lock`. */
 static void count_add(uint64_t *c, uint32_t n)
@@ -267,6 +271,37 @@ void block_count_drain(void)
 uint64_t block_drains(void)
 {
     return count_read(&drain_count);
+}
+
+void block_count_queued(uint32_t tags)
+{
+    uint32_t flags = spin_lock_irqsave(&count_lock), n = 0;
+
+    for (; tags; tags &= tags - 1u) {
+        n++;
+    }
+    queued_count++;
+    queued_beside_count += n > 1;
+    if (n > queued_most) {
+        queued_most = n;
+    }
+    spin_unlock_irqrestore(&count_lock, flags);
+}
+
+void block_count_queued_error(void)
+{
+    count_add(&queued_error_count, 1);
+}
+
+void block_queued_counts(uint64_t *queued, uint64_t *beside, uint32_t *most, uint64_t *errors)
+{
+    uint32_t flags = spin_lock_irqsave(&count_lock);
+
+    *queued = queued_count;
+    *beside = queued_beside_count;
+    *most = queued_most;
+    *errors = queued_error_count;
+    spin_unlock_irqrestore(&count_lock, flags);
 }
 
 void block_count_wait_ticks(uint32_t n)

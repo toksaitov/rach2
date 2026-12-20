@@ -364,6 +364,20 @@ uint64_t block_drains(void);
 void block_count_drain(void);
 
 /**
+ * The commands a driver issued queued, to a disk that runs several at once
+ * (AHCI's native command queuing), since boot: `block_count_queued` counts
+ * one as it is issued, `tags` being the port's commands in flight with it,
+ * one bit each; those issued while another was in flight; the most a port
+ * had at once; and `block_count_queued_error` counts each recovery after a
+ * queued command failed. `/proc/disk` prints them as `disk-queued`,
+ * `disk-queued-beside`, `disk-queued-most` and `disk-queued-errors`, so a
+ * test can require commands to overlap at the disk without timing them.
+ */
+void block_count_queued(uint32_t tags);
+void block_count_queued_error(void);
+void block_queued_counts(uint64_t *queued, uint64_t *beside, uint32_t *most, uint64_t *errors);
+
+/**
  * A partition: the sector range `[start_lba, start_lba + sector_count)` of a
  * backing device, presented as its own `block_device`.
  *

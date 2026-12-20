@@ -85,6 +85,13 @@ uint64_t block_drains(void)
     return 0;
 }
 
+/** The block layer's queued-command counts, 0 for every row. */
+void block_queued_counts(uint64_t *queued, uint64_t *beside, uint32_t *most, uint64_t *errors)
+{
+    *queued = *beside = *errors = 0;
+    *most = 0;
+}
+
 /** The block layer's quarantine count, 0 for every row. */
 uint32_t block_quarantines(void)
 {
@@ -257,6 +264,15 @@ static void put_field(uint16_t *id, int first_word, int chars, const char *text)
  *
  * Returns the count of failed checks, at most 255.
  */
+/* The counter rows of a kernel that has counted nothing, which every state
+   before a disk was found prints. */
+#define ZERO_COUNTERS                                                                      \
+    "disk-commands 0\ndisk-flushes 0\ndisk-polls 0\ndisk-wait-ticks 0\ndisk-in-flight 0\n" \
+    "disk-overlaps 0\ndisk-drains 0\ndisk-queued 0\ndisk-queued-beside 0\n"                \
+    "disk-queued-most 0\ndisk-queued-errors 0\ndisk-quarantines 0\ndisk-releases 0\n"      \
+    "disk-release-tick 0\nlag-completions 0\ncache-hits 0\ncache-fills 0\ncache-waits 0\n" \
+    "cache-visits 0\ncache-buffers 0\ncache-limit 0\ncache-buckets 0\n"
+
 int main(void)
 {
     static uint16_t id[256];
@@ -329,32 +345,17 @@ int main(void)
     d.state = DISKINFO_NOT_ASKED;
     d.driver = "none";
     diskinfo_format(&d, buf, (int)sizeof(buf));
-    CHECK(strcmp(buf,
-                 "state not-asked\ndriver none\npolicy read-write\ndisk-commands 0\n"
-                 "disk-flushes 0\ndisk-polls 0\ndisk-wait-ticks 0\ndisk-in-flight 0\ndisk-overlaps "
-                 "0\ndisk-drains 0\ndisk-quarantines 0\ndisk-releases 0\n"
-                 "disk-release-tick 0\nlag-completions 0\ncache-hits 0\ncache-fills 0\ncache-waits "
-                 "0\ncache-visits 0\ncache-buffers 0\ncache-limit 0\ncache-buckets 0\n") == 0,
+    CHECK(strcmp(buf, "state not-asked\ndriver none\npolicy read-write\n" ZERO_COUNTERS) == 0,
           "a kernel that was never asked says so and stops there");
 
     d.state = DISKINFO_NO_DEVICE;
     diskinfo_format(&d, buf, (int)sizeof(buf));
-    CHECK(strcmp(buf,
-                 "state no-device\ndriver none\npolicy read-write\ndisk-commands 0\n"
-                 "disk-flushes 0\ndisk-polls 0\ndisk-wait-ticks 0\ndisk-in-flight 0\ndisk-overlaps "
-                 "0\ndisk-drains 0\ndisk-quarantines 0\ndisk-releases 0\n"
-                 "disk-release-tick 0\nlag-completions 0\ncache-hits 0\ncache-fills 0\ncache-waits "
-                 "0\ncache-visits 0\ncache-buffers 0\ncache-limit 0\ncache-buckets 0\n") == 0,
+    CHECK(strcmp(buf, "state no-device\ndriver none\npolicy read-write\n" ZERO_COUNTERS) == 0,
           "a kernel that asked and got nothing says a different thing");
 
     policy_now = DISKCMD_READ_ONLY;
     diskinfo_format(&d, buf, (int)sizeof(buf));
-    CHECK(strcmp(buf,
-                 "state no-device\ndriver none\npolicy read-only\ndisk-commands 0\n"
-                 "disk-flushes 0\ndisk-polls 0\ndisk-wait-ticks 0\ndisk-in-flight 0\ndisk-overlaps "
-                 "0\ndisk-drains 0\ndisk-quarantines 0\ndisk-releases 0\n"
-                 "disk-release-tick 0\nlag-completions 0\ncache-hits 0\ncache-fills 0\ncache-waits "
-                 "0\ncache-visits 0\ncache-buffers 0\ncache-limit 0\ncache-buckets 0\n") == 0,
+    CHECK(strcmp(buf, "state no-device\ndriver none\npolicy read-only\n" ZERO_COUNTERS) == 0,
           "the file names the build policy the kernel is running");
     policy_now = DISKCMD_READ_WRITE;
 
