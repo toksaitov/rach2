@@ -389,11 +389,13 @@ int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags,
  * stack's growth included, so that the kernel can touch the range without
  * faulting. Returns 1 when every page is present and allows the access, and
  * for an empty range; 0 when a page lies in no region or its region does
- * not allow the access, when no frame can be had, when the range wraps, or
- * when there is no current address space, and the caller then answers
- * -EFAULT. It may sleep. A 1 holds, for a caller under the big lock, until
- * it sleeps; one without the big lock holds the regions' lock across the
- * resolution and its use instead (`vm_user_begin`).
+ * not allow the access, when no frame can be had once the wait for reclaim
+ * that a refused frame starts has ended without one (`mem_call_wait`),
+ * when the range wraps, or when there is no current address space, and
+ * the caller then answers -EFAULT. It may sleep. A 1 holds, for a caller
+ * under the big lock, until it sleeps; one without the big lock holds the
+ * regions' lock across the resolution and its use instead
+ * (`vm_user_begin`).
  */
 int vm_prefault_range(uintptr_t addr, uintptr_t len, int write);
 

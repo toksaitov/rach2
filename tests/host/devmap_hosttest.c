@@ -673,6 +673,12 @@ void terminate_current_process(int32_t signo)
 void mem_oom_fault(void)
 {}
 
+/** 0: memory is never short, so no pre-fault waits for a frame. */
+int mem_call_wait(void)
+{
+    return 0;
+}
+
 /** `vm_resolve_in` as the fault handler calls it, with `mm`'s regions' lock
  * held to read once, which a file's or a device's fill lets go. */
 static int resolve_held(struct mm *mm, uintptr_t addr, int write, uintptr_t as_limit)

@@ -785,6 +785,12 @@ int mem_may_take(int user_page)
 void mem_frames_ran_out(void)
 {}
 
+/** 0: memory is never short, so no frame is refused and nothing waits. */
+int mem_call_wait(void)
+{
+    return 0;
+}
+
 /** 0: no watermark, so the free count is never under it. */
 size_t mem_wmark_min(void)
 {

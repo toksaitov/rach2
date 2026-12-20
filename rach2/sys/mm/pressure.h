@@ -103,15 +103,17 @@ void mem_oom_fault(void);
 
 /**
  * Wait for frames for a system call of the current process that failed with
- * ENOMEM after a frame was refused it (`call_refused` in its record), as
- * `mem_oom_fault` waits for a refused fault: reclaim, the end of a victim
- * when reclaim makes no progress, and a wait of a tick for kswapd, until
- * the reserve no longer refuses the process a frame. Returns 1 when the
- * call should run again, as Linux's allocator waits in reclaim and fails no
- * small allocation; 0 once the process is a victim or on its way out or
- * SIGKILL is pending, and at once for one reading pages back for swapoff,
- * whose shortage fails the swapoff. With the big lock held, interrupts on
- * and no other lock.
+ * ENOMEM after a frame was refused it (`call_refused` in its record), or
+ * for a user page that a call's pre-fault was refused a frame for
+ * (`vm_prefault_range`), as `mem_oom_fault` waits for a refused fault:
+ * reclaim, the end of a victim when reclaim makes no progress, and a wait
+ * of a tick for kswapd, until the reserve no longer refuses the process a
+ * frame. Returns 1 when the call or the page's resolution should run
+ * again, as Linux's allocator waits in reclaim and fails no small
+ * allocation; 0 once the process is a victim or on its way out or SIGKILL
+ * is pending, and at once for one reading pages back for swapoff, whose
+ * shortage fails the swapoff. With the big lock held, interrupts on and no
+ * regions' lock or spinlock.
  */
 int mem_call_wait(void);
 

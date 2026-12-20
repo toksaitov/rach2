@@ -2787,13 +2787,36 @@ int vm_ready_held(uintptr_t addr, uintptr_t len, int write)
     return range_ready(current_proc->mm, addr, end, write);
 }
 
+/** Let `mm`'s regions' lock go, which the caller holds once to read
+ * (`mmap_may_drop`), wait under the big lock for the frames a page that was
+ * refused one needs (`mem_call_wait`), and take the regions' lock again
+ * (`relock`): 1 when the page is to be brought in again, 0 once the wait
+ * ended without the frames, or -EINTR with the lock let go. */
+static int refused_unlocked(struct mm *mm)
+{
+    int again;
+
+    mmap_unlock(mm);
+    bkl_enter();
+    again = mem_call_wait();
+    bkl_exit();
+    if (relock(mm, 0) != 0) {
+        return -EINTR;
+    }
+    return again;
+}
+
 /** `vm_prefault_range`'s resolution of [addr, end) of `mm`, the current
  * process's, whose regions' lock the caller holds to read. A range whose
  * pages are all present and allow the access, as a copy's almost always
  * are, is answered by one check, since resolving a present page changes
  * nothing; Linux's copy_user_generic touches the range with no check at
  * all and resolves only a page that faults (arch/x86/include/asm/
- * uaccess_64.h:119-131). */
+ * uaccess_64.h:119-131). A page refused a frame (`frame_refused`) waits
+ * for reclaim with the lock let go, when the caller allows it, and the
+ * range is brought in again, as a copy's fault waits (`fault_oom`) and
+ * Linux's allocator waits in reclaim under get_user_pages; the caller
+ * answers -EFAULT only once the wait ends without the frames. */
 static int prefault_locked(struct mm *mm, uintptr_t addr, uintptr_t end, int write)
 {
     uintptr_t page;
@@ -2804,7 +2827,11 @@ static int prefault_locked(struct mm *mm, uintptr_t addr, uintptr_t end, int wri
     }
     do {
         for (page = addr & ~(PAGE_SIZE - 1); ok && page < end; page += PAGE_SIZE) {
+            current_proc->frame_refused = 0;
             ok = vm_resolve(page, write);
+        }
+        if (!ok && current_proc->frame_refused && !access_lost() && mmap_may_drop(mm)) {
+            ok = refused_unlocked(mm) > 0;
         }
     } while (ok && !range_ready(mm, addr, end, write));
     return ok;
