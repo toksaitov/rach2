@@ -30,4 +30,56 @@ The rule's state in case 3:
 * Scant seconds came in each round's first 11 s, before the runaway's writes began, and again as the swap filled: in round 3 at 114.5 to 119.7 s, in round 2 at 135.2 s, at the kill. Each hold that they allowed ended 10 s after the last of them, at most 14.9 s after it began, short of the rule's 20 s.
 * bkl/long's longest hold was kswapd0's, 4.75 s, in `shrink_inactive` under `kswapd_main`'s reclaim. Ping's longest gap was 4.79 s.
 
-The records are in /var/tmp/6658 on the testing host: each run's files, the reader's `rule.log` and the guest's console, `serial.log`.
+## Task 6657's fix
+
+Task 6657 closed on the swap writer's fix, one write of up to 256 slots, 1 MiB, and left the stall rule as it was. Its commit before the rebase, 5281cea07, ran cases 2 then 3 twice from 13:21 (UTC+6), the kernel's SHA-256 8b5c85ad38eb; the milestone head 9a4e3922d, which holds it, ran them three times from 13:44, the kernel's SHA-256 1dace2c65539. Each run was a fresh boot of the same guest.
+
+| Kernel, run | Case 2: a kill, the slowest worker's pages in 5 s | Case 2, SSH probes, failed, longest | Case 3: each round's kill, s after it began | Case 3, SSH probes, failed, longest | Case 3, PSI full |
+|---|---|---|---|---|---|
+| 748de035d | stall, 673 | 72, 0, 73.22 s | out of memory 155.7, 136.5, 132.5 | 21, 14, 145.34 s | 301.6 s |
+| 5281cea07, 1 | none, 8,335 | 76, 0, 46.62 s | no progress 80.0, no progress 80.6, out of memory 75.9 | 34, 14, 69.85 s | 163.6 s |
+| 5281cea07, 2 | none, 10,869 | 80, 3, 10.02 s | out of memory 70.5, no progress 74.0, out of memory 76.0 | 38, 18, 11.39 s | 155.3 s |
+| 9a4e3922d, 1 | none, 8,461 | 79, 2, 33.87 s | no progress 72.7, out of memory 72.2, out of memory 72.7 | 38, 18, 10.02 s | 153.4 s |
+| 9a4e3922d, 2 | none, 8,929 | 80, 4, 10.02 s | out of memory 69.1, out of memory 73.2, no progress 74.7 | 36, 18, 10.02 s | 157.3 s |
+| 9a4e3922d, 3 | none, 11,705 | 81, 3, 10.02 s | no progress 71.8, out of memory 72.0, no progress 75.7 | 38, 18, 10.02 s | 145.8 s |
+
+* With the faster writer each round of case 3 filled the swap and ended in 69 to 81 s, half the time at 748de035d, each by `no progress` or `out of memory` with the runaway alone killed. The rule read as before: full pressure over 50% from about 26 s into each round, and no hold longer than 10.7 s.
+* Case 2 now kills nothing, as Debian's case 2 killed nothing: the fill ends sooner, and through the touches the rule's full pressure stays under 50%.
+* Ping's longest gap in case 3 was 0.21 to 2.38 s.
+
+## Long holds of the big lock
+
+* 9a4e3922d, run 1, case 2: the writeback thread held the big lock 8.73 s from about 95.4 s of uptime, in `dshare_span_match` (filemap.c:832) < `walk_where` (paging.c:6061) < `paging_wrprotect_where` < `dshare_write_word` < `dshare_pass` < `dshare_sync` < `filemap_sync_all` < `flusher_main` (writeback.c:183), and the guest answered no ping from 95.03 to 103.77 s. Task 6666 takes it. Neither 748de035d nor 5281cea07 had a hold of the writeback thread over 26 ms, nor runs 2 and 3 at 9a4e3922d one over 1.93 s.
+* 9a4e3922d, run 2, after case 3, at 452 to 458 s of uptime: dhcpcd 2.07 s, the writeback thread 1.93 s with its sample in `schedule` under `wq_wait_event_idle`, kueventd 1.12 s. Ping's gaps there were under 2.4 s.
+
+## Case 1
+
+Case 1 ran once at 9a4e3922d, 14:16 to 14:46 (UTC+6), with task 6650's stand-ins for the LENOVO's programs: `trial.sh run -x rdp -c 1 -u -`, the loads alone, beside [gcstorm](unity-segv/gcstorm.c) as `test` (uid 1099, oom_score_adj 0) with 24 workers, 4 GiB anonymous and a 2 GiB file, `gcstorm /data/t 2400 24 4096 2048`, and a cold tmpfs of 3300 MiB at /run/cold holding 1536 MiB from /dev/urandom and 1152 MiB more of it in base64.
+
+* On the machine it passed: no kill, swap in use at most 270,048 kB, PSI some 13.3 s and full 0.9 s over 1804 s, the cycler swept 4 GiB 100,710 times, the tmpfs read back with 0 bad pages, and gcstorm found 0 wrong values in 1840 s.
+* From outside it failed: ping had no reply from 1239.60 to 1247.79 s of uptime, and of 894 SSH probes the one that began at 1237.37 s timed out at 10.03 s.
+* In that gap gcstorm's thread 818 held the big lock 8.0 s from about 1240.2 s, with its sample in `kirq_restore` (kirq.c:45) < `schedule` (sched.c:2464) < `sys_rt_sigsuspend` (syscall_proc.c:6514); the host's steal in it was 162 us and its longest time without a tick 83 ms. No other hold from 1236 s on was over 0.29 s. The rule's reader found the free count at 98,904 frames at every reading from 1240.2 to 1247.4 s, with full pressure at 0%, while the tick count went on. Task 6668 takes it.
+
+## SSH through case 3's fill
+
+In this guest no SSH probe that began from 6.4 to 23.5 s into a round of case 3, or later in it, answered before the round's kill, on every kernel and in every round here: each timed out at 10 s in the banner exchange, or, at 748de035d and once at 5281cea07, answered only after the kill, up to 145.34 s after it began. Ping answered, with gaps of at most 4.79 s. Loop m's guest, os-real, answered SSH through the same fill but for one probe of 11.24 s (task 6657). An outage of the whole fill hides any one slow probe, so these runs cannot say whether that probe comes again; they show why this guest's SSH stops.
+
+Of the probes over 3 s at 9a4e3922d, in the three runs of cases 2 and 3 and in case 1:
+
+| Where | Probes | The guest |
+|---|---|---|
+| Case 3, each round from 6.5 to 8.2 s in until its kill | 54 failed at 10 s; 8 at the kill, of 4.0 to 8.5 s; 1 of 9.34 s 5.7 s after the case's end | the fill; after the case, not traced |
+| Case 2's fill, its first 30 s and from 170 s to its end | 8 failed; 5 of 6.1 to 33.9 s | the fill |
+| Case 2, run 1, at 93.2 and 103.3 s of uptime | 10.04 s, failed, and 3.86 s | the writeback thread's hold of 8.73 s |
+| Case 2, run 2, at 74.9 s | 5.47 s | free 123,000 frames, by the high mark; full 20 to 29%; sshd's holds under 95 ms; not traced |
+| Case 1, at 487.7 s | 5.42 s | free 84,000 frames; full 0%; nothing sent out; holds under 0.7 s; not traced |
+| Case 1, at 1237.4 s | 10.03 s, failed | gcstorm's hold of 8.0 s |
+
+Three traced runs of case 3, one round each at 9a4e3922d from 14:49 (UTC+6), found where sshd waits. QMP's `gdbserver tcp:127.0.0.1:1234` started QEMU's gdb stub, and [`stall-runaway/threads.py`](stall-runaway/threads.py) took snapshots of every thread through it: its state, the waits for the disk it has finished and, for sshd's threads and those asleep without a signal's end, the kernel's calls it waits in. Trace 1 took nine snapshots 10 s apart, whose stops of the guest stretched its round to 125.6 s and a stall kill; trace 2 nine, each stopping the guest 0.3 to 0.7 s; trace 3 four, 5, 35, 65 and 96 s into the round, with [`stall-runaway/ds.py`](stall-runaway/ds.py) in the guest logging the disk's and reclaim's counters twice a second, though under the fill it missed readings for up to 13 s. In trace 2 the probes from 11.9 s into the round to its kill at 115.9 s failed, and in trace 3 those from 16.2 s to its kill at 90.1 s.
+
+* In every snapshot taken in the outage, an sshd-session or sshd-auth of the probes then running, and in some the sshd listener, slept in a page fault on a file: on the file's node lock, which `filemap_disk_page` holds across the disk read (filemap.c:1277 to 1330) and `filemap_around_disk` takes to map the pages around a fault (filemap.c:1410), or in the read itself, in `req_wait`. Beside them systemd, systemd-journald, python3.14, loginctl and labwc slept the same way. In trace 2 the sshd-session 1172, first seen 20.7 s into the round, slept so at 20.7, 30.8 and 40.9 s and was in poll at 51.0 s, where the probe allows 10 s for the banner. No snapshot found an sshd thread waiting for a free frame; the console's sample of the reserve's refusals (`vm: user page: refused`, ten lines a burst) named other processes, the greeter's python3.14 most often.
+* The disk answered quickly, and the reads waited mostly behind other reads. From 12 to 78 s into trace 3's round, the data partition, disk0p1, which holds /nix/store, took 3,014 to 5,706 reads a second, 67 to 139 MB a second, at 0.55 to 0.85 ms each, with up to 8 requests in flight, the block layer's share for the device; the swap partition took 400 to 886 writes a second at 0.46 to 0.76 ms. The AHCI port runs one command at a time from its queue, oldest first.
+* What the disk read was the caches, again and again. Cached fell from 302 MB before the round to 4.4 MB 12 s in, and Buffers to 12 kB, and both stayed there at every reading to 65 s in, after which the logger missed readings for 12 s; file pages refaulted at 364 to 915 a second, each refault activated. A running sshd-session maps 21 files, 15.5 MiB in all, libcrypto.so.3 7.4 MiB of it. One new sshd-session in trace 3, started between the snapshots at 5 and 35 s, had finished 5,888 waits for the disk by the second, more than the 3,964 pages of those files, so it read again what reclaim had taken from the page cache and the buffer cache. All threads together finished 2,000 to 4,800 waits a second, about a sixth of them ds.py's own python3.
+* The cause is how reclaim chooses its pages. Each round asks the buffer cache, the file cache and the disk page cache for every frame it wants before any other shrinker (`sources_round`, pressure.c:617), and then `lru_shrink` (lru.c:923 to 934) asks the file lists for `want * (200 - swappiness) / 200` of the rest, half of it at the trial's vm.swappiness of 100, and the file lists again for whatever the anonymous lists did not give. Neither step looks at how few file pages are left or how fast they refault. While the runaway sent 40,000 to 80,000 pages a second to swap and zswap, the caches and the file lists gave up all but 4.4 MB. Linux keeps the buffer and page caches on the file lists; its `get_scan_count` weighs the file lists against the anonymous ones by the cost of each kind's refaults and rotations (`lru_note_cost`), so that a cache that refaults moves reclaim to the anonymous pages, and `prepare_scan_control` scans the anonymous pages alone while the file and free pages together are under the high marks (`file_is_tiny`). Task 6667 takes it.
+
+The records are in /var/tmp/6658 on the testing host: each run's files, the reader's `rule.log` and the guest's console, `serial.log`; the traces' snapshots in `threads.log`, and trace 3's counters in `counters.log`.
