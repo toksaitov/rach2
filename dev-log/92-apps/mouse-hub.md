@@ -77,9 +77,54 @@ The release is back in both slots, b3f35e973a60, read back after `bootctl commit
 
 ## The milestone's kernel in QEMU
 
-The milestone branch at 0f163d117 has the thread, #6626's writeback fixes and 3d702f5d1. `build.sh` builds its kernel as head.kernel, SHA-256 fe667a8ede92, 4,843,440 bytes. `qcheck.sh` ran it whole: the stall load ended with status 0 and no frame dropped, 303, 72 and 1,804 frames in its baseline, start and hold; camload took 602 frames in 20 s with none skipped and a longest gap of 36.4 ms; and the guest powered off.
+The milestone branch at 0f163d117 has the thread, #6626's writeback fixes and 3d702f5d1. `build.sh` built its kernel as head.kernel, SHA-256 fe667a8ede92, 4,843,440 bytes. `qcheck.sh` ran it whole: the stall load ended with status 0 and no frame dropped, 303, 72 and 1,804 frames in its baseline, start and hold; camload took 602 frames in 20 s with none skipped and a longest gap of 36.4 ms; and the guest powered off.
+
+Part 3 ran the branch's head at its go, f87d5e81d, which adds memory and i915 work to 0f163d117; its USB code is the thread's, and its media code differs only by an empty member added to V4L2's mapping operations. `build.sh` built it as head.kernel, SHA-256 4205dc3a117c, 4,847,536 bytes, and `qcheck.sh` ran it whole: the stall load ended with status 0 and no frame dropped, 303, 146 and 1,802 frames in its baseline, start and hold; camload took 603 frames in 20 s with none skipped; and the guest powered off.
+
+## Part 3 on the LENOVO
+
+Under the manager's go of 10:29, on December 20 from 10:35 to 11:08 UTC+6. `build.sh` gave the stall load 0d5fea3759d4 and camload fc2f0552973f, as in part 1, and head.kernel 4205dc3a117c. The release, b3f35e973a60 in both slots, ran camload first, 40 minutes after its boot. The head's kernel then booted once from the candidate slot through a block with the release's line, and answered SSH 40 s after its reboot. The owner's sign-ins were copied to MAC before each reboot. `/proc/usb` listed the keyboard (2.1), the mouse (2.2) and the camera (6), and kusbd ran. Every run took `camera fixed: format MJPG 1280x720 (0), interval 1/30 s (0), exposure dynamic framerate off (0)`.
+
+### The camera
+
+Under the stall load, beside part 1's release and thread's kernel:
+
+| | Release, part 1 | Thread's kernel, part 1 | Head |
+| --- | ---: | ---: | ---: |
+| Kernel | b3f35e973a60 | 521e82a31344 | 4205dc3a117c |
+| Camera, baseline of 10 s: frames, longest gap, dropped | 288, 36.3 ms, 0 | 299, 36.4 ms, 0 | 299, 36.5 ms, 0 |
+| Start, the files written and the workers started, s | 333 | 466 | 73 |
+| Camera, start: frames, longest gap, dropped | 6,486, 2.98 s, 2,214 | 8,592, 4.42 s, 3,322 | 2,193, 52.9 ms, 0 |
+| Camera, hold of 60 s: frames, longest gap, dropped | 1,624, 570.4 ms, 166 | 1,771, 201.7 ms, 10 | 1,808, 83.8 ms, 0 |
+| memory.high of the load's group | kept | set to `max` 471 s into the load | kept |
+| kusbd's longest wait for the big lock in the hold | no kusbd | 169.2 ms | 5.2 ms |
+
+Under camload:
+
+| | Release, part 3 | Thread's kernel, part 1 | Head |
+| --- | ---: | ---: | ---: |
+| Run, s | 607.7 | 984.8, stopped 20 s after the mouse left | 600.6 |
+| Frames taken, skipped | 10,013, 4,887 | 14,117, 9,276 | 18,001, 0 |
+| Longest gap | 8.53 s | 8.13 s | 69.7 ms |
+| Written, MiB | 17,775 | 36,757 | 101,778 |
+| Input devices held | 1, the mouse | 3 | 3 |
+
+* The head dropped no camera frame in either load, against the release's 2,214 while the stall load wrote its files and its 4,887 skipped under camload, a third of the stream. Its longest gap in any run was 83.8 ms.
+* The load's group passed its memory.high without help: the hold began 83.2 s into the load. The head has 3d702f5d1 and the memory work after it; part 1's trial kernels had neither.
+* kusbd waited at most 5.2 ms for the big lock in the stall load's hold, and 5.3 ms in all by 11:02, during camload, against 169.2 ms on the thread's kernel. Every hold of the big lock in `bkl/long`, 22 samples, came after the hold's readings, while the load's processes exited: 13, 16.0 to 16.5 ms old, in the release of the load's 32,491 i915 objects (`drm_gem_release` from `drm_file_release`), and the rest, 17.5 to 22.0 ms, in the release of its shared files' pages (`shmem_free` from `filemap_release`). None was the writeback thread's.
+* camload wrote 169 MiB/s on the head against 29 MiB/s on the release. The data partition counted 226,750,952 sectors written since the head's boot, 110,718 MiB, which holds camload's files and the stall load's, so camload's syncs reached the disk.
+
+### The mouse
+
+* The head kept the mouse through both loads, 13 minutes under load: no connection change on the hub, and camload held the mouse's event device from its start to its end.
+* Neither run on the head logged a transfer error on any endpoint: no `transfer failed` line. Part 1's thread's kernel had 303 in its log after its stall load and 1,460 after camload on the same boot, and the comparison 190. The head's log takes that level: kusbd's line at its start, also KLOG_DEBUG, is there.
+* Every drop of part 1 came 54 to 78 s after a split error of the mouse. The head had none, and the mouse stayed.
+* The release kept the mouse under camload. It dropped the keyboard 0.5 s into the run, its halted endpoint not reset (`refused with code 19`), as in part 1.
+
+### Afterwards
+
+The release is back in both slots, b3f35e973a60, read back after `bootctl commit` and `bootctl fallback`, with the menu emptied first and the root image as it was; `rach2-generation status` named the boot's generation healthy before the commit. `/data/trial/6638` is removed and the lock was freed at 11:08. The backlight was set to its lowest after each boot; no Weston ran, and nothing played sound. No session of the owner's appeared.
 
 ## What is left
 
-* Part 2, Debian under camload.
-* Part 3: the milestone's kernel on the LENOVO, under the stall load and camload, against the release under camload. If the thread still loses more frames than the release there, its fix is to give the camera's transfers back to the controller without the big lock.
+* Part 2, Debian under camload, which waits for the manager. Its question, whether Linux loses the mouse after split errors under the same load, needs split errors that the head did not produce in 13 minutes under these loads.
