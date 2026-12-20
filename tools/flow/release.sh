@@ -1131,7 +1131,8 @@ built_whole()
 build()
 {
     net git -C "$repo" fetch -q origin || later "the fetch failed"
-    git -C "$repo" merge-base --is-ancestor refs/remotes/origin/master "$sha" ||
+    [ -n "$installonly" ] ||
+        git -C "$repo" merge-base --is-ancestor refs/remotes/origin/master "$sha" ||
         fail build "$sha does not contain origin/master, so master cannot move to it"
     native='' payload=''
     if has lenovo; then
@@ -4361,7 +4362,7 @@ main()
         done
         # shellcheck disable=SC2086 # the flags are a word each
         exec perl "$repo/tools/flow/hold.pl" run -k 3600 "$rl_dir" sh "$repo/tools/flow/release.sh" \
-            ${rerun:+-r} ${only:+-o} ${prepare:+-p} $rl_also ${byhand:+-f "$byhand"} \
+            ${rerun:+-r} ${only:+-o} ${prepare:+-p} ${installonly:+-i} $rl_also ${byhand:+-f "$byhand"} \
             -s "$state" "$milestone" "$sha"
     fi
     unset RACH2_RELEASE_HELD
