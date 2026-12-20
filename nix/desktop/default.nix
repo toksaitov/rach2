@@ -117,8 +117,9 @@ let
       });
 
   # The Wayland panel leaves the keyboard with the active window, restarts
-  # in its own process once it has let go of its name on the bus, and escapes
-  # the window titles of its menus; the patches say why.
+  # in its own process once it has let go of its name on the bus, escapes
+  # the window titles of its menus, and gives a tray icon's program the token
+  # that lets it raise its window; the patches say why.
   # Its package replaces NixOS's panel and provides the panel's library
   # to its plugins. The cache serves this build under its own name.
   xfcePanel = (pkgs.xfce4-panel.override { inherit garcon; }).overrideAttrs (old: {
@@ -128,6 +129,7 @@ let
       ./panel-launcher-translations.patch
       ./panel-restart.patch
       ./panel-markup.patch
+      ./panel-tray-activation.patch
     ];
   });
   # Xfce's screenshot program, which captures the active window under
