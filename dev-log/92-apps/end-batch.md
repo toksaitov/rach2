@@ -20,6 +20,7 @@ Card #6705 made this list at `1687f4b54` on `milestone/92-apps-rdpfix`, once the
 * U33 (make) and U28 (Rider's time zone) run again on the LENOVO after the install, since #6695 and #6697 reach it only then (#6690). Programs the owner uses. Install.
 * [owed.md](owed.md): Codex's review of `225f84568c..e9fa873865` and 4c5fbb5dd, which the end's review of the whole diff from master takes in ([review-brief.md](review-brief.md) suggests `225f84568c` as its base); WSL's full suites since `225f84568c`; and the GNU root's whole native run on the LENOVO, cut on 20 December at 304 cases with loopdevprobe's ext2 and vfat cases failing, since fixed in 3be25d5a4, and left to the release by `release.sh -i` (3e8538c9e on master). No rebuild.
 * Whether the review of 16 and 17 December took in the fix-up of 14 December, as the plan said it would ([review-brief.md](review-brief.md), [../fixups/2026-12-14-demo.md](../fixups/2026-12-14-demo.md)). If not, the end's review covers it, since it reads the whole diff from master. No rebuild.
+  * Settled by #6711: it did. #6362, #6364 and #6373 carry that review's findings on the fix-up's files, `klog_boot_progress_end` and the login window, session and Wi-Fi window of `vendor/gnu/desktop/`, and master took their fixes on 17 December (6c91cd64e, 275b04c39, d1562a1b0, 0550359e4, 564c63059). The end's review needs no base earlier than `225f84568c` for it; [review-brief.md](review-brief.md) gives the range.
 
 ## Waits for the owner
 
