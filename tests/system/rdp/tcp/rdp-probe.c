@@ -786,13 +786,17 @@ uint64_t limit(char **w, int n, int i)
     return patient ? UINT64_MAX / 2 : ms_arg(w, n, i);
 }
 
-/** frame [MS]: wait for the next frame drawn. */
+/** frame [MS]: wait for the next frame drawn; the failure says whether the
+ * time ran out or the connection ended first. */
 static void cmd_frame(char **w, int n)
 {
-    uint64_t seen = probe->frames;
+    uint64_t seen = probe->frames, ms = limit(w, n, 1);
+    int r = pump(frames_past, &seen, ms);
 
-    if (pump(frames_past, &seen, limit(w, n, 1)) != 1)
-        fail("no frame");
+    if (r == 0)
+        fail("no frame in %llu ms", (unsigned long long)ms);
+    if (r < 0)
+        fail("no frame: the connection ended");
 }
 
 /** wait MS: go on serving the connection. */

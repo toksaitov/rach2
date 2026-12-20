@@ -30,7 +30,10 @@
 #          54 times, a new picture within SECONDS, 5 unless given, of 0.9 s
 #          after the last, or it counts as dropped; the clock's picture each
 #          second takes a connection to about its 55th second, and a clock
-#          that ended in a case is named in its row and started again
+#          that ended in a case is named in its row and started again; a
+#          dropped connection keeps the client's log, the commands it ran
+#          and FreeRDP's lines, in rdp-START.out, START its first epoch
+#          second
 # -x leaves out the probes it names, as `-x ping,rdp`, for a machine that
 # the network passes no ICMP to or that has no remote desktop: a guest
 # under QEMU's user network. The probes go to HOST, the machine's address on
@@ -280,6 +283,8 @@ rdp_probe()
         rc=$?
         e=$(now)
         echo "$s $e $rc $(cat "$out/rdp.last")"
+        # The next connection writes rdp.out again.
+        [ $rc -eq 0 ] || cp "$out/rdp.out" "$out/rdp-${s%.*}.out"
         nap "$(awk -v s="$s" -v e="$e" 'BEGIN { print s + 60 - e }')"
     done
 }
