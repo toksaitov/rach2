@@ -236,7 +236,9 @@ int shmem_swap_setup(size_t frames);
 /**
  * Read back every page of a table that is `swap` whose slot is on the area
  * `area`, for swapoff: 0, -EINTR on a signal, -ENOMEM or -EIO. Sleeps;
- * takes the big lock.
+ * takes the big lock, and lets it go after every 16 pages read back and
+ * every leaf scanned (`bkl_mem_break`). The caller holds no other lock but
+ * a mutex.
  */
 int shmem_swap_unuse(int area);
 

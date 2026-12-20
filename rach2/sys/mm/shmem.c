@@ -919,9 +919,34 @@ int shmem_swap_setup(size_t frames)
     return 0;
 }
 
-/** Read back the pages of `sh` whose slots are on the area `area`; `sh` is
- * held (`unuse`). 0, -EINTR, -ENOMEM or -EIO. */
-static int unuse_table(struct shmem *sh, int area)
+/* The work of swapoff's walk of the tables between two breaks of the big
+ * lock is SHMEM_LEAF: a leaf scanned counts SHMEM_LEAF, a missing leaf 1,
+ * and a page read back UNUSE_PAGE, so that the lock goes after each leaf,
+ * as `cut_pages` gives way, or after each 16 pages read back. */
+#define UNUSE_PAGE (SHMEM_LEAF / 16u)
+
+/** Add `cost` to the walk's `*work`, and let the big lock go for a moment
+ * once it reaches SHMEM_LEAF (`bkl_mem_break`). */
+static void unuse_give_way(uint32_t *work, uint32_t cost)
+{
+    *work += cost;
+    if (*work >= SHMEM_LEAF) {
+        bkl_mem_break();
+        *work = 0;
+    }
+}
+
+/**
+ * Read back the pages of `sh` whose slots are on the area `area`; `sh` is
+ * held (`unuse`), so it stays on the list and keeps its count of leaves.
+ * The big lock goes between batches of the work `*work` counts across
+ * tables (`unuse_give_way`), as Linux's shmem_unuse reads back a batch of
+ * folios at a time and calls cond_resched between inodes: a page the zswap
+ * pool holds comes back with no wait for the disk, and the lock would
+ * otherwise stay held from one such page to the next. The leaf and the
+ * entry are looked up again after. 0, -EINTR, -ENOMEM or -EIO.
+ */
+static int unuse_table(struct shmem *sh, int area, uint32_t *work)
 {
     uint32_t leaf, i;
     int rc;
@@ -940,12 +965,14 @@ static int unuse_table(struct shmem *sh, int area)
             if (rc < 0) {
                 return rc;
             }
+            unuse_give_way(work, UNUSE_PAGE);
             /* It slept: the directory may have moved and the leaf gone. */
             if (leaf >= sh->nleaves) {
                 return 0;
             }
             i--;
         }
+        unuse_give_way(work, sh->leaves[leaf] ? SHMEM_LEAF : 1u);
     }
     return 0;
 }
@@ -953,6 +980,7 @@ static int unuse_table(struct shmem *sh, int area)
 int shmem_swap_unuse(int area)
 {
     struct shmem *sh;
+    uint32_t work = 0;
     int rc = 0;
 
     bkl_enter();
@@ -966,7 +994,7 @@ int shmem_swap_unuse(int area)
         }
         sh->unuse_mark = _unuse_pass;
         sh->unuse++;
-        rc = unuse_table(sh, area);
+        rc = unuse_table(sh, area, &work);
         /* Held, it stayed on the list, whose next is current. */
         next = sh->swap_next;
         if (--sh->unuse == 0) {
