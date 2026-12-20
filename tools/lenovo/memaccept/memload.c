@@ -285,9 +285,10 @@ static void parts_end(void)
     }
 }
 
-/** When a part has ended, end the others and then the controller as the
- * part ended, as one process holding the whole load would have ended: the
- * kernel's kill of a part is the load's. Returns while every part runs. */
+/** When a part has ended, end the others and then the controller, with the
+ * status a shell gives a command that ended so, 128 and the signal for a
+ * signal: the kernel's kill of a part is the load's, and its parent reads it
+ * as one process's death. Returns while every part runs. */
 static void parts_check(void)
 {
     int status;
@@ -299,15 +300,9 @@ static void parts_check(void)
     say("part: pid %ld ended, %s %d", (long)p, WIFSIGNALED(status) ? "signal" : "status",
         WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
     parts_end();
-    if (WIFSIGNALED(status)) {
-        signal(WTERMSIG(status), SIG_DFL);
-        raise(WTERMSIG(status));
-        /* A kernel may take a signal sent to itself only at its next call. */
-        for (;;) {
-            pause();
-        }
-    }
-    exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+    exit(WIFSIGNALED(status) ? 128 + WTERMSIG(status)
+         : WIFEXITED(status) ? WEXITSTATUS(status)
+                             : 1);
 }
 
 /** The parts that have their memory. */
@@ -521,7 +516,7 @@ static void runaway_part(unsigned i, unsigned long mib)
  * cannot map all memory and swap, the runaway is a controller whose parts
  * grow one after another, each to PART_MIB, and each named in a line
  * `runaway: part N: pid P`; the kernel's kill of one ends them all, and the
- * controller as the part ended. */
+ * controller with the part's status (`parts_check`). */
 static int cmd_runaway(int argc, char **argv)
 {
     unsigned i = 0;
@@ -545,9 +540,7 @@ static int cmd_runaway(int argc, char **argv)
         parts_check();
     }
     parts_end();
-    signal(SIGTERM, SIG_DFL);
-    raise(SIGTERM);
-    return 1;
+    return 128 + SIGTERM;
 }
 
 /* What the workers of a load and their controller share. */
