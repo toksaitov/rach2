@@ -13,7 +13,7 @@ On the testing host on 20 December, under KVM: os-real's image on i686 from mema
 
 * A 32-bit process maps about 2976 MiB, so memload's cycler, holder and runaway now take their memory in parts, processes of 1 GiB each under one controller, when the load is larger than that. The memaccept Readme's Design gives the rule. On x86-64 each load is one process, as before.
 * Case 1's loads are 2 GiB in a tmpfs and a 4 GiB cycler, made for the Lenovo's 16 GiB. `accept.sh -l TMPFS,CYCLER` sizes them to a guest; this run gave `-l 448,896`.
-* When the kernel killed a part, the controller sent itself the part's signal with `raise`. In the first run of case 3 that SIGKILL was lost in each of three rounds: the controller ran on and exited 1, and case 3 failed by the runaway's status. The controller now exits with 128 and the part's signal, the status a shell gives a command that ended so. The lost signal is a kernel fault of its own, [#6659](https://github.com/toksaitov/rach2/issues/6659), with its reproduction.
+* When the kernel killed a part, the controller sent itself the part's signal with `raise`. In the first run of case 3 that SIGKILL was lost in each of three rounds: the controller ran on and exited 1, and case 3 failed by the runaway's status. The controller now exits with 128 and the part's signal, the status a shell gives a command that ended so. The signal was not lost: a child's write after a fork had reached the controller's page through the swap cache, and the controller sent its SIGKILL to that child's tid ([swapin-shared-frame.md](swapin-shared-frame.md), [#6659](https://github.com/toksaitov/rach2/issues/6659)).
 
 ## Results
 
