@@ -42,7 +42,7 @@
 #
 # `client` uses the machine's remote desktop from the host as a person does,
 # with ../../../rdp/measure's client by hand: `client start` starts a screen
-# of 1400x800 that no display shows, with a window manager, and FreeRDP's
+# of 1400x800 that no display shows, with a window manager, and FreeRDP's X11
 # client in it, which connects as `second` with its password `second-rdp`
 # of prepare.sh; it starts again what is not running, so that it connects
 # once more after the client's window has ended. `client xdotool` gives that
@@ -247,7 +247,7 @@ connection()
 do_client()
 {
     bin=$top/build/user-test/rdp-desktop/bin
-    [ -x "$bin/sdl-freerdp" ] || fail "no client in $bin; make the machine first"
+    [ -x "$bin/xfreerdp" ] || fail "no client in $bin; make the machine first"
     [ -s "$RACH2_DESKTOP/rdp-port" ] || fail "start the machine first"
     action=$1
     shift
@@ -278,8 +278,10 @@ do_client()
             export DISPLAY HOME
             running openbox || spawn openbox "$bin/openbox"
             if ! running freerdp; then
+                # The X11 client: FreeRDP's SDL client can stay in its window
+                # "Connecting to", never shown, with the session attached.
                 # shellcheck disable=SC2046 # the options are words
-                setsid nohup "$bin/sdl-freerdp" $(connection) -multitransport /from-stdin:force \
+                setsid nohup "$bin/xfreerdp" $(connection) -multitransport /from-stdin:force \
                     < "$client/password" > "$client/freerdp.log" 2>&1 &
                 echo $! > "$client/freerdp.pid"
             fi
