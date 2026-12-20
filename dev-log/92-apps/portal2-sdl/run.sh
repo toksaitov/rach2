@@ -85,13 +85,23 @@ cleanup()
         wait "$run" 2> /dev/null
     fi
     [ -z "$work" ] || rm -rf "$work"
-    # Outside the run's mount namespace, where nothing is mounted in the scratch.
+    # Outside the run's mount namespace, where the scratch holds no mount.
     [ -z "$scratch" ] || rm -rf --one-file-system "$scratch"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# outside PID: true when the process PID runs with a control group, cg, that
+# is not the run desktop's.
+outside()
+{
+    cg=$(cat "/proc/$1/cgroup" 2> /dev/null)
+    case $cg in
+        '' | *"::/rach2-desktop-$run" | *"::/rach2-desktop-$run/"*) return 1 ;;
+    esac
+}
 
 # guard: exit 3 when a session of the account appears that was not there at
 # the start, or a Steam of the account runs outside the run's desktop, whose
@@ -105,10 +115,14 @@ guard()
         echo "run: a new session of $account: $new; stopping" >&2
         exit 3
     fi
+    # A process that is ending may show no group, so a stranger counts only
+    # when it is still outside a second later.
     for p in $(pgrep -u "$uid" -f "$steam_dir/(ubuntu12_|steamrt64/)"); do
-        grep -q "^0::/rach2-desktop-$run\(/\|\$\)" "/proc/$p/cgroup" 2> /dev/null && continue
-        [ -d "/proc/$p" ] || continue
-        echo "run: a Steam of $account runs outside the run, as $p; stopping" >&2
+        outside "$p" || continue
+        sleep 1
+        outside "$p" || continue
+        echo "run: a Steam of $account runs outside the run, as $p in $cg:" \
+            "$(tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | cut -c1-200); stopping" >&2
         exit 3
     done
     free=$(df -Pk /var/tmp | awk 'NR == 2 { print $4 }')
@@ -138,8 +152,8 @@ case $out in /var/tmp/?*) ;; *) fail "OUT must be under /var/tmp" ;; esac
 copied=$home/.steam' '$home/.local/share/vulkan' '$home/.config/xfce4
 
 # The first start makes OUT and the scratch directory, starts the run again
-# in its mount namespace, and lists afterwards what changed in the account's own
-# directories.
+# in its mount namespace, and lists afterwards what changed in the account's
+# own directories.
 if [ -z "${RACH2_PORTAL2_COPIES:-}" ]; then
     self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
     mkdir "$out" || exit 1
