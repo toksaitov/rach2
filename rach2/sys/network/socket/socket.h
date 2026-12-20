@@ -344,6 +344,11 @@ typedef struct socket {
      * connection reads back, and the connection `connect` opens starts
      * with (`pingpong`). */
     uint8_t quickack_off;
+    /* TCP_DEFER_ACCEPT as Linux keeps it: the count of SYN-ACK
+     * retransmissions its seconds span, 0 for none. Kept and read back
+     * only; `accept` does not wait for data. A connection a listener
+     * accepts does not take it. */
+    uint8_t defer_accept;
 
     /* The TCP control block of a stream socket. NULL for the other types,
      * and for a stream before `connect` or `listen` or once the block has

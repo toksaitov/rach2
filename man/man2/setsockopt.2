@@ -590,6 +590,11 @@ sends what waits.
 Set or get whether short segments are held until a full one can go, for at
 most 200 milliseconds, or the retransmission timeout when that is
 longer; turning it off sends what was held.
+.It Dv TCP_DEFER_ACCEPT
+Set or get a count of seconds, rounded as Linux rounds them: 5 reads back
+as 7.
+.Xr accept 2
+does not wait for data.
 .It Dv TCP_KEEPIDLE , TCP_KEEPINTVL , TCP_KEEPCNT
 Set or get the keepalive's idle seconds, 1 to 32767, the seconds between
 probes, 1 to 32767, and the probes unanswered before the connection is

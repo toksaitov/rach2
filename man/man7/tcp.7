@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 20, 2026
 .Dt TCP 7
 .Os
 .Sh NAME
@@ -423,6 +423,14 @@ timeouts.
 A listener gives its queue and its backlog in place of the segments in
 flight.
 What the stack does not keep, the pacing rate among it, reads 0.
+.It Dv TCP_DEFER_ACCEPT
+Seconds, kept as Linux keeps them, as the count of handshake
+retransmissions they span, and read back as the seconds that count spans:
+5 reads 7, and 0 or less reads 0.
+.Xr accept 2
+does not wait for the peer's data; the value is kept for programs, such as
+Apache Thrift's servers, that fail when it is refused.
+A connection a listener accepts does not take it.
 .It Dv TCP_KEEPIDLE
 The idle seconds before the first probe, 1 to 32767.
 .It Dv TCP_KEEPINTVL

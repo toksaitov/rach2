@@ -2629,6 +2629,7 @@ static int32_t do_shutdown(int fd, int how)
 #define TCP_KEEPIDLE     4
 #define TCP_KEEPINTVL    5
 #define TCP_KEEPCNT      6
+#define TCP_DEFER_ACCEPT 9
 #define TCP_INFO         11
 #define TCP_QUICKACK     12
 #define TCP_USER_TIMEOUT 18
@@ -2636,6 +2637,47 @@ static int32_t do_shutdown(int fd, int how)
 /* Linux's TCP_MSS_DEFAULT, what TCP_MAXSEG reads before a connection has
  * agreed its own. */
 #define TCP_MSS_UNAGREED 536
+
+/* Linux's TCP_TIMEOUT_INIT and TCP_RTO_MAX in seconds, the first and the
+ * longest wait between SYN-ACKs, by which TCP_DEFER_ACCEPT's seconds become
+ * a count of retransmissions and back. */
+#define DEFER_TIMEOUT_INIT 1
+#define DEFER_RTO_MAX      120
+
+/** The count of SYN-ACK retransmissions, at most 255, whose waits first
+ * span `secs` seconds, 0 for none or fewer than one, as Linux's
+ * secs_to_retrans gives it. */
+static uint8_t defer_secs_to_retrans(int secs)
+{
+    int timeout = DEFER_TIMEOUT_INIT, period = DEFER_TIMEOUT_INIT;
+    uint8_t n = 0;
+
+    if (secs > 0) {
+        n = 1;
+        while (secs > period && n < 255) {
+            n++;
+            timeout = timeout * 2 > DEFER_RTO_MAX ? DEFER_RTO_MAX : timeout * 2;
+            period += timeout;
+        }
+    }
+    return n;
+}
+
+/** The seconds that `n` SYN-ACK retransmissions span, as Linux's
+ * retrans_to_secs gives TCP_DEFER_ACCEPT back. */
+static int defer_retrans_to_secs(uint8_t n)
+{
+    int timeout = DEFER_TIMEOUT_INIT, period = 0;
+
+    if (n > 0) {
+        period = timeout;
+        while (--n) {
+            timeout = timeout * 2 > DEFER_RTO_MAX ? DEFER_RTO_MAX : timeout * 2;
+            period += timeout;
+        }
+    }
+    return period;
+}
 
 /** The SOCK_F_* bit (socket.h) that the flag `optname` of `level` keeps,
  * or 0 for an option that is not one of them. */
@@ -2667,9 +2709,11 @@ static uint16_t sock_flag_bit(int level, int optname)
  * algorithm when TCP_NODELAY is on; TCP_KEEPIDLE and TCP_KEEPINTVL 1 to
  * 32767 seconds, TCP_KEEPCNT 1 to 127, and TCP_USER_TIMEOUT any count of
  * milliseconds not negative, 0 for none, which the connection reads at each
- * tick (tcp.h); and TCP_QUICKACK, any value, which acts at once
- * (`tcp_quickack_set`). Returns 0, -EINVAL for a value shorter than an int
- * or out of range, or -ENOPROTOOPT for another option, TCP_MAXSEG among
+ * tick (tcp.h); TCP_QUICKACK, any value, which acts at once
+ * (`tcp_quickack_set`); and TCP_DEFER_ACCEPT, any count of seconds, kept as
+ * Linux keeps it (`defer_secs_to_retrans`) and read back, though `accept`
+ * does not wait for data. Returns 0, -EINVAL for a value shorter than an
+ * int or out of range, or -ENOPROTOOPT for another option, TCP_MAXSEG among
  * them, which is read and not set here.
  */
 static int32_t tcp_option_set(struct socket *sock, int optname, int optlen, int val)
@@ -2680,7 +2724,7 @@ static int32_t tcp_option_set(struct socket *sock, int optname, int optlen, int 
 
     if (optname != TCP_NODELAY && optname != TCP_CORK && optname != TCP_KEEPIDLE &&
         optname != TCP_KEEPINTVL && optname != TCP_KEEPCNT && optname != TCP_QUICKACK &&
-        optname != TCP_USER_TIMEOUT) {
+        optname != TCP_USER_TIMEOUT && optname != TCP_DEFER_ACCEPT) {
         return -ENOPROTOOPT;
     }
     if (optlen < (int)sizeof(int)) {
@@ -2702,6 +2746,10 @@ static int32_t tcp_option_set(struct socket *sock, int optname, int optlen, int 
     }
     if (optname == TCP_QUICKACK) {
         tcp_quickack_set(sock, val);
+        return 0;
+    }
+    if (optname == TCP_DEFER_ACCEPT) {
+        sock->defer_accept = defer_secs_to_retrans(val);
         return 0;
     }
     if (optname == TCP_USER_TIMEOUT) {
@@ -2729,7 +2777,8 @@ static int32_t tcp_option_set(struct socket *sock, int optname, int optlen, int 
  * getsockopt reads it, into `*val`: TCP_NODELAY and TCP_CORK as set; a
  * keepalive value as the socket set it, else the /proc/sys default it
  * takes; TCP_QUICKACK as the connection's mode gives it
- * (`tcp_quickack_get`); TCP_USER_TIMEOUT as set; and TCP_MAXSEG the
+ * (`tcp_quickack_get`); TCP_USER_TIMEOUT as set; TCP_DEFER_ACCEPT in
+ * seconds as Linux rounds them (`defer_retrans_to_secs`); and TCP_MAXSEG the
  * connection's MSS, or Linux's 536 before it has one. Returns 0, or
  * -ENOPROTOOPT for an option that is not one of these.
  */
@@ -2756,6 +2805,9 @@ static int32_t tcp_option_get(const struct socket *sock, int optname, int *val)
         return 0;
     case TCP_USER_TIMEOUT:
         *val = (int)sock->user_timeout;
+        return 0;
+    case TCP_DEFER_ACCEPT:
+        *val = defer_retrans_to_secs(sock->defer_accept);
         return 0;
     case TCP_MAXSEG:
         flags = net_lock();

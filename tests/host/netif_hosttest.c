@@ -817,6 +817,41 @@ static void keepalive_options(void)
 }
 
 /**
+ * Set and read TCP_DEFER_ACCEPT on a stream as Linux keeps it, a count of
+ * SYN-ACK retransmissions read back in seconds: 1 reads 1, 5 reads 7 (1 +
+ * 2 + 4), 0 and a negative value read 0. Apache Thrift's server, JCEF's
+ * among them, sets it before it listens and gives up when it is refused.
+ */
+static void defer_accept_option(void)
+{
+    int type = sock.type;
+    uint16_t family = sock.family;
+
+    sock.family = AF_INET;
+    sock.type = SOCK_STREAM;
+    SC_WLE32(user + 16, 1);
+    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 1,
+          "defer accept of 1 s set");
+    SC_WLE32(user + 8, 4);
+    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 1,
+          "defer accept reads 1 s back");
+    SC_WLE32(user + 16, 5);
+    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 3,
+          "defer accept of 5 s is three retransmissions");
+    SC_WLE32(user + 8, 4);
+    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 7,
+          "defer accept of 5 s reads 7 s back");
+    SC_WLE32(user + 16, (uint32_t)-1);
+    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 0,
+          "a negative defer accept is none");
+    SC_WLE32(user + 8, 4);
+    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 0,
+          "no defer accept reads 0");
+    sock.type = type;
+    sock.family = family;
+}
+
+/**
  * Check getsockname on a packet socket bound to each interface and to none:
  * the index, family, protocol and hardware address, the length of 20 given
  * back whole when the buffer is smaller and the address cut to fit, and an
@@ -1276,6 +1311,7 @@ int main(void)
     entry.ofd = &description;
     device_option();
     keepalive_options();
+    defer_accept_option();
     packet_names();
     packet_wake();
     inet_names();
