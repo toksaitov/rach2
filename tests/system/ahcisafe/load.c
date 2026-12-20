@@ -57,9 +57,8 @@ struct result {
     int32_t writer;
     int32_t err;    /* errno of the first failed call, or 0 */
     int32_t synced; /* errno of the fdatasync after it, or 0 */
-    int32_t pad;
-    int64_t acked; /* the last write a successful sync covered */
-    int64_t tried; /* the last write begun */
+    int64_t acked;  /* the last write a successful sync covered */
+    int64_t tried;  /* the last write begun */
 };
 
 static char cmdline[4096];
@@ -417,7 +416,7 @@ static void writer(long w, int out)
  */
 static void verify_boot(void)
 {
-    int64_t acked[MAX_WRITERS];
+    int64_t acked[MAX_WRITERS] = {0};
     char line[512], *p;
     long w;
 
