@@ -556,6 +556,18 @@ in
           "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
         };
 
+        # nixpkgs starts portal-wlr on a file of its own, empty here, in place
+        # of the GNU root's below. With no chooser named, portal-wlr runs slurp
+        # only for a request of a screen alone; one of a screen or a window, as
+        # OBS's screen capture makes, falls to wofi and the other menus, which
+        # the system lacks, and shares nothing.
+        systemd.user.services.xdg-desktop-portal-wlr.serviceConfig.ExecStart = lib.mkForce [
+          ""
+          "${pkgs.xdg-desktop-portal-wlr}/libexec/xdg-desktop-portal-wlr --config=${
+            config.environment.etc."xdg/xdg-desktop-portal-wlr/XFCE".source
+          }"
+        ];
+
         environment.systemPackages = [
           pkgs.adwaita-icon-theme-legacy
           pkgs.brightnessctl
