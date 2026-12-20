@@ -5423,10 +5423,10 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
  * answered with a reset before anything is allocated, and only the first such
  * refusal is logged. When free memory is inside the last quarter of the
  * reserve, the SYN is dropped, and the peer sends it again: a connection may
- * take from the rest, of which programs that are not privileged and the
- * faults of privileged ones are refused all, so that a login reaches its
- * server on a machine short of memory, even beside a runaway that root
- * started, and a flood of SYNs cannot take the last quarter. When no control
+ * take from the rest, of which a runaway is refused all and the faults of
+ * other programs the lower half, so that a login reaches its server on a
+ * machine short of memory, even beside a runaway that root started, and a
+ * flood of SYNs cannot take the last quarter. When no control
  * block or socket can be had, the SYN is answered with a reset: a dropped SYN
  * would leave the peer retransmitting and then reporting a timeout, as if the
  * machine were not there. The new connection is on the address the SYN was

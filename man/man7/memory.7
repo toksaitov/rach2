@@ -80,11 +80,18 @@ Pages are filled on demand and evicted under memory pressure.
 .Pp
 A frame reserve, a thirty-second of memory up to 64 MiB, is kept for root's login so
 that a machine short of memory can still be entered.
-A process that is not privileged is refused a frame of it, and a
-privileged one a page that a fault of its own program asks for.
+The process whose address space took the most frames in the last
+seconds is refused all of it, and every other process its lower half,
+so that a runaway waits for reclaim at the reserve while the programs
+beside it still take their frames.
+A process at an oom_score_adj of -500 or below is never the one refused
+all of it.
+A process that is not privileged is refused every frame below its
+limit, and a privileged one a page that a fault of its own program asks
+for.
 A thread refused a frame is given a turn of 32 frames, and for a few
-ticks after a refusal at the reserve a sixteenth of the reserve above it
-is kept for threads with a turn, so that a program that takes memory
+ticks after a refusal a sixteenth of the reserve above each limit is
+kept for threads with a turn, so that a program that takes memory
 without pause cannot take every frame reclaim gives back while others
 wait for one.
 The TCP listener takes an incoming SYN from the first three quarters of the
