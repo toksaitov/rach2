@@ -225,8 +225,8 @@ static int cmd_file(int check, int argc, char **argv)
 /* The most memory one process of a load maps, in MiB: a 32-bit process has
  * room for about 3 GiB beside its program, so `cycle`, `hold` and `runaway`
  * spread a larger load over processes of this size, its parts; 0 where one
- * process maps any load. */
-#define PART_MIB  (sizeof(void *) < 8u ? 1024ul : 0ul)
+ * process maps any load (`part_size`). */
+static unsigned long part_mib;
 #define MOST_PART 64 /* the parts a load may be spread over */
 
 /* What the parts of a load and their controller share. */
@@ -243,9 +243,16 @@ static unsigned part_count; /* the parts started */
  * it. */
 static unsigned parts_of(unsigned long mib)
 {
-    unsigned long part = PART_MIB;
+    return part_mib && mib > part_mib ? (unsigned)((mib + part_mib - 1u) / part_mib) : 1u;
+}
 
-    return part && mib > part ? (unsigned)((mib + part - 1u) / part) : 1u;
+/** Set `part_mib`: 1024 on a 32-bit machine and 0 on a 64-bit one, unless
+ * MEMLOAD_PART_MIB gives it, so that a 64-bit host can try the parts. */
+static void part_size(void)
+{
+    const char *s = getenv("MEMLOAD_PART_MIB");
+
+    part_mib = s && *s ? strtoul(s, NULL, 10) : sizeof(void *) < 8u ? 1024ul : 0ul;
 }
 
 /** Fork part `i`, which runs `body(i, mib)` and exits 0; exits on a
@@ -365,7 +372,7 @@ static int cycle_parts(unsigned long mib, unsigned n)
     time_t last;
 
     for (i = 0; i < n; i++) {
-        part_start(i, i + 1u < n ? PART_MIB : mib - (n - 1u) * PART_MIB, cycle_part);
+        part_start(i, i + 1u < n ? part_mib : mib - (n - 1u) * part_mib, cycle_part);
     }
     parts_wait(n);
     say("cycle: ready: %lu MiB in %u parts", mib, n);
@@ -437,7 +444,7 @@ static int hold_parts(unsigned long mib, unsigned n)
     unsigned i;
 
     for (i = 0; i < n; i++) {
-        part_start(i, i + 1u < n ? PART_MIB : mib - (n - 1u) * PART_MIB, hold_part);
+        part_start(i, i + 1u < n ? part_mib : mib - (n - 1u) * part_mib, hold_part);
     }
     parts_wait(n);
     if (!stop) {
@@ -514,7 +521,7 @@ static void runaway_part(unsigned i, unsigned long mib)
 /* runaway ADJ: take 16 MiB more of random pages, again and again, until the
  * kernel ends it, saying every 256 MiB how much it holds. Where one process
  * cannot map all memory and swap, the runaway is a controller whose parts
- * grow one after another, each to PART_MIB, and each named in a line
+ * grow one after another, each to `part_mib`, and each named in a line
  * `runaway: part N: pid P`; the kernel's kill of one ends them all, and the
  * controller with the part's status (`parts_check`). */
 static int cmd_runaway(int argc, char **argv)
@@ -525,14 +532,14 @@ static int cmd_runaway(int argc, char **argv)
         return 2;
     }
     set_adj(argv[2]);
-    if (!PART_MIB) {
+    if (!part_mib) {
         runaway_take(0, 0);
         return 1;
     }
     catch_stop();
     while (!stop) {
         if (i < MOST_PART && (i == 0 || part_board->ready[i - 1u])) {
-            part_start(i, PART_MIB, runaway_part);
+            part_start(i, part_mib, runaway_part);
             say("runaway: part %u: pid %ld", i, (long)part_pid[i]);
             i++;
         }
@@ -1007,6 +1014,7 @@ int main(int argc, char **argv)
     int rc = 2;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
+    part_size();
     if (argc < 2) {
         return usage();
     }
