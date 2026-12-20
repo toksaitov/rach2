@@ -159,6 +159,11 @@ struct block_device {
      * lock, a word of its own so that no store to `flags` under another
      * lock can undo it. */
     volatile int stalled;
+    /* The callers on the request pool's list of waiters for this device,
+     * as the device that answers: those waiting for a turn, and those given
+     * a turn and not yet at their request (request.c). Under the pool's
+     * lock. */
+    uint32_t pool_waiting, pool_turns;
     /* What /proc/diskstats reports of the device: the transfers that ended
      * well, their sectors and their milliseconds, each way, and the requests
      * in progress. Counted by `block_request_flags`, on the device asked

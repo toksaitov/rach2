@@ -42,11 +42,15 @@
  * without a waiter (`block_read_frames_async`) has no caller asleep: its
  * answer, or its quarantine by the tick, calls its completion and lets go
  * of it for the caller, as Linux's `bio_endio` calls `bi_end_io`. A caller
- * waiting for room in the pool sleeps on the pool's one queue, which every
- * answer, freed request and quarantine wakes, since each may make room. Every
- * driver serializes on locks of its own, as Linux's do, and may be called
- * with the big lock or without it; USB storage and loop take it themselves
- * where they need it (block.h).
+ * waiting for room in the pool joins the pool's list of waiters and sleeps
+ * on a queue of its own; every answer, freed request and quarantine gives
+ * the room it makes to the first callers on the list that may take it and
+ * wakes those alone, as Linux's wait for a tag sleeps exclusively and is
+ * woken in turn (lib/sbitmap.c), so that a slot neither wakes hundreds of
+ * waiters nor goes to whichever of them runs first. Every driver serializes
+ * on locks of its own, as Linux's do, and may be called with the big lock
+ * or without it; USB storage and loop take it themselves where they need
+ * it (block.h).
  */
 
 #include "../idle_timer.h"
@@ -100,8 +104,29 @@ static struct spinlock req_lock = SPINLOCK_INIT_NAMED("block_req_lock");
 static struct block_request *reqs; /* every live request */
 static uint32_t live;              /* how many are on the list */
 static uint32_t next_generation;   /* rising; see req_new */
-static wait_queue_t
-    pool_wq; /* the waiters for room: woken on any completion, freed request or quarantine */
+static wait_queue_t pool_wq;       /* the waiters for the reserved request and for a settle:
+                                      woken on any completion, freed request or quarantine */
+
+/* A caller waiting for room in the pool (`req_take`): on the pool's list
+ * of waiters, in the order the callers came, on its own stack, asleep on
+ * its own queue until `turn_give` gives it a turn or wakes it to look. A
+ * turn holds room in the pool and in the device's share for it alone. The
+ * list, each waiter's `turn` and the counts below are under `req_lock`. */
+struct pool_waiter {
+    struct pool_waiter *prev, *next;
+    block_device_t *owner; /* the device that answers, `block_submitter` */
+    wait_queue_t wq;
+    int turn; /* WAITER_WAITING, WAITER_TURN or WAITER_LOOK */
+};
+#define WAITER_WAITING                                                                         \
+    0                 /* no turn: counted in its owner's `pool_waiting` and in `waiting_total` \
+                       */
+#define WAITER_TURN 1 /* room held for it: in its owner's `pool_turns` and in `turns_out` */
+#define WAITER_LOOK 2 /* woken, with no turn, to see its device stalled or nothing in flight */
+static struct pool_waiter *waiters_head, *waiters_tail;
+static uint32_t turns_out;          /* the turns given and not yet taken */
+static uint32_t waiting_total;      /* the waiters with no turn, of every device */
+static uint32_t stalled_count;      /* the devices whose `stalled` is set */
 static volatile uint32_t req_ticks; /* the deadlines' clock, in ticks */
 static uint32_t req_seen;           /* `kernel_ticks` at the last tick's call */
 static uint32_t quarantined_count;
@@ -561,20 +586,144 @@ static struct block_request *req_new(uint32_t count, const uintptr_t *frames)
     return r;
 }
 
-/**
- * What a waiter for a request wakes on: room for one it may take, its
- * device stalled, or nothing left in flight that could free one. `arg` is
- * the owner.
- */
-static int slot_ready(void *arg)
+/** `req_lock` held. Whether a request of `owner` fits now for a caller that
+ * holds `mine` turns, 0 or 1: the pool and the owner's share each have room
+ * past the requests held and the turns given to the others. */
+static int turn_room(const block_device_t *owner, uint32_t mine)
 {
-    block_device_t *owner = arg;
+    return live + turns_out - mine < pool_size &&
+           device_held(owner) + owner->pool_turns - mine < device_cap;
+}
+
+/** `req_lock` held. Whether only a late answer could make room: requests are
+ * live, none is in flight or answered (`nothing_pending`), and no turn is
+ * out, whose holder takes a request or passes the turn on. */
+static int pool_idle(void)
+{
+    return live > 0 && turns_out == 0 && nothing_pending();
+}
+
+/** `req_lock` held. Put `w`, a caller for `owner`, at the end of the list
+ * with no turn. */
+static void waiter_join(struct pool_waiter *w, block_device_t *owner)
+{
+    w->owner = owner;
+    w->turn = WAITER_WAITING;
+    w->next = NULL;
+    w->prev = waiters_tail;
+    if (waiters_tail) {
+        waiters_tail->next = w;
+    } else {
+        waiters_head = w;
+    }
+    waiters_tail = w;
+    owner->pool_waiting++;
+    waiting_total++;
+}
+
+/** `req_lock` held. Take `w` off the list, and the turn it holds, which the
+ * caller passes on with `turn_give` unless the request it took uses it. */
+static void waiter_leave(struct pool_waiter *w)
+{
+    if (w->prev) {
+        w->prev->next = w->next;
+    } else {
+        waiters_head = w->next;
+    }
+    if (w->next) {
+        w->next->prev = w->prev;
+    } else {
+        waiters_tail = w->prev;
+    }
+    if (w->turn == WAITER_WAITING) {
+        w->owner->pool_waiting--;
+        waiting_total--;
+    } else if (w->turn == WAITER_TURN) {
+        w->owner->pool_turns--;
+        turns_out--;
+    }
+}
+
+/* How many devices whose share is full `turn_give` remembers in one pass. */
+#define TURN_FULL 4
+
+/**
+ * `req_lock` held. Give a turn to each caller on the list, first come first,
+ * that the pool and its device's share have room for, and wake each, adding
+ * the processor to interrupt to `*cpus` for the caller's `sched_kick_cpus`
+ * once the lock is given back (`wq_wake_all_deferred`). A caller whose
+ * device's share is full is passed over for one behind it whose device has
+ * room. Wake to look, with no turn, every caller whose device is stalled,
+ * and every other caller with no room when only a late answer could make
+ * room (`pool_idle`). The wake is under the lock because the queue is on
+ * the caller's stack, and the caller leaves the list under it.
+ */
+static void turn_give(uint64_t *cpus)
+{
+    const block_device_t *full[TURN_FULL];
+    struct pool_waiter *w;
+    uint32_t nfull = 0, i, left = waiting_total;
+    int idle;
+
+    if (!left) {
+        return;
+    }
+    idle = pool_idle();
+    for (w = waiters_head; w && left; w = w->next) {
+        if (w->turn != WAITER_WAITING) {
+            continue;
+        }
+        if (live + turns_out >= pool_size && !idle && !stalled_count) {
+            break; /* no room, and no caller to wake to look */
+        }
+        for (i = 0; i < nfull && full[i] != w->owner; i++) {
+        }
+        if (w->owner->stalled) {
+            w->turn = WAITER_LOOK;
+        } else if (i == nfull && live + turns_out < pool_size && turn_room(w->owner, 0)) {
+            w->turn = WAITER_TURN;
+            w->owner->pool_turns++;
+            turns_out++;
+        } else if (idle) {
+            w->turn = WAITER_LOOK;
+        } else {
+            if (i == nfull && nfull < TURN_FULL && live + turns_out < pool_size) {
+                full[nfull++] = w->owner;       /* a pass only lowers its room */
+                left -= w->owner->pool_waiting; /* this caller and its device's after it */
+            }
+            continue;
+        }
+        w->owner->pool_waiting--;
+        waiting_total--;
+        left--;
+        wq_wake_all_deferred(&w->wq, cpus);
+    }
+}
+
+/** What a caller on the list wakes on: a turn, or a look (`turn_give`).
+ * `arg` is its `struct pool_waiter`. */
+static int waiter_woken(void *arg)
+{
+    const struct pool_waiter *w = arg;
     uint32_t flags = pool_lock();
-    int ready = owner->stalled || nothing_pending() ||
-                (live < pool_size && device_held(owner) < device_cap);
+    int woken = w->turn != WAITER_WAITING;
 
     pool_unlock(flags);
-    return ready;
+    return woken;
+}
+
+/** Wake the waiters for room after a completion, a freed request or a
+ * quarantine: the callers on the list that room now allows (`turn_give`),
+ * and every waiter on `pool_wq`. `req_lock` not held. */
+static void pool_wake(void)
+{
+    uint64_t cpus = 0;
+    uint32_t flags = pool_lock();
+
+    turn_give(&cpus);
+    pool_unlock(flags);
+    sched_kick_cpus(cpus);
+    wq_wake_all(&pool_wq);
 }
 
 /** What a waiter for the reserved request wakes on (`reserve_take`): the
@@ -660,30 +809,114 @@ static uint32_t req_periods(const block_device_t *device)
     return device->deadline_limit ? device->deadline_limit : REQ_DEFAULT_DEADLINES;
 }
 
+/** `req_lock` held. Take `w` off the list when it is on it (`*queued`),
+ * and pass on the turn it held. */
+static void waiter_out(struct pool_waiter *w, int *queued, uint64_t *cpus)
+{
+    if (*queued) {
+        waiter_leave(w);
+        turn_give(cpus);
+        *queued = 0;
+    }
+}
+
+/** `req_lock` held. Make `w`, a caller for `owner` with no room, wait for a
+ * turn: at the end of the list when it is new (`*queued` clear), or, woken
+ * to look or given a turn whose room has gone, in the same place; then give
+ * the turns that room allows. */
+static void waiter_wait(struct pool_waiter *w, block_device_t *owner, int *queued, uint64_t *cpus)
+{
+    if (!*queued) {
+        waiter_join(w, owner);
+        *queued = 1;
+    } else if (w->turn != WAITER_WAITING) {
+        if (w->turn == WAITER_TURN) {
+            owner->pool_turns--;
+            turns_out--;
+        }
+        w->turn = WAITER_WAITING;
+        owner->pool_waiting++;
+        waiting_total++;
+    }
+    turn_give(cpus);
+}
+
+/**
+ * `req_lock` held. Whether a caller for `owner` may take a request now: the
+ * pool and the device's share have room past the requests held and the
+ * turns given to others (`*room`, and `*share_taken` when the share is
+ * full), and the caller holds a turn (`mine`), does not wait (`wait` clear),
+ * or is not on the list (`queued` clear) with no caller of its device
+ * waiting for a turn before it.
+ */
+static int take_allowed(const block_device_t *owner, uint32_t mine, int wait, int queued,
+                        int *share_taken, int *room)
+{
+    *share_taken = device_held(owner) + owner->pool_turns - mine >= device_cap;
+    *room = !*share_taken && live + turns_out - mine < pool_size;
+    return *room && (mine || !wait || (!queued && owner->pool_waiting == 0));
+}
+
+/** `req_lock` held. Make `r`, just taken, a transfer of `count` sectors at
+ * `lba` on `device`, accounted to `owner`, a write when `write` is 1. Its
+ * deadline starts now. */
+static void req_start(struct block_request *r, block_device_t *device, block_device_t *owner,
+                      int write, uint64_t lba, uint32_t count)
+{
+    r->device = device;
+    r->owner = owner;
+    r->write = write;
+    r->lba = lba;
+    r->count = count;
+    r->status = -EIO;
+    r->state = BLOCK_REQ_IN_FLIGHT;
+    r->generation = ++next_generation;
+    r->taken_tick = req_clock();
+    r->deadline = r->taken_tick + req_period(device);
+    r->overdue = 0;
+    r->taken_us = timer_now_us();
+    r->flags = 0;
+}
+
+/** Why a caller waits for room, for the log: no memory with the reserved
+ * request in use (`starved`), callers of its device before it although
+ * there is room (`room`), its device's share full (`share_taken`), or the
+ * pool full. */
+static const char *wait_why(int starved, int room, int share_taken)
+{
+    return starved       ? "no memory, and the reserved request is in use"
+           : room        ? "callers of the device that came before it are waiting"
+           : share_taken ? "the device holds its share"
+                         : "the pool is full";
+}
+
 /**
  * A request to submit, taken for `device` and accounted to its submitter, or
  * NULL.
  *
  * A caller that may sleep passes `why`, and sleeps until a request is its
- * to take, the reserved one among them when there is no memory for one of
- * a page or less with a buffer (`reserve_take`); NULL then means the
- * device is stalled, the limit is reached with nothing in flight, so only a
- * late answer could free one, or there is no memory for a larger request
- * or one into frames, and `*why` is `-ENOMEM` for no memory and `-EIO`
- * otherwise. A caller that cannot sleep passes NULL, and NULL means no
- * request now. A read into page frames names them in `frames`, and NULL
- * takes a buffer. `how` is 1 for a write and 0 for a read, with
- * REQ_TAKE_QUIET for a read started without a waiter, whose wait for room
- * is the pool's ordinary pace and is not logged, as Linux's wait for a tag
- * is not (block/blk-mq-tag.c). Any other wait is counted for the wait line,
- * which is written at most once in five seconds (`wait_log_due`).
+ * to take: on the pool's list of waiters, after the callers of its device
+ * that came before it, until a turn holds room for it (`turn_give`), or for
+ * the reserved request when there is no memory for one of a page or less
+ * with a buffer (`reserve_take`); NULL then means the device is stalled,
+ * the limit is reached with nothing in flight, so only a late answer could
+ * free one, or there is no memory for a larger request or one into frames,
+ * and `*why` is `-ENOMEM` for no memory and `-EIO` otherwise. A caller that
+ * cannot sleep passes NULL, and NULL means no request now. A read into page
+ * frames names them in `frames`, and NULL takes a buffer. `how` is 1 for a
+ * write and 0 for a read, with REQ_TAKE_QUIET for a read started without a
+ * waiter, whose wait for room is the pool's ordinary pace and is not
+ * logged, as Linux's wait for a tag is not (block/blk-mq-tag.c). Any other
+ * wait is counted for the wait line, which is written at most once in five
+ * seconds (`wait_log_due`).
  */
 static struct block_request *req_take(block_device_t *device, int how, uint64_t lba, uint32_t count,
                                       const uintptr_t *frames, int *why)
 {
     block_device_t *owner = block_submitter(device);
-    int waited = 0, wait = why != NULL, write = how & 1, logged;
+    int waited = 0, wait = why != NULL, queued = 0, logged;
     uint32_t wait_from = timer_now_us();
+    struct pool_waiter w;
     struct wait_line line;
 
     if (why) {
@@ -694,27 +927,33 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
     if (!reserve_rec) {
         reserve_make();
     }
+    wait_queue_init(&w.wq);
     for (;;) {
         uint32_t flags = pool_lock();
         struct block_request *r = NULL;
-        int share_taken, starved = 0;
+        uint32_t mine = queued && w.turn == WAITER_TURN;
+        int share_taken, room, starved = 0;
+        uint64_t cpus = 0;
 
         if (owner->stalled) {
+            waiter_out(&w, &queued, &cpus);
             if (waited) {
                 release_total++;
                 release_tick = req_ticks;
             }
             pool_unlock(flags);
+            sched_kick_cpus(cpus);
             klog(KLOG_WARN, "block", "device stalled: %s",
                  waited ? "waiter released with EIO" : "request refused");
             return NULL;
         }
-        share_taken = device_held(owner) >= device_cap;
-        if (!share_taken && live < pool_size) {
+        if (take_allowed(owner, mine, wait, queued, &share_taken, &room)) {
             r = req_new(count, frames);
             starved = !r && reserve_fits(count, frames);
             if (!r && !starved) {
+                waiter_out(&w, &queued, &cpus);
                 pool_unlock(flags);
+                sched_kick_cpus(cpus);
                 if (why) {
                     *why = -ENOMEM; /* the caller asks again at half the size */
                 }
@@ -722,19 +961,10 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
             }
         }
         if (r) {
-            r->device = device;
-            r->owner = owner;
-            r->write = write;
-            r->lba = lba;
-            r->count = count;
-            r->status = -EIO;
-            r->state = BLOCK_REQ_IN_FLIGHT;
-            r->generation = ++next_generation;
-            r->taken_tick = req_clock();
-            r->deadline = r->taken_tick + req_period(device);
-            r->overdue = 0;
-            r->taken_us = timer_now_us();
-            r->flags = 0;
+            if (queued) {
+                waiter_leave(&w); /* its turn's room is the request's now */
+            }
+            req_start(r, device, owner, how & 1, lba, count);
             if (waited) {
                 latency_span(LAT_DISK_WAIT, wait_from, r->taken_us);
                 if (!(how & REQ_TAKE_QUIET) && r->taken_us - wait_from > wait_longest_us) {
@@ -748,24 +978,32 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
             pool_unlock(flags);
             return NULL;
         }
-        if (nothing_pending()) {
+        if (pool_idle()) {
+            waiter_out(&w, &queued, &cpus);
             pool_unlock(flags);
+            sched_kick_cpus(cpus);
             klog(KLOG_WARN, "block", "request pool stalled: %d quarantined, waiter released",
                  (int)quarantined_count);
             return NULL;
         }
+        if (starved) {
+            waiter_out(&w, &queued, &cpus); /* it waits for the reserved request */
+        } else {
+            waiter_wait(&w, owner, &queued, &cpus);
+        }
         logged = !waited && !(how & REQ_TAKE_QUIET) &&
-                 wait_log_due(owner,
-                              starved       ? "no memory, and the reserved request is in use"
-                              : share_taken ? "the device holds its share"
-                                            : "the pool is full",
-                              &line);
+                 wait_log_due(owner, wait_why(starved, room, share_taken), &line);
         pool_unlock(flags);
+        sched_kick_cpus(cpus);
         if (logged) {
             wait_log(&line);
         }
         waited = 1;
-        wq_wait_event_nointr(&pool_wq, starved ? reserve_ready : slot_ready, owner);
+        if (starved) {
+            wq_wait_event_nointr(&pool_wq, reserve_ready, owner);
+        } else {
+            wq_wait_event_nointr(&w.wq, waiter_woken, &w);
+        }
     }
 }
 
@@ -867,7 +1105,7 @@ static int req_run_one(block_device_t *device, int write, uint64_t lba, uint32_t
         flags = pool_lock();
         req_refused(r);
         pool_unlock(flags);
-        wq_wake_all(&pool_wq);
+        pool_wake();
         return -EIO;
     }
     req_wait(r);
@@ -887,7 +1125,7 @@ static int req_run_one(block_device_t *device, int write, uint64_t lba, uint32_t
     flags = pool_lock();
     req_let_go(r, 1);
     pool_unlock(flags);
-    wq_wake_all(&pool_wq);
+    pool_wake();
     return status;
 }
 
@@ -981,7 +1219,7 @@ static int req_run_frames(block_device_t *device, uint64_t lba, uint32_t count,
         flags = pool_lock();
         req_refused(r);
         pool_unlock(flags);
-        wq_wake_all(&pool_wq);
+        pool_wake();
         return -EIO;
     }
     req_wait(r);
@@ -996,7 +1234,7 @@ static int req_run_frames(block_device_t *device, uint64_t lba, uint32_t count,
     status = r->status;
     req_let_go(r, 1);
     pool_unlock(flags);
-    wq_wake_all(&pool_wq);
+    pool_wake();
     return status;
 }
 
@@ -1173,7 +1411,7 @@ static int frames_async_one(block_device_t *device, uint64_t lba, uint32_t count
         flags = pool_lock();
         req_refused(r);
         pool_unlock(flags);
-        wq_wake_all(&pool_wq);
+        pool_wake();
         return -EIO;
     }
     return 0;
@@ -1406,7 +1644,7 @@ static int flush_device(block_device_t *device)
         flags = pool_lock();
         req_refused(r);
         pool_unlock(flags);
-        wq_wake_all(&pool_wq);
+        pool_wake();
         return -EIO;
     }
     req_wait(r);
@@ -1421,7 +1659,7 @@ static int flush_device(block_device_t *device)
     status = r->status;
     req_let_go(r, 1);
     pool_unlock(flags);
-    wq_wake_all(&pool_wq);
+    pool_wake();
     return status;
 }
 
@@ -1456,7 +1694,7 @@ static int discard_one(block_device_t *device, uint64_t lba, uint32_t count, uin
         flags = pool_lock();
         req_refused(r);
         pool_unlock(flags);
-        wq_wake_all(&pool_wq);
+        pool_wake();
         return -EIO;
     }
     req_wait(r);
@@ -1471,7 +1709,7 @@ static int discard_one(block_device_t *device, uint64_t lba, uint32_t count, uin
     status = r->status;
     req_let_go(r, 1);
     pool_unlock(flags);
-    wq_wake_all(&pool_wq);
+    pool_wake();
     return status;
 }
 
@@ -1565,7 +1803,7 @@ struct block_request *block_request_begin(block_device_t *device, uint64_t lba, 
         flags = pool_lock();
         req_refused(r);
         pool_unlock(flags);
-        wq_wake_all(&pool_wq);
+        pool_wake();
         return NULL;
     }
     return r;
@@ -1591,7 +1829,7 @@ int block_request_ended(struct block_request *r, uint32_t generation, void *buff
     }
     req_let_go(r, 1);
     pool_unlock(flags);
-    wq_wake_all(&pool_wq);
+    pool_wake();
     return 1;
 }
 
@@ -1624,6 +1862,7 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
         quarantined_count--;
         if (request->owner->stalled) {
             request->owner->stalled = 0;
+            stalled_count--;
             answered = 1;
         }
         request->state = BLOCK_REQ_DONE;
@@ -1633,7 +1872,7 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
         if (answered) {
             klog(KLOG_INFO, "block", "device answered: stall cleared");
         }
-        wq_wake_all(&pool_wq);
+        pool_wake();
         return;
     }
     if (request->state != BLOCK_REQ_IN_FLIGHT) {
@@ -1666,7 +1905,7 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
     if (overdue) {
         klog(KLOG_INFO, "block", "late answer: taken after %d deadlines", (int)overdue);
     }
-    wq_wake_all(&pool_wq);
+    pool_wake();
 }
 
 int block_device_holds(block_device_t *device)
@@ -1704,6 +1943,7 @@ static int mark_stalled(void)
         }
         if (device_in_flight(owner) == 0) {
             owner->stalled = 1;
+            stalled_count++;
             marked++;
         }
     }
@@ -1821,7 +2061,7 @@ void block_request_tick(void)
         }
         req_end_async(r, 1);
     }
-    wq_wake_all(&pool_wq);
+    pool_wake();
 }
 
 /** Return the next service deadline for the stopped idle tick. */
