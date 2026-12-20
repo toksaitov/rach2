@@ -22,6 +22,10 @@ On Rach2 the machine is an installed one in QEMU, whose disk `disk.py` makes:
 
 DIR/installed.disk has GRUB's menu, the recovery system, the small root as the fallback, and a data partition of 17.5 GiB with the system of `make nix-system`, started once, judged and kept. Each PATH is a path of this computer's store that the machine is to have too, so that it has not to download or build it: `nix-build tests/fixtures/user-test/machine/systems.nix` makes the system with the half's programs and those of U3 and U4. `tests/system/installed-desktop/run.sh` starts such a disk when `RACH2_DESKTOP_INSTALLED` names it. The test's plan gives the commands in their order.
 
+    sh tests/fixtures/user-test/qemu.sh make|start|prepare
+
+does all of that for the QEMU half, in `build/user-test/machine`: it builds what the disk needs, makes it with a second disk whose one partition is the swap area labelled `swap` that `nix/memory` names, as the Lenovo has, starts the machine with both and with the forwards of the plan's scenarios, and prepares it with `prepare.sh qemu`. Its other commands keep pictures of the machine's screen under `build/user-test/ROUND/qemu`, time SSH logins every 2 s, start the machine with a later kernel, and use its remote desktop from the host by FreeRDP's client on a screen of its own, with keys, pictures and `rdp-measure`. The header of the script has the rest.
+
     python3 -I tests/fixtures/user-test/switch.py [-l LINUX | -k KERNEL] [-p] DIR DISK
 
 times U3's switch, GNOME Mines added to the system, on a fresh overlay of DISK in DIR, which it makes and which must not exist, so that it stops and removes no machine but its own: on Rach2 through the disk's own GRUB, with `-k` on another Rach2 kernel, and with `-l` on NixOS's Linux kernel, whose directory `nix-build nix/reference/installed.nix -o LINUX` makes, so that one disk is set beside itself on the two kernels. DIR/result.json has the five intervals of the switch (to the build plan, to system-path's build, to the first build after its links, to the activation and to the end), the processors' time in the kernel, in programs and idle, and the disk's flushes and writes, for the whole switch and for each interval, and the host's load meanwhile, with how busy the host's disk was and its flushes a second; with `-p`, Rach2's kernel profile and big-lock counts of each interval are DIR/profile.N. The header of the script has the rest.
@@ -43,7 +47,7 @@ times U3's switch, GNOME Mines added to the system, on a fresh overlay of DISK i
 | `note.txt` | Telegram, Slack, ChatGPT, Claude | a harmless file to attach |
 | `text.utf8` | the keyboards, LibreOffice | a line of Kyrgyz, with its three letters that Russian lacks, and one of Russian, to type |
 
-`machine/` is not in OUT. `qemu.nix` lists the programs of its half, and `lenovo.nix` takes the system that a release installs on the Lenovo, `nix/system/lenovo.nix`; `prepare.sh` adds them to the machine's configuration, `systems.nix` makes the systems that QEMU's half switches to on the tester's side, and `reference.nix` gives the Linux reference what it lacks of an installed system: the login window at boot, `/data`, and a configuration in `/etc/nixos`.
+`machine/` is not in OUT. `qemu.nix` lists the programs of its half, with the Lenovo's memory settings, and `lenovo.nix` takes the system that a release installs on the Lenovo, `nix/system/lenovo.nix`; `prepare.sh` adds them to the machine's configuration, `systems.nix` makes the systems that QEMU's half switches to on the tester's side, and `reference.nix` gives the Linux reference what it lacks of an installed system: the login window at boot, `/data`, and a configuration in `/etc/nixos`.
 
 ## Tests
 
