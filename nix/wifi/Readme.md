@@ -14,7 +14,7 @@ The Wi-Fi window, [rach2-wifi(1)](../../man/man1/rach2-wifi.1), opens from the t
 
 ## Interfaces
 
-* `/dev/disk0p3`, the GNU root's partition, is mounted read only, `nosuid` and `nodev`, at `/run/rach2-wifi/gnu`. `/run/rach2-wifi` is mode 0700, so only root reaches it. The mount is made when the service starts and removed when it stops.
+* `/dev/disk0p3`, the GNU root's partition, is mounted read only, `nosuid` and `nodev`, at `/run/rach2-wifi/gnu`. `/run/rach2-wifi` is mode 0700, so only root reaches it. The mount is made when the service starts and removed when it stops. The kernel refuses a second mount of a partition, so when the partition is mounted elsewhere already, as [the GNU root's programs](../apps/gnu/Readme.md) mount it at `/run/rach2-gnu`, the service binds that mount instead.
 * `/run/rach2-wifi/gnu/etc/wpa_supplicant/wlan0.conf` is the GNU root's file of networks. wpa_supplicant reads it with `-I`, marks each of its networks read only, and never writes one back (`wpa_supplicant/config_file.c` of 2.12). The file is not copied anywhere, the Nix store included, and nothing prints it.
 * `/var/lib/rach2-wifi/wlan0.conf`, mode 0600, holds this system's own networks. It is wpa_supplicant's `-c` file, which `SAVE_CONFIG` rewrites, and it starts as `ctrl_interface=/run/wpa_supplicant` and `update_config=1`. A [root built in memory](../Readme.md#the-root-in-memory) keeps the directory.
 * The control socket is `/run/wpa_supplicant/wlan0`. The GNU root's file names its directory `/var/run/wpa_supplicant`, which is the same directory here. NixOS's `wpa_cli` binds its own socket in `/run/wpa_supplicant/client`, which the service makes, and looks for the daemon's in `/run/wpa_supplicant/control` unless given `-p`.

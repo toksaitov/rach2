@@ -52,12 +52,19 @@ in
       RestartSec = 10;
     };
     # A partition that does not mount leaves this system's networks alone.
+    # The kernel refuses a second mount of a partition, so one that is
+    # mounted elsewhere already is bound here.
     # NixOS's wpa_cli binds its own socket in /run/wpa_supplicant/client.
     script = ''
       install -d -m 0700 ${hold} ${gnu} ${state} /run/wpa_supplicant/client
       if ! grep -q ' ${gnu} ' /proc/mounts && [ -b ${partition} ]; then
-        mount -t ext2 -o ro,nosuid,nodev ${partition} ${gnu} ||
-          echo "rach2-wifi: ${partition}: not mounted" >&2
+        at=$(grep '^${partition} ' /proc/mounts | head -n 1 | cut -d ' ' -f 2)
+        if [ -n "$at" ]; then
+          mount --bind "$at" ${gnu} &&
+            mount -o remount,bind,ro,nosuid,nodev ${gnu}
+        else
+          mount -t ext2 -o ro,nosuid,nodev ${partition} ${gnu}
+        fi || echo "rach2-wifi: ${partition}: not mounted" >&2
       fi
       if [ ! -e ${own} ]; then
         printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n' > ${own}
