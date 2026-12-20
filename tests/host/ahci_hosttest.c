@@ -630,6 +630,25 @@ void block_count_batch(uint32_t sectors)
     (void)sectors;
 }
 
+/** Count a queued command for /proc/disk; the model has no queuing. */
+void block_count_queued(uint32_t tags)
+{
+    (void)tags;
+}
+
+/** Count a queued command's recovery for /proc/disk. */
+void block_count_queued_error(void)
+{}
+
+/** An IDENTIFY string, which only a device with queuing is asked for. */
+void diskinfo_ata_string(char *out, int chars, const volatile uint16_t *id, int first_word)
+{
+    (void)chars;
+    (void)id;
+    (void)first_word;
+    out[0] = '\0';
+}
+
 /** The block layer's completion: count it in `completed`. A completion
  *  releases the request's DMA buffer, so the recovery rows require none. */
 void block_request_complete(struct block_request *request, uint32_t generation, int status)
@@ -920,8 +939,8 @@ void k_panic(const char *s)
         strcmp(s, "ahci: recovery: command engine did not stop; DMA buffer still owned") == 0 &&
         interrupts_masked && stop_reads > 1 && issued == 0 && completed == 0 &&
         d->active == (expect_active ? &active_request : 0) && d->queue_head == &queued_request &&
-        d->queue_tail == &queued_request && d->cmdtable[0] == 0xA5 && (reg[P0 + P_CMD] & CMD_CR) &&
-        !(reg[P0 + P_CMD] & CMD_ST)) {
+        d->queue_tail == &queued_request && d->cmdtable[0][0] == 0xA5 &&
+        (reg[P0 + P_CMD] & CMD_CR) && !(reg[P0 + P_CMD] & CMD_ST)) {
         _exit(42);
     }
     _exit(43);
@@ -959,7 +978,7 @@ static void stuck_recovery(int path)
         active_request.page = (void *)0x1000;
         d->active = expect_active ? &active_request : 0;
         d->queue_head = d->queue_tail = &queued_request;
-        d->cmdtable[0] = 0xA5;
+        d->cmdtable[0][0] = 0xA5;
         engine_stuck = 1;
         reg[P0 + P_CI] = 1;
         if (path == 0) {
@@ -1297,7 +1316,7 @@ static void dma32_rows(void)
     static uint8_t out[3 * 4096] __attribute__((aligned(4096)));
     static uint8_t back[3 * 4096] __attribute__((aligned(4096)));
     struct ahci_disk *d = &ahci_disks[0];
-    volatile ahci_prdt_t *prdt = (volatile ahci_prdt_t *)(d->cmdtable + AHCI_PRDT_OFFSET);
+    volatile ahci_prdt_t *prdt = (volatile ahci_prdt_t *)(d->cmdtable[0] + AHCI_PRDT_OFFSET);
     uint64_t at;
     unsigned i, n, same;
 
@@ -1761,8 +1780,8 @@ int main(void)
             static uint8_t huge[266 * 4096] __attribute__((aligned(4096)));
             volatile ahci_cmd_header_t *hdr = (volatile ahci_cmd_header_t *)ahci_disks[0].cmdlist;
             volatile ahci_prdt_t *prdt =
-                (volatile ahci_prdt_t *)(ahci_disks[0].cmdtable + AHCI_PRDT_OFFSET);
-            volatile uint8_t *cfis = ahci_disks[0].cmdtable;
+                (volatile ahci_prdt_t *)(ahci_disks[0].cmdtable[0] + AHCI_PRDT_OFFSET);
+            volatile uint8_t *cfis = ahci_disks[0].cmdtable[0];
 
             moved_bytes = 2048 * 512;
             CHECK("a 2048-sector read from a mid-page buffer is accepted",

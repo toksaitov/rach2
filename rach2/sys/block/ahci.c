@@ -8,6 +8,7 @@
 #include "../klog.h"
 #include "ahci.h"
 #include "diskcmd.h"
+#include "diskinfo.h"
 #include "disk.h"
 #include "../udelay.h"
 #include "block.h"
@@ -57,6 +58,10 @@
 #define AHCI_BOHC_OOS      0x2u        /* OS ownership request */
 #define AHCI_CAP_NP_MASK   0x1Fu       /* CAP.NP: number of ports minus one */
 #define AHCI_CAP_S64A      0x80000000u /* CAP.S64A: 64-bit addressing */
+#define AHCI_CAP_SNCQ      0x40000000u /* CAP.SNCQ: native command queuing */
+/* CAP.NCS: the command slots each port has, minus one. */
+#define AHCI_CAP_NCS_SHIFT 8
+#define AHCI_CAP_NCS_MASK  0x1Fu
 #define AHCI_CAP_SSS       0x08000000u /* CAP.SSS: staggered spin-up */
 /* CAP.ISS: the fastest link the controller supports, 1 for Gen1 (1.5 Gb/s),
    2 for Gen2 (3 Gb/s) and 3 for Gen3 (6 Gb/s); the other values are
@@ -190,7 +195,7 @@
    static so they land in the kernel image's .bss, below HARD_MEMORY_LIMIT,
    where their bytes are physically contiguous and below 4 GiB; the HBA is
    given `virt_to_phys` of each, both halves. The alignments are
-   AHCI-mandated. */
+   AHCI-mandated. A port has a command table for each slot it uses. */
 #define AHCI_CMDLIST_SIZE  1024 /* 32 command headers of 32 bytes */
 #define AHCI_RECV_FIS_SIZE 256
 /* The command table: the 128-byte FIS area and then the PRDT, one 16-byte
@@ -202,6 +207,12 @@
 /* How many disks one controller may publish. A port beyond the count is
    stopped and left, with a record. */
 #define AHCI_DISKS 4
+
+/* The command slots a port uses, and so the most queued commands it has at
+   once: the request pool lets one device hold half of its 16 requests
+   (`REQ_LIMIT` in request.c), so a ninth slot would never fill. Slot 0 also
+   takes every command that runs alone. */
+#define AHCI_TAGS 8
 
 struct ahci_bounce;
 
@@ -223,7 +234,7 @@ struct ahci_bounce;
 struct ahci_disk {
     volatile uint8_t cmdlist[AHCI_CMDLIST_SIZE] __attribute__((aligned(1024)));
     volatile uint8_t recv_fis[AHCI_RECV_FIS_SIZE] __attribute__((aligned(256)));
-    volatile uint8_t cmdtable[AHCI_CMDTABLE_SIZE] __attribute__((aligned(128)));
+    volatile uint8_t cmdtable[AHCI_TAGS][AHCI_CMDTABLE_SIZE] __attribute__((aligned(128)));
     struct spinlock lock;
     int port;
     uint64_t sectors; /* IDENTIFY words 100-103, 0 until known */
@@ -253,6 +264,20 @@ struct ahci_disk {
     /* The pages a controller without 64-bit addressing moves a buffer's
      * pieces above 4 GiB through, or NULL on one with it. */
     struct ahci_bounce *bounce;
+    /* Native command queuing. `depth` is the queued commands the port may
+     * have at once, 0 when the disk runs one command at a time
+     * (`ahci_ncq_depth`). A queued command's tag is its slot. `sactive`
+     * has a bit for each tag the port's PxSACT was given whose end has not
+     * been seen, and `tag_req` and `tag_generation` hold its request.
+     * `alone` counts the requests at the head of the queue that run one at
+     * a time after a queued command failed (`ahci_queued_failed`), and
+     * `logbuf` takes the device's queued-command error log. */
+    int depth;
+    uint32_t sactive;
+    struct block_request *tag_req[AHCI_TAGS];
+    uint32_t tag_generation[AHCI_TAGS];
+    uint32_t alone;
+    volatile uint8_t logbuf[BLOCK_SECTOR_SIZE] __attribute__((aligned(4)));
 };
 
 static struct ahci_disk ahci_disks[AHCI_DISKS];
@@ -285,9 +310,11 @@ static volatile uint8_t ahci_reset_fis[32][AHCI_RECV_FIS_SIZE] __attribute__((al
 #define AHCI_PxIS_IFS    0x08000000u /* interface fatal error */
 #define AHCI_PxIS_FATAL  (AHCI_PxIS_TFES | AHCI_PxIS_HBFS | AHCI_PxIS_HBDS | AHCI_PxIS_IFS)
 /* The port interrupts the driven path enables: a D2H register FIS, which
-   every command ends with, and the fatal ones. */
+   every command that runs alone ends with, a Set Device Bits FIS, which
+   reports the end of queued commands, and the fatal ones. */
 #define AHCI_PxIS_DHRS   0x00000001u
-#define AHCI_PxIE_WANTED (AHCI_PxIS_DHRS | AHCI_PxIS_FATAL)
+#define AHCI_PxIS_SDBS   0x00000008u
+#define AHCI_PxIE_WANTED (AHCI_PxIS_DHRS | AHCI_PxIS_SDBS | AHCI_PxIS_FATAL)
 /* The status byte of the last D2H register FIS, which the HBA writes into
    the received-FIS area at 0x40 before it raises DHRS (Linux's
    RX_FIS_D2H_REG, drivers/ata/ahci.h:65); for a DMA or non-data command,
@@ -301,7 +328,18 @@ static volatile uint8_t ahci_reset_fis[32][AHCI_RECV_FIS_SIZE] __attribute__((al
 #define ATA_WRITE_DMA_EXT 0x35u
 #define ATA_FLUSH_EXT     0xEAu /* FLUSH CACHE EXT, durability after a write */
 #define ATA_IDENTIFY      0xECu
+#define ATA_READ_FPDMA    0x60u /* READ FPDMA QUEUED */
+#define ATA_WRITE_FPDMA   0x61u /* WRITE FPDMA QUEUED */
+#define ATA_READ_LOG_EXT  0x2Fu
+#define ATA_LOG_NCQ       0x10u /* the log of the queued command that failed */
+#define ATA_LOG_NCQ_NQ    0x80u /* its byte 0: the error was not a queued command's */
 #define ATA_DEV_LBA       0x40u /* device register: LBA mode */
+
+/* IDENTIFY's words for queuing (ATA8-ACS): word 76 bit 8, the device has
+   NCQ, and word 75 bits 0-4, its queue depth minus one. */
+#define ATA_ID_QUEUE_DEPTH 75
+#define ATA_ID_SATA_CAP    76
+#define ATA_ID_SATA_NCQ    0x0100u
 
 /* One PRDT entry transfers up to 4 MiB, so a polled command is held to that.
    The block layer asks for at most 2048 sectors, a megabyte, which is under
@@ -309,7 +347,7 @@ static volatile uint8_t ahci_reset_fis[32][AHCI_RECV_FIS_SIZE] __attribute__((al
    the entry's 22 bits. */
 #define AHCI_MAX_SECTORS_PER_CMD 8192u
 
-/* The one command slot this driver uses, its 5-dword H2D FIS, and the PRDT
+/* The slot of a command that runs alone, its 5-dword H2D FIS, and the PRDT
    offset (after CFIS 64 + ACMD 16 + reserved 48) inside the command table. */
 #define AHCI_SLOT        0
 #define AHCI_CFL_DWORDS  5
@@ -1125,13 +1163,14 @@ static int ahci_io_error(struct ahci_disk *d)
  * The address entry `n` of the table gives the controller for the `len`
  * bytes at `va`, whose physical address is `*phys`: that address itself,
  * or, on a controller without 64-bit addressing and for a piece that ends
- * above 4 GiB, the address of the entry's page of the DMA pool, with a
- * write's bytes copied into it. Returns 0, or -1 when no page could be had.
+ * above 4 GiB, the address of the entry's page of the DMA pool `b`, with a
+ * write's bytes copied into it. Returns 0, or -1 when no page could be had;
+ * `b` is NULL for a queued command, which a port runs only where no piece
+ * needs a page (`ahci_start`).
  */
-static int ahci_piece(struct ahci_disk *d, uint32_t n, volatile uint8_t *va, uint32_t len,
+static int ahci_piece(struct ahci_bounce *b, uint32_t n, volatile uint8_t *va, uint32_t len,
                       int write, uint64_t *phys)
 {
-    struct ahci_bounce *b = d->bounce;
     uint32_t i;
 
     if (ahci_dma64 || *phys + len <= AHCI_FOUR_GIB) {
@@ -1168,27 +1207,36 @@ static void ahci_unbounce(struct ahci_disk *d)
 }
 
 /**
- * Build the command in `d`'s slot: the command-list header, a Register H2D
- * FIS, and the PRDT over the disk's DMA regions, synced for the HBA.
+ * Build the command in `d`'s slot `slot`: the command-list header, a
+ * Register H2D FIS, and the PRDT over the disk's DMA regions, synced for the
+ * HBA.
  *
  * A `buf` below HARD_MEMORY_LIMIT, which only i686's identity window has, is
  * physically contiguous and goes in one PRDT entry; any other is a buffer
  * whose pages may lie anywhere, and gets an entry per page with the page's
  * physical address, both halves, up to the AHCI_PRDT_MAX entries of the
- * table, a piece above 4 GiB moving through the DMA pool on a controller
+ * table, a piece above 4 GiB moving through the DMA pool `b` on a controller
  * without 64-bit addressing (`ahci_piece`). A read into page frames has
  * its table from `ahci_frames_table` after this.
+ *
+ * A queued read or write, READ or WRITE FPDMA QUEUED, carries its sector
+ * count in the features and its tag, the slot, in bits 3-7 of the count,
+ * as libata's `ata_build_rw_tf` builds one (drivers/ata/libata-core.c:
+ * 735-761).
  *
  * Returns 0, or -1 when the disk policy does not allow the command or the
  * table cannot describe the buffer. Every command this driver sends is built
  * here, so this is the one place the policy is applied.
  */
-static int ahci_build_command(struct ahci_disk *d, uint8_t command, uint64_t lba, uint32_t count,
-                              volatile uint8_t *buf, uint32_t bytes, int write)
+static int ahci_build_slot(struct ahci_disk *d, uint32_t slot, struct ahci_bounce *b,
+                           uint8_t command, uint64_t lba, uint32_t count, volatile uint8_t *buf,
+                           uint32_t bytes, int write)
 {
-    volatile ahci_cmd_header_t *hdr = (volatile ahci_cmd_header_t *)d->cmdlist;
-    volatile ahci_h2d_fis_t *fis = (volatile ahci_h2d_fis_t *)d->cmdtable;
-    volatile ahci_prdt_t *prdt = (volatile ahci_prdt_t *)(d->cmdtable + AHCI_PRDT_OFFSET);
+    volatile ahci_cmd_header_t *hdr = (volatile ahci_cmd_header_t *)d->cmdlist + slot;
+    volatile uint8_t *table = d->cmdtable[slot];
+    volatile ahci_h2d_fis_t *fis = (volatile ahci_h2d_fis_t *)table;
+    volatile ahci_prdt_t *prdt = (volatile ahci_prdt_t *)(table + AHCI_PRDT_OFFSET);
+    int queued = command == ATA_READ_FPDMA || command == ATA_WRITE_FPDMA;
     uint32_t prdtl = 0;
 
     if (!diskcmd_allowed(command)) {
@@ -1197,9 +1245,9 @@ static int ahci_build_command(struct ahci_disk *d, uint8_t command, uint64_t lba
         return -1;
     }
 
-    ahci_zero(d->cmdtable, AHCI_CMDTABLE_SIZE);
-    if (d->bounce) {
-        d->bounce->count = 0;
+    ahci_zero(table, AHCI_CMDTABLE_SIZE);
+    if (b) {
+        b->count = 0;
     }
 
     fis->fis_type = AHCI_FIS_H2D;
@@ -1216,6 +1264,12 @@ static int ahci_build_command(struct ahci_disk *d, uint8_t command, uint64_t lba
     fis->featureh = 0;
     fis->countl = (uint8_t)count;
     fis->counth = (uint8_t)(count >> 8);
+    if (queued) {
+        fis->featurel = (uint8_t)count;
+        fis->featureh = (uint8_t)(count >> 8);
+        fis->countl = (uint8_t)(slot << 3);
+        fis->counth = 0;
+    }
     fis->icc = 0;
     fis->control = 0;
     fis->aux = 0;
@@ -1238,7 +1292,7 @@ static int ahci_build_command(struct ahci_disk *d, uint8_t command, uint64_t lba
                 chunk = bytes - off;
             }
             if (phys == 0 || n >= AHCI_PRDT_MAX ||
-                ahci_piece(d, n, (volatile uint8_t *)va, chunk, write, &phys) != 0) {
+                ahci_piece(b, n, (volatile uint8_t *)va, chunk, write, &phys) != 0) {
                 klog(KLOG_WARN, "ahci", "refused: a buffer the command table cannot describe");
                 return -1;
             }
@@ -1249,17 +1303,25 @@ static int ahci_build_command(struct ahci_disk *d, uint8_t command, uint64_t lba
             n++;
             off += chunk;
         }
-        if (d->bounce) {
-            d->bounce->count = n;
+        if (b) {
+            b->count = n;
         }
         prdtl = n << 16;
     }
 
     hdr->dw0 = AHCI_CFL_DWORDS | (write ? AHCI_CMD_W : 0u) | prdtl;
     hdr->prdbc = 0;
-    hdr->ctba = (uint32_t)virt_to_phys(d->cmdtable);
-    hdr->ctbau = ahci_hi(virt_to_phys(d->cmdtable));
+    hdr->ctba = (uint32_t)virt_to_phys(table);
+    hdr->ctbau = ahci_hi(virt_to_phys(table));
     return 0;
+}
+
+/** Build a command that runs alone, in slot 0, with the port's bounce
+ * pages (`ahci_build_slot`). */
+static int ahci_build_command(struct ahci_disk *d, uint8_t command, uint64_t lba, uint32_t count,
+                              volatile uint8_t *buf, uint32_t bytes, int write)
+{
+    return ahci_build_slot(d, AHCI_SLOT, d->bounce, command, lba, count, buf, bytes, write);
 }
 
 /**
@@ -1626,17 +1688,18 @@ static int ahci_run_command(struct ahci_disk *d, uint8_t command, uint64_t lba, 
 
 /**
  * Describe `bytes` in the page frames `frames` in the table of the command
- * `ahci_build_command` built in `d`'s slot without a buffer: an entry per
+ * `ahci_build_slot` built in `d`'s slot `slot` without a buffer: an entry per
  * frame with its address, as Linux's `ahci_fill_sg` writes an entry per
  * segment of the request's pages (drivers/ata/libahci.c).
  * `ahci_start` offers such reads only where every frame is in the
  * controller's reach (`BLOCK_FRAMES`). Returns 0, or -1 for more pages
  * than the table holds.
  */
-static int ahci_frames_table(struct ahci_disk *d, const uintptr_t *frames, uint32_t bytes)
+static int ahci_frames_table(struct ahci_disk *d, uint32_t slot, const uintptr_t *frames,
+                             uint32_t bytes)
 {
-    volatile ahci_cmd_header_t *hdr = (volatile ahci_cmd_header_t *)d->cmdlist;
-    volatile ahci_prdt_t *prdt = (volatile ahci_prdt_t *)(d->cmdtable + AHCI_PRDT_OFFSET);
+    volatile ahci_cmd_header_t *hdr = (volatile ahci_cmd_header_t *)d->cmdlist + slot;
+    volatile ahci_prdt_t *prdt = (volatile ahci_prdt_t *)(d->cmdtable[slot] + AHCI_PRDT_OFFSET);
     uint32_t n;
 
     if (bytes == 0 || bytes > AHCI_PRDT_MAX * PAGE_SIZE) {
@@ -1660,14 +1723,20 @@ static int ahci_frames_table(struct ahci_disk *d, const uintptr_t *frames, uint3
  *
  * A request's buffer is described as the polled path describes any buffer:
  * one PRDT entry for a buffer in i686's identity window, an entry per page
- * otherwise. One command is active per port; the rest wait in the port's
- * queue. The port's interrupt completes the active request and starts the
- * next, so the processor runs another process during a transfer and two
- * disks progress independently. A write is the transfer and then a flush,
- * unless its request has `BLOCK_REQ_NOFLUSH`, so a completed write is on the
- * medium as the polled path's is. Everything here runs under the port's
- * lock: `submit` takes it as libata's `ata_scsi_queuecmd` takes `ap->lock`
- * (drivers/ata/libata-scsi.c:4627-4648), and the interrupt as
+ * otherwise. Requests wait in the port's queue and start in its order. On a
+ * disk with native command queuing a read, and a write that owes no flush,
+ * starts as a queued command in a free slot while others run, up to the
+ * port's `depth`; a flush, a write that ends with one, and every request of
+ * a disk without queuing runs alone in slot 0, once the queued commands have
+ * ended, as libata defers a command that is not queued until the link is
+ * idle (`ata_std_qc_defer`, drivers/ata/libata-core.c:4704-4717). The
+ * port's interrupt completes the requests that ended and starts the next,
+ * so the processor runs another process during a transfer and two disks
+ * progress independently. A write that runs alone is the transfer and then
+ * a flush, unless its request has `BLOCK_REQ_NOFLUSH`, so a completed write
+ * is on the medium as the polled path's is. Everything here runs under the
+ * port's lock: `submit` takes it as libata's `ata_scsi_queuecmd` takes
+ * `ap->lock` (drivers/ata/libata-scsi.c:4627-4648), and the interrupt as
  * `ahci_single_level_irq_intr` takes the host's (drivers/ata/
  * libahci.c:2023-2056), with no big lock.
  */
@@ -1700,7 +1769,7 @@ static int ahci_start_request(struct ahci_disk *d, struct block_request *r)
     } else {
         if (ahci_build_command(d, r->write ? ATA_WRITE_DMA_EXT : ATA_READ_DMA_EXT, r->lba, r->count,
                                (volatile uint8_t *)r->page, r->frames ? 0 : bytes, r->write) != 0 ||
-            (r->frames && ahci_frames_table(d, r->frames, bytes) != 0)) {
+            (r->frames && ahci_frames_table(d, AHCI_SLOT, r->frames, bytes) != 0)) {
             return -1;
         }
         d->flushing = 0;
@@ -1709,6 +1778,191 @@ static int ahci_start_request(struct ahci_disk *d, struct block_request *r)
     d->active_generation = r->generation;
     ahci_issue(d);
     return 0;
+}
+
+/**
+ * Whether request `r` may start on `d` as a queued command: the port queues,
+ * no failed queued command's requests are left to run alone, and `r` is a
+ * read or a write that owes no flush. A flush, and a write that ends with
+ * one, run alone, so that the flush covers every write answered before it.
+ */
+static int ahci_may_queue(const struct ahci_disk *d, const struct block_request *r)
+{
+    return d->depth > 0 && d->alone == 0 && !(r->flags & BLOCK_REQ_FLUSH) &&
+           (!r->write || (r->flags & BLOCK_REQ_NOFLUSH));
+}
+
+/**
+ * Whether `r` shares a sector with a queued command in flight on `d`, one
+ * of the two being a write. Such a request waits for that command to end:
+ * a device may end its queued commands in any order, and two transfers of
+ * the same sectors must reach the medium in the order they were submitted,
+ * as they did with one command at a time. Under the port's lock.
+ */
+static int ahci_overlaps(const struct ahci_disk *d, const struct block_request *r)
+{
+    uint32_t t;
+
+    for (t = 0; t < AHCI_TAGS; t++) {
+        const struct block_request *q = d->tag_req[t];
+
+        if ((d->sactive & (1u << t)) && (r->write || q->write) && r->lba < q->lba + q->count &&
+            q->lba < r->lba + r->count) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** The lowest of `d`'s tags below its depth that no queued command holds,
+ * or -1 when every one does. Under the port's lock. */
+static int ahci_free_tag(const struct ahci_disk *d)
+{
+    int t;
+
+    for (t = 0; t < d->depth; t++) {
+        if (!(d->sactive & (1u << t))) {
+            return t;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Start request `r` on `d` as a queued command with tag `tag`: READ or WRITE
+ * FPDMA QUEUED in the tag's slot, its bit set in PxSACT and then in PxCI, as
+ * Linux's `ahci_qc_issue` sets them (drivers/ata/libahci.c:2061-2084).
+ * Returns 0, or -1 when the command could not be built. The port's lock is
+ * held and no command runs alone.
+ */
+static int ahci_start_queued(struct ahci_disk *d, struct block_request *r, uint32_t tag)
+{
+    uint32_t bytes = r->count * BLOCK_SECTOR_SIZE;
+    uint32_t bit = 1u << tag;
+
+    if (ahci_build_slot(d, tag, 0, r->write ? ATA_WRITE_FPDMA : ATA_READ_FPDMA, r->lba, r->count,
+                        (volatile uint8_t *)r->page, r->frames ? 0 : bytes, r->write) != 0 ||
+        (r->frames && ahci_frames_table(d, tag, r->frames, bytes) != 0)) {
+        return -1;
+    }
+    d->tag_req[tag] = r;
+    d->tag_generation[tag] = r->generation;
+    d->sactive |= bit;
+    block_count_command();
+    block_count_queued(d->sactive);
+    ahci_write32(ahci_port_off(d->port, AHCI_PxSACT), bit);
+    ahci_write32(ahci_port_off(d->port, AHCI_PxCI), bit);
+    return 0;
+}
+
+/**
+ * Complete each queued command of `d` whose tag has left PxSACT, `sact`,
+ * as Linux's `ahci_qc_complete` completes the tags no longer in PxSACT
+ * (drivers/ata/libahci.c:1879-1903) and takes each as ended well: a
+ * command the device failed keeps its bit and raises a fatal error, which
+ * `ahci_queued_failed` answers. A queued write owes a flush, so it marks
+ * the disk `unflushed`. A queued command's byte count is not judged, since
+ * QEMU's model leaves PRDBC unwritten for one and libata reads it for no
+ * ATA command. Under the port's lock, inside which each request is
+ * completed.
+ */
+static void ahci_finish_queued(struct ahci_disk *d, uint32_t sact)
+{
+    uint32_t done = d->sactive & ~sact, t;
+
+    for (t = 0; done; t++) {
+        struct block_request *r = d->tag_req[t];
+
+        if (!(done & (1u << t))) {
+            continue;
+        }
+        done &= ~(1u << t);
+        d->sactive &= ~(1u << t);
+        d->tag_req[t] = 0;
+        if (r->write) {
+            d->dev.unflushed = 1;
+        }
+        latency_span(LAT_DISK, r->taken_us, timer_now_us());
+        block_request_complete(r, d->tag_generation[t], 0);
+    }
+}
+
+/**
+ * Recover `d` from a fatal error with queued commands in flight, `is` its
+ * port's interrupt status, once the tags that ended well are completed.
+ * The port is stopped and started, which drops every command it holds
+ * (`ahci_io_error`). A device error leaves the device refusing commands
+ * until its queued-command error log is read, as libata reads log page 10h
+ * "to obtain NCQ error details and clear error condition"
+ * (`ata_eh_read_log_10h`, drivers/ata/libata-sata.c:1468-1521), so READ LOG
+ * EXT reads it here by polling, and the failed tag, its status and its
+ * error are logged. Every request still in flight then goes back to the
+ * head of the queue and runs alone, one command at a time, so that each is
+ * judged by its own answer: the one the device failed ends with `EIO` and
+ * the rest end well, as libata's error handler retries the commands the
+ * log does not blame. Under the port's lock, from the interrupt or from a
+ * polled caller's drain, with interrupts off.
+ */
+static void ahci_queued_failed(struct ahci_disk *d, uint32_t is)
+{
+    uint32_t left = d->sactive, n = 0, t;
+    int rc = -1;
+
+    (void)ahci_io_error(d);
+    block_count_queued_error();
+    if (is & AHCI_PxIS_TFES) {
+        rc = ahci_command_claimed(d, ATA_READ_LOG_EXT, ATA_LOG_NCQ, 1, d->logbuf, BLOCK_SECTOR_SIZE,
+                                  0, AHCI_CMD_STEPS_MASKED);
+    }
+    for (t = AHCI_TAGS; t-- > 0;) {
+        struct block_request *r = d->tag_req[t];
+
+        if (!(left & (1u << t))) {
+            continue;
+        }
+        d->tag_req[t] = 0;
+        r->queued = d->queue_head;
+        d->queue_head = r;
+        if (!d->queue_tail) {
+            d->queue_tail = r;
+        }
+        n++;
+    }
+    d->sactive = 0;
+    d->alone += n;
+    if (rc == 0 && !(d->logbuf[0] & ATA_LOG_NCQ_NQ)) {
+        klog(KLOG_WARN, "ahci",
+             "port %d: a queued command failed: tag %d, status 0x%X, error 0x%X; "
+             "%d commands run again alone",
+             d->port, (int)(d->logbuf[0] & 0x1Fu), (unsigned)d->logbuf[2], (unsigned)d->logbuf[3],
+             (int)n);
+    } else {
+        klog(KLOG_WARN, "ahci",
+             "port %d: queued commands failed: status 0x%X, %s; %d commands run again alone",
+             d->port, is, rc == 0 ? "the log blames none" : "no log", (int)n);
+    }
+}
+
+/**
+ * Fail every queued command of `d` with `EIO` after the port's recovery,
+ * when a polled caller's drain has waited its bound for them. Under the
+ * port's lock.
+ */
+static void ahci_queued_lost(struct ahci_disk *d)
+{
+    uint32_t t;
+
+    (void)ahci_io_error(d);
+    klog(KLOG_WARN, "ahci", "port %d: queued commands failed: no answer in five seconds", d->port);
+    for (t = 0; t < AHCI_TAGS; t++) {
+        if (d->sactive & (1u << t)) {
+            struct block_request *r = d->tag_req[t];
+
+            d->sactive &= ~(1u << t);
+            d->tag_req[t] = 0;
+            block_request_complete(r, d->tag_generation[t], -EIO);
+        }
+    }
 }
 
 /**
@@ -1757,9 +2011,11 @@ static void ahci_finish_active(struct ahci_disk *d, int irq, uint32_t is)
 }
 
 /**
- * Start queued requests, oldest first, while the port is idle and no polled
- * command has claimed it: until one is active, or none is left. A request
- * whose command cannot be built is completed with `-EIO`.
+ * Start queued requests, oldest first, while no polled command has claimed
+ * the port: the head as a queued command while a tag is free and it shares
+ * no sector with a write in flight (`ahci_overlaps`), or alone once nothing
+ * runs; until the head must wait, or none is left. A request whose command
+ * cannot be built is completed with `-EIO`.
  *
  * The port's lock is held across the whole of it. Taking a request off the
  * queue makes it the active one before its command is issued, and an
@@ -1772,36 +2028,91 @@ static void ahci_start_next(struct ahci_disk *d)
 {
     while (!d->active && !d->polling && d->queue_head) {
         struct block_request *r = d->queue_head;
+        int tag = -1, rc;
 
+        if (ahci_may_queue(d, r)) {
+            tag = ahci_free_tag(d);
+            if (tag < 0 || ahci_overlaps(d, r)) {
+                break;
+            }
+        } else if (d->sactive) {
+            break;
+        }
         d->queue_head = r->queued;
         if (!d->queue_head) {
             d->queue_tail = 0;
         }
         r->queued = 0;
-        if (ahci_start_request(d, r) != 0) {
+        if (d->alone > 0) {
+            d->alone--;
+        }
+        rc = tag < 0 ? ahci_start_request(d, r) : ahci_start_queued(d, r, (uint32_t)tag);
+        if (rc != 0) {
             block_request_complete(r, r->generation, -EIO);
         }
     }
 }
 
 /**
- * Finish the active command by polling, under the port's lock with
- * interrupts masked, for a polled caller that needs the port at once and
- * may be unable to take an interrupt: the fault path with interrupts off.
- * A write's flush half is finished too. A command that does not leave the
- * slot within five seconds has its request completed with `-EIO` after the
- * port's recovery. The interrupt that would have completed the command
- * finds nothing active. Each command found active is counted for
- * `disk-drains` (`block_count_drain`).
+ * Finish the queued commands of `d` by polling, for `ahci_drain`: wait
+ * until a tag leaves PxSACT or a fatal error shows, clear the status seen
+ * and complete the tags that ended, as the interrupt does, until none is
+ * left. A fatal error is answered as the interrupt answers it
+ * (`ahci_queued_failed`), which puts the requests still in flight back on
+ * the queue; commands that have not all ended within five seconds fail
+ * with `-EIO` after the port's recovery (`ahci_queued_lost`).
+ */
+static void ahci_drain_queued(struct ahci_disk *d)
+{
+    uint32_t sact_off = ahci_port_off(d->port, AHCI_PxSACT);
+    uint32_t is_off = ahci_port_off(d->port, AHCI_PxIS);
+
+    while (d->sactive) {
+        uint32_t spin = AHCI_CMD_STEPS_MASKED, is;
+
+        for (;;) {
+            block_count_poll();
+            if ((ahci_read32(sact_off) & d->sactive) != d->sactive) {
+                break;
+            }
+            block_count_poll();
+            if ((ahci_read32(is_off) & AHCI_PxIS_FATAL) || --spin == 0) {
+                break;
+            }
+            ahci_poll_step();
+        }
+        is = ahci_read32(is_off);
+        ahci_write32(is_off, is);
+        ahci_write32(AHCI_IS, 1u << d->port);
+        ahci_finish_queued(d, ahci_read32(sact_off));
+        if (is & AHCI_PxIS_FATAL) {
+            ahci_queued_failed(d, is);
+        } else if (spin == 0) {
+            ahci_queued_lost(d);
+        }
+    }
+}
+
+/**
+ * Finish every command in flight on `d` by polling, under the port's lock
+ * with interrupts masked, for a polled caller that needs the port at once
+ * and may be unable to take an interrupt: the fault path with interrupts
+ * off. Queued commands are finished first (`ahci_drain_queued`); then the
+ * command that runs alone, a write's flush half too. A command that does
+ * not leave the slot within five seconds has its request completed with
+ * `-EIO` after the port's recovery. The interrupt that would have
+ * completed the command finds nothing active. Each drain that finds a
+ * command in flight is counted for `disk-drains` (`block_count_drain`).
  */
 static void ahci_drain(struct ahci_disk *d)
 {
     uint32_t ci_off = ahci_port_off(d->port, AHCI_PxCI);
     uint32_t is_off = ahci_port_off(d->port, AHCI_PxIS);
 
-    if (d->active) {
+    if (d->active || d->sactive) {
         block_count_drain();
     }
+    ahci_drain_queued(d);
     while (d->active) {
         uint32_t spin = AHCI_CMD_STEPS_MASKED;
 
@@ -1875,12 +2186,15 @@ static int ahci_flush_submit(block_device_t *device, struct block_request *r)
 /**
  * One port's part of the interrupt, under its lock: the port's interrupt
  * status read and cleared first, as Linux's `ahci_port_intr`
- * (drivers/ata/libahci.c:1970-1979), then a command that has left the slot
- * finished and the next started. A fatal error with the command still in
- * the slot recovers the port and fails the request. A port a polled command
- * has claimed is left to its caller. Returns 1 when the port was handled,
- * so that its bit of the controller's status is cleared, and 0 for one left
- * to its polled caller.
+ * (drivers/ata/libahci.c:1970-1979), then the commands that have ended
+ * finished and the next started. With queued commands in flight, the tags
+ * that have left PxSACT are completed before a fatal error is answered, as
+ * Linux's `ahci_handle_port_interrupt` completes them first
+ * (libahci.c:1921-1932). A fatal error with the command that runs alone
+ * still in the slot recovers the port and fails the request. A port a
+ * polled command has claimed is left to its caller. Returns 1 when the port
+ * was handled, so that its bit of the controller's status is cleared, and 0
+ * for one left to its polled caller.
  */
 static int ahci_port_interrupt(struct ahci_disk *d)
 {
@@ -1895,6 +2209,14 @@ static int ahci_port_interrupt(struct ahci_disk *d)
         return 1;
     }
     ahci_write32(is_off, is);
+    if (d->sactive) {
+        ahci_finish_queued(d, ahci_read32(ahci_port_off(d->port, AHCI_PxSACT)));
+        if (is & AHCI_PxIS_FATAL) {
+            ahci_queued_failed(d, is);
+        }
+        ahci_start_next(d);
+        return 1;
+    }
     if (d->active && !(ahci_read32(ahci_port_off(d->port, AHCI_PxCI)) & (1u << AHCI_SLOT))) {
         ahci_finish_active(d, 1, is);
         ahci_start_next(d);
@@ -1907,6 +2229,8 @@ static int ahci_port_interrupt(struct ahci_disk *d)
         d->active = 0;
         block_request_complete(r, d->active_generation, -EIO);
         ahci_start_next(d);
+    } else if (is & AHCI_PxIS_FATAL) {
+        (void)ahci_io_error(d); /* nothing in flight; the engine may have stopped */
     }
     return 1;
 }
@@ -1976,6 +2300,13 @@ void ahci_start(void)
         }
         d->dev.submit = ahci_submit;
         d->dev.flush = ahci_flush_submit;
+        /* A queued command has no bounce pages (`ahci_piece`). */
+        if (!(d->dev.flags & BLOCK_FRAMES)) {
+            d->depth = 0;
+        }
+        if (d->depth > 0) {
+            klog(KLOG_INFO, "ahci", "port %d: NCQ, %d commands at once", d->port, d->depth);
+        }
     }
     ahci_write32(AHCI_IS, 0xFFFFFFFFu);
     ahci_write32(AHCI_GHC, ahci_read32(AHCI_GHC) | AHCI_GHC_IE);
@@ -1985,6 +2316,127 @@ void ahci_start(void)
 
 /* The last IDENTIFY answer, which the registry reads the strings from. */
 static volatile uint16_t ahci_idbuf[BLOCK_SECTOR_SIZE / 2];
+
+/* A device whose queuing Linux does not use: its model and firmware
+   revision as IDENTIFY gives them, patterns where `*` stands for any run of
+   characters and `[...]` for one character of a set, the revision NULL for
+   any; and whether only an ATI controller is avoided. */
+struct ahci_noncq {
+    const char *model;
+    const char *rev;
+    int ati;
+};
+
+/* Every entry of libata's quirk table with ATA_QUIRK_NONCQ or
+   ATA_QUIRK_NO_NCQ_ON_ATI (drivers/ata/libata-core.c:4111-4157, 4264-4275,
+   Linux 6.12.115), in its order. No entry before them in Linux's table
+   matches a disk with queuing, so a device takes the same choice from these
+   as from the whole table, whose first match decides. */
+static const struct ahci_noncq ahci_noncq_table[] = {
+    {"WDC WD740ADFD-00", 0, 0},         {"WDC WD740ADFD-00NLR1", 0, 0},
+    {"FUJITSU MHT2060BH", 0, 0},        {"Maxtor *", "BANC*", 0},
+    {"Maxtor 7V300F0", "VA111630", 0},  {"ST380817AS", "3.42", 0},
+    {"ST3160023AS", "3.42", 0},         {"OCZ CORE_SSD", "02.10104", 0},
+    {"ST31500341AS", "SD1[5-9]", 0},    {"ST31000333AS", "SD1[5-9]", 0},
+    {"ST3640[36]23AS", "SD1[5-9]", 0},  {"ST3320[68]13AS", "SD1[5-9]", 0},
+    {"HTS541060G9SA00", "MB3OC60D", 0}, {"HTS541080G9SA00", "MB4OC60D", 0},
+    {"HTS541010G9SA00", "MBZOC60D", 0}, {"C300-CTFDDAC128MAG", "0001", 0},
+    {"Samsung SSD 860*", 0, 1},         {"Samsung SSD 870*", 0, 1},
+    {"SAMSUNG*MZ7LH*", 0, 1},
+};
+
+/* PCI vendor of ATI, now AMD, whose SATA controllers some disks' queuing
+   fails on. */
+#define AHCI_VENDOR_ATI 0x1002u
+
+/**
+ * Whether `s` matches the pattern `p`, in which `*` stands for any run of
+ * characters and `[...]` for one of the characters or ranges it lists, as
+ * Linux's `glob_match` (lib/glob.c) reads libata's quirk patterns.
+ */
+static int ahci_glob(const char *p, const char *s)
+{
+    for (; *p; p++, s++) {
+        if (*p == '*') {
+            for (p++;; s++) {
+                if (ahci_glob(p, s)) {
+                    return 1;
+                }
+                if (!*s) {
+                    return 0;
+                }
+            }
+        }
+        if (!*s) {
+            return 0;
+        }
+        if (*p == '[') {
+            int hit = 0;
+
+            for (p++; *p && *p != ']'; p++) {
+                if (p[1] == '-' && p[2] && p[2] != ']') {
+                    hit |= *s >= p[0] && *s <= p[2];
+                    p += 2;
+                } else {
+                    hit |= *s == *p;
+                }
+            }
+            if (!*p || !hit) {
+                return 0;
+            }
+        } else if (*p != *s) {
+            return 0;
+        }
+    }
+    return !*s;
+}
+
+/**
+ * The queued commands `d`'s device may have at once on this controller,
+ * from its IDENTIFY answer in `ahci_idbuf`: the least of the device's queue
+ * depth (word 75), the controller's command slots (CAP.NCS) and AHCI_TAGS,
+ * as libata's `ata_dev_config_ncq` takes the least of the device's and the
+ * host's (drivers/ata/libata-core.c:2365-2394); or 0, one command at a time,
+ * when the controller lacks CAP.SNCQ, the device lacks NCQ (word 76 bit 8),
+ * the depth would be 1, `rach2.noncq` is on the boot line, or the device is
+ * one whose queuing Linux does not use (`ahci_noncq_table`). Logs the
+ * choice.
+ */
+static int ahci_ncq_depth(const struct ahci_disk *d)
+{
+    char model[DISK_MODEL_CHARS + 1], rev[DISK_FIRMWARE_CHARS + 1];
+    const volatile uint16_t *w = ahci_idbuf;
+    uint32_t cap = ahci_read32(AHCI_CAP);
+    int depth = (int)(w[ATA_ID_QUEUE_DEPTH] & 0x1Fu) + 1;
+    int slots = (int)((cap >> AHCI_CAP_NCS_SHIFT) & AHCI_CAP_NCS_MASK) + 1;
+    uint32_t i;
+
+    if (!(cap & AHCI_CAP_SNCQ) || w[ATA_ID_SATA_CAP] == 0xFFFFu ||
+        !(w[ATA_ID_SATA_CAP] & ATA_ID_SATA_NCQ)) {
+        return 0;
+    }
+    diskinfo_ata_string(model, DISK_MODEL_CHARS, w, 27);
+    diskinfo_ata_string(rev, DISK_FIRMWARE_CHARS, w, 23);
+    for (i = 0; i < sizeof(ahci_noncq_table) / sizeof(ahci_noncq_table[0]); i++) {
+        const struct ahci_noncq *q = &ahci_noncq_table[i];
+
+        if (ahci_glob(q->model, model) && (!q->rev || ahci_glob(q->rev, rev))) {
+            if (!q->ati || ahci_pci.vendor_id == AHCI_VENDOR_ATI) {
+                klog(KLOG_INFO, "ahci", "port %d: NCQ not used: %s on this controller", d->port,
+                     model);
+                return 0;
+            }
+            break;
+        }
+    }
+    if (kcmdline_has("rach2.noncq")) {
+        klog(KLOG_INFO, "ahci", "port %d: NCQ not used: rach2.noncq", d->port);
+        return 0;
+    }
+    depth = depth < slots ? depth : slots;
+    depth = depth < AHCI_TAGS ? depth : AHCI_TAGS;
+    return depth > 1 ? depth : 0;
+}
 
 /**
  * IDENTIFY `d` by polling, into `ahci_idbuf`, and record its 48-bit sector
@@ -2159,6 +2611,9 @@ int ahci_init(void)
         d->polling = 0;
         d->active = 0;
         d->queue_head = d->queue_tail = 0;
+        d->depth = 0;
+        d->sactive = 0;
+        d->alone = 0;
         if (!ahci_dma64 && !d->bounce) {
             d->bounce = kzalloc(sizeof(*d->bounce));
         }
@@ -2184,6 +2639,7 @@ int ahci_init(void)
         d->dev.flush = 0;
         d->dev.backing = 0;
         d->dev.drvdata = d;
+        d->depth = ahci_ncq_depth(d);
         if (!block0) {
             block0 = &d->dev;
             ahci_port = d->port;
@@ -2229,7 +2685,7 @@ void ahci_dump(void)
         console_printf("ahci: port %d dma cmdlist=%X fis=%X table=%X\n", ahci_disks[port].port,
                        (uint32_t)virt_to_phys(ahci_disks[port].cmdlist),
                        (uint32_t)virt_to_phys(ahci_disks[port].recv_fis),
-                       (uint32_t)virt_to_phys(ahci_disks[port].cmdtable));
+                       (uint32_t)virt_to_phys(ahci_disks[port].cmdtable[0]));
     }
 
     for (port = 0; port < 32; ++port) {
