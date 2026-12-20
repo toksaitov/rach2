@@ -1,4 +1,4 @@
-.Dd December 9, 2026
+.Dd December 20, 2026
 .Dt ZOOM 1
 .Os
 .Sh NAME
@@ -44,6 +44,17 @@ restarts it when it asks, and writes its output to
 Its use is governed by Zoom's Terms of Service, which
 .Pa /usr/share/doc/zoom/copyright
 names.
+.Pp
+On the installed system, which NixOS builds,
+.Nm
+and its menu entry run the GNU root's own program from the root's
+partition, mounted read only at
+.Pa /run/rach2-gnu ,
+in a sandbox of
+.Xr bwrap 1
+that gives it the session's display, sound, camera and home;
+.Pa nix/apps/gnu/Readme.md
+of the source tree says how.
 .Ss Wayland, sound and the camera
 The root's
 .Pa /etc/skel/.config/zoomus.conf
@@ -59,7 +70,9 @@ The session copies the file into the desktop user's home on its first
 session, and keeps the user's own file after that, so a setting changed
 in
 .Nm
-stays.
+stays; on the installed system
+.Nm
+itself copies it at its first start.
 .Pp
 .Nm
 plays and records through PulseAudio, which the session starts, and
@@ -77,6 +90,8 @@ so a new version of
 comes with a new build of the root.
 .Sh FILES
 .Bl -tag -width Ds
+.It Pa /run/rach2-gnu
+the GNU root, as the installed system sees it
 .It Pa /opt/zoom
 the program, its libraries and its embedded Chromium
 .It Pa /opt/zoom/version.txt

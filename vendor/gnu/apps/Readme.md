@@ -11,7 +11,7 @@ This directory adds desktop programs to the x86-64 [GNU system](../Readme.md). A
 
 `make ARCH=x86_64 GNU_APPS=zoom gnu-apps` fetches and stages the packages without building the root. A change to the list, to a recipe, to a package's Debian list or to [`root/`](root) builds the root again; [`mk/gnu-desktops.mk`](../../../mk/gnu-desktops.mk) has the rules. The release to the installed machine builds with `GNU_APPS=all` (`tools/flow/release.sh`), and so does the root `tests/run zoom` boots.
 
-On the machine a vendor's build is a directory of `/opt`, as its vendor published it, and a Debian package is where Debian puts it; each has its desktop entry in the desktops' menus. Its page in the manual says how it runs there: [zoom(1)](../../../man/man1/zoom.1), [obs(1)](../../../man/man1/obs.1) and [steam(1)](../../../man/man1/steam.1). Steam keeps its client and its games on the data partition, which [rach2-steam(1)](../../../man/man1/rach2-steam.1) checks before each start from the menu.
+On the machine a vendor's build is a directory of `/opt`, as its vendor published it, and a Debian package is where Debian puts it; each has its desktop entry in the desktops' menus. Its page in the manual says how it runs there: [zoom(1)](../../../man/man1/zoom.1), [obs(1)](../../../man/man1/obs.1) and [steam(1)](../../../man/man1/steam.1). Steam keeps its client and its games on the data partition, which [rach2-steam(1)](../../../man/man1/rach2-steam.1) checks before each start from the menu. The installed system runs this root's OBS Studio and Zoom from the root itself ([nix/apps/gnu](../../../nix/apps/gnu/Readme.md)).
 
 ## Interfaces
 

@@ -1,4 +1,4 @@
-.Dd December 9, 2026
+.Dd December 20, 2026
 .Dt OBS 1
 .Os
 .Sh NAME
@@ -45,11 +45,26 @@ from which Qt draws the SVG images of OBS's themes, and
 Qt's GTK 3 platform theme, from which
 .Nm
 takes GTK's palette and file dialogs in the Xfce session.
+.Pp
+On the installed system, which NixOS builds,
+.Nm
+and its menu entry run the GNU root's own program from the root's
+partition, mounted read only at
+.Pa /run/rach2-gnu ,
+in a sandbox of
+.Xr bwrap 1
+that gives it the session's display, sound, camera and home;
+.Pa nix/apps/gnu/Readme.md
+of the source tree says how.
 .Ss Screen and sound
 The source
 .Dq Screen Capture (PipeWire)
 takes the screen through the desktop portal's ScreenCast and PipeWire,
-which the session starts; the portal's backend chooses the output.
+which the session starts.
+The portal's backend, xdg-desktop-portal-wlr, asks with
+.Xr slurp 1
+which output to take: the screen is tinted, and a click takes the output
+under the pointer.
 .Dq Desktop Audio
 records what PulseAudio plays, from its sink's monitor, and
 .Dq Mic/Aux
@@ -84,6 +99,8 @@ write more to the log
 .El
 .Sh FILES
 .Bl -tag -width Ds
+.It Pa /run/rach2-gnu
+the GNU root, as the installed system sees it
 .It Pa /usr/bin/obs
 the program
 .It Pa /usr/share/applications/com.obsproject.Studio.desktop
