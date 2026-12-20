@@ -964,8 +964,17 @@ do_enrol()
     [ $# -eq 2 ] || fail "usage: target.sh DIR enrol ACCOUNT PORT < PASSWORD"
     account=$1 port=$2
     case $port in '' | *[!0-9]*) fail "enrol: a port number, please: $port" ;; esac
-    uid=$(id -u "$account") || fail "enrol: no account $account"
     command -v rdp-cred > /dev/null || fail "no rdp-cred on this machine"
+    # A machine without the account, as the owner's has no test, gets it for
+    # the run, and clean removes it with its home; the record comes first, so
+    # that clean removes one made in part too.
+    if ! id "$account" > /dev/null 2>&1; then
+        echo "$account" > "$DIR/made"
+        useradd -m -g users -s "$(command -v bash)" -c 'made by memaccept' "$account" ||
+            fail "enrol: no account $account, and none could be made"
+        say "enrol: made the account $account for this run"
+    fi
+    uid=$(id -u "$account") || fail "enrol: no account $account"
     main=$(systemctl show -P MainPID rdpd 2> /dev/null)
     [ -n "$main" ] && [ "$main" != 0 ] || main=$(pgrep -o -x rdpd)
     r=$DIR/rdp
@@ -1124,12 +1133,32 @@ do_clean()
         rm -rf "$RUNDIR" || say "clean: $RUNDIR could not be removed"
         say "clean: stopped the run's listener and $a's new sessions"
     fi
+    left=''
+    if [ -f "$DIR/made" ]; then
+        a=$(cat "$DIR/made")
+        if id "$a" > /dev/null 2>&1; then
+            h=$(home_of "$a")
+            loginctl terminate-user "$a" 2> /dev/null
+            systemctl stop "user@$(id -u "$a").service" 2> /dev/null
+            pkill -KILL -u "$a" 2> /dev/null
+            userdel -f -r "$a" 2> /dev/null
+            case $h in /home/?*) rm -rf "$h" ;; esac
+            rm -f "/var/lib/AccountsService/users/$a" "/var/lib/AccountsService/icons/$a"
+        fi
+        if id "$a" > /dev/null 2>&1; then
+            left=$a
+            say "clean: the account $a that the run made could not be removed; remove it by hand"
+        else
+            say "clean: removed the account $a that the run made, with its home"
+        fi
+    fi
     awk -v d="$DIR/" 'index($2, d) == 1 { print $2 }' /proc/mounts | while read -r m; do
         umount "$m" 2> /dev/null || umount -l "$m"
     done
     [ ! -f "$DIR/debugfs" ] || umount /sys/kernel/debug 2> /dev/null
     if rm -rf "$DIR" && [ ! -e "$DIR" ]; then
         say "clean: removed $DIR"
+        [ -z "$left" ] || exit 1
     else
         ro=$(rofs)
         say "clean: $DIR could not be removed${ro:+, since $ro is read-only}; remove it by hand"

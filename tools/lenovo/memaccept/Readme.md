@@ -21,7 +21,7 @@ HOST is the Lenovo's address on the LAN from the Mac, or its Tailscale name, `RA
 | `-s SHARE` | the percent of case 2's stall that is files, less when the volume lacks room | 50 |
 | `-u OWNER` | the account whose programs case 1 runs and whose sessions stop the run; `-` for none | the account numbered 1000 |
 | `-U PROJECT`, `-D SOLUTION`, `-L PROJECT` | Unity's project, Rider's solution and CLion's project | `~OWNER/Ball`; what Rider and CLion open by themselves |
-| `-A ACCOUNT` | the remote desktop's account | `test` |
+| `-A ACCOUNT` | the remote desktop's account, which the run makes when the machine has none and removes at its end | `test` |
 | `-R FILE` | the password the run's listener enrols ACCOUNT with | a random one |
 | `-P RDP-PROBE` | the remote desktop's client | built by `nix-build tools/lenovo/memaccept` |
 | `-F SECONDS` | the longest wait for a new picture | 5 |

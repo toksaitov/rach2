@@ -25,8 +25,10 @@
 #   ping   five a second (ping.log); a gap is the time between two replies
 #   ssh    a command on a new connection every 2 s (ssh.log), timed from the
 #          connect to the command's end
-#   rdp    the remote desktop of ACCOUNT, `test` unless given, showing a
-#          clock of seconds, a new connection every minute (rdp.log); each
+#   rdp    the remote desktop of ACCOUNT, `test` unless given, which the run
+#          makes on a machine that has none and removes with its home at its
+#          end, showing a clock of seconds, a new connection every minute
+#          (rdp.log); each
 #          connection must show its first picture within 30 s and then,
 #          54 times, a new picture within SECONDS, 5 unless given, of 0.9 s
 #          after the last, or it counts as dropped; the clock's picture each
