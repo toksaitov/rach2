@@ -114,6 +114,34 @@ static uint32_t release_total;
 static uint32_t release_tick;
 static uint32_t pool_size; /* the limit: REQ_LIMIT, or rach2.blockpool=N */
 
+/* The line of a caller that waits for room, at most one in each
+ * WAIT_LOG_WINDOW of the deadlines' clock, as Linux's printk_ratelimited
+ * holds back a message and counts what it held (lib/ratelimit.c): a disk
+ * at its share under a load of faults makes thousands of waits a minute,
+ * and a line for each went to the consoles, the network's among them,
+ * under the console's lock. The line stands for every wait since the last
+ * one and gives the pool's state, from which a reader tells a disk that
+ * answers slowly from one that does not answer. A read started without a
+ * waiter is not counted, since its wait is not logged. */
+#define WAIT_LOG_WINDOW MS_TO_TICKS(5000)
+static int wait_logged;           /* a wait line has been written */
+static uint32_t wait_log_tick;    /* the deadlines' clock at the last line */
+static uint32_t wait_waits;       /* waits begun since the last line */
+static uint32_t wait_longest_us;  /* the longest wait ended since then */
+static uint32_t wait_log_answers; /* `answer_total` at the last line */
+static uint32_t answer_total;     /* answers to live requests, late ones too */
+
+/* What a wait line says, chosen under `req_lock` (`wait_log_due`) and
+ * written after it is let go (`wait_log`). */
+struct wait_line {
+    const char *why;
+    uint32_t waits, answers;  /* since the last line, this wait among them */
+    uint32_t ms;              /* since the last line, or since the boot */
+    uint32_t longest_ms;      /* the longest wait for room that ended */
+    uint32_t held, in_flight; /* the waiter's device's requests */
+    uint32_t oldest_ms;       /* the age of the oldest of them in flight */
+};
+
 /* The flag of `req_take`'s `how` for a caller that does not wait for its
  * answer. */
 #define REQ_TAKE_QUIET 2
@@ -562,6 +590,63 @@ static int reserve_ready(void *arg)
     return ready;
 }
 
+/**
+ * `req_lock` held. Count a wait for room on `owner`'s behalf, for the
+ * reason `why`, and choose whether its line is due: the first wait, and
+ * the first one WAIT_LOG_WINDOW or more after the last line. Fills `line`
+ * and starts the count again when it is; returns whether it is.
+ */
+static int wait_log_due(const block_device_t *owner, const char *why, struct wait_line *line)
+{
+    const struct block_request *r;
+    uint32_t now = req_clock(), ticks = now - wait_log_tick, us = timer_now_us();
+
+    wait_waits++;
+    if (wait_logged && ticks < WAIT_LOG_WINDOW) {
+        return 0;
+    }
+    line->why = why;
+    line->waits = wait_waits;
+    line->answers = answer_total - wait_log_answers;
+    line->ms = ticks / TICK_HZ * 1000u + ticks % TICK_HZ * 1000u / TICK_HZ;
+    line->longest_ms = wait_longest_us / 1000u;
+    line->held = 0;
+    line->in_flight = 0;
+    line->oldest_ms = 0;
+    for (r = reqs; r; r = r->next) {
+        if (r->owner != owner) {
+            continue;
+        }
+        if (r->state == BLOCK_REQ_IN_FLIGHT) {
+            line->held++;
+            line->in_flight++;
+            if ((us - r->taken_us) / 1000u > line->oldest_ms) {
+                line->oldest_ms = (us - r->taken_us) / 1000u;
+            }
+        } else if (r->state == BLOCK_REQ_QUARANTINED) {
+            line->held++;
+        }
+    }
+    wait_logged = 1;
+    wait_log_tick = now;
+    wait_waits = 0;
+    wait_longest_us = 0;
+    wait_log_answers = answer_total;
+    return 1;
+}
+
+/** Write the wait line `wait_log_due` chose, with `req_lock` let go, since
+ * klog writes its consoles. */
+static void wait_log(const struct wait_line *line)
+{
+    klog(KLOG_INFO, "block",
+         "request pool: waiting for a slot: %s; %u waits and %u answers in %u ms, the longest "
+         "wait %u ms; the device holds %u, %u in flight, the oldest taken %u ms ago",
+         line->why, (unsigned)line->waits, (unsigned)line->answers, (unsigned)line->ms,
+         (unsigned)line->longest_ms, (unsigned)line->held, (unsigned)line->in_flight,
+         (unsigned)line->oldest_ms);
+}
+
 /** The deadline's period for `device`, in ticks. */
 static uint32_t req_period(const block_device_t *device)
 {
@@ -590,14 +675,16 @@ static uint32_t req_periods(const block_device_t *device)
  * takes a buffer. `how` is 1 for a write and 0 for a read, with
  * REQ_TAKE_QUIET for a read started without a waiter, whose wait for room
  * is the pool's ordinary pace and is not logged, as Linux's wait for a tag
- * is not (block/blk-mq-tag.c).
+ * is not (block/blk-mq-tag.c). Any other wait is counted for the wait line,
+ * which is written at most once in five seconds (`wait_log_due`).
  */
 static struct block_request *req_take(block_device_t *device, int how, uint64_t lba, uint32_t count,
                                       const uintptr_t *frames, int *why)
 {
     block_device_t *owner = block_submitter(device);
-    int waited = 0, wait = why != NULL, write = how & 1;
+    int waited = 0, wait = why != NULL, write = how & 1, logged;
     uint32_t wait_from = timer_now_us();
+    struct wait_line line;
 
     if (why) {
         *why = -EIO;
@@ -650,6 +737,9 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
             r->flags = 0;
             if (waited) {
                 latency_span(LAT_DISK_WAIT, wait_from, r->taken_us);
+                if (!(how & REQ_TAKE_QUIET) && r->taken_us - wait_from > wait_longest_us) {
+                    wait_longest_us = r->taken_us - wait_from;
+                }
             }
             pool_unlock(flags);
             return r;
@@ -664,12 +754,15 @@ static struct block_request *req_take(block_device_t *device, int how, uint64_t 
                  (int)quarantined_count);
             return NULL;
         }
+        logged = !waited && !(how & REQ_TAKE_QUIET) &&
+                 wait_log_due(owner,
+                              starved       ? "no memory, and the reserved request is in use"
+                              : share_taken ? "the device holds its share"
+                                            : "the pool is full",
+                              &line);
         pool_unlock(flags);
-        if (!waited && !(how & REQ_TAKE_QUIET)) {
-            klog(KLOG_INFO, "block", "request pool: waiting for a slot: %s",
-                 starved       ? "no memory, and the reserved request is in use"
-                 : share_taken ? "the device holds its share"
-                               : "the pool is full");
+        if (logged) {
+            wait_log(&line);
         }
         waited = 1;
         wq_wait_event_nointr(&pool_wq, starved ? reserve_ready : slot_ready, owner);
@@ -1526,6 +1619,7 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
         klog(KLOG_WARN, "block", "completion dropped: stale generation");
         return;
     }
+    answer_total++;
     if (request->state == BLOCK_REQ_QUARANTINED) {
         quarantined_count--;
         if (request->owner->stalled) {
