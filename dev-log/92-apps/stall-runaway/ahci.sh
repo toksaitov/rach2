@@ -13,6 +13,8 @@
 #             kernel RACH2_DESKTOP_KERNEL names or the worktree's, and makes
 #             the directory /data/trial/6628 that trial.sh's run needs
 #
+# WRITE_BPS, when given, holds the disk's writes to that many bytes a second
+# by QEMU's throttling, as 60000000 holds them near the LENOVO's 58 MB/s.
 # The rest is dryrun.sh's: the namespace's tap, 10.77.0.2 for the guest, and
 # the guest's state in build/tmp/6634. The exit status is dryrun.sh's, or 1
 # when `disk` failed.
@@ -32,7 +34,7 @@ fail()
 
 # The two copies run from $S, three levels under the worktree, where run.sh
 # finds the tree it belongs to.
-sed 's|-drive file=disk.qcow2,format=qcow2,if=virtio|-drive file=disk.qcow2,format=qcow2,if=none,id=d0 -device ahci,id=ahci0 -device ide-hd,drive=d0,bus=ahci0.0|' \
+sed "s|-drive file=disk.qcow2,format=qcow2,if=virtio|-drive file=disk.qcow2,format=qcow2,if=none,id=d0${WRITE_BPS:+,throttling.bps-write=$WRITE_BPS} -device ahci,id=ahci0 -device ide-hd,drive=d0,bus=ahci0.0|" \
     tests/system/installed-desktop/run.sh > "$S/run.sh"
 grep -q 'bus=ahci0.0' "$S/run.sh" || fail "run.sh's drive line has changed"
 sed "s|sh tests/system/installed-desktop/run.sh|sh $S/run.sh|; s|^here=.*|here=$here/../memaccept-trial|" \
