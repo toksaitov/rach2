@@ -1,6 +1,6 @@
 # The install check
 
-The check that the release's fresh install of the Lenovo kept what the owner signed in to and set up what the memory list asks, task 6633 of the apps milestone. `installcheck.sh` runs on MAC, or on the testing host for the install's rehearsal in QEMU (task 6632), and reads the machine as root over SSH, once on the system the install replaces and once on the installed system. It writes nothing on the machine. It is not part of the product.
+The check that the release's fresh install of the Lenovo kept what the owner signed in to, and where the owner's programs find it, and set up what the memory list asks, task 6633 of the apps milestone. `installcheck.sh` runs on MAC, or on the testing host for the install's rehearsal in QEMU (task 6632), and reads the machine as root over SSH, once on the system the install replaces and once on the installed system. It writes nothing on the machine. It is not part of the product.
 
 ## Use
 
@@ -20,7 +20,7 @@ DIR is a directory on the machine that runs the command, such as `build/runs/ins
 | `-p PORT`, `-k KEY` | root's SSH port and key on HOST | 22, `tools/flow/machine_key.sh`'s |
 | `-r RDP` | the remote desktop's TCP port, for `after` | 3389 |
 
-`before` prints a line for each of the three directories it lists and one for the partitions, and exits 0 when it found all of them, 1 when not, keeping the list either way. `after` prints each difference from the list by name, the first 100 of them, then one line for each check, `installcheck: NAME: PASS: FIGURE` or `FAIL: FIGURE`, and exits 0 only when every check passed. DIR keeps both lists, `before` and `after`, what the machine reported, `facts`, every difference, `differences`, and the check lines, `report`. No line prints a sum.
+`before` prints a line for each of the three directories it lists, one for the partitions and one for the remote desktop's settings, and exits 0 when it found all of them, 1 when not, keeping the list either way. `after` prints each difference from the list by name, the first 100 of them, then one line for each check, `installcheck: NAME: PASS: FIGURE` or `FAIL: FIGURE`, and exits 0 only when every check passed. DIR keeps both lists, `before` and `after`, what the machine reported, `facts`, every difference, `differences`, and the check lines, `report`. No line prints a sum.
 
 | Check | Passes when |
 |---|---|
@@ -34,6 +34,7 @@ DIR is a directory on the machine that runs the command, such as `build/runs/ins
 | `oom_score_adj of systemd-journald`, `rdpd`, `tailscaled`, `sshd` | the main process of each unit is at -1000 |
 | `tailscaled` | the backend is `Running` and the unit active; a backend that says `Starting`, as one does for some seconds after a boot, has 60 s to settle |
 | `remote desktop` | a socket of rdpd's main process listens on TCP port RDP |
+| `remote desktop settings` | the remote desktop's launcher, `rdp-xfce`, exports the `XDG_CONFIG_HOME` it exported before, the directory where its programs keep their settings and sign-ins |
 | `/data` | `/data` is mounted read-write, and dumpe2fs reads no error in its superblock |
 
 Off the Lenovo, `guest.sh` gives the check a made-up installed system in QEMU and `prove.sh` runs the whole proof on it, as Tests says. To work the made-up system by hand, with the kernel, nix-init and the test tailnet built:
@@ -59,7 +60,7 @@ The proof ran on 20 December 2026 on the testing host under WSL, under KVM, in a
 | Run | Forced | Lines that failed |
 |---|---|---|
 | hold, reboot | nothing, before and after a reboot | none |
-| forced | in the home, a file's contents, a mode, an owner and a time, a file removed and one added; a mode under `/var/lib/tailscale` and a time under `/var/lib/rdp`; p5's size in the list; swap at priority 5; zswap off at 10%; the four vm settings; the four services at `oom_score_adj` 0 | `home`, `tailscale`, `rdp`, `partitions`, `swap`, `zswap`, the four vm settings and the four services |
+| forced | in the home, a file's contents, a mode, an owner and a time, a file removed and one added; a mode under `/var/lib/tailscale` and a time under `/var/lib/rdp`; p5's size and, since 23bf5d3c1, the remote desktop's `$HOME/.config/rdp-xfce` in the list; swap at priority 5; zswap off at 10%; the four vm settings; the four services at `oom_score_adj` 0 | `home`, `tailscale`, `rdp`, `partitions`, `remote desktop settings`, `swap`, `zswap`, the four vm settings and the four services |
 | stopped | rdpd and tailscaled stopped | `tailscaled`, `remote desktop`, and the `oom_score_adj` of rdpd and tailscaled, which have no main process |
 | listener | sshd listening on port 3389, rdpd stopped | `remote desktop`, whose port listens but not in rdpd, and the `oom_score_adj` of rdpd |
 | down | `tailscale down` | `tailscaled`, and `tailscale` and `tailscale node key`, since the state file keeps the setting |
@@ -83,6 +84,8 @@ The same faults forced by hand on the same system, with the scripts before their
     installcheck: /data: PASS: /dev/disk0p6 rw, dumpe2fs: not clean, as a volume mounted writable reads, no error recorded
     installcheck: /data: FAIL: /dev/disk0p6 rw, dumpe2fs: not clean with errors, 1 errors
 
+With the line `remote desktop settings` added, `prove.sh` at 23bf5d3c1 passed all eleven runs again on 20 December 2026, on the testing host under WSL with KVM, in about five minutes, each out of 20 checks. The made-up system's launcher gave `$HOME/.config` in each list. In `forced` the list before named `$HOME/.config/rdp-xfce`, and the line failed as `XDG_CONFIG_HOME $HOME/.config, before $HOME/.config/rdp-xfce`. In `stopped` and `listener`, with rdpd stopped, the line passed on the launcher found through rdpd's unit. On the Lenovo's installed 12aa68c3a, read only, both ways found `/nix/store/...-rdp-xfce` and `$HOME/.config/rdp-xfce`.
+
 What the runs found:
 
 * The first boot after a list wrote tailscaled's `netmap-cache`, which was not there before, and changed the time of its directory; the state file kept its sum. Design says how `after` leaves the caches out.
@@ -98,6 +101,7 @@ What the runs found:
 * Encryption is read from the kernel's log, `swap: on: PATH, ..., encrypted` for the area and `swap: crypt:` for the code that encrypts, from `dmesg`, or from the journal once the ring has dropped them; the boot line's `rach2.noswapcrypt` and `rach2.noaesni` are named when they are there.
 * A volume mounted writable reads `not clean` in dumpe2fs, since the kernel clears the valid bit while it writes, as Linux's ext2 does; a volume left so by a crash is checked at its next mount and mounted read-only when the check stops. So `/data` passes when it is mounted read-write and its superblock holds neither the error bit nor an error count.
 * The remote desktop's listener is found in `/proc/net/tcp` and `/proc/net/tcp6` by its state and port, and its socket among the descriptors of rdpd's main process, so that another program on the port does not pass.
+* The remote desktop's settings are read from its launcher, `rdp-xfce` beside the program of rdpd's main process, or beside the program that the start script of rdpd's unit runs when rdpd is stopped: the first line of its text that exports `XDG_CONFIG_HOME` with a value in double quotes, such as `$HOME/.config`. Both lists hold it, so that `after` compares the installed launcher with the one it replaced, which the install has removed. The check reads the launcher, not a session's environment, since it runs with no session of the owner. A launcher that sets the directory otherwise fails the line, which names what it read. The first install of a launcher that gives `$HOME/.config`, over one that gave `$HOME/.config/rdp-xfce`, fails the line once: the programs of the remote desktop then read the settings of the desktop at the machine.
 * A fresh install may give the machine new host keys, so `before` and `after` each keep HOST's key in a file of their own in DIR, taken on first contact.
 * `guest.sh` boots the tree's kernel with a NixOS generation of `nix/memory` and `guest.nix` through `tests/system/installed-desktop/run.sh`, on a disk whose partitions stand where the Lenovo's do: a swap area labelled `swap` as partition 4, an ext2 volume as partition 5 in Debian's place and the data partition as 6. Tailscale is enrolled with the test tailnet of `tests/system/tailscale/userspace`, whose control server runs on the host, and the remote desktop makes its certificate at the first boot. The home of the account numbered 1000 holds some 2,000 files in 40 directories, links, a fifo, an empty file and names with spaces, a backslash and a newline.
 
