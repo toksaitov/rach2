@@ -530,6 +530,20 @@ void mem_shrinker_unregister(struct mem_shrinker *sk)
     }
 }
 
+/** Ask the shrinker `sk` for `want` frames as reclaim's pass does
+ * (pressure.c), letting it look at every object, from kswapd when
+ * `may_sleep`. */
+static uint32_t model_scan(struct mem_shrinker *sk, uint32_t want, int may_sleep)
+{
+    struct mem_shrink_control sc;
+
+    k_memset(&sc, 0, sizeof(sc));
+    sc.want = want;
+    sc.scan = ~0u;
+    sc.may_sleep = may_sleep;
+    return sk->scan(sk, &sc);
+}
+
 uint32_t mem_reclaim(void)
 {
     struct mem_shrinker *sk;
@@ -538,7 +552,7 @@ uint32_t mem_reclaim(void)
 
     reclaims++;
     for (sk = shrinker_list; sk && frame_limit - frames_live < high; sk = sk->next) {
-        got += sk->shrink(sk, (uint32_t)(high - (frame_limit - frames_live)), 1);
+        got += model_scan(sk, (uint32_t)(high - (frame_limit - frames_live)), 1);
     }
     return got;
 }

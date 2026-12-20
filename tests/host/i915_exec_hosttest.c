@@ -1478,8 +1478,8 @@ static void parser_pool(uint32_t b, struct drm_i915_gem_execbuffer2 *a)
     /* The device the scan works on, which the bind's registration names;
      * the model's frames call no shrinker, so none is registered. */
     dev_a->gem.shrinker.i915 = dev_a;
-    CHECK(i915_gem_shrinker_scan(&dev_a->gem.shrinker.base, 1u, 0) >= 1u &&
-              dev_a->gt.pool[0] == 0 && (uint32_t)frames_live == frames,
+    CHECK(model_scan(&dev_a->gem.shrinker.base, 1u, 1) >= 1u && dev_a->gt.pool[0] == 0 &&
+              (uint32_t)frames_live == frames,
           "parser: the shrinker frees an idle shadow");
     dev_a->gt.wedged_terminal = 1;
     CHECK(pool_get(dev_a, 8u + I915_CMD_PARSER_TRAMPOLINE_SIZE, &got) == -EIO && got == 0 &&

@@ -930,7 +930,7 @@ static void free_under_shrinker(void)
     frames = frames_live;
     free_counts_zero();
     i915_gem_shrinker_register(dev_a);
-    CHECK(sk->shrink(sk, 1, 1) == SET_PAGES && !pool_parked && !dev_a->gem.freed && clears == 1 &&
+    CHECK(model_scan(sk, 1, 1) == SET_PAGES && !pool_parked && !dev_a->gem.freed && clears == 1 &&
               clears_yielding == 0 && frees_yielding == 0 && give_ways == 0 &&
               frames_live == frames - (int)SET_PAGES,
           "free: under the shrinker, the object goes at once with no give-way, its frames counted");
@@ -942,7 +942,7 @@ static void free_under_shrinker(void)
     i915_gem_object_put(queued);
     CHECK(i915_gem_lock_drop(dev_a) == 1, "free: a wait lets the lock go, the list kept");
     free_counts_zero();
-    CHECK(sk->shrink(sk, 1, 1) == 2 * SET_PAGES && !dev_a->gem.freed && clears == 2 &&
+    CHECK(model_scan(sk, 1, 1) == 2 * SET_PAGES && !dev_a->gem.freed && clears == 2 &&
               clears_yielding == 0 && give_ways == 0 &&
               frames_live == frames - 2 * (int)SET_PAGES && !mutex_held(&dev_a->gem.lock),
           "free: the shrinker, in a wait's drop of the lock, frees the list and its own, counted");
@@ -971,7 +971,7 @@ static void free_shrinker_holder(void)
     taken = i915_gem_lock(dev_a);
     i915_gem_object_put(queued);
     free_counts_zero();
-    CHECK(taken && sk->shrink(sk, 1, 1) == SET_PAGES && !dev_a->gem.freed && clears == 1 &&
+    CHECK(taken && model_scan(sk, 1, 1) == SET_PAGES && !dev_a->gem.freed && clears == 1 &&
               clears_yielding == 0 && frees_yielding == 0 && give_ways == 0 &&
               frames_live == frames - (int)SET_PAGES && mutex_held(&dev_a->gem.lock),
           "free: the shrinker under its caller's lock frees the list with no give-way, counted");
