@@ -322,10 +322,14 @@ static void watch_all(int in, const char *name)
 static void expect_event(int in, int wd, unsigned mask, const char *why)
 {
     char buf[sizeof(struct inotify_event) + NAME_MAX + 1];
-    const struct inotify_event *ev = (const struct inotify_event *)buf;
+    struct inotify_event ev;
 
     errno = 0;
-    if (read(in, buf, sizeof(buf)) < (ssize_t)sizeof(*ev) || ev->wd != wd || ev->mask != mask) {
+    if (read(in, buf, sizeof(buf)) < (ssize_t)sizeof(ev)) {
+        fail(why);
+    }
+    memcpy(&ev, buf, sizeof(ev));
+    if (ev.wd != wd || ev.mask != mask) {
         fail(why);
     }
 }
