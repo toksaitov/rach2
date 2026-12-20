@@ -741,10 +741,14 @@ def blender(guest):
 
     Each transform locks the pointer, and Blender then reads only relative
     motion, which the compositor makes of the virtual pointer's and the
-    tablet's positions. The press of the left button that ends a transform
-    registers its operator however far the pointer went, so the wait for it
-    ends either way, and the cube's numbers judge it. Escape before each
-    closes the Quick Setup splash that a first start shows over the view."""
+    tablet's positions. Blender asks for the lock when it reads the key and
+    takes motion that reaches it before the lock as positions, so the moves
+    of each transform wait until the compositor has sent the lock's `locked`
+    event, which libwayland logs under WAYLAND_DEBUG. The press of the left
+    button that ends a transform registers its operator however far the
+    pointer went, so the wait for it ends either way, and the cube's numbers
+    judge it. Escape before each closes the Quick Setup splash that a first
+    start shows over the view."""
     script = "/run/rdp-grab.py"
     with (HERE / "grab.py").open("rb") as data:
         subprocess.run([*guest.ssh, f"cat > {script}; chmod 644 {script}"], cwd=guest.state,
@@ -758,6 +762,14 @@ def blender(guest):
         report = f"/tmp/rdp-grab.{user}"
         return (f'until [ "$(cut -d " " -f 1 {report} 2>/dev/null)" = {operator} ]; do '
                 f"pgrep -u {user} -x blender > /dev/null || exit 1; sleep 0.2; done")
+
+    def locked(user, count):
+        """A shell command that waits until the compositor has locked the
+        pointer for Blender `count` times, and fails when Blender has ended."""
+        log = f"/tmp/rdp-blender.{user}.log"
+        return (f"until [ \"$(grep -c 'zwp_locked_pointer_v1#[0-9]*[.]locked()' {log})\" "
+                f"-ge {count} ]; do pgrep -u {user} -x blender > /dev/null || exit 1; "
+                "sleep 0.2; done")
 
     def judge(user, where):
         """Require each transform to have changed the cube: the grab its
@@ -774,11 +786,13 @@ def blender(guest):
               + " ".join(words[1:]))
 
     options = ("/size:1366x768",)
-    remote = ["frame", desktop_command(guest, f"setsid -f {start} /tmp/rdp-grab.{USER} "
-                                     f"> /tmp/rdp-blender.{USER}.log 2>&1 < /dev/null"),
+    remote = ["frame", desktop_command(guest, f"WAYLAND_DEBUG=client setsid -f {start} "
+                                     f"/tmp/rdp-grab.{USER} > /tmp/rdp-blender.{USER}.log "
+                                     "2>&1 < /dev/null"),
               desktop_command(guest, f"until [ -s /tmp/rdp-grab.{USER} ]; do sleep 0.2; done")]
-    for (code, _, operator), (x, y, dx, dy) in zip(TRANSFORMS, STROKES):
-        remote += [f"move {x} {y}", "key 0x01", f"key {code}"]
+    for count, ((code, _, operator), (x, y, dx, dy)) in enumerate(zip(TRANSFORMS, STROKES), 1):
+        remote += [f"move {x} {y}", "key 0x01", f"key {code}",
+                   "serve " + shlex.join([*guest.ssh, locked(USER, count)])]
         remote += [f"move {x + dx * i} {y + dy * i}" for i in range(1, 11)]
         remote += [f"click {x + dx * 10} {y + dy * 10}",
                    "serve " + shlex.join([*guest.ssh, done(USER, operator)])]
@@ -787,11 +801,13 @@ def blender(guest):
 
     local = "test"
     guest.driver("login")
-    guest.driver("app", *start.split(), f"/tmp/rdp-grab.{local}")
+    guest.driver("app", "sh", "-c", f"WAYLAND_DEBUG=client exec {start} /tmp/rdp-grab.{local} "
+                 f"> /tmp/rdp-blender.{local}.log 2>&1")
     guest.command(f"until [ -s /tmp/rdp-grab.{local} ]; do sleep 0.2; done")
-    for (_, key, operator), (x, y, dx, dy) in zip(TRANSFORMS, STROKES):
+    for count, ((_, key, operator), (x, y, dx, dy)) in enumerate(zip(TRANSFORMS, STROKES), 1):
         guest.driver("move", str(x), str(y))
         guest.driver("keys", "esc", key)
+        guest.command(locked(local, count))
         for i in range(1, 11):
             guest.driver("move", str(x + dx * i), str(y + dy * i))
         guest.driver("click", str(x + dx * 10), str(y + dy * 10))
