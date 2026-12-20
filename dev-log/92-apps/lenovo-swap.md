@@ -18,3 +18,48 @@ On 19 December, on the testing host:
 * Rach2 in QEMU, the console system with `nix/memory` and this disk as its third: `/proc/partitions` had `disk2p7` at 16777216 KiB, `/dev/disk/by-label/swap` led to it, `/proc/swaps` had it at priority 10, no unit failed, and the boot took 29.5 s of user space.
 
 What the rehearsal does not show: how long `resize2fs` takes on the Lenovo's root, which holds the GNU system; and Debian's refusal to re-read a table while entry 5 is mounted, after which the script tells the kernel the new entries through `partx`, as 76-15c's did.
+
+## The install, rehearsed
+
+[`lenovo-swap/install.py`](lenovo-swap/install.py) (task 6632) rehearses in QEMU the release's install of the Lenovo over the table that swappart.sh leaves. The owner's sign-ins are on /data and in the new system's root image, so the install on the Lenovo needs to run only once. The Lenovo's step is on task 6632's issue.
+
+* The machine is a sparse disk of the Lenovo's 488397168 sectors with the table above. OVMF boots it under KVM on AHCI, with the Lenovo's 16 GiB of memory and four processors.
+  * Entry 3 holds the release's GNU root, grown to 48 GiB.
+  * Entry 7 holds a swap area labelled `swap`.
+  * Entry 6 is an ext2 `/data` with the Lenovo's 2242560 inodes and a made-up home of 3001 files, 150.5 MiB.
+  * Entry 5 is an ext4 volume in Debian's place.
+* `tools/flow/release.sh` runs the install, as `nix/boot/release_check.py --real` runs it.
+  * Round 0 installs the new system without swap and joins it to the test tailnet of `tests/system/tailscale/userspace`. It gives the owner's account number 1000 and takes [installcheck](../../tools/lenovo/installcheck/Readme.md)'s list.
+  * Round 1 is the release's whole install: recovery, the transfer and `rach2-install --update`; the GNU root's trial, commit and record; then the system with `nix/memory`, its trial, native cases, workloads, commit and reboot.
+  * Round 2 is the same install again.
+* Some parts are left out:
+  * the programs of `nix/apps`, 30 of the system's 37 GiB, and with them the workload `apps`;
+  * the GNU root's acceptance and native cases, which pass only on the Lenovo;
+  * the owner's tailnet, for which the test tailnet stands;
+  * the Lenovo's GPU and camera, so the workload `desktop` leaves out its GPU and video steps, and the camera case its capture.
+
+Run 13, on 20 December at 89577a3f8, passed in 59 minutes:
+
+* Every round's release passed. The GNU root's install wrote entry 3, and the root read back with its SHA-256 each time.
+* After each of rounds 1 and 2, and after the reboot that followed each, `installcheck after` passed all 19 of its checks:
+  * the home's 3233 names, `/var/lib/tailscale`'s 13 and `/var/lib/rdp`'s 4, as before;
+  * entries 5 and 6 at their sectors;
+  * the node key, and tailscaled `Running`;
+  * swap on `/dev/disk0p7` at priority 10, encrypted by AES-NI;
+  * zswap with LZ4 and 20%, and the four vm settings;
+  * the four services at -1000, rdpd listening on 3389, and `/data` with no error.
+* Both tables kept entries 1 to 7 as the Lenovo's, and entry 5 kept its bytes. The swap area was all of entry 7, oomd and earlyoom were off, logind and the bus were at -500, and no unit failed.
+* 15 GiB of random bytes, held by one process, sent 680374 pages to swap in round 1 and 511001 in round 2. The reboots after them kept the swap area's label.
+* With the machine off, entries 3 and 6 and `/data/nixos/root.ext2` passed `e2fsck -fn`.
+* The testing host's disk had 122 GiB free at its least.
+
+What the rehearsal found:
+
+* The install needs no change for the new layout. `rach2-install --update` keeps the table, since growroot stops entry 3 at entry 7, which follows it directly.
+* Recovery's `/tmp` is a tmpfs of half the machine's frames ([tmpfs.Readme.md](../../rach2/sys/fs/tmpfs.Readme.md)). The transfer puts the GNU root's archive there, with 256 MiB to spare.
+  * With 8 GiB of memory, the transfer stopped: `/tmp has 4163200 KiB free and the compressed root needs 6725973`.
+  * The Lenovo's 16 GiB give about 8 GiB for the 6.4 GiB archive. An archive past some 7.5 GiB would stop the Lenovo's install at the transfer.
+* Recovery's reset after the install passed three times out of four. In run 11, OVMF stopped at its start with `KVM internal error. Suberror: 3`.
+  * Its early IDT and stack lay at 0xfbfc6000, where a q35 machine with 16 GiB has no memory, and the #PF it took could not be delivered.
+  * Runs 12 and 13 passed the same reset.
+  * The path is QEMU's firmware, not the Lenovo's. Run 11's console is kept as `build/runs/6632-rehearse-11-console.txt` on the testing host.
