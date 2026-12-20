@@ -45,18 +45,19 @@
 # EGL print each error of an EGL call. The launcher writes nothing that the
 # account's login at the machine has not already made.
 #
-# OUT gets `env`, the variables Steam got; `desktop/`, desktop.sh's output
-# with `shot-N.png`, a picture every 15 s of the game's first 120 s;
-# `steam.log`, what Steam's console log gained, with the game's `SDL video
-# target`; `journal.log`; `game.txt`, how the watch ended; `home.txt`, the
-# files of the account's own Steam directories and ~/.config/xfce4 changed
-# during the run, which the run cannot have written. The run stops at once
-# when a logind session of ACCOUNT appears that was not there at its start, or
-# a Steam of the account runs that is not the run's, and when less than 1 GiB
-# is free under /var/tmp. A process is the run's when it or a parent is in the
-# desktop's control group or has its runtime directory, since Steam starts
-# each game in a scope of the account's systemd, outside that group. The run
-# leaves no process, scope, mount or file of its own behind.
+# OUT gets `env`, the variables Steam got; `desktop/`, desktop.sh's output with
+# `shot-N.png`, a picture every 15 s of the game's first 120 s; `steam.log`,
+# what Steam's console log gained, with the game's `SDL video target`;
+# `steam-logs/`, the logs Steam wrote in the run, which hold the account's name
+# and number and stay on the machine; `journal.log`; `game.txt`, how the watch
+# ended; `home.txt`, the files of the account's own Steam directories and
+# ~/.config/xfce4 changed during the run, which the run cannot have written. The
+# run stops at once when a logind session of ACCOUNT appears that was not there
+# at its start, or a Steam of the account runs that is not the run's, and when
+# less than 1 GiB is free under /var/tmp. A process is the run's when it or a
+# parent is in the desktop's control group or has its runtime directory, since
+# Steam starts each game in a scope of the account's systemd, outside that
+# group. The run leaves no process, scope, mount or file of its own behind.
 #
 # The status is 0 when the game ran for the whole watch with no fault of the
 # kernel's for it, 1 when it did not, 2 for a wrong usage and 3 when the run
@@ -353,6 +354,8 @@ touch "$out/desktop/stop"
 wait "$run"
 run=''
 strays
+# The logs Steam wrote in the run, which go with the copy.
+[ ! -d "$copies/upper/logs" ] || cp -a "$copies/upper/logs" "$out/steam-logs"
 journalctl --since "$since" --no-pager -o short-precise > "$out/journal.log" 2>&1
 if [ -n "$pid" ] && grep -q "vm: fault: killing pid $pid:" "$out/journal.log"; then
     result="$result; the kernel killed it"
