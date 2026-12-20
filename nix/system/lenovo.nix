@@ -20,6 +20,7 @@ in
     ../apps/clion
     ../apps/games
     ../apps/git
+    ../apps/gnu-programs
     ../apps/htop
     ../apps/idea
     ../apps/java
