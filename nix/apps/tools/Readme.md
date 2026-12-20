@@ -1,6 +1,6 @@
 # The GNU root's command-line tools
 
-The module gives the installed system the programs of the GNU root's `PATH` that a teacher and developer runs from a terminal and that the system otherwise lacks: nixpkgs' builds of the same programs from the pinned revision, as [packages.nix](packages.nix) lists them, and the agents layer's Muse Code, which nixpkgs does not package, from the GNU root by [its launcher](../gnu). GCC, GNU make, CMake, Ninja and GDB come from [clion](../clion/Readme.md), Git and its programs for SSH from [git](../git/Readme.md), and htop from [htop](../htop/Readme.md).
+The module gives the installed system the programs of the GNU root's `PATH` that a teacher and developer runs from a terminal and that the system otherwise lacks: nixpkgs' builds of the same programs from the pinned revision, as [packages.nix](packages.nix) lists them, and the agents layer's coding agents, Claude Code, Codex, OpenCode, Antigravity CLI and Muse Code, from the GNU root by [its launcher](../gnu). GCC, GNU make, CMake, Ninja and GDB come from [clion](../clion/Readme.md), Git, gh, Git LFS and Git's programs for SSH from [git](../git/Readme.md), and htop from [htop](../htop/Readme.md).
 
 ## Use
 
@@ -27,6 +27,9 @@ Each command runs by its name from a terminal, with the arguments it takes on th
 | tree 2.3.2 | `tree` |
 | Info-ZIP's Zip 3.0 and UnZip 6.0 | `zip`, `zipcloak`, `zipnote`, `zipsplit`, `unzip`, `funzip`, `unzipsfx`, `zipgrep`, `zipinfo` |
 | jq 1.8.2 | `jq` |
+| ripgrep 16.0.0 | `rg` |
+| fd 10.5.2 | `fd` |
+| ShellCheck 0.11.0 | `shellcheck` |
 | GNU bc 1.08.2 | `bc`, `dc` |
 | SQLite 3.54.1 | `sqlite3` |
 | ascii 3.33 | `ascii` |
@@ -46,6 +49,10 @@ Each command runs by its name from a terminal, with the arguments it takes on th
 | usbutils 019 | `lsusb`, `usb-devices`, `usbhid-dump`, `usbreset` |
 | tmux 3.8 | `tmux` |
 | GNU Screen 5.0.3 | `screen` |
+| Claude Code 2.1.296, the GNU root's | `claude` ([claude(1)](../../../man/man1/claude.1)) |
+| Codex 0.162.1, the GNU root's | `codex` ([codex(1)](../../../man/man1/codex.1)) |
+| OpenCode 2.2.5, the GNU root's | `opencode` ([opencode(1)](../../../man/man1/opencode.1)) |
+| Antigravity CLI 1.4.0, the GNU root's | `agy` ([agy(1)](../../../man/man1/agy.1)) |
 | Muse Code 1.4.10, the GNU root's | `muse` ([muse(1)](../../../man/man1/muse.1)) |
 
 An account gives itself one of them without the module from the system's catalogue, as [packages(7)](../../../man/man7/packages.7) says, such as `nix profile add nixpkgs#jq`.
@@ -54,13 +61,15 @@ An account gives itself one of them without the module from the system's catalog
 
 On 21 December 2026, on the LENOVO's installed system of 6b767654d, with these packages in the owner's profile, 60 of the commands above, at least one of each package, ran as the owner from a login shell's `PATH`, in a scratch directory with its own home, and printed their versions, or `hexedit` its usage, since it has no option for its version. `tcc -run` ran a C program; `gcov` gave 100% of the lines of one that `gcc --coverage` built; `autoconf` made a `configure` that ran; a `flex` scanner built with `gcc` copied its input; `jq`, `bc`, `sqlite3`, `node`, `xxd`, `zip` and `unzip`, `tree` and `file` gave their expected output; `ffmpeg` wrote a second of a sine tone that `ffprobe` measured at 1.000000 s; `qemu-img` made a 16 MiB qcow2 image; `tmux` started a session and ended it; `netstat -s`, `pstree`, `lsof` and `lspci` read the kernel's tables.
 
+On the same day, on the testing host, the LENOVO's system, `lenovo.nix` with `owner.nix`, built with this module, and every command above was in its `sw/bin`, with `gh` and `git-lfs` of [git](../git/Readme.md). With a GNU root image of the agents layer mounted at `RACH2_GNU_ROOT`, each agent's launcher printed the version above, as did those of `gh` and `git-lfs`, and `rg`, `fd` and `shellcheck` read a scratch directory.
+
 ## Design
 
 The programs are nixpkgs', which run as programs of the system, and not the GNU root's through its launcher: many of the root's, such as `tree`, `wget` and `netstat`, are BusyBox's applets, which nixpkgs' full programs replace with the same options and more, and in bubblewrap's user namespace every account but the user's own shows as `nobody`, which `pstree`, `lsof` and `killall` would show. Node.js is 26, the GNU root's major version, whose native modules have the ABI of the ones `npm` built there. QEMU is nixpkgs' build for the host's processors, which has both of Rach2's architectures.
 
 Four packages give only some of their programs, by links in a package of their own with the programs' pages: GCC's own `gcc` and `g++` would take the place of the system's, which nixpkgs wraps with the paths of the C library; `ccmake` comes from CMake built with curses, whose `cmake` would take the place of the system's build of the same version; inetutils, whose `telnet` this is, has a `hostname`, a `ping` and a `logger`, and net-tools, whose `netstat` this is, a `hostname`, that would take the place of the system's. `dig` comes without BIND's server and without its `host`, which the system has. The build of a link package fails when its package lacks one of the programs.
 
-Muse Code runs from the GNU root as Claude Code and Codex do, so that it keeps its sign-in where the root's `muse` keeps it, as [muse(1)](../../../man/man1/muse.1) says.
+The coding agents run from the GNU root, the builds of the agents layer that the owner signs in to there, so that each keeps its sign-in where the root's keeps it, as its page says, and finds the root's `git`, `rg` and shell. nixpkgs packages neither Muse Code nor Antigravity CLI, and its Claude Code, Codex and OpenCode are other versions.
 
 ## Limits
 

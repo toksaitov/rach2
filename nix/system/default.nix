@@ -16,12 +16,17 @@ let
       (lib.fileset.maybeMissing ../../krffs/shadow)
       (lib.fileset.maybeMissing ../../krffs/test_authorized_keys)
       ../../man/man1/0ad.1
+      ../../man/man1/agy.1
       ../../man/man1/blender.1
       ../../man/man1/chatgpt.1
       ../../man/man1/chromium.1
       ../../man/man1/claude-desktop.1
+      ../../man/man1/claude.1
       ../../man/man1/clion.1
       ../../man/man1/code.1
+      ../../man/man1/codex.1
+      ../../man/man1/gh.1
+      ../../man/man1/git-lfs.1
       ../../man/man1/git.1
       ../../man/man1/glmark2-wayland.1
       ../../man/man1/htop.1
@@ -29,6 +34,7 @@ let
       ../../man/man1/libreoffice.1
       ../../man/man1/muse.1
       ../../man/man1/obs.1
+      ../../man/man1/opencode.1
       ../../man/man1/prism-appimage.1
       ../../man/man1/prismlauncher.1
       ../../man/man1/rach2-game.1

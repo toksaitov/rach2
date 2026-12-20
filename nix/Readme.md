@@ -203,9 +203,9 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `apps/steam/` | nixpkgs' Steam with the 32-bit libXrandr that its updater's window needs, which refuses a first start with its directory off the data partition or less than 6144 MiB free there ([Readme](apps/steam/Readme.md)) |
 | `apps/games/` | the GNU root's `rach2-game` with its GE-Proton11-12 at `/opt/proton` of the launcher's file system, where a prefix made on the GNU root keeps its links ([Readme](apps/games/Readme.md)) |
 | `apps/gnu/` | `/run/rach2-gnu`, the GNU root's partition mounted read only, and `rach2.gnu.program`, the launcher that runs a program of that root in bubblewrap with the session's display, sound, camera and home ([Readme](apps/gnu/Readme.md)) |
-| `apps/git/` | the GNU root's Git 2.55.0, run through `apps/gnu/`, the build that the root's `gh` and Git LFS call, with the programs that a Git of another machine runs over SSH ([Readme](apps/git/Readme.md)) |
+| `apps/git/` | the GNU root's Git 2.55.0, run through `apps/gnu/`, with the root's `gh` and Git LFS, which call it, and the programs that a Git of another machine runs over SSH ([Readme](apps/git/Readme.md)) |
 | `apps/htop/` | nixpkgs' htop 3.5.3, the GNU root's version, as a program of the system ([Readme](apps/htop/Readme.md)) |
-| `apps/tools/` | nixpkgs' builds of the GNU root's command-line tools that a teacher and developer uses, from Autoconf, Bison, TinyCC, Node.js and QEMU to Vim, jq, tmux, FFmpeg and `dig`, and the root's Muse Code through `apps/gnu/` ([Readme](apps/tools/Readme.md)) |
+| `apps/tools/` | nixpkgs' builds of the GNU root's command-line tools that a teacher and developer uses, from Autoconf, Bison, TinyCC, Node.js and QEMU to Vim, jq, ripgrep, tmux, FFmpeg and `dig`, and the root's coding agents through `apps/gnu/` ([Readme](apps/tools/Readme.md)) |
 | `apps/obs/`, `apps/zoom/` | the GNU root's OBS Studio 30.2.3 and Zoom Workplace 7.2.5.6661, run through `apps/gnu/` ([obs](apps/obs/Readme.md), [zoom](apps/zoom/Readme.md)) |
 | `apps/gnu-programs/` | the GNU root's Chromium, SuperTuxKart, 0 A.D., Crysis's `crysis.sh`, glmark2 and vkcube, run through `apps/gnu/`, with the root's menu entries ([Readme](apps/gnu-programs/Readme.md)) |
 

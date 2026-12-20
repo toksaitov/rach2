@@ -1,10 +1,10 @@
 # Git
 
-The module gives the installed system Git, which it otherwise lacks: the GNU root's own `git`, run from that root by [the GNU root's launcher](../gnu), the build that the root's GitHub CLI (`gh`) and Git LFS (`git-lfs`) run with and call, and the root's `git-upload-pack`, `git-receive-pack` and `git-upload-archive`, which a Git of another machine runs here over SSH. Their page is [git(1)](../../../man/man1/git.1).
+The module gives the installed system Git, which it otherwise lacks: the GNU root's own `git`, run from that root by [the GNU root's launcher](../gnu), with the root's GitHub CLI (`gh`) and Git LFS (`git-lfs`), which run with and call it, and the root's `git-upload-pack`, `git-receive-pack` and `git-upload-archive`, which a Git of another machine runs here over SSH. The pages are [git(1)](../../../man/man1/git.1), which the three programs for SSH share, [gh(1)](../../../man/man1/gh.1) and [git-lfs(1)](../../../man/man1/git-lfs.1).
 
 ## Use
 
-Run `git` from a terminal, with the same arguments as on the GNU root, or from a program that runs `git` from `PATH`, as an editor does. `git lfs` runs the root's Git LFS. Another machine clones, fetches from and pushes to a repository here over SSH, as `git clone ACCOUNT@HOST:PATH`, and `git archive --remote` reads one, through the three programs, which the account's shell finds by name. The credential helper that `gh auth login` or `gh auth setup-git` writes in `~/.gitconfig`, `/usr/bin/gh auth git-credential`, is the root's `gh`, which this `git` finds.
+Run `git` from a terminal, with the same arguments as on the GNU root, or from a program that runs `git` from `PATH`, as an editor does. `gh` and `git-lfs` run the same way, and `git lfs` runs the root's Git LFS. Another machine clones, fetches from and pushes to a repository here over SSH, as `git clone ACCOUNT@HOST:PATH`, and `git archive --remote` reads one, through the three programs, which the account's shell finds by name. The credential helper that `gh auth login` or `gh auth setup-git` writes in `~/.gitconfig`, `/usr/bin/gh auth git-credential`, is the root's `gh`, which this `git` finds.
 
 ## Design
 

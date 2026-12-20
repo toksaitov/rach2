@@ -51,7 +51,7 @@ with pkgs;
   nodejs_26
   qemu_kvm
 
-  # Files and text.
+  # Files and text: ripgrep, fd and ShellCheck are the agents layer's tools.
   vim
   ed
   hexedit
@@ -61,6 +61,9 @@ with pkgs;
   zip
   unzip
   jq
+  ripgrep
+  fd
+  shellcheck
   bc
   sqlite
   ascii

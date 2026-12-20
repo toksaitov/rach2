@@ -727,14 +727,19 @@ A configuration adds these commands by importing a module of [nix/apps/](../nix/
 | Program | Module | Path | Page |
 | --- | --- | --- | --- |
 | `0ad` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/0ad` | [0ad(1)](man1/0ad.1) |
+| `agy` | `nix/apps/tools` | `/run/current-system/sw/bin/agy` | [agy(1)](man1/agy.1) |
 | `blender` | `nix/apps/blender` | `/run/current-system/sw/bin/blender` | [blender(1)](man1/blender.1) |
 | `chatgpt` | `nix/apps/chatgpt` | `/run/current-system/sw/bin/chatgpt` | [chatgpt(1)](man1/chatgpt.1) |
 | `chromium` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/chromium` | [chromium(1)](man1/chromium.1) |
+| `claude` | `nix/apps/tools` | `/run/current-system/sw/bin/claude` | [claude(1)](man1/claude.1) |
 | `claude-desktop` | `nix/apps/claude` | `/run/current-system/sw/bin/claude-desktop` | [claude-desktop(1)](man1/claude-desktop.1) |
 | `clion` | `nix/apps/clion` | `/run/current-system/sw/bin/clion` | [clion(1)](man1/clion.1) |
 | `code` | `nix/apps/vscode` | `/run/current-system/sw/bin/code` | [code(1)](man1/code.1) |
+| `codex` | `nix/apps/tools` | `/run/current-system/sw/bin/codex` | [codex(1)](man1/codex.1) |
 | `crysis.sh` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/crysis.sh` | [rach2-game(1)](man1/rach2-game.1) |
+| `gh` | `nix/apps/git` | `/run/current-system/sw/bin/gh` | [gh(1)](man1/gh.1) |
 | `git` | `nix/apps/git` | `/run/current-system/sw/bin/git` | [git(1)](man1/git.1) |
+| `git-lfs` | `nix/apps/git` | `/run/current-system/sw/bin/git-lfs` | [git-lfs(1)](man1/git-lfs.1) |
 | `git-receive-pack` | `nix/apps/git` | `/run/current-system/sw/bin/git-receive-pack` | [git(1)](man1/git.1) |
 | `git-upload-archive` | `nix/apps/git` | `/run/current-system/sw/bin/git-upload-archive` | [git(1)](man1/git.1) |
 | `git-upload-pack` | `nix/apps/git` | `/run/current-system/sw/bin/git-upload-pack` | [git(1)](man1/git.1) |
@@ -744,6 +749,7 @@ A configuration adds these commands by importing a module of [nix/apps/](../nix/
 | `libreoffice` | `nix/apps/libreoffice` | `/run/current-system/sw/bin/libreoffice` | [libreoffice(1)](man1/libreoffice.1) |
 | `muse` | `nix/apps/tools` | `/run/current-system/sw/bin/muse` | [muse(1)](man1/muse.1) |
 | `obs` | `nix/apps/obs` | `/run/current-system/sw/bin/obs` | [obs(1)](man1/obs.1) |
+| `opencode` | `nix/apps/tools` | `/run/current-system/sw/bin/opencode` | [opencode(1)](man1/opencode.1) |
 | `prism-appimage` | `nix/apps/prism/appimage.nix` | `/run/current-system/sw/bin/prism-appimage` | [prism-appimage(1)](man1/prism-appimage.1) |
 | `prismlauncher` | `nix/apps/prism` | `/run/current-system/sw/bin/prismlauncher` | [prismlauncher(1)](man1/prismlauncher.1) |
 | `rach2-game` | `nix/apps/games` | `/run/current-system/sw/bin/rach2-game` | [rach2-game(1)](man1/rach2-game.1) |

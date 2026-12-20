@@ -3,14 +3,19 @@
 # `rach2.apps` launcher of these modules has its line, which the catalog
 # requires.
 0ad nix/apps/gnu-programs /run/current-system/sw/bin/0ad
+agy nix/apps/tools /run/current-system/sw/bin/agy
 blender nix/apps/blender /run/current-system/sw/bin/blender
 chatgpt nix/apps/chatgpt /run/current-system/sw/bin/chatgpt
 chromium nix/apps/gnu-programs /run/current-system/sw/bin/chromium
+claude nix/apps/tools /run/current-system/sw/bin/claude
 claude-desktop nix/apps/claude /run/current-system/sw/bin/claude-desktop
 clion nix/apps/clion /run/current-system/sw/bin/clion
 code nix/apps/vscode /run/current-system/sw/bin/code
+codex nix/apps/tools /run/current-system/sw/bin/codex
 crysis.sh nix/apps/gnu-programs /run/current-system/sw/bin/crysis.sh
+gh nix/apps/git /run/current-system/sw/bin/gh
 git nix/apps/git /run/current-system/sw/bin/git
+git-lfs nix/apps/git /run/current-system/sw/bin/git-lfs
 git-receive-pack nix/apps/git /run/current-system/sw/bin/git-receive-pack
 git-upload-archive nix/apps/git /run/current-system/sw/bin/git-upload-archive
 git-upload-pack nix/apps/git /run/current-system/sw/bin/git-upload-pack
@@ -20,6 +25,7 @@ idea nix/apps/idea /run/current-system/sw/bin/idea
 libreoffice nix/apps/libreoffice /run/current-system/sw/bin/libreoffice
 muse nix/apps/tools /run/current-system/sw/bin/muse
 obs nix/apps/obs /run/current-system/sw/bin/obs
+opencode nix/apps/tools /run/current-system/sw/bin/opencode
 prism-appimage nix/apps/prism/appimage.nix /run/current-system/sw/bin/prism-appimage
 prismlauncher nix/apps/prism /run/current-system/sw/bin/prismlauncher
 rach2-game nix/apps/games /run/current-system/sw/bin/rach2-game
