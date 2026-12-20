@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.mempressure",
-  "summary": "Memory exhaustion and SSH responsiveness, with no swap, partition swap, ext2 file swap and zram",
+  "summary": "Memory exhaustion and SSH responsiveness, with no swap, partition swap, ext2 file swap and zswap over partition swap",
   "cases": [
     {
       "case_id": "machine.mempressure.none",
@@ -544,8 +544,8 @@
       }
     },
     {
-      "case_id": "machine.mempressure.zram",
-      "behavior": "Six anonymous working sets exceed physical RAM with swap mode zram; SSH responds, the largest is the only OOM victim, and swapped data survives",
+      "case_id": "machine.mempressure.zswap",
+      "behavior": "Six anonymous working sets exceed physical RAM with swap mode zswap; SSH responds, the largest is the only OOM victim, zswap's pool holds pages in fewer frames, and swapped data survives",
       "units": [
         "tests/kvm/memory-pressure.c",
         "tests/kvm/memory-pressure-init.sh",
@@ -559,7 +559,7 @@
       "workload": {
         "arguments": [],
         "inputs": {
-          "swap": "zram"
+          "swap": "zswap"
         },
         "repetitions": 1,
         "seed": null
@@ -622,7 +622,7 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "pressure=zram"
+              "pressure=zswap"
             ]
           },
           "console": "serial",

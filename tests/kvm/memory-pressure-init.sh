@@ -30,27 +30,33 @@ for arg in $cmdline; do
         pressure=*) mode=${arg#pressure=} ;;
     esac
 done
+# The partition and file cases turn zswap off, so that every page they swap
+# goes to the disk; the zswap case turns it on over the same partition. The
+# ordinary kernel refuses raw writes, so the host wrote the partition's
+# swap header when it made the disk (tests/system/suites.mk).
 case "$mode" in
     none) ;;
-    partition) swap=/dev/disk0p1 ;;
+    partition)
+        echo N > /sys/module/zswap/parameters/enabled
+        swap=/dev/disk0p2
+        ;;
     file)
+        echo N > /sys/module/zswap/parameters/enabled
         busybox mount -t ext2 /dev/disk0p1 /swapdata
         mounted=yes
         busybox dd if=/dev/zero of=/swapdata/swap bs=1048576 count=128
         busybox chmod 600 /swapdata/swap
         busybox sync
+        busybox mkswap /swapdata/swap
         swap=/swapdata/swap
         ;;
-    zram)
-        echo 134217728 > /sys/block/zram0/disksize
-        swap=/dev/zram0
+    zswap)
+        echo Y > /sys/module/zswap/parameters/enabled
+        swap=/dev/disk0p2
         ;;
     *) exit 1 ;;
 esac
-if [ -n "$swap" ]; then
-    busybox mkswap "$swap"
-    busybox swapon "$swap"
-fi
+[ -z "$swap" ] || busybox swapon "$swap"
 # The listener and its login children stay protected, as sshd does on the
 # installed system. The six load processes reset their adjustment to zero.
 echo -1000 > /proc/self/oom_score_adj

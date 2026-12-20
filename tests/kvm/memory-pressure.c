@@ -257,29 +257,29 @@ static int grow(unsigned total, int allow_kill)
     return 0;
 }
 
-/** Check that the zram device stored pages and that its backing is smaller
- * than their original size. */
+/** Check that zswap's pool holds pages and takes fewer frames for them than
+ * the pages themselves, as /proc/meminfo's Zswap and Zswapped count them. */
 static void compressed(void)
 {
-    unsigned long original, compressed_bytes, used;
-    FILE *fp = fopen("/sys/block/zram0/mm_stat", "r");
+    unsigned long pool = count("/proc/meminfo", "Zswap:");
+    unsigned long held = count("/proc/meminfo", "Zswapped:");
 
-    check(fp != NULL && fscanf(fp, "%lu %lu %lu", &original, &compressed_bytes, &used) == 3 &&
-              fclose(fp) == 0,
-          "read zram statistics");
-    printf("memory-pressure: zram original %lu compressed %lu backing %lu\n", original,
-           compressed_bytes, used);
-    check(original > 0 && compressed_bytes < original && used < original, "compressed backing");
+    printf("memory-pressure: zswap pool %lu kB holds %lu kB\n", pool, held);
+    fflush(stdout);
+    check(held > 0 && pool < held, "compressed pool");
 }
 
 /** Require paging past physical RAM with swap, then exhaust RAM and swap to
- * check victim choice. With no swap the first growth must choose the victim. */
+ * check victim choice. With no swap the first growth must choose the victim.
+ * The partition and file modes page to the disk with zswap off, and the
+ * zswap mode pages through zswap's pool. */
 int main(int argc, char **argv)
 {
     const char *meminfo = "/proc/meminfo", *vmstat = "/proc/vmstat";
+    const char *outs, *ins;
     unsigned i, total, limit;
-    unsigned long kills, out, in, swap;
-    int use_swap;
+    unsigned long kills, out, in, pooled, swap;
+    int use_swap, use_pool;
 
     if (getpid() == 1) {
         execl("/bin/sh", "sh", "/bin/memory-pressure-init", NULL);
@@ -291,6 +291,9 @@ int main(int argc, char **argv)
     }
     check(argc == 2, "expected swap mode");
     use_swap = strcmp(argv[1], "none") != 0;
+    use_pool = strcmp(argv[1], "zswap") == 0;
+    outs = use_pool ? "zswpout" : "pswpout";
+    ins = use_pool ? "zswpin" : "pswpin";
     signal(SIGPIPE, SIG_IGN);
     adjustment("-1000");
     check(atexit(cleanup) == 0, "register cleanup");
@@ -299,6 +302,7 @@ int main(int argc, char **argv)
     check(total > 0 && (use_swap ? swap > total / 4 : swap == 0), "swap configuration");
     limit = use_swap ? 2 * (total + (unsigned)swap) : total * 5 / 4;
     kills = count(vmstat, "oom_kill");
+    pooled = count(vmstat, "zswpout");
     for (i = 0; i < WORKERS; i++) {
         start(i, limit * weights[i] / WEIGHT_SUM);
     }
@@ -311,17 +315,22 @@ int main(int argc, char **argv)
     fflush(stdout);
     check(!grow(total * 3 / 4, 0), "all six working sets fit below ram");
     if (use_swap) {
-        out = count(vmstat, "pswpout");
-        in = count(vmstat, "pswpin");
+        out = count(vmstat, outs);
+        in = count(vmstat, ins);
         check(!grow(total * 5 / 4, 0), "all working sets fit with swap");
-        check(count(vmstat, "pswpout") > out, "page-out count grew");
-        if (strcmp(argv[1], "zram") == 0) {
+        printf("memory-pressure: pswpout %lu zswpout %lu zswpwb %lu\n", count(vmstat, "pswpout"),
+               count(vmstat, "zswpout"), count(vmstat, "zswpwb"));
+        fflush(stdout);
+        check(count(vmstat, outs) > out, "page-out count grew");
+        if (use_pool) {
             compressed();
+        } else {
+            check(count(vmstat, "zswpout") == pooled, "zswap stored no page");
         }
         for (i = 0; i < WORKERS; i++) {
             step(i, 0, 0);
         }
-        check(count(vmstat, "pswpin") > in, "page-in count grew");
+        check(count(vmstat, ins) > in, "page-in count grew");
         check(count(vmstat, "oom_kill") == kills, "no premature victim with swap");
         puts("memory-pressure: swap readback ok");
     }

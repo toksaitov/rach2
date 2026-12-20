@@ -1905,8 +1905,9 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
 
 # `tests/run mempressure`: six anonymous working sets with real SSH logins,
-# on a RAM root and a private data disk with one ext2 partition. The partition
-# case formats the partition as swap; the file case puts swap on ext2.
+# on a RAM root and a private data disk with an ext2 partition and a swap
+# partition. The file case puts swap on ext2; the partition and zswap cases
+# swap on the second partition.
 $(ARCH_BUILD)/utils/sbin/test/memory-pressure: tests/kvm/memory-pressure.c $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
@@ -1918,14 +1919,20 @@ $(IMAGES_DIR)/mempressure-test.krffs: krffs/manifests/memory-pressure.manifest \
     $(ARCH_BUILD)/utils/sbin/test/memory-pressure | preflight krffs
 	$(MKIMAGE) krffs/manifests/memory-pressure.manifest $@ 8 1024
 
-$(IMAGES_DIR)/mempressure-swap.disk: $(MKMBR)
+# An ordinary kernel cannot write a raw partition. Write the swap partition's
+# version 1 header, last page 32767, and signature at the host's image
+# preparation, as for stall-load-swap.disk.
+$(IMAGES_DIR)/mempressure-swap.disk: $(MKMBR) tests/system/suites.mk
 	@mkdir -p $(@D)
 	@set -e; tmp=$@.tmp; trap 'rm -f "$$tmp"' EXIT INT TERM; \
-	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=145; \
-	    $(MKMBR) --lba "$$tmp" 2048:294912:83; \
+	    dd if=/dev/zero of="$$tmp" bs=1048576 count=0 seek=273; \
+	    $(MKMBR) --lba "$$tmp" 2048:294912:83 296960:262144:82; \
 	    . tools/setup/e2fsprogs_path.sh; \
 	    E2FSPROGS_FAKE_TIME=1 mke2fs -q -F -t ext2 -b 4096 -I 128 \
 	        -O none,filetype,sparse_super,large_file -E offset=1048576 "$$tmp" 36864; \
+	    printf '\001\000\000\000\377\177\000\000' | \
+	        dd of="$$tmp" bs=1 seek=152044544 conv=notrunc 2>/dev/null; \
+	    printf SWAPSPACE2 | dd of="$$tmp" bs=1 seek=152047606 conv=notrunc 2>/dev/null; \
 	    mv "$$tmp" $@
 
 # `tests/run stall`: the load that stalled the Lenovo, six programs that map
