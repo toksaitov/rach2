@@ -77,6 +77,15 @@ U23, on the user test's QEMU machine ([u23.sh](stall-start/u23.sh)): the install
 * In u23-both the swap rule ended both runaways before swap was full, so task 6665's victim of a reclaim without progress, which comes with swap full, had no part. The stand of its second runaway, 02:44:55 to 02:45:02 (UTC+6), with Hyper-V at 43 to 47% of the PC, also stopped case 1's guest, above.
 * In the user test's round 6, at addbb7455, the same load took no input for 22 s, from swap full to the stall rule's kill.
 
+## On the milestone
+
+The task was rebased onto the milestone, which holds task 6665's changes, and its kernel's source is then u23-both's. There 4f41b50f6, cde3d31ba and fa884299e are 109f3deee, 60f15cb17 and 735349b4e. Two boots of the rebased kernel, built at c69cbde46 with the same kernel source, ran in ahci.sh's guest, as above:
+
+* fin-c23, cases 2 and 3. Case 2 passed: the touches began at 258.79 s, the rule's 20 s at 259.73 s, and the kill came at 279.75 s, 21.0 s after the touches; the progress load had no death. Case 3 passed: each round was ended by `swap`, at 14,762, 14,753 and 14,775 of 16,383 MiB used, 271.8, 283.2 and 264.6 s into the round, the runaway alone, with sshd, rdpd and journald kept. No SSH probe failed: 150 in case 2, the longest 14.54 s from 03:12:55, and 407 in case 3, the longest 11.80 s from 03:21:06, each in a stand of the host (03:12:56 to 03:13:09 and 03:21:08 to 03:21:19, Hyper-V at up to 48% of the PC). Ping's longest gap was 1.20 s and 0.42 s.
+* fin-nc, with `rach2.noncq` on the kernel's line (ahci.sh's WORDS), so that the AHCI driver runs one command at a time, as it will on the LENOVO's next update; the console logged `ahci: port 0: NCQ not used: rach2.noncq`. [u23prep.sh](stall-start/u23prep.sh) ran the user test's U23 by [ping-silence/u23.sh](ping-silence/u23.sh), then case 3 ran.
+  * U23: the runaway, python3 as `owner`, was ended by `swap` at 14,782 of 16,383 MiB used, 328 s after its start, and alone. Two of 159 SSH probes failed, from 03:32:14 and 03:34:16; at the same times the heartbeat stopped for 11.88 and 14.93 s and the WireGuard ping for up to 7.67 s. Both were stands of the host, 03:32:14 to 03:32:25 and 03:34:17 to 03:34:31, with Hyper-V at up to 48%. Outside them 153 probes had no failure and the longest took 1.34 s; the ping's longest gap was 0.35 s and the heartbeat's 1.21 s. Task 6665's U23 at 1ad08257d, with NCQ, had 1.14 s, 0.22 s and 1.01 s, its runaway ended by `no progress` at swap full.
+  * Case 3 passed on the machine: each round was ended by `swap`, at 14,764, 14,769 and 14,800 MiB used, 284.6, 273.6 and 276.8 s into the round, the runaway alone, the services kept. It failed from outside on 2 of 378 SSH probes, from 03:39:03 and 03:50:16, each in a stand of the host, 03:39:04 to 03:39:20 and 03:50:16 to 03:50:26 with Hyper-V at up to 39%, as were its four other probes over 3 s. Outside the stands 372 probes had no failure and the longest took 2.97 s; ping's longest gap was 0.56 s.
+
 ## The stops of all user space
 
 Four times in these runs all of a guest's user space stood while its kernel answered ping:
@@ -86,7 +95,7 @@ Four times in these runs all of a guest's user space stood while its kernel answ
 * u23-1, 02:07:16 to 02:07:22, in the first runaway's fill: Hyper-V ran 35 to 37% of the PC, and both the keys and SSH stopped.
 * u23-both and fix-c1 at once, 02:44:55 to 02:45:02, in the second runaway's fill and 9 minutes into case 1: Hyper-V ran 43 to 47% of the PC, against 3 to 4% before it.
 
-The last three are the host's stand of [host-stand.md](host-stand.md), and the first has its signs. A stand longer than some 10 s in the rule's 20 s lets the average fall below 50%, and the rule begins again, which made fix-c23's kill 57.7 s after its touches. The kernel cannot tell such a stand from a time with nothing to do, since WSL counts its processors as running throughout.
+The last three are the host's stand of [host-stand.md](host-stand.md), and the first has its signs. The host stood often that night: hv.csv holds 35 stands with Hyper-V over 20% of the PC from 01:53 to 03:50, of 1 to 29 s, 19 of them in the 41 minutes of the boots on the milestone. A stand longer than some 10 s in the rule's 20 s lets the average fall below 50%, and the rule begins again, which made fix-c23's kill 57.7 s after its touches. The kernel cannot tell such a stand from a time with nothing to do, since WSL counts its processors as running throughout.
 
 ## Tools
 
