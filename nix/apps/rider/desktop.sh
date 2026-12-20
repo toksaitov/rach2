@@ -3,7 +3,7 @@
 # its own that no screen shows, keep it there while someone drives it by
 # keyboard and pointer from outside, and keep pictures of it and its logs.
 #
-#   sh -s -- [-n NODE] [-g WxH] [-r] ACCOUNT OUT SECONDS [PROGRAM [ARG...]] < desktop.sh
+#   sh -s -- [-n NODE] [-g WxH] ACCOUNT OUT SECONDS [PROGRAM [ARG...]] < desktop.sh
 #   sh -s -- -x OUT COMMAND [ARG...] < desktop.sh
 #   sh -s -- -p OUT NAME < desktop.sh
 #
@@ -19,11 +19,9 @@
 #
 # NODE is the render node the desktop draws on, /dev/dri/renderD128 unless
 # given, or `pixman` for a desktop drawn by the processor. WxH is the
-# desktop's size, 1920x1080 unless given. -r gives the program the
-# configuration and cache directories of a remote desktop's session,
-# ~/.config/rdp-xfce and ~/.cache/rdp-xfce (nix/rdp-server/xfce.nix), where a
-# Rider started by remote desktop keeps its settings, licence and logs, in
-# place of ~/.config and ~/.cache.
+# desktop's size, 1920x1080 unless given. The program gets the account's
+# ~/.config and ~/.cache, where Rider keeps its settings, licence and logs, at
+# the machine and over the remote desktop alike (nix/rdp-server/xfce.nix).
 #
 # The desktop is labwc's headless output with Xwayland, as a remote session's
 # is, and Rider's frontend draws through Xwayland. The program gets the
@@ -61,7 +59,7 @@ fail()
 
 usage()
 {
-    echo 'usage: desktop.sh [-n NODE] [-g WxH] [-r] ACCOUNT OUT SECONDS [PROGRAM [ARG...]]' >&2
+    echo 'usage: desktop.sh [-n NODE] [-g WxH] ACCOUNT OUT SECONDS [PROGRAM [ARG...]]' >&2
     echo '       desktop.sh -x OUT COMMAND [ARG...]' >&2
     echo '       desktop.sh -p OUT NAME' >&2
     exit 2
@@ -163,7 +161,7 @@ remote_sessions()
         done
 }
 
-node=/dev/dri/renderD128 size=1920x1080 remote=''
+node=/dev/dri/renderD128 size=1920x1080
 while [ $# -gt 0 ]; do
     case $1 in
         -n | -g) [ $# -ge 2 ] || usage ;;
@@ -178,7 +176,6 @@ while [ $# -gt 0 ]; do
             size=$2
             shift
             ;;
-        -r) remote=1 ;;
         --)
             shift
             break
@@ -198,7 +195,6 @@ uid=$(id -u "$account" 2> /dev/null) || fail "no account $account"
 [ "$uid" -ge 1000 ] || fail "$account is a system account"
 home=$(getent passwd "$account" | cut -d: -f6)
 config=$home/.config cache=$home/.cache
-[ -z "$remote" ] || config=$home/.config/rdp-xfce cache=$home/.cache/rdp-xfce
 case $node in
     pixman) ;;
     /dev/dri/*)

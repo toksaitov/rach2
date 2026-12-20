@@ -3,7 +3,7 @@
 # its own that no screen shows, drawn on a GPU's render node, and keep the
 # editor's log, pictures of that desktop and what drew it.
 #
-#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H | -h] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
+#   sh -s -- [-n NODE] [-u EDITOR] [-g WxH] [-H | -h] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS < editor.sh
 #   sh -s -- -x OUT COMMAND [ARG...] < editor.sh
 #
 # Run as root on the machine. ACCOUNT is the account, numbered 1000 or above,
@@ -18,11 +18,10 @@
 # ProjectVersion.txt names is looked for where the Hub installs editors, in
 # ~/Unity/Hub/Editor and the directory that the Hub's secondaryInstallPath.json
 # names, Hub 4's in unityhub/ of the configuration directory or Hub 3's in
-# UnityHub/. WxH is the desktop's size, 1920x1080 unless given. -r gives the
-# editor the configuration and cache directories of a remote desktop's
-# session, ~/.config/rdp-xfce and ~/.cache/rdp-xfce (nix/rdp-server/xfce.nix),
-# where a Unity started by remote desktop keeps its settings and licence, in
-# place of ~/.config and ~/.cache. -H starts Unity Hub on the desktop first,
+# UnityHub/. WxH is the desktop's size, 1920x1080 unless given. The editor
+# gets the account's ~/.config and ~/.cache, where Unity keeps its settings and
+# licence, at the machine and over the remote desktop alike
+# (nix/rdp-server/xfce.nix). -H starts Unity Hub on the desktop first,
 # when no Hub of the account runs, gives it 30 s, and stops it afterwards. -h
 # has the Hub open the project in place of the run, as its user opens it from
 # the Hub's list: the run starts `unityhub --projectPath PROJECT`, which must
@@ -164,7 +163,7 @@ trap 'exit 143' TERM
 
 usage()
 {
-    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-r] [-H | -h] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS' >&2
+    echo 'usage: editor.sh [-n NODE] [-u EDITOR] [-g WxH] [-H | -h] [-e NAME=VALUE]... [-a ARG]... [-c TITLE]... ACCOUNT PROJECT OUT SECONDS' >&2
     echo '       editor.sh -x OUT COMMAND [ARG...]' >&2
     exit 2
 }
@@ -205,7 +204,7 @@ if [ "${1:-}" = -x ]; then
         PATH="$PATH" $(cat "$env") "$@"
 fi
 
-node=/dev/dri/renderD128 editor='' size=1920x1080 remote='' hub='' opens='' environment='' rules='' arguments=''
+node=/dev/dri/renderD128 editor='' size=1920x1080 hub='' opens='' environment='' rules='' arguments=''
 while [ $# -gt 0 ]; do
     case $1 in
         -n | -u | -g | -e | -a | -c) [ $# -ge 2 ] || usage ;;
@@ -238,7 +237,6 @@ while [ $# -gt 0 ]; do
             rules="$rules<windowRule title=\"$title\"><action name=\"Close\"/></windowRule>"
             shift
             ;;
-        -r) remote=1 ;;
         -H) hub=1 ;;
         -h) opens=1 ;;
         --)
@@ -261,7 +259,6 @@ home=$(getent passwd "$account" | cut -d: -f6)
 [ -d "$project/ProjectSettings" ] || fail "$project is no Unity project: it has no ProjectSettings"
 project=$(cd "$project" && pwd)
 config=$home/.config cache=$home/.cache
-[ -z "$remote" ] || config=$home/.config/rdp-xfce cache=$home/.cache/rdp-xfce
 
 # The editor: the one named, or the project's version where the Hub put it.
 if [ -z "$editor" ]; then
