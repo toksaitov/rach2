@@ -112,7 +112,7 @@ The runs were on 20 December from 21:43 to 23:52 (UTC+6), two guests at once fro
 
 ## What is left after task 6676
 
-* The three stops are task 6665's kind and hold U23 and case 3's SSH probes on every kernel here. Task 6665's 9cde40758, which chooses a victim at once once no reclaim can reach the min mark with swap full, is not in these kernels.
+* The three stops are task 6665's kind and hold U23 and case 3's SSH probes on every kernel here. Task 6665's 9cde40758, which chooses a victim at once once no reclaim can reach the min mark with swap full, is not in these kernels; [runaway-stop.md](runaway-stop.md) gives what each stop was.
 * Case 2 kills nothing in this guest, as before.
 * Case 1 stops user space for up to 11 s with over 280 MiB free and no hold of the big lock over 0.61 s, which no record here explains.
 
