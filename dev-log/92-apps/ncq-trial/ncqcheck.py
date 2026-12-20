@@ -445,8 +445,8 @@ def do_soak(d, gib):
     os.makedirs(d, exist_ok=True)
     st = os.statvfs(d)
     free = st.f_bavail * st.f_frsize
-    if free < 2 * gib * (1 << 30) + (4 << 30):
-        say("fail: %s has %d MiB free; the soak needs twice its %d GiB and 4 GiB more"
+    if free < gib * (1 << 30) + (4 << 30):
+        say("fail: %s has %d MiB free; the soak needs its %d GiB and 4 GiB more"
             % (d, free >> 20, gib))
         return 1
     run = int.from_bytes(os.urandom(4), "little")
