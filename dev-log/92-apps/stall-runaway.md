@@ -127,6 +127,55 @@ Task 6667 divides each batch of reclaim between the file pages, the caches among
 * Case 2 killed nothing, as at 9a4e3922d, so the run reads FAIL on the machine. The slowest worker touched 16,285 pages in 5 s, against 8,461 to 11,705 at 9a4e3922d; ping's longest gap was 3.28 s.
 * Case 1 ran with the stand-ins of the section above. On the machine it passed: no kill, swap in use at most 1,360,860 kB, PSI some 3.2 s and full 0.3 s over 1812 s, no direct reclaim, the cycler swept 4 GiB 98,891 times, the tmpfs read back with 0 bad pages, and gcstorm found 0 wrong values in 2400 s. From outside it failed by ping's gap of 13.58 s and two probes. Three holds of the big lock, each sampled in `kirq_restore` outside reclaim, made the gaps of over 6 s: gcstorm 13.39 s to 1338.9 s of uptime, in `page_fault` (paging.c:3945), over the gap of 13.58 s and the probe that failed 1255.4 s into the case; python3.14 10.27 s to 620.2 s, in `fd_teardown` (syscall_fs.c:7802) < `sys_close`, over the gap of 10.31 s and the probe of 11.62 s; gcstorm 6.50 s to 1649.0 s, in `isr_leave`, over the gap of 6.57 s. These are holds of task 6668's kind, with no memory pressure. The other probe that failed began 1807.7 s in, as the loads ended: the logger missed its readings from 1878.2 to 1892.4 s of uptime while ping answered, the free count stood at 430 MB and pswpout stood still until the cycler's 4 GiB came back at 1892.4 s, and the holds of 16 ms or more in that time came to 3.48 s.
 
+## The head with queued commands
+
+Task 6669 ran the cases at a2435c3fb, the milestone head 2e44297c7 with task 6663's queued AHCI commands (a9dfe44b1) merged in, on 20 December from 16:50 (UTC+6); the kernel's SHA-256 is cf8352c4e375, and it and its kernel.debug are in /var/tmp/6669/kernel-a2435c3fb on the testing host. Task 6667's balance and task 6668's fix, f8b384c16 and 55264817f, reached the milestone branch after these runs and are not in this kernel. The guest is this record's, its disk's writes held to 60 MB/s by QEMU's throttling, as task 6665's guest holds them near the LENOVO's 58 MB/s: `WRITE_BPS=60000000 sh stall-runaway/ahci.sh up`. Reads are not held. The driver took `ahci: port 0: NCQ, 8 commands at once`. Cases 2 then 3 ran three times, each run a fresh boot, and case 1 once beside them with the stand-ins of "Case 1" above. A control of each ran with `WORDS=rach2.noncq`, one command at a time. In the two controls the rule's reader started late, since two calls of ahci.sh at once read each other's half-written copies (now written aside and renamed), so their uptimes come from its later readings and may be a few seconds off.
+
+Each column counts over the case's time: the SSH probes, those that failed, those over 3 s or failed, and the longest; ping's gaps over 1 s and the longest; bkl/long's holds of 16 ms or more and the longest. The rows at 9a4e3922d are task 6658's runs above, on the same guest with the disk not held.
+
+| Kernel, run | Case 2: kills | SSH | Ping | Holds |
+|---|---|---|---|---|
+| 9a4e3922d, 1 | none | 79, 2, 5, 33.87 s | 4, 8.74 s | 33, writeback 8.73 s |
+| 9a4e3922d, 2 | none | 80, 4, 6, 10.02 s | 1, 1.46 s | 36, memload 1.44 s |
+| 9a4e3922d, 3 | none | 81, 3, 5, 10.02 s | 0, 0.22 s | 20, sshd-session 0.10 s |
+| a2435c3fb, 1 | stall: the stall worker 2.6 s before the touches began; a worker of the load that makes progress at 215.1 s of uptime | 70, 7, 8, 10.14 s | 5, 1.52 s | 85, memload 1.29 s |
+| a2435c3fb, 2 | stall: the stall worker 1.2 s before the touches began | 58, 12, 14, 10.56 s | 1, 3.08 s | 45, gmain 2.99 s |
+| a2435c3fb, 3 | stall: the stall worker 89.8 s after the touches began | 99, 6, 8, 123.37 s | 3, 5.11 s | 120, memload 4.96 s |
+| a2435c3fb, `rach2.noncq` | none | 103, 4, 6, 158.64 s | 11, 7.96 s | 132, sleep 7.86 s |
+
+| Kernel, run | Case 3: each round's kill, s after it began | SSH | Ping | Holds |
+|---|---|---|---|---|
+| 9a4e3922d, 1 | no progress 72.7, out of memory 72.2, out of memory 72.7 | 38, 18, 21, 10.02 s | 0, 0.25 s | 13, memload 0.14 s |
+| 9a4e3922d, 2 | out of memory 69.1, out of memory 73.2, no progress 74.7 | 36, 18, 21, 10.02 s | 3, 2.38 s | 38, dhcpcd 2.07 s |
+| 9a4e3922d, 3 | no progress 71.8, out of memory 72.0, no progress 75.7 | 38, 18, 21, 10.02 s | 0, 0.21 s | 8, memload 0.04 s |
+| a2435c3fb, 1 | stall 42.6, 66.4, 36.6 | 35, 6, 9, 27.02 s | 2, 10.56 s | 35, kswapd0 10.46 s |
+| a2435c3fb, 2 | stall 34.6, 31.1, 33.1 | 26, 6, 9, 10.02 s | 0, 0.21 s | 3, memload 0.03 s |
+| a2435c3fb, 3 | stall 35.3, 36.1, 35.6 | 29, 6, 9, 10.02 s | 0, 0.25 s | 20, gmain 0.05 s |
+| a2435c3fb, `rach2.noncq` | out of memory 349.3, 348.4, 309.5 | 271, 261, 262, 12.13 s | 31, 11.04 s | 136, memload 10.96 s |
+
+* With queued commands every round of case 3 ended by the stall rule with 1.0 to 1.9 GiB swapped, the runaway alone killed; with one command at a time at the same rate each ran to the full 16.6 GB of swap, as on the LENOVO at 58 MB/s, whose rounds took 224.7 to 283.6 s. The rule's window says why: with queued commands it held about 125,000 pages sent out against 11,000 to 14,000 of the working set read back, a ratio of 9 to 11, under the 16 that `stall_progress` counts as progress, so the rule's 20 s ran out; with one command at a time 122,212 against 1,221, a ratio of 100, so its time started again at every reading. SSH failed through each round as "SSH through case 3's fill" describes (task 6667), 6 probes a case with the short rounds and 261 of 271 with the long ones.
+* Case 2 failed its verdict on every boot, with queued commands by a kill before the touches, after 89.8 s, or of the load that makes progress, and with one command at a time, as at 9a4e3922d, by no kill.
+* In run 1's case 2, from 195.8 to 208.1 s of uptime, the rule's window had 0 to 6 pages sent out while free frames sat under the min mark and every user page was refused at the reserve; ping answered and no hold passed 200 ms. Pages went out again from 209.1 s, and at 215.1 s the rule killed a worker of the load that makes progress. Task 6674 takes it.
+* kswapd0 held the big lock 10.46 s in run 1's case 3, from 303.54 to 314.00 s of uptime, in `shrink_inactive` (lru.c:811) under `lru_shrink`'s first call, on the file lists, from `kswapd_main`; all 309 of its samples in that reading are at one instruction, and its processor went up to 163 ms without a tick. Ping had no reply from 303.03 to 313.48 s. In run 2's case 2 gmain held it 2.99 s in a fault's direct reclaim in `take_tail` < `shrink_inactive`, while ping had no reply from 117.63 to 120.73 s. Task 6673 takes both, to be tried first on task 6668's fix.
+* In run 3's case 2 dhcpcd held the big lock 2.17 s from 180.32 s in a refused fault, 104 samples at `fault_oom`'s `arch_irq_enable` (paging.c:3839), and from 178.94 to 189.56 s ping had replies only at 182.0 and 187.1 s, while it and four holds sampled in `schedule` ran one after another: .gnome-keyring-, dhcpcd and memload, 0.48, 0.67 and 4.96 s in `reclaim_throttle`, and swapwrite 2.19 s in `req_done`. The first is task 6665's; the rest, with kueventd's 2.50 s in `wq_wait_event_idle` in run 1 just after kswapd0's hold, are task 6668's.
+* In the control's case 3 the runaway's exit held the big lock 10.96 s in `free_user_pages` < `mm_put` < `proc_exit_cleanup`, with 16.6 GB swapped, and the host's steal in it was 0.83 s (task 6665).
+* In every run each hold of 1 s or more on processor 0 had ticks 52 to 163 ms apart, where the tick is 4 ms, and under 1 ms of the host's steal but for the control's 10.96 s: the slow ticks of [Case 1's hold of 8 s](#case-1s-hold-of-8-s).
+
+Case 1 ran with gcstorm and the cold tmpfs, `trial.sh run -x rdp -c 1 -u -`, once with queued commands from 16:52 (UTC+6), while runs 1 to 3 of cases 2 and 3 ran on the host, and once with `rach2.noncq` from 17:41, with the control of cases 2 and 3 beside it for its first 4 minutes only.
+
+| Kernel, run | On the machine | SSH | Ping | Holds |
+|---|---|---|---|---|
+| 9a4e3922d | passed: swap at most 270,048 kB, PSI full 0.9 s, 100,710 sweeps of the cycler, gcstorm 0 wrong | 894, 1, 2, 10.03 s | 2, 8.19 s | 119, gcstorm 8.00 s |
+| a2435c3fb | passed: swap at most 280,188 kB, PSI full 0.6 s, 73,592 sweeps, gcstorm 0 wrong in 2400 s | 870, 1, 10, 24.08 s | 23, 9.12 s | 615, sleep 9.11 s |
+| a2435c3fb, `rach2.noncq` | passed: swap at most 266,000 kB, PSI full 0.9 s, 76,107 sweeps, gcstorm 0 wrong in 2400 s | 892, 2, 8, 11.41 s | 3, 11.79 s | 943, sleep 11.76 s |
+
+* Each long gap of ping came with a hold of the same length: with queued commands, sleep's 9.11 s in its exit (`rmap_remove` < `free_user_pages` < `mm_put` < `proc_exit_cleanup`) and a gap of 9.12 s, gcstorm's 8.60 s in `schedule` < `sys_rt_sigsuspend`, the stack of "Case 1" above, and a gap of 8.71 s; with one command at a time, sleep's 11.76 s sampled at a call's entry and a gap of 11.79 s, sh's 7.97 s in `spin_lock_irqsave` < `walk_check_ok` (vfs.c:1388) and a gap of 8.06 s. Other holds over 4 s with queued commands: gmain 4.87 s in `poll_fd`, sshd 4.51 s in `fork_copy_page`, and systemd 4.50 s in `kmalloc` under bpf's `prog_install` on processor 2, which had no tick for all of it.
+* With queued commands, 125 s after the case's end: `watchdog: BUG: soft lockup - CPU#0 stuck for 24s! [kueventd:5]`, its RIP in `kirq_restore` under `schedule` < `wq_wait_event_idle`. The control had none.
+* A hold's times are the kernel's count of processor cycles, and those of ping and SSH here come from the rule reader's tick count, which kept pace with the host's clock in every run. The two differ by an amount fixed through each boot, which the matched holds and gaps above measure: 1.3 s with queued commands and 9.0 s in the control, and under 0.6 s in the runs of cases 2 and 3.
+* One run of each, on a host shared differently, cannot say whether queued commands make the gaps more frequent. The holds on processor 0 and the soft lockup are of task 6668's kind. Three holds elsewhere, all with queued commands, had no tick in nearly all their time and under 0.1 ms of steal: systemd's 4.50 s and sh's 2.13 s on processor 2 and gcstorm's 2.05 s on processor 3, the host's pauses as the i686 section below reads them.
+
+The records are in /var/tmp/6669 on the testing host, a directory a run: c23-1, c23-2, c23-3 and c23-noncq for cases 2 and 3, c1 and c1-noncq for case 1, each with the run's files, `rule.log`, `serial.log` and `bkl-long.log`, and for case 1 `prep.log` and `after.log` with gcstorm's start and end.
+
 ## The head with queued commands, i686
 
 Task 6671 ran #6669's soak on i686, beside loop d's x86-64 runs: the milestone head 35d04cecd with task 6663's queued commands, a9dfe44b1, merged in, 2f216036d, the kernel's SHA-256 6c23a6705f72, on 20 December from 17:13 to 17:47 (UTC+6). Task 6667's balance reached the milestone branch after these runs and is not in this kernel.
