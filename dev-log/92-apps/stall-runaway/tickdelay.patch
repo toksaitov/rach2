@@ -1,0 +1,73 @@
+diff --git a/rach2/sys/arch/x86/isr.c b/rach2/sys/arch/x86/isr.c
+index 54153c816..d016cfc3b 100644
+--- a/rach2/sys/arch/x86/isr.c
++++ b/rach2/sys/arch/x86/isr.c
+@@ -31,6 +31,11 @@
+ #include "../../watchdog.h"
+ #include "debugreg.h"
+ #include "leave.h"
++
++/* TEST 6668: tickdelay.patch, set through bkl/long (smp.c). */
++extern volatile uint32_t dbg_tick_delay_us;
++extern volatile int64_t dbg_tick_delay_end;
++int64_t rtc_monotonic_ns(void);
+ #if defined(__x86_64__)
+ #include "../x86_64/sysnr.h"
+ #else
+@@ -1389,6 +1394,12 @@ void _irq_router(isr_params_t *params)
+         return;
+     }
+     if (params->vector == IRQ_VECTOR(0) && (timer_kind & APIC_HR_TICK) != 0) {
++        if (arch_cpu_id() == 0 && dbg_tick_delay_us != 0 && rtc_monotonic_ns() < dbg_tick_delay_end) {
++            int64_t until = rtc_monotonic_ns() + (int64_t)dbg_tick_delay_us * 1000;
++
++            while (rtc_monotonic_ns() < until) {
++            }
++        }
+         bkl_tick_hold((uintptr_t)FRAME_PC(params), fp);
+         if (!FRAME_USER(params) && FRAME_PC(params) != (unsigned long)arch_idle_resume) {
+             bkl_profile_sample((uintptr_t)FRAME_PC(params), fp);
+diff --git a/rach2/sys/proc/smp.c b/rach2/sys/proc/smp.c
+index aec0ba7f0..7e51b6e27 100644
+--- a/rach2/sys/proc/smp.c
++++ b/rach2/sys/proc/smp.c
+@@ -1963,12 +1963,37 @@ int32_t smp_long_show(void *data, char *buf, uint32_t cap)
+ 
+ /** Empty the long-hold ring; `len`. A hold already under way can be
+  * sampled anew. The caller holds the big lock. */
++/* TEST 6668: while the monotonic clock is under dbg_tick_delay_end,
++ * processor 0's tick waits dbg_tick_delay_us in its handler (isr.c). A
++ * write of "d US SECONDS" to bkl/long sets them. */
++volatile uint32_t dbg_tick_delay_us;
++volatile int64_t dbg_tick_delay_end;
++
+ int32_t smp_long_store(void *data, const char __user *buf, uint32_t len)
+ {
+-    uint32_t flags = kirq_save();
++    uint32_t flags;
++    char line[32];
+ 
+     (void)data;
+-    (void)buf;
++    if (len > 2 && len < sizeof line && copy_from_user(line, buf, len) == 0 && line[0] == 'd' &&
++        line[1] == ' ') {
++        uint32_t us = 0, secs = 0, i = 2;
++
++        while (i < len && line[i] >= '0' && line[i] <= '9') {
++            us = us * 10u + (uint32_t)(line[i++] - '0');
++        }
++        while (i < len && line[i] == ' ') {
++            i++;
++        }
++        while (i < len && line[i] >= '0' && line[i] <= '9') {
++            secs = secs * 10u + (uint32_t)(line[i++] - '0');
++        }
++        dbg_tick_delay_end = rtc_monotonic_ns() + (int64_t)secs * 1000000000;
++        dbg_tick_delay_us = us;
++        klog(KLOG_INFO, "bkl", "test: processor 0's tick waits %u us for %u s", us, secs);
++        return (int32_t)len;
++    }
++    flags = kirq_save();
+     bkl_long_head = bkl_long_count = 0;
+     k_memset(bkl_long_valid, 0, sizeof(bkl_long_valid));
+     k_memset(bkl_long_prof, 0, sizeof(bkl_long_prof));
