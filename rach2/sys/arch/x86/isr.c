@@ -1310,6 +1310,9 @@ static void message_enter(uint32_t vector, int timer)
  * to post the signals of the POSIX timers it expires (`timer_hr_pass`).
  * Every tick runs the lockup detectors' part (`watchdog_tick`) first, since
  * a processor locked up with interrupts off may hold the big lock for good.
+ * The third timer interrupt in a row whose handlers ran past the timer's
+ * next expiry holds the timer off before it returns (`apic_hr_leave`), so
+ * that the code it interrupted runs before the next.
  *
  * An interrupt that ended a halt, which it knows by the frame's address,
  * marks the idle task awake (`sched_idle_awake`) and resumes with interrupts
@@ -1433,6 +1436,9 @@ void _irq_router(isr_params_t *params)
         if (params->vector != IRQ_VECTOR(0)) {
             lapic_eoi((uint32_t)params->vector, eoi_word_set);
         }
+        if (timer) {
+            apic_hr_leave(params->vector);
+        }
         irq_leave_chain(cpu);
         return;
     }
@@ -1444,6 +1450,9 @@ void _irq_router(isr_params_t *params)
     reset_master_pic();
 
     irq_dispatch(params, timer_kind);
+    if (timer) {
+        apic_hr_leave(params->vector);
+    }
     irq_leave_chain(cpu);
 }
 

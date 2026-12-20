@@ -58,6 +58,13 @@ struct hr_state {
     uint32_t hold;      /* the passes under way (`timer_wake_hold`): while
                          * nonzero, a time asked for only lowers `held` */
     int64_t held;       /* the earliest time asked for while held, 0 for none */
+    int64_t entered;    /* with `oneshot`, when the timer's interrupt under
+                         * way came (`apic_hr_entry`), 0 outside one */
+    uint32_t late;      /* the timer's interrupts in a row that ended past
+                         * the next expiry (`apic_hr_leave`) */
+    int64_t late_from;  /* when the first of them came */
+    int64_t hold_off;   /* the time before which the device does not fire,
+                         * after HR_LATE_TRIES of them, or 0 */
 };
 
 /* The time before a tick's time at which an interrupt still counts as the
@@ -69,6 +76,12 @@ struct hr_state {
  * them, as after a virtual machine stood still, its tick starts again a
  * common tick edge. */
 #define HR_BEHIND_MAX (TICK_HZ * 4u)
+
+/* The timer's interrupts in a row that end past the next expiry before
+ * the device is held off, and the longest hold-off (`apic_hr_leave`):
+ * Linux's tries and bound for its hrtimer interrupt. */
+#define HR_LATE_TRIES      3u
+#define HR_HOLD_OFF_MAX_NS 100000000
 
 static struct hr_state hr_cpu[NR_CPUS];
 /* The vector of the timer's interrupts between ticks, 0 until
@@ -281,13 +294,28 @@ static uint64_t hr_counts(int64_t delta, uint32_t rate)
     return ticks * rate + refclock_scale((uint32_t)rem, rate, TICK_NS) + 1u;
 }
 
+/** The time the device is to fire next: the earlier of the tick, while it
+ * runs, and the time asked, but not before `hold_off`; 0 for none. */
+static int64_t hr_expiry(const struct hr_state *c)
+{
+    int64_t at = c->idle ? 0 : c->tick;
+
+    if (c->want != 0 && (at == 0 || c->want < at)) {
+        at = c->want;
+    }
+    if (at != 0 && at < c->hold_off) {
+        at = c->hold_off;
+    }
+    return at;
+}
+
 /** Program the earlier event once, keeping the LVT until its vector changes.
  * The caller has interrupts off; a zero idle expiry stops the device.
  * Idle callbacks retain requests until final preparation (`idle_commit`)
  * or selection of a non-idle thread. The hardware cache is kept meanwhile. */
 static void hr_program(struct hr_state *c, int64_t now, int idle_commit)
 {
-    int64_t at = c->idle ? 0 : c->tick, delta;
+    int64_t at = hr_expiry(c), delta;
     uint8_t vector = APIC_TIMER_VECTOR;
     uint32_t counts, rate;
     uint64_t span;
@@ -296,9 +324,6 @@ static void hr_program(struct hr_state *c, int64_t now, int idle_commit)
     if (!idle_commit &&
         (c->idle || (cpu->current != NULL && cpu->current == cpu->idle && cpu->idle_wait))) {
         return;
-    }
-    if (c->want != 0 && (at == 0 || c->want < at)) {
-        at = c->want;
     }
     if (at == 0) {
         if (c->programmed == 0) {
@@ -527,6 +552,8 @@ int apic_hr_entry(uint32_t vector)
     programmed = c->programmed;
     c->programmed = 0;
     now = rtc_monotonic_ns();
+    c->entered = now;
+    c->hold_off = 0;
     if (!c->idle && (now >= c->tick || (programmed == c->tick && now + HR_SLACK_NS >= c->tick))) {
         c->due = c->tick;
         hr_forward(c, now);
@@ -546,6 +573,54 @@ int apic_hr_entry(uint32_t vector)
         result |= APIC_HR_EVENT;
     }
     return result;
+}
+
+/**
+ * End a timer interrupt on this processor, after its handlers and before
+ * the return. One that ends past the device's next expiry raises the next
+ * at once, at the instruction it interrupted; at the third such in a row,
+ * hold the device off for as long as the three took, at most
+ * HR_HOLD_OFF_MAX_NS, so that the interrupted code runs before the next.
+ * Otherwise ticks slower than their period, as they are while the host
+ * takes the processor away again and again, follow each other with nothing
+ * between them: code that holds the big lock where it turns interrupts on,
+ * as a switch's tail does, never moves on, and every other processor waits
+ * for the lock. Linux's hrtimer_interrupt runs its expired timers again
+ * twice when it finds the next expiry passed, and then holds its device off
+ * in the same way (kernel/time/hrtimer.c:1891-1937, 6.12.115); new times
+ * asked do not program the device earlier meanwhile (hrtimer.c:686). The
+ * hold-off lasts until the next timer interrupt or a stop of the tick for
+ * an idle wait. Interrupts are off.
+ */
+void apic_hr_leave(uint32_t vector)
+{
+    struct hr_state *c;
+    int64_t now, entered, took;
+
+    if (hr_vector == 0 || vector != APIC_TIMER_VECTOR) {
+        return;
+    }
+    c = &hr_cpu[arch_cpu_id()];
+    entered = c->entered;
+    if (!c->oneshot || entered == 0) {
+        return;
+    }
+    c->entered = 0;
+    now = rtc_monotonic_ns();
+    if (c->idle || c->programmed <= 0 || c->programmed > now) {
+        c->late = 0;
+        return;
+    }
+    if (c->late++ == 0) {
+        c->late_from = entered;
+    }
+    if (c->late < HR_LATE_TRIES) {
+        return;
+    }
+    c->late = 0;
+    took = now - c->late_from;
+    c->hold_off = now + (took < HR_HOLD_OFF_MAX_NS ? took : HR_HOLD_OFF_MAX_NS);
+    hr_program(c, now, 0);
 }
 
 /** Return the current scheduler period in kernel tick units. */
@@ -587,6 +662,8 @@ int timer_idle_enter(void)
     }
     now = c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c);
     c->idle = 1;
+    c->late = 0;
+    c->hold_off = 0;
     timer_wake_release();
     hr_program(c, now, 1);
     return 1;
@@ -613,13 +690,10 @@ void timer_idle_exit(void)
 int timer_idle_pending(void)
 {
     struct hr_state *c = &hr_cpu[arch_cpu_id()];
-    int64_t at = c->idle ? 0 : c->tick;
+    int64_t at = hr_expiry(c);
 
     if (!c->oneshot) {
         return 0;
-    }
-    if (c->want != 0 && (at == 0 || c->want < at)) {
-        at = c->want;
     }
     return c->programmed != at || (at != 0 && c->lvt != APIC_TIMER_VECTOR);
 }

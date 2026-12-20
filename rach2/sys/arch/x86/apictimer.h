@@ -56,6 +56,12 @@ void apic_hr_init(uint32_t counts);
  * Interrupts are off, before the router takes the big lock. */
 int apic_hr_entry(uint32_t vector);
 
+/** End a timer interrupt of `vector` after its handlers, before the
+ * return: at the third in a row that ends past the next expiry, hold the
+ * timer off for as long as the three took, at most 100 ms, so that the code
+ * they interrupted runs before the next. Interrupts are off. */
+void apic_hr_leave(uint32_t vector);
+
 /** Serve the event part of a local timer interrupt, with interrupts off
  * inside the router's IRQ context and without the big lock. */
 void apic_hr_interrupt(isr_params_t *params);
