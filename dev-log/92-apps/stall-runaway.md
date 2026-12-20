@@ -227,3 +227,52 @@ From a worktree on the testing host, after `make ARCH=i686 rach2 os-real-image`,
     sh dev-log/92-apps/stall-runaway/i686.sh down build/tmp/6671/c23
 
 `loads DIR c1` adds case 1's stand-ins, and `run DIR OUT -x rdp -c 1 -u - -l 448,896` runs case 1. HOST_S and CLOCK_US are OUT/clock.txt's host time and the guest's uptime then, in microseconds, which stands for bkl/long's clock within a second.
+
+## Task 6673's holds in the walk of the lists
+
+Task 6669's runs had two long holds of the big lock in `shrink_inactive`: kswapd0's 10.46 s in run 1's case 3 and gmain's 2.99 s in run 2's case 2 ("The head with queued commands"); at 748de035d kswapd0 had held it 4.75 s there ("At the head").
+
+* All three are task 6668's slow ticks ([Case 1's hold of 8 s](#case-1s-hold-of-8-s)), not a long walk. The 309 samples of kswapd0's 10.46 s are at one instruction, 0xffffffff8024d837 in a2435c3fb's kernel: the `mov` that follows `filemap_reclaim`'s return and the test of its answer (lru.c:806-811), with interrupts on. Its processor's ticks were up to 163 ms apart and the host's steal was 191 us. A walk that ran would be sampled in many places; this one ran no instruction between ticks for 10 s, each tick lasting past the next expiry. The 4.75 s at 748de035d, whose kernel built again gives the recorded SHA-256 051b1a3d1f23, was sampled at one load in `mem_frame_protected` (pressure.c:790) under `shrink_inactive` (lru.c:789), where 33 of that reading's samples are, with ticks up to 84 ms apart and 17 us of steal. gmain's 2.99 s was sampled at `kirq_restore`'s interrupt enable (kirq.c:45) in `take_tail` (lru.c:544), as case 1's 8 s hold was, with ticks up to 79 ms apart and 136 us of steal.
+* The walk let the lock go every four pages it tried (`batch_flush`), and a page it passed over or kept as referenced counted against its budget alone. Now kswapd's scans of both lists let the lock go and give way every 32 pages they look at, tried or not, as Linux's `shrink_folio_list` and `shrink_active_list` call `cond_resched` at each folio, and a page fault's or a system call's scan, which may not switch there, gives a processor that has claimed the lock its turn then (`scan_break`, lru.c). The runs below were of the task's commits before the rebase: bc1b4d516 has kswapd's break, and f5204b9aa adds the fault's.
+
+Each run was a fresh boot of this record's guest with its disk's writes held to 60 MB/s, `WRITE_BPS=60000000 sh stall-runaway/ahci.sh up`, on 20 December. f6b0af342 is the milestone head 71410dd45 with task 6663's queued commands and task 6669's ahci.sh merged in, with task 6668's fix and before the change, the kernel's SHA-256 8c68978b4023, from 17:13 (UTC+6); fae47afc2 is it with bc1b4d516, SHA-256 cfcd4700086b, from 19:12, and its run 2 was stopped before its end, when the loop moved to the owner's apps; f5204b9aa is the milestone head c342dc620 with the task, SHA-256 9eb9a1c7f562, from 21:45. Task 6663 has not reached the milestone branch, so f5204b9aa's disk takes one command at a time.
+
+The columns count over the case's time: ping's replies, its gaps over 1 s and the longest; bkl/long's holds of 16 ms or more, by its samples' ages, those in `lru.c`, and the longest of those with its longest stretch without a tick; and of those in `lru.c`, the ones whose ticks came at least every 8 ms, two of the tick's periods, so that the processor ran through them, with the longest.
+
+| Kernel, run | Case | Ping | Holds | In lru.c, the longest | Ticks every 8 ms, the longest |
+|---|---|---|---|---|---|
+| f6b0af342, 1 | 2 | 1741, 0, 0.49 s | 195 | 41, kswapd0 166.6 ms, all of it without a tick | 4, kswapd0 40.1 ms |
+| f6b0af342, 1 | 3 | 5763, 1, 2.28 s | 1059 | 379, kswapd0 970.9 ms, 493.2 ms without a tick | 22, kswapd0 36.0 ms |
+| f6b0af342, 2 | 3 | 5229, 0, 0.79 s | 460 | 190, dbus-broker 164.4 ms, 84.7 ms | 15, dbus-broker 29.3 ms |
+| fae47afc2, 1 | 2 | 1627, 0, 0.45 s | 77 | 25, kswapd0 155.7 ms, 69.0 ms | 0 |
+| fae47afc2, 1 | 3 | 4836, 0, 0.74 s | 291 | 126, systemd-timesyncd 161.6 ms, 82.6 ms | 4, sshd-auth 29.8 ms |
+| f5204b9aa, 1 | 2 | 1732, 0, 0.49 s | 53 | 14, kswapd0 65.9 ms, 25.2 ms | 1, kswapd0 26.1 ms |
+| f5204b9aa, 1 | 3 | 4563, 0, 0.45 s | 132 | 36, kswapd0 145.9 ms, 60.7 ms | 2, memload 18.3 ms |
+| f5204b9aa, 2 | 3 | 4925, 0, 0.88 s | 237 | 68, sshd-session 328.9 ms, 81.9 ms | 7, python3.14 33.0 ms |
+| f5204b9aa, 3 | 3 | 5150, 4, 1.59 s | 360 | 112, kswapd0 134.7 ms, 70.8 ms | 8, memload 29.8 ms |
+
+The kernel's own count, `/sys/kernel/debug/mem_lock` read after each run, gives reclaim's longest hold of the lock by the clock, with its processor's time in interrupt handlers and its longest stretch without a tick, and its longest by the processor's cycles counted from the hold's first reclaim site, less its spins for spinlocks (`hold_run`, smp.c), with the hold's first and last sites, and the holds whose count reached 16 ms. It covers the whole boot, and every source of reclaim, not the lists alone. f6b0af342's run 1 did not read it.
+
+| Kernel, run | Longest hold by the clock, its time in interrupt handlers, its longest stretch without a tick | Longest by cycles, in a hold of, from and to | Holds of 16 ms or more by cycles |
+|---|---|---|---|
+| f6b0af342, 2 | 279.7, 184.7, 144.0 ms | 18.7 ms in 166.9 ms, lru to lru | 9 |
+| fae47afc2, 1 | 247.0, 245.1, 175.7 ms | 21.7 ms in 235.6 ms, lru to lru | 5 |
+| f5204b9aa, 1 | 199.9, 166.1, 60.7 ms | 18.3 ms in 22.6 ms, lru to kswapd | 3 |
+| f5204b9aa, 2 | 449.2, 210.8, 165.9 ms | 41.7 ms in 449.2 ms, lru to direct | 18 |
+| f5204b9aa, 3 | 601.8, 383.3, 220.0 ms | 50.8 ms in 601.8 ms, direct to lru | 8 |
+
+* No hold of seconds in the walk came back. The longest hold in `lru.c` at f5204b9aa was 328.9 ms, 81.9 ms of it without a tick, against 970.9 ms before the change. Reclaim's longest holds by the clock, 199.9 to 601.8 ms, spent 166.1 to 383.3 ms of it in interrupt handlers, task 6668's slow ticks, and ran by the cycles at most 50.8 ms.
+* No ping gap over 1 s came from a hold. At f5204b9aa run 3 had four gaps of 1.05 to 1.59 s, the last beginning 7 ms before the case's end, and no hold of 16 ms or more fell in any of them; runs 1 and 2 and fae47afc2 had none. The one gap at f6b0af342, 2.28 s 203.3 s into run 1's case 3, holds kswapd0's 970.9 ms, which ended at the interrupt enable after `swap_lock` in `reclaim_settle` (swap.c:932), outside the walk, and no other hold over 90 ms.
+* The task's mark, no hold of 16 ms or more in `lru.c`, is not met in this guest on this host, as task 6668's mark was not. Of the 230 such holds at f5204b9aa, 212 had a stretch of 8.6 to 89.5 ms without a tick, where the tick is 4 ms: the host's pauses, which no change in the kernel shortens. The 18 whose ticks came were 16.8 to 33.0 ms, 12 of them in direct reclaim, each sampled in one page's work: `rmap_referenced`, `reclaim_page`, `mem_frame_protected`, `put_back` or the flush's settle of its swap pages. By the cycles, reclaim's longest holds at f5204b9aa ran 18.3, 41.7 and 50.8 ms, the last two in direct reclaim, where they began or ended outside the lists; f6b0af342 and fae47afc2 had 18.7 and 21.7 ms. f5204b9aa also differs from those by the milestone's changes since 71410dd45 and by one command at a time, and one run of each on a shared host cannot say which made the difference. The counter counts the core's cycles and the kernel divides them by the TSC's 4,192 MHz, so the counts read high while this host's Ryzen 9 7950X3D boosts its cores above that.
+* Case 3's runaway was killed alone in every round at f5204b9aa, 297.8 to 355.0 s in. SSH answered through case 3 there, unlike the runs before it: 364 probes in run 1 with 58 over 3 s or failed, 379 in run 2 with 47, 435 in run 3 with 19, against 121 of 125 and 218 of 232 at f6b0af342. The same differences stand between these kernels, so the runs do not say which made SSH answer.
+
+The records are in /var/tmp/6673 on the testing host: c23-1 and c3-2 for f6b0af342, fix/c23-1 for fae47afc2, head/c23-1, head/c3-2 and head/c3-3 for f5204b9aa, each with the run's files, `counts.txt` from count.sh, `mem_lock.txt` but for f6b0af342's run 1, `rule.log` and `serial.log`; and the kernels with their symbols in kernel-f6b0af342, kernel-fae47afc2 and kernel-f5204b9aa.
+
+### Use
+
+[`stall-runaway/soak.sh`](stall-runaway/soak.sh) runs these boots one after another from a worktree on the testing host, after `make ARCH=x86_64 rach2 nix-init`, `memaccept-trial/dryrun.sh build` and `ahci.sh disk`:
+
+    V=/var/tmp/6673/head sh dev-log/92-apps/stall-runaway/soak.sh c23-1:2,3 c3-2:3 c3-3:3
+    sh dev-log/92-apps/stall-runaway/count.sh /var/tmp/6673/head/c23-1 build/x86_64/rach2/kernel.debug HOST_S CLOCK_US
+
+HOST_S and CLOCK_US are the run's clock.txt's host time and the guest's uptime then, in microseconds.
