@@ -302,6 +302,10 @@ static void parts_check(void)
     if (WIFSIGNALED(status)) {
         signal(WTERMSIG(status), SIG_DFL);
         raise(WTERMSIG(status));
+        /* A kernel may take a signal sent to itself only at its next call. */
+        for (;;) {
+            pause();
+        }
     }
     exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
