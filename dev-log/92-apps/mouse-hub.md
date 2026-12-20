@@ -25,11 +25,61 @@ Neither difference explains a port that reads not connected: the hub saw the mou
 
 `mouse-hub/camload.c` is the load that runs the same on Rach2 and on Linux: the camera at the same format and rate, every USB event device held open and read, so that Linux polls the keyboard and the mouse as Rach2 does, and a file of 3 GiB written, synced and removed again and again. `mouse-hub/camrun.sh` runs it on Rach2 over Tailscale or on p5's Debian from the Mac. On Debian it also sets each USB device's `power/control` to `on` for the run, records with usbmon every transfer but the camera's isochronous ones, and reads the controller's slot and endpoint contexts from debugfs, which gives Linux's Interval and Max ESIT Payload for each endpoint beside Rach2's. With `STOP=1` a run ends 20 s after the first device leaves its hub port.
 
-* Rach2, one session: the release, then the comparison kernel (task/6621-ab, 5d7f5330dd25), then the thread's kernel (task/6638-kusbd, eed1b540f, 521e82a31344), one run of the stall load on each through `xhci-thread/measure.sh`; then on the thread's kernel camload for up to 20 minutes, stopped 20 s after a drop.
-* Debian, from the Mac: camload for 20 minutes, under the same rule.
+On Rach2, `xhci-thread/measure.sh` and `camrun.sh` copy the kernel's USB and hub lines into `usb.txt` as they come, since in part 1 the release's lines of reclaim overran the kernel's ring before its run ended. Both find a program that holds the camera in `/proc`, since the installed root has no `fuser` and part 1's check passed without reading anything. `mouse-hub/qcheck.sh` boots a kernel under KVM with the step's loads, a keyboard and a mouse behind a hub, and uvcredir's camera, and keeps the guest's console.
+
+* Part 1, Rach2, one session: the release, then the comparison kernel (task/6621-ab, 5d7f5330dd25), then the thread's kernel (task/6638-kusbd, eed1b540f, 521e82a31344), one run of the stall load on each through `xhci-thread/measure.sh`; then on the thread's kernel camload for up to 20 minutes, stopped 20 s after a drop.
+* Part 2, Debian, from the Mac: camload for 20 minutes, under the same rule.
 
 ## Checks off the Lenovo
 
 * On the testing host, under KVM, the thread's kernel 521e82a31344 booted with a keyboard and a mouse behind a full-speed hub and `tests/fixtures/uvcredir`'s camera, and powered off by itself. camload held the camera at MJPG 1280x720 and 1/30 s and took 602 frames in 20 s with none skipped and a longest gap of 40.8 ms; both input devices came. The fixture has no exposure control, so the fallback ran too and was refused with EINVAL, as it should be.
 * The stall load that `build.sh` builds ran whole on the same kernel and machine with 2 GiB of memory and a 2 GiB ext2 disk: `camera fixed: format MJPG 1280x720 (0), interval 1/30 s (0)`, 301 frames in the 10 s baseline, 22,204 while it wrote its files and 1,801 in the 60 s hold, 7 frames dropped in all, and status 0.
 * Debian 13's kernel 6.12.115, the Lenovo's, in a guest with the same hub and devices and `vivid`'s camera: camrun.sh's Debian half ran 40 s through, took 1,205 frames, recorded the mouse's interrupt transfer submitted when camload opened it and taken back when it closed it, and put each `power/control` back to `auto`. vivid has no MJPG, so camload said NOT HELD there, as it should.
+
+## Part 1 on the LENOVO
+
+Under the manager's go of 05:31, on December 20 from 05:52 to 06:54 UTC+6. `build.sh` gave the SHA-256 the handover named: the stall load 0d5fea3759d4, camload fc2f0552973f, kusbd.kernel 521e82a31344 and ab.kernel 5d7f5330dd25. Each trial kernel booted once from the candidate slot through a block with the release's line, from the installed release, whose kernel, b3f35e973a60, stayed in the fallback slot, and answered SSH within 40 s of its reboot. `/proc/usb` listed the keyboard (2.1), the mouse (2.2) and the camera (6) at both boots, and kusbd ran on the thread's kernel alone. Every run took `camera fixed: format MJPG 1280x720 (0), interval 1/30 s (0), exposure dynamic framerate off (0)`, and every baseline ran at 30 frames a second.
+
+### The camera
+
+| | Release | Comparison | Thread's kernel |
+| --- | ---: | ---: | ---: |
+| Kernel | b3f35e973a60 | 5d7f5330dd25 | 521e82a31344 |
+| Camera, baseline of 10 s: frames, longest gap, dropped | 288, 36.3 ms, 0 | 299, 36.7 ms, 0 | 299, 36.4 ms, 0 |
+| Start, the files written and the workers started, s | 333 | 818 | 466 |
+| Camera, start: frames, longest gap, dropped | 6,486, 2.98 s, 2,214 | 21,022, 3.02 s, 2,215 | 8,592, 4.42 s, 3,322 |
+| Camera, hold of 60 s: frames, longest gap, dropped | 1,624, 570.4 ms, 166 | 1,790, 177.9 ms, 5 | 1,771, 201.7 ms, 10 |
+| memory.high of the load's group | kept | set to `max` 821 s into the load | set to `max` 471 s into the load |
+| Frames in error | 0 | 0 | 0 |
+
+* While the load wrote its files and started its workers, the thread's kernel dropped 3,322 frames against the release's 2,214 and the comparison's 2,215, and its longest gap was 4.42 s against 2.98 and 3.02 s. The files took about the first 300 s of the phase on each kernel; the rest of the trial kernels' phases was the throttle below, while no file was written, and the comparison's phase was the longer. #6621's trials had the same order: 3,210, 4,189 and 2,989 frames dropped against the release's 2,148.
+* camload on the thread's kernel ran 984.8 s and wrote 36,757 MiB: 14,117 frames taken and 9,276 skipped, 40%, with a longest gap of 8.13 s. No other kernel ran camload in part 1.
+* In the hold, kusbd waited up to 169.2 ms for the big lock (`usb/pump`'s `wait_max_us`), and its pass came up to 170.2 ms after its interrupt (`delay_max_us`). The camera's stream keeps 8 isochronous transfers of up to 32 packets in flight (`USB_ISO_IN_FLIGHT` and `USB_ISO_MAX_PACKETS`, `rach2/sys/usb/hcd.h`) and gives a transfer back to the controller only in the USB core's step, which kusbd runs under the big lock. A wait longer than those transfers last leaves the controller no buffer for the camera's packets. That is the lead; the camera endpoint's counts of missed service were not read.
+* All 32 holds of the big lock in `bkl/long` at the end of the thread's run were the writeback thread's, 16 to 95 ms old when sampled: the file cache's drop of a written range (`fc_drop_range`, `fc_walk`, from `filecache_changed` under `dshare_sync`'s writes of a mapped file) and the buffer cache's sync passes (`sync_passes`, `write_run`, from `bcache_writeback`). [#6626](writeback-holds.md) shortened both on the milestone branch at 02:26, in 8b32e9f86, ee50bf3f5, a87ba72eb and 9ef4768b6, after both trial kernels were cut; neither has them.
+
+### memory.high
+
+* On both trial kernels the program in the load's memory.high group did not get below the limit. It held its two files mapped, RssFile 1,201,428 kB, unchanged over 30 s, while its heap grew by 150 kB/s on the comparison and 380 kB/s on the thread's kernel, which would have filled its 883 MiB in 75 and 33 minutes more. The group's high events rose by 11 and 25 a second, and on the comparison the memory pressure's `full` average stood at 93%. The release's group passed its limit with one event.
+* memory.high was set to `max` by hand, and each hold began within 10 s. So both trial kernels' holds ran without the group's limit; they compare with each other and not with the release's.
+* The milestone has had 3d702f5d1 since 00:56, which records the pages fault-around maps in the reverse map so that memory.high can take its group. Neither trial kernel has it.
+
+### The mouse
+
+* The comparison kept the mouse through its run, with no connection change on the hub. The keyboard had 176 split errors and the mouse 13 and one transaction error, each recovered.
+* On the thread's kernel the hub reported the mouse's port not connected (0x100) at 205.4 s of uptime, while the load wrote its files, and connected again (0x301) at 206.7 s; the mouse was enumerated again at 207.1 s. Its one split error before the drop was at 128.1 s, 77.3 s before it.
+* Under camload on the same boot the mouse left again at 1796.2 s, 949 s into the run: 0x100, then 0x301 at 1797.4 s, enumerated at 1797.7 s, and camload saw its event device come back 2.1 s after it went. Its last split error was at 1741.4 s, 54.7 s before the drop. In camload's run the keyboard had 1,031 split errors and the mouse 82 and one transaction error.
+* The release's lines of reclaim overran its kernel's ring before its run ended, so its record of the run is MAC's netconsole log alone, which is not read here.
+* Of the six drops with a log, five came 54.4 to 55.4 s after the mouse's last split error, and one 77.3 s after.
+
+### Afterwards
+
+The release is back in both slots, b3f35e973a60, read back after `bootctl commit` and `bootctl fallback`, with the menu emptied first and the root image as it was; `rach2-generation status` named the boot's generation healthy before the commit. `/data/trial/6638` is removed. The backlight was set to its lowest after each boot; no Weston ran on this root, and nothing played sound. No session of the owner's appeared.
+
+## The milestone's kernel in QEMU
+
+The milestone branch at 0f163d117 has the thread, #6626's writeback fixes and 3d702f5d1. `build.sh` builds its kernel as head.kernel, SHA-256 fe667a8ede92, 4,843,440 bytes. `qcheck.sh` ran it whole: the stall load ended with status 0 and no frame dropped, 303, 72 and 1,804 frames in its baseline, start and hold; camload took 602 frames in 20 s with none skipped and a longest gap of 36.4 ms; and the guest powered off.
+
+## What is left
+
+* Part 2, Debian under camload.
+* Part 3: the milestone's kernel on the LENOVO, under the stall load and camload, against the release under camload. If the thread still loses more frames than the release there, its fix is to give the camera's transfers back to the controller without the big lock.
