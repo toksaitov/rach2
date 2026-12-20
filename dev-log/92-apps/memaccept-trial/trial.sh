@@ -7,8 +7,9 @@
 #   qemu      boot the trial kernel in QEMU, os-real's image, and run case 5
 #   stage     check for no session of the owner's, the release's kernel in
 #             both slots and room on /data; save the release's kernel, write
-#             the 16 GiB swap file of zeros, copy the trial kernel, and arm one
-#             boot of it with a block that keeps this boot's line
+#             the 16 GiB swap file of zeros unless a partition is labelled
+#             swap, copy the trial kernel, and arm one boot of it with a block
+#             that keeps this boot's line
 #   reboot    reboot and wait up to 10 minutes for ssh
 #   show      the running kernel, its line, its sessions and slots, swap and
 #             mem_lock; the backlight and the volume to their lowest
@@ -108,19 +109,26 @@ stage)
     want=$(sha256sum "$K" | cut -c 1-64)
     echo "trial: $(L "$B \$b status" | awk '$1 == "candidate:"'); trial kernel $(wc -c < "$K") bytes"
     # The swap file, written in GiB with a look for the owner between, and
-    # taken up again where an earlier stage stopped.
+    # taken up again where an earlier stage stopped; none when the disk has
+    # a partition labelled swap, which settings.sh then takes.
+    area=$(L "blkid -L swap 2> /dev/null")
+    gib=$SWAP_GIB
+    [ -z "$area" ] || {
+        gib=0
+        echo "trial: swap is $area, labelled swap, so no swap file is written"
+    }
     size=$(L "stat -c %s $D/swapfile 2> /dev/null || echo 0") || fail "the machine did not answer"
     free=$(L "df -Pk /data | awk 'NR == 2 { print \$4 }'") || fail "the machine did not answer"
-    need=$(((SWAP_GIB * 1048576 - size / 1024) + 8 * 1048576))
+    need=$((gib ? (gib * 1048576 - size / 1024) + 8 * 1048576 : 8 * 1048576))
     [ "$free" -ge "$need" ] || fail "/data has $free KiB free; the swap file and the cases' files need $need"
     i=$((size / 1073741824))
-    while [ $i -lt $SWAP_GIB ]; do
+    while [ $i -lt $gib ]; do
         owner
         L "dd if=/dev/zero of=$D/swapfile bs=1M count=1024 seek=$((i * 1024)) conv=notrunc 2> /dev/null" ||
             fail "the swap file's GiB $i was not written"
         i=$((i + 1))
     done
-    L "chmod 600 $D/swapfile && sync && ls -l $D/swapfile && df -h /data | tail -n 1" || exit 1
+    [ "$gib" = 0 ] || L "chmod 600 $D/swapfile && sync && ls -l $D/swapfile && df -h /data | tail -n 1" || exit 1
     owner
     L "cat > $D/trial.kernel" < "$K" || exit 1
     have=$(L "sha256sum $D/trial.kernel" | cut -c 1-64)
