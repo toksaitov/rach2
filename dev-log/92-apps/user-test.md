@@ -493,7 +493,7 @@ As U8, at a login window with nobody logged in. Q: `second` with `second-rdp`, b
   2. `rdp-measure -n 30 -e 30 scroll` against `page.html#scroll` at its top (Q: `qemu.sh client measure -n 30 -e 30 scroll`), then connect the window again.
   3. Open Mousepad and press Print, and in the screenshot's window save into Pictures. Then Alt+Print with Mousepad in front, and Shift+Print, dragging a region. Then the keys for keyboards without Print: Q, Super+Shift+S, Super+Shift+3 and Super+Shift+4; L, Command+Shift+3 and Command+Shift+4 on the Mac's keyboard, which Windows App sends as Super. Q also at the machine, in `desktop`'s own session: `qemu.sh run keys print`.
   4. In Mousepad type five lines of a few words. With Num Lock off: Home, End, Page Up, Page Down, Delete at a line's start, and Insert followed by a word. With Num Lock on: the keypad's 7, 1, 9, 3 and its point. L: from the Mac's keyboard Fn+Left, Fn+Right, Fn+Up, Fn+Down and Fn+Delete.
-  5. In a terminal, `pkill -x xfce4-panel`, as a panel that dies. Wait, then open the panel's menu and its volume control.
+  5. In a terminal, `pkill -KILL -f -x xfce4-panel`, as a panel that the OOM killer ends; the process's own name is NixOS's wrapper's, `.xfce4-panel-wr`, and a panel ended by SIGTERM was asked to quit and stays ended, as under X11 ([nix/Readme.md](../../nix/Readme.md)). Wait, then open the panel's menu and its volume control.
   6. Close the client, connect again (L: by the Tailscale name), and log out from the menu.
 * Sees: text at rest is sharp within half a second of the scroll's end, with no blocks or smear, and the scroll moves evenly. L: at least the frames a second of the release's server and text sharp in under 0.5 s, as task 6604 measured at the same size ([rdp-results.md](rdp-results.md)); Q codes in software, and its figures are recorded. Each screenshot key opens the screenshot's window with what it names: the whole screen, the window in front, or the region dragged, and the saved file is in Pictures; the same at the machine. Each navigation key does what its name says, Delete takes the character after the cursor, and the keypad types digits and a point with Num Lock on. The panel comes back by itself within seconds, with every plugin and its volume control working. The second connection finds the same windows; the log out ends it.
 * Time: rdp-measure's frames a second, freezes and time to sharp text; the panel's return.
@@ -564,7 +564,7 @@ L, with the owner's keyboard and mouse on the hub as the owner left them.
 
 Q: as `desktop` at the machine. L: in `test`'s remote session.
 
-* Steps: start Visual Studio Code from the menu and open the folder `~/user-test/c` (L: a copy of `tests/fixtures/user-test/c` in `test`'s home), trusting it. In `total.c` change 25 to 26 and save. In its terminal, `make run`. Open Source Control and click `total.c`. Make the editor's text larger with Ctrl+=, twice, as for a projector, and back with Ctrl+0. Quit, start again.
+* Steps: start Visual Studio Code from the menu and open the folder `~/user-test/c` (L: a copy of `tests/fixtures/user-test/c` in `test`'s home), trusting it. In `total.c` change 25 to 26 and save. In its terminal, `make run`. Open Source Control and click `total.c`. Make the editor's text larger with Ctrl+=, twice, as for a projector, and back with Ctrl+-, twice. Quit, start again.
 * Sees: the window within seconds, whole, its text sharp. The program prints `C: total: 43 som`, and the difference shows 25 against 26. The text grows and shrinks at once. The second start comes back to the folder and the file.
 * Time: menu to window; `make run`.
 * Pictures: `u33-code`, `u33-diff`.
@@ -599,7 +599,7 @@ Q, as `desktop`, to the Hub's licence terms and no further, as U20; the Editor i
 ### U37: Sound
 
 * Steps: Q: as `desktop`, open `~/user-test/clip.mp4` from the file manager by a double click, let it play past two beeps, at 10 and 20 s, and close it. Open the panel's volume control. On the host, read what QEMU's card played, the machine's `sound.wav`. L: in `test`'s remote session, play the same clip from that session's file manager; the round's listener carries the sound to the client, and the machine's own speakers stay at `mixer vol 1`. Read the session's sink with `pactl list sinks short` and the stream with `pactl list sink-inputs`.
-* Sees: the clip plays with its picture moving, and the panel's volume control names the output and moves its level with the beeps. Q: `sound.wav` has the beeps at 10 s apart, and not silence. L: the stream runs on the session's sink while the clip plays, and the Mac hears the beep through Windows App at its own volume.
+* Sees: the clip plays with its picture moving, and the panel's volume control opens with the output's and the microphone's sliders. Q: `sound.wav` has the beeps at 10 s apart, and not silence. L: the stream runs on the session's sink while the clip plays, and the Mac hears the beep through Windows App at its own volume.
 * Pictures: `u37-playing`, `u37-volume`.
 
 ### For the owner, after this round
