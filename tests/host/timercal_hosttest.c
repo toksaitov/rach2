@@ -948,6 +948,79 @@ static void hr_hold_rows(void)
           "and its interrupt serves it");
 }
 
+/** Timer interrupts whose handlers end past the next expiry, from a start
+ * again at 50 ticks: the third in a row holds the device off for as long
+ * as the three took, which a time asked meanwhile does not shorten; the
+ * next interrupt ends the hold-off, one that ends in time starts the count
+ * again, and no hold-off is longer than 100 ms, 25 ticks, as Linux's
+ * hrtimer_interrupt holds its device off (kernel/time/hrtimer.c:1891-1937).
+ * Without it, each of those interrupts would come again at once. */
+static void hr_late_rows(void)
+{
+    struct hr_state *c = &hr_cpu[0];
+    uint32_t writes;
+    int64_t took;
+
+    now_ns = EDGE(50);
+    apic_timer_start(TICK_NS, TICK_HZ);
+    now_ns = EDGE(50.1);
+    timer_wake_at((int64_t)EDGE(60));
+    now_ns = EDGE(51);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(52) &&
+              apic_initial == APIC_COUNTS(EDGE(1)),
+          "the tick at 51 ticks counts to the next at 52");
+    now_ns = EDGE(52.5);
+    apic_hr_leave(APIC_TIMER_VECTOR);
+    CHECK(c->late == 1 && c->hold_off == 0 && apic_initial == APIC_COUNTS(EDGE(1)),
+          "its handlers ending past 52 ticks hold nothing off the first time");
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(53),
+          "the next tick comes at once");
+    now_ns = EDGE(53.6);
+    apic_hr_leave(APIC_TIMER_VECTOR);
+    CHECK(c->late == 2 && c->hold_off == 0, "nor the second time");
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(54),
+          "and the next at once again");
+    now_ns = EDGE(54.9);
+    writes = apic_writes;
+    apic_hr_leave(APIC_TIMER_VECTOR);
+    took = (int64_t)EDGE(54.9) - (int64_t)EDGE(51);
+    CHECK(c->late == 0 && c->hold_off == (int64_t)EDGE(54.9) + took && apic_writes == writes + 1u &&
+              apic_initial == APIC_COUNTS(took),
+          "the third holds the device off for the 3.9 ticks the three took");
+
+    now_ns = EDGE(55);
+    writes = apic_writes;
+    timer_wake_at((int64_t)EDGE(56));
+    CHECK(c->want == (int64_t)EDGE(56) && apic_writes == writes,
+          "a time asked before the hold-off's end programs nothing");
+    now_ns = (uint64_t)c->hold_off;
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_EVENT) && c->hold_off == 0 &&
+              c->want == 0 && c->tick == (int64_t)EDGE(59),
+          "the interrupt at the hold-off's end serves the tick and the time asked");
+    now_ns = EDGE(58.85);
+    apic_hr_leave(APIC_TIMER_VECTOR);
+    CHECK(c->late == 0 && c->hold_off == 0, "one that ends in time holds nothing off");
+
+    now_ns = EDGE(59);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(60), "the tick at 59 ticks");
+    now_ns = EDGE(70);
+    apic_hr_leave(APIC_TIMER_VECTOR);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(71), "late, then at once");
+    now_ns = EDGE(80);
+    apic_hr_leave(APIC_TIMER_VECTOR);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(81), "late, then at once");
+    now_ns = EDGE(90);
+    apic_hr_leave(APIC_TIMER_VECTOR);
+    CHECK(c->hold_off == (int64_t)EDGE(115) && apic_initial == APIC_COUNTS(EDGE(25)),
+          "three that took 31 ticks hold the device off 25 ticks, 100 ms");
+    now_ns = EDGE(115);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->hold_off == 0 && c->tick == (int64_t)EDGE(116),
+          "whose end's interrupt is the tick");
+    now_ns = EDGE(115.1);
+    apic_hr_leave(APIC_TIMER_VECTOR);
+    CHECK(c->late == 0, "which ends in time");
+}
+
 /** Start the reference a TSC of 2 GHz, stable by KVM's pages, calls for
  * (`ref_start`), with the tick in progress beginning now and the
  * microsecond clock at 0. */
@@ -1313,6 +1386,7 @@ static void hr_rows(void)
     hr_tick_rows();
     hr_switch_rows();
     hr_hold_rows();
+    hr_late_rows();
     hr_model = 0;
     ref_kind = REF_NONE;
     hr_vector = 0;
