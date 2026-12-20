@@ -1,30 +1,39 @@
 /**
- * inotifyclosemusl: a manual check that the last close of an inotify instance
- * costs its own watches and lets go of the big lock between batches of them
- * (rach2/sys/io/inotify.c, `inotify_close`).
+ * inotifyclosemusl: a manual check that inotify's last closes hold the big
+ * lock briefly on a machine of many watches: a process's last close of a
+ * watched file finds the file's watches without a walk of every watch, and
+ * the last close of an instance frees its own watches and lets go of the
+ * lock between batches of them (rach2/sys/io/inotify.c).
  *
  * Usage: inotifyclosemusl [DIR [FILES]]
  *
  * DIR, /dev/shm/inotifyclosemusl when not given, is made on a tmpfs and
  * filled with FILES empty files, 50000 when not given, in directories of
- * 1000. Two instances each watch every file, twice FILES watches in all; the
- * check raises fs.inotify.max_user_watches past that for its run and sets it
- * back at the end. Each instance's watch descriptors must count up from 1, a
- * second watch of a file must return the first one's descriptor, and
- * inotify_rm_watch of a watch must queue IN_IGNORED and then fail with
- * EINVAL.
+ * 1000. The check raises fs.inotify.max_user_watches past twice FILES for its
+ * run and sets it back at the end. A child forked first calls uname(2), which
+ * takes the big lock, in a loop, so that another processor waits for the
+ * lock throughout. Two instances each watch every file, twice FILES watches
+ * in all, and their time is printed. Each instance's watch descriptors must
+ * count up from 1, a second watch of a file must return the first one's
+ * descriptor, and inotify_rm_watch of a watch must queue IN_IGNORED and then
+ * fail with EINVAL.
  *
- * A child forked before the instances, so that it holds neither, calls
- * uname(2), which takes the big lock, in a loop, so that another processor
- * waits for the lock while a close runs. The kernel counts the big lock's
- * holds of the checker alone (`bkl/calls`, debugfs(5)) and empties its
- * record of long holds (`bkl/long`), and the first instance is closed. The
- * close must have taken the big lock more than once, since it gives way
- * after every 256 watches, and where the holds are timed, by a calibrated
- * invariant counter, which `bkl_hold_max_us` of /proc/stat shows, `bkl/long`
- * must have no record of the checker's: no hold of 16 ms or more.
- * The second instance must then still report the IN_ATTRIB of a file whose
- * mode changes. The second instance is closed and judged the same way.
+ * Where the holds of the big lock are timed, by a calibrated invariant
+ * counter, which `bkl_hold_max_us` of /proc/stat shows, the kernel's record
+ * of long holds (`bkl/long`, debugfs(5)) is emptied before each of the steps
+ * below, and must have no record of the process that runs the step after
+ * it: no hold of 16 ms or more.
+ *
+ * * exit: a child opens EXIT_OPENS of the watched files and exits, so that
+ *   its exit makes the last close of each, and each tells the file's
+ *   watches, under one hold of the lock.
+ * * close: the kernel counts the big lock's holds of the checker alone
+ *   (`bkl/calls`), and an instance with no watch is closed, then the first
+ *   instance. The close of the first must take the lock more times than the
+ *   close of the empty one, since it gives way after every 256 watches while
+ *   the spinner waits. The second instance must then still report the
+ *   IN_ATTRIB of a file whose mode changes, and is closed and judged as the
+ *   first was.
  *
  * Prints the time of each step and the holds of each close, for the record.
  * Prints INOTIFYCLOSEMUSL OK and exits 0 when every check held, or
@@ -43,6 +52,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
@@ -50,9 +60,10 @@
 #include <time.h>
 #include <unistd.h>
 
-/* The files in each directory, and the system call entry's vector in a
- * record of `bkl/long`. */
+/* The files in each directory, the files the exiting child opens, and the
+ * system call entry's vector in a record of `bkl/long`. */
 #define PER_DIR        1000
+#define EXIT_OPENS     1000
 #define VECTOR_SYSCALL 128
 
 static const char *dir_path = "/dev/shm/inotifyclosemusl";
@@ -64,12 +75,23 @@ static pid_t spinner = -1;
  * /proc/stat fit. */
 static char text[1 << 17];
 
+/** The path of file `i` of the run, in a static buffer. */
+static const char *file_path(long i)
+{
+    static char path[PATH_MAX];
+
+    snprintf(path, sizeof(path), "%s/d%ld/f%ld", dir_path, i / PER_DIR, i);
+    return path;
+}
+
 /** Remove what the run made, ending the spinner and setting the watch limit
- * back. Called on every exit path. */
+ * and the count of `bkl/calls` back. Called on every exit path. */
 static void cleanup(void)
 {
     char path[PATH_MAX];
+    FILE *f;
     long i;
+    int fd;
 
     if (spinner > 0) {
         kill(spinner, SIGKILL);
@@ -77,34 +99,26 @@ static void cleanup(void)
         spinner = -1;
     }
     for (i = 0; i < nfiles; i++) {
-        snprintf(path, sizeof(path), "%s/d%ld/f%ld", dir_path, i / PER_DIR, i);
-        (void)unlink(path);
+        (void)unlink(file_path(i));
         if (i % PER_DIR == PER_DIR - 1 || i == nfiles - 1) {
             snprintf(path, sizeof(path), "%s/d%ld", dir_path, i / PER_DIR);
             rmdir(path);
         }
     }
     rmdir(dir_path);
-    if (saved_watches >= 0) {
-        FILE *f = fopen("/proc/sys/fs/inotify/max_user_watches", "w");
-
-        if (f) {
-            fprintf(f, "%ld\n", saved_watches);
-            fclose(f);
-        }
+    if (saved_watches >= 0 && (f = fopen("/proc/sys/fs/inotify/max_user_watches", "w"))) {
+        fprintf(f, "%ld\n", saved_watches);
+        fclose(f);
         saved_watches = -1;
     }
-    {
-        int fd = open("/sys/kernel/debug/bkl/calls", O_WRONLY);
-
-        if (fd >= 0) {
-            (void)write(fd, "0\n", 2);
-            close(fd);
-        }
+    fd = open("/sys/kernel/debug/bkl/calls", O_WRONLY);
+    if (fd >= 0) {
+        (void)write(fd, "0\n", 2);
+        close(fd);
     }
 }
 
-/** Print the failure `what` with errno's text when it is set, clean up and
+/** Print the failure `what`, with errno's text when it is set, clean up and
  * exit 1. */
 static void fail(const char *what)
 {
@@ -199,14 +213,15 @@ static long call_holds(long nr, long *held_us)
     return 0;
 }
 
-/** Print each record of `bkl/long` and return how many were the checker's
- * holds in close(2): each record line is `clock_us age_us steal_us gap_us
- * cpu pid comm vector syscall pc[8]`, after a header, and the ring ends at
- * the line `ticks N lost M`. */
-static int long_holds_of_close(void)
+/** Print each record of `bkl/long` and return how many were holds of the
+ * process `pid`, and when `nr` is not -1, of its system call `nr` alone:
+ * each record line is `clock_us age_us steal_us gap_us cpu pid comm vector
+ * syscall pc[8]`, after a header, and the ring ends at the line `ticks N
+ * lost M`. */
+static int long_holds(long pid, long nr)
 {
     char *line, *end;
-    int mine = 0;
+    int found = 0;
 
     errno = 0;
     if (read_text("/sys/kernel/debug/bkl/long") < 0) {
@@ -214,7 +229,7 @@ static int long_holds_of_close(void)
     }
     line = strchr(text, '\n');
     while (line && line[1] != 0 && line[1] != 't') {
-        long clock_us, age_us, steal_us, gap_us, cpu, pid, vector, nr;
+        long clock_us, age_us, steal_us, gap_us, cpu, who, vector, call;
         char comm[32];
 
         line++;
@@ -224,13 +239,13 @@ static int long_holds_of_close(void)
         }
         printf("inotifyclosemusl: bkl/long: %s\n", line);
         if (sscanf(line, "%ld %ld %ld %ld %ld %ld %31s %ld %ld", &clock_us, &age_us, &steal_us,
-                   &gap_us, &cpu, &pid, comm, &vector, &nr) == 9 &&
-            pid == (long)getpid() && vector == VECTOR_SYSCALL && nr == SYS_close) {
-            mine++;
+                   &gap_us, &cpu, &who, comm, &vector, &call) == 9 &&
+            who == pid && (nr == -1 || (vector == VECTOR_SYSCALL && call == nr))) {
+            found++;
         }
         line = end;
     }
-    return mine;
+    return found;
 }
 
 /** Make DIR and its FILES files. */
@@ -251,8 +266,7 @@ static void make_files(void)
                 fail("mkdir of a directory of files");
             }
         }
-        snprintf(path, sizeof(path), "%s/d%ld/f%ld", dir_path, i / PER_DIR, i);
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        fd = open(file_path(i), O_WRONLY | O_CREAT | O_EXCL, 0644);
         if (fd < 0) {
             fail("create a file");
         }
@@ -289,14 +303,13 @@ static void raise_limit(void)
  * past the last, from 1. */
 static void watch_all(int in, const char *name)
 {
-    char path[PATH_MAX], why[96];
+    char why[96];
     long i;
     int wd;
 
     for (i = 0; i < nfiles; i++) {
-        snprintf(path, sizeof(path), "%s/d%ld/f%ld", dir_path, i / PER_DIR, i);
         errno = 0;
-        wd = inotify_add_watch(in, path, IN_ATTRIB | IN_MODIFY);
+        wd = inotify_add_watch(in, file_path(i), IN_ATTRIB | IN_MODIFY);
         if (wd != i + 1) {
             snprintf(why, sizeof(why), "instance %s: watch %ld of a file: %d", name, i + 1, wd);
             fail(why);
@@ -347,18 +360,86 @@ static void start_spinner(void)
     close(ready[0]);
 }
 
-/** Close the instance `in`, which has `watches` watches, as the opening
- * comment says, and judge the close; `timed` is `holds_timed`'s answer. */
-static void close_and_judge(int in, const char *name, long watches, int timed)
+/** The exit step of the opening comment; `timed` is `holds_timed`'s
+ * answer. */
+static void exit_and_judge(int timed)
 {
-    char filter[32], why[128];
+    struct rlimit lim = {EXIT_OPENS + 64, EXIT_OPENS + 64};
+    int ready[2], go[2], status, records;
+    long long t0, took;
+    pid_t child;
+    char c, why[96];
+    long i;
+
+    errno = 0;
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        fail("pipe");
+    }
+    child = fork();
+    if (child < 0) {
+        fail("fork the child that exits");
+    }
+    if (child == 0) {
+        close(ready[0]);
+        close(go[1]);
+        if (setrlimit(RLIMIT_NOFILE, &lim) != 0) {
+            _exit(2);
+        }
+        for (i = 0; i < EXIT_OPENS; i++) {
+            if (open(file_path(i * (nfiles / EXIT_OPENS)), O_RDONLY) < 0) {
+                _exit(3);
+            }
+        }
+        (void)write(ready[1], "1", 1);
+        (void)read(go[0], &c, 1);
+        _exit(0);
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (read(ready[0], &c, 1) != 1) {
+        waitpid(child, &status, 0);
+        snprintf(why, sizeof(why), "the child that exits did not open its files: status %d",
+                 status);
+        fail(why);
+    }
+    close(ready[0]);
+    if (timed) {
+        debug_write("/sys/kernel/debug/bkl/long", "0\n", "bkl/long cannot be emptied");
+    }
+    t0 = now_us();
+    close(go[1]);
+    errno = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fail("the child that exits");
+    }
+    took = now_us() - t0;
+    printf("inotifyclosemusl: exit with %d watched files open took %lld us\n", EXIT_OPENS, took);
+    if (!timed) {
+        return;
+    }
+    records = long_holds((long)child, -1);
+    if (records != 0) {
+        snprintf(why, sizeof(why),
+                 "the exit's last closes held the big lock 16 ms or more, %d times", records);
+        fail(why);
+    }
+}
+
+/** Close the instance `in`, which has `watches` watches, and return the
+ * holds of the big lock that `bkl/calls` charged to the close, printing
+ * them; with `timed` set, fail when `bkl/long` has a record of the close. */
+static long close_counted(int in, const char *name, long watches, int timed)
+{
+    char filter[32], why[96];
     long long t0, took;
     long holds, held_us;
     int records;
 
     snprintf(filter, sizeof(filter), "thread %ld\n", (long)getpid());
     debug_write("/sys/kernel/debug/bkl/calls", filter, "bkl/calls cannot count this thread");
-    debug_write("/sys/kernel/debug/bkl/long", "0\n", "bkl/long cannot be emptied");
+    if (timed) {
+        debug_write("/sys/kernel/debug/bkl/long", "0\n", "bkl/long cannot be emptied");
+    }
     t0 = now_us();
     errno = 0;
     if (close(in) != 0) {
@@ -370,29 +451,36 @@ static void close_and_judge(int in, const char *name, long watches, int timed)
     printf("inotifyclosemusl: instance %s: close of %ld watches took %lld us, %ld holds of the "
            "big lock, %ld us in all\n",
            name, watches, took, holds, held_us);
-    if (holds < 2) {
-        snprintf(why, sizeof(why),
-                 "instance %s: the close of %ld watches took the big lock %ld times", name, watches,
-                 holds);
-        fail(why);
-    }
-    if (!timed) {
-        printf("inotifyclosemusl: the big lock's holds are not timed here: bkl/long not read\n");
-        return;
-    }
-    records = long_holds_of_close();
-    if (records != 0) {
+    if (timed && (records = long_holds((long)getpid(), SYS_close)) != 0) {
         snprintf(why, sizeof(why), "instance %s: close held the big lock 16 ms or more, %d times",
                  name, records);
+        fail(why);
+    }
+    return holds;
+}
+
+/** Close the instance `in` of `watches` watches as `close_counted` does,
+ * and fail unless it took the big lock more than the `base` holds of the
+ * close of an instance with no watch. */
+static void close_and_judge(int in, const char *name, long watches, long base, int timed)
+{
+    char why[128];
+    long holds = close_counted(in, name, watches, timed);
+
+    if (holds <= base) {
+        snprintf(why, sizeof(why),
+                 "instance %s: the close of %ld watches took the big lock %ld times, an empty "
+                 "one's %ld",
+                 name, watches, holds, base);
         fail(why);
     }
 }
 
 int main(int argc, char **argv)
 {
-    char path[PATH_MAX];
     long long t0;
-    int a, b, timed;
+    long base;
+    int a, b, empty, timed;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1) {
@@ -401,28 +489,31 @@ int main(int argc, char **argv)
     if (argc > 2) {
         nfiles = atol(argv[2]);
     }
-    if (nfiles < 2) {
-        fail("FILES must be 2 or more");
+    if (nfiles < EXIT_OPENS) {
+        fail("FILES must be 1000 or more");
     }
     timed = holds_timed();
+    if (!timed) {
+        printf("inotifyclosemusl: the big lock's holds are not timed here: bkl/long not read\n");
+    }
     raise_limit();
     t0 = now_us();
     make_files();
     printf("inotifyclosemusl: %ld files made in %lld us\n", nfiles, now_us() - t0);
-    start_spinner(); /* before the instances, so that it holds neither */
+    start_spinner(); /* before the instances, so that it holds none */
     errno = 0;
     a = inotify_init1(IN_CLOEXEC);
     b = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-    if (a < 0 || b < 0) {
+    empty = inotify_init1(IN_CLOEXEC);
+    if (a < 0 || b < 0 || empty < 0) {
         fail("inotify_init1");
     }
     t0 = now_us();
     watch_all(a, "a");
     watch_all(b, "b");
     printf("inotifyclosemusl: %ld watches made in %lld us\n", 2 * nfiles, now_us() - t0);
-    snprintf(path, sizeof(path), "%s/d0/f0", dir_path);
     errno = 0;
-    if (inotify_add_watch(b, path, IN_ATTRIB) != 1) {
+    if (inotify_add_watch(b, file_path(0), IN_ATTRIB) != 1) {
         fail("a second watch of a file did not return the first one's descriptor");
     }
     if (inotify_rm_watch(b, 1) != 0) {
@@ -433,14 +524,15 @@ int main(int argc, char **argv)
     if (inotify_rm_watch(b, 1) != -1 || errno != EINVAL) {
         fail("a second inotify_rm_watch of a watch did not fail with EINVAL");
     }
-    close_and_judge(a, "a", nfiles, timed);
-    snprintf(path, sizeof(path), "%s/d%ld/f%ld", dir_path, (nfiles - 1) / PER_DIR, nfiles - 1);
+    exit_and_judge(timed);
+    base = close_counted(empty, "empty", 0, timed);
+    close_and_judge(a, "a", nfiles, base, timed);
     errno = 0;
-    if (chmod(path, 0600) != 0) {
+    if (chmod(file_path(nfiles - 1), 0600) != 0) {
         fail("chmod of the last file");
     }
     expect_event(b, (int)nfiles, IN_ATTRIB, "instance b did not hear the last file's chmod");
-    close_and_judge(b, "b", nfiles - 1, timed);
+    close_and_judge(b, "b", nfiles - 1, base, timed);
     cleanup();
     puts("INOTIFYCLOSEMUSL OK");
     return 0;
