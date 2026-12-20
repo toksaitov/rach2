@@ -4,9 +4,11 @@ let
   # What a remote desktop has otherwise than one at the machine: no power
   # manager. Its timers switch an idle desktop's output off and put the machine
   # to sleep, and it acts on the lid and the power button, which belong to
-  # whoever is at the machine. /etc/xdg/rach2-xfce-remote, where the system has
-  # the Wi-Fi window, holds a panel without its button, since Wi-Fi is changed
-  # at the machine alone.
+  # whoever is at the machine. An entry of the account's own autostart list
+  # comes first, since the session shares the settings of the machine's.
+  # /etc/xdg/rach2-xfce-remote, where the system has the Wi-Fi window, holds a
+  # panel without its button for an account whose first panel is made here,
+  # since Wi-Fi is changed at the machine alone.
   remote = writeTextDir "autostart/xfce4-power-manager.desktop" ''
     [Desktop Entry]
     Type=Application
@@ -16,7 +18,7 @@ let
   session = writeShellScript "rdp-xfce-session" ''
     ${dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
     # Programs learn from the portals of this bus that the theme is dark, as
-    # at the machine, whose settings this session does not read.
+    # at the machine.
     /etc/xdg/rach2-xfce/dark-scheme
     # The keyboard's mark, on a panel made before it, as at the machine.
     /etc/xdg/rach2-xfce/keyboard-mark
@@ -36,8 +38,10 @@ writeShellScript "rdp-xfce" ''
     for fragment in /etc/rach2/session.d/*; do
       [ -r "$fragment" ] && . "$fragment"
     done
-    export XDG_CONFIG_HOME="$HOME/.config/rdp-xfce"
-    export XDG_CACHE_HOME="$HOME/.cache/rdp-xfce"
+    # The settings and caches of the desktop at the machine, so that a program
+    # finds its sign-ins and settings whichever of the two the user opens.
+    export XDG_CONFIG_HOME="$HOME/.config"
+    export XDG_CACHE_HOME="$HOME/.cache"
     export XDG_CONFIG_DIRS="${remote}:/etc/xdg/rach2-xfce-remote:/etc/xdg/rach2-xfce:$XDG_CONFIG_DIRS"
     export XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- DESKTOP_SESSION=xfce
     export GDK_BACKEND=wayland,x11 QT_QPA_PLATFORM=wayland

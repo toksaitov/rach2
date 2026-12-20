@@ -6,17 +6,16 @@
 # Usage: keyboard-mark
 #
 # Every Xfce session runs it on its own session bus before xfce4-session:
-# rach2-xfce at the machine and rdp-xfce over the remote desktop, which keeps
-# its settings apart. A panel that the session makes from the defaults has
+# rach2-xfce at the machine and rdp-xfce over the remote desktop, which share
+# the account's settings. A panel that the session makes from the defaults has
 # the mark already, so an account that has saved no panel settings yet is only
 # noted as done. One whose panels have no mark gets it on panel-1, where the
-# defaults have it, after the volume, or else before the clock, or last; a
-# mark that a failed run left on no panel is put there, and no second one is
-# made. The note, a file beside the panel's settings, keeps the mark from
-# coming back once the user has removed it, and is written only once the
-# mark is found on a panel or put there: xfconf-query reports a property
-# missing, and lists an empty channel, when it cannot reach xfconfd. It
-# always exits 0.
+# defaults have it, after the volume, or else before the clock, or last; a mark
+# that a failed run left on no panel is put there, and no second one is made.
+# The note, a file beside the panel's settings, keeps the mark from coming back
+# once the user has removed it, and is written only once the mark is found on a
+# panel or put there: xfconf-query reports a property missing, and lists an
+# empty channel, when it cannot reach xfconfd. It always exits 0.
 
 config=${XDG_CONFIG_HOME:-$HOME/.config}
 note=$config/xfce4/panel/rach2-keyboard-mark

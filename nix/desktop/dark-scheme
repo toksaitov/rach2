@@ -6,13 +6,13 @@
 # Usage: dark-scheme
 #
 # Every Xfce session runs it on its own session bus before xfce4-session:
-# rach2-xfce at the machine and rdp-xfce over the remote desktop, which keeps
-# its settings apart. The portals tell programs the colour scheme of the key
+# rach2-xfce at the machine and rdp-xfce over the remote desktop, which share
+# the account's settings. The portals tell programs the colour scheme of the key
 # below, which Xfce's Appearance dialog sets when the user picks a theme:
 # prefer-dark for one named *-dark, and no preference for any other. Rach2's
 # theme is dark under a plain name, so an account that keeps a dark theme and
-# has no scheme of its own gets prefer-dark here. LibreOffice chooses its
-# icons by it, and Firefox its colours. It always exits 0.
+# has no scheme of its own gets prefer-dark here. LibreOffice chooses its icons
+# by it, and Firefox its colours. It always exits 0.
 
 scheme=/org/gnome/desktop/interface/color-scheme
 if [ -z "$(dconf read "$scheme" 2> /dev/null || :)" ]; then
