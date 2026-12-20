@@ -172,30 +172,29 @@ int lru_refault_recent(uint32_t a, uint32_t b);
 
 /**
  * Age the lists and reclaim up to `want` frames from their inactive tails,
- * looking at no more than `scan` pages, half of them on each kind's lists
- * while both are scanned, as Linux's shrink_lruvec does at one priority:
- * the file lists for `file` of them, and the anonymous ones, once
- * `lru_set_anon_reclaim` gave a reclaimer, for the rest and for what the
- * file lists could not give; without a reclaimer the file lists are asked
- * for all of `want`. The anonymous lists' shortfall is not asked of the
- * file lists, as Linux scans each kind only as far as get_scan_count set.
- * No list gives the call more pages to look at than it held when the call
- * began, as Linux's shrink_lruvec takes from each list no more than
- * get_scan_count set from its size, so that a page one pass moved to
+ * looking at no more than `scan` pages, half of them on each kind's lists while
+ * both are scanned, as Linux's shrink_lruvec does at one priority: the file
+ * lists for `file` of them, and the anonymous ones, while they can be reclaimed
+ * (`lru_anon_reclaimable`), for the rest and for what the file lists could not
+ * give; otherwise the file lists are asked for all of `want`, as Linux scans
+ * only the file lists once swap is full (SCAN_FILE). The anonymous lists'
+ * shortfall is not asked of the file lists, as Linux scans each kind only as
+ * far as get_scan_count set. No list gives the call more pages to look at than
+ * it held when the call began, as Linux's shrink_lruvec takes from each list no
+ * more than get_scan_count set from its size, so that a page one pass moved to
  * another list, or to its own list's head, is not judged again in the same
- * call: the second look of the file lists would otherwise deactivate and
- * free a page the first look activated, before anything could touch it
- * again, and a reclaimer whose own pages are all that is left would free
- * each page it needs next. An anonymous page that goes to swap comes back
- * to the allocator once it is written, so the count leaves it out. Each
- * scan of an inactive list notes its cost (`lru_note_cost`): the pages it
- * sent to swap, and the pages it looked at and kept. Returns the frames
- * given back to the allocator and adds the pages looked at to `*scanned`.
- * Under the big lock, from a thread; nothing here sleeps. With `give_way`,
- * which kswapd's pass sets, it lets other threads have the big lock every
- * few pages that reclaim tries, and may switch to one (`bkl_mem_break`),
- * since each page may wait for every processor's flush of its
- * translations; the caller then holds no lock but the big lock.
+ * call: the second look of the file lists would otherwise deactivate and free a
+ * page the first look activated, before anything could touch it again, and a
+ * reclaimer whose own pages are all that is left would free each page it needs
+ * next. An anonymous page that goes to swap comes back to the allocator once it
+ * is written, so the count leaves it out. Each scan of an inactive list notes
+ * its cost (`lru_note_cost`): the pages it sent to swap, and the pages it
+ * looked at and kept. Returns the frames given back to the allocator and adds
+ * the pages looked at to `*scanned`. Under the big lock, from a thread; nothing
+ * here sleeps. With `give_way`, which kswapd's pass sets, it lets other threads
+ * have the big lock every few pages that reclaim tries, and may switch to one
+ * (`bkl_mem_break`), since each page may wait for every processor's flush of
+ * its translations; the caller then holds no lock but the big lock.
  */
 uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned);
 

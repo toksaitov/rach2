@@ -810,6 +810,30 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
     return i;
 }
 
+/** Take the frame of the unreferenced page `phys` of the kind `anon` from
+ * every entry that maps it, as `shrink_inactive` judges the page: an RMAP_*
+ * answer, with `*gone` set when the frame came back. */
+static int reclaim_page(int anon, uintptr_t phys, int *gone)
+{
+    const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, anon ? "unmap-anon" : "unmap-file");
+    int rc = anon ? (_anon_reclaim ? _anon_reclaim(phys, gone) : RMAP_KEEP)
+                  : filemap_reclaim(phys, gone);
+
+    if (rc < 0) {
+        rc = rmap_unmap(phys, gone);
+    }
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
+    return rc;
+}
+
+/** Whether a pass over the lists of the kind `anon` ends after a page that
+ * reclaim answered with `rc`: an anonymous page kept for want of a slot,
+ * with none free (`lru_anon_reclaimable`). */
+static int pass_ends(int anon, int rc)
+{
+    return anon && rc == RMAP_KEEP && !lru_anon_reclaimable();
+}
+
 /**
  * Judge up to `nr` pages from the tail of the inactive list of the kind
  * `anon`, looking at no more than `room`, reclaiming those no entry reached
@@ -828,7 +852,10 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
  * go every LRU_GIVE_WAY pages, sooner when it has no room for the next, and
  * at the end; with `c->give_way` other threads may run at each flush. Each
  * page is back on a list by then. The frames freed count those the flush
- * gives back: a frame of the swap cache is settled only then. The scan's
+ * gives back: a frame of the swap cache is settled only then. An anonymous
+ * page kept for want of a slot ends the pass once no slot is free
+ * (`pass_ends`), since every page after it would have its entries read
+ * under the big lock only to be kept too. The scan's
  * cost is the pages it sent to swap and the pages it judged less the frames
  * freed (`lru_note_cost`), as Linux's shrink_inactive_list notes
  * nr_pageout and nr_scanned less nr_reclaimed.
@@ -844,7 +871,6 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         int referenced, exec = 0, gone = 0, to, rc;
         uint32_t f, ptes;
         uintptr_t phys;
-        const char *outer;
 
         if (!unmap_batch_room()) {
             freed += batch_flush(&c->batch, c->give_way);
@@ -871,13 +897,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
             }
             continue;
         }
-        outer = bkl_mem_scope(BKL_MEM_RECLAIM, anon ? "unmap-anon" : "unmap-file");
-        rc = anon ? (_anon_reclaim ? _anon_reclaim(phys, &gone) : RMAP_KEEP)
-                  : filemap_reclaim(phys, &gone);
-        if (rc < 0) {
-            rc = rmap_unmap(phys, &gone);
-        }
-        (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
+        rc = reclaim_page(anon, phys, &gone);
         switch (rc) {
         case RMAP_UNMAPPED:
             to = GONE;
@@ -896,6 +916,10 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         }
         put_back(f, to, 0);
         freed += (uint32_t)gone;
+        if (pass_ends(anon, rc)) {
+            i++;
+            break;
+        }
         if (++tried % LRU_GIVE_WAY == 0) {
             freed += batch_flush(&c->batch, c->give_way);
         }
@@ -976,7 +1000,7 @@ uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, u
 {
     uint32_t freed = 0, file_seen = 0, anon_seen = 0, flags;
     struct shrink_call c;
-    int l, anon = _anon_reclaim != NULL;
+    int l, anon = lru_anon_reclaimable();
 
     if (!_state || !current_proc || want == 0) {
         return 0;
