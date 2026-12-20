@@ -1152,19 +1152,143 @@ static int32_t disk_read_pages(struct filemap *m, uint32_t first, uint32_t count
     return i > 0 ? (int32_t)i : got;
 }
 
+/* A read-around's runs in flight (`around_read`), on the faulting thread's
+ * stack: the window's pages read well and the pages started whose end has
+ * not come, under `around_lock`, and what the thread waits on. */
+struct around_flight {
+    uint32_t filled;   /* bit i: page i of the window read */
+    uint32_t pending;  /* pages started and not ended, and one for the starter */
+    volatile int done; /* set once `pending` reaches 0 (`wq_complete`) */
+    wait_queue_t wq;
+};
+
+static struct spinlock around_lock = SPINLOCK_INIT_NAMED("filemap_around");
+
+/**
+ * The end of `count` pages of a read-around from its page `index`, as
+ * `block_frames_fn` calls it, from the device's completion or in the
+ * starter's call: the pages are marked read when `status` is 0, and the
+ * last end wakes the starter. Any context.
+ */
+static void around_end(void *arg, uint32_t index, const uintptr_t *frames, uint32_t count,
+                       int status)
+{
+    struct around_flight *a = arg;
+    uint32_t left, flags = spin_lock_irqsave(&around_lock);
+
+    (void)frames;
+    if (status == 0) {
+        a->filled |= (count >= 32u ? 0xFFFFFFFFu : (1u << count) - 1u) << index;
+    }
+    a->pending -= count;
+    left = a->pending;
+    spin_unlock_irqrestore(&around_lock, flags);
+    if (left == 0) {
+        wq_complete(&a->wq, &a->done);
+    }
+}
+
+/** Take `count` pages from the read-around `a` that will see no end, the
+ * starter's hold among them; 1 when none is left. */
+static int around_put(struct around_flight *a, uint32_t count)
+{
+    uint32_t left, flags = spin_lock_irqsave(&around_lock);
+
+    a->pending -= count;
+    left = a->pending;
+    spin_unlock_irqrestore(&around_lock, flags);
+    return left == 0;
+}
+
+/** Whether every page a read-around started has ended; its wait's
+ * condition. */
+static int around_ended(void *arg)
+{
+    return ((const struct around_flight *)arg)->done;
+}
+
+/**
+ * Read the pages of the `n` from page `start` of the disk file of `m` that
+ * `wanted` names, a bit for each, into the frames `around`, and return a
+ * bit for each page read. Every run of such pages is started before any is
+ * waited for (`vfs_read_frames` with a completion), as Linux's readahead
+ * submits the window's bios together and only then waits on the faulting
+ * folio (`read_pages`, mm/readahead.c; `filemap_fault`, mm/filemap.c): on
+ * a disk that runs one command at a time a read waits for the command
+ * before it, the swap writer's write of up to 128 KiB, and runs started one
+ * by one waited for one each, where runs started together follow each
+ * other. A type without `read_frames` reads each run in the call
+ * (`disk_read_pages`). Sleeps until every started page has ended, so that
+ * nothing calls `around_end` once this returns; the sleep is a wait for the
+ * disk, to pressure stall information and in `disk_waits`, as a
+ * request's own wait is (`req_wait`).
+ */
+static uint32_t around_read(struct filemap *m, uint32_t start, uint32_t n, uint32_t wanted,
+                            const uintptr_t *around)
+{
+    struct around_flight a;
+    struct block_frames_done done;
+    uint32_t i, run, filled = 0, flags;
+    int32_t got;
+    int io;
+
+    a.filled = 0;
+    a.pending = 1;
+    a.done = 0;
+    wait_queue_init(&a.wq);
+    done.fn = around_end;
+    done.arg = &a;
+    for (i = 0; i < n; i += run) {
+        if (!(wanted & (1u << i))) {
+            run = 1;
+            continue;
+        }
+        for (run = 1; i + run < n && (wanted & (1u << (i + run))); run++) {
+        }
+        flags = spin_lock_irqsave(&around_lock);
+        a.pending += run;
+        spin_unlock_irqrestore(&around_lock, flags);
+        done.index = i;
+        got = vfs_read_frames(m->entry.ofd->vmnt, m->entry.ofd->fhandle, start + i, run, around + i,
+                              &done);
+        if (got == -ENOSYS) {
+            got = disk_read_pages(m, start + i, run, around + i);
+            if (got > 0) {
+                filled |= (got >= 32 ? 0xFFFFFFFFu : (1u << got) - 1u) << i;
+            }
+            got = 0;
+        }
+        if (got < (int32_t)run) {
+            (void)around_put(&a, run - (got > 0 ? (uint32_t)got : 0u));
+        }
+    }
+    if (!around_put(&a, 1)) {
+        io = psi_io_enter();
+        (void)wq_wait_event_nointr(&a.wq, around_ended, &a);
+        psi_io_leave(io);
+        current_proc->disk_waits++;
+    }
+    flags = spin_lock_irqsave(&around_lock);
+    filled |= a.filled;
+    spin_unlock_irqrestore(&around_lock, flags);
+    return filled;
+}
+
 /**
  * Read page `pgoff` of the disk file of `m`, which neither its pages in
  * memory nor the file page cache has, into the frame `phys`, and with it the
  * pages of the read-around window that neither has, as Linux reads the
  * window in one request (do_sync_mmap_readahead, mm/filemap.c:3197-3203):
- * each run of such pages in one call (`disk_read_pages`), into frames the
- * device fills itself. The other pages join the file page cache alone, its
- * frames shared as `filecache_keep` allows, for the fault around this one
- * and the next faults to take, and what the cache declines is let go. Only
- * a file whose frames may be the cache's (`stores` clear), and one the
- * cache keeps (`filecache_keeps`), reads around. The caller holds the
- * file's lock and may sleep; `size` is the file's size and `epoch` the
- * cache's count taken before the read.
+ * every run of such pages started together (`around_read`), into frames
+ * the device fills itself, and the bytes of the file's last page past its
+ * end cleared, which such a read leaves as the disk has them. The other
+ * pages join the file page cache alone, its frames shared as
+ * `filecache_keep` allows, for the fault around this one and the next
+ * faults to take, and what the cache declines is let go. Only a file whose
+ * frames may be the cache's (`stores` clear), and one the cache keeps
+ * (`filecache_keeps`), reads around. The caller holds the file's lock and
+ * may sleep; `size` is the file's size and `epoch` the cache's count taken
+ * before the read.
  *
  * When the window's read leaves `pgoff` unfilled, the page is read again
  * into a new frame, which replaces `*phys`, and the caller's reference on
@@ -1182,7 +1306,7 @@ static int32_t disk_read_around(struct filemap *m, uint32_t pgoff, uint64_t size
     uint32_t start = pgoff > DISK_AROUND / 2u ? pgoff - DISK_AROUND / 2u : 0;
     uint64_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     uint32_t n = pages - start < DISK_AROUND ? (uint32_t)(pages - start) : DISK_AROUND;
-    uint32_t i, run, own = pgoff - start, wanted = 0, filled = 0;
+    uint32_t i, own = pgoff - start, wanted = 0, filled;
     uintptr_t fresh;
     int32_t got = -EIO;
 
@@ -1203,16 +1327,16 @@ static int32_t disk_read_around(struct filemap *m, uint32_t pgoff, uint64_t size
             wanted &= ~(1u << i);
         }
     }
-    for (i = 0; i < n; i += run) {
-        if (!(wanted & (1u << i))) {
-            run = 1;
-            continue;
-        }
-        for (run = 1; i + run < n && (wanted & (1u << (i + run))); run++) {
-        }
-        got = disk_read_pages(m, start + i, run, around + i);
-        if (got > 0) {
-            filled |= (got >= 32 ? 0xFFFFFFFFu : (1u << got) - 1u) << i;
+    filled = around_read(m, start, n, wanted, around);
+    if (start + n == pages && (size & (PAGE_SIZE - 1u)) && (filled & (1u << (n - 1u)))) {
+        uint8_t *page = kmap_temp(around[n - 1u]);
+
+        if (page) {
+            k_memset(page + (uint32_t)(size & (PAGE_SIZE - 1u)), 0,
+                     PAGE_SIZE - (uint32_t)(size & (PAGE_SIZE - 1u)));
+            kunmap_temp(page);
+        } else {
+            filled &= ~(1u << (n - 1u));
         }
     }
     for (i = 0; i < n; i++) {
