@@ -1187,7 +1187,8 @@ static int spaces_add(struct vm_spaces *s, struct mm *mm)
     int found;
 
     for (;;) {
-        for (i = 0, found = 0; i < s->count;) {
+        found = 0;
+        for (i = 0; i < s->count;) {
             if (!s->mm[i]->dir) {
                 spaces_drop(s, i);
             } else {
