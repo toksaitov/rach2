@@ -35,11 +35,8 @@ int nd_identity(struct nd_deploy *d, char *prefix, size_t size)
 }
 
 /**
- * Upload the payload's archive to TARGET over SSH, check and unpack it, and
- * make sure of the test account of maps; 1 when the remote command passed.
- * A machine without the account gets it with the uid maps gives; one that
- * has it keeps its uid, as a trial root keeps the GNU image's, unless that
- * uid is root's or a mapped native id, which a case's own ids may take.
+ * Upload the payload's archive to TARGET over SSH, check and unpack it; 1 when
+ * the remote command passed. The test account of maps is the run's, below.
  */
 int nd_stage(struct nd_deploy *d)
 {
@@ -66,19 +63,9 @@ int nd_stage(struct nd_deploy *d)
             "(cd \"$dest/tree\"; sha256sum -c assets.sha256); "
             "printf 'native-deploy: assets verified\\n' >&2; "
             "printf '%%s\\n' '%s' > \"$dest/archive.sha256\"; "
-            "if ! id '%s' >/dev/null 2>&1; then /bin/busybox addgroup -g %u '%s'; "
-            "/bin/busybox adduser -D -u %u -G '%s' -h '%s/account' '%s'; fi; "
-            "uid=$(id -u '%s'); gid=$(id -g '%s'); "
-            "case ' 0 %s ' in *\" $uid \"*) printf 'native-deploy: account %s: uid %%s "
-            "is root or a mapped id\\n' \"$uid\" >&2; exit 1;; esac; "
-            "home=$(awk -F: -v u='%s' '$1 == u { print $6 }' /etc/passwd); test -n \"$home\"; "
-            "if test ! -d \"$home\"; then mkdir -p \"$home\"; chown \"$uid:$gid\" \"$home\"; fi; "
-            "printf 'native-deploy: account %s has uid %%s\\n' \"$uid\" >&2; "
             "made=; printf 'native-deploy: staged %%s\\n' \"$dest\"; ",
             guard, c->target, c->target, c->target, c->target, c->target, c->run, c->target,
-            c->archive_sha, c->archive_sha, c->archive_sha, c->account, c->uid, c->account, c->uid,
-            c->account, c->target, c->account, c->account, c->account, c->ids, c->account,
-            c->account, c->account))
+            c->archive_sha, c->archive_sha, c->archive_sha))
         return 0;
     return nd_ssh(d, "stage", command, c->archive, &process) == 0;
 }
@@ -115,8 +102,10 @@ int nd_stage(struct nd_deploy *d)
  * STATE/collection.serial, which the collection holds while it takes or
  * releases its lock and the cleanup while it looks at or removes its claim, so
  * that no setup removes a claim or a lock made after its reading. A claim
- * already gone counts as cleared. The etude boot token is still published for
- * the measurement contexts that read it. */
+ * already gone counts as cleared, and the record of an account that a cleared
+ * claim's run made passes to this run, whose cleanup removes the account. The
+ * etude boot token is still published for the measurement contexts that read
+ * it. */
 static int run_setup(struct nd_deploy *d, char *setup, size_t size)
 {
     const struct nd_config *c = &d->c;
@@ -156,14 +145,16 @@ static int run_setup(struct nd_deploy *d, char *setup, size_t size)
         "echo \"${p#/proc/}\"; return 0; done; return 1; }; "
         "refuse() { printf 'native-deploy: refused: %%s: cannot clear it\\n' \"$1\" >&2; "
         "exit 1; }; "
-        "state='%s/state'; test ! -L \"$state\"; "
+        "adopt=; state='%s/state'; test ! -L \"$state\"; "
         "mkdir -m 700 \"$state\" 2>/dev/null || test -d \"$state\"; "
         "exec 9> \"$state/collection.serial\"; flock 9; "
         "for old in '%s'/controller-*; do test -f \"$old/identity\" || continue; "
         "oboot=; read opid oborn oboot < \"$old/identity\" || true; "
         "test -n \"$oboot\" && ! thisboot \"$oboot\" || continue; "
         "! alive \"$opid\" \"$oborn\" \"$oboot\" || continue; "
-        "rm -f \"$old/identity\" \"$old/owner\"; rmdir \"$old\" || test ! -e \"$old\" || "
+        "rm -f \"$old/identity\" \"$old/owner\"; "
+        "if test -f \"$old/account\"; then rm -f \"$old/account\"; adopt=yes; fi; "
+        "rmdir \"$old\" || test ! -e \"$old\" || "
         "refuse \"$old\"; "
         "printf 'native-deploy: cleared: %%s: pid %%s of boot %%s\\n' "
         "\"$old\" \"$opid\" \"$oboot\" >&2; done; "
@@ -198,6 +189,41 @@ static int run_setup(struct nd_deploy *d, char *setup, size_t size)
         c->target, c->archive_sha, c->archive_sha, c->target, c->run, c->target, c->run, c->nonce,
         c->nonce, c->target, c->target, c->nonce);
 }
+/* The test account of maps for the run, which goes on the collection's
+ * command line, after the setup has made the claim. A machine without it gets
+ * it with the uid maps gives, its home TARGET/account, and the claim records
+ * that the run made it, before it exists, so that the remote cleanup removes
+ * one made in part too. A root with BusyBox makes it with BusyBox's adduser,
+ * and NixOS with shadow's useradd. An account of the name and the uid maps
+ * gives is one a deployment made, and so is one that a cleared claim recorded;
+ * the run takes it over. Any other keeps its uid, as a trial root keeps the GNU
+ * image's, unless that uid is root's or a mapped native id, which a case's own
+ * ids may take. */
+static int run_account(struct nd_deploy *d, char *out, size_t size)
+{
+    const struct nd_config *c = &d->c;
+    return nd_format(
+        out, size,
+        "if id '%s' >/dev/null 2>&1; then "
+        "if test -n \"$adopt\" || test \"$(id -u '%s')\" = %u; then : > \"$claim/account\"; fi; "
+        "else : > \"$claim/account\"; if test -x /bin/busybox; then "
+        "grep -q '^%s:' /etc/group || /bin/busybox addgroup -g %u '%s'; "
+        "/bin/busybox adduser -D -u %u -G '%s' -h '%s/account' '%s'; "
+        "else grep -q '^%s:' /etc/group || groupadd -g %u '%s'; "
+        "useradd -M -u %u -g '%s' -d '%s/account' -s /bin/sh '%s'; fi; fi; "
+        "uid=$(id -u '%s'); gid=$(id -g '%s'); "
+        "case ' 0 %s ' in *\" $uid \"*) printf 'native-deploy: account %s: uid %%s "
+        "is root or a mapped id\\n' \"$uid\" >&2; exit 1;; esac; "
+        "home=$(awk -F: -v u='%s' '$1 == u { print $6 }' /etc/passwd); test -n \"$home\"; "
+        "if test ! -d \"$home\"; then mkdir -p \"$home\"; chown \"$uid:$gid\" \"$home\"; fi; "
+        "printf 'native-deploy: account %s has uid %%s\\n' \"$uid\" >&2; "
+        "test ! -f \"$claim/account\" || "
+        "printf 'native-deploy: account %s is the run\\047s, which its cleanup removes\\n' >&2; ",
+        c->account, c->account, c->uid, c->account, c->uid, c->account, c->uid, c->account,
+        c->target, c->account, c->account, c->uid, c->account, c->uid, c->account, c->target,
+        c->account, c->account, c->account, c->ids, c->account, c->account, c->account, c->account);
+}
+
 /* The collection's command line. Under systemd the root's mounts are shared,
  * and a case's mount, of a volume or of its own /proc, would appear in every
  * namespace of the machine and stay there; so on such a root the collection
@@ -206,7 +232,7 @@ static int run_arguments(struct nd_deploy *d, char *command, size_t size)
 {
     const struct nd_config *c = &d->c;
     const char *build = !strcmp(c->architecture, "i686") ? "build" : "build/x86_64";
-    char words[4096] = "";
+    char words[4096] = "", account[4096];
     size_t used = 0;
     int n;
     for (n = 0; n < c->ncases; n++) {
@@ -215,8 +241,10 @@ static int run_arguments(struct nd_deploy *d, char *command, size_t size)
             return 0;
         used += (size_t)count;
     }
+    if (!run_account(d, account, sizeof(account)))
+        return 0;
     return nd_format(command, size,
-                     "private=; if awk '$5 == \"/\" && / shared:/ { s = 1 } END { exit !s }' "
+                     "private=; %sif awk '$5 == \"/\" && / shared:/ { s = 1 } END { exit !s }' "
                      "/proc/self/mountinfo; then private='unshare -m --propagation private'; fi; "
                      "exec $private \"$dest/tree/%s/tests/native/etude\" run native %s "
                      "--tree \"$dest/tree\" --arch '%s' "
@@ -225,8 +253,8 @@ static int run_arguments(struct nd_deploy *d, char *command, size_t size)
                      "--run '%s' --purpose '%s' --machine-id '%s' --kernel-sha256 '%s' --peer "
                      "'%s:%u' --outside-peer '%s' --interface '%s' "
                      "--address '%s' --gateway '%s' --far '%s' --empty '%s' --silent '%s' --%s",
-                     build, !strcmp(c->mode, "proof") ? "proof" : "", c->architecture, build,
-                     c->target, c->target, c->run, c->run, c->purpose, c->mac, c->kernel_sha,
+                     account, build, !strcmp(c->mode, "proof") ? "proof" : "", c->architecture,
+                     build, c->target, c->target, c->run, c->run, c->purpose, c->mac, c->kernel_sha,
                      c->peer, c->echo_port, c->peer, c->interface, c->network, c->gateway, c->far,
                      c->empty, c->silent, words);
 }
@@ -252,7 +280,9 @@ int nd_run(struct nd_deploy *d)
  * no owner record, which only a dead writer leaves, is removed, with a line
  * that says so once its rmdir has succeeded. A claim whose recorded process
  * still runs in this boot fails the cleanup, and so does a claim of another
- * deployment. */
+ * deployment. Before the claim goes, the test account that the run made, by
+ * the claim's record, goes with its group and its home under TARGET, so that
+ * nothing of the run's is left at the machine's login. */
 int nd_remote_cleanup(struct nd_deploy *d)
 {
     struct nd_process *process = NULL;
@@ -279,12 +309,23 @@ int nd_remote_cleanup(struct nd_deploy *d)
                    "if test -f \"$claim/owner\"; then test \"$(cat \"$claim/owner\")\" = '%s'; "
                    "if read pid born boot 2>/dev/null < \"$receipt\"; then valid; "
                    "if alive; then exit 1; fi; fi; else orphan=yes; fi; "
+                   "if test -f \"$claim/account\"; then if id '%s' >/dev/null 2>&1; then "
+                   "home=$(awk -F: -v u='%s' '$1 == u { print $6 }' /etc/passwd); "
+                   "if test -x /bin/busybox; then /bin/busybox deluser '%s'; "
+                   "else userdel -f '%s'; fi; "
+                   "case $home in '%s'/?*) rm -rf \"$home\";; esac; fi; "
+                   "if grep -q '^%s:' /etc/group; then if test -x /bin/busybox; then "
+                   "/bin/busybox delgroup '%s'; else groupdel '%s'; fi; fi; "
+                   "rm -f \"$claim/account\"; "
+                   "printf 'native-deploy: removed the account %s that the run made\\n' >&2; fi; "
                    "rm -f \"$receipt\" \"$claim/owner\"; rmdir \"$claim\"; "
                    "if test -n \"$orphan\"; then "
                    "printf 'native-deploy: cleared: %%s: no owner record\\n' \"$claim\" >&2; fi; "
                    "fi; exec 9>&-; "
                    "printf 'native-deploy: remote controller ended\\n'",
-                   guard, d->c.target, d->c.run, d->c.target, d->c.nonce, d->c.nonce))
+                   guard, d->c.target, d->c.run, d->c.target, d->c.nonce, d->c.nonce, d->c.account,
+                   d->c.account, d->c.account, d->c.account, d->c.target, d->c.account,
+                   d->c.account, d->c.account, d->c.account))
         return 0;
     return nd_ssh(d, "remote-cleanup", command, NULL, &process) == 0;
 }
