@@ -191,9 +191,9 @@ struct dshare {
 /* The words of a leaf of `stored`. */
 #define DSHARE_STORED_WORDS (SHMEM_LEAF / 32u)
 
-/* The longest a write-back pass holds the big lock over its words before it
- * lets the lock go, in microseconds, as the kernel's other long walks bound
- * their holds (`pressure.c`, `i915_gem_shrinker.c`). */
+/* The longest a write-back pass holds the big lock over its words and their
+ * pages before it lets the lock go, in microseconds, as the kernel's other
+ * long walks bound their holds (`pressure.c`, `i915_gem_shrinker.c`). */
 #define DSHARE_SLICE_US 2000u
 
 /* The record: the region map's part first, so the one is found from the
@@ -867,7 +867,12 @@ static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys
  * the write: the walk left the page read-only, and the pin's fault waits in
  * `mkwrite` for the file's lock. Linux refuses a long-term write pin of
  * such a mapping outright (writable_file_mapping_allowed,
- * mm/gup.c:1225-1260), as `pin_user` does. `*next` is set to the page
+ * mm/gup.c:1225-1260), as `pin_user` does. The big lock, which each
+ * page's write may let go as it sleeps, is let go after a page's write once
+ * it has been held DSHARE_SLICE_US (`bkl_mem_break`), since one word's 32
+ * writes through ext2 can take longer than that; the file's lock, held
+ * throughout, keeps a truncation and every new mark out meanwhile, and the
+ * next page is looked up after. `*next` is set to the page
  * after that word, or to `end` when no page is dirty. Returns the pages
  * written, or the first failure,
  * -EBUSY for a loop device's file or the write's error, with the pages
@@ -928,6 +933,9 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
             } else if (rc == 0 || rc == -ENOMEM) {
                 rc = page_rc;
             }
+            if (bkl_hold_us() >= DSHARE_SLICE_US) {
+                bkl_mem_break();
+            }
         }
     }
     vfs_node_unlock(&file);
@@ -958,11 +966,11 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
  * Returns 0, also when the record has no writer, which leaves no page dirty,
  * or the first failure. Under the big lock, which it gives to a waiter
  * between words (`sched_service_point`), as each word's sleeps let it go,
- * and lets go between words once it has held it DSHARE_SLICE_US
- * (`bkl_mem_break`), so that a pass over a large file whose writes all
- * find their blocks in the cache holds the lock for a few words at a time
- * whether or not another processor has claimed it; nothing but the record
- * of a failure allocates, and a refusal of that is answered
+ * and lets go between words and their pages once it has held it
+ * DSHARE_SLICE_US (`bkl_mem_break`), so that a pass over a large file whose
+ * writes all find their blocks in the cache holds the lock about that long
+ * at a time whether or not another processor has claimed it; nothing but
+ * the record of a failure allocates, and a refusal of that is answered
  * (`vfs_ino_err_set`).
  */
 static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
