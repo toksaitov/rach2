@@ -154,20 +154,28 @@ static struct mm *oom_spaces;
  * and has its free count under the min watermark only while it writes to
  * swap, and a working set that no longer fits, whose pages reclaim evicts
  * and the faults read straight back or wait for frames that reclaim gives a
- * few at a time, does both. A STALL_WINDOW in which reclaim sent out
- * STALL_PROGRESS_PART times as many pages as the working set read back, or
- * more, with no second that left the working set without a frame, is one
- * of progress, which starts the rule's time again: a load that fills
- * memory holds the pressure over the limit while it fills, and reads back
- * some pages of the programs beside it while it writes its own out, about
- * one for every 40 to 60 it sends, where a working set that no longer fits
- * reads back one for every 2 to 5. */
+ * few at a time, does both. A second in which reclaim sent out at least
+ * memory's frames over STALL_SENT_PART, and STALL_PROGRESS_PART times as
+ * many pages as were read back from swap, with no second of the last
+ * STALL_WINDOW that left the working set without a frame, is one of
+ * progress, which starts the rule's time again. A load that fills memory
+ * holds the pressure over the limit while it fills, and reads back a few
+ * pages of the programs beside it while it writes its own out, one for
+ * every 35 or more it sends; a working set that no longer fits reads back
+ * one for every 3 to 7 it sends, each to be sent out again. The file pages
+ * read back do not count, since the programs beside a load that fills
+ * memory read theirs back as often as a thrash does. A page counts once as
+ * it leaves for swap, written to an area or stored in the pool, and not
+ * again when the pool writes it to its slot. Once swap is full the slots
+ * that pages read back free let a few pages a second go out, where a load
+ * that fills memory sends some 14,000 a second to the LENOVO's disk; the
+ * part is a 256th of memory over ten seconds. */
 #define STALL_FULL_PCT      50u
 #define STALL_TICKS         (20u * TICK_HZ)
 #define STALL_WINDOW        (10u * TICK_HZ)
 #define STALL_REFAULT_PART  256u
 #define STALL_PROGRESS_PART 16u
-#define STALL_SECONDS       (STALL_WINDOW / TICK_HZ)
+#define STALL_SENT_PART     2560u
 
 /* Linux's vm.min_free_kbytes: the kilobytes from the reserve up to the min
  * watermark, int_sqrt(16 x the managed kilobytes) clamped to 128 and 262144
@@ -230,12 +238,10 @@ static uint32_t due_full, due_ticks;
 static uint64_t due_refaults;
 static int due_starved;
 static volatile int stall_due;
-/* The working set read back and the pages sent out by each of the last
- * STALL_SECONDS readings, oldest at `stall_seen` once `stall_seen_count`
- * is STALL_SECONDS, for the share of progress (`stall_progress`). Under the
- * big lock. */
-static uint64_t stall_read_seen[STALL_SECONDS], stall_out_seen[STALL_SECONDS];
-static uint32_t stall_seen, stall_seen_count;
+/* The pages sent out, each once, and the anonymous pages read back by the
+ * last reading, for the test of progress (`stall_progress`). Under the big
+ * lock. */
+static uint64_t stall_sent, stall_sent_back;
 
 /* The refusals logged in the window that began at `refuse_start`, and
  * those held back since: at most 10 in 5 seconds, as reclaim's records. */
@@ -1508,30 +1514,23 @@ static void short_note(size_t free)
     }
 }
 
-/** Keep this reading's working set read back, `read`, and pages sent out,
- * `out`, and say whether the last STALL_WINDOW was one of progress, as the
- * rule's comment says: reclaim sent out pages, STALL_PROGRESS_PART times
- * those read back or more, and no second of it had the working set left
- * without a frame, the last such second being `bare`. From the tick, under
- * the big lock. */
-static int stall_progress(uint64_t now, uint64_t read, uint64_t out, uint64_t bare)
+/** Keep this reading's pages sent out, `sent`, each counted once as it left
+ * for swap, and anonymous pages read back from swap and the pool, `back`,
+ * and say whether the second since the last reading was one of progress, as
+ * the rule's comment says: reclaim sent out a STALL_SENT_PART of memory or
+ * more, STALL_PROGRESS_PART times the pages read back or more, and no second
+ * of the last STALL_WINDOW had the working set left without a frame, the
+ * last such second being `bare`. `sent` falls back for a moment by the pages
+ * the pool is writing to their slots, which the pool counts at their load
+ * and the writer at their write. From the tick, under the big lock. */
+static int stall_progress(uint64_t now, uint64_t sent, uint64_t back, uint64_t bare)
 {
-    uint64_t read0 = read, out0 = out;
+    uint64_t sent0 = stall_sent, back0 = stall_sent_back;
 
-    if (stall_seen_count != 0) {
-        uint32_t oldest = stall_seen_count < STALL_SECONDS ? 0 : stall_seen;
-
-        read0 = stall_read_seen[oldest];
-        out0 = stall_out_seen[oldest];
-    }
-    stall_read_seen[stall_seen] = read;
-    stall_out_seen[stall_seen] = out;
-    stall_seen = (stall_seen + 1u) % STALL_SECONDS;
-    if (stall_seen_count < STALL_SECONDS) {
-        stall_seen_count++;
-    }
-    return out != out0 && out - out0 >= STALL_PROGRESS_PART * (read - read0) &&
-           now - bare >= STALL_WINDOW;
+    stall_sent = sent;
+    stall_sent_back = back;
+    return sent > sent0 && sent - sent0 >= frame_total_count() / STALL_SENT_PART &&
+           sent - sent0 >= STALL_PROGRESS_PART * (back - back0) && now - bare >= STALL_WINDOW;
 }
 
 /** Record the signs the second that ends at `now` saw, for `stall_note`:
@@ -1564,7 +1563,7 @@ static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
  * pressure is read once a second, and the rule's time starts again at a
  * reading that finds the pressure under STALL_FULL_PCT, or no tick that
  * found memory short, or neither sign of the working set thrown out, within
- * the last STALL_WINDOW, or a window of progress (`stall_progress`); it
+ * the last STALL_WINDOW, or a second of progress (`stall_progress`); it
  * starts only at a reading that finds a sign of its own second, so that a
  * load that held the pressure past the limit while it wrote memory out
  * does not bring its time to a stall that follows. The pressure is the
@@ -1590,7 +1589,7 @@ static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
  */
 static void stall_note(size_t free)
 {
-    uint64_t now = tick_count(), read, part, sign, bare;
+    uint64_t now = tick_count(), read, sent, part, sign, bare;
     struct swap_counts swapped;
     struct zswap_counts pooled;
     uint32_t full;
@@ -1610,12 +1609,13 @@ static void stall_note(size_t free)
     read = working_set_read_back();
     swap_counts(&swapped);
     zswap_counts(&pooled);
+    sent = swapped.pswpout + pooled.zswpout - pooled.zswpwb;
     swapped.pswpout += pooled.zswpout;
     stall_mark(now, read, swapped.pswpout);
     fresh = stall_back_at == now || stall_scant_at == now;
     bare = stall_scant_at > stall_bare_at ? stall_scant_at : stall_bare_at;
     sign = stall_back_at > bare ? stall_back_at : bare;
-    progress = stall_progress(now, read, swapped.pswpout, bare);
+    progress = stall_progress(now, sent, swapped.pswpin + pooled.zswpin, bare);
     if (full < STALL_FULL_PCT || now - stall_short_at >= STALL_WINDOW ||
         now - sign >= STALL_WINDOW || progress || (!stall_held && !fresh)) {
         stall_held = 0;
