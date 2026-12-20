@@ -735,6 +735,9 @@ A configuration adds these commands by importing a module of [nix/apps/](../nix/
 | `code` | `nix/apps/vscode` | `/run/current-system/sw/bin/code` | [code(1)](man1/code.1) |
 | `crysis.sh` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/crysis.sh` | [rach2-game(1)](man1/rach2-game.1) |
 | `git` | `nix/apps/git` | `/run/current-system/sw/bin/git` | [git(1)](man1/git.1) |
+| `git-receive-pack` | `nix/apps/git` | `/run/current-system/sw/bin/git-receive-pack` | [git(1)](man1/git.1) |
+| `git-upload-archive` | `nix/apps/git` | `/run/current-system/sw/bin/git-upload-archive` | [git(1)](man1/git.1) |
+| `git-upload-pack` | `nix/apps/git` | `/run/current-system/sw/bin/git-upload-pack` | [git(1)](man1/git.1) |
 | `glmark2-wayland` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/glmark2-wayland` | [glmark2-wayland(1)](man1/glmark2-wayland.1) |
 | `htop` | `nix/apps/htop` | `/run/current-system/sw/bin/htop` | [htop(1)](man1/htop.1) |
 | `idea` | `nix/apps/idea` | `/run/current-system/sw/bin/idea` | [idea(1)](man1/idea.1) |

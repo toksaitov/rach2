@@ -11,6 +11,9 @@ clion nix/apps/clion /run/current-system/sw/bin/clion
 code nix/apps/vscode /run/current-system/sw/bin/code
 crysis.sh nix/apps/gnu-programs /run/current-system/sw/bin/crysis.sh
 git nix/apps/git /run/current-system/sw/bin/git
+git-receive-pack nix/apps/git /run/current-system/sw/bin/git-receive-pack
+git-upload-archive nix/apps/git /run/current-system/sw/bin/git-upload-archive
+git-upload-pack nix/apps/git /run/current-system/sw/bin/git-upload-pack
 glmark2-wayland nix/apps/gnu-programs /run/current-system/sw/bin/glmark2-wayland
 htop nix/apps/htop /run/current-system/sw/bin/htop
 idea nix/apps/idea /run/current-system/sw/bin/idea

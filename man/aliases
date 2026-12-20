@@ -959,3 +959,9 @@ ibus-setup 1 ibus
 
 # Steam's check of Debian packages, brought in by the apps layer.
 steamdeps 1 steam
+
+# Git's programs that a Git of another machine runs over SSH, which the
+# installed system's nix/apps/git gives.
+git-receive-pack 1 git
+git-upload-archive 1 git
+git-upload-pack 1 git
