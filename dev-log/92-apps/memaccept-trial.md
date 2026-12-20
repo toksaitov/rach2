@@ -124,3 +124,26 @@ The rerun on 20 December failed too, by fewer cases. Case 2 and case 4 passed, t
 * The probes: from case 2 to case 4 the machine answered ping in bursts with gaps of up to 120 s, and SSH failed in the connect or the banner, as in the first run. The remote desktop dropped 8 of 11 connections over those cases.
 
 The run's records are in /var/tmp/6628-v/run on the testing host, readable by every team account: each case's kernel log, the probes' logs, the dropped connections' client logs, Unity's files and `bkl-long.log`. Cases 3 to 5 run again once #6657's fix has merged, with a new go; case 1 passes only on a root with the fonts link.
+
+## Cases 3 to 5 again
+
+Cases 3 to 5 ran again on 20 December, on #6657's swap writer and #6660's swapoff breaks. Case 4, case 5 and the next boot passed. Case 3 passed on the machine but failed by its SSH probes, since the machine answered neither ping nor SSH while a round's runaway filled the swap. Case 1 did not run: it fails on the installed root af6bf17e5 by Unity's missing fonts link, as in both runs above.
+
+**The run.** The boot was the milestone head 96d0cb52a (kernel SHA-256 d3b3c2c4850237b95e370803391ce95c663c876b5e1d454b69631ca423f34036), with 0deeabb74 (#6657), 2072688c7 (#6660), 748de035d (#6656), f5b0683aa (#6659) and 150d1bbd0 (#6644), once from the candidate slot on the installed root af6bf17e5.
+* QEMU first: the kernel booted os-real's image and ran case 5, and booted the NixOS desktop-check disk through `rach2.rootimage=` on /dev/loop0 with every unit started.
+* Swap was the partition labelled `swap`, 16777212 kB at priority 10, and the other settings as above, each read back.
+* `trial.sh run -c 3,4,5 -s 6` ran detached from the testing host over Tailscale from 13:49:42 to 14:10 (UTC+6). The boot back to the release took 38 s, both slots then read b3f35e973a60, and the lock was freed at 14:17.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | pgsteal kswapd, direct | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped | OOM kills | Rerun | Debian |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 3 exhaust | FAIL | 764 s | 696.8 s, 399.0 s | 2663, 6191065 | 11481181, 2407976 | 265.69 s | 82, 42, 266.64 s | 2, 1 | 3 | FAIL, 941 s | PASS in 182 s |
+| 4 data | PASS | 384 s | 193.9 s, 132.1 s | 1218472, 1837042 | 3384489, 412824 | 66.18 s | 118, 18, 10.18 s | 5, 2 | none | PASS, 549 s | PASS in 91 s |
+| 5 lock | PASS | - | - | - | - | 0.20 s | 3, 0, 0.18 s | 1, 0 | - | FAIL | FAIL by design |
+| 4, the next boot | PASS | - | - | - | - | - | - | - | - | PASS | e2fsck 0 |
+
+* Case 3 killed the runaway alone in each round, every time by no progress with the whole swap in use: 283.6, 224.7 and 245.5 s into the round, at 31232 MiB with 16474596, 16497664 and 16498312 kB swapped. sshd, rdpd, journald and tailscaled lived. The rerun's rounds took 452.9 and 424.6 s; #6657's writer shortened them, but a round still writes 16 GiB at about 58 MB/s, where QEMU ends a round in 54 to 68 s and Debian on this machine in 58 to 61 s (#6663's figures). While a round ran, the machine answered no ping and no SSH for up to 266 s. Case 3's kernel log has 1100 lines of `vm: user page: refused: free frames are the reserve's` and 486 of kheap's refusals. #6663 follows both the rate and the silence.
+* Case 4 passed: 5075 MiB in five kinds, 1299200 pages checked three times with 0 bad. Its swapoff left no area, no zswap page and SwapTotal 0, and the area came on again. The next boot found /data valid at the mount; it was the release's kernel, which has no #6627 check.
+* Case 5 passed: reclaim's longest hold 3229 us at `unmap-anon`, swap's 5758 us at `writer`. The rerun's swapoff hold of 267177 us is gone with #6660.
+* `bkl/long`: the writeback thread had no hold of 16 ms or more. The longest of any thread over the run was 19301 us, by memload; no reading of the drain held more than 12 of its 32 records. `mem_lock`'s `bkl_hold_max_us`, kept since the boot, read 1113687 us at the end.
+
+The run's records are in /var/tmp/6628-v/cases345 on the testing host, readable by every team account, without the run's password and rdpd's credentials. Case 3 runs again once #6663's fix has merged, with a new go. Case 1 passes only on a root with the fonts link.
