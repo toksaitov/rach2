@@ -10,7 +10,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -157,43 +156,39 @@ static pid_t holder(uid_t uid, const char *value, size_t bytes, int go[2], int r
     return pid;
 }
 
-/** Record and release the first two descriptor slots free to `dup`. */
-static void free_slots(int source, int fd[2])
+/** Return the managed memory, in bytes. */
+static size_t managed(void)
 {
-    fd[0] = dup(source);
-    fd[1] = dup(source);
-    require(fd[0] >= 0 && fd[1] >= 0 && close(fd[0]) == 0 && close(fd[1]) == 0,
-            "read first two free descriptors");
+    struct sysinfo info;
+
+    require(sysinfo(&info) == 0 && info.mem_unit == 1, "read managed bytes");
+    return info.totalram;
 }
 
-/** A failed creation leaves both slots free. `bad_fd` is a writable
- * array on a page that has no frame yet. */
-static void pairs_at_limit(int *bad_fd, int source)
-{
-    int next[2], actual[2];
-
-    free_slots(source, next);
-    require(pipe2(bad_fd, O_CLOEXEC) == -1 &&
-                (errno == EFAULT || errno == ENFILE || errno == ENOMEM),
-            "refuse pipe at reserve");
-    free_slots(source, actual);
-    require(actual[0] == next[0] && actual[1] == next[1], "pipe left descriptors free");
-    require(socketpair(AF_UNIX, SOCK_STREAM, 0, bad_fd) == -1 &&
-                (errno == EFAULT || errno == ENOMEM),
-            "refuse socketpair at reserve");
-    free_slots(source, actual);
-    require(actual[0] == next[0] && actual[1] == next[1], "socketpair left descriptors free");
-}
-
-/** Fill memory as the second user, wait for the reserve, then exercise
- * failed system calls and retry the store that triggers victim selection. */
+/**
+ * Fill memory as the second user, after 12 MiB, page by page until the
+ * kernel counts the kill of a victim, then let the fill go and fork once.
+ * Below the min watermark each fault reclaims for itself, and at the
+ * worker's floor in the reserve it is refused and waits for reclaim, which
+ * with nothing left to give has the OOM killer end the space with the
+ * highest adjustment, as Linux's direct reclaim does (`mem_balance`,
+ * `mem_oom_fault`, mm/pressure.c). The worker alone fills, so that no
+ * other process meets the shortage first: below the min watermark a fault
+ * of any process from user mode, root's too, has a victim chosen, and the
+ * SSH server takes many as the session starts. The free count is no sign
+ * of the kill, since the worker takes the victim's frames as they come
+ * back, so the kernel's count is read every 16 pages. A system call refused
+ * a frame waits for reclaim and runs again as a fault does
+ * (`mem_call_wait`), so none fails at the reserve to be tried.
+ */
 static pid_t faulting(int go[2], int ready[2])
 {
     pid_t pid = fork();
     volatile unsigned char *p;
+    unsigned long kills;
+    size_t bytes, i;
     char byte;
-    char *const command[] = {"/bin/oompressure", NULL};
-    char *const env[] = {NULL};
+    int status;
 
     require(pid >= 0, "fork pressure worker");
     if (pid != 0) {
@@ -203,45 +198,22 @@ static pid_t faulting(int go[2], int ready[2])
     close(ready[0]);
     identity(1002, "0");
     fill(12 * MIB);
-    p = mapping(2 * PAGE);
-    p[0] = 1;
+    bytes = managed();
+    p = mapping(bytes);
+    kills = vmstat("oom_kill");
     require(write(ready[1], "r", 1) == 1 && close(ready[1]) == 0, "pressure worker ready");
-    require(read(go[0], &byte, 1) == 1, "start pressure calls");
-    pid = fork();
-    if (pid == 0) {
-        _exit(1);
-    }
-    require(pid < 0 && errno == ENOMEM, "refuse fork at reserve");
-    require(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD, "fork left no child");
-    execve(command[0], command, env);
-    require(errno == ENOMEM, "refuse exec at reserve");
-    pairs_at_limit((int *)(p + PAGE), go[0]);
-    p[PAGE] = 42;
-    require(p[PAGE] == 42 && p[0] == 1, "retry pressure fault");
-    _exit(0);
-}
-
-/** Return the current managed memory and free frames, in bytes. */
-static struct sysinfo memory(void)
-{
-    struct sysinfo info;
-
-    require(sysinfo(&info) == 0 && info.mem_unit == 1, "read managed and free bytes");
-    return info;
-}
-
-/** Hold the remaining free frames down to the kernel's normal reserve. */
-static void fill_to_reserve(void)
-{
-    struct sysinfo info = memory();
-    size_t bytes = info.totalram, reserve = (bytes / PAGE / 32) * PAGE, i;
-    volatile unsigned char *p = mapping(bytes);
-
-    for (i = 0; i < bytes && memory().freeram > reserve; i += PAGE) {
+    require(read(go[0], &byte, 1) == 1, "start pressure faults");
+    for (i = 0; i < bytes && (i % (16 * PAGE) != 0 || vmstat("oom_kill") == kills); i += PAGE) {
         p[i] = 1;
     }
-    require(i != 0 && memory().freeram <= reserve, "reach frame reserve");
-    printf("oompressure: %lu bytes free at reserve\n", memory().freeram);
+    require(i != 0 && i < bytes && vmstat("oom_kill") == kills + 1, "fault until a victim ends");
+    require(munmap((void *)p, bytes) == 0, "let the fill go");
+    pid = fork();
+    if (pid == 0) {
+        _exit(0);
+    }
+    require(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, "fork after the kill");
+    _exit(0);
 }
 
 /** Read the ready byte of each of the three workers from `fd`, whose
@@ -293,9 +265,8 @@ static void pressure(void)
     require(score(victim, "oom_score_adj") == 950 && score(children[1], "oom_score") == 0 &&
                 score(victim, "oom_score") > score(children[2], "oom_score"),
             "rank workers by adjustment");
-    fill_to_reserve();
     require(write(go[1], "g", 1) == 1, "let worker fault");
-    require(reap(2) == 0, "complete allocation failure checks and retry fault");
+    require(reap(2) == 0, "survive the faults that end the victim");
     status = reap(0);
     require(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "kill adjusted worker");
     require(waitpid(children[1], &status, WNOHANG) == 0 && kill(1, 0) == 0, "keep protected tasks");

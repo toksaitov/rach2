@@ -411,7 +411,7 @@
         {"machine_id": "guest", "qemu": {"kernel": "kernel", "initrd": "oom-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 67108864, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
       ],
       "assertions": [
-        {"assertion_id": "ssh-session", "checks": "the same SSH session reports allocation failures, one OOM kill, surviving init and the retried fault", "source": "scenario"},
+        {"assertion_id": "ssh-session", "checks": "the same SSH session reports one OOM kill, init and the protected holder alive, and the faulting worker's faults at the reserve and its fork after the kill done", "source": "scenario"},
         {"assertion_id": "victim-log", "checks": "the kernel log names the victim that waitpid returned, its resident size and its adjustment", "source": "scenario"}
       ],
       "branches": [],

@@ -6,7 +6,9 @@
 
 #include "lifecycle.h"
 
-/** Match the PID reaped by the SSH workload to a nonempty resident size. */
+/** Match the PID reaped by the SSH workload to the kernel's line of its
+ * kill, `memory: oom: killed pid N (COMM), reason R, K kib resident, ...,
+ * oom_score_adj A`, with the 6 MiB it filled and its adjustment. */
 static int match_victim(const char *console, long pid)
 {
     char prefix[80];
@@ -17,8 +19,10 @@ static int match_victim(const char *console, long pid)
     snprintf(prefix, sizeof(prefix), "memory: oom: killed pid %ld (", pid);
     line = strstr(console, prefix);
     return line != NULL &&
-           sscanf(line + strlen(prefix), "%*[^)]), %lu kib resident, oom_score_adj %d", &kib,
-                  &adjustment) == 2 &&
+           sscanf(line + strlen(prefix),
+                  "%*[^)]), reason %*[^,], %lu kib resident, %*u kib swapped, %*u kib page "
+                  "tables, oom_score_adj %d",
+                  &kib, &adjustment) == 2 &&
            kib >= 6 * 1024u && adjustment == 950;
 }
 
