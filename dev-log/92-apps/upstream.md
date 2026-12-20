@@ -705,3 +705,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `nix/compat/default.nix` has each `fhs` program's bwrap script link the root's `/etc/localtime` to `/etc/zoneinfo/ZONE`, ZONE read from the system's own link, in place of nixpkgs' link, through `extraPreBwrapCmds`, in the commit that adds this entry. The same program then prints Asia/Bishkek.
 * Status: unreported.
 * Next: look for an existing report in NixOS/nixpkgs; a fix there could make the link from the host's link text, as Rach2 does, or give the root tzdata's `/usr/share/zoneinfo`.
+
+## FFmpeg's v4l2 demuxer releases a frame through its freed context after close
+
+* Project: FFmpeg 9.0.2, as mpv 0.42.0 of nixpkgs (`/nix/store/20fcxqk596pnfac7dw5bq0acnqm91njx-mpv-0.42.0`) reports it; the lines below are FFmpeg's master of 2026-12-21.
+* Fails: a program that still holds a packet of the v4l2 demuxer when it closes the input ends on SIGSEGV, or calls ioctl on a closed descriptor, when it frees that packet. `v4l2_read_close` (`libavdevice/v4l2.c:1052`) only warns `Some buffers are still owned by the caller on close`, unmaps the buffers and closes the device, and the demuxer's context, `ctx->priv_data`, is freed with the input. The packet's free callback, `mmap_release_buffer` (`libavdevice/v4l2.c:466`), then reads `s = buf_descriptor->s`, that freed context, and `enqueue_buffer` calls `v4l2_ioctl`, which is `s->ioctl_f` (`libavdevice/v4l2.c:165`), a function pointer read from the freed memory.
+* Found: 2026-12-21 on the LENOVO, milestone 92, task #6690, the user test's U32: `mpv av://v4l2:/dev/video0` showed the camera for 2 minutes in a headless desktop, and q ended it.
+* Reproduction: mpv printed the warning, `Exiting... (Quit)` and `Segmentation fault (core dumped)`, and the kernel logged `vm: fault: killing pid 77190: bad read at 0x7e96a500abc8 (err 0x15)`, an instruction fetch from a present page that is not executable, as a call through a pointer into data makes. A second run of 6 seconds quit with `ioctl(VIDIOC_QBUF): Bad file descriptor` four times and no fault: the freed context still held the old function pointer and the closed descriptor. A clip played from a file quit cleanly.
+* Evidence: the comments of task #6690. No core was kept: `coredumpctl` lists none.
+* Rach2: nothing; the kernel's SIGSEGV for the fetch is Linux's.
+* Status: unreported.
+* Next: repeat it on Linux with the same mpv and a UVC camera, under valgrind or ASan for the read of the freed context; look for an existing report in FFmpeg's tracker; a fix could keep the context alive with a reference count while buffers are out, or have `mmap_release_buffer` drop a buffer whose demuxer has closed.
