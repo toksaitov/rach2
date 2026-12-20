@@ -739,33 +739,37 @@ in
         };
         users.groups.greeter = { };
 
-        security.pam.services =
-          let
-            unix = "${config.security.pam.package}/lib/security/pam_unix.so";
-          in
-          {
-            desktop-session.startSession = true;
-            desktop-greeter.startSession = true;
-            # The stack that checks a password at the login window.
-            desktop-login = { };
-            # The stack through which the login service gives that password to
-            # the account's gnome-keyring-daemon: pam_unix checks it again and
-            # makes it the token that pam_gnome_keyring passes on.
-            desktop-keyring.text = ''
+        security.pam.services = {
+          desktop-session.startSession = true;
+          desktop-greeter.startSession = true;
+          # The stack that checks a password at the login window.
+          desktop-login = { };
+          # The stack through which the login service gives that password to
+          # the account's gnome-keyring-daemon: pam_unix checks it again and
+          # makes it the token that pam_gnome_keyring passes on.
+          desktop-keyring.text =
+            let
+              unix = "${config.security.pam.package}/lib/security/pam_unix.so";
+            in
+            ''
               account required ${unix}
               auth requisite ${unix}
               auth required ${pkgs.gnome-keyring}/lib/security/pam_gnome_keyring.so
             '';
-            # The stack of the session in which the login service sets up that
-            # keyring: pam_unix checks the password again, and pam_systemd
-            # opens a logind session of class background, for which logind
-            # starts the account's service manager and keeps the account.
-            desktop-keyring-session.text = ''
+          # The stack of the session in which the login service sets up that
+          # keyring: pam_unix checks the password again, and pam_systemd opens
+          # a logind session of class background, for which logind starts the
+          # account's service manager and keeps the account.
+          desktop-keyring-session.text =
+            let
+              unix = "${config.security.pam.package}/lib/security/pam_unix.so";
+            in
+            ''
               account required ${unix}
               auth requisite ${unix}
               session required ${config.systemd.package}/lib/security/pam_systemd.so
             '';
-          };
+        };
 
         # An account's session: a login on seat0, as the account, that ends when
         # the user logs out, and then gives the seat back to the login window.
