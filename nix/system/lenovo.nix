@@ -22,6 +22,7 @@ in
     ../apps/idea
     ../apps/java
     ../apps/libreoffice
+    ../apps/obs
     ../apps/prism
     ../apps/rider
     ../apps/slack
@@ -30,6 +31,7 @@ in
     ../apps/unity
     ../apps/vlc
     ../apps/vscode
+    ../apps/zoom
     ../containers
     ../memory
     ../python

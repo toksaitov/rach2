@@ -22,6 +22,7 @@ let
       ../../man/man1/code.1
       ../../man/man1/idea.1
       ../../man/man1/libreoffice.1
+      ../../man/man1/obs.1
       ../../man/man1/prism-appimage.1
       ../../man/man1/prismlauncher.1
       ../../man/man1/rach2-game.1
@@ -37,6 +38,7 @@ let
       ../../man/man1/wifi.1
       ../../man/man1/with-java25.1
       ../../man/man1/with-java8.1
+      ../../man/man1/zoom.1
       ../../man/man7/packages.7
       ../../man/man8/bootctl.8
       ../../man/man8/nix-init.8
