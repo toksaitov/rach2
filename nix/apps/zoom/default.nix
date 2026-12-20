@@ -1,10 +1,23 @@
 # Zoom Workplace 7.2.5.6661, the GNU root's own, run from there in bubblewrap.
-{ config, ... }:
+{ config, pkgs, ... }:
+let
+  zoom = config.rach2.gnu.program "zoom" "/usr/bin/zoom";
+in
 {
   imports = [ ../gnu ];
 
   rach2.apps.zoom = {
-    package = config.rach2.gnu.program "zoom" "/usr/bin/zoom";
+    # Zoom runs as a Wayland client and shares the screen through the portal
+    # only as the root's zoomus.conf says, which the root's session copies
+    # into a new home; the launcher does the same, overwriting nothing.
+    package = pkgs.writeShellScriptBin "zoom" ''
+      skel=''${RACH2_GNU_ROOT:-/run/rach2-gnu}/etc/skel/.config/zoomus.conf
+      if [ ! -e "$HOME/.config/zoomus.conf" ] && [ -e "$skel" ]; then
+        ${pkgs.coreutils}/bin/mkdir -p "$HOME/.config"
+        ${pkgs.coreutils}/bin/cp -n "$skel" "$HOME/.config/zoomus.conf"
+      fi
+      exec ${zoom}/bin/zoom "$@"
+    '';
     program = "bin/zoom";
     pages = [ ../../../man/man1/zoom.1 ];
     desktop = {
