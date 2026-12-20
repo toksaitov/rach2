@@ -35,13 +35,60 @@ These hold nothing; they wait for the sitting at the end of the open work, or fo
 ## Small, in the first batch
 
 * task/6632's rehearsal tool, `install.py` (f9d3329b9 to e92aadc47), is on no branch but its own: `dev-log/92-apps/lenovo-swap/` holds only `datacheck.py` and `swappart.sh`, and [review-brief.md](review-brief.md) said it would merge with #6632. Merge it or say in [lenovo-swap.md](lenovo-swap.md) that it stays out. No rebuild.
+  * Done by #6709: install.py's ten commits and run 13's record are on the milestone as 64ff35af3 to 1b7521554, the record under [lenovo-swap.md](lenovo-swap.md)'s new section after the carve on the LENOVO. 24a821f13 has datacheck.py and [lenovo-install.md](lenovo-install.md) name install.py beside them, where they named task/6632's branch. task/6632 can go.
 * `later/firefox-crash-dump` holds three commits on neither master nor the milestone (245a3aaba, cbb725252, b0f3f9ca9); its other two are on master as 41ccd8b6e and ac50fab5f. `later/kernel-stack-words` holds a25b1df74, a sentence for sched4's Readme. Decide each. No rebuild.
+  * `later/kernel-stack-words`, done by #6709: a25b1df74 is on the milestone as 5c1730fe5. Its sentence still describes `schedsmpmusl`, which judges each span by the run queues' `clock_task` since 1033be6f0. The branch can go.
+  * `later/firefox-crash-dump` stays out of this release, unmerged. #6407 left it out on purpose. cbb725252 lets the maker of a user namespace trace and read the processes in it, a change of who may look into another process, which needs a review of its own ([end-list.md](end-list.md)). b0f3f9ca9's two rows of `nsmusl` for what stays refused have never run. A crash dump is needed by no release case and by no program the owner uses. The branch stays for that later work; task/6407 holds two of its three commits and can go.
 * 183 task branches on origin are not ancestors of the milestone; 30 hold subjects on neither master nor the milestone (6074, 6193, 6199, 6201 to 6203, 6206, 6328, 6341, 6363, 6407, 6478, 6490, 6496, 6497, 6506, 6541, 6584, 6586, 6616, 6621-ab, 6627, 6632, 6638-kusbd, 6639, 6665, 6673, 6682, 6698, 6699). The ones read were versions from before a rebase that renamed them, as task/6665's scan work is on the milestone as cd27bf528 and 4a7c83fd9. task/6621-ab's 391135010 builds the comparison kernel. `sweep.sh` removes the merged ones; the rest need reading before they go. No rebuild.
+  * Read by #6709 at `d5ba64f3f`, as the table says. Each branch's commits whose subjects are on neither master nor the milestone were looked for at the head by their added lines, their identifiers and their cards' last comments. Only task/6632 held work this milestone lacked, now merged; task/6490 holds the one change still owed. The rest can go, task/6490 and `later/firefox-crash-dump` excepted.
+
+| Branch | Outcome | Where, or why |
+|---|---|---|
+| 6074, 6203 | landed | The four commits of the desktop's capture and encoding (fcc15b480, c1ae607a8, 2c18b84cd, e05b92e1e) are 740e59933, df8f5a653 and those after them; nine tenths and more of their lines are at the head. |
+| 6193 | landed | c529fc4bf's times of the generations check under TCG are in `nix/Readme.md`. |
+| 6199 | landed | ab3f85966's `open_cut` slot is in nsfs's operations. |
+| 6201 | obsolete | Its own IP_RECVERR queue, a825aeac4, taken back in ab237484d for the milestone's, f5d191e5d. |
+| 6202 | obsolete | The same IP_RECVERR of its own (aa3ebf286, 6611a2d74, a63e402bd), left out at the merge, as the card's last comment says. fd51e3f3b's three stubs are in `syscall_hosttest.c`. |
+| 6206 | landed | Versions from before a rebase of the release's step for the new system: 16734e8dd, 01d79a2b6, 8d14bed89 and the commits beside them. |
+| 6328 | landed | The rename cases, 04602868b; ext2cut's `check.py` has the movein, nested and damage-below volumes. |
+| 6341 | landed | 696edd6a3's rule, that a rename over a file may leave its source's removal in the cache, is in `name_unwritten` in a later form. |
+| 6363 | obsolete | Its seven repairs were made again on task/6358, which merged: `IORING_SETUP_SUBMIT_ALL`, `/proc/devices`' own inode and the four backings that report `POLLPRI` are at the head. |
+| 6407 | kept out | 245a3aaba and cbb725252, the crash dump's, as `later/firefox-crash-dump` above. |
+| 6478 | obsolete | 68f85801d's wait in init was not taken; #6481's repair, 852c5614b, merged in its place. |
+| 6490 | owed | 3063f2319 applies `vendor/hostap`'s patch in the GNU root's port of wpa_supplicant. It has never been built and goes in with the GNU root's next rebuild, which this release does not make. The branch is its only copy. |
+| 6496 | obsolete | 4957a887b's count of the deepest use of a kernel stack, taken out again in dc72e71f4 and left out by the card. f10eb4d09's sentence is 9f64371e5. |
+| 6497 | obsolete | The four commits the manager set aside (b1e157ba9, 9cce09ad6, 15b7ace4b, 48c068d69). c8b6685c0, 99dcf9b8c and 47fe4cbf1 fixed the fault, the last one's cap of four rounds in place of b1e157ba9. |
+| 6506 | landed | 20b3acf9c is 92304a984, with the row of `ia32.md` that 8d8051b8a held back. |
+| 6541 | landed | 77b8ad9c2 is edd72d28b and e6317a74a. |
+| 6584 | landed | Versions from before a rebase, d54d3b54b, b385f9140 and the commits beside them. b7b8c796b's lockup panics were taken out again by 03be1e298. |
+| 6586 | landed | f091edfff and bb892b82d. |
+| 6616 | landed | 6cad5b98c's steal time in `mem_lock`'s rows, and the stubs of 9a8ed3de1, f0d3fddb6 and cdacd5e07, are at the head. |
+| 6621-ab | obsolete | 391135010 built the comparison kernel without kusbd for the LENOVO's step, which has run. |
+| 6627 | landed | 82b9d677b and 825cc0c30, as 48243eaa7 and the commits before it. |
+| 6632 | merged | By #6709, as the first item says. |
+| 6638-kusbd | landed | dbcdfc657's count of the stall load's windows is `window_record` in `stall_scenario.c`, its limit raised to 24 since. |
+| 6639 | obsolete | 49df8309a's change of U23's expected kill; 60f15cb17 rewrote the same line for the `swap` rule. |
+| 6665 | landed | cc927f653, 1ea07b2f9 and 80a20f4e0 are cd27bf528 and 4a7c83fd9. |
+| 6673 | landed | bc1b4d516 is cefb6c7e2. |
+| 6682 | landed | 86eea7402 and 6d22b7d58. |
+| 6698 | landed | e04fd399a's line is in [owner-apps.md](owner-apps.md). |
+| 6699 | obsolete | Its own modules, 1fbacedff and 09f01ec11, gave way to 5b91f170f's `nix/apps/tools`, which has the same programs. |
+
 * `build/flow/lenovo` on MAC is no longer read by anything (#6622). Remove it. No rebuild.
+  * Left to the manager by #6709: it is on MAC.
 * The proof of the team keys' install, that a key from outside Tailscale is refused on the LENOVO, has not been shown (#6622). No rebuild.
+  * Left to the manager by #6709: it needs the LENOVO.
 * `desktop.sh -p` rewrites the owner's `~/.config/xfce4/xfce4-screenshooter` ([owner-apps.md](owner-apps.md)). It should leave the owner's files alone. No rebuild.
+  * Done by #6709 in f213c0fad. xfce4-screenshooter reads its settings at its start and writes them back at its exit (`src/main.c`, 248 and 331), with the run's folder among them. `-p` now runs it with `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` in a scratch directory under `/run`, which holds a copy of the account's settings made as the account, and removes it at the exit.
+  * Proof in QEMU on 21 December, on the installed system and kernel built from the task's tree on `d5ba64f3f`, with no seat, with a desktop of `test` drawn by pixman and settings of three lines dated 1 January in `test`'s home. The milestone's `-p` kept a 1280x720 picture and rewrote the settings, nine lines with a new time, and made `~/.cache` and `~/.local/share`. The new `-p` kept the same picture, and the settings kept their bytes and time; nothing in `test`'s home was newer than the picture's start, with the settings there and without them, and no scratch directory was left. The run then ended with status 0.
 * #6336: no card records whether the LENOVO's GRUB core has been written again since its images lost their comment lines. The release's install writes it; check its log. Install.
+  * Left to the manager by #6709: the log is the release's install on the LENOVO.
 * [end-list.md](end-list.md)'s small items have not been read again since 17 December. Read them against the head in this batch. No rebuild.
+  * Read by #6709, each against the head and the machines this account can read:
+    * The remote branches of closed cards: `land/6321`, `land/6341` and `later/6314-dir-names` hold no subject missing from master or the milestone, and can go. The other task branches are the item above.
+    * #6069, `/Volumes/storage/nix-cache-proof` on MAC: still open, for the manager on MAC.
+    * #6201, #6202: `build/nix/t6202-apps` is gone from loop d's clone, toksaitov-d's. `build/nix/t6201-apps` in loop m's: still open, for the manager; this account cannot read that clone.
+    * #6191, #6199, #6203, the payloads in the testing copy, and #6324, #6328, #6341, the scratch and worktrees in loop m's clone: still open, for the manager; this account cannot read either.
 
 ## Left for later
 
