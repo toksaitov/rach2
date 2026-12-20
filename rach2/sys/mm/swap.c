@@ -1136,7 +1136,8 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
     }
     jobs_sort(writes, disk);
     for (i = 0; i < disk; i += run) {
-        for (run = 1, span = 1; i + run < disk; run++) {
+        span = 1;
+        for (run = 1; i + run < disk; run++) {
             gap = run_gap(&writes[i + run - 1], &writes[i + run]);
             if (gap < 0 || span + (uint32_t)gap + 1u > CLUSTER) {
                 break;
