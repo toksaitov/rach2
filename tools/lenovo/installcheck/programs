@@ -52,3 +52,46 @@ fd fd
 shellcheck ShellCheck
 opencode opencode
 agy agy
+make GNU make
+autoconf Autoconf
+automake Automake
+bison Bison
+flex flex
+m4 GNU M4
+pkg-config pkg-config
+tcc TinyCC
+gcov gcov
+ccmake ccmake
+node Node.js
+qemu-system-x86_64 QEMU
+vi vi
+xxd xxd
+ed ed
+hexedit hexedit
+dos2unix dos2unix
+file file
+tree tree
+zip Zip
+unzip UnZip
+jq jq
+bc bc
+sqlite3 SQLite
+ascii ascii
+gpg GnuPG
+ffmpeg FFmpeg
+wget Wget
+dig dig
+whois whois
+traceroute traceroute
+socat socat
+telnet telnet
+netstat netstat
+lsof lsof
+killall killall
+iostat iostat
+lspci lspci
+lsusb lsusb
+tmux tmux
+screen GNU Screen
+muse Muse Code
+git-upload-pack Git's programs for SSH
