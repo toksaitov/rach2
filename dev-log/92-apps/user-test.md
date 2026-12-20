@@ -511,8 +511,8 @@ L, from the Mac.
 
 To its sign-in page and no further.
 
-* Steps: Q: as `desktop` at the machine, start Telegram from the menu; close its window, open it again from its tray icon, and quit from the tray's menu. Then the same in `second`'s remote session. L: the same in `test`'s remote session, whose desktop is drawn on the GPU.
-* Sees: the window opens within seconds, whole, with the sign-in page; a closed window comes back from the tray; quitting leaves no process. In the remote sessions the window shows as at the machine, not only the tray's icon.
+* Steps: Q: as `desktop` at the machine, start Telegram from the menu; minimize its window and bring it back by a click on its tray icon, minimize it again and bring it back by the tray menu's Open Telegram, and quit from the tray's menu. Before the sign-in, closing the window ends Telegram, as upstream does at its welcome page, so the window is minimized instead. Then the same in `second`'s remote session. L: the same in `test`'s remote session, whose desktop is drawn on the GPU.
+* Sees: the window opens within seconds, whole, with the sign-in page; a minimized window comes back to the front from the tray's icon and from its menu; quitting leaves no process. In the remote sessions the window shows as at the machine, not only the tray's icon.
 * Time: menu to window, for each.
 * Pictures: `u27-local` (Q), `u27-remote`.
 
