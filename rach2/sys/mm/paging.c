@@ -4980,9 +4980,15 @@ static uintptr_t swap_next_of(struct mm *mm, uintptr_t va, int area)
     return 0;
 }
 
+/* The pages `paging_swap_unuse` reads back between two breaks of the big
+ * lock, which swapoff's call holds: a page in zswap's pool comes back with
+ * no wait for the disk, so the lock would stay held from one to the next. */
+#define UNUSE_BATCH 16u
+
 int paging_swap_unuse(struct mm *mm, int area)
 {
     uintptr_t va = 0;
+    uint32_t pages = 0;
     int rc = 0;
 
     mmap_read_lock(mm);
@@ -4993,6 +4999,8 @@ int paging_swap_unuse(struct mm *mm, int area)
         }
         if (!vm_resolve_forced(mm, va)) {
             rc = current_proc && current_proc->frame_refused ? -ENOMEM : -EIO;
+        } else if (++pages % UNUSE_BATCH == 0) {
+            bkl_mem_break(); /* the walk keeps only `va` */
         }
     }
     mmap_unlock(mm);
