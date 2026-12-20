@@ -120,6 +120,14 @@ static struct mm *oom_spaces;
  * journald and sshd's listener (nix/memory). */
 #define RESERVE_SPARED_ADJ (-500)
 
+/* The part of its score a space loses each second of the reserve's ranking
+ * (`rank_note`), so that the score holds about the frames of the last 16
+ * seconds: a runaway whose faults stop when swap is full stays first through
+ * the stall rule's 20 s to its kill, where a score halved each second fell
+ * below systemd-timesyncd's in case 3's guest, which was then refused at the
+ * reserve while the runaway took from it. */
+#define RANK_DECAY_PART 16u
+
 /* How long direct reclaim must have made no progress, beside the
  * RECLAIM_RETRIES reclaims, before it chooses a victim: a second, so that a
  * burst kills nothing and only a stall that lasts does. */
@@ -483,7 +491,9 @@ static int rank_first(const process_t *p)
            !oom_system_task(p);
 }
 
-/** Count a frame given to the current thread toward its space's rank. */
+/** Count a frame given to the current thread, or refused it, toward its
+ * space's rank: a refused fault asks again a tick later, so a runaway that
+ * waits at the reserve still counts what it asks for. */
 static void rank_count(void)
 {
     struct mm *mm = current_proc && !in_interrupt() ? current_proc->mm : NULL;
@@ -575,17 +585,17 @@ static int may_take(int user_page, size_t *floor, int *turn)
     return current_proc->frame_turn > 0;
 }
 
-/** `may_take`'s answer, with its marks: a frame given counts toward the
- * space's rank (`rank_count`), and a refusal gives the thread a turn of
- * FRAME_TURN frames, and one at the floor itself keeps a sixteenth of the
- * reserve above each floor for such turns for FRAME_KEEP_TICKS, in which a
- * thread with no turn left is refused below it. Frames come back from the
- * swap writer as its writes end, a few hundred at a time, and whoever asks
- * first takes them: a program that takes memory without pause asks at once
- * and a refused thread a tick later, so without turns the first takes them
- * all and the others wait for its end. Linux's direct reclaim frees most
- * pages for the caller itself, as zswap stores them; here only the writer
- * frees them. */
+/** `may_take`'s answer, with its marks: a frame given or refused counts
+ * toward the space's rank (`rank_count`), and a refusal gives the thread a
+ * turn of FRAME_TURN frames, and one at the floor itself keeps a sixteenth
+ * of the reserve above each floor for such turns for FRAME_KEEP_TICKS, in
+ * which a thread with no turn left is refused below it. Frames come back
+ * from the swap writer as its writes end, a few hundred at a time, and
+ * whoever asks first takes them: a program that takes memory without pause
+ * asks at once and a refused thread a tick later, so without turns the
+ * first takes them all and the others wait for its end. Linux's direct
+ * reclaim frees most pages for the caller itself, as zswap stores them;
+ * here only the writer frees them. */
 int mem_may_take(int user_page)
 {
     size_t floor;
@@ -598,6 +608,7 @@ int mem_may_take(int user_page)
         rank_count();
         return 1;
     }
+    rank_count();
     current_proc->frame_turn = FRAME_TURN;
     if (frame_free_count() <= floor) {
         frames_kept_until = (uint32_t)tick_count() + FRAME_KEEP_TICKS;
@@ -1620,10 +1631,10 @@ static void stall_note(size_t free)
 }
 
 /**
- * Rank the spaces by the frames their threads took, once a second from the
- * tick (`rank_count`): each space's score is half its last and the frames
- * of the second that ended, so that it follows a load over a few seconds,
- * and the space with the highest ranks first for the next second, the one
+ * Rank the spaces by the frames their threads took or were refused, once a
+ * second from the tick (`rank_count`): each space's score loses a
+ * RANK_DECAY_PART and gains the frames of the second that ended, and the
+ * space with the highest ranks first for the next second, the one
  * the whole reserve is kept from (`reserve_floor`). A space that took
  * nothing ranks nowhere. A spared process's space, pid 1's, a kernel
  * thread's or one at RESERVE_SPARED_ADJ or below, may rank first, and then
@@ -1647,7 +1658,7 @@ static void rank_note(void)
             continue;
         }
         taken = mm->rank_second == second ? mm->rank_taken : 0;
-        mm->rank_score = mm->rank_score / 2u + taken;
+        mm->rank_score = mm->rank_score - mm->rank_score / RANK_DECAY_PART + taken;
         mm->rank_scored = second;
         if (mm->rank_score > best) {
             best = mm->rank_score;
