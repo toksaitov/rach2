@@ -49,9 +49,11 @@
  * to be looked at again, when the others gave too little. */
 #define LRU_RESCUE 16u
 
-/* The most evictions the shadow table remembers, a power of two: 2 MiB of
- * the heap. */
-#define LRU_SHADOWS_MOST 262144u
+/* The share of the heap's region the shadow table may take at most: a
+ * sixteenth. On x86-64, whose region is an eighth of memory, two slots for
+ * each frame always fit, a 256th of memory; on i686 the table takes at most
+ * 16 MiB of the region's 256 MiB. */
+#define LRU_SHADOWS_SHARE 16u
 
 /* The bits below the clock in a shadow's value (LRU_SHADOW_*, lru.h). */
 #define SHADOW_CLOCK 2
@@ -112,15 +114,22 @@ static uint32_t lru_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_cont
 
 static struct mem_shrinker _shrinker = MEM_SHRINKER_INIT("lru", NULL, lru_shrinker_scan, NULL);
 
-/** Make the shadow table, two slots for each frame up to LRU_SHADOWS_MOST,
- * since a page evicted later takes the slot of any it hashes with, or none
- * when the heap has no room for it. */
+/** Make the shadow table, two slots for each frame, since a page evicted
+ * later takes the slot of any it hashes with, in a power of two of slots
+ * within LRU_SHADOWS_SHARE of the heap's region, or none when the heap has
+ * no room for it. A refault is recent only within as many evictions as
+ * memory holds pages (`shadow_recent`), so a table for fewer forgets the
+ * evictions of a working set larger than it, whose faults then count as no
+ * stall and no read back, where Linux, whose shadows the page cache and the
+ * swap cache keep, finds them. */
 static void shadows_init(size_t frames)
 {
     uint32_t n = 1, pages;
+    uint32_t most =
+        kheap_region_pages() / LRU_SHADOWS_SHARE * (PAGE_SIZE / sizeof(struct lru_shadow));
     struct lru_shadow *t;
 
-    while (n < 2 * frames && n < LRU_SHADOWS_MOST) {
+    while (n < 2 * frames && 2u * n <= most) {
         n <<= 1;
     }
     pages = (uint32_t)((n * sizeof(struct lru_shadow) + PAGE_SIZE - 1) / PAGE_SIZE);
