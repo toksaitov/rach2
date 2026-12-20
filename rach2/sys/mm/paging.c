@@ -1175,26 +1175,28 @@ static void spaces_drop(struct vm_spaces *s, uint32_t i)
 
 /**
  * Add `mm` to the list `s` of a device object's spaces (vm.h) unless it is
- * on it, taking off first the spaces whose last user has gone: 0, or
- * -ENOMEM when the list could not grow. The array grows by a new one, which
- * the allocation may sleep for, so the list is read again after it. The
- * big lock is held.
+ * on it, taking off the spaces whose last user has gone: 0, or -ENOMEM when
+ * the list could not grow. The array grows by a new one, which the
+ * allocation may sleep for, so the list is read again after it. The big
+ * lock is held.
  */
 static int spaces_add(struct vm_spaces *s, struct mm *mm)
 {
     struct mm **grown;
     uint32_t i, cap;
+    int found;
 
     for (;;) {
-        for (i = 0; i < s->count;) {
-            if (s->mm[i] == mm) {
-                return 0;
-            }
+        for (i = 0, found = 0; i < s->count;) {
             if (!s->mm[i]->dir) {
                 spaces_drop(s, i);
             } else {
+                found |= s->mm[i] == mm;
                 i++;
             }
+        }
+        if (found) {
+            return 0;
         }
         if (s->count < s->cap) {
             mm_hold(mm);
