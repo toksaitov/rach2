@@ -2537,6 +2537,13 @@ void wq_wake_all(wait_queue_t *wq)
     }
 }
 
+/** Mark the wait `done` ended and wake `wq`, as `wq_wake_all` counts it. */
+void wq_complete(wait_queue_t *wq, volatile int *done)
+{
+    *done = 1;
+    wq_wake_all(wq);
+}
+
 /**
  * A description wait: it ends when `cond` holds, and a call of another
  * process that a row runs in a sleep parks until the row resumes it, then

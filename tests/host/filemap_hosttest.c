@@ -313,6 +313,13 @@ void kunmap_temp(void *va)
     (void)va;
 }
 
+/** Mark the wait `done` ended; no thread sleeps in a row's read. */
+void wq_complete(wait_queue_t *wq, volatile int *done)
+{
+    (void)wq;
+    *done = 1;
+}
+
 /* Whether a processor's own mapping (`kmap_cpu`) is held, which no write
  * of the file, a sleep in the kernel, may come under. */
 static int cpu_mapped;
