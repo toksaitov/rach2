@@ -19,8 +19,9 @@
 # `make` builds what the machine needs at this tree's commit and the systems
 # of machine/systems.nix, makes the machine's disk with disk.py and its swap
 # disk of SWAP_GIB GiB, or 8, whose one partition is a swap area with the
-# label `swap` that nix/memory names, and
-# drops the overlay of an earlier disk, with all that machine wrote. `start`
+# label `swap` that nix/memory names, and drops the overlay of an earlier
+# disk, with all that machine wrote. The disk's first start takes KVM when
+# /dev/kvm is there, as the machine's own does. `start`
 # starts the machine through ../../system/installed-desktop/run.sh with the
 # swap disk and the forwards of the plan's U7, U8 and U9, and returns at its
 # login window. A start through the disk's own menu keeps the kernel's line
@@ -139,6 +140,12 @@ do_make()
     [ "$(blkid -p -O 1048576 -s LABEL -o value "$swap")" = swap ] ||
         fail "$swap: no swap area labelled swap in its partition"
     say "disk: the installed machine"
+    # Under TCG, which a shared host's RACH2_QEMU_ACCEL chooses for its suites,
+    # the disk's first start can outlast disk.py's waits; run.sh takes KVM too.
+    if [ -w /dev/kvm ]; then
+        RACH2_QEMU_ACCEL=kvm
+        export RACH2_QEMU_ACCEL
+    fi
     python3 -I "$here/disk.py" "$RACH2_DESKTOP" "$top"/build/user-test/system*
     rm -f "$RACH2_DESKTOP/disk.qcow2" "$RACH2_DESKTOP/backing" "$RACH2_DESKTOP/cmdline"
     say "made: start it with: sh $0 start"
