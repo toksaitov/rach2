@@ -94,3 +94,33 @@ The acceptance failed on 20 December. The kernel ran was built before the fixes 
 * After the stall, logind stopped answering on the system bus, so every login waited 25 s for its session's scope. `trial.sh`'s ssh gave up after 15 s, and now waits 60 s. #6652's last comment has the readings.
 
 The run's records are in /var/tmp/6628-m/run on the testing host, readable by every team account: each case's kernel log, the probes' logs, `bkl-long.log` and the counters at the end. The rerun boots a kernel with those fixes, which needs a new go. Start its `run` detached with `setsid nohup` and wait on its PID in background commands of under 2 hours each, since a stall can stretch the run past the tool's limit.
+
+## The rerun
+
+The rerun on 20 December failed too, by fewer cases. Case 2 and case 4 passed, the next boot passed, and the kills of case 2 and case 3 came from the kernel's rules. Case 1 failed by Unity alone, case 3 by its SSH probes, and case 5 by one hold of swapoff's.
+
+**The run.** The boot was the milestone head a98409a8a (kernel SHA-256 44e0f22a8be71a2b464659ccdadf910df558f77a03a06f9c2b0c94d01b32d16a), with #6646's, #6647's, #6648's and #6653's fixes, once from the candidate slot on the installed root af6bf17e5.
+* QEMU first: the kernel booted os-real's image and ran case 5, and booted the NixOS desktop-check disk through `rach2.rootimage=` on /dev/loop0 with every unit started.
+* Swap was the partition labelled `swap`, 16777212 kB at priority 10, and the other settings as above, each read back.
+* `trial.sh run -s 6` ran detached from the testing host over Tailscale from 11:20:49 to 12:23:42 (UTC+6), every case to its verdict. The boot back to the release took 50 s, both slots then read b3f35e973a60, and the lock was freed at 12:31.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | pgsteal kswapd, direct | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped | OOM kills | First run | Debian |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 workload | FAIL | 1836 s | 0.0 s, 0.0 s | 0, 0 | 0, 0 | 1.57 s | 916, 0, 1.92 s | 31, 0 | none | FAIL, 2302 s | loads PASS in 906 s |
+| 2 stall | PASS | 356 s | 264.4 s, 89.0 s | 38113, 1153464 | 2824790, 1845053 | 79.91 s | 77, 24, 16.85 s | 4, 2 | 1 | FAIL, 1412 s, no kill | FAIL by design in 201 s |
+| 3 exhaust | FAIL | 941 s | 869.8 s, 581.0 s | 1715, 4067334 | 6079589, 6024546 | 86.71 s | 121, 80, 18.26 s | 4, 3 | 3 | FAIL, 2652 s | PASS in 182 s |
+| 4 data | PASS | 549 s | 407.0 s, 276.9 s | 661361, 1849751 | 3568087, 2191794 | 120.04 s | 112, 37, 19.38 s | 3, 3 | none | stopped | PASS in 91 s |
+| 5 lock | FAIL | - | - | - | - | 0.20 s | 3, 0, 0.18 s | 0, 0 | - | FAIL | FAIL by design |
+| 4, the next boot | PASS | - | - | - | - | - | - | - | - | PASS | e2fsck 0 |
+
+* Case 1 failed by Unity. Its editor ended at about 11:27 with status 139 on the same null font asset as in the first run (`Unable to load font face for [LegacyRuntime]`, then SIGSEGV in `FontAsset::GetLineGap`), since the installed root still lacks 0b4e945d4's fonts link; on this root case 1 cannot pass. Rider, CLion and Steam lived to the case's end, status 0, now that the case counts its 1800 s by the clock (47febe672).
+  * Ping's one gap over 1 s was 1.57 s, ending at 11:26:05. `bkl/long` has no hold of 16 ms or more within 7 s of it. SSH and the remote desktop kept to their bounds.
+  * No swap was used. The least MemAvailable was 4638140 kB, the 2 GiB tmpfs read back with 0 bad pages, and the cycler made 31753 sweeps of 4096 MiB.
+* Case 2 passed. The stall rule killed the worker at 500 33.5 s after the touches began, with 16383 MiB of swap free at the case's start, and the load that makes progress wrote 20306 MiB with no death. The probes over the case: ping silent up to 79.91 s, 24 of 77 SSH probes failed.
+* Case 3 killed the runaway alone in each round, and sshd, rdpd, journald and tailscaled lived, but 80 of 121 SSH probes failed. Rounds 1 and 2 ended by no progress, 452.9 s and 424.6 s in, at 30976 MiB with the whole swap in use, 16180340 and 16182300 kB; round 3 ended by the stall rule 50.9 s in, at 15360 MiB. The manager read in MAC's netconsole that reclaim wrote nothing back and every user page was refused at the reserve through round 1 (#6657).
+* Case 4 passed: 5075 MiB in five kinds, 1299200 pages checked three times with 0 bad. Its swapoff brought back 2372468 kB and left no area, no zswap page and SwapTotal 0, and the area came on again. The next boot found /data valid at the mount; it was the release's kernel, which has no #6627 check.
+* Case 5 failed by swapoff's hold alone: 267177 us, 252917 us of it running, at the site `swapoff`, in case 4's read-back of shared pages from the zswap pool (#6660). Reclaim's longest hold was 3505 us; the first run's 145588 us at `i915` is gone with #6648.
+* `bkl/long`: the writeback thread's longest hold was 17917 us. The longest of any thread was 1345606 us, at 357 s in case 1, by a `pool-spawner` thread whose process ended on a signal and closed an inotify instance (#6661).
+* The probes: from case 2 to case 4 the machine answered ping in bursts with gaps of up to 120 s, and SSH failed in the connect or the banner, as in the first run. The remote desktop dropped 8 of 11 connections over those cases.
+
+The run's records are in /var/tmp/6628-v/run on the testing host, readable by every team account: each case's kernel log, the probes' logs, the dropped connections' client logs, Unity's files and `bkl-long.log`. Cases 3 to 5 run again once #6657's fix has merged, with a new go; case 1 passes only on a root with the fonts link.
