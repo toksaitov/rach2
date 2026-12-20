@@ -1669,12 +1669,14 @@ static int64_t owner_id(const char *options, const char *name, uint32_t none)
 }
 
 /** Whether the option at `p`, which a comma or the end of the text ends, is
- * one tmpfs has: a name with a value or one of the bare ones. An empty one
- * is taken, as on Linux. */
+ * one tmpfs has: a name with a value, one of the bare ones, or `huge=never`,
+ * the one value of `huge=` that Linux's tmpfs takes on a kernel whose tmpfs
+ * has no huge pages, as NixOS mounts /tmp with it. An empty one is taken, as
+ * on Linux. */
 static int option_known(const char *p)
 {
-    static const char *const names[] = {
-        "mode=", "size=", "nr_blocks=", "nr_inodes=", "uid=", "gid=", "noswap", "inode64"};
+    static const char *const names[] = {"mode=", "size=",  "nr_blocks=", "nr_inodes=", "uid=",
+                                        "gid=",  "noswap", "inode64",    "huge=never"};
     uint32_t i, n;
 
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {

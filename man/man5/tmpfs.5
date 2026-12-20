@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 21, 2026
 .Dt TMPFS 5
 .Os
 .Sh NAME
@@ -105,6 +105,13 @@ those of shared memory do
 A remount cannot add it, as on Linux.
 .It Ql inode64
 Changes nothing: inode numbers have 64 bits.
+.It Ql huge=never
+Changes nothing: a file's pages are never huge pages.
+The other values of
+.Ql huge= ,
+which ask for huge pages, fail with
+.Er EINVAL ,
+as on a Linux kernel whose tmpfs has none.
 .El
 .Pp
 A value that is no number, an id the caller's user namespace does not map,

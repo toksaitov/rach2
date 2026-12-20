@@ -61,6 +61,7 @@ A regular file's seals are the `TMPFS_SEAL_` bits, which have the values of `fcn
 * The files are in memory only: an unmount or a reboot loses them.
 * The seals do not reach a shared mapping: `mmap(2)` maps a file sealed against writing writable, a mapping made before the seal goes on writing, and `F_SEAL_WRITE` is added while one exists. On Linux the three fail.
 * There is no per-user quota, which Linux's tmpfs has with `usrquota`.
+* A file's pages are never huge pages: `huge=never` is taken and changes nothing, and the other values of `huge=` are `EINVAL`, as on a Linux kernel without transparent huge pages for tmpfs.
 * The `system.` namespace, Linux's POSIX ACLs, is `EOPNOTSUPP`.
 * A lookup and a rename take time in proportion to the names in the directory, and a whole listing in proportion to their square.
 
