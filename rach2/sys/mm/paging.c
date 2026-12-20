@@ -6058,7 +6058,8 @@ static void walk_space(struct mm *mm,
  * is cleared first, so that no stale mark passes a space. A walk that
  * waited for a lock starts again from the first record with a new number
  * and changes every space again, since the big lock may have been free
- * during the wait and a thread of a space already changed may have faulted
+ * during the wait, and is let go before it once the walk has held it 2 ms
+ * (`walk_again`), and a thread of a space already changed may have faulted
  * the object back in; only the last pass, which waits for nothing, runs
  * whole under the big lock, as Linux's unmap_mapping_pages holds
  * i_mmap_rwsem across its whole walk (mm/memory.c:3822-3838). Each space is
@@ -6092,6 +6093,7 @@ again:
         }
         held = zap_lock(mm, &taken);
         if (held < 0) {
+            walk_again();
             goto again;
         }
         mm->zaps++;
@@ -6182,7 +6184,8 @@ static int zap_listed_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t 
 }
 
 /** As `walk_where`, over the spaces of the list alone: a wait for a space's
- * lock lets the big lock go, and the walk starts again from the first, so
+ * lock may let the big lock go, as `walk_again` does once the walk has held
+ * it 2 ms, and the walk starts again from the first, so
  * that its last pass runs whole under the big lock. The list changes only
  * under the big lock, and a fault adds its space under it before it reads
  * the count of zaps (`device_fault`), so a space taken off here, which has
@@ -6208,6 +6211,7 @@ again:
             continue;
         }
         if (zap_lock(mm, &taken) < 0) {
+            walk_again();
             goto again;
         }
         mm->zaps++;
