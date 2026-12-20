@@ -661,3 +661,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `nix/desktop/panel-tray-activation.patch` has the tray ask GTK's launch context for a token, made with the seat and the serial of the click, and give it to the item by `ProvideXdgActivationToken` before `Activate` and `SecondaryActivate`, and before a menu item's click from an emission hook of `GtkMenuItem::activate`, which runs before libdbusmenu's handler. Qt keeps the token for the next window it raises (`src/gui/platform/unix/dbustray/qstatusnotifieritemadaptor.cpp:143`). With it, on Rach2 in QEMU, the icon's click and Open Telegram each brought the minimized window back and active, at the machine and over the remote desktop; on the same system without it neither did.
 * Status: unreported.
 * Next: xfce4-panel's master of 2026-12-20 has no `ProvideXdgActivationToken` either; look for an existing report on Xfce's GitLab, then send the patch.
+
+## Rider starts a new solution's first form at a framework no installed SDK targets
+
+* Project: JetBrains Rider 2026.3.1 for Linux x64, `rider/JetBrains.Rider-2026.3.1.tar.gz`, SHA-256 `2109cb6526e951fafd581f94ca5a1409f58623d52160fac77b3b86a19d8731f2`.
+* Fails: with .NET SDK 10.0.404 the newest installed, the first New Solution form of a session shows Console with net11.0 from SDK 10.0, no Language row and a disabled Create. Read from the bytecode with javap, the source not being published: `ProjectTemplateTargetFramework` in `lib/intellij.rider.jar` names net11.0 its `latest`; `TargetFrameworkBasedProjectTemplateGenerator` starts the form's framework at `latest`; `NuGetProjectTemplateGenerator` sets the selector's `alwaysShowLatestPredefinedSdk`, which adds the predefined SDK 11.0 and so net11.0 to the list; and `TargetFrameworkSelector.getComponent` keeps a framework the list holds. No template of SDK 10.0 targets net11.0. A second opening of the form in the session, or another template and Console again, starts at net10.0 with C#; the code that makes that difference was not traced.
+* Found: 2026-12-19 on the Lenovo, and traced on 2026-12-20, milestone 92, task #6684, proving Rider as the owner on a copy of the owner's settings with no network.
+* Reproduction: start Rider 2026.3.1 with only SDK 10 on PATH and open New, New Solution once. Opened 3 minutes 50 seconds after the start, the form was the same, so it does not wait on the backend's start. Whether a Rider with a network offers to install SDK 11 there was not seen.
+* Evidence: the Tests section of `nix/apps/rider/Readme.md`; the comments of task #6684. The pictures are not kept in the tree.
+* Rach2: the system gives SDK 11.0.100 beside 10.0.404 (`nix/apps/rider/default.nix`), with which the first form shows net11.0 from SDK 11.0 with C#, and Create makes a solution that builds and runs.
+* Status: unreported.
+* Next: try a Rider older than 2026.3 and another platform with only SDK 10, find the code that gives the second opening net10.0, and search JetBrains' tracker for a report.
+
+## nixpkgs' combined .NET SDKs look for packs only beside the SDK that runs
+
+* Project: nixpkgs at `39b5f66b5e5b20ccd09f8bb68dfb44126068fe94`, `dotnetCorePackages.combinePackages [ sdk_11_0 sdk_10_0 ]`, SDKs 11.0.100 and 10.0.404.
+* Fails: SDK 11.0.100, run from the combined root, restores a net10.0 project by downloading Microsoft.NETCore.App.Ref, Microsoft.AspNetCore.App.Ref and Microsoft.NETCore.App.Host.linux-x64 10.0.15, though the combined root's `share/dotnet/packs` holds all three; with no network the restore fails with NU1301. `pkgs/development/compilers/dotnet/combine-packages.nix:24` joins the SDKs with buildEnv, which makes each `share/dotnet/sdk/VERSION` a link to that SDK's own package, and MSBuild's `NetCoreRoot` and `NetCoreTargetingPackRoot` are then SDK 11's own `share/dotnet/` and its `packs`, which hold only 11.0.0.
+* Found: 2026-12-20, the Lenovo and the testing host, milestone 92, task #6684, giving Rider SDK 11 beside SDK 10.
+* Reproduction: with the combined `dotnet`, `dotnet msbuild -getProperty:NetCoreTargetingPackRoot` on a net10.0 project names SDK 11's own store path, and `unshare -rn dotnet build` fails with NU1301. With `NetCoreTargetingPackRoot` set to the combined root's `share/dotnet/packs`, the same build succeeds and the program prints 10.0.15.
+* Evidence: `nix/apps/rider/default.nix`; the comments of task #6684.
+* Rach2: `nix/apps/rider/default.nix` sets `NetCoreTargetingPackRoot` to the combined root's packs for the session and in Rider's launcher.
+* Status: unreported.
+* Next: check nixpkgs' master for a change to `combine-packages.nix`, and look for an existing report; a fix could copy the SDK directories, or set the property in the wrapper that `wrapper.nix` makes.
