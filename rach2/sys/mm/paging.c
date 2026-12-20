@@ -4532,7 +4532,7 @@ int paging_frame_group(uintptr_t phys)
 int paging_frames_exhausted(void)
 {
     uint32_t flags = spin_lock_irqsave(&frame_lock);
-    int exhausted = !mem_may_take(1) ||
+    int exhausted = !mem_would_take(1) ||
                     (_free_frames == _free_window_frames && _free_window_frames <= WINDOW_KEEP);
 
     spin_unlock_irqrestore(&frame_lock, flags);
@@ -4778,7 +4778,7 @@ static uintptr_t alloc_huge_frames(void)
     uintptr_t n, k, j, frame;
     uint32_t flags;
 
-    if (framefail_now() || !mem_may_take(1) ||
+    if (framefail_now() || !mem_would_take(1) ||
         _free_frames < mem_reserve_frames() + 2u * HUGE_PAGES) {
         return 0;
     }

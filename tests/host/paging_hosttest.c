@@ -498,6 +498,13 @@ int mem_may_take(int user_page)
     return 1;
 }
 
+/** 1: memory is never short. */
+int mem_would_take(int user_page)
+{
+    (void)user_page;
+    return 1;
+}
+
 /** Nothing: no rule of a sustained stall runs here. */
 void mem_frames_ran_out(void)
 {}

@@ -620,6 +620,11 @@ struct process {
     /* The frame allocator refused this thread a user page since its last
      * page fault began: the fault is one of memory, not of the address. */
     uint32_t frame_refused;
+    /* Frames the thread may still take just above the reserve while those
+     * frames are kept for threads that were refused one (`mem_may_take`):
+     * a refusal sets it to FRAME_TURN, and each frame so taken uses one.
+     * Only the thread itself reads or writes it. */
+    uint32_t frame_turn;
     /* A frame was refused this thread at the reserve (`mem_may_take`), or
      * none was free for its user page, since its system call's handler last
      * began: a call that then fails with ENOMEM waits for reclaim and runs

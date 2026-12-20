@@ -43,6 +43,9 @@
  * handlers and the kernel outside any process take from the reserve. The
  * size is enough for a login: on the console that is a fork by init and the
  * pages two programs touch, and a machine of 128 MiB keeps back 4 MiB.
+ * Every process's faults from user mode stop at the reserve, root's too, so
+ * a runaway's frames come only as the others' do, and a thread refused one
+ * is given a turn at those reclaim gives back before a thread that was not.
  */
 #ifndef _PRESSURE_H_
 #define _PRESSURE_H_
@@ -153,13 +156,20 @@ void mem_tick(void);
  * Whether a frame may be taken now: 1 unless the free count is at or below
  * the reserve and the caller acts for a process without privilege that is
  * neither reclaiming nor exiting, as an OOM victim or of its own accord. A
- * privileged process is refused a user page, `user_page` nonzero, for a
- * fault from user mode (`in_fault`) once the count is at or below half the
- * reserve, and any other frame never. An interrupt handler and the kernel
- * outside any process may always take one. A refusal marks the process's
- * system call (`call_refused`, `mem_call_wait`).
+ * privileged process is refused the same way a user page, `user_page`
+ * nonzero, for a fault from user mode (`in_fault`), and any other frame
+ * never. An interrupt handler and the kernel outside any process may always
+ * take one. A refusal gives the thread a turn (`frame_turn` in its record)
+ * and marks its system call (`call_refused`, `mem_call_wait`); a refusal at
+ * the reserve also keeps a sixteenth of the reserve above it for a few
+ * ticks, in which those the reserve is kept from take a frame there only
+ * with a turn, and each such frame uses one of it.
  */
 int mem_may_take(int user_page);
+
+/** `mem_may_take`'s answer, with no turn given or used and no call marked,
+ * for a caller that asks whether it would be refused. */
+int mem_would_take(int user_page);
 
 /** Note that a user page found no free frame at all, the reserve spent,
  * for the rule of a sustained stall (`stall_note`), and mark the process's
