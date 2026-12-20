@@ -742,6 +742,7 @@ A configuration adds these commands by importing a module of [nix/apps/](../nix/
 | `htop` | `nix/apps/htop` | `/run/current-system/sw/bin/htop` | [htop(1)](man1/htop.1) |
 | `idea` | `nix/apps/idea` | `/run/current-system/sw/bin/idea` | [idea(1)](man1/idea.1) |
 | `libreoffice` | `nix/apps/libreoffice` | `/run/current-system/sw/bin/libreoffice` | [libreoffice(1)](man1/libreoffice.1) |
+| `muse` | `nix/apps/tools` | `/run/current-system/sw/bin/muse` | [muse(1)](man1/muse.1) |
 | `obs` | `nix/apps/obs` | `/run/current-system/sw/bin/obs` | [obs(1)](man1/obs.1) |
 | `prism-appimage` | `nix/apps/prism/appimage.nix` | `/run/current-system/sw/bin/prism-appimage` | [prism-appimage(1)](man1/prism-appimage.1) |
 | `prismlauncher` | `nix/apps/prism` | `/run/current-system/sw/bin/prismlauncher` | [prismlauncher(1)](man1/prismlauncher.1) |

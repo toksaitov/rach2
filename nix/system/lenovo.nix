@@ -1,8 +1,9 @@
 # The system that a release installs on the Lenovo: the desktop of module.nix
-# with every program of this milestone, Docker, Tailscale, the remote desktop,
-# pip, Wi-Fi with its window and the memory settings. tools/flow/machines
-# names this file, and beside it the commands and the units that the release
-# looks for on the machine once it runs.
+# with every program of this milestone and the GNU root's command-line tools,
+# Docker, Tailscale, the remote desktop, pip, Wi-Fi with its window and the
+# memory settings. tools/flow/machines names this file, and beside it the
+# commands and the units that the release looks for on the machine once it
+# runs.
 {
   config,
   lib,
@@ -31,6 +32,7 @@ in
     ../apps/slack
     ../apps/steam
     ../apps/telegram
+    ../apps/tools
     ../apps/unity
     ../apps/vlc
     ../apps/vscode

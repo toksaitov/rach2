@@ -27,6 +27,7 @@ let
       ../../man/man1/htop.1
       ../../man/man1/idea.1
       ../../man/man1/libreoffice.1
+      ../../man/man1/muse.1
       ../../man/man1/obs.1
       ../../man/man1/prism-appimage.1
       ../../man/man1/prismlauncher.1
