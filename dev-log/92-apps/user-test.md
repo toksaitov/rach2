@@ -421,10 +421,17 @@ The installed system of the fresh install, started once on a trial boot of the h
 * The probes are from the Mac: `ping -i 0.2 LENOVO`, and an SSH command on a new connection every 2 s, timed as `qemu.sh probe` times it.
 * The machine is the owner's. Every step stops, and the machine is left, the moment the owner connects at the machine or remotely; the runners stop by themselves then. Nobody types a password, licence or key of the owner's or accepts terms: a step that asks for one stops at its prompt, and its picture is the result. Nothing of the owner's is written but what the programs write themselves, and what a scenario makes, a solution or a copy of a project, is removed at its end; the owner's files on `/data`, `/var/lib/tailscale` and `/var/lib/rdp` are never written. Sound goes to the runners' null sinks, the machine stays at `mixer vol 1`, and no step takes the machine's own screen.
 
+The round's Lenovo half ran instead on the update the manager installed on the evening of 20 December, at 6b767654d, with no trial boot and so no U24, as #6690 asks. The owner's account runs each program on a desktop of its own, on copies of its files, with its home read only, and [user-test-lenovo/](user-test-lenovo/) has the runners, which [go.sh](user-test-lenovo/go.sh) starts by name:
+
+* OBS, Zoom and VS Code, and U32's and U37's players, in the remote desktop's own Xfce session, as `desk.sh` of #6689 starts it, with a null sink; [session.sh](user-test-lenovo/session.sh) gives that session the camera and the microphone, which `desk.sh` hides, and the test's files. Only Zoom's session has the network, and it has no copy of the owner's sign-ins.
+* Rider, CLion and IntelliJ IDEA, which opens `java-25` and runs it as U13 does, and Unity's Editor, by [run.sh](user-test-lenovo/run.sh) on `nix/apps/rider/desktop.sh`, with no network and a copy of the project bound over the owner's.
+* U25 by `test`'s listener of the round, made and removed by `target.sh`, from FreeRDP's client on the testing host through an SSH tunnel over the tailnet, by [client.sh](user-test-lenovo/client.sh); Windows App and Jump Desktop are the Mac's, so U26 and Windows App's look go to the owner's list.
+* U27 and U31 are #6689's proofs of the same install, and U23 is left out: a runaway on the owner's machine is the memory list's acceptance and not a look by hand.
+
 ### Order
 
 * QEMU: U22, U36, U33, U27, U37, U25, U23, then U24, whose restart ends the hour.
-* The Lenovo: U22, U34, U35, U33, U32, U27, U25, U26, U28, U29, U30, U37, U31, U23, then U24, whose restart ends the trial boot. The instructor software of R19 comes first.
+* The Lenovo: U22, U38, U34, U35, U33, U32, U27, U25, U26, U28, U29, U30, U37, U31, U23, then U24, whose restart ends the trial boot. The instructor software of R19 comes first.
 * The QEMU half has no OBS, Zoom or JetBrains IDE. OBS and Zoom run from the GNU root, which the machine's disk has not, and each IDE takes 5 to 8 GiB; the Lenovo has all of them with the owner's camera, and #6680 ran OBS and Zoom in QEMU with a GNU root an hour before the round.
 
 ### Pictures and faults
@@ -451,9 +458,10 @@ The pictures are named as in rounds 1 to 4, under `build/user-test/round-5/HALF/
 | U35 | Zoom to its sign-in, with the camera and the sound | R19 | | 4 |
 | U36 | Unity Hub | R19 | 2 | |
 | U37 | Sound | R19 | 4 | 2 |
-| | Total | | 50 | 78 |
+| U38 | Wi-Fi | R19 | | 2 |
+| | Total | | 50 | 80 |
 
-The Lenovo's 78 minutes are over the hour: U31, U23 and U26 come last there and are left where the hour ends, and the round says which.
+The Lenovo's 80 minutes are over the hour: U31, U23 and U26 come last there and are left where the hour ends, and the round says which.
 
 ### U22: the installed system and its memory settings
 
@@ -601,6 +609,14 @@ Q, as `desktop`, to the Hub's licence terms and no further, as U20; the Editor i
 * Steps: Q: as `desktop`, open `~/user-test/clip.mp4` from the file manager by a double click, let it play past two beeps, at 10 and 20 s, and close it. Open the panel's volume control. On the host, read what QEMU's card played, the machine's `sound.wav`. L: in `test`'s remote session, play the same clip from that session's file manager; the round's listener carries the sound to the client, and the machine's own speakers stay at `mixer vol 1`. Read the session's sink with `pactl list sinks short` and the stream with `pactl list sink-inputs`.
 * Sees: the clip plays with its picture moving, and the panel's volume control opens with the output's and the microphone's sliders. Q: `sound.wav` has the beeps at 10 s apart, and not silence. L: the stream runs on the session's sink while the clip plays, and the Mac hears the beep through Windows App at its own volume.
 * Pictures: `u37-playing`, `u37-volume`.
+
+### U38: Wi-Fi
+
+L, over SSH, since the Wi-Fi window serves only an account at the machine's own screen ([nix/wifi](../../nix/wifi/Readme.md)).
+
+* Steps: `ssh root@LENOVO sh -s < nix/wifi/first-start.sh`, then `wifi status` and `wifi list` as root, with no network's name in the round's text.
+* Sees: each of the five checks `ok`, or the reason it is not; the radio up on its driver, a known network joined by itself with an address on `wlan0`, the cable's route the lowest, and networks in range listed with their signal.
+* Pictures: none; the round keeps the text as `u38-wifi.txt`, with names and addresses left out.
 
 ### For the owner, after this round
 

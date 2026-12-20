@@ -1,0 +1,2 @@
+# unity.prep SCRATCH: the editors in ~/Unity, the owner's, which the run sees read only.
+ln -s /home/toksaitov/Unity "$1/home/Unity"
