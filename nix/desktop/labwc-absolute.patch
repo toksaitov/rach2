@@ -1,0 +1,77 @@
+Rach2's change to labwc 0.20.2: an absolute pointer sends relative motion, the
+change in its own position, as a mouse sends its own.
+
+A client that locks the pointer reads only relative motion, and labwc moves a
+locked cursor for no device. labwc sent relative motion only for a relative
+device, so a lock left the client still under an absolute one: Blender's
+grab, rotate and scale, which lock the pointer, moved nothing over the remote
+desktop, whose virtual pointer gives positions. Sway sends the cursor's change
+for such a device, which a lock keeps at the lock's point, so that each event
+would repeat the motion since the lock; this measures from where the device's
+last event put it.
+---
+--- a/include/input/input.h
++++ b/include/input/input.h
+@@ -2,6 +2,7 @@
+ #ifndef LABWC_INPUT_H
+ #define LABWC_INPUT_H
+ 
++#include <stdbool.h>
+ #include <wayland-server-core.h>
+ 
+ struct input {
+@@ -9,6 +10,13 @@
+ 	struct seat *seat;
+ 	/* Set for pointer/touch devices */
+ 	double scroll_factor;
++	/*
++	 * Where the last absolute motion of a pointer put it, in layout
++	 * coordinates, once it has had one: its relative motion is the
++	 * change from there, whether or not the cursor followed.
++	 */
++	bool have_absolute;
++	double absolute_x, absolute_y;
+ 	struct wl_listener destroy;
+ 	struct wl_list link; /* seat.inputs */
+ };
+--- a/src/input/cursor.c
++++ b/src/input/cursor.c
+@@ -25,6 +25,7 @@
+ #include "dnd.h"
+ #include "idle.h"
+ #include "input/gestures.h"
++#include "input/input.h"
+ #include "input/keyboard.h"
+ #include "input/tablet.h"
+ #include "input/touch.h"
+@@ -987,6 +988,30 @@
+ 	double dx = lx - seat->cursor->x;
+ 	double dy = ly - seat->cursor->y;
+ 
++	/*
++	 * A client that locks the pointer, as Blender does while it grabs,
++	 * reads only relative motion, and a locked cursor does not move. So
++	 * an absolute device, a remote desktop's or a virtual machine's
++	 * tablet, also sends the change in its own position as relative
++	 * motion, as a mouse sends its own. The change is measured from the
++	 * device's last position, not from the cursor, which a lock holds.
++	 */
++	struct input *input = event->pointer->base.data;
++	if (input) {
++		if (input->have_absolute && (lx != input->absolute_x
++				|| ly != input->absolute_y)) {
++			double rx = lx - input->absolute_x;
++			double ry = ly - input->absolute_y;
++			wlr_relative_pointer_manager_v1_send_relative_motion(
++				server.relative_pointer_manager,
++				seat->wlr_seat, (uint64_t)event->time_msec * 1000,
++				rx, ry, rx, ry);
++		}
++		input->have_absolute = true;
++		input->absolute_x = lx;
++		input->absolute_y = ly;
++	}
++
+ 	preprocess_cursor_motion(seat, event->pointer,
+ 		event->time_msec, dx, dy);
+ }

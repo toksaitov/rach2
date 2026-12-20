@@ -639,3 +639,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the remote desktop's second keyboard has the main keymap with the character on a key that keymap leaves empty, so a key's code means the same in both (`rdp/session/desktop.c`, 5d06e66ef). Nothing in GTK.
 * Status: unreported.
 * Next: try GTK 3's main branch and GTK 4, whose key handling was not read, and look for an existing report on GNOME's GitLab; a report can carry the two-keyboard reproduction above.
+
+## labwc gives a locked pointer no motion from an absolute device
+
+* Project: labwc 0.20.2 on wlroots 0.20.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `gKix9UW4np6fMoMZgHN9G4opwbPkT6ax5G5ZWQCzYio=` in base64.
+* Fails: a program that locks the pointer gets no motion while the pointer is an absolute device, such as a virtual pointer that gives positions or a virtual machine's tablet. labwc sends relative motion only for a relative device (`src/input/cursor.c:956`), and its handler of absolute motion (`:968`) passes the move to `preprocess_cursor_motion`, which returns at once while the cursor is locked (`:882`). Blender 4.5 on Wayland locks the pointer for G, R and S and reads only relative motion while it holds the lock, so the transform starts and the object stays where it was.
+* Found: 2026-12-20, the testing host, milestone 92, task #6679, after the owner's report that G moved nothing in Blender over the remote desktop.
+* Reproduction: `make ARCH=x86_64 nix-rdp-check NIX_CASES=blender` without `labwc-absolute.patch`. The RDP client moves the pointer 200 pixels after G, 200 after R and 200 after S, and clicks; each operator registers, Blender's header reads `Dx: 0 m Dy: 0 m Dz: 0 m` during G, and the cube stays at 0, 0, 0 with no rotation and a scale of 1.
+* Evidence: `nix/desktop/labwc-absolute.patch`; the case `blender` of `tests/system/rdp/clients/check.py`. The pictures of the check are not kept in the tree.
+* Rach2: `nix/desktop/labwc-absolute.patch` sends, for each absolute motion of a pointer, relative motion equal to the change from where that device's last absolute motion put it, which a lock does not hold back. With it the same strokes moved the cube to 1.857, 4.205, 0, turned it by -0.41, 0.13 and -0.24 radians and scaled it by 1.545, over the remote desktop and with QEMU's tablet at the machine's own screen alike. Sway sends such a device's relative motion as the change from the cursor, which a lock keeps at its point, so that each event there repeats the motion since the lock.
+* Status: unreported.
+* Next: check labwc's master for a change to `handle_motion_absolute`, and look for an existing report; then send the patch, with the reproduction by any client that locks the pointer under wayvnc or QEMU's tablet.

@@ -167,9 +167,11 @@ let
       '';
 
   # labwc that moves its keyboards to the next layout on SIGUSR1, which the
-  # panel's mark sends at the machine, and gives a program it starts no
-  # protection from the OOM killer, on a wlroots that brings back an output
-  # without a fixed mode; the patches say why. It takes the place of NixOS's
+  # panel's mark sends at the machine, gives a program it starts no
+  # protection from the OOM killer, and sends relative motion for an absolute
+  # pointer, the remote desktop's and a tablet's, which a program that locks
+  # the pointer reads, on a wlroots that brings back an output without a
+  # fixed mode; the patches say why. It takes the place of NixOS's
   # everywhere, the remote desktop's and the login window's too. wlroots
   # 0.20.3 needs no patch. xfce4-session, which also takes NixOS's place
   # everywhere, gives the programs it starts no protection either.
@@ -183,6 +185,7 @@ let
       patches = (old.patches or [ ]) ++ [
         ./labwc-layout.patch
         ./labwc-oom.patch
+        ./labwc-absolute.patch
       ];
     });
     xfce4-session = prev.xfce4-session.overrideAttrs (old: {
