@@ -2399,13 +2399,19 @@ uint32_t paging_unref_left(uintptr_t phys)
  * resolves again. The entry is replaced only while it is still `pte`, under
  * the page-table lock. When no other entry names the slot after this one,
  * the frame leaves the cache (`swap_take`), and a write maps it writable at
- * once; otherwise the page is mapped read-only, copy-on-write in a writable
- * region, so that the cache's frame is never written. 1 when the page is
- * mapped and allows the access; -1 to resolve again: the entry changed, a
- * read was waited for, or a write found the page shared, whose copy the
- * next try makes; 0 when no frame could be had, or the read failed, which
- * sets `bus_fault`, as Linux answers a page it could not read with
- * VM_FAULT_SIGBUS: a page is never zeroed in its place.
+ * once when no other reference holds the frame either (`frame_maps`): an
+ * entry that shared the slot, the parent's or a child's after a fork, may
+ * have mapped the cache's frame before this one, and a store through this
+ * mapping would then change that process's page, so Linux's do_swap_page
+ * maps a page writable only when its swap entry was exclusive or the
+ * folio's count is its own (mm/memory.c). Otherwise the page is mapped
+ * read-only, copy-on-write in a writable region, so that a shared frame is
+ * never written. 1 when the page is mapped and allows the access; -1 to
+ * resolve again: the entry changed, a read was waited for, or a write found
+ * the page shared, whose copy the next try makes; 0 when no frame could be
+ * had, or the read failed, which sets `bus_fault`, as Linux answers a page
+ * it could not read with VM_FAULT_SIGBUS: a page is never zeroed in its
+ * place.
  */
 static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write, pte_t pte)
 {
@@ -2481,7 +2487,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         swap_unmapped(phys);
         return -1;
     }
-    alone = swap_take(slot, phys);
+    alone = swap_take(slot, phys) && frame_maps(phys / PAGE_SIZE) == 1;
     flags = PTE_P | PTE_U | paging_prot_bits(prot);
     if (prot & VM_PROT_WRITE) {
         flags |= alone && write ? PTE_W | PTE_DIRTY : PTE_COW;
