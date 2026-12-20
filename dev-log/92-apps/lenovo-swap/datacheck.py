@@ -3,15 +3,14 @@
 read-only check of the data partition from recovery that the step on the
 machine now runs before the release's first write.
 
-install.py, task 6632's, which is on that task's branch at e92aadc47 until
-the task merges, runs as it is. Once its round 0 has taken installcheck's
-list, and before round 1's release, this script does on the machine what the
-step does on the Lenovo: it reads that the system runs with no trial and no
-recovery check armed, boots recovery once with `rach2-bootctl trial
-recovery`, finds the disk by its serial, reads that entry 6 is at the
-Lenovo's sectors and that nothing holds that disk, runs `e2fsck -fn` on entry
-6, which must exit 0, and boots back to the system, which must run the same
-generation with no trial armed. The release that
+install.py, task 6632's, which is beside this script, runs as it is. Once its
+round 0 has taken installcheck's list, and before round 1's release, this
+script does on the machine what the step does on the Lenovo: it reads that the
+system runs with no trial and no recovery check armed, boots recovery once
+with `rach2-bootctl trial recovery`, finds the disk by its serial, reads that
+entry 6 is at the Lenovo's sectors and that nothing holds that disk, runs
+`e2fsck -fn` on entry 6, which must exit 0, and boots back to the system,
+which must run the same generation with no trial armed. The release that
 follows then starts from the state the Lenovo's step leaves.
 
 Usage: python3 -I dev-log/92-apps/lenovo-swap/datacheck.py [--keep] [--patient]

@@ -1,6 +1,6 @@
 # The Lenovo's fresh install at the milestone head
 
-Task 6662 prepared, at the milestone's head, task 6632's fresh install of the Lenovo, which runs once task 6628's cases have passed and the manager has said go. The step itself is one comment on task 6632's issue. The layout is in [lenovo-swap.md](lenovo-swap.md), and the record of the first rehearsal, run 13, joins it there when task 6632 merges.
+Task 6662 prepared, at the milestone's head, task 6632's fresh install of the Lenovo, which runs once task 6628's cases have passed and the manager has said go. The step itself is one comment on task 6632's issue. The layout and the record of the first rehearsal, run 13, are in [lenovo-swap.md](lenovo-swap.md).
 
 ## The build
 
@@ -27,7 +27,7 @@ Recovery's transfer puts the archive in its `/tmp`, a tmpfs of half the machine'
 
 ## The rehearsal
 
-[`lenovo-swap/datacheck.py`](lenovo-swap/datacheck.py) runs task 6632's `install.py`, of e92aadc47 on that task's branch, as it is, and adds between its round 0 and round 1 what the Lenovo's step 6 does: it reads that no trial and no recovery check is armed, boots recovery once with `rach2-bootctl trial recovery`, finds the disk by its serial, reads entry 6 at its sectors with nothing holding the disk, runs `e2fsck -fn` on entry 6, and boots back to the same generation with no trial armed.
+[`lenovo-swap/datacheck.py`](lenovo-swap/datacheck.py) runs task 6632's [`install.py`](lenovo-swap/install.py) as it is, and adds between its round 0 and round 1 what the Lenovo's step 6 does: it reads that no trial and no recovery check is armed, boots recovery once with `rach2-bootctl trial recovery`, finds the disk by its serial, reads entry 6 at its sectors with nothing holding the disk, runs `e2fsck -fn` on entry 6, and boots back to the same generation with no trial armed.
 
 It ran once on 20 December, from 14:07 to 14:51 (UTC+6), at 9a4e3922d with the script added. Its release installed the kernel, recovery kernel and image, and the GNU root of the build above, by their digests.
 
