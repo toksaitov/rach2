@@ -3368,7 +3368,9 @@ static void tcp_take_fin(struct tcb *tcb)
 /**
  * The end of a closed connection: free the block, or, while a socket that
  * shut its sending half holds it, keep it as CLOSED with the data its reader
- * has yet to read, for the socket's close to free.
+ * has yet to read, for the socket's close to free, and wake the socket's
+ * waiters, a lingering close among them (`socket_close`), as Linux's tcp_done
+ * calls sk_state_change.
  */
 static void tcp_closed_or_free(struct tcb *tcb)
 {
@@ -3381,6 +3383,7 @@ static void tcp_closed_or_free(struct tcb *tcb)
     tcb->retx_flags = 0;
     tcb->rto_due = 0;
     tcb->zwp_due = 0;
+    socket_tcp_fin(tcb->sock);
 }
 
 /**
@@ -3610,7 +3613,9 @@ static int tw_overflow_logged;
  * TIME_WAIT run. With the run full (`tcp_tw_max`) the TIME_WAIT ends at once,
  * counted in TCPTimeWaitOverflow, as Linux's tcp_time_wait closes a
  * connection it has no bucket for. The block is freed at the next tick,
- * or at its socket's close.
+ * or at its socket's close. A socket that holds it is woken, so that a close
+ * lingering in CLOSING returns, as Linux's tcp_time_wait wakes it through
+ * tcp_done.
  */
 static void tcp_enter_time_wait(struct tcb *tcb)
 {
@@ -3621,6 +3626,9 @@ static void tcp_enter_time_wait(struct tcb *tcb)
     tcb->delack_due = 0;
     tcb->timewait_until = TCP_NOW() + TCP_2MSL_TICKS;
     tcp_time_wait_trim(tcb);
+    if (tcb->sock) {
+        socket_tcp_fin(tcb->sock);
+    }
     if (tw_count >= tcp_tw_max()) {
         net_mib.tcp_time_wait_overflow++;
         if (!tw_overflow_logged) {
