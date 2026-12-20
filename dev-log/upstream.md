@@ -284,3 +284,4 @@ The bullets state only what the records show. A fact the records do not hold, su
 | uutils' mkdir lets two processes make the same directory | uutils coreutils 0.10.0 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#uutils-mkdir-lets-two-processes-make-the-same-directory) |
 | GTK 3 finds a queued key's binding in a keymap that came after the key | GTK 3.24.52 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#gtk-3-finds-a-queued-keys-binding-in-a-keymap-that-came-after-the-key) |
 | labwc gives a locked pointer no motion from an absolute device | labwc 0.20.2 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#labwc-gives-a-locked-pointer-no-motion-from-an-absolute-device) |
+| xfce4-panel's tray gives a program no activation token under Wayland | xfce4-panel 4.20.8 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#xfce4-panels-tray-gives-a-program-no-activation-token-under-wayland) |
