@@ -14,7 +14,8 @@
 # it links the account's Nix profile as its own, so that the session's menu
 # and PATH are the account's. In a namespace of its own, with the account's
 # home, /home and /data bound read only, /dev/snd an empty directory, each
-# /dev/video* /dev/null and, without -n, only the loopback interface, it runs
+# camera and OSS device (/dev/video*, /dev/dsp*, /dev/audio*, /dev/mixer*)
+# /dev/null and, without -n, only the loopback interface, it runs
 # rdp-xfce as rdpd's session does, with that home as HOME, a runtime
 # directory of its own and the GPU that rdpd names, and stdout, the
 # session's sound, to /dev/null. rdp-xfce gives the session a D-Bus, a
@@ -265,7 +266,7 @@ if runuser -u '$account' -- touch '$real/.rach2-desk' 2> /dev/null; then
     exit 1
 fi
 [ ! -d /dev/snd ] || mount -t tmpfs -o mode=0755,size=64k tmpfs /dev/snd
-for v in /dev/video*; do
+for v in /dev/video* /dev/dsp* /dev/audio* /dev/mixer*; do
     [ ! -c "\$v" ] || mount --bind /dev/null "\$v"
 done
 [ -z '$net' ] || ip link set lo up
@@ -290,7 +291,7 @@ i=0
 panel=''
 while [ $i -lt 120 ] && kill -0 "$desktop" 2> /dev/null; do
     for p in $(cat "/sys/fs/cgroup$group/cgroup.procs"); do
-        a0=$(tr '\0' '\n' < "/proc/$p/cmdline" 2> /dev/null | head -n 1)
+        a0=$(tr '\0' '\n' 2> /dev/null < "/proc/$p/cmdline" | head -n 1)
         case ${a0##*/} in
             xfce4-panel | .xfce4-panel-wrapped) panel=$p ;;
         esac

@@ -13,6 +13,8 @@
 #   move X Y            move the pointer to X, Y of the screen
 #   minimize TEXT       minimize each toplevel whose title or application id
 #                       holds TEXT, as the panel's task list does
+#   close TEXT          ask each such toplevel to close, as its close button
+#                       does
 #   shot FILE           write the screen as a PNG file
 #   sleep SECONDS       wait
 #
@@ -123,12 +125,12 @@ def run(desk, command):
         desk.move(int(args[0]), int(args[1]))
         if name == "click":
             desk.press(BUTTONS[args[2] if len(args) == 3 else "left"])
-    elif name == "minimize" and len(args) == 1:
+    elif name in ("minimize", "close") and len(args) == 1:
         handles = desk.matching(args[0])
         if not handles:
             raise zoom.Failed("no toplevel holds %s" % args[0])
         for handle in handles:
-            desk.wl.send(handle, 2)  # set_minimized
+            desk.wl.send(handle, 2 if name == "minimize" else 5)  # set_minimized, close
         desk.wl.roundtrip()
     elif name == "shot" and len(args) == 1:
         Path(args[0]).write_bytes(desk.capture().png())

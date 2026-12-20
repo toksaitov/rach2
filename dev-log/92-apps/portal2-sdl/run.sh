@@ -3,7 +3,7 @@
 # its own, in the environment that a given rach2-xfce launcher gives its
 # session, and keep what shows whether the game reached its menu (task 6678).
 #
-#   sh run.sh [-m] DESKTOP ACCOUNT LAUNCHER OUT
+#   sh run.sh [-m | -s] DESKTOP ACCOUNT LAUNCHER OUT
 #
 # Run as root on the LENOVO, from a file, since the run starts it again in a
 # mount namespace of its own. DESKTOP is a copy of nix/apps/rider/desktop.sh,
@@ -14,7 +14,11 @@
 # unit's wrapper names, or another. OUT is a directory to make under
 # /var/tmp. With -m, Steam starts by the command of the menu's Steam entry,
 # the first steam.desktop in the session's XDG_DATA_HOME and XDG_DATA_DIRS,
-# as Xfce's menu finds it, and not by `steam` on the session's PATH.
+# as Xfce's menu finds it, and not by `steam` on the session's PATH. With
+# -s, Steam starts by the command of the system's own entry,
+# /run/current-system/sw/share/applications/steam.desktop, with its `steam`
+# taken from /run/current-system/sw/bin: what the menu starts once no profile
+# of the account's names another Steam.
 #
 # No file of the account's is written. The run is in a mount namespace of its
 # own, in which the account's home is bound read only and
@@ -181,12 +185,13 @@ guard()
 }
 
 menu=''
-if [ "${1:-}" = -m ]; then
-    menu=-m
+case ${1:-} in -m | -s)
+    menu=$1
     shift
-fi
+    ;;
+esac
 [ $# -eq 4 ] || {
-    echo "usage: sh run.sh [-m] DESKTOP ACCOUNT LAUNCHER OUT" >&2
+    echo "usage: sh run.sh [-m | -s] DESKTOP ACCOUNT LAUNCHER OUT" >&2
     exit 2
 }
 desktop=$1 account=$2 launcher=$3 out=$4
@@ -331,11 +336,18 @@ runuser -u "$account" -- env -i HOME="$home" sh -c '
     done
     echo "path $(command -v steam)"' sh "$work/acct/program" > "$out/start.txt"
 entry=$(sed -n 's/^entry //p' "$out/start.txt")
-[ -n "$entry" ] || [ -z "$menu" ] || fail "the session's menu has no Steam entry"
+[ -n "$entry" ] || [ "$menu" != -m ] || fail "the session's menu has no Steam entry"
+if [ "$menu" = -s ]; then
+    entry=/run/current-system/sw/share/applications/steam.desktop
+    [ -f "$entry" ] || fail "the system has no Steam entry"
+    echo "system $entry" >> "$out/start.txt"
+fi
 if [ -n "$entry" ]; then
     # The entry's own command, with its field code for URLs left out.
     cmd=$(sed -n '/^\[Desktop Entry\]/,/^\[/s/^Exec=//p' "$entry" | head -n 1 |
         sed 's/ %[A-Za-z]//g')
+    [ "$menu" != -s ] ||
+        cmd=$(echo "$cmd" | sed 's,^steam\( \|$\),/run/current-system/sw/bin/steam\1,')
     echo "exec $cmd" >> "$out/start.txt"
 fi
 cat "$out/start.txt"
