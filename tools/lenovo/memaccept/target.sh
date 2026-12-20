@@ -557,8 +557,8 @@ do_workload()
         steam_pid=$BG
         say "case 1: unity $unity_pid, rider $rider_pid, clion $clion_pid, steam $steam_pid, for $seconds s"
     fi
-    while [ $elapsed -lt "$seconds" ]; do
-        if [ -z "$heavy" ] && [ $elapsed -ge $half ]; then
+    while [ "$elapsed" -lt "$seconds" ]; do
+        if [ -z "$heavy" ] && [ "$elapsed" -ge "$half" ]; then
             heavy=1
             mkdir -p "$w/tmpfs"
             mount -t tmpfs -o size=2200m memaccept "$w/tmpfs" && mounts="$w/tmpfs $mounts"
@@ -572,7 +572,9 @@ do_workload()
         bg sleep 30
         wait "$BG"
         unkid "$BG"
-        elapsed=$((elapsed + 30))
+        # By the clock, since the fill and the checks for prompts take time
+        # of their own, and the programs' desktops end at SECONDS + 300 by it.
+        elapsed=$(awk -v t0="$t0" '{ printf "%d", $1 - t0 }' /proc/uptime)
         [ -z "$alone" ] || continue
         for d in rider clion steam; do
             t=$(prompts "$w/$d" | head -n 1)
