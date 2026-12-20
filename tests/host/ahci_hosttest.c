@@ -80,6 +80,8 @@ static unsigned pending_reads;
 static unsigned ahci_warnings;
 static unsigned logged_command;
 static const char *logged_why;
+/* The tag a queued command's failure logged, from the device's log. */
+static int logged_tag = -1;
 /* Commands issued, those issued while port 0's bit of IS was still set, and
    the block layer's completions. */
 static unsigned issued;
@@ -90,6 +92,9 @@ static unsigned completed;
 static struct block_request *last_completed;
 static uint32_t last_generation;
 static int last_status;
+/* Each generation's last status and its answers, by generation modulo 64. */
+static int gen_status[64];
+static unsigned gen_answers[64];
 static uint32_t interrupts_masked;
 /* The byte count the model writes back for a command, which the driver
    compares with what it asked for. */
@@ -98,6 +103,11 @@ static uint32_t moved_bytes;
    driver's own command list, which is defined there. */
 static void (*on_command_issued)(void);
 static void (*on_command_pending)(void); /* called once with PxCI still set */
+/* The model's queued commands, set after `ahci.c` is included: whether the
+   command issued in a slot is a queued one, which the model then holds in
+   flight until a row ends it, and what a read of PxSACT does. */
+static int (*on_queued_issue)(uint32_t slot);
+static void (*on_sact_read)(void);
 
 #define R_CAP  0x00
 #define R_GHC  0x04
@@ -117,6 +127,7 @@ static void (*on_command_pending)(void); /* called once with PxCI still set */
 #define P_SSTS 0x28
 #define P_SCTL 0x2C
 #define P_SERR 0x30
+#define P_SACT 0x34
 #define P_CI   0x38
 
 #define GHC_AE   0x80000000u
@@ -165,6 +176,9 @@ static uint32_t model_r32(uint32_t off)
     if (off == P0 + P_SSTS && link_flaps && !link_steady()) {
         reg[off] ^= 0x122u; /* DET 3, IPM 1 to DET 1, IPM 0, and back */
     }
+    if (off == P0 + P_SACT && on_sact_read) {
+        on_sact_read();
+    }
     if (off == P0 + P_CI) {
         ci_reads++;
         if (pending_reads && --pending_reads == 0) {
@@ -186,14 +200,24 @@ static uint32_t model_r32(uint32_t off)
  * `complete_after` reads of the register. The driver checks the byte count,
  * so the model must give one. With `immediate_interrupt` a completion also
  * sets port 0's bits of PxIS and IS. The issue is counted in `issued`, and in
- * `stale_issues` when port 0's bit of IS is still set.
+ * `stale_issues` when port 0's bit of IS is still set. A queued command,
+ * which `on_queued_issue` takes, leaves PxCI at once and stays in flight.
  */
 static void model_issue(uint32_t base, uint32_t v)
 {
+    uint32_t slot = 0;
+
     if (reg[R_IS] & (1u << ((base - P0) / 0x80))) {
         stale_issues++;
     }
     issued++;
+    while (slot < 31 && !(v & (1u << slot))) {
+        slot++;
+    }
+    if (on_queued_issue && base == P0 && on_queued_issue(slot)) {
+        reg[base + P_CI] &= ~v;
+        return;
+    }
     if (complete_after && command_completes) {
         reg[base + P_CI] = v;
         pending_reads = complete_after;
@@ -254,7 +278,8 @@ static void model_sctl(uint32_t base, uint32_t v)
  * clearing its BOS. A PxSCTL write of DET 1 takes the link down, and DET 0
  * brings it up when `link_comes_up`, so a port that starts with no link gets
  * one only through a reset (`model_sctl`). PxCMD.CR and FR follow ST and
- * FRE, except that a stuck engine keeps CR; an engine that stops clears PxCI.
+ * FRE, except that a stuck engine keeps CR; an engine that stops clears PxCI
+ * and PxSACT. PxSACT is write-one-to-set.
  * IS, PxIS and PxSERR are write-one-to-clear, and a bit of IS cleared while
  * its port's PxIS is still set comes back, since IS latches the ports' status
  * (AHCI 1.3.1, 10.6.2). A write of PxCI issues commands.
@@ -293,6 +318,7 @@ static void model_w32(uint32_t off, uint32_t v)
         } else if (!engine_stuck) {
             v &= ~CMD_CR;
             reg[base + P_CI] = 0;
+            reg[base + P_SACT] = 0;
         }
         if (v & CMD_FRE) {
             v |= CMD_FR;
@@ -310,6 +336,10 @@ static void model_w32(uint32_t off, uint32_t v)
         if (off == R_IS) {
             reg[R_IS] |= (reg[P0 + P_IS] ? 1u : 0u) | (reg[P1 + P_IS] ? 2u : 0u);
         }
+        return;
+    }
+    if (off == base + P_SACT) {
+        reg[off] |= v;
         return;
     }
     if (off == base + P_CI) {
@@ -587,6 +617,13 @@ void klog(int level, const char *subsystem, const char *format, ...)
         logged_why = va_arg(ap, const char *);
         va_end(ap);
     }
+    if (strcmp(format, "port %d: a queued command failed: tag %d, status 0x%X, error 0x%X; "
+                       "%d commands run again alone") == 0) {
+        va_start(ap, format);
+        (void)va_arg(ap, int);
+        logged_tag = va_arg(ap, int);
+        va_end(ap);
+    }
 }
 
 /** Interrupts are on unless `interrupts_masked`. */
@@ -630,23 +667,45 @@ void block_count_batch(uint32_t sectors)
     (void)sectors;
 }
 
-/** Count a queued command for /proc/disk; the model has no queuing. */
+/* The most queued commands in flight when one was issued, and the
+   recoveries from a queued command's failure. */
+static unsigned queued_most, queued_errors;
+
+/** Count a queued command for /proc/disk: the most `tags` held at once. */
 void block_count_queued(uint32_t tags)
 {
-    (void)tags;
+    unsigned n = 0;
+
+    for (; tags; tags &= tags - 1) {
+        n++;
+    }
+    if (n > queued_most) {
+        queued_most = n;
+    }
 }
 
-/** Count a queued command's recovery for /proc/disk. */
+/** Count a queued command's recovery, in `queued_errors`. */
 void block_count_queued_error(void)
-{}
+{
+    queued_errors++;
+}
 
-/** An IDENTIFY string, which only a device with queuing is asked for. */
+/* The model and firmware revision IDENTIFY gives, for the queuing quirks. */
+static const char *model_text = "";
+static const char *rev_text = "";
+
+/** An IDENTIFY string: `model_text` for the model's words from 27 and
+ *  `rev_text` for the firmware's from 23, cut to `chars`. */
 void diskinfo_ata_string(char *out, int chars, const volatile uint16_t *id, int first_word)
 {
-    (void)chars;
+    const char *t = first_word == 27 ? model_text : rev_text;
+    int i;
+
     (void)id;
-    (void)first_word;
-    out[0] = '\0';
+    for (i = 0; i < chars && t[i]; i++) {
+        out[i] = t[i];
+    }
+    out[i] = '\0';
 }
 
 /** The block layer's completion: count it in `completed`. A completion
@@ -657,6 +716,8 @@ void block_request_complete(struct block_request *request, uint32_t generation, 
     last_generation = generation;
     last_status = status;
     completed++;
+    gen_status[generation % 64] = status;
+    gen_answers[generation % 64]++;
 }
 
 /** No interrupt vector is free. */
@@ -671,11 +732,13 @@ void isr_free_vector(int vector)
     (void)vector;
 }
 
-/** No token is on the command line. */
+/* The one token on the command line, or NULL for none. */
+static const char *token_on;
+
+/** Whether `token` is `token_on`. */
 int kcmdline_has(const char *token)
 {
-    (void)token;
-    return 0;
+    return token_on && strcmp(token, token_on) == 0;
 }
 
 /** Mask interrupts, and return whether they were masked. */
@@ -893,6 +956,8 @@ static void model_reset(void)
     moved_bytes = 512;
     on_command_issued = complete_command;
     on_command_pending = 0;
+    on_queued_issue = 0;
+    on_sact_read = 0;
     reset_completes = 1;
     handoff_answers = 1;
     link_comes_up = 1;
@@ -1645,6 +1710,475 @@ static void polled_flush_pending(void)
     CHECK("the skip condition was sampled during the successful command", !on_command_pending);
 }
 
+/* The queued commands the model holds in flight, a bit a tag, with each
+   one's command and first sector; the queued commands issued wrong: a tag
+   that is not the slot, a header that is not the slot's 32 bytes of the
+   list, a PxSACT bit not set before PxCI's, or a tag already held; and the
+   commands that ran alone while queued ones were in flight. */
+static uint32_t ncq_held;
+static uint8_t ncq_op[AHCI_TAGS];
+static uint32_t ncq_lba[AHCI_TAGS];
+static unsigned ncq_bad, alone_beside;
+/* The commands run alone, by their command byte, in order. */
+static uint8_t alone_ops[16];
+static unsigned alone_count;
+/* The sector of the request the device fails when it runs alone, the tag of
+   the queued command it failed whose log has not been read, or -1, and the
+   reads of PxSACT after which the queued commands end, 0 for never. */
+static uint32_t fail_lba;
+static int ncq_failed_tag;
+static unsigned sact_end_after;
+static struct block_request ncq_req[12];
+static uint8_t ncq_page[12][4096];
+
+/** The little-endian word at `p`. */
+static uint32_t le32_at(const volatile uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/** The low 32 bits of the LBA in the register FIS `fis`. */
+static uint32_t fis_lba(const volatile uint8_t *fis)
+{
+    return (uint32_t)fis[4] | (uint32_t)fis[5] << 8 | (uint32_t)fis[6] << 16 |
+           (uint32_t)fis[8] << 24;
+}
+
+/**
+ * The command issued in `slot`, as the controller reads it: the slot's
+ * 32-byte header in the command list and the FIS of the table it names. A
+ * queued command, READ or WRITE FPDMA QUEUED, is held and checked, and 1 is
+ * returned, so that it stays in flight. Any other command is recorded in
+ * `alone_ops`, counted in `alone_beside` when queued ones are in flight, and
+ * left to `ncq_alone_done`, with 0 returned.
+ */
+static int ncq_issue(uint32_t slot)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+    const volatile uint8_t *h = d->cmdlist + slot * 32u;
+    const volatile uint8_t *fis = d->cmdtable[slot];
+    uint64_t table = virt_to_phys(d->cmdtable[slot]);
+
+    if (fis[2] != ATA_READ_FPDMA && fis[2] != ATA_WRITE_FPDMA) {
+        if (reg[P0 + P_SACT] || ncq_held) {
+            alone_beside++;
+        }
+        if (alone_count < 16) {
+            alone_ops[alone_count] = fis[2];
+        }
+        alone_count++;
+        return 0;
+    }
+    if (le32_at(h + 8) != (uint32_t)table || le32_at(h + 12) != (uint32_t)(table >> 32) ||
+        (uint32_t)(fis[12] >> 3) != slot || !(reg[P0 + P_SACT] & (1u << slot)) ||
+        (ncq_held & (1u << slot)) || slot >= AHCI_TAGS) {
+        ncq_bad++;
+        return 1;
+    }
+    ncq_held |= 1u << slot;
+    ncq_op[slot] = fis[2];
+    ncq_lba[slot] = fis_lba(fis);
+    return 1;
+}
+
+/**
+ * A command that runs alone completes, in slot 0: the header's byte count
+ * is the command's, and the status of the D2H FIS has ERR for a transfer at
+ * `fail_lba`. READ LOG EXT of page 10h writes the log of the failed queued
+ * command into the driver's buffer, its tag, status 0x41 and error 0x04,
+ * and clears the device's error.
+ */
+static void ncq_alone_done(void)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+    volatile ahci_cmd_header_t *hdr = (volatile ahci_cmd_header_t *)d->cmdlist;
+    const volatile uint8_t *fis = d->cmdtable[0];
+    uint32_t count = (uint32_t)fis[12] | (uint32_t)fis[13] << 8;
+
+    hdr->prdbc = fis[2] == ATA_IDENTIFY ? 512u : count * 512u;
+    d->recv_fis[AHCI_RFIS_STATUS] = 0x50;
+    if ((fis[2] == ATA_READ_DMA_EXT || fis[2] == ATA_WRITE_DMA_EXT) && fis_lba(fis) == fail_lba) {
+        d->recv_fis[AHCI_RFIS_STATUS] = 0x41;
+    }
+    if (fis[2] == ATA_READ_LOG_EXT && fis[4] == ATA_LOG_NCQ && ncq_failed_tag >= 0) {
+        d->logbuf[0] = (uint8_t)ncq_failed_tag;
+        d->logbuf[2] = 0x41;
+        d->logbuf[3] = 0x04;
+        ncq_failed_tag = -1;
+        reg[P0 + P_TFD] = 0x50;
+    }
+}
+
+/** End the queued commands of `tags`, as a Set Device Bits FIS does: their
+ *  bits leave PxSACT, and PxIS.SDBS and the port's bit of IS are set. */
+static void model_ncq_end(uint32_t tags)
+{
+    ncq_held &= ~tags;
+    reg[P0 + P_SACT] &= ~tags;
+    reg[P0 + P_IS] |= AHCI_PxIS_SDBS;
+    reg[R_IS] |= 1u;
+}
+
+/** Fail the queued command of `tag`, as a device does: every queued command
+ *  is aborted with PxSACT left as it was, the task file has ERR, and
+ *  PxIS.TFES is set. */
+static void model_ncq_fail(int tag)
+{
+    ncq_failed_tag = tag;
+    ncq_held = 0;
+    reg[P0 + P_TFD] = 0x41;
+    reg[P0 + P_IS] |= AHCI_PxIS_TFES;
+    reg[R_IS] |= 1u;
+}
+
+/** A read of PxSACT: the queued commands end at the `sact_end_after`th. */
+static void ncq_sact_read(void)
+{
+    if (sact_end_after && --sact_end_after == 0) {
+        model_ncq_end(ncq_held);
+    }
+}
+
+/** A read of 8 sectors at `lba`, or a write with `flags`, as request `i`,
+ *  generation 100 + `i`. */
+static struct block_request *ncq_request(int i, uint32_t lba, int write, uint32_t flags)
+{
+    struct block_request *r = &ncq_req[i];
+
+    k_memset(r, 0, sizeof(*r));
+    r->lba = lba;
+    r->count = 8;
+    r->write = write;
+    r->flags = flags;
+    r->page = ncq_page[i];
+    r->generation = 100u + (uint32_t)i;
+    gen_status[r->generation % 64] = 1;
+    gen_answers[r->generation % 64] = 0;
+    return r;
+}
+
+/** Submit request `i` on port 0. */
+static int ncq_submit(int i, uint32_t lba, int write, uint32_t flags)
+{
+    return ahci_submit(&ahci_disks[0].dev, ncq_request(i, lba, write, flags));
+}
+
+/** Whether request `i` was answered once, with `status`. */
+static int ncq_answered(int i, int status)
+{
+    uint32_t g = (100u + (uint32_t)i) % 64;
+
+    return gen_answers[g] == 1 && gen_status[g] == status;
+}
+
+/** Port 0 of a controller with NCQ, started, its disk on its interrupt with
+ *  eight queued commands at once, and the model holding queued commands;
+ *  NULL when the port does not start. */
+static struct ahci_disk *ncq_port(void)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+
+    model_reset();
+    reg[R_CAP] |= AHCI_CAP_SNCQ;
+    on_queued_issue = ncq_issue;
+    on_command_issued = ncq_alone_done;
+    on_sact_read = ncq_sact_read;
+    immediate_interrupt = 1;
+    ncq_held = 0;
+    ncq_bad = alone_beside = alone_count = 0;
+    queued_most = queued_errors = 0;
+    fail_lba = 0xFFFFFFFFu;
+    ncq_failed_tag = -1;
+    logged_tag = -1;
+    sact_end_after = 0;
+    drains = 0;
+    if (ahci_select_port() != 0 || ahci_port_start(d) != 0) {
+        return 0;
+    }
+    d->dev.sector_count = 1u << 20;
+    d->dev.drvdata = d;
+    d->dev.flags = BLOCK_WRITE_THROUGH | BLOCK_FRAMES;
+    d->dev.unflushed = 0;
+    d->depth = AHCI_TAGS;
+    d->sactive = 0;
+    d->alone = 0;
+    d->active = 0;
+    d->flushing = 0;
+    d->polling = 0;
+    d->queue_head = d->queue_tail = 0;
+    return d;
+}
+
+/**
+ * Check the depth a disk queues at: the least of the device's, the
+ * controller's slots and eight; none without SNCQ, without NCQ in IDENTIFY,
+ * at a depth of one or under `rach2.noncq`; and none for the models and
+ * firmware of Linux's quirks, the ATI-only ones only on an ATI controller,
+ * whose patterns' `*` and `[...]` match as Linux's `glob_match` does.
+ */
+static void ncq_depth_rows(void)
+{
+    struct ahci_disk *d = &ahci_disks[0];
+
+    model_reset();
+    reg[R_CAP] |= AHCI_CAP_SNCQ;
+    ahci_idbuf[ATA_ID_QUEUE_DEPTH] = 31;
+    ahci_idbuf[ATA_ID_SATA_CAP] = 0x0106;
+    ahci_pci.vendor_id = 0x8086;
+    model_text = "Samsung SSD 870 EVO 1TB";
+    rev_text = "SVT02B6Q";
+    CHECK("a disk with NCQ on a controller with it queues eight", ahci_ncq_depth(d) == 8);
+    ahci_pci.vendor_id = 0x1002;
+    CHECK("the same disk on an ATI controller runs one at a time", ahci_ncq_depth(d) == 0);
+    ahci_pci.vendor_id = 0x8086;
+    model_text = "ST3320613AS";
+    rev_text = "SD15";
+    CHECK("a model and firmware whose queuing Linux does not use run one at a time",
+          ahci_ncq_depth(d) == 0);
+    rev_text = "SD14";
+    CHECK("and another firmware of the model queues", ahci_ncq_depth(d) == 8);
+    model_text = "ST3640623AS";
+    rev_text = "SD19";
+    CHECK("a character of a pattern's set matches", ahci_ncq_depth(d) == 0);
+    model_text = "ST3640723AS";
+    CHECK("and one outside it does not", ahci_ncq_depth(d) == 8);
+    model_text = "Maxtor 6L250S0";
+    rev_text = "BANC1G10";
+    CHECK("a pattern's star matches a run of characters", ahci_ncq_depth(d) == 0);
+    model_text = "QEMU HARDDISK";
+    rev_text = "2.5+";
+    reg[R_CAP] = (reg[R_CAP] & ~(AHCI_CAP_NCS_MASK << AHCI_CAP_NCS_SHIFT)) | (3u << 8);
+    CHECK("a controller's four slots hold the depth to four", ahci_ncq_depth(d) == 4);
+    reg[R_CAP] = (reg[R_CAP] | (31u << 8)) & ~AHCI_CAP_SNCQ;
+    CHECK("a controller without SNCQ runs one at a time", ahci_ncq_depth(d) == 0);
+    reg[R_CAP] |= AHCI_CAP_SNCQ;
+    ahci_idbuf[ATA_ID_QUEUE_DEPTH] = 0;
+    CHECK("a device queue of one is no queuing", ahci_ncq_depth(d) == 0);
+    ahci_idbuf[ATA_ID_QUEUE_DEPTH] = 31;
+    ahci_idbuf[ATA_ID_SATA_CAP] = 0x0006;
+    CHECK("a device without NCQ runs one at a time", ahci_ncq_depth(d) == 0);
+    ahci_idbuf[ATA_ID_SATA_CAP] = 0xFFFF;
+    CHECK("a word 76 of all ones is no NCQ", ahci_ncq_depth(d) == 0);
+    ahci_idbuf[ATA_ID_SATA_CAP] = 0x0106;
+    token_on = "rach2.noncq";
+    CHECK("rach2.noncq runs it one at a time", ahci_ncq_depth(d) == 0);
+    token_on = 0;
+    CHECK("and without it the disk queues", ahci_ncq_depth(d) == 8);
+    model_text = rev_text = "";
+}
+
+/**
+ * Check the end of the ten queued reads ncq_issue_rows started: tags that
+ * end out of order complete their own requests and go to the requests that
+ * waited, oldest first, and none runs alone beside them.
+ */
+static void ncq_complete_rows(struct ahci_disk *d)
+{
+    int i, each = 1;
+
+    model_ncq_end(0x24u);
+    ahci_handler(0);
+    CHECK("two tags that end out of order complete their own requests",
+          completed == 2 && ncq_answered(2, 0) && ncq_answered(5, 0) && ncq_answered(0, 1) == 0);
+    CHECK("and the waiting reads take those tags, oldest first",
+          d->sactive == 0xFFu && ncq_held == 0xFFu && ncq_lba[2] == 9000u && ncq_lba[5] == 10000u &&
+              !d->queue_head && ncq_bad == 0);
+    model_ncq_end(0xFFu);
+    ahci_handler(0);
+    for (i = 0; i < 10; i++) {
+        each &= ncq_answered(i, 0);
+    }
+    CHECK("every read is answered once, and none ran alone beside the queued",
+          each && completed == 10 && d->sactive == 0 && alone_count == 0 && reg[P0 + P_IS] == 0 &&
+              reg[R_IS] == 0);
+}
+
+/**
+ * Check queued reads: eight in flight at once, each READ FPDMA QUEUED in
+ * the slot of its tag with its own header and PxSACT set first, and the
+ * rest waiting; ncq_complete_rows then ends them.
+ */
+static void ncq_issue_rows(void)
+{
+    struct ahci_disk *d = ncq_port();
+    uint32_t t;
+    int i, each = 1;
+
+    CHECK("the queued issue row starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < 10; i++) {
+        (void)ncq_submit(i, 1000u * (uint32_t)(i + 1), 0, 0);
+    }
+    for (t = 0; t < AHCI_TAGS; t++) {
+        each &= ncq_op[t] == ATA_READ_FPDMA && ncq_lba[t] == 1000u * (t + 1);
+    }
+    CHECK("eight reads are in flight, each in its tag's slot with its own header",
+          d->sactive == 0xFFu && ncq_held == 0xFFu && reg[P0 + P_SACT] == 0xFFu &&
+              reg[P0 + P_CI] == 0 && ncq_bad == 0 && queued_most == 8);
+    CHECK("each READ FPDMA QUEUED at its own sector, the other two waiting",
+          each && d->queue_head == &ncq_req[8] && d->queue_tail == &ncq_req[9] && completed == 0);
+    ncq_complete_rows(d);
+}
+
+/**
+ * Check the order of transfers of one sector: a write that shares a sector
+ * with a queued read waits for it, and the requests behind it wait too; a
+ * read of a sector a queued write holds waits for the write; requests that
+ * share none go beside; and a queued write marks the disk unflushed.
+ */
+static void ncq_order_rows(void)
+{
+    struct ahci_disk *d = ncq_port();
+
+    CHECK("the order row starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    (void)ncq_submit(0, 100, 0, 0);
+    (void)ncq_submit(1, 104, 1, BLOCK_REQ_NOFLUSH);
+    (void)ncq_submit(2, 5000, 0, 0);
+    CHECK("a write of a sector a queued read holds waits, with the read behind it",
+          ncq_held == 0x1u && d->queue_head == &ncq_req[1] && d->queue_tail == &ncq_req[2]);
+    model_ncq_end(0x1u);
+    ahci_handler(0);
+    CHECK("once the read ends the write goes queued, and the read behind it beside it",
+          ncq_held == 0x3u && ncq_op[0] == ATA_WRITE_FPDMA && ncq_lba[0] == 104u &&
+              ncq_op[1] == ATA_READ_FPDMA && ncq_lba[1] == 5000u && !d->queue_head);
+    (void)ncq_submit(3, 110, 0, 0);
+    CHECK("a read of a sector a queued write holds waits for it",
+          ncq_held == 0x3u && d->queue_head == &ncq_req[3]);
+    model_ncq_end(0x1u);
+    ahci_handler(0);
+    CHECK("the queued write marks the disk unflushed, and the read goes in its tag",
+          ncq_answered(1, 0) && d->dev.unflushed && ncq_held == 0x3u && ncq_lba[0] == 110u);
+    model_ncq_end(0x3u);
+    ahci_handler(0);
+    CHECK("all four are answered and none ran alone",
+          completed == 4 && ncq_answered(3, 0) && alone_count == 0 && ncq_bad == 0);
+}
+
+/**
+ * Check a write that owes a flush: it waits at the head while any queued
+ * command is in flight, with the read behind it, then runs alone as WRITE
+ * DMA EXT and its FLUSH CACHE EXT, which clears the unflushed mark; then the
+ * read behind it goes queued.
+ */
+static void ncq_flush_rows(void)
+{
+    struct ahci_disk *d = ncq_port();
+
+    CHECK("the flush row starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    d->dev.unflushed = 1;
+    (void)ncq_submit(0, 100, 0, 0);
+    (void)ncq_submit(1, 200, 0, 0);
+    (void)ncq_submit(2, 300, 1, 0);
+    (void)ncq_submit(3, 400, 0, 0);
+    CHECK("a write that owes a flush waits behind the queued reads, with the read behind it",
+          ncq_held == 0x3u && d->queue_head == &ncq_req[2] && !d->active);
+    model_ncq_end(0x1u);
+    ahci_handler(0);
+    CHECK("it waits while any queued command is in flight",
+          ncq_held == 0x2u && d->queue_head == &ncq_req[2] && !d->active && alone_count == 0);
+    model_ncq_end(0x2u);
+    ahci_handler(0);
+    CHECK("then it runs alone as WRITE DMA EXT",
+          d->active == &ncq_req[2] && alone_count == 1 && alone_ops[0] == ATA_WRITE_DMA_EXT);
+    ahci_handler(0);
+    CHECK("and its flush follows alone",
+          d->flushing && alone_count == 2 && alone_ops[1] == ATA_FLUSH_EXT && completed == 2);
+    ahci_handler(0);
+    CHECK("the write is answered after its flush, which clears the unflushed mark",
+          ncq_answered(2, 0) && !d->active && !d->dev.unflushed);
+    CHECK("and the read behind it goes queued",
+          ncq_held == 0x1u && ncq_lba[0] == 400u && alone_beside == 0 && ncq_bad == 0);
+}
+
+/**
+ * Check a queued command the device fails: the port's recovery reads the
+ * device's error log, which names the tag, and every request in flight runs
+ * again alone, oldest first, where the one the device failed ends with EIO
+ * and the rest end well; then the disk queues again.
+ */
+static void ncq_error_rows(void)
+{
+    struct ahci_disk *d = ncq_port();
+    int i;
+
+    CHECK("the error row starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        (void)ncq_submit(i, 100u * (uint32_t)(i + 1), 0, 0);
+    }
+    fail_lba = 200;
+    model_ncq_fail(1);
+    ahci_handler(0);
+    CHECK("the failure reads the device's error log, which names the tag",
+          queued_errors == 1 && logged_tag == 1 && ncq_failed_tag == -1 && alone_count >= 1 &&
+              alone_ops[0] == ATA_READ_LOG_EXT && completed == 0);
+    CHECK("and the requests in flight run again alone, oldest first",
+          d->active == &ncq_req[0] && alone_count == 2 && alone_ops[1] == ATA_READ_DMA_EXT &&
+              d->alone == 3 && d->sactive == 0 && reg[P0 + P_SACT] == 0);
+    for (i = 0; i < 4; i++) {
+        ahci_handler(0);
+    }
+    CHECK("the one the device failed ends with EIO and the rest end well",
+          ncq_answered(0, 0) && ncq_answered(1, -EIO) && ncq_answered(2, 0) && ncq_answered(3, 0) &&
+              completed == 4 && d->alone == 0 && !d->active);
+    (void)ncq_submit(4, 500, 0, 0);
+    CHECK("the next read goes queued again",
+          ncq_held == 0x1u && d->sactive == 0x1u && alone_beside == 0 && ncq_bad == 0);
+}
+
+/**
+ * Check a polled command on a disk with queued commands in flight: it
+ * finishes them first, counted as a drain, then runs alone; and queued
+ * commands that never end fail with EIO after the drain's five seconds,
+ * logged, before it runs.
+ */
+static void ncq_drain_rows(void)
+{
+    static uint8_t buf[512];
+    struct ahci_disk *d = ncq_port();
+
+    CHECK("the drain row starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    (void)ncq_submit(0, 100, 0, 0);
+    (void)ncq_submit(1, 200, 1, BLOCK_REQ_NOFLUSH);
+    (void)ncq_submit(2, 300, 0, 0);
+    sact_end_after = 3;
+    CHECK("a polled command finishes the queued commands first, then runs alone",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 && completed == 3 &&
+              ncq_answered(1, 0) && drains == 1 && d->sactive == 0 && alone_beside == 0 &&
+              alone_count == 1 && alone_ops[0] == ATA_IDENTIFY);
+    (void)ncq_submit(3, 400, 0, 0);
+    (void)ncq_submit(4, 500, 0, 0);
+    ahci_warnings = 0;
+    CHECK("queued commands that never end fail with EIO after the drain's bound",
+          ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 &&
+              ncq_answered(3, -EIO) && ncq_answered(4, -EIO) && d->sactive == 0 &&
+              ahci_warnings == 1 && drains == 2);
+}
+
+/** Check native command queuing. */
+static void ncq_rows(void)
+{
+    ncq_depth_rows();
+    ncq_issue_rows();
+    ncq_order_rows();
+    ncq_flush_rows();
+    ncq_error_rows();
+    ncq_drain_rows();
+}
+
 /** Check queued completions, independent ports and restart after polling. */
 static void interrupt_rows(void)
 {
@@ -1834,6 +2368,7 @@ int main(void)
     stuck_recovery(3);
 
     interrupt_rows();
+    ncq_rows();
 
     if (fails == 0) {
         printf("ahci_hosttest: PASS\n");
