@@ -1,6 +1,7 @@
 /**
- * sockoptmusl: check the socket options a remote desktop and Tailscale ask
- * of the network stack, through musl: each is carried out or refused.
+ * sockoptmusl: check the socket options a remote desktop, Tailscale and
+ * JCEF's Thrift server ask of the network stack, through musl: each is
+ * carried out or refused, and TCP_DEFER_ACCEPT is kept and read back.
  *
  * The rows, each judged by what the kernel reports:
  *
@@ -94,6 +95,12 @@
  * seconds has the close reset the connection: the peer's read is
  * ECONNRESET.
  *
+ * `defer-accept`: TCP_DEFER_ACCEPT, which Apache Thrift's servers set before
+ * they listen and without which they give up, reads back as Linux rounds it
+ * to retransmissions: 1 reads 1, -1 reads 0 and 5 reads 7. A listener with 5
+ * accepts a connection whose client sent a byte, which reads 0 and gives
+ * the byte.
+ *
  * Absences are judged by what the kernel counts or what arrives in their
  * place, never by a wait; the only time limit is the 0.2 s of `rcvtimeo`,
  * whose end is the thing tested.
@@ -164,7 +171,7 @@
 
 /* The probe's ports: the wildcard socket's, the bound ones', the sender's,
  * the reused one, the overflowing one, the TCP listener's, the one TCP
- * listeners share and the TUN peer's. */
+ * listeners share, the deferring listener's and the TUN peer's. */
 #define PORT_WILD  47101
 #define PORT_BOUND 47102
 #define PORT_SRC   47103
@@ -172,6 +179,7 @@
 #define PORT_OVFL  47105
 #define PORT_TCP   47106
 #define PORT_SHARE 47107
+#define PORT_DEFER 47108
 #define PORT_PEER  5555
 
 /* The tailnet's addresses: the TUN's and its peer's. */
@@ -1618,6 +1626,43 @@ static int tcp_rows(void)
     return 0;
 }
 
+/** The row `defer-accept`: TCP_DEFER_ACCEPT set and read back on a
+ * listener, as Apache Thrift's server sets it, and a connection it
+ * accepts. */
+static int defer_accept(void)
+{
+    struct sockaddr_in sa;
+    int l = socket(AF_INET, SOCK_STREAM, 0), client = socket(AF_INET, SOCK_STREAM, 0), server;
+    char c = 0;
+
+    if (l < 0 || client < 0) {
+        return fail("defer-accept: socket");
+    }
+    if (seti(l, IPPROTO_TCP, TCP_DEFER_ACCEPT, 1) != 0 ||
+        geti(l, IPPROTO_TCP, TCP_DEFER_ACCEPT) != 1 ||
+        seti(l, IPPROTO_TCP, TCP_DEFER_ACCEPT, -1) != 0 ||
+        geti(l, IPPROTO_TCP, TCP_DEFER_ACCEPT) != 0 ||
+        seti(l, IPPROTO_TCP, TCP_DEFER_ACCEPT, 5) != 0 ||
+        geti(l, IPPROTO_TCP, TCP_DEFER_ACCEPT) != 7) {
+        return fail("defer-accept: the value read back");
+    }
+    address(&sa, htonl(INADDR_LOOPBACK), PORT_DEFER);
+    if (bind(l, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(l, 1) != 0 ||
+        connect(client, (struct sockaddr *)&sa, sizeof(sa)) != 0 || send(client, "d", 1, 0) != 1) {
+        return fail("defer-accept: the connection");
+    }
+    server = accept(l, NULL, NULL);
+    if (server < 0 || geti(server, IPPROTO_TCP, TCP_DEFER_ACCEPT) != 0 ||
+        recv(server, &c, 1, 0) != 1 || c != 'd') {
+        return fail("defer-accept: the accepted connection");
+    }
+    report_held();
+    close(server);
+    close(client);
+    close(l);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* The probe.                                                         */
 /* ------------------------------------------------------------------ */
@@ -1669,7 +1714,7 @@ static void plan(void)
         "reuseport",    "reuseport-tcp",  "rxq-ovfl",    "pktinfo-lo", "pktinfo-card",
         "reply-source", "tun-setup",      "pktinfo-tun", "reply-tun",  "mark-readback",
         "mark-lookup",  "mark-privilege", "nodelay",     "cork",       "maxseg",
-        "linger"};
+        "linger",       "defer-accept"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.sockoptmusl"));
@@ -1685,7 +1730,7 @@ int main(void)
     if (defaults() != 0 || refusals() != 0 || readback() != 0 || rcvtimeo() != 0 ||
         buffers() != 0 || reuseport() != 0 || reuseport_tcp() != 0 || rxq_ovfl() != 0 ||
         wildcard_rows() != 0 || mark_readback() != 0 || mark_lookup() != 0 ||
-        mark_privilege() != 0 || tcp_rows() != 0) {
+        mark_privilege() != 0 || tcp_rows() != 0 || defer_accept() != 0) {
         return 1;
     }
     report_end();

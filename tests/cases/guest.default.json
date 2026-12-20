@@ -5479,7 +5479,7 @@
     },
     {
       "case_id": "guest.default.sockoptmusl",
-      "behavior": "The socket options a remote desktop and Tailscale use are each carried out or refused with Linux's error: the buffers, time limits, linger and SO_REUSEPORT as set, with UDP sockets and TCP listeners of one owner sharing a port by it; UDP_SEGMENT, UDP_GRO and the options the stack does not carry out ENOPROTOOPT; sendmsg of 1024 buffers; SO_RXQ_OVFL's count; IP_PKTINFO, IP_TTL and IP_TOS on a wildcard socket for the loopback, the card and a TUN, and a reply's source chosen by IP_PKTINFO; IP_MULTICAST_IF, IP_MULTICAST_TTL and IP_MULTICAST_LOOP read back, and a send to a group by IP_MULTICAST_IF's interface with IP_MULTICAST_TTL; SO_MARK read back, routed by and refused without privilege; and Nagle's algorithm off by TCP_NODELAY and held by TCP_CORK.",
+      "behavior": "The socket options a remote desktop and Tailscale use are each carried out or refused with Linux's error: the buffers, time limits, linger and SO_REUSEPORT as set, with UDP sockets and TCP listeners of one owner sharing a port by it; UDP_SEGMENT, UDP_GRO and the options the stack does not carry out ENOPROTOOPT; sendmsg of 1024 buffers; SO_RXQ_OVFL's count; IP_PKTINFO, IP_TTL and IP_TOS on a wildcard socket for the loopback, the card and a TUN, and a reply's source chosen by IP_PKTINFO; IP_MULTICAST_IF, IP_MULTICAST_TTL and IP_MULTICAST_LOOP read back, and a send to a group by IP_MULTICAST_IF's interface with IP_MULTICAST_TTL; SO_MARK read back, routed by and refused without privilege; Nagle's algorithm off by TCP_NODELAY and held by TCP_CORK; and TCP_DEFER_ACCEPT, which JCEF's Thrift server sets, kept and read back as Linux rounds it.",
       "units": ["default", "musl/sockoptmusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -5507,7 +5507,8 @@
         {"assertion_id": "nodelay", "checks": "Over a loopback TCP connection with TCP_NODELAY, ten writes of a byte raise TCP_INFO's tcpi_data_segs_out by ten.", "source": "program"},
         {"assertion_id": "cork", "checks": "With TCP_CORK, ten more writes of a byte raise it by at most one, and taking the cork off sends what it held: the peer reads all twenty bytes in order.", "source": "program"},
         {"assertion_id": "maxseg", "checks": "TCP_MAXSEG of the connection is TCP_INFO's tcpi_snd_mss, and not the 536 of an unconnected socket.", "source": "program"},
-        {"assertion_id": "linger", "checks": "SO_LINGER on with 0 seconds has the close reset the connection: the peer's read is ECONNRESET.", "source": "program"}
+        {"assertion_id": "linger", "checks": "SO_LINGER on with 0 seconds has the close reset the connection: the peer's read is ECONNRESET.", "source": "program"},
+        {"assertion_id": "defer-accept", "checks": "TCP_DEFER_ACCEPT on a listener reads back as Linux rounds it: 1 reads 1, -1 reads 0 and 5 reads 7; with 5, a connection whose client sent a byte is accepted, reads 0 and gives the byte.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
