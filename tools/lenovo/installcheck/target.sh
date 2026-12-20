@@ -2,7 +2,7 @@
 # target.sh: the machine's half of the install check, which installcheck.sh
 # runs there as root over SSH. It reads and prints; it writes nothing.
 #
-#   sh target.sh list OWNER
+#   sh target.sh list OWNER 'COMMAND...'
 #   sh target.sh facts LABEL PORT 'SYSCTL...' 'UNIT...'
 #
 # list prints a line for each name under the home of the account OWNER, a
@@ -10,7 +10,13 @@
 # starts and sizes of partitions 5 and 6 of the disk that holds /data, and
 # where the remote desktop's session keeps its programs' settings. Names and
 # sums only: it prints no file's contents, and of a link only the SHA-256 of
-# its text.
+# its text. Then it prints the owner's programs as the owner's account sees
+# them: each entry of the menu, the packages of the owner's Nix profile, and
+# where each COMMAND is found. The account's PATH and XDG_DATA_DIRS are what
+# /etc/set-environment gives a session of it, which NixOS's login shell and
+# the remote desktop's launcher read; it is run in a shell of its own as
+# root, with the account's HOME, USER, LOGNAME and XDG_STATE_HOME and nothing
+# else, and nothing of the account's is started or written.
 #
 #   root AREA PATH             the directory listed as AREA: home, tailscale
 #                              or rdp
@@ -30,6 +36,36 @@
 #                              VALUE is - when it sets none, and both are -
 #                              when there is no launcher
 #
+# The lines of the owner's programs have their fields apart by tabs, since
+# a name has blanks in it, and - for a field with nothing in it:
+#
+#   path PATH                  the account's PATH, which finds a command
+#   menudir DIR                a directory of the menu's entries, DIR's
+#                              applications, in the order the menu reads them:
+#                              XDG_DATA_HOME's, ~/.local/share, first, then
+#                              XDG_DATA_DIRS'
+#   entry ID STATE COMMAND FOUND DIR NAME
+#                              an entry of the menu, by its desktop file ID,
+#                              the first of that ID in the directories' order,
+#                              of Type Application. STATE is shown, or why the
+#                              menu leaves it out: hidden, nodisplay,
+#                              elsewhere (not for Xfce) or tryexec (TryExec
+#                              names nothing). COMMAND is the program its Exec
+#                              runs, past env and its settings, FOUND the
+#                              executable file COMMAND names in PATH, or -,
+#                              and NAME its Name
+#   profile LINK GENERATION STATE
+#                              the account's Nix profile, ~/.nix-profile or
+#                              the link nix-env makes in ~/.local/state, the
+#                              generation that LINK leads to, and STATE:
+#                              nix-env or nix-profile, by the manifest read,
+#                              gone when the generation's store path is not
+#                              there, unknown when it has no manifest, or
+#                              none when the account has no profile
+#   package NAME               a package of the profile, as `nix-env -q`
+#                              names it: its name and version
+#   command COMMAND FOUND      where the account's PATH finds COMMAND, or -
+#
 # facts prints `fact WHAT ...` lines with what the installed system's checks
 # read: the swap areas and the partition labelled LABEL; the kernel's lines
 # `swap: on:` and `swap: crypt:`, the processor's aes flag and the boot
@@ -40,13 +76,14 @@
 # TCP port PORT and whether it is rdpd's; /data's mount and what dumpe2fs
 # reads in its superblock. installcheck.sh judges them.
 #
-# It needs a POSIX shell and find, stat, sha256sum, readlink and awk, as
-# BusyBox or GNU gives them; facts also reads systemctl, tailscale and
-# dumpe2fs where the system has them.
+# It needs a POSIX shell and find, stat, sha256sum, readlink, sort, env and
+# awk, as BusyBox or GNU gives them; facts also reads systemctl, tailscale
+# and dumpe2fs where the system has them.
 
 set -u
 nl='
 '
+tab=$(printf '\t')
 
 usage()
 {
@@ -54,15 +91,16 @@ usage()
     exit 2
 }
 
-# home OWNER: the home directory of the account OWNER, a name or a number.
-home()
+# account OWNER: the name and the home directory of the account OWNER, a name
+# or a number, as NAME:HOME, or nothing when there is no such account.
+account()
 {
-    h=''
+    a=''
     if command -v getent > /dev/null; then
-        h=$(getent passwd "$1" | awk -F: '{ print $6; exit }')
+        a=$(getent passwd "$1" | awk -F: '{ print $1 ":" $6; exit }')
     fi
-    [ -n "$h" ] || h=$(awk -F: -v o="$1" '$1 == o || $3 == o { print $6; exit }' /etc/passwd)
-    echo "$h"
+    [ -n "$a" ] || a=$(awk -F: -v o="$1" '$1 == o || $3 == o { print $1 ":" $6; exit }' /etc/passwd)
+    echo "$a"
 }
 
 # list_area AREA PATH: the lines of each name under PATH, from PATH's own
@@ -177,6 +215,286 @@ remote_settings()
     echo "remote $(real "$launcher") ${value:--}"
 }
 
+# session_env NAME HOME: the PATH, XDG_DATA_HOME and XDG_DATA_DIRS of a
+# session of the account NAME, a line each, as /etc/set-environment gives
+# them, or a login's defaults on a system without it.
+session_env()
+{
+    # shellcheck disable=SC2016 # the shell that runs the file expands them
+    env -i HOME="$2" USER="$1" LOGNAME="$1" XDG_STATE_HOME="$2/.local/state" \
+        PATH=/usr/local/bin:/usr/bin:/bin /bin/sh -c '
+        [ ! -r /etc/set-environment ] || . /etc/set-environment > /dev/null 2>&1
+        printf "%s\n%s\n%s\n" "$PATH" "${XDG_DATA_HOME:-$HOME/.local/share}" \
+            "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"'
+}
+
+# find_command PATH WORD: the executable file that WORD names, by itself
+# when it holds a slash and in the directories of PATH when not, or nothing.
+find_command()
+{
+    case $2 in
+        */*)
+            [ -f "$2" ] && [ -x "$2" ] && echo "$2"
+            return 0
+            ;;
+    esac
+    rest=$1:
+    while [ -n "$rest" ]; do
+        d=${rest%%:*}
+        rest=${rest#*:}
+        if [ -n "$d" ] && [ -f "$d/$2" ] && [ -x "$d/$2" ]; then
+            echo "$d/$2"
+            return 0
+        fi
+    done
+}
+
+# The fields of each desktop file of the directory it runs in, a line each
+# apart by tabs: its ID, its directory DIR, and from its group Desktop Entry
+# Type, Hidden, NoDisplay, OnlyShowIn, NotShowIn, TryExec, the program of
+# Exec and Name, each - when not set.
+# shellcheck disable=SC2016 # an awk program
+ENTRY='
+function v(k) { return (k in key) && key[k] != "" ? key[k] : "-" }
+# command(E): the program that the Exec value E runs, its first word past env,
+# the options of env and the settings before it, with the escapes and the
+# quotes of the Desktop Entry Specification undone; - for none.
+function command(e,   s, i, n, c, w, have, inq, skip) {
+    s = ""
+    n = length(e)
+    for (i = 1; i <= n; i++) {
+        c = substr(e, i, 1)
+        if (c == "\\" && i < n) {
+            c = substr(e, ++i, 1)
+            if (c == "s" || c == "t" || c == "n" || c == "r")
+                c = " "
+            else if (c != "\\")
+                c = "\\" c
+        }
+        s = s c
+    }
+    w = ""
+    have = inq = skip = 0
+    n = length(s)
+    for (i = 1; i <= n + 1; i++) {
+        c = i <= n ? substr(s, i, 1) : " "
+        if (inq) {
+            if (c == "\\" && i < n)
+                w = w substr(s, ++i, 1)
+            else if (c == "\"")
+                inq = 0
+            else
+                w = w c
+            continue
+        }
+        if (c == "\"") {
+            inq = have = 1
+            continue
+        }
+        if (c != " ") {
+            w = w c
+            have = 1
+            continue
+        }
+        if (!have)
+            continue
+        if (skip)
+            skip = 0
+        else if (w == "-u")
+            skip = 1
+        else if (w != "env" && w !~ /^-/ && w !~ /^[A-Za-z_][A-Za-z0-9_]*=/)
+            return w
+        w = ""
+        have = 0
+    }
+    return "-"
+}
+function flush(   id) {
+    if (file == "")
+        return
+    id = substr(file, 3)
+    gsub("/", "-", id)
+    print id, dir, v("Type"), v("Hidden"), v("NoDisplay"), v("OnlyShowIn"), v("NotShowIn"),
+        v("TryExec"), command(key["Exec"]), v("Name")
+    split("", key)
+}
+FNR == 1 {
+    flush()
+    file = FILENAME
+    group = ""
+}
+{
+    sub(/\r$/, "")
+    gsub(/\t/, " ")
+}
+/^[ ]*\[/ {
+    group = $0
+    sub(/[ ]*$/, "", group)
+    next
+}
+group == "[Desktop Entry]" && /=/ {
+    k = $0
+    sub(/[ ]*=.*/, "", k)
+    sub(/^[ ]*/, "", k)
+    if (!(k in key)) {
+        val = $0
+        sub(/^[^=]*=[ ]*/, "", val)
+        sub(/[ ]*$/, "", val)
+        key[k] = val
+    }
+}
+END { flush() }'
+
+# shows ONLYSHOWIN NOTSHOWIN: whether an entry with these keys, - when not
+# set, is shown in Xfce, the desktop of both sessions of the system.
+shows()
+{
+    case ";$1;" in
+        ";-;" | *";XFCE;"*) ;;
+        *) return 1 ;;
+    esac
+    case ";$2;" in
+        *";XFCE;"*) return 1 ;;
+    esac
+    return 0
+}
+
+# menu PATH DATA DATADIRS: the menu's lines, from the directory DATA, then
+# those of DATADIRS, a list apart by colons; PATH finds the commands. Of the
+# files of one ID, the first in the directories' order is the entry.
+menu()
+{
+    dirs=''
+    rest=$2:$3:
+    while [ -n "$rest" ]; do
+        d=${rest%%:*}
+        rest=${rest#*:}
+        [ -n "$d" ] && [ -d "$d/applications" ] || continue
+        case $nl$dirs in *"$nl$d$nl"*) continue ;; esac
+        dirs=$dirs$d$nl
+        printf 'menudir\t%s\n' "$d"
+    done
+    printf %s "$dirs" | while IFS= read -r d; do
+        (cd "$d/applications" && find -L . -name '*.desktop' ! -path "*$nl*" ! -path "*$tab*" -type f \
+            -exec awk -v OFS="$tab" -v dir="$d" "$ENTRY" {} + 2> /dev/null)
+    done | awk -F "$tab" '!seen[$1]++' |
+        while IFS="$tab" read -r id d type hidden nodisplay only not tryexec cmd name; do
+            [ "$type" = Application ] || continue
+            state=shown
+            if [ "$hidden" = true ]; then
+                state=hidden
+            elif [ "$nodisplay" = true ]; then
+                state=nodisplay
+            elif ! shows "$only" "$not"; then
+                state=elsewhere
+            elif [ "$tryexec" != - ] && [ -z "$(find_command "$1" "$tryexec")" ]; then
+                state=tryexec
+            fi
+            found=''
+            [ "$cmd" = - ] || found=$(find_command "$1" "$cmd")
+            printf 'entry\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$cmd" "${found:--}" "$d" "$name"
+        done
+}
+
+# manifest_nix FILE: the name of each package of the manifest that nix-env
+# writes in a generation, as `nix-env -q` prints them: the `name` of each set
+# of the top list, read with the strings kept apart from the code, so that a
+# `name` in a package's meta, a maintainer's among them, is not taken.
+manifest_nix()
+{
+    LC_ALL=C awk '
+    { s = s $0 "\n" }
+    END {
+        gsub(/\\\\/, "\001", s)
+        gsub(/\\"/, "\002", s)
+        n = split(s, part, "\"")
+        depth = 0
+        for (i = 1; i < n; i += 2) {
+            p = part[i]
+            depth += gsub(/[[{]/, "&", p) - gsub(/[]}]/, "&", p)
+            if (depth == 2 && p ~ /(^|[^A-Za-z0-9_-])name[ \t\n]*=[ \t\n]*$/)
+                print part[i + 1]
+        }
+    }' "$1"
+}
+
+# profile HOME: the lines of the Nix profile of the account whose home is
+# HOME and of its packages. The profile is the first link of ~/.nix-profile,
+# XDG_STATE_HOME's nix/profile and nix-env's own in ~/.local/state, and its
+# generation the last link before the store. A manifest of `nix profile`
+# names each package by its first store path, as nix-env names it.
+profile()
+{
+    link=''
+    for l in "$1/.nix-profile" "$1/.local/state/nix/profile" "$1/.local/state/nix/profiles/profile"; do
+        if [ -L "$l" ]; then
+            link=$l
+            break
+        fi
+    done
+    if [ -z "$link" ]; then
+        printf 'profile\t-\t-\tnone\n'
+        return 0
+    fi
+    gen=$link store=''
+    i=0
+    while [ $i -lt 20 ] && to=$(readlink "$gen"); do
+        case $to in
+            /nix/store/*)
+                store=$to
+                break
+                ;;
+            /*) gen=$to ;;
+            *) gen=${gen%/*}/$to ;;
+        esac
+        i=$((i + 1))
+    done
+    if [ -z "$store" ]; then
+        state=unknown
+    elif [ ! -d "$store" ]; then
+        state=gone
+    elif [ -f "$store/manifest.nix" ]; then
+        state=nix-env
+    elif [ -f "$store/manifest.json" ]; then
+        state=nix-profile
+    else
+        state=unknown
+    fi
+    printf 'profile\t%s\t%s\t%s\n' "$link" "$gen" "$state"
+    case $state in
+        nix-env) manifest_nix "$store/manifest.nix" ;;
+        nix-profile)
+            tr -d '\n' < "$store/manifest.json" | grep -o '"storePaths": *\[ *"/nix/store/[^"]*"' |
+                sed 's|.*"/nix/store/[^-]*-||; s|"$||'
+            ;;
+    esac | sort -u | sed "s/^/package$tab/"
+}
+
+# programs NAME:HOME 'COMMAND...': the lines of the owner's programs, of the
+# account given as account prints it, nothing when there is none.
+programs()
+{
+    if [ -z "$1" ]; then
+        printf 'path\t-\nprofile\t-\t-\tnone\n'
+        for c in $2; do
+            printf 'command\t%s\t-\n' "$c"
+        done
+        return 0
+    fi
+    se=$(session_env "${1%%:*}" "${1#*:}")
+    path=${se%%"$nl"*}
+    data=${se#*"$nl"}
+    datadirs=${data#*"$nl"}
+    data=${data%%"$nl"*}
+    printf 'path\t%s\n' "$path"
+    menu "$path" "$data" "$datadirs"
+    profile "${1#*:}"
+    for c in $2; do
+        f=$(find_command "$path" "$c")
+        printf 'command\t%s\t%s\n' "$c" "${f:--}"
+    done
+}
+
 facts()
 {
     label=$1 port=$2 sysctls=$3 units=$4
@@ -268,12 +586,14 @@ facts()
 [ $# -ge 1 ] || usage
 case $1 in
     list)
-        [ $# -eq 2 ] || usage
-        list_area home "$(home "$2")"
+        [ $# -eq 3 ] || usage
+        a=$(account "$2")
+        list_area home "${a#*:}"
         list_area tailscale /var/lib/tailscale
         list_area rdp /var/lib/rdp
         table
         remote_settings
+        programs "$a" "$3"
         ;;
     facts)
         [ $# -eq 5 ] || usage

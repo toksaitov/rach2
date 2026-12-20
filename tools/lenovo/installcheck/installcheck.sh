@@ -5,8 +5,10 @@
 # the testing host against the machine, over SSH, before the install and
 # after it.
 #
-#   sh installcheck.sh before [-u OWNER] [-p PORT] [-k KEY] DIR HOST
-#   sh installcheck.sh after [-u OWNER] [-p PORT] [-k KEY] [-r RDP] DIR HOST
+#   sh installcheck.sh before [-u OWNER] [-p PORT] [-k KEY] [-c PROGRAMS]
+#       DIR HOST
+#   sh installcheck.sh after [-u OWNER] [-p PORT] [-k KEY] [-c PROGRAMS]
+#       [-r RDP] DIR HOST
 #
 # before writes to DIR, on the machine that runs this script, the list of
 # every name under the home of OWNER, the account numbered 1000 unless given,
@@ -14,6 +16,11 @@
 # owner, size and time and the SHA-256 of each file, the starts and sizes of
 # partitions 5 and 6 of the disk that holds /data, and the XDG_CONFIG_HOME
 # that the remote desktop's launcher gives its programs (target.sh says how).
+# It also lists the owner's programs as the owner's account sees them: each
+# entry of the owner's menu, with the file its Exec command names in the
+# owner's PATH; the packages of the owner's Nix profile, as `nix-env -q`
+# names them; and where the owner's PATH finds each command of PROGRAMS,
+# the file `programs` beside this script unless given.
 # The list holds names and sums, never a file's contents; DIR must be outside
 # the repository, or in a part of it that git ignores, such as build/. before
 # refuses a DIR that holds a list already, so that a list taken after the
@@ -34,7 +41,13 @@
 # by its state file's sum against the list's; rdpd listening on TCP port RDP,
 # 3389 unless given; the remote desktop's launcher giving its programs the
 # XDG_CONFIG_HOME it gave them before, where their settings and sign-ins
-# are; /data mounted read-write with no error in its superblock by dumpe2fs.
+# are; /data mounted read-write with no error in its superblock by dumpe2fs;
+# and each of the owner's programs that the list had still there: an entry
+# of the menu that was shown with its command found is shown, by its ID or
+# its name, with its command found; a package of the profile is in it, by its
+# name and version or its name alone; a command found is found. A program
+# that was missing before is not one that the install lost, and a path that
+# changed but still names an executable is a difference, not a failure.
 # Each check is a line, PASS or FAIL with its figure;
 # no line prints a sum. DIR keeps the lists, the facts read, the differences
 # and the report.
@@ -54,8 +67,7 @@ SSH=ssh
 
 usage()
 {
-    sed -n '/^#   sh installcheck.sh before/,/^#   sh installcheck.sh after/p' "$0" |
-        sed 's/^#  *//' >&2
+    sed -n '/^#   sh installcheck.sh before/,/^#$/p' "$0" | sed '/^#$/d; s/^#   //' >&2
     exit 2
 }
 say() { echo "installcheck: $*"; }
@@ -69,13 +81,14 @@ fail()
 cmd=$1
 shift
 case $cmd in before | after) ;; *) usage ;; esac
-owner=1000 port=22 key='' rdp=3389
-while getopts u:p:k:r: o; do
+owner=1000 port=22 key='' rdp=3389 programs=$D/programs
+while getopts u:p:k:r:c: o; do
     case $o in
         u) owner=$OPTARG ;;
         p) port=$OPTARG ;;
         k) key=$OPTARG ;;
         r) rdp=$OPTARG ;;
+        c) programs=$OPTARG ;;
         *) usage ;;
     esac
 done
@@ -84,6 +97,11 @@ shift $((OPTIND - 1))
 DIR=$1 HOST=$2
 case $port$rdp in *[!0-9]*) usage ;; esac
 case $owner in *[!A-Za-z0-9._-]* | '') usage ;; esac
+[ -r "$programs" ] || fail "cannot read $programs"
+# The commands of PROGRAMS, the first word of each line that is not a
+# comment, go to the machine on its command line.
+commands=$(awk '!/^#/ && NF { print $1 }' "$programs" | tr '\n' ' ')
+case $commands in *[!A-Za-z0-9._+\ -]*) fail "$programs: a command with a character other than a letter, a digit, ., _, + or -" ;; esac
 [ -n "$key" ] || key=$(sh "$T/tools/flow/machine_key.sh") || exit 1
 
 # The lists name the owner's files: never where git would take them. DIR
@@ -110,10 +128,39 @@ t()
 }
 
 # summary LIST: a line for each area of LIST, with its names, files and bytes,
-# one for the partitions and one for the remote desktop's settings.
+# one for the partitions, one for the remote desktop's settings, and one each
+# for the owner's menu, profile and programs, which names the programs whose
+# commands it did not find, by PROGRAMS.
 summary()
 {
-    awk '
+    awk -v list="$1" '
+    FILENAME != list {
+        if (!/^#/ && NF) {
+            cmd = $1
+            sub(/^[^ ]* */, "")
+            title[cmd] = $0
+        }
+        next
+    }
+    $1 == "entry" {
+        split($0, F, "\t")
+        if (F[3] == "shown") {
+            shown++
+            if (F[5] == "-")
+                unfound++
+        }
+    }
+    $1 == "menudir" { dirs++ }
+    $1 == "profile" { split($0, F, "\t"); plink = F[2]; pgen = F[3]; pstate = F[4] }
+    $1 == "package" { packages++ }
+    $1 == "command" {
+        split($0, F, "\t")
+        commands++
+        if (F[3] == "-")
+            missing = missing ", " (F[2] in title ? title[F[2]] " (" F[2] ")" : F[2])
+        else
+            found++
+    }
     $1 == "root" { root[$2] = substr($0, length($1 $2) + 3) }
     $1 == "missing" { miss[$2] = $3 }
     $1 == "odd" { odd[$2] = $3 }
@@ -134,13 +181,24 @@ summary()
             print "remote desktop settings: no launcher found"
         else
             printf "remote desktop settings: XDG_CONFIG_HOME %s, from %s\n", (remote == "-" ? "not set" : remote), launcher
-    }' "$1"
+        printf "menu: %d entries shown, from %d directories%s\n", shown, dirs,
+            unfound ? ", " unfound " of them with a command that names nothing" : ""
+        if (pstate == "none" || pstate == "")
+            print "profile: none"
+        else if (pstate == "nix-env" || pstate == "nix-profile")
+            printf "profile: %d packages in %s, by %s\n", packages, pgen, pstate
+        else
+            printf "profile: %s, at %s, cannot be read: %s\n", plink, pgen,
+                pstate == "gone" ? "its generation is not in the store" : "it has no manifest"
+        printf "programs: %d of %d commands found%s\n", found, commands,
+            missing != "" ? "; not found: " substr(missing, 3) : ""
+    }' "$programs" "$1"
 }
 
 if [ "$cmd" = before ]; then
     [ ! -e "$DIR/before" ] || fail "$DIR/before exists: a list is taken once, before the install; remove it to take another"
     rm -f "$DIR/known_hosts.before"
-    t "$DIR/known_hosts.before" list "$owner" > "$DIR/before.new" ||
+    t "$DIR/known_hosts.before" list "$owner" "'$commands'" > "$DIR/before.new" ||
         fail "the machine did not answer or its list failed"
     mv "$DIR/before.new" "$DIR/before"
     summary "$DIR/before" | sed 's/^/installcheck: before: /'
@@ -176,14 +234,14 @@ names=''
 for s in $sysctls; do names="$names ${s%%=*}"; done
 
 rm -f "$DIR/known_hosts.after"
-t "$DIR/known_hosts.after" list "$owner" > "$DIR/after.new" ||
+t "$DIR/known_hosts.after" list "$owner" "'$commands'" > "$DIR/after.new" ||
     fail "the machine did not answer or its list failed"
 mv "$DIR/after.new" "$DIR/after"
 t "$DIR/known_hosts.after" facts "$label" "$rdp" "'$names'" "'$units'" > "$DIR/facts.new" ||
     fail "the machine did not answer or its facts failed"
 mv "$DIR/facts.new" "$DIR/facts"
 
-awk -v bfile="$DIR/before" -v afile="$DIR/after" -v dfile="$DIR/differences.new" \
+awk -v bfile="$DIR/before" -v afile="$DIR/after" -v dfile="$DIR/differences.new" -v pfile="$programs" \
     -v label="$label" -v prio="$prio" -v zon="$zon" -v zcomp="$zcomp" -v zpool="$zpool" \
     -v sysctls="$sysctls" -v oom="$oom" -v rdp="$rdp" '
 # rest(S, N): S without its first N words, each ended by one space.
@@ -237,7 +295,31 @@ function differ(area, k, what) {
     kinds[area, what]++
     print area ": " what ": " k > dfile
 }
-FNR == 1 { side = FILENAME == bfile ? "b" : FILENAME == afile ? "a" : "f" }
+# pname(N): the name of the package N, its name and version, without the
+# version, which begins at the first dash before a character other than a
+# letter, as Nix splits them.
+function pname(n) {
+    return match(n, /-[^A-Za-z]/) ? substr(n, 1, RSTART - 1) : n
+}
+# sorted(A, N, SEP): the strings A[1] to A[N], in order, joined by SEP.
+function sorted(a, n, sep,   i, j, x, s) {
+    for (i = 2; i <= n; i++) {
+        x = a[i]
+        for (j = i - 1; j >= 1 && a[j] > x; j--)
+            a[j + 1] = a[j]
+        a[j + 1] = x
+    }
+    s = ""
+    for (i = 1; i <= n; i++)
+        s = s (i > 1 ? sep : "") a[i]
+    return s
+}
+FNR == 1 { side = FILENAME == pfile ? "p" : FILENAME == bfile ? "b" : FILENAME == afile ? "a" : "f" }
+side == "p" {
+    if (!/^#/ && NF)
+        title[$1] = rest($0, 1)
+    next
+}
 side == "f" && $1 == "fact" {
     if ($2 == "label") flabel = $3
     else if ($2 == "swaps") { swaps[$3] = $4 " " $5 " " $6 }
@@ -287,6 +369,38 @@ $1 == "link" { sum[side, $2 "/" rel(rest($0, 3))] = $3 }
 $1 == "data" { data[side] = $2 }
 $1 == "part" { part[side, $2] = $3 " " $4 " " $5 }
 $1 == "remote" { launcher[side] = $2; remote[side] = rest($0, 2) }
+$1 == "path" { apps[side] = 1 }
+$1 == "entry" {
+    split($0, F, "\t")
+    est[side, F[2]] = F[3]
+    ecmd[side, F[2]] = F[4]
+    efound[side, F[2]] = F[5]
+    ename[side, F[2]] = F[7]
+    if (side == "b")
+        entries[F[2]] = 1
+    else if (F[3] == "shown" && F[5] != "-")
+        byname[F[7]] = F[2]
+}
+$1 == "profile" {
+    split($0, F, "\t")
+    plink[side] = F[2]
+    pgen[side] = F[3]
+    pstate[side] = F[4]
+}
+$1 == "package" {
+    split($0, F, "\t")
+    pkg[side, F[2]] = 1
+    if (side == "b")
+        packages[F[2]] = 1
+    else
+        bypname[pname(F[2])] = F[2]
+}
+$1 == "command" {
+    split($0, F, "\t")
+    cfound[side, F[2]] = F[3]
+    if (side == "b")
+        commands[F[2]] = 1
+}
 END {
     # The lists, name by name.
     for (k in seen) {
@@ -456,8 +570,108 @@ END {
     if (derror != "")
         fig = fig ", the first in " derror
     line("/data", ok, fig)
+
+    # The programs of the owner, each that the list before had and the machine
+    # has no more. One missing before is not one the install lost.
+    if (!apps["b"]) {
+        fig = "the list before has no programs; take it with this version of the check"
+        line("menu", 0, fig)
+        line("profile", 0, fig)
+        line("programs", 0, fig)
+        exit 1
+    }
+    n = nl = nx = 0
+    for (id in entries) {
+        if (est["b", id] != "shown")
+            continue
+        if (efound["b", id] == "-") {
+            broken[++nx] = ename["b", id]
+            continue
+        }
+        n++
+        why = ""
+        if (!(("a", id) in est))
+            why = "no entry"
+        else if (est["a", id] == "hidden")
+            why = "hidden"
+        else if (est["a", id] == "nodisplay")
+            why = "marked NoDisplay"
+        else if (est["a", id] == "elsewhere")
+            why = "not shown in Xfce"
+        else if (est["a", id] == "tryexec")
+            why = "its TryExec names nothing"
+        else if (efound["a", id] == "-")
+            why = "its command " ecmd["a", id] " names nothing"
+        k = ename["b", id]
+        if (why != "" && (k in byname))
+            print "menu: changed: " id ": " k ", " why ", now the entry " byname[k] > dfile
+        else if (why != "") {
+            lost[++nl] = ename["b", id] " (" id "), " why
+            print "menu: lost: " id ": " ename["b", id] ", " why > dfile
+        } else if (efound["a", id] != efound["b", id] || ename["a", id] != ename["b", id])
+            print "menu: changed: " id ": " ename["b", id] \
+                (ename["a", id] != ename["b", id] ? ", now named " ename["a", id] : "") \
+                (efound["a", id] != efound["b", id] ? ", " efound["b", id] " to " efound["a", id] : "") > dfile
+    }
+    if (nl > 0)
+        line("menu", 0, nl " of " n " entries lost: " sorted(lost, nl, "; "))
+    else
+        line("menu", 1, n " entries shown as before, each with its command" \
+            (nx ? "; left out, since its command named nothing before: " sorted(broken, nx, ", ") : ""))
+
+    n = nl = 0
+    for (p in packages) {
+        n++
+        if (("a", p) in pkg)
+            continue
+        k = pname(p)
+        if (k in bypname) {
+            print "profile: changed: " p ": now " bypname[k] > dfile
+            continue
+        }
+        lostp[++nl] = p
+        print "profile: lost: " p > dfile
+    }
+    g = pgen["a"]
+    sub(/.*\//, "", g)
+    if (pstate["a"] == "gone")
+        now = "; the profile\047s generation, " g ", leads to a store path that is not there"
+    else if (pstate["a"] == "unknown")
+        now = "; the profile\047s generation, " g ", has no manifest"
+    else if (pstate["a"] == "none")
+        now = "; the owner has no profile now"
+    else
+        now = ""
+    if (nl > 0)
+        line("profile", 0, nl " of " n " packages lost: " sorted(lostp, nl, ", ") now)
+    else if (pstate["b"] == "none")
+        line("profile", 1, "no profile before" (pstate["a"] == "none" ? " or now" : ""))
+    else if (pstate["b"] != "nix-env" && pstate["b"] != "nix-profile")
+        line("profile", 1, "the profile could not be read before, " (pstate["b"] == "gone" ? "its generation gone" : "with no manifest"))
+    else
+        line("profile", 1, n " packages as before, in " g)
+
+    n = nl = nm = 0
+    for (c in commands) {
+        t = (c in title) ? title[c] " (" c ")" : c
+        if (cfound["b", c] == "-") {
+            missing[++nm] = t
+            continue
+        }
+        n++
+        if (!(("a", c) in cfound) || cfound["a", c] == "-") {
+            lostc[++nl] = t
+            print "programs: lost: " c ": " ((c in title) ? title[c] : c) > dfile
+        } else if (cfound["a", c] != cfound["b", c])
+            print "programs: changed: " c ": " cfound["b", c] " to " cfound["a", c] > dfile
+    }
+    if (nl > 0)
+        line("programs", 0, nl " of " n " commands not found now: " sorted(lostc, nl, ", "))
+    else
+        line("programs", 1, n " commands found as before" \
+            (nm ? "; left out, not found before: " sorted(missing, nm, ", ") : ""))
     exit (failed > 0)
-}' "$DIR/before" "$DIR/after" "$DIR/facts" > "$DIR/report"
+}' "$programs" "$DIR/before" "$DIR/after" "$DIR/facts" > "$DIR/report"
 rc=$?
 sort "$DIR/differences.new" > "$DIR/differences" 2> /dev/null
 rm -f "$DIR/differences.new"

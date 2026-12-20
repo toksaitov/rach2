@@ -1,0 +1,54 @@
+# The owner's programs on the LENOVO, which installcheck.sh finds by their
+# commands in the owner's PATH before an install and after it: those of the
+# owner's menu, of the owner's Nix profile and of the command line, as
+# dev-log/92-apps/owner-apps.md lists them. A line is a command and the
+# program's name.
+blender Blender
+chatgpt ChatGPT
+claude-desktop Claude
+clion CLion
+idea IntelliJ IDEA
+rider Rider
+libreoffice LibreOffice
+prismlauncher Prism Launcher
+slack Slack
+steam Steam
+telegram-desktop Telegram
+unityhub Unity Hub
+vlc VLC
+code Visual Studio Code
+firefox Firefox
+pavucontrol pavucontrol
+rach2-game Steam's games through Proton
+mpv mpv
+mousepad Mousepad
+ristretto Ristretto
+thunar Thunar
+file-roller File Roller
+foot foot
+xfce4-terminal Xfce Terminal
+xfce4-screenshooter Screenshot
+xfce4-settings-manager Xfce's settings
+top top
+xflock4 Lock Screen
+xfce4-power-manager Power
+rach2-wifi Wi-Fi
+obs OBS Studio
+zoom Zoom Workplace
+chromium Chromium
+supertuxkart SuperTuxKart
+0ad 0 A.D.
+glmark2-wayland glmark2
+vkcube vkcube
+crysis.sh Crysis
+htop htop
+vim Vim
+claude Claude Code
+codex Codex
+gh the GitHub CLI
+git-lfs Git LFS
+rg ripgrep
+fd fd
+shellcheck ShellCheck
+opencode opencode
+agy agy
