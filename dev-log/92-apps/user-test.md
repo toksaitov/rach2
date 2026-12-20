@@ -389,6 +389,7 @@ The Lenovo was installed afresh at 18:57 (UTC+6) on 20 December, at 12aa68c3a, w
 * R16, the remote desktop, on 19 and 20 December: a picture far worse than a remote session to the Mac over the same network, at 12:14; Print Screen did nothing; Jump Desktop could not sign in with the right name and password, where Windows App could; Home, End, Page Up and Page Down from keyboards without them and from a Mac's small keyboard; and a session left with no panel after the stall.
 * R17, the owner's USB keyboard and mouse, which share a hub's translator, while the camera streams: in the driver's trials the mouse left the hub for 1.3 s at a time, a pointer that stops for a second and a half.
 * R18, Tailscale: the Lenovo on the owner's tailnet again after a restart, by its name and with no new sign-in, as R6 asked ("make it part of our net").
+* R19, the owner's class of 21 December, through the manager at 20:46 on 20 December: the priority is "the instructor software (OBS, Zoom, the JetBrains IDEs, Unity, Code) and that the desktop, the remote desktop, sound, camera and network work". OBS Studio and Zoom came to the installed system that evening, from the GNU root (#6680).
 
 The owner handed the machine and its signed-in accounts to testing on 19 December: "so that you can do testing on the machine", "the notebook is yours".
 
@@ -396,7 +397,7 @@ The owner handed the machine and its signed-in accounts to testing on 19 Decembe
 
 #### QEMU on WSL
 
-The machine of rounds 1 to 4 with the Lenovo's memory settings: [machine/qemu.nix](../../tests/fixtures/user-test/machine/qemu.nix) imports `nix/memory`, and a second disk of 8 GiB holds a swap partition labelled `swap`, as the Lenovo's 16 GiB of memory have 16 of swap. [qemu.sh](../../tests/fixtures/user-test/qemu.sh) makes it, starts it with that disk and the forwards of U7 to U9, prepares it with `prepare.sh`, takes its pictures, probes it over SSH and drives the remote desktop's client on the host:
+The machine of rounds 1 to 4 with Unity Hub and the Lenovo's memory settings: [machine/qemu.nix](../../tests/fixtures/user-test/machine/qemu.nix) imports `nix/apps/unity` and `nix/memory`, and a second disk of 8 GiB holds a swap partition labelled `swap`, as the Lenovo's 16 GiB of memory have 16 of swap. [qemu.sh](../../tests/fixtures/user-test/qemu.sh) makes it, starts it with that disk and the forwards of U7 to U9, prepares it with `prepare.sh`, takes its pictures, probes it over SSH and drives the remote desktop's client on the host:
 
 ```sh
 sh tests/fixtures/user-test/qemu.sh make
@@ -422,8 +423,9 @@ The installed system of the fresh install, started once on a trial boot of the h
 
 ### Order
 
-* QEMU: U22, U27, U25, U23, then U24, whose restart ends the hour.
-* The Lenovo: U22, U32, U27, U25, U26, U28, U29, U30, U31, U23, then U24, whose restart ends the trial boot.
+* QEMU: U22, U36, U33, U27, U37, U25, U23, then U24, whose restart ends the hour.
+* The Lenovo: U22, U34, U35, U33, U32, U27, U25, U26, U28, U29, U30, U37, U31, U23, then U24, whose restart ends the trial boot. The instructor software of R19 comes first.
+* The QEMU half has no OBS, Zoom or JetBrains IDE. OBS and Zoom run from the GNU root, which the machine's disk has not, and each IDE takes 5 to 8 GiB; the Lenovo has all of them with the owner's camera, and #6680 ran OBS and Zoom in QEMU with a GNU root an hour before the round.
 
 ### Pictures and faults
 
@@ -443,8 +445,15 @@ The pictures are named as in rounds 1 to 4, under `build/user-test/round-5/HALF/
 | U29 | CLion's debugger | R12 | | 6 |
 | U30 | Unity's Editor on Vulkan | R13 | | 7 |
 | U31 | Portal 2 from Steam | R15 | | 6 |
-| U32 | The keyboard and the mouse while the camera streams | R17 | | 4 |
-| | Total | | 40 | 60 |
+| U32 | The keyboard and the mouse while the camera streams | R17 | | 3 |
+| U33 | VS Code for a lesson | R19 | 4 | 3 |
+| U34 | OBS Studio: the screen, the camera and the microphone | R19 | | 6 |
+| U35 | Zoom to its sign-in, with the camera and the sound | R19 | | 4 |
+| U36 | Unity Hub | R19 | 2 | |
+| U37 | Sound | R19 | 4 | 2 |
+| | Total | | 50 | 78 |
+
+The Lenovo's 78 minutes are over the hour: U31, U23 and U26 come last there and are left where the hour ends, and the round says which.
 
 ### U22: the installed system and its memory settings
 
@@ -551,6 +560,48 @@ L, with the owner's keyboard and mouse on the hub as the owner left them.
 * Sees: the camera's picture moves evenly, at its rate; the kernel logs no disconnect of the keyboard's or the mouse's port, and both stay in `/dev/input/by-id` throughout. Whether the pointer and the keys answer in that time needs a hand on them, and goes to the owner's list.
 * Pictures: `u32-camera`.
 
+### U33: VS Code for a lesson
+
+Q: as `desktop` at the machine. L: in `test`'s remote session.
+
+* Steps: start Visual Studio Code from the menu and open the folder `~/user-test/c` (L: a copy of `tests/fixtures/user-test/c` in `test`'s home), trusting it. In `total.c` change 25 to 26 and save. In its terminal, `make run`. Open Source Control and click `total.c`. Make the editor's text larger with Ctrl+=, twice, as for a projector, and back with Ctrl+0. Quit, start again.
+* Sees: the window within seconds, whole, its text sharp. The program prints `C: total: 43 som`, and the difference shows 25 against 26. The text grows and shrinks at once. The second start comes back to the folder and the file.
+* Time: menu to window; `make run`.
+* Pictures: `u33-code`, `u33-diff`.
+
+### U34: OBS Studio: the screen, the camera and the microphone
+
+L, in `test`'s remote session, as #6680 proved it in the owner's account.
+
+* Steps: start OBS Studio from Multimedia. If it offers its auto-configuration, choose recording and accept what it finds. Add the source "Screen Capture (PipeWire)": slurp tints the screen, and a click takes it. Add "Video Capture Device (V4L2)" with the camera, and keep "Mic/Aux" in the mixer. Start Recording, speak nothing, wait 10 s, Stop Recording. Over SSH, `ffprobe -show_streams -show_format` on the file it names. Quit OBS.
+* Sees: the preview shows the screen and the camera's picture, which moves; the mixer's Mic/Aux moves with the room's sound. OBS does not end by itself. The file has one video and one audio stream and lasts about 10 s plus the clicks. Quitting leaves no process.
+* Time: menu to window; the source's choice to the screen in the preview.
+* Pictures: `u34-sources`, `u34-recording`.
+
+### U35: Zoom to its sign-in, with the camera and the sound
+
+L, in `test`'s remote session. Nothing is typed into Zoom.
+
+* Steps: start Zoom Workplace from Internet. At its sign-in window, open its settings: Video, then Audio. Close them, quit Zoom from its tray icon, and start it again.
+* Sees: the sign-in window within seconds, whole. Video lists the camera, `UVC Camera (0bda:579a)`, with its picture; Audio lists a speaker and a microphone, and the microphone's level moves with the room. The second start comes back to the sign-in window. A share of the screen needs a meeting whose host allows it, and goes to the owner's list.
+* Time: menu to the sign-in window.
+* Pictures: `u35-signin`, `u35-video`.
+
+### U36: Unity Hub
+
+Q, as `desktop`, to the Hub's licence terms and no further, as U20; the Editor is the Lenovo's, U30.
+
+* Steps: start Unity Hub from Development, read what it shows, press Disagree, which ends it, and start it again.
+* Sees: the window within seconds, whole and readable, with the terms both times; Disagree leaves no process.
+* Time: menu to window.
+* Pictures: `u36-hub`.
+
+### U37: Sound
+
+* Steps: Q: as `desktop`, open `~/user-test/clip.mp4` from the file manager by a double click, let it play past two beeps, at 10 and 20 s, and close it. Open the panel's volume control. On the host, read what QEMU's card played, the machine's `sound.wav`. L: in `test`'s remote session, play the same clip from that session's file manager; the round's listener carries the sound to the client, and the machine's own speakers stay at `mixer vol 1`. Read the session's sink with `pactl list sinks short` and the stream with `pactl list sink-inputs`.
+* Sees: the clip plays with its picture moving, and the panel's volume control names the output and moves its level with the beeps. Q: `sound.wav` has the beeps at 10 s apart, and not silence. L: the stream runs on the session's sink while the clip plays, and the Mac hears the beep through Windows App at its own volume.
+* Pictures: `u37-playing`, `u37-volume`.
+
 ### For the owner, after this round
 
 The chat sends the owner the pictures and these to try. None needs anything the owner has not already set up.
@@ -560,6 +611,7 @@ The chat sends the owner the pictures and these to try. None needs anything the 
 * In Rider, make a new console solution and run it (U28).
 * Open Ball from Unity Hub and look at the Scene view (U30).
 * Play a minute of Portal 2 (U31).
+* Start OBS Studio, add the screen and the camera, and record a few seconds; start Zoom and look at its camera and microphone in Settings (U34, U35).
 
 What only the owner can do goes to the final sitting: opening a project from Unity Hub in the owner's own session, with its keyring unlocked, and finding Vulkan in the Editor's log; moving the mouse and typing while the camera streams (U32); Jump Desktop if it needed the owner's account (U26); and the load of 19 December itself, Unity and CLion in the owner's own remote session.
 
