@@ -53,9 +53,9 @@
 # during the run, which the run cannot have written. The run stops at once
 # when a logind session of ACCOUNT appears that was not there at its start, or
 # a Steam of the account runs that is not the run's, and when less than 1 GiB
-# is free under /var/tmp. A process is the run's when it has the desktop's
-# runtime directory, since Steam starts each game in a scope of the account's
-# systemd, outside the desktop's control group. The run leaves no process,
+# is free under /var/tmp. A process is the run's when it or a parent is in the
+# desktop's control group or has its runtime directory, since Steam starts
+# each game in a scope of the account's systemd, outside that group. The run leaves no process,
 # scope, mount or file of its own behind.
 #
 # The status is 0 when the game ran for the whole watch with no fault of the
@@ -97,12 +97,26 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# ours PID: true when the process PID has the run desktop's runtime
-# directory, rt, which desktop.sh names in OUT/desktop/env while it runs.
+# ours PID: true when the process PID or one of its parents is the run's:
+# desktop.sh, a process in its control group, or one with the run desktop's
+# runtime directory, rt, which desktop.sh names in OUT/desktop/env while it
+# runs. Steam's sandboxes clear their environment.
 ours()
 {
     [ -n "$rt" ] || rt=$(sed -n 's/.*XDG_RUNTIME_DIR=\([^ ]*\).*/\1/p' "$out/desktop/env" 2> /dev/null)
-    [ -n "$rt" ] && tr '\0' '\n' < "/proc/$1/environ" 2> /dev/null | grep -qxF "XDG_RUNTIME_DIR=$rt"
+    _p=$1
+    _n=0
+    while [ -n "$_p" ] && [ "$_p" -gt 1 ] && [ $_n -lt 64 ]; do
+        [ "$_p" != "$run" ] || return 0
+        case $(cat "/proc/$_p/cgroup" 2> /dev/null) in
+            *"::/rach2-desktop-$run" | *"::/rach2-desktop-$run/"*) return 0 ;;
+        esac
+        [ -z "$rt" ] || ! tr '\0' '\n' < "/proc/$_p/environ" 2> /dev/null |
+            grep -qxF "XDG_RUNTIME_DIR=$rt" || return 0
+        _p=$(awk '/^PPid:/ { print $2 }' "/proc/$_p/status" 2> /dev/null)
+        _n=$((_n + 1))
+    done
+    return 1
 }
 
 # strays: end the processes of each of the account's app-steam scopes that
