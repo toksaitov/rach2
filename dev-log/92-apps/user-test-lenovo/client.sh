@@ -73,7 +73,7 @@ case $action in
         [ -s "$state/password" ] || fail "no password test-rdp in build/flow/user-test/passwords"
         if ! running tunnel; then
             python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' > "$state/port"
-            spawn tunnel ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 \
+            spawn tunnel ssh -N -o BatchMode=yes -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o LogLevel=ERROR -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 \
                 -i "$RACH2_MACHINE_KEY" -L "127.0.0.1:$(cat "$state/port"):127.0.0.1:$remote" \
                 "root@$RACH2_MACHINE_ADDRESS"
             sleep 3
