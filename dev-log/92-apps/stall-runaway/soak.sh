@@ -3,12 +3,15 @@
 # disk's writes held to 60 MB/s, one fresh boot for each NAME:CASES, as
 # `soak.sh c23-1:2,3 c3-2:3 c3-3:3`: the boot under etude-launch, the trial's
 # settings, the run of CASES with ping, SSH and bkl/long's drain
-# (../memaccept-trial/trial.sh run), the rule's reader beside it
-# (../stall-hang/qmpread.py), and the guest's mem_lock after it. From a
-# worktree on the testing host, after ahci.sh's `disk`. Records go to
-# $V/NAME, /var/tmp/6673 unless V is given: the run's files, clock.txt for
-# count.sh, rule.log and mem_lock.txt. The exit status is 0 when every boot
-# ran and 1 when one did not come up.
+# (../memaccept-trial/trial.sh run), with RUNARGS added to its options when
+# given, the rule's reader beside it, the program READER names or
+# ../stall-hang/qmpread.py, and the guest's mem_lock after it. PREP, when
+# given, is a file this script sources for each boot, whose `prep` runs after
+# the settings and `post` after the run, with `g` for the guest's root
+# shell and R for the boot's records. From a worktree on the testing host,
+# after ahci.sh's `disk`. Records go to $V/NAME, /var/tmp/6673 unless V is
+# given: the run's files, clock.txt for count.sh, rule.log and mem_lock.txt.
+# The exit status is 0 when every boot ran and 1 when one did not come up.
 
 set -u
 W=$(pwd)
@@ -17,7 +20,13 @@ A=dev-log/92-apps/stall-runaway/ahci.sh
 T=dev-log/92-apps/memaccept-trial/trial.sh
 V=${V:-/var/tmp/6673}
 S=build/tmp/6634
+READER=${READER:-dev-log/92-apps/stall-hang/qmpread.py}
+PREP=${PREP:-}
+RUNARGS=${RUNARGS:-}
 mkdir -p "$V"
+if [ -n "$PREP" ]; then
+    . "$PREP"
+fi
 
 log()
 {
@@ -65,13 +74,21 @@ one()
     log "$name: up"
     sh "$A" in sh "$T" settings > "$R/settings.log" 2>&1
     log "$name: settings $?"
+    if [ -n "$PREP" ]; then
+        prep
+        log "$name: prep $?"
+    fi
     echo "host $(date +%s.%N | cut -c1-14) uptime $(g 'cut -d" " -f1 /proc/uptime')" > "$R/clock.txt"
-    sh "$A" in python3 -I dev-log/92-apps/stall-hang/qmpread.py "$W/$S/guest/qmp" 3600 \
+    sh "$A" in python3 -I "$READER" "$W/$S/guest/qmp" 3600 \
         build/x86_64/rach2/kernel.debug > "$R/rule.log" 2>&1 &
     log "$name: run -c $cases"
-    sh "$A" in sh "$T" run -x rdp -c "$cases" -s 6 > "$R/run.log" 2>&1
+    # shellcheck disable=SC2086 # RUNARGS is words
+    sh "$A" in sh "$T" run -x rdp -c "$cases" -s 6 $RUNARGS > "$R/run.log" 2>&1
     rc=$?
     log "$name: run ended with $rc"
+    if [ -n "$PREP" ]; then
+        post
+    fi
     g 'cat /proc/uptime; cat /sys/kernel/debug/mem_lock' > "$R/mem_lock.txt" 2>&1
     pkill -f "$W/$S/guest/qmp"
     out=$(cat build/tmp/6628/out)
