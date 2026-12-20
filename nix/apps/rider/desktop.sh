@@ -15,7 +15,8 @@
 # runs COMMAND as the account on the running desktop of OUT, with its
 # DISPLAY, WAYLAND_DISPLAY and runtime directory, and LIBX11 and LIBXTST set
 # for xtest.py, which drives it; -p keeps a picture of that desktop as
-# OUT/NAME.png.
+# OUT/NAME.png, with xfce4-screenshooter's settings on a copy, so that the
+# picture writes nothing in the account's home.
 #
 # NODE is the render node the desktop draws on, /dev/dri/renderD128 unless
 # given, or `pixman` for a desktop drawn by the processor. WxH is the
@@ -92,19 +93,27 @@ inside()
         PATH="$PATH" $(cat "$env") "$@"
 }
 
-case $1 in
-    -x)
-        [ $# -ge 3 ] || usage
-        out=$2
-        shift 2
-        inside "$out" "$@"
-        ;;
-    -p)
-        [ $# -eq 3 ] || usage
-        case $3 in '' | */* | .*) usage ;; esac
-        inside "$2" timeout -k 5 30 xfce4-screenshooter -f -s "$2/$3.png"
-        ;;
-esac
+# picture OUT NAME: keep a picture of OUT's desktop as OUT/NAME.png.
+# xfce4-screenshooter reads its settings from XDG_CONFIG_HOME at its start and
+# writes them back at its exit, with OUT as the folder of the last picture, so
+# it runs with its XDG directories in a scratch directory that holds a copy of
+# the account's settings, made as the account, and goes at the exit; the
+# account's home is not written.
+picture()
+{
+    [ -s "$1/env" ] || fail "no desktop runs for $1"
+    owner=$(stat -c %U "$1") || exit 1
+    rc=$(getent passwd "$owner" | cut -d: -f6)/.config/xfce4/xfce4-screenshooter
+    work=$(mktemp -d /run/rach2-picture.XXXXXX) || exit 1
+    mkdir -p "$work/config/xfce4" "$work/data" "$work/cache" "$work/state"
+    chown -R "$owner:" "$work" || fail "the scratch directory could not be given to $owner"
+    # shellcheck disable=SC2016 # the inner shell expands its own arguments
+    runuser -u "$owner" -- sh -c '[ ! -f "$1" ] || cp "$1" "$2"' sh "$rc" "$work/config/xfce4/" ||
+        fail "the settings in $rc could not be copied"
+    (inside "$1" env XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" \
+        XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state" \
+        timeout -k 5 30 xfce4-screenshooter -f -s "$1/$2.png")
+}
 
 # members: set m to the processes of the run's control group but this
 # shell's own. It reads the list in this shell, since a command substitution's
@@ -151,6 +160,21 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+case $1 in
+    -x)
+        [ $# -ge 3 ] || usage
+        out=$2
+        shift 2
+        inside "$out" "$@"
+        ;;
+    -p)
+        [ $# -eq 3 ] || usage
+        case $3 in '' | */* | .*) usage ;; esac
+        picture "$2" "$3"
+        exit
+        ;;
+esac
 
 # remote_sessions: the account's sessions that loginctl lists as remote.
 remote_sessions()
