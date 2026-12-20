@@ -2,10 +2,11 @@
 # build.sh: build, from the repository's root, what the mouse-hub step runs
 # on the Lenovo: in build/tmp/6638 the stall load with its camera reader held
 # at 30 frames a second (../xhci-thread/camera.pl, rate.pl) and its names
-# under /data/trial/6638, and camload; and the two trial kernels, the xHCI
-# thread's at origin/task/6638-kusbd and the comparison without it at
-# origin/task/6621-ab, each in a worktree of build/worktrees. Prints the
-# SHA-256 of each.
+# under /data/trial/6638, and camload; and the trial kernels that KERNELS
+# names, all three by default, each in a worktree of build/worktrees: kusbd,
+# the xHCI thread's at origin/task/6638-kusbd; ab, the comparison without it
+# at origin/task/6621-ab; and head, the milestone's at 0f163d117, with the
+# thread and #6626's writeback fixes. Prints the SHA-256 of each.
 
 set -eu
 N=6638
@@ -18,12 +19,15 @@ sed -e "s|/data/load|/data/trial/$N/load|g" -e "s|/stall-low|/$N-low|g" -e "s|/s
     perl dev-log/92-apps/xhci-thread/camera.pl | perl "$H/rate.pl" > "$T/stall-load.c"
 RACH2_ARCH=x86_64 vendor/musl/muslgcc -std=c99 -Os -static -I"$H" "$T/stall-load.c" -o "$T/stall-load"
 RACH2_ARCH=x86_64 vendor/musl/muslgcc -std=c99 -Os -static -I"$H" "$H/camload.c" -o "$T/camload"
-git fetch -q origin task/6638-kusbd task/6621-ab
-for k in kusbd:task/6638-kusbd ab:task/6621-ab; do
+git fetch -q origin task/6638-kusbd task/6621-ab milestone/92-apps-rdpfix
+built=
+for k in kusbd:origin/task/6638-kusbd ab:origin/task/6621-ab head:0f163d117; do
+    case " ${KERNELS:-kusbd ab head} " in *" ${k%%:*} "*) ;; *) continue ;; esac
     w=build/worktrees/$N-${k%%:*}
-    [ -d "$w" ] || git worktree add -q --detach "$w" "origin/${k#*:}"
-    git -C "$w" checkout -q --detach "origin/${k#*:}"
+    [ -d "$w" ] || git worktree add -q --detach "$w" "${k#*:}"
+    git -C "$w" checkout -q --detach "${k#*:}"
     make -s -C "$w" ARCH=x86_64 rach2
     cp "$w/build/x86_64/rach2/kernel" "$T/${k%%:*}.kernel"
+    built="$built $T/${k%%:*}.kernel"
 done
-sha256sum "$T/stall-load" "$T/camload" "$T/kusbd.kernel" "$T/ab.kernel"
+sha256sum "$T/stall-load" "$T/camload" $built

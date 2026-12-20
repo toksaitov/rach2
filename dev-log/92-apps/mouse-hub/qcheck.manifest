@@ -1,0 +1,16 @@
+# RAM root of the mouse-hub step's QEMU check (qcheck.sh): the step's stall
+# load as init, which runs qcheck-init.sh, camload and BusyBox.
+dir 0755 /bin
+dir 0755 /sbin
+dir 0755 /var/run
+dir 1777 /tmp
+dir 0755 /data
+file 0755 /sbin/init build/tmp/6638/stall-load
+file 0755 /bin/6638-load-init dev-log/92-apps/mouse-hub/qcheck-init.sh
+file 0755 /bin/stall-load build/tmp/6638/stall-load
+file 0755 /bin/camload build/tmp/6638/camload
+file 0755 /bin/busybox build/x86_64/vendor/busybox/busybox
+file 0755 /bin/sh build/x86_64/vendor/busybox/busybox
+text 0644 /etc/passwd root::0:0:root:/root:/bin/sh\n
+text 0644 /etc/group root:x:0:\n
+dir 0700 /root
