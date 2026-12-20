@@ -11,7 +11,7 @@ in
 {
   nixpkgs.config.allowUnfreePackages = [ "clion" ];
 
-  environment.systemPackages = with pkgs; [ gcc cmake ninja gdb ];
+  environment.systemPackages = with pkgs; [ gcc gnumake cmake ninja gdb ];
 
   rach2.apps.clion = {
     inherit package;

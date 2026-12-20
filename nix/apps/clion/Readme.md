@@ -1,6 +1,6 @@
 # CLion
 
-This module installs JetBrains CLion 2026.3.1 for Linux x64 with its bundled JetBrains Runtime and notices. GCC, CMake, Ninja and GDB are available from the system. Publish the package and systems that contain it through the private cache.
+This module installs JetBrains CLion 2026.3.1 for Linux x64 with its bundled JetBrains Runtime and notices. GCC, GNU make, CMake, Ninja and GDB are available from the system. Publish the package and systems that contain it through the private cache.
 
 ## Use
 
