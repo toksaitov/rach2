@@ -30,11 +30,11 @@
 # the camera's light is on while it runs. The last line is `camera: result:
 # pass` or `fail: why`, and the status 0 on a pass.
 #
-# On the new system's trial boot the release links at /run/rach2-checks the
-# programs that its checks bring, v4l2-ctl among them. A case starts there
-# with a PATH that has not even id, and su gives the user one of /bin and
-# /usr/bin alone, so this script and the user's shell then take those programs
-# and the system's. On QEMU's machine, which has no camera, as in
+# On NixOS a case starts with a PATH that has not even id, and su gives the
+# user one of /bin and /usr/bin alone, so this script and the user's shell
+# take the system's programs there, and, on the new system's trial boot, those
+# that the release links at /run/rach2-checks for its checks first, v4l2-ctl
+# among them. On QEMU's machine, which has no camera, as in
 # nix/boot/release_check.py --real, it makes the account, checks it and
 # removes it, says that it leaves the capture out and passes.
 set -eu
@@ -45,8 +45,9 @@ mark='made by camera.sh'
 made=''
 here=$(pwd)
 path=
-if [ -d /run/rach2-checks/bin ]; then
-    path=/run/rach2-checks/bin:/run/wrappers/bin:/run/current-system/sw/bin
+if [ -d /run/current-system/sw/bin ]; then
+    path=/run/wrappers/bin:/run/current-system/sw/bin
+    [ ! -d /run/rach2-checks/bin ] || path=/run/rach2-checks/bin:$path
     PATH=$path:$PATH
     export PATH
 fi
