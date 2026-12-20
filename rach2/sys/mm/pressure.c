@@ -553,23 +553,37 @@ static struct mem_shrinker cache_sources[CACHE_SOURCES] = {
     MEM_SHRINKER_INIT("filecache", NULL, filecache_source, filecache_source_changes),
     MEM_SHRINKER_INIT("pagecache", NULL, pagecache_source, pagecache_source_changes)};
 
+/* What the rounds of one batch of reclaim share: the entries each source
+ * may look at; whether it may write back and sleep, kswapd's; whether the
+ * frames go to the two kinds of pages by their sizes alone
+ * (`lru_file_share`'s `equal`); and where the dirty entries written back
+ * and the entries looked at are added up. */
+struct reclaim_ask {
+    uint32_t scan;
+    int can_write;
+    int equal;
+    uint32_t *written;
+    uint64_t *scanned;
+};
+
 /**
- * Ask the source `s` for `want` frames, letting it look at `scan` entries;
- * returns the frames it freed and adds what it wrote back to `*written` and
- * what it looked at to `*scanned`. A source that gave nothing on its last
- * pass, which would look at the same entries again, is not asked while its
- * `changes` stands where it stood before that pass, nor marked so when it
- * passed over frames within memory.low, which the round may take next.
- * The big lock is held.
+ * Ask the source `s` for `want` frames, `file` of them of the page lists'
+ * file lists (`struct mem_shrink_control`), letting it look at `a->scan`
+ * entries; returns the frames it freed and adds what it wrote back to
+ * `*a->written` and what it looked at to `*a->scanned`. A source that gave
+ * nothing on its last pass, which would look at the same entries again, is
+ * not asked while its `changes` stands where it stood before that pass, nor
+ * marked so when it passed over frames within memory.low, which the round
+ * may take next. The big lock is held.
  */
-static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan, int can_write,
-                           uint32_t *written, uint64_t *scanned)
+static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t file,
+                           const struct reclaim_ask *a)
 {
     struct mem_shrink_control sc;
     struct mem_low_state *low = low_state();
     uint64_t changes = s->changes ? s->changes(s) : 0;
     uint32_t freed, start;
-    int passed = low->passed;
+    int passed = low->passed, can_write = a->can_write;
     const char *previous;
 
     if (s->idle[can_write] && s->changes && changes == s->idle_at[can_write]) {
@@ -579,7 +593,8 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
     s->idle[can_write] = 0;
     k_memset(&sc, 0, sizeof(sc));
     sc.want = want;
-    sc.scan = scan;
+    sc.file = file;
+    sc.scan = a->scan;
     sc.may_sleep = can_write;
     low->passed = 0;
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, s->name ? s->name : "shrinker");
@@ -606,27 +621,37 @@ static uint32_t source_ask(struct mem_shrinker *s, uint32_t want, uint32_t scan,
         }
     }
     low->passed |= passed;
-    *written += sc.written;
-    *scanned += sc.scanned;
+    *a->written += sc.written;
+    *a->scanned += sc.scanned;
     return freed;
 }
 
-/** Ask the caches and then each registered shrinker until `want` frames
- * came back; returns how many did. The next shrinker is read before the
- * call, so a shrinker may unregister itself. */
-static uint32_t sources_round(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
-                              uint64_t *scanned)
+/** The pages the caches hold, which reclaim counts with the file lists
+ * (`lru_file_share`), as /proc/meminfo counts them in Buffers and Cached. */
+static size_t cache_pages(void)
+{
+    return (size_t)bcache_resident() + pc_resident() + filecache_pages();
+}
+
+/** Ask the caches for the file side's share of `want` (`lru_file_share`,
+ * with `a->equal`), and then each registered shrinker until `want` frames
+ * came back, the page lists' file lists for what the caches did not give of
+ * the share and their anonymous lists for the rest; returns how many came
+ * back. The next shrinker is read before the call, so a shrinker may
+ * unregister itself. */
+static uint32_t sources_round(uint32_t want, const struct reclaim_ask *a)
 {
     struct mem_shrinker *s, *next;
-    uint32_t got = 0;
+    uint32_t got = 0, file = lru_file_share(want, cache_pages(), a->equal), cached;
     int i;
 
-    for (i = 0; i < CACHE_SOURCES && got < want; i++) {
-        got += source_ask(&cache_sources[i], want - got, scan, can_write, written, scanned);
+    for (i = 0; i < CACHE_SOURCES && got < file; i++) {
+        got += source_ask(&cache_sources[i], file - got, 0, a);
     }
+    cached = got;
     for (s = shrinkers; s && got < want; s = next) {
         next = s->next;
-        got += source_ask(s, want - got, scan, can_write, written, scanned);
+        got += source_ask(s, want - got, file > cached ? file - cached : 0, a);
     }
     return got;
 }
@@ -687,11 +712,12 @@ static int reclaim_depth_reached(const struct reclaim_depth *d)
 }
 
 /**
- * One batch: rounds of the sources that pass over frames within memory.low,
- * and when they gave nothing, in direct reclaim, one that takes them, as
- * Linux's do_try_to_free_pages retries with memcg_low_reclaim only once its
- * whole pass gave nothing (mm/vmscan.c, the return of nr_reclaimed before
- * the memcg_low_skipped retry) and kswapd's balance_pgdat never does. A
+ * One batch of `want` frames as `a` says: rounds of the sources that pass
+ * over frames within memory.low, and when they gave nothing, in direct
+ * reclaim, one that takes them, as Linux's do_try_to_free_pages retries
+ * with memcg_low_reclaim only once its whole pass gave nothing
+ * (mm/vmscan.c, the return of nr_reclaimed before the memcg_low_skipped
+ * retry) and kswapd's balance_pgdat never does. A
  * round that gave nothing but passed such frames over, which go to the
  * young end, adds what it was let look at to the thread's count of its
  * fruitless rounds, of this batch and those before it (`low->scanned`),
@@ -711,8 +737,8 @@ static int reclaim_depth_reached(const struct reclaim_depth *d)
  * Linux's reclaim waits on writeback before it turns to memcg_low_reclaim;
  * the choice of a victim waits for those writes too (`mem_balance`).
  */
-static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, uint32_t scan,
-                                    int can_write, uint32_t *written, uint64_t *scanned)
+static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want,
+                                    const struct reclaim_ask *a)
 {
     struct swap_counts swapped;
     uint64_t need = 0;
@@ -720,7 +746,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
 
     for (;;) {
         low->passed = 0;
-        got = sources_round(want, scan, can_write, written, scanned);
+        got = sources_round(want, a);
         if (got != 0) {
             low_epoch++;
             return got;
@@ -734,14 +760,14 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
             return 0;
         }
         if (need == 0) {
-            need = protect_scan(scan);
+            need = protect_scan(a->scan);
         }
         if (low->epoch != low_epoch) {
             low->epoch = low_epoch;
             low->scanned = 0;
         }
-        low->scanned += scan;
-        if (!can_write) {
+        low->scanned += a->scan;
+        if (!a->can_write) {
             if (low->scanned < need) {
                 return 0;
             }
@@ -753,7 +779,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
         bkl_mem_break();
     }
     low->override = 1;
-    got = sources_round(want, scan, can_write, written, scanned);
+    got = sources_round(want, a);
     low->override = 0;
     if (got != 0 && charge_ops && charge_ops->low_breached) {
         charge_ops->low_breached();
@@ -761,17 +787,17 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, ui
     return got;
 }
 
-/** Reclaim one batch, preserving a containing round's memory.low state but
- * for the thread's count of fruitless rounds, which is the thread's own. */
-static uint32_t reclaim_batch(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
-                              uint64_t *scanned)
+/** Reclaim one batch of `want` frames as `a` says, preserving a containing
+ * round's memory.low state but for the thread's count of fruitless rounds,
+ * which is the thread's own. */
+static uint32_t reclaim_batch(uint32_t want, const struct reclaim_ask *a)
 {
     struct mem_low_state *low = low_state(), saved = *low;
     uint32_t got;
 
     low->passed = 0;
     low->override = 0;
-    got = reclaim_batch_round(low, want, scan, can_write, written, scanned);
+    got = reclaim_batch_round(low, want, a);
     saved.epoch = low->epoch;
     saved.scanned = low->scanned;
     *low = saved;
@@ -826,7 +852,7 @@ int mem_reclaim_due(void)
  */
 static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
 {
-    uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed, irq;
+    uint32_t seen = 0, scan = *budget < KSWAPD_SCAN ? *budget : KSWAPD_SCAN, freed, irq, file;
     const char *name = source == 0 ? "high-filecache" : "high-lru";
     const char *outer = bkl_mem_scope(BKL_MEM_RECLAIM, name);
     int same, depth;
@@ -841,7 +867,10 @@ static uint32_t group_scan(int source, uint32_t want, uint32_t *budget)
         bkl_take(depth);
         kirq_restore(irq);
     } else {
-        freed = lru_shrink(want, scan, 0, &seen);
+        /* The lists are every group's, so their sizes and costs say nothing
+         * of this one's; the file lists' share is vm.swappiness's alone. */
+        file = want - want * (uint32_t)vm_swappiness / 200u;
+        freed = lru_shrink(want, file, scan, 0, &seen);
     }
     (void)bkl_mem_scope(BKL_MEM_HIGH, "memory.high");
     (void)bkl_mem_scope(BKL_MEM_RECLAIM, outer);
@@ -961,10 +990,14 @@ static void reclaim_log(const struct reclaim_line *line)
  * looked at twice (`reclaim_depth`), as Linux's balance_pgdat lowers its
  * priority to whole lists before it counts a failure: a page a program has
  * touched once goes only at its second look, so a runaway's pages give
- * nothing until the list has turned. A batch that gave nothing while pages
- * wait for the swap writer waits for its next run instead (Linux's
+ * nothing until the list has turned. Each batch after one that gave
+ * nothing divides its frames between the kinds by their sizes alone
+ * (`lru_file_share`'s `equal`), as Linux scans at its last priority, until
+ * a batch gives frames again. A batch that gave nothing while pages wait
+ * for the swap writer waits for its next run instead (Linux's
  * VMSCAN_THROTTLE_WRITEBACK) and counts toward no depth, since the frames
- * come back once written.
+ * come back once written. The end of the reclaim takes the snapshot of the
+ * working set read back (`lru_snapshot_refaults`).
  *
  * The calling process is marked as reclaiming meanwhile, so that the
  * requests a writeback needs come from the reserve even when the caller
@@ -983,6 +1016,7 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     const char *previous;
     struct reclaim_line line;
     struct reclaim_depth depth;
+    struct reclaim_ask ask;
     int due = 0, deep = 0;
     uint64_t start;
 
@@ -994,17 +1028,23 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     if (current_proc) {
         current_proc->reclaiming++;
     }
+    ask.scan = scan;
+    ask.can_write = is_kswapd;
+    ask.equal = 0;
+    ask.written = &written;
+    ask.scanned = scanned;
     while (got < most && (free = frame_free_count()) < target) {
         want = target - free < (size_t)RECLAIM_BATCH ? (uint32_t)(target - free) : RECLAIM_BATCH;
         if (want > most - got) {
             want = most - got;
         }
         start = *scanned;
-        freed = reclaim_batch(want, scan, is_kswapd, &written, scanned);
+        freed = reclaim_batch(want, &ask);
         if (freed == 0) {
             if (!is_kswapd || *scanned == start) {
                 break;
             }
+            ask.equal = 1;
             if (swap_writeback_wait()) {
                 continue;
             }
@@ -1017,6 +1057,7 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
             bkl_mem_break();
             continue;
         }
+        ask.equal = 0;
         got += freed;
         if (is_kswapd) {
             kswapd_progress++;
@@ -1030,6 +1071,7 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     if (current_proc) {
         current_proc->reclaiming--;
     }
+    lru_snapshot_refaults();
     if (is_kswapd) {
         kswapd_frames += got;
     } else {

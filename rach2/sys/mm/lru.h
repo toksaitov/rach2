@@ -35,7 +35,8 @@
  * anonymous lists alone without swap (can_age_anon_pages).
  *
  * The scans run as a shrinker of reclaim (pressure.h), after the caches,
- * under the big lock, and never sleep.
+ * under the big lock, and never sleep. How much of a batch each kind gives
+ * is Linux's get_scan_count (`lru_file_share`).
  */
 #ifndef _LRU_H_
 #define _LRU_H_
@@ -173,11 +174,11 @@ int lru_refault_recent(uint32_t a, uint32_t b);
  * Age the lists and reclaim up to `want` frames from their inactive tails,
  * looking at no more than `scan` pages, half of them on each kind's lists
  * while both are scanned, as Linux's shrink_lruvec does at one priority:
- * the file lists, and the anonymous ones once
- * `lru_set_anon_reclaim` gave a reclaimer, which first ask the file lists
- * for the share of `want` that vm.swappiness leaves them, 200 less
- * swappiness of 200, and the anonymous lists for the rest and what the file
- * lists could not give, then the file lists again for what is still short.
+ * the file lists for `file` of them, and the anonymous ones, once
+ * `lru_set_anon_reclaim` gave a reclaimer, for the rest and for what the
+ * file lists could not give; without a reclaimer the file lists are asked
+ * for all of `want`. The anonymous lists' shortfall is not asked of the
+ * file lists, as Linux scans each kind only as far as get_scan_count set.
  * No list gives the call more pages to look at than it held when the call
  * began, as Linux's shrink_lruvec takes from each list no more than
  * get_scan_count set from its size, so that a page one pass moved to
@@ -186,15 +187,69 @@ int lru_refault_recent(uint32_t a, uint32_t b);
  * free a page the first look activated, before anything could touch it
  * again, and a reclaimer whose own pages are all that is left would free
  * each page it needs next. An anonymous page that goes to swap comes back
- * to the allocator once it is written, so the count leaves it out. Returns
- * the frames given back to the allocator and adds the pages looked at to
- * `*scanned`. Under the big lock, from a thread; nothing here sleeps. With
- * `give_way`, which kswapd's pass sets, it lets other threads have the big
- * lock every few pages that reclaim tries, and may switch to one
- * (`bkl_mem_break`), since each page may wait for every processor's flush
- * of its translations; the caller then holds no lock but the big lock.
+ * to the allocator once it is written, so the count leaves it out. Each
+ * scan of an inactive list notes its cost (`lru_note_cost`): the pages it
+ * sent to swap, and the pages it looked at and kept. Returns the frames
+ * given back to the allocator and adds the pages looked at to `*scanned`.
+ * Under the big lock, from a thread; nothing here sleeps. With `give_way`,
+ * which kswapd's pass sets, it lets other threads have the big lock every
+ * few pages that reclaim tries, and may switch to one (`bkl_mem_break`),
+ * since each page may wait for every processor's flush of its
+ * translations; the caller then holds no lock but the big lock.
  */
-uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanned);
+uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned);
+
+/*
+ * The balance of reclaim between the two kinds of pages, Linux's
+ * get_scan_count. The file side is the file lists and the caches, the
+ * buffer cache, the file page cache and the disk page cache, which Linux
+ * keeps on its file lists; the anonymous side is the anonymous lists. Each
+ * kind keeps the cost of its reclaim, Linux's lruvec anon_cost and
+ * file_cost (`lru_note_cost`): 32 for each page written to swap or
+ * read back from the working set, and 1 for each page a scan looked at and
+ * kept, halved whenever the two together pass a quarter of the pages of the
+ * lists and the caches, so that recent events weigh most.
+ */
+
+/** Add to the cost of the kind `file`, 1 for the file side and 0 for the
+ * anonymous one, `io` pages written out or read back and `rotated` pages
+ * looked at and kept, as Linux's lru_note_cost. Any context. */
+void lru_note_cost(int file, uint32_t io, uint32_t rotated);
+
+/**
+ * The frames of `want` that a batch of reclaim asks of the file side, whose
+ * caches hold `caches` pages, the rest going to the anonymous lists, as
+ * Linux's prepare_scan_control and get_scan_count choose:
+ *
+ * * all of them while the anonymous lists cannot be reclaimed, with no
+ *   reclaimer or no free slot of swap (can_reclaim_anon_pages);
+ * * with `equal`, which kswapd sets after a batch that gave nothing, a
+ *   share by the kinds' sizes alone, as Linux scans at priority 0
+ *   (SCAN_EQUAL), unless vm.swappiness is 0;
+ * * none while the file side and the free frames together are at the high
+ *   watermark or below, the inactive anonymous list holds 4096 pages or
+ *   more and the anonymous side is not being deactivated (file_is_tiny);
+ * * all of them while the caches and the inactive file list hold 4096
+ *   pages or more and the file side is not being deactivated
+ *   (cache_trim_mode);
+ * * otherwise a share by each kind's size times its weight, vm.swappiness
+ *   for the anonymous side and 200 less it for the file side, each over its
+ *   cost, at least a third of the weight going to each (SCAN_FRACT).
+ *
+ * A kind is being deactivated, Linux's DEACTIVATE_ANON and DEACTIVATE_FILE,
+ * while its pages of the working set came back since the last snapshot
+ * (`lru_snapshot_refaults`) or its inactive pages are few beside its active
+ * ones, the caches counting as inactive file pages. A share is rounded up,
+ * so that a batch asks the file side for a frame at least whenever its
+ * weight is not 0. Under the big lock, from a thread.
+ */
+uint32_t lru_file_share(uint32_t want, size_t caches, int equal);
+
+/** Take the counts of the working set read back as the snapshot that
+ * `lru_file_share` compares them with, at the end of a reclaim, as Linux's
+ * snapshot_refaults; at most once in LRU_SNAPSHOT_TICKS (lru.c), as Linux
+ * reads the counts flushed at most every 2 s. Any context. */
+void lru_snapshot_refaults(void);
 
 /** Read the sizes and the events. */
 void lru_counts(struct lru_counts *c);

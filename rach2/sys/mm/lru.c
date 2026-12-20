@@ -18,6 +18,7 @@
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
+#include "../timer.h"
 
 /* A frame's state byte: the list it is on, plus one, or 0 for none, or
  * LRU_TAKEN while a scan holds it off every list; Linux's PG_referenced,
@@ -58,6 +59,20 @@
 /* The bits below the clock in a shadow's value (LRU_SHADOW_*, lru.h). */
 #define SHADOW_CLOCK 2
 
+/* Linux's DEF_PRIORITY: a list shorter than 1 << LRU_PRIORITY pages counts
+ * as empty to `lru_file_share`, as Linux's first passes scan a list's size
+ * shifted right by it. */
+#define LRU_PRIORITY 12
+
+/* Linux's MAX_SWAPPINESS: the weights of the two kinds add up to it. */
+#define LRU_WEIGHTS 200u
+
+/* How often at most `lru_snapshot_refaults` takes its snapshot: 2 s, as
+ * Linux flushes the counts that prepare_scan_control reads at most every
+ * FLUSH_TIME, so that a refault within the last seconds counts as one since
+ * the snapshot however often reclaim ends. */
+#define LRU_SNAPSHOT_TICKS (2u * TICK_HZ)
+
 /* What a scan does with a page it took. */
 #define TO_INACTIVE 0
 #define TO_ACTIVE   1
@@ -84,6 +99,16 @@ static size_t _frame_count;
 static struct lru_list _lists[LRU_LISTS];
 static struct lru_counts _events; /* the events alone; the sizes are `_lists` */
 static int (*_anon_reclaim)(uintptr_t phys, int *freed);
+
+/* The cost of each kind's reclaim, anonymous [0] and file [1], as lru.h
+ * says, Linux's lruvec anon_cost and file_cost; the caches' pages that the
+ * last `lru_file_share` was told of, which `note_cost` counts with the
+ * lists; and the working set read back, anonymous and file, at the last
+ * snapshot and the tick it was taken (`lru_snapshot_refaults`). */
+static size_t _cost[2];
+static size_t _cache_pages;
+static uint64_t _refaults_seen[2];
+static uint64_t _refaults_at;
 
 /*
  * The evictions remembered, Linux's shadow entries (mm/workingset.c): for
@@ -458,6 +483,37 @@ static int shadow_recent(uint32_t value)
     return distance <= workingset_size((value & LRU_SHADOW_ANON) != 0);
 }
 
+/** Add `io` pages written out or read back and `rotated` pages looked at
+ * and kept to the cost of the kind `file`, and halve both kinds' costs once
+ * they pass a quarter of the pages of the evictable lists and the caches,
+ * as Linux's lru_note_cost decays them. The lock is held. */
+static void note_cost(int file, uint32_t io, uint32_t rotated)
+{
+    size_t pages = _cache_pages;
+    int l;
+
+    _cost[file != 0] += (size_t)io * LRU_BATCH + rotated;
+    for (l = 0; l < LRU_UNEVICTABLE; l++) {
+        pages += _lists[l].count;
+    }
+    if (_cost[0] + _cost[1] > pages / 4u) {
+        _cost[0] /= 2u;
+        _cost[1] /= 2u;
+    }
+}
+
+void lru_note_cost(int file, uint32_t io, uint32_t rotated)
+{
+    uint32_t flags;
+
+    if (!_state || (io == 0 && rotated == 0)) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    note_cost(file, io, rotated);
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
 int lru_refault_recent(uint32_t a, uint32_t b)
 {
     struct lru_shadow *e;
@@ -511,6 +567,7 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
             } else {
                 _events.restore_file++;
             }
+            note_cost(!anon, 1, 0);
         }
         if (f && (_state[f] & LRU_LIST_MASK) == 0) {
             _state[f] = (uint8_t)(LRU_ACTIVATE | LRU_WORKINGSET);
@@ -585,27 +642,33 @@ static void count(uint64_t *e, uint32_t n)
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
-/**
- * Whether the inactive list of the kind `anon` is short beside its active
- * list, as Linux's inactive_is_low: with g the gigabytes the two hold, the
- * inactive list times the square root of 10g, or times 1 below a gigabyte,
- * is less than the active list.
- */
-static int inactive_low(int anon)
+/** Whether `inactive` pages of a kind are few beside its `active` ones, as
+ * Linux's inactive_is_low: with g the gigabytes the two hold, `inactive`
+ * times the square root of 10g, or times 1 below a gigabyte, is less than
+ * `active`. */
+static int low_by(size_t inactive, size_t active)
 {
-    uint32_t flags = spin_lock_irqsave(&lru_lock);
-    size_t inactive = _lists[anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE].count;
-    size_t active = _lists[anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE].count;
     size_t gb = (inactive + active) / (0x40000000u / PAGE_SIZE);
     size_t ratio = 1, r;
 
-    spin_unlock_irqrestore(&lru_lock, flags);
     if (gb) {
         for (r = 1; (r + 1) * (r + 1) <= 10 * gb; r++) {
         }
         ratio = r;
     }
     return inactive * ratio < active;
+}
+
+/** Whether the inactive list of the kind `anon` is short beside its active
+ * list (`low_by`). */
+static int inactive_low(int anon)
+{
+    uint32_t flags = spin_lock_irqsave(&lru_lock);
+    size_t inactive = _lists[anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE].count;
+    size_t active = _lists[anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE].count;
+
+    spin_unlock_irqrestore(&lru_lock, flags);
+    return low_by(inactive, active);
 }
 
 /** The pages list `l` holds now. */
@@ -710,15 +773,16 @@ static uint32_t batch_end(struct unmap_batch *b)
  * Scan up to `nr` pages from the tail of the active list of the kind `anon`,
  * as Linux's shrink_active_list: each one's accessed bits are cleared, and
  * it goes to the inactive list unless it is referenced executable text of a
- * file, which goes round the active list again. A page reclaim passes over,
- * within memory.low or outside the group a reclaim is for, goes round
- * untouched (`mem_frame_protected`). Each page taken counts against what
- * the list may still give the call `c`. Returns the pages scanned.
+ * file, which goes round the active list again and counts in the file
+ * side's cost (`lru_note_cost`). A page reclaim passes over, within
+ * memory.low or outside the group a reclaim is for, goes round untouched
+ * (`mem_frame_protected`). Each page taken counts against what the list may
+ * still give the call `c`. Returns the pages scanned.
  */
 static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
 {
     int l = anon ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE;
-    uint32_t i, deactivated = 0;
+    uint32_t i, deactivated = 0, rotated = 0;
 
     for (i = 0; i < nr && c->left[l] != 0 && !mem_reclaim_due(); i++) {
         int referenced, exec = 0;
@@ -734,6 +798,7 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
         }
         if (rmap_referenced((uintptr_t)f * PAGE_SIZE, &exec) && exec && !anon) {
             put_back(f, TO_ACTIVE, referenced);
+            rotated++;
             continue;
         }
         put_back(f, TO_INACTIVE, referenced);
@@ -741,6 +806,7 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
     }
     count(&_events.refill, i);
     count(&_events.deactivate, deactivated);
+    lru_note_cost(1, 0, rotated);
     return i;
 }
 
@@ -762,13 +828,16 @@ static uint32_t shrink_active(int anon, uint32_t nr, struct shrink_call *c)
  * go every LRU_GIVE_WAY pages, sooner when it has no room for the next, and
  * at the end; with `c->give_way` other threads may run at each flush. Each
  * page is back on a list by then. The frames freed count those the flush
- * gives back: a frame of the swap cache is settled only then.
+ * gives back: a frame of the swap cache is settled only then. The scan's
+ * cost is the pages it sent to swap and the pages it judged less the frames
+ * freed (`lru_note_cost`), as Linux's shrink_inactive_list notes
+ * nr_pageout and nr_scanned less nr_reclaimed.
  */
 static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen,
                                 struct shrink_call *c)
 {
     int l = anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE, group = mem_reclaim_group();
-    uint32_t i, judged = 0, freed = 0, activated = 0, tried = 0;
+    uint32_t i, judged = 0, freed = 0, activated = 0, tried = 0, out = 0;
 
     for (i = 0; judged < nr && i < room && freed < want && c->left[l] != 0 && !mem_reclaim_due();
          i++) {
@@ -812,6 +881,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
         switch (rc) {
         case RMAP_UNMAPPED:
             to = GONE;
+            out += (uint32_t)anon;
             break;
         case RMAP_LOCKED:
             to = TO_LOCKED;
@@ -834,6 +904,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
     count(anon ? &_events.scan_anon : &_events.scan_file, i);
     count(anon ? &_events.steal_anon : &_events.steal_file, freed);
     count(&_events.activate, activated);
+    lru_note_cost(!anon, out, judged > freed ? judged - freed : 0u);
     *seen += i;
     return freed;
 }
@@ -901,11 +972,11 @@ static uint32_t shrink_kind(int anon, uint32_t want, uint32_t scan, uint32_t *se
     return freed;
 }
 
-uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanned)
+uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned)
 {
-    uint32_t freed = 0, file_want = want, file_seen = 0, anon_seen = 0, flags;
+    uint32_t freed = 0, file_seen = 0, anon_seen = 0, flags;
     struct shrink_call c;
-    int l;
+    int l, anon = _anon_reclaim != NULL;
 
     if (!_state || !current_proc || want == 0) {
         return 0;
@@ -919,19 +990,17 @@ uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanne
     c.passed = 0;
     c.give_way = give_way;
     batch_begin(&c.batch);
-    if (_anon_reclaim) {
-        /* Linux's get_scan_count: anon's share is swappiness of 200. */
-        file_want = want - (uint32_t)(((uint64_t)want * (uint32_t)vm_swappiness) / 200u);
+    if (anon) {
         scan /= 2u;
     }
-    if (file_want) {
-        freed = shrink_kind(0, file_want, scan, &file_seen, &c);
+    if (!anon || file > want) {
+        file = want;
     }
-    if (_anon_reclaim && freed < want) {
+    if (file) {
+        freed = shrink_kind(0, file, scan, &file_seen, &c);
+    }
+    if (anon && freed < want) {
         freed += shrink_kind(1, want - freed, scan, &anon_seen, &c);
-    }
-    if (freed < want && file_want < want) {
-        freed += shrink_kind(0, want - freed, scan, &file_seen, &c);
     }
     if (freed < want && !mem_reclaim_due()) {
         rescue();
@@ -947,7 +1016,83 @@ static uint32_t lru_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_cont
 {
     (void)s;
     sc->same = 0;
-    return lru_shrink(sc->want, sc->scan, sc->may_sleep, &sc->scanned);
+    return lru_shrink(sc->want, sc->file, sc->scan, sc->may_sleep, &sc->scanned);
+}
+
+void lru_snapshot_refaults(void)
+{
+    uint64_t now = tick_count();
+    uint32_t flags;
+
+    if (!_state) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    if (now - _refaults_at >= LRU_SNAPSHOT_TICKS) {
+        _refaults_seen[0] = _events.activate_anon;
+        _refaults_seen[1] = _events.activate_file;
+        _refaults_at = now;
+    }
+    spin_unlock_irqrestore(&lru_lock, flags);
+}
+
+uint32_t lru_file_share(uint32_t want, size_t caches, int equal)
+{
+    struct swap_counts slots;
+    size_t n[LRU_LISTS], file, anon, free_frames, high;
+    uint64_t anon_cost, file_cost, total, ap, fp, num, den;
+    int l, deactivate_anon, deactivate_file, swappiness = vm_swappiness;
+    uint32_t flags;
+
+    if (!_state || want == 0 || !_anon_reclaim) {
+        return want;
+    }
+    swap_counts(&slots);
+    if (slots.free == 0) {
+        return want;
+    }
+    free_frames = frame_free_count();
+    high = mem_wmark_high();
+    flags = spin_lock_irqsave(&lru_lock);
+    _cache_pages = caches;
+    for (l = 0; l < LRU_LISTS; l++) {
+        n[l] = _lists[l].count;
+    }
+    anon_cost = _cost[0];
+    file_cost = _cost[1];
+    deactivate_anon = _events.activate_anon != _refaults_seen[0];
+    deactivate_file = _events.activate_file != _refaults_seen[1];
+    spin_unlock_irqrestore(&lru_lock, flags);
+    anon = n[LRU_INACTIVE_ANON] + n[LRU_ACTIVE_ANON];
+    file = caches + n[LRU_INACTIVE_FILE] + n[LRU_ACTIVE_FILE];
+    deactivate_anon |= low_by(n[LRU_INACTIVE_ANON], n[LRU_ACTIVE_ANON]);
+    deactivate_file |= low_by(caches + n[LRU_INACTIVE_FILE], n[LRU_ACTIVE_FILE]);
+    if (equal && swappiness != 0) {
+        ap = fp = 1u;
+    } else if (file + free_frames <= high && !deactivate_anon &&
+               (n[LRU_INACTIVE_ANON] >> LRU_PRIORITY) != 0) {
+        return 0;
+    } else if (((caches + n[LRU_INACTIVE_FILE]) >> LRU_PRIORITY) != 0 && !deactivate_file) {
+        return want;
+    } else {
+        /* Each kind's cost has the sum of both added, so that neither
+         * kind takes less than a third of the pressure before the weights
+         * of vm.swappiness. */
+        total = anon_cost + file_cost;
+        anon_cost += total;
+        file_cost += total;
+        total = anon_cost + file_cost;
+        ap = tick_div64((uint64_t)swappiness * (total + 1u), anon_cost + 1u, NULL);
+        fp = tick_div64((uint64_t)(LRU_WEIGHTS - (uint32_t)swappiness) * (total + 1u),
+                        file_cost + 1u, NULL);
+    }
+    num = (uint64_t)file * fp;
+    den = num + (uint64_t)anon * ap;
+    if (den == 0) {
+        return want;
+    }
+    num = tick_div64(num * want + den - 1u, den, NULL);
+    return num < want ? (uint32_t)num : want;
 }
 
 void lru_counts(struct lru_counts *c)

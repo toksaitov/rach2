@@ -1667,9 +1667,11 @@ it is larger than a quarter of
 .Pa vm/min_free_kbytes ,
 from 1 to 3000;
 .Pa vm/swappiness ,
-60, from 0 to 200, the share of each reclaim, in two-hundredths, that the
-anonymous page lists are asked for while a swap area takes pages, the file
-lists being asked for the rest;
+60, from 0 to 200, the weight, in two-hundredths, of the anonymous page
+lists against the file pages in each reclaim while a swap area takes pages,
+as
+.Xr swapon 2
+says;
 .Pa vm/page-cluster ,
 0, from 0 to 31, the power of two of the pages Linux reads from swap at a
 fault, which a write sets and nothing here acts on, since a fault reads its

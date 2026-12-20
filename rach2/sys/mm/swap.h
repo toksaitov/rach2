@@ -104,8 +104,8 @@ void swap_log_counts(void);
  * Linux's total_swap_pages. Any context. */
 unsigned long swap_total_pages(void);
 
-/** Swappiness, vm.swappiness: from 0 to 200, the share of reclaim's scans
- * the anonymous lists take against the file lists, out of 200 (lru.c). */
+/** Swappiness, vm.swappiness: from 0 to 200, the weight of the anonymous
+ * lists against the file pages in reclaim, out of 200 (`lru_file_share`). */
 extern int vm_swappiness;
 
 /** vm.page-cluster: from 0 to 31, the power of two of the pages Linux reads

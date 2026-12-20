@@ -130,9 +130,11 @@ brings the pool's pages of the area back with the rest.
 .Va vm.swappiness ,
 in
 .Pa /proc/sys/vm/swappiness ,
-from 0 to 200 and 60 at boot, is the share, out of 200, of each reclaim
-that the anonymous lists are asked for; the file lists are asked for the
-rest, and either gives what the other could not.
+from 0 to 200 and 60 at boot, is the weight, out of 200, of the anonymous
+lists against the file pages, the page cache among them, in each reclaim,
+as Linux weighs them: each kind's share goes by its size and its weight,
+and is lessened by what reclaiming it has cost, the pages written to swap
+or read back soon after they went.
 .Pp
 .Fn swapoff
 stops the area at
