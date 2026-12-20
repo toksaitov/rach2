@@ -123,4 +123,4 @@ A device is known by the node it was opened through (`inotify_desc_file`), in `/
 * `tests/musl/inotifymusl.c`: the events of a watched directory and a watched file through a file's life, reads, `FIONREAD`, `poll`, and the errors and flags of the watch calls.
 * `tests/musl/callsmusl.c`: a POSIX timer's signal and overrun, a deleted id, and timers on clocks of processor time.
 
-The `packet`, `raw`, `netif` and `dhcp` suites poll sockets. `tests/musl/pollmusl.c` is staged as `/musl/pollmusl` for a person to run; no suite runs it.
+The `packet`, `raw`, `netif` and `dhcp` suites poll sockets. `tests/musl/pollmusl.c` is staged as `/musl/pollmusl` for a person to run; no suite runs it. `tests/musl/inotifyclosemusl.c`, run by hand as root under KVM on a machine of two processors, watches 50000 files of a tmpfs from each of two instances and closes each while a child takes the big lock in a loop: each close must take the lock more than once and leave no record of 16 ms or more in `bkl/long`, and the second instance must still hear its files. Its source gives the command.

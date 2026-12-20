@@ -12,6 +12,7 @@ musl/ctrlcmusl manual interactive signal test
 musl/devtest manual device test
 musl/hdaprobe manual audio path and rate diagnostic
 musl/hello manual musl startup smoke test
+musl/inotifyclosemusl manual check that the last close of an inotify instance of 50000 watches beside another of as many lets go of the big lock between batches and holds it under 16 ms (rach2/sys/io/Readme.md)
 musl/kvmipimusl manual load of a halted vCPU's wakes by IPI and by INIT and SIPI (rach2/sys/kvm/Readme.md)
 musl/wakemusl manual measure of the yield spin's calls and of the futex and epoll wakes beside Linux in the same QEMU (dev-log/84-locks/84-151.md)
 musl/mutexmusl manual measure of a briefly held kernel mutex, the Unix socket's receive lock, from one to four processors beside Linux in the same QEMU (dev-log/84-locks/84-165.md)
