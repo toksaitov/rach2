@@ -8,6 +8,7 @@
 #   sh guest.sh up STATE [WORD...]
 #   sh guest.sh enrol STATE
 #   sh guest.sh home STATE
+#   sh guest.sh apps STATE
 #   sh guest.sh ssh STATE COMMAND
 #   sh guest.sh down STATE
 #   sh guest.sh clean STATE
@@ -24,7 +25,13 @@
 # from one boot to the next. enrol joins the machine to the tailnet, once.
 # home makes under the home of the account numbered 1000 some 2,000 files in
 # 40 directories, with links, a fifo, an empty file, and names with spaces, a
-# backslash and a newline. ssh runs COMMAND as root. down switches the
+# backslash and a newline. apps installs in that account's Nix profile, with
+# nix-env as the account, the two packages of guest.nix's
+# /etc/installcheck/profile, installcheck-editor and installcheck-viewer,
+# each a command with its menu entry, and writes two entries of the
+# account's own in ~/.local/share/applications, Installcheck Notes and
+# Installcheck Links, that run installcheck-viewer; the system has a third,
+# installcheck-system. ssh runs COMMAND as root. down switches the
 # machine off; clean also stops the tailnet and removes STATE. A STATE that
 # holds files guest.sh did not make is refused.
 #
@@ -170,6 +177,21 @@ line.txt"
             touch -d @1700000000 work/d2/f2.dat
             chown -R -h "1000:$g" "$h"
             echo "guest: home: $(find "$h" | wc -l) names in $h"' < /dev/null
+        ;;
+    apps)
+        [ $# -eq 0 ] || usage
+        run ssh 'set -e
+            u=$(getent passwd 1000 | cut -d: -f1)
+            h=$(getent passwd 1000 | cut -d: -f6)
+            g=$(getent passwd 1000 | cut -d: -f4)
+            su -l "$u" -c "nix-env -i $(tr "\n" " " < /etc/installcheck/profile)"
+            mkdir -p "$h/.local/share/applications"
+            for n in Notes Links; do
+                printf "%s\n" "[Desktop Entry]" Type=Application "Name=Installcheck $n" \
+                    "Exec=installcheck-viewer %F" > "$h/.local/share/applications/installcheck-$(echo $n | tr A-Z a-z).desktop"
+            done
+            chown -R -h "1000:$g" "$h/.local"
+            echo "guest: apps: $(su -l "$u" -c "nix-env -q" | tr "\n" " ")"' < /dev/null
         ;;
     ssh)
         [ $# -ge 1 ] || usage

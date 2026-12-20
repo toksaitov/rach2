@@ -29,7 +29,17 @@
 #   noaesni           a boot with rach2.noaesni
 #   dataerror         /data's superblock with the error bit and a count of 1
 #   restored          nothing fails, the superblock put back
+#   apps              the home's menu entry Installcheck Notes removed and
+#                     the profile's package installcheck-editor uninstalled,
+#                     which takes its command and its menu entry, each named
+#                     in a FAIL line; the entry Installcheck Links pointed at
+#                     another command that the system has, which is named in
+#                     no FAIL line
+#   kept              nothing fails, on a list taken after those changes
 #   logout            `tailscale logout`, which drops the node key
+#
+# Every run gives installcheck the commands of its programs file and those of
+# the made-up system's three programs.
 
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
@@ -52,7 +62,11 @@ g()
     sh "$D/guest.sh" "$c" "$S" "$@"
 }
 in_guest() { sh "$D/guest.sh" ssh "$S" "$1" < /dev/null; }
-ic() { sh "$D/installcheck.sh" "$1" -k "$S/machine/key" -p "$(cat "$S/machine/port")" "$S/$2" 127.0.0.1; }
+ic()
+{
+    sh "$D/installcheck.sh" "$1" -k "$S/machine/key" -p "$(cat "$S/machine/port")" -c "$S/programs" \
+        "$S/$2" 127.0.0.1
+}
 step()
 {
     echo "prove: $*"
@@ -98,6 +112,27 @@ judge()
     fi
 }
 
+# named NAME TEXT...: fail the run NAME unless a FAIL line of its output holds
+# each TEXT; a TEXT that begins with ! must be in none.
+named()
+{
+    name=$1
+    shift
+    why=''
+    for text in "$@"; do
+        case $text in
+            !*) ! grep -F -e "${text#!}" "$S/$name.out" | grep -q ': FAIL: ' || why="${why:+$why; }a FAIL line names ${text#!}" ;;
+            *) grep -F -e "$text" "$S/$name.out" | grep -q ': FAIL: ' || why="${why:+$why; }no FAIL line names $text" ;;
+        esac
+    done
+    if [ -z "$why" ]; then
+        echo "prove: $name names: PASS"
+    else
+        echo "prove: $name names: FAIL: $why"
+        failed=$((failed + 1))
+    fi
+}
+
 # running: wait up to 60 s for Tailscale's backend to run.
 running()
 {
@@ -111,10 +146,17 @@ OOM="oom_score_adj of"
 sh "$D/guest.sh" clean "$S" > /dev/null || exit 1
 mkdir -p "$S"
 : > "$S/.installcheck-guest"
+{
+    cat "$D/programs"
+    echo 'installcheck-system Installcheck System'
+    echo 'installcheck-editor Installcheck Editor'
+    echo 'installcheck-viewer Installcheck Viewer'
+} > "$S/programs"
 step g disk
 step g up
 step g enrol
 step g home
+step g apps
 before L1
 judge hold L1
 step reboot
@@ -186,8 +228,27 @@ mv "$S/machine/disk.qcow2.keep" "$S/machine/disk.qcow2"
 step g up
 step running
 judge restored L3
+
+# The owner's programs. The changes are in the home, which fails with them.
+before L4
+step in_guest 'set -e
+    u=$(getent passwd 1000 | cut -d: -f1)
+    h=$(getent passwd 1000 | cut -d: -f6)
+    rm "$h/.local/share/applications/installcheck-notes.desktop"
+    sed -i "s/^Exec=.*/Exec=installcheck-system/" "$h/.local/share/applications/installcheck-links.desktop"
+    su -l "$u" -c "nix-env -e installcheck-editor"'
+judge apps L4 home menu profile programs
+named apps "Installcheck Notes (installcheck-notes.desktop), no entry" \
+    "Installcheck Editor (installcheck-editor.desktop), no entry" "lost: installcheck-editor-1.0" \
+    "Installcheck Editor (installcheck-editor)" "!Installcheck Links" "!Installcheck Viewer"
+grep -q '^menu: changed: installcheck-links.desktop: ' "$S/L4/differences" || {
+    echo "prove: apps: FAIL: no difference names installcheck-links.desktop"
+    failed=$((failed + 1))
+}
+before L5
+judge kept L5
 step in_guest 'tailscale logout'
-judge logout L3 tailscale "tailscale node key" tailscaled
+judge logout L5 tailscale "tailscale node key" tailscaled
 
 if [ "$failed" -eq 0 ]; then
     sh "$D/guest.sh" clean "$S" > /dev/null 2>&1

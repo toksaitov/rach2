@@ -4,6 +4,21 @@
 # imports nothing by a relative path. Tailscale trusts the test tailnet's
 # certificate authority, which guest.sh puts in /var/lib/tailscale.
 { pkgs, ... }:
+let
+  # A program NAME, version 1.0, that does nothing, with its menu entry.
+  app =
+    name: desktopName:
+    pkgs.symlinkJoin {
+      name = "${name}-1.0";
+      paths = [
+        (pkgs.writeShellScriptBin name "exit 0")
+        (pkgs.makeDesktopItem {
+          inherit name desktopName;
+          exec = "${name} %U";
+        })
+      ];
+    };
+in
 {
   rach2.tailscale.enable = true;
   systemd.services.tailscaled.environment.SSL_CERT_FILE = "/var/lib/tailscale/test-ca.pem";
@@ -29,5 +44,15 @@
     '';
   };
 
-  environment.systemPackages = [ pkgs.e2fsprogs ];
+  environment.systemPackages = [
+    pkgs.e2fsprogs
+    (app "installcheck-system" "Installcheck System")
+  ];
+
+  # The packages that guest.sh's apps installs in the profile of the account
+  # numbered 1000, by their store paths.
+  environment.etc."installcheck/profile".text = ''
+    ${app "installcheck-editor" "Installcheck Editor"}
+    ${app "installcheck-viewer" "Installcheck Viewer"}
+  '';
 }
