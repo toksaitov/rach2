@@ -1,8 +1,9 @@
 /**
  * swapmusl: a manual check of swap (rach2/sys/mm/swap.h, swapon(2)): that
  * pages written past the machine's memory go to a swap area and come back
- * with what was written, through a fork and its copies, and that swapoff
- * reads every page back and gives every slot back.
+ * with what was written, through a fork and its copies, that a page one side
+ * of a fork writes after the other read it back stays the writer's, and that
+ * swapoff reads every page back and gives every slot back.
  *
  * Usage: swapmusl DEVICE [EXT2DEVICE]
  *
@@ -17,10 +18,14 @@
  * that is no area with EINVAL, an unprivileged swapoff with EPERM, and an open
  * of a swap file for writing with ETXTBSY; anonymous memory written with a
  * pattern for each page until pswpout has grown by FILL_SWAPPED pages; a forked
- * child reads every page and writes every eighth one with another pattern, then
- * reads them again; the parent reads every page; pswpin has grown; half the
- * memory is unmapped and swapoff reads the rest back, which reads the same
- * after; /proc/swaps loses the row and SwapTotal and SwapCached fall back.
+ * child reads every page; while it lives the parent writes every eighth page
+ * with a pattern of its own, last page first, so that it writes pages whose
+ * frames the child's reads left in the swap cache, and the child must still
+ * read the old pattern on each; the child writes another eighth with a third
+ * pattern and reads every page again; the parent reads every page; pswpin has
+ * grown; half the memory is unmapped and swapoff reads the rest back, which
+ * reads the same after; /proc/swaps loses the row and SwapTotal and
+ * SwapCached fall back.
  * Last, the reverse map has no stale or lost record.
  *
  * It prints SWAPMUSL OK and exits 0 when every check held, or SWAPMUSL FAIL
@@ -49,6 +54,9 @@
 #define SWAP_FILE_MIB 48ul
 #define MOUNT_DIR     "/tmp/swapmusl.mnt"
 #define SWAP_FILE     MOUNT_DIR "/swapfile"
+#define FILL_SEED     0x13579bdfu /* every page, written by the fill */
+#define CHILD_SEED    0x5a5a1234u /* pages 1 mod 8, written by the child */
+#define PARENT_SEED   0x2468ace0u /* pages 2 mod 8, written by the parent */
 
 /* The failed checks. */
 static int failures;
@@ -56,6 +64,9 @@ static int failures;
 /* The anonymous chunks written, and how many. */
 static unsigned char *chunks[CHUNKS_MOST];
 static unsigned long chunk_count;
+
+/* Whether the parent has written its pages since the fill (`fork_rows`). */
+static int parent_wrote;
 
 /** Record the failed check `what`. */
 static void miss(const char *what)
@@ -136,11 +147,18 @@ static int page_holds(const uint32_t *p, unsigned long page, uint32_t seed)
     return 1;
 }
 
-/** The seed page `page` holds in the child, which wrote every eighth page,
- * as many copies as the memory left over holds. */
+/** The seed page `page` holds in the child once it has written every eighth
+ * page, as many copies as the memory left over holds. */
 static uint32_t child_seed(unsigned long page)
 {
-    return page % 8 == 1 ? 0x5a5a1234u : 0x13579bdfu;
+    return page % 8 == 1 ? CHILD_SEED : FILL_SEED;
+}
+
+/** The seed page `page` holds in the parent: PARENT_SEED on every eighth page
+ * once it has written them after the fork (`parent_wrote`). */
+static uint32_t parent_seed(unsigned long page)
+{
+    return parent_wrote && page % 8 == 2 ? PARENT_SEED : FILL_SEED;
 }
 
 /** The first page of chunks [from, to) that does not hold its pattern, the
@@ -152,7 +170,7 @@ static long first_wrong(unsigned long from, unsigned long to, int child)
     for (c = from; c < to; c++) {
         for (i = 0; i < CHUNK / PAGE; i++) {
             unsigned long page = c * (CHUNK / PAGE) + i;
-            uint32_t seed = child ? child_seed(page) : 0x13579bdfu;
+            uint32_t seed = child ? child_seed(page) : parent_seed(page);
 
             if (!page_holds((const uint32_t *)(chunks[c] + i * PAGE), page, seed)) {
                 return (long)page;
@@ -192,6 +210,7 @@ static int fill(long swap_kb)
         (unsigned long)(field("/proc/meminfo", "MemTotal") + swap_kb / 2) / (CHUNK / 1024ul);
     char why[160];
 
+    parent_wrote = 0;
     while (chunk_count < most && chunk_count < CHUNKS_MOST &&
            field("/proc/vmstat", "pswpout") - out0 < FILL_SWAPPED) {
         unsigned char *p =
@@ -203,7 +222,7 @@ static int fill(long swap_kb)
         }
         chunks[chunk_count] = p;
         for (i = 0; i < CHUNK / PAGE; i++) {
-            fill_page((uint32_t *)(p + i * PAGE), chunk_count * (CHUNK / PAGE) + i, 0x13579bdfu);
+            fill_page((uint32_t *)(p + i * PAGE), chunk_count * (CHUNK / PAGE) + i, FILL_SEED);
         }
         chunk_count++;
     }
@@ -220,30 +239,85 @@ static int fill(long swap_kb)
     return 0;
 }
 
-/** Fork a child that reads every page, writes every eighth one and reads
- * them again; then read every page here. */
+/** Write every eighth page, 2 mod 8, with PARENT_SEED, the last chunk first,
+ * so that the pages the child read last, whose frames are likeliest still in
+ * the swap cache, come first. */
+static void parent_rows(void)
+{
+    unsigned long c, i;
+
+    for (c = chunk_count; c-- > 0;) {
+        for (i = 2; i < CHUNK / PAGE; i += 8) {
+            fill_page((uint32_t *)(chunks[c] + i * PAGE), c * (CHUNK / PAGE) + i, PARENT_SEED);
+        }
+    }
+    parent_wrote = 1;
+}
+
+/** The child of `fork_rows`: read every page, tell the parent on `up` and
+ * wait on `down` while it writes its pages, read every page again, then
+ * write every eighth one and read them again. Exits 0; 2, 4 or 3 for a page
+ * wrong after each step; 5 when a pipe fails. */
+static void child_rows(int up, int down)
+{
+    unsigned long c, i;
+    long wrong;
+    char b = 0;
+
+    for (c = 0; c < chunk_count; c += 8) {
+        if (first_wrong(c, c + 8 < chunk_count ? c + 8 : chunk_count, 0) >= 0) {
+            _exit(2);
+        }
+        progress("child read");
+    }
+    if (write(up, &b, 1) != 1 || read(down, &b, 1) != 1) {
+        _exit(5);
+    }
+    wrong = first_wrong(0, chunk_count, 0);
+    if (wrong >= 0) {
+        printf("swapmusl: child: page %ld holds the parent's later write\n", wrong);
+        fflush(stdout);
+        _exit(4);
+    }
+    for (c = 0; c < chunk_count; c++) {
+        for (i = 1; i < CHUNK / PAGE; i += 8) {
+            fill_page((uint32_t *)(chunks[c] + i * PAGE), c * (CHUNK / PAGE) + i, CHILD_SEED);
+        }
+    }
+    _exit(first_wrong(0, chunk_count, 1) >= 0 ? 3 : 0);
+}
+
+/** Fork a child that reads every page (`child_rows`); write every eighth
+ * page here while it lives (`parent_rows`), which must not change its pages;
+ * then let it write its own and read them, and read every page here. */
 static void fork_rows(void)
 {
     long in0 = field("/proc/vmstat", "pswpin"), wrong;
-    unsigned long c, i;
-    int status = 0;
-    char why[160];
-    pid_t pid = fork();
+    int status = 0, up[2], down[2];
+    char why[160], b = 0;
+    pid_t pid;
 
-    if (pid == 0) {
-        for (c = 0; c < chunk_count; c += 8) {
-            if (first_wrong(c, c + 8 < chunk_count ? c + 8 : chunk_count, 0) >= 0) {
-                _exit(2);
-            }
-            progress("child read");
-        }
-        for (c = 0; c < chunk_count; c++) {
-            for (i = 1; i < CHUNK / PAGE; i += 8) {
-                fill_page((uint32_t *)(chunks[c] + i * PAGE), c * (CHUNK / PAGE) + i, 0x5a5a1234u);
-            }
-        }
-        _exit(first_wrong(0, chunk_count, 1) >= 0 ? 3 : 0);
+    if (pipe(up) != 0 || pipe(down) != 0) {
+        miss("pipe");
+        return;
     }
+    pid = fork();
+    if (pid == 0) {
+        close(up[0]);
+        close(down[1]);
+        child_rows(up[1], down[0]);
+    }
+    close(up[1]);
+    close(down[0]);
+    if (pid > 0 && read(up[0], &b, 1) == 1) {
+        parent_rows();
+        progress("parent wrote");
+        if (write(down[1], &b, 1) != 1) {
+            miss("the child's pipe");
+        }
+    }
+    close(up[0]);
+    close(down[1]);
     if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
         WEXITSTATUS(status) != 0) {
         snprintf(why, sizeof(why), "the child's pages: status 0x%x", status);
