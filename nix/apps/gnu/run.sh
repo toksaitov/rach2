@@ -67,7 +67,11 @@ for name in bin lib lib32 lib64 libx32 sbin usr opt var; do
 done
 # The root's /var/run is the directory its /run links to.
 [ ! -d "$root/var/run" ] || [ -L "$root/var/run" ] || args+=(--bind /run /var/run)
-[ ! -d "$root/var/tmp" ] || [ ! -d /var/tmp ] || args+=(--bind /var/tmp /var/tmp)
+vartmp=
+[ ! -d "$root/var/tmp" ] || [ ! -d /var/tmp ] || {
+    args+=(--bind /var/tmp /var/tmp)
+    vartmp=1
+}
 
 # Every other directory at the top is the system's.
 for path in /*; do
@@ -110,11 +114,14 @@ fi
 
 # The directory the program starts in: the one it was started from, in which
 # a terminal program's arguments name their files, wherever the file system
-# has the system's directory; the home at / and under the root's own
-# directories and /etc, which hold other files than the system's.
+# has the system's directory, /var/tmp among them; the home at / and under the
+# root's own directories and /etc, which hold other files than the system's.
 top=${PWD#/}
 top=${top%%/*}
 start=${HOME:-/}
+case "$vartmp $PWD/" in
+    "1 /var/tmp/"*) top=var/tmp ;;
+esac
 case " etc$own" in
     *" $top "*)
         echo "rach2-gnu: $PWD: the GNU root's files in the program's file system; starting in $start" >&2
