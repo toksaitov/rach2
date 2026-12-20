@@ -98,6 +98,7 @@ static int shrink_give_way(struct drm_i915_private *i915, struct i915_shrink_lap
         return 0;
     }
     i915->gem.no_yield = 1;
+    lap->looked = 0;
     lap->purged = 0;
     *at = drm_gem_object_resume(&i915->drm, &first);
     if (first) {
@@ -133,7 +134,7 @@ uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint
             drm_gem_object_put(base);
             break;
         }
-        if (lap && lap->yield &&
+        if (lap && lap->yield && lap->looked &&
             (lap->purged >= I915_SHRINK_BATCH || bkl_hold_us() >= I915_SHRINK_SLICE_US)) {
             if (!shrink_give_way(i915, lap, &base)) {
                 break;
@@ -141,6 +142,9 @@ uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint
             continue;
         }
         ++*seen;
+        if (lap) {
+            lap->looked++;
+        }
         /* The object's lock, which MADVISE takes, only tried, as Linux's
          * shrinker tries it (gem/i915_gem_shrinker.c:216-220). */
         if (base->funcs == &i915_gem_object_funcs && dma_resv_trylock(base->resv)) {
@@ -224,7 +228,7 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
     got = i915_gem_free_deferred_atomic(i915);
     got += i915_gem_pool_trim(i915, I915_POOL_IDLE);
     if (got < want) {
-        struct i915_shrink_lap lap = {0, 0, 0, 0, 0, 0};
+        struct i915_shrink_lap lap = {0, 0, 0, 0, 0, 0, 0};
         uint32_t freed;
 
         lap.yield = taken;

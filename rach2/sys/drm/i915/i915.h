@@ -3116,17 +3116,18 @@ uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uin
 /* Where a walk of `i915_gem_shrink_walk` that goes on from the last one
  * went, and how it gives way. With `yield` set, for a walk whose caller
  * took the GEM lock itself and may sleep, it gives way between two objects
- * once it has held the big lock I915_SHRINK_SLICE_US or purged
- * I915_SHRINK_BATCH objects since it last did: it lets the GEM lock go,
- * with `gem.no_yield` put back to `no_yield` meanwhile, and only tries to
- * take it back. */
+ * once it has looked at one since it last did and has held the big lock
+ * I915_SHRINK_SLICE_US or purged I915_SHRINK_BATCH objects: it lets the GEM
+ * lock go, with `gem.no_yield` put back to `no_yield` meanwhile, and only
+ * tries to take it back. */
 struct i915_shrink_lap {
     int first;        /* it started at the device's first object */
     int end;          /* it reached the last */
     int yield;        /* it may give way */
     int lost;         /* a give-way found the GEM lock taken, and the walk
                          ended without it */
-    uint32_t purged;  /* objects purged since it last gave way */
+    uint32_t looked;  /* objects looked at since it last gave way */
+    uint32_t purged;  /* of them, those purged */
     uint8_t no_yield; /* `gem.no_yield` while the lock is let go */
 };
 
