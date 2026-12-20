@@ -71,6 +71,7 @@ disk)
     ;;
 hold)
     rm -f "$Q/stop"
+    # shellcheck disable=SC2016 # the holder's own shell expands them
     exec env RACH2_WORKERS=1 RACH2_MEMORY_MIB=10240 /usr/local/libexec/rach2/etude-launch legacy \
         sh -c 'echo "qemu: hold: $$"; while [ ! -e "$1/stop" ]; do sleep 2; done; echo "qemu: hold: ended"' sh "$Q"
     ;;
