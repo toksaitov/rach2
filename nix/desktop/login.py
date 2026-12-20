@@ -37,6 +37,8 @@ NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 SERVICE = "desktop-login"
 # The PAM service whose stack gives the password to the account's keyring.
 KEYRING = "desktop-keyring"
+# The PAM service whose session holds the account while its keyring is set up.
+HOLD = "desktop-keyring-session"
 # The session bus's own object, and the keyring daemon's name and objects.
 BUS = ("call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
 SECRETS = "org.freedesktop.secrets"
@@ -101,18 +103,60 @@ def stop_keyring(daemon):
     return 0 if select.select([daemon], [], [], 2)[0] else 1
 
 
+def hold_account(name, password):
+    """Open a logind session of class background for `name` and return its
+    PAM handle, or None.
+
+    logind starts user@UID.service for such a session, answers once that
+    manager has started, and keeps the account until the session ends; its
+    stop delay, UserStopDelaySec, then keeps the manager for the desktop
+    session that follows. The manager's own session, of class manager, keeps
+    an account only when logind tracks the account anew for it. An account
+    that logind still tracks in its stop delay, as for 10 s after `loginctl
+    terminate-user`, would be dropped with that session when the delay ends,
+    and logind would never answer the manager's PAM start, which then holds
+    user@UID.service until its start times out.
+    """
+    held = pam.PamAuthenticator()
+    if not held.authenticate(name, password, service=HOLD, call_end=False,
+                             env={"XDG_SESSION_CLASS": "background",
+                                  "XDG_SESSION_TYPE": "unspecified"}):
+        held.end()
+        return None
+    if held.open_session() != pam.PAM_SUCCESS:
+        held.end()
+        return None
+    return held
+
+
 def unlock_keyring(name, password):
     """Unlock the login keyring of `name` with `password`, or create it.
 
-    Start the account's service manager and its keyring daemon;
-    pam_gnome_keyring in KEYRING's stack then finds the daemon through
-    XDG_RUNTIME_DIR and gives it the password. Without this, an application's
-    first request for a secret makes the daemon ask for a new keyring's
-    password in a window of its own, which Chromium's programs wait for with
-    their window blank. The daemon puts on the bus only the keyrings it finds
-    as it starts, and an application cannot store a secret in one that it has
-    created since, so at an account's first login it is started again. A
-    failure is logged and the login goes on.
+    Hold the account in a session of its own while its service manager and
+    keyring daemon start; pam_gnome_keyring in KEYRING's stack then finds the
+    daemon through XDG_RUNTIME_DIR and gives it the password. Without this, an
+    application's first request for a secret makes the daemon ask for a new
+    keyring's password in a window of its own, which Chromium's programs wait
+    for with their window blank. A failure is logged and the login goes on.
+    """
+    held = hold_account(name, password)
+    if held is None:
+        log("keyring: %s: no session" % name)
+        return
+    try:
+        unlock_held(name, password)
+    finally:
+        held.close_session()
+        held.end()
+
+
+def unlock_held(name, password):
+    """Start the keyring daemon of `name`, whose account is held, and give it
+    `password`.
+
+    The daemon puts on the bus only the keyrings it finds as it starts, and
+    an application cannot store a secret in one that it has created since, so
+    at an account's first login it is started again.
     """
     account = pwd.getpwnam(name)
     started = subprocess.run(["systemctl", "start", "user@%d.service" % account.pw_uid],
