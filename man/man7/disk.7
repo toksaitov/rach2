@@ -129,8 +129,11 @@ while a partition is mounted or another descriptor is open on the disk.
 .Ss Disk information
 .Pa /proc/disk
 reports the probe state, driver policy and counters for commands, flushes,
-polls, wait ticks, requests in flight, overlaps, drains (queued AHCI
-commands a polled command finished first), quarantines and releases,
+polls, wait ticks, requests in flight, overlaps, drains (AHCI commands in
+flight that a polled command finished first), queued commands (those AHCI
+issued by native command queuing, those of them issued while another was in
+flight, the most in flight at once, and the errors that ended them),
+quarantines and releases,
 answers the lag device delivered late, and the buffer cache's hits, fills,
 waits and the buffers its walks of its own lists read.
 The detailed record describes disk 0, including its model, serial and
