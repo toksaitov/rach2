@@ -58,7 +58,7 @@ Off the Lenovo, `guest.sh` gives the check a made-up installed system in QEMU an
         -p "$(cat build/tmp/ic/machine/port)" build/tmp/ic/list 127.0.0.1
     sh tools/lenovo/installcheck/guest.sh clean build/tmp/ic
 
-`disk` takes about a minute, `up` some 15 s under KVM, and each of `before` and `after` under a second for the made-up home's 2,052 names.
+`disk` takes about a minute, `up` some 15 s under KVM, and each of `before` and `after` under a second for the made-up home's 2,066 names.
 
 ## Results
 
@@ -92,6 +92,16 @@ The same faults forced by hand on the same system, with the scripts before their
     installcheck: /data: FAIL: /dev/disk0p6 rw, dumpe2fs: not clean with errors, 1 errors
 
 With the line `remote desktop settings` added, `prove.sh` at 23bf5d3c1 passed all eleven runs again on 20 December 2026, on the testing host under WSL with KVM, in about five minutes, each out of 20 checks. The made-up system's launcher gave `$HOME/.config` in each list. In `forced` the list before named `$HOME/.config/rdp-xfce`, and the line failed as `XDG_CONFIG_HOME $HOME/.config, before $HOME/.config/rdp-xfce`. In `stopped` and `listener`, with rdpd stopped, the line passed on the launcher found through rdpd's unit. On the Lenovo's installed 12aa68c3a, read only, both ways found `/nix/store/...-rdp-xfce` and `$HOME/.config/rdp-xfce`.
+
+With the lines `menu`, `profile` and `programs` added, `prove.sh` at a67e6b861 passed all thirteen runs on 21 December 2026, on the testing host under WSL with KVM, in 3 minutes 9 seconds with the disk, each out of 23 checks. The made-up system's list held 44 entries shown, from the home's `~/.local/share`, the profile's `~/.nix-profile/share` and the system's directory, 2 packages of nix-env, and 17 of the 52 commands of the run's list. The same steps by hand on the same system gave these lines in `apps`:
+
+    installcheck: menu: FAIL: 2 of 44 entries lost: Installcheck Editor (installcheck-editor.desktop), no entry; Installcheck Notes (installcheck-notes.desktop), no entry
+    installcheck: profile: FAIL: 1 of 2 packages lost: installcheck-editor-1.0
+    installcheck: programs: FAIL: 1 of 17 commands not found now: Installcheck Editor (installcheck-editor)
+
+and, for the entry whose command moved from the profile to the system, a difference alone: `menu: changed: installcheck-links.desktop: Installcheck Links, /home/test/.nix-profile/bin/installcheck-viewer to /run/current-system/sw/bin/installcheck-system`. A list made on the testing host whose profile led to a generation not in the store failed `profile` on both packages, `the profile's generation, profile-3-link, leads to a store path that is not there`.
+
+On the LENOVO's installed system, at 01:59 on 21 December (UTC+6), with no session of the owner's, the lists alone, read only, gave 72 entries shown, each with its command found, and 13 marked NoDisplay, from `~/.local/share`, `~/.nix-profile/share` and the system's directory; 26 packages in the owner's profile of nix-env, at `profile-13-link`; and all 49 commands of [programs](programs). Unity Hub's own entry names its program by a store path, so an install that brings another build of Unity Hub fails `menu` on it.
 
 What the runs found:
 
