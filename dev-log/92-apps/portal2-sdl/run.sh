@@ -55,8 +55,8 @@
 # a Steam of the account runs that is not the run's, and when less than 1 GiB
 # is free under /var/tmp. A process is the run's when it or a parent is in the
 # desktop's control group or has its runtime directory, since Steam starts
-# each game in a scope of the account's systemd, outside that group. The run leaves no process,
-# scope, mount or file of its own behind.
+# each game in a scope of the account's systemd, outside that group. The run
+# leaves no process, scope, mount or file of its own behind.
 #
 # The status is 0 when the game ran for the whole watch with no fault of the
 # kernel's for it, 1 when it did not, 2 for a wrong usage and 3 when the run
