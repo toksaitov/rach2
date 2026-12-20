@@ -161,7 +161,9 @@
 #   stops there without -f, with status 75, and says so.
 # * -i: install only, on the owner's order to put SHA on the Lenovo before
 #   the suites or the review have passed. The release runs as without -i up
-#   to its close, its full step taken as done by -f, and then frees the Lenovo
+#   to its close, its full step taken as done by -f, but for the acceptance and
+#   the native cases on the GNU root's trial boot, which the release runs: the
+#   trial boot's own checks stand for them. It then frees the Lenovo
 #   and ends with `release: installed SHA`: it files no card, needs no SHA that
 #   contains origin/master, and neither moves master nor closes a milestone. A
 #   STATE of its own keeps its record apart from the release's. Every later
@@ -4515,7 +4517,7 @@ main()
 
     # Acceptance reads the boot's own records out of /dev/bootlog, a ring
     # that the native cases' messages overwrite, so it runs before them.
-    if [ -z "$beside" ] && ! done_ accept; then
+    if [ -z "$beside$installonly" ] && ! done_ accept; then
         step=accept
         mkdir -p build/images
         make krffs > "$state/krffs.log" 2>&1 || later "the host KRFFS tools did not build"
@@ -4524,7 +4526,7 @@ main()
         mark accept "metal-accept: PASS"
     fi
 
-    if [ -z "$beside" ] && has lenovo && ! done_ lenovo; then
+    if [ -z "$beside$installonly" ] && has lenovo && ! done_ lenovo; then
         where || fail lenovo "the machine answered as another machine"
         [ -n "$now" ] || later "the machine does not answer"
         [ "$now" = "system candidate" ] || fail lenovo "the machine runs $now, not the trial boot"
