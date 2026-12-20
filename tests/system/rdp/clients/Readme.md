@@ -26,6 +26,7 @@ After the forced cut the client reads the old clipboard, types new text in Mouse
 The case `sessions`, whose checks are in `sessions.py`, uses the disk of `xfce.nix` too. Each of two accounts has a client of its own, connected at the same time. The checks:
 
 * logind has a remote session without a seat for each, with the desktop's processes in its scope and no capability left; neither user can open the other's runtime directory, compositor, sound server, bus or environment.
+* Each desktop reads and writes its account's `~/.config` and `~/.cache`, those of a desktop at the machine: its panel has them in its environment, and its xfconfd serves a setting saved there before the desktop started.
 * Keys, copied text and a tone reach only the desktop that they were for.
 * Without their permissions there are no files and no drives. With them each user sees what their own client copied and shares, and can write to the drive, while the other user and root can read neither. Taking a permission back ends the connection and its mount.
 * A restart of `rdpd` keeps both desktops.

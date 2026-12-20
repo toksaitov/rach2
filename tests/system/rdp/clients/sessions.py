@@ -14,6 +14,9 @@ from check import COPY, editor, tone
 FIRST, SECOND = "rdptest", "rdptest2"
 SELECT = "chord 0x1d 0x1e"
 OPTIONS = ("/size:1366x768", "/kbd:unicode", "/sound:sys:probe")
+# The xfconf channel of a setting saved in each account's ~/.config before its
+# desktop starts, whose one property names the account.
+CHANNEL = "rach2-sessions"
 
 
 class Desk:
@@ -132,6 +135,37 @@ def separate(guest, one, two):
         a.run(f"! cat /proc/$(pgrep -u {b.user} -x rdp-session)/environ 2> /dev/null")
     guest.serving()
     passed("two sessions, two desktops, each closed to the other")
+
+
+def save_setting(guest, desk):
+    """Save a setting in the account's ~/.config, where Xfce keeps those of a
+    desktop at the machine, before the account's remote desktop starts."""
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+           f'<channel name="{CHANNEL}" version="1.0">\n'
+           f'  <property name="account" type="string" value="{desk.user}"/>\n'
+           '</channel>\n')
+    path = "$HOME/.config/xfce4/xfconf/xfce-perchannel-xml"
+    guest.command(f"runuser -u {desk.user} -- sh -ec "
+                  + quote(f'mkdir -p "{path}"; printf %s {quote(xml)} > "{path}/{CHANNEL}.xml"'))
+
+
+def settings(guest, one, two):
+    """Each remote desktop reads and writes its account's ~/.config and
+    ~/.cache, as a desktop at the machine does: its panel has them in its
+    environment, and its xfconfd serves the setting saved there before the
+    desktop started."""
+    for desk in (one, two):
+        home = guest.command(f"getent passwd {desk.user} | cut -d: -f6")
+        found = guest.command(f"p=$(pgrep -o -u {desk.user} xfce4-panel); "
+                              "tr '\\000' '\\n' < /proc/$p/environ | "
+                              "grep '^XDG_CONFIG_HOME=\\|^XDG_CACHE_HOME=' | sort")
+        want = f"XDG_CACHE_HOME={home}/.cache\nXDG_CONFIG_HOME={home}/.config"
+        if found != want:
+            raise RuntimeError(f"the desktop of {desk.user} has {found!r}, not {want!r}")
+        saved = desk.run(f"xfconf-query -c {CHANNEL} -p /account")
+        if saved != desk.user:
+            raise RuntimeError(f"the desktop of {desk.user} reads {saved!r} from its saved setting")
+    passed("each desktop has its account's ~/.config and ~/.cache, and the setting saved there")
 
 
 def input_and_sound(guest, one, two):
@@ -255,9 +289,12 @@ def both(guest):
     """Run every group of checks on the guest, which has started."""
     one = Desk(guest, FIRST, guest.password)
     two = Desk(guest, SECOND, guest.command("cat /run/rdp-fixture/password2"))
+    for desk in (one, two):
+        save_setting(guest, desk)
     two.hold("frame")
     one.client("frame")
     separate(guest, one, two)
+    settings(guest, one, two)
     two.release()
     tone(guest)
     input_and_sound(guest, one, two)

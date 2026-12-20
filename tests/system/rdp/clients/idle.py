@@ -168,7 +168,7 @@ def lose(guest, desk, how, line):
 def both(guest):
     """Run every group of checks on the guest, which has started."""
     set_timer(guest, LOCAL, ".config")
-    set_timer(guest, USER, ".config/rdp-xfce")
+    set_timer(guest, USER, ".config")
     print("rdp-installed: opening the local desktop")
     guest.driver("login")
     guest.driver("app", "mousepad")
