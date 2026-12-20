@@ -152,17 +152,19 @@ add_local_keys() {
 }
 
 # make_keys: make what is absent of the pairs and the lists. One run at a time:
-# the targets of a make -j must not interleave their writes.
+# the targets of a make -j must not interleave their writes. The lock is a file
+# that the shell creates under noclobber, with O_EXCL; mkdir(1) is no lock
+# where it is uutils', as on Ubuntu, which lets two runs make one directory.
 make_keys() {
-    until mkdir .gen_demo_key.lock 2> /dev/null; do
+    until (set -C && : > .gen_demo_key.lock) 2> /dev/null; do
         sleep 1
     done
-    trap 'rmdir .gen_demo_key.lock' EXIT
+    trap 'rm -f .gen_demo_key.lock' EXIT
     gen_key rach2_demo_ed25519 authorized_keys      root
     gen_key rach2_test_ed25519 test_authorized_keys test
     add_local_keys rach2_demo_ed25519 authorized_keys
     add_local_keys rach2_test_ed25519 test_authorized_keys
-    rmdir .gen_demo_key.lock
+    rm -f .gen_demo_key.lock
     trap - EXIT
 }
 

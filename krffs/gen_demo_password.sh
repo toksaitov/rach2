@@ -42,12 +42,14 @@ if [ -f shadow ] && [ -z "${RACH2_REPLACE_PASSWORDS:-}" ] && ! day_zero && ! old
 fi
 
 # One run at a time: image targets under make -j must not interleave their
-# writes. mkdir is the portable atomic test-and-set; when another run made
-# shadow while this one waited, the test below finds it and stops.
-until mkdir .gen_demo_password.lock 2>/dev/null; do
+# writes. The lock is a file that the shell creates under noclobber, with
+# O_EXCL; mkdir(1) is no lock where it is uutils', as on Ubuntu, which lets two
+# runs make one directory. When another run made shadow while this one waited,
+# the test below finds it and stops.
+until (set -C && : > .gen_demo_password.lock) 2>/dev/null; do
     sleep 1
 done
-trap 'rmdir .gen_demo_password.lock' EXIT
+trap 'rm -f .gen_demo_password.lock' EXIT
 
 # The credentials are made once and then left alone: every build runs this,
 # and a script that made new ones on each run would change the machine's

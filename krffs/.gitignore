@@ -11,7 +11,7 @@ test_authorized_keys
 rach2_demo_password
 rach2_test_password
 shadow
-# What the two leave when they are killed part way: their lock directories and
+# What the two leave when they are killed part way: their lock files and
 # the files before their renames.
 shadow.tmp
 *authorized_keys.tmp
