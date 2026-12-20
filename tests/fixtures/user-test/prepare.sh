@@ -3,7 +3,7 @@
 # prepare.sh: make a machine with the NixOS system ready for the user test,
 # as "Before the hour" in the test's plan under dev-log/ asks.
 #
-# Usage: prepare.sh [-t TREE] qemu|lenovo COMMAND [ARG...]
+# Usage: prepare.sh [-t TREE] [-p FILE] qemu|lenovo COMMAND [ARG...]
 #
 # It runs on the tester's side, and reaches the machine by COMMAND, which runs
 # the text of one more argument in a shell of root's there, with its standard
@@ -31,8 +31,9 @@
 #     tester makes by hand.
 #
 # The passwords are made by the first run and kept for the next ones in
-# build/flow/user-test/passwords, a line `NAME PASSWORD` each, `second-rdp` the
-# remote desktop's. They are shown nowhere. A stopped run is repeated whole.
+# build/flow/user-test/passwords, or the FILE that -p names, a line `NAME
+# PASSWORD` each, `second-rdp` the remote desktop's. They are shown nowhere. A
+# stopped run is repeated whole.
 #
 # A system built with the half's programs has the half's name in
 # /etc/user-test, and the script switches nothing and builds no system of U3
@@ -60,7 +61,7 @@ set -eu
 
 usage()
 {
-    echo "usage: prepare.sh [-t TREE] qemu|lenovo COMMAND [ARG...]" >&2
+    echo "usage: prepare.sh [-t TREE] [-p FILE] qemu|lenovo COMMAND [ARG...]" >&2
     exit 2
 }
 
@@ -78,8 +79,10 @@ say()
 }
 
 tree=
-while getopts t: opt; do
+secrets=
+while getopts p:t: opt; do
     case $opt in
+        p) secrets=$OPTARG ;;
         t) tree=$OPTARG ;;
         *) usage ;;
     esac
@@ -198,7 +201,7 @@ else
 fi
 
 say "accounts: give passwords"
-secrets=$top/build/flow/user-test/passwords
+secrets=${secrets:-$top/build/flow/user-test/passwords}
 if [ ! -f "$secrets" ]; then
     mkdir -p "$(dirname "$secrets")"
     (
