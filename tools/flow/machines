@@ -49,6 +49,11 @@ windows env USERCHECK_SYSTEM_PATH=C:/Windows/System32
 # (tests/native/Readme.md). `echo-port` is below the ports that macOS gives to
 # outgoing connections, from 49152, one of which could hold it.
 lenovo target /var/native
+# The accounts that an update brings from the GNU image to the Lenovo's root,
+# which the native cases on the trial boot sign in as, and which the release
+# removes from that root before its commit, since the owner's machine keeps no
+# test or demonstration account.
+lenovo drop-accounts desktop test
 lenovo peer route
 lenovo echo-port 25090
 lenovo network 192.168.0.106/24

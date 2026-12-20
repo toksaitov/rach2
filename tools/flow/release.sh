@@ -290,6 +290,10 @@
 #   /dev/bootlog, a ring that their messages overwrite.
 # * commit: once the acceptance and the native cases have passed, restore
 #   term and check that it has started its login and Weston has ended.
+#   The accounts that `lenovo drop-accounts` in tools/flow/machines names
+#   then leave the trial boot's root, with their homes and groups: an update
+#   brings the image's accounts to the root, and the native cases sign in as
+#   them on the trial boot, but the owner's machine keeps none of them.
 #   Then `bootctl commit` makes the candidate the saved default and
 #   `bootctl fallback` copies it into the fallback slot. A later trial
 #   that overwrites the candidate can then fall back to this release.
@@ -2943,6 +2947,42 @@ bed_disks()
     say "lenovo: the test bed's disks are in place: $(tr '\n' ' ' < "$state/bedcopy.log")"
 }
 
+# drop_accounts: remove the accounts of `lenovo drop-accounts` from the root
+# that the machine runs, the trial boot's, with their homes under /home or the
+# native cases' directory and their groups, as the header's commit says; fail
+# the commit otherwise. shadow's userdel takes the account out of every group's
+# members too, and BusyBox's deluser stands in for it on a root without it.
+drop_accounts()
+{
+    names=$(setting lenovo drop-accounts | tr '\n' ' ')
+    [ -n "$names" ] || return 0
+    lenovo "sh -s $names" > "$state/drop.log" 2>&1 << 'EOF' ||
+for name; do
+    grep -q "^$name:" /etc/passwd || continue
+    home=$(awk -F : -v u="$name" '$1 == u { print $6 }' /etc/passwd)
+    pkill -KILL -u "$name" 2> /dev/null
+    if command -v userdel > /dev/null; then
+        userdel -f "$name"
+    else
+        /bin/busybox deluser "$name"
+    fi || exit 1
+    case $home in
+        /home/?* | /var/native/?*) rm -rf "$home" ;;
+    esac
+    if grep -q "^$name:" /etc/group; then
+        if command -v groupdel > /dev/null; then
+            groupdel "$name"
+        else
+            /bin/busybox delgroup "$name"
+        fi || exit 1
+    fi
+    echo "drop: removed the account $name and its home $home"
+done
+EOF
+        fail commit "the accounts $names could not leave the trial boot's root: $(tail -n 1 "$state/drop.log")"
+    cat "$state/drop.log" >> "$state/log"
+}
+
 # native_stage: build native-deploy, put the native cases' payload in the
 # directory `target` of the machine unless it is there, and set `peer` to this
 # computer's address on the way to it; fail the step under way otherwise.
@@ -4540,6 +4580,7 @@ main()
         if ! lenovo 'sh -s -- -l' < tests/graphics/bootscreen.sh > "$state/finalscreen.log" 2>&1; then
             fail commit "the console's login did not return: $(tail -n 1 "$state/finalscreen.log")"
         fi
+        drop_accounts
         lenovo 'bootctl commit' > "$state/commit.log" 2>&1
         grep -q '^bootctl: committed:' "$state/commit.log" ||
             fail commit "bootctl commit: $(tr '\n' ' ' < "$state/commit.log")"
