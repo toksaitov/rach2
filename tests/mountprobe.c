@@ -3008,7 +3008,7 @@ static long unix_socket(int call, const char *path)
     for (i = 0; i < (int)sizeof(a.path); i++) {
         a.path[i] = '\0';
     }
-    for (i = 0; path[i] != '\0' && i < (int)sizeof(a.path) - 1; i++) {
+    for (i = 0; i < (int)sizeof(a.path) - 1 && path[i] != '\0'; i++) {
         a.path[i] = path[i];
     }
     args[0] = AF_UNIX;
