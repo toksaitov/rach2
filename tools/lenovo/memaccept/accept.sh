@@ -5,10 +5,11 @@
 # the cases on the machine one after another (target.sh), and a table of their
 # verdicts.
 #
-#   sh accept.sh run [-c CASES] [-w SECONDS] [-n ROUNDS] [-s SHARE]
-#                    [-u OWNER] [-U PROJECT] [-D SOLUTION] [-L PROJECT]
-#                    [-A ACCOUNT] [-R FILE] [-P RDP-PROBE] [-F SECONDS]
-#                    [-x PROBES] [-d BASE] [-p PORT] [-k KEY] [-o OUT] HOST
+#   sh accept.sh run [-c CASES] [-w SECONDS] [-l TMPFS,CYCLER] [-n ROUNDS]
+#                    [-s SHARE] [-u OWNER] [-U PROJECT] [-D SOLUTION]
+#                    [-L PROJECT] [-A ACCOUNT] [-R FILE] [-P RDP-PROBE]
+#                    [-F SECONDS] [-x PROBES] [-d BASE] [-p PORT] [-k KEY]
+#                    [-o OUT] HOST
 #   sh accept.sh after [-p PORT] [-k KEY] OUT HOST
 #
 # run copies target.sh, memload.c and the programs' runners to a directory of
@@ -56,7 +57,8 @@
 # given, in OWNER's account, the account numbered 1000 unless given, with
 # Unity's PROJECT (~OWNER/Ball unless given), Rider's SOLUTION and CLion's
 # PROJECT, each what the program opens by itself unless given, or with OWNER
-# `-` the workload's loads alone; 2 the stall, SHARE percent of its memory
+# `-` the workload's loads alone, a tmpfs of TMPFS MiB and a cycler of CYCLER
+# MiB, 2048 and 4096 unless given; 2 the stall, SHARE percent of its memory
 # files, 50 unless given, or less when BASE's volume lacks the room; 3
 # exhaustion ROUNDS times, 3 unless given; 4 the data; 5 the big lock. A
 # case passes when target.sh says PASS and, for case 1, the probes kept to
@@ -103,12 +105,13 @@ nap() { perl -MTime::HiRes=sleep -e 'sleep shift if $ARGV[0] > 0' -- "$1"; }
 [ $# -ge 1 ] || usage
 cmd=$1
 shift
-cases=1,2,3,4,5 seconds=1800 rounds=3 share=50 owner='' unity=- rider=- clion=- account=test
+cases=1,2,3,4,5 seconds=1800 loads=2048,4096 rounds=3 share=50 owner='' unity=- rider=- clion=- account=test
 pwfile='' probe='' gap=5 leave='' base=/data/trial port=22 key='' out=''
-while getopts c:w:n:s:u:U:D:L:A:R:P:F:x:d:p:k:o: o; do
+while getopts c:w:l:n:s:u:U:D:L:A:R:P:F:x:d:p:k:o: o; do
     case $o in
         c) cases=$OPTARG ;;
         w) seconds=$OPTARG ;;
+        l) loads=$OPTARG ;;
         n) rounds=$OPTARG ;;
         s) share=$OPTARG ;;
         u) owner=$OPTARG ;;
@@ -128,6 +131,7 @@ while getopts c:w:n:s:u:U:D:L:A:R:P:F:x:d:p:k:o: o; do
     esac
 done
 shift $((OPTIND - 1))
+echo "$loads" | grep -q -E '^[0-9]+,[0-9]+$' || usage
 [ -n "$key" ] || key=$(sh "$T/tools/flow/machine_key.sh") || exit 1
 RDP_PORT=3390 # the run's listener on the machine's 127.0.0.1
 SSHO="-i $key -p $port -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o LogLevel=ERROR -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
@@ -343,7 +347,7 @@ nap 10
 : > "$out/windows"
 for n in $(echo "$cases" | tr , ' '); do
     case $n in
-        1) set -- workload "$seconds" "$unity" "$rider" "$clion" ;;
+        1) set -- workload "$seconds" "$unity" "$rider" "$clion" "${loads%,*}" "${loads#*,}" ;;
         2) set -- stall "$share" ;;
         3) set -- exhaust "$rounds" ;;
         4) set -- data ;;

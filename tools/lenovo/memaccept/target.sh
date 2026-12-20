@@ -4,7 +4,7 @@
 # accept.sh copies to the machine and runs there as root, one case a call.
 #
 #   sh target.sh DIR setup OWNER
-#   sh target.sh DIR workload SECONDS UNITY RIDER CLION
+#   sh target.sh DIR workload SECONDS UNITY RIDER CLION [TMPFS CYCLER]
 #   sh target.sh DIR stall [SHARE]
 #   sh target.sh DIR exhaust ROUNDS
 #   sh target.sh DIR data
@@ -33,14 +33,14 @@
 # accept.sh adds the probes from outside.
 #
 #   workload  1: the owner's programs on headless desktops drawn on the GPU,
-#             each by its runner, for SECONDS; from the half on, 2 GiB in a
-#             tmpfs and a cycler of 4 GiB beside them. UNITY is the Unity
-#             project, RIDER and CLION a solution and a project, or `-` for
-#             what each opens by itself. Every program must last to the end,
-#             no process be killed, swap be used and the tmpfs read back whole.
-#             With no owner's account, the tmpfs and the cycler run alone for
-#             SECONDS from the start, no process may be killed and the tmpfs
-#             must read back whole.
+#             each by its runner, for SECONDS; from the half on, TMPFS MiB
+#             in a tmpfs and a cycler of CYCLER MiB beside them, 2048 and 4096
+#             unless given. UNITY is the Unity project, RIDER and CLION a
+#             solution and a project, or `-` for what each opens by itself.
+#             Every program must last to the end, no process be killed, swap
+#             be used and the tmpfs read back whole. With no owner's account,
+#             the tmpfs and the cycler run alone for SECONDS from the start, no
+#             process may be killed and the tmpfs must read back whole.
 #   stall     2: four disposable workers at oom_score_adj 500 touch a working
 #             set of 1.5 times memory, SHARE percent of it, 50 unless given,
 #             files each maps from DIR and the rest anonymous, with swap to
@@ -509,8 +509,8 @@ prompts()
 
 do_workload()
 {
-    [ $# -eq 4 ] || fail "usage: target.sh DIR workload SECONDS UNITY RIDER CLION"
-    seconds=$1 unity=$2 rider=$3 clion=$4
+    [ $# -eq 4 ] || [ $# -eq 6 ] || fail "usage: target.sh DIR workload SECONDS UNITY RIDER CLION [TMPFS CYCLER]"
+    seconds=$1 unity=$2 rider=$3 clion=$4 tmpfs_mib=${5:-2048} cycler_mib=${6:-4096}
     begin 1 workload
     w=$DIR/w
     mkdir -p "$w" && chmod 755 "$w"
@@ -561,11 +561,11 @@ do_workload()
         if [ -z "$heavy" ] && [ "$elapsed" -ge "$half" ]; then
             heavy=1
             mkdir -p "$w/tmpfs"
-            mount -t tmpfs -o size=2200m memaccept "$w/tmpfs" && mounts="$w/tmpfs $mounts"
-            "$ML" fill "$w/tmpfs/fill" 2048 11 > "$w/tmpfs.out" 2>&1
-            bg "$ML" cycle 4096 0 > "$w/cycler.out" 2>&1
+            mount -t tmpfs -o size=$((tmpfs_mib + 152))m memaccept "$w/tmpfs" && mounts="$w/tmpfs $mounts"
+            "$ML" fill "$w/tmpfs/fill" "$tmpfs_mib" 11 > "$w/tmpfs.out" 2>&1
+            bg "$ML" cycle "$cycler_mib" 0 > "$w/cycler.out" 2>&1
             cycler=$BG
-            say "case 1: from $elapsed s: 2 GiB in a tmpfs and a cycler of 4 GiB, pid $cycler"
+            say "case 1: from $elapsed s: $tmpfs_mib MiB in a tmpfs and a cycler of $cycler_mib MiB, pid $cycler"
         fi
         # A wait, which the watcher's TERM ends at once, as a sleep's would
         # not.
@@ -597,7 +597,7 @@ do_workload()
         wait "$cycler"
         cycler_rc=$?
         unkid "$cycler"
-        tmpfs_check=$("$ML" check "$w/tmpfs/fill" 2048 11 2>&1)
+        tmpfs_check=$("$ML" check "$w/tmpfs/fill" "$tmpfs_mib" 11 2>&1)
         umount "$w/tmpfs" && mounts=''
     fi
     statuses=none
@@ -772,7 +772,10 @@ do_exhaust()
         held=$(grep 'runaway: [0-9]* MiB$' "$out" | tail -n 1 | sed 's/.*runaway: //')
         kills=$(kills "$t0")
         n=$(printf '%s' "$kills" | grep -c .)
-        others=$(echo "$kills" | awk -v p="$p" 'NF && $2 != p { printf "%s%s (%s)", s, $2, $3; s = ", " }')
+        # A runaway in parts names each part's pid; a kill of a part is the
+        # runaway's.
+        family=" $p $(sed -n 's/^memload: runaway: part [0-9]*: pid \([0-9]*\)$/\1/p' "$out" | tr '\n' ' ')"
+        others=$(echo "$kills" | awk -v f="$family" 'NF && index(f, " " $2 " ") == 0 { printf "%s%s (%s)", s, $2, $3; s = ", " }')
         reason=$(echo "$kills" | head -n 1 | cut -d' ' -f4-)
         when=$(echo "$kills" | head -n 1 | awk -v t="$t0" 'NF { printf ", killed %.1f s after the round began", $1 - t }')
         r=''

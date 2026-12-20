@@ -222,6 +222,168 @@ static int cmd_file(int check, int argc, char **argv)
     return bad ? 1 : 0;
 }
 
+/* The most memory one process of a load maps, in MiB: a 32-bit process has
+ * room for about 3 GiB beside its program, so `cycle`, `hold` and `runaway`
+ * spread a larger load over processes of this size, its parts; 0 where one
+ * process maps any load. */
+#define PART_MIB  (sizeof(void *) < 8u ? 1024ul : 0ul)
+#define MOST_PART 64 /* the parts a load may be spread over */
+
+/* What the parts of a load and their controller share. */
+struct parts {
+    volatile unsigned long sweeps[MOST_PART]; /* a cycler's sweeps */
+    volatile unsigned char ready[MOST_PART];  /* the part has its memory */
+};
+
+static struct parts *part_board; /* mapped at the first part's start */
+static pid_t part_pid[MOST_PART];
+static unsigned part_count; /* the parts started */
+
+/** The parts a load of `mib` MiB is spread over: 1 when one process maps
+ * it. */
+static unsigned parts_of(unsigned long mib)
+{
+    unsigned long part = PART_MIB;
+
+    return part && mib > part ? (unsigned)((mib + part - 1u) / part) : 1u;
+}
+
+/** Fork part `i`, which runs `body(i, mib)` and exits 0; exits on a
+ * failure. The part inherits the controller's oom_score_adj and handlers. */
+static void part_start(unsigned i, unsigned long mib, void (*body)(unsigned, unsigned long))
+{
+    pid_t p;
+
+    if (!part_board) {
+        part_board = mmap(NULL, sizeof(*part_board), PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (part_board == MAP_FAILED) {
+            die("mmap");
+        }
+    }
+    p = fork();
+    if (p < 0) {
+        die("fork");
+    }
+    if (p == 0) {
+        body(i, mib);
+        _exit(0);
+    }
+    part_pid[i] = p;
+    part_count = i + 1u;
+}
+
+/** Kill every part and reap it. */
+static void parts_end(void)
+{
+    unsigned i;
+
+    for (i = 0; i < part_count; i++) {
+        kill(part_pid[i], SIGKILL);
+    }
+    while (wait(NULL) > 0 || errno == EINTR) {
+    }
+}
+
+/** When a part has ended, end the others and then the controller as the
+ * part ended, as one process holding the whole load would have ended: the
+ * kernel's kill of a part is the load's. Returns while every part runs. */
+static void parts_check(void)
+{
+    int status;
+    pid_t p = waitpid(-1, &status, WNOHANG);
+
+    if (p <= 0) {
+        return;
+    }
+    say("part: pid %ld ended, %s %d", (long)p, WIFSIGNALED(status) ? "signal" : "status",
+        WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+    parts_end();
+    if (WIFSIGNALED(status)) {
+        signal(WTERMSIG(status), SIG_DFL);
+        raise(WTERMSIG(status));
+    }
+    exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+}
+
+/** The parts that have their memory. */
+static unsigned parts_ready(void)
+{
+    unsigned i, n = 0;
+
+    for (i = 0; i < part_count; i++) {
+        n += part_board->ready[i] != 0;
+    }
+    return n;
+}
+
+/** Wait until the `n` parts have their memory or a stop comes. */
+static void parts_wait(unsigned n)
+{
+    while (parts_ready() < n && !stop) {
+        usleep(100000);
+        parts_check();
+    }
+}
+
+/** Part `i` of a cycler: fill `mib` MiB and sweep it until a stop, keeping
+ * its sweeps on the board. */
+static void cycle_part(unsigned i, unsigned long mib)
+{
+    unsigned long pages = mib * (MIB / PAGE), j, sweeps = 0;
+    unsigned char *p = anon(mib);
+
+    fill_pages(p, pages, i);
+    part_board->ready[i] = 1;
+    while (!stop) {
+        for (j = 0; j < pages && !stop; j++) {
+            ((volatile uint64_t *)(p + j * PAGE))[sweeps % WORDS] += 1u;
+        }
+        sweeps += !stop;
+        part_board->sweeps[i] = sweeps;
+    }
+}
+
+/** The sweeps of a cycler in parts: its slowest part's. */
+static unsigned long parts_sweeps(void)
+{
+    unsigned long least = (unsigned long)-1;
+    unsigned i;
+
+    for (i = 0; i < part_count; i++) {
+        if (part_board->sweeps[i] < least) {
+            least = part_board->sweeps[i];
+        }
+    }
+    return part_count ? least : 0ul;
+}
+
+/** `cycle` of `mib` MiB in `n` parts, which sweep at once, each its own
+ * memory in order: an LRU sees one cycle through them all. */
+static int cycle_parts(unsigned long mib, unsigned n)
+{
+    unsigned i;
+    time_t last;
+
+    for (i = 0; i < n; i++) {
+        part_start(i, i + 1u < n ? PART_MIB : mib - (n - 1u) * PART_MIB, cycle_part);
+    }
+    parts_wait(n);
+    say("cycle: ready: %lu MiB in %u parts", mib, n);
+    last = time(NULL);
+    while (!stop) {
+        usleep(100000);
+        parts_check();
+        if (time(NULL) - last >= 5) {
+            say("cycle: sweeps %lu", parts_sweeps());
+            last = time(NULL);
+        }
+    }
+    parts_end();
+    say("cycle: result: %lu sweeps of %lu MiB", parts_sweeps(), mib);
+    return 0;
+}
+
 /* cycle MIB ADJ: hold MIB and write a word of each page in turn, sweep after
  * sweep, until a signal; the order that defeats an LRU. */
 static int cmd_cycle(int argc, char **argv)
@@ -236,6 +398,9 @@ static int cmd_cycle(int argc, char **argv)
     set_adj(argv[3]);
     catch_stop();
     mib = strtoul(argv[2], NULL, 10);
+    if (parts_of(mib) > 1u) {
+        return cycle_parts(mib, parts_of(mib));
+    }
     pages = mib * (MIB / PAGE);
     p = anon(mib);
     fill_pages(p, pages, 0);
@@ -255,6 +420,38 @@ static int cmd_cycle(int argc, char **argv)
     return 0;
 }
 
+/** Part `i` of a holder: fill `mib` MiB and hold it until a stop. */
+static void hold_part(unsigned i, unsigned long mib)
+{
+    unsigned char *p = anon(mib);
+
+    fill_pages(p, mib * (MIB / PAGE), 7);
+    part_board->ready[i] = 1;
+    while (!stop) {
+        sleep(1);
+    }
+}
+
+/** `hold` of `mib` MiB in `n` parts. */
+static int hold_parts(unsigned long mib, unsigned n)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        part_start(i, i + 1u < n ? PART_MIB : mib - (n - 1u) * PART_MIB, hold_part);
+    }
+    parts_wait(n);
+    if (!stop) {
+        say("hold: ready: %lu MiB in %u parts", mib, n);
+    }
+    while (!stop) {
+        usleep(100000);
+        parts_check();
+    }
+    parts_end();
+    return 0;
+}
+
 /* hold MIB ADJ: hold MIB of random pages until a signal, to push others'
  * pages out. */
 static int cmd_hold(int argc, char **argv)
@@ -268,6 +465,9 @@ static int cmd_hold(int argc, char **argv)
     set_adj(argv[3]);
     catch_stop();
     mib = strtoul(argv[2], NULL, 10);
+    if (parts_of(mib) > 1u) {
+        return hold_parts(mib, parts_of(mib));
+    }
     p = anon(mib);
     fill_pages(p, mib * (MIB / PAGE), 7);
     say("hold: ready: %lu MiB", mib);
@@ -277,17 +477,13 @@ static int cmd_hold(int argc, char **argv)
     return 0;
 }
 
-/* runaway ADJ: take 16 MiB more of random pages, again and again, until the
- * kernel ends it, saying every 256 MiB how much it holds. */
-static int cmd_runaway(int argc, char **argv)
+/** Take 16 MiB more of random pages at a time, from `held` MiB to `limit`
+ * MiB, or with `limit` 0 for ever, saying every 256 MiB how much the runaway
+ * holds; a refused map is tried again a second later. Returns at `limit` or
+ * a stop. */
+static void runaway_take(unsigned long held, unsigned long limit)
 {
-    unsigned long held = 0;
-
-    if (argc != 3) {
-        return 2;
-    }
-    set_adj(argv[2]);
-    for (;;) {
+    while ((!limit || held < limit) && !stop) {
         unsigned char *p =
             mmap(NULL, 16u * MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
@@ -303,6 +499,51 @@ static int cmd_runaway(int argc, char **argv)
             say("runaway: %lu MiB", held);
         }
     }
+}
+
+/** Part `i` of a runaway in parts: take the runaway's MiB from `i` parts to
+ * `i` + 1, then hold them until a stop. */
+static void runaway_part(unsigned i, unsigned long mib)
+{
+    runaway_take(i * mib, (i + 1u) * mib);
+    part_board->ready[i] = 1;
+    while (!stop) {
+        sleep(1);
+    }
+}
+
+/* runaway ADJ: take 16 MiB more of random pages, again and again, until the
+ * kernel ends it, saying every 256 MiB how much it holds. Where one process
+ * cannot map all memory and swap, the runaway is a controller whose parts
+ * grow one after another, each to PART_MIB, and each named in a line
+ * `runaway: part N: pid P`; the kernel's kill of one ends them all, and the
+ * controller as the part ended. */
+static int cmd_runaway(int argc, char **argv)
+{
+    unsigned i = 0;
+
+    if (argc != 3) {
+        return 2;
+    }
+    set_adj(argv[2]);
+    if (!PART_MIB) {
+        runaway_take(0, 0);
+        return 1;
+    }
+    catch_stop();
+    while (!stop) {
+        if (i < MOST_PART && (i == 0 || part_board->ready[i - 1u])) {
+            part_start(i, PART_MIB, runaway_part);
+            say("runaway: part %u: pid %ld", i, (long)part_pid[i]);
+            i++;
+        }
+        usleep(100000);
+        parts_check();
+    }
+    parts_end();
+    signal(SIGTERM, SIG_DFL);
+    raise(SIGTERM);
+    return 1;
 }
 
 /* What the workers of a load and their controller share. */
