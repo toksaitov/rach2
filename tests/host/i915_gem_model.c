@@ -664,6 +664,28 @@ void sched_give_way(void)
     give_ways++;
 }
 
+/* The big lock's give-ways of a shrinker's walk (`bkl_mem_break`), what
+ * another thread does in each, if anything, and how long a row says the
+ * big lock has been held (`bkl_hold_us`). */
+static int bkl_breaks;
+static void (*bkl_break_hook)(void);
+static uint32_t model_hold_us;
+
+/** A give-way of the big lock: counted, and the row's other thread run. */
+void bkl_mem_break(void)
+{
+    bkl_breaks++;
+    if (bkl_break_hook) {
+        bkl_break_hook();
+    }
+}
+
+/** The hold of the big lock the row sets. */
+uint32_t bkl_hold_us(void)
+{
+    return model_hold_us;
+}
+
 int pin_frames(struct mm *mm, const uintptr_t *frames, uint32_t count,
                const struct pin_holder *holder, struct pin **out)
 {

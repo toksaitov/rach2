@@ -69,11 +69,51 @@ static int purgeable(const struct drm_i915_gem_object *obj)
     return obj->pages_pin_count == bound;
 }
 
+/**
+ * Give way in the shrinker's walk between two objects, `*at` the next it
+ * would look at, held: the walk is parked there and `*at` put, the GEM lock
+ * let go, with `gem.no_yield` as it was before the walk, the big lock given
+ * to the threads that wait for it (`bkl_mem_break`), and the GEM lock tried
+ * again, as Linux's shrinker holds no lock across its batches and calls
+ * cond_resched between them (mm/shrinker.c). The put comes under the GEM
+ * lock, so that an object whose last reference it was is freed at once,
+ * and the walk's cursor moves past it (`drm_gem_object_park`). 1 with the
+ * lock back and `*at` the object the walk goes on at, held, or NULL past
+ * the last; 0, with `lap->lost` set and the walk parked where it stopped,
+ * when another thread took the lock meanwhile.
+ */
+static int shrink_give_way(struct drm_i915_private *i915, struct i915_shrink_lap *lap,
+                           struct drm_gem_object **at)
+{
+    int first;
+
+    drm_gem_object_park(&i915->drm, *at);
+    drm_gem_object_put(*at);
+    *at = 0;
+    i915->gem.no_yield = lap->no_yield;
+    i915_gem_unlock_atomic(i915, 1);
+    bkl_mem_break();
+    if (!mutex_trylock(&i915->gem.lock)) {
+        lap->lost = 1;
+        return 0;
+    }
+    i915->gem.no_yield = 1;
+    lap->purged = 0;
+    *at = drm_gem_object_resume(&i915->drm, &first);
+    if (first) {
+        /* The object it was parked at went meanwhile, and was the last. */
+        drm_gem_object_put(*at);
+        *at = 0;
+    }
+    return 1;
+}
+
 /* With the GEM lock held. The walk holds the object it is at, since a
  * last put on another processor takes one off the device's list; a put of
  * the walk's that is an object's last frees it here, under the lock the
  * free takes again, and waits on nothing, since a request that has not
- * retired holds every object it uses. */
+ * retired holds every object it uses. A walk that gives way
+ * (`shrink_give_way`) does so before it looks at an object. */
 uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint32_t flags,
                               uint32_t scan, uint32_t *seen, struct i915_shrink_lap *lap)
 {
@@ -83,7 +123,7 @@ uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint
     lockdep_assert_held(&i915->gem.lock);
     base =
         lap ? drm_gem_object_resume(&i915->drm, &lap->first) : drm_gem_object_next(&i915->drm, 0);
-    for (; base; base = drm_gem_object_next(&i915->drm, base)) {
+    while (base) {
         struct drm_i915_gem_object *obj = (struct drm_i915_gem_object *)base;
 
         if (got >= want || *seen >= scan) {
@@ -93,20 +133,30 @@ uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint
             drm_gem_object_put(base);
             break;
         }
+        if (lap && lap->yield &&
+            (lap->purged >= I915_SHRINK_BATCH || bkl_hold_us() >= I915_SHRINK_SLICE_US)) {
+            if (!shrink_give_way(i915, lap, &base)) {
+                break;
+            }
+            continue;
+        }
         ++*seen;
         /* The object's lock, which MADVISE takes, only tried, as Linux's
          * shrinker tries it (gem/i915_gem_shrinker.c:216-220). */
-        if (base->funcs != &i915_gem_object_funcs || !dma_resv_trylock(base->resv)) {
-            continue;
+        if (base->funcs == &i915_gem_object_funcs && dma_resv_trylock(base->resv)) {
+            if (purgeable(obj) && (flags & (obj->vmas ? I915_SHRINK_BOUND : I915_SHRINK_UNBOUND)) &&
+                i915_gem_object_unbind_locked(obj, 0) == 0 && !obj->pages_pin_count) {
+                got += i915_gem_object_truncate(obj);
+                i915->gem.purged++;
+                if (lap) {
+                    lap->purged++;
+                }
+            }
+            dma_resv_unlock(base->resv);
         }
-        if (purgeable(obj) && (flags & (obj->vmas ? I915_SHRINK_BOUND : I915_SHRINK_UNBOUND)) &&
-            i915_gem_object_unbind_locked(obj, 0) == 0 && !obj->pages_pin_count) {
-            got += i915_gem_object_truncate(obj);
-            i915->gem.purged++;
-        }
-        dma_resv_unlock(base->resv);
+        base = drm_gem_object_next(&i915->drm, base);
     }
-    if (lap) {
+    if (lap && !lap->lost) {
         lap->end = base == 0;
         if (lap->end) {
             drm_gem_object_park(&i915->drm, 0);
@@ -135,24 +185,26 @@ uint32_t i915_gem_shrink(struct drm_i915_private *i915, uint32_t want)
  * as Linux's pool_retire makes an idle shadow purgeable for its shrinker
  * (gt/intel_gt_buffer_pool.c:107-112), then the purgeable objects purged.
  * Only background reclaim frees whole objects. Their unbinds give no way
- * (`i915_gem_object_unbind`), so the big lock stays held throughout.
+ * (`i915_gem_object_unbind`); the walk gives way between two objects once
+ * it has held the big lock a slice or purged a batch, letting the GEM lock
+ * go too (`shrink_give_way`), and ends when it cannot take that back.
  * It only tries the GEM lock, as Linux's shrinker only tries each object's
  * lock (gem/i915_gem_shrinker.c:216-220), and frees nothing while another
  * holds it; a caller that holds it already, whose allocation reclaims,
  * frees under it, its own deferred frees among them, which Linux's worker
- * would run beside it. An object whose last put comes here is freed at
- * once, with no give-way (`gem.no_yield`), so that its frames count now,
- * and the lock goes back with the list empty. A device asleep keeps its
- * bound objects. The walk looks at no more than `sc->scan` objects and
- * goes on where the last stopped, so that a long list is looked at a part
- * at a time; `sc->same` says a whole walk from the first object freed
- * nothing, which a pass at once would repeat. */
+ * would run beside it, and gives no way. An object whose last put comes
+ * here is freed at once, with no give-way (`gem.no_yield`), so that its
+ * frames count now, and the lock goes back with the list empty. A device
+ * asleep keeps its bound objects. The walk looks at no more than
+ * `sc->scan` objects and goes on where the last stopped, so that a long
+ * list is looked at a part at a time; `sc->same` says a whole walk from
+ * the first object freed nothing, which a pass at once would repeat. */
 static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
     struct i915_shrinker *sh = (struct i915_shrinker *)s;
     struct drm_i915_private *i915 = sh->i915;
     uint32_t got, want = sc->want;
-    int taken = 0, awake;
+    int taken = 0, awake, lost = 0;
     uint8_t no_yield;
 
     if (!sc->may_sleep) {
@@ -172,9 +224,11 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
     got = i915_gem_free_deferred_atomic(i915);
     got += i915_gem_pool_trim(i915, I915_POOL_IDLE);
     if (got < want) {
-        struct i915_shrink_lap lap = {0, 0};
+        struct i915_shrink_lap lap = {0, 0, 0, 0, 0, 0};
         uint32_t freed;
 
+        lap.yield = taken;
+        lap.no_yield = no_yield;
         freed = i915_gem_shrink_walk(
             i915, want - got, awake ? I915_SHRINK_BOUND | I915_SHRINK_UNBOUND : I915_SHRINK_UNBOUND,
             sc->scan, &sc->scanned, &lap);
@@ -186,12 +240,15 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
         }
         sc->same = lap.end && sh->lap_dry;
         got += freed;
+        lost = lap.lost;
     }
     if (awake) {
         i915_rpm_put(i915);
     }
-    i915->gem.no_yield = no_yield;
-    i915_gem_unlock_atomic(i915, taken);
+    if (!lost) {
+        i915->gem.no_yield = no_yield;
+        i915_gem_unlock_atomic(i915, taken);
+    }
     return got;
 }
 

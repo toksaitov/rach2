@@ -3107,18 +3107,34 @@ void i915_gem_lock_retake(struct drm_i915_private *i915, int dropped);
  */
 uint32_t i915_gem_shrink_flags(struct drm_i915_private *i915, uint32_t want, uint32_t flags);
 
+/* The longest the shrinker's walk holds the big lock, in microseconds, and
+ * the most objects it purges, before it gives way, as Linux's shrinker
+ * calls cond_resched after each batch it scans (mm/shrinker.c). */
+#define I915_SHRINK_SLICE_US 2000u
+#define I915_SHRINK_BATCH    8u
+
 /* Where a walk of `i915_gem_shrink_walk` that goes on from the last one
- * went. */
+ * went, and how it gives way. With `yield` set, for a walk whose caller
+ * took the GEM lock itself and may sleep, it gives way between two objects
+ * once it has held the big lock I915_SHRINK_SLICE_US or purged
+ * I915_SHRINK_BATCH objects since it last did: it lets the GEM lock go,
+ * with `gem.no_yield` put back to `no_yield` meanwhile, and only tries to
+ * take it back. */
 struct i915_shrink_lap {
-    int first; /* it started at the device's first object */
-    int end;   /* it reached the last */
+    int first;        /* it started at the device's first object */
+    int end;          /* it reached the last */
+    int yield;        /* it may give way */
+    int lost;         /* a give-way found the GEM lock taken, and the walk
+                         ended without it */
+    uint32_t purged;  /* objects purged since it last gave way */
+    uint8_t no_yield; /* `gem.no_yield` while the lock is let go */
 };
 
 /* `i915_gem_shrink_flags` looking at no more than `scan` objects, adding
  * those it looked at to `*seen`. With `lap` NULL it starts at the device's
  * first object; otherwise it goes on where the last such walk stopped
  * (`drm_gem_object_resume`), stops there in turn, and says in `*lap` where
- * it went. */
+ * it went, giving way as `lap` says. */
 uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint32_t flags,
                               uint32_t scan, uint32_t *seen, struct i915_shrink_lap *lap);
 
