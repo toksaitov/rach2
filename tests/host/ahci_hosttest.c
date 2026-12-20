@@ -108,6 +108,7 @@ static void (*on_command_pending)(void); /* called once with PxCI still set */
    flight until a row ends it, and what a read of PxSACT does. */
 static int (*on_queued_issue)(uint32_t slot);
 static void (*on_sact_read)(void);
+static void (*on_comreset)(void); /* port 0's COMRESET, its DET 1 */
 
 #define R_CAP  0x00
 #define R_GHC  0x04
@@ -246,7 +247,7 @@ static void model_issue(uint32_t base, uint32_t v)
  * the port is one of `empty_ports`, to DET 1 for one of `det_one_ports`, and
  * for port 0 at a steady speed (`link_steady`) to DET 3 at that speed. Port
  * 1's COMRESET is stamped in `p1_reset_at`, and port 0's are counted in
- * `p0_resets`.
+ * `p0_resets` and passed to `on_comreset`.
  */
 static void model_sctl(uint32_t base, uint32_t v)
 {
@@ -259,6 +260,9 @@ static void model_sctl(uint32_t base, uint32_t v)
             p1_reset_at = ++model_seq;
         } else {
             p0_resets++;
+            if (on_comreset) {
+                on_comreset();
+            }
         }
     } else if ((v & 0xFu) == 0u && link_comes_up && !(empty_ports & bit)) {
         reg[base + P_SSTS] = (det_one_ports & bit) ? 0x001u : 0x123u;
@@ -958,6 +962,7 @@ static void model_reset(void)
     on_command_pending = 0;
     on_queued_issue = 0;
     on_sact_read = 0;
+    on_comreset = 0;
     reset_completes = 1;
     handoff_answers = 1;
     link_comes_up = 1;
@@ -1723,10 +1728,11 @@ static unsigned ncq_bad, alone_beside;
 static uint8_t alone_ops[16];
 static unsigned alone_count;
 /* The sector of the request the device fails when it runs alone, the tag of
-   the queued command it failed whose log has not been read, or -1, and the
-   reads of PxSACT after which the queued commands end, 0 for never. */
+   the queued command it failed whose log has not been read, or -1, whether
+   the device has no such log and fails READ LOG EXT, as QEMU's does, and
+   the reads of PxSACT after which the queued commands end, 0 for never. */
 static uint32_t fail_lba;
-static int ncq_failed_tag;
+static int ncq_failed_tag, ncq_no_log;
 static unsigned sact_end_after;
 static struct block_request ncq_req[12];
 static uint8_t ncq_page[12][4096];
@@ -1786,7 +1792,7 @@ static int ncq_issue(uint32_t slot)
  * is the command's, and the status of the D2H FIS has ERR for a transfer at
  * `fail_lba`. READ LOG EXT of page 10h writes the log of the failed queued
  * command into the driver's buffer, its tag, status 0x41 and error 0x04,
- * and clears the device's error.
+ * and clears the device's error; with `ncq_no_log` it fails.
  */
 static void ncq_alone_done(void)
 {
@@ -1800,7 +1806,9 @@ static void ncq_alone_done(void)
     if ((fis[2] == ATA_READ_DMA_EXT || fis[2] == ATA_WRITE_DMA_EXT) && fis_lba(fis) == fail_lba) {
         d->recv_fis[AHCI_RFIS_STATUS] = 0x41;
     }
-    if (fis[2] == ATA_READ_LOG_EXT && fis[4] == ATA_LOG_NCQ && ncq_failed_tag >= 0) {
+    if (fis[2] == ATA_READ_LOG_EXT && ncq_no_log) {
+        d->recv_fis[AHCI_RFIS_STATUS] = 0x41;
+    } else if (fis[2] == ATA_READ_LOG_EXT && fis[4] == ATA_LOG_NCQ && ncq_failed_tag >= 0) {
         d->logbuf[0] = (uint8_t)ncq_failed_tag;
         d->logbuf[2] = 0x41;
         d->logbuf[3] = 0x04;
@@ -1829,6 +1837,26 @@ static void model_ncq_fail(int tag)
     reg[P0 + P_TFD] = 0x41;
     reg[P0 + P_IS] |= AHCI_PxIS_TFES;
     reg[R_IS] |= 1u;
+}
+
+/** Fail the queued command of `tag` as QEMU does: the others stay in flight,
+ *  every bit stays in PxSACT, the task file has ERR, and PxIS.TFES is set;
+ *  the device keeps no log of it. */
+static void model_qemu_fail(int tag)
+{
+    ncq_no_log = 1;
+    ncq_held &= ~(1u << tag);
+    reg[P0 + P_TFD] = 0x41;
+    reg[P0 + P_IS] |= AHCI_PxIS_TFES;
+    reg[R_IS] |= 1u;
+}
+
+/** A COMRESET: the device drops every queued command, as QEMU's port reset
+ *  ends each, and posts its signature. */
+static void ncq_comreset(void)
+{
+    ncq_held = 0;
+    reg[P0 + P_TFD] = 0x50;
 }
 
 /** A read of PxSACT: the queued commands end at the `sact_end_after`th. */
@@ -1883,12 +1911,14 @@ static struct ahci_disk *ncq_port(void)
     on_queued_issue = ncq_issue;
     on_command_issued = ncq_alone_done;
     on_sact_read = ncq_sact_read;
+    on_comreset = ncq_comreset;
     immediate_interrupt = 1;
     ncq_held = 0;
     ncq_bad = alone_beside = alone_count = 0;
     queued_most = queued_errors = 0;
     fail_lba = 0xFFFFFFFFu;
     ncq_failed_tag = -1;
+    ncq_no_log = 0;
     logged_tag = -1;
     sact_end_after = 0;
     drains = 0;
@@ -2099,14 +2129,15 @@ static void ncq_flush_rows(void)
 }
 
 /**
- * Check a queued command the device fails: the port's recovery reads the
- * device's error log, which names the tag, and every request in flight runs
- * again alone, oldest first, where the one the device failed ends with EIO
- * and the rest end well; then the disk queues again.
+ * Check a queued command the device fails once: the port's recovery reads
+ * the device's error log, which names the tag, whose request ends with EIO
+ * and never runs again, while the other requests in flight run again alone,
+ * oldest first, and end well; then the disk queues again.
  */
 static void ncq_error_rows(void)
 {
     struct ahci_disk *d = ncq_port();
+    unsigned resets = p0_resets;
     int i;
 
     CHECK("the error row starts a port", d != 0);
@@ -2116,24 +2147,59 @@ static void ncq_error_rows(void)
     for (i = 0; i < 4; i++) {
         (void)ncq_submit(i, 100u * (uint32_t)(i + 1), 0, 0);
     }
-    fail_lba = 200;
     model_ncq_fail(1);
     ahci_handler(0);
-    CHECK("the failure reads the device's error log, which names the tag",
+    CHECK("the failure reads the device's error log, and the tag it names ends with EIO",
           queued_errors == 1 && logged_tag == 1 && ncq_failed_tag == -1 && alone_count >= 1 &&
-              alone_ops[0] == ATA_READ_LOG_EXT && completed == 0);
-    CHECK("and the requests in flight run again alone, oldest first",
+              alone_ops[0] == ATA_READ_LOG_EXT && completed == 1 && ncq_answered(1, -EIO));
+    CHECK("and the other requests in flight run again alone, oldest first",
           d->active == &ncq_req[0] && alone_count == 2 && alone_ops[1] == ATA_READ_DMA_EXT &&
-              d->alone == 3 && d->sactive == 0 && reg[P0 + P_SACT] == 0);
-    for (i = 0; i < 4; i++) {
+              d->alone == 2 && d->sactive == 0 && reg[P0 + P_SACT] == 0 && p0_resets == resets);
+    for (i = 0; i < 3; i++) {
         ahci_handler(0);
     }
-    CHECK("the one the device failed ends with EIO and the rest end well",
-          ncq_answered(0, 0) && ncq_answered(1, -EIO) && ncq_answered(2, 0) && ncq_answered(3, 0) &&
-              completed == 4 && d->alone == 0 && !d->active);
+    CHECK("they end well, and the failed one never ran again",
+          ncq_answered(0, 0) && ncq_answered(2, 0) && ncq_answered(3, 0) && completed == 4 &&
+              alone_count == 4 && d->alone == 0 && !d->active);
     (void)ncq_submit(4, 500, 0, 0);
     CHECK("the next read goes queued again",
           ncq_held == 0x1u && d->sactive == 0x1u && alone_beside == 0 && ncq_bad == 0);
+}
+
+/**
+ * Check a queued command failed by a device with no error log, as QEMU's,
+ * which goes on with the other queued commands: the port is reset, which
+ * ends them, every request in flight ends with EIO, none runs again, and
+ * the disk queues again.
+ */
+static void ncq_nolog_rows(void)
+{
+    struct ahci_disk *d = ncq_port();
+    unsigned resets = p0_resets;
+    int i;
+
+    CHECK("the no-log row starts a port", d != 0);
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        (void)ncq_submit(i, 100u * (uint32_t)(i + 1), 1, BLOCK_REQ_NOFLUSH);
+    }
+    model_ncq_end(0x1u);
+    model_qemu_fail(2);
+    ahci_warnings = 0;
+    ahci_handler(0);
+    CHECK("a tag that ended before the failure ends well",
+          ncq_answered(0, 0) && queued_errors == 1 && alone_ops[0] == ATA_READ_LOG_EXT);
+    CHECK("the failure with no log resets the port, which ends the queued commands",
+          p0_resets == resets + 1 && ncq_held == 0 && d->sactive == 0 && ahci_warnings == 2 &&
+              (reg[P0 + P_CMD] & CMD_ST));
+    CHECK("and every request in flight ends with EIO, none run again",
+          ncq_answered(1, -EIO) && ncq_answered(2, -EIO) && ncq_answered(3, -EIO) &&
+              completed == 4 && alone_count == 1 && d->alone == 0 && !d->active && !d->queue_head);
+    (void)ncq_submit(4, 500, 0, 0);
+    CHECK("the next read goes queued again, and only the log's read ran beside queued ones",
+          ncq_held == 0x1u && d->sactive == 0x1u && alone_beside == 1 && ncq_bad == 0);
 }
 
 /**
@@ -2176,6 +2242,7 @@ static void ncq_rows(void)
     ncq_order_rows();
     ncq_flush_rows();
     ncq_error_rows();
+    ncq_nolog_rows();
     ncq_drain_rows();
 }
 

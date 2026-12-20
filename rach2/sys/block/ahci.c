@@ -1888,24 +1888,101 @@ static void ahci_finish_queued(struct ahci_disk *d, uint32_t sact)
 }
 
 /**
+ * Reset `d`'s link at run time, so that the device holds no command: with
+ * the command engine stopped, COMRESET for 2 ms, then wait for the link
+ * (SStatus DET 3) and the device's signature (PxTFD with BSY and DRQ
+ * clear), clear the errors the reset left and start the engine. This is
+ * the hard reset libata's error handler gives a link whose error it cannot
+ * pin on one command (`ata_eh_reset`, drivers/ata/libata-eh.c). QEMU runs
+ * each queued command apart and goes on with the others when one fails;
+ * stopping the engine does not end them, and only this reset does, waiting
+ * for each (`ahci_reset_port`, hw/ide/ahci.c). Returns 0, or -1 when the
+ * link or the device has not come back within five seconds, which leaves
+ * the engine stopped, so that every later request waits out its deadline.
+ * Under the port's lock with interrupts off; every wait is bounded.
+ */
+static int ahci_port_reset(struct ahci_disk *d)
+{
+    uint32_t cmd_off = ahci_port_off(d->port, AHCI_PxCMD);
+    uint32_t sctl_off = ahci_port_off(d->port, AHCI_PxSCTL);
+    uint32_t sctl, spin;
+
+    ahci_write32(cmd_off, ahci_read32(cmd_off) & ~AHCI_PxCMD_ST);
+    if (ahci_wait_clear(cmd_off, AHCI_PxCMD_CR) != 0) {
+        k_panic("ahci: recovery: command engine did not stop; DMA buffer still owned");
+    }
+    sctl = ahci_read32(sctl_off) & ~AHCI_SCTL_DET_MASK;
+    ahci_write32(sctl_off, sctl | AHCI_SCTL_DET_INIT);
+    /* COMRESET is held for at least a millisecond. */
+    for (spin = 0; spin < 200u; spin++) {
+        ahci_poll_step();
+    }
+    ahci_write32(sctl_off, sctl | AHCI_SCTL_DET_NONE);
+    for (spin = AHCI_CMD_STEPS_MASKED; spin > 0; spin--) {
+        if ((ahci_read32(ahci_port_off(d->port, AHCI_PxSSTS)) & AHCI_DET_MASK) ==
+                AHCI_DET_PRESENT &&
+            !(ahci_read32(ahci_port_off(d->port, AHCI_PxTFD)) &
+              (AHCI_PxTFD_BSY | AHCI_PxTFD_DRQ))) {
+            break;
+        }
+        ahci_poll_step();
+    }
+    ahci_write32(ahci_port_off(d->port, AHCI_PxSERR), 0xFFFFFFFFu);
+    ahci_write32(ahci_port_off(d->port, AHCI_PxIS), 0xFFFFFFFFu);
+    if (spin == 0) {
+        return -1;
+    }
+    ahci_write32(cmd_off, ahci_read32(cmd_off) | AHCI_PxCMD_ST);
+    return 0;
+}
+
+/**
+ * End every queued command of `d` with `EIO` after a failure that `why`
+ * says the device's log does not pin on one of them, `is` the port's
+ * interrupt status: the port is reset first, so that none of them is
+ * still in flight when its request and its buffer are given back. Under
+ * the port's lock with interrupts off.
+ */
+static void ahci_queued_reset(struct ahci_disk *d, uint32_t is, const char *why)
+{
+    int rc = ahci_port_reset(d), n = 0;
+    uint32_t t;
+
+    for (t = 0; t < AHCI_TAGS; t++) {
+        if (d->sactive & (1u << t)) {
+            struct block_request *r = d->tag_req[t];
+
+            d->tag_req[t] = 0;
+            block_request_complete(r, d->tag_generation[t], -EIO);
+            n++;
+        }
+    }
+    d->sactive = 0;
+    klog(KLOG_WARN, "ahci", "port %d: queued commands failed: status 0x%X, %s; %s, and %d failed",
+         d->port, is, why, rc == 0 ? "the port was reset" : "the port did not come back", n);
+}
+
+/**
  * Recover `d` from a fatal error with queued commands in flight, `is` its
  * port's interrupt status, once the tags that ended well are completed.
- * The port is stopped and started, which drops every command it holds
- * (`ahci_io_error`). A device error leaves the device refusing commands
- * until its queued-command error log is read, as libata reads log page 10h
- * "to obtain NCQ error details and clear error condition"
+ * The port is stopped and started (`ahci_io_error`). A device that fails a
+ * queued command aborts the others and refuses commands until its
+ * queued-command error log is read, as libata reads log page 10h "to
+ * obtain NCQ error details and clear error condition"
  * (`ata_eh_read_log_10h`, drivers/ata/libata-sata.c:1468-1521), so READ LOG
- * EXT reads it here by polling, and the failed tag, its status and its
- * error are logged. Every request still in flight then goes back to the
- * head of the queue and runs alone, one command at a time, so that each is
- * judged by its own answer: the one the device failed ends with `EIO` and
- * the rest end well, as libata's error handler retries the commands the
- * log does not blame. Under the port's lock, from the interrupt or from a
+ * EXT reads it here by polling. When the log names a tag in flight, that
+ * tag's request ends with `EIO`, as a command that runs alone and fails
+ * does, and the others go back to the head of the queue and run alone, one
+ * command at a time, each judged by its own answer. Otherwise, a host error
+ * or a device with no log, nothing says which command failed or that the
+ * others have ended, so the port is reset (`ahci_port_reset`) and every
+ * command in flight ends with `EIO`: a write the device failed is never
+ * answered as written. Under the port's lock, from the interrupt or from a
  * polled caller's drain, with interrupts off.
  */
 static void ahci_queued_failed(struct ahci_disk *d, uint32_t is)
 {
-    uint32_t left = d->sactive, n = 0, t;
+    uint32_t left = d->sactive, n = 0, t, tag = AHCI_TAGS;
     int rc = -1;
 
     (void)ahci_io_error(d);
@@ -1914,6 +1991,16 @@ static void ahci_queued_failed(struct ahci_disk *d, uint32_t is)
         rc = ahci_command_claimed(d, ATA_READ_LOG_EXT, ATA_LOG_NCQ, 1, d->logbuf, BLOCK_SECTOR_SIZE,
                                   0, AHCI_CMD_STEPS_MASKED);
     }
+    if (rc == 0 && !(d->logbuf[0] & ATA_LOG_NCQ_NQ)) {
+        tag = d->logbuf[0] & 0x1Fu;
+    }
+    if (tag >= AHCI_TAGS || !(left & (1u << tag))) {
+        ahci_queued_reset(d, is, rc == 0 ? "the log names no command in flight" : "no log");
+        return;
+    }
+    block_request_complete(d->tag_req[tag], d->tag_generation[tag], -EIO);
+    d->tag_req[tag] = 0;
+    left &= ~(1u << tag);
     for (t = AHCI_TAGS; t-- > 0;) {
         struct block_request *r = d->tag_req[t];
 
@@ -1930,17 +2017,10 @@ static void ahci_queued_failed(struct ahci_disk *d, uint32_t is)
     }
     d->sactive = 0;
     d->alone += n;
-    if (rc == 0 && !(d->logbuf[0] & ATA_LOG_NCQ_NQ)) {
-        klog(KLOG_WARN, "ahci",
-             "port %d: a queued command failed: tag %d, status 0x%X, error 0x%X; "
-             "%d commands run again alone",
-             d->port, (int)(d->logbuf[0] & 0x1Fu), (unsigned)d->logbuf[2], (unsigned)d->logbuf[3],
-             (int)n);
-    } else {
-        klog(KLOG_WARN, "ahci",
-             "port %d: queued commands failed: status 0x%X, %s; %d commands run again alone",
-             d->port, is, rc == 0 ? "the log blames none" : "no log", (int)n);
-    }
+    klog(KLOG_WARN, "ahci",
+         "port %d: a queued command failed: tag %d, status 0x%X, error 0x%X; "
+         "%d commands run again alone",
+         d->port, (int)tag, (unsigned)d->logbuf[2], (unsigned)d->logbuf[3], (int)n);
 }
 
 /**
@@ -2058,9 +2138,9 @@ static void ahci_start_next(struct ahci_disk *d)
  * until a tag leaves PxSACT or a fatal error shows, clear the status seen
  * and complete the tags that ended, as the interrupt does, until none is
  * left. A fatal error is answered as the interrupt answers it
- * (`ahci_queued_failed`), which puts the requests still in flight back on
- * the queue; commands that have not all ended within five seconds fail
- * with `-EIO` after the port's recovery (`ahci_queued_lost`).
+ * (`ahci_queued_failed`), which ends the requests in flight or puts them
+ * back on the queue; commands that have not all ended within five seconds
+ * fail with `-EIO` after the port's recovery (`ahci_queued_lost`).
  */
 static void ahci_drain_queued(struct ahci_disk *d)
 {
