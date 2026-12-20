@@ -116,4 +116,4 @@ The runs were on 20 December from 21:43 to 23:52 (UTC+6), two guests at once fro
 * Case 2 kills nothing in this guest, as before.
 * Case 1 stops user space for up to 11 s with over 280 MiB free and no hold of the big lock over 0.61 s, which no record here explains.
 
-The records are in /var/tmp/6676 on the testing host: each run's directory under its tag, with the runner's output (`TAG.out`, as accept.sh writes it), the console (`TAG.serial`), the WireGuard ping (`TAG.wgping`), the snapshots of run 2 at 89b1f424d (`c3-2.watch`), and for U23 the probes (`TAG.ssh`), the heartbeat (`TAG.beat`) and the summary (`TAG.sum`); the kernels and their debug files are in `kernel-*`.
+The records are in /var/tmp/6676 on the testing host: each run's directory under its tag, with the runner's output (`TAG.out`, as accept.sh writes it), the console (`TAG.serial`), the WireGuard ping (`TAG.wgping`), the snapshots of run 2 at 89b1f424d (`c3-2.watch`), and for U23 the probes (`TAG.ssh`), the heartbeat (`TAG.beat`) and the summary (`TAG.sum`); the head's and d367c07a7's kernels and their debug files are in `kernel-c342dc620` and `kernel-d367c07a7`; 89b1f424d's was not kept.
