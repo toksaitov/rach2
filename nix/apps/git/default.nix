@@ -7,6 +7,7 @@
   rach2.apps.git = {
     package = config.rach2.gnu.program "git" "/usr/bin/git";
     program = "bin/git";
+    pages = [ ../../../man/man1/git.1 ];
     desktop = null;
   };
 }

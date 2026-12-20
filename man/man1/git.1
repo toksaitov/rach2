@@ -1,0 +1,105 @@
+.Dd December 20, 2026
+.Dt GIT 1
+.Os
+.Sh NAME
+.Nm git
+.Nd Git, which keeps the history of a tree of files and exchanges it with other copies
+.Sh SYNOPSIS
+.Nm
+.Op Fl C Ar path
+.Op Fl c Ar name Ns = Ns Ar value
+.Ar command
+.Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+is Git, a version control system: it records the history of a tree of
+files in a repository, and fetches and pushes that history between copies
+of the repository over SSH, HTTPS or the local file system.
+.Ql git help
+lists its common commands, and
+.Ql git help Ar command
+shows Git's own page of one.
+.Pp
+The GNU root has
+.Nm
+on both architectures: Git 2.55.0, built with curl for the HTTP
+transports, OpenSSL, zlib, Perl, and PCRE2 for
+.Ql git grep -P ,
+and without Tcl/Tk, gettext, Python or expat, so there is no gitk, no
+git gui, no translation of its messages and no push over WebDAV.
+Git's own pages, from Git's prebuilt tarball of the same version, are in
+the root, and on the GNU system
+.Ql man git
+shows Git's own page in place of this one.
+.Pp
+On the installed system, which NixOS builds and which has no Git of its
+own,
+.Nm
+runs the GNU root's own program from the root's partition, mounted read
+only at
+.Pa /run/rach2-gnu ,
+in a sandbox of
+.Xr bwrap 1
+that gives it the system's directories, the user's files and the network
+among them;
+.Pa nix/apps/gnu/Readme.md
+of the source tree says how.
+It is the build that the root's
+.Xr gh 1
+and
+.Xr git-lfs 1
+run with, and it finds them by their paths in the root:
+.Ql gh auth login
+and
+.Ql gh auth setup-git
+write
+.Ql /usr/bin/gh auth git-credential
+in
+.Pa ~/.gitconfig
+as Git's credential helper, and
+.Ql git lfs
+runs the root's Git LFS.
+What
+.Nm
+starts is the root's too: the hooks, the aliases that begin with
+.Ql \&! ,
+SSH and the editor, with the root's
+.Pa /etc/gitconfig .
+.Pp
+There
+.Nm
+starts in the directory it was started from, in which its arguments name
+their files, unless that directory is under
+.Pa /etc
+or under a directory of the root's own, such as
+.Pa /usr ,
+.Pa /opt
+or
+.Pa /var ,
+where the sandbox has the root's files in place of the system's; then it
+starts in the home and says so on standard error.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /run/rach2-gnu
+the GNU root, as the installed system sees it
+.It Pa /usr/bin/git
+the program, in the root
+.It Pa /etc/gitconfig
+the root's settings for every user
+.It Pa ~/.gitconfig
+the user's settings, the credential helper among them
+.El
+.Sh EXAMPLES
+To clone a private repository from GitHub over HTTPS with the sign-in of
+.Xr gh 1 :
+.Bd -literal -offset indent
+$ gh auth login
+$ gh auth setup-git
+$ git clone https://github.com/OWNER/REPOSITORY.git
+.Ed
+.Sh SEE ALSO
+.Xr bwrap 1 ,
+.Xr gh 1 ,
+.Xr git-lfs 1
+.Pp
+.Lk https://git-scm.com/docs "Git's reference manual"

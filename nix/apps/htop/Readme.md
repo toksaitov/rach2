@@ -1,6 +1,6 @@
 # htop
 
-The module installs htop 3.5.3 of the pinned nixpkgs, the version of the GNU root's htop, so that it reads the settings that htop saved on the GNU root, `~/.config/htop/htoprc`, as they are.
+The module installs htop 3.5.3 of the pinned nixpkgs, the version of the GNU root's htop, so that it reads the settings that htop saved on the GNU root, `~/.config/htop/htoprc`, as they are. Its page is [htop(1)](../../../man/man1/htop.1).
 
 ## Use
 

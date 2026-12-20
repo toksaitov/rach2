@@ -5,6 +5,7 @@
   rach2.apps.htop = {
     package = pkgs.htop;
     program = "bin/htop";
+    pages = [ ../../../man/man1/htop.1 ];
     desktop = {
       desktopName = "Htop";
       genericName = "Process Viewer";

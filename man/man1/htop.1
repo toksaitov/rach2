@@ -1,0 +1,106 @@
+.Dd December 20, 2026
+.Dt HTOP 1
+.Os
+.Sh NAME
+.Nm htop
+.Nd show the processes and what each uses of the processors and memory
+.Sh SYNOPSIS
+.Nm
+.Op Fl Ct
+.Op Fl d Ar delay
+.Op Fl p Ar pid Ns Op , Ns Ar pid ...
+.Op Fl s Ar column
+.Op Fl u Ar user
+.Sh DESCRIPTION
+.Nm
+is htop, an interactive process viewer for the terminal.
+Meters at the top show, by default, the use of each processor, of memory
+and of swap, the number of tasks, the load average and the uptime, and
+the list below them shows the processes, each with its owner, priority,
+memory, state and time on the processors, as they run.
+.Pp
+The arrow keys and the pointer move through the list, and the function
+keys, named on the bottom line, act on the process under the cursor or
+on those tagged with the space bar:
+.Bl -tag -width Ds
+.It Ic F1
+the help, with every key
+.It Ic F2
+the setup of the meters, the columns and the colors
+.It Ic F3 , F4
+search the list for a name, or show only the processes that match
+.It Ic F5
+show the processes as a tree of parents and children
+.It Ic F6
+choose the column the list is sorted by
+.It Ic F7 , F8
+raise or lower the priority
+.It Ic F9
+send a signal, chosen from a list
+.It Ic F10
+quit
+.El
+.Pp
+The GNU root has
+.Nm
+on both architectures: htop 3.5.3, built with ncurses' wide-character
+library and without sensors, capabilities, delay accounting, hwloc or
+libunwind, for none of which the root has the library.
+On the GNU system
+.Ql man htop
+shows htop's own page in place of this one.
+.Pp
+On the installed system, which NixOS builds,
+.Nm
+is the pinned nixpkgs' htop 3.5.3, the version of the GNU root's, so that
+it reads the settings that htop saved on the GNU root as they are.
+It runs as a program of the system, from the menu entry
+.Dq Htop
+under System, which opens it in a terminal, or from a terminal.
+It does not run from the root in the sandbox of
+.Xr bwrap 1
+that the root's other programs run in, since in that sandbox's user
+namespace every account but the user's own shows as nobody, and the
+root's htop showed root's processes and every other account's as
+nobody's.
+.Ss Options
+.Bl -tag -width Ds
+.It Fl C
+use no colors
+.It Fl d Ar delay
+update the screen every
+.Ar delay
+tenths of a second
+.It Fl p Ar pid Ns Op , Ns Ar pid ...
+show only the processes named
+.It Fl s Ar column
+sort by
+.Ar column ;
+.Ql htop --sort-key help
+lists the names
+.It Fl t
+show the tree of processes
+.It Fl u Ar user
+show only the processes of
+.Ar user
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.config/htop/htoprc
+the settings: the meters, the columns, the sort order and the colors,
+which
+.Nm
+saves when they change
+.It Pa /proc
+what
+.Nm
+reads of each process and of the machine
+.El
+.Sh SEE ALSO
+.Xr kill 1 ,
+.Xr nice 1 ,
+.Xr ps 1 ,
+.Xr top 1 ,
+.Xr proc 5
+.Pp
+.Lk https://htop.dev "htop's site"

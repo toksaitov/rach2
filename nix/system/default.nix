@@ -22,7 +22,9 @@ let
       ../../man/man1/claude-desktop.1
       ../../man/man1/clion.1
       ../../man/man1/code.1
+      ../../man/man1/git.1
       ../../man/man1/glmark2-wayland.1
+      ../../man/man1/htop.1
       ../../man/man1/idea.1
       ../../man/man1/libreoffice.1
       ../../man/man1/obs.1

@@ -1,6 +1,6 @@
 # Git
 
-The module gives the installed system Git, which it otherwise lacks: the GNU root's own `git`, run from that root by [the GNU root's launcher](../gnu), the build that the root's GitHub CLI (`gh`) and Git LFS (`git-lfs`) run with and call.
+The module gives the installed system Git, which it otherwise lacks: the GNU root's own `git`, run from that root by [the GNU root's launcher](../gnu), the build that the root's GitHub CLI (`gh`) and Git LFS (`git-lfs`) run with and call. Its page is [git(1)](../../../man/man1/git.1).
 
 ## Use
 
