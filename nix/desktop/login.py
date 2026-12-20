@@ -111,11 +111,11 @@ def hold_account(name, password):
     manager has started, and keeps the account until the session ends; its
     stop delay, UserStopDelaySec, then keeps the manager for the desktop
     session that follows. The manager's own session, of class manager, keeps
-    an account only when logind tracks the account anew for it. An account
-    that logind still tracks in its stop delay, as for 10 s after `loginctl
-    terminate-user`, would be dropped with that session when the delay ends,
-    and logind would never answer the manager's PAM start, which then holds
-    user@UID.service until its start times out.
+    an account only when logind tracks the account anew for it. logind drops
+    an account that it still tracks in its stop delay, as for 10 s after
+    `loginctl terminate-user`, as soon as that session comes, and never
+    answers the manager's PAM start, which then holds user@UID.service until
+    its start times out.
     """
     held = pam.PamAuthenticator()
     if not held.authenticate(name, password, service=HOLD, call_end=False,
