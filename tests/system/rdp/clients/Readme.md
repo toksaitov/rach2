@@ -4,7 +4,7 @@
 
 ## Running
 
-`tests/run installed-rdp` runs the six cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
+`tests/run installed-rdp` runs the seven cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
 
 ```sh
 make ARCH=x86_64 nix-rdp-check NIX_CASES=memory
@@ -44,6 +44,17 @@ The case `idle`, whose checks are in `idle.py`, uses the disk of `xfce.nix` too.
 * The remote desktop's output is switched off with `wlopm` and removed with `wlr-randr`, and the connections to its compositor are shut down. Each is done under a connected client, which then types on and copies what it typed, and with no client, after which the next one finds that text. The compositor, the panel and the editor are the same processes to the end.
 
 The run takes about three minutes.
+
+### The login keyring
+
+The case `keyring`, whose checks are in `keyring.py`, uses the disk of `xfce.nix` too, which has `secret-tool`. Each of the two accounts is given its RDP password as its own password. Secrets are stored and read with `secret-tool`, through libsecret as Chromium's and Electron's programs keep theirs; a keyring that is missing or shut would hold the request on a prompt, which fails it after 30 seconds. In each remote desktop the Secret Service must be on the bus before anything asks it for a secret, its login keyring open, and `rdpd`'s journal must say once more that `rdp-login` gave the keyring's daemon the password.
+
+* The first account has no keyring. Its remote desktop makes one and stores a secret in it, and after a logout the login window opens that keyring, whose secret the desktop at the machine reads; it stores one of its own.
+* With that desktop still open, a new remote desktop of the account reads both secrets, the machine's and its own, and logs out beside it.
+* The second account logs in at the login window first, which makes its keyring, stores a secret and logs out. Its remote desktop then reads that secret and stores one of its own.
+* The first account's password is changed, so that its RDP password is no longer the account's. Its next remote desktop has no Secret Service, `rdp-login` says that the password is not the account's, and the keyring file is as it was.
+
+Each remote logout leaves no process of the session, the keyring's daemon included. The run takes about two minutes.
 
 ### Blender's transforms
 

@@ -6,11 +6,12 @@ Usage: python3 -I tests/system/rdp/clients/check.py [--patient] DIR [CASE ...]
 `memory` and `xfce` boot an overlay of the disk DIR/CASE.disk, which has the
 listener with the desktop of memory.nix or of xfce.nix, and connect DIR/rdp-probe
 to it through a private SSH forward. `sessions` boots xfce.disk too and serves
-two users at once, and `idle` boots it and lets a screen's timer run out.
+two users at once, `idle` boots it and lets a screen's timer run out, and
+`keyring` boots it and opens the login keyring over RDP and at the machine.
 `blender` boots DIR/blender.disk, xfce.disk's system with Blender, and works
 its default cube by the pointer. `graphics` boots nothing: it runs
 DIR/damage-case and DIR/encoder-case, the cases of ../graphics, on this host.
-All six run by default. Each prints `rdp-installed: CASE: pass` or
+All seven run by default. Each prints `rdp-installed: CASE: pass` or
 `rdp-installed: CASE: fail: WHY`, and the status is 0 when all passed; a
 failure's journal, or the machine's log, goes to standard error. `--patient`,
 which the suite's runner gives every such script, changes nothing here.
@@ -171,10 +172,20 @@ class Guest:
     def install_as(self):
         """Give the guest /run/as USER COMMAND..., which runs a command in the
         user's remote desktop, with the environment and the group of its
-        panel, so that it belongs to that login session."""
+        panel, so that it belongs to that login session. The panel is the one
+        whose runtime directory is not the user's own, which a desktop at the
+        machine has."""
         script = """#!/bin/sh
             uid=$(id -u "$1") gid=$(id -g "$1") && shift || exit 1
-            until p=$(pgrep -o -u "$uid" xfce4-panel); do
+            panel() {
+                for p in $(pgrep -u "$uid" xfce4-panel); do
+                    e=$(tr '\\000' '\\n' < "/proc/$p/environ") || continue
+                    printf '%s\\n' "$e" | grep -qx "XDG_RUNTIME_DIR=/run/user/$uid" ||
+                        { echo "$p"; return 0; }
+                done
+                return 1
+            }
+            until p=$(panel); do
                 pgrep -u "$uid" -x rdp-session > /dev/null || exit 1
                 sleep 1
             done
@@ -815,12 +826,20 @@ def blender(guest):
     judge(local, "the machine's tablet")
 
 
+def keyring(guest):
+    """Open the login keyring over RDP, as keyring.py beside this file does."""
+    sys.path.insert(0, str(HERE))
+    from keyring import both  # pylint: disable=import-outside-toplevel
+    both(guest)
+
+
 # The disk of each case that boots a machine, and its parts in order.
 CASES = {
     "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
     "xfce": ("xfce.disk", (accounts, xfce, keyboard, navigation, clipboard)),
     "sessions": ("xfce.disk", (sessions,)),
     "idle": ("xfce.disk", (idle,)),
+    "keyring": ("xfce.disk", (keyring,)),
     "blender": ("blender.disk", (blender,)),
 }
 
@@ -858,8 +877,8 @@ def main(args):
     args = [a for a in args if a != "--patient"]
     names = (*CASES, "graphics")
     if not args or [a for a in args[1:] if a not in names]:
-        print("usage: check.py [--patient] DIR [memory | xfce | sessions | idle | blender | "
-              "graphics ...]", file=sys.stderr)
+        print("usage: check.py [--patient] DIR [memory | xfce | sessions | idle | keyring | "
+              "blender | graphics ...]", file=sys.stderr)
         return 2
     top = Path(args[0]).resolve()
     signal.signal(signal.SIGHUP, stop_on_signal)
