@@ -10,9 +10,12 @@ claude-desktop nix/apps/claude /run/current-system/sw/bin/claude-desktop
 clion nix/apps/clion /run/current-system/sw/bin/clion
 code nix/apps/vscode /run/current-system/sw/bin/code
 crysis.sh nix/apps/gnu-programs /run/current-system/sw/bin/crysis.sh
+git nix/apps/git /run/current-system/sw/bin/git
 glmark2-wayland nix/apps/gnu-programs /run/current-system/sw/bin/glmark2-wayland
+htop nix/apps/htop /run/current-system/sw/bin/htop
 idea nix/apps/idea /run/current-system/sw/bin/idea
 libreoffice nix/apps/libreoffice /run/current-system/sw/bin/libreoffice
+obs nix/apps/obs /run/current-system/sw/bin/obs
 prism-appimage nix/apps/prism/appimage.nix /run/current-system/sw/bin/prism-appimage
 prismlauncher nix/apps/prism /run/current-system/sw/bin/prismlauncher
 rach2-game nix/apps/games /run/current-system/sw/bin/rach2-game
@@ -25,3 +28,4 @@ vkcube nix/apps/gnu-programs /run/current-system/sw/bin/vkcube
 vlc nix/apps/vlc /run/current-system/sw/bin/vlc
 with-java25 nix/apps/java /run/current-system/sw/bin/with-java25
 with-java8 nix/apps/java /run/current-system/sw/bin/with-java8
+zoom nix/apps/zoom /run/current-system/sw/bin/zoom

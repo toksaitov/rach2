@@ -726,23 +726,33 @@ A configuration adds these commands by importing a module of [nix/apps/](../nix/
 
 | Program | Module | Path | Page |
 | --- | --- | --- | --- |
+| `0ad` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/0ad` | [0ad(1)](man1/0ad.1) |
 | `blender` | `nix/apps/blender` | `/run/current-system/sw/bin/blender` | [blender(1)](man1/blender.1) |
 | `chatgpt` | `nix/apps/chatgpt` | `/run/current-system/sw/bin/chatgpt` | [chatgpt(1)](man1/chatgpt.1) |
+| `chromium` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/chromium` | [chromium(1)](man1/chromium.1) |
 | `claude-desktop` | `nix/apps/claude` | `/run/current-system/sw/bin/claude-desktop` | [claude-desktop(1)](man1/claude-desktop.1) |
 | `clion` | `nix/apps/clion` | `/run/current-system/sw/bin/clion` | [clion(1)](man1/clion.1) |
 | `code` | `nix/apps/vscode` | `/run/current-system/sw/bin/code` | [code(1)](man1/code.1) |
+| `crysis.sh` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/crysis.sh` | [rach2-game(1)](man1/rach2-game.1) |
+| `git` | `nix/apps/git` | `/run/current-system/sw/bin/git` | [git(1)](man1/git.1) |
+| `glmark2-wayland` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/glmark2-wayland` | [glmark2-wayland(1)](man1/glmark2-wayland.1) |
+| `htop` | `nix/apps/htop` | `/run/current-system/sw/bin/htop` | [htop(1)](man1/htop.1) |
 | `idea` | `nix/apps/idea` | `/run/current-system/sw/bin/idea` | [idea(1)](man1/idea.1) |
 | `libreoffice` | `nix/apps/libreoffice` | `/run/current-system/sw/bin/libreoffice` | [libreoffice(1)](man1/libreoffice.1) |
+| `obs` | `nix/apps/obs` | `/run/current-system/sw/bin/obs` | [obs(1)](man1/obs.1) |
 | `prism-appimage` | `nix/apps/prism/appimage.nix` | `/run/current-system/sw/bin/prism-appimage` | [prism-appimage(1)](man1/prism-appimage.1) |
 | `prismlauncher` | `nix/apps/prism` | `/run/current-system/sw/bin/prismlauncher` | [prismlauncher(1)](man1/prismlauncher.1) |
 | `rach2-game` | `nix/apps/games` | `/run/current-system/sw/bin/rach2-game` | [rach2-game(1)](man1/rach2-game.1) |
 | `rider` | `nix/apps/rider` | `/run/current-system/sw/bin/rider` | [rider(1)](man1/rider.1) |
 | `slack` | `nix/apps/slack` | `/run/current-system/sw/bin/slack` | [slack(1)](man1/slack.1) |
+| `supertuxkart` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/supertuxkart` | [supertuxkart(1)](man1/supertuxkart.1) |
 | `telegram-desktop` | `nix/apps/telegram` | `/run/current-system/sw/bin/telegram-desktop` | [telegram-desktop(1)](man1/telegram-desktop.1) |
 | `unityhub` | `nix/apps/unity` | `/run/current-system/sw/bin/unityhub` | [unityhub(1)](man1/unityhub.1) |
+| `vkcube` | `nix/apps/gnu-programs` | `/run/current-system/sw/bin/vkcube` | [vkcube(1)](man1/vkcube.1) |
 | `vlc` | `nix/apps/vlc` | `/run/current-system/sw/bin/vlc` | [vlc(1)](man1/vlc.1) |
 | `with-java25` | `nix/apps/java` | `/run/current-system/sw/bin/with-java25` | [with-java25(1)](man1/with-java25.1) |
 | `with-java8` | `nix/apps/java` | `/run/current-system/sw/bin/with-java8` | [with-java8(1)](man1/with-java8.1) |
+| `zoom` | `nix/apps/zoom` | `/run/current-system/sw/bin/zoom` | [zoom(1)](man1/zoom.1) |
 
 ## The vendored projects
 
