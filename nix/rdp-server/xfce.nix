@@ -17,6 +17,16 @@ let
   '';
   session = writeShellScript "rdp-xfce-session" ''
     ${dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
+    # rdp-login opened the login keyring in a gnome-keyring-daemon that waits
+    # for this bus, and quits if nothing asks for the Secret Service within two
+    # minutes. Asked now, it comes onto the bus with the keyring open before
+    # any program wants a secret.
+    if [ -S "$XDG_RUNTIME_DIR/keyring/control" ]; then
+      ${dbus}/bin/dbus-send --session --print-reply=literal --reply-timeout=10000 \
+        --dest=org.freedesktop.DBus / org.freedesktop.DBus.StartServiceByName \
+        string:org.freedesktop.secrets uint32:0 > /dev/null ||
+        echo 'rdp-xfce: the keyring did not come onto the bus' >&2
+    fi
     # Programs learn from the portals of this bus that the theme is dark, as
     # at the machine.
     /etc/xdg/rach2-xfce/dark-scheme
