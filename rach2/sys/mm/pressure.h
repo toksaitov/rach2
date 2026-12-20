@@ -67,7 +67,8 @@
 #define OOM_NO_PROGRESS 1 /* "no progress": reclaims gave nothing (`mem_balance`) */
 #define OOM_EXHAUSTED   2 /* "out of memory": a fault found no frame left */
 #define OOM_MEMORY_MAX  3 /* "memory.max": a group's limit (`mem_charge_ops`) */
-#define OOM_REASONS     4
+#define OOM_SWAP        4 /* "swap": swap nearly full, memory short (`mem_tick`) */
+#define OOM_REASONS     5
 
 struct process;
 struct mm;
@@ -445,8 +446,8 @@ int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg)
  * the pages of an earlier victim among them are still to come back
  * (`mem_oom_dying_in`), and 0 when none may be ended. The kernel log records
  * the victim with its sizes and the reason, and for 0 the calling process,
- * whose allocation is refused, but for OOM_STALL, which refuses none; at
- * most 10 such refusals in 5 seconds are logged, every one counted.
+ * whose allocation is refused, but for OOM_STALL and OOM_SWAP, which refuse
+ * none; at most 10 such refusals in 5 seconds are logged, every one counted.
  */
 int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const void *arg,
                     const struct process **victim);

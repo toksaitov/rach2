@@ -53,7 +53,7 @@ static uint64_t oom_kills_by[OOM_REASONS], oom_refused;
 /* The reasons as the kernel log names them, in the order of their OOM_
  * values. */
 static const char *const oom_reason_names[OOM_REASONS] = {"stall", "no progress", "out of memory",
-                                                          "memory.max"};
+                                                          "memory.max", "swap"};
 
 /* The spaces of the victims whose pages a choice waits for, the newest
  * first, under the big lock: each from its kill until its last user has
@@ -177,6 +177,20 @@ static struct mm *oom_spaces;
 #define STALL_PROGRESS_PART 16u
 #define STALL_SENT_PART     2560u
 
+/* The rule of swap nearly full (`stall_note`), systemd-oomd's SwapUsedLimit
+ * of 90%: a reading that finds SWAP_FULL_TENTHS of swap's slots used, with
+ * memory short in its second, makes a victim due at once. A runaway fills
+ * swap as it fills memory, and each page it sends out is progress to the
+ * rule of a sustained stall, whose time starts only once swap is full and
+ * nothing more goes out; in its 20 s the runaway takes every frame reclaim
+ * gives back, and the desktop beside it takes no input. systemd-oomd asks
+ * for memory 90% used as well; short is the kernel's own sign of that, and
+ * a machine whose memory has room loses nothing, whatever its swap holds.
+ * After a victim the rule waits until a reading finds swap under the limit
+ * again, since pages in swap that no process owns, a tmpfs file's, would
+ * otherwise end a process each second. */
+#define SWAP_FULL_TENTHS 9u
+
 /* Linux's vm.min_free_kbytes: the kilobytes from the reserve up to the min
  * watermark, int_sqrt(16 x the managed kilobytes) clamped to 128 and 262144
  * at boot (calculate_min_free_kbytes, mm/page_alloc.c:6699), or what root
@@ -216,18 +230,17 @@ static uint32_t direct_active; /* under the big lock */
 static uint64_t stall_since;
 static uint64_t scanned_direct, scanned_kswapd, throttles;
 
-/* The rule of a sustained stall (`stall_note`): the tick of its last
- * reading, the working set read back and the pages sent to swap by then,
- * and whether a tick since found memory short and the free count under the
- * min watermark; the last tick that found memory short, and the last
- * readings that found the working set read back, found a second
- * under the min watermark with nothing sent to swap, and found a second in
- * which a user page had no frame; whether the rule has held since the tick
- * `stall_since_tick`, the working set read back by then, and whether no
- * frame was left to come back to throughout; what the reading that made a
- * victim due found, for the log; and whether one is due. Under the big
- * lock, but for `stall_bare`, which `mem_frames_ran_out` sets in any
- * context. */
+/* The rule of a sustained stall (`stall_note`): the tick of its last reading,
+ * the working set read back and the pages sent to swap by then, and whether a
+ * tick since found memory short and the free count under the min watermark; the
+ * last tick that found memory short, and the last readings that found the
+ * working set read back, found a second under the min watermark with nothing
+ * sent to swap, and found a second in which a user page had no frame; whether
+ * the rule has held since the tick `stall_since_tick`, the working set read
+ * back by then, and whether no frame was left to come back to throughout; what
+ * the reading that made a victim due found, for the log, and its rule,
+ * OOM_STALL or OOM_SWAP; and whether one is due. Under the big lock, but for
+ * `stall_bare`, which `mem_frames_ran_out` sets in any context. */
 static uint64_t stall_read_at, stall_last, stall_out;
 static int stall_short, stall_scant;
 static volatile int stall_bare;
@@ -235,9 +248,13 @@ static uint64_t stall_short_at, stall_back_at, stall_scant_at, stall_bare_at;
 static uint64_t stall_since_tick, stall_base;
 static int stall_held, stall_starved;
 static uint32_t due_full, due_ticks;
-static uint64_t due_refaults;
-static int due_starved;
+static uint64_t due_refaults, due_swap_used, due_swap_total;
+static int due_starved, due_reason;
 static volatile int stall_due;
+/* Whether the rule of swap nearly full may make a victim due, from a
+ * reading that found swap under its limit to the next victim it chooses.
+ * Under the big lock. */
+static int swap_armed = 1;
 /* The pages sent out, each once, and the anonymous pages read back by the
  * last reading, for the test of progress (`stall_progress`). Under the big
  * lock. */
@@ -1558,6 +1575,38 @@ static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
     stall_out = out;
 }
 
+/** Make a victim due, and wake kswapd to end it, as `stall_note` does. */
+static void stall_wake(void)
+{
+    stall_due = 1;
+    if (kswapd) {
+        kswapd_woken = 1;
+        wq_wake_all(&kswapd_wq);
+    }
+}
+
+/** Judge the rule of swap nearly full at the reading of `now`, with swap's
+ * counts in `swapped`, as SWAP_FULL_TENTHS says: 1 when it made a victim
+ * due, which ends the reading. From the tick, under the big lock. */
+static int swap_note(uint64_t now, const struct swap_counts *swapped)
+{
+    uint64_t used = swapped->total - swapped->free;
+
+    if (!swapped->total || used * 10u < swapped->total * SWAP_FULL_TENTHS) {
+        swap_armed = 1;
+        return 0;
+    }
+    if (!swap_armed || stall_due || stall_short_at != now) {
+        return 0;
+    }
+    swap_armed = 0;
+    due_reason = OOM_SWAP;
+    due_swap_used = used;
+    due_swap_total = swapped->total;
+    stall_wake();
+    return 1;
+}
+
 /**
  * Judge the rule of a sustained stall at the tick, as `mem_tick` says. The
  * pressure is read once a second, and the rule's time starts again at a
@@ -1585,7 +1634,9 @@ static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
  * shortage for any reason starts the rule's time again (`oom_kill`): the
  * averages hold for some seconds the stall its end relieved, and the rule
  * ended a second program a few seconds after reclaim's victim of no
- * progress.
+ * progress. A reading that finds swap nearly full and memory short in its
+ * second makes a victim due at once instead, as SWAP_FULL_TENTHS says, which
+ * no later reading of the stall cancels.
  */
 static void stall_note(size_t free)
 {
@@ -1616,10 +1667,15 @@ static void stall_note(size_t free)
     bare = stall_scant_at > stall_bare_at ? stall_scant_at : stall_bare_at;
     sign = stall_back_at > bare ? stall_back_at : bare;
     progress = stall_progress(now, sent, swapped.pswpin + pooled.zswpin, bare);
+    if (swap_note(now, &swapped)) {
+        return;
+    }
     if (full < STALL_FULL_PCT || now - stall_short_at >= STALL_WINDOW ||
         now - sign >= STALL_WINDOW || progress || (!stall_held && !fresh)) {
         stall_held = 0;
-        stall_due = 0;
+        if (due_reason == OOM_STALL) {
+            stall_due = 0;
+        }
         return;
     }
     if (!stall_held) {
@@ -1637,15 +1693,12 @@ static void stall_note(size_t free)
         (!stall_starved && (read - stall_base) * STALL_TICKS < part * (now - stall_since_tick))) {
         return;
     }
+    due_reason = OOM_STALL;
     due_full = full;
     due_ticks = (uint32_t)(now - stall_since_tick);
     due_refaults = read - stall_base;
     due_starved = stall_starved;
-    stall_due = 1;
-    if (kswapd) {
-        kswapd_woken = 1;
-        wq_wake_all(&kswapd_wq);
-    }
+    stall_wake();
 }
 
 /**
@@ -1711,16 +1764,16 @@ void mem_tick(void)
 }
 
 /**
- * End the victim of a sustained stall when one is due (`stall_note`),
- * taking the big lock if the caller runs without it, and log what the rule
- * read first. While an earlier victim's pages are still to come back, the
- * choice waits for them (`mem_oom_dying_in`). A victim, or none that may be
- * ended, starts the rule's time again, so that the next waits for another
- * STALL_TICKS. With the free count at the high watermark or above, the
+ * End the victim of a sustained stall, or of swap nearly full, when one is due
+ * (`stall_note`), taking the big lock if the caller runs without it, and log
+ * what the rule read first. While an earlier victim's pages are still to come
+ * back, the choice waits for them (`mem_oom_dying_in`). A victim, or none that
+ * may be ended, starts the rule's time again, so that the next waits for
+ * another STALL_TICKS. With the free count at the high watermark or above, the
  * shortage the rule read is over, and no victim is chosen; the rule stays
- * held for the next reading to judge, as systemd-oomd ends no unit whose
- * memory nothing reclaims: the averages hold a stall for some seconds after
- * its end, and the loads that brought it may have ended already.
+ * held, or swap's armed, for the next reading to judge, as systemd-oomd ends
+ * no unit whose memory nothing reclaims: the averages hold a stall for some
+ * seconds after its end, and the loads that brought it may have ended already.
  */
 static void stall_act(void)
 {
@@ -1731,16 +1784,28 @@ static void stall_act(void)
     }
     if (stall_due && frame_free_count() >= wmark_high) {
         stall_due = 0;
+        if (due_reason == OOM_SWAP) {
+            swap_armed = 1;
+        }
     }
     if (stall_due && !mem_oom_dying_in(NULL, NULL)) {
-        klog(KLOG_WARN, "memory",
-             "oom: stall: full %d%% over 10 s, held %d s, %lu pages of the working set read "
-             "back, %ld frames free, the %s mark %ld",
-             (int)due_full, (int)(due_ticks / TICK_HZ), (unsigned long)due_refaults,
-             (long)frame_free_count(), due_starved ? "min" : "low",
-             (long)(due_starved ? wmark_min : wmark_low));
-        if (mem_oom_kill_in(OOM_STALL, NULL, NULL, NULL) == 0) {
-            klog(KLOG_WARN, "memory", "oom: stall: no process may be ended");
+        if (due_reason == OOM_SWAP) {
+            klog(KLOG_WARN, "memory",
+                 "oom: swap: %lu of %lu MiB used, %ld frames free, the low mark %ld",
+                 (unsigned long)(due_swap_used >> (20 - PAGE_SHIFT)),
+                 (unsigned long)(due_swap_total >> (20 - PAGE_SHIFT)), (long)frame_free_count(),
+                 (long)wmark_low);
+        } else {
+            klog(KLOG_WARN, "memory",
+                 "oom: stall: full %d%% over 10 s, held %d s, %lu pages of the working set "
+                 "read back, %ld frames free, the %s mark %ld",
+                 (int)due_full, (int)(due_ticks / TICK_HZ), (unsigned long)due_refaults,
+                 (long)frame_free_count(), due_starved ? "min" : "low",
+                 (long)(due_starved ? wmark_min : wmark_low));
+        }
+        if (mem_oom_kill_in(due_reason, NULL, NULL, NULL) == 0) {
+            klog(KLOG_WARN, "memory", "oom: %s: no process may be ended",
+                 oom_reason_names[due_reason]);
         }
         stall_due = 0;
         stall_held = 0;
@@ -2444,7 +2509,7 @@ int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const
         }
     }
     if (!chosen) {
-        if (reason != OOM_STALL) {
+        if (reason != OOM_STALL && reason != OOM_SWAP) {
             oom_refuse(reason);
         }
         return 0;
