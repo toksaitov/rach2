@@ -1555,10 +1555,10 @@ static int transfer_caller_sync(block_device_t *device, int write, uint64_t lba,
  * writeback throttling lowers the depth of background writes while reads
  * wait (block/blk-wbt.c), and `most` otherwise. Such a disk makes a read
  * wait for the whole write before it: 17 ms for swap's 1 MiB at 60 MB/s,
- * about 2 ms for 128 KiB. In case 3's guest so throttled, with AHCI's
- * queued commands off, sshd-auth spent 4.7 s of its 6.4 to 7.3 s waiting
- * for 600 such reads. A disk with queued commands runs the read beside the
- * write, and the write keeps its length.
+ * about 2 ms for 128 KiB. In case 3's guest so throttled, with one command
+ * at a time, the sshd-auth of a login lived 4.6 s at the median, 3.4 s of
+ * it in 590 such reads. A disk with queued commands runs the read beside
+ * the write, and the write keeps its length.
  */
 static uint32_t volatile_most(block_device_t *device, uint32_t req_flags, uint32_t most)
 {
