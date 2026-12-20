@@ -1,0 +1,30 @@
+diff --git a/rach2/sys/block/loop.c b/rach2/sys/block/loop.c
+index b756218f5..8e885497a 100644
+--- a/rach2/sys/block/loop.c
++++ b/rach2/sys/block/loop.c
+@@ -1230,6 +1230,8 @@ int32_t loop_ioctl(int index, int privileged, uint32_t request, uintptr_t arg)
+         return -EPERM;
+     }
+     if (request == LOOP_CLR_FD) {
++        klog(KLOG_INFO, "loop", "trace: loop%d: clr_fd: opens %d mounted %d by %d %s", index,
++             loop->opens, vfs_device_holds(&loop->dev), (int)current_proc->pid, current_proc->comm);
+         if (vfs_device_holds(&loop->dev) || loop->opens > 1) {
+             loop->autoclear = 1;
+             return 0;
+@@ -1271,11 +1273,16 @@ int32_t loop_control_ioctl(uint32_t request, uintptr_t arg)
+ void loop_node_opened(int index)
+ {
+     loops[index].opens++;
++    klog(KLOG_INFO, "loop", "trace: loop%d: open: opens %d attached %d by %d %s", index,
++         loops[index].opens, loops[index].attached, (int)current_proc->pid, current_proc->comm);
+ }
+ 
+ void loop_node_closed(int index)
+ {
+     loops[index].opens--;
++    klog(KLOG_INFO, "loop", "trace: loop%d: close: opens %d attached %d by %d %s", index,
++         loops[index].opens, loops[index].attached, current_proc ? (int)current_proc->pid : -1,
++         current_proc ? current_proc->comm : "?");
+     loop_autoclear(&loops[index]);
+ }
+ 
