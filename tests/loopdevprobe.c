@@ -143,6 +143,30 @@ static void puts(const char *s)
     syscall3(SYS_WRITE, 1, (long)"\n", 1);
 }
 
+/** Write `s` to standard output. */
+static void put_text(const char *s)
+{
+    syscall3(SYS_WRITE, 1, (long)s, (int)strlen(s));
+}
+
+/** Write the number `n` in decimal to standard output. */
+static void put_number(int n)
+{
+    char digits[12];
+    int i = 11;
+    unsigned v = n < 0 ? (unsigned)-n : (unsigned)n;
+
+    digits[i] = '\0';
+    do {
+        digits[--i] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    if (n < 0) {
+        digits[--i] = '-';
+    }
+    put_text(digits + i);
+}
+
 /* The two devices the rows attach, A and B: loop0 and loop1 on the test
  * image, and in a native run the first two that /proc/loop does not name,
  * so that the machine's own attachments are left alone. `choose_devices`
@@ -234,22 +258,10 @@ static void fail(const char *why)
 static void fail_with(const char *why, int n) __attribute__((noreturn));
 static void fail_with(const char *why, int n)
 {
-    char digits[12];
-    int i = 11;
-    unsigned v = n < 0 ? (unsigned)-n : (unsigned)n;
-
-    digits[i] = '\0';
-    do {
-        digits[--i] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    if (n < 0) {
-        digits[--i] = '-';
-    }
-    syscall3(SYS_WRITE, 1, (long)"LOOPPROBE FAIL: ", 16);
-    syscall3(SYS_WRITE, 1, (long)why, (int)strlen(why));
-    syscall3(SYS_WRITE, 1, (long)" (got ", 6);
-    syscall3(SYS_WRITE, 1, (long)(digits + i), (int)strlen(digits + i));
+    put_text("LOOPPROBE FAIL: ");
+    put_text(why);
+    put_text(" (got ");
+    put_number(n);
     puts(")");
     undo();
     sys_exit(1);
@@ -796,18 +808,20 @@ static int attached_after_holders(int index)
  * The rows after the unmount of the device LOOP_CONFIGURE attached, `index`:
  * the device set to clear itself has gone once no other process holds it,
  * LOOP_SET_FD of `image` open for reading attaches it read-only, and
- * LOOP_CLR_FD detaches it. When udevd has opened the device the attach
- * announced, LOOP_CLR_FD sets it to clear itself instead, as Linux's
- * loop_clr_fd does for a device with other openers, and the device must
- * go once the probe and udevd have closed it.
+ * LOOP_CLR_FD detaches it. A device that another process holds at the call
+ * is set to clear itself instead, as Linux's loop_clr_fd does for a device
+ * with other openers, and must go once the probe and the others have closed
+ * it. On a native machine a udev worker may hold the node at the call,
+ * reading it for an event of this attachment or the last, and close it a
+ * few milliseconds later, before a look at /proc could find it; so a native
+ * run takes either answer, and a QEMU run, where no other process opens the
+ * node, requires the detach at once.
  */
 static void set_fd_rows(int index)
 {
     unsigned char info[232];
-    char node[] = "/dev/loop0";
     int dev, file, rc;
 
-    node[9] = (char)('0' + index);
     if (attached_after_holders(index)) {
         fail("the device set to clear itself was still attached after the unmount");
     }
@@ -822,14 +836,21 @@ static void set_fd_rows(int index)
     if (loop_status(dev, info) != 0 || info_flags(info) != LO_FLAGS_READ_ONLY) {
         fail("LOOP_SET_FD of a file open for reading did not attach it read-only");
     }
-    if (syscall3(SYS_IOCTL, dev, LOOP_CLR_FD, 0) != 0) {
-        fail("LOOP_CLR_FD did not detach the device");
+    rc = syscall3(SYS_IOCTL, dev, LOOP_CLR_FD, 0);
+    if (rc != 0) {
+        fail_with("LOOP_CLR_FD of a device with no mount", rc);
     }
     rc = loop_status(dev, info);
     if (rc != -ENXIO) {
-        if (rc != 0 || info_flags(info) != (LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR) ||
-            !held_elsewhere(node)) {
-            fail("LOOP_CLR_FD did not detach the device");
+        if (!native_images || rc != 0 ||
+            info_flags(info) != (LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR)) {
+            put_text("LOOPPROBE FAIL: LOOP_CLR_FD did not detach the device (status ");
+            put_number(rc);
+            put_text(", flags ");
+            put_number(rc == 0 ? (int)info_flags(info) : -1);
+            puts(")");
+            undo();
+            sys_exit(1);
         }
         syscall1(SYS_CLOSE, dev);
         dev = -1;
