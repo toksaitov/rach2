@@ -541,17 +541,17 @@ do_workload()
         say "case 1: no owner's account: the loads alone, for $seconds s"
     else
         # Each program on a desktop of its own, as #6605's and #6606's runners
-        # start them; the IDEs with the remote desktop's settings, where the
-        # owner's licences are.
-        bg sh "$DIR/editor.sh" -r -c 'New Scene' "$OWNER" "$unity" "$w/unity" "$seconds" > "$w/unity.log" 2>&1
+        # start them, with the account's settings, where the owner's licences
+        # are.
+        bg sh "$DIR/editor.sh" -c 'New Scene' "$OWNER" "$unity" "$w/unity" "$seconds" > "$w/unity.log" 2>&1
         unity_pid=$BG
         set -- rider
         [ "$rider" = - ] || set -- rider "$rider"
-        bg sh "$DIR/desktop.sh" -r "$OWNER" "$w/rider" $((seconds + 300)) "$@" > "$w/rider.log" 2>&1
+        bg sh "$DIR/desktop.sh" "$OWNER" "$w/rider" $((seconds + 300)) "$@" > "$w/rider.log" 2>&1
         rider_pid=$BG
         set -- clion
         [ "$clion" = - ] || set -- clion "$clion"
-        bg sh "$DIR/desktop.sh" -r "$OWNER" "$w/clion" $((seconds + 300)) "$@" > "$w/clion.log" 2>&1
+        bg sh "$DIR/desktop.sh" "$OWNER" "$w/clion" $((seconds + 300)) "$@" > "$w/clion.log" 2>&1
         clion_pid=$BG
         bg sh "$DIR/desktop.sh" "$OWNER" "$w/steam" $((seconds + 300)) steam > "$w/steam.log" 2>&1
         steam_pid=$BG
@@ -1037,9 +1037,10 @@ do_clock()
     [ -f "$DIR/rdp-before" ] || loginctl list-sessions --no-legend 2> /dev/null | awk -v u="$uid" '$2 == u { print $1 }' > "$DIR/rdp-before"
     found='' i=0
     while [ -z "$found" ] && [ $i -lt 120 ]; do
-        # NixOS runs it as .xfce4-session-wrapped, whose name is cut to 15.
+        # NixOS runs it as .xfce4-session-wrapped, whose name is cut to 15. A
+        # remote desktop's sound server is its own, rdp-pulse.
         for p in $(pgrep -u "$uid" -x '\.?xfce4-session-?' 2> /dev/null); do
-            tr '\0' '\n' < "/proc/$p/environ" 2> /dev/null | grep -q '^XDG_CONFIG_HOME=.*/rdp-xfce$' && found=$p
+            tr '\0' '\n' < "/proc/$p/environ" 2> /dev/null | grep -q '^PULSE_SERVER=unix:.*/rdp-pulse$' && found=$p
         done
         [ -n "$found" ] || sleep 1
         i=$((i + 1))
