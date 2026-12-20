@@ -1,0 +1,7 @@
+# rider.prep SCRATCH: Rider's copied options, with the zone that the launcher
+# gives and not the interim -Duser.timezone, and drawn through Xwayland, which
+# xtest.py reaches; the owner's Rider draws on Wayland otherwise.
+f=$1/home/.config/JetBrains/Rider2026.3/rider64.vmoptions
+mkdir -p "${f%/*}" && touch "$f" || exit 1
+sed -i '/^-Duser\.timezone=/d; /^-Dawt\.toolkit\.name=/d' "$f" || exit 1
+echo '-Dawt.toolkit.name=XToolkit' >> "$f"
