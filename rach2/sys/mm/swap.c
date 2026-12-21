@@ -1392,7 +1392,11 @@ int swap_writeback_wait(void)
 int swap_setup(void)
 {
     size_t frames = _frames_number;
-    uint32_t buckets = 1, pages;
+    uint32_t buckets = 1, ring_pages, bucket_pages, frame_pages, state_pages;
+    struct ring_entry *ring;
+    uint8_t *buffer, *state;
+    uint32_t *bucket, *next, *slots;
+    process_t *writer;
 
     if (_cache_slot) {
         return 0;
@@ -1400,40 +1404,66 @@ int swap_setup(void)
     while (buckets < frames / 4u) {
         buckets <<= 1;
     }
-    _ring =
-        kalloc_pages((uint32_t)((RING_SIZE * sizeof(*_ring) + PAGE_SIZE - 1) / PAGE_SIZE), NULL);
-    _buffer = kalloc_pages(RUN_MOST, NULL);
-    _buckets =
-        kalloc_pages((uint32_t)((buckets * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE), NULL);
-    pages = (uint32_t)((frames * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE);
-    _cache_next = kalloc_pages(pages, NULL);
-    _cache_state = kalloc_pages((uint32_t)((frames + PAGE_SIZE - 1) / PAGE_SIZE), NULL);
-    {
-        uint32_t *slots = kalloc_pages(pages, NULL);
-
-        if (!_ring || !_buffer || !_buckets || !_cache_next || !_cache_state || !slots) {
-            klog(KLOG_ERR, "swap", "setup: no room in the heap for the cache of %lu frames",
-                 (unsigned long)frames);
-            return -ENOMEM; /* what was had stays for the next try */
-        }
-        k_memset(_buckets, 0, (size_t)buckets * sizeof(uint32_t));
-        k_memset(_cache_next, 0, frames * sizeof(uint32_t));
-        k_memset(_cache_state, 0, frames);
-        k_memset(slots, 0, frames * sizeof(uint32_t));
-        _bucket_mask = buckets - 1u;
-        _cache_frames = frames;
-        _cache_slot = slots; /* last: `swap_cache_has` looks at it */
+    ring_pages = (uint32_t)((RING_SIZE * sizeof(*ring) + PAGE_SIZE - 1) / PAGE_SIZE);
+    bucket_pages = (uint32_t)((buckets * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    frame_pages = (uint32_t)((frames * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    state_pages = (uint32_t)((frames + PAGE_SIZE - 1) / PAGE_SIZE);
+    ring = kalloc_pages(ring_pages, NULL);
+    buffer = kalloc_pages(RUN_MOST, NULL);
+    bucket = kalloc_pages(bucket_pages, NULL);
+    next = kalloc_pages(frame_pages, NULL);
+    state = kalloc_pages(state_pages, NULL);
+    slots = kalloc_pages(frame_pages, NULL);
+    if (!ring || !buffer || !bucket || !next || !state || !slots) {
+        klog(KLOG_ERR, "swap", "setup: no room in the heap for the cache of %lu frames",
+             (unsigned long)frames);
+        goto fail;
     }
-    (void)shmem_swap_setup(frames); /* which logs a failure: shmem stays in memory */
+    k_memset(bucket, 0, (size_t)buckets * sizeof(uint32_t));
+    k_memset(next, 0, frames * sizeof(uint32_t));
+    k_memset(state, 0, frames);
+    k_memset(slots, 0, frames * sizeof(uint32_t));
     wait_queue_init_named(&_writer_wq, "swap_writer_wq");
     wait_queue_init_named(&_read_wq, "swap_read_wq");
     wait_queue_init_named(&_progress_wq, "swap_progress_wq");
-    _writer = kthread_create("swapwrite", writer_main);
-    if (!_writer) {
+    writer = kthread_create("swapwrite", writer_main);
+    if (!writer) {
         klog(KLOG_ERR, "swap", "setup: no record or stack for the writer");
-        return -ENOMEM;
+        goto fail;
     }
+    _ring = ring;
+    _buffer = buffer;
+    _buckets = bucket;
+    _cache_next = next;
+    _cache_state = state;
+    _bucket_mask = buckets - 1u;
+    _cache_frames = frames;
+    _writer = writer;
+    _cache_slot = slots; /* last: `swap_cache_has` looks at it */
+
+    (void)shmem_swap_setup(frames); /* which logs a failure: shmem stays in memory */
     return 0;
+
+fail:
+    if (ring) {
+        kfree_pages(ring, ring_pages);
+    }
+    if (buffer) {
+        kfree_pages(buffer, RUN_MOST);
+    }
+    if (bucket) {
+        kfree_pages(bucket, bucket_pages);
+    }
+    if (next) {
+        kfree_pages(next, frame_pages);
+    }
+    if (state) {
+        kfree_pages(state, state_pages);
+    }
+    if (slots) {
+        kfree_pages(slots, frame_pages);
+    }
+    return -ENOMEM;
 }
 
 void swap_area_publish(int index)

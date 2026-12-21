@@ -267,7 +267,12 @@ extern struct swap_area swap_areas[SWAP_AREAS];
 
 /**
  * Make the swap cache's tables for the frame allocator's frames and start
- * the writer, once, at the first swapon: 0 or -ENOMEM.
+ * the writer, once, at the first swapon: 0, or -ENOMEM with every table
+ * given back to the heap and nothing kept, so that the next swapon tries
+ * again. The tables are published only once the writer is made, which
+ * looks at none of them until a frame of the cache is queued. The caller
+ * holds swapon's lock, so that two first swapons make one cache and one
+ * writer.
  */
 int swap_setup(void);
 

@@ -627,11 +627,12 @@ int swap_on(const char *path, int flags)
                   SWAP_FLAG_DISCARD_ONCE | SWAP_FLAG_DISCARD_PAGES)) {
         return -EINVAL;
     }
+    swapon_lock();
     rc = swap_setup();
     if (rc != 0) {
+        mutex_unlock(&_swapon_mutex);
         return rc;
     }
-    swapon_lock();
     for (index = 0; index < SWAP_AREAS && _files[index].used; index++) {
     }
     if (index == SWAP_AREAS) {
