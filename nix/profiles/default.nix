@@ -28,6 +28,12 @@
       # It would keep a link to each file of the store in one directory, over
       # 100,000 entries, and ext2 searches a directory from its start.
       auto-optimise-store = false;
+      # Each path Nix adds reaches the disk before the database records it
+      # valid. ext2 has no journal and writes unsynced blocks of different
+      # files in no promised order, and the database's commits are not
+      # synced, so a power cut could leave a path recorded valid whose last
+      # directories never reached the disk.
+      fsync-store-paths = true;
       # The daemon takes a connection from root and the accounts of people
       # alone, by the uid the kernel gives with the socket. Root alone may
       # change its settings, add unsigned paths or name other caches.
