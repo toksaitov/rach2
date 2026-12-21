@@ -30,6 +30,7 @@ let
     # Programs learn from the portals of this bus that the theme is dark, as
     # at the machine.
     /etc/xdg/rach2-xfce/dark-scheme
+    [ ! -x /etc/xdg/rach2-xfce/screensaver-migrate ] || /etc/xdg/rach2-xfce/screensaver-migrate
     # The keyboard's mark, on a panel made before it, as at the machine.
     /etc/xdg/rach2-xfce/keyboard-mark
     # And the sleep states hidden in the saved settings, where the system

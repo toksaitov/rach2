@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 21, 2026
 .Dt XFCE 1
 .Os
 .Sh NAME
@@ -15,6 +15,19 @@ asks it to end,
 edits its preferences, and
 .Nm xflock4
 calls the configured screen locker.
+On the installed Lenovo system,
+.Nm xfce4-screensaver
+runs in the session, with Wayland idle notification and session locking.
+It locks after five minutes of idle by default and verifies the account's
+password through PAM.
+.Nm xfce4-screensaver-preferences
+opens the settings for the idle time, locking on activation and on suspend.
+.Nm xfce4-screensaver-command
+with
+.Fl -lock
+asks the running screen saver to lock immediately, and
+.Fl -query
+reports its state.
 Debian's
 .Nm startxfce4
 is the upstream session launcher.

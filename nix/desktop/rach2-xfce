@@ -35,6 +35,7 @@ if [ "${1:-}" = --session ]; then
         XDG_CONFIG_DIRS XDG_DATA_DIRS XDG_MENU_PREFIX DESKTOP_SESSION \
         LANG LANGUAGE LC_MESSAGES GDK_BACKEND QT_QPA_PLATFORM
     /etc/xdg/rach2-xfce/dark-scheme
+    [ ! -x /etc/xdg/rach2-xfce/screensaver-migrate ] || /etc/xdg/rach2-xfce/screensaver-migrate
     /etc/xdg/rach2-xfce/keyboard-mark
     [ ! -x /etc/xdg/rach2-xfce/no-sleep ] || /etc/xdg/rach2-xfce/no-sleep
     [ ! -x /etc/xdg/rach2-xfce/panel-items ] || /etc/xdg/rach2-xfce/panel-items

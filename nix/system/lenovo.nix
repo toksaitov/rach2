@@ -41,6 +41,7 @@ in
     ../apps/zoom
     ../containers
     ../desktop/no-sleep.nix
+    ../desktop/screensaver.nix
     ../memory
     ../network
     ../network/nm-import.nix
@@ -50,6 +51,7 @@ in
   rach2.tailscale.enable = true;
   # The laptop's battery on the top panel.
   rach2.desktop.battery = true;
+  rach2.desktop.screensaver = true;
   rach2.rdp = {
     enable = true;
     openFirewall = true;

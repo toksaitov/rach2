@@ -924,6 +924,9 @@ xfce4-popup-applicationsmenu 1 xfce
 xfce4-popup-directorymenu 1 xfce
 xfce4-popup-whiskermenu 1 xfce
 xfce4-popup-windowmenu 1 xfce
+xfce4-screensaver 1 xfce
+xfce4-screensaver-command 1 xfce
+xfce4-screensaver-preferences 1 xfce
 xfce4-screenshooter 1 xfce-apps
 xfce4-session 1 xfce
 xfce4-session-logout 1 xfce

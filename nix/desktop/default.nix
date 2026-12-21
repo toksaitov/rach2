@@ -393,7 +393,7 @@ let
         grep -A1 'name="Client1_Command"' | grep -q 'value="xfce4-panel"'
     cat > $out << 'EOF'
     <?xml version="1.0" encoding="UTF-8"?>
-    <!-- Lock Screen runs swaylock, through xflock4. A logout runs nothing
+    <!-- A logout runs nothing
          of Xfce's own, whose default has the session's programs killed
          together, the compositor among them, before rach2-xfce has stopped
          the portals. The failsafe session under Wayland, which every session
@@ -403,7 +403,7 @@ let
     <channel name="xfce4-session" version="1.0">
       <property name="general" type="empty">
         <property name="WaylandLogoutCommand" type="string" value="true"/>
-        <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
+        ${lib.optionalString (!(cfg.screensaver or false)) ''<property name="LockCommand" type="string" value="swaylock -f -c 121729"/>''}
       </property>
       ${hiddenSleep}<property name="sessions" type="empty">
         <property name="FailsafeWayland" type="empty">
@@ -552,10 +552,9 @@ in
         services.xserver.desktopManager.xfce = {
           enable = true;
           enableWaylandSession = true;
-          # X11's window manager and screen saver; labwc and swaylock serve
-          # here.
+          # Labwc serves as the window manager.
           enableXfwm = false;
-          enableScreensaver = false;
+          enableScreensaver = lib.mkDefault false;
         };
         environment.xfce.excludePackages = [
           pkgs.garcon
