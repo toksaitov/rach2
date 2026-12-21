@@ -1562,13 +1562,17 @@ static void kswapd_note(size_t free)
 }
 
 /** Whether the free count `free` ends a row of direct reclaims without
- * progress: it is back at the min watermark with the frames the row owes the
- * working set above it, or at the low one. A thrash of the last few file
- * pages lifts it to min for a moment with each page reclaim takes, until the
- * page is read back. */
+ * progress: it is back at the min watermark, and while reclaim has only a few
+ * pages left (`reclaim_tiny`), with the frames the row owes the working set
+ * above it, or at the low one. A thrash of the last few file pages lifts it
+ * to min for a moment with each page reclaim takes, until the page is read
+ * back. The big lock is held where a row owes any. */
 static int short_over(size_t free)
 {
-    return free >= wmark_low || free >= wmark_min + direct_owed;
+    if (free < wmark_min) {
+        return 0;
+    }
+    return free >= wmark_low || free >= wmark_min + direct_owed || !reclaim_tiny();
 }
 
 /** End the row of direct reclaims without progress. */
@@ -1909,16 +1913,25 @@ static void balance_kill(int reason)
 /**
  * Whether a direct reclaim that gave `got` frames made progress, when the
  * working set read back `churn` pages since the last one: `got` is more than
- * those and what the row's earlier reclaims left owed, which it makes less
- * otherwise. Each reclaim judged alone, a thrash that takes one file page and
- * reads one back showed progress whenever a reclaim ran twice between two
- * reads. What is owed stays under RECLAIM_BATCH, so that a whole batch with
- * nothing read back is progress whatever came before it. Under the big lock.
+ * those, and while reclaim has only a few pages left, `tiny`, than those and
+ * what the row's earlier reclaims left owed, which it makes less otherwise.
+ * Each reclaim judged alone, a thrash that takes one file page and reads one
+ * back showed progress whenever a reclaim ran twice between two reads. What
+ * is owed stays under RECLAIM_BATCH, so that a whole batch with nothing read
+ * back is progress whatever came before it. With more pages to reclaim each
+ * reclaim is judged alone, and a row that owes any ends. Under the big lock.
  */
-static int direct_progress(uint32_t got, uint64_t churn)
+static int direct_progress(uint32_t got, uint64_t churn, int tiny)
 {
-    uint64_t owed = direct_owed + churn;
+    uint64_t owed;
 
+    if (!tiny) {
+        if (direct_owed != 0) {
+            row_end();
+        }
+        return got > churn;
+    }
+    owed = direct_owed + churn;
     if (got > owed) {
         return 1;
     }
@@ -1940,7 +1953,9 @@ static int direct_progress(uint32_t got, uint64_t churn)
  * 71,566 in three rounds, and answered no SSH probe for up to 24 s before each
  * runaway's kill. One without waits a tick for kswapd. After RECLAIM_RETRIES
  * reclaims in a row without progress, by any process, over at least
- * OOM_STALL_TICKS, with the count below the min watermark, it returns 1,
+ * OOM_STALL_TICKS, with the count still short (`short_over`), below the min
+ * watermark or, with only a few pages left to reclaim, less than a batch above
+ * it, it returns 1,
  * as Linux's should_reclaim_retry gives up after MAX_RECLAIM_RETRIES loops
  * without progress and the allocator calls the OOM killer. A short burst, which
  * reclaim keeps up with, never does. Past DIRECT_MOST reclaimers the caller
@@ -1980,8 +1995,8 @@ static int direct_reclaim(void)
     got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
     direct_active--;
     churn = reclaim_churn(&direct_refaults);
-    progress = direct_progress(got, churn);
     tiny = reclaim_tiny();
+    progress = direct_progress(got, churn, tiny);
     if (taken) {
         bkl_exit();
     }
