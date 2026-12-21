@@ -330,6 +330,23 @@ is a Notify 0x80 on a power button device, and
 the same of a sleep button.
 .It Ql acpi: event: video bus: output notify 0xV: key K
 A video bus's Notify reported as key K.
+.It Ql acpi: ac: NAME: PATH: online N
+The AC adapter at PATH is
+.Pa /sys/class/power_supply/NAME ,
+online or not; see
+.Xr power_supply 4 .
+.It Ql acpi: battery: NAME: PATH: _BIX, mWh, design D, full F, TECHNOLOGY MODEL
+The battery at PATH is
+.Pa /sys/class/power_supply/NAME ,
+with its figures;
+.Ql no battery in the slot
+or
+.Ql no reading
+in place of them when it has none.
+.It Ql acpi: battery: NAME: notify 0xV
+A Notify of the battery, or with
+.Ql ac
+of the adapter, which is read again.
 .It Ql pci: hotplug: N slots on bus 0, M windows
 The host bridge's hot plug slots and the windows its BARs are given from.
 .It Ql pci: hotplug: added: 00:DD.F VVVV:DDDD
@@ -366,6 +383,7 @@ The restart writes the FADT's reset register.
 .Xr ideapad 4 ,
 .Xr input 4 ,
 .Xr nvme 4 ,
+.Xr power_supply 4 ,
 .Xr rtc 4 ,
 .Xr proc 5 ,
 .Xr halt 8

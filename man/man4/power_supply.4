@@ -1,0 +1,188 @@
+.Dd December 21, 2026
+.Dt POWER_SUPPLY 4
+.Os
+.Sh NAME
+.Nm power_supply
+.Nd the batteries and AC adapters
+.Sh SYNOPSIS
+.Pa /sys/class/power_supply/BAT0/capacity
+.Pp
+.Pa /sys/class/power_supply/AC/online
+.Sh DESCRIPTION
+A laptop's firmware describes its batteries, ACPI devices
+.Ql PNP0C0A ,
+and its AC adapter,
+.Ql ACPI0003 .
+The kernel gives each as a directory of
+.Pa /sys/class/power_supply ,
+as Linux's acpi battery and ac drivers do, so that upower, and the panel's
+battery through it, read them unchanged.
+A directory is named by the device's name in the ACPI namespace with the
+underscores at its end taken off, as Linux names it:
+.Pa BAT0 ,
+.Pa BAT1
+or
+.Pa AC ,
+and links the directory below
+.Pa /sys/devices/LNXSYSTM:00/LNXSYBUS:00/ Ns Ar HID : Ns Ar NN ,
+the device's, with
+.Ar NN
+its number among the devices of its kind in hexadecimal.
+Every file is read-only.
+.Pp
+An adapter's files:
+.Bl -tag -width capacity_level
+.It Pa type
+.Ql Mains .
+.It Pa online
+1 while the adapter is plugged in and 0 otherwise, as the firmware's
+.Fn _PSR
+answers at the read.
+.El
+.Pp
+A battery's directory is there while a battery is in the slot and its
+firmware has answered; it goes when the battery is taken out and comes back
+when it is put in.
+Its figures are the firmware's
+.Fn _BIX ,
+or
+.Fn _BIF
+where it has no
+.Fn _BIX ,
+and
+.Fn _BST ,
+which a read runs again once the last reading is a second old; a reading
+that fails leaves the last figures standing, so that it never reads as an
+empty battery.
+Energy, power and voltage are in millionths of the unit, micro-watt-hours,
+micro-watts and micro-volts, as Linux gives them.
+A battery whose firmware counts in milli-ampere-hours has
+.Pa current_now
+and
+.Pa charge_full_design ,
+.Pa charge_full
+and
+.Pa charge_now ,
+in micro-amperes and micro-ampere-hours, in place of
+.Pa power_now
+and the three files of energy.
+.Bl -tag -width capacity_level
+.It Pa type
+.Ql Battery .
+.It Pa status
+.Ql Charging ,
+.Ql Discharging ,
+.Ql Full
+or
+.Ql Not charging ,
+chosen as Linux's driver chooses it: a battery the firmware says
+discharges at no rate while an adapter is online is
+.Ql Not charging .
+.It Pa present
+1.
+.It Pa technology
+.Ql Li-ion ,
+.Ql Li-poly ,
+.Ql NiMH ,
+.Ql NiCd
+or
+.Ql Unknown ,
+by the firmware's type of the battery.
+.It Pa cycle_count
+The charge cycles the battery has been through, from
+.Fn _BIX .
+.It Pa voltage_min_design , voltage_now
+The design voltage and the voltage now.
+.It Pa power_now
+The rate of charge or discharge.
+.It Pa energy_full_design , energy_full
+The design capacity and the capacity of the last full charge, which falls
+below the design as the battery wears.
+.It Pa energy_now
+The capacity left.
+.It Pa capacity
+The share of the last full charge left, in per cent, rounded to the
+nearest.
+.It Pa capacity_level
+.Ql Critical
+when the firmware says so,
+.Ql Full
+for a full battery neither charging nor discharging, and
+.Ql Normal
+otherwise.
+.It Pa model_name , manufacturer , serial_number
+The firmware's strings, cut at the first character that is not printable.
+.El
+.Pp
+A file of a figure the firmware does not know reads
+.Er ENODEV ,
+and the uevent leaves it out.
+A battery that knows neither its design capacity nor its last full charge
+has no files of the capacities.
+Capacities the firmware gives as percentages, a full charge of 100 with no
+rate, are taken as shares of the design, and a capacity left above a full
+charge worn below the design reads as the full charge, as Linux takes
+them.
+.Pp
+Each supply's
+.Pa uevent
+file and each uevent of the class carry
+.Ev POWER_SUPPLY_NAME ,
+.Ev POWER_SUPPLY_TYPE
+and a variable of each file it has, in capitals, as
+.Ev POWER_SUPPLY_CAPACITY=80 .
+The kernel sends a supply's
+.Ql add
+uevent at boot or when its battery is put in,
+.Ql remove
+when the battery is taken out, and
+.Ql change
+on the firmware's Notify of the device, for a battery of either a new
+state, 0x80, or new information, 0x81, whose
+.Fn _BIX
+is read again.
+An adapter's
+.Ql change
+also comes when a battery's Notify finds its
+.Fn _PSR
+changed, since some firmware notifies only the battery of a plug.
+Every minute the kernel reads each device again and sends a
+.Ql change
+of a battery whose status or capacity moved, and of an adapter that was
+plugged or unplugged, without a Notify.
+.Sh FILES
+.Bl -tag -width /sys/class/power_supply/NAME
+.It Pa /sys/class/power_supply/NAME
+A supply's files; see
+.Xr sysfs 5 .
+.El
+.Sh DIAGNOSTICS
+The boot logs each device at the debug level, which the log, the serial
+port and netconsole keep:
+.Bd -literal -offset indent
+acpi: ac: AC: \e_SB_.AC__: online 1
+acpi: battery: BAT0: \e_SB_.BAT0: _BIX, mWh, design 41440, full 25000, Li-ion L13L4A61
+.Ed
+.Pp
+with
+.Ql no battery in the slot
+or
+.Ql no reading
+in place of the figures when there are none, and each Notify:
+.Bd -literal -offset indent
+acpi: battery: BAT0: notify 0x80
+.Ed
+.Pp
+A supply whose files sysfs refused is logged once as a warning:
+.Bd -literal -offset indent
+acpi: battery: BAT0: refused: its files: E
+.Ed
+.Sh SEE ALSO
+.Xr acpi 4 ,
+.Xr sysfs 5
+.Sh BUGS
+The device's directory is on the system bus whatever the namespace's
+nesting of the device, where Linux nests it below its parents.
+The battery's alarm,
+.Fn _BTP ,
+and the files Linux gives to set charge limits are not there.

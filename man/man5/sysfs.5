@@ -1,9 +1,9 @@
-.Dd December 16, 2026
+.Dd December 21, 2026
 .Dt SYSFS 5
 .Os
 .Sh NAME
 .Nm sysfs
-.Nd the devices, input devices, display devices, network interfaces, processors, firmware, clock, backlights and sleep states under /sys
+.Nd the devices, input devices, display devices, network interfaces, processors, firmware, clock, backlights, batteries and sleep states under /sys
 .Sh DESCRIPTION
 The kernel mounts a synthetic file system at
 .Pa /sys ,
@@ -37,6 +37,9 @@ real-time clock under
 .Pa /sys/class/rtc ,
 the panel's backlights under
 .Pa /sys/class/backlight ,
+the batteries and AC adapters under
+.Pa /sys/class/power_supply ,
+which upower reads, with the uevents of their changes,
 and the sleep states under
 .Pa /sys/power .
 Any user may read it; a file opens for writing as Linux's
@@ -1264,6 +1267,37 @@ newline at most after it; another value, or other text after it, is
 .Er EINVAL .
 See
 .Xr backlight 4 .
+.It Pa /sys/class/power_supply/NAME
+A battery,
+.Pa BAT0 ,
+or an AC adapter,
+.Pa AC ,
+of the firmware's ACPI devices, named as its namespace names them and
+linked from the device's directory below
+.Pa /sys/devices/LNXSYSTM:00/LNXSYBUS:00 :
+.Pa type ,
+.Ql Battery
+or
+.Ql Mains ;
+an adapter's
+.Pa online ;
+a battery's
+.Pa status ,
+.Pa capacity ,
+.Pa energy_now ,
+.Pa energy_full ,
+.Pa energy_full_design
+and the rest of Linux's files, in millionths of a watt-hour, watt and volt,
+or with
+.Pa charge_
+names in ampere-hours where the firmware counts them, and
+.Pa uevent ,
+whose variables each
+.Ql change
+uevent carries.
+Every file is read-only.
+See
+.Xr power_supply 4 .
 .It Pa /sys/power/state
 The sleep states,
 .Ql freeze mem .
@@ -2000,6 +2034,7 @@ MODALIAS=pci:v00008086d00000A04sv000017AAsd00003978bc06sc00i00
 .Xr backlight 4 ,
 .Xr drm 4 ,
 .Xr input 4 ,
+.Xr power_supply 4 ,
 .Xr vfio 4 ,
 .Xr debugfs 5 ,
 .Xr proc 5 ,
