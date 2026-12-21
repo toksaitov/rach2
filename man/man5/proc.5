@@ -1187,7 +1187,8 @@ finds nothing to read.
 .It Pa /proc/net/tcp
 A header followed by rows for the TCP connections of
 .Dv AF_INET
-sockets, including listeners and connections still closing.
+sockets in the reader's network namespace, including listeners and
+connections still closing.
 The kernel counts connections, allocates the snapshot array, then copies
 up to the original count.
 Connections created during allocation may be included and can displace

@@ -593,6 +593,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "proc-tcp-netns",
+          "checks": "/proc/net/tcp lists, to a child in a new network namespace, the child's own listener on 127.0.0.1 alone, and to the parent its own listener and not the child's",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "netdev-status",
           "checks": "the command exits zero, returns bounded output and reports no missing input file",
           "source": "scenario"

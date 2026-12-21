@@ -6863,10 +6863,10 @@ static int procfs_gen_netarp(struct procfs_text *t)
 
 /**
  * Render /proc/net/tcp, or with `family` AF_INET6 /proc/net/tcp6: the
- * connections of sockets of that family, in the columns netstat parses, or
- * none for a caller outside the first network namespace; -ENOMEM when the
- * heap has no room for the snapshot of the connections. An AF_INET6
- * socket's connection with an IPv4 peer is in tcp6, its addresses mapped.
+ * connections of sockets of that family in the caller's network namespace,
+ * in the columns netstat parses; -ENOMEM when the heap has no room for the
+ * snapshot of the connections. An AF_INET6 socket's connection with an IPv4
+ * peer is in tcp6, its addresses mapped.
  *
  * The state numbers are Linux's, which this stack's own enumeration does not
  * match, so they are mapped (`tcp_state_to_linux`): a reader prints the name
@@ -6886,9 +6886,6 @@ static int procfs_gen_nettcp(struct procfs_text *t, int family)
 
     if (n < 0) {
         return -ENOMEM;
-    }
-    if (!net_ns_seen()) {
-        n = 0;
     }
     ap_str(t, family == AF_INET6 ? PROCFS_NETTCP6_HEADER : PROCFS_NETTCP_HEADER);
     for (i = 0; i < n; i++) {

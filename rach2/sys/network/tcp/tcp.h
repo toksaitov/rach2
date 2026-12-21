@@ -902,8 +902,9 @@ struct tcp_row {
 };
 
 /**
- * Copy the control blocks into rows of an array from `kmalloc`, set
- * `*rows` to it, and return how many, or -1 with no memory.
+ * Copy the control blocks of the caller's network namespace
+ * (`net_ns_here`) into rows of an array from `kmalloc`, set `*rows` to it,
+ * and return how many, or -1 with no memory.
  *
  * The blocks are counted under `net_lock`, the array allocated outside it,
  * and the blocks copied under it again, at most as many as were counted. A

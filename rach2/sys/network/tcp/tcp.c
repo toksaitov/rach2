@@ -5889,6 +5889,7 @@ void tcp_count(struct tcp_counts *c)
 int tcp_snapshot(struct tcp_row **rows)
 {
     uint32_t flags;
+    const struct netns *ns = net_ns_here();
     const struct tcb *t;
     struct tcp_row *out;
     int n = 0, room;
@@ -5896,7 +5897,7 @@ int tcp_snapshot(struct tcp_row **rows)
     *rows = NULL;
     flags = net_lock();
     for (t = tcbs; t; t = t->next) {
-        n++;
+        n += t->ns == ns;
     }
     net_unlock(flags);
     if (n == 0) {
@@ -5910,6 +5911,9 @@ int tcp_snapshot(struct tcp_row **rows)
     n = 0;
     flags = net_lock();
     for (t = tcbs; t && n < room; t = t->next) {
+        if (t->ns != ns) {
+            continue;
+        }
         out[n].family = t->family;
         out[n].local_ip = t->local_ip;
         out[n].local_port = t->local_port;

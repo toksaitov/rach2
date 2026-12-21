@@ -29,6 +29,12 @@ uint32_t sock_filter_run(const struct sock_fprog_k *prog, const struct sock_filt
     return 0xffffffffu;
 }
 
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
 /** The model's segments come in on no card. */
 uint32_t socket_rx_ifindex(void)
 {

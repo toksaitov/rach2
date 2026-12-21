@@ -2,6 +2,7 @@
  * procfilesmusl.c: the installed programs that read the machine's /proc
  * files, and the thread names a program writes there.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -10,7 +11,10 @@
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -320,6 +324,105 @@ static void ipv6_rows(void)
     }
 }
 
+/** Bind `fd` to a free port of 127.0.0.1 and listen: the port, or -1. */
+static int listen_loopback(int fd)
+{
+    struct sockaddr_in a;
+    socklen_t len = sizeof(a);
+
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 1) != 0 ||
+        getsockname(fd, (struct sockaddr *)&a, &len) != 0) {
+        return -1;
+    }
+    return ntohs(a.sin_port);
+}
+
+/** Count the listeners in /proc/net/tcp, 0 when it cannot be read, and set
+ * `*found` when one of them is at `port`. */
+static int listeners(int port, int *found)
+{
+    char line[512];
+    unsigned at, state;
+    int n = 0;
+    FILE *f = fopen("/proc/net/tcp", "r");
+
+    *found = 0;
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, " %*d: %*8x:%4x %*8x:%*4x %2x", &at, &state) == 2 && state == 0x0a) {
+            n++;
+            *found |= (int)at == port;
+        }
+    }
+    if (f != NULL) {
+        fclose(f);
+    }
+    return n;
+}
+
+/**
+ * Check that /proc/net/tcp lists the connections of the reader's network
+ * namespace: a child in a new one, which listens on that namespace's
+ * loopback, reads its own listener alone, and the parent its own and not the
+ * child's.
+ */
+static void netns_rows(void)
+{
+    int mine, theirs = -1, found, other, n, fd, up[2], done[2];
+    int status = -1;
+    struct ifreq ifr;
+    char c = 0;
+    pid_t pid;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    mine = listen_loopback(fd);
+    if (mine < 0 || pipe(up) != 0 || pipe(done) != 0) {
+        check("proc-tcp-netns", 0, "no listener or pipes to begin with");
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        int s, l;
+
+        close(up[0]);
+        close(done[1]);
+        close(fd);
+        if (unshare(CLONE_NEWNET) != 0) {
+            _exit(2);
+        }
+        s = socket(AF_INET, SOCK_DGRAM, 0);
+        memset(&ifr, 0, sizeof(ifr));
+        strcpy(ifr.ifr_name, "lo");
+        ifr.ifr_flags = IFF_UP;
+        l = socket(AF_INET, SOCK_STREAM, 0);
+        if (ioctl(s, SIOCSIFFLAGS, &ifr) != 0 || (theirs = listen_loopback(l)) < 0) {
+            _exit(3);
+        }
+        n = listeners(theirs, &found);
+        listeners(mine, &other);
+        if (write(up[1], &theirs, sizeof(theirs)) != (ssize_t)sizeof(theirs) ||
+            read(done[0], &c, 1) != 0) {
+            _exit(4);
+        }
+        _exit(n == 1 && found && (!other || mine == theirs) ? 0 : 5);
+    }
+    close(up[1]);
+    close(done[0]);
+    n = pid > 0 && read(up[0], &theirs, sizeof(theirs)) == (ssize_t)sizeof(theirs);
+    listeners(mine, &found);
+    listeners(theirs, &other);
+    close(done[1]);
+    if (pid > 0) {
+        waitpid(pid, &status, 0);
+    }
+    check("proc-tcp-netns", n && status == 0 && found && (!other || mine == theirs),
+          "/proc/net/tcp did not list the reader's network namespace's listeners alone");
+    close(up[0]);
+    close(fd);
+}
+
 /** Check the network table field count and traffic counters. */
 static void netdev_rows(void)
 {
@@ -547,6 +650,7 @@ int main(int argc, char **argv)
     route_rows();
     socket_rows();
     ipv6_rows();
+    netns_rows();
     netdev_rows();
     interrupt_rows();
     thread_name_rows();
