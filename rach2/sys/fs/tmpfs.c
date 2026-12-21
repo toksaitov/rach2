@@ -763,7 +763,8 @@ static int32_t tmpfs_write(struct vfs_mount *mnt, void *handle, const void *buf,
 /** The `truncate` of tmpfs: a regular file's new size (`shmem_truncate`),
  * which sets its modification and change times; -EISDIR for a directory,
  * -EINVAL for any other node and for a file of memfd_secret whose size is
- * set already, or -EPERM where the seals forbid the size. */
+ * set already, -EPERM where the seals forbid the size, or the error of
+ * `shmem_truncate`. */
 static int tmpfs_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct tmpfs_node *n = (struct tmpfs_node *)handle;
@@ -1303,7 +1304,8 @@ static int tmpfs_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
  * against growth, with the size kept or not, or a hole in a file sealed
  * against writing, is -EPERM, any other mode -EOPNOTSUPP, as is every call
  * on a file of memfd_secret, and a node that is not a regular file -ENODEV;
- * a failed allocation answers the error of `shmem_allocate`.
+ * a failed allocation answers the error of `shmem_allocate`, and a hole
+ * that of `shmem_punch`.
  */
 static int tmpfs_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
                            uint64_t len)
@@ -1323,9 +1325,9 @@ static int tmpfs_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, u
         if (n->seals & (TMPFS_SEAL_WRITE | TMPFS_SEAL_FUTURE_WRITE)) {
             return -EPERM;
         }
-        shmem_punch(&n->data, offset, len);
+        rc = shmem_punch(&n->data, offset, len);
         stamp(n, STAMP_M | STAMP_C);
-        return 0;
+        return rc;
     }
     if (mode & ~FALLOC_KEEP_SIZE) {
         return -EOPNOTSUPP;

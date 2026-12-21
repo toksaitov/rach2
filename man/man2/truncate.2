@@ -215,6 +215,9 @@ ext2 was given a nonregular file.
 .It Er EIO
 The device was removed, an input/output operation failed, or KRFFS
 could not resolve or resize the file.
+A tmpfs file that shrinks to a length inside a page in swap keeps its
+length when that page cannot be read back, since the part of it past the
+new end is zeroed first.
 .It Er EISDIR
 .Fn truncate
 was given a directory.
@@ -231,6 +234,8 @@ directory entries.
 .It Er ENOMEM
 No memory is left for a path page or an open file description, or
 exFAT could not allocate a node for the containing directory.
+A tmpfs file that shrinks to a length inside a page in swap keeps its
+length when no frame is free to read that page back into.
 .It Er ENOSPC
 A KRFFS, FAT32, or exFAT file system has insufficient space to extend
 the file.

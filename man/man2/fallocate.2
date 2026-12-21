@@ -135,6 +135,12 @@ is append-only and
 .Fa mode
 has a flag but
 .Dv FALLOC_FL_KEEP_SIZE .
+.It Bq Er EIO
+A hole in a tmpfs file covers part of a page in swap, which is zeroed in
+memory, and the page cannot be read back.
+The range before that page reads as zeros already.
+.It Bq Er ENOMEM
+The same, when no frame is free to read the page back into.
 .It Bq Er EOPNOTSUPP
 .Fa fd
 is a block device or a file of a file system without the operation, or

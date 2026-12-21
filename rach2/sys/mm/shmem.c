@@ -533,32 +533,33 @@ static int holds_from(const struct shmem *sh, uint32_t first)
 
 int shmem_truncate(struct shmem *sh, uint64_t size)
 {
-    uint32_t keep;
-    uintptr_t last;
+    uint32_t keep, tail = (uint32_t)(size % PAGE_SIZE);
+    uintptr_t *e, last;
+    int rc;
 
     if (size > SHMEM_MAX_SIZE) {
         return -EFBIG;
     }
     keep = (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
+    /* The tail first, so that a page that cannot be read changes nothing. */
+    while (tail && size < sh->size && (e = slot(sh, keep - 1u, 0)) != NULL && IS_SWAP(*e)) {
+        rc = swap_in(sh, keep - 1u);
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    last = tail ? shmem_resident(sh, keep - 1u) : 0;
+    if (last) {
+        uint32_t flags;
+        uint8_t *page = kmap_cpu(last, &flags);
+
+        k_memset(page + tail, 0, PAGE_SIZE - tail);
+        kunmap_cpu(page, flags);
+    }
     if (sh->maps && (size < sh->size || holds_from(sh, keep))) {
         filemap_shmem_cut(sh, keep);
     }
     cut_pages(sh, keep, 0);
-    if (size % PAGE_SIZE) {
-        uintptr_t *e;
-
-        /* The tail is zeroed in the frame, so a page in swap comes back. */
-        while ((e = slot(sh, keep - 1u, 0)) != NULL && IS_SWAP(*e) && swap_in(sh, keep - 1u) >= 0) {
-        }
-    }
-    last = keep ? shmem_resident(sh, keep - 1u) : 0;
-    if (size % PAGE_SIZE && last) {
-        uint32_t flags;
-        uint8_t *page = kmap_cpu(last, &flags);
-
-        k_memset(page + size % PAGE_SIZE, 0, PAGE_SIZE - (uint32_t)(size % PAGE_SIZE));
-        kunmap_cpu(page, flags);
-    }
     sh->size = size;
     return 0;
 }
@@ -702,10 +703,11 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
     return 0;
 }
 
-void shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
+int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
 {
     uint64_t end = off + len > (uint64_t)sh->npages << 12 ? (uint64_t)sh->npages << 12 : off + len;
     uint64_t i;
+    int rc;
 
     for (i = off >> 12; off < end && i << 12 < end; i++) {
         uint64_t start = i << 12;
@@ -727,9 +729,11 @@ void shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
             continue;
         }
         if (IS_SWAP(*e)) {
-            if (swap_in(sh, (uint32_t)i) >= 0) {
-                i--; /* zero it in its frame; the table may have moved */
+            rc = swap_in(sh, (uint32_t)i);
+            if (rc < 0) {
+                return rc;
             }
+            i--; /* zero it in its frame; the table may have moved */
             continue;
         }
         if (from == 0 && to == PAGE_SIZE && sh->maps == 0) {
@@ -743,6 +747,7 @@ void shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
         k_memset(page + from, 0, to - from);
         kunmap_cpu(page, flags);
     }
+    return 0;
 }
 
 /** The condition of the wait of `free_all`: no swapoff reads `arg`. */

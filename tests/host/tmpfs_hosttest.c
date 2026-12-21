@@ -1074,6 +1074,49 @@ static void allocation(void)
     CHECK(frames_in_use() == frames);
 }
 
+/**
+ * A page in swap that cannot be read back, as every entry is here, since
+ * swap_none.c names no slot: a truncation that would zero its part past a
+ * smaller end, and a hole that ends inside it, fail with EIO and leave the
+ * page and the size as they were, so that no growth later reads its old
+ * bytes past the end. A growth and a hole that covers the page whole read
+ * nothing; once the hole has taken the slot, the truncation is made. The
+ * entry takes the frame's place as `shmem_reclaim` puts it there.
+ */
+static void unreadable_tail(void)
+{
+    char buf[8];
+    void *f = make(NULL, "sw", 0644);
+    struct shmem *sh = tmpfs_shmem(f);
+    int frames = frames_in_use();
+    uintptr_t *e, phys;
+
+    CHECK(sh != NULL && tmpfs_write(&mnt, f, "abcdefgh", 8, PAGE_SIZE + 100) == 8);
+    e = slot(sh, 1, 0);
+    CHECK(e != NULL && *e != 0 && !IS_SWAP(*e) && frames_in_use() == frames + 1);
+    phys = *e;
+    *e = (uintptr_t)PTE_SWAPMARK;
+    sh->held--;
+    sh->swapped++;
+    _swapped++;
+    disown(sh, phys);
+    free_frame(phys);
+    CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == -EIO && sh->size == PAGE_SIZE + 108 &&
+          IS_SWAP(*slot(sh, 1, 0)));
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE + 102, 2) == -EIO && IS_SWAP(*slot(sh, 1, 0)));
+    CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 200, 1) == 0 && sh->size == PAGE_SIZE + 200 &&
+          IS_SWAP(*slot(sh, 1, 0)));
+    CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE, PAGE_SIZE) == 0 && *slot(sh, 1, 0) == 0 &&
+          sh->swapped == 0);
+    CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == 0 && sh->size == PAGE_SIZE + 102);
+    k_memset(buf, 0x5A, sizeof(buf));
+    CHECK(tmpfs_read(&mnt, f, buf, 8, PAGE_SIZE + 98) == 4 && all_zero(buf, 4));
+    CHECK(frames_in_use() == frames);
+    CHECK(tmpfs_unlink(&mnt, NULL, "sw") == 0);
+    tmpfs_put(&mnt, f);
+    CHECK(frames_in_use() == frames);
+}
+
 /** Make the file `name` in the root with one page in each of leaves 0 to
  *  3, so that its table is the four leaves, each present. Returns it,
  *  held. */
@@ -1388,6 +1431,7 @@ int main(void)
     inodes();
     limit_options();
     allocation();
+    unreadable_tail();
     give_way_per_leaf();
     rename_exchange();
     rename_whiteout();

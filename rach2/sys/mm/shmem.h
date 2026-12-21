@@ -126,11 +126,18 @@ int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off);
  * passes SHMEM_MAX_SIZE. */
 int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t off);
 
-/** Set the size, freeing the pages past it, which it first takes out of
+/**
+ * Set the size, freeing the pages past it, which it first takes out of
  * every region that maps them (`filemap_shmem_cut`), and their slots of
- * swap; the part of the last page past the new end is zeroed, read back
- * from swap first, so that it reads as zeros if the file grows again, as on
- * Linux. 0, or -EFBIG past SHMEM_MAX_SIZE. May sleep for that read. */
+ * swap. The part of the last page past the new end is zeroed in its frame
+ * before any page goes, so that it reads as zeros if the file grows again,
+ * as Linux's shmem_undo_range zeroes its partial folio; for a smaller size
+ * a page in swap is read back for it first, which may sleep, while past an
+ * end that grows or stays the bytes were past the old end too. 0; -EFBIG
+ * past SHMEM_MAX_SIZE; or -ENOMEM or -EIO, with nothing changed, when that
+ * page could not be read back, since its slot would keep the old bytes for
+ * a read past the end after a growth.
+ */
 int shmem_truncate(struct shmem *sh, uint64_t size);
 
 /** The frame of page `pgoff`, allocated zeroed when there is none and read
@@ -191,8 +198,9 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len);
  * while one does, and the parts of the pages at its ends are zeroed. A page
  * in swap covered whole gives its slot back; one at an end is read back
  * first, which may sleep. The walk passes over a leaf the table does not
- * have whole. */
-void shmem_punch(struct shmem *sh, uint64_t off, uint64_t len);
+ * have whole. 0, or -ENOMEM or -EIO when a page at an end could not be read
+ * back, the pages before it made zeros already. */
+int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len);
 
 /** Free every page, its slot of swap and the policies of the pages; the
  * size is 0 after. Nothing here sleeps; a table that is `swap` is freed
