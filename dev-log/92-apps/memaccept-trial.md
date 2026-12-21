@@ -172,3 +172,21 @@ Cases 3 to 5 ran again on 22 December, on #6663's queued AHCI commands. All thre
 * `bkl/long`: the writeback thread had no hold of 16 ms or more. The longest of any thread over the run was 19365 us, by memload.
 
 The run's records are in /var/tmp/6628-v/ncq-20261222 on the testing host, readable by every team account, without the run's password and rdpd's credentials. Of the list's acceptance, case 1 alone is left, for the installed root with the fonts link.
+
+## Cases 2 and 1 with queued commands
+
+At the manager's go of 01:14, cases 2 and 1 ran in a second trial boot of the same kernel, 57d48b8e1a65, on 22 December. Case 2 passed. Case 1 passed on the machine for the first time, every program alive to its end, but failed by its probes. Of the five cases at this kernel, case 1's probes alone are out of bounds.
+
+**The run.** As above, with case 1 added since the installed 1687f4b54 holds 0b4e945d4's fonts link. The boot answered 32 s after its reboot with `NCQ, 8 commands at once`; the settings read back as in the first boot. `trial.sh run -c 2,1 -s 6` ran from 01:27:01 to 02:02 (UTC+6). The boot back to the release took 50 s, both slots then read 63649415b5b3, and the lock was freed at 02:08.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | pgsteal kswapd, direct | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped | OOM kills | Earlier runs | Debian |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 stall | PASS | 188 s | 81.7 s, 53.6 s | 233042, 1838151 | 2163049, 1022400 | 0.40 s | 94, 0, 2.97 s | 4, 0 | 1 | PASS at a98409a8a, 356 s | FAIL by design, 201 s |
+| 1 workload | FAIL by its probes; PASS on the machine | 1862 s | 185.3 s, 30.7 s | 793953, 827528 | 4463529, 119982 | 1.28 s | 922, 0, 6.57 s | 31, 1 | none | FAIL at a98409a8a, 1836 s, Unity 139 | loads PASS in 906 s |
+
+* Case 2 killed the worker at 500 alone, reason stall, 36.3 s after the touches began, with 8388124 kB of swap free; the least touches of a living worker in 5 s were 23886. The load that makes progress wrote 20306 MiB with no death.
+* Case 1 ran Unity, Rider, CLion and Steam in the owner's account on headless desktops for 1800 s, with the 2 GiB tmpfs and the 4 GiB cycler from 903 s. All four lived to the end and every runner exited 0; Unity's editor no longer ends on the missing fonts link. Swap in use at most 7502940 kB, the least MemAvailable 559904 kB, the tmpfs read back with 0 bad pages, the cycler made 14552 sweeps, and nothing was killed.
+* Case 1's probes: ping's longest gaps were 1.22 s at 01:46:51, as the tmpfs and the cycler started, and 1.28 s at 02:01:26, near the case's end. Two SSH probes of 922 took more than 3 s, 6.48 s at 01:36:59 and 6.57 s at 01:37:32, and one remote desktop connection, begun at 01:36:58, got no new frame for 5 s and was dropped at 01:37:38. In that minute the machine was not short of memory: MemAvailable fell from 5.7 to 3.8 GB, swap had 16.5 GB free, and reclaim took frames from the caches with nothing written back. The big lock's longest hold in it was 60503 us, by Rider's backend. The longest hold of the run, 171873 us by Unity's AssetImportWork, came about a minute earlier. What delayed the probes in that minute is not traced.
+* `bkl/long`: the writeback thread had no hold of 16 ms or more.
+
+The run's records are in /var/tmp/6628-v/cases21-20261222 on the testing host, readable by every team account, without the run's password and rdpd's credentials; Unity's files are in `target/w/unity/`, the dropped connection's client log in `rdp-1797881818.out`.
