@@ -1,0 +1,553 @@
+mounts ready
+children ready
+phase 0
+bkl_hold_max_us 348103
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
+2960424 20181 0 4002 2 1620 load 128 31 0xffffffff80135ced 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+2984422 22572 0 4399 1 1621 load 128 31 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3024421 20689 1128 4261 1 1621 load 128 31 0xffffffff80135d34 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3044422 17690 0 4000 3 1620 load 128 31 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3144424 18785 0 4000 0 1622 load 128 31 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3192420 16996 0 3999 2 1623 load 128 31 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3232422 38474 0 4422 3 1620 load 128 31 0xffffffff8024207f 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3256424 20709 0 4012 0 1622 load 128 31 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3276422 16144 0 4005 1 1621 load 128 31 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3340421 17209 0 4000 2 1623 load 128 31 0xffffffff80135ced 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3376441 16760 0 4029 0 1622 load take 1 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3412425 16488 0 4001 0 1622 load 128 31 0xffffffff80239754 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3464422 16264 0 4009 2 1623 load 128 31 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3516421 16074 0 4005 2 1623 load 128 31 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+ticks 23 lost 0
+count comm pc[8]
+1 load 0xffffffff80135d34 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+1 load 0xffffffff8024207f 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+1 load 0xffffffff80242077 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+3 load 0xffffffff80135ce0 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+2 load 0xffffffff80135ced 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+1 load 0xffffffff80239754 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+14 load 0xffffffff80135ce4 0xffffffff8029bc69 0xffffffff8029c9f2 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+kind number calls wall_us holds held_us wait_us
+syscall 0 36 108886 34 379 86497
+syscall 1 2 86 0 0 0
+syscall 2 34 512975 66 1443 510173
+syscall 3 37 70601 33 247 70330
+syscall 4 2 59 2 59 0
+syscall 5 32 138650 32 362 138255
+syscall 9 9 44 19 2 5
+syscall 10 4 61 4 1 11
+syscall 11 5 93 5 19 1
+syscall 12 2 0 2 0 0
+syscall 13 14 426 14 426 0
+syscall 14 39 14 0 0 0
+syscall 15 1 1 1 1 0
+syscall 20 1 76 1 52 23
+syscall 23 1 598239 1 4 0
+syscall 31 32 934073 32 572465 342869
+syscall 33 1 0 1 0 0
+syscall 39 1 0 0 0 0
+syscall 40 2 0 2 0 0
+syscall 56 4 21595 4 115 21480
+syscall 57 3 1080 3 1081 0
+syscall 59 4 770 4 771 0
+syscall 60 0 0 4 99 35887
+syscall 61 5 3155 2 37 0
+syscall 63 1 0 1 0 0
+syscall 72 1 0 0 0 0
+syscall 102 3 0 0 0 0
+syscall 110 1 0 0 0 0
+syscall 128 1 1020219 1 73 16642
+syscall 158 4 1 4 1 0
+syscall 202 8 572745 0 0 0
+syscall 218 6 1 6 1 0
+syscall 231 0 0 2 346 0
+syscall 293 1 4 1 4 0
+vector 0 0 0 9 351 16479
+vector 14 157 0 112 151 1
+vector 32 288 0 0 0 0
+vector 49 2 0 0 0 0
+take 1 0 0 18 18857 106375
+slept 0 0 0 3 29 21460
+slept 23 0 0 2 7 99
+slept 31 0 0 1 18789 1
+slept 128 0 0 1 2 35
+kthread 5 0 0 4 143 67973 kueventd
+kthread 0 0 0 5 47 6016 idle
+ioctl_lost 0
+bkl_hold_max_us 348103
+phase complete
+phase 1
+bkl_hold_max_us 348103
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
+3580421 38795 0 4026 1 1629 load 128 2 0xffffffff801a6b56 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+3620419 36884 0 4006 0 1632 load 128 2 0xffffffff801a755d 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+3664416 40051 0 4004 3 1630 load 128 2 0xffffffff801a755a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+3712421 46998 0 4007 2 1631 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+3752420 39226 0 4005 1 1629 load 128 2 0xffffffff802f699a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+3792435 37103 0 4017 2 1631 load 128 2 0xffffffff802f69a7 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+3848420 52499 0 4000 3 1630 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+3900420 50464 0 4002 1 1629 load 128 2 0xffffffff8047f674 0xffffffff802e0aa4 0xffffffff802f6902 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c
+3956421 52907 0 4000 0 1632 load 128 2 0xffffffff801a755d 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4008422 50553 0 4000 3 1630 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4064421 53028 0 4467 1 1629 load 128 2 0xffffffff802f699a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4120420 53151 0 4008 0 1632 load 128 2 0xffffffff801a755a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4160421 38993 0 4001 2 1631 load 128 2 0xffffffff802f6998 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4212420 49741 0 4000 3 1630 load 128 2 0xffffffff802f699a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4268418 52371 0 4003 0 1632 load 128 2 0xffffffff802f699a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4320421 50752 0 4004 3 1630 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4372422 49557 0 4974 1 1629 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4428421 52661 0 4000 2 1631 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4476428 47181 0 4006 3 1630 load 128 2 0xffffffff802f69a7 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4536421 57259 0 4066 0 1632 load 128 2 0xffffffff801a755a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4592421 52508 0 4018 1 1629 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4656418 62007 13 4037 2 1631 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4708420 49617 0 4002 3 1630 load 128 2 0xffffffff801a754a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4764421 52323 0 4010 1 1629 load 128 2 0xffffffff802f69aa 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4816421 51396 0 4000 0 1632 load 128 2 0xffffffff801a7556 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4868420 49972 19 4000 2 1631 load 128 2 0xffffffff801a755d 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+4960704 88234 33389 11554 2 1631 load 128 2 0xffffffff802f6998 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+5108428 146837 81309 11294 0 1632 load 128 2 0xffffffff802f69aa 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+5308429 198421 141814 17907 1 1629 load 128 2 0xffffffff802f6998 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+5376471 63956 10667 7000 3 1630 load 128 2 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+5548887 165159 105465 17763 2 1631 load 128 2 0xffffffff802f69a2 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+5652425 96308 42347 7001 0 1632 load 128 2 0xffffffff801a755d 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+ticks 356 lost 0
+count comm pc[8]
+40 load 0xffffffff801a755a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+11 load 0xffffffff802f69a7 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+2 load 0xffffffff802f69a2 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+2 load 0xffffffff802e06ca 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+23 load 0xffffffff801a6b56 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+1 load 0xffffffff8047f674 0xffffffff802e0aa4 0xffffffff802f6902 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c
+4 load 0xffffffff801a7564 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+1 load 0xffffffff801a7566 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+9 load 0xffffffff801a7553 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+121 load 0xffffffff801a7562 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+47 load 0xffffffff802f6998 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+15 load 0xffffffff802f699a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+5 load 0xffffffff801a754a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+1 load 0xffffffff802f6841 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+12 load 0xffffffff801a756a 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+12 load 0xffffffff801a755d 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+2 load 0xffffffff801a755f 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+1 load 0xffffffff8025a64a 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245 0xffffffff8015f385
+14 load 0xffffffff801a7556 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+1 load 0xffffffff802f6993 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+1 load 0xffffffff801a7707 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+8 load 0xffffffff801a6b50 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+3 load 0xffffffff801a7540 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+2 load 0xffffffff801a7542 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+1 load 0xffffffff802e06b4 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+1 load 0xffffffff802420af 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+2 load 0xffffffff801a754c 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+14 load 0xffffffff802f69aa 0xffffffff802f7081 0xffffffff802ff1e0 0xffffffff80301c37 0xffffffff80152731 0xffffffff8015426c 0xffffffff80154574 0xffffffff8015f245
+kind number calls wall_us holds held_us wait_us
+syscall 0 2246 4445039 2244 4863 4428476
+syscall 1 4 72 0 0 0
+syscall 2 66 3194161 99 2093694 1099244
+syscall 3 69 512039 64 4681 506146
+syscall 4 2 598 2 598 0
+syscall 5 32 338 32 119 198
+syscall 9 9 136 19 2 92
+syscall 10 4 37 4 0 0
+syscall 11 5 222 5 22 178
+syscall 12 2 1 2 0 0
+syscall 13 14 323 14 323 0
+syscall 14 42 18 0 0 0
+syscall 15 1 1 1 1 0
+syscall 20 1 68 1 67 0
+syscall 23 1 2150807 1 7 0
+syscall 33 1 0 1 0 0
+syscall 39 1 0 0 0 0
+syscall 40 2 1 2 1 0
+syscall 56 4 41727 4 303 41424
+syscall 57 3 2012 3 2012 0
+syscall 59 4 20582 5 16581 3956
+syscall 60 0 0 4 359 7003
+syscall 61 7 13449 2 25 0
+syscall 63 1 0 1 0 0
+syscall 72 1 0 0 0 0
+syscall 102 3 0 0 0 0
+syscall 110 1 0 0 0 0
+syscall 128 2 2337570 2 32 892
+syscall 158 4 2 4 2 0
+syscall 202 8 2091805 0 0 0
+syscall 218 6 2 6 2 0
+syscall 231 0 0 3 286 5
+syscall 293 1 5 1 5 0
+vector 0 0 0 12 2749 60
+vector 14 160 0 112 304 72
+vector 32 631 0 5 36 3438
+vector 49 2 0 1 54 44
+take 1 0 0 20 369 75306
+slept 0 0 0 2 3 0
+slept 23 0 0 2 25 72
+slept 59 0 0 1 15 0
+slept 128 0 0 2 142 2538
+kthread 0 0 0 13 70 3629 idle
+kthread 5 0 0 7 147 160235 kueventd
+ioctl_lost 0
+bkl_hold_max_us 348103
+phase complete
+phase 2
+bkl_hold_max_us 348103
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
+ticks 0 lost 0
+count comm pc[8]
+kind number calls wall_us holds held_us wait_us
+syscall 0 36 109638 34 166 22964
+syscall 1 2 28 0 0 0
+syscall 2 66 139635 99 1488 114164
+syscall 3 69 160230 64 2179 151383
+syscall 4 2 91 2 91 0
+syscall 5 32 2533 32 106 2389
+syscall 9 19 2437 40 571 1678
+syscall 10 4 10 4 1 2
+syscall 11 14 35547 14 137 9101
+syscall 12 4 3 4 0 0
+syscall 13 14 275 14 275 0
+syscall 14 34 18 0 0 0
+syscall 15 1 1 1 1 0
+syscall 20 1 45 1 44 0
+syscall 23 1 226741 1 4 0
+syscall 33 1 0 1 0 0
+syscall 39 1 0 0 0 0
+syscall 40 2 1 2 1 0
+syscall 56 4 80 4 79 0
+syscall 57 3 1241 3 1241 0
+syscall 59 4 14669 4 14687 0
+syscall 60 0 0 4 109 4258
+syscall 61 3 11260 2 29 0
+syscall 63 1 1 1 1 0
+syscall 72 33 23 0 0 0
+syscall 102 3 0 0 0 0
+syscall 110 1 0 0 0 0
+syscall 158 4 3 4 3 0
+syscall 202 13 196026 0 0 0
+syscall 217 64 252487 64 111240 111347
+syscall 218 6 2 6 2 0
+syscall 231 0 0 2 332 0
+syscall 293 1 6 1 6 0
+vector 0 0 0 7 2432 1640
+vector 14 170 0 113 257 0
+vector 32 134 0 10 70 189
+take 1 0 0 24 19787 77055
+slept 0 0 0 8 6527 50819
+slept 23 0 0 1 5 0
+slept 60 0 0 1 24 0
+slept 217 0 0 4 13190 9071
+kthread 0 0 0 37 392 0 idle
+ioctl_lost 0
+bkl_hold_max_us 348103
+phase complete
+phase 3
+bkl_hold_max_us 348103
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
+5992431 26871 14574 9927 2 1649 load 128 310 0xffffffff804ad134 0xffffffff8022a658 0xffffffff8022c954 0xffffffff8028b732 0xffffffff8028bc7c 0xffffffff8028bf1b 0xffffffff8011bc59 0xffffffff804841cd
+6061081 18443 14518 10581 0 1650 load 128 310 0xffffffff804ad134 0xffffffff802780ce 0xffffffff8027980e 0xffffffff8023caa5 0xffffffff8022c7e4 0xffffffff8028b732 0xffffffff8028bc7c 0xffffffff8028bf1b
+6130242 65267 42142 30361 3 1648 load 128 310 0xffffffff804ad134 0xffffffff8022a658 0xffffffff8022b59b 0xffffffff8022b810 0xffffffff804841cd 0xffffffff8048516a 0xffffffff804853bc 0xffffffff80424c55
+6183637 32376 28212 16176 0 1647 load 128 310 0xffffffff8028b6ab 0xffffffff8028bc7c 0xffffffff8028bf1b 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+6324477 131915 83187 81095 2 1649 load take 1 0xffffffff80231e9b 0xffffffff80232026 0xffffffff80233c46 0xffffffff802284b7 0xffffffff80229510 0xffffffff8022a658 0xffffffff8022c954 0xffffffff8028b732
+6369642 40650 18593 17196 1 1650 load take 1 0xffffffff804ad134 0xffffffff8022a658 0xffffffff8022c954 0xffffffff8028b732 0xffffffff8028bc7c 0xffffffff8028bf1b 0xffffffff8011bc59 0xffffffff804841cd
+ticks 28 lost 0
+count comm pc[8]
+1 load 0xffffffff80277e70 0xffffffff8023caa5 0xffffffff8028b71a 0xffffffff8028bc7c 0xffffffff8028bf1b 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a
+6 load 0xffffffff804ad134 0xffffffff8022a658 0xffffffff8022c954 0xffffffff8028b732 0xffffffff8028bc7c 0xffffffff8028bf1b 0xffffffff8011bc59 0xffffffff804841cd
+1 load 0xffffffff8028b6ab 0xffffffff8028bc7c 0xffffffff8028bf1b 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307 0xffffffff8010063b
+1 load 0xffffffff804ad134 0xffffffff802780ce 0xffffffff8027980e 0xffffffff8023caa5 0xffffffff8022c7e4 0xffffffff8028b732 0xffffffff8028bc7c 0xffffffff8028bf1b
+1 load 0xffffffff804216e6 0xffffffff80422515 0xffffffff802290a8 0xffffffff8022a658 0xffffffff8022b59b 0xffffffff8022b810 0xffffffff804841cd 0xffffffff8048516a
+1 load 0xffffffff8023a68f 0xffffffff8028b732 0xffffffff8028bc7c 0xffffffff8028bf1b 0xffffffff8011bc59 0xffffffff804841cd 0xffffffff8048516a 0xffffffff80485307
+1 load 0xffffffff80231e9b 0xffffffff80232026 0xffffffff80233c46 0xffffffff802284b7 0xffffffff80229510 0xffffffff8022a658 0xffffffff8022c954 0xffffffff8028b732
+15 load 0xffffffff804ad134 0xffffffff8022a658 0xffffffff8022b59b 0xffffffff8022b810 0xffffffff804841cd 0xffffffff8048516a 0xffffffff804853bc 0xffffffff80424c55
+1 load 0xffffffff8022b50c 0xffffffff8022b810 0xffffffff804841cd 0xffffffff8048516a 0xffffffff804853bc 0xffffffff80424c55 0xffffffff801003df 0xffffffff80237a9f
+kind number calls wall_us holds held_us wait_us
+syscall 0 36 260840 34 184 0
+syscall 1 2 780 0 0 0
+syscall 2 34 348576 66 1691 323920
+syscall 3 37 14850 33 178 14628
+syscall 4 2 144 2 144 0
+syscall 5 32 143 32 98 0
+syscall 9 73 151838 147 717 113094
+syscall 10 4 6 4 0 0
+syscall 11 69 272651 69 8272 43571
+syscall 12 2 1 2 0 0
+syscall 13 14 167 14 167 0
+syscall 14 38 21 0 0 0
+syscall 15 1 1 1 1 0
+syscall 20 1 52 1 51 0
+syscall 23 1 755664 1 5 0
+syscall 33 1 0 1 1 0
+syscall 39 33 23 0 0 0
+syscall 40 2 1 2 1 0
+syscall 56 4 54 4 54 0
+syscall 57 3 8224 3 8669 0
+syscall 59 4 11203 5 10121 1229
+syscall 60 0 0 4 4440 9069
+syscall 61 5 15034 2 19 0
+syscall 63 1 0 1 0 0
+syscall 72 1 1 0 0 0
+syscall 102 3 0 0 0 0
+syscall 110 1 0 0 0 0
+syscall 128 1 1002721 1 6 0
+syscall 158 4 2 4 2 0
+syscall 202 30 753969 0 0 0
+syscall 218 6 2 6 2 0
+syscall 231 0 0 2 893 0
+syscall 293 1 4 1 4 0
+syscall 310 32 1259624 32 294753 42083
+vector 0 0 0 5 784 1183
+vector 14 33025 0 112 321 0
+vector 32 324 0 63 321 4276
+vector 49 1 0 1 57 0
+take 1 0 0 44 92056 435086
+slept 0 0 0 54 7647 105504
+slept 23 0 0 2 7 0
+slept 60 0 0 1 71 3654
+slept 128 0 0 1 4 73
+slept 231 0 0 1 272 0
+slept 310 0 0 61 234804 502702
+kthread 0 0 0 227 16036 388604 idle
+kthread 9 0 0 1 10 29092 rcu_sched
+kthread 5 0 0 3 135680 91108 kueventd
+ioctl_lost 0
+bkl_hold_max_us 348103
+phase complete
+BKL INDEX OK
+mounts ready
+children ready
+phase 0
+bkl_hold_max_us 580704
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
+5348776 23749 14413 8741 1 1621 load 128 31 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5368757 18518 11164 8732 2 1622 load 128 31 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5413109 28258 20241 11446 3 1620 load 128 31 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5452140 35938 25138 12105 1 1621 load 128 31 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5484035 25806 17194 11676 3 1620 load 128 31 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5560492 67179 58898 28149 1 1621 load 128 31 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5592714 27718 19963 15177 0 1623 load 128 31 0xffffffff80136956 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5701111 25873 18081 8150 1 1621 load 128 31 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5784385 66960 57143 23602 1 1621 load 128 31 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5800777 16280 8019 4733 0 1623 load 128 31 0xffffffff80281bfe 0xffffffff80243f41 0xffffffff80136969 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a
+5868028 65030 53861 42533 1 1621 load 128 31 0xffffffff80249da8 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5906256 17164 5499 6014 1 1621 load 128 31 0xffffffff80136956 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+5960241 25037 13751 8902 2 1622 load 128 31 0xffffffff802411b4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+6012877 23644 15674 7248 0 1623 load 128 31 0xffffffff802411b4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+6056333 24673 15197 11447 0 1623 load 128 31 0xffffffff802411b4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+6092038 17575 8959 7463 3 1620 load 128 31 0xffffffff80498396 0xffffffff80243f41 0xffffffff80136969 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a
+ticks 40 lost 0
+count comm pc[8]
+1 load 0xffffffff80136998 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+2 load 0xffffffff80136956 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+22 load 0xffffffff801369a4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+1 load 0xffffffff80249d9f 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+1 load 0xffffffff80249da8 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+1 load 0xffffffff80498396 0xffffffff80243f41 0xffffffff80136969 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a
+9 load 0xffffffff802411b4 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+1 load 0xffffffff80281bfe 0xffffffff80243f41 0xffffffff80136969 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a
+2 load 0xffffffff801369ac 0xffffffff802a5748 0xffffffff802a6512 0xffffffff8011c008 0xffffffff8049d00d 0xffffffff8049df7a 0xffffffff8049e10d 0xffffffff8010063b
+kind number calls wall_us holds held_us wait_us
+syscall 0 36 2758 35 221 2263
+syscall 1 3 29 0 0 0
+syscall 2 34 1669778 75 14877 1614735
+syscall 3 37 26932 24 73 26813
+syscall 4 2 102 2 102 0
+syscall 5 32 19965 32 3277 16642
+syscall 9 8 16 17 1 0
+syscall 10 4 7 4 1 0
+syscall 11 4 92 4 40 0
+syscall 12 2 0 2 0 0
+syscall 13 14 238 14 250 0
+syscall 14 39 21 0 0 0
+syscall 15 1 1 1 1 0
+syscall 31 32 978895 32 728887 250454
+syscall 33 1 0 1 0 0
+syscall 39 1 0 0 0 0
+syscall 40 2 1 2 1 0
+syscall 56 4 44 4 44 0
+syscall 57 3 1209 3 1210 0
+syscall 59 4 1738 4 1739 0
+syscall 60 0 0 4 4083 65439
+syscall 61 5 66145 2 30 2
+syscall 63 1 0 1 0 0
+syscall 72 1 1 0 0 0
+syscall 102 3 0 0 0 0
+syscall 110 1 0 0 0 0
+syscall 128 1 1021432 1 33 1196
+syscall 158 4 11 4 11 0
+syscall 202 5 831567 0 0 0
+syscall 218 6 2 6 2 0
+syscall 231 0 0 2 7747 0
+syscall 293 1 5 1 5 0
+vector 0 0 0 6 932 1059
+vector 14 158 0 112 260 0
+vector 32 265 0 4 60 28102
+vector 49 1 0 0 0 0
+take 1 0 0 19 166 202086
+slept 23 0 0 1 601 7484
+slept 128 0 0 1 4 1157
+kthread 0 0 0 7 866 7542 idle
+kthread 5 0 0 2 124 79325 kueventd
+ioctl_lost 0
+bkl_hold_max_us 580704
+phase complete
+phase 1
+bkl_hold_max_us 580704
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
+6380209 16546 12743 16169 2 1630 load 128 2 0xffffffff80498454 0xffffffff802eca0c 0xffffffff802ef7ed 0xffffffff80303619 0xffffffff80303b61 0xffffffff8030c121 0xffffffff8030ed55 0xffffffff8015494b
+ticks 1 lost 0
+count comm pc[8]
+1 load 0xffffffff80498454 0xffffffff802eca0c 0xffffffff802ef7ed 0xffffffff80303619 0xffffffff80303b61 0xffffffff8030c121 0xffffffff8030ed55 0xffffffff8015494b
+kind number calls wall_us holds held_us wait_us
+syscall 0 2244 179209 2242 3015 175700
+syscall 1 2 34 0 0 0
+syscall 2 66 424471 1146 173823 239037
+syscall 3 69 13136 53 11247 1847
+syscall 4 2 1826 2 1826 0
+syscall 5 32 8337 32 207 8104
+syscall 9 9 3521 19 3383 120
+syscall 10 4 4 4 0 0
+syscall 11 5 1605 5 17 20
+syscall 12 2 1 2 0 0
+syscall 13 14 259 14 259 0
+syscall 14 34 17 0 0 0
+syscall 15 1 1 1 1 0
+syscall 20 1 50 1 49 0
+syscall 23 1 238068 1 10 0
+syscall 33 1 0 1 0 0
+syscall 39 1 0 0 0 0
+syscall 40 2 1 2 1 0
+syscall 56 4 91 4 59 31
+syscall 57 3 1179 3 1192 0
+syscall 59 4 15963 4 15941 0
+syscall 60 0 0 4 65 2
+syscall 61 3 11511 2 22 0
+syscall 63 1 1 1 1 0
+syscall 72 1 1 0 0 0
+syscall 102 3 0 0 0 0
+syscall 110 1 0 0 0 0
+syscall 158 4 2 4 2 0
+syscall 202 6 207224 0 0 0
+syscall 218 6 2 6 2 0
+syscall 231 0 0 3 423 8
+syscall 293 1 3 1 3 0
+vector 0 0 0 6 1038 53
+vector 14 158 0 112 287 2486
+vector 32 171 0 10 115 8335
+vector 49 2 0 2 72 0
+take 1 0 0 12 56 18418
+slept 23 0 0 3 14 183
+slept 59 0 0 1 14 0
+kthread 0 0 0 12 145 5802 idle
+ioctl_lost 0
+bkl_hold_max_us 580704
+phase complete
+phase 2
+bkl_hold_max_us 580704
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
+6508324 18771 10644 10091 2 1642 sh take 1 0xffffffff804c6ca4 0xffffffff80238514 0xffffffff80241d4b 0xffffffff80244e65 0xffffffff80244f19 0xffffffff8012c670 0xffffffff8012d181 0xffffffff8011c008
+ticks 1 lost 0
+count comm pc[8]
+1 sh 0xffffffff804c6ca4 0xffffffff80238514 0xffffffff80241d4b 0xffffffff80244e65 0xffffffff80244f19 0xffffffff8012c670 0xffffffff8012d181 0xffffffff8011c008
+kind number calls wall_us holds held_us wait_us
+syscall 0 36 16125 34 113 131
+syscall 1 2 162 0 0 0
+syscall 2 66 12869 98 2599 8386
+syscall 3 69 6573 65 190 6347
+syscall 4 2 53 2 53 0
+syscall 5 32 3047 32 279 2747
+syscall 9 20 4250 42 32 4151
+syscall 10 4 21 4 1 11
+syscall 11 15 8488 15 62 158
+syscall 12 4 3 4 0 0
+syscall 13 14 554 14 555 0
+syscall 14 34 49 0 0 0
+syscall 15 1 1 1 1 0
+syscall 20 1 39 1 38 0
+syscall 23 1 58107 1 4 0
+syscall 33 1 1 1 1 0
+syscall 39 1 0 0 0 0
+syscall 40 2 0 2 0 0
+syscall 56 4 306 4 306 0
+syscall 57 3 1493 3 1493 0
+syscall 59 4 23211 4 827 0
+syscall 60 0 0 4 188 64
+syscall 61 3 18443 2 235 0
+syscall 63 1 0 1 0 0
+syscall 72 33 10 0 0 0
+syscall 102 3 0 0 0 0
+syscall 110 1 0 0 0 0
+syscall 158 4 3 4 3 0
+syscall 202 6 23114 0 0 0
+syscall 217 64 23749 80 10114 8744
+syscall 218 6 2 6 2 0
+syscall 231 0 0 2 641 0
+syscall 293 1 3 1 3 0
+vector 0 0 0 6 1000 273
+vector 14 171 0 113 163 603
+vector 32 42 0 10 70 14286
+vector 49 1 0 1 19 276
+take 1 0 0 16 21725 11305
+slept 0 0 0 4 24 0
+slept 23 0 0 2 7 0
+slept 59 0 0 1 21493 0
+slept 217 0 0 2 172 1760
+kthread 0 0 0 19 39 0 idle
+ioctl_lost 0
+bkl_hold_max_us 580704
+phase complete
+phase 3
+bkl_hold_max_us 580704
+clock_us age_us steal_us gap_us cpu pid comm vector syscall pc[8]
+ticks 0 lost 0
+count comm pc[8]
+kind number calls wall_us holds held_us wait_us
+syscall 0 37 86539 34 162 1096
+syscall 1 2 28 0 0 0
+syscall 2 34 148695 66 5695 78284
+syscall 3 37 8925 33 237 8657
+syscall 4 2 50 2 50 0
+syscall 5 32 1867 32 91 1744
+syscall 9 72 33355 145 79 14997
+syscall 10 4 5 4 0 0
+syscall 11 68 262605 68 8068 11427
+syscall 12 2 1 2 0 0
+syscall 13 14 94 14 94 0
+syscall 14 38 14 0 0 0
+syscall 15 1 2 1 2 0
+syscall 20 2 66 2 65 0
+syscall 23 2 392177 2 9 0
+syscall 33 1 0 1 0 0
+syscall 39 33 14 0 0 0
+syscall 40 2 1 2 1 0
+syscall 56 4 187 4 188 0
+syscall 57 3 2375 3 2375 0
+syscall 59 4 707 4 709 0
+syscall 60 0 0 4 37 1575
+syscall 61 5 5290 2 95 161
+syscall 63 1 0 1 0 0
+syscall 72 1 0 0 0 0
+syscall 102 3 0 0 0 0
+syscall 110 1 0 0 0 0
+syscall 128 1 1008976 1 32 3363
+syscall 158 4 1 4 1 0
+syscall 202 12 401455 0 0 0
+syscall 218 6 2 6 2 0
+syscall 231 0 0 3 553 282
+syscall 293 1 3 1 3 0
+syscall 310 32 828145 597 160275 267801
+vector 0 0 0 5 596 0
+vector 14 33021 0 112 285 0
+vector 32 295 0 50 166 0
+vector 49 3 0 3 459 1930
+take 1 0 0 90 45650 73629
+slept 0 0 0 20 243 24984
+slept 23 0 0 4 471 277
+slept 60 0 0 5 34 0
+slept 128 0 0 1 25 3986
+slept 310 0 0 110 55114 112941
+kthread 0 0 0 176 10749 66005 idle
+kthread 5 0 0 2 99 5552 kueventd
+ioctl_lost 0
+bkl_hold_max_us 580704
+phase complete
+BKL INDEX OK
+LOAD_STATUS=0
