@@ -612,7 +612,7 @@ for item in 'seahorse:passwords and keys' 'menulibre:menu editor' \
     open=0
     if [ "$check" = guvcview ]; then
         sleep 10
-        pid=$(pgrep -u test -x guvcview | head -n 1)
+        pid=$(pgrep -u test -f guvcview | head -n 1)
         for fd in "/proc/$pid/fd"/*; do
             case $(readlink "$fd" 2> /dev/null) in /dev/video*) open=$((open + 1)) ;; esac
         done
