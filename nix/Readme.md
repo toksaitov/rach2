@@ -81,7 +81,7 @@ rach2.apps.debian-xterm = {
 };
 ```
 
-`libraries` is a function of the package set, so that an `i386` program gets the 32-bit build of each. A link of a scheme in `mimeTypes` that a browser or `xdg-open` opens starts the program with the link as its argument.
+`libraries` is a function of the package set, so that an `i386` program gets the 32-bit build of each. A link of a scheme in `mimeTypes` that a browser, `xdg-open` or the desktop portal opens starts the program with the link as its argument. The link finds the program through the desktop database that NixOS writes beside the system's entries, `share/applications/mimeinfo.cache`: GLib, by which Firefox, `exo-open` and the portal look a link up, takes a type's programs from each directory's database and not from the entries themselves, and an entry in an earlier directory of `XDG_DATA_DIRS` hides every later entry of its name.
 
 `locales` names a locale for each language of a program's menus, for a program that shows the language of `LC_MESSAGES` and reads no `LANGUAGE`: the launcher sets `LC_MESSAGES` to the first of them whose language `LANGUAGE` lists, so that the program shows the session's next language where it lacks the first, as LibreOffice's does in a Kyrgyz session.
 
@@ -286,6 +286,7 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 * The guest draws in software, with llvmpipe, and its sound goes nowhere.
 * Its Nix knows only the guest's own closure. Another path of the host's store can be read in `/nix/store` there, but is not installed.
 * `run.sh app` runs its command in a unit of the user's systemd, which ends with the command: a program that the command starts and leaves, as `xdg-open` does, ends with it. Start such a command from a terminal of the session.
+* A program installed into an account's own profile, by `nix profile` or `nix-env`, opens no link of the schemes its menu entry names, since Nix writes no desktop database in a profile. When the system has the same program, as a launcher of `rach2.apps` put into an account's profile before an install, the profile's entry also hides the system's from the lookup, which the profile's directory precedes in `XDG_DATA_DIRS`: Firefox then does nothing with the link, Chromium's `xdg-open` fails, and the desktop portal finds no program. Removing the copy, as `nix-env -e NAME-launcher` as the account, gives the links back to the system's entry. A program that runs keeps what it read of the profile, so the portal and Firefox take the change at the account's next login.
 * An AppImage whose runtime loads the system's `libfuse.so.2`, as older ones do, does not mount itself: FUSE 2's library of `apps/fuse/` is for programs built on the machine, and is not among nix-ld's libraries.
 * Rach2's sound devices are OSS, and WirePlumber finds ALSA devices alone, so on Rach2 PipeWire has the two ends that [system/sound.nix](system/sound.nix) names, `/dev/dsp`'s output and input, and none for HDMI or a USB headset.
 * One account's session runs at a time, since no display manager serves Xfce's Switch User.
