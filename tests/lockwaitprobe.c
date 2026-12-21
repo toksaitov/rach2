@@ -29,6 +29,22 @@
  * left reads whole, the mount is still writable, and the volume unmounts,
  * after which `e2fsck -fn` judges it.
  *
+ * `lockwaitprobe order`, with the same volume and no lag, on one processor
+ * or more: ORDER_CROWD processes use one file again and again beside one that
+ * asks for the file's lock ORDER_TAKES times: a writer beside readers, a
+ * reader beside writers, a process that maps the file and touches it beside
+ * both, and a writer of nice 19, ORDER_NICE_TAKES times, beside both at nice
+ * 0. Then ORDER_CROWD
+ * writers of files of their own, which wait for the mount's batch, are killed
+ * by SIGKILL and replaced ORDER_KILLS times, after which each file takes a
+ * write and the volume syncs and unmounts, as none could with a lock lost to
+ * a killed waiter. The kernel's counts of the waits for ext2's locks in
+ * /proc/fs/lockwait judge, after each row and, against a wait that never
+ * ends, during it: no first waiter was woken more than LATE_MOST times past
+ * its 4 ms with the lock not asked for, and no more than AFTER_MOST takes came
+ * between a waiter's asking and its own take. Each row also prints the takes,
+ * the crowd's sleeps and the time, which nothing judges.
+ *
  * Prints "LOCKWAITPROBE OK" and exits 0, or "LOCKWAITPROBE FAIL: " and the
  * reason and exits 1.
  */
@@ -52,6 +68,7 @@
 #define MAP_ANONYMOUS 0x20
 
 #define SIGKILL 9
+#define WNOHANG 1
 
 /* The slow file: 64 blocks of 4 KiB, each between two of `fill`'s. */
 #define SLOW_BLOCKS 64u
@@ -70,6 +87,31 @@
 #define FILE_NAMES 12
 #define DIR_NAMES  4
 #define FILE_MOST  (64u * 1024u)
+
+/* The order rows: the processes of the crowd, more than the processors of
+ * any machine of the rows; the bytes each call moves; the rounds of the one
+ * beside the crowd; and the kills. */
+#define ORDER_CROWD      8
+#define ORDER_BYTES      (16u * BLOCK)
+#define ORDER_TAKES      300
+/* Those of the one of nice 19, which has some 1/500 of a lone processor
+ * beside the crowd. */
+#define ORDER_NICE_TAKES 20
+#define ORDER_KILLS      400
+
+/* The bounds of LATE and AFTER in /proc/fs/lockwait (proc(5)): a wake that
+ * finds the first waiter past its patience, and one that falls between its
+ * filing itself again and its look at the clock; and the take of a thread
+ * that had the lock when the first waiter asked. */
+#define LATE_MOST  2
+#define AFTER_MOST 1
+
+/* Linux's numbers, which probe.h does not have. */
+#if defined __x86_64__
+#define SYS_SETPRIORITY 141
+#else
+#define SYS_SETPRIORITY 97
+#endif
 
 static unsigned char buf[SLOW_BYTES];
 
@@ -746,6 +788,340 @@ static void run_stress(void)
     out("LOCKWAITPROBE OK\n");
 }
 
+/* The counts of the waits in a line of /proc/fs/lockwait, in its order
+ * (proc(5)). */
+struct lock_counts {
+    long waits, asked, killed, late, after, passed;
+};
+
+/* What an order row's processes share: the crowd's end, their rounds, their
+ * sleeps by the kernel's count, and a failed call's result. */
+struct order {
+    volatile long stop;
+    volatile long rounds[ORDER_CROWD + 1];
+    volatile long sleeps[ORDER_CROWD + 1];
+    volatile long error;
+};
+
+/* What a process of an order row does with the file. */
+enum order_role { ORDER_READ, ORDER_WRITE, ORDER_FAULT, ORDER_BOTH };
+
+/** Clear the `len` bytes at `to`. */
+static void zero(void *to, unsigned len)
+{
+    volatile unsigned char *p = to;
+
+    while (len-- > 0) {
+        *p++ = 0;
+    }
+}
+
+/** Set `*c` to the counts of every kind of ext2's locks, added up, the largest
+ * of each most. */
+static void read_counts(struct lock_counts *c)
+{
+    static char text[2048];
+    static const char want[] = "ext2 ";
+    int fd = syscall3(SYS_OPEN, (long)"/proc/fs/lockwait", O_RDONLY, 0);
+    int n, i, j, k;
+
+    n = fd < 0 ? fd : (int)syscall3(SYS_READ, fd, (long)text, sizeof(text) - 1);
+    if (n <= 0) {
+        fail_rc("reading /proc/fs/lockwait", n);
+    }
+    syscall1(SYS_CLOSE, fd);
+    text[n] = 0;
+    zero(c, sizeof(*c));
+    for (i = 0; i < n; i++) {
+        long v[9];
+
+        for (j = 0; want[j] && text[i + j] == want[j]; j++) {
+        }
+        /* The kind's second word ends at the next blank. */
+        for (i += j; !want[j] && text[i] != ' '; i++) {
+        }
+        for (k = 0; k < 9 && !want[j]; k++) {
+            for (v[k] = 0, i++; text[i] >= '0' && text[i] <= '9'; i++) {
+                v[k] = v[k] * 10 + (text[i] - '0');
+            }
+        }
+        if (k == 9) {
+            c->waits += v[3];
+            c->asked += v[4];
+            c->killed += v[5];
+            c->late = v[6] > c->late ? v[6] : c->late;
+            c->after = v[7] > c->after ? v[7] : c->after;
+            c->passed = v[8] > c->passed ? v[8] : c->passed;
+        }
+        while (text[i] && text[i] != '\n') {
+            i++;
+        }
+    }
+}
+
+/** Fail when the kernel counted a first waiter kept out past its bounds. */
+static void judge_counts(const struct lock_counts *c)
+{
+    if (c->late > LATE_MOST) {
+        fail_rc("a first waiter was woken past its patience and did not ask for the lock", c->late);
+    }
+    if (c->after > AFTER_MOST) {
+        fail_rc("others took the lock after its first waiter had asked for it", c->after);
+    }
+}
+
+/** Sleep for `ms` milliseconds, below 1000. */
+static void sleep_ms(long ms)
+{
+    long ts[2];
+
+    ts[0] = 0;
+    ts[1] = ms * 1000000;
+    /* interval: the counts are read every 100 ms, and a kill follows in 8 */
+    syscall2(SYS_NANOSLEEP, (long)ts, 0);
+}
+
+/** One round of `role` on the file `fd`, whose first ORDER_BYTES exist: 0,
+ * or a failed call's result. */
+static long order_round(int fd, enum order_role role)
+{
+    volatile unsigned char *map;
+    unsigned at;
+    long rc;
+
+    if (role == ORDER_FAULT) {
+        map = (volatile unsigned char *)probe_mmap(0, ORDER_BYTES, PROT_RW, MAP_SHARED, fd, 0);
+        if ((long)map < 0 && (long)map > -4096) {
+            return (long)map;
+        }
+        for (at = 0; at < ORDER_BYTES; at += BLOCK) {
+            (void)map[at];
+        }
+        return syscall2(SYS_MUNMAP, (long)map, ORDER_BYTES);
+    }
+    rc = syscall3(SYS_LSEEK, fd, 0, 0);
+    if (rc == 0) {
+        rc = syscall3(role == ORDER_READ ? SYS_READ : SYS_WRITE, fd, (long)buf, ORDER_BYTES);
+        rc = rc == (long)ORDER_BYTES ? 0 : rc < 0 ? rc : -1000;
+    }
+    return rc;
+}
+
+/** Process `who` of an order row, which does not return: rounds of `role` on
+ * the file `path`, at most `rounds` or, when that is 0, until the row stops. */
+static void order_child(struct order *o, int who, const char *path, enum order_role role,
+                        long rounds)
+{
+    int fd = syscall3(SYS_OPEN, (long)path, O_RDWR | O_CREAT, 0644);
+    long n, rc = fd < 0 ? fd : 0;
+
+    for (n = 0; rc == 0 && (rounds ? n < rounds : !o->stop); n++) {
+        rc = order_round(fd, role);
+        o->rounds[who] = n + 1;
+    }
+    if (rc != 0) {
+        o->error = rc;
+    }
+    o->sleeps[who] = counter("/proc/self/status", "voluntary_ctxt_switches:\t");
+    sys_exit(rc != 0);
+}
+
+/** A child in `order_child` with its arguments: its process ID. */
+static int order_fork(struct order *o, int who, const char *path, enum order_role role, long rounds)
+{
+    int pid = syscall1(SYS_FORK, 0);
+
+    if (pid < 0) {
+        fail_rc("fork", pid);
+    }
+    if (pid == 0) {
+        order_child(o, who, path, role, rounds);
+    }
+    return pid;
+}
+
+/** Whole seconds since the machine started, for the lines a person reads. */
+static long uptime(void)
+{
+    return counter("/proc/uptime", "");
+}
+
+/** Print an order row's line: what it counted between `was` and `now`. */
+static void order_line(const char *name, const struct order *o, const struct lock_counts *was,
+                       const struct lock_counts *now, long seconds)
+{
+    long rounds = 0, sleeps = 0;
+    int i;
+
+    for (i = 0; i < ORDER_CROWD; i++) {
+        rounds += o->rounds[i];
+        sleeps += o->sleeps[i];
+    }
+    out("LOCKWAITPROBE order: ");
+    out(name);
+    out(": crowd rounds ");
+    out_num(rounds);
+    out(", its sleeps ");
+    out_num(sleeps);
+    out(", the one's rounds ");
+    out_num(o->rounds[ORDER_CROWD]);
+    out(", its sleeps ");
+    out_num(o->sleeps[ORDER_CROWD]);
+    out(", waits ");
+    out_num(now->waits - was->waits);
+    out(", asked ");
+    out_num(now->asked - was->asked);
+    out(", killed ");
+    out_num(now->killed - was->killed);
+    out(", so far late ");
+    out_num(now->late);
+    out(", after ");
+    out_num(now->after);
+    out(", passed ");
+    out_num(now->passed);
+    out(", s ");
+    out_num(seconds);
+    out("\n");
+}
+
+/**
+ * Order row `name`: ORDER_CROWD processes in `crowd`'s role on /lo/f beside
+ * one in `role`, of nice `nice`, that ends after `rounds` rounds. The
+ * kernel's counts are read every 100 ms meanwhile, so that a process kept out
+ * for good fails the row by its count.
+ */
+static void order_row(struct order *o, const char *name, enum order_role crowd,
+                      enum order_role role, int nice, long rounds)
+{
+    struct lock_counts was, now;
+    int pids[ORDER_CROWD], one, i, status = 0, done;
+    long start = uptime();
+
+    zero((void *)o, sizeof(*o));
+    read_counts(&was);
+    for (i = 0; i < ORDER_CROWD; i++) {
+        pids[i] = order_fork(o, i, "/lo/f",
+                             crowd != ORDER_BOTH ? crowd
+                             : i % 2             ? ORDER_WRITE
+                                                 : ORDER_READ,
+                             0);
+    }
+    one = syscall1(SYS_FORK, 0);
+    if (one == 0) {
+        if (nice != 0 && syscall3(SYS_SETPRIORITY, 0, 0, nice) != 0) {
+            sys_exit(2);
+        }
+        order_child(o, ORDER_CROWD, "/lo/f", role, rounds);
+    }
+    do {
+        sleep_ms(100);
+        done = syscall3(SYS_WAITPID, one, (long)&status, WNOHANG);
+        read_counts(&now);
+        judge_counts(&now);
+    } while (done == 0);
+    o->stop = 1;
+    for (i = 0; i < ORDER_CROWD; i++) {
+        status |= wait_status(pids[i]);
+    }
+    read_counts(&now);
+    order_line(name, o, &was, &now, uptime() - start);
+    judge_counts(&now);
+    if (status != 0 || o->error != 0) {
+        fail_rc("a call of the row", o->error);
+    }
+}
+
+/** The order's row of kills, as the comment at the head of the file says. */
+static void order_kills(struct order *o)
+{
+    static char path[] = "/lo/k0";
+    struct lock_counts was, now;
+    int pids[ORDER_CROWD], i, k, status;
+    unsigned x = 2654435761u;
+    long start = uptime();
+
+    zero((void *)o, sizeof(*o));
+    read_counts(&was);
+    for (i = 0; i < ORDER_CROWD; i++) {
+        path[5] = (char)('0' + i);
+        pids[i] = order_fork(o, i, path, ORDER_WRITE, 0);
+    }
+    for (k = 0; k < ORDER_KILLS; k++) {
+        i = (int)(next(&x) % ORDER_CROWD);
+        sleep_ms(1 + next(&x) % 8u);
+        syscall2(SYS_KILL, pids[i], SIGKILL);
+        status = wait_status(pids[i]);
+        if ((status & 0x7f) != SIGKILL) {
+            fail_rc("a writer ended before its SIGKILL", o->error);
+        }
+        path[5] = (char)('0' + i);
+        pids[i] = order_fork(o, i, path, ORDER_WRITE, 0);
+    }
+    o->stop = 1;
+    for (i = 0; i < ORDER_CROWD; i++) {
+        if (wait_status(pids[i]) != 0) {
+            fail_rc("a writer after the kills", o->error);
+        }
+    }
+    read_counts(&now);
+    order_line("writers killed in the batch's line", o, &was, &now, uptime() - start);
+    judge_counts(&now);
+    if (now.killed == was.killed) {
+        fail("no kill found its writer waiting for a lock");
+    }
+}
+
+/** `lockwaitprobe order`: see the file's comment. */
+static void run_order(void)
+{
+    static char path[] = "/lo/k0";
+    struct order *o;
+    struct lock_counts c;
+    int fd, i;
+
+    if (syscall2(SYS_MKDIR, (long)"/lo", 0755) != 0) {
+        fail("mkdir /lo");
+    }
+    mount_volume("/lo");
+    o = (struct order *)probe_mmap(0, 4096, PROT_RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if ((long)o < 0 && (long)o > -4096) {
+        fail("the shared page");
+    }
+    fd = syscall3(SYS_OPEN, (long)"/lo/f", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        fail_rc("making /lo/f", fd);
+    }
+    write_all(fd, buf, ORDER_BYTES, "the write of /lo/f");
+    syscall1(SYS_CLOSE, fd);
+    order_row(o, "a writer beside readers", ORDER_READ, ORDER_WRITE, 0, ORDER_TAKES);
+    order_row(o, "a reader beside writers", ORDER_WRITE, ORDER_READ, 0, ORDER_TAKES);
+    order_row(o, "faults beside both", ORDER_BOTH, ORDER_FAULT, 0, ORDER_TAKES);
+    order_row(o, "a writer of nice 19 beside both", ORDER_BOTH, ORDER_WRITE, 19, ORDER_NICE_TAKES);
+    order_kills(o);
+    for (i = 0; i < ORDER_CROWD; i++) {
+        path[5] = (char)('0' + i);
+        fd = syscall3(SYS_OPEN, (long)path, O_RDWR, 0);
+        if (fd < 0 || order_round(fd, ORDER_WRITE) != 0) {
+            fail("a write after the kills");
+        }
+        syscall1(SYS_CLOSE, fd);
+        syscall1(SYS_UNLINK, (long)path);
+    }
+    syscall1(SYS_UNLINK, (long)"/lo/f");
+    if (syscall1(SYS_SYNC, 0) != 0) {
+        fail("sync");
+    }
+    unmount_volume("/lo");
+    syscall1(SYS_RMDIR, (long)"/lo");
+    read_counts(&c);
+    judge_counts(&c);
+    if (c.asked == 0) {
+        fail("no waiter asked for the lock, so the rows did not try its bound");
+    }
+    show_lockwait();
+    out("LOCKWAITPROBE OK\n");
+}
+
 void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
@@ -771,8 +1147,10 @@ void probe_main(unsigned long *sp)
         run_lag();
     } else if (argc >= 2 && same(argv[1], "stress")) {
         run_stress();
+    } else if (argc >= 2 && same(argv[1], "order")) {
+        run_order();
     } else {
-        fail("usage: lockwaitprobe lag|stress");
+        fail("usage: lockwaitprobe lag|stress|order");
     }
     sys_exit(0);
 }

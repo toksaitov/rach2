@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 22, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -788,7 +788,7 @@ and
 .It Pa /proc/fs/lockwait
 One line for each kind of sleeping lock the kernel has used, in the order
 of first use:
-.Dl KIND HOLDS LONGEST_US PID NAME
+.Dl KIND HOLDS LONGEST_US PID WAITS ASKED KILLED LATE AFTER PASSED NAME
 A hold counts when
 .Pa /proc/sys/kernel/lock_stat
 was nonzero at its take and its holder finished a wait for the disk while
@@ -800,6 +800,17 @@ PID and NAME are that hold's thread ID and name, or
 and
 .Ql -
 while HOLDS is 0.
+The six numbers between them count the waits for a lock that was held, while
+.Pa /proc/sys/kernel/lock_stat
+is nonzero: WAITS those that ended, ASKED those of them whose waiter, first
+in the line for 4 ms, asked for the lock to be handed to it, and KILLED those
+that
+.Dv SIGKILL
+ended.
+LATE is the most times one first waiter was woken past those 4 ms and had not
+asked, which stays at 2 or below; AFTER is the most takes by other threads
+between a waiter's asking and its own take, at most 1, that of a thread that
+had the lock already; and PASSED is the most takes by others in one wait.
 The kind
 .Ql mount
 is the namespace lock of each mounted volume.

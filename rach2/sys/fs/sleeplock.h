@@ -32,6 +32,17 @@ struct sleep_lock_record {
     uint32_t longest_us;   /* the longest of them, in microseconds */
     uint32_t longest_pid;  /* its holder's thread ID */
     char longest_comm[16]; /* its holder's name, NUL-padded */
+    /* The waits for the kind's locks and how they were served, counted while
+     * `sleep_lock_stat` is on, modulo 2^32 (`sleep_count_wait`). */
+    volatile unsigned int waits;  /* waits that ended, with the lock or killed */
+    volatile unsigned int asked;  /* those whose waiter asked for the handoff */
+    volatile unsigned int killed; /* those that SIGKILL ended */
+    /* The most wakes of one first waiter past its patience and before it
+     * asked; the most takes between an asking and its waiter's own take; and
+     * the most takes by others during one wait. */
+    volatile unsigned int most_late;
+    volatile unsigned int most_after;
+    volatile unsigned int most_passed;
     struct sleep_lock_record *next;
     int listed; /* nonzero once on the list */
 #ifdef RACH2_LOCKDEP
@@ -48,9 +59,9 @@ extern int sleep_lock_stat;
 
 /* A record with nothing counted yet, of the kind named `kind`. */
 #ifdef RACH2_LOCKDEP
-#define SLEEP_LOCK_RECORD(kind) {(kind), 0, 0, 0, {0}, 0, 0, {0}}
+#define SLEEP_LOCK_RECORD(kind) {(kind), 0, 0, 0, {0}, 0, 0, 0, 0, 0, 0, 0, 0, {0}}
 #else
-#define SLEEP_LOCK_RECORD(kind) {(kind), 0, 0, 0, {0}, 0, 0}
+#define SLEEP_LOCK_RECORD(kind) {(kind), 0, 0, 0, {0}, 0, 0, 0, 0, 0, 0, 0, 0}
 #endif
 
 /* A lock that counts in its holder's `file_locks` (process.h): a node's
@@ -84,6 +95,9 @@ struct sleep_waiter {
     int handoff;                   /* it asks for the next give to hand it the lock */
     uint32_t asked_us;             /* when it was filed, by `timer_now_us` */
     int killable;                  /* SIGKILL ends the wait (`sleep_lock_take_killable`) */
+    unsigned int filed_takes;      /* the lock's `takes` when it was filed */
+    unsigned int asked_takes;      /* and when it asked for the handoff */
+    unsigned int late;             /* its wakes past its patience, before it asked */
     wait_queue_t wq;               /* where it alone sleeps */
 };
 
@@ -128,6 +142,7 @@ struct sleep_lock {
     int taken_by_cycles;
     int timed; /* the hold is stamped, for its record */
     uint32_t taken_waits;
+    volatile unsigned int takes;      /* the timed takes, modulo 2^32 */
     int flags;                        /* SLEEP_LOCK_FILE or 0 */
     struct sleep_lock_record *record; /* its kind's, or NULL */
 #ifdef RACH2_LOCKDEP

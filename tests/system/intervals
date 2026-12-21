@@ -134,3 +134,4 @@ tests/musl/zswapmusl.c: the pool's pages are counted again every 100 ms
 tests/musl/stallkillmusl.c: the streamer writes a MiB every 100 ms
 tests/musl/stallkillmusl.c: the rows read the machine every 100 ms
 tests/musl/heaproommusl.c: asynchronous heap reclaim runs between batches
+tests/lockwaitprobe.c: the counts are read every 100 ms, and a kill follows in 8

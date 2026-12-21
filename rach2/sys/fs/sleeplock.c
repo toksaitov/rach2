@@ -78,6 +78,71 @@ static int sleep_may_turn(void *arg)
            (w->killable && sleep_killed());
 }
 
+/** Raise `*most` to `n` when it is below, with no lock, since the locks of a
+ * kind share its record. */
+static void sleep_raise(volatile unsigned int *most, unsigned int n)
+{
+    unsigned int was = *most;
+
+    while (was < n) {
+        unsigned int now = arch_atomic_cmpxchg(most, was, n);
+
+        if (now == was) {
+            return;
+        }
+        was = now;
+    }
+}
+
+/** Add 1 to `*count`, with no lock. */
+static void sleep_count(volatile unsigned int *count)
+{
+    unsigned int was;
+
+    do {
+        was = *count;
+    } while (arch_atomic_cmpxchg(count, was, was + 1u) != was);
+}
+
+/** Count the wait of `w` that has ended with `rc`, 1 with the lock or
+ * -EINTR, in its lock's record, before the waiter takes its place as the
+ * holder. The take that a holder had not yet counted when `w` asked for the
+ * handoff counts among those after the asking, which are at most 1 for it. */
+static void sleep_count_wait(const struct sleep_waiter *w, int rc)
+{
+    struct sleep_lock_record *r = w->lock->record;
+
+    if (!r || !*(volatile int *)&sleep_lock_stat) {
+        return;
+    }
+    sleep_count(&r->waits);
+    if (w->handoff) {
+        sleep_count(&r->asked);
+    }
+    if (rc < 0) {
+        sleep_count(&r->killed);
+        return;
+    }
+    sleep_raise(&r->most_passed, w->lock->takes - w->filed_takes);
+    if (w->handoff) {
+        sleep_raise(&r->most_after, w->lock->takes - w->asked_takes);
+    }
+}
+
+/** Count a wake that a give makes of the first waiter `w`, which sleeps and
+ * has not asked for the handoff, when `w` is past its patience: at once, not
+ * at the end of its wait, so that a waiter that is never served shows. Under
+ * the list's lock. */
+static void sleep_count_late(struct sleep_waiter *w)
+{
+    struct sleep_lock_record *r = w->lock->record;
+
+    if (r && *(volatile int *)&sleep_lock_stat && wq_active(&w->wq) &&
+        timer_now_us() - w->asked_us >= SLEEP_LOCK_PATIENCE_US) {
+        sleep_raise(&r->most_late, ++w->late);
+    }
+}
+
 /** Wake `w` if it sleeps, under the list's lock. The atomic exchange that
  * let the lock go, before the call, is a full barrier, and the waiter passes
  * one between its filing on its queue and its test (`wq_wait`): either
@@ -136,6 +201,7 @@ static void sleep_pass(struct sleep_lock *l)
         (void)arch_atomic_xchg(&w->granted, 1u);
     } else {
         (void)arch_atomic_xchg(&l->state, SLEEP_LOCK_OPEN);
+        sleep_count_late(w);
     }
     sleep_wake(w);
 }
@@ -175,6 +241,8 @@ static int sleep_enqueue(struct sleep_waiter *w)
         return 1;
     }
     w->asked_us = timer_now_us();
+    w->filed_takes = l->takes;
+    w->late = 0;
     wait_queue_init(&w->wq);
     w->next = 0;
     w->prev = l->last;
@@ -226,6 +294,7 @@ static int sleep_turn(struct sleep_waiter *w)
         (void)arch_atomic_xchg(&l->state, l->first ? SLEEP_LOCK_QUEUED : SLEEP_LOCK_HELD);
         rc = 1;
     } else if (sleep_should_ask(w)) {
+        w->asked_takes = l->takes;
         w->handoff = 1;
     }
     spin_unlock_irqrestore(&l->wait_lock, irq);
@@ -254,6 +323,7 @@ void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int
     l->taken_by_cycles = 0;
     l->timed = 0;
     l->taken_waits = 0;
+    l->takes = 0;
     l->passed = 0;
     l->flags = flags;
     l->record = record;
@@ -317,6 +387,7 @@ static void sleep_own(struct sleep_lock *l, int me)
         l->taken_by_cycles = timer_cycles_agree();
         l->taken_at = l->taken_by_cycles ? arch_cycles() : timer_now_us();
         l->taken_waits = current_proc ? current_proc->disk_waits : 0;
+        l->takes++;
     }
     if ((l->flags & SLEEP_LOCK_FILE) && current_proc) {
         current_proc->file_locks++;
@@ -368,6 +439,9 @@ static int sleep_take(struct sleep_lock *l, int killable, uintptr_t caller)
             }
         }
         rc = sleep_turn(&w);
+        if (rc != 0) {
+            sleep_count_wait(&w, rc);
+        }
     }
     if (rc < 0) {
 #ifdef RACH2_LOCKDEP

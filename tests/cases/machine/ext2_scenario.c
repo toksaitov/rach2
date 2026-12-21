@@ -4,7 +4,8 @@
  * manifest; `links`, `cost`, `names`, `lookup` and `direct` run
  * ext2probe's rows on the fixture volume the host's mke2fs wrote;
  * `rewrite`, `append`, `setid`,
- * `lchown`, `dirent`, `zombie`, `busy`, `lockwait` and `stress` each boot
+ * `lchown`, `dirent`, `zombie`, `busy`, `lockwait`, `stress`, `order` and
+ * `order4` each boot
  * os-real on a fresh copy of its ext2 root; and `repair` takes one copy of
  * that root through a kill, the mount's check, a lost block, a fault,
  * recovery's e2fsck and a clean boot.
@@ -761,7 +762,8 @@ static void busy(struct lc *l)
 }
 
 /**
- * Run case `lockwait` or `stress`: lockwaitprobe's mode `name` on the root,
+ * Run case `lockwait`, `stress`, `order` or `order4`: lockwaitprobe's mode
+ * `name`, of `lag`, `stress` and `order`, on the root,
  * whose lines are printed for a person. Assertion `said-ok`; for `stress`,
  * `unmounted`, that the poweroff after it unmounts the root, and
  * `stress-e2fsck`, that the host's e2fsck -fn finds the second partition,
@@ -1144,6 +1146,11 @@ int etude_scenario(struct etude_case *c)
     if (strcmp(name, "lockwait") == 0 || strcmp(name, "stress") == 0) {
         lc_begin(&l, c, strcmp(name, "stress") == 0 ? stress_ids : row_ids);
         lockwait(&l, strcmp(name, "stress") == 0 ? "stress" : "lag");
+        return lc_finish(&l);
+    }
+    if (strcmp(name, "order") == 0 || strcmp(name, "order4") == 0) {
+        lc_begin(&l, c, row_ids);
+        lockwait(&l, "order");
         return lc_finish(&l);
     }
     if (strcmp(name, "repair") != 0)

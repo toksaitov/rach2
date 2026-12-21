@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.ext2",
-  "summary": "The ext2 driver booted: the probes as init on an ext2 root, ext2probe's rows on a fixture volume the host's mke2fs wrote, os-real on its ext2 root, each row on a copy of its own, a poweroff beside writers on a disk that answers late, a slow read beside another file's calls, four writers under memory pressure judged by e2fsck, and one copy taken through a kill, the mount's check, a lost block, a fault, recovery's e2fsck and a clean boot; the program is tests/cases/machine/ext2_scenario.c",
+  "summary": "The ext2 driver booted: the probes as init on an ext2 root, ext2probe's rows on a fixture volume the host's mke2fs wrote, os-real on its ext2 root, each row on a copy of its own, a poweroff beside writers on a disk that answers late, a slow read beside another file's calls, the order its locks serve takers in on one and four processors, four writers under memory pressure judged by e2fsck, and one copy taken through a kill, the mount's check, a lost block, a fault, recovery's e2fsck and a clean boot; the program is tests/cases/machine/ext2_scenario.c",
   "cases": [
     {
       "case_id": "machine.ext2.probe-dirprobe",
@@ -891,6 +891,90 @@
         {"kind": "injected_delay", "where": "rach2/sys/block/lag.c:228-229", "assumes": "the lag device answers each request of disk 0's partitions three hundredths of a second late as the stimulus, so that the slow read sleeps on each of its blocks while the child runs; the case judges the lag device's count of answers and the child's count of rounds, never elapsed time; the deadline is twelve periods of five seconds and the disk's flushes do not reach the host, so that a busy host's slow write does not stall the device", "uncertainty_us": null}
       ],
       "native": {"plan": "none", "class": "boot", "reason": "the lag device over disk 0 is set on the kernel's boot line"}
+    },
+    {
+      "case_id": "machine.ext2.order",
+      "behavior": "On one processor, eight processes use one file of an ext2 volume again and again beside one that asks for its lock 300 times, a writer beside readers, a reader beside writers, page faults on the mapped file beside both and, 20 times, a writer of nice 19 beside both, and eight writers are killed by SIGKILL 400 times; by the kernel's counts no first waiter is kept out past its 4 ms without asking for the lock, and none is passed by after it has asked, and the files take writes and the volume unmounts after the kills",
+      "units": ["ext2", "rach2/sys/fs/sleeplock.c", "rach2/sys/mm/filemap.c", "tests/lockwaitprobe.c"],
+      "domain": "machine",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {"program": "/lockwaitprobe", "mode": "order", "processors": 1, "crowd": 8, "takes": 300, "kills": 400}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "ext2_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["root-disk"]}], "children": "none", "cleanup": "libetude-case ends the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "row", "stage": "execute", "machine": "root", "does": "boot os-real on a copy of the root disk, its flushes kept from the host, log in as root at the console, run /lockwaitprobe order and end the machine"}
+      ],
+      "machines": [
+        {"machine_id": "root", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "root-disk", "bus": "virtio", "flush": false}], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": ["rach2.root=ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "said-ok", "checks": "lockwaitprobe says LOCKWAITPROBE OK and never LOCKWAITPROBE FAIL: in /proc/fs/lockwait no first waiter of ext2's locks was woken more than 2 times past its patience before it asked, at most 1 take came between an asking and its take, some waiter asked and some was killed waiting, and every file took a write after the kills", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 1}
+      ],
+      "bounds": {
+        "case": {"floor_us": 5000000, "initial_us": 600000000, "ceiling_us": 1800000000},
+        "gap": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000},
+        "stages": {
+          "prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000},
+          "boot": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000},
+          "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}
+        }
+      },
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 268435456, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "root-disk", "node": "images/ext2-root.disk", "per_architecture": true},
+        {"name": "demo-password", "node": "tests/cases/credentials/rach2_demo_password", "per_architecture": false},
+        {"name": "ext2_scenario", "node": "tests/cases/machine/ext2_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "the probe mounts the empty ext2 volume of the case's own root disk"}
+    },
+    {
+      "case_id": "machine.ext2.order4",
+      "behavior": "On four processors, eight processes use one file of an ext2 volume again and again beside one that asks for its lock 300 times, a writer beside readers, a reader beside writers, page faults on the mapped file beside both and, 20 times, a writer of nice 19 beside both, and eight writers are killed by SIGKILL 400 times; by the kernel's counts no first waiter is kept out past its 4 ms without asking for the lock, and none is passed by after it has asked, and the files take writes and the volume unmounts after the kills",
+      "units": ["ext2", "rach2/sys/fs/sleeplock.c", "rach2/sys/mm/filemap.c", "tests/lockwaitprobe.c"],
+      "domain": "machine",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {"program": "/lockwaitprobe", "mode": "order", "processors": 4, "crowd": 8, "takes": 300, "kills": 400}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "ext2_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["root-disk"]}], "children": "none", "cleanup": "libetude-case ends the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "row", "stage": "execute", "machine": "root", "does": "boot os-real on a copy of the root disk, its flushes kept from the host, log in as root at the console, run /lockwaitprobe order and end the machine"}
+      ],
+      "machines": [
+        {"machine_id": "root", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "root-disk", "bus": "virtio", "flush": false}], "cpu": "max", "processors": 4, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": ["rach2.root=ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "said-ok", "checks": "lockwaitprobe says LOCKWAITPROBE OK and never LOCKWAITPROBE FAIL: in /proc/fs/lockwait no first waiter of ext2's locks was woken more than 2 times past its patience before it asked, at most 1 take came between an asking and its take, some waiter asked and some was killed waiting, and every file took a write after the kills", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 1}
+      ],
+      "bounds": {
+        "case": {"floor_us": 5000000, "initial_us": 600000000, "ceiling_us": 1800000000},
+        "gap": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000},
+        "stages": {
+          "prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000},
+          "boot": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000},
+          "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}
+        }
+      },
+      "resources": {"cpu_millis": 4000, "cpu_ceiling_millis": 4000, "memory_bytes": 402653184, "disk_bytes": 268435456, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "root-disk", "node": "images/ext2-root.disk", "per_architecture": true},
+        {"name": "demo-password", "node": "tests/cases/credentials/rach2_demo_password", "per_architecture": false},
+        {"name": "ext2_scenario", "node": "tests/cases/machine/ext2_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "the probe mounts the empty ext2 volume of the case's own root disk"}
     },
     {
       "case_id": "machine.ext2.stress",

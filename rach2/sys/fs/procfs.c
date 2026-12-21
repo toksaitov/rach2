@@ -6288,9 +6288,10 @@ static int procfs_gen_locks(struct procfs_text *t)
  * Render /proc/fs/lockwait: a line for each kind of sleeping lock, in the
  * order the kinds were first used (`sleep_lock_records`), with its name, the
  * holds of it that crossed a disk wait, the longest of them in microseconds,
- * and that hold's thread ID and name, or 0 and `-` while there was none. The
- * name is last, since a process may put a space in it. The records change
- * only between sleeps, so one pass under the big lock reads them whole.
+ * that hold's thread ID, or 0 while there was none, six counts of the waits
+ * for it (`struct sleep_lock_record`), and the longest hold's name, or `-`.
+ * The name is last, since a process may put a space in it. Each number is
+ * read by itself: a wait may end between two of them.
  */
 static int procfs_gen_lockwait(struct procfs_text *t)
 {
@@ -6307,6 +6308,18 @@ static int procfs_gen_lockwait(struct procfs_text *t)
         ap_u32(t, r->longest_us);
         ap_ch(t, ' ');
         ap_u32(t, r->longest_pid);
+        ap_ch(t, ' ');
+        ap_u32(t, r->waits);
+        ap_ch(t, ' ');
+        ap_u32(t, r->asked);
+        ap_ch(t, ' ');
+        ap_u32(t, r->killed);
+        ap_ch(t, ' ');
+        ap_u32(t, r->most_late);
+        ap_ch(t, ' ');
+        ap_u32(t, r->most_after);
+        ap_ch(t, ' ');
+        ap_u32(t, r->most_passed);
         ap_ch(t, ' ');
         ap_str(t, comm[0] ? comm : "-");
         ap_ch(t, '\n');
