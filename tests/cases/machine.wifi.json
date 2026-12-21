@@ -68,7 +68,7 @@
           "step_id": "join",
           "stage": "execute",
           "machine": "station",
-          "does": "wifi scan, wifi connect rach2-net with a wrong passphrase under wpa_supplicant's debug log and read the networks saved and the log, then wifi connect rach2-net with its passphrase, wait for the kernel's record of the lease 192.168.71.50, and read route -n and resolv.conf"
+          "does": "wifi scan, repeating a successful incomplete scan while the kernel's BSS dump lacks either network, wifi connect rach2-net with a wrong passphrase under wpa_supplicant's debug log and read the networks saved and the log, then wifi connect rach2-net with its passphrase, wait for the kernel's record of the lease 192.168.71.50, and read route -n and resolv.conf"
         },
         {
           "step_id": "traffic",

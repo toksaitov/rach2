@@ -544,6 +544,37 @@ static int join_psk(struct wifi *w, const char *name, const char *psk, char **te
 
 /* ---- the wpa2 case (16a) ---- */
 
+/**
+ * Check wifi's listing of both networks, giving its last output in `*text`
+ * (NULL on entry). A completed scan need not hear every AP: the active
+ * dwell is shorter than a beacon interval, and the guests may stand while
+ * a probe or its reply crosses the relay. Scan again while the kernel's
+ * BSS dump lacks either network. An error, or an incomplete listing when
+ * the kernel has both networks, fails the check. The case's bound ends a
+ * wait for a network that never appears.
+ */
+static int scan_pair(struct wifi *w, char **text)
+{
+    char *bss = NULL;
+    long status;
+    int both;
+
+    for (;;) {
+        free(*text);
+        *text = NULL;
+        if (sta(w, text, "wifi scan") != 0)
+            return 0;
+        if (has(*text, NET_A) && has(*text, NET_B))
+            return has(*text, "WPA2");
+        status = sta(w, &bss, "iw dev wlan0 scan dump");
+        both = has(bss, "SSID: " NET_A) && has(bss, "SSID: " NET_B);
+        free(bss);
+        bss = NULL;
+        if (status != 0 || both)
+            return 0;
+    }
+}
+
 /** Say whether `text` has `a`, then `b` after it, then `c` after that. */
 static int in_order(const char *text, const char *a, const char *b, const char *c)
 {
@@ -590,9 +621,9 @@ static void case_wpa2(struct wifi *w)
 
     begin(w, "wpa2", NULL);
     net_step(&w->u, "join");
-    sta(w, &text, "wifi scan");
-    net_assert(&w->u, "scan", has(text, NET_A) && has(text, NET_B) && has(text, "WPA2"),
-               "wifi scan did not list both networks: %s", text != NULL ? text : "");
+    ok = scan_pair(w, &text);
+    net_assert(&w->u, "scan", ok, "wifi scan did not list both networks: %s",
+               text != NULL ? text : "");
     free(text);
     text = NULL;
     wrong_passphrase(w);
