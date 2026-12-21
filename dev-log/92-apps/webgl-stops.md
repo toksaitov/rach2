@@ -48,3 +48,11 @@ The runner's side, on the task's branch:
 * With `webgl.sh -p`, as the `webgl` and `virgl` families' WebGL cases now run it, the runner prints `webgl: done: N pages` as each page's result comes, and the case reports each as its witness `page`, limit 750, so that the gap bound times a page and not the chunk.
 
 Nothing under `rach2/` changed.
+
+## The second full run, December 21
+
+The full run at `30c72f4509` failed `machine.webgl.firefox-webgl1-02` on x86_64 again. In `full-1221-1819/kept/tests.i686-x86_64.20261221T142727Z.1244604.machine.webgl.firefox-webgl1-02.x86_64.r0/evidence`, `runner.err` records page 684 after 60 s, with six subtests and its last event 26 s before the notice. The first browser finished 250 pages, the second six. `out.tar.gz` contains the final row `684 timeout 6 0 0 0 timeout conformance/state/gl-object-get-calls.html`: both attempts timed out. The failures file has no failed subtest for page 684. The browser log has the GDK seat and accessibility warnings of both browser starts; the console records unmounts during the run and no fault, hang or lost frame. `host-record` gives the host's load as 27.15, 27.87, 29.57 and five other WebGL cases in the admission ledger.
+
+Between the two full runs, the release's `repeat-alone-1218-0608/log` at `47fe4cbf10` records the same Firefox chunk with 245 passes, five failures, no timeout, 21,527 subtests passed and `as-debian pass`. The second full run had 244 passes, five failures and 21,403 subtests passed. The difference is the 124 subtests missing from page 684. The December 17 comparison above reproduced the timeout on Debian as well when the host was loaded.
+
+The runner already retries a timeout with the other failed pages. A timeout on that retry now gets one further run, with that page alone in a fresh browser. The record names the page index, and the last result replaces the second in the pages file. The judge still requires the reference's pass; a persistent timeout remains a failure. The harness's limit remains 20 s, and the existing witness limit allows three results per page. The release's rerun of the chunk is the proof of this change.

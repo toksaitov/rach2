@@ -21,12 +21,13 @@
 # browser that ends before its chunk does, as Chromium did once in a whole
 # 2.0.1 run of the discovery run and failed 163 pages after it, is replaced
 # by a new one for the pages left, and the page it was running is `crash`.
-# Each page that does not pass is then run once more in a new browser, and
-# its second result is its verdict; the first is kept beside it. The suite's
-# harness reads a list file whose fetch failed as an empty one; webgl.html
-# loads again after such a fetch, and the record counts them. A browser
-# whose list still differs from the first browser's has run nothing, and a
-# new one runs its pages.
+# Each page that does not pass is then run once more in a new browser. A
+# page that times out on this rerun gets a third run, alone in a new
+# browser. Its last result is its verdict; the first is kept beside it.
+# The suite's harness reads a list file whose fetch failed as an empty one;
+# webgl.html loads again after such a fetch, and the record counts them. A
+# browser whose list still differs from the first browser's has run nothing,
+# and a new one runs its pages.
 #
 # OMIT names pages that BROWSER does not run, a line each, `BROWSER PATH`,
 # PATH as the list gives it, or a directory of it ending in `/` for every
@@ -113,7 +114,7 @@ runner_init webgl "$out"
 runner_start
 runner_record "case webgl $browser $version chunk $which of $size pages"
 runner_record "warmup 0"
-runner_record "repetitions 1, and each page that does not pass once more"
+runner_record "repetitions 1, each page that does not pass once more, and a timeout on the rerun alone once more"
 if [ "$batch" -gt 0 ]; then
     runner_record "pages per browser $batch"
 else
@@ -224,6 +225,12 @@ chunk()
         run_pages $again
         sort -n -k1,1 "$RUNNER_WORK/attempt" > "$RUNNER_WORK/again"
     fi
+    timed_out=$(awk '$2 == "timeout" { print $1 }' "$RUNNER_WORK/again")
+    for retry_index in $timed_out; do
+        runner_record "chunk $n isolated timeout retry page $retry_index"
+        run_pages "$retry_index"
+        cat "$RUNNER_WORK/attempt" >> "$RUNNER_WORK/again"
+    done
     name=$browser-$version-$(printf '%02d' "$n")
     awk 'FILENAME == ARGV[1] { again[$1] = $0; next }
          { first = $2; line = ($1 in again) ? again[$1] : $0; split(line, f, " ")
