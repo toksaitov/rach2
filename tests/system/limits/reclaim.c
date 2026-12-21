@@ -183,6 +183,29 @@ static long long vmstat(const char *key)
     return strtoll(at + strlen(key), NULL, 10);
 }
 
+/** MemAvailable in bytes, less a 64th for page tables and reverse maps.
+ * With swap on, the open group's anonymous pages can be taken too. */
+static long load_budget(void)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[128];
+    long available = 0;
+
+    check(f != NULL, "open meminfo");
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemAvailable: %ld kB", &available) == 1) {
+            break;
+        }
+    }
+    fclose(f);
+    check(available > 0, "read MemAvailable");
+    available = (available - available / 64) * KIB;
+    if (swapping) {
+        available += LOW_ANON_MIB * MIB;
+    }
+    return available < LOAD_MOST * MIB ? available : LOAD_MOST * MIB;
+}
+
 /** Send `c` down `fd`. */
 static void say(int fd, char c)
 {
@@ -403,23 +426,33 @@ static void holder(int in, int out, long which)
     (void)hear(in);
 }
 
-/** The load: take and lock a MiB of new memory for each byte read, and
- * answer each, so that the global reclaim must find its frames elsewhere. */
-static void load(int in, int out, long unused)
+/** The load: write and lock a MiB or a page of new memory for each
+ * command, so that global reclaim must find its frames elsewhere. Fault
+ * the pages from user mode before locking them. */
+static void load(int in, int out, long budget)
 {
-    (void)unused;
-    while (hear(in) == 'm') {
-        char *p = mmap(NULL, MIB, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED | MAP_POPULATE, -1, 0);
+    volatile char *p =
+        mmap(NULL, budget, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    long taken = 0;
+    char cmd;
 
-        if (p == MAP_FAILED) {
+    if (p == MAP_FAILED) {
+        _exit(96);
+    }
+    while ((cmd = hear(in)) == 'm' || cmd == 'p') {
+        long n = cmd == 'm' ? MIB : PAGE, off;
+
+        if (n > budget - taken) {
             _exit(96);
         }
-        if (mlock(p, MIB) != 0) {
+        for (off = 0; off < n; off += PAGE) {
+            p[taken + off] = 0x5a;
+        }
+        if (mlock((const void *)(p + taken), n) != 0) {
             _exit(97);
         }
-        memset(p, 0x5a, MIB);
-        say(out, 'm');
+        taken += n;
+        say(out, cmd);
     }
 }
 
@@ -507,11 +540,11 @@ static void check_high(void)
     remove_group("/anon");
 }
 
-/** Take a MiB more for the load `k`. */
-static void step(const struct kid *k)
+/** Take and lock another MiB or page in the load `k`. */
+static void step(const struct kid *k, char cmd)
 {
-    say(k->to, 'm');
-    check(hear(k->from) == 'm', "the load takes and locks a MiB");
+    say(k->to, cmd);
+    check(hear(k->from) == cmd, "the load takes and locks memory");
 }
 
 /**
@@ -524,7 +557,7 @@ static void check_low(void)
     char low[32];
     struct kid kept, open, heavy;
     long long kept0, open0, kills = vmstat("oom_kill ");
-    long taken = 0;
+    long taken = 0, budget;
 
     snprintf(low, sizeof(low), "%dM\n", LOW_MIB);
     group("/kept");
@@ -542,30 +575,34 @@ static void check_low(void)
           "the protected group's charge lies within memory.low");
     check(open0 >= (LOW_FILE_MIB + LOW_ANON_MIB) * MIB, "the open group's pages are charged");
 
-    heavy = spawn("/load", load, 0);
+    budget = load_budget();
+    heavy = spawn("/load", load, budget);
     while (current("/open") > open0 - LOW_GIVEN) {
-        check(taken < LOAD_MOST, "the open group gives up its pages under pressure");
-        step(&heavy);
-        taken++;
+        check(budget - taken >= MIB, "the open group gives up its pages under pressure");
+        step(&heavy, 'm');
+        taken += MIB;
     }
     dprintf(1,
             "reclaim: the load took %ld MiB for the open group to give %ld MiB; the protected "
             "group holds %lld KiB of %lld\n",
-            taken, LOW_GIVEN / MIB, current("/kept") / KIB, kept0 / KIB);
+            taken / MIB, LOW_GIVEN / MIB, current("/kept") / KIB, kept0 / KIB);
     check(current("/kept") >= kept0, "the protected group keeps its pages");
     check(events("/kept", "low ") == 0, "memory.events counts no low while others give");
     dprintf(1, "reclaim: low passed\n");
 
     while (events("/kept", "low ") == 0) {
-        check(taken < LOAD_MOST, "the protection is overrun once only it is left");
-        step(&heavy);
-        taken++;
-        dprintf(1, "reclaim: the load holds %ld MiB; the open group %lld KiB, the protected %lld\n",
-                taken, current("/open") / KIB, current("/kept") / KIB);
+        check(budget - taken >= PAGE, "the protection is overrun once only it is left");
+        step(&heavy, 'p');
+        taken += PAGE;
+        if (taken % MIB == 0) {
+            dprintf(
+                1, "reclaim: the load holds %ld MiB; the open group %lld KiB, the protected %lld\n",
+                taken / MIB, current("/open") / KIB, current("/kept") / KIB);
+        }
     }
     check(alive(&heavy), "no process is ended for memory");
     retire(&heavy);
-    dprintf(1, "reclaim: the load took %ld MiB to overrun the protection\n", taken);
+    dprintf(1, "reclaim: the load took %ld KiB to overrun the protection\n", taken / KIB);
     check(current("/kept") < kept0, "the overrun protection gives pages");
     check(alive(&kept) && alive(&open), "no process is ended for memory");
     check(no_oom("/kept") && no_oom("/open") && no_oom("/load"), "the groups count no OOM");

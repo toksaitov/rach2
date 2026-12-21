@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,10 +28,6 @@
 
 #define WPLACE  "/w"  /* the mount of the writeback cache */
 #define W_START 8192u /* the bytes "w" has at the daemon at first */
-
-/* The free memory, in KiB, below which the child of `use_memory` stops,
- * well under reclaim's low mark of a sixteenth of memory. */
-#define FREE_FLOOR_KB 3072L
 
 static int wdev = -1;
 
@@ -502,8 +499,8 @@ static void check_truncation(void)
     dprintf(1, "fuse io: a truncation of dirty pages passed\n");
 }
 
-/** The free memory /proc/meminfo gives, in KiB, or -1. */
-static long mem_free_kb(void)
+/** The number in KiB after `key` in /proc/meminfo, or -1. */
+static long meminfo_kb(const char *key)
 {
     char text[512], *at;
     int fd = open("/proc/meminfo", O_RDONLY);
@@ -516,16 +513,35 @@ static long mem_free_kb(void)
         return -1;
     }
     text[n] = '\0';
-    at = strstr(text, "MemFree:");
-    return at ? strtol(at + 8, NULL, 10) : -1;
+    at = strstr(text, key);
+    return at ? strtol(at + strlen(key), NULL, 10) : -1;
+}
+
+/** The minimum watermark, in KiB, with room for the last fault and the
+ * probe's own calls. On Rach2 the reserve is a 32nd of managed memory,
+ * capped at 64 MiB, and min_free_kbytes is added to it. */
+static long pressure_floor(void)
+{
+    long reserve = meminfo_kb("MemTotal:") / 32, min;
+    FILE *f = fopen("/proc/sys/vm/min_free_kbytes", "r");
+
+    require(reserve > 0 && f && fscanf(f, "%ld", &min) == 1 && min > 0,
+            "read the minimum watermark");
+    fclose(f);
+    if (reserve > 65536) {
+        reserve = 65536;
+    }
+    return reserve + min + 64;
 }
 
 /**
- * Fork a child that, once a byte comes on `*go`, uses memory a mebibyte at
- * a time until the free memory is below FREE_FLOOR_KB, past what reclaim
- * could give back from the caches, and then gives it all back as it exits.
- * It is forked before the part opens its files, since its exit would close
- * the descriptors it inherited, and each close flushes the file's pages.
+ * Fork a child that, once a byte comes on `*go`, takes MemAvailable less a
+ * 64th for its page tables and reverse map records. Then take a page at a
+ * time toward the minimum watermark, giving kswapd a turn to take the
+ * clean FUSE pages, which MemAvailable does not count. Stop above the
+ * minimum and give the memory back on exit. Fork before the part opens
+ * its files, since each close of an inherited descriptor flushes the
+ * file's pages.
  */
 static pid_t memory_child(int *go)
 {
@@ -537,24 +553,31 @@ static pid_t memory_child(int *go)
     child = fork();
     require(child >= 0, "fork a child to use memory");
     if (!child) {
-        size_t used = 0, i;
-        long free_kb;
+        long avail, floor, free_kb;
+        size_t take, most, off;
+        volatile char *p;
 
         close(pp[1]);
         require(read(pp[0], &byte, 1) == 1, "the memory child's start");
-        while ((free_kb = mem_free_kb()) > FREE_FLOOR_KB && used < (1024u << 20)) {
-            char *p =
-                mmap(NULL, 1u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-            if (p == MAP_FAILED) {
-                break;
-            }
-            for (i = 0; i < (1u << 20); i += 4096) {
-                p[i] = 1;
-            }
-            used += 1u << 20;
+        floor = pressure_floor();
+        avail = meminfo_kb("MemAvailable:");
+        require(avail > 0, "the memory available before the pressure");
+        take = (size_t)(avail - avail / 64) * 1024;
+        most = (size_t)avail * 1024 + B_SIZE + W_SIZE;
+        p = mmap(NULL, most, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        require(p != MAP_FAILED, "map the memory for pressure");
+        for (off = 0; off < take; off += 4096) {
+            p[off] = 1;
         }
-        _exit(free_kb >= 0 && free_kb <= FREE_FLOOR_KB ? 0 : 1);
+        while (off < most && meminfo_kb("MemFree:") > floor) {
+            p[off] = 1;
+            off += 4096;
+            sched_yield();
+        }
+        free_kb = meminfo_kb("MemFree:");
+        dprintf(1, "fuse io: pressure took %zu KiB, %ld KiB free, floor %ld KiB\n", off / 1024,
+                free_kb, floor);
+        _exit(free_kb >= 0 && free_kb <= floor ? 0 : 1);
     }
     close(pp[0]);
     *go = pp[1];
@@ -568,7 +591,8 @@ static void use_memory(pid_t child, int go)
 
     require(write(go, "g", 1) == 1, "start the memory child");
     close(go);
-    require(waitpid(child, &status, 0) == child && status == 0, "use memory down to the floor");
+    require(waitpid(child, &status, 0) == child && status == 0,
+            "use memory to the minimum watermark");
 }
 
 /**
