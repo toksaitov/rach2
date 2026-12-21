@@ -7,8 +7,8 @@
  * layout in use in the file RACH2_KEYBOARD. At the machine it is labwc,
  * LABWC_PID, which Rach2's labwc-layout.patch has take the signal and which
  * tells every client of its seat the layout with the keyboard's modifiers;
- * the layouts' names are those of XKB_DEFAULT_LAYOUT, of which labwc makes
- * its keymap.
+ * the layouts' names are those of the keymap it sends, again whenever it
+ * changes, or else those of XKB_DEFAULT_LAYOUT, of which labwc makes it.
  */
 
 #include <ctype.h>
@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <gdk/gdkwayland.h>
@@ -74,15 +75,83 @@ static void file_changed(GFileMonitor *monitor, GFile *file, GFile *other,
         read_file(data);
 }
 
-/** The keymap, which the mark does not need: its layouts' names are labwc's. */
+/**
+ * Return the layouts of the keymap `text`, of `size` bytes, by xkb's names,
+ * as a NULL-ended vector for g_strfreev(), or NULL when it does not name
+ * them. xkbcommon names the keymap's symbols by the rules' components, with
+ * `+` and `:` written as `_`: pc_us_ru_2_kg_3_inet(evdev) is the model's
+ * keys, the first layout, then each further layout with its number, then
+ * the options' symbols. A variant is in brackets after its layout.
+ */
+static char **layouts_of(const char *text, uint32_t size)
+{
+    static const char start[] = "xkb_symbols \"";
+    const char *from = g_strstr_len(text, size, start), *end, *p, *word;
+    GPtrArray *words, *names;
+    int depth = 0;
+    guint i, group;
+
+    if (!from)
+        return NULL;
+    from += sizeof(start) - 1;
+    end = memchr(from, '"', size - (gsize)(from - text));
+    if (!end)
+        return NULL;
+    words = g_ptr_array_new_with_free_func(g_free);
+    for (word = p = from; p <= end; p++) {
+        if (p < end && *p == '(')
+            depth++;
+        else if (p < end && *p == ')')
+            depth--;
+        else if (p == end || (depth == 0 && (*p == '_' || *p == '+' || *p == ':'))) {
+            g_ptr_array_add(words, g_strndup(word, (gsize)(p - word)));
+            word = p + 1;
+        }
+    }
+    names = g_ptr_array_new();
+    if (words->len >= 2 && strcmp(g_ptr_array_index(words, 0), "pc") == 0) {
+        g_ptr_array_add(names, g_strdup(g_ptr_array_index(words, 1)));
+        for (i = 2, group = 2; i + 1 < words->len; i += 2, group++) {
+            const char *number = g_ptr_array_index(words, i + 1);
+
+            if (!g_ascii_isdigit(number[0]) || strtoul(number, NULL, 10) != group)
+                break;
+            g_ptr_array_add(names, g_strdup(g_ptr_array_index(words, i)));
+        }
+    }
+    g_ptr_array_free(words, TRUE);
+    if (names->len == 0) {
+        g_ptr_array_free(names, TRUE);
+        return NULL;
+    }
+    for (i = 0; i < names->len; i++)
+        ((char *)g_ptr_array_index(names, i))[strcspn(g_ptr_array_index(names, i), "(")] = '\0';
+    g_ptr_array_add(names, NULL);
+    return (char **)g_ptr_array_free(names, FALSE);
+}
+
+/** The keymap, at the start and after each change of it, such as labwc's
+ * reconfigure with other layouts; the mark takes the layouts' names from it. */
 static void keymap(void *data, struct wl_keyboard *keyboard, uint32_t format, int32_t fd,
                    uint32_t size)
 {
-    (void)data;
+    struct mark *m = data;
+    char *text, **layouts = NULL;
+
     (void)keyboard;
-    (void)format;
-    (void)size;
+    if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size > 0) {
+        text = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (text != MAP_FAILED) {
+            layouts = layouts_of(text, size);
+            munmap(text, size);
+        }
+    }
     close(fd);
+    if (layouts) {
+        g_strfreev(m->layouts);
+        m->layouts = layouts;
+        show(m, m->layouts[0]);
+    }
 }
 
 /** The keyboard came to a window of the panel's; the mark takes no notice. */
