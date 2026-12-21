@@ -21,6 +21,7 @@
 #include "../proc/wait_queue.h"
 #include "../timer.h"
 #include "filecache.h"
+#include "kheap.h"
 #include "filemap.h"
 #include "lru.h"
 #include "mm.h"
@@ -812,7 +813,11 @@ static size_t cache_pages(int i)
 
 /** The pages reclaim could give back: the file lists and the caches, and
  * the anonymous lists while swap has a slot free (`lru_anon_reclaimable`),
- * as Linux's zone_reclaimable_pages counts them. */
+ * as Linux's zone_reclaimable_pages counts them; and the heap's runs that
+ * freed objects left mapped (`kheap_reclaimable`), the frames of the buffers
+ * kswapd's turn has just freed among them, which only kswapd's call of the
+ * heap's shrinker gives back, as Linux's allocator drains its per-CPU lists
+ * (drain_all_pages) before it judges zone_reclaimable_pages against min. */
 static size_t reclaimable_frames(void)
 {
     struct lru_counts c;
@@ -820,7 +825,7 @@ static size_t reclaimable_frames(void)
     int i;
 
     lru_counts(&c);
-    n = c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE];
+    n = c.pages[LRU_INACTIVE_FILE] + c.pages[LRU_ACTIVE_FILE] + kheap_reclaimable();
     if (lru_anon_reclaimable()) {
         n += c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON];
     }
