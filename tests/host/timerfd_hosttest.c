@@ -446,6 +446,12 @@ void k_udelay(uint32_t usec)
     (void)usec;
 }
 
+/** Never called, as `k_udelay`: no tick is raised in the model. */
+int timer_tick_raised(void)
+{
+    return 0;
+}
+
 /** Nothing: no timer holds a process. */
 void tgroup_put(struct tgroup *tg)
 {

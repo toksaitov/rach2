@@ -1119,6 +1119,11 @@ void timer_phase(int *pending, uint32_t *phase_ns)
     }
 }
 
+int timer_tick_raised(void)
+{
+    return counter->pending();
+}
+
 /**
  * Read channel 0 until its count changes, a few thousand times at most. A
  * counting 8254 moves between two readings; an absent one reads 0xFFFF

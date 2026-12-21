@@ -242,9 +242,9 @@ uint32_t ptimer_times_lock(void);
 /** Let go of what `ptimer_times_lock` took. */
 void ptimer_times_unlock(uint32_t irq);
 
-/** Read debugfs's cputime_test: the settings still to wait, those of the
- * last `arm` whose wait a tick came due in and was charged by the arming's
- * end, the carries of the forced torn write since the last `spl`, those
+/** Read debugfs's cputime_test: the settings still to hold a tick in their
+ * wait, those of the last `arm` whose tick was charged by the arming's end,
+ * the carries of the forced torn write since the last `spl`, those
  * of them a read of a clock of processor time was under way in, one that
  * began while the halves were apart or began before and waited for
  * `timer_lock` through them, and the carries given up for want of such a
@@ -253,10 +253,11 @@ int32_t ptimer_test_show(void *data, char *buf, uint32_t cap);
 
 /**
  * Write debugfs's cputime_test, the faults callsmusl and smptlbmusl force:
- * `arm N` has the next N settings of a timer of processor time wait two
- * ticks right after the sample of its clock, before its arming, so that a
- * tick comes due between them, and counts each whose wait a tick came due
- * in and whose clock has moved by the arming's end; `spl TID` sets the user
+ * `arm N` has the settings of a timer of processor time wait two ticks
+ * right after the sample of its clock, before its arming, so that a tick
+ * comes due between them, until N of the waits have held a tick, one whose
+ * interrupt was raised by the wait's end, and counts each of those whose
+ * clock has moved by the arming's end; `spl TID` sets the user
  * time of the thread TID of the caller's process 25 ticks short of 2^32
  * ticks and has each of its ticks, where the upper half changes, wait half a
  * tick before it takes `timer_lock`, so that the other processors' ticks at

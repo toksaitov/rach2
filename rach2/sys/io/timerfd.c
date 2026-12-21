@@ -716,20 +716,20 @@ static void cpu_timer_charge(struct ktimer *t)
 /*
  * The faults debugfs's cputime_test forces, for callsmusl's and smptlbmusl's
  * rows, under `timer_lock`: the settings of a timer of processor time still
- * to wait two ticks between their sample and their arming, and of those
- * that waited, the ones a tick came due in and was charged to the timer's
- * clock by the arming's end; and the thread, by its `serial`, 0 for none,
- * whose ticks write each count in two halves with a wait between them where
- * the upper half changes, as the i686's add of 64 bits writes them, and its
- * process, how many such carries there were, in how many of them a read of
- * that thread's clock or its process's was under way while the halves were
- * apart, how many carries were given up for want of such a read, and the
- * ticks those owe the count.
+ * to hold a tick in a wait of two ticks between their sample and their
+ * arming, and of those that held one, the ones whose tick was charged to
+ * the timer's clock by the arming's end; and the thread, by its `serial`, 0
+ * for none, whose ticks write each count in two halves with a wait between
+ * them where the upper half changes, as the i686's add of 64 bits writes
+ * them, and its process, how many such carries there were, in how many of
+ * them a read of that thread's clock or its process's was under way while
+ * the halves were apart, how many carries were given up for want of such a
+ * read, and the ticks those owe the count.
  */
 static uint32_t test_arm_waits, test_arm_landed;
 
-/* A setting's wait for cputime_test (`test_arm_wait`): whether a tick came
- * due in it, and the sample of the clock it followed. */
+/* A setting's wait for cputime_test (`test_arm_wait`): whether it held a
+ * tick, and the sample of the clock it followed. */
 struct arm_test {
     int waited;
     uint64_t before;
@@ -1409,25 +1409,29 @@ static int32_t list_clock(struct ktimer *t, int base, int flags, const struct se
  * they come back on, after the arming; with them on, it is charged during
  * the wait, before the arming. `a->before` takes the sample, and
  * `a->waited` is 1 when a tick was charged on this processor during the
- * wait or is owed to it at the wait's end (`sched_account_tick`), 0 when
- * none came due. The caller is `cpu_time_left`, which holds `timer_lock`.
+ * wait or its interrupt is raised and held at the wait's end
+ * (`timer_tick_raised`), and 0 when neither, as when a hypervisor raises
+ * the interrupt only after the arming, however long the clock says the
+ * tick has been due; only a wait with a tick counts against
+ * `test_arm_waits`, so that the settings that follow make up for one
+ * without. The caller is `cpu_time_left`, which holds `timer_lock`.
  */
 static void test_arm_wait(uint64_t now, struct arm_test *a)
 {
-    int64_t counted = this_cpu()->accounted_ns, gap;
+    int64_t counted = this_cpu()->accounted_ns;
 
-    test_arm_waits--;
     a->before = now;
     k_udelay(2u * TICK_US);
-    gap = rtc_monotonic_ns() - this_cpu()->accounted_ns + (int64_t)(TICK_NS / 2u);
-    a->waited = this_cpu()->accounted_ns != counted || gap >= (int64_t)TICK_NS;
+    a->waited = this_cpu()->accounted_ns != counted || timer_tick_raised();
+    if (a->waited) {
+        test_arm_waits--;
+    }
 }
 
 /** Count in `test_arm_landed` a setting of `t` whose wait `test_arm_wait`
- * found a tick due in, when the clock read after the arming is past
- * `before`, the sample the timer was armed from: the tick that came due
- * between that sample and the arming was charged to the timer's clock.
- * Takes `timer_lock`. */
+ * held a tick in, when the clock read after the arming is past `before`,
+ * the sample the timer was armed from: the tick held between that sample
+ * and the arming was charged to the timer's clock. Takes `timer_lock`. */
 static void test_arm_check(const struct ktimer *t, uint64_t before)
 {
     uint32_t irq = spin_lock_irqsave(&timer_lock);

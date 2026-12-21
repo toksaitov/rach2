@@ -549,20 +549,22 @@ same choices as parameters.
 .It Pa cputime_test
 Mode 0600; a Rach2 file with no Linux counterpart, the faults the suites'
 rows on processor time force.
-Reads four numbers on a line: the settings of a timer of processor time
-still to wait, those of the last
+Reads five numbers on a line: the waits of settings of a timer of
+processor time still to hold a tick, those of the last
 .Ql arm
-whose wait a tick came due in and whose clock moved by the arming's end,
+whose tick moved the clock by the arming's end,
 the carries into the upper half of the forced write since the last
 .Ql spl ,
-and those of them a reading of that thread's clock or its process's was
-under way in.
+those of them a reading of that thread's clock or its process's was
+under way in, and those given up for want of such a reading.
 A write of
 .Ql arm N
-has the next N settings of a timer of processor time
+has the settings of a timer of processor time
 .Pq Xr timer_settime 2
 wait two ticks right after the reading of the clock, before the arming,
-so that a tick comes due between them.
+so that a tick comes due between them, until N of the waits have held a
+tick, one whose interrupt was raised by the wait's end;
+a hypervisor may raise it long after its time.
 A write of
 .Ql spl TID
 sets the user time of the thread TID of the writer's process to 25 ticks

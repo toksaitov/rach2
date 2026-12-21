@@ -184,6 +184,15 @@ uint32_t timer_resolution_ns(void);
 void timer_phase(int *pending, uint32_t *phase_ns);
 
 /**
+ * Whether the interrupt of the counter under the tick has been raised at
+ * this processor's controller and not yet taken: 1 or 0, with interrupts
+ * off. Unlike `timer_phase`'s count, which a reference reads from the time,
+ * it is the request itself, which a hypervisor raises only when it gets
+ * round to it, on a loaded host long after the timer's count ran out.
+ */
+int timer_tick_raised(void);
+
+/**
  * Count the tick, from a timer pass within the tick's sequence count and
  * nowhere else, and return the ticks this interrupt counts. Only the boot
  * processor's pass calls it until `timer_tick_shared` says any may. Before a
