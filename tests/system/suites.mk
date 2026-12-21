@@ -1201,7 +1201,8 @@ build/tests/cases/graphics/%.ext2: build/tests/cases/graphics/%.tar
 # download of some 34 MiB kept in the clone's build/cache/gnu. The case fuzz
 # runs the x86-64 drmfuzz in its KVM mode.
 KVM_ENTRY = build/x86_64/tests/kvm/svm-entry
-$(KVM_ENTRY): tests/kvm/svm-entry.c rach2/sys/kvm/kvm_abi.h $(LIBC_STAMP)
+# x86-64's musl stamp, whatever ARCH is: hwsimrelay.mk re-enters make for it.
+$(KVM_ENTRY): tests/kvm/svm-entry.c rach2/sys/kvm/kvm_abi.h build/x86_64/vendor-work/musl/.stamp
 	@mkdir -p $(@D) build/tmp
 	TMPDIR=$(CURDIR)/build/tmp RACH2_ARCH=x86_64 vendor/musl/muslgcc -O2 -Wall -Wextra -Werror \
 	    -static -Wl,-z,noexecstack $< -o $@
