@@ -643,3 +643,4 @@ Not a scenario of this test: what the owner reported of the LENOVO in daily use,
 * The same class's demo, on the same system: the browser, Blender, Telegram, VS Code and CLion all worked well. Reported by the owner through the chat.
 * On the same system: Portal 2 started from Steam and played with no complaint. Reported by the owner through the chat.
 * A Zoom meeting link opened from the browser did not open the desktop Zoom (#6719); with an interim per-user handler the chat put in at 16:38, the owner found that it does. Reported by the owner through the chat.
+* The owner's course project, a FUSE file system, ported by the chat to FUSE 3 at the owner's order, builds and works on the same system (in `nix-shell -p fuse3 pkg-config` until #6721 gives the system FUSE 3's files). Docker's hello-world ran as the owner once the chat had added the owner to the docker group (#6720). Reported by the owner through the chat.
