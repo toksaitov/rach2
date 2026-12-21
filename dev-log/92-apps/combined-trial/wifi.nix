@@ -1,0 +1,87 @@
+# The installed release's network, for the combined trial root alone:
+# master's nix/wifi/default.nix, which the milestone replaced with
+# NetworkManager. wpa_supplicant joins the networks of the GNU root's own file
+# and of this system's, and dhcpcd takes an address on whichever card has a
+# link, the cable first. ./trial.nix, beside it in NIX_MODULES, turns
+# NetworkManager off.
+{ pkgs, ... }:
+let
+  # The GNU root's partition, mounted read only where only root can reach it.
+  # Its file is read where it lies: it is never copied, into the store or
+  # elsewhere, and nothing here prints it.
+  partition = "/dev/disk0p3";
+  hold = "/run/rach2-wifi";
+  gnu = "${hold}/gnu";
+  theirs = "${gnu}/etc/wpa_supplicant/wlan0.conf";
+  # This system's own networks, which wpa_supplicant writes on SAVE_CONFIG.
+  # It never writes the networks it read from the GNU root's file.
+  state = "/var/lib/rach2-wifi";
+  own = "${state}/wlan0.conf";
+  # The fast-associate patch of the release's module is in nixpkgs'
+  # wpa_supplicant already, by the overlay of ../../../nix/network.
+  wpa_supplicant = pkgs.wpa_supplicant;
+in
+{
+  systemd.services.rach2-wifi = {
+    description = "Wi-Fi on wlan0";
+    wantedBy = [ "multi-user.target" ];
+    before = [ "network.target" ];
+    wants = [ "network.target" ];
+    path = [
+      pkgs.coreutils
+      pkgs.gnugrep
+      pkgs.util-linux
+      wpa_supplicant
+    ];
+    # The kernel makes wlan0 at boot, so a machine without one has no radio.
+    unitConfig.ConditionPathExists = "/sys/class/net/wlan0";
+    serviceConfig = {
+      UMask = "0077";
+      # A daemon that ends is started again.
+      Restart = "always";
+      RestartSec = 10;
+    };
+    # A partition that does not mount leaves this system's networks alone.
+    # NixOS's wpa_cli binds its own socket in /run/wpa_supplicant/client.
+    script = ''
+      install -d -m 0700 ${hold} ${gnu} ${state} /run/wpa_supplicant/client
+      if ! grep -q ' ${gnu} ' /proc/mounts && [ -b ${partition} ]; then
+        mount -t ext2 -o ro,nosuid,nodev ${partition} ${gnu} ||
+          echo "rach2-wifi: ${partition}: not mounted" >&2
+      fi
+      if [ ! -e ${own} ]; then
+        printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n' > ${own}
+      fi
+      set -- -D nl80211 -i wlan0 -c ${own}
+      if [ -r ${theirs} ]; then
+        set -- "$@" -I ${theirs}
+      else
+        echo "rach2-wifi: ${theirs}: not readable: this system's networks only" >&2
+      fi
+      exec wpa_supplicant "$@"
+    '';
+    postStop = ''
+      umount ${gnu} 2>/dev/null || true
+    '';
+  };
+
+  # wpa_cli, for root, with `-p /run/wpa_supplicant`.
+  environment.systemPackages = [ wpa_supplicant ];
+
+  networking.dhcpcd = {
+    # No unit waits for an address: a machine away from every network starts
+    # as fast as one on the cable.
+    wait = "background";
+    # The lowest metric wins among default routes, so the cable's is used while
+    # it has a lease, and the Wi-Fi's once dhcpcd drops that lease on the
+    # cable's loss of carrier.
+    extraConfig = ''
+      interface eth0
+      metric 100
+      interface wlan0
+      metric 600
+    '';
+  };
+
+  rach2.root.keep.directories = [ state ];
+}
