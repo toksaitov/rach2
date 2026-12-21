@@ -52,6 +52,8 @@ The second run compared each file of the keyfiles, the CA copies and the record 
 
 Before the import ran in a guest, nm-import.py was run on files in scratch on the host, with more forms than the guest's: a `P"..."` SSID with a tab, a raw PSK of 64 hex digits, a disabled network, an SSID of digits alone, SAE alone, a password in hex, comments after a value, a blob's block, and the same network in both files with two passphrases, which this system's file gave. `nmcli --offline` of NetworkManager 1.58.1 read every keyfile it wrote with the fields it was given.
 
+The check ran again with the import in `nix/network/` and the system's NetworkManager module beside it, `sh nix/reference/run.sh start dev-log/92-apps/nm-import/check.nix nix/network/default.nix`, the way `nix/system/lenovo.nix` combines them. Every case passed as above; the connections loaded also held the cable's, `Wired connection 1`, which that module makes.
+
 ## What the proof changed
 
 * The first copy of a CA file went to `/var/lib/rach2-wifi`, mode 0600, and the TTLS network failed with `tls_connection_ca_cert - Failed to load root certificates ... No such file or directory`: NixOS's wpa_supplicant runs as its own user in a root that holds only the store and `/etc`. The copies are now in `/etc/NetworkManager/certs`, mode 0644.
