@@ -117,6 +117,8 @@ The commands are:
 Report the installed files, saved default, next boot, and current boot.
 It opens the boot partition for reading alone, so it runs beside any other
 command and holds none up.
+While another command changes the partition it reads again, for at most 10
+seconds, until it has a state that was not half changed.
 Sector extents for the candidate, fallback, environment block, and menu
 are reported in this field order:
 .Dl bootctl: NAME: first sector N, N sectors in N clusters, N bytes
@@ -759,11 +761,17 @@ A machine whose disk has no boot partition is reported as
 and any other failure to open the partition as
 .Ql bootctl: cannot open /dev/bootpart
 with the error.
-The error is
+A disk takes one writer at a time
+.Pq Xr disk 4 ,
+so a command that writes the partition waits for another that has it open
+for writing, and the error is
 .Er EBUSY
-while another command that writes the partition runs, since a disk takes
-one writer at a time
-.Pq Xr disk 4 .
+when the other still has it after 10 seconds.
+No other error is waited for.
+.Cm status ,
+which waits for no writer to open the partition, says
+.Ql bootctl: another command is changing /dev/bootpart, so its state cannot be told
+and fails when 10 seconds brought it no whole state.
 .Pp
 A kernel file that cannot be opened or read is reported as
 .Ql bootctl: cannot open 'FILE'

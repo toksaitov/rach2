@@ -423,6 +423,50 @@ def case_failedmark(m):
     m.off()
 
 
+def case_busy(m):
+    """Commands of bootctl that meet: one that writes waits for another, and
+    a status neither holds one up nor prints a half-made change."""
+    m.install()
+    m.reboot()
+    m.up("g1")
+    # The shell has the disk's one writer; `booted` waits until it lets go.
+    said = m.do("exec 9<>/dev/bootpart; bootctl booted 9>&- > /run/booted 2>&1 & sleep 1; "
+                "bootctl status 9>&- | grep recordfail; kill -0 $! && echo WAITS; exec 9>&-; "
+                "wait $!; echo ENDED $?; cat /run/booted; bootctl status | grep recordfail")
+    if not re.search(r"(?m)^bootctl: recordfail: 1\nWAITS\nENDED 0\n(.*\n)*"
+                     r"bootctl: recordfail: absent$", said):
+        raise Failed("booted beside a writer said: " + said)
+    said = m.do("exec 9<>/dev/bootpart; bootctl booted 9>&-; echo ENDED $?; exec 9>&-")
+    if "bootctl: cannot open /dev/bootpart: Resource busy\nENDED 1\n" not in said:
+        raise Failed("booted beside a writer that stays said: " + said)
+    # Two loops of status hold up no `booted`.
+    m.do("s=; for l in 1 2; do while :; do bootctl status > /dev/null 2>&1; done & "
+         "s=\"$s $!\"; done")
+    said = m.do("n=0; bad=0; while [ $n -lt 100 ]; do n=$((n + 1)); "
+                "bootctl booted > /run/booted 2>&1 || bad=$((bad + 1)); done; "
+                "kill $s; wait $s 2> /dev/null; echo FAILED $bad of $n")
+    if "\nFAILED 0 of 100\n" not in said:
+        raise Failed("booted beside two loops of status: " + said)
+    # `rootimage` writes the trial's entry and then arms it, `config` takes the
+    # entry away and `cancel` disarms it, so an entry with nothing armed is
+    # half a change.
+    m.do("echo '# empty' > /run/menu; : > /run/failed; while :; do "
+         "for c in 'rootimage %s:/p' 'config /run/menu' cancel; do "
+         "bootctl $c > /run/said 2>&1 || cat /run/said >> /run/failed; sleep 0.1; done; "
+         "done & w=$!" % SPEC)
+    said = m.do("n=0; told=0; armed=0; half=0; while [ $n -lt 120 ]; do n=$((n + 1)); "
+                "s=$(bootctl status 2>&1); case $s in *'slot size'*) told=$((told + 1));; esac; "
+                "case $s in *'trial root:'*) armed=$((armed + 1)); "
+                "case $s in *'next_entry: absent'*) half=$((half + 1));; esac;; esac; done; "
+                "kill $w; wait $w 2> /dev/null; cat /run/failed; "
+                "echo TOLD $told ARMED $armed HALF $half")
+    found = re.search(r"(?m)^TOLD (\d+) ARMED (\d+) HALF (\d+)$", said)
+    print("check: busy: of 120 states beside a writer: " + found.group().lower(), flush=True)
+    if int(found.group(3)) or not int(found.group(2)) or re.search(r"(?m)^bootctl: ", said):
+        raise Failed("status beside a writer: " + said)
+    m.off()
+
+
 def unfit(m):
     """Cut the power and leave the data partition unfit to mount writable."""
     m.cut()

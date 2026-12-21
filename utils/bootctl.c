@@ -50,6 +50,11 @@
  * contract: the install suite reads the candidate's first sector from them
  * to corrupt it, so their field order is fixed.
  *
+ * A disk takes one writer at a time, so a verb that writes waits up to
+ * BUSY_SECONDS for another that does: init's `booted` may meet a person's
+ * command. `status` opens the partition for reading alone and holds none up,
+ * and it prints no state that a writer had half changed.
+ *
  * `config` writes the boot menu GRUB reads after its own stub entries. That
  * file is GRUB script and whoever writes it can direct the boot, which is the
  * same authority `kernel` already has. What the immutable stub guarantees is
@@ -364,18 +369,52 @@ static int kernel_fits(const uint8_t *hdr, size_t size)
 
 static struct bootslot bs;
 
+/* The seconds a command waits for another that has the partition, and the
+ * nanoseconds between two tries. */
+#define BUSY_SECONDS 10
+#define BUSY_STEP_NS 20000000L
+
+/** Sleep for one step of a wait that began at `*begun`, on the monotonic
+ *  clock. Returns 1, or 0 without a sleep once BUSY_SECONDS have passed. */
+static int busy_step(const struct timespec *begun)
+{
+    struct timespec now, step;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec - begun->tv_sec > BUSY_SECONDS ||
+        (now.tv_sec - begun->tv_sec == BUSY_SECONDS && now.tv_nsec >= begun->tv_nsec)) {
+        return 0;
+    }
+    step.tv_sec = 0;
+    step.tv_nsec = BUSY_STEP_NS;
+    nanosleep(&step, NULL);
+    return 1;
+}
+
+/** Set `*lock` to a record lock of kind `type` over the whole partition. */
+static void whole_lock(struct flock *lock, int type)
+{
+    memset(lock, 0, sizeof(*lock));
+    lock->l_type = (short)type;
+    lock->l_whence = SEEK_SET;
+}
+
 /**
- * Load the boot line, then open the boot partition with `flags`, O_RDWR or
- * O_RDONLY, and validate its volume into `bs`. Returns 0, or -1 having said
- * why.
+ * Load the boot line and open the boot partition with `flags`, O_RDWR or
+ * O_RDONLY. Returns 0, or -1 having said why.
  *
  * The line is read first and a failure to read it fails the call: the slot
  * checks read from it which entry is running, and an install that could not
  * say that would have nothing to check a commit against.
+ *
+ * A disk takes one writer at a time (disk(4)), and the kernel refuses a
+ * second with EBUSY. An open for writing waits for the other to end, since
+ * init's `booted` may meet a person's command, and takes a write lock of the
+ * partition, by which `status`, which no open refuses, sees a writer.
  */
-static int open_slot_as(int flags)
+static int open_partition(int flags)
 {
-    struct bootslot_io io;
+    struct timespec begun;
+    struct flock lock;
 
     if (cmdline_load() != 0) {
         fprintf(stderr,
@@ -384,36 +423,72 @@ static int open_slot_as(int flags)
                 errno != 0 ? strerror(errno) : "not a whole line");
         return -1;
     }
-    devfd = open(boot_partition, flags);
-    if (devfd < 0) {
-        if (boot_partition == default_boot_partition && errno == ENOENT) {
+    clock_gettime(CLOCK_MONOTONIC, &begun);
+    while ((devfd = open(boot_partition, flags)) < 0) {
+        int why = errno;
+
+        if (why == EBUSY && busy_step(&begun)) {
+            continue;
+        }
+        if (why == ENOENT && boot_partition == default_boot_partition) {
             fprintf(stderr, "bootctl: this machine has no boot partition "
                             "(no /dev/bootpart)\n");
         } else {
-            fprintf(stderr, "bootctl: cannot open %s: %s\n", boot_partition, strerror(errno));
+            fprintf(stderr, "bootctl: cannot open %s: %s\n", boot_partition, strerror(why));
         }
         return -1;
     }
-    io.read = dev_read;
-    io.write = dev_write;
-    io.ctx = NULL;
-    if (bootslot_open(&bs, &io, errbuf, sizeof(errbuf)) != 0) {
-        fprintf(stderr, "bootctl: %s: %s\n", boot_partition, errbuf);
-        if (boot_partition != default_boot_partition) {
-            fprintf(stderr, "bootctl: this machine's own boot partition is %s\n",
-                    default_boot_partition);
+    if (flags == O_RDONLY) {
+        return 0;
+    }
+    whole_lock(&lock, F_WRLCK);
+    while (fcntl(devfd, F_SETLK, &lock) != 0) {
+        int why = errno;
+
+        /* Two may have a file that `--target` names open for writing. */
+        if ((why == EAGAIN || why == EACCES) && busy_step(&begun)) {
+            continue;
         }
+        fprintf(stderr, "bootctl: cannot lock %s: %s\n", boot_partition, strerror(why));
         return -1;
     }
     return 0;
 }
 
-/** Open the boot partition for a command that may write it, as its disk's one
- *  writer (disk(4)), so that no other command changes it meanwhile. Returns
- *  as `open_slot_as`. */
+/** Validate the volume of the open partition into `bs`. Returns 0, or -1
+ *  with the reason in `errbuf`. */
+static int slot_read(void)
+{
+    struct bootslot_io io;
+
+    io.read = dev_read;
+    io.write = dev_write;
+    io.ctx = NULL;
+    return bootslot_open(&bs, &io, errbuf, sizeof(errbuf));
+}
+
+/** Print the reason `slot_read` left in `errbuf`. */
+static void slot_unread(void)
+{
+    fprintf(stderr, "bootctl: %s: %s\n", boot_partition, errbuf);
+    if (boot_partition != default_boot_partition) {
+        fprintf(stderr, "bootctl: this machine's own boot partition is %s\n",
+                default_boot_partition);
+    }
+}
+
+/** Open the boot partition for a command that may write it, and validate its
+ *  volume into `bs`. Returns 0, or -1 having said why. */
 static int open_slot(void)
 {
-    return open_slot_as(O_RDWR);
+    if (open_partition(O_RDWR) != 0) {
+        return -1;
+    }
+    if (slot_read() != 0) {
+        slot_unread();
+        return -1;
+    }
+    return 0;
 }
 
 /**
@@ -553,26 +628,36 @@ static uint32_t menu_len;
 
 /**
  * Read the menu slot of the open volume into `menu`, its length into
- * `menu_len`. Returns 0, or -1 having said why: the disk has no slot, or it
- * does not read.
+ * `menu_len`. Returns 0, or -1 with the reason in `errbuf`: the disk has no
+ * slot, or it does not read.
  */
-static int menu_load(void)
+static int menu_read(void)
 {
     if (!bs.have_menu) {
-        fprintf(stderr, "bootctl: this disk has no menu slot; it was built before one existed\n");
+        snprintf(errbuf, sizeof(errbuf),
+                 "this disk has no menu slot; it was built before one existed");
         return -1;
     }
     if (bs.menu.size > sizeof(menu)) {
-        fprintf(stderr, "bootctl: the menu slot is larger than this tool reads\n");
+        snprintf(errbuf, sizeof(errbuf), "the menu slot is larger than this tool reads");
         return -1;
     }
     if (bootslot_read_menu(&bs, menu, errbuf, sizeof(errbuf)) != 0) {
-        fprintf(stderr, "bootctl: %s\n", errbuf);
         return -1;
     }
     menu_len = bs.menu.size;
     while (menu_len > 0 && menu[menu_len - 1] == '#') {
         menu_len--;
+    }
+    return 0;
+}
+
+/** `menu_read`, having said why when it fails. */
+static int menu_load(void)
+{
+    if (menu_read() != 0) {
+        fprintf(stderr, "bootctl: %s\n", errbuf);
+        return -1;
     }
     return 0;
 }
@@ -870,17 +955,81 @@ static int layout_refused(void)
     return 1;
 }
 
+/* What one reading of the partition found, beside `bs`, `menu` and
+ * `menu_len`. */
+struct reading {
+    int slot_read; /* whether the volume and its environment block read */
+    int menu_read; /* whether the menu slot did, 0 also for a disk without one */
+    uint8_t env[BOOTSLOT_ENV_BYTES];
+};
+
+/** Read all that `status` prints into `bs`, `menu`, `menu_len` and `*now`.
+ *  What does not read is marked there, with the reason in `errbuf`. */
+static void partition_read(struct reading *now)
+{
+    memset(now, 0, sizeof(*now));
+    now->slot_read =
+        slot_read() == 0 && bootslot_read_env(&bs, now->env, errbuf, sizeof(errbuf)) == 0;
+    now->menu_read = now->slot_read && bs.have_menu && menu_read() == 0;
+}
+
+/**
+ * Read all that `status` prints as one state of the partition. A command
+ * that writes meanwhile may have changed the menu slot and not yet the
+ * environment block, so the partition is read twice, and the readings count
+ * when they agree and no command had it locked for writing between them. Only
+ * a command that ended during the first and another that undid it during the
+ * second could make two such readings agree on half a change. Returns 0, or
+ * -1 having said why, as when BUSY_SECONDS brought no such pair.
+ */
+static int status_read(struct reading *now)
+{
+    static struct reading was;
+    static struct bootslot bs_was;
+    static uint8_t menu_was[MENU_MAX];
+    struct timespec begun;
+    struct flock lock;
+    uint32_t len_was;
+
+    clock_gettime(CLOCK_MONOTONIC, &begun);
+    do {
+        partition_read(&was);
+        memcpy(&bs_was, &bs, sizeof(bs));
+        len_was = was.menu_read ? menu_len : 0;
+        memcpy(menu_was, menu, len_was);
+        whole_lock(&lock, F_RDLCK);
+        if (fcntl(devfd, F_GETLK, &lock) != 0) {
+            fprintf(stderr, "bootctl: cannot tell whether another command writes %s: %s\n",
+                    boot_partition, strerror(errno));
+            return -1;
+        }
+        partition_read(now);
+        if (lock.l_type == F_UNLCK && memcmp(now, &was, sizeof(was)) == 0 &&
+            (!now->slot_read || memcmp(&bs, &bs_was, sizeof(bs)) == 0) &&
+            (!now->menu_read || (menu_len == len_was && memcmp(menu, menu_was, len_was) == 0))) {
+            if (!now->slot_read) {
+                slot_unread();
+                return -1;
+            }
+            return 0;
+        }
+    } while (busy_step(&begun));
+    fprintf(stderr, "bootctl: another command is changing %s, so its state cannot be told\n",
+            boot_partition);
+    return -1;
+}
+
 /** Print the files' extents, the environment's keys, those of a root image
  *  only when there is one, the booted slot and the slot size; 0, or 1 having
- *  said why not. The partition is opened for reading alone, since a status
- *  that held it as its writer would refuse the `booted` of a system that
- *  comes up meanwhile, and leave its boot marked as failed. */
+ *  said why not. The partition is opened for reading alone, so that a status
+ *  never holds up a command that writes it, such as the `booted` of a system
+ *  that comes up. */
 static int cmd_status(void)
 {
-    static uint8_t env[BOOTSLOT_ENV_BYTES];
+    static struct reading now;
     char value[BOOTSLOT_ENV_BYTES];
 
-    if (open_slot_as(O_RDONLY) != 0) {
+    if (open_partition(O_RDONLY) != 0 || status_read(&now) != 0) {
         return 1;
     }
     print_extent("candidate", &bs.kernel, bs.cluster_sectors, bs.data_start);
@@ -892,24 +1041,20 @@ static int cmd_status(void)
         printf("bootctl: boot.cfg: absent (a disk built before the menu slot existed)\n");
     }
 
-    if (bootslot_read_env(&bs, env, errbuf, sizeof(errbuf)) != 0) {
-        fprintf(stderr, "bootctl: %s\n", errbuf);
-        return 1;
-    }
-    print_env(env, "saved_entry", 0);
-    print_env(env, "next_entry", 1);
-    if (env_value(env, IMAGE_KEY, value, sizeof(value)) && value[0] != '\0') {
+    print_env(now.env, "saved_entry", 0);
+    print_env(now.env, "next_entry", 1);
+    if (env_value(now.env, IMAGE_KEY, value, sizeof(value)) && value[0] != '\0') {
         printf("bootctl: root image: %s\n", value);
-        print_env(env, GENERATION_KEY, 1);
-        print_env(env, RECORD_KEY, 0);
-        print_env(env, "recordfail", 0);
-        print_env(env, RETURNS_KEY, 0);
-        print_env(env, REPAIRS_KEY, 0);
+        print_env(now.env, GENERATION_KEY, 1);
+        print_env(now.env, RECORD_KEY, 0);
+        print_env(now.env, "recordfail", 0);
+        print_env(now.env, RETURNS_KEY, 0);
+        print_env(now.env, REPAIRS_KEY, 0);
     }
-    if (env_value(env, CHECK_KEY, value, sizeof(value))) {
-        print_env(env, CHECK_KEY, 0);
+    if (env_value(now.env, CHECK_KEY, value, sizeof(value))) {
+        print_env(now.env, CHECK_KEY, 0);
     }
-    if (bs.have_menu && menu_load() == 0) {
+    if (now.menu_read) {
         print_trial_root();
         print_fsck_check();
         print_left();
