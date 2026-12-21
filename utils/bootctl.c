@@ -365,14 +365,15 @@ static int kernel_fits(const uint8_t *hdr, size_t size)
 static struct bootslot bs;
 
 /**
- * Load the boot line, then open the boot partition read-write and validate
- * its volume into `bs`. Returns 0, or -1 having said why.
+ * Load the boot line, then open the boot partition with `flags`, O_RDWR or
+ * O_RDONLY, and validate its volume into `bs`. Returns 0, or -1 having said
+ * why.
  *
  * The line is read first and a failure to read it fails the call: the slot
  * checks read from it which entry is running, and an install that could not
  * say that would have nothing to check a commit against.
  */
-static int open_slot(void)
+static int open_slot_as(int flags)
 {
     struct bootslot_io io;
 
@@ -383,9 +384,9 @@ static int open_slot(void)
                 errno != 0 ? strerror(errno) : "not a whole line");
         return -1;
     }
-    devfd = open(boot_partition, O_RDWR);
+    devfd = open(boot_partition, flags);
     if (devfd < 0) {
-        if (boot_partition == default_boot_partition) {
+        if (boot_partition == default_boot_partition && errno == ENOENT) {
             fprintf(stderr, "bootctl: this machine has no boot partition "
                             "(no /dev/bootpart)\n");
         } else {
@@ -405,6 +406,14 @@ static int open_slot(void)
         return -1;
     }
     return 0;
+}
+
+/** Open the boot partition for a command that may write it, as its disk's one
+ *  writer (disk(4)), so that no other command changes it meanwhile. Returns
+ *  as `open_slot_as`. */
+static int open_slot(void)
+{
+    return open_slot_as(O_RDWR);
 }
 
 /**
@@ -863,13 +872,15 @@ static int layout_refused(void)
 
 /** Print the files' extents, the environment's keys, those of a root image
  *  only when there is one, the booted slot and the slot size; 0, or 1 having
- *  said why not. */
+ *  said why not. The partition is opened for reading alone, since a status
+ *  that held it as its writer would refuse the `booted` of a system that
+ *  comes up meanwhile, and leave its boot marked as failed. */
 static int cmd_status(void)
 {
     static uint8_t env[BOOTSLOT_ENV_BYTES];
     char value[BOOTSLOT_ENV_BYTES];
 
-    if (open_slot() != 0) {
+    if (open_slot_as(O_RDONLY) != 0) {
         return 1;
     }
     print_extent("candidate", &bs.kernel, bs.cluster_sectors, bs.data_start);

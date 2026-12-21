@@ -115,6 +115,8 @@ The commands are:
 .Bl -tag -width Ds
 .It Cm status
 Report the installed files, saved default, next boot, and current boot.
+It opens the boot partition for reading alone, so it runs beside any other
+command and holds none up.
 Sector extents for the candidate, fallback, environment block, and menu
 are reported in this field order:
 .Dl bootctl: NAME: first sector N, N sectors in N clusters, N bytes
@@ -752,6 +754,17 @@ is the default:
 then, on the image's system once it has passed its checks:
 .Dl rach2-bootctl commit
 .Sh DIAGNOSTICS
+A machine whose disk has no boot partition is reported as
+.Ql bootctl: this machine has no boot partition (no /dev/bootpart) ,
+and any other failure to open the partition as
+.Ql bootctl: cannot open /dev/bootpart
+with the error.
+The error is
+.Er EBUSY
+while another command that writes the partition runs, since a disk takes
+one writer at a time
+.Pq Xr disk 4 .
+.Pp
 A kernel file that cannot be opened or read is reported as
 .Ql bootctl: cannot open 'FILE'
 or
@@ -829,6 +842,7 @@ the command also reports
 as the machine's own boot partition.
 .Sh SEE ALSO
 .Xr desktopctl 1 ,
+.Xr disk 4 ,
 .Xr disk 7 ,
 .Xr recovery 7 ,
 .Xr nix-init 8 ,
