@@ -390,7 +390,10 @@ and none of
 and
 .Ql rach2.diag ,
 each of which shows the screen as on any other boot.
-The bar fills as the kernel starts and is full when init starts.
+The bar fills as the kernel starts and goes on filling as init and the
+services it starts write their lines, by one step for each line and each
+of the kernel's routine records; an ordinary boot reaches its login
+window before the bar is full.
 .Pp
 What the screen would have shown goes on into the console as before, and
 to COM1, the kernel's log and netconsole: the records at the screen's
@@ -409,14 +412,15 @@ Esc is pressed on the machine's keyboard;
 the kernel logs a critical record, or panics, when the panic's report
 follows;
 .It
-ten seconds pass with no kernel record, no step of a long check and no
-byte written to the console, as a boot that hangs, a login window that
-never starts, or a program waiting at the console leaves them;
+five seconds pass with no kernel record, no step of a long check, no
+byte written to the console and the processors idle, as a boot that
+hangs, a login window that never starts, init's report of a fault before
+its restart, or a program waiting at the console leaves them; the
+processors count as idle in a second they were busy for less than a
+tenth of it;
 .It
 a program stops or restarts the machine with
-.Xr reboot 2 ,
-after which the screen stays five seconds before the machine stops, so
-that init's report of a fault that made it restart can be read;
+.Xr reboot 2 ;
 .It
 the kernel ends the boot itself: the root image did not come up, no root
 was mounted, or
@@ -428,8 +432,9 @@ the root is mounted read-only.
 .Pp
 Once the screen is shown before init starts, each record of the boot
 log is a line of its own and the bar is gone.
-The kernel's log says what showed it:
-.Ql console: quiet boot: ended: Esc .
+The kernel's log says what showed it, and how many of the bar's 1000
+steps the boot had taken:
+.Ql console: quiet boot: ended: Esc, at step 111 of 1000 .
 .Pp
 To watch a boot's log on the screen, add
 .Ql rach2.loglevel=6

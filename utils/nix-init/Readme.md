@@ -42,7 +42,7 @@ It mounts a tmpfs of that size, binds the kernel's `/proc`, `/sys` and `/dev` an
 
 ### Messages
 
-All go to the console, on standard error. A quiet boot keeps them off the screen until it shows the console's output, at the latest by the restart that follows a fault ([console(4)](../../man/man4/console.4), Quiet boot).
+All go to the console, on standard error. A quiet boot keeps them off the screen until it shows the console's output, five seconds after a fault's line at the latest, half of the pause before the restart ([console(4)](../../man/man4/console.4), Quiet boot).
 
 * `nix-init: starting PATH/init` is the progress line, written just before the generation starts, and `nix-init: root in memory, size=N; the image is at /image` comes before it for a root in memory.
 * `nix-init: REASON: DETAIL; restarting` is a fault. Ten seconds later nix-init restarts the machine with reboot(2). REASON and DETAIL are one of:

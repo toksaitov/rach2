@@ -354,6 +354,12 @@ void textcon_hold_screen(void)
 void textcon_show(void)
 {}
 
+/** The processors' busy ticks, which only the quiet boot's tick asks. */
+uint64_t sched_busy_ticks(void)
+{
+    return 0;
+}
+
 /** The cells of the drawn bar in colour `attr`. */
 static unsigned bar_cells(uint8_t attr)
 {

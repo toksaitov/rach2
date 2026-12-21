@@ -96,8 +96,8 @@ read, and restarts the machine with
 .Xr reboot 2 ,
 so that the boot loader chooses again.
 On a quiet boot, whose screen shows the progress bar alone, the line is
-shown once the console has had no output for ten seconds, or by the
-restart, which keeps it on the screen five seconds more; see
+shown once the console has had no output and the machine no work for five
+seconds, half of the pause; see
 .Xr console 4 .
 It never starts a shell.
 It never exits: a restart the kernel refuses is asked for again after

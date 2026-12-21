@@ -51,6 +51,7 @@
 #include "network/netconsole.h"
 #include "panic.h"
 #include "proc/percpu.h"
+#include "proc/sched.h"
 #include "proc/smp.h"
 #include "pstore/pstore.h"
 #include "timer.h"
@@ -634,12 +635,22 @@ static int progress_shown;
  * (`klog_quiet_end`) at the first of these: a DRM master taking the screen,
  * which then has the history for when it returns; Esc on the machine's own
  * keyboard; a critical record; QUIET_STALL_MS with no record, no step of
- * long work and no byte to the console, as a boot that hangs, a login window
- * that never starts or init's report of a fault before its restart leaves
- * it; a restart or a stop that a program asks for; and the kernel's own end
- * of a boot that fails. A panic shows it too, and then draws its report.
+ * long work, no byte to the console and less than QUIET_BUSY_MS of the
+ * processors' time in any second, as a boot that hangs, a login window that
+ * never starts or init's report of a fault before its restart leaves it; a
+ * restart or a stop that a program asks for; and the kernel's own end of a
+ * boot that fails. A panic shows it too, and then draws its report. The
+ * processors' time counts because a program can work for seconds before its
+ * first line: systemd took 6.5 s to its first in QEMU.
+ *
+ * The bar goes on after init: each NOTICE or INFO record and each line to
+ * the console is a step, from the first record, and QUIET_STEPS fill it, some
+ * more than an ordinary boot takes up to its login window (500 in QEMU). The
+ * tick draws it (`klog_quiet_tick`).
  */
-#define QUIET_STALL_MS 10000u
+#define QUIET_STALL_MS 5000u
+#define QUIET_BUSY_MS  100u
+#define QUIET_STEPS    1000u
 
 /* Whether the screen is held for the quiet boot. */
 static volatile int quiet_on;
@@ -647,9 +658,17 @@ static volatile int quiet_on;
 /* Why the next tick is to end the quiet boot (`klog_quiet_ask`), or NULL. */
 static const char *volatile quiet_asked;
 
-/* The low half of `kernel_ticks` at the last record, step or console byte
- * of the quiet boot. */
+/* The low half of `kernel_ticks` at the last record, step, console byte or
+ * busy second of the quiet boot. */
 static volatile uint32_t quiet_seen;
+
+/* The steps the quiet boot's bar has counted. */
+static volatile unsigned int quiet_steps;
+
+/* The low half of `kernel_ticks`, and `sched_busy_ticks`, when the tick last
+ * looked at the processors' time. */
+static uint32_t quiet_looked;
+static uint64_t quiet_busy;
 
 /* ---- destination 2: the screen ---- */
 
@@ -734,6 +753,9 @@ static void dest_screen(const struct klog_record *r)
         quiet_seen = (uint32_t)kernel_ticks;
         if (r->level <= KLOG_CRIT) {
             quiet_asked = "a critical record";
+        } else if (r->level > KLOG_WARN && r->level <= KLOG_INFO) {
+            quiet_steps++;
+            return;
         }
     }
     if (screen_stopped ||
@@ -1780,8 +1802,14 @@ void klog_boot_progress_tick(void)
     uint32_t flags;
 
     quiet_seen = (uint32_t)kernel_ticks;
-    if (!progress_active() || !progress_shown || ++ticks % 1024u != 0u ||
-        progress_records + 20u >= PROGRESS_RECORDS) {
+    if (!progress_active() || ++ticks % 1024u != 0u) {
+        return;
+    }
+    if (quiet_on) {
+        quiet_steps++;
+        return;
+    }
+    if (!progress_shown || progress_records + 20u >= PROGRESS_RECORDS) {
         return;
     }
     progress_records++;
@@ -1801,7 +1829,7 @@ void klog_boot_progress_end(void)
         return;
     }
     progress_on = 0;
-    if (!progress_shown) {
+    if (!progress_shown || quiet_on) {
         return;
     }
     flags = console_lock();
@@ -1814,6 +1842,7 @@ void klog_quiet_begin(void)
     uint32_t flags = console_lock();
 
     quiet_seen = (uint32_t)kernel_ticks;
+    quiet_looked = quiet_seen;
     quiet_on = 1;
     textcon_hold_screen();
     progress_drawn = PROGRESS_REDRAW;
@@ -1826,15 +1855,17 @@ int klog_quiet(void)
 }
 
 /**
- * Show a held screen and log `why`, and end the progress line, which the
- * history does not hold, so that a boot shown before init shows its records
- * as lines from then on. Wait for the console's lock unless `try_only`, when
- * a lock another processor holds leaves the screen held for the next tick to
- * try again.
+ * Show a held screen and log `why` with the bar's steps, which measure a
+ * boot against QUIET_STEPS, and end the progress line, which the history
+ * does not hold, so that a boot shown before init shows its records as lines
+ * from then on. Wait for the console's lock unless `try_only`, when a lock
+ * another processor holds leaves the screen held for the next tick to try
+ * again.
  */
 static void quiet_show(const char *why, int try_only)
 {
     uint32_t flags;
+    unsigned int steps;
 
     if (!quiet_on) {
         return;
@@ -1851,9 +1882,10 @@ static void quiet_show(const char *why, int try_only)
     quiet_on = 0;
     quiet_asked = NULL;
     progress_on = 0;
+    steps = quiet_steps;
     textcon_show();
     console_unlock(flags);
-    klog(KLOG_INFO, "console", "quiet boot: ended: %s", why);
+    klog(KLOG_INFO, "console", "quiet boot: ended: %s, at step %u of %u", why, steps, QUIET_STEPS);
 }
 
 void klog_quiet_end(const char *why)
@@ -1870,13 +1902,36 @@ void klog_quiet_ask(const char *why)
 
 void klog_quiet_tick(void)
 {
+    uint32_t now = (uint32_t)kernel_ticks, flags;
+    uint64_t busy;
+    unsigned int cells;
+
     if (!quiet_on) {
         return;
     }
+    if (now - quiet_looked >= MS_TO_TICKS(1000u)) {
+        busy = sched_busy_ticks();
+        if (busy - quiet_busy >= MS_TO_TICKS(QUIET_BUSY_MS)) {
+            quiet_seen = now;
+        }
+        quiet_busy = busy;
+        quiet_looked = now;
+    }
     if (quiet_asked != NULL) {
         quiet_show(quiet_asked, 1);
-    } else if ((uint32_t)kernel_ticks - quiet_seen >= MS_TO_TICKS(QUIET_STALL_MS)) {
-        quiet_show("no output for 10 seconds", 1);
+        return;
+    }
+    if (now - quiet_seen >= MS_TO_TICKS(QUIET_STALL_MS)) {
+        quiet_show("no output or work for 5 seconds", 1);
+        return;
+    }
+    cells = quiet_steps >= QUIET_STEPS ? PROGRESS_CELLS - 1u
+                                       : quiet_steps * PROGRESS_CELLS / QUIET_STEPS;
+    if (cells != progress_drawn && console_lock_bounded(&flags, 0u)) {
+        if (quiet_on) {
+            progress_draw(cells);
+        }
+        console_unlock(flags);
     }
 }
 
@@ -1940,6 +1995,9 @@ void console_putc(char c)
     int took = console_byte_begin();
 
     quiet_seen = (uint32_t)kernel_ticks;
+    if (quiet_on && c == '\n') {
+        quiet_steps++;
+    }
     progress_drawn = PROGRESS_REDRAW;
     screen_line_open = c != '\n';
     serial_line_open = c != '\n';
@@ -1964,6 +2022,9 @@ void console_putc_raw(char c)
     int took = console_byte_begin();
 
     quiet_seen = (uint32_t)kernel_ticks;
+    if (quiet_on && c == '\n') {
+        quiet_steps++;
+    }
     progress_drawn = PROGRESS_REDRAW;
     screen_line_open = c != '\n';
     serial_line_open = c != '\n';

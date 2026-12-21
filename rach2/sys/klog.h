@@ -293,8 +293,9 @@ void klog_quiet_end(const char *why);
 void klog_quiet_ask(const char *why);
 
 /** End the quiet boot when it was asked to, or when it has seen no record,
- * step or console byte for 10 seconds. From the boot processor's tick, with
- * interrupts off. */
+ * step, console byte or busy second for 5 seconds; otherwise draw its bar
+ * as far as its steps have come, when the console's lock is free. From the
+ * boot processor's tick, with interrupts off. */
 void klog_quiet_tick(void);
 
 /** Show a held screen for a panic's report, without the console's lock and

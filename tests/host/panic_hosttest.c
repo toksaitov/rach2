@@ -154,6 +154,12 @@ uint64_t arch_cycles(void)
 void platform_pmu_disable(void)
 {}
 
+/** The processors' busy ticks, which only the quiet boot's tick asks. */
+uint64_t sched_busy_ticks(void)
+{
+    return 0;
+}
+
 /* A page the walk of the stack reads, as the kernel's walk reads frames a
  * damaged stack points to, or 0 for none. */
 static volatile char *walk_page;
