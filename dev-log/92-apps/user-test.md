@@ -642,3 +642,4 @@ Not a scenario of this test: what the owner reported of the LENOVO in daily use,
 * 21 December, the owner's class, on the installed 1687f4b54 booted with `rach2.noncq`: the owner recorded the whole class in OBS and played the recording back in VLC; Zoom ran through the class with no hiccups, as seen from the instructor's desktop. Reported by the owner through the chat.
 * The same class's demo, on the same system: the browser, Blender, Telegram, VS Code and CLion all worked well. Reported by the owner through the chat.
 * On the same system: Portal 2 started from Steam and played with no complaint. Reported by the owner through the chat.
+* A Zoom meeting link opened from the browser did not open the desktop Zoom (#6719); with an interim per-user handler the chat put in at 16:38, the owner found that it does. Reported by the owner through the chat.
