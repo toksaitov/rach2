@@ -3,7 +3,8 @@
  * with -acpitable (../machine.acpi.json), since QEMU has no battery: an AC
  * adapter and a battery as a laptop's firmware gives them, and methods that
  * /proc/acpi/call fires to unplug and plug the adapter, to wear the battery,
- * and to take it out of its slot and put it back.
+ * to take it out of its slot and put it back, and to drain it without a
+ * Notify.
  * acpi_battery.aml beside it is this, compiled by the pinned ACPICA's iasl:
  *
  *     iasl -p acpi_battery acpi_battery.asl
@@ -116,5 +117,12 @@ DefinitionBlock ("", "SSDT", 2, "RACH2", "RBATTEST", 0x00000001)
     {
         \_SB.BAT0.BSTA = 0x1F
         Notify (\_SB.BAT0, 0x81)
+    }
+
+    /* The battery drained to 18000 mWh with no Notify, which only the
+     * kernel's refresh of every minute finds. */
+    Method (\RDRN, 0, NotSerialized)
+    {
+        \_SB.BAT0.BREM = 18000
     }
 }

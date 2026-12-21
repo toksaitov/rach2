@@ -116,7 +116,7 @@
     },
     {
       "case_id": "machine.acpi.battery",
-      "behavior": "on the pc machine with the suite's SSDT of an AC adapter and a battery, the kernel gives them as Linux's power_supply class, AC and BAT0 under /sys/class/power_supply with the SSDT's figures in Linux's units, and the SSDT's methods fired through /proc/acpi/call give the uevents Linux sends: a change of AC and of BAT0 on an unplug and on a plug that notifies the battery alone, a change of the full charge on a Notify 0x81, and a remove and an add when the battery leaves its slot and comes back",
+      "behavior": "on the pc machine with the suite's SSDT of an AC adapter and a battery, the kernel gives them as Linux's power_supply class, AC and BAT0 under /sys/class/power_supply with the SSDT's figures in Linux's units, and the SSDT's methods fired through /proc/acpi/call give the uevents Linux sends: a change of AC and of BAT0 on an unplug and on a plug that notifies the battery alone, a change of the full charge on a Notify 0x81, a remove and an add when the battery leaves its slot and comes back, and the change the refresh of every minute sends for a battery drained with no Notify",
       "units": ["acpi"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -133,7 +133,7 @@
       "assertions": [
         {"assertion_id": "up", "checks": "a whole record says acpi: acpica: N objects, 0 errors: ACPICA loaded the namespace with the SSDT and counted no error", "source": "scenario"},
         {"assertion_id": "files", "checks": "psyprobe reads AC online and of type Mains, and BAT0 of type Battery, present, Charging, Li-ion, 342 cycles, 10800000 and 11100000 uV, 5000000 uW, 41440000, 25000000 and 20000000 uWh, capacity 80 and Normal, model L13L4A61, maker SANYO and serial 1234, and the uevent files of both begin with their name, type and state, and prints PSYPROBE: the files read as the SSDT's figures", "source": "scenario"},
-        {"assertion_id": "events", "checks": "psyprobe reads, on NETLINK_KOBJECT_UEVENT, a change of AC with POWER_SUPPLY_ONLINE=0 and of BAT0 Discharging after \\RUNP, of AC online and BAT0 Charging after \\RPLG, which notifies the battery alone, of BAT0 with POWER_SUPPLY_ENERGY_FULL=24000000 after \\RWRN, a remove of BAT0 after \\ROUT, after which its directory is gone, and an add after \\RINS, with the files following each, prints PSYPROBE OK and exits 0", "source": "scenario"}
+        {"assertion_id": "events", "checks": "psyprobe reads, on NETLINK_KOBJECT_UEVENT, a change of AC with POWER_SUPPLY_ONLINE=0 and of BAT0 Discharging after \\RUNP, of AC online and BAT0 Charging after \\RPLG, which notifies the battery alone, of BAT0 with POWER_SUPPLY_ENERGY_FULL=24000000 after \\RWRN, a remove of BAT0 after \\ROUT, after which its directory is gone, an add after \\RINS, and within a minute of \\RDRN, which drains the battery with no Notify, the refresh's change of BAT0 with POWER_SUPPLY_CAPACITY=75, with the files following each, prints PSYPROBE OK and exits 0", "source": "scenario"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

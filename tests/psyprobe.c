@@ -12,10 +12,12 @@
  * offline and of BAT0 discharging; \RPLG plugs it in and notifies the
  * battery alone, a "change" of AC online and of BAT0 charging; \RWRN wears
  * the battery, a "change" of its full charge; \ROUT takes it out, a
- * "remove" after which BAT0 is gone; \RINS puts it back, an "add". It
- * prints "PSYPROBE EVENT ACTION NAME" for each uevent of the class and
- * "PSYPROBE OK" at the end, and exits 0; a failure prints "PSYPROBE FAIL:
- * what" and exits 1. Freestanding; direct system calls (probe.h).
+ * "remove" after which BAT0 is gone; \RINS puts it back, an "add"; \RDRN
+ * drains it with no Notify, a "change" of its capacity that only the
+ * kernel's refresh of every minute sends. It prints "PSYPROBE EVENT
+ * ACTION@DEVPATH" for each uevent of the class and "PSYPROBE OK" at the end,
+ * and exits 0; a failure prints "PSYPROBE FAIL: what" and exits 1.
+ * Freestanding; direct system calls (probe.h).
  */
 
 #include "probe.h"
@@ -310,6 +312,15 @@ static void slot(void)
     expect("BAT0/energy_full", "24000000");
 }
 
+/** The battery drained with no Notify: the refresh's uevent, within a
+ * minute. */
+static void refresh(void)
+{
+    call("\\RDRN");
+    await("change@" BAT_PATH, "POWER_SUPPLY_CAPACITY=75");
+    expect("BAT0/energy_now", "18000000");
+}
+
 void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
@@ -324,6 +335,7 @@ void probe_main(unsigned long *sp)
     listen_uevents();
     plug();
     slot();
+    refresh();
     probe_line("PSYPROBE OK", 0, 0);
     sys_exit(0);
 }
