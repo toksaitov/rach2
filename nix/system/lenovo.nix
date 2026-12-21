@@ -1,8 +1,10 @@
 # The system that a release installs on the Lenovo: the desktop of module.nix
 # with every program of this milestone and the GNU root's command-line tools,
 # FUSE's libraries for programs built there, Docker, Tailscale, the remote
-# desktop, pip, NetworkManager with its applet, the battery on the panel, no
-# sleep state offered anywhere and the memory settings.
+# desktop, pip, NetworkManager with its applet, the battery on the panel, the
+# screen saver, the Settings Manager's dialogs of labwc, removable media, the
+# standard desktop's small programs, no sleep state offered anywhere and the
+# memory settings.
 # tools/flow/machines names this file, and beside it the commands and the
 # units that the release looks for on the machine once it runs.
 {
@@ -44,6 +46,7 @@ in
     ../desktop/no-sleep.nix
     ../desktop/removable-media.nix
     ../desktop/screensaver.nix
+    ../desktop/standard.nix
     ../memory
     ../network
     ../network/nm-import.nix
