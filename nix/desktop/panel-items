@@ -14,9 +14,10 @@
 # an account that has saved no panel settings yet is only noted as done.
 #
 # network takes the Wi-Fi window's launcher off panel-1, where the defaults
-# and wifi-button put it, since the network's icon in the tray takes its
-# place: a launcher whose one item is rach2-wifi.desktop or, once the panel has
-# copied the entry into the launcher's directory, a copy that runs rach2-wifi.
+# and the wifi-button step of earlier generations put it, since the network's
+# icon in the tray takes its place: a launcher whose one item is
+# rach2-wifi.desktop or, once the panel has copied the entry into the
+# launcher's directory, a copy that runs rach2-wifi.
 # A launcher with other items, or on another panel, is the user's own and
 # stays. Where no panel has the tray, which shows the icon, it puts one on
 # panel-1 before the volume, or else before the clock, or last.

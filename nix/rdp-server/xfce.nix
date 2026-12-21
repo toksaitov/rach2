@@ -6,9 +6,9 @@ let
   # to sleep, and it acts on the lid and the power button, which belong to
   # whoever is at the machine. An entry of the account's own autostart list
   # comes first, since the session shares the settings of the machine's.
-  # /etc/xdg/rach2-xfce-remote holds a panel without the Wi-Fi window's button
-  # and the battery for an account whose first panel is made here, since Wi-Fi
-  # is changed, and the battery watched, at the machine alone.
+  # /etc/xdg/rach2-xfce-remote holds a panel without the battery, and hides
+  # the network's applet, for an account whose first panel is made here, since
+  # the battery is watched, and the network changed, at the machine alone.
   remote = writeTextDir "autostart/xfce4-power-manager.desktop" ''
     [Desktop Entry]
     Type=Application
