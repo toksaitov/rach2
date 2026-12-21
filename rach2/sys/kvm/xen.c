@@ -870,15 +870,23 @@ void kvm_xen_preempted(struct kvm_vcpu *v)
 /* ---- the timer ---- */
 
 /** Deliver `v`'s timer and disarm it, as Linux's xen_timer_callback and
- * kvm_xen_inject_timer_irqs: an event lost to a missing shared info is
- * dropped. Under `lock`. */
+ * kvm_xen_inject_timer_irqs. An event lost to a shared info that is not
+ * active or cannot be reached is dropped, but it still ends `v`'s poll, as
+ * Linux's callback raises KVM_REQ_UNBLOCK when its fast path cannot reach
+ * the page: with no timer left, nothing else would wake a poll of a port
+ * that is not pending. Under `lock`. */
 static void timer_fire(struct kvm_vcpu *v)
 {
     struct xen_vcpu *xv = xvc(v);
+    int r;
 
     xv->timer_expires = 0;
     xv->timer_host = 0;
-    (void)set_evtchn(v->vm, v, v, xv->timer_virq);
+    r = set_evtchn(v->vm, v, v, xv->timer_virq);
+    if (xv->polling && (r == -EFAULT || (r == -EINVAL && !xvm(v->vm)->shinfo.active))) {
+        xv->poll_woken = 1;
+        xv->unblock = 1;
+    }
 }
 
 /**
