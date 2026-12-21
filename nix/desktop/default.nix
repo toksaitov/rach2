@@ -145,6 +145,12 @@ let
     pname = "rach2-xfce4-pulseaudio-plugin";
     patches = (old.patches or [ ]) ++ [ ./panel-rdp-playback.patch ];
   });
+  # The power manager, whose panel plugin shows the battery: the panel loads
+  # it in its own process, so it is built against the patched panel's library.
+  # Under Wayland the plugin is the power manager's only icon.
+  powerManager = (pkgs.xfce4-power-manager.override { xfce4-panel = xfcePanel; }).overrideAttrs {
+    pname = "rach2-xfce4-power-manager";
+  };
 
   # The panel's mark of the keyboard layout in use, which a click moves to the
   # next; keyboard.c says from whom it learns the layout. It runs in the
@@ -200,8 +206,10 @@ let
   # clock, and with the user menu's Switch User hidden, since no display
   # manager serves it. With `wifi` the GNU root's Wi-Fi button stays after the
   # volume, and the mark comes after it, as plugin 21; without, the mark takes
-  # the button's place. The menu's items are the actions plugin's defaults of
-  # Xfce 4.20, in their order.
+  # the button's place. With `battery` the power manager's plugin comes right
+  # after the volume, as plugin 22. The network's icon, where the system has
+  # it, is in the tray, which every panel has before the volume. The menu's
+  # items are the actions plugin's defaults of Xfce 4.20, in their order.
   actions = lib.concatMapStrings (item: ''\n        <value type="string" value="${item}"/>'') [
     "+lock-screen"
     "-switch-user"
@@ -216,30 +224,51 @@ let
     "+logout"
   ];
   panelWith =
-    wifi:
-    pkgs.runCommand "rach2-xfce-panel${lib.optionalString wifi "-wifi"}.xml" { } (
-      if wifi then
-        ''
-          sed -e 's|^\(        <value type="int" value="20"/>\)$|\1\n        <value type="int" value="21"/>|' \
-              -e 's|^\(    <property name="plugin-19" type="string" value="pulseaudio"/>\)$|\1\n    <property name="plugin-21" type="string" value="rach2-keyboard"/>|' \
-              -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
-              ${defaults + "/xfce4/panel/default.xml"} > $out
-          grep -q '<value type="string" value="rach2-wifi.desktop"/>' $out
-          grep -A 1 '<value type="int" value="20"/>' $out | grep -q '<value type="int" value="21"/>'
-          grep -q '<property name="plugin-21" type="string" value="rach2-keyboard"/>' $out
+    { wifi, battery }:
+    pkgs.runCommand
+      "rach2-xfce-panel${lib.optionalString wifi "-wifi"}${lib.optionalString battery "-battery"}.xml"
+      { }
+      (
+        (
+          if wifi then
+            ''
+              sed -e 's|^\(        <value type="int" value="20"/>\)$|\1\n        <value type="int" value="21"/>|' \
+                  -e 's|^\(    <property name="plugin-19" type="string" value="pulseaudio"/>\)$|\1\n    <property name="plugin-21" type="string" value="rach2-keyboard"/>|' \
+                  -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
+                  ${defaults + "/xfce4/panel/default.xml"} > panel.xml
+              grep -q '<value type="string" value="rach2-wifi.desktop"/>' panel.xml
+              grep -A 1 '<value type="int" value="20"/>' panel.xml | grep -q '<value type="int" value="21"/>'
+              grep -q '<property name="plugin-21" type="string" value="rach2-keyboard"/>' panel.xml
+            ''
+          else
+            ''
+              sed -e '/<property name="plugin-20"/,/^    <\/property>/c\    <property name="plugin-20" type="string" value="rach2-keyboard"/>' \
+                  -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
+                  ${defaults + "/xfce4/panel/default.xml"} > panel.xml
+              if grep -q 'rach2-wifi' panel.xml; then exit 1; fi
+              grep -q '<value type="int" value="20"/>' panel.xml
+              grep -q '<property name="plugin-20" type="string" value="rach2-keyboard"/>' panel.xml
+            ''
+        )
+        + (
+          if battery then
+            ''
+              sed -e 's|^\(        <value type="int" value="19"/>\)$|\1\n        <value type="int" value="22"/>|' \
+                  -e 's|^\(    <property name="plugin-19" type="string" value="pulseaudio"/>\)$|\1\n    <property name="plugin-22" type="string" value="power-manager-plugin"/>|' \
+                  panel.xml > $out
+              grep -A 1 '<value type="int" value="19"/>' $out | grep -q '<value type="int" value="22"/>'
+              grep -q '<property name="plugin-22" type="string" value="power-manager-plugin"/>' $out
+            ''
+          else
+            ''
+              cp panel.xml $out
+              if grep -q 'power-manager-plugin' $out; then exit 1; fi
+            ''
+        )
+        + ''
           grep -q '"-switch-user"' $out
         ''
-      else
-        ''
-          sed -e '/<property name="plugin-20"/,/^    <\/property>/c\    <property name="plugin-20" type="string" value="rach2-keyboard"/>' \
-              -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
-              ${defaults + "/xfce4/panel/default.xml"} > $out
-          ! grep -q 'rach2-wifi' $out
-          grep -q '<value type="int" value="20"/>' $out
-          grep -q '<property name="plugin-20" type="string" value="rach2-keyboard"/>' $out
-          grep -q '"-switch-user"' $out
-        ''
-    );
+      );
 
   # The GNU root's labwc settings with the four workspaces named by their
   # numbers, which the panel's pager shows on its buttons: the names labwc
@@ -348,6 +377,13 @@ let
   # The step of a session at the machine that puts the Wi-Fi button there.
   wifiStep = pkgs.writeShellScript "rach2-wifi-button" ''
     exec ${pkgs.runtimeShell} ${./wifi-button}
+  '';
+  # The Wi-Fi window's button, which the network's icon in the tray replaces.
+  button = cfg.wifi && !cfg.networkTray;
+  # And the one that puts the network's and the battery's items there.
+  items = lib.optional cfg.networkTray "network" ++ lib.optional cfg.battery "battery";
+  itemsStep = pkgs.writeShellScript "rach2-panel-items" ''
+    exec ${pkgs.runtimeShell} ${./panel-items} ${lib.escapeShellArgs items}
   '';
   # What xfce4-session starts in the panel's place in every session, which
   # starts the panel again when it dies.
@@ -484,6 +520,16 @@ in
       the Wi-Fi window's button on the top panel, before the keyboard's mark,
       in the sessions at the machine; the remote desktop's panel has none.
       ../wifi/window.nix sets it'';
+    networkTray = lib.mkEnableOption ''
+      the network's icon in the panel's tray in place of the Wi-Fi window's
+      button: the defaults have no button, and a session at the machine takes
+      the button off a panel made before, once, and puts the tray on it if no
+      panel has one. The module that starts the icon sets it'';
+    battery = lib.mkEnableOption ''
+      the power manager's plugin, which shows the battery, on the top panel
+      after the volume, in the sessions at the machine; a session at the
+      machine puts it on a panel made before, once, and the remote desktop's
+      panel has none. ../system/lenovo.nix sets it'';
     oomScoreAdjust = lib.mkOption {
       type = lib.types.ints.between (-1000) 1000;
       default = 0;
@@ -500,6 +546,12 @@ in
   config = lib.mkIf cfg.enable (
     lib.mkMerge [
       {
+        assertions = [
+          {
+            assertion = cfg.battery -> config.powerManagement.enable;
+            message = "rach2.desktop.battery needs powerManagement.enable, which installs the power manager and upower";
+          }
+        ];
         services.xserver.desktopManager.xfce = {
           enable = true;
           enableWaylandSession = true;
@@ -512,6 +564,7 @@ in
           pkgs.garcon
           pkgs.xfce4-panel
           pkgs.xfce4-pulseaudio-plugin
+          pkgs.xfce4-power-manager
           pkgs.xfce4-screenshooter
           pkgs.xfdesktop
           # Its picture and its controls are two windows under Wayland; mpv,
@@ -593,7 +646,9 @@ in
           whiskerMenu
           xfcePanel
           xfdesktop
-        ];
+        ]
+        # In the place of NixOS's, which its Xfce adds with power management.
+        ++ lib.optional config.powerManagement.enable powerManager;
         security.pam.services.swaylock = { };
 
         # What a double click opens where more than one program names the type,
@@ -639,7 +694,17 @@ in
           "xdg/rach2-xfce/labwc/rc.xml.former".source = labwcConfig + "/rc.xml.former";
           "xdg/rach2-xfce/labwc/environment".source = defaults + "/labwc/environment";
           "xdg/rach2-xfce/labwc/autostart".source = defaults + "/labwc/autostart";
-          "xdg/rach2-xfce/xfce4/panel/default.xml".source = panelWith cfg.wifi;
+          "xdg/rach2-xfce/xfce4/panel/default.xml".source = panelWith {
+            wifi = button;
+            inherit (cfg) battery;
+          };
+          # rdp-xfce reads this directory before rach2-xfce's, so that a panel
+          # made over the remote desktop has neither the Wi-Fi button nor the
+          # battery.
+          "xdg/rach2-xfce-remote/xfce4/panel/default.xml".source = panelWith {
+            wifi = false;
+            battery = false;
+          };
           "xdg/rach2-xfce/xfce4/whiskermenu/defaults.rc".source = defaults + "/xfce4/whiskermenu/defaults.rc";
           "xdg/rach2-xfce/menus/xfce-settings-manager.menu".source = settingsMenu;
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml".source =
@@ -699,11 +764,11 @@ in
             gpu-sw=yes
           '';
         }
-        // lib.optionalAttrs cfg.wifi {
-          # rdp-xfce reads this directory before rach2-xfce's, so that a
-          # panel made over the remote desktop has no Wi-Fi button.
-          "xdg/rach2-xfce-remote/xfce4/panel/default.xml".source = panelWith false;
+        // lib.optionalAttrs button {
           "xdg/rach2-xfce/wifi-button".source = wifiStep;
+        }
+        // lib.optionalAttrs (items != [ ]) {
+          "xdg/rach2-xfce/panel-items".source = itemsStep;
         };
         # The defaults and the selector save paths that survive a generation switch.
         systemd.tmpfiles.settings.rach2-desktop = {

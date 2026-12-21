@@ -1,0 +1,213 @@
+#!/bin/sh
+#
+# panel-items: put the battery's item and the network's on the panels of an
+# account whose panels were made before the items were among the defaults,
+# once each.
+#
+# Usage: panel-items [network] [battery]
+#
+# rach2-xfce runs it on the session's bus before xfce4-session, after
+# keyboard-mark, at the machine alone; a session over the remote desktop does
+# not run it. The desktop module names the items the system has: network where
+# rach2.desktop.networkTray is set and battery where rach2.desktop.battery is.
+# A panel that the session makes from the defaults has the items already, so
+# an account that has saved no panel settings yet is only noted as done.
+#
+# network takes the Wi-Fi window's launcher off every panel, since the
+# network's icon in the tray takes its place: a launcher whose one item is
+# rach2-wifi.desktop or, once the panel has copied the entry into the
+# launcher's directory, a copy that runs rach2-wifi. A launcher with other
+# items is the user's own and stays. Where no panel has the tray, which shows
+# the icon, it puts one on panel-1 before the volume, or else before the clock,
+# or last.
+#
+# battery puts xfce4-power-manager's plugin on panel-1 after the volume, or
+# else before the keyboard's mark, or else before the clock, or last. A plugin
+# that a failed run left on no panel is put there, and no second one is made.
+#
+# The note of each item, a file beside the panel's settings, keeps the item
+# from coming back once the user has removed it, and is written only once the
+# panel's settings were read and changed: xfconf-query reports a property
+# missing, and lists an empty channel, when it cannot reach xfconfd. It always
+# exits 0.
+
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+saved=$config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml
+
+# load: read the plugins of panel-1 into ids, every property of the panel into
+# props and the plugins of every panel into attached; fail when xfconfd does
+# not answer.
+load()
+{
+    ids=$(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2> /dev/null |
+        grep -x '[0-9][0-9]*') || return 1
+    props=$(xfconf-query -c xfce4-panel -l -v 2> /dev/null) || return 1
+    attached=$(printf '%s\n' "$props" |
+        sed -n 's,^/panels/panel-[0-9][0-9]*/plugin-ids *\[\(.*\)\]$,\1,p' | tr , '\n')
+}
+
+# of TYPE: print the ids of the plugins of TYPE.
+of()
+{
+    printf '%s\n' "$props" | sed -n "s,^/plugins/plugin-\([0-9][0-9]*\) *$1\$,\1,p"
+}
+
+# on TYPE: print the id of the first plugin of TYPE on panel-1, if any.
+on()
+{
+    for id in $(of "$1"); do
+        if printf '%s\n' "$ids" | grep -qx "$id"; then
+            echo "$id"
+            return
+        fi
+    done
+}
+
+# attached ID: whether plugin ID is on a panel.
+attached()
+{
+    printf '%s\n' "$attached" | grep -qx "$1"
+}
+
+# create TYPE: make a plugin of TYPE on no panel, and print its id.
+create()
+{
+    last=$({
+        printf '%s\n' "$props" | sed -n 's,^/plugins/plugin-\([0-9][0-9]*\)[ /].*,\1,p'
+        printf '%s\n' "$attached"
+    } | grep -x '[0-9][0-9]*' | sort -n | tail -n 1)
+    made=$((${last:-0} + 1))
+    xfconf-query -c xfce4-panel -p "/plugins/plugin-$made" -n -t string -s "$1" || return 1
+    echo "$made"
+}
+
+# put ID BEFORE AFTER: put plugin ID on panel-1 before plugin BEFORE, or after
+# plugin AFTER, or else last; BEFORE and AFTER may be empty.
+put()
+{
+    new=$1
+    before=$2
+    after=$3
+    set --
+    for id in $ids; do
+        [ "$id" = "$before" ] && set -- "$@" -t int -s "$new"
+        set -- "$@" -t int -s "$id"
+        [ "$id" = "$after" ] && set -- "$@" -t int -s "$new"
+    done
+    case " $* " in
+        *" $new "*) ;;
+        *) set -- "$@" -t int -s "$new" ;;
+    esac
+    xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "$@"
+}
+
+# drop ID: take plugin ID off every panel, and remove its settings and the
+# directory of its launcher's entries, as the panel does when the user
+# removes a plugin.
+drop()
+{
+    gone=$1
+    for panel in $(printf '%s\n' "$props" |
+        sed -n 's,^/panels/\(panel-[0-9][0-9]*\)/plugin-ids .*,\1,p'); do
+        list=$(xfconf-query -c xfce4-panel -p "/panels/$panel/plugin-ids" 2> /dev/null |
+            grep -x '[0-9][0-9]*') || return 1
+        printf '%s\n' "$list" | grep -qx "$gone" || continue
+        set --
+        for id in $list; do
+            [ "$id" = "$gone" ] || set -- "$@" -t int -s "$id"
+        done
+        if [ "$#" -eq 0 ]; then
+            xfconf-query -c xfce4-panel -p "/panels/$panel/plugin-ids" -r || return 1
+        else
+            xfconf-query -c xfce4-panel -p "/panels/$panel/plugin-ids" --force-array "$@" ||
+                return 1
+        fi
+    done
+    xfconf-query -c xfce4-panel -p "/plugins/plugin-$gone" -r -R || return 1
+    rm -rf "$config/xfce4/panel/launcher-$gone"
+}
+
+# window ID: whether launcher ID has one item, which opens the Wi-Fi window.
+window()
+{
+    item=$(printf '%s\n' "$props" | sed -n "s,^/plugins/plugin-$1/items *\[\([^,]*\)\]\$,\1,p")
+    case $item in
+        '') return 1 ;;
+        rach2-wifi.desktop) return 0 ;;
+    esac
+    grep -qx 'Exec=rach2-wifi' "$config/xfce4/panel/launcher-$1/$item" 2> /dev/null
+}
+
+# note NAME: mark the step NAME as done.
+note()
+{
+    mkdir -p "$config/xfce4/panel" && : > "$config/xfce4/panel/$1"
+}
+
+# network: take the Wi-Fi window's launcher off the panels, and put the tray
+# on panel-1 where no panel has one.
+network()
+{
+    [ -e "$config/xfce4/panel/rach2-network-item" ] && return 0
+    if [ -e "$saved" ]; then
+        load || return 0
+        for id in $(of launcher); do
+            if window "$id"; then
+                drop "$id" || return 0
+            fi
+        done
+        load || return 0
+        found=
+        spare=
+        for id in $(of systray); do
+            if attached "$id"; then
+                found=$id
+            else
+                spare=${spare:-$id}
+            fi
+        done
+        if [ -z "$found" ]; then
+            [ -n "$spare" ] || spare=$(create systray) || return 0
+            before=$(on pulseaudio)
+            [ -n "$before" ] || before=$(on clock)
+            put "$spare" "$before" "" || return 0
+        fi
+    fi
+    note rach2-network-item
+}
+
+# battery: put xfce4-power-manager's plugin on panel-1 where no panel has it.
+battery()
+{
+    [ -e "$config/xfce4/panel/rach2-battery-item" ] && return 0
+    if [ -e "$saved" ]; then
+        load || return 0
+        found=
+        spare=
+        for id in $(of power-manager-plugin); do
+            if attached "$id"; then
+                found=$id
+            else
+                spare=${spare:-$id}
+            fi
+        done
+        if [ -z "$found" ]; then
+            [ -n "$spare" ] || spare=$(create power-manager-plugin) || return 0
+            after=$(on pulseaudio)
+            before=
+            [ -n "$after" ] || before=$(on rach2-keyboard)
+            [ -n "$after$before" ] || before=$(on clock)
+            put "$spare" "$before" "$after" || return 0
+        fi
+    fi
+    note rach2-battery-item
+}
+
+for item; do
+    case $item in
+        network) network ;;
+        battery) battery ;;
+        *) echo "panel-items: no such item: $item" >&2 ;;
+    esac
+done
+exit 0
