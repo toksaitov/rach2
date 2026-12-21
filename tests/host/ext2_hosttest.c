@@ -10622,11 +10622,14 @@ static int map_reads, map_fail_from;
 
 /** The read hook of `map_row`: a turn for the reclaim, then the count of
  * /dst's indirect block and, from the `map_fail_from`th read of it on, its
- * read failed. */
+ * read failed. The read is judged before the turn, whose writes move
+ * `request_block`. */
 static void map_turn(void)
 {
+    int covers = read_covers(map_ind);
+
     pass_turn();
-    if (read_covers(map_ind)) {
+    if (covers) {
         map_reads++;
         if (map_fail_from > 0 && map_reads >= map_fail_from) {
             fail_read_hits++;
@@ -11040,11 +11043,13 @@ static int stop_free_reads, stop_free_from;
 
 /** The read hook of `stop_free_row`: a turn for the reclaim, then the count
  * of the block bitmap's reads and, from the `stop_free_from`th on, each
- * failed. */
+ * failed. The read is judged before the turn, as `map_turn`'s is. */
 static void stop_free_turn(void)
 {
+    int covers = read_covers(stop_free_bitmap);
+
     pass_turn();
-    if (read_covers(stop_free_bitmap)) {
+    if (covers) {
         stop_free_reads++;
         if (stop_free_from > 0 && stop_free_reads >= stop_free_from) {
             fail_read_hits++;
