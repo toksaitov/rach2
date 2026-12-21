@@ -575,6 +575,43 @@ static int scan_pair(struct wifi *w, char **text)
     }
 }
 
+/**
+ * Check the three BSSs in iw's scan while associated. iw 6.17 prints
+ * "scan aborted!" and exits 0 without dumping the table on SCAN_ABORTED.
+ * A scan may abort when its power-save null frame does not finish, or
+ * complete without hearing every AP. Try again, but require the joined
+ * BSS in the dump even after an abort. A command error, a completed scan
+ * missing the joined BSS or an extra BSS fails; the case's bound ends a
+ * wait for a completed scan that hears all three.
+ */
+static int iw_scan(struct wifi *w, char **text)
+{
+    char *bss = NULL;
+    unsigned count;
+    int joined;
+
+    for (;;) {
+        free(*text);
+        *text = NULL;
+        if (sta(w, text, "iw dev wlan0 scan") != 0)
+            return 0;
+        if (has(*text, "scan aborted!")) {
+            joined = sta(w, &bss, "iw dev wlan0 scan dump") == 0 && has(bss, " -- associated") &&
+                     has(bss, "SSID: " NET_A);
+            free(bss);
+            bss = NULL;
+            if (!joined)
+                return 0;
+            continue;
+        }
+        if (!has(*text, " -- associated") || !has(*text, "SSID: " NET_A))
+            return 0;
+        count = net_count(*text, "BSS 02:00:00:00:0");
+        if (count >= 3)
+            return count == 3 && has(*text, "SSID: " NET_B);
+    }
+}
+
 /** Say whether `text` has `a`, then `b` after it, then `c` after that. */
 static int in_order(const char *text, const char *a, const char *b, const char *c)
 {
@@ -666,10 +703,8 @@ static void case_wpa2(struct wifi *w)
                "iw phy said: %s", text != NULL ? text : "");
     free(text);
     text = NULL;
-    sta(w, &text, "iw dev wlan0 scan | grep -E '^BSS|SSID: '");
-    net_assert(&w->u, "iw-scan",
-               net_count(text, "BSS 02:00:00:00:0") == 3 && has(text, "SSID: " NET_B),
-               "iw dev wlan0 scan said: %s", text != NULL ? text : "");
+    ok = iw_scan(w, &text);
+    net_assert(&w->u, "iw-scan", ok, "iw dev wlan0 scan said: %s", text != NULL ? text : "");
     free(text);
     text = NULL;
     net_assert(&w->u, "iw-link",
