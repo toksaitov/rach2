@@ -1,15 +1,15 @@
 #!/bin/sh
 #
-# panel-items: put the battery's item and the network's on the panels of an
-# account whose panels were made before the items were among the defaults,
-# once each.
+# panel-items: put the network's, the battery's, the clipboard's and the
+# notifications' items on the panels of an account whose panels were made
+# before the items were among the defaults, once each.
 #
-# Usage: panel-items [network] [battery]
+# Usage: panel-items [network] [battery] [clipboard] [notifications]
 #
 # rach2-xfce runs it on the session's bus before xfce4-session, after
 # keyboard-mark, at the machine alone; a session over the remote desktop does
-# not run it. The desktop module names the items the system has: network where
-# rach2.desktop.networkTray is set and battery where rach2.desktop.battery is.
+# not run it. The desktop module names the items the system has, each where
+# the option rach2.desktop.ITEM is set, networkTray for network.
 # A panel that the session makes from the defaults has the items already, so
 # an account that has saved no panel settings yet is only noted as done.
 #
@@ -23,8 +23,18 @@
 # panel-1 before the volume, or else before the clock, or last.
 #
 # battery puts xfce4-power-manager's plugin on panel-1 after the volume, or
-# else before the keyboard's mark, or else before the clock, or last. A plugin
-# that a failed run left on no panel is put there, and no second one is made.
+# else before the keyboard's mark, or else before the clock, or last.
+#
+# clipboard puts Clipman's plugin on panel-1 before the tray, or else before
+# the volume, or else before the clock, or last.
+#
+# notifications puts xfce4-notifyd's plugin on panel-1 after the battery, or
+# else after the volume, or else before the keyboard's mark, or else before
+# the clock, or last.
+#
+# Each of the last three leaves a panel that has its plugin on any panel as it
+# is. A plugin that a failed run left on no panel is put there, and no second
+# one is made.
 #
 # The note of each item, a file beside the panel's settings, keeps the item
 # from coming back once the user has removed it, and is written only once the
@@ -102,6 +112,19 @@ put()
     xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "$@"
 }
 
+# add TYPE BEFORE AFTER: put a plugin of TYPE on panel-1, as put does, unless
+# a panel has one; take one that is on no panel before making one. Fail when
+# a change fails.
+add()
+{
+    for id in $(of "$1"); do
+        attached "$id" && return 0
+    done
+    spare=$(of "$1" | head -n 1)
+    [ -n "$spare" ] || spare=$(create "$1") || return 1
+    put "$spare" "$2" "$3"
+}
+
 # drop ID: take plugin ID off panel-1, and remove its settings and the
 # directory of its launcher's entries, as the panel does when the user removes
 # a plugin.
@@ -152,21 +175,9 @@ network()
             fi
         done
         load || return 0
-        found=
-        spare=
-        for id in $(of systray); do
-            if attached "$id"; then
-                found=$id
-            else
-                spare=${spare:-$id}
-            fi
-        done
-        if [ -z "$found" ]; then
-            [ -n "$spare" ] || spare=$(create systray) || return 0
-            before=$(on pulseaudio)
-            [ -n "$before" ] || before=$(on clock)
-            put "$spare" "$before" "" || return 0
-        fi
+        before=$(on pulseaudio)
+        [ -n "$before" ] || before=$(on clock)
+        add systray "$before" "" || return 0
     fi
     note rach2-network-item
 }
@@ -177,31 +188,51 @@ battery()
     [ -e "$config/xfce4/panel/rach2-battery-item" ] && return 0
     if [ -e "$saved" ]; then
         load || return 0
-        found=
-        spare=
-        for id in $(of power-manager-plugin); do
-            if attached "$id"; then
-                found=$id
-            else
-                spare=${spare:-$id}
-            fi
-        done
-        if [ -z "$found" ]; then
-            [ -n "$spare" ] || spare=$(create power-manager-plugin) || return 0
-            after=$(on pulseaudio)
-            before=
-            [ -n "$after" ] || before=$(on rach2-keyboard)
-            [ -n "$after$before" ] || before=$(on clock)
-            put "$spare" "$before" "$after" || return 0
-        fi
+        after=$(on pulseaudio)
+        before=
+        [ -n "$after" ] || before=$(on rach2-keyboard)
+        [ -n "$after$before" ] || before=$(on clock)
+        add power-manager-plugin "$before" "$after" || return 0
     fi
     note rach2-battery-item
+}
+
+# clipboard: put Clipman's plugin on panel-1 where no panel has it.
+clipboard()
+{
+    [ -e "$config/xfce4/panel/rach2-clipboard-item" ] && return 0
+    if [ -e "$saved" ]; then
+        load || return 0
+        before=$(on systray)
+        [ -n "$before" ] || before=$(on pulseaudio)
+        [ -n "$before" ] || before=$(on clock)
+        add xfce4-clipman-plugin "$before" "" || return 0
+    fi
+    note rach2-clipboard-item
+}
+
+# notifications: put xfce4-notifyd's plugin on panel-1 where no panel has it.
+notifications()
+{
+    [ -e "$config/xfce4/panel/rach2-notifications-item" ] && return 0
+    if [ -e "$saved" ]; then
+        load || return 0
+        after=$(on power-manager-plugin)
+        [ -n "$after" ] || after=$(on pulseaudio)
+        before=
+        [ -n "$after" ] || before=$(on rach2-keyboard)
+        [ -n "$after$before" ] || before=$(on clock)
+        add notification-plugin "$before" "$after" || return 0
+    fi
+    note rach2-notifications-item
 }
 
 for item; do
     case $item in
         network) network ;;
         battery) battery ;;
+        clipboard) clipboard ;;
+        notifications) notifications ;;
         *) echo "panel-items: no such item: $item" >&2 ;;
     esac
 done

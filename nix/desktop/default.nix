@@ -151,6 +151,16 @@ let
   powerManager = (pkgs.xfce4-power-manager.override { xfce4-panel = xfcePanel; }).overrideAttrs {
     pname = "rach2-xfce4-power-manager";
   };
+  # Clipman, whose plugin keeps the clipboard's history, and the notification
+  # daemon, whose plugin shows the notifications it held and switches Do Not
+  # Disturb, are built against the patched panel's library for the same
+  # reason.
+  clipman = (pkgs.xfce4-clipman-plugin.override { xfce4-panel = xfcePanel; }).overrideAttrs {
+    pname = "rach2-xfce4-clipman-plugin";
+  };
+  notifyd = (pkgs.xfce4-notifyd.override { xfce4-panel = xfcePanel; }).overrideAttrs {
+    pname = "rach2-xfce4-notifyd";
+  };
 
   # The panel's mark of the keyboard layout in use, which a click moves to the
   # next; keyboard.c says from whom it learns the layout. It runs in the
@@ -204,11 +214,13 @@ let
 
   # The GNU root's panel with the keyboard's mark between the volume and the
   # clock, in the place of the root's Wi-Fi button, and with the user menu's
-  # Switch User hidden, since no display manager serves it. With `battery` the
-  # power manager's plugin comes right after the volume, as plugin 22. The
-  # network's icon, where the system has it, is in the tray, which every panel
-  # has before the volume. The menu's items are the actions plugin's defaults
-  # of Xfce 4.20, in their order.
+  # Switch User hidden, since no display manager serves it. With `clipboard`
+  # Clipman's plugin comes right before the tray, as plugin 23; with `battery`
+  # the power manager's plugin right after the volume, as plugin 22; and with
+  # `notifications` the notification plugin right after those, as plugin 24.
+  # The network's icon, where the system has it, is in the tray, which every
+  # panel has before the volume. The menu's items are the actions plugin's
+  # defaults of Xfce 4.20, in their order.
   actions = lib.concatMapStrings (item: ''\n        <value type="string" value="${item}"/>'') [
     "+lock-screen"
     "-switch-user"
@@ -223,9 +235,36 @@ let
     "+separator"
     "+logout"
   ];
+  # The step of panelWith that puts plugin `id` of `type` on panel-1 right
+  # before or after plugin `next`, as `place` says, and fails unless it is.
+  panelPut =
+    {
+      id,
+      type,
+      place,
+      next,
+    }:
+    let
+      line = n: ''<value type="int" value="${toString n}"/>'';
+      pair = if place == "after" then [ next id ] else [ id next ];
+    in
+    ''
+      sed -e 's|^        ${line next}$|${
+        if place == "after" then "&\\n        ${line id}" else "        ${line id}\\n&"
+      }|' \
+          -e 's|^    <property name="plugin-19" type="string" value="pulseaudio"/>$|&\n    <property name="plugin-${toString id}" type="string" value="${type}"/>|' \
+          panel.xml > next.xml
+      mv next.xml panel.xml
+      grep -A 1 '${line (lib.head pair)}' panel.xml | grep -q '${line (lib.last pair)}'
+      grep -q '<property name="plugin-${toString id}" type="string" value="${type}"/>' panel.xml
+    '';
   panelWith =
-    { battery }:
-    pkgs.runCommand "rach2-xfce-panel${lib.optionalString battery "-battery"}.xml" { } (
+    {
+      battery,
+      clipboard,
+      notifications,
+    }:
+    pkgs.runCommand "rach2-xfce-panel.xml" { } (
       ''
         sed -e '/<property name="plugin-20"/,/^    <\/property>/c\    <property name="plugin-20" type="string" value="rach2-keyboard"/>' \
             -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
@@ -234,22 +273,35 @@ let
         grep -q '<value type="int" value="20"/>' panel.xml
         grep -q '<property name="plugin-20" type="string" value="rach2-keyboard"/>' panel.xml
       ''
-      + (
-        if battery then
-          ''
-            sed -e 's|^\(        <value type="int" value="19"/>\)$|\1\n        <value type="int" value="22"/>|' \
-                -e 's|^\(    <property name="plugin-19" type="string" value="pulseaudio"/>\)$|\1\n    <property name="plugin-22" type="string" value="power-manager-plugin"/>|' \
-                panel.xml > $out
-            grep -A 1 '<value type="int" value="19"/>' $out | grep -q '<value type="int" value="22"/>'
-            grep -q '<property name="plugin-22" type="string" value="power-manager-plugin"/>' $out
-          ''
-        else
-          ''
-            cp panel.xml $out
-            if grep -q 'power-manager-plugin' $out; then exit 1; fi
-          ''
-      )
+      + lib.optionalString clipboard (panelPut {
+        id = 23;
+        type = "xfce4-clipman-plugin";
+        place = "before";
+        next = 6;
+      })
+      + lib.optionalString battery (panelPut {
+        id = 22;
+        type = "power-manager-plugin";
+        place = "after";
+        next = 19;
+      })
+      + lib.optionalString notifications (panelPut {
+        id = 24;
+        type = "notification-plugin";
+        place = "after";
+        next = if battery then 22 else 19;
+      })
       + ''
+        cp panel.xml $out
+        for plugin in ${
+          lib.escapeShellArgs (
+            lib.optional (!clipboard) "xfce4-clipman-plugin"
+            ++ lib.optional (!battery) "power-manager-plugin"
+            ++ lib.optional (!notifications) "notification-plugin"
+          )
+        }; do
+            if grep -q "value=\"$plugin\"" $out; then exit 1; fi
+        done
         grep -q '"-switch-user"' $out
       ''
     );
@@ -314,14 +366,17 @@ let
   # hidden, each of which takes the place of a package's by its id. The
   # system has no mail reader. Xfce's settings of the keyboard, the mouse and
   # accessibility work on X11 alone and open nothing in this Wayland session.
-  # Foot's client needs its server, which has no window of its own.
+  # Foot's client needs its server, which has no window of its own. Clipman's
+  # Clipboard Manager is its icon for an X11 tray, which ends at once under
+  # Wayland; its panel plugin serves here.
   hidden = [
     "foot-server"
     "footclient"
     "xfce-keyboard-settings"
     "xfce-mouse-settings"
     "xfce4-accessibility-settings"
-  ];
+  ]
+  ++ lib.optional cfg.clipboard "xfce4-clipman";
   data = pkgs.runCommand "rach2-xfce-data" { } ''
     mkdir -p $out/share/applications
     cp ${gnuDesktop + "/usr/share/rach2-desktop/applications/xfce4-mail-reader.desktop"} \
@@ -358,9 +413,13 @@ let
   keyboardStep = pkgs.writeShellScript "rach2-keyboard-mark" ''
     exec ${pkgs.runtimeShell} ${./keyboard-mark}
   '';
-  # And the one of a session at the machine that puts the network's and the
-  # battery's items there.
-  items = lib.optional cfg.networkTray "network" ++ lib.optional cfg.battery "battery";
+  # And the one of a session at the machine that puts the network's, the
+  # battery's, the clipboard's and the notifications' items there.
+  items =
+    lib.optional cfg.networkTray "network"
+    ++ lib.optional cfg.battery "battery"
+    ++ lib.optional cfg.clipboard "clipboard"
+    ++ lib.optional cfg.notifications "notifications";
   itemsStep = pkgs.writeShellScript "rach2-panel-items" ''
     exec ${pkgs.runtimeShell} ${./panel-items} ${lib.escapeShellArgs items}
   '';
@@ -521,6 +580,17 @@ in
       after the volume, in the sessions at the machine; a session at the
       machine puts it on a panel made before, once, and the remote desktop's
       panel has none. ../system/lenovo.nix sets it'';
+    clipboard = lib.mkEnableOption ''
+      Clipman's plugin, the clipboard's history, on the top panel before the
+      tray, in every session; a session at the machine puts it on a panel
+      made before, once. Its history stays in the panel's memory unless the
+      user has it saved, so that each session keeps its own and nothing
+      copied is written to disk. ./standard.nix sets it'';
+    notifications = lib.mkEnableOption ''
+      the notification daemon's plugin on the top panel after the volume and
+      the battery, in every session, which switches Do Not Disturb and lists
+      the notifications it held; a session at the machine puts it on a panel
+      made before, once. ./standard.nix sets it'';
     sleep = lib.mkEnableOption ''
       Suspend on the panel's action buttons of a new account, as Xfce has it.
       Off, the logout dialog shows no sleep state either, and the panel's
@@ -566,7 +636,10 @@ in
           # Its picture and its controls are two windows under Wayland; mpv,
           # below, plays in one.
           pkgs.parole
-        ];
+        ]
+        ++ lib.optional cfg.notifications pkgs.xfce4-notifyd;
+        # The daemon's user unit, from the package that takes NixOS's place.
+        systemd.packages = lib.optional cfg.notifications notifyd;
         programs.labwc.enable = true;
         nixpkgs.overlays = [ labwcPatched ];
         programs.xwayland.enable = true;
@@ -644,7 +717,10 @@ in
           xfdesktop
         ]
         # In the place of NixOS's, which its Xfce adds with power management.
-        ++ lib.optional config.powerManagement.enable powerManager;
+        ++ lib.optional config.powerManagement.enable powerManager
+        ++ lib.optional cfg.clipboard clipman
+        # In the place of NixOS's, which its Xfce adds.
+        ++ lib.optional cfg.notifications notifyd;
         security.pam.services.swaylock = { };
 
         # What a double click opens where more than one program names the type,
@@ -691,11 +767,12 @@ in
           "xdg/rach2-xfce/labwc/environment".source = defaults + "/labwc/environment";
           "xdg/rach2-xfce/labwc/autostart".source = defaults + "/labwc/autostart";
           "xdg/rach2-xfce/xfce4/panel/default.xml".source = panelWith {
-            inherit (cfg) battery;
+            inherit (cfg) battery clipboard notifications;
           };
           # rdp-xfce reads this directory before rach2-xfce's, so that a panel
           # made over the remote desktop has no battery.
           "xdg/rach2-xfce-remote/xfce4/panel/default.xml".source = panelWith {
+            inherit (cfg) clipboard notifications;
             battery = false;
           };
           "xdg/rach2-xfce/xfce4/whiskermenu/defaults.rc".source = defaults + "/xfce4/whiskermenu/defaults.rc";
@@ -761,6 +838,36 @@ in
         }
         // lib.optionalAttrs (items != [ ]) {
           "xdg/rach2-xfce/panel-items".source = itemsStep;
+        }
+        // lib.optionalAttrs cfg.clipboard {
+          # The defaults of every account's panel settings, which the user's
+          # own come before: Clipman writes no history to disk when the
+          # session ends, so that a password copied stays in memory, and the
+          # sessions at the machine and over the remote desktop, which share
+          # the account's files, keep histories of their own.
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <channel name="xfce4-panel" version="1.0">
+              <property name="plugins" type="empty">
+                <property name="clipman" type="empty">
+                  <property name="settings" type="empty">
+                    <property name="save-on-quit" type="bool" value="false"/>
+                  </property>
+                </property>
+              </property>
+            </channel>
+          '';
+        }
+        // lib.optionalAttrs cfg.notifications {
+          # The daemon logs, by its default level, the notifications that it
+          # did not show whole, as those that come under Do Not Disturb, and
+          # the panel's plugin lists them.
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-notifyd.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <channel name="xfce4-notifyd" version="1.0">
+              <property name="notification-log" type="bool" value="true"/>
+            </channel>
+          '';
         };
         # The defaults and the selector save paths that survive a generation switch.
         systemd.tmpfiles.settings.rach2-desktop = {
