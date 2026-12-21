@@ -1767,6 +1767,11 @@ int filecache_keeps(const struct fd_entry *e)
     return e->ofd && fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f);
 }
 
+int filecache_keeps_type(const struct vfs_mount *mnt)
+{
+    return mnt && vfs_mount_base(mnt)->type == &vfs_ext2_type;
+}
+
 void filecache_store_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, const void *buf,
                           uint32_t epoch)
 {

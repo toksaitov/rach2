@@ -329,10 +329,7 @@ static int fill_uncached(const struct filemap *m, uint32_t *key)
     const struct open_file *ofd = m->entry.ofd;
     const void *node = fd_root_node(&m->entry);
 
-    if (filecache_keeps(&m->entry)) {
-        return 0;
-    }
-    if (!node && (!ofd || !ofd->vmnt)) {
+    if (!node && (!ofd || !ofd->vmnt || filecache_keeps_type(ofd->vmnt))) {
         return 0;
     }
     *key = node ? lru_file_key(node, 0) : lru_file_key(vfs_mount_base(ofd->vmnt), ofd->ino);

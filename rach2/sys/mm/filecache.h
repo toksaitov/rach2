@@ -118,6 +118,11 @@ void filecache_keep(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys, ui
  * regular file, 0 for any other. */
 int filecache_keeps(const struct fd_entry *e);
 
+/** Whether `mnt`, which may be NULL, is of the type whose regular files the
+ * cache keeps, ext2. Takes no lock and asks the file system nothing, for
+ * reclaim. */
+int filecache_keeps_type(const struct vfs_mount *mnt);
+
 /** The same for page `pgoff` of the file `node` of `mnt`, from the kernel
  * buffer `buf` of a page. */
 void filecache_store_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, const void *buf,
