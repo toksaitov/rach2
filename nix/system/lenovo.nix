@@ -18,6 +18,7 @@ let
 in
 {
   imports = [
+    ../activation/network-trial.nix
     ../apps/blender
     ../apps/chatgpt
     ../apps/claude

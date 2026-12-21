@@ -143,6 +143,17 @@ it has drawn itself, a desktop once its panel has loaded.
 This check passes at once when the kernel's line has
 .Ql rach2.desktop=console
 or no graphics card of the machine has a connector for a screen;
+.It Li extra_network
+On a NetworkManager candidate replacing the generation with rach2-wifi,
+or a candidate or trial root with
+.Pa /var/lib/rach2-network-trial/peers ,
+NetworkManager is active and both the LAN peer and the Tailscale peer answer.
+The file holds the LAN peer's IPv4 address and the tailnet peer's name on
+one line, separated by a space.
+The LAN peer must be on link through eth0 or wlan0.
+The peers are required at the migration, and the check's failure follows
+the ordinary failed-boot path described below.
+An ordinary boot of the adopted generation is independent of the peers.
 .It Li extra_ Ns Ar NAME
 each other check the configuration adds in
 .Va rach2.health.checks .
