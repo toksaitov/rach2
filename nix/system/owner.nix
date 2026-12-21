@@ -16,8 +16,23 @@ let
     "test"
   ];
   greeter = config.users.users.greeter.home or "/var/lib/rach2-greeter";
+
+  # The owner's account, which the owner makes with useradd (../Readme.md).
+  # No generation declares it, so that NixOS leaves its password, home and
+  # shell as the owner set them.
+  account = "toksaitov";
 in
 {
+  # The owner's account is in wheel, whose sudo asks the account's own
+  # password and whose members Nix's daemon serves, and in Docker's group.
+  # Every switch and boot writes these members to /etc/group, whatever was
+  # changed there by hand; a member added by hand outlasts a switch only while
+  # users.mutableUsers is on.
+  users.groups = lib.mkMerge [
+    { wheel.members = [ account ]; }
+    (lib.mkIf config.virtualisation.docker.enable { docker.members = [ account ]; })
+  ];
+
   users.users = {
     root.openssh.authorizedKeys.keyFiles = lib.mkForce [
       (

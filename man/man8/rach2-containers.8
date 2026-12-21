@@ -17,7 +17,9 @@ Members of the
 group have the same authority as root.
 The module adds the development account
 .Li test
-to this group.
+to this group; a real machine's system, which has no
+.Li test ,
+adds its owner's account instead.
 .Pp
 Docker uses systemd's cgroup v2 hierarchy, containerd's native copying
 snapshotter and nftables.

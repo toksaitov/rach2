@@ -14,7 +14,7 @@ sh nix/reference/run.sh stop
 
 Run that same script as root on a dedicated Rach2 test system built with both modules. It restarts Docker and needs the TEST-NET subnet `192.0.2.0/30` for an outside peer in its own network namespace. The image is made from the static BusyBox of the Nix pin. The script serves the image on loopback and pulls it by digest. The builds, network checks and restart use local fixtures.
 
-For everyday use, log in as `test` and run `docker info`. Only that development account is added to the `docker` group. Membership grants the same authority as root. The root-owned Docker socket is group writable, and the daemons have no TCP control socket. See [rach2-containers(8)](../../man/man8/rach2-containers.8) for storage, cleanup, and port publishing.
+For everyday use, log in as `test` and run `docker info`. Only that development account is added to the `docker` group, and on a real machine, whose system has no `test`, only its owner's account, which [../system/owner.nix](../system/owner.nix) adds. Membership grants the same authority as root. The root-owned Docker socket is group writable, and the daemons have no TCP control socket. See [rach2-containers(8)](../../man/man8/rach2-containers.8) for storage, cleanup, and port publishing.
 
 ## Results
 
