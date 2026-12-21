@@ -12,8 +12,10 @@ programs named nix-store, nix-env, systemctl and journalctl that do the
 little the step asks of them, with a database that is a file of digests, and
 the tree's own rach2-generation and bootctl. Standing in for the world outside
 are `ssh`, which takes the host `testing` to a shell here that sees the made-up
-store as /nix/store; `gh`; and in the repository testing.sh, board.sh, sweep.sh
-and native-deploy.
+store as /nix/store; `gh`; the Lenovo's lock, which RACH2_LENOVO_LOCK keeps
+in a directory of the case's own, since the machine has no /data while it runs
+recovery; and in the repository testing.sh, board.sh, sweep.sh and
+native-deploy.
 
 The cases whose names begin with `beside` select a release beside the demo,
 with `lenovo beside`: the small metal root on partition 3 is the demo, and the
@@ -675,7 +677,7 @@ class Release:
         env = dict(os.environ, PATH=self.work + "/bin:" + os.environ["PATH"],
                    RACH2_MACHINE_ADDRESS="127.0.0.1", RACH2_MACHINE_MAC=self.mac,
                    RACH2_MACHINE_SERIAL=SERIAL, RACH2_MACHINE_KEY=self.work + "/machine-key",
-                   GIT_CONFIG_GLOBAL="/dev/null")
+                   RACH2_LENOVO_LOCK=self.work + "/lenovo-lock", GIT_CONFIG_GLOBAL="/dev/null")
         log = os.path.join(self.work, "release")
         with open(log, "w", encoding="utf-8") as out:
             p = subprocess.Popen(
