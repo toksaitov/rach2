@@ -397,9 +397,10 @@ static void pressure_setup(struct pressure_set *ps)
 
 /**
  * Under a limit with room for 1 MiB more, an object of 2 MiB is given once
- * reclaim purges the DONTNEED object, its maps revoked and its binding
- * undone, while the needed, the busy and the pinned objects stay whole.
- * Returns the new object's handle.
+ * the device's own shrink purges the DONTNEED object, before any reclaim,
+ * as Linux's shmem_sg_alloc_table calls i915_gem_shrink first, its maps
+ * revoked and its binding undone, while the needed, the busy and the
+ * pinned objects stay whole. Returns the new object's handle.
  */
 static uint32_t pressure_purge(struct pressure_set *ps)
 {
@@ -411,9 +412,10 @@ static uint32_t pressure_purge(struct pressure_set *ps)
     zaps = 0;
     r = create(&file_a, 2u * SET_BYTES);
     CHECK(domain(&file_a, r, I915_GEM_DOMAIN_CPU, 0) == 0, "pressure: 2 MiB more, given");
-    CHECK(reclaims > 0 && dev_a->gem.purged == 1 && po->madv == __I915_MADV_PURGED && !po->frames &&
-              !po->vmas && po->pages.held == 0,
-          "pressure: reclaim purged the DONTNEED object, binding and pages gone");
+    CHECK(reclaims == 0 && dev_a->gem.purged == 1 && po->madv == __I915_MADV_PURGED &&
+              !po->frames && !po->vmas && po->pages.held == 0,
+          "pressure: the device's shrink purged the DONTNEED object before any reclaim, "
+          "binding and pages gone");
     CHECK(zaps == 1 && zap_list == &po->spaces && zapped == 0 && fault(&ps->cpu, 3) == 0,
           "pressure: its maps of every kind revoked in one walk, a touch after it SIGBUS");
     CHECK(madvise(ps->p, I915_MADV_WILLNEED, &kept) == 0 && kept == 0, "pressure: not retained");
@@ -598,24 +600,28 @@ static int gtt_clear(uint64_t start)
 /* The object another thread pins while this one's pin sleeps. */
 static struct drm_i915_gem_object *raced_obj;
 
-/** Another thread's pin of `raced_obj`'s pages. */
+/** Another thread's pin of `raced_obj`'s pages, once the memory the
+ * sleeping reclaim waits for has come back. */
 static void pin_raced(void)
 {
+    frame_limit = 0;
     CHECK(i915_gem_object_pin_pages(raced_obj) == 0, "race: the other thread's pin");
 }
 
 /** Another thread's DONTNEED on `raced_obj` and the reclaim that purges
- * it. */
+ * it, which gives the memory back. */
 static void purge_raced(void)
 {
+    frame_limit = 0;
     raced_obj->madv = I915_MADV_DONTNEED;
     (void)i915_gem_object_truncate(raced_obj);
 }
 
 /**
- * Two pins of one object's pages while reclaim sleeps: the second counts
- * one more pin on the first's pages, and nothing leaks; an object purged
- * meanwhile gets no pages.
+ * Two pins of one object's pages while reclaim sleeps, with memory for
+ * half of them until it wakes: the second counts one more pin on the
+ * first's pages, and nothing leaks; an object purged meanwhile gets no
+ * pages.
  */
 static void pin_raced_reclaim(void)
 {
@@ -623,7 +629,8 @@ static void pin_raced_reclaim(void)
     int pins = pins_live, frames = frames_live;
 
     raced_obj = object(&file_a, h);
-    balance_sleep = pin_raced;
+    reclaim_sleep = pin_raced;
+    frame_limit = frames_live + 2;
     CHECK(i915_gem_object_pin_pages(raced_obj) == 0 && raced_obj->pages_pin_count == 2 &&
               pins_live == pins + 1 && frames_live == frames + 4,
           "race: a pin while reclaim sleeps counts one more on the first pages, nothing leaked");
@@ -634,7 +641,8 @@ static void pin_raced_reclaim(void)
 
     h = create(&file_a, 0x4000);
     raced_obj = object(&file_a, h);
-    balance_sleep = purge_raced;
+    reclaim_sleep = purge_raced;
+    frame_limit = frames_live + 2;
     CHECK(i915_gem_object_pin_pages(raced_obj) == -EFAULT && !raced_obj->frames &&
               raced_obj->madv == __I915_MADV_PURGED && pins_live == pins && frames_live == frames,
           "race: purged while reclaim sleeps, EFAULT and no pages");

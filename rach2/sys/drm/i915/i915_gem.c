@@ -22,6 +22,52 @@
  * Pages
  */
 
+/**
+ * Give a shmem object its pages, as Linux's shmem_sg_alloc_table
+ * (gem/i915_gem_shmem.c): a page the object holds already, as a PWRITE
+ * leaves it, takes no frame, and the others are taken only while the free
+ * count is above the min watermark, where Linux's GFP_HIGHUSER allocation
+ * stops, whatever the caller's privilege. A page that finds no room purges
+ * the device's purgeable objects, then reclaims a batch, and fails with
+ * -ENOMEM once neither gave room, with no victim chosen, as Linux's
+ * __GFP_RETRY_MAYFAIL leaves the program to give its buffers back. Pages
+ * taken before a failure stay with the object, as Linux's stay in its
+ * shmem file. -EFAULT when the object stopped being WILLNEED while the
+ * purge or the reclaim slept, whose purge may have taken the pages before
+ * the one it was at. The caller may hold the GEM lock. May sleep.
+ */
+static int32_t object_get_pages(struct drm_i915_gem_object *obj)
+{
+    struct drm_i915_private *i915 = to_i915(obj->base.dev);
+    uint32_t n = (uint32_t)(obj->base.size >> PAGE_SHIFT), i = 0;
+    int tried = 0, taken;
+
+    while (i < n) {
+        if (shmem_resident(&obj->pages, i) != 0 ||
+            (frame_free_count() > mem_wmark_min() &&
+             shmem_allocate(&obj->pages, (uint64_t)i << PAGE_SHIFT, PAGE_SIZE) == 0)) {
+            i++;
+            tried = 0;
+            continue;
+        }
+        if (tried == 2) {
+            return -ENOMEM;
+        }
+        if (tried++ == 0) {
+            if (i915_gem_trylock(i915, &taken)) {
+                (void)i915_gem_shrink(i915, 2u * n);
+                i915_gem_unlock(i915, taken);
+            }
+        } else {
+            (void)mem_reclaim();
+        }
+        if (obj->madv != I915_MADV_WILLNEED) {
+            return -EFAULT; /* made purgeable, or purged, while it slept */
+        }
+    }
+    return 0;
+}
+
 int32_t i915_gem_object_pin_pages(struct drm_i915_gem_object *obj)
 {
     uint32_t n = (uint32_t)(obj->base.size >> PAGE_SHIFT);
@@ -59,15 +105,10 @@ int32_t i915_gem_object_pin_pages(struct drm_i915_gem_object *obj)
             }
         }
     } else {
-        /* As Linux's shmem_sg_alloc_table, memory is reclaimed for the
-         * pages, purging other objects, and once more after a failure. */
-        mem_balance();
-        if (shmem_allocate(&obj->pages, 0, obj->base.size) != 0) {
-            (void)mem_reclaim();
-            if (shmem_allocate(&obj->pages, 0, obj->base.size) != 0) {
-                kfree(frames);
-                return -ENOMEM;
-            }
+        err = object_get_pages(obj);
+        if (err != 0) {
+            kfree(frames);
+            return err;
         }
         for (i = 0; i < n; i++) {
             frames[i] = shmem_resident(&obj->pages, i);

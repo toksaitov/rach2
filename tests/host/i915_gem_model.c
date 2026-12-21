@@ -504,10 +504,10 @@ static int frames_live, pins_live, frames_made;
 
 /*
  * Memory with a limit. With `frame_limit` above 0, a frame is refused once
- * `frames_live` reaches it. Reclaim, as pressure.h tells it, asks each
+ * `frames_live` reaches it, and the free count is what is left below it,
+ * with no watermark kept back. Reclaim, as pressure.h tells it, asks each
  * registered shrinker for frames until the free count is an eighth of the
- * limit or none gives any; `mem_balance` reclaims once fewer than a
- * sixteenth are free. `reclaims` counts the reclaims run.
+ * limit or none gives any. `reclaims` counts the reclaims run.
  */
 static int frame_limit, reclaims;
 static struct mem_shrinker *shrinker_list;
@@ -544,34 +544,41 @@ static uint32_t model_scan(struct mem_shrinker *sk, uint32_t want, int may_sleep
     return sk->scan(sk, &sc);
 }
 
+/* Run once at the next reclaim, as another thread would run while reclaim
+ * sleeps for kswapd. */
+static void (*reclaim_sleep)(void);
+
 uint32_t mem_reclaim(void)
 {
     struct mem_shrinker *sk;
+    void (*hook)(void) = reclaim_sleep;
     uint32_t got = 0;
     int high = frame_limit / 8;
 
     reclaims++;
+    reclaim_sleep = 0;
+    if (hook) {
+        hook();
+    }
     for (sk = shrinker_list; sk && frame_limit - frames_live < high; sk = sk->next) {
         got += model_scan(sk, (uint32_t)(high - (frame_limit - frames_live)), 1);
     }
     return got;
 }
 
-/* Run once at the next balance, as another thread would run while reclaim
- * sleeps in writeback. */
-static void (*balance_sleep)(void);
-
-void mem_balance(void)
+/** The frames below the limit, or as good as unlimited without one. */
+size_t frame_free_count(void)
 {
-    void (*hook)(void) = balance_sleep;
+    if (!frame_limit) {
+        return (size_t)1 << 30;
+    }
+    return frames_live < frame_limit ? (size_t)(frame_limit - frames_live) : 0;
+}
 
-    balance_sleep = 0;
-    if (hook) {
-        hook();
-    }
-    if (frame_limit && frame_limit - frames_live < frame_limit / 16) {
-        (void)mem_reclaim();
-    }
+/** None: the limit itself is the floor. */
+size_t mem_wmark_min(void)
+{
+    return 0;
 }
 
 /** The page `page` of `sh`, given or 0. */

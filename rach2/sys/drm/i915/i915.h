@@ -2610,12 +2610,14 @@ extern const struct drm_ioctl_desc i915_ioctls[I915_NUM_IOCTLS];
 /**
  * Hold the object's pages where the GPU reads them, as Linux's
  * i915_gem_object_pin_pages: a shmem object's pages are all given and
- * pinned at the first pin, memory short of them reclaimed first and once
- * more after a failure; an import's are its dma-buf's; a userptr object's
- * are the program's (`i915_gem_userptr_get_pages`). The physical addresses
- * stay in `obj->frames` until the object goes or is purged. An object
- * without pages whose `madv` is not WILLNEED has none to give. Reclaim and
- * the userptr's pin may sleep, so both look again after it: a caller that
+ * pinned at the first pin, above the min watermark, purging the device's
+ * purgeable objects and then reclaiming a batch when memory is short of
+ * them, and never by ending a process (`object_get_pages`); an import's
+ * are its dma-buf's; a userptr object's are the program's
+ * (`i915_gem_userptr_get_pages`). The physical addresses stay in
+ * `obj->frames` until the object goes or is purged. An object without
+ * pages whose `madv` is not WILLNEED has none to give. Reclaim and the
+ * userptr's pin may sleep, so both look again after it: a caller that
  * finds the pages given meanwhile counts one more pin on them.
  *
  * @return 0; -ENOMEM; -EFAULT when a page cannot be had or the object is
