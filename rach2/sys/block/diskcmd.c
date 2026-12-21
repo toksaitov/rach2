@@ -2,8 +2,8 @@
  * diskcmd.c: the disk command policy, chosen when the kernel is built.
  *
  * The ATA driver judges every command in `ata_command`, the AHCI driver in
- * `ahci_build_command`, and the NVMe driver its I/O commands in `nvme_build`
- * and Identify in `nvme_identify`; each is the one place such a command
+ * `ahci_build_slot`, and the NVMe driver its I/O commands in `nvme_build` and
+ * Identify in `nvme_identify`; each is the one place such a command
  * leaves its driver, so a command not allowed there is not issued at all.
  * The NVMe admin commands that set up its queues touch no medium and are not
  * judged.
