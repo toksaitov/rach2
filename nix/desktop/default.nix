@@ -208,12 +208,12 @@ let
   # power manager's plugin comes right after the volume, as plugin 22. The
   # network's icon, where the system has it, is in the tray, which every panel
   # has before the volume. The menu's items are the actions plugin's defaults
-  # of Xfce 4.20, in their order, with Suspend hidden where rach2.desktop.sleep
-  # is off.
+  # of Xfce 4.20, in their order.
   actions = lib.concatMapStrings (item: ''\n        <value type="string" value="${item}"/>'') [
     "+lock-screen"
     "-switch-user"
     "+separator"
+    # Hidden where rach2.desktop.sleep is off.
     (if cfg.sleep then "+suspend" else "-suspend")
     "-hibernate"
     "-hybrid-sleep"
