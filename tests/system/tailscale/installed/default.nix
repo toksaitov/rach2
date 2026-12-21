@@ -29,6 +29,8 @@ in
         };
         networking.dhcpcd.enable = false;
         networking.useDHCP = false;
+        networking.resolvconf.enable = true;
+        systemd.services.NetworkManager-wait-online.enable = false;
         # Leave NM's unit inactive for the deliberately broken trial.
         systemd.services.NetworkManager.unitConfig.ConditionPathExists =
           "!/var/lib/rach2-network-trial/disable";

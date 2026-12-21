@@ -7,6 +7,9 @@ let
 in
 {
   config = lib.mkIf config.networking.networkmanager.enable {
+    # A start job that never finishes would keep multi-user.target, and thus
+    # the health service, waiting before its own timeout begins.
+    systemd.services.NetworkManager.serviceConfig.TimeoutStartSec = 30;
     rach2.root.keep.directories = [ state ];
     rach2.health.checks.network = ''
       # The first NetworkManager candidate must be checked, even if the
