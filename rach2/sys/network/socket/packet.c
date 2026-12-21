@@ -302,6 +302,9 @@ void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint
             continue;
         }
         meta.info.drops = b->sock->drops;
+        meta.info.origlen = frame_len - off;
+        meta.info.snaplen = (uint32_t)keep;
+        meta.info.netoff = (uint16_t)(off ? 0 : ETH_HDR_SIZE);
         if (!sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, &meta, frame + off, (uint32_t)keep)) {
             b->sock->drops++;
             b->q.dropped++;

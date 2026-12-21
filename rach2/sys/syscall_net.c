@@ -391,6 +391,14 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 #define SOL_RAW      255
 #define ICMP_FILTER  1
 
+/* The packet level, and the option that has a receive tell what Linux's
+ * struct tpacket_auxdata holds, 20 bytes; TP_STATUS_USER is its status for
+ * a frame whose checksums are whole. */
+#define SOL_PACKET     263
+#define PACKET_AUXDATA 8
+#define TPACKET_AUX_LEN 20
+#define TP_STATUS_USER 1
+
 /* Netlink's level, whose options `netlink_setsockopt` takes. */
 #define SOL_NETLINK              270
 #define NETLINK_LIST_MEMBERSHIPS 9 /* getsockopt: the groups joined */
@@ -4132,10 +4140,9 @@ static int32_t raw_option_get(struct socket *sock, int optname, uint8_t *out)
  * a stream (`tcp_option_set`), SOL_IP on an AF_INET one and for the IPv4
  * traffic of an AF_INET6 one that is not raw (`ip_option_set`), and
  * SOL_IPV6 on an AF_INET6 one: IPV6_V6ONLY before the socket is bound, and
- * the options `ipv6_set` keeps. Any other level, SOL_UDP and SOL_PACKET
- * among them, is -ENOPROTOOPT: a DHCP client refused PACKET_AUXDATA checks
- * each datagram's UDP checksum itself, which is what this stack needs, since
- * it checks none for a packet socket. A negative length is -EINVAL, and an
+ * the options `ipv6_set` keeps; SOL_PACKET's PACKET_AUXDATA on a packet
+ * socket, which NetworkManager's DHCP client needs. Any other level, SOL_UDP
+ * among them, is -ENOPROTOOPT. A negative length is -EINVAL, and an
  * int-sized value at a null pointer -EFAULT.
  */
 static int32_t do_setsockopt(int fd, int level, int optname, uintptr_t optval_ptr, int optlen)
@@ -4172,6 +4179,13 @@ static int32_t do_setsockopt(int fd, int level, int optname, uintptr_t optval_pt
     }
     if (level == SOL_ICMPV6 && optname == ICMP6_FILTER) {
         return icmp6_filter_set(sock, optval_ptr, optlen);
+    }
+    if (level == SOL_PACKET && sock->family == AF_PACKET && optname == PACKET_AUXDATA) {
+        if (optlen < (int)sizeof(int)) {
+            return -EINVAL;
+        }
+        sock->auxdata = val != 0;
+        return 0;
     }
     if (sock->family != AF_INET && sock->family != AF_INET6) {
         return -ENOPROTOOPT;
@@ -4274,6 +4288,10 @@ static int32_t do_getsockopt(int fd, int level, int optname, uintptr_t optval_pt
         return netlink_memberships_get(sock, optval_ptr, optlen_ptr);
     } else if (level == SOL_ICMPV6 && optname == ICMP6_FILTER) {
         return icmp6_filter_get(sock, optval_ptr, optlen_ptr);
+    } else if (level == SOL_PACKET && sock->family == AF_PACKET && optname == PACKET_AUXDATA) {
+        val = sock->auxdata;
+        k_memcpy(out, &val, sizeof(val));
+        r = 0;
     } else if (sock->family != AF_INET && sock->family != AF_INET6) {
         return -ENOPROTOOPT;
     } else if (level == SOL_RAW) {
@@ -4537,6 +4555,9 @@ static int rx_control(const struct socket *sock)
     if (sock->family == AF_NETLINK) {
         return (sock->rxopt & SOCK_RX_CREDS) != 0;
     }
+    if (sock->family == AF_PACKET && sock->auxdata) {
+        return 1;
+    }
     return (sock->family == AF_INET6 || sock->family == AF_INET || sock->family == AF_PACKET) &&
            (sock->rxopt != 0 || sock->rxopt4 != 0 || (sock->sockflags & SOCK_F_RXQ_OVFL));
 }
@@ -4729,11 +4750,15 @@ static int32_t put_rx_control4(const struct socket *sock, const struct net_rxinf
  * datagram a receive took, which `rx_last` describes, in the order Linux
  * writes them: first its timestamp (`put_tstamp`) and SO_RXQ_OVFL, the
  * datagrams the queue had dropped when it was queued, a 32-bit count, when that
- * is not 0; then for an AF_INET6 socket IPV6_PKTINFO, its destination and the
- * interface it came in on, an IPv4 one's destination mapped; then for an IPv4
- * datagram the IPv4 ones (`put_rx_control4`), and for an IPv6 one IPV6_HOPLIMIT
- * and IPV6_TCLASS, each an int, when the datagram's are known, as Linux's
- * udpv6_recvmsg gives either kind. An AF_NETLINK socket with SO_PASSCRED gets
+ * is not 0; then for a packet socket that asked for it PACKET_AUXDATA, the
+ * frame's lengths and where its network header begins, with the status
+ * TP_STATUS_USER, since this stack's checksums are always whole, and no
+ * VLAN, as Linux's packet_recvmsg gives them; then for an AF_INET6 socket
+ * IPV6_PKTINFO, its destination and the interface it came in on, an IPv4
+ * one's destination mapped; then for an IPv4 datagram the IPv4 ones
+ * (`put_rx_control4`), and for an IPv6 one IPV6_HOPLIMIT and IPV6_TCLASS,
+ * each an int, when the datagram's are known, as Linux's udpv6_recvmsg gives
+ * either kind. An AF_NETLINK socket with SO_PASSCRED gets
  * SCM_CREDENTIALS, the sender's struct ucred, all 0 for the kernel, as Linux
  * gives a uevent. Sets `*used` to the bytes of the buffer used. Returns 0, or
  * -EFAULT.
@@ -4760,6 +4785,18 @@ static int32_t put_rx_control(struct socket *sock, uintptr_t control, uint32_t c
         uint32_t drops = info->drops;
 
         r = put_cmsg(control, controllen, used, SOL_SOCKET, SO_RXQ_OVFL, &drops, sizeof(drops),
+                     mflags);
+    }
+    if (r == 0 && sock->family == AF_PACKET && sock->auxdata) {
+        uint8_t aux[TPACKET_AUX_LEN];
+
+        k_memset(aux, 0, sizeof(aux));
+        SC_WLE32(aux, TP_STATUS_USER);
+        SC_WLE32(aux + 4, info->origlen);
+        SC_WLE32(aux + 8, info->snaplen);
+        aux[14] = (uint8_t)info->netoff;
+        aux[15] = (uint8_t)(info->netoff >> 8);
+        r = put_cmsg(control, controllen, used, SOL_PACKET, PACKET_AUXDATA, aux, sizeof(aux),
                      mflags);
     }
     if (r != 0 || sock->family == AF_PACKET) {
@@ -5331,14 +5368,12 @@ out:
  * MSG_WAITALL honoured, and no address or control data reported.
  * QEMU reads its socket channels, QMP's among them, this way.
  *
- * The DHCP client is what needs this: it reads its packet socket through
- * `recvmsg`, not `read` so that it can look for `PACKET_AUXDATA` in the control
- * data, and finding none it verifies the UDP checksum itself. So the scatter
- * half is the whole of the work here. The control buffer is answered with a
- * length of zero, the true answer, but on a socket that asked for control
- * messages (`rx_control`), which `put_rx_control` writes; a message that
- * does not fit sets MSG_CTRUNC, and the buffer is checked before the
- * datagram is taken.
+ * A DHCP client reads its packet socket through `recvmsg`, not `read`, so
+ * that it can look for `PACKET_AUXDATA` in the control data. The control
+ * buffer is answered with a length of zero, the true answer, but on a socket
+ * that asked for control messages (`rx_control`), which `put_rx_control`
+ * writes; a message that does not fit sets MSG_CTRUNC, and the buffer is
+ * checked before the datagram is taken.
  *
  * A datagram longer than the buffers is cut, and `msg_flags` says so with
  * MSG_TRUNC; with MSG_TRUNC in `flags` the call answers the datagram's whole

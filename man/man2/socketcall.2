@@ -83,17 +83,23 @@ as a
 for IPv4 or a
 .Vt sockaddr_ll
 for a packet socket, including its hardware address and packet type.
-It supplies no ancillary data and sets
+It supplies the ancillary data the socket's options ask for, which
+.Xr setsockopt 2
+lists, and otherwise sets
 .Va msg_controllen
 to zero; an
 .Dv AF_UNIX
 socket's
 .Fn recvmsg
 returns its control messages.
-The DHCP client uses this call and checks the UDP checksum itself
-when no
+A packet socket that set
 .Dv PACKET_AUXDATA
-is returned.
+gets with each frame a
+.Vt struct tpacket_auxdata :
+its length before the socket's filter cut it, the length kept, where its
+network header begins, and the status
+.Dv TP_STATUS_USER ,
+since the checksums of a frame are whole here.
 .Pp
 x86-64 has no
 .Nm socketcall :

@@ -652,6 +652,19 @@ gives at most 32.
 .It Dv SOL_NETLINK
 A netlink socket's options are described in
 .Xr netlink 7 .
+.It Dv SOL_PACKET
+.Dv PACKET_AUXDATA ,
+an int, sets or gets whether a packet socket's
+.Fn recvmsg
+gives each frame's
+.Vt struct tpacket_auxdata ,
+as
+.Xr socketcall 2
+describes; NetworkManager's DHCP client sets it.
+A shorter value fails with
+.Er EINVAL .
+Every other option of the level fails with
+.Er ENOPROTOOPT .
 .El
 .Pp
 Every other level fails with
@@ -661,12 +674,7 @@ whose
 .Dv UDP_SEGMENT
 and
 .Dv UDP_GRO
-are not carried out;
-.Dv SOL_PACKET ,
-whose
-.Dv PACKET_AUXDATA
-a DHCP client asks for and, refused, answers by checking each datagram's
-UDP checksum itself, which is what it must do here.
+are not carried out, among them.
 .Pp
 These operations are subcalls 14 and 15, respectively, of i386
 .Xr socketcall 2 ,

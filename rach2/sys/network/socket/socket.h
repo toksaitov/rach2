@@ -150,6 +150,12 @@ struct net_rxinfo {
     int64_t tsec;     /* when it was queued, by `rtc_realtime`: seconds */
     int32_t tnsec;    /* and nanoseconds */
     uint32_t drops;   /* the socket's `drops` when it was queued */
+    /* A packet socket's, which PACKET_AUXDATA reports: the frame's bytes
+     * from where the socket reads, before its filter cut them, `origlen`;
+     * the bytes it kept, `snaplen`; and where in them the network header
+     * begins, `netoff`. */
+    uint32_t origlen, snaplen;
+    uint16_t netoff;
 };
 
 /*
@@ -261,6 +267,8 @@ typedef struct socket {
      * netlink; a packet socket reads and sends its frames whole with it
      * (packet.h). */
     uint8_t made_raw;
+    /* Whether a packet socket's receives give PACKET_AUXDATA. */
+    uint8_t auxdata;
 
     /* The hop limit of this socket's datagrams, IP_TTL_DEFAULT until the
      * IP_TTL option sets it, as traceroute does. A UDP send and a raw send
