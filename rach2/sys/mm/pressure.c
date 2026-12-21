@@ -976,8 +976,12 @@ static int reclaim_depth_reached(const struct reclaim_depth *d)
  * frames, do not bring direct reclaim to take them. kswapd, the caller
  * that writes, makes its rounds again until then and gives up; direct
  * reclaim makes one round a batch and, once its count is reached, takes the
- * protected frames, so that while nothing but they are left each of its
- * batches takes them after one round. A round by any thread that meets
+ * protected frames and starts its count again, as each of Linux's
+ * do_try_to_free_pages calls makes its whole pass before memcg_low_reclaim.
+ * In the stall suite's capacity case, where the caches gave a frame or two
+ * a round outside memory.low, every batch after the count took protected
+ * frames and fed the holder with them, 647 breaches in 20 s, until the
+ * rule of a sustained stall ended it. A round by any thread that meets
  * its request starts every thread's count again (`low_epoch`) and ends
  * its batch. A few frames freed and read back by faults must not keep
  * restarting the count while the allocator remains short. While
@@ -1033,6 +1037,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want,
     low->override = 1;
     freed = sources_round(want - got, a);
     low->override = 0;
+    low->scanned = 0;
     if (freed != 0 && charge_ops && charge_ops->low_breached) {
         charge_ops->low_breached();
     }
