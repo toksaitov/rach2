@@ -175,8 +175,8 @@ class Cache:
         self.missing = made["missing"]
         self.listener = None
         self.port = 0
-        # cut(N) has the server stop the machine half-way through the N-th
-        # archive it sends.
+        # Count requests while a cut is armed, until one thread claims it.
+        self.cut_lock = threading.Lock()
         self.cut_at = 0
         self.sent = 0
         self.on_cut = None
@@ -189,18 +189,26 @@ class Cache:
             """The server's own, which can stop a machine during an archive."""
 
             def answer(self, body):
+                on_cut = None
+                at = 0
                 if body and "/nar/" in self.path:
-                    cache.sent += 1
-                    if cache.sent == cache.cut_at and cache.on_cut:
-                        size = os.path.getsize(os.path.join(cache.dir, self.path[1:]))
-                        self.send_response(200)
-                        self.send_header("Content-Length", str(size))
-                        self.end_headers()
-                        with open(os.path.join(cache.dir, self.path[1:]), "rb") as f:
-                            self.wfile.write(f.read(size // 2))
-                        self.wfile.flush()
-                        cache.on_cut()
-                        return None
+                    with cache.cut_lock:
+                        if cache.on_cut:
+                            cache.sent += 1
+                            if cache.sent == cache.cut_at:
+                                at = cache.sent
+                                on_cut = cache.on_cut
+                                cache.on_cut = None
+                if on_cut:
+                    size = os.path.getsize(os.path.join(cache.dir, self.path[1:]))
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    with open(os.path.join(cache.dir, self.path[1:]), "rb") as f:
+                        self.wfile.write(f.read(size // 2))
+                    self.wfile.flush()
+                    on_cut(at)
+                    return None
                 return super().answer(body)
 
         Handler.cache = Path(self.dir)
@@ -838,13 +846,17 @@ def case_cut_transfer(m):
         # The archives at which the server cut the power, which must be only
         # the one chosen: a machine that ended by itself is no cut.
         hit = []
-        m.cache.cut_at, m.cache.sent = at, 0
-        m.cache.on_cut = lambda qemu=m.qemu, hit=hit: (hit.append(m.cache.sent), qemu.kill())
+        with m.cache.cut_lock:
+            m.cache.cut_at, m.cache.sent = at, 0
+            m.cache.on_cut = lambda count, qemu=m.qemu, hit=hit: (hit.append(count), qemu.kill())
         m.type("nix-store --realise %s" % m.gens["g2"])
         m.ended()
-        m.cache.on_cut = None
+        with m.cache.cut_lock:
+            m.cache.on_cut = None
         if hit != [at]:
             raise Failed("archive %d: the machine stopped with the cuts %s" % (at, hit))
+        if m.qemu.returncode != -signal.SIGKILL:
+            raise Failed("archive %d: the machine ended with status %d" % (at, m.qemu.returncode))
         if m.back(("g1",)) != "g1":
             raise Failed("archive %d: g1 did not start" % at)
         m.status(running="g1", candidate="none")
