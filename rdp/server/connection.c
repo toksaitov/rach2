@@ -149,13 +149,13 @@ static int read_setup(struct conn *c, char **cert, char **key)
         s[b[i].len] = '\0';
         *(i == 0 ? cert : key) = s;
     }
-    memset(b[1].data, 0, b[1].len);
+    explicit_bzero(b[1].data, b[1].len);
     rdp_msg_buf_reset(&b[0]);
     rdp_msg_buf_reset(&b[1]);
     return 0;
 fail:
     if (b[1].data)
-        memset(b[1].data, 0, b[1].len);
+        explicit_bzero(b[1].data, b[1].len);
     rdp_msg_buf_reset(&b[0]);
     rdp_msg_buf_reset(&b[1]);
     return -1;
@@ -227,9 +227,9 @@ static SECURITY_STATUS on_ntlm_response(void *arg, const SEC_WINNT_AUTH_IDENTITY
     } else {
         conn_log(c, "denied %s", q->user);
     }
-    memset(a, 0, sizeof(*a));
+    explicit_bzero(a, sizeof(*a));
 out:
-    memset(q, 0, sizeof(*q));
+    explicit_bzero(q, sizeof(*q));
     free(q);
     return status;
 }
@@ -261,8 +261,8 @@ static BOOL on_logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity
     if (identity && identity->Password && identity->PasswordLength) {
         if (ok && identity_text(identity->Password, identity->PasswordLength, identity->Flags,
                                 c->password, sizeof(c->password)) < 0)
-            memset(c->password, 0, sizeof(c->password));
-        memset(identity->Password, 0, identity->PasswordLength *
+            explicit_bzero(c->password, sizeof(c->password));
+        explicit_bzero(identity->Password, identity->PasswordLength *
                                           (identity->Flags & SEC_WINNT_AUTH_IDENTITY_ANSI
                                                ? 1
                                                : sizeof(WCHAR)));
@@ -270,7 +270,7 @@ static BOOL on_logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity
     if (pw) {
         if (ok && !c->password[0] && strlen(pw) < sizeof(c->password))
             strcpy(c->password, pw);
-        memset((char *)pw, 0, strlen(pw));
+        explicit_bzero((char *)pw, strlen(pw));
         (void)!freerdp_settings_set_string(s, FreeRDP_Password, NULL);
     }
     if (ok && name && name[0]) {
@@ -286,7 +286,7 @@ static BOOL on_logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity
         }
     }
     if (!ok)
-        memset(c->password, 0, sizeof(c->password));
+        explicit_bzero(c->password, sizeof(c->password));
     c->logged_on = ok;
     return ok;
 }
@@ -469,9 +469,9 @@ static int attach(struct conn *c)
         q.flags |= RDP_ATTACH_SCREEN;
     snprintf(q.client, sizeof(q.client), "%s", host ? host : "");
     memcpy(q.password, c->password, sizeof(q.password));
-    memset(c->password, 0, sizeof(c->password));
+    explicit_bzero(c->password, sizeof(c->password));
     r = rdp_msg_send(c->ctl, RDP_MSG_ATTACH, &q, sizeof(q), NULL, 0);
-    memset(q.password, 0, sizeof(q.password));
+    explicit_bzero(q.password, sizeof(q.password));
     if (r < 0)
         return -1;
     r = conn_wait_msg(c->ctl, c->msg, ANSWER_MS);
@@ -769,7 +769,7 @@ static void conn_context_free(freerdp_peer *peer, rdpContext *context)
     if (c->ctl_event)
         CloseHandle(c->ctl_event);
     rdp_msg_buf_reset(&c->cursor_buf);
-    memset(c->password, 0, sizeof(c->password));
+    explicit_bzero(c->password, sizeof(c->password));
     free(c->msg);
 }
 
@@ -1170,7 +1170,7 @@ out:
     freerdp_peer_context_free(peer);
 out_peer:
     if (key)
-        memset(key, 0, strlen(key));
+        explicit_bzero(key, strlen(key));
     free(cert);
     free(key);
     freerdp_peer_free(peer);
