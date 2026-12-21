@@ -42,6 +42,7 @@ in
     ../containers
     ../desktop/labwc-settings
     ../desktop/no-sleep.nix
+    ../desktop/removable-media.nix
     ../desktop/screensaver.nix
     ../memory
     ../network
