@@ -1,0 +1,18 @@
+# Thunar's removable media and plugins
+
+Task 6738 adds Thunar Volume Manager 4.20.0, the archive plugin 0.6.0 and the media tags plugin 0.6.0 to the Lenovo's configuration. The archive plugin uses File Roller 44.7, which the desktop already installs. Thunar's daemon starts with the Xfce session and receives device events from udev, and the volume manager acts on the preferences of that account.
+
+Two faults prevented automatic mounting on Rach2. UDisks2 did not make a Drive object for the USB disk: Rach2's block devices have no hardware path in udev's database, and the test disk has no serial number. The volume had Drive `/` and UDisks2 asked for authentication for a mount on another seat. Giving each attached disk an ID_PATH by its kernel name made UDisks2 assign it to seat0. The next mount was refused with EINVAL because UDisks2's FAT defaults include Linux-specific options which Rach2's FAT drivers refuse. The desktop now supplies the supported defaults through mount_options.conf. It retains UDisks2's normal authorization and nosuid and nodev mount flags.
+
+## QEMU
+
+On 21 December the desktop on WSL ran the kernel of milestone head 09cce4fbda, with the plugins of e453488a65. The two configuration repairs, cb8215c36d and 937a788fdd, were applied in the disposable guest between insertions. The same rules and mount-options file are built into the final generation.
+
+* [Removable Drives and Media](removable-media/settings.webp) opened from Settings Manager with the three mount and browse checkboxes set and both execution and file-opening unchecked.
+* A 128 MiB QEMU usb-storage device with a 127 MiB FAT32 partition labelled TESTUSB was added through the monitor. Its partition had HintAuto=true, HintSystem=false and HintIgnore=false. After the repairs the mount appeared at /run/media/test/TESTUSB with uid 1000, gid 100, fmask and dmask 0077, and [Thunar opened there by itself](removable-media/insert.webp).
+* The sidebar's eject button showed [Volume is busy](removable-media/busy.webp) while a process held the volume as its working directory. Cancelling left the volume mounted. Ending the process and clicking eject again [unmounted the volume](removable-media/eject.webp), and the monitor removed the device. The automatic mount also worked after removal and reinsertion.
+* The internal disk and its data partition had UDISKS_SYSTEM=1, UDISKS_AUTO=0 and UDISKS_IGNORE=1. A second USB image with the same FAT32 volume but Rach2's pinned MBR disk id 1acef00d had the same three flags. UDisks2 reported HintSystem=true and HintIgnore=true and did not mount it; [Thunar's sidebar did not list it](removable-media/protected.webp).
+* Create Archive from the context menu [made note.txt.tar.gz](removable-media/create-dialog.webp), whose sole member had the 13 bytes of the source. Moving the source aside and selecting Extract Here [restored those bytes](removable-media/extracted.webp), as cmp confirmed. Giving the destination different contents and extracting again showed [the replacement question](removable-media/duplicate-later.webp); Cancel preserved the destination. In a directory owned by root with mode 0555 the context menu offered [Extract To but no Extract Here](removable-media/readonly-menu.webp).
+* The Audio tab of a generated MP3's properties showed its stored artist and title. After editing the title and pressing Save, [the dialog](removable-media/tags-saved.webp) and ffprobe of the saved file both showed `Updated Title`; the artist stayed `Rach2`.
+
+The QEMU guest powered off. The original pictures and the disposable disk are in the testing host's task build copy. The Lenovo's trial is still due.

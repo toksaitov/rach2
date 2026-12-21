@@ -42,8 +42,8 @@
   # Rach2's block devices have no USB ancestor. Match the whole disk's
   # removable attribute on it and its partitions. Its name identifies the
   # attached drive for UDisks when there is no hardware path or serial.
-  # Keep the internal volumes
-  # and the development stick's Rach2 partitions out of the desktop.
+  # Keep the internal volumes and the development stick's Rach2 partitions
+  # out of the desktop.
   services.udev.packages = [
     (pkgs.writeTextDir "lib/udev/rules.d/99-rach2-removable.rules" ''
       ACTION=="remove", GOTO="rach2_removable_end"
