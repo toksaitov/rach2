@@ -124,7 +124,7 @@ void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed));
 
 /*
  * The refault history, Linux's workingset (mm/workingset.c). Whoever evicts
- * a page that may come back, a disk file's page or an anonymous page
+ * a page that may come back, a file's page or an anonymous page
  * written to swap, records it under two words that name it, the file and
  * the page or the swap slot, when its frame goes (`lru_remember`), with the
  * bits `lru_shadow_bits` read from the frame before its last entry went.
@@ -140,9 +140,10 @@ void lru_set_anon_reclaim(int (*reclaim)(uintptr_t phys, int *freed));
 #define LRU_SHADOW_ANON       1u
 #define LRU_SHADOW_WORKINGSET 2u
 
-/** The first word that names a page of a disk file for `lru_remember` and
+/** The first word that names a page of a file for `lru_remember` and
  * `lru_refault`, from its base mount `mnt` and inode number `ino`, the same
- * in the file page cache and in the pages its mappings hold. */
+ * in the file page cache and in the pages its mappings hold, or for a file
+ * of the boot root its node and 0. */
 uint32_t lru_file_key(const void *mnt, uint64_t ino);
 
 /** The kind and the working-set mark of the frame at `phys`, which a list
@@ -150,8 +151,8 @@ uint32_t lru_file_key(const void *mnt, uint64_t ino);
 uint32_t lru_shadow_bits(uintptr_t phys);
 
 /** Forget the marks `lru_refault` left on the frame at `phys`, which went
- * back to the allocator before any entry mapped it, so that its next use
- * starts inactive. Under the frame lock or none. */
+ * back to the allocator before any entry mapped it, or becomes a private
+ * copy, so that its next use starts inactive. Under the frame lock or none. */
 void lru_freed(uintptr_t phys);
 
 /** Remember that the page named by `a` and `b` was evicted with `bits` from

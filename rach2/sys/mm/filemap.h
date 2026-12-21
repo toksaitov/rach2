@@ -123,9 +123,11 @@ int filemap_disk_pages(const struct vm_file *f);
  * pages and the file cache still holds then, a fault that found it and will
  * map it among them, stays in the file's pages, so that a write of the file
  * reaches that mapping. A frame the file's pages do not hold is only taken
- * from its entries. Returns what `rmap_unmap` returns, with `*freed` 1 when
- * the frame went back to the allocator, or -1 for a frame that is no such
- * page. Under the big lock, from a thread that holds no page-table lock;
+ * from its entries. A private mapping's copy of a page of a file no cache
+ * keeps, the boot root's among them, is unmapped (`rmap_unmap`) and its
+ * eviction remembered too. Returns what `rmap_unmap` returns, with `*freed`
+ * 1 when the frame went back to the allocator, or -1 for a frame that is
+ * neither. Under the big lock, from a thread that holds no page-table lock;
  * nothing here sleeps.
  */
 int filemap_reclaim(uintptr_t phys, int *freed);

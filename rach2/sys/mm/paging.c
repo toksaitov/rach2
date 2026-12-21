@@ -800,6 +800,7 @@ static int file_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
     }
     vm_file_put(f);
     if (rc == 1 && write) {
+        lru_freed(phys); /* the refault was the file's page, not the copy's */
         frame_make_anon(phys);
     }
     if (rc == 1) {

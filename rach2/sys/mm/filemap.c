@@ -319,16 +319,39 @@ static int32_t filemap_read(struct filemap *m, uint8_t *page, uint32_t pgoff)
     return got;
 }
 
+/** Whether no cache keeps the pages of the private mapping `m`'s file, the
+ * boot root's among them: a page the mapping lost to reclaim is read from
+ * the file again, and this file, not the file cache, tells the refault
+ * history of both. `*key` is then the first word of its pages' names there
+ * (`lru_remember`): the boot root's node, or the mount and inode number. */
+static int fill_uncached(const struct filemap *m, uint32_t *key)
+{
+    const struct open_file *ofd = m->entry.ofd;
+    const void *node = fd_root_node(&m->entry);
+
+    if (filecache_keeps(&m->entry)) {
+        return 0;
+    }
+    if (!node && (!ofd || !ofd->vmnt)) {
+        return 0;
+    }
+    *key = node ? lru_file_key(node, 0) : lru_file_key(vfs_mount_base(ofd->vmnt), ofd->ino);
+    return 1;
+}
+
 /** A page of a private mapping: the copy the file cache has of it, 0, or
  * the page read from the file (`filemap_read`), which the cache then keeps
- * a copy of, 1; -1 when the read fails. */
+ * a copy of, 1; -1 when the read fails. A page of a file no cache keeps
+ * tells the refault history it is back (`lru_refault`), as Linux's
+ * `filemap_add_folio` does for every file system's. */
 static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
 {
     struct filemap *m = (struct filemap *)f;
     uint32_t epoch = m->entry.ofd ? filecache_epoch(m->entry.ofd->vmnt, m->entry.ofd->vnode) : 0;
+    uint32_t key = 0;
     uint8_t *page;
     int32_t got;
-    int stall;
+    int stall, uncached;
     unsigned long pflags;
 
     if (filecache_read(&m->entry, pgoff, phys)) {
@@ -338,7 +361,8 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     if (!page) {
         return -1;
     }
-    stall = filecache_refault(&m->entry, pgoff);
+    uncached = fill_uncached(m, &key);
+    stall = uncached ? lru_refault_recent(key, pgoff) : filecache_refault(&m->entry, pgoff);
     if (stall) {
         psi_memstall_enter(&pflags);
     }
@@ -352,6 +376,9 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     kunmap_temp(page);
     if (got < 0) {
         return -1;
+    }
+    if (uncached) {
+        (void)lru_refault(key, pgoff, phys);
     }
     filecache_store(&m->entry, pgoff, phys, epoch);
     return 1;
@@ -1994,13 +2021,17 @@ void filemap_disk_written(const struct vfs_mount *mnt, uint64_t ino, uint64_t of
 struct disk_probe {
     struct filemap *m; /* its mapping of a disk file, NULL for any other */
     uint32_t pgoff;    /* the file's page it maps there */
+    int uncached;      /* a private copy of a file no cache keeps, named `key` */
+    uint32_t key;
 };
 
 /** The `rmap_unmap_as` take of `filemap_reclaim`'s first walk, which takes no
  * entry: the mapping of a disk file and its page that the region over `va`
  * of `mm` names, from the frame's first record, in `*(struct disk_probe
- * *)arg`, and RMAP_KEEP to end the walk. The record may be stale; the caller
- * checks under the file's lock that the file's page is the frame. */
+ * *)arg`, and RMAP_KEEP to end the walk; or the name of the page of a file
+ * no cache keeps that a private mapping copied there (`fill_uncached`). The
+ * record may be stale; for a disk file the caller checks under the file's
+ * lock that the file's page is the frame. */
 static int disk_probe(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
 {
     struct disk_probe *p = arg;
@@ -2010,9 +2041,14 @@ static int disk_probe(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     (void)left;
     va &= ~(uintptr_t)(PAGE_SIZE - 1);
     r = vm_find(&mm->vm, va);
-    if (r && va >= r->start && r->file && r->file->share == filemap_share_disk) {
+    if (!r || va < r->start || !r->file) {
+        return RMAP_KEEP;
+    }
+    p->pgoff = r->pgoff + (uint32_t)((va - r->start) / PAGE_SIZE);
+    if (r->file->share == filemap_share_disk) {
         p->m = (struct filemap *)r->file;
-        p->pgoff = r->pgoff + (uint32_t)((va - r->start) / PAGE_SIZE);
+    } else if (!r->file->share && r->file->fill == filemap_fill) {
+        p->uncached = fill_uncached((const struct filemap *)r->file, &p->key);
     }
     return RMAP_KEEP;
 }
@@ -2048,9 +2084,19 @@ int filemap_reclaim(uintptr_t phys, int *freed)
     *freed = 0;
     p.m = NULL;
     p.pgoff = 0;
+    p.uncached = 0;
+    p.key = 0;
     rc = rmap_unmap_as(phys, disk_probe, &p, NULL);
     if (!p.m) {
-        return rc == RMAP_BUSY ? RMAP_BUSY : -1;
+        if (rc == RMAP_BUSY || !p.uncached) {
+            return rc == RMAP_BUSY ? RMAP_BUSY : -1;
+        }
+        bits = lru_shadow_bits(phys);
+        rc = rmap_unmap(phys, freed);
+        if (*freed) {
+            lru_remember(p.key, p.pgoff, bits);
+        }
+        return rc;
     }
     ds = p.m->ds;
     file.mnt = p.m->entry.ofd->vmnt;

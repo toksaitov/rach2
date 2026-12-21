@@ -224,11 +224,14 @@ static volatile int kswapd_busy;
 
 /* The turns kswapd has taken since boot, for /proc/vmstat's pageoutrun;
  * the direct reclaims in a row that made no progress, a row the free count's
- * return to the min watermark ends, and the tick the first of them ran at;
+ * return ends (`short_over`), the pages of the working set read back in the
+ * row that its reclaims have not made up for (`direct_progress`), and the
+ * tick the first of them ran at;
  * the entries direct reclaim and kswapd have looked at; and the direct
  * reclaims that waited for kswapd. */
 static uint64_t kswapds;
 static volatile uint32_t direct_failures;
+static volatile uint32_t direct_owed;
 static uint32_t direct_active; /* under the big lock */
 static uint64_t stall_since;
 static uint64_t scanned_direct, scanned_kswapd, throttles;
@@ -300,7 +303,11 @@ static struct mem_low_state *low_state(void)
 
 /* The working set read back as kswapd and as direct reclaim last read it
  * (`reclaim_churn`). */
-static uint64_t kswapd_refaults, direct_refaults;
+struct churn_seen {
+    uint64_t working; /* the pages of the working set read back by then */
+    uint64_t back;    /* all pages read back whose eviction was remembered */
+};
+static struct churn_seen kswapd_refaults, direct_refaults;
 
 /* The records of reclaim logged in the window that began at `log_start`,
  * and those held back since: at most 10 in 5 seconds, as kheap limits its
@@ -1468,15 +1475,32 @@ static uint64_t working_set_read_back(void)
     return c.activate_file + c.activate_anon;
 }
 
+/** Whether the free frames and every page reclaim could give back
+ * (`reclaimable_frames`) come to less than the high watermark, which no
+ * reclaim then reaches, as Linux's file_is_tiny finds the file pages too few
+ * to reclaim from (prepare_scan_control, mm/vmscan.c). The big lock is held. */
+static int reclaim_tiny(void)
+{
+    return frame_free_count() + reclaimable_frames() < wmark_high;
+}
+
 /** The working set read back since `*seen`, which moves to now: what a
  * reclaim gave back that came back at once, so that reclaim that only
- * churns the working set makes no progress. */
-static uint64_t reclaim_churn(uint64_t *seen)
+ * churns the working set makes no progress. A page counts whose eviction was
+ * recent, within the size of the active lists (`lru_refault_recent`); while
+ * reclaim has only a few pages left (`reclaim_tiny`), whose active list may
+ * be empty, every page whose eviction the history holds. */
+static uint64_t reclaim_churn(struct churn_seen *seen)
 {
-    uint64_t working = working_set_read_back(), churn;
+    struct churn_seen now;
+    struct lru_counts c;
+    uint64_t churn;
 
-    churn = working - *seen;
-    *seen = working;
+    lru_counts(&c);
+    now.working = c.activate_file + c.activate_anon;
+    now.back = c.refault_file + c.refault_anon;
+    churn = reclaim_tiny() ? now.back - seen->back : now.working - seen->working;
+    *seen = now;
     return churn;
 }
 
@@ -1537,13 +1561,36 @@ static void kswapd_note(size_t free)
     }
 }
 
+/** Whether the free count `free` ends a row of direct reclaims without
+ * progress: it is back at the min watermark with the frames the row owes the
+ * working set above it, or at the low one. A thrash of the last few file
+ * pages lifts it to min for a moment with each page reclaim takes, until the
+ * page is read back. */
+static int short_over(size_t free)
+{
+    return free >= wmark_low || free >= wmark_min + direct_owed;
+}
+
+/** End the row of direct reclaims without progress. */
+static void row_end(void)
+{
+    direct_failures = 0;
+    direct_owed = 0;
+}
+
 /** End the row of direct reclaims without progress when the free count is
- * back at the min watermark, so that a shortage does not inherit an
- * earlier one's failures and their first tick. From the tick. */
+ * back (`short_over`), or has stood at the min watermark or above for
+ * OOM_STALL_TICKS, so that a shortage does not inherit an earlier one's
+ * failures and their first tick. From the tick. */
 static void short_note(size_t free)
 {
-    if (free >= wmark_min) {
-        direct_failures = 0;
+    static uint32_t ticks;
+
+    if (free < wmark_min) {
+        ticks = 0;
+    } else if (short_over(free) || ++ticks >= OOM_STALL_TICKS) {
+        ticks = 0;
+        row_end();
     }
 }
 
@@ -1860,18 +1907,40 @@ static void balance_kill(int reason)
 }
 
 /**
+ * Whether a direct reclaim that gave `got` frames made progress, when the
+ * working set read back `churn` pages since the last one: `got` is more than
+ * those and what the row's earlier reclaims left owed, which it makes less
+ * otherwise. Each reclaim judged alone, a thrash that takes one file page and
+ * reads one back showed progress whenever a reclaim ran twice between two
+ * reads. What is owed stays under RECLAIM_BATCH, so that a whole batch with
+ * nothing read back is progress whatever came before it. Under the big lock.
+ */
+static int direct_progress(uint32_t got, uint64_t churn)
+{
+    uint64_t owed = direct_owed + churn;
+
+    if (got > owed) {
+        return 1;
+    }
+    owed -= got;
+    direct_owed = owed < RECLAIM_BATCH ? (uint32_t)owed : RECLAIM_BATCH - 1u;
+    return 0;
+}
+
+/**
  * Reclaim RECLAIM_BATCH frames for a process that needs memory, as Linux's
  * direct reclaim asks for SWAP_CLUSTER_MAX, and say whether to choose a victim.
  * A reclaim makes progress when it gave back more frames than the working set
- * read back since the last direct reclaim (`reclaim_churn`), as kswapd's turn
- * is judged: Linux's did_some_progress counts any frame, but reclaim that only
+ * read back since the last direct reclaim (`reclaim_churn`) and the row still
+ * owes (`direct_progress`), as kswapd's turn is judged by its own: Linux's
+ * did_some_progress counts any frame, but reclaim that only
  * churns the working set keeps no program running, and Linux's MGLRU ends it
  * with the OOM killer when the working set of lru_gen_min_ttl cannot be kept.
  * With swap full, case 3's guest freed file pages that came straight back,
  * 71,566 in three rounds, and answered no SSH probe for up to 24 s before each
  * runaway's kill. One without waits a tick for kswapd. After RECLAIM_RETRIES
  * reclaims in a row without progress, by any process, over at least
- * OOM_STALL_TICKS, with the count still below the min watermark, it returns 1,
+ * OOM_STALL_TICKS, with the count below the min watermark, it returns 1,
  * as Linux's should_reclaim_retry gives up after MAX_RECLAIM_RETRIES loops
  * without progress and the allocator calls the OOM killer. A short burst, which
  * reclaim keeps up with, never does. Past DIRECT_MOST reclaimers the caller
@@ -1895,7 +1964,7 @@ static int direct_reclaim(void)
 {
     uint32_t got;
     uint64_t churn;
-    int taken = !bkl_held();
+    int taken = !bkl_held(), progress, tiny;
 
     if (taken) {
         bkl_enter();
@@ -1911,15 +1980,17 @@ static int direct_reclaim(void)
     got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
     direct_active--;
     churn = reclaim_churn(&direct_refaults);
+    progress = direct_progress(got, churn);
+    tiny = reclaim_tiny();
     if (taken) {
         bkl_exit();
     }
-    if (got > churn || frame_free_count() >= wmark_min) {
-        direct_failures = 0;
+    if (progress || short_over(frame_free_count())) {
+        row_end();
         return 0;
     }
     if (frame_free_count() + reclaimable_frames() < wmark_min) {
-        direct_failures = 0;
+        row_end();
         return 1;
     }
     if (direct_failures++ == 0) {
@@ -1927,10 +1998,10 @@ static int direct_reclaim(void)
     }
     reclaim_throttle(THROTTLE_TICKS, 0);
     if (direct_failures < RECLAIM_RETRIES || tick_count() - stall_since < OOM_STALL_TICKS ||
-        frame_free_count() >= wmark_min || (kswapd && kswapd_failures == 0)) {
+        short_over(frame_free_count()) || (kswapd && kswapd_failures == 0 && !tiny)) {
         return 0;
     }
-    direct_failures = 0;
+    row_end();
     return 1;
 }
 
