@@ -1368,6 +1368,13 @@ int filecache_keeps(const struct fd_entry *e)
     return 0;
 }
 
+/** The cache keeps no type's files. */
+int filecache_keeps_type(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /** Nothing is cached to forget. */
 void filecache_forget_ino(const struct vfs_mount *mnt, uint64_t ino)
 {

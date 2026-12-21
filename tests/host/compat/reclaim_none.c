@@ -52,6 +52,24 @@ __attribute__((weak)) int filecache_holds(const struct vfs_mount *mnt, uint64_t 
     return 0;
 }
 
+/** No eviction is remembered, so none is recent. */
+int lru_refault_recent(uint32_t a, uint32_t b)
+{
+    (void)a;
+    (void)b;
+    return 0;
+}
+
+/** No entry maps the frame. */
+int rmap_unmap(uintptr_t phys, int *freed)
+{
+    (void)phys;
+    if (freed) {
+        *freed = 0;
+    }
+    return RMAP_UNMAPPED;
+}
+
 /** No entry maps the frame. */
 __attribute__((weak)) int rmap_unmap_as(uintptr_t phys,
                                         int (*take)(struct mm *mm, uintptr_t va, uintptr_t phys,
