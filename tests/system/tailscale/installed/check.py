@@ -2,7 +2,7 @@
 """OpenSSH and ordinary sockets on an installed Rach2 tailnet node.
 
 Usage: python3 -I check.py --prepare DIR
-       python3 -I check.py [--patient] DIR relay | direct | gnu
+       python3 -I check.py [--patient] DIR relay | direct | gnu | network-trial
 
 The first form has Nix build the generation of default.nix and makes in DIR
 the installed disk that the cases relay and direct start from, unless DIR has
@@ -269,6 +269,52 @@ def check(machine, work):
     machine.off()
 
 
+def check_network_trial(machine, work):
+    """The network check holds a failed candidate back and keeps a good one."""
+    machine.start()
+    machine.metal()
+    machine.type(f"bootctl fallback && bootctl env saved_entry fallback && "
+                 f"bootctl image {generations.SPEC}:{generations.IMAGE} && "
+                 "bootctl trial candidate && reboot")
+    require(machine.up() == "installed", "the old system did not start")
+    machine.login()
+    machine.checked()
+    machine.do("rach2-bootctl commit")
+    machine.put("/var/lib/tailscale/test-ca.pem", (work / "ca.pem").read_bytes())
+    machine.put("/run/authkey", (work / "authkey").read_bytes())
+    machine.do("systemctl restart tailscaled")
+    machine.do("tailscale up --login-server=https://10.0.2.100 --auth-key=file:/run/authkey "
+               "--hostname=installed; result=$?; rm -f /run/authkey; (exit \"$result\")")
+    ping = "tailscale ping --c=5 --until-direct=false allowed.tailnet.test"
+    machine.do(ping)
+    state = "/var/lib/rach2-network-trial"
+    machine.do(f"install -d -m 700 {state}; printf '10.0.2.2 allowed.tailnet.test\\n' > {state}/peers; "
+               f"touch {state}/disable")
+    publish = "rach2-generation publish " + machine.gens["networkTrial"]
+    machine.do(publish)
+    machine.reboot()
+    require(machine.up() == "networkTrial", "the broken trial did not start")
+    machine.expect("rach2-health: extra_network: NetworkManager is not active")
+    machine.expect("rach2-health: nobody is signed in; restarting")
+    require(machine.up() == "installed", "the failed trial did not fall back")
+    machine.login()
+    said = machine.checked()
+    require("failed " + machine.gens["networkTrial"] in said, said)
+    machine.status(running="installed", candidate="none")
+    machine.do(ping)
+    print("network-trial: failed candidate fell back with its network", flush=True)
+    machine.do(f"rm {state}/disable; " + publish)
+    machine.reboot()
+    require(machine.up() == "networkTrial", "the repaired trial did not start")
+    machine.expect("rach2-health: extra_network: ok")
+    machine.login()
+    machine.checked()
+    machine.status(running="networkTrial", candidate="none", fallback="installed")
+    machine.do(ping)
+    print("network-trial: both peers answered and the candidate was adopted", flush=True)
+    machine.off()
+
+
 def check_gnu(machine, work):
     """Exercise the GNU service switch and its lease scripts on the GNU root."""
     machine.start()
@@ -312,11 +358,14 @@ def prepare(top):
     top.mkdir(parents=True, exist_ok=True)
     link = top / "generation"
     subprocess.run(["nix-build", HERE, "-o", link], check=True)
-    made = {"generations": {"installed": str(link.resolve())}}
+    candidate = top / "networkTrial"
+    subprocess.run(["nix-build", HERE, "--arg", "networkTrial", "true", "-o", candidate], check=True)
+    made = {"generations": {"installed": str(link.resolve()),
+                            "networkTrial": str(candidate.resolve())}}
     if generations.prepared(top, made, ("installed",)):
         print("tailscale-installed: prepared: unchanged")
         return
-    generations.build_disk(str(top), made["generations"], "installed")
+    generations.build_disk(str(top), made["generations"], "installed", ("networkTrial",))
     generations.write_record(top, made)
     print(f"tailscale-installed: prepared: {top}")
 
@@ -356,10 +405,13 @@ def run_case(case, top, work):
             require(fixture.stdout.readline().strip() == "tailnet: ready", "tailnet did not start")
             machine = Machine(str(work), str(disk), gens, None)
             machine.ports = [int(port) for port in (work / "ports").read_text().split()]
-            machine.direct = case == "direct"
+            machine.direct = case in ("direct", "network-trial")
             machine.udp_port = udp_port
             machine.gnu = case == "gnu"
-            (check_gnu if machine.gnu else check)(machine, work)
+            if case == "network-trial":
+                check_network_trial(machine, work)
+            else:
+                (check_gnu if machine.gnu else check)(machine, work)
             return None
         except (generations.Failed, subprocess.CalledProcessError) as err:
             if machine:
@@ -379,8 +431,8 @@ def main(args):
     if len(args) == 2 and args[0] == "--prepare":
         prepare(Path(args[1]).resolve())
         return 0
-    if len(args) != 2 or args[1] not in ("relay", "direct", "gnu"):
-        print("usage: check.py --prepare DIR | [--patient] DIR relay | direct | gnu",
+    if len(args) != 2 or args[1] not in ("relay", "direct", "gnu", "network-trial"):
+        print("usage: check.py --prepare DIR | [--patient] DIR relay | direct | gnu | network-trial",
               file=sys.stderr)
         return 2
     work = Path(tempfile.mkdtemp(prefix="rach2-tailscale.", dir=os.environ.get("TMPDIR")))

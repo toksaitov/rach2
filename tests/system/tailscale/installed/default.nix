@@ -1,4 +1,5 @@
 # The installed console with Tailscale and a site DNS server on loopback.
+{ networkTrial ? false }:
 let
   test = { pkgs, ... }: {
     rach2.tailscale.enable = true;
@@ -18,5 +19,22 @@ let
   };
 in
 (import ../../../../nix/system {
-  modules = [ ../../../../nix/systemd/console.nix test ];
+  modules = [ ../../../../nix/systemd/console.nix test ] ++
+    (if networkTrial then [
+      ../../../../nix/activation/network-trial.nix
+      ({ lib, ... }: {
+        networking.networkmanager = {
+          enable = true;
+          unmanaged = [ "interface-name:tailscale0" "interface-name:lo" ];
+        };
+        networking.dhcpcd.enable = false;
+        networking.useDHCP = false;
+        # Leave NM's unit inactive for the deliberately broken trial.
+        systemd.services.NetworkManager.unitConfig.ConditionPathExists =
+          "!/var/lib/rach2-network-trial/disable";
+        systemd.services.rach2-health.serviceConfig.StandardOutput = "journal+console";
+        systemd.services.rach2-health.serviceConfig.StandardError = "journal+console";
+        rach2.health.timeout = lib.mkForce 120;
+      })
+    ] else []);
 }).toplevel

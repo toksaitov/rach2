@@ -80,6 +80,32 @@
       ],
       "timing": [],
       "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-tailscale.network-trial",
+      "behavior": "a candidate with NetworkManager is adopted only when both network peers answer",
+      "units": ["nix/activation/network-trial.nix", "nix/activation/default.nix", "tests/system/tailscale/installed/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-tailscale", "network-trial"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh", "ssh-keygen"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and its tailnet and removes its directory, with the overlay of the disk, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "a candidate with NetworkManager inactive reboots automatically into the old generation with its tailnet; the repaired candidate reaches the LAN and named tailnet peers, passes its health checks and is adopted", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "tailnet", "node": "tests/system/tailscale/tailnet", "per_architecture": false},
+        {"name": "generations", "node": "nix/tailscale/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/tailscale/installed.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
     }
   ]
 }
