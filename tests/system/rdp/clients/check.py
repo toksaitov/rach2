@@ -40,6 +40,12 @@ ROOT = HERE.parents[3]
 DRIVER = ROOT / "tests/system/installed-desktop/run.sh"
 USER = "rdptest"
 COPY = "chord 0x1d 0x2e"
+# What the listener and the programs it starts have said. journald files a line
+# under the unit of its writer's cgroup when it reads it, and rdp-login writes
+# from the session's scope, where its PAM session has put it, so its lines are
+# found by the identifier of the listener's output too.
+LISTENER = ("journalctl -b --no-pager -o cat _SYSTEMD_UNIT=rdpd.service + "
+            "SYSLOG_IDENTIFIER=rdpd-start")
 
 
 def spare_port():
@@ -205,7 +211,7 @@ class Guest:
 
     def log(self, line):
         """Require a line in the listener's journal and return the journal."""
-        journal = self.command("journalctl --sync; journalctl -b -u rdpd --no-pager -o cat")
+        journal = self.command(f"journalctl --sync; {LISTENER}")
         if line not in journal:
             print(journal, file=sys.stderr)
             raise RuntimeError(f"the journal did not say {line}")
@@ -860,7 +866,7 @@ def machine(top, name):
         except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
             print(getattr(why, "output", None) or "", file=sys.stderr)
             if guest.master is not None and guest.ssh:
-                print(guest.command("journalctl -b -u rdpd --no-pager -o cat; "
+                print(guest.command(f"{LISTENER}; "
                                     "journalctl -b --no-pager -o short-monotonic | tail -n 150"),
                       file=sys.stderr)
             else:
