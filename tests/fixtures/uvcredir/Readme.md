@@ -52,13 +52,13 @@ The usbredir protocol is from usbredir's `usbredirproto.h` and its protocol desc
 
 The server is the usbredir host's side, which usbredirhost plays for a real device. After the hellos, whose headers are 12 bytes, both sides use 16-byte headers, since both have 64-bit ids; QEMU's xHCI refuses a device whose host lacks 64-bit ids, 32-bit bulk lengths or endpoint packet sizes. It sends the interface and endpoint information and the connection, answers control packets with the descriptors and the class requests, and sends the endpoint information again after each change of configuration or alternate setting, before its status, so that QEMU knows the isochronous endpoint before the guest uses it.
 
-QEMU buffers isochronous IN packets per endpoint: it waits for 60 ms of them, 480 at a high-speed interval of 1, before handing the guest any, gives the guest an empty packet when it runs out, and drops packets when it holds more than 960. The server's pace matches the guest's consumption, one packet a microframe of QEMU's clock, so the buffer stays near its target; a server that ran ahead or a guest that stopped taking packets for 60 ms would lose packets and so frames.
+QEMU buffers isochronous IN packets per endpoint: it waits for 60 ms of them, 480 at a high-speed interval of 1, before handing the guest any, gives the guest an empty packet when it runs out, and when it holds more than 960 drops what arrives until it holds 480 again, telling the guest nothing. At debug level 4 its `usb-redir` device writes `bufpq overflow, dropping packets` to QEMU's standard error at each such drop. Its xHCI hands the guest at most one packet a microframe of QEMU's clock and does not make up a microframe in which the guest's ring was empty or its timer fired more than four microframes late. The server's pace is the host's clock, which QEMU's follows without `-icount`, so the buffer stays near its target while the guest keeps up; a server that ran ahead, or a guest and QEMU that fell 60 ms behind in all, lose packets and so frames.
 
 ## Limits
 
 * One format resolution each and one frame interval.
 * No status interrupt endpoint, still image capture or UVC 1.5 controls.
-* The isochronous pace is the host's clock; a guest under TCG that takes packets slower than real time loses frames.
+* The isochronous pace is the host's clock; a guest under TCG that takes packets slower than real time, as on a loaded host, loses frames, which the camera suite tells from its driver's by QEMU's report of each drop.
 
 ## Tests
 

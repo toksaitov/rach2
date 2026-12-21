@@ -15,15 +15,15 @@
       "steps": [
         {"step_id": "boot", "stage": "boot", "machine": "camera", "does": "boot the GNU root and install the camera probe over its command channel"},
         {"step_id": "attach", "stage": "execute", "machine": "camera", "does": "start uvcredir and attach the USB Video Class fixture through QMP"},
-        {"step_id": "capture", "stage": "execute", "machine": "camera", "does": "read YUYV and MJPEG as the desktop user and check frame counters, sequences and discards"},
+        {"step_id": "capture", "stage": "execute", "machine": "camera", "does": "read YUYV and MJPEG as the desktop user and check frame counters, sequences and discards against the packets QEMU's usb-redir reports dropped"},
         {"step_id": "session", "stage": "execute", "machine": "camera", "does": "start the desktop session and check the camera in the PipeWire graph"}
       ],
       "machines": [{"machine_id": "camera", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "camera-image", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 2, "memory_bytes": 4294967296, "firmware": "direct", "devices": [{"model": "qemu-xhci", "id": "xhci"}], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}],
       "services": [{"service_id": "uvcredir", "program": "python3", "ready": "uvcredir: listening", "does": "serve the emulated UVC camera and accept fault and unplug commands"}],
       "assertions": [
-        {"assertion_id": "usb-bad", "checks": "udev makes a by-id link and the marked frame accounts for the only gap and discard", "source": "scenario"},
-        {"assertion_id": "usb-yuyv", "checks": "all 120 YUYV frames and their V4L2 sequences are consecutive", "source": "scenario"},
-        {"assertion_id": "usb-mjpeg", "checks": "all 120 decoded MJPEG frames and their V4L2 sequences are consecutive", "source": "scenario"},
+        {"assertion_id": "usb-bad", "checks": "udev makes a by-id link and the marked frame accounts for the only gap and discard, or, where QEMU's usb-redir reported dropped packets, the frames are numbered as Linux numbers them across the loss and the marked frame is discarded", "source": "scenario"},
+        {"assertion_id": "usb-yuyv", "checks": "all 120 YUYV frames and their V4L2 sequences are consecutive with no discard, or, where QEMU's usb-redir reported dropped packets, numbered as Linux numbers them across the loss", "source": "scenario"},
+        {"assertion_id": "usb-mjpeg", "checks": "all 120 decoded MJPEG frames and their V4L2 sequences are consecutive with no discard, or, where QEMU's usb-redir reported dropped packets, numbered as Linux numbers them across the loss", "source": "scenario"},
         {"assertion_id": "alternate", "checks": "the same endpoint starts at alternate settings 3, 3 and 1, returning to zero each time", "source": "scenario"},
         {"assertion_id": "pipewire", "checks": "the capture node appears as a V4L2 video source on the desktop user's PipeWire graph", "source": "scenario"}
       ],

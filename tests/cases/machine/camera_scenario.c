@@ -12,11 +12,17 @@
 #define PROBE  "/tmp/rach2-camera.py"
 #define FRAMES "/tmp/frames.py"
 
+/* What QEMU's usb-redir, at debug level 4, writes to its standard error when
+ * it drops the isochronous packets that passed 120 ms in its queue, of
+ * which it tells the guest nothing. */
+#define DROPPED "usb-redir: bufpq overflow, dropping packets"
+
 struct camera {
     struct etude_case_service *server;
     int commands;  /* keeps the server's command pipe open */
     int directory; /* keeps a short name for the socket on Linux */
     uint64_t at;   /* server output already read */
+    uint64_t lost; /* QEMU's standard error read past its last DROPPED */
     char pipe[4096];
     char socket[4096];
 };
@@ -122,7 +128,8 @@ static void attach(struct net_boot *b, struct camera *cam, int bad)
              json);
     qmp(b, "chardev-add", args);
     qmp(b, "device_add",
-        "{\"driver\":\"usb-redir\",\"id\":\"camera\",\"chardev\":\"camera\",\"bus\":\"xhci.0\"}");
+        "{\"driver\":\"usb-redir\",\"id\":\"camera\",\"chardev\":\"camera\",\"bus\":\"xhci.0\","
+        "\"debug\":4}");
     event(u, cam, "uvcredir: plugged");
 }
 
@@ -143,19 +150,55 @@ static void cleanup(struct camera *cam)
         unlink(cam->socket);
 }
 
-/** Run one guest probe as uid 1001 and record its output. */
-static void check(struct net_boot *b, const char *row)
+/**
+ * Read QEMU's standard error past each report of dropped packets: 1 when
+ * there was one since the last call, 0 when there was none, and -1 when
+ * there was none in what the library kept of it.
+ */
+static int dropped(struct net_boot *b, struct camera *cam)
+{
+    enum etude_status st;
+    uint64_t at;
+    int seen = 0;
+
+    while ((st = etude_qemu_error_find(b->m, DROPPED, cam->lost, &at)) == ETUDE_OK) {
+        cam->lost = at;
+        seen = 1;
+    }
+    return seen ? 1 : st == ETUDE_LOST ? -1 : 0;
+}
+
+/**
+ * Run one guest probe as uid 1001 and record its output. With `cam`, the
+ * probe captures from the USB camera, and a capture it judges lossy, as
+ * frames lost before the driver, passes only when QEMU dropped packets
+ * while it ran.
+ */
+static void check(struct net_boot *b, struct camera *cam, const char *row)
 {
     char line[128], token[80];
     const char *argv[] = {"/bin/su", "-s", "/bin/sh", "desktop", "-c", line, NULL};
+    const char *note = "";
     struct net_run r;
 
     snprintf(line, sizeof(line), "exec /usr/bin/python3 -B " PROBE " %s", row);
     snprintf(token, sizeof(token), "camera: result: %s\n", row);
+    if (cam != NULL)
+        dropped(b, cam);
     net_guest(b->u, b->m, argv, NULL, NULL, row, &r);
     if (net_ok(b->u) && (!net_exited0(&r) || strstr(r.out, token) == NULL))
         net_fail(b->u, "the %s probe did not pass; see %s and %s.err", row, row, row);
-    net_assert(b->u, row, 1, "the %s probe passed", row);
+    if (net_ok(b->u) && cam != NULL && strstr(r.out, "camera: capture: lossy: ") != NULL) {
+        int drops = dropped(b, cam);
+
+        if (drops < 0)
+            net_fail(b->u, "the %s probe lost frames past what was kept of QEMU's errors; see %s",
+                     row, row);
+        else if (drops == 0)
+            net_fail(b->u, "the %s probe lost frames and QEMU dropped no packet; see %s", row, row);
+        note = ", across packets QEMU dropped";
+    }
+    net_assert(b->u, row, 1, "the %s probe passed%s", row, note);
     net_run_free(&r);
 }
 
@@ -169,14 +212,14 @@ static void capture(struct net_boot *b, struct camera *cam)
 
     if (net_step(u, "capture") != ETUDE_OK)
         return;
-    check(b, "usb-bad");
+    check(b, cam, "usb-bad");
     event(u, cam, "uvcredir: alternate setting: 3");
     event(u, cam, "uvcredir: bad frame: 10");
     event(u, cam, "uvcredir: alternate setting: 0");
-    check(b, "usb-yuyv");
+    check(b, cam, "usb-yuyv");
     event(u, cam, "uvcredir: alternate setting: 3");
     event(u, cam, "uvcredir: alternate setting: 0");
-    check(b, "usb-mjpeg");
+    check(b, cam, "usb-mjpeg");
     event(u, cam, "uvcredir: alternate setting: 1");
     event(u, cam, "uvcredir: alternate setting: 0");
     net_assert(u, "alternate", net_ok(u), "the isochronous endpoint changed settings");
@@ -186,7 +229,7 @@ static void capture(struct net_boot *b, struct camera *cam)
     if (net_ok(u) && !net_exited0(&r))
         net_fail(u, "could not start the desktop session");
     net_run_free(&r);
-    check(b, "pipewire");
+    check(b, NULL, "pipewire");
 }
 
 /**
@@ -231,7 +274,7 @@ int etude_scenario(struct etude_case *c)
 {
     struct net_case u;
     struct net_boot b;
-    struct camera cam = {NULL, -1, -1, 0, "", ""};
+    struct camera cam = {NULL, -1, -1, 0, 0, "", ""};
     const char *id = etude_case_id(c);
     int usb = strcmp(id, "machine.camera.usb") == 0;
 
@@ -239,7 +282,7 @@ int etude_scenario(struct etude_case *c)
     boot(&u, &b);
     if (strcmp(id, "machine.camera.vtest") == 0) {
         if (net_step(&u, "capture") == ETUDE_OK)
-            check(&b, "vtest");
+            check(&b, NULL, "vtest");
     } else {
         if (net_step(&u, "attach") == ETUDE_OK)
             attach(&b, &cam, usb);

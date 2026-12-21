@@ -9,6 +9,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
 import select
 import struct
 import subprocess
@@ -90,9 +91,73 @@ def discards(parent):
     return int((parent / "uvc_discarded").read_text())
 
 
-def capture(name, mode, count, kind, bad=None):
-    """Capture through v4l2-ctl and check each dequeued buffer and frame."""
+def sizes(log):
+    """Return the bytes used of each `cap dqbuf:` line of v4l2-ctl's LOG."""
+    with open(log, errors="replace") as f:
+        text = f.read()
+    return [int(m.group(1)) for m in re.finditer(r"cap dqbuf:.*?bytesused:\s*(\d+)", text)]
+
+
+def exact(seq, values, bad):
+    """Return why a capture is not exact, or None when it is.
+
+    A capture is exact when every frame's counter decodes and rises with its
+    V4L2 sequence, step for step, by one, or by two over the gap of the
+    marked frame BAD and no other.
+    """
+    if None in values:
+        return "frame %d carries no counter" % values.index(None)
+    gaps = []
+    for i in range(1, len(seq)):
+        delta = (seq[i] - seq[i - 1]) & 0xffffffff
+        step = (values[i] - values[i - 1]) & 0xffffffff
+        if delta != step or delta not in (1, 2):
+            return "counter or sequence jumps at frame %d: %d, %d" % (i, step, delta)
+        if delta == 2:
+            gaps.append((values[i - 1] + 1) & 0xffffffff)
+    if gaps != ([] if bad is None else [bad]):
+        return "unexpected missing frames: %s" % gaps
+    return None
+
+
+def lossy(seq, values, bad):
+    """Require that a capture is what the driver makes of packets lost before it.
+
+    QEMU's usb-redir drops isochronous packets without telling the guest
+    when its queue of them passes 120 ms. A frame cut short by the loss is
+    discarded, or, compressed, delivered short as Linux delivers it, and the
+    sequence advances at each change of the payloads' FID bit that arrives,
+    as Linux's does, so that frames lost whole may leave a smaller gap than
+    their counters do. Since the camera's FID changes with each frame, the
+    gap between two frames whose counters decode is still at least one, at
+    most the counters' step, and of the step's parity. The marked frame BAD
+    carries the error bit and is never delivered. A frame may lack its
+    counter when the loss cut into its first rows.
+    """
+    require(all(b > a for a, b in zip(seq, seq[1:])), "V4L2 sequences do not rise")
+    known = [(s, v) for s, v in zip(seq, values) if v is not None]
+    require(len(known) >= 2, "fewer than two frames carry a counter")
+    for (s0, v0), (s1, v1) in zip(known, known[1:]):
+        delta, step = s1 - s0, v1 - v0
+        require(1 <= delta <= step and (step - delta) % 2 == 0,
+                "counter %d to %d, sequence %d to %d: not a loss before the driver"
+                % (v0, v1, s0, s1))
+    require(bad is None or bad not in values, "the marked frame %s was delivered" % bad)
+    return known
+
+
+def capture(name, mode, count, kind, bad=None, parent=None):
+    """Capture through v4l2-ctl and judge each dequeued buffer and frame.
+
+    With PARENT, the USB interface, the capture also judges the driver's
+    discard count, which the marked frame BAD raises by one and nothing
+    else may raise. Returns None for an exact capture, and the reason it is
+    not exact for one that lossy() passes; a vtest capture must be exact.
+    """
     import frames
+
+    before = None if parent is None else discards(parent)
+    want = 0 if bad is None else 1
 
     width, height, fourcc = mode
     fmt = "width=%d,height=%d,pixelformat=%s" % (width, height, fourcc.decode())
@@ -119,22 +184,33 @@ def capture(name, mode, count, kind, bad=None):
         elif fourcc == b"YUYV":
             values, _ = frames.counters("yuyv", [width, height, raw])
         else:
-            values, _ = frames.counters("mjpeg", [raw])
-        require(len(values) == count and None not in values, "missing or undecodable frames")
+            # Each buffer's own size, since a short frame has no JPEG end.
+            data, lengths = raw.read_bytes(), sizes(log)
+            require(len(lengths) == count and sum(lengths) == len(data),
+                    "the MJPEG frames' sizes do not add up to the file")
+            offsets = [sum(lengths[:i]) for i in range(count)]
+            values = [frames.decode_jpeg(data[o:o + n]) for o, n in zip(offsets, lengths)]
+        require(len(values) == count, "expected %d frames in the file" % count)
     seq = [number for number, _ in buffers]
     if kind == "vtest":
         require(values == seq, "vtest picture counters differ from their V4L2 sequences")
-    gaps = []
-    for i in range(1, count):
-        delta = (seq[i] - seq[i - 1]) & 0xffffffff
-        step = (values[i] - values[i - 1]) & 0xffffffff
-        require(delta == step and delta in (1, 2),
-                "counter or sequence jumps at frame %d: %d, %d" % (i, step, delta))
-        if delta == 2:
-            gaps.append((values[i - 1] + 1) & 0xffffffff)
-    require(gaps == ([] if bad is None else [bad]), "unexpected missing frames: %s" % gaps)
-    print("camera: capture: counters %d-%d, sequence %d-%d, gaps %s"
-          % (values[0], values[-1], seq[0], seq[-1], gaps), flush=True)
+    why = exact(seq, values, bad)
+    after = None if parent is None else discards(parent)
+    if why is None and after is not None and after != before + want:
+        why = "USB discard count went from %d to %d" % (before, after)
+    if why is None:
+        print("camera: capture: counters %d-%d, sequence %d-%d, gaps %s"
+              % (values[0], values[-1], seq[0], seq[-1], [] if bad is None else [bad]),
+              flush=True)
+        return None
+    require(kind == "usb", why)
+    known = lossy(seq, values, bad)
+    require(after is None or after >= before + want,
+            "USB discard count went from %s to %s" % (before, after))
+    print("camera: capture: lossy: %s; counters %d-%d, sequence %d-%d, %d frames without"
+          " a counter" % (why, known[0][1], known[-1][1], seq[0], seq[-1],
+                          values.count(None)), flush=True)
+    return why
 
 
 def pipewire(name):
@@ -292,12 +368,10 @@ def main(row):
     if row == "usb-bad":
         udev(name)
         require(discards(parent) == 0, "initial USB discard count is nonzero")
-        capture(name, YUYV, 30, kind, bad=10)
-        require(discards(parent) == 1, "USB discard count is not one")
+        capture(name, YUYV, 30, kind, bad=10, parent=parent)
     elif row in ("usb-yuyv", "usb-mjpeg"):
-        before = discards(parent)
-        capture(name, YUYV if row == "usb-yuyv" else MJPEG, 120, kind)
-        require(before == discards(parent) == 1, "USB discard count changed")
+        require(discards(parent) >= 1, "USB discard count was reset")
+        capture(name, YUYV if row == "usb-yuyv" else MJPEG, 120, kind, parent=parent)
     elif row == "pipewire":
         pipewire(name)
     elif row == "vtest":
