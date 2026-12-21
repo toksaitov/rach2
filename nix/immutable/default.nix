@@ -88,6 +88,12 @@ in
     (lib.mkIf config.rach2.rdp.enable {
       rach2.root.keep.directories = [ "/var/lib/rdp" ];
     })
+    (lib.mkIf config.networking.networkmanager.enable {
+      rach2.root.keep.directories = [
+        "/etc/NetworkManager/system-connections"
+        "/var/lib/NetworkManager" # leases, the secret key, Wi-Fi's switch
+      ];
+    })
     (lib.mkIf config.virtualisation.containerd.enable {
       rach2.root.keep.directories = [ "/var/lib/containerd" ];
     })
