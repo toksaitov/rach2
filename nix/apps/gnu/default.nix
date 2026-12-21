@@ -9,7 +9,7 @@
   ...
 }:
 let
-  # The GNU root's partition, as nix/wifi names it.
+  # The GNU root's partition, the third of the first disk, by the kernel's name.
   partition = "/dev/disk0p3";
   root = "/run/rach2-gnu";
 
@@ -42,12 +42,11 @@ in
       '';
 
     # The kernel refuses a second mount of a partition, so a mount of it
-    # that another unit made first, as rach2-wifi does, is bound here.
+    # that root or another unit made first is bound here.
     # A partition that holds no GNU root is left alone.
     systemd.services.rach2-gnu = {
       description = "The GNU root, read only, for its programs";
       wantedBy = [ "multi-user.target" ];
-      before = [ "rach2-wifi.service" ];
       unitConfig.ConditionPathExists = partition;
       path = [
         pkgs.coreutils

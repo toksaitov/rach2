@@ -40,7 +40,6 @@ let
       ../../man/man1/rach2-game.1
       ../../man/man1/rach2-language.1
       ../../man/man1/rach2-profile.1
-      ../../man/man1/rach2-wifi.1
       ../../man/man1/rider.1
       ../../man/man1/slack.1
       ../../man/man1/supertuxkart.1
@@ -49,7 +48,6 @@ let
       ../../man/man1/unityhub.1
       ../../man/man1/vkcube.1
       ../../man/man1/vlc.1
-      ../../man/man1/wifi.1
       ../../man/man1/with-java25.1
       ../../man/man1/with-java8.1
       ../../man/man1/zoom.1

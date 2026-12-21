@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 21, 2026
 .Dt RACH2-WIFI 1
 .Os
 .Sh NAME
@@ -34,17 +34,14 @@ It asks root's helper of the desktop on the system bus, under the name
 which runs
 .Xr wifi 1
 as root for the account at the screen and refuses every other caller.
-On the GNU root the helper is
+The helper is
 .Pa /usr/libexec/rach2-desktop-helper ,
 which serves root, the login window and the account logged in at the
 screen.
-On the installed NixOS system it is
-.Nm rach2-wifi-helper ,
-which the bus starts at the first call, and which serves root and the
-account whose session is the active one on seat0, the machine's own
-screen and keyboard.
-A session over SSH or the remote desktop has no seat, and its call is
-refused.
+.Pp
+The window is the GNU root's.
+The installed NixOS system has NetworkManager's applet in the panel's
+tray in its place, and its connection editor in the Settings Manager.
 .Pp
 A new enterprise network is joined once from a terminal as root, with
 .Ql wifi connect ,
