@@ -5020,6 +5020,28 @@ static uintptr_t swap_next_of(struct mm *mm, uintptr_t va, int area)
     return 0;
 }
 
+/** Read back the page of `mm` at `va` as a forced read (`vm_resolve_forced`)
+ * while its entry names a slot of the swap area `area`. The read lets the
+ * regions' lock go, and the page may be unmapped, reaped or read back
+ * meanwhile, which leaves nothing to do, as Linux's unuse_pte passes over
+ * an entry that changed: a resolution of what is there now would back a new
+ * page or grow a stack. 1 when the page is in or the entry names the area
+ * no more, and 0 when it could not be read back (`paging_swap_unuse`). */
+static int swap_unuse_page(struct mm *mm, uintptr_t va, int area)
+{
+    int rc = -1, balanced = 0;
+
+    while (rc < 0 && !access_lost()) {
+        const pte_t *e = user_pte(mm->dir, va);
+
+        if (!e || !PTE_IS_SWAP(*e) || SWAP_AREA_OF(swap_slot_of(*e)) != area) {
+            return 1;
+        }
+        rc = vm_resolve_once(mm, va, 0, (uintptr_t)RLIM_INFINITY, &balanced, 1);
+    }
+    return rc < 0 ? 0 : rc;
+}
+
 int paging_swap_unuse(struct mm *mm, int area)
 {
     uintptr_t va = 0;
@@ -5032,8 +5054,14 @@ int paging_swap_unuse(struct mm *mm, int area)
             current_proc->frame_refused = 0;
             current_proc->bus_fault = 0;
         }
-        if (!vm_resolve_forced(mm, va)) {
-            rc = current_proc && current_proc->frame_refused ? -ENOMEM : -EIO;
+        if (!swap_unuse_page(mm, va, area)) {
+            if (current_proc && current_proc->frame_refused) {
+                rc = -ENOMEM;
+            } else if (current_proc && current_proc->bus_fault) {
+                rc = -EIO;
+            } else {
+                va += PAGE_SIZE;
+            }
         } else if (++pages % UNUSE_BATCH == 0) {
             bkl_mem_break(); /* the walk keeps only `va` */
         }

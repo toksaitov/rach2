@@ -1192,9 +1192,12 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
 /**
  * Bring back every page of `mm` whose entry names a slot of the swap area
  * `area`, as forced reads (`paging_access`), for swapoff: 0, -ENOMEM when no
- * frame could be had, or -EIO when a read failed. Takes the regions' lock
- * to read, and lets the big lock go after every 16 pages read back and
- * every 16 leaf tables searched (`bkl_mem_break`); sleeps.
+ * frame could be had, or -EIO when a read failed. A page unmapped, reaped or
+ * read back while a read let the regions' lock go needs nothing more, and
+ * one that could not be read back for another reason is passed over for
+ * swapoff's next pass. Takes the regions' lock to read, and lets the big
+ * lock go after every 16 pages read back and every 16 leaf tables searched
+ * (`bkl_mem_break`); sleeps.
  */
 int paging_swap_unuse(struct mm *mm, int area);
 
