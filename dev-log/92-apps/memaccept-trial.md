@@ -147,3 +147,28 @@ Cases 3 to 5 ran again on 20 December, on #6657's swap writer and #6660's swapof
 * `bkl/long`: the writeback thread had no hold of 16 ms or more. The longest of any thread over the run was 19301 us, by memload; no reading of the drain held more than 12 of its 32 records. `mem_lock`'s `bkl_hold_max_us`, kept since the boot, read 1113687 us at the end.
 
 The run's records are in /var/tmp/6628-v/cases345 on the testing host, readable by every team account, without the run's password and rdpd's credentials. Case 3 runs again once #6663's fix has merged, with a new go. Case 1 passes only on a root with the fonts link.
+
+## Cases 3 to 5 with queued commands
+
+Cases 3 to 5 ran again on 22 December, on #6663's queued AHCI commands. All three passed, the next boot too. Case 3 passed for the first time: the machine answered every SSH probe through all three rounds. Case 1 did not run: it waits for the release's install, as the manager's go says.
+
+**The run.** The boot was the milestone head c9599e4e8 with 2216e7781 and 640c5cd89, which change no kernel code (kernel SHA-256 57d48b8e1a6572fc1d630324110680026e73384ab07475c2582d96c71b338f5f), once from the candidate slot on the installed system, now 1687f4b54 with the kernel 63649415b5b3 in both slots.
+* QEMU first: the kernel booted os-real's image and ran case 5, and booted the NixOS desktop-check disk through `rach2.rootimage=` on /dev/loop0 with every unit started.
+* The installed line carries `rach2.noncq`, which turns queued commands off. The trial's line left it out (640c5cd89), and the trial boot logged `ahci: port 0: NCQ, 8 commands at once`. #6703's trial of queued commands had passed on this machine on 21 December.
+* The owner's word of 22 December: stop if the owner connects anew or the console takes input. Each case now also reads the machine's keyboards and pointers and stops on their first event (2216e7781). In QEMU the readers stayed quiet with no input and caught one key sent through QMP; on the LENOVO the four readers blocked with no event and no error.
+* Swap was the partition labelled `swap`, 16777212 kB at priority 10, which the installed system now turns on at boot, and the other settings as above, each read back; rdpd is now at -1000 by itself.
+* `trial.sh run -c 3,4,5 -s 6` ran detached from the testing host over Tailscale from 00:55:47 to 01:07:30 (UTC+6). The boot back to the release took 37 s, both slots then read 63649415b5b3 with `rach2.noncq` back on the line, and the lock was freed at 01:11.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | pgsteal kswapd, direct | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped | OOM kills | 20 December | Debian |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 3 exhaust | PASS | 348 s | 252.7 s, 234.1 s | 384, 5575233 | 5227701, 2398065 | 0.83 s | 176, 0, 2.52 s | 6, 0 | 3 | FAIL, 764 s | PASS in 182 s |
+| 4 data | PASS | 263 s | 84.9 s, 78.2 s | 1015078, 1766522 | 2084989, 475658 | 0.58 s | 131, 0, 3.51 s | 5, 0 | none | PASS, 384 s | PASS in 91 s |
+| 5 lock | PASS | - | - | - | - | 0.21 s | 3, 0, 0.19 s | 1, 0 | - | PASS | FAIL by design |
+| 4, the next boot | PASS | - | - | - | - | - | - | - | - | PASS | e2fsck 0 |
+
+* Case 3 killed the runaway alone in each round, every time by the swap rule at 29440 MiB, with 14845156, 14831768 and 14882704 kB swapped and 14785 to 14803 of 16383 MiB of swap used: 114.3, 115.0 and 111.9 s into the round, against 224.7 to 283.6 s on 20 December. sshd, rdpd, journald and tailscaled lived. The kernel's log of the case has no refusal at the reserve and no fault of the disk, where 20 December's had 1100 and 486 refusals.
+* Case 4 passed: 5075 MiB in five kinds, 1299200 pages checked three times with 0 bad. Its swapoff left no area, no zswap page and SwapTotal 0, and the area came on again. The next boot, on the release's kernel, found /data valid at the mount.
+* Case 5 passed: reclaim's longest hold 1238 us at `lru`, swap's 11946 us at `writer`. `mem_lock`'s `bkl_hold_max_us`, kept since the boot, read 680977 us at the end.
+* `bkl/long`: the writeback thread had no hold of 16 ms or more. The longest of any thread over the run was 19365 us, by memload.
+
+The run's records are in /var/tmp/6628-v/ncq-20261222 on the testing host, readable by every team account, without the run's password and rdpd's credentials. Of the list's acceptance, case 1 alone is left, for the installed root with the fonts link.
