@@ -313,12 +313,11 @@ row_git() {
 
 # coreutils: its version, a pipeline, a digest, dates in the zones of the
 # database, and the boot time `who -b` takes from init's record in utmp. The
-# record, the first of utmp, is the second the kernel started: the clock the
-# kernel read at boot, as its log gives it, less the uptime it read it at.
-# The btime of /proc/stat is not the reference, since each step ntpd makes
-# moves it.
+# record, the first of utmp, has the initial btime of /proc/stat, which the
+# kernel logs at boot. Subtracting the log's uptime from the RTC reading
+# loses the fractions of the seconds, and ntpd's steps move /proc/stat's btime.
 row_coreutils() {
-    local record rtc
+    local record epoch
     has "the version" "$(cat --version | head -n 1)" "(GNU coreutils) 9.12"
     same "seq, sort and head" "$(seq 1 10 | sort -rn | head -n 1)" "10"
     same "sha256sum" "$(printf abc | sha256sum)" "$ABC  -"
@@ -329,18 +328,18 @@ row_coreutils() {
     record=$(od -An -t u4 -j 340 -N 4 /var/run/utmp | tr -d ' ')
     same "who -b" "$(LC_ALL=C who -b | sed 's/^ *system boot *//')" \
         "$(LC_ALL=C date -d @"$record" '+%b %e %H:%M')"
-    rtc=$(dmesg | sed -n 's/^[^[]*\[ *\([0-9]*\)\.[0-9]*\] rtc: \(.*\) UTC$/\2|\1/p' | head -n 1)
+    epoch=$(dmesg | sed -n 's/^[^[]*\[ *[0-9]*\.[0-9]*\] rtc: boot epoch: \([0-9][0-9]*\)$/\1/p' | head -n 1)
     # A machine that has run long may have evicted its boot records from
     # the ring, and with them the reference.
-    if [ -z "$rtc" ] && [ -n "$NATIVE" ] &&
+    if [ -z "$epoch" ] && [ -n "$NATIVE" ] &&
         ! dmesg | head -n 1 | grep -q '^[^[]*\[ *0\.'; then
         return
     fi
-    if [ -z "$rtc" ]; then
-        fail "the kernel's log has no reading of the clock"
+    if [ -z "$epoch" ]; then
+        fail "the kernel's log has no boot epoch"
         return
     fi
-    same "the boot record's second" "$record" "$(($(date -u -d "${rtc%|*}" +%s) - ${rtc#*|}))"
+    same "the boot record's second" "$record" "$epoch"
 }
 
 # bash with the answers its configure could not find in a cross build:

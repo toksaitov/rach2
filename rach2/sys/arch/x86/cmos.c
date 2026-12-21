@@ -305,8 +305,8 @@ static void rtc_two(char *out, int32_t value)
     out[1] = (char)('0' + value % 10);
 }
 
-/** Log the time the boot anchored real time to, `*when`, as
- * `rtc: 2026-10-15 12:00:00 UTC`. */
+/** Log the time read at boot, `*when`, and the initial boot epoch that
+ * /proc/stat reports as btime before any setting of the clock. */
 static void rtc_log_time(const rtc_time_t *when)
 {
     char text[20];
@@ -325,6 +325,7 @@ static void rtc_log_time(const rtc_time_t *when)
     rtc_two(text + 17, when->second);
     text[19] = '\0';
     klog(KLOG_INFO, "rtc", "%s UTC", text);
+    klog(KLOG_INFO, "rtc", "boot epoch: %u", (uint32_t)rtc_boot_epoch());
 }
 
 /**
