@@ -645,6 +645,8 @@ static long sock(const fd_entry_t *e, unsigned int fd, unsigned int cmd, unsigne
     case SIOCADDRT:
     case SIOCDELRT:
         return route(e, fd, cmd, arg);
+    case 0x8946u: /* SIOCETHTOOL */
+        return ethtool(fd, arg);
     case SIOCSIFADDR:
     case SIOCDIFADDR:
         if (e->type == FD_TYPE_SOCKET && e->sock && e->sock->family == AF_INET6) {
@@ -699,8 +701,6 @@ static long sock(const fd_entry_t *e, unsigned int fd, unsigned int cmd, unsigne
     case 0x8937u: /* SIOCSIFHWBROADCAST */
     case 0x8942u: /* SIOCGIFTXQLEN */
     case 0x8943u: /* SIOCSIFTXQLEN */
-    case 0x8946u: /* SIOCETHTOOL */
-        return ethtool(fd, arg);
     case 0x8947u: /* SIOCGMIIPHY */
     case 0x8948u: /* SIOCGMIIREG */
     case 0x8949u: /* SIOCSMIIREG */
