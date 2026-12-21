@@ -448,8 +448,10 @@ A map whose binding or fence is taken away faults again on its next
 touch; one that finds no room or no fence yet, or whose wait a signal
 ends, returns to the program, which handles the signal and touches the
 page again, as on Linux.
-An allocation of an object's pages that finds no memory fails with
-.Er ENOMEM .
+An allocation of an object's pages that finds no memory, once the
+purgeable objects are purged and reclaim has run, fails with
+.Er ENOMEM
+and ends no process.
 .Pp
 The core's PRIME calls export an object as a dma-buf, which
 .Dv DMA_BUF_IOCTL_SYNC
