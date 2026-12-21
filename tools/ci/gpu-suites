@@ -1,12 +1,17 @@
-# gpu-suites: the suites of kvm-suites with a case whose guest draws on the
-# testing PC's GPU through the virgl profile, which the release's full run
-# runs under KVM as one run of tests/run of their own, after the other KVM
-# suites, one case at a time (run.sh). The host lost its Direct3D 12 device
-# under a dEQP-GLES3 run on virgl beside five other guests, and under
+# gpu-suites: the suites of kvm-suites that the release's full run runs under
+# KVM as one run of tests/run of their own, after the other KVM suites, one
+# case at a time (run.sh): those with a case whose guest draws on the testing
+# PC's GPU through the virgl profile, and obs. The host lost its Direct3D 12
+# device under a dEQP-GLES3 run on virgl beside five other guests, and under
 # Chromium's WebGL beside one other (tests/graphics/Readme.md, virgl's GL).
 # The set driver reserves a case's memory, not a suite's, so the 8192 MiB in
 # tests/registry no longer keeps virgl's guests apart: the release's run at
-# 6aca50673e started seven of them at once (issue 6000).
+# 6aca50673e started seven of them at once (issue 6000). obs judges how many
+# of its recording's 30 frames a second show a new picture, and the host's
+# llvmpipe draws the guest's GL: beside the other KVM suites, at a host load
+# of 30 to 40, the frame's readback slowed, OBS lagged and the recording held
+# 213 distinct steps of the 270 wanted, as Debian's guest does on a loaded
+# host (dev-log/92-apps/obs-steps.md).
 virgl
 games-wine
 games-wm
@@ -14,3 +19,4 @@ games-umu
 save-update
 bed-forward
 bed-shm
+obs
