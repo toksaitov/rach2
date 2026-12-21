@@ -1,0 +1,10 @@
+# The entries of the owner's menu and the commands of the owner's programs
+# that a release replaces on purpose, a line for each: the old entry's desktop
+# file ID or the old command, then the one in its place. installcheck.sh
+# counts the old one, once gone, as a difference while the new one is shown,
+# or found, with its command.
+#
+# NetworkManager's connection editor took the Wi-Fi window's place in the
+# apps milestone, on the owner's choice of 21 December 2026.
+rach2-wifi.desktop nm-connection-editor.desktop
+rach2-wifi nm-connection-editor

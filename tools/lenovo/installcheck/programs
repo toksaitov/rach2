@@ -32,7 +32,7 @@ xfce4-settings-manager Xfce's settings
 top top
 xflock4 Lock Screen
 xfce4-power-manager Power
-rach2-wifi Wi-Fi
+nm-connection-editor Advanced Network Configuration
 obs OBS Studio
 zoom Zoom Workplace
 chromium Chromium

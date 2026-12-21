@@ -44,13 +44,14 @@
 # are; /data mounted read-write with no error in its superblock by dumpe2fs;
 # and each of the owner's programs that the list had still there: an entry
 # of the menu that was shown with its command found is shown, by its ID or
-# its name, with its command found; a package of the profile is in it, by its
-# name and version or its name alone; a command found is found. A program
-# that was missing before is not one that the install lost, and a path that
-# changed but still names an executable is a difference, not a failure.
-# Each check is a line, PASS or FAIL with its figure;
-# no line prints a sum. DIR keeps the lists, the facts read, the differences
-# and the report.
+# its name, with its command found, or the entry that the file `replaced`
+# beside this script names in its place is; a package of the profile is in
+# it, by its name and version or its name alone; a command found is found,
+# or the one that `replaced` names in its place. A program that was missing
+# before is not one that the install lost, and a path that changed but still
+# names an executable is a difference, not a failure. Each check is a line,
+# PASS or FAIL with its figure; no line prints a sum. DIR keeps the lists,
+# the facts read, the differences and the report.
 #
 # KEY is the key root takes on HOST, tools/flow/machine_key.sh's unless
 # given, PORT its SSH port, 22 unless given. A fresh install may give the
@@ -81,7 +82,7 @@ fail()
 cmd=$1
 shift
 case $cmd in before | after) ;; *) usage ;; esac
-owner=1000 port=22 key='' rdp=3389 programs=$D/programs
+owner=1000 port=22 key='' rdp=3389 programs=$D/programs replaced=$D/replaced
 while getopts u:p:k:r:c: o; do
     case $o in
         u) owner=$OPTARG ;;
@@ -242,6 +243,7 @@ t "$DIR/known_hosts.after" facts "$label" "$rdp" "'$names'" "'$units'" > "$DIR/f
 mv "$DIR/facts.new" "$DIR/facts"
 
 awk -v bfile="$DIR/before" -v afile="$DIR/after" -v dfile="$DIR/differences.new" -v pfile="$programs" \
+    -v rfile="$replaced" \
     -v label="$label" -v prio="$prio" -v zon="$zon" -v zcomp="$zcomp" -v zpool="$zpool" \
     -v sysctls="$sysctls" -v oom="$oom" -v rdp="$rdp" '
 # rest(S, N): S without its first N words, each ended by one space.
@@ -580,6 +582,11 @@ END {
         line("programs", 0, fig)
         exit 1
     }
+    # The entries and commands that a release replaces on purpose: the old
+    # one, the new one.
+    while ((getline r < rfile) > 0)
+        if (r !~ /^#/ && split(r, R, " ") == 2)
+            instead[R[1]] = R[2]
     n = nl = nx = 0
     for (id in entries) {
         if (est["b", id] != "shown")
@@ -603,7 +610,10 @@ END {
         else if (efound["a", id] == "-")
             why = "its command " ecmd["a", id] " names nothing"
         k = ename["b", id]
-        if (why != "" && (k in byname))
+        r = (id in instead) ? instead[id] : ""
+        if (why != "" && r != "" && est["a", r] == "shown" && efound["a", r] != "-")
+            print "menu: changed: " id ": " k ", " why ", replaced by " r ", " ename["a", r] > dfile
+        else if (why != "" && (k in byname))
             print "menu: changed: " id ": " k ", " why ", now the entry " byname[k] > dfile
         else if (why != "") {
             lost[++nl] = ename["b", id] " (" id "), " why
@@ -659,7 +669,11 @@ END {
             continue
         }
         n++
-        if (!(("a", c) in cfound) || cfound["a", c] == "-") {
+        r = (c in instead) ? instead[c] : ""
+        if ((!(("a", c) in cfound) || cfound["a", c] == "-") &&
+            r != "" && (("a", r) in cfound) && cfound["a", r] != "-")
+            print "programs: changed: " c ": replaced by " r ", " cfound["a", r] > dfile
+        else if (!(("a", c) in cfound) || cfound["a", c] == "-") {
             lostc[++nl] = t
             print "programs: lost: " c ": " ((c in title) ? title[c] : c) > dfile
         } else if (cfound["a", c] != cfound["b", c])
