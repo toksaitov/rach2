@@ -1,4 +1,4 @@
-.Dd December 18, 2026
+.Dd December 21, 2026
 .Dt PROCESS_MRELEASE 2
 .Os
 .Sh NAME
@@ -39,8 +39,12 @@ Each mapping of a file in memory, a memfd, a tmpfs file, shared anonymous
 memory or a System V segment, is removed as
 .Xr munmap 2
 removes it, so that the file's pages are freed too unless another process
-has the file; Linux's call leaves such a mapping, whose pages it may swap
-out, and here swap takes no page of these.
+has the file.
+Linux's call leaves such a mapping, whose pages swap may take there; here
+swap takes them only while an area is on
+.Pq Xr swapon 2 ,
+so without one another holder of the address space would keep them in
+memory, out of reach, while the caller ended other programs.
 A shared mapping of a disk file is left, its pages the file cache's.
 The address space is given no page again, as Linux's
 .Dv MMF_UNSTABLE
@@ -81,4 +85,5 @@ names a thread that does not lead its process.
 .Xr kill 2 ,
 .Xr munmap 2 ,
 .Xr pidfd_open 2 ,
-.Xr process_madvise 2
+.Xr process_madvise 2 ,
+.Xr swapon 2

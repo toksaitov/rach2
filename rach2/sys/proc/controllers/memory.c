@@ -951,7 +951,7 @@ static int32_t zswap_writeback_read(struct cgroup *g, void *s, void *buf, uint32
 }
 
 /** Accept memory.zswap.max and memory.zswap.writeback, which change
- * nothing, there being no zswap. */
+ * nothing, since a page in zswap is charged to no group. */
 static int32_t zswap_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
     uint64_t v;
