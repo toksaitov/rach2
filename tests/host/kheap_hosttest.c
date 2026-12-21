@@ -514,10 +514,10 @@ static void region_rows(void)
 /**
  * The kept runs. A freed object of three pages keeps its run mapped, the
  * next object of its length takes the same run with no new frame, and the
- * heap's shrinker, which reclaim asks, gives the run's frames back. With no
- * frame left, a buffer cache page and a kernel stack each give the kept runs
- * back and are served from their frames, as an allocation of `take_pages`
- * is.
+ * heap's shrinker gives the run's frames back to kswapd's reclaim and to no
+ * reclaim that may not sleep. With no frame left, a buffer cache page and a
+ * kernel stack each give the kept runs back and are served from their
+ * frames, as an allocation of `take_pages` is.
  */
 static void kept_rows(void)
 {
@@ -535,9 +535,12 @@ static void kept_rows(void)
     CHECK(b == a && frames_out == base + 3 && kept_runs[2] == 0,
           "and the next object of its length takes it, with no new frame");
     kfree(b);
-    CHECK(shrinker && shrinker->shrink(shrinker, 1, 0) == 3, "reclaim gets its three frames");
+    CHECK(shrinker && shrinker->shrink(shrinker, 1, 0) == 0 && kept_runs[2] == 1,
+          "reclaim that may not sleep gets nothing");
+    CHECK(shrinker && shrinker->shrink(shrinker, 1, 1) == 3,
+          "kswapd's reclaim gets its three frames");
     CHECK(frames_out == base && kept[2] == 0 && kept_runs[2] == 0, "and the run goes back");
-    CHECK(shrinker && shrinker->shrink(shrinker, 1, 0) == 0, "and none after");
+    CHECK(shrinker && shrinker->shrink(shrinker, 1, 1) == 0, "and none after");
 
     a = kmalloc(THREE_PAGES);
     kfree(a);

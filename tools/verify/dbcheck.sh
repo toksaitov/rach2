@@ -33,10 +33,10 @@
 # that runs it or by hand as the Readme beside it says, against that
 # machine's libraries: MinGW's in the Debian guest, Weston's, FFmpeg's, X11's,
 # Vulkan's and FreeRDP's on Linux, the GNU root's glibc on Rach2, and the
-# tested system's for the user test's C project. The host has none of
-# them and no build compiles the program, so no command of the host describes
-# it; such a source passes when the script or Readme named for its directory
-# below compiles it.
+# tested system's for the user test's C project and the memory acceptance's
+# load. The host has none of them and no build compiles the program, so no
+# command of the host describes it; such a source passes when the script or
+# Readme named for its directory below compiles it.
 #
 # The Windows scenario actor uses the native host preparation adapter.
 # The native mandoc build copies its entry and mapping adapter to
@@ -170,6 +170,10 @@ guest() {
             grep -qF " $base" tests/fixtures/user-test/c/Makefile ;;
         tools/lenovo/debian-ref/*.c)
             grep -qF "\`$base\` built with" tools/lenovo/debian-ref/Readme.md ;;
+        tools/lenovo/memaccept/memload.c)
+            # Built on the tested machine by the memory acceptance's setup.
+            # shellcheck disable=SC2016 # the script's own words, unexpanded
+            grep -qF '"$cc" -O2 -o "$ML" "$DIR/memload.c"' tools/lenovo/memaccept/target.sh ;;
         *) return 1 ;;
     esac
 }

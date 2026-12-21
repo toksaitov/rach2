@@ -1676,17 +1676,18 @@ static int build_rows(struct release *r)
     int ok;
     run(r, &(struct release_row){.record = r->head, .git = "yes"});
     snprintf(expected, sizeof(expected),
-             "^testing %s/rach2/build/worktrees/release run \\{ cp /etc/rach2/doom1.wad "
+             "^testing %s/rach2/build/worktrees/release run \\{ cmp -s /etc/rach2/doom1.wad "
              "ports/doom/doom1.wad \\|\\|$",
              FLOW_OWNER_HOME);
     ok = check(r,
                f->status == 75 && !fx_has(record(r), "build done ") && called(r, expected) &&
+                   called(r, "^ +cp /etc/rach2/doom1.wad ports/doom/doom1.wad \\|\\|$") &&
                    called(r, "^ +sh ports/doom/fetch_wad.sh && " OWNER_LIST("machine") " &&$") &&
                    called(r, "^ +" OWNER_LIST("recovery") " &&$") &&
                    called(r, "^ +ARCH=x86_64 make -j16 machine GNU_AGENTS=all GNU_APPS=all && ") &&
                    !called(r, "make clean"),
-               "machine build takes the host's WAD and builds incrementally, with no make "
-               "clean");
+               "machine build takes the host's WAD when it differs and builds incrementally, "
+               "with no make clean");
     run(r, &(struct release_row){.record = r->head, .git = "yes", .testing = "pass"});
     return check(
                r,
@@ -4112,7 +4113,7 @@ static int prepare_rows(struct release *r)
                    strstr(f->out, "release: prepare: windows: passed\n") &&
                    strstr(f->out, "release: prepare: mac: passed\n") &&
                    called(r, "^testing " FLOW_OWNER_HOME "/rach2/build/worktrees/prepare run "
-                             "\\{ cp /etc/rach2/doom1.wad ") &&
+                             "\\{ cmp -s /etc/rach2/doom1.wad ") &&
                    called(r, "^ +ARCH='i686 x86_64' tests/run style host$") &&
                    called(r, "^windows .* run routine-prepare phase_first_run D:/w "
                              "D:/o/" PREPARED "windows-prepare-[0-9a-f-]+ both ") &&

@@ -96,6 +96,12 @@ uint64_t bcache_changes(void)
     return 0;
 }
 
+/** No buffer held. */
+uint32_t bcache_resident(void)
+{
+    return 0;
+}
+
 /** Nothing, from a cache that holds no page. */
 uint32_t filecache_scan(uint32_t want, uint32_t scan, uint32_t *scanned, int *same)
 {
@@ -146,14 +152,36 @@ void lru_counts(struct lru_counts *c)
 }
 
 /** Nothing, from empty lists. */
-uint32_t lru_shrink(uint32_t want, uint32_t scan, int give_way, uint32_t *scanned)
+uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, uint32_t *scanned)
 {
     (void)want;
+    (void)file;
     (void)scan;
     (void)give_way;
     (void)scanned;
     return 0;
 }
+
+/** No swap, so the anonymous lists cannot be reclaimed and reclaim asks the
+ * caches in their order. */
+int lru_anon_reclaimable(void)
+{
+    return 0;
+}
+
+/** The whole batch to the file side, from empty lists; not reached while
+ * `lru_anon_reclaimable` says no. */
+uint32_t lru_file_share(size_t caches, int equal, size_t *lists)
+{
+    (void)caches;
+    (void)equal;
+    *lists = 0;
+    return LRU_SHARE_ONE;
+}
+
+/** No working set to read back. */
+void lru_snapshot_refaults(void)
+{}
 
 /* ---- the kernel's services reclaim starts with: none runs ---- */
 

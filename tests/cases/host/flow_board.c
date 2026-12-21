@@ -663,7 +663,7 @@ static int next_rows(struct fixture *f)
                 {"next-lenovo-free", "alpha", "free", "40 30 31 47 33 36 55"},
                 {"next-lenovo-owner", "toksaitov", "free", "40 30 31 47 33 36 55"},
                 {"next-lenovo-held", "alpha", "held", "40 30 31 33 36 55"},
-                {"next-lenovo-busy", "alpha", "busy", "40 30 31 33 36 55"},
+                {"next-lenovo-busy", "alpha", "busy", "40 30 31 47 33 36 55"},
                 {"next-waiting", "alpha", "waiting", "40 30 31 48 33 36 55"},
                 {"next-flaky", "alpha", "flaky", "40 30 31 33 36 55"},
                 {"next-lost", "alpha", "board", NULL},
@@ -683,8 +683,9 @@ static int next_rows(struct fixture *f)
             !alter("31", F_UNLISTED, "unlisted"))
             return 0;
         /* Any account is offered the step on the Lenovo while its lock
-         * reads free; not while it is held, cannot be read, as in the rows
-         * that set nothing, or another `lenovo` task is In progress. */
+         * reads free, though another `lenovo` task is In progress, whose
+         * step may be done; not while it is held or cannot be read, as in
+         * the rows that set nothing. */
         if (!strcmp(rows[i].setup, "free") && !lenovo_lock(f, 0))
             return 0;
         if (!strcmp(rows[i].setup, "held") && !lenovo_lock(f, 1))

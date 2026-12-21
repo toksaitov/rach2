@@ -930,7 +930,7 @@ static void pool_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     check(!irq_depth && !cond(arg), "a pool or request waiter blocks with interrupts enabled");
     (void)wq;
-    if (cond == slot_ready) {
+    if (cond == waiter_woken) {
         pool_waits++;
         check(live == 2 && block_in_flight() == 2, "the third reader observes a full pool");
         advance(9);
@@ -1070,8 +1070,10 @@ static uint8_t *kept_limit(uint8_t *first)
     return pages[3];
 }
 
-/** The buffer kept last, `last`, is taken first; reclaim then gets all four
- *  back and, with none kept, nothing. */
+/** The buffer kept last, `last`, is taken first. Reclaim that may not sleep
+ *  then gets nothing; kswapd's, which drops the big lock and takes it again,
+ *  gets buffers back until it has the frames it asked for, and, with none
+ *  kept, nothing. */
 static void kept_drain(uint8_t *last)
 {
     struct block_request *r;
@@ -1085,11 +1087,21 @@ static void kept_drain(uint8_t *last)
     check(keep_count == REQ_KEEP && kept_bufs[3] == last, "and it is kept again when freed");
 
     check(registered_shrinker == &keep_shrinker, "the pool registered its shrinker at init");
-    check(registered_shrinker->shrink(registered_shrinker, 1, 0) == REQ_KEEP * REQ_KEEP_PAGES &&
-              keep_count == 0 && heap_count == 0 && irq_depth == 0,
-          "reclaim gets every kept buffer back, 128 pages, though it asked for one");
-    check(registered_shrinker->shrink(registered_shrinker, 1, 0) == 0 && heap_count == 0,
+    check(registered_shrinker->shrink(registered_shrinker, 1, 0) == 0 && keep_count == REQ_KEEP &&
+              heap_count == REQ_KEEP,
+          "reclaim that may not sleep gets no kept buffer back");
+    bkl_depth = 1;
+    check(registered_shrinker->shrink(registered_shrinker, 1, 1) == REQ_KEEP_PAGES &&
+              keep_count == REQ_KEEP - 1 && heap_count == REQ_KEEP - 1 && irq_depth == 0 &&
+              bkl_depth == 1,
+          "kswapd's reclaim of one frame gets one buffer back, 32 pages, and the big lock again");
+    check(registered_shrinker->shrink(registered_shrinker, REQ_KEEP * REQ_KEEP_PAGES, 1) ==
+                  (REQ_KEEP - 1) * REQ_KEEP_PAGES &&
+              keep_count == 0 && heap_count == 0 && bkl_depth == 1,
+          "a reclaim of 128 frames gets the other three back, 96 pages");
+    check(registered_shrinker->shrink(registered_shrinker, 1, 1) == 0 && heap_count == 0,
           "with none kept, reclaim gets nothing");
+    bkl_depth = 0;
 }
 
 /** With no record or DMA page to give, a read of a page takes the reserved
