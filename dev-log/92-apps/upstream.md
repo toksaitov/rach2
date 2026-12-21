@@ -541,6 +541,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: check the main branch, which was not read, then send the patch. The quick retry came with [a patch of August 2025](https://lists.infradead.org/pipermail/hostap/2025-August/043654.html), before which a failed join asked for a scan of the network's channels.
 
+## wpa_supplicant's wait for a monitor records the monitor's address with bytes of an earlier sender's
+
+* Project: wpa_supplicant 2.12, `wpa_supplicant-2.12.tar.gz`, SHA-256 `08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6`.
+* Fails: with `-W`, a monitor whose control socket has a longer name than an earlier request's sender cannot attach, and the program it belongs to, such as `wpa_cli -a`, gives up. `wpa_supplicant_ctrl_iface_wait()` (`wpa_supplicant/ctrl_iface_unix.c:1038`) sets `fromlen = sizeof(from)` once (line 1043) and passes it to `recvfrom()` (line 1053) on each turn of its loop, which answers FAIL to every request but ATTACH. `recvfrom()` copies at most `fromlen` bytes of the sender's address and leaves the address's whole length in `fromlen`, as Linux's `move_addr_to_user()` does. A request from `/tmp/wpa_ctrl_99-1` leaves 21 there; the ATTACH of `/tmp/wpa_ctrl_107-1` that follows is copied up to its 21st byte and recorded (line 1064) with its whole length, 22, so that its NUL is a byte left in the buffer. The OK sent to that address (line 1067) fails with ENOENT, and the first event detaches the monitor (line 1007, `Detach monitor that cannot receive messages`). `wpa_cli -a` times out on the ATTACH and exits with `Warning: Failed to attach to wpa_supplicant.`, and the events it would have passed to its action script are lost. A sender whose name is two or more bytes shorter cuts the ATTACH's path itself. The main loop's receive, `wpa_supplicant_ctrl_iface_receive()`, sets the length on each call (line 137).
+* Found: 2026-12-21 on the testing host, in milestone 92 (#6748): the release's full run at 30c72f4509, where `machine.wifi-gnu.joins` on i686 joined `rach2-net` but never took a lease, and was stopped at its gap bound.
+* Reproduction: start `wpa_supplicant -W` on an interface, run `wpa_cli -i IFACE ping` from a socket with a short name, and then `wpa_cli -s DIR -i IFACE -a SCRIPT` from a socket with a longer one (a long `DIR` does it). The ping is answered FAIL, the ATTACH gets no OK, wpa_supplicant logs the monitor's detach with a cut or stale name, `wpa_cli` prints `Warning: Failed to attach to wpa_supplicant.` and exits, and SCRIPT never runs. On Rach2's GNU root this failed every time.
+* Evidence: issue #6748, with the station's `/var/log/services` from the full run's kept overlay: `CTRL_IFACE: Detach monitor that cannot receive messages: /tmp/wpa_ctrl_107-1v` before the join, `CTRL-EVENT-CONNECTED` 0.95 s later, then `Warning: Failed to attach to wpa_supplicant.` and no `wpa_action` or `udhcpc` line.
+* Rach2: `vendor/hostap/ctrl-iface-wait-fromlen.patch` sets `fromlen` before each `recvfrom()`; the musl build and the GNU root's port both apply it.
+* Status: unreported.
+* Next: check the main branch, which was not read, then send the patch.
+
 ## Proton's DXGI test ends in an allocator abort on Venus
 
 * Project: GE-Proton11-12 with the Wine 11.0 Direct3D tests pinned in `tests/graphics/d3d/sources.txt`. The component that corrupted the heap is unknown.
