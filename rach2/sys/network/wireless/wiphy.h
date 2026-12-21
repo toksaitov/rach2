@@ -66,6 +66,10 @@ int wlan_init(void);
 struct wlan *wlan_by_index(unsigned index);
 /** Return station of interface, or NULL; kernel lock held, borrowed result. */
 struct wlan *wlan_from_netdev(const struct netdev *nd);
+/** Whether `nd` is a radio's station interface, from before its registration
+ * to after its unregistration, as its uevent's DEVTYPE=wlan says; any
+ * context. */
+int wlan_netdev_is(const struct netdev *nd);
 /** Return the nth registered station, or NULL; kernel lock held. */
 struct wlan *wlan_at(unsigned n);
 /** Start or stop a radio in process context without net_lock; start returns

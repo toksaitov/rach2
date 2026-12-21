@@ -185,6 +185,13 @@ struct wlan *wlan_by_index(unsigned index)
     return NULL;
 }
 
+/** No interface is a radio's. */
+int wlan_netdev_is(const struct netdev *nd)
+{
+    (void)nd;
+    return 0;
+}
+
 /* The frames the model's allocator manages, which only the THP boot rows
  * set. */
 static size_t model_frames;

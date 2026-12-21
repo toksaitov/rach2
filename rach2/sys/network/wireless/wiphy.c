@@ -224,6 +224,11 @@ static int wireless_set_up(void *dev, int up)
 static const struct netdev_ops wireless_ops = {"wireless",    0, wireless_tx, 0, wireless_stop,
                                                wireless_link, 0, 0,           0, wireless_set_up};
 
+int wlan_netdev_is(const struct netdev *nd)
+{
+    return nd && nd->ops == &wireless_ops;
+}
+
 /**
  * Apply on the worker the block the switch and the driver ask for, as
  * Linux's cfg80211_rfkill_set_block does. A block aborts a scan, which then

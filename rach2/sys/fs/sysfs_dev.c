@@ -16,6 +16,7 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../network/driver/netdev.h"
+#include "../network/wireless/wiphy.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
@@ -491,10 +492,10 @@ static uint32_t fixed_own_vars(int kind, char *buf, uint32_t cap)
 
 /**
  * Write the variables of the uevent of `f` into its record, as its
- * directory's `uevent` file gives them: an interface's name and index, a
- * disk node's numbers, name and type and a partition's number, a radio
- * switch's (`rfkill_show`), and the clock's and a backlight's
- * (`fixed_own_vars`).
+ * directory's `uevent` file gives them: an interface's name and index,
+ * after DEVTYPE=wlan for a radio's; a disk node's numbers, name and type and
+ * a partition's number; a radio switch's (`rfkill_show`); and the clock's
+ * and a backlight's (`fixed_own_vars`).
  */
 static void fixed_vars(struct fixed_dev *f)
 {
@@ -505,6 +506,9 @@ static void fixed_vars(struct fixed_dev *f)
 
     emit_init(&e, f->vars, FIXED_VARS_MAX);
     if (f->kind == FIXED_NET && (nd = netdev_by_index(f->key)) != NULL) {
+        if (wlan_netdev_is(nd)) {
+            emit_str(&e, "DEVTYPE=wlan\n");
+        }
         emit_str(&e, "INTERFACE=");
         emit_str(&e, nd->name);
         emit_str(&e, "\nIFINDEX=");

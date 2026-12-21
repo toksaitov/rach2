@@ -8903,6 +8903,9 @@ static int procfs_gen_netattr(struct procfs_text *t, int node, int index, int at
         ap_u32(t, (uint32_t)NETDEV_TYPE(nd));
         break;
     default:
+        if (wlan_netdev_is(nd)) {
+            ap_str(t, "DEVTYPE=wlan\n");
+        }
         ap_str(t, "INTERFACE=");
         ap_str(t, nd->name);
         ap_str(t, "\nIFINDEX=");
