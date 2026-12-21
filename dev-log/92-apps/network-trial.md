@@ -1,0 +1,25 @@
+# NetworkManager trial
+
+Task 6733 adds `extra_network` to the installed system's health checks. The check runs before `rach2-generation healthy`, so a candidate that fails remains a candidate and the next boot takes the former running record. The check takes its peers from the root image, as `nix/Readme.md` describes. No address or peer name is built into the generation.
+
+## QEMU, December 21
+
+The new case is `make ARCH=x86_64 NIX_CASES=network-trial nix-tailscale-check` on the Linux testing host. It uses the generations and the real isolated tailnet of `tests/system/tailscale/installed`. The run built both generations with the check of 477e191b0f and the case of ce4462ebc9, on the kernel of f5cad935c8. It enrolled the old system, committed it, and published the new one with NetworkManager disabled. The console said:
+
+```
+[  158.536012] rach2-health[413]: rach2-health: extra_network: NetworkManager is not active
+[  158.554904] rach2-health[413]: rach2-health: this boot stays marked as failed: extra_network
+[  158.789477] rach2-health[413]: rach2-health: nobody is signed in; restarting
+```
+
+The old generation then started. The case read the failed candidate in its health record, found the candidate record gone, and pinged the named tailnet peer from the old system. Its output was `network-trial: failed candidate fell back with its network`.
+
+The second trial enabled NetworkManager. Its unit failed to start repeatedly. The other checks passed, then the console said:
+
+```
+[  180.802138] rach2-health[495]: rach2-health: extra_network: NetworkManager is not active
+[  180.818260] rach2-health[495]: rach2-health: this boot stays marked as failed: extra_network
+[  181.133466] rach2-health[495]: rach2-health: nobody is signed in; restarting
+```
+
+The run was stopped after it began restarting. The successful trial still needs the NetworkManager kernel work of task 6730. The case now stops on the failed verdict and the unit's startup timeout is bounded so its start job cannot hold up the health check for ten minutes. The next run is the same new case at the head with the kernel fixes. The Lenovo's check is part of the coordinated NetworkManager trial; the peers file must be put on that root first, using the real peers as described in `nix/Readme.md`.
