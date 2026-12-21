@@ -13,13 +13,13 @@
 # A panel that the session makes from the defaults has the items already, so
 # an account that has saved no panel settings yet is only noted as done.
 #
-# network takes the Wi-Fi window's launcher off every panel, since the
-# network's icon in the tray takes its place: a launcher whose one item is
-# rach2-wifi.desktop or, once the panel has copied the entry into the
-# launcher's directory, a copy that runs rach2-wifi. A launcher with other
-# items is the user's own and stays. Where no panel has the tray, which shows
-# the icon, it puts one on panel-1 before the volume, or else before the clock,
-# or last.
+# network takes the Wi-Fi window's launcher off panel-1, where the defaults
+# and wifi-button put it, since the network's icon in the tray takes its
+# place: a launcher whose one item is rach2-wifi.desktop or, once the panel has
+# copied the entry into the launcher's directory, a copy that runs rach2-wifi.
+# A launcher with other items, or on another panel, is the user's own and
+# stays. Where no panel has the tray, which shows the icon, it puts one on
+# panel-1 before the volume, or else before the clock, or last.
 #
 # battery puts xfce4-power-manager's plugin on panel-1 after the volume, or
 # else before the keyboard's mark, or else before the clock, or last. A plugin
@@ -101,28 +101,22 @@ put()
     xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "$@"
 }
 
-# drop ID: take plugin ID off every panel, and remove its settings and the
-# directory of its launcher's entries, as the panel does when the user
-# removes a plugin.
+# drop ID: take plugin ID off panel-1, and remove its settings and the
+# directory of its launcher's entries, as the panel does when the user removes
+# a plugin.
 drop()
 {
     gone=$1
-    for panel in $(printf '%s\n' "$props" |
-        sed -n 's,^/panels/\(panel-[0-9][0-9]*\)/plugin-ids .*,\1,p'); do
-        list=$(xfconf-query -c xfce4-panel -p "/panels/$panel/plugin-ids" 2> /dev/null |
-            grep -x '[0-9][0-9]*') || return 1
-        printf '%s\n' "$list" | grep -qx "$gone" || continue
-        set --
-        for id in $list; do
-            [ "$id" = "$gone" ] || set -- "$@" -t int -s "$id"
-        done
-        if [ "$#" -eq 0 ]; then
-            xfconf-query -c xfce4-panel -p "/panels/$panel/plugin-ids" -r || return 1
-        else
-            xfconf-query -c xfce4-panel -p "/panels/$panel/plugin-ids" --force-array "$@" ||
-                return 1
-        fi
+    set --
+    for id in $ids; do
+        [ "$id" = "$gone" ] || set -- "$@" -t int -s "$id"
     done
+    if [ "$#" -eq 0 ]; then
+        xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids -r || return 1
+    else
+        xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "$@" || return 1
+    fi
+    ids=$(printf '%s\n' "$ids" | grep -vx "$gone")
     xfconf-query -c xfce4-panel -p "/plugins/plugin-$gone" -r -R || return 1
     rm -rf "$config/xfce4/panel/launcher-$gone"
 }
@@ -144,15 +138,15 @@ note()
     mkdir -p "$config/xfce4/panel" && : > "$config/xfce4/panel/$1"
 }
 
-# network: take the Wi-Fi window's launcher off the panels, and put the tray
-# on panel-1 where no panel has one.
+# network: take the Wi-Fi window's launcher off panel-1, and put the tray on
+# panel-1 where no panel has one.
 network()
 {
     [ -e "$config/xfce4/panel/rach2-network-item" ] && return 0
     if [ -e "$saved" ]; then
         load || return 0
         for id in $(of launcher); do
-            if window "$id"; then
+            if printf '%s\n' "$ids" | grep -qx "$id" && window "$id"; then
                 drop "$id" || return 0
             fi
         done
