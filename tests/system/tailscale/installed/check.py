@@ -34,6 +34,14 @@ import check as generations  # noqa: E402
 
 TAILNET = REPO / "build/tests/system/tailscale/tailnet"
 SITE_LOOKUP = "getent ahostsv4 site.test | grep -q '^192\\.0\\.2\\.5 '"
+# The site's one name server is the case's dnsmasq. Tailscale's forwarder asks
+# every server of the site at once and passes on the first answer, and QEMU's
+# own, which the lease names, answers site.test NXDOMAIN from the host's
+# resolver when the network is not restricted. The guest drops what it sends
+# there, as the relay case's restricted network does.
+SITE_ONLY = ("nft add table ip rach2-test && "
+             "nft add chain ip rach2-test out '{ type filter hook output priority 0; }' && "
+             "nft add rule ip rach2-test out ip daddr 10.0.2.3 drop")
 BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # A line of the kernel's log on the console, which a command's output may
 # have among its lines.
@@ -169,6 +177,7 @@ def check(machine, work):
     machine.do("python3 -I /etc/rach2-test/udp-errors.py")
     print("tailscale-installed: UDP error queues", flush=True)
     machine.do('test "$(stat -c %a /var/lib/tailscale)" = 700')
+    machine.do(SITE_ONLY)
     machine.do("systemctl start dnsmasq && systemctl is-active dnsmasq && "
                "printf 'nameserver 127.0.0.1\\n' | resolvconf -m 0 -a test-site")
     machine.do(SITE_LOOKUP)
