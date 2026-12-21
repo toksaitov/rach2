@@ -1,8 +1,8 @@
 /*
  * devices.h: the ACPI devices of the kernel's own on ACPICA, the embedded
- * controller, the buttons, the video bus, the IdeaPad's VPC2004 and the PCI
- * hot plug slots, and the PNP IDs of the 8042's devices, as boot.c starts
- * them.
+ * controller, the buttons, the video bus, the IdeaPad's VPC2004, the
+ * batteries and AC adapters and the PCI hot plug slots, and the PNP IDs of
+ * the 8042's devices, as boot.c starts them.
  */
 #ifndef _ACPI_DEVICES_H_
 #define _ACPI_DEVICES_H_
@@ -62,6 +62,16 @@ void acpi_video_register_backlight(void);
  * EC, in process context.
  */
 void acpi_ideapad_start(void);
+
+/**
+ * Take the AC adapters, ACPI0003, and the batteries, PNP0C0A, as Linux's ac
+ * and battery drivers do: read them, make their power supplies in
+ * /sys/class/power_supply, take their Notify, and queue the refresh of
+ * their figures every minute on ACPICA's thread. Called after
+ * acpi_ec_start, since their methods read the EC, and before
+ * AcpiUpdateAllGpes, so that no Notify of a GPE's method finds no handler.
+ */
+void acpi_power_supply_start(void);
 
 /**
  * Find the 8042's keyboard and PS/2 mouse among the namespace's present

@@ -125,6 +125,7 @@ void acpica_boot(uint64_t rsdp)
     acpi_buttons_start();
     acpi_video_start();
     acpi_ideapad_start();
+    acpi_power_supply_start();
     acpi_pnp_i8042();
     acpi_pnp_reserve();
     acpi_pcihp_start();
