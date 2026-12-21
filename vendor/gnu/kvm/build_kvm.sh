@@ -136,13 +136,14 @@ step_unit()
 # the tests where the selftests' tree has them, x86_64/ for the x86 ones,
 # with x86_64/nx_huge_pages_test.sh, the one test that is a script, and
 # list, the tests the Makefile builds for x86, one a line. The tree takes
-# the two local patches first, which build-info names and the staged tree
+# the three local patches first, which build-info names and the staged tree
 # keeps beside the licenses.
 step_selftests()
 {
     s="$(extract linux-kvm-selftests drivers Documentation sound fs net)"
     patch -d "$s" -p1 -F 0 --forward < "$DIR/max-guest-memory-one-cpu.patch"
     patch -d "$s" -p1 -F 0 --forward < "$DIR/xen-shinfo-steal-time.patch"
+    patch -d "$s" -p1 -F 0 --forward < "$DIR/xen-shinfo-deactivate-hva.patch"
     make -C "$s" ARCH=x86 headers
     rm -rf "$WORK/selftests"
     mkdir -p "$WORK/selftests"
@@ -162,11 +163,13 @@ EOF
     cp "$WORK/list" "$SELF/list"
     cp "$s/COPYING" "$SELF/COPYING"
     cp "$s/LICENSES/preferred/GPL-2.0" "$SELF/GPL-2.0"
-    cp "$DIR/max-guest-memory-one-cpu.patch" "$DIR/xen-shinfo-steal-time.patch" "$SELF/"
+    cp "$DIR/max-guest-memory-one-cpu.patch" "$DIR/xen-shinfo-steal-time.patch" \
+        "$DIR/xen-shinfo-deactivate-hva.patch" "$SELF/"
     {
         echo "linux $(pin linux-kvm-selftests) tools/testing/selftests/kvm"
         echo "patch: max-guest-memory-one-cpu.patch"
         echo "patch: xen-shinfo-steal-time.patch"
+        echo "patch: xen-shinfo-deactivate-hva.patch"
         echo "make: ARCH=x86 CROSS_COMPILE=$TARGET- EXTRA_CFLAGS=-static"
         "$TARGET-gcc" --version | sed -n 1p
         echo "tests: $(wc -l < "$WORK/list" | tr -d ' ')"

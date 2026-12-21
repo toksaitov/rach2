@@ -1,0 +1,18 @@
+xen_shinfo_test's thread that juggles the shared info means to switch it
+off by address with cache_deactivate_hva, but gives it the type
+KVM_XEN_ATTR_TYPE_SHARED_INFO, whose gfn shares a union with hva: the zero
+address moves the shared info to guest frame 0. There port 0 is not
+pending, so the poll race's SCHEDOP_poll halts, and once the timer has been
+dropped nothing ends it. Give the attribute the address's type.
+
+--- a/tools/testing/selftests/kvm/x86_64/xen_shinfo_test.c
++++ b/tools/testing/selftests/kvm/x86_64/xen_shinfo_test.c
+@@ -413,7 +413,7 @@
+ 	};
+ 
+ 	struct kvm_xen_hvm_attr cache_deactivate_hva = {
+-		.type = KVM_XEN_ATTR_TYPE_SHARED_INFO,
++		.type = KVM_XEN_ATTR_TYPE_SHARED_INFO_HVA,
+ 		.u.shared_info.hva = 0
+ 	};
+ 
