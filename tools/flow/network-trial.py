@@ -166,6 +166,7 @@ class Trial:
                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
                     "-o", "LogLevel=ERROR", "root@" + address]
         self.env = dict(os.environ, RACH2_MACHINE_ADDRESS=address, RACH2_MACHINE_KEY=key)
+        self.env.pop("RACH2_LENOVO_LOCK", None)
         self.locked = self.keep = False
 
     def raw(self, command, data=None):
@@ -181,9 +182,8 @@ class Trial:
 
     def idle(self):
         """Refuse a new owner session or a machine with another disk."""
-        check = self.raw("awk '$1 == \"identity\" && $NF == " +
-                         shlex.quote('"' + self.serial + '"') +
-                         " { found=1 } END { exit !found }' /proc/disk && "
+        check = self.raw("awk -v serial=" + shlex.quote(self.serial) +
+                         " '$1 == \"identity\" && $NF == serial { found=1 } END { exit !found }' /proc/disk && "
                          "loginctl list-sessions --no-legend --no-pager")
         if check.returncode:
             raise TrialError("machine identity or login check failed")
@@ -267,10 +267,11 @@ class Trial:
         if candidate == old:
             raise TrialError("the build returned the running generation")
         self.idle()
-        self.ask("umask 077; install -d -m 0700 /var/lib/rach2-network-trial && "
-                 "cd /var/lib/rach2-network-trial && chmod 0700 . && "
-                 "tmp=$(mktemp .peers.XXXXXX) && cat > \"$tmp\" && chmod 0600 \"$tmp\" && "
-                 "mv -fT \"$tmp\" peers && sync peers .", self.lan + " " + self.peer + "\n")
+        self.ask("set -eu; umask 077; install -d -m 0700 /var/lib/rach2-network-trial; "
+                 "cd /var/lib/rach2-network-trial; chmod 0700 .; "
+                 "tmp=$(mktemp .peers.XXXXXX); trap 'rm -f \"$tmp\"' EXIT; "
+                 "cat > \"$tmp\"; chmod 0600 \"$tmp\"; mv -fT \"$tmp\" peers; sync peers .",
+                 self.lan + " " + self.peer + "\n")
         self.keep = True
         if self.guarded_build("boot") != candidate:
             raise TrialError("publication selected a different generation")
@@ -296,6 +297,7 @@ class Trial:
                 break
             if running == old and f"failed {candidate} " in status and "candidate: none" in status:
                 print(status, flush=True)
+                print("extra_network: candidate did not pass its checks", flush=True)
                 self.keep = False
                 raise TrialError("trial generation failed and returned to the old generation")
         else:
@@ -319,7 +321,7 @@ class Trial:
         for uuid in sorted(profiles):
             if not re.fullmatch(r"[0-9a-f-]{36}", uuid):
                 raise TrialError("invalid profile identifier")
-            result = self.raw("nmcli -g connection.id connection show uuid " + uuid)
+            result = self.raw("nmcli -e no -g connection.id connection show uuid " + uuid)
             if result.returncode:
                 missing = True
             else:
