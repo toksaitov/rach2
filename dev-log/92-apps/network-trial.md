@@ -28,4 +28,6 @@ The run was stopped after it began restarting. The case now stops on the failed 
 
 The run at 73ff473b0e, with task 6730's kernel fixes, again passed the unattended fallback. NetworkManager started in the enabled candidate and the LAN peer answered, but `extra_network` failed with `the tailnet peer did not answer`. The candidate's journal showed `dns: no upstream resolvers in OS base config; not taking over DNS` from tailscaled. The case's minimal NetworkManager configuration lacked `device.keep-configuration=no`, which the Lenovo's module sets so NetworkManager runs DHCP even on a card whose address the kernel has set. The case now uses that setting as well.
 
+The run at bb0e510393 passed the fallback and printed `rach2-health: extra_network: ok` in the enabled candidate. The login prompt had already been printed before the health verdict. The case asks for a fresh prompt before checking the adoption record, as the generation cases do.
+
 The Lenovo's check is part of the coordinated NetworkManager trial; the peers file must be put on that root first, using the real peers as described in `nix/Readme.md`.

@@ -307,6 +307,8 @@ def check_network_trial(machine, work):
     machine.reboot()
     require(machine.up() == "networkTrial", "the repaired trial did not start")
     machine.expect("rach2-health: extra_network: ok", "rach2-health: this boot stays marked as failed")
+    # The login prompt may have come before what the checks said.
+    machine.type("")
     machine.login()
     machine.checked()
     machine.status(running="networkTrial", candidate="none", fallback="installed")
