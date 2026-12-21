@@ -7,7 +7,9 @@
 # build is its Makefile, configured by .config, which this recipe writes; the
 # release's 802.11w is always built, and TKIP is unless CONFIG_NO_TKIP is set.
 # The parallel install races to make its directory, which is made first. The
-# manual pages are the ones the release carries made from DocBook.
+# manual pages are the ones the release carries made from DocBook. Rach2's own
+# build's ctrl-iface-wait-fromlen.patch is applied, since init starts this
+# wpa_supplicant with -W as it does that one (vendor/hostap/Readme.md).
 VERSION=2.12
 DEPENDS="libnl openssl"
 
@@ -19,6 +21,7 @@ wpa_make()
 
 port_build()
 {
+    patch -d "$SRC" -p1 -F 0 --forward --silent <"$REPO/vendor/hostap/ctrl-iface-wait-fromlen.patch"
     cat >"$SRC/wpa_supplicant/.config" <<'EOF'
 CONFIG_DRIVER_NL80211=y
 CONFIG_LIBNL32=y
