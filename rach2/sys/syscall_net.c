@@ -1203,7 +1203,7 @@ static int32_t raw6_route_of(struct socket *sock, uintptr_t sa_ptr, int addrlen,
     int r;
 
     if (sa_ptr) {
-        r = sockaddr_in6_in(sa_ptr, addrlen, raw_echo_id(sock) < 0, to->dst, &to->scope);
+        r = sockaddr_in6_in(sa_ptr, addrlen, raw_echo_port(sock) < 0, to->dst, &to->scope);
         if (r != 0) {
             return r;
         }
