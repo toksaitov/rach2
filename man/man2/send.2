@@ -401,7 +401,11 @@ A UDP broadcast, from a UDP or a raw socket, was attempted without
 .It Bq Er EAFNOSUPPORT
 A raw IPv4 destination has an address family other than
 .Dv AF_INET ,
-or a raw IPv6 one other than
+a raw IPv6 one other than
+.Dv AF_INET6
+or 0, which Linux takes for
+.Dv AF_INET6 ,
+or an ICMP datagram socket's IPv6 one other than
 .Dv AF_INET6 .
 .It Bq Er EADDRNOTAVAIL
 The interface a raw IPv6 datagram leaves by has no IPv6 address to

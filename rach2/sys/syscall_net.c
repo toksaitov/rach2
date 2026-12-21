@@ -394,10 +394,10 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 /* The packet level, and the option that has a receive tell what Linux's
  * struct tpacket_auxdata holds, 20 bytes; TP_STATUS_USER is its status for
  * a frame whose checksums are whole. */
-#define SOL_PACKET     263
-#define PACKET_AUXDATA 8
+#define SOL_PACKET      263
+#define PACKET_AUXDATA  8
 #define TPACKET_AUX_LEN 20
-#define TP_STATUS_USER 1
+#define TP_STATUS_USER  1
 
 /* Netlink's level, whose options `netlink_setsockopt` takes. */
 #define SOL_NETLINK              270
@@ -483,11 +483,14 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 /**
  * Read the sockaddr_in6 the caller declared `addrlen` bytes of at `sa_ptr`
  * into `addr` and its scope id into `*scope`, 0 when the caller gave none.
+ * With `unspec`, a family of 0 is taken for AF_INET6, as Linux's
+ * rawv6_sendmsg takes it, which libndp's router solicitation relies on.
  * Returns 0, -EINVAL for fewer than 24 bytes, -EAFNOSUPPORT for another
  * family, or -EFAULT.
  */
-static int sockaddr_in6_in(uintptr_t sa_ptr, int addrlen, uint8_t *addr, int *scope)
+static int sockaddr_in6_in(uintptr_t sa_ptr, int addrlen, int unspec, uint8_t *addr, int *scope)
 {
+    uint16_t family;
     uint8_t sa[SOCKADDR_IN6_LEN];
 
     if (addrlen < SOCKADDR_IN6_MIN) {
@@ -498,7 +501,8 @@ static int sockaddr_in6_in(uintptr_t sa_ptr, int addrlen, uint8_t *addr, int *sc
                        addrlen < SOCKADDR_IN6_LEN ? (uint32_t)addrlen : SOCKADDR_IN6_LEN) != 0) {
         return -EFAULT;
     }
-    if ((uint16_t)((uint16_t)sa[0] | ((uint16_t)sa[1] << 8)) != AF_INET6) {
+    family = (uint16_t)((uint16_t)sa[0] | ((uint16_t)sa[1] << 8));
+    if (family != AF_INET6 && (family != 0 || !unspec)) {
         return -EAFNOSUPPORT;
     }
     k_memcpy(addr, sa + SOCKADDR_IN6_ADDR, 16);
@@ -543,7 +547,7 @@ static int inet_endpoint_in(const struct socket *sock, uintptr_t ptr, int len, i
         return -EFAULT;
     family = (uint16_t)(sa[0] | (sa[1] << 8));
     if (sock->family == AF_INET6 && family == AF_INET6) {
-        rc = sockaddr_in6_in(ptr, len, ip, &scope);
+        rc = sockaddr_in6_in(ptr, len, 0, ip, &scope);
         if (rc)
             return rc;
         *addr = net_addr6(ip, (uint32_t)scope);
@@ -1189,16 +1193,17 @@ static int raw6_tx(const struct socket *sock, struct raw6_route *to, uint8_t *ms
  * The route of a send of the raw IPv6 socket `sock` to the sockaddr_in6 of
  * `addrlen` bytes at `sa_ptr`, or with none to its peer, with sendmsg's
  * control messages `opt`, NULL for none, into `*to`, but for its hop limit, as
- * `raw6_sendto` says.
+ * `raw6_sendto` says. A raw socket's address may have the family 0, and an
+ * ICMP datagram socket's may not, as on Linux.
  * Returns 0, the error of `sockaddr_in6_in`, or -EINVAL.
  */
-static int32_t raw6_route_of(const struct socket *sock, uintptr_t sa_ptr, int addrlen,
+static int32_t raw6_route_of(struct socket *sock, uintptr_t sa_ptr, int addrlen,
                              const struct net_txopt *opt, struct raw6_route *to)
 {
     int r;
 
     if (sa_ptr) {
-        r = sockaddr_in6_in(sa_ptr, addrlen, to->dst, &to->scope);
+        r = sockaddr_in6_in(sa_ptr, addrlen, raw_echo_id(sock) < 0, to->dst, &to->scope);
         if (r != 0) {
             return r;
         }
