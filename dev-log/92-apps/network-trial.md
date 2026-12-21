@@ -22,4 +22,10 @@ The second trial enabled NetworkManager. Its unit failed to start repeatedly. Th
 [  181.133466] rach2-health[495]: rach2-health: nobody is signed in; restarting
 ```
 
-The run was stopped after it began restarting. The successful trial still needs the NetworkManager kernel work of task 6730. The case now stops on the failed verdict and the unit's startup timeout is bounded so its start job cannot hold up the health check for ten minutes. The next run is the same new case at the head with the kernel fixes. The Lenovo's check is part of the coordinated NetworkManager trial; the peers file must be put on that root first, using the real peers as described in `nix/Readme.md`.
+The run was stopped after it began restarting. The case now stops on the failed verdict and the unit's startup timeout is bounded so its start job cannot hold up the health check for ten minutes.
+
+## QEMU, December 22
+
+The run at 73ff473b0e, with task 6730's kernel fixes, again passed the unattended fallback. NetworkManager started in the enabled candidate and the LAN peer answered, but `extra_network` failed with `the tailnet peer did not answer`. The candidate's journal showed `dns: no upstream resolvers in OS base config; not taking over DNS` from tailscaled. The case's minimal NetworkManager configuration lacked `device.keep-configuration=no`, which the Lenovo's module sets so NetworkManager runs DHCP even on a card whose address the kernel has set. The case now uses that setting as well.
+
+The Lenovo's check is part of the coordinated NetworkManager trial; the peers file must be put on that root first, using the real peers as described in `nix/Readme.md`.

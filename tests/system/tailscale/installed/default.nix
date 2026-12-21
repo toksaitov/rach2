@@ -26,6 +26,9 @@ in
         networking.networkmanager = {
           enable = true;
           unmanaged = [ "interface-name:tailscale0" "interface-name:lo" ];
+          # As on the Lenovo, take over the address set by the kernel and
+          # obtain the lease and its name servers from DHCP.
+          settings.device.keep-configuration = "no";
         };
         networking.dhcpcd.enable = false;
         networking.useDHCP = false;
