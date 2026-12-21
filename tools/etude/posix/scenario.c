@@ -2494,6 +2494,31 @@ enum etude_status etude_console_find(struct etude_case_machine *m, const char *t
     return r->console.total > r->console.kept ? ETUDE_LOST : ETUDE_FAILED;
 }
 
+enum etude_status etude_qemu_error_find(struct etude_case_machine *m, const char *text,
+                                        uint64_t from, uint64_t *at)
+{
+    const struct etude_machine_result *r = mres(m);
+    const struct etude_output *err;
+    long found;
+
+    if (text == NULL || *text == '\0') {
+        diag("machine %s: no text to search QEMU's standard error for", m->decl->id);
+        m->c->faults++;
+        return ETUDE_REFUSED;
+    }
+    if (r->qemu == NULL)
+        return ETUDE_FAILED;
+    err = &r->qemu->err;
+    if (err->data != NULL && from < err->kept) {
+        found = find_text(err->data + from, err->kept - (size_t)from, text);
+        if (found >= 0) {
+            *at = from + (uint64_t)found;
+            return ETUDE_OK;
+        }
+    }
+    return err->total > err->kept ? ETUDE_LOST : ETUDE_FAILED;
+}
+
 enum etude_status etude_type(struct etude_case_machine *m, const char *text)
 {
     if (!m->decl->console || m->serial != NULL) {

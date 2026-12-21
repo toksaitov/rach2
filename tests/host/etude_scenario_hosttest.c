@@ -1253,13 +1253,15 @@ static int scenario_overlay(struct etude_case *c)
     return 0;
 }
 
-/** Read two boots' recordings with a host tool and keep failed evidence. */
+/** Read two boots' recordings with a host tool, search the first boot's QEMU
+ * standard error, and keep failed evidence. */
 static int scenario_audio(struct etude_case *c, int keep)
 {
     struct etude_case_machine *m;
     struct etude_termination end;
     const char *first = NULL, *path;
     char *scan[] = {"scanner", "tool", "scan", NULL, "recorded samples", NULL};
+    uint64_t at = 0, past = 0;
     int i;
 
     for (i = 0; i < 2; i++) {
@@ -1270,6 +1272,13 @@ static int scenario_audio(struct etude_case *c, int keep)
         etude_type(m, "poweroff\n");
         if (etude_wait_end(m, &end) != ETUDE_OK)
             return 1;
+        if (i == 0) {
+            expect(c, "error-said", etude_qemu_error_find(m, "audio diagnostic", 0, &at), ETUDE_OK);
+            expect(c, "error-past", etude_qemu_error_find(m, "audio diagnostic", at, &past),
+                   ETUDE_FAILED);
+            expect(c, "error-absent", etude_qemu_error_find(m, "never printed", 0, &past),
+                   ETUDE_FAILED);
+        }
         path = etude_audio(m);
         etude_assert(c, i == 0 ? "audio-first" : "audio-second", path != NULL, "no recording path");
         if (path == NULL)
@@ -3750,10 +3759,11 @@ static int real_site(struct site *s)
  * two machines and a service. */
 static const struct row audio_rows[] = {
     {"audio-pass", "disk", "boot:fixture reboot:fixture",
-     "audio-first audio-second audio-distinct audio-host", NULL, 0, STEP_US, 0, 1, 0, 0, NULL, 0,
-     NULL, 0},
+     "error-said error-past error-absent audio-first audio-second audio-distinct audio-host", NULL,
+     0, STEP_US, 0, 1, 0, 0, NULL, 0, NULL, 0},
     {"audio-keep", "disk", "boot:fixture reboot:fixture",
-     "audio-first audio-second audio-distinct audio-host", NULL, 0, STEP_US, 1, 0, 1, 0, NULL, 0,
+     "error-said error-past error-absent audio-first audio-second audio-distinct audio-host", NULL,
+     0, STEP_US, 1, 0, 1, 0, NULL, 0,
      "fixture.1.wav=recorded samples;fixture.2.wav=recorded samples;"
      "fixture.1.qemu.stderr=fake: audio diagnostic;fixture.2.qemu.stderr=fake: audio diagnostic",
      0},

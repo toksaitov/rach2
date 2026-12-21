@@ -174,6 +174,20 @@ enum etude_status etude_console_find(struct etude_case_machine *m, const char *t
                                      uint64_t *at);
 
 /**
+ * Search the bytes of QEMU's standard error that the library has read for
+ * the machine, after byte `from`, for `text`, and give in `at` the offset
+ * just past its first occurrence. It does not wait and needs no step; the
+ * library reads QEMU's standard error while it waits, as it reads the
+ * console.
+ *
+ * @return ETUDE_OK when the text is there; ETUDE_FAILED when it is not;
+ *         ETUDE_LOST when it is not in the bytes kept and QEMU wrote more
+ *         than the library keeps; and ETUDE_REFUSED for an empty text.
+ */
+enum etude_status etude_qemu_error_find(struct etude_case_machine *m, const char *text,
+                                        uint64_t from, uint64_t *at);
+
+/**
  * Write `text` to the machine's console input. A boundary machine's console
  * takes `exec /memprobe total\r` once and `poweroff\r`, and other text
  * returns ETUDE_REFUSED.
