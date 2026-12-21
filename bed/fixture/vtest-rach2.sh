@@ -42,7 +42,14 @@
 # vCPUs' registers. Once the guest is ready it prints the counts and QEMU's
 # interrupt controllers alone. Progress goes to standard output as
 # `vtest-rach2: ACTION` lines, with the triangle's and the relay's lines and
-# the guest's record, and the last line is `vtest-rach2: result: pass: the
+# the guest's record. Nine marks of the run are each printed once, in
+# order, as `vtest-rach2: progress: N of 9: WHAT`: the triangle compiled,
+# drawn on llvmpipe, and seven of the guest's boot as its console shows
+# them, its kernel's first line, /init, systemd, the local file systems,
+# sysinit.target, basic.target and its server ready. The furthest mark seen
+# counts those before it, so that a mark a boot does not print holds back
+# none after it. bed_vtest_scenario reports them to etude as the case's
+# progress. The last line is `vtest-rach2: result: pass: the
 # triangle through the relay equals llvmpipe's, CHECKSUM`, or with -g on a
 # display function `vtest-rach2: result: pass: the triangle through the
 # relay checks on RENDERER, CHECKSUM, llvmpipe's CHECKSUM`, or
@@ -266,6 +273,29 @@ checksum()
     sed -n 's/^triangle: checksum: //p' "$work/$1.out"
 }
 
+# progress WHAT: print the run's next mark, WHAT.
+marks=0
+progress()
+{
+    marks=$((marks + 1))
+    echo "vtest-rach2: progress: $marks of 9: $*"
+}
+
+# mark N: set `pattern` to what the guest's console shows at the Nth of the
+# seven marks of its boot, and `what` to what it means.
+mark()
+{
+    case $1 in
+        1) pattern='Linux version ' what="the guest's kernel started" ;;
+        2) pattern='Run /init as init process' what='its kernel ran /init' ;;
+        3) pattern='Welcome to ' what='systemd started on its root' ;;
+        4) pattern='Reached target.*local-fs\.target' what='its local file systems were mounted' ;;
+        5) pattern='Reached target.*sysinit\.target' what='it reached sysinit.target' ;;
+        6) pattern='Reached target.*basic\.target' what='it reached basic.target' ;;
+        *) pattern='vtest-guest: ready' what='its server was ready' ;;
+    esac
+}
+
 for f in prepared.qcow2 triangle.c; do
     [ -f "$dir/$f" ] || fail "$dir has no $f"
 done
@@ -274,9 +304,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/rach2-vtest.XXXXXX") || fail "no scratch direc
 echo "vtest-rach2: compile triangle.c with gcc"
 gcc -O2 -o "$work/triangle" "$dir/triangle.c" -ldl 2>&1 | sed 's/^/vtest-rach2: gcc: /'
 [ -x "$work/triangle" ] || fail "triangle.c did not compile"
+progress "triangle.c compiled"
 echo "vtest-rach2: draw on llvmpipe"
 draw llvmpipe llvmpipe || fail "the llvmpipe triangle failed"
 want=$(checksum llvmpipe)
+progress "the triangle drawn on llvmpipe"
 
 echo "vtest-rach2: boot the guest under $accel_option, $cpus CPUs, $mib MiB${bdf:+, with $bdf}"
 qemu-img create -q -f qcow2 -F qcow2 -b "$dir/prepared.qcow2" "$work/run.qcow2" ||
@@ -313,10 +345,21 @@ else
 fi
 
 # Read the console until the server is ready, the guest fails, QEMU ends or,
-# with -g, the console is silent too long.
-quiet=0 waited=0 last=''
+# with -g, the console is silent too long, printing each mark of the boot.
+quiet=0 waited=0 last='' booted=0
 while :; do
     [ -n "$qemu" ] || [ ! -s "$work/qemu.pid" ] || qemu=$(cat "$work/qemu.pid")
+    seen=7
+    while [ "$seen" -gt "$booted" ]; do
+        mark "$seen"
+        ! grep -a -q "$pattern" "$console" 2>/dev/null || break
+        seen=$((seen - 1))
+    done
+    while [ "$booted" -lt "$seen" ]; do
+        booted=$((booted + 1))
+        mark "$booted"
+        progress "$what, after $waited s"
+    done
     if grep -a -q 'vtest-guest: ready' "$console" 2>/dev/null; then
         break
     fi

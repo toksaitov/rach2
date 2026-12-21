@@ -123,6 +123,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 3
+        },
+        {
+          "witness_id": "runner",
+          "kind": "counter",
+          "means": "a mark of vtest-rach2.sh's run has passed, as its line vtest-rach2: progress: N of 9 says: the triangle compiled, drawn on llvmpipe, and seven marks of the vtest guest's boot on its console, from its kernel's first line to its server ready, so that the gap bound holds between two marks and not over the whole boot, which ran past 1920 s under Rach2's KVM at the testing PC's third level under the full run's load (issue 6743)",
+          "limit": 9
         }
       ],
       "bounds": {
@@ -318,6 +324,12 @@
           "kind": "step",
           "means": "a step of the manifest has ended",
           "limit": 3
+        },
+        {
+          "witness_id": "runner",
+          "kind": "counter",
+          "means": "a mark of vtest-rach2.sh's run has passed, as its line vtest-rach2: progress: N of 9 says: the triangle compiled, drawn on llvmpipe, and seven marks of the vtest guest's boot on its console, from its kernel's first line to its server ready, so that the gap bound holds between two marks and not over the whole boot, which ran past 1920 s under Rach2's KVM at the testing PC's third level under the full run's load (issue 6743)",
+          "limit": 9
         }
       ],
       "bounds": {

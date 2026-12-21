@@ -23,6 +23,9 @@
 /* The runner's last line on a pass. */
 #define PASSED "vtest-rach2: result: pass"
 
+/* The witness of the runner's marks, whose limit is their count. */
+#define MARKS "runner"
+
 /* What one attempt shares among its steps. */
 struct bed_case {
     struct net_case u;
@@ -60,6 +63,38 @@ static enum etude_status as_root(struct bed_case *s, const char *command, const 
     const char *argv[] = {"/bin/sh", "-c", command, NULL};
 
     return net_guest(&s->u, s->b.m, argv, NULL, NULL, output, r);
+}
+
+/**
+ * Run `command`, vtest-rach2.sh, as root under sh through the guest channel,
+ * keeping its standard output as evidence "runner", and report the witness
+ * MARKS as each of its lines `vtest-rach2: progress: N of M: ` comes, M being
+ * the witness's limit, so that the gap's watchdog bounds the time between
+ * two marks of the run, the vtest guest's boot among them, and not the whole
+ * run. A case without the witness runs it as as_root does.
+ */
+static enum etude_status runner(struct bed_case *s, const char *command, struct net_run *r)
+{
+    const char *argv[] = {"/bin/sh", "-c", command, NULL};
+    unsigned long n, total = (unsigned long)etude_progress_limit(s->u.c, MARKS);
+    enum etude_status st = ETUDE_OK;
+    char text[64];
+    size_t from = 0;
+
+    if (total == 0)
+        return net_guest(&s->u, s->b.m, argv, NULL, NULL, "runner", r);
+    /* Every line of the runner's standard output begins with this. */
+    if (net_guest_start(&s->u, s->b.m, argv, NULL, "vtest-rach2: ") == ETUDE_OK) {
+        for (n = 1; n <= total; n++) {
+            snprintf(text, sizeof(text), "\nvtest-rach2: progress: %lu of %lu: ", n, total);
+            st = etude_guest_output_wait_from(s->b.m, text, &from);
+            if (st != ETUDE_OK)
+                break;
+            etude_progress(s->u.c, MARKS, n);
+        }
+    }
+    /* A runner that ended before its last mark is judged by its output. */
+    return net_guest_finish(&s->u, s->b.m, st != ETUDE_OK && st != ETUDE_LOST, "runner", r);
 }
 
 /** Boot the machine, log in as root at the console and open the channel. */
@@ -107,7 +142,7 @@ static void run(struct bed_case *s)
 
     snprintf(command, sizeof(command), "sh " BED_DATA "/vtest-rach2.sh -a %s " BED_DATA, s->accel);
     if (net_step(&s->u, "run") == ETUDE_OK)
-        as_root(s, command, "runner", &r);
+        runner(s, command, &r);
     if (!net_ok(&s->u)) {
         net_assert(&s->u, "pixels", 0, "");
         return;
