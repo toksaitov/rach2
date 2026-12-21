@@ -60,15 +60,32 @@ def set_timer(guest, user, directory):
         printf %s {shlex.quote(SETTINGS)} > ~/{path}/xfce4-power-manager.xml''')}")
 
 
+def changed(before, after):
+    """The share of the pixels in which two pictures of the screen differ, 1
+    when their sizes do."""
+    (width, height, old), (w, h, new) = png_read(before), png_read(after)
+    if (width, height) != (w, h):
+        return 1
+    count = sum(a[i:i + 3] != b[i:i + 3] for a, b in zip(old, new)
+                for i in range(0, 3 * width, 3))
+    return count / (width * height)
+
+
 def same(before, after):
     """Whether two pictures of the screen differ in less than a twentieth of
     their pixels, as by a clock and a pointer."""
-    (width, height, old), (w, h, new) = png_read(before), png_read(after)
-    if (width, height) != (w, h):
-        return False
-    changed = sum(a[i:i + 3] != b[i:i + 3] for a, b in zip(old, new)
-                  for i in range(0, 3 * width, 3))
-    return changed < width * height / 20
+    return changed(before, after) < 1 / 20
+
+
+def level(data):
+    """The mean of a picture's red, green and blue, from 0 for black to 255."""
+    width, height, rows = png_read(data)
+    return sum(sum(row[:3 * width]) for row in rows) / (3 * width * height)
+
+
+def dark(guest):
+    """Whether the machine's own screen is off."""
+    return guest.command("grep -qx Off /sys/class/drm/card*-*/dpms && echo off || :") == "off"
 
 
 def picture(guest):
@@ -131,16 +148,48 @@ def remote_timer(guest, desk):
     print("rdp-installed: a remote desktop idle for over a minute kept its output and client")
 
 
-def local_timer(guest, before, running):
-    """The machine's own screen went dark, and a key brings its desktop back."""
-    print("rdp-installed: waiting for the local screen to go dark")
+def wake(guest):
+    """Wait for the machine's own screen to go dark, and wake it by a key."""
     guest.command(f"""until grep -qx Off /sys/class/drm/card*-*/dpms; do
         pgrep -u {LOCAL} xfce4-panel > /dev/null || exit 1; sleep 1; done""")
     guest.driver("keys", "shift")
     print("rdp-installed: waiting for the local screen to wake")
     guest.command("until grep -qx On /sys/class/drm/card*-*/dpms; do sleep 0.2; done")
+
+
+def settled(guest):
+    """The machine's own screen once two pictures of it in a row agree."""
+    last = picture(guest)
+    while True:
+        guest.command("sleep 1")
+        now = picture(guest)
+        if dark(guest):
+            raise RuntimeError("the machine's screen went dark again before its picture settled")
+        if same(last, now):
+            return now
+        last = now
+
+
+def local_timer(guest, running):
+    """The machine's own screen went dark, and a key brings its desktop back.
+
+    The picture to come back is taken after a first dark minute, since a
+    desktop just logged in may still be drawing its background on a loaded
+    host, and a second minute then runs out."""
+    print("rdp-installed: waiting for the local screen to go dark")
+    wake(guest)
+    before = settled(guest)
+    print("rdp-installed: waiting for the local screen to go dark again")
+    wake(guest)
     print("rdp-installed: waiting for the local picture to return")
-    while not same(before, picture(guest)):
+    while not same(before, after := picture(guest)):
+        # The minute ran out again without the picture, which never returns
+        # while the screen is off.
+        if dark(guest):
+            raise RuntimeError(
+                "the machine's screen went dark again before its picture returned: "
+                f"{changed(before, after):.0%} of it differs, at levels {level(before):.0f} "
+                f"before and {level(after):.0f} after")
         guest.command("sleep 1")
     if programs(guest, LOCAL) != running:
         raise RuntimeError("the desktop at the machine lost a program")
@@ -177,17 +226,14 @@ def both(guest):
     editor(guest)
     desk.hold("frame", "pixel 550 375 ffffff", "click 550 375", "unicode unsaved", SELECT, COPY,
               "expect-clip unsaved")
-    # A key starts the local desktop's minute again, for a picture before it.
-    guest.driver("keys", "shift")
     guest.command(f"/run/as -m {LOCAL} sh -c 'until wlrctl toplevel list | grep -q mousepad; "
                   "do sleep 0.2; done'")
-    before = picture(guest)
     local, remote = programs(guest, LOCAL), programs(guest, USER)
     print(f"rdp-installed: waiting for {IDLE} remote idle seconds")
     remote_timer(guest, desk)
     desk.release()
     desk.client("frame", SELECT, COPY, "expect-clip unsaved")
-    local_timer(guest, before, local)
+    local_timer(guest, local)
 
     as_user = f"/run/as {USER} "
     lose(guest, desk, as_user + "wlopm --off HEADLESS-1", "the output is on again")

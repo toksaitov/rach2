@@ -37,7 +37,7 @@ A held client whose connection the server ends says that its `until` failed, whi
 
 ### A screen's timer
 
-The case `idle`, whose checks are in `idle.py`, uses the disk of `xfce.nix` too. The power manager's settings of both an account at the machine and a remote one switch the screen off after one idle minute, the shortest it takes. `swayidle` in the remote desktop must report a fresh notification after its compositor has counted 90 idle seconds. An early exit of the desktop or the timer fails the case.
+The case `idle`, whose checks are in `idle.py`, uses the disk of `xfce.nix` too. The power manager's settings of both an account at the machine and a remote one switch the screen off after one idle minute, the shortest it takes. `swayidle` in the remote desktop must report a fresh notification after its compositor has counted 90 idle seconds. An early exit of the desktop or the timer fails the case. The picture of the machine's screen that a key must bring back is taken after the screen's first dark minute and a key, once two pictures in a row agree, since a desktop just logged in may still be drawing its background on a loaded host; it must come back after a second dark minute and a key, and a screen that goes dark again first fails the case.
 
 * The remote desktop keeps its output on, its connected client and the unsaved text in Mousepad.
 * The machine's own screen goes off, and a key brings back the picture from before, with the same compositor, panel and editor.
