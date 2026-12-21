@@ -1937,11 +1937,14 @@ static int ahci_port_reset(struct ahci_disk *d)
 }
 
 /**
- * End every queued command of `d` with `EIO` after a failure that `why`
- * says the device's log does not pin on one of them, `is` the port's
- * interrupt status: the port is reset first, so that none of them is
- * still in flight when its request and its buffer are given back. Under
- * the port's lock with interrupts off.
+ * End every queued command of `d` with `EIO` after a failure that pins on
+ * none of them, `why` saying how: the device's log names none, or they have
+ * not all answered within a polled caller's bound. `is` is the port's
+ * interrupt status. The port is reset first, so that none of them is still
+ * in flight when its request and its buffer are given back: stopping the
+ * engine ends no queued command (`ahci_port_reset`), and one the device
+ * finished later would move its data through a freed buffer. Under the
+ * port's lock with interrupts off.
  */
 static void ahci_queued_reset(struct ahci_disk *d, uint32_t is, const char *why)
 {
@@ -2021,28 +2024,6 @@ static void ahci_queued_failed(struct ahci_disk *d, uint32_t is)
          "port %d: a queued command failed: tag %d, status 0x%X, error 0x%X; "
          "%d commands run again alone",
          d->port, (int)tag, (unsigned)d->logbuf[2], (unsigned)d->logbuf[3], (int)n);
-}
-
-/**
- * Fail every queued command of `d` with `EIO` after the port's recovery,
- * when a polled caller's drain has waited its bound for them. Under the
- * port's lock.
- */
-static void ahci_queued_lost(struct ahci_disk *d)
-{
-    uint32_t t;
-
-    (void)ahci_io_error(d);
-    klog(KLOG_WARN, "ahci", "port %d: queued commands failed: no answer in five seconds", d->port);
-    for (t = 0; t < AHCI_TAGS; t++) {
-        if (d->sactive & (1u << t)) {
-            struct block_request *r = d->tag_req[t];
-
-            d->sactive &= ~(1u << t);
-            d->tag_req[t] = 0;
-            block_request_complete(r, d->tag_generation[t], -EIO);
-        }
-    }
 }
 
 /**
@@ -2140,7 +2121,9 @@ static void ahci_start_next(struct ahci_disk *d)
  * left. A fatal error is answered as the interrupt answers it
  * (`ahci_queued_failed`), which ends the requests in flight or puts them
  * back on the queue; commands that have not all ended within five seconds
- * fail with `-EIO` after the port's recovery (`ahci_queued_lost`).
+ * fail with `-EIO` after a port reset (`ahci_queued_reset`), as libata
+ * resets a link whose command timed out (`ata_eh_link_autopsy`,
+ * drivers/ata/libata-eh.c).
  */
 static void ahci_drain_queued(struct ahci_disk *d)
 {
@@ -2168,7 +2151,7 @@ static void ahci_drain_queued(struct ahci_disk *d)
         if (is & AHCI_PxIS_FATAL) {
             ahci_queued_failed(d, is);
         } else if (spin == 0) {
-            ahci_queued_lost(d);
+            ahci_queued_reset(d, is, "no answer in five seconds");
         }
     }
 }

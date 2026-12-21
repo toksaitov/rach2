@@ -2206,12 +2206,14 @@ static void ncq_nolog_rows(void)
  * Check a polled command on a disk with queued commands in flight: it
  * finishes them first, counted as a drain, then runs alone; and queued
  * commands that never end fail with EIO after the drain's five seconds,
- * logged, before it runs.
+ * logged, once the port is reset, which ends them in the device, so that
+ * the polled command runs with none in flight.
  */
 static void ncq_drain_rows(void)
 {
     static uint8_t buf[512];
     struct ahci_disk *d = ncq_port();
+    unsigned resets = p0_resets;
 
     CHECK("the drain row starts a port", d != 0);
     if (!d) {
@@ -2232,6 +2234,9 @@ static void ncq_drain_rows(void)
           ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0) == 0 &&
               ncq_answered(3, -EIO) && ncq_answered(4, -EIO) && d->sactive == 0 &&
               ahci_warnings == 1 && drains == 2);
+    CHECK("the port is reset before they fail, so none is in flight beside the polled command",
+          p0_resets == resets + 1 && ncq_held == 0 && alone_beside == 0 && alone_count == 2 &&
+              alone_ops[1] == ATA_IDENTIFY && (reg[P0 + P_CMD] & CMD_ST));
 }
 
 /** Check native command queuing. */
