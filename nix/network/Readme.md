@@ -26,6 +26,7 @@ A connection is a keyfile in `/etc/NetworkManager/system-connections`, mode 0600
 ## Interfaces
 
 * `networking.networkmanager` of NixOS, with `dhcp=internal`: NetworkManager's own DHCP client, on the cable and the Wi-Fi.
+* `keep-configuration=no` under `[device]`: NetworkManager applies its own connection, DHCP among it, to each card it manages, whatever the card had when it started. Rach2 brings each card up as it probes it, for netconsole, so the card already has its IPv6 link-local address, which NetworkManager would otherwise take as a setup made outside it and leave alone.
 * Wi-Fi's backend is wpa_supplicant 2.12, as NixOS's `networking.wireless` runs it for NetworkManager: `wpa_supplicant.service`, which D-Bus also starts as `fi.w1.wpa_supplicant1`, with no interface of its own, so that NetworkManager alone adds `wlan0` to it and says what it joins.
 * MAC addresses are the cards' own: `wifi.scan-rand-mac-address=false`, and `preserve` for the address of a Wi-Fi or a wired connection.
 * `tailscale0`, `docker0`, `br-*`, `veth*` and `lo` are unmanaged, and stay with Tailscale, Docker and the kernel.

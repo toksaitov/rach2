@@ -50,6 +50,10 @@ in
     # while it is connected, and the Wi-Fi's once the cable loses carrier and
     # NetworkManager takes its connection down.
     settings = {
+      # Rach2 brings each card up as it probes it, for netconsole, so the
+      # card has an IPv6 link-local address before NetworkManager starts,
+      # which would take it as configured from outside and run no DHCP on it.
+      device.keep-configuration = "no";
       connection-eth0 = {
         match-device = "interface-name:eth0";
         "ipv4.route-metric" = 100;
