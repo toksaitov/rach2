@@ -1,0 +1,103 @@
+.Dd December 21, 2026
+.Dt RACH2-LABWC-SETTINGS 1
+.Os
+.Sh NAME
+.Nm rach2-labwc-settings
+.Nd set the keyboard, the mouse and touchpad, and the windows of the desktop
+.Sh SYNOPSIS
+.Nm
+.Cm keyboard | mouse | windows | workspaces
+.Sh DESCRIPTION
+.Nm
+belongs to the Lenovo's NixOS system, whose Settings Manager starts it as
+.Dq Keyboard ,
+.Dq Mouse and Touchpad ,
+.Dq Window Manager
+and
+.Dq Workspaces .
+Xfce's own dialogs of the keyboard, the mouse and the window manager set
+X11 alone; under the labwc compositor these four set what labwc reads.
+Each change is written to the account's files at once and labwc reads them
+again, as
+.Nm labwc Fl -reconfigure
+does, so that it takes effect in the session; Close only closes the window.
+.Bl -tag -width Ds
+.It Cm keyboard
+Behavior sets the delay before a held key repeats and the repeats a
+second, with a field to try them.
+Application Shortcuts lists the shortcuts that run a command: a double
+click on a command changes it, and one on a shortcut, or Edit, asks for
+its keys.
+Add asks for a command and then its keys, Remove takes the selected one
+away, and Reset to Defaults puts back the system's.
+Keys already given to another command or to one of labwc's own bindings,
+such as Alt+Tab, are taken from it once the user agrees.
+A key that types, or moves the cursor, needs Ctrl, Alt or Super with it.
+Layout lists the keyboard layouts, which the session begins on the first
+of, and the keys that move to the next layout.
+.It Cm mouse
+Mouse sets the buttons for the right or the left hand, the pointer's speed
+and acceleration, and natural scrolling, for every mouse.
+Touchpad sets the speed, tap to click, whether typing turns the touchpad
+off for a moment, natural scrolling, and scrolling with two fingers or
+along the edge, for every touchpad.
+.It Cm windows
+Style sets the theme of the windows' frames and the buttons of their title
+bars: on the right or the left, the window's icon, minimize, maximize,
+shade and on all workspaces; close is always there.
+Focus sets whether a window takes the focus by a click or when the mouse
+comes over it, and then whether it is raised, after a delay.
+.It Cm workspaces
+Opens the same window on its Workspaces page, which sets the number of
+workspaces and their names, which the panel's pager shows.
+.El
+.Pp
+A setting that the files do not hold shows labwc's default, or libinput's
+for a pointer.
+The program reads a file anew for each change and changes that setting
+alone, so that the rest of the file, comments among it, stays as it was.
+A copy of
+.Pa rc.xml
+that it changed is the user's from then on, which the desktop's launcher
+no longer replaces with a newer default.
+Over the remote desktop the settings are saved for the session at the
+machine, which takes them at its next login; the remote desktop keeps the
+system's.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev LABWC_PID
+The session's labwc, which is asked to read its files again.
+.It Ev XDG_CONFIG_HOME
+Where the account's files are, as
+.Pa ~/.config
+when it is not set.
+.It Ev XKB_DEFAULT_LAYOUT , XKB_DEFAULT_VARIANT , XKB_DEFAULT_OPTIONS
+The session's layouts and the keys that change them, which the Layout page
+shows while the environment file does not set them.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.config/xfce4/labwc/rc.xml
+the keyboard's repeat, the shortcuts, the pointers' settings in
+.Li <libinput>
+for the categories
+.Li non-touch
+and
+.Li touchpad ,
+the theme, the title bar's layout, the focus and the workspaces
+.It Pa ~/.config/xfce4/labwc/environment
+the layouts and their keys, as
+.Ev XKB_DEFAULT_LAYOUT ,
+.Ev XKB_DEFAULT_VARIANT
+and
+.Ev XKB_DEFAULT_OPTIONS
+.It Pa /etc/xdg/rach2-xfce/labwc
+the system's defaults, which are copied first when a file is missing
+.El
+.Sh EXIT STATUS
+.Nm
+exits 0 when its window is closed, 1 when the account's files cannot be
+read, and 2 after a wrong command line.
+.Sh SEE ALSO
+.Xr rach2-language 1 ,
+.Xr xfce 1

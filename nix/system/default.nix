@@ -38,6 +38,7 @@ let
       ../../man/man1/prism-appimage.1
       ../../man/man1/prismlauncher.1
       ../../man/man1/rach2-game.1
+      ../../man/man1/rach2-labwc-settings.1
       ../../man/man1/rach2-language.1
       ../../man/man1/rach2-profile.1
       ../../man/man1/rider.1

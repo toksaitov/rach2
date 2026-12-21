@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mouse and Touchpad
+Name[ru]=Мышь и сенсорная панель
+Comment=Set the speed, scrolling and clicks of mice and touchpads
+Comment[ru]=Скорость, прокрутка и щелчки мыши и сенсорной панели
+Exec=rach2-labwc-settings mouse
+Icon=org.xfce.settings.mouse
+Categories=XFCE;GTK;Settings;DesktopSettings;X-XFCE-SettingsDialog;X-XFCE-HardwareSettings;
+Keywords=mouse;touchpad;pointer;scrolling;tap;мышь;тачпад;
+OnlyShowIn=XFCE;

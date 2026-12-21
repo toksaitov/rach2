@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Keyboard
+Name[ru]=Клавиатура
+Comment=Edit the keyboard's repeat, application shortcuts and layouts
+Comment[ru]=Повтор клавиш, комбинации клавиш для приложений и раскладки
+Exec=rach2-labwc-settings keyboard
+Icon=org.xfce.settings.keyboard
+Categories=XFCE;GTK;Settings;DesktopSettings;X-XFCE-SettingsDialog;X-XFCE-HardwareSettings;
+Keywords=keyboard;repeat;shortcuts;layout;клавиатура;раскладка;
+OnlyShowIn=XFCE;

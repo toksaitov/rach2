@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Window Manager
+Name[ru]=Диспетчер окон
+Comment=Set the windows' theme, title bar buttons and focus
+Comment[ru]=Тема окон, кнопки заголовка и фокус
+Exec=rach2-labwc-settings windows
+Icon=preferences-system-windows
+Categories=XFCE;GTK;Settings;DesktopSettings;X-XFCE-SettingsDialog;X-XFCE-PersonalSettings;
+Keywords=window;theme;focus;title;buttons;окно;тема;фокус;
+OnlyShowIn=XFCE;

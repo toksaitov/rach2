@@ -40,6 +40,7 @@ in
     ../apps/vscode
     ../apps/zoom
     ../containers
+    ../desktop/labwc-settings
     ../desktop/no-sleep.nix
     ../desktop/screensaver.nix
     ../memory

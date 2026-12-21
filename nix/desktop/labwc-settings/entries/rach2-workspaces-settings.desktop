@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Workspaces
+Name[ru]=Рабочие места
+Comment=Set the number and the names of the workspaces
+Comment[ru]=Число и названия рабочих мест
+Exec=rach2-labwc-settings workspaces
+Icon=preferences-system-windows
+Categories=XFCE;GTK;Settings;DesktopSettings;X-XFCE-SettingsDialog;X-XFCE-PersonalSettings;
+Keywords=workspaces;desktops;pager;рабочие места;
+OnlyShowIn=XFCE;
