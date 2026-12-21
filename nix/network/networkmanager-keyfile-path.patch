@@ -1,0 +1,27 @@
+Rach2's change to NetworkManager 1.58.1: a keyfile names a relative path of
+a certificate with file://, so that it reads back as it was written.
+
+The keyfile writer of the daemon wrote a relative path as it was, which the
+reader takes as relative to the directory of keyfiles and keeps as an
+absolute path. A connection imported by nix/network/nm-import.py names the pin
+of `wifi connect`, hash://server/sha256/HASH, as its CA file, which
+NetworkManager gives wpa_supplicant as it is; the first change saved to the
+connection, a new password among them, made it a file that does not exist,
+and the network failed to join.
+---
+--- a/src/core/settings/plugins/keyfile/nms-keyfile-writer.c
++++ b/src/core/settings/plugins/keyfile/nms-keyfile-writer.c
+@@ -71,9 +71,11 @@
+                 }
+             }
+         }
+-        if (!accepted_path) {
++        if (!accepted_path && path[0] == '/') {
+             /* What we are about to write, must also be understood by the reader.
+-             * Otherwise, add a file:// prefix */
++             * Otherwise, add a file:// prefix. A relative path is always
++             * prefixed: the reader would take it as relative to the keyfile
++             * directory and keep it absolute. */
+             tmp =
+                 nm_keyfile_detect_unqualified_path_scheme(info->keyfile_dir, path, -1, FALSE, NULL);
+             if (tmp) {

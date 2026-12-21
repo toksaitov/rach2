@@ -42,6 +42,7 @@ in
     ../containers
     ../memory
     ../network
+    ../network/nm-import.nix
     ../python
   ];
 
