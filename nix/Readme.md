@@ -206,6 +206,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `apps/git/` | the GNU root's Git 2.55.0, run through `apps/gnu/`, with the root's `gh` and Git LFS, which call it, and the programs that a Git of another machine runs over SSH ([Readme](apps/git/Readme.md)) |
 | `apps/htop/` | nixpkgs' htop 3.5.3, the GNU root's version, as a program of the system ([Readme](apps/htop/Readme.md)) |
 | `apps/tools/` | nixpkgs' builds of the GNU root's command-line tools that a teacher and developer uses, from Autoconf, Bison, TinyCC, Node.js and QEMU to Vim, jq, ripgrep, tmux, FFmpeg and `dig`, and the root's coding agents through `apps/gnu/` ([Readme](apps/tools/Readme.md)) |
+| `apps/fuse/` | FUSE 2.9.9's library, headers and `fuse.pc`, built from libfuse's tag with the pinned toolchain since nixpkgs has removed FUSE 2, and the system's FUSE 3.18.2's with `fuse3.pc`, where the compiler, the linker and pkg-config of an account's session find them ([Readme](apps/fuse/Readme.md)) |
 | `apps/obs/`, `apps/zoom/` | the GNU root's OBS Studio 30.2.3 and Zoom Workplace 7.2.5.6661, run through `apps/gnu/` ([obs](apps/obs/Readme.md), [zoom](apps/zoom/Readme.md)) |
 | `apps/gnu-programs/` | the GNU root's Chromium, SuperTuxKart, 0 A.D., Crysis's `crysis.sh`, glmark2 and vkcube, run through `apps/gnu/`, with the root's menu entries ([Readme](apps/gnu-programs/Readme.md)) |
 
@@ -285,7 +286,7 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 * The guest draws in software, with llvmpipe, and its sound goes nowhere.
 * Its Nix knows only the guest's own closure. Another path of the host's store can be read in `/nix/store` there, but is not installed.
 * `run.sh app` runs its command in a unit of the user's systemd, which ends with the command: a program that the command starts and leaves, as `xdg-open` does, ends with it. Start such a command from a terminal of the session.
-* An AppImage whose runtime loads the system's `libfuse.so.2`, as older ones do, does not mount itself: nixpkgs has removed FUSE 2.
+* An AppImage whose runtime loads the system's `libfuse.so.2`, as older ones do, does not mount itself: FUSE 2's library of `apps/fuse/` is for programs built on the machine, and is not among nix-ld's libraries.
 * Rach2's sound devices are OSS, and WirePlumber finds ALSA devices alone, so on Rach2 PipeWire has the two ends that [system/sound.nix](system/sound.nix) names, `/dev/dsp`'s output and input, and none for HDMI or a USB headset.
 * One account's session runs at a time, since no display manager serves Xfce's Switch User.
 * The desktop has no settings of the keyboard, the mouse or accessibility, since Xfce's work on X11 alone. The keyboards are those of [Languages and keyboards](#languages-and-keyboards), and labwc takes a touchpad's settings from the `<libinput>` section of `~/.config/xfce4/labwc/rc.xml`.

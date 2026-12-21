@@ -75,5 +75,5 @@ The coding agents run from the GNU root, the builds of the agents layer that the
 
 * `lsusb` lists no device and exits 1, since Rach2 has no `/dev/bus/usb`, and `lsusb -t` stops at an interface's `bNumEndpoints`, which Rach2's sysfs lacks; `/sys/bus/usb/devices` lists the devices.
 * `iostat` with no device named shows none, since it reads `/sys/block/DEV/stat`, which Rach2's sysfs lacks; `iostat -p ALL`, which reads `/proc/diskstats`, shows each disk and partition.
-* `pkg-config` and `pkgconf` find only the libraries that `PKG_CONFIG_PATH` names, such as those of a `nix-shell`.
+* `pkg-config` and `pkgconf` find only the libraries that `PKG_CONFIG_PATH` names, such as those of a `nix-shell`, and FUSE's, which [fuse](../fuse/Readme.md) gives.
 * No guest was booted with QEMU.

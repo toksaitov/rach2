@@ -1,9 +1,9 @@
 # The system that a release installs on the Lenovo: the desktop of module.nix
 # with every program of this milestone and the GNU root's command-line tools,
-# Docker, Tailscale, the remote desktop, pip, Wi-Fi with its window and the
-# memory settings. tools/flow/machines names this file, and beside it the
-# commands and the units that the release looks for on the machine once it
-# runs.
+# FUSE's libraries for programs built there, Docker, Tailscale, the remote
+# desktop, pip, Wi-Fi with its window and the memory settings.
+# tools/flow/machines names this file, and beside it the commands and the
+# units that the release looks for on the machine once it runs.
 {
   config,
   lib,
@@ -19,6 +19,7 @@ in
     ../apps/chatgpt
     ../apps/claude
     ../apps/clion
+    ../apps/fuse
     ../apps/games
     ../apps/git
     ../apps/gnu-programs
