@@ -375,6 +375,41 @@ static uint32_t if_flags(struct netdev *nd)
     return flags;
 }
 
+/* ethtool's command that asks for the link, with Linux's number; it and its
+ * answer are a `struct ethtool_value`, two 32-bit words. */
+#define ETHTOOL_GLINK 0x0000000au
+
+/**
+ * SIOCETHTOOL: the ethtool command at the request's `ifr_data`, for the
+ * interface it names. ETHTOOL_GLINK answers 1 while the interface is up and
+ * `netdev_running` judges its link up, as Linux's ethtool_op_get_link gives
+ * it for IFF_RUNNING; NetworkManager takes a card that answers it as able to
+ * detect carrier. Any other command is -EOPNOTSUPP, as Linux answers one the
+ * driver lacks. -ENODEV for no such interface, or -EFAULT.
+ */
+static int32_t ethtool_ioctl(uintptr_t arg)
+{
+    struct ifreq_shape ifr;
+    struct netdev *nd;
+    uint32_t value[2];
+
+    if (copy_from_user(&ifr, (const void __user *)arg, IFREQ_LEN) != 0) {
+        return -EFAULT;
+    }
+    nd = named((const uint8_t *)ifr.name);
+    if (!nd) {
+        return -ENODEV;
+    }
+    if (copy_from_user(value, (const void __user *)ifr.u.data, sizeof(value[0])) != 0) {
+        return -EFAULT;
+    }
+    if (value[0] != ETHTOOL_GLINK) {
+        return -EOPNOTSUPP;
+    }
+    value[1] = (if_flags(nd) & IFF_RUNNING) != 0;
+    return copy_to_user((void __user *)ifr.u.data, value, sizeof(value)) != 0 ? -EFAULT : 0;
+}
+
 /** A setter for `lo`: its own address and mask again, and being up, change
  * nothing and are taken; anything else is EOPNOTSUPP. */
 static int32_t loopback_set(uint32_t request, const uint8_t *ifr, const struct netdev *nd)
@@ -882,6 +917,8 @@ int32_t netif_ioctl(uint32_t request, uintptr_t arg, int family, int *handled)
     case SIOCDARP:
     case SIOCSARP:
         return arp_ioctl(request, arg);
+    case SIOCETHTOOL:
+        return ethtool_ioctl(arg);
     case SIOCGIFBR:
     case SIOCSIFBR:
     case SIOCGIFVLAN:

@@ -474,6 +474,29 @@ static long ifreq(unsigned int fd, unsigned int cmd, unsigned long arg)
 }
 
 /**
+ * SIOCETHTOOL with i386's `struct ifreq`, whose `ifr_data` is a 32-bit
+ * pointer, which the native request takes widened, as Linux's
+ * compat_ifr_data_ioctl does; the commands Rach2 answers have one layout in
+ * both ABIs.
+ */
+static long ethtool(unsigned int fd, unsigned long arg)
+{
+    struct ifreq64 r;
+    uint32_t data32;
+    uint64_t data;
+
+    k_memset(&r, 0, sizeof(r));
+    if (copy_from_user(&r, (const void __user *)arg, IFREQ32_LEN) != 0) {
+        return -EFAULT;
+    }
+    k_memcpy(&data32, r.u, sizeof(data32));
+    data = data32;
+    k_memset(r.u, 0, sizeof(r.u));
+    k_memcpy(r.u, &data, sizeof(data));
+    return ia32_ioctl_native(fd, 0x8946u, &r, sizeof(r));
+}
+
+/**
  * SIOCGIFCONF with i386's `struct ifconf`, a length and a 32-bit pointer to
  * an array of i386's 32-byte `ifreq`: the native request fills its own array
  * of the same count here, each of whose entries' first 32 bytes, the name and
@@ -676,6 +699,8 @@ static long sock(const fd_entry_t *e, unsigned int fd, unsigned int cmd, unsigne
     case 0x8937u: /* SIOCSIFHWBROADCAST */
     case 0x8942u: /* SIOCGIFTXQLEN */
     case 0x8943u: /* SIOCSIFTXQLEN */
+    case 0x8946u: /* SIOCETHTOOL */
+        return ethtool(fd, arg);
     case 0x8947u: /* SIOCGMIIPHY */
     case 0x8948u: /* SIOCGMIIREG */
     case 0x8949u: /* SIOCSMIIREG */

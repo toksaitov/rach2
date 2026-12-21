@@ -43,6 +43,7 @@
 #define SIOCDELRT      0x890c
 #define SIOCDARP       0x8953
 #define SIOCSARP       0x8955
+#define SIOCETHTOOL    0x8946
 
 /* The bridge and VLAN requests of brctl(8) and vconfig(8), which Linux
  * answers with ENOPKG when neither module is in the kernel. */

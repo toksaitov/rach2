@@ -857,6 +857,18 @@ when the interface has no IPv4 address.
 returns
 .Er EOPNOTSUPP ;
 wireless stations use nl80211 instead of wireless extensions.
+.Dv SIOCETHTOOL
+takes in the ifreq's
+.Va ifr_data
+a pointer to an ethtool command:
+.Dv ETHTOOL_GLINK
+sets the second word of its
+.Vt "struct ethtool_value"
+to 1 while the interface is up and its link is, as
+.Dv IFF_RUNNING
+says, and to 0 otherwise, as Linux does, and every other command fails
+with
+.Er EOPNOTSUPP .
 .Pp
 .Dv SIOCSIFADDR ,
 .Dv SIOCSIFNETMASK ,
