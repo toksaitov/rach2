@@ -58,14 +58,18 @@
  * the holds, the waiter's calls and the longest of them for the record, as
  * `MEMPROBE ZAP: ...`; a time is not judged.
  *
- * `memprobe hog`: the probe takes anonymous memory a page at a time, each
- * page backed through a `read` of `/dev/zero` into it, until the kernel
- * refuses a page, which it does with EFAULT from the read once the free
- * memory is inside the reserve kept for root; then a fork must be refused
- * with ENOMEM, the probe prints "MEMPROBE HOG: fork refused with ENOMEM",
- * and it waits in pause holding what it took until it is killed, ignoring the
- * hangup its shell's exit sends. The mount suite then logs in as root beside
- * it and kills it.
+ * `memprobe hog`, under vm.overcommit_memory 2 as an ordinary user: the
+ * probe maps anonymous memory a megabyte at a time and writes each page,
+ * until an mmap is refused with ENOMEM, which it is once the committed
+ * memory would pass CommitLimit less vm.admin_reserve_kbytes, the share
+ * Linux keeps for a caller with CAP_SYS_ADMIN; then a fork, which commits a
+ * copy of every region, must be refused with ENOMEM, the probe prints
+ * "MEMPROBE HOG: fork refused with ENOMEM", and it waits in pause holding
+ * what it took until it is killed, ignoring the hangup its shell's exit
+ * sends. The mount suite then logs in as root beside it, in the room the
+ * reserve kept, and kills it. Under the other policies nothing refuses a
+ * runaway short of memory, which reclaim or the OOM killer then ends, so
+ * the probe fails at once unless the policy is 2.
  *
  * The probe executes itself as `/memprobe`, or by the absolute path it was
  * started by (probe_args.h), as a native run starts it from its workspace.
@@ -811,21 +815,20 @@ static void run_zap(unsigned mib)
 }
 
 #define SIGHUP 1
-#define EFAULT 14
 
 /** `memprobe hog`, the rows of the opening comment; does not return. */
 static void run_hog(void)
 {
-    int zero = syscall3(SYS_OPEN, (long)"/dev/zero", 0, 0);
     struct {
         unsigned long handler, flags, restorer;
         unsigned long long mask;
     } act;
+    unsigned long base;
     unsigned taken = 0;
     int pid;
 
-    if (zero < 0) {
-        fail("open /dev/zero");
+    if (read_text("/proc/sys/vm/overcommit_memory") < 1 || text[0] != '2') {
+        fail("vm.overcommit_memory is not 2");
     }
     act.handler = 1; /* SIG_IGN */
     act.flags = 0;
@@ -834,29 +837,19 @@ static void run_hog(void)
     if (syscall4(SYS_RT_SIGACTION, SIGHUP, (long)&act, 0, 8) != 0) {
         fail("ignoring SIGHUP");
     }
-    for (;;) {
-        unsigned long base = mmap_anon(1u << 20);
+    while (!sys_failed((long)(base = mmap_anon(1u << 20)))) {
         unsigned off;
-        int refused = 0;
 
-        if (sys_failed((long)base)) {
-            break; /* no room for the region: the reserve reached another way */
-        }
         for (off = 0; off < (1u << 20); off += PAGE) {
-            int r = syscall3(SYS_READ, zero, (long)(base + off), 16);
-
-            if (r == -EFAULT) {
-                refused = 1;
-                break;
-            }
-            if (r != 16) {
-                fail("a read of /dev/zero into a fresh page");
-            }
-            taken++;
+            *(volatile unsigned char *)(base + off) = 1;
         }
-        if (refused) {
-            break;
-        }
+        taken++;
+    }
+    if ((long)base != -ENOMEM) {
+        fail("an mmap past the commit limit was not refused with ENOMEM");
+    }
+    if (taken == 0) {
+        fail("the commit limit refused the first megabyte");
     }
     pid = syscall1(SYS_FORK, 0);
     if (pid == 0) {
@@ -866,8 +859,11 @@ static void run_hog(void)
         if (pid > 0) {
             wait_status(pid);
         }
-        fail("the fork at the reserve was not refused with ENOMEM");
+        fail("the fork at the commit limit was not refused with ENOMEM");
     }
+    print("MEMPROBE HOG: ");
+    print_num(taken);
+    puts(" MiB committed");
     puts("MEMPROBE HOG: fork refused with ENOMEM");
     for (;;) {
         syscall0(SYS_PAUSE);

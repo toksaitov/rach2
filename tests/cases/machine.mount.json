@@ -619,7 +619,7 @@
     },
     {
       "case_id": "machine.mount.hog",
-      "behavior": "the test account's memprobe takes every frame outside the reserve and its fork is refused with ENOMEM, and root still logs in at the console and kills it, which is what the reserve is for",
+      "behavior": "under vm.overcommit_memory 2 the test account's memprobe commits all the memory CommitLimit leaves outside vm.admin_reserve_kbytes and its fork is refused with ENOMEM, and root still logs in at the console and kills it, which is what the reserve is for, as in Linux",
       "units": ["mount"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -627,15 +627,16 @@
       "requirements": {"host_api": "c", "tools": [], "features": {}},
       "execution": {"program": "mount_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case ends the machine and removes the disk copy, which it keeps after a failure"},
       "steps": [
-        {"step_id": "hog", "stage": "execute", "machine": "login", "does": "boot os-real on the copy, mount the FAT32 partition as root, run memprobe hog as the test account, log in as root again to kill it, and end the machine with QMP's quit"}
+        {"step_id": "hog", "stage": "execute", "machine": "login", "does": "boot os-real on the copy, mount the FAT32 partition and set the overcommit policy as root, run memprobe hog as the test account, log in as root again to kill it, and end the machine with QMP's quit"}
       ],
       "machines": [
         {"machine_id": "login", "qemu": {"kernel": "kernel", "initrd": "os-real", "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
       ],
       "assertions": [
         {"assertion_id": "mounted", "checks": "root mounts the FAT32 partition, which holds memprobe, on /mnt", "source": "scenario"},
-        {"assertion_id": "fork-refused", "checks": "memprobe hog, run by the test account, says its fork was refused with ENOMEM once it holds every frame outside the reserve", "source": "scenario"},
-        {"assertion_id": "recovered", "checks": "root logs in again at the console, kills memprobe and reads /proc/meminfo", "source": "scenario"},
+        {"assertion_id": "limited", "checks": "root sets vm.admin_reserve_kbytes to 8192, vm.overcommit_kbytes to 32 MiB above Committed_AS and vm.overcommit_memory to 2", "source": "scenario"},
+        {"assertion_id": "fork-refused", "checks": "memprobe hog, run by the test account, says its fork was refused with ENOMEM once an mmap past CommitLimit less the admin reserve was refused", "source": "scenario"},
+        {"assertion_id": "recovered", "checks": "root logs in again at the console, in the room the admin reserve kept, kills memprobe and reads /proc/meminfo", "source": "scenario"},
         {"assertion_id": "no-probe-fail", "checks": "memprobe never says MEMPROBE FAIL", "source": "scenario"}
       ],
       "branches": [],

@@ -457,9 +457,11 @@ static void busybox(struct lc *l)
 }
 
 /**
- * Run the case of the memory reserve on os-real: the test account takes
- * every frame outside the reserve and its fork is refused, and root still
- * logs in at the console and kills it.
+ * Run the case of the admin reserve on os-real: under vm.overcommit_memory 2,
+ * with CommitLimit 32 MiB above what is committed and vm.admin_reserve_kbytes
+ * 8 MiB, Linux's largest default, the test account commits all it may and
+ * its fork is refused, and root still logs in at the console in the room
+ * the reserve kept and kills it.
  */
 static void hog(struct lc *l)
 {
@@ -470,12 +472,19 @@ static void hog(struct lc *l)
         !login(l, m, "root", "demo-password", "# ", &at) ||
         !say(l, m, "mkdir /mnt && mount -t vfat /dev/disk0p2 /mnt && echo MOUNT\"\"ED\r", "MOUNTED",
              &at, "mounted") ||
+        !say(l, m,
+             "echo 8192 > /proc/sys/vm/admin_reserve_kbytes && "
+             "awk '/^Committed_AS:/ { print $2 + 32768 }' /proc/meminfo "
+             "> /proc/sys/vm/overcommit_kbytes && echo 2 > /proc/sys/vm/overcommit_memory && "
+             "grep -e Commit -e MemFree /proc/meminfo && echo LIM\"\"ITED\r",
+             "LIMITED", &at, "limited") ||
         !lc_type(l, m, "exit\r") || !login(l, m, "test", "test-password", "$ ", &at) ||
         !say(l, m, "/mnt/memprobe hog &\r", "MEMPROBE HOG: fork refused with ENOMEM", &at,
              "fork-refused") ||
         !lc_type(l, m, "exit\r") || !login(l, m, "root", "demo-password", "# ", &at) ||
         !say(l, m,
-             "kill -9 $(pidof memprobe) && grep MemFree /proc/meminfo && echo RECO\"\"VERED\r",
+             "kill -9 $(pidof memprobe) && grep -e Commit -e MemFree /proc/meminfo && "
+             "echo RECO\"\"VERED\r",
              "RECOVERED", &at, "recovered") ||
         !lc_quit(l, m, NULL))
         return;
@@ -487,8 +496,8 @@ int etude_scenario(struct etude_case *c)
     static const char *const busyboxes[] = {"mounted",      "listed",    "summed",  "umount-busy",
                                             "holder-ended", "unmounted", "no-vfat", "ebusy",
                                             "listing",      "bytes",     NULL};
-    static const char *const hogs[] = {"mounted", "fork-refused", "recovered", "no-probe-fail",
-                                       NULL};
+    static const char *const hogs[] = {"mounted",   "limited",       "fork-refused",
+                                       "recovered", "no-probe-fail", NULL};
     const char *ids[LC_ASSERTS + 1];
     const char *name = case_name(c);
     const struct probe_case *p;
