@@ -24,13 +24,15 @@ let
 in
 {
   # The owner's account is in wheel, whose sudo asks the account's own
-  # password and whose members Nix's daemon serves, and in Docker's group.
+  # password and whose members Nix's daemon serves, in Docker's group, and in
+  # networkmanager, whose members polkit lets change every connection.
   # Every switch and boot writes these members to /etc/group, whatever was
   # changed there by hand; a member added by hand outlasts a switch only while
   # users.mutableUsers is on.
   users.groups = lib.mkMerge [
     { wheel.members = [ account ]; }
     (lib.mkIf config.virtualisation.docker.enable { docker.members = [ account ]; })
+    (lib.mkIf config.networking.networkmanager.enable { networkmanager.members = [ account ]; })
   ];
 
   users.users = {

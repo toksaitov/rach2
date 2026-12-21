@@ -1,8 +1,8 @@
 # The system that a release installs on the Lenovo: the desktop of module.nix
 # with every program of this milestone and the GNU root's command-line tools,
 # FUSE's libraries for programs built there, Docker, Tailscale, the remote
-# desktop, pip, Wi-Fi with its window, the battery on the panel and the memory
-# settings.
+# desktop, pip, NetworkManager with its applet, the battery on the panel and
+# the memory settings.
 # tools/flow/machines names this file, and beside it the commands and the
 # units that the release looks for on the machine once it runs.
 {
@@ -41,9 +41,8 @@ in
     ../apps/zoom
     ../containers
     ../memory
+    ../network
     ../python
-    ../wifi
-    ../wifi/window.nix
   ];
 
   rach2.tailscale.enable = true;
