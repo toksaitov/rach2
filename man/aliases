@@ -899,6 +899,8 @@ swaymsg 1 sway
 swaynag 1 sway
 thunar 1 xfce-apps
 thunar-settings 1 xfce-apps
+thunar-volman 1 xfce-apps
+thunar-volman-settings 1 xfce-apps
 update-desktop-database 1 desktop-file-utils
 v4l2-compliance 1 v4l-utils
 v4l2-ctl 1 v4l-utils
