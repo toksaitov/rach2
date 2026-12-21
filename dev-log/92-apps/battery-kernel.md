@@ -4,7 +4,7 @@ The kernel half of the battery: `rach2/sys/acpi/power_supply.c`, the ACPI batter
 
 ## The suite
 
-`ARCH=i686 RACH2_CASES=machine.acpi.battery tests/run acpi`, and the same with `ARCH=x86_64`, passed each assertion: ACPICA up with no error, psyprobe's reading of the files, and the uevents of an unplug, a plug of which the firmware notifies the battery alone, a worn battery, and the battery taken out and put back. `tests/host/power_supply_hosttest.c` passed alone under ASan and UBSan.
+`ARCH='i686 x86_64' RACH2_CASES=machine.acpi.battery tests/run acpi` passed each assertion on both, in 61 s each: ACPICA up with no error, psyprobe's reading of the files, and the uevents of an unplug, a plug of which the firmware notifies the battery alone, a worn battery, the battery taken out and put back, and a drain with no Notify, whose `change` the refresh of every minute sent, through the timed work of ACPICA's thread. `tests/host/power_supply_hosttest.c` passed alone under ASan and UBSan.
 
 ## The installed system on Rach2
 
