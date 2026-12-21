@@ -131,3 +131,8 @@ Differences from Linux that hold nothing, and faults seen once and not seen agai
 * #6590's step 9: ran in the fresh install, all 19 lines of installcheck.
 * `/data`'s `e2fsck` after the power cut: status 0.
 * The post on #6586 that asked its reader to run a program is gone.
+
+## The end review's findings
+
+* 1, a drain's queued commands failed after five seconds without a port reset (#6713): confirmed and fixed. `ahci_queued_lost` only stopped and started the engine, which ends no queued command, and then gave back every request and its buffer, so the device could still finish one through freed memory. The drain now ends them through `ahci_queued_reset`, which resets the port with COMRESET first, as libata resets a link whose command timed out. `ahci_hosttest`'s drain row checks the reset and that the polled command then runs with none in flight; the row fails on the driver without the fix.
+* 12, `diskcmd.c` named `ahci_build_command` as where the AHCI driver judges a command (#6713): confirmed and fixed. It names `ahci_build_slot`, which builds every command the driver sends, queued or not.
