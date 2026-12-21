@@ -760,14 +760,3 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: a local patch, `nix/network/networkmanager-keyfile-path.patch`, has the daemon write every relative path with `file://`, in the commit "Import the networks of the GNU root's and this system's wpa_supplicant files into NetworkManager's keyfiles once each, before NetworkManager starts, with the university's certificate pin kept through NetworkManager's own saves of the keyfile".
 * Status: unreported.
 * Next: check NetworkManager's main branch for a change to `cert_writer`, then report it with the reproduction and the patch.
-
-## Xen's shared info selftest waits for unrelated runnable work
-
-* Project: Linux 6.12.115, `linux-6.12.115.tar.xz`, SHA-256 `0ec90fe4b20422b1b664b77e6d2dde22b40bd41e7eb2cad8ac8739a4749cb1bb`.
-* Fails: `tools/testing/selftests/kvm/x86_64/xen_shinfo_test.c:699-708` yields until the thread's run delay has grown by 50 us. On a processor with no other runnable thread a yield need not put the caller onto a queue, so the count need never grow. The selftest supplies no competing thread at that point. Linux's `steal_time.c` supplies one on the same processor.
-* Found: 2026-12-21, testing PC, milestone 92, task #6750, while reading the release's stopped selftests case on the max-svm profile.
-* Reproduction: run the unpatched selftest with `-v` on a quiet processor, with no other runnable threads there. A reproduction of the stopped release case still needs its last internal check: that run did not enable verbose output.
-* Evidence: the release's kept `machine.kvm.selftests.x86_64.r0` has 61 completed tests, then the start of `xen_shinfo_test` and its random seed, followed by termination. The gap bound was 2,400 s; the completed tests totalled 2,186 guest seconds, and the interval between staging and stopping was 4,611 host seconds. The nested-profile case in the same run passed this test in 5 s. The console contains no later test output; the capture has one final register snapshot and no KVM exit counters. It cannot identify which check was waiting.
-* Rach2: `vendor/gnu/kvm/xen-shinfo-steal-time.patch` supplies a competing thread for this check alone, keeps the run-delay assertion and restores affinity. The lists now request line-buffered verbose output so a subsequent failure identifies its last check.
-* Status: unreported.
-* Next: confirm the release's rerun, and reproduce the unpatched loop on Linux with Xen enabled.
