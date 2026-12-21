@@ -2426,6 +2426,21 @@ static int oom_space_dying(struct mm *mm)
     return reaped || (users == 0 && waited < OOM_REAP_WAIT);
 }
 
+/** Whether `mm` is on the list of the victims' spaces. */
+static int oom_space_listed(const struct mm *mm)
+{
+    const struct mm *s;
+
+    for (s = oom_spaces; s && s != mm; s = s->oom_next) {
+    }
+    return s != NULL;
+}
+
+/** `oom_space_dying` may sleep, and the big lock goes meanwhile, so the walk
+ * holds the space's record across it: the space's last user may free it and
+ * take it off the list (`mem_oom_freed`), or another walk may take it off
+ * once reaped. The walk then starts again from the list's head, since its
+ * place in the list is gone, as a space taken off never comes back on. */
 int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg)
 {
     struct mm **link = &oom_spaces, *mm;
@@ -2434,11 +2449,19 @@ int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg)
         if (mm->reaped) {
             *link = mm->oom_next;
             mm_unhold(mm);
-        } else if ((!member || member(mm->oom_group, arg)) && oom_space_dying(mm)) {
-            return 1;
-        } else {
-            link = &mm->oom_next;
+            continue;
         }
+        if (member && !member(mm->oom_group, arg)) {
+            link = &mm->oom_next;
+            continue;
+        }
+        mm_hold(mm);
+        if (oom_space_dying(mm)) {
+            mm_unhold(mm);
+            return 1;
+        }
+        link = oom_space_listed(mm) ? &mm->oom_next : &oom_spaces;
+        mm_unhold(mm);
     }
     return 0;
 }
