@@ -29,7 +29,7 @@
  * left reads whole, the mount is still writable, and the volume unmounts,
  * after which `e2fsck -fn` judges it.
  *
- * `lockwaitprobe order`, with the same volume and no lag, on one processor
+ * `lockwaitprobe order [N]`, with the same volume and no lag, on one processor
  * or more: ORDER_CROWD processes use one file again and again beside one that
  * asks for the file's lock ORDER_TAKES times: a writer beside readers, a
  * reader beside writers, a process that maps the file and touches it beside
@@ -43,7 +43,8 @@
  * ends, during it: no first waiter was woken more than LATE_MOST times past
  * its 4 ms with the lock not asked for, and no more than AFTER_MOST takes came
  * between a waiter's asking and its own take. Each row also prints the takes,
- * the crowd's sleeps and the time, which nothing judges.
+ * the crowd's sleeps and the time, which nothing judges. N, a digit, makes
+ * the rounds and the kills N times as many.
  *
  * Prints "LOCKWAITPROBE OK" and exits 0, or "LOCKWAITPROBE FAIL: " and the
  * reason and exits 1.
@@ -917,7 +918,7 @@ static void order_child(struct order *o, int who, const char *path, enum order_r
 
     for (n = 0; rc == 0 && (rounds ? n < rounds : !o->stop); n++) {
         rc = order_round(fd, role);
-        o->rounds[who] = n + 1;
+        o->rounds[who]++;
     }
     if (rc != 0) {
         o->error = rc;
@@ -1031,12 +1032,14 @@ static void order_row(struct order *o, const char *name, enum order_role crowd,
     }
 }
 
-/** The order's row of kills, as the comment at the head of the file says. */
-static void order_kills(struct order *o)
+/** The order's row of `kills` kills, as the comment at the head of the file
+ * says. */
+static void order_kills(struct order *o, long kills)
 {
     static char path[] = "/lo/k0";
     struct lock_counts was, now;
-    int pids[ORDER_CROWD], i, k, status;
+    int pids[ORDER_CROWD], i, status;
+    long k;
     unsigned x = 2654435761u;
     long start = uptime();
 
@@ -1046,7 +1049,7 @@ static void order_kills(struct order *o)
         path[5] = (char)('0' + i);
         pids[i] = order_fork(o, i, path, ORDER_WRITE, 0);
     }
-    for (k = 0; k < ORDER_KILLS; k++) {
+    for (k = 0; k < kills; k++) {
         i = (int)(next(&x) % ORDER_CROWD);
         sleep_ms(1 + next(&x) % 8u);
         syscall2(SYS_KILL, pids[i], SIGKILL);
@@ -1071,8 +1074,9 @@ static void order_kills(struct order *o)
     }
 }
 
-/** `lockwaitprobe order`: see the file's comment. */
-static void run_order(void)
+/** `lockwaitprobe order`, with `times` times the rounds and the kills: see
+ * the file's comment. */
+static void run_order(long times)
 {
     static char path[] = "/lo/k0";
     struct order *o;
@@ -1093,11 +1097,12 @@ static void run_order(void)
     }
     write_all(fd, buf, ORDER_BYTES, "the write of /lo/f");
     syscall1(SYS_CLOSE, fd);
-    order_row(o, "a writer beside readers", ORDER_READ, ORDER_WRITE, 0, ORDER_TAKES);
-    order_row(o, "a reader beside writers", ORDER_WRITE, ORDER_READ, 0, ORDER_TAKES);
-    order_row(o, "faults beside both", ORDER_BOTH, ORDER_FAULT, 0, ORDER_TAKES);
-    order_row(o, "a writer of nice 19 beside both", ORDER_BOTH, ORDER_WRITE, 19, ORDER_NICE_TAKES);
-    order_kills(o);
+    order_row(o, "a writer beside readers", ORDER_READ, ORDER_WRITE, 0, times * ORDER_TAKES);
+    order_row(o, "a reader beside writers", ORDER_WRITE, ORDER_READ, 0, times * ORDER_TAKES);
+    order_row(o, "faults beside both", ORDER_BOTH, ORDER_FAULT, 0, times * ORDER_TAKES);
+    order_row(o, "a writer of nice 19 beside both", ORDER_BOTH, ORDER_WRITE, 19,
+              times * ORDER_NICE_TAKES);
+    order_kills(o, times * ORDER_KILLS);
     for (i = 0; i < ORDER_CROWD; i++) {
         path[5] = (char)('0' + i);
         fd = syscall3(SYS_OPEN, (long)path, O_RDWR, 0);
@@ -1148,7 +1153,7 @@ void probe_main(unsigned long *sp)
     } else if (argc >= 2 && same(argv[1], "stress")) {
         run_stress();
     } else if (argc >= 2 && same(argv[1], "order")) {
-        run_order();
+        run_order(argc >= 3 && argv[2][0] >= '1' && argv[2][0] <= '9' ? argv[2][0] - '0' : 1);
     } else {
         fail("usage: lockwaitprobe lag|stress|order");
     }
