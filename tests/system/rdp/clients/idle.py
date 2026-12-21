@@ -179,7 +179,7 @@ def both(guest):
               "expect-clip unsaved")
     # A key starts the local desktop's minute again, for a picture before it.
     guest.driver("keys", "shift")
-    guest.command(f"/run/as {LOCAL} sh -c 'until wlrctl toplevel list | grep -q mousepad; "
+    guest.command(f"/run/as -m {LOCAL} sh -c 'until wlrctl toplevel list | grep -q mousepad; "
                   "do sleep 0.2; done'")
     before = picture(guest)
     local, remote = programs(guest, LOCAL), programs(guest, USER)

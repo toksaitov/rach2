@@ -176,23 +176,33 @@ class Guest:
             raise RuntimeError(f"rdp-probe exited {result}, expected {status}")
 
     def install_as(self):
-        """Give the guest /run/as USER COMMAND..., which runs a command in the
-        user's remote desktop, with the environment and the group of its
+        """Give the guest /run/as [-m] USER COMMAND..., which runs a command in
+        the user's remote desktop, with the environment and the group of its
         panel, so that it belongs to that login session. The panel is the one
         whose runtime directory is not the user's own, which a desktop at the
-        machine has."""
+        machine has; with -m it is that desktop's, in the user's own."""
         script = """#!/bin/sh
-            uid=$(id -u "$1") gid=$(id -g "$1") && shift || exit 1
+            machine=
+            [ "$1" != -m ] || { machine=1; shift; }
+            user=$1 uid=$(id -u "$1") gid=$(id -g "$1") && shift || exit 1
             panel() {
                 for p in $(pgrep -u "$uid" xfce4-panel); do
                     e=$(tr '\\000' '\\n' < "/proc/$p/environ") || continue
-                    printf '%s\\n' "$e" | grep -qx "XDG_RUNTIME_DIR=/run/user/$uid" ||
-                        { echo "$p"; return 0; }
+                    if printf '%s\\n' "$e" | grep -qx "XDG_RUNTIME_DIR=/run/user/$uid"; then
+                        [ -z "$machine" ] || { echo "$p"; return 0; }
+                    elif [ -z "$machine" ]; then
+                        echo "$p"
+                        return 0
+                    fi
                 done
                 return 1
             }
             until p=$(panel); do
-                pgrep -u "$uid" -x rdp-session > /dev/null || exit 1
+                if [ -n "$machine" ]; then
+                    systemctl is-active -q "desktop-session@$user" || exit 1
+                else
+                    pgrep -u "$uid" -x rdp-session > /dev/null || exit 1
+                fi
                 sleep 1
             done
             while IFS= read -r v; do
