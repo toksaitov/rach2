@@ -30,4 +30,12 @@ The run at 73ff473b0e, with task 6730's kernel fixes, again passed the unattende
 
 The run at bb0e510393 passed the fallback and printed `rach2-health: extra_network: ok` in the enabled candidate. The login prompt had already been printed before the health verdict. The case asks for a fresh prompt before checking the adoption record, as the generation cases do.
 
+The same case at 183a2a134e passed on the testing host. The failed candidate restarted on its own and the enabled candidate printed `rach2-health: extra_network: ok` at 31.534881 seconds of guest uptime. The case checked the running, candidate and fallback records and pinged the tailnet peer again. Its output was:
+
+```
+network-trial: failed candidate fell back with its network
+network-trial: both peers answered and the candidate was adopted
+tailscale-installed: network-trial: pass
+```
+
 The Lenovo's check is part of the coordinated NetworkManager trial; the peers file must be put on that root first, using the real peers as described in `nix/Readme.md`.
