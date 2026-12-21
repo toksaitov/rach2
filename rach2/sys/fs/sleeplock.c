@@ -31,35 +31,16 @@ static struct lockdep_key unrecorded_key;
  * that makes them. */
 #define DEP_CALLER ((uintptr_t)(const char *)__builtin_return_address(0))
 
-/*
- * A waiter of `lock`, on its own stack, on the lock's list from the time it
- * finds the lock held until the lock is handed to it or it leaves. Only the
- * give that hands it the lock sets `granted`, under the list's lock, and
- * touches the record no more after that, since the waiter may return at
- * once. It begins with the lock, which a host test's hook on the wait reads
- * to name the lock waited on (tests/host/ext2_hosttest.c `wait_kind`).
- */
-struct sleep_waiter {
-    struct sleep_lock *lock;
-    struct sleep_waiter *next;     /* the waiter after it, or NULL */
-    struct sleep_waiter *prev;     /* the waiter before it, or NULL */
-    volatile unsigned int granted; /* 1 once the lock is handed to it */
-    int killable;                  /* SIGKILL ends the wait (`sleep_lock_take_killable`) */
-};
+/* How long the first waiter lets others take a freed lock before it asks for
+ * the next give to hand it over, in microseconds: the 4 ms of Linux's rwsem
+ * (RWSEM_WAIT_TIMEOUT, kernel/locking/rwsem.c), whose `i_rwsem` a node's
+ * lock stands for. */
+#define SLEEP_LOCK_PATIENCE_US 4000u
 
 /** The calling thread's ID, 0 before the first process runs. */
 static int sleep_caller(void)
 {
     return current_proc ? (int)current_proc->pid : 0;
-}
-
-/** The wait condition of `sleep_lock_take`: the lock is handed to the
- * waiter `arg`, a `struct sleep_waiter`. */
-static int sleep_my_turn(void *arg)
-{
-    const struct sleep_waiter *w = arg;
-
-    return w->granted != 0;
 }
 
 /** Whether the calling thread has SIGKILL pending, its own or its
@@ -70,79 +51,117 @@ static int sleep_killed(void)
            ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
 }
 
-/** The wait condition of a killable take: the caller's turn, as
- * `sleep_my_turn`, or SIGKILL pending, which `wq_wait_event_killable`
- * needs of its condition. */
-static int sleep_turn_or_killed(void *arg)
+/**
+ * Whether the waiter `arg`, a `struct sleep_waiter`, has something to do
+ * (`sleep_turn`): the lock was handed to it or stands free, or its take is
+ * killable and SIGKILL is pending, which `wq_wait_event_killable` needs of
+ * its condition. The condition of its sleep.
+ */
+static int sleep_may_turn(void *arg)
 {
-    return sleep_my_turn(arg) || sleep_killed();
+    const struct sleep_waiter *w = arg;
+
+    return w->granted || !(w->lock->state & SLEEP_LOCK_HELD) || (w->killable && sleep_killed());
+}
+
+/** Wake `w` if it sleeps, under the list's lock. The atomic exchange that
+ * let the lock go, before the call, is a full barrier, and the waiter passes
+ * one between its filing on its queue and its test (`wq_wait`): either
+ * its test sees the lock let go or this read sees it on the queue. */
+static void sleep_wake(struct sleep_waiter *w)
+{
+    if (wq_active(&w->wq)) {
+        wq_wake_all(&w->wq);
+    }
+}
+
+/** Take `w` off its lock's list, under the list's lock. The caller sets the
+ * lock's state, which says whether a waiter is listed. */
+static void sleep_unlist(struct sleep_waiter *w)
+{
+    struct sleep_lock *l = w->lock;
+
+    if (w->prev) {
+        w->prev->next = w->next;
+    } else {
+        l->first = w->next;
+    }
+    if (w->next) {
+        w->next->prev = w->prev;
+    } else {
+        l->last = w->prev;
+    }
 }
 
 /**
- * Hand `l` to its first waiter, or free it when none is listed, for the
- * last give of a hold whose state is queued, or for a killed waiter the
- * lock was handed to as it left. The lock stays queued while another
- * waiter is listed and becomes held when the list empties, so that the
- * new holder's give needs no list. The exchange that hands the lock on is a
- * full barrier before the read of the queue, and the waiter passes one
- * between its filing on the queue and its test of `granted` (`wq_wait`):
- * either the waiter's test sees the lock handed or this read sees the
- * waiter. A waiter that was handed the lock may return at once, so the
- * record is not touched after the exchange.
+ * Let `l` go with waiters listed, or with none when a killed waiter it was
+ * handed to was the last, under the list's lock. The first waiter is
+ * handed the lock when it asked for that; otherwise the lock stands free,
+ * the first waiter is woken and stays listed, and whoever runs first takes
+ * it, as Linux's rwsem and mutex leave a freed lock to be taken until the
+ * first waiter asks for the handoff (`rwsem_try_write_lock`,
+ * `__mutex_unlock_slowpath`). A lock handed to a waiter that sleeps is
+ * nobody's to use until the scheduler has run that waiter: with more ready
+ * threads than processors, a lock always handed on made every fault on a
+ * page of a shared library a sleep, for as long as programs kept starting.
  */
 static void sleep_pass(struct sleep_lock *l)
 {
-    uint32_t irq = spin_lock_irqsave(&l->wait_lock);
     struct sleep_waiter *w = l->first;
 
-    if (w) {
-        l->first = w->next;
-        if (l->first) {
-            l->first->prev = 0;
-        } else {
-            l->last = 0;
+    if (!w) {
+        (void)arch_atomic_xchg(&l->state, SLEEP_LOCK_FREE);
+        return;
+    }
+    if (w->handoff) {
+        sleep_unlist(w);
+        l->passed = 1;
+        if (!l->first) {
             (void)arch_atomic_xchg(&l->state, SLEEP_LOCK_HELD);
         }
         (void)arch_atomic_xchg(&w->granted, 1u);
     } else {
-        (void)arch_atomic_xchg(&l->state, SLEEP_LOCK_FREE);
+        (void)arch_atomic_xchg(&l->state, SLEEP_LOCK_OPEN);
     }
-    spin_unlock_irqrestore(&l->wait_lock, irq);
-    if (wq_active(&l->wq)) {
-        wq_wake_all(&l->wq);
-    }
+    sleep_wake(w);
 }
 
 /**
  * File `w` at the end of its lock's list, for a taker that found the lock
- * held: 0 once filed, 1 when the lock was freed meanwhile and the caller
- * took it instead, or -EINTR, with nothing filed, when the take is killable
- * and SIGKILL is pending. The state becomes queued before the record is
- * filed, both under the list's lock, so that a give that finds the state
- * held finds no waiter, and one that finds it queued takes the list's lock
- * after the filing.
+ * taken: 0 once filed, 1 when the lock was let go meanwhile, or stands free
+ * for its waiters, and the caller took it instead, or -EINTR, with nothing
+ * filed, when the take is killable and SIGKILL is pending. The state becomes
+ * queued before the record is filed, both under the list's lock, so that a
+ * give that finds the state held finds no waiter, and one that finds it
+ * queued takes the list's lock after the filing.
  */
 static int sleep_enqueue(struct sleep_waiter *w)
 {
     struct sleep_lock *l = w->lock;
     uint32_t irq = spin_lock_irqsave(&l->wait_lock);
-    unsigned int s;
+    unsigned int s, to;
 
     for (;;) {
         s = l->state;
-        if (s == SLEEP_LOCK_FREE) {
-            if (arch_atomic_cmpxchg(&l->state, s, SLEEP_LOCK_HELD) == s) {
+        if (s & SLEEP_LOCK_HELD) {
+            if (w->killable && sleep_killed()) {
                 spin_unlock_irqrestore(&l->wait_lock, irq);
-                return 1;
+                return -EINTR;
             }
-        } else if (w->killable && sleep_killed()) {
-            spin_unlock_irqrestore(&l->wait_lock, irq);
-            return -EINTR;
-        } else if (s == SLEEP_LOCK_QUEUED ||
-                   arch_atomic_cmpxchg(&l->state, s, SLEEP_LOCK_QUEUED) == s) {
+            to = SLEEP_LOCK_QUEUED;
+        } else {
+            to = s | SLEEP_LOCK_HELD;
+        }
+        if (s == to || arch_atomic_cmpxchg(&l->state, s, to) == s) {
             break;
         }
     }
+    if (!(s & SLEEP_LOCK_HELD)) {
+        spin_unlock_irqrestore(&l->wait_lock, irq);
+        return 1;
+    }
+    w->asked_us = timer_now_us();
+    wait_queue_init(&w->wq);
     w->next = 0;
     w->prev = l->last;
     if (l->last) {
@@ -156,35 +175,47 @@ static int sleep_enqueue(struct sleep_waiter *w)
 }
 
 /**
- * Take `w` off its lock's list, for a taker that SIGKILL ends: the waiters
- * behind it move up, and the lock, still held, is no longer queued once
- * the list is empty. A waiter the lock was handed to as it left hands it
- * on (`sleep_pass`). Nothing is allocated, so the leave cannot fail.
+ * What the filed waiter `w` finds when it looks at its lock: 1 with the
+ * lock its own, handed to it or taken free; -EINTR when its take is killable
+ * and SIGKILL is pending, `w` off the list and the lock, if it was handed
+ * or stood free to it, passed to the waiter behind; or 0 when another has
+ * the lock, and `w` waits on. The first waiter, once it has waited
+ * SLEEP_LOCK_PATIENCE_US, then asks for the handoff, as Linux's first waiter
+ * sets RWSEM_FLAG_HANDOFF: it asks as it runs, so the lock handed to it
+ * seldom waits for the scheduler, and no thread that takes the lock again and
+ * again keeps it from a waiter for longer. Nothing is allocated, so a leave
+ * cannot fail.
  */
-static void sleep_leave(struct sleep_waiter *w)
+static int sleep_turn(struct sleep_waiter *w)
 {
     struct sleep_lock *l = w->lock;
     uint32_t irq = spin_lock_irqsave(&l->wait_lock);
+    int rc = 0;
 
-    if (w->granted) {
-        spin_unlock_irqrestore(&l->wait_lock, irq);
-        sleep_pass(l);
-        return;
-    }
-    if (w->prev) {
-        w->prev->next = w->next;
-    } else {
-        l->first = w->next;
-    }
-    if (w->next) {
-        w->next->prev = w->prev;
-    } else {
-        l->last = w->prev;
-    }
-    if (!l->first) {
-        (void)arch_atomic_xchg(&l->state, SLEEP_LOCK_HELD);
+    if (w->killable && sleep_killed()) {
+        rc = -EINTR;
+        if (w->granted) {
+            l->passed = 0;
+            sleep_pass(l);
+        } else {
+            sleep_unlist(w);
+            if (!(l->state & SLEEP_LOCK_HELD)) {
+                sleep_pass(l);
+            } else if (!l->first) {
+                (void)arch_atomic_xchg(&l->state, SLEEP_LOCK_HELD);
+            }
+        }
+    } else if (w->granted) {
+        rc = 1;
+    } else if (!(l->state & SLEEP_LOCK_HELD)) {
+        sleep_unlist(w);
+        (void)arch_atomic_xchg(&l->state, l->first ? SLEEP_LOCK_QUEUED : SLEEP_LOCK_HELD);
+        rc = 1;
+    } else if (l->first == w && timer_now_us() - w->asked_us >= SLEEP_LOCK_PATIENCE_US) {
+        w->handoff = 1;
     }
     spin_unlock_irqrestore(&l->wait_lock, irq);
+    return rc;
 }
 
 void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int flags)
@@ -209,9 +240,9 @@ void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int
     l->taken_by_cycles = 0;
     l->timed = 0;
     l->taken_waits = 0;
+    l->passed = 0;
     l->flags = flags;
     l->record = record;
-    wait_queue_init(&l->wq);
     if (!record) {
         return;
     }
@@ -234,41 +265,35 @@ void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int
  * (kernel/locking/mutex.c:350-385, 613): a hold is often shorter than a
  * sleep and a wake, and the wake of a halted processor costs an
  * interprocessor interrupt, which under a hypervisor is an exit for the
- * sender and an injection for the receiver. A lock handed to a waiter
- * ahead is waited for the same way while no waiter sleeps, since the one
- * ahead then spins too and runs at once; with one asleep, the one ahead
- * may be it, and its wake is long. Returns 1 when the lock was handed to
- * the caller, 0 when it should sleep or, in a killable take, has SIGKILL
- * pending. The holder's fields are read as hints, which only the holder
- * writes; the caller tests `granted` again.
+ * sender and an injection for the receiver. A lock with no holder named was
+ * taken this moment, which is waited for the same way, or handed to a
+ * waiter that has yet to run (`passed`), which may be long. Returns 1 when
+ * the caller should look at the lock (`sleep_turn`), 0 when it should sleep.
+ * The holder's fields are read as hints, which only the holder writes.
  */
-static int sleep_spin(const struct sleep_waiter *w)
+static int sleep_spin(struct sleep_waiter *w)
 {
     const volatile struct sleep_lock *l = w->lock;
     const struct process *owner;
 
-    for (;;) {
-        if (w->killable && sleep_killed()) {
-            return 0;
-        }
-        if (w->granted) {
-            return 1;
-        }
+    while (!sleep_may_turn(w)) {
         owner = l->owner;
         if (l->holder == -1) {
-            if (wq_active(&w->lock->wq) || !sched_spin_on(0, -1)) {
+            if (l->passed || !sched_spin_on(0, -1)) {
                 return 0;
             }
         } else if (!owner || !sched_spin_on(owner, l->owner_cpu)) {
             return 0;
         }
     }
+    return 1;
 }
 
 /** Make the caller, thread `me`, the holder of `l`, which it has just been
  * given or taken free, with one take. */
 static void sleep_own(struct sleep_lock *l, int me)
 {
+    l->passed = 0;
     l->holder = me;
     l->owner = current_proc;
     l->owner_cpu = arch_cpu_id();
@@ -289,15 +314,11 @@ static void sleep_own(struct sleep_lock *l, int me)
  * `sleep_lock_take_killable`, the checker told of the take at `caller`. A
  * take of a free lock is one compare-and-exchange of `state` and passes no
  * spinlock. A take of a held one files a record on the lock's list
- * (`sleep_enqueue`) and waits until a give hands it the lock; the order
- * costs no switch of its own, since giving the lock back does not yield,
- * and the waiter runs when the scheduler picks it. Only the holder writes
- * `holder` and `depth`, so a thread that reads itself as the holder is the
- * holder, and the holder fields are its own until its last give. The
- * wait's test is made with the waiter on the queue, so that a give between
- * the two wakes it. A killable waiter looks for SIGKILL before each spin
- * and sleep, and takes its record off the list when it finds it
- * (`sleep_leave`). 0 with `l` held, or -EINTR without it.
+ * (`sleep_enqueue`), spins while the holder runs and sleeps otherwise, and
+ * looks at the lock again after each (`sleep_turn`) until it has it. Only
+ * the holder writes `holder` and `depth`, so a thread that reads itself as
+ * the holder is the holder, and the holder fields are its own until its last
+ * give. 0 with `l` held, or -EINTR without it.
  */
 static int sleep_take(struct sleep_lock *l, int killable, uintptr_t caller)
 {
@@ -319,24 +340,20 @@ static int sleep_take(struct sleep_lock *l, int killable, uintptr_t caller)
 #endif
     w.lock = l;
     w.granted = 0;
+    w.handoff = 0;
     w.killable = killable && current_proc;
     rc = arch_atomic_cmpxchg(&l->state, SLEEP_LOCK_FREE, SLEEP_LOCK_HELD) == SLEEP_LOCK_FREE
              ? 1
              : sleep_enqueue(&w);
-    while (rc == 0 && !sleep_my_turn(&w)) {
-        if (w.killable && sleep_killed()) {
-            sleep_leave(&w);
-            rc = -EINTR;
-            break;
+    while (rc == 0) {
+        if (!sleep_spin(&w)) {
+            if (w.killable) {
+                (void)wq_wait_event_killable(&w.wq, sleep_may_turn, &w, "__mutex_lock");
+            } else {
+                (void)wq_wait_event_nointr(&w.wq, sleep_may_turn, &w);
+            }
         }
-        if (sleep_spin(&w)) {
-            continue;
-        }
-        if (w.killable) {
-            (void)wq_wait_event_killable(&l->wq, sleep_turn_or_killed, &w, "__mutex_lock");
-        } else {
-            (void)wq_wait_event_nointr(&l->wq, sleep_my_turn, &w);
-        }
+        rc = sleep_turn(&w);
     }
     if (rc < 0) {
 #ifdef RACH2_LOCKDEP
@@ -360,7 +377,17 @@ int sleep_lock_take_killable(struct sleep_lock *l)
 
 int sleep_lock_try(struct sleep_lock *l)
 {
-    if (arch_atomic_cmpxchg(&l->state, SLEEP_LOCK_FREE, SLEEP_LOCK_HELD) != SLEEP_LOCK_FREE) {
+    unsigned int s = arch_atomic_cmpxchg(&l->state, SLEEP_LOCK_FREE, SLEEP_LOCK_HELD);
+
+    if (s == SLEEP_LOCK_OPEN) {
+        uint32_t irq = spin_lock_irqsave(&l->wait_lock);
+
+        s = arch_atomic_cmpxchg(&l->state, SLEEP_LOCK_OPEN, SLEEP_LOCK_QUEUED);
+        spin_unlock_irqrestore(&l->wait_lock, irq);
+        if (s != SLEEP_LOCK_OPEN) {
+            return 0;
+        }
+    } else if (s != SLEEP_LOCK_FREE) {
         return 0;
     }
 #ifdef RACH2_LOCKDEP
@@ -408,13 +435,14 @@ static void sleep_record_hold(const struct sleep_lock *l)
 /**
  * The last give frees the holder fields, then makes a held lock free by
  * one compare-and-exchange of `state`, as Linux's `__mutex_unlock_fast`
- * frees a mutex by one atomic operation, and otherwise hands the lock to
- * the first waiter on its list (`sleep_pass`), as Linux's
- * __mutex_unlock_slowpath wakes the first waiter it finds on the lock's
- * list (kernel/locking/mutex.c:937-956).
+ * frees a mutex by one atomic operation, and otherwise lets the lock go to
+ * its waiters (`sleep_pass`), as Linux's __mutex_unlock_slowpath wakes the
+ * first waiter it finds on the lock's list (kernel/locking/mutex.c:937-956).
  */
 void sleep_lock_give(struct sleep_lock *l)
 {
+    uint32_t irq;
+
     if (!sleep_lock_held(l)) {
         k_panic("sleeplock: a give by a thread that does not hold the lock");
     }
@@ -437,7 +465,9 @@ void sleep_lock_give(struct sleep_lock *l)
     }
 #endif
     if (arch_atomic_cmpxchg(&l->state, SLEEP_LOCK_HELD, SLEEP_LOCK_FREE) != SLEEP_LOCK_HELD) {
+        irq = spin_lock_irqsave(&l->wait_lock);
         sleep_pass(l);
+        spin_unlock_irqrestore(&l->wait_lock, irq);
     }
 }
 

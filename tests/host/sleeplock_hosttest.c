@@ -261,22 +261,65 @@ static void kill_a(void)
     proc_a.sig_pending |= KSIG_BIT(SIGKILL);
 }
 
+/** A step as process A, run while B sleeps: give `lock` back, which leaves
+ * it free with B listed and wakes B, and take it again before B has run,
+ * with no wait, so that B wakes to a lock held. */
+static void a_gives_and_takes(void)
+{
+    int slept = waits, woke = wakes;
+
+    cpu_table[0].current = &proc_a;
+    check(sleep_lock_held(&lock) && lock.state == SLEEP_LOCK_QUEUED,
+          "A holds the lock while B waits");
+    sleep_lock_give(&lock);
+    check(lock.holder == -1 && lock.state == SLEEP_LOCK_OPEN && lock.first != 0 &&
+              wakes == woke + 1,
+          "A's give lets the lock go, and wakes B, which stays on the list");
+    sleep_lock_take(&lock);
+    check(waits == slept && sleep_lock_held(&lock) && lock.state == SLEEP_LOCK_QUEUED,
+          "A, asking again before B has run, has the lock with no wait");
+}
+
+/** `a_gives_and_takes` once B has waited past its patience, so that B, awake
+ * and finding the lock held, asks for the handoff. */
+static void a_outstays(void)
+{
+    now_us += 5000;
+    a_gives_and_takes();
+}
+
 /** A step as process A: give `lock` back, and ask for it again at once
- * with a killable take, which must wait, since B asked first; A is killed
- * in that wait and leaves the line. */
+ * with a killable take, which must wait, since B asked for the handoff; A
+ * is killed in that wait and leaves the line. */
 static void a_gives(void)
 {
+    int slept = waits;
+
     cpu_table[0].current = &proc_a;
-    check(sleep_lock_held(&lock), "A holds the lock while B waits");
     sleep_lock_give(&lock);
-    check(lock.holder == -1 && lock.state == SLEEP_LOCK_HELD && lock.first == 0,
-          "A's give hands the lock to B, the only waiter, and lists no other");
+    check(lock.holder == -1 && lock.state == SLEEP_LOCK_HELD && lock.first == 0 && lock.passed,
+          "A's give hands the lock to B, which asked, and lists no other");
+    check(!sleep_lock_try(&lock), "a try does not have a lock handed on");
     script(kill_a);
-    check(sleep_lock_take_killable(&lock) == -EINTR && waits == 2,
-          "A, asking again before B has run, waits behind B");
+    check(sleep_lock_take_killable(&lock) == -EINTR && waits == slept + 1,
+          "A, asking again before B has run, now waits behind B");
     check(lock.state == SLEEP_LOCK_HELD && lock.first == 0 && lock.last == 0,
           "and, killed, leaves the list empty");
     proc_a.sig_pending = 0;
+}
+
+/** A step as process A: give `lock` back, and have process C try it before
+ * B has run, which takes it and gives it back. */
+static void a_gives_c_tries(void)
+{
+    cpu_table[0].current = &proc_a;
+    check(!sleep_lock_try(&lock), "a try does not have a lock that is held");
+    sleep_lock_give(&lock);
+    cpu_table[0].current = &proc_c;
+    check(sleep_lock_try(&lock) && sleep_lock_held(&lock) && lock.state == SLEEP_LOCK_QUEUED,
+          "a try takes a lock let go, whose waiter stays listed");
+    sleep_lock_give(&lock);
+    check(lock.state == SLEEP_LOCK_OPEN, "and its give lets the lock go again");
 }
 
 /** A step as process B: give `lock` back. */
@@ -318,29 +361,50 @@ static void row_alone(void)
     check(proc_a.file_locks == 0, "a lock that is not a file lock counts in no file_locks");
 }
 
-/** Two processes: B waits for A, and A, asking again, waits behind B. */
+/** Two processes: A may take the lock again before B, which waits, has
+ * run, until B has waited 4 ms and asks for it; A's next give hands it to
+ * B. */
 static void row_order(void)
 {
     script_clear();
+    now_us = 0;
     sleep_lock_init(&lock, &rec_one, 0);
     cpu_table[0].current = &proc_a;
     sleep_lock_take(&lock);
 
+    script(a_gives_and_takes);
+    script(a_outstays);
     script(a_gives);
     cpu_table[0].current = &proc_b;
     sleep_lock_take(&lock);
-    check(waits == 2 && next_step == 2 && sleep_lock_held(&lock) && lock.depth == 1,
-          "B waits while A holds the lock and has it after A's give");
+    check(waits == 4 && next_step == 4 && sleep_lock_held(&lock) && lock.depth == 1 && !lock.passed,
+          "B has the lock at the first give after it asked");
 
     script(c_finds_b);
     script(b_gives);
     cpu_table[0].current = &proc_a;
     sleep_lock_take(&lock);
-    check(next_step == 4 && waits == 4 && sleep_lock_held(&lock),
-          "A, asking after B had its place, waits until B gives it back");
+    check(next_step == 6 && waits == 6 && sleep_lock_held(&lock),
+          "A, asking while B holds the lock, waits until B gives it back");
     check(lock.state == SLEEP_LOCK_HELD && lock.first == 0, "and the list is empty");
     sleep_lock_give(&lock);
     check(lock.state == SLEEP_LOCK_FREE, "A's give frees the lock");
+}
+
+/** A try takes a lock that is let go with a waiter listed, and none that is
+ * held or handed on. */
+static void row_try(void)
+{
+    script_clear();
+    sleep_lock_init(&lock, &rec_one, 0);
+    cpu_table[0].current = &proc_a;
+    sleep_lock_take(&lock);
+    script(a_gives_c_tries);
+    cpu_table[0].current = &proc_b;
+    sleep_lock_take(&lock);
+    check(waits == 1 && sleep_lock_held(&lock) && lock.state == SLEEP_LOCK_HELD,
+          "B, awake, has the lock the try gave back");
+    sleep_lock_give(&lock);
 }
 
 /** A step as process A: give `lock` back and ask for nothing more. */
@@ -511,7 +575,7 @@ static void kill_b(void)
 }
 
 /** A killed waiter leaves the line with -EINTR and holds nothing, with
- * every allocation refused; the next give hands the lock to the waiter
+ * every allocation refused; the next give lets the lock go to the waiter
  * behind it, who has it after one wait, and a take after that finds the
  * lock free. A killable take of a free lock, or by its holder, has it
  * whatever is pending. */
@@ -594,7 +658,7 @@ static void row_killed_behind(void)
 }
 
 /** A step as process A, at B's take of the list's lock as it leaves: A
- * gives `lock` back, which hands it to B. */
+ * gives `lock` back, which lets it go to B. */
 static void a_gives_at_leave(void)
 {
     cpu_table[0].current = &proc_a;
@@ -609,7 +673,7 @@ static void kill_b_then_give(void)
     on_spin = a_gives_at_leave;
 }
 
-/** A waiter the lock is handed to as it leaves hands it on: with nobody
+/** A waiter the lock is let go to as it leaves passes it on: with nobody
  * behind it the lock is free, and a take finds it so. */
 static void row_turn_at_leave(void)
 {
@@ -729,6 +793,7 @@ int main(void)
 
     row_alone();
     row_order();
+    row_try();
     row_file_locks();
     row_record();
     row_listing();

@@ -3,22 +3,21 @@
 
 /*
  * The sleeping lock of a mount or a file: one holder, who may sleep while
- * it holds it, waiters served in the order they asked, and a record of the
- * longest hold that crossed a disk wait.
+ * it holds it, a list of waiters, none of which others keep waiting for
+ * long, and a record of the longest hold that crossed a disk wait.
  *
  * A sleeping lock keeps what must stay unchanged across a sleep, such as a
  * file's block map while its blocks are read; it is held across the sleep,
- * and every other caller that wants it waits. Its line is two counters
- * changed by atomic operations, so that callers with and without the big
- * lock take it alike, and a take and a give with no one waiting pass no
- * spinlock.
+ * and every other caller that wants it waits. Its state changes by atomic
+ * operations, so that callers with and without the big lock take it alike,
+ * and a take and a give with no one waiting pass no spinlock.
  */
 
 #include "../lib/kint.h"
 #include "../lib/spinlock.h"
 #include "../proc/wait_queue.h"
 
-struct sleep_waiter;
+struct sleep_lock;
 
 /*
  * The longest hold across a disk wait of one kind of lock, such as every
@@ -59,25 +58,50 @@ extern int sleep_lock_stat;
  * file system. */
 #define SLEEP_LOCK_FILE 1
 
-/* The states of a lock (`state` in `struct sleep_lock`): free, held with
- * no waiter listed, and held with waiters that may be listed, which makes
- * the last give take the list's lock and hand the lock on. */
+/* The states of a lock (`state` in `struct sleep_lock`), a bit for a lock
+ * held and one for waiters listed: free, held with no waiter, let go with
+ * waiters listed and so there for the first thread that takes it, and held
+ * with waiters, which makes the last give take the list's lock. */
 #define SLEEP_LOCK_FREE   0u
 #define SLEEP_LOCK_HELD   1u
-#define SLEEP_LOCK_QUEUED 2u
+#define SLEEP_LOCK_OPEN   2u
+#define SLEEP_LOCK_QUEUED 3u
+
+/*
+ * A waiter of `lock`, on its own stack, on the lock's list from the time it
+ * finds the lock held until it has the lock or leaves. It sleeps on a queue
+ * of its own, so that a give wakes the first waiter alone. Another thread
+ * touches the record under the list's lock only, and the waiter takes that
+ * lock once more before it returns (`sleep_turn`), so none touches it after.
+ * It begins with the lock, which a host test's hook on the wait reads to name
+ * the lock waited on (tests/host/ext2_hosttest.c `wait_kind`).
+ */
+struct sleep_waiter {
+    struct sleep_lock *lock;
+    struct sleep_waiter *next;     /* the waiter after it, or NULL */
+    struct sleep_waiter *prev;     /* the waiter before it, or NULL */
+    volatile unsigned int granted; /* 1 once the lock is handed to it, off the list */
+    int handoff;                   /* it asks for the next give to hand it the lock */
+    uint32_t asked_us;             /* when it was filed, by `timer_now_us` */
+    int killable;                  /* SIGKILL ends the wait (`sleep_lock_take_killable`) */
+    wait_queue_t wq;               /* where it alone sleeps */
+};
 
 /*
  * One lock. `holder` is the holder's thread ID, 0 for a holder before the
- * first process, and -1 when the lock is free or handed to a waiter that
- * has not yet run; `depth` counts the holder's takes. A taker that finds
- * `state` free makes it held by one compare-and-exchange and has the lock.
- * Any other files a record (`struct sleep_waiter`, on its own stack) at the
- * end of the list from `first` to `last`, under `wait_lock`, and the last
- * give of a hold hands the lock to the first record on the list, so the
- * waiters have it in the order they asked, and a process that gives the
- * lock back and asks again waits behind everyone who asked meanwhile. A
- * killed taker takes its record off the list (`sleep_lock_take_killable`),
- * which needs no memory. A hold lasts from the first take to the last give.
+ * first process, and -1 when the lock is free or its new holder has not yet
+ * run; `depth` counts the holder's takes. A taker that finds `state` free
+ * makes it held by one compare-and-exchange and has the lock. Any other
+ * files a record (`struct sleep_waiter`, on its own stack) at the end of the
+ * list from `first` to `last`, under `wait_lock`. The last give of a hold
+ * lets the lock go and wakes the first waiter, and the first thread to look,
+ * that waiter or one that runs already, takes it: a thread that gives the
+ * lock back and asks again may have it before a waiter that must first be
+ * scheduled. The first waiter, once it has waited 4 ms and found the lock
+ * taken again, asks for the next give to hand it over (`passed` until it
+ * runs), so that others cannot keep it waiting. A killed taker takes its
+ * record off the list (`sleep_lock_take_killable`), which needs no memory. A
+ * hold lasts from the first take to the last give.
  * A hold taken while `sleep_lock_stat` is on is `timed`: `taken_waits` and
  * `taken_at` are its start, by the holder's `disk_waits` and by
  * `arch_cycles` where `timer_cycles_agree` says the processors' counters
@@ -87,17 +111,18 @@ extern int sleep_lock_stat;
  * lock on, which a waiter compares with what that processor runs, to spin
  * while the holder runs (`sched_spin_on`). The holder alone writes `holder`,
  * `depth`, `owner`, `owner_cpu` and the stamps; `state` changes by atomic
- * operations, from free to held without `wait_lock` and otherwise under it,
- * but for the last give of a hold with no waiter, which makes held free.
+ * operations, between free and held without `wait_lock`, and under it
+ * whenever a waiter is listed or being filed.
  */
 struct sleep_lock {
     int holder;
     int depth;
     const struct process *volatile owner; /* the holder's record, NULL with none */
     volatile int owner_cpu;
-    volatile unsigned int state; /* SLEEP_LOCK_FREE, _HELD or _QUEUED */
+    volatile unsigned int state; /* SLEEP_LOCK_FREE, _HELD, _OPEN or _QUEUED */
+    volatile int passed;         /* handed to a waiter that has yet to run */
     struct spinlock wait_lock;   /* the list's, taken with interrupts off */
-    struct sleep_waiter *first;  /* the waiter the next give hands to, or NULL */
+    struct sleep_waiter *first;  /* the waiter the next give wakes, or NULL */
     struct sleep_waiter *last;   /* the waiter that asked last, or NULL */
     uint64_t taken_at;
     int taken_by_cycles;
@@ -105,7 +130,6 @@ struct sleep_lock {
     uint32_t taken_waits;
     int flags;                        /* SLEEP_LOCK_FILE or 0 */
     struct sleep_lock_record *record; /* its kind's, or NULL */
-    wait_queue_t wq;
 #ifdef RACH2_LOCKDEP
     struct lockdep_map dep; /* its class: its kind's, for the checker */
     int dep_tried;          /* the hold came from `sleep_lock_try`, unseen */
@@ -134,10 +158,10 @@ struct sleep_lock {
 void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int flags);
 
 /**
- * Take `l`, waiting until the lock is handed to the caller, spinning while
- * its holder runs on another processor and sleeping otherwise; a signal
- * does not end the wait, since a waiter that retried without sleeping
- * would never let the holder run. The holder takes it again without a wait.
+ * Take `l`, spinning while its holder runs on another processor and
+ * sleeping otherwise until the lock is let go; a signal does not end the
+ * wait, since a waiter that retried without sleeping would never let the
+ * holder run. The holder takes it again without a wait.
  * From a context that may sleep unless the caller holds `l` already, with
  * or without the big lock.
  */
@@ -147,9 +171,9 @@ void sleep_lock_take(struct sleep_lock *l);
  * `sleep_lock_take` whose wait SIGKILL ends, pending for the calling thread
  * or its process, as Linux's `mutex_lock_killable`: 0 with `l` held, or
  * -EINTR without it. A killed waiter takes its record off the lock's list,
- * so the waiters behind it keep their order, as Linux's killed waiter
+ * so the waiters behind it keep their places, as Linux's killed waiter
  * leaves its mutex's list (kernel/locking/mutex.c:630-699); one that the
- * lock was handed to as it left hands it on and holds nothing. Leaving
+ * lock was let go to as it left passes it on and holds nothing. Leaving
  * needs no memory, so every killed waiter leaves at once. A take by the
  * holder, or with no process, never ends early. The caller tests SIGKILL
  * itself after a take that needed no wait.
@@ -157,18 +181,19 @@ void sleep_lock_take(struct sleep_lock *l);
 int sleep_lock_take_killable(struct sleep_lock *l);
 
 /**
- * Take `l` only when it is free, without a wait: 1 with `l` held, or 0
- * when anyone holds it, the caller among them, or a give has handed it to
- * a waiter. For a caller that may not sleep or may not wait for the lock,
- * such as reclaim, which a holder of any lock may enter. The lock checker
- * does not see the hold, which orders nothing: its holder neither sleeps
- * nor waits for another lock until it gives it back. Any context but an
- * interrupt; the hold ends with `sleep_lock_give`.
+ * Take `l` only when nobody holds it, without a wait: 1 with `l` held, a
+ * lock let go with waiters listed among them, or 0 when anyone holds it,
+ * the caller too, or a give has handed it to a waiter. For a caller that
+ * may not sleep or may not wait for the lock, such as reclaim, which a
+ * holder of any lock may enter. The lock checker does not see the hold,
+ * which orders nothing: its holder neither sleeps nor waits for another
+ * lock until it gives it back. Any context but an interrupt; the hold ends
+ * with `sleep_lock_give`.
  */
 int sleep_lock_try(struct sleep_lock *l);
 
 /**
- * Give back one take of `l`. The last lets the next waiter in, and when
+ * Give back one take of `l`. The last wakes the first waiter, and when
  * the hold was timed (`sleep_lock_stat`) and crossed a disk wait, counts it
  * in the lock's record and keeps it there if it was the longest. Panics
  * when the caller does not hold `l`.
