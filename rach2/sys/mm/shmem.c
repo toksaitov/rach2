@@ -289,8 +289,8 @@ static int swap_in(struct shmem *sh, uint32_t i)
     }
     e = slot(sh, i, 0);
     if (!e || *e != v) {
+        swap_unmapped(phys); /* the cache's frame, while still held */
         frame_unref(phys);
-        swap_unmapped(phys); /* the cache's frame, for the writer to let go */
         return 0;
     }
     *e = phys; /* the table takes the caller's reference */
@@ -846,12 +846,12 @@ int shmem_reclaim(uintptr_t phys, int *freed)
     sh->swapped++;
     _swapped++;
     disown(sh, phys);
-    frame_unref(phys); /* the table's; the cache keeps its own until the write */
     if (batched) {
         (void)unmap_batch_swap(phys, 1);
     } else {
         swap_unmapped(phys);
     }
+    frame_unref(phys); /* the table's; the cache keeps its own until the write */
     return RMAP_UNMAPPED;
 }
 

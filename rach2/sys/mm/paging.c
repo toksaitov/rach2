@@ -2415,6 +2415,22 @@ uint32_t paging_unref_left(uintptr_t phys)
 }
 
 /**
+ * Give back the frame `phys` that a swap fault holds and does not map. With
+ * `cached`, the frame is the swap cache's too, and goes to the writer
+ * (`swap_unmapped`) while the fault's reference still keeps it: once that
+ * reference goes, another processor may drop the cache's and free the
+ * frame, and another reclaim may take it again. A frame that a read did not
+ * put in the cache is the fault's alone, and is freed.
+ */
+static void swap_fault_drop(uintptr_t phys, int cached)
+{
+    if (cached) {
+        swap_unmapped(phys);
+    }
+    frame_unref(phys);
+}
+
+/**
  * Bring back the page at `addr` of `mm`, whose entry is the swap entry
  * `pte`, from the swap cache or from its slot (swap.h), and map it with the
  * rights of its region, as Linux's do_swap_page. A read of the slot runs
@@ -2479,8 +2495,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         }
         rc = swap_read(slot, phys);
         if (dropped && relock(mm, 0) != 0) {
-            frame_unref(phys);
-            swap_unmapped(phys);
+            swap_fault_drop(phys, rc == 0);
             return -1;
         }
         if (rc == -EEXIST || rc == -ENOENT) {
@@ -2497,8 +2512,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         major = 1;
         vma = vm_find(&mm->vm, page);
         if (!vma) {
-            frame_unref(phys);
-            swap_unmapped(phys);
+            swap_fault_drop(phys, 1);
             return -1;
         }
     }
@@ -2508,8 +2522,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
     e = user_pte(mm->dir, page);
     if (!e || *e != pte) {
         mm_ptl_unlock(mm, lock);
-        frame_unref(phys);
-        swap_unmapped(phys);
+        swap_fault_drop(phys, 1);
         return -1;
     }
     alone = swap_take(slot, phys) && frame_maps(phys / PAGE_SIZE) == 1;
