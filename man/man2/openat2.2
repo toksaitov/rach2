@@ -152,13 +152,20 @@ before its
 with the walk gate of
 .Xr debugfs 5 ,
 renames the directory the walk stands in away and back, and requires
-the open to succeed once the walk goes on; and it requires
+the open to succeed once the walk goes on; it requires
 .Er EAGAIN
 of
 .Dv RESOLVE_CACHED
 with
 .Dv O_TRUNC ,
-answered before any walk.
+answered before any walk; and it requires
+.Dv RESOLVE_CACHED
+of
+.Pa /proc/PID/exe ,
+for a child that runs a copy of the probe from the tmpfs, to open that
+copy, or to fail with
+.Er EAGAIN
+as Linux does.
 .Sh ERRORS
 .Fn openat2
 fails with the errors of

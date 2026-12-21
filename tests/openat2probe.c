@@ -35,6 +35,10 @@
  *   once let go: the walk goes round again, and the caller sees no EAGAIN.
  * * eagain: CACHED with O_TRUNC is EAGAIN, as with O_CREAT, and is answered
  *   before any walk, which the walk gate counts.
+ * * exe: a child runs a copy of the probe in D, D/o2copy, whose file has
+ *   its entry there, and CACHED of /proc/CHILD/exe opens that copy, or is
+ *   EAGAIN as Linux's cached walk is for a link of /proc, and opens no
+ *   other file, such as D/exe.
  * * cleanup: the tree is removed, and the probe's own tmpfs unmounted.
  *
  * Prints "OPENAT2PROBE OK" or "OPENAT2PROBE FAIL: why". etude's report
@@ -86,6 +90,9 @@
  * number, so that D/a/b has its name again at the end. */
 #define RENAMES 8
 
+/* The copy of the probe the exe row runs in D, named other than "exe". */
+#define EXE_COPY "o2copy"
+
 /* Linux's struct open_how, 24 bytes on both architectures, with room past
  * it for the size rows. */
 struct open_how {
@@ -105,6 +112,7 @@ static unsigned long long ino_f;
 static int gate_wfd = -1, gate_rfd = -1; /* the walk gate, written and read */
 static int gate_child;                   /* the renames row's child, or 0 */
 static int gate_pipe[2] = {-1, -1};      /* the renames row's start signal */
+static int exe_child;                    /* the exe row's child, or 0 */
 
 /** The length of the string `s`. */
 static size_t strlen(const char *s)
@@ -204,13 +212,19 @@ static void stop_gate(void)
 /** Remove what the probe made; 0, or -1 when a removal failed. */
 static int cleanup(void)
 {
-    static const char *const files[] = {"a/b/new", "a/b/new2", "a/f",   "a/up",
-                                        "a/lnk",   "a/abs",    "a/out", "new"};
+    static const char *const files[] = {"a/b/new", "a/b/new2", "a/f", "a/up",  "a/lnk",
+                                        "a/abs",   "a/out",    "new", EXE_COPY};
     char c[256];
     int bad = 0;
+    int status;
     int i;
 
     stop_gate();
+    if (exe_child > 0) {
+        syscall3(SYS_KILL, exe_child, SIGKILL, 0);
+        syscall4(SYS_WAIT4, exe_child, (long)&status, 0, 0);
+        exe_child = 0;
+    }
     if (made_tree) {
         /* The renames row may have stopped with D/a/b named D/a/c. */
         copy(c, in_dir("a/c"), strlen(in_dir("a/c")) + 1);
@@ -728,6 +742,132 @@ static void eagain_rows(int afd)
     gate_write("off", "eagain: stop the walk gate");
 }
 
+/** Whether the strings `a` and `b` are the same. */
+static int same(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/**
+ * Copy the program the probe runs, /proc/self/exe, to D/o2copy with mode
+ * 0755, and return the copy's inode number, or fail.
+ */
+static unsigned long long exe_copy(void)
+{
+    static char buf[4096];
+    unsigned long long ino;
+    long in, out, n;
+
+    in = syscall3(SYS_OPEN, (long)"/proc/self/exe", O_RDONLY, 0);
+    out = syscall3(SYS_OPEN, (long)in_dir(EXE_COPY), O_WRONLY | O_CREAT | O_EXCL, 0755);
+    if (in < 0 || out < 0) {
+        fail("exe: open /proc/self/exe and make D/" EXE_COPY);
+    }
+    while ((n = syscall3(SYS_READ, in, (long)buf, sizeof(buf))) > 0 &&
+           syscall3(SYS_WRITE, out, (long)buf, n) == n) {
+    }
+    ino = ino_of((int)out);
+    syscall1(SYS_CLOSE, in);
+    syscall1(SYS_CLOSE, out);
+    if (n != 0 || ino == 0) {
+        fail("exe: copy the probe to D/" EXE_COPY);
+    }
+    return ino;
+}
+
+/**
+ * The exe row's child: run D/o2copy with "hold", its standard input the
+ * read end of `go` and its standard output the write end of `ready`, and
+ * exit 12 when that fails. It does not return.
+ */
+static void exe_child_run(const int go[2], const int ready[2])
+{
+    char *argv[3];
+    char *envp[1];
+
+    argv[0] = (char *)"openat2probe";
+    argv[1] = (char *)"hold";
+    argv[2] = 0;
+    envp[0] = 0;
+    if (syscall2(SYS_DUP2, go[0], 0) != 0 || syscall2(SYS_DUP2, ready[1], 1) != 1) {
+        syscall1(SYS_EXIT, 12);
+    }
+    syscall1(SYS_CLOSE, go[1]);
+    syscall1(SYS_CLOSE, ready[0]);
+    if (go[0] != 0) {
+        syscall1(SYS_CLOSE, go[0]);
+    }
+    if (ready[1] != 1) {
+        syscall1(SYS_CLOSE, ready[1]);
+    }
+    syscall3(SYS_EXECVE, (long)in_dir(EXE_COPY), (long)argv, (long)envp);
+    syscall1(SYS_EXIT, 12);
+}
+
+/**
+ * The exe row: a child runs D/o2copy, which writes a byte once it runs and
+ * exits at the end of its input, and the probe opens /proc/CHILD/exe under
+ * CACHED. The walk reaches the copy through the link and records its
+ * entry, D/o2copy; the open must give the copy, or EAGAIN, as Linux's
+ * cached walk answers a link of /proc, and never a file of another name.
+ */
+static void exe_rows(void)
+{
+    unsigned long long ino = exe_copy(), got = 0;
+    int go[2], ready[2], status;
+    char path[40], *end;
+    char byte;
+    long fd, r;
+
+    if (syscall1(SYS_PIPE, (long)go) != 0) {
+        fail("exe: pipe");
+    }
+    if (syscall1(SYS_PIPE, (long)ready) != 0) {
+        syscall1(SYS_CLOSE, go[0]);
+        syscall1(SYS_CLOSE, go[1]);
+        fail("exe: pipe");
+    }
+    exe_child = (int)syscall1(SYS_FORK, 0);
+    if (exe_child == 0) {
+        exe_child_run(go, ready);
+    }
+    syscall1(SYS_CLOSE, go[0]);
+    syscall1(SYS_CLOSE, ready[1]);
+    r = exe_child > 0 ? syscall3(SYS_READ, ready[0], (long)&byte, 1) : -1;
+    syscall1(SYS_CLOSE, ready[0]);
+    copy(path, "/proc/", 6);
+    end = decimal(path + 6, (unsigned long)(exe_child > 0 ? exe_child : 0));
+    copy(end, "/exe", 5);
+    fd = r == 1 ? o2(AT_FDCWD, path, O_RDONLY, 0, RESOLVE_CACHED) : -1;
+    if (fd >= 0) {
+        got = ino_of((int)fd);
+        syscall1(SYS_CLOSE, fd);
+    }
+    syscall1(SYS_CLOSE, go[1]);
+    if (exe_child < 0) {
+        exe_child = 0;
+        fail("exe: fork");
+    }
+    if (r != 1) {
+        fail("exe: the copy in D did not start");
+    }
+    r = syscall4(SYS_WAIT4, exe_child, (long)&status, 0, 0);
+    exe_child = 0;
+    if (r <= 0 || status != 0) {
+        fail("exe: the copy in D did not exit 0");
+    }
+    if (fd < 0) {
+        want_err(fd, EAGAIN,
+                 "exe: CACHED of /proc/PID/exe neither opened the program nor was EAGAIN");
+    } else if (got != ino) {
+        fail("exe: CACHED of /proc/PID/exe opened a file other than the program's");
+    }
+}
+
 void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
@@ -739,13 +879,20 @@ PROBE_SP_ENTRY;
  */
 void probe_main(unsigned long *sp)
 {
-    static const char *const plan[] = {"size",   "flags",   "nosymlinks", "nomagic",
-                                       "noxdev", "beneath", "inroot",     "cached",
-                                       "create", "renames", "eagain",     "cleanup"};
+    static const char *const plan[] = {"size",    "flags",  "nosymlinks", "nomagic", "noxdev",
+                                       "beneath", "inroot", "cached",     "create",  "renames",
+                                       "eagain",  "exe",    "cleanup"};
     char **argv = (char **)(sp + 1);
     int dfd = -1, afd = -1;
+    char byte;
     int i;
 
+    if (sp[0] == 2 && same(argv[1], "hold")) {
+        syscall3(SYS_WRITE, 1, (long)"x", 1);
+        while (syscall3(SYS_READ, 0, (long)&byte, 1) > 0) {
+        }
+        syscall1(SYS_EXIT, 0);
+    }
     report_begin(report_case(argv + sp[0] + 1, "guest.default.openat2probe"));
     for (i = 0; i < (int)(sizeof(plan) / sizeof(plan[0])); i++) {
         report_plan(plan[i]);
@@ -777,6 +924,8 @@ void probe_main(unsigned long *sp)
     rename_rows(afd);
     report_held();
     eagain_rows(afd);
+    report_held();
+    exe_rows();
     report_held();
 
     syscall1(SYS_CLOSE, dfd);
