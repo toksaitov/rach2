@@ -16,6 +16,7 @@
 #include "percpu.h"
 #include "pidfd.h"
 #include "process.h"
+#include "sched.h"
 #include "tgroup.h"
 #include "../arch/arch.h"
 #include "../lib/kerrno.h"
@@ -188,7 +189,8 @@ static uintptr_t pvm_min(uintptr_t a, uintptr_t b)
  * `l`, until either side ends or a page fails. Pieces stop at each page of
  * either side, so that a failure leaves every byte before its page moved, as
  * Linux's pinning of whole pages does. Returns the bytes moved, or the
- * error when none were.
+ * error when none were. Give way between pieces, while neither address
+ * space's regions are locked.
  */
 static long pvm_copy(struct mm *mm, const struct pvm_vec *l, unsigned long lcnt,
                      const struct pvm_vec *r, unsigned long rcnt, int write)
@@ -223,6 +225,7 @@ static long pvm_copy(struct mm *mm, const struct pvm_vec *l, unsigned long lcnt,
                 loff += n;
                 raddr += n;
                 rlen -= n;
+                sched_give_way();
             }
         }
     }

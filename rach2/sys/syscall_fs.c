@@ -23833,6 +23833,7 @@ static int32_t synth_getdents(fd_entry_t *e, char *buf, uint32_t count, int form
 
     while (synth_dirent_at(sd, synth_dev_mount(e->ofd), &idx, de.name, &de.ino, &dtype)) {
         long n;
+        uint32_t flags;
 
         de.type = dtype;
         n = dirent_put(buf + written, count - written, &de, e->ofd->offset, (uint64_t)(idx + 1),
@@ -23847,6 +23848,9 @@ static int32_t synth_getdents(fd_entry_t *e, char *buf, uint32_t count, int form
         if (format == DIRENT_OLD) {
             return 1;
         }
+        flags = kirq_save();
+        bkl_yield();
+        kirq_restore(flags);
     }
     return (int32_t)written;
 }

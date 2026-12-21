@@ -2618,8 +2618,13 @@ static void maps_names_free(struct maps_names *mn)
     uint32_t i;
 
     for (i = 0; i < mn->n; i++) {
+        uint32_t flags;
+
         kfree(mn->v[i].path);
         vm_file_put(mn->v[i].file);
+        flags = kirq_save();
+        bkl_yield();
+        kirq_restore(flags);
     }
     kfree(mn->v);
     kfree(mn->exe);
@@ -2658,9 +2663,14 @@ static void ap_maps_identity(struct procfs_text *t, const struct mm *mm, const v
         ap_str(t, "00:00 0");
         return;
     }
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        if (vfs_mount_at(i) == base) {
-            dev = procfs_mount_dev(i, base);
+    if (base->source_dev) {
+        dev = base->source_dev;
+    } else {
+        for (i = 0; i < vfs_mount_slots(); i++) {
+            if (vfs_mount_at(i) == base) {
+                dev = procfs_mount_dev(i, base);
+                break;
+            }
         }
     }
     ap_xlow(t, (dev >> 8) & 0xfffu, 2);
@@ -2741,7 +2751,12 @@ static int procfs_gen_maps(struct procfs_text *t, int pid)
         return -EINTR;
     }
     for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
+        uint32_t flags;
+
         ap_maps_line(t, mm, r, &names);
+        flags = kirq_save();
+        bkl_yield();
+        kirq_restore(flags);
     }
     mm_read_end(mm);
     maps_names_free(&names);

@@ -971,14 +971,13 @@ static struct vfs_mount *mount_named(struct vfs_mount *mnt, void *node, const ch
 
 int vfs_named_mount(const struct vfs_mount *parent, int n, const char **name, uint64_t *ino)
 {
-    int i;
+    struct vfs_mount *m;
 
-    for (i = 1; i < mount_slots; i++) {
-        struct vfs_mount *m = mounts[i];
+    for (m = parent->nameless ? parent->children : NULL; m; m = m->sibling) {
         struct vfs_stat st;
 
-        if (!m || m->state != VFS_ACTIVE || m->parent != parent || m->covered ||
-            !vfs_mount_seen(m) || mount_deep(m) || n-- > 0) {
+        if (m->state != VFS_ACTIVE || m->covered || !vfs_mount_seen(m) || mount_deep(m) ||
+            n-- > 0) {
             continue;
         }
         *name = mount_entry_name(m);

@@ -27,3 +27,7 @@ void bkl_take(int depth)
 {
     (void)depth;
 }
+
+/** Give the big lock to a waiter: none in a single-threaded test. */
+void bkl_yield(void)
+{}

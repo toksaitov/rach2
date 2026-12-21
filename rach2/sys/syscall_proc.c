@@ -9587,27 +9587,37 @@ int32_t munmap_shm(uintptr_t addr, const struct shmem *sh, size_t size)
 }
 
 /**
- * An address space is counted at the first process of `proc_list` that has
- * it. Its regions change under their lock alone, so they are read under it
- * to read, taken without a wait when it can be; one that must be waited for
- * is waited for with the big lock let go and given back, and the walk then
- * starts again, since the process list may have changed meanwhile, as
- * `paging_zap_where` starts again. `sh` is only compared, never followed.
+ * Count each address space once, however many threads share it. The mark
+ * is private to a pass under the big lock, as in `paging_zap_where`. If a
+ * region lock must be waited for, begin a new pass: the process list may
+ * have changed. The caller holds the segment throughout. A segment with
+ * no file mappings has no attachments.
  */
 uint32_t shm_attaches(const struct shmem *sh)
 {
-    const process_t *p, *q;
+    static uint32_t walks;
+    const process_t *p;
     struct mm *mm;
-    uint32_t n;
+    uint32_t n, walk;
     const vma_t *r;
 
 again:
+    if (sh->maps == 0) {
+        return 0;
+    }
+    if (walks == 0xFFFFFFFFUL) {
+        for (p = proc_list; p; p = p->next) {
+            if (p->mm) {
+                p->mm->shm_walk = 0;
+            }
+        }
+        walks = 0;
+    }
+    walk = ++walks;
     n = 0;
     for (p = proc_list; p; p = p->next) {
-        for (q = proc_list; p->mm && q != p && q->mm != p->mm; q = q->next) {
-        }
-        mm = q == p ? p->mm : NULL;
-        if (!mm) {
+        mm = p->mm;
+        if (!mm || mm->shm_walk == walk) {
             continue;
         }
         if (!mmap_read_trylock(mm)) {
@@ -9617,6 +9627,7 @@ again:
             mm_put(mm);
             goto again;
         }
+        mm->shm_walk = walk;
         for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
             n += r->pgoff == 0 && filemap_shmem(r->file) == sh;
         }
