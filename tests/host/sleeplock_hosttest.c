@@ -200,7 +200,7 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
     spin_depth--;
 }
 
-/* The steps the waits run, in order, and the next one. */
+/* The steps the waits run, in order, the next one, and the sleeps. */
 #define MAX_STEPS 8
 static void (*steps[MAX_STEPS])(void);
 static int nsteps, next_step, waits;
@@ -212,28 +212,30 @@ static void script(void (*step)(void))
     steps[nsteps++] = step;
 }
 
-/** The uninterruptible wait: run the next scripted step, as the processes
- * that run while the caller sleeps, or fail when none is left. */
+/** The uninterruptible wait, which returns only once `cond` is true, as the
+ * kernel's does (`wq_wait`): at each sleep run the next scripted step, as
+ * the processes that run while the caller sleeps, or fail when none is
+ * left. `waits` counts the sleeps, so that a waiter that must act on a wake
+ * its condition does not see is caught by the steps that follow. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     process_t *me = current_proc;
 
     (void)wq;
-    waits++;
     if (spin_depth != 0) {
         spin_at_wait++;
     }
-    if (cond(arg)) {
-        return 0;
+    while (!cond(arg)) {
+        waits++;
+        if (next_step >= nsteps) {
+            printf("sleeplock_hosttest: FAIL: a wait that nothing would end\n");
+            _exit(1);
+        }
+        sleepers++;
+        steps[next_step++]();
+        sleepers--;
+        cpu_table[0].current = me;
     }
-    if (next_step >= nsteps) {
-        printf("sleeplock_hosttest: FAIL: a wait that nothing would end\n");
-        _exit(1);
-    }
-    sleepers++;
-    steps[next_step++]();
-    sleepers--;
-    cpu_table[0].current = me;
     return 0;
 }
 

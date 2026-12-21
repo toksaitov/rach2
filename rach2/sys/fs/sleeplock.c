@@ -51,17 +51,31 @@ static int sleep_killed(void)
            ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
 }
 
+/** Whether `w` is due to ask for the handoff: the first waiter, once it has
+ * waited SLEEP_LOCK_PATIENCE_US, until it has asked. Who is first is read
+ * without the list's lock, as a hint; `sleep_turn` decides under it. */
+static int sleep_should_ask(const struct sleep_waiter *w)
+{
+    const volatile struct sleep_lock *l = w->lock;
+
+    return !w->handoff && l->first == w && timer_now_us() - w->asked_us >= SLEEP_LOCK_PATIENCE_US;
+}
+
 /**
  * Whether the waiter `arg`, a `struct sleep_waiter`, has something to do
- * (`sleep_turn`): the lock was handed to it or stands free, or its take is
- * killable and SIGKILL is pending, which `wq_wait_event_killable` needs of
- * its condition. The condition of its sleep.
+ * (`sleep_turn`): the lock was handed to it or stands free, it is due to
+ * ask for the handoff, or its take is killable and SIGKILL is pending,
+ * which `wq_wait_event_killable` needs of its condition. The condition of
+ * its sleep, which goes on through every wake that finds it false: a first
+ * waiter woken by a give and too late for the lock would otherwise sleep
+ * again without asking, however long it has waited.
  */
 static int sleep_may_turn(void *arg)
 {
     const struct sleep_waiter *w = arg;
 
-    return w->granted || !(w->lock->state & SLEEP_LOCK_HELD) || (w->killable && sleep_killed());
+    return w->granted || !(w->lock->state & SLEEP_LOCK_HELD) || sleep_should_ask(w) ||
+           (w->killable && sleep_killed());
 }
 
 /** Wake `w` if it sleeps, under the list's lock. The atomic exchange that
@@ -211,7 +225,7 @@ static int sleep_turn(struct sleep_waiter *w)
         sleep_unlist(w);
         (void)arch_atomic_xchg(&l->state, l->first ? SLEEP_LOCK_QUEUED : SLEEP_LOCK_HELD);
         rc = 1;
-    } else if (l->first == w && timer_now_us() - w->asked_us >= SLEEP_LOCK_PATIENCE_US) {
+    } else if (sleep_should_ask(w)) {
         w->handoff = 1;
     }
     spin_unlock_irqrestore(&l->wait_lock, irq);
