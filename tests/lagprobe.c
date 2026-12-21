@@ -68,12 +68,12 @@
  *
  * `lagprobe dirty`, under a lag of one tick: a megabyte is written to a
  * file on the mounted KRFFS volume, whose writes stay dirty in the buffer
- * cache until a sync where the FAT32 volume's go through, then the
- * probe takes all but a twentieth of the machine's memory in pages,
- * which makes the caches give their frames back, and then makes one more
- * mapping, the system call in which dirty buffers are written back; the
- * file's bytes must read back whole after a sync, the mount must still
- * take a write, and the buffer cache must have shrunk.
+ * cache until a sync where the FAT32 volume's go through, then the probe
+ * takes MemAvailable in pages, less a 64th, and a page at a time more until
+ * the buffer cache is empty, its dirty buffers written back by reclaim; one
+ * more mapping must be given, the file's bytes must read back whole after a
+ * sync, the mount must still take a write, and the buffer cache must have
+ * shrunk.
  *
  * With no argument the mode is `sleep`. Prints "LAGPROBE OK" and exits 0, or
  * "LAGPROBE FAIL: " and the reason and exits 1.
@@ -1263,19 +1263,51 @@ static void say_numbers(unsigned a, unsigned b, unsigned c, unsigned d)
 
 #define DIRTY_BYTES (1024 * 1024)
 
+/**
+ * Take in pages the MemAvailable of /proc/meminfo, all a program may have
+ * without swap, less a 64th for what the kernel takes to map them, its page
+ * tables and reverse map records, some 33 bytes a page on x86-64; then a page
+ * more at a time while the buffer cache holds any, at most `buffers` KiB and
+ * the 64th, since its last buffers go only once the free count is under the
+ * low watermark, whose wake has kswapd write the dirty ones back. A share of
+ * MemTotal would ask for the reserve the kernel keeps from every user fault,
+ * and for frames its own heap holds. `total` is MemTotal, for the numbers a
+ * failure prints.
+ */
+static void take_available(unsigned total, unsigned buffers)
+{
+    unsigned available = meminfo_kb("MemAvailable:");
+    unsigned long take, spare, off;
+    unsigned char *mem;
+
+    if (available == 0xFFFFFFFFu || available == 0 || available >= total) {
+        say_numbers(total, available, buffers, meminfo_kb("MemFree:"));
+        fail("MemAvailable beside MemTotal");
+    }
+    take = (unsigned long)(available - available / 64) * 1024;
+    spare = (unsigned long)(buffers + available / 64) * 1024;
+    mem = (unsigned char *)probe_mmap(0, (long)(take + spare), 3, 0x22, -1, 0);
+    if ((long)mem < 0 && (long)mem > -4096) {
+        fail("the anonymous mapping");
+    }
+    for (off = 0; off < take; off += 4096) {
+        mem[off] = 1;
+    }
+    for (; off < take + spare && meminfo_kb("Buffers:") != 0; off += 4096) {
+        mem[off] = 1;
+    }
+}
+
 /** A megabyte left dirty in the buffer cache of the KRFFS volume, whose
  * writes stay dirty until a sync where the FAT32 volume's go through, then
- * the machine's memory taken a page at a time until the caches must give
- * their frames back, which a page fault does with clean frames only, and
- * one more mapping, the system call in which dirty buffers are written
- * back; the file whole and the mount writable after. The commands, the
- * flushes, the ticks requests spent in flight and the lag's answers are
- * printed at the end. */
+ * memory taken until the buffer cache is empty (`take_available`), and one
+ * more mapping, which must be given; the file whole and the mount writable
+ * after. The commands, the flushes, the ticks requests spent in flight and
+ * the lag's answers are printed at the end. */
 static void run_dirty(void)
 {
     unsigned total, buffers_before, buffers_after;
-    unsigned long take, off;
-    unsigned char *mem;
+    unsigned long off;
     int fd, i;
 
     if (syscall2(SYS_MKDIR, (long)"/ly", 0755) != 0) {
@@ -1302,15 +1334,7 @@ static void run_dirty(void)
     if (total == 0xFFFFFFFFu || buffers_before < 512) {
         fail("the buffer cache does not hold the file");
     }
-    /* below the sixteenth that starts reclaim */
-    take = ((unsigned long)total - total / 20) * 1024;
-    mem = (unsigned char *)probe_mmap(0, (long)take, 3, 0x22, -1, 0);
-    if ((long)mem < 0 && (long)mem > -4096) {
-        fail("the anonymous mapping");
-    }
-    for (off = 0; off < take; off += 4096) {
-        mem[off] = 1;
-    }
+    take_available(total, buffers_before);
     if (probe_mmap(0, 4096, 3, 0x22, -1, 0) == -ENOMEM) {
         fail("the mapping after the pressure");
     }
