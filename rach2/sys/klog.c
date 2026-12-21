@@ -599,7 +599,8 @@ static int serial_line_open;
  * the boot ends (`klog_boot_progress_end`). A person at the machine sees
  * that it is starting and how far it is, without the log to read. A warning
  * or an error is still a line of its own, and the bar is drawn again under
- * it. The ring, the port and netconsole have every record as before, and
+ * it, but on a quiet boot (below), where the bar is drawn alone. The ring,
+ * the port and netconsole have every record as before, and
  * `rach2.loglevel=6` on the boot line shows the log itself.
  */
 #define PROGRESS_CELLS   24u

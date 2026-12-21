@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 21, 2026
 .Dt CONSOLE 4
 .Os
 .Sh NAME
@@ -372,6 +372,74 @@ or
 .Ql by the escape
 or
 .Ql on request .
+.Ss Quiet boot
+A root image's ordinary boot, which starts a desktop's login window,
+shows nothing on the screen but the boot's progress bar until the login
+window's compositor takes the display: no warning or error of the
+kernel, and nothing that init, NixOS's stage 2, systemd or a login on the
+console writes.
+The boot is one whose line has
+.Ql rach2.rootimage=
+and none of
+.Ql rach2.loglevel= Ns Ar N ,
+.Ql ignore_loglevel ,
+.Ql rach2.desktop=console ,
+.Ql rach2.rescue ,
+.Ql init=rescue ,
+.Ql rach2.fsck
+and
+.Ql rach2.diag ,
+each of which shows the screen as on any other boot.
+The bar fills as the kernel starts and is full when init starts.
+.Pp
+What the screen would have shown goes on into the console as before, and
+to COM1, the kernel's log and netconsole: the records at the screen's
+level, which until init starts are the warnings and errors, and every
+program's output to the console.
+It is not drawn.
+The screen shows it, from its last screen on, and follows the output
+again, at the first of these:
+.Bl -bullet -compact
+.It
+a DRM master takes the screen, which the console then shows when it has
+the screen back;
+.It
+Esc is pressed on the machine's keyboard;
+.It
+the kernel logs a critical record, or panics, when the panic's report
+follows;
+.It
+ten seconds pass with no kernel record, no step of a long check and no
+byte written to the console, as a boot that hangs, a login window that
+never starts, or a program waiting at the console leaves them;
+.It
+a program stops or restarts the machine with
+.Xr reboot 2 ,
+after which the screen stays five seconds before the machine stops, so
+that init's report of a fault that made it restart can be read;
+.It
+the kernel ends the boot itself: the root image did not come up, no root
+was mounted, or
+.Pa /sbin/init
+is missing or cannot be read;
+.It
+the root is mounted read-only.
+.El
+.Pp
+Once the screen is shown before init starts, each record of the boot
+log is a line of its own and the bar is gone.
+The kernel's log says what showed it:
+.Ql console: quiet boot: ended: Esc .
+.Pp
+To watch a boot's log on the screen, add
+.Ql rach2.loglevel=6
+to the line of its menu entry: press
+.Ql e
+at GRUB's menu with the entry selected, move to the end of the line that
+begins with
+.Ql multiboot2 ,
+type the word after a space, and press Ctrl-X or F10 to boot it.
+The change is for that boot alone.
 .Ss Drawing through /fb
 A program takes the screen by opening
 .Pa /fb ,

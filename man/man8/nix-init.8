@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 21, 2026
 .Dt NIX-INIT 8
 .Os
 .Sh NAME
@@ -95,6 +95,10 @@ writes one line on the console, waits ten seconds so that it can be
 read, and restarts the machine with
 .Xr reboot 2 ,
 so that the boot loader chooses again.
+On a quiet boot, whose screen shows the progress bar alone, the line is
+shown once the console has had no output for ten seconds, or by the
+restart, which keeps it on the screen five seconds more; see
+.Xr console 4 .
 It never starts a shell.
 It never exits: a restart the kernel refuses is asked for again after
 the same pause.
@@ -270,6 +274,7 @@ Run as any other process:
 .Xr mount 2 ,
 .Xr pivot_root 2 ,
 .Xr reboot 2 ,
+.Xr console 4 ,
 .Xr disk 7 ,
 .Xr bootctl 8 ,
 .Xr init 8 ,
