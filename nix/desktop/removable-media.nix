@@ -41,6 +41,8 @@
       ATTRS{removable}=="1", GOTO="rach2_usb_disk"
       GOTO="rach2_system_disk"
       LABEL="rach2_usb_disk"
+      ENV{DEVTYPE}=="disk", ENV{ID_PATH}=="", ENV{ID_PATH}="rach2-$kernel"
+      ENV{DEVTYPE}=="disk", ENV{ID_MODEL}="$attr{device/model}", ENV{ID_VENDOR}="$attr{device/vendor}"
       ENV{ID_PART_TABLE_UUID}=="1acef00d|0x1acef00d|1acef00d-0f1e-4d2c-8b3a-c0ffee000001", GOTO="rach2_system_disk"
       ENV{ID_PART_ENTRY_UUID}=="1acef00d-*", GOTO="rach2_system_disk"
       ENV{ID_PART_ENTRY_NAME}=="Rach2*", GOTO="rach2_system_disk"
