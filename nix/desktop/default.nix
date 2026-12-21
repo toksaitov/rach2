@@ -638,6 +638,15 @@ in
           pkgs.parole
         ]
         ++ lib.optional cfg.notifications pkgs.xfce4-notifyd;
+        # GTK's package, which the Xfce module adds for gtk-update-icon-cache,
+        # brings the menu entries of three demonstrations whose programs are
+        # in another output. The menus hide them, but MenuLibre warns at every
+        # start of each entry whose program is missing.
+        environment.extraSetup = lib.mkBefore ''
+          rm $out/share/applications/gtk3-demo.desktop \
+              $out/share/applications/gtk3-icon-browser.desktop \
+              $out/share/applications/gtk3-widget-factory.desktop
+        '';
         # The daemon's user unit, from the package that takes NixOS's place.
         systemd.packages = lib.optional cfg.notifications notifyd;
         programs.labwc.enable = true;
