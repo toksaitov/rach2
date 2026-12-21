@@ -29,8 +29,20 @@
     </channel>
   '';
 
+  # The FAT drivers accept uid, gid and umask. They already use UTF-8 and
+  # check a dirty volume at mount; Linux's other FAT options fail with EINVAL.
+  environment.etc."udisks2/mount_options.conf".text = ''
+    [defaults]
+    vfat_defaults=uid=$UID,gid=$GID,umask=0077
+    vfat_allow=uid=$UID,gid=$GID,umask
+    exfat_defaults=uid=$UID,gid=$GID,umask=0077
+    exfat_allow=uid=$UID,gid=$GID,umask
+  '';
+
   # Rach2's block devices have no USB ancestor. Match the whole disk's
-  # removable attribute on it and its partitions. Keep the internal volumes
+  # removable attribute on it and its partitions. Its name identifies the
+  # attached drive for UDisks when there is no hardware path or serial.
+  # Keep the internal volumes
   # and the development stick's Rach2 partitions out of the desktop.
   services.udev.packages = [
     (pkgs.writeTextDir "lib/udev/rules.d/99-rach2-removable.rules" ''
