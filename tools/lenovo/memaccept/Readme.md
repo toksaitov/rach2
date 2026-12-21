@@ -30,7 +30,7 @@ HOST is the Lenovo's address on the LAN from the Mac, or its Tailscale name, `RA
 | `-p PORT`, `-k KEY` | root's SSH port and key on HOST | 22, `tools/flow/machine_key.sh`'s |
 | `-o OUT` | the run's records | `build/runs/memaccept-TIME` |
 
-Nobody types anything during the run. It asks for no password, licence or key, opens the owner's projects only to read them as the programs do, creates nothing on disk outside its directory under BASE but what the programs it runs write in their accounts' homes, never writes `/var/lib/rdp`, and stops at once when the owner connects to the machine, at the machine or remotely, or when a program shows a window that asks for a sign-in, a password, a licence or terms. Its directory is removed on every exit path; `OUT/target` keeps a copy.
+Nobody types anything during the run. It asks for no password, licence or key, opens the owner's projects only to read them as the programs do, creates nothing on disk outside its directory under BASE but what the programs it runs write in their accounts' homes, never writes `/var/lib/rdp`, and stops at once when the owner connects to the machine, at the machine or remotely, when the machine's own keyboard, touchpad or mouse sends an event, or when a program shows a window that asks for a sign-in, a password, a licence or terms. Its directory is removed on every exit path; `OUT/target` keeps a copy.
 
 Off the Lenovo, `guest.sh` gives cases 2 to 5 a QEMU guest of the tree's kernel, or of the kernel `KERNEL` names, and os-real's image, with a 1 GiB ext2 volume at `/data` and a swap partition, here of 1 GiB in a guest of 1 GiB; `reboot` boots the guest again on the same disk for case 4's last part, and `check` powers it off and checks the volume with `e2fsck -fn`:
 

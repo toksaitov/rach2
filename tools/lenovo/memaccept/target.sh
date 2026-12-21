@@ -72,9 +72,10 @@
 # shell's errors DIR/clock.err keeps, and starts it again when called again;
 # clean stops what the run started, the listener and the desktop it made
 # among them, unmounts and removes DIR. A case that finds a new session of
-# the owner, at the machine or remote, stops at once and exits 3; with no
-# owner's account, every new session at a seat and every new remote one of an
-# account other than root counts as the owner's. Case 1 stops at a window
+# the owner, at the machine or remote, or an event from the machine's own
+# keyboard or pointer, stops at once and exits 3; with no owner's account,
+# every new session at a seat and every new remote one of an account other
+# than root counts as the owner's. Case 1 stops at a window
 # that asks for a sign-in, a password or a licence and exits 4; every other
 # end exits 0, the verdict being in the last line. A case whose SSH session
 # ends, as when the connection is lost, stops within 5 s, and clean stops a
@@ -238,6 +239,7 @@ finish()
     for m in $mounts; do umount "$m" 2> /dev/null || umount -l "$m" 2> /dev/null; done
     for a in $swapback; do swap_on "$a"; done
     [ "$(cat "$DIR/case.pid" 2> /dev/null)" != $$ ] || rm -f "$DIR/case.pid"
+    rm -f "$DIR"/input.*
     [ ! -f "$DIR/owner" ] || rc=3
     exit "$rc"
 }
@@ -285,13 +287,23 @@ owner_sessions()
 }
 
 # watch: every 5 s, look for a session of the owner that setup did not see,
-# and see that the case's parent, the SSH session that started it, is still
-# there. On a session of the owner, write DIR/owner and end this case; on a
+# or an event from a keyboard or pointer of the machine's own, and see that
+# the case's parent, the SSH session that started it, is still there. On a
+# session of the owner or an event, write DIR/owner and end this case; on a
 # lost parent, end the run's memload processes and this case, so that no case
-# goes on after its connection ends.
+# goes on after its connection ends. A reader of each input device keeps its
+# first event in DIR/input.N; a device another program grabs gives none.
 watch()
 {
     main=$$ parent=$PPID
+    _i=0
+    for _d in /dev/input/by-path/*-event-kbd /dev/input/by-path/*-event-mouse; do
+        [ -c "$_d" ] || continue
+        _i=$((_i + 1))
+        rm -f "$DIR/input.$_i"
+        dd if="$_d" of="$DIR/input.$_i" bs=4096 count=1 2> /dev/null &
+        kids="$kids $!"
+    done
     (
         while :; do
             sleep 5
@@ -304,6 +316,13 @@ watch()
                 case " $OWNER_SESSIONS " in *" $s "*) continue ;; esac
                 echo "$s" > "$DIR/owner"
                 echo "memaccept: the owner connected, in session $s; the run stops and leaves the machine to them" >&2
+                kill -TERM "$main"
+                exit 0
+            done
+            for f in "$DIR"/input.*; do
+                [ -s "$f" ] || continue
+                echo console > "$DIR/owner"
+                echo "memaccept: the machine's keyboard or pointer was used; the run stops and leaves the machine to the owner" >&2
                 kill -TERM "$main"
                 exit 0
             done
