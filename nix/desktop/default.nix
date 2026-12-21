@@ -208,12 +208,13 @@ let
   # power manager's plugin comes right after the volume, as plugin 22. The
   # network's icon, where the system has it, is in the tray, which every panel
   # has before the volume. The menu's items are the actions plugin's defaults
-  # of Xfce 4.20, in their order.
+  # of Xfce 4.20, in their order, with Suspend hidden where rach2.desktop.sleep
+  # is off.
   actions = lib.concatMapStrings (item: ''\n        <value type="string" value="${item}"/>'') [
     "+lock-screen"
     "-switch-user"
     "+separator"
-    "+suspend"
+    (if cfg.sleep then "+suspend" else "-suspend")
     "-hibernate"
     "-hybrid-sleep"
     "-separator"
@@ -382,12 +383,20 @@ let
          together, the compositor among them, before rach2-xfce has stopped
          the portals. The failsafe session under Wayland, which every session
          runs, starts the panel through panel-keeper, which starts it again
-         when it dies, as xfce4-session does under X11 alone. -->
+         when it dies, as xfce4-session does under X11 alone. The logout
+         dialog shows no sleep state where rach2.desktop.sleep is off. -->
     <channel name="xfce4-session" version="1.0">
       <property name="general" type="empty">
         <property name="WaylandLogoutCommand" type="string" value="true"/>
         <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
       </property>
+      ${lib.concatStringsSep "\n  " (lib.optionals (!cfg.sleep) [
+        ''<property name="shutdown" type="empty">''
+        "  <property name=\"ShowSuspend\" type=\"bool\" value=\"false\"/>"
+        "  <property name=\"ShowHibernate\" type=\"bool\" value=\"false\"/>"
+        "  <property name=\"ShowHybridSleep\" type=\"bool\" value=\"false\"/>"
+        ''</property>''
+      ])}
       <property name="sessions" type="empty">
         <property name="FailsafeWayland" type="empty">
           <property name="Client1_Command" type="array">
@@ -504,6 +513,12 @@ in
       after the volume, in the sessions at the machine; a session at the
       machine puts it on a panel made before, once, and the remote desktop's
       panel has none. ../system/lenovo.nix sets it'';
+    sleep = lib.mkEnableOption ''
+      Suspend on the panel's action buttons of a new account, as Xfce has it.
+      Off, the logout dialog shows no sleep state either, and the panel's
+      Suspend is hidden; ./no-sleep.nix turns it off'' // {
+      default = true;
+    };
     oomScoreAdjust = lib.mkOption {
       type = lib.types.ints.between (-1000) 1000;
       default = 0;

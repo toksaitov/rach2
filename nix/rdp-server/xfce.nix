@@ -32,6 +32,9 @@ let
     /etc/xdg/rach2-xfce/dark-scheme
     # The keyboard's mark, on a panel made before it, as at the machine.
     /etc/xdg/rach2-xfce/keyboard-mark
+    # And the sleep states hidden in the saved settings, where the system
+    # refuses them, as at the machine.
+    [ ! -x /etc/xdg/rach2-xfce/no-sleep ] || /etc/xdg/rach2-xfce/no-sleep
     exec xfce4-session
   '';
 in

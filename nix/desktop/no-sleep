@@ -1,0 +1,94 @@
+#!/bin/sh
+#
+# no-sleep: take Suspend, Hibernate and Hybrid Sleep out of the settings that
+# an account saved before the system refused them, once.
+#
+# Usage: no-sleep
+#
+# Every Xfce session runs it on its own session bus before xfce4-session,
+# where the system has it: rach2-xfce at the machine and rdp-xfce over the
+# remote desktop, which share the account's settings. ./no-sleep.nix puts it
+# there, with logind told to refuse every sleep state, which hides them in the
+# logout dialog and in Power Manager's settings; this step changes what those
+# settings already name.
+#
+# Each action button plugin of the panel shows none of the three: an item
+# +suspend becomes -suspend, and a plugin with no saved items, which shows the
+# plugin's own defaults, Suspend among them, gets those defaults without it.
+# Power Manager's actions that name a sleep state take the nearest action that
+# works: the lid's lock the screen, the buttons' do nothing and the critical
+# battery's shuts the machine down. An idle time that would put the machine to
+# sleep is turned off.
+#
+# The note, a file beside the panel's settings, is written only once both
+# channels were read and changed: xfconf-query lists an empty channel when it
+# cannot reach xfconfd. It always exits 0.
+
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+saved=$config/xfce4/xfconf/xfce-perchannel-xml
+note=$config/xfce4/panel/rach2-no-sleep
+[ -e "$note" ] && exit 0
+
+# The actions plugin's defaults in Xfce 4.20, less Suspend.
+plain='+lock-screen +switch-user +separator -suspend -hibernate -hybrid-sleep
+-separator +shutdown -restart +separator +logout'
+
+# panel: hide the three in every action button plugin.
+panel()
+{
+    [ -e "$saved/xfce4-panel.xml" ] || return 0
+    props=$(xfconf-query -c xfce4-panel -l -v 2> /dev/null)
+    [ -n "$props" ] || return 1
+    for id in $(printf '%s\n' "$props" |
+        sed -n 's,^/plugins/plugin-\([0-9][0-9]*\) *actions$,\1,p'); do
+        items=$(printf '%s\n' "$props" |
+            sed -n "s,^/plugins/plugin-$id/items *\\[\\(.*\\)\\]\$,\\1,p" | tr , ' ')
+        if [ -z "$items" ]; then
+            items=$plain
+        else
+            case " $items " in
+                *" +suspend "* | *" +hibernate "* | *" +hybrid-sleep "*) ;;
+                *) continue ;;
+            esac
+        fi
+        set --
+        for item in $items; do
+            case $item in
+                +suspend | +hibernate | +hybrid-sleep) item=-${item#+} ;;
+            esac
+            set -- "$@" -t string -s "$item"
+        done
+        xfconf-query -c xfce4-panel -p "/plugins/plugin-$id/items" -n --force-array "$@" ||
+            return 1
+    done
+}
+
+# power: retarget Power Manager's actions that name a sleep state.
+power()
+{
+    [ -e "$saved/xfce4-power-manager.xml" ] || return 0
+    props=$(xfconf-query -c xfce4-power-manager -l -v 2> /dev/null)
+    [ -n "$props" ] || return 1
+    # The values of a sleep state: 1, 2 and 5, as Power Manager's
+    # XfpmShutdownRequest and XfpmLidTriggerAction both number them.
+    printf '%s\n' "$props" |
+        sed -n 's,^/xfce4-power-manager/\([a-z-]*\) *\([125]\)$,\1,p' |
+        while read -r name; do
+            case $name in
+                lid-action-on-ac | lid-action-on-battery) value=3 ;;
+                power-button-action | sleep-button-action | hibernate-button-action | \
+                    battery-button-action) value=0 ;;
+                critical-power-action) value=4 ;;
+                inactivity-sleep-mode-on-ac) name=inactivity-on-ac value=0 ;;
+                inactivity-sleep-mode-on-battery) name=inactivity-on-battery value=0 ;;
+                *) continue ;;
+            esac
+            if printf '%s\n' "$props" | grep -q "^/xfce4-power-manager/$name "; then
+                xfconf-query -c xfce4-power-manager -p "/xfce4-power-manager/$name" \
+                    -s "$value" || exit 1
+            fi
+        done
+}
+
+panel && power && mkdir -p "${note%/*}" && : > "$note"
+exit 0
