@@ -551,10 +551,11 @@ static void mount_state_set(struct vfs_mount *m, int state)
     vfs_seq_end();
 }
 
-void vfs_replay(int magic, struct vfs_mount *xdev)
+void vfs_replay(int magic, struct vfs_mount *xdev, const struct vfs_found *found)
 {
     current_proc->walk_replay = VFS_REPLAY_ON | (magic ? VFS_REPLAY_MAGIC : 0u);
     current_proc->walk_replay_mnt = xdev;
+    current_proc->walk_replay_found = found;
 }
 
 int vfs_replay_end(void)
@@ -563,6 +564,7 @@ int vfs_replay_end(void)
 
     current_proc->walk_replay = 0;
     current_proc->walk_replay_mnt = NULL;
+    current_proc->walk_replay_found = NULL;
     return tripped;
 }
 
@@ -4054,18 +4056,18 @@ static int scope_text(const struct vfs_scope *scope, const char *path, char *out
 }
 
 int vfs_resolve_scoped(const struct vfs_scope *scope, const char *path, int flags,
-                       struct vfs_ref *out, char *leaf, char *real, struct vfs_name **entry)
+                       struct vfs_ref *out, char *leaf, char *real, struct vfs_found *found)
 {
     int scoped = (scope->resolve & (VFS_RESOLVE_BENEATH | VFS_RESOLVE_IN_ROOT)) != 0;
     struct walk_record record;
     char *joined;
     int rc;
 
-    *entry = NULL;
+    k_memset(found, 0, sizeof(*found));
     record.real = real;
-    record.entry = entry;
+    record.entry = &found->entry;
     record.scope = scope;
-    record.dir = NULL;
+    record.dir = &found->dir;
     flags &= VFS_WALK_NOFOLLOW | VFS_WALK_LOCK | VFS_WALK_CREATE;
     if (path[0] == '/' && (scope->resolve & VFS_RESOLVE_BENEATH)) {
         return -EXDEV;
@@ -4073,18 +4075,20 @@ int vfs_resolve_scoped(const struct vfs_scope *scope, const char *path, int flag
     if (!scope->anchor.mnt->type->ops->lookup_rest ||
         scope->anchor.node == scope->anchor.mnt->root || vfs_proc_dir_owner(&scope->anchor) ||
         (path[0] == '/' && !scoped)) {
-        return resolve_path(0, path, flags, out, leaf, VFS_NAME_MAX + 1, &record);
+        rc = resolve_path(0, path, flags, out, leaf, VFS_NAME_MAX + 1, &record);
+    } else if ((joined = path_buf_get()) == NULL) {
+        rc = -ENOMEM;
+    } else {
+        rc = scope_text(scope, path, joined);
+        if (rc == 0) {
+            path_buf_set_mount(joined, scope->anchor.mnt);
+            rc = resolve_path(0, joined, flags | WALK_SYNTH, out, leaf, VFS_NAME_MAX + 1, &record);
+        }
+        path_buf_put(joined);
     }
-    joined = path_buf_get();
-    if (!joined) {
-        return -ENOMEM;
-    }
-    rc = scope_text(scope, path, joined);
     if (rc == 0) {
-        path_buf_set_mount(joined, scope->anchor.mnt);
-        rc = resolve_path(0, joined, flags | WALK_SYNTH, out, leaf, VFS_NAME_MAX + 1, &record);
+        found->node = *out;
     }
-    path_buf_put(joined);
     return rc;
 }
 
@@ -4093,16 +4097,45 @@ int vfs_resolve_real(const char *path, int flags, struct vfs_ref *out, char *rea
     return vfs_resolve_entry(path, flags, out, real, NULL, NULL);
 }
 
+/**
+ * Give a walk of an openat2's replay that ended at `out`, when that is the
+ * node the checked walk found (`vfs_replay`), what the checked walk
+ * recorded there and this walk did not: the file's entry into `*entry`,
+ * held, and its directory's attributes into `*dir`, each where it is asked
+ * for. The replay starts at that node and looks no name up, so this is
+ * how the open keeps the entry and judges the directory as an open that
+ * looked the name up does.
+ */
+static void replay_found(const struct vfs_ref *out, struct vfs_name **entry, struct vfs_stat *dir)
+{
+    const struct vfs_found *f = current_proc ? current_proc->walk_replay_found : NULL;
+
+    if (!f || out->mnt != f->node.mnt || out->node != f->node.node) {
+        return;
+    }
+    if (entry && !*entry) {
+        *entry = vfs_name_ref(f->entry);
+    }
+    if (dir && dir->mode == 0) {
+        *dir = f->dir;
+    }
+}
+
 int vfs_resolve_entry(const char *path, int flags, struct vfs_ref *out, char *real,
                       struct vfs_name **entry, struct vfs_stat *dir)
 {
     struct walk_record record;
+    int rc;
 
     record.real = real;
     record.entry = entry;
     record.scope = NULL;
     record.dir = dir;
-    return resolve_path(0, path, flags & ~(VFS_WALK_PARENT | VFS_WALK_CREATE), out, 0, 0, &record);
+    rc = resolve_path(0, path, flags & ~(VFS_WALK_PARENT | VFS_WALK_CREATE), out, 0, 0, &record);
+    if (rc == 0) {
+        replay_found(out, entry, dir);
+    }
+    return rc;
 }
 
 void vfs_ref_release(struct vfs_ref *r)

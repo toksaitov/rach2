@@ -1099,6 +1099,17 @@ struct vfs_scope {
     uint32_t anchor_len;
 };
 
+/*
+ * What the walk of an openat2 path found at its end, which the open's
+ * replay of that walk gives the open (`vfs_replay`), so that the open
+ * keeps what an open that looked the name up keeps.
+ */
+struct vfs_found {
+    struct vfs_ref node;    /* the node reached, not held; NULLs for none */
+    struct vfs_name *entry; /* its entry, held, or NULL */
+    struct vfs_stat dir;    /* the last name's directory; mode 0 for none */
+};
+
 /**
  * Resolve `path` as openat2(2) does, with `scope`'s restrictions, and put in
  * `real`, of VFS_PATH_MAX bytes, the path the walk took, as
@@ -1124,14 +1135,17 @@ struct vfs_scope {
  * EXDEV.
  *
  * `flags` takes VFS_WALK_NOFOLLOW, VFS_WALK_LOCK and VFS_WALK_CREATE, whose
- * missing name goes in `leaf`, of VFS_NAME_MAX + 1 bytes. The final entry
- * of a file that is no directory goes in `*entry`, as `vfs_resolve_entry`
- * captures it, NULL for none, for the caller to put.
+ * missing name goes in `leaf`, of VFS_NAME_MAX + 1 bytes. What the walk
+ * found goes in `found`: the node `out` holds, for 0 alone; the entry of a
+ * file that is no directory, as `vfs_resolve_entry` captures it, for the
+ * caller to put; and the attributes of the directory the last name was
+ * looked up in, as `vfs_resolve_entry` reads them. Its entry is NULL and
+ * its node NULLs on any other answer.
  * Returns 0 or VFS_MISSING with `out` held, or `vfs_resolve`'s errors and
  * those above.
  */
 int vfs_resolve_scoped(const struct vfs_scope *scope, const char *path, int flags,
-                       struct vfs_ref *out, char *leaf, char *real, struct vfs_name **entry);
+                       struct vfs_ref *out, char *leaf, char *real, struct vfs_found *found);
 
 /** Move the walk sequence (`vfs_seq_begin`, walkseq.h) for a change of
  * what a mount namespace sees mounted where: a mount, an unmount, a copy, a
@@ -1142,16 +1156,20 @@ void vfs_mounts_changed(void);
  * Make every walk of the calling thread a replay of the walk an openat2
  * checked, until `vfs_replay_end`: the path it is given is the real path
  * that walk took, whose page keeps the node the walk reached, or the parent
- * of a last name it may create or of a file's entry it recorded, as its
- * start (`path_buf_set_dir`), so that the replay goes on from that node and
- * no change elsewhere can show it another file. It may follow no link but
- * those of /proc to an object, which `magic` allows; one that meets another
- * link, which only a change of that last name puts there, answers -EAGAIN
- * instead of going where the checked walk did not. A non-NULL `xdev`, which
- * the caller keeps held, is the mount NO_XDEV preserves, including when a
- * descriptor link changes its target before the replay follows it.
+ * of a last name it may create, as its start (`path_buf_set_dir`), so that
+ * the replay goes on from that node and no change elsewhere can show it
+ * another file. It may follow no link but those of /proc to an object,
+ * which `magic` allows; one that meets another link, which only a change
+ * of that last name puts there, answers -EAGAIN instead of going where the
+ * checked walk did not. A non-NULL `xdev`, which the caller keeps held, is
+ * the mount NO_XDEV preserves, including when a descriptor link changes its
+ * target before the replay follows it. `found`, which the caller keeps
+ * until the end, is what the checked walk found (`vfs_resolve_scoped`): a
+ * walk of the replay that ends at its node with no name of its own looked
+ * up there takes its entry and its directory's attributes
+ * (`vfs_resolve_entry`).
  */
-void vfs_replay(int magic, struct vfs_mount *xdev);
+void vfs_replay(int magic, struct vfs_mount *xdev, const struct vfs_found *found);
 
 /**
  * End the calling thread's replay (`vfs_replay`). Returns 1 when a walk of
@@ -1167,7 +1185,8 @@ int vfs_replay_end(void);
  * was looked up in go there, after any link at the end is followed, as
  * Linux's nd->dir_mode and dir_vfsuid; its mode is 0 when the walk ended
  * on no name of a directory: the root, a mount entered by name, or a node
- * of /dev, /proc or /sys. */
+ * of /dev, /proc or /sys. A walk of an openat2's replay that ends at the
+ * node the checked walk found takes both from that walk (`vfs_replay`). */
 int vfs_resolve_entry(const char *path, int flags, struct vfs_ref *out, char *real,
                       struct vfs_name **entry, struct vfs_stat *dir);
 

@@ -209,6 +209,7 @@ struct group_list {
 #define SECBIT_ALL_BITS             0x55u
 #define SECBIT_ALL_LOCKS            0xAAu
 
+struct vfs_found;
 struct vfs_mount;
 struct vfs_ref;
 struct vfs_stamp;
@@ -427,6 +428,9 @@ struct process {
     uint32_t walk_replay;
     /* NO_XDEV's mount during the replay, held by the open, or NULL. */
     struct vfs_mount *walk_replay_mnt;
+    /* What the replayed walk found (`vfs_replay`), kept by the open, or
+     * NULL. */
+    const struct vfs_found *walk_replay_found;
     /* The changes of what a path names this thread has begun and not ended
      * (`vfs_seq_begin`), and the moves of the walk sequence its own
      * beginnings and endings made, which its own walks and stamps take out
