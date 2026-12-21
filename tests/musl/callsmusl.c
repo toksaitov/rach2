@@ -2628,9 +2628,12 @@ static int cputime_test_read(long v[3])
     return sscanf(line, "%ld %ld %ld", &v[0], &v[1], &v[2]) == 3 ? 0 : -1;
 }
 
-/* The settings of `ptimer_tick_at_arming`, each of which cputime_test
- * holds for two ticks between its sample and its arming. */
+/* The settings of `ptimer_tick_at_arming` in which cputime_test must hold a
+ * tick between the sample and the arming, and the most settings it makes to
+ * find them, since a hypervisor may raise the tick's interrupt too late for
+ * some. */
 #define ARM_WAITS 25
+#define ARM_TRIES (8 * ARM_WAITS)
 
 /**
  * Check that a tick charged while timer_settime samples the clock and arms
@@ -2638,13 +2641,16 @@ static int cputime_test_read(long v[3])
  * tick compares the clock itself with the timer's absolute expiry: a one-shot
  * timer of SIGEV_NONE on the process's clock, set again and again to a
  * nanosecond past the clock, must have expired whenever the clock read after
- * the setting has reached that time. debugfs's cputime_test holds each of
- * ARM_WAITS settings for two ticks right after its sample, before its
- * arming, so that a tick comes due there wherever the sample is taken, and
- * counts those whose wait a tick came due in and whose clock moved by the
- * arming's end, which must be all of them; a tick held there is charged as
- * the setting lets the timers' lock go, so no later tick comes before the
- * clock is read. Returns 0, or 1 after the failure is printed.
+ * the setting has reached that time. debugfs's cputime_test holds each
+ * setting for two ticks right after its sample, before its arming, so that a
+ * tick comes due there wherever the sample is taken, until ARM_WAITS of the
+ * waits have held a tick, its interrupt raised by the wait's end, and counts
+ * those whose clock moved by the arming's end, which must be all of them; a
+ * tick held there is charged as the setting lets the timers' lock go, so no
+ * later tick comes before the clock is read. A wait whose tick a hypervisor
+ * has not raised by then holds none, and the next setting takes its place,
+ * up to ARM_TRIES settings in all. Returns 0, or 1 after the failure is
+ * printed.
  */
 static int ptimer_tick_at_arming(void)
 {
@@ -2652,9 +2658,10 @@ static int ptimer_tick_at_arming(void)
     struct sigevent ev;
     timer_t timer;
     long long now, at;
-    long counts[3];
-    char text[24];
-    int i;
+    long counts[3] = {ARM_WAITS, 0, 0};
+    const char *why = NULL;
+    char text[24], detail[160];
+    int i, saved;
 
     memset(&ev, 0, sizeof ev);
     ev.sigev_notify = SIGEV_NONE;
@@ -2667,33 +2674,46 @@ static int ptimer_tick_at_arming(void)
         return fail("write of arm to /sys/kernel/debug/cputime_test");
     }
     now = cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
-    for (i = 0; i < ARM_WAITS; i++) {
+    for (i = 0; i < ARM_TRIES && counts[0] != 0; i++) {
         at = now + 1;
         set.it_value.tv_sec = (time_t)(at / 1000000000LL);
         set.it_value.tv_nsec = (long)(at % 1000000000LL);
         if (timer_settime(timer, TIMER_ABSTIME, &set, NULL) != 0) {
-            timer_delete(timer);
-            return fail("timer_settime of a nanosecond past the process's clock");
+            why = "timer_settime of a nanosecond past the process's clock";
+            break;
         }
         now = cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
         if (timer_gettime(timer, &cur) != 0) {
-            timer_delete(timer);
-            return fail("timer_gettime of a timer of processor time");
+            why = "timer_gettime of a timer of processor time";
+            break;
         }
         if (now >= at && (cur.it_value.tv_sec != 0 || cur.it_value.tv_nsec != 0)) {
-            timer_delete(timer);
-            return fail("a tick between the sample and the arming of a timer of processor time "
-                        "reached its time and left it armed");
+            errno = 0;
+            why = "a tick between the sample and the arming of a timer of processor time "
+                  "reached its time and left it armed";
+            break;
+        }
+        if (cputime_test_read(counts) != 0) {
+            why = "read of /sys/kernel/debug/cputime_test";
+            break;
         }
     }
+    saved = errno;
     timer_delete(timer);
-    if (cputime_test_read(counts) != 0) {
-        return fail("read of /sys/kernel/debug/cputime_test");
+    if (counts[0] != 0) {
+        (void)write_text("/sys/kernel/debug/cputime_test", "arm 0\n");
+    }
+    errno = saved;
+    if (why != NULL) {
+        return fail(why);
     }
     if (counts[0] != 0 || counts[1] != ARM_WAITS) {
+        snprintf(detail, sizeof detail,
+                 "cputime_test held a tick in %ld of %d settings, for %d wanted, and %ld of "
+                 "those were charged by the arming's end",
+                 ARM_WAITS - counts[0], i, ARM_WAITS, counts[1]);
         errno = 0;
-        return fail("cputime_test did not have a tick come due between each setting's sample "
-                    "and arming and charged by its end");
+        return fail(detail);
     }
     return 0;
 }
