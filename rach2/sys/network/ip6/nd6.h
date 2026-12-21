@@ -93,14 +93,21 @@ struct nd6_row {
 #define ND6_CONF_ALL     (-1) /* `which` for `all` */
 #define ND6_CONF_DEFAULT 0    /* `which` for `default`; an ifindex otherwise */
 
-#define ND6_DISABLE_IPV6      0 /* not 0: no IPv6 on the interface, its addresses gone */
-#define ND6_ACCEPT_RA         1 /* 0 ignore, 2 always, any other when not forwarding */
-#define ND6_AUTOCONF          2 /* not 0: SLAAC addresses from prefixes advertised */
-#define ND6_FORWARDING        3 /* not 0: a router: no solicitations, R set in answers */
-#define ND6_USE_TEMPADDR      4 /* <= 0 none, 1 make temporary addresses, 2 prefer them */
-#define ND6_RA_DEFRTR_METRIC  5 /* unsigned: a router's default route's metric, 1024 */
-#define ND6_KEEP_ADDR_ON_DOWN 6 /* > 0: a card taken down keeps its permanent addresses */
-#define ND6_CONF_KEYS         7
+#define ND6_DISABLE_IPV6         0 /* not 0: no IPv6 on the interface, its addresses gone */
+#define ND6_ACCEPT_RA            1 /* 0 ignore, 2 always, any other when not forwarding */
+#define ND6_AUTOCONF             2 /* not 0: SLAAC addresses from prefixes advertised */
+#define ND6_FORWARDING           3 /* not 0: a router: no solicitations, R set in answers */
+#define ND6_USE_TEMPADDR         4 /* <= 0 none, 1 make temporary addresses, 2 prefer them */
+#define ND6_RA_DEFRTR_METRIC     5 /* unsigned: a router's default route's metric, 1024 */
+#define ND6_KEEP_ADDR_ON_DOWN    6 /* > 0: a card taken down keeps its permanent addresses */
+#define ND6_HOP_LIMIT            7 /* 1 to 255: unicast datagrams' hop limit, 64; a router's sets it */
+#define ND6_MTU                  8  /* 1280 up: an interface's is its link MTU (`nd6_link_mtu`) */
+#define ND6_RTR_SOLICITS         9  /* -1 up: router solicitations to send, 3; -1 without end */
+#define ND6_RTR_SOLICIT_INTERVAL 10 /* seconds between them, 4 */
+#define ND6_MAX_ADDRESSES        11 /* addresses past which SLAAC adds none, 16; 0 no limit */
+#define ND6_TEMP_VALID_LFT       12 /* seconds a temporary address is valid at most */
+#define ND6_TEMP_PREFERED_LFT    13 /* seconds a temporary address is preferred at most */
+#define ND6_CONF_KEYS            14
 
 /**
  * Read the setting `key` of `which` into `*value`. Returns 0, or -EINVAL
@@ -111,7 +118,12 @@ int nd6_conf_get(int which, int key, int32_t *value);
 /**
  * Write the setting `key` of `which`. Every setting takes any int, as Linux's
  * `proc_dointvec` does, but ra_defrtr_metric, an unsigned 1 to UINT_MAX in
- * `value`'s bits; -EINVAL for a metric of 0, or -ENODEV. A boolean is true
+ * `value`'s bits; hop_limit, 1 to 255; mtu, 1280 up to the card's MTU for an
+ * interface; router_solicitations, -1 up; and router_solicitation_interval,
+ * whose seconds must fit an int of jiffies, as Linux's
+ * `proc_dointvec_jiffies` takes them: -EINVAL past these, or -ENODEV. An
+ * interface's mtu is its link MTU, which a router's advertisement also sets
+ * and a stop puts back to the card's. A boolean is true
  * when it is not 0, and disable_ipv6 and forwarding act only when their truth
  * changes. What a write changes happens at once: disabling IPv6 takes every
  * address of the interface away, `lo`'s ::1 among them, and enabling it again

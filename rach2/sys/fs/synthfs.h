@@ -497,11 +497,18 @@ int synth_sys_count(void);
 #define SYNTH_IPV6_AUTOCONF              1
 #define SYNTH_IPV6_DISABLE               2
 #define SYNTH_IPV6_FORWARDING            3
-#define SYNTH_IPV6_KEEP_ADDR_ON_DOWN     4
-#define SYNTH_IPV6_RA_DEFRTR_METRIC      5
-#define SYNTH_IPV6_STABLE_SECRET         6
-#define SYNTH_IPV6_USE_TEMPADDR          7
-#define SYNTH_IPV6_KEYS                  8
+#define SYNTH_IPV6_HOP_LIMIT             4
+#define SYNTH_IPV6_KEEP_ADDR_ON_DOWN     5
+#define SYNTH_IPV6_MAX_ADDRESSES         6
+#define SYNTH_IPV6_MTU                   7
+#define SYNTH_IPV6_RA_DEFRTR_METRIC      8
+#define SYNTH_IPV6_RTR_SOLICIT_INTERVAL  9
+#define SYNTH_IPV6_RTR_SOLICITS          10
+#define SYNTH_IPV6_STABLE_SECRET         11
+#define SYNTH_IPV6_TEMP_PREFERED_LFT     12
+#define SYNTH_IPV6_TEMP_VALID_LFT        13
+#define SYNTH_IPV6_USE_TEMPADDR          14
+#define SYNTH_IPV6_KEYS                  15
 /* The entries of net/ipv4's tcp_keepalive_time, tcp_keepalive_intvl,
  * tcp_keepalive_probes, tcp_mtu_probing and tcp_retries2, in that order,
  * whose values procfs reads from tcp.h's variables. */

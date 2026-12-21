@@ -11469,8 +11469,14 @@ static int sysctl_ipv6_which(const char *dir)
 
 /* The ND6_ setting of each SYNTH_IPV6_ file but stable_secret. */
 static const int sysctl_ipv6_keys[SYNTH_IPV6_KEYS] = {
-    ND6_ACCEPT_RA,        ND6_AUTOCONF, ND6_DISABLE_IPV6, ND6_FORWARDING, ND6_KEEP_ADDR_ON_DOWN,
-    ND6_RA_DEFRTR_METRIC, -1,           ND6_USE_TEMPADDR};
+    ND6_ACCEPT_RA,         ND6_AUTOCONF,
+    ND6_DISABLE_IPV6,      ND6_FORWARDING,
+    ND6_HOP_LIMIT,         ND6_KEEP_ADDR_ON_DOWN,
+    ND6_MAX_ADDRESSES,     ND6_MTU,
+    ND6_RA_DEFRTR_METRIC,  ND6_RTR_SOLICIT_INTERVAL,
+    ND6_RTR_SOLICITS,      -1,
+    ND6_TEMP_PREFERED_LFT, ND6_TEMP_VALID_LFT,
+    ND6_USE_TEMPADDR};
 
 /* The NETCONF4_ setting of each SYNTH_IPV4_ file. */
 static const int sysctl_ipv4_keys[SYNTH_IPV4_KEYS] = {NETCONF4_PROMOTE_SECONDARIES,
@@ -11990,8 +11996,8 @@ static int sysctl_ulong_store(int entry, unsigned long v, int *rc)
  * Store `v` in the file `entry` of net/ipv6/conf, through `nd6_conf_set`,
  * or of net/ipv4/conf, through `netconf4_conf_set`, or in net/ipv4/ip_forward,
  * which is `all`'s forwarding, with the result in `*rc`: -ENODEV for an
- * interface gone, and -EINVAL for a ra_defrtr_metric of 0. Returns 1 for
- * such a file, else 0.
+ * interface gone, and -EINVAL for a value outside the range `nd6_conf_set`
+ * takes. Returns 1 for such a file, else 0.
  */
 static int sysctl_conf_store(int entry, int32_t v, int *rc)
 {
@@ -12000,10 +12006,7 @@ static int sysctl_conf_store(int entry, int32_t v, int *rc)
 
     if (synth_sys_ipv6(entry, &dir, &key)) {
         which = sysctl_ipv6_which(dir);
-        *rc = which == -ENODEV ? which
-              : key == SYNTH_IPV6_RA_DEFRTR_METRIC && v == 0
-                  ? -EINVAL
-                  : nd6_conf_set(which, sysctl_ipv6_keys[key], v);
+        *rc = which == -ENODEV ? which : nd6_conf_set(which, sysctl_ipv6_keys[key], v);
         return 1;
     }
     if (synth_sys_ipv4(entry, &dir, &key)) {

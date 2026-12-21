@@ -178,7 +178,11 @@ A file of `/proc/sys` is read and written as Linux 6.12.115's handler of it read
 | `net/ipv4/ip_local_port_range` | `ipv4_local_port_range`, of `proc_dointvec_minmax` over two ints | 1 to 65535 each, the high end not below the low end and the low end from 1024 |
 | `net/ipv4/conf/*/promote_secondaries` | `devinet_conf_proc`, of `proc_dointvec` | any int |
 | `net/ipv4/conf/*/forwarding` | `devinet_sysctl_forward`, of `proc_dointvec` | any int |
-| `net/ipv6/conf/*/accept_ra`, `autoconf`, `keep_addr_on_down`, `use_tempaddr` | `proc_dointvec` | any int |
+| `net/ipv6/conf/*/accept_ra`, `autoconf`, `keep_addr_on_down`, `max_addresses`, `temp_prefered_lft`, `temp_valid_lft`, `use_tempaddr` | `proc_dointvec` | any int |
+| `net/ipv6/conf/*/hop_limit` | `proc_dointvec_minmax` | 1 to 255 |
+| `net/ipv6/conf/*/mtu` | `addrconf_sysctl_mtu`, of `proc_dointvec_minmax` | 1280 up, to the card's MTU for an interface |
+| `net/ipv6/conf/*/router_solicitations` | `proc_dointvec_minmax` | -1 to INT_MAX |
+| `net/ipv6/conf/*/router_solicitation_interval` | `proc_dointvec_jiffies` | seconds whose ticks fit an int |
 | `net/ipv6/conf/*/forwarding`, `disable_ipv6` | `addrconf_sysctl_forward`, `addrconf_sysctl_disable`, of `proc_dointvec` | any int |
 | `net/ipv6/conf/*/ra_defrtr_metric` | `proc_douintvec_minmax` | 1 to UINT_MAX |
 | `kernel/msgmax`, `msgmnb`, `msgmni`, `sem`, `shmall`, `shmmax`, `shmmni`, `cap_last_cap`, `fs/mqueue/*`, `crypto/fips_enabled` | numeric handlers, read only | |

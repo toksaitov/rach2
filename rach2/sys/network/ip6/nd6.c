@@ -31,9 +31,11 @@
 #define NOW ((uint32_t)kernel_ticks)
 
 /* The protocol's constants (RFC 4861, 10, and RFC 4862, 5.1), in ticks
- * where they are times. */
+ * where they are times, and the longest wait between solicitations that go
+ * on without end, RFC 7559's MAX_RTR_SOLICITATION_INTERVAL, an hour. */
 #define MAX_RTR_SOLICITATIONS     3
-#define RTR_SOLICITATION_TICKS    (4 * TICK_HZ)
+#define RTR_SOLICITATION_INTERVAL 4
+#define RTR_SOLICIT_MAX_TICKS     (3600 * TICK_HZ)
 #define MAX_RTR_SOLICIT_DELAY     TICK_HZ
 #define MAX_MULTICAST_SOLICIT     3
 #define MAX_UNICAST_SOLICIT       3
@@ -45,8 +47,10 @@
 /* RFC 7217's and RFC 8981's: the identifiers a SLAAC address may try
  * before it gives up on duplicates, the lifetimes of a temporary address,
  * the most its preferred lifetime is shortened by at random, and how long
- * before that lifetime ends its successor is made, in seconds. */
+ * before that lifetime ends its successor is made, in seconds; and Linux's
+ * IPV6_MAX_ADDRESSES, the addresses past which SLAAC adds none. */
 #define IDGEN_RETRIES           3
+#define MAX_ADDRESSES           16
 #define TEMP_VALID_LIFETIME     172800u
 #define TEMP_PREFERRED_LIFETIME 86400u
 #define MAX_DESYNC_FACTOR       34560u
@@ -125,10 +129,10 @@ struct nd6_if {
     struct nd6_conf conf;
     uint8_t started;       /* whether discovery runs, from up until down or disable */
     uint8_t running;       /* the link state the tick saw last */
-    uint8_t rs_left;       /* router solicitations still to send */
+    int32_t rs_left;       /* router solicitations still to send, -1 without end */
     uint32_t rs_at;        /* the tick the next may leave */
-    uint8_t hlim;          /* the routers' hop limit, 0 for none */
-    uint32_t mtu;          /* the routers' MTU, 0 for none */
+    uint32_t rs_wait;      /* ticks from one to the next, doubled when without end */
+    uint32_t mtu;          /* the MTU a router or a write set, 0 for the card's */
     uint32_t reachable_ms; /* the routers' base reachable time, 0 for the default */
     uint32_t reachable;    /* ticks, the base time drawn between half and one and a half */
     uint32_t retrans;      /* ticks between solicitations */
@@ -263,7 +267,6 @@ static void draw_reachable(struct nd6_if *ni)
 /** What a router set on `ni` goes back to the defaults. */
 static void if_defaults(struct nd6_if *ni)
 {
-    ni->hlim = 0;
     ni->mtu = 0;
     ni->reachable_ms = 0;
     ni->retrans = MS_TO_TICKS(RETRANS_TIMER_MS);
@@ -340,6 +343,13 @@ static void conf_defaults(struct nd6_conf *c)
     c->v[ND6_ACCEPT_RA] = 1;
     c->v[ND6_AUTOCONF] = 1;
     c->v[ND6_RA_DEFRTR_METRIC] = ROUTE6_METRIC_DEFAULT;
+    c->v[ND6_HOP_LIMIT] = IP6_HOP_LIMIT_DEFAULT;
+    c->v[ND6_MTU] = IP6_MTU_MIN;
+    c->v[ND6_RTR_SOLICITS] = MAX_RTR_SOLICITATIONS;
+    c->v[ND6_RTR_SOLICIT_INTERVAL] = RTR_SOLICITATION_INTERVAL;
+    c->v[ND6_MAX_ADDRESSES] = MAX_ADDRESSES;
+    c->v[ND6_TEMP_VALID_LFT] = (int32_t)TEMP_VALID_LIFETIME;
+    c->v[ND6_TEMP_PREFERED_LFT] = (int32_t)TEMP_PREFERRED_LIFETIME;
 }
 
 void nd6_init(void)
@@ -409,8 +419,29 @@ int nd6_conf_get(int which, int key, int32_t *value)
     if (!c) {
         return -ENODEV;
     }
-    *value = c->v[key];
+    *value = which >= 1 && key == ND6_MTU ? (int32_t)nd6_link_mtu(netdev_seen_by_index(which))
+                                          : c->v[key];
     return 0;
+}
+
+/** Whether `value` is out of the range Linux's handler of `key` takes, for
+ * the interface `nd`, NULL for `all` or `default`. */
+static int conf_out_of_range(int key, int32_t value, const struct netdev *nd)
+{
+    switch (key) {
+    case ND6_RA_DEFRTR_METRIC:
+        return value == 0;
+    case ND6_HOP_LIMIT:
+        return value < 1 || value > 255;
+    case ND6_MTU:
+        return value < IP6_MTU_MIN || (nd && (uint32_t)value > nd->mtu);
+    case ND6_RTR_SOLICITS:
+        return value < -1;
+    case ND6_RTR_SOLICIT_INTERVAL:
+        return value > 0x7fffffff / TICK_HZ || value < -(0x7fffffff / TICK_HZ);
+    default:
+        return 0;
+    }
 }
 
 static void forget_if(struct netdev *nd, int stop, int keep);
@@ -477,6 +508,8 @@ int nd6_conf_set(int which, int key, int32_t value)
 {
     const struct netns *here = net_ns_here();
     struct nd6_conf *c = conf_of(which);
+    struct netdev *nd;
+    uint32_t lock;
     int i;
 
     if (key < 0 || key >= ND6_CONF_KEYS) {
@@ -485,11 +518,18 @@ int nd6_conf_set(int which, int key, int32_t value)
     if (!c) {
         return -ENODEV;
     }
-    if (key == ND6_RA_DEFRTR_METRIC && value == 0) {
+    nd = which >= 1 ? netdev_seen_by_index(which) : 0;
+    if (conf_out_of_range(key, value, nd)) {
         return -EINVAL;
     }
-    if (which >= 1) {
-        if_set(netdev_seen_by_index(which), key, value);
+    if (nd && key == ND6_MTU) {
+        lock = net_lock();
+        if_of(nd)->mtu = (uint32_t)value;
+        net_unlock(lock);
+        return 0;
+    }
+    if (nd) {
+        if_set(nd, key, value);
         return 0;
     }
     c->v[key] = value;
@@ -549,7 +589,7 @@ uint8_t nd6_hop_limit(const struct netdev *nd)
 {
     const struct nd6_if *ni = if_of(nd);
 
-    return ni && ni->hlim ? ni->hlim : IP6_HOP_LIMIT_DEFAULT;
+    return ni ? (uint8_t)ni->conf.v[ND6_HOP_LIMIT] : IP6_HOP_LIMIT_DEFAULT;
 }
 
 uint32_t nd6_link_mtu(const struct netdev *nd)
@@ -1118,21 +1158,45 @@ static int add_auto(struct netdev *nd, const uint8_t *addr, uint32_t valid, uint
     return 0;
 }
 
+/** Whether SLAAC may add an address to `nd`: its max_addresses is 0, or
+ * above the IPv6 addresses it holds, as Linux's addrconf_prefix_rcv counts
+ * them; a negative limit allows none. */
+static int slaac_room(const struct netdev *nd, const struct nd6_if *ni)
+{
+    int32_t max = ni->conf.v[ND6_MAX_ADDRESSES];
+
+    return max == 0 || nd->naddr6 < max;
+}
+
 /**
  * Make a temporary address of RFC 8981, 3.4, in the /64 `prefix` of `nd`,
  * whose lifetimes are `valid` and `preferred`: a random identifier, a valid
- * lifetime of at most two days and a preferred one of at most a day less a
- * random part, so that the hosts of a link do not all renew at once. None
- * is made when that leaves too short a preferred lifetime to be worth it.
+ * lifetime of at most temp_valid_lft, two days unless written, and a
+ * preferred one of at most temp_prefered_lft, a day, less a random part of
+ * at most MAX_DESYNC_FACTOR and less than what is left after REGEN_ADVANCE,
+ * so that the hosts of a link do not all renew at once, as Linux's
+ * ipv6_create_tempaddr draws it. None is made when that leaves too short a
+ * preferred lifetime to be worth it, or `nd` has max_addresses already.
  */
 static void add_temp(struct netdev *nd, const uint8_t *prefix, uint32_t valid, uint32_t preferred,
                      uint8_t tries)
 {
+    const struct nd6_if *ni = if_of(nd);
     uint8_t addr[IP6_ADDR_LEN];
-    uint32_t tp = TEMP_PREFERRED_LIFETIME - nd6_random_below(MAX_DESYNC_FACTOR);
+    uint32_t tv, tp, desync;
 
-    if (valid > TEMP_VALID_LIFETIME) {
-        valid = TEMP_VALID_LIFETIME;
+    if (!ni || !slaac_room(nd, ni)) {
+        return;
+    }
+    tv = ni->conf.v[ND6_TEMP_VALID_LFT] > 0 ? (uint32_t)ni->conf.v[ND6_TEMP_VALID_LFT] : 0;
+    tp = ni->conf.v[ND6_TEMP_PREFERED_LFT] > 0 ? (uint32_t)ni->conf.v[ND6_TEMP_PREFERED_LFT] : 0;
+    desync = tp > REGEN_ADVANCE ? tp - REGEN_ADVANCE : 0;
+    if (desync > MAX_DESYNC_FACTOR) {
+        desync = MAX_DESYNC_FACTOR;
+    }
+    tp -= desync ? nd6_random_below(desync) : 0;
+    if (valid > tv) {
+        valid = tv;
     }
     if (preferred > tp) {
         preferred = tp;
@@ -1227,7 +1291,7 @@ static void slaac(struct netdev *nd, struct nd6_if *ni, const uint8_t *prefix, u
     if (valid == 0) {
         return;
     }
-    if (!stable) {
+    if (!stable && slaac_room(nd, ni)) {
         make_address(nd, prefix, &count, addr);
         if (add_auto(nd, addr, valid, preferred, count, 0) == -ENOBUFS) {
             klog(KLOG_WARN, "nd6", "%s: no room for a SLAAC address", nd->name);
@@ -1485,7 +1549,7 @@ static void rx_ra(struct netdev *nd, struct nd6_if *ni, const uint8_t *src, cons
     }
     ni->rs_left = 0;
     if (msg[4] != 0) {
-        ni->hlim = msg[4];
+        ni->conf.v[ND6_HOP_LIMIT] = msg[4];
     }
     reach = read32be(msg + 8);
     if (reach != 0 && reach <= MAX_REACHABLE_MS && reach != ni->reachable_ms) {
@@ -1567,7 +1631,10 @@ static void solicit_routers(struct netdev *nd, struct nd6_if *ni)
         ni->rs_left = 0;
         return;
     }
-    ni->rs_left = MAX_RTR_SOLICITATIONS;
+    ni->rs_left = ni->conf.v[ND6_RTR_SOLICITS];
+    ni->rs_wait = ni->conf.v[ND6_RTR_SOLICIT_INTERVAL] > 0
+                      ? (uint32_t)ni->conf.v[ND6_RTR_SOLICIT_INTERVAL] * TICK_HZ
+                      : 0;
     ni->rs_at = NOW + nd6_random_below(MAX_RTR_SOLICIT_DELAY + 1);
 }
 
@@ -1846,9 +1913,14 @@ static void if_timers(struct netdev *nd, struct nd6_if *ni)
     ni->running = (uint8_t)running;
     if (running) {
         dad_timers(nd);
-        if (ni->rs_left > 0 && due(ni->rs_at) && link_local(nd, ll)) {
-            ni->rs_left--;
-            ni->rs_at = NOW + RTR_SOLICITATION_TICKS;
+        if (ni->rs_left != 0 && due(ni->rs_at) && link_local(nd, ll)) {
+            ni->rs_at = NOW + ni->rs_wait;
+            if (ni->rs_left > 0) {
+                ni->rs_left--;
+            } else {
+                ni->rs_wait = ni->rs_wait < RTR_SOLICIT_MAX_TICKS / 2 ? 2 * ni->rs_wait
+                                                                      : RTR_SOLICIT_MAX_TICKS;
+            }
             send_rs(nd, ll);
         }
     }

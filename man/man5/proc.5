@@ -1860,16 +1860,40 @@ its addresses again;
 none, and of
 .Ql all
 makes the namespace forward the datagrams it receives for other hosts;
+.Pa hop_limit ,
+64, the hop limit of the unicast datagrams the interface sends, from 1 to
+255, which a router's advertisement also sets;
 .Pa keep_addr_on_down ,
 0, which above 0 keeps an interface's permanent addresses but its
 link-local ones when it is taken down, tentative again, and gives them
 their prefix routes when it comes up, and below 0 drops them;
 .Ql all Ns 's
 value, when not 0, is used in place of the interface's, as on Linux;
+.Pa max_addresses ,
+16, the IPv6 addresses an interface may hold before a router's prefix
+makes no more, 0 for no limit;
+.Pa mtu ,
+the interface's IPv6 MTU, from 1280 to its card's, which a router's
+advertisement also sets and taking the interface down puts back to the
+card's, and 1280 for
+.Ql all
+and
+.Ql default ,
+which no interface takes;
 .Pa ra_defrtr_metric ,
 1024, the metric of the default route each router's advertisement gives,
 from 1 to 4294967295, which a write sets on the routes already learned as
 well as on the next, where Linux waits for the next advertisement;
+.Pa router_solicitations ,
+3, the router solicitations an interface sends when it comes up, or -1 to
+send them without end, each wait twice the last up to an hour;
+.Pa router_solicitation_interval ,
+4, the seconds between them;
+.Pa temp_prefered_lft
+and
+.Pa temp_valid_lft ,
+86400 and 172800, the most seconds a temporary address is preferred and
+valid;
 .Pa use_tempaddr ,
 0, which above 0 makes a temporary address beside each made from a
 router's prefix and at 2 prefers it as a source; and
@@ -1888,7 +1912,15 @@ then begins with becomes the secret, text that is no address failing with
 so that an empty write, or one past the text, sets the secret to the
 text it reads, all zeros while none is written, as on Linux;
 with none, the identifier is made from the station address.
-Each but
+.Pa hop_limit ,
+.Pa mtu
+and
+.Pa router_solicitations
+take the ranges above, and
+.Pa router_solicitation_interval
+any seconds whose clock ticks fit an int, as Linux's
+.Fn proc_dointvec_jiffies
+takes them; every other but
 .Pa ra_defrtr_metric
 and
 .Pa stable_secret

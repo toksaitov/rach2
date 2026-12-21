@@ -430,9 +430,21 @@ static const struct {
  * each, in the order of SYNTH_IPV6_*. Each directory is an entry after the
  * table's, followed by an entry for each of its files. */
 static const char *const ipv6_dirs[2] = {"all", "default"};
-static const char *const ipv6_files[SYNTH_IPV6_KEYS] = {
-    "accept_ra",         "autoconf",         "disable_ipv6",  "forwarding",
-    "keep_addr_on_down", "ra_defrtr_metric", "stable_secret", "use_tempaddr"};
+static const char *const ipv6_files[SYNTH_IPV6_KEYS] = {"accept_ra",
+                                                        "autoconf",
+                                                        "disable_ipv6",
+                                                        "forwarding",
+                                                        "hop_limit",
+                                                        "keep_addr_on_down",
+                                                        "max_addresses",
+                                                        "mtu",
+                                                        "ra_defrtr_metric",
+                                                        "router_solicitation_interval",
+                                                        "router_solicitations",
+                                                        "stable_secret",
+                                                        "temp_prefered_lft",
+                                                        "temp_valid_lft",
+                                                        "use_tempaddr"};
 
 /* net/ipv4/conf's files, in the order of SYNTH_IPV4_*. Its directories,
  * named as net/ipv6/conf's are, follow net/ipv6/conf's entries. */
