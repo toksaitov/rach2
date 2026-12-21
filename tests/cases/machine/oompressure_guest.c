@@ -179,13 +179,17 @@ static size_t managed(void)
  * of the kill, since the worker takes the victim's frames as they come
  * back, so the kernel's count is read every 16 pages. A system call refused
  * a frame waits for reclaim and runs again as a fault does
- * (`mem_call_wait`), so none fails at the reserve to be tried.
+ * (`mem_call_wait`), so none fails at the reserve to be tried. As memory
+ * runs out reclaim takes the worker's own text and read-only data, which each
+ * read of the count needs again: the kernel must have counted pages of the
+ * boot root that came back, or it takes each of them for progress and may
+ * end no process.
  */
 static pid_t faulting(int go[2], int ready[2])
 {
     pid_t pid = fork();
     volatile unsigned char *p;
-    unsigned long kills;
+    unsigned long kills, back;
     size_t bytes, i;
     char byte;
     int status;
@@ -201,12 +205,14 @@ static pid_t faulting(int go[2], int ready[2])
     bytes = managed();
     p = mapping(bytes);
     kills = vmstat("oom_kill");
+    back = vmstat("workingset_refault_file");
     require(write(ready[1], "r", 1) == 1 && close(ready[1]) == 0, "pressure worker ready");
     require(read(go[0], &byte, 1) == 1, "start pressure faults");
     for (i = 0; i < bytes && (i % (16 * PAGE) != 0 || vmstat("oom_kill") == kills); i += PAGE) {
         p[i] = 1;
     }
     require(i != 0 && i < bytes && vmstat("oom_kill") == kills + 1, "fault until a victim ends");
+    require(vmstat("workingset_refault_file") > back, "count the file pages read back");
     require(munmap((void *)p, bytes) == 0, "let the fill go");
     pid = fork();
     if (pid == 0) {
