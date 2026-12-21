@@ -558,7 +558,8 @@ def frame(box, title):
     outer.get_label_widget().set_markup("<b>%s</b>" % GLib.markup_escape_text(title))
     grid = Gtk.Grid(row_spacing=6, column_spacing=12, margin_start=12, margin_top=6)
     outer.add(grid)
-    box.pack_start(outer, False, False, 0)
+    # A frame with a list expands, and then fills its space with the list.
+    box.pack_start(outer, False, True, 0)
     return grid
 
 
@@ -665,7 +666,9 @@ class Keyboard(Page):
         view = Gtk.TreeView(model=self.binds)
         command = Gtk.CellRendererText(editable=True, ellipsize=Pango.EllipsizeMode.END)
         command.connect("edited", self.edit_command)
-        view.append_column(Gtk.TreeViewColumn("Command", command, text=0, expand=True))
+        column = Gtk.TreeViewColumn("Command", command, text=0)
+        column.set_expand(True)
+        view.append_column(column)
         view.append_column(Gtk.TreeViewColumn("Shortcut", Gtk.CellRendererText(), text=1))
         view.connect("row-activated", lambda v, path, col: self.edit_keys(path))
         view.set_tooltip_text("Double-click a command to change it, or a shortcut to give it "
@@ -1000,6 +1003,8 @@ def xkb_catalogue():
         return names, descriptions, options
     for layout in root.iterfind("layoutList/layout"):
         name = layout.findtext("configItem/name")
+        if name == "custom":  # empty until the user writes its symbols
+            continue
         text = tr.gettext(layout.findtext("configItem/description") or name)
         variants = []
         for variant in layout.iterfind("variantList/variant"):
@@ -1275,7 +1280,9 @@ class Windows(Page):
         view.append_column(Gtk.TreeViewColumn("Workspace", Gtk.CellRendererText(), text=0))
         cell = Gtk.CellRendererText(editable=True)
         cell.connect("edited", self.rename)
-        view.append_column(Gtk.TreeViewColumn("Name", cell, text=1, expand=True))
+        column = Gtk.TreeViewColumn("Name", cell, text=1)
+        column.set_expand(True)
+        view.append_column(column)
         view.set_tooltip_text("Double-click a name to change it.")
         window = scrolled(view)
         window.set_size_request(-1, 200)
