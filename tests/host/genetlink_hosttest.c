@@ -775,6 +775,72 @@ static void multicast(struct socket *a, struct socket *b)
     CHECK(netlink_pending(a) == -1 && netlink_pending(b) == -1);
 }
 
+/** Whether the attribute `attr` holds the string `name` with its NUL. */
+static int has_name(const struct nlattr *attr, const char *name)
+{
+    unsigned i, n = (unsigned)k_strlen(name) + 1;
+
+    if (!attr || nla_len(attr) != n) {
+        return 0;
+    }
+    for (i = 0; i < n && nla_data(attr)[i] == (uint8_t)name[i]; ++i) {
+    }
+    return i == n;
+}
+
+/** Check one queued event of nlctrl: command `cmd`, of the family `name`. */
+static void ctrl_event_is(struct socket *sock, unsigned cmd, const char *name)
+{
+    const struct nlattr *attrs[8];
+    unsigned n = (unsigned)take(sock);
+
+    CHECK(n > 20 && get16(received + 4) == GENL_ID_CTRL && received[16] == cmd);
+    CHECK(get16(received + 6) == 0 && get32(received + 8) == 0);
+    CHECK(nla_parse(received + 20, n - 20, 0, 7, attrs, 0) == 0 && attrs[2] != 0);
+    CHECK(has_name(attrs[2], name));
+}
+
+/** nlctrl's group notify, 16 as on Linux, which NetworkManager joins: no
+ * family's group takes its number, nlctrl's description names it, and a
+ * member hears a family come and go, with its groups. */
+static void ctrl_notify(struct socket *sock)
+{
+    static struct genl_multicast_group other_groups[1] = {{"other_group", 0}};
+    static struct genl_family other = {"other_family", 0, 1, 0, 1, 0, operations, 1,
+                                       other_groups,   1, 0, 0};
+    const struct nlattr *attrs[8], *mcast[3], *item[3];
+    unsigned i, n;
+
+    for (i = 0; i < 40; ++i) {
+        CHECK(groups[i].id != GENL_ID_CTRL);
+    }
+    make_request(GENL_ID_CTRL, 3, 0, 32);
+    put16(request + 20, 11);
+    put16(request + 22, 2);
+    k_memcpy(request + 24, "nlctrl", 7);
+    CHECK(netlink_send(sock, request, 32) == 32);
+    n = (unsigned)take(sock);
+    CHECK(n > 20 && nla_parse(received + 20, n - 20, 0, 7, attrs, 0) == 0 && attrs[7] != 0);
+    CHECK(attrs[7] && nla_parse_nested(attrs[7], 0, 2, mcast, 0) == 0 && mcast[1] != 0);
+    CHECK(mcast[1] && nla_parse_nested(mcast[1], 0, 2, item, 0) == 0);
+    CHECK(mcast[1] && has_name(item[1], "notify"));
+    CHECK(mcast[1] && nla_get_u32(item[2]) == GENL_ID_CTRL);
+    CHECK(netlink_setsockopt(sock, 1, GENL_ID_CTRL, 4) == 0);
+    CHECK(genl_register_family(&other) == 0);
+    ctrl_event_is(sock, 1, "other_family");
+    ctrl_event_is(sock, 7, "other_family");
+    CHECK(nla_parse(received + 20, get32(received) - 20, 0, 7, attrs, 0) == 0);
+    CHECK(attrs[7] && nla_parse_nested(attrs[7], 0, 2, mcast, 0) == 0);
+    CHECK(mcast[1] && nla_parse_nested(mcast[1], 0, 2, item, 0) == 0);
+    CHECK(mcast[1] && nla_get_u32(item[2]) == other_groups[0].id);
+    CHECK(netlink_pending(sock) == -1);
+    genl_unregister_family(&other);
+    ctrl_event_is(sock, 8, "other_family");
+    ctrl_event_is(sock, 2, "other_family");
+    CHECK(netlink_pending(sock) == -1 && !other.id);
+    CHECK(netlink_setsockopt(sock, 2, GENL_ID_CTRL, 4) == 0);
+}
+
 /** Read the two link policy attributes from a real RTM_NEWLINK response. */
 static void check_link(struct socket *sock, unsigned mode, unsigned oper, int running)
 {
@@ -1178,6 +1244,7 @@ int main(void)
     advertised_prefix();
     requests(&a);
     multicast(&a, &b);
+    ctrl_notify(&a);
     link_policy_test(&route, &watch);
     drain(&watch);
     stats_test(&route);

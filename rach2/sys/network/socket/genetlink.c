@@ -10,14 +10,17 @@
 #include "../../mm/kheap.h"
 #include "../../proc/wait_queue.h"
 
-#define NLHDR          16u
-#define MULTI          2u
-#define ACK            4u
-#define DUMP           0x300u
-#define MSG_CAP        32448u
-#define MAX_ATTR       4096u
-#define CTRL_GETFAMILY 3
-#define CTRL_NEWFAMILY 1
+#define NLHDR             16u
+#define MULTI             2u
+#define ACK               4u
+#define DUMP              0x300u
+#define MSG_CAP           32448u
+#define MAX_ATTR          4096u
+#define CTRL_NEWFAMILY    1
+#define CTRL_DELFAMILY    2
+#define CTRL_GETFAMILY    3
+#define CTRL_NEWMCAST_GRP 7
+#define CTRL_DELMCAST_GRP 8
 
 struct family_entry {
     struct family_entry *next;
@@ -27,8 +30,9 @@ struct family_entry {
     wait_queue_t waiters;
 };
 static struct family_entry *families;
+static void ctrl_event(const struct genl_family *family, uint8_t cmd);
 static unsigned next_family = 0x13u;
-static uint32_t next_group = 1;
+static uint32_t next_group = 1; /* never GENL_ID_CTRL, nlctrl's own group */
 
 /** Load a native-endian word without requiring alignment. */
 static unsigned read16(const uint8_t *p)
@@ -439,19 +443,23 @@ int genl_register_family(struct genl_family *family)
             return -EEXIST;
         }
     }
-    if (next_family > 1023u || family->n_groups > 0x7fffffffu - next_group) {
+    if (next_family > 1023u || family->n_groups >= 0x7fffffffu - next_group) {
         net_unlock(lock);
         kfree(entry);
         return -ENOSPC;
     }
     family->id = (uint16_t)next_family++;
     for (i = 0; i < family->n_groups; ++i) {
+        if (next_group == GENL_ID_CTRL) {
+            ++next_group;
+        }
         family->groups[i].id = next_group++;
     }
     entry->family = family;
     entry->next = families;
     families = entry;
     net_unlock(lock);
+    ctrl_event(family, CTRL_NEWFAMILY);
     return 0;
 }
 
@@ -477,6 +485,7 @@ void genl_unregister_family(struct genl_family *family)
     entry->retiring = 1;
     net_unlock(lock);
     (void)wq_wait_event_nointr(&entry->waiters, unused, entry);
+    ctrl_event(family, CTRL_DELFAMILY);
     lock = net_lock();
     for (link = &families; *link != entry; link = &(*link)->next) {
     }
@@ -493,7 +502,7 @@ int genl_group_exists(uint32_t group)
 {
     struct family_entry *e;
     uint32_t lock = net_lock();
-    int found = 0;
+    int found = group == GENL_ID_CTRL;
     unsigned i;
 
     for (e = families; e && !found; e = e->next) {
@@ -595,14 +604,19 @@ void genl_release(uint32_t portid)
     net_unlock(lock);
 }
 
-static struct genl_family controller = {"nlctrl", GENL_ID_CTRL, 2, 0, 7, 0, 0, 0, 0, 0, 0, 0};
+/* nlctrl's one multicast group, which tells of families that come and go. */
+static struct genl_multicast_group controller_groups[] = {{"notify", GENL_ID_CTRL}};
+static struct genl_family controller = {"nlctrl", GENL_ID_CTRL,      2, 0, 7, 0, 0,
+                                        0,        controller_groups, 1, 0, 0};
 
-/** Append a controller description, including operation and group nests. */
-static int describe(struct genl_msg *msg, const struct genl_family *f, uint32_t seq, uint16_t flags)
+/** Append a controller description of `cmd`, CTRL_NEWFAMILY or
+ * CTRL_DELFAMILY, including operation and group nests. */
+static int describe(struct genl_msg *msg, const struct genl_family *f, uint8_t cmd, uint32_t seq,
+                    uint16_t flags)
 {
     unsigned i, nest, item;
 
-    genl_msg_begin(msg, &controller, CTRL_NEWFAMILY, seq, flags, 0);
+    genl_msg_begin(msg, &controller, cmd, seq, flags, 0);
     nla_put_u16(msg, 1, f->id);
     nla_put_string(msg, 2, f->name);
     nla_put_u32(msg, 3, f->version);
@@ -635,6 +649,64 @@ static int describe(struct genl_msg *msg, const struct genl_family *f, uint32_t 
         nla_nest_end(msg, nest);
     }
     return genl_msg_end(msg);
+}
+
+/** Send a finished message of nlctrl to the members of its group notify,
+ * under net_lock as `genl_multicast` sends. */
+static void ctrl_send(const struct genl_msg *msg)
+{
+    uint32_t lock;
+
+    if (!complete(msg)) {
+        lock = net_lock();
+        (void)netlink_genl_multicast(GENL_ID_CTRL, msg->data, msg->len);
+        net_unlock(lock);
+    }
+}
+
+/**
+ * Tell the members of nlctrl's group notify that `family` came, `cmd`
+ * CTRL_NEWFAMILY, or goes, CTRL_DELFAMILY, as Linux's genl_ctrl_event does:
+ * the family's description, and for each of its multicast groups the family's
+ * name and id with that group, after the description when it comes and before
+ * it when it goes. Process context, no net_lock; with no heap for the message
+ * nothing is sent.
+ */
+static void ctrl_event(const struct genl_family *family, uint8_t cmd)
+{
+    uint8_t *buf = kmalloc(MSG_CAP);
+    struct genl_msg msg;
+    unsigned i, nest, item;
+
+    if (!buf) {
+        return;
+    }
+    if (cmd == CTRL_NEWFAMILY) {
+        genl_msg_init(&msg, buf, MSG_CAP);
+        describe(&msg, family, cmd, 0, 0);
+        ctrl_send(&msg);
+    }
+    for (i = 0; i < family->n_groups; ++i) {
+        genl_msg_init(&msg, buf, MSG_CAP);
+        genl_msg_begin(&msg, &controller,
+                       cmd == CTRL_NEWFAMILY ? CTRL_NEWMCAST_GRP : CTRL_DELMCAST_GRP, 0, 0, 0);
+        nla_put_string(&msg, 2, family->name);
+        nla_put_u16(&msg, 1, family->id);
+        nest = nla_nest_start(&msg, 7);
+        item = nla_nest_start(&msg, 1);
+        nla_put_string(&msg, 1, family->groups[i].name);
+        nla_put_u32(&msg, 2, family->groups[i].id);
+        nla_nest_end(&msg, item);
+        nla_nest_end(&msg, nest);
+        genl_msg_end(&msg);
+        ctrl_send(&msg);
+    }
+    if (cmd == CTRL_DELFAMILY) {
+        genl_msg_init(&msg, buf, MSG_CAP);
+        describe(&msg, family, cmd, 0, 0);
+        ctrl_send(&msg);
+    }
+    kfree(buf);
 }
 
 /** Emit a terminal dump message, carrying a negative status on failure. */
@@ -672,7 +744,7 @@ static int control(const struct genl_info *info, uint8_t *buf)
     }
     genl_msg_init(&msg, buf, MSG_CAP);
     if (f) {
-        describe(&msg, f, info->seq, dump ? MULTI : 0);
+        describe(&msg, f, CTRL_NEWFAMILY, info->seq, dump ? MULTI : 0);
     }
     for (e = families; e; e = e->next) {
         if (e->retiring ||
@@ -687,7 +759,7 @@ static int control(const struct genl_info *info, uint8_t *buf)
             }
         }
         genl_msg_init(&msg, buf, MSG_CAP);
-        describe(&msg, f, info->seq, dump ? MULTI : 0);
+        describe(&msg, f, CTRL_NEWFAMILY, info->seq, dump ? MULTI : 0);
         if (!dump) {
             break;
         }
