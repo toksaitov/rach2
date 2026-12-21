@@ -200,8 +200,9 @@ static void listen_uevents(void)
     if (sock < 0) {
         fail("socket of NETLINK_KOBJECT_UEVENT", 0);
     }
-    clear(&sa, sizeof(sa));
     sa.nl_family = AF_NETLINK;
+    sa.nl_pad = 0;
+    sa.nl_pid = 0;
     sa.nl_groups = 1;
     if (syscall3(SYS_BIND, sock, (long)&sa, sizeof(sa)) != 0) {
         fail("bind of a uevent socket", 0);
