@@ -825,13 +825,16 @@ struct vfs_mount {
      * as "sshfs" of "fuse.sshfs", which the mount tables show the same way;
      * vfs_text_none for none. A string of the record (vfs_tree.h). */
     const char *subtype;
-    /* Set on a base mount by a type whose name changes are made by a
-     * process the type waits for, FUSE's daemon. Its create, unlink, mkdir,
-     * rmdir, rename, link, symlink and mknod then run before the change of
-     * what paths name begins (walkseq.h), which brackets only the VFS's own
-     * records: the process's own walks wait while a change is under way,
-     * so it could never answer. */
-    int names_by_upcall;
+    /* Set on a base mount by a type whose create, unlink, mkdir, rmdir,
+     * rename, link, symlink and mknod run before the change of what paths
+     * name begins (walkseq.h), which then brackets only the VFS's own
+     * records, since every walk of a path waits while a change is under
+     * way: FUSE, whose daemon's own walks would wait for the change, so
+     * that it could never answer; overlay, whose layers' calls make changes
+     * of their own; and ext2, whose calls wait for the disk with the
+     * directories' locks held, which its lookups take, as Linux's lookups
+     * wait for a rename only on the directories' `i_rwsem`. */
+    int names_after_call;
     /* On a base mount with no device, which syncs run the type's `sync`, a
      * VFS_NODEV_ value the type's mount sets. */
     int nodev_sync;

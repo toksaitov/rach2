@@ -293,7 +293,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     mnt->priv = fs;
     mnt->show_options = show_options;
     mnt->nodev_sync = VFS_NODEV_SYNCFS;
-    mnt->names_by_upcall = 1;
+    mnt->names_after_call = 1;
     mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fs->conn, fuse_notify, fs);
     if (!fs->default_permissions) {
@@ -340,7 +340,7 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
     }
     mnt->priv = fs;
     mnt->nodev_sync = VFS_NODEV_SYNC;
-    mnt->names_by_upcall = 1;
+    mnt->names_after_call = 1;
     mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fc, fuse_notify, fs);
     return 0;

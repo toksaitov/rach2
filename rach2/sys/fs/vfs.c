@@ -5139,17 +5139,19 @@ int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vf
 
 /**
  * Begin the change of a name that a wrapper below makes through the type of
- * `mnt`: before the type's call, `first`, on a type that changes its names
- * itself, and after it on one whose names a process changes
- * (`names_by_upcall`), whose walks wait while a change is under way. The
- * change then brackets only the VFS's own records, which it updates after
- * the call, and a walk that spans the call sees the sequence move. Each
- * wrapper calls it once with `first` set and once without, and ends the
- * change with `vfs_name_change_end`.
+ * `mnt`: before the type's call, `first`, and after it on a mount that sets
+ * `names_after_call`, FUSE's, overlay's and ext2's, whose calls may wait
+ * for a process, a layer or the disk while every walk of a path would wait
+ * for the change. The change then brackets only the VFS's own records,
+ * which it updates after the call, and a walk that spans the call sees the
+ * sequence move; during the call the directories' locks, which the caller
+ * holds and the type's lookups take, keep a lookup there from its
+ * intermediate states. Each wrapper calls it once with `first` set and once
+ * without, and ends the change with `vfs_name_change_end`.
  */
 static void name_change_at(struct vfs_mount *mnt, int first)
 {
-    if (!mount_base(mnt)->names_by_upcall == !!first) {
+    if (!mount_base(mnt)->names_after_call == !!first) {
         vfs_name_change_begin();
     }
 }

@@ -3013,9 +3013,10 @@ int ext2_em_sync(struct ext2_mount *em)
  * dirtied, for seconds. Inside a change of names (`vfs_seq_mine`) the
  * write-back is put off to the change's end (`vfs_seq_end`), since
  * every walk of a path waits while one is under way, and a stat of another
- * process waited seconds. The operation that called it is done in the
- * cache, so a failed write is not its failure; the cache records it against
- * the device, as it records an eviction's. */
+ * process waited seconds; ext2's own operations on names run before their
+ * change begins (`names_after_call`). The operation that called it is
+ * done in the cache, so a failed write is not its failure; the cache
+ * records it against the device, as it records an eviction's. */
 void ext2_em_balance(struct ext2_mount *em)
 {
     if (ext2_em_strict(em) || !current_proc) {
@@ -4116,6 +4117,9 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
         kfree(em);
     } else {
         mnt->show_options = ext2_options;
+        /* A rename's or a removal's write of its directory waits for the
+         * disk with the directories locked; no other walk waits for it. */
+        mnt->names_after_call = 1;
         if (em->block_size == BCACHE_BLOCK_BYTES) {
             bcache_sync_last(dev, block_in_table, table_names, em);
             bcache_sync_owners(dev, table_owners);

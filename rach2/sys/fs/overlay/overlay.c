@@ -808,7 +808,7 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
     }
     mnt->max_bytes = fs->layer[fs->layer[0].mnt ? 0 : 1].mnt->max_bytes;
     mnt->sb_posixacl = 1;
-    mnt->names_by_upcall = 1;
+    mnt->names_after_call = 1;
     return 0;
 }
 
