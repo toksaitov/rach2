@@ -38,4 +38,11 @@ The first version ended a quiet boot after 10 s with no record and no byte to th
 
 ## On the Lenovo
 
-The trial boots, an ordinary one and one with `rach2.loglevel=6`, wait for the manager's go: [quiet-boot/trial.sh](quiet-boot/trial.sh) stages, boots, judges and restores them, and the issue has the step.
+[quiet-boot/trial.sh](quiet-boot/trial.sh) staged, booted, judged and restored two trial boots on 2026-12-22 from 00:18 to 00:26 UTC+6, with the manager's go of 23:13. The kernel was x86-64 `rach2` of task/6724 merged with the milestone at 64615a078, SHA-256 `b3abd3e2...`, booted once in QEMU through the user test's installed disk before, where its quiet boot ended at the compositor at step 496. Each boot used the release's own line, with the installed root image and `rach2.desktop=xfce`, through a menu block that `candidate.sh` staged.
+
+* Ordinary: `console: quiet boot: ended: a DRM master took the screen, at step 571 of 1000`, at 11.27 s, once in `dmesg` and once in the journal. The login window ran on seat0. The machine answered SSH some 30 s after the reboot was asked for.
+* `rach2.loglevel=6`: no quiet boot, in `dmesg` or the journal, and the login window ran.
+
+The kernel logged no warning or error of its own on either boot. Three lines of user space came to the log at the warning level, which the quiet boot held off the screen and `dmesg -l warn,err` and the journal kept: nix-init's `booting system configuration ...`, systemd's `Failed to find module 'autofs4'` and systemd-getty-generator's `Failed to get active kernel consoles, ignoring`.
+
+The Lenovo's system took 571 steps to the login window, against QEMU's 491 to 519, so QUIET_STEPS stays 1000. After the trials the release's kernel `63649415...` was booted as the candidate, committed and copied to the fallback, both slots were read back, and `/data/trial/6724` was removed.
