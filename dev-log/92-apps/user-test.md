@@ -640,3 +640,4 @@ Each half's issue records each round: the scenarios that passed and failed, the 
 Not a scenario of this test: what the owner reported of the LENOVO in daily use, as evidence beside the rounds.
 
 * 21 December, the owner's class, on the installed 1687f4b54 booted with `rach2.noncq`: the owner recorded the whole class in OBS and played the recording back in VLC; Zoom ran through the class with no hiccups, as seen from the instructor's desktop. Reported by the owner through the chat.
+* The same class's demo, on the same system: the browser, Blender, Telegram, VS Code and CLion all worked well. Reported by the owner through the chat.
