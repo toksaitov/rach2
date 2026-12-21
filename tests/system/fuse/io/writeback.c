@@ -517,7 +517,7 @@ static long meminfo_kb(const char *key)
     return at ? strtol(at + strlen(key), NULL, 10) : -1;
 }
 
-/** The minimum watermark, in KiB, with room for the last fault and the
+/** The minimum watermark, in KiB, or -1, with room for the last fault and the
  * probe's own calls. On Rach2 the reserve is a 32nd of managed memory,
  * capped at 64 MiB, and min_free_kbytes is added to it. */
 static long pressure_floor(void)
@@ -525,9 +525,16 @@ static long pressure_floor(void)
     long reserve = meminfo_kb("MemTotal:") / 32, min;
     FILE *f = fopen("/proc/sys/vm/min_free_kbytes", "r");
 
-    require(reserve > 0 && f && fscanf(f, "%ld", &min) == 1 && min > 0,
-            "read the minimum watermark");
+    if (!f) {
+        return -1;
+    }
+    if (fscanf(f, "%ld", &min) != 1) {
+        min = -1;
+    }
     fclose(f);
+    if (reserve <= 0 || min <= 0) {
+        return -1;
+    }
     if (reserve > 65536) {
         reserve = 65536;
     }
@@ -560,6 +567,7 @@ static pid_t memory_child(int *go)
         close(pp[1]);
         require(read(pp[0], &byte, 1) == 1, "the memory child's start");
         floor = pressure_floor();
+        require(floor > 0, "read the minimum watermark");
         avail = meminfo_kb("MemAvailable:");
         require(avail > 0, "the memory available before the pressure");
         take = (size_t)(avail - avail / 64) * 1024;

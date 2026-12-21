@@ -183,7 +183,8 @@ static long long vmstat(const char *key)
     return strtoll(at + strlen(key), NULL, 10);
 }
 
-/** MemAvailable in bytes, less a 64th for page tables and reverse maps.
+/** MemAvailable in bytes, less a 64th for page tables and reverse maps,
+ * or 0 on failure.
  * With swap on, the open group's anonymous pages can be taken too. */
 static long load_budget(void)
 {
@@ -191,14 +192,18 @@ static long load_budget(void)
     char line[128];
     long available = 0;
 
-    check(f != NULL, "open meminfo");
+    if (!f) {
+        return 0;
+    }
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "MemAvailable: %ld kB", &available) == 1) {
             break;
         }
     }
     fclose(f);
-    check(available > 0, "read MemAvailable");
+    if (available <= 0) {
+        return 0;
+    }
     available = (available - available / 64) * KIB;
     if (swapping) {
         available += LOW_ANON_MIB * MIB;
@@ -576,6 +581,7 @@ static void check_low(void)
     check(open0 >= (LOW_FILE_MIB + LOW_ANON_MIB) * MIB, "the open group's pages are charged");
 
     budget = load_budget();
+    check(budget > 0, "read MemAvailable");
     heavy = spawn("/load", load, budget);
     while (current("/open") > open0 - LOW_GIVEN) {
         check(budget - taken >= MIB, "the open group gives up its pages under pressure");
