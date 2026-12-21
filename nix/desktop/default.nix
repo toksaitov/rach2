@@ -369,6 +369,21 @@ let
   panelKeeper = pkgs.writeShellScript "rach2-panel-keeper" ''
     exec ${pkgs.runtimeShell} ${./panel-keeper}
   '';
+  # Lines of the settings where rach2.desktop.sleep is off, each followed by
+  # the indent of the line after it: the logout dialog's buttons of sleep
+  # states hidden, and Power Manager's idle action.
+  hiddenSleep = lib.concatMapStrings (line: "${line}\n  ") (
+    lib.optionals (!cfg.sleep) [
+      ''<property name="shutdown" type="empty">''
+      "  <property name=\"ShowSuspend\" type=\"bool\" value=\"false\"/>"
+      "  <property name=\"ShowHibernate\" type=\"bool\" value=\"false\"/>"
+      "  <property name=\"ShowHybridSleep\" type=\"bool\" value=\"false\"/>"
+      ''</property>''
+    ]
+  );
+  idleShutdown = lib.concatMapStrings (
+    power: "  <property name=\"inactivity-sleep-mode-on-${power}\" type=\"uint\" value=\"4\"/>\n  "
+  ) (lib.optionals (!cfg.sleep) [ "ac" "battery" ]);
   # xfce4-session's settings, which replace the command of the failsafe
   # session's Client1 under Wayland. The build fails unless that client of
   # xfce4-session's own is the panel.
@@ -390,14 +405,7 @@ let
         <property name="WaylandLogoutCommand" type="string" value="true"/>
         <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
       </property>
-      ${lib.concatStringsSep "\n  " (lib.optionals (!cfg.sleep) [
-        ''<property name="shutdown" type="empty">''
-        "  <property name=\"ShowSuspend\" type=\"bool\" value=\"false\"/>"
-        "  <property name=\"ShowHibernate\" type=\"bool\" value=\"false\"/>"
-        "  <property name=\"ShowHybridSleep\" type=\"bool\" value=\"false\"/>"
-        ''</property>''
-      ])}
-      <property name="sessions" type="empty">
+      ${hiddenSleep}<property name="sessions" type="empty">
         <property name="FailsafeWayland" type="empty">
           <property name="Client1_Command" type="array">
             <value type="string" value="/etc/xdg/rach2-xfce/panel-keeper"/>
@@ -719,11 +727,13 @@ in
             <?xml version="1.0" encoding="UTF-8"?>
             <!-- logind powers the machine off at a press of the power
                  button. The power manager takes the key from logind unless
-                 told not to, and under Wayland never sees it. -->
+                 told not to, and under Wayland never sees it. Where
+                 rach2.desktop.sleep is off, an idle time shuts the machine
+                 down, the one action that its settings then list. -->
             <channel name="xfce4-power-manager" version="1.0">
               <property name="xfce4-power-manager" type="empty">
                 <property name="logind-handle-power-key" type="bool" value="true"/>
-              </property>
+              ${idleShutdown}</property>
             </channel>
           '';
           "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";

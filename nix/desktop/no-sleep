@@ -8,17 +8,18 @@
 # Every Xfce session runs it on its own session bus before xfce4-session,
 # where the system has it: rach2-xfce at the machine and rdp-xfce over the
 # remote desktop, which share the account's settings. ./no-sleep.nix puts it
-# there, with logind told to refuse every sleep state, which hides them in the
-# logout dialog and in Power Manager's settings; this step changes what those
-# settings already name.
+# there, and has logind answer that no sleep state is supported, which hides
+# them in the logout dialog and in Power Manager's settings; this step changes
+# what those settings already name.
 #
 # Each action button plugin of the panel shows none of the three: an item
 # +suspend becomes -suspend, and a plugin with no saved items, which shows the
 # plugin's own defaults, Suspend among them, gets those defaults without it.
 # Power Manager's actions that name a sleep state take the nearest action that
 # works: the lid's lock the screen, the buttons' do nothing and the critical
-# battery's shuts the machine down. An idle time that would put the machine to
-# sleep is turned off.
+# battery's shuts the machine down. An idle action that names one becomes
+# shut down, the one that Power Manager's settings then list, with its idle
+# time turned off, so that nothing shuts down that would have slept.
 #
 # The note, a file beside the panel's settings, is written only once both
 # channels were read and changed: xfconf-query lists an empty channel when it
@@ -79,14 +80,18 @@ power()
                 power-button-action | sleep-button-action | hibernate-button-action | \
                     battery-button-action) value=0 ;;
                 critical-power-action) value=4 ;;
-                inactivity-sleep-mode-on-ac) name=inactivity-on-ac value=0 ;;
-                inactivity-sleep-mode-on-battery) name=inactivity-on-battery value=0 ;;
+                inactivity-sleep-mode-on-ac | inactivity-sleep-mode-on-battery)
+                    value=4
+                    timer=inactivity-on-${name##*-on-}
+                    if printf '%s\n' "$props" | grep -q "^/xfce4-power-manager/$timer "; then
+                        xfconf-query -c xfce4-power-manager -p "/xfce4-power-manager/$timer" \
+                            -s 0 || exit 1
+                    fi
+                    ;;
                 *) continue ;;
             esac
-            if printf '%s\n' "$props" | grep -q "^/xfce4-power-manager/$name "; then
-                xfconf-query -c xfce4-power-manager -p "/xfce4-power-manager/$name" \
-                    -s "$value" || exit 1
-            fi
+            xfconf-query -c xfce4-power-manager -p "/xfce4-power-manager/$name" -s "$value" ||
+                exit 1
         done
 }
 

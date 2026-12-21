@@ -14,13 +14,12 @@
   # logind answers na to CanSuspend, CanHibernate, CanHybridSleep and
   # CanSuspendThenHibernate, and refuses each, so that the logout dialog,
   # Power Manager's settings and the panel offer none of them, and systemctl
-  # suspend fails at once.
-  systemd.sleep.settings.Sleep = {
-    AllowSuspend = false;
-    AllowHibernation = false;
-    AllowHybridSleep = false;
-    AllowSuspendThenHibernate = false;
-  };
+  # suspend fails at once. It answers na for a state the kernel lacks: no
+  # kernel offers one named none, and Rach2's offers no disk, which
+  # hibernation needs. AllowSuspend=no would have it answer no, which Xfce
+  # takes for a state the user may not enter, and Power Manager's idle action
+  # still lists Suspend.
+  systemd.sleep.settings.Sleep.SuspendState = "none";
   # The lid and the sleep keys do nothing in logind: at the machine Power
   # Manager takes them, and locks the screen at the lid. The power key keeps
   # logind's poweroff.
