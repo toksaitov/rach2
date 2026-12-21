@@ -164,7 +164,9 @@ class Trial:
         key = os.environ.get("RACH2_MACHINE_KEY", str(Path.home() / ".ssh/id_ed25519_rach2_lenovo"))
         self.ssh = ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-                    "-o", "LogLevel=ERROR", "root@" + address]
+                    "-o", "IdentitiesOnly=yes", "-o", "LogLevel=ERROR",
+                    "-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no",
+                    "root@" + address]
         self.env = dict(os.environ, RACH2_MACHINE_ADDRESS=address, RACH2_MACHINE_KEY=key)
         self.env.pop("RACH2_LENOVO_LOCK", None)
         self.locked = self.keep = False
@@ -234,6 +236,8 @@ class Trial:
             name = name.replace(value, "[redacted]")
         name = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}",
                       "[redacted]", name)
+        name = re.sub(r"(?<![\w:])(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F:]*(?![\w:])",
+                      "[redacted]", name)
         return json.dumps(name, ensure_ascii=True)
 
     def run(self):
@@ -282,6 +286,7 @@ class Trial:
             pass
         print("waiting for generation verdict", flush=True)
         deadline = time.monotonic() + 600
+        dimmed = None
         while time.monotonic() < deadline:
             time.sleep(3)
             try:
@@ -291,6 +296,11 @@ class Trial:
             if result.returncode or result.stdout.strip() == boot:
                 continue
             self.idle()
+            if dimmed != result.stdout.strip():
+                self.ask("if test -w /sys/class/backlight/intel_backlight/brightness; then "
+                         "(mixer vol 1 || /data/nixos/mixer vol 1) && "
+                         "echo 1 > /sys/class/backlight/intel_backlight/brightness; fi")
+                dimmed = result.stdout.strip()
             status = self.ask("rach2-generation status")
             running = self.ask("readlink -f /run/current-system")
             if running == candidate and f"running: {candidate}" in status and "candidate: none" in status:
