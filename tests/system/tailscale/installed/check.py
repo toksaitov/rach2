@@ -414,7 +414,9 @@ def run_case(case, top, work):
                 (check_gnu if machine.gnu else check)(machine, work)
             return None
         except (generations.Failed, subprocess.CalledProcessError) as err:
-            if machine:
+            # The trial case waits without logging in, so its console already
+            # holds the health verdict and may be back at a login prompt.
+            if machine and case != "network-trial":
                 tell(machine)
             return str(err)
         finally:
