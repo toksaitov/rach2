@@ -19,6 +19,8 @@ volatile uint64_t kernel_ticks;
 struct net_mib6 net_mib6;
 uint32_t net_ip_gateway;
 static struct netdev card;
+/* How many interfaces the model lists, 1, or 0 while its card is removed. */
+static int cards = 1;
 static int carrier = 1, privileged = 1, failures, lock_depth, completed, calls;
 static int failed_dumps;
 static int expire_after_snapshot, route_snapshot;
@@ -59,22 +61,22 @@ int net_admin(void)
 {
     return privileged;
 }
-/** The model exposes one Ethernet interface. */
+/** The model exposes one Ethernet interface, unless it is removed. */
 int netdev_listed(void)
 {
-    return 1;
+    return cards;
 }
-/** The model's initial namespace sees its one interface. */
+/** The model's initial namespace sees the interfaces it lists. */
 int netdev_seen_count(void)
 {
-    return 1;
+    return cards;
 }
 /** Return the one interface at index zero. */
 struct netdev *netdev_at(int n)
 {
     if (route_snapshot)
         CHECK(lock_depth > 0);
-    return n == 0 ? &card : 0;
+    return n < cards ? &card : 0;
 }
 /** The model has only the first network namespace, NULL. */
 const struct netns *net_ns_here(void)
@@ -279,10 +281,10 @@ int arp_snapshot(struct arp_row *out, int max)
     return 0;
 }
 
-/** The model has one card with IPv6 enabled. */
+/** The model has one card with IPv6 enabled, unless it is removed. */
 int netdev_count(void)
 {
-    return 1;
+    return cards;
 }
 
 /** IPv6 is enabled on the model card. */
@@ -891,6 +893,27 @@ static void link_policy_test(struct socket *route, struct socket *watch)
     check_link(watch, 0, 6, 1);
 }
 
+/** Check that the link group hears RTM_DELLINK when the card is removed. */
+static void link_gone_test(struct socket *watch)
+{
+    unsigned n;
+
+    cards = 0;
+    kernel_ticks += 1000;
+    netlink_tick();
+    n = (unsigned)take(watch);
+    CHECK(n > 32 && get16(received + 4) == 17);
+    CHECK((int)get32(received + 20) == card.index);
+    CHECK((get32(received + 24) & IFF_UP) == 0);
+    CHECK(netlink_pending(watch) == -1);
+    cards = 1;
+    kernel_ticks += 1000;
+    netlink_tick();
+    n = (unsigned)take(watch);
+    CHECK(n > 32 && get16(received + 4) == 16);
+    drain(watch);
+}
+
 /** Load the 64-bit word at `p`, in the host's order as netlink's are. */
 static uint64_t get64(const uint8_t *p)
 {
@@ -1247,6 +1270,7 @@ int main(void)
     ctrl_notify(&a);
     link_policy_test(&route, &watch);
     drain(&watch);
+    link_gone_test(&watch);
     stats_test(&route);
     old_id = family.id;
     genl_unregister_family(&family);

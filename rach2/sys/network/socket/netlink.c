@@ -1699,11 +1699,17 @@ static void route6_dump(struct nl_build *b, uint32_t table)
 /* The interfaces the watch keeps. */
 #define WATCH_IFS (NETDEV_MAX + 1)
 
+/* What a link's deletion is told with, kept since the interface is gone by
+ * then: `type` is its ARPHRD_ type, `kind` its NETIF_KIND_FLAGS and `mac`
+ * its address when `has_mac`. */
 struct watch_link {
     int index;
     uint8_t up, running, oper, mode;
     uint32_t mtu;
     char name[NETDEV_NAME_SIZE];
+    uint16_t type;
+    uint32_t kind;
+    uint8_t mac[6], has_mac;
 };
 
 struct watch_addr6 {
@@ -1809,6 +1815,10 @@ static int watch_take(struct watch_state *w)
 
         l->index = nd->index;
         k_memcpy(l->name, nd->name, sizeof(l->name));
+        l->type = (uint16_t)NETDEV_TYPE(nd);
+        l->kind = NETIF_KIND_FLAGS(nd);
+        l->has_mac = (uint8_t)(NETDEV_ADDR_LEN(nd) != 0);
+        k_memcpy(l->mac, nd->mac, sizeof(l->mac));
         l->up = (uint8_t)(nd->up != 0);
         l->running = (uint8_t)(nd->up && netdev_running(nd));
         l->mtu = nd->mtu;
@@ -1906,10 +1916,54 @@ static int same_route6(const struct route6_row *a, const struct route6_row *b)
 }
 
 /**
+ * Send RTM_DELLINK for the link `l`, which is gone, as Linux tells of an
+ * interface it unregisters or moves to another namespace: its index, type,
+ * name, address and MTU as last seen, closed, with no IFF_UP, IFF_RUNNING or
+ * IFF_LOWER_UP, and its operational state down.
+ */
+static void link_gone_msg(struct nl_build *b, const struct watch_link *l)
+{
+    static const uint8_t broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    uint8_t msg[NL_MSG_MAX];
+    uint8_t *ifi = msg_start(b, msg, RTM_NEWLINK, 0, 16);
+    uint8_t oper = IF_OPER_DOWN;
+
+    put16(ifi + 2, l->type);
+    put32(ifi + 4, (uint32_t)l->index);
+    put32(ifi + 8, l->kind);
+    msg_attr(msg, IFLA_IFNAME, l->name, (uint16_t)(k_strlen(l->name) + 1));
+    if (l->has_mac) {
+        msg_attr(msg, IFLA_ADDRESS, l->mac, 6);
+        msg_attr(msg, IFLA_BROADCAST, broadcast, 6);
+    }
+    msg_attr32(msg, IFLA_MTU, l->mtu);
+    msg_attr(msg, IFLA_OPERSTATE, &oper, 1);
+    msg_attr(msg, IFLA_LINKMODE, &l->mode, 1);
+    nl_append(b, msg);
+}
+
+/** Send RTM_DELLINK for each link of `was` that `now` has not. */
+static void links_gone(struct nl_build *b, const struct watch_state *was,
+                       const struct watch_state *now)
+{
+    int i, j;
+
+    b->del = 1;
+    b->group = RTNLGRP_LINK;
+    for (i = 0; i < was->nlink; i++) {
+        for (j = 0; j < now->nlink && now->link[j].index != was->link[i].index; j++) {
+        }
+        if (j == now->nlink) {
+            link_gone_msg(b, &was->link[i]);
+        }
+    }
+}
+
+/**
  * Send what differs between the state `was` and the state `now`: the links
  * that changed; then, as deletions, the addresses and routes `now` has not;
  * then, as additions, those `was` had not, and the IPv6 addresses whose
- * state or lifetimes changed.
+ * state or lifetimes changed; last, as deletions, the links `now` has not.
  */
 static void watch_compare(const struct watch_state *was, const struct watch_state *now)
 {
@@ -1970,6 +2024,7 @@ static void watch_compare(const struct watch_state *was, const struct watch_stat
             }
         }
     }
+    links_gone(b, was, now);
 }
 
 /** Start the watch, with the state now, when a socket listens and it has
