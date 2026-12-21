@@ -1,0 +1,40 @@
+#!/bin/busybox sh
+# linuxref-init: /init of the Linux reference that xen-shinfo.md reads, in an
+# initramfs of Debian's static BusyBox as /bin/busybox, the kernel's
+# irqbypass, kvm and kvm-amd modules in /lib/modules, and /bin/yieldprobe,
+# /bin/xenpoll (xen_poll_unblock), /bin/xen (xen_shinfo_test unpatched) and
+# /bin/xenboth (with both local patches). Each run was a subset of these.
+B=/bin/busybox
+$B mount -t proc proc /proc
+$B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs devtmpfs /dev
+$B mount -t debugfs debugfs /sys/kernel/debug
+for m in irqbypass kvm kvm-amd; do $B insmod /lib/modules/$m.ko || echo "linuxref: insmod: failed: $m"; done
+n=$($B nproc)
+last=$((n - 1))
+echo "linuxref: kernel $($B uname -r), $n processor(s), $($B ls -l /dev/kvm 2>&1)"
+# The switches of each thread bound to the last processor, before and after
+# the probe: Linux's per-processor kernel threads.
+bound()
+{
+    for s in /proc/[0-9]*/status; do
+        if $B grep -q "^Cpus_allowed_list:[[:space:]]*$last\$" $s; then
+            d=${s%/status}
+            echo "$($B cat $d/comm) $($B cut -d' ' -f3 $d/schedstat)"
+        fi
+    done
+}
+bound > /before
+/bin/yieldprobe probe 10 $last
+bound | while read c s; do echo "linuxref:   after: $c $s"; done
+$B cat /before | while read c s; do echo "linuxref:   before: $c $s"; done
+for i in 1 2 3; do /bin/yieldprobe run -1 30 /bin/xenpoll; done
+i=0
+while [ $i -lt 12 ]; do echo "linuxref: unpatched pinned $i"; /bin/yieldprobe run $last 60 /bin/xen -v; i=$((i + 1)); done
+i=0
+while [ $i -lt 6 ]; do echo "linuxref: unpatched unpinned $i"; /bin/yieldprobe run -1 60 /bin/xen -v; i=$((i + 1)); done
+i=0
+while [ $i -lt 10 ]; do echo "linuxref: both pinned $i"; /bin/yieldprobe run $last 60 /bin/xenboth -v; i=$((i + 1)); done
+i=0
+while [ $i -lt 20 ]; do echo "linuxref: both unpinned $i"; /bin/yieldprobe run -1 60 /bin/xenboth -v; i=$((i + 1)); done
+$B poweroff -f
