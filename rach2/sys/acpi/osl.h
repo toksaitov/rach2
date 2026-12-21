@@ -33,6 +33,7 @@ struct osl_work {
     void *context;
     struct osl_work *next;
     int pending;
+    uint64_t due; /* the tick (`tick_count`) a timed work runs at */
 };
 
 /**
@@ -43,5 +44,15 @@ struct osl_work {
  * sleep.
  */
 void osl_queue_work(struct osl_work *work);
+
+/**
+ * Queue `work` to run once the tick count reaches `due`, as Linux's
+ * queue_delayed_work, unless it is queued already, timed or not. It then
+ * runs as `osl_queue_work`'s would, behind the work queued before it came
+ * due. The boot's run of the queue in line takes it only once it is due.
+ * The power off's wait for the queue does not wait for a work that is not
+ * yet due. Any context, as `osl_queue_work`.
+ */
+void osl_queue_work_at(struct osl_work *work, uint64_t due);
 
 #endif /* _ACPI_OSL_H_ */

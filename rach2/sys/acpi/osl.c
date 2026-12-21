@@ -615,7 +615,10 @@ static struct {
 } queue[OSL_QUEUE];
 static uint32_t queue_head, queue_tail;
 static struct osl_work *works, **works_end = &works; /* osl_queue_work's */
-static int queue_running;                            /* an item taken off is still running */
+static struct osl_work *timed;                       /* osl_queue_work_at's, not yet due */
+static uint64_t timed_next; /* the earliest `due` of `timed`, or 0 with none */
+static int timed_new;       /* a timed work came since the thread armed its deadline */
+static int queue_running;   /* an item taken off is still running */
 static int queue_full_said;
 static struct spinlock queue_lock = SPINLOCK_INIT_NAMED("acpi_queue_lock");
 static wait_queue_t queue_work, queue_idle;
@@ -668,6 +671,47 @@ void osl_queue_work(struct osl_work *work)
     wq_wake_all(&queue_work);
 }
 
+void osl_queue_work_at(struct osl_work *work, uint64_t due)
+{
+    uint32_t flags = spin_lock_irqsave(&queue_lock);
+
+    if (!work->pending) {
+        work->pending = 1;
+        work->due = due;
+        work->next = timed;
+        timed = work;
+        if (timed_next == 0 || due < timed_next) {
+            timed_next = due;
+        }
+        timed_new = 1;
+    }
+    spin_unlock_irqrestore(&queue_lock, flags);
+    wq_wake_all(&queue_work);
+}
+
+/** Move each timed work whose tick has come to the end of the works, and
+ * find the earliest tick of those left. With queue_lock held. */
+static void timed_move(void)
+{
+    struct osl_work **pp = &timed, *w;
+    uint64_t now = tick_count();
+
+    timed_next = 0;
+    while ((w = *pp) != NULL) {
+        if (w->due <= now) {
+            *pp = w->next;
+            w->next = NULL;
+            *works_end = w;
+            works_end = &w->next;
+        } else {
+            if (timed_next == 0 || w->due < timed_next) {
+                timed_next = w->due;
+            }
+            pp = &w->next;
+        }
+    }
+}
+
 void osl_drain(void)
 {
     void (*function)(void *);
@@ -677,6 +721,9 @@ void osl_drain(void)
 
     for (;;) {
         flags = spin_lock_irqsave(&queue_lock);
+        if (timed != NULL && tick_count() >= timed_next) {
+            timed_move();
+        }
         if (queue_head != queue_tail) {
             function = queue[queue_head % OSL_QUEUE].function;
             context = queue[queue_head % OSL_QUEUE].context;
@@ -704,11 +751,13 @@ void osl_drain(void)
     }
 }
 
-/** Whether the queue has work. */
+/** Whether the queue has work: queued, a timed work come due, or a timed
+ * work whose tick the thread's deadline may not cover yet. */
 static int queue_has_work(void *arg)
 {
     (void)arg;
-    return queue_head != queue_tail || works != NULL;
+    return queue_head != queue_tail || works != NULL || timed_new ||
+           (timed != NULL && tick_count() >= timed_next);
 }
 
 /** Whether the queue is empty and nothing taken off it still runs. */
@@ -741,12 +790,21 @@ void AcpiOsWaitEventsComplete(void)
  * big lock as kernel code does, and sleep when there is none in an idle
  * wait, which /proc/stat does not count as blocked; a wait inside a method
  * still counts. The tick's switch waits for its sleeps and the service
- * point after each work (`osl_drain`). */
+ * point after each work (`osl_drain`). Its sleep ends by the tick at the
+ * earliest timed work's, which it arms again after each run, since a timed
+ * work queued meanwhile may come before it. */
 static void osl_thread(void)
 {
+    uint32_t flags;
+
     arch_irq_enable();
     for (;;) {
+        flags = spin_lock_irqsave(&queue_lock);
+        timed_new = 0;
+        current_proc->wakeup_tick = timed != NULL ? timed_next : 0;
+        spin_unlock_irqrestore(&queue_lock, flags);
         (void)wq_wait_event_idle(&queue_work, queue_has_work, NULL);
+        current_proc->wakeup_tick = 0;
         osl_drain();
     }
 }
