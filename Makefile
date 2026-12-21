@@ -888,10 +888,13 @@ build/tests/cases/machine/test-password: krffs/shadow
 	@mkdir -p $(@D)
 	cp krffs/rach2_test_password $@
 
-# The SSDT that the acpi suite's video case gives QEMU, compiled from
-# tests/cases/machine/acpi_video.asl by the pinned ACPICA's iasl and kept
-# beside it, since the build has no iasl of its own.
+# The SSDTs that the acpi suite's video and battery cases give QEMU, compiled
+# from tests/cases/machine/acpi_video.asl and acpi_battery.asl by the pinned
+# ACPICA's iasl and kept beside them, since the build has no iasl of its own.
 build/tests/cases/machine/acpi_video.aml: tests/cases/machine/acpi_video.aml
+	@mkdir -p $(@D)
+	cp $< $@
+build/tests/cases/machine/acpi_battery.aml: tests/cases/machine/acpi_battery.aml
 	@mkdir -p $(@D)
 	cp $< $@
 

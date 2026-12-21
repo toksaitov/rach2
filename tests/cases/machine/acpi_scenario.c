@@ -4,7 +4,9 @@
  * the power button's press reaches it through the SCI and comes out as
  * KEY_POWER on the event device "Power Button"; a video bus of an SSDT of
  * the suite's own, fired through /proc/acpi/call, gives the brightness keys
- * on "Video Bus"; and with rach2.noacpica the kernel leaves ACPICA out and
+ * on "Video Bus"; a battery and an AC adapter of another SSDT are Linux's
+ * power_supply class, whose uevents follow the changes its methods make;
+ * and with rach2.noacpica the kernel leaves ACPICA out and
  * powers off through the \_S5 its own reader of the tables found. One boot
  * of each case.
  */
@@ -132,6 +134,35 @@ static void video_case(struct lc *l)
 }
 
 /**
+ * Boot the test image with the suite's SSDT of an AC adapter and a battery,
+ * and read the record of ACPICA with no error. Then run psyprobe, which
+ * reads their files under /sys/class/power_supply, fires the SSDT's methods
+ * through /proc/acpi/call and exits 0 only once it has read the uevents of
+ * each change.
+ */
+static void battery_case(struct lc *l)
+{
+    struct etude_case_machine *m;
+    uint64_t at = 0;
+    char *w;
+
+    if ((m = lc_shell(l, "boot", "guest", &at)) == NULL ||
+        (w = lc_console(l, "guest", 0, at)) == NULL)
+        return;
+    lc_assert(l, "up", whole_line(w, "acpi: acpica: # objects, 0 errors"),
+              "no whole record says that ACPICA loaded the namespace with no error counted");
+    free(w);
+    if (!lc_step(l, "battery"))
+        return;
+    if ((w = lc_run(l, m, "guest", "exec /psyprobe\n", &at, "events")) != NULL) {
+        lc_assert(l, "files", strstr(w, "PSYPROBE: the files read as the SSDT's figures") != NULL,
+                  "psyprobe did not read the SSDT's figures in the files of AC and BAT0");
+        free(w);
+    }
+    lc_quit(l, m, NULL);
+}
+
+/**
  * Boot the test image with rach2.noacpica to the debug shell: the kernel
  * says that it skipped ACPICA and loads no namespace. Then type poweroff,
  * which must end the machine with a shutdown through the sleep types of
@@ -172,6 +203,7 @@ int etude_scenario(struct etude_case *c)
     static const char *const up_ids[] = {"up", "sci", "button", "key", NULL};
     static const char *const noacpica_ids[] = {"skipped", "off", "s5", NULL};
     static const char *const video_ids[] = {"up", "bus", "keys", NULL};
+    static const char *const battery_ids[] = {"up", "files", "events", NULL};
     struct lc l;
 
     if (strcmp(case_name(c), "noacpica") == 0) {
@@ -180,6 +212,9 @@ int etude_scenario(struct etude_case *c)
     } else if (strcmp(case_name(c), "video") == 0) {
         lc_begin(&l, c, video_ids);
         video_case(&l);
+    } else if (strcmp(case_name(c), "battery") == 0) {
+        lc_begin(&l, c, battery_ids);
+        battery_case(&l);
     } else {
         lc_begin(&l, c, up_ids);
         up_case(&l);

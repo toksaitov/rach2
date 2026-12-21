@@ -6,6 +6,7 @@ mouseprobe usb
 intrprobe usb
 keylatprobe usb
 evprobe input
+psyprobe acpi
 drmprobe screen
 sysdrmprobe screen
 stdintest console
