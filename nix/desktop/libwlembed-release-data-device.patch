@@ -1,0 +1,17 @@
+--- a/libwlembed/wle-data-device-manager.c
++++ b/libwlembed/wle-data-device-manager.c
+@@ -669,7 +669,13 @@
+     }
+ 
+     if (device->remote_data_device != NULL) {
+-        wl_data_device_destroy(device->remote_data_device);
++        // Without release the compositor keeps sending to the device, and
++        // the new offers it names leave gaps in the client's object ids.
++        if (wl_proxy_get_version((struct wl_proxy *)device->remote_data_device) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION) {
++            wl_data_device_release(device->remote_data_device);
++        } else {
++            wl_data_device_destroy(device->remote_data_device);
++        }
+     }
+ 
+     wl_list_remove(wl_resource_get_link(data_device_resource));

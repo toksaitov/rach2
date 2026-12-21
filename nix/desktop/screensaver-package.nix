@@ -17,6 +17,11 @@ let
         sha256 = "f92ea2fd9b677dce2add4aa697e2e8e2c740a1428b6f7d29eab939802ede7c01";
       }} -C "$sourceRoot/protocol/wlr-protocols" --strip-components=1
     '';
+    # The saver forwards the clipboard to its unlock dialog. When a dialog
+    # ended, labwc went on sending offers to the dialog's data device, whose
+    # new ids the saver dropped, and a later copy made while the screen was
+    # locked could then end the saver.
+    patches = [ ./libwlembed-release-data-device.patch ];
     nativeBuildInputs = with pkgs; [
       meson
       ninja
