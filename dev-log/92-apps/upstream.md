@@ -749,3 +749,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the camera suite reads the line from QEMU's standard error through `etude_qemu_error_find` and judges a capture with drops by what the driver's numbering keeps across the loss, in the commit "Judge the camera suite's captures across the isochronous packets QEMU drops".
 * Status: unreported.
 * Next: check QEMU's master; a patch could give the first packet after a drop an error status, as a Missed Service Error would, so that the guest's driver marks the frame.
+
+## NetworkManager's daemon saves a relative certificate path that it reads back as another
+
+* Project: NetworkManager 1.58.1, nixpkgs' `NetworkManager-1.58.1.tar.xz`, SHA-256 `262864cfd198123d3e5dbe91937441b97ee9059d6d712e1a5bfbb1c54668d14d`.
+* Fails: a certificate's path that is not absolute changes when the daemon saves the connection. The daemon's `cert_writer` (`src/core/settings/plugins/keyfile/nms-keyfile-writer.c:74`) writes such a path without `file://` whenever `nm_keyfile_detect_unqualified_path_scheme` accepts it. The reader's `cert_parser` (`src/libnm-core-impl/nm-keyfile.c:1737`) keeps a value with `file://` as it is (`:1760`), but resolves an unqualified one against the directory of keyfiles and keeps the result (`:1878`). A connection whose `ca-cert` was `file://hash://server/sha256/HASH` had, after `nmcli connection modify NAME connection.autoconnect-priority 7`, `ca-cert=hash://server/sha256/HASH` in its keyfile and `/etc/NetworkManager/system-connections/HASH` as its CA file, which does not exist, so the network no longer joined.
+* Found: 2026-12-21, the reference, NixOS's Linux in QEMU on the testing host, milestone 92, task #6732, while proving the import of the saved Wi-Fi networks, which names the pin of `wifi connect` as a relative CA path.
+* Reproduction: put a keyfile with `ca-cert=file://hash://server/sha256/HASH` in `/etc/NetworkManager/system-connections`, run `nmcli connection reload`, then `nmcli connection modify` on any property, and read the keyfile and `nmcli -g 802-1x.ca-cert connection show NAME`.
+* Evidence: [nm-import.md](nm-import.md), and its check, `dev-log/92-apps/nm-import/check.sh`, whose case "a change saved by NetworkManager" this fault failed.
+* Rach2: a local patch, `nix/network/networkmanager-keyfile-path.patch`, has the daemon write every relative path with `file://`, in the commit "Import the networks of the GNU root's and this system's wpa_supplicant files into NetworkManager's keyfiles once each, before NetworkManager starts, with the university's certificate pin kept through NetworkManager's own saves of the keyfile".
+* Status: unreported.
+* Next: check NetworkManager's main branch for a change to `cert_writer`, then report it with the reproduction and the patch.
