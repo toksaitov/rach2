@@ -9,7 +9,8 @@
 #             both slots and room on /data; save the release's kernel, write
 #             the 16 GiB swap file of zeros unless a partition is labelled
 #             swap, copy the trial kernel, and arm one boot of it with a block
-#             that keeps this boot's line
+#             that keeps this boot's line less `rach2.noncq`, so that the
+#             disk queues commands as the head's kernel does by default
 #   reboot    reboot and wait up to 10 minutes for ssh
 #   show      the running kernel, its line, its sessions and slots, swap and
 #             mem_lock; the backlight and the volume to their lowest
@@ -136,7 +137,7 @@ stage)
     [ "$have" = "$want" ] || fail "the staged kernel reads $have, not $want"
     echo "trial: trial kernel $want"
     L "$B \$b kernel $D/trial.kernel && \$b status | grep -e saved_entry -e next_entry -e 'root image'" || exit 1
-    L 'w=$(tr " " "\n" < /proc/cmdline | grep "^netconsole=" | tail -1); sh -s -- "$w"' \
+    L 'w=$(tr " " "\n" < /proc/cmdline | grep "^netconsole=" | tail -1); sh -s -- "$w" -rach2.noncq' \
         < dev-log/78-intel/78-20/candidate.sh | grep -v netconsole
     ;;
 reboot)

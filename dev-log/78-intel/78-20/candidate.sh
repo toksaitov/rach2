@@ -17,8 +17,9 @@
 # On a system with a root image, whose `bootctl` is systemd's, the script
 # runs `rach2-bootctl` and leaves out the `rach2.generation=` word, which
 # names a record meant for one boot. A WORD the line already holds, such as
-# the release's own `netconsole=`, is not added again. The kernel keeps a
-# line of up to 1022 bytes (KERNEL_LINE_MAX).
+# the release's own `netconsole=`, is not added again, and a WORD written
+# `-WORD`, such as `-rach2.noncq`, is taken out of the line wherever it is.
+# The kernel keeps a line of up to 1022 bytes (KERNEL_LINE_MAX).
 set -eu
 
 [ $# -ge 1 ] || { echo "usage: candidate.sh WORD..." >&2; exit 2; }
@@ -27,11 +28,15 @@ command -v rach2-bootctl > /dev/null && bootctl=rach2-bootctl
 serial=1ACE-F00D
 cfg=/dev/shm/candidate.cfg
 
+drop=' '
+for word in "$@"; do
+    case $word in -*) drop="$drop${word#-} " ;; esac
+done
 line=
 for word in $(cat /proc/cmdline); do
     case $word in
         /* | rach2.generation=*) ;;
-        *) line="$line $word" ;;
+        *) case $drop in *" $word "*) ;; *) line="$line $word" ;; esac ;;
     esac
 done
 case " $line " in
@@ -39,6 +44,7 @@ case " $line " in
     *) echo "candidate: this boot is not the candidate's: $line" >&2; exit 1 ;;
 esac
 for word in "$@"; do
+    case $word in -*) continue ;; esac
     case " $line " in
         *" $word "*) ;;
         *) line="$line $word" ;;
