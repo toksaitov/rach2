@@ -1,8 +1,8 @@
 /*
- * run.c: the interpreter of a cgroup's BPF programs, as devbpf.h gives its
- * contract. It runs only what the checker accepted, so a pointer in a
- * register points where the program may read and write, and no access is
- * checked again but a packet's, whose length the checker cannot know.
+ * run.c: the interpreter of BPF programs, as devbpf.h gives its contract.
+ * It runs only what the checker accepted, so a pointer in a register points
+ * where the program may read and write, and no access is checked again but
+ * a packet's, whose length the checker cannot know.
  */
 
 #include "devbpf.h"
@@ -159,6 +159,25 @@ static int64_t packet_load(const struct net_group_pkt *pkt, uint32_t off, uint8_
     return 0;
 }
 
+/** Carry out a filter's BPF_LD_ABS `insn` on `pkt`: R0 takes the bytes at
+ * the offset, from network order. Returns 0, or -EFAULT when the packet
+ * ends before them or the offset is negative, one of Linux's SKF_ offsets
+ * to headers this packet's copy has not. */
+static int load_abs(const struct devbpf_insn *insn, uint64_t *r, const struct net_group_pkt *pkt)
+{
+    uint8_t b[4];
+    uint32_t i, n = SIZE_BYTES(insn->code);
+
+    if (insn->imm < 0 || packet_load(pkt, (uint32_t)insn->imm, b, n) != 0) {
+        return -EFAULT;
+    }
+    r[0] = 0;
+    for (i = 0; i < n; i++) {
+        r[0] = r[0] << 8 | b[i];
+    }
+    return 0;
+}
+
 /** Carry out the call of the helper `id`: its answer in R0. */
 static void call(int id, uint64_t *r, const struct net_group_pkt *pkt)
 {
@@ -173,8 +192,8 @@ static void call(int id, uint64_t *r, const struct net_group_pkt *pkt)
     }
 }
 
-int devbpf_run(const struct devbpf_code *code, const uint32_t ctx[3],
-               const struct net_group_pkt *pkt)
+uint32_t devbpf_run(const struct devbpf_code *code, const uint32_t ctx[3],
+                    const struct net_group_pkt *pkt)
 {
     uint64_t r[NREGS], stack[DEVBPF_STACK / 8];
     uint32_t skb[SKB_WORDS], pc = 0;
@@ -193,7 +212,14 @@ int devbpf_run(const struct devbpf_code *code, const uint32_t ctx[3],
         const struct devbpf_insn *insn = &code->insns[pc++];
 
         switch (CLASS(insn->code)) {
-        case C_LD: /* a constant of two instructions, or a map */
+        case C_LD: /* a filter's load of the packet, a constant of two
+                      instructions, or a map */
+            if (MODE(insn->code) == DEVBPF_MODE_ABS) {
+                if (load_abs(insn, r, pkt) != 0) {
+                    return 0;
+                }
+                break;
+            }
             if (SRC(insn) == DEVBPF_SRC_MAP) {
                 r[DST(insn)] = (uintptr_t)code->maps[insn->imm];
             } else {
@@ -212,7 +238,7 @@ int devbpf_run(const struct devbpf_code *code, const uint32_t ctx[3],
         case C_JMP:
         case C_JMP32:
             if (OP(insn->code) == J_EXIT) {
-                return (int)(r[0] & 1u);
+                return code->filter ? (uint32_t)r[0] : (uint32_t)(r[0] & 1u);
             }
             if (OP(insn->code) == J_CALL) {
                 call(insn->imm, r, pkt);

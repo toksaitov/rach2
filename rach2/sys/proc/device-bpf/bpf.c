@@ -1,9 +1,9 @@
 /*
- * bpf.c: bpf(2) for the programs of a cgroup: their load, their maps, their
- * descriptors, their attachment to groups, the device policy that runs them
- * on every open and mknod of a device (devfs.h), and the packet policy that
- * runs them on every datagram and segment of a group's sockets
- * (net_hook.h).
+ * bpf.c: bpf(2) for the programs of a cgroup and of a socket: their load,
+ * their maps, their descriptors, their attachment to groups, the device
+ * policy that runs them on every open and mknod of a device (devfs.h), the
+ * packet policy that runs them on every datagram and segment of a group's
+ * sockets (net_hook.h), and the filters of SO_ATTACH_BPF (sockfilter.h).
  */
 
 #include "devbpf.h"
@@ -22,8 +22,10 @@
 #include "../../lib/ksha256.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../mm/pressure.h"
 #include "../../mm/usercopy.h"
 #include "../../network/net_hook.h"
+#include "../../network/socket/sockfilter.h"
 #include "../../panic.h"
 #include "../../rtc.h"
 #include "../../syscall.h"
@@ -35,6 +37,7 @@
 #define BPF_MAP_CREATE         0
 #define BPF_MAP_LOOKUP_ELEM    1
 #define BPF_MAP_UPDATE_ELEM    2
+#define BPF_MAP_DELETE_ELEM    3
 #define BPF_PROG_LOAD          5
 #define BPF_PROG_ATTACH        8
 #define BPF_PROG_DETACH        9
@@ -43,6 +46,7 @@
 #define BPF_OBJ_GET_INFO_BY_FD 15
 #define BPF_PROG_QUERY         16
 
+#define BPF_PROG_TYPE_SOCKET_FILTER 1u
 #define BPF_PROG_TYPE_CGROUP_SKB    8u
 #define BPF_PROG_TYPE_CGROUP_DEVICE 15u
 #define BPF_CGROUP_INET_INGRESS     0u
@@ -81,11 +85,15 @@
 #define TAG_SIZE  8u
 #define NAME_SIZE 16u
 
-/* A loaded program, the object of each of its descriptors, and of each
- * group it is attached to. The big lock covers it. */
+/* A loaded program, the object of each of its descriptors, of each group
+ * it is attached to and of each socket it filters. The big lock covers it,
+ * but for `late` and `late_next`, which change with interrupts off. */
 struct devbpf_prog {
-    struct anon_obj anon; /* "bpf-prog"; first, as fd.h's objects have it */
-    uint32_t refs;        /* open descriptions plus attachments */
+    struct anon_obj anon;          /* "bpf-prog"; first, as fd.h's objects have it */
+    uint32_t refs;                 /* open descriptions plus attachments and sockets */
+    uint32_t late;                 /* references of sockets freed in an interrupt,
+                                      which `late_drop` drops */
+    struct devbpf_prog *late_next; /* on `late_progs` while `late` is not 0 */
     uint32_t id;
     uint32_t type; /* BPF_PROG_TYPE_ */
     uint32_t uid;  /* the real user that loaded it */
@@ -123,6 +131,9 @@ struct devbpf_group {
 /* The loaded programs, and the last id given to one. */
 static struct devbpf_prog *progs;
 static uint32_t last_id;
+
+/* The programs with references to drop late (`sock_put`). */
+static struct devbpf_prog *late_progs;
 
 /* The packet programs attached to any group. The packet policy is set only
  * while there are some, so that a machine without them runs none. */
@@ -268,6 +279,85 @@ static void prog_put(struct devbpf_prog *prog)
     }
     prog_free(prog);
 }
+
+/** Drop the references that sockets freed in an interrupt left, in process
+ * context, where the list of programs may change. */
+static void late_drop(void)
+{
+    while (late_progs) {
+        uint32_t irq = kirq_save();
+        struct devbpf_prog *p = late_progs;
+        uint32_t n = p->late;
+
+        late_progs = p->late_next;
+        p->late = 0;
+        kirq_restore(irq);
+        while (n-- != 0) {
+            prog_put(p);
+        }
+    }
+}
+
+/** Run the program of a socket's filter `f` on `pkt`, whose bytes from
+ * `data` its length and BPF_LD_ABS see, as Linux's packet_rcv and
+ * sk_filter_trim_cap give it the datagram. Returns the bytes to keep, 0 to
+ * drop it. */
+static uint32_t sock_run(const struct sock_fprog_k *f, const struct sock_filter_pkt *pkt)
+{
+    const struct devbpf_prog *p = (const struct devbpf_prog *)f->ebpf;
+    struct net_group_pkt on;
+    uint32_t irq, keep;
+
+    on.hdr_len = 0;
+    on.data = pkt->data;
+    on.len = pkt->len;
+    on.protocol = pkt->protocol;
+    irq = kirq_save();
+    keep = devbpf_run(&p->code, NULL, &on);
+    kirq_restore(irq);
+    return keep;
+}
+
+/** One more socket shares the filter `f`, a connection its listener
+ * accepted, which an interrupt may add. */
+static void sock_hold(struct sock_fprog_k *f)
+{
+    uint32_t irq = kirq_save();
+
+    f->shares++;
+    kirq_restore(irq);
+}
+
+/** End a socket's share of the filter `f`. The last frees it and drops its
+ * reference to the program: at once in process context, and from an
+ * interrupt, where the tick may free a connection's socket, at the next
+ * bpf(2) call or attachment, since the list of programs changes only in
+ * process context. */
+static void sock_put(struct sock_fprog_k *f)
+{
+    struct devbpf_prog *p = (struct devbpf_prog *)f->ebpf;
+    uint32_t irq = kirq_save();
+    int last = --f->shares == 0;
+
+    kirq_restore(irq);
+    if (!last) {
+        return;
+    }
+    kfree(f);
+    if (!in_interrupt()) {
+        late_drop();
+        prog_put(p);
+        return;
+    }
+    irq = kirq_save();
+    if (p->late++ == 0) {
+        p->late_next = late_progs;
+        late_progs = p;
+    }
+    kirq_restore(irq);
+}
+
+static const struct sock_filter_ops sock_ops = {sock_run, sock_hold, sock_put};
 
 /** The last close of a program's description drops its reference. */
 static void prog_close(fd_entry_t *e)
@@ -603,18 +693,19 @@ static int write_log(uint8_t __user *uattr, uint32_t size, const uint8_t *a, con
 }
 
 /** Whether the call takes a program of type `type` whose load expects the
- * attach type `expected`, which counts only for a program of packets, as
- * Linux's bpf_prog_load_check_attach has it. */
+ * attach type `expected`, which counts only for a cgroup's program of
+ * packets, as Linux's bpf_prog_load_check_attach has it. */
 static int load_type_ok(uint32_t type, uint32_t expected)
 {
-    return type == BPF_PROG_TYPE_CGROUP_DEVICE ||
+    return type == BPF_PROG_TYPE_CGROUP_DEVICE || type == BPF_PROG_TYPE_SOCKET_FILTER ||
            (type == BPF_PROG_TYPE_CGROUP_SKB &&
             (expected == BPF_CGROUP_INET_INGRESS || expected == BPF_CGROUP_INET_EGRESS));
 }
 
 /** Check a BPF_PROG_LOAD attribute before the program is read: its flags,
  * the fields of what the call does not take, the caller's capabilities,
- * the type, the size and the log. Returns 0 or the errno Linux gives. */
+ * CAP_BPF and, but for a socket's filter, CAP_NET_ADMIN, the type, the size
+ * and the log. Returns 0 or the errno Linux gives. */
 static long load_attr_check(const uint8_t *a)
 {
     static const uint32_t unsupported[] = {64, 72, 88, 104, 108, 112, 116, 136, 144, 148, 160, 164};
@@ -633,7 +724,7 @@ static long load_attr_check(const uint8_t *a)
     if (get64(a, 152) != 0) {
         return -EINVAL;
     }
-    if (!bpf_capable() || !net_capable()) {
+    if (!bpf_capable() || (get32(a, 0) != BPF_PROG_TYPE_SOCKET_FILTER && !net_capable())) {
         return -EPERM;
     }
     if (cnt == 0 || !load_type_ok(get32(a, 0), get32(a, 68))) {
@@ -736,7 +827,8 @@ static long prog_take(struct devbpf_prog *prog, uint8_t __user *uattr, uint32_t 
     }
     prog->gpl = gpl_license(license);
     prog->type = get32(a, 0);
-    prog->code.packet = prog->type == BPF_PROG_TYPE_CGROUP_SKB;
+    prog->code.filter = prog->type == BPF_PROG_TYPE_SOCKET_FILTER;
+    prog->code.packet = prog->type == BPF_PROG_TYPE_CGROUP_SKB || prog->code.filter;
     prog->code.len = cnt;
     prog->code.insns = kmalloc(cnt * sizeof(*prog->code.insns));
     if (!prog->code.insns) {
@@ -758,8 +850,8 @@ static long prog_take(struct devbpf_prog *prog, uint8_t __user *uattr, uint32_t 
     return rc;
 }
 
-/** BPF_PROG_LOAD: check a cgroup's program of devices or packets and open a
- * descriptor of it. */
+/** BPF_PROG_LOAD: check a cgroup's program of devices or packets, or a
+ * socket's filter, and open a descriptor of it. */
 static long prog_load(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
 {
     struct devbpf_prog *prog;
@@ -870,6 +962,28 @@ static long map_elem(const uint8_t *a, int update)
     return rc;
 }
 
+/** BPF_MAP_DELETE_ELEM: take the caller's key and its value out of a map.
+ * The map keeps a reference through the copy, as `map_elem` says. Returns
+ * 0, the errors of `map_of_fd` and `devbpf_map_delete`, -EINVAL for a field
+ * past the key in use, or -EFAULT. */
+static long map_delete(const uint8_t *a)
+{
+    uint8_t key[DEVBPF_KEY_MAX];
+    struct devbpf_map *map;
+    long rc = map_of_fd((int)get32(a, 0), &map);
+
+    if (!tail_zero(a, 16)) {
+        return -EINVAL;
+    }
+    if (rc) {
+        return rc;
+    }
+    map->refs++;
+    rc = copy_from_user(key, uptr(a, 8), map->key_size) ? -EFAULT : devbpf_map_delete(map, key);
+    devbpf_map_put(map);
+    return rc;
+}
+
 /** Find the attachment of the group `s` that `prog` takes the place of, as
  * Linux's find_attach_entry does: the one program without
  * BPF_F_ALLOW_MULTI, `old` with BPF_F_REPLACE, else none, in `*out`.
@@ -929,10 +1043,11 @@ static int attach_add(struct devbpf_list *s, int list, struct devbpf_prog *prog)
 }
 
 /** Whether `prog` may go on the list `list`: a program of devices on that of
- * devices and one of packets on the other two. */
+ * devices and a cgroup's program of packets on the other two. */
 static int prog_fits(const struct devbpf_prog *prog, int list)
 {
-    return prog->code.packet == (list != LIST_DEVICE);
+    return prog->type ==
+           (list == LIST_DEVICE ? BPF_PROG_TYPE_CGROUP_DEVICE : BPF_PROG_TYPE_CGROUP_SKB);
 }
 
 /** BPF_PROG_ATTACH: attach a program to a group, as Linux's
@@ -1236,9 +1351,35 @@ static long obj_get_info(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
     return put_out(uattr, size, 4, &len, 4);
 }
 
+int devbpf_sock_filter(int fd, struct sock_fprog_k **out)
+{
+    struct devbpf_prog *prog;
+    struct sock_fprog_k *f;
+    int rc = prog_of_fd(fd, &prog);
+
+    if (rc == 0 && prog->type != BPF_PROG_TYPE_SOCKET_FILTER) {
+        rc = -EINVAL;
+    }
+    if (rc) {
+        return rc;
+    }
+    f = kzalloc(sizeof(*f));
+    if (!f) {
+        return -ENOMEM;
+    }
+    late_drop();
+    prog->refs++;
+    f->ops = &sock_ops;
+    f->ebpf = prog;
+    f->shares = 1;
+    *out = f;
+    return 0;
+}
+
 /**
  * bpf(2): the commands a cgroup's device rules and packet filters need, as
- * Docker's runc and systemd give them; every other command, and every other
+ * Docker's runc and systemd give them, and a socket's filter, as
+ * NetworkManager's n-acd gives it; every other command, and every other
  * program type, is EINVAL, as on a kernel built without them.
  */
 static long sys_bpf(isr_params_t *params)
@@ -1252,6 +1393,7 @@ static long sys_bpf(isr_params_t *params)
     if (rc) {
         return rc;
     }
+    late_drop();
     switch (cmd) {
     case BPF_MAP_CREATE:
         return map_create(a);
@@ -1259,6 +1401,8 @@ static long sys_bpf(isr_params_t *params)
         return map_elem(a, 0);
     case BPF_MAP_UPDATE_ELEM:
         return map_elem(a, 1);
+    case BPF_MAP_DELETE_ELEM:
+        return map_delete(a);
     case BPF_PROG_LOAD:
         return prog_load(uattr, size, a);
     case BPF_PROG_ATTACH:

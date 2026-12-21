@@ -1,11 +1,13 @@
 /*
- * sockfilter.h: classic BPF, the socket filters of SO_ATTACH_FILTER, as
- * Linux's net/core/filter.c checks and runs them. A program is a list of
- * at most SOCK_FILTER_MAX instructions over an accumulator A, an index X
- * and sixteen words of scratch memory, run on each datagram a socket is
- * given before it is queued: its answer is how many bytes of the datagram
- * to keep, 0 dropping it. libudev's monitors, DHCP clients and libpcap
- * attach one.
+ * sockfilter.h: the socket filters, run on each datagram a socket is given
+ * before it is queued: their answer is how many bytes of the datagram to
+ * keep, 0 dropping it. A filter of SO_ATTACH_FILTER is classic BPF, as
+ * Linux's net/core/filter.c checks and runs it: a list of at most
+ * SOCK_FILTER_MAX instructions over an accumulator A, an index X and
+ * sixteen words of scratch memory, which libudev's monitors, DHCP clients
+ * and libpcap attach. One of SO_ATTACH_BPF is an eBPF program that bpf(2)
+ * loaded (devbpf.h), which NetworkManager's address conflict check
+ * attaches.
  */
 
 #ifndef _SOCKFILTER_H_
@@ -25,8 +27,26 @@ struct sock_filter_insn {
     uint32_t k;
 };
 
-/* A checked program, from the heap: `len` instructions in `insns`. */
+struct sock_filter_pkt;
+struct sock_fprog_k;
+
+/* What bpf(2) gives an eBPF filter (devbpf.h): its answer on a datagram,
+ * as `sock_filter_run` gives it; one more socket that shares it, which an
+ * interrupt may add; and the end of a socket's share, which frees the
+ * filter and drops its reference to the program with the last. */
+struct sock_filter_ops {
+    uint32_t (*run)(const struct sock_fprog_k *f, const struct sock_filter_pkt *pkt);
+    void (*hold)(struct sock_fprog_k *f);
+    void (*put)(struct sock_fprog_k *f);
+};
+
+/* A filter, from the heap: an eBPF program, `ebpf` with its `ops`, shared
+ * by `shares` sockets, or with `ops` NULL a checked classic one of a socket
+ * of its own, `len` instructions in `insns`. */
 struct sock_fprog_k {
+    const struct sock_filter_ops *ops;
+    void *ebpf;
+    uint32_t shares;
     uint32_t len;
     struct sock_filter_insn insns[1];
 };
@@ -69,13 +89,21 @@ struct sock_filter_pkt {
  */
 int sock_filter_make(const struct sock_filter_insn *insns, uint32_t len, struct sock_fprog_k **out);
 
-/** Free a program `sock_filter_make` gave; NULL is ignored. */
+/** The filter of a connection a listener with the filter `from` accepts,
+ * into `*out`: a copy of a classic program, or a share of an eBPF one, as
+ * Linux's clone of the socket shares it. Returns 0 or -ENOMEM. Never
+ * sleeps. */
+int sock_filter_copy(struct sock_fprog_k *from, struct sock_fprog_k **out);
+
+/** Free a socket's filter: a classic one, or its share of an eBPF one;
+ * NULL is ignored. */
 void sock_filter_free(struct sock_fprog_k *prog);
 
 /**
  * Run `prog` on `pkt` and return its answer, the bytes to keep: 0 drops
  * the datagram. A load past the bytes there is ends the program with 0, as
- * on Linux, and so does a division by an X of 0. Never sleeps.
+ * on Linux, and so does a classic program's division by an X of 0. An eBPF
+ * program sees the bytes from `data`. Never sleeps.
  */
 uint32_t sock_filter_run(const struct sock_fprog_k *prog, const struct sock_filter_pkt *pkt);
 

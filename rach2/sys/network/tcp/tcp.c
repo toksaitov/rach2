@@ -5614,12 +5614,11 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
         if (frame_free_count() <= mem_reserve_frames() / 4u) {
             return;
         }
-        /* The connection takes a copy of its listener's filter, as Linux's
-         * clone of the socket takes the program, or the SYN is dropped. */
+        /* The connection takes its listener's filter, as Linux's clone of
+         * the socket takes the program, or the SYN is dropped. */
         child_filter = NULL;
         if (tcb->sock && tcb->sock->filter &&
-            sock_filter_make(tcb->sock->filter->insns, tcb->sock->filter->len, &child_filter) !=
-                0) {
+            sock_filter_copy(tcb->sock->filter, &child_filter) != 0) {
             return;
         }
         conn_tcb = tcb_alloc();

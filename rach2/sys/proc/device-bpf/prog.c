@@ -1,6 +1,5 @@
 /*
- * prog.c: the checker of a cgroup's BPF programs, as devbpf.h gives its
- * contract.
+ * prog.c: the checker of BPF programs, as devbpf.h gives its contract.
  */
 
 #include "devbpf.h"
@@ -468,6 +467,43 @@ static int check_imm64(struct checker *c, const struct devbpf_insn *insn)
     return 0;
 }
 
+/** Check a filter's BPF_LD_ABS, as Linux's check_ld_abs does: R6 must hold
+ * the context, R0 takes the bytes at the constant offset, and R1 to R5 hold
+ * nothing after it. */
+static int check_ld_abs(struct checker *c, const struct devbpf_insn *insn)
+{
+    unsigned int i;
+
+    if (!c->code->filter) {
+        return refuse(c, "BPF_LD_ABS not allowed for this program type", -EINVAL);
+    }
+    if (insn->regs != 0 || insn->off != 0 || SIZE(insn->code) == S_DW) {
+        return refuse(c, "BPF_LD_ABS uses reserved fields", -EINVAL);
+    }
+    if (c->now.r[6].kind != R_CTX) {
+        return refuse(c, "R6 is not the context", -EINVAL);
+    }
+    for (i = 1; i <= 5; i++) {
+        reg_set(&c->now.r[i], R_UNINIT, 0, 0);
+    }
+    reg_number(&c->now.r[0], (unsigned int)SIZE_BYTES(insn->code) * 8u);
+    return 0;
+}
+
+/** Check a load of the class BPF_LD: a filter's BPF_LD_ABS, or a constant,
+ * which takes the next instruction too, past which the checker then moves. */
+static int check_ld(struct checker *c, const struct devbpf_insn *insn)
+{
+    int rc;
+
+    if (MODE(insn->code) == DEVBPF_MODE_ABS) {
+        return check_ld_abs(c, insn);
+    }
+    rc = check_imm64(c, insn);
+    c->at += rc == 0;
+    return rc;
+}
+
 /** Check that R2 of a lookup points to a key of `size` bytes on the stack,
  * all written. */
 static int check_key(struct checker *c, int size)
@@ -539,7 +575,7 @@ static int check_call(struct checker *c, const struct devbpf_insn *insn)
     return 0;
 }
 
-/** Check an exit: R0 must hold 0 or 1. */
+/** Check an exit: R0 must hold a number, 0 or 1 but in a filter. */
 static int check_exit(struct checker *c, const struct devbpf_insn *insn)
 {
     if (CLASS(insn->code) != C_JMP || SRCX(insn->code) || insn->regs || insn->off || insn->imm) {
@@ -548,7 +584,7 @@ static int check_exit(struct checker *c, const struct devbpf_insn *insn)
     if (c->now.r[0].kind != R_SCALAR) {
         return refuse(c, "R0 holds no value", -EACCES);
     }
-    if (c->now.r[0].bits > 1) {
+    if (c->now.r[0].bits > 1 && !c->code->filter) {
         return refuse(c, "R0 may be other than 0 or 1", -EINVAL);
     }
     return 0;
@@ -660,8 +696,7 @@ static int check_one(struct checker *c)
     } else if (cls == C_ST || cls == C_STX) {
         rc = check_store(c, insn);
     } else if (cls == C_LD) {
-        rc = check_imm64(c, insn);
-        c->at += rc == 0;
+        rc = check_ld(c, insn);
     } else {
         rc = check_call(c, insn);
     }

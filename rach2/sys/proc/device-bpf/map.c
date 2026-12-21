@@ -1,6 +1,5 @@
 /*
- * map.c: the maps of a cgroup's BPF programs, as map.h gives their
- * contracts.
+ * map.c: the maps of BPF programs, as map.h gives their contracts.
  */
 
 #include "map.h"
@@ -106,12 +105,37 @@ static void *prefix_find(const struct devbpf_map *map, const uint8_t *key)
     return found ? found->value : NULL;
 }
 
+/** The entry of a hash whose key is `key`, or NULL. The entries are
+ * searched in order, which is quick for the few a socket's filter keeps. */
+static uint8_t *hash_entry(const struct devbpf_map *map, const uint8_t *key)
+{
+    uint32_t i, k;
+
+    for (i = 0; i < map->count; i++) {
+        uint8_t *at = map->values + i * map->stride;
+
+        k = 0;
+        while (k < map->key_size && at[k] == key[k]) {
+            k++;
+        }
+        if (k == map->key_size) {
+            return at;
+        }
+    }
+    return NULL;
+}
+
 void *devbpf_map_find(const struct devbpf_map *map, const void *key)
 {
     uint32_t index;
 
     if (map->type == DEVBPF_MAP_LPM) {
         return prefix_find(map, key);
+    }
+    if (map->type == DEVBPF_MAP_HASH) {
+        uint8_t *at = hash_entry(map, key);
+
+        return at ? at + map->key_room : NULL;
     }
     k_memcpy(&index, key, sizeof(index));
     return index < map->max_entries ? map->values + index * map->stride : NULL;
@@ -223,6 +247,30 @@ static int prefix_set(struct devbpf_map *map, const uint8_t *key, const void *va
     return 0;
 }
 
+/** `devbpf_map_set` of a hash: a key it has takes the new value, and a new
+ * key the entry after the last. */
+static int hash_set(struct devbpf_map *map, const uint8_t *key, const void *value, uint32_t flags)
+{
+    uint8_t *at = hash_entry(map, key);
+    uint32_t irq;
+    int rc = update_allowed(flags, at != NULL);
+
+    if (rc) {
+        return rc;
+    }
+    if (!at && map->count >= map->max_entries) {
+        return -E2BIG;
+    }
+    irq = kirq_save();
+    if (!at) {
+        at = map->values + map->count++ * map->stride;
+        k_memcpy(at, key, map->key_size);
+    }
+    k_memcpy(at + map->key_room, value, map->value_size);
+    kirq_restore(irq);
+    return 0;
+}
+
 int devbpf_map_set(struct devbpf_map *map, const void *key, const void *value, uint32_t flags)
 {
     uint32_t index, irq;
@@ -232,6 +280,9 @@ int devbpf_map_set(struct devbpf_map *map, const void *key, const void *value, u
     }
     if (map->type == DEVBPF_MAP_LPM) {
         return prefix_set(map, key, value, flags);
+    }
+    if (map->type == DEVBPF_MAP_HASH) {
+        return hash_set(map, key, value, flags);
     }
     k_memcpy(&index, key, sizeof(index));
     if (index >= map->max_entries) {
@@ -246,20 +297,48 @@ int devbpf_map_set(struct devbpf_map *map, const void *key, const void *value, u
     return 0;
 }
 
+int devbpf_map_delete(struct devbpf_map *map, const void *key)
+{
+    uint8_t *at;
+    uint32_t irq;
+
+    if (map->type != DEVBPF_MAP_HASH) {
+        return map->type == DEVBPF_MAP_ARRAY ? -EINVAL : -EOPNOTSUPP;
+    }
+    at = hash_entry(map, key);
+    if (!at) {
+        return -ENOENT;
+    }
+    irq = kirq_save();
+    map->count--;
+    k_memmove(at, map->values + map->count * map->stride, map->stride);
+    kirq_restore(irq);
+    return 0;
+}
+
+/** Whether a map of `type` may have a key of `key_size` bytes and be made
+ * with `flags`, as map.h's `devbpf_map_make` says. */
+static int shape_ok(uint32_t type, uint32_t key_size, uint32_t flags)
+{
+    if (type == DEVBPF_MAP_ARRAY) {
+        return key_size == 4u && flags == 0;
+    }
+    if (type == DEVBPF_MAP_HASH) {
+        return key_size != 0 && (flags & ~BPF_F_NO_PREALLOC) == 0;
+    }
+    return type == DEVBPF_MAP_LPM && key_size > 4u && key_size <= DEVBPF_KEY_MAX &&
+           flags == BPF_F_NO_PREALLOC;
+}
+
 int devbpf_map_make(uint32_t type, uint32_t key_size, uint32_t value_size, uint32_t max_entries,
                     uint32_t flags, struct devbpf_map **out)
 {
     struct devbpf_map *map;
 
-    if (value_size == 0 || max_entries == 0) {
+    if (value_size == 0 || max_entries == 0 || !shape_ok(type, key_size, flags)) {
         return -EINVAL;
     }
-    if (type == DEVBPF_MAP_ARRAY ? key_size != 4u || flags != 0
-                                 : type != DEVBPF_MAP_LPM || key_size <= 4u ||
-                                       key_size > DEVBPF_KEY_MAX || flags != BPF_F_NO_PREALLOC) {
-        return -EINVAL;
-    }
-    if (value_size > DEVBPF_VALUE_MAX) {
+    if (value_size > DEVBPF_VALUE_MAX || key_size > DEVBPF_KEY_MAX) {
         return -E2BIG;
     }
     map = kzalloc(sizeof(*map));
@@ -273,7 +352,11 @@ int devbpf_map_make(uint32_t type, uint32_t key_size, uint32_t value_size, uint3
     map->value_size = value_size;
     map->max_entries = max_entries;
     map->stride = value_room(map);
-    if (type == DEVBPF_MAP_ARRAY) {
+    if (type == DEVBPF_MAP_HASH) {
+        map->key_room = (key_size + 7u) & ~7u;
+        map->stride += map->key_room;
+    }
+    if (type != DEVBPF_MAP_LPM) {
         if (max_entries > DEVBPF_ARRAY_MAX / map->stride) {
             kfree(map);
             return -E2BIG;

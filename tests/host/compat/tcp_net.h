@@ -8,10 +8,9 @@
 #include "network/socket/sockfilter.h"
 
 /** -EINVAL: the model's sockets hold no filter to copy. */
-int sock_filter_make(const struct sock_filter_insn *insns, uint32_t len, struct sock_fprog_k **out)
+int sock_filter_copy(struct sock_fprog_k *from, struct sock_fprog_k **out)
 {
-    (void)insns;
-    (void)len;
+    (void)from;
     *out = 0;
     return -EINVAL;
 }

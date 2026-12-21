@@ -51,6 +51,7 @@ static const struct sole {
      {{"refusals", "devbpf: checker refusals passed"},
       {"maps", "devbpf: maps passed"},
       {"packets", "devbpf: packets passed"},
+      {"filters", "devbpf: filters passed"},
       {"rule", "devbpf: rule passed"},
       {"replacement", "devbpf: replacement passed"},
       {"child", "devbpf: child passed"},

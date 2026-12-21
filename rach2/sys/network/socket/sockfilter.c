@@ -277,17 +277,32 @@ int sock_filter_make(const struct sock_filter_insn *insns, uint32_t len, struct 
     if (!prog) {
         return -ENOMEM;
     }
+    prog->ops = NULL;
+    prog->ebpf = NULL;
+    prog->shares = 1;
     prog->len = len;
     k_memcpy(prog->insns, insns, (size_t)len * sizeof(insns[0]));
     *out = prog;
     return 0;
 }
 
+int sock_filter_copy(struct sock_fprog_k *from, struct sock_fprog_k **out)
+{
+    if (from->ops) {
+        from->ops->hold(from);
+        *out = from;
+        return 0;
+    }
+    return sock_filter_make(from->insns, from->len, out);
+}
+
 void sock_filter_free(struct sock_fprog_k *prog)
 {
-    if (prog) {
-        kfree(prog);
+    if (prog && prog->ops) {
+        prog->ops->put(prog);
+        return;
     }
+    kfree(prog);
 }
 
 /**
@@ -565,6 +580,9 @@ uint32_t sock_filter_run(const struct sock_fprog_k *prog, const struct sock_filt
     uint32_t mem[BPF_MEMWORDS];
     uint32_t a = 0, x = 0, pc = 0;
 
+    if (prog->ops) {
+        return prog->ops->run(prog, pkt);
+    }
     k_memset(mem, 0, sizeof(mem));
     while (pc < prog->len) {
         const struct sock_filter_insn *t = &prog->insns[pc++];

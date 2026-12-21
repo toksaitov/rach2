@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 21, 2026
 .Dt SETSOCKOPT 2
 .Os
 .Sh NAME
@@ -293,7 +293,18 @@ from the TCP header, a listener's on each SYN, and keeps at least the
 header; the network header is not at hand there, so a load from it ends
 the program with 0.
 A connection accepted takes a copy of its listener's program.
-.It Dv SO_DETACH_FILTER , SO_LOCK_FILTER
+.It Dv SO_ATTACH_BPF
+Attach the eBPF program of type
+.Dv BPF_PROG_TYPE_SOCKET_FILTER
+whose descriptor is the int option, which
+.Xr bpf 2
+loaded, in place of the socket's program.
+It runs where a classic program would, on the same bytes, and its answer
+is used the same way; the socket holds the program after its descriptor
+closes, and a connection accepted shares its listener's.
+A descriptor of another program or of a map fails with
+.Er EINVAL .
+.It Dv SO_DETACH_FILTER , SO_DETACH_BPF , SO_LOCK_FILTER
 Drop the program, or lock it as it is until the socket closes.
 A detach with no program fails with
 .Er ENOENT ,
@@ -306,6 +317,8 @@ number, its length counted in instructions as Linux counts it: a
 length of 0 asks for the count, one shorter than the program fails with
 .Er EINVAL ,
 and a socket with no program gives 0.
+An eBPF program has no classic instructions to give, and fails with
+.Er EACCES .
 .It Dv SO_BPF_EXTENSIONS
 Get the ancillary loads a filter has, 64, as on Linux.
 .It Dv SO_PEERCRED

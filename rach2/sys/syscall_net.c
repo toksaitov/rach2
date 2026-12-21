@@ -20,6 +20,7 @@
 #include "lib/kirq.h"
 #include "proc/ns.h"
 #include "proc/cgroup/cgroup.h"
+#include "proc/device-bpf/devbpf.h"
 #include "proc/sched.h"
 #include "proc/elf.h"
 #include "proc/uimage.h"
@@ -2582,7 +2583,8 @@ static int32_t do_shutdown(int fd, int how)
 
 /* The options of SOL_SOCKET, by Linux's numbers (asm-generic/socket.h);
  * SO_RCVTIMEO, SO_SNDTIMEO and the timestamps are in syscall_internal.h.
- * SO_GET_FILTER, which getsockopt reads, has SO_ATTACH_FILTER's number. */
+ * SO_GET_FILTER, which getsockopt reads, has SO_ATTACH_FILTER's number, and
+ * SO_DETACH_BPF has SO_DETACH_FILTER's. */
 #define SOL_SOCKET        1
 #define SO_DEBUG          1
 #define SO_REUSEADDR      2
@@ -2614,6 +2616,7 @@ static int32_t do_shutdown(int fd, int how)
 #define SO_RXQ_OVFL       40
 #define SO_LOCK_FILTER    44
 #define SO_BPF_EXTENSIONS 48
+#define SO_ATTACH_BPF     50
 #define SO_COOKIE         57
 #define SO_PEERGROUPS     59
 #define SO_BINDTOIFINDEX  62
@@ -3476,6 +3479,37 @@ static int32_t filter_attach(struct socket *sock, uintptr_t optval_ptr, int optl
 }
 
 /**
+ * SO_ATTACH_BPF on `sock`: put a filter that runs the eBPF program the
+ * caller's descriptor `fd` is open on, of type BPF_PROG_TYPE_SOCKET_FILTER,
+ * in place of the socket's, as Linux's sk_attach_bpf does. Returns 0,
+ * -EINVAL for an option other than an int (`optlen`) or a descriptor of
+ * something else, -EPERM once SO_LOCK_FILTER is set, -EBADF or -ENOMEM.
+ */
+static int32_t filter_attach_bpf(struct socket *sock, int optlen, int fd)
+{
+    struct sock_fprog_k *prog, *old;
+    uint32_t flags;
+    int32_t r;
+
+    if (optlen != (int)sizeof(int)) {
+        return -EINVAL;
+    }
+    if (sock->filter_locked) {
+        return -EPERM;
+    }
+    r = devbpf_sock_filter(fd, &prog);
+    if (r != 0) {
+        return r;
+    }
+    flags = net_lock();
+    old = sock->filter;
+    sock->filter = prog;
+    net_unlock(flags);
+    sock_filter_free(old);
+    return 0;
+}
+
+/**
  * SO_DETACH_FILTER, or SO_LOCK_FILTER of the int `val`, on `sock`: the
  * detach drops the program, and the lock, once on, keeps it as it is until
  * the socket closes, as Linux's sk_detach_filter and SOCK_FILTER_LOCKED
@@ -3514,7 +3548,8 @@ static int32_t filter_change(struct socket *sock, int optname, int val)
  * with no program the length is set to 0; with a length of 0, to the
  * program's count; with one shorter than the program, -EINVAL; else the
  * program is copied to `optval_ptr` and the length set to its count.
- * Returns 0, -EINVAL, -ENOMEM or -EFAULT.
+ * Returns 0, -EACCES for an eBPF program, which has no classic instructions
+ * to give, as on Linux, -EINVAL, -ENOMEM or -EFAULT.
  */
 static int32_t filter_get(const struct socket *sock, uintptr_t optval_ptr, uintptr_t optlen_ptr,
                           int32_t len)
@@ -3522,8 +3557,10 @@ static int32_t filter_get(const struct socket *sock, uintptr_t optval_ptr, uintp
     struct sock_filter_insn *copy = NULL;
     uint32_t flags, bytes = 0;
     int32_t n, r = 0;
+    int ebpf;
 
     flags = net_lock();
+    ebpf = sock->filter && sock->filter->ops;
     n = sock->filter ? (int32_t)sock->filter->len : 0;
     if (n > 0 && len >= n) {
         bytes = (uint32_t)n * sizeof(*copy);
@@ -3533,6 +3570,9 @@ static int32_t filter_get(const struct socket *sock, uintptr_t optval_ptr, uintp
         }
     }
     net_unlock(flags);
+    if (ebpf) {
+        return -EACCES;
+    }
     if (n > 0 && len != 0) {
         if (len < n) {
             r = -EINVAL;
@@ -3655,9 +3695,10 @@ static int32_t sock_value_set(struct socket *sock, int optname, uintptr_t optval
  * timestamps; and SO_DEBUG, which needs CAP_NET_ADMIN to set. The buffers,
  * SO_PRIORITY, SO_MARK and SO_LINGER (`sock_value_set`). SO_RCVTIMEO and
  * SO_SNDTIMEO, old and new (`sock_timeo_set`). The interface, by name or index.
- * A classic BPF filter, attached, detached or locked, which a stream runs on
- * each segment (`tcp_filter`). SO_RCVLOWAT of 1, the only one kept, and
- * SO_BSDCOMPAT, which Linux ignores.
+ * A filter, classic BPF or with SO_ATTACH_BPF an eBPF program, attached,
+ * detached or locked, which a stream runs on each segment (`tcp_filter`).
+ * SO_RCVLOWAT of 1, the only one kept, and SO_BSDCOMPAT, which Linux
+ * ignores.
  *
  * Returns 0, -EINVAL for a value shorter than an int or out of range,
  * -EACCES or -EPERM without the privilege, -EDOM for a time limit's
@@ -3721,6 +3762,8 @@ static int32_t sol_socket_set(struct socket *sock, int optname, uintptr_t optval
         return bind_index_set(sock, val);
     case SO_ATTACH_FILTER:
         return filter_attach(sock, optval_ptr, optlen);
+    case SO_ATTACH_BPF:
+        return filter_attach_bpf(sock, optlen, val);
     case SO_DETACH_FILTER:
     case SO_LOCK_FILTER:
         return filter_change(sock, optname, val);

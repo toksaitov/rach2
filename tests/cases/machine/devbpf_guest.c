@@ -1,5 +1,5 @@
-/* Exercise the BPF programs of a cgroup, of devices and of packets, and
- * their maps in a disposable RAM boot and power off. */
+/* Exercise the BPF programs of a cgroup, of devices and of packets, a
+ * socket's filter, and their maps in a disposable RAM boot and power off. */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -33,6 +33,8 @@
 #define BPF_MAP_CREATE         0
 #define BPF_MAP_LOOKUP_ELEM    1
 #define BPF_MAP_UPDATE_ELEM    2
+#define BPF_MAP_DELETE_ELEM    3
+#define MAP_HASH               1
 #define MAP_ARRAY              2
 #define MAP_LPM                11
 #define MAP_NO_PREALLOC        1
@@ -40,6 +42,7 @@
 #define MAP_EXIST              2
 #define BPF_INET_INGRESS       0
 #define BPF_INET_EGRESS        1
+#define TYPE_SOCKET_FILTER     1
 #define TYPE_CGROUP_SKB        8
 #define TYPE_CGROUP_DEVICE     15
 #define BPF_CGROUP_DEVICE      6
@@ -47,6 +50,12 @@
 #define F_ALLOW_MULTI          2
 #define F_REPLACE              4
 #define F_QUERY_EFFECTIVE      1
+
+/* The socket options of a filter, from <asm-generic/socket.h>:
+ * SO_GET_FILTER, SO_DETACH_BPF and SO_ATTACH_BPF. */
+#define OPT_GET_FILTER 26
+#define OPT_DETACH_BPF 27
+#define OPT_ATTACH_BPF 50
 
 /* What a probe could open: bit 0 for /dev/null and bit 1 for /dev/zero. */
 #define CAN_NULL 1
@@ -81,6 +90,8 @@ struct insn {
 #define ADD64K 0x07
 #define OR32K  0x44
 #define JEQK   0x15
+#define JGEK   0x35
+#define LDABSW 0x20
 
 struct load_attr {
     uint32_t type, cnt;
@@ -352,7 +363,7 @@ static void check_refusals(void)
               memchr(log, 0, sizeof(log)) != NULL,
           "write the reason to the log");
     memset(&a, 0, sizeof(a));
-    a.type = 1;
+    a.type = 3;
     a.cnt = 2;
     a.insns = (uintptr_t)two;
     a.license = (uintptr_t)"GPL";
@@ -418,14 +429,50 @@ static long prefix_get(int map, uint32_t addr)
     return rc ? rc : (long)value;
 }
 
-/** An array keeps its values, and a trie answers with its longest prefix. */
+/** A hash keeps the keys it has room for, each with its value, until one
+ * is deleted. */
+static void check_hash(void)
+{
+    uint32_t first = 0x0a000001, second = 0x0a000002, third = 0x0a000003;
+    uint64_t value = 5;
+    int hash;
+
+    check(map_make(MAP_HASH, 0, 2, 0) == -EINVAL, "refuse a hash with no key");
+    hash = map_make(MAP_HASH, 4, 2, 0);
+    check(hash >= 0, "make a hash");
+    check(elem(BPF_MAP_LOOKUP_ELEM, hash, &first, &value, 0) == -ENOENT,
+          "an empty hash has no key");
+    check(elem(BPF_MAP_UPDATE_ELEM, hash, &first, &value, MAP_EXIST) == -ENOENT,
+          "refuse to change a key the hash has not");
+    check(elem(BPF_MAP_UPDATE_ELEM, hash, &first, &value, MAP_NOEXIST) == 0, "add a key");
+    check(elem(BPF_MAP_UPDATE_ELEM, hash, &first, &value, MAP_NOEXIST) == -EEXIST,
+          "refuse to add a key twice");
+    value = 6;
+    check(elem(BPF_MAP_UPDATE_ELEM, hash, &second, &value, 0) == 0, "add a second key");
+    check(elem(BPF_MAP_UPDATE_ELEM, hash, &third, &value, 0) == -E2BIG,
+          "refuse a key past the hash's room");
+    value = 0;
+    check(elem(BPF_MAP_LOOKUP_ELEM, hash, &first, &value, 0) == 0 && value == 5,
+          "read the first key's value");
+    check(elem(BPF_MAP_DELETE_ELEM, hash, &first, NULL, 0) == 0, "delete a key");
+    check(elem(BPF_MAP_DELETE_ELEM, hash, &first, NULL, 0) == -ENOENT,
+          "a second delete finds none");
+    check(elem(BPF_MAP_LOOKUP_ELEM, hash, &second, &value, 0) == 0 && value == 6,
+          "the other key keeps its value");
+    check(elem(BPF_MAP_UPDATE_ELEM, hash, &third, &value, MAP_NOEXIST) == 0,
+          "add a key in the room a delete made");
+    close(hash);
+}
+
+/** An array keeps its values, a hash its keys, and a trie answers with its
+ * longest prefix. */
 static void check_maps(void)
 {
     uint32_t index = 1;
     uint64_t value = 7;
     int array, trie;
 
-    check(map_make(1, 4, 2, 0) == -EINVAL, "refuse a map of another type");
+    check(map_make(3, 4, 2, 0) == -EINVAL, "refuse a map of another type");
     check(map_make(MAP_ARRAY, 8, 2, 0) == -EINVAL, "refuse an array with a long key");
     check(map_make(MAP_LPM, 8, 2, 0) == -EINVAL, "refuse a trie without its flag");
     array = map_make(MAP_ARRAY, 4, 2, 0);
@@ -443,7 +490,10 @@ static void check_maps(void)
     index = 2;
     check(elem(BPF_MAP_LOOKUP_ELEM, array, &index, &value, 0) == -ENOENT, "look past an array");
     check(elem(BPF_MAP_UPDATE_ELEM, array, &index, &value, 0) == -E2BIG, "write past an array");
+    check(elem(BPF_MAP_DELETE_ELEM, array, &index, NULL, 0) == -EINVAL,
+          "an array's entries cannot be deleted");
     close(array);
+    check_hash();
 
     trie = map_make(MAP_LPM, 8, 6, MAP_NO_PREALLOC);
     check(trie >= 0, "make a trie");
@@ -649,6 +699,148 @@ static void check_packets(int group)
     close(got);
 }
 
+/**
+ * Load a socket's filter as NetworkManager's n-acd loads its own: keep the
+ * UDP header and two bytes of a datagram whose first word of payload, read
+ * by BPF_LD_ABS, is a key of `hash`, and drop the rest.
+ */
+static int load_sock_filter(int hash)
+{
+    const struct insn p[] = {
+        I(MOV64X, 6, 1, 0, 0),  I(LDXW, 0, 6, 0, 0),    I(JGEK, 0, 0, 2, 12),
+        I(MOV64K, 0, 0, 0, 0),  I(EXIT, 0, 0, 0, 0),    I(LDABSW, 0, 0, 0, 8),
+        I(STXW, 10, 0, -4, 0),  I(MOV64X, 2, 10, 0, 0), I(ADD64K, 2, 0, 0, -4),
+        I(LDDW, 1, 1, 0, hash), I(0, 0, 0, 0, 0),       I(CALL, 0, 0, 0, 1),
+        I(JNEK, 0, 0, 2, 0),    I(MOV64K, 0, 0, 0, 0),  I(EXIT, 0, 0, 0, 0),
+        I(MOV64K, 0, 0, 0, 10), I(EXIT, 0, 0, 0, 0),
+    };
+
+    return load_as(TYPE_SOCKET_FILTER, p, sizeof(p) / sizeof(p[0]), NULL, 0);
+}
+
+/** Send `word`, in network order, and three bytes more by UDP to `port` of
+ * 127.0.0.1. */
+static void send_word(uint16_t port, uint32_t word)
+{
+    struct sockaddr_in a;
+    char data[8] = "....pad";
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+    word = htonl(word);
+    memcpy(data, &word, 4);
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x7f000001);
+    a.sin_port = port;
+    check(fd >= 0 && sendto(fd, data, 7, 0, (struct sockaddr *)&a, sizeof(a)) == 7,
+          "send to the filtered socket");
+    close(fd);
+}
+
+/** Receive the next datagram that passed the filter of `fd`: its length,
+ * with its first byte in `*first`. */
+static long next_datagram(int fd, unsigned char *first)
+{
+    unsigned char buf[16];
+    long got = recv(fd, buf, sizeof(buf), 0);
+
+    check(got > 0, "receive past the filter");
+    *first = buf[0];
+    return got;
+}
+
+/** Attach a filter of the descriptor `prog` to `fd`. Return 0 or the
+ * negative errno. */
+static int attach_filter(int fd, int prog, socklen_t len)
+{
+    return setsockopt(fd, SOL_SOCKET, OPT_ATTACH_BPF, &prog, len) == 0 ? 0 : -errno;
+}
+
+/** The checker refuses BPF_LD_ABS but in a socket's filter with the context
+ * in R6, and a register it clobbered. */
+static void check_filter_refusals(void)
+{
+    const struct insn in_group[] = {I(MOV64X, 6, 1, 0, 0), I(LDABSW, 0, 0, 0, 0),
+                                    I(MOV64K, 0, 0, 0, 1), I(EXIT, 0, 0, 0, 0)};
+    const struct insn no_ctx[] = {I(LDABSW, 0, 0, 0, 0), I(MOV64K, 0, 0, 0, 1),
+                                  I(EXIT, 0, 0, 0, 0)};
+    const struct insn clobbered[] = {I(MOV64X, 6, 1, 0, 0), I(LDABSW, 0, 0, 0, 0),
+                                     I(MOV64X, 0, 1, 0, 0), I(EXIT, 0, 0, 0, 0)};
+
+    check(load_as(TYPE_CGROUP_SKB, in_group, 4, NULL, 0) == -EINVAL,
+          "refuse BPF_LD_ABS in a group's program");
+    check(load_as(TYPE_SOCKET_FILTER, no_ctx, 3, NULL, 0) == -EINVAL,
+          "refuse BPF_LD_ABS without the context in R6");
+    check(load_as(TYPE_SOCKET_FILTER, clobbered, 4, NULL, 0) == -EACCES,
+          "refuse R1 after BPF_LD_ABS");
+}
+
+/** A socket's filter keeps the bytes its program answers of a datagram
+ * whose key is in its hash, drops the others, follows the hash's changes,
+ * outlives its descriptor and goes with SO_DETACH_BPF. */
+static void check_filters(void)
+{
+    uint32_t a = 0x0a000001, b = 0x0b000001;
+    uint64_t one = 1;
+    int hash = map_make(MAP_HASH, 4, 8, 0), prog, deny = load_deny(), fd;
+    struct sockaddr_in at;
+    socklen_t len = sizeof(at);
+    unsigned char first;
+    char insns[64];
+
+    check_filter_refusals();
+    check(hash >= 0 && deny >= 0, "make the filter's hash");
+    check(elem(BPF_MAP_UPDATE_ELEM, hash, &a, &one, 0) == 0 &&
+              elem(BPF_MAP_UPDATE_ELEM, hash, &b, &one, 0) == 0,
+          "fill the hash");
+    prog = load_sock_filter(hash);
+    check(prog >= 0, "load n-acd's kind of filter");
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&at, 0, sizeof(at));
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(0x7f000001);
+    check(fd >= 0 && bind(fd, (struct sockaddr *)&at, len) == 0 &&
+              getsockname(fd, (struct sockaddr *)&at, &len) == 0,
+          "bind the filtered socket");
+    check(attach_filter(fd, hash, sizeof(int)) == -EINVAL &&
+              attach_filter(fd, deny, sizeof(int)) == -EINVAL &&
+              attach_filter(fd, -1, sizeof(int)) == -EBADF && attach_filter(fd, prog, 2) == -EINVAL,
+          "refuse a map, a group's program, no descriptor and a short option");
+    check(attach_filter(fd, prog, sizeof(int)) == 0, "attach the filter");
+    send_word(at.sin_port, a);
+    check(next_datagram(fd, &first) == 2 && first == 0x0a, "keep two bytes of a key's datagram");
+    send_word(at.sin_port, 0x0c000001);
+    send_word(at.sin_port, b);
+    check(next_datagram(fd, &first) == 2 && first == 0x0b, "drop a datagram of no key");
+    len = sizeof(insns);
+    check(getsockopt(fd, SOL_SOCKET, OPT_GET_FILTER, insns, &len) != 0 && errno == EACCES,
+          "an eBPF filter has no classic program to give");
+    check(elem(BPF_MAP_DELETE_ELEM, hash, &b, NULL, 0) == 0, "take a key out");
+    close(prog);
+    send_word(at.sin_port, b);
+    send_word(at.sin_port, a);
+    check(next_datagram(fd, &first) == 2 && first == 0x0a,
+          "the filter follows its hash after its descriptor closed");
+    check(setsockopt(fd, SOL_SOCKET, OPT_DETACH_BPF, &one, sizeof(int)) == 0, "detach the filter");
+    send_word(at.sin_port, 0x0c000001);
+    check(next_datagram(fd, &first) == 7 && first == 0x0c, "a detached socket takes all");
+    close(fd);
+    close(deny);
+    close(hash);
+}
+
+/** The maps, the packet programs of the group `ctr` and a socket's filter,
+ * each part ended by its line. */
+static void check_data(int ctr)
+{
+    check_maps();
+    dprintf(1, "devbpf: maps passed\n");
+    check_packets(ctr);
+    dprintf(1, "devbpf: packets passed\n");
+    check_filters();
+    dprintf(1, "devbpf: filters passed\n");
+}
+
 /** Check that a child without privilege gets EPERM on load and query. */
 static void check_unprivileged(int group)
 {
@@ -739,10 +931,7 @@ int main(int argc, char **argv)
     sub = group_fd(SUB);
     check(query(ctr, 0, NULL, &flags) == 0 && flags == 0, "an empty group has no programs");
     check_unprivileged(ctr);
-    check_maps();
-    dprintf(1, "devbpf: maps passed\n");
-    check_packets(ctr);
-    dprintf(1, "devbpf: packets passed\n");
+    check_data(ctr);
 
     /* runc's probe for replacement: a replace descriptor of -1 is EBADF. */
     deny = load_deny();

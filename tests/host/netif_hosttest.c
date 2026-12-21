@@ -214,6 +214,14 @@ int raw_echo_port(struct socket *s)
     return -1;
 }
 
+/** No row attaches an eBPF filter. */
+int devbpf_sock_filter(int fd, struct sock_fprog_k **out)
+{
+    (void)fd;
+    (void)out;
+    return -EBADF;
+}
+
 /** No row binds an ICMP datagram socket. */
 int raw_echo_bind(struct socket *s, uint16_t id)
 {

@@ -1,9 +1,9 @@
-.Dd December 16, 2026
+.Dd December 21, 2026
 .Dt BPF 2
 .Os
 .Sh NAME
 .Nm bpf
-.Nd load and attach the device and packet programs of a cgroup
+.Nd load and attach the device and packet programs of a cgroup and the filters of sockets
 .Sh SYNOPSIS
 .In linux/bpf.h
 .In sys/syscall.h
@@ -36,6 +36,13 @@ A refused send fails with
 except that TCP drops the segment and sends it again later, and a refused
 arrival is dropped.
 .Pp
+Programs of the type
+.Dv BPF_PROG_TYPE_SOCKET_FILTER
+filter what a socket is given once
+.Xr setsockopt 2 Ns 's
+.Dv SO_ATTACH_BPF
+attaches one to it.
+.Pp
 .Fa attr
 points at
 .Fa size
@@ -50,7 +57,8 @@ to load a program or make a map,
 .Dv CAP_NET_ADMIN
 or
 .Dv CAP_SYS_ADMIN
-to load, attach, detach and query, and
+to load a program other than a socket's filter, to attach, detach and
+query, and
 .Dv CAP_SYS_ADMIN
 to open a program by its id or list the ids, each held in the first user
 namespace.
@@ -60,13 +68,18 @@ makes a map, which programs and processes share, and returns a new
 close-on-exec descriptor of it.
 Its type is
 .Dv BPF_MAP_TYPE_ARRAY ,
-with a key of 4 bytes, the index, and values that start as 0, or
+with a key of 4 bytes, the index, and values that start as 0;
+.Dv BPF_MAP_TYPE_HASH ,
+with a key of 1 to 260 bytes, made with no flag or
+.Dv BPF_F_NO_PREALLOC ,
+which holds up to its number of entries; or
 .Dv BPF_MAP_TYPE_LPM_TRIE ,
 made with the flag
 .Dv BPF_F_NO_PREALLOC ,
 whose key is the length of a prefix in bits and then up to 256 bytes of
 address.
-A value has at most 64 KiB and an array at most 4 MiB.
+A value has at most 64 KiB, and an array, or a hash's keys and values,
+at most 4 MiB.
 .It Dv BPF_MAP_LOOKUP_ELEM
 copies the value of a key from the map, a trie's that of the longest
 prefix the key begins with.
@@ -77,6 +90,8 @@ gives a key its value, with the flag
 for a key the map has not, or
 .Dv BPF_EXIST
 for one it has.
+.It Dv BPF_MAP_DELETE_ELEM
+takes a key and its value out of a hash.
 .It Dv BPF_PROG_LOAD
 checks the program and returns a new close-on-exec descriptor of it.
 The license may be any string and the name up to 15 letters, digits,
@@ -157,6 +172,21 @@ with
 The IP header it sees holds the version, the length, the protocol and the
 addresses, and 0 in its other fields.
 .Pp
+A socket's filter runs on the same fields of what the socket would queue,
+as Linux gives it: the frame from its network header for a packet socket
+of
+.Dv SOCK_DGRAM
+and from its link header for one of
+.Dv SOCK_RAW ,
+the UDP header and its payload for a UDP socket, and so on.
+It may also load 1, 2 or 4 of those bytes at a constant offset into R0,
+in host order, with
+.Dv BPF_LD_ABS
+while R6 holds the context, which leaves R1 to R5 unset; a load past the
+end makes the program answer 0.
+Its answer is how many bytes of the datagram the socket keeps, 0 to drop
+it.
+.Pp
 The checker accepts loads of these fields through the context pointer the
 program starts with in R1, loads and stores of the 512 bytes of stack
 below R10 and of a map's value, an atomic addition to such a value,
@@ -168,10 +198,11 @@ It refuses a program that reaches an instruction by no path, jumps back
 or out of the program, reads a register or a word of the stack no path
 has set, moves a pointer by other than a constant or out of what it
 points to, stores, compares or returns one, uses a lookup's answer before
-comparing it with 0, or may return other than 0 or 1.
+comparing it with 0, or but in a socket's filter may return other than 0
+or 1.
 .Pp
-A program lives while a descriptor or a group holds it, and a map while a
-descriptor or a program does.
+A program lives while a descriptor, a group or a socket holds it, and a
+map while a descriptor or a program does.
 A group below inherits the programs of the groups above as the effective
 list gives them, and neither
 .Xr execve 2
@@ -190,10 +221,13 @@ is set.
 .It Bq Er E2BIG
 The attribute or the information is longer than a page or not zero past
 what the kernel knows, the program has more than 4096 instructions, the
-group holds 64 programs, a map would pass its limit, or an update's index
-is past an array's end.
+group holds 64 programs, a map would pass its limit, an update's index
+is past an array's end, or a hash is full.
 .It Bq Er EACCES
 The checker refused a register, context, stack or map access.
+.It Bq Er EOPNOTSUPP
+.Dv BPF_MAP_DELETE_ELEM
+was given a trie, from which Rach2 deletes nothing.
 .It Bq Er EBADF
 A descriptor is not open, or the target is not a directory of the cgroup2
 file system.
@@ -210,7 +244,9 @@ An address points outside the caller's memory.
 .It Bq Er EINVAL
 The command, program type, map type or size, attach type or a flag is not one the call
 takes, a field that must be zero is not, the checker refused an
-instruction, a descriptor names something other than a program or a map, the
+instruction, a descriptor names something other than a program or a map,
+.Dv BPF_MAP_DELETE_ELEM
+was given an array, the
 program is attached to the group already, or
 .Dv BPF_PROG_DETACH
 with
@@ -235,6 +271,7 @@ other flags.
 .Sh SEE ALSO
 .Xr mknod 2 ,
 .Xr open 2 ,
+.Xr setsockopt 2 ,
 .Xr cgroup2 5
 .Sh STANDARDS
 Linux.
