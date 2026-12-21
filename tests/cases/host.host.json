@@ -1311,6 +1311,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "power_supply",
+          "checks": "tests/host/power_supply_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "printk",
           "checks": "tests/host/printk_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
