@@ -297,9 +297,13 @@ class Trial:
                 continue
             self.idle()
             if dimmed != result.stdout.strip():
-                self.ask("if test -w /sys/class/backlight/intel_backlight/brightness; then "
-                         "(mixer vol 1 || /data/nixos/mixer vol 1) && "
-                         "echo 1 > /sys/class/backlight/intel_backlight/brightness; fi")
+                warning = self.ask("if test -w /sys/class/backlight/intel_backlight/brightness; then "
+                                   "(mixer vol 1 || /data/nixos/mixer vol 1) >/dev/null 2>&1 || "
+                                   "echo 'volume could not be set'; "
+                                   "echo 1 > /sys/class/backlight/intel_backlight/brightness || "
+                                   "echo 'backlight could not be set'; fi")
+                if warning:
+                    print(warning, flush=True)
                 dimmed = result.stdout.strip()
             status = self.ask("rach2-generation status")
             running = self.ask("readlink -f /run/current-system")
