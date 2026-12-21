@@ -2240,6 +2240,7 @@ static void refuse_unmounted_root(void)
         return;
     }
 
+    klog_quiet_end("no root");
     set_fore_color(light_red);
     klog(KLOG_WARN, "boot", "refused: no file system mounted");
     set_fore_color(light_grey);
@@ -2342,8 +2343,11 @@ void panic_init_died(void)
  * whose boot line named a level; a recovery boot checking file systems
  * (`rach2.fsck`), which has minutes of work to show and would otherwise look
  * like a machine that had stopped; and one whose root is mounted read-only,
- * whose owner needs to know before working on it. The screen is not cleared,
- * so the login prompt appears under the boot log a person has just read.
+ * whose owner needs to know before working on it, and which so ends a quiet
+ * boot (`klog_quiet_end`). The screen is not cleared, so the login prompt
+ * appears under the boot log a person has just read. A quiet boot's screen
+ * goes on showing the progress bar alone, init's output kept in the
+ * console's history.
  *
  * Process numbering restarts at 1 (`proc_reclaim_boot_pids`) only once this
  * boot is certainly starting init, so that the rescue and init-less boots
@@ -2364,10 +2368,12 @@ static void boot_init_process(void)
         int rc = vfs_resolve(0, init_path, 0, &ref, 0, 0);
 
         if (rc == -ENOENT) {
+            klog_quiet_end("no /sbin/init");
             klog(KLOG_WARN, "boot", "no /sbin/init in the root; falling back to the debug shell");
             return;
         }
         if (rc != 0) {
+            klog_quiet_end("/sbin/init cannot be read");
             set_fore_color(light_red);
             klog(KLOG_ERR, "boot", "refused: /sbin/init cannot be read (%d)", rc);
             set_fore_color(light_grey);
@@ -2385,6 +2391,9 @@ static void boot_init_process(void)
         int root_read_only = root != NULL && (root->flags & VFS_MS_RDONLY) != 0;
 
         klog_boot_progress_end();
+        if (root_read_only) {
+            klog_quiet_end("the root is read-only");
+        }
         if (!klog_screen_level_was_asked_for() && !kcmdline_has("rach2.fsck") && !root_read_only) {
             klog_set_screen_level(KLOG_CRIT);
         }
@@ -3784,6 +3793,7 @@ static void fall_back_from_image(void)
     if (!root_image_failed || kcmdline_has("rach2.rescue") || kcmdline_has("init=rescue")) {
         return;
     }
+    klog_quiet_end("the root image did not come up");
     set_fore_color(light_red);
     klog(KLOG_WARN, "boot",
          "refused: the root image did not come up; restarting into the "
@@ -4798,14 +4808,32 @@ static void publish_disks(void)
 }
 
 /**
+ * Whether the boot is a quiet one, whose screen shows the progress bar alone
+ * until a desktop takes it (klog.c): a root image's, which a desktop's login
+ * window follows, whose line asks for none of the log on the screen
+ * (`rach2.loglevel=N`, printk's `ignore_loglevel`), the console with no
+ * desktop (`rach2.desktop=console`, which the image's desktop units read as
+ * this does, anywhere on the line), a rescue, a check of the file systems
+ * (`rach2.fsck`) or the diagnostic report (`rach2.diag`). Each of those
+ * shows the screen as before.
+ */
+static int boot_is_quiet(void)
+{
+    return kcmdline_count("rach2.rootimage") > 0 && !klog_screen_level_was_asked_for() &&
+           !klog_ignore_loglevel() && !kcmdline_has("rach2.desktop=console") &&
+           !kcmdline_has("rach2.rescue") && !kcmdline_has("init=rescue") &&
+           !kcmdline_has("rach2.fsck") && !kcmdline_has("rach2.diag");
+}
+
+/**
  * Take the boot record's command line `cmdline` into the kernel's buffer
  * (`kcmdline_capture`), and log a line too long to keep whole: the bytes
  * kept, and the bytes the record has, "or more" when the record cut the
  * loader's line at its own limit too, after the screen's level from
- * `rach2.loglevel=` and printk's parameters (`printk_params_early`), which
- * that record and those after it follow. Then read
- * `netpoll.carrier_timeout=` (`netconsole_read_params`), as Linux's
- * `parse_args` reads its parameters once the line is in place
+ * `rach2.loglevel=` and printk's parameters (`printk_params_early`), and the
+ * quiet boot's start (`boot_is_quiet`), which that record and those after it
+ * follow. Then read `netpoll.carrier_timeout=` (`netconsole_read_params`), as
+ * Linux's `parse_args` reads its parameters once the line is in place
  * (init/main.c:912-915).
  */
 static void capture_cmdline(const char *cmdline)
@@ -4819,6 +4847,9 @@ static void capture_cmdline(const char *cmdline)
         klog_set_screen_level_from_cmdline(level[0] - '0');
     }
     printk_params_early();
+    if (boot_is_quiet()) {
+        klog_quiet_begin();
+    }
     if (cut) {
         given = (unsigned int)k_strlen(cmdline);
         klog(KLOG_WARN, "boot", "command line cut: kept %u of %u%s bytes, at its last whole option",

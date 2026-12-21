@@ -1607,6 +1607,7 @@ void tty_console_poll(void)
     uint64_t now = tick_count();
 
     blank_tick();
+    klog_quiet_tick();
     if (!serial_rx_irq_on() || (serial_rx_line_high() && now >= read_at)) {
         read_at = now + CONSOLE_BACKUP_TICKS;
         serial_rx_service(TTY_PUMP_BUDGET);

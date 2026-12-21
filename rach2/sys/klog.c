@@ -619,6 +619,37 @@ static unsigned int progress_drawn = PROGRESS_REDRAW;
 /* Whether the line was drawn at all, which `klog_boot_progress_end` asks. */
 static int progress_shown;
 
+/*
+ * The quiet boot.
+ *
+ * A root image's ordinary boot holds the screen (`klog_quiet_begin`, which
+ * kernel.c calls when the boot line asks for no log, console, rescue, check
+ * or report), so that the progress bar is all it shows until a desktop's
+ * compositor takes it. The warnings and errors the screen would show, and
+ * every program's output to the console, init's and systemd's among them,
+ * go on into the console's history as into the ring, the serial port and
+ * netconsole, without being drawn (`textcon_hold_screen`). The screen shows
+ * that history once, from its last screen on, and follows the output again
+ * (`klog_quiet_end`) at the first of these: a DRM master taking the screen,
+ * which then has the history for when it returns; Esc on the machine's own
+ * keyboard; a critical record; QUIET_STALL_MS with no record, no step of
+ * long work and no byte to the console, as a boot that hangs, a login window
+ * that never starts or init's report of a fault before its restart leaves
+ * it; a restart or a stop that a program asks for; and the kernel's own end
+ * of a boot that fails. A panic shows it too, and then draws its report.
+ */
+#define QUIET_STALL_MS 10000u
+
+/* Whether the screen is held for the quiet boot. */
+static volatile int quiet_on;
+
+/* Why the next tick is to end the quiet boot (`klog_quiet_ask`), or NULL. */
+static const char *volatile quiet_asked;
+
+/* The low half of `kernel_ticks` at the last record, step or console byte
+ * of the quiet boot. */
+static volatile uint32_t quiet_seen;
+
 /* ---- destination 2: the screen ---- */
 
 /**
@@ -661,13 +692,19 @@ static void progress_draw(unsigned int cells)
 {
     unsigned int row = textcon_rows / 2u;
     unsigned int col, i;
+    uint8_t attr;
 
     if (textcon_cols < PROGRESS_CELLS) {
         return;
     }
     col = (textcon_cols - PROGRESS_CELLS) / 2u;
     for (i = 0; i < PROGRESS_CELLS; i++) {
-        textcon_write_cell(col + i, row, (char)0xc4, (uint8_t)(i < cells ? light_grey : dark_grey));
+        attr = (uint8_t)(i < cells ? light_grey : dark_grey);
+        if (quiet_on) {
+            textcon_draw_held(col + i, row, (char)0xc4, attr);
+        } else {
+            textcon_write_cell(col + i, row, (char)0xc4, attr);
+        }
     }
     progress_drawn = cells;
     progress_shown = 1;
@@ -692,6 +729,12 @@ static void dest_screen(const struct klog_record *r)
     unsigned int cells = 0;
     int counted;
 
+    if (quiet_on) {
+        quiet_seen = (uint32_t)kernel_ticks;
+        if (r->level <= KLOG_CRIT) {
+            quiet_asked = "a critical record";
+        }
+    }
     if (screen_stopped ||
         (!screen_all_levels && (r->level > screen_level || r->level > KLOG_INFO))) {
         return;
@@ -1735,6 +1778,7 @@ void klog_boot_progress_tick(void)
     unsigned int cells;
     uint32_t flags;
 
+    quiet_seen = (uint32_t)kernel_ticks;
     if (!progress_active() || !progress_shown || ++ticks % 1024u != 0u ||
         progress_records + 20u >= PROGRESS_RECORDS) {
         return;
@@ -1762,6 +1806,83 @@ void klog_boot_progress_end(void)
     flags = console_lock();
     progress_draw(PROGRESS_CELLS);
     console_unlock(flags);
+}
+
+void klog_quiet_begin(void)
+{
+    uint32_t flags = console_lock();
+
+    quiet_seen = (uint32_t)kernel_ticks;
+    quiet_on = 1;
+    textcon_hold_screen();
+    progress_drawn = PROGRESS_REDRAW;
+    console_unlock(flags);
+}
+
+int klog_quiet(void)
+{
+    return quiet_on;
+}
+
+/**
+ * Show a held screen and log `why`, and end the progress line, which the
+ * history does not hold, so that a boot shown before init shows its records
+ * as lines from then on. Wait for the console's lock unless `try_only`, when
+ * a lock another processor holds leaves the screen held for the next tick to
+ * try again.
+ */
+static void quiet_show(const char *why, int try_only)
+{
+    uint32_t flags;
+
+    if (!quiet_on) {
+        return;
+    }
+    if (!try_only) {
+        flags = console_lock();
+    } else if (!console_lock_bounded(&flags, 0u)) {
+        return;
+    }
+    if (!quiet_on) {
+        console_unlock(flags);
+        return;
+    }
+    quiet_on = 0;
+    quiet_asked = NULL;
+    progress_on = 0;
+    textcon_show();
+    console_unlock(flags);
+    klog(KLOG_INFO, "console", "quiet boot: ended: %s", why);
+}
+
+void klog_quiet_end(const char *why)
+{
+    quiet_show(why, 0);
+}
+
+void klog_quiet_ask(const char *why)
+{
+    if (quiet_on) {
+        quiet_asked = why;
+    }
+}
+
+void klog_quiet_tick(void)
+{
+    if (!quiet_on) {
+        return;
+    }
+    if (quiet_asked != NULL) {
+        quiet_show(quiet_asked, 1);
+    } else if ((uint32_t)kernel_ticks - quiet_seen >= MS_TO_TICKS(QUIET_STALL_MS)) {
+        quiet_show("no output for 10 seconds", 1);
+    }
+}
+
+void klog_quiet_panic(void)
+{
+    quiet_on = 0;
+    textcon_show();
 }
 
 void klog_set_screen_level_from_cmdline(int level)
@@ -1817,6 +1938,7 @@ void console_putc(char c)
 {
     int took = console_byte_begin();
 
+    quiet_seen = (uint32_t)kernel_ticks;
     progress_drawn = PROGRESS_REDRAW;
     screen_line_open = c != '\n';
     serial_line_open = c != '\n';
@@ -1840,6 +1962,7 @@ void console_putc_raw(char c)
 {
     int took = console_byte_begin();
 
+    quiet_seen = (uint32_t)kernel_ticks;
     progress_drawn = PROGRESS_REDRAW;
     screen_line_open = c != '\n';
     serial_line_open = c != '\n';

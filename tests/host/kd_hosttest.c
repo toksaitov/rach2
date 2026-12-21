@@ -156,6 +156,12 @@ void tty_console_hold(void)
     holds++;
 }
 
+/** The quiet boot, which no row has. */
+void klog_quiet_ask(const char *why)
+{
+    (void)why;
+}
+
 void tty_flush_input(struct tty *t)
 {
     CHECK(t == &console_tty, "the console's input is flushed");

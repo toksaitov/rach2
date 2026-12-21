@@ -259,14 +259,14 @@ int tty_is_background(struct tty *t, int sid, int pgid, uint64_t serial);
 int tty_job_check(struct tty *t, int signo);
 
 /**
- * Run the screen's blanking countdown (`blank_tick`) and service the
- * console's serial port, from the boot processor's timer tick with
- * interrupts off; the port's interrupt services the port alone. Servicing
- * it moves the UART's bytes to the ring, at every tick while the receive
- * interrupt is off and every fifth of a second while it is on, then, while
- * a session owns the console, drains at most 64 bytes of the ring into the
- * discipline with their echo held for later, and wakes a reader or poller
- * waiting on the console.
+ * Run the screen's blanking countdown (`blank_tick`) and the quiet boot's
+ * (`klog_quiet_tick`), and service the console's serial port, from the boot
+ * processor's timer tick with interrupts off; the port's interrupt services
+ * the port alone. Servicing it moves the UART's bytes to the ring, at every
+ * tick while the receive interrupt is off and every fifth of a second while
+ * it is on, then, while a session owns the console, drains at most 64 bytes
+ * of the ring into the discipline with their echo held for later, and wakes
+ * a reader or poller waiting on the console.
  */
 void tty_console_poll(void);
 

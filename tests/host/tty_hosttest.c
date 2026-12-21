@@ -651,6 +651,10 @@ void blank_init(void)
 void blank_tick(void)
 {}
 
+/** The quiet boot's, which `tty_console_poll` runs next. */
+void klog_quiet_tick(void)
+{}
+
 /** Reset the consumer, current and running, the producer, ready, and the
  * poller, and allocate the pair with both ends open in raw mode without
  * echo or signals. */

@@ -33,6 +33,13 @@
  * which draws what they select, and the economy is the same: a cell drawn is a
  * glyph's pixels stored to the display's memory.
  *
+ * A held screen (`textcon_hold_screen`) is a viewport that stays where it was
+ * while the live area moves on: output is kept in the history alone, the
+ * window at `_held_top` keeps what it was cleared to and the cells
+ * `textcon_draw_held` gives it, and the cursor is placed past its end, where
+ * it shows on no cell. `textcon_show` blits the live area once, as a return
+ * from the scrollback does.
+ *
  * The caller holds the console's lock around a byte's work here, with
  * interrupts off: k_putc does, and a keyboard's echo comes through k_putc
  * from its interrupt.
@@ -81,6 +88,10 @@ static bool _hw_started = false;
 /* Writers holding the cursor, and whether it moved while held. */
 static unsigned int _hold = 0;
 static bool _cursor_stale = false;
+
+/* Whether the screen is held, and the cell its window starts at. */
+static bool _held = false;
+static uint32_t _held_top = 0;
 
 /** The memory of cells the display takes its screen from: fbcon.c's on a
  * framebuffer, the adapter's otherwise. */
@@ -261,7 +272,9 @@ static void vga_text_update_cursor(void)
     uint32_t cursor_line = _live_top_line + y;
     uint16_t cursor_pos;
 
-    if (_follow_live) {
+    if (_held) {
+        cursor_pos = (uint16_t)(_held_top + VGA_TEXT_SCREEN_CELLS);
+    } else if (_follow_live) {
         cursor_pos = (uint16_t)(_hw_top + y * textcon_cols + x);
     } else if (cursor_line >= _viewport_top_line &&
                cursor_line < _viewport_top_line + textcon_rows) {
@@ -332,6 +345,9 @@ void textcon_sync(void)
     unsigned int col;
     uint16_t *cells;
 
+    if (_held) {
+        return;
+    }
     for (row = 0; row < textcon_rows; ++row) {
         line = _viewport_top_line + row;
         cells = vga_text_line_ptr(line);
@@ -408,7 +424,9 @@ void k_scroll_down(void)
 
     if (_follow_live) {
         _viewport_top_line = _live_top_line;
-        vga_text_scroll_hardware();
+        if (!_held) {
+            vga_text_scroll_hardware();
+        }
     } else if (_viewport_top_line != viewport_was) {
         textcon_sync();
     }
@@ -439,7 +457,7 @@ void textcon_write_cell(unsigned int col, unsigned int row, char c, uint8_t attr
     cell = vga_text_make_cell(c, attr);
     cells = vga_text_line_ptr(line);
     cells[col] = cell;
-    if (_follow_live) {
+    if (_follow_live && !_held) {
         if (!_hw_started) {
             vga_text_set_start(_hw_top);
         }
@@ -539,4 +557,45 @@ void textcon_blank(int blank)
 bool textcon_on_framebuffer(void)
 {
     return fbcon_active;
+}
+
+void textcon_hold_screen(void)
+{
+    uint16_t blank = vga_text_make_cell(VGA_TEXT_BLANK_CHAR, DEFAULT_FORECOLOR);
+    uint32_t i;
+
+    if (_held) {
+        return;
+    }
+    _held = true;
+    _held_top = _hw_top;
+    for (i = 0; i < VGA_TEXT_SCREEN_CELLS; i++) {
+        vga_text_store(_held_top + i, blank);
+    }
+    vga_text_set_start(_held_top);
+    vga_text_update_cursor();
+}
+
+void textcon_draw_held(unsigned int col, unsigned int row, char c, uint8_t attr)
+{
+    if (!_held || col >= textcon_cols || row >= textcon_rows) {
+        return;
+    }
+    vga_text_store(_held_top + row * textcon_cols + col, vga_text_make_cell(c, attr));
+}
+
+void textcon_show(void)
+{
+    if (!_held) {
+        return;
+    }
+    _held = false;
+    _viewport_top_line = _live_top_line;
+    _follow_live = true;
+    textcon_sync();
+}
+
+bool textcon_is_held(void)
+{
+    return _held;
 }

@@ -35,6 +35,7 @@
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
 #include "timer.h"
+#include "udelay.h"
 #include "vdso.h"
 #include "fs/fd.h"
 #include "fs/file.h"
@@ -380,6 +381,11 @@ int in_compat_syscall(void)
 
 #define REBOOT_CMD_CAD_OFF 0x00000000u
 
+/* How long a quiet boot's screen, shown when a program stops the machine,
+ * stays before it stops, so that init's report of the fault that made it
+ * restart can be read: nix-init writes it and restarts ten seconds later. */
+#define REBOOT_QUIET_SHOWN_US 5000000u
+
 /**
  * reboot(2): stop the machine. Its arguments are magic1, magic2 and command.
  *
@@ -388,6 +394,11 @@ int in_compat_syscall(void)
  * unknown command, and 0 for `RB_DISABLE_CAD`.
  *
  * The privilege check comes before the magics, as on Linux.
+ *
+ * A quiet boot's held screen (klog.h) is shown before the machine stops,
+ * and kept REBOOT_QUIET_SHOWN_US, since a program that stops the machine
+ * before a desktop took the screen is init or systemd after a fault, or a
+ * person who asked, and the last lines of the console say which.
  *
  * `RB_DISABLE_CAD` returning 0 is what makes the rest testable: every other
  * command that this call accepts stops the machine, so a test has no other way
@@ -414,6 +425,11 @@ long sys_reboot(isr_params_t *params)
         return -EINVAL;
     }
 
+    if ((cmd == REBOOT_CMD_RESTART || cmd == REBOOT_CMD_HALT || cmd == REBOOT_CMD_POWER_OFF) &&
+        klog_quiet()) {
+        klog_quiet_end("the machine is stopping");
+        k_udelay(REBOOT_QUIET_SHOWN_US);
+    }
     switch (cmd) {
     case REBOOT_CMD_RESTART:
         kernel_shutdown(POWER_RESTART);

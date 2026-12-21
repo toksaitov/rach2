@@ -9,6 +9,7 @@
 #include "input.h"
 #include "keymap.h"
 #include "kio.h"
+#include "klog.h"
 #include "lib/kdef.h"
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
@@ -31,7 +32,9 @@ extern volatile uint32_t fb_owner_pid;
 /* Entry 0 of a table this file allocated, as KDGKBENT reads it on Linux. */
 #define KD_ALLOCATED KM_K(KM_T_SPEC, 126)
 
-/* Linux's key codes of the keys that scroll the debug shell's screen. */
+/* Linux's key code of Esc, which ends a quiet boot (klog.h), and of the
+ * keys that scroll the debug shell's screen. */
+#define KEY_ESC      1
 #define KEY_HOME     102
 #define KEY_PAGEUP   104
 #define KEY_END      107
@@ -843,6 +846,9 @@ void kd_key_event(const void *device, unsigned int keycode, int value)
     int still_held = 0;
 
     (void)device;
+    if (keycode == KEY_ESC && value == KD_KEY_PRESS) {
+        klog_quiet_ask("Esc");
+    }
     flags = spin_lock_irqsave(&kd_lock);
     mode = kd_mode;
     if (keycode < KM_NR_KEYS && value == KD_KEY_PRESS && kd_holders[keycode] < 0xFFu) {

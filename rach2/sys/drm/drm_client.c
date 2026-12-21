@@ -1032,8 +1032,9 @@ static void con_settle(void)
 
 /** A master of `dev`, the console's device, took the screen: unblank the
  * console, as taking /fb does, so that the backlights light the master's
- * picture, then hand the screen, /fb and the keyboard over. Does not
- * sleep. */
+ * picture, then hand the screen, /fb and the keyboard over, and end a quiet
+ * boot, whose history the console, detached, then shows when it takes the
+ * screen back. Does not sleep. */
 static void con_hand_over(struct drm_device *dev)
 {
     uint32_t flags;
@@ -1047,6 +1048,7 @@ static void con_hand_over(struct drm_device *dev)
     fbcon_detach(0);
     fb_hold();
     console_unlock(flags);
+    klog_quiet_end("a DRM master took the screen");
     kd_hold();
     klog(KLOG_INFO, "console", "card%d: handed to a master, the keyboard off", dev->index);
 }

@@ -341,6 +341,19 @@ void textcon_write_cell(unsigned int col, unsigned int row, char c, uint8_t attr
     }
 }
 
+/** A held screen's cell, which no row draws: the quiet boot is kernel.c's. */
+void textcon_draw_held(unsigned int col, unsigned int row, char c, uint8_t attr)
+{
+    textcon_write_cell(col, row, c, attr);
+}
+
+/** The quiet boot's screen, which no row holds. */
+void textcon_hold_screen(void)
+{}
+
+void textcon_show(void)
+{}
+
 /** The cells of the drawn bar in colour `attr`. */
 static unsigned bar_cells(uint8_t attr)
 {

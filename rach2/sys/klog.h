@@ -269,6 +269,38 @@ void klog_boot_progress_tick(void);
  */
 void klog_boot_progress_end(void);
 
+/**
+ * Begin the quiet boot, as klog.c describes it: hold the screen, so that the
+ * progress bar is all it shows, while the records it would show and the
+ * programs' output to the console go on into the console's history. Once,
+ * from the kernel's boot, before any other processor runs.
+ */
+void klog_quiet_begin(void);
+
+/** Whether the quiet boot holds the screen. */
+int klog_quiet(void);
+
+/**
+ * End the quiet boot now: show the console's history from its last screen
+ * on, and follow the output again; log `why`, a literal. Process context,
+ * or the boot before init; it waits for the console's lock. Nothing when the
+ * screen is not held.
+ */
+void klog_quiet_end(const char *why);
+
+/** Have the next tick end the quiet boot for `why`, a literal. Any context;
+ * the keyboard's Esc and a critical record ask so. */
+void klog_quiet_ask(const char *why);
+
+/** End the quiet boot when it was asked to, or when it has seen no record,
+ * step or console byte for 10 seconds. From the boot processor's tick, with
+ * interrupts off. */
+void klog_quiet_tick(void);
+
+/** Show a held screen for a panic's report, without the console's lock and
+ * without a record; only the processor that panics calls it. */
+void klog_quiet_panic(void);
+
 /** As `klog_set_screen_level`, and record that a boot line asked for it. */
 void klog_set_screen_level_from_cmdline(int level);
 

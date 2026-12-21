@@ -217,7 +217,8 @@ void k_panic_note_address(uintptr_t address)
  * reports writes the console without its lock (`console_lock`), which the
  * code it interrupted may hold, or be between taking and marking as its
  * own, and unblanks it first (`console_panic_unblank`), since a blank
- * console draws nothing.
+ * console draws nothing, and shows a quiet boot's held screen
+ * (`klog_quiet_panic`), which draws nothing but the progress bar.
  *
  * The owner is claimed with its number in one compare-and-exchange, since an
  * NMI that no masking keeps out can panic the owner again between any two of
@@ -255,6 +256,7 @@ void k_panic_begin(void)
         others_stopped = 1;
     }
     console_panic_unblank();
+    klog_quiet_panic();
 }
 
 int k_panicking(void)

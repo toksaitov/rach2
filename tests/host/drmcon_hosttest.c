@@ -228,6 +228,12 @@ void kd_hold(void)
     kd_holds++;
 }
 
+/** The quiet boot, which no row has. */
+void klog_quiet_end(const char *why)
+{
+    (void)why;
+}
+
 /** Record the keyboard's release, and whether the screen came back first. */
 void kd_unhold(void)
 {

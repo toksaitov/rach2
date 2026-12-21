@@ -113,6 +113,23 @@ void textcon_blank(int blank);
 bool textcon_on_framebuffer(void);
 
 /**
+ * The held screen, for a boot that shows its progress bar alone (klog.c).
+ * `textcon_hold_screen` clears the screen and hides the cursor; from then on
+ * output goes on into the history and the live area, and an escape's answer
+ * is made as before, but none of it is drawn, as none is while the viewport
+ * is scrolled back, and the screen shows only the cells
+ * `textcon_draw_held` puts on it. `textcon_show` draws the live area once,
+ * with all that was written meanwhile, and the screen follows the output
+ * again. Each does nothing when the screen is already in that state. The
+ * caller holds the console's lock, but a panic, which shows a held screen
+ * without it.
+ */
+void textcon_hold_screen(void);
+void textcon_draw_held(unsigned int col, unsigned int row, char c, uint8_t attr);
+void textcon_show(void);
+bool textcon_is_held(void);
+
+/**
  * The scrollback: the lines that left the top of the screen, which these
  * move the viewport through, a screen at a time or to the oldest line, and
  * back to the live screen. `k_scrollback_is_active` says whether the

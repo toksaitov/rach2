@@ -138,6 +138,8 @@ struct kbd_repeat {
  * code below 128 as one byte, with 0x80 set on release, and a higher one as
  * three, 0x00 or 0x80 on release, then the code's high and low seven bits
  * with 0x80 set; a repeat is a press. In K_RAW and K_OFF it does nothing.
+ * In every mode a press of Esc also has the next tick end a quiet boot
+ * (`klog_quiet_ask`).
  *
  * Called in interrupt context or from the tick, with interrupts off; it does
  * not sleep.
