@@ -4718,10 +4718,14 @@ void shell_reset_input(void)
  * Accepts input both from the keyboard, whose keys the input layer puts in
  * cmd_buffer (`shell_input_char`), and from the serial port, which it polls
  * here so piped commands work; serial CR is folded to newline. Waits for an
- * interrupt between events. Does not return.
+ * interrupt only when no command or serial input is ready, testing both with
+ * interrupts off so that input arriving at the check wakes the wait. Does
+ * not return.
  */
 void shell_loop(void)
 {
+    uint32_t flags;
+
     shell_reset_input();
 
     kernel_shell_active = true;
@@ -4777,7 +4781,11 @@ void shell_loop(void)
             }
         }
 
-        idle_wait_irq_on();
+        flags = kirq_save();
+        if (!cmd_ready && !serial_data_available()) {
+            idle_wait_irq_off();
+        }
+        kirq_restore(flags);
     }
 }
 

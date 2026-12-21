@@ -84,3 +84,5 @@ The kernel debug shell is the supervisor of a boot with `rach2.rescue`, and of a
 * Lockups: `lockup soft|hard|hung SECONDS`, 1 to 3600, holds the shell's processor in the kernel with interrupts on or off, or has a kernel thread sleep in the state D, for the lockup detectors to report, and prints `lockup: done` when it ends ([the lockup detectors](sys/watchdog.Readme.md)).
 
 The shell's prompts and output go to the screen and COM1 through `console_putc`, `console_puts` and `console_printf`, and never to the log ring or the network: they are not diagnostics, and netconsole sends the log to its targets and broadcasts it to everyone on the segment.
+
+The shell dispatches a complete input line before waiting for another interrupt. It checks for a ready line and pending serial input with interrupts off before it halts, so an interrupt that arrives during the check wakes it.
