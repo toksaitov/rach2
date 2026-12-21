@@ -251,6 +251,10 @@ struct open_file {
     struct vfs_mount *access_mnt;
     void *access_node;
     int access; /* 0: none, 1: writer, 2: executable */
+    /* 1 when an executable reservation is a swap file's (`fd_ofd_access`
+     * with 3), whose blocks swap writes: it keeps writers out of the file,
+     * and a remount read-only out of `access_mnt`, as a writer does. */
+    int access_writes;
     /* The token of the type's `pin` for an O_PATH description on a type
      * that keeps a node only while it is open, which the last unref gives
      * to `unpin`; NULL for every other description. */
@@ -746,9 +750,12 @@ struct open_file *fd_ofd_new(void);
 int fd_ofd_opener_is_current(struct open_file *ofd);
 
 struct vfs_ref;
-/** Reserve `ref` for writing (1) or execution (2) in `ofd`, in place of
- * any reservation `ofd` held: 0, -EROFS for writing through a mount that
- * is read-only, or that a remount is making so (`readonly_pending`), or
+/** Reserve `ref` for writing (1), execution (2) or swap (3) in `ofd`, in
+ * place of any reservation `ofd` held. Swap's is an executable one that
+ * also counts as a writer of the mount (`access_writes`), as Linux's
+ * swapon opens its file for writing and refuses writers to it. 0, -EROFS
+ * for writing or swap through a mount that is read-only, or that a
+ * remount is making so (`readonly_pending`), or
  * -ETXTBSY for an opposite reservation on the same file, found from a
  * count of each file's reservations as Linux's i_writecount, which leaves
  * `ofd`'s own as it was. Needs no memory, since the description brought the
@@ -760,15 +767,16 @@ struct vfs_ref;
 int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access);
 
 /** Begin a remount of `mnt` read-only: -EBUSY while a description holds a
- * write reservation through it, one only a mapping holds among them, or
- * another such remount of it is under way; else 0, and new reservations
- * for writing through it are refused with EROFS (`readonly_pending`) until
- * `fd_mount_readonly_end`. A bind, and a base with `alone`, for a remount
- * of that mount's own flag (MS_BIND), count the descriptions opened
- * through it and refuse writers through it alone; a base without counts
- * those opened through it or any bind of it and refuses writers through
- * them all, as Linux counts a mount's writers or every mount of the
- * superblock's. Takes the lock of the descriptions; nothing here sleeps. */
+ * write or swap reservation through it, one only a mapping holds among
+ * them, or another such remount of it is under way; else 0, and new
+ * reservations for writing or swap through it are refused with EROFS
+ * (`readonly_pending`) until `fd_mount_readonly_end`. A bind, and a base
+ * with `alone`, for a remount of that mount's own flag (MS_BIND), count the
+ * descriptions opened through it and refuse writers through it alone; a
+ * base without counts those opened through it or any bind of it and
+ * refuses writers through them all, as Linux counts a mount's writers or
+ * every mount of the superblock's. Takes the lock of the descriptions;
+ * nothing here sleeps. */
 int fd_mount_readonly_begin(struct vfs_mount *mnt, int alone);
 
 /** End the refusal `fd_mount_readonly_begin` began on `mnt`, once its

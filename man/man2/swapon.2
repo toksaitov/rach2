@@ -1,4 +1,4 @@
-.Dd December 20, 2026
+.Dd December 21, 2026
 .Dt SWAPON 2
 .Os
 .Sh NAME
@@ -48,7 +48,11 @@ Swap reads and writes the file's sectors directly, through the map of its
 blocks taken when the area is added; a page whose blocks are not
 neighbours on the device is left unused.
 While the area is on, the file cannot be opened for writing, which answers
-.Er ETXTBSY .
+.Er ETXTBSY ,
+and its mount cannot be made read-only, which answers
+.Er EBUSY .
+A file on a read-only mount answers
+.Er EROFS .
 .Pp
 .Fa swapflags
 gives the area a priority with
@@ -302,7 +306,7 @@ found pages it could not take back after 64 passes.
 .It Er ETXTBSY
 The file is open for writing.
 .It Er EROFS
-The device refuses writes.
+The device refuses writes, or the file is on a read-only mount.
 .It Er ENODEV
 The device node names no device.
 .It Er ENOENT

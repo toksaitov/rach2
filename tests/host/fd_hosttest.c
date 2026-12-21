@@ -1452,6 +1452,62 @@ static void remount_writers(void)
 }
 
 /**
+ * A swap file's reservation (3) keeps writers out of its file, ETXTBSY, as
+ * an executable one does, and counts as a writer of its mount, as Linux's
+ * swapon holds its file open for writing: it is EROFS through a read-only
+ * bind and through a bind of a base that a remount is making read-only,
+ * and while it lives a remount read-only of its bind or its base is EBUSY,
+ * though the base's own flag alone may go read-only. Once it is dropped,
+ * and under an executable reservation of the same file, the base's remount
+ * begins.
+ */
+static void swap_reservations(void)
+{
+    struct vfs_mount base = {0}, bind = {0};
+    struct open_file *s = fd_ofd_new(), *n = fd_ofd_new();
+    struct vfs_ref ref;
+    int node;
+
+    check(s && n, "descriptions for the swap rows");
+    if (!s || !n) {
+        fd_ofd_unref(s);
+        fd_ofd_unref(n);
+        return;
+    }
+    bind.bind_of = &base;
+    ref.mnt = &bind;
+    ref.node = &node;
+    bind.flags = VFS_MS_RDONLY;
+    check(fd_ofd_access(s, &ref, 3) == -EROFS && s->access == 0 && !s->access_writes,
+          "a swap file through a read-only bind is refused");
+    bind.flags = 0;
+    check(fd_mount_readonly_begin(&base, 0) == 0, "the base's remount read-only begins");
+    check(fd_ofd_access(s, &ref, 3) == -EROFS && s->access == 0,
+          "and a swap file through a bind of it is refused while it runs");
+    fd_mount_readonly_end(&base);
+    check(fd_ofd_access(s, &ref, 3) == 0 && s->access == 2 && s->access_writes,
+          "and admitted after it ends");
+    check(fd_ofd_access(n, &ref, 1) == -ETXTBSY && n->access == 0,
+          "a writer of the swap file is refused");
+    check(fd_mount_readonly_begin(&bind, 0) == -EBUSY && !bind.readonly_pending,
+          "the bind's remount read-only is refused while swap is on");
+    check(fd_mount_readonly_begin(&base, 0) == -EBUSY && !base.readonly_pending,
+          "and so is the base's");
+    check(fd_mount_readonly_begin(&base, 1) == 0 && base.readonly_pending == 2,
+          "but the base's own flag alone goes read-only");
+    fd_mount_readonly_end(&base);
+    fd_ofd_access_drop(s);
+    check(s->access == 0 && !s->access_writes, "swapoff's drop clears the reservation");
+    check(fd_ofd_access(s, &ref, 2) == 0 && !s->access_writes &&
+              fd_mount_readonly_begin(&base, 0) == 0,
+          "and an executable reservation holds off no remount");
+    fd_mount_readonly_end(&base);
+    fd_ofd_unref(s);
+    fd_ofd_unref(n);
+    check(allocations == 0, "the swap rows free their descriptions");
+}
+
+/**
  * Copy a table with a slot another thread's open has reserved and one
  * descriptor that is open: the reservation is free in the copy, and the open
  * descriptor is there with the description it shares.
@@ -1687,6 +1743,7 @@ int main(void)
     table_chunks();
     description_last();
     remount_writers();
+    swap_reservations();
     status_flags_row();
     if (fd_table_init(&table) != 0 || (fd = fd_alloc(&table)) < 0) {
         return 1;

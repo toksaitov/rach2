@@ -341,6 +341,7 @@ static void access_drop_locked(struct open_file *ofd)
     if (ofd->access) {
         access_leave(ofd_rec_of(ofd), ofd->access_mnt, ofd->access_node, ofd->access);
         ofd->access = 0;
+        ofd->access_writes = 0;
     }
 }
 
@@ -356,25 +357,28 @@ int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
 {
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
     struct access_count *a = access_find(ref->mnt, ref->node);
+    int kind = access == 3 ? 2 : access, writes = access == 3;
     int rc = 0;
 
-    if (access == 1 &&
+    if (access != 2 &&
         (ref->mnt->readonly_pending || vfs_mount_base(ref->mnt)->readonly_pending == 1 ||
          vfs_mount_rdonly(ref->mnt))) {
         rc = -EROFS;
-    } else if (a && a->count[2 - access] > 0) {
+    } else if (a && a->count[2 - kind] > 0) {
         rc = -ETXTBSY;
-    } else if (a && ofd->access == access && ofd->access_node == ref->node &&
+    } else if (a && ofd->access == kind && ofd->access_writes == writes &&
+               ofd->access_node == ref->node &&
                vfs_mount_base(ofd->access_mnt) == vfs_mount_base(ref->mnt)) {
         ofd->access_mnt = ref->mnt;
     } else {
         access_drop_locked(ofd);
-        if (access_join(ofd_rec_of(ofd), ref->mnt, ref->node, access) != 0) {
+        if (access_join(ofd_rec_of(ofd), ref->mnt, ref->node, kind) != 0) {
             rc = -ENOMEM;
         } else {
             ofd->access_mnt = ref->mnt;
             ofd->access_node = ref->node;
-            ofd->access = access;
+            ofd->access = kind;
+            ofd->access_writes = writes;
         }
     }
     spin_unlock_irqrestore(&ofd_lock, flags);
@@ -390,7 +394,7 @@ int fd_mount_readonly_begin(struct vfs_mount *mnt, int alone)
     for (rec = ofds; rec && rc == 0; rec = rec->next) {
         struct open_file *f = &rec->ofd;
 
-        if (f->access == 1 &&
+        if ((f->access == 1 || f->access_writes) &&
             (mnt->bind_of || alone ? f->access_mnt == mnt : vfs_mount_base(f->access_mnt) == mnt)) {
             rc = -EBUSY;
         }
@@ -530,6 +534,7 @@ void fd_ofd_repoint(struct vfs_mount *mnt, const void *from, void *to)
                 access_leave(rec, mnt, from, rec->ofd.access);
                 if (access_join(rec, mnt, to, rec->ofd.access) != 0) {
                     rec->ofd.access = 0;
+                    rec->ofd.access_writes = 0;
                 }
             }
             rec->ofd.access_node = to;

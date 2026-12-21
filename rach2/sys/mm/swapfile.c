@@ -52,7 +52,8 @@ struct swap_file {
     struct block_device *view;
     int claim;
     /* A file: its mount, node and open, and the description that reserves
-     * it against writes, as an exec does (`fd_ofd_access`). */
+     * it against writes, as an exec does, and its mount against a remount
+     * read-only, as a writer does (`fd_ofd_access`). */
     struct vfs_mount *mnt;
     void *node;
     void *handle;
@@ -145,10 +146,14 @@ static int take_partition(struct swap_file *sf, const struct vfs_stat *st)
  * against writes, which then answer ETXTBSY as Linux answers them for a
  * swap file, and write out what its file system holds of it dirty, so that
  * no write-back of the file system lands on a slot after swap has written
- * it. The mount and the node stay held until the area goes. 0, -EINVAL on
- * a type with no map of its blocks, -ETXTBSY for a file open for writing,
- * or the open's or the sync's error; `ref` is the caller's to unlock and
- * release on an error, and is taken over on success.
+ * it. The reservation counts as a writer of the mount, so that the mount
+ * cannot be made read-only while swap writes the file's blocks, as Linux's
+ * swapon holds its file open for writing. The mount and the node stay held
+ * until the area goes. 0, -EINVAL on a type with no map of its blocks,
+ * -EROFS through a mount that is read-only or that a remount is making so,
+ * -ETXTBSY for a file open for writing, or the open's or the sync's error;
+ * `ref` is the caller's to unlock and release on an error, and is taken
+ * over on success.
  */
 static int take_file(struct swap_file *sf, struct vfs_ref *ref)
 {
@@ -164,7 +169,7 @@ static int take_file(struct swap_file *sf, struct vfs_ref *ref)
     if (!wres) {
         return -ENOMEM;
     }
-    rc = fd_ofd_access(wres, ref, 2);
+    rc = fd_ofd_access(wres, ref, 3 /* swap */);
     if (rc == 0) {
         rc = vfs_open_node(ref->mnt, ref->node, 2 /* O_RDWR */, &handle);
     }

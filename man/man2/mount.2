@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 21, 2026
 .Dt MOUNT 2
 .Os
 .Sh NAME
@@ -165,8 +165,10 @@ between them with
 .Er EINVAL
 and takes one of the other flags.
 A mount is not made read-only while a description is open on it for
-writing, one a shared mapping alone holds among them, or on ext2 while a
-file removed from it is open,
+writing, one a shared mapping alone holds among them, or a swap file is on
+through it
+.Pq Xr swapon 2 ,
+or on ext2 while a file removed from it is open,
 .Er EBUSY ,
 and an open for writing during the change is
 .Er EROFS ,
