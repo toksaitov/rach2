@@ -1122,11 +1122,13 @@ static uint32_t jobs_take(void)
  * the rest in runs of neighbouring slots, with the lock let go, since the
  * pool compresses and each request sleeps, then settle each, adding to
  * `drop` the frames whose cache reference is to be dropped (`settle`).
+ * Each run stays within the device's maximum request size so that a failure
+ * retries only that run, and progress is counted after each request.
  * Returns the writes that failed.
  */
 static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint32_t *drops)
 {
-    uint32_t i, run, span, flags, errors = 0, disk = 0;
+    uint32_t i, run, span, most, flags, errors = 0, disk = 0;
     int gap;
     struct job t;
 
@@ -1152,10 +1154,15 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
     }
     jobs_sort(writes, disk);
     for (i = 0; i < disk; i += run) {
+        most = block_max_sectors(swap_areas[SWAP_AREA_OF(writes[i].slot)].dev) /
+               (PAGE_SIZE / BLOCK_SECTOR_SIZE);
+        if (most > RUN_MOST) {
+            most = RUN_MOST;
+        }
         span = 1;
         for (run = 1; i + run < disk; run++) {
             gap = run_gap(&writes[i + run - 1], &writes[i + run]);
-            if (gap < 0 || span + (uint32_t)gap + 1u > RUN_MOST) {
+            if (gap < 0 || span + (uint32_t)gap + 1u > most) {
                 break;
             }
             span += (uint32_t)gap + 1u;
