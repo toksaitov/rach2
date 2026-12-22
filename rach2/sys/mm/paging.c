@@ -2364,6 +2364,36 @@ int paging_take_shmem(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     return take_file_entry(mm, va, phys, left, TAKE_MEMORY);
 }
 
+/** Put `now` in place of the entry `*e`, which held `old` when it was read,
+ * and give what it held last: by an exchange, since a store another
+ * processor makes meanwhile sets the dirty bit, which tells a written page
+ * from one of zeros. The caller holds the page-table lock. */
+static pte_t take_exchange(pte_t *e, pte_t old, pte_t now)
+{
+    while (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old, (uintptr_t)now) !=
+           (uintptr_t)old) {
+        old = *(volatile pte_t *)e;
+    }
+    return old;
+}
+
+/** Empty the entry of `mm` at `va` that `paging_swap_entry` gave the swap
+ * entry `swp` of `slot` in the place of a page of zeros, now that no
+ * processor holds the page's translation, unless a fault has read the page
+ * back meanwhile. The caller holds the big lock and the regions' lock. */
+static void take_emptied(struct mm *mm, uintptr_t va, pte_t swp, swap_slot_t slot)
+{
+    uint32_t lock = take_lock(mm);
+    pte_t *e = user_pte(mm->dir, va);
+
+    if (e && *e == swp) {
+        *e = 0;
+        swap_slot_unuse(slot);
+        mm_swap_add(mm->dir, -1);
+    }
+    mm_ptl_unlock(mm, lock);
+}
+
 int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
 {
     swap_slot_t slot = *(const swap_slot_t *)arg;
@@ -2372,8 +2402,8 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     const vma_t *r;
     uint32_t lock;
     pte_t *e;
-    pte_t old, now;
-    int rc = 0;
+    pte_t old;
+    int rc = 0, zero = 0;
 
     va &= ~(uintptr_t)(PAGE_SIZE - 1);
     if (!dir || mm->reaped) {
@@ -2404,22 +2434,12 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         rc = RMAP_KEEP;
     }
     if (rc == 0) {
-        /* An exchange: a store another processor makes meanwhile sets the
-         * dirty bit, which tells a written page from one of zeros. */
-        for (;;) {
-            now = PTE_IS_ZERO(old) ? 0 : swp;
-            if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old, (uintptr_t)now) ==
-                (uintptr_t)old) {
-                break;
-            }
-            old = *(volatile pte_t *)e;
+        old = take_exchange(e, old, swp);
+        zero = PTE_IS_ZERO(old);
+        mm_swap_add(dir, 1);
+        if (!zero) {
+            take_late(mm, old);
         }
-        if (now == 0) {
-            swap_slot_unuse(slot);
-        } else {
-            mm_swap_add(dir, 1);
-        }
-        take_late(mm, old);
         rmap_entry(dir, va, old, 0, RMAP_ANON);
         rss_count(dir, MM_RSS_ANON, -pte_resident(old));
     }
@@ -2427,11 +2447,14 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     if (rc != 0) {
         return rc;
     }
-    if ((old & PTE_P) && take_defer(dir, va, phys, left)) {
+    if ((old & PTE_P) && !zero && take_defer(dir, va, phys, left)) {
         return 0;
     }
     if (old & PTE_P) {
         take_flush(dir, va);
+    }
+    if (zero) {
+        take_emptied(mm, va, swp, slot);
     }
     *left = paging_unref_left(phys);
     return 0;

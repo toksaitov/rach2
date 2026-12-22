@@ -1152,7 +1152,10 @@ int paging_take_shmem(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
  * `rmap_unmap_as`: a page of private anonymous memory or a private copy,
  * of an unlocked region, not pinned, of a space no driver mirrors. A page
  * that a read brought in zeroed and nothing has stored into (PTE_ZEROFILL)
- * gets an empty entry, and its next access a zeroed page again. The slot
+ * gets an empty entry once it is flushed, at once and in no batch, and its
+ * next access a zeroed page again: a fault fills an empty entry without a
+ * wait, and a thread told of a store there would read the zeros through a
+ * translation left. Linux never takes its zero page. The slot
  * counts the entry; the space counts one resident page fewer and one swap
  * entry more; the translation is flushed and the frame's reference dropped,
  * with the references left in `*left`. Answers as `paging_take_clean`.
