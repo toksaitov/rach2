@@ -1024,7 +1024,7 @@ static void run(void)
 {
     char *hog = NULL;
     size_t locked = 0;
-    pid_t pids[READERS + ACTORS];
+    pid_t pids[READERS + ACTORS] = {0};
     int count = READERS + (race == BY_WRITE || race == BY_STORE ? ACTORS : 1), i;
     long long stolen, refaulted;
 
