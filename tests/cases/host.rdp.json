@@ -71,7 +71,8 @@
         {"name": "rdp-probe", "node": "rdp/rdp-probe", "per_architecture": false},
         {"name": "rdp-relay", "node": "rdp/rdp-relay", "per_architecture": false},
         {"name": "ntlm-case", "node": "rdp/ntlm-case", "per_architecture": false},
-        {"name": "gfx-case", "node": "rdp/gfx-case", "per_architecture": false}
+        {"name": "gfx-case", "node": "rdp/gfx-case", "per_architecture": false},
+        {"name": "unifont", "node": "unifont/unifont.font", "per_architecture": false}
       ],
       "timing": [],
       "native": {"plan": "host"}

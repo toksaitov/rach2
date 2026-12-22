@@ -109,6 +109,13 @@ for prog in rdpd rdp-cred rdp-connection rdp-udp rdp-session rdp-probe rdp-relay
         exit 1
     fi
 done
+# Without the font the memory desktop draws a box for each character, in
+# frames too small to fill the slow line of suspended_acks.
+if [ ! -r "$(dirname "$(readlink -f "$BIN/rdp-session")")/../unifont/unifont.font" ] &&
+    [ ! -r /usr/share/term/unifont.font ]; then
+    echo "rdp-tcp: the desktop's font is missing; run make unifont" >&2
+    exit 1
+fi
 mkdir -p "$SCRATCH" && W=$(mktemp -d "$SCRATCH/rdp-tcp.XXXXXX") || exit 1
 mkdir -p "$W/home"
 openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=rach2-rdp-test -days 2 \
