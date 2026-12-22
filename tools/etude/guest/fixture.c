@@ -2,7 +2,7 @@
  * fixture.c: the fixtures of a native case beyond its workspace: mapped ids
  * and ports, volumes on loop devices, a tmpfs, namespaces, a private root,
  * a pseudo-terminal, the kernel's records, the GPU's minimum clock and the
- * console with the desktop's compositor ended.
+ * console, with the desktop's compositor ended and the screen the console's.
  * etude-guest parses them with the invocation, makes them before the child
  * runs and removes them after it ends; tools/etude/Readme.md, "Native
  * runs", gives the contract.
@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,9 +38,10 @@
  * compiler defines no operating system and whose build of etude-guest
  * defines __rach2__. macOS has none of them, and the host tests compile this
  * file there too: fixture_parse refuses those fixtures. The end of the
- * desktop's compositor for `console`, which reads /proc, compiles where
- * FIX_KERNEL is 1 too; macOS has no such desktop, and `console` makes
- * nothing there. Any other system does not compile this file.
+ * desktop's compositor for `console` and the wait for the screen, which read
+ * the supervisor's files and the kernel's log, compile where FIX_KERNEL is 1
+ * too; macOS has neither, and `console` makes nothing there. Any other
+ * system does not compile this file.
  */
 #if defined(__linux__) || defined(__rach2__)
 #define FIX_KERNEL 1
@@ -976,6 +978,15 @@ static int restore_gpumins(const char *dir)
 /* The longest session name the fixture records, with its NUL. */
 #define DESKTOP_NAME 64
 
+/* The kernel's log a record at a time, kmsg(4), in which the console says
+ * who has the screen, and the seconds the fixture waits for the console to
+ * have it. */
+#define SCREEN_LOG  "/dev/kmsg"
+#define SCREEN_WAIT 60
+
+/* Who has the screen, as the records read so far say. */
+enum screen { SCREEN_UNKNOWN, SCREEN_CONSOLE, SCREEN_MASTER };
+
 /** Sleep for a look's 100 ms. */
 static void desktop_pause(void)
 {
@@ -1018,6 +1029,26 @@ static int desktop_state(char *name, int *serving)
             *serving = 1;
     }
     return strcmp(name, "none") != 0;
+}
+
+/** Whether the supervisor's state file has a session that serves and draws
+ * on a card: its `display` line is `BACKEND CARD RENDERER`, or `-` with no
+ * session, and CARD is `-` for a session on no display. */
+static int desktop_draws(void)
+{
+    char text[1024], *at;
+    ssize_t len;
+    int fd = open(DESKTOP_STATE, O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0)
+        return 0;
+    len = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (len <= 0)
+        return 0;
+    text[len] = '\0';
+    at = strstr(text, "\nstate serving\n") ? strstr(text, "\ndisplay ") : NULL;
+    return at && (at = strchr(at + 9, ' ')) != NULL && strncmp(at, " card", 5) == 0;
 }
 
 /** Read the supervisor's pid from DESKTOP_PIDFILE; its pid, or -1. */
@@ -1157,6 +1188,97 @@ static int restore_desktop(const char *dir)
     return 0;
 }
 
+/**
+ * Read the records that wait in the kernel's log at `log`, a nonblocking
+ * descriptor of SCREEN_LOG, and note in `*who` who has the screen after
+ * them: a DRM master from the console's `handed to a master` to its `taken
+ * back` or its card's `left` (rach2/sys/drm/drm_client.c). `*next` is the
+ * sequence number expected, and a gap before a record, whose lost records
+ * may have been the console's, makes `*who` SCREEN_UNKNOWN. A record of a
+ * user program, whose priority is 8 or more, says nothing.
+ *
+ * @return 0 when no record is left, or -1 when the log cannot be read.
+ */
+static int screen_records(int log, unsigned long long *next, enum screen *who)
+{
+    char text[2048], *end, *at;
+    unsigned long long seq;
+    unsigned long priority;
+    ssize_t n;
+
+    for (;;) {
+        n = read(log, text, sizeof(text) - 1);
+        if (n < 0 && (errno == EPIPE || errno == EINTR))
+            continue;
+        if (n <= 0)
+            return n < 0 && errno == EAGAIN ? 0 : -1;
+        text[n] = '\0';
+        priority = strtoul(text, &end, 10);
+        if (*end != ',')
+            return -1;
+        seq = strtoull(end + 1, &end, 10);
+        if (seq != *next)
+            *who = SCREEN_UNKNOWN;
+        *next = seq + 1;
+        at = strchr(end, ';');
+        if (!at || priority >= 8 || strncmp(at, ";console: card", 14) != 0)
+            continue;
+        strtoul(at + 14, &at, 10);
+        if (strncmp(at, ": handed to a master", 20) == 0)
+            *who = SCREEN_MASTER;
+        else if (strncmp(at, ": taken back from a master", 26) == 0 ||
+                 strncmp(at, ": left", 6) == 0)
+            *who = SCREEN_CONSOLE;
+    }
+}
+
+/**
+ * Give a case with the `console` fixture the screen: end the desktop's
+ * session (desktop_stop), then wait until the console has the screen back
+ * from the DRM master that had it, the session's compositor or the program
+ * of a case before this one. The console takes the screen back two seconds
+ * after the last close of the card, and until then an open of /fb fails with
+ * EBUSY. The wait is for the console's own record in the kernel's log. When
+ * the log has lost the record of the hand-over, a session that draws on a
+ * card has the screen, and with no such session the console is taken to
+ * have it. Without a log, as on a Linux host whose user may not read it,
+ * there is no wait.
+ *
+ * @return 0, or -1 when the session does not end or a master still has the
+ * screen after SCREEN_WAIT seconds.
+ */
+static int console_take(const char *dir)
+{
+    int log = open(SCREEN_LOG, O_RDONLY | O_NONBLOCK | O_CLOEXEC), rc = 0;
+    unsigned long long next = 0;
+    enum screen who = SCREEN_UNKNOWN;
+    struct timespec now, end;
+    struct pollfd p;
+
+    if (log >= 0 && screen_records(log, &next, &who) < 0) {
+        close(log);
+        log = -1;
+    }
+    if (who == SCREEN_UNKNOWN && desktop_draws())
+        who = SCREEN_MASTER;
+    if (desktop_stop(dir) < 0)
+        rc = -1;
+    if (log < 0)
+        return rc;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += SCREEN_WAIT;
+    while (rc == 0 && (rc = screen_records(log, &next, &who)) == 0 && who == SCREEN_MASTER) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        p.fd = log;
+        p.events = POLLIN;
+        if (now.tv_sec >= end.tv_sec ||
+            (poll(&p, 1, (int)(end.tv_sec - now.tv_sec) * 1000) < 0 && errno != EINTR))
+            rc = -1;
+    }
+    close(log);
+    return rc;
+}
+
 /** Make the fixtures of `fx` that need the kernel, as fixture_prepare
  * says; 0 or -1. */
 static int kernel_prepare(struct fixtures *fx, const char *dir)
@@ -1179,7 +1301,7 @@ static int kernel_prepare(struct fixtures *fx, const char *dir)
     if ((fx->has_root && (root_place(fx, dir) < 0 || attach(&fx->root, dir) < 0)) ||
         (fx->tmpfs_bytes && mount_point(fx, dir, "tmpfs", NULL) < 0))
         return -1;
-    if (fx->console && desktop_stop(dir) < 0)
+    if (fx->console && console_take(dir) < 0)
         return -1;
     return 0;
 }
@@ -1499,7 +1621,8 @@ static int kernel_cleanup(struct fixtures *fx, const char *dir)
  * kernel's log; make the directory `private` of the workspace; record each
  * card's minimum GPU clock; attach each volume and the root's image; mount
  * the volumes and the tmpfs of a case without a mount namespace of its own;
- * end the desktop's compositor for `console`; and open the pseudo-terminal.
+ * for `console`, end the desktop's compositor and wait until the console has
+ * the screen; and open the pseudo-terminal.
  * What is made is written to `DIR/fixtures` as it is made.
  *
  * @return NULL, or the error code with the reason in `*why`: `refused` for
