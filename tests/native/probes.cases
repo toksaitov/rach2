@@ -162,6 +162,7 @@ case rebootprobe ids:1000 -- rebootprobe
 case restartprobe -- restartprobe
 case rmtest -- rmtest
 case rngprobe -- rngprobe
+case rttimeprobe ids:1000 -- rttimeprobe
 case schedattrprobe ids:1000 -- schedattrprobe
 case searchprobe root:krffs ids:1000 -- searchprobe
 case shelltest stage:hello -- shelltest hello=./hello

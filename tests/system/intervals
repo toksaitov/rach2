@@ -11,6 +11,7 @@ tests/host/etude_watchdog_hosttest.c: the caller stays away past the cases' boun
 tests/host/etude_sched_hosttest.c: a job holds its claims so the workers' claims overlap
 tests/pstoreprobe.c: the kernel alone feeds the TCO for three heartbeats
 tests/timeprobe.c: naps between looks; the parent's are the sleep tested
+tests/rttimeprobe.c: the sleep tested, a millisecond after each turn
 tests/restartprobe.c: naps between looks at a child, and the stop's hold
 tests/restartprobe.c: the sleeps tested, timed against their deadlines
 tests/restartprobe.c: the sleep whose restart registers the tracer edits
