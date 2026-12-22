@@ -34,6 +34,12 @@ Each row is one run of 45 to 60 s. Every program started had not been read befor
 * Nothing else passed 0.5 s: a file with and without fsync, on `/data` and on the root, a `sync` after it, 4 and 8 GiB of memory, and memory held past its size into swap. With the file in another directory and costly flushes the longest was 0.155 s: each block that a walk reads waits behind a flush of the disk, which runs alone on it. A run on a disk that held every flush 2 s was cut off by its time limit after one caught start, whose stack was not read; it is not counted.
 * These were runs of a minute, not the 20 minutes that the issue asks of a load that shows nothing, since one form showed the wait in its first round.
 
+## Flushes and the reads beside them
+
+* A flush holds up every read of the disk. FLUSH CACHE EXT is not a queued command, so the AHCI driver starts it once the queued commands have ended and starts nothing beside it (`ahci_may_queue`). Linux does the same: `ata_std_qc_defer` (drivers/ata/libata-core.c:4570, 6.12) keeps a command that is not queued and the queued ones apart, and `libata_fua` is 0 (line 122), so that a write with FUA is a write and a flush there. This driver uses no FUA.
+* Write-back makes flushes of its own to keep the order of ext2's blocks: 15 to 26 for each file of 400 MB, a core or a plain write, with no fsync in the guest (`disk-flushes` of `/proc/disk`). A read that comes in one waits for its end, and a walk that reads several blocks may meet several.
+* A root image on a loop device adds the flushes of its own syncs to the same port.
+
 ## The checks
 
 * `bcache_hosttest` reads a pointer block while the data it waits for is in the disk's write. The row fails when the mark is taken out.

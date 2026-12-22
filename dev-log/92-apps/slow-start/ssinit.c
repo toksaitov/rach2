@@ -138,8 +138,8 @@ static long meminfo(const char *key)
     return at ? strtol(at + strlen(key), NULL, 10) / 1024 : -1;
 }
 
-/** Print the buffer cache's rows of /proc/disk and the memory left, on one
- * line that begins with `tag`. */
+/** Print the buffer cache's rows of /proc/disk, the disk's flushes and the
+ * memory left, on one line that begins with `tag`. */
 static void cache_line(const char *tag)
 {
     char buf[16384], *line, *save;
@@ -150,6 +150,8 @@ static void cache_line(const char *tag)
     for (line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         if (strncmp(line, "cache-", 6) == 0) {
             printf("; %s", line + 6);
+        } else if (strncmp(line, "disk-flushes ", 13) == 0) {
+            printf("; %s", line);
         }
     }
     printf("\n");
