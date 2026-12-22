@@ -466,6 +466,18 @@ int bcache_copy_cached(block_device_t *dev, uint64_t block, uint32_t offset, voi
     return 1;
 }
 
+/** No block of the model is held by a write-out alone. */
+int bcache_copy_written(block_device_t *dev, uint64_t block, uint32_t offset, void *out,
+                        uint32_t count)
+{
+    (void)dev;
+    (void)block;
+    (void)offset;
+    (void)out;
+    (void)count;
+    return 0;
+}
+
 /** Whether another process holds block `block`, as the model says. */
 int bcache_busy(block_device_t *dev, uint64_t block)
 {

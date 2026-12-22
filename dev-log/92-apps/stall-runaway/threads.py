@@ -8,7 +8,8 @@
 # the frame pointers from what x86_64_switch saved: the six registers and the
 # return address at `regs.rsp`, rbp fifth. With THREADS_RUNNABLE=1 it also
 # prints each processor's thread and whether it holds the big lock, and the
-# calls of every runnable thread off its processor.
+# calls of every runnable thread off its processor. THREADS_DEPTH is the most
+# calls it prints of a thread, 12 unless set.
 # For the guest of ahci.sh, with QEMU's gdb stub started through QMP's
 # human-monitor-command `gdbserver tcp:127.0.0.1:PORT`:
 #
@@ -33,7 +34,7 @@ def text(p):
         return '?'
 
 
-def frames(p, most=12):
+def frames(p, most=int(os.environ.get('THREADS_DEPTH', '12'))):
     mem = gdb.selected_inferior()
 
     def word(a):

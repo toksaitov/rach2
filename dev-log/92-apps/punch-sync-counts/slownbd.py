@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 # slownbd.py: serve a disk image over NBD on a Unix socket, holding each flush
-# for a fixed time while reads and writes go on. Usage: slownbd.py IMAGE SOCKET MS
+# for a fixed time while reads and writes go on, and with PER_MIB for that many
+# milliseconds more for each MiB written since the flush before, as a drive
+# whose write cache is full. Usage: slownbd.py IMAGE SOCKET MS [PER_MIB]
 import asyncio, os, struct, sys
 
 image, path, ms = sys.argv[1], sys.argv[2], float(sys.argv[3])
+per_mib = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
 fd = os.open(image, os.O_RDWR)
 size = os.fstat(fd).st_size
 REPLY_MAGIC = 0x3e889045565a9
 flushes = 0
+written = 0
 
 async def serve(r, w):
-    global flushes
+    global flushes, written
     w.write(b"NBDMAGIC" + b"IHAVEOPT" + struct.pack(">H", 3))
     await w.drain()
     await r.readexactly(4)
@@ -36,8 +40,9 @@ async def serve(r, w):
             await w.drain()
 
     async def flush(handle):
-        global flushes
-        await asyncio.sleep(ms / 1000.0)
+        global flushes, written
+        held, written = ms + per_mib * written / 1048576.0, 0
+        await asyncio.sleep(held / 1000.0)
         os.fdatasync(fd)
         flushes += 1
         w.write(struct.pack(">IIQ", 0x67446698, 0, handle))
@@ -49,6 +54,7 @@ async def serve(r, w):
             w.write(struct.pack(">IIQ", 0x67446698, 0, handle) + data)
         elif typ == 1:
             os.pwrite(fd, await r.readexactly(n), off)
+            written += n
             w.write(struct.pack(">IIQ", 0x67446698, 0, handle))
         elif typ == 3:
             asyncio.ensure_future(flush(handle))

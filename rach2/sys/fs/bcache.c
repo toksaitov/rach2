@@ -1020,6 +1020,19 @@ static void hold(struct bbuf *b)
     *head = b;
 }
 
+/* The buffers held by a write-out alone, under `cache_spin`; read without it
+ * as a hint that there is none (`bcache_copy_written`). */
+static volatile uint32_t nwriting;
+
+/** `hold` for a write-out, which stores nothing in `b` until it lets it go,
+ * so that a reader may copy its bytes meanwhile; `cache_spin` is held. */
+static void hold_writing(struct bbuf *b)
+{
+    hold(b);
+    b->writing = 1;
+    nwriting++;
+}
+
 static int write_barred(const struct bbuf *b);
 
 /** Take `b` off the caller's list and mark it unheld, counted in `fit_gos`
@@ -1042,6 +1055,10 @@ static void unhold(struct bbuf *b)
     }
     b->hold_next = 0;
     b->holder = -1;
+    if (b->writing) {
+        b->writing = 0;
+        nwriting--;
+    }
     b->releases++;
     stat_ready++;
 }
@@ -1277,6 +1294,19 @@ static int try_hold(struct bbuf *b)
 
     if (got) {
         hold(b);
+    }
+    cache_unlock(flags);
+    return got;
+}
+
+/** `try_hold` for a write-out (`hold_writing`). */
+static int try_hold_writing(struct bbuf *b)
+{
+    uint32_t flags = cache_lock();
+    int got = b->holder == -1;
+
+    if (got) {
+        hold_writing(b);
     }
     cache_unlock(flags);
     return got;
@@ -2522,7 +2552,7 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
 
     k_memset(&any, 0, sizeof(any));
 
-    if (!try_hold(b)) {
+    if (!try_hold_writing(b)) {
         return held_met(b, met);
     }
     while (rc == 0 && (d = way_to(b)) != 0) {
@@ -2581,7 +2611,7 @@ static int write_one_met(struct bbuf *b, uint32_t flags, struct buffer_wait *met
     if (follows(b)) {
         return write_follower(b, flags, met);
     }
-    if (!try_hold(b)) {
+    if (!try_hold_writing(b)) {
         return held_met(b, met);
     }
     rc = write_buffer_flags(b, flags);
@@ -2668,7 +2698,7 @@ static int run_gather(struct bbuf *first, const struct sync_scope *scope)
     }
     if (n > 1) {
         for (i = 0; i < n; i++) {
-            hold(run_held[i]);
+            hold_writing(run_held[i]);
         }
         run_stage_busy = 1;
     }
@@ -3249,6 +3279,26 @@ int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void 
     int copied = 0;
 
     if (b && !b->discard && b->holder == -1 && offset <= b->bytes && count <= b->bytes - offset) {
+        k_memcpy(out, b->data + offset, count);
+        copied = 1;
+    }
+    cache_unlock(flags);
+    return copied;
+}
+
+int bcache_copy_written(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
+                        uint32_t count)
+{
+    uint32_t flags;
+    struct bbuf *b;
+    int copied = 0;
+
+    if (nwriting == 0) {
+        return 0;
+    }
+    flags = cache_lock();
+    b = index_find(dev, blk);
+    if (b && b->writing && !b->discard && offset <= b->bytes && count <= b->bytes - offset) {
         k_memcpy(out, b->data + offset, count);
         copied = 1;
     }
