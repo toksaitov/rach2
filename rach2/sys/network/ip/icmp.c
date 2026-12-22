@@ -41,6 +41,7 @@
 #include "../../proc/process.h"
 #include "../../proc/wait_queue.h"
 #include "../../lib/kerrno.h"
+#include "../../lib/kirq.h"
 #include "../../proc/sched.h"
 #include "../tcp/tcp.h"
 #include "../driver/netdev.h"
@@ -528,9 +529,11 @@ static int ping_attempts(uint32_t dst_ip, const uint8_t *dst6, int ifindex, uint
                 return waited;
             }
         } else {
+            flags = kirq_save();
             while (!me.replied && tick_count() < me.deadline) {
-                idle_wait_irq_on();
+                idle_wait_irq_off();
             }
+            kirq_restore(flags);
         }
 
         if (me.replied) {

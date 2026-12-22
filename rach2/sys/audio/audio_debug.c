@@ -11,6 +11,7 @@
 #include "hda.h"
 #include "../klog.h"
 #include "../lib/kstring.h"
+#include "../lib/kirq.h"
 #include "../proc/sched.h"
 #include "../timer.h"
 
@@ -25,6 +26,48 @@ static uint32_t ms_ticks(uint32_t ms)
 static uint32_t now_ticks(void)
 {
     return (uint32_t)kernel_ticks;
+}
+
+/* The commands' waits. Each tests its condition with interrupts off, so that
+ * an interrupt that comes at the test ends the halt after it. */
+
+/** Halt until the tick count is no longer `tick`. */
+static void wait_past(uint32_t tick)
+{
+    uint32_t flags = kirq_save();
+
+    while (now_ticks() == tick) {
+        idle_wait_irq_off();
+    }
+    kirq_restore(flags);
+}
+
+/** Halt for one interrupt unless the tick count has reached `next` or
+ * `end`. */
+static void wait_before(uint32_t next, uint32_t end)
+{
+    uint32_t flags = kirq_save();
+
+    if ((int32_t)(now_ticks() - next) < 0 && (int32_t)(now_ticks() - end) < 0) {
+        idle_wait_irq_off();
+    }
+    kirq_restore(flags);
+}
+
+/** Queue `size` bytes of `buf` with the driver's `write`, and halt for one
+ * interrupt when it took none; its result. The write runs with interrupts
+ * off, which both drivers `audio` can be in the shell allow: the mix's
+ * console channel (vchan.c) and the PC speaker. */
+static int write_or_wait(const uint8_t *buf, size_t size)
+{
+    uint32_t flags = kirq_save();
+    int written = audio->write(buf, size);
+
+    if (written == 0) {
+        idle_wait_irq_off();
+    }
+    kirq_restore(flags);
+    return written;
 }
 
 /*
@@ -261,7 +304,7 @@ static void audio_stop_playback(void)
 static void audio_run_scale_test(uint32_t duration_ms)
 {
     uint32_t sample_rate = 48000;
-    uint32_t total, limit;
+    uint32_t total, limit, flags;
 
     if (!audio) {
         console_puts("No audio driver.");
@@ -308,9 +351,11 @@ static void audio_run_scale_test(uint32_t duration_ms)
         now_ticks() +
         (uint32_t)tick_div64((uint64_t)4u * total * TICK_HZ + sample_rate - 1u, sample_rate, NULL) +
         TICK_HZ;
+    flags = kirq_save();
     while (_scale_frames < total && (int32_t)(now_ticks() - limit) < 0) {
-        idle_wait_irq_on();
+        idle_wait_irq_off();
     }
+    kirq_restore(flags);
 
     audio_stop_playback();
     if (_scale_frames < total) {
@@ -395,9 +440,7 @@ static void audio_run_write_test(uint32_t duration_ms)
         while ((int32_t)(now_ticks() - note_end_ticks) < 0) {
             uint32_t to_write;
 
-            while (now_ticks() == tick_last) {
-                idle_wait_irq_on();
-            }
+            wait_past(tick_last);
             tick_last = now_ticks();
 
             sample_acc += sample_rate;
@@ -420,18 +463,13 @@ static void audio_run_write_test(uint32_t duration_ms)
                 }
 
                 while (off < chunk) {
-                    int written = audio->write(buf + off, (size_t)(chunk - off));
+                    int written = write_or_wait(buf + off, (size_t)(chunk - off));
 
                     if (written < 0) {
                         console_puts("AUDIO_WRITE failed.");
                         audio_stop_playback();
                         return;
                     }
-                    if (written == 0) {
-                        idle_wait_irq_on();
-                        continue;
-                    }
-
                     off += (uint32_t)written;
                 }
 
@@ -549,7 +587,7 @@ static void audio_run_hda_watch(uint32_t freq_hz, uint32_t duration_ms, uint32_t
             }
         }
 
-        idle_wait_irq_on();
+        wait_before(next_ticks, end_ticks);
     }
 
     audio_stop_playback();

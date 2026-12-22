@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/network/ip/icmp.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
  */
 #include "network/ip/icmp.h"
 #include "network/ip/ip.h"
@@ -351,7 +351,7 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 }
 
 /** No row runs outside a system call. */
-void idle_wait_irq_on(void)
+void idle_wait_irq_off(void)
 {
     CHECK(0, "the pinger sleeps through the wait queue");
 }

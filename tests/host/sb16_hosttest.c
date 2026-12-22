@@ -563,10 +563,13 @@ static void capture_half(int half)
  * Replace the idle wait with one timer tick, during which the model's DMA
  * completes the half it reads and moves to the other, unless the device has
  * stopped. Each half the interrupt refills joins the stream after the two
- * primed halves, so the stream is the scale as the device plays it.
+ * primed halves, so the stream is the scale as the device plays it. The
+ * wait begins with interrupts off, so that no refill between the command's
+ * test and the halt is missed.
  */
-void idle_wait_irq_on(void)
+void idle_wait_irq_off(void)
 {
+    CHECK(!interrupts_enabled, "the scale's wait begins with interrupts off");
     if (!scale_captured) {
         capture_half(0);
         capture_half(1);

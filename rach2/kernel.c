@@ -1651,6 +1651,7 @@ static void test_preempt(void)
     process_t *proc_b;
     uint64_t shell_affinity = current_proc->affinity;
     uint64_t here = (uint64_t)1 << arch_cpu_id();
+    uint32_t flags;
 
     console_puts("Testing preemptive round-robin scheduling...");
     console_puts("Two processes will print A and B, preempted by timer.");
@@ -1679,9 +1680,11 @@ static void test_preempt(void)
 
     sched_enable();
 
+    flags = kirq_save();
     while (!preempt_done) {
-        idle_wait_irq_on();
+        idle_wait_irq_off();
     }
+    kirq_restore(flags);
 
     sched_disable();
 
