@@ -10,7 +10,9 @@ let
   tree = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
-      ../.
+      # A check run in the clone leaves Python's cache beside its script, which
+      # would give the same commit another store path.
+      (lib.fileset.difference ../. (lib.fileset.fileFilter (file: file.hasExt "pyc") ../.))
       (lib.fileset.maybeMissing ../../krffs/authorized_keys)
       (lib.fileset.maybeMissing ../../krffs/machine_authorized_keys)
       (lib.fileset.maybeMissing ../../krffs/shadow)
