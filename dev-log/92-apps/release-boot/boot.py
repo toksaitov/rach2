@@ -214,13 +214,13 @@ class Machine:
         """A file of the machine's directory."""
         return os.path.join(self.state, name)
 
-    def start(self):
-        """Switch the machine on."""
+    def start(self, *more):
+        """Switch the machine on, with `more` arguments for QEMU."""
         self.qemu = subprocess.Popen(
             ["qemu-system-x86_64", "-nodefaults", "-display", "none", "-machine", "q35",
              "-accel", "kvm", "-cpu", "host", "-m", "8G", "-smp", "4",
              "-drive", "file=disk.qcow2,format=qcow2,if=none,id=disk",
-             "-device", "ide-hd,drive=disk",
+             "-device", "ide-hd,drive=disk,bootindex=0",
              "-device", "virtio-vga,xres=1366,yres=768", "-device", "qemu-xhci,id=xhci",
              "-device", "usb-kbd,bus=xhci.0", "-device", "usb-tablet,bus=xhci.0",
              "-audiodev", "none,id=sound", "-device", "intel-hda",
@@ -230,7 +230,7 @@ class Machine:
              "-qmp", "unix:qmp,server=on,wait=off",
              "-chardev",
              "socket,id=line,path=serial,server=on,wait=off,logfile=serial.log,logappend=on",
-             "-serial", "chardev:line"],
+             "-serial", "chardev:line", *more],
             cwd=self.state, stdin=subprocess.DEVNULL)
         with open(self.at("pid"), "w", encoding="ascii") as f:
             f.write("%d\n" % self.qemu.pid)
@@ -243,15 +243,20 @@ class Machine:
 
     def reset(self):
         """Press the reset button."""
+        self.monitor("system_reset")
+
+    def monitor(self, command, **arguments):
+        """Give QEMU's monitor a command."""
         with socket.socket(socket.AF_UNIX) as s:
             s.connect(self.at("qmp"))
             f = s.makefile("rw")
             f.readline()
-            for name in ("qmp_capabilities", "system_reset"):
-                f.write(json.dumps({"execute": name}) + "\n")
+            for name, words in (("qmp_capabilities", {}), (command, arguments)):
+                f.write(json.dumps({"execute": name, "arguments": words}) + "\n")
                 f.flush()
-                while "return" not in json.loads(f.readline()):
-                    pass
+                while "return" not in (said := json.loads(f.readline())):
+                    if "error" in said:
+                        raise Failed("%s: %s" % (name, said["error"]))
 
     def console(self):
         """What the console has said since the machine was made."""
