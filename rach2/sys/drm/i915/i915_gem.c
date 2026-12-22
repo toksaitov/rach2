@@ -35,6 +35,12 @@
  * where its own objects fill it. */
 #define I915_NOTHING_LEFT_TICKS (TICK_HZ / 4u)
 
+/* How many pages an object may take at or below the min watermark after a
+ * batch that made progress, one batch's worth. The faults of programs take
+ * the frames down to the reserve and keep the free count at the mark, so an
+ * object that took none below it would wait for seconds beside them. */
+#define I915_RECLAIM_TURN 32u
+
 /**
  * Reclaim a batch for a page that found no room. 1 when direct reclaim,
  * kswapd or the swap writer made progress, even when another thread took
@@ -97,12 +103,31 @@ static void page_wait_end(struct drm_i915_private *i915, int refused)
     spin_unlock_irqrestore(&i915->drm.object_lock, flags);
 }
 
+/** Whether the object holds page `i`, taken here if it was missing: above the
+ * min watermark, or for one of the caller's `turn` while the free count is
+ * above the reserve. */
+static int object_take_page(struct drm_i915_gem_object *obj, uint32_t i, uint32_t *turn)
+{
+    if (shmem_resident(&obj->pages, i) != 0) {
+        return 1;
+    }
+    if (frame_free_count() <= mem_wmark_min()) {
+        if (*turn == 0 || frame_free_count() <= mem_reserve_frames()) {
+            return 0;
+        }
+        (*turn)--;
+    }
+    return shmem_allocate(&obj->pages, (uint64_t)i << PAGE_SHIFT, PAGE_SIZE) == 0;
+}
+
 /**
  * Give a shmem object its pages, as Linux's shmem_sg_alloc_table
  * (gem/i915_gem_shmem.c): a page the object holds already, as a PWRITE
  * leaves it, takes no frame, and the others are taken only while the free
  * count is above the min watermark, where Linux's GFP_HIGHUSER allocation
- * stops, whatever the caller's privilege. A page that finds no room purges
+ * stops, whatever the caller's privilege; after a batch that made progress,
+ * `I915_RECLAIM_TURN` of them may be taken at or below it while the free
+ * count is above the reserve. A page that finds no room purges
  * the device's purgeable objects, then reclaims until 16 consecutive batches
  * make no progress, or nothing was left to reclaim for a quarter of a second
  * (`object_reclaim`), in which the few pages that come and go do not start
@@ -125,12 +150,11 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
     uint32_t failures = 0;
     int shrunk = 0, taken, progress, bare = 0, waits = 0, last = 0;
     int32_t rc = 0;
+    uint32_t turn = 0;  /* the pages it may still take at or below min */
     uint64_t since = 0; /* the tick from which nothing was left, with `bare` */
 
     while (i < n) {
-        if (shmem_resident(&obj->pages, i) != 0 ||
-            (frame_free_count() > mem_wmark_min() &&
-             shmem_allocate(&obj->pages, (uint64_t)i << PAGE_SHIFT, PAGE_SIZE) == 0)) {
+        if (object_take_page(obj, i, &turn)) {
             i++;
             shrunk = 0;
             if (!bare || !mem_reclaim_tiny()) {
@@ -170,6 +194,7 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
 
             progress = object_reclaim();
             i915_gem_lock_retake(i915, dropped);
+            turn = progress > 0 ? I915_RECLAIM_TURN : 0;
             if (progress >= 0) {
                 bare = 0;
                 failures = progress ? 0 : failures + 1u;

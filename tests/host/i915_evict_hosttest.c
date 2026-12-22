@@ -744,6 +744,61 @@ static void pin_contested_reclaim(void)
     CHECK(frames_live == frames && pins_live == pins, "contested reclaim: failure has no leak");
 }
 
+/* The free count that programs' faults hold, the batches that make progress
+ * and the least free count a batch has found. */
+static int held_free, held_batches, held_least;
+
+/** Programs' faults take what a batch gives back, or give way to it, so that
+ * the free count is `held_free` after each. */
+static uint32_t held_reclaim(void)
+{
+    int left = (int)frame_free_count();
+
+    held_least = left < held_least ? left : held_least;
+    frame_limit = frames_live + held_free;
+    return reclaims <= held_batches;
+}
+
+/** Pin an object of 64 pages while the free count is held at `held`, with
+ * the min watermark 60 frames above a reserve of 40 and `batches` batches
+ * that make progress: check that the pin answers `want` after `rounds`
+ * batches, that no page came out of the reserve and that nothing leaks. */
+static void pin_held(int held, int batches, int want, int rounds, const char *what)
+{
+    uint32_t h = create(&file_a, 64 * 4096);
+    struct drm_i915_gem_object *obj = object(&file_a, h);
+    int frames = frames_live, rc;
+
+    model_min = 100;
+    model_room = 60;
+    held_free = held_least = held;
+    held_batches = batches;
+    frame_limit = frames_live + held;
+    reclaims = 0;
+    reclaim_progress = held_reclaim;
+    rc = i915_gem_object_pin_pages(obj);
+    CHECK(rc == want && reclaims == rounds && held_least >= 40 && frame_free_count() >= 40, what);
+    if (rc == 0) {
+        i915_gem_object_unpin_pages(obj);
+    }
+    reclaim_progress = 0;
+    model_min = model_room = 0;
+    frame_limit = 0;
+    close_handle(&file_a, h);
+    CHECK(frames_live == frames, "held below min: no leak");
+}
+
+/** With the free count held between the reserve and the min watermark, a
+ * batch that made progress lets an object take 32 pages, fewer where the
+ * reserve comes first, and one that made none lets it take nothing. */
+static void pin_held_below_min(void)
+{
+    pin_held(90, 100, 0, 2, "held below min: 32 pages after each batch that made progress");
+    pin_held(44, 100, 0, 16, "held below min: the pages stop at the reserve");
+    pin_held(40, 100, -ENOMEM, 116, "held at the reserve: no page, whatever the progress");
+    pin_held(90, 0, -ENOMEM, 16, "held below min: no page after a batch without progress");
+}
+
 /** Each batch gives a page back that its program reads in again. The bound
  * ends a loop that takes them for progress. */
 static uint32_t churned_reclaim(void)
@@ -1469,6 +1524,7 @@ int main(void)
     pressure();
     pin_raced_reclaim();
     pin_contested_reclaim();
+    pin_held_below_min();
     pin_nothing_left();
     user_space();
     userptr_refusals();

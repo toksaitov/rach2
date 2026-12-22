@@ -505,13 +505,14 @@ static int frames_live, pins_live, frames_made;
 
 /*
  * Memory with a limit. With `frame_limit` above 0, a frame is refused once
- * `frames_live` reaches it, and the free count is what is left below it,
- * with no watermark kept back. Reclaim, as pressure.h tells it, asks each
- * registered shrinker for frames until the free count is an eighth of the
- * limit or none gives any. `reclaims` counts the reclaims run.
+ * `frames_live` reaches it, and the free count is what is left below it.
+ * No watermark is kept back unless a row sets `model_min`, and the reserve
+ * is `model_room` frames below that. Reclaim, as pressure.h tells it, asks
+ * each registered shrinker for frames until the free count is an eighth of
+ * the limit or none gives any. `reclaims` counts the reclaims run.
  */
 static int frame_limit, reclaims;
-static size_t model_min;
+static size_t model_min, model_room;
 static uint64_t model_pswpout;
 static uint64_t model_kswapd;
 static int model_killed;
@@ -592,6 +593,13 @@ size_t frame_free_count(void)
 size_t mem_wmark_min(void)
 {
     return model_min;
+}
+
+/** The reserve, `model_room` frames below the floor: at the floor by
+ * default. */
+size_t mem_reserve_frames(void)
+{
+    return model_min - model_room;
 }
 
 /** The completed swap writes a row supplies. */
