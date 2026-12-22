@@ -1,36 +1,63 @@
 #!/usr/bin/env python3
 """lockcheck.py: lock a remote desktop on a machine that runs a LENOVO system,
-and see what clients of other sizes get.
+and see what a client of another size gets.
 
-Usage: python3 -I dev-log/92-apps/release-system/lockcheck.py DIR PROBE \\
+Usage: python3 -I dev-log/92-apps/release-system/lockcheck.py --lenovo DIR
+       python3 -I dev-log/92-apps/release-system/lockcheck.py DIR PROBE \\
            SSH-ARGUMENT...
 
-SSH-ARGUMENTs are ssh(1)'s for a login as root: options, then root@MACHINE.
-PROBE is rdp-probe, which `make ARCH=x86_64 nix-rdp-check` puts in
-build/nix/rdp, and DIR a new directory of this host for the pictures. The
-machine gets an account of its own for the run, rdptest, and a second listener
-with the installed one's program and options on its loopback, both made and
-removed by tools/lenovo/memaccept/target.sh, so that /var/lib/rdp and every
-other account stay as they are. The remote desktop has a screen of its own: the
-machine's shows nothing of it, and the run plays no sound. With somebody signed
-in it ends at once.
+With --lenovo the machine is the LENOVO, by the address and the key that
+tools/flow/lenovo_lock.sh reads: the check makes the client, takes the LENOVO's
+lock for CARD, and ends unless KERNEL and SYSTEM run there. Otherwise PROBE is
+the client, rdp-probe, and SSH-ARGUMENTs are ssh(1)'s for a login as root:
+options, then root@MACHINE. DIR is a new directory of this host for the
+pictures, the client's output and the listener's log.
 
-A client of 1366x768 opens the desktop, which is then locked by the saver's own
-command. The checks are lock.py's of tests/system/rdp/clients: clients of
-1280x720, of 1600x900 that becomes 1024x768, and of 800x1400 at twice the scale
-must each see the prompt with no key pressed; the saver must be the same process
-after them; a wrong password is refused, and the right one opens the desktop.
+The machine gets an account of its own for the check, `test`, and a second
+listener with the installed one's program and options on its loopback, made and
+removed by lockguard.sh beside this file through tools/lenovo/memaccept's
+target.sh, so that /var/lib/rdp and every other account stay as they are. The
+remote desktop has a screen of its own: the machine's shows nothing of it, and
+the check plays no sound. The account's two passwords are made for one run and
+go to the machine through ssh alone. The client writes what it types, so its
+output is kept without that, and the check ends by looking for both passwords in
+DIR. While a client types, they are in its arguments on this host.
 
-Status 0 when all is as it should be, 1 when not, 2 for a wrong usage.
+The steps, each with a picture in DIR:
+
+  1  a client of 1366x768 signs in and sees the desktop;
+  2  the saver's own command locks it, and that client sees it go black;
+  3  it leaves, and one of 1280x720 sees the prompt within 3 s of its start,
+     with no key pressed;
+  4  one of 1600x900 sees it as fast, types a wrong password and is refused;
+  5  one of 1366x768 types the right one and sees the desktop;
+  6  the saver is the process that it was in step 2.
+
+The session then ends with the account. The check stops at once when somebody
+signs in on the machine or uses its keyboard or pointer, when it gets a signal,
+and after LIMIT seconds. When it is killed or its connection is lost,
+lockguard.sh cleans up by itself.
+
+Status 0 when all is as it should be; 1 when a step failed, with the machine as
+it was; 2 for a wrong usage; 3 when the check was stopped; 4 when it did not
+start; 5 when something of it is left on the machine. The LENOVO's lock stays
+taken after 3 and 5, for whoever looks at the machine next.
 """
 
 import hashlib
 from pathlib import Path
+import re
+import secrets
+import shlex
+import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
+import threading
 import time
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -39,17 +66,41 @@ import check  # noqa: E402  pylint: disable=wrong-import-position
 import lock  # noqa: E402  pylint: disable=wrong-import-position
 from sessions import Desk  # noqa: E402  pylint: disable=wrong-import-position
 
+CARD = "#6807"
+KERNEL = "fb5712b9756a589d3d2264204f72eca4610df93f3a139f1b35254cc45811dbb9"
+SYSTEM = "/nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git"
 TARGET = ROOT / "tools/lenovo/memaccept/target.sh"
-# What the run has on the machine, and its listener's port there.
-PLACE, PORT = "/data/trial/lockcheck", 3390
-USER, PASSWORD = check.USER, lock.PASSWORDS[check.USER]
-SIZE = ("/size:1280x720", "/kbd:unicode")
+# What the check has on the machine, and its listener's port there.
+PLACE, PORT, USER = "/data/trial/lockcheck", 3390, "test"
+# Seconds: the whole check here, the machine's half, which ends by itself some
+# time later, and the most from a client's start to the prompt.
+LIMIT, GUARD_LIMIT, PROMPT_LIMIT = 200, 230, 3.0
 BEGIN = time.monotonic()
+
+
+class Stopped(Exception):
+    """The check has to end now."""
 
 
 def say(what):
     """Print a line with the seconds since the start."""
     print("lockcheck: %3d s: %s" % (time.monotonic() - BEGIN, what), flush=True)
+
+
+def png(ppm):
+    """Put a PNG file in the place of a picture that rdp-probe saved."""
+    data = ppm.read_bytes()
+    head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    width, height = int(head[1]), int(head[2])
+    lines = b"".join(b"\0" + data[at:at + 3 * width] for at in
+                     range(head.end(), head.end() + 3 * width * height, 3 * width))
+    out = b"\x89PNG\r\n\x1a\n"
+    for kind, body in ((b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)),
+                       (b"IDAT", zlib.compress(lines)), (b"IEND", b"")):
+        out += struct.pack(">I", len(body)) + kind + body
+        out += struct.pack(">I", zlib.crc32(kind + body))
+    ppm.with_suffix(".png").write_bytes(out)
+    ppm.unlink()
 
 
 class Remote(check.Guest):
@@ -58,21 +109,62 @@ class Remote(check.Guest):
     def __init__(self, probe, state, target):
         super().__init__(probe, state)
         self.target = target
-        self.password = PASSWORD
+        self.password = secrets.token_hex(12)
+        self.own = secrets.token_hex(12)
+        self.why = None  # why the machine's half ended the check, or refused it
+        self.left = []
+        self.ready = threading.Event()
+        self.reader = None
+        self.running = None  # the client that runs
 
-    def open(self):
-        """Open the shared connection, with the run's listener forwarded."""
+    def open(self, kernel, system):
+        """Start lockguard.sh over the connection that every other command and
+        the client share, and wait until it has made the desktop's listener."""
         ssh = ["ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-               "-o", "LogLevel=ERROR", "-S", "./ssh"]
+               "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=5",
+               "-o", "ServerAliveCountMax=6", "-S", "./ssh"]
         self.ssh = [*ssh, *self.target]
+        guard = shlex.join(["sh", "-c", (HERE / "lockguard.sh").read_text(), "lockguard.sh",
+                            PLACE, USER, str(PORT), str(GUARD_LIMIT), kernel, system])
         self.master = subprocess.Popen(
-            [*ssh, "-MN", "-o", "ExitOnForwardFailure=yes", "-o", "PermitLocalCommand=yes",
-             "-o", "LocalCommand=echo ready", "-L", f"127.0.0.1:{self.port}:127.0.0.1:{PORT}",
-             *self.target], cwd=self.state, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            text=True)
-        if self.master.stdout.readline().strip() != "ready":
-            raise RuntimeError("no connection to the machine")
+            [*ssh, "-M", "-o", "ExitOnForwardFailure=yes",
+             "-L", f"127.0.0.1:{self.port}:127.0.0.1:{PORT}", *self.target, guard],
+            cwd=self.state, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.reader = threading.Thread(target=self.listen, daemon=True)
+        self.reader.start()
+        try:
+            self.master.stdin.write(TARGET.read_text() + "end of target.sh\n"
+                                    f"{self.password}\n{self.own}\n")
+            self.master.stdin.flush()
+        except BrokenPipeError:
+            pass
+        self.ready.wait()
+        if self.why or self.master.poll() is not None:
+            raise Stopped(self.why or "no connection to the machine")
+        self.certificate()
+        self.install_as()
+
+    def listen(self):
+        """Take in what lockguard.sh says, on a thread of its own, and stop the
+        check when it says so or when it ends."""
+        with (self.state / "rdpd.log").open("w") as log:
+            for line in self.master.stdout:
+                kind, _, text = line.rstrip("\n").partition(": ")
+                if kind == "rdpd":
+                    log.write(text + "\n")
+                elif kind == "ready":
+                    self.ready.set()
+                elif kind in ("stop", "refused"):
+                    say(f"the machine's half: {kind}: {text}")
+                    self.why = text
+                    if self.ready.is_set():
+                        signal.pthread_kill(threading.main_thread().ident, signal.SIGUSR1)
+                else:
+                    say(line.rstrip("\n").removeprefix("say: "))
+                    if kind == "left":
+                        self.left.append(text)
+        self.ready.set()
 
     def certificate(self):
         """Read the fingerprint of the listener's certificate from the listener,
@@ -87,50 +179,65 @@ class Remote(check.Guest):
             with context.wrap_socket(line) as tls:
                 self.fingerprint = hashlib.sha256(tls.getpeercert(True)).hexdigest()
 
+    def visit(self, size, *commands):
+        """Run a client of that size, whose checks have time limits, and return
+        the seconds from its start to its first `save`, which comes once the
+        checks before it have passed. Its output is kept without what it typed."""
+        begin, saved, last = time.monotonic(), None, "it did not connect"
+        args = [str(self.probe)]
+        for command in commands:
+            args += ["-e", command]
+        self.running = subprocess.Popen(
+            [*args, "--", f"/v:127.0.0.1:{self.port}", f"/u:{USER}", "/sec:nla",
+             f"/cert:fingerprint:sha256:{self.fingerprint}", f"/size:{size}", "/kbd:unicode",
+             "/from-stdin:force"], cwd=self.state, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.state)})
+        self.running.stdin.write(self.password + "\n")
+        self.running.stdin.close()
+        with (self.state / "client.log").open("a") as log:
+            log.write(f"a client of {size}\n")
+            for line in self.running.stderr:
+                after = time.monotonic() - begin
+                line = re.sub(r"^(rdp-probe: unicode) .*", r"\1 ...", line.rstrip("\n"))
+                log.write(f"{after:7.2f} {line}\n")
+                if line.startswith("rdp-probe: "):
+                    last = line.removeprefix("rdp-probe: ")
+                    if saved is None and last.startswith("save "):
+                        saved = after
+        status = self.running.wait()
+        self.running = None
+        for picture in self.state.glob("*.ppm"):
+            png(picture)
+        if status:
+            raise RuntimeError(f"the client of {size} ended with {status} at: {last[:200]}")
+        return saved
+
     def close(self):
-        """End the shared connection."""
-        if self.master is not None:
-            self.master.terminate()
-            self.master.wait()
-            self.master = None
+        """End the client and then the machine's half, which removes all that
+        the check made; returns whether it said that nothing is left."""
+        if self.running is not None and self.running.poll() is None:
+            self.running.kill()
+            self.running.wait()
+        if self.master is None:
+            return True
+        try:
+            self.master.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            status = self.master.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            self.master.kill()
+            status = self.master.wait()
+        self.reader.join(timeout=10)
+        # A refusal has made nothing, and ssh's own 255 before `ready` is a
+        # connection that was never made.
+        return status in (0, 4) or (status == 255 and not self.fingerprint_known())
 
-    def give(self, path, data):
-        """Write a root's file of the machine."""
-        subprocess.run([*self.ssh, f"umask 077; cat > {path}"], cwd=self.state, input=data,
-                       check=True)
-
-    def idle(self):
-        """End unless nobody is signed in and nothing of an earlier run is
-        there, which clean() would otherwise remove."""
-        if self.command("loginctl list-sessions --no-legend --no-pager | "
-                        "awk '$2 >= 1000 && $2 < 60000' | wc -l") != "0":
-            raise RuntimeError("somebody is signed in")
-        if self.command(f"id {USER} 2> /dev/null; ls -d {PLACE} 2> /dev/null; :"):
-            raise RuntimeError(f"the machine has {USER} or {PLACE} already")
-
-    def enrol(self):
-        """Make the account and the listener."""
-        self.command(f"mkdir -p {PLACE} && chmod 700 {PLACE}")
-        self.give(f"{PLACE}/target.sh", TARGET.read_bytes())
-        self.give(f"{PLACE}/password", (PASSWORD + "\n").encode())
-        say(self.command(f"cd {PLACE} && sh target.sh {PLACE} enrol {USER} {PORT} < password"))
-        # The desktop has the system's own settings of the saver, which target.sh
-        # turns off.
-        self.command(f"rm -f ~{USER}/.config/xfce4/xfconf/xfce-perchannel-xml/"
-                     f"xfce4-screensaver.xml; chpasswd < /dev/stdin << 'E'\n{USER}:{PASSWORD}\nE")
-        self.certificate()
-        self.install_as()
-
-    def clean(self):
-        """Remove all that the run made on the machine."""
-        said = subprocess.run([*self.ssh, f"rm -f /run/as; cp {PLACE}/target.sh /run/target.sh && "
-                               f"sh /run/target.sh {PLACE} clean; rm -f /run/target.sh; "
-                               f"! id {USER} 2> /dev/null && [ ! -e {PLACE} ]"], cwd=self.state,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-        for line in said.stdout.splitlines():
-            say(line)
-        if said.returncode:
-            raise RuntimeError("the machine is not as it was: " + said.stderr)
+    def fingerprint_known(self):
+        """Whether the check got as far as the listener."""
+        return hasattr(self, "fingerprint")
 
 
 def saver(desk):
@@ -138,71 +245,168 @@ def saver(desk):
     return desk.run(f"pgrep -u \"$(id -u)\" -f '{lock.DAEMON}' || :")
 
 
-def locked(guest):
-    """Open the desktop by the first client and lock it."""
-    desk = Desk(guest, USER, PASSWORD)
-    desk.client("frame", lock.DESKTOP, f"save {guest.state}/open.ppm")
-    desk.run("""until busctl --user --auto-start=no status org.xfce.ScreenSaver > /dev/null 2>&1
-        do sleep 0.5; done
-        xfce4-screensaver-command --lock > /dev/null""")
-    end = time.monotonic() + 20
-    while not lock.active(desk):
-        if time.monotonic() > end:
-            raise RuntimeError("the saver did not lock the desktop")
-        time.sleep(0.5)
-    say("a client of 1366x768 saw the desktop, and it is locked, the saver process "
-        + saver(desk))
-    return desk
+def at(size, across, down):
+    """A pixel's place on a screen of that size, from the place's distance to
+    the screen's middle, where the prompt is."""
+    width, height = map(int, size.split("x"))
+    return f"{width // 2 + across} {height // 2 + down}"
 
 
-def clients(guest, desk):
-    """What clients of any size get of the locked desktop."""
-    first = saver(desk)
-    begin = time.monotonic()
-    guest.client("frame", lock.prompted(desk), "pixel 1200 300 0e495b",
-                 f"save {guest.state}/prompt-1280x720.ppm", options=SIZE)
-    say("a client of 1280x720 had the prompt, %.1f s after it began to connect"
-        % (time.monotonic() - begin))
-    lock.sizes(guest, desk)
-    if not first or saver(desk) != first:
-        raise RuntimeError(f"the saver was {first or 'gone'} and is {saver(desk) or 'gone'}")
-    say("clients of 1280x720, 1600x900 made 1024x768 and 800x1400 saw the prompt with no key, "
-        "and the saver is still " + first)
-    lock.unlock(desk, "\r")
-    say("a wrong password was refused, and the right one opened the desktop")
+def steps(guest):
+    """The check's steps, by their numbers and what each asks. The first ones'
+    pixels are those of lock.py: the desktop, the black of the saver, and the
+    prompt's background and its bar for a wrong password."""
+    desk = Desk(guest, USER, guest.password)
+    first, second, third = "1366x768", "1280x720", "1600x900"
+    found = {}
+
+    def sign_in_and_lock():
+        # The session asks the saver to show the desktop for each new client,
+        # so the lock waits until it has.
+        guest.visit(first, "frame 60000", f"{lock.DESKTOP} 60000",
+                    f"save {guest.state}/1-desktop.ppm", lock.served(desk, """
+            until busctl --user --auto-start=no status org.xfce.ScreenSaver > /dev/null 2>&1 &&
+                ! pgrep -u "$(id -u)" -f '[r]dp-xfce show' > /dev/null; do sleep 0.2; done
+            xfce4-screensaver-command --lock > /dev/null
+            until hidden; do sleep 0.2; done"""), "pixel 1300 300 000000 10000",
+                    f"save {guest.state}/2-locked.ppm")
+        found["saver"] = saver(desk)
+        if not found["saver"] or not lock.active(desk):
+            raise RuntimeError("the desktop is not locked once its client has left")
+        say(f"1, 2: a client of {first} saw the desktop, and then black once the saver had "
+            f"locked it; the saver is process {found['saver']}")
+
+    def prompt(size, name, *more):
+        took = guest.visit(size, "frame", f"pixel {at(size, 500, -100)} 0e495b",
+                           f"save {guest.state}/{name}.ppm", *more)
+        if not lock.active(desk):
+            raise RuntimeError("the desktop is open")
+        if took > PROMPT_LIMIT:
+            raise RuntimeError(f"the prompt came {took:.1f} s after the client's start")
+        return took
+
+    def another_size():
+        took = prompt(second, "3-prompt", lock.prompted(desk))
+        say(f"3: a client of {second} saw the prompt {took:.1f} s after its start, with no key")
+
+    def wrong():
+        lock.dismiss(desk)
+        took = prompt(third, "4-prompt", lock.prompted(desk),
+                      f"unicode {secrets.token_hex(12)}", "unicode \r",
+                      f"pixel {at(third, -143, 24)} b14d30", lock.refused(desk), "wait 3000",
+                      lock.served(desk, "hidden"), f"save {guest.state}/4-refused.ppm")
+        say(f"4: a client of {third} saw the prompt after {took:.1f} s, and its wrong password "
+            "was refused")
+
+    def right():
+        lock.dismiss(desk)
+        guest.visit(first, "frame", lock.PROMPT, lock.prompted(desk), f"unicode {guest.own}",
+                    "unicode \r", lock.opened(desk), lock.DESKTOP,
+                    f"save {guest.state}/5-open.ppm")
+        if lock.active(desk):
+            raise RuntimeError("the saver still hides the desktop")
+        say(f"5: a client of {first} typed the right password and saw the desktop")
+
+    def same_saver():
+        now = saver(desk)
+        if now != found["saver"]:
+            raise RuntimeError(f"the saver was process {found['saver']} and is {now or 'gone'}")
+        say(f"6: the saver is still process {now}")
+
+    return (("1, 2: sign in and lock", sign_in_and_lock), ("3: a client of another size", another_size),
+            ("4: a wrong password", wrong), ("5: the right password", right),
+            ("6: the saver runs on", same_saver))
+
+
+def look(guest):
+    """After a failed step, keep a picture of what a new client sees."""
+    try:
+        guest.visit("1366x768", "frame", "wait 3000", f"save {guest.state}/failed.ppm")
+        say("failed.png is what a new client saw 3 s later")
+    except (OSError, RuntimeError) as why:
+        say(f"no picture of the failure: {why}")
+
+
+def kept(guest):
+    """The files of DIR that hold one of the passwords."""
+    return [path.name for path in guest.state.rglob("*") if path.is_file()
+            and any(word.encode() in path.read_bytes() for word in (guest.password, guest.own))]
+
+
+def run(guest, kernel="-", system="-"):
+    """Run the check on the machine and leave it as it was; returns the status."""
+    def on_signal(number, _frame):
+        """Stop at a signal, the machine's half's or the clock's among them."""
+        raise Stopped({signal.SIGUSR1: guest.why, signal.SIGALRM: f"{LIMIT} seconds are over"}
+                      .get(number, f"signal {number}"))
+
+    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1, signal.SIGALRM)
+    for number in signals:
+        signal.signal(number, on_signal)
+    signal.alarm(LIMIT)
+    status, step = 1, "0: the account and the listener"
+    try:
+        guest.open(kernel, system)
+        for step, work in steps(guest):
+            work()
+        status = 0
+    except Stopped as why:
+        status = 3 if guest.ready.is_set() and guest.fingerprint_known() else 4
+        print(f"lockcheck: stopped at step {step}: {why}", file=sys.stderr)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
+        print(f"lockcheck: fail: step {step}: {why}", file=sys.stderr)
+        try:
+            look(guest)
+        except Stopped as again:
+            print(f"lockcheck: stopped after the failure: {again}", file=sys.stderr)
+            status = 3
+    finally:
+        for number in signals:
+            signal.signal(number, signal.SIG_IGN)
+        clean = guest.close()
+    if found := kept(guest):
+        print(f"lockcheck: fail: a password is in {' '.join(found)}", file=sys.stderr)
+        status = status or 1
+    if not clean:
+        print(f"lockcheck: fail: left on the machine: {'; '.join(guest.left) or 'not known'}",
+              file=sys.stderr)
+        status = 5
+    say("pass" if status == 0 else f"ends with {status}")
+    return status
+
+
+def lenovo(state):
+    """Run the check on the LENOVO, under its lock."""
+    where = subprocess.run(
+        ["sh", "-c", '[ -n "${RACH2_MACHINE_ADDRESS:-}" ] || . "$HOME/.config/rach2/machine"\n'
+         'printf "%s\\n" "${RACH2_MACHINE_KEY:-$HOME/.ssh/id_ed25519_rach2_lenovo}" '
+         '"root@$RACH2_MACHINE_ADDRESS"'], stdout=subprocess.PIPE, text=True, check=True)
+    key, machine = where.stdout.split()
+    probe = subprocess.run(["nix-build", "--no-out-link", str(ROOT / "tools/lenovo/memaccept")],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
+    held = ["sh", str(ROOT / "tools/flow/lenovo_lock.sh")]
+    if subprocess.run([*held, "take", CARD], check=False).returncode:
+        return 4
+    status = run(Remote(Path(probe.stdout.strip()) / "bin/rdp-probe", state, ["-i", key, machine]),
+                 KERNEL, SYSTEM)
+    if status in (3, 5):
+        say(f"the LENOVO's lock stays taken for {CARD}")
+    elif subprocess.run([*held, "free", CARD], check=False).returncode:
+        say(f"the LENOVO's lock for {CARD} could not be freed")
+    return status
 
 
 def main(args):
-    """Run the checks on the machine that `args` name; returns the status."""
-    if len(args) < 3 or not args[-1].startswith("root@"):
-        print("usage: lockcheck.py DIR PROBE SSH-ARGUMENT...", file=sys.stderr)
+    """Run the check as the usage says; returns the status."""
+    on_lenovo = len(args) == 2 and args[0] == "--lenovo"
+    if not on_lenovo and (len(args) < 3 or not args[-1].startswith("root@")):
+        print("usage: lockcheck.py --lenovo DIR | DIR PROBE SSH-ARGUMENT...", file=sys.stderr)
         return 2
-    state = Path(args[0]).resolve()
-    state.mkdir(parents=True)
-    guest = Remote(Path(args[1]).resolve(), state, args[2:])
-    status = 1
-    try:
-        guest.open()
-        guest.idle()
-        try:
-            guest.enrol()
-            desk = locked(guest)
-            clients(guest, desk)
-            status = 0
-        finally:
-            log = subprocess.run([*guest.ssh, f"cat {PLACE}/rdp/rdpd.log"], cwd=state,
-                                 stdin=subprocess.DEVNULL, capture_output=True, check=False)
-            (state / "rdpd.log").write_bytes(log.stdout)
-            guest.clean()
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
-        status = 1
-        print(getattr(why, "output", None) or "", file=sys.stderr)
-        print(f"lockcheck: fail: {why}", file=sys.stderr)
-    finally:
-        guest.close()
-    if not status:
-        say("pass")
-    return status
+    state = Path(args[1 if on_lenovo else 0]).resolve()
+    state.mkdir(mode=0o700, parents=True)
+    if on_lenovo:
+        return lenovo(state)
+    return run(Remote(Path(args[1]).resolve(), state, args[2:]))
 
 
 if __name__ == "__main__":
