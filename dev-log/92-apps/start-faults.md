@@ -414,6 +414,43 @@ The code cannot simply omit the remote flush of a COW copy. Other threads of its
 
 No kernel repair goes into this fix-up. The stock x86-64 kernel and the two scratch variants linked, and each measured guest shut down after its rows. The program completed all nine rows twice on stock Rach2 and Linux, all nine once on the first scratch kernel, and the three COW rows once on the second scratch kernel, on WSL alone. The experiment used no LENOVO, install, full suite, host tests or review. There is no operational kernel change for i686 or the lock checker to prove in this study.
 
+## Combining concurrent COW flushes
+
+Issue #6848 takes the first step of the repair on `later/volume-study`. The page-table lock remains the one lock for an address space: reclaim's changes, huge page splits, notifier registration and KVM's check and map of an entry all rely on it. Splitting leaves off from it would require changes to those contracts. A prepared copy now queues its entry change before waiting for that lock (`cow_copy_batch`), so its next holder can install several independent copies and flush their span together. The page-table lock covers entry revalidation, reverse maps and resident counts up to the flush. Each fault keeps its source reference through revalidation and any replaced mapping's reference through the acknowledgement. The switch, idle-space and deferred-flush handshakes are the existing ones. Notified changes, changes under the big lock, copies into other spaces, and permission-only changes keep their individual path.
+
+The baseline is the kernel linked from 282315cd66 (its kernel sources are those of 7455d73cf8); the repair is 9cfd45fd52. Both were linked on the Mac. In the testing host's WSL the same static musl build of `page-faults.c` ran in fresh overlays of a 512 MiB ext2 root with a 64 MiB swap partition, with four processors, 8 GiB and virtio block under KVM. The guest ran only the test programs, with no external network and with `rach2.cycleaccount`. The nine rows use the same mappings, passes and thread counts as above. The host's one-minute load was 46.28/48.12 for the baseline and 48.12/46.88 for the repair. The high and changing load affects the times, including the anonymous rows that take the same path on both kernels. The [thread rows](start-faults/cow-batch-rows.tsv) give the measured times and counts.
+
+| Operation | Touchers / other threads | Minor faults per toucher | System us/fault before | System us/fault after | Elapsed us/fault before | Elapsed us/fault after |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Anonymous write | 1 / 0 | 65536 | 2.81 | 1.16 | 2.79 | 1.17 |
+| Anonymous write | 4 / 0 | 65536 | 4.38 | 3.63 | 4.49 | 3.94 |
+| Anonymous write | 1 / 3 | 65536 | 1.04 | 0.85 | 1.05 | 1.20 |
+| Cached file read | 1 / 0 | 32768 | 3.30 | 2.93 | 6.35 | 5.11 |
+| Cached file read | 4 / 0 | 32768 | 7.11 | 8.39 | 9.30 | 10.27 |
+| Cached file read | 1 / 3 | 32768 | 3.17 | 1.95 | 5.35 | 6.26 |
+| Fork COW | 1 / 0 | 65536 | 5.13 | 1.65 | 5.50 | 1.84 |
+| Fork COW | 4 / 0 | 65536 | 98.85 | 72.94 | 100.39 | 73.48 |
+| Fork COW | 1 / 3 | 65536 | 22.40 | 20.26 | 22.85 | 20.36 |
+
+All rows completed with no major faults, the file sums right and the checked bytes of every parent unchanged after the child exited. A second pair of boots ran the four-toucher COW row alone with `/proc/stat` read before and after the program, including its mapping, fork and exit. The host's load was 41.22/40.48 and 40.48/38.92 respectively.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Minor faults of the touchers | 262144 | 262144 |
+| System us/fault | 108.15 | 74.69 |
+| Elapsed us/fault | 109.13 | 75.35 |
+| Remote shootdown rounds | 260227 | 201463 |
+| IPIs | 761346 | 572160 |
+| Deferred targets | 197 | 85 |
+
+The four-touch COW row took 26% and 31% less system CPU per fault in the two comparisons. In the counted run, shootdown rounds fell 23% and IPIs 25%. The main remaining cost is still synchronous invalidation under the lock. The per-leaf lock work and wider file fault-around remain open, as does the measurement of the changed kernel in connected Firefox starts on a lightly loaded host.
+
+### Proof
+
+The i686 and x86-64 kernels linked with the Mac cross compilers, and their four-processor KVM guests on WSL ran `cowfork`, `mapmusl`, `privatefilemusl`, `threadmusl`, [cow-same-page.c](start-faults/cow-same-page.c) and `latemusl` directly on the ext2 fixture. The same-page check has four threads read each of 2048 shared pages before storing to distinct bytes of it, checks every thread's store and checks the parent's bytes after the child exits. Every program returned 0 on both architectures. `latemusl` ran all nine of its cases for 10 s on the fixture's disposable swap partition, with no failed operation. Its fork case met a page out of memory 14 times on x86-64 and once on i686, and its zero case did so 320 and 222 times respectively. Each boot powered off after its checks. The same programs ran on the lock checker's kernels, also built on the Mac, in four-processor KVM guests on WSL. All returned 0. Each checker ended still enabled, with zero reports and zero reports not made.
+
+The initial boot fixture used a script as its init where the kernel needs an ELF program. Replacing it with a compiled launcher fixed the fixture. A later run was stopped after its buffered serial output appeared to stand; the completed comparison above uses an unbuffered reader. No full suite, host test, review, install or LENOVO step ran. The pin and registered-notifier cases need their own checks before a further change of the entry locking, and no connected Firefox start was measured in this step.
+
 ## Cost of an open
 
 An openat costs Rach2 half of what it costs Linux when the names are cached, nothing else runs and nothing is watched, and two to four times as much when an inotify watch is anywhere on the file system and other threads make calls. In a Firefox start no one cause carries most of the opens' time, so this section ends in a plan and no kernel code is changed. It compares 7455d73cf with the source of Linux 6.12.115 by reading, runs [open-calls.c](start-faults/open-calls.c) on both kernels, and counts the steps in a scratch build.
