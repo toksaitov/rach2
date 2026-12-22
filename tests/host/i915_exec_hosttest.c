@@ -1912,6 +1912,23 @@ static void park_per_call(void)
     close_handle(&file_a, b);
 }
 
+/** Leave a shadow just used in the pool, and nothing else: its page. */
+static void leave_shadow(uint32_t b)
+{
+    struct drm_i915_gem_exec_object2 o;
+    struct drm_i915_gem_execbuffer2 a;
+
+    i915_gem_pool_trim(dev_a, I915_POOL_ALL);
+    entry_init(&o, b);
+    args_init(&a, &o, 1, I915_EXEC_RENDER);
+    a.batch_len = 8;
+    CHECK(execbuf(&a) == 0, "last pass: a batch that leaves its shadow");
+    idle();
+    CHECK(dev_a->gt.pool[0] && dev_a->gt.pool[0]->base.refs == 1u &&
+              i915_gem_pool_trim(dev_a, I915_POOL_SHRINK) == 0,
+          "last pass: the shrinker's scan leaves it");
+}
+
 /**
  * 84-176: a waited call's signal retires its engine at once and leaves the
  * GT awake, and the retire worker parks it as Linux's engines park: the
@@ -1933,7 +1950,10 @@ static void park_after_delay(void)
     int i, p, u, kernel = 1;
 
     idle();
+    leave_shadow(b);
     i915_gt_retire_requests(dev_a);
+    CHECK(!dev_a->gt.awake && dev_a->gt.pool[0] && dev_a->gt.pool[0]->base.refs == 1u,
+          "delay: the park leaves the shadow just used");
     p = parks;
     u = unparks;
     sw = dev_a->gt.park_switches;
@@ -2184,23 +2204,6 @@ static void submit_reclaim(void)
     close_handle(&file_a, reclaim_batch);
     close_handle(&file_a, t);
     close_handle(&file_a, b);
-}
-
-/** Leave a shadow just used in the pool, and nothing else: its page. */
-static void leave_shadow(uint32_t b)
-{
-    struct drm_i915_gem_exec_object2 o;
-    struct drm_i915_gem_execbuffer2 a;
-
-    i915_gem_pool_trim(dev_a, I915_POOL_ALL);
-    entry_init(&o, b);
-    args_init(&a, &o, 1, I915_EXEC_RENDER);
-    a.batch_len = 8;
-    CHECK(execbuf(&a) == 0, "last pass: a batch that leaves its shadow");
-    idle();
-    CHECK(dev_a->gt.pool[0] && dev_a->gt.pool[0]->base.refs == 1u &&
-              i915_gem_pool_trim(dev_a, I915_POOL_SHRINK) == 0,
-          "last pass: the shrinker's scan leaves it");
 }
 
 /**

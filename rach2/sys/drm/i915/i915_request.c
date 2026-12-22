@@ -904,9 +904,11 @@ static void request_release(struct i915_request *rq)
  * Linux's __gt_park adds to its awake time. Each engine's user interrupt,
  * armed since its first request of the GT's wake, is let go, as Linux's
  * engine park disarms its breadcrumbs (gt/intel_engine_pm.c:280,
- * gt/intel_breadcrumbs.c:317-324, 266-272). The pool's idle shadows go,
- * since no retire pass runs to age them while the GT sleeps. The hold on
- * the device the unpark took goes last. */
+ * gt/intel_breadcrumbs.c:317-324, 266-272). The pool keeps what the
+ * shrinker leaves in it, 1 MiB at most, since clients that draw again after
+ * a pause of a few milliseconds would each wait in reclaim for a new shadow
+ * while memory is short; no retire pass ages those while the GT sleeps, but
+ * the shrinker does. The hold on the device the unpark took goes last. */
 static void gt_park(struct drm_i915_private *i915)
 {
     struct i915_gt *gt = &i915->gt;
@@ -922,7 +924,7 @@ static void gt_park(struct drm_i915_private *i915)
         }
     }
     i915_gt_park(i915);
-    i915_gem_pool_trim(i915, I915_POOL_IDLE);
+    i915_gem_pool_trim(i915, I915_POOL_SHRINK);
     /* The unpark's hold on the device, as Linux's GT wakeref. */
     i915_rpm_put(i915);
 }

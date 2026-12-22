@@ -2799,13 +2799,13 @@ void i915_gem_unplug(struct drm_i915_private *i915);
  * pool_free_older_than frees the nodes idle for HZ: a shadow whose only
  * reference is the pool's is idle, since a request holds its batch's objects
  * until the chip is past it, and its idle time runs from the first trim that
- * found it so. The retire pass drops the stale ones, the GT's park every idle
- * one, and the unplug all. The shrinker leaves 1 MiB of those in use within
- * the second, where Linux's may take any: a program that draws needs one for
- * each batch, and would wait for its page in reclaim at every draw while
- * memory is short; `i915_gem_pool_last` takes the rest. Returns the frames
- * freed with the idle shadows dropped. A dropped shadow is unbound and freed
- * as the shrinker's purge unbinds and truncates an object.
+ * found it so. The retire pass drops the stale ones and the unplug all. The
+ * shrinker and the GT's park leave 1 MiB of those in use within the second,
+ * where Linux's may take any: a program that draws needs one for each batch,
+ * and would wait for its page in reclaim at every draw while memory is short;
+ * `i915_gem_pool_last` takes the rest. Returns the frames freed with the idle
+ * shadows dropped. A dropped shadow is unbound and freed as the shrinker's
+ * purge unbinds and truncates an object.
  */
 uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how);
 
