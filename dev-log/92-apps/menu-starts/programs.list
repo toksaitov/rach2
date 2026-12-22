@@ -1,5 +1,4 @@
-# The programs of owner-apps.md that task 6696 starts in each session, in
-# order: NAME WAIT SETTLE NET TITLE ENTRY..., as run.sh `starts` reads them.
+# The programs that task 6696 starts in each session, in order: NAME WAIT SETTLE NET TITLE ENTRY..., as run.sh `starts` reads them.
 # WAIT is how long the first window may take, SETTLE how long it draws before
 # the picture, NET `net` when the program has the network during its start,
 # TITLE an extended expression for the title and application id, separated

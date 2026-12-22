@@ -300,13 +300,12 @@ Pages: new `swapon.2`; `brk.2`, `cachestat.2`, `execve.2`, `fork.2`, `ioctl.2`, 
 | `xhci-thread.md`, `mouse-hub.md` | #6621, #6638 |
 | `rider-backend.md` | #6594 |
 | `unity-segv.md` | #6643 |
-| `owner-apps.md`, `crysis-owner.md` | #6680, #6682 to #6685 |
 | `install-proof.md`, `menu-starts.md` | #6689, #6696 |
 | `user-test.md` | #6639, #6690 |
 | `end-batch.md` | #6705, #6709 |
 | `end-list.md`, `rdp-results.md`, `upstream.md` | changed, not new |
 
-The scripts and programs beside them, in the directories of the same names, are the loads and steps the records ran. Those that boot or write the LENOVO are `lenovo-swap/swappart.sh` and `datacheck.py`, `memaccept-trial/{trial,settings}.sh`, `writeback-holds/trial.sh`, `xhci-thread/measure.sh`, `mouse-hub/camrun.sh`, `ncq-trial/step.sh` and `ncqcheck.py`; `crysis-owner/proof.sh`, `install-proof/desk.sh`, `portal2-sdl/run.sh` and `user-test-lenovo/` run programs there as the owner, on copies, with the owner's home read only. `lenovo-swap/install.py` runs in QEMU only.
+The scripts and programs beside them, in the directories of the same names, are the loads and steps the records ran. Those that boot or write the LENOVO are `lenovo-swap/swappart.sh` and `datacheck.py`, `memaccept-trial/{trial,settings}.sh`, `writeback-holds/trial.sh`, `xhci-thread/measure.sh`, `mouse-hub/camrun.sh`, `ncq-trial/step.sh` and `ncqcheck.py`; `install-proof/desk.sh`, `portal2-sdl/run.sh` and `user-test-lenovo/` run programs there as the owner, on copies, with the owner's home read only. `lenovo-swap/install.py` runs in QEMU only.
 
 ## Left for later in end-batch.md, and why
 
@@ -316,7 +315,7 @@ The scripts and programs beside them, in the directories of the same names, are 
 * Beside end-batch.md, [ncq.md](ncq.md)'s "Left" for the queued commands: the swap writer keeps one request in flight; the queue is at most 8 deep where SATA allows 32; a failure the device's log does not name fails every command in flight with EIO, where libata retries those it does not blame.
 * Seen once and not again: an i686 writer 6 minutes in D state in `bcache_wait_unheld` before its fix (#6617); a period lost from Mousepad's line at `1687f4b54` (#6639); xfsettingsd killed at a run's teardown ([install-proof.md](install-proof.md)); the accounts case's hang (#6541); d3d11's death (#6511); and the doubts carried from [end-list.md](end-list.md).
 * The testing host's own stands: holds of the big lock over 16 ms in reclaim on the testing host, each after as long a stretch without a tick (#6613), and SSH probes over 3 s inside Hyper-V's stands of every guest ([host-stand.md](host-stand.md)). They are the host's, as the testing skill tells them apart.
-* Programs and the NixOS system, no kernel fault: Rider's narrow New Solution dialog, Zoom's output slider, OBS's skipped frames at its start, wlan0's DORMANT state, VS Code's slow git through the GNU root (#6690); LibreOffice's light look, Mousepad's slow first start, the remote desktop's designed refusals ([menu-starts.md](menu-starts.md)); the GNU root's programs in bwrap seeing other accounts as nobody, Unity Hub's fixed store path ([owner-apps.md](owner-apps.md)); 397 names left out of the commands list (#6698); mpv's SIGSEGV from FFmpeg's v4l2 demuxer, and the 66 entries of [upstream.md](upstream.md), each worked around or harmless here.
+* Programs and the NixOS system, no kernel fault: Rider's narrow New Solution dialog, Zoom's output slider, OBS's skipped frames at its start, wlan0's DORMANT state, VS Code's slow git through the GNU root (#6690); LibreOffice's light look, Mousepad's slow first start, the remote desktop's designed refusals ([menu-starts.md](menu-starts.md)); the GNU root's programs in bwrap seeing other accounts as nobody, Unity Hub's fixed store path ([end-batch.md](end-batch.md)); 397 names left out of the commands list (#6698); mpv's SIGSEGV from FFmpeg's v4l2 demuxer, and the 66 entries of [upstream.md](upstream.md), each worked around or harmless here.
 * Kept out of the release on purpose: `later/firefox-crash-dump`, whose cbb725252 lets the maker of a user namespace trace the processes in it and needs a review of its own (#6407); `task/6490`'s port of `vendor/hostap`'s patch, which waits for the GNU root's next rebuild.
 * Waiting for the owner, with no code: the remote desktop from the owner's clients (#6690, #6598), Unity in the owner's session (#6614, #6586), the remote Xfce settings left in `~/.config/rdp-xfce` (#6682), `rach2-steam-launcher` in the owner's profile (#6678, #6689), Portal 2 online (#6678), and Windows's remote desktop as a reference (#6071).
 

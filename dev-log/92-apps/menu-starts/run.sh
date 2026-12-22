@@ -1,7 +1,7 @@
 #!/bin/sh
 # run.sh: task 6696's run on the testing host: the installed system of a
 # commit in QEMU, an account of the run's own with the fixture home beside
-# this file, and every program of owner-apps.md started from its menu entry
+# this file, and every program of programs.list started from its menu entry
 # in the machine's session and in the remote one.
 #
 #   sh run.sh start            boot the machine

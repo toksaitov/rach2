@@ -1,8 +1,7 @@
 # The owner's programs on the LENOVO, which installcheck.sh finds by their
 # commands in the owner's PATH before an install and after it: those of the
-# owner's menu, of the owner's Nix profile and of the command line, as
-# dev-log/92-apps/owner-apps.md lists them. A line is a command and the
-# program's name.
+# owner's menu, of the owner's Nix profile and of the command line. A line
+# is a command and the program's name.
 blender Blender
 chatgpt ChatGPT
 claude-desktop Claude

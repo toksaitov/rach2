@@ -1,6 +1,6 @@
 # The owner's programs from the menu on the update of 6b767654d
 
-Task 6696 started each program of [owner-apps.md](owner-apps.md) from its menu entry on the installed system of 6b767654d, the update the LENOVO took at 00:40 on 21 December (UTC+6), in QEMU, in the machine's session and in the remote one, as an account of the run's own with a fixture home. All 36 starts in each session reached a first window, and every program that the fixture gives settings found them. Two faults of the sessions became cards: over RDP the login keyring is never unlocked, so Slack shows only gnome-keyring's prompt and Claude stays black (task 6700); and a login at the window within 10 s of `loginctl terminate-user` fails after 90 s (task 6701).
+Task 6696 started each program of [programs.list](menu-starts/programs.list) from its menu entry on the installed system of 6b767654d, the update the LENOVO took at 00:40 on 21 December (UTC+6), in QEMU, in the machine's session and in the remote one, as an account of the run's own with a fixture home. All 36 starts in each session reached a first window, and every program that the fixture gives settings found them. Two faults of the sessions became cards: over RDP the login keyring is never unlocked, so Slack shows only gnome-keyring's prompt and Claude stays black (task 6700); and a login at the window within 10 s of `loginctl terminate-user` fails after 90 s (task 6701).
 
 ## How the step ran
 

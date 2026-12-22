@@ -29,7 +29,7 @@ These hold nothing; they wait for the sitting at the end of the open work, or fo
 * The remote desktop from the owner's clients (#6690, #6598): U26 by Jump Desktop and by Windows App at MAC's screen size, the Fn and Command keys, a reconnect by the LENOVO's Tailscale name, U37's sound heard on MAC, and U32 by the owner's hands. Of Microsoft's clients only Windows App 11.4.5 on MAC has run (#6383); Windows, iPhone and Android were not tried. No rebuild.
 * Unity in the owner's session: the Editor from the Hub with `-force-vulkan` and its `Editor.log`, and the Hub's stop on the keyring (#6614, #6586). No rebuild.
 * #6071: the remote desktop of Windows as a reference. No milestone; labelled `owner`. No rebuild.
-* The remote Xfce settings in `~/.config/rdp-xfce` were not copied into `~/.config`, which the remote session reads since #6677: Thunar's, gtk-3.0's, pulse's, dconf's and xfce4's copies there are newer ([owner-apps.md](owner-apps.md), #6682). The owner's choice. No rebuild.
+* The remote Xfce settings in `~/.config/rdp-xfce` were not copied into `~/.config`, which the remote session reads since #6677: Thunar's, gtk-3.0's, pulse's, dconf's and xfce4's copies there are newer (#6682). The owner's choice. No rebuild.
 * `rach2-steam-launcher` stays first in the owner's profile, ahead of the system's Steam entry, until `nix-env -e rach2-steam-launcher` (#6678, #6689). The owner's profile. No rebuild.
 * Portal 2's menu with Steam online has not been seen since the fix; offline runs end about 2 s after `SteamAPI_Init` (#6678, #6689). Needs the owner's sign-in. No rebuild.
 
@@ -72,14 +72,14 @@ These hold nothing; they wait for the sitting at the end of the open work, or fo
 | 6665 | landed | cc927f653, 1ea07b2f9 and 80a20f4e0 are cd27bf528 and 4a7c83fd9. |
 | 6673 | landed | bc1b4d516 is cefb6c7e2. |
 | 6682 | landed | 86eea7402 and 6d22b7d58. |
-| 6698 | landed | e04fd399a's line is in [owner-apps.md](owner-apps.md). |
+| 6698 | landed | e04fd399a. |
 | 6699 | obsolete | Its own modules, 1fbacedff and 09f01ec11, gave way to 5b91f170f's `nix/apps/tools`, which has the same programs. |
 
 * `build/flow/lenovo` on MAC is no longer read by anything (#6622). Remove it. No rebuild.
   * Left to the manager by #6709: it is on MAC.
 * The proof of the team keys' install, that a key from outside Tailscale is refused on the LENOVO, has not been shown (#6622). No rebuild.
   * Left to the manager by #6709: it needs the LENOVO.
-* `desktop.sh -p` rewrites the owner's `~/.config/xfce4/xfce4-screenshooter` ([owner-apps.md](owner-apps.md)). It should leave the owner's files alone. No rebuild.
+* `desktop.sh -p` rewrites the owner's `~/.config/xfce4/xfce4-screenshooter`. It should leave the owner's files alone. No rebuild.
   * Done by #6709 in f213c0fad. xfce4-screenshooter reads its settings at its start and writes them back at its exit (`src/main.c`, 248 and 331), with the run's folder among them. `-p` now runs it with `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` in a scratch directory under `/run`, which holds a copy of the account's settings made as the account, and removes it at the exit.
   * Proof in QEMU on 21 December, on the installed system and kernel built from the task's tree on `d5ba64f3f`, with no seat, with a desktop of `test` drawn by pixman and settings of three lines dated 1 January in `test`'s home. The milestone's `-p` kept a 1280x720 picture and rewrote the settings, nine lines with a new time, and made `~/.cache` and `~/.local/share`. The new `-p` kept the same picture, and the settings kept their bytes and time; nothing in `test`'s home was newer than the picture's start, with the settings there and without them, and no scratch directory was left. The run then ended with status 0.
 * #6336: no card records whether the LENOVO's GRUB core has been written again since its images lost their comment lines. The release's install writes it; check its log. Install.
@@ -110,7 +110,7 @@ Differences from Linux that hold nothing, and faults seen once and not seen agai
 * From #6690, seen and not filed: Rider's New Solution dialog is too narrow; Zoom's output slider reads 0; OBS skipped 8.5% and 4.6% of its frames at the start; wlan0 reads DORMANT while it carries traffic; VS Code's calls to git take 180 to 830 ms through the GNU root. Kernel, NixOS system or none.
 * mpv takes SIGSEGV at its exit from FFmpeg's v4l2 demuxer ([upstream.md](upstream.md)). None.
 * [menu-starts.md](menu-starts.md): LibreOffice draws its light look under the dark theme; Mousepad's first start once took 30 s; the remote desktop's Power and Wi-Fi windows show their designed refusals. NixOS system or none.
-* [owner-apps.md](owner-apps.md): programs of the GNU root in bwrap see other accounts as nobody; Unity Hub's own `.desktop` file names a fixed store path. GNU root or NixOS system.
+* Programs of the GNU root in bwrap see other accounts as nobody; Unity Hub's own `.desktop` file names a fixed store path. GNU root or NixOS system.
 * [install-proof.md](install-proof.md), #6690: xfsettingsd was killed for a bad read at a run's teardown, once in each, after the run had ended the session's bus before it, which a logout does not do. None.
 * #6571: a rename over an existing file still writes at once; Steam's case is not traced. Kernel.
 * #6541: the cause of the accounts case's hang was not found. None until seen again.
