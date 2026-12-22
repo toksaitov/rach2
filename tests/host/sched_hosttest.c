@@ -289,12 +289,19 @@ void signal_post(process_t *target, int signo)
     (void)signo;
 }
 
-/** Nothing: no process arms a timer of processor time, whose signal the
- * tick would leave for a holder of the big lock. */
+/* The marks of a thread past its RLIMIT_RTTIME that ticks left for a holder
+ * of the big lock, and the thread of the last. */
+static unsigned rttime_marks;
+static const process_t *rttime_marked;
+
+/** Count a mark of RLIMIT_RTTIME, the one signal of the tick here: no
+ * process arms a timer of processor time. */
 void proc_tick_signal(process_t *p, int signo)
 {
-    (void)p;
-    (void)signo;
+    if (signo == SIGXCPU) {
+        rttime_marks++;
+        rttime_marked = p;
+    }
 }
 
 /** 1: no suspend to idle holds a process. */
@@ -2605,6 +2612,87 @@ static void active_push(void)
     clock_ns = 0;
 }
 
+/** Give `p` the soft and hard RLIMIT_RTTIME `soft` and `hard`, in
+ * microseconds, and `policy` at the real-time priority `priority`. */
+static void rttime_set(process_t *p, unsigned long soft, unsigned long hard, int policy,
+                       unsigned int priority)
+{
+    p->rlim[RLIM_RTTIME].cur = soft;
+    p->rlim[RLIM_RTTIME].max = hard;
+    p->sched_policy = (uint8_t)policy;
+    p->rt_priority = (uint8_t)priority;
+    sched_priority_changed(p);
+}
+
+/** Take `n` ticks with no switch between them, and return the marks of
+ * RLIMIT_RTTIME they made. */
+static unsigned rttime_ticks(unsigned n)
+{
+    unsigned before = rttime_marks;
+
+    while (n-- > 0) {
+        sched_tick();
+    }
+    return rttime_marks - before;
+}
+
+/**
+ * The count of RLIMIT_RTTIME: a real-time thread is marked at the first tick
+ * past the lower of its limits in whole ticks, 25 of 4 ms for 100 ms, and at
+ * each after it. An ordinary thread, and one whose soft limit is unlimited,
+ * count nothing. A yield, a preemption and a wake that finds the thread
+ * still current keep the count; a wake from a sleep clears it, and a fork
+ * starts at 0.
+ */
+static void rttime_rows(void)
+{
+    static struct tgroup group;
+    process_t *p = &procs[0];
+
+    setup();
+    irq_flags = 0;
+    rttime_set(p, 100000, RLIM_INFINITY, SCHED_FIFO, 10);
+    CHECK(rttime_ticks(25) == 0 && p->rt_ticks == 25, "no mark within the soft limit");
+    CHECK(rttime_ticks(1) == 1 && rttime_marked == p, "the first tick past the limit marks it");
+    CHECK(rttime_ticks(3) == 3, "and so does each after it");
+    rttime_set(p, 1100000, 200000, SCHED_RR, 10);
+    CHECK(rttime_ticks(21) == 0 && rttime_ticks(1) == 1 && p->rt_ticks == 51,
+          "a hard limit below the soft one marks first, and a change of policy keeps the count");
+    p->rt_ticks = 0;
+    rttime_set(p, 100001, 100001, SCHED_RR, 10);
+    CHECK(rttime_ticks(26) == 0 && rttime_ticks(1) == 1, "a part of a tick counts as a whole one");
+
+    p->rt_ticks = 0;
+    rttime_set(p, RLIM_INFINITY, 4000, SCHED_FIFO, 10);
+    CHECK(rttime_ticks(10) == 0 && p->rt_ticks == 0, "an unlimited soft limit counts nothing");
+    rttime_set(p, 0, 0, SCHED_OTHER, 0);
+    CHECK(rttime_ticks(10) == 0 && p->rt_ticks == 0, "an ordinary thread is never counted");
+
+    rttime_set(p, 100000, 100000, SCHED_FIFO, 10);
+    (void)rttime_ticks(20);
+    procs[1].rt_ticks = 7;
+    procs[1].tg = p->tg = &group;
+    sched_fork(&procs[1], p);
+    procs[1].tg = p->tg = NULL;
+    CHECK(procs[1].rt_ticks == 0 && p->rt_ticks == 20, "a fork's child starts at 0");
+    (void)sched_wake_blocked(p);
+    CHECK(p->rt_ticks == 20, "a wake that finds the thread running keeps its count");
+    p->state = PROC_RUNNING;
+    rttime_set(&procs[3], RLIM_INFINITY, RLIM_INFINITY, SCHED_FIFO, 10);
+    p->sched_yielded = 1;
+    schedule();
+    CHECK(current_proc == &procs[3] && p->rt_ticks == 20, "a yield to a peer keeps the count");
+    rttime_set(&procs[3], RLIM_INFINITY, RLIM_INFINITY, SCHED_OTHER, 0);
+    sched_take_preempt();
+    CHECK(current_proc == p && p->rt_ticks == 20, "and so do its turns after it");
+    p->state = PROC_BLOCKED;
+    schedule();
+    CHECK(current_proc != p && p->rt_ticks == 20, "a sleep leaves the count to the wake");
+    (void)sched_wake_blocked(p);
+    CHECK(p->state == PROC_READY && p->rt_ticks == 0, "a wake from a sleep clears it");
+    setup();
+}
+
 /** Run every row; 0 when each passes, 1 otherwise. */
 int main(int argc, char **argv)
 {
@@ -2654,6 +2742,7 @@ int main(int argc, char **argv)
     tick_rr();
     tick_rt();
     rt_run_time();
+    rttime_rows();
     affinity_rows();
     nohz_accounting();
     nohz_switch();

@@ -3,7 +3,8 @@
  * the signals of the tick it leaves for a holder of the big lock
  * (`proc_tick_signal`, `proc_tick_signals_post`, `proc_tick_signals_own`),
  * `proc_alarm_set`, `proc_alarm_taken`, `proc_alarm_due_tick`,
- * `proc_alarm_at`, and `proc_wake_due`, the interrupt between ticks' part.
+ * `proc_alarm_at`, the signals of RLIMIT_RTTIME, and `proc_wake_due`, the
+ * interrupt between ticks' part.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
@@ -32,7 +33,11 @@
  * once it has sent SIGALRM until the signal is taken. A setting made
  * between the mark and the post posts the marked SIGALRM, once, as Linux
  * sends it at expiry. A thread's own return posts its SIGVTALRM and SIGPROF
- * and takes it off the list. A sleeper is made
+ * and takes it off the list. A thread marked past its RLIMIT_RTTIME gets
+ * SIGXCPU when its count has reached the soft limit, which moves on by a
+ * second in every thread of its process and no other, SIGKILL when it has
+ * reached the hard one, and nothing when it has slept since the mark or its
+ * soft limit is unlimited. A sleeper is made
  * runnable at its deadline tick and not before, under the run queues' lock,
  * a blocked process with no deadline is never made runnable by the tick,
  * and a running process is left as it is whatever its wakeup tick says. A
@@ -137,6 +142,7 @@ static int failures;
 static process_t sleeper, runner, follower;
 static process_t crowd[20];
 static int sleeper_posts, runner_posts, follower_posts, vtalrm_posts, prof_posts;
+static int xcpu_posts, kill_posts;
 static int sched_takes, sched_held;
 
 #define CHECK(c, detail)                                          \
@@ -293,6 +299,12 @@ void signal_post(process_t *target, int signo)
     if (signo == SIGPROF) {
         prof_posts++;
     }
+    if (signo == SIGXCPU && target == &runner) {
+        xcpu_posts++;
+    }
+    if (signo == SIGKILL && target == &runner) {
+        kill_posts++;
+    }
 }
 
 /** A tick at `now`: the pass without the big lock, and the post under it. */
@@ -400,6 +412,61 @@ static void own_rows(void)
               !proc_tick_signals_due(),
           "the thread's own return posts each signal once and leaves the list");
     cpu_table[0].current = NULL;
+}
+
+/** Mark `runner` past its RLIMIT_RTTIME after `ticks` ticks, and post what
+ * the mark asks for. */
+static void rttime_post(uint32_t ticks)
+{
+    runner.rt_ticks = ticks;
+    proc_tick_signal(&runner, SIGXCPU);
+    proc_tick_signals_post();
+}
+
+/** The signals of RLIMIT_RTTIME, by the count and the limits at the post,
+ * and the soft limit's move for the process alone. */
+static void rttime_rows(void)
+{
+    static struct tgroup ours, other;
+    process_t *list = proc_list, *next = runner.next, *last = sleeper.next;
+
+    proc_list = &runner;
+    runner.next = &follower;
+    follower.next = &sleeper;
+    sleeper.next = NULL;
+    runner.tg = follower.tg = &ours;
+    sleeper.tg = &other;
+    proc_rlimit_store(&sleeper, RLIM_RTTIME, 100000, 1200000);
+    proc_rlimit_store(&runner, RLIM_RTTIME, 100000, 1200000);
+    CHECK(follower.rlim[RLIM_RTTIME].cur == 100000 && follower.rlim[RLIM_RTTIME].max == 1200000,
+          "a limit is set in each thread of the process");
+    rttime_post(0);
+    CHECK(xcpu_posts == 0 && kill_posts == 0 && runner.rlim[RLIM_RTTIME].cur == 100000,
+          "a thread that slept since the mark gets no signal");
+    rttime_post(26);
+    CHECK(xcpu_posts == 1 && kill_posts == 0, "one past the soft limit gets SIGXCPU");
+    CHECK(runner.rlim[RLIM_RTTIME].cur == 1100000 && follower.rlim[RLIM_RTTIME].cur == 1100000 &&
+              runner.rlim[RLIM_RTTIME].max == 1200000 && sleeper.rlim[RLIM_RTTIME].cur == 100000,
+          "and the soft limit moves on by a second in its process alone");
+    rttime_post(27);
+    CHECK(xcpu_posts == 1 && kill_posts == 0, "which holds the next signal back for that second");
+    rttime_post(276);
+    CHECK(xcpu_posts == 2 && runner.rlim[RLIM_RTTIME].cur == 2100000,
+          "the second SIGXCPU moves the soft limit past the hard one");
+    rttime_post(301);
+    CHECK(xcpu_posts == 2 && kill_posts == 1 && runner.rlim[RLIM_RTTIME].cur == 2100000,
+          "the hard limit sends SIGKILL alone");
+    proc_rlimit_store(&runner, RLIM_RTTIME, 200000, 200000);
+    rttime_post(51);
+    CHECK(xcpu_posts == 2 && kill_posts == 2, "equal limits send SIGKILL and no SIGXCPU");
+    proc_rlimit_store(&runner, RLIM_RTTIME, RLIM_INFINITY, 200000);
+    rttime_post(51);
+    CHECK(xcpu_posts == 2 && kill_posts == 2, "an unlimited soft limit sends nothing");
+    proc_list = list;
+    runner.next = next;
+    follower.next = NULL;
+    sleeper.next = last;
+    runner.tg = follower.tg = sleeper.tg = NULL;
 }
 
 /** Sleepers wake at their deadline, and only blocked ones. */
@@ -749,6 +816,7 @@ int main(int argc, char **argv)
     alarm_rows();
     alarm_take_rows();
     own_rows();
+    rttime_rows();
     sleeper_rows();
     wide_rows();
     crowd_rows();

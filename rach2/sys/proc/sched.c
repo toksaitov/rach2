@@ -916,7 +916,7 @@ void sched_disown(process_t *p)
  * and takes its entity from its parent's (`fair_fork`), its weight, slice
  * and averages, with its queue in its group on the processor it starts on,
  * as Linux's sched_fork and sched_cgroup_fork (kernel/sched/core.c:
- * 4730-4840). Its RR slice is whole.
+ * 4730-4840). Its RR slice is whole, and it has run no real-time tick.
  */
 void sched_fork(process_t *child, process_t *parent)
 {
@@ -925,6 +925,7 @@ void sched_fork(process_t *child, process_t *parent)
     autogroup_fork(child, parent);
     flags = spin_lock_irqsave(&sched_lock);
     child->rr_used = 0;
+    child->rt_ticks = 0;
     (void)sched_clock_task(parent->cpu);
     fair_fork(child, parent);
     fair_set_task_rq(child, child->cpu);
@@ -1621,6 +1622,9 @@ static int sched_ready_queue(process_t *p, int wf)
             target = sched_choose(p);
         }
     } else {
+        if (waking) {
+            p->rt_ticks = 0;
+        }
         target = sched_allowed(p, p->cpu) ? p->cpu : sched_choose(p);
         if (!sched_cpu_idle(target)) {
             target = sched_rt_place(p, target);
@@ -2806,6 +2810,29 @@ static int sched_rr_tick(process_t *p, int me)
 }
 
 /**
+ * Count a tick the real-time thread `p` has run against its process's
+ * RLIMIT_RTTIME, and return 1 once the count is past the lower of the soft
+ * and the hard limit in whole ticks, rounded up, as Linux's watchdog does
+ * (kernel/sched/rt.c:2538-2560); nothing is counted while the soft limit is
+ * unlimited. A wake from a sleep clears the count (`sched_ready_queue`); a
+ * yield, a preemption or a move to another processor does not. The ticks
+ * of all processors come at the same times (`hr_next_tick`), so a move
+ * counts none twice. The limits change under the big lock, which the tick
+ * does not hold, so it may see a change one tick late. The run queues' lock
+ * is held.
+ */
+static int sched_rttime_tick(process_t *p)
+{
+    unsigned long soft = p->rlim[RLIM_RTTIME].cur, hard = p->rlim[RLIM_RTTIME].max;
+    unsigned long least = soft < hard ? soft : hard;
+
+    if (soft == RLIM_INFINITY) {
+        return 0;
+    }
+    return ++p->rt_ticks > least / TICK_US + (least % TICK_US != 0);
+}
+
+/**
  * The periodic tick's part, which the tick's handler alone calls, with
  * interrupts off: an RR slice, counted in ticks, an ordinary thread's
  * slice, the fair server's budget and the load balance are counted by the
@@ -2819,20 +2846,22 @@ static int sched_rr_tick(process_t *p, int me)
  * wakeup_preempt_rt asks a lower current task to switch
  * (kernel/sched/rt.c:1657-1658), its SCHED_RR slice runs out with a peer
  * of its priority queued (`sched_rr_tick`), or the fair server's turn
- * comes for the ordinary threads waiting (`fair_server_takes`). An
- * ordinary thread runs on until the class says otherwise (`fair_tick`,
- * Linux's task_tick_fair), or a real-time thread waits that the fair
- * server does not hold back. Then the periodic balance runs
- * (`fair_balance_tick`), which kicks a processor whose tick has stopped in
- * its idle wait to balance when this one is busy, as sched_tick calls
- * sched_balance_trigger
+ * comes for the ordinary threads waiting (`fair_server_takes`). One that
+ * has run past its RLIMIT_RTTIME without a sleep (`sched_rttime_tick`) has
+ * SIGXCPU left for a holder of the big lock, who sends it the signal its
+ * limits ask for (`proc_tick_signal`). An ordinary thread runs on until the
+ * class says otherwise (`fair_tick`, Linux's task_tick_fair), or a
+ * real-time thread waits that the fair server does not hold back. Then the
+ * periodic balance runs (`fair_balance_tick`), which kicks a processor
+ * whose tick has stopped in its idle wait to balance when this one is busy,
+ * as sched_tick calls sched_balance_trigger
  * (kernel/sched/fair.c:12426-12540, 12976-12990).
  */
 void sched_tick(void)
 {
     process_t *p = current_proc, *rt;
     uint32_t flags;
-    int me = (int)arch_cpu_id(), due = 0, kick;
+    int me = (int)arch_cpu_id(), due = 0, over = 0, kick;
 
     if (!p || !_sched_enabled) {
         return;
@@ -2844,6 +2873,7 @@ void sched_tick(void)
     } else if (!sched_fair_class(p)) {
         sched_charge_rt(p, me);
         (void)pelt_update_rt(me, fair_rqs[me].clock_task, 1);
+        over = sched_rttime_tick(p);
         due = sched_rr_tick(p, me) || sched_rt_outranks(me, p) ||
               (sched_fair_runnable(me) != 0 && fair_server_takes(me, p));
     } else {
@@ -2867,6 +2897,9 @@ void sched_tick(void)
     }
     if (p == this_cpu()->idle) {
         return;
+    }
+    if (over) {
+        proc_tick_signal(p, SIGXCPU);
     }
     if (!due) {
         sched_slice_rearm();

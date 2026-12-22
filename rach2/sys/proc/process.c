@@ -809,14 +809,67 @@ void proc_alarm_taken(process_t *p)
     spin_unlock_irqrestore(&timer_list_lock, flags);
 }
 
+/** The interrupts are off while the records change, since a tick on this
+ * processor may raise a soft limit inside the caller's hold of the big lock
+ * (`rttime_expire`). */
+void proc_rlimit_store(process_t *p, int slot, unsigned long cur, unsigned long max)
+{
+    uint32_t flags = kirq_save();
+    process_t *t;
+
+    for (t = proc_list; t; t = t->next) {
+        if (t->tg == p->tg) {
+            t->rlim[slot].cur = cur;
+            t->rlim[slot].max = max;
+        }
+    }
+    kirq_restore(flags);
+}
+
+/* The time by which a passed soft RLIMIT_RTTIME moves on, in microseconds. */
+#define RTTIME_AGAIN_US 1000000ul
+
+/**
+ * Send `p`, which the tick marked as past its RLIMIT_RTTIME, its signal, as
+ * Linux's check_thread_timers does at the thread's return to user mode
+ * (kernel/time/posix-cpu-timers.c:941-960, 6.12.115): SIGKILL at the hard
+ * limit, else SIGXCPU at the soft one, which then moves on by a second for
+ * the whole process, so that the signal comes again each second and
+ * getrlimit shows the limit moved, past the hard one too. Both go to the
+ * process. The count is read here and not at the mark, so a thread that has
+ * slept since gets none. The caller holds the big lock and no spinlock.
+ */
+static void rttime_expire(process_t *p)
+{
+    uint32_t flags = kirq_save();
+    const struct proc_rlimit *limit = &p->rlim[RLIM_RTTIME];
+    uint64_t ran = (uint64_t)p->rt_ticks * TICK_US;
+    unsigned long soft = limit->cur, hard = limit->max;
+    int signo = 0;
+
+    if (soft != RLIM_INFINITY && hard != RLIM_INFINITY && ran >= hard) {
+        signo = SIGKILL;
+    } else if (soft != RLIM_INFINITY && ran >= soft) {
+        signo = SIGXCPU;
+        soft = soft < RLIM_INFINITY - RTTIME_AGAIN_US ? soft + RTTIME_AGAIN_US : RLIM_INFINITY - 1u;
+        proc_rlimit_store(p, RLIM_RTTIME, soft, hard);
+    }
+    kirq_restore(flags);
+    if (signo != 0) {
+        signal_post(p, signo);
+    }
+}
+
 /**
  * Post the signals `sigs` of the tick to `p`, SIGVTALRM and SIGPROF as
- * they come and SIGALRM followed by the stop of its timer (`alarm_stop`),
- * as the tick would have posted them had it held the big lock. A periodic
- * timer runs again only once a SIGALRM is taken (`proc_alarm_taken`), so
- * while its SIGALRM is pending no tick marks another, and getitimer
- * reports no time left with the interval, as Linux does. The caller holds
- * the big lock, under which a record is freed, and no spinlock.
+ * they come, the one its RLIMIT_RTTIME asks for in place of SIGXCPU
+ * (`rttime_expire`), and SIGALRM followed by the stop of its timer
+ * (`alarm_stop`), as the tick would have posted them had it held the big
+ * lock. A periodic timer runs again only once a SIGALRM is taken
+ * (`proc_alarm_taken`), so while its SIGALRM is pending no tick marks
+ * another, and getitimer reports no time left with the interval, as Linux
+ * does. The caller holds the big lock, under which a record is freed, and
+ * no spinlock.
  */
 static void tick_signals_send(process_t *p, uint32_t sigs)
 {
@@ -825,6 +878,9 @@ static void tick_signals_send(process_t *p, uint32_t sigs)
     }
     if (sigs & (1u << SIGPROF)) {
         signal_post(p, SIGPROF);
+    }
+    if (sigs & (1u << SIGXCPU)) {
+        rttime_expire(p);
     }
     if (sigs & (1u << SIGALRM)) {
         signal_post(p, SIGALRM);
@@ -1114,6 +1170,7 @@ static void process_limits(process_t *p)
     p->rlim[RLIM_MEMLOCK].cur = p->rlim[RLIM_MEMLOCK].max = RLIM_MEMLOCK_DEFAULT;
     p->rlim[RLIM_NICE].cur = p->rlim[RLIM_NICE].max = 0;
     p->rlim[RLIM_RTPRIO].cur = p->rlim[RLIM_RTPRIO].max = 0;
+    p->rlim[RLIM_RTTIME].cur = p->rlim[RLIM_RTTIME].max = RLIM_INFINITY;
 }
 
 /** New directories, at / with umask 022 and one reference, or NULL. */

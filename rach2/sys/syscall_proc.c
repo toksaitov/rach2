@@ -8331,6 +8331,8 @@ long sys_getgroups(isr_params_t *params)
 
 #define RLIMIT_RTPRIO_RES 14
 
+#define RLIMIT_RTTIME_RES 15
+
 /* Linux's count of resources; a resource number at or past it is EINVAL. */
 #define RLIM_NLIMITS 16u
 
@@ -8356,6 +8358,8 @@ static int rlimit_slot(uint32_t resource)
         return RLIM_NICE;
     case RLIMIT_RTPRIO_RES:
         return RLIM_RTPRIO;
+    case RLIMIT_RTTIME_RES:
+        return RLIM_RTTIME;
     default:
         return -1;
     }
@@ -8390,7 +8394,6 @@ static void rlimit_for(const process_t *p, uint32_t resource, unsigned long *cur
 static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsigned long max)
 {
     int slot = rlimit_slot(resource);
-    process_t *t;
 
     if (slot < 0) {
         return 0;
@@ -8404,12 +8407,7 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
     if (slot == RLIM_NOFILE && max > (unsigned long)fd_nr_open) {
         return -EPERM;
     }
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == p->tg) {
-            t->rlim[slot].cur = cur;
-            t->rlim[slot].max = max;
-        }
-    }
+    proc_rlimit_store(p, slot, cur, max);
     return 0;
 }
 

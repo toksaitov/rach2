@@ -55,7 +55,8 @@ struct proc_rlimit {
 #define RLIM_MEMLOCK  6
 #define RLIM_NICE     7 /* the lowest nice value as 20 less it, Linux's */
 #define RLIM_RTPRIO   8 /* the highest real-time priority */
-#define RLIM_COUNT    9
+#define RLIM_RTTIME   9 /* microseconds a real-time thread runs with no sleep */
+#define RLIM_COUNT    10
 #define RLIM_INFINITY (~0UL)
 
 /* RLIMIT_MEMLOCK a process starts with, soft and hard, 8 MiB, which is
@@ -505,9 +506,12 @@ struct process {
     uint32_t bkl_entry;
     uint32_t bkl_cmd;
     /* The resource limits `prlimit64` keeps, by the RLIM_ slots: threads of
-     * the real user, open descriptors, and in bytes the address space, the
-     * stack, a core file, a file written and memory locked; soft and hard,
-     * inherited by fork and exec. */
+     * the real user, open descriptors, in bytes the address space, the
+     * stack, a core file, a file written and memory locked, the nice value
+     * and the real-time priority to be had without privilege, and the time a
+     * real-time thread may run without a sleep; soft and hard, the same in
+     * each thread of a process (`proc_rlimit_store`), inherited by fork and
+     * exec. */
     struct proc_rlimit rlim[RLIM_COUNT];
     /* The depth of `mem_reclaim` calls the process is in: while it is above
      * 0, its own allocations, the requests a writeback needs, may take from
@@ -679,13 +683,14 @@ struct process {
     uint64_t alarm_interval;
     uint64_t alarm_last;
     int alarm_fine; /* alarm_tick, interval and last are monotonic ns, not ticks */
-    /* The signals of the tick, as bits `1u << signo` of SIGALRM, SIGVTALRM
-     * and SIGPROF, that a tick found due without the big lock and left for a
-     * holder of it to post (`proc_tick_signal`), and the link of the list of
-     * records with any (`tick_post_next`, `tick_post_linked`), under the
-     * list's spinlock in process.c. `alarm_due` is set, under the timer
-     * list's lock, while the real-time timer's SIGALRM waits there, so that
-     * the timer pass marks it once, and cleared when the alarm is set again
+    /* The signals of the tick, as bits `1u << signo` of SIGALRM, SIGVTALRM,
+     * SIGPROF, and SIGXCPU for a real-time thread past its RLIMIT_RTTIME,
+     * that a tick found due without the big lock and left for a holder of it
+     * to post (`proc_tick_signal`), and the link of the list of records with
+     * any (`tick_post_next`, `tick_post_linked`), under the list's spinlock
+     * in process.c. `alarm_due` is set, under the timer list's lock, while
+     * the real-time timer's SIGALRM waits there, so that the timer pass
+     * marks it once, and cleared when the alarm is set again
      * (`proc_alarm_set`), which then posts the marked SIGALRM; while it is
      * set the timer reports no time left (`proc_alarm_due_tick`). */
     uint32_t tick_sigs;
@@ -865,6 +870,11 @@ struct process {
      * down; 0 at fork, and again once the slice has run out
      * (`sched_tick`). */
     uint32_t rr_used;
+    /* The ticks the thread has run in the real-time class since it last
+     * woke from a sleep, counted while its soft RLIMIT_RTTIME is not
+     * unlimited, as Linux's rt.timeout; 0 at fork. Its processor's tick
+     * writes it, and a wake, under the run queues' lock. */
+    uint32_t rt_ticks;
     /* Set while a suspend to idle holds the ordinary thread off its fair
      * queue, on the scheduler's list linked by `held_next`. */
     uint8_t sched_held;
@@ -1543,11 +1553,13 @@ void proc_alarm_taken(process_t *p);
 uint64_t proc_alarm_due_tick(const process_t *p);
 
 /**
- * Leave the signal `signo` of the tick, SIGALRM, SIGVTALRM or SIGPROF, for
- * `p`, to be posted by the next holder of the big lock: a tick's locked
- * part (`proc_tick_signals_post`) or `p`'s own return to user mode
- * (`proc_tick_signals_own`), as Linux 6.12.115 hands a CPU timer's expiry to
- * the task's own return (kernel/time/posix-cpu-timers.c:1274). The tick
+ * Leave the signal `signo` of the tick, SIGALRM, SIGVTALRM, SIGPROF or
+ * SIGXCPU, for `p`, to be posted by the next holder of the big lock: a
+ * tick's locked part (`proc_tick_signals_post`) or `p`'s own return to user
+ * mode (`proc_tick_signals_own`), as Linux 6.12.115 hands a CPU timer's
+ * expiry to the task's own return (kernel/time/posix-cpu-timers.c:1274).
+ * SIGXCPU says that `p` has run past its RLIMIT_RTTIME, and the holder
+ * sends the signal its limits then ask for, SIGKILL among them. The tick
  * calls it without the big lock, with interrupts off; `p` is alive by the
  * caller's lock or because it is the processor's current thread.
  */
@@ -1556,6 +1568,11 @@ void proc_tick_signal(process_t *p, int signo);
 /** Nonzero while some record has signals of the tick waiting to be posted;
  * read without a lock by a tick deciding whether to try the big lock. */
 int proc_tick_signals_due(void);
+
+/** Give the process of `p` the soft limit `cur` and the hard limit `max` in
+ * the slot `slot`, RLIM_*, in the record of each of its threads. The caller
+ * holds the big lock and has made the checks. */
+void proc_rlimit_store(process_t *p, int slot, unsigned long cur, unsigned long max);
 
 /** Post the signals of the tick every record has waiting, each SIGALRM
  * followed by its timer's next setting. The caller holds the big lock. */
