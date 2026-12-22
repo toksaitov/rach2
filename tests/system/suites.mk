@@ -2074,6 +2074,19 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # tests/cases/machine.uring.json, with check.c of tests/system/uring as the
 # /sbin/init of its RAM root.
 #
+# `tests/run maprace`: page faults on a mapped file against what takes or
+# changes its pages, on four processors: write(2), stores, truncation and
+# unlink on ext2, in a group with less memory than the file, and hole punching
+# on a tmpfs whose pages are swapped, while another file takes the pages
+# freed. Every word read names its file, page and generation: a finished
+# change shows in each shared mapping, a page past the end gives SIGBUS, and
+# one grown back or punched reads as zeros. Then anonymous pages that forks
+# share and stores copy, while reclaim takes them to swap, through the pool of
+# compressed pages and without it: each process reads back what it last
+# stored. It is the case of tests/cases/machine.maprace.json, with check.c of
+# tests/system/maprace as the /sbin/init of its RAM root and the disk of the
+# cgroup2 suite's reclaim cases.
+#
 # `tests/run virtiofs`: the host's files and its store of Nix packages shared
 # with guests through virtiofs and the pinned virtiofsd: on each architecture, a
 # read-only share of a directory read, mapped, listed and run from, refused
@@ -2136,7 +2149,8 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # tests/cases/host.ahcisafe.json, each a case of tests/system/ahcisafe/check.py,
 # whose guest boots the RAM root made below.
 SOLE_INITS = ahcisafe cgroup2 cgroup2-limits cgroup2-reclaim containers devbpf ext2cut fuse \
-             fuse-cache fuse-io fuse-uring overlay uring virtiofs virtiofs-store virtiofs-write
+             fuse-cache fuse-io fuse-uring maprace overlay uring virtiofs virtiofs-store \
+             virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/test/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/test/ahcisafe-guest: tests/system/ahcisafe/load.c
 $(ARCH_BUILD)/utils/sbin/test/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
@@ -2154,6 +2168,7 @@ $(ARCH_BUILD)/utils/sbin/test/fuse-io-guest: \
     $(addprefix tests/system/fuse/io/,check.c writeback.c io.h) tests/system/fuse/core/wire.h
 $(ARCH_BUILD)/utils/sbin/test/fuse-uring-guest: tests/system/fuse/uring/check.c \
     tests/system/fuse/core/wire.h rach2/sys/io/uring/abi.h
+$(ARCH_BUILD)/utils/sbin/test/maprace-guest: tests/system/maprace/check.c
 $(ARCH_BUILD)/utils/sbin/test/overlay-guest: tests/system/containers/overlay/check.c
 $(ARCH_BUILD)/utils/sbin/test/uring-guest: tests/system/uring/check.c rach2/sys/io/uring/abi.h
 $(ARCH_BUILD)/utils/sbin/test/virtiofs-guest: tests/system/virtiofs/check.c

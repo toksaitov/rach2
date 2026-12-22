@@ -140,6 +140,12 @@ trusted file 0755:0:0 /sbin/init build/utils/sbin/test/uring-guest
 sentinel /sbin/init 0755:0:0
 init test/uring-guest
 
+# The page race fixture runs its check as process 1 and nothing else.
+manifest maprace-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/test/maprace-guest
+sentinel /sbin/init 0755:0:0
+init test/maprace-guest
+
 # The containers fixture starts runc as root, and runc the containers' program.
 manifest containers-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/test/containers-guest

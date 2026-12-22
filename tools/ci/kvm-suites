@@ -53,6 +53,8 @@
 # both architectures: the holder grew about 5 MiB a second and was not ended
 # within its hold of 90 s, while all ten cases passed under KVM (issue 6641).
 # Its host suite rdp boots no guest and stays in the site's run.
+# The maprace suite needs four processors that run at once, to put a reclaim
+# between two steps of a fault.
 # The netguest suite boots its FreeBSD and Debian gateways under Rach2's KVM
 # inside a guest its Readme gives KVM; with Rach2 under TCG the FreeBSD
 # guest is emulated twice and its cases lost the guest in the release's run
@@ -200,6 +202,7 @@ fuse
 containers
 overlay
 uring
+maprace
 virtiofs
 nix-init
 tailscale

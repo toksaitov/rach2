@@ -1,9 +1,9 @@
 /*
  * soleinit_scenario.c: judge a check that is process 1 of a RAM root of its
- * own, as the cgroup2, devbpf, fuse, containers, overlay and uring cases have
- * one (tests/cases/machine.cgroup2.json, machine.devbpf.json,
- * machine.fuse.json, machine.containers.json, machine.overlay.json and
- * machine.uring.json).
+ * own, as the cgroup2, devbpf, fuse, containers, overlay, uring and maprace
+ * cases have one (tests/cases/machine.cgroup2.json, machine.devbpf.json,
+ * machine.fuse.json, machine.containers.json, machine.overlay.json,
+ * machine.uring.json and machine.maprace.json).
  *
  * Such a check prints a line as each of its parts passes and powers the
  * machine off after the last. One that fails names what failed on a line of
@@ -141,6 +141,15 @@ static const struct sole {
       {"exit", "uring: submitter's exit passed"},
       {"wait-timeout", "uring: wait with a timeout passed"},
       {"memory", "uring: result: pass"}}},
+    {"machine.maprace.races",
+     "MAPRACE FAIL: ",
+     {{"write", "maprace: write passed"},
+      {"store", "maprace: store passed"},
+      {"truncate", "maprace: truncate passed"},
+      {"punch", "maprace: punch passed"},
+      {"copy", "maprace: copy passed"},
+      {"disk", "maprace: disk passed"},
+      {"unlink", "MAPRACE OK"}}},
 };
 
 /** Wait for part `i` of `s` in the console past `*at` and report its

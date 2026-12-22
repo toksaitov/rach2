@@ -1,0 +1,5 @@
+# RAM root of the maprace suite, whose process 1 is the check itself.
+dir 0755 /sbin
+dir 0755 /data
+dir 0755 /mem
+file 0755 /sbin/init build/utils/sbin/test/maprace-guest
