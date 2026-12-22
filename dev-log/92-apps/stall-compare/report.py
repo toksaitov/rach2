@@ -6,8 +6,8 @@
 # entries looked at for each frame it gave back, medians but for that ratio;
 # the greatest full pressure, the seconds of it at 50 per cent or more, the
 # longest hold of the rule, the seconds of progress and the free count's
-# median, all as ruleread.py reads them; and, of the readings at 50 per cent
-# or more that did not hold, what was missing. With -s, each second instead:
+# median, all as ruleread.py reads them; and, for each reading that did not
+# hold, what was missing, counted. With -s, each second instead:
 # the second of the load, its touches and that reading of the rule.
 import re, statistics, sys
 
@@ -40,7 +40,7 @@ def run(d, seconds):
     touches = {}
     for m in re.finditer(r'load: at (\d+) s: ([\d ]+);', open(target + '/stall.out').read()):
         touches[int(m[1])] = sum(int(x) for x in m[2].split())
-    rows = [v for v in map(fields, open(d + '/rule.log')) if 0 < v['up'] - t0 <= end + 1]
+    rows = [v for v in map(fields, open(d + '/rule.log')) if 0 < v['up'] - t0 <= end]
     if seconds:
         for v in rows:
             s = round(v['up'] - t0)
@@ -54,7 +54,7 @@ def run(d, seconds):
     live = [n for s, n in touches.items() if 0 < s <= end]
     missing = {}
     for v in rows:
-        if v['full'] >= 50 and not v['held']:
+        if not v['held']:
             for w in v['why']:
                 missing[w] = missing.get(w, 0) + 1
     steal = sum(v['ksteal'] for v in rows)
@@ -74,7 +74,7 @@ each = args[:1] == ['-s']
 if not each:
     print('| Run | Outcome | Touches/s | Anon read back/s | File read back/s | From swap/s '
           '| Sent/s | Scanned per page taken | Full, max | s at 50 | Held, s | Progress, s '
-          '| Free, median | Missing at 50 |')
+          '| Free, median | Missing, readings |')
     print('|---' * 14 + '|')
 for d in args[each:]:
     run(d, each)

@@ -140,4 +140,7 @@ def main():
         prev, pe, free = v, ev, []
 
 
-main()
+try:
+    main()
+except (BrokenPipeError, ConnectionResetError, json.JSONDecodeError):
+    pass  # QEMU has ended
