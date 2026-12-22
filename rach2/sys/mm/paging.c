@@ -6441,7 +6441,11 @@ again:
 /** The tables of the new range are made first, so that the move cannot
  * stop half way. The caller holds the space's lock to write; the big lock
  * is taken over the moves of the entries, as `unmap_user_range` takes it
- * over its first walk, and the flushes follow. */
+ * over its first walk, and the flushes follow. Each entry is taken in one
+ * exchange, as Linux's move_ptes takes it with ptep_get_and_clear, so that
+ * a dirty bit the processor sets for another thread's store meanwhile moves
+ * with it: it tells a page stored into from one of zeros (PTE_IS_ZERO),
+ * which reclaim drops. */
 int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len)
 {
     page_dir_t *dir = mm->dir;
@@ -6499,11 +6503,10 @@ int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len
                 if (pte_resident(*e) && PTE_MAPPED(*e)) {
                     rmap_move(dir, addr, to + (addr - from), PTE_ADDR(*e));
                 }
-                *dst = *e;
-                if (*e & PTE_P) {
+                *dst = (pte_t)arch_atomic_xchg_ptr((volatile uintptr_t *)e, 0);
+                if (*dst & PTE_P) {
                     batch_add(&moved, addr);
                 }
-                *e = 0;
             }
         }
 #if MMU_HUGE
