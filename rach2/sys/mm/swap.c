@@ -30,7 +30,7 @@
 #define SC_READING 0x02u /* a read fills it, or a flush is due: a fault waits */
 #define SC_WRITING 0x04u /* the writer is writing it */
 #define SC_QUEUED  0x08u /* on the writer's ring */
-#define SC_DROP    0x10u /* no entry named its slot: leave the cache after the I/O */
+#define SC_DROP    0x10u /* no entry names its slot: leave the cache after the I/O */
 #define SC_ERROR   0x20u /* its last write failed */
 #define SC_WORKING 0x40u /* in the working set when reclaim took it (lru.h) */
 #define SC_NOPOOL  0x80u /* the pool refused it or wrote it back: it goes to disk */
@@ -341,14 +341,18 @@ unsigned long swap_total_pages(void)
     return total;
 }
 
-int swap_slot_use(swap_slot_t s)
+int swap_slot_use(swap_slot_t s, uintptr_t phys)
 {
-    uint32_t flags = spin_lock_irqsave(&swap_lock);
+    uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags = spin_lock_irqsave(&swap_lock);
     uint16_t *m = map_of(s);
     int rc = -ENOMEM;
 
-    if (m && *m != SWAP_MAP_BAD && *m != 0 && (*m & SWAP_MAP_COUNT) < SWAP_MAP_MAX) {
+    if (m && _cache_slot[f] == s && map_count(m) < SWAP_MAP_MAX) {
         (*m)++;
+        if (_cache_state[f] & SC_DROP) {
+            _cache_state[f] &= (uint8_t)~SC_DROP;
+            _cache_state[f] |= zswap_holds(s) ? 0u : SC_DIRTY;
+        }
         rc = 0;
     }
     spin_unlock_irqrestore(&swap_lock, flags);
@@ -800,12 +804,6 @@ int swap_reclaim(uintptr_t phys, int *freed)
  * `swap_cache_exclusive` leaves it, and a page of a file in memory goes to
  * the writer (`swap_unmapped`). One whose slot no entry names leaves the
  * cache.
- *
- * SC_DROP says only that no entry named the slot at some time since the
- * mark: a store to the page or an exit may come before reclaim has made the
- * first entry name the slot, or between two entries. When one names it now,
- * the frame stays, and is dirty, since its slot may never have been written,
- * or may have been crossed as a spare one meanwhile (`run_gap`).
  */
 uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
 {
@@ -822,9 +820,6 @@ uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
     s = _cache_slot[f];
     if (s) {
         _cache_state[f] &= (uint8_t)~SC_READING;
-        if ((_cache_state[f] & SC_DROP) && map_count(map_of(s)) > 0) {
-            _cache_state[f] = (uint8_t)((_cache_state[f] & ~SC_DROP) | SC_DIRTY);
-        }
         if (_cache_state[f] & SC_DROP) {
             cache_remove(f);
             drop = 1;

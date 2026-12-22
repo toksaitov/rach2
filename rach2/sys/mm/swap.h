@@ -134,11 +134,22 @@ int swap_active(void);
  */
 int swap_dup(pte_t e);
 
-/** Count one more entry that names slot `s`, which the cache holds, for
- * reclaim, which is about to write a swap entry in place of a mapping: 0,
- * or -ENOMEM when the count is full. `swap_slot_unuse` takes it back when
- * the entry was not written after all. Any context. */
-int swap_slot_use(swap_slot_t s);
+/**
+ * Count one more entry that names slot `s`, which reclaim gave the frame
+ * `phys` and is about to write in place of a mapping: 0, or -ENOMEM when the
+ * count is full or the slot is not the frame's any more. Since reclaim gave
+ * the slot, a store to the page or an exit on another processor may have
+ * found that no entry named it, and freed it, or marked the frame to leave
+ * the cache (`swap_cache_exclusive`, `swap_entry_free`, `swap_take`). The
+ * look and the count are one step under the swap lock, which also takes such
+ * a mark back, so that a frame marked to go is always one whose slot no
+ * entry names. The frame is dirty then, unless the pool holds the page,
+ * since the writer may have written zeros over a slot no entry named.
+ * `swap_slot_unuse` takes the count back when the entry was not written
+ * after all. Any context; the caller may hold a page-table lock, inside
+ * which the swap lock is taken.
+ */
+int swap_slot_use(swap_slot_t s, uintptr_t phys);
 void swap_slot_unuse(swap_slot_t s);
 
 /**

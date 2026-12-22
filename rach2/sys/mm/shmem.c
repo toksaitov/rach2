@@ -830,7 +830,7 @@ int shmem_reclaim(uintptr_t phys, int *freed)
     }
     /* The table's entry names the slot before the last mapping goes, at
      * which the writer may take the frame. */
-    if (swap_slot_use(s) != 0) {
+    if (swap_slot_use(s, phys) != 0) {
         (void)swap_cache_exclusive(phys);
         if (batched) {
             (void)unmap_batch_swap(phys, 0);

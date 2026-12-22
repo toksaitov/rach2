@@ -38,8 +38,9 @@ int swap_dup(pte_t e)
 }
 
 /** Count an entry for slot `s`: refused. */
-int swap_slot_use(swap_slot_t s)
+int swap_slot_use(swap_slot_t s, uintptr_t phys)
 {
+    (void)phys;
     (void)s;
     return -ENOMEM;
 }

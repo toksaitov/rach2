@@ -2363,7 +2363,7 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         rc = RMAP_LOCKED;
     } else if (r->type == VM_SHARED || (r->prot & VM_PROT_IO) || rss_kind(r, phys) != MM_RSS_ANON ||
                !frame_is_anon(phys) || mm->notify || frame_pinned(phys) ||
-               swap_slot_use(slot) != 0) {
+               swap_slot_use(slot, phys) != 0) {
         rc = RMAP_KEEP;
     }
     if (rc == 0) {
