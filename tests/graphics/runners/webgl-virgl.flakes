@@ -23,3 +23,14 @@ conformance2/query/occlusion-query-scissor.html ^pass [0-9]+, result: 1 === expe
 # the dEQP-GLES3 cases judge the same filtering case by case. The line stays
 # when chunk 4's reference is taken again, since those counts move.
 deqp/functional/gles3/texturefiltering/ Image verification failed$
+#
+# deqp/functional/gles3/primitiverestart/: a triangle fan with a restart
+# index and byte or short indices, by each of the three draw calls, comes out
+# with stray triangles at times, in the Debian guest as on Rach2 and on the
+# host with no guest. Direct3D 12 has no fans, and the host's Mesa 26.0.8
+# (host-mesa.list) rewrites one as triangles with a count that takes in
+# indices it never wrote, whose values are what the buffer last held. Mesa's
+# 9e08235c91f2 fixes it, first in 26.2.8 and 26.3.2. The line goes when the
+# pinned Mesa has that commit (dev-log/92-apps/webgl-fans.md). The int cases
+# and every other primitive are judged.
+deqp/functional/gles3/primitiverestart/ ^primitive_restart\.[a-z_]+\.triangle_fan\.unsigned_(byte|short)\.draw_(elements|elements_instanced|range_elements):$
