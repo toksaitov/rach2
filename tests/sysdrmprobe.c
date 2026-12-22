@@ -689,8 +689,9 @@ static void card_pci(const char *dir, const char *node, int virtio)
         }
         name[n] = '\0';
         join(path, sizeof(path), "/sys/bus/pci/devices/", name, 0);
-        if (syscall2(SYS_STAT, (long)dev, (long)up) != 0 ||
-            syscall2(SYS_STAT, (long)path, (long)pci) != 0 || !same_file(up, pci)) {
+        stat_of(dev, up);
+        stat_of(path, pci);
+        if (!same_file(up, pci)) {
             fail2("the virtio device's parent is not the slot of ", node);
         }
         return;
