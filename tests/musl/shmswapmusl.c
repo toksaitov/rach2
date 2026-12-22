@@ -17,9 +17,9 @@
  *     shm     2U of a System V segment, attached and written
  *     anon    2U of shared anonymous memory, which a forked child shares
  *
- * Round one: after `swapon`, an anonymous cycler, a child that writes 12U
- * twice and exits, runs until at most half of the objects' pages are in
- * memory by Shmem in /proc/meminfo, CYCLES_MOST times at most. Then each
+ * Round one: after `swapon`, an anonymous cycler, a child that writes 13U
+ * twice and exits, runs until Shmem in /proc/meminfo shows less than the
+ * smallest object in memory, CYCLES_MOST times at most. Then each
  * object must have pages in swap by its own count: cachestat's evicted
  * pages for the file and the memfd, smaps' Swap for the three mappings,
  * SHM_INFO's shm_swp and the swap column of /proc/sysvipc/shm for the
@@ -509,20 +509,23 @@ static int cycle(long kb)
     return 0;
 }
 
-/** Push the objects out until at most half of `made_kb`, the kB they hold
- * above `base_kb` of Shmem, is in memory. 1 when it got there. */
+/** Push the objects out until less than the smallest object is in memory,
+ * so each object must have pages in swap. `made_kb` is the kB of Shmem
+ * the ten units hold above `base_kb`; the smallest holds two units.
+ * 1 when the count falls below two units. */
 static int push(long unit_kb, long base_kb, long made_kb, const char *when)
 {
+    long page_kb = PAGE / 1024, smallest = 2 * (unit_kb / page_kb) * page_kb;
     int i;
     char what[128];
 
     for (i = 0; i < CYCLES_MOST; i++) {
-        if (cycle(12 * unit_kb) != 0) {
+        if (cycle(13 * unit_kb) != 0) {
             snprintf(what, sizeof(what), "%s: the cycler failed", when);
             fail(what);
             return 0;
         }
-        if (meminfo_kb("Shmem") - base_kb <= made_kb / 2) {
+        if (meminfo_kb("Shmem") - base_kb < smallest) {
             printf("shmswapmusl: %s: Shmem %ld kB of %ld kB after %d cycles, swap used %ld kB\n",
                    when, meminfo_kb("Shmem") - base_kb, made_kb, i + 1, swaps_used_kb());
             return 1;
