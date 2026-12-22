@@ -3432,19 +3432,23 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
 /**
  * Give the present page at `addr` of `mm` a frame of its own, as a
  * copy-on-write fault would, but keeping its rights: a store the kernel then
- * makes through its own mapping of the frame changes this address space
- * alone. A copy-on-write page of a region that is `writable` takes the
- * copy-on-write path, which also makes it writable, as its region is. Any
- * other page another address space shares, the text a fork left in both or
- * a copy-on-write page of a region mprotect made read-only since, gets a
- * copy with the same rights, read-only still, and one this space alone
- * holds is used as it is; either way the frame is this space's alone after,
- * and the page loses its copy-on-write mark. The entry is replaced in two
- * phases, as `cow_fault` replaces it, with a reference on the shared frame
- * across the copy (`cow_source_get`), and the change is made again when
- * the entry changed meanwhile. The caller balanced memory first, so nothing
- * here sleeps. 0, or -1 when the page is not present or no frame could be
- * had or copied.
+ * makes through its own mapping of the frame changes this address space alone.
+ * A copy-on-write page of a region that is `writable` takes the copy-on-write
+ * path, which also makes it writable, as its region is. A page already writable
+ * is this space's alone and is used as it is, whatever references its frame
+ * has, as Linux's can_follow_write_pte takes a writable entry: two spaces share
+ * a page read-only, so another reference is a holder's, such as io_uring's
+ * across a read into the page, and a copy would lose what other threads store
+ * meanwhile and leave the holder with the old frame. Any other page another
+ * address space shares, the text a fork left in both or a copy-on-write page of
+ * a region mprotect made read-only since, gets a copy with the same rights,
+ * read-only still, and one this space alone holds is used as it is; either way
+ * the frame is this space's alone after, and the page loses its copy-on-write
+ * mark. The entry is replaced in two phases, as `cow_fault` replaces it, with a
+ * reference on the shared frame across the copy (`cow_source_get`), and the
+ * change is made again when the entry changed meanwhile. The caller balanced
+ * memory first, so nothing here sleeps. 0, or -1 when the page is not present
+ * or no frame could be had or copied.
  */
 static int page_private(struct mm *mm, uintptr_t addr, int writable)
 {
@@ -3476,7 +3480,7 @@ static int page_private(struct mm *mm, uintptr_t addr, int writable)
         new_phys = old_phys;
         kind = rss_kind(r, old_phys); /* before the frame is marked */
         (void)swap_cache_exclusive(old_phys);
-        if (frame_maps(old_phys / PAGE_SIZE) > 1) {
+        if (!(pte & PTE_W) && frame_maps(old_phys / PAGE_SIZE) > 1) {
             rc = cow_source_get(mm, e, pte);
             if (rc < 0) {
                 continue;
