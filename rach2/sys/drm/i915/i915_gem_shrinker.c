@@ -199,10 +199,10 @@ uint32_t i915_gem_shrink(struct drm_i915_private *i915, uint32_t want)
  * would run beside it, and gives no way. An object whose last put comes
  * here is freed at once, with no give-way (`gem.no_yield`), so that its
  * frames count now, and the lock goes back with the list empty. A device
- * asleep keeps its bound objects. The walk looks at no more than
- * `sc->scan` objects and goes on where the last stopped, so that a long
- * list is looked at a part at a time; `sc->same` says a whole walk from
- * the first object freed nothing, which a pass at once would repeat. */
+ * asleep keeps its bound objects and its shadows. The walk looks at no more
+ * than `sc->scan` objects and goes on where the last stopped, so that a long
+ * list is looked at a part at a time; `sc->same` says a whole walk from the
+ * first object freed nothing, which a pass at once would repeat. */
 static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_control *sc)
 {
     struct i915_shrinker *sh = (struct i915_shrinker *)s;
@@ -222,11 +222,14 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
     }
     no_yield = i915->gem.no_yield;
     i915->gem.no_yield = 1;
-    /* Bound objects only while the device is awake, as Linux's shrinker
-     * unbinds only under intel_runtime_pm_get_if_in_use. */
+    /* Bound objects, the pool's shadows among them, only while the device is
+     * awake, as Linux's shrinker unbinds only under
+     * intel_runtime_pm_get_if_in_use. */
     awake = i915_rpm_get_if_awake(i915);
     got = i915_gem_free_deferred_atomic(i915);
-    got += i915_gem_pool_trim(i915, I915_POOL_SHRINK);
+    if (awake) {
+        got += i915_gem_pool_trim(i915, I915_POOL_SHRINK);
+    }
     if (got < want) {
         struct i915_shrink_lap lap = {0, 0, 0, 0, 0, 0, 0};
         uint32_t freed;
@@ -273,16 +276,20 @@ static uint64_t i915_gem_shrinker_changes(struct mem_shrinker *s)
 uint32_t i915_gem_pool_last(struct drm_i915_private *i915)
 {
     uint8_t no_yield;
-    uint32_t got;
+    uint32_t got = 0;
     int taken;
 
     if (!i915_gem_trylock(i915, &taken)) {
         return 0;
     }
-    no_yield = i915->gem.no_yield;
-    i915->gem.no_yield = 1; /* freed at once, as in the scan */
-    got = i915_gem_pool_trim(i915, I915_POOL_IDLE);
-    i915->gem.no_yield = no_yield;
+    /* A sleeping device's shadows stay, since their unbind would wake it. */
+    if (i915_rpm_get_if_awake(i915)) {
+        no_yield = i915->gem.no_yield;
+        i915->gem.no_yield = 1; /* freed at once, as in the scan */
+        got = i915_gem_pool_trim(i915, I915_POOL_IDLE);
+        i915->gem.no_yield = no_yield;
+        i915_rpm_put(i915);
+    }
     i915_gem_unlock_atomic(i915, taken);
     return got;
 }

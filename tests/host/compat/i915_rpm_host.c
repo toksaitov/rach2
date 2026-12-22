@@ -33,10 +33,12 @@ void i915_rpm_get(struct drm_i915_private *i915)
     i915_rpm_host_holds++;
 }
 
-/** Count a hold: the model is always awake. */
+/** Count a hold, but on a device a test marked asleep. */
 int i915_rpm_get_if_awake(struct drm_i915_private *i915)
 {
-    (void)i915;
+    if (i915->hw.asleep) {
+        return 0;
+    }
     i915_rpm_host_holds++;
     return 1;
 }

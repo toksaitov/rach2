@@ -2209,7 +2209,8 @@ static void submit_reclaim(void)
 /**
  * The shadow just used goes before an object's page is refused, which then
  * takes its frame, or is refused at once when it needs more; and before a
- * victim is chosen, but not while another thread holds the GEM lock.
+ * victim is chosen, but not while another thread holds the GEM lock or the
+ * device sleeps.
  */
 static void last_pass(void)
 {
@@ -2243,6 +2244,17 @@ static void last_pass(void)
     CHECK(i915_gem_shrinker_last(&dev_a->gem.shrinker.base) == 0 && dev_a->gt.pool[0],
           "last pass: a held GEM lock is not waited for");
     dev_a->gem.lock.owner = 0;
+    dev_a->hw.asleep = 1;
+    CHECK(i915_gem_shrinker_last(&dev_a->gem.shrinker.base) == 0 && dev_a->gt.pool[0] &&
+              dev_a->hw.asleep,
+          "last pass: a sleeping device keeps its shadow and sleeps on");
+    dev_a->gem.shrinker.base.scan = i915_gem_shrinker_scan;
+    i915_delay_us(0, 1100000u);
+    CHECK(model_scan(&dev_a->gem.shrinker.base, 1u, 1) == 0 && dev_a->gt.pool[0] &&
+              dev_a->hw.asleep,
+          "last pass: the shrinker's scan leaves it then too, idle for a second");
+    dev_a->gem.shrinker.base.scan = 0;
+    dev_a->hw.asleep = 0;
     CHECK(i915_gem_shrinker_last(&dev_a->gem.shrinker.base) == 1u && !dev_a->gt.pool[0],
           "last pass: a victim's choice takes the shadow first");
     close_handle(&file_a, b);

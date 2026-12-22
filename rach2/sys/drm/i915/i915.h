@@ -2812,7 +2812,8 @@ uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how);
 /** Free every idle shadow, before a page of the device is refused or a
  * program ended for memory, as Linux's i915_gem_shrinker_oom: the frames
  * that came back, 0 while another thread holds the GEM lock, which this
- * only tries. Does not sleep. */
+ * only tries, or while the device sleeps, which their unbind would wake.
+ * Does not sleep. */
 uint32_t i915_gem_pool_last(struct drm_i915_private *i915);
 
 /**
