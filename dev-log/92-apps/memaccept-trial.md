@@ -297,3 +297,24 @@ In the 60 s run two connections in a row had no new picture for more than 5 s. A
 * No login failed, none of the 17 connections of the remote desktop was dropped, and of 926 gaps between new pictures the longest was 2.00 s.
 * The processors were 94% busy before the filler. Programs that came and went took 80% of one processor: children that shells had waited for 59%, sshd's 14% and systemd's 7%. Many of those shells are the case's own, which start `sleep`, `date`, `awk` and `loginctl` every second or few.
 * The stop first copied the case's directory to the testing host, and with it the 4 GiB file of its tmpfs, which held the cleanup up for four minutes. 319eabe93 leaves the file out.
+
+## The last checks on the new system
+
+From 12:52 on 22 December the LENOVO ran 38cd0bc97 (kernel 7a4924ffd4ce) with the milestone's system for the release, `hvzy0x0d`, and every check that was left ran on this one start.
+
+**The release's checks of the system.** `nixcheck.sh running`, the 22 programs and five units that the release selects, and the workloads `packages`, `docker`, `fuse`, `apps` and `desktop` passed.
+
+**The remote desktop's lock.** `release-system/lockcheck.py` passed in 24 s: a desktop of 1366x768, locked, showed its prompt with no key pressed to clients of 1280x720 (1.1 s after it began to connect), of 1600x900 made 1024x768 and of 800x1400 at twice the scale, by the same saver process; a wrong password was refused and the right one taken.
+
+**The encoder's fall and return.** With `case1-probes/encfail.c` in the environment of the run's own listener, the GPU's encoder failed for 12 s in each of two connections.
+
+| | First | Second |
+|---|---|---|
+| the encoder failed, and software coded the next picture after | 0.11 s | 0.13 s |
+| the GPU coded again after the failures ended | 3.8 s | 6.2 s |
+
+The server tries the GPU's encoder again after 1 s, and twice as long after each failure in a row. The shim gives the failure, so this shows the server's part and no fault of the GPU's.
+
+**The graphics pages.** `gemforce 45`, 2 GiB more than is available: 0 of 19,292 calls refused, `page refusals` 0, the longest call, a pin of a new buffer, 3.04 s. Five rounds of 90 s with 4 GiB in a tmpfs and 13 GiB of swept memory beside the test's desktop: the same compositor through all five, no call refused, no process ended, 2.6 to 3.0 GB of swap in use at most, and 483 gaps between new pictures with a median of 0.93 s and a longest of 2.82 s.
+
+**The pixels.** Through the encoder's failures and the five rounds `case1-probes/pixels.py` showed its windows, and none of the 84 and 483 pictures had a wrong square. While it ran it called 58 and 19 of them wrong: it had lost its place, first at a picture taken between the moving window's move and its drawing, then at a step that showed the same kept picture as another a few pixels away. Each was judged again from the kept pictures. In those runs a CRC gave the colours, which gave some pictures the same ones, so an older picture in place of such a one would not have been seen; the colours now come from SHA-256, and a black spot of 8x8 pixels, a line of 64x1, a black square and an older picture put into right pictures are each found.
