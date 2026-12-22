@@ -2,7 +2,7 @@
 """tryprove.py: walk step.sh's try, tried and untry in QEMU.
 
 Usage: python3 -I dev-log/92-apps/release-system/tryprove.py disk DIR FALLBACK RUNNING NEW KERNEL
-       python3 -I dev-log/92-apps/release-system/tryprove.py walk DIR FALLBACK RUNNING NEW [WALK...]
+       python3 -I dev-log/92-apps/release-system/tryprove.py walk|uefi DIR FALLBACK RUNNING NEW [WALK...]
 
 FALLBACK, RUNNING and NEW are the store paths of three systems of the LENOVO's:
 the one that its fallback record names, the one that runs, and the one to try.
@@ -12,10 +12,15 @@ in the version that `uname -v` prints, so that each start shows its kernel.
 disk  makes DIR/base.disk: GRUB with the menu of a root that has Xfce, the
       installed kernel in both slots, RUNNING kept by its checks over FALLBACK,
       and NEW in the store and nowhere else, without the programs of disk.py's
-      LEFT_OUT.
+      LEFT_OUT. Its table and its first two partitions are those of the image
+      that rach2-install writes, with GRUB's EFI image in the first.
 walk  runs the WALKs, or all of those below, side by side, each on an overlay
       of that disk, and prints what each start showed. A walk that fails keeps
       its directory.
+uefi  does the same on a machine that starts by UEFI, OVMF, as the LENOVO does,
+      with a variable store of its own for each walk. Every start's own log must
+      say so and name the framebuffer. DIR/WALK.log keeps the serial line, and
+      DIR/WALK-trial.png the screen of the walk's first judged trial.
 
 plain  try, the trial, try again from it, the trial again, a plain restart,
        untry, and a restart by the disk's own menu
@@ -62,12 +67,36 @@ set -- $(at boot.cfg); dd if=/dev/bootpart bs=512 skip=$1 count=$2 2>/dev/null |
 class Machine(b.Machine):
     """boot.py's machine, whose starts are judged by kernel, record and root."""
 
+    uefi = False
+
     def __init__(self, top, walk, names):
         super().__init__(top, walk)
         self.said = []
+        self.shot = os.path.join(top, walk + "-trial.png")
         self.back, self.runs, self.new = names
         self.trial = os.path.join(top, "trial.kernel")
         self.held = b.digest(os.path.join(top, "installed.kernel"))
+
+    def start(self, *more):
+        """Switch the machine on, by OVMF when the walks are UEFI's. The store
+        of the firmware's variables stays with the disk."""
+        if self.uefi:
+            code, store = b.run("sh", "-c", '. "$0"; echo "$OVMF_CODE"; echo "$OVMF_VARS"',
+                                b.REPO + "/tools/setup/ovmf_path.sh").split()
+            shutil.copy(store, self.at("vars.fd"))
+            more = ("-drive", "if=pflash,format=raw,readonly=on,file=" + code,
+                    "-drive", "if=pflash,format=raw,file=vars.fd") + more
+        super().start(*more)
+
+    def firmware(self):
+        """What this start's kernel says of its loader and its screen; fails
+        when a walk of UEFI's was not started by it with a framebuffer."""
+        said = self.do("dmesg | grep -E ' (boot: (loader|screen)|console: framebuffer): '")
+        self.say("    " + said.replace("\n", "\n    "))
+        for want in (r"boot: loader: GRUB .* on " + ("UEFI" if self.uefi else "BIOS") + "$",
+                     r"boot: screen: framebuffer, rgb, ", r"console: framebuffer: "):
+            if not re.search("(?m)" + want, said):
+                raise Failed("this start's log has no '%s'" % want)
 
     def say(self, text):
         """Keep a line of the record."""
@@ -89,6 +118,8 @@ class Machine(b.Machine):
         self.look(line, self.new, "1.0.0", "rach2.slot=trialroot", "rach2.generation=candidate")
         if judged:
             self.step("tried %s %s %s" % (self.new, self.runs, self.back))
+            if self.uefi and not os.path.exists(self.shot):
+                self.monitor("screendump", filename=self.shot, format="png")
 
     def is_own(self, line, *want):
         """Fail unless RUNNING runs on the installed kernel by the image's own
@@ -108,6 +139,7 @@ class Machine(b.Machine):
         for w in want + tuple(WORDS.split()):
             if w not in line.split():
                 raise Failed("the line has no " + w)
+        self.firmware()
         if self.do(RECORDS).split() != [self.runs, self.back]:
             raise Failed("the records changed")
 
@@ -250,7 +282,8 @@ def make_disk(top, names, kernel):
         with open(os.path.join(top, name), "wb") as f:
             f.write(data)
     g.BASE_DISK = os.path.join(top, "grub.disk")
-    env = dict(os.environ, RACH2_ARCH="x86_64", RACH2_DISK_RECOVERY_MB="20", RACH2_DISK_EXT2_MB="64",
+    env = dict(os.environ, RACH2_ARCH="x86_64", RACH2_DISK_BOOT_MB="64",
+               RACH2_DISK_RECOVERY_MB="64", RACH2_DISK_EXT2_MB="64",
                RACH2_DISK_EXT2_IMAGE=g.BUILD + "/images/installer-root.ext2",
                RACH2_DISK_DESKTOPS="xfce", RACH2_DISK_APPEND=WORDS,
                RACH2_DISK_RECOVERY_KERNEL=g.BUILD + "/rach2-recovery/kernel",
@@ -294,6 +327,8 @@ def walk(top, names, walks):
             return False, m.said + ["%s: fail: %s" % (way.__name__, why)]
         finally:
             m.stop()
+            if m.uefi:
+                shutil.copy(m.at("serial.log"), os.path.join(top, way.__name__ + ".log"))
 
     good = True
     with ThreadPoolExecutor(len(walks)) as pool:
@@ -310,7 +345,7 @@ def main(args):
     """Returns the exit status."""
     walks = [w for w in WALKS if w.__name__ in args[5:] or not args[5:]]
     if not (len(args) == 6 and args[0] == "disk" or
-            len(args) >= 5 and args[0] == "walk" and len(walks) == len(args[5:] or WALKS)):
+            len(args) >= 5 and args[0] in ("walk", "uefi") and len(walks) == len(args[5:] or WALKS)):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
     top = os.path.abspath(args[1])
@@ -319,6 +354,7 @@ def main(args):
         if args[0] == "disk":
             make_disk(top, args[2:5], args[5])
             return 0
+        Machine.uefi = args[0] == "uefi"
         return 0 if walk(top, args[2:5], walks) else 1
     except (Failed, OSError, subprocess.SubprocessError) as why:
         print("tryprove: fail: %s" % why, file=sys.stderr)
