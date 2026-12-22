@@ -1,0 +1,65 @@
+--- a/rach2/sys/proc/smp.h
++++ b/rach2/sys/proc/smp.h
+@@ -30,7 +30,8 @@
+ enum fault_stage {
+     FS_ENTRY, FS_LEAVE, FS_HANDLER, FS_FIND, FS_ALLOC, FS_ZERO, FS_COPY,
+     FS_PTL_TAKE, FS_PTL_LEAVE, FS_CHARGE, FS_RSS, FS_COUNT, FS_BKL_TAKE,
+-    FS_FRAME_TAKE, FS_MMAP_TAKE, FS_MMAP_LEAVE, FS_STAGES
++    FS_FRAME_TAKE, FS_MMAP_TAKE, FS_MMAP_LEAVE, FS_TLB, FS_IPI_LOCK,
++    FS_IPI_SEND, FS_IPI_WAIT, FS_IPI_UNLOCK, FS_IPI_SENT, FS_IPI_DEFERRED, FS_STAGES
+ };
+ uint64_t fault_probe_start(int outside);
+ void fault_probe_end(enum fault_stage stage, uint64_t start);
+--- a/rach2/sys/proc/smp.c
++++ b/rach2/sys/proc/smp.c
+@@ -1659,7 +1659,8 @@
+         static const char *const names[FS_STAGES] = {
+             "entry", "leave", "handler", "find", "alloc", "zero", "copy",
+             "ptl-take", "ptl-leave", "charge", "rss", "count", "bkl-take",
+-            "frame-take", "mmap-take", "mmap-leave"
++            "frame-take", "mmap-take", "mmap-leave", "tlb", "ipi-lock",
++            "ipi-send", "ipi-wait", "ipi-unlock", "ipi-sent", "ipi-deferred"
+         };
+         int stage, cpu;
+ 
+@@ -2613,11 +2614,14 @@
+     int c, d, sent = 0, deferred = 0;
+     uint32_t flags;
+     uint64_t send = 0;
++    uint64_t total = fault_probe_start(0), stamp;
+ 
+     if (cpus_online < 2 || n == 0) {
+         return;
+     }
++    stamp = fault_probe_start(0);
+     flags = spin_lock_irqsave(&ipi_lock);
++    fault_probe_end(FS_IPI_LOCK, stamp);
+     for (c = 0; c < NR_CPUS; c++) {
+         struct percpu *other = &cpu_table[c];
+ 
+@@ -2644,14 +2648,25 @@
+         send |= (uint64_t)1 << c;
+         sent++;
+     }
++    stamp = fault_probe_start(0);
+     ipi_send_many(send, SMP_IPI_TLB);
++    fault_probe_end(FS_IPI_SEND, stamp);
++    if (total) {
++        fault_stages[me].rows[FS_IPI_SENT].count += (unsigned int)sent;
++        fault_stages[me].rows[FS_IPI_DEFERRED].count += (unsigned int)deferred;
++    }
+     if (sent + deferred > 0) {
+         tlb_counts[0]++;
+         tlb_counts[1] += (uint32_t)sent;
+         tlb_counts[2] += (uint32_t)deferred;
+     }
++    stamp = fault_probe_start(0);
+     tlb_wait();
++    fault_probe_end(FS_IPI_WAIT, stamp);
++    stamp = fault_probe_start(0);
+     spin_unlock_irqrestore(&ipi_lock, flags);
++    fault_probe_end(FS_IPI_UNLOCK, stamp);
++    fault_probe_end(FS_TLB, total);
+ }
+ 
+ /** `tlb_shoot` for the pages [`start`, `end`) of one space. */

@@ -316,3 +316,100 @@ The measured extra cost under the competing calls is mostly lock waiting. Avoidi
 This requires synchronized changes across the socket and TCP state producers, the poll dispatch and the receive path, plus the race cases. A flag that merely makes the present readiness operation unlocked, or an empty receive that looks into the live ring without that synchronization, has no such proof. The repair is accordingly planned here for the next release. There is no change to the fix-up kernel.
 
 The comparison and the scratch builds ran only in QEMU on WSL, x86-64. The small program compiled and completed all six rows on both kernels. Two counted connected Firefox starts reached the named window and the later boundary. The setup attempts with an oversized cached closure, a Linux initrd for a different partition layout, cached generations without the required tools or matching development login, and a fresh profile whose directory had not been made supplied no measurement. The system was never installed. There is no kernel repair to link or run on i686 and no suite, review, or LENOVO step was run.
+
+## Cost of faults on four processors
+
+Issue #6841 compares the cost of each fault when several threads run in one space. The stock Rach2 kernel is the head of later/volume-study at 7455d73cf8, including the changes to the reclaim of zero pages since the installed release. The reference is Linux 6.18.67. The guests ran one at a time in QEMU under KVM on WSL, four processors and 8 GiB each, on fresh overlays of the same 12 GiB installed disk. Its cached NixOS desktop generation has Firefox 162.0. The boots used its console target with no graphical seat and a restricted user network. The first guest was started after 03:45 on December 23 (UTC+6). Its old generation did not accept the clone's development key and supplied no measurement. Both rounds below used a fresh disk of a generation that accepted that key. They ran from 03:49 to 03:55, with the second scratch boot ending after the second round. The testing host was busy throughout.
+
+[The measurement program](start-faults/page-faults.c) is the same static x86-64 executable on both kernels (GCC, -O2). It starts one or four touching threads in one address space; each touches the first byte of every 4 KiB page of a distinct 256 MiB mapping. The anonymous and fork COW mappings have MADV_NOHUGEPAGE. For the latter, the parent fills its pages before the fork, keeps them while the child changes them, and checks their contents after the child ends. The file is on the ext2 data partition, through Linux's ext4 driver in that guest. It is written, synced and read back to put its pages in the cache before the read loop. Each thread reads eight distinct private mappings of that same file in order and checks the sum of the bytes touched. The eight mappings make the timed interval longer without increasing the cached file's size. In the third configuration one touching thread runs beside three threads making getsockname on independent IPv4 sockets and getpid calls in the same address space. The program creates the mappings, forks where needed and has its touching threads ready before their timed passes. Each measured thread takes its own monotonic time and RUSAGE_THREAD counts and CPU times around the touch loop. Mapping, file preparation, fork, joining and freeing the mappings are outside these intervals. Each invocation runs in its own service cgroup with MemoryAccounting=yes.
+
+Each anonymous or COW thread made 65536 minor faults, no major faults, in every stock run on both kernels. Each file thread touched 524288 pages. Rach2 made 32768 minor faults per thread with no major faults. Linux made 2168 minor faults in either single-toucher case in both rounds, and in the four-toucher case 8671 minor and 3 major faults in round one, 8673 minor and 25 major faults in round two. Neither guest reported a rise in the scan, steal or swap I/O counts over its run. [The thread rows](start-faults/page-fault-rows.tsv) give all counts and times, with the host's one-minute load before and after each invocation.
+
+### Comparison without added probes
+
+The pairs of values in the next two tables give rounds one and two respectively. System CPU per fault is the sum of the touchers' system CPU times divided by their total minor and major faults; per page divides the same time by the number of page touches. R/L is the ratio of Rach2 to Linux for the same row of the same round. Elapsed time is also summed over the touching threads, so its per-page and per-fault figures are mean costs for the touchers rather than the throughput of their group. Rach2's stock kernel booted with rach2.cycleaccount for its existing bkl/calls counters. Its system CPU measurements have 4 ms resolution.
+
+| Operation | Touchers / other threads | Rach2 system us/fault | Linux system us/fault | R/L per fault | Rach2 system us/page | Linux system us/page | R/L per page |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Anonymous write | 1 / 0 | 2.625, 2.380 | 1.428, 2.584 | 1.84, 0.92 | 2.625, 2.380 | 1.428, 2.584 | 1.84, 0.92 |
+| Anonymous write | 4 / 0 | 5.508, 3.860 | 1.996, 2.793 | 2.76, 1.38 | 5.508, 3.860 | 1.996, 2.793 | 2.76, 1.38 |
+| Anonymous write | 1 / 3 | 1.831, 1.099 | 1.371, 1.296 | 1.34, 0.85 | 1.831, 1.099 | 1.371, 1.296 | 1.34, 0.85 |
+| Cached file read | 1 / 0 | 1.709, 2.441 | 3.104, 4.263 | 0.55, 0.57 | 0.107, 0.153 | 0.013, 0.018 | 8.32, 8.66 |
+| Cached file read | 4 / 0 | 6.195, 5.859 | 5.168, 4.720 | 1.20, 1.24 | 0.387, 0.366 | 0.021, 0.020 | 18.11, 18.71 |
+| Cached file read | 1 / 3 | 1.099, 1.831 | 2.624, 3.831 | 0.42, 0.48 | 0.069, 0.114 | 0.011, 0.016 | 6.33, 7.22 |
+| Fork COW | 1 / 0 | 2.197, 3.967 | 1.790, 1.816 | 1.23, 2.19 | 2.197, 3.967 | 1.790, 1.816 | 1.23, 2.19 |
+| Fork COW | 4 / 0 | 99.152, 96.909 | 21.404, 22.791 | 4.63, 4.25 | 99.152, 96.909 | 21.404, 22.791 | 4.63, 4.25 |
+| Fork COW | 1 / 3 | 20.447, 20.874 | 22.017, 25.620 | 0.93, 0.81 | 20.447, 20.874 | 22.017, 25.620 | 0.93, 0.81 |
+
+| Operation | Touchers / other threads | Elapsed R/L per fault | Elapsed R/L per page | Rach2 load before/after | Linux load before/after |
+| --- | --- | ---: | ---: | --- | --- |
+| Anonymous write | 1 / 0 | 1.69, 0.87 | 1.69, 0.87 | 28.57/28.57, 32.10/32.33 | 26.90/26.90, 33.27/33.27 |
+| Anonymous write | 4 / 0 | 2.42, 1.26 | 2.42, 1.26 | 28.57/28.57, 32.33/32.33 | 26.90/26.90, 33.27/33.27 |
+| Anonymous write | 1 / 3 | 2.02, 0.96 | 2.02, 0.96 | 28.57/27.97, 32.33/32.33 | 26.90/26.90, 33.27/33.27 |
+| Cached file read | 1 / 0 | 0.63, 0.64 | 9.56, 9.75 | 27.97/27.97, 32.33/32.63 | 26.90/26.90, 33.27/33.27 |
+| Cached file read | 4 / 0 | 0.94, 0.88 | 14.20, 13.25 | 27.97/27.57, 32.63/32.63 | 26.90/26.90, 33.27/33.27 |
+| Cached file read | 1 / 3 | 0.60, 0.79 | 9.02, 11.95 | 27.57/27.57, 32.63/33.06 | 26.90/26.90, 33.27/33.27 |
+| Fork COW | 1 / 0 | 1.13, 2.24 | 1.13, 2.24 | 27.57/27.57, 33.06/33.06 | 26.90/26.90, 33.27/32.45 |
+| Fork COW | 4 / 0 | 4.35, 4.05 | 4.35, 4.05 | 27.57/27.58, 33.06/33.13 | 26.90/26.90, 32.45/32.45 |
+| Fork COW | 1 / 3 | 0.93, 0.79 | 0.93, 0.79 | 27.58/27.58, 33.13/33.92 | 26.90/26.75, 32.45/32.45 |
+
+The single-thread anonymous costs vary substantially between rounds. Four anonymous faulting threads cost more per page on Rach2 in both rounds, but the ratio ranges from 1.38 to 2.76. The high host load and the variation preclude assigning a fixed factor to this case. The file mapping and four-thread COW results repeat. The file's sequential read maps 16 pages per fault on Rach2 and about 242 on Linux, whose larger file folios map beyond the 64 KiB window. Even though a single fault costs less on Rach2 with one toucher, the cost per page is much greater. Four COW touchers cost 4.25 to 4.63 times Linux's system CPU per copied page. Both kernels become much dearer when the other processors run threads of the space whose translation changes, even when those threads make calls on sockets. In that configuration Rach2's single COW toucher cost about 20 to 21 us/page in both rounds, against 22 to 26 on Linux.
+
+### Counts in the fault path
+
+[The scratch changes](start-faults/page-fault-counters.diff) add per-processor cycle and operation counts to bkl/calls, reset before each invocation. They count threads named fault-study, inside user page-fault handling, except for the C entry and return intervals. `entry` is the exception router through its lock decision, `handler` is its dispatch through the handler's return, and `leave` is the C return path. The assembly's register saves and restores and the processor's exception delivery and return lie outside those intervals. The other counters time `vm_find`, `alloc_user_frame` including `mem_charge` and its frame-lock take, `paging_zero_frame` or `paging_copy_frame`, `mm_ptl_lock` and `mm_ptl_unlock`, the outer region lock in `fault_resolve`, `mm_resident_add`, `fault_count` and outer `bkl_enter`. The existing vector 14 counters give the actual big-lock holds and waits. The names are set just before the threads' initial clock calls, so the scratch counters include a few faults outside the timed touch loops. There is no change to the kernel's fault decisions. [The stage rows](start-faults/page-fault-stages.tsv) give each count and its accumulated microseconds, including both stock rounds' vector 14 totals.
+
+The first scratch round ran at host loads between 25.97 and 26.33. Each interval below is in ns per handler entry, including waits, interrupts and any time the host delayed the processor during it. The handler contains the other parts except for the entry and leave. The two page-table-lock columns measure its take and its release including the restore of interrupts, which can service pending interrupts before returning. The same thread's measured regions can be nested, and the intervals of different threads can overlap. The extra probes perturb both timing and contention. For example, the first scratch anonymous single-touch row reported 0.080 s system CPU against 0.172 s on the stock kernel in the first round. These intervals locate work under instrumentation and are not an exact decomposition of stock-kernel system CPU.
+
+| Operation | Touchers / other threads | Handler entries | Handler | Entry + leave | Region lookup | Page-table take | Page-table release | Region lock take + release | Big-lock take | Big-lock wait |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Anonymous write | 1 / 0 | 65538 | 900 | 29 | 24 | 13 | 11 | 20 | 0 | 0 |
+| Anonymous write | 4 / 0 | 262146 | 2743 | 31 | 23 | 424 | 14 | 26 | 0 | 0 |
+| Anonymous write | 1 / 3 | 65538 | 1120 | 34 | 24 | 14 | 14 | 18 | 0 | 0 |
+| Cached file read | 1 / 0 | 32770 | 1984 | 30 | 38 | 15 | 34 | 18 | 0 | 0 |
+| Cached file read | 4 / 0 | 131074 | 5723 | 31 | 47 | 2493 | 44 | 35 | 0 | 0 |
+| Cached file read | 1 / 3 | 32770 | 2251 | 39 | 37 | 17 | 26 | 21 | 10 | 10 |
+| Fork COW | 1 / 0 | 65538 | 2149 | 29 | 30 | 15 | 19 | 18 | 0 | 0 |
+| Fork COW | 4 / 0 | 262146 | 75671 | 95 | 71 | 27834 | 23472 | 81 | 0 | 0 |
+| Fork COW | 1 / 3 | 65538 | 21049 | 53 | 50 | 28 | 192 | 50 | 0 | 0 |
+
+The allocation column below includes the frame-lock take and cgroup charge columns. The cgroup counter is the call of `mem_charge` from `alloc_user_frame` (the controller's `mc_charge`, which takes the scheduler and memory-controller locks and updates the group and its ancestors). RSS is the count of a changed resident entry in the address space, distinct from the cgroup's frame charge. Clear and copy count the respective operations as reached by the fault. On the file reads 524290 or 2097154 RSS operations were counted, and no user frame allocations. On the COW rows the copy counts were 65536 or 262144, as intended.
+
+| Operation | Touchers / other threads | Frame allocation | Frame-lock take | Cgroup charge | Clear or copy | RSS | Fault count |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Anonymous write | 1 / 0 | 107 | 8 | 44 | 308 | 18 | 7 |
+| Anonymous write | 4 / 0 | 508 | 103 | 242 | 753 | 49 | 12 |
+| Anonymous write | 1 / 3 | 126 | 8 | 60 | 284 | 18 | 8 |
+| Cached file read | 1 / 0 | 0 | 0 | 0 | 0 | 230 | 8 |
+| Cached file read | 4 / 0 | 0 | 0 | 0 | 0 | 312 | 8 |
+| Cached file read | 1 / 3 | 0 | 0 | 0 | 0 | 266 | 8 |
+| Fork COW | 1 / 0 | 91 | 7 | 38 | 1328 | 7 | 7 |
+| Fork COW | 4 / 0 | 1084 | 72 | 521 | 3140 | 14 | 27 |
+| Fork COW | 1 / 3 | 361 | 13 | 187 | 631 | 15 | 12 |
+
+The stock and scratch vector 14 counters agree that neither anonymous nor COW faults took the big lock in these runs. Each file row on either build took it 64 times, against 32770 or 131074 entries. The greatest stock wait for those takes was 1182 us in the second file row with three other callers. The four anonymous touchers compete for the page-table lock, frame allocation and cgroup charge, and take longer to clear memory. No one measured part accounts for most of those faults. For four file touchers the page-table take alone accounts for about 44% of the handler interval. The excess in the four-thread COW row is much larger, and the two page-table-lock intervals account for about 68% of its measured handler time.
+
+### The COW shootdown
+
+In `cow_fault` (mm/paging.c) the fault first copies the old frame, then `page_change_begin` takes the space's page-table lock. After checking the old entry again, it changes the entry and calls `paging_flush_dir` while still holding that lock. `paging_flush_range` drops the local translation and calls `smp_tlb_shootdown`. `tlb_shoot` (proc/smp.c) takes `ipi_lock`, finds the other processors running the space, sends requests and waits until each has invalidated its translation. Only then does the COW fault let go of the page-table lock and drop the old frame's mapping reference. For simultaneous COW copies at distinct addresses of the same space, the lock is occupied while each of these flushes runs. Processors spinning with interrupts off service pending TLB requests while they spin. Restoring interrupts at a lock's release can also service a pending request before returning.
+
+A second scratch build [extends the counters](start-faults/page-fault-shootdown.diff) to measure `tlb_shoot`, its IPI-lock take, sending, waiting and release, and the number of requests sent or left for the hypervisor's deferred flush. It ran the three COW rows after round two, host load 35.56/35.56, 35.56/35.45 and 35.45/35.45 respectively. Times are microseconds per handler entry. The target columns count actual requests per call of `tlb_shoot`.
+
+| Touchers / other threads | Handler entries | Shootdowns | IPIs per shootdown | Deferred per shootdown | Handler, us | Page-table take | Page-table release | Shootdown | IPI-lock take | Send | Wait | IPI-lock release |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 0 | 65538 | 65536 | 0.000 | 0.0000 | 2.187 | 0.026 | 0.035 | 0.213 | 0.011 | 0.008 | 0.052 | 0.012 |
+| 4 / 0 | 262148 | 262144 | 2.909 | 0.0018 | 88.036 | 34.141 | 25.000 | 19.457 | 0.018 | 11.484 | 7.674 | 0.015 |
+| 1 / 3 | 65538 | 65536 | 2.999 | 0.0001 | 17.258 | 0.020 | 0.303 | 15.171 | 0.011 | 9.469 | 5.520 | 0.013 |
+
+In the four-toucher row 762460 requests were sent and 477 deferred. The shootdown consumed 5.100 s and page-table take and release another 15.504 s across the four threads, of the 23.078 s of handler intervals (89%). Sending and waiting account for nearly all the shootdown's own interval, while the IPI-lock take is small. With one toucher and three other threads in the same space, 196569 requests were sent and 9 deferred. Sending and waiting consumed much the same time per shootdown as in the four-toucher row, but the page-table lock had almost no competition. The time in the shootdown is 88% of its handler interval. With one thread alone the second scratch run sent one remote request over the entire pass. The cost of clear, copy, lookup, cgroup charge and entry is much smaller than the concurrent COW cost. The two contended measurements identify synchronous remote invalidation under the shared page-table lock as the source of most of the four-toucher delay. The big lock has no part in these measured copies.
+
+### Work for the next release
+
+The code cannot simply omit the remote flush of a COW copy. Other threads of its space may have a translation of the old physical frame, and the old mapping reference cannot be freed before every such translation is gone. Releasing the page-table lock across the existing flush also needs a change to the contract of faults, pins, notifiers and unmap walks that check or change the entry under it. A large repair is warranted for the contended COW case. Its plan is:
+
+* First count concurrent COW copies, their target processors and their shootdown intervals in Firefox's connected start, in its cgroup, and repeat the controlled rows at lower host load. The earlier service counts include many anonymous first writes and only a subset of copied COW frames. The present experiment shows the cost of concurrent copies, and does not establish what part of Firefox's total fault time they consume.
+* In mm/paging.c, mm/mm.c and the architecture page-table walkers, give independent page-table leaves separate protection where possible, preserving the address-space region lock, entry revalidation, reverse maps, resident counts and notifier ordering. In proc/smp.c study how simultaneous requests for independent pages of the same space can share an invalidation round. The protocol must order entry changes, keep replaced frames referenced through acknowledgements, and make every fault wait for the invalidation that covers its own entry before returning. It must also preserve the switch and deferred-flush handshakes. A narrower page-table lock alone still leaves synchronous IPI work for each copy, and the IPI-lock take itself was cheap in the measured path.
+* Prove the races before timing the change. Use concurrent COW of the same and distinct pages, fault against fork, unmap, protect, discard, and a pin or registered notifier, with the old frame shared by a surviving space. Include a processor entering or leaving the space while invalidation runs, one spinning with interrupts off, idle spaces and deferred flushes under KVM. Check the memory manager cases and host tests on i686 and x86-64, and run the same fault races on the lock checker's kernel. Compare the four-thread rows and the connected Firefox start again, with the same fault and page counts. A repair must preserve the contents and references in every case before any lesser time matters.
+* The cached file row carries a different cost per page: Linux's larger folios map about fifteen times as many pages per fault here. Study a wider resident file fault-around bound and the page-table work for those batches separately, keeping the region, end-of-file, truncation and invalidation bounds. That requires changes to mm's file-page mapping path and its race cases, and is not part of this COW repair.
+
+No kernel repair goes into this fix-up. The stock x86-64 kernel and the two scratch variants linked, and each measured guest shut down after its rows. The program completed all nine rows twice on stock Rach2 and Linux, all nine once on the first scratch kernel, and the three COW rows once on the second scratch kernel, on WSL alone. The experiment used no LENOVO, install, full suite, host tests or review. There is no operational kernel change for i686 or the lock checker to prove in this study.
