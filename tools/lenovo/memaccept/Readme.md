@@ -157,7 +157,7 @@ Cases 1 and 6 ran on 22 December 2026 in a guest of 4 GiB with a 4 GiB swap disk
 * Case 5 needs task 6613's `/sys/kernel/debug/mem_lock`, and fails without it.
 * The ping and remote desktop probes have not run against the Lenovo. The remote desktop probe ran through the run's listener and its tunnel against the Linux reference, as Results says; the Mac's ping, which takes `--apple-time`, has not run at all.
 * In the guest, os-real's init supervises no service and its dropbear, which runs as `dropbearmulti` from the login shell, is not protected: SSH probes may fail while the guest thrashes, which fails case 2 or 3, and case 3 watches no service there.
-* Case 2's 100 s are the Lenovo's. A guest of 16 GiB that read its files at about 22 MB/s took 261 s to its kill at half files, so a guest of that size runs the case with `-s 6`.
+* Case 2's 100 s are the Lenovo's with queued disk commands. At half files the stall begins only after some three million touches, which wait for the disk: with `rach2.noncq` on the boot line the disk answered half as many requests, the load made 2.4 million touches in its 120 s, and no worker was ended. The kernel's log says which it was, `ahci: port 0: NCQ, 8 commands at once` or `NCQ not used`. A guest of 16 GiB that read its files at about 22 MB/s took 261 s to its kill at half files, so a guest of that size runs the case with `-s 6`.
 * `after` reads Rach2's ext2 alone. Linux logs no check of a volume at its mount that it could read, so on Linux case 4's last part is `e2fsck -fn` by hand.
 
 ## Tests
