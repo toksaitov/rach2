@@ -30,7 +30,7 @@
 #define SC_READING 0x02u /* a read fills it, or a flush is due: a fault waits */
 #define SC_WRITING 0x04u /* the writer is writing it */
 #define SC_QUEUED  0x08u /* on the writer's ring */
-#define SC_DROP    0x10u /* no entry names its slot: leave the cache after the I/O */
+#define SC_DROP    0x10u /* no entry named its slot: leave the cache after the I/O */
 #define SC_ERROR   0x20u /* its last write failed */
 #define SC_WORKING 0x40u /* in the working set when reclaim took it (lru.h) */
 #define SC_NOPOOL  0x80u /* the pool refused it or wrote it back: it goes to disk */
@@ -589,7 +589,7 @@ int swap_take(swap_slot_t s, uintptr_t phys)
         if (map_count(m) == 0) {
             alone = 1;
             if (_cache_slot[f] == s) {
-                if (_cache_state[f] & (SC_WRITING | SC_QUEUED)) {
+                if (_cache_state[f] & (SC_READING | SC_WRITING | SC_QUEUED)) {
                     _cache_state[f] |= SC_DROP;
                 } else {
                     cache_remove(f); /* which settles the slot */
@@ -800,6 +800,12 @@ int swap_reclaim(uintptr_t phys, int *freed)
  * `swap_cache_exclusive` leaves it, and a page of a file in memory goes to
  * the writer (`swap_unmapped`). One whose slot no entry names leaves the
  * cache.
+ *
+ * SC_DROP says only that no entry named the slot at some time since the
+ * mark: a store to the page or an exit may come before reclaim has made the
+ * first entry name the slot, or between two entries. When one names it now,
+ * the frame stays, and is dirty, since its slot may never have been written,
+ * or may have been crossed as a spare one meanwhile (`run_gap`).
  */
 uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
 {
@@ -816,6 +822,9 @@ uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
     s = _cache_slot[f];
     if (s) {
         _cache_state[f] &= (uint8_t)~SC_READING;
+        if ((_cache_state[f] & SC_DROP) && map_count(map_of(s)) > 0) {
+            _cache_state[f] = (uint8_t)((_cache_state[f] & ~SC_DROP) | SC_DIRTY);
+        }
         if (_cache_state[f] & SC_DROP) {
             cache_remove(f);
             drop = 1;

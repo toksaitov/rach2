@@ -176,9 +176,11 @@ int swap_read(swap_slot_t s, uintptr_t phys);
 /**
  * Count one fewer entry that names slot `s`, whose frame `phys`, from
  * `swap_cache_get` or `swap_read`, has just taken an entry's place: 1 when
- * no entry names the slot after, and the frame has left the cache, so the
- * entry may be writable; 0 when others still name it, and the entry must
- * stay read-only. Under the page-table lock of the entry.
+ * no entry names the slot after, and the frame has left the cache, or will
+ * once the writer or a reclaim that has it is done, until when the cache's
+ * reference shows that the entry may not be writable; 0 when others still
+ * name it, and the entry must stay read-only. Under the page-table lock of
+ * the entry.
  */
 int swap_take(swap_slot_t s, uintptr_t phys);
 
