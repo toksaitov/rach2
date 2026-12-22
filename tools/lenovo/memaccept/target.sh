@@ -458,9 +458,8 @@ settle()
 }
 
 # verdict WHY FIGURES [inconclusive]: the case's last line, PASS when WHY
-# is empty and the file system of DIR still takes writes. Once the case
-# has begun, FIGURES end
-# with what the kernel counted since COUNTS0, or since the boot when that is
+# is empty and the file system of DIR still takes writes. FIGURES end with
+# what the kernel counted since COUNTS0, or since the boot when that is
 # empty, until COUNTS1 when the case read it.
 verdict()
 {
@@ -869,14 +868,14 @@ load_case()
     LOAD_T0=$(klog | awk -v s="$LOAD_S" '$1 >= s && /memaccept: load: touching$/ { t = $1 } END { print t + 0 }')
 }
 
-# stalled SINCE KILL: the kernel's last line of a stall logged from the kernel
-# second SINCE to the kill's second KILL, as `BEGAN HELD`: the seconds from the
-# stall's begin, the line's time less the `held N s` it gives, to the kill,
-# and N. Nothing when the kernel logged none.
+# stalled SINCE [KILL]: the last stall line since SINCE, at or before KILL
+# when given. Print the seconds from the start of the stall to KILL (or the
+# line itself when omitted), and the line's `held N s`. Nothing when the
+# kernel logged none.
 stalled()
 {
-    klog | awk -v s="$1" -v k="$2" '$1 >= s && $1 <= k && /oom: stall: / && match($0, /held [0-9]+ s/) {
-        n = substr($0, RSTART + 5) + 0; r = sprintf("%.1f %d", k - $1 + n, n) }
+    klog | awk -v s="$1" -v k="${2:-}" '$1 >= s && (k == "" || $1 <= k) && /oom: stall: / && match($0, /held [0-9]+ s/) {
+        n = substr($0, RSTART + 5) + 0; r = sprintf("%.1f %d", (k == "" ? $1 : k) - $1 + n, n) }
         END { if (r != "") print r }'
 }
 
@@ -913,7 +912,7 @@ judge_stall()
     if [ -z "$deaths" ] && [ "$nkills" -eq 0 ] && [ "$2" -eq 0 ]; then
         if [ "${LOAD_RC:-0}" -ne 0 ] || ! grep -q 'load: result:' "$DIR/stall.out"; then
             why="the stall load did not complete"
-        elif [ -n "$(stalled "$LOAD_S" "$(cut -d' ' -f1 /proc/uptime)")" ]; then
+        elif [ -n "$(stalled "$LOAD_S")" ]; then
             why="the kernel logged a sustained stall but killed no worker"
         else
             case $outcome in
