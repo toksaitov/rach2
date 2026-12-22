@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -58,6 +59,16 @@
 #define SHARPEN_IN_FLIGHT 2u
 /* The passes in flight at most, well within the 64 frames that sent_ns keeps. */
 #define SHARPEN_IN_FLIGHT_MAX 32u
+/* How long, in ns, after an encoder of rdp_encoders fails it is opened
+ * again: HW_WAIT_NS at first and twice the last wait after each failure in a
+ * row, up to HW_WAIT_MAX_NS. A failure of one that has been open for
+ * HW_STEADY_NS is the first of a new row. */
+#define HW_WAIT_NS     1000000000ULL
+#define HW_WAIT_MAX_NS 60000000000ULL
+#define HW_STEADY_NS   30000000000ULL
+/* The tries of encoders that have coded nothing on this connection, as those
+ * of a machine whose GPU codes no H.264. */
+#define HW_TRIES 3
 /* How often, with the client's acknowledgements suspended, TCP is asked
  * again what it still holds of the frames, since no answer wakes the loop. */
 #define TCP_POLL_NS 5000000ULL
@@ -741,7 +752,9 @@ static int gfx_reset(struct conn *c, uint32_t w, uint32_t h)
         g->hw->ops->close(g->hw);
         g->hw = NULL;
     }
+    /* The next frame tries every encoder at the new size. */
     g->hw_next = 0;
+    g->hw_again_ns = 0;
     g->keyframe = 1;
     g->coarse = 0;
     apply_rate(g);
@@ -824,42 +837,92 @@ static UINT16 codec_id(int codec)
 }
 
 /**
- * Code a frame with an encoder of rdp_encoders, opening for this size the
- * first from hw_next that takes it when none is open; a `pass` refines the
- * picture the client has. An encoder that fails a picture is closed and the
+ * Set when the encoders before hw_next, which come first in rdp_encoders
+ * since they are better, are tried again: for as long as the connection
+ * lasts, at waits that grow to HW_WAIT_MAX_NS, when one of them has coded a
+ * picture on it, and otherwise HW_TRIES times.
+ */
+static void hw_later(struct graphics *g, uint64_t now)
+{
+    uint64_t wait;
+
+    if (g->hw_worked & ((1u << g->hw_next) - 1)) {
+        wait = g->hw_wait_ns ? 2 * g->hw_wait_ns : HW_WAIT_NS;
+        g->hw_wait_ns = wait = wait < HW_WAIT_MAX_NS ? wait : HW_WAIT_MAX_NS;
+    } else if (g->hw_next && g->hw_tries < HW_TRIES) {
+        wait = HW_WAIT_NS << g->hw_tries++;
+    } else {
+        g->hw_again_ns = 0;
+        return;
+    }
+    g->hw_again_ns = now + wait;
+}
+
+/**
+ * Have an encoder of rdp_encoders open for f, where one takes it: when none
+ * is, the first from hw_next on, and when hw_later()'s time has come, the
+ * first from the best that has worked. The encoder in use stays when none
+ * before it opens; when one does, its first picture is an IDR of the whole
+ * desktop.
+ */
+static void hw_open(struct graphics *g, const struct rdp_frame *f)
+{
+    const struct rdp_encoder_config cfg = {
+        .codec = g->codec == CODEC_AVC444V2 ? RDP_CODEC_AVC444V2
+                 : g->codec == CODEC_AVC444 ? RDP_CODEC_AVC444
+                                            : RDP_CODEC_AVC420,
+        .kind = f->kind,
+        .width = f->width,
+        .height = f->height,
+        .format = f->format,
+        .fps = g->fps,
+        .bitrate = g->bitrate,
+    };
+    const uint64_t now = conn_now_ns();
+    const int again = g->hw_again_ns && now >= g->hw_again_ns;
+    const uint32_t worked = g->hw_worked & ((1u << g->hw_next) - 1);
+    struct rdp_encoder *hw = NULL;
+    int i = again ? (worked ? ffs((int)worked) - 1 : 0) : g->hw_next;
+
+    if (!again && (g->hw || !rdp_encoders[i]))
+        return;
+    for (; rdp_encoders[i] && !(g->hw && i == g->hw_next); i++)
+        if (rdp_encoders[i]->open(&cfg, &hw) == 0)
+            break;
+    g->hw_next = i;
+    if (hw) {
+        if (g->hw)
+            g->hw->ops->close(g->hw);
+        g->hw = hw;
+        g->hw_rate = cfg.bitrate;
+        g->hw_open_ns = now;
+        g->keyframe = 1;
+    }
+    if (again || !g->hw_again_ns)
+        hw_later(g, now);
+}
+
+/**
+ * Code a frame with the encoder that hw_open() left open; a `pass` refines
+ * the picture the client has. An encoder that fails a picture is closed, the
  * next in the list takes over at the next frame, from an IDR of the whole
- * picture, except for a producer's fence that did not signal in time, which
- * the same encoder waits for again. Returns 1 with the command's extra
- * filled and *out holding what the encoder said of the picture, 0 when no
- * such encoder serves it, -EAGAIN when the encoder skipped or failed it.
+ * picture, and hw_later() says when the one that failed is tried again; the
+ * log has the first failure since it last coded a picture. A producer's
+ * fence that did not signal in time is no such failure: the same encoder
+ * waits for it again. Returns 1 with the command's extra filled and *out
+ * holding what the encoder said of the picture, 0 when no such encoder serves
+ * it, -EAGAIN when the encoder skipped or failed it.
  */
 static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_16 *r, int n,
                      int pass, struct rdp_encoded *out, RDPGFX_AVC420_BITMAP_STREAM *avc420,
                      RDPGFX_AVC444_BITMAP_STREAM *avc444)
 {
     struct graphics *g = &c->graphics;
+    const uint32_t self = 1u << g->hw_next;
     int i, err;
 
-    while (!g->hw) {
-        struct rdp_encoder_config cfg = {
-            .codec = g->codec == CODEC_AVC444V2 ? RDP_CODEC_AVC444V2
-                     : g->codec == CODEC_AVC444 ? RDP_CODEC_AVC444
-                                                : RDP_CODEC_AVC420,
-            .kind = f->kind,
-            .width = f->width,
-            .height = f->height,
-            .format = f->format,
-            .fps = g->fps,
-            .bitrate = g->bitrate,
-        };
-
-        if (!rdp_encoders[g->hw_next])
-            return 0;
-        if (rdp_encoders[g->hw_next]->open(&cfg, &g->hw) != 0)
-            g->hw_next++;
-        else
-            g->hw_rate = cfg.bitrate;
-    }
+    if (!g->hw)
+        return 0;
     if (g->codec == CODEC_AVC420 && f->kind == RDP_FRAME_MEMORY && !pass &&
         strcmp(g->hw->ops->name, "vaapi-upload") == 0) {
         g->hw->input_done = conn_prefetch_frame;
@@ -871,18 +934,27 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
     if (err == -EAGAIN)
         return -EAGAIN;
     if (err < 0 || out->nstreams < 1) {
+        uint64_t now = conn_now_ns();
+
         /* The encoder codes its next picture as an IDR; the client must
          * have it whole. */
         g->keyframe = 1;
         if (err == -ETIMEDOUT)
             return -EAGAIN;
-        conn_log(c, "encoder %s failed: %s", g->hw->ops->name,
-                 strerror(err < 0 ? -err : EIO));
+        if (!(g->hw_failed & self))
+            conn_log(c, "encoder %s failed: %s", g->hw->ops->name,
+                     strerror(err < 0 ? -err : EIO));
+        g->hw_failed |= self;
         g->hw->ops->close(g->hw);
         g->hw = NULL;
+        if (now - g->hw_open_ns >= HW_STEADY_NS)
+            g->hw_wait_ns = 0;
         g->hw_next++;
+        hw_later(g, now);
         return -EAGAIN;
     }
+    g->hw_worked |= self;
+    g->hw_failed &= ~self;
     if (g->codec == CODEC_AVC420) {
         avc420->data = (BYTE *)out->stream[0].data;
         avc420->length = (UINT32)out->stream[0].size;
@@ -969,6 +1041,8 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full, int pas
     }
     if (g->acks_suspended)
         follow_line(c, conn_now_ns(), 0);
+    if (g->codec >= CODEC_AVC444V2 && g->codec <= CODEC_AVC420)
+        hw_open(g, f);
     /* A pass refines what an encoder of ours coded before, and shows the
      * whole of it: outside the last changes too it may be finer now. */
     pass = pass && g->coarse && g->hw && !g->keyframe;

@@ -119,7 +119,9 @@ pictures the desktop gives in GPU memory are converted by OpenGL ES into
 the encoder's, or by VA-API's video processing; pictures in memory are
 converted by the processor and uploaded.
 An encoder that fails a picture gives way to the next, from a picture
-coded whole.
+coded whole, and is opened again at the first picture a second later, or,
+after each further failure in a row, twice as long later, up to a minute.
+One that has coded nothing on the connection is tried again three times.
 The client's acknowledgements limit the changes in flight to between one
 and four, as the frames' round trips and the client's queue allow.
 A picture that stands still after VA-API or x264 coded a change coarse is
@@ -359,7 +361,11 @@ The session's number is
 .It rdp-connection: Ar pid user : No the client shares the drive Ar name
 .It rdp-connection: Ar pid user : No graphics pipeline Ar version , Ar codec
 .It rdp-connection: Ar pid user : No frames coded by Ar encoder
-The encoder that supplied a frame to the graphics pipeline.
+The encoder that supplied a frame to the graphics pipeline, when it is
+another than the last.
+.It rdp-connection: Ar pid user : No encoder Ar encoder No failed: Ar error
+The next encoder codes on.
+Further failures are not logged until this one has coded a picture again.
 .It rdp-connection: Ar pid user : No frames: Ar figures
 The frames sent and given back unsent, the bytes, the smoothed round trip,
 the most frames in flight and the H.264 rate, every minute and at the end.

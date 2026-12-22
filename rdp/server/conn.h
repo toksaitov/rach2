@@ -63,8 +63,16 @@ struct graphics {
     void *h264;             /* H264_CONTEXT, software H.264 */
     void *progressive;      /* PROGRESSIVE_CONTEXT */
     void *planar;           /* BITMAP_PLANAR_CONTEXT */
-    struct rdp_encoder *hw; /* a GPU's encoder from rdp_encoders, or NULL */
+    struct rdp_encoder *hw; /* the encoder of rdp_encoders in use, or NULL */
     int hw_next;            /* rdp_encoders' index of hw, or of the next to open */
+    /* The encoders before that one, which are tried again after a failure.
+     * Bit i of a mask stands for rdp_encoders[i]. */
+    uint32_t hw_worked;   /* those that coded a picture on this connection */
+    uint32_t hw_failed;   /* those that failed and have coded none since */
+    uint64_t hw_open_ns;  /* when hw opened */
+    uint64_t hw_wait_ns;  /* the wait after the last failure in a row, 0 with none */
+    uint64_t hw_again_ns; /* when the next try is due, 0 for never */
+    int hw_tries;         /* the tries while none of those before had worked */
     const char *encoder_sent; /* the last encoder reported in the log */
     uint32_t fps;           /* the frame ceiling from rdpd */
     int keyframe;           /* the next H.264 picture must be an IDR */
