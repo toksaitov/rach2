@@ -93,11 +93,11 @@ Faults this milestone found in another project's code, one section each, in the 
 ## i915 underruns the FIFO on pipes B and C through the panel fitter
 
 * Project: Linux 6.12.115's i915 on Haswell; IGT 2.0, Debian's `intel-gpu-tools` 2.0-1.
-* Fails: the kernel logs "CPU pipe B FIFO underrun" and "CPU pipe C FIFO underrun" in every subtest that drives the panel from pipe B or C through the panel fitter: `kms_panel_fitting` (`legacy`, `atomic-fastset`) and `kms_scaling_modes` (`scaling-mode-full`, `-center`, `-full-aspect`). Pipe A shows none.
+* Fails: the kernel logs "CPU pipe B FIFO underrun", "CPU pipe C FIFO underrun" or "fifo underrun on pipe C" when a commit without a mode set turns the panel fitter on while pipe B or C runs: `kms_panel_fitting` (`legacy`, `atomic-fastset`) and `kms_scaling_modes` (`scaling-mode-full`, `-center`, `-full-aspect`). It is a race: the reference has it at 8 of the 9 such commits its log can show, and `scaling-mode-full` on pipe B stayed quiet. A mode set with the fitter already on and a change of the size of a fitter in use log none, nor does pipe A, where turning the fitter on takes a full mode set.
 * Found: 2026-11-09, step 9, on the Lenovo's eDP panel under Debian.
 * Reproduction: run those IGT subtests on a Haswell laptop's eDP panel.
 * Evidence: `step9.md`, "IGT's KMS tests"; `step9/igt/results.json.gz`.
-* Rach2: nothing; the reference lists them as Linux's results.
+* Rach2: nothing. The driver turns the fitter on as Linux does and underruns there too; the reference lists the results as Linux's. `scaling-mode-full` on pipe B, a pass in the reference, underran once on the Lenovo, on 2026-12-22 (#6815).
 * Status: unreported.
 * Next: reproduce on a current kernel and search the drm/i915 tracker.
 
