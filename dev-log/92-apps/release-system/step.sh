@@ -11,6 +11,11 @@
 #        step.sh untry INSTALLED
 #        step.sh judge RUNS FALLBACK
 #        step.sh back OLD NEW
+#        step.sh ready OLD INSTALLED NEW KERNEL SHA256 PREVIOUS
+#        step.sh keep INSTALLED DIR
+#        step.sh commit NEW SHA256 INSTALLED
+#        step.sh accept NEW OLD SHA256 COMMIT NAME
+#        step.sh undo OLD INSTALLED NEW DIR
 #
 # OLD is the store path of the system that runs, NEW of the one to try.
 #
@@ -39,6 +44,26 @@
 #          with 1 unless RUNS runs, passed, and has FALLBACK behind it.
 # back     has the next boot start OLD, the fallback once NEW has passed. A NEW
 #          that failed its checks has gone back by itself.
+#
+# Five more make an install of a system and a kernel out of a trial. install.sh
+# calls them in their order and says what a power cut between them leaves.
+#
+# ready    reads alone: ends unless OLD runs from the candidate slot as the
+#          release left it, passed, with INSTALLED in both slots, nothing armed,
+#          an empty menu slot, PREVIOUS or NEW as the fallback, and the file
+#          KERNEL of the digest SHA256.
+# keep     puts what undo needs in DIR: the installed kernel, from its slot, and
+#          the release's record.
+# commit   on a trial that passed, has the disk's own menu start NEW with the
+#          trial's kernel from the next boot on. That boot is judged: its checks
+#          make NEW the running record and OLD the fallback.
+# accept   on that boot, passed, copies its kernel to the fallback slot, makes
+#          NEW the system profile and writes the release's record with COMMIT and
+#          NAME.
+# undo     goes back to OLD and INSTALLED from any of these states. It says when
+#          a restart comes next, after which it runs again, and ends with `step:
+#          back` once all is as it was. The fallback record is then NEW if NEW
+#          was ever kept.
 #
 # try writes two blocks in the menu slot, since `bootctl kernel` puts KERNEL in
 # place of the installed kernel and makes partition 3 the saved default. The
@@ -139,6 +164,121 @@ entry()
     echo '    boot'
 }
 
+# line WORD...: set `image` to the word of this boot's root image, and `words` to
+# its other words, but those that choose a record and a slot, and the WORDs.
+line()
+{
+    image='' words=''
+    # shellcheck disable=SC2013 # words, not lines
+    for w in $(cat /proc/cmdline); do
+        case $w in
+            /* | rach2.generation=* | rach2.slot=*) ;;
+            rach2.rootimage=*) image=$w ;;
+            *) words="$words $w" ;;
+        esac
+    done
+    [ -n "$image" ] || fail "this boot has no root image"
+    case "$words $*" in
+        *[\;\|\&\<\>\$\"\'\\{}]*) fail "the boot line has a character that GRUB's script would take" ;;
+    esac
+}
+
+# own: the lines that start the image's own record with the kernel of the
+# fallback slot at every boot that no trial and no check takes, once `line` ran.
+own()
+{
+    # shellcheck disable=SC2016 # GRUB expands the variables
+    printf '%s' 'if [ -z "${next_entry}" -a "${recordfail}" != "1" -a "${saved_entry}" != "recovery"'
+    # shellcheck disable=SC2016
+    printf ' -a "${rach2_fsck}" != "armed-%s"' 1 2 3
+    echo ' ]; then'
+    echo '    set recordfail=1'
+    echo '    save_env recordfail'
+    entry /boot/fallback "$image rach2.slot=candidate$words"
+    echo 'fi'
+}
+
+# net: have every boot from here on start the running record with the kernel of
+# the fallback slot, whatever becomes of the candidate slot meanwhile.
+net()
+{
+    line
+    f=/run/step-menu
+    rest=$(menu)
+    {
+        [ -z "$rest" ] || printf '%s\n' "$rest"
+        echo "$begin"
+        own
+        echo "$end"
+    } > $f
+    stage $f
+}
+
+# clear: take try's lines out of the menu slot.
+clear()
+{
+    f=/run/step-menu
+    rest=$(menu)
+    printf '%s\n' "${rest:-# empty}" > $f
+    stage $f
+}
+
+# armed: whether the menu slot has lines of try.
+armed()
+{
+    raw boot.cfg | grep -qxF "$begin"
+}
+
+# passed: end unless this boot has passed its checks and no unit failed.
+passed()
+{
+    systemctl is-active --quiet rach2-health || fail "this boot has not passed its checks"
+    [ -z "$(systemctl --failed --no-legend --plain)" ] || fail "a unit failed"
+}
+
+# unmarked: end unless the mark of a failed boot is gone, which a boot from a
+# slot takes away once it has passed.
+unmarked()
+{
+    rach2-bootctl status | grep -qx 'bootctl: recordfail: absent' || fail "this boot has not passed its checks"
+}
+
+# profile PATH: make PATH the system profile, as a release does.
+profile()
+{
+    [ "$(readlink -f /nix/var/nix/profiles/system)" = "$1" ] || nix-env -p /nix/var/nix/profiles/system --set "$1" ||
+        fail "$1 could not be made the system profile"
+    sync -f /nix/var/nix/profiles
+}
+
+# release: make standard input the release's record.
+release()
+{
+    r=/etc/rach2/release
+    { cat > $r.new && sync $r.new && mv $r.new $r && sync $r /etc/rach2; } || fail "$r could not be written"
+}
+
+# installed DIGEST: on the running system's own boot, put the kernel of the
+# fallback slot, which is DIGEST, in the candidate slot, make it the saved
+# default, and clear what is armed and try's lines.
+installed()
+{
+    [ "$(slot fallback)" = "$1" ] || fail "the fallback slot does not hold $1"
+    if [ "$(slot candidate)" != "$1" ]; then
+        net
+        f=/run/step-kernel
+        kernel fallback > $f
+        rach2-bootctl kernel $f
+        rm -f $f
+        [ "$(slot candidate)" = "$1" ] || fail "the candidate slot does not read back"
+    fi
+    rach2-bootctl env saved_entry candidate
+    rach2-bootctl cancel
+    rach2-generation cancel
+    clear
+    sync
+}
+
 # stage FILE: write FILE in the menu slot, once bootctl has checked its lines.
 stage()
 {
@@ -212,19 +352,7 @@ case "$verb $#" in
         old=$(record running)
         [ "$(readlink -f /run/current-system)" = "$old" ] || fail "the running record, $old, does not run"
         case $(record candidate) in none | "$new") ;; *) fail "a candidate is published: $(record candidate)" ;; esac
-        image='' words=''
-        # shellcheck disable=SC2013 # words, not lines
-        for w in $(cat /proc/cmdline); do
-            case $w in
-                /* | rach2.generation=* | rach2.slot=*) ;;
-                rach2.rootimage=*) image=$w ;;
-                *) words="$words $w" ;;
-            esac
-        done
-        [ -n "$image" ] || fail "this boot has no root image"
-        case "$words $*" in
-            *[\;\|\&\<\>\$\"\'\\{}]*) fail "the boot line has a character that GRUB's script would take" ;;
-        esac
+        line "$@"
         rest=$(menu)
         ! printf '%s\n' "$rest" | sed '/^# bootctl fsck: armed at /,/^# bootctl fsck: end$/d' | grep -q multiboot ||
             fail "the menu slot starts something else"
@@ -238,13 +366,7 @@ case "$verb $#" in
             echo '    save_env next_entry'
             entry /boot/kernel "$image rach2.generation=candidate rach2.slot=trialroot$words${*:+ $*}"
             echo 'fi'
-            printf '%s' 'if [ -z "${next_entry}" -a "${recordfail}" != "1" -a "${saved_entry}" != "recovery"'
-            printf ' -a "${rach2_fsck}" != "armed-%s"' 1 2 3
-            echo ' ]; then'
-            echo '    set recordfail=1'
-            echo '    save_env recordfail'
-            entry /boot/fallback "$image rach2.slot=candidate$words"
-            echo 'fi'
+            own
             echo "$end"
         } > $f
         # In this order a cut between two of the writes starts OLD with the
@@ -275,23 +397,8 @@ case "$verb $#" in
         alone
         [ "$(readlink -f /run/current-system)" = "$(record running)" ] && has rach2.slot=candidate ||
             fail "this is not the running system's own boot"
-        rach2-bootctl status | grep -qx 'bootctl: recordfail: absent' || fail "this boot has not passed its checks"
-        [ "$(slot fallback)" = "$1" ] || fail "the fallback slot does not hold $1"
-        if [ "$(slot candidate)" != "$1" ]; then
-            f=/run/step-kernel
-            kernel fallback > $f
-            rach2-bootctl kernel $f
-            rm -f $f
-            [ "$(slot candidate)" = "$1" ] || fail "the candidate slot does not read back"
-        fi
-        rach2-bootctl env saved_entry candidate
-        rach2-bootctl cancel
-        rach2-generation cancel
-        f=/run/step-menu
-        rest=$(menu)
-        printf '%s\n' "${rest:-# empty}" > $f
-        stage $f
-        sync
+        unmarked
+        installed "$1"
         echo "step: both slots hold $1, the candidate is the saved default, and the menu has no trial"
         ;;
     "judge 2")
@@ -310,6 +417,124 @@ case "$verb $#" in
         [ "$(record running)" = "$2" ] || fail "the running record is $(record running)"
         [ "$(record fallback)" = "$1" ] || fail "the fallback is $(record fallback)"
         rach2-generation rollback
+        ;;
+    "ready 6")
+        old=$1 installed=$2 new=$3 file=$4 want=$5 previous=$6
+        alone
+        has rach2.slot=candidate || fail "this boot is not the candidate's"
+        [ "$(readlink -f /run/current-system)" = "$old" ] || fail "$old does not run"
+        [ "$(record running)" = "$old" ] || fail "the running record is $(record running)"
+        [ "$(record candidate)" = none ] || fail "a candidate is published: $(record candidate)"
+        case $(record fallback) in "$previous" | "$new") ;; *) fail "the fallback is $(record fallback)" ;; esac
+        passed
+        unmarked
+        said=$(rach2-bootctl status)
+        echo "$said" | grep -qx 'bootctl: saved_entry: candidate' || fail "the candidate is not the saved default"
+        echo "$said" | grep -Eq '^bootctl: next_entry: (empty|absent)' || fail "a trial is armed"
+        ! echo "$said" | grep -E "^bootctl: (trial root|recovery's check|rach2_fsck)" || fail "something is armed"
+        ! raw boot.cfg | grep -q multiboot || fail "the menu slot starts something"
+        for s in candidate fallback; do
+            [ "$(slot $s)" = "$installed" ] || fail "the $s slot holds $(slot $s)"
+        done
+        grep -qxF "system $old" /etc/rach2/release || fail "the release's record does not name $old"
+        [ -x "$new/init" ] || fail "$new has no init"
+        [ "$(sha256sum < "$file" | cut -c 1-64)" = "$want" ] || fail "$file is not $want"
+        echo "step: $old runs with $installed in both slots, and nothing is armed"
+        ;;
+    "keep 2")
+        mkdir -p "$2"
+        kernel fallback > "$2/kernel.new"
+        [ "$(sha256sum < "$2/kernel.new" | cut -c 1-64)" = "$1" ] || fail "the fallback slot does not hold $1"
+        sync "$2/kernel.new"
+        mv "$2/kernel.new" "$2/kernel"
+        [ -s "$2/release" ] || { cp /etc/rach2/release "$2/release.new" && sync "$2/release.new" &&
+            mv "$2/release.new" "$2/release"; }
+        sync -f "$2"
+        echo "step: $2 has the installed kernel and the release's record"
+        ;;
+    "commit 3")
+        new=$1 want=$2 installed=$3
+        alone
+        has rach2.slot=trialroot || fail "this boot is no trial"
+        [ "$(readlink -f /run/current-system)" = "$new" ] || fail "$new does not run"
+        passed
+        armed || fail "the menu slot has no lines of try; the trial is committed already, or undone"
+        [ "$(slot candidate)" = "$want" ] || fail "the candidate slot does not hold $want"
+        [ "$(slot fallback)" = "$installed" ] || fail "the fallback slot does not hold $installed"
+        # Until the last write, which is the commit, every boot is the running
+        # record's with the installed kernel, by try's second block.
+        rach2-generation publish "$new"
+        rach2-bootctl env saved_entry candidate
+        clear
+        sync
+        echo "step: committed: every boot is now $new with $want, once the next has passed its checks"
+        ;;
+    "accept 5")
+        new=$1 old=$2 want=$3 commit=$4 name=$5
+        alone
+        has rach2.slot=candidate || fail "this boot is not the candidate's"
+        [ "$(readlink -f /run/current-system)" = "$new" ] || fail "$new does not run"
+        [ "$(record running)" = "$new" ] || fail "$new was not kept"
+        [ "$(record fallback)" = "$old" ] || fail "the fallback is $(record fallback)"
+        passed
+        unmarked
+        ! armed || fail "the menu slot has lines of try"
+        [ "$(slot candidate)" = "$want" ] || fail "the candidate slot does not hold $want"
+        root=$(grep -E '^(root|gnu) ' /etc/rach2/release) || fail "the release's record names no GNU root"
+        [ "$(slot fallback)" = "$want" ] || rach2-bootctl fallback
+        [ "$(slot fallback)" = "$want" ] || fail "the fallback slot does not read back"
+        profile "$new"
+        printf 'commit %s\nmilestone %s\nfull \n%s\nsystem %s\n' "$commit" "$name" "$root" "$new" | release
+        sync
+        echo "step: accepted: both slots hold $want, and the release's record names $commit"
+        ;;
+    "undo 4")
+        old=$1 installed=$2 new=$3 dir=$4
+        alone
+        now=$(readlink -f /run/current-system)
+        if has rach2.slot=trialroot; then
+            [ "$(record running)" = "$old" ] || fail "the running record is $(record running)"
+            [ "$(slot fallback)" = "$installed" ] || fail "the fallback slot does not hold $installed"
+            net
+            rach2-bootctl env saved_entry fallback
+            rach2-bootctl cancel
+            rach2-generation cancel
+            sync
+            echo "step: restart, then undo again: the next boot is $old with $installed"
+            exit 0
+        fi
+        has rach2.slot=candidate || fail "this boot is not the candidate's"
+        unmarked
+        [ "$(record running)" = "$now" ] || fail "the running record, $(record running), does not run"
+        case $now in
+            "$new")
+                [ "$(record fallback)" = "$old" ] || fail "the fallback is $(record fallback)"
+                [ "$(sha256sum < "$dir/kernel" | cut -c 1-64)" = "$installed" ] || fail "$dir/kernel is not $installed"
+                net
+                rach2-bootctl kernel "$dir/kernel"
+                [ "$(slot candidate)" = "$installed" ] || fail "the candidate slot does not read back"
+                rach2-generation rollback
+                rach2-bootctl env saved_entry candidate
+                clear
+                sync
+                echo "step: restart, then undo again: the next boot is $old with $installed"
+                ;;
+            "$old")
+                if [ "$(slot fallback)" != "$installed" ]; then
+                    ! armed || fail "the menu slot has lines of try and the fallback slot another kernel"
+                    [ "$(slot candidate)" = "$installed" ] || fail "no slot holds $installed"
+                    rach2-bootctl env saved_entry candidate
+                    rach2-bootctl cancel
+                    rach2-bootctl fallback
+                fi
+                installed "$installed"
+                profile "$old"
+                [ ! -s "$dir/release" ] || release < "$dir/release"
+                sync
+                echo "step: back: $old runs, and both slots hold $installed"
+                ;;
+            *) fail "$now runs" ;;
+        esac
         ;;
     *)
         sed -n 's/^# Usage: /usage: /p; s/^#        step/       step/p' "$0" >&2
