@@ -50,6 +50,7 @@ cable-PART
 half      a step.sh of which only the first half arrived, and a second step
           begun while one runs
 struck    the power cut amid a step whose caller is gone
+signed    somebody signed in between the arming of the trial and its restart
 install-N, commit-N, accept-N, take-N, quit-N, undo-N, home-N
           the power cut before the Nth write of the part; take is the undo of an
           armed install, quit that of its trial, undo that of the kept system,
@@ -813,6 +814,26 @@ def struck(m):
     m.part("before", FILE, m.today())
 
 
+def signed(m):
+    """A step that does not restart, since somebody has signed in."""
+    m.start()
+    m.now(m.up(), OLD, HELD)
+    run = m.amid("install", FILE, m.today(), at="step: begin: try")
+    time.sleep(0.5)
+    m.do("systemd-run --quiet --collect --unit=visitor --uid=test -p PAMName=login sleep 600")
+    said = run.communicate()[0].decode(errors="replace")
+    m.say("somebody signed in amid the install, status %d\n    %s" % (
+        run.returncode, said.strip().replace("/nix/store/", "").replace("\n", "\n    ")))
+    if not run.returncode or "step: armed: " not in said or "somebody is signed in" not in said:
+        raise Failed("the install did not stop before its restart")
+    m.install("last", status=1)
+    m.install("restart", status=1)
+    m.do("systemctl stop visitor")
+    m.part("restart")
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
+    m.part("check", "trial")
+
+
 for walks in (gone_trial, gone_back, gone_third, gone_recovery):
     walks.__name__ = walks.__name__.replace("_", "-")
 # Each walk and the state it starts from.
@@ -822,6 +843,7 @@ WALKS = [(forward, "base.disk"), (wayback, "accepted"), (early, "base.disk"), (l
          (lower, "armed"), (lowest, "kept"),
          (gone, "base.disk"), (gone_trial, "armed"), (gone_back, "accepted"), (gone_third, "kept"),
          (gone_recovery, "accepted"), (half, "base.disk"), (struck, "base.disk"),
+         (signed, "base.disk"),
          (cable("install", (NEW, WANT)), "base.disk"), (cable("commit", (NEW, WANT)), "armed"),
          (cable("accept", (NEW, WANT)), "kept"), (cable("undo", (OLD, HELD)), "accepted")]
 WALKS += [(cuts("install", n), "base.disk") for n in range(2, 5)]

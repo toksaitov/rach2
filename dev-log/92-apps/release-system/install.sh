@@ -57,6 +57,7 @@
 # restart  the restart alone, for a step that ended before its own since somebody
 #          was signed in, and to leave recovery.
 # last     what the last step said, once it has ended, and which start runs now.
+#          Ends with 1 when that step failed or was cut off.
 #
 # A step that a power cut or a failure ended before its last line is not begun
 # again but undone: undo, and then before. accept and undo themselves are run
@@ -229,6 +230,7 @@ last()
         sleep 1
     done
     echo "$told"
+    [ "$(echo "$told" | sed -n 's/^step: end: //p')" = 0 ] || fail "that step failed"
     if echo "$told" | grep -qx 'step: the machine restarts'; then
         next "$(echo "$told" | sed -n 's/^step: boot: //p')"
     fi
@@ -290,8 +292,7 @@ case "${1:-} $#" in
         echo "install: next: install.sh check trial" ;;
     "restart 1")
         slot=$(on 'tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=//p"')
-        [ "$slot" = recovery ] || start $DIR alone restart
-        [ "$slot" != recovery ] || start $RECOVERY alone restart ;;
+        if [ "$slot" = recovery ]; then start $RECOVERY alone restart; else start $DIR alone restart; fi ;;
     "last 1") last ;;
     "check 2")
         case $2 in trial | new | old) check "$2" ;; *) usage ;; esac ;;
