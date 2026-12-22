@@ -91,8 +91,24 @@ int32_t filemap_check(const fd_entry_t *e, int shared, uint32_t prot)
  * the file's lock alone (`shmem_has_leaf`), as Linux adds a folio to a
  * file's pages under the mapping's own xarray lock with no global one
  * (__filemap_add_folio, mm/filemap.c:842-950), and takes the big lock only
- * to make the leaf. A fault looks a page up under the file's lock, as
- * Linux's filemap_fault finds the folio and locks it (mm/filemap.c:3326-3370).
+ * to make the leaf. A fault that adds a page, or that does not find its own
+ * the short way below, looks under the file's lock, as Linux's filemap_fault
+ * finds the folio and locks it (mm/filemap.c:3326-3370).
+ *
+ * A fault of a file whose reads run without the big lock (ext2's) first looks
+ * without the file's lock (`disk_lend`), as Linux's filemap_map_pages does
+ * (mm/filemap.c:3634-3719), so that programs that start at once do not queue
+ * for a library whose pages are in memory. The lock of the table's guard
+ * (`guard`) keeps the table and the frame it finds alive. Reclaim counts a
+ * page's references and takes the page out of the table in one hold of that
+ * lock (`dshare_evict`), so it leaves a page that a fault has found. A
+ * truncation hides the pages it frees from the lookup (`cut`) before it moves
+ * each space's count of zaps, which the fault reads before the lookup and
+ * compares before it makes the entry (`region_same`): a page found before it
+ * was hidden is unmapped by the truncation or not mapped at all. The file's
+ * size is read after the page is found, so that a thread that has seen a
+ * truncation's size finds no page past it. A store marks its page under the
+ * file's lock (`mkwrite`), which refuses a frame the table no longer has.
  *
  * A failed write of a record's pages keeps the page's dirty bit for the
  * next pass, and, except for a refusal of memory, the pass records its
@@ -134,7 +150,7 @@ struct dshare {
      * as Linux keeps a file's mmap_miss (mm/filemap.c:3187-3189,
      * 3712-3716, and do_async_mmap_readahead), at most
      * `DISK_MISSES_MOST`; read-around stops above `DISK_LOTS_MISSED`.
-     * Under the file's lock. */
+     * Changed under the guard's lock. */
     uint32_t misses;
     /* The tick before which every store of its mappings has reached the
      * file: its first mapping's, then the start of each write-back of every
@@ -143,6 +159,11 @@ struct dshare {
      * since the pages keep no age of their own. */
     uint64_t clean;
     struct shmem sh;
+    /* The guard of `sh`, by which a fault finds its pages without the file's
+     * lock. `sh` points to it only for a file whose reads run without the big
+     * lock: a file of another type may change its size with no truncation
+     * here, so its faults ask for the size under the file's lock. */
+    struct shmem_guard guard;
     /* The pages a shared mapping may have stored into and the file may
      * lack, a dirty bit each, in leaves of SHMEM_LEAF bits made at a page's
      * first write fault (`filemap_mkwrite_disk`), as Linux marks a folio
@@ -191,6 +212,15 @@ struct dshare {
 
 /* The words of a leaf of `stored`. */
 #define DSHARE_STORED_WORDS (SHMEM_LEAF / 32u)
+
+/* Linux's mmap read-around: the pages a fault that reads the file reads,
+ * its own among them, from half of them before it, the default readahead
+ * window of 128 KiB (VM_READAHEAD_PAGES, include/linux/pagemap.h:1375),
+ * while the file's misses stay at most MMAP_LOTSAMISS
+ * (do_sync_mmap_readahead, mm/filemap.c:3092, 3187-3203). */
+#define DISK_AROUND      32u
+#define DISK_LOTS_MISSED 100u
+#define DISK_MISSES_MOST (DISK_LOTS_MISSED * 10u)
 
 /* The longest a write-back pass holds the big lock over its words and their
  * pages before it lets the lock go, in microseconds, as the kernel's other
@@ -850,6 +880,34 @@ static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
     return end;
 }
 
+/** Count `n` pages of `ds` that faults found in memory off its `misses`,
+ * which are 0, and need no lock, while the file's pages stay in memory. */
+static void dshare_hits(struct dshare *ds, uint32_t n)
+{
+    uint32_t flags;
+
+    if (*(volatile uint32_t *)&ds->misses == 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&ds->guard.lock);
+    ds->misses = ds->misses > n ? ds->misses - n : 0;
+    spin_unlock_irqrestore(&ds->guard.lock, flags);
+}
+
+/** Count a fault that reads a page of `ds` from the file, and return its
+ * `misses` with it. */
+static uint32_t dshare_miss(struct dshare *ds)
+{
+    uint32_t n, flags = spin_lock_irqsave(&ds->guard.lock);
+
+    if (ds->misses < DISK_MISSES_MOST) {
+        ds->misses++;
+    }
+    n = ds->misses;
+    spin_unlock_irqrestore(&ds->guard.lock, flags);
+    return n;
+}
+
 static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
 
 /**
@@ -1120,15 +1178,6 @@ static uintptr_t disk_adopt(struct filemap *m, uint32_t pgoff, uintptr_t phys)
     return phys;
 }
 
-/* Linux's mmap read-around: the pages a fault that reads the file reads,
- * its own among them, from half of them before it, the default readahead
- * window of 128 KiB (VM_READAHEAD_PAGES, include/linux/pagemap.h:1375),
- * while the file's misses stay at most MMAP_LOTSAMISS
- * (do_sync_mmap_readahead, mm/filemap.c:3092, 3187-3203). */
-#define DISK_AROUND      32u
-#define DISK_LOTS_MISSED 100u
-#define DISK_MISSES_MOST (DISK_LOTS_MISSED * 10u)
-
 /** Read page `pgoff` of the disk file of `m` into the frame `phys`,
  * clearing what lies past the file's end: the bytes read, or a negative
  * errno. */
@@ -1393,6 +1442,40 @@ static int32_t disk_read_around(struct filemap *m, uint32_t pgoff, uint64_t size
 }
 
 /**
+ * Lend the pages `first` to `first + count - 1` of the disk file of `m` that
+ * are in memory without the file's lock, as `shmem_lend` lends them: none
+ * when page `first + need` is not, when it is past the file's end, or when
+ * the file's table has no guard. The file's size is read once the pages are
+ * held, without a lock, and a page past its end is let go, as Linux's
+ * next_uptodate_folio reads i_size after it has the folio (mm/filemap.c).
+ * Does not sleep. The caller has read its space's count of zaps before, and
+ * maps a page only while the count has not moved (`region_same`). Returns the
+ * pages lent.
+ */
+static uint32_t disk_lend(struct filemap *m, uint32_t first, uint32_t count, uint32_t need,
+                          uintptr_t *phys)
+{
+    uint32_t lent = shmem_lend(m->sh, first, count, need, phys), i;
+    struct vfs_stat st;
+
+    if (lent == 0) {
+        return 0;
+    }
+    if (vfs_getattr(m->entry.ofd->vmnt, m->entry.ofd->vnode, &st) != 0 ||
+        ((uint64_t)first + need) * PAGE_SIZE >= st.size) {
+        st.size = 0; /* the caller looks again: none is kept */
+    }
+    for (i = 0; i < count; i++) {
+        if (phys[i] && ((uint64_t)first + i) * PAGE_SIZE >= st.size) {
+            free_frame(phys[i]);
+            phys[i] = 0;
+            lent--;
+        }
+    }
+    return lent;
+}
+
+/**
  * Read or borrow disk page `pgoff` under its file's lock, which excludes a
  * write or truncation until the page joins the file's resident pages. A
  * caller without the big lock, a fault of a file whose reads run without it
@@ -1413,7 +1496,7 @@ static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
 {
     struct vfs_ref file;
     struct vfs_stat st;
-    uint32_t epoch = 0;
+    uint32_t epoch = 0, missed;
     int32_t got = PAGE_SIZE;
     int rc = 0, cached, share, stall;
     unsigned long pflags;
@@ -1440,14 +1523,12 @@ static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
             cached = !share && filecache_read(&m->entry, pgoff, *phys);
         }
         if (!cached) {
-            if (m->ds->misses < DISK_MISSES_MOST) {
-                m->ds->misses++;
-            }
+            missed = dshare_miss(m->ds);
             stall = filecache_refault(&m->entry, pgoff);
             if (stall) {
                 psi_memstall_enter(&pflags);
             }
-            got = share && m->ds->misses <= DISK_LOTS_MISSED && filecache_keeps(&m->entry)
+            got = share && missed <= DISK_LOTS_MISSED && filecache_keeps(&m->entry)
                       ? disk_read_around(m, pgoff, st.size, phys, epoch)
                       : disk_read_page(m, pgoff, *phys);
             if (stall) {
@@ -1470,8 +1551,8 @@ static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
             rc = !*phys ? -ENOMEM : cached ? 0 : 1;
         }
     }
-    if (rc == 0 && m->ds->misses != 0) {
-        m->ds->misses--; /* a hit, as do_async_mmap_readahead counts one */
+    if (rc == 0) {
+        dshare_hits(m->ds, 1); /* as do_async_mmap_readahead counts one */
     }
     vfs_node_unlock(&file);
     return rc;
@@ -1509,17 +1590,22 @@ static void disk_call_end(int entered, uint32_t flags)
     }
 }
 
-/** Borrow the file's disk page, enabling sleep across its lock and read
- * when faulting outside a system call, as `filemap_read` does. The caller
- * holds the mapping. Returns 0 for a resident page, 1 after a read, ENXIO
- * past EOF, or another negative errno. */
+/** Borrow the file's disk page: one in memory without the file's lock where
+ * it can (`disk_lend`), else enabling sleep across the lock and the read when
+ * faulting outside a system call, as `filemap_read` does. The caller holds
+ * the mapping. Returns 0 for a resident page, 1 after a read, ENXIO past EOF,
+ * or another negative errno. */
 static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
 {
     struct filemap *m = (struct filemap *)f;
     uint32_t flags = 0;
-    int entered = disk_call_begin(m, &flags);
-    int rc;
+    int entered, rc;
 
+    if (disk_lend(m, pgoff, 1, 0, phys)) {
+        dshare_hits(m->ds, 1);
+        return 0;
+    }
+    entered = disk_call_begin(m, &flags);
     if (entered < 0) {
         return -EIO;
     }
@@ -1578,19 +1664,29 @@ static int filemap_mkwrite_disk(struct vm_file *f, uint32_t pgoff, uintptr_t phy
  * past the file's end is in neither, since a truncation takes those out
  * under the file's lock, under which the pages are looked up here, and the
  * cache lends only pages of the file as it is now. At most the first 32 of
- * the range come from the cache. With `hits` set, the pages lent count
- * against the file's misses (`struct dshare`); without it, after the
- * fault's read, they may be pages that read brought in, and count for
- * nothing. Returns the pages lent.
+ * the range come from the cache.
+ *
+ * With `need` below `count` the fault wants page `first + need`, and the
+ * pages lent count against the file's misses (`struct dshare`). When that
+ * page is in the file's table, the pages found there are lent without the
+ * file's lock (`disk_lend`), and a neighbour that the cache alone has waits
+ * for its own fault. With `need` equal to `count`, after the fault's read,
+ * the pages may be ones that read brought in, which the cache alone has, and
+ * count for nothing. Returns the pages lent.
  */
 static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t count,
-                                    uintptr_t *phys, int hits)
+                                    uint32_t need, uintptr_t *phys)
 {
     struct filemap *m = (struct filemap *)f;
     struct vfs_ref file;
     uint32_t flags = 0, i, lent = 0, missing = 0;
-    int entered = disk_call_begin(m, &flags);
+    int entered;
 
+    if (need < count && (lent = disk_lend(m, first, count, need, phys)) != 0) {
+        dshare_hits(m->ds, lent);
+        return lent;
+    }
+    entered = disk_call_begin(m, &flags);
     for (i = 0; i < count; i++) {
         phys[i] = 0;
     }
@@ -1618,8 +1714,8 @@ static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t 
             }
         }
     }
-    if (hits) {
-        m->ds->misses = m->ds->misses > lent ? m->ds->misses - lent : 0;
+    if (need < count) {
+        dshare_hits(m->ds, lent);
     }
     vfs_node_unlock(&file);
     disk_call_end(entered, flags);
@@ -1820,6 +1916,9 @@ static struct vm_file *filemap_disk_map(const fd_entry_t *e, int shared)
             return NULL;
         }
         spin_lock_init(&ds->bits, "dshare.bits");
+        spin_lock_init(&ds->guard.lock, "dshare.guard");
+        ds->guard.cut = SHMEM_NO_CUT;
+        ds->sh.guard = filemap_reads_unlocked(e) ? &ds->guard : NULL;
         ds->mnt = base;
         ds->ino = e->ofd->ino;
         ds->users = 1;            /* this call's, until the mapping has its own */
@@ -2055,21 +2154,36 @@ static int disk_probe(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
 /**
  * Whether nothing but the table of `ds`, whose page `pgoff` it is, and the
  * file cache holds the frame `phys`, which no entry maps now. Another
- * reference may be a fault's that found the page under the file's lock and
- * will map it after: were the page taken out of the table, that mapping
- * would keep a frame that no later write of the file reaches
- * (`filemap_disk_written`) and whose store's mark finds no page, so the page
- * stays, as Linux's __remove_mapping leaves a folio that anything but the
- * page cache and reclaim holds (folio_ref_freeze, mm/vmscan.c). The caller
- * holds the file's lock, so no fault takes a new one. The references are
- * read first: the cache may drop its own at any time, and the count then
- * reads too high, never too low.
+ * reference may be a fault's that found the page and will map it after: were
+ * the page taken out of the table, that mapping would keep a frame that no
+ * later write of the file reaches (`filemap_disk_written`) and whose store's
+ * mark finds no page, so the page stays, as Linux's __remove_mapping leaves a
+ * folio that anything but the page cache and reclaim holds (folio_ref_freeze,
+ * mm/vmscan.c). The caller holds the file's lock and the guard's, so no fault
+ * takes a new one, by either way of finding the page. The references are
+ * read first: the cache takes none while the file's lock is held but may drop
+ * its own at any time, and the count then reads too high, never too low.
  */
 static int dshare_alone(const struct dshare *ds, uint32_t pgoff, uintptr_t phys)
 {
     uint32_t refs = paging_frame_refs(phys);
 
     return refs == 1 || (refs == 2 && filecache_holds(ds->mnt, ds->ino, pgoff, phys));
+}
+
+/** Take page `pgoff` out of the table of `ds`, which has it as the frame
+ * `phys`, if nothing else holds it (`dshare_alone`), its references counted
+ * in the hold of the guard's lock that takes it, as Linux's __remove_mapping
+ * freezes a folio's count and removes the folio in one hold of the mapping's
+ * lock: 1 with the table's reference the caller's, or 0. Under the file's
+ * lock and the big lock. */
+static int dshare_evict(struct dshare *ds, uint32_t pgoff, uintptr_t phys)
+{
+    uint32_t flags = spin_lock_irqsave(&ds->guard.lock);
+    int taken = dshare_alone(ds, pgoff, phys) && shmem_take(&ds->sh, pgoff, phys);
+
+    spin_unlock_irqrestore(&ds->guard.lock, flags);
+    return taken;
 }
 
 int filemap_reclaim(uintptr_t phys, int *freed)
@@ -2114,8 +2228,7 @@ int filemap_reclaim(uintptr_t phys, int *freed)
     }
     bits = lru_shadow_bits(phys);
     rc = rmap_unmap_as(phys, paging_take_disk, NULL, held ? NULL : freed);
-    if (rc == RMAP_UNMAPPED && held && dshare_alone(ds, p.pgoff, phys) &&
-        shmem_take(&ds->sh, p.pgoff, phys)) {
+    if (rc == RMAP_UNMAPPED && held && dshare_evict(ds, p.pgoff, phys)) {
         if (paging_unref_left(phys) == 0) {
             lru_remember(dshare_key(ds), p.pgoff, bits);
             *freed = 1;

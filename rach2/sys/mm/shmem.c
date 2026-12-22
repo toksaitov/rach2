@@ -44,14 +44,42 @@ static size_t _resident, _swapped;
 static wait_queue_t _unuse_wq;
 static uint32_t _unuse_pass;
 
+/** Take the lock of the guard of `sh`, if it has one: the flags for
+ * `guard_give`. */
+static uint32_t guard_take(const struct shmem *sh)
+{
+    return sh->guard ? spin_lock_irqsave(&sh->guard->lock) : 0;
+}
+
+/** Give back what `guard_take` took. */
+static void guard_give(const struct shmem *sh, uint32_t flags)
+{
+    if (sh->guard) {
+        spin_unlock_irqrestore(&sh->guard->lock, flags);
+    }
+}
+
+/** Have `shmem_lend` find no page of `sh` from `first` on, or every page
+ * again with SHMEM_NO_CUT. */
+static void guard_cut(const struct shmem *sh, uint32_t first)
+{
+    uint32_t flags = guard_take(sh);
+
+    if (sh->guard) {
+        sh->guard->cut = first;
+    }
+    guard_give(sh, flags);
+}
+
 /** Make the directory reach leaf `n - 1`; 0, or -ENOSPC. The length doubles
  * from 4; the largest file's directory has 4194304 entries, 16 MiB on i686
  * and 32 MiB on x86-64, which a write near its end needs and the heap may
- * not have. */
+ * not have. The old directory is freed once the guard's lock is let go, when
+ * no `shmem_lend` can read it. */
 static int reach(struct shmem *sh, uint32_t n)
 {
-    uint32_t cap = sh->nleaves ? sh->nleaves : 4u;
-    uintptr_t **grown;
+    uint32_t cap = sh->nleaves ? sh->nleaves : 4u, flags;
+    uintptr_t **grown, **old = sh->leaves;
 
     if (n <= sh->nleaves) {
         return 0;
@@ -64,12 +92,14 @@ static int reach(struct shmem *sh, uint32_t n)
         return -ENOSPC;
     }
     if (sh->nleaves) {
-        k_memcpy(grown, sh->leaves, sizeof(uintptr_t *) * sh->nleaves);
+        k_memcpy(grown, old, sizeof(uintptr_t *) * sh->nleaves);
     }
-    kfree(sh->leaves);
+    flags = guard_take(sh);
     sh->leaves = grown;
     sh->nleaves = cap;
     sh->npages = cap > SHMEM_MAX_PAGES / SHMEM_LEAF ? SHMEM_MAX_PAGES : cap * SHMEM_LEAF;
+    guard_give(sh, flags);
+    kfree(old);
     return 0;
 }
 
@@ -78,7 +108,8 @@ static int reach(struct shmem *sh, uint32_t n)
  * a file in memory may have. */
 static uintptr_t *slot(struct shmem *sh, uint32_t i, int make)
 {
-    uint32_t leaf = i / SHMEM_LEAF;
+    uint32_t leaf = i / SHMEM_LEAF, flags;
+    uintptr_t *made;
 
     if (i >= SHMEM_MAX_PAGES) {
         return NULL;
@@ -87,10 +118,13 @@ static uintptr_t *slot(struct shmem *sh, uint32_t i, int make)
         if (!make || reach(sh, leaf + 1u) != 0) {
             return NULL;
         }
-        sh->leaves[leaf] = kzalloc(sizeof(uintptr_t) * SHMEM_LEAF);
-        if (!sh->leaves[leaf]) {
+        made = kzalloc(sizeof(uintptr_t) * SHMEM_LEAF);
+        if (!made) {
             return NULL;
         }
+        flags = guard_take(sh);
+        sh->leaves[leaf] = made;
+        guard_give(sh, flags);
     }
     return &sh->leaves[leaf][i % SHMEM_LEAF];
 }
@@ -556,11 +590,13 @@ int shmem_truncate(struct shmem *sh, uint64_t size)
         k_memset(page + tail, 0, PAGE_SIZE - tail);
         kunmap_cpu(page, flags);
     }
+    guard_cut(sh, keep);
     if (sh->maps && (size < sh->size || holds_from(sh, keep))) {
         filemap_shmem_cut(sh, keep);
     }
     cut_pages(sh, keep, 0);
     sh->size = size;
+    guard_cut(sh, SHMEM_NO_CUT);
     return 0;
 }
 
@@ -593,6 +629,38 @@ uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
     }
     v = sh->leaves[leaf][pgoff % SHMEM_LEAF];
     return IS_SWAP(v) ? 0 : v;
+}
+
+/** Whether `shmem_lend` finds page `pgoff` of `sh`: its frame, or 0. The
+ * caller holds the guard's lock. */
+static uintptr_t lendable(const struct shmem *sh, uint32_t pgoff)
+{
+    return pgoff < sh->guard->cut ? shmem_resident(sh, pgoff) : 0;
+}
+
+uint32_t shmem_lend(struct shmem *sh, uint32_t first, uint32_t count, uint32_t need,
+                    uintptr_t *phys)
+{
+    uint32_t i, lent = 0, flags;
+
+    for (i = 0; i < count; i++) {
+        phys[i] = 0;
+    }
+    if (!sh->guard) {
+        return 0;
+    }
+    flags = guard_take(sh);
+    if (lendable(sh, first + need)) {
+        for (i = 0; i < count; i++) {
+            phys[i] = lendable(sh, first + i);
+            if (phys[i]) {
+                frame_ref(phys[i]);
+                lent++;
+            }
+        }
+    }
+    guard_give(sh, flags);
+    return lent;
 }
 
 int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
@@ -646,6 +714,7 @@ uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last)
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     uintptr_t *e = slot(sh, pgoff, 1);
+    uint32_t flags;
 
     if (!e) {
         free_frame(phys);
@@ -665,7 +734,9 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
             sh->commit++;
             vm_commit_add(1);
         }
+        flags = guard_take(sh);
         *e = phys;
+        guard_give(sh, flags);
         own(sh, pgoff, phys);
     }
     frame_ref(*e);

@@ -890,7 +890,7 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
         vm_file_put(f);
         return 0;
     }
-    i = f->around(f, pgoff, n, phys, hits);
+    i = f->around(f, pgoff, n, hits ? (uint32_t)((page - from) / PAGE_SIZE) : n, phys);
     vma = callback_end(mm, bkl) == 0 ? vm_find(&mm->vm, from) : NULL;
     if (vma && i != 0 && region_same(mm, from, f, prot, pgoff, seq) && vma->end >= to) {
         lock = mm_ptl_lock(mm);

@@ -19,6 +19,7 @@
 
 #include "../lib/kdef.h"
 #include "../lib/kint.h"
+#include "../lib/spinlock.h"
 #include "vm.h"
 
 /* The pages one leaf of a table reaches: a page of entries. */
@@ -51,6 +52,28 @@ struct shmem_policy {
     struct vm_policy pol;
 };
 
+/* `cut` of a guard while no truncation of its table runs. */
+#define SHMEM_NO_CUT 0xFFFFFFFFu
+
+/*
+ * What lets a fault find a page of a disk file's table without the file's
+ * lock (`shmem_lend`), as Linux's filemap_map_pages finds a folio under RCU.
+ * `lock` is held for each change of what such a fault reads: the directory
+ * and its length, a leaf's place in it, and an entry. A page therefore leaves
+ * the table for reclaim in the hold that counts its references (`shmem_take`).
+ * A truncation instead sets `cut`, the first page it frees, before it unmaps
+ * any, and clears it when they have gone: no fault finds a page from `cut` on,
+ * so their entries and leaves go without the lock.
+ *
+ * The lock is taken with interrupts off after the file's lock and the big
+ * lock, and before the file cache's and the frames'. Nothing is allocated or
+ * freed under it.
+ */
+struct shmem_guard {
+    struct spinlock lock;
+    uint32_t cut;
+};
+
 /*
  * The bytes of a file kept in memory: a table of frames, one per page, a page
  * allocated when it is first written or mapped, and a size. A tmpfs file and
@@ -72,6 +95,7 @@ struct shmem {
     /* The file's size in bytes. */
     uint64_t size;
     uint32_t maps;             /* the mappings of it, which a truncation reaches */
+    struct shmem_guard *guard; /* its owner's, for `shmem_lend`, or NULL */
     struct shmem_quota *quota; /* the count its pages are held against, or NULL */
     struct shmem_policy *policies;
     /* The pages it has charged to the committed memory (`vm_commit_pages`),
@@ -158,6 +182,18 @@ int shmem_get_page(struct shmem *sh, uint32_t pgoff, uintptr_t *phys);
  * among the 0s; nothing is allocated and no reference is taken. */
 uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff);
 
+/**
+ * Lend the frames of the `count` pages from `first` that the table has, each
+ * in `phys[i]` with a reference for a mapping, with 0 for each other page;
+ * but none when the table lacks page `first + need`. Returns the pages lent,
+ * 0 for a table with no guard. It takes the guard's lock alone and does not
+ * sleep; the caller keeps `sh` alive. The page may be past the file's new end
+ * while a truncation has yet to reach the table, and a truncation may unmap
+ * it before the caller maps it.
+ */
+uint32_t shmem_lend(struct shmem *sh, uint32_t first, uint32_t count, uint32_t need,
+                    uintptr_t *phys);
+
 /** The entries of the inclusive range [first, last] that name a slot of
  * swap, without visiting absent leaves, for a mapping's Swap in smaps. */
 uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last);
@@ -183,8 +219,9 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
  * Take page `pgoff` out of the table when it holds the frame `phys`, the
  * table's reference passing to the caller, as reclaim evicts a file's clean
  * page: 1, or 0 with nothing changed. The caller holds the file's lock and
- * the big lock, as a truncation does, so that no fault and no reader of the
- * table meets the page meanwhile.
+ * the big lock, as a truncation does, and the lock of the table's guard since
+ * before it counted the frame's references, so that no fault and no reader of
+ * the table meets the page meanwhile.
  */
 int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
 
