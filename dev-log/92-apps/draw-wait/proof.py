@@ -296,7 +296,8 @@ class Proof(lockcheck.Remote):
 
     def desk(self):
         """Open the desktop, with the pattern's window on it."""
-        self.look(4, "open", False)
+        # This connection starts the whole desktop, some 4 s after the load.
+        self.look(15, "open", False)
         # The control: every second frame has a wrong line for these 14 s.
         wrong = self.begin(f"exec /run/as {USER} {PUBLIC}/pattern {self.how} -w 14", "control.out")
         time.sleep(1)
