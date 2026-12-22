@@ -1151,6 +1151,27 @@ listening()
         END { exit !f }' /proc/net/tcp
 }
 
+# saver_off ACCOUNT: turn Xfce's screen saver and its lock off in the settings
+# of ACCOUNT, which the run made. Nobody types in the remote desktop, so the
+# saver of a system that has one would lock it after five minutes and hide the
+# clock, whose pictures the probe counts.
+saver_off()
+{
+    # shellcheck disable=SC2016 # the shell of ACCOUNT expands $1
+    runuser -u "$1" -- sh -c 'umask 077; mkdir -p "$1" && cat > "$1/xfce4-screensaver.xml"' sh \
+        "$(home_of "$1")/.config/xfce4/xfconf/xfce-perchannel-xml" << 'EOF' || fail "enrol: could not turn $1's screen saver off"
+<?xml version="1.1" encoding="UTF-8"?>
+<channel name="xfce4-screensaver" version="1.0">
+  <property name="saver" type="empty">
+    <property name="enabled" type="bool" value="false"/>
+  </property>
+  <property name="lock" type="empty">
+    <property name="enabled" type="bool" value="false"/>
+  </property>
+</channel>
+EOF
+}
+
 do_enrol()
 {
     [ $# -eq 2 ] || fail "usage: target.sh DIR enrol ACCOUNT PORT < PASSWORD"
@@ -1164,6 +1185,7 @@ do_enrol()
         echo "$account" > "$DIR/made"
         useradd -m -g users -s "$(command -v bash)" -c 'made by memaccept' "$account" ||
             fail "enrol: no account $account, and none could be made"
+        saver_off "$account"
         say "enrol: made the account $account for this run"
     fi
     uid=$(id -u "$account") || fail "enrol: no account $account"

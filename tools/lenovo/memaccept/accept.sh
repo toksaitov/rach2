@@ -9,7 +9,7 @@
 #                    [-s SHARE] [-u OWNER] [-U PROJECT] [-D SOLUTION]
 #                    [-L PROJECT] [-A ACCOUNT] [-R FILE] [-P RDP-PROBE]
 #                    [-F SECONDS] [-x PROBES] [-d BASE] [-g NODE] [-p PORT]
-#                    [-k KEY] [-o OUT] HOST
+#                    [-k KEY] [-K KERNEL] [-o OUT] HOST
 #   sh accept.sh after [-p PORT] [-k KEY] OUT HOST
 #
 # run copies target.sh, view.sh, memload.c and the programs' runners to a
@@ -81,7 +81,9 @@
 # `-`, as on a Linux that has no owner's account, a new session at the
 # machine or a remote one of an account other than root is the owner's. KEY is
 # the key root takes on HOST, tools/flow/machine_key.sh's unless given; PORT
-# its SSH port, 22 unless given. The exit status is 0 when every case run
+# its SSH port, 22 unless given. KERNEL is this host's copy of the kernel HOST
+# booted, whose digest and commit setup.txt then names, since a running
+# kernel tells neither. The exit status is 0 when every case run
 # passed, 1 when one failed or could not run, 3 when the owner connected and
 # 4 when a program asked for a sign-in, a password or a licence.
 
@@ -113,8 +115,8 @@ nap() { perl -MTime::HiRes=sleep -e 'sleep shift if $ARGV[0] > 0' -- "$1"; }
 cmd=$1
 shift
 cases='' node=/dev/dri/renderD128 seconds=1800 loads=2048,4096 rounds=3 share=50 owner='' unity=- rider=- clion=- account=test
-pwfile='' probe='' gap=5 leave='' base=/data/trial port=22 key='' out=''
-while getopts c:w:l:n:s:u:U:D:L:A:R:P:F:x:d:g:p:k:o: o; do
+pwfile='' probe='' gap=5 leave='' base=/data/trial port=22 key='' kernel='' out=''
+while getopts c:w:l:n:s:u:U:D:L:A:R:P:F:x:d:g:p:k:K:o: o; do
     case $o in
         c) cases=$OPTARG ;;
         w) seconds=$OPTARG ;;
@@ -134,6 +136,7 @@ while getopts c:w:l:n:s:u:U:D:L:A:R:P:F:x:d:g:p:k:o: o; do
         g) node=$OPTARG ;;
         p) port=$OPTARG ;;
         k) key=$OPTARG ;;
+        K) kernel=$OPTARG ;;
         o) out=$OPTARG ;;
         *) usage ;;
     esac
@@ -225,6 +228,11 @@ for f in "$D/target.sh" "$D/view.sh" "$D/memload.c" "$T/nix/apps/rider/desktop.s
 done
 t "sh $DIR/target.sh $DIR setup $owner $node" | tee "$out/setup.txt"
 grep -q '^memaccept: setup: built' "$out/setup.txt" || exit 1
+[ -z "$kernel" ] || {
+    # The commit follows the panic report's word `build ` in the image.
+    commit=$(tr '\0' '\n' < "$kernel" | grep -ax -A1 'build ' | sed -n 2p)
+    say "kernel booted, as -K gives it: sha256 $(sha256sum "$kernel" | cut -c 1-64), commit ${commit:-unknown}"
+} | tee -a "$out/setup.txt"
 
 # ------------------------------------------------------------- probes ----
 
