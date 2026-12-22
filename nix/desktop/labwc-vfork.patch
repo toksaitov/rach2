@@ -1,0 +1,507 @@
+Rach2's change to labwc 0.20.2: labwc starts a program with vfork() in place
+of fork(), for a key binding, a menu, its autostart, the session's primary
+client, a prompt, a pipe menu and its error window.
+
+A fork copies the page tables of all of labwc's memory. Rach2 does that in one
+hold of its big lock, so on a slow processor each press of a volume key, which
+starts pactl, interrupted the sound that played. A vfork child runs on labwc's
+memory, and nothing is copied; labwc waits until the program has replaced it.
+
+The program gets what fork gave it: the session of its own that a process
+between it and labwc leads, which ends at once, so that the program is no child
+of labwc's and leaves no zombie; no signal blocked and SIGPIPE's default
+action; labwc's descriptors, or the pipe and /dev/null; the first limit of open
+files; and oom_score_adj 0 when labwc's is below 0. The process between starts
+the program with a second vfork, since a fork there would copy the map after
+all. Until the program runs, the new process makes system calls only and logs
+nothing: a call that fails is noted in labwc's memory, and labwc logs it, a
+program that cannot be run too, which was silent for a key.
+
+Xwayland, which wlroots starts once, still comes from a fork.
+---
+--- a/include/common/fd-util.h
++++ b/include/common/fd-util.h
+@@ -2,7 +2,9 @@
+ #ifndef LABWC_FD_UTIL_H
+ #define LABWC_FD_UTIL_H
+ 
++#include <stdbool.h>
++
+ void increase_nofile_limit(void);
+-void restore_nofile_limit(void);
++bool restore_nofile_limit(void);
+ 
+ #endif /* LABWC_FD_UTIL_H */
+--- a/src/common/fd-util.c
++++ b/src/common/fd-util.c
+@@ -27,15 +27,10 @@
+ 	}
+ }
+ 
+-void
++/* Called after vfork(), where nothing may be logged: false for a failure. */
++bool
+ restore_nofile_limit(void)
+ {
+-	if (original_nofile_rlimit.rlim_cur == 0) {
+-		return;
+-	}
+-
+-	if (setrlimit(RLIMIT_NOFILE, &original_nofile_rlimit) != 0) {
+-		wlr_log_errno(WLR_ERROR,
+-			"Failed to restore max open files limit: setrlimit(NOFILE) failed");
+-	}
++	return original_nofile_rlimit.rlim_cur == 0
++		|| setrlimit(RLIMIT_NOFILE, &original_nofile_rlimit) == 0;
+ }
+--- a/src/common/spawn.c
++++ b/src/common/spawn.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #define _POSIX_C_SOURCE 200809L
++#define _DEFAULT_SOURCE /* vfork() */
+ #include "common/spawn.h"
+ #include <assert.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <glib.h>
+ #include <signal.h>
+@@ -11,17 +13,54 @@
+ #include <wlr/util/log.h>
+ #include "common/fd-util.h"
+ 
++/* In program.fds: the descriptor stays as labwc has it, or is closed. */
++#define FD_KEEP (-2)
++#define FD_CLOSE (-1)
++
++/* A program to start, and what its process does before it. */
++struct program {
++	const char *file;
++	char *const *argv;
++	/* What becomes the program's descriptors 0, 1 and 2. */
++	int fds[3];
++	/* In a session of its own, as no child of labwc's and unprotected. */
++	bool detached;
++	/*
++	 * The last call that failed in the new process, NULL for none, and its
++	 * errno. The process writes them to labwc's memory, which it shares.
++	 */
++	const char *volatile failed;
++	volatile int error;
++};
++
++static void
++note_failure(struct program *program, const char *call)
++{
++	program->error = errno;
++	program->failed = call;
++}
++
++/*
++ * The program gets no signal blocked and the default action for SIGPIPE,
++ * which labwc ignores. A handler of labwc's would run on labwc's memory, so
++ * each goes before the signals are let in.
++ */
+ static void
+-reset_signals_and_limits(void)
++reset_signals(void)
+ {
+-	restore_nofile_limit();
++	struct sigaction action;
++	for (int sig = 1; sig <= SIGRTMAX; sig++) {
++		if (sigaction(sig, NULL, &action) == 0
++				&& action.sa_handler != SIG_DFL
++				&& action.sa_handler != SIG_IGN) {
++			signal(sig, SIG_DFL);
++		}
++	}
++	signal(SIGPIPE, SIG_DFL);
+ 
+ 	sigset_t set;
+ 	sigemptyset(&set);
+ 	sigprocmask(SIG_SETMASK, &set, NULL);
+-
+-	/* Restore ignored signals */
+-	signal(SIGPIPE, SIG_DFL);
+ }
+ 
+ /*
+@@ -29,7 +68,8 @@
+  * labwc's protection from the OOM killer: a negative oom_score_adj, which the
+  * session's service gives the compositor, goes back to 0 in the child, so that
+  * the killer weighs the program by its size. Xwayland and the session's
+- * primary client keep labwc's. Only calls that are safe after fork are made.
++ * primary client keep labwc's. Only calls that are safe after vfork are made,
++ * and the write changes the child alone, not labwc, whose memory it shares.
+  */
+ static void
+ reset_oom_score_adj(void)
+@@ -87,6 +127,98 @@
+ 	return true;
+ }
+ 
++/*
++ * /dev/null for the descriptors of a program that takes none of labwc's, or
++ * FD_CLOSE, with which the program does without them.
++ */
++static int
++open_dev_null(int mode)
++{
++	int fd = open("/dev/null", mode | O_CLOEXEC);
++	if (fd < 0) {
++		wlr_log_errno(WLR_ERROR, "opening /dev/null failed");
++		return FD_CLOSE;
++	}
++	return fd;
++}
++
++/*
++ * The rest of a new process. It runs on labwc's memory, so it makes system
++ * calls only, and on the stack below its caller's frame, which labwc goes on
++ * with: it is never inlined there and never returns.
++ */
++_Noreturn __attribute__((noinline)) static void
++run_program(struct program *program)
++{
++	for (int fd = 0; fd < 3; fd++) {
++		if (program->fds[fd] == FD_CLOSE) {
++			close(fd);
++		} else if (program->fds[fd] != FD_KEEP
++				&& dup2(program->fds[fd], fd) < 0) {
++			note_failure(program, "dup2");
++		}
++	}
++	if (!restore_nofile_limit()) {
++		note_failure(program, "setrlimit");
++	}
++	reset_signals();
++	execvp(program->file, program->argv);
++	note_failure(program, "exec");
++	_exit(1);
++}
++
++/*
++ * Start the program from a process between it and labwc, which leads the new
++ * session and ends at once, so that the program is the system's to reap. The
++ * second vfork() shares labwc's memory too, where a fork() would copy its map.
++ */
++_Noreturn __attribute__((noinline)) static void
++run_detached(struct program *program)
++{
++	setsid();
++	reset_oom_score_adj();
++	pid_t pid = vfork();
++	if (pid == 0) {
++		run_program(program);
++	} else if (pid < 0) {
++		note_failure(program, "vfork");
++	}
++	_exit(0);
++}
++
++/*
++ * Start a program with vfork(): a fork() copies the map of all of labwc's
++ * memory, which takes long and holds up other programs meanwhile. labwc waits
++ * until the program has replaced the new process, or that has failed. All
++ * signals are blocked until reset_signals(), so that no handler runs in the
++ * new process. Returns its pid, or -1.
++ */
++static pid_t
++start_program(struct program *program)
++{
++	sigset_t all, mask;
++
++	sigfillset(&all);
++	sigprocmask(SIG_SETMASK, &all, &mask);
++	pid_t pid = vfork();
++	if (pid == 0) {
++		if (program->detached) {
++			run_detached(program);
++		}
++		run_program(program);
++	} else if (pid < 0) {
++		note_failure(program, "vfork");
++	}
++	sigprocmask(SIG_SETMASK, &mask, NULL);
++
++	if (program->failed) {
++		errno = program->error;
++		wlr_log_errno(WLR_ERROR, "starting %s: %s failed",
++			program->argv[0], program->failed);
++	}
++	return pid;
++}
++
+ void
+ spawn_async_no_shell(char const *command)
+ {
+@@ -103,35 +235,16 @@
+ 		return;
+ 	}
+ 
+-	/*
+-	 * Avoid zombie processes by using a double-fork, whereby the
+-	 * grandchild becomes orphaned & the responsibility of the OS.
+-	 */
+-	pid_t child = 0, grandchild = 0;
+-
+-	child = fork();
+-	switch (child) {
+-	case -1:
+-		wlr_log(WLR_ERROR, "unable to fork()");
+-		goto out;
+-	case 0:
+-		reset_signals_and_limits();
+-
+-		setsid();
+-		grandchild = fork();
+-		if (grandchild == 0) {
+-			reset_oom_score_adj();
+-			execvp(argv[0], argv);
+-			_exit(0);
+-		} else if (grandchild < 0) {
+-			wlr_log(WLR_ERROR, "unable to fork()");
+-		}
+-		_exit(0);
+-	default:
+-		break;
++	struct program program = {
++		.file = argv[0],
++		.argv = argv,
++		.fds = { FD_KEEP, FD_KEEP, FD_KEEP },
++		.detached = true,
++	};
++	pid_t child = start_program(&program);
++	if (child > 0) {
++		waitpid(child, NULL, 0);
+ 	}
+-	waitpid(child, NULL, 0);
+-out:
+ 	g_strfreev(argv);
+ }
+ 
+@@ -150,18 +263,14 @@
+ 		return;
+ 	}
+ 
+-	pid_t child = fork();
+-	switch (child) {
+-	case -1:
+-		wlr_log(WLR_ERROR, "unable to fork()");
+-		break;
+-	case 0:
+-		reset_signals_and_limits();
+-		execvp(argv[0], argv);
+-		_exit(1);
+-	default:
++	struct program program = {
++		.file = argv[0],
++		.argv = argv,
++		.fds = { FD_KEEP, FD_KEEP, FD_KEEP },
++	};
++	pid_t child = start_program(&program);
++	if (child > 0) {
+ 		waitpid(child, NULL, 0);
+-		break;
+ 	}
+ 	g_strfreev(argv);
+ }
+@@ -182,23 +291,14 @@
+ 		return -1;
+ 	}
+ 
+-	pid_t child = fork();
+-	switch (child) {
+-	case -1:
+-		wlr_log_errno(WLR_ERROR, "Failed to fork");
+-		g_strfreev(argv);
+-		return -1;
+-	case 0:
+-		/* child */
+-		close(STDIN_FILENO);
+-		reset_signals_and_limits();
+-		execvp(argv[0], argv);
+-		wlr_log_errno(WLR_ERROR, "Failed to execute primary client %s", command);
+-		_exit(1);
+-	default:
+-		g_strfreev(argv);
+-		return child;
+-	}
++	struct program program = {
++		.file = argv[0],
++		.argv = argv,
++		.fds = { FD_CLOSE, FD_KEEP, FD_KEEP },
++	};
++	pid_t child = start_program(&program);
++	g_strfreev(argv);
++	return child;
+ }
+ 
+ pid_t
+@@ -224,49 +324,33 @@
+ 		return -1;
+ 	}
+ 
+-	pid_t child = 0;
+-	child = fork();
+-	if (child < 0) {
+-		wlr_log(WLR_ERROR, "unable to fork() child");
+-		close(pipe_rw[0]);
+-		close(pipe_rw[1]);
+-		g_strfreev(argv);
+-		return child;
+-	}
+-
+-	if (child == 0) {
+-		/* Child */
+-		reset_signals_and_limits();
+-
+-		/*
+-		 * replace stdout and stderr with /dev/null
+-		 * and stdin with the read end of the pipe
+-		 */
+-		close(pipe_rw[1]);
+-		dup2(pipe_rw[0], STDIN_FILENO);
+-		close(pipe_rw[0]);
++	/*
++	 * Neither end of the pipe goes to a program under its own number, this
++	 * one or another started during the lifetime of the descriptor.
++	 */
++	set_cloexec(pipe_rw[0]);
++	set_cloexec(pipe_rw[1]);
+ 
+-		int dev_null = open("/dev/null", O_WRONLY);
+-		if (dev_null < 0) {
+-			wlr_log_errno(WLR_ERROR, "opening /dev/null failed");
+-			/*
+-			 * Just close stdout and stderr and
+-			 * hope $command can deal with that.
+-			 */
+-			close(STDOUT_FILENO);
+-			close(STDERR_FILENO);
+-		} else {
+-			dup2(dev_null, STDOUT_FILENO);
+-			dup2(dev_null, STDERR_FILENO);
+-			close(dev_null);
+-		}
+-		execvp(argv[0], argv);
+-		_exit(1);
++	/*
++	 * replace stdout and stderr with /dev/null
++	 * and stdin with the read end of the pipe
++	 */
++	int dev_null = open_dev_null(O_WRONLY);
++	struct program program = {
++		.file = argv[0],
++		.argv = argv,
++		.fds = { pipe_rw[0], dev_null, dev_null },
++	};
++	pid_t child = start_program(&program);
++	if (dev_null >= 0) {
++		close(dev_null);
+ 	}
+-
+-	/* labwc */
+ 	close(pipe_rw[0]);
+ 	g_strfreev(argv);
++	if (child < 0) {
++		close(pipe_rw[1]);
++		return child;
++	}
+ 
+ 	/*
+ 	 * Prevent blocking of the labwc process when
+@@ -274,11 +358,6 @@
+ 	 */
+ 	set_nonblock(pipe_rw[1]);
+ 
+-	/*
+-	 * Prevent leaking the write end of the pipe to further
+-	 * children forked during the lifetime of the descriptor.
+-	 */
+-	set_cloexec(pipe_rw[1]);
+ 	*pipe_fd_w = pipe_rw[1];
+ 
+ 	return child;
+@@ -295,58 +374,34 @@
+ 		return -1;
+ 	}
+ 
+-	pid_t pid = fork();
++	/*
++	 * Neither end of the pipe goes to a program under its own number, this
++	 * one or another started during the lifetime of the descriptor.
++	 */
++	set_cloexec(pipe_rw[0]);
++	set_cloexec(pipe_rw[1]);
++
++	/*
++	 * replace stdin and stderr with /dev/null
++	 * and stdout with the write end of the pipe
++	 */
++	int dev_null = open_dev_null(O_RDWR);
++	char *argv[] = { "sh", "-c", (char *)command, NULL };
++	struct program program = {
++		.file = "/bin/sh",
++		.argv = argv,
++		.fds = { dev_null, pipe_rw[1], dev_null },
++	};
++	pid_t pid = start_program(&program);
++	if (dev_null >= 0) {
++		close(dev_null);
++	}
++	close(pipe_rw[1]);
+ 	if (pid < 0) {
+ 		close(pipe_rw[0]);
+-		close(pipe_rw[1]);
+-		wlr_log(WLR_ERROR, "unable to fork()");
+ 		return pid;
+ 	}
+ 
+-	if (pid == 0) {
+-		/* child */
+-		reset_signals_and_limits();
+-
+-		/*
+-		 * replace stdin and stderr with /dev/null
+-		 * and stdout with the write end of the pipe
+-		 */
+-		dup2(pipe_rw[1], STDOUT_FILENO);
+-		close(pipe_rw[0]);
+-		close(pipe_rw[1]);
+-
+-		int dev_null = open("/dev/null", O_RDWR);
+-		if (dev_null < 0) {
+-			wlr_log_errno(WLR_ERROR, "opening /dev/null failed");
+-			/*
+-			 * Just close stdin and stderr and
+-			 * hope $command can deal with that.
+-			 */
+-			close(STDIN_FILENO);
+-			close(STDERR_FILENO);
+-		} else {
+-			dup2(dev_null, STDIN_FILENO);
+-			dup2(dev_null, STDERR_FILENO);
+-			close(dev_null);
+-		}
+-
+-		execl("/bin/sh", "sh", "-c", command, NULL);
+-		/*
+-		 * Our stderr points to /dev/null or is closed
+-		 * at this point so logging is pretty useless.
+-		 */
+-		_exit(1);
+-	}
+-
+-	/* labwc */
+-	close(pipe_rw[1]);
+-
+-	/*
+-	 * Prevent leaking the read end of the pipe to further
+-	 * children forked during the lifetime of the descriptor.
+-	 */
+-	set_cloexec(pipe_rw[0]);
+-
+ 	*pipe_fd = pipe_rw[0];
+ 	return pid;
+ }

@@ -189,10 +189,11 @@ let
   # protection from the OOM killer, and sends relative motion for an absolute
   # pointer, the remote desktop's and a tablet's, which a program that locks
   # the pointer reads, on a wlroots that brings back an output without a
-  # fixed mode; the patches say why. It takes the place of NixOS's
-  # everywhere, the remote desktop's and the login window's too. wlroots
-  # 0.20.3 needs no patch. xfce4-session, which also takes NixOS's place
-  # everywhere, gives the programs it starts no protection either.
+  # fixed mode, and starts its programs without a copy of its memory map; the
+  # patches say why. It takes the place of NixOS's everywhere, the remote
+  # desktop's and the login window's too. wlroots 0.20.3 needs no patch.
+  # xfce4-session, which also takes NixOS's place everywhere, gives the
+  # programs it starts no protection either.
   labwcPatched = final: prev: {
     labwc = (prev.labwc.override {
       wlroots_0_20 = prev.wlroots_0_20.overrideAttrs (old: {
@@ -204,6 +205,7 @@ let
         ./labwc-layout.patch
         ./labwc-oom.patch
         ./labwc-absolute.patch
+        ./labwc-vfork.patch
       ];
     });
     xfce4-session = prev.xfce4-session.overrideAttrs (old: {
