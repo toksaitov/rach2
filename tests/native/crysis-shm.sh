@@ -5,6 +5,7 @@
 # with crysis.sh (the native case), crysis.py, wm.py, bed-shm.sh, bedkeep.c
 # and gpu.sh.
 # The workspace keeps out/ and the manifests data.before and data.after.
+# The volume is 1, or CRYSIS_VOLUME, which crysis.py reads too.
 set -eu
 
 child='' before=0 weston=0 other=''
@@ -98,7 +99,7 @@ fi
 manifest data.before
 before=1
 mkdir -m 0755 private
-mixer vol 1
+mixer vol "${CRYSIS_VOLUME:-1}"
 CRYSIS_PARENT_MNTNS=$(readlink /proc/self/ns/mnt)
 export CRYSIS_PARENT_MNTNS
 unshare --mount --propagation private sh ./crysis.sh "$route" ${2:+"$2"} ${3:+"$3"} &
