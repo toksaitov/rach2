@@ -771,7 +771,7 @@ static void load_tick(const struct board *b, int tick)
 
 /* The counts used to observe a stall independently of its killer. */
 struct stall_counts {
-    unsigned long long full, read, sent, back, reclaimed;
+    unsigned long long full, read, sent, back, reclaimed, written, free;
     double avg;
 };
 
@@ -782,9 +782,10 @@ static int stall_counts(struct stall_counts *c)
     char line[256], name[64];
     unsigned long long n, out = 0, zout = 0, wb = 0;
     FILE *fp = fopen("/proc/pressure/memory", "r");
-    int found = 0;
+    int found = 0, got_swap = 0;
 
     memset(c, 0, sizeof(*c));
+    c->free = (unsigned long long)-1;
     if (!fp) {
         return 0;
     }
@@ -809,36 +810,59 @@ static int stall_counts(struct stall_counts *c)
             c->back += n;
         } else if (!strcmp(name, "pswpout")) {
             out = n;
+            got_swap = 1;
         } else if (!strcmp(name, "zswpout")) {
             zout = n;
         } else if (!strcmp(name, "zswpwb")) {
             wb = n;
+        } else if (!strcmp(name, "nr_free_pages")) {
+            c->free = n;
         } else if (!strcmp(name, "pgsteal_kswapd") || !strcmp(name, "pgsteal_direct")) {
             c->reclaimed += n;
         }
     }
+    found = found && got_swap && !ferror(fp);
     fclose(fp);
-    c->sent = out + zout >= wb ? out + zout - wb : 0;
+    c->written = out + zout;
+    c->sent = c->written >= wb ? c->written - wb : 0;
     return found;
+}
+
+/** The minimum free count without the reserve, a lower bound on the
+ * kernel's min watermark. Zero if the setting cannot be read. */
+static unsigned long stall_min(void)
+{
+    unsigned long kb = 0;
+    FILE *fp = fopen("/proc/sys/vm/min_free_kbytes", "r");
+
+    if (fp) {
+        if (fscanf(fp, "%lu", &kb) != 1) {
+            kb = 0;
+        }
+        fclose(fp);
+    }
+    return kb / (PAGE / 1024u);
 }
 
 /** End an unbounded stall load on evidence of a sustained stall or a
  * completed touch budget. The weighted PSI full total is a conservative
  * measure of the rule's unweighted pressure. Count only intervals with
  * pressure at least 50%, reclaimed and reactivated pages, and no streaming
- * progress by the swap ratio in stall_progress. Require twice the rule's
+ * progress by the swap ratio in stall_progress, or intervals below the
+ * minimum free count where no page goes out to swap. Require twice the rule's
  * 20 s in counted full pressure, to allow it to act. A touch budget of four
  * times the working set lets even the slower disk bring in the files and
  * revisit the pages repeatedly; it is no evidence of a stall by itself. */
 static int stall_done(const struct board *b, unsigned long long budget)
 {
     static struct stall_counts prev;
-    static unsigned long long full, read, peak, peak_read;
+    static unsigned long long full, read, peak, peak_read, bare, peak_bare;
     static double peak_avg;
     static int valid;
     struct stall_counts now;
     unsigned long long touches = 0, sent, back;
     unsigned long pages = kib("/proc/meminfo", "MemTotal") / (PAGE / 1024u);
+    unsigned long min = stall_min();
     unsigned i;
 
     for (i = 0; i < load_workers; i++) {
@@ -855,32 +879,48 @@ static int stall_done(const struct board *b, unsigned long long budget)
             full = 0;
             read = 0;
         }
+        if (valid && now.avg >= 50.0 && now.free < min && prev.free < min &&
+            now.written == prev.written) {
+            bare += now.full - prev.full;
+        } else {
+            bare = 0;
+        }
         prev = now;
         valid = 1;
         if (full > peak) {
             peak = full;
             peak_read = read;
         }
+        if (bare > peak_bare) {
+            peak_bare = bare;
+        }
         if (now.avg > peak_avg) {
             peak_avg = now.avg;
         }
         say("load: stall counts: touches %llu/%llu, full %.2f%%, sustained %llu us, "
-            "reactivated %llu pages",
-            touches, budget, now.avg, full, read);
+            "reactivated %llu pages, starved %llu us",
+            touches, budget, now.avg, full, read, bare);
         if (full >= 40000000u && read >= pages / 128u) {
             say("load: stall stop: sustained pressure, %llu us full, %llu pages reactivated", full,
                 read);
+            return 1;
+        }
+        if (bare >= 40000000u) {
+            say("load: stall stop: sustained pressure, %llu us full below min with no swap out",
+                bare);
             return 1;
         }
     } else {
         valid = 0;
         full = 0;
         read = 0;
+        bare = 0;
     }
     if (touches >= budget) {
         say("load: stall stop: touch budget, %llu/%llu touches, peak full %.2f%%, "
-            "longest qualifying pressure %llu/40000000 us with %llu/%lu pages reactivated",
-            touches, budget, peak_avg, peak, peak_read, pages / 128u);
+            "longest qualifying pressure %llu/40000000 us with %llu/%lu pages reactivated, "
+            "starved %llu/40000000 us",
+            touches, budget, peak_avg, peak, peak_read, pages / 128u, peak_bare);
         return 1;
     }
     return 0;
