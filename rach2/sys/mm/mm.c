@@ -707,7 +707,7 @@ void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end)
             continue;
         }
         paging_user_frames(mm->dir, r->start, r->end, &counts);
-        if ((r->file ? counts.anon : counts.frames) > 0) {
+        if ((r->file ? counts.anon : counts.frames) + counts.swapped > 0) {
             vm_anon_prepare(&mm->vm, r);
         }
     }
