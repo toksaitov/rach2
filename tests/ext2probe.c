@@ -1051,9 +1051,12 @@ static void names_rows(void)
 #define LOOKUP_FIRST_BUCKETS 4096u
 /* The most buffers the cache's walks may read for each get on average, in
  * tenths: of a read at the cap, where each miss takes a victim, and of a
- * lookup. A read at the cap reads some 2.5 with an index of a bucket for
- * each buffer and 4 with the first index's 4096 buckets. */
-#define LOOKUP_FILL_TENTHS   35
+ * lookup. With a bucket for each buffer, which the case judges by itself, a
+ * read at the cap reads from 2.7, where the volumes' blocks lie in buckets
+ * of their own, to 4.2, where those of all the volumes share theirs. Which
+ * it is follows from the addresses of the devices' records, static data
+ * that a change anywhere in the kernel may move. */
+#define LOOKUP_FILL_TENTHS   45
 #define LOOKUP_WARM_TENTHS   30
 /* The most nodes ext2's searches may read for each lookup on average. */
 #define LOOKUP_NODE_VISITS   2
