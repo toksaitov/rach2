@@ -63,7 +63,8 @@
 #
 # The machine is RACH2_MACHINE_ADDRESS, by the key RACH2_MACHINE_KEY, or as
 # ~/.config/rach2/machine names them, at the ssh port RACH2_MACHINE_PORT, 22 by
-# default. Exit 0; 1 with the reason on stderr; 2 for a wrong usage.
+# default. Exit 0; 1 with the reason on stderr; 2 for a wrong usage; 255 when
+# ssh did not reach the machine.
 
 set -eu
 OLD=/nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
@@ -113,7 +114,8 @@ before()
     # The new paths are there, so the room is for the kernel's copy and what
     # two starts write.
     step "before $OLD $NEW 65536 1000"
-    step "whole $NEW \$(nix-store -qR $NEW | grep -vxF \"\$(nix-store -qR $OLD)\")" | tail -n 1
+    said=$(step "whole $NEW \$(nix-store -qR $NEW | grep -vxF \"\$(nix-store -qR $OLD)\")")
+    echo "$said" | tail -n 1
 }
 
 # check: as the header says.
@@ -137,8 +139,9 @@ check()
         *) fail "this boot is none of the three: $(echo "$said" | tr '\n' ' ')" ;;
     esac
     end=$(($(date +%s) + 120))
-    while said=$(on "systemctl is-active $UNITS" | grep -vx active); do
-        [ "$(date +%s)" -lt "$end" ] || fail "a service is not active: $(on "systemctl is-active $UNITS" | tr '\n' ' ')of $UNITS"
+    until said=$(on "for u in $UNITS; do echo \"\$u \$(systemctl is-active \$u)\"; done") &&
+        [ -n "$said" ] && ! echo "$said" | grep -qv ' active$'; do
+        [ "$(date +%s)" -lt "$end" ] || fail "a service is not active: $(echo "$said" | grep -v ' active$' | tr '\n' ' ')"
         sleep 2
     done
     echo "install: passed: $what"
