@@ -509,10 +509,12 @@ static int frames_live, pins_live, frames_made;
  * No watermark is kept back unless a row sets `model_min`, and the reserve
  * is `model_room` frames below that. Reclaim, as pressure.h tells it, asks
  * each registered shrinker for frames until the free count is an eighth of
- * the limit or none gives any. `reclaims` counts the reclaims run.
+ * the limit or none gives any. `reclaims` counts the reclaims run. The
+ * machine's frames are `model_total`, 0 by default, of which the driver's
+ * shrinker leaves no part to the objects marked DONTNEED last.
  */
 static int frame_limit, reclaims;
-static size_t model_min, model_room;
+static size_t model_min, model_room, model_total;
 static uint64_t model_pswpout;
 static uint64_t model_kswapd;
 static int model_killed;
@@ -587,6 +589,12 @@ size_t frame_free_count(void)
         return (size_t)1 << 30;
     }
     return frames_live < frame_limit ? (size_t)(frame_limit - frames_live) : 0;
+}
+
+/** The machine's frames, as a row says. */
+size_t frame_total_count(void)
+{
+    return model_total;
 }
 
 /** The floor a row sets, zero by default. */

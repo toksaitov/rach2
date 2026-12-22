@@ -237,28 +237,29 @@ struct vm_file {
  * What a device object does for a mapping of it (`vm_device_map`), Linux's
  * vm_operations_struct for a mapping of device memory. `page` gives the
  * physical address of the object's page `pgoff` in `*phys`: a frame of the
- * object's own, which it keeps at least until it zaps the mappings of the
- * page (`paging_zap_device`), or a frame of a device's range. It returns 0;
- * -1 when the object has no page there now, past its end, revoked or gone
- * with its device, and the access then raises SIGBUS as on Linux; or 1
- * when the page cannot be had yet, a signal having ended its wait or room
- * being short for now, and the access from user mode then runs again once
- * the thread's signals are handled, as Linux's VM_FAULT_NOPAGE, while one
- * of the kernel's copies fails with EFAULT. It may sleep. `put` drops
- * the reference to the object that the mapping held. `access`, or NULL,
- * reads or writes `len` bytes at the byte `offset` of the object for
- * ptrace and /proc/PID/mem, which cannot reach a device region's pages by
- * its page tables, as Linux's vm_operations_struct's `access`; it returns
- * 0 or a negative errno. `whole` is 1 for an object whose `page` never
- * sleeps and whose every page a mapping may take at once: the first fault
- * of a region then maps each page of it not yet present, as Linux's
- * remap_pfn_range maps a whole region at mmap for virtio-gpu's blobs of
- * host memory (virtgpu_vram.c:32-67) and i915's fault maps the whole
- * object (i915_gem_mman.c:253-295). `spaces`, or NULL, gives the list of
- * the address spaces that may map the object's pages (`struct vm_spaces`),
- * which the object keeps for as long as a region maps it, and whose zaps
- * then walk those spaces alone (`paging_zap_spaces`). Called under the big
- * kernel lock.
+ * object's own, which it keeps at least until it zaps the mappings of the page
+ * (`paging_zap_device`), or a frame of a device's range. It returns 0; -1 when
+ * the object has no page there now, past its end, revoked or gone with its
+ * device, and the access then raises SIGBUS as on Linux; or 1 when the page
+ * cannot be had yet, a signal having ended its wait or room being short for
+ * now, and the access from user mode then runs again once the thread's signals
+ * are handled, as Linux's VM_FAULT_NOPAGE, while one of the kernel's copies
+ * fails with EFAULT; or -ENOMEM when memory was refused, and the fault handler
+ * then deals with it as with a page of anonymous memory (`device_fault`). It
+ * may sleep. `put` drops the reference to the object that the mapping held.
+ * `access`, or NULL, reads or writes `len` bytes at the byte `offset` of the
+ * object for ptrace and /proc/PID/mem, which cannot reach a device region's
+ * pages by its page tables, as Linux's vm_operations_struct's `access`; it
+ * returns 0 or a negative errno. `whole` is 1 for an object whose every page a
+ * mapping may take at once, and whose `page` does not sleep once it has given
+ * a page of the object: the first fault of a region then maps each page of it
+ * not yet present, as Linux's remap_pfn_range maps a whole region at mmap for
+ * virtio-gpu's blobs of host memory (virtgpu_vram.c:32-67) and i915's fault
+ * maps the whole object (i915_gem_mman.c:253-295). `spaces`, or NULL, gives
+ * the list of the address spaces that may map the object's pages (`struct
+ * vm_spaces`), which the object keeps for as long as a region maps it, and
+ * whose zaps then walk those spaces alone (`paging_zap_spaces`). Called under
+ * the big kernel lock.
  */
 struct vm_spaces;
 struct vm_device_ops {

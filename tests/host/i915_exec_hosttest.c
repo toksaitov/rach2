@@ -75,11 +75,6 @@ static void request_wake(wait_queue_t *wq);
 
 /* ---- the kernel around the driver ---- */
 
-size_t frame_total_count(void)
-{
-    return 1u << 20;
-}
-
 struct eventfd *eventfd_get(int fd, int32_t *err)
 {
     (void)fd;
@@ -2339,6 +2334,7 @@ int main(int argc, char **argv)
     uint32_t tl;
     int before;
 
+    model_total = 1u << 20;
     model_start();
     dev_a = bind(&chip_a, 1);
     dev_a->drm.features |= DRIVER_SYNCOBJ;

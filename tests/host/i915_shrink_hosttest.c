@@ -10,7 +10,9 @@
  * parked at the object it would have looked at next, and the next scan goes
  * on from there. A give-way parked at the last object, which goes
  * meanwhile, ends the scan at the list's end without starting again from
- * the first.
+ * the first. The objects marked last, up to a part of memory, are left for
+ * I915_MARKED_TICKS, after which `changes` has moved, and to the last pass,
+ * which on a sleeping device takes those without a binding.
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
@@ -203,6 +205,54 @@ static void lost_rows(void)
     }
 }
 
+/** With room for 4 pages, a scan leaves the 4 objects marked last and purges
+ * the others; time alone then moves `changes` and has the rest purged. The
+ * last pass takes them at once: on a sleeping device all but one with a
+ * binding, whose unbind would wake it. */
+static void marked_rows(void)
+{
+    struct mem_shrinker *s = &dev_a->gem.shrinker.base;
+    struct i915_vma *v = 0;
+    uint64_t changes;
+    uint32_t seen;
+
+    model_hold_us = 0;
+    model_total = 4u * I915_MARKED_PART;
+    make_set(6);
+    CHECK(scan(SET, &seen) == 2 && object(&file_a, handles[0])->madv == __I915_MADV_PURGED &&
+              object(&file_a, handles[1])->madv == __I915_MADV_PURGED && purged(6) == 2,
+          "marked: a scan leaves the objects marked last, up to their part of memory");
+    CHECK(scan(SET, &seen) == 0 && madvise(handles[5], I915_MADV_WILLNEED) == 0 &&
+              object(&file_a, handles[5])->madv == I915_MADV_WILLNEED &&
+              object(&file_a, handles[5])->frames,
+          "marked: one of them is taken again with its pages");
+    changes = s->changes(s);
+    model_ticks += I915_MARKED_TICKS;
+    CHECK(s->changes(s) != changes, "marked: with their time over the shrinker is asked again");
+    CHECK(scan(SET, &seen) == 3 && purged(6) == 5, "marked: and purges them");
+    close_set(6);
+
+    make_set(4);
+    CHECK(scan(SET, &seen) == 0 && s->last(s) == 4 && purged(4) == 4,
+          "marked: the last pass takes them before their time");
+    close_set(4);
+
+    make_set(3);
+    CHECK(madvise(handles[1], I915_MADV_WILLNEED) == 0 &&
+              i915_vma_pin(object(&file_a, handles[1]), 0, 0, 0, 0, &v) == 0,
+          "marked: one of three bound");
+    i915_vma_unpin(v);
+    CHECK(madvise(handles[1], I915_MADV_DONTNEED) == 0, "marked: and marked again");
+    dev_a->hw.asleep = 1;
+    CHECK(s->last(s) == 2 && dev_a->hw.asleep && object(&file_a, handles[1])->vmas &&
+              object(&file_a, handles[1])->madv == I915_MADV_DONTNEED,
+          "marked: on a sleeping device the last pass takes those without a binding");
+    dev_a->hw.asleep = 0;
+    CHECK(s->last(s) == 1 && purged(3) == 3, "marked: and the bound one once it is awake");
+    close_set(3);
+    model_total = 0;
+}
+
 /* ---- the calls of requests and RPS, which no row makes ---- */
 
 /** Whether the chip has begun `rq`: only once it has signalled. */
@@ -240,6 +290,7 @@ int main(void)
     batch_rows();
     lost_rows();
     bkl_break_hook = 0;
+    marked_rows();
     i915_gem_shrinker_unregister(dev_a);
     CHECK(!dev_a->drm.objects && !frames_live && !pins_live, "the end: no object or page left");
     drm_gem_release(&file_a);

@@ -285,7 +285,10 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
 }
 
 /** The shrinker's `changes`: the objects marked DONTNEED and the requests
- * retired, either of which may leave an object purgeable. */
+ * retired, either of which may leave an object purgeable, and the time in
+ * spans of I915_MARKED_TICKS, since an object the walk left becomes
+ * purgeable with nothing but time (`walk_leaves`): a pass that gave nothing
+ * is so made again within two spans of the last mark. */
 static uint64_t i915_gem_shrinker_changes(struct mem_shrinker *s)
 {
     struct drm_i915_private *i915 = ((struct i915_shrinker *)s)->i915;
@@ -295,28 +298,30 @@ static uint64_t i915_gem_shrinker_changes(struct mem_shrinker *s)
     for (i = 0; i < I915_NUM_ENGINES; i++) {
         n += i915->gt.engine[i].retired;
     }
-    return n;
+    return n + (uint32_t)tick_count() / I915_MARKED_TICKS;
 }
 
-uint32_t i915_gem_pool_last(struct drm_i915_private *i915)
+uint32_t i915_gem_shrink_last(struct drm_i915_private *i915)
 {
+    uint32_t got = 0, flags = I915_SHRINK_UNBOUND | I915_SHRINK_LAST;
     uint8_t no_yield;
-    uint32_t got = 0;
-    int taken;
+    int taken, awake;
 
     if (!i915_gem_trylock(i915, &taken)) {
         return 0;
     }
-    /* A sleeping device's shadows stay, since their unbind would wake it. */
-    if (i915_rpm_get_if_awake(i915)) {
-        no_yield = i915->gem.no_yield;
-        i915->gem.no_yield = 1; /* freed at once, as in the scan */
+    no_yield = i915->gem.no_yield;
+    i915->gem.no_yield = 1; /* freed at once, as in the scan */
+    awake = i915_rpm_get_if_awake(i915);
+    if (awake) {
         got = i915_gem_pool_trim(i915, I915_POOL_IDLE);
-        got += i915_gem_shrink_flags(i915, ~0u,
-                                     I915_SHRINK_BOUND | I915_SHRINK_UNBOUND | I915_SHRINK_LAST);
-        i915->gem.no_yield = no_yield;
+        flags |= I915_SHRINK_BOUND;
+    }
+    got += i915_gem_shrink_flags(i915, ~0u, flags);
+    if (awake) {
         i915_rpm_put(i915);
     }
+    i915->gem.no_yield = no_yield;
     i915_gem_unlock_atomic(i915, taken);
     return got;
 }
@@ -324,7 +329,7 @@ uint32_t i915_gem_pool_last(struct drm_i915_private *i915)
 /** The shrinker's `last`. */
 static uint32_t i915_gem_shrinker_last(struct mem_shrinker *s)
 {
-    return i915_gem_pool_last(((struct i915_shrinker *)s)->i915);
+    return i915_gem_shrink_last(((struct i915_shrinker *)s)->i915);
 }
 
 void i915_gem_shrinker_register(struct drm_i915_private *i915)

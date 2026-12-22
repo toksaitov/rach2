@@ -2808,18 +2808,20 @@ void i915_gem_unplug(struct drm_i915_private *i915);
  * shrinker and the GT's park leave 1 MiB of those in use within the second,
  * where Linux's may take any: a program that draws needs one for each batch,
  * and would wait for its page in reclaim at every draw while memory is short;
- * `i915_gem_pool_last` takes the rest. Returns the frames freed with the idle
+ * `i915_gem_shrink_last` takes the rest. Returns the frames freed with the idle
  * shadows dropped. A dropped shadow is unbound and freed as the shrinker's
  * purge unbinds and truncates an object.
  */
 uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how);
 
-/** Free every idle shadow, before a page of the device is refused or a
- * program ended for memory, as Linux's i915_gem_shrinker_oom: the frames
- * that came back, 0 while another thread holds the GEM lock, which this
- * only tries, or while the device sleeps, which their unbind would wake.
- * Does not sleep. */
-uint32_t i915_gem_pool_last(struct drm_i915_private *i915);
+/** Free what the shrinker leaves for its owners' next use, every idle shadow
+ * and the objects marked DONTNEED last, before a page of the device is
+ * refused or a program ended for memory, as Linux's i915_gem_shrinker_oom:
+ * the frames that came back, 0 while another thread holds the GEM lock,
+ * which this only tries. While the device sleeps the shadows and the objects
+ * with a binding stay, whose unbind would wake it, as in every pass. Does
+ * not sleep. */
+uint32_t i915_gem_shrink_last(struct drm_i915_private *i915);
 
 /**
  * GEM_EXECBUFFER2 and its _WR form, as Linux 6.12's
