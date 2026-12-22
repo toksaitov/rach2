@@ -1,0 +1,361 @@
+diff --git a/rach2/sys/arch/x86/isr.c b/rach2/sys/arch/x86/isr.c
+index 54153c8169..77b0968e95 100644
+--- a/rach2/sys/arch/x86/isr.c
++++ b/rach2/sys/arch/x86/isr.c
+@@ -991,6 +991,8 @@ void isr_syscall_at(isr_params_t *params, uint64_t start)
+  */
+ void _isr_router(isr_params_t *params)
+ {
++    uint64_t stamp = params->vector == 14 && FRAME_USER(params) ? fault_probe_start(1) : 0;
++
+     if (params->vector == SYSCALL_ENTRY) {
+         isr_syscall(params);
+         return;
+@@ -998,7 +1000,10 @@ void _isr_router(isr_params_t *params)
+     user_entry(params);
+     panic_if_reading(params);
+     (void)isr_entry_lock(params);
++    fault_probe_end(FS_ENTRY, stamp);
++    stamp = params->vector == 14 && FRAME_USER(params) ? fault_probe_start(1) : 0;
+     isr_router_locked(params);
++    fault_probe_end(FS_HANDLER, stamp);
+ }
+ 
+ /** Dispatch a saved frame, with the big lock held when its entry took it
+@@ -1064,6 +1069,7 @@ void isr_leave(isr_params_t *params)
+ {
+     process_t *p = current_proc;
+     int locked;
++    uint64_t stamp = params->vector == 14 && FRAME_USER(params) ? fault_probe_start(1) : 0;
+ 
+     if (p) {
+         locked = (int)(p->bkl_frames & 1u);
+@@ -1085,6 +1091,7 @@ void isr_leave(isr_params_t *params)
+     if (sched_cycle_account) {
+         this_cpu()->user_cycles = arch_cycles();
+     }
++    fault_probe_end(FS_LEAVE, stamp);
+ }
+ 
+ /**
+diff --git a/rach2/sys/mm/mm.c b/rach2/sys/mm/mm.c
+index 8b1ac45ff9..2c525fc7b1 100644
+--- a/rach2/sys/mm/mm.c
++++ b/rach2/sys/mm/mm.c
+@@ -295,12 +295,19 @@ int mmap_may_drop(const struct mm *mm)
+ 
+ uint32_t mm_ptl_lock(struct mm *mm)
+ {
+-    return spin_lock_irqsave(&mm->ptl);
++    uint64_t stamp = fault_probe_start(0);
++    uint32_t flags = spin_lock_irqsave(&mm->ptl);
++
++    fault_probe_end(FS_PTL_TAKE, stamp);
++    return flags;
+ }
+ 
+ void mm_ptl_unlock(struct mm *mm, uint32_t flags)
+ {
++    uint64_t stamp = fault_probe_start(0);
++
+     spin_unlock_irqrestore(&mm->ptl, flags);
++    fault_probe_end(FS_PTL_LEAVE, stamp);
+ }
+ 
+ /** A thread holds no regions' lock while it reaps, since a release may
+@@ -595,7 +602,7 @@ static void rss_add(struct mm *mm, const long change[MM_RSS_KINDS])
+  * while the thread runs; another is found under `dir_lock`, which is held
+  * across the count so that the space found is not freed meanwhile.
+  */
+-void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS])
++static void measured_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS])
+ {
+     struct mm *mm = current_proc ? current_proc->mm : NULL;
+     uint32_t flags;
+@@ -622,6 +629,14 @@ void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS]
+     spin_unlock_irqrestore(&dir_lock, flags);
+ }
+ 
++void mm_resident_add(const struct page_dir *dir, const long change[MM_RSS_KINDS])
++{
++    uint64_t stamp = fault_probe_start(0);
++
++    measured_resident_add(dir, change);
++    fault_probe_end(FS_RSS, stamp);
++}
++
+ /** Add `change` to the swap entries of `mm`, whose `rss_lock` is held; a
+  * count that would go below zero stays at zero. */
+ static void swap_add(struct mm *mm, long change)
+diff --git a/rach2/sys/mm/paging.c b/rach2/sys/mm/paging.c
+index 2b43b72d0d..920b4436ca 100644
+--- a/rach2/sys/mm/paging.c
++++ b/rach2/sys/mm/paging.c
+@@ -547,6 +547,8 @@ static int pte_present(page_dir_t *dir, uintptr_t addr)
+  * says its page was read through a file system (`process.h`). */
+ static void fault_count(int major)
+ {
++    uint64_t stamp = fault_probe_start(0);
++
+     if (current_proc) {
+         if (major) {
+             current_proc->maj_flt++;
+@@ -554,6 +556,7 @@ static void fault_count(int major)
+             current_proc->min_flt++;
+         }
+     }
++    fault_probe_end(FS_COUNT, stamp);
+ }
+ 
+ /**
+@@ -3844,6 +3847,7 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
+     uint32_t irq = kirq_save();
+     const vma_t *vma;
+     int resolved;
++    uint64_t stamp;
+ 
+     current_proc->access_mm = NULL; /* a fault takes no lock killably */
+     current_proc->frame_refused = 0;
+@@ -3853,13 +3857,17 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
+         current_proc->in_syscall = 1;
+         arch_irq_enable(); /* the address is read; a nested fault cannot lose it */
+     }
++    stamp = fault_probe_start(0);
+     mmap_read_lock(mm);
++    fault_probe_end(FS_MMAP_TAKE, stamp);
+     *key = fault_key(params, addr, write);
+     resolved = *key < 0 && !fetch_refused(addr, params) &&
+                vm_resolve_in(mm, addr, write, current_proc->rlim[RLIM_AS].cur);
+     vma = vm_find(&mm->vm, addr);
+     *mapped = vma && !vm_guarded(&mm->vm, addr);
++    stamp = fault_probe_start(0);
+     mmap_unlock(mm);
++    fault_probe_end(FS_MMAP_LEAVE, stamp);
+     mm_reap();
+     kirq_restore(irq);
+     current_proc->in_syscall = was_in_call;
+@@ -4525,16 +4533,19 @@ void kunmap_cpu(void *va, uint32_t flags)
+ 
+ int paging_zero_frame(uintptr_t phys)
+ {
++    uint64_t stamp = fault_probe_start(0);
+     uint32_t flags;
+     void *va = kmap_cpu(phys, &flags);
+ 
+     k_memset(va, 0, PAGE_SIZE);
+     kunmap_cpu(va, flags);
++    fault_probe_end(FS_ZERO, stamp);
+     return 0;
+ }
+ 
+ int paging_copy_frame(uintptr_t dst, uintptr_t src)
+ {
++    uint64_t stamp = fault_probe_start(0);
+     void *d = kmap_temp(dst);
+     void *s = kmap_temp(src);
+     int rc = d && s ? 0 : -1;
+@@ -4548,6 +4559,7 @@ int paging_copy_frame(uintptr_t dst, uintptr_t src)
+     if (d) {
+         kunmap_temp(d);
+     }
++    fault_probe_end(FS_COPY, stamp);
+     return rc;
+ }
+ 
+@@ -5783,11 +5795,12 @@ static int user_refusal_log(void)
+ }
+ 
+ /** Allocate and charge a user frame, marking a refusal for the fault path. */
+-uintptr_t alloc_user_frame(void)
++static uintptr_t measured_alloc_user_frame(void)
+ {
+     uintptr_t frame;
+     uint32_t flags;
+     int charge;
++    uint64_t stamp;
+ 
+     if (!mem_may_take(1)) {
+         if (user_refusal_log()) {
+@@ -5800,12 +5813,16 @@ uintptr_t alloc_user_frame(void)
+         }
+         return 0;
+     }
++    stamp = fault_probe_start(0);
+     charge = mem_charge(1);
++    fault_probe_end(FS_CHARGE, stamp);
+     if (charge < 0) {
+         current_proc->frame_refused = 1;
+         return 0;
+     }
++    stamp = fault_probe_start(0);
+     flags = spin_lock_irqsave(&frame_lock);
++    fault_probe_end(FS_FRAME_TAKE, stamp);
+     frame = framefail_now() ? _frames_number : find_free_frame();
+     if (frame < _frames_number) {
+         frame_take(frame);
+@@ -5831,6 +5848,15 @@ uintptr_t alloc_user_frame(void)
+     return frame * PAGE_SIZE;
+ }
+ 
++uintptr_t alloc_user_frame(void)
++{
++    uint64_t stamp = fault_probe_start(0);
++    uintptr_t frame = measured_alloc_user_frame();
++
++    fault_probe_end(FS_ALLOC, stamp);
++    return frame;
++}
++
+ /** The table is made first: one that cannot be had then leaves no frame
+  * to give back. */
+ uintptr_t alloc_user_page(page_dir_t *dir, uintptr_t virt_addr)
+diff --git a/rach2/sys/mm/vm.c b/rach2/sys/mm/vm.c
+index 1e5f65b43e..01784c49fb 100644
+--- a/rach2/sys/mm/vm.c
++++ b/rach2/sys/mm/vm.c
+@@ -8,6 +8,7 @@
+ #include "../lib/kstring.h"
+ #include "../lib/spinlock.h"
+ #include "kheap.h"
++#include "../proc/smp.h"
+ 
+ #define VM_PAGE_MASK  0xFFFu
+ #define VM_PAGE_SHIFT 12
+@@ -1000,9 +1001,12 @@ int vm_copy(vm_space_t *dst, const vm_space_t *src)
+ 
+ vma_t *vm_find(vm_space_t *vm, uintptr_t addr)
+ {
++    uint64_t stamp = fault_probe_start(0);
+     vma_t *r = vm_lower(vm, addr);
+ 
+-    return r && r->start <= addr ? r : NULL;
++    r = r && r->start <= addr ? r : NULL;
++    fault_probe_end(FS_FIND, stamp);
++    return r;
+ }
+ 
+ int vm_overlaps(const vm_space_t *vm, uintptr_t start, uintptr_t end)
+diff --git a/rach2/sys/proc/smp.c b/rach2/sys/proc/smp.c
+index 72075a0bb1..d87866f5ab 100644
+--- a/rach2/sys/proc/smp.c
++++ b/rach2/sys/proc/smp.c
+@@ -171,6 +171,48 @@ struct bkl_call_count {
+ };
+ static struct bkl_call_count bkl_calls[BKL_ENTRY_KEYS];
+ 
++struct fault_stage_count {
++    uint64_t cycles;
++    uint64_t count;
++};
++static struct fault_cpu_count {
++    struct fault_stage_count rows[FS_STAGES];
++} __attribute__((aligned(64))) fault_stages[NR_CPUS];
++
++uint64_t fault_probe_start(int outside)
++{
++    static const char name[] = "fault-study";
++    process_t *p = current_proc;
++    unsigned int i;
++
++    if (!p || (!outside && !p->in_fault) || p->irq_depth) {
++        return 0;
++    }
++    for (i = 0; i < sizeof(name); i++) {
++        if (p->comm[i] != name[i]) {
++            return 0;
++        }
++    }
++    return arch_cycles();
++}
++
++void fault_probe_end(enum fault_stage stage, uint64_t start)
++{
++    uint64_t spent;
++    uint32_t flags;
++    struct fault_stage_count *row;
++
++    if (!start) {
++        return;
++    }
++    spent = arch_cycles() - start;
++    flags = kirq_save();
++    row = &fault_stages[arch_cpu_id()].rows[stage];
++    row->cycles += spent;
++    row->count++;
++    kirq_restore(flags);
++}
++
+ /* The takes after a switch (`take 1`) divided by the system call the thread
+  * slept in, its number below BKL_ENTRY_SYSCALLS or BKL_ENTRY_SYSCALLS for
+  * any above: the rest of a call under the big lock after each sleep. They
+@@ -1613,6 +1655,30 @@ int32_t smp_calls_show(void *data, char *buf, uint32_t cap)
+                        BKL_ENTRY_KEYS + key);
+         }
+     }
++    {
++        static const char *const names[FS_STAGES] = {
++            "entry", "leave", "handler", "find", "alloc", "zero", "copy",
++            "ptl-take", "ptl-leave", "charge", "rss", "count", "bkl-take",
++            "frame-take", "mmap-take", "mmap-leave"
++        };
++        int stage, cpu;
++
++        for (stage = 0; stage < FS_STAGES; stage++) {
++            uint64_t cycles = 0, count = 0;
++
++            for (cpu = 0; cpu < NR_CPUS; cpu++) {
++                cycles += fault_stages[cpu].rows[stage].cycles;
++                count += fault_stages[cpu].rows[stage].count;
++            }
++            text_str(&t, "fault-stage ");
++            text_str(&t, names[stage]);
++            text_ch(&t, ' ');
++            text_dec(&t, count);
++            text_ch(&t, ' ');
++            text_dec(&t, timer_cycles_us(cycles));
++            text_ch(&t, '\n');
++        }
++    }
+     text_str(&t, "ioctl_lost ");
+     text_dec(&t, bkl_ioctls_lost);
+     text_ch(&t, '\n');
+@@ -1663,6 +1729,7 @@ int32_t smp_calls_store(void *data, const char __user *buf, uint32_t len)
+     flags = sched_lock_take();
+     filter_kind = FILTER_NONE;
+     k_memset(bkl_calls, 0, sizeof(bkl_calls));
++    k_memset(fault_stages, 0, sizeof(fault_stages));
+     k_memset(bkl_slept, 0, sizeof(bkl_slept));
+     k_memset(bkl_threads, 0, sizeof(bkl_threads));
+     for (i = 0; i < BKL_IOCTL_SLOTS; i++) {
+@@ -2164,9 +2231,12 @@ void bkl_enter(void)
+     struct percpu *cpu = this_cpu();
+ 
+     if (cpu->bkl_depth == 0) {
++        uint64_t stamp = fault_probe_start(0);
++
+         lockdep_bkl_acquire((uintptr_t)(const char *)__builtin_return_address(0));
+         bkl_acquire(cpu);
+         bkl_mark_hold(cpu);
++        fault_probe_end(FS_BKL_TAKE, stamp);
+     }
+     cpu->bkl_depth++;
+     kirq_restore(flags);
+diff --git a/rach2/sys/proc/smp.h b/rach2/sys/proc/smp.h
+index 16d458a50a..42c897e373 100644
+--- a/rach2/sys/proc/smp.h
++++ b/rach2/sys/proc/smp.h
+@@ -27,6 +27,14 @@
+ 
+ struct page_dir;
+ 
++enum fault_stage {
++    FS_ENTRY, FS_LEAVE, FS_HANDLER, FS_FIND, FS_ALLOC, FS_ZERO, FS_COPY,
++    FS_PTL_TAKE, FS_PTL_LEAVE, FS_CHARGE, FS_RSS, FS_COUNT, FS_BKL_TAKE,
++    FS_FRAME_TAKE, FS_MMAP_TAKE, FS_MMAP_LEAVE, FS_STAGES
++};
++uint64_t fault_probe_start(int outside);
++void fault_probe_end(enum fault_stage stage, uint64_t start);
++
+ /** Take the big lock on an entry to the kernel, or once more when this
+  * processor holds it. While it spins, with interrupts off, it answers this
+  * processor's requests (`smp_service`). Never under a spinlock. */
