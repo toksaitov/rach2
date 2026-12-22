@@ -285,3 +285,15 @@ In the 60 s run two connections in a row had no new picture for more than 5 s. A
 * At 6% the fill itself puts 8 GB in swap, and the touches want it back at once: from 2.3 s on no second sends out 16 times what it reads back.
 * The test of progress is not all that held the kill back. The rule's own pressure, the time in which some processor was full, is not to be read from outside, but at 61.1, 62.1 and 63.1 s no second was one of progress, kswapd was reclaiming, which the rule takes for short memory, and pages were read back, and still the rule's time did not start. Only the pressure is left: it was under 50% then, when the machine's figure was 24%, and reached 50% at 64.1 s, with the machine's at 27%. The machine's figure had not been above 25.1% before, so without the test of progress the rule would probably have started only a few seconds sooner.
 * The machine worked meanwhile: at 50% the four workers together touched 52,000 pages a second on average before the kill, against 35,000 at 6%.
+
+**Case 1 with the old system.** To see whether the milestone's new system makes logins slower, case 1 began once more at 12:23:47 with the same kernel on `fj2cpdsn`, the system before it, `births.py` beside `cpu.py` for the first four and a half minutes. It was stopped at 12:40:50 on the owner's order, less than two minutes after its filler came, so it says almost nothing about the part with swap.
+
+| Part | SSH logins | Median | Longest | Over 1 s |
+|---|---|---|---|---|
+| before the filler | 456 | 0.70 s | 2.00 s | 94 |
+| from the filler to the stop | 56 | 1.06 s | 1.86 s | 39 |
+
+* The new system does not make logins slower: before the filler its median at 11:04 was 0.68 s.
+* No login failed, none of the 17 connections of the remote desktop was dropped, and of 926 gaps between new pictures the longest was 2.00 s.
+* The processors were 94% busy before the filler. Programs that came and went took 80% of one processor: children that shells had waited for 59%, sshd's 14% and systemd's 7%. Many of those shells are the case's own, which start `sleep`, `date`, `awk` and `loginctl` every second or few.
+* The stop first copied the case's directory to the testing host, and with it the 4 GiB file of its tmpfs, which held the cleanup up for four minutes. 319eabe93 leaves the file out.
