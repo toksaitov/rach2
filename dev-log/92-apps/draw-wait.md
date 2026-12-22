@@ -91,12 +91,18 @@ The whole of `proof.py` passed there on 22 December, 14:44 to 14:59 (UTC+6), on 
 
 * No call was refused, the compositor stayed the same process, and only processes of the load were ended for memory. The wrong line shown on purpose was found in 3 of 10 pictures.
 * While one call of gemforce waited 3.05 s for the pages of its new buffer, the longest of drawer's 2996 draws took 39.4 ms, and 16.4 ms with a shadow. gemforce's own longest call, 3.6 s, is as long as before the change, 3.55 s: a call still waits for its own pages.
-* The remote desktop's picture still stood still, which the script counts and does not judge:
 
-| Beside | Gaps between new pictures over 1, 2, 5 s | Longest |
-|---|---|---|
-| no load | 0, 0, 0 | 0.26 s |
-| the five rounds | 92, 31, 3 | 5.39 s |
-| memory and swap full | 41, 39, 2 | 5.35 s |
+## Known fault
 
-* In the rounds every gap over 2 s began in the first 26 s, while gemforce took its memory. The driver's lock does not explain them: in the round with the longest one no call of gemforce took over 1.6 s, and its batches on buffers it holds, which take the same lock, took 83 ms at most in 165,000 calls.
+**The remote desktop's picture stands still for seconds while a load takes the machine's memory.** Task 6802 is its repair, for the release after this one. The load is gemforce, whose four processes touch 2 GiB more than is available, beside 4 GiB in a tmpfs, or 17 GiB more than is available, which fills swap too. On the LENOVO, in the run above:
+
+| Beside | Time | Gaps between new pictures over 1, 2, 5 s | Longest |
+|---|---|---|---|
+| no load | 8 s | 0, 0, 0 | 0.26 s |
+| the five rounds | 450 s | 92, 31, 3 | 5.39 s |
+| memory and swap full | 160 s | 41, 39, 2 | 5.35 s |
+
+* In the rounds every gap over 2 s began in the first 26 s, while gemforce took its memory. The picture then comes again by itself: no connection ended, nothing drawn was wrong or lost, and the compositor lived.
+* The change of this task neither brought the fault nor ended it. On the same morning, on the kernel without the change, two connections in a row had no new picture for over 5 s beside gemforce.
+* The cause is not known. The driver's lock is not it: in the round with the longest gap no call of gemforce took over 1.6 s, and its batches on buffers it holds, which take the same lock, took 83 ms at most in 165,000 calls of the five rounds.
+* The test asks more of memory than a program usually does: `pattern.c` draws each picture into a new buffer of 280 pages or more, so that every picture waits for new pages.
