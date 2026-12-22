@@ -28,8 +28,8 @@
  *     scan       two scans of khugepaged, with KIND `huge` alone, over pages
  *                of 4 KiB it would make huge
  *
- * Changes made page by page must be seen by the child up to one of them and
- * no further, and none may be lost to the parent:
+ * Changes made page by page must be seen by the child up to one store of them
+ * and no further, and none may be lost to the parent:
  *
  *     store      the helper stores to pages written before
  *     zero       to every page, only read before, from the last to the first,
@@ -467,9 +467,19 @@ static void prepare(void)
     }
 }
 
+/** Whether page `i` has the helper's first store to it and not its last: the
+ * fork came between the two. */
+static int half_stored(unsigned long i)
+{
+    const volatile uint32_t *w = (const volatile uint32_t *)(base + i * PAGE);
+
+    return w[0] == word_of(i, HELPER) && w[PAGE / 4 - 1] == word_of(i, before(i));
+}
+
 /** Judge the memory a child has: 0 when it is of one moment. A change with a
  * lock is seen whole or not at all, the truncation once it is made; of the
- * stores one by one a child sees the first ones only. */
+ * stores one by one a child sees the first ones only, and the last of these
+ * may be the first store to a page and not the second. */
 static int judge(void)
 {
     unsigned long i, old = 0, new = 0;
@@ -482,7 +492,8 @@ static int judge(void)
             if (v == HELPER && (stopped || i >= stores())) {
                 return 1; /* a store without one made before it */
             }
-            if (v != HELPER && v != before(order[i])) {
+            if (v != HELPER && v != before(order[i]) &&
+                (v != BROKEN || stopped || i >= stores() || !half_stored(order[i]))) {
                 return 1;
             }
             stopped |= v != HELPER;
