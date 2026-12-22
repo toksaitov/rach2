@@ -2954,7 +2954,10 @@ static int fork_commit_check(const vm_space_t *vm)
  * as Linux's dup_mmap holds the parent's (kernel/fork.c:644), so that no
  * other thread changes the regions or faults a page in between the two,
  * and the copy joins the lists of the device objects it maps before the
- * lock goes (`paging_spaces_fork`).
+ * lock goes (`paging_spaces_fork`). The big lock is let go inside
+ * `paging_fork_copy` alone, and not from its end to the caller's store of
+ * the copy in the child's record, so that a walk of the process list that
+ * waited for `mm`'s lock finds the copy there.
  */
 static struct mm *fork_mm(struct mm *mm, uint32_t flags)
 {
