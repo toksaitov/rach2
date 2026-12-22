@@ -1,6 +1,6 @@
 # Why Firefox's triangle fans with a restart index come and go on virgl
 
-The graphics run of the release failed `machine.virgl.webgl-firefox-webgl2-04` on x86_64 on 2026-12-22 at 11:06 UTC+6, with one page worse than Debian's: `deqp/functional/gles3/primitiverestart/07.html` passed 940 of its 946 subtests. The fault is in the host's Mesa, 26.0.8, which draws a triangle fan with a restart index with a count that takes in indices it never wrote. A program that draws the page's fans on the host with no guest gets the stray triangles every time, in the place it chose for them. Debian's guest fails the same six cases, as Rach2 does. The case's judge now leaves those six out, until the pinned Mesa has the fix.
+The graphics run of the release failed `machine.virgl.webgl-firefox-webgl2-04` on x86_64 on 2026-12-22 at 11:06 UTC+6, with one page worse than Debian's: `deqp/functional/gles3/primitiverestart/07.html` passed 940 of its 946 subtests. The fault is in the host's Mesa, 26.0.8, which draws a triangle fan with a restart index with a count that takes in indices it never wrote. A program that draws the page's fans on the host with no guest gets the stray triangles every time, in the place it chose for them. Debian's guest fails the same six cases, as Rach2 does. The case's judge left those six out until the pinned Mesa gained the fix.
 
 ## The failed case
 
@@ -31,7 +31,7 @@ Mesa fixed the count on 2026-11-24 in 9e08235c91f2, "util/primconvert: Fix conve
 
 Every wrong picture differs only inside the marker. Byte fans are drawn with short indices, so they fail with the short ones; a pair of the marker's short indices read as one int names no vertex, so int fans fail only after ints. On llvmpipe, which draws fans itself, every row is 0.
 
-On Debian's build of Mesa 26.3.2, 26.3.2-2, which has the fix, every row is 0 too, on the same GPU and Windows driver. That version differs from 26.0.8 in more than the fix; the fix alone on 26.0.8 has not been built.
+On Debian's build of Mesa 26.3.2, 26.3.2-2, which has the fix, every row is 0 too, on the same GPU and Windows driver. That version differs from 26.0.8 in more than the fix. The proof of the fix on 26.0.8 follows below.
 
 The program's first form filled the buffers with large draws, which leave a buffer's end unwritten, and the small fans went there. It gave byte and short fans wrong in 10 rounds of 10 from its first row after int fans on, outside the marker and in the rows of zeros too. The table is of the corrected form.
 
@@ -54,11 +54,15 @@ In a Rach2 guest with no GPU, on the guest's own llvmpipe, every row of the prog
 
 ## The repair
 
-`tests/graphics/runners/webgl-virgl.flakes` names the six cases, by an expression that no other subtest of the pages matches. The cases that read the file ask for the host's D3D12 renderer already. Judged again with the line, the failed case's kept output passes with nothing worse than Debian's; with one of the six lines changed to an int fan, or to a triangle strip, the page is worse again.
+`tests/graphics/runners/webgl-virgl.flakes` named the six cases, by an expression that no other subtest of the pages matches. The cases that read the file ask for the host's D3D12 renderer already. Judged again with the line, the failed case's kept output passes with nothing worse than Debian's; with one of the six lines changed to an int fan, or to a triangle strip, the page is worse again.
 
 The case ran once more with the line, on da9c860e6, and passed in 1671 s: `as-debian` found no page worse. A passing case keeps no output, so whether a fan failed in that run is not known.
 
-The line goes when the pinned Mesa has the fix. That takes `mesa-libgallium` alone, built from Ubuntu's 26.0.8-1ubuntu0.3 with 26.2's copy of the commit, 2b62e93e250e, which applies as it is. The records it touches are those that draw such fans on virgl: dEQP-GLES3's 72 `primitive_restart` cases of `triangle_fan`, and these pages in Chromium's and Firefox's chunk 4. All pass in the records, and until the fix each can fail by chance.
+On 2026-12-23, task #6824 built `mesa-libgallium` alone from Ubuntu's 26.0.8-1ubuntu0.3 with 26.2's copy of the commit, 2b62e93e250e, which applies to the C file as it is. [`host-mesa-build.sh`](../../tests/graphics/host-mesa-build.sh) pins the source and the patch by SHA-256 and builds the Gallium library with Ubuntu's amd64 driver list and LLVM 21.1.8, under the tree's `build/`. Its exported symbols, needed shared libraries and SONAME match those of the original library. The built library's SHA-256 is `89ca74ab64761a2a04276bd1b3de23a0ae58eadaf5ca807d238c3561333bf73b`.
+
+`fanrestart` ran on the testing PC against the original library and then against that build, with no guest drawing beside it. The original library gave precisely the earlier table, 50 wrong rounds in 150. The fixed library gave 0 wrong rounds in 150 and GL error 0 in both runs. The complete reports are [`native-26.0.8-rerun.txt`](webgl-fans/native-26.0.8-rerun.txt) and [`native-26.0.8-fixed.txt`](webgl-fans/native-26.0.8-fixed.txt). The checked build is in the host's shared download cache; each tree's `host-mesa.sh` replaces the library before exchanging the unpacked root with the existing one, so it never removes a root while another process may open a library in it.
+
+The flakes line is removed. The records the patch touches are those that draw such fans on virgl: dEQP-GLES3's 72 `primitive_restart` cases of `triangle_fan`, and these pages in Chromium's and Firefox's chunk 4. The 72 dEQP cases and Chromium's chunk have not run on the patched library.
 
 ## Evidence
 
