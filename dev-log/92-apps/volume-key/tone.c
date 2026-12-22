@@ -2,9 +2,10 @@
  * tone.c: play a steady tone through a PulseAudio server with a small buffer,
  * as SDL2's games do, and print each underrun with its time.
  *
- * Usage: tone FRAMES SECONDS
+ * Usage: tone FRAMES SECONDS [LEVEL]
  *
- * The buffer and each write are FRAMES frames. The left channel's wave is 48
+ * The buffer and each write are FRAMES frames. LEVEL is the wave's peak, 12000
+ * of 32767 when it is not given and 0 for silence. The left channel's wave is 48
  * frames long and the right's 49, so that the two phases together give the
  * length of a jump. A stream that ran dry goes on where it stopped.
  */
@@ -18,7 +19,7 @@
 static pa_mainloop *loop;
 static uint64_t at;
 static size_t chunk;
-static double end;
+static double end, level = 12000;
 static unsigned under, over;
 
 static double now(void)
@@ -43,8 +44,8 @@ static void on_write(pa_stream *s, size_t room, void *arg)
     }
     while (room >= chunk * 4) {
         for (size_t i = 0; i < chunk; i++, at++) {
-            buf[2 * i] = (int16_t)lrint(12000 * sin(2 * M_PI * (double)(at % 48) / 48));
-            buf[2 * i + 1] = (int16_t)lrint(12000 * sin(2 * M_PI * (double)(at % 49) / 49));
+            buf[2 * i] = (int16_t)lrint(level * sin(2 * M_PI * (double)(at % 48) / 48));
+            buf[2 * i + 1] = (int16_t)lrint(level * sin(2 * M_PI * (double)(at % 49) / 49));
         }
         if (pa_stream_write(s, buf, chunk * 4, NULL, 0, PA_SEEK_RELATIVE) < 0)
             exit(1);
@@ -105,8 +106,10 @@ int main(int argc, char **argv)
 {
     pa_context *c;
     int rc;
-    if (argc != 3)
+    if (argc != 3 && argc != 4)
         return 2;
+    if (argc == 4)
+        level = atof(argv[3]);
     setvbuf(stdout, NULL, _IOLBF, 0);
     chunk = strtoul(argv[1], NULL, 10);
     end = now() + atof(argv[2]);
