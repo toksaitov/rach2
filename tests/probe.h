@@ -811,6 +811,28 @@ static __inline__ unsigned probe_meminfo(const char *key)
 }
 
 /**
+ * `probe_meminfo(key)` once RcuPending reads 0, or 0xFFFFFFFF when either
+ * field cannot be read. A reaped child's process record, thread group and
+ * floating-point area are freed by a callback after a grace period, which
+ * RcuPending counts until it returns, so a reading taken sooner counts
+ * children that are gone.
+ */
+static __inline__ unsigned probe_meminfo_settled(const char *key)
+{
+    const long ts[2] = {0, 4000000L};
+    unsigned pending;
+
+    while ((pending = probe_meminfo("RcuPending:")) != 0) {
+        if (pending == 0xFFFFFFFFu) {
+            return pending;
+        }
+        /* interval: poll RcuPending every 4 ms */
+        syscall2(SYS_NANOSLEEP, (long)ts, 0);
+    }
+    return probe_meminfo(key);
+}
+
+/**
  * Whether the kernel is x86-64's: 1 when uname(2)'s machine begins
  * `x86_64`, which an i386 program on the x86-64 kernel reads too, as on
  * Linux, and 0 for the i686 kernel or a uname that fails. A row whose

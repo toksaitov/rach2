@@ -6,20 +6,23 @@
  *
  * The main thread runs on processor 0 and a spinner on processor 1, so that
  * every change of an entry this address space had present must be dropped
- * there too. The rows read `/proc/stat`'s `tlb_shootdowns` and
- * `tlb_shootdown_ipis` around each step, through a buffer made before the
- * first, so that the reading itself maps nothing: 64 pages faulted in cost
- * no shootdown, as in Linux, since x86 caches no translation of an entry
- * that is not present; an unmap of 64 pages costs one, which drops every
- * user translation past Linux's ceiling of 33 pages, and interrupts the
- * spinner's processor once; an mprotect of 8 pages costs one, and so does
- * their unmap. On one processor no row sends any. A step counts only when
- * the spinner ran on processor 1 throughout it, as the kernel's count of
- * the times it was switched in shows: a processor that runs another
- * address space or a kernel thread is not interrupted, as in Linux, so a
- * step during which processor 1 ran something else, such as a kernel
- * thread's periodic work, is made again, at most TLB_TRIES times, and the
- * row prints the tries it took.
+ * there too. The rows read `/proc/stat`'s `tlb_shootdowns`,
+ * `tlb_shootdown_ipis` and `tlb_shootdown_deferred` around each step, through
+ * a buffer made before the first, so that the reading itself maps nothing:
+ * 64 pages faulted in cost no shootdown, as in Linux, since x86 caches no
+ * translation of an entry that is not present; an unmap of 64 pages costs
+ * one, which drops every user translation past Linux's ceiling of 33 pages,
+ * and interrupts the spinner's processor once; an mprotect of 8 pages costs
+ * one, and so does their unmap. On one processor no row sends any. A step
+ * counts only when the spinner ran on processor 1 throughout it, as the
+ * kernel's count of the times it was switched in shows: a processor that
+ * runs another address space or a kernel thread is not interrupted, as in
+ * Linux, so a step during which processor 1 ran something else, such as a
+ * kernel thread's periodic work, is made again, at most TLB_TRIES times, and
+ * the row prints the tries it took. So is a step that met processor 1
+ * preempted by the host, which the spinner's count does not show: the kernel
+ * leaves that flush to KVM, as Linux does, and sends no interrupt. When the
+ * last try met it too, the flush left to KVM counts for the interrupt.
  *
  * With three processors or more, a holder on processor 1 forks a process of
  * 64 MiB of pages over and over, a copy the big lock covers whole, while a
@@ -73,14 +76,15 @@
 #define BIG                (64u << 20)
 #define WAITS              200
 #define WAIT_NS            2000000L
-#define NKEYS              4
+#define NKEYS              5
 #define SHOOT              0
 #define IPIS               1
 #define LATE               2
 #define PASSES             3
+#define DEFERRED           4
 
 static const char *keys[NKEYS] = {"tlb_shootdowns", "tlb_shootdown_ipis", "timer_passes_late",
-                                  "process_timer_passes"};
+                                  "process_timer_passes", "tlb_shootdown_deferred"};
 /* The reading of /proc/stat, made before the first row. */
 static char text[16384];
 static volatile int spin_stop, spin_ready, hold_stop;
@@ -264,8 +268,9 @@ static int waits(long long *over)
  * `smp`, the step is made again until the spinner was not switched in
  * between a reading of its count just before the step and one just after
  * it, both taken while it ran and inside the readings of the counts, so
- * that it ran on processor 1 throughout the step, at most TLB_TRIES times;
- * the tries, or -1 when a mapping failed.
+ * that it ran on processor 1 throughout the step, and until no flush was
+ * left to KVM, at most TLB_TRIES times; the tries, or -1 when a mapping
+ * failed.
  */
 static int tlb_step(int step, int smp, uint32_t a[NKEYS], uint32_t b[NKEYS])
 {
@@ -309,15 +314,16 @@ static int tlb_step(int step, int smp, uint32_t a[NKEYS], uint32_t b[NKEYS])
             munmap(p, pages * PAGE);
         }
         tries++;
-    } while (smp && after != before && tries < TLB_TRIES);
+    } while (smp && (after != before || b[DEFERRED] != a[DEFERRED]) && tries < TLB_TRIES);
     return tries;
 }
 
 /** Report `id` held when the step `step` cost `shoot` shootdowns and
- * `ipis` interrupts, failed otherwise; 0 when it held. */
+ * `ipis` interrupts, a flush left to KVM counted as one, failed otherwise;
+ * 0 when it held. */
 static int tlb_row(const char *id, int step, int smp, uint32_t shoot, uint32_t ipis)
 {
-    uint32_t a[NKEYS], b[NKEYS], s, n;
+    uint32_t a[NKEYS], b[NKEYS], s, n, left;
     int tries = tlb_step(step, smp, a, b);
 
     if (tries < 0) {
@@ -326,8 +332,10 @@ static int tlb_row(const char *id, int step, int smp, uint32_t shoot, uint32_t i
     }
     s = b[SHOOT] - a[SHOOT];
     n = b[IPIS] - a[IPIS];
-    printf("smptlbmusl: %s: shootdowns %u interrupts %u, tries %d\n", id, s, n, tries);
-    if (s != shoot || n != ipis) {
+    left = b[DEFERRED] - a[DEFERRED];
+    printf("smptlbmusl: %s: shootdowns %u interrupts %u left to KVM %u, tries %d\n", id, s, n, left,
+           tries);
+    if (s != shoot || n + left != ipis) {
         report_fail(id, "the shootdowns or their interrupts differ");
         return -1;
     }

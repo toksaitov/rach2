@@ -356,9 +356,10 @@ static struct spinlock ipi_lock = SPINLOCK_INIT_NAMED("ipi_lock");
 /* The processors online, the boot processor counted (`smp_cpu_count`). */
 static int cpus_online = 1;
 
-/* The shootdowns that interrupted a processor, and the interrupts they sent
- * (`smp_tlb_count`); written under the big lock. */
-static uint32_t tlb_counts[2];
+/* The shootdowns that reached another processor, the interrupts they sent,
+ * and the processors they left to the hypervisor's flush (`smp_tlb_count`);
+ * written under `ipi_lock`. */
+static uint32_t tlb_counts[3];
 
 /* The interrupts each processor sent, by kind (`smp_ipi_count`), each
  * written by its own processor alone. */
@@ -2539,7 +2540,7 @@ static void tlb_wait(void)
 static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start, uintptr_t end)
 {
     int me = (int)arch_cpu_id();
-    int c, d, sent = 0;
+    int c, d, sent = 0, deferred = 0;
     uint32_t flags;
     uint64_t send = 0;
 
@@ -2566,6 +2567,7 @@ static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start
             }
         }
         if (arch_cpu_tlb_deferred(c)) {
+            deferred++;
             continue;
         }
         tlb_request(c, start, end);
@@ -2573,9 +2575,10 @@ static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start
         sent++;
     }
     ipi_send_many(send, SMP_IPI_TLB);
-    if (sent) {
+    if (sent + deferred > 0) {
         tlb_counts[0]++;
         tlb_counts[1] += (uint32_t)sent;
+        tlb_counts[2] += (uint32_t)deferred;
     }
     tlb_wait();
     spin_unlock_irqrestore(&ipi_lock, flags);
@@ -2631,7 +2634,7 @@ void smp_kernel_flush(uintptr_t start, uintptr_t end)
 
 uint32_t smp_tlb_count(int which)
 {
-    return which == 0 || which == 1 ? tlb_counts[which] : 0;
+    return which >= 0 && which <= 2 ? tlb_counts[which] : 0;
 }
 
 void smp_barrier(uint64_t cpus, int sync_core)

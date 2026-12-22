@@ -2089,10 +2089,12 @@ Passes over the active timer list since boot, modulo 2^32.
 Timer passes since boot that a processor other than the boot processor made
 because the boot processor's tick had not made one over two of its own
 ticks, as when the boot processor runs with interrupts off, modulo 2^32.
-.It Li tlb_shootdowns , tlb_shootdown_ipis
+.It Li tlb_shootdowns , tlb_shootdown_ipis , tlb_shootdown_deferred
 Requests since boot that had another processor drop user translations after
-a change of page table entries, and the interprocessor interrupts they sent,
-modulo 2^32.
+a change of page table entries, the interprocessor interrupts they sent, and
+the processors they left to KVM, modulo 2^32.
+In a KVM guest a processor that the host has preempted gets no interrupt:
+KVM drops its translations before it runs again.
 A request covers one page, a range of up to 33 pages, or every user
 translation, as Linux's
 .Va tlb_single_page_flush_ceiling

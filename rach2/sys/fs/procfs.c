@@ -4949,6 +4949,8 @@ static void procfs_work_counts(struct procfs_text *t)
     ap_u32(t, smp_tlb_count(0));
     ap_str(t, "\ntlb_shootdown_ipis ");
     ap_u32(t, smp_tlb_count(1));
+    ap_str(t, "\ntlb_shootdown_deferred ");
+    ap_u32(t, smp_tlb_count(2));
     ap_str(t, "\nscheduler_picks ");
     ap_u32(t, sched_work_count(0));
     ap_str(t, "\nscheduler_steps ");

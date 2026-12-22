@@ -15,7 +15,7 @@
  *       hundred forks and then closed, so no cycle and no fork leaves a
  *       description behind; each comparison is made up to five times, and
  *       holds when one run leaves the heap as it was. Before each heap
- *       sample, wait for RcuPending to reach zero (`heap_used`);
+ *       sample, wait for RcuPending to reach zero (`probe_meminfo_settled`);
  *   (d) FD_CLOEXEC is per-fd: it round-trips through fcntl, and dup2 leaves
  *       the new fd's flag clear.
  *
@@ -191,27 +191,6 @@ static int forks(void)
 /* The runs of a heap comparison before it fails. */
 #define HEAP_TRIES 5
 
-/**
- * Read HeapUsed after observing RcuPending at zero, or return 0xFFFFFFFF
- * if either field cannot be read. Reaping a child queues a callback that
- * frees its process record, thread group and floating-point area after a
- * grace period. The count includes the callback until it returns.
- */
-static unsigned heap_used(void)
-{
-    const long ts[2] = {0, 4000000L};
-    unsigned pending;
-
-    while ((pending = probe_meminfo("RcuPending:")) != 0) {
-        if (pending == 0xFFFFFFFFu) {
-            return pending;
-        }
-        /* interval: poll RcuPending every 4 ms */
-        syscall2(SYS_NANOSLEEP, (long)ts, 0);
-    }
-    return probe_meminfo("HeapUsed:");
-}
-
 /** Whether HeapUsed is the same after `work` as before it, in one of
  * HEAP_TRIES runs of it. The retries allow for heap use by other processes.
  * Returns 1 as well when `work` fails, which records its own failure. */
@@ -220,12 +199,12 @@ static int heap_kept(int (*work)(void))
     int i;
 
     for (i = 0; i < HEAP_TRIES; i++) {
-        unsigned used = heap_used();
+        unsigned used = probe_meminfo_settled("HeapUsed:");
 
         if (work() != 0) {
             return 1;
         }
-        if (used != 0xFFFFFFFFu && heap_used() == used) {
+        if (used != 0xFFFFFFFFu && probe_meminfo_settled("HeapUsed:") == used) {
             return 1;
         }
     }

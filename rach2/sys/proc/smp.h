@@ -565,10 +565,11 @@ void smp_record_quiesce(void);
  */
 void smp_kernel_flush(uintptr_t start, uintptr_t end);
 
-/** The shootdowns since boot that interrupted at least one processor, and
- * the interrupts they sent, modulo 2^32, which `/proc/stat` gives as
- * `tlb_shootdowns` and `tlb_shootdown_ipis`. `which` 0 is the first, 1 the
- * second. */
+/** The shootdowns since boot that had at least one other processor drop its
+ * translations, the interrupts they sent, and the processors that the
+ * hypervisor had preempted and flushes itself before they run again, which
+ * no interrupt is sent to, modulo 2^32: `which` 0, 1 and 2, in `/proc/stat`
+ * `tlb_shootdowns`, `tlb_shootdown_ipis` and `tlb_shootdown_deferred`. */
 uint32_t smp_tlb_count(int which);
 
 /* The kinds of interprocessor interrupt a processor sends: a wake of an

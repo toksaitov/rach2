@@ -24,11 +24,14 @@
  * the cycles end, and `memfree`, the reads of MemAvailable and its fall.
  * MemAvailable counts the runs the kernel heap keeps after a reap
  * (KReclaimable), which fill to a high-water over the first few hundred
- * cycles of a boot and are no leak, as memprobe judges it too. The
- * first failure fails its assertion and leaves those not yet reported not
- * run. Given `machine=native` (probe_args.h), as a native run on a machine
- * that other processes share starts it, it leaves out the fall,
- * which their allocations move. Freestanding; direct system calls (probe.h).
+ * cycles of a boot and are no leak, as memprobe judges it too. It does not
+ * count the record of a child reaped less than a grace period ago, some
+ * 20 KiB on x86-64, and a dozen children are reaped in a tick, so each read
+ * waits for RcuPending to reach zero (`probe_meminfo_settled`). The first
+ * failure fails its assertion and leaves those not yet reported not run.
+ * Given `machine=native` (probe_args.h), as a native run on a machine that
+ * other processes share starts it, it leaves out the fall, which their
+ * allocations move. Freestanding; direct system calls (probe.h).
  */
 
 #include "probe.h"
@@ -141,9 +144,9 @@ void probe_main(unsigned long *sp)
         unsigned base = 0x10000u + (unsigned)i;
 
         if (i == WARMUP && !probe_native()) {
-            free_kb = probe_meminfo("MemAvailable:");
+            free_kb = probe_meminfo_settled("MemAvailable:");
             if (free_kb == 0xFFFFFFFFu) {
-                fail(MEMFREE, "MemAvailable in /proc/meminfo");
+                fail(MEMFREE, "MemAvailable or RcuPending in /proc/meminfo");
             }
         }
         shared_val = base;
@@ -182,7 +185,7 @@ void probe_main(unsigned long *sp)
     for (; held < MEMFREE; held++) {
         report_pass(ids[held]);
     }
-    end_kb = probe_native() ? free_kb : probe_meminfo("MemAvailable:");
+    end_kb = probe_native() ? free_kb : probe_meminfo_settled("MemAvailable:");
     if (end_kb == 0xFFFFFFFFu || (free_kb > end_kb && free_kb - end_kb > SLACK)) {
         fail(MEMFREE, "MemAvailable fell across the cycles: the re-grant arm leaks a frame");
     }
