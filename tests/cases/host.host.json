@@ -1982,7 +1982,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 382
+          "limit": 385
         }
       ],
       "bounds": {
