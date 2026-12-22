@@ -810,7 +810,7 @@ static int32_t gem_objects_show(void *data, char *buf, uint32_t cap)
 {
     struct drm_i915_private *i915 = (struct drm_i915_private *)data;
     struct drm_gem_object *base;
-    uint64_t bytes = 0;
+    uint64_t bytes = 0, refusals;
     uint32_t count = 0, flags;
     struct emit e;
 
@@ -829,12 +829,14 @@ static int32_t gem_objects_show(void *data, char *buf, uint32_t cap)
             bytes += base->size;
         }
     }
+    refusals = i915->gem.page_refusals;
     spin_unlock_irqrestore(&i915->drm.object_lock, flags);
     emitf(&e, "%u shrinkable [0 free] objects, %Lu bytes\n", count, bytes);
     emitf(&e, "system: total:0x%016Lx bytes\n", (uint64_t)frame_total_count() << PAGE_SHIFT);
     if (i915->stolen.size) {
         emitf(&e, "stolen-system: total:0x%016Lx bytes\n", i915->stolen.size);
     }
+    emitf(&e, "page refusals: %Lu\n", refusals);
     return emit_end(&e);
 }
 

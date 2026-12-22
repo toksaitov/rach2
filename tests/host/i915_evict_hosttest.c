@@ -649,6 +649,74 @@ static void pin_raced_reclaim(void)
     close_handle(&file_a, h);
 }
 
+/** Another taker gets what reclaim gives back until the last round.
+ * The swap writer and kswapd make progress at the next intervals' ends. */
+static uint32_t contested_reclaim(void)
+{
+    if (reclaims == 16) {
+        return 1;
+    }
+    if (reclaims == 32) {
+        model_pswpout++;
+    }
+    if (reclaims == 48) {
+        model_kswapd++;
+    }
+    if (reclaims == 64) {
+        frame_limit++;
+        return 1;
+    }
+    return 0;
+}
+
+/** A kill arriving while the reclaim waits for room. */
+static void kill_during_reclaim(void)
+{
+    model_killed = 1;
+}
+
+/** At min, consecutive failed rounds end only when neither reclaim nor
+ * swap makes progress. Check the bound, the refusal count and SIGKILL. */
+static void pin_contested_reclaim(void)
+{
+    uint32_t h = create(&file_a, 4096);
+    struct drm_i915_gem_object *obj = object(&file_a, h);
+    uint64_t refused = dev_a->gem.page_refusals;
+    int frames = frames_live, pins = pins_live;
+
+    model_min = 4;
+    frame_limit = frames_live + 4;
+    reclaims = 0;
+    reclaim_progress = contested_reclaim;
+    CHECK(i915_gem_object_pin_pages(obj) == 0 && reclaims == 64 &&
+              dev_a->gem.page_refusals == refused,
+          "contested reclaim: direct reclaim, swap and kswapd reset the bound");
+    reclaim_progress = 0;
+    if (obj->frames) {
+        i915_gem_object_unpin_pages(obj);
+    }
+    close_handle(&file_a, h);
+    CHECK(frames_live == frames && pins_live == pins, "contested reclaim: no leak");
+
+    h = create(&file_a, 4096);
+    obj = object(&file_a, h);
+    frame_limit = frames_live + 4;
+    reclaims = 0;
+    CHECK(i915_gem_object_pin_pages(obj) == -ENOMEM && reclaims == 16 &&
+              dev_a->gem.page_refusals == refused + 1 && !obj->frames,
+          "contested reclaim: no progress ends at the bound, counted once");
+    reclaims = 0;
+    reclaim_sleep = kill_during_reclaim;
+    CHECK(i915_gem_object_pin_pages(obj) == -EINTR && reclaims == 1 &&
+              dev_a->gem.page_refusals == refused + 1 && !obj->frames,
+          "contested reclaim: SIGKILL ends the wait");
+    model_killed = 0;
+    model_min = 0;
+    frame_limit = 0;
+    close_handle(&file_a, h);
+    CHECK(frames_live == frames && pins_live == pins, "contested reclaim: failure has no leak");
+}
+
 /** Another thread's pin of the userptr object `raced_obj` while this
  * one's pin of the range sleeps. */
 static void pin_userptr_raced(void)
@@ -1235,6 +1303,7 @@ int main(void)
     madvise_states();
     pressure();
     pin_raced_reclaim();
+    pin_contested_reclaim();
     user_space();
     userptr_refusals();
     userptr_calls();

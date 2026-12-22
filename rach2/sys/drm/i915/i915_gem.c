@@ -15,12 +15,42 @@
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
 #include "../../mm/pin.h"
+#include "../../mm/swap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/sched.h"
+#include "../../proc/smp.h"
 
 /* ------------------------------------------------------------------------
  * Pages
  */
+
+/* Linux's MAX_RECLAIM_RETRIES, for allocations that may fail. */
+#define I915_RECLAIM_RETRIES 16u
+
+/** Reclaim a batch and report progress by direct reclaim, kswapd or the
+ * swap writer, even when another thread takes every frame they gave back. */
+static int object_reclaim_progress(void)
+{
+    struct mem_pressure_counts before, after;
+    struct swap_counts swap_before, swap_after;
+    int big = !bkl_held();
+    uint32_t got;
+
+    if (big) {
+        bkl_enter();
+    }
+    mem_pressure_counts(&before);
+    swap_counts(&swap_before);
+    got = mem_reclaim();
+    swap_counts(&swap_after);
+    mem_pressure_counts(&after);
+    if (big) {
+        bkl_exit();
+    }
+    return got || after.reclaimed != before.reclaimed ||
+           after.reclaimed_kswapd != before.reclaimed_kswapd ||
+           swap_after.pswpout != swap_before.pswpout;
+}
 
 /**
  * Give a shmem object its pages, as Linux's shmem_sg_alloc_table
@@ -28,38 +58,56 @@
  * leaves it, takes no frame, and the others are taken only while the free
  * count is above the min watermark, where Linux's GFP_HIGHUSER allocation
  * stops, whatever the caller's privilege. A page that finds no room purges
- * the device's purgeable objects, then reclaims a batch, and fails with
- * -ENOMEM once neither gave room, with no victim chosen, as Linux's
- * __GFP_RETRY_MAYFAIL leaves the program to give its buffers back. Pages
- * taken before a failure stay with the object, as Linux's stay in its
- * shmem file. -EFAULT when the object stopped being WILLNEED while the
- * purge or the reclaim slept, whose purge may have taken the pages before
- * the one it was at. The caller may hold the GEM lock. May sleep.
+ * the device's purgeable objects, then reclaims until 16 consecutive batches
+ * give nothing and swap makes no progress. -ENOMEM then, with no victim
+ * chosen, as Linux's __GFP_RETRY_MAYFAIL leaves the program to give its
+ * buffers back. Pages taken before a failure stay with the object, as
+ * Linux's stay in its shmem file. -EINTR on SIGKILL. -EFAULT when the
+ * object stopped being WILLNEED while the purge or reclaim slept, since
+ * a purge may have taken earlier pages. The caller may hold the GEM
+ * lock: reclaim tries other devices' locks and swap writes need no GEM
+ * lock. May sleep.
  */
 static int32_t object_get_pages(struct drm_i915_gem_object *obj)
 {
     struct drm_i915_private *i915 = to_i915(obj->base.dev);
     uint32_t n = (uint32_t)(obj->base.size >> PAGE_SHIFT), i = 0;
-    int tried = 0, taken;
+    uint32_t failures = 0, flags;
+    int shrunk = 0, taken;
 
     while (i < n) {
         if (shmem_resident(&obj->pages, i) != 0 ||
             (frame_free_count() > mem_wmark_min() &&
              shmem_allocate(&obj->pages, (uint64_t)i << PAGE_SHIFT, PAGE_SIZE) == 0)) {
             i++;
-            tried = 0;
+            failures = 0;
+            shrunk = 0;
             continue;
         }
-        if (tried == 2) {
+        if (signal_kill_pending()) {
+            return -EINTR;
+        }
+        if (failures == I915_RECLAIM_RETRIES) {
+            flags = spin_lock_irqsave(&i915->drm.object_lock);
+            i915->gem.page_refusals++;
+            spin_unlock_irqrestore(&i915->drm.object_lock, flags);
             return -ENOMEM;
         }
-        if (tried++ == 0) {
+        if (!shrunk) {
+            shrunk = 1;
             if (i915_gem_trylock(i915, &taken)) {
                 (void)i915_gem_shrink(i915, 2u * n);
                 i915_gem_unlock(i915, taken);
             }
         } else {
-            (void)mem_reclaim();
+            if (object_reclaim_progress()) {
+                failures = 0;
+            } else {
+                failures++;
+            }
+        }
+        if (signal_kill_pending()) {
+            return -EINTR;
         }
         if (obj->madv != I915_MADV_WILLNEED) {
             return -EFAULT; /* made purgeable, or purged, while it slept */

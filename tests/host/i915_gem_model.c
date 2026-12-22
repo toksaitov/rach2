@@ -9,6 +9,7 @@
  * kstring.c and kctypes.c in their host-deps.
  */
 
+#include "mm/swap.h"
 #include "drm/drm_gem.c"
 #include "drm/drm_prime.c"
 #include "dmabuf/fence.c"
@@ -510,6 +511,11 @@ static int frames_live, pins_live, frames_made;
  * limit or none gives any. `reclaims` counts the reclaims run.
  */
 static int frame_limit, reclaims;
+static size_t model_min;
+static uint64_t model_pswpout;
+static uint64_t model_kswapd;
+static int model_killed;
+static uint32_t (*reclaim_progress)(void);
 static struct mem_shrinker *shrinker_list;
 
 void mem_shrinker_register(struct mem_shrinker *sk)
@@ -563,6 +569,9 @@ uint32_t mem_reclaim(void)
     for (sk = shrinker_list; sk && frame_limit - frames_live < high; sk = sk->next) {
         got += model_scan(sk, (uint32_t)(high - (frame_limit - frames_live)), 1);
     }
+    if (reclaim_progress) {
+        got += reclaim_progress();
+    }
     return got;
 }
 
@@ -575,10 +584,30 @@ size_t frame_free_count(void)
     return frames_live < frame_limit ? (size_t)(frame_limit - frames_live) : 0;
 }
 
-/** None: the limit itself is the floor. */
+/** The floor a row sets, zero by default. */
 size_t mem_wmark_min(void)
 {
-    return 0;
+    return model_min;
+}
+
+/** The completed swap writes a row supplies. */
+void swap_counts(struct swap_counts *c)
+{
+    k_memset(c, 0, sizeof(*c));
+    c->pswpout = model_pswpout;
+}
+
+/** The background reclaim a row supplies. */
+void mem_pressure_counts(struct mem_pressure_counts *c)
+{
+    k_memset(c, 0, sizeof(*c));
+    c->reclaimed_kswapd = model_kswapd;
+}
+
+/** The fatal signal a row may post. */
+int signal_kill_pending(void)
+{
+    return model_killed;
 }
 
 /** The page `page` of `sh`, given or 0. */
