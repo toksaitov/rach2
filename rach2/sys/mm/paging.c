@@ -616,12 +616,13 @@ static int install_new(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flag
  * private file's page has the same window, here as on Linux
  * (mm/rmap.c:2085 of 6.18.67). `*flushed` is the count of takes a flush has
  * answered, the space's `late_flushed` at first and then the count this has
- * asked for. */
+ * asked for: the last take of zeros is due when it lies after that count and
+ * not after `late`, by differences, since the counts wrap. */
 static int fill_due(const struct mm *mm, uint32_t *flushed)
 {
     uint32_t late = mm->late;
 
-    if (late_batches == 0 || late == *flushed || (int32_t)(mm->late_empty - *flushed) <= 0) {
+    if (late_batches == 0 || mm->late_empty - *flushed - 1u >= late - *flushed) {
         return 0;
     }
     *flushed = late;
