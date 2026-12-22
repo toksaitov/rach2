@@ -338,3 +338,34 @@ The server tries the GPU's encoder again after 1 s, and twice as long after each
 * `page refusals` stayed at 0. The boot's fifth kill, at 12:54:14, is the `docker` workload's, which puts 200 MB under a limit of 64 MiB and requires it.
 
 The run's records are in /var/tmp/6628-v/last-20261222 on the testing host, without the run's password and rdpd's credentials.
+
+## Case 1 on the final kernel
+
+On 22 December from 14:42 the LENOVO ran 77340076c636 (kernel 5322eaeb9721), the milestone's branch with task 6793's change of the i915 lock, on the system `hvzy0x0d`.
+
+**The release's checks of the system.** `nixcheck.sh running`, the 22 programs and five units, and the workloads `packages`, `docker`, `fuse` and `apps` passed. `desktop` did not run, since the release takes one more kernel.
+
+**A sign-in window that asks for nothing.** Case 1 began at 15:01 and stopped itself at 653 s, since a window `Sign in to Steam` was there. Steam alone in the same view, with its windows' titles read once a second, showed that window from 125 s to less than 130 s after its start and then its main window, offline. The case looks once in 30 s, so it met those seconds by chance. 19cdd2d41 has it stop only once five looks in a row have found such a window.
+
+**Case 1.** It ran again from 15:19:49 to its end, with 4 GiB in the tmpfs. The script printed FAIL for a kill, `24801 (bash)`, that the `docker` workload makes on purpose and that came 286 s before the case began: the case read the kernel's log from the boot's first begin marker, which was the stopped run's. Read from its own marker, the log has no kill, and the kernel's count did not move over the case. Everything else in the verdict was in bounds.
+
+| Part | SSH logins, failed | Median | Longest | Over 1, 2, 3 s |
+|---|---|---|---|---|
+| before the filler | 458, 0 | 0.71 s | 1.89 s | 94, 0, 0 |
+| from the filler on | 476, 0 | 1.17 s | 2.18 s | 353, 6, 0 |
+
+* The six logins over 2 s began between 15:38:36 and 15:39:35, three to four minutes after the filler came.
+* Of 1678 gaps between new pictures on a clock that draws one a second, the median was 1.08 s, 35 were over 1.5 s, 4 over 2 s and the longest was 2.33 s. None of the 31 connections was dropped.
+* Ping's longest gap was 0.90 s. The testing host did not stand still.
+* The four programs lived to the end, swap in use was at most 8236300 kB, MemAvailable at least 869352 kB, the tmpfs read back with 0 bad pages, `page refusals` stayed at 0, and none of the real home's 272,450 files was newer than the start.
+
+**The encoder's fall and return.** The GPU's encoder failed for 12 s in each of two connections, with Steam's client running beside the first.
+
+| | First | Second |
+|---|---|---|
+| software coded the next picture after | 1.16 s | 0.09 s |
+| the GPU coded again after the failures ended | 5.3 s | 4.3 s |
+
+`pixels.py` called 2 of 85 pictures wrong. In each, one line of pixels just outside the moving window's last place, in the window that stands still, had nearly the right brightness and a wrong colour; the moving window had not covered it in that step or the ones beside it, and the next picture was right. A lost or late page would change the brightness too, so this is the video's coding of colour at the edge of what changed.
+
+The records are in `build/runs/case1-final` and `case1-final2` of the clone that ran them, on the testing host.
