@@ -24,7 +24,7 @@
  *   full on the way, and the region reads back whole.
  * * write errors: with every write of the area failing, a child fills
  *   memory until it is killed; the writes failed and the region reads back
- *   whole, its pages kept in memory. Then with every 100th write failing,
+ *   whole, its pages kept in memory. Then with every 300th write failing,
  *   and then with none, children push the region to swap, and it reads back
  *   whole each time.
  * * read errors: a region is pushed to swap, and a child whose reads fail
@@ -476,9 +476,11 @@ static void row_full(void)
     region_drop(&r);
 }
 
-/** Writes that fail: every one, then every 100th, then none; the region
+/** Writes that fail: every one, then every 300th, then none; the region
  * reads back whole after each. The lag device moves a page a request,
- * and the writer retries the pages whose requests failed. */
+ * and the writer may retry a whole run of up to 256 pages when one fails.
+ * The period is longer than a run, and the fill asks for 512 pages, so
+ * at least one write fails and some runs can finish. */
 static void row_write_errors(void)
 {
     long mem = field("/proc/meminfo", "MemTotal") / 1024,
@@ -512,15 +514,15 @@ static void row_write_errors(void)
     }
     region_check(&r, "write errors: the region while every write fails");
 
-    say("write errors: every 100th write fails while a filler pushes the region out");
+    say("write errors: every 300th write fails while a filler pushes the region out");
     failed0 = lag("writes_failed");
-    lag_must("fail_writes 100");
-    push((long)r.pages, "write errors: every 100th");
-    progress("write errors: every 100th write failing");
+    lag_must("fail_writes 300");
+    push(2 * (long)r.pages, "write errors: every 300th");
+    progress("write errors: every 300th write failing");
     if (lag("writes_failed") <= failed0) {
-        miss("write errors: no 100th write failed");
+        miss("write errors: no 300th write failed");
     }
-    region_check(&r, "write errors: the region while every 100th write fails");
+    region_check(&r, "write errors: the region while every 300th write fails");
 
     say("write errors: no write fails while a filler pushes the region out");
     lag_must("fail_writes 0");
