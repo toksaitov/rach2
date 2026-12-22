@@ -3277,14 +3277,33 @@ struct cow_copy {
     int result; /* 0 queued, 1 installed and flushed, -1 retry */
 };
 
-/** Install a prepared copy under the page-table lock and update its reverse
- * map and resident count. The caller must flush the old translation before
- * dropping the old mapping's reference or releasing the lock. */
+/**
+ * Map a prepared copy under the page-table lock, read-only and
+ * copy-on-write still, and update its reverse map and resident count. The
+ * caller flushes the old translation next, then lets the page be stored to
+ * (`cow_allow`), and only then lets the lock go and drops the old mapping's
+ * reference. Were the copy writable before the flush, a thread that has no
+ * translation of the page could store to it with no fault, while another
+ * went on reading the page it replaced after it was told of the store.
+ * Linux's wp_page_copy clears the entry and flushes it before it sets the
+ * new one for the same reason; here the page stays present, as code under
+ * the big lock that found it so expects (`vm_resident`), and until the
+ * flush no store of the process reaches either page.
+ */
 static void cow_install(page_dir_t *dir, struct cow_copy *c)
 {
-    *c->entry = (pte_t)c->new_phys | PTE_P | PTE_W | PTE_U | (c->old & (PTE_NOEXEC | PTE_PKEY));
+    *c->entry = (pte_t)c->new_phys | PTE_P | PTE_U | PTE_COW | (c->old & (PTE_NOEXEC | PTE_PKEY));
     rmap_entry(dir, c->addr, c->old, *c->entry, RMAP_ANON);
     rss_change(dir, c->kind, pte_resident(c->old), rss_kind(c->region, c->new_phys));
+}
+
+/** Let the copy that `cow_install` mapped be stored to, once no processor
+ * has a translation of the page it replaced, under the same hold of the
+ * page-table lock. A processor that has read the copy meanwhile faults at
+ * its store and finds the page writable, so nothing is flushed. */
+static void cow_allow(const struct cow_copy *c)
+{
+    *c->entry = (*c->entry & ~(pte_t)PTE_COW) | PTE_W;
 }
 
 static int cow_copy_batch(struct mm *mm, struct cow_copy *copy);
@@ -3447,6 +3466,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
         } else {
             cow_install(dir, &copy);
             paging_flush_dir(dir, addr);
+            cow_allow(&copy);
         }
         if (rc > 0 && !new_phys && pte_resident(pte)) {
             rss_change(dir, kind, pte_resident(pte), rss_kind(r, old_phys));
@@ -5648,7 +5668,8 @@ static void batch_flush(struct flush_batch *b)
  * of processors. No one waits for ptl with cow_lock held.
  *
  * All changed entries, reverse maps and counts stay under ptl until one
- * flush covers them. A processor may retain an old translation until that
+ * flush covers them, and no copy may be stored to before it (`cow_allow`).
+ * A processor may retain an old translation until that
  * flush, so each caller retains the replaced mapping's reference until
  * it reads its result under ptl. Readers under ptl see each change after
  * invalidation; readers without ptl have the same entry and TLB rules as
@@ -5658,7 +5679,7 @@ static void batch_flush(struct flush_batch *b)
 static int cow_copy_batch(struct mm *mm, struct cow_copy *copy)
 {
     uint32_t irq = kirq_save(), lock;
-    struct cow_copy *c;
+    struct cow_copy *c, *first;
     struct flush_batch b;
 
     copy->result = 0;
@@ -5670,11 +5691,11 @@ static int cow_copy_batch(struct mm *mm, struct cow_copy *copy)
     lock = mm_ptl_lock(mm);
     if (!copy->result) {
         spin_lock(&mm->cow_lock);
-        c = mm->cow_pending;
+        first = mm->cow_pending;
         mm->cow_pending = NULL;
         spin_unlock(&mm->cow_lock);
         batch_start(&b, mm->dir);
-        for (; c; c = c->next) {
+        for (c = first; c; c = c->next) {
             c->result = -1;
             if (mm->notify) {
                 continue;
@@ -5690,6 +5711,11 @@ static int cow_copy_batch(struct mm *mm, struct cow_copy *copy)
             c->result = 1;
         }
         batch_flush(&b);
+        for (c = first; c; c = c->next) {
+            if (c->result > 0) {
+                cow_allow(c);
+            }
+        }
     }
     mm_ptl_unlock(mm, lock);
     kirq_restore(irq);
