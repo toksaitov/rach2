@@ -6,12 +6,17 @@
  * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/commit_none.c tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/shmem_swap_none.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  *
  * The test includes both sources whole, with a pool of host pages for the
  * frames. A frame comes filled with 0xA5, as a real one comes with what its
  * last user left, so a page that reads as zeros was zeroed by the code under
  * test. The rows run in order on one mount, each on the names the earlier
  * rows left, and every frame must be back in the pool after the unmount.
+ *
+ * A table with a guard, as a disk file's is, lends its pages to a fault that
+ * holds no lock of the file. The rows look in it as such a fault does, in the
+ * middle of a truncation and at each free of an array of the table.
  */
 
 #include "fs/tmpfs.c"
@@ -115,9 +120,15 @@ void *kzalloc(size_t n)
     return heap_refuses() ? NULL : calloc(1, n);
 }
 
-/** Free what `kmalloc` or `kzalloc` gave. */
+/* What a row runs before each free of the heap. */
+static void (*at_free)(const void *p);
+
+/** Free what `kmalloc` or `kzalloc` gave, after the row's check. */
 void kfree(void *p)
 {
+    if (at_free) {
+        at_free(p);
+    }
     free(p);
 }
 
@@ -256,6 +267,9 @@ static int cuts;
 static uint32_t cut_first;
 static uintptr_t mapped[4];
 
+/* What a row runs in the middle of a truncation, before pages are unmapped. */
+static void (*at_cut)(void);
+
 /** The mapping side's part, which a truncation of mapped memory calls before
  *  it frees the pages: count the cut, record `first`, and let go every page
  *  of `mapped` from `first` on, as the regions' page tables would. */
@@ -264,6 +278,9 @@ void filemap_shmem_cut(struct shmem *sh, uint32_t first)
     int i;
 
     (void)sh;
+    if (at_cut) {
+        at_cut();
+    }
     cuts++;
     cut_first = first;
     for (i = 0; i < 4; i++) {
@@ -1180,6 +1197,106 @@ static void give_way_per_leaf(void)
     CHECK(tmpfs_unlink(&mnt, NULL, "dst") == 0);
 }
 
+/* The table of `lending`, with its guard, and the pages a look in the middle
+ * of its truncation and its growth found. */
+static struct shmem lent_sh;
+static struct shmem_guard lent_guard;
+static uint32_t found_in_cut, frees_seen;
+
+/** Look for pages 0 to 3 of `lent_sh`, wanting page `need`: a bit for each
+ * page lent, whose reference is given back. */
+static uint32_t look_lent(uint32_t need)
+{
+    uintptr_t phys[4];
+    uint32_t i, got = 0, lent = shmem_lend(&lent_sh, 0, 4, need, phys);
+
+    for (i = 0; i < 4; i++) {
+        if (phys[i]) {
+            CHECK(refs[frame_index(phys[i])] >= 2);
+            free_frame(phys[i]);
+            got |= 1u << i;
+            lent--;
+        }
+    }
+    CHECK(lent == 0 && !lent_guard.lock.locked);
+    return got;
+}
+
+/** A fault's look in the middle of a truncation. */
+static void look_in_cut(void)
+{
+    found_in_cut = look_lent(0);
+    CHECK(look_lent(2) == 0 && look_lent(3) == 0);
+}
+
+/** A free of the table's arrays: no look can reach what goes, and none waits
+ * for the lock meanwhile. */
+static void look_at_free(const void *p)
+{
+    uint32_t i;
+
+    if (!p) {
+        return;
+    }
+    frees_seen++;
+    CHECK(!lent_guard.lock.locked && p != (const void *)lent_sh.leaves);
+    for (i = 0; i < lent_sh.nleaves && i * SHMEM_LEAF < lent_guard.cut; i++) {
+        CHECK(p != (const void *)lent_sh.leaves[i]);
+    }
+}
+
+/**
+ * A table's pages lent without the file's lock (`shmem_lend`). Of four pages
+ * a file has three, 0, 2 and 3. A look that wants one of them gets all three,
+ * and one that wants page 1 none. A truncation to two pages hides 2 and 3
+ * before it unmaps them, while 0 is still found, and hides nothing after it. A
+ * page of a further leaf makes a larger directory, and the old one is freed
+ * out of the lock and out of reach. Reclaim's take leaves the others. A table
+ * with no guard lends nothing.
+ */
+static void lending(void)
+{
+    int frames = frames_in_use();
+    uintptr_t phys[4];
+    uint32_t i;
+
+    lent_guard.cut = SHMEM_NO_CUT;
+    lent_sh.guard = &lent_guard;
+    lent_sh.maps = 1;
+    for (i = 0; i < 4; i++) {
+        phys[i] = i == 1 ? 0 : shmem_adopt(&lent_sh, i, alloc_user_frame());
+        if (phys[i]) {
+            free_frame(phys[i]); /* the reference for a mapping */
+        }
+    }
+    CHECK(look_lent(0) == 0xdu && look_lent(2) == 0xdu && look_lent(1) == 0);
+
+    at_free = look_at_free;
+    phys[1] = shmem_adopt(&lent_sh, 6u * SHMEM_LEAF, alloc_user_frame());
+    free_frame(phys[1]);
+    CHECK(frees_seen == 1 && look_lent(0) == 0xdu);
+
+    lent_sh.size = 4u * PAGE_SIZE;
+    at_cut = look_in_cut;
+    CHECK(shmem_truncate(&lent_sh, 2u * PAGE_SIZE) == 0);
+    at_cut = NULL;
+    CHECK(found_in_cut == 1u && lent_guard.cut == SHMEM_NO_CUT && frees_seen == 2);
+    CHECK(look_lent(0) == 1u && look_lent(2) == 0);
+
+    phys[2] = shmem_adopt(&lent_sh, 2, alloc_user_frame());
+    free_frame(phys[2]);
+    CHECK(look_lent(2) == 5u);
+    CHECK(shmem_take(&lent_sh, 0, phys[0]) && look_lent(2) == 4u && look_lent(0) == 0);
+    free_frame(phys[0]);
+    at_free = NULL;
+
+    lent_sh.guard = NULL;
+    CHECK(shmem_lend(&lent_sh, 2, 1, 0, phys) == 0 && phys[0] == 0);
+    lent_sh.maps = 0;
+    shmem_free(&lent_sh);
+    CHECK(frames_in_use() == frames);
+}
+
 /** Put `n` when it is not NULL, and say whether it was `want`. */
 static int put_is(void *n, void *want)
 {
@@ -1433,6 +1550,7 @@ int main(void)
     allocation();
     unreadable_tail();
     give_way_per_leaf();
+    lending();
     rename_exchange();
     rename_whiteout();
     unnamed_links();

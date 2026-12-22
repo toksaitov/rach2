@@ -110,6 +110,21 @@ __attribute__((weak)) uint32_t paging_frame_refs(uintptr_t phys)
     return 1;
 }
 
+/** No page is found without its file's lock. */
+__attribute__((weak)) uint32_t shmem_lend(struct shmem *sh, uint32_t first, uint32_t count,
+                                          uint32_t need, uintptr_t *phys)
+{
+    uint32_t i;
+
+    (void)sh;
+    (void)first;
+    (void)need;
+    for (i = 0; i < count; i++) {
+        phys[i] = 0;
+    }
+    return 0;
+}
+
 /** No page leaves a table. */
 __attribute__((weak)) int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {

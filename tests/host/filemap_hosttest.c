@@ -28,7 +28,8 @@
  * A mapping of a file of a type that reads without the big lock lets its
  * faults run without it, and one of another type, or of a file in memory,
  * does not. A fault without the big lock finds a disk file's page in memory
- * under the file's lock alone, and reads a page that is not there under the
+ * without the file's lock, but not one past the file's end, which a
+ * truncation has yet to take out; it reads a page that is not there under the
  * file's lock, then adds it to the file's pages under the big lock as well,
  * which it gives back. A hit in the page cache supplies the page without
  * reading the file or storing the cached bytes again. A delayed write mark
@@ -61,7 +62,9 @@
  * Reclaim takes a page out of the file's pages only when nothing but them
  * and the file cache holds its frame once every entry is gone. A page that a
  * fault found and has yet to map stays, so that a write of the file reaches
- * the mapping the fault then makes.
+ * the mapping the fault then makes. The references are counted, the cache is
+ * asked and the page goes in one hold of the lock under which a fault without
+ * the file's lock finds a page.
  *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
  * lives: it takes write access from the shared mapping's entry, and not a
@@ -287,10 +290,18 @@ int rmap_unmap_as(uintptr_t phys,
     return RMAP_UNMAPPED;
 }
 
+/** Whether the guard's lock of the file that reclaim's region maps is held,
+ * which keeps a fault without the file's lock from the page. */
+static int guard_held(void)
+{
+    return ((struct filemap *)reclaim_region.file)->ds->guard.lock.locked != 0;
+}
+
 /** The references of the model frame. */
 uint32_t paging_frame_refs(uintptr_t phys)
 {
     (void)phys;
+    check(guard_held(), "reclaim counts the references under the guard's lock");
     return reclaim_refs;
 }
 
@@ -308,6 +319,7 @@ int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, u
     (void)ino;
     (void)pgoff;
     (void)phys;
+    check(guard_held(), "and asks the file cache in the same hold");
     return reclaim_cached;
 }
 
@@ -316,7 +328,8 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     (void)sh;
     (void)pgoff;
-    check(file_locked > 0, "a page leaves the file's pages under the file's lock");
+    check(file_locked > 0 && guard_held(),
+          "a page leaves the file's pages under the file's lock, in the hold that counted it");
     if (model_page != phys) {
         return 0;
     }
@@ -365,6 +378,26 @@ uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
     lookups++;
     lookups_locked += file_locked > 0;
     return model_page;
+}
+
+/* The looks without the file's lock, and those that lent the frame. */
+static int lends, lends_found;
+
+/** Lend the model page for each page asked for, from a table with a guard. */
+uint32_t shmem_lend(struct shmem *sh, uint32_t first, uint32_t count, uint32_t need,
+                    uintptr_t *phys)
+{
+    uint32_t i;
+
+    (void)first;
+    check(need < count && file_locked == 0, "a look without the file's lock wants one page");
+    lends++;
+    for (i = 0; i < count; i++) {
+        phys[i] = sh->guard ? model_page : 0;
+        refs += phys[i] != 0;
+    }
+    lends_found += phys[need] != 0;
+    return phys[need] ? count : 0;
 }
 
 /** Whether the page's leaf exists: `model_leaf`. */
@@ -575,10 +608,11 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
     return -EFAULT;
 }
 
-/** Not reached. */
+/** Count a reference given back. */
 void free_frame(uintptr_t phys)
 {
     (void)phys;
+    refs--;
 }
 
 /* The handle a record's writer is opened with (`vfs_open_node`), the
@@ -1266,6 +1300,40 @@ static void late_mark_rows(struct vm_file *f)
     model_page = 0;
 }
 
+/** The model page as `f`, a mapping of two pages, finds it in memory without
+ * the file's lock, one page at a time and with its neighbour; and past the
+ * end, once the file is shorter and before the truncation reaches the table. */
+static void lend_rows(struct vm_file *f)
+{
+    struct dshare *ds = ((struct filemap *)f)->ds;
+    uintptr_t phys[2];
+
+    model_page = MODEL_FRAME;
+    model_size = 2 * PAGE_SIZE;
+    ds->misses = 5;
+    refs = lookups = lends = lends_found = 0;
+    check(f->around(f, 0, 2, 1, phys) == 2 && phys[0] == MODEL_FRAME && phys[1] == MODEL_FRAME &&
+              refs == 2,
+          "a fault finds its page and the one beside it, with a reference of each");
+    check(lookups == 0 && file_locked == 0 && ds->misses == 3,
+          "without the file's lock, and counts both as found");
+    model_size = PAGE_SIZE;
+    refs = 0;
+    check(f->around(f, 0, 2, 0, phys) == 1 && phys[0] == MODEL_FRAME && phys[1] == 0 && refs == 1,
+          "of two pages in memory one past the file's new end is let go");
+    refs = lookups = 0;
+    check(f->around(f, 0, 2, 1, phys) == 2 && refs == 2 && lookups == 2,
+          "and when that page is the fault's, both are, and it looks under the file's lock");
+    refs = lookups = 0;
+    check(f->share(f, 1, phys) == -ENXIO && refs == 0 && lookups == 0 && file_locked == 0,
+          "and a fault on it is past the end, though the table still has it");
+    model_size = 2 * PAGE_SIZE;
+    refs = lookups = lends = 0;
+    check(f->around(f, 0, 2, 2, phys) == 2 && lends == 0 && lookups == 2,
+          "after a read the pages around are looked up under the file's lock");
+    model_page = 0;
+}
+
 /** The faults of `unlocked_rows` through `f`, a private mapping, and
  * `shared`, a shared one, of a file whose reads run without the big lock. */
 static void fault_rows(struct vm_file *f, struct vm_file *shared)
@@ -1289,12 +1357,13 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
           "and adds it to a leaf that exists under the file's lock alone");
     model_leaf = 0;
     bkl_host_takes = 0;
-    lookups = 0;
-    lookups_locked = 0;
+    lookups = lends_found = 0;
+    refs = 0;
     check(shared->share(shared, 1, &phys) == 0 && phys == MODEL_FRAME && refs == 1 && reads == 2,
           "a page in memory is lent with a reference and no read");
-    check(lookups == 1 && lookups_locked == 1 && bkl_host_takes == 0 && file_locked == 0,
-          "under the file's lock alone");
+    check(lends_found == 1 && lookups == 0 && bkl_host_takes == 0 && file_locked == 0,
+          "without the file's lock or the big lock");
+    lend_rows(shared);
     cached_fault_row(f);
     late_mark_rows(shared);
     bkl_host_free = 0;
@@ -1309,9 +1378,8 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
  * when its leaf must be made, since readers under the big lock alone walk
  * the table's arrays, and under the file's lock alone when the leaf exists,
  * as Linux's __filemap_add_folio takes only the mapping's own lock
- * (mm/filemap.c:842-950); a page in memory is lent under the file's lock
- * alone, as Linux's filemap_fault finds and locks a folio with no global
- * lock (mm/filemap.c:3326-3370).
+ * (mm/filemap.c:842-950); a page in memory is lent without either lock, as
+ * Linux's filemap_map_pages finds a folio (mm/filemap.c:3634-3719).
  */
 static void unlocked_rows(void)
 {
