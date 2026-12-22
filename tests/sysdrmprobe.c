@@ -655,14 +655,16 @@ static void find_node(const char *name, void *arg)
 /** Find the PCI device of /sys/dev/char's `dir` by its identity, as libdrm
  * does: the slot in its uevent, its IDs in its files. The device is
  * `dir`/device, or for a card on a virtio device its parent, `dir`/device/..,
- * which libdrm's drmParseSubsystemType reads and whose name its
- * get_real_pci_path takes by cutting the virtio device's from the link. */
+ * which libdrm's drmParseSubsystemType reads, and which is the directory of
+ * the slot: its link is relative and names no slot, so libdrm's
+ * get_real_pci_path resolves it before it cuts the virtio device's name. */
 static void card_pci(const char *dir, const char *node, int virtio)
 {
+    unsigned long long up[KSTAT_SIZE / 8 + 1], pci[KSTAT_SIZE / 8 + 1];
     struct pci_ident id;
-    char dev[160], path[176], text[512];
+    char dev[160], path[176], text[512], name[32];
     const char *slot;
-    char *cut;
+    unsigned n;
 
     join(dev, sizeof(dev), dir, virtio ? "/device/.." : "/device", 0);
     dev_file(dev, "uevent", text, sizeof(text));
@@ -679,11 +681,19 @@ static void card_pci(const char *dir, const char *node, int virtio)
         fail2("no device link of ", node);
     }
     if (virtio) {
-        cut = (char *)base_name(path);
-        if (!starts(cut, "virtio") || cut == path) {
+        if (!starts(base_name(path), "virtio")) {
             fail2("the device link does not lead to a virtio device: ", node);
         }
-        cut[-1] = '\0';
+        for (n = 0; slot[n] && slot[n] != '\n' && n < sizeof(name) - 1; n++) {
+            name[n] = slot[n];
+        }
+        name[n] = '\0';
+        join(path, sizeof(path), "/sys/bus/pci/devices/", name, 0);
+        if (syscall2(SYS_STAT, (long)dev, (long)up) != 0 ||
+            syscall2(SYS_STAT, (long)path, (long)pci) != 0 || !same_file(up, pci)) {
+            fail2("the virtio device's parent is not the slot of ", node);
+        }
+        return;
     }
     if (!value_is(slot, base_name(path))) {
         fail2("the device link does not lead to the slot of ", node);
@@ -767,7 +777,7 @@ static void card_virtio(const char *dir, const char *node)
     device[6] = vendor[6] = '\0';
     join(head, sizeof(head), "virtio:d0000", device + 2, "v0000");
     join(alias, sizeof(alias), head, vendor + 2, "\n");
-    for (c = alias; *c; c++) {
+    for (c = alias + sizeof("virtio:d") - 1; *c; c++) {
         if (*c >= 'a' && *c <= 'f') {
             *c = (char)(*c - 'a' + 'A');
         }
