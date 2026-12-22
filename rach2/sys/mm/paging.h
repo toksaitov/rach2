@@ -234,8 +234,11 @@ struct vm_spaces;
  * of a shared region keeps its rights in both, so that a store is seen by
  * both. A region marked VM_PROT_DONTFORK is passed over, since the child
  * does not get it (`vm_copy`). VM_PROT_WIPEONFORK regions are passed over
- * too, so the child faults in zero pages of its own. Returns 0, or -1 when
- * a page table of the child cannot be had.
+ * too, so the child faults in zero pages of its own, and so are the regions
+ * of files with no page of the process's own, whose pages the child faults
+ * in from the file. The caller has called `mm_note_anon` for the whole
+ * space, and holds its regions' lock to write and the big lock. Returns 0,
+ * or -1 when a page table of the child cannot be had.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child);
 
@@ -823,12 +826,14 @@ uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t va);
 int paging_user_page(page_dir_t *dir, uintptr_t va);
 
 /* Counts of resident RAM pages in a user range; device and zero pages are
- * excluded. Anonymous ownership is independent of the dirty bit. */
+ * excluded. Anonymous ownership is independent of the dirty bit. `swapped`
+ * counts the entries that name a swap slot, which are not in `frames`. */
 struct paging_frame_counts {
     unsigned long frames;
     unsigned long dirty;
     unsigned long pinned;
     unsigned long anon;
+    unsigned long swapped;
 };
 
 /** Count the pages paging_user_page calls PAGING_PAGE_FRAME in [start, end)

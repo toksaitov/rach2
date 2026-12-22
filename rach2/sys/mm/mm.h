@@ -423,11 +423,14 @@ struct process;
  * Give an anonymous identity (`anon` in vm.h, `vm_anon_prepare`) to each
  * private region that meets [start, end) or borders it and has pages of its
  * own: of anonymous memory, a page written anywhere in it; of a file, a
- * private copy of a page (a frame `frame_make_anon` marked). A call that
+ * private copy of a page (a frame `frame_make_anon` marked); of either, a
+ * page in swap, which was written. A call that
  * splits, merges, moves or copies a region, drops pages of the range or
  * takes write from it calls it first, so that `vm_merge` can refuse two
- * regions with pages of their own, and so does the truncation of a file
- * before it unmaps the private copies (`paging_zap_where`). A call that adds
+ * regions with pages of their own and a fork tell the regions of files
+ * whose pages the child must be given (`paging_fork_copy`), and so does the
+ * truncation of a file before it unmaps the private copies
+ * (`paging_zap_where`). A call that adds
  * a region passes the range the region will take, so that its neighbours
  * are marked. Linux gives a region its anon_vma at its first private page
  * and keeps it after the page goes, and a split gives both parts the one it
