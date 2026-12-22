@@ -951,7 +951,7 @@
     },
     {
       "case_id": "machine.gnu.losetup",
-      "behavior": "`losetup -f --show` gives /dev/loopN and `-a` lists the image; mkfs.ext2 on the device; blockdev gives ro 0, readahead 256, block size 4096, sector 512; `losetup -d`; `mount -o loop` mounts it as ext2 and the unmount frees the device.",
+      "behavior": "`losetup -f --show` gives /dev/loopN and `-a` lists the image; mkfs.ext2 on the device; blockdev gives ro 0, readahead 256, block size 4096, sector 512; `losetup -d`; `mount -o loop` mounts it as ext2; after unmount the device stays attached while its node is open, and goes once the descriptor is closed and udev has settled.",
       "units": ["gnu_rows.sh row_losetup"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],

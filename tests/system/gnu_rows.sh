@@ -504,7 +504,8 @@ row_loopctl() {
 # util-linux's losetup attaches an image to the first free loop device and lists
 # it, mkfs makes a file system on the device, blockdev reads what the device
 # says of itself, and mount -o loop mounts the image by itself, learning its
-# type from the device, and gives the device back at the unmount.
+# type from the device. Unmount leaves an open loop device attached until
+# its last close. Settle udev, which opens the device to probe it.
 row_losetup() {
     local dev
     truncate -s 4M "$WORK/lo.img"
@@ -515,10 +516,20 @@ row_losetup() {
     same "blockdev" "$(blockdev --getro --getra --getbsz --getss "$dev" 2>&1 | tr '\n' ' ')" \
         "0 256 4096 512 "
     runs "losetup -d" losetup -d "$dev"
+    runs "udev after detach" udevadm settle --timeout=infinity
     mkdir -p "$WORK/mnt"
     runs "mount -o loop" mount -o loop "$WORK/lo.img" "$WORK/mnt"
     same "the mount's type" "$(findmnt -no FSTYPE "$WORK/mnt")" "ext2"
-    runs "umount" umount "$WORK/mnt"
+    dev=$(findmnt -no SOURCE "$WORK/mnt")
+    if exec 9<"$dev"; then
+        runs "umount" umount "$WORK/mnt"
+        has "the device until its last close" "$(losetup -a 2>&1)" "$WORK/lo.img"
+        exec 9<&-
+    else
+        fail "open mounted loop device: $dev"
+        runs "umount" umount "$WORK/mnt"
+    fi
+    runs "udev after last close" udevadm settle --timeout=infinity
     same "the device given back" "$(losetup -a 2>&1)" ""
 }
 
