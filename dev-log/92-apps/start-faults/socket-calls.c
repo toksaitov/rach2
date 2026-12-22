@@ -17,13 +17,14 @@
 static atomic_int stop;
 static atomic_int ready;
 
+/** Report a failed operation and end the measurement. */
 static void fail(const char *what)
 {
     perror(what);
     exit(1);
 }
 
-/* Keep three other processors making calls on independent sockets. */
+/** Keep one other processor making calls on an independent socket. */
 static void *other(void *unused)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -44,16 +45,19 @@ static void *other(void *unused)
     return NULL;
 }
 
+/** Convert a monotonic time to seconds. */
 static double seconds(struct timespec t)
 {
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
+/** Convert a CPU time to seconds. */
 static double cpu(struct timeval t)
 {
     return t.tv_sec + t.tv_usec / 1e6;
 }
 
+/** Measure one loop of ready polls, empty receives or both. */
 int main(int argc, char **argv)
 {
     struct sockaddr_in addr = {0};
