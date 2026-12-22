@@ -438,5 +438,5 @@ Two guests with the stall load, their disks held to the two rates, were stopped 
 | 50%, `rach2.noncq` | fix-up | 6,057 | 10, 11 | 11.8 | 43% | 0 | 0 s | 16 |
 
 * No run ended a worker. With `rach2.noncq` the pressure was missing at every reading; with queued commands the stall was only beginning when the 120 s ended.
-* At 45% the two kernels do the same, and the word alone moves the touches from some 10,800 to 17,600 a second. At 50% the fix-up's one run fell to a median of 3,100 touches a second from 57 s on, which nothing here explains.
+* At 45% the two kernels do the same, and the word alone moves the touches from some 10,800 to 17,600 a second. At 50% the fix-up's one run fell from 16,000 touches a second at first to a median of 4,220 from 57 s on, which nothing here explains.
 * Each row is one run. The three runs of each that were planned, and those at 6%, were not made: the LENOVO's control had answered, and the testing host's WSL restarted at 04:52.
