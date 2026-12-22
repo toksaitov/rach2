@@ -26,6 +26,8 @@ IGT's absent sw_sync device, the cursor, extended-mode and feature
 discovery tests that found no second connected output, and kms_hdmi_inject's
 inject-audio, which found no ELD on a boot that kept the HDA driver out, use
 the same rule.
+A pass that a fault Linux shares can turn into a warning in the kernel's log
+accepts `pass-or-dmesg-warn`, with a comment naming the fault.
 A requirement the owner defers uses `xfail`
 with a comment naming the deferral; a missing parent test still fails.
 
@@ -44,6 +46,15 @@ import os
 
 REF = "tests/graphics/ref/lenovo"
 CAP = 600
+
+
+# IGT rows that Linux passed in its one run and that a fault it shares can
+# make warn, with the reason.
+WARNS = {
+    "igt@kms_scaling_modes@scaling-mode-full@pipe-b-edp-1":
+        "the FIFO underruns as the panel fitter is turned on, as in Linux's nine other"
+        " such rows, in all 40 runs of a count on the Lenovo (#6816)",
+}
 
 
 def igt():
@@ -103,6 +114,8 @@ def igt_row(name, test):
         for prefix, reason in deferred.items():
             if name == prefix or name.startswith(prefix + "@"):
                 return "# deferred: %s\n%s xfail" % (reason, name)
+    if test["result"] == "pass" and name in WARNS:
+        return "# warns: %s\n%s pass-or-dmesg-warn" % (WARNS[name], name)
     result = "skip-or-pass" if igt_setup_skip(name, test) else test["result"]
     return "%s %s" % (name, result)
 
