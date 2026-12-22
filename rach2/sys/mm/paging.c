@@ -3325,7 +3325,15 @@ static int huge_reuse(struct mm *mm, uintptr_t addr)
  * otherwise. The copy is made first, with no lock but the
  * regions' and with a reference on the shared frame (`cow_source_get`),
  * and the entry is read again under the page-table lock and replaced only
- * while it is the one copied (`page_change_begin`). The
+ * while it is the one copied (`page_change_begin`). The copy is mapped
+ * read-only until every processor has dropped the page it replaces, and may
+ * be stored to only then, under the same hold of the lock: were it writable
+ * before the flush, a thread with no translation of the page could store to
+ * it with no fault, while another went on reading the old page after it was
+ * told of the store. Linux's wp_page_copy clears the entry and flushes it
+ * before it sets the new one for the same reason; here the page stays
+ * present, so that no fault meets an empty entry and code under the big
+ * lock that found the page still finds it (`vm_resident`). The
  * caller balanced memory before it looked at the page, so nothing here
  * sleeps. Every caller found the page present. Returns 1 if it resolved
  * the page; -1 when the entry changed meanwhile and the resolution runs
@@ -3399,9 +3407,10 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
             *e = (pte & ~(pte_t)(PTE_COW | PTE_ZEROFILL)) | PTE_W;
             paging_flush_dir(dir, addr);
         } else {
-            *e = (pte_t)new_phys | PTE_P | PTE_W | PTE_U | (pte & (PTE_NOEXEC | PTE_PKEY));
+            *e = (pte_t)new_phys | PTE_P | PTE_U | PTE_COW | (pte & (PTE_NOEXEC | PTE_PKEY));
             rmap_entry(dir, addr, pte, *e, RMAP_ANON);
             paging_flush_dir(dir, addr);
+            *e = (*e & ~(pte_t)PTE_COW) | PTE_W;
         }
         if (rc > 0 && (new_phys || pte_resident(pte))) {
             rss_change(dir, kind, pte_resident(pte), rss_kind(r, new_phys ? new_phys : old_phys));
