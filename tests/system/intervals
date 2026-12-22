@@ -86,6 +86,8 @@ tests/musl/forkyieldmusl.c: the ballast rests 1 ms after each 4 MiB
 tests/musl/cowracemusl.c: a flag of another process is looked at every 100 us
 tests/musl/cowracemusl.c: the change comes at a random moment of the stores
 tests/musl/cowracemusl.c: the end comes at a random moment of the stores
+tests/musl/pagekeepmusl.c: the second ring rests 500 us after each registration
+tests/musl/pagekeepmusl.c: the other process rests 500 us after each round
 tests/system/maprace/check.c: a late page is read again every millisecond
 tests/musl/shmswapmusl.c: the slots in use are read again every 100 ms
 tests/musl/threadmusl.c: a thread's state is looked at again every 10 ms
