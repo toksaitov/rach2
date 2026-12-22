@@ -31,7 +31,7 @@ Each row is one run of 45 to 60 s. Every program started had not been read befor
 | File written with fsync among the programs | before | 238 | 0.028 | 0 |
 | File written with fsync among the programs | after | 238 | 0.021 | 0 |
 
-* Nothing else passed 0.5 s: a file with and without fsync, on `/data` and on the root, a `sync` after it, 4 and 8 GiB of memory, and memory held past its size into swap. With the core in another directory and costly flushes the longest was 0.155 s: each block that a walk reads waits behind a flush of the disk, which runs alone on it.
+* Nothing else passed 0.5 s: a file with and without fsync, on `/data` and on the root, a `sync` after it, 4 and 8 GiB of memory, and memory held past its size into swap. With the file in another directory and costly flushes the longest was 0.155 s: each block that a walk reads waits behind a flush of the disk, which runs alone on it. A run on a disk that held every flush 2 s was cut off by its time limit after one caught start, whose stack was not read; it is not counted.
 * These were runs of a minute, not the 20 minutes that the issue asks of a load that shows nothing, since one form showed the wait in its first round.
 
 ## The checks
