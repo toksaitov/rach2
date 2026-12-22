@@ -1519,8 +1519,13 @@ static void heap_note(void)
     }
 }
 
-/** Take buffers back from the buffer cache until the heap has its room
- * (KHEAP_ROOM_SHARE), when it is low. kswapd's, which may write back. */
+/** Take clean buffers back from the buffer cache until the heap has its room
+ * (KHEAP_ROOM_SHARE), when it is low. The pass looks at each buffer once at
+ * most and leaves the dirty ones to the flusher: the search for a dirty
+ * victim walks the cache from its oldest buffer for each, and beside the
+ * removal of 2 GB of files it looked a billion times and kept the writers
+ * waiting for minutes. kswapd's, since the cache is walked without the big
+ * lock. */
 static void heap_balance(void)
 {
     struct reclaim_ask ask;
@@ -1530,7 +1535,7 @@ static void heap_balance(void)
         return;
     }
     k_memset(&ask, 0, sizeof(ask));
-    ask.scan = 0xFFFFFFFFu;
+    ask.scan = bcache_resident();
     ask.can_write = 1;
     ask.written = &written;
     ask.scanned = &scanned_kswapd;
