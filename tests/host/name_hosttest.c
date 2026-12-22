@@ -20,7 +20,10 @@
  * RCU retries when `rename_lock` moved (fs/namei.c:2071, 2501); that the
  * count says a change is under way until it ends; that the capture of the
  * walk under the big lock (`vfs_name_capture`) is not refused; and that a
- * type without `hold` and `put` gets no record. The parent's holds and its
+ * type without `hold` and `put` gets no record. Others keep a record in each
+ * of more directories than the kernel has lists, and check that a rename, a
+ * replacement, an exchange, an unlink and a moved node change the records
+ * of their own entries and no other. The parent's holds and its
  * mount's references are counted by models of the VFS's calls. Every
  * change of names stands for another thread's (`walkseq_host_other`),
  * since fs/walkseq.c hides a thread's own changes from its own walks. The
@@ -186,6 +189,89 @@ static void rename_walk(void)
     CHECK(holds == 0 && opens == 0);
 }
 
+/* The directories of `list_rows`, more than name.c has lists, so that some
+ * share one. */
+#define DIRS 3000
+static char dirs[DIRS][16];
+static struct vfs_name *kept[DIRS];
+
+/** Whether the record's directory is `dir`, by the hold that asks. */
+static int in_dir(const struct vfs_name *name, const void *dir)
+{
+    struct vfs_ref at;
+
+    vfs_name_dir(name, &at);
+    vfs_desc_close(at.mnt, at.node, 0);
+    return at.node == dir;
+}
+
+/** How many records of `kept` but `a` and `b` changed: each has the entry
+ * "f" of its own directory. */
+static int others_changed(int a, int b)
+{
+    int i, n = 0;
+
+    for (i = 0; i < DIRS; i++) {
+        n += i != a && i != b && (vfs_name_deleted(kept[i]) || !in_dir(kept[i], dirs[i]));
+    }
+    return n;
+}
+
+/** Changes of names among records of many directories. */
+static void list_rows(void)
+{
+    struct vfs_name *twin, *victim;
+    struct vfs_ref parent;
+    int i;
+
+    parent.mnt = &held_mnt;
+    for (i = 0; i < DIRS; i++) {
+        parent.node = dirs[i];
+        CHECK(vfs_name_capture(&parent, "f", &kept[i]) == 0 && kept[i]);
+    }
+    parent.node = dirs[7];
+    CHECK(vfs_name_capture(&parent, "f", &twin) == 0 && twin);
+    parent.node = dirs[2000];
+    CHECK(vfs_name_capture(&parent, "g", &victim) == 0 && victim);
+
+    /* Both records of an entry move, and the entry in their way is gone. */
+    vfs_name_rename(&held_mnt, dirs[7], "f", dirs[2000], "g");
+    CHECK(in_dir(kept[7], dirs[2000]) && in_dir(twin, dirs[2000]));
+    CHECK(!vfs_name_deleted(kept[7]) && !vfs_name_deleted(twin) && vfs_name_deleted(victim));
+    CHECK(others_changed(7, 7) == 0);
+    CHECK(holds == DIRS + 2 && opens == DIRS + 2);
+    vfs_name_rename(&held_mnt, dirs[9], "f", dirs[9], "f");
+    CHECK(!vfs_name_deleted(kept[9]) && in_dir(kept[9], dirs[9]));
+
+    /* An exchange swaps the two entries' records once each, and so does one
+     * within a directory. */
+    vfs_name_exchange(&held_mnt, dirs[2000], "g", dirs[9], "f");
+    CHECK(in_dir(kept[7], dirs[9]) && in_dir(twin, dirs[9]) && in_dir(kept[9], dirs[2000]));
+    vfs_name_exchange(&held_mnt, dirs[2000], "g", dirs[2000], "f");
+    CHECK(in_dir(kept[9], dirs[2000]) && !vfs_name_deleted(kept[9]));
+    CHECK(holds == DIRS + 2 && opens == DIRS + 2);
+    vfs_name_unlink(&held_mnt, dirs[2000], "g");
+    CHECK(vfs_name_deleted(kept[2000]) && !vfs_name_deleted(kept[9]));
+    vfs_name_unlink(&held_mnt, dirs[2000], "f");
+    CHECK(vfs_name_deleted(kept[9]) && !vfs_name_deleted(kept[7]) && !vfs_name_deleted(twin));
+
+    /* A directory's node that moved takes its records along. */
+    vfs_name_repoint(&held_mnt, dirs[9], &dir_node);
+    CHECK(in_dir(kept[7], &dir_node) && in_dir(twin, &dir_node));
+    vfs_name_unlink(&held_mnt, dirs[9], "f");
+    CHECK(!vfs_name_deleted(kept[7]));
+    vfs_name_unlink(&held_mnt, &dir_node, "f");
+    CHECK(vfs_name_deleted(kept[7]) && vfs_name_deleted(twin));
+    vfs_name_put(twin);
+    vfs_name_put(victim);
+    for (i = 0; i < DIRS; i++) {
+        CHECK(i == 7 || i == 9 || i == 2000 ||
+              (!vfs_name_deleted(kept[i]) && in_dir(kept[i], dirs[i])));
+        vfs_name_put(kept[i]);
+    }
+    CHECK(holds == 0 && opens == 0);
+}
+
 /** Run the rows, or just the sleeping walk for --rename-walk-only. */
 int main(int argc, char **argv)
 {
@@ -206,6 +292,7 @@ int main(int argc, char **argv)
     if (argc == 2 && __builtin_strcmp(argv[1], "--rename-walk-only") == 0) {
         return fails;
     }
+    list_rows();
     parent.mnt = &held_mnt;
     parent.node = &dir_node;
 
