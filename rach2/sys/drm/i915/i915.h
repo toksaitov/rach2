@@ -953,6 +953,7 @@ struct i915_gem {
     uint32_t evictions;
     uint32_t purged;
     uint64_t page_refusals; /* ENOMEM from object_get_pages, under object_lock */
+    uint32_t page_waiters;  /* callers whose page waits for reclaim, under object_lock */
     struct i915_fence_reg fences[I915_NUM_FENCES];
     uint32_t fence_clock;
     uint32_t swizzle_x;

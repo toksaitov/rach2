@@ -778,9 +778,36 @@ static uint32_t ended_reclaim(void)
     return 0;
 }
 
+/* The batch at which a frame comes for the caller beside, 0 for never; its
+ * pin's answer and the batches it took, 0 before it. */
+static int beside_frees, beside_rc, beside_rounds;
+
+/** Another caller begins to wait beside this one, 4 batches after it. The
+ * frame it may get goes again with its object. */
+static uint32_t beside_reclaim(void)
+{
+    struct drm_i915_gem_object *obj;
+    uint32_t h;
+
+    if (reclaims == 4 && !beside_rounds) {
+        h = create(&file_a, 4096);
+        obj = object(&file_a, h);
+        beside_rc = i915_gem_object_pin_pages(obj);
+        beside_rounds = reclaims - 4;
+        if (beside_rc == 0) {
+            i915_gem_object_unpin_pages(obj);
+            frame_limit--;
+        }
+        close_handle(&file_a, h);
+    } else if (reclaims == beside_frees) {
+        frame_limit++;
+    }
+    return 0;
+}
+
 /** At min with only a few pages left to reclaim: pin an object of `size`
  * bytes and check that the pin answers `want` after `rounds` batches, counts
- * a refusal when it fails and leaks nothing. */
+ * a refusal when it fails, or the caller beside it does, and leaks nothing. */
 static void pin_tiny(uint32_t size, uint32_t (*progress)(void), int want, int rounds,
                      const char *what)
 {
@@ -795,7 +822,8 @@ static void pin_tiny(uint32_t size, uint32_t (*progress)(void), int want, int ro
     reclaim_progress = progress;
     rc = i915_gem_object_pin_pages(obj);
     CHECK(rc == want && reclaims == rounds &&
-              dev_a->gem.page_refusals == refused + (want == -ENOMEM),
+              dev_a->gem.page_refusals == refused + (want == -ENOMEM) + (beside_rc == -ENOMEM) &&
+              !dev_a->gem.page_waiters,
           what);
     if (rc == 0) {
         i915_gem_object_unpin_pages(obj);
@@ -810,7 +838,8 @@ static void pin_tiny(uint32_t size, uint32_t (*progress)(void), int want, int ro
 
 /** With nothing left to reclaim a pin fails after a quarter of a second, 8
  * batches of the model's 10 ticks, whatever pages come and go, and takes a
- * page that a program's end frees meanwhile. */
+ * page that a program's end frees meanwhile. One that begins beside another
+ * waits twice. */
 static void pin_nothing_left(void)
 {
     model_tiny = 1;
@@ -825,6 +854,18 @@ static void pin_nothing_left(void)
              "nothing left to reclaim: refused once swap is full");
     model_tiny = 1;
     pin_tiny(4096, ended_reclaim, 0, 4, "nothing left to reclaim: a program's end makes room");
+    model_tiny = 1;
+    beside_frees = 16;
+    pin_tiny(4096, beside_reclaim, -ENOMEM, 16,
+             "nothing left to reclaim: the first to wait is refused after one wait");
+    CHECK(beside_rc == 0 && beside_rounds == 12,
+          "nothing left to reclaim: a caller beside another gets a page in its second wait");
+    model_tiny = 1;
+    beside_frees = beside_rounds = 0;
+    pin_tiny(4096, beside_reclaim, -ENOMEM, 20,
+             "nothing left to reclaim: both refused when nothing comes");
+    CHECK(beside_rc == -ENOMEM && beside_rounds == 16,
+          "nothing left to reclaim: a caller beside another is refused after two waits");
 }
 
 /** Another thread's pin of the userptr object `raced_obj` while this

@@ -72,6 +72,31 @@ static int object_reclaim(void)
     return rc;
 }
 
+/** Begin to wait for a page's room: how many times the caller waits before
+ * the page is refused, once, or twice when another caller of the device
+ * waits already. The first to wait is then refused first, and the buffers
+ * its program may give back come in time for the others. */
+static int page_wait_begin(struct drm_i915_private *i915)
+{
+    uint32_t flags = spin_lock_irqsave(&i915->drm.object_lock);
+    int waits = i915->gem.page_waiters++ ? 2 : 1;
+
+    spin_unlock_irqrestore(&i915->drm.object_lock, flags);
+    return waits;
+}
+
+/** End a wait that `page_wait_begin` began, and count the page `refused`. */
+static void page_wait_end(struct drm_i915_private *i915, int refused)
+{
+    uint32_t flags = spin_lock_irqsave(&i915->drm.object_lock);
+
+    i915->gem.page_waiters--;
+    if (refused) {
+        i915->gem.page_refusals++;
+    }
+    spin_unlock_irqrestore(&i915->drm.object_lock, flags);
+}
+
 /**
  * Give a shmem object its pages, as Linux's shmem_sg_alloc_table
  * (gem/i915_gem_shmem.c): a page the object holds already, as a PWRITE
@@ -81,7 +106,8 @@ static int object_reclaim(void)
  * the device's purgeable objects, then reclaims until 16 consecutive batches
  * make no progress, or nothing was left to reclaim for a quarter of a second
  * (`object_reclaim`), in which the few pages that come and go do not start
- * the quarter again. -ENOMEM then, with no victim chosen, as Linux's
+ * the quarter again. A caller that began to wait beside another does so
+ * twice (`page_wait_begin`). -ENOMEM then, with no victim chosen, as Linux's
  * __GFP_RETRY_MAYFAIL leaves the program to give its buffers back. Pages
  * taken before a failure stay with the object, as Linux's stay in its shmem
  * file. -EINTR on SIGKILL. -EFAULT when the object stopped being WILLNEED
@@ -95,8 +121,9 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
 {
     struct drm_i915_private *i915 = to_i915(obj->base.dev);
     uint32_t n = (uint32_t)(obj->base.size >> PAGE_SHIFT), i = 0;
-    uint32_t failures = 0, flags;
-    int shrunk = 0, taken, progress, bare = 0;
+    uint32_t failures = 0;
+    int shrunk = 0, taken, progress, bare = 0, waits = 0;
+    int32_t rc = 0;
     uint64_t since = 0; /* the tick from which nothing was left, with `bare` */
 
     while (i < n) {
@@ -112,13 +139,19 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
             continue;
         }
         if (signal_kill_pending()) {
-            return -EINTR;
+            rc = -EINTR;
+            break;
+        }
+        if (!waits) {
+            waits = page_wait_begin(i915);
         }
         if (failures == I915_RECLAIM_RETRIES) {
-            flags = spin_lock_irqsave(&i915->drm.object_lock);
-            i915->gem.page_refusals++;
-            spin_unlock_irqrestore(&i915->drm.object_lock, flags);
-            return -ENOMEM;
+            if (--waits == 0) {
+                page_wait_end(i915, 1);
+                return -ENOMEM;
+            }
+            failures = 0;
+            bare = 0;
         }
         if (!shrunk) {
             shrunk = 1;
@@ -142,16 +175,22 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
             }
         }
         if (signal_kill_pending()) {
-            return -EINTR;
+            rc = -EINTR;
+            break;
         }
         if (obj->base.dev->unplugged) {
-            return -ENODEV;
+            rc = -ENODEV;
+            break;
         }
         if (obj->madv != I915_MADV_WILLNEED) {
-            return -EFAULT; /* made purgeable, or purged, while it slept */
+            rc = -EFAULT; /* made purgeable, or purged, while it slept */
+            break;
         }
     }
-    return 0;
+    if (waits) {
+        page_wait_end(i915, 0);
+    }
+    return rc;
 }
 
 int32_t i915_gem_object_pin_pages_reclaim(struct drm_i915_gem_object *obj, int may_unlock)
