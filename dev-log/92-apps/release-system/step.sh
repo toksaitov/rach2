@@ -21,6 +21,9 @@
 #        step.sh alone
 #        step.sh recovery
 #        step.sh volumes SERIAL DATA ROOT
+#        step.sh idle
+#        step.sh start DIR ID STEP... [restart]
+#        step.sh last DIR
 #
 # OLD is the store path of the system that runs, NEW of the one to try.
 #
@@ -83,6 +86,19 @@
 # volumes  in recovery, runs `e2fsck -fn` on those two, which writes nothing, and
 #          ends with 1 unless both are clean.
 #
+# Three let a step go on when the computer that asked for it is gone:
+#
+# idle     ends with 1 while a step that start began still runs.
+# start    runs DIR/step.sh, which is this file, with the words of each STEP,
+#          one STEP after the other up to the first that fails, by itself: no
+#          connection holds it, and a second start is refused meanwhile. What
+#          they say goes to DIR/said.ID, whose first line, `step: boot: ID`, has
+#          the boot's id. Its last line, `step: end: STATUS`, is on the disk
+#          before `restart` restarts the machine, which it does when no STEP
+#          failed, but not after an undo that is back already.
+# last     prints what the last start in DIR said, and ends with 1 when it was
+#          cut off: it has no end and does not run.
+#
 # try writes two blocks in the menu slot, since `bootctl kernel` puts KERNEL in
 # place of the installed kernel and makes partition 3 the saved default. The
 # first starts NEW, once. The second starts the image's own record with the
@@ -93,8 +109,8 @@
 # of it that does not pass its checks leaves its mark, and the next is partition
 # 3 with the installed kernel. A check that recovery has to run goes first.
 #
-# None restarts the machine. Exit 0 when all is as it should be; otherwise 1,
-# the reason on stderr.
+# None but start restarts the machine. Exit 0 when all is as it should be;
+# otherwise 1, the reason on stderr.
 
 set -eu
 pins=/nix/var/nix/gcroots/release-system
@@ -503,6 +519,12 @@ stage()
     rm -f "$1"
 }
 
+# idle: whether no step runs that start began.
+idle()
+{
+    flock -n $scratch/step.lock true
+}
+
 # has WORD: whether this boot's line has WORD.
 has()
 {
@@ -814,6 +836,63 @@ case "$verb $#" in
         ;;
     "lines 1") lines show ;;
     "alone 0") ! command -v loginctl > /dev/null || alone ;;
+    "idle 0") idle || fail "a step still runs; read it with: install.sh last" ;;
+    "start "[3-9])
+        dir=$1 id=$2
+        idle || fail "a step still runs; read it with: install.sh last"
+        echo "step: boot: $(cat /proc/sys/kernel/random/boot_id)" > "$dir/said.$id"
+        ln -sfn "said.$id" "$dir/said.last"
+        sync
+        # A program of root's session may end with the session, and a unit does
+        # not. A failed unit that stayed would fail the checks after it.
+        if command -v systemd-run > /dev/null; then
+            systemd-run --quiet --collect --unit=rach2-step -E PATH="$PATH" -E HOME=/root \
+                sh "$dir/step.sh" run "$@"
+        else
+            setsid sh "$dir/step.sh" run "$@" < /dev/null > /dev/null 2>&1 &
+        fi
+        ;;
+    "run "[3-9])
+        dir=$1 id=$2 s=0 again='' mine=''
+        shift 2
+        exec >> "$dir/said.$id" 2>&1
+        exec 9> $scratch/step.lock
+        # `idle` of another caller has the lock for a moment.
+        for i in 1 2 3; do
+            flock -n 9 && mine=$i && break
+            sleep 1
+        done
+        if [ -n "$mine" ]; then
+            for words; do
+                if [ "$words" = restart ]; then
+                    grep -q '^step: back: ' "$dir/said.$id" || again=1
+                    break
+                fi
+                echo "step: begin: ${words%% *}"
+                # shellcheck disable=SC2086 # the words of one step
+                sh "$dir/step.sh" $words || { s=$?; break; }
+            done
+        else
+            echo "step: another step runs"
+            s=1
+        fi
+        [ -z "$again" ] || echo "step: the machine restarts"
+        sync
+        echo "step: end: $s"
+        sync
+        [ -n "$again" ] || exit $s
+        # What recovery said goes with its memory, so it waits for the reader.
+        ! has rach2.slot=recovery || sleep 10
+        reboot
+        ;;
+    "last 1")
+        [ -e "$1/said.last" ] || fail "no step has begun"
+        # A step that has just been started may not have the lock yet.
+        running=''
+        idle && sleep 2 && idle || running=1
+        cat "$1/said.last"
+        [ -n "$running" ] || grep -q '^step: end: ' "$1/said.last" || fail "that step was cut off"
+        ;;
     "recovery 0")
         alone
         has rach2.slot=candidate || fail "this boot is not the candidate's"

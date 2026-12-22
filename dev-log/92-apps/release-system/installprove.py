@@ -38,6 +38,18 @@ resets    the committed system reset before its checks, then the old one on the
 lower     undo from partition 3 behind a trial
 lowest    undo from partition 3 once the new system was kept
 third     after accept, one start of partition 3, whose kernel is now the new one
+gone      the caller of the install, the commit and accept killed amid each, and
+          amid the reading before the install
+gone-trial, gone-back, gone-third
+          the caller of undo killed on the trial, on the accepted system and on
+          the old one after it, and on partition 3
+gone-recovery
+          the caller of volumes killed before recovery started, and amid e2fsck
+cable-PART
+          the network taken away for 75 s amid the install, commit, accept, undo
+half      a step.sh of which only the first half arrived, and a second step
+          begun while one runs
+struck    the power cut amid a step whose caller is gone
 install-N, commit-N, accept-N, take-N, quit-N, undo-N, home-N
           the power cut before the Nth write of the part; take is the undo of an
           armed install, quit that of its trial, undo that of the kept system,
@@ -51,12 +63,13 @@ torn-kernel, torn-fallback
           the write of a kernel slot that ended halfway
 
 The kernel of a start is read from the machine's memory, where its commit's name
-is. Status 0 when all passed, 1 when a step failed, 2 for a wrong usage.
+is. install.sh runs by the shell RACH2_SH, sh by default. Status 0 when all passed, 1 when a step failed, 2 for a wrong usage.
 """
 
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -119,16 +132,60 @@ class Machine(t.Machine):
     def install(self, *words, status=0):
         """Run install.sh on this computer; returns what it said."""
         begin = time.monotonic()
-        env = dict(os.environ, RACH2_MACHINE_ADDRESS="127.0.0.1", RACH2_MACHINE_PORT=str(self.port),
-                   RACH2_MACHINE_KEY=self.at("key"))
-        done = subprocess.run(["sh", INSTALL, *words], env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, check=False)
-        said = (done.stdout + done.stderr).decode(errors="replace").strip()
+        done = self.call(words)
+        said = done.communicate()[0].decode(errors="replace").strip()
         self.say("install.sh %s: %.1f s, status %d\n    %s" % (" ".join(words), time.monotonic() - begin,
                  done.returncode, said.replace("/nix/store/", "").replace("\n", "\n    ")))
         if done.returncode != status:
             raise Failed("install.sh %s ended with %d and not %d" % (words[0], done.returncode, status))
         return said
+
+    def call(self, words):
+        """Start install.sh on this computer; bin/ssh, if there, is its ssh."""
+        env = dict(os.environ, RACH2_MACHINE_ADDRESS="127.0.0.1", RACH2_MACHINE_PORT=str(self.port),
+                   RACH2_MACHINE_KEY=self.at("key"), PATH=self.at("bin") + ":" + os.environ["PATH"])
+        return subprocess.Popen([os.environ.get("RACH2_SH", "sh"), INSTALL, *words], env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+
+    def amid(self, *words, at, where=KEPT):
+        """Start install.sh, and return it once its step on the machine has said
+        `at`."""
+        last = "readlink %s/said.last" % where
+        was = self.ask(last)[1]
+        run = self.call(words)
+        end = time.monotonic() + b.PATIENCE
+        while True:
+            status, said = self.ask("[ \"$(%s)\" != \"%s\" ] && cat %s/said.last" % (last, was, where), patience=2)
+            if status == 0 and at in said:
+                return run
+            if run.poll() is not None or time.monotonic() > end:
+                raise Failed("install.sh %s did not get to '%s': %s" % (words[0], at, run.communicate()[0][-900:]))
+            time.sleep(0.05)
+
+    def leave(self, *words, at, where=KEPT):
+        """Kill install.sh and its ssh amid a step, or 3 s after its start when
+        `at` is empty."""
+        if at:
+            run = self.amid(*words, at=at, where=where)
+        else:
+            run = self.call(words)
+            time.sleep(3)
+            if run.poll() is not None:
+                raise Failed("install.sh %s had ended after 3 s" % words[0])
+        os.killpg(run.pid, signal.SIGKILL)
+        run.communicate()
+        self.say("install.sh %s: killed %s" % (" ".join(words), "after: " + at if at else "after 3 s"))
+
+    def home(self):
+        """Run undo until all is back."""
+        while "step: back: " not in self.install("undo"):
+            self.now(self.up(), OLD, HELD)
+
+    def armed(self):
+        """Arm the trial as the install does, without its restart."""
+        self.step("keep %s %s" % (HELD, KEPT))
+        self.step(TRY)
 
     def part(self, *words):
         """Run a part of install.sh that must say it is done."""
@@ -318,11 +375,9 @@ def forward(m):
     m.install("before", FILE, "2026-01-01", status=1)
     m.part("before", FILE, m.today())
     m.part("install", FILE, m.today())
-    m.part("restart")
     m.part("check", "trial")
     m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
     m.part("commit")
-    m.part("restart")
     m.part("check", "new")
     m.now(m.up(), NEW, WANT, "rach2.slot=candidate", "rach2.generation=candidate")
     m.part("accept")
@@ -345,14 +400,12 @@ def noncq(m):
     m.start()
     m.now(m.up(), OLD, HELD)
     m.part("install", FILE, m.today(), "noncq")
-    m.now(m.again(), NEW, WANT, "rach2.slot=trialroot", word=2)
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot", word=2)
     m.part("check", "trial")
     m.part("commit")
-    m.now(m.again(), NEW, WANT, "rach2.slot=candidate", word=2)
+    m.now(m.up(), NEW, WANT, "rach2.slot=candidate", word=2)
     m.part("check", "new")
-    m.part("undo")
-    m.now(m.again(), OLD, HELD)
-    m.part("undo")
+    m.home()
     m.as_before(NEW)
 
 
@@ -379,16 +432,16 @@ def wayback(m):
     m.start()
     m.now(m.up(), NEW, WANT)
     m.part("undo")
-    m.now(m.again(), OLD, HELD, "rach2.generation=fallback")
+    m.now(m.up(), OLD, HELD, "rach2.generation=fallback")
     m.part("undo")
     m.as_before(NEW)
     m.now(m.again(), OLD, HELD)
     m.part("check", "old")
     m.part("install", FILE, m.today())
-    m.now(m.again(), NEW, WANT, "rach2.slot=trialroot")
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
     m.part("check", "trial")
     m.part("commit")
-    m.now(m.again(), NEW, WANT, "rach2.generation=candidate")
+    m.now(m.up(), NEW, WANT, "rach2.generation=candidate")
     m.part("accept")
 
 
@@ -396,13 +449,13 @@ def early(m):
     """undo before the commit."""
     m.start()
     m.now(m.up(), OLD, HELD)
-    m.part("install", FILE, m.today())
+    m.armed()
     m.part("undo")
     m.as_before(PREVIOUS)
     m.part("install", FILE, m.today())
-    m.now(m.again(), NEW, WANT, "rach2.slot=trialroot")
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
     m.part("undo")
-    m.now(m.again(), OLD, HELD)
+    m.now(m.up(), OLD, HELD)
     m.install("check", "trial", status=1)
     m.part("check", "old")
     m.part("undo")
@@ -413,10 +466,8 @@ def late(m):
     """undo after the commit, before its restart."""
     m.start()
     m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
-    m.part("commit")
-    m.part("undo")
-    m.now(m.again(), OLD, HELD)
-    m.part("undo")
+    m.step(DROP)
+    m.home()
     m.as_before(PREVIOUS)
     m.now(m.again(), OLD, HELD)
 
@@ -490,15 +541,18 @@ def third(m):
     m.part("check", "new")
 
 
-def below(m, fallback, word):
-    """undo from partition 3, by ssh."""
+def below(m, fallback, word, caller=True):
+    """undo from partition 3, by ssh, with its caller or without."""
     line = m.up()
     m.say("start: partition 3 on %s: %s" % (m.kernel()[:12], b.words(line)))
     if "rach2.slot=fallback" not in line or m.kernel() != HELD:
         raise Failed("this is not partition 3 on the installed kernel")
     m.install("check", "new", status=1)
-    m.part("undo")
-    m.part("restart")
+    if caller:
+        m.part("undo")
+    else:
+        m.leave("undo", at="step: begin: undo")
+        m.part("last")
     m.now(m.up(), OLD, HELD, word=word)
     m.part("undo")
     m.as_before(fallback)
@@ -533,7 +587,7 @@ def cuts(part, n):
         line = m.up()
         if part == "home":
             m.part("undo")
-            line = m.again()
+            line = m.up()
         m.do("systemctl start rach2-health")
         if part in ("install", "take"):
             m.step("keep %s %s" % (HELD, KEPT))
@@ -547,12 +601,7 @@ def cuts(part, n):
         if part == "accept":
             m.part("accept")
             return
-        said = m.part("undo")
-        if "restart, then undo again" in said:
-            m.now(m.again(), OLD, HELD)
-            said = m.part("undo")
-        if not said.startswith("step: back"):
-            raise Failed("undo did not end: " + said)
+        m.home()
         m.as_before(NEW if part in ("undo", "home") else PREVIOUS)
 
     once.__name__ = "%s-%d" % (part, n)
@@ -580,7 +629,7 @@ def torn(what, k=1):
         if what in ("menu", "clear", "net"):
             m.do("dd if=/dev/bootpart of=/run/was bs=512 skip=$(%s) count=16 2> /dev/null" % slot)
             if what == "clear":
-                m.part("commit")
+                m.step(DROP)
             else:
                 m.end_at(words[what], after[what])
             # What was in the sectors that the cut write did not get to.
@@ -616,19 +665,165 @@ def torn(what, k=1):
             m.install("undo", status=1)
             m.part("accept")
             return
-        while "restart, then undo again" in m.part("undo"):
-            m.now(m.again(), OLD, HELD)
+        m.home()
         m.as_before(PREVIOUS if what in ("menu", "kernel", "words") or runs == OLD and what == "clear" else NEW)
 
     once.__name__ = "torn-" + what + ("-%d" % k if what in ("menu", "clear", "net", "words") else "")
     return once
 
 
+def gone(m):
+    """The install to its end, though every caller is killed."""
+    m.start()
+    m.now(m.up(), OLD, HELD)
+    m.leave("install", FILE, m.today(), at="")
+    m.install("last", status=1)
+    m.part("before", FILE, m.today())
+    m.leave("install", FILE, m.today(), at="step: begin: try")
+    m.part("last")
+    m.part("check", "trial")
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
+    m.install("before", FILE, m.today(), status=1)
+    m.leave("commit", at="step: begin: commit")
+    m.part("last")
+    m.part("check", "new")
+    m.now(m.up(), NEW, WANT, "rach2.generation=candidate")
+    m.leave("accept", at="step: begin: accept")
+    m.part("last")
+    m.part("check", "new")
+    m.now(m.again(), NEW, WANT)
+
+
+def gone_trial(m):
+    """undo on the trial without its caller."""
+    m.start()
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
+    m.leave("undo", at="step: begin: undo")
+    m.part("last")
+    m.now(m.up(), OLD, HELD)
+    m.part("check", "old")
+    m.leave("undo", at="step: begin: undo")
+    m.part("last")
+    m.as_before(PREVIOUS)
+    m.part("before", FILE, m.today())
+
+
+def gone_back(m):
+    """undo of the accepted install without its caller."""
+    m.start()
+    m.now(m.up(), NEW, WANT)
+    m.leave("undo", at="step: begin: undo")
+    m.part("last")
+    m.now(m.up(), OLD, HELD)
+    m.leave("undo", at="step: begin: undo")
+    m.part("last")
+    m.part("check", "old")
+    m.as_before(NEW)
+
+
+def gone_third(m):
+    """undo on partition 3 without its caller."""
+    m.start()
+    m.now(m.up(), NEW, WANT)
+    m.do("rach2-bootctl trial fallback")
+    m.reboot()
+    below(m, NEW, 0, caller=False)
+
+
+def gone_recovery(m):
+    """volumes without its caller."""
+    m.start()
+    m.now(m.up(), NEW, WANT)
+    m.leave("volumes", at="step: begin: recovery")
+    if "rach2.slot=recovery" not in m.up():
+        raise Failed("this is not recovery")
+    m.install("last", status=1)
+    m.part("restart")
+    m.now(m.up(), NEW, WANT)
+    m.leave("volumes", at="step: begin: volumes", where=SAID["RECOVERY"])
+    line = m.up()
+    while "rach2.slot=recovery" in line:
+        line = m.up()
+    m.now(line, NEW, WANT)
+    m.part("check", "new")
+
+
+def cable(part, system):
+    """The walk that takes the network away amid a part."""
+    words = {"install": ("step: begin: try", "trial"), "commit": ("step: begin: commit", "new"),
+             "accept": ("step: begin: accept", "new"), "undo": ("step: begin: undo", "old")}[part]
+
+    def once(m):
+        m.start()
+        m.up()
+        m.do("systemctl start rach2-health")
+        more = (FILE, m.today()) if part == "install" else ()
+        run = m.amid(part, *more, at=words[0])
+        m.monitor("set_link", name="virtio-net-pci.0", up=False)
+        begin = time.monotonic()
+        time.sleep(75)
+        m.monitor("set_link", name="virtio-net-pci.0", up=True)
+        said = run.communicate()[0].decode(errors="replace").strip().replace("/nix/store/", "")
+        m.say("install.sh %s, without a network for 75 s, ended %.1f s after it came back, status %d\n    %s" % (
+            part, time.monotonic() - begin - 75, run.returncode, said.replace("\n", "\n    ")))
+        if run.returncode:
+            raise Failed("install.sh did not end well")
+        m.part("last")
+        m.part("check", words[1])
+        m.now(m.up() if part != "accept" else m.again(), *system)
+
+    once.__name__ = "cable-" + part
+    return once
+
+
+def half(m):
+    """What must not begin: a step.sh cut in the middle, and a second step."""
+    m.start()
+    m.now(m.up(), OLD, HELD)
+    os.mkdir(m.at("bin"))
+    with open(m.at("bin/ssh"), "w", encoding="ascii") as f:
+        f.write("#!/bin/sh\ncase $* in *step.new*) head -c 20000 | %s \"$@\" ;; *) exec %s \"$@\" ;; esac\n"
+                % ((shutil.which("ssh"),) * 2))
+    os.chmod(m.at("bin/ssh"), 0o755)
+    if "nothing was begun" not in m.install("install", FILE, m.today(), status=1):
+        raise Failed("half of step.sh was taken")
+    m.install("last", status=1)
+    shutil.rmtree(m.at("bin"))
+    m.part("before", FILE, m.today())
+    run = m.amid("install", FILE, m.today(), at="step: begin: try")
+    for words in (("undo",), ("check", "old")):
+        if "a step still runs" not in m.install(*words, status=1):
+            raise Failed("a second step was not refused")
+    if run.communicate() and run.returncode:
+        raise Failed("the first step failed")
+    m.part("check", "trial")
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
+
+
+def struck(m):
+    """A power cut amid a step that has no caller."""
+    m.start()
+    m.now(m.up(), OLD, HELD)
+    m.leave("install", FILE, m.today(), at="step: begin: try")
+    m.reset()
+    m.now(m.up(), OLD, HELD)
+    m.install("last", status=1)
+    m.home()
+    m.as_before(PREVIOUS)
+    m.part("before", FILE, m.today())
+
+
+for walks in (gone_trial, gone_back, gone_third, gone_recovery):
+    walks.__name__ = walks.__name__.replace("_", "-")
 # Each walk and the state it starts from.
 WALKS = [(forward, "base.disk"), (wayback, "accepted"), (early, "base.disk"), (late, "armed"),
          (fails, "base.disk"), (refused, "base.disk"), (resets, "committed"),
          (third, "accepted"), (noncq, "base.disk"), (pieces, "accepted"),
-         (lower, "armed"), (lowest, "kept")]
+         (lower, "armed"), (lowest, "kept"),
+         (gone, "base.disk"), (gone_trial, "armed"), (gone_back, "accepted"), (gone_third, "kept"),
+         (gone_recovery, "accepted"), (half, "base.disk"), (struck, "base.disk"),
+         (cable("install", (NEW, WANT)), "base.disk"), (cable("commit", (NEW, WANT)), "armed"),
+         (cable("accept", (NEW, WANT)), "kept"), (cable("undo", (OLD, HELD)), "accepted")]
 WALKS += [(cuts("install", n), "base.disk") for n in range(2, 5)]
 WALKS += [(cuts("commit", n), "armed") for n in range(1, 5)]
 WALKS += [(cuts("accept", n), "kept") for n in range(1, 4)]
@@ -655,9 +850,9 @@ def states(top):
     try:
         m.start()
         m.now(m.up(), OLD, HELD)
-        m.part("install", FILE, m.today())
+        m.armed()
         m.now(keep("armed"), NEW, WANT, "rach2.slot=trialroot")
-        m.part("commit")
+        m.step(DROP)
         m.now(keep("committed"), NEW, WANT, "rach2.generation=candidate")
         m.part("check", "new")
         m.now(keep("kept"), NEW, WANT)

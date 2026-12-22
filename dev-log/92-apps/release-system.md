@@ -73,6 +73,47 @@ One fault is open. In two of the 26 starts of these runs, one on a trial's kerne
 
 No walk ran on a real machine.
 
+## The fix-up's install
+
+[install.sh](release-system/install.sh) installs the fix-up of the release 5abdd7f231 (task 6842): from `jvx87vp0` with the kernel `5a2a9b70ff62` to `32cf2zjg` with `698c5e7fb443`, the system and the kernel of 58310f9c6. It runs on the computer that reaches the LENOVO and sends step.sh there. Its header says what each command does and what a power cut or a failed check at each leads to.
+
+```
+sh install.sh before KERNEL DAY     # KERNEL is the file on the machine, DAY the day the sign-ins were copied
+sh install.sh install KERNEL DAY    # one trial, without rach2.noncq, and the restart into it; a third word, noncq, leaves it on
+sh install.sh check trial
+sh install.sh commit                # the word goes from the installed lines too, and the restart
+sh install.sh check new
+sh install.sh accept
+sh install.sh volumes               # recovery's e2fsck -fn of the data partition and partition 3
+sh install.sh undo                  # from any start: back; after its restart, once more
+sh install.sh last                  # after a lost connection: what the last step said, and its end
+```
+
+What writes runs on the machine by itself. `install.sh` puts step.sh there, checks that it arrived whole, and has systemd run the step as a unit of its own, or `setsid` on partition 3 and in recovery, which have no systemd. The step writes what it says and its end to a file under `/data/nixos/fixup-5abdd7f231`, and the restart is its last act. The caller only reads the file, so the install does not depend on it: when it is lost, the step ends as if it were there, `last` shows how, and the next command follows. A lock refuses a second step meanwhile. One place waits for its caller, recovery between the restart into it and its e2fsck. Any restart there starts the new system.
+
+`release.sh` installs the GNU root and its kernel first, copies that kernel to the fallback slot, and only then tries the new system with partition 3 behind it. Here partition 3's root is not touched, so the trial is the one of `step.sh try`, which has the installed system behind it with the installed kernel. A trial records nothing, so its commit is one more start, by the disk's own menu, whose checks make `32cf2zjg` the running record and `jvx87vp0` the fallback. The rest is in `release.sh`'s order: the kernel goes into the fallback slot only once the committed system has passed, and then the profile and the release's record name the new system. Until `accept`, partition 3 keeps the release's kernel.
+
+### The word on the lines
+
+The release gave the lines of `grub.cfg` that start the root the word `rach2.noncq`, twice. `commit` writes blanks over it, in place and through `/dev/bootpart`: the file's name, size and clusters stay, and a power cut between two sectors leaves a whole menu, each line with the word or without. Replacing the file by a rename, as `bootwords.sh` does from recovery, has a moment with no `grub.cfg`, after which the machine starts recovery. A word that crosses the end of a sector may leave a piece, `rach2.no` or `ncq`, which the kernel does not know and passes over. `commit` reads the file back against the copy that `install` kept and names each line and each word that is gone; `undo` puts every byte back. `check` compares each start's `/proc/cmdline` with the old one, word by word and in order.
+
+### What it changes besides the system and the kernel
+
+
+### What it changes besides the system and the kernel
+
+* `/etc/rach2/release` names the new system and its commit from `accept` on. The GNU root's digest in it stays.
+* `/etc/static` points to the new system's `etc`, as its activation has it. Of the other files of `/etc` and `/var` outside the logs, the caches and `/var/tmp`, only the last start's console in `/var/lib/systemd/pstore` was another after the install in the guest.
+* GRUB's environment block ends as it was: `saved_entry=candidate`, nothing armed, no `recordfail`. The menu slot ends empty.
+* `grub.cfg` loses the word, as above.
+* The system profile, `/nix/var/nix/profiles/system`, gets a new generation.
+* `/data/nixos/fixup-5abdd7f231/` holds what `undo` needs: the release's kernel, its record, its `grub.cfg` and the words of its line. After `accept` this is the only copy of that kernel on the machine.
+* `/nix/var/nix/gcroots/release-system/` pins the old system, the new one and the fallback, so that Nix's collector keeps them. Nothing removes the files of these two directories: whoever installs the next release does, once nobody wants to go back.
+
+### In the guest
+
+[installprove.py](release-system/installprove.py) walks install.sh by UEFI on tryprove.py's disk, with the two kernels, a `grub.cfg` that has the word twice on each line, once across the end of a sector, and a release's record. It reads the kernel of each start from the machine's memory, where its commit's name is.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:

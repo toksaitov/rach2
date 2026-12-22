@@ -7,16 +7,25 @@
 #
 # Usage: install.sh before KERNEL DAY
 #        install.sh install KERNEL DAY [noncq]
-#        install.sh restart
 #        install.sh check trial|new|old
 #        install.sh commit
 #        install.sh accept
 #        install.sh volumes
 #        install.sh undo
+#        install.sh restart
+#        install.sh last
 #
-# In this order: before, install, restart, check trial, commit, restart, check
-# new, accept, volumes. undo goes back from any start that answers: undo, and
-# when it says so restart, undo.
+# In this order: before, install, check trial, commit, check new, accept,
+# volumes. undo goes back from any start that answers: undo, check old, and undo
+# again when it said so.
+#
+# What writes runs on the machine by itself, one step at a time, and restarts it
+# when a restart comes next: install, commit, undo, and volumes twice. This
+# computer only reads what it says. When this computer or its connection is lost
+# in the middle, the step goes on to its end; `last` then shows what it said, and
+# the next command of the order follows, as if nothing had happened. The one
+# place that waits for this computer is recovery, between the restart into it and
+# its e2fsck: `volumes` is for a connection that holds.
 #
 # before   writes nothing but pins of Nix's collector: ends unless the machine
 #          is as the release left it, nobody is signed in, the sign-ins were
@@ -25,9 +34,9 @@
 # install  runs before again, puts the installed kernel, the release's record,
 #          grub.cfg and the line's words in DIR, and arms one trial of the new
 #          system and kernel. Its line is the installed one without rach2.noncq,
-#          or with it when the third word is noncq.
-# restart  restarts the machine when nobody is signed in, waits for the next
-#          start to answer, and says its slot and the seconds.
+#          or with it when the third word is noncq. Then it restarts the machine
+#          when nobody is signed in, waits for the next start to answer, and says
+#          its slot and the seconds.
 # check    after a restart, waits for the boot's checks. Ends with 1 unless it is
 #          the start that is asked for, the trial, the committed new system or
 #          the old one, and it passed, with the records as they should be. It
@@ -35,13 +44,19 @@
 # commit   on the trial that passed: the new system and kernel from now on. When
 #          the trial had no rach2.noncq, the word goes from grub.cfg's lines of
 #          the candidate and the fallback, nothing else of the file is written,
-#          and it says for each line, read back, which words are gone.
+#          and it says for each line, read back, which words are gone. Then the
+#          restart, as install's.
 # accept   on the committed system that passed: the kernel in the fallback slot
 #          too, the system profile, and the commit in the release's record.
 # volumes  starts recovery once, runs `e2fsck -fn` there on the data partition
 #          and partition 3, which writes nothing, starts the system again and
 #          runs check.
-# undo     back to jvx87vp0 with 5a2a9b70ff62 in both slots and its record.
+# undo     back to jvx87vp0 with 5a2a9b70ff62 in both slots and its record. It
+#          restarts the machine when the old system does not run yet, and once
+#          more undo then ends it.
+# restart  the restart alone, for a step that ended before its own since somebody
+#          was signed in, and to leave recovery.
+# last     what the last step said, once it has ended, and which start runs now.
 #
 # A step that a power cut or a failure ended before its last line is not begun
 # again but undone: undo, and then before. accept and undo themselves are run
@@ -70,8 +85,8 @@
 #             partition 3's, without a kernel until accept runs again, which
 #             undo asks for first.
 #   volumes   recovery, if it was armed and has not started, and else new. When a
-#             volume is not clean, the machine stays in recovery for a decision,
-#             and restart there starts new.
+#             volume is not clean, or this computer is lost before e2fsck began,
+#             the machine stays in recovery, and any restart there starts new.
 #   undo      on the trial, old. On the new system, the new system, with either
 #             kernel, until the old one is armed; after that old, which its
 #             boot's checks keep.
@@ -98,6 +113,9 @@ DIR=/data/nixos/$NAME
 UNITS="containerd.service desktop-front.service docker.service rdpd.service tailscaled.service"
 here=$(cd "$(dirname "$0")" && pwd)
 
+# Where step.sh and what it says are in recovery, which mounts no volume.
+RECOVERY=/tmp/step
+
 fail()
 {
     echo "install: $*" >&2
@@ -118,18 +136,57 @@ on()
         -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no "root@$RACH2_MACHINE_ADDRESS" "$1"
 }
 
-# step WORDS: run step.sh there.
+# step WORDS: run a step of step.sh there that writes nothing of the boot.
 step()
 {
     on "sh -s $1" < "$here/step.sh"
 }
 
+# start DIR STEP...: have the machine run the STEPs by itself, as step.sh's start
+# does, from a copy of step.sh in DIR that has arrived whole. Print what they say
+# until their end, across a lost connection too, and end when one failed. After a
+# restart of theirs, wait for the next start. `told` is then all they said.
+start()
+{
+    at=$1
+    shift
+    step idle
+    size=$(($(wc -c < "$here/step.sh")))
+    was=$(on 'cat /proc/sys/kernel/random/boot_id')
+    on "mkdir -p $at && cat > $at/step.new && [ \$(wc -c < $at/step.new) -eq $size ] && mv $at/step.new $at/step.sh" \
+        < "$here/step.sh" || fail "step.sh did not reach the machine whole; nothing was begun"
+    id=$(date +%s).$$
+    steps=''
+    for words; do steps="$steps '$words'"; done
+    on "sh $at/step.sh start $at $id$steps" || fail "that step was not begun, or the connection was lost; see: install.sh last"
+    begin=$(date +%s) told='' have=0
+    until echo "$told" | grep -q '^step: end: '; do
+        if said=$(on "sed -n '$((have + 1)),\$p' $at/said.$id" 2> /dev/null); then
+            begin=$(date +%s)
+            if [ -n "$said" ]; then
+                echo "$said" | grep -v -e '^step: boot: ' -e '^step: end: ' || :
+                have=$((have + $(echo "$said" | wc -l)))
+                told="$told
+$said"
+                continue
+            fi
+        fi
+        [ $(($(date +%s) - begin)) -lt 600 ] || fail "nothing answered in 10 minutes; when it does: install.sh last"
+        sleep 1
+    done
+    [ "$(echo "$told" | sed -n 's/^step: end: //p')" = 0 ] || fail "that step failed"
+    ! echo "$told" | grep -qx 'step: the machine restarts' || next "$was"
+}
+
 # before KERNEL DAY: as the header says.
 before()
 {
+    # The words of a step are parted at blanks.
+    case $1 in *[!A-Za-z0-9/._-]*) fail "the kernel's name, $1, has a character that a step cannot take" ;; esac
+    step idle
     today=$(on 'date +%F')
     [ "$today" = "$2" ] || fail "the sign-ins were copied on $2, and the machine's day is $today"
-    step "ready $OLD $OLD_KERNEL $NEW '$1' $NEW_KERNEL $PREVIOUS"
+    step "ready $OLD $OLD_KERNEL $NEW $1 $NEW_KERNEL $PREVIOUS"
     # The new paths are there, so the room is for the kernel's copy and what
     # two starts write.
     step "before $OLD $NEW 65536 1000"
@@ -139,14 +196,11 @@ before()
     echo "$said" | tail -n 1
 }
 
-# restart: as the header says; `slot` is then the next start's.
-restart()
+# next ID: wait for another start than the one of the boot ID; `slot` is its slot.
+next()
 {
-    step alone
-    was=$(on 'cat /proc/sys/kernel/random/boot_id')
     begin=$(date +%s)
-    on 'sync; setsid sh -c "sleep 1; reboot" > /dev/null 2>&1 < /dev/null &'
-    until now=$(on 'cat /proc/sys/kernel/random/boot_id' 2> /dev/null) && [ -n "$now" ] && [ "$now" != "$was" ]; do
+    until now=$(on 'cat /proc/sys/kernel/random/boot_id' 2> /dev/null) && [ -n "$now" ] && [ "$now" != "$1" ]; do
         [ $(($(date +%s) - begin)) -lt 600 ] ||
             fail "no start answered in 10 minutes; press the reset, wait for the machine, then: install.sh check old"
         sleep 1
@@ -155,9 +209,35 @@ restart()
     echo "install: the next start, of the slot $slot, answered after $(($(date +%s) - begin)) s"
 }
 
+# last: as the header says. A machine that does not answer may be restarting.
+last()
+{
+    begin=$(date +%s)
+    while :; do
+        s=0
+        # In recovery the step's file is in memory.
+        told=$(step "last \$(grep -qw rach2.slot=recovery /proc/cmdline && echo $RECOVERY || echo $DIR) 2>&1" \
+            2> /dev/null) || s=$?
+        case $s in
+            0) ! echo "$told" | grep -q '^step: end: ' || break ;;
+            255) ;;
+            *)
+                echo "$told"
+                fail "no end of a step was read" ;;
+        esac
+        [ $(($(date +%s) - begin)) -lt 600 ] || fail "no end of a step was read in 10 minutes"
+        sleep 1
+    done
+    echo "$told"
+    if echo "$told" | grep -qx 'step: the machine restarts'; then
+        next "$(echo "$told" | sed -n 's/^step: boot: //p')"
+    fi
+}
+
 # check WHAT: as the header says.
 check()
 {
+    step idle
     # shellcheck disable=SC2016 # the machine's shell expands it
     said=$(on 'tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=/slot /p"
         echo "runs $(readlink -f /run/current-system)"
@@ -206,30 +286,30 @@ case "${1:-} $#" in
             *) usage ;;
         esac
         before "$2" "$3"
-        step "keep $OLD_KERNEL $DIR"
-        step "try $NEW '$2' $NEW_KERNEL $OLD_KERNEL $less"
-        echo "install: next: install.sh restart, then install.sh check trial" ;;
-    "restart 1") restart ;;
+        start $DIR "keep $OLD_KERNEL $DIR" "try $NEW $2 $NEW_KERNEL $OLD_KERNEL $less" alone restart
+        echo "install: next: install.sh check trial" ;;
+    "restart 1")
+        slot=$(on 'tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=//p"')
+        [ "$slot" = recovery ] || start $DIR alone restart
+        [ "$slot" != recovery ] || start $RECOVERY alone restart ;;
+    "last 1") last ;;
     "check 2")
         case $2 in trial | new | old) check "$2" ;; *) usage ;; esac ;;
     "commit 1")
         check trial
-        step "commit $NEW $NEW_KERNEL $OLD_KERNEL $DIR"
-        echo "install: next: install.sh restart, then install.sh check new" ;;
+        start $DIR "commit $NEW $NEW_KERNEL $OLD_KERNEL $DIR" alone restart
+        echo "install: next: install.sh check new" ;;
     "accept 1")
         check new
-        step "accept $NEW $OLD $NEW_KERNEL $COMMIT $NAME"
+        start $DIR "accept $NEW $OLD $NEW_KERNEL $COMMIT $NAME"
         echo "install: accepted; next: install.sh volumes" ;;
     "volumes 1")
-        said=$(step recovery)
-        echo "$said"
-        said=$(echo "$said" | sed -n 's/^step: volumes: //p')
-        restart
+        check new
+        start $DIR recovery alone restart
         [ "$slot" = recovery ] || fail "the start is not recovery's"
-        step "volumes $said" ||
-            fail "the machine stays in recovery, which wrote nothing; install.sh restart starts the installed system"
-        restart
+        echo "install: while this fails, the machine stays in recovery, which wrote nothing, until: install.sh restart"
+        start $RECOVERY "volumes $(echo "$told" | sed -n 's/^step: volumes: //p')" restart
         check new ;;
-    "undo 1") step "undo $OLD $OLD_KERNEL $NEW $DIR" ;;
+    "undo 1") start $DIR "undo $OLD $OLD_KERNEL $NEW $DIR" alone restart ;;
     *) usage ;;
 esac
