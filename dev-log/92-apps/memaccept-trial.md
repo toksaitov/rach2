@@ -339,9 +339,9 @@ The server tries the GPU's encoder again after 1 s, and twice as long after each
 
 The run's records are in /var/tmp/6628-v/last-20261222 on the testing host, without the run's password and rdpd's credentials.
 
-## Case 1 on the final kernel
+## Case 1 with the draws' change
 
-On 22 December from 14:42 the LENOVO ran 77340076c636 (kernel 5322eaeb9721), the milestone's branch with task 6793's change of the i915 lock, on the system `hvzy0x0d`.
+On 22 December from 14:42 the LENOVO ran 77340076c636 (kernel 5322eaeb9721), the milestone's branch with task 6793's change of the i915 lock, on the system `hvzy0x0d`. The release took one more kernel after it, below.
 
 **The release's checks of the system.** `nixcheck.sh running`, the 22 programs and five units, and the workloads `packages`, `docker`, `fuse` and `apps` passed. `desktop` did not run, since the release takes one more kernel.
 
@@ -369,3 +369,33 @@ On 22 December from 14:42 the LENOVO ran 77340076c636 (kernel 5322eaeb9721), the
 `pixels.py` called 2 of 85 pictures wrong. In each, one line of pixels just outside the moving window's last place, in the window that stands still, had nearly the right brightness and a wrong colour; the moving window had not covered it in that step or the ones beside it, and the next picture was right. A lost or late page would change the brightness too, so this is the video's coding of colour at the edge of what changed.
 
 The records are in `build/runs/case1-final` and `case1-final2` of the clone that ran them, on the testing host.
+
+## The release's last kernel
+
+On 22 December from 16:16 the LENOVO ran 1a170f6cff46 (kernel fb5712b9756a), the kernel's files of cd3517d0c, in which an i915 buffer may take up to 32 pages at or below the min watermark, on the same system. `draw-wait.md` has the draws' proof of 16:21 on this start. What follows ran after it.
+
+**Case 1.** It passed, from 16:37:36 for 1883 s, with 4 GiB in the tmpfs.
+
+| Part | SSH logins, failed | Median | Longest | Over 1, 2, 3 s |
+|---|---|---|---|---|
+| before the filler | 461, 0 | 0.73 s | 2.27 s | 109, 1, 0 |
+| from the filler on | 476, 0 | 1.22 s | 2.29 s | 370, 8, 0 |
+
+* Of 1679 gaps between new pictures the median was 1.08 s, 41 were over 1.5 s, 6 over 2 s and the longest was 2.29 s. None of the 31 connections was dropped.
+* Ping's longest gap was 0.80 s. The testing host did not stand still.
+* The four programs lived to the end, swap in use was at most 7664348 kB, MemAvailable at least 569604 kB, the tmpfs read back with 0 bad pages, no process was killed for memory, `page refusals` stayed at 0, and none of the real home's 272,450 files was newer than the start.
+* Beside the run of 15:19 on 5322eaeb9721, one run of each, the figures differ little and both ways: the change of the buffers' pages neither shortens nor lengthens the pictures' gaps in this load.
+* Nothing records how long a graphics call takes, so the run cannot say whether one took over 1 s. The kernel's log has no line of the i915 driver's from the case. The big lock's longest wait since the start was 0.57 s, behind a fork that held it.
+
+**The release's checks of the system.** `nixcheck.sh running`, the 22 programs and five units, and the workloads `packages`, `docker`, `fuse`, `apps` and `desktop` passed. In `desktop` the GPU retired 1324 requests in 10 s, 300 frames of H.264 were coded and 279 decoded on the video ring, and none of the tone's 218 periods was short or missed.
+
+**The encoder's fall and return.** The GPU's encoder failed for 12 s in each of two connections.
+
+| | First | Second |
+|---|---|---|
+| software coded the next picture after | 0.11 s | 0.25 s |
+| the GPU coded again after the failures ended | 4.6 s | 5.2 s |
+
+`pixels.py` called 2 of 88 pictures wrong, at the same two steps, in the same squares and along the same lines of pixels as on 5322eaeb9721: the row under the moving window's lower edge and the column right of its right edge, up to 11 of 255 off in brightness and wrong in colour. A page lost by chance would not fall on the same lines in two runs, so what is on the screen decides them, as the video's coding of colour does.
+
+The records are in `build/runs/case1-next` and `6762-next` of the clone that ran them, on the testing host.
