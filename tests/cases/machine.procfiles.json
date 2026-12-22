@@ -598,6 +598,26 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "proc-tcp6-netns",
+          "checks": "/proc/net/tcp6 lists, to a child in a new network namespace, the child's own listener on ::1 alone, and to the parent its own listener and not the child's",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "diag-tcp-netns",
+          "checks": "a NETLINK_SOCK_DIAG dump of IPv4's TCP sockets lists, to a child in a new network namespace, the child's own listener on 127.0.0.1 alone, and to the parent its own listener and not the child's",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "diag-tcp6-netns",
+          "checks": "a NETLINK_SOCK_DIAG dump of IPv6's TCP sockets lists, to a child in a new network namespace, the child's own listener on ::1 alone, and to the parent its own listener and not the child's",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "diag-socket-netns",
+          "checks": "a dump that the child asks of the parent's NETLINK_SOCK_DIAG socket lists the parent's listener and not the child's, since a dump goes by its socket's namespace",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "netdev-status",
           "checks": "the command exits zero, returns bounded output and reports no missing input file",
           "source": "scenario"

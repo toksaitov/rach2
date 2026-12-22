@@ -208,6 +208,7 @@ int socket_count(int type)
 
 int socket_snapshot(int family, int type, struct socket_row **rows)
 {
+    const struct netns *ns = net_ns_here();
     const socket_t *s;
     struct socket_row *out;
     uint32_t flags;
@@ -225,8 +226,7 @@ int socket_snapshot(int family, int type, struct socket_row **rows)
     n = 0;
     flags = net_lock();
     for (s = sockets; s && n < room; s = s->next) {
-        if (!socket_counted(s, family, type) ||
-            s->ns != (net_ns_seen() ? NULL : (const struct netns *)proc_netns(current_proc))) {
+        if (!socket_counted(s, family, type) || s->ns != ns) {
             continue;
         }
         out[n].local_port = type == SOCK_RAW ? s->protocol : s->local_port;

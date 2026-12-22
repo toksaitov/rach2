@@ -324,34 +324,44 @@ static void ipv6_rows(void)
     }
 }
 
-/** Bind `fd` to a free port of 127.0.0.1 and listen: the port, or -1. */
-static int listen_loopback(int fd)
+/** Bind `fd` to a free port of the loopback of `family` and listen: the port,
+ * or -1. */
+static int listen_loopback(int fd, int family)
 {
+    struct sockaddr_in6 a6;
     struct sockaddr_in a;
+    struct sockaddr *at = (struct sockaddr *)&a;
     socklen_t len = sizeof(a);
 
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 1) != 0 ||
-        getsockname(fd, (struct sockaddr *)&a, &len) != 0) {
+    memset(&a6, 0, sizeof(a6));
+    a6.sin6_family = AF_INET6;
+    a6.sin6_addr = in6addr_loopback;
+    if (family == AF_INET6) {
+        at = (struct sockaddr *)&a6;
+        len = sizeof(a6);
+    }
+    if (fd < 0 || bind(fd, at, len) != 0 || listen(fd, 1) != 0 || getsockname(fd, at, &len) != 0) {
         return -1;
     }
-    return ntohs(a.sin_port);
+    return ntohs(family == AF_INET6 ? a6.sin6_port : a.sin_port);
 }
 
-/** Count the listeners in /proc/net/tcp, 0 when it cannot be read, and set
- * `*found` when one of them is at `port`. */
-static int listeners(int port, int *found)
+/** Count the listeners in the table `path`, 0 when it cannot be read, and
+ * set `*found` when one of them is at `port`. */
+static int listeners(const char *path, int port, int *found)
 {
     char line[512];
     unsigned at, state;
     int n = 0;
-    FILE *f = fopen("/proc/net/tcp", "r");
+    FILE *f = fopen(path, "r");
 
     *found = 0;
     while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
-        if (sscanf(line, " %*d: %*8x:%4x %*8x:%*4x %2x", &at, &state) == 2 && state == 0x0a) {
+        if (sscanf(line, " %*d: %*[0-9A-F]:%4x %*[0-9A-F]:%*4x %2x", &at, &state) == 2 &&
+            state == 0x0a) {
             n++;
             *found |= (int)at == port;
         }
@@ -362,65 +372,184 @@ static int listeners(int port, int *found)
     return n;
 }
 
+/* The parts of <linux/netlink.h>, <linux/sock_diag.h> and
+ * <linux/inet_diag.h> that a dump of the TCP listeners takes. */
+#define NETLINK_SOCK_DIAG   4
+#define SOCK_DIAG_BY_FAMILY 20
+#define NLM_F_ROOT_REQUEST  0x301 /* NLM_F_REQUEST | NLM_F_DUMP */
+#define NLMSG_DONE          3
+#define TCPF_LISTEN         (1u << 10)
+struct diag_request {
+    unsigned len;
+    unsigned short type, flags;
+    unsigned seq, pid;
+    unsigned char family, protocol, ext, pad;
+    unsigned states;
+    unsigned short sport, dport;
+    unsigned src[4], dst[4], interface, cookie[2];
+};
+
+/** Count the TCP listeners of `family` that a dump asked of the
+ * NETLINK_SOCK_DIAG socket `nl` gives, or -1 when it fails, and set `*found`
+ * when one of them is at `port`. */
+static int diag_listeners(int nl, int family, int port, int *found)
+{
+    static unsigned buf[8192];
+    struct diag_request r;
+    int n = 0;
+
+    *found = 0;
+    memset(&r, 0, sizeof(r));
+    r.len = sizeof(r);
+    r.type = SOCK_DIAG_BY_FAMILY;
+    r.flags = NLM_F_ROOT_REQUEST;
+    r.family = (unsigned char)family;
+    r.protocol = IPPROTO_TCP;
+    r.states = TCPF_LISTEN;
+    if (send(nl, &r, sizeof(r), 0) != (ssize_t)sizeof(r)) {
+        return -1;
+    }
+    for (;;) {
+        ssize_t got = recv(nl, buf, sizeof(buf), 0);
+        size_t at = 0;
+
+        if (got <= 0) {
+            return -1;
+        }
+        while (at + 16 <= (size_t)got) {
+            const unsigned char *m = (const unsigned char *)buf + at;
+            unsigned len;
+            unsigned short type;
+
+            memcpy(&len, m, sizeof(len));
+            memcpy(&type, m + 4, sizeof(type));
+            if (type == NLMSG_DONE) {
+                return n;
+            }
+            /* struct inet_diag_msg: four bytes, then the local port. */
+            if (type != SOCK_DIAG_BY_FAMILY || len < 16 + 6) {
+                return -1;
+            }
+            n++;
+            *found |= (m[16 + 4] << 8 | m[16 + 5]) == port;
+            at += (len + 3u) & ~3u;
+        }
+    }
+}
+
+/* What `netns_rows` reads the listeners by: the two tables of /proc/net and
+ * the socket diagnosis's dump of each family. */
+#define NS_VIEWS 4
+static const char *const ns_tables[2] = {"/proc/net/tcp", "/proc/net/tcp6"};
+static const char *const ns_rows[NS_VIEWS] = {"proc-tcp-netns", "proc-tcp6-netns", "diag-tcp-netns",
+                                              "diag-tcp6-netns"};
+
+/** Read view `v`, a dump on `nl`, for `ports`' listener of its family. */
+static int ns_view(int v, int nl, const int *ports, int *found)
+{
+    if (v < 2) {
+        return listeners(ns_tables[v], ports[v], found);
+    }
+    return diag_listeners(nl, v == 2 ? AF_INET : AF_INET6, ports[v - 2], found);
+}
+
+/** Listen on both loopbacks, setting `ports`; 0, or -1. */
+static int ns_listen(int *fd, int *ports)
+{
+    fd[0] = socket(AF_INET, SOCK_STREAM, 0);
+    fd[1] = socket(AF_INET6, SOCK_STREAM, 0);
+    ports[0] = listen_loopback(fd[0], AF_INET);
+    ports[1] = listen_loopback(fd[1], AF_INET6);
+    return ports[0] < 0 || ports[1] < 0 ? -1 : 0;
+}
+
 /**
- * Check that /proc/net/tcp lists the connections of the reader's network
- * namespace: a child in a new one, which listens on that namespace's
- * loopback, reads its own listener alone, and the parent its own and not the
- * child's.
+ * The child of `netns_rows`, in a new network namespace with the loopback
+ * up: listen there, write the ports and then a byte for each view, 1 when it
+ * lists the child's own listener alone, and one for the dump on the parent's
+ * socket `old`, 1 when it lists the parent's and not the child's; then wait
+ * for `done` to close, with the listeners open.
+ */
+static void netns_child(int old, const int *mine, int up, int done)
+{
+    int s, nl, v, n, found, other, fd[2], theirs[2];
+    struct ifreq ifr;
+    char held[NS_VIEWS + 1];
+
+    if (unshare(CLONE_NEWNET) != 0) {
+        _exit(2);
+    }
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    ifr.ifr_flags = IFF_UP;
+    if (ioctl(s, SIOCSIFFLAGS, &ifr) != 0 || ns_listen(fd, theirs) != 0) {
+        _exit(3);
+    }
+    nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG);
+    for (v = 0; v < NS_VIEWS; v++) {
+        n = ns_view(v, nl, theirs, &found);
+        ns_view(v, nl, mine, &other);
+        held[v] = n == 1 && found && (!other || mine[v % 2] == theirs[v % 2]);
+    }
+    ns_view(2, old, mine, &found);
+    ns_view(2, old, theirs, &other);
+    held[NS_VIEWS] = found && (!other || mine[0] == theirs[0]);
+    if (write(up, theirs, sizeof(theirs)) != (ssize_t)sizeof(theirs) ||
+        write(up, held, sizeof(held)) != (ssize_t)sizeof(held) || read(done, held, 1) != 0) {
+        _exit(4);
+    }
+    _exit(0);
+}
+
+/**
+ * Check that the tables of /proc/net and the socket diagnosis list the TCP
+ * listeners of one network namespace: to a child in a new one its own alone,
+ * and to the parent its own and not the child's. The tables go by the
+ * reader's namespace, and a dump by its socket's, as in Linux: the parent's
+ * socket gives the child the parent's listeners.
  */
 static void netns_rows(void)
 {
-    int mine, theirs = -1, found, other, n, fd, up[2], done[2];
-    int status = -1;
-    struct ifreq ifr;
-    char c = 0;
+    int v, n, nl, found, other, fd[2], mine[2], theirs[2] = {-1, -1}, up[2], done[2];
+    char held[NS_VIEWS + 1] = {0};
     pid_t pid;
 
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    mine = listen_loopback(fd);
-    if (mine < 0 || pipe(up) != 0 || pipe(done) != 0) {
-        check("proc-tcp-netns", 0, "no listener or pipes to begin with");
+    nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG);
+    if (nl < 0 || ns_listen(fd, mine) != 0 || pipe(up) != 0 || pipe(done) != 0) {
+        check(ns_rows[0], 0, "no listeners, diagnosis socket or pipes to begin with");
         return;
     }
     pid = fork();
     if (pid == 0) {
-        int s, l;
-
         close(up[0]);
         close(done[1]);
-        close(fd);
-        if (unshare(CLONE_NEWNET) != 0) {
-            _exit(2);
-        }
-        s = socket(AF_INET, SOCK_DGRAM, 0);
-        memset(&ifr, 0, sizeof(ifr));
-        strcpy(ifr.ifr_name, "lo");
-        ifr.ifr_flags = IFF_UP;
-        l = socket(AF_INET, SOCK_STREAM, 0);
-        if (ioctl(s, SIOCSIFFLAGS, &ifr) != 0 || (theirs = listen_loopback(l)) < 0) {
-            _exit(3);
-        }
-        n = listeners(theirs, &found);
-        listeners(mine, &other);
-        if (write(up[1], &theirs, sizeof(theirs)) != (ssize_t)sizeof(theirs) ||
-            read(done[0], &c, 1) != 0) {
-            _exit(4);
-        }
-        _exit(n == 1 && found && (!other || mine == theirs) ? 0 : 5);
+        close(fd[0]);
+        close(fd[1]);
+        netns_child(nl, mine, up[1], done[0]);
     }
     close(up[1]);
     close(done[0]);
-    n = pid > 0 && read(up[0], &theirs, sizeof(theirs)) == (ssize_t)sizeof(theirs);
-    listeners(mine, &found);
-    listeners(theirs, &other);
+    n = pid > 0 && read(up[0], theirs, sizeof(theirs)) == (ssize_t)sizeof(theirs) &&
+        read(up[0], held, sizeof(held)) == (ssize_t)sizeof(held);
+    for (v = 0; v < NS_VIEWS; v++) {
+        ns_view(v, nl, mine, &found);
+        ns_view(v, nl, theirs, &other);
+        check(ns_rows[v], n && held[v] && found && (!other || mine[v % 2] == theirs[v % 2]),
+              held[v] ? "the first namespace did not list its own listeners alone"
+                      : "the new namespace did not list its own listener alone");
+    }
+    check(
+        "diag-socket-netns", n && held[NS_VIEWS],
+        "a dump on a socket of the first namespace, asked from another, did not list the first's");
     close(done[1]);
     if (pid > 0) {
-        waitpid(pid, &status, 0);
+        waitpid(pid, NULL, 0);
     }
-    check("proc-tcp-netns", n && status == 0 && found && (!other || mine == theirs),
-          "/proc/net/tcp did not list the reader's network namespace's listeners alone");
     close(up[0]);
-    close(fd);
+    close(nl);
+    close(fd[0]);
+    close(fd[1]);
 }
 
 /** Check the network table field count and traffic counters. */

@@ -55,6 +55,12 @@ int net_ns_seen(void)
     return 1;
 }
 
+/** The namespace of every caller: the first. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
 /** Own every address: no row receives a datagram. */
 int net_addr_local(net_addr_t a)
 {

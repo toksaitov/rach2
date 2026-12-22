@@ -113,6 +113,8 @@ raw socket's protocol in an
 attribute; the states are TCP's numbers, a datagram socket being 1 when
 connected and 7 otherwise.
 A listener bound to any address has 0.0.0.0 or ::.
+The sockets are those of the network namespace the netlink socket was made
+in.
 An
 .Dv AF_INET6
 socket's IPv4 peer is given as a mapped address, ::ffff:a.b.c.d, and a

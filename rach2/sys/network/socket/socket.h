@@ -597,11 +597,11 @@ struct socket_row {
 
 /**
  * Copy the sockets of `family`, AF_INET or AF_INET6, and `type`, SOCK_DGRAM
- * or SOCK_RAW, in the calling process's network namespace into an array
- * from the heap at `*rows`, and return the row count. With no socket of the
- * kind, `*rows` is NULL and the count 0; otherwise the caller frees the
- * array, even with no rows. Returns -1 when the array cannot be allocated.
- * Takes `net_lock` itself.
+ * or SOCK_RAW, in the network namespace the caller acts in (`net_ns_here`)
+ * into an array from the heap at `*rows`, and return the row count. With no
+ * socket of the kind, `*rows` is NULL and the count 0; otherwise the caller
+ * frees the array, even with no rows. Returns -1 when the array cannot be
+ * allocated. Takes `net_lock` itself.
  */
 int socket_snapshot(int family, int type, struct socket_row **rows);
 

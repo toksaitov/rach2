@@ -4018,8 +4018,10 @@ static uint32_t diag_protocol(const uint8_t *r, uint32_t body)
  * type other than SOCK_DIAG_BY_FAMILY is EINVAL. A request that is not a
  * dump is for one socket, and is answered for AF_UNIX alone
  * (`diag_unix_one`), with an acknowledgement when it asks for one; for
- * another family it is EOPNOTSUPP. In a network namespace other than the
- * first the dump is empty, since its sockets are in no table. */
+ * another family it is EOPNOTSUPP. A dump of the inet families gives the
+ * sockets of the network namespace of the socket asked, as Linux's goes by
+ * sock_net(skb->sk). One of AF_UNIX asked in a namespace other than the
+ * first is empty, since a local socket keeps no namespace here. */
 static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16_t flags,
                         uint32_t body)
 {
@@ -4038,7 +4040,7 @@ static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, u
         }
         return;
     }
-    if (!net_ns_seen()) {
+    if (r[0] == AF_UNIX && !net_ns_seen()) {
         end_msg(b, 0, 0);
         return;
     }
