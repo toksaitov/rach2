@@ -2817,20 +2817,6 @@ int vm_resident(uintptr_t addr, uintptr_t len, int write)
     return ready;
 }
 
-int vm_ready_held(uintptr_t addr, uintptr_t len, int write)
-{
-    uintptr_t end = addr + len;
-
-    if (len == 0 || (current_proc && proc_window_covers(current_proc, addr, len))) {
-        return 1;
-    }
-    if (addr < USER_ADDR_MIN || end < addr || end > USER_ADDR_MAX || !current_proc ||
-        !current_proc->mm) {
-        return 0;
-    }
-    return range_ready(current_proc->mm, addr, end, write);
-}
-
 /** Let `mm`'s regions' lock go, which the caller holds once to read
  * (`mmap_may_drop`), wait under the big lock for the frames a page that was
  * refused one needs (`mem_call_wait`), and take the regions' lock again
@@ -2884,66 +2870,32 @@ static int prefault_locked(struct mm *mm, uintptr_t addr, uintptr_t end, int wri
 /**
  * The resolution of one page may sleep, reading a file or writing a cache
  * back, with the regions' lock let go, and another thread may meanwhile
- * unmap or protect a page already brought in, which the kernel would then
- * touch and fault on with no way to recover. So once every page is in, the
+ * unmap or protect a page already brought in. So once every page is in, the
  * range is checked again with the lock held and nothing that sleeps, and
  * brought in again when a page went. A range that wraps is refused, since
  * the loop would end early and leave its tail unbacked. A kernel buffer the
- * thread opened to the checks (`user_window_open`) is present already. The
- * lock is given back on return; a caller that touches the range after holds
- * it across both (`vm_user_begin`), or holds the big lock, which keeps the
- * pages present until it sleeps (`vm_resident`).
+ * thread opened to the checks (`user_window_open`) is present already.
  */
 int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
 {
-    int rc = vm_user_begin(addr, len, write);
-
-    if (rc > 0) {
-        vm_user_end();
-    }
-    return rc >= 0;
-}
-
-int vm_user_begin(uintptr_t addr, uintptr_t len, int write)
-{
+    uintptr_t end = addr + len;
     struct mm *mm;
-    uintptr_t end;
+    int ok;
 
     if (!current_proc || current_proc->mm == NULL) {
-        return -1;
-    }
-    if (len == 0 || proc_window_covers(current_proc, addr, len)) {
-        return 0;
-    }
-    end = addr + len;
-    if (end < addr) {
-        return -1;
-    }
-    mm = current_proc->mm;
-    mmap_read_lock(mm);
-    if (!prefault_locked(mm, addr, end, write)) {
-        mmap_unlock(mm);
-        return -1;
-    }
-    return 1;
-}
-
-void vm_user_end(void)
-{
-    mmap_unlock(current_proc->mm);
-}
-
-int vm_prefault_held(uintptr_t addr, uintptr_t len, int write)
-{
-    uintptr_t end = addr + len;
-
-    if (!current_proc || current_proc->mm == NULL || end < addr) {
         return 0;
     }
     if (len == 0 || proc_window_covers(current_proc, addr, len)) {
         return 1;
     }
-    return prefault_locked(current_proc->mm, addr, end, write);
+    if (end < addr) {
+        return 0;
+    }
+    mm = current_proc->mm;
+    mmap_read_lock(mm);
+    ok = prefault_locked(mm, addr, end, write);
+    mmap_unlock(mm);
+    return ok > 0;
 }
 
 void paging_zap_note(struct mm *mm)
@@ -3866,12 +3818,18 @@ static void fault_oom(isr_params_t *params)
  * the instruction runs again, an allocation refused during a sleepable
  * kernel copy is to run again after OOM reclaim, or a user's fault is to
  * run again after its
- * signals (`fault_retry`), or a kernel fault in a user copy resumes at the
- * copy's fixup, which returns the bytes it left (`arch_user_copy_fixup`);
- * 0 when the fault goes on to be ended.
+ * signals (`fault_retry`), or a fault in the kernel's own access to user
+ * memory resumes at the access's fixup, which ends it (`arch_user_fixup`);
+ * 0 when the fault goes on to be ended. While the thread's `user_nofault` is
+ * set, such an access ends at once, with nothing resolved and no lock taken,
+ * since it may run under a spinlock, as Linux's kernel faults with page
+ * faults disabled do (arch/x86/mm/fault.c:1270-1273).
  */
 static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int *key, int *mapped)
 {
+    if (!FAULT_USER(params) && current_proc->user_nofault) {
+        return arch_user_fixup(params);
+    }
     if (fault_resolve(params, addr, write, key, mapped)) {
         return 1;
     }
@@ -3884,7 +3842,7 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
             return 1;
         }
     }
-    return arch_user_copy_fixup(params);
+    return arch_user_fixup(params);
 }
 
 /**
@@ -3927,16 +3885,16 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
  * Every panic here, the page-cache window's among them, follows the fault's
  * note for the report (`note_fault`), written just before it, so that no
  * path that returns leaves a note behind. A kernel-mode fault at a user
- * address that no resolution serves, in the copy of the usercopy helpers
- * (`arch_user_copy`), resumes at the copy's fixup, which ends it short, as
- * Linux's kernel faults end at an exception table's entry
+ * address that no resolution serves, in an access of the usercopy helpers
+ * (usercopy.s), resumes at the access's fixup, which ends it, as Linux's
+ * kernel faults end at an exception table's entry
  * (`kernelmode_fixup_or_oops`, arch/x86/mm/fault.c:721-728). What is left
- * panics: the helpers that touch user memory otherwise check it first, so
- * another kernel-mode fault here, or one with no user context, is a kernel
- * bug. One in the guard page below the running thread's kernel stack is
- * that stack running out, and the panic says so. Most overruns do not
- * reach this handler: the fault's own frame would be pushed into the same
- * guard, and the processor raises a double fault instead
+ * panics: only those accesses may touch user memory that is not known to
+ * stay present, so another kernel-mode fault here, or one with no user
+ * context, is a kernel bug. One in the guard page below the running thread's
+ * kernel stack is that stack running out, and the panic says so. Most
+ * overruns do not reach this handler: the fault's own frame would be pushed
+ * into the same guard, and the processor raises a double fault instead
  * (`isr_double_fault`).
  */
 static void page_fault(isr_params_t *params, uintptr_t fault_address)

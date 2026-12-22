@@ -502,17 +502,42 @@ void arch_aes_decrypt4(const uint8_t *dk, uint8_t *b);
  * processor's string moves, and return the bytes not copied, 0 when all
  * were. A fault on a user page is resolved by the page fault handler as a
  * user's fault would be, and one it cannot resolve ends the copy at the
- * first byte that faults (`arch_user_copy_fixup`), a faulting word being
+ * first byte that faults (`arch_user_fixup`), a faulting word being
  * retried byte by byte, as Linux's copy_user_generic ends at its exception
  * table's entry (arch/x86/lib/copy_user_64.S). Interrupts may be
  * on; the copy may sleep in the resolution of a fault.
  */
 size_t arch_user_copy(void *dst, const void *src, size_t n);
 
-/** For a page fault the handler could not resolve, in kernel mode: when it
- * was taken in `arch_user_copy`, point the frame at the copy's return of
- * what it left and return 1; else return 0. */
-int arch_user_copy_fixup(isr_params_t *p);
+/* What the string calls below answer when a fault was not resolved. */
+#define ARCH_USER_FAULT ((size_t)-1)
+
+/**
+ * Copy the string at the user address `src` to `dst` with its NUL, at most
+ * `n` bytes, each read once: the length, the NUL not counted, `n` with no
+ * NUL among them, or ARCH_USER_FAULT when a byte's fault was not resolved,
+ * the bytes before it copied. Its faults are `arch_user_copy`'s.
+ */
+size_t arch_user_strcpy(char *dst, const char *src, size_t n);
+
+/** The answer of `arch_user_strcpy`, with nothing copied. */
+size_t arch_user_strlen(const char *src, size_t n);
+
+/** Read the aligned user word at `src` into `*val` in one load: 0, or 1 when
+ * its fault was not resolved. Its faults are `arch_user_copy`'s, or are not
+ * resolved at all while the thread's `user_nofault` is set. */
+int arch_user_load(uint32_t *val, const uint32_t *src);
+
+/** Store `value` in the aligned user word at `dst` if it holds `old`, in one
+ * compare-and-exchange, with what it held in `*prev`: 0, or 1 when its fault
+ * was not resolved, the word as it was. It writes the page either way, so
+ * one that may not be written faults. Its faults are `arch_user_load`'s. */
+int arch_user_cmpxchg(uint32_t *dst, uint32_t old, uint32_t value, uint32_t *prev);
+
+/** For a page fault in kernel mode that was not resolved: when one of the
+ * user accesses above took it, point the frame at that access's return of
+ * its answer for a fault and return 1; else return 0. */
+int arch_user_fixup(isr_params_t *p);
 
 /** Copy `words` machine words from `src` to `dst`, which do not overlap, by
  * the processor's string instructions; defined where cpu.h defines

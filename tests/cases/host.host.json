@@ -1731,6 +1731,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "usercopy",
+          "checks": "tests/host/usercopy_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "uvc",
           "checks": "tests/host/uvc_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"

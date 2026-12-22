@@ -394,30 +394,13 @@ int map_user_frame(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags,
  * that a refused frame starts has ended without one (`mem_call_wait`),
  * when the range wraps, or when there is no current address space, and
  * the caller then answers -EFAULT. It may sleep. A 1 holds, for a caller
- * under the big lock, until it sleeps; one without the big lock holds the
- * regions' lock across the resolution and its use instead
- * (`vm_user_begin`).
+ * under the big lock, until it sleeps. For any other it says only that the
+ * range was there: another thread's unmap or reclaim may take a page at
+ * once, the regions' lock held to read or not, so such a caller reaches the
+ * range through the calls of usercopy.h, whose faults bring a page in again
+ * or end them.
  */
 int vm_prefault_range(uintptr_t addr, uintptr_t len, int write);
-
-/**
- * `vm_prefault_range` with the current address space's regions' lock held
- * to read on success, so that the range stays as it was found until
- * `vm_user_end`, as the copies of usercopy.c hold it. 1 with the lock held;
- * 0 with nothing held, for an empty range or one the thread opened to the
- * checks; -1, with nothing held, where `vm_prefault_range` answers 0. The
- * caller holds no regions' lock of its own address space already, since
- * the resolution must be able to let it go. May sleep.
- */
-int vm_user_begin(uintptr_t addr, uintptr_t len, int write);
-
-/** Give back the lock a 1 from `vm_user_begin` left held. */
-void vm_user_end(void);
-
-/** `vm_prefault_range` for a caller that holds the current address space's
- * regions' lock to read already, once, so that a page's fill may let it go
- * and take it again: 1 with the range in, 0 as `vm_prefault_range`. */
-int vm_prefault_held(uintptr_t addr, uintptr_t len, int write);
 
 /** Clear `bits` in the present entry of `mm` at the user address `addr`, a
  * mark a pin or a guest's mapping ends, under the page-table lock, so that
@@ -439,20 +422,6 @@ void paging_entry_clear(struct mm *mm, uintptr_t addr, pte_t bits);
  * pages in (`vm_prefault_range`). Any context but an interrupt.
  */
 int vm_resident(uintptr_t addr, uintptr_t len, int write);
-
-/**
- * Whether every page of the user range [addr, addr + len) of the current
- * process is present and allows the access, a write when `write` says so,
- * found by walking the page tables with no fault and no sleep, for a caller
- * that holds the current address space's regions' lock to read and runs
- * under a spinlock or with interrupts off: 1 or 0. It is 1 for an empty
- * range and one the thread opened to the checks (`user_window_open`), and 0
- * outside user space. A 1 holds until the caller lets the regions' lock go,
- * as it holds for the copies (`vm_user_begin`); the futex calls read and
- * exchange their words under their bucket locks so, as Linux's
- * futex_get_value_locked does with page faults off.
- */
-int vm_ready_held(uintptr_t addr, uintptr_t len, int write);
 
 /**
  * Move the count of zaps of `mm` (`struct mm`'s `zaps`) for a change made

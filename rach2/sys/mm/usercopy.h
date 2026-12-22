@@ -5,7 +5,7 @@
  * dereferenced it: `copy_from_user` and `copy_to_user` copy with no lock
  * and bring in a page that is not present in the page fault handler, as a
  * user's access would, ending short at a page it cannot serve, and the
- * others back every page of their range before they touch it. User
+ * others make their accesses in the same way. User
  * pointers are marked __user (lib/kuser.h), so that sparse reports one
  * dereferenced outside these helpers. Linux has the same names; BSD has
  * copyin, copyout and copyinstr.
@@ -94,26 +94,25 @@ size_t copy_to_user_left(void __user *dst, const void *src, size_t n);
 
 /**
  * Read the aligned 32-bit user word at `src` into `*val` in one load, which a
- * store from another processor cannot tear, after the checks and the backing
- * `copy_from_user` makes; 0, or -EFAULT for an address that is not aligned
- * or that `copy_from_user` would answer with -EFAULT.
+ * store from another processor cannot tear, with the checks and the faults
+ * of `copy_from_user`; 0, or -EFAULT for an address that is not aligned or
+ * that `copy_from_user` would answer with -EFAULT.
  */
 int get_user_u32(uint32_t *val, uintptr_t src);
 
 /**
  * Store `value` in the aligned 32-bit user word at `dst` if it holds `old`,
  * in one compare-and-exchange no other processor's access comes between,
- * after the checks and the backing `copy_to_user` makes; what the word held
+ * with the checks and the faults of `copy_to_user`; what the word held
  * goes to `*prev`. 0, or -EFAULT for an address that is not aligned or that
  * `copy_to_user` would answer with -EFAULT.
  */
 int cmpxchg_user_u32(uintptr_t dst, uint32_t old, uint32_t value, uint32_t *prev);
 
 /**
- * `get_user_u32` for a caller that holds the current address space's
- * regions' lock to read and may not sleep, as under a spinlock: the word is
- * read in one load only when its page is present and readable now
- * (`vm_ready_held`), and nothing is brought in. 0, or -EFAULT for an address
+ * `get_user_u32` for a caller that may not sleep, as under a spinlock: a
+ * fault of the load is not resolved and nothing is brought in
+ * (`struct process`'s `user_nofault`). 0, or -EFAULT for an address
  * that is not aligned or not in user space, or whose page is not there, in
  * which case the caller lets its locks go, brings the page in
  * (`vm_prefault_range`) and tries again, as Linux's futex_get_value_locked
@@ -123,15 +122,15 @@ int get_user_u32_nofault(uint32_t *val, uintptr_t src);
 
 /**
  * `cmpxchg_user_u32` under the same conditions as `get_user_u32_nofault`,
- * the page present and writable now, as Linux's futex_cmpxchg_value_locked
- * (kernel/futex/core.c:455): 0, with what the word held in `*prev`, or
- * -EFAULT, which leaves the word as it was.
+ * as Linux's futex_cmpxchg_value_locked (kernel/futex/core.c:455): 0, with
+ * what the word held in `*prev`, or -EFAULT for a page that is not there or
+ * not writable now, which leaves the word as it was.
  */
 int cmpxchg_user_u32_nofault(uintptr_t dst, uint32_t old, uint32_t value, uint32_t *prev);
 
 /**
  * Copy the NUL-terminated string at the user address `src` into `dst`, at
- * most `n` bytes. Each page is backed as the copy reaches it, so a string
+ * most `n` bytes. Each page is brought in as the copy reaches it, so a string
  * that ends before a page outside every region is copied. Returns the
  * length, the NUL not counted but copied; -EINVAL for an `n` of 0; -EFAULT
  * when a byte lies outside user space or cannot be read; -ENAMETOOLONG when
@@ -142,8 +141,8 @@ int strncpy_from_user(char *dst, const char __user *src, uint32_t n);
 
 /**
  * The length of the NUL-terminated string at the user address `src`, the
- * NUL not counted, when its NUL is among the first `n` bytes; the pages are
- * backed as `strncpy_from_user` backs them. -ENAMETOOLONG when the NUL is
+ * NUL not counted, when its NUL is among the first `n` bytes; the pages come
+ * in as `strncpy_from_user`'s do. -ENAMETOOLONG when the NUL is
  * not there, -EFAULT for an address the caller may not read, and -EINVAL
  * for an `n` of 0. The string can change before the caller reads it again,
  * so a copy after bounds itself by this length.

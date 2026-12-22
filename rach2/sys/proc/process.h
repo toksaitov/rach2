@@ -624,6 +624,10 @@ struct process {
     /* The frame allocator refused this thread a user page since its last
      * page fault began: the fault is one of memory, not of the address. */
     uint32_t frame_refused;
+    /* Nonzero while a fault of the thread's own access to user memory in the
+     * kernel is not to be resolved and ends the access, as under Linux's
+     * pagefault_disable (`get_user_u32_nofault`). */
+    uint32_t user_nofault;
     /* Frames the thread may still take just above the reserve while those
      * frames are kept for threads that were refused one (`mem_may_take`):
      * a refusal sets it to FRAME_TURN, and each frame so taken uses one.

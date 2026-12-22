@@ -453,11 +453,17 @@ uintptr_t arch_fault_address(void)
     return fault_cr2;
 }
 
-/** 0: no fault here is a kernel copy's, so none has a fixup. */
-int arch_user_copy_fixup(isr_params_t *p)
+/* Whether a fault here is one of the user accesses', and the times the
+ * handler asked for its fixup. */
+static int fault_in_access;
+static uint32_t fixups;
+
+/** The fixup of a user access: there while a row says that one faulted. */
+int arch_user_fixup(isr_params_t *p)
 {
     (void)p;
-    return 0;
+    fixups++;
+    return fault_in_access;
 }
 
 /** 0. */
@@ -1252,6 +1258,36 @@ static void zap_rows(void)
     ram_obj.busy = 0;
 }
 
+/**
+ * A fault of the kernel's own access to a user page: with the thread's
+ * `user_nofault` set it ends at the access's fixup, with nothing brought in
+ * and the regions' lock not asked for, and with it clear the page comes in.
+ */
+static void nofault_rows(void)
+{
+    isr_params_t params;
+
+    k_memset(&params, 0, sizeof(params));
+    params.vector = 14; /* a read, from kernel mode, of a page not present */
+    fault_cr2 = VA_RAM + 0x20;
+    fault_in_access = 1;
+    fixups = 0;
+    sent_signo = 0;
+    proc_a.user_nofault = 1;
+    _page_fault_handler(&params);
+    check(fixups == 1 && sent_signo == 0 && pte_of(&dir_a, VA_RAM) == 0,
+          "an access that may not fault ends at its fixup, and nothing is mapped");
+    proc_a.user_nofault = 0;
+    _page_fault_handler(&params);
+    check(fixups == 1 && sent_signo == 0 && pte_of(&dir_a, VA_RAM) != 0,
+          "one that may brings its page in and runs again");
+    fault_cr2 = VA_DEV;
+    _page_fault_handler(&params);
+    check(fixups == 2 && sent_signo == 0 && pte_of(&dir_a, VA_DEV) == 0,
+          "and one whose page is gone ends at its fixup, with no signal");
+    fault_in_access = 0;
+}
+
 /** munmap and exit drop the last references, and the object's goes once. */
 static void exit_rows(void)
 {
@@ -1369,6 +1405,7 @@ int main(void)
     access_rows();
     fork_rows();
     zap_rows();
+    nofault_rows();
     exit_rows();
     dir_free(&dir_a);
     dir_free(&dir_b);

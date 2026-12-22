@@ -62,8 +62,8 @@
 #include "mm/usercopy.c"
 #include "proc/mutex.c"
 
-/** The compare-and-exchange of the mutex's and the rwsem's words and of
- * `cmpxchg_user_u32`, on the host's one thread. */
+/** The compare-and-exchange of the mutex's and the rwsem's words, on the
+ * host's one thread. */
 unsigned int arch_atomic_cmpxchg(volatile unsigned int *p, unsigned int old, unsigned int value)
 {
     unsigned int was = *p;
@@ -452,21 +452,6 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
-/** `vm_user_begin` over the model: the range brought in by
- * `vm_prefault_range`, 1 as with the regions' lock held, which the model
- * does not keep; 0 for an empty range and -1 where the prefault fails. */
-int vm_user_begin(uintptr_t addr, uintptr_t len, int write)
-{
-    if (len == 0) {
-        return 0;
-    }
-    return vm_prefault_range(addr, len, write) ? 1 : -1;
-}
-
-/** End what `vm_user_begin` began: nothing to give back. */
-void vm_user_end(void)
-{}
-
 /**
  * `arch_user_copy` over the model: the pages of the user end are touched in
  * order, and one that is not present for the access faults and is brought
@@ -495,24 +480,6 @@ size_t arch_user_copy(void *dst, const void *src, size_t n)
     return 0;
 }
 
-/** `vm_prefault_held`: the model's prefault. */
-int vm_prefault_held(uintptr_t addr, uintptr_t len, int write)
-{
-    return vm_prefault_range(addr, len, write);
-}
-
-/** The regions' lock of the string copies: the model has none. */
-void mmap_read_lock(struct mm *mm)
-{
-    (void)mm;
-}
-
-/** Give back what `mmap_read_lock` took: nothing. */
-void mmap_unlock(struct mm *mm)
-{
-    (void)mm;
-}
-
 /** Whether every page of [addr, addr + len) is present, with no sleep: 1,
  * or 0 for a page outside the model or not present, which the caller then
  * brings in (`vm_prefault_range`). */
@@ -537,11 +504,81 @@ int vm_resident(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
-/** `vm_ready_held`, which the futex word accesses of usercopy.c ask: the
- * model's `vm_resident`, with no sleep either way. */
-int vm_ready_held(uintptr_t addr, uintptr_t len, int write)
+/** Bring in the user page of [addr, addr + len) for an access of the helpers
+ * below: 1, or 0 when its fault cannot be served, or may not be, with the
+ * thread's `user_nofault` set. */
+static int user_touch(uintptr_t addr, size_t len, int write)
 {
-    return vm_resident(addr, len, write);
+    return vm_resident(addr, len, write) ||
+           (!current_proc->user_nofault && vm_prefault_range(addr, len, write));
+}
+
+/** `arch_user_strcpy` over the model, a byte at a time. */
+size_t arch_user_strcpy(char *dst, const char *src, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        if (!user_touch((uintptr_t)src + i, 1, 0)) {
+            return ARCH_USER_FAULT;
+        }
+        dst[i] = src[i];
+        if (dst[i] == '\0') {
+            return i;
+        }
+    }
+    return n;
+}
+
+/** `arch_user_strlen` over the model, a byte at a time. */
+size_t arch_user_strlen(const char *src, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        if (!user_touch((uintptr_t)src + i, 1, 0)) {
+            return ARCH_USER_FAULT;
+        }
+        if (src[i] == '\0') {
+            return i;
+        }
+    }
+    return n;
+}
+
+/** `arch_user_load` over the model. */
+int arch_user_load(uint32_t *val, const uint32_t *src)
+{
+    if (!user_touch((uintptr_t)src, 4, 0)) {
+        return 1;
+    }
+    *val = *src;
+    return 0;
+}
+
+/** `arch_user_cmpxchg` over the model, on the host's one thread. */
+int arch_user_cmpxchg(uint32_t *dst, uint32_t old, uint32_t value, uint32_t *prev)
+{
+    if (!user_touch((uintptr_t)dst, 4, 1)) {
+        return 1;
+    }
+    *prev = *dst;
+    if (*prev == old) {
+        *dst = value;
+    }
+    return 0;
+}
+
+/** The regions' lock of a pipe's pins: the model has none. */
+void mmap_read_lock(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Give back what `mmap_read_lock` took: nothing. */
+void mmap_unlock(struct mm *mm)
+{
+    (void)mm;
 }
 
 /** Whether a pin may take the page of `addr`: always, since the model has
