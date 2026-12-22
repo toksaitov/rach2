@@ -499,30 +499,35 @@ int32_t intel_wm_check_intermediate(struct intel_crtc *c, struct intel_pipe_wm *
 int intel_wm_update(struct intel_crtc *c, const struct intel_pipe_wm *optimal, int modeset)
 {
     struct intel_pipe_wm wm = *optimal;
+    uint32_t flags = spin_lock_irqsave(&c->i915->drm.event_lock);
+    int fits;
 
     /* A prior update may still need its intermediate watermarks. */
-    if (!modeset && intel_wm_intermediate(&c->wm_active, &wm) != 0) {
-        return 0;
+    fits = modeset || intel_wm_intermediate(&c->wm_active, &wm) == 0;
+    if (fits) {
+        wm_cancel_locked(c);
+        c->wm_optimal = *optimal;
+        c->wm_active = wm;
+        program(c->i915);
     }
-    wm_cancel_locked(c);
-    c->wm_optimal = *optimal;
-    c->wm_active = wm;
-    program(c->i915);
-    if (!same_wm(&wm, optimal) && drm_crtc_vblank_get(&c->base) == 0) {
+    spin_unlock_irqrestore(&c->i915->drm.event_lock, flags);
+    return fits && !same_wm(&wm, optimal);
+}
+
+void intel_wm_arm(struct intel_crtc *c, uint32_t frame)
+{
+    if (drm_crtc_vblank_get(&c->base) == 0) {
         c->wm_pending = 1;
+        c->wm_frame = frame;
     }
-    return c->wm_pending;
 }
 
 void intel_wm_modeset(struct intel_crtc *c, struct drm_atomic_state *state)
 {
     struct intel_pipe_wm optimal;
-    uint32_t flags;
 
     if (intel_wm_compute(c, state, &c->cfg, &optimal) == 0) {
-        flags = spin_lock_irqsave(&c->i915->drm.event_lock);
         (void)intel_wm_update(c, &optimal, 1);
-        spin_unlock_irqrestore(&c->i915->drm.event_lock, flags);
     }
 }
 
