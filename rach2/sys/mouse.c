@@ -9,22 +9,29 @@
 
 #include "display/blank.h"
 #include "evdev.h"
+#include "lib/kerrno.h"
 #include "lib/kstring.h"
+#include "lib/spinlock.h"
+#include "mm/usercopy.h"
 #include "timer.h"
 
-/* The queue: the mouse drivers its one producer, at `mouse_tail`, from
- * interrupt context, and `mouse_read_packets` its one consumer, at
- * `mouse_head`; a slot stays empty to tell a full queue from an empty one. */
+/* The queue, shared by the mouse drivers and readers. Its lock protects
+ * both indices and the packets; a slot stays empty to distinguish a full
+ * queue from an empty one. */
 #define MOUSE_BUF_SIZE 64
 static struct mouse_packet mouse_buf[MOUSE_BUF_SIZE];
-static volatile int mouse_head = 0;
-static volatile int mouse_tail = 0;
+static int mouse_head = 0;
+static int mouse_tail = 0;
+static struct spinlock mouse_lock = SPINLOCK_INIT_NAMED("mouse_lock");
 
 void mouse_push_packet(uint8_t buttons, int dx, int dy)
 {
-    int next = (mouse_tail + 1) % MOUSE_BUF_SIZE;
+    uint32_t flags;
+    int next;
 
     console_poke();
+    flags = spin_lock_irqsave(&mouse_lock);
+    next = (mouse_tail + 1) % MOUSE_BUF_SIZE;
     if (next != mouse_head) {
         if (dx > 127)
             dx = 127;
@@ -40,24 +47,42 @@ void mouse_push_packet(uint8_t buttons, int dx, int dy)
         mouse_buf[mouse_tail].dy = (int8_t)dy;
         mouse_tail = next;
     }
+    spin_unlock_irqrestore(&mouse_lock, flags);
 }
 
 int mouse_read_packets(struct mouse_packet *buf, int max_count)
 {
     int count = 0;
+    uint32_t flags = spin_lock_irqsave(&mouse_lock);
 
     while (count < max_count && mouse_head != mouse_tail) {
         buf[count++] = mouse_buf[mouse_head];
         mouse_head = (mouse_head + 1) % MOUSE_BUF_SIZE;
     }
+    spin_unlock_irqrestore(&mouse_lock, flags);
 
     return count;
 }
 
+int32_t mouse_read_user(char __user *buf, uint32_t size)
+{
+    struct mouse_packet packets[MOUSE_BUF_SIZE];
+    int count = mouse_read_packets(packets, (int)(size / sizeof(*packets)));
+    uint32_t bytes = (uint32_t)count * sizeof(*packets);
+
+    if (bytes && copy_to_user(buf, packets, bytes) != 0) {
+        return -EFAULT;
+    }
+    return (int32_t)bytes;
+}
+
 void mouse_clear_packets(void)
 {
+    uint32_t flags = spin_lock_irqsave(&mouse_lock);
+
     mouse_head = 0;
     mouse_tail = 0;
+    spin_unlock_irqrestore(&mouse_lock, flags);
     platform_mouse_resync();
 }
 

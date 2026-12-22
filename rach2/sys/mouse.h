@@ -8,6 +8,7 @@
 
 #include "lib/kint.h"
 #include "lib/kdef.h"
+#include "lib/kuser.h"
 
 struct evdev;
 
@@ -29,8 +30,8 @@ struct mouse_packet {
 
 /**
  * Put one packet in the queue, from whichever mouse produced it, in
- * interrupt context; a full queue of 63 packets drops it. Each packet puts
- * off the console's blanking (`console_poke`).
+ * interrupt or process context; a full queue of 63 packets drops it. Each
+ * packet puts off the console's blanking (`console_poke`).
  *
  * The PS/2 driver calls this when it has assembled three bytes; the USB class
  * driver calls it with a report it decoded. One queue, because a program
@@ -110,9 +111,14 @@ void mouse_attach_touchpad(struct evdev *dev);
  */
 void mouse_written(uint16_t type, uint16_t code, int32_t value);
 
-/** Drain up to `max_count` packets into `buf` without waiting; returns the
- * count copied, which may be zero. */
+/** Drain up to `max_count` packets into a kernel buffer `buf` without
+ * waiting; returns the count copied, which may be zero. */
 int mouse_read_packets(struct mouse_packet *buf, int max_count);
+
+/** Drain the whole packets that fit in `size` bytes into the user's `buf`,
+ * copying after the queue's lock is released. Process context. Returns
+ * the byte count, which may be zero, or -EFAULT if the copy fails. */
+int32_t mouse_read_user(char __user *buf, uint32_t size);
 
 /**
  * Discard any buffered packets, and have the platform's mouse start its next

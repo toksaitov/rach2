@@ -9685,21 +9685,7 @@ static int32_t read_entry(fd_entry_t *entry, char __user *buf, size_t requested)
     }
 
     if (entry->type == FD_TYPE_MOUSE) {
-        int packets_requested;
-        int packets_read;
-
-        packets_requested = (int)(count / sizeof(struct mouse_packet));
-        if (packets_requested <= 0) {
-            return 0;
-        }
-
-        if (!user_buffer_ok((__force uintptr_t)buf,
-                            (uint32_t)packets_requested * sizeof(struct mouse_packet), 1)) {
-            return -EFAULT;
-        }
-        packets_read = mouse_read_packets((struct mouse_packet __force *)buf, packets_requested);
-
-        return packets_read * (int32_t)sizeof(struct mouse_packet);
+        return mouse_read_user(buf, count);
     }
 
     return -EBADF;

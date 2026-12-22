@@ -804,7 +804,7 @@ open plays on.
 Read a structure containing a sample-buffer pointer followed by a
 32-bit unsigned byte count through
 .Fa arg .
-Validate the buffer and pass it to the active driver.
+Copy up to 65536 bytes from the buffer and pass the copy to the active driver.
 The return value is the byte count queued in the console channel's ring of
 three periods, which may be less than requested or zero when the ring is
 full.
@@ -1194,7 +1194,9 @@ or
 on a socket that has received no datagram.
 .It Bq Er ENOMEM
 The kernel had no memory for the console's channel of
-.Dv AUDIO_START .
+.Dv AUDIO_START
+or the sample copy of
+.Dv AUDIO_WRITE .
 .It Bq Er ENOPKG
 A bridge or VLAN request was made.
 .It Bq Er ENOTTY

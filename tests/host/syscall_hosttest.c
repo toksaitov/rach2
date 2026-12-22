@@ -92,6 +92,9 @@ static uint32_t sock_timeo_put(int name, const int64_t tv[2], uint8_t out[16]);
 
 extern int printf(const char *format, ...);
 extern int dprintf(int fd, const char *format, ...);
+extern int strcmp(const char *a, const char *b);
+extern long kheap_host_blocks;
+extern unsigned long kheap_host_largest;
 
 static process_t proc;
 static int udp_answer; /* what `udp_tx` answers */
@@ -183,6 +186,7 @@ static fd_entry_t entry;
 static struct open_file description;
 static uint8_t user[1024];
 static int failures, masked, saves;
+static int audio_copy_fails, audio_writes;
 static int completion, immediate, waits;
 static uint32_t completion_error; /* the pending error the handshake's end records */
 static int pending, pending_masked, blocked_masked, sleeps, cut_short;
@@ -257,6 +261,8 @@ int copy_to_user(void __user *dst, const void *src, size_t len)
 int copy_from_user(void *dst, const void __user *src, size_t len)
 {
     uint32_t at = (uint32_t)(unsigned long)src;
+    if (audio_copy_fails && at == 256)
+        return -EFAULT;
     if (!user_range_ok(at, len))
         return -EFAULT;
     k_memcpy(dst, user + at, len);
@@ -621,6 +627,82 @@ void console_unblank_now(void)
 int console_is_blank(void)
 {
     return 0;
+}
+
+struct tty console_tty;
+
+/** No console keyboard requests are implemented by the model. */
+int32_t kd_ioctl(uint32_t request, uintptr_t arg)
+{
+    (void)request;
+    (void)arg;
+    return -ENOTTY;
+}
+
+/** The speaker is unused. */
+void speaker_tone(uint32_t divisor, uint32_t ms)
+{
+    (void)divisor;
+    (void)ms;
+}
+
+/** The fixture has no controlling terminal. */
+int tty_is_ctty(const struct tty *t, const process_t *p)
+{
+    (void)t;
+    (void)p;
+    return 0;
+}
+
+/** This fixture's audio driver takes two bytes of a four-byte write. */
+static int audio_model_write(const uint8_t *buf, size_t n)
+{
+    audio_writes++;
+    CHECK(!masked, "audio write enters the driver with interrupts enabled");
+    CHECK(n == 4 && (uintptr_t)buf != 256, "audio driver receives a kernel buffer");
+    if (n != 4 || (uintptr_t)buf == 256)
+        return -EINVAL;
+    CHECK(buf[0] == 12 && buf[1] == 34 && buf[2] == 56 && buf[3] == 78,
+          "audio driver receives the samples in order");
+    return 2;
+}
+
+static audio_driver_t audio_model = {.write = audio_model_write};
+audio_driver_t *audio = &audio_model;
+
+/** The model takes samples. */
+bool audio_has_real_output(void)
+{
+    return true;
+}
+
+/** The console hands the driver's write a copy and propagates a short write
+ * or a copy error. */
+static void audio_rows(void)
+{
+    struct audio_write_params kp;
+    long blocks = kheap_host_blocks;
+
+    kp.buffer = (const uint8_t __user *)256;
+    kp.size = 4;
+    k_memcpy(user + 16, &kp, sizeof(kp));
+    user[256] = 12;
+    user[257] = 34;
+    user[258] = 56;
+    user[259] = 78;
+    audio_writes = 0;
+    CHECK(console_ioctl(AUDIO_WRITE, 16) == 2 && audio_writes == 1,
+          "console returns the driver's short write");
+    CHECK(kheap_host_blocks == blocks, "audio releases its sample buffer");
+    audio_copy_fails = 1;
+    CHECK(console_ioctl(AUDIO_WRITE, 16) == -EFAULT && audio_writes == 1,
+          "a refused sample copy queues nothing");
+    audio_copy_fails = 0;
+    CHECK(kheap_host_blocks == blocks, "audio releases its buffer on a failed copy");
+    kheap_host_largest = 3;
+    CHECK(console_ioctl(AUDIO_WRITE, 16) == -ENOMEM && audio_writes == 1,
+          "audio queues nothing when the sample buffer cannot be allocated");
+    kheap_host_largest = 0;
 }
 
 /** The socket's entry for descriptor 3, NULL for any other. */
@@ -2547,8 +2629,14 @@ void bkl_enter(void)
 void bkl_exit(void)
 {}
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--audio-only") == 0) {
+        audio_rows();
+        if (!failures)
+            printf("syscall-test: pass: audio write\n");
+        return failures ? 1 : 0;
+    }
     proc.tg = &group;
     group.leader = &proc;
     other.tg = &other_group;
@@ -2571,6 +2659,7 @@ int main(void)
     timer_marked();
     stream_sendmsg();
     raw_shutdown();
+    audio_rows();
     if (failures)
         return 1;
     printf("syscall-test: pass: connect, datagram, sendmsg, shutdown, clocks, sleeps, sleeps "

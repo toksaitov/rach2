@@ -158,10 +158,10 @@ typedef struct audio_driver {
     void (*set_callback)(audio_callback_t fn);
 
     /*
-     * Queue samples for playback, an alternative to callback-driven
-     * playback. Returns the bytes queued, fewer than `size` when the queue is
-     * full (the rest is dropped), -EINVAL when not playing or given no data,
-     * or -EOPNOTSUPP from a driver that cannot play samples.
+     * Queue samples from a kernel buffer for playback, an alternative to
+     * callback-driven playback. Returns the bytes queued, fewer than `size`
+     * when the queue is full (the rest is dropped), -EINVAL when not playing
+     * or given no data, or -EOPNOTSUPP from a driver that cannot play samples.
      */
     int (*write)(const uint8_t *buffer, size_t size);
 

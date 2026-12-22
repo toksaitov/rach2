@@ -190,9 +190,12 @@ struct audio_start_params {
  * AUDIO_START set, and their length in bytes.
  */
 struct audio_write_params {
-    const uint8_t *buffer;
+    const uint8_t __user *buffer;
     uint32_t size;
 };
+
+/* The largest write ring of any audio driver (vchan's). */
+#define AUDIO_WRITE_MAX 65536u
 
 /*
  * The handlers by call number, which `arch_syscall_init` fills; a null entry
@@ -2930,14 +2933,52 @@ static int32_t console_tioclinux(uintptr_t arg)
     }
 }
 
+/** Queue the samples of an AUDIO_WRITE request, from a kernel copy made
+ * before the driver takes its locks. Returns the bytes queued or -errno. */
+static int32_t console_audio_write(uintptr_t arg)
+{
+    struct audio_write_params kp;
+    uint8_t *samples;
+    uint32_t n;
+    int rc;
+
+    if (!audio) {
+        return -ENODEV;
+    }
+    if (!arg) {
+        return -EFAULT;
+    }
+    if (copy_from_user(&kp, (const void __user *)arg, sizeof(kp)) != 0) {
+        return -EFAULT;
+    }
+    if (!kp.buffer || !user_range_ok((__force uintptr_t)kp.buffer, kp.size)) {
+        return -EFAULT;
+    }
+    n = kp.size < AUDIO_WRITE_MAX ? kp.size : AUDIO_WRITE_MAX;
+    if (!n) {
+        return audio->write(NULL, 0);
+    }
+    samples = (uint8_t *)kmalloc(n);
+    if (!samples) {
+        return -ENOMEM;
+    }
+    if (copy_from_user(samples, kp.buffer, n) != 0) {
+        rc = -EFAULT;
+    } else {
+        rc = audio->write(samples, n);
+    }
+    kfree(samples);
+    return rc;
+}
+
 /**
  * Answer the console's requests: TIOCLINUX (`console_tioclinux`), KIOCSOUND
  * and KDMKTONE on the PC speaker in Linux's encodings (`speaker_tone`),
  * Linux's KD* keyboard requests (`kd_ioctl`), and the AUDIO_* requests on
  * the active driver. The AUDIO_* requests other than AUDIO_GET_INFO are
  * -ENODEV with no driver, and AUDIO_START and AUDIO_WRITE return the
- * driver's -errno. AUDIO_WRITE checks the caller's samples with
- * `user_buffer_ok`, and the driver reads them in place. Any other request is
+ * driver's -errno. AUDIO_WRITE copies the caller's samples before calling
+ * the driver, whose write may hold a spinlock. Any other request is
  * -ENOTTY.
  */
 static int32_t console_ioctl(uint32_t request, uintptr_t arg)
@@ -3000,22 +3041,8 @@ static int32_t console_ioctl(uint32_t request, uintptr_t arg)
         }
         return -ENODEV;
 
-    case AUDIO_WRITE: {
-        struct audio_write_params kp;
-        if (!audio) {
-            return -ENODEV;
-        }
-        if (!arg) {
-            return -EFAULT;
-        }
-        if (copy_from_user(&kp, (const void __user *)arg, sizeof(kp)) != 0) {
-            return -EFAULT;
-        }
-        if (!kp.buffer || !user_buffer_ok((uintptr_t)kp.buffer, kp.size, 0)) {
-            return -EFAULT;
-        }
-        return audio->write(kp.buffer, kp.size);
-    }
+    case AUDIO_WRITE:
+        return console_audio_write(arg);
 
     case AUDIO_SET_VOLUME:
         if (audio) {

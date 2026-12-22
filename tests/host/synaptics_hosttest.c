@@ -45,6 +45,7 @@ int sprintf(char *s, const char *format, ...);
 int strcmp(const char *a, const char *b);
 
 static int fails;
+static int mouse_copy_check, mouse_copy_fail, mouse_copies, mouse_masked;
 
 #define CHECK(what, cond)                               \
     do {                                                \
@@ -422,7 +423,10 @@ int in_compat_syscall(void)
 
 uint32_t kirq_save(void)
 {
-    return 0;
+    uint32_t flags = (uint32_t)mouse_masked;
+
+    mouse_masked = 1;
+    return flags;
 }
 
 /* What the pass-through port's guest needs, which this pad, without the
@@ -502,7 +506,7 @@ int sysfs_add_attr(int parent, const struct sysfs_attr *attr, void *obj, int arg
 
 void kirq_restore(uint32_t flags)
 {
-    (void)flags;
+    mouse_masked = (int)flags;
 }
 
 void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
@@ -577,6 +581,12 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 
 int copy_to_user(void __user *dst, const void *src, size_t n)
 {
+    if (mouse_copy_check) {
+        mouse_copies++;
+        CHECK("mouse copies with interrupts enabled", !mouse_masked);
+        if (mouse_copy_fail)
+            return -EFAULT;
+    }
     k_memcpy((void *)dst, src, n);
     return 0;
 }
@@ -1281,8 +1291,51 @@ static void toshiba_rows(void)
     set_system(NULL, NULL, NULL);
 }
 
-int main(void)
+/** A legacy mouse read copies whole packets through the user-copy boundary
+ * with interrupts enabled and returns an error when the copy is refused. */
+static void mouse_user_rows(void)
 {
+    struct mouse_packet p[64];
+    int i;
+
+    mouse_clear_packets();
+    mouse_push_packet(1, 10, 20);
+    mouse_push_packet(2, -10, -20);
+    mouse_copy_check = 1;
+    mouse_copies = 0;
+    CHECK("mouse reads whole packets", mouse_read_user((char *)p, 5) == 3 && mouse_copies == 1 &&
+                                           p[0].buttons == 1 && p[0].dx == 10 && p[0].dy == 20);
+    CHECK("mouse leaves the next packet queued", mouse_read_user((char *)p, sizeof(p)) == 3 &&
+                                                     mouse_copies == 2 && p[0].buttons == 2 &&
+                                                     p[0].dx == -10 && p[0].dy == -20);
+    CHECK("an empty mouse read copies nothing",
+          mouse_read_user((char *)p, sizeof(p)) == 0 && mouse_copies == 2);
+    mouse_push_packet(0, 1, 2);
+    mouse_copy_fail = 1;
+    CHECK("mouse reports a refused copy",
+          mouse_read_user((char *)p, sizeof(p)) == -EFAULT && mouse_copies == 3);
+    mouse_copy_fail = 0;
+    mouse_clear_packets();
+    for (i = 0; i < 64; i++)
+        mouse_push_packet(0, i, -i);
+    CHECK("a full queue holds 63 whole packets",
+          mouse_read_user((char *)p, sizeof(p)) == 63 * sizeof(*p) && p[0].dx == 0 &&
+              p[62].dx == 62);
+    mouse_push_packet(3, 11, -12);
+    CHECK("a packet after wrap reaches the reader",
+          mouse_read_user((char *)p, sizeof(p)) == sizeof(*p) && p[0].buttons == 3 &&
+              p[0].dx == 11 && p[0].dy == -12);
+    mouse_copy_check = 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--mouse-read-only") == 0) {
+        mouse_user_rows();
+        if (!fails)
+            printf("synaptics-test: pass: mouse read\n");
+        return fails ? 1 : 0;
+    }
     set_system(NULL, NULL, NULL);
     bringup_rows();
     toshiba_rows();
@@ -1292,6 +1345,7 @@ int main(void)
     written_rows();
     fallback_rows();
     tracking_rows();
+    mouse_user_rows();
     if (fails == 0) {
         printf("synaptics-test: pass\n");
     }
