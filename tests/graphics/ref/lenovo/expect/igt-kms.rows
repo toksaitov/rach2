@@ -2060,7 +2060,8 @@ igt@kms_scaling_modes@scaling-mode-full-aspect@pipe-a-edp-1 skip
 igt@kms_scaling_modes@scaling-mode-full-aspect@pipe-b-edp-1 dmesg-warn
 igt@kms_scaling_modes@scaling-mode-full-aspect@pipe-c-edp-1 dmesg-warn
 igt@kms_scaling_modes@scaling-mode-full@pipe-a-edp-1 skip
-igt@kms_scaling_modes@scaling-mode-full@pipe-b-edp-1 pass
+# warns: the FIFO underruns as the panel fitter is turned on, as in Linux's nine other such rows, in all 40 runs of a count on the Lenovo (#6816)
+igt@kms_scaling_modes@scaling-mode-full@pipe-b-edp-1 pass-or-dmesg-warn
 igt@kms_scaling_modes@scaling-mode-full@pipe-c-edp-1 dmesg-warn
 igt@kms_scaling_modes@scaling-mode-none skip
 igt@kms_scaling_modes@scaling-mode-none@pipe-a-edp-1 skip

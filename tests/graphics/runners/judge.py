@@ -47,7 +47,9 @@ subtest that passed in the reference must pass here, one the reference
 skipped must skip here, as Linux's skips are the guest's answers about its
 devices, and one that failed or crashed in the reference may end as it
 likes. A reference's `skip-or-pass` marks a setup skip, not a device's
-answer, and requires either skip or pass here. A name the reference has
+answer, and requires either skip or pass here. `pass-or-dmesg-warn` marks
+a pass of Linux's that a fault Linux shares can turn into a warning in the
+kernel's log, and requires one of the two. A name the reference has
 and this run lacks is worse, except that `xfail` marks an owner's deferred
 requirement: it accepts any recorded result, and an absent IGT dynamic
 subtest when its parent is also `xfail` and records skip or fail. A missing
@@ -454,6 +456,8 @@ def results(ref_path, got_path, sample_path=None, flakes_path=None,
         elif r in ("pass", "skip") and g != r:
             worse.append((name, "%s: %s here, %s in the reference" % (shown, g, r)))
         elif r == "skip-or-pass" and g not in ("skip", "pass"):
+            worse.append((name, "%s: %s here, %s in the reference" % (shown, g, r)))
+        elif r == "pass-or-dmesg-warn" and g not in ("pass", "dmesg-warn"):
             worse.append((name, "%s: %s here, %s in the reference" % (shown, g, r)))
     for name in sorted(set(got) - set(ref) - set(moved.values()) - flaky):
         if got[name] not in ("pass", "skip"):
