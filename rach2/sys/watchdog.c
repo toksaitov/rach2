@@ -1529,9 +1529,12 @@ int watchdog_test(const char *kind, unsigned int seconds)
     wq_wake_all(&test_wait);
     was_on = sched_is_enabled();
     sched_enable();
+    /* The test's end must not fall between the check and the halt. */
+    flags = kirq_save();
     while (test_busy) {
-        idle_wait_irq_on();
+        idle_wait_irq_off();
     }
+    kirq_restore(flags);
     if (!was_on) {
         sched_disable();
     }

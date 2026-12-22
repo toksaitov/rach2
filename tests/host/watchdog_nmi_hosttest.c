@@ -142,7 +142,7 @@ process_t *get_process(uint32_t pid)
     return NULL;
 }
 
-void idle_wait_irq_on(void)
+void idle_wait_irq_off(void)
 {}
 
 void k_panic(const char *str)
