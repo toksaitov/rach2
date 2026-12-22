@@ -252,6 +252,7 @@ static const struct {
     {"bind", 0},
     {"discover-sent", 1},
     {"overrun-refused", 0},
+    {"auxdata-frame", 1},
     {"offer-polled", 1},
     {"select-agrees", 1},
     {"offer-ipv4", 1},
@@ -861,12 +862,10 @@ static void ipv6_frame(void)
     sys_close(fd);
 }
 
-/** Enable and read back PACKET_AUXDATA, then restore the disabled option. */
-static void check_auxdata(int fd)
+/** Set PACKET_AUXDATA on the packet socket. */
+static void set_auxdata(int fd, int value, const char *id)
 {
     unsigned long args[6];
-    volatile int value = 1;
-    volatile unsigned int len = sizeof(value);
 
     args[0] = (uint32_t)fd;
     args[1] = SOL_PACKET;
@@ -874,18 +873,76 @@ static void check_auxdata(int fd)
     args[3] = (unsigned long)&value;
     args[4] = sizeof(value);
     if (socketcall(SC_SETSOCKOPT, args) != 0) {
-        fail("auxdata", "PACKET_AUXDATA was refused");
+        fail(id, "PACKET_AUXDATA was refused");
     }
-    value = 0;
+}
+
+/** Enable and read back PACKET_AUXDATA, then restore the disabled option. */
+static void check_auxdata(int fd)
+{
+    unsigned long args[6];
+    volatile int value = 0;
+    volatile unsigned int len = sizeof(value);
+
+    set_auxdata(fd, 1, "auxdata");
+    args[0] = (uint32_t)fd;
+    args[1] = SOL_PACKET;
+    args[2] = PACKET_AUXDATA;
+    args[3] = (unsigned long)&value;
     args[4] = (unsigned long)&len;
     if (socketcall(SC_GETSOCKOPT, args) != 0 || value != 1 || len != sizeof(value)) {
         fail("auxdata", "PACKET_AUXDATA did not read back as enabled");
     }
-    value = 0;
-    args[4] = sizeof(value);
-    if (socketcall(SC_SETSOCKOPT, args) != 0) {
-        fail("auxdata", "PACKET_AUXDATA could not be cleared");
+    set_auxdata(fd, 0, "auxdata");
+}
+
+/** Read the metadata of the queued datagram without consuming it. */
+static void check_auxdata_frame(int fd)
+{
+    struct {
+        size_t len;
+        int level, type;
+        uint32_t status, origlen, snaplen;
+        uint16_t mac, net, vlan_tci, vlan_tpid;
+    } cmsg;
+    struct iovec_probe iov;
+    struct msghdr_probe msg;
+    struct pollfd_probe pfd;
+    unsigned long args[6];
+    unsigned int i;
+    int r;
+
+    set_auxdata(fd, 1, "auxdata-frame");
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (sys_poll_wait(&pfd, 1) != 1 || !(pfd.revents & POLLIN)) {
+        fail("auxdata-frame", "no datagram for PACKET_AUXDATA");
     }
+    iov.iov_base = frame;
+    iov.iov_len = sizeof(frame);
+    for (i = 0; i < sizeof(msg); i++) {
+        ((uint8_t *)&msg)[i] = 0;
+    }
+    for (i = 0; i < sizeof(cmsg); i++) {
+        ((uint8_t *)&cmsg)[i] = 0;
+    }
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = &cmsg;
+    msg.msg_controllen = sizeof(cmsg);
+    args[0] = (uint32_t)fd;
+    args[1] = (unsigned long)&msg;
+    args[2] = 0x42; /* MSG_PEEK | MSG_DONTWAIT */
+    r = socketcall(SC_RECVMSG, args);
+    if (r <= 0 || msg.msg_controllen != sizeof(cmsg) || msg.msg_flags != 0 ||
+        cmsg.len != sizeof(size_t) + 2 * sizeof(int) + 20 || cmsg.level != SOL_PACKET ||
+        cmsg.type != PACKET_AUXDATA || cmsg.status != 1 || cmsg.origlen != (uint32_t)r ||
+        cmsg.snaplen != (uint32_t)r || cmsg.mac != 0 || cmsg.net != 0 || cmsg.vlan_tci != 0 ||
+        cmsg.vlan_tpid != 0) {
+        fail("auxdata-frame", "the datagram's PACKET_AUXDATA was wrong");
+    }
+    set_auxdata(fd, 0, "auxdata-frame");
 }
 
 /**
@@ -1092,6 +1149,7 @@ void probe_main(unsigned long *sp)
         fail("discover-sent", "the discover did not send");
     }
     overrun_refused(fd, &sll);
+    check_auxdata_frame(fd);
 
     /* What it receives: the offer to 255.255.255.255, which `ip_rx` drops. */
     reach("offer-polled");

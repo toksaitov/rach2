@@ -28,6 +28,7 @@
         {"assertion_id": "bind", "checks": "a bind to the machine's interface is accepted", "source": "program"},
         {"assertion_id": "discover-sent", "checks": "a DHCP discover sent to the broadcast MAC address is sent whole", "source": "program"},
         {"assertion_id": "overrun-refused", "checks": "a send whose sll_halen is longer than the address passed, or whose address is shorter than a sockaddr_ll, is refused with EINVAL and sends nothing", "source": "program"},
+        {"assertion_id": "auxdata-frame", "checks": "a peek at the queued datagram returns a SOL_PACKET PACKET_AUXDATA message containing the 20-byte tpacket_auxdata, its frame lengths, header offsets and status", "source": "program"},
         {"assertion_id": "offer-polled", "checks": "poll reports the socket readable while the offer is awaited, and recvmsg then finds a frame", "source": "program"},
         {"assertion_id": "select-agrees", "checks": "select, given a whole fd_set, agrees with poll", "source": "program"},
         {"assertion_id": "offer-ipv4", "checks": "each frame received is at least an IP header long and IPv4", "source": "program"},
@@ -67,7 +68,7 @@
         {"group_id": "network", "decided_by": "report",
          "alternatives": [
            {"alternative_id": "own", "when": null,
-            "assertions": ["discover-sent", "offer-polled", "select-agrees", "offer-ipv4", "no-control", "offer-address", "no-flags",
+            "assertions": ["discover-sent", "auxdata-frame", "offer-polled", "select-agrees", "offer-ipv4", "no-control", "offer-address", "no-flags",
                            "bootp-broadcast", "empty-eagain", "no-address-written", "second-offer", "true-length", "truncated-address",
                            "capacity", "third-offer", "rebind-drops", "ipv6-frame"]},
            {"alternative_id": "shared", "when": null, "assertions": []}
