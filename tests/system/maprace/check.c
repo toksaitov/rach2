@@ -729,8 +729,19 @@ static void act_write(uint32_t actor, long long stolen)
     close(fd);
 }
 
-/** Cut the file's tail, let another file take what was freed, grow the file
- * back and write the tail again. */
+/**
+ * Cut the file's tail, let another file take what was freed, grow the file
+ * back and write the tail again.
+ *
+ * An ordinary run seldom meets one fault this race judges, so a pass says
+ * little about it: a fault that the file lent a page before the cut and that
+ * maps it after, which the look at the space's count of zaps refuses
+ * (`region_same`, rach2/sys/mm/paging.c). It must stand still for longer than
+ * the cut takes from the file's lock to its unmap, as when the host takes the
+ * processor away. With a wait of 2 ms after `f->around` in `share_around`, a
+ * kernel without that look failed within 75 rounds in each of six boots, and
+ * one with it passed 12,005 rounds on each architecture.
+ */
 static void act_truncate(long long stolen)
 {
     int fd = open(races[race].raced, O_RDWR);
