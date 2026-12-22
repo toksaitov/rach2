@@ -2257,6 +2257,39 @@ int unmap_batch_swap(uintptr_t phys, int unmapped)
     return 0;
 }
 
+/* The unmap batches with a take whose flush has not ended, changed under the
+ * big lock: while there is none, no space needs a flush for one
+ * (`batch_late`). */
+static volatile uint32_t late_batches;
+
+/** Count the entry `old`, which a take has just cleared, among those of
+ * `mm` whose flush waits (`struct mm`'s `late`), and the running thread's
+ * batch among those with such a flush to make, when the entry was present
+ * and the thread has a batch. The caller holds the big lock and the
+ * page-table lock it cleared the entry under. */
+static void take_late(struct mm *mm, pte_t old)
+{
+    struct unmap_batch *b = current_proc ? current_proc->unmap_batch : NULL;
+
+    if (!(old & PTE_P) || !b) {
+        return;
+    }
+    mm->late++;
+    if (!b->late) {
+        b->late = 1;
+        late_batches++;
+    }
+}
+
+void unmap_batch_flushed(struct unmap_batch *b)
+{
+    bkl_assert_held();
+    if (b->late) {
+        b->late = 0;
+        late_batches--;
+    }
+}
+
 /** The body of `paging_take_clean`, `paging_take_disk` and
  * `paging_take_shmem`, by `kind`. */
 static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, int kind)
@@ -2296,6 +2329,7 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
     }
     if (rc == 0) {
         *e = 0;
+        take_late(mm, old);
         rmap_entry(dir, va, old, 0, RMAP_FILE);
         rss_count(dir, rss_kind(r, phys), -pte_resident(old));
     }
@@ -2385,6 +2419,7 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         } else {
             mm_swap_add(dir, 1);
         }
+        take_late(mm, old);
         rmap_entry(dir, va, old, 0, RMAP_ANON);
         rss_count(dir, MM_RSS_ANON, -pte_resident(old));
     }
@@ -5427,11 +5462,15 @@ void paging_flush_range(const page_dir_t *dir, uintptr_t start, uintptr_t end)
 /*
  * The span of user pages of `dir` whose entries a walk changed, which one
  * flush drops at the walk's end (`batch_flush`) instead of a flush for each
- * page; `lo` equal to `hi` is an empty span.
+ * page; `lo` equal to `hi` is an empty span. With `late` not NULL the span
+ * is the whole of user space, and its flush answers the first `takes` of
+ * that space's takes by reclaim (`batch_late`).
  */
 struct flush_batch {
     const page_dir_t *dir;
     uintptr_t lo, hi;
+    struct mm *late;
+    uint32_t takes;
 };
 
 /** Start an empty batch for `dir`. */
@@ -5439,6 +5478,8 @@ static void batch_start(struct flush_batch *b, const page_dir_t *dir)
 {
     b->dir = dir;
     b->lo = b->hi = 0;
+    b->late = NULL;
+    b->takes = 0;
 }
 
 /** Add the page `va` to the span of `b`. */
@@ -5458,11 +5499,58 @@ static void batch_add(struct flush_batch *b, uintptr_t va)
     }
 }
 
-/** Drop the translations of the span of `b` and empty it. */
+/**
+ * Have the flush of `b`, the batch of a change of the entries of `mm`, drop
+ * every translation of the space when reclaim has taken entries of it since
+ * the last such flush and left theirs to its own batch (`struct
+ * unmap_batch`). The walk finds a swap entry or none in such a place and
+ * would flush nothing for it, while a processor, the caller's too, may still
+ * hold the page's translation, a writable one of anonymous memory: a store
+ * through it after munmap, MADV_DONTNEED, mprotect, mremap or fork would go
+ * to a frame that is about to be freed or that a child shares. Linux asks
+ * the same at the start of each such walk of a table
+ * (flush_tlb_batched_pending, mm/rmap.c:748, called in mm/memory.c:1872,
+ * mm/mprotect.c:295 and mm/mremap.c:257 of 6.18.67), and its fork always
+ * flushes the parent whole (mm/mmap.c:1867). Nothing is flushed for takes
+ * while no batch has a flush to make, which one read tells. The caller holds
+ * the regions' lock to write or the big lock, either of which keeps reclaim
+ * from the space until the walk is over.
+ */
+static void batch_late(struct flush_batch *b, struct mm *mm)
+{
+    uint32_t lock, takes;
+    int due;
+
+    if (late_batches == 0) {
+        return;
+    }
+    lock = mm_ptl_lock(mm);
+    takes = mm->late;
+    due = takes != mm->late_flushed;
+    mm_ptl_unlock(mm, lock);
+    if (due) {
+        b->lo = USER_ADDR_MIN;
+        b->hi = USER_ADDR_MAX;
+        b->late = mm;
+        b->takes = takes;
+    }
+}
+
+/** Drop the translations of the span of `b` and empty it. The takes the
+ * flush answers are those counted before it, so one that came during it
+ * keeps the space due for another. */
 static void batch_flush(struct flush_batch *b)
 {
+    uint32_t lock;
+
     paging_flush_range(b->dir, b->lo, b->hi);
     b->lo = b->hi = 0;
+    if (b->late) {
+        lock = mm_ptl_lock(b->late);
+        b->late->late_flushed = b->takes;
+        mm_ptl_unlock(b->late, lock);
+        b->late = NULL;
+    }
 }
 
 void frame_ref(uintptr_t phys)
@@ -5770,8 +5858,10 @@ struct zap {
  * `ZAP_BATCH` counts them, or to the end for `most` 0, and leave `z->at`
  * where the walk stopped, at a leaf table's boundary or the end. Each
  * present page is added to `z->b`, and the span of the pages marked to
- * [`z->lo`, `z->hi`). A swap entry gives its slot back at once, since no
- * TLB holds it. The caller holds the big lock.
+ * [`z->lo`, `z->hi`). A swap entry gives its slot back at once: the frame
+ * it had goes only after the flush of the batch that took it, and a
+ * translation left of it is dropped by the walk's own flush (`batch_late`).
+ * The caller holds the big lock.
  */
 static void zap_mark(struct zap *z, uint32_t most)
 {
@@ -5798,7 +5888,7 @@ static void zap_mark(struct zap *z, uint32_t most)
             pte_t *e = &table[MMU_INDEX(addr)];
 
             if (PTE_IS_SWAP(*e)) {
-                swap_entry_free(*e); /* in no TLB: it goes at once */
+                swap_entry_free(*e);
                 *e = 0;
                 swapped++;
                 continue;
@@ -5894,6 +5984,7 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
         z.hi = start;
         bkl_enter();
         batch_start(&z.b, mm->dir);
+        batch_late(&z.b, mm);
         zap_mark(&z, most);
         bkl_exit();
         batch_flush(&z.b);
@@ -6320,6 +6411,7 @@ int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len
     }
     bkl_enter();
     batch_start(&moved, dir);
+    batch_late(&moved, mm);
     batch_start(&replaced, dir);
     for (addr = from; addr < end; addr = next) {
 #if MMU_HUGE
@@ -6505,6 +6597,7 @@ again:
  * a residency check would otherwise fault on, and the flush follows. */
 void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint32_t prot)
 {
+    struct mm *mm = current_proc ? current_proc->mm : NULL;
     struct flush_batch b;
     uintptr_t addr, next, stop;
     pte_t *table;
@@ -6514,6 +6607,9 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
 
     bkl_enter();
     batch_start(&b, dir);
+    if (mm && mm->dir == dir) {
+        batch_late(&b, mm);
+    }
     for (addr = start; addr < end; addr = stop) {
 #if MMU_HUGE
         stop = huge_chunk_split(&c, dir, addr, end);
@@ -6644,6 +6740,7 @@ int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 #endif
 
     batch_start(&b, parent_dir);
+    batch_late(&b, from);
     for (region = vm_first(&from->vm); region && rc == 0; region = vm_next(region)) {
         uintptr_t va, next, stop;
 
@@ -6819,6 +6916,7 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
     mmn_notify(mm, MMN_DROP, start, start + HUGE_SPAN);
     bkl_enter();
     batch_start(&b, dir);
+    batch_late(&b, mm);
     for (i = 0; i < HUGE_PAGES; i++) {
         addr = start + (uintptr_t)i * PAGE_SIZE;
         change[rss_kind(vma, PTE_ADDR(table[i]))] -= pte_resident(table[i]);
