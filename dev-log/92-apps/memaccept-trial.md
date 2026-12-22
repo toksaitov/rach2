@@ -300,9 +300,9 @@ In the 60 s run two connections in a row had no new picture for more than 5 s. A
 
 ## The last checks on the new system
 
-From 12:52 on 22 December the LENOVO ran 38cd0bc97 (kernel 7a4924ffd4ce) with the milestone's system for the release, `hvzy0x0d`, and every check that was left ran on this one start.
+From 12:52 on 22 December the LENOVO ran 38cd0bc97 (kernel 7a4924ffd4ce) with the milestone's system for the release, `hvzy0x0d`, and every check that was left ran on this one start; a second start at 13:49, of the same kernel and system, was the next boot of the acceptance's case 4.
 
-**The release's checks of the system.** `nixcheck.sh running`, the 22 programs and five units that the release selects, and the workloads `packages`, `docker`, `fuse`, `apps` and `desktop` passed.
+**The release's checks of the system.** `nixcheck.sh running`, the 22 programs and five units that the release selects, and the workloads `packages`, `docker`, `fuse`, `apps` and `desktop` passed. The manager's run of the system's 35 native cases, from the MAC, passed too.
 
 **The remote desktop's lock.** `release-system/lockcheck.py` passed in 24 s: a desktop of 1366x768, locked, showed its prompt with no key pressed to clients of 1280x720 (1.1 s after it began to connect), of 1600x900 made 1024x768 and of 800x1400 at twice the scale, by the same saver process; a wrong password was refused and the right one taken.
 
@@ -318,3 +318,23 @@ The server tries the GPU's encoder again after 1 s, and twice as long after each
 **The graphics pages.** `gemforce 45`, 2 GiB more than is available: 0 of 19,292 calls refused, `page refusals` 0, the longest call, a pin of a new buffer, 3.04 s. Five rounds of 90 s with 4 GiB in a tmpfs and 13 GiB of swept memory beside the test's desktop: the same compositor through all five, no call refused, no process ended, 2.6 to 3.0 GB of swap in use at most, and 483 gaps between new pictures with a median of 0.93 s and a longest of 2.82 s.
 
 **The pixels.** Through the encoder's failures and the five rounds `case1-probes/pixels.py` showed its windows, and none of the 84 and 483 pictures had a wrong square. While it ran it called 58 and 19 of them wrong: it had lost its place, first at a picture taken between the moving window's move and its drawing, then at a step that showed the same kept picture as another a few pixels away. Each was judged again from the kept pictures. In those runs a CRC gave the colours, which gave some pictures the same ones, so an older picture in place of such a one would not have been seen; the colours now come from SHA-256, and a black spot of 8x8 pixels, a line of 64x1, a black square and an older picture put into right pictures are each found.
+
+**The acceptance.** Cases 6, 2, 3, 5 and 4 ran from 13:24 to 13:49 with the milestone's `accept.sh` at 26212bae0, and all passed.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | pgsteal kswapd, direct | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped | OOM kills |
+|---|---|---|---|---|---|---|---|---|---|
+| 6 client | PASS | 540 s | 0.0 s, 0.0 s | 7, 0 | 0, 0 | 0.91 s | 271, 0, 1.49 s | 10, 0 | none |
+| 2 stall, 50% files | PASS | 237 s | 45.0 s, 36.2 s | 220960, 1207157 | 3224640, 340974 | 0.23 s | 119, 0, 1.81 s | 5, 0 | 1 |
+| 3 exhaust | PASS | 348 s | 252.4 s, 231.0 s | 398, 5590678 | 4445878, 2503396 | 0.34 s | 176, 0, 2.29 s | 6, 0 | 3 |
+| 5 lock | PASS | - | - | - | - | 0.20 s | 3, 0, 0.18 s | 1, 0 | - |
+| 4 data | PASS | 269 s | 87.2 s, 80.4 s | 1035397, 1768302 | 2012389, 495477 | 0.85 s | 135, 0, 2.01 s | 4, 0 | none |
+| 4, the next boot | PASS | - | - | - | - | - | - | - | - |
+
+* Case 6's client showed its sign-in window at 430 s, on an empty home, and no file of the real one was newer than the start.
+* Case 2 killed its worker 90.2 s after the first touch, 9.8 s inside its bound of 100 s, and 20.0 s after the stall began, which is the rule's own time. Three kills at half files on the kernel before came at 83.4, 84.1 and 88.5 s, so most of the bound is used every time.
+* Case 3 killed the runaway alone in each round, 116.1, 110.9 and 113.8 s in, by the swap rule at 29440 MiB. sshd, rdpd, journald and tailscaled lived.
+* Case 5: reclaim's longest hold 1931 us, swap's 7274 us.
+* Case 4: 5075 MiB in five kinds, 1,299,200 pages checked three times with 0 bad, and a swapoff that left no area and no zswap page. The next boot found /data valid at the mount, so no check ran.
+* `page refusals` stayed at 0. The boot's fifth kill, at 12:54:14, is the `docker` workload's, which puts 200 MB under a limit of 64 MiB and requires it.
+
+The run's records are in /var/tmp/6628-v/last-20261222 on the testing host, without the run's password and rdpd's credentials.
