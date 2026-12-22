@@ -36,7 +36,8 @@ SAVER = "org.xfce.ScreenSaver /org/xfce/ScreenSaver org.xfce.ScreenSaver"
 # and the desktop's. It is black under the saver.
 PROMPT = "pixel 1300 300 0e495b"
 DESKTOP = "pixel 1300 300 a75220"
-# The prompt says that a password was wrong in a bar across its middle.
+# The prompt says that a password was wrong in a bar across its middle, which
+# has the same colour before, while it checks the password.
 WRONG = "pixel 540 408 b14d30"
 # The saver and its prompt by their command lines, as patterns that do not match
 # the shell that looks for them.
@@ -84,6 +85,17 @@ def prompted(desk):
 def opened(desk):
     """Wait until the saver hides the desktop no more."""
     return served(desk, "while hidden; do sleep 0.2; done")
+
+
+def refused(desk):
+    """Wait until PAM has refused a password at the prompt that is up, by the
+    journal's line of the prompt's own process."""
+    return "serve " + shlex.join([*desk.guest.ssh, f"""
+        p=$(pgrep -n -u {desk.user} -f '{DIALOG}') || exit 1
+        until journalctl -q -b --no-pager -o cat _PID=$p SYSLOG_IDENTIFIER=xfce4-screensaver-dialog |
+                grep -q 'authentication failure'; do
+            kill -0 $p || exit 1
+            sleep 0.2; done"""])
 
 
 def shown(desk):
@@ -176,7 +188,7 @@ def unlock(desk, enter):
     typed by characters' codes."""
     dismiss(desk)
     desk.client("frame", prompted(desk), PROMPT, "unicode not-it", f"unicode {enter}", WRONG,
-                served(desk, "hidden"))
+                refused(desk), served(desk, "hidden"))
     if not active(desk):
         raise RuntimeError("a wrong password opened the desktop")
     dismiss(desk)
