@@ -285,7 +285,7 @@ Each privileged operation needs the capability Linux names for it, in the effect
 
 ### Resource limits
 
-A record has nine limits, `RLIM_COUNT` in `process.h`, each a soft value that is enforced and a hard value the soft one may be raised to, `RLIM_INFINITY` for none. A limit is a `long`: 32 bits on i686, where a 64-bit value from `prlimit64` past them is kept as no limit, and 64 bits on x86-64. A fork copies the limits and an exec keeps them, but for the lowered stack limit above. `rlimit_set` (`rach2/sys/syscall_proc.c`) writes the limit into every thread of the process; it refuses a soft value above the hard one with `EINVAL`, a raised hard value from a caller that is not privileged with `EPERM`, and a hard `RLIMIT_NOFILE` above `fd_nr_open`, fs.nr_open, with `EPERM` even to root, as Linux does. A resource Linux has and this kernel does not keep reads as unlimited, and a set of one is accepted and changes nothing.
+A record has ten limits, `RLIM_COUNT` in `process.h`, each a soft value that is enforced and a hard value the soft one may be raised to, `RLIM_INFINITY` for none. A limit is a `long`: 32 bits on i686, where a 64-bit value from `prlimit64` past them is kept as no limit, and 64 bits on x86-64. A fork copies the limits and an exec keeps them, but for the lowered stack limit above. `rlimit_set` (`rach2/sys/syscall_proc.c`) writes the limit into every thread of the process (`proc_rlimit_store`); it refuses a soft value above the hard one with `EINVAL`, a raised hard value from a caller that is not privileged with `EPERM`, and a hard `RLIMIT_NOFILE` above `fd_nr_open`, fs.nr_open, with `EPERM` even to root, as Linux does. A resource Linux has and this kernel does not keep reads as unlimited, and a set of one is accepted and changes nothing.
 
 | Limit | Default soft, hard | Enforced by |
 | --- | --- | --- |
@@ -298,6 +298,9 @@ A record has nine limits, `RLIM_COUNT` in `process.h`, each a soft value that is
 | `RLIMIT_MEMLOCK` | 8 MiB (`RLIM_MEMLOCK_DEFAULT`), 8 MiB | the `mlock` calls, `MAP_LOCKED`, the growth of locked memory under `MCL_FUTURE` and a driver's pins (`mem_lock_room` in `rach2/sys/mm/paging.c`); a privileged caller is exempt ([memory's Readme](../mm/Readme.md#locked-memory-and-pins)) |
 | `RLIMIT_NICE` | 0, 0 | the lowest nice value, as 20 less it, that `setpriority`, `sched_setattr` and the ia32 `nice` give without privilege, and the leaving of `SCHED_IDLE` (`proc_nice_allowed` in `rach2/sys/syscall_proc.c`) |
 | `RLIMIT_RTPRIO` | 0, 0 | the real-time priority `sched_setscheduler`, `sched_setparam` and `sched_setattr` give without privilege; at 0, no real-time policy (`sched_user_check`) |
+| `RLIMIT_RTTIME` | none, none | the scheduler's tick, for a real-time thread alone: the microseconds it may run without a sleep (below) |
+
+The tick counts a thread of the real-time class in `rt_ticks` while the soft `RLIMIT_RTTIME` is not unlimited (`sched_rttime_tick`), and a wake from a sleep clears the count (`sched_ready_queue`), as Linux's `rt.timeout`; a yield, a preemption and a move to another processor keep it. An ordinary thread meets neither. A count past the lower of the two limits is marked for a holder of the big lock, most often the thread itself at its return to user mode (`proc_tick_signal`), who sends the signal (`rttime_expire`): `SIGKILL` at the hard limit, and at the soft one `SIGXCPU`, with the soft limit then moved on by a second in every thread of the process, as Linux's `check_thread_timers` does. So a thread that loops inside a system call is ended only once the call returns or sleeps, as on Linux. rtkit gives a thread of an ordinary user a real-time policy only when `/proc/PID/limits` shows a hard limit of 200 ms or less.
 
 Init sets the machine's defaults from `/etc/rach2/limits` before its first child, as [limits(7)](../../../man/man7/limits.7) describes.
 
@@ -357,6 +360,7 @@ An earlier CPU0 service target whose kick was absorbed by an awake or polling id
 * `tests/musl/threadscaling.c`: with 16, 64 and 256 blocked threads and two runnable threads kept on one processor, the real-time entries selection examines stay within eight per selection plus 64, by the kernel counters.
 * `tests/limitprobe.c`: `RLIMIT_NPROC`, `RLIMIT_NOFILE` and `RLIMIT_AS`.
 * `tests/schedattrprobe.c`: every supported policy set with `sched_setattr` and read back with `sched_getattr`, `sched_getscheduler` and `sched_getparam`, the structure's size rules, the slices, the deadline refusal and affinity checks, a fork's reset, and what a caller without root is refused and what `RLIMIT_NICE` and `RLIMIT_RTPRIO` allow it.
+* `tests/rttimeprobe.c`: `RLIMIT_RTTIME`, its values and refusals, `SIGXCPU` at the soft limit and each second after it and `SIGKILL` at the hard one for a thread that yields and never sleeps, a thread whose sleeps clear the count, and an ordinary thread, which has none.
 * `tests/membarrierprobe.c`: `membarrier`'s query, registrations and barriers with a second thread running, and its refusals.
 * `tests/musl/schedmusl.c`, `tests/musl/prctlmusl.c`, `tests/musl/seccompmusl.c`, `tests/musl/coremusl.c` and `tests/musl/callsmusl.c`: thread ids, nice values and the scheduling calls, `prctl`, seccomp filters, core files, and among other calls `getcpu`, `personality` and a suspend to idle.
 

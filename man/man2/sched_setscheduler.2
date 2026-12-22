@@ -131,6 +131,15 @@ thread's
 is above 0, and raise the priority only up to it; it may always lower
 the priority of its present real-time policy.
 The limit is 0 by default, as on Linux, which allows neither.
+A real-time thread that runs on without a sleep is sent
+.Dv SIGXCPU
+and then
+.Dv SIGKILL
+at its process's
+.Dv RLIMIT_RTTIME ,
+which
+.Xr prlimit64 2
+describes and which is unlimited by default.
 .Dv SCHED_DEADLINE
 takes its parameters from
 .Fn sched_setattr

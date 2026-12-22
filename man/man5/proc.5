@@ -3439,11 +3439,9 @@ Linux's table of the sixteen resource limits, a line of column names and
 a line for each: its name, its soft and hard values or
 .Ql unlimited ,
 and its unit, in Linux's columns.
-The six the kernel keeps, the file size, the stack, the core file, the
-processes, the open files and the address space, have the process's
-values, and the others are unlimited, as
+The ten the kernel keeps, which
 .Xr prlimit64 2
-reports them.
+lists, have the process's values, and the others are unlimited.
 .It Pa /proc/PID/syscall
 The system call the thread is in, in Linux's form: its number, its six
 arguments, and the user stack and instruction pointers, all but the number

@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 23, 2026
 .Dt PRLIMIT64 2
 .Os
 .Sh NAME
@@ -181,6 +181,30 @@ and
 refuse such a caller a real-time policy with
 .Er EPERM ;
 otherwise they refuse a priority above both it and the present one.
+.It Dv RLIMIT_RTTIME
+The microseconds a thread under a real-time policy may run without a
+sleep, unlimited by default, as on Linux.
+The kernel counts the thread's time in ticks of 4 ms, while the soft limit
+is not unlimited.
+A wake from a sleep clears the count;
+.Xr sched_yield 2 ,
+a preemption and a move to another processor do not.
+When the count passes the soft limit the process is sent
+.Dv SIGXCPU ,
+and the kernel raises the soft limit by a second, past the hard one if
+need be, so that the signal comes again after each second and
+.Fn getrlimit
+shows the limit raised.
+When the count passes the hard limit the process is sent
+.Dv SIGKILL ,
+and no
+.Dv SIGXCPU
+where the two limits are equal.
+A thread under another policy is not counted.
+The
+.Nm rtkit
+daemon gives a thread a real-time policy only while the hard limit of its
+process is 200000 or less.
 .El
 .Pp
 For these resources the soft limit must not exceed the hard limit.
@@ -190,14 +214,15 @@ Fork inherits both values and exec preserves them.
 The kernel's initial soft and hard limits are 4096 processes,
 1024 descriptors, and unlimited address space; the stack's are 8 MiB
 soft and unlimited hard, the core file's 0 soft and unlimited hard, a
-file's size unlimited, locked memory 8 MiB soft and hard, and the nice
-and real-time priority limits 0 soft and hard, which are Linux's.
+file's size and a real-time thread's time unlimited, locked memory 8 MiB
+soft and hard, and the nice and real-time priority limits 0 soft and
+hard, which are Linux's.
 Init may replace these defaults as described in
 .Xr limits 7 .
 .Pp
 Every other resource number, including an unknown number, reports
 unlimited values.
-Setting any resource other than the nine stored resources succeeds
+Setting any resource other than the ten stored resources succeeds
 without changing anything, even if its soft value exceeds its hard value.
 .Pp
 Linux measures each growth of the stack against the limit in force when
@@ -284,6 +309,11 @@ exec lets the stack grow to 12 MiB under a limit of 16 MiB and kills it
 with
 .Dv SIGSEGV
 past a limit of 256 KiB.
+.Pa tests/rttimeprobe.c
+checks the signals of
+.Dv RLIMIT_RTTIME
+and the soft limit after each, that a sleep clears the count, and that an
+ordinary thread is not counted.
 .Sh ERRORS
 .Bl -tag -width EINVAL
 .It Er EFAULT
@@ -309,5 +339,6 @@ exists in the caller's PID namespace, or it has been reaped.
 .Xr fork 2 ,
 .Xr mmap 2 ,
 .Xr open 2 ,
+.Xr sched_setscheduler 2 ,
 .Xr core 5 ,
 .Xr limits 7

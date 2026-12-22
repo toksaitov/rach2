@@ -1,11 +1,11 @@
-.Dd December 20, 2026
+.Dd December 23, 2026
 .Dt LIMITS 7
 .Os
 .Sh NAME
 .Nm limits
 .Nd process resource limits
 .Sh DESCRIPTION
-Each process has nine resource limits.
+Each process has ten resource limits.
 Each has an enforced soft value and a hard value that bounds the soft value.
 .Xr prlimit64 2
 maintains them;
@@ -123,6 +123,14 @@ refuse such a caller a real-time policy other than the present one with
 .Er EPERM ;
 at any value they refuse a real-time priority above both it and the
 present one.
+.It Dv RLIMIT_RTTIME
+The microseconds a thread under a real-time policy may run without a
+sleep, unlimited by default, as on Linux.
+A thread that passes the soft limit has its process sent
+.Dv SIGXCPU ,
+then again after each second, and
+.Dv SIGKILL
+once it passes the hard one.
 .El
 .Ss Initial limits
 Init reads
