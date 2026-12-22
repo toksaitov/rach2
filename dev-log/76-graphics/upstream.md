@@ -97,7 +97,7 @@ Faults this milestone found in another project's code, one section each, in the 
 * Found: 2026-11-09, step 9, on the Lenovo's eDP panel under Debian.
 * Reproduction: run those IGT subtests on a Haswell laptop's eDP panel.
 * Evidence: `step9.md`, "IGT's KMS tests"; `step9/igt/results.json.gz`.
-* Rach2: nothing. The driver turns the fitter on as Linux does and underruns there too; the reference lists the results as Linux's. `scaling-mode-full` on pipe B, a pass in the reference, underran once on the Lenovo, on 2026-12-22 (#6815).
+* Rach2: nothing works around it. The driver turns the fitter on as Linux does and underruns there too; the reference lists the results as Linux's. `scaling-mode-full` on pipe B, a pass in the reference, underran once on the Lenovo, on 2026-12-22 (#6815). The driver then wrote the intermediate watermarks right after the fitter; it now writes them before the evasion window, as Linux does (#6816). By the host model they differ from the ones in use in that subtest: from 1366 to 640 pixels the compressor's watermark of level 3 rises from 5 to 6, so LP2 and LP3 are turned off and written again. How often the Lenovo underruns with either order is not counted.
 * Status: unreported.
 * Next: reproduce on a current kernel and search the drm/i915 tracker.
 
