@@ -1537,12 +1537,12 @@ static void moved(struct wifi *w)
     /* Network B is known once joined; when it goes, the station moves to A by
      * itself. The medium gives every access point the same signal, so that a
      * scan may as well take the station from B back to A; a lower priority for
-     * A keeps it on B for as long as B is there. */
+     * A keeps it on B for as long as B is there. glibc's getopt takes -1 for
+     * an option without the `--`. */
     net_step(&w->u, "move");
     if (sta(w, &text,
-            "wpa_cli -i wlan0 set_network $(wpa_cli -i wlan0 list_networks | "
-            "awk '$2 == \"" NET_A "\" { print $1 }') priority -1") != 0 ||
-        !has(text, "\nOK"))
+            "wpa_cli -i wlan0 -- set_network $(wpa_cli -i wlan0 list_networks | "
+            "awk '$2 == \"" NET_A "\" { print $1 }') priority -1 | grep '^OK$'") != 0)
         net_fail(&w->u, "network A's priority was not lowered: %s", text != NULL ? text : "");
     free(text);
     text = NULL;
