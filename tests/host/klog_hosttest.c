@@ -334,8 +334,8 @@ static unsigned bar_strays;
 /** Keep a cell of the progress line's row in `bar`, and count any other. */
 void textcon_write_cell(unsigned int col, unsigned int row, char c, uint8_t attr)
 {
-    if (row == textcon_rows / 2u && col < sizeof(bar) && c == (char)0xc4) {
-        bar[col] = attr;
+    if (row == textcon_rows / 2u && col < sizeof(bar) && (c == (char)0xc4 || c == ' ')) {
+        bar[col] = c == ' ' ? 0 : attr;
     } else {
         bar_strays++;
     }
@@ -1120,7 +1120,7 @@ static void nested_order_rows(void)
 /**
  * The rows of the boot's progress line: until the boot ends, a routine
  * record moves the bar in place of taking a line, a warning still takes
- * one, the end draws the bar full, and a level on the boot line shows the
+ * one, the end takes the bar away, and a level on the boot line shows the
  * log itself.
  */
 static void progress_rows(void)
@@ -1161,12 +1161,13 @@ static void progress_rows(void)
           bar_cells(light_grey) == PROGRESS_CELLS - 1u && screen_len == 19u);
 
     klog_boot_progress_end();
-    CHECK("the end of the boot draws the bar full", bar_cells(light_grey) == PROGRESS_CELLS);
+    CHECK("the end of the boot takes the bar off the screen",
+          bar_cells(light_grey) + bar_cells(dark_grey) == 0 && bar_strays == 0);
     klog(KLOG_INFO, "init", "started: %s", "/sbin/init");
     screen[screen_len] = '\0';
     CHECK("after it a routine record takes a line again",
           streq(screen, "ahci: port: 1 slow\ninit: started: /sbin/init\n") &&
-              bar_cells(light_grey) == PROGRESS_CELLS);
+              bar_cells(light_grey) + bar_cells(dark_grey) == 0);
     CHECK("and the screen held the cursor once for each line", holds == 2 && releases == 2);
 
     reset();

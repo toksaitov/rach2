@@ -595,10 +595,11 @@ static int serial_line_open;
  *
  * Until init starts, a boot whose line named no level shows one line in
  * place of the boot log's NOTICE and INFO records: a bar that fills as they
- * come, full at PROGRESS_RECORDS of them, about the count of a boot up to
- * init (95 in QEMU, more on a laptop's hardware), and full in any case when
- * the boot ends (`klog_boot_progress_end`). A person at the machine sees
- * that it is starting and how far it is, without the log to read. A warning
+ * come, a cell short of full at PROGRESS_RECORDS of them, about the count of
+ * a boot up to init (95 in QEMU, more on a laptop's hardware), and is taken
+ * off the screen when the boot ends (`klog_boot_progress_end`). A person at
+ * the machine sees that it is starting and how far it is, without the log to
+ * read. A warning
  * or an error is still a line of its own, and the bar is drawn again under
  * it, but on a quiet boot (below), where the bar is drawn alone. The ring,
  * the port and netconsole have every record as before, and
@@ -728,6 +729,24 @@ static void progress_draw(unsigned int cells)
     }
     progress_drawn = cells;
     progress_shown = 1;
+}
+
+/**
+ * Take the progress line off the screen: write blanks over its cells, and
+ * over nothing else. The caller holds the console's lock, and the line was
+ * drawn (`progress_shown`), so the screen is wide enough for it.
+ */
+static void progress_clear(void)
+{
+    unsigned int row = textcon_rows / 2u;
+    unsigned int col = (textcon_cols - PROGRESS_CELLS) / 2u;
+    unsigned int i;
+
+    for (i = 0; i < PROGRESS_CELLS; i++) {
+        textcon_write_cell(col + i, row, ' ', (uint8_t)light_grey);
+    }
+    progress_drawn = PROGRESS_REDRAW;
+    progress_shown = 0;
 }
 
 /**
@@ -1833,7 +1852,7 @@ void klog_boot_progress_end(void)
         return;
     }
     flags = console_lock();
-    progress_draw(PROGRESS_CELLS);
+    progress_clear();
     console_unlock(flags);
 }
 

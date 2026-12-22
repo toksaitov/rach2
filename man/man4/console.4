@@ -389,7 +389,9 @@ and none of
 .Ql rach2.fsck
 and
 .Ql rach2.diag ,
-each of which shows the screen as on any other boot.
+each of which shows the screen as on any other boot: the bar with the
+kernel's warnings and errors, or the log at the level the line names, and
+no bar once init starts.
 The bar fills as the kernel starts and goes on filling as init and the
 services it starts write their lines, by one step for each line and each
 of the kernel's routine records; an ordinary boot reaches its login
