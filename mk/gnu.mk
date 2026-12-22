@@ -9,7 +9,7 @@
 # depends on its script, fetch.sh and the toolchain's own lines of
 # sources.txt, so that pinning a port does not rebuild the compilers; the
 # ports' depends on the toolchain, build_port.sh, the recipes, fetch.sh, all
-# of sources.txt, the local patch of hostap that the wpa_supplicant recipe
+# of sources.txt, the local patches of hostap that the wpa_supplicant recipe
 # applies, and the link GNU_LINK asks for, shared unless it says static, which
 # a file keeps.
 #
@@ -37,7 +37,7 @@ GNU_RECIPES = $(wildcard vendor/gnu/ports/*.sh)
 # The sources of each stamp, which mk/gnu-image.mk also reads.
 GNU_TOOLCHAIN_SOURCES = vendor/gnu/build_toolchain.sh vendor/gnu/arch.sh vendor/gnu/fetch.sh
 GNU_PORTS_SOURCES = vendor/gnu/build_port.sh vendor/gnu/fetch.sh vendor/gnu/sources.txt $(GNU_RECIPES) \
-    vendor/hostap/ctrl-iface-wait-fromlen.patch
+    vendor/hostap/connection-failed-rescan.patch vendor/hostap/ctrl-iface-wait-fromlen.patch
 
 .PHONY: gnu-toolchain gnu-ports
 gnu-toolchain: $(GNU_TOOLCHAIN_STAMP)

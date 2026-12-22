@@ -537,7 +537,7 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-17 on the testing host, in milestone 92 (#6490), with the access points' guest frozen for 28 s while `machine.wifi.robust` ran.
 * Reproduction: two hostapd of one name, and a station that is joined to one of them and knows a second network. Stop both without a deauthentication, as by stopping their virtual machine, until the station has failed to join each once, within 5 s of its last scan, and let them go on. With `wpa_cli log_level debug` the last lines are `Already associated or trying to connect with the selected AP` and `State: AUTHENTICATING -> DISCONNECTED`, and nothing follows. The row `stopped` of `machine.wifi.robust` does this.
 * Evidence: [wifi-stalls.md](wifi-stalls.md) and issue #6490. The station was off for over 5 minutes in both tries while its own `iw dev wlan0 scan` listed the access points.
-* Rach2: `vendor/hostap/connection-failed-rescan.patch` asks for a scan unless the quick retry has started an attempt. `nix/wifi/default.nix` makes the same change to nixpkgs' 2.12.
+* Rach2: `vendor/hostap/connection-failed-rescan.patch` asks for a scan unless the quick retry has started an attempt; the musl build and the GNU root's port both apply it. `nix/network/default.nix` makes the same change to nixpkgs' 2.12.
 * Status: unreported.
 * Next: check the main branch, which was not read, then send the patch. The quick retry came with [a patch of August 2025](https://lists.infradead.org/pipermail/hostap/2025-August/043654.html), before which a failed join asked for a scan of the network's channels.
 
