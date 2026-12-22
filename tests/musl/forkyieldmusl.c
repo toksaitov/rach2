@@ -21,6 +21,12 @@
  *     swapoff    swapoff of SWAP, with KIND `out` alone
  *     truncate   of a private mapping of a memfd, the file cut to its first
  *                half: once the cut is made, the child finds SIGBUS past it
+ *     punch      the same, a hole punched in the middle of the file, whose
+ *                mapped pages are zeroed where they are: it waits for no lock
+ *     write      pwrite(2) of the pages to a file another mapping shows
+ *     pin        vmsplice(2) of the pages to a pipe, which pins each
+ *     scan       two scans of khugepaged, with KIND `huge` alone, over pages
+ *                of 4 KiB it would make huge
  *
  * Changes made page by page must be seen by the child up to one of them and
  * no further, and none may be lost to the parent:
@@ -30,10 +36,13 @@
  *                so that a store meets the page the fork is at
  *     absent     to pages never touched
  *     read       pread(2) into the pages
+ *     pipe       read(2) of a pipe into them
  *     remote     another process stores by process_vm_writev(2)
  *
- * Then `exit` and `exec`, in a process of their own: the helper ends the
- * process, or has it execute this program anew, while the main thread forks.
+ * Then `exit`, `exec` and `reap`, in a process of their own: the helper ends
+ * the process, has it execute this program anew, or kills it while this one
+ * has its memory freed by process_mrelease(2), as the OOM killer's reaper
+ * does, while the main thread forks.
  *
  * The child judges the memory, waits until the parent has written every page
  * it may, judges it again, and writes its own. KIND is `small` for pages of
@@ -47,9 +56,9 @@
  * in `fork_protect` has a store of `zero` fall there. For each case the
  * program prints the changes begun while the fork ran, how long before the
  * fork's return the first of them to end did, which is well under a sleep for
- * a change kept out, and the pages out of memory at the fork, then
- * FORKYIELDMUSL OK, and exits 0, or FORKYIELDMUSL FAIL and exits 1. Run it as
- * root on a machine of four processors and 256 MiB:
+ * a change kept out, and the pages out of memory and those in huge pages at
+ * the fork, then FORKYIELDMUSL OK, and exits 0, or FORKYIELDMUSL FAIL and
+ * exits 1. Run it as root on a machine of four processors and 256 MiB:
  *
  *     exec /musl/forkyieldmusl out /dev/disk0p2
  */
@@ -88,8 +97,14 @@
 #define GROUP    ROOT "/forkyield"
 #define EXECUTED 7 /* the exit status of the program `exec` executes */
 
+#define THP   "/sys/kernel/mm/transparent_hugepage/"
+#define KHUGE THP "khugepaged/"
+
 #ifndef MADV_COLLAPSE
 #define MADV_COLLAPSE 25
+#endif
+#ifndef SYS_process_mrelease
+#define SYS_process_mrelease 448
 #endif
 
 /* A page's state: zeros, who wrote it last, an access that faults, or
@@ -110,19 +125,26 @@ enum {
     FORK,
     SWAPOFF,
     TRUNCATE,
+    PUNCH,
+    WRITE,
+    PIN,
+    SCAN,
     STORE,
     ZERO,
     ABSENT,
     READ,
+    PIPE,
     REMOTE,
     EXIT,
     EXEC,
+    REAP,
     CASES
 };
 
 static const char *const case_name[CASES] = {
-    "munmap",   "remap", "dontneed", "none",   "mremap", "collapse", "fork", "swapoff",
-    "truncate", "store", "zero",     "absent", "read",   "remote",   "exit", "exec"};
+    "munmap",   "remap", "dontneed", "none", "mremap", "collapse", "fork", "swapoff",
+    "truncate", "punch", "write",    "pin",  "scan",   "store",    "zero", "absent",
+    "read",     "pipe",  "remote",   "exit", "exec",   "reap"};
 
 /* What the processes share. Times are in nanoseconds. */
 struct board {
@@ -134,6 +156,7 @@ struct board {
     volatile int stop;  /* the ballast ends */
     volatile int64_t forking, forked, begun, done;
     volatile uint32_t out;   /* pages out of memory at the forks of a case */
+    volatile uint32_t huge;  /* pages of huge ones there */
     uint32_t page[PAGE / 4]; /* what the helper stores by a system call */
 };
 
@@ -144,7 +167,7 @@ static unsigned char *base, *aside;
  * have the helper wait for the fork's end before it began the change. */
 static unsigned char *stack;
 static uint32_t order[PAGES]; /* the pages in the order a change stores */
-static int kind, now, failures, file = -1;
+static int kind, now, failures, file = -1, ends[2];
 static const char *swap_area;
 static int64_t fork_ns; /* how long a fork takes */
 static int64_t lead;    /* the most a change ended before its fork, in ns */
@@ -275,6 +298,42 @@ static uint32_t pages_out(void)
     return n;
 }
 
+/** The sum of the numbers that follow `name` in the lines of `path`, a
+ * smaps or a numa_maps, that tell of the mapping. */
+static long tells(const char *path, const char *name)
+{
+    char line[512];
+    const char *at;
+    long sum = 0;
+    int in = 0;
+    FILE *f = fopen(path, "r");
+
+    while (f && fgets(line, sizeof(line), f)) {
+        char *end;
+        uintptr_t start = strtoul(line, &end, 16);
+
+        if (end - line >= 5 && (*end == '-' || *end == ' ')) {
+            in = start >= (uintptr_t)base && start < (uintptr_t)base + PAGES * PAGE;
+        }
+        if (in && (at = strstr(line, name)) != NULL) {
+            sum += atol(at + strlen(name));
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return sum;
+}
+
+/** The pages of the mapping that hold data by the kernel's count: those in
+ * memory, of which numa_maps leaves out each it takes for one of zeros, and
+ * those in swap. */
+static long pages_stored(void)
+{
+    return tells("/proc/self/numa_maps", " N0=") +
+           tells("/proc/self/smaps", "Swap:") / (long)(PAGE / 1024);
+}
+
 /** Whether the case under way stores page by page. */
 static int by_page(void)
 {
@@ -293,7 +352,7 @@ static int before(unsigned long i)
     if (now == ZERO || now == ABSENT) {
         return ZEROS;
     }
-    return now == TRUNCATE && i % 2 ? FILES : FIRST;
+    return (now == TRUNCATE || now == PUNCH) && i % 2 ? FILES : FIRST;
 }
 
 /** The state of page `i` after a change that takes the regions' lock. */
@@ -311,6 +370,8 @@ static int after(unsigned long i)
         return middle ? ZEROS : FIRST;
     case TRUNCATE:
         return i >= PAGES / 2 ? FAULT : before(i);
+    case PUNCH:
+        return middle && i % 2 ? ZEROS : before(i);
     default:
         return before(i);
     }
@@ -357,11 +418,11 @@ static void keep(void)
 /** Map and fill the pages for a round. */
 static void prepare(void)
 {
-    int flags = MAP_PRIVATE | MAP_FIXED | (now == TRUNCATE ? 0 : MAP_ANONYMOUS);
+    int flags = MAP_PRIVATE | MAP_FIXED | (now == TRUNCATE || now == PUNCH ? 0 : MAP_ANONYMOUS);
     unsigned long i;
 
     board->rest = now == ZERO;
-    if (now == TRUNCATE) {
+    if (now == TRUNCATE || now == PUNCH) {
         file = memfd_create("forkyield", 0);
         if (file < 0 || ftruncate(file, (off_t)(PAGES * PAGE)) != 0) {
             refused("memfd_create");
@@ -380,7 +441,8 @@ static void prepare(void)
             MAP_FAILED) {
         refused("mmap");
     }
-    (void)madvise(base, PAGES * PAGE, kind == LARGE ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+    (void)madvise(base, PAGES * PAGE,
+                  kind == LARGE && now != SCAN ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
     for (i = 0; i < PAGES; i++) {
         if (before(i) == FIRST) {
             put(base, i, FIRST);
@@ -397,6 +459,11 @@ static void prepare(void)
     }
     if (kind == OUT) {
         prepare_out();
+    } else if (now == SCAN) {
+        (void)madvise(base, PAGES * PAGE, MADV_HUGEPAGE);
+    }
+    if (kind == LARGE) {
+        board->huge += (uint32_t)tells("/proc/self/smaps", "AnonHugePages:") / (PAGE / 1024);
     }
 }
 
@@ -428,7 +495,7 @@ static int judge(void)
         old += v == before(i);
         new += v == after(i);
     }
-    if (now == TRUNCATE) {
+    if (now == TRUNCATE || now == PUNCH) {
         return new != PAGES;
     }
     if (now == MREMAP) {
@@ -450,7 +517,7 @@ static void child(void)
     static unsigned char was[PAGES];
     unsigned long i;
 
-    if (now == TRUNCATE) {
+    if (now == TRUNCATE || now == PUNCH) {
         await(&board->ended);
     }
     if (judge() != 0) {
@@ -506,6 +573,11 @@ static void store_pages(void)
                 pread(file, to.iov_base, PAGE, 0) != (ssize_t)PAGE) {
                 refused("pread");
             }
+        } else if (now == PIPE) {
+            if (write(ends[1], page, PAGE) != (ssize_t)PAGE ||
+                read(ends[0], to.iov_base, PAGE) != (ssize_t)PAGE) {
+                refused("read");
+            }
         } else if (now == REMOTE) {
             if (process_vm_writev(getppid(), &from, 1, &to, 1, 0) != (ssize_t)PAGE) {
                 refused("process_vm_writev");
@@ -514,6 +586,47 @@ static void store_pages(void)
             put(base, order[k], HELPER);
         }
     }
+}
+
+/** Hand the first pages of `order` to the kernel one by one, by the call of
+ * `write` or `pin`, and take each back: how many came back changed. */
+static long give_pages(void)
+{
+    uint32_t k, *page = board->page;
+    long bad = 0;
+
+    for (k = 0; k < STORES; k++) {
+        struct iovec from = {base + order[k] * PAGE, PAGE};
+        ssize_t in, out;
+
+        if (now == WRITE) {
+            out = pwrite(file, from.iov_base, PAGE, 0);
+            in = pread(file, page, PAGE, 0);
+        } else {
+            out = vmsplice(ends[1], &from, 1, 0);
+            in = read(ends[0], page, PAGE);
+        }
+        if (out != (ssize_t)PAGE || in != (ssize_t)PAGE) {
+            refused("pwrite or vmsplice");
+        }
+        bad += page[0] != word_of(order[k], FIRST) || page[PAGE / 4 - 1] != page[0];
+    }
+    return bad;
+}
+
+/** The scans of all memory khugepaged has made. */
+static long scans(void)
+{
+    char *text = (char *)board->page;
+    int fd = open(KHUGE "full_scans", O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, text, 31) : -1;
+
+    if (n <= 0) {
+        refused("full_scans");
+    }
+    close(fd);
+    text[n] = 0;
+    return atol(text);
 }
 
 /** Make the change of the case under way. */
@@ -560,8 +673,24 @@ static void change(void)
     case TRUNCATE:
         rc = ftruncate(file, (off_t)(PAGES / 2 * PAGE));
         break;
+    case PUNCH:
+        rc = fallocate(file, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(FROM * PAGE),
+                       (off_t)part);
+        break;
+    case WRITE:
+    case PIN:
+        rc = give_pages();
+        break;
+    case SCAN:
+        for (rc = scans() + 2; scans() < rc;) {
+        }
+        rc = 0;
+        break;
     case EXIT:
         syscall(SYS_exit_group, 0);
+        break;
+    case REAP:
+        kill(getpid(), SIGKILL);
         break;
     case EXEC:
         execl(self, self, "-x", (char *)NULL);
@@ -625,39 +754,6 @@ static pid_t fork_beside(pthread_t *t)
     }
     board->forked = clock_ns();
     return pid;
-}
-
-/** The pages of the mapping that hold data by the kernel's count: those in
- * memory, of which numa_maps leaves out each it takes for one of zeros, and
- * those in swap. */
-static long pages_stored(void)
-{
-    static const char *const maps[] = {"/proc/self/numa_maps", "/proc/self/smaps"};
-    unsigned long at;
-    char line[512];
-    const char *count;
-    long pages = 0, kb;
-    int i, in = 0;
-    FILE *f;
-
-    for (i = 0; i < 2; i++) {
-        f = fopen(maps[i], "r");
-        while (f && fgets(line, sizeof(line), f)) {
-            if (sscanf(line, i == 0 ? "%lx " : "%lx-", &at) == 1 && line[0] != ' ' &&
-                strcspn(line, i == 0 ? " " : "-") >= 5) {
-                in = at >= (uintptr_t)base && at < (uintptr_t)base + PAGES * PAGE;
-            }
-            if (in && i == 0 && (count = strstr(line, " N0=")) != NULL) {
-                pages += atol(count + 4);
-            } else if (in && i == 1 && sscanf(line, "Swap: %ld", &kb) == 1) {
-                pages += kb / (long)(PAGE / 1024);
-            }
-        }
-        if (f) {
-            fclose(f);
-        }
-    }
-    return pages;
 }
 
 /** After the stores of `zero`, no page may count as one of zeros; then have
@@ -742,11 +838,24 @@ static void round_of(void)
     }
 }
 
-/** One round of `exit` or `exec`, in a process of its own, whose child, when
- * the fork made one, this process reaps. */
+/** Free the memory of the process `pid` as soon as it is killed. */
+static void release(pid_t pid)
+{
+    int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+
+    if (fd < 0) {
+        refused("pidfd_open");
+    }
+    while (syscall(SYS_process_mrelease, fd, 0) != 0 && errno == EINVAL) {
+    }
+    close(fd);
+}
+
+/** One round of `exit`, `exec` or `reap`, in a process of its own, whose
+ * child, when the fork made one, this process reaps. */
 static void round_of_end(void)
 {
-    int want = now == EXEC ? EXECUTED : 0, st;
+    int want = now == EXEC ? EXECUTED : now == REAP ? -1 : 0, st;
     pid_t pid = raw_fork();
     pthread_t t;
 
@@ -758,6 +867,9 @@ static void round_of_end(void)
         for (;;) {
             pause();
         }
+    }
+    if (now == REAP) {
+        release(pid);
     }
     st = status_of(pid);
     if (st != want) {
@@ -879,8 +991,44 @@ static void set_up(void)
     if (board == MAP_FAILED) {
         refused("mmap");
     }
+    if (pipe(ends) != 0) {
+        refused("pipe");
+    }
     reserve();
     keep();
+}
+
+/** Have khugepaged scan without a rest, or, with `on` 0, as Linux does. */
+static void scan(int on)
+{
+    if (put_file(KHUGE "scan_sleep_millisecs", on ? "0" : "10000") != 0 ||
+        put_file(KHUGE "pages_to_scan", on ? "1000000" : "4096") != 0) {
+        refused("khugepaged");
+    }
+}
+
+/** Whether the case `now` is one of the kind under way. */
+static int belongs(void)
+{
+    return now == SWAPOFF ? kind == OUT : now == SCAN ? kind == LARGE : 1;
+}
+
+/** Make the file of `read` and `write`, of one page, mapped for the second. */
+static void make_file(void)
+{
+    volatile char *at;
+
+    file = memfd_create("forkyield", 0);
+    if (file < 0 || ftruncate(file, PAGE) != 0) {
+        refused("memfd_create");
+    }
+    if (now == WRITE) {
+        at = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+        if (at == MAP_FAILED) {
+            refused("mmap");
+        }
+        at[0] = 1;
+    }
 }
 
 /** Run the case `now` and print its line. */
@@ -888,30 +1036,35 @@ static void run(void)
 {
     uint32_t r;
 
-    met = board->out = 0;
+    met = board->out = board->huge = 0;
     lead = 0;
-    if (now == READ) {
-        file = memfd_create("forkyield", 0);
+    if (now == READ || now == WRITE) {
+        make_file();
+    } else if (now == SCAN) {
+        scan(1);
     }
     for (r = 0; r < ROUNDS; r++) {
-        if (now == EXIT || now == EXEC) {
+        if (now >= EXIT) {
             round_of_end();
         } else {
             round_of();
         }
-        if (now == TRUNCATE) {
+        if (now == TRUNCATE || now == PUNCH) {
             close(file);
             file = -1;
         }
     }
-    if (now == READ) {
+    if (now == READ || now == WRITE) {
         close(file);
         file = -1;
+    } else if (now == SCAN) {
+        scan(0);
     }
     dprintf(1,
             "forkyieldmusl: %s: %s: %u rounds, %u begun in the fork, the first to end %ld us "
-            "before it, %u pages out\n",
-            kind_name[kind], case_name[now], ROUNDS, met, (long)(lead / 1000), board->out / ROUNDS);
+            "before it, %u pages out, %u huge\n",
+            kind_name[kind], case_name[now], ROUNDS, met, (long)(lead / 1000), board->out / ROUNDS,
+            board->huge / ROUNDS);
 }
 
 int main(int argc, char **argv)
@@ -930,12 +1083,15 @@ int main(int argc, char **argv)
     }
     swap_area = argc > 2 ? argv[2] : NULL;
     set_up();
+    if (kind == LARGE && put_file(THP "enabled", "madvise") != 0) {
+        refused("transparent huge pages");
+    }
     if (kind == OUT) {
         pressed = press();
     }
     time_fork();
     for (now = 0; now < CASES; now++) {
-        if ((only == CASES || now == only) && (now != SWAPOFF || kind == OUT)) {
+        if ((only == CASES || now == only) && belongs()) {
             run();
         }
     }
