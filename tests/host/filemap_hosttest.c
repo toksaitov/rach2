@@ -807,10 +807,19 @@ int shmem_quota_full(const struct shmem *sh)
     return 0;
 }
 
-/** A truncation removes the model page before returning. */
+/* The mapping another thread lets go while a truncation's unmap sleeps, or
+ * NULL. */
+static struct vm_file *unmapped_in_cut;
+
+/** A truncation removes the model page before returning, and writes the
+ * table's size after its unmap, which may sleep. */
 int shmem_truncate(struct shmem *sh, uint64_t size)
 {
-    (void)sh;
+    if (unmapped_in_cut) {
+        unmapped_in_cut->release(unmapped_in_cut);
+        unmapped_in_cut = NULL;
+    }
+    sh->size = size;
     model_size = size;
     model_page = 0;
     return 0;
@@ -1422,6 +1431,30 @@ static void reclaim_rows(void)
     model_page = 0;
     f->release(f);
     check(maps == NULL && dshare_count == 0, "the release leaves no mapping");
+}
+
+/** The last mapping of a file goes while a truncation of it sleeps in its
+ * unmap with the big lock let go: the record stays until the truncation has
+ * done with it, which the address sanitizer judges, and goes with it. */
+static void truncated_record_row(void)
+{
+    struct vfs_mount disk;
+    struct open_file ofd;
+    fd_entry_t e;
+
+    k_memset(&disk, 0, sizeof(disk));
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    ofd.vmnt = &disk;
+    ofd.ino = 12;
+    e.type = FD_TYPE_FILE;
+    e.flags = FD_FLAG_READ;
+    e.ofd = &ofd;
+    unmapped_in_cut = filemap_disk_shared(&e);
+    check(unmapped_in_cut && dshare_count == 1, "a mapping of a file is made");
+    filemap_file_truncated(&disk, 12, 0);
+    check(!unmapped_in_cut && maps == NULL && dshare_count == 0,
+          "a truncation outlives the last mapping of its file and frees the record");
 }
 
 /** The record of the file `f` maps, a disk file's. */
@@ -2684,6 +2717,7 @@ int main(int argc, char **argv)
     disk_stores_rows();
     unlocked_rows();
     reclaim_rows();
+    truncated_record_row();
     writeback_retry_rows();
     writeback_release_rows();
     writeback_late_put_rows();

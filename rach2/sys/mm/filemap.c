@@ -2151,8 +2151,10 @@ void filemap_file_truncated(const struct vfs_mount *mnt, uint64_t ino, uint64_t 
     bkl_assert_held();
     ds = dshare_of(mnt, ino);
     if (ds) {
+        ds->users++; /* the unmap may sleep, and the last mapping go meanwhile */
         (void)shmem_truncate(&ds->sh, size);
         (void)dshare_unmark_from(ds, (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE));
+        dshare_put(ds);
     }
 }
 
