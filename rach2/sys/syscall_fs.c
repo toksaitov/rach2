@@ -12973,7 +12973,7 @@ static int synth_is_link(const struct vpath *vp)
 }
 
 /**
- * The attributes stat64 and lstat64 report for the user's `path`, a final
+ * The full walk under the big lock for stat64 and lstat64, from `raw`, a final
  * symbolic link followed when `follow`, copied out to `st` with the owner
  * and group the caller's user namespace sees; 0, or a negative errno:
  * -EFAULT for a NULL argument or a bad buffer, the walk's error for a
@@ -12991,18 +12991,14 @@ static int synth_is_link(const struct vpath *vp)
  * move, and a read at the offset the walk found would report whatever the
  * volume put there since.
  */
-static int32_t do_stat64(const char __user *path, struct user_stat __user *st, int follow)
+static int32_t stat64_locked(const char *raw, struct user_stat __user *st, int follow)
 {
     struct kstat kst;
     char *pathbuf;
     int dir = 0;
 
-    if (!current_proc || !path || !st) {
-        return -EFAULT;
-    }
-
     {
-        int rc = path_from_user_dir(AT_FDCWD, path, &pathbuf, &dir);
+        int rc = path_from_text_dir(AT_FDCWD, raw, &pathbuf, &dir);
 
         if (rc != 0) {
             return rc;
@@ -13047,6 +13043,43 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
         return -ENOTDIR;
     }
     return stat64_put(st, &kst);
+}
+
+static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst);
+
+/** Stat a path copied once, using the cached walk that newfstatat uses.
+ * The old full stat walk runs under the big lock when the cached walk
+ * gives it the path. */
+static int32_t do_stat64(const char __user *path, struct user_stat __user *st, int follow)
+{
+    struct kstat kst;
+    char *raw;
+    int32_t rc;
+
+    if (!current_proc || !path || !st) {
+        return -EFAULT;
+    }
+    rc = user_text(path, &raw);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = bkl_held() ? CALL_LOCKED
+                    : stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst);
+    if (rc == CALL_LOCKED) {
+        int big = !bkl_held();
+
+        if (big) {
+            bkl_enter();
+        }
+        rc = stat64_locked(raw, st, follow);
+        if (big) {
+            bkl_exit();
+        }
+    } else if (rc == 0) {
+        rc = stat64_put(st, &kst);
+    }
+    path_buf_put(raw);
+    return rc;
 }
 
 /**

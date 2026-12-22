@@ -4,11 +4,15 @@
 #include "dcache.h"
 #include "vfs.h"
 #include "../lib/kerrno.h"
+#include "../lib/kirq.h"
+#include "../arch/arch.h"
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../proc/process.h"
 
-#define DCACHE_BUCKETS 4096u /* a power of two, half the entries */
+#define DCACHE_BUCKETS        4096u /* a power of two, half the entries */
+#define DCACHE_STRIPES        16u
+#define DCACHE_SECOND_CHANCES 16u
 
 struct dentry;
 
@@ -29,14 +33,36 @@ struct dentry {
     void *node;                /* held; NULL for a negative entry */
     uint32_t hash;
     uint32_t len;
+    int recent;   /* set by a hit, cleared on a pass of the age list */
     char name[1]; /* `len` bytes and a NUL */
 };
 
-/* Guards every static below: the buckets, the list of ages, `pending`, the
- * counts and the generation. It is taken with interrupts off and held only
- * while the lists change or an entry's node gains a hold; a type's `put`,
- * which may sleep, runs after it is let go of, on an entry already out. */
+/* Guards the writers of the buckets, the lists, `pending`, the entry
+ * counts and the generation. Readers of one bucket take its stripe alone.
+ * A type's `put`, which may sleep, runs after both locks are let go of. */
 static struct spinlock dcache_lock = SPINLOCK_INIT;
+
+/* Separate lines so that walks of different buckets can proceed together. */
+struct bucket_stripe {
+    struct spinlock lock;
+} __attribute__((aligned(64)));
+
+static struct bucket_stripe stripes[DCACHE_STRIPES] = {
+    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
+    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
+    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
+    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
+    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
+    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
+    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
+    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
+};
+
+/** The stripe that guards the bucket selected by `hash`. */
+static struct spinlock *bucket_lock(uint32_t hash)
+{
+    return &stripes[(hash ^ (hash >> 8)) & (DCACHE_STRIPES - 1)].lock;
+}
 
 static struct dentry *buckets[DCACHE_BUCKETS];
 /* The entries by their directory, for a forget of all of one directory's
@@ -54,7 +80,10 @@ static struct dentry *pending;
 
 static uint32_t entries;
 static uint32_t negatives;
-static uint32_t hits;
+struct hit_count {
+    volatile uint32_t value;
+} __attribute__((aligned(64)));
+static struct hit_count hits[NR_CPUS];
 static uint32_t misses;
 
 /* Moves at every forget; a lookup that saw it move while it slept in the
@@ -140,7 +169,8 @@ static void chain_drop(struct dentry *e, int by_node)
     l->at = 0;
 }
 
-/** The entry of `name` in `dir` of `mnt`, or NULL. */
+/** The entry of `name` in `dir` of `mnt`, or NULL. The caller holds
+ * the bucket lock or the lock of its writers, `dcache_lock`. */
 static struct dentry *find(const struct vfs_mount *mnt, const void *dir, const char *name,
                            uint32_t len, uint32_t h)
 {
@@ -194,12 +224,15 @@ static void age_push(struct dentry *e)
 static void take_out(struct dentry *e)
 {
     struct dentry **pp = &buckets[e->hash & (DCACHE_BUCKETS - 1)];
+    struct spinlock *lock = bucket_lock(e->hash);
 
+    spin_lock(lock);
     while (*pp != e) {
         pp = &(*pp)->hnext;
     }
     *pp = e->hnext;
     e->hnext = 0;
+    spin_unlock(lock);
     age_unlink(e);
     chain_drop(e, 0);
     chain_drop(e, 1);
@@ -282,14 +315,31 @@ static void drain(const struct vfs_mount *mnt)
     }
 }
 
-/** Take the oldest entries out while there are more than DCACHE_LIMIT, onto
- * the list `*out` for `release_list`. The caller holds `dcache_lock`. */
+/** Take old entries out while there are more than DCACHE_LIMIT, onto
+ * the list `*out` for `release_list`. Give recently hit entries up to
+ * DCACHE_SECOND_CHANCES passes to the newest end. The caller holds
+ * `dcache_lock`. */
 static void trim(struct dentry **out)
 {
     struct dentry *e;
+    unsigned int chances = DCACHE_SECOND_CHANCES;
 
     while (entries > DCACHE_LIMIT && oldest) {
+        struct spinlock *lock;
+        int recent;
+
         e = oldest;
+        lock = bucket_lock(e->hash);
+        spin_lock(lock);
+        recent = e->recent;
+        e->recent = 0;
+        spin_unlock(lock);
+        if (recent && chances) {
+            chances--;
+            age_unlink(e);
+            age_push(e);
+            continue;
+        }
         take_out(e);
         e->hnext = *out;
         *out = e;
@@ -324,6 +374,7 @@ static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t le
     e->node = node;
     e->hash = h;
     e->len = len;
+    e->recent = 0;
     for (i = 0; i < len; i++) {
         e->name[i] = name[i];
     }
@@ -338,8 +389,10 @@ static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t le
         negatives++;
     }
     chain_push(chain_of(dirs, dir), e, 0);
+    spin_lock(bucket_lock(h));
     e->hnext = buckets[h & (DCACHE_BUCKETS - 1)];
     buckets[h & (DCACHE_BUCKETS - 1)] = e;
+    spin_unlock(bucket_lock(h));
     age_push(e);
     entries++;
     trim(&out);
@@ -357,23 +410,21 @@ struct lookup_key {
 /**
  * The entry of `key` in `dir` of `mnt` as `dcache_lookup` answers from the
  * cache: 0 with the node held in `*node`, -ENOENT for a negative entry, or
- * -EAGAIN when there is none. The entry becomes the newest, with the hit
- * counted when `count` is set. Takes and gives back the lock; the
- * hold is taken under it, while the entry holds the node, so a node that
- * gains a hold here already has one.
+ * -EAGAIN when there is none. A hit marks the entry recent and is counted
+ * when `count` is set. The bucket lock retains the entry and its node
+ * until the walk has taken its own hold.
  */
 static int hit(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void **node,
                int count)
 {
     struct dentry *e;
-    uint32_t flags = spin_lock_irqsave(&dcache_lock);
+    struct spinlock *lock = bucket_lock(key->hash);
+    uint32_t flags = spin_lock_irqsave(lock);
     int rc = -EAGAIN;
 
     e = find(mnt, dir, key->name, key->len, key->hash);
     if (e) {
-        hits += (uint32_t)count;
-        age_unlink(e);
-        age_push(e);
+        e->recent = 1;
         rc = -ENOENT;
         if (e->node) {
             mnt->type->ops->hold(mnt, e->node);
@@ -381,7 +432,10 @@ static int hit(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, v
             rc = 0;
         }
     }
-    spin_unlock_irqrestore(&dcache_lock, flags);
+    spin_unlock_irqrestore(lock, flags);
+    if (count && rc != -EAGAIN) {
+        dcache_count_hits(1);
+    }
     return rc;
 }
 
@@ -457,9 +511,9 @@ void dcache_count_hits(uint32_t n)
     if (n == 0) {
         return;
     }
-    flags = spin_lock_irqsave(&dcache_lock);
-    hits += n;
-    spin_unlock_irqrestore(&dcache_lock, flags);
+    flags = kirq_save();
+    hits[arch_cpu_id()].value += n;
+    kirq_restore(flags);
 }
 
 /** Take the entry of `name` in `dir`, a directory, of `mnt` out of the
@@ -607,8 +661,12 @@ void dcache_drain(void)
 void dcache_counts(struct dcache_counts *c)
 {
     uint32_t flags = spin_lock_irqsave(&dcache_lock);
+    unsigned int i;
 
-    c->hits = hits;
+    c->hits = 0;
+    for (i = 0; i < NR_CPUS; i++) {
+        c->hits += hits[i].value;
+    }
     c->misses = misses;
     c->entries = entries;
     c->negative = negatives;
