@@ -20,6 +20,8 @@
  *     mremap    moved away: a read or a store at the old address faults,
  *               and the page is whole at the new one
  *     punch     a hole punched in a memfd that is mapped shared: as dontneed
+ *     zero      a page only read so far, which one thread stores to: another
+ *               thread that is told of the store reads it
  *     fork      a fork: the child does not see the parent's next store. The
  *               process keeps its pages on its stack and calls the kernel by
  *               its own instruction, since a fork that makes pages far apart
@@ -41,6 +43,7 @@
 #define _GNU_SOURCE /* mremap, mincore, memfd_create, fallocate */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -61,13 +64,14 @@
 #define HOT     96u   /* the window in use */
 #define LOADS   3
 #define STACKED 12u /* the forking process's pages, on its stack */
+#define ZEROED  32u /* the pages of the process whose threads only read them */
 #define ROOT    "/sys/fs/cgroup"
 #define GROUP   ROOT "/latemusl"
 
-enum { DONTNEED, FREE, REMAP, MUNMAP, MPROTECT, MREMAP, PUNCH, FORK, CASES };
+enum { DONTNEED, FREE, REMAP, MUNMAP, MPROTECT, MREMAP, PUNCH, ZERO, FORK, CASES };
 
-static const char *const case_name[CASES] = {"dontneed", "free",   "remap", "munmap",
-                                             "mprotect", "mremap", "punch", "fork"};
+static const char *const case_name[CASES] = {"dontneed", "free",  "remap", "munmap", "mprotect",
+                                             "mremap",   "punch", "zero",  "fork"};
 
 /* What the processes share: the end of the run, and each case's changes
  * made, those of a page found out of memory, and those that failed. */
@@ -292,7 +296,7 @@ static void load(int slot)
     fill(&shared, slot, (int)n);
     aside = mmap(NULL, PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     for (round = 0; !board->stop; round++) {
-        int c = only >= 0 && only != FORK ? only : (int)below(FORK);
+        int c = only >= 0 && only < ZERO ? only : (int)below(ZERO);
         struct pages *p = c == PUNCH ? &shared : &anon;
 
         if (round % 64 == 0) {
@@ -313,10 +317,76 @@ static void load(int slot)
         if (i < HOT) {
             __sync_fetch_and_add(&board->out[c], 1);
         }
-        if (only != FORK && (i < HOT || round % 4 == 0)) {
+        if (only < ZERO && (i < HOT || round % 4 == 0)) {
             change(p, hot + (n + i) % HOT, c);
         }
     }
+    _exit(0);
+}
+
+/* The pages of the zero case, the store its writer tells of, a page's number
+ * and one more, or 0, and the store the reader has read. */
+static volatile uint32_t *zeroed;
+static volatile uint32_t told, answered;
+
+/** Read every page of the zero case until the run ends, and the page of each
+ * store the writer tells of once it has told. */
+static void *zero_reader(void *arg)
+{
+    uint32_t i, sum = 0, n;
+
+    while (!board->stop) {
+        for (i = 0; i < ZEROED && told == answered; i++) {
+            sum += zeroed[i * WORDS];
+        }
+        n = told;
+        if (n != answered) {
+            uint32_t got = zeroed[(n - 1) % ZEROED * WORDS];
+
+            if (got != n) {
+                bad(ZERO, "a page another thread stored to reads", n, got);
+            }
+            answered = n;
+        }
+    }
+    (void)arg;
+    return (void *)(uintptr_t)(sum & 1);
+}
+
+/** The process whose threads only read: find a page out of memory, store to
+ * it, tell the reader, and drop the page again. */
+static void zeroer(void)
+{
+    unsigned char in[ZEROED];
+    uint32_t n = 0, i, k;
+    pthread_t reader;
+
+    zeroed = mmap(NULL, ZEROED * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (zeroed == MAP_FAILED || pthread_create(&reader, NULL, zero_reader, NULL) != 0) {
+        refused("the zero case's thread");
+    }
+    while (!board->stop) {
+        if (mincore((void *)zeroed, ZEROED * PAGE, in) != 0) {
+            refused("mincore");
+        }
+        for (i = 0; i < ZEROED && (in[(n + i) % ZEROED] & 1); i++) {
+        }
+        if (i == ZEROED) {
+            continue;
+        }
+        n += i + 1;
+        k = (n - 1) % ZEROED;
+        zeroed[k * WORDS] = n;
+        told = n;
+        while (answered != n && !board->stop) {
+        }
+        __sync_fetch_and_add(&board->made[ZERO], 1);
+        __sync_fetch_and_add(&board->out[ZERO], 1);
+        if (madvise((void *)(zeroed + k * WORDS), PAGE, MADV_DONTNEED) != 0) {
+            refused("madvise");
+        }
+    }
+    pthread_join(reader, NULL);
     _exit(0);
 }
 
@@ -391,12 +461,17 @@ static void forker(struct board *b)
     call(SYS_exit_group, 0, 0, 0);
 }
 
-/** Start the processes, each in GROUP: how many. */
-static int start(pid_t *pids)
+/** Start the processes, each in GROUP: the loads, and those of the zero and
+ * fork cases, whose place in `pids` is 0 when the case is not run. */
+static void start(pid_t *pids)
 {
-    int i, n = only == FORK ? LOADS + 1 : only >= 0 ? LOADS : LOADS + 1;
+    int i;
 
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < LOADS + 2; i++) {
+        pids[i] = 0;
+        if (i >= LOADS && only >= 0 && only != ZERO + i - LOADS) {
+            continue;
+        }
         pids[i] = fork();
         if (pids[i] < 0) {
             refused("fork");
@@ -406,6 +481,8 @@ static int start(pid_t *pids)
                 refused("cgroup.procs");
             }
             if (i == LOADS) {
+                zeroer();
+            } else if (i > LOADS) {
                 forker(board);
             }
             signal(SIGSEGV, on_fault);
@@ -413,13 +490,12 @@ static int start(pid_t *pids)
             load(i);
         }
     }
-    return n;
 }
 
 int main(int argc, char **argv)
 {
-    int seconds = argc > 2 ? atoi(argv[2]) : 10, i, n, st, wrong = 0, swap;
-    pid_t pids[LOADS + 1];
+    int seconds = argc > 2 ? atoi(argv[2]) : 10, i, st, wrong = 0, swap;
+    pid_t pids[LOADS + 2];
 
     if (argc < 2) {
         fprintf(stderr, "usage: latemusl DEVICE [SECONDS [CASE]]\n");
@@ -444,12 +520,12 @@ int main(int argc, char **argv)
     if (!swap && errno != EBUSY) {
         refused("swapon");
     }
-    n = start(pids);
+    start(pids);
     /* interval: the processes run for the seconds given */
     sleep((unsigned)seconds);
     board->stop = 1;
-    for (i = 0; i < n; i++) {
-        if (waitpid(pids[i], &st, 0) != pids[i] || st != 0) {
+    for (i = 0; i < LOADS + 2; i++) {
+        if (pids[i] != 0 && (waitpid(pids[i], &st, 0) != pids[i] || st != 0)) {
             printf("latemusl: process %d ended with status 0x%x\n", i, (unsigned)st);
             wrong = 1;
         }
