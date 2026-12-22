@@ -165,7 +165,7 @@ $(ETUDEEXEC_ARCHIVE): $(ETUDEEXEC_FILES)
 HOST_MESA_STAMP = build/cache/host-mesa/stamp
 HOST_MESA = $(if $(wildcard /dev/dxg),$(HOST_MESA_STAMP))
 
-$(HOST_MESA_STAMP): tests/graphics/host-mesa.sh tests/graphics/host-mesa.list
+$(HOST_MESA_STAMP): tests/graphics/host-mesa.sh tests/graphics/host-mesa.list tests/graphics/host-mesa-build.sh
 	sh tests/graphics/host-mesa.sh
 
 # The components, the builds that turn sources into programs, in one target,

@@ -11,10 +11,10 @@
 # pinned SHA-256; otherwise it is downloaded from its URL and added there, as
 # tools/setup/build_host_tool.sh does with its tarballs. RACH2_DOWNLOADS set
 # empty turns the shared directory off. dpkg-deb unpacks every package into
-# root/, made under another name and renamed into place, and `stamp`, written
-# last, names each package and its version. Etude gives QEMU root's libraries
-# under a GL display (Readme.md, The host's Mesa). It needs curl, dpkg-deb and
-# sha256sum, which Ubuntu has.
+# root/, made under another name. The patched Gallium library replaces the
+# package's copy there before the root is exchanged with the old one, and
+# `stamp`, written last, names each package and its version. Etude gives QEMU
+# root's libraries under a GL display (Readme.md, The host's Mesa).
 
 set -eu
 
@@ -29,7 +29,8 @@ fi
 
 part=
 new=
-trap '[ -z "$part" ] || rm -f "$part"; [ -z "$new" ] || rm -rf "$new"' EXIT
+work=
+trap '[ -z "$part" ] || rm -f "$part"; [ -z "$new" ] || rm -rf "$new"; [ -z "$work" ] || rm -rf "$work"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -81,10 +82,12 @@ fetch() {
     part=
 }
 
-for tool in curl dpkg-deb sha256sum; do
+for tool in curl dpkg-deb sha256sum flock; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool not found"
 done
 mkdir -p "$debs"
+exec 9>"$out/unpack.lock"
+flock 9
 
 while read -r name _ url sum; do
     case $name in '' | '#'*) continue ;; esac
@@ -99,9 +102,33 @@ while read -r name _ url sum; do
     dpkg-deb -x "$debs/${url##*/}" "$new" || die "cannot unpack ${url##*/}"
 done < "$list"
 [ -f "$new/usr/lib/x86_64-linux-gnu/gbm/dri_gbm.so" ] || die "refused: the packages have no gbm backend"
-rm -rf "${out:?}/root"
-mv "$new" "$out/root"
-new=
-awk '$1 !~ /^#/ && NF == 4 { print $1, $2 }' "$list" > "$out/stamp.new"
+
+# Ubuntu's packages are unchanged but for Gallium's fix for the count of
+# restarted triangle fans. A checked copy of the tested build can be shared
+# by the host's other trees. Build from the pinned source if it is absent.
+lib=$new/usr/lib/x86_64-linux-gnu/libgallium-26.0.8-1ubuntu0.3.so
+[ -f "$lib" ] || die "refused: the packages have no Gallium library"
+name=libgallium-26.0.8-1ubuntu0.3-2b62e93e250e.so
+sum=89ca74ab64761a2a04276bd1b3de23a0ae58eadaf5ca807d238c3561333bf73b
+if [ -n "$shared" ] && [ -f "$shared/$name" ] && checked "$shared/$name" "$sum"; then
+    cp "$shared/$name" "$lib"
+    checked "$lib" "$sum" || die "refused: $name changed while copying it"
+else
+    work=$(mktemp -d "$out/build.XXXXXX")
+    sh "$tree/tests/graphics/host-mesa-build.sh" "$lib" "$work"
+    if checked "$lib" "$sum"; then
+        share "$lib" "$name"
+    fi
+fi
+
+# mv --exchange uses renameat2 on the WSL host. There is no interval in
+# which an existing root is absent, and a failed build never touches it.
+if [ -d "$out/root" ]; then
+    mv -T --exchange --no-copy "$new" "$out/root"
+else
+    mv -T "$new" "$out/root"
+    new=
+fi
+awk '$1 !~ /^#/ && NF == 4 { if ($1 == "mesa-libgallium") $2 = $2 "+2b62e93e250e"; print $1, $2 }' "$list" > "$out/stamp.new"
 mv "$out/stamp.new" "$out/stamp"
 echo "host-mesa: result: $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2 }' "$out/stamp") in build/cache/host-mesa/root"

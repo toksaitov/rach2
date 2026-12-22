@@ -3,7 +3,8 @@
 # which every reference under ref/ that a GL display drew was taken
 # (Readme.md, The host's Mesa). A line is NAME VERSION URL SHA-256, as in
 # vendor/gnu/debian/venus.list; host-mesa.sh unpacks the package of every
-# line under build/cache/host-mesa.
+# line under build/cache/host-mesa, then replaces the Gallium library with
+# the build of the same source with 2b62e93e250e (host-mesa-build.sh).
 #
 # Each digest is the one that the amd64 Packages index of main lists in
 # Ubuntu's snapshot of 2026-11-25: resolute-updates' for Mesa's packages,
