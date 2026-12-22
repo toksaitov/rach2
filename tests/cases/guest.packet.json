@@ -23,7 +23,7 @@
         {"assertion_id": "stream-refused", "checks": "a stream packet socket is refused with ESOCKTNOSUPPORT", "source": "program"},
         {"assertion_id": "ipv6-open", "checks": "a packet socket for IPv6 opens", "source": "program"},
         {"assertion_id": "open", "checks": "a packet socket opens with no protocol, as arping opens it, and with IPv4's", "source": "program"},
-        {"assertion_id": "auxdata-refused", "checks": "PACKET_AUXDATA is refused with ENOPROTOOPT", "source": "program"},
+        {"assertion_id": "auxdata", "checks": "PACKET_AUXDATA can be enabled and read back, then cleared for the receives below", "source": "program"},
         {"assertion_id": "bind-missing", "checks": "a bind to an interface that does not exist is refused with ENODEV", "source": "program"},
         {"assertion_id": "bind", "checks": "a bind to the machine's interface is accepted", "source": "program"},
         {"assertion_id": "discover-sent", "checks": "a DHCP discover sent to the broadcast MAC address is sent whole", "source": "program"},

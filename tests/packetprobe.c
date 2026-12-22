@@ -63,7 +63,6 @@ typedef unsigned char uint8_t;
 #define EPERM           1
 #define EINVAL          22
 #define ENODEV          19
-#define ENOPROTOOPT     92
 #define ESOCKTNOSUPPORT 94
 #define EAGAIN          11
 
@@ -248,7 +247,7 @@ static const struct {
     {"stream-refused", 0},
     {"ipv6-open", 0},
     {"open", 0},
-    {"auxdata-refused", 0},
+    {"auxdata", 0},
     {"bind-missing", 0},
     {"bind", 0},
     {"discover-sent", 1},
@@ -862,12 +861,39 @@ static void ipv6_frame(void)
     sys_close(fd);
 }
 
+/** Enable and read back PACKET_AUXDATA, then restore the disabled option. */
+static void check_auxdata(int fd)
+{
+    unsigned long args[6];
+    volatile int value = 1;
+    volatile unsigned int len = sizeof(value);
+
+    args[0] = (uint32_t)fd;
+    args[1] = SOL_PACKET;
+    args[2] = PACKET_AUXDATA;
+    args[3] = (unsigned long)&value;
+    args[4] = sizeof(value);
+    if (socketcall(SC_SETSOCKOPT, args) != 0) {
+        fail("auxdata", "PACKET_AUXDATA was refused");
+    }
+    value = 0;
+    args[4] = (unsigned long)&len;
+    if (socketcall(SC_GETSOCKOPT, args) != 0 || value != 1 || len != sizeof(value)) {
+        fail("auxdata", "PACKET_AUXDATA did not read back as enabled");
+    }
+    value = 0;
+    args[4] = sizeof(value);
+    if (socketcall(SC_SETSOCKOPT, args) != 0) {
+        fail("auxdata", "PACKET_AUXDATA could not be cleared");
+    }
+}
+
 /**
  * The probe, in the order below; it fails at the first wrong answer.
  *
- * What it refuses: a stream packet socket, and PACKET_AUXDATA, the option a
- * client sets to be told about checksum offload, since the socket attaches
- * no control data. What it accepts at creation: a socket for IPv6, and no
+ * What it refuses: a stream packet socket. It accepts PACKET_AUXDATA and
+ * reads the option back before clearing it for the receives below.
+ * What it accepts at creation: a socket for IPv6, and no
  * protocol at all, which is what `arping` opens and then names in its bind.
  * A bind to an interface that does not exist is -ENODEV.
  *
@@ -950,7 +976,7 @@ void probe_main(unsigned long *sp)
     report_begin(report_case((char **)(sp + 2 + sp[0]), "guest.packet.packetprobe"));
     plan(!probe_native());
 
-    /* What it refuses: a stream socket, and PACKET_AUXDATA; it takes IPv6. */
+    /* What it refuses: a stream socket; it takes IPv6. */
     args[0] = AF_PACKET;
     args[1] = SOCK_STREAM;
     args[2] = ETH_P_IP_BE;
@@ -979,15 +1005,7 @@ void probe_main(unsigned long *sp)
     }
     interface(fd);
 
-    r = 1;
-    args[0] = (uint32_t)fd;
-    args[1] = SOL_PACKET;
-    args[2] = PACKET_AUXDATA;
-    args[3] = (unsigned long)&r;
-    args[4] = sizeof(int);
-    if (socketcall(SC_SETSOCKOPT, args) != -ENOPROTOOPT) {
-        fail("auxdata-refused", "PACKET_AUXDATA was not refused");
-    }
+    check_auxdata(fd);
 
     for (i = 0; i < sizeof(sll); i++) {
         ((uint8_t *)&sll)[i] = 0;
