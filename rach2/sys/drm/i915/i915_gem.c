@@ -1966,6 +1966,9 @@ int32_t i915_gem_madvise_ioctl(struct drm_device *dev, void *data, struct drm_fi
     if (obj->madv != __I915_MADV_PURGED) {
         if (args->madv == I915_MADV_DONTNEED && obj->madv != I915_MADV_DONTNEED) {
             i915->gem.shrinker.madvised++;
+            obj->marked_at = tick_count();
+            obj->marked_pages = i915->gem.shrinker.marked_pages;
+            i915->gem.shrinker.marked_pages += obj->pages.held;
         }
         obj->madv = (uint8_t)args->madv;
     }

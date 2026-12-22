@@ -131,7 +131,7 @@ static int cpu_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
     return 0;
 }
 
-static const struct vm_device_ops cpu_vm_ops = {cpu_vm_page, mmo_vm_put, mmo_vm_access, 0,
+static const struct vm_device_ops cpu_vm_ops = {cpu_vm_page, mmo_vm_put, mmo_vm_access, 1,
                                                 mmo_vm_spaces};
 
 int32_t i915_gem_object_mmap_cpu(struct drm_gem_object *base, vma_t *vma)

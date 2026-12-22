@@ -887,6 +887,10 @@ struct drm_i915_gem_object {
     /* The next object on the device's `gem.freed`, once its last put came
      * under a holder's GEM lock. */
     struct drm_i915_gem_object *free_next;
+    /* The tick at which MADVISE last marked the object DONTNEED, and the
+     * shrinker's `marked_pages` just before. */
+    uint64_t marked_at;
+    uint64_t marked_pages;
 };
 
 /* Whether `obj` was made by GEM_USERPTR. */
@@ -912,12 +916,13 @@ extern const struct dma_fence_ops i915_fence_ops;
  * pointer is this one's, and the device it purges. `lap_dry` says its
  * walk has freed nothing since it last started at the device's first
  * object, the GEM lock's; `madvised` counts the objects marked DONTNEED,
- * a change that may make one purgeable. */
+ * a change that may make one purgeable, and `marked_pages` their pages. */
 struct i915_shrinker {
     struct mem_shrinker base;
     struct drm_i915_private *i915;
     uint8_t lap_dry;
     uint64_t madvised;
+    uint64_t marked_pages;
 };
 
 /*
@@ -3123,6 +3128,8 @@ void i915_gem_lock_retake(struct drm_i915_private *i915, int dropped);
  * bits: those with no binding, and those with bindings, undone first. */
 #define I915_SHRINK_UNBOUND 0x1u
 #define I915_SHRINK_BOUND   0x2u
+/* Rach2's own: the objects marked DONTNEED last too (`walk_leaves`). */
+#define I915_SHRINK_LAST    0x4u
 
 /**
  * Purge as `i915_gem_shrink` does, the objects `flags` names alone, as
