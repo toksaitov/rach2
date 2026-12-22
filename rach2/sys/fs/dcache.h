@@ -12,7 +12,7 @@ struct vfs_mount;
  * found, and a negative entry records that the name was not there. Every
  * entry holds its directory too, so that no directory's address is reused
  * while an entry names it. The cache has at most DCACHE_LIMIT entries and
- * gives back the least recently used.
+ * gives back old entries, giving recently used ones a second chance.
  *
  * The cache answers only for the resolver, after the resolver has checked
  * the caller's search permission on the directory, so a cached entry lets
@@ -22,10 +22,11 @@ struct vfs_mount;
  * type lets the mount go. A lookup that sleeps while a mutator runs
  * keeps its answer out of the cache (`dcache_lookup`).
  *
- * The cache's lists and counts are under its own spinlock, placed in the
- * order vfs.Readme.md's Locks gives, held only while they change, a
- * found node gains a hold or a name is copied. `dcache_lookup_hit`,
- * `dcache_name_of`, `dcache_count_hits` and `dcache_counts` may run without
+ * The lists, generation and entry counts are under the cache lock.
+ * A bucket has a stripe lock, taken after the cache lock by writers and
+ * alone by a lookup that holds a found node. Hits are counted by processor.
+ * `dcache_lookup_hit`, `dcache_name_of`, `dcache_count_hits` and
+ * `dcache_counts` may run without
  * the big lock; every other function runs under it, since it calls the
  * type's `lookup` or `put`, which may sleep and come after the entry has
  * left the lists.

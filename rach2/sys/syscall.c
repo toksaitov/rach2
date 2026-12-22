@@ -4330,6 +4330,7 @@ static void unlock_file_calls(void)
         sys_openat,    sys_readv,     sys_writev,    sys_flock,      sys_fcntl64,    sys_lseek,
         sys__llseek,   sys_access,    sys_faccessat, sys_faccessat2, sys_readlink,   sys_readlinkat,
         sys_ftruncate, sys_fallocate, sys_fsync,     sys_fdatasync,  sys_splice,     sys_tee,
+        sys_stat64,    sys_lstat64,
     };
     uint32_t i;
 

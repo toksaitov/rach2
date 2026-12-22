@@ -2928,7 +2928,10 @@ static int cached_named(struct vfs_mount *mnt, const char *comp, struct vfs_ref 
  * of the hash for its parent and node (`mount_chain`), as `mount_covering`
  * finds it, under the table's lock, which keeps a record on its chain and
  * in its slot while the walk enters it, as `cached_start` takes the root
- * mount. 0, with `cur` where a path through this place arrives; or
+ * mount. An empty bucket is read as one word without the lock, checked
+ * again by the walk sequence before the answer can be used. No mount
+ * record is read without the table's lock here.
+ * 0, with `cur` where a path through this place arrives; or
  * WALK_FULL, with `cur` on the last mount reached, for a mount the walk may
  * not judge (`vfs_mount_seen_word`) or stand on (`cached_take`), one being
  * made or unmounted among them, and for two that the caller's namespace
@@ -2944,8 +2947,14 @@ static int cached_cross(struct vfs_ref *cur)
         uint32_t flags;
         int seen, rc = 0;
 
+        struct vfs_mount **chain = mount_chain(cur->mnt, cur->node);
+
+        /* The final walk sequence check also covers an empty bucket. */
+        if (!*(struct vfs_mount *volatile const *)chain) {
+            return 0;
+        }
         flags = spin_lock_irqsave(&mount_table_lock);
-        for (m = *mount_chain(cur->mnt, cur->node); m && rc == 0; m = m->hash_next) {
+        for (m = *chain; m && rc == 0; m = m->hash_next) {
             if (m->state == VFS_FREE || m->parent != cur->mnt || m->covered != cur->node) {
                 continue;
             }
