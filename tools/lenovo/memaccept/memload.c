@@ -956,11 +956,26 @@ static int cmd_pages(int argc, char **argv)
     return 0;
 }
 
+/** Append the `n` bytes at `text` to `out`, again after 100 ms while the
+ * kernel has no memory for them. */
+static void log_append(int out, const char *text, size_t n)
+{
+    static const struct timespec again = {0, 100000000};
+
+    while (write(out, text, n) < 0) {
+        if (errno != ENOMEM) {
+            die("write");
+        }
+        nanosleep(&again, NULL);
+    }
+}
+
 /* kmsg FILE: copy the kernel's log, from its oldest record, to FILE until a
  * signal; a read that lost records says so in FILE and goes on, where cat
- * would end. The copier locks its pages, if it may, since a read whose
- * buffer the kernel cannot bring back under the cases' loads fails with
- * EFAULT and drops its record; such a read is counted as lost too. */
+ * would end, and one the kernel had no memory for is made again. The copier
+ * locks its pages, if it may, since a read whose buffer the kernel cannot
+ * bring back under the cases' loads fails with EFAULT and drops its record;
+ * such a read is counted as lost too. */
 static int cmd_kmsg(int argc, char **argv)
 {
     char record[8192];
@@ -980,15 +995,15 @@ static int cmd_kmsg(int argc, char **argv)
         ssize_t n = read(in, record, sizeof(record));
 
         if (n > 0) {
-            if (write(out, record, (size_t)n) < 0) {
-                die("write");
-            }
+            log_append(out, record, (size_t)n);
         } else if (n < 0 && (errno == EPIPE || errno == EFAULT)) {
             static const char lost[] = "0,0,0,-;memload: kmsg: records lost\n";
 
-            if (write(out, lost, sizeof(lost) - 1u) < 0) {
-                die("write");
-            }
+            log_append(out, lost, sizeof(lost) - 1u);
+        } else if (n < 0 && errno == ENOMEM) {
+            static const struct timespec again = {0, 100000000};
+
+            nanosleep(&again, NULL);
         } else if (n < 0 && errno != EINTR) {
             die("read /dev/kmsg");
         }
