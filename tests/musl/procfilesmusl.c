@@ -353,14 +353,14 @@ static int listen_loopback(int fd, int family)
  * set `*found` when one of them is at `port`. */
 static int listeners(const char *path, int port, int *found)
 {
-    char line[512];
+    char text[512];
     unsigned at, state;
     int n = 0;
     FILE *f = fopen(path, "r");
 
     *found = 0;
-    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
-        if (sscanf(line, " %*d: %*[0-9A-F]:%4x %*[0-9A-F]:%*4x %2x", &at, &state) == 2 &&
+    while (f != NULL && fgets(text, sizeof(text), f) != NULL) {
+        if (sscanf(text, " %*d: %*[0-9A-F]:%4x %*[0-9A-F]:%*4x %2x", &at, &state) == 2 &&
             state == 0x0a) {
             n++;
             *found |= (int)at == port;
@@ -373,21 +373,14 @@ static int listeners(const char *path, int port, int *found)
 }
 
 /* The parts of <linux/netlink.h>, <linux/sock_diag.h> and
- * <linux/inet_diag.h> that a dump of the TCP listeners takes. */
+ * <linux/inet_diag.h> that a dump of the TCP listeners takes: a request is
+ * a struct nlmsghdr and a struct inet_diag_req_v2, 72 bytes. */
 #define NETLINK_SOCK_DIAG   4
 #define SOCK_DIAG_BY_FAMILY 20
-#define NLM_F_ROOT_REQUEST  0x301 /* NLM_F_REQUEST | NLM_F_DUMP */
+#define NLM_F_REQUEST_DUMP  0x301
 #define NLMSG_DONE          3
 #define TCPF_LISTEN         (1u << 10)
-struct diag_request {
-    unsigned len;
-    unsigned short type, flags;
-    unsigned seq, pid;
-    unsigned char family, protocol, ext, pad;
-    unsigned states;
-    unsigned short sport, dport;
-    unsigned src[4], dst[4], interface, cookie[2];
-};
+#define DIAG_REQUEST_LEN    72
 
 /** Count the TCP listeners of `family` that a dump asked of the
  * NETLINK_SOCK_DIAG socket `nl` gives, or -1 when it fails, and set `*found`
@@ -395,18 +388,17 @@ struct diag_request {
 static int diag_listeners(int nl, int family, int port, int *found)
 {
     static unsigned buf[8192];
-    struct diag_request r;
+    unsigned request[DIAG_REQUEST_LEN / 4] = {DIAG_REQUEST_LEN};
+    unsigned short kind[2] = {SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST_DUMP};
+    unsigned char *body = (unsigned char *)(request + 4);
     int n = 0;
 
     *found = 0;
-    memset(&r, 0, sizeof(r));
-    r.len = sizeof(r);
-    r.type = SOCK_DIAG_BY_FAMILY;
-    r.flags = NLM_F_ROOT_REQUEST;
-    r.family = (unsigned char)family;
-    r.protocol = IPPROTO_TCP;
-    r.states = TCPF_LISTEN;
-    if (send(nl, &r, sizeof(r), 0) != (ssize_t)sizeof(r)) {
+    memcpy(request + 1, kind, sizeof(kind));
+    body[0] = (unsigned char)family;
+    body[1] = IPPROTO_TCP;
+    request[5] = TCPF_LISTEN; /* the states asked for */
+    if (send(nl, request, sizeof(request), 0) != (ssize_t)sizeof(request)) {
         return -1;
     }
     for (;;) {
