@@ -30,6 +30,9 @@ struct rdp_desktop_ops {
     void (*resize)(struct rdp_desktop *, unsigned, unsigned, unsigned);
     /* Turn the output on, at the size last asked. */
     void (*wake)(struct rdp_desktop *);
+    /* A client took the desktop: have a screen saver show what it hides, the
+     * lock's prompt or the desktop. It is no input and unlocks nothing. */
+    void (*show)(struct rdp_desktop *);
     /* Connect again to a compositor that dropped the session and runs on.
      * The keymap, layout, locks and client's clipboard offer stay. On
      * failure, a negative errno, the capture and Wayland devices are closed.

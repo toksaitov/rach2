@@ -1,4 +1,4 @@
-.Dd December 21, 2026
+.Dd December 22, 2026
 .Dt RDPD 8
 .Os
 .Sh NAME
@@ -162,7 +162,8 @@ digits with Num Lock on and moves with it off.
 A Mac's Command is Super and its Option is Alt.
 The Xfce desktop's panel shows the layout in use, and a click on it moves
 to the next.
-Characters an input method types arrive as they are.
+Characters an input method types arrive as they are, a line feed among them
+as Enter.
 The desktop has sound and the client's size, which follows a window the
 client resizes.
 .Pp
@@ -210,6 +211,9 @@ the standalone default, a page of text drawn in memory, or
 a private headless session of the enrolled account on the installed system.
 It runs no power manager, and an output that a program switches off is
 switched on again when a client wants its picture.
+A client that connects while its screen saver is on sees the lock's prompt,
+or the desktop when it is not locked, without pressing a key.
+Connecting is not input and does not put the lock off.
 .It Fl f Ar credentials
 The file of RDP credentials, by default
 .Pa /var/lib/rdp/credentials .
@@ -321,6 +325,11 @@ Without
 .Fl S
 it is
 .Pa /run/rdp/runtime- Ns Ar uid .
+.It Pa rdp-bus
+In an Xfce session's runtime directory, the address of the desktop's bus,
+by which
+.Nm rdp-session
+asks the screen saver to show the prompt.
 .It Pa rdp-keyboard
 In an Xfce session's runtime directory, the layout in use by xkb's
 name, as

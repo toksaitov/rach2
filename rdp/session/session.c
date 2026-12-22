@@ -505,6 +505,7 @@ static void handle_hello(struct session *s, const struct rdp_msg_hello *h)
         if (s->width != (int)h->width || s->height != (int)h->height || s->scale != h->scale)
             s->desktop->ops->resize(s->desktop, h->width, h->height, h->scale);
         s->desktop->ops->layout(s->desktop, rdp_layout_name(h->layout));
+        s->desktop->ops->show(s->desktop);
     } else {
         if (h->width && h->height && memdesk_resize(s->desk, h->width, h->height, h->scale) < 0)
             fprintf(stderr, "rdp-session: cannot take the size %ux%u\n", h->width, h->height);

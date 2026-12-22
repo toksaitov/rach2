@@ -93,6 +93,8 @@ struct desktop {
     pid_t resizer;
     unsigned width, height, scale; /* the last ones asked, 0 before any, */
     int again;                     /* asked while wlr-randr ran with others */
+    pid_t shower;                  /* asks the screen saver to show what it hides */
+    int show;                      /* to be asked once wlr-randr and shower end */
 };
 
 /** Add an I/O descriptor to the desktop's poll set. */
@@ -460,6 +462,10 @@ static void desktop_unicode(struct rdp_desktop *base, uint32_t code)
     d->high_surrogate = 0;
     if (!code || code > 0x10ffff)
         return;
+    /* A client may send its Enter as a line feed, whose keysym means nothing
+     * to most programs, the lock's prompt among them. */
+    if (code == '\n')
+        code = '\r';
     name = d->unikey && d->state ?
         xkb_keymap_key_get_name(xkb_state_get_keymap(d->state), d->unikey) : NULL;
     size = name ? strlen(d->unimap) + strlen(name) + 32 : 0;
@@ -529,7 +535,57 @@ static void desktop_wake(struct rdp_desktop *base)
         set_output(d);
 }
 
-/** Report the launcher's RDP_BYE_* reason, or service resize helpers and return zero. */
+/** Name the launcher, rdp-xfce beside this program, in `path` of PATH_MAX bytes. */
+static int launcher_path(char *path)
+{
+    ssize_t n = readlink("/proc/self/exe", path, PATH_MAX - 1);
+    char *slash;
+
+    if (n < 0)
+        return -errno;
+    path[n] = '\0';
+    slash = strrchr(path, '/');
+    if (!slash || (size_t)(slash - path) + sizeof("/rdp-xfce") > PATH_MAX)
+        return -ENOENT;
+    strcpy(slash, "/rdp-xfce");
+    return 0;
+}
+
+/**
+ * Have the launcher ask the desktop's screen saver, on the desktop's own bus,
+ * to show what it hides, once the output has the size last asked, since the
+ * lock's prompt keeps the size it opens with.
+ */
+static void ask_saver(struct desktop *d)
+{
+    char path[PATH_MAX];
+
+    if (!d->show || d->resizer > 0 || d->shower > 0)
+        return;
+    d->show = 0;
+    if (launcher_path(path) < 0)
+        return;
+    d->shower = fork();
+    if (d->shower == 0) {
+        sigset_t none;
+
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        execl(path, "rdp-xfce", "show", (char *)NULL);
+        _exit(127);
+    }
+}
+
+/** Show a client that took the desktop the lock's prompt, or the desktop. */
+static void desktop_show(struct rdp_desktop *base)
+{
+    struct desktop *d = (struct desktop *)base;
+
+    d->show = 1;
+    ask_saver(d);
+}
+
+/** Report the launcher's RDP_BYE_* reason, or service the helpers and return zero. */
 static int desktop_children(struct rdp_desktop *base)
 {
     struct desktop *d = (struct desktop *)base;
@@ -545,6 +601,9 @@ static int desktop_children(struct rdp_desktop *base)
         if (d->again)
             set_output(d);
     }
+    if (d->shower > 0 && waitpid(d->shower, NULL, WNOHANG) == d->shower)
+        d->shower = 0;
+    ask_saver(d);
     return 0;
 }
 
@@ -985,6 +1044,10 @@ static void desktop_close(struct rdp_desktop *base)
         kill(d->resizer, SIGTERM);
         waitpid(d->resizer, NULL, 0);
     }
+    if (d->shower > 0) {
+        kill(d->shower, SIGTERM);
+        waitpid(d->shower, NULL, 0);
+    }
     disconnect(d);
     trim_remote(d, 0);
     close_fd(&base->fd);
@@ -1001,17 +1064,11 @@ static void desktop_close(struct rdp_desktop *base)
 /** Launch the compositor as a separate group with sound on its stdout. */
 static int launch(struct desktop *d)
 {
-    char path[PATH_MAX], *slash;
-    int p[2];
-    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    char path[PATH_MAX];
+    int p[2], err = launcher_path(path);
 
-    if (n < 0)
-        return -errno;
-    path[n] = '\0';
-    slash = strrchr(path, '/');
-    if (!slash || (size_t)(slash - path) + sizeof("/rdp-xfce") > sizeof(path))
-        return -ENOENT;
-    strcpy(slash, "/rdp-xfce");
+    if (err < 0)
+        return err;
     if (pipe2(p, O_CLOEXEC) < 0)
         return -errno;
     d->base.launcher = fork();
@@ -1122,6 +1179,7 @@ static const struct rdp_desktop_ops desktop_ops = {
     .pointer = desktop_pointer,
     .resize = desktop_resize,
     .wake = desktop_wake,
+    .show = desktop_show,
     .reconnect = desktop_reconnect,
     .reset_input = reset_input,
     .clipboard = desktop_clipboard,

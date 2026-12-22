@@ -16,6 +16,8 @@ let
     Hidden=true
   '';
   session = writeShellScript "rdp-xfce-session" ''
+    # `rdp-xfce show` finds this bus by the file.
+    echo "$DBUS_SESSION_BUS_ADDRESS" > "$XDG_RUNTIME_DIR/rdp-bus"
     ${dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
     # rdp-login opened the login keyring in a gnome-keyring-daemon that waits
     # for this bus, and quits if nothing asks for the Secret Service within two
@@ -41,6 +43,23 @@ let
 in
 writeShellScript "rdp-xfce" ''
   set -eu
+  # rdp-session runs `rdp-xfce show` when a client takes the desktop: a screen
+  # saver that hides it then shows the lock's prompt, or the desktop when it
+  # is not locked. The call is no input to the compositor, whose idle count
+  # locks the desktop. A saver that does not run is not started by it, as a
+  # call to its name would, since the account may have turned it off.
+  if [ "''${1-}" = show ]; then
+    [ -r "$XDG_RUNTIME_DIR/rdp-bus" ] || exit 0
+    read -r DBUS_SESSION_BUS_ADDRESS < "$XDG_RUNTIME_DIR/rdp-bus"
+    export DBUS_SESSION_BUS_ADDRESS
+    runs=$(${dbus}/bin/dbus-send --session --print-reply=literal --reply-timeout=10000 \
+      --dest=org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner \
+      string:org.xfce.ScreenSaver)
+    case $runs in *true*) ;; *) exit 0 ;; esac
+    exec ${dbus}/bin/dbus-send --session --print-reply=literal --reply-timeout=10000 \
+      --dest=org.xfce.ScreenSaver /org/xfce/ScreenSaver \
+      org.xfce.ScreenSaver.SimulateUserActivity > /dev/null
+  fi
   if [ "$#" -eq 0 ]; then
     # rdpd's protection from the OOM killer ends here: the session's bus, its
     # sound and what they start begin at 0, as at the machine.
