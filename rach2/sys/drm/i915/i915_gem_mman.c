@@ -222,7 +222,7 @@ static int gtt_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
     struct i915_mmap_offset *mmo = (struct i915_mmap_offset *)data;
     struct drm_i915_gem_object *obj = mmo_object(mmo);
     struct drm_i915_private *i915 = to_i915(obj->base.dev);
-    struct i915_vma *vma;
+    struct i915_vma *vma = 0;
     int32_t err;
     int taken;
 
