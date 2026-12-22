@@ -40,6 +40,7 @@ in
         # Wanted by NetworkManager, so that it runs before each start of it,
         # and after rach2-gnu, so that it binds that unit's mount of the
         # partition, since the kernel refuses a second mount of a partition.
+        # It unmounts lazily, as that unit does and for its reason.
         systemd.services.rach2-wifi-import = {
           description = "The saved Wi-Fi networks in NetworkManager";
           wantedBy = [ "NetworkManager.service" ];
@@ -60,7 +61,7 @@ in
           };
           script = ''
             install -d -m 0700 ${hold} ${gnu} ${state}
-            umount ${gnu} 2>/dev/null || true
+            umount -l ${gnu} 2>/dev/null || true
             if [ -b ${partition} ]; then
               at=$(grep '^${partition} ' /proc/mounts | head -n 1 | cut -d ' ' -f 2)
               if [ -n "$at" ]; then
@@ -77,7 +78,7 @@ in
             status=0
             ${pkgs.python3}/bin/python3 -I ${./nm-import.py} ${state} ${certs} ${connections} "$@" ||
               status=$?
-            umount ${gnu} 2>/dev/null || true
+            umount -l ${gnu} 2>/dev/null || true
             # NetworkManager reads the keyfiles as it starts, and again only
             # when told.
             if systemctl -q is-active NetworkManager.service; then

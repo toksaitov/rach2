@@ -43,7 +43,10 @@ in
 
     # The kernel refuses a second mount of a partition, so a mount of it
     # that root or another unit made first is bound here.
-    # A partition that holds no GNU root is left alone.
+    # A partition that holds no GNU root is left alone. Its unmount is lazy:
+    # a service that starts meanwhile has a copy of the mount in its own
+    # namespace, on which systemd opens a descriptor to make it read-only, and
+    # a plain umount is refused as busy while one is open, as on Linux.
     systemd.services.rach2-gnu = {
       description = "The GNU root, read only, for its programs";
       wantedBy = [ "multi-user.target" ];
@@ -73,7 +76,7 @@ in
         loader=${root}/lib64/ld-linux-x86-64.so.2
         if [ ! -d ${root}/usr/bin ] || { [ ! -e $loader ] && [ ! -L $loader ]; }; then
           echo "rach2-gnu: ${partition}: no GNU root; not mounted" >&2
-          umount ${root}
+          umount -l ${root}
         fi
       '';
     };

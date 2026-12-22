@@ -18,7 +18,7 @@ The program starts from its menu entry or as `NAME` from a terminal of the sessi
 
 ## Interfaces
 
-* `rach2-gnu.service` mounts `/dev/disk0p3`, the GNU root's partition, the third of the first disk by the kernel's name, read only, `nosuid` and `nodev`, at `/run/rach2-gnu`, mode 0755, which every account reaches; the files keep their own modes, so the root's `/etc/shadow` and `/etc/wpa_supplicant` stay root's. The kernel refuses a second mount of a partition, so when root or another unit has mounted it, the service binds that mount instead. A partition without `/usr/bin` and `/lib64/ld-linux-x86-64.so.2` is unmounted again. The service never fails, and the mount stays until the machine stops.
+* `rach2-gnu.service` mounts `/dev/disk0p3`, the GNU root's partition, the third of the first disk by the kernel's name, read only, `nosuid` and `nodev`, at `/run/rach2-gnu`, mode 0755, which every account reaches; the files keep their own modes, so the root's `/etc/shadow` and `/etc/wpa_supplicant` stay root's. The kernel refuses a second mount of a partition, so when root or another unit has mounted it, the service binds that mount instead. A partition without `/usr/bin` and `/lib64/ld-linux-x86-64.so.2` is unmounted again, lazily, since another service's start may hold its copy of the mount. The service never fails, and the mount stays until the machine stops.
 * `rach2.gnu.program NAME PATH` is a package whose `bin/NAME` runs [run.sh](run.sh) with PATH and its arguments.
 * `RACH2_GNU_ROOT` names another directory than `/run/rach2-gnu` as the root, for a check of an image mounted elsewhere.
 
