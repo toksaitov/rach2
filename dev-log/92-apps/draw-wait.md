@@ -62,3 +62,19 @@ With the change, SET_DOMAIN and EXECBUFFER2 still held the lock for tens of ms a
 `cc -O2 -static -I/usr/include/libdrm draw-wait/drawer.c`, then `./drawer SECONDS` beside the load. It ends at SIGTERM or after its seconds and prints each kind of call with its count, what was refused and the longest. `draw-wait/states.sh` boots the five states, with `draw-wait/run.sh` in the guest and `case1-probes/gemforce.c` as the load, and `draw-wait/table.py` prints the table.
 
 `cc -O2 -static -I/usr/include/libdrm draw-wait/drawcheck.c`, then `./drawcheck SECONDS` beside the load, on a chip that draws. Its last line is `drawcheck: PASS` or `FAIL` with the pixels read, the wrong ones and the refused calls, and it exits 1 for either. On the fake chip as committed, which draws nothing, every pixel is wrong.
+
+`draw-wait/proof.py` is the whole proof on a machine with a real GPU, over SSH: drawer and drawcheck beside gemforce, five desktop rounds of 90 s, and memory and swap both full. Its head gives the command, the programs it needs, what it judges and what it cannot see. The desktop shows the window of `draw-wait/pattern.c`, whose every pixel follows from the number and the size in its first cells, drawn by the blitter into a dma-buf four times a second and moved, resized and maximized, so that each picture of the screen can be judged alone. A line one pixel high of a wrong color, shown first on purpose, must be found.
+
+In QEMU, with four processors, 4 GiB and 3 GiB of swap, all of it takes 14 and a half minutes:
+
+| Part | Seen | Wrong |
+|---|---|---|
+| clients, on the fake chip that draws | 734 million pixels read back by two of drawcheck, no call refused | 0 |
+| rounds, beside gemforce | 293 pictures | 0 |
+| rounds, beside memload, with no i915 | 287 pictures | 0 |
+| full, beside gemforce, until swap was nearly full and the load was ended for memory three times | 107 pictures | 0 |
+
+A picture has some 550 cells. The compositor stayed the same process in every run, no page was refused, and nothing but the load was ended for memory.
+
+* QEMU has no Intel GPU that a compositor can use. So the pattern was drawn by the processor there (`-s`), and its blitter half was compared alone, on the fake chip that draws: 19.6 million pixels in 40 buffers of five sizes, none wrong, and every pixel of the wrong lines found. The compositor's use of its dma-buf has run nowhere yet.
+* The script fails when it should: on the fake chip as committed, which draws nothing, drawcheck's pixels fail the run. A sign-in during the load ended it, and the machine was clean 5 s later. With somebody signed in at the start it touched nothing.
