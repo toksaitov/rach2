@@ -80,6 +80,8 @@ tests/musl/stampmusl.c: two stamps are 60 ms apart, so that they differ
 tests/musl/statmusl.c: the clock moves a second while /dev/null's time must stay
 tests/musl/swapvmamusl.c: the slots in use are read again every 100 ms
 tests/musl/latemusl.c: the processes run for the seconds given
+tests/musl/pagekeepmusl.c: the second ring rests 500 us after each registration
+tests/musl/pagekeepmusl.c: the other process rests 500 us after each round
 tests/system/maprace/check.c: a late page is read again every millisecond
 tests/musl/shmswapmusl.c: the slots in use are read again every 100 ms
 tests/musl/threadmusl.c: a thread's state is looked at again every 10 ms
