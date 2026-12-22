@@ -1480,6 +1480,11 @@ int mem_reclaim_tiny(void)
     return frame_free_count() + reclaimable_frames() < wmark_high;
 }
 
+int mem_kswapd_failed(void)
+{
+    return !kswapd || kswapd_failures != 0;
+}
+
 /** The working set read back since `*seen`, which moves to now: what a
  * reclaim gave back that came back at once, so that reclaim that only
  * churns the working set makes no progress. A page counts whose eviction was
@@ -2082,7 +2087,7 @@ static int direct_reclaim(void)
     }
     reclaim_throttle(THROTTLE_TICKS, 0);
     if (direct_failures < RECLAIM_RETRIES || tick_count() - stall_since < OOM_STALL_TICKS ||
-        short_over(frame_free_count()) || (kswapd && kswapd_failures == 0 && !tiny)) {
+        short_over(frame_free_count()) || (!mem_kswapd_failed() && !tiny)) {
         return 0;
     }
     row_end();

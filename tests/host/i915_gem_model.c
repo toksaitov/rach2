@@ -515,6 +515,9 @@ static size_t model_min;
 static uint64_t model_pswpout;
 static uint64_t model_kswapd;
 static int model_killed;
+static int model_tiny;
+static int model_kswapd_works;
+static uint64_t model_ticks; /* 10 more with each reclaim */
 static uint32_t (*reclaim_progress)(void);
 static struct mem_shrinker *shrinker_list;
 
@@ -562,6 +565,7 @@ uint32_t mem_reclaim(void)
     int high = frame_limit / 8;
 
     reclaims++;
+    model_ticks += 10;
     reclaim_sleep = 0;
     if (hook) {
         hook();
@@ -602,6 +606,24 @@ void mem_pressure_counts(struct mem_pressure_counts *c)
 {
     k_memset(c, 0, sizeof(*c));
     c->reclaimed_kswapd = model_kswapd;
+}
+
+/** Whether a row leaves reclaim only a few pages. */
+int mem_reclaim_tiny(void)
+{
+    return model_tiny;
+}
+
+/** Whether kswapd's last turn failed, as it has unless a row says not. */
+int mem_kswapd_failed(void)
+{
+    return !model_kswapd_works;
+}
+
+/** The model's clock. */
+uint64_t tick_count(void)
+{
+    return model_ticks;
 }
 
 /** The fatal signal a row may post. */

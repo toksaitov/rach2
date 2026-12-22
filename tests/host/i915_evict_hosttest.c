@@ -675,6 +675,17 @@ static void kill_during_reclaim(void)
     model_killed = 1;
 }
 
+/** kswapd's first look at the lists lasts 40 batches, which give nothing,
+ * and then makes room. */
+static uint32_t slow_kswapd(void)
+{
+    if (reclaims == 40) {
+        model_kswapd_works = 0;
+        frame_limit++;
+    }
+    return 0;
+}
+
 /** At min, consecutive failed rounds end only when neither reclaim nor
  * swap makes progress. Check the bound, the refusal count and SIGKILL. */
 static void pin_contested_reclaim(void)
@@ -702,6 +713,22 @@ static void pin_contested_reclaim(void)
     obj = object(&file_a, h);
     frame_limit = frames_live + 4;
     reclaims = 0;
+    model_kswapd_works = 1;
+    reclaim_progress = slow_kswapd;
+    CHECK(i915_gem_object_pin_pages(obj) == 0 && reclaims == 40 &&
+              dev_a->gem.page_refusals == refused,
+          "contested reclaim: no batch counts before kswapd's turn has failed");
+    reclaim_progress = 0;
+    model_kswapd_works = 0;
+    if (obj->frames) {
+        i915_gem_object_unpin_pages(obj);
+    }
+    close_handle(&file_a, h);
+
+    h = create(&file_a, 4096);
+    obj = object(&file_a, h);
+    frame_limit = frames_live + 4;
+    reclaims = 0;
     CHECK(i915_gem_object_pin_pages(obj) == -ENOMEM && reclaims == 16 &&
               dev_a->gem.page_refusals == refused + 1 && !obj->frames,
           "contested reclaim: no progress ends at the bound, counted once");
@@ -715,6 +742,89 @@ static void pin_contested_reclaim(void)
     frame_limit = 0;
     close_handle(&file_a, h);
     CHECK(frames_live == frames && pins_live == pins, "contested reclaim: failure has no leak");
+}
+
+/** Each batch gives a page back that its program reads in again. The bound
+ * ends a loop that takes them for progress. */
+static uint32_t churned_reclaim(void)
+{
+    if (reclaims == 1000) {
+        frame_limit++;
+    }
+    return 1;
+}
+
+/** Each batch gives a page back that the object takes. */
+static uint32_t trickled_reclaim(void)
+{
+    frame_limit++;
+    return 1;
+}
+
+/** As `churned_reclaim`, with swap full after 20 batches, so that only a few
+ * pages are left to reclaim. */
+static uint32_t filling_reclaim(void)
+{
+    model_tiny = reclaims >= 20;
+    return churned_reclaim();
+}
+
+/** The program the kernel ends gives a frame back. */
+static uint32_t ended_reclaim(void)
+{
+    if (reclaims == 4) {
+        frame_limit++;
+    }
+    return 0;
+}
+
+/** At min with only a few pages left to reclaim: pin an object of `size`
+ * bytes and check that the pin answers `want` after `rounds` batches, counts
+ * a refusal when it fails and leaks nothing. */
+static void pin_tiny(uint32_t size, uint32_t (*progress)(void), int want, int rounds,
+                     const char *what)
+{
+    uint32_t h = create(&file_a, size);
+    struct drm_i915_gem_object *obj = object(&file_a, h);
+    uint64_t refused = dev_a->gem.page_refusals;
+    int frames = frames_live, rc;
+
+    model_min = 4;
+    frame_limit = frames_live + 4;
+    reclaims = 0;
+    reclaim_progress = progress;
+    rc = i915_gem_object_pin_pages(obj);
+    CHECK(rc == want && reclaims == rounds &&
+              dev_a->gem.page_refusals == refused + (want == -ENOMEM),
+          what);
+    if (rc == 0) {
+        i915_gem_object_unpin_pages(obj);
+    }
+    reclaim_progress = 0;
+    model_tiny = 0;
+    model_min = 0;
+    frame_limit = 0;
+    close_handle(&file_a, h);
+    CHECK(frames_live == frames, "nothing left to reclaim: no leak");
+}
+
+/** With nothing left to reclaim a pin fails after a quarter of a second, 8
+ * batches of the model's 10 ticks, whatever pages come and go, and takes a
+ * page that a program's end frees meanwhile. */
+static void pin_nothing_left(void)
+{
+    model_tiny = 1;
+    pin_tiny(4096, 0, -ENOMEM, 8, "nothing left to reclaim: refused after a quarter second");
+    model_tiny = 1;
+    pin_tiny(4096, churned_reclaim, -ENOMEM, 8,
+             "nothing left to reclaim: a page read in again is none");
+    model_tiny = 1;
+    pin_tiny(64 * 4096, trickled_reclaim, -ENOMEM, 8,
+             "nothing left to reclaim: a trickle does not start it again");
+    pin_tiny(4096, filling_reclaim, -ENOMEM, 27,
+             "nothing left to reclaim: refused once swap is full");
+    model_tiny = 1;
+    pin_tiny(4096, ended_reclaim, 0, 4, "nothing left to reclaim: a program's end makes room");
 }
 
 /** Another thread's pin of the userptr object `raced_obj` while this
@@ -1304,6 +1414,7 @@ int main(void)
     pressure();
     pin_raced_reclaim();
     pin_contested_reclaim();
+    pin_nothing_left();
     user_space();
     userptr_refusals();
     userptr_calls();

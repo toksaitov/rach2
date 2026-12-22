@@ -371,6 +371,15 @@ int mem_reclaim_group(void);
 int mem_reclaim_tiny(void);
 
 /**
+ * Whether kswapd's last turn gave nothing back, or no kswapd runs. Until
+ * then a direct batch that gave nothing says little: it looks at a few
+ * entries at the tail of the lists, and kswapd's turn at whole lists, as
+ * each round of Linux's direct reclaim does. A reading of the moment. Any
+ * context.
+ */
+int mem_kswapd_failed(void);
+
+/**
  * Whether a scan should stop at the entry it has reached, so that its
  * caller can let the big lock go: the calling thread reclaims for a memory
  * group (`mem_reclaim_in`) and has held the lock for a slice, 2 ms, or

@@ -1345,8 +1345,8 @@ system: total:0x%016x bytes
 .Pp
 a line for stolen memory when the device has it, and
 .Ql page refusals: N ,
-the number of times the i915 object page allocation exhausted its reclaim
-retries since the driver bound the device.
+the number of times the i915 object page allocation found nothing left to
+reclaim or exhausted its reclaim retries since the driver bound the device.
 .It Pa dri/DEVICE/i915_lpsp_status
 Mode 0444.
 Reads

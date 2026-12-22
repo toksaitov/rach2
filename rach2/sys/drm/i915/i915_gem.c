@@ -27,13 +27,28 @@
 /* Linux's MAX_RECLAIM_RETRIES, for allocations that may fail. */
 #define I915_RECLAIM_RETRIES 16u
 
-/** Reclaim a batch and report progress by direct reclaim, kswapd or the
- * swap writer, even when another thread takes every frame they gave back. */
-static int object_reclaim_progress(void)
+/* How long an allocation goes on with nothing left to reclaim. Linux's
+ * should_reclaim_retry gives up at once, but so do its other allocations,
+ * which then end a program, where `mem_balance` waits for a second without
+ * progress first. A quarter of that lets the end of a program that filled
+ * memory make room, and refuses the call before the caller itself is ended
+ * where its own objects fill it. */
+#define I915_NOTHING_LEFT_TICKS (TICK_HZ / 4u)
+
+/**
+ * Reclaim a batch for a page that found no room. 1 when direct reclaim,
+ * kswapd or the swap writer made progress, even when another thread took
+ * every frame they gave back, or while kswapd's last turn did not fail,
+ * since 16 batches look at the lists' tails alone within some 10 ms, before
+ * kswapd has looked at them whole; 0 when none made any; -1 when only a few
+ * pages are left to reclaim (`mem_reclaim_tiny`), whatever the batch gave:
+ * a frame it gives back then is a file page that its program reads in again.
+ */
+static int object_reclaim(void)
 {
     struct mem_pressure_counts before, after;
     struct swap_counts swap_before, swap_after;
-    int big = !bkl_held();
+    int big = !bkl_held(), rc;
     uint32_t got;
 
     if (big) {
@@ -44,12 +59,17 @@ static int object_reclaim_progress(void)
     got = mem_reclaim();
     swap_counts(&swap_after);
     mem_pressure_counts(&after);
+    if (mem_reclaim_tiny()) {
+        rc = -1;
+    } else {
+        rc = got || after.reclaimed != before.reclaimed ||
+             after.reclaimed_kswapd != before.reclaimed_kswapd ||
+             swap_after.pswpout != swap_before.pswpout || !mem_kswapd_failed();
+    }
     if (big) {
         bkl_exit();
     }
-    return got || after.reclaimed != before.reclaimed ||
-           after.reclaimed_kswapd != before.reclaimed_kswapd ||
-           swap_after.pswpout != swap_before.pswpout;
+    return rc;
 }
 
 /**
@@ -59,29 +79,34 @@ static int object_reclaim_progress(void)
  * count is above the min watermark, where Linux's GFP_HIGHUSER allocation
  * stops, whatever the caller's privilege. A page that finds no room purges
  * the device's purgeable objects, then reclaims until 16 consecutive batches
- * give nothing and swap makes no progress. -ENOMEM then, with no victim
- * chosen, as Linux's __GFP_RETRY_MAYFAIL leaves the program to give its
- * buffers back. Pages taken before a failure stay with the object, as
- * Linux's stay in its shmem file. -EINTR on SIGKILL. -EFAULT when the
- * object stopped being WILLNEED while the purge or reclaim slept, since
- * a purge may have taken earlier pages. The caller may hold the GEM
- * lock: reclaim tries other devices' locks and swap writes need no GEM
- * lock. May sleep.
+ * make no progress, or nothing was left to reclaim for a quarter of a second
+ * (`object_reclaim`), in which the few pages that come and go do not start
+ * the quarter again. -ENOMEM then, with no victim chosen, as Linux's
+ * __GFP_RETRY_MAYFAIL leaves the program to give its buffers back. Pages
+ * taken before a failure stay with the object, as Linux's stay in its shmem
+ * file. -EINTR on SIGKILL. -EFAULT when the object stopped being WILLNEED
+ * while the purge or reclaim slept, since a purge may have taken earlier
+ * pages. The caller may hold the GEM lock: reclaim tries other devices'
+ * locks and swap writes need no GEM lock. May sleep.
  */
 static int32_t object_get_pages(struct drm_i915_gem_object *obj)
 {
     struct drm_i915_private *i915 = to_i915(obj->base.dev);
     uint32_t n = (uint32_t)(obj->base.size >> PAGE_SHIFT), i = 0;
     uint32_t failures = 0, flags;
-    int shrunk = 0, taken;
+    int shrunk = 0, taken, progress, bare = 0;
+    uint64_t since = 0; /* the tick from which nothing was left, with `bare` */
 
     while (i < n) {
         if (shmem_resident(&obj->pages, i) != 0 ||
             (frame_free_count() > mem_wmark_min() &&
              shmem_allocate(&obj->pages, (uint64_t)i << PAGE_SHIFT, PAGE_SIZE) == 0)) {
             i++;
-            failures = 0;
             shrunk = 0;
+            if (!bare || !mem_reclaim_tiny()) {
+                bare = 0;
+                failures = 0;
+            }
             continue;
         }
         if (signal_kill_pending()) {
@@ -100,10 +125,15 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj)
                 i915_gem_unlock(i915, taken);
             }
         } else {
-            if (object_reclaim_progress()) {
-                failures = 0;
-            } else {
-                failures++;
+            progress = object_reclaim();
+            if (progress >= 0) {
+                bare = 0;
+                failures = progress ? 0 : failures + 1u;
+            } else if (!bare) {
+                bare = 1;
+                since = tick_count();
+            } else if (tick_count() - since >= I915_NOTHING_LEFT_TICKS) {
+                failures = I915_RECLAIM_RETRIES;
             }
         }
         if (signal_kill_pending()) {
