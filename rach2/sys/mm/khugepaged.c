@@ -76,8 +76,10 @@ static struct mm *khugepaged_next(void)
  * going on from where the last wake stopped, and begin a new pass
  * (`full_scans`) when every space is finished. A space whose regions'
  * lock is held is passed over for this pass, as Linux's
- * khugepaged_scan_mm_slot passes over one whose lock it cannot try. 1 when
- * no huge page could be had, or 0.
+ * khugepaged_scan_mm_slot passes over one whose lock it cannot try. It
+ * gives way before each space, as Linux's loop does by cond_resched, since
+ * with `scan_sleep_millisecs` 0 the thread never sleeps between two wakes.
+ * 1 when no huge page could be had, or 0.
  */
 static int khugepaged_wake(void)
 {
@@ -86,6 +88,7 @@ static int khugepaged_wake(void)
     struct mm *mm;
 
     while (budget > 0 && !nomem) {
+        sched_give_way();
         bkl_enter();
         mm = khugepaged_next();
         if (!mm) {
