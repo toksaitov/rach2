@@ -599,11 +599,12 @@ static int serial_line_open;
  * a boot up to init (95 in QEMU, more on a laptop's hardware), and is taken
  * off the screen when the boot ends (`klog_boot_progress_end`). A person at
  * the machine sees that it is starting and how far it is, without the log to
- * read. A warning
- * or an error is still a line of its own, and the bar is drawn again under
- * it, but on a quiet boot (below), where the bar is drawn alone. The ring,
- * the port and netconsole have every record as before, and
- * `rach2.loglevel=6` on the boot line shows the log itself.
+ * read. A warning or an error is still a line of its own, from the top of the
+ * screen down, and the bar keeps its place in the middle row: once such lines
+ * reach that row, the bar is drawn over the middle of one of them. On a quiet
+ * boot (below) the bar is drawn alone. The ring, the port and netconsole have
+ * every record as before, and `rach2.loglevel=6` on the boot line shows the
+ * log itself.
  */
 #define PROGRESS_CELLS   24u
 #define PROGRESS_RECORDS 400u
@@ -704,10 +705,11 @@ static int progress_active(void)
 /**
  * Draw the progress line with `cells` of its bar filled: one thin rule,
  * centred on the screen and written cell by cell, so that the cursor and
- * the lines of text stay where they are. The rule is glyph 0xc4 of the
- * console's font, a horizontal line through the middle of the cell, light
- * grey where the boot has come and dark grey ahead of it. The caller holds
- * the console's lock.
+ * the lines of text stay where they are. Text in those cells of the middle
+ * row is overwritten and not kept, and a scroll moves the rule up with the
+ * text around it. The rule is glyph 0xc4 of the console's font, a horizontal
+ * line through the middle of the cell, light grey where the boot has come and
+ * dark grey ahead of it. The caller holds the console's lock.
  */
 static void progress_draw(unsigned int cells)
 {
@@ -732,9 +734,13 @@ static void progress_draw(unsigned int cells)
 }
 
 /**
- * Take the progress line off the screen: write blanks over its cells, and
- * over nothing else. The caller holds the console's lock, and the line was
- * drawn (`progress_shown`), so the screen is wide enough for it.
+ * Take the progress line off the screen: write blanks over its cells in the
+ * middle row. Once warnings and errors have filled the upper half of the
+ * screen, those cells are in the middle of a line of text: what the bar
+ * covered of it is not put back, text written there since the bar was last
+ * drawn is lost, and a bar that a scroll moved up stays. The caller holds the
+ * console's lock, and the line was drawn (`progress_shown`), so the screen is
+ * wide enough for it.
  */
 static void progress_clear(void)
 {
