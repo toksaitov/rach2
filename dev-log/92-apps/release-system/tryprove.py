@@ -3,6 +3,7 @@
 
 Usage: python3 -I dev-log/92-apps/release-system/tryprove.py disk DIR FALLBACK RUNNING NEW KERNEL
        python3 -I dev-log/92-apps/release-system/tryprove.py walk|uefi DIR FALLBACK RUNNING NEW [WALK...]
+       python3 -I dev-log/92-apps/release-system/tryprove.py kernels DIR FALLBACK RUNNING NEW KERNEL...
 
 FALLBACK, RUNNING and NEW are the store paths of three systems of the LENOVO's:
 the one that its fallback record names, the one that runs, and the one to try.
@@ -21,6 +22,8 @@ uefi  does the same on a machine that starts by UEFI, OVMF, as the LENOVO does,
       with a variable store of its own for each walk. Every start's own log must
       say so and name the framebuffer. DIR/WALK.log keeps the serial line, and
       DIR/WALK-trial.png the screen of the walk's first judged trial.
+kernels  tries each KERNEL once with NEW by UEFI, side by side, and restarts. Its
+      walk has the first 12 digits of the kernel's digest for a name.
 
 plain  try, the trial, try again from it, the trial again, a plain restart,
        untry, and a restart by the disk's own menu
@@ -103,8 +106,14 @@ class Machine(b.Machine):
         self.said.append(text)
 
     def step(self, words):
-        """Run step.sh; returns what it said."""
-        said = self.script(STEP, words)
+        """Run step.sh; returns what it said. When it fails, the record gets
+        what the units that failed have said."""
+        try:
+            said = self.script(STEP, words)
+        except Failed:
+            self.say(self.ask("for u in $(systemctl --failed --no-legend --plain | cut -d ' ' -f 1); do "
+                              "journalctl -b -u $u -o short-monotonic --no-pager; done")[1])
+            raise
         self.say("step.sh %s\n    %s" % (words.replace("/nix/store/", ""), said.replace("\n", "\n    ")))
         return said
 
@@ -270,6 +279,19 @@ grep -c multiboot2 /run/one | grep -qx 1 && rach2-bootctl config /run/one""")
 WALKS = (plain, reset, fails, load, cut, single)
 
 
+def of_kernel(path):
+    """The walk that tries the kernel in the file `path` once."""
+    def once(m):
+        m.trial = path
+        m.begin()
+        m.arm()
+        m.is_trial(m.restart())
+        m.is_own(m.restart())
+
+    once.__name__ = b.digest(path)[:12]
+    return once
+
+
 def make_disk(top, names, kernel):
     """Make TOP/base.disk."""
     back, runs, new = names
@@ -343,8 +365,12 @@ def walk(top, names, walks):
 
 def main(args):
     """Returns the exit status."""
-    walks = [w for w in WALKS if w.__name__ in args[5:] or not args[5:]]
+    if args[:1] == ["kernels"]:
+        walks = [of_kernel(os.path.abspath(path)) for path in args[5:]]
+    else:
+        walks = [w for w in WALKS if w.__name__ in args[5:] or not args[5:]]
     if not (len(args) == 6 and args[0] == "disk" or
+            len(args) >= 6 and args[0] == "kernels" or
             len(args) >= 5 and args[0] in ("walk", "uefi") and len(walks) == len(args[5:] or WALKS)):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
@@ -354,7 +380,7 @@ def main(args):
         if args[0] == "disk":
             make_disk(top, args[2:5], args[5])
             return 0
-        Machine.uefi = args[0] == "uefi"
+        Machine.uefi = args[0] != "walk"
         return 0 if walk(top, args[2:5], walks) else 1
     except (Failed, OSError, subprocess.SubprocessError) as why:
         print("tryprove: fail: %s" % why, file=sys.stderr)
