@@ -3246,8 +3246,8 @@ static void page_change_end(struct mm *mm, const struct page_change *c)
  * lock is let go. Another thread may install its copy and drop that
  * reference, and the process that shares the frame unmap it, while the copy
  * is made; the caller's reference keeps the frame meanwhile, and the caller
- * drops it (`frame_unref`) on every path once the copy is made or given
- * up. 1 when the
+ * drops it (`frame_unref`) on every path, after the copy is made or given
+ * up. A queued copy keeps it through revalidation. 1 when the
  * reference is held; 0 when the frame has no room for one more, and no
  * copy can be made; -1 when the entry changed, and the page is resolved
  * again.
@@ -3262,6 +3262,59 @@ static int cow_source_get(struct mm *mm, pte_t *e, pte_t pte)
     }
     mm_ptl_unlock(mm, flags);
     return rc;
+}
+
+/* A prepared COW copy. The caller holds the regions' lock, owns new_phys,
+ * and waits for its result under ptl. The old mapping's reference belongs
+ * to the caller once its entry has been replaced and flushed. */
+struct cow_copy {
+    struct cow_copy *next;
+    uintptr_t addr, new_phys;
+    pte_t *entry;
+    pte_t old;
+    const vma_t *region;
+    int kind;
+    int result; /* 0 queued, 1 installed and flushed, -1 retry */
+};
+
+/**
+ * Map a prepared copy under the page-table lock, read-only and
+ * copy-on-write still, and update its reverse map and resident count. The
+ * caller flushes the old translation next, then lets the page be stored to
+ * (`cow_allow`), and only then lets the lock go and drops the old mapping's
+ * reference. Were the copy writable before the flush, a thread that has no
+ * translation of the page could store to it with no fault, while another
+ * went on reading the page it replaced after it was told of the store.
+ * Linux's wp_page_copy clears the entry and flushes it before it sets the
+ * new one for the same reason; here the page stays present, as code under
+ * the big lock that found it so expects (`vm_resident`), and until the
+ * flush no store of the process reaches either page.
+ */
+static void cow_install(page_dir_t *dir, struct cow_copy *c)
+{
+    *c->entry = (pte_t)c->new_phys | PTE_P | PTE_U | PTE_COW | (c->old & (PTE_NOEXEC | PTE_PKEY));
+    rmap_entry(dir, c->addr, c->old, *c->entry, RMAP_ANON);
+    rss_change(dir, c->kind, pte_resident(c->old), rss_kind(c->region, c->new_phys));
+}
+
+/** Let the copy that `cow_install` mapped be stored to, once no processor
+ * has a translation of the page it replaced, under the same hold of the
+ * page-table lock. A processor that has read the copy meanwhile faults at
+ * its store and finds the page writable, so nothing is flushed. */
+static void cow_allow(const struct cow_copy *c)
+{
+    *c->entry = (*c->entry & ~(pte_t)PTE_COW) | PTE_W;
+}
+
+static int cow_copy_batch(struct mm *mm, struct cow_copy *copy);
+
+/** Whether an ordinary fault in this space can queue its prepared copy.
+ * A registered notifier needs the notice path and a caller holding the
+ * big lock or working on another space completes its own change. */
+static int cow_batchable(struct mm *mm)
+{
+    return !mm->notify && !bkl_held() && current_proc && current_proc->mm == mm &&
+           smp_cpu_count() > 1;
 }
 
 #if MMU_HUGE
@@ -3325,15 +3378,12 @@ static int huge_reuse(struct mm *mm, uintptr_t addr)
  * otherwise. The copy is made first, with no lock but the
  * regions' and with a reference on the shared frame (`cow_source_get`),
  * and the entry is read again under the page-table lock and replaced only
- * while it is the one copied (`page_change_begin`). The copy is mapped
- * read-only until every processor has dropped the page it replaces, and may
- * be stored to only then, under the same hold of the lock: were it writable
- * before the flush, a thread with no translation of the page could store to
- * it with no fault, while another went on reading the old page after it was
- * told of the store. Linux's wp_page_copy clears the entry and flushes it
- * before it sets the new one for the same reason; here the page stays
- * present, so that no fault meets an empty entry and code under the big
- * lock that found the page still finds it (`vm_resident`). The
+ * while it is the one copied (`page_change_begin`, `cow_copy_batch`). The
+ * copy may be stored to only once every processor has dropped the page it
+ * replaces, under the same hold of the lock (`cow_install`, `cow_allow`). A
+ * copy queued for `cow_copy_batch` retains its source reference through the
+ * entry's revalidation, so the allocator cannot reuse its frame while
+ * the copy waits. The
  * caller balanced memory before it looked at the page, so nothing here
  * sleeps. Every caller found the page present. Returns 1 if it resolved
  * the page; -1 when the entry changed meanwhile and the resolution runs
@@ -3352,6 +3402,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
     pte_t *e = user_pte(dir, addr);
     const vma_t *r = vm_find(&mm->vm, addr);
     struct page_change c;
+    struct cow_copy copy;
     pte_t pte;
     uintptr_t old_phys, frame;
     uintptr_t new_phys = 0;
@@ -3386,15 +3437,23 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
             return 0;
         }
         rc = paging_copy_frame(new_phys, old_phys);
-        frame_unref(old_phys);
         if (rc != 0) {
+            frame_unref(old_phys);
             free_frame(new_phys);
             return 0;
         }
         rc = 1;
         frame_make_anon(new_phys);
+        copy.addr = addr;
+        copy.new_phys = new_phys;
+        copy.entry = e;
+        copy.old = pte;
+        copy.region = r;
+        copy.kind = kind;
     }
-    if (page_change_begin(mm, &c, new_phys ? MMN_COW : 0, addr) != 0) {
+    if (new_phys && cow_batchable(mm)) {
+        rc = cow_copy_batch(mm, &copy);
+    } else if (page_change_begin(mm, &c, new_phys ? MMN_COW : 0, addr) != 0) {
         rc = -1;
     } else {
 #if MMU_HUGE
@@ -3407,26 +3466,24 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
             *e = (pte & ~(pte_t)(PTE_COW | PTE_ZEROFILL)) | PTE_W;
             paging_flush_dir(dir, addr);
         } else {
-            *e = (pte_t)new_phys | PTE_P | PTE_U | PTE_COW | (pte & (PTE_NOEXEC | PTE_PKEY));
-            rmap_entry(dir, addr, pte, *e, RMAP_ANON);
+            cow_install(dir, &copy);
             paging_flush_dir(dir, addr);
-            *e = (*e & ~(pte_t)PTE_COW) | PTE_W;
+            cow_allow(&copy);
         }
-        if (rc > 0 && (new_phys || pte_resident(pte))) {
-            rss_change(dir, kind, pte_resident(pte), rss_kind(r, new_phys ? new_phys : old_phys));
+        if (rc > 0 && !new_phys && pte_resident(pte)) {
+            rss_change(dir, kind, pte_resident(pte), rss_kind(r, old_phys));
         }
         page_change_end(mm, &c);
     }
-    if (rc < 0) {
-        if (new_phys) {
-            free_frame(new_phys);
-        }
-        return -1;
-    }
     if (new_phys) {
-        frame_unref(old_phys);
+        frame_unref(old_phys); /* the copy's source reference */
+        if (rc < 0) {
+            free_frame(new_phys);
+        } else {
+            frame_unref(old_phys); /* the replaced mapping's reference */
+        }
     }
-    return 1;
+    return rc;
 }
 
 /**
@@ -5601,6 +5658,71 @@ static void batch_flush(struct flush_batch *b)
         mm_ptl_unlock(b->late, lock);
         b->late = NULL;
     }
+}
+
+/**
+ * Queue a prepared copy before waiting for ptl. The first waiter to take
+ * ptl detaches the current list under cow_lock and revalidates each entry
+ * under ptl, as page_change_begin does for a single copy. No notifier may
+ * be registered: if one appeared while the copies waited, all retry via
+ * the notice path. The regions' read locks keep the tables and regions
+ * alive. Each waiter keeps interrupts off until it has read its result,
+ * so its stack record remains live and the queue is bounded by the number
+ * of processors. No one waits for ptl with cow_lock held.
+ *
+ * All changed entries, reverse maps and counts stay under ptl until one
+ * flush covers them, and no copy may be stored to before it (`cow_allow`).
+ * A processor may retain an old translation until that
+ * flush, so each caller retains the replaced mapping's reference until
+ * it reads its result under ptl. Readers under ptl see each change after
+ * invalidation; readers without ptl have the same entry and TLB rules as
+ * for a single copy. Waiters for ptl service shootdown requests as usual.
+ * Return 1 for a completed copy or -1 to resolve the entry again.
+ */
+static int cow_copy_batch(struct mm *mm, struct cow_copy *copy)
+{
+    uint32_t irq = kirq_save(), lock;
+    struct cow_copy *c, *first;
+    struct flush_batch b;
+
+    copy->result = 0;
+    spin_lock(&mm->cow_lock);
+    copy->next = mm->cow_pending;
+    mm->cow_pending = copy;
+    spin_unlock(&mm->cow_lock);
+
+    lock = mm_ptl_lock(mm);
+    if (!copy->result) {
+        spin_lock(&mm->cow_lock);
+        first = mm->cow_pending;
+        mm->cow_pending = NULL;
+        spin_unlock(&mm->cow_lock);
+        batch_start(&b, mm->dir);
+        for (c = first; c; c = c->next) {
+            c->result = -1;
+            if (mm->notify) {
+                continue;
+            }
+#if MMU_HUGE
+            huge_split(mm->dir, c->addr);
+#endif
+            if (*(volatile pte_t *)c->entry != c->old) {
+                continue;
+            }
+            cow_install(mm->dir, c);
+            batch_add(&b, c->addr);
+            c->result = 1;
+        }
+        batch_flush(&b);
+        for (c = first; c; c = c->next) {
+            if (c->result > 0) {
+                cow_allow(c);
+            }
+        }
+    }
+    mm_ptl_unlock(mm, lock);
+    kirq_restore(irq);
+    return copy->result;
 }
 
 void frame_ref(uintptr_t phys)

@@ -49,6 +49,7 @@ struct page_dir;
 struct open_file;
 struct vfs_mount;
 struct vfs_ref;
+struct cow_copy;
 
 /* The words of an auxiliary vector an address space keeps: two for each of
  * the UIMAGE_AUXV entries an image is given (proc/uimage.h), which
@@ -78,6 +79,10 @@ struct mm {
      * off, by a holder of `mmap_lock` to read that changes an entry, over the
      * second phase of the change (`mm_ptl_lock`). */
     struct spinlock ptl;
+    /* Pending COW copies, each held on its faulting thread's stack with
+     * interrupts off. cow_lock covers the list; ptl covers their results. */
+    struct spinlock cow_lock;
+    struct cow_copy *cow_pending;
     /* Changed by `paging_zap_device` and a truncation's cut, under the
      * write lock, and by a write-back's write-protecting walk under the
      * page-table lock as well (`paging_wrprotect_spaces`): a fault that let

@@ -65,6 +65,7 @@ struct mm *mm_new(void)
     mm->space_root = get_page_dir_phys(mm->dir);
     spin_lock_init(&mm->rss_lock, "mm_rss_lock");
     spin_lock_init(&mm->ptl, "mm_ptl");
+    spin_lock_init(&mm->cow_lock, "mm_cow_lock");
     rwsem_init(&mm->mmap_lock, "mmap_lock");
     mm->users = 1;
     mm->holds = 1;
