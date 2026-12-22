@@ -114,7 +114,8 @@ before()
     # The new paths are there, so the room is for the kernel's copy and what
     # two starts write.
     step "before $OLD $NEW 65536 1000"
-    said=$(step "whole $NEW \$(nix-store -qR $NEW | grep -vxF \"\$(nix-store -qR $OLD)\")")
+    # The paths of the new system alone, since each of the old one's comes twice.
+    said=$(step "whole $NEW \$({ nix-store -qR $OLD; nix-store -qR $OLD; nix-store -qR $NEW; } | sort | uniq -u)")
     echo "$said" | tail -n 1
 }
 
