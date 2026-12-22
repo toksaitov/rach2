@@ -365,6 +365,12 @@ int socket_try_recv(struct socket *s, uint8_t *buf, int len, net_addr_t *src_ip,
     return socket_recv(s, buf, len, src_ip, src_port, peek);
 }
 
+/** Publish a socket's answer to a poll: a no-op, since no row polls one. */
+void socket_publish(struct socket *s)
+{
+    (void)s;
+}
+
 /** Receive one byte of a stream and count the receive unless it is a peek;
  * with `stream` on, report the stream's queued bytes as ready. */
 int socket_tcp_recv(struct socket *s, uint8_t *buf, int len, int peek, uint64_t deadline)

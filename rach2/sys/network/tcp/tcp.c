@@ -2097,6 +2097,7 @@ int tcp_send(struct socket *sock, const uint8_t *buf, int len)
         ring_put(tcb->send_buf, TCP_RING_SIZE, tcb->send_tail, buf, copy_len);
         tcb->send_tail += copy_len;
         tcp_output(tcb);
+        socket_publish(sock);
     }
 
     net_unlock(flags);
@@ -3115,6 +3116,9 @@ void tcp_tick(void)
 {
     struct tcb *tcb, *next;
 
+#ifdef RACH2_LOCKDEP
+    socket_ready_check();
+#endif
     for (tcb = tcbs; tcb && tcb != tw_first; tcb = next) {
         next = tcb->next;
 
@@ -3242,6 +3246,7 @@ int tcp_listen(struct socket *sock, uint16_t port)
     tcb->inode = sock->inode;
     sock->tcb = tcb;
     sock->local_port = port;
+    socket_publish(sock);
 
     net_unlock(flags);
     return 0;
@@ -3348,6 +3353,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     tcp_send_flags(tcb, TCP_SYN);
     tcb->state = TCP_SYN_SENT;
     net_mib.tcp_active_opens++;
+    socket_publish(sock);
 
     net_unlock(flags);
     return 0;
@@ -3407,6 +3413,7 @@ static void tcp_disconnect(struct socket *sock)
     tcb_free(tcb);
     sock->so_error = ECONNRESET;
     sock->shutdown = 0;
+    socket_publish(sock);
 }
 
 /**
@@ -3445,6 +3452,7 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
             tcp_close(sock);
             socket_tcp_forget_queue(sock);
             sock->listening = 0;
+            socket_publish(sock);
         }
         net_unlock(flags);
         return 0;
@@ -3467,6 +3475,7 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
             tcp_pump(tcb);
         }
     }
+    socket_publish(sock);
     net_unlock(flags);
     return rc;
 }
@@ -3513,6 +3522,7 @@ void tcp_forget_queued(struct socket *sock)
         break;
     }
     tcb_free(tcb);
+    socket_publish(sock);
     net_unlock(flags);
 }
 
@@ -5685,6 +5695,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
 
         tcp_send_flags(conn_tcb, TCP_SYN | TCP_ACK);
         conn_tcb->state = TCP_SYN_RCVD;
+        socket_publish(conn_sock);
         net_mib.tcp_passive_opens++;
         break;
 
