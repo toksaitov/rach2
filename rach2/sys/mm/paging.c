@@ -6632,6 +6632,26 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
 }
 
 /**
+ * Make the parent's writable private page whose entry is `*e` read-only and
+ * copy-on-write for a fork, in one exchange, so that a dirty bit the
+ * processor sets for another thread's store meanwhile stays: it tells a page
+ * stored into from one of zeros (PTE_IS_ZERO), which reclaim drops. Returns
+ * the entry as it was at the exchange. Linux's ptep_set_wrprotect clears the
+ * bit in place for the same reason.
+ */
+static pte_t fork_protect(pte_t *e)
+{
+    pte_t pte, now;
+
+    do {
+        pte = *(volatile pte_t *)e;
+        now = (pte & ~(pte_t)PTE_W) | PTE_COW;
+    } while (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)pte, (uintptr_t)now) !=
+             (uintptr_t)pte);
+    return pte;
+}
+
+/**
  * Give the child's directory `child_dir` the page of the parent, the
  * directory in use, whose entry is `*e`, at `va` in the parent's region
  * `r`, as `paging_fork_copy` describes: 0, or -1 with no memory for a table
@@ -6642,7 +6662,8 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
  * given only when it is present, user or PROT_NONE, and names a frame
  * other than 0. A writable private page is made read-only and
  * copy-on-write in the parent too, so that the first write on either side
- * faults into `cow_fault`; its dirty bit is kept in the child. A private
+ * faults into `cow_fault`, before the child gets it, which takes the dirty
+ * bit the entry had then (`fork_protect`). A private
  * page pinned for a device (`frame_pin`) stays the parent's as it is, and
  * the child gets a copy with the same rights, marked anonymous whatever
  * its source was, as Linux's copy_present_page makes a new anonymous page
@@ -6701,6 +6722,8 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
         return 0;
     }
     if (pte & PTE_W) {
+        pte = fork_protect(e);
+        batch_add(b, va);
         if (map_user_frame_on(child_dir, va, parent_phys,
                               PTE_P | PTE_U | PTE_COW |
                                   (pte & (PTE_NOEXEC | PTE_PKEY | PTE_DIRTY)) |
@@ -6708,8 +6731,6 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
                               kind, list) != 0) {
             return -1;
         }
-        *e = (pte & ~(pte_t)PTE_W) | PTE_COW;
-        batch_add(b, va);
     } else if (map_user_frame_on(child_dir, va, parent_phys, child, kind, list) != 0) {
         return -1;
     }
