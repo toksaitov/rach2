@@ -58,6 +58,11 @@
  * each record their failure, so a description that heard the one hears the
  * other.
  *
+ * Reclaim takes a page out of the file's pages only when nothing but them
+ * and the file cache holds its frame once every entry is gone. A page that a
+ * fault found and has yet to map stays, so that a write of the file reaches
+ * the mapping the fault then makes.
+ *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
  * lives: it takes write access from the shared mapping's entry, and not a
  * private one's, under the file's lock, clears the bit and writes the page,
@@ -227,17 +232,105 @@ void vfs_node_lock(const struct vfs_ref *ref)
     file_locked++;
 }
 
-/** Reclaim's try of the file's lock: refused, as no row reclaims. */
+/** Reclaim's try of the file's lock, which only a holder refuses. */
 int vfs_node_trylock(const struct vfs_ref *ref)
 {
     (void)ref;
-    return 0;
+    if (file_locked) {
+        return 0;
+    }
+    file_locked++;
+    return 1;
 }
 
-/** Not reached: no try succeeds. */
+/** Give back what a try took. */
 void vfs_node_untry(const struct vfs_ref *ref)
 {
     (void)ref;
+    file_locked--;
+}
+
+/* Reclaim's view of the model frame: the region of its first record, the
+ * entries that map it, its references, those of the entries among them,
+ * whether the file cache's is one, and the evictions remembered. */
+static vma_t reclaim_region;
+static uint32_t reclaim_entries, reclaim_refs;
+static int reclaim_cached, reclaim_remembered;
+
+/** The region of the frame's first record. */
+vma_t *vm_find(vm_space_t *vm, uintptr_t addr)
+{
+    (void)vm;
+    (void)addr;
+    return &reclaim_region;
+}
+
+/** Reclaim's walks: the first asks what the frame's first record maps, and
+ * the second takes every entry with its reference. */
+int rmap_unmap_as(uintptr_t phys,
+                  int (*take)(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left,
+                              void *arg),
+                  void *arg, int *freed)
+{
+    static struct mm mm;
+    uint32_t left = 1;
+
+    if (freed) {
+        *freed = 0;
+    }
+    if (take != paging_take_disk) {
+        return take(&mm, reclaim_region.start, phys, &left, arg);
+    }
+    check(file_locked > 0, "reclaim takes a file's entries under the file's lock");
+    reclaim_refs -= reclaim_entries;
+    reclaim_entries = 0;
+    return RMAP_UNMAPPED;
+}
+
+/** The references of the model frame. */
+uint32_t paging_frame_refs(uintptr_t phys)
+{
+    (void)phys;
+    return reclaim_refs;
+}
+
+/** Drop a reference of the model frame: those left. */
+uint32_t paging_unref_left(uintptr_t phys)
+{
+    (void)phys;
+    return --reclaim_refs;
+}
+
+/** Whether the file cache keeps the model frame: `reclaim_cached`. */
+int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys)
+{
+    (void)mnt;
+    (void)ino;
+    (void)pgoff;
+    (void)phys;
+    return reclaim_cached;
+}
+
+/** Take the model page out of the file's pages, which only reclaim does. */
+int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+{
+    (void)sh;
+    (void)pgoff;
+    check(file_locked > 0, "a page leaves the file's pages under the file's lock");
+    if (model_page != phys) {
+        return 0;
+    }
+    model_page = 0;
+    return 1;
+}
+
+/** Count an eviction remembered. */
+void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
+{
+    (void)a;
+    (void)b;
+    (void)bits;
+    reclaim_remembered++;
 }
 
 /** Give the file's lock back, and once it is free run what waited for it
@@ -1250,6 +1343,78 @@ static void unlocked_rows(void)
     shared->release(shared);
     f->release(f);
     check(maps == NULL && dshare_count == 0, "the releases leave no mapping");
+}
+
+/** Reclaim the model frame, which `entries` entries map and `held` holders
+ * without one, with the file cache's reference when `cached`: whether the
+ * page left the file's pages, with whether the frame went back in `*freed`. */
+static int reclaim_leaves(uint32_t entries, uint32_t held, int cached, int *freed)
+{
+    model_page = MODEL_FRAME;
+    reclaim_entries = entries;
+    reclaim_cached = cached;
+    reclaim_refs = 1u + entries + held + (cached ? 1u : 0u);
+    reclaim_remembered = 0;
+    check(filemap_reclaim(MODEL_FRAME, freed) == RMAP_UNMAPPED && reclaim_entries == 0 &&
+              file_locked == 0,
+          "reclaim takes every entry and gives the file's lock back");
+    return model_page == 0;
+}
+
+/**
+ * What reclaim leaves in the file's pages (`dshare_alone`). A fault of the
+ * read-only mapping `f` finds the page and gives the file's lock back;
+ * reclaim then takes the entry another mapping has of it, and a write(2) of
+ * the file follows, before the fault maps the frame it holds. The page must
+ * still be the file's, so that the write is in that frame.
+ */
+static void reclaim_rows(void)
+{
+    struct vfs_mount disk;
+    struct open_file ofd;
+    struct vm_file *f;
+    fd_entry_t e;
+    uintptr_t phys = 0;
+    uint8_t buf[16];
+    int freed;
+
+    k_memset(&disk, 0, sizeof(disk));
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    ofd.vmnt = &disk;
+    ofd.ino = 11;
+    e.type = FD_TYPE_FILE;
+    e.flags = FD_FLAG_READ;
+    e.ofd = &ofd;
+    f = filemap_disk_shared(&e);
+    check(f && !filemap_disk_stores(&disk, 11), "a read-only shared mapping is made");
+    if (!f) {
+        return;
+    }
+    k_memset(&reclaim_region, 0, sizeof(reclaim_region));
+    reclaim_region.start = 0x400000u;
+    reclaim_region.end = 0x401000u;
+    reclaim_region.file = f;
+    model_size = 2 * PAGE_SIZE;
+    model_page = MODEL_FRAME;
+    k_memset(model_bytes, 0x11, sizeof(model_bytes));
+    check(f->share(f, 0, &phys) == 0 && phys == MODEL_FRAME, "a fault finds the page in memory");
+    check(!reclaim_leaves(1, 1, 0, &freed) && !freed && reclaim_remembered == 0,
+          "a page a fault holds and has yet to map stays the file's");
+    k_memset(buf, 0x22, sizeof(buf));
+    filemap_disk_written(&disk, 11, 0, buf, sizeof(buf));
+    check(model_bytes[0] == 0x22 && model_bytes[15] == 0x22 && model_bytes[16] == 0x11,
+          "so that a write before the fault maps it is in the frame it maps");
+    check(!reclaim_leaves(1, 1, 1, &freed) && !freed,
+          "and stays when the file cache holds the frame as well");
+    check(reclaim_leaves(2, 0, 0, &freed) && freed && reclaim_remembered == 1,
+          "a page that its entries alone held leaves, its frame goes back and its eviction is "
+          "remembered");
+    check(reclaim_leaves(2, 0, 1, &freed) && !freed && reclaim_remembered == 0,
+          "and one the file cache holds leaves the file's pages and stays the cache's");
+    model_page = 0;
+    f->release(f);
+    check(maps == NULL && dshare_count == 0, "the release leaves no mapping");
 }
 
 /** The record of the file `f` maps, a disk file's. */
@@ -2511,6 +2676,7 @@ int main(int argc, char **argv)
     anon_shared_rows();
     disk_stores_rows();
     unlocked_rows();
+    reclaim_rows();
     writeback_retry_rows();
     writeback_release_rows();
     writeback_late_put_rows();

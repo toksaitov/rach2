@@ -2017,6 +2017,26 @@ static int disk_probe(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     return RMAP_KEEP;
 }
 
+/**
+ * Whether nothing but the table of `ds`, whose page `pgoff` it is, and the
+ * file cache holds the frame `phys`, which no entry maps now. Another
+ * reference may be a fault's that found the page under the file's lock and
+ * will map it after: were the page taken out of the table, that mapping
+ * would keep a frame that no later write of the file reaches
+ * (`filemap_disk_written`) and whose store's mark finds no page, so the page
+ * stays, as Linux's __remove_mapping leaves a folio that anything but the
+ * page cache and reclaim holds (folio_ref_freeze, mm/vmscan.c). The caller
+ * holds the file's lock, so no fault takes a new one. The references are
+ * read first: the cache may drop its own at any time, and the count then
+ * reads too high, never too low.
+ */
+static int dshare_alone(const struct dshare *ds, uint32_t pgoff, uintptr_t phys)
+{
+    uint32_t refs = paging_frame_refs(phys);
+
+    return refs == 1 || (refs == 2 && filecache_holds(ds->mnt, ds->ino, pgoff, phys));
+}
+
 int filemap_reclaim(uintptr_t phys, int *freed)
 {
     struct disk_probe p;
@@ -2049,10 +2069,7 @@ int filemap_reclaim(uintptr_t phys, int *freed)
     }
     bits = lru_shadow_bits(phys);
     rc = rmap_unmap_as(phys, paging_take_disk, NULL, held ? NULL : freed);
-    /* With a writable shared mapping, a reference besides the table's may be
-     * a fault's that read the page before the lock was taken and will map it
-     * after: the page stays, so that its store's mark finds it. */
-    if (rc == RMAP_UNMAPPED && held && (!ds->stores || paging_frame_refs(phys) == 1) &&
+    if (rc == RMAP_UNMAPPED && held && dshare_alone(ds, p.pgoff, phys) &&
         shmem_take(&ds->sh, p.pgoff, phys)) {
         if (paging_unref_left(phys) == 0) {
             lru_remember(dshare_key(ds), p.pgoff, bits);

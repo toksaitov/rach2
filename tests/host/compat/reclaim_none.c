@@ -1,7 +1,9 @@
 /* What filemap.c's reclaim and refault history reach (mm/lru.h, mm/rmap.h),
  * for a host test that runs no reclaim: nothing is remembered, no walk finds
- * an entry, and no page leaves a table. */
+ * an entry, and no page leaves a table. The weak ones are those that a test
+ * with rows of reclaim gives models of its own (filemap_hosttest.c). */
 #include "../../../rach2/sys/fs/writeback.h"
+#include "../../../rach2/sys/mm/filecache.h"
 #include "../../../rach2/sys/mm/lru.h"
 #include "../../../rach2/sys/mm/paging.h"
 #include "../../../rach2/sys/mm/rmap.h"
@@ -23,7 +25,7 @@ uint32_t lru_file_key(const void *mnt, uint64_t ino)
 }
 
 /** Nothing is remembered. */
-void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
+__attribute__((weak)) void lru_remember(uint32_t a, uint32_t b, uint32_t bits)
 {
     (void)a;
     (void)b;
@@ -39,11 +41,22 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
     return 0;
 }
 
+/** The cache keeps no frame. */
+__attribute__((weak)) int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff,
+                                          uintptr_t phys)
+{
+    (void)mnt;
+    (void)ino;
+    (void)pgoff;
+    (void)phys;
+    return 0;
+}
+
 /** No entry maps the frame. */
-int rmap_unmap_as(uintptr_t phys,
-                  int (*take)(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left,
-                              void *arg),
-                  void *arg, int *freed)
+__attribute__((weak)) int rmap_unmap_as(uintptr_t phys,
+                                        int (*take)(struct mm *mm, uintptr_t va, uintptr_t phys,
+                                                    uint32_t *left, void *arg),
+                                        void *arg, int *freed)
 {
     (void)phys;
     (void)take;
@@ -66,14 +79,14 @@ int paging_take_disk(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left
 }
 
 /** One reference, the table's. */
-uint32_t paging_frame_refs(uintptr_t phys)
+__attribute__((weak)) uint32_t paging_frame_refs(uintptr_t phys)
 {
     (void)phys;
     return 1;
 }
 
 /** No page leaves a table. */
-int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+__attribute__((weak)) int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     (void)sh;
     (void)pgoff;
@@ -82,7 +95,7 @@ int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 }
 
 /** No region. */
-vma_t *vm_find(vm_space_t *vm, uintptr_t addr)
+__attribute__((weak)) vma_t *vm_find(vm_space_t *vm, uintptr_t addr)
 {
     (void)vm;
     (void)addr;
@@ -101,7 +114,7 @@ uint32_t frame_unref(uintptr_t phys)
 }
 
 /** The frame keeps its other references, no unmap batch holding any. */
-uint32_t paging_unref_left(uintptr_t phys)
+__attribute__((weak)) uint32_t paging_unref_left(uintptr_t phys)
 {
     (void)phys;
     return 1;

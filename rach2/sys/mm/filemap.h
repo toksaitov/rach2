@@ -119,12 +119,14 @@ int filemap_disk_pages(const struct vm_file *f);
  * that the next access reads it again and counts as a refault. A page a
  * shared mapping has stored into stays, and the flusher is asked to write
  * it, as Linux's reclaim leaves dirty file pages to the flusher; once
- * written it is clean for a later scan. A frame the file's pages no longer
- * hold, which a fault mapped as reclaim took it out, is only taken from its
- * entries. Returns what `rmap_unmap` returns, with `*freed` 1 when the frame
- * went back to the allocator, or -1 for a frame that is no such page. Under
- * the big lock, from a thread that holds no page-table lock; nothing here
- * sleeps.
+ * written it is clean for a later scan. A page that anything but the file's
+ * pages and the file cache still holds then, a fault that found it and will
+ * map it among them, stays in the file's pages, so that a write of the file
+ * reaches that mapping. A frame the file's pages do not hold is only taken
+ * from its entries. Returns what `rmap_unmap` returns, with `*freed` 1 when
+ * the frame went back to the allocator, or -1 for a frame that is no such
+ * page. Under the big lock, from a thread that holds no page-table lock;
+ * nothing here sleeps.
  */
 int filemap_reclaim(uintptr_t phys, int *freed);
 

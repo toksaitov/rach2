@@ -879,6 +879,24 @@ uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count
                : 0;
 }
 
+int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys)
+{
+    const struct fc_page *p;
+    uint32_t flags;
+
+    if (!buckets) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    for (p = *fc_bucket(mnt, ino, pgoff); p; p = p->next) {
+        if (p->pgoff == pgoff && fc_phys(p) == phys && p->file->mnt == mnt && p->file->ino == ino) {
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&fc_lock, flags);
+    return p != NULL;
+}
+
 int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void *buf)
 {
     struct fc_file f;

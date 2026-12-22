@@ -37,6 +37,13 @@ int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void 
  */
 uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys);
 
+/** Whether the cache keeps the frame `phys` as page `pgoff` of the file
+ * `ino` of the base mount `mnt`, and so has a reference to it, whether or
+ * not the file has changed since the page was read. A frame that a mapping
+ * holds joins the cache only under the file's lock, but reclaim may drop
+ * one at any time. Any context but under a page's or the cache's lock. */
+int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff, uintptr_t phys);
+
 /** The count of the changes recorded so far of the file `node` of `mnt`
  * and of the few files that share its counter (`filecache_forget`,
  * `filecache_forget_mount`), taken before a page is read for

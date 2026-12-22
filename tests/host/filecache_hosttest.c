@@ -1190,6 +1190,33 @@ static void row_walks_wait(void)
     spin_unlock_irqrestore(&fc_lock, flags);
 }
 
+/** The cache says that it holds a frame as the page of the file it keeps it
+ * for alone, also once the file has changed, until it drops the page. */
+static void row_holds_frame(void)
+{
+    struct fc_file f;
+    struct fc_page *p;
+    uintptr_t phys;
+
+    p = insert_page(&file_a, 0, 0x66, 0) && fc_file_of(&mount, &file_a, &f) ? fc_lookup(&f, 0)
+                                                                            : NULL;
+    if (!p) {
+        check(0, "a page is kept for the row of held frames");
+        return;
+    }
+    phys = fc_phys(p);
+    check(filecache_holds(&mount, f.ino, 0, phys), "the cache holds the frame it keeps as a page");
+    check(!filecache_holds(&mount, f.ino, 1, phys) &&
+              !filecache_holds(&mount, f.ino + 1u, 0, phys) &&
+              !filecache_holds(&mount, f.ino, 0, phys + PAGE_SIZE),
+          "and not as another page, as another file's or in place of another frame");
+    file_a.mtime++;
+    check(!reads_as(&file_a, 0, 0x66) && filecache_holds(&mount, f.ino, 0, phys),
+          "a page read before the file changed holds its frame though no read finds it");
+    filecache_forget(&mount, &file_a);
+    check(!filecache_holds(&mount, f.ino, 0, phys), "and lets it go when it is dropped");
+}
+
 int main(void)
 {
     mount.type = &vfs_ext2_type;
@@ -1221,6 +1248,7 @@ int main(void)
     check(reads_as(&file_a, 1, 0x44) && !reads_as(&file_a, 0, 0x33),
           "which has the new page and not the old");
 
+    row_holds_frame();
     row_readahead_locks();
     row_done_free();
     row_lock_run_fail();
