@@ -39,7 +39,15 @@ name holds the name of a second copy not yet on the disk, and once just
 after two mkdirs in the copy's table block. None of the eight may write a
 block of the copies between the marks the guest gives at the save's start
 and end, which this script counts (`judge_copies`), and each copy must hold
-its own bytes below its size at every cut.
+its own bytes below its size at every cut. The case `saves-running` saves the
+same files while a second process writes the copy, six times with nothing
+else that writes the volume, none of which may write a block of the copy
+either, and six times with the flusher waking every 50 ms, which writes the
+copy and the table block whole at any point of a save; the copy must have
+grown during a save of each kind. The case `paths` makes a directory beside
+the unsynced copy and a file in it, in different table blocks, and syncs the
+file alone, twice: each file must be there under its whole path at every cut
+after its fsync returned.
 The cases of ops.c run four processes, each drawing operations from the seed:
 files written, grown, overwritten in place, truncated and replaced, with a
 block behind each level of pointer blocks; renames in a directory and between
@@ -67,12 +75,12 @@ a free name, over another file, there and back, and by an editor's save, each
 for an old name the device has and for one it never had, with and without an
 fsync of the file and of the directory after; the case `renames-beside` does
 the same beside two processes that make and remove files in that block. Those
-three and `saves-copy` are cut at every write, with each write since the last
-flush lost in turn, and each volume a cut leaves that e2fsck -fn passes is
-then mounted, as the installed system mounts it, so that the kernel's check
-repairs it, and judged again. Each case has a shape of the machine and the
-volume (SHAPE): the guest's memory and processors, the disk's bus and queue,
-and the volume's features, size, groups and inodes.
+three, `saves-copy`, `saves-running` and `paths` are cut at every write, with
+each write since the last flush lost in turn, and each volume a cut leaves
+that e2fsck -fn passes is then mounted, as the installed system mounts it, so
+that the kernel's check repairs it, and judged again. Each case has a shape
+of the machine and the volume (SHAPE): the guest's memory and processors, the
+disk's bus and queue, and the volume's features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -248,6 +256,8 @@ CASES = {
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "saves": ("cut.saves=300", {}, True),
     "saves-copy": ("cut.copy=8", {"memory": 1024, "group": 1024}, "every"),
+    "paths": ("cut.paths=2", {}, "every"),
+    "saves-running": ("cut.running=6", {"memory": 1024, "group": 1024}, "every"),
     "ops": (OPS, {"volume": "data", "share": 4}, True),
     "ops-root": (OPS, {"queue": 4, "trap": 1}, True),
     "ops-pressure": (OPS + " cut.hog=40 cut.flusher",
@@ -485,6 +495,12 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
             raise Failed(line[len("ext2cut: "):])
     if "ext2cut: unmounted" not in said:
         raise Failed("the load did not unmount the volume; QEMU exits %d" % qemu.returncode)
+    # The lock checker's kernel says what it held at the end.
+    for line in said:
+        word = line.split()
+        if word[1] == "lockdep:" and (word[2] == "reports:" and word[3:] != ["0"] or
+                                      word[2] == "checking:" and word[3:] != ["on"]):
+            raise Failed(line[len("ext2cut: "):])
     return said
 
 
@@ -523,7 +539,7 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     trap = make_volume(work, base, shape)
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     said = boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
-    if "cut.copy=" in words:
+    if "cut.copy=" in words or "cut.running=" in words:
         judge_copies(work, said)
     moves, flushes = move_flushes(work)
     if moves > 1:
@@ -566,7 +582,8 @@ def judge_copies(work, said):
     """Count the blocks of the copies of load.c's `copies` that each save
     beside them wrote, from its first mark to its last, and raise Failed
     when a save of the kind "near" wrote one or took an inode outside copy
-    0's table block. A block of a copy is a write that holds a copy's record
+    0's table block, or when the copy of `copy_running` grew during no save of
+    a kind. A block of a copy is a write that holds a copy's record
     at its start, or one of a pointer block that a copy has at the end whose
     every pointer is 0 or the one the block has at the end: a block a
     document held and a copy took later is neither."""
@@ -589,7 +606,11 @@ def judge_copies(work, said):
                 marks.setdefault((word[2], int(word[3])), {})[word[1]] = \
                     replay.prefix(entries, int(word[4]))
     times = {}
+    grown = {}
     for line in said:
+        m = re.fullmatch(r"ext2cut: grew (\w+) (\d+) blocks (\d+)", line)
+        if m:
+            grown.setdefault(m.group(1), {})[int(m.group(2))] = int(m.group(3))
         m = re.fullmatch(r"ext2cut: saved (\w+) (\d+) inode (\d+) copy (\d+) put (\d+) rename (\d+)",
                          line)
         if m:
@@ -616,15 +637,19 @@ def judge_copies(work, said):
                     copied += 1
         doc, copy, put_us, rename_us = times[key]
         print("  %s save %d: inode %d beside copy 0's %d: %d writes of %d blocks, %d flushes, %d "
-              "of the copies' blocks; %.1f ms to make, write and fsync, %.1f ms to rename"
+              "of the copies' blocks; %.1f ms to make, write and fsync, %.1f ms to rename%s"
               % (key[0], key[1], doc, copy, writes, blocks, flushes, copied, put_us / 1000.0,
-                 rename_us / 1000.0))
+                 rename_us / 1000.0, "; the copy grew by %d blocks" % grown[key[0]][key[1]]
+                 if key[0] in grown else ""))
         if key[0] == "near" and (doc - 1) // per != (copy - 1) // per:
             bad.append("near save %d took inode %d, outside copy 0's table block" % (key[1], doc))
         if key[0] == "near" and copied:
             bad.append("near save %d wrote %d of the copies' blocks" % (key[1], copied))
     if not any(k[0] == "near" for k in marks):
         bad.append("the load made no save beside the copy")
+    for kind, by in grown.items():
+        if not any(by.values()):
+            bad.append("the copy grew during no %s save" % kind)
     if bad:
         raise Failed("%s, and %d faults more" % (bad[0], len(bad) - 1) if len(bad) > 1 else bad[0])
 

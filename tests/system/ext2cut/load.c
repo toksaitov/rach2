@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -58,6 +59,10 @@
 #define COPY_STEP (1024 * 1024)
 #define COPY_DOCS 4
 #define COPY_NAME VOLUME "/save/copy.%d"
+/* The most blocks the copy of `copy_running` grows by during one save, and
+ * the blocks it writes between two of its sleeps of a millisecond. */
+#define RUN_STEP  384
+#define RUN_WRITE 16
 
 /* FS_IOC_GETVERSION of <linux/fs.h>, which musl lacks: the generation of an
  * inode, which the kernel writes as an int. */
@@ -843,7 +848,7 @@ static void copy_block(char *buf, int c, long k)
     char rec[17];
     int at;
 
-    snprintf(rec, sizeof(rec), "copy%d %09lx\n", c, k);
+    snprintf(rec, sizeof(rec), "copy%d %09x\n", c, (unsigned)k);
     for (at = 0; at < SIZE_BLOCK; at += 16)
         memcpy(buf + at, rec, 16);
 }
@@ -895,27 +900,19 @@ static void save_beside(const char *kind, long k, long i, long g)
 }
 
 /**
- * Save COPY_DOCS small files beside a large one being copied whose inode
- * shares their inode table block, as an editor saves beside a `cp`: the
- * flusher stopped and the dirty thresholds raised, so that nothing but the
- * saves writes, copy 0 grows by COPY_STEP, unsynced, before each of `n`
- * saves, which take the documents in turn (`save_beside`, kind "near").
- * Empty files pad.N go first, so that copy 0 takes the first inode of a
- * table block and the documents the inodes after it. Copy 0's name is on
- * the disk before the saves; then copy 1 is made and grows by COPY_STEP,
- * and a save goes while its name is still in the cache, in the directory
- * block that takes the save's name (kind "name"); and copy 0 grows again
- * and another save goes just after a mkdir there and one in the new
- * directory, which change two inodes of copy 0's table block in order
- * (kind "mkdir"). The host counts the copies' blocks each save writes.
+ * Make the files of `copies` and `copy_running` and return copy 0, open:
+ * empty files pad.N first, so that copy 0 takes the first inode of a table
+ * block and the COPY_DOCS documents the inodes after it, all of them synced;
+ * then the flusher stopped and the dirty thresholds raised, so that nothing
+ * but the saves writes.
  */
-static void copies(long n)
+static int copy_begin(void)
 {
     char path[64];
     unsigned char sb[1024];
     struct stat st;
-    long k, at0 = 0, at1 = 0, per;
-    int fd, copy0, copy1;
+    long k, per;
+    int fd, copy0;
 
     fd = open("/dev/disk0", O_RDONLY);
     require(fd >= 0 && pread(fd, sb, sizeof(sb), 1024) == sizeof(sb) && close(fd) == 0,
@@ -948,6 +945,27 @@ static void copies(long n)
     sysctl("/proc/sys/vm/dirty_expire_centisecs", "360000");
     sysctl("/proc/sys/vm/dirty_background_ratio", "50");
     sysctl("/proc/sys/vm/dirty_ratio", "90");
+    return copy0;
+}
+
+/**
+ * Save COPY_DOCS small files beside a large one being copied whose inode
+ * shares their inode table block, as an editor saves beside a `cp`
+ * (`copy_begin`): copy 0 grows by COPY_STEP, unsynced, before each of `n`
+ * saves, which take the documents in turn (`save_beside`, kind "near").
+ * Copy 0's name is on the disk before the saves; then copy 1 is made and
+ * grows by COPY_STEP, and a save goes while its name is still in the cache,
+ * in the directory block that takes the save's name (kind "name"); and copy
+ * 0 grows again and another save goes just after a mkdir there and one in
+ * the new directory, which change two inodes of copy 0's table block in
+ * order (kind "mkdir"). The host counts the copies' blocks each save writes.
+ */
+static void copies(long n)
+{
+    char path[64];
+    long k, at0 = 0, at1 = 0;
+    int copy0 = copy_begin(), copy1;
+
     for (k = 0; k < n; k++) {
         copy_step(copy0, 0, &at0);
         save_beside("near", k, k % COPY_DOCS, k / COPY_DOCS + 1);
@@ -963,6 +981,121 @@ static void copies(long n)
     save_beside("mkdir", 0, (n + 1) % COPY_DOCS, (n + 1) / COPY_DOCS + 1);
     require(close(copy0) == 0 && close(copy1) == 0, "close the copies");
     say("ext2cut: saved beside the copies\n");
+}
+
+/**
+ * Make `n` directories in t0/0 beside an unsynced copy, each with a small file
+ * written and synced at once and no sync of a directory: a stop after a file's
+ * fsync has returned must leave it under its whole path, though the directory
+ * above it was made a moment before. Each directory takes the inode of an
+ * empty file of `copy_begin` removed and synced just before, and its file the
+ * next free one, in the copy's table block, so that the two lie in different
+ * table blocks and nothing but the file's fsync puts the directory's name on
+ * the disk. The console gives both inodes.
+ */
+static void new_paths(long n)
+{
+    char path[64];
+    struct stat dir, file;
+    long i, block = 0;
+    int copy0 = copy_begin();
+
+    require(mkdir(VOLUME "/t0", 0755) == 0 && mkdir(VOLUME "/t0/0", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), VOLUME "/save/pad.%ld", i);
+        require(unlink(path) == 0, path);
+        sync();
+        copy_step(copy0, 0, &block);
+        snprintf(path, sizeof(path), VOLUME "/t0/0/%ld", i);
+        require(mkdir(path, 0755) == 0 && stat(path, &dir) == 0, path);
+        snprintf(path, sizeof(path), VOLUME "/t0/0/%ld/f", i);
+        put(path, 't', 0, i, 1);
+        note_synced(path);
+        require(stat(path, &file) == 0, path);
+        printf("ext2cut: path %ld: directory %lu, file %lu\n", i, (unsigned long)dir.st_ino,
+               (unsigned long)file.st_ino);
+    }
+    require(close(copy0) == 0, "close the copy");
+    say("ext2cut: made new paths\n");
+}
+
+/** Sleep for `ms` milliseconds. */
+static void pause_ms(long ms)
+{
+    struct timespec t;
+
+    t.tv_sec = ms / 1000;
+    t.tv_nsec = ms % 1000 * 1000000L;
+    (void)nanosleep(&t, NULL);
+}
+
+/* What `copy_running` and its child share: the blocks copy 0 has, which the
+ * child counts, and those it may take, which the parent raises. */
+struct run_share {
+    volatile long done;
+    volatile long most;
+};
+
+/** The child of `copy_running`: write copy 0, open as `fd`, RUN_WRITE
+ * blocks between two sleeps, as far as the parent lets it, until killed. */
+static void run_copy(int fd, struct run_share *run)
+{
+    char buf[SIZE_BLOCK];
+    long k = 0, i;
+
+    for (;;) {
+        for (i = 0; i < RUN_WRITE && k < run->most; i++, k++) {
+            copy_block(buf, 0, k);
+            require(pwrite(fd, buf, SIZE_BLOCK, k * SIZE_BLOCK) == SIZE_BLOCK, "write the copy");
+            run->done = k + 1;
+        }
+        pause_ms(1);
+    }
+}
+
+/**
+ * Save the documents of `copies` in turn while another process writes copy
+ * 0, so that the copy takes blocks, pointers and its inode's part of the
+ * documents' table block during the creates, the fsyncs and the renames:
+ * `n` saves with nothing else that writes the volume (kind "near"), then
+ * `n` with the flusher waking and writing back every 50 ms (kind "busy"),
+ * which writes the table block whole, and the copy's data, at any point of
+ * a save. Each save begins once the copy has grown since the save before,
+ * and the console names the blocks it grew by until the save's end. `n` is
+ * at most 6, since replay.py knows SAVE_ROUNDS generations of a document.
+ */
+static void copy_running(long n)
+{
+    struct run_share *run;
+    long k, from;
+    int copy0 = copy_begin();
+    pid_t child;
+
+    require(2 * n <= COPY_DOCS * SAVE_ROUNDS, "cut.running= is at most 6");
+    run = mmap(NULL, sizeof(*run), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    require(run != MAP_FAILED, "mmap");
+    child = fork();
+    require(child >= 0, "fork");
+    if (child == 0)
+        run_copy(copy0, run);
+    for (k = 0; k < 2 * n; k++) {
+        if (k == n) {
+            sysctl("/proc/sys/vm/dirty_writeback_centisecs", "5");
+            sysctl("/proc/sys/vm/dirty_expire_centisecs", "5");
+        }
+        from = run->done;
+        run->most = from + RUN_STEP;
+        while (run->done == from) {
+            require(waitpid(child, NULL, WNOHANG) == 0, "the copy ended");
+            pause_ms(1);
+        }
+        from = run->done;
+        save_beside(k < n ? "near" : "busy", k, k % COPY_DOCS, k / COPY_DOCS + 1);
+        say("ext2cut: grew %s %ld blocks %ld\n", k < n ? "near" : "busy", k, run->done - from);
+    }
+    require(kill(child, SIGKILL) == 0 && waitpid(child, NULL, 0) == child, "end the copy");
+    require(close(copy0) == 0, "close the copy");
+    say("ext2cut: saved beside the running copy\n");
 }
 
 /**
@@ -1014,12 +1147,13 @@ static void large(void)
  * `cut.places=` it is `places` of that many files; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
  * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
- * `copies` with that many saves beside the copy; else `n` directories a
- * round for `rounds` rounds, with `every` between synced files, `per`
- * directories to the directory above, removed from the last back when
- * `cut.back` is given, the files behind lock files in place of the
- * directories when `cut.locks` is, and the temporary files beside them when
- * `cut.mix` is.
+ * `copies` with that many saves beside the copy; with `cut.running=` it is
+ * `copy_running` with that many saves of each kind; with `cut.paths=` it is
+ * `new_paths` of that many files; else `n` directories a round for `rounds`
+ * rounds, with `every` between synced files, `per` directories to the
+ * directory above, removed from the last back when `cut.back` is given, the
+ * files behind lock files in place of the directories when `cut.locks` is,
+ * and the temporary files beside them when `cut.mix` is.
  */
 static void file_load(long n, long rounds, long every, long per)
 {
@@ -1027,6 +1161,8 @@ static void file_load(long n, long rounds, long every, long per)
     long sized = opt("cut.sizes=", 0);
     long saved = opt("cut.saves=", 0);
     long copied = opt("cut.copy=", 0);
+    long running = opt("cut.running=", 0);
+    long paths = opt("cut.paths=", 0);
     pid_t mix = -1;
     long r;
 
@@ -1052,7 +1188,11 @@ static void file_load(long n, long rounds, long every, long per)
         saves(saved);
     if (copied > 0)
         copies(copied);
-    for (r = 0; moved == 0 && sized == 0 && saved == 0 && copied == 0 && r < rounds; r++) {
+    if (running > 0)
+        copy_running(running);
+    if (paths > 0)
+        new_paths(paths);
+    for (r = 0; moved + sized + saved + copied + running + paths == 0 && r < rounds; r++) {
         if (strstr(cmdline, "cut.locks") != NULL)
             locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
         else
@@ -1060,6 +1200,23 @@ static void file_load(long n, long rounds, long every, long per)
     }
     if (mix > 0)
         require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
+}
+
+/**
+ * Name on the console what the lock checker's kernel holds, whose file no
+ * other kernel has: `checking: on`, unless a pool filled and stopped it, and
+ * the reports it made (/proc/lockdep_stats).
+ */
+static void say_lockdep(void)
+{
+    char line[128];
+    FILE *f = fopen("/proc/lockdep_stats", "r");
+
+    if (f == NULL)
+        return;
+    while (fgets(line, sizeof(line), f) != NULL)
+        say("ext2cut: lockdep: %s", line);
+    fclose(f);
 }
 
 /**
@@ -1112,6 +1269,7 @@ int main(void)
     sync();
     say("ext2cut: done\n");
     require(umount(VOLUME) == 0, "unmount the volume");
+    say_lockdep();
     say("ext2cut: unmounted\n");
     reboot(RB_POWER_OFF);
     require(0, "power off");
