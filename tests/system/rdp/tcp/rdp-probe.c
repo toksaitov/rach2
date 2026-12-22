@@ -28,7 +28,8 @@
  *                          rest off, as a client does when it gets the focus
  *   chord CODE...          press the keys in order and release them in
  *                          reverse, as Ctrl+C is 1d 2e
- *   unicode TEXT           type TEXT by its characters' codes
+ *   unicode TEXT           type TEXT by its characters' codes, which needs
+ *                          the option /kbd:unicode
  *   move X Y               move the pointer
  *   click X Y [BUTTON]     click left, right or middle at (X, Y)
  *   clicks N X Y DX        click N times from (X, Y), DX further right each
@@ -861,7 +862,11 @@ static void cmd_locks(char **w, int n)
     freerdp_input_send_synchronize_event(probe->common.context.input, flags);
 }
 
-/** unicode TEXT: type the text by its characters' codes. */
+/**
+ * unicode TEXT: type the text by its characters' codes. Without /kbd:unicode
+ * FreeRDP drops them and says nothing, which would look like the server's
+ * fault.
+ */
 static void cmd_unicode(char **w, int n)
 {
     rdpInput *input = probe->common.context.input;
@@ -869,6 +874,8 @@ static void cmd_unicode(char **w, int n)
     WCHAR *text = ConvertUtf8ToWCharAlloc(w[1], &wlen);
 
     (void)n;
+    if (!freerdp_settings_get_bool(probe->common.context.settings, FreeRDP_UnicodeInput))
+        fail("unicode: the client sends no characters without /kbd:unicode");
     for (k = 0; text && k < wlen; k++) {
         freerdp_input_send_unicode_keyboard_event(input, 0, text[k]);
         freerdp_input_send_unicode_keyboard_event(input, KBD_FLAGS_RELEASE, text[k]);
