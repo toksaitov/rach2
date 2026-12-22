@@ -13,7 +13,6 @@ struct vfs_name {
     struct vfs_ref parent;
     uint32_t refs;
     int deleted;
-    uint32_t swap; /* the exchange that renamed the record last, or 0 */
     char leaf[VFS_NAME_MAX + 1];
 };
 
@@ -34,7 +33,6 @@ struct vfs_name {
  * read under either.
  */
 static struct vfs_name *names[NAME_LISTS];
-static uint32_t name_swaps; /* the exchanges so far, under `names_lock` */
 static struct spinlock names_lock = SPINLOCK_INIT_NAMED("names");
 
 /** The mutable base whose operations implement this mount's file system. */
@@ -376,64 +374,88 @@ int vfs_name_same(struct vfs_mount *mnt, void *from, const char *old, void *to, 
     return same;
 }
 
-/**
- * Give each record of `old` in `from` the name `leaf` in `to`, but not one
- * that the exchange `swap` has renamed already, when that is not 0. Each
- * record moves to its new directory's list with its parent and leaf in one
- * hold of `names_lock`. The new parent's hold is taken before it and the
- * previous parent's put, which may sleep, comes after it.
- */
-static void names_move(struct vfs_mount *mnt, void *from, const char *old, void *to,
-                       const char *leaf, uint32_t swap)
+/** Take the records of the entry `leaf` in `dir` off their list, into a
+ * chain by `next` that is returned. Under `names_lock`, which the caller
+ * keeps until `names_give` has put them back on a list. */
+static struct vfs_name *names_take(struct vfs_mount *mnt, void *dir, const char *leaf)
+{
+    struct vfs_name *name, *next, *taken = NULL;
+
+    for (name = name_find(NULL, mnt, dir, leaf); name; name = next) {
+        next = name_find(name, mnt, dir, leaf);
+        name_list_remove(name);
+        name->next = taken;
+        taken = name;
+    }
+    return taken;
+}
+
+/** Give each record of the chain `name` the name `leaf` in `dir`, with a
+ * hold on `dir`, which every type takes without sleeping, and put it on
+ * that directory's list. The number of them, each of which leaves the
+ * caller a hold on its previous directory to put. Under `names_lock`. */
+static uint32_t names_give(struct vfs_name *name, void *dir, const char *leaf)
+{
+    size_t len = 0;
+    uint32_t count = 0;
+    struct vfs_name *next;
+
+    while (len < sizeof(name->leaf) - 1 && leaf[len]) {
+        len++;
+    }
+    for (; name; name = next, count++) {
+        next = name->next;
+        name->parent.node = dir;
+        vfs_ref_hold(&name->parent);
+        k_memcpy(name->leaf, leaf, len);
+        name->leaf[len] = '\0';
+        name_list_add(name);
+    }
+    return count;
+}
+
+/** Put `count` holds on the directory `dir`, for the records that left it. */
+static void names_left(struct vfs_mount *mnt, void *dir, uint32_t count)
 {
     struct vfs_ref parent;
-    struct vfs_name *name;
-    uint32_t flags;
 
-    do {
+    for (; count; count--) {
         parent.mnt = mnt;
-        parent.node = to;
-        vfs_ref_hold(&parent);
-        flags = spin_lock_irqsave(&names_lock);
-        name = name_find(NULL, mnt, from, old);
-        while (name && swap && name->swap == swap) {
-            name = name_find(name, mnt, from, old);
-        }
-        if (name) {
-            parent = name->parent;
-            name_list_remove(name);
-            name->parent.node = to;
-            name->swap = swap;
-            k_strncpy(name->leaf, leaf, sizeof(name->leaf));
-            name->leaf[sizeof(name->leaf) - 1] = '\0';
-            name_list_add(name);
-        }
-        spin_unlock_irqrestore(&names_lock, flags);
+        parent.node = dir;
         vfs_ref_put(&parent);
-    } while (name);
+    }
 }
 
 void vfs_name_rename(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf)
 {
+    struct vfs_name *name = NULL;
+    uint32_t flags, moved;
+
     if (from == to && same_leaf(old, leaf)) {
         return;
     }
-    vfs_name_unlink(mnt, to, leaf);
-    names_move(mnt, from, old, to, leaf, 0);
+    flags = spin_lock_irqsave(&names_lock);
+    while ((name = name_find(name, mnt, to, leaf)) != NULL) {
+        name->deleted = 1;
+    }
+    moved = names_give(names_take(mnt, from, old), to, leaf);
+    spin_unlock_irqrestore(&names_lock, flags);
+    names_left(mnt, from, moved);
 }
 
 void vfs_name_exchange(struct vfs_mount *mnt, void *from, const char *old, void *to,
                        const char *leaf)
 {
-    uint32_t swap, flags = spin_lock_irqsave(&names_lock);
+    struct vfs_name *first, *second;
+    uint32_t flags = spin_lock_irqsave(&names_lock), out, back;
 
-    if (++name_swaps == 0) {
-        name_swaps = 1; /* 0 stands for no exchange */
-    }
-    swap = name_swaps;
+    first = names_take(mnt, from, old);
+    second = names_take(mnt, to, leaf);
+    out = names_give(first, to, leaf);
+    back = names_give(second, from, old);
     spin_unlock_irqrestore(&names_lock, flags);
-    names_move(mnt, from, old, to, leaf, swap);
-    names_move(mnt, to, leaf, from, old, swap);
+    names_left(mnt, from, out);
+    names_left(mnt, to, back);
 }
 
 void vfs_name_repoint(struct vfs_mount *mnt, const void *from, void *to)

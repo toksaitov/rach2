@@ -23,11 +23,14 @@
  * type without `hold` and `put` gets no record. Others keep a record in each
  * of more directories than the kernel has lists, and check that a rename, a
  * replacement, an exchange, an unlink and a moved node change the records
- * of their own entries and no other. The parent's holds and its
- * mount's references are counted by models of the VFS's calls. Every
- * change of names stands for another thread's (`walkseq_host_other`),
- * since fs/walkseq.c hides a thread's own changes from its own walks. The
- * test returns the number of failed checks.
+ * of their own entries and no other; that an exchange keeps the two entries
+ * apart when their directories share a list; and that every record of an
+ * entry open many times moves, with one hold for each on its new directory
+ * and none left on the old. The parents' holds and the mount's references
+ * are counted by models of the VFS's calls. Every change of names stands for
+ * another thread's (`walkseq_host_other`), since fs/walkseq.c hides a
+ * thread's own changes from its own walks. The test returns the number of
+ * failed checks.
  */
 #include "fs/name.h"
 #include "fs/vfs.h"
@@ -52,16 +55,31 @@ static int fails;
  * the records keep, by the models below. */
 static int holds, opens;
 
+/* The directories of `list_rows`, more than name.c has lists, so that some
+ * share one, and the holds on each. */
+#define DIRS 3000
+static char dirs[DIRS][16];
+static int dir_holds[DIRS];
+
+/** Count `delta` more holds, of `node` too when it is one of `dirs`. */
+static void count_hold(const void *node, int delta)
+{
+    size_t at = (size_t)((const char *)node - dirs[0]);
+
+    holds += delta;
+    if ((const char *)node >= dirs[0] && at < sizeof(dirs)) {
+        dir_holds[at / sizeof(dirs[0])] += delta;
+    }
+}
+
 void vfs_ref_hold(const struct vfs_ref *r)
 {
-    (void)r;
-    holds++;
+    count_hold(r->node, 1);
 }
 
 void vfs_ref_put(struct vfs_ref *r)
 {
-    (void)r;
-    holds--;
+    count_hold(r->node, -1);
 }
 
 void vfs_desc_open(struct vfs_mount *mnt)
@@ -75,9 +93,8 @@ void vfs_desc_open(struct vfs_mount *mnt)
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {
     (void)mnt;
-    (void)node;
     (void)handle;
-    holds--;
+    count_hold(node, -1);
     opens--;
 }
 
@@ -189,10 +206,6 @@ static void rename_walk(void)
     CHECK(holds == 0 && opens == 0);
 }
 
-/* The directories of `list_rows`, more than name.c has lists, so that some
- * share one. */
-#define DIRS 3000
-static char dirs[DIRS][16];
 static struct vfs_name *kept[DIRS];
 
 /** Whether the record's directory is `dir`, by the hold that asks. */
@@ -272,6 +285,70 @@ static void list_rows(void)
     CHECK(holds == 0 && opens == 0);
 }
 
+/** How many directories do not have as many holds as `want` says, or one
+ * each for NULL. */
+static int holds_wrong(const int *want)
+{
+    int i, n = 0;
+
+    for (i = 0; i < DIRS; i++) {
+        n += dir_holds[i] != (want ? want[i] : 1);
+    }
+    return n;
+}
+
+/** Exchanges of one directory's entry with that of every other, some of
+ * which are on its list, and changes of an entry with many records: each
+ * record is where its entry went, and each directory has a hold for each
+ * record in it and no other. */
+static void many_rows(void)
+{
+    static int want[DIRS];
+    struct vfs_ref parent;
+    int i, lost = 0;
+
+    /* The node that `list_rows` moved took its holds along. */
+    k_memset(dir_holds, 0, sizeof(dir_holds));
+    parent.mnt = &held_mnt;
+    for (i = 0; i < DIRS; i++) {
+        parent.node = dirs[i];
+        CHECK(vfs_name_capture(&parent, "f", &kept[i]) == 0 && kept[i]);
+    }
+    /* Each exchange puts the entry of the directory before it in the next. */
+    for (i = 1; i < DIRS; i++) {
+        vfs_name_exchange(&held_mnt, dirs[0], "f", dirs[i], "f");
+        lost += !in_dir(kept[i - 1], dirs[i]) || !in_dir(kept[i], dirs[0]);
+    }
+    for (i = 0; i < DIRS; i++) {
+        lost += !in_dir(kept[i], dirs[(i + 1) % DIRS]) || vfs_name_deleted(kept[i]);
+    }
+    CHECK(lost == 0 && holds_wrong(NULL) == 0);
+    for (i = 0; i < DIRS; i++) {
+        vfs_name_put(kept[i]);
+    }
+    CHECK(holds == 0 && opens == 0);
+
+    parent.node = dirs[1];
+    for (i = 0; i < DIRS; i++) {
+        CHECK(vfs_name_capture(&parent, i % 2 ? "f" : "g", &kept[i]) == 0 && kept[i]);
+    }
+    vfs_name_exchange(&held_mnt, dirs[1], "f", dirs[1], "g");
+    want[1] = DIRS;
+    CHECK(holds_wrong(want) == 0);
+    vfs_name_rename(&held_mnt, dirs[1], "g", dirs[2], "h");
+    want[1] = want[2] = DIRS / 2;
+    CHECK(holds_wrong(want) == 0);
+    vfs_name_rename(&held_mnt, dirs[2], "h", dirs[1], "f");
+    want[1] = DIRS;
+    want[2] = 0;
+    CHECK(holds_wrong(want) == 0);
+    for (i = lost = 0; i < DIRS; i++) {
+        lost += !in_dir(kept[i], dirs[1]) || vfs_name_deleted(kept[i]) != !(i % 2);
+        vfs_name_put(kept[i]);
+    }
+    CHECK(lost == 0 && holds == 0 && opens == 0);
+}
+
 /** Run the rows, or just the sleeping walk for --rename-walk-only. */
 int main(int argc, char **argv)
 {
@@ -293,6 +370,7 @@ int main(int argc, char **argv)
         return fails;
     }
     list_rows();
+    many_rows();
     parent.mnt = &held_mnt;
     parent.node = &dir_node;
 
