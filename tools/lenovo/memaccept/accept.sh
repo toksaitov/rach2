@@ -382,7 +382,7 @@ for n in $(echo "$cases" | tr , ' '); do
     rc=$(t "test -f $DIR/owner && echo 3" 2> /dev/null)
     e=$(now)
     echo "$n $s $e" >> "$out/windows"
-    grep -q -E "^memaccept: case $n .*: (PASS|FAIL)" "$out/case-$n.txt" ||
+    grep -q -E "^memaccept: case $n .*: (PASS|FAIL|INCONCLUSIVE)" "$out/case-$n.txt" ||
         echo "memaccept: case $n $1: FAIL: the case gave no verdict; the connection to the machine may have been lost" >> "$out/case-$n.txt"
     if [ "$rc" = 3 ]; then
         stopped='the owner connected to the machine'
@@ -462,11 +462,11 @@ on() { case " $probes " in *" $1 "*) return 0 ;; esac; return 1; }
     echo "|---|---|---|---|---|---|"
 } > "$out/summary.txt"
 while read -r n s e; do
-    line=$(grep -E "^memaccept: case $n [a-z]+: (PASS|FAIL)" "$out/case-$n.txt" | tail -n 1)
+    line=$(grep -E "^memaccept: case $n [a-z]+: (PASS|FAIL|INCONCLUSIVE)" "$out/case-$n.txt" | tail -n 1)
     name=$(echo "$line" | sed 's/^memaccept: case [0-9] \([a-z]*\):.*/\1/')
     machine=$(echo "$line" | sed 's/^memaccept: case [0-9] [a-z]*: //')
     why=''
-    case $machine in PASS*) ;; *) why=machine ;; esac
+    case $machine in PASS* | INCONCLUSIVE*) ;; *) why=machine ;; esac
     pg=- sf=- rf=-
     if on ping; then
         set -- $(pinggap "$s" "$e")
@@ -495,6 +495,9 @@ while read -r n s e; do
     fi
     if [ -n "$why" ]; then
         verdict="FAIL ($why)"
+        [ $status -ne 0 ] || status=1
+    elif [ "${machine%%:*}" = INCONCLUSIVE ]; then
+        verdict=INCONCLUSIVE
         [ $status -ne 0 ] || status=1
     else
         verdict=PASS

@@ -769,6 +769,118 @@ static void load_tick(const struct board *b, int tick)
         kib("/proc/meminfo", "SwapFree"));
 }
 
+/* The counts used to observe a stall independently of its killer. */
+struct stall_counts {
+    unsigned long long full, read, sent, back, reclaimed;
+    double avg;
+};
+
+/** Read memory's full pressure and the kernel's reclaim and swap counts.
+ * Return zero if either file could not be read. */
+static int stall_counts(struct stall_counts *c)
+{
+    char line[256], name[64];
+    unsigned long long n, out = 0, zout = 0, wb = 0;
+    FILE *fp = fopen("/proc/pressure/memory", "r");
+    int found = 0;
+
+    memset(c, 0, sizeof(*c));
+    if (!fp) {
+        return 0;
+    }
+    while (fgets(line, sizeof(line), fp)) {
+        if (sscanf(line, "full avg10=%lf %*s %*s total=%llu", &c->avg, &c->full) == 2) {
+            found = 1;
+        }
+    }
+    fclose(fp);
+    fp = fopen("/proc/vmstat", "r");
+    if (!fp) {
+        return 0;
+    }
+    while (fgets(line, sizeof(line), fp)) {
+        if (sscanf(line, "%63s %llu", name, &n) != 2) {
+            continue;
+        }
+        if (!strcmp(name, "workingset_activate_anon") ||
+            !strcmp(name, "workingset_activate_file")) {
+            c->read += n;
+        } else if (!strcmp(name, "pswpin") || !strcmp(name, "zswpin")) {
+            c->back += n;
+        } else if (!strcmp(name, "pswpout")) {
+            out = n;
+        } else if (!strcmp(name, "zswpout")) {
+            zout = n;
+        } else if (!strcmp(name, "zswpwb")) {
+            wb = n;
+        } else if (!strcmp(name, "pgsteal_kswapd") || !strcmp(name, "pgsteal_direct")) {
+            c->reclaimed += n;
+        }
+    }
+    fclose(fp);
+    c->sent = out + zout >= wb ? out + zout - wb : 0;
+    return found;
+}
+
+/** End an unbounded stall load on evidence of a sustained stall or a
+ * completed touch budget. The weighted PSI full total is a conservative
+ * measure of the rule's unweighted pressure. Count only intervals with
+ * pressure at least 50%, reclaimed and reactivated pages, and no streaming
+ * progress by the swap ratio in stall_progress. Require twice the rule's
+ * 20 s in counted full pressure, to allow it to act. A touch budget of four
+ * times the working set lets even the slower disk bring in the files and
+ * revisit the pages repeatedly; it is no evidence of a stall by itself. */
+static int stall_done(const struct board *b, unsigned long long budget)
+{
+    static struct stall_counts prev;
+    static unsigned long long full, read, peak;
+    static int valid;
+    struct stall_counts now;
+    unsigned long long touches = 0, sent, back;
+    unsigned long pages = kib("/proc/meminfo", "MemTotal") / (PAGE / 1024u);
+    unsigned i;
+
+    for (i = 0; i < load_workers; i++) {
+        touches += b->touches[i];
+    }
+    if (stall_counts(&now)) {
+        sent = now.sent > prev.sent ? now.sent - prev.sent : 0;
+        back = now.back - prev.back;
+        if (valid && now.avg >= 50.0 && now.read > prev.read && now.reclaimed > prev.reclaimed &&
+            !(sent >= pages / 2560u && sent >= 16u * back)) {
+            full += now.full - prev.full;
+            read += now.read - prev.read;
+        } else {
+            full = 0;
+            read = 0;
+        }
+        prev = now;
+        valid = 1;
+        if (full > peak) {
+            peak = full;
+        }
+        say("load: stall counts: touches %llu/%llu, full %.2f%%, sustained %llu us, "
+            "reactivated %llu pages",
+            touches, budget, now.avg, full, read);
+        if (full >= 40000000u && read >= pages / 128u) {
+            say("load: stall stop: sustained pressure, %llu us full, %llu pages reactivated", full,
+                read);
+            return 1;
+        }
+    } else {
+        valid = 0;
+        full = 0;
+        read = 0;
+    }
+    if (touches >= budget) {
+        say("load: stall stop: touch budget, %llu/%llu touches, longest observed full "
+            "pressure %llu us",
+            touches, budget, peak);
+        return 1;
+    }
+    return 0;
+}
+
 /** Kill the workers still alive, reap every one and remove their files. */
 static void load_end(void)
 {
@@ -786,20 +898,58 @@ static void load_end(void)
     }
 }
 
+/** Observe touches until the load's stopping condition is reached. */
+static void load_run(struct board *b, unsigned long mib, unsigned long hot, int seconds, int first)
+{
+    int until, tick;
+    unsigned i;
+
+    until = load_dead ? 0 : hot && seconds ? seconds : -1;
+    for (tick = 1; (until < 0 || tick <= until) && !stop; tick++) {
+        sleep(1);
+        reap(tick);
+        if (first && load_dead && (until < 0 || tick + 2 < until)) {
+            until = tick + 2;
+        }
+        load_tick(b, tick);
+        if (!hot) {
+            unsigned done = 0;
+
+            for (i = 0; i < load_workers; i++) {
+                done += b->touches[i] >= mib * (MIB / PAGE);
+            }
+            if (done == load_workers || load_dead) {
+                say("load: stream: %u of %u workers finished writing", done, load_workers);
+                break;
+            }
+        }
+        if (!seconds && !load_dead && stall_done(b, 4ull * mib * load_workers * (MIB / PAGE))) {
+            reap(tick);
+            if (!load_dead) {
+                break;
+            }
+            until = tick + 2;
+        }
+    }
+}
+
 /* load DIR TOTAL FILE HOT WORKERS ADJ SECONDS FIRST: WORKERS workers at ADJ
  * take TOTAL MiB in all, FILE percent of it as a file of each one's own in
  * DIR, DIR/load-N, and the rest anonymous, and touch random pages of the
  * last HOT percent of each, or with HOT 0 and FILE 0 write each page once
  * over SECONDS (`streamer`); the touches start once all are filled, and run
- * SECONDS or, with FIRST 1, until 2 s after the first death. A line each
- * second gives each worker's touches in that second, with MemAvailable and
+ * SECONDS for random touches or until all streaming workers finish writing,
+ * or, with FIRST 1, until 2 s after the first death. SECONDS 0
+ * with FIRST 1 and HOT 100 uses the stall counts and touch budget instead.
+ * A line each second gives each worker's touches in that second, with
+ * MemAvailable and
  * SwapFree; a death gives a line of its own; the last line is the result,
  * with the fewest touches a living worker made in any 5 s. The files are
  * removed at the end. */
 static int cmd_load(int argc, char **argv)
 {
     unsigned long total, hot, mib, file;
-    int seconds, first, tick, until;
+    int seconds, first;
     struct board *b;
     unsigned i;
 
@@ -814,7 +964,8 @@ static int cmd_load(int argc, char **argv)
     first = atoi(argv[9]);
     load_seconds = seconds;
     if (load_workers < 1 || load_workers > MOST_WORKER || hot > 100 || file > 100 ||
-        (!hot && file) || seconds < 1 || total < load_workers) {
+        (!hot && file) || seconds < 0 || (!seconds && (hot != 100 || !first)) ||
+        total < load_workers) {
         return 2;
     }
     mib = total / load_workers;
@@ -845,19 +996,11 @@ static int cmd_load(int argc, char **argv)
         kib("/proc/meminfo", "SwapFree"));
     kmsg("memaccept: load: touching");
     b->go = 1;
-    until = load_dead ? 0 : seconds;
-    for (tick = 1; tick <= until && !stop; tick++) {
-        sleep(1);
-        reap(tick);
-        if (first && load_dead && tick + 2 < until) {
-            until = tick + 2;
-        }
-        load_tick(b, tick);
-    }
+    load_run(b, mib, hot, seconds, first);
     load_end();
     say("load: result: deaths %u, least touches of a living worker in 5 s %lu", load_dead,
         load_least == (unsigned long)-1 ? 0ul : load_least);
-    return 0;
+    return stop ? 1 : 0;
 }
 
 /* The page checker's memory: each kind's pages and their place. */

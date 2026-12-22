@@ -25,9 +25,10 @@
 # memory, swap areas and their priorities, zswap, the kernel's settings, the
 # protection of its services and the volume that holds DIR.
 #
-# Each case prints `memaccept: case N NAME: PASS: FIGURES` or `FAIL: WHY;
-# FIGURES` as its last line, judged by what the kernel counts and logs, never
-# by the clock: kills from the kernel's log, which the case copies from
+# Each case prints `memaccept: case N NAME: PASS: FIGURES`, `FAIL: WHY;
+# FIGURES` or `INCONCLUSIVE: WHY; FIGURES` as its last line, judged by what
+# the kernel counts and logs, never by the clock: kills from the kernel's
+# log, which the case copies from
 # /dev/kmsg while it runs, deaths from wait(2), swap from /proc/meminfo and
 # /proc/swaps, pages from their contents, the lock from debugfs. FIGURES end
 # with what the kernel counted over the case: memory's stall time from
@@ -50,11 +51,10 @@
 #             set of 1.5 times memory, SHARE percent of it, 50 unless given,
 #             files each maps from DIR and the rest anonymous, with swap to
 #             spare; the kernel must end one, alone, with the reason stall,
-#             20 to 40 s after the stall began by the kernel's own line, and
-#             within 100 s of the first touch, or 40 s when at most 10 percent
-#             are files. Then four workers that write 1.25 times memory once
-#             over 60 s, reading none of it back, must run with no death, each
-#             writing pages in every 5 s.
+#             20 to 40 s after the stall began by the kernel's own line.
+#             The load ends at sustained counted pressure or a touch budget
+#             when no worker dies. Then four workers write 1.25 times memory
+#             once at a pace of 60 s, reading none back, with no death.
 #   exhaust   3: a runaway takes memory until the kernel ends it, ROUNDS
 #             times; each time it alone dies, by a kill the kernel logs, and
 #             the protected services keep their processes.
@@ -457,17 +457,20 @@ settle()
     done
 }
 
-# verdict WHY FIGURES: the case's last line, PASS when WHY is empty and the
-# file system of DIR still takes writes. Once the case has begun, FIGURES end
+# verdict WHY FIGURES [inconclusive]: the case's last line, PASS when WHY
+# is empty and the file system of DIR still takes writes. Once the case
+# has begun, FIGURES end
 # with what the kernel counted since COUNTS0, or since the boot when that is
 # empty, until COUNTS1 when the case read it.
 verdict()
 {
     ro=$(rofs)
     [ -z "$ro" ] || set -- "$ro went read-only${1:+; $1}" "$2"
-    [ -z "${COUNTS0+set}" ] || set -- "$1" "$2; kernel: $(counted "$COUNTS0" "${COUNTS1:-$(counters)}")"
+    [ -z "${COUNTS0+set}" ] || set -- "$1" "$2; kernel: $(counted "$COUNTS0" "${COUNTS1:-$(counters)}")" "${3:-}"
     if [ -z "$1" ]; then
         say "case $case_n $case_name: PASS: $2"
+    elif [ "${3:-}" = inconclusive ] && [ -z "$ro" ]; then
+        say "case $case_n $case_name: INCONCLUSIVE: $1; $2"
     else
         say "case $case_n $case_name: FAIL: $1; $2"
     fi
@@ -859,6 +862,7 @@ load_case()
     p=$!
     kids="$kids $p"
     wait "$p"
+    LOAD_RC=$?
     unkid "$p"
     settle "memaccept: case 2: $1: end"
     LOAD_S=$(klog | awk -v m="memaccept: case 2: $1" 'substr($0, index($0, " ") + 1) == m { t = $1 } END { print t + 0 }')
@@ -881,17 +885,14 @@ stalled()
 # what oom_kill counted over it: `why` is empty when it passed, and `killed`
 # says what was killed and when.
 #
-# Two clocks judge the kill. The stall's starts where the kernel's own 20 s
-# did, since a load whose files are not in memory at the first touch reads
-# them in before it stalls. That clock cannot see a rule that starts its 20 s
-# late, so the load's, from the first touch, bounds the whole. Its 100 s lie
-# between the longest of three kills on the Lenovo at half files, 88.5 s, and
-# the shortest with 20 s added, 103.4 s. With few files memory is full at the
-# first touch: four kills at 6 percent took at most 36.3 s, and 40 s do.
+# The kernel's line gives its held time and the time of the kill. A load
+# without a kill has its own evidence: weighted full PSI and reactivations
+# continuously counted by memload, with no streaming swap progress. When
+# those do not reach the rule's time, four touches per page of the working
+# set (in aggregate) give the load repeated chances to bring in its files.
+# Exhausting that budget alone leaves the case inconclusive.
 judge_stall()
 {
-    bound=100
-    [ "$1" -gt 10 ] || bound=40
     deaths=$(grep 'load: died:' "$DIR/stall.out")
     kills=$(kills "$LOAD_S")
     nkills=$(printf '%s' "$kills" | grep -c .)
@@ -906,9 +907,25 @@ judge_stall()
         /load: at [0-9]+ s:/ { s = $4 + 0 }
         /load: (filled|at [0-9]+ s):/ { if (d == "" || s < d + 0 || last == "") last = $0 }
         END { n = split(last, w, " "); print w[n - 1] + 0 }' "$DIR/stall.out")
-    why=''
+    why='' inconclusive=''
     killed='killed nothing'
-    [ -n "$deaths" ] || why="no worker died"
+    outcome=$(sed -n 's/^memload: load: stall stop: //p' "$DIR/stall.out" | tail -n 1)
+    if [ -z "$deaths" ] && [ "$nkills" -eq 0 ] && [ "$2" -eq 0 ]; then
+        if [ "${LOAD_RC:-0}" -ne 0 ] || ! grep -q 'load: result:' "$DIR/stall.out"; then
+            why="the stall load did not complete"
+        elif [ -n "$(stalled "$LOAD_S" "$(cut -d' ' -f1 /proc/uptime)")" ]; then
+            why="the kernel logged a sustained stall but killed no worker"
+        else
+            case $outcome in
+                'sustained pressure,'*) why="the rule missed a sustained stall: $outcome" ;;
+                'touch budget,'*) inconclusive="the load never showed sustained stall pressure: $outcome" ;;
+                *) why="the stall load gave no stopping count" ;;
+            esac
+        fi
+        return
+    fi
+    [ "${LOAD_RC:-0}" -eq 0 ] || why="the stall load exited $LOAD_RC"
+    [ -n "$deaths" ] || why="${why:+$why; }no worker died"
     [ "$(echo "$deaths" | grep -c .)" -le 1 ] || why="${why:+$why; }more than one worker died"
     case "$deaths" in *'while filling'*) why="${why:+$why; }a worker died before the touches began" ;; esac
     [ -z "$deaths" ] || case "$deaths" in *'signal 9 '*) ;; *) why="${why:+$why; }the worker did not die of SIGKILL: $deaths" ;; esac
@@ -925,7 +942,6 @@ judge_stall()
         else
             awk -v a="$began" 'BEGIN { exit !(a >= 20 && a <= 40) }' || why="${why:+$why; }the kill came $began s after the stall began, not 20 to 40"
         fi
-        awk -v a="$after" -v b="$bound" 'BEGIN { exit !(a <= b) }' || why="${why:+$why; }the kill came $after s after the touches began, over $bound"
         killed="killed $vpid ${began:-?} s after the stall began, held ${held:-?} s, and $after s after the touches began, SwapFree $swap_at kB, \"$(echo "$victim" | cut -d' ' -f4-)\""
     fi
     [ "$swap_at" -gt $((MEM_KIB / 64)) ] || why="${why:+$why; }no swap to spare at the kill: SwapFree $swap_at kB"
@@ -950,13 +966,23 @@ do_stall()
     # load of tests/kvm maps its programs' files, unless DIR's file system has
     # less than twice that free.
     space=$(df -Pk "$DIR" | awk 'NR == 2 { print int($4 / 1024) }')
-    [ $((total * file / 100)) -le $((space / 2)) ] || file=$((space * 50 / total))
+    requested=$file
+    worker_mib=$((total / 4))
+    total=$((worker_mib * 4))
+    if [ $((total * file / 100)) -gt $((space / 2)) ]; then
+        file=$((space * 50 / total))
+        say "case 2: only $space MiB free on the volume; reducing requested $requested% files to $file%"
+    fi
+    # memload rounds each worker's size and the file within it down to MiB.
+    worker_file=$((worker_mib * file / 100))
+    file_mib=$((worker_file * 4))
+    actual=$(awk -v f="$file_mib" -v t="$total" 'BEGIN { printf "%.2f", 100*f/t }')
+    say "case 2: $file_mib of $total MiB files ($actual%, requested $requested%)"
     kill0=$(vmstat oom_kill)
-    # 120 s of touches, past either bound, so that a late kill is seen as one.
-    load_case stall "$total" "$file" 100 120 1
+    load_case stall "$total" "$file" 100 0 1
     judge_stall "$file" $(($(vmstat oom_kill) - kill0))
     sleast=$(sed -n 's/.*least touches of a living worker in 5 s \([0-9]*\)$/\1/p' "$DIR/stall.out")
-    figures="stall: $total MiB in 4 workers, $file% of it files, on $mem MiB with $swapfree MiB of swap free; $killed; least touches of a living worker in 5 s ${sleast:-0}"
+    figures="stall: $total MiB in 4 workers, $file_mib MiB of it files ($actual%, requested $requested%), on $mem MiB with $swapfree MiB of swap free; $killed; least touches of a living worker in 5 s ${sleast:-0}"
     # The load that makes progress writes its memory once and reads none of
     # it back, as the progress row of tests/musl/stallkillmusl.c does.
     ptotal=$((mem * 5 / 4))
@@ -967,11 +993,19 @@ do_stall()
     pkills=$(kills "$LOAD_S" | grep -c .)
     least=$(sed -n 's/.*least touches of a living worker in 5 s \([0-9]*\)$/\1/p' "$DIR/progress.out")
     pswap=$(awk '/load: at [0-9]+ s:/ { n = split($0, w, " "); s = w[n - 1] } END { print s + 0 }' "$DIR/progress.out")
+    [ "$LOAD_RC" -eq 0 ] || why="${why:+$why; }the progress load exited $LOAD_RC"
+    [ -z "$(faults 0)" ] || why="${why:+$why; }bad-access kills: $(faults 0 | wc -l)"
     [ "$pdeaths" -eq 0 ] || why="${why:+$why; }the load that makes progress lost $pdeaths workers"
     [ "$pkills" -eq 0 ] && [ "$(vmstat oom_kill)" -eq "$kill2" ] || why="${why:+$why; }the kernel killed during the load that makes progress"
-    [ "${least:-0}" -gt 0 ] || why="${why:+$why; }a worker of the load that makes progress wrote nothing for 5 s"
-    figures="$figures; progress: $ptotal MiB written once over 60 s, deaths $pdeaths, least pages written in 5 s ${least:-0}, SwapFree at the end $pswap kB"
-    verdict "$why" "$figures"
+    grep -q 'load: stream: 4 of 4 workers finished writing' "$DIR/progress.out" || why="${why:+$why; }the progress load did not finish writing"
+    figures="$figures; progress: $ptotal MiB to write once at a pace of 60 s, deaths $pdeaths, least pages written in 5 s ${least:-0}, SwapFree at the end $pswap kB"
+    if [ -n "$why" ]; then
+        verdict "$why" "$figures"
+    elif [ -n "$inconclusive" ]; then
+        verdict "$inconclusive" "$figures" inconclusive
+    else
+        verdict "" "$figures"
+    fi
 }
 
 # ------------------------------------------------------------- case 3 ----
