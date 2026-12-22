@@ -213,3 +213,106 @@ The file-read loop establishes a gain that larger file folios or wider adaptive 
 The next release's performance work can address the locked stream-socket readiness path and the name cache walks, with connected starts and the LENOVO's network for the comparison. The repeated EAGAIN receives themselves are common to both kernels. The counts do not establish a wrong TCP readiness result or a memory-manager fault as the explanation of the original Firefox result.
 
 The study built and booted the released x86-64 kernel and scratch kernels in QEMU on WSL. It used the same applications in a guest on Linux 6.18.67, including the three connected starts. No suite, review, install or LENOVO step was run.
+
+## Cost of the socket calls
+
+Issue #6839 follows the connected starts. The earlier measurements name Linux 6.18.67, which is also the kernel of this comparison. The x86-64 Rach2 kernel is from later/volume-study at 4e0b3d5a52, whose poll, receive, syscall entry and big-lock code agree with 5abdd7f231. Both guests ran in turn on WSL under KVM, with four processors, 8 GiB, virtio devices, the normal QEMU user network and fresh overlays of one 12 GiB disk. The disk held a cached NixOS desktop generation with Firefox 162.0. No other guest of this study ran alongside them. The measured runs were from 02:58 to 03:08 UTC+6 on December 23. Host load was not recorded for these rows.
+
+[The measurement program](start-faults/socket-calls.c) is one static x86-64 executable on both machines (GCC, -O2). A TCP listener on 127.0.0.1 accepts a connection and keeps the peer open without sending data. The measured thread runs 500000 iterations of poll for POLLOUT (one descriptor, 1 ms timeout), recvfrom with MSG_DONTWAIT and a one-byte buffer, or the two calls in that order. Every poll must report POLLOUT alone and every receive must return EAGAIN. The second set runs alongside three threads that repeatedly call getsockname on independent IPv4 sockets and getpid. This load contends for the Rach2 big lock with no network data or shared socket state. The measured thread's monotonic time and RUSAGE_THREAD system CPU time are divided by the number of iterations, so a pair costs two calls. Rach2's stock kernel ran with `rach2.cycleaccount` for its existing bkl/calls counters. Its system CPU time has the granularity of its accounting ticks.
+
+| Other threads | Iteration | Rach2 elapsed, us | Linux elapsed, us | R/L | Rach2 system, us | Linux system, us | R/L |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | poll | 0.306 | 0.609 | 0.50 | 0.240 | 0.440 | 0.55 |
+| 0 | recvfrom | 0.134 | 0.405 | 0.33 | 0.112 | 0.219 | 0.51 |
+| 0 | pair | 0.440 | 0.991 | 0.44 | 0.376 | 0.612 | 0.61 |
+| 3 | poll | 0.926 | 0.605 | 1.53 | 0.848 | 0.432 | 1.96 |
+| 3 | recvfrom | 0.699 | 0.442 | 1.58 | 0.648 | 0.267 | 2.42 |
+| 3 | pair | 1.634 | 1.049 | 1.56 | 1.512 | 0.697 | 2.17 |
+
+The same calls cost less on Rach2 in the single-threaded measurements. With competing calls, the system CPU cost of the pair rises fourfold on Rach2, and by 14% on Linux. The existing big-lock counts identify much of the increase. Each call took the big lock once. The following are the totals of 500000 iterations in the same stock-kernel run, divided by the syscall counts. The wall column excludes the portion of the architectural entry and return outside `syscall_run`; a hold includes the body of the call that ran under the lock, and a wait precedes its hold. A pair's two lines come from the same measurement.
+
+| Other threads | Loop | Call | Wall, us | Held, us | Wait, us |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 0 | poll | poll | 0.258 | 0.035 | 0.003 |
+| 0 | recvfrom | recvfrom | 0.089 | 0.058 | 0.001 |
+| 0 | pair | poll | 0.254 | 0.035 | 0.004 |
+| 0 | pair | recvfrom | 0.093 | 0.058 | 0.001 |
+| 3 | poll | poll | 0.857 | 0.089 | 0.475 |
+| 3 | recvfrom | recvfrom | 0.617 | 0.118 | 0.417 |
+| 3 | pair | poll | 0.892 | 0.090 | 0.511 |
+| 3 | pair | recvfrom | 0.591 | 0.114 | 0.408 |
+
+In the paired loop with three other threads, 0.919 us per pair was spent waiting for the big lock, 61% of its measured 1.512 us of system CPU. This wait alone exceeds the difference of 0.815 us between the system CPU cost of the pair on this Rach2 run and Linux's. Linux's measured pair time shows little increase under the same independent calls. The increase in the measured Rach2 hold time includes the cost of transferring the lock and other shared cache lines between processors.
+
+The second scratch build adds cycle intervals to `smp_calls_show` in `proc/smp.c`, reset with bkl/calls and scoped to the measured thread. It records the descriptor lookup (`fd_get`), the lock's take, the locked readiness operation and release (`poll_fd`), the allocation of `poll_wait`'s two arrays and its teardown, and the body of `sys_poll`. For recvfrom it records each of the two descriptor lookups (`socket_call`, `do_recvfrom`), the lock take, the legacy socket call and release, the nested stream read (including its receive lock), and the whole `sys_recvfrom` body. Each region has its own count and accumulated cycles, converted to microseconds at readout. The table uses the paired measurements, in nanoseconds per call, with one descriptor question per poll. The entry/return column subtracts the whole syscall body from the existing `wall_us` total. It includes the dispatcher's work before and after the handler, within the measured entry. The lock take includes the wait, whose separate value is from the existing big-lock counters. The receive body's descriptor lookup is subtracted from its socket-work column. The final column is the unassigned portion of the measured syscall body, including instrumentation, poll's descriptor array allocation and user copies, deadline handling and scan loop.
+
+| Other threads | Call | Wall | Entry/return | Descriptor | Lock take | Of which wait | Socket body | Lock release | Poll table setup | Poll table end | Other body |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | poll | 407 | 29 | 7 | 45 | 6 | 7 | 16 | 31 | 22 | 250 |
+| 0 | recvfrom | 250 | 29 | 14 | 47 | 2 | 71 | 17 | 0 | 0 | 73 |
+| 3 | poll | 909 | 56 | 11 | 435 | 339 | 7 | 38 | 33 | 25 | 304 |
+| 3 | recvfrom | 802 | 63 | 21 | 512 | 416 | 74 | 52 | 0 | 0 | 80 |
+
+The nested stream read took 24 ns per call in each paired row of this scratch run. The added measurements themselves cost time. Without competing threads, the instrumented pair's 0.657 us of measured wall time exceeds the stock run's 0.347 us. With competing threads, wait times differ between runs, since adding time inside the lock changes the contention. The table identifies where time goes and gives the size of the components under instrumentation. The stock-kernel numbers above give the comparison of costs without these probes. In the contended scratch run most of the additional time is again at the lock take, while the readiness computation, stream read and poll table allocation and teardown change little.
+
+### Connected Firefox profile
+
+The scratch kernel also ran a connected Firefox start on the same four-processor QEMU setup, with the test account on the desktop. For this disk the generation was built with Python and wlrctl for the monitor. Firefox 162.0 ran in a fresh profile in one user service with `ExitType=cgroup`. The monitor checked the window with wlrctl and summed each process's last stat sample; the scratch counters and the whole-kernel tick profile were filtered to that service's cgroup. The default route was present. The first window titled Startup study appeared after 2.709 s and the measurement ended at 5.741 s. The last per-process samples sum to 3.13 s of user CPU and 3.30 s of system CPU, with the same limitations as the earlier process samples.
+
+The first run made 131159 polls and 91785 receives. The polls asked 598976 descriptor questions and took the big lock 336710 times. The 91769 receive lock takes were almost one per receive. The table gives the measured interval totals in milliseconds across the service's threads. The descriptor questions include all descriptor kinds and the socket work includes the dispatch of non-socket descriptors. The stages are accumulations of elapsed intervals, including interrupt and scheduling effects where those occur, and are not independent CPU samples.
+
+| Stage | Poll, ms | recvfrom, ms |
+| --- | ---: | ---: |
+| Descriptor lookups | 9.904 | 2.859 |
+| Lock decision and take | 98.571 | 54.392 |
+| Of which big-lock wait | 69.993 | 44.350 |
+| Readiness question or receive body | 10.171 | 33.587 |
+| Lock release | 9.635 | 2.171 |
+| Poll table allocation | 7.142 | 0 |
+| Poll table end | 10.129 | 0 |
+| Dispatcher before and after handler | 14.639 | 7.113 |
+
+Poll's full call wall total was 45.084 s across concurrent threads, dominated by sleeping waits. The full recvfrom wall total was 0.110 s. Neither is a system CPU measurement. The lock waits together took 0.114 s, as timed at the lock itself. The nested stream-read counter recorded 27.309 ms in 91757 stream reads, including those reached via the other read call forms.
+
+The tick profile gives the approximate running kernel cost of each call and the rest of the work. It samples every 4 ms of kernel execution with interrupts enabled, including exceptions, and misses intervals with interrupts off, including the big-lock spin. There were 906 samples and none lost. The measured poll and recvfrom shares were 81 and 27 samples, or 0.324 and 0.108 s (12% of the combined profile). The rest was:
+
+| Entry | Samples | Estimated time, ms |
+| --- | ---: | ---: |
+| Page faults | 200 | 800 |
+| fsync | 92 | 368 |
+| futex | 77 | 308 |
+| openat | 69 | 276 |
+| rename | 60 | 240 |
+| mmap | 30 | 120 |
+| mprotect | 25 | 100 |
+| write | 24 | 96 |
+| Other system calls | 185 | 740 |
+| Kernel outside a named entry | 36 | 144 |
+
+The profile totals 3.624 s, an estimate from sampling, against the process samples' 3.30 s of system CPU. The 0.432 s assigned to poll and recvfrom and the separately timed waits locate the repeated calls' cost. In this startup the rest is substantial, particularly faults, fsync, futex, openat and rename. The study's controlled pair explains the effect of competing kernel work, while the connected start confirms that many descriptor questions of the browser take the same lock. The tick samples cannot give an exact partition of the application's system CPU into spinning and running intervals.
+
+A further scratch build counts the handler intervals of recvfrom calls returning EAGAIN and the complete `poll_fd` question on an IPv4 stream socket, including its lock and probes. In the second connected start the window appeared in 2.618 s and the measurement ended at 5.665 s. The sampled user and system CPU times were 2.96 and 3.17 s. The results agree in scale with the first start, with the following counts and times:
+
+| Observation | Count | Total interval, ms |
+| --- | ---: | ---: |
+| Poll calls | 116606 | 44215.122 |
+| All descriptor questions measured in the poll scan | 484511 | |
+| IPv4 stream questions in poll_fd | 247458 | 142.762 |
+| Poll big-lock takes | 251683 | 33.278 held, 98.892 waiting |
+| recvfrom calls | 78319 | 105.789 |
+| recvfrom returning EAGAIN | 75793 | 43.637 (handler) |
+| recvfrom big-lock takes | 78306 | 30.151 held, 53.076 waiting |
+
+The EAGAIN receives are 96.8% of all recvfrom calls, and the complete measured IPv4 stream questions average 0.577 us each. Their intervals include the scratch measurements. The second profile had 876 samples, none lost, of which 63 were poll and 32 recvfrom (0.380 s, 10.8%). Most of the other samples were again page faults (192), fsync (103), openat (90), rename (73) and futex (51). The repeated calls are substantial but the measurements give no basis for assigning the whole startup difference to them. The cost of unrelated calls and the number of polls also matter.
+
+### Work for the next release
+
+The measured extra cost under the competing calls is mostly lock waiting. Avoiding that wait safely is a larger change than removing an extra descriptor lookup or an allocation. `socket_poll` reads the live TCP control block, ring positions, shutdown, error, listener queue and connection state. `stream_readv_locked` reads the receive queue and then may consume an error, see the end of input, read or wait. `recv_lock` serializes readers; it does not serialize the TCP input and timer paths. The poll descriptor is held for the syscall by `fd_get` on shared descriptor tables, but that alone does not hold the TCP control block in place. The network's big lock is also the ordering of the producers of the socket's readiness.
+
+* First give stream sockets a readiness record in the socket itself, with its own lock, published by the TCP and socket paths under the network lock. Include send room, readable bytes, FIN, shutdown, connect and error state, the listener queue and the final state, and update it before waking the socket's queue. The record must remain valid for the life of the socket, even when its TCP control block is detached. `socket_poll` can then read it without looking into the TCP control block. Audit the lock order of the queue wake and epoll callbacks: release the readiness lock before invoking them, including on close. Preserve the current queue lifetime through the descriptor and epoll references, the poll file/rescan/sleep sequence and the wake-free path. Start with the IPv4 and IPv6 stream readiness operation, leaving other families on their current path.
+* Use the same record for the nonblocking stream receive that can establish a valid empty result in one observation. The fast answer must check the descriptor, flags and user address conditions that the current call checks before giving EAGAIN, including the open description's nonblocking flag. It must agree with the regular call for zero length, MSG_PEEK, MSG_WAITALL, shutdown, errors and a closed or connecting stream. Anything requiring data, an error's consumption or a wait goes to the existing locked path and checks the state again. Audit read, recv, recvfrom, recvmsg and the syscall ABI variants so that an optimization of recvfrom preserves their shared contract.
+* Prove both with the socket and poll cases on i686 and x86-64 and the lock-checking kernel. Add narrow races for a concurrent descriptor close or replacement and final socket release, input arriving on the scan-to-enqueue boundary, the last send-room byte and an ACK, FIN, reset, shutdown and connect completion with SO_ERROR. Check poll, select and epoll, including edge-triggered and one-shot registrations, with the waiters on different processors. Re-run the controlled three-thread measurement and connected Firefox starts under the same conditions, recording both calls and measured kernel CPU.
+
+This requires synchronized changes across the socket and TCP state producers, the poll dispatch and the receive path, plus the race cases. A flag that merely makes the present readiness operation unlocked, or an empty receive that looks into the live ring without that synchronization, has no such proof. The repair is accordingly planned here for the next release. There is no change to the fix-up kernel.
+
+The comparison and the scratch builds ran only in QEMU on WSL, x86-64. The small program compiled and completed all six rows on both kernels. Two counted connected Firefox starts reached the named window and the later boundary. The setup attempts with an oversized cached closure, a Linux initrd for a different partition layout, cached generations without the required tools or matching development login, and a fresh profile whose directory had not been made supplied no measurement. The system was never installed. There is no kernel repair to link or run on i686 and no suite, review, or LENOVO step was run.
