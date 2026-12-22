@@ -988,23 +988,26 @@ static int share_unlocked(struct mm *mm, struct vm_file *f, uint32_t pgoff, uint
 }
 
 /**
- * Mark the fault whose share of a file page gave `got` for the handler:
- * SIGBUS past EOF (-ENXIO), and out of memory for -ENOMEM or any error while
- * the free count is under the min watermark, since the buffer cache reports
- * its shortage as -EIO, as Linux's filemap_fault answers a failed
- * allocation with VM_FAULT_OOM, so that the handler makes room and the
- * access runs again (`mem_oom_fault`) instead of raising SIGSEGV.
+ * Mark the fault whose share of a file page gave `got` for the handler. Out
+ * of memory for -ENOMEM, and for any error but -ENXIO while the free count
+ * is under the min watermark, since the buffer cache reports its shortage as
+ * -EIO: the handler then makes room and the access runs again
+ * (`mem_oom_fault`), as Linux's filemap_fault answers a failed allocation
+ * with VM_FAULT_OOM. SIGBUS for every other error, a page past EOF (-ENXIO)
+ * and one the file system could not read among them, as filemap_fault
+ * answers both with VM_FAULT_SIGBUS (mm/filemap.c). A `got` of 0 or more
+ * marks nothing.
  */
 static void share_failed(int got)
 {
     if (got >= 0 || !current_proc) {
         return;
     }
-    if (got == -ENXIO) {
-        current_proc->bus_fault = 1;
-    } else if (got == -ENOMEM || frame_free_count() < mem_wmark_min() ||
-               paging_frames_exhausted()) {
+    if (got == -ENOMEM ||
+        (got != -ENXIO && (frame_free_count() < mem_wmark_min() || paging_frames_exhausted()))) {
         table_refused();
+    } else {
+        current_proc->bus_fault = 1;
     }
 }
 
@@ -3663,7 +3666,7 @@ static int fault_key(const isr_params_t *params, uintptr_t addr, int write)
 /**
  * Signal the current process for its user fault `params` at `addr` that no
  * resolution made legal, a `write` or a read: with `bus`, SIGBUS with
- * BUS_ADRERR, for a device region whose object had no page there; with a
+ * BUS_ADRERR, for a page its object or its file could not give; with a
  * `key` of 0 or more, which refused it, SIGSEGV with SEGV_PKUERR and the key
  * in `si_pkey`; else SIGSEGV, SEGV_ACCERR when `mapped`, a region that is no
  * guard holding the address, and SEGV_MAPERR when none does or a guard does,
@@ -3871,7 +3874,8 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
  * A user fault in a device region whose object has no page there now
  * (`device_fault`) is SIGBUS with BUS_ADRERR and the address, forced as
  * the SIGSEGV below is, as Linux answers a driver's VM_FAULT_SIGBUS; so is
- * one of a private file mapping whose page could not be read (`file_fault`).
+ * one of a file mapping whose page lies past the file's end or could not be
+ * read (`file_fault`, `share_failed`).
  * A legal user access that needs a frame goes to `mem_oom_fault`. The
  * faulting instruction retries after reclaim or while another process
  * releases its space. A faulting victim takes SIGKILL on the way out.

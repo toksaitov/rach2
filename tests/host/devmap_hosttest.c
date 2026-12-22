@@ -35,7 +35,9 @@
  * paging_access reaches a device region through its object's `access`.
  * A fault calls a file's fill or share without the big lock when the file
  * sets `unlocked`, and under it otherwise, with the regions' lock let go
- * either way. Kernel process-memory writes mark their held shared file
+ * either way; a share that fails with an I/O error or past the file's end
+ * raises SIGBUS, and one refused memory asks for reclaim. Kernel
+ * process-memory writes mark their held shared file
  * frame before copying, even with a writable PTE; a refused mark copies
  * nothing.
  * Before them, the index of the free frames is searched up and down over
@@ -684,10 +686,15 @@ void terminate_current_process(int32_t signo)
     (void)signo;
 }
 
-/** Nothing: memory is never short, so no fault finds itself without a
- * frame. */
+/* The faults that asked for reclaim, and the min watermark. */
+static int oom_faults;
+static size_t wmark_min;
+
+/** Count a fault that found itself without a frame. */
 void mem_oom_fault(void)
-{}
+{
+    oom_faults++;
+}
 
 /** 0: memory is never short, so no pre-fault waits for a frame. */
 int mem_call_wait(void)
@@ -729,10 +736,11 @@ int mem_would_take(int user_page)
 void mem_frames_ran_out(void)
 {}
 
-/** 0: no watermark, so the free count is never under it. */
+/** The min watermark, 0 but in the row that makes memory short, so that the
+ * free count is not under it. */
 size_t mem_wmark_min(void)
 {
-    return 0;
+    return wmark_min;
 }
 
 /** 0: no memory controller charges a frame. */
@@ -1003,11 +1011,18 @@ static int model_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     return 0;
 }
 
-/** A share: counted, and SHARE_FRAME lent with a reference. */
+/* The error the next shares end with, or 0. */
+static int share_error;
+
+/** A share: counted, and SHARE_FRAME lent with a reference, or
+ * `share_error` with none. */
 static int model_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
 {
     (void)pgoff;
     model_count(f);
+    if (share_error != 0) {
+        return share_error;
+    }
     *phys = (uintptr_t)SHARE_FRAME * PAGE_SIZE;
     frame_ref(*phys);
     return 0;
@@ -1085,6 +1100,72 @@ static void file_rows(void)
               share_locked.vf.refs == 1,
           "the unmap drops the pages' and the regions' references");
     _frames[0] = 0;
+}
+
+/**
+ * Touch the page at VA_FILE from user mode, a `write` or a read, whose share
+ * ends with `error`: 1 when the handler sent the signal `signo`, 0 for none,
+ * with BUS_ADRERR at the address, asked for reclaim `ooms` times and mapped
+ * nothing.
+ */
+static int share_error_row(int error, int write, int signo, int ooms)
+{
+    isr_params_t params;
+
+    k_memset(&params, 0, sizeof(params));
+    params.vector = 14;
+    params.error_code = write ? 0x4 | 0x2 : 0x4; /* from user mode, not present */
+    fault_cr2 = VA_FILE + 0x24;
+    share_error = error;
+    sent_signo = 0;
+    oom_faults = 0;
+    _page_fault_handler(&params);
+    share_error = 0;
+    return sent_signo == signo && oom_faults == ooms && pte_of(&dir_a, VA_FILE) == 0 &&
+           (signo == 0 || (sent_info.code == BUS_ADRERR && sent_info.addr == fault_cr2));
+}
+
+/**
+ * A file's share that fails: a page the file system could not read and one
+ * past the file's end raise SIGBUS, in a private and in a shared region and
+ * for a read and a store, as Linux's filemap_fault answers both with
+ * VM_FAULT_SIGBUS; a refused allocation, and an I/O error while the free
+ * count is under the min watermark, go to reclaim with no signal; and the
+ * page faults in once its share succeeds.
+ */
+static void share_error_rows(void)
+{
+    static const vm_type_t types[] = {VM_FILE, VM_SHARED};
+    static struct model_file m;
+    unsigned i;
+
+    m.vf.share = model_share;
+    m.vf.release = model_release;
+    m.vf.unlocked = 1;
+    _frames[SHARE_FRAME] = 1;
+    _free_frames += FRAMES; /* the model counts none free, which is exhaustion */
+    for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        m.vf.refs = 1;
+        check(vm_insert_file(&mm_a.vm, VA_FILE, VA_FILE + PAGE_SIZE, RW, types[i], &m.vf, 0) == 0,
+              "a region of the file is made");
+        check(share_error_row(-EIO, 0, SIGBUS, 0), "a read of a page that cannot be read: SIGBUS");
+        check(share_error_row(-EIO, 1, SIGBUS, 0), "a store to one: SIGBUS");
+        check(share_error_row(-ENXIO, 0, SIGBUS, 0), "a read past the file's end: SIGBUS");
+        check(share_error_row(-ENOMEM, 0, 0, 1), "a refused allocation: reclaim, no signal");
+        wmark_min = (size_t)-1;
+        check(share_error_row(-EIO, 0, 0, 1), "an I/O error with memory short: reclaim, no signal");
+        check(share_error_row(-ENXIO, 0, SIGBUS, 0), "past the end with memory short: SIGBUS");
+        wmark_min = 0;
+        check(resolve_held(&mm_a, VA_FILE, 0, ~(uintptr_t)0) == 1 &&
+                  (pte_of(&dir_a, VA_FILE) & PTE_P),
+              "the page faults in once its share succeeds");
+        vm_remove(&mm_a.vm, VA_FILE, VA_FILE + PAGE_SIZE);
+        unmap_user_range(&mm_a, VA_FILE, VA_FILE + PAGE_SIZE);
+        vm_file_reap();
+        check(frame_count(SHARE_FRAME * PAGE_SIZE) == 1 && m.vf.refs == 1,
+              "the failed shares keep no reference");
+    }
+    _free_frames -= FRAMES;
 }
 
 /** Kernel writes mark even a page whose PTE already allows writes. */
@@ -1401,6 +1482,7 @@ int main(void)
     index_rows();
     fault_rows();
     file_rows();
+    share_error_rows();
     shared_access_rows();
     access_rows();
     fork_rows();
