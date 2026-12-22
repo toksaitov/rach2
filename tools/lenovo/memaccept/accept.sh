@@ -200,7 +200,8 @@ finish()
     if [ -n "$pushed" ]; then
         mkdir -p "$out/target"
         # The owners' numbers are the machine's, which this host may not have.
-        t "cd $DIR && tar -cf - ." 2> /dev/null | (cd "$out/target" && tar --no-same-owner -xf -) ||
+        # A stopped case 1's file in its tmpfs is left out, as no record.
+        t "cd $DIR && tar --exclude=./w/tmpfs -cf - ." 2> /dev/null | (cd "$out/target" && tar --no-same-owner -xf -) ||
             say "the machine's records could not be fetched"
         t "sh $DIR/target.sh $DIR clean" || say "clean did not finish; remove $DIR and $DIR.view on the machine"
     fi
