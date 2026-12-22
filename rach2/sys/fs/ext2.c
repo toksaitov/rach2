@@ -1063,10 +1063,11 @@ struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint6
  * at 0, under the kind's rules (`read_rules`), one cache block at a time,
  * from the batch's image of a block when it has one, since the batch's
  * writes are not in the cache yet, and from a buffer a write-out holds
- * without waiting for its end (`bcache_copy_written`). The offset is 64 bits,
- * so the volume's size is the block layer's business and not this reader's.
- * 0, -EIO, or
- * -EAGAIN for a block the cache lacks under a plan (`volume_get`).
+ * without waiting for its end (`bcache_copy_written`), but for a bitmap a
+ * plan searches: the caller goes on to change it, and would wait the write
+ * out under the group's lock. The offset is 64 bits, so the volume's size is
+ * the block layer's business and not this reader's. 0, -EIO, or -EAGAIN for
+ * a block the cache lacks, or such a bitmap, under a plan (`volume_get`).
  */
 int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off, void *dst,
                     uint32_t len)
@@ -1088,7 +1089,8 @@ int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off,
             take = len;
         }
         if (ext2_writeback_copy(em, (uint32_t)blk, in, out, take, 0) ||
-            bcache_copy_written(em->dev, blk, in, out, take)) {
+            (!(kind == READ_BITMAP && planning(em)) &&
+             bcache_copy_written(em->dev, blk, in, out, take))) {
             out += take;
             off += take;
             len -= take;

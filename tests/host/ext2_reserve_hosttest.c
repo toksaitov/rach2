@@ -82,7 +82,8 @@ static uint64_t irq_size;
 
 /* The cache model's state: whether each block is missing from the cache, and
  * how many more reads leave it missing; the misses plans met; whether each
- * block is held by another process, as a sync holds one it writes, the
+ * block is held by a write-out of another process, as a sync holds one it
+ * writes, and by how many one after another, the
  * waits for such a block with the allocators' locks let go and the gets of
  * one under them, which would wait out the holder's write there; the order
  * class each block was last dirtied with and the dirty marks without one;
@@ -466,16 +467,18 @@ int bcache_copy_cached(block_device_t *dev, uint64_t block, uint32_t offset, voi
     return 1;
 }
 
-/** No block of the model is held by a write-out alone. */
+/** Copy the bytes of a block another process holds, since every holder of
+ * the model is a write-out, which stores nothing in it. */
 int bcache_copy_written(block_device_t *dev, uint64_t block, uint32_t offset, void *out,
                         uint32_t count)
 {
     (void)dev;
-    (void)block;
-    (void)offset;
-    (void)out;
-    (void)count;
-    return 0;
+    if (block >= TEST_BLOCKS || !busy[block] || offset > BCACHE_BLOCK_BYTES ||
+        count > BCACHE_BLOCK_BYTES - offset) {
+        return 0;
+    }
+    k_memcpy(out, buffers[block].data + offset, count);
+    return 1;
 }
 
 /** Whether another process holds block `block`, as the model says. */
@@ -486,13 +489,13 @@ int bcache_busy(block_device_t *dev, uint64_t block)
 }
 
 /** Wait for block `block`'s holder, counted in `busy_waits` when it held
- * one; the holder is done after it. */
+ * one; the holder is done after it, and the next has the block. */
 void bcache_wait_unheld(block_device_t *dev, uint64_t block)
 {
     (void)dev;
     if (block < TEST_BLOCKS && busy[block]) {
         busy_waits += !alloc_locks_held();
-        busy[block] = 0;
+        busy[block]--;
     }
 }
 
@@ -1064,11 +1067,15 @@ static void miss_rows(void)
 /**
  * A block another process holds, as a sync or an fsync holds one for the
  * length of its write, is waited for with the locks let go and never under
- * it: by a plan that meets the bitmap held, which starts again, and by a
- * drain whose bitmap and inode table blocks are held when it would copy.
+ * it: by a plan that meets the bitmap held, which starts again, by a
+ * drain whose bitmap and inode table blocks are held when it would copy, and
+ * by an allocation, though its search could read the held bitmap
+ * (`bcache_copy_written`), since it goes on to change it.
  */
 static void busy_rows(void)
 {
+    uint32_t b = 0;
+
     reset(20);
     busy[2] = 1;
     check(ext2_write(&mount, &file, payload, 4096, 0) == 4096 && busy_waits == 1 && busy_gets == 0,
@@ -1085,6 +1092,13 @@ static void busy_rows(void)
           "a drain waits for its held blocks with em->batch let go");
     check(bit_on(TEST_BLOCKS - 20) && ext2_le32(disk[4] + (file.ino - 1) * 128 + 4) == 4096,
           "and then copies the bitmap and the inode");
+
+    reset(20);
+    busy[2] = 2;
+    check(ext2_alloc_block(&volume, volume.alloc_hint, &b) == 0 && b == TEST_BLOCKS - 20,
+          "a block is allocated from a bitmap held again after its fetch");
+    check(busy_waits == 2 && busy_gets == 0,
+          "which the search waits for with no group's lock held");
 }
 
 /**
@@ -1273,6 +1287,7 @@ static void wide_volume(void)
  * the group's lock: the search lets it go and fetches each, starting again,
  * and the bit and count reach the second block of descriptors. A bitmap the
  * cache keeps losing is met PLAN_TRIES times, and then read under the lock.
+ * One a write-out holds is waited for with the lock let go.
  */
 static void inode_rows(void)
 {
@@ -1294,6 +1309,14 @@ static void inode_rows(void)
     check(inode_new(&volume, &file, S_IFREG_ | 0600, 1, &n) == 0 && misses == PLAN_TRIES,
           "a bitmap the cache keeps losing is met PLAN_TRIES times");
     check(disk[6][0] & 1, "and the last search reads it under the lock");
+    nodes_free(&volume);
+
+    wide_volume();
+    busy[6] = 1;
+    check(inode_new(&volume, &file, S_IFREG_ | 0600, 1, &n) == 0 && (disk[6][0] & 1),
+          "an inode comes from a group whose bitmap a write-out holds");
+    check(busy_waits == 1 && busy_gets == 0,
+          "which the search waits for with no group's lock held");
     nodes_free(&volume);
 }
 
