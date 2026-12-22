@@ -9558,6 +9558,13 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return 0;
 }
 
+/** No row's description is of a watched file. */
+int inotify_desc_watched(const struct open_file *ofd)
+{
+    (void)ofd;
+    return 0;
+}
+
 /** A mount is its own base here: no row makes a bind mount. */
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 {

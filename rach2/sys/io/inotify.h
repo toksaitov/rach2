@@ -65,6 +65,20 @@ extern int inotify_watches;
  */
 int inotify_mount_watched(const struct vfs_mount *mnt);
 
+/**
+ * Whether a watch may hear of what is done through the description `ofd`
+ * of a file on a mount: one on the file or on the directory it is in now
+ * (`vfs_name_dir_ino`), as Linux's `__fsnotify_parent` asks of the inode's
+ * mask and the dentry's DCACHE_FSNOTIFY_PARENT_WATCHED before it looks for
+ * a mark (fs/notify/fsnotify.c:229-232). 0 when none can. 1 may also mean a
+ * watch of another file in the same slot of the table, or a directory whose
+ * number the record does not have, so the caller then takes the big lock
+ * and tells `inotify_desc`, which compares the files. A few words read,
+ * which a caller without the big lock may make, so that a watch costs the
+ * opens, reads, writes and closes of the file system's other files no lock.
+ */
+int inotify_desc_watched(const struct open_file *ofd);
+
 /* fs.inotify, at Linux's defaults: the instances and the watches one user
  * may have, and the events an instance may queue before the next one is
  * lost and an IN_Q_OVERFLOW takes its place. A value written below what a
@@ -92,10 +106,16 @@ void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, ui
 struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino);
 
 /** An event of an open file or device (`inotify_desc_file`): to its own
- * watches, and to those of the directory it was opened in, under its name
- * there, when the open recorded them; nothing while there is no watch, or
- * for a description of anything else. */
+ * watches, and to those of its directory (`inotify_desc_child`); nothing
+ * while there is no watch, or for a description of anything else. */
 void inotify_desc(struct open_file *ofd, uint32_t mask);
+
+/** An event of the file of `ofd`, on `mnt`, to the watches of its
+ * directory: the one its name record gives and the name there now, after a
+ * rename or an unlink too, as Linux reads the dentry's parent and name; or,
+ * for a description with no record, a directory's or a device's, those its
+ * open recorded, if it did. Under the big lock; may sleep. */
+void inotify_desc_child(const struct open_file *ofd, struct vfs_mount *mnt, uint32_t mask);
 
 /** The file `ino` of `mnt` has no name left: IN_DELETE_SELF to its watches,
  * then IN_IGNORED, and the watches go. */

@@ -1980,6 +1980,21 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return 0;
 }
 
+/** No row's description is of a watched file. */
+int inotify_desc_watched(const struct open_file *ofd)
+{
+    (void)ofd;
+    return 0;
+}
+
+/** No row's directory is watched. */
+void inotify_desc_child(const struct open_file *ofd, struct vfs_mount *mnt, uint32_t mask)
+{
+    (void)ofd;
+    (void)mnt;
+    (void)mask;
+}
+
 /** No row's descriptor is an inotify instance: 0. */
 int inotify_is(int fd)
 {

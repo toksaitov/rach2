@@ -11,6 +11,7 @@ struct vfs_name {
     struct vfs_name *next;
     struct vfs_name *prev;
     struct vfs_ref parent;
+    uint64_t dir_ino; /* the parent's inode number (`parent_ino`), or 0 */
     uint32_t refs;
     int deleted;
     char leaf[VFS_NAME_MAX + 1];
@@ -34,6 +35,18 @@ static struct vfs_mount *name_base(struct vfs_mount *mnt)
     return mnt->bind_of ? mnt->bind_of : mnt;
 }
 
+/** The inode number of the held directory `parent` on a type whose
+ * `getattr` reads only the node (`name_cache`), and so neither sleeps nor
+ * needs the big lock; 0 on any other. */
+static uint64_t parent_ino(const struct vfs_ref *parent)
+{
+    struct vfs_stat st;
+
+    return parent->mnt->type->name_cache && vfs_getattr(parent->mnt, parent->node, &st) == 0
+               ? st.ino
+               : 0;
+}
+
 /**
  * A record of `leaf` in `parent`, held once, on the list, and `deleted`
  * from the start when that is set: 0 with it in `*out`; -ENOMEM; or, with
@@ -55,6 +68,7 @@ static int name_new(const struct vfs_ref *parent, const char *leaf, int checked,
         return -ENOMEM;
     }
     name->parent = *parent;
+    name->dir_ino = parent_ino(parent);
     vfs_ref_hold(parent);
     vfs_desc_open(parent->mnt);
     name->refs = 1;
@@ -167,6 +181,34 @@ void vfs_name_put(struct vfs_name *name)
 int vfs_name_deleted(const struct vfs_name *name)
 {
     return name->deleted;
+}
+
+/** The type whose files are opened without the big lock, ext2, has inode
+ * numbers of 32 bits, so that i686, which reads the number in two halves,
+ * reads it whole there; any other type's callers hold the big lock. */
+uint64_t vfs_name_dir_ino(const struct vfs_name *name)
+{
+    return *(volatile const uint64_t *)&name->dir_ino;
+}
+
+/** The number found is kept, unless the name moved while `getattr` slept,
+ * so that a FUSE server is asked once and not at every event. */
+uint64_t vfs_name_entry(struct vfs_name *name, char *leaf)
+{
+    struct vfs_ref dir;
+    struct vfs_stat st;
+    uint64_t ino = name->dir_ino;
+
+    k_memcpy(leaf, name->leaf, sizeof(name->leaf));
+    if (ino == 0) {
+        vfs_name_dir(name, &dir);
+        ino = vfs_getattr(dir.mnt, dir.node, &st) == 0 ? st.ino : 0;
+        if (name->parent.node == dir.node) {
+            name->dir_ino = ino;
+        }
+        vfs_desc_close(dir.mnt, dir.node, NULL);
+    }
+    return ino;
 }
 
 void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
@@ -362,6 +404,7 @@ static void name_move(struct vfs_name *name, void *to, const char *leaf)
 
     name->parent.node = to;
     vfs_ref_hold(&name->parent);
+    name->dir_ino = parent_ino(&name->parent);
     k_strncpy(name->leaf, leaf, sizeof(name->leaf));
     name->leaf[sizeof(name->leaf) - 1] = '\0';
     vfs_ref_put(&parent);

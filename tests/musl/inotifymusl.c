@@ -12,9 +12,12 @@
  * returns, and poll shows when an event is queued. A second watch of the same
  * file changes the first and returns its descriptor, with IN_MASK_CREATE it
  * fails with EEXIST, a one-shot watch is removed after its first event, and
- * inotify_rm_watch queues IN_IGNORED. inotify_init made with inline assembly
- * leaves the caller's EBX, which i386 code keeps its global offset table in, as
- * it was, and on x86-64 its RDI, where inotify_init1 takes its flags.
+ * inotify_rm_watch queues IN_IGNORED. What is done through a descriptor opened
+ * before the watches is told to the directory its file is in at the time,
+ * under the name it has there or, once unlinked, had last. inotify_init made
+ * with inline assembly leaves the caller's EBX, which i386 code keeps its
+ * global offset table in, as it was, and on x86-64 its RDI, where
+ * inotify_init1 takes its flags.
  *
  * The directory watched is /dev/shm/inotifymusl, or the one the argument
  * `dir=PATH` names, which must be on a tmpfs, as a native run gives it under
@@ -92,6 +95,8 @@ enum {
     ONESHOT_WATCH,
     POLL_READABLE,
     ONESHOT_EVENTS,
+    OPEN_MOVED,
+    OPEN_MOVED_EVENTS,
     CHECKS
 };
 
@@ -122,6 +127,8 @@ static const struct {
     {"oneshot-watch", "a one-shot watch"},
     {"poll-readable", "an instance with an event did not poll readable"},
     {"oneshot-events", "a one-shot watch"},
+    {"open-moved", "an open file moved between two watched directories"},
+    {"open-moved-events", "the events of an open file moved between two directories"},
 };
 
 /** In the process that began the report, report every check before `check`
@@ -344,6 +351,37 @@ static int refusals(int fd, int wd)
     }
 }
 
+/**
+ * Check what the watches of two directories hear, on an instance of their
+ * own, of a file opened before them, written, moved from the first to the
+ * second under another name, written, unlinked, written and closed: each
+ * event goes to the directory the file is in and has its name there, as
+ * Linux reads both from the dentry at the event (fs/notify/fsnotify.c:214).
+ * The write after the unlink merges with the one before it. Returns 0, or 1
+ * once the failure is reported.
+ */
+static int open_moved(void)
+{
+    static const struct want w[] = {
+        {1, IN_MODIFY, "h"}, {2, IN_MODIFY, "i"}, {2, IN_CLOSE_WRITE, "i"}};
+    int fd = inotify_init1(IN_NONBLOCK);
+    int f = open(at("h"), O_CREAT | O_WRONLY, 0644);
+
+    if (fd < 0 || f < 0 || mkdir(at("j"), 0755) != 0 ||
+        inotify_add_watch(fd, DIR_PATH, IN_MODIFY | IN_CLOSE) != 1 ||
+        inotify_add_watch(fd, at("j"), IN_MODIFY | IN_CLOSE) != 2 || write(f, "x", 1) != 1 ||
+        rename(at("h"), at("j/i")) != 0 || write(f, "y", 1) != 1 || unlink(at("j/i")) != 0 ||
+        write(f, "z", 1) != 1 || close(f) != 0) {
+        return fail(OPEN_MOVED);
+    }
+    if (expect(fd, w, 3, OPEN_MOVED_EVENTS)) {
+        return 1;
+    }
+    close(fd);
+    rmdir(at("j"));
+    return 0;
+}
+
 #if defined __x86_64__
 /**
  * Check that inotify_init (253), which the kernel serves as inotify_init1
@@ -398,7 +436,7 @@ int main(int argc, char **argv)
     if (fd < 0 || fcntl(fd, F_GETFD) != FD_CLOEXEC) {
         return fail(INIT1);
     }
-    if (register_kept() || events(fd, &wd) || refusals(fd, wd)) {
+    if (register_kept() || events(fd, &wd) || refusals(fd, wd) || open_moved()) {
         return 1;
     }
     close(fd);

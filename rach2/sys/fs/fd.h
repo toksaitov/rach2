@@ -260,11 +260,12 @@ struct open_file {
      * to `unpin`; NULL for every other description. */
     void *pin;
     /* What inotify reports of the description (`io/inotify.h`): the
-     * OFD_WATCH_* bits an open sets, and, for an open made while a watch
-     * existed, the inode number of the directory the file was opened in
-     * and its name there, from the heap, so that the directory's watches
-     * hear of its reads, writes and close. The last unref reports the close
-     * and frees the name. */
+     * OFD_WATCH_* bits an open sets, and, for a directory, a device or a
+     * file with no `name`, opened while a watch existed, the inode number
+     * of the directory it was opened in and its name there, from the heap,
+     * so that the directory's watches hear of its reads, writes and close.
+     * A file with `name` is reported by that record. The last unref reports
+     * the close and frees the leaf. */
     uint32_t watch_flags;
     uint64_t parent_ino;
     char *leaf;

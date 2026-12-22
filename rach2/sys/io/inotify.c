@@ -9,6 +9,7 @@
 #include "../irq.h"
 #include "../fs/fd.h"
 #include "../fs/file.h"
+#include "../fs/name.h"
 #include "../fs/vfs.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
@@ -323,6 +324,30 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return mnt && *(volatile const int *)&vfs_mount_base(mnt)->inotify_watched != 0;
 }
 
+/** Whether the slot of the file `ino` of `mnt` has a watch: one word read,
+ * and no watch followed, so that the big lock is not needed. */
+static int slot_watched(const struct vfs_mount *mnt, uint64_t ino)
+{
+    return *(struct watch *volatile const *)&by_file[file_slot(vfs_mount_base(mnt), ino)] != NULL;
+}
+
+int inotify_desc_watched(const struct open_file *ofd)
+{
+    uint64_t dir;
+
+    if (!inotify_mount_watched(ofd->vmnt)) {
+        return 0;
+    }
+    if (slot_watched(ofd->vmnt, ofd->ino)) {
+        return 1;
+    }
+    if (!ofd->name) {
+        return ofd->leaf != NULL;
+    }
+    dir = vfs_name_dir_ino(ofd->name);
+    return dir == 0 || slot_watched(ofd->vmnt, dir);
+}
+
 struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
 {
     struct vfs_mount *mnt = ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt;
@@ -354,7 +379,20 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
         return;
     }
     inotify_file(mnt, ino, mask);
-    if (ofd->leaf) {
+    inotify_desc_child(ofd, mnt, mask);
+}
+
+void inotify_desc_child(const struct open_file *ofd, struct vfs_mount *mnt, uint32_t mask)
+{
+    char leaf[VFS_NAME_MAX + 1];
+    uint64_t dir;
+
+    if (ofd->name && ofd->vmnt) {
+        dir = vfs_name_entry(ofd->name, leaf);
+        if (dir != 0) {
+            inotify_child(mnt, dir, leaf, mask, 0);
+        }
+    } else if (ofd->leaf) {
         inotify_child(mnt, ofd->parent_ino, ofd->leaf,
                       mask | ((ofd->watch_flags & OFD_WATCH_DIR) ? IN_ISDIR : 0u), 0);
     }

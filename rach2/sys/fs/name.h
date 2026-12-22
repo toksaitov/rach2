@@ -32,6 +32,16 @@ void vfs_name_unlock_changes(struct vfs_mount *mnt);
 struct vfs_name *vfs_name_ref(struct vfs_name *name);
 void vfs_name_put(struct vfs_name *name);
 int vfs_name_deleted(const struct vfs_name *name);
+/** The inode number of the directory `name` is an entry of now, on a type
+ * whose `getattr` reads only the node (`name_cache` in vfs.h); on any other,
+ * 0 until `vfs_name_entry` has found it. One word read, which a caller
+ * without the big lock may make. */
+uint64_t vfs_name_dir_ino(const struct vfs_name *name);
+/** The entry `name` is now, for an event of its file: the inode number of
+ * its directory, with the leaf copied to `leaf`, of VFS_NAME_MAX + 1 bytes;
+ * 0 when the directory's attributes cannot be read. Under the big lock; may
+ * sleep in the type's `getattr`. */
+uint64_t vfs_name_entry(struct vfs_name *name, char *leaf);
 /** The directory `name` is an entry of, held in `*dir` as by a description,
  * for the caller to let go of by `vfs_desc_close`. Under the big lock. */
 void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir);

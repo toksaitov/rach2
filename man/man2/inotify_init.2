@@ -95,11 +95,15 @@ for one removed,
 and
 .Dv IN_MOVED_TO
 for a rename out of it and into it, the two events of one rename with
-the same cookie, and the events of a file opened by a name in it:
+the same cookie, and the events of a file in it:
 .Dv IN_ACCESS ,
 .Dv IN_MODIFY ,
 .Dv IN_OPEN
 and the closes.
+These last go to the directory that has the name the file was opened by, or
+had it last if it was removed, and carry the name as it is then, though the
+file was opened before the watch or moved since; those of a directory or a
+device node go where it was opened, and only if a watch was there already.
 An event about a directory has
 .Dv IN_ISDIR .
 When a watch goes, by

@@ -414,6 +414,16 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return mnt && vfs_mount_base(mnt)->inotify_watched != 0;
 }
 
+/* The one inode number whose file has a watch on a watched file system. */
+#define WATCHED_INO 7u
+
+/** Whether a watch may hear of `ofd`, as inotify.c asks of its slots: here,
+ * whether the file is WATCHED_INO of a watched file system. */
+int inotify_desc_watched(const struct open_file *ofd)
+{
+    return inotify_mount_watched(ofd->vmnt) && ofd->ino == WATCHED_INO;
+}
+
 /* The times the big lock was taken. */
 static int big_takes;
 
@@ -1630,36 +1640,44 @@ static void description_holders(void)
 
 /**
  * The last end of a description on a type that reads without the big lock
- * takes the lock for inotify only when a watch is on the description's own
- * file system, as Linux's fsnotify_sb_has_watchers asks of the file's super
- * block (include/linux/fsnotify.h:34-37, 81), and not for a watch on
- * another.
+ * takes the lock for inotify only when a watch may hear of its file, as
+ * Linux's `__fsnotify_parent` asks before it looks for a mark
+ * (fs/notify/fsnotify.c:229-232): not for a watch on another file system,
+ * and not for one on another file of its own.
  */
 static void description_watch(void)
 {
     struct vfs_mount quiet = {0}, watched = {0};
     struct open_file *a = fd_ofd_new();
     struct open_file *b = fd_ofd_new();
+    struct open_file *c = fd_ofd_new();
     int takes;
 
-    check(a && b, "two descriptions");
-    if (!a || !b) {
+    check(a && b && c, "three descriptions");
+    if (!a || !b || !c) {
         return;
     }
     quiet.type = &unlocked_type;
     watched.type = &unlocked_type;
     watched.inotify_watched = 1;
     a->vmnt = &quiet;
+    a->ino = WATCHED_INO;
     a->watch_flags = OFD_WATCH_OPEN;
     b->vmnt = &watched;
+    b->ino = WATCHED_INO + 1;
     b->watch_flags = OFD_WATCH_OPEN;
+    c->vmnt = &watched;
+    c->ino = WATCHED_INO;
+    c->watch_flags = OFD_WATCH_OPEN;
     takes = big_takes;
     fd_ofd_unref(a);
     check(big_takes == takes,
           "a description ends without the big lock while only another file system is watched");
     fd_ofd_unref(b);
-    check(big_takes == takes + 1, "and one on the watched file system takes it");
-    check(allocations == 0, "and both are freed");
+    check(big_takes == takes, "and while only another file of its own file system is");
+    fd_ofd_unref(c);
+    check(big_takes == takes + 1, "and one of the watched file takes it");
+    check(allocations == 0, "and all are freed");
 }
 
 /** The mount a bind shows, or the mount itself, as vfs.c's: the remount
