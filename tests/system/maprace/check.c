@@ -9,7 +9,8 @@
  * its read knows what the page must hold. It holds each mapping to what
  * mmap(2) promises: a shared one shows every finished change, a private one
  * something the file held since it was mapped, and neither another file's
- * page or anything but SIGBUS past the end.
+ * page or anything but SIGBUS past the end. A change by write(2) or another
+ * process's store may show late, once reclaim's flush is done (`LATE_TRIES`).
  *
  * Two races more use anonymous pages, which forks share and stores copy, while
  * reclaim takes them to swap: each process holds every word of a page to the
@@ -65,6 +66,13 @@
  * the file's pages to swap: less than the file, and more than they need of
  * their own at once. */
 #define SLACK (4u << 20)
+
+/* How often a shared page that does not show a finished change is read again,
+ * a millisecond apart, before it is wrong: reclaim gives a page up before it
+ * flushes the other processors' translations of it, here as in Linux
+ * (mm/vmscan.c:1559 and 1574 of 6.18.67), so that one may read the old bytes
+ * for as long as that flush takes, and no longer. */
+#define LATE_TRIES 1000u
 
 #define READERS 6
 #define ACTORS  2
@@ -123,6 +131,7 @@ struct board {
     uint32_t judged[3];              /* pages judged, by `enum holds` */
     uint32_t unlinked;               /* pages judged of a file with no name */
     uint32_t moving;                 /* pages read during a change, unjudged */
+    uint32_t late;                   /* pages that showed a change late */
     uint32_t stamped;                /* private stores read back */
     uint32_t faults;                 /* of the readers, by getrusage */
     uint32_t rounds;
@@ -379,8 +388,10 @@ static void wrong(const char *what, enum how how, int fd, uint32_t page, uint32_
 
 /** Read page `page` of the mapping at `base` and hold it to its generation.
  * `since` has, for a private mapping, the generation each page had when its
- * bytes can first have been taken. */
-static void judge(uint32_t *base, enum how how, int fd, uint32_t page, const uint32_t *since)
+ * bytes can first have been taken. 1 once it is judged, or 0 when a shared
+ * page does not show a finished change that may show late and `last` is 0. */
+static int judge_once(uint32_t *base, enum how how, int fd, uint32_t page, const uint32_t *since,
+                      int last)
 {
     const volatile uint32_t *at = base + (size_t)page * WORDS;
     uint32_t words[SAMPLES], lo, hi, i, first;
@@ -395,7 +406,7 @@ static void judge(uint32_t *base, enum how how, int fd, uint32_t page, const uin
     if (lo != hi) {
         __sync_fetch_and_add(&board->moving, 1);
         if (how != PRIVATE) {
-            return;
+            return 1;
         }
     }
     want = holds_at(lo);
@@ -424,6 +435,9 @@ static void judge(uint32_t *base, enum how how, int fd, uint32_t page, const uin
     } else {
         for (i = 0; i < SAMPLES; i++) {
             if (words[i] != (want == ZEROS ? 0 : word_of(races[race].id, page, lo))) {
+                if (!last && (race == BY_WRITE || race == BY_STORE)) {
+                    return 0;
+                }
                 wrong("a finished change does not show", how, fd, page, words[i],
                       (struct span){lo, hi});
             }
@@ -431,6 +445,22 @@ static void judge(uint32_t *base, enum how how, int fd, uint32_t page, const uin
     }
     if (lo == hi) {
         __sync_fetch_and_add(&board->judged[want], 1);
+    }
+    return 1;
+}
+
+/** Judge page `page` as `judge_once` does, again while it shows an old
+ * generation, LATE_TRIES times at most. */
+static void judge(uint32_t *base, enum how how, int fd, uint32_t page, const uint32_t *since)
+{
+    uint32_t tries;
+
+    for (tries = 0; !judge_once(base, how, fd, page, since, tries == LATE_TRIES); tries++) {
+        if (tries == 0) {
+            __sync_fetch_and_add(&board->late, 1);
+        }
+        /* interval: a late page is read again every millisecond */
+        usleep(1000);
     }
 }
 
@@ -976,10 +1006,10 @@ static void judge_counts(long long stolen, long long refaulted)
 {
     dprintf(1,
             "maprace: %s: %u rounds; judged %u bytes, %u zeros, %u past the end, %u nameless, "
-            "%u moving; %u private stores, %u faults, %lld reclaimed, %lld refaulted\n",
+            "%u moving, %u late; %u private stores, %u faults, %lld reclaimed, %lld refaulted\n",
             races[race].name, board->rounds, board->judged[DATA_BYTES], board->judged[ZEROS],
-            board->judged[NOTHING], board->unlinked, board->moving, board->stamped, board->faults,
-            stolen, refaulted);
+            board->judged[NOTHING], board->unlinked, board->moving, board->late, board->stamped,
+            board->faults, stolen, refaulted);
     errno = 0;
     check(board->rounds >= races[race].rounds, "too few rounds");
     check(board->judged[DATA_BYTES] > 0, "no page of bytes was judged");

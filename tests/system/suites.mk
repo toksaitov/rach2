@@ -2098,8 +2098,9 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # unlink on ext2, in a group with less memory than the file, and hole punching
 # on a tmpfs whose pages are swapped, while another file takes the pages
 # freed. Every word read names its file, page and generation: a finished
-# change shows in each shared mapping, a page past the end gives SIGBUS, and
-# one grown back or punched reads as zeros. Then anonymous pages that forks
+# change shows in each shared mapping, at once or after a bounded number of
+# reads, a page past the end gives SIGBUS, and one grown back or punched reads
+# as zeros. Then anonymous pages that forks
 # share and stores copy, while reclaim takes them to swap, through the pool of
 # compressed pages and without it: each process reads back what it last
 # stored. It is the case of tests/cases/machine.maprace.json, with check.c of
