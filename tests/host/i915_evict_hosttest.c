@@ -778,6 +778,9 @@ static uint32_t ended_reclaim(void)
     return 0;
 }
 
+/* Whether SIGKILL comes in the second wait of the caller beside. */
+static int beside_killed;
+
 /* The batch at which a frame comes for the caller beside, 0 for never; its
  * pin's answer and the batches it took, 0 before it. */
 static int beside_frees, beside_rc, beside_rounds;
@@ -799,8 +802,11 @@ static uint32_t beside_reclaim(void)
             frame_limit--;
         }
         close_handle(&file_a, h);
+        model_killed = 0;
     } else if (reclaims == beside_frees) {
         frame_limit++;
+    } else if (reclaims == 14 && beside_killed) {
+        model_killed = 1;
     }
     return 0;
 }
@@ -866,6 +872,14 @@ static void pin_nothing_left(void)
              "nothing left to reclaim: both refused when nothing comes");
     CHECK(beside_rc == -ENOMEM && beside_rounds == 16,
           "nothing left to reclaim: a caller beside another is refused after two waits");
+    model_tiny = 1;
+    beside_rounds = 0;
+    beside_killed = 1;
+    pin_tiny(4096, beside_reclaim, -ENOMEM, 14,
+             "nothing left to reclaim: the first goes on when the caller beside is killed");
+    CHECK(beside_rc == -EINTR && beside_rounds == 10,
+          "nothing left to reclaim: SIGKILL ends the second wait at its next batch");
+    beside_killed = 0;
 }
 
 /** Another thread's pin of the userptr object `raced_obj` while this

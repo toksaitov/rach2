@@ -2186,6 +2186,65 @@ static void submit_reclaim(void)
     close_handle(&file_a, b);
 }
 
+/** Leave a shadow just used in the pool, and nothing else: its page. */
+static void leave_shadow(uint32_t b)
+{
+    struct drm_i915_gem_exec_object2 o;
+    struct drm_i915_gem_execbuffer2 a;
+
+    i915_gem_pool_trim(dev_a, I915_POOL_ALL);
+    entry_init(&o, b);
+    args_init(&a, &o, 1, I915_EXEC_RENDER);
+    a.batch_len = 8;
+    CHECK(execbuf(&a) == 0, "last pass: a batch that leaves its shadow");
+    idle();
+    CHECK(dev_a->gt.pool[0] && dev_a->gt.pool[0]->base.refs == 1u &&
+              i915_gem_pool_trim(dev_a, I915_POOL_SHRINK) == 0,
+          "last pass: the shrinker's scan leaves it");
+}
+
+/**
+ * The shadow just used goes before an object's page is refused, which then
+ * takes its frame, or is refused at once when it needs more; and before a
+ * victim is chosen, but not while another thread holds the GEM lock.
+ */
+static void last_pass(void)
+{
+    uint32_t b = batch_end(), h, pages;
+    uint64_t refused = dev_a->gem.page_refusals;
+    int rounds = 0;
+
+    for (pages = 1; pages <= 2; pages++) {
+        leave_shadow(b);
+        h = create(&file_a, pages * PAGE_SIZE);
+        frame_limit = frames_live;
+        model_tiny = 1;
+        reclaims = 0;
+        CHECK(i915_gem_object_pin_pages(object(&file_a, h)) == (pages == 1 ? 0 : -ENOMEM) &&
+                  !dev_a->gt.pool[0],
+              "last pass: a page about to be refused takes the shadow's frame");
+        CHECK(pages == 1 || reclaims == rounds, "last pass: no wait is added to a refusal");
+        rounds = reclaims;
+        model_tiny = 0;
+        frame_limit = 0;
+        if (pages == 1) {
+            i915_gem_object_unpin_pages(object(&file_a, h));
+        }
+        close_handle(&file_a, h);
+    }
+    CHECK(dev_a->gem.page_refusals == refused + 1u && !dev_a->gem.page_waiters,
+          "last pass: one refusal counted");
+    leave_shadow(b);
+    dev_a->gem.shrinker.i915 = dev_a;
+    dev_a->gem.lock.owner = 1; /* another thread's */
+    CHECK(i915_gem_shrinker_last(&dev_a->gem.shrinker.base) == 0 && dev_a->gt.pool[0],
+          "last pass: a held GEM lock is not waited for");
+    dev_a->gem.lock.owner = 0;
+    CHECK(i915_gem_shrinker_last(&dev_a->gem.shrinker.base) == 1u && !dev_a->gt.pool[0],
+          "last pass: a victim's choice takes the shadow first");
+    close_handle(&file_a, b);
+}
+
 /* The object the second caller acts on during reclaim. */
 static uint32_t reclaim_target;
 
@@ -2275,6 +2334,7 @@ int main(int argc, char **argv)
     if (argc == 2 && k_strlen(argv[1]) == 7 && memcmp(argv[1], "reclaim", 7) == 0) {
         submit_reclaim();
         submit_reclaim_races();
+        last_pass();
         printf("%s: %s\n", MODEL_TEST, failures ? "failed" : "ok");
         return failures != 0;
     }
@@ -2304,6 +2364,7 @@ int main(int argc, char **argv)
     timeout_retirement();
     submit_reclaim();
     submit_reclaim_races();
+    last_pass();
     park_after_delay();
     idle();
     /* The pool keeps its shadows past the rows until the GT parks. */

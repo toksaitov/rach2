@@ -2682,6 +2682,39 @@ static void oom_refuse(int reason)
     refuse_held = 0;
 }
 
+/* The least time between two victims that the shrinkers' `last` spares, so
+ * that a source refilled as fast as it is emptied cannot spare every one. */
+#define LAST_SPARE_TICKS (10u * TICK_HZ)
+
+/** Take what the shrinkers leave for their owners' next use, before a
+ * victim is chosen for `reason`: whether the frames spare it. They do not
+ * when the machine stalls or swap is full, which a few frames do not end.
+ * The big lock is held. */
+static int last_spares(int reason)
+{
+    static uint64_t spared_at;
+    static int spared;
+    struct mem_shrinker *s, *next;
+    uint32_t got = 0, n;
+
+    for (s = shrinkers; s; s = next) {
+        next = s->next;
+        if (s->last) {
+            n = s->last(s);
+            s->counts.calls++;
+            s->counts.freed += n;
+            got += n;
+        }
+    }
+    if (got == 0 || reason == OOM_STALL || reason == OOM_SWAP ||
+        (spared && tick_count() - spared_at < LAST_SPARE_TICKS)) {
+        return 0;
+    }
+    spared = 1;
+    spared_at = tick_count();
+    return 1;
+}
+
 int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const void *arg,
                     const struct process **victim)
 {
@@ -2690,7 +2723,7 @@ int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const
     int64_t best = 0;
     size_t total = frame_total_count();
 
-    if (mem_oom_dying_in(member, arg)) {
+    if (mem_oom_dying_in(member, arg) || (!member && last_spares(reason))) {
         return 1;
     }
     for (p = proc_list; p; p = p->next) {

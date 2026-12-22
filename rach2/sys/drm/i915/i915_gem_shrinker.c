@@ -270,11 +270,35 @@ static uint64_t i915_gem_shrinker_changes(struct mem_shrinker *s)
     return n;
 }
 
+uint32_t i915_gem_pool_last(struct drm_i915_private *i915)
+{
+    uint8_t no_yield;
+    uint32_t got;
+    int taken;
+
+    if (!i915_gem_trylock(i915, &taken)) {
+        return 0;
+    }
+    no_yield = i915->gem.no_yield;
+    i915->gem.no_yield = 1; /* freed at once, as in the scan */
+    got = i915_gem_pool_trim(i915, I915_POOL_IDLE);
+    i915->gem.no_yield = no_yield;
+    i915_gem_unlock_atomic(i915, taken);
+    return got;
+}
+
+/** The shrinker's `last`. */
+static uint32_t i915_gem_shrinker_last(struct mem_shrinker *s)
+{
+    return i915_gem_pool_last(((struct i915_shrinker *)s)->i915);
+}
+
 void i915_gem_shrinker_register(struct drm_i915_private *i915)
 {
     i915->gem.shrinker.base.name = "i915";
     i915->gem.shrinker.base.scan = i915_gem_shrinker_scan;
     i915->gem.shrinker.base.changes = i915_gem_shrinker_changes;
+    i915->gem.shrinker.base.last = i915_gem_shrinker_last;
     i915->gem.shrinker.i915 = i915;
     mem_shrinker_register(&i915->gem.shrinker.base);
 }

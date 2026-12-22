@@ -207,6 +207,10 @@ void mem_frames_ran_out(void);
  * changes: a count that moves whenever an entry may have become freeable,
  *   or NULL. A pass that gave nothing with `same` set leaves the shrinker
  *   alone until the count moves.
+ * last: free what `scan` leaves for its owner's next use and return how many
+ *   frames came back, before a victim is chosen, as Linux's out_of_memory
+ *   asks its oom_notify_list; or NULL. It may neither sleep nor wait for a
+ *   lock.
  *
  * The rest is reclaim's own.
  */
@@ -242,12 +246,13 @@ struct mem_shrinker {
     int idle[2];                       /* direct and background passes gave nothing */
     uint64_t idle_at[2];               /* `changes` before each pass */
     struct mem_shrinker_counts counts; /* since boot */
+    uint32_t (*last)(struct mem_shrinker *s);
 };
 
 /* The initializer of a shrinker's record, reclaim's own members zero;
- * `scan` and `changes` may be NULL. */
+ * `scan` and `changes` may be NULL, and `last` is set after it. */
 #define MEM_SHRINKER_INIT(name, shrink, scan, changes) \
-    {(shrink), NULL, (name), (scan), (changes), {0, 0}, {0, 0}, {0, 0, 0, 0, 0, 0, 0}}
+    {(shrink), NULL, (name), (scan), (changes), {0, 0}, {0, 0}, {0, 0, 0, 0, 0, 0, 0}, NULL}
 
 /** Register `s`, which reclaim then asks after the caches, the later
  * registered first; `s` must not be registered already. */
@@ -463,7 +468,8 @@ int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg)
  * it for `reason`, an OOM_ value, with the big lock held. Returns 2 when one
  * was ended, with its record in `*victim` when `victim` is not NULL, 1 when
  * the pages of an earlier victim among them are still to come back
- * (`mem_oom_dying_in`), and 0 when none may be ended. The kernel log records
+ * (`mem_oom_dying_in`) or, with a NULL `member`, the shrinkers' `last` gave
+ * frames that spare one, and 0 when none may be ended. The kernel log records
  * the victim with its sizes and the reason, and for 0 the calling process,
  * whose allocation is refused, but for OOM_STALL and OOM_SWAP, which refuse
  * none; at most 10 such refusals in 5 seconds are logged, every one counted.

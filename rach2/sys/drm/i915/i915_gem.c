@@ -107,7 +107,8 @@ static void page_wait_end(struct drm_i915_private *i915, int refused)
  * make no progress, or nothing was left to reclaim for a quarter of a second
  * (`object_reclaim`), in which the few pages that come and go do not start
  * the quarter again. A caller that began to wait beside another does so
- * twice (`page_wait_begin`). -ENOMEM then, with no victim chosen, as Linux's
+ * twice (`page_wait_begin`), and the parser's idle shadows go before a page
+ * is refused. -ENOMEM then, with no victim chosen, as Linux's
  * __GFP_RETRY_MAYFAIL leaves the program to give its buffers back. Pages
  * taken before a failure stay with the object, as Linux's stay in its shmem
  * file. -EINTR on SIGKILL. -EFAULT when the object stopped being WILLNEED
@@ -122,7 +123,7 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
     struct drm_i915_private *i915 = to_i915(obj->base.dev);
     uint32_t n = (uint32_t)(obj->base.size >> PAGE_SHIFT), i = 0;
     uint32_t failures = 0;
-    int shrunk = 0, taken, progress, bare = 0, waits = 0;
+    int shrunk = 0, taken, progress, bare = 0, waits = 0, last = 0;
     int32_t rc = 0;
     uint64_t since = 0; /* the tick from which nothing was left, with `bare` */
 
@@ -146,12 +147,17 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
             waits = page_wait_begin(i915);
         }
         if (failures == I915_RECLAIM_RETRIES) {
-            if (--waits == 0) {
+            if (waits == 2) {
+                waits = 1;
+                failures = 0;
+                bare = 0;
+            } else if (last || i915_gem_pool_last(i915) == 0) {
                 page_wait_end(i915, 1);
                 return -ENOMEM;
+            } else {
+                last = 1;
+                continue;
             }
-            failures = 0;
-            bare = 0;
         }
         if (!shrunk) {
             shrunk = 1;
