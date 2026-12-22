@@ -154,7 +154,18 @@ cleanup()
     fi
     [ -z "${hub_up:-}" ] || sweep '/usr/lib/unityhub/' "$hub_before"
     [ -z "${out:-}" ] || rm -f "$out/env"
-    [ -z "$work" ] || rm -rf "$work"
+    # gvfsd-fuse and the document portal, which the desktop's bus started,
+    # mount in the runtime directory, and a mount outlives a daemon that was
+    # killed; until it is gone it holds the scratch.
+    i=0
+    until [ -z "$work" ] || {
+        awk -v w="$work/" 'index($2, w) == 1 { print $2 }' /proc/mounts | sort -r |
+            while read -r m; do umount -l "$m" 2> /dev/null; done
+        rm -rf --one-file-system "$work" 2> /dev/null
+    } || [ $i -ge 15 ]; do
+        i=$((i + 1))
+        sleep 1
+    done
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
