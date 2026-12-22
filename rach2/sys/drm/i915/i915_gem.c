@@ -87,9 +87,11 @@ static int object_reclaim(void)
  * file. -EINTR on SIGKILL. -EFAULT when the object stopped being WILLNEED
  * while the purge or reclaim slept, since a purge may have taken earlier
  * pages. The caller may hold the GEM lock: reclaim tries other devices'
- * locks and swap writes need no GEM lock. May sleep.
+ * locks and swap writes need no GEM lock. With `may_unlock`, the caller
+ * has only a reference to this object and may let the GEM lock go for
+ * direct reclaim, before any binding or domain change. May sleep.
  */
-static int32_t object_get_pages(struct drm_i915_gem_object *obj)
+static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
 {
     struct drm_i915_private *i915 = to_i915(obj->base.dev);
     uint32_t n = (uint32_t)(obj->base.size >> PAGE_SHIFT), i = 0;
@@ -125,7 +127,10 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj)
                 i915_gem_unlock(i915, taken);
             }
         } else {
+            int dropped = may_unlock ? i915_gem_lock_drop(i915) : 0;
+
             progress = object_reclaim();
+            i915_gem_lock_retake(i915, dropped);
             if (progress >= 0) {
                 bare = 0;
                 failures = progress ? 0 : failures + 1u;
@@ -139,6 +144,9 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj)
         if (signal_kill_pending()) {
             return -EINTR;
         }
+        if (obj->base.dev->unplugged) {
+            return -ENODEV;
+        }
         if (obj->madv != I915_MADV_WILLNEED) {
             return -EFAULT; /* made purgeable, or purged, while it slept */
         }
@@ -146,7 +154,7 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj)
     return 0;
 }
 
-int32_t i915_gem_object_pin_pages(struct drm_i915_gem_object *obj)
+int32_t i915_gem_object_pin_pages_reclaim(struct drm_i915_gem_object *obj, int may_unlock)
 {
     uint32_t n = (uint32_t)(obj->base.size >> PAGE_SHIFT);
     struct dma_buf *buf = obj->base.import;
@@ -183,10 +191,16 @@ int32_t i915_gem_object_pin_pages(struct drm_i915_gem_object *obj)
             }
         }
     } else {
-        err = object_get_pages(obj);
+        err = object_get_pages(obj, may_unlock);
         if (err != 0) {
             kfree(frames);
             return err;
+        }
+        if (obj->frames) {
+            /* Another caller finished the pin during reclaim. */
+            kfree(frames);
+            obj->pages_pin_count++;
+            return 0;
         }
         for (i = 0; i < n; i++) {
             frames[i] = shmem_resident(&obj->pages, i);
@@ -215,6 +229,11 @@ int32_t i915_gem_object_pin_pages(struct drm_i915_gem_object *obj)
     obj->pin = pin;
     obj->pages_pin_count = 1;
     return 0;
+}
+
+int32_t i915_gem_object_pin_pages(struct drm_i915_gem_object *obj)
+{
+    return i915_gem_object_pin_pages_reclaim(obj, 0);
 }
 
 void i915_gem_object_unpin_pages(struct drm_i915_gem_object *obj)
@@ -1220,8 +1239,8 @@ int32_t i915_gem_pread_ioctl(struct drm_device *dev, void *data, struct drm_file
     struct drm_i915_gem_pread *args = (struct drm_i915_gem_pread *)data;
     struct drm_i915_gem_object *obj;
     int32_t err;
+    int taken;
 
-    (void)dev;
     if (args->size == 0) {
         return 0;
     }
@@ -1234,6 +1253,7 @@ int32_t i915_gem_pread_ioctl(struct drm_device *dev, void *data, struct drm_file
     if (!obj) {
         return -ENOENT;
     }
+    taken = i915_gem_lock(to_i915(dev));
     if (args->offset > obj->base.size || args->size > obj->base.size - args->offset) {
         err = -EINVAL;
     } else if (i915_gem_object_is_userptr(obj)) {
@@ -1241,14 +1261,21 @@ int32_t i915_gem_pread_ioctl(struct drm_device *dev, void *data, struct drm_file
         err = -EINVAL;
     } else {
         err = i915_gem_object_wait(obj, 0, -1);
+        if (err == 0 && !obj->base.import) {
+            err = i915_gem_object_pin_pages_reclaim(obj, taken);
+        }
         if (err == 0) {
             err = shmem_pread(obj, args);
             if (err == -EFAULT || err == -ENODEV) {
                 err = gtt_rw(obj, args->offset, args->size, args->data_ptr, 0);
             }
+            if (!obj->base.import) {
+                i915_gem_object_unpin_pages(obj);
+            }
         }
     }
     i915_gem_object_put(obj);
+    i915_gem_unlock(to_i915(dev), taken);
     return err;
 }
 
@@ -1266,8 +1293,8 @@ int32_t i915_gem_pwrite_ioctl(struct drm_device *dev, void *data, struct drm_fil
     struct drm_i915_gem_pwrite *args = (struct drm_i915_gem_pwrite *)data;
     struct drm_i915_gem_object *obj;
     int32_t err;
+    int taken;
 
-    (void)dev;
     if (args->size == 0) {
         return 0;
     }
@@ -1280,6 +1307,7 @@ int32_t i915_gem_pwrite_ioctl(struct drm_device *dev, void *data, struct drm_fil
     if (!obj) {
         return -ENOENT;
     }
+    taken = i915_gem_lock(to_i915(dev));
     if (args->offset > obj->base.size || args->size > obj->base.size - args->offset) {
         err = -EINVAL;
     } else if (i915_gem_object_is_userptr(obj)) {
@@ -1288,6 +1316,9 @@ int32_t i915_gem_pwrite_ioctl(struct drm_device *dev, void *data, struct drm_fil
         err = shmem_pwrite_unpinned(obj, args);
         if (err == -ENODEV) {
             err = i915_gem_object_wait(obj, 1, -1);
+            if (err == 0 && !obj->base.import) {
+                err = i915_gem_object_pin_pages_reclaim(obj, taken);
+            }
             if (err == 0) {
                 err = -EFAULT;
                 if (obj->base.import || i915_gem_cpu_write_needs_clflush(obj)) {
@@ -1296,10 +1327,14 @@ int32_t i915_gem_pwrite_ioctl(struct drm_device *dev, void *data, struct drm_fil
                 if ((err == -EFAULT || err == -ENOSPC) && !obj->base.import) {
                     err = shmem_pwrite(obj, args);
                 }
+                if (!obj->base.import) {
+                    i915_gem_object_unpin_pages(obj);
+                }
             }
         }
     }
     i915_gem_object_put(obj);
+    i915_gem_unlock(to_i915(dev), taken);
     return err;
 }
 
@@ -1480,10 +1515,20 @@ int32_t i915_gem_object_pin_to_display(struct drm_i915_gem_object *obj,
                                        struct i915_vma **vma)
 {
     int32_t err;
+    int shmem = !obj->base.import && !i915_gem_object_is_userptr(obj);
 
+    if (shmem) {
+        err = i915_gem_object_pin_pages_reclaim(obj, 1);
+        if (err != 0) {
+            return err;
+        }
+    }
     /* The display engine does not snoop the LLC, so it reads memory. */
     err = i915_gem_object_set_cache_level(obj, I915_CACHE_NONE);
     if (err != 0) {
+        if (shmem) {
+            i915_gem_object_unpin_pages(obj);
+        }
         return err;
     }
     /* A plane of a chip without a GMCH reads anywhere in the GTT, so the
@@ -1496,6 +1541,9 @@ int32_t i915_gem_object_pin_to_display(struct drm_i915_gem_object *obj,
         if (err != 0) {
             err = i915_vma_pin(obj, 0, 0, 0, align, vma);
         }
+    }
+    if (shmem) {
+        i915_gem_object_unpin_pages(obj);
     }
     if (err != 0) {
         return err;
@@ -1546,8 +1594,8 @@ int32_t i915_gem_set_domain_ioctl(struct drm_device *dev, void *data, struct drm
     uint32_t read = args->read_domains, write = args->write_domain;
     struct drm_i915_gem_object *obj;
     int32_t err;
+    int taken;
 
-    (void)dev;
     if ((write | read) & I915_GEM_GPU_DOMAINS) {
         return -EINVAL;
     }
@@ -1561,6 +1609,7 @@ int32_t i915_gem_set_domain_ioctl(struct drm_device *dev, void *data, struct drm
     if (!obj) {
         return -ENOENT;
     }
+    taken = i915_gem_lock(to_i915(dev));
     if (i915_gem_object_is_userptr(obj)) {
         /* As Linux, for a userptr object, which Mesa asks whether its
          * memory is still there: its pages pinned, and its work waited
@@ -1571,11 +1620,12 @@ int32_t i915_gem_set_domain_ioctl(struct drm_device *dev, void *data, struct drm
             err = i915_gem_object_wait(obj, write != 0, -1);
         }
         i915_gem_object_put(obj);
+        i915_gem_unlock(to_i915(dev), taken);
         return err;
     }
     err = i915_gem_object_wait(obj, write != 0, -1);
     if (err == 0) {
-        err = i915_gem_object_pin_pages(obj);
+        err = i915_gem_object_pin_pages_reclaim(obj, taken);
     }
     if (err == 0) {
         if (obj->write_domain != read) {
@@ -1590,6 +1640,7 @@ int32_t i915_gem_set_domain_ioctl(struct drm_device *dev, void *data, struct drm
         i915_gem_object_unpin_pages(obj);
     }
     i915_gem_object_put(obj);
+    i915_gem_unlock(to_i915(dev), taken);
     return err;
 }
 
@@ -1974,11 +2025,8 @@ void i915_gem_unplug(struct drm_i915_private *i915)
 
 I915_GEM_LOCKED(i915_gem_create_ioctl)
 I915_GEM_LOCKED(i915_gem_create_ext_ioctl)
-I915_GEM_LOCKED(i915_gem_pread_ioctl)
-I915_GEM_LOCKED(i915_gem_pwrite_ioctl)
 I915_GEM_LOCKED(i915_gem_mmap_ioctl)
 I915_GEM_LOCKED(i915_gem_mmap_offset_ioctl)
-I915_GEM_LOCKED(i915_gem_set_domain_ioctl)
 I915_GEM_LOCKED(i915_gem_sw_finish_ioctl)
 I915_GEM_LOCKED(i915_gem_set_tiling_ioctl)
 I915_GEM_LOCKED(i915_gem_get_tiling_ioctl)
@@ -1989,7 +2037,8 @@ I915_GEM_LOCKED(i915_gem_get_aperture_ioctl)
 I915_GEM_LOCKED(i915_gem_userptr_ioctl)
 
 /* All rows run without the big lock, as Linux's i915 table. The buffer
- * wrappers hold the GEM mutex; EXECBUFFER2 takes it between its copies.
+ * handlers and wrappers hold the GEM mutex; EXECBUFFER2 prepares its
+ * page pins before placement, which holds the mutex through submission.
  * BUSY uses the handle and reservation locks, MADVISE the reservation and
  * GEM locks, contexts their file's mutex and the GEM mutex for their state,
  * and THROTTLE the context mutex and engine locks. REG_READ has forcewake's
@@ -2029,15 +2078,15 @@ const struct drm_ioctl_desc i915_ioctls[I915_NUM_IOCTLS] = {
      "I915_GEM_CREATE"},
     {DRM_IOCTL_I915_GEM_CREATE_EXT, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_create_ext_ioctl_gem,
      "I915_GEM_CREATE_EXT"},
-    {DRM_IOCTL_I915_GEM_PREAD, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_pread_ioctl_gem,
+    {DRM_IOCTL_I915_GEM_PREAD, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_pread_ioctl,
      "I915_GEM_PREAD"},
-    {DRM_IOCTL_I915_GEM_PWRITE, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_pwrite_ioctl_gem,
+    {DRM_IOCTL_I915_GEM_PWRITE, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_pwrite_ioctl,
      "I915_GEM_PWRITE"},
     {DRM_IOCTL_I915_GEM_MMAP, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_mmap_ioctl_gem,
      "I915_GEM_MMAP"},
     {DRM_IOCTL_I915_GEM_MMAP_OFFSET, DRM_RENDER_ALLOW | DRM_UNLOCKED,
      i915_gem_mmap_offset_ioctl_gem, "I915_GEM_MMAP_OFFSET"},
-    {DRM_IOCTL_I915_GEM_SET_DOMAIN, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_set_domain_ioctl_gem,
+    {DRM_IOCTL_I915_GEM_SET_DOMAIN, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_set_domain_ioctl,
      "I915_GEM_SET_DOMAIN"},
     {DRM_IOCTL_I915_GEM_SW_FINISH, DRM_RENDER_ALLOW | DRM_UNLOCKED, i915_gem_sw_finish_ioctl_gem,
      "I915_GEM_SW_FINISH"},

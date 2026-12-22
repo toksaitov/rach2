@@ -2116,7 +2116,137 @@ static void retire_in_caller(void)
     close_handle(&file_a, b);
 }
 
-int main(void)
+/* The batch and mapping of the caller that runs during reclaim. */
+static uint32_t reclaim_batch, reclaim_page;
+static vma_t reclaim_map;
+
+/** Another caller's submission and mapping fault while reclaim sleeps. */
+static void reclaim_other(void)
+{
+    frame_limit = 0;
+    CHECK(!dev_a->gem.lock.owner, "reclaim: the device lock is free");
+    if (dev_a->gem.lock.owner) {
+        return;
+    }
+    CHECK(exec1(reclaim_batch, I915_EXEC_RENDER) == 0, "reclaim: another caller submits");
+    CHECK(fault(&reclaim_map, reclaim_page++) != NULL, "reclaim: another caller faults a mapping");
+}
+
+/** Force reclaim first for an exec object, then for the parser's shadow. */
+static void submit_reclaim(void)
+{
+    struct drm_i915_gem_exec_object2 o[2];
+    struct drm_i915_gem_execbuffer2 a;
+    uint32_t b = batch_end(), t = create(&file_a, 4 * PAGE_SIZE);
+    uint32_t m = create(&file_a, 2 * PAGE_SIZE);
+    int before;
+
+    reclaim_batch = batch_end();
+    reclaim_page = 0;
+    CHECK(map(&file_a, m, I915_MMAP_OFFSET_WB, 2, &reclaim_map) == 0, "reclaim: mapping made");
+    entry_init(&o[0], t);
+    entry_init(&o[1], b);
+    args_init(&a, o, 2, I915_EXEC_RENDER);
+    before = reclaims;
+    frame_limit = frames_live + 1;
+    reclaim_sleep = reclaim_other;
+    CHECK(execbuf(&a) == 0 && reclaims > before && !reclaim_sleep,
+          "reclaim: submission with missing object pages completes");
+    idle();
+    i915_gem_pool_trim(dev_a, I915_POOL_ALL);
+    entry_init(&o[0], b);
+    args_init(&a, o, 1, I915_EXEC_RENDER);
+    a.batch_len = 8;
+    before = reclaims;
+    frame_limit = frames_live;
+    reclaim_sleep = reclaim_other;
+    CHECK(execbuf(&a) == 0 && reclaims > before && !reclaim_sleep,
+          "reclaim: submission with missing shadow pages completes");
+    frame_limit = 0;
+    reclaim_sleep = NULL;
+    idle();
+    unmap(&reclaim_map);
+    close_handle(&file_a, m);
+    close_handle(&file_a, reclaim_batch);
+    close_handle(&file_a, t);
+    close_handle(&file_a, b);
+}
+
+/* The object the second caller acts on during reclaim. */
+static uint32_t reclaim_target;
+
+/** Fill the same object's pages with a second pin. */
+static void reclaim_same(void)
+{
+    struct drm_i915_gem_object *obj = object(&file_a, reclaim_target);
+    int taken;
+
+    frame_limit = 0;
+    taken = i915_gem_lock(dev_a);
+    CHECK(taken && i915_gem_object_pin_pages(obj) == 0,
+          "reclaim: another caller pins the same object");
+    i915_gem_object_unpin_pages(obj);
+    i915_gem_unlock(dev_a, taken);
+}
+
+/** Discard the partially filled object during reclaim. */
+static void reclaim_purge(void)
+{
+    struct drm_i915_gem_madvise madv = {0};
+
+    frame_limit = 0;
+    madv.handle = reclaim_target;
+    madv.madv = I915_MADV_DONTNEED;
+    CHECK(i915_gem_madvise_ioctl(&dev_a->drm, &madv, &file_a) == 0 && !madv.retained,
+          "reclaim: another caller purges the unpinned object");
+}
+
+/** Interrupt reclaim after some of the object's pages have come. */
+static void reclaim_kill(void)
+{
+    model_killed = 1;
+}
+
+/** Revisit the object after reclaim and release every early pin on error. */
+static void submit_reclaim_races(void)
+{
+    struct drm_i915_gem_exec_object2 o[2];
+    struct drm_i915_gem_execbuffer2 a;
+    struct drm_i915_gem_object *obj;
+    uint32_t b = batch_end();
+    int i;
+    void (*hooks[])(void) = {reclaim_same, reclaim_purge, reclaim_kill};
+    int32_t results[] = {0, -EFAULT, -EINTR};
+
+    for (i = 0; i < 3; i++) {
+        reclaim_target = create(&file_a, 4 * PAGE_SIZE);
+        obj = object(&file_a, reclaim_target);
+        entry_init(&o[0], b);
+        entry_init(&o[1], reclaim_target);
+        args_init(&a, o, 2, I915_EXEC_RENDER | I915_EXEC_BATCH_FIRST);
+        frame_limit = frames_live + 1;
+        reclaim_sleep = hooks[i];
+        CHECK(execbuf(&a) == results[i] && !reclaim_sleep,
+              "reclaim: submission returns the result of the race");
+        frame_limit = 0;
+        reclaim_sleep = NULL;
+        model_killed = 0;
+        CHECK(obj->pages_pin_count == (i == 0 ? 1u : 0u),
+              "reclaim: only the successful binding holds a pin");
+        if (i == 1) {
+            CHECK(!obj->pages.held && !obj->frames && obj->madv == __I915_MADV_PURGED,
+                  "reclaim: a purge leaves no pages");
+        }
+        if (i == 2) {
+            CHECK(obj->pages.held && !obj->frames, "reclaim: partial pages remain after a signal");
+        }
+        idle();
+        close_handle(&file_a, reclaim_target);
+    }
+    close_handle(&file_a, b);
+}
+
+int main(int argc, char **argv)
 {
     uint32_t tl;
     int before;
@@ -2128,6 +2258,12 @@ int main(void)
     chip_write_hook = ring_write;
     CHECK(i915_gt_init(dev_a) == 0, "setup: the rings start");
     CHECK(i915_driver_open(&dev_a->drm, &file_a) == 0, "setup: the file opened");
+    if (argc == 2 && k_strlen(argv[1]) == 7 && memcmp(argv[1], "reclaim", 7) == 0) {
+        submit_reclaim();
+        submit_reclaim_races();
+        printf("%s: %s\n", MODEL_TEST, failures ? "failed" : "ok");
+        return failures != 0;
+    }
     long_lri();
     rings();
     /* The PPGTT's tables, made as buffers are bound, stay with the rings,
@@ -2152,6 +2288,8 @@ int main(void)
     park_per_call();
     retire_in_caller();
     timeout_retirement();
+    submit_reclaim();
+    submit_reclaim_races();
     park_after_delay();
     idle();
     /* The pool keeps its shadows past the rows until the GT parks. */

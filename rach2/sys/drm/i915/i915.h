@@ -43,8 +43,11 @@
  * the big lock goes at every sleep, so that what a waiter waits on, the
  * heartbeat's reset among it, never waits on the waiter; so a holder looks
  * again after a wait at what it found before. Reclaim only tries it, as
- * Linux's shrinker only tries its locks. The engines' requests, rings and
- * submission are under each engine's `lock`.
+ * Linux's shrinker only tries its locks. A caller preparing a shmem pin
+ * before touching bindings or domains may also let it go during direct
+ * reclaim; its object reference keeps the object alive, and after the
+ * wait the pages and madvise state are looked up again. The engines'
+ * requests, rings and submission are under each engine's `lock`.
  *
  * The order, outermost first: the big lock; a DRM device's `mode_lock`;
  * a file's context list lock (`struct i915_file`); the GEM lock, then the
@@ -2627,6 +2630,12 @@ extern const struct drm_ioctl_desc i915_ioctls[I915_NUM_IOCTLS];
  */
 int32_t i915_gem_object_pin_pages(struct drm_i915_gem_object *obj);
 
+/** As `i915_gem_object_pin_pages`, with the GEM lock held on entry and
+ * return. `may_unlock` allows it to drop the lock during shmem reclaim.
+ * The caller must hold a reference and no state that depends on the GEM
+ * lock staying held. Imports and userptr objects keep their usual path. */
+int32_t i915_gem_object_pin_pages_reclaim(struct drm_i915_gem_object *obj, int may_unlock);
+
 /** Drop a pin `i915_gem_object_pin_pages` took; a userptr object's stale
  * frames go with the last. */
 void i915_gem_object_unpin_pages(struct drm_i915_gem_object *obj);
@@ -4211,7 +4220,9 @@ int32_t i915_gem_dumb_create(struct drm_file *file, struct drm_device *dev,
  * room there needs no wait and anywhere in the GTT otherwise, as Linux
  * binds it on a chip without a GMCH, or the remapped view `remap`,
  * anywhere. The binding in `*vma`, pinned, which
- * `i915_vma_unpin` lets go. 0 or the binding's error.
+ * `i915_vma_unpin` lets go. The framebuffer holds a reference and fixes
+ * the layout while the GEM lock may go for shmem reclaim before the
+ * cache level is changed. 0 or the binding's error.
  */
 int32_t i915_gem_object_pin_to_display(struct drm_i915_gem_object *obj,
                                        const struct i915_remap_info *remap, uint32_t align,

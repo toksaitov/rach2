@@ -45,7 +45,7 @@ int32_t i915_gem_object_cpu_access(struct drm_gem_object *base, uint64_t flags)
     struct drm_i915_gem_object *obj = (struct drm_i915_gem_object *)base;
     struct drm_i915_private *i915 = to_i915(base->dev);
     int taken = i915_gem_lock(i915);
-    int32_t err = i915_gem_object_pin_pages(obj);
+    int32_t err = i915_gem_object_pin_pages_reclaim(obj, taken);
 
     if (err != 0) {
         i915_gem_unlock(i915, taken);

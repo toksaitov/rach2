@@ -59,7 +59,8 @@ struct eb_vma {
     struct i915_vma *vma;
     uint32_t flags; /* the entry's EXEC_OBJECT_ flags and the EB_ ones */
     struct drm_i915_gem_relocation_entry *relocs;
-    uint8_t *moved; /* in the same allocation as `relocs` */
+    uint8_t *moved;       /* in the same allocation as `relocs` */
+    uint8_t pages_pinned; /* a pin kept until the call ends */
 };
 
 /*
@@ -120,6 +121,7 @@ struct eb {
     size_t nfences;
     struct drm_i915_gem_object *shadow;
     struct i915_vma *shadow_vma;
+    uint8_t shadow_pinned;
     struct sync_file *out; /* the out-fence's file, attached after the lock */
 };
 
@@ -1370,7 +1372,7 @@ uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how)
 /**
  * Check the batch before it runs, as Linux's eb_parse on graphics 7: a
  * batch whose length the call gives, on an engine that parses, whoever the
- * caller is, is copied to a shadow of at least its length and the
+ * caller is, is copied to the pinned shadow of at least its length and the
  * trampoline's from the GT's pool (`pool_get`, as Linux's eb_parse takes
  * it from intel_gt_get_buffer_pool, i915_gem_execbuffer.c:2298-2303),
  * bound in the global GTT, which runs in its place (i915_cmd_parser); any
@@ -1387,17 +1389,8 @@ static int32_t eb_parse(struct eb *eb)
     uint32_t clflush;
     int32_t err;
 
-    if (eb->args->batch_len == 0 || !i915_engine_using_cmd_parser(eb->ce->engine)) {
+    if (!eb->shadow) {
         return 0;
-    }
-    err =
-        pool_get(eb->i915, (uint64_t)eb->batch_len + I915_CMD_PARSER_TRAMPOLINE_SIZE, &eb->shadow);
-    if (err != 0) {
-        return err;
-    }
-    err = i915_gem_object_pin_pages(eb->shadow);
-    if (err != 0) {
-        return err;
     }
     err = i915_gem_object_prepare_read(ev->obj, &clflush);
     if (err == 0) {
@@ -1414,7 +1407,6 @@ static int32_t eb_parse(struct eb *eb)
     if (err == 0) {
         err = i915_vma_pin(eb->shadow, 0, 0, 0, 0, &eb->shadow_vma);
     }
-    i915_gem_object_unpin_pages(eb->shadow);
     if (err == 0) {
         eb->dispatch |= EB_DISPATCH_SECURE;
     }
@@ -1527,9 +1519,15 @@ static void eb_release(struct eb *eb)
     if (eb->shadow_vma) {
         i915_vma_unpin(eb->shadow_vma);
     }
+    if (eb->shadow_pinned) {
+        i915_gem_object_unpin_pages(eb->shadow);
+    }
     i915_gem_object_put(eb->shadow);
     for (i = 0; eb->ev && i < eb->count; i++) {
         eb_unpin(&eb->ev[i]);
+        if (eb->ev[i].pages_pinned) {
+            i915_gem_object_unpin_pages(eb->ev[i].obj);
+        }
         i915_gem_object_put(eb->ev[i].obj);
         eb->ev[i].obj = 0;
     }
@@ -1539,6 +1537,44 @@ static void eb_release(struct eb *eb)
     }
     eb_fences_put(eb);
     kfree(eb->lut);
+}
+
+/**
+ * Pin the shmem pages of the call and its shadow before placement when
+ * the steps before it succeeded (`err` is zero). Each
+ * object has a reference and no binding has been taken yet, so reclaim
+ * may give the GEM lock back. A pin keeps the pages from a purge until
+ * `eb_release`, including across the slow copy of relocations. Userptr
+ * and import pages are supplied by the binding path as before.
+ */
+static int32_t eb_pin_pages(struct eb *eb, int32_t err)
+{
+    uint32_t i;
+    int taken;
+
+    if (err != 0) {
+        return err;
+    }
+    taken = i915_gem_lock(eb->i915);
+    for (i = 0; i < eb->count && err == 0; i++) {
+        struct eb_vma *ev = &eb->ev[i];
+
+        if (ev->obj->base.import || i915_gem_object_is_userptr(ev->obj)) {
+            continue;
+        }
+        err = i915_gem_object_pin_pages_reclaim(ev->obj, taken);
+        ev->pages_pinned = err == 0;
+    }
+    if (err == 0 && eb->args->batch_len && i915_engine_using_cmd_parser(eb->ce->engine)) {
+        err = pool_get(eb->i915, (uint64_t)eb->batch_len + I915_CMD_PARSER_TRAMPOLINE_SIZE,
+                       &eb->shadow);
+        if (err == 0) {
+            err = i915_gem_object_pin_pages_reclaim(eb->shadow, taken);
+            eb->shadow_pinned = err == 0;
+        }
+    }
+    i915_gem_unlock(eb->i915, taken);
+    return err;
 }
 
 /* What `eb_locked` returns when an object moved before the relocations
@@ -1560,6 +1596,9 @@ static int32_t eb_locked(struct eb *eb, int32_t err, struct dma_fence *in, int32
 {
     uint32_t i;
 
+    if (err == 0 && eb->i915->drm.unplugged) {
+        err = -ENODEV;
+    }
     if (err == 0) {
         err = eb_reserve(eb);
     }
@@ -1589,7 +1628,8 @@ static int32_t eb_locked(struct eb *eb, int32_t err, struct dma_fence *in, int32
  * its state on the engine found, the objects looked up and, unless
  * I915_EXEC_NO_RELOC says the program's offsets are right, their
  * relocations copied in, all before the GEM lock is taken, as Linux's
- * (gem/i915_gem_execbuffer.c:3438-3450); then `eb_locked`'s part and the
+ * (gem/i915_gem_execbuffer.c:3438-3450); the page pins prepared next with
+ * direct reclaim outside the GEM lock; then `eb_locked`'s part and the
  * call's release under it, and the out-fence's descriptor after. With
  * I915_EXEC_NO_RELOC the relocations are read only when an object has
  * moved, as Linux's eb_relocate_parse reads them only then
@@ -1644,6 +1684,7 @@ static int32_t eb_do(struct eb *eb)
     if (err == 0 && eb->has_reloc) {
         err = eb_relocs_copy(eb);
     }
+    err = eb_pin_pages(eb, err);
     taken = i915_gem_lock(eb->i915);
     err = eb_locked(eb, err, in, out_fd);
     if (err == EB_COPY_RELOCS) {

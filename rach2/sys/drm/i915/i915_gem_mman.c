@@ -234,7 +234,15 @@ static int gtt_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
      * then the userfault wakeref's 250 ms. */
     i915_rpm_get(i915);
     taken = i915_gem_lock(i915);
-    err = gtt_fault_pin(obj, pgoff, &vma);
+    if (obj->base.import) {
+        err = gtt_fault_pin(obj, pgoff, &vma);
+    } else {
+        err = i915_gem_object_pin_pages_reclaim(obj, taken);
+        if (err == 0) {
+            err = gtt_fault_pin(obj, pgoff, &vma);
+            i915_gem_object_unpin_pages(obj);
+        }
+    }
     if (err != 0) {
         i915_gem_unlock(i915, taken);
         i915_rpm_put(i915);
