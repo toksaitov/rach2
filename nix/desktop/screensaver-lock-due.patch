@@ -1,0 +1,52 @@
+--- a/src/gs-listener-wayland.c
++++ b/src/gs-listener-wayland.c
+@@ -58,6 +58,7 @@
+     GSPrefs *prefs;
+     GHashTable *alarms;
+     gboolean enabled;
++    gboolean input; /* some came since the saver activated */
+     guint timeout;
+     guint lock_timeout;
+     XfwScreen *screen;
+@@ -150,6 +151,7 @@
+ 
+ static void
+ manager_activated (GSListenerWayland *listener) {
++    listener->input = FALSE;
+     if (listener->prefs->lock_with_saver_enabled) {
+         if (listener->lock_timeout == 0) {
+             gs_debug ("Saver activated, lock-with-saver enabled and lock-timeout == 0, emitting lock signal");
+@@ -164,6 +166,12 @@
+ 
+ static void
+ manager_deactivated (GSListenerWayland *listener) {
++    if (!listener->input && alarm_is_active (listener, ALARM_LOCK)) {
++        /* SimulateUserActivity showed the desktop, which is no input here: the
++         * lock comes when it was due, unless input comes before it */
++        gs_debug ("Saver deactivated without input, the lock is still due");
++        return;
++    }
+     alarm_remove (listener, ALARM_DEACTIVATE);
+     alarm_remove (listener, ALARM_LOCK);
+     if (listener->enabled) {
+@@ -312,6 +320,19 @@
+ notification_resumed (void *data,
+                       struct ext_idle_notification_v1 *notification) {
+     Alarm *alarm = data;
++    GSListenerWayland *listener = alarm->listener;
++
++    if (alarm->id == ALARM_DEACTIVATE) {
++        gboolean active;
++
++        listener->input = TRUE;
++        g_object_get (listener->manager, "active", &active, NULL);
++        if (!active) {
++            gs_debug ("User activity detected, the lock is no longer due");
++            manager_deactivated (listener);
++            return;
++        }
++    }
+     gs_debug ("User activity detected, emitting poke signal");
+-    g_signal_emit_by_name (alarm->listener, "poke");
++    g_signal_emit_by_name (listener, "poke");
+ }

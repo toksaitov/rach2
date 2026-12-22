@@ -60,5 +60,8 @@ pkgs.xfce4-screensaver.overrideAttrs (old: {
     # with a protocol error, as when a client of another size takes a locked
     # remote desktop, which then stayed locked and black.
     ./screensaver-resize.patch
+    # A call of SimulateUserActivity put off a lock that was due some minutes
+    # after the saver, though nobody was there.
+    ./screensaver-lock-due.patch
   ];
 })
