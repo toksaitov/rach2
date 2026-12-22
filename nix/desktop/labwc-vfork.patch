@@ -7,15 +7,18 @@ hold of its big lock, so on a slow processor each press of a volume key, which
 starts pactl, interrupted the sound that played. A vfork child runs on labwc's
 memory, and nothing is copied; labwc waits until the program has replaced it.
 
-The program gets what fork gave it: the session of its own that a process
-between it and labwc leads, which ends at once, so that the program is no child
+The program gets what it got before: a session of its own, whose leader is a
+process between it and labwc that ends at once, so that the program is no child
 of labwc's and leaves no zombie; no signal blocked and SIGPIPE's default
 action; labwc's descriptors, or the pipe and /dev/null; the first limit of open
 files; and oom_score_adj 0 when labwc's is below 0. The process between starts
 the program with a second vfork, since a fork there would copy the map after
-all. Until the program runs, the new process makes system calls only and logs
-nothing: a call that fails is noted in labwc's memory, and labwc logs it, a
-program that cannot be run too, which was silent for a key.
+all.
+
+Until the program runs, the new process makes system calls only and logs
+nothing. It notes a call that fails in labwc's memory, and labwc logs it, so a
+key whose program is missing is now in the log. labwc also waits while the
+program's file is opened, where it waited for the copies before.
 
 Xwayland, which wlroots starts once, still comes from a fork.
 ---
