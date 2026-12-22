@@ -1,4 +1,5 @@
-/** Run one opener until it waits, then resume it after the writer returns. */
+/** Run one opener until it waits, then resume it, to its next wait or, once
+ * the writer returns, to its end. */
 #include <stdlib.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -63,13 +64,28 @@ void open_thread_start(void (*fn)(void))
 }
 
 /** Called by the opener inside the kernel's namespace-lock wait: tell the
- * writer it stopped and block until `open_thread_finish`. */
+ * writer it stopped and block until `open_thread_resume` or
+ * `open_thread_finish`. */
 void open_thread_wait(void)
 {
     lock();
     stopped = 1;
     wake();
     while (!resumed)
+        wait();
+    resumed = 0;
+    unlock();
+}
+
+/** Resume the opener and wait until it waits again or returns.
+ * `open_thread_finish` still joins its thread. */
+void open_thread_resume(void)
+{
+    lock();
+    stopped = 0;
+    resumed = 1;
+    wake();
+    while (!stopped)
         wait();
     unlock();
 }

@@ -1,6 +1,6 @@
 /**
- * The KRFFS root's data operations under the mount's lock, and the order the
- * lock is taken in.
+ * The KRFFS root's data operations under the mount's lock, and the lock's
+ * handoff to a waiter.
  *
  * The rule of `mk/host-fixtures.mk` extracts from `rach2/sys/fs/vfs.c`,
  * unchanged, the root adapter's five data operations, `kfs_read`,
@@ -22,12 +22,15 @@
  *
  * The last row is the lock's line. A holder lets the lock go while another
  * process waits for it and takes it again at once, as a writer filling one
- * module after another does: the waiter must have the lock before the holder
- * has it back, or it waits for as long as the writer writes. Two host threads
+ * module after another does. The freed lock is whoever's runs first, so the
+ * holder has it back; but the waiter, once it has waited 4 ms, asks for the
+ * next give to hand it the lock, and must then have it before the holder has
+ * it back, or it waits for as long as the writer writes. Two host threads
  * stand for the two processes, and one runs at a time, as in the kernel, where
  * a process in a system call gives way only where it sleeps: the waiter runs
- * until it sleeps in the lock's wait, and the holder runs until it waits for
- * its own turn, where the waiter is resumed and runs to its end.
+ * until it sleeps in the lock's wait, runs again to ask and sleeps once more,
+ * and the holder runs until it waits for its own turn, where the waiter is
+ * resumed and runs to its end.
  */
 #include "fs/krffs.c"
 #include "fs/vfs.h"
@@ -40,6 +43,7 @@ extern int printf(const char *format, ...);
 extern void exit(int status);
 extern void open_thread_start(void (*fn)(void));
 extern void open_thread_wait(void);
+extern void open_thread_resume(void);
 extern void open_thread_finish(void);
 
 int pc_sync_wait(void);
@@ -61,6 +65,8 @@ static int reached, unlocked, repoints;
 static int line_row_runs, waiter_sleeps, waiter_asleep;
 static char taken[3];
 static int ntaken;
+/* The clock, in microseconds, which only the line row moves. */
+static uint32_t now_us;
 
 /** Record a failed row, named by the operation it is about. */
 static void check_op(int ok, const char *op, const char *what)
@@ -158,9 +164,10 @@ void vfs_repoint(struct vfs_mount *mnt, const void *from, void *to)
  *
  * Outside the line row nobody else takes the lock, so nobody may wait for it; a
  * wait there ends the test with status 2. In the line row the waiter sleeps
- * once, and the thread that stands for it stops here until the holder resumes
- * it; the holder waits only for its own turn, behind the waiter, and its sleep
- * is where the waiter runs.
+ * twice, before and after it asks for the handoff, and the thread that stands
+ * for it stops here until the holder resumes it, each time with something to
+ * do; the holder waits only for its own turn, behind the waiter, and its
+ * sleep is where the waiter runs.
  */
 /* The threads asleep in the lock's wait, for `wq_active`; changed only
  * across a hand-off of the threads' mutex (krffs_open_threads.c). */
@@ -174,7 +181,7 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
         exit(2);
     }
     if (current_proc == &waiter) {
-        if (++waiter_sleeps > 1) {
+        if (++waiter_sleeps > 2) {
             printf("krffs-root-lock: fail: the waiter was woken to a lock it could not take\n");
             exit(2);
         }
@@ -182,6 +189,7 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
         asleep++;
         open_thread_wait();
         asleep--;
+        check_op(cond(arg), "vfs_ns_lock", "wakes the waiter to take the lock or to ask for it");
         return 0;
     }
     if (!waiter_asleep) {
@@ -227,11 +235,18 @@ int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const c
     return 0;
 }
 
-/** The clock, which the lock reads for its record of holds; these rows
- * make no disk wait, so no hold is recorded. */
+/** The clock, by which the lock's first waiter knows when to ask for the
+ * handoff. */
 uint32_t timer_now_us(void)
 {
-    return 0;
+    return now_us;
+}
+
+/** Make the queue a waiter sleeps on, which nothing here reads: a sleeper
+ * stops its thread. */
+void wait_queue_init(wait_queue_t *wq)
+{
+    (void)wq;
 }
 
 /** The cycle counter: the clock's microseconds, a cycle each. */
@@ -407,7 +422,10 @@ static void wait_for_lock(void)
 
 /**
  * The holder lets the lock go while the waiter sleeps for it, and takes it
- * again at once. The waiter must take it first.
+ * again at once, twice. The first time the holder has it back. The waiter
+ * then runs, 5 ms after it came, past the 4 ms of its patience, finds the
+ * lock taken and asks for it, so the second time the waiter must have it
+ * first.
  */
 static void line_row(void)
 {
@@ -422,6 +440,20 @@ static void line_row(void)
     vfs_ns_unlock(&mount);
     vfs_ns_lock(&mount);
     took('H');
+    check_op(ntaken == 1 && waiter_asleep, "vfs_ns_lock",
+             "gives a freed lock to the process that runs");
+    now_us += 5000;
+    if (waiter_asleep) {
+        waiter_asleep = 0;
+        current_proc = &waiter;
+        open_thread_resume();
+        current_proc = &writer;
+    }
+    check_op(waiter_asleep && ntaken == 1, "vfs_ns_lock",
+             "keeps the waiter that asks for the lock waiting while it is held");
+    vfs_ns_unlock(&mount);
+    vfs_ns_lock(&mount);
+    took('H');
     vfs_ns_unlock(&mount);
     if (waiter_asleep) {
         waiter_asleep = 0;
@@ -429,8 +461,8 @@ static void line_row(void)
         open_thread_finish();
         current_proc = &writer;
     }
-    check_op(ntaken == 2 && taken[0] == 'W' && taken[1] == 'H', "vfs_ns_lock",
-             "serves a waiter before a holder that let the lock go and asked again");
+    check_op(ntaken == 3 && taken[1] == 'W' && taken[2] == 'H', "vfs_ns_lock",
+             "serves a waiter that asked before a holder that let the lock go and asked again");
     check_op(mount.ns.depth == 0 && mount.ns.holder == -1, "vfs_ns_lock",
              "leaves the lock free when both are done");
     line_row_runs = 0;
@@ -445,7 +477,7 @@ int main(void)
     line_row();
     if (!failures) {
         printf("krffs-root-lock: result: pass: the five data operations hold the mount's lock, "
-               "taken in the order it was asked for\n");
+               "handed to a waiter that asked for it\n");
     }
     return failures != 0;
 }
