@@ -638,8 +638,10 @@ struct process {
      * began: a call that then fails with ENOMEM waits for reclaim and runs
      * again (`mem_call_wait`). Only the thread itself reads or writes it. */
     uint32_t call_refused;
-    /* A device object had no page for this thread's access since its last
-     * page fault began (`device_fault`): the fault raises SIGBUS. */
+    /* A device object or a file had no page for this thread's access, or a
+     * page could not be read from its file or from swap, since its last page
+     * fault began (`device_fault`, `file_fault`, `share_failed`,
+     * `swap_fault`): the fault raises SIGBUS. */
     uint32_t bus_fault;
     /* A device object could not give the page yet since its last page fault
      * began (`device_fault`): a fault from user mode returns, so that the
