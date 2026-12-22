@@ -1611,6 +1611,12 @@ static void heap_full_rows(void)
     }
     check(bcache_resident() == 60 && bcache_heap_spare() == 30,
           "and it grows again once the heap has room, with the other half to spare");
+    for (i = 0; i < 28; i++) {
+        dirty_for(&wide, 100 + i, 0, 0);
+    }
+    check(bcache_resident() == 60 && bcache_heap_spare() == 60 - (28 + 60 / 8),
+          "with many dirty the heap leaves clean ones beside them");
+    bcache_sync(&wide);
     bcache_invalidate(&wide);
     bcache_set_limit(16);
     bcache_shrink(4096, 0, &written);

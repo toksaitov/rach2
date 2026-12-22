@@ -262,16 +262,18 @@ static uint32_t bcache_limit(void)
 }
 
 /** The buffers the cache keeps from a heap that is short: half its limit,
- * and never fewer than BCACHE_MIN_BUFFERS. The dirty ones may be a fifth of
- * the limit (`vm_dirty_ratio`), so clean ones are left among those kept. A
- * cache of dirty buffers alone stops: a miss under a file system's locks
- * writes one back, and on the root image's loop device that write takes the
- * lock of the image's file, whose holder may be waiting for a buffer too. */
+ * or the dirty ones and an eighth of the limit beside them when that is
+ * more, as it can be with `vm_dirty_ratio` past 37, and never fewer than
+ * BCACHE_MIN_BUFFERS. Clean ones are so left among those kept. A cache of
+ * dirty buffers alone stops: a miss under a file system's locks writes one
+ * back, and on the root image's loop device that write takes the lock of
+ * the image's file, whose holder may be waiting for a buffer too. */
 static uint32_t heap_floor(void)
 {
-    uint32_t half = bcache_limit() / 2u;
+    uint32_t limit = bcache_limit(), kept = limit / 2u, clean = ndirty + limit / 8u;
 
-    return half < BCACHE_MIN_BUFFERS ? BCACHE_MIN_BUFFERS : half;
+    kept = kept < clean ? clean : kept;
+    return kept < BCACHE_MIN_BUFFERS ? BCACHE_MIN_BUFFERS : kept;
 }
 
 /** Whether a miss may make a buffer: the cache is under its limit, and the

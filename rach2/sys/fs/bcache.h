@@ -738,7 +738,7 @@ uint64_t bcache_changes(void);
 uint32_t bcache_resident(void);
 
 /** The buffers a short kernel heap may take back: those past half the most
- * the cache makes. */
+ * the cache makes, with clean ones left beside the dirty. */
 uint32_t bcache_heap_spare(void);
 
 /** The most buffers the cache makes now, for /proc/disk. */
