@@ -50,12 +50,16 @@ Debian failed 1 page of 80, in 1 round of 10, and Rach2 5 of 80, in 3 rounds of 
 
 `fanrestart` ran after the last round of each guest's second leg, three rounds a row. Its output is the same in both, line for line, and has the host's pattern: every round of byte and short fans wrong after the marker, and of int fans after the marker's ints, only inside the marker, and none wrong with the buffers new or full of zeros.
 
+In a Rach2 guest with no GPU, on the guest's own llvmpipe, every row of the program is 0, one round a row, and the rows with the buffers new are 0 of 10 too.
+
 ## The repair
 
 `tests/graphics/runners/webgl-virgl.flakes` names the six cases, by an expression that no other subtest of the pages matches. The cases that read the file ask for the host's D3D12 renderer already. Judged again with the line, the failed case's kept output passes with nothing worse than Debian's; with one of the six lines changed to an int fan, or to a triangle strip, the page is worse again.
+
+The case ran once more with the line, on da9c860e6, and passed in 1671 s: `as-debian` found no page worse. A passing case keeps no output, so whether a fan failed in that run is not known.
 
 The line goes when the pinned Mesa has the fix. That takes `mesa-libgallium` alone, built from Ubuntu's 26.0.8-1ubuntu0.3 with 26.2's copy of the commit, 2b62e93e250e, which applies as it is. The records it touches are those that draw such fans on virgl: dEQP-GLES3's 72 `primitive_restart` cases of `triangle_fan`, and these pages in Chromium's and Firefox's chunk 4. All pass in the records, and until the fix each can fail by chance.
 
 ## Evidence
 
-[`webgl-fans/`](webgl-fans): `fanrestart.c`, built with `cc -std=gnu99 -O1 -o fanrestart fanrestart.c -ldl -lm`; its output on the host as `native-*.txt`, and in the guests as `debian-guest.txt` and `rach2-guest.txt`; `pages.txt` and `failures.txt`, each leg's and round's pages and failed subtests; and `diagnosis.diff`, the uncommitted change that gave `webgl.sh` rounds (`-R`) and a list of pages (`-P`). The Debian legs ran `debian.sh webgl -p virgl -c 8 OUT -R 5 -P 1045,1046,1047,1048,1049,1050,1051,1052 -k 1 -g -b firefox -v 2.0.1 -n 100 -x /tmp/runners/webgl-virgl.omit 1045`, and Rach2's the case with the same line.
+[`webgl-fans/`](webgl-fans): `fanrestart.c`, built with `cc -std=gnu99 -O1 -o fanrestart fanrestart.c -ldl -lm`; its output on the host as `native-*.txt`, and in the guests as `debian-guest.txt`, `rach2-guest.txt` and, with no GPU, `rach2-guest-llvmpipe.txt`; `pages.txt` and `failures.txt`, each leg's and round's pages and failed subtests; and `diagnosis.diff`, the uncommitted change that gave `webgl.sh` rounds (`-R`) and a list of pages (`-P`). The Debian legs ran `debian.sh webgl -p virgl -c 8 OUT -R 5 -P 1045,1046,1047,1048,1049,1050,1051,1052 -k 1 -g -b firefox -v 2.0.1 -n 100 -x /tmp/runners/webgl-virgl.omit 1045`, and Rach2's the case with the same line.
