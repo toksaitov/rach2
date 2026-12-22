@@ -27,7 +27,7 @@ Later starts reached the sign-in window in 20 and 23 s on Rach2, and in 53 s for
 
 The environment gets the 32-bit libXrandr. The updater of Valve's bootstrap draws its window with the 32-bit libX11, libGLX and libXrandr. When one of them does not load, the updater prints its progress to its log, and the first download shows nothing on screen. nixpkgs gives the environment no 32-bit libXrandr, and the bootstrap brings none. [Upstream record](../../../dev-log/92-apps/upstream.md#nixpkgs-steam-leaves-out-the-32-bit-libxrandr-that-the-bootstraps-updater-needs-for-its-window)
 
-The environment names the system's locale archive by its place in the store and has Valve's container share it (`LOCALE_ARCHIVE`, `PRESSURE_VESSEL_FILESYSTEMS_RO`). The session's own `LOCALE_ARCHIVE` is under `/run/current-system`, which the container does not have, so the container found no locale and compiled the user's at every start of the client and of a game. On the Lenovo a warm start to the sign-in window took 21.9 s and takes 18.3 s without that, and a cold one 24.1 s and 19.8 s.
+The environment names the system's locale archive by its place in the store and has Valve's container share it (`LOCALE_ARCHIVE`, `PRESSURE_VESSEL_FILESYSTEMS_RO`). The session's own `LOCALE_ARCHIVE` is under `/run/current-system`, which the container does not have, so the container found no locale and compiled the user's at every start of the client and of a game. On the Lenovo a warm start to the sign-in window took 19.7 s with that and takes 17.0 s without it, the medians of three starts of each in turn.
 
 ## Limits
 
