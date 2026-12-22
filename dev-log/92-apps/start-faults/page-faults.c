@@ -21,8 +21,8 @@
 
 static atomic_int ready, start, stop;
 static size_t bytes;
-static int nthreads, others, kind;
-static volatile unsigned char *maps[4];
+static int nthreads, others, kind, passes;
+static volatile unsigned char *maps[4][8];
 
 struct result {
     double elapsed, user, system;
@@ -85,7 +85,8 @@ static void *measure(void *arg)
 {
     int i = *(int *)arg;
     struct result *r = &results[i];
-    volatile unsigned char *p = maps[i];
+    volatile unsigned char *p;
+    int pass;
     struct timespec first, last;
     struct rusage before, after;
     unsigned int sum = 0;
@@ -99,12 +100,15 @@ static void *measure(void *arg)
         sched_yield();
     if (getrusage(RUSAGE_THREAD, &before) || clock_gettime(CLOCK_MONOTONIC, &first))
         fail("clock");
-    if (kind == 1) {
-        for (j = 0; j < bytes; j += PAGE)
-            sum += p[j];
-    } else {
-        for (j = 0; j < bytes; j += PAGE)
-            p[j] = 2;
+    for (pass = 0; pass < passes; pass++) {
+        p = maps[i][pass];
+        if (kind == 1) {
+            for (j = 0; j < bytes; j += PAGE)
+                sum += p[j];
+        } else {
+            for (j = 0; j < bytes; j += PAGE)
+                p[j] = 2;
+        }
     }
     if (clock_gettime(CLOCK_MONOTONIC, &last) || getrusage(RUSAGE_THREAD, &after))
         fail("clock");
@@ -140,12 +144,12 @@ static void run(void)
     for (i = 0; i < nthreads; i++) {
         const struct result *r = &results[i];
 
-        if (kind == 1 && r->sum != bytes / PAGE) {
+        if (kind == 1 && r->sum != passes * bytes / PAGE) {
             fprintf(stderr, "page-faults: bad file contents\n");
             exit(1);
         }
         printf("fault-study %d %d %d %zu %d %ld %ld %.6f %.6f %.6f\n",
-               kind, nthreads, others, bytes / PAGE, i, r->minor, r->major,
+               kind, nthreads, others, passes * bytes / PAGE, i, r->minor, r->major,
                r->elapsed, r->user, r->system);
     }
     fflush(stdout);
@@ -156,10 +160,13 @@ static int cached_file(void)
 {
     char path[] = "page-faults.XXXXXX";
     unsigned char *buf = malloc(CHUNK);
-    int fd = mkstemp(path);
+    int fd;
     size_t j;
 
-    if (!buf || fd < 0 || unlink(path))
+    if (!buf)
+        fail("malloc");
+    fd = mkstemp(path);
+    if (fd < 0 || unlink(path))
         fail("file setup");
     memset(buf, 1, CHUNK);
     for (j = 0; j < bytes; j += CHUNK)
@@ -177,7 +184,7 @@ static int cached_file(void)
 /** Prepare all mappings, and for COW keep the parent alive during the pass. */
 int main(int argc, char **argv)
 {
-    int fd = -1, i, status;
+    int fd = -1, i, pass, status;
     size_t j;
     pid_t child;
 
@@ -195,18 +202,21 @@ int main(int argc, char **argv)
     if (sysconf(_SC_PAGESIZE) != PAGE)
         return 2;
     bytes = 256 * (size_t)CHUNK;
+    passes = kind == 1 ? 8 : 1;
     if (kind == 1)
         fd = cached_file();
     for (i = 0; i < nthreads; i++) {
-        maps[i] = mmap(NULL, bytes, kind == 1 ? PROT_READ : PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | (kind == 1 ? 0 : MAP_ANONYMOUS), fd, 0);
-        if (maps[i] == MAP_FAILED)
-            fail("mmap");
-        if (kind != 1 && madvise((void *)maps[i], bytes, MADV_NOHUGEPAGE))
-            fail("madvise");
+        for (pass = 0; pass < passes; pass++) {
+            maps[i][pass] = mmap(NULL, bytes, kind == 1 ? PROT_READ : PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | (kind == 1 ? 0 : MAP_ANONYMOUS), fd, 0);
+            if (maps[i][pass] == MAP_FAILED)
+                fail("mmap");
+            if (kind != 1 && madvise((void *)maps[i][pass], bytes, MADV_NOHUGEPAGE))
+                fail("madvise");
+        }
         if (kind == 2)
             for (j = 0; j < bytes; j += PAGE)
-                maps[i][j] = 1;
+                maps[i][0][j] = 1;
     }
     if (kind == 2) {
         child = fork();
@@ -216,11 +226,15 @@ int main(int argc, char **argv)
             run();
             _exit(0);
         }
-        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
-            fail("child");
+        if (waitpid(child, &status, 0) != child)
+            fail("waitpid");
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+            fprintf(stderr, "page-faults: child failed\n");
+            return 1;
+        }
         for (i = 0; i < nthreads; i++)
             for (j = 0; j < bytes; j += PAGE)
-                if (maps[i][j] != 1) {
+                if (maps[i][0][j] != 1) {
                     fprintf(stderr, "page-faults: bad parent contents\n");
                     return 1;
                 }
