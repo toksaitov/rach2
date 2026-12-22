@@ -3423,21 +3423,15 @@ int32_t intel_wm_intermediate(const struct intel_pipe_wm *old, struct intel_pipe
  * intermediate state. Updates `wm` as intel_wm_intermediate does. */
 int32_t intel_wm_check_intermediate(struct intel_crtc *crtc, struct intel_pipe_wm *wm);
 
-/** Program watermarks before the pipe's update, Linux's
- * ilk_initial_watermarks. A modeset uses `optimal` directly. A running pipe
- * takes the intermediate values, which stay until `intel_wm_arm` and the
- * vblank after it. Returns 1 when the caller must call `intel_wm_arm` to
- * finish the update. Takes the DRM device's `event_lock`. */
+/** Program watermarks before the plane writes, Linux's ilk_initial_watermarks.
+ * A modeset uses `optimal` directly. A running pipe keeps the intermediate
+ * values. Returns 1 when it took a vblank reference to finish the update.
+ * In that case the caller records wm_frame after the plane writes, before
+ * releasing the DRM device's event_lock, which it holds throughout. */
 int intel_wm_update(struct intel_crtc *crtc, const struct intel_pipe_wm *optimal, int modeset);
 
-/** Have `intel_wm_vblank` finish the last `intel_wm_update` once the frame
- * counter passes `frame`, the count read after the plane writes. Takes a
- * vblank reference; without one the intermediate values stay. The DRM
- * device's `event_lock` is held since before the plane writes. */
-void intel_wm_arm(struct intel_crtc *crtc, uint32_t frame);
-
 /** Compute and program the modeset's watermarks for `state`. Takes the
- * DRM device's `event_lock`. */
+ * event lock to update the shared registers. */
 void intel_wm_modeset(struct intel_crtc *crtc, struct drm_atomic_state *state);
 
 /** Program `crtc`'s new planes' watermarks once the frame counter passed
