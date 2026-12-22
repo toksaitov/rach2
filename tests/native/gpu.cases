@@ -320,7 +320,7 @@ case bed/forward.venus alone log mountns stage:vgshmprobe \
 # checkpoint slice that need the machine, on i915's mode at 1366x768
 # (native/display.sh).
 case display/touchpad alone log stage:evprobe -- native/display.sh touchpad
-case display/kept alone mountns -- native/display.sh kept
+case display/kept alone mountns file:tests/native/kept.sha256 -- native/display.sh kept kept.sha256
 case display/drm alone log stage:drmprobe -- native/display.sh drm
 case display/weston alone log -- native/display.sh weston
 
@@ -343,9 +343,9 @@ case games/supertuxkart-i386 alone log \
 
 # Crysis on a private copy of the game of the data partition, which stays
 # read-only, with sound at volume 1: the flyby through umu and directly, its
-# first two loops judged against 24 frames a second, and 80-9's save loaded
-# after this release's update, through a copy of the game's prefix and a new
-# one (80-9, native/crysis.sh).
+# first two loops judged against 24 frames a second, and a save of an earlier
+# boot, which the partition keeps in native/crysis, loaded through a new prefix
+# and an existing one (80-9, native/crysis.sh).
 case games/crysis.flyby-umu alone log mountns private \
     file:tests/system/games/crysis.py file:tests/system/games/wm.py \
     -- native/crysis.sh flyby umu
@@ -353,8 +353,8 @@ case games/crysis.flyby-direct alone log mountns private \
     file:tests/system/games/crysis.py file:tests/system/games/wm.py \
     -- native/crysis.sh flyby direct
 case games/crysis.load alone log mountns private \
-    file:tests/system/games/crysis.py file:tests/system/games/wm.py \
-    -- native/crysis.sh load default_accept_s2.CRYSISJMSF
+    file:tests/system/games/crysis.py file:tests/system/games/wm.py file:tests/native/kept.sha256 \
+    -- native/crysis.sh load default_accept_s2.CRYSISJMSF kept.sha256
 
 # The desktops, camera, Zoom and OBS stack (88 to 91) on the machine's own
 # camera, panel, GPU and microphone, against Linux's figures on the same
