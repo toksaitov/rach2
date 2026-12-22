@@ -45,9 +45,11 @@ taken after 3 and 5, for whoever looks at the machine next.
 """
 
 import hashlib
+import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shlex
 import signal
 import socket
@@ -73,8 +75,9 @@ TARGET = ROOT / "tools/lenovo/memaccept/target.sh"
 # What the check has on the machine, and its listener's port there.
 PLACE, PORT, USER = "/data/trial/lockcheck", 3390, "test"
 # Seconds: the whole check here, the machine's half, which ends by itself some
-# time later, and the most from a client's start to the prompt.
-LIMIT, GUARD_LIMIT, PROMPT_LIMIT = 200, 230, 3.0
+# time later, a client, the first one, whose desktop starts, and the most from a
+# client's start to the prompt.
+LIMIT, GUARD_LIMIT, VISIT_LIMIT, FIRST_LIMIT, PROMPT_LIMIT = 200, 230, 30, 90, 3.0
 BEGIN = time.monotonic()
 
 
@@ -113,7 +116,9 @@ class Remote(check.Guest):
         self.own = secrets.token_hex(12)
         self.why = None  # why the machine's half ended the check, or refused it
         self.left = []
-        self.ready = threading.Event()
+        self.ready = threading.Event()  # the listener runs, or never will
+        self.ended = False  # the machine's half is over
+        self.fingerprint = None  # the listener's certificate, once it runs
         self.reader = None
         self.running = None  # the client that runs
 
@@ -140,8 +145,8 @@ class Remote(check.Guest):
         except BrokenPipeError:
             pass
         self.ready.wait()
-        if self.why or self.master.poll() is not None:
-            raise Stopped(self.why or "no connection to the machine")
+        if self.why or self.ended:
+            raise Stopped(self.why or "the machine's half did not start")
         self.certificate()
         self.install_as()
 
@@ -164,6 +169,7 @@ class Remote(check.Guest):
                     say(line.rstrip("\n").removeprefix("say: "))
                     if kind == "left":
                         self.left.append(text)
+        self.ended = True
         self.ready.set()
 
     def certificate(self):
@@ -179,11 +185,32 @@ class Remote(check.Guest):
             with context.wrap_socket(line) as tls:
                 self.fingerprint = hashlib.sha256(tls.getpeercert(True)).hexdigest()
 
-    def visit(self, size, *commands):
-        """Run a client of that size, whose checks have time limits, and return
-        the seconds from its start to its first `save`, which comes once the
-        checks before it have passed. Its output is kept without what it typed."""
-        begin, saved, last = time.monotonic(), None, "it did not connect"
+    def end_client(self):
+        """Kill the client that runs, with the commands that it serves."""
+        if self.running is not None and self.running.poll() is None:
+            os.killpg(self.running.pid, signal.SIGKILL)
+
+    def said(self):
+        """The lines of the client's output, to its end. A command that it serves
+        has given its output to the shared ssh, which may keep it open for longer
+        than the client lives."""
+        source, rest = self.running.stderr.fileno(), b""
+        while True:
+            if select.select([source], [], [], 0.2)[0]:
+                data = os.read(source, 65536)
+                if not data:
+                    return
+                *lines, rest = (rest + data).split(b"\n")
+                yield from (line.decode(errors="replace") for line in lines)
+            elif self.running.poll() is not None:
+                return
+
+    def visit(self, size, *commands, limit=VISIT_LIMIT):
+        """Run a client of that size for at most `limit` seconds, and return
+        those from its start to its first `save`, which comes once the checks
+        before it have passed. Its output is kept without what it typed and
+        without the machine's name."""
+        begin, saved, last, count = time.monotonic(), None, "it did not connect", 0
         args = [str(self.probe)]
         for command in commands:
             args += ["-e", command]
@@ -191,34 +218,42 @@ class Remote(check.Guest):
             [*args, "--", f"/v:127.0.0.1:{self.port}", f"/u:{USER}", "/sec:nla",
              f"/cert:fingerprint:sha256:{self.fingerprint}", f"/size:{size}", "/kbd:unicode",
              "/from-stdin:force"], cwd=self.state, stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
-            env={"PATH": "/usr/bin:/bin", "HOME": str(self.state)})
-        self.running.stdin.write(self.password + "\n")
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.state)}, start_new_session=True)
+        clock = threading.Timer(limit, self.end_client)
+        clock.daemon = True
+        clock.start()
+        self.running.stdin.write(self.password.encode() + b"\n")
         self.running.stdin.close()
         with (self.state / "client.log").open("a") as log:
             log.write(f"a client of {size}\n")
-            for line in self.running.stderr:
+            for line in self.said():
                 after = time.monotonic() - begin
-                line = re.sub(r"^(rdp-probe: unicode) .*", r"\1 ...", line.rstrip("\n"))
+                line = re.sub(r"^(rdp-probe: unicode) .*", r"\1 ...", line)
+                line = line.replace(shlex.join(self.ssh), "MACHINE")
                 log.write(f"{after:7.2f} {line}\n")
                 if line.startswith("rdp-probe: "):
                     last = line.removeprefix("rdp-probe: ")
+                    count += last.split()[0] not in ("connected", "fail:")
                     if saved is None and last.startswith("save "):
                         saved = after
         status = self.running.wait()
+        clock.cancel()
         self.running = None
         for picture in self.state.glob("*.ppm"):
             png(picture)
+        if status == -signal.SIGKILL:
+            raise RuntimeError(f"the client of {size} was not done after {limit} s, at its command "
+                               f"{count} of {len(commands)}: {last[:100]}")
         if status:
-            raise RuntimeError(f"the client of {size} ended with {status} at: {last[:200]}")
+            raise RuntimeError(f"the client of {size} ended with {status} at its command {count} "
+                               f"of {len(commands)}: {last[:100]}")
         return saved
 
     def close(self):
         """End the client and then the machine's half, which removes all that
         the check made; returns whether it said that nothing is left."""
-        if self.running is not None and self.running.poll() is None:
-            self.running.kill()
-            self.running.wait()
+        self.end_client()
         if self.master is None:
             return True
         try:
@@ -233,11 +268,7 @@ class Remote(check.Guest):
         self.reader.join(timeout=10)
         # A refusal has made nothing, and ssh's own 255 before `ready` is a
         # connection that was never made.
-        return status in (0, 4) or (status == 255 and not self.fingerprint_known())
-
-    def fingerprint_known(self):
-        """Whether the check got as far as the listener."""
-        return hasattr(self, "fingerprint")
+        return status in (0, 4) or (status == 255 and self.fingerprint is None)
 
 
 def saver(desk):
@@ -263,13 +294,13 @@ def steps(guest):
     def sign_in_and_lock():
         # The session asks the saver to show the desktop for each new client,
         # so the lock waits until it has.
-        guest.visit(first, "frame 60000", f"{lock.DESKTOP} 60000",
+        guest.visit(first, "frame 30000", f"{lock.DESKTOP} 60000",
                     f"save {guest.state}/1-desktop.ppm", lock.served(desk, """
             until busctl --user --auto-start=no status org.xfce.ScreenSaver > /dev/null 2>&1 &&
                 ! pgrep -u "$(id -u)" -f '[r]dp-xfce show' > /dev/null; do sleep 0.2; done
             xfce4-screensaver-command --lock > /dev/null
             until hidden; do sleep 0.2; done"""), "pixel 1300 300 000000 10000",
-                    f"save {guest.state}/2-locked.ppm")
+                    f"save {guest.state}/2-locked.ppm", limit=FIRST_LIMIT)
         found["saver"] = saver(desk)
         if not found["saver"] or not lock.active(desk):
             raise RuntimeError("the desktop is not locked once its client has left")
@@ -313,13 +344,16 @@ def steps(guest):
             raise RuntimeError(f"the saver was process {found['saver']} and is {now or 'gone'}")
         say(f"6: the saver is still process {now}")
 
-    return (("1, 2: sign in and lock", sign_in_and_lock), ("3: a client of another size", another_size),
-            ("4: a wrong password", wrong), ("5: the right password", right),
+    return (("1, 2: sign in and lock", sign_in_and_lock),
+            ("3: a client of another size", another_size), ("4: a wrong password", wrong),
+            ("5: the right password", right),
             ("6: the saver runs on", same_saver))
 
 
 def look(guest):
     """After a failed step, keep a picture of what a new client sees."""
+    if guest.fingerprint is None:
+        return
     try:
         guest.visit("1366x768", "frame", "wait 3000", f"save {guest.state}/failed.ppm")
         say("failed.png is what a new client saw 3 s later")
@@ -351,9 +385,11 @@ def run(guest, kernel="-", system="-"):
             work()
         status = 0
     except Stopped as why:
-        status = 3 if guest.ready.is_set() and guest.fingerprint_known() else 4
+        status = 3 if guest.fingerprint else 4
         print(f"lockcheck: stopped at step {step}: {why}", file=sys.stderr)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
+        if isinstance(why, subprocess.CalledProcessError):
+            why = f"a command on the machine ended with {why.returncode}"
         print(f"lockcheck: fail: step {step}: {why}", file=sys.stderr)
         try:
             look(guest)

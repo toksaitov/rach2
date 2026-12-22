@@ -30,11 +30,23 @@ The kernel is not part of it, nor is nix-init, which is in the root image: a cha
 
 [step.sh](release-system/step.sh) runs on the machine, as its header says: `before` checks the records, the logins and the room and pins the systems, `whole` hashes the imported paths, `publish` makes the new system the candidate, `judge` reads a boot's checks and records, and `back` arms the return. Between `before` and `whole` the paths that the machine lacks go there by `nix-store --export` and `nix-store --import`.
 
-[disk.py](release-system/disk.py) makes a QEMU disk with one LENOVO system installed, without the 28 GB of programs that only their menu entries start, and [prove.py](release-system/prove.py) takes it to another system by the same step and back. [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt.
+[disk.py](release-system/disk.py) makes a QEMU disk with one LENOVO system installed, without the 28 GB of programs that only their menu entries start, and [prove.py](release-system/prove.py) takes it to another system by the same step and back. 
+## The lock's trial
+
+[lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
+
+```
+python3 -I dev-log/92-apps/release-system/lockcheck.py --lenovo DIR
+```
+
+[lockguard.sh](release-system/lockguard.sh) is its half on the machine. It makes the account and the listener, watches for a login and for the machine's own keyboard and pointer, and removes everything on every way out, also when the testing host's half is killed or its connection is lost.
 
 ## What ran
 
 * In QEMU under KVM, from `dcy8i68m` to the new system: the import, the publish, the start as the candidate, whose seven checks passed and which was kept, and the wired card under NetworkManager, connected, disconnected and connected again, with a page fetched before and after. `extra_network` passed for want of a peers file, so it tested nothing there.
 * The manager stopped that machine then, since one start of the LENOVO was to carry the rest. So `prove.py` has not run its login at the window, its lock or its return.
 * `lockcheck.py` passed on the system of `tests/system/rdp/clients/lock.nix` in QEMU, which has the same saver and server: the prompt 0.4 s after a client of 1280x720 began to connect, then for 1600x900 made 1024x768 and for 800x1400, with the saver the same process, a wrong password refused and the right one taken. The account, the listener and the directory were gone after it.
+* On the LENOVO, at 12:56 (UTC+6), on the kernel `7a4924ffd4ce`, `lockcheck.py` as it was then passed in 24 s: the prompt 1.1 s after a client of 1280x720 began to connect. It took the bar under a wrong password for its refusal, which has the same colour while the prompt still checks one; `lock.py` did too. Both now wait for PAM's refusal in the journal.
+* The trial's command, in QEMU at 17:55 (UTC+6) on the new system and the release's last kernel, `fb5712b9756a`, started from the candidate slot: passed in 26 s and again in 22 s, with the prompt 0.3 s after the start of the clients of 1280x720 and 1600x900. The four files of accounts were the same before and after it. With known passwords in place of random ones, neither the journal, the machine's files nor the pictures' directory had one.
+* The ways out, in QEMU: a key at the machine, a login of another account, TERM, KILL of the testing host's half, and the time limit. Each ended the session and left nothing. A saver ended behind the check failed its step 3, and a password changed behind it its step 5. Another kernel and a lock held by another ended it before it made anything.
 * On the LENOVO, from the release's system `fj2cpdsn`, at 12:50 (UTC+6): the 27 paths took 96,084 KiB of the 31,830,356 KiB free on the data partition, the root image had 2,847,028 KiB free, each path hashed as the build's, and the system was published. The kernel slots, `boot.cfg`, `saved_entry` and `next_entry` were not written, and the machine was not restarted.

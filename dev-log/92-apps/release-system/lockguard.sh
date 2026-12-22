@@ -68,19 +68,18 @@ raw()
     done
 }
 
-# booted: the SHA-256 of the kernel in the slot this boot came from. Its
-# section headers come last in the file, so its ELF64 header gives its size.
+# booted SLOT: the SHA-256 of the kernel in that slot. Its section headers come
+# last in the file, so its ELF64 header gives its size.
 booted()
 {
-    slot=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rach2\.slot=//p' | tail -n 1)
-    size=$(raw "$slot" | head -c 64 | od -An -tu1 -v | awk '
+    size=$(raw "$1" | head -c 64 | od -An -tu1 -v | awk '
         { for (i = 1; i <= NF; i++) b[n++] = $i }
         function le(at, len,   v, i) { v = 0; for (i = len - 1; i >= 0; i--) v = v * 256 + b[at + i]; return v }
         END {
             if (n < 64 || b[0] != 127 || b[1] != 69 || b[2] != 76 || b[3] != 70 || b[4] != 2) exit 1
             printf "%d\n", le(40, 8) + le(58, 2) * le(60, 2)
         }') || return 1
-    raw "$slot" | head -c "$size" | sha256sum | cut -c 1-64
+    raw "$1" | head -c "$size" | sha256sum | cut -c 1-64
 }
 
 # broken: the units that have failed, in one line.
@@ -140,9 +139,10 @@ n=$(others) || refuse "logind does not tell who is signed in"
 [ "$system" = - ] || [ "$(readlink -f /run/current-system)" = "$system" ] ||
     refuse "the system that runs is $(readlink -f /run/current-system)"
 [ "$kernel" = - ] || {
-    is=$(booted) || refuse "the kernel of this boot could not be read from its slot"
+    slot=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rach2\.slot=//p' | tail -n 1)
+    is=$(booted "$slot") || refuse "the kernel of this boot could not be read from its slot"
     [ "$is" = "$kernel" ] || refuse "the kernel of this boot is $is"
-    echo "say: runs $system on kernel $is, from the $slot slot"
+    echo "say: runs kernel $is, from the $slot slot"
 }
 failed=$(broken)
 
