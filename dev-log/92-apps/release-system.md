@@ -67,6 +67,10 @@ The LENOVO starts by UEFI, and those walks started by BIOS. `tryprove.py uefi` r
 
 The resets of these walks also showed what `try` does when `bootctl` has armed recovery's `e2fsck`. A reset that cuts a write leaves lost blocks, and the system that starts next arms the check. An armed trial goes before it. The restart after the trial starts recovery, which mends the data partition and the root image and restarts, and then the second block starts `jvx87vp0`. The check took 3 min 15 s in QEMU. Whoever resets a trial waits for it and does not press reset again.
 
+`tryprove.py kernels` tries kernels one by one in the same way. The three built for the LENOVO's trial, `76c530bd8850`, `d77a535a69ae` and `99a3c88cdf7b`, each started `32cf2zjg` to the login window with its checks passed. QEMU has no Intel graphics, so this says nothing of their i915 changes.
+
+One fault is open. In two of the 26 starts of these runs, one on a trial's kernel and one on the installed kernel, `rach2-gnu.service` failed; the second time its journal had `umount: /run/rach2-gnu: target is busy`. The unit unmounts partition 3 when it finds no GNU root there, as on the test's disk and not on the LENOVO. In the first failure another service was copying the mounts at that moment, which may be why the unmount was refused.
+
 No walk ran on a real machine.
 
 ## The lock's trial
