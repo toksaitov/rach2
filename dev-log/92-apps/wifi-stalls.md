@@ -50,4 +50,18 @@ A script stopped the access point's QEMU for 28 s, longer than the 15 s for whic
 
 These runs were all on i686 under TCG: when the repair was merged, the new cases had run neither under KVM nor on x86-64.
 
-The GNU root's port still builds the release unpatched, since a change of its recipe builds every port again; its patch is on `task/6490` for that root's next rebuild.
+## The GNU root
+
+The GNU root builds wpa_supplicant by its own recipe, `vendor/gnu/ports/wpa_supplicant.sh`, which left the patch out until [#6782](https://github.com/toksaitov/rach2/issues/6782), since a change there builds every port again. It now applies both patches of `vendor/hostap`, in the order of `build_hostap.sh`.
+
+The row `stopped` belongs to `robust`, which boots the musl root alone, so `machine.wifi-gnu.stopped` runs it on the GNU root: the station joins network A, moves to B and back, which makes B the second known network, and then the access points' guest is stopped until the station has failed to join three times, and let go on. The runs of 2026-12-22 were under KVM on the testing host, at nice 19:
+
+| Case | Root | wpa_supplicant | Result |
+| --- | --- | --- | --- |
+| `machine.wifi-gnu.stopped` | GNU, x86-64 | without `connection-failed-rescan.patch` | failed at `stopped`: after one failed try on each access point the station neither scanned nor tried again in the 5 minutes of the case's bound |
+| the same | GNU, i686 | with both patches | passed, 4 assertions |
+| the same | GNU, x86-64 | with both patches | passed, 4 assertions |
+| `machine.wifi-gnu.joins` | GNU, i686 and x86-64 | with both patches | passed, 3 assertions: WPA2, SAE and PEAP |
+| `machine.wifi.robust` | musl, i686 and x86-64 | with both patches | passed, 24 assertions, in 321 s and 292 s |
+
+The first run without the patch stopped earlier, at `joined-b`, by a fault of the shared step: glibc's `getopt` took the priority `-1` for an option of `wpa_cli`. The step now gives it after `--`.
