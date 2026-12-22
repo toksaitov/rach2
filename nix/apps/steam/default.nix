@@ -2,8 +2,15 @@
 # launcher in its FHS environment under bubblewrap, and a check, before that
 # environment starts, that every directory Steam downloads to is on the data
 # partition and that the partition has room for the client's first start.
-{ lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
+  locales = "${config.i18n.glibcLocales}/lib/locale";
+
   # The free space the client's first start needs, as rach2-steam(1)
   # reserves it on today's system: its first update's peak was 4798 MiB.
   reserveMiB = 6144;
@@ -71,6 +78,14 @@ in
       # load. The environment has no 32-bit libXrandr, and the bootstrap's
       # runtime none at all, so the first start's download showed nothing.
       extraLibraries = p: [ p.libxrandr ];
+      # Valve's container of the client and of each game has the store's paths
+      # that it is given and no /run/current-system, where the session's
+      # LOCALE_ARCHIVE is, so it found no locale and compiled the user's at
+      # every start, 2.7 s on the Lenovo.
+      extraProfile = ''
+        export LOCALE_ARCHIVE=${locales}/locale-archive
+        export PRESSURE_VESSEL_FILESYSTEMS_RO="''${PRESSURE_VESSEL_FILESYSTEMS_RO:+$PRESSURE_VESSEL_FILESYSTEMS_RO:}${locales}"
+      '';
       extraPreBwrapCmds = ''
         case ''${0##*/} in steam) ${check} || exit 1 ;; esac
       '';
