@@ -83,6 +83,9 @@ tests/musl/latemusl.c: the processes run for the seconds given
 tests/musl/forkyieldmusl.c: a flag of another process is looked at every 100 us
 tests/musl/forkyieldmusl.c: the pages out of memory are counted every 1 ms
 tests/musl/forkyieldmusl.c: the ballast rests 1 ms after each 4 MiB
+tests/musl/cowracemusl.c: a flag of another process is looked at every 100 us
+tests/musl/cowracemusl.c: the change comes at a random moment of the stores
+tests/musl/cowracemusl.c: the end comes at a random moment of the stores
 tests/system/maprace/check.c: a late page is read again every millisecond
 tests/musl/shmswapmusl.c: the slots in use are read again every 100 ms
 tests/musl/threadmusl.c: a thread's state is looked at again every 10 ms
