@@ -4,7 +4,8 @@
  *
  * Usage: tone FRAMES SECONDS [LEVEL]
  *
- * The buffer and each write are FRAMES frames. LEVEL is the wave's peak, 12000
+ * The buffer is FRAMES frames, and no write is longer. The program is killed
+ * by SIGALRM when the server asks for no more sound. LEVEL is the wave's peak, 12000
  * of 32767 when it is not given and 0 for silence. The left channel's wave is 48
  * frames long and the right's 49, so that the two phases together give the
  * length of a jump. A stream that ran dry goes on where it stopped.
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 
 static pa_mainloop *loop;
 static uint64_t at;
@@ -42,14 +44,17 @@ static void on_write(pa_stream *s, size_t room, void *arg)
         pa_mainloop_quit(loop, 0);
         return;
     }
-    while (room >= chunk * 4) {
-        for (size_t i = 0; i < chunk; i++, at++) {
+    /* All that the server asks for, since it may want a buffer below FRAMES. */
+    while (room >= 4) {
+        size_t n = room / 4 < chunk ? room / 4 : chunk;
+
+        for (size_t i = 0; i < n; i++, at++) {
             buf[2 * i] = (int16_t)lrint(level * sin(2 * M_PI * (double)(at % 48) / 48));
             buf[2 * i + 1] = (int16_t)lrint(level * sin(2 * M_PI * (double)(at % 49) / 49));
         }
-        if (pa_stream_write(s, buf, chunk * 4, NULL, 0, PA_SEEK_RELATIVE) < 0)
+        if (pa_stream_write(s, buf, n * 4, NULL, 0, PA_SEEK_RELATIVE) < 0)
             exit(1);
-        room -= chunk * 4;
+        room -= n * 4;
     }
 }
 
@@ -113,6 +118,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     chunk = strtoul(argv[1], NULL, 10);
     end = now() + atof(argv[2]);
+    alarm((unsigned)atof(argv[2]) + 5);
     loop = pa_mainloop_new();
     c = pa_context_new(pa_mainloop_get_api(loop), "tone");
     pa_context_set_state_callback(c, on_context, NULL);

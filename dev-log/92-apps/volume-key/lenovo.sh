@@ -5,7 +5,7 @@
 # Usage: lenovo.sh OUT PRESSES < TAR
 #
 # Run as root on the machine, with TAR on standard input, which holds the
-# programs tone and lat and session.sh. Nothing is installed: the files
+# programs tone, lat and wtype, and session.sh. Nothing is installed: the files
 # lie in /run/volume-key, and the session is a transient unit whose account
 # systemd makes for it and takes away (DynamicUser), with a home, a PipeWire
 # and a labwc of its own that no screen shows. The programs find their
@@ -45,7 +45,7 @@ before=$(keys)
 
 systemd-run -q --unit=$unit -p DynamicUser=yes -p User=volume-key -p RuntimeDirectory=volume-key-home \
     -p RuntimeDirectoryMode=0700 -p SupplementaryGroups="audio video render" \
-    -p StandardOutput="file:$out/session.log" -p StandardError="inherit" \
+    -p RuntimeMaxSec=$((presses * 5 + 90)) -p StandardOutput="file:$out/session.log" -p StandardError="inherit" \
     /run/current-system/sw/bin/bash $dir/session.sh "$presses" || fail "the session did not start"
 
 # The real-time thread's wakes and the kernel's long holds, in the last pass.
