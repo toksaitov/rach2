@@ -96,8 +96,9 @@ $(NIX_DESKTOP_CHECK).disk: NIX_DISK_MODULES = compat/example.nix \
 $(NIX_RDP)/memory.disk: NIX_DISK_MODULES = ../tests/system/rdp/clients/memory.nix
 $(NIX_RDP)/xfce.disk: NIX_DISK_MODULES = ../tests/system/rdp/clients/xfce.nix
 $(NIX_RDP)/blender.disk: NIX_DISK_MODULES = ../tests/system/rdp/clients/blender.nix
+$(NIX_RDP)/lock.disk: NIX_DISK_MODULES = ../tests/system/rdp/clients/lock.nix
 NIX_DISKS = $(addsuffix .disk,$(NIX_CONSOLE) $(NIX_CONTAINERS) $(NIX_DESKTOP_CHECK) \
-            $(NIX_RDP)/memory $(NIX_RDP)/xfce $(NIX_RDP)/blender)
+            $(NIX_RDP)/memory $(NIX_RDP)/xfce $(NIX_RDP)/blender $(NIX_RDP)/lock)
 $(NIX_DISKS): %.disk: ask-the-sub-make $(NIX_DISK_INPUTS) | krffs/test_authorized_keys
 	@mkdir -p $(@D)
 	nix-build nix/system -A toplevel -o $* \
@@ -133,8 +134,8 @@ else
 # A run of both architectures may ask an i686 make for them. One x86_64 make
 # makes all that were asked for, since two would write the same files at once.
 NIX_PRODUCTS = $(addsuffix .disk,$(NIX_CONSOLE) $(NIX_CONTAINERS) $(NIX_DESKTOP_CHECK)) \
-               $(addprefix $(NIX_RDP)/,memory.disk xfce.disk blender.disk rdp-probe damage-case \
-                   encoder-case) \
+               $(addprefix $(NIX_RDP)/,memory.disk xfce.disk blender.disk lock.disk rdp-probe \
+                   damage-case encoder-case) \
                $(addprefix $(NIX_GENERATIONS)/,generations.json g1.disk l1.disk) \
                $(addprefix $(NIX_TAILSCALE)/,generations.json installed.disk) \
                $(addprefix $(NIX_PACKAGES)/,record.json nix.disk)
@@ -163,7 +164,7 @@ nix-containers-check: nix-x86_64 rach2 $(NIX_CONTAINERS).disk
 	python3 -I tests/system/containers/check.py $(NIX_CONTAINERS).disk $(NIX_CASES)
 
 nix-rdp-check: nix-x86_64 rach2 $(NIX_RDP)/memory.disk $(NIX_RDP)/xfce.disk \
-               $(NIX_RDP)/blender.disk $(NIX_RDP)/rdp-probe
+               $(NIX_RDP)/blender.disk $(NIX_RDP)/lock.disk $(NIX_RDP)/rdp-probe
 	python3 -I tests/system/rdp/clients/check.py $(NIX_RDP) $(NIX_CASES)
 
 # The disk of the system with its desktop, which tests/system/installed-desktop

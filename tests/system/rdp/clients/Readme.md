@@ -1,17 +1,17 @@
 # The installed RDP listener
 
-`check.py` boots the installed system with the RDP service, the local greeter and a root in memory, and drives its remote desktops. `memory.nix` creates two disposable accounts, enrols them with randomly generated RDP passwords and makes a test TLS certificate. `xfce.nix` uses the same fixture with the private Xfce desktop, and `blender.nix` adds Blender to it. The client forwards the guest's loopback port through SSH and pins that certificate.
+`check.py` boots the installed system with the RDP service, the local greeter and a root in memory, and drives its remote desktops. `memory.nix` creates two disposable accounts, enrols them with randomly generated RDP passwords and makes a test TLS certificate. `xfce.nix` uses the same fixture with the private Xfce desktop, `blender.nix` adds Blender to it, and `lock.nix` the screen saver. The client forwards the guest's loopback port through SSH and pins that certificate.
 
 ## Running
 
-`tests/run installed-rdp` runs the seven cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
+`tests/run installed-rdp` runs the eight cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
 
 ```sh
 make ARCH=x86_64 nix-rdp-check NIX_CASES=memory
 make ARCH=x86_64 nix-rdp-check
 ```
 
-The rule has Nix build the three disks, the probe and the checks of [`graphics/`](../graphics/Readme.md) into `build/nix/rdp`, and runs `check.py` on them.
+The rule has Nix build the four disks, the probe and the checks of [`graphics/`](../graphics/Readme.md) into `build/nix/rdp`, and runs `check.py` on them.
 
 ### One user
 
@@ -55,6 +55,18 @@ The case `keyring`, whose checks are in `keyring.py`, uses the disk of `xfce.nix
 * The first account's password is changed, so that its RDP password is no longer the account's. Its next remote desktop has no Secret Service, `rdp-login` says that the password is not the account's, and the keyring file is as it was.
 
 Each remote logout leaves no process of the session, the keyring's daemon included. The run takes about two minutes.
+
+### The lock
+
+The case `lock`, whose checks are in `lock.py`, boots the disk of `lock.nix`. The screen saver of two accounts starts after an idle minute, the shortest it takes. The first account's lock comes with it, and the second one's a minute later. All text is sent by its characters' codes, as a client with an on-screen keyboard sends it, and each password but the clients' own is the account's.
+
+* A terminal of the open desktop reads Cyrillic, Kyrgyz and Latin text, with a carriage return and with a line feed for Enter.
+* Clients come and go ten seconds apart, none with any input. The first desktop must still be locked, and from then on each client must see the prompt with no key pressed. A client that takes the second desktop while its saver is on but not yet locked must see the desktop, which must still be locked when it is due. After 18 visits without both locks the case fails.
+* Clients of 1280x720, 1600x900 and 800x1400 at twice the scale see the prompt of the desktop that was locked at 1366x768, and one keeps it while it changes its size to 1024x768.
+* The prompt refuses a wrong password and says so, and the right one opens the desktop, whose terminal then reads on.
+* A saver that was ended is not started by the next client, which sees the desktop.
+
+The run takes about three minutes.
 
 ### Blender's transforms
 

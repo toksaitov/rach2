@@ -61,6 +61,7 @@ let
       ../../rach2/sys/bootline.h
       ../../tests/fixtures/user-test
       ../../tests/system/rdp/clients/blender.nix
+      ../../tests/system/rdp/clients/lock.nix
       ../../tests/system/rdp/clients/memory.nix
       ../../tests/system/rdp/clients/xfce.nix
       ../../tests/system/installed-desktop/check.nix

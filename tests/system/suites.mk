@@ -2330,8 +2330,9 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # the local login window; two users at once, each closed to the other, with
 # their files and drives; a remote desktop that outlives a screen's timer, its
 # output and its compositor's connections; a remote desktop that opens the
-# login keyring the login window opens; and, with no machine, the capture's
-# damage and the encoders. They are the cases of
+# login keyring the login window opens; a locked one, whose prompt a client sees
+# at once; and, with no machine, the capture's damage and the encoders. They are
+# the cases of
 # tests/cases/host.installed-rdp.json, each a case of
 # tests/system/rdp/clients/check.py on what mk/nix-system.mk has Nix build.
 build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \

@@ -9,9 +9,10 @@ to it through a private SSH forward. `sessions` boots xfce.disk too and serves
 two users at once, `idle` boots it and lets a screen's timer run out, and
 `keyring` boots it and opens the login keyring over RDP and at the machine.
 `blender` boots DIR/blender.disk, xfce.disk's system with Blender, and works
-its default cube by the pointer. `graphics` boots nothing: it runs
+its default cube by the pointer. `lock` boots DIR/lock.disk, xfce.disk's system
+with the screen saver, and lets it lock. `graphics` boots nothing: it runs
 DIR/damage-case and DIR/encoder-case, the cases of ../graphics, on this host.
-All seven run by default. Each prints `rdp-installed: CASE: pass` or
+All eight run by default. Each prints `rdp-installed: CASE: pass` or
 `rdp-installed: CASE: fail: WHY`, and the status is 0 when all passed; a
 failure's journal, or the machine's log, goes to standard error. `--patient`,
 which the suite's runner gives every such script, changes nothing here.
@@ -849,6 +850,13 @@ def keyring(guest):
     both(guest)
 
 
+def lock(guest):
+    """Let the screen saver lock remote desktops, as lock.py beside this file does."""
+    sys.path.insert(0, str(HERE))
+    from lock import both  # pylint: disable=import-outside-toplevel
+    both(guest)
+
+
 # The disk of each case that boots a machine, and its parts in order.
 CASES = {
     "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
@@ -857,6 +865,7 @@ CASES = {
     "idle": ("xfce.disk", (idle,)),
     "keyring": ("xfce.disk", (keyring,)),
     "blender": ("blender.disk", (blender,)),
+    "lock": ("lock.disk", (lock,)),
 }
 
 
@@ -894,7 +903,7 @@ def main(args):
     names = (*CASES, "graphics")
     if not args or [a for a in args[1:] if a not in names]:
         print("usage: check.py [--patient] DIR [memory | xfce | sessions | idle | keyring | "
-              "blender | graphics ...]", file=sys.stderr)
+              "blender | lock | graphics ...]", file=sys.stderr)
         return 2
     top = Path(args[0]).resolve()
     signal.signal(signal.SIGHUP, stop_on_signal)
