@@ -380,6 +380,9 @@ static void zeroer(void)
         told = n;
         while (answered != n && !board->stop) {
         }
+        if (answered != n) {
+            break; /* the run has ended, and the reader may still look */
+        }
         __sync_fetch_and_add(&board->made[ZERO], 1);
         __sync_fetch_and_add(&board->out[ZERO], 1);
         if (madvise((void *)(zeroed + k * WORDS), PAGE, MADV_DONTNEED) != 0) {
