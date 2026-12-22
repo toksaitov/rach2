@@ -185,12 +185,31 @@ Removing the default route leaves QEMU's connected network and its services avai
 
 The Rach2 recvfrom counts are IPv4 only; Linux's probe counts every recvfrom entry. The restricted Linux service as a whole counted 141426 faults, zero major, and 0.614 s of system CPU. Its anonymous fault handler was entered 106740 times and madvise marked 3597 pages lazy-free, reclaiming none. The reduction of about 54000 sampled minor faults and 0.83 s of sampled system CPU on Rach2 is of the same size as much of the original difference with Linux. The two kernels' sampled fault counts under the restricted backend now agree within 1502 minor faults. This establishes that the initial excess in the guest's warm Firefox start depends on the network activity during that interval. It leaves open the kernel or application's reason for the TCP loop with the normal QEMU backend and its incidence on the LENOVO. The dominant measured kernel work in that loop is the repeated poll and recvfrom calls; their per-descriptor locking amplifies it on Rach2.
 
+## Connected starts
+
+The manager asked for three starts on each kernel with the ordinary QEMU network and the default route present, after the testing host's kernel checks ended (#6835). The guest generation was rebuilt with the same two applications and strace available for a possible follow-up trace. Each start used a new Firefox profile, nobody signed in, and Firefox opened the same local HTML file with the title Startup study. We measured from launch to three seconds after the window with that title first appeared. The guests ran in turn, Rach2 from 02:40 to 02:41 and Linux from 02:42 to 02:43 UTC+6. The guest reported two IPv4 default entries on Rach2 and one on Linux.
+
+Rach2's scratch kernel counted entries of poll, recvfrom calls and their EAGAIN returns within the entire Firefox service. Linux counted the same entries with dynamic kprobes and the tracepoint `sys_exit_recvfrom` filtered for return value -11, restricted to the service. The per-process samples give both kernels' minor and major counts and the sampled system CPU.
+
+| Kernel | Start | Elapsed, s | Poll calls | recvfrom calls | recvfrom EAGAIN | Minor | Major | System CPU, s | Host load before/after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Rach2 | 1 | 6.033 | 149148 | 121348 | 120343 | 200849 | 2284 | 3.16 | 4.31/4.41 |
+| Rach2 | 2 | 5.294 | 170493 | 133379 | 130302 | 248492 | 23 | 2.66 | 4.41/4.30 |
+| Rach2 | 3 | 5.092 | 693103 | 93929 | 91143 | 263933 | 10 | 2.59 | 4.30/4.09 |
+| Linux | 1 | 4.506 | 131279 | 105191 | 100915 | 230315 | 430 | 1.83 | 1.45/1.22 |
+| Linux | 2 | 4.252 | 126348 | 92773 | 88288 | 232012 | 0 | 1.47 | 1.22/1.41 |
+| Linux | 3 | 4.275 | 125924 | 96522 | 92176 | 244710 | 0 | 1.47 | 1.41/1.29 |
+
+Linux's cgroup system CPU was 1.946, 1.563 and 1.557 s, and its complete service fault counts were 236776, 238056 and 250744. The [process rows](start-faults/processes.tsv) also cover these starts.
+
+The repeated receives run on Linux in all three starts. In the earlier comparison, the route removal and the backend left different network work running on the two guests. Under the ordinary connected backend the volume of EAGAIN receives is of the same order on both kernels, and so are the sampled fault counts. Rach2 does more polling and spends more time in the kernel. Its extra polls and the big-lock takes of its IPv4 descriptor readiness path are the performance finding, beside the name walks. The manager's conditional request to follow the connect and SO_ERROR sequence on both kernels was for a loop exclusive to Rach2; that condition did not occur.
+
 ## What is owed
 
 The upper bound on the direct reduction from lazy MADV_FREE in the refault run is the 5295 observed returned addresses (about 4 ms at the controlled anonymous fault cost, beside the time for the discarded entries' unmap and translation flushes). Its repair would require the anonymous page manager to retain the contents until reclaim or a new write, with the corresponding LRU, reverse-map and fork/COW treatment, and the madvise interface in `syscall_proc.c`.
 
 The file-read loop establishes a gain that larger file folios or wider adaptive fault-around could offer (about 13.5 ms of kernel time for 512 MiB of cached sequential reads in the comparison). The changes would touch the file-page cache, `filemap_around_disk`, `share_around` and page-table/reverse-map installation and reclaim. The warm Firefox result gives only about 11000 successful ext2 fault-around resolutions, and the work of installing the extra entries remains. The actual startup gain is unmeasured. No anonymous huge-page difference between the two guests supports changing that policy for these programs.
 
-The next release's performance work should first resolve the repeated stream-socket activity with the normal network using the Socket Thread's returned flags and socket state, compare it with the LENOVO's network and measure the name cache repair against real starts. The counts in this study do not justify a memory-manager repair as an explanation of the original Firefox result.
+The next release's performance work can address the locked stream-socket readiness path and the name cache walks, with connected starts and the LENOVO's network for the comparison. The repeated EAGAIN receives themselves are common to both kernels. The counts do not establish a wrong TCP readiness result or a memory-manager fault as the explanation of the original Firefox result.
 
-The study built and booted the released x86-64 kernel and scratch kernels in QEMU on WSL. It used the same applications in a guest on Linux 6.18.67. No suite, review, install or LENOVO step was run.
+The study built and booted the released x86-64 kernel and scratch kernels in QEMU on WSL. It used the same applications in a guest on Linux 6.18.67, including the three connected starts. No suite, review, install or LENOVO step was run.
