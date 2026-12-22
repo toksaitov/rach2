@@ -151,8 +151,8 @@ uint32_t lru_file_key(const void *mnt, uint64_t ino);
 uint32_t lru_shadow_bits(uintptr_t phys);
 
 /** Forget the marks `lru_refault` left on the frame at `phys`, which went
- * back to the allocator before any entry mapped it, or becomes a private
- * copy, so that its next use starts inactive. Under the frame lock or none. */
+ * back to the allocator before any entry mapped it, so that its next use
+ * starts inactive. Under the frame lock or none. */
 void lru_freed(uintptr_t phys);
 
 /** Remember that the page named by `a` and `b` was evicted with `bits` from
