@@ -77,6 +77,8 @@ BENCH = GAME / "Game/Levels/island/benchmark_gpu.log"
 RECORD = BASE / "accept.json"
 STATE = Path(os.environ.get("CRYSIS_STATE", "/run/crysis-accept"))
 HUD_PARENT = os.environ.get("CRYSIS_HUD_PARENT")
+# The mixer's level while the game runs, 1 unless CRYSIS_VOLUME gives another.
+VOLUME = os.environ.get("CRYSIS_VOLUME", "1")
 # CRYSIS_LOAD_TRACE=N has a flyby sample every thread across the frames that
 # end the level's load, from the HUD's Nth frame (LoadTrace).
 LOAD_TRACE = os.environ.get("CRYSIS_LOAD_TRACE")
@@ -182,10 +184,10 @@ def volume():
 
 
 def set_volume():
-    """Set the volume to 1, as the machine skill asks after a program that
-    may set it has started."""
+    """Set the volume to VOLUME, as the machine skill asks after a program
+    that may set it has started."""
     if Path("/dev/mixer").exists():
-        subprocess.run(["mixer", "vol", "1"], check=False, stdout=subprocess.DEVNULL)
+        subprocess.run(["mixer", "vol", VOLUME], check=False, stdout=subprocess.DEVNULL)
 
 
 def replace(path, text):
@@ -283,7 +285,7 @@ class Game:
         say("started: %s" % " ".join(command))
 
     def tick(self):
-        """Log a change of the volume, set it to 1 once 20 s into the game,
+        """Log a change of the volume, set it to VOLUME once 20 s into the game,
         and return whether the game's logs grew since the last tick."""
         if not self.reset and time.monotonic() - self.started > 20:
             set_volume()
