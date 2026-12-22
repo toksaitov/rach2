@@ -1,0 +1,195 @@
+== disk
+boot:    0 s: release.sha256 holds for: images/nixos-root.ext2.gz, images/nixos.checks, images/nixos.closure, images/nixos.image, images/nixos.registration, images/nixos.system, rach2/kernel, utils/sbin/bootctl
+boot:    0 s: listed and not copied here: images/os-real-gnu.ext2, images/rach2-recovery-with-key.krffs, rach2-recovery/kernel, tests/native/prepared.tar.gz
+boot:   59 s: release.sha256 holds for the GNU root
+boot:   62 s: the GNU root is unpacked and takes this clone's key
+boot:  108 s: base.disk is made; both slots hold b0a20d36c839
+boot:  108 s: disk: pass
+
+== kept
+boot:    5 s: start: partition 3: rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+boot:   17 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    running: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: none
+    booted: running
+    next boot: running
+    healthy /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git 2026-12-22T08:35:32Z
+boot:   24 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:   24 s: the old system runs, healthy and committed
+boot:   32 s: start: partition 3: rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=fallback
+boot:   33 s: install: 29 of the closure's 2079 store paths go to the machine
+boot:  167 s: install: nixstage: candidate
+boot:  183 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.generation=candidate rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    running: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    booted: candidate
+    next boot: running
+    healthy /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git 2026-12-22T08:38:16Z
+boot:  186 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  187 s: nixcheck: nixcheck: running: ok
+boot:  204 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    running: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    booted: running
+    next boot: running
+    healthy /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git 2026-12-22T08:38:35Z
+boot:  205 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  206 s: the new system is committed and came up again
+boot:  206 s: network: eth0:ethernet:connected:Wired connection 1; docker0:bridge:unmanaged:; lo:loopback:unmanaged:; tailscale0:unknown:unmanaged:; 10.0.2.15/24; 10.0.2.2; active
+boot:  213 s: login: seat - manager; seat seat0 user
+boot:  223 s: program: Firefox drew a page of the host's: seat     .firefox-wrappe
+boot:  237 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    running: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    booted: running
+    next boot: running
+    healthy /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git 2026-12-22T08:39:10Z
+boot:  240 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  240 s: network: eth0:ethernet:connected:Wired connection 1; docker0:bridge:unmanaged:; lo:loopback:unmanaged:; tailscale0:unknown:unmanaged:; 10.0.2.15/24; 10.0.2.2; active
+boot:  252 s: failed start: reset 1 s after: nix-init: starting /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git/init
+boot:  271 s: start: partition 3: rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=fallback
+boot:  271 s: failed start: the fallback runs; bootctl: saved_entry: candidate; bootctl: recordfail: 1; bootctl: booted: fallback
+boot:  286 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    running: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    booted: running
+    next boot: running
+    healthy /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git 2026-12-22T08:39:56Z
+boot:  287 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  302 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    running: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    booted: running
+    next boot: running
+    healthy /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git 2026-12-22T08:40:15Z
+boot:  305 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  305 s: failed start: the new system is back, and is the default again
+boot:  321 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.generation=fallback rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    running: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    booted: fallback
+    next boot: running
+    healthy /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git 2026-12-22T08:40:31Z
+boot:  322 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  337 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.generation=fallback rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    running: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: /nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
+    booted: fallback
+    next boot: running
+    healthy /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git 2026-12-22T08:40:48Z
+boot:  338 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  338 s: the fallback record's system came up on this kernel, and the new one after it
+boot:  338 s: kept: pass
+
+== new
+boot:    5 s: start: partition 3: rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+boot:    6 s: install: 29 of the closure's 2079 store paths go to the machine
+boot:  127 s: install: nixstage: new
+boot:  141 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    running: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: none
+    booted: running
+    next boot: running
+    healthy /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git 2026-12-22T08:37:32Z
+boot:  142 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  142 s: nixcheck: nixcheck: running: ok
+boot:  158 s: start: the root image: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.slot=candidate rach2.desktop=xfce
+    rach2-health: storage: ok
+    rach2-health: store: ok
+    rach2-health: services: ok
+    rach2-health: login: ok
+    rach2-health: over_ssh: ok
+    rach2-health: extra_desktop: ok
+    rach2-health: extra_network: ok
+    rach2-generation: healthy: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    running: /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+    candidate: none
+    fallback: none
+    booted: running
+    next boot: running
+    healthy /nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git 2026-12-22T08:37:51Z
+boot:  161 s: units: running; failed: none; Linux 6.18.0-rach2 #1 Rach2 1.0.0
+boot:  162 s: the new system is committed and came up again
+boot:  162 s: network: eth0:ethernet:connected:Wired connection 1; docker0:bridge:unmanaged:; lo:loopback:unmanaged:; tailscale0:unknown:unmanaged:; 10.0.2.15/24; 10.0.2.2; active
+boot:  162 s: new: pass
