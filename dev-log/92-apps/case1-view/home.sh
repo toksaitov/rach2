@@ -12,6 +12,11 @@ mkdir -p .ssh .java .cache .config .local/share/Steam/config Ball/ProjectSetting
 cp /root/.ssh/authorized_keys .ssh/ 2> /dev/null || cp -L /etc/ssh/authorized_keys.d/root .ssh/authorized_keys
 mkdir -p .nix-profile/bin
 cp /root/standin.py .nix-profile/
+# The stand-ins' window program: a disk made before guest.nix named it has it
+# in the store alone.
+x=$(command -v xterm || ls -d /nix/store/*xterm*/bin/xterm | head -n 1)
+[ -x "$x" ] || { echo "home: no xterm" >&2; exit 1; }
+ln -sf "$x" .nix-profile/bin/xterm
 for p in rider clion steam unity-standin; do
     printf '#!/bin/sh\nexec python3 %s/.nix-profile/standin.py %s "$@"\n' "$h" "$p" > ".nix-profile/bin/$p"
     chmod 755 ".nix-profile/bin/$p"

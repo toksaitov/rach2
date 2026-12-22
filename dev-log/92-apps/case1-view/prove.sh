@@ -20,7 +20,8 @@
 # types, modes, owners, sizes, times, inodes, links and digests) is the same
 # before and after, case 1's comparison counts no file, no process of the
 # owner's, mount, control group or scratch of the run is left, and, for
-# `end`, the case itself passed. `outside` passes when the case failed by
+# `end`, the case itself passed; the others pass only with all four stand-ins
+# running when the thing is done. `outside` passes when the case failed by
 # that one file. DISK is /dev/shm/6778-s/disk unless given, and the runs'
 # records and the guest's state are in STATE, build/tmp/6778 unless given, so
 # that two guests run side by side with two of them. KERNEL names another
@@ -64,10 +65,24 @@ left()
         done'
 }
 
+# alive: print how many of the four stand-ins run with their windows up: each
+# window's program is its stand-in's child.
+alive()
+{
+    g 'n=0
+        for p in rider clion steam unity-standin; do
+            for x in $(pgrep -u owner -f "xterm -T $p stand-in"); do
+                up=$(ps -o ppid= -p "$x" | tr -d " ")
+                ! tr "\0" " " < "/proc/$up/cmdline" 2> /dev/null | grep -q "standin.py $p " || { n=$((n + 1)); break; }
+            done
+        done
+        echo $n'
+}
+
 # run HOW CASE WORDS...: one run of accept.sh, with HOW done to it at 45 s.
 run()
 {
-    how=$1
+    how=$1 dead=''
     shift
     out=$S/$how
     [ ! -e "$out" ] || mv "$out" "$out.$(date +%s)"
@@ -82,6 +97,9 @@ run()
             sleep 1
         done
         sleep 45
+        n=$(alive)
+        echo "prove: $how: $n of the four stand-ins run when it is done"
+        [ "$n" = 4 ] || dead=' standins'
     fi
     case $how in
         signal) g 'kill -TERM $(cat /data/trial/memaccept-*/case.pid)' ;;
@@ -93,7 +111,7 @@ run()
     rc=$?
     g sh -s < "$here/manifest.sh" > "$out/after" || fail "no manifest"
     left > "$out/left"
-    bad=''
+    bad=$dead
     grep -E '^memaccept: case [16]( [a-z]*)?: (view|begin|PASS|FAIL|the owner|a window|unity|steam)|clean:|owner connected|^Stopped' "$out/accept.txt"
     if cmp -s "$out/before" "$out/after"; then
         echo "prove: $how: the home's manifest is the same before and after, $(wc -l < "$out/before") lines"
