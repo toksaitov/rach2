@@ -122,26 +122,26 @@ static int object_take_page(struct drm_i915_gem_object *obj, uint32_t i, uint32_
 
 /**
  * Give a shmem object its pages, as Linux's shmem_sg_alloc_table
- * (gem/i915_gem_shmem.c): a page the object holds already, as a PWRITE
- * leaves it, takes no frame, and the others are taken only while the free
- * count is above the min watermark, where Linux's GFP_HIGHUSER allocation
- * stops, whatever the caller's privilege; after a batch that made progress,
- * `I915_RECLAIM_TURN` of them may be taken at or below it while the free
- * count is above the reserve. A page that finds no room purges
- * the device's purgeable objects, then reclaims until 16 consecutive batches
- * make no progress, or nothing was left to reclaim for a quarter of a second
- * (`object_reclaim`), in which the few pages that come and go do not start
- * the quarter again. A caller that began to wait beside another does so
- * twice (`page_wait_begin`), and the parser's idle shadows go before a page
- * is refused. -ENOMEM then, with no victim chosen, as Linux's
- * __GFP_RETRY_MAYFAIL leaves the program to give its buffers back. Pages
- * taken before a failure stay with the object, as Linux's stay in its shmem
- * file. -EINTR on SIGKILL. -EFAULT when the object stopped being WILLNEED
- * while the purge or reclaim slept, since a purge may have taken earlier
- * pages. The caller may hold the GEM lock: reclaim tries other devices'
- * locks and swap writes need no GEM lock. With `may_unlock`, the caller
- * has only a reference to this object and may let the GEM lock go for
- * direct reclaim, before any binding or domain change. May sleep.
+ * (gem/i915_gem_shmem.c): a page the object holds already, as a PWRITE leaves
+ * it, takes no frame, and the others are taken only while the free count is
+ * above the min watermark, where Linux's GFP_HIGHUSER allocation stops,
+ * whatever the caller's privilege; after a batch that made progress,
+ * `I915_RECLAIM_TURN` of them may be taken at or below it while the free count
+ * is above the reserve. A page that finds no room purges the device's
+ * purgeable objects, then reclaims until 16 consecutive batches make no
+ * progress, or nothing was left to reclaim for a quarter of a second
+ * (`object_reclaim`), in which the few pages that come and go do not start the
+ * quarter again. A caller that began to wait beside another does so twice
+ * (`page_wait_begin`), and what the shrinker leaves for its owners' next use
+ * goes before a page is refused (`i915_gem_shrink_last`). -ENOMEM then, with
+ * no victim chosen, as Linux's __GFP_RETRY_MAYFAIL leaves the program to give
+ * its buffers back. Pages taken before a failure stay with the object, as
+ * Linux's stay in its shmem file. -EINTR on SIGKILL. -EFAULT when the object
+ * stopped being WILLNEED while the purge or reclaim slept, since a purge may
+ * have taken earlier pages. The caller may hold the GEM lock: reclaim tries
+ * other devices' locks and swap writes need no GEM lock. With `may_unlock`,
+ * the caller has only a reference to this object and may let the GEM lock go
+ * for direct reclaim, before any binding or domain change. May sleep.
  */
 static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
 {
@@ -175,7 +175,7 @@ static int32_t object_get_pages(struct drm_i915_gem_object *obj, int may_unlock)
                 waits = 1;
                 failures = 0;
                 bare = 0;
-            } else if (last || i915_gem_pool_last(i915) == 0) {
+            } else if (last || i915_gem_shrink_last(i915) == 0) {
                 page_wait_end(i915, 1);
                 return -ENOMEM;
             } else {

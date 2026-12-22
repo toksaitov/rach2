@@ -109,21 +109,61 @@ static int mmo_access(struct drm_i915_gem_object *obj, uint64_t offset, uint8_t 
  * Mappings of the pages
  */
 
-/** The `page` of a mapping of the object's own pages: its frame, given on
- * the first touch; -1 past its end or once the device is gone. */
+/**
+ * What a fault's error `err` makes of the access, as Linux's
+ * i915_error_to_vmf_fault: a signal that ended a wait, or no room or fence
+ * for now, runs it again (1), so that the signal is handled or the GPU
+ * moves on; any other error raises SIGBUS (-1).
+ */
+static int fault_error(int32_t err)
+{
+    switch (err) {
+    case -EINTR:
+    case -EAGAIN:
+    case -ENOSPC:
+    case -EBUSY:
+    case -ENOBUFS:
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+/**
+ * The `page` of a mapping of the object's own pages, as Linux's
+ * vm_fault_cpu: its frame. The first touch of an object that has none yet
+ * takes all its pages, which waits in reclaim as SET_DOMAIN's does and may
+ * let the GEM lock go, so that the fault can map the rest with no wait
+ * (`whole` of `cpu_vm_ops`). -ENOMEM when the pages are refused, for the
+ * fault handler to wait for memory as for any page, and what `fault_error`
+ * says of another error; SIGBUS (-1) past the object's end, for a purged
+ * object and once the device is gone.
+ */
 static int cpu_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
 {
     struct drm_i915_gem_object *obj = mmo_object((struct i915_mmap_offset *)data);
     struct drm_i915_private *i915 = to_i915(obj->base.dev);
-    uintptr_t p;
+    uintptr_t p = 0;
+    int32_t err = 0;
     int taken;
 
-    if (obj->base.dev->unplugged) {
+    if (obj->base.dev->unplugged || (uint64_t)pgoff >= obj->base.size >> PAGE_SHIFT) {
         return -1;
     }
     taken = i915_gem_lock(i915);
-    p = i915_gem_object_frame(obj, pgoff);
+    if (!obj->frames && obj->madv == I915_MADV_WILLNEED) {
+        err = i915_gem_object_pin_pages_reclaim(obj, taken);
+        if (err == 0) {
+            i915_gem_object_unpin_pages(obj);
+        }
+    }
+    if (err == 0) {
+        p = i915_gem_object_frame(obj, pgoff);
+    }
     i915_gem_unlock(i915, taken);
+    if (err != 0) {
+        return err == -ENOMEM ? -ENOMEM : fault_error(err);
+    }
     if (!p) {
         return -1;
     }
@@ -189,32 +229,12 @@ static int32_t gtt_fault_pin(struct drm_i915_gem_object *obj, uint32_t pgoff, st
 }
 
 /**
- * What a GTT fault's error `err` makes of the access, as Linux's
- * i915_error_to_vmf_fault: a signal that ended a wait, or no room or fence
- * for now, runs it again (1), so that the signal is handled or the GPU
- * moves on; any other error raises SIGBUS (-1).
- */
-static int gtt_fault_error(int32_t err)
-{
-    switch (err) {
-    case -EINTR:
-    case -EAGAIN:
-    case -ENOSPC:
-    case -EBUSY:
-    case -ENOBUFS:
-        return 1;
-    default:
-        return -1;
-    }
-}
-
-/**
  * The `page` of a GTT map, as Linux's vm_fault_gtt: the object bound inside
  * the aperture and fenced for its tiling, and the aperture's page mapped,
  * the binding marked as mapped by programs so that unbinding it or moving
  * its fence revokes the mapping. A partial view evicts idle bindings for
  * its room, waiting for the GPU, until a signal, when only busy bindings
- * stand in the way. An error gives what `gtt_fault_error` says: the access
+ * stand in the way. An error gives what `fault_error` says: the access
  * again for a signal or for no room or fence yet, SIGBUS for the rest.
  */
 static int gtt_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
@@ -246,7 +266,7 @@ static int gtt_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
     if (err != 0) {
         i915_gem_unlock(i915, taken);
         i915_rpm_put(i915);
-        return gtt_fault_error(err);
+        return fault_error(err);
     }
     err = i915_vma_pin_fence(vma);
     if (err == 0) {
@@ -268,7 +288,7 @@ static int gtt_vm_page(void *data, uint32_t pgoff, uintptr_t *phys)
     i915_vma_unpin(vma);
     i915_gem_unlock(i915, taken);
     i915_rpm_put(i915);
-    return err == 0 ? 0 : gtt_fault_error(err);
+    return err == 0 ? 0 : fault_error(err);
 }
 
 static const struct vm_device_ops gtt_vm_ops = {gtt_vm_page, mmo_vm_put, mmo_vm_access, 0,
