@@ -190,3 +190,70 @@ At the manager's go of 01:14, cases 2 and 1 ran in a second trial boot of the sa
 * `bkl/long`: the writeback thread had no hold of 16 ms or more.
 
 The run's records are in /var/tmp/6628-v/cases21-20261222 on the testing host, readable by every team account, without the run's password and rdpd's credentials; Unity's files are in `target/w/unity/`, the dropped connection's client log in `rdp-1797881818.out`.
+
+## Case 1 with the walk sequence's fix
+
+The probes' delay was traced to two causes ([case 1's slow probes](case1-probes.md)). Case 1 ran again on 22 December in a trial boot of a9de164ed (kernel 0fcfebc47e32), which has the first cause's fix, 0f91604c0, and not the second's. It passed on the machine and failed by SSH alone.
+
+**The run.** As above, with `sched.py` on the machine from the start and `faults.py` from the tenth minute. The boot was asked at 04:10:16 and answered by 04:10:48 (UTC+6); `trial.sh run -c 1 -s 6` ran the workload from 04:12:26 to 04:43. The boot back to the release was asked at 04:46:27 and answered by 04:47:04, both slots then read 63649415b5b3, and the lock was freed at 04:49.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | pgsteal kswapd, direct | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped | OOM kills |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 workload | FAIL by SSH; PASS on the machine | 1883 s | 96.5 s, 1.5 s | 240815, 272988 | 3050083, 75730 | 0.29 s | 959, 0, 8.07 s | 31, 0 | 0 |
+
+* Every program lived to the end and every runner exited 0. Swap in use at most 5754116 kB, the least MemAvailable 526136 kB, the tmpfs read back with 0 bad pages, and the cycler, from 918 s, made 5320 sweeps.
+* Three SSH probes took more than 3 s: 4.23, 8.07 and 3.02 s. Their sessions waited in page faults on the lock of a mapped file.
+* `bkl/long`: the writeback thread had no hold of 16 ms or more; the longest of any was 129477 us, by the main thread of one of the case's programs.
+
+The run's records are in /var/tmp/6628-v/case1-20261222 on the testing host, readable by every team account, without the run's password and rdpd's credentials; the samplers and their logs are in `samplers/`.
+
+## Case 1 with the lock change
+
+Case 1 ran again on 22 December in a trial boot of 50d121037 (kernel 36a3ee17fbf0), which has the fixes of both causes, with the milestone's new system. It passed on the machine and failed by SSH and by the remote desktop.
+
+**The run.** As above, with both samplers. `accept.sh` of f3aaeb612 ran the workload from 08:20:41 to 08:53 (UTC+6), and the machine then stayed on the same boot. The samplers' logs were deleted by mistake after a fetch that had failed, but for the minute from 08:37:20.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | pgsteal kswapd, direct | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped | OOM kills |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 workload | FAIL by SSH and the remote desktop; PASS on the machine | 1930 s | 76.7 s, 0.7 s | 262451, 275228 | 2105135, 147286 | 0.60 s | 978, 0, 3.37 s | 34, 29 | 0 |
+
+* Every program lived to the end. Swap in use was at most 3950516 kB, against 5754116 kB in the run before, so the load was lighter and the run does not count without a larger filler.
+* Two SSH probes took more than 3 s, both in the seconds after the remote desktop ended. One, 3.01 s, waited for the processor. The other, 3.37 s, waited 2.2 s for pid 1, which was starting the helper that removes the ended session's directory. Neither waited for a mapped file's lock.
+* From 08:25 the remote desktop showed no new picture: Xfce's screen saver, new in this system, had locked the session after five minutes without input. `memaccept` now turns the saver off in the account it makes.
+* At 08:37:59, 100 s after the filler came, the desktop's compositor ended by SIGABRT. The kernel had refused the graphics driver a page with ENOMEM while 15 GB of swap were free.
+
+**The refused pages.** The i915 driver took a page for a buffer only above the zone's min mark, asked reclaim for one batch, and then gave up. Linux gives up after 16 rounds in a row without progress. The compositor's Mesa driver aborts when a batch is refused, and crashes when a buffer's move is. `case1-probes/gemforce.c` forces the refusal beside a filler: in 45 s, 1194 of 5811 new buffers and 887 of 5811 batches were refused. The test's desktop beside a filler of 4 GiB in a tmpfs and 13 GiB of swept memory ended in five rounds of five, 40 to 55 s in. Task 6785 has the repair.
+
+**A locked session.** A client that connects to a session the saver has locked gets a black picture until it sends a key or moves the pointer. The prompt then takes the account's password and opens the same session, and refuses a wrong one.
+
+## The repaired graphics pages and a full swap
+
+On 22 December from 10:35 the LENOVO ran 2f29b4e24 (kernel d2bf28c71c4c), the trial's kernel with task 6785's repair of the refused pages and task 6787's change of ext2, on the milestone's new system. An object's page now waits while reclaim or the swap writer makes progress, and `page refusals` in `/sys/kernel/debug/dri/0/i915_gem_objects` counts the calls it refuses.
+
+* `gemforce 45`, whose four processes touch 2 GiB more than is available: 0 of 4653 new buffers and 0 of 4653 batches refused, against 1194 and 887 of 5811 before. The longest call, a new buffer's, took 3.55 s.
+* The test's desktop beside a filler of 4 GiB in a tmpfs and 13 GiB of swept memory, five rounds of 90 s: the same compositor lived through all five, no call was refused, and all 8 connections of the remote desktop had each new picture within 5 s. The same rounds had ended it in five of five and failed all 14 connections. At most 2.8 GB of swap was in use, against 4.0 GB in the old rounds.
+
+With swap full as well, beside the same desktop, which lived through each run with no page refused:
+
+| Load | Time | Least swap free | Ended by the kernel | Longest gap of a half-second clock |
+|---|---|---|---|---|
+| a process that grows without end | 107 s | 1.6 GB | that process, reason swap | 1.27 s |
+| the same again | 119 s | 1.6 GB | that process, reason swap | 1.94 s |
+| gemforce, 17 GiB more than is available, 60 s | 65 s | 7.8 GB | none | 2.12 s |
+| the same for 160 s | 162 s | 1.9 GB | two of its memory processes, reasons swap and stall | 2.31 s |
+
+In the 60 s run two connections in a row had no new picture for more than 5 s. A graphics call may hold the driver's one lock while it waits for a page, and every other graphics call then waits for it. The 160 s run, with less swap left, had no such gap.
+
+**A client of another size.** The test's desktop, made at 1280x720 and locked, was then taken by a client of 1600x900. The saver ended about 1 s later, and the client saw a dark, empty screen with no prompt. 24c063bfd, which this system does not have, repairs it.
+
+**pid 1's helper after a large core file.** To look for the 2.2 s wait of the 08:20 run, a session of a test account wrote a core file of 410 MB into its home and was then ended by force, five times, with every thread of pid 1's children sampled every 20 ms. The step that removes the session's directory took 32 to 34 ms each time. No other load ran beside it, and the kernel had task 6787's change, so the wait's cause stays unknown.
+
+**Case 1.** It ran from 11:04 to 11:37 with 4 GiB in the tmpfs, `cpu.py` as its only reader and `pictures.py` for the remote desktop's client. The table says FAIL for a ping gap that was the testing host's; the machine, SSH and the remote desktop passed.
+
+| Case | Verdict | Time | PSI some, full | pswpin, pswpout | Ping, longest gap | SSH: probes, longest | Remote desktop: connections, dropped | OOM kills |
+|---|---|---|---|---|---|---|---|---|
+| 1 workload | FAIL by ping; PASS on the machine | 1896 s | 96.5 s, 0.7 s | 530151, 537347 | 4.43 s, the testing host's; 0.30 s without its standstills | 958, 2.88 s | 31, 0 | 0 |
+
+* Every program lived to the end, swap in use was at most 7297848 kB, MemAvailable at least 768328 kB, and `page refusals` stayed at 0.
+* The gap of 4.43 s at 11:25:56 lies between the echoes 6525 and 6526, which took 5 and 2 ms: ping sent nothing in that time. The login loop on the same host began its next login 3.6 s late, while the LENOVO's journal and the case's samples went on, and both clocks agreed before and after. A gap of 3.01 s at 11:18:31 has the same signs, and one of 1.74 s at 11:06:22 is the testing host's clock being set. Why the host stood still is not known.
+* Of 1692 gaps between new pictures on a clock that draws one a second, the median was 1.08 s, 34 were over 1.5 s, 12 over 2 s and none over 5 s. The three longest, 4.91, 3.59 and 2.65 s, came at the three times above; the machine's own longest was 2.50 s.
