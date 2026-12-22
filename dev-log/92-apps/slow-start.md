@@ -43,7 +43,9 @@ Each row is one run of 45 to 60 s. Every program started had not been read befor
 ## The checks
 
 * `bcache_hosttest` reads a pointer block while the data it waits for is in the disk's write. The row fails when the mark is taken out.
-* Both kernels link. The ext2 suites did not run.
+* Both kernels link.
+* The copy also served the bitmap that an allocation searches under its group's lock, and the change of the bit then waited the write out with the lock held. A plan's read of a bitmap now waits with the lock let go, as before (0f110fc07). Two rows of `ext2_reserve_hosttest`, whose model had said that no block is held by a write-out, fail without it.
+* With both, `ext2_hosttest` passes, and so do the suites `ext2`, `ext2stop`, `selfbuild-ext2` and `ext2cut` on i686 and x86-64 (issue #6790). The load above, a core among the programs, gave 237 starts with the longest 0.031 s, and with costly flushes 215 starts with the longest 0.361 s, which waited in the read of its own file.
 
 ## What is left
 
