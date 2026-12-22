@@ -235,6 +235,11 @@ struct cgroup;       /* defined in ../../proc/cgroup */
 struct tcb;          /* defined in tcp/tcp.h */
 struct sock_fprog_k; /* defined in sockfilter.h */
 
+/* The bit of `ready`, past the POLL* events of poll(2), that says a receive
+ * of the stream would find nothing and wait: it has a connection, or one in
+ * its handshake, with no byte queued, no end of input and no error. */
+#define SOCK_READY_EMPTY 0x10000u
+
 typedef struct socket {
     struct socket *next; /* the list of live sockets */
     int in_use;
@@ -415,6 +420,11 @@ typedef struct socket {
      * SIOCGSTAMP reports (`socket_gettstamp`). */
     uint8_t rx_any;
 
+    /* What a poll of a stream answers now: the POLL* events it is ready
+     * for, and SOCK_READY_EMPTY. `socket_publish` alone stores it, whole, so
+     * that a reader with no lock loads one consistent answer, once. 0 and
+     * unused for the other types. */
+    volatile uint32_t ready;
     /* The processes and pollers waiting for data, room, a connection or an
      * accept. A wake from the receive path wakes every one; each checks its
      * own condition again. */
@@ -826,14 +836,35 @@ uint32_t socket_tcp_buffer(struct socket *sock, uint32_t off);
  * passed; -EINTR or the wait's error on a signal.
  */
 int socket_tcp_wait_more(struct socket *sock, uint32_t have, uint64_t deadline);
-/** Wake every waiter of `sock` on the peer's FIN or the connection's end. */
+/** Publish `sock` and wake every waiter on the peer's FIN or the
+ * connection's end. */
 void socket_tcp_fin(struct socket *sock);
+
+/**
+ * Store in the `ready` of the stream `sock` what its state now answers a
+ * poll and an empty receive; any other socket, or NULL, is left alone.
+ * Whoever changes what the answer is made of (the connection's state, error,
+ * end of input, receive counts or send room, the halves shut, the accept
+ * queue, `listening`, or whether the socket has a block) publishes before
+ * the `net_lock` bracket of the change ends and before it wakes a waiter.
+ * The caller holds the big lock.
+ */
+void socket_publish(struct socket *sock);
+
+#ifdef RACH2_LOCKDEP
+/** Panic when the `ready` of a live stream is not what its state answers: a
+ * change was not published. The tick calls it in the lock checker's kernel,
+ * under the big lock with interrupts off. */
+void socket_ready_check(void);
+#endif
 
 /**
  * The events among `events` that `sock` is ready for now, with POLLERR and
  * POLLHUP whether asked for or not, and POLLNVAL for a NULL socket. Sets
  * `*wq` to the socket's wait queue when `wq` is not NULL, for the poller to
- * sleep on.
+ * sleep on. A stream is answered from its `ready` and needs no lock, as
+ * Linux's tcp_poll takes none; for any other type the caller holds the big
+ * lock.
  */
 short socket_poll(struct socket *sock, short events, struct wait_queue **wq);
 

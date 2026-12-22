@@ -1954,6 +1954,7 @@ static int32_t connect_wait(struct socket *sock)
     if (!connect_established(sock)) {
         rc = sock->tcb->so_error != 0 ? -(int)sock->tcb->so_error : -ECONNABORTED;
         sock->tcb->so_error = 0;
+        socket_publish(sock);
     }
     net_unlock(held);
     return rc;
@@ -2184,6 +2185,8 @@ static int32_t do_connect(int fd, uintptr_t sa_ptr, int addrlen)
 static int32_t do_listen(int fd, int backlog)
 {
     fd_entry_t *entry;
+    uint32_t held;
+    int rc;
 
     (void)backlog; /* a fixed-size accept queue is used */
 
@@ -2200,13 +2203,14 @@ static int32_t do_listen(int fd, int backlog)
     if (entry->sock->tcb || entry->sock->listening) {
         return -EINVAL; /* already listening or connected: a fresh TCB would leak the old one */
     }
-    {
-        int rc = tcp_listen(entry->sock, entry->sock->local_port);
-        if (rc == 0) {
-            entry->sock->listening = 1;
-        }
-        return rc;
+    held = net_lock();
+    rc = tcp_listen(entry->sock, entry->sock->local_port);
+    if (rc == 0) {
+        entry->sock->listening = 1;
+        socket_publish(entry->sock);
     }
+    net_unlock(held);
+    return rc;
 }
 
 /**
@@ -2286,6 +2290,7 @@ static int32_t do_accept(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr, uint32_t
         if (listen_sock->listening && listen_sock->accept_head != listen_sock->accept_tail) {
             conn_sock = listen_sock->accept_queue[listen_sock->accept_head];
             listen_sock->accept_head = (listen_sock->accept_head + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+            socket_publish(listen_sock);
             net_unlock(held);
             break;
         }
@@ -3660,6 +3665,7 @@ static int32_t sock_value_set(struct socket *sock, int optname, uintptr_t optval
             sock->sndbuf =
                 sock_buf_size(val, optname == SO_SNDBUFFORCE, SOCK_SNDBUF_MAX, SOCK_SNDBUF_MIN);
             sock->sockflags |= SOCK_F_SNDBUF;
+            socket_publish(sock);
         } else {
             sock->rcvbuf =
                 sock_buf_size(val, optname == SO_RCVBUFFORCE, SOCK_RCVBUF_MAX, SOCK_RCVBUF_MIN);
@@ -3815,6 +3821,7 @@ static int32_t sock_int_get(struct socket *sock, int optname, int *v)
             *v = sock->so_error;
             sock->so_error = 0;
         }
+        socket_publish(sock);
         net_unlock(flags);
         break;
     case SO_REUSEADDR:

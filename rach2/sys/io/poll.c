@@ -65,10 +65,11 @@ static void irq_restore(uint32_t flags)
 
 /**
  * A descriptor with a poll operation answers through it, and a socket
- * through the network stack. A regular file, a directory, the framebuffer
- * and the mouse are always ready and have no queue. The console answers
- * through its tty (`tty_console_desc_poll`), which gives a description
- * hung up TTY_HUNG_POLL; the console's own descriptions no hangup reaches.
+ * through the network stack, which needs no lock for a TCP one. A regular
+ * file, a directory, the framebuffer and the mouse are always ready and have
+ * no queue. The console answers through its tty (`tty_console_desc_poll`),
+ * which gives a description hung up TTY_HUNG_POLL; the console's own
+ * descriptions no hangup reaches.
  */
 static short poll_locked(fd_entry_t *e, short events, struct wait_queue **wq)
 {
