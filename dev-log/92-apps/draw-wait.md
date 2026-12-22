@@ -104,9 +104,33 @@ The whole of `proof.py` passed there on 22 December, 14:44 to 14:59 (UTC+6), on 
 
 * **The part repaired.** The driver took a page for a buffer only while the free count was above the min watermark. The faults of programs take frames below it, down to the reserve, so under such a load the free count stays at the mark, and a new buffer waited for a moment above it. In a slowed guest 1397 such waits took over a quarter second, and in every one the free count was above the reserve. After a batch of reclaim that made progress the driver may now take up to 32 pages at or below the mark, and none at the reserve. In that guest the longest wait of a buffer of 64 pages fell from 3.0 to 0.35 s in the median round.
 * On the LENOVO the longest wait of gemforce for a new buffer's pages fell from 3.4 to 1.2 s in the rounds, and from 3.6 to 2.1 s with swap full. The longest gap fell in each round, to between 3.0 and 4.1 s from between 4.6 and 5.4 s. With swap full it is one run against one, and the difference may be chance.
-* **The part left.** Gaps over 2 s are as many as before, most of them under 3 s, so the picture waits for something else as well. What it is, is not known. The driver's lock is not it: gemforce's batches on buffers it holds, which take the same lock, took 42 ms at most in 193,000 calls of the five rounds.
+* **The part left.** Gaps over 2 s are as many as before, most of them under 3 s, so the picture waits for something else as well. The driver's lock is not it: gemforce's batches on buffers it holds, which take the same lock, took 42 ms at most in 193,000 calls of the five rounds. Task 6804 found it in QEMU, below.
 * A batch can still wait for seconds. Beside gemforce one of drawer's 1475 draws with a shadow took 1.0 s, where the longest was 16.4 ms before, and one batch of gemforce on a new buffer 2.4 s, where the longest in the rounds was 3.1 s before.
 * In the rounds of both runs every gap over 2 s began in the first half minute, while gemforce took its memory. The picture then comes again by itself: in both runs no connection ended by itself, no call was refused, nothing drawn was wrong, and the compositor lived.
 * The second run's verdict is FAIL, for its first look at the desktop alone, which saw no picture. The script ended that client after 4 s, and the desktop's wallpaper and panel began 4.3 s after the session opened. `proof.py` now waits 15 s there.
 * Task 6793 neither brought the fault nor ended it. On the same morning, on the kernel without its change, two connections in a row had no new picture for over 5 s beside gemforce.
 * The test asks more of memory than a program usually does: `pattern.c` draws each picture into a new buffer of 280 pages or more, so that every picture waits for new pages.
+
+## What the pictures still waited for
+
+Task 6804 looked for the part left in desktop guests of 8 GiB whose compositor draws with Mesa's crocus on the kernel's fake chip, as on the LENOVO on the real one. The pictures are blank there and every buffer is real. The guests had three processors' worth of time and a disk that writes 20 MB/s.
+
+For each picture it sends, the remote desktop has the compositor copy the screen to a buffer of 1280 pages and read it through a map. Mesa releases that buffer and takes it again for the next picture. Two things made each picture wait:
+
+1. **The buffer was purged between two pictures.** A released buffer is marked DONTNEED, and the first page any program lacked had the driver purge every one. The next picture took 1280 new pages, 32 after each batch of reclaim. In a round of 30 s the compositor waited 9 to 12 s so, and every buffer purged had been marked less than a second before.
+2. **The map took a fault for each page.** The driver mapped one page a fault, and a fault reclaims first while memory is short, though the page is there already. That was another 9 to 13 s of a round. Linux's i915 maps the whole buffer in one fault.
+
+The shrinker now leaves the buffers marked in the last 3 s, up to 1/512 of memory, to its last pass, and a map's first touch takes and maps the whole buffer. Three guests with the change beside three without, in the same minutes, two rounds of 30 s each:
+
+| Kernel | Pictures in a round | Gaps over 1 s, six rounds | Over 2 s | Longest |
+|---|---|---|---|---|
+| without | 41 to 64 | 64 | 8 | 7.0 s |
+| with | 78 to 94 | 7 | 3 | 3.7 s |
+
+* The first two pairs ran before the change also covered a sleeping GPU and a map of a buffer without pages. The third pair had all of it.
+* Leaving the buffers does most of it, since a buffer kept is mapped already. The whole map alone did about half. A turn larger than 32 pages gave fewer pictures, 31 against 126 in two rounds, and is not in the change.
+* **What is left** comes once in a loaded round, in its first seconds, while the load takes the last free pages. Every program then sleeps in reclaim at its faults. In the gap of 3.7 s the desktop's connection to the client, a process that had just begun, slept some 2.4 s so, and the driver's waits were 0.7 s. In one of the three gaps over 2 s the free count was also at the reserve, below which neither a buffer nor a fault gets a page until writes to swap end; in the other two it was not.
+* On the LENOVO both runs have eight times at the reserve in their logs, so task 6802 did not bring them. In four of the five rounds of the second run the longest gap holds one. The draw of 1.0 s above ran while the log has the free count there: a draw with a shadow needs a page when its shadow has gone. For gemforce's batch of 2.4 s the log has no time.
+* None of this has run on the LENOVO. `proof.py` on a trial boot would show it: the gaps of 2 to 3 s that follow each other in a round should go, and one pause a round stay.
+
+`draw-wait/slow.sh` boots the guests and its verb `pictures` runs the rounds, with `gaps.py`. `trace.py` adds the kernel's log lines to a scratch tree, and `waits.py` reads from them what each picture waited for.
