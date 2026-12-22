@@ -85,4 +85,4 @@ The kernel debug shell is the supervisor of a boot with `rach2.rescue`, and of a
 
 The shell's prompts and output go to the screen and COM1 through `console_putc`, `console_puts` and `console_printf`, and never to the log ring or the network: they are not diagnostics, and netconsole sends the log to its targets and broadcasts it to everyone on the segment.
 
-The shell dispatches a complete input line before waiting for another interrupt. It checks for a ready line and pending serial input with interrupts off before it halts, so an interrupt that arrives during the check wakes it. The commands that wait for a condition, `preempt`, `netping`, `netbad` and `audio test`, test it the same way.
+The shell dispatches a complete input line before waiting for another interrupt. It checks for a ready line and pending serial input with interrupts off before it halts, so an interrupt that arrives during the check wakes it. The commands that wait for a condition, `preempt`, `netping`, `netbad`, `audio test` and `lockup hung`, test it the same way.
