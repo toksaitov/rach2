@@ -1,0 +1,73 @@
+diff --git a/rach2/sys/fs/procfs.c b/rach2/sys/fs/procfs.c
+index 0719b68e17..12d0c15c54 100644
+--- a/rach2/sys/fs/procfs.c
++++ b/rach2/sys/fs/procfs.c
+@@ -5071,6 +5071,9 @@ static void procfs_vkms_counts(struct procfs_text *t)
+  * it, while it sleeps in a wait no signal ends, the disk's among them, and
+  * not in a wait a signal ends.
+  */
++struct openwait_row { uintptr_t addr; uint64_t n, cycles; };
++extern struct openwait_row openwait_rows[NR_CPUS][128];
++
+ static int procfs_gen_statsys(struct procfs_text *t)
+ {
+     struct dcache_counts names;
+@@ -5162,6 +5165,21 @@ static int procfs_gen_statsys(struct procfs_text *t)
+     ap_str(t, "\next2_node_visits ");
+     ap_u32(t, ext2_node_visits());
+     ap_ch(t, '\n');
++    for (c = 0; c < NR_CPUS; c++) {
++        unsigned int i;
++        for (i = 0; i < 128; i++) {
++            struct openwait_row *r = &openwait_rows[c][i];
++            if (r->addr) {
++                ap_str(t, "openwait ");
++                ap_u64(t, r->addr);
++                ap_ch(t, ' ');
++                ap_u64(t, r->n);
++                ap_ch(t, ' ');
++                ap_u64(t, timer_cycles_us(r->cycles));
++                ap_ch(t, '\n');
++            }
++        }
++    }
+     for (p = proc_list; p; p = p->next) {
+         if (p->state == PROC_RUNNING || p->state == PROC_READY) {
+             running++;
+diff --git a/rach2/sys/lib/spinlock.c b/rach2/sys/lib/spinlock.c
+index 7c83c10cd6..46a794a798 100644
+--- a/rach2/sys/lib/spinlock.c
++++ b/rach2/sys/lib/spinlock.c
+@@ -6,6 +6,10 @@
+ #include "../panic.h"
+ #include "../proc/smp.h"
+ 
++#define WAIT_SLOTS 128
++struct openwait_row { uintptr_t addr; uint64_t n, cycles; };
++struct openwait_row openwait_rows[NR_CPUS][WAIT_SLOTS];
++
+ /* The instruction that called the function this is used in, for the
+  * checker's reports. */
+ #define SPIN_CALLER ((uintptr_t)(const char *)__builtin_return_address(0))
+@@ -352,9 +356,21 @@ void raw_spin_lock(struct spinlock *lock)
+     struct bkl_spin spin;
+ 
+     if (val != 0) {
++        uint64_t start = arch_cycles();
++        struct openwait_row *rows = openwait_rows[arch_cpu_id()];
++        unsigned int i = ((uintptr_t)lock >> 4) % WAIT_SLOTS;
++        unsigned int n;
+         bkl_spin_begin(&spin);
+         q_lock_slow(lock, val);
+         bkl_spin_end(&spin);
++        for (n = 0; n < WAIT_SLOTS; n++, i = (i + 1) % WAIT_SLOTS) {
++            if (!rows[i].addr || rows[i].addr == (uintptr_t)lock) {
++                rows[i].addr = (uintptr_t)lock;
++                rows[i].n++;
++                rows[i].cycles += arch_cycles() - start;
++                break;
++            }
++        }
+     }
+ }
+ 
