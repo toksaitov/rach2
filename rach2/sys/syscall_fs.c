@@ -9705,6 +9705,19 @@ static int32_t read_fd(int fd, char __user *buf, size_t requested)
 }
 
 /**
+ * Whether a read(2) of `requested` bytes of `e` at `buf` finds a TCP socket
+ * empty and does not wait, by O_NONBLOCK: the answer is -EAGAIN. Takes no
+ * lock. What `read_entry` judges before a socket's bytes, the access, the
+ * range and a count of 0, answers no, for that call to settle.
+ */
+static int read_finds_empty(const fd_entry_t *e, uintptr_t buf, size_t requested)
+{
+    return e && e->type == FD_TYPE_SOCKET && e->sock && SOCKET_EMPTY(e->sock) && e->ofd &&
+           (e->ofd->status_flags & OFD_NONBLOCK) && requested != 0 && read_allowed(e) == 0 &&
+           rw_buffer_range(buf, requested) == 0;
+}
+
+/**
  * read(2): read up to the count in argument 2 of the descriptor in argument
  * 0 into the user's buffer in argument 1 (`read_entry`); the bytes read, 0
  * at the end, or a negative errno. The descriptor and the whole requested
@@ -9714,14 +9727,20 @@ static int32_t read_fd(int fd, char __user *buf, size_t requested)
  * The descriptor is looked up once, as Linux's ksys_read looks it up with
  * fdget_pos, and the call holds the big lock unless its mode says its
  * reads run without it (FD_MODE_READ_FREE, `rw_call_lock`): an object whose
- * type runs without it or a file whose type reads without it.
+ * type runs without it or a file whose type reads without it. A read that
+ * finds a TCP socket empty needs no lock either (`read_finds_empty`).
  */
 long sys_read(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
-    int big = rw_call_lock(e, FD_MODE_READ_FREE);
-    long rc = read_entry(e, (char __user *)SC_ARG(params, 1), SC_ARG(params, 2));
+    int big;
+    long rc;
 
+    if (read_finds_empty(e, SC_ARG(params, 1), SC_ARG(params, 2))) {
+        return -EAGAIN;
+    }
+    big = rw_call_lock(e, FD_MODE_READ_FREE);
+    rc = read_entry(e, (char __user *)SC_ARG(params, 1), SC_ARG(params, 2));
     file_ops_unlock(big);
     return rc;
 }

@@ -483,6 +483,12 @@ typedef struct socket {
     uint32_t drops;
 } socket_t;
 
+/* Whether a receive on `sock` that does not wait answers -EAGAIN now: a
+ * stream with SOCK_READY_EMPTY in its `ready`, loaded once, with no lock.
+ * As when Linux's tcp_recvmsg finds the queue empty and lets lock_sock go,
+ * a byte that comes the moment after is the next receive's. */
+#define SOCKET_EMPTY(sock) ((sock)->type == SOCK_STREAM && ((sock)->ready & SOCK_READY_EMPTY) != 0)
+
 /** Have `sock`, which has none yet, belong to the cgroup `group`, holding a
  * reference to it until the socket's end; NULL leaves it with none. The
  * caller holds the big lock. */
