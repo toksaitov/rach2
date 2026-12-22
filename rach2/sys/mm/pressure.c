@@ -1475,11 +1475,7 @@ static uint64_t working_set_read_back(void)
     return c.activate_file + c.activate_anon;
 }
 
-/** Whether the free frames and every page reclaim could give back
- * (`reclaimable_frames`) come to less than the high watermark, which no
- * reclaim then reaches, as Linux's file_is_tiny finds the file pages too few
- * to reclaim from (prepare_scan_control, mm/vmscan.c). The big lock is held. */
-static int reclaim_tiny(void)
+int mem_reclaim_tiny(void)
 {
     return frame_free_count() + reclaimable_frames() < wmark_high;
 }
@@ -1488,8 +1484,8 @@ static int reclaim_tiny(void)
  * reclaim gave back that came back at once, so that reclaim that only
  * churns the working set makes no progress. A page counts whose eviction was
  * recent, within the size of the active lists (`lru_refault_recent`); while
- * reclaim has only a few pages left (`reclaim_tiny`), whose active list may
- * be empty, every page whose eviction the history holds. */
+ * reclaim has only a few pages left (`mem_reclaim_tiny`), whose active list
+ * may be empty, every page whose eviction the history holds. */
 static uint64_t reclaim_churn(struct churn_seen *seen)
 {
     struct churn_seen now;
@@ -1499,7 +1495,7 @@ static uint64_t reclaim_churn(struct churn_seen *seen)
     lru_counts(&c);
     now.working = c.activate_file + c.activate_anon;
     now.back = c.refault_file + c.refault_anon;
-    churn = reclaim_tiny() ? now.back - seen->back : now.working - seen->working;
+    churn = mem_reclaim_tiny() ? now.back - seen->back : now.working - seen->working;
     *seen = now;
     return churn;
 }
@@ -1563,8 +1559,8 @@ static void kswapd_note(size_t free)
 
 /** Whether the free count `free` ends a row of direct reclaims without
  * progress: it is back at the min watermark, and while reclaim has only a few
- * pages left (`reclaim_tiny`), with the frames the row owes the working set
- * above it, or at the low one. A thrash of the last few file pages lifts it
+ * pages left (`mem_reclaim_tiny`), with the frames the row owes the working
+ * set above it, or at the low one. A thrash of the last few file pages lifts it
  * to min for a moment with each page reclaim takes, until the page is read
  * back. The big lock is held where a row owes any. */
 static int short_over(size_t free)
@@ -1572,7 +1568,7 @@ static int short_over(size_t free)
     if (free < wmark_min) {
         return 0;
     }
-    return free >= wmark_low || free >= wmark_min + direct_owed || !reclaim_tiny();
+    return free >= wmark_low || free >= wmark_min + direct_owed || !mem_reclaim_tiny();
 }
 
 /** End the row of direct reclaims without progress. */
@@ -1995,7 +1991,7 @@ static int direct_reclaim(void)
     got = reclaim_to(wmark_high, RECLAIM_BATCH, DIRECT_SCAN, 0);
     direct_active--;
     churn = reclaim_churn(&direct_refaults);
-    tiny = reclaim_tiny();
+    tiny = mem_reclaim_tiny();
     progress = direct_progress(got, churn, tiny);
     if (taken) {
         bkl_exit();

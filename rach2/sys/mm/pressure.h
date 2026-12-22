@@ -361,6 +361,16 @@ int mem_frame_protected(uintptr_t phys);
 int mem_reclaim_group(void);
 
 /**
+ * Whether the free frames and every page reclaim could give back come to
+ * less than the high watermark, which no reclaim then reaches, as Linux's
+ * file_is_tiny finds the file pages too few to reclaim from
+ * (prepare_scan_control, mm/vmscan.c). A reading of the moment, taken with
+ * or without the big lock. Any context but under the lists' or the heap's
+ * lock.
+ */
+int mem_reclaim_tiny(void);
+
+/**
  * Whether a scan should stop at the entry it has reached, so that its
  * caller can let the big lock go: the calling thread reclaims for a memory
  * group (`mem_reclaim_in`) and has held the lock for a slice, 2 ms, or

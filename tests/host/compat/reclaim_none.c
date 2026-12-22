@@ -6,6 +6,7 @@
 #include "../../../rach2/sys/mm/filecache.h"
 #include "../../../rach2/sys/mm/lru.h"
 #include "../../../rach2/sys/mm/paging.h"
+#include "../../../rach2/sys/mm/pressure.h"
 #include "../../../rach2/sys/mm/rmap.h"
 #include "../../../rach2/sys/mm/shmem.h"
 #include "../../../rach2/sys/mm/vm.h"
@@ -57,6 +58,12 @@ int lru_refault_recent(uint32_t a, uint32_t b)
 {
     (void)a;
     (void)b;
+    return 0;
+}
+
+/** Reclaim has pages left. */
+int mem_reclaim_tiny(void)
+{
     return 0;
 }
 

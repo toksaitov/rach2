@@ -9,6 +9,7 @@
 #include "mm.h"
 #include "notify.h"
 #include "paging.h"
+#include "pressure.h"
 #include "psi.h"
 #include "shmem.h"
 #include "usercopy.h"
@@ -338,9 +339,10 @@ static int fill_uncached(const struct filemap *m, uint32_t *key)
 
 /** A page of a private mapping: the copy the file cache has of it, 0, or
  * the page read from the file (`filemap_read`), which the cache then keeps
- * a copy of, 1; -1 when the read fails. A page of a file no cache keeps
- * tells the refault history it is back (`lru_refault`), as Linux's
- * `filemap_add_folio` does for every file system's. */
+ * a copy of, 1; -1 when the read fails. While reclaim has only a few pages
+ * left (`mem_reclaim_tiny`), a page of a file no cache keeps tells the
+ * refault history it is back (`lru_refault`), as Linux's `filemap_add_folio`
+ * does for every file system's at any time. */
 static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
 {
     struct filemap *m = (struct filemap *)f;
@@ -358,7 +360,7 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     if (!page) {
         return -1;
     }
-    uncached = fill_uncached(m, &key);
+    uncached = mem_reclaim_tiny() && fill_uncached(m, &key);
     stall = uncached ? lru_refault_recent(key, pgoff) : filecache_refault(&m->entry, pgoff);
     if (stall) {
         psi_memstall_enter(&pflags);
@@ -2090,7 +2092,7 @@ int filemap_reclaim(uintptr_t phys, int *freed)
         }
         bits = lru_shadow_bits(phys);
         rc = rmap_unmap(phys, freed);
-        if (*freed) {
+        if (*freed && mem_reclaim_tiny()) {
             lru_remember(p.key, p.pgoff, bits);
         }
         return rc;
