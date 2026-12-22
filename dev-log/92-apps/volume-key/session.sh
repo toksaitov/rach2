@@ -6,7 +6,8 @@
 # machine's GPU. Each pass plays silence by `tone` with a buffer of 1024
 # frames and prints the player's underruns, the sink's changes and PipeWire's error counts: `base`
 # with no key, `key` with PRESSES presses a second apart by a virtual keyboard,
-# `loaded` the same beside a busy loop for each processor, and `watched` the
+# `busy` with no key beside a busy loop for each processor, `loaded` the keys
+# beside those loops, and `watched` the
 # keys once more with no tone, for the figures that lenovo.sh reads meanwhile.
 if [ -z "${VOLUME_BUS:-}" ]; then
     . /etc/set-environment
@@ -53,7 +54,7 @@ press()
         if [ $((i % 2)) = 1 ]; then args+=(-k XF86AudioRaiseVolume); else args+=(-k XF86AudioLowerVolume); fi
         args+=(-s 1000)
     done
-    wtype "${args[@]}"
+    $dir/wtype "${args[@]}"
 }
 
 changes() { grep -c "'change' on sink " events; }
@@ -66,7 +67,7 @@ pass()
     (sleep 1; exec pw-top -b -n $((presses + 2)) > top) &
     local top=$!
     sleep 2
-    if [ "$1" = base ]; then sleep "$presses"; else press; fi
+    if [ "$1" = base ] || [ "$1" = busy ]; then sleep "$presses"; else press; fi
     echo "changes $(($(changes) - before))"
     wait $tone $top
     awk '/rach2-output$/ || /tone$/ {e[$NF] = $9} END {for (k in e) print "errors " k " " e[k]}' top
@@ -76,6 +77,7 @@ pass()
 pass base
 pass key
 for _ in $(seq "$(nproc)"); do (while :; do :; done) & hogs+=($!); done
+pass busy
 pass loaded
 kill "${hogs[@]}"
 echo "pass watched at $(cut -d' ' -f1 /proc/uptime)"
