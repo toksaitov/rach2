@@ -627,6 +627,13 @@ static void test_net(void)
               memcmp(native_saw + 16, "\x00\x20\x00\x80\0\0\0\0\0", 9) == 0);
     CHECK("SIOCETHTOOL leaves the caller's ifreq", to_user_copies == 0);
     fresh();
+    native_rc = -EOPNOTSUPP;
+    CHECK("SIOCETHTOOL gives back the native error",
+          ioctl32(FD_INET, 0x8946, 0x1000) == -EOPNOTSUPP && native_calls == 1);
+    fresh();
+    CHECK("SIOCETHTOOL from a bad pointer is EFAULT",
+          ioctl32(FD_INET, 0x8946, 0x20) == -EFAULT && native_calls == 0);
+    fresh();
     CHECK("SIOCSIFADDR on AF_INET takes the 32-byte ifreq",
           ioctl32(FD_INET, 0x8916, 0x1000) == 0 && native_in_window);
 }
