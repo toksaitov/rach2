@@ -438,8 +438,9 @@ klog()
 {
     awk -v mark="memaccept: case $case_n: begin" '
         { i = index($0, ";"); if (!i) next; split(substr($0, 1, i - 1), h, ","); text = substr($0, i + 1) }
-        text == mark { on = 1 }
-        on { printf "%.6f %s\n", h[3] / 1000000, text }' "$KMSG"
+        text == mark { on = 1; n = 0 }
+        on { line[++n] = sprintf("%.6f %s", h[3] / 1000000, text) }
+        END { for (i = 1; i <= n; i++) print line[i] }' "$KMSG"
 }
 
 # settle TEXT: write the marker TEXT to the kernel's log and wait, up to
