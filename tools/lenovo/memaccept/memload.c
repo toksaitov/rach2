@@ -833,7 +833,8 @@ static int stall_counts(struct stall_counts *c)
 static int stall_done(const struct board *b, unsigned long long budget)
 {
     static struct stall_counts prev;
-    static unsigned long long full, read, peak;
+    static unsigned long long full, read, peak, peak_read;
+    static double peak_avg;
     static int valid;
     struct stall_counts now;
     unsigned long long touches = 0, sent, back;
@@ -858,6 +859,10 @@ static int stall_done(const struct board *b, unsigned long long budget)
         valid = 1;
         if (full > peak) {
             peak = full;
+            peak_read = read;
+        }
+        if (now.avg > peak_avg) {
+            peak_avg = now.avg;
         }
         say("load: stall counts: touches %llu/%llu, full %.2f%%, sustained %llu us, "
             "reactivated %llu pages",
@@ -873,9 +878,9 @@ static int stall_done(const struct board *b, unsigned long long budget)
         read = 0;
     }
     if (touches >= budget) {
-        say("load: stall stop: touch budget, %llu/%llu touches, longest observed full "
-            "pressure %llu us",
-            touches, budget, peak);
+        say("load: stall stop: touch budget, %llu/%llu touches, peak full %.2f%%, "
+            "longest qualifying pressure %llu/40000000 us with %llu/%lu pages reactivated",
+            touches, budget, peak_avg, peak, peak_read, pages / 128u);
         return 1;
     }
     return 0;
@@ -942,9 +947,8 @@ static void load_run(struct board *b, unsigned long mib, unsigned long hot, int 
  * or, with FIRST 1, until 2 s after the first death. SECONDS 0
  * with FIRST 1 and HOT 100 uses the stall counts and touch budget instead.
  * A line each second gives each worker's touches in that second, with
- * MemAvailable and
- * SwapFree; a death gives a line of its own; the last line is the result,
- * with the fewest touches a living worker made in any 5 s. The files are
+ * MemAvailable and SwapFree; a death gives a line of its own; the result
+ * gives the fewest touches a living worker made in any 5 s. The files are
  * removed at the end. */
 static int cmd_load(int argc, char **argv)
 {
