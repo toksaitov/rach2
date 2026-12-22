@@ -42,9 +42,10 @@ The machine gets an account of its own, a second listener on its loopback, and
 the programs in /run/drawproof; all of it is removed at the end, by
 memaccept's target.sh. It plays no sound and the machine's own screen shows
 nothing. With somebody signed in it ends at once, and when somebody signs in
-later the load is ended within some 3 s, and the run with it. On a machine with
-no i915 memload stands for gemforce and the part clients is refused. With -s
-the processor draws the pattern, for a machine whose compositor has no GPU.
+later or uses the machine's own keyboard or pointer the load is ended within
+some 3 s, and the run with it. On a machine with no i915 memload stands for
+gemforce and the part clients is refused. With -s the processor draws the
+pattern, for a machine whose compositor has no GPU.
 
 Status 0 when all passed, 1 when not, 2 for a wrong usage.
 """
@@ -197,6 +198,54 @@ class Proof(lockcheck.Remote):
         """What a command begun as NAME printed."""
         return (self.state / name).read_text(encoding="utf-8", errors="replace")
 
+    def open(self):  # pylint: disable=arguments-differ
+        """Open the shared connection, with the run's listener forwarded. The
+        run makes and removes its things itself, by the verbs below, and not by
+        lockcheck.py's lockguard.sh, which knows nothing of a load."""
+        ssh = ["ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+               "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+               "-o", "LogLevel=ERROR", "-S", "./ssh"]
+        self.ssh = [*ssh, *self.target]
+        self.master = subprocess.Popen(
+            [*ssh, "-MN", "-o", "ExitOnForwardFailure=yes", "-o", "PermitLocalCommand=yes",
+             "-o", "LocalCommand=echo ready",
+             "-L", f"127.0.0.1:{self.port}:127.0.0.1:{lockcheck.PORT}", *self.target],
+            cwd=self.state, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        if self.master.stdout.readline().strip() != "ready":
+            raise RuntimeError("no connection to the machine")
+
+    def close(self):
+        """End the shared connection."""
+        if self.master is not None:
+            self.master.terminate()
+            self.master.wait()
+            self.master = None
+
+    def give(self, path, data):
+        """Write a root's file of the machine."""
+        subprocess.run([*self.ssh, f"umask 077; cat > {path}"], cwd=self.state, input=data,
+                       check=True)
+
+    def idle(self):
+        """End unless nobody is signed in and nothing of an earlier run is
+        there, which clean() would otherwise remove."""
+        if self.command("loginctl list-sessions --no-legend --no-pager | "
+                        "awk '$2 >= 1000 && $2 < 60000' | wc -l") != "0":
+            raise RuntimeError("somebody is signed in")
+        if self.command(f"id {USER} 2> /dev/null; ls -d {PLACE} {PUBLIC} 2> /dev/null; :"):
+            raise RuntimeError(f"the machine has {USER}, {PLACE} or {PUBLIC} already")
+
+    def clean(self):
+        """Remove the account, the listener and PLACE."""
+        said = subprocess.run([*self.ssh, f"cp {PLACE}/target.sh /run/target.sh && "
+                               f"sh /run/target.sh {PLACE} clean; rm -f /run/target.sh; "
+                               f"! id {USER} 2> /dev/null && [ ! -e {PLACE} ]"], cwd=self.state,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        for line in said.stdout.splitlines():
+            self.say(line)
+        if said.returncode:
+            raise RuntimeError("the machine is not as it was: " + said.stderr)
+
     def enrol(self):
         """Make the account, the listener and the programs' directory."""
         self.command(f"mkdir -p {PLACE} && chmod 700 {PLACE} && mkdir {PUBLIC}")
@@ -209,18 +258,26 @@ class Proof(lockcheck.Remote):
                               "< password"))
         self.certificate()
         self.install_as()
-        # Whoever else signs in ends the load first, and then the run.
+        # Whoever else signs in, or uses the machine's own keyboard or pointer,
+        # ends the load first, and then the run.
         self.watcher = threading.Thread(target=self.watch, daemon=True)
         self.watcher.start()
 
     def watch(self):
-        """Wait for a session of anybody else, and end the load, whose programs
-        go first so that none starts again, and the client."""
-        said = subprocess.run([*self.ssh, f"""echo $$ > {PLACE}/watch.pid
-            u=$(id -u {USER}); while [ -d {PUBLIC} ]; do
-            if loginctl list-sessions --no-legend --no-pager |
+        """Wait for a session of anybody else or an event of the machine's own
+        keyboards and pointers, and end the load, whose programs go first so
+        that none starts again, and the client."""
+        said = subprocess.run([*self.ssh, f"""u=$(id -u {USER}) i=0 kids=
+            for d in /dev/input/by-path/*-event-kbd /dev/input/by-path/*-event-mouse; do
+                [ -c "$d" ] || continue
+                i=$((i + 1)); dd if="$d" of={PLACE}/event.$i bs=4096 count=1 2> /dev/null &
+                kids="$kids $!"; done
+            while [ -d {PUBLIC} ]; do
+            if [ -n "$(find {PLACE} -maxdepth 1 -name 'event.*' -size +0)" ] ||
+                loginctl list-sessions --no-legend --no-pager |
                 awk -v u="$u" '$2 >= 1000 && $2 < 60000 && $2 != u {{ n++ }} END {{ exit !n }}'; then
-                rm -rf {PUBLIC}; pkill -KILL -f '^{PUBLIC}/'; echo taken; break; fi; sleep 3; done"""],
+                rm -rf {PUBLIC}; pkill -KILL -f '^{PUBLIC}/'; echo taken; break; fi; sleep 3; done
+            [ -z "$kids" ] || kill $kids 2> /dev/null"""],
                               cwd=self.state, stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, check=False)
         if "taken" in said.stdout:
@@ -235,9 +292,10 @@ class Proof(lockcheck.Remote):
         self.clean()
 
     def free(self):
-        """End the run when somebody has signed in."""
+        """End the run when somebody has come to the machine."""
         if self.taken.is_set():
-            raise RuntimeError("somebody signed in, so the load was ended")
+            raise RuntimeError("somebody signed in or used the machine's keyboard or pointer, so "
+                               "the load was ended")
 
     def field(self, name, path="/proc/meminfo"):
         """A number of the kernel's."""
