@@ -415,10 +415,12 @@ On 23 December from 03:42 the fix-up's last kernel, d951f8468473 (kernel f10c39b
 | d2bf28c71c4c, 11:38, queued | - | 47,700 | 68 s | 3.18 million | 3737 MiB | 88.5 s |
 | f10c39b0fe56, one at a time | 9,200 | 20,200 | not in 120 s | 2.42 million at 120 s | 3162 MiB at 120 s | none |
 
-* The rule was not late: when the touches ended the load had not come as far as any of the three had when their stalls began. On the installed kernel's run the machine's full pressure over 10 s was at most 26%, where it stood at 24 to 27% as the rule's time began on 22 December.
+* The rule was not late: when the touches ended the load had not come as far as any of the three had when their stalls began. On the installed kernel's run the machine's full pressure over 10 s was at most 26%, by the manager's record of each second, where it stood at 24 to 27% as the rule's time began on 22 December.
 * The case has no measure of a stall of its own. `judge_stall` reads the kernel's line of the kill, and without a kill it can say only that none came.
 * The watermarks were the same in all the runs, `vm.watermark_scale_factor` 125 and the low mark 72448 frames.
 * No change of the fix-up under `rach2/` feeds the rule. `pressure.c`, `psi.c`, `swap.c`, `zswap.c`, `filemap.c` and `filecache.c` are those of 5abdd7f231, and between 38cd0bc97 and 5abdd7f231 `stall_note` and `stall_progress` did not change.
+
+**The control**, case 2 on the LENOVO on a line without `rach2.noncq`, was asked for and had not reported when this was written. By the table a worker should be ended for `stall` 80 to 95 s after the first touch. If none is, the line is not the cause, and the commits between 38cd0bc97 and 5abdd7f231 are to be searched.
 
 **Case 3 on the same boot** passed, with ping's longest gap at 3.90 s, a login of 4.77 s and one connection of the remote desktop dropped. The three are one event, from 38.9 to 44.2 s into round 1. Its 18 echoes were lost and not answered late, as a tailscaled that waits for its pages answers them, and reclaim and the disk went on meanwhile. Where they were lost is not known. Outside it the logins' median was 0.69 s, against 1.12 and 1.15 s on 22 December with queued commands, so nothing here ties the event to `rach2.noncq`.
 
