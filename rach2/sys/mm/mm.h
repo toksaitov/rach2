@@ -85,6 +85,14 @@ struct mm {
      * it moved meanwhile, and a fault that makes a shared page writable
      * reads it again under the page-table lock. */
     uint32_t zaps;
+    /* The present entries reclaim took whose flush it left to its batch
+     * (`struct unmap_batch`, paging.h), and how many of them a flush of the
+     * whole space has answered since, both under the page-table lock. While
+     * the two differ, a processor may still read, and write, a page through
+     * a translation whose entry is gone, and a change of the space's entries
+     * flushes it whole (`batch_late`), as Linux's tlb_flush_batched has
+     * flush_tlb_batched_pending do. */
+    uint32_t late, late_flushed;
     /* The changes of present pages under way and finished that holders of
      * `mmap_lock` to read make, a copy-on-write break and a truncation's
      * cut, each counted from before its notice to after its entry

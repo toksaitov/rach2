@@ -703,6 +703,25 @@ int shmem_allocate(struct shmem *sh, uint64_t off, uint64_t len)
     return 0;
 }
 
+/** Wait for the flush of the translations that the swap entry `v` of a
+ * table took the place of, when reclaim's batch still has it to make
+ * (`struct unmap_batch`): until then a store through one would go to a frame
+ * whose page a punch drops. 1 after a wait, which may have slept, and 0 when
+ * none was due. */
+static int flush_waited(uintptr_t v)
+{
+    swap_slot_t s = swap_slot_of((pte_t)v);
+    uintptr_t phys;
+    int rc = s ? swap_cache_get(s, &phys) : 0;
+
+    if (rc > 0) {
+        frame_unref(phys);
+    } else if (rc < 0) {
+        swap_wait_read(s);
+    }
+    return rc < 0;
+}
+
 int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
 {
     uint64_t end = off + len > (uint64_t)sh->npages << 12 ? (uint64_t)sh->npages << 12 : off + len;
@@ -725,6 +744,10 @@ int shmem_punch(struct shmem *sh, uint64_t off, uint64_t len)
             continue;
         }
         if (IS_SWAP(*e) && from == 0 && to == PAGE_SIZE) {
+            if (sh->maps != 0 && flush_waited(*e)) {
+                i--; /* it may have slept: look the entry up again */
+                continue;
+            }
             drop_swap(sh, e); /* no entry maps a page in swap */
             continue;
         }

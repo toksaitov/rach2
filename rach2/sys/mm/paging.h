@@ -612,7 +612,8 @@ void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end);
 int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len);
 
 /**
- * Bring the present pages of [start, end) in `dir` to the region protection
+ * Bring the present pages of [start, end) in `dir`, the space of the calling
+ * process or one no thread runs, to the region protection
  * `prot` (VM_PROT_*): no access makes them PTE_NONE, read-only clears the
  * write bit, and write sets it only on a page this process alone holds; a
  * shared page becomes copy-on-write instead, unless `prot` has
@@ -1204,7 +1205,14 @@ uint32_t paging_unref_left(uintptr_t phys);
  * instead of dropping it; a frame whose other references are gone is
  * counted reclaimed then, and goes back to the pool only at the flush.
  * Until then no frame of the batch is reused, so no processor reads or
- * writes another's page through a translation it still holds.
+ * writes another's page through a translation it still holds. A change of
+ * the space's entries meanwhile flushes the space itself, since each take
+ * counts in `struct mm`'s `late`. A write(2) to a file whose page went does
+ * not: another processor may read the old bytes through a mapping until the
+ * batch's flush, as on Linux, whose shrink_folio_list takes a folio from the
+ * page cache before try_to_unmap_flush (mm/vmscan.c:1376, 1559, 1574 and
+ * 1643 of 6.18.67). A store through that translation faults, since only a
+ * page mapped read-only is taken from a disk file.
  *
  * A frame of the swap cache (swap.h) whose entries may be written through
  * such a translation is marked meanwhile, so that its page is neither
@@ -1219,8 +1227,14 @@ struct unmap_batch {
     } swap[UNMAP_BATCH_SWAP];
     uint32_t spaces, helds, swaps;
     int all;                   /* more spaces than `space` holds went: flush every processor */
+    int late;                  /* a take since the last flush: `unmap_batch_flushed` is due */
     struct unmap_batch *outer; /* the batch open when this one began */
 };
+
+/** Note that every processor has dropped the translations of the takes of
+ * `b`, so that a change of a space's entries flushes nothing for them any
+ * more. Under the big lock. */
+void unmap_batch_flushed(struct unmap_batch *b);
 
 /** Whether the running thread's batch has room for the unmap of one more
  * page, which takes at most RMAP_UNMAP_MOST entries (rmap.h): 0 when it has

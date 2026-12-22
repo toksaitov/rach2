@@ -725,7 +725,7 @@ static uint32_t batch_flush(struct unmap_batch *b, int give_way)
     uint32_t i, irq, freed = 0;
     int depth = 0, drop;
 
-    if (b->spaces == 0 && !b->all && b->helds == 0 && b->swaps == 0) {
+    if (b->spaces == 0 && !b->all && b->helds == 0 && b->swaps == 0 && !b->late) {
         if (give_way) {
             bkl_mem_break();
         }
@@ -746,6 +746,7 @@ static uint32_t batch_flush(struct unmap_batch *b, int give_way)
         bkl_take(depth);
         kirq_restore(irq);
     }
+    unmap_batch_flushed(b);
     for (i = 0; i < b->helds; i++) {
         frame_unref(b->held[i]);
     }
