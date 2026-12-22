@@ -45,10 +45,11 @@
  * 10 ms before `sched_give_way` in `paging_fork_copy` makes each change wait
  * at one, and a wait of 20 us between the read of the entry and the exchange
  * in `fork_protect` has a store of `zero` fall there. For each case the
- * program prints the changes begun while the fork ran and those of them that
- * ended before it did, then FORKYIELDMUSL OK, and exits 0, or FORKYIELDMUSL
- * FAIL and exits 1. Run it as root on a machine of four processors and
- * 256 MiB:
+ * program prints the changes begun while the fork ran, how long before the
+ * fork's return the first of them to end did, which is well under a sleep for
+ * a change kept out, and the pages out of memory at the fork, then
+ * FORKYIELDMUSL OK, and exits 0, or FORKYIELDMUSL FAIL and exits 1. Run it as
+ * root on a machine of four processors and 256 MiB:
  *
  *     exec /musl/forkyieldmusl out /dev/disk0p2
  */
@@ -56,6 +57,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -81,6 +83,7 @@
 #define ROUNDS   8u
 #define STORES   512u /* the pages a page-by-page change stores to */
 #define BALLAST  (3 * PAGES)
+#define STACKS   (64ul * 1024)
 #define ROOT     "/sys/fs/cgroup"
 #define GROUP    ROOT "/forkyield"
 #define EXECUTED 7 /* the exit status of the program `exec` executes */
@@ -127,16 +130,25 @@ struct board {
     volatile int go;    /* it may begin */
     volatile int ended; /* the change is made */
     volatile int later; /* the parent has written its pages again */
+    volatile int rest;  /* the ballast waits */
     volatile int stop;  /* the ballast ends */
     volatile int64_t forking, forked, begun, done;
+    volatile uint32_t out;   /* pages out of memory at the forks of a case */
+    uint32_t page[PAGE / 4]; /* what the helper stores by a system call */
 };
 
 static struct board *board;
 static unsigned char *base, *aside;
+/* The helper's stack, at a higher address than the pages, since fork copies
+ * the lowest first: a write to a page of the stack that it has copied would
+ * have the helper wait for the fork's end before it began the change. */
+static unsigned char *stack;
 static uint32_t order[PAGES]; /* the pages in the order a change stores */
 static int kind, now, failures, file = -1;
 static const char *swap_area;
 static int64_t fork_ns; /* how long a fork takes */
+static int64_t lead;    /* the most a change ended before its fork, in ns */
+static uint32_t met;
 static uint32_t seed = 0x2545F491u;
 static char self[512];
 
@@ -236,6 +248,33 @@ static int put_file(const char *path, const char *text)
     return rc;
 }
 
+/** Set the group's memory.high to less than the two processes use, or, with
+ * `open`, to no limit. */
+static void limit(int open)
+{
+    char high[32];
+
+    snprintf(high, sizeof(high), "%lu", (PAGES + BALLAST) / 2 * PAGE);
+    if (put_file(GROUP "/memory.high", open ? "max" : high) != 0) {
+        refused("memory.high");
+    }
+}
+
+/** The pages of the mapping out of memory. */
+static uint32_t pages_out(void)
+{
+    static unsigned char in[PAGES];
+    uint32_t i, n = 0;
+
+    if (mincore(base, PAGES * PAGE, in) != 0) {
+        refused("mincore");
+    }
+    for (i = 0; i < PAGES; i++) {
+        n += !(in[i] & 1);
+    }
+    return n;
+}
+
 /** Whether the case under way stores page by page. */
 static int by_page(void)
 {
@@ -277,12 +316,51 @@ static int after(unsigned long i)
     }
 }
 
+/** Have reclaim take a part of the pages before a round of KIND `out`. The
+ * ballast rests during `zero`, whose pages must all be in memory at the fork,
+ * and during `swapoff`, whose group has no limit, since it could not go on
+ * without a swap area. */
+static void prepare_out(void)
+{
+    int tries;
+    unsigned long i;
+
+    if (now == ZERO) {
+        for (tries = 0; pages_out() != 0 && tries < 100; tries++) {
+            for (i = 0; i < PAGES; i++) {
+                (void)state(base, i);
+            }
+        }
+    } else if (now != ABSENT) {
+        for (tries = 0; pages_out() < PAGES / 8 && tries < 5000; tries++) {
+            /* interval: the pages out of memory are counted every 1 ms */
+            usleep(1000);
+        }
+    }
+    if (now == SWAPOFF) {
+        board->rest = 1;
+        limit(1);
+    }
+    board->out += pages_out();
+}
+
+/** Keep in memory what the process has mapped by now, so that a helper which
+ * reads its program, its stack or `order` waits for no page of theirs, which
+ * a fork under way would not let it have. */
+static void keep(void)
+{
+    if (mlockall(MCL_CURRENT) != 0) {
+        refused("mlockall");
+    }
+}
+
 /** Map and fill the pages for a round. */
 static void prepare(void)
 {
     int flags = MAP_PRIVATE | MAP_FIXED | (now == TRUNCATE ? 0 : MAP_ANONYMOUS);
     unsigned long i;
 
+    board->rest = now == ZERO;
     if (now == TRUNCATE) {
         file = memfd_create("forkyield", 0);
         if (file < 0 || ftruncate(file, (off_t)(PAGES * PAGE)) != 0) {
@@ -316,6 +394,9 @@ static void prepare(void)
 
         order[i] = order[j];
         order[j] = t;
+    }
+    if (kind == OUT) {
+        prepare_out();
     }
 }
 
@@ -413,7 +494,7 @@ static int status_of(pid_t pid)
 /** Store to the first pages of `order`, one by one. */
 static void store_pages(void)
 {
-    static uint32_t page[PAGE / 4];
+    uint32_t *page = board->page;
     uint32_t k;
 
     for (k = 0; k < stores(); k++) {
@@ -520,17 +601,19 @@ static void *helper(void *arg)
 /** Fork beside the helper, and return the child. */
 static pid_t fork_beside(pthread_t *t)
 {
+    pthread_attr_t attr;
     pid_t pid;
 
     board->ready = board->go = board->ended = board->later = 0;
-    board->begun = board->done = 0;
+    board->begun = board->done = board->forked = 0;
     if (now == REMOTE) {
         pid = raw_fork();
         if (pid == 0) {
             helper(NULL);
             _exit(0);
         }
-    } else if (pthread_create(t, NULL, helper, NULL) != 0) {
+    } else if (pthread_attr_init(&attr) != 0 || pthread_attr_setstack(&attr, stack, STACKS) != 0 ||
+               pthread_create(t, &attr, helper, NULL) != 0) {
         refused("pthread_create");
     }
     await(&board->ready);
@@ -544,8 +627,58 @@ static pid_t fork_beside(pthread_t *t)
     return pid;
 }
 
+/** The pages of the mapping that hold data by the kernel's count: those in
+ * memory, of which numa_maps leaves out each it takes for one of zeros, and
+ * those in swap. */
+static long pages_stored(void)
+{
+    static const char *const maps[] = {"/proc/self/numa_maps", "/proc/self/smaps"};
+    unsigned long at;
+    char line[512];
+    const char *count;
+    long pages = 0, kb;
+    int i, in = 0;
+    FILE *f;
+
+    for (i = 0; i < 2; i++) {
+        f = fopen(maps[i], "r");
+        while (f && fgets(line, sizeof(line), f)) {
+            if (sscanf(line, i == 0 ? "%lx " : "%lx-", &at) == 1 && line[0] != ' ' &&
+                strcspn(line, i == 0 ? " " : "-") >= 5) {
+                in = at >= (uintptr_t)base && at < (uintptr_t)base + PAGES * PAGE;
+            }
+            if (in && i == 0 && (count = strstr(line, " N0=")) != NULL) {
+                pages += atol(count + 4);
+            } else if (in && i == 1 && sscanf(line, "Swap: %ld", &kb) == 1) {
+                pages += kb / (long)(PAGE / 1024);
+            }
+        }
+        if (f) {
+            fclose(f);
+        }
+    }
+    return pages;
+}
+
+/** After the stores of `zero`, no page may count as one of zeros; then have
+ * reclaim take most of them, which would drop such a page. */
+static void judge_zeros(void)
+{
+    long lost = (long)PAGES - pages_stored();
+    int tries;
+
+    if (lost != 0) {
+        fail("pages stored to that the kernel takes for zeros:", lost);
+    }
+    board->rest = 0;
+    for (tries = 0; kind == OUT && pages_out() < 3 * PAGES / 4 && tries < 3000; tries++) {
+        /* interval: the pages out of memory are counted every 1 ms */
+        usleep(1000);
+    }
+}
+
 /** One round of a case but `exit` and `exec`. */
-static void round_of(uint32_t *met, uint32_t *early)
+static void round_of(void)
 {
     unsigned long i, bad = 0;
     pthread_t t;
@@ -559,12 +692,11 @@ static void round_of(uint32_t *met, uint32_t *early)
     }
     await(&board->ended);
     if (board->begun < board->forked) {
-        ++*met;
-        *early += board->done < board->forked;
+        met++;
+        lead = board->forked - board->done > lead ? board->forked - board->done : lead;
     }
-    if (kind == OUT && now == ZERO) {
-        /* interval: reclaim works for 300 ms, and drops a page of zeros */
-        usleep(300000);
+    if (now == ZERO) {
+        judge_zeros();
     }
     for (i = 0; i < PAGES; i++) {
         int want = by_page() ? (i < stores() ? HELPER : before(order[i])) : after(i);
@@ -601,8 +733,12 @@ static void round_of(uint32_t *met, uint32_t *early)
     if (bad) {
         fail("writes the parent lost after the fork:", (long)bad);
     }
-    if (now == SWAPOFF && swapon(swap_area, 0) != 0) {
-        refused("swapon");
+    if (now == SWAPOFF) {
+        if (swapon(swap_area, 0) != 0) {
+            refused("swapon");
+        }
+        limit(0);
+        board->rest = 0;
     }
 }
 
@@ -615,6 +751,8 @@ static void round_of_end(void)
     pthread_t t;
 
     if (pid == 0) {
+        munmap(base, PAGES * PAGE);
+        keep(); /* a child inherits no lock */
         prepare();
         (void)fork_beside(&t);
         for (;;) {
@@ -625,6 +763,7 @@ static void round_of_end(void)
     if (st != want) {
         fail("the process ended with status", st);
     }
+    met += board->begun != 0 && board->forked == 0; /* the fork never returned */
     board->later = 1;
     while (waitpid(0, &st, 0) > 0) { /* the ballast has a group of its own */
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
@@ -647,6 +786,9 @@ static void ballast(void)
     }
     for (i = 0; !board->stop; i = (i + 1) % BALLAST) {
         put(at, i, LATER);
+        while (board->rest) {
+            sched_yield();
+        }
         if (i % 1024 == 0) {
             /* interval: the ballast rests 1 ms after each 4 MiB */
             usleep(1000);
@@ -659,17 +801,16 @@ static void ballast(void)
  * is less than what the two use, with SWAP on. */
 static pid_t press(void)
 {
-    char high[32];
     pid_t pid;
 
     mkdir(ROOT, 0755);
     (void)mount("none", ROOT, "cgroup2", 0, NULL);
     (void)put_file(ROOT "/cgroup.subtree_control", "+memory");
-    snprintf(high, sizeof(high), "%lu", (PAGES + BALLAST) / 2 * PAGE);
-    if ((mkdir(GROUP, 0755) != 0 && errno != EEXIST) || put_file(GROUP "/memory.high", high) != 0 ||
-        put_file(GROUP "/cgroup.procs", "0") != 0 || swapon(swap_area, 0) != 0) {
+    if ((mkdir(GROUP, 0755) != 0 && errno != EEXIST) || put_file(GROUP "/cgroup.procs", "0") != 0 ||
+        swapon(swap_area, 0) != 0) {
         refused("the group or swapon");
     }
+    limit(0);
     pid = raw_fork();
     if (pid == 0) {
         ballast();
@@ -706,10 +847,10 @@ static int find(const char *const *names, int n, const char *name)
 }
 
 /** Reserve the addresses of the pages from a huge page's boundary, with a
- * page of no access after each part. */
+ * page of no access after each part, and map the helper's stack past them. */
 static void reserve(void)
 {
-    unsigned char *at = mmap(NULL, 2 * (PAGES * PAGE + 2 * HUGE), PROT_NONE,
+    unsigned char *at = mmap(NULL, 2 * (PAGES * PAGE + 2 * HUGE) + STACKS, PROT_NONE,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 
     if (at == MAP_FAILED) {
@@ -717,6 +858,10 @@ static void reserve(void)
     }
     base = (unsigned char *)(((uintptr_t)at + HUGE - 1) & ~(HUGE - 1));
     aside = base + PAGES * PAGE + HUGE;
+    stack = aside + PAGES * PAGE + HUGE;
+    if (mprotect(stack, STACKS, PROT_READ | PROT_WRITE) != 0) {
+        refused("mprotect");
+    }
 }
 
 /** Set up what every case uses: the handler, the board, the addresses. */
@@ -735,13 +880,16 @@ static void set_up(void)
         refused("mmap");
     }
     reserve();
+    keep();
 }
 
 /** Run the case `now` and print its line. */
 static void run(void)
 {
-    uint32_t met = 0, early = 0, r;
+    uint32_t r;
 
+    met = board->out = 0;
+    lead = 0;
     if (now == READ) {
         file = memfd_create("forkyield", 0);
     }
@@ -749,7 +897,7 @@ static void run(void)
         if (now == EXIT || now == EXEC) {
             round_of_end();
         } else {
-            round_of(&met, &early);
+            round_of();
         }
         if (now == TRUNCATE) {
             close(file);
@@ -760,8 +908,10 @@ static void run(void)
         close(file);
         file = -1;
     }
-    dprintf(1, "forkyieldmusl: %s: %s: %u rounds, %u begun in the fork, %u ended in it\n",
-            kind_name[kind], case_name[now], ROUNDS, met, early);
+    dprintf(1,
+            "forkyieldmusl: %s: %s: %u rounds, %u begun in the fork, the first to end %ld us "
+            "before it, %u pages out\n",
+            kind_name[kind], case_name[now], ROUNDS, met, (long)(lead / 1000), board->out / ROUNDS);
 }
 
 int main(int argc, char **argv)
