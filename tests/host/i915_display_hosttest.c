@@ -822,6 +822,7 @@ static void crossing_console(void)
     if (!fb_con) {
         uint32_t h = bo_new(0, 5504u * 768u, I915_TILING_NONE, 0);
 
+        fw_obj = pa->primary.state->fb->obj[0];
         fb_con = addfb(h, 1366, 768, DRM_FORMAT_XRGB8888, 5504, NO_MODIFIER);
         CHECK(setcrtc(&pa->hw.mode, fb_con) == 0, "crossing: take over the panel");
         frame();
@@ -1062,7 +1063,85 @@ static void row_fastset_crossing(void)
           "fastset crossing: the live plane and the new pipe configuration agree");
 }
 
-/** Run the crossings through page flip, sprite disable, modeset and fastset. */
+/** The index in the model's log of the first write to a watermark register
+ * at or after `from`, or the log's length. */
+static uint32_t first_wm_write(uint32_t from)
+{
+    uint32_t i;
+
+    for (i = from; i < model.nlog; i++) {
+        if (model.log[i].op == I915_MODEL_WRITE && model.log[i].reg >= WM0_PIPE_ILK(0) &&
+            model.log[i].reg <= WM3S_LP_IVB) {
+            break;
+        }
+    }
+    return i;
+}
+
+/** Commit `mode` and the console's plane at its size, without a mode set
+ * and without waiting for the vblank. */
+static void fastset_to(const struct drm_mode_modeinfo *mode)
+{
+    struct drm_property_blob *blob;
+    struct req r;
+    int32_t err;
+
+    blob = drm_property_create_blob(&gpu.drm, sizeof(*mode), mode, &err);
+    CHECK(blob != NULL, "fastset watermarks: the mode blob is made");
+    if (!blob) {
+        return;
+    }
+    k_memset(&r, 0, sizeof(r));
+    req_add(&r, &pa->base.base, mc->prop_mode_id, blob->base.id);
+    req_add(&r, &pa->primary.base, mc->prop_fb_id, fb_con);
+    req_add(&r, &pa->primary.base, mc->prop_src_w, (uint64_t)mode->hdisplay << 16);
+    req_add(&r, &pa->primary.base, mc->prop_src_h, (uint64_t)mode->vdisplay << 16);
+    req_add(&r, &pa->primary.base, mc->prop_crtc_w, mode->hdisplay);
+    req_add(&r, &pa->primary.base, mc->prop_crtc_h, mode->vdisplay);
+    CHECK(req_commit(&r, DRM_MODE_ATOMIC_NONBLOCK) == 0, "fastset watermarks: the commit");
+    drm_property_blob_put(blob);
+}
+
+/** The larger watermarks of a wider source are written before the pipe's
+ * source and fitter, Linux's order, and the smaller ones of a narrower
+ * source only at the vblank after them. The fitter stays on, since pipe A
+ * turns it on or off by a mode set alone. */
+static void row_fastset_watermarks(void)
+{
+    struct drm_mode_modeinfo small = pa->hw.mode, wide = pa->hw.mode;
+    uint32_t from, wm;
+    long source;
+
+    small.hdisplay = 640;
+    small.vdisplay = 480;
+    drm_mode_set_name(&small);
+    wide.hdisplay = 1024;
+    drm_mode_set_name(&wide);
+    fastset_to(&small);
+    frame();
+    /* The whole test's rows fill the log before this one. */
+    from = model.nlog = 0;
+    fastset_to(&wide);
+    wm = first_wm_write(from);
+    source = i915_model_find_write(&model, PIPESRC(0), 1023u << 16 | 767u, from);
+    CHECK(source >= 0 && (long)wm < source &&
+              i915_model_find_write(&model, PF_WIN_SZ(0), 1024u << 16 | 768u, from) > source,
+          "fastset watermarks: the wider source's written before the source and the fitter");
+    CHECK(first_wm_write((uint32_t)source) == model.nlog && !pa->wm_pending,
+          "fastset watermarks: none left for the vblank after a wider source");
+    frame();
+    from = model.nlog;
+    fastset_to(&small);
+    CHECK(i915_model_find_write(&model, PIPESRC(0), 639u << 16 | 479u, from) >= 0 &&
+              first_wm_write(from) == model.nlog && pa->wm_pending,
+          "fastset watermarks: the narrower source keeps the wider one's until the vblank");
+    frame();
+    CHECK(first_wm_write(from) < model.nlog && !pa->wm_pending,
+          "fastset watermarks: the narrower source's written after the vblank");
+}
+
+/** Run the crossings through page flip, sprite disable, modeset and fastset,
+ * and the order of a fastset's watermarks. */
 static void row_commit_crossings(void)
 {
     uint32_t h, fb;
@@ -1076,6 +1155,7 @@ static void row_commit_crossings(void)
     frame();
     row_modeset_crossing(fb);
     row_fastset_crossing();
+    row_fastset_watermarks();
 }
 
 /* The blocking async atomic commits row_async_atomic makes. */

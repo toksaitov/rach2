@@ -1432,16 +1432,18 @@ struct intel_pipe_update {
     struct drm_plane *planes[INTEL_NUM_PLANES];
     struct intel_plane_surface surfaces[INTEL_NUM_PLANES];
     struct intel_crtc_config cfg;
-    struct intel_pipe_wm optimal;
-    int sync, fastset, update_wm;
+    int sync, fastset, finish_wm;
 };
 
-/** Prepare the pipe and its surfaces. A modeset starts its vblank count
- * here, so the planes' first vblank can deliver its event. May sleep. */
+/** Prepare the pipe and its surfaces, then program a running pipe's
+ * intermediate watermarks, as Linux's intel_pre_plane_update does before
+ * the evasion window. A modeset starts its vblank count here, so the
+ * planes' first vblank can deliver its event. May sleep. */
 static void prepare_pipe_update(struct intel_crtc *c, struct drm_atomic_state *state,
                                 struct intel_pipe_update *update)
 {
     struct drm_crtc_state *cs = state->crtcs_new[c->base.index];
+    struct intel_pipe_wm optimal;
     int modeset = drm_atomic_crtc_needs_modeset(cs);
     int i;
 
@@ -1449,7 +1451,7 @@ static void prepare_pipe_update(struct intel_crtc *c, struct drm_atomic_state *s
     update->planes[INTEL_PLANE_SPRITE] = &c->sprite;
     update->planes[INTEL_PLANE_CURSOR] = &c->cursor;
     k_memset(update->surfaces, 0, sizeof(update->surfaces));
-    update->fastset = update->update_wm = 0;
+    update->fastset = update->finish_wm = 0;
     if (modeset && cs->active) {
         crtc_enable(c, state);
     }
@@ -1457,8 +1459,6 @@ static void prepare_pipe_update(struct intel_crtc *c, struct drm_atomic_state *s
     update->sync = cs->active && c->cfg.active && !cs->async_flip;
     if (update->sync && !modeset) {
         update->fastset = crtc_fastset_config(c, state, &update->cfg);
-        update->update_wm = intel_wm_compute(c, state, update->fastset ? &update->cfg : &c->cfg,
-                                             &update->optimal) == 0;
         if (cs->color_mgmt_changed) {
             intel_color_commit(c);
         }
@@ -1473,6 +1473,10 @@ static void prepare_pipe_update(struct intel_crtc *c, struct drm_atomic_state *s
     if (modeset && update->sync) {
         drm_crtc_vblank_on(&c->base);
     }
+    if (update->sync && !modeset &&
+        intel_wm_compute(c, state, update->fastset ? &update->cfg : &c->cfg, &optimal) == 0) {
+        update->finish_wm = intel_wm_update(c, &optimal, 0);
+    }
 }
 
 /** Program the pipe and planes and arm the event inside vblank evasion.
@@ -1486,7 +1490,7 @@ static void intel_commit_crtc_planes(struct drm_crtc *crtc, struct drm_atomic_st
     static void (*const write_plane[])(struct drm_plane *, struct drm_atomic_state *,
                                        const struct intel_plane_surface *) = {
         intel_primary_update, intel_sprite_update, intel_cursor_update};
-    int finish_wm = 0, hold, i;
+    int hold, i;
     uint32_t flags, frame = 0, first = 0, last = 0;
 
     prepare_pipe_update(c, state, &update);
@@ -1495,9 +1499,6 @@ static void intel_commit_crtc_planes(struct drm_crtc *crtc, struct drm_atomic_st
     if (update.fastset) {
         first = intel_get_vblank_counter(crtc);
         crtc_fastset(c, &update.cfg);
-    }
-    if (update.update_wm) {
-        finish_wm = intel_wm_update(c, &update.optimal, 0);
     }
     if (update.sync && cs->event) {
         frame = intel_get_vblank_counter(crtc);
@@ -1513,10 +1514,10 @@ static void intel_commit_crtc_planes(struct drm_crtc *crtc, struct drm_atomic_st
             write_plane[i](update.planes[i], state, &update.surfaces[i]);
         }
     }
-    if (finish_wm || update.fastset) {
+    if (update.finish_wm || update.fastset) {
         last = intel_get_vblank_counter(crtc);
-        if (finish_wm) {
-            c->wm_frame = last;
+        if (update.finish_wm) {
+            intel_wm_arm(c, last);
         }
     }
     if (!cs->async_flip) {
