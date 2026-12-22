@@ -1500,6 +1500,43 @@ static uint64_t reclaim_churn(struct churn_seen *seen)
     return churn;
 }
 
+/* The tick from which a short heap may wake kswapd again, so that a cache
+ * with no buffer to give is asked ten times a second. */
+#define HEAP_TICKS (TICK_HZ / 10u)
+static uint64_t heap_next;
+
+/** Wake kswapd for the kernel heap when its region is nearly full. The free
+ * frames say nothing of it: the region is an eighth of memory, and the
+ * buffer cache, whose pages come from it, may hold half of it while a
+ * request of the heap is refused. From the tick. */
+static void heap_note(void)
+{
+    uint64_t now = tick_count();
+
+    if (now >= heap_next && kheap_lacks(KHEAP_LOW_SHARE) != 0) {
+        heap_next = now + HEAP_TICKS;
+        kswapd_wake();
+    }
+}
+
+/** Take buffers back from the buffer cache until the heap has its room
+ * (KHEAP_ROOM_SHARE), when it is low. kswapd's, which may write back. */
+static void heap_balance(void)
+{
+    struct reclaim_ask ask;
+    uint32_t written = 0;
+
+    if (kheap_lacks(KHEAP_LOW_SHARE) == 0) {
+        return;
+    }
+    k_memset(&ask, 0, sizeof(ask));
+    ask.scan = 0xFFFFFFFFu;
+    ask.can_write = 1;
+    ask.written = &written;
+    ask.scanned = &scanned_kswapd;
+    kswapd_frames += source_ask(&cache_sources[0], kheap_lacks(KHEAP_ROOM_SHARE), 0, &ask);
+}
+
 static void stall_act(void);
 
 /** Whether kswapd has a wake to take; its wait's condition. */
@@ -1529,6 +1566,7 @@ static void kswapd_main(void)
             stall_act();
         }
         current_proc->in_syscall = 1;
+        heap_balance();
         (void)reclaim_churn(&kswapd_refaults);
         kswapd_busy = 1;
         got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
@@ -1820,6 +1858,7 @@ void mem_tick(void)
         size_t free = frame_free_count();
 
         rank_note();
+        heap_note();
         kswapd_note(free);
         short_note(free);
         stall_note(free);

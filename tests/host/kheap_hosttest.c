@@ -487,6 +487,8 @@ static void region_rows(void)
     CHECK(page_taken(0) && page_taken(2) && !page_taken(3), "and taken");
     kheap_stats(&held, &used);
     CHECK(held == 3 && used == 0, "and held by the heap, with nothing in use");
+    CHECK(kheap_lacks(16) == 0 && kheap_lacks(1) == RESERVE_PAGES + 3u,
+          "it lacks no sixteenth free, the reserve and the map not counted as free");
     one = kalloc_pages(1, 0);
     CHECK(one == (void *)(KVA_HEAP + 3u * PAGE_SIZE), "the first page given is after the map");
     CHECK(page_taken(pages - RESERVE_PAGES) && !page_taken(pages - RESERVE_PAGES - 1),
@@ -495,6 +497,8 @@ static void region_rows(void)
     CHECK(run != 0 && (uintptr_t)run + (pages - RESERVE_PAGES - 4) * (uintptr_t)PAGE_SIZE ==
                           KVA_HEAP + (uintptr_t)(pages - RESERVE_PAGES) * PAGE_SIZE,
           "every page below the reserve but the map's is one run");
+    CHECK(kheap_lacks(16) == pages / 16u && kheap_lacks(8) == pages / 8u,
+          "a region full to the reserve lacks each share whole");
     big = kmalloc(KHEAP_RUN_PAGES * PAGE_SIZE - KHEAP_HDR);
     CHECK(big != 0 && (uintptr_t)big >= KVA_HEAP + (uintptr_t)(pages - RESERVE_PAGES) * PAGE_SIZE,
           "and a large object then comes from the reserve");

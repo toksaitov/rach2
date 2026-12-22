@@ -117,3 +117,13 @@ uint32_t kheap_region_pages(void)
 {
     return kheap_host_region_pages;
 }
+
+/** The pages the heap lacks of its share free, which a test sets to stand
+ * for a heap that others have filled. */
+uint32_t kheap_host_lacks;
+
+uint32_t kheap_lacks(uint32_t share)
+{
+    (void)share;
+    return kheap_host_lacks;
+}

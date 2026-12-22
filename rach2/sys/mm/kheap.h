@@ -68,6 +68,18 @@ void kheap_init(size_t bytes);
 /** The pages of the region `kheap_init` was given. */
 uint32_t kheap_region_pages(void);
 
+/* The shares of the region the buffer cache, whose buffers are the heap's
+ * pages, leaves to the rest: it makes no buffer while less than one page in
+ * KHEAP_LOW_SHARE is free, and kswapd then takes buffers back until one in
+ * KHEAP_ROOM_SHARE is. */
+#define KHEAP_LOW_SHARE  16u
+#define KHEAP_ROOM_SHARE 8u
+
+/** The pages the region lacks of one in `share` free, the reserve's not
+ * counted as free; 0 when it has them. A reading without the heap's lock,
+ * from any context. */
+uint32_t kheap_lacks(uint32_t share);
+
 /** Give back what `kmalloc` or `kzalloc` returned; NULL is accepted and
  * ignored. A pointer outside the region, or in a page without the header,
  * is logged and ignored. */

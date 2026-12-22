@@ -261,6 +261,14 @@ static uint32_t bcache_limit(void)
     return n < BCACHE_MIN_BUFFERS ? BCACHE_MIN_BUFFERS : n;
 }
 
+/** Whether a miss may make a buffer: the cache is under its limit, and the
+ * heap has room beside it or the cache is under its floor. */
+static int may_grow(void)
+{
+    return nbufs < bcache_limit() &&
+           (nbufs < BCACHE_MIN_BUFFERS || kheap_lacks(KHEAP_LOW_SHARE) == 0);
+}
+
 void bcache_set_limit(uint32_t n)
 {
     limit_set = n;
@@ -2913,7 +2921,7 @@ static struct bbuf *victim_any(block_device_t *filling, struct victim_search *s,
     struct bbuf *b = take_empty();
 
     *more = 0;
-    if (!b && nbufs < bcache_limit()) {
+    if (!b && may_grow()) {
         b = buffer_new();
     }
     if (b) {
@@ -3036,7 +3044,7 @@ static struct bbuf *victim_clean(int look)
     struct bbuf *b = take_empty();
     int n = 0;
 
-    if (!b && nbufs < bcache_limit()) {
+    if (!b && may_grow()) {
         b = buffer_new();
     }
     if (b || !look) {

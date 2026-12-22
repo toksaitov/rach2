@@ -424,6 +424,15 @@ uint32_t kheap_region_pages(void)
     return heap_pages;
 }
 
+uint32_t kheap_lacks(uint32_t share)
+{
+    uint32_t taken = pages_held + KHEAP_RUNS * KHEAP_RUN_PAGES;
+    uint32_t room = taken < heap_pages ? heap_pages - taken : 0;
+    uint32_t want = heap_pages / share;
+
+    return room < want ? want - room : 0;
+}
+
 /** The first page of a free reserve run, marked out, or `heap_pages` when
  * every run is out or `count` is more than a run. `heap_lock` is held. */
 static uint32_t reserve_take(uint32_t count)

@@ -1586,6 +1586,35 @@ static void reserve_rows(void)
     bcache_invalidate(&wide);
 }
 
+/** A heap that others have filled: a miss makes no buffer past the cache's
+ * floor and takes the least recently released one, and makes them again once
+ * the heap has room. */
+static void heap_full_rows(void)
+{
+    extern uint32_t kheap_host_lacks;
+    uint32_t written = 0;
+    uint64_t i;
+
+    bcache_invalidate(&wide);
+    bcache_set_limit(300);
+    bcache_shrink(4096, 0, &written);
+    kheap_host_lacks = 1;
+    for (i = 0; i < 40; i++) {
+        bcache_release(bcache_get_blank(&wide, i));
+    }
+    check(bcache_resident() == BCACHE_MIN_BUFFERS,
+          "with the heap full the cache keeps to its floor");
+    kheap_host_lacks = 0;
+    for (i = 0; i < 40; i++) {
+        bcache_release(bcache_get_blank(&wide, 100 + i));
+    }
+    check(bcache_resident() == BCACHE_MIN_BUFFERS + 40,
+          "and it grows again once the heap has room");
+    bcache_invalidate(&wide);
+    bcache_set_limit(16);
+    bcache_shrink(4096, 0, &written);
+}
+
 /** Leave `wide` as a sync stopped by a failed write of block 38 leaves it:
  * 39 dirty and `order`, and 40, a block written last, dirty and `last`. */
 static void failed_at_38(int order, int last)
@@ -2431,6 +2460,7 @@ static void writeback_rows(void)
     pointer_order_rows();
     pointer_wait_rows();
     reserve_rows();
+    heap_full_rows();
     barred_rows();
     run_flush_rows();
     sort_rows();

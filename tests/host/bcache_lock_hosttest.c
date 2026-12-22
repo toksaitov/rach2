@@ -323,6 +323,13 @@ uint32_t kheap_region_pages(void)
     return 65536;
 }
 
+/** The pages the heap lacks of a share free: none. */
+uint32_t kheap_lacks(uint32_t share)
+{
+    (void)share;
+    return 0;
+}
+
 /** A zeroed allocation, from the C library. */
 void *kzalloc(size_t n)
 {
