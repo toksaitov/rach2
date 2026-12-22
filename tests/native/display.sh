@@ -6,7 +6,7 @@
 #   display.sh drm
 #   display.sh weston
 #   display.sh touchpad
-#   display.sh kept
+#   display.sh kept SUMS
 #
 # Run as root by etude-guest in the case's workspace, which holds the
 # programs the case stages:
@@ -23,9 +23,11 @@
 #             master`
 #   touchpad  evprobe touchpad: the Synaptics pad's event device and each
 #             axis as Debian's kernel gives them, `EVPROBE OK`
-#   kept      the data partition, /dev/disk0p6, mounted read-only in the
-#             case's own mount namespace, and its `kept` file, written by
-#             76-15c before an update of the root, read with its SHA-256
+#   kept      the data partition, /dev/disk0p6, read where it is mounted
+#             already, as on a root whose fstab mounts it, and otherwise
+#             mounted read-only in the case's own mount namespace, and its
+#             `kept` file, written by 76-15c before an update of the root,
+#             with the SHA-256 that SUMS, kept.sha256, gives it
 #
 # The session is the desktop's (vendor/gnu/desktop): user `desktop`, the
 # kiosk's socket /run/user/1001/wayland-0, its supervisor's pid in
@@ -39,7 +41,6 @@ set -eu
 socket=/run/user/1001/wayland-0
 pidfile=/run/rach2-desktop.pid
 data=/dev/disk0p6
-kept_sha256=7bf019a047eae8e02b2cb3a2c6837433c8dc1ac9500b500c10e5c81061f92460
 check=${1:-}
 found=0 mounted='' found_session='' found_choice=''
 
@@ -181,16 +182,23 @@ case $check in
         ;;
     kept)
         [ -b "$data" ] || fail "no data partition $data"
-        mkdir -p data
-        mount -t ext2 -o ro "$data" data || fail "$data would not mount read-only"
-        mounted=$PWD/data
-        [ -f data/kept ] || fail "no kept file on $data"
-        got=$(sha256sum data/kept | cut -d ' ' -f 1)
-        echo "display: kept: $(cat data/kept), sha256 $got"
-        [ "$got" = "$kept_sha256" ] || fail "kept's SHA-256 is $got, not $kept_sha256"
+        want=$(sed -n 's/^\([0-9a-f]\{64\}\)  kept$/\1/p' "${2:-/dev/null}")
+        [ -n "$want" ] || fail "no list that names kept"
+        # The kernel refuses a second mount of a mounted device, so the file
+        # is read through the mount that holds it.
+        from=$(awk -v d="$data" '$1 == d { print $2; exit }' /proc/mounts)
+        if [ -z "$from" ]; then
+            mkdir -p data
+            mount -t ext2 -o ro "$data" data || fail "$data would not mount read-only"
+            mounted=$PWD/data from=$PWD/data
+        fi
+        [ -f "$from/kept" ] || fail "no kept file on $data"
+        got=$(sha256sum "$from/kept" | cut -d ' ' -f 1)
+        echo "display: kept: $(cat "$from/kept"), sha256 $got"
+        [ "$got" = "$want" ] || fail "kept's SHA-256 is $got, not $want"
         ;;
     *)
-        echo "usage: display.sh drm|weston|touchpad|kept" >&2
+        echo "usage: display.sh drm|weston|touchpad|kept SUMS" >&2
         exit 2
         ;;
 esac

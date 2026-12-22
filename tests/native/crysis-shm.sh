@@ -1,5 +1,6 @@
 #!/bin/sh
 # Measure the Crysis flyby on the Lenovo. With native, use i915 instead.
+# With `save NAME` or `load SAVE SUMS`, run crysis.sh's check of that name.
 # Run as root from a new workspace on the installed system's ext2 root,
 # with crysis.sh (the native case), crysis.py, wm.py, bed-shm.sh, bedkeep.c
 # and gpu.sh.
@@ -77,7 +78,8 @@ trap 'exit 143' TERM
 case ${1:-shm}:$# in
     shm:0) route=shm ;;
     native:1) route=native ;;
-    *) echo 'usage: crysis-shm.sh [native]' >&2; exit 2 ;;
+    save:2 | load:3) route=$1 ;;
+    *) echo 'usage: crysis-shm.sh [native | save NAME | load SAVE SUMS]' >&2; exit 2 ;;
 esac
 [ "$(id -u)" = 0 ] && [ -d /data/crysis ] &&
     [ "$(stat -c %d .)" != "$(stat -c %d /data)" ] ||
@@ -99,7 +101,7 @@ mkdir -m 0755 private
 mixer vol 1
 CRYSIS_PARENT_MNTNS=$(readlink /proc/self/ns/mnt)
 export CRYSIS_PARENT_MNTNS
-unshare --mount --propagation private sh ./crysis.sh "$route" &
+unshare --mount --propagation private sh ./crysis.sh "$route" ${2:+"$2"} ${3:+"$3"} &
 child=$!
 status=0
 wait "$child" || status=$?

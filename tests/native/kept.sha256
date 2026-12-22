@@ -1,0 +1,9 @@
+# kept.sha256: the files of the Lenovo's data partition, /dev/disk0p6, that
+# the native cases display/kept and games/crysis.load read, in `sha256sum -c`
+# form with names relative to the partition's root. tests/native/keptcopy.sh
+# puts them back after a clean install, with the clips that
+# tests/graphics/ref/lenovo-video/data.sha256 pins. `kept` was written on
+# 2026-11-10 before an update of the root (dev-log/76-display). A save and
+# its XML, native/crysis/default_accept_NAME.*, are the files that
+# `crysis-shm.sh save NAME` leaves in out/save, with the lines it prints.
+7bf019a047eae8e02b2cb3a2c6837433c8dc1ac9500b500c10e5c81061f92460  kept

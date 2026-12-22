@@ -4,7 +4,8 @@
 # copy of the game that 80-6 installed on the data partition.
 #
 #   crysis.sh flyby ROUTE
-#   crysis.sh load SAVE
+#   crysis.sh load SAVE SUMS
+#   crysis.sh save NAME
 #   crysis.sh shm
 #   crysis.sh check
 #   crysis.sh session ran|none|other NAME
@@ -19,12 +20,16 @@
 #   flyby  Linux's island flyby through ROUTE, umu or direct, its first two
 #          loops, each judged by crysis.py against 24 frames a second beside
 #          Linux's
-#   load   SAVE, a save that crysis.py's `save` recorded in an earlier boot
-#          before the root was updated, such as default_accept_s2.CRYSISJMSF
-#          of 80-9, loaded through a copy of the game's own prefix with umu
-#          and through a new prefix of the case's own, directly: the load
-#          after a restart and an update, through the existing prefix and a
-#          new one
+#   load   SAVE, a save that `save` recorded in an earlier boot, such as
+#          default_accept_s2.CRYSISJMSF, which the partition keeps in
+#          native/crysis with the SHA-256 that SUMS, kept.sha256, gives it,
+#          loaded through a new prefix of the case's own, directly, and
+#          through an existing prefix with umu: a copy of the game's own, or,
+#          on a partition that has none, as after a clean install, the one
+#          the first load made
+#   save   no check: a save made through umu at the start of the first level
+#          as default_accept_NAME, left with its XML in out/save, and the
+#          lines that kept.sha256 needs for them; crysis-shm.sh runs it
 #   shm    the umu flyby on the bed's shared-memory card. The launcher
 #          supplies a private mount namespace and an already mounted /data.
 #   check  no game: the private game built as for the others, and the check
@@ -44,8 +49,10 @@
 #          case's output, writable there
 #
 # The data partition, /dev/disk0p6, and all it holds are the owner's; the
-# case never writes it. It mounts the partition read-only on /data/owner
-# within a /data of its own, the directory `private` of the workspace bound
+# case never writes it but for the check's sentinel, below. It mounts the
+# partition read-only on /data/owner, or binds it there read-only when it is
+# mounted on /data already, as by a root whose fstab names its label, within
+# a /data of its own, the directory `private` of the workspace bound
 # over /data in the namespace, and builds /data/crysis there for the game's
 # own paths, which crysis.sh of the root fixes under /data/crysis:
 #
@@ -740,9 +747,9 @@ fail()
 }
 
 case ${1:-}:$# in
-    flyby:2 | load:2 | shm:1 | native:1 | check:1) ;;
+    flyby:2 | load:3 | save:2 | shm:1 | native:1 | check:1) ;;
     *)
-        echo "usage: crysis.sh flyby umu|direct | crysis.sh load SAVE | crysis.sh shm |" \
+        echo "usage: crysis.sh flyby umu|direct | crysis.sh load SAVE SUMS | crysis.sh save NAME | crysis.sh shm |" \
             "crysis.sh native | crysis.sh check | crysis.sh session ran|none|other NAME | crysis.sh links ROOT [PROTON] |" \
             "crysis.sh seal OUT [COMMAND...]" >&2
         exit 2
@@ -756,17 +763,20 @@ esac
     fail "no empty $private; the case runs with the private fixture"
 
 # ondata: the partition is mounted on /data already, as on the installed
-# system, which `shm` and `native` need and `check` takes when it finds.
+# system, which `shm` and `native` need and the others take when they find
+# it. The binds over that mount are then made in the namespace alone, which
+# must not be the launcher's, or, for a case, the first process's.
 ondata=0
-if [ "$1" = shm ] || [ "$1" = native ] || { [ "$1" = check ] && awk -v dev="$data" \
-    '$1 == dev && $2 == "/data" { ok = 1 } END { exit !ok }' /proc/mounts; }; then
+if [ "$1" = shm ] || [ "$1" = native ] || awk -v dev="$data" \
+    '$1 == dev && $2 == "/data" { ok = 1 } END { exit !ok }' /proc/mounts; then
     ondata=1
 fi
 if [ "$ondata" = 1 ]; then
     current_mountns=$(readlink /proc/self/ns/mnt) || fail "cannot read the mount namespace"
-    [ -n "${CRYSIS_PARENT_MNTNS:-}" ] &&
-        [ "$current_mountns" != "$CRYSIS_PARENT_MNTNS" ] ||
-        fail "no private mount namespace"
+    parent_mountns=${CRYSIS_PARENT_MNTNS:-$(readlink /proc/1/ns/mnt)} ||
+        fail "cannot read the first process's mount namespace"
+    [ "$current_mountns" != "$parent_mountns" ] || fail "no private mount namespace"
+    mount --make-rprivate / || fail "the namespace's mounts would not turn private"
     awk -v dev="$data" '$1 == dev && $2 == "/data" && $3 == "ext2" && $4 ~ /(^|,)rw(,|$)/ {
         ok = 1
     } END { exit !ok }' /proc/mounts || fail "$data is not mounted on /data"
@@ -833,7 +843,7 @@ need=$( { [ -z "$copies" ] || du -sk $copies; } | awk '{ n += $1 } END { print n
     need=$((need + $(du -sk "$owner/crysis/compat" | cut -f 1)))
 need=$((need + 1048576))
 # umu unpacks the root's Steam Linux Runtime into the game's HOME.
-if [ "$1:${2:-}" = flyby:umu ] || [ "$1" = load ] || [ "$1" = shm ] || [ "$1" = native ]; then
+if [ "$1:${2:-}" = flyby:umu ] || [ "$1" = load ] || [ "$1" = save ] || [ "$1" = shm ] || [ "$1" = native ]; then
     runtime=$(xz --robot --list /opt/umu/SteamLinuxRuntime_4.tar.xz 2> /dev/null |
         awk '$1 == "totals" { print int($5 / 1024) }')
     need=$((need + ${runtime:-4194304}))
@@ -848,6 +858,16 @@ mkdir "$base" "$base/logs"
 cp -Rs "$owner/crysis/game" "$base/game" || fail "game-links"
 # shellcheck disable=SC2086 # paths without spaces
 [ -z "$copies" ] || cp -a $copies "$base/" || fail copies
+if [ "$1" = load ]; then
+    # The tests' own save, beside any of the player's in the private copy, and
+    # its digest as crysis.py's record has one.
+    save_sum=$(sed -n "s|^\([0-9a-f]\{64\}\)  native/crysis/$2\$|\1|p" "$3")
+    [ -n "$save_sum" ] || fail "$3 names no native/crysis/$2"
+    [ -f "$owner/native/crysis/$2" ] || fail "no native/crysis/$2 on $data"
+    mkdir -p "$base/saves/SaveGames"
+    cp "$owner/native/crysis/${2%.*}".* "$base/saves/SaveGames/" || fail save
+    printf '{"%s": "%s"}\n' "$2" "$save_sum" > "$base/accept.json"
+fi
 # A link that names a file outside the copy and the read-only trees fails
 # the case here, before the game or crysis.py touches the tree.
 links_check "$base" "$proton" "$owner" || fail "links in the private game lead out of it"
@@ -916,9 +936,18 @@ case $1 in
         sealed python3 ./crysis.py flyby "$2" "flyby-$2" 2 || fail "flyby-$2"
         ;;
     load)
-        sealed python3 ./crysis.py load load-update "$2" umu || fail load-update
         mkdir -p "${fresh%/*}"
         install -d -o "$uid" -g "$uid" -m 0755 "$fresh"
+        existing=$base/compat
+        [ -f "$existing/pfx/user.reg" ] || existing=$fresh
+        say "load: the existing prefix is $existing"
         sealed python3 ./crysis.py load load-new "$2" direct "$fresh" || fail load-new
+        sealed python3 ./crysis.py load load-update "$2" umu "$existing" || fail load-update
+        ;;
+    save)
+        sealed python3 ./crysis.py save "$2" umu || fail "save-$2"
+        mkdir "$here/out/save"
+        cp "$base/saves/SaveGames/default_accept_$2".* "$here/out/save/" || fail "save-$2-copy"
+        (cd "$here/out/save" && sha256sum "default_accept_$2".* | sed 's|  |&native/crysis/|')
         ;;
 esac
