@@ -1,0 +1,85 @@
+diff --git a/tests/cases/machine/graphics_scenario.c b/tests/cases/machine/graphics_scenario.c
+index f98c1137a..a42456c3f 100644
+--- a/tests/cases/machine/graphics_scenario.c
++++ b/tests/cases/machine/graphics_scenario.c
+@@ -591,9 +591,10 @@ static int runner_line(struct graphics_case *s, char *runner, size_t size, const
+         } else {
+             *pattern = "webgl: result: ";
+             snprintf(runner, size,
+-                     "sh " GRAPHICS_DIR "/runners/webgl.sh -g -p -b %s -v %s%s -x " VIRGL_OMIT
+-                     " -o " GRAPHICS_DIR "/out %s",
+-                     s->browser, s->version, virgl_pages(s), s->chunk);
++                     "sh " GRAPHICS_DIR "/runners/webgl.sh -R 5 -P "
++                     "1045,1046,1047,1048,1049,1050,1051,1052 -k 1 -g -b %s -v %s%s -x " VIRGL_OMIT
++                     " -o " GRAPHICS_DIR "/out 1045",
++                     s->browser, s->version, virgl_pages(s));
+         }
+         return 0;
+     }
+diff --git a/tests/graphics/runners/webgl.sh b/tests/graphics/runners/webgl.sh
+index 796f22834..ec0b0cd5b 100755
+--- a/tests/graphics/runners/webgl.sh
++++ b/tests/graphics/runners/webgl.sh
+@@ -65,14 +65,43 @@
+ # a result, which judge.py compares with the reference's.
+ set -eu
+ 
++# Diagnosis of task 6794 only: -R N runs the same arguments N times, each
++# with its own -o OUT/rI, and -P LIST runs the pages LIST names.
++case " $* " in
++*" -R "*)
++    reps=1 rout=. rest=
++    while [ $# -gt 1 ]; do
++        case $1 in
++            -R) reps=$2; shift 2 ;;
++            -o) rout=$2; shift 2 ;;
++            *) rest="$rest $1"; shift ;;
++        esac
++    done
++    echo "webgl: start: $reps rounds"
++    i=1
++    while [ "$i" -le "$reps" ]; do
++        mkdir -p "$rout/r$i"
++        # shellcheck disable=SC2086
++        sh "$0" $rest -o "$rout/r$i" "$1" || echo "webgl: rep $i: status $?" >&2
++        echo "webgl: done: $i pages"
++        i=$((i + 1))
++    done
++    # After the rounds, so that it leaves nothing in the host's buffers for them.
++    f=$(dirname "$0")/fanrestart
++    [ ! -f "$f" ] || { cp "$f" /tmp/fanrestart.$$ && chmod 755 /tmp/fanrestart.$$ &&
++        /tmp/fanrestart.$$ 3 > "$rout/fanrestart.out" 2>&1; rm -f /tmp/fanrestart.$$; }
++    exit 0
++    ;;
++esac
++
+ RUNNER_DIR=$(cd "$(dirname "$0")" && pwd)
+ # shellcheck source=common.sh
+ . "$RUNNER_DIR/common.sh"
+ 
+ browser=chromium version=2.0.1 size=250 suite=/usr/share/webgl/sdk/tests out=. omit='' batch=0
+-silence=120 progress=''
++silence=120 progress='' plist=''
+ # shellcheck disable=SC2034 # runner_weston reads RUNNER_RENDERER
+-while getopts b:v:k:n:s:x:o:gp o; do
++while getopts b:v:k:n:s:x:o:gpP: o; do
+     case $o in
+         b) browser=$OPTARG ;;
+         v) version=$OPTARG ;;
+@@ -83,6 +112,7 @@ while getopts b:v:k:n:s:x:o:gp o; do
+         o) out=$OPTARG ;;
+         g) RUNNER_RENDERER=gl ;;
+         p) progress=3 ;;
++        P) plist=$(echo "$OPTARG" | tr , ' ') ;;
+         *) exit 2 ;;
+     esac
+ done
+@@ -213,7 +243,7 @@ chunk()
+ {
+     n=$1
+     first=$((n * size))
+-    run_pages $(seq "$first" $((first + size - 1)))
++    run_pages ${plist:-$(seq "$first" $((first + size - 1)))}
+     [ -n "$count" ] || runner_die "the harness gave no list"
+     [ "$first" -lt "$count" ] || runner_die "chunk $n starts past the list's $count pages"
+     chunks=$(((count + size - 1) / size))

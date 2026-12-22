@@ -826,3 +826,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: a local patch, `nix/desktop/screensaver-lock-due.patch`, keeps the lock's alarm when the saver was ended with no input since it started, and drops it at the first input.
 * Status: unreported.
 * Next: the branch master, read on 2026-12-22, has the same function; ask whether the method is meant to count as the user's input before a report, since its name says that it simulates it.
+
+## Mesa draws a restarted triangle fan with indices it never wrote
+
+* Project: Mesa 26.0.8, Ubuntu's 26.0.8-1ubuntu0.3, which `tests/graphics/host-mesa.list` pins with its SHA-256 for QEMU on the testing PC; the D3D12 gallium driver, by `src/gallium/auxiliary/indices/u_primconvert.c`. Rach2 keeps no copy of the source.
+* Fails: a triangle fan drawn with a restart index comes out with stray triangles. `primconvert_init_draw` writes the triangles of each fan between restarts, 3(n - 2) indices for one of n, but sets the draw's count from the indices of all the fans together, 3(N - 2) ("step 7"). With k fans the draw reads 6(k - 1) indices past those written, from an upload buffer that a cache may have handed on with an earlier draw's data. Fresh buffers are zeros and hide it, so it comes and goes.
+* Found: 2026-12-22, the testing PC's WSL with an NVIDIA GeForce RTX 4080 SUPER under NVIDIA's Windows driver 621.47, milestone 92, task #6794, when `machine.virgl.webgl-firefox-webgl2-04` failed six subtests of `deqp/functional/gles3/primitiverestart/07.html` in the release's graphics run.
+* Reproduction: on the host with no guest, `dev-log/92-apps/webgl-fans/fanrestart.c` fills the upload buffers with the indices of one large triangle and draws the page's 16 fans; on 26.0.8's D3D12 driver byte and short fans were wrong in 10 rounds of 10, only inside that triangle, and in none with the buffers full of zeros. On Debian's 26.3.2-2 no round was wrong.
+* Evidence: [webgl-fans.md](webgl-fans.md), and `dev-log/92-apps/webgl-fans/` with the program, its outputs and the pages' rounds in both guests.
+* Rach2: nothing in its own code. `tests/graphics/runners/webgl-virgl.flakes` leaves the six subtests of each page unjudged in the virgl cases.
+* Status: fixed upstream in 26.2.8 and 26.3.2, by 9e08235c91f2 in main, 2b62e93e250e in 26.2 and 0065441e7c09 in 26.3.
+* Next: no report is needed. Build the pinned `mesa-libgallium` with 2b62e93e250e, which applies to 26.0.8 as it is, run dEQP-GLES3's `primitive_restart` fans and chunk 4 of WebGL 2.0.1 in both browsers on it, and take the flakes line out.

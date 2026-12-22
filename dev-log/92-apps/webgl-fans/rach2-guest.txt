@@ -1,0 +1,17 @@
+fanrestart: renderer virgl (D3D12 (NVIDIA GeForce RTX 4080 SUPER)); OpenGL ES 3.1 Mesa 25.0.7-2+deb13u1
+fanrestart: not primed , fans of byte: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: not primed , fans of short: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: not primed , fans of int: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: primed marker short, fans of byte: 3 of 3 rounds wrong, 3 only inside the marker, at most 24171 pixels
+fanrestart: primed marker short, fans of short: 3 of 3 rounds wrong, 3 only inside the marker, at most 24171 pixels
+fanrestart: primed marker short, fans of int: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: primed marker int, fans of byte: 3 of 3 rounds wrong, 3 only inside the marker, at most 7510 pixels
+fanrestart: primed marker int, fans of short: 3 of 3 rounds wrong, 3 only inside the marker, at most 7510 pixels
+fanrestart: primed marker int, fans of int: 3 of 3 rounds wrong, 3 only inside the marker, at most 24171 pixels
+fanrestart: primed zeros short, fans of byte: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: primed zeros short, fans of short: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: primed zeros short, fans of int: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: primed zeros int, fans of byte: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: primed zeros int, fans of short: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: primed zeros int, fans of int: 0 of 3 rounds wrong, 0 only inside the marker, at most 0 pixels
+fanrestart: gl error 0x0
