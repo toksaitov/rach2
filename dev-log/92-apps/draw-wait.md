@@ -8,15 +8,15 @@ Task 6793 let the i915 driver give back its one lock, the GEM lock, while a call
 
 | State | No shadow, before | No shadow, after | Shadow, before | Shadow, after |
 |---|---|---|---|---|
-| gemforce, swap on a disk of 20 MB/s | 153 of 3399, 506, 776 | 10 of 5085, 30, 255 | 280 of 3404, 590, 1447 | 14 of 5090, 22, 341 |
-| gemforce, swap free | 20 of 3141, 52, 128 | 6 of 3176, 9, 179 | 38 of 3141, 69, 220 | 11 of 3181, 35, 332 |
-| gemforce, swap full | 13 of 3132, 64, 146 | 5 of 3096, 9, 69 | 24 of 3138, 99, 254 | 14 of 3099, 30, 412 |
-| buffers fill memory, 128 MiB of swap | 114 of 1120, 285, 524 | 68 of 1146, 59, 133 | 54 of 1122, 62, 684 | 70 of 1152, 60, 608 |
-| buffers fill memory, no swap | 171 of 3382, 94, 1186 | 218 of 3608, 61, 517 | 288 of 3396, 286, 1280 | 174 of 3624, 62, 570 |
+| gemforce, swap on a disk of 20 MB/s | 164 of 3066, 514, 1006 | 31 of 5032, 39, 94 | 291 of 3073, 746, 1646 | 32 of 5037, 56, 248 |
+| gemforce, swap free | 86 of 3011, 94, 351 | 12 of 3163, 32, 106 | 92 of 3017, 123, 306 | 18 of 3168, 30, 89 |
+| gemforce, swap full | 26 of 3162, 105, 227 | 8 of 3189, 25, 56 | 29 of 3165, 77, 134 | 14 of 3196, 24, 98 |
+| buffers fill memory, 128 MiB of swap | 141 of 1627, 228, 321 | 75 of 1549, 100, 164 | 114 of 1630, 135, 338 | 139 of 1556, 99, 237 |
+| buffers fill memory, no swap | 181 of 3684, 159, 392 | 195 of 4031, 90, 300 | 250 of 3698, 175, 470 | 282 of 4049, 75, 448 |
 
 * No draw and no call of gemforce was refused in any boot. The program that fills memory with buffers was refused once a boot, which ends its row, before and after. With swap full the kernel ended two of the load's processes a boot, before and after; in the other states it ended none.
-* A median boot's longest draw fell in every state. The worst boot's did not in three cells, swap free in both kinds and swap full with a shadow, and the count over 20 ms rose in two, 128 MiB of swap with a shadow and no swap without one: a single draw can still wait some tenths of a second.
-* One call of gemforce, a batch on a new buffer with swap full, took 2.1 s, once in 100 boots with the change. The longest without it was 0.83 s in 100 boots. In that boot the first victim came at 5.1 s, against about 2.5 s in most; 60 further boots of each kernel had such late victims with both, the latest at 6.4 and 6.5 s, and no call over 0.85 s. What that one call waited for was not traced.
+* The longest draw of the median boot and of the worst fell in every state. The count over 20 ms did not in three cells, where buffers alone fill memory: a draw there still waits its own turn for a page, some tenths of a second at most.
+* In an earlier set, with the guests' memory not given at the start (below), one call of gemforce, a batch on a new buffer with swap full, took 2.1 s, once in 100 boots with the change. The longest without it was 0.83 s in 100 boots. In that boot the first victim came at 5.1 s, against about 2.5 s in most; 60 further boots of each kernel had such late victims with both, the latest at 6.4 and 6.5 s, and no call over 0.85 s. What that one call waited for was not traced.
 
 ## The faults found on the way
 
@@ -53,9 +53,9 @@ With the lock let go, every other call can reach the buffer whose pages the firs
 
 `draw-wait/drawcheck.c` reads back what the blitter drew on any kernel. Two of them beside gemforce, with the drawing fake chip and nothing forced, in 12 boots over a free swap, one of 128 MiB that fills, and the slow disk: 1547 million pixels, none wrong, no call refused. Reclaim let the lock go 9420 times in those boots and another thread was inside the driver in 4875 of them.
 
-## Not changed
+## A hold that was the host's
 
-SET_DOMAIN and EXECBUFFER2 still hold the lock for 12 ms or more at times. On the disk of 20 MB/s SET_DOMAIN did so 371 times in ten boots, 34 ms on average and 228 at most, and EXECBUFFER2 354 times, 37 and 672, and the remaining long draws there waited for it. The holder did not sleep, was not preempted and did not wait for the big lock, so this is no read from swap, whose buffers are new here; what it does meanwhile is not settled.
+With the change, SET_DOMAIN and EXECBUFFER2 still held the lock for tens of ms at times on the slow disk, 280 at most. A sample of the holder at each tick found it taking the pages of its new buffer, with ticks up to 18 ms late right after a page was zeroed, which needs a microsecond. The testing host finds a guest's page when the guest first touches it, and takes long over it when it is busy. Twelve guests at once, 24 boots each way: 660 holds of 12 ms or more, 23.9 s together, with the memory found at the first touch, and 15 holds, 0.6 s, with QEMU's `-mem-prealloc`, which `states.sh` now gives. A computer with no host under it has no such wait.
 
 ## Running it
 
