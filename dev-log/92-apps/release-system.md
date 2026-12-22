@@ -63,7 +63,11 @@ Three things bind whoever uses it:
 
 `cut` failed twice before it passed, both times by a fault of the script: it put its stop in `publish` instead of `try`, and it reset the machine before the trial's kernel was on the disk. `step.sh` did not change between the walks.
 
-Known from reading alone: when `bootctl` has armed recovery's `e2fsck`, an armed trial goes before it, and the restart after the trial runs it before the second block. No walk ran on a real machine.
+The LENOVO starts by UEFI, and those walks started by BIOS. `tryprove.py uefi` runs the same walks on OVMF, from a disk with the table and the first two partitions of the image that `rach2-install` writes, whose first partition holds `vendor/grub/bootx64.efi` as `\EFI\BOOT\BOOTX64.EFI`. Each start must say in its own log that GRUB started the kernel `by multiboot2 on UEFI` and that the console is on the framebuffer. On 2026-12-23, with the kernel of 0912c0d9c as the trial's, all six walks passed and `step.sh` did not change.
+
+The resets of these walks also showed what `try` does when `bootctl` has armed recovery's `e2fsck`. A reset that cuts a write leaves lost blocks, and the system that starts next arms the check. An armed trial goes before it. The restart after the trial starts recovery, which mends the data partition and the root image and restarts, and then the second block starts `jvx87vp0`. The check took 3 min 15 s in QEMU. Whoever resets a trial waits for it and does not press reset again.
+
+No walk ran on a real machine.
 
 ## The lock's trial
 
