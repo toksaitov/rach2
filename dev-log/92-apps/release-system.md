@@ -30,7 +30,41 @@ The kernel is not part of it, nor is nix-init, which is in the root image: a cha
 
 [step.sh](release-system/step.sh) runs on the machine, as its header says: `before` checks the records, the logins and the room and pins the systems, `whole` hashes the imported paths, `publish` makes the new system the candidate, `judge` reads a boot's checks and records, and `back` arms the return. Between `before` and `whole` the paths that the machine lacks go there by `nix-store --export` and `nix-store --import`.
 
-[disk.py](release-system/disk.py) makes a QEMU disk with one LENOVO system installed, without the 28 GB of programs that only their menu entries start, and [prove.py](release-system/prove.py) takes it to another system by the same step and back. 
+[disk.py](release-system/disk.py) makes a QEMU disk with one LENOVO system installed, without the 28 GB of programs that only their menu entries start, and [prove.py](release-system/prove.py) takes it to another system by the same step and back.
+
+## A trial that keeps nothing
+
+`publish` lets a system that passes its checks take the running one's place, and the old fallback then loses its record. For a trial after which the installed system, its fallback and its kernel must be what they were, task 6828 gave step.sh three more verbs. RUNNING, FALLBACK and NEW are store paths, and INSTALLED is the digest of the installed kernel:
+
+```
+ssh LENOVO "sh -s try NEW KERNEL SHA256 INSTALLED [WORD...]" < step.sh    # then restart: NEW, once
+ssh LENOVO "sh -s tried NEW RUNNING FALLBACK" < step.sh                   # its checks and the records
+ssh LENOVO "sh -s try NEW KERNEL SHA256 INSTALLED" < step.sh              # on the trial: once more
+ssh LENOVO "sh -s judge RUNNING FALLBACK" < step.sh                       # after a plain restart
+ssh LENOVO "sh -s untry INSTALLED" < step.sh                              # the slots and the menu as before
+```
+
+`try` writes two blocks in the menu slot. The first starts NEW from the candidate slot with `rach2.generation=candidate` and `rach2.slot=trialroot`, for which `rach2-generation healthy` records nothing. The second is there because the first alone leaves the wrong system behind it: a kernel gets into the boot partition only by `bootctl kernel`, which makes the previous kernel's entry the saved default, and that entry starts partition 3. The second block starts the root image's own record with the installed kernel, from the fallback slot, at every boot until `untry`.
+
+Three things bind whoever uses it:
+
+* A trial whose checks fail restarts after three minutes only when nobody is signed in, and an SSH session of root's counts.
+* A trial cannot write another kernel, since `bootctl kernel` refuses on a boot of `trialroot`. A plain restart comes first.
+* `bootctl commit` before `untry` would keep the trial's kernel.
+
+[tryprove.py](release-system/tryprove.py) walks this in QEMU, from `jvx87vp0` with `hvzy0x0d` as its fallback to `32cf2zjg`. The trial's kernel is the branch's at 7df124cbc, and the installed one is the same with another digit in its version, so that each start shows its kernel. On 2026-12-23, under KVM, each walk passed:
+
+* `plain`: `try`, the trial, `try` from the trial, the trial again, a plain restart, `untry`, a restart by the disk's own menu. Both trials passed their seven checks with no failed unit. The two records were the same at every start. After `untry` the slots, the environment block and the menu were as before the first `try`.
+* `reset`: a reset one second after the trial's nix-init, and one while the trial wrote to `/home` and `/root`. `jvx87vp0` came back on the installed kernel, dropped the candidate's record and left no `recordfail`.
+* `fails`: a trial with `systemd.mask=nix-daemon.socket`. Its checks failed after 180 s, it restarted by itself, and `jvx87vp0` came back in the same way.
+* `load`: a candidate slot whose first 16 KiB are zeros. GRUB went on to `jvx87vp0` in the same start.
+* `cut`: a reset before each of the writes of `try` but the first. `jvx87vp0` started each time, and `try` worked after it.
+* `single`: the first block alone. The restart after the trial started partition 3, not `jvx87vp0`.
+
+`cut` failed twice before it passed, both times by a fault of the script: it put its stop in `publish` instead of `try`, and it reset the machine before the trial's kernel was on the disk. `step.sh` did not change between the walks.
+
+Known from reading alone: when `bootctl` has armed recovery's `e2fsck`, an armed trial goes before it, and the restart after the trial runs it before the second block. No walk ran on a real machine.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
