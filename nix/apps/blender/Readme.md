@@ -6,6 +6,10 @@ Blender 4.5.17 LTS is the Blender Foundation's Linux x64 release. It is unpacked
 
 Start Blender from the Graphics menu or type `blender`. The launcher requests the OpenGL backend. Use `LIBGL_ALWAYS_SOFTWARE=1 blender` for Mesa's software display driver. In a scene, select Cycles and CPU to render without a supported compute GPU.
 
+## Local changes
+
+The release's Python modules are compiled when the package is built. The release carries compiled copies of 855 of its 2467 modules, and each names the time of its source; the store sets every file's time to 1, so Python refused them all, could write no others into the store, and compiled what it loaded at every start. The package's copies name no time (`--invalidation-mode unchecked-hash`), so Python takes them as they are. Blender must be updated with the nixpkgs Python of its own minor version, which the build checks.
+
 ## Limits
 
 The Lenovo's HD 4400 has OpenGL 4.6 on Crocus in the Linux reference measurements. It has Vulkan 1.2, 15 GiB of system RAM, and two CPU cores with four threads. This build uses OpenGL for the viewport and CPU Cycles for the proof. Blender lists Broadwell as the minimum supported Intel graphics generation for the 4.x line. [Lenovo measurements](../../../dev-log/76-graphics/research/work/tonight/lenovo.md) [Blender's Haswell issue](https://projects.blender.org/blender/blender/issues/115244)
