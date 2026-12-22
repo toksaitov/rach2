@@ -304,8 +304,9 @@ static void maps(void)
               ((struct region *)gtt.file)->cache == VM_PROT_WC,
           "mmap: through the aperture, write-combining");
     p = fault(&wb, 1);
-    CHECK(p && (uintptr_t)p == shmem_resident(&obj->pages, 1),
-          "fault: write-back maps the object's page, given on the first touch");
+    CHECK(p && (uintptr_t)p == shmem_resident(&obj->pages, 1) && obj->frames &&
+              obj->pages.held == 3 && obj->pages_pin_count == 0,
+          "fault: write-back maps the object's page, the first touch taking them all");
     CHECK(fault(&wb, 3) == 0, "fault: past the end, SIGBUS");
     CHECK(domain(&file_a, h, I915_GEM_DOMAIN_GTT, I915_GEM_DOMAIN_GTT) == 0, "set_domain: GTT");
     q = fault(&gtt, 1);

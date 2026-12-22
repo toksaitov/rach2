@@ -466,6 +466,48 @@ static void pressure(void)
     close_handle(&file_a, ps.p);
 }
 
+/**
+ * The first touch of a map of an object without pages takes them all and
+ * waits for them in reclaim, which leaves an object marked DONTNEED last to
+ * its last pass: the touch is given its frames then, before it is refused.
+ * One that needs more than there is answers -ENOMEM and pins nothing.
+ */
+static void pressure_map(void)
+{
+    uint32_t h = create(&file_a, SET_BYTES), n = create(&file_a, SET_BYTES);
+    uint32_t big = create(&file_a, 2u * SET_BYTES), kept;
+    struct drm_i915_gem_object *ho = object(&file_a, h), *no = object(&file_a, n);
+    vma_t m, bm;
+
+    i915_gem_shrinker_register(dev_a);
+    model_total = 2u * SET_PAGES * I915_MARKED_PART;
+    CHECK(map(&file_a, n, I915_MMAP_OFFSET_WB, SET_PAGES, &m) == 0 &&
+              map(&file_a, big, I915_MMAP_OFFSET_WB, 2u * SET_PAGES, &bm) == 0 && !no->frames,
+          "map: two objects mapped before they have pages");
+    CHECK(domain(&file_a, h, I915_GEM_DOMAIN_CPU, 0) == 0 &&
+              madvise(h, I915_MADV_DONTNEED, &kept) == 0 && kept == 1,
+          "map: a third with pages, marked DONTNEED last");
+    frame_limit = frames_live + 16;
+    CHECK(i915_gem_shrink(dev_a, 1u << 20) == 0 && ho->frames, "map: which a purge leaves");
+    reclaims = 0;
+    CHECK(fault(&m, 3) == (uint8_t *)shmem_resident(&no->pages, 3) && no->frames &&
+              no->pages.held == SET_PAGES && no->pages_pin_count == 0,
+          "map: under the limit the first touch takes every page");
+    CHECK(reclaims > 0 && ho->madv == __I915_MADV_PURGED,
+          "map: it waited in reclaim, whose last pass took the marked object");
+    CHECK(fault_code(&bm, 0) == -ENOMEM && !object(&file_a, big)->frames && no->frames &&
+              frames_live <= frame_limit,
+          "map: a touch that needs more than there is, ENOMEM for the fault handler");
+    frame_limit = 0;
+    model_total = 0;
+    i915_gem_shrinker_unregister(dev_a);
+    unmap(&m);
+    unmap(&bm);
+    close_handle(&file_a, big);
+    close_handle(&file_a, n);
+    close_handle(&file_a, h);
+}
+
 /* ---- 78-3b.4: USERPTR ---- */
 
 static uint8_t *user_mem;
@@ -1522,6 +1564,7 @@ int main(void)
     get_aperture();
     madvise_states();
     pressure();
+    pressure_map();
     pin_raced_reclaim();
     pin_contested_reclaim();
     pin_held_below_min();
