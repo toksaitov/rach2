@@ -804,3 +804,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: a local patch, `nix/desktop/libwlembed-release-data-device.patch`, has `local_data_device_destroy_impl` send `release` when the remote device's version has it, in the commit "Have libwlembed release the clipboard's device of an unlock dialog that ended, since labwc went on sending it offers whose dropped ids ended the screen saver at a later copy and left the screen locked and black".
 * Status: unreported.
 * Next: check libwlembed's main branch for a change to `local_data_device_destroy_impl`, then report it with the trace and the patch. `libwlembed/wle-seat.c` drops its remote `wl_keyboard` and `wl_touch` with `_destroy` as well (`:461`, `:1196`, `:1207`), and destroys the remote touch at every capabilities event that keeps touch (`:1204`); neither is shown to fail here.
+
+## Xfce Screensaver ends when the output's size changes under its Wayland lock
+
+* Project: Xfce Screensaver 4.20.2, the tag `xfce4-screensaver-4.20.2` of `apps/xfce4-screensaver` on Xfce's GitLab, whose unpacked source Nixpkgs pins as `sha256-zNA43ZrREZB5D0fNa+mmvtA9tDPxIMVpQsHzx/r+hzk=`, built with `-Dwayland=enabled`; with GTK 3.24.52, labwc 0.20.2 and libwayland 1.26.0.
+* Fails: a locked saver draws the old size after the compositor has given its lock surface a new one, and ends with a protocol error. `gs_window_init` makes the window fullscreen (`src/gs-window.c:2034`), a state a lock surface does not have, and GDK keeps a fullscreen window at its size (`gdk_window_wayland_move_resize`, `gdk/wayland/gdkwindow-wayland.c:3707`). So the `gdk_window_move_resize` of `surface_configure` (`src/gs-session-lock-manager.c:151`) does nothing, the next line acknowledges the new size, and the next frame has the old one, which ext-session-lock-v1 forbids: "Error 71 (Protocol error)". The compositor keeps the session locked when its locker ends, so the screen stays black with no prompt.
+* Found: 2026-12-22, the testing host, the remote desktop of the installed system in QEMU under KVM, milestone 92, task #6788, when a client of another size took a locked session.
+* Reproduction: start labwc with `WLR_BACKENDS=headless` and the saver in it, lock with the D-Bus method `Lock` of `org.xfce.ScreenSaver`, and give the output another size with `wlr-randr --output NAME --custom-mode 800x1400`.
+* Evidence: [remote-lock.md](remote-lock.md); the case `lock` of `tests/run installed-rdp`.
+* Rach2: a local patch, `nix/desktop/screensaver-resize.patch`, leaves the window out of the fullscreen state on Wayland, gives it the compositor's size, and acknowledges a new size while the first frame of that size is drawn, since the surface is also committed between frames for the embedded unlock dialog.
+* Status: unreported.
+* Next: the branch master, read on 2026-12-22, has the same lines; report it with the patch.
+
+## Xfce Screensaver puts off a lock that is due when a program asks it to show the desktop
+
+* Project: Xfce Screensaver 4.20.2, as in the entry above.
+* Fails: on Wayland, `SimulateUserActivity` of `org.xfce.ScreenSaver` during the minutes between the saver's start and its lock puts the lock off. `manager_deactivated` (`src/gs-listener-wayland.c:166`) removes the alarm of the lock and starts the idle count again with a new notification, which the compositor counts from then, so that the whole idle time and the lock's delay pass once more. A program that calls the method in each such interval, with nobody at the machine, keeps the session open.
+* Found: 2026-12-22, the testing host, a headless labwc, milestone 92, task #6788, before a new remote connection was made to call that method.
+* Reproduction: set the saver's idle time and the lock's delay to a minute each, leave the desktop alone, and call the method once the saver is on. With the call at 65 s, `xfce4-screensaver --debug` had emitted no lock signal at 130 s; with the patch it had emitted one.
+* Evidence: [remote-lock.md](remote-lock.md); the case `lock` of `tests/run installed-rdp`.
+* Rach2: a local patch, `nix/desktop/screensaver-lock-due.patch`, keeps the lock's alarm when the saver was ended with no input since it started, and drops it at the first input.
+* Status: unreported.
+* Next: the branch master, read on 2026-12-22, has the same function; ask whether the method is meant to count as the user's input before a report, since its name says that it simulates it.
