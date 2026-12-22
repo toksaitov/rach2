@@ -3563,9 +3563,37 @@ restart()
     finish "again: $m: started the run $id at $at"
 }
 
+# config_slot STEP: fail STEP unless the slot that `bootctl config` writes, the
+# file boot/boot.cfg of the first partition, was read and holds no boot entry.
+# It writes nothing on the disk.
+config_slot()
+{
+    # shellcheck disable=SC2016 # the machine's shell expands it
+    cs_got=$(lenovo "d=/dev/disk${disk}p1"'
+        m=$(awk -v d="$d" '"'"'$1 == d { print $2; exit }'"'"' /proc/mounts) mounted=
+        if [ -z "$m" ]; then
+            m=/tmp/config-slot mounted=1
+            mkdir -p "$m" && mount -t vfat -o ro "$d" "$m" ||
+                { rmdir "$m"; echo "$d could not be read"; exit 0; }
+        fi
+        if [ ! -e "$m/boot/boot.cfg" ]; then
+            echo empty
+        elif cp "$m/boot/boot.cfg" /dev/shm/config-slot; then
+            grep -q multiboot /dev/shm/config-slot && echo "a boot entry" || echo empty
+            rm -f /dev/shm/config-slot
+        else
+            echo "boot.cfg could not be read"
+        fi
+        [ -z "$mounted" ] || { umount "$m"; rmdir "$m"; }') || later "the machine does not answer"
+    [ "$cs_got" = empty ] ||
+        fail "$1" "the slot bootctl config writes: $cs_got; an entry left there starts in place of the trial, and bootctl config with a file of one comment removes it"
+}
+
 # preflight: refuse a machine that answers as another machine, wait for one
 # that does not answer, refuse, on a release beside the demo, a fallback slot
-# without the demo's kernel, and, before the release has touched it, refuse one
+# without the demo's kernel, refuse, until the trial has passed, a boot entry
+# left in the slot of `bootctl config`, which GRUB reads before the trial's,
+# and, before the release has touched the machine, refuse one
 # that does not run its system, or recovery beside the demo, or has a trial
 # armed, and a release whose native cases need a disk of the test bed that this
 # computer does not keep.
@@ -3579,6 +3607,7 @@ preflight()
             fail preflight "lenovo system-first runs on the GNU root, which lenovo beside leaves out"
         beside_slot preflight
     fi
+    done_ trial || config_slot preflight
     grep -q '^touched ' "$state/record" && return 0
     case $now in
         "system candidate"|"system fallback") ;;
