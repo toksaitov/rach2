@@ -586,10 +586,12 @@ def cuts(part, n):
     def once(m):
         m.start()
         line = m.up()
+        # undo refuses a boot that has not passed its checks yet.
+        m.do("systemctl start rach2-health")
         if part == "home":
             m.part("undo")
             line = m.up()
-        m.do("systemctl start rach2-health")
+            m.do("systemctl start rach2-health")
         if part in ("install", "take"):
             m.step("keep %s %s" % (HELD, KEPT))
         if part == "take":
@@ -818,9 +820,18 @@ def signed(m):
     """A step that does not restart, since somebody has signed in."""
     m.start()
     m.now(m.up(), OLD, HELD)
-    run = m.amid("install", FILE, m.today(), at="step: begin: try")
-    time.sleep(0.5)
-    m.do("systemd-run --quiet --collect --unit=visitor --uid=test -p PAMName=login sleep 600")
+    # try has looked for a sign-in by then, and is held until there is one.
+    run = m.amid("install", FILE, m.today(), at="rach2-generation: the next boot tries")
+    m.do("pkill -STOP -f 'step.sh [t]ry '")
+    m.do("useradd -u 1500 -M visitor; "
+         "systemd-run --quiet --collect --unit=visitor --uid=1500 -p PAMName=login sleep 600")
+    end = time.monotonic() + b.PATIENCE
+    while " 1500 " not in (who := m.do("loginctl list-sessions --no-legend --no-pager")):
+        if time.monotonic() > end:
+            raise Failed("logind does not list the visitor: " + who)
+        time.sleep(0.2)
+    m.do("pkill -CONT -f 'step.sh [t]ry '")
+    m.say("logind lists:\n    " + who.replace("\n", "\n    "))
     said = run.communicate()[0].decode(errors="replace")
     m.say("somebody signed in amid the install, status %d\n    %s" % (
         run.returncode, said.strip().replace("/nix/store/", "").replace("\n", "\n    ")))
@@ -828,7 +839,8 @@ def signed(m):
         raise Failed("the install did not stop before its restart")
     m.install("last", status=1)
     m.install("restart", status=1)
-    m.do("systemctl stop visitor")
+    # logind keeps the account's own manager for some seconds more.
+    m.do("systemctl stop visitor; while loginctl list-sessions --no-legend | grep -q ' 1500 '; do sleep 1; done")
     m.part("restart")
     m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
     m.part("check", "trial")
