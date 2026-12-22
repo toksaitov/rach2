@@ -1519,27 +1519,50 @@ static void heap_note(void)
     }
 }
 
-/** Take clean buffers back from the buffer cache until the heap has its room
- * (KHEAP_ROOM_SHARE), when it is low. The pass looks at each buffer once at
- * most and leaves the dirty ones to the flusher: the search for a dirty
- * victim walks the cache from its oldest buffer for each, and beside the
- * removal of 2 GB of files it looked a billion times and kept the writers
- * waiting for minutes. kswapd's, since the cache is walked without the big
- * lock. */
+/**
+ * Take clean buffers back from the buffer cache until the heap has its room
+ * (KHEAP_ROOM_SHARE), when it is low: RECLAIM_BATCH at a time with the big
+ * lock let go between, as `reclaim_to` does, until a batch gives nothing.
+ * A batch looks at each buffer once at most, and so writes none back: the
+ * search for a dirty victim walks the cache from its oldest buffer for each,
+ * and beside the removal of 2 GB of files it looked a billion times and kept
+ * the writers waiting for minutes. The flusher cleans the dirty ones.
+ *
+ * kswapd's. It takes the big lock when its caller runs without it, for the
+ * counts and marks of `source_ask`, and `bcache_source` lets it go while it
+ * walks the cache and frees.
+ */
 static void heap_balance(void)
 {
     struct reclaim_ask ask;
-    uint32_t written = 0;
+    uint32_t written = 0, want, freed;
+    int taken = !bkl_held();
+    const char *previous;
 
     if (kheap_lacks(KHEAP_LOW_SHARE) == 0) {
         return;
     }
+    previous = bkl_mem_scope(BKL_MEM_RECLAIM, "heap");
+    if (taken) {
+        bkl_enter();
+    }
     k_memset(&ask, 0, sizeof(ask));
-    ask.scan = bcache_resident();
     ask.can_write = 1;
     ask.written = &written;
     ask.scanned = &scanned_kswapd;
-    kswapd_frames += source_ask(&cache_sources[0], kheap_lacks(KHEAP_ROOM_SHARE), 0, &ask);
+    while ((want = kheap_lacks(KHEAP_ROOM_SHARE)) != 0) {
+        ask.scan = bcache_resident();
+        freed = source_ask(&cache_sources[0], want < RECLAIM_BATCH ? want : RECLAIM_BATCH, 0, &ask);
+        if (freed == 0) {
+            break;
+        }
+        kswapd_frames += freed;
+        bkl_mem_break();
+    }
+    if (taken) {
+        bkl_exit();
+    }
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
 }
 
 static void stall_act(void);
