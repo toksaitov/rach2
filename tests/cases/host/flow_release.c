@@ -19,20 +19,34 @@
 #include <unistd.h>
 
 #include "sha256.h"
-#define H           "1111111111111111111111111111111111111111"
-#define C           "2222222222222222222222222222222222222222"
-#define T           "2026-10-10T00:00:00Z"
-#define BRANCH      "milestone/07-seven"
+#define H               "1111111111111111111111111111111111111111"
+#define C               "2222222222222222222222222222222222222222"
+#define T               "2026-10-10T00:00:00Z"
+#define BRANCH          "milestone/07-seven"
 /* The digests release.sha256 gives the kernel and the root in a row of the
  * install, which the machine's /dev/shm and /tmp then hold. */
-#define KERNEL_SUM  "3333333333333333333333333333333333333333333333333333333333333333"
-#define ROOT_SUM    "4444444444444444444444444444444444444444444444444444444444444444"
+#define KERNEL_SUM      "3333333333333333333333333333333333333333333333333333333333333333"
+#define ROOT_SUM        "4444444444444444444444444444444444444444444444444444444444444444"
 /* The bootctl the build made, which the recovery trial's fallback sends. */
-#define BOOTCTL     "the build's bootctl\n"
+#define BOOTCTL         "the build's bootctl\n"
 /* How the release names the machine's bootctl, rach2-bootctl on NixOS. */
-#define ANY_BOOTCTL "$(command -v rach2-bootctl || echo bootctl)"
+#define ANY_BOOTCTL     "$(command -v rach2-bootctl || echo bootctl)"
 /* The suites of the mock registry that a machine's run takes, less style. */
-#define SUITES      "x86_64:agents i686:fs x86_64:fs x86_64:bigmem i686:gnu x86_64:gnu"
+#define SUITES          "x86_64:agents i686:fs x86_64:fs x86_64:bigmem i686:gnu x86_64:gnu"
+#define NETCONSOLE      " netconsole=6665@192.168.0.106/,6666@192.168.0.100/02:00:00:00:00:01"
+#define BOOT_WORDS      "ramoops.mem_size=0x100000 rach2.console=term" NETCONSOLE
+#define TRIAL_WORDS     BOOT_WORDS " rach2.desktop=console"
+#define ROOT_WORDS      "rach2.root=/dev/disk0p3 rach2.boot=/dev/disk0p1 rach2.slot="
+#define CANDIDATE_WORDS ROOT_WORDS "candidate rach2.desktop=xfce "
+#define TRIAL_BOOT      CANDIDATE_WORDS TRIAL_WORDS
+#define MENU(WORDS)                                                                       \
+    "menuentry \"Xfce\" --id candidate {\n"                                               \
+    "    multiboot2 /boot/kernel ${rach2_image} " CANDIDATE_WORDS WORDS "\n    boot\n}\n" \
+    "menuentry \"Fallback\" --id fallback {\n"                                            \
+    "    multiboot2 /boot/fallback " ROOT_WORDS "fallback " WORDS "\n    boot\n}\n"       \
+    "menuentry \"Recovery\" --id recovery {\n"                                            \
+    "    multiboot2 /boot/recovery rach2.root=ram rach2.boot=/dev/disk0p1 "               \
+    "rach2.slot=recovery\n    boot\n}\nset timeout=3\n"
 static const char *ev(const char *n)
 {
     const char *v = getenv(n);
@@ -618,9 +632,16 @@ static int commit_mock(const char *command)
         puts("02:00:00:00:00:01");
         return 0;
     }
+    if (!strcmp(command, "sh -s -- --read /dev/disk0p1")) {
+        append(ev("RELEASE_TEST_CALLS"), "machine read menu\n");
+        fputs(MENU(TRIAL_WORDS), stdout);
+        return 0;
+    }
     if (!strncmp(command, "sh -s /dev/disk", 15)) {
         snprintf(line, sizeof(line), "machine write bootwords %s\n", command + 6);
         append(ev("RELEASE_TEST_CALLS"), line);
+        fputs(strstr(command, " rach2.desktop=console'") ? MENU(TRIAL_WORDS) : MENU(BOOT_WORDS),
+              stdout);
         return 0;
     }
     return -1;
@@ -644,8 +665,7 @@ static int ssh_mock(int argc, char **argv)
                  "identity 0 nvme S6P2NX0T381638Z");
         else
             printf("28:d2:44:7e:e0:af\n%s\n5000.00 9000.00\nidentity 0 nvme S6P2NX0T381638Z\n",
-                   *ev("RELEASE_TEST_CMDLINE") ? ev("RELEASE_TEST_CMDLINE")
-                                               : "root=/dev/disk0p3 rach2.slot=candidate");
+                   *ev("RELEASE_TEST_CMDLINE") ? ev("RELEASE_TEST_CMDLINE") : TRIAL_BOOT);
         return 0;
     }
     if (!strncmp(command, "test -f ", 8)) {
@@ -1062,8 +1082,13 @@ static void run(struct release *r, const struct release_row *spec)
     flow_copy(f, "tools/flow/bootwords.sh", "state/wt/tools/flow/bootwords.sh");
     flow_put(f, "calls", "");
     flow_put(f, "tree/tools/flow/machines", spec->machines ? spec->machines : "# none\n");
-    if (spec->record)
+    if (spec->record) {
         flow_put(f, "state/record", spec->record);
+        if (strstr(spec->record, "install done ")) {
+            flow_put(f, "state/trial.words", TRIAL_WORDS "\n");
+            flow_put(f, "state/trial.menu", MENU(TRIAL_WORDS));
+        }
+    }
     flow_put(f, "before", spec->record ? spec->record : "");
     fx_env("RELEASE_TEST_CALLS", flow_path(f, "calls"));
     fx_env("RELEASE_TEST_WRITES", spec->writes ? spec->writes : "no");
@@ -1448,10 +1473,6 @@ static int machine_record_rows(struct release *r)
     "192.168.0.106/24\nlenovo interface eth0\nlenovo gateway 192.168.0.1\nlenovo far "      \
     "1.1.1.1\nlenovo empty 192.168.0.250\nlenovo silent 192.168.0.252\n"                    \
     "lenovo boot ramoops.mem_size=0x100000\nlenovo netconsole 6666\n"
-#define TRIAL_BOOT                                                                  \
-    "root=/dev/disk0p3 rach2.slot=candidate rach2.desktop=xfce rach2.console=term " \
-    "ramoops.mem_size=0x100000 rach2.desktop=console"
-#define NETCONSOLE " netconsole=6665@192.168.0.106/,6666@192.168.0.100/02:00:00:00:00:01"
 #define MAC_FAILED "milestone7-111111111111-mac-1029-000000"
 
 static int machine_line(struct release *r, const char *prefix, char *rest, size_t size)
@@ -1714,7 +1735,7 @@ static int trial_rows(struct release *r)
                                  .accept = "pass",
                                  .machines = LENOVO,
                                  .native = "pass",
-                                 .cmdline = TRIAL_BOOT NETCONSOLE});
+                                 .cmdline = TRIAL_BOOT});
     ok = check(r,
                !f->status && archived(r, "7-11111111-") &&
                    count(r->retired, "^trial done .* the new kernel runs from the candidate slot "
@@ -1729,29 +1750,32 @@ static int trial_rows(struct release *r)
                                  .writes = "yes",
                                  .accept = "pass",
                                  .cmdline = "root=/dev/disk0p3 rach2.slot=candidate"});
-    ok = check(r,
-               f->status == 1 &&
-                   last_is(record(r), "failed trial: the trial boot's command line lacks "
-                                      "rach2.slot=candidate or rach2.console=term: "
-                                      "root=/dev/disk0p3 rach2.slot=candidate") &&
-                   !called(r, "^(identity|accept|machine write)") && !called(r, " push "),
-               "a trial boot without rach2.console=term fails trial and is not committed") &&
-         ok;
-    run(r, &(struct release_row){.record = installed, .machines = LENOVO, .cmdline = TRIAL_BOOT});
-    ok = check(r,
-               f->status == 1 &&
-                   fx_has(record(r), "failed trial: the trial boot's command line lacks "
-                                     "netconsole=6665@192.168.0.106/,6666@") &&
-                   !called(r, "^(accept|machine write)"),
-               "a trial boot without UDP netconsole stays uncommitted") &&
-         ok;
+    ok =
+        check(r,
+              f->status == 1 && fx_has(record(r), "failed trial: the trial's boot words differ:") &&
+                  fx_has(record(r), "trial: missing rach2.console=term") &&
+                  !called(r, "^(identity|accept|machine write)") && !called(r, " push "),
+              "a trial boot without rach2.console=term fails trial and is not committed") &&
+        ok;
+    run(r, &(struct release_row){.record = installed,
+                                 .machines = LENOVO,
+                                 .cmdline =
+                                     CANDIDATE_WORDS "ramoops.mem_size=0x100000 "
+                                                     "rach2.console=term rach2.desktop=console"});
+    ok =
+        check(r,
+              f->status == 1 && fx_has(record(r), "failed trial: the trial's boot words differ:") &&
+                  fx_has(record(r), "trial: missing netconsole=") &&
+                  !called(r, "^(accept|machine write)"),
+              "a trial boot without UDP netconsole stays uncommitted") &&
+        ok;
     run(r, &(struct release_row){.record = installed,
                                  .git = "yes",
                                  .writes = "yes",
                                  .accept = "pass",
                                  .screen = "dark",
                                  .machines = LENOVO,
-                                 .cmdline = TRIAL_BOOT NETCONSOLE});
+                                 .cmdline = TRIAL_BOOT});
     ok = check(r,
                f->status == 1 &&
                    last_is(record(r), "failed trial: the trial boot's screen is not term's lit "
@@ -1847,6 +1871,7 @@ static int acceptance_rows(struct release *r)
                   before(r, "machine write bootctl commit\n", "machine write bootctl fallback\n") &&
                   before(r, "machine write bootctl fallback\n", "machine write bootwords ") &&
                   called(r, "^machine write bootwords /dev/disk0p1 'ramoops.mem_size=0x100000 "
+                            "rach2.console=term "
                             "netconsole=6665@192.168.0.106/,6666@192.168.0.100/"
                             "02:00:00:00:00:01'$") &&
                   before(r, "machine write bootwords ", "machine write release\n") &&
@@ -4381,10 +4406,9 @@ static int install_row(struct release *r)
             fx_has(r->script, "install_words=\"$install_words --root-key /dev/shm/owner.pub\"") &&
             fx_has(r->script, "setsid sh -c 'rach2-install $install_words --update "
                               "/tmp/root.ext2.gz /dev/disk$disk") &&
-            fx_has(r->script, "fail install \"the installed menu on $p1 lacks "
-                              "rach2.i915: $bare\"") &&
-            fx_has(r->script, "fail trial \"the trial boot's command line lacks "
-                              "rach2.i915: "),
+            fx_has(r->script, "bwords=\"$bwords rach2.i915\"") &&
+            fx_has(r->script, "the installed menu differs from the intended words") &&
+            fx_has(r->script, "--trial \"$state/trial.menu\" \"$cmdline\""),
         "the release requests term, the Intel driver when the build's installer has "
         "--i915, this computer's time zone when it has --zone and root's key when it has "
         "--root-key, and checks the menu and the trial boot for rach2.i915");

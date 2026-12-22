@@ -261,24 +261,23 @@
 #   every later start of the script stops before it changes anything; the
 #   person checks the machine's root by hand and then deletes that line.
 #   Once the installer has passed, tools/flow/bootwords.sh gives those lines
-#   the words of the `lenovo boot` setting in tools/flow/machines, ramoops's
-#   region, and `netconsole=6665@MACHINE/,PORT@PEER/STATION`, PORT being the
-#   `lenovo netconsole` setting, PEER this computer's address on the way to
-#   the machine and STATION the station address that the machine's
-#   /proc/net/arp holds for PEER, so that a reset during the release, or
-#   later, leaves the log of the boot it ended: in the next boot's
-#   /sys/fs/pstore, and, from the release's steps on the machine to its end,
-#   in STATE/netconsole.log, which a process of the release writes and which
-#   a passed release keeps beside its record. The lines also get
-#   rach2.desktop=console, so that the trial boot, whose checks and native
-#   cases expect the console, starts no desktop session (desktop(7)); the
-#   commit takes it away.
-# * trial: the machine boots the trial, its /proc/cmdline must have
-#   rach2.slot=candidate and rach2.console=term, which the install's
-#   `--console term` puts in the menu, rach2.i915 when the install was given
-#   `--i915`, the words of `lenovo boot`, rach2.desktop=console and a
-#   netconsole word to PORT on this computer; machine_identity.sh must find
-#   the new kernel running from the candidate slot; and
+#   the words of the `lenovo boot` setting in tools/flow/machines, the console
+#   and optional Intel driver words that the installer adds, and
+#   netconsole=6665@MACHINE/,PORT@PEER/STATION, PORT from `lenovo netconsole`,
+#   PEER this computer's address on the way to the machine and
+#   STATION the station address that the machine's /proc/net/arp holds for
+#   PEER. The menu keeps the root and boot identities, slots, image and
+#   generation selection and each entry's desktop; other words are removed.
+#   A reset leaves the log in the next boot's /sys/fs/pstore and in
+#   STATE/netconsole.log. The lines also get rach2.desktop=console, so that
+#   the trial starts no desktop session (desktop(7)); commit takes it away.
+#   The script reads back the whole menu, checks its words and keeps it in
+#   STATE/trial.menu, with the intended words in STATE/trial.words.
+# * trial: the machine boots the trial; its fixed menu must match the one
+#   read back after install, and /proc/cmdline must match its candidate entry
+#   with the root image variable empty. Missing, extra and doubled words
+#   fail the step. machine_identity.sh must find the new kernel running
+#   from the candidate slot; and
 #   tests/graphics/bootscreen.sh, run there, must find no Weston, the console
 #   holding its card with the keyboard, `term -l` as init's console session
 #   with its login started and every backlight lit. A line without one of
@@ -1378,38 +1377,21 @@ install()
     done
     lenovo 'cat /dev/shm/install.log' >> "$state/log" 2>&1
     boot_words
+    printf '%s\n' "$bwords rach2.desktop=console" > "$state/trial.words" ||
+        fail install "the intended trial words could not be kept"
     lenovo "sh -s /dev/disk${disk}p1 '$bwords rach2.desktop=console'" < "$state/wt/tools/flow/bootwords.sh" \
-        > "$state/bootwords.log" 2>&1 ||
+        > "$state/trial.menu" 2> "$state/bootwords.log" ||
         fail install "the root's lines could not be given their words: $(tr '\n' ' ' < "$state/bootwords.log")"
     cat "$state/bootwords.log" >> "$state/log"
-    if i915; then
-        p1=/dev/disk${disk}p1
-        menu=$(lenovo "mkdir -p /mnt/p1 && mount -t vfat -o ro $p1 /mnt/p1 || exit 1
-            cat /mnt/p1/boot/grub/grub.cfg; s=\$?; umount /mnt/p1; exit \$s") ||
-            fail install "the menu on $p1 could not be read"
-        # The root's lines, by slot, are those the installer gives the token.
-        bare=$(printf '%s\n' "$menu" | awk '
-            /^[ \t]*(multiboot|multiboot2)[ \t]/ &&
-            /[ \t]rach2\.slot=(candidate|fallback)([ \t]|$)/ {
-                roots++
-                if (!/[ \t]rach2\.i915([ \t]|$)/ && bare == "") bare = $0
-            }
-            END {
-                if (roots == 0) print "no line boots the root"
-                else if (bare != "") print bare
-                exit (roots == 0 || bare != "")
-            }') || fail install "the installed menu on $p1 lacks rach2.i915: $bare"
-    fi
+    sh "$state/wt/tools/flow/bootwords.sh" --check "$state/trial.menu" "$bwords rach2.desktop=console" \
+        > "$state/bootcheck.log" 2>&1 ||
+        fail install "the installed menu differs from the intended words: $(tr '\n' ' ' < "$state/bootcheck.log")"
     mark install "root $(digest images/os-real-gnu.ext2)"
 }
 
-# boot_words: set `bwords` to the words that the installed root's lines get:
-# those of the `lenovo boot` setting and the netconsole from the machine's
-# UDP port 6665 to this computer's port of `lenovo netconsole`, with the
-# station address that the machine's /proc/net/arp holds for this computer,
-# since most of the broadcast datagrams that a netconsole sends without one
-# never arrive. Fail the step under way, install or commit, when either
-# address cannot be read.
+# boot_words: set bwords to the declared machine words, the console and
+# optional Intel driver words of the installer, and the netconsole to this
+# computer. Fail the step when the peer or station address cannot be read.
 boot_words()
 {
     bpeer=$(peer_address)
@@ -1423,11 +1405,36 @@ boot_words()
         [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
         *) fail "$step" "the machine's /proc/net/arp has no station address for $bpeer: ${bstation:-none}" ;;
     esac
-    bwords="$(setting lenovo boot | tr '\n' ' ')$(netconsole_word)$bpeer/$bstation"
+    bwords="$(setting lenovo boot | tr '\n' ' ')rach2.console=term"
+    if i915; then
+        bwords="$bwords rach2.i915"
+    fi
+    bwords="$bwords $(netconsole_word)$bpeer/$bstation"
 }
 
-# netconsole_word: print the netconsole word of the root's lines up to this
-# computer's address, which the trial checks.
+# check_trial_words: read the fixed menu again and check both it and the
+# running kernel's command line against the verified install's menu.
+check_trial_words()
+{
+    [ -s "$state/trial.menu" ] && [ -s "$state/trial.words" ] ||
+        fail "$step" "the verified install's menu or intended words are missing"
+    where || fail "$step" "the machine answered as another machine"
+    [ -n "$cmdline" ] || later "the machine does not answer"
+    lenovo "sh -s -- --read /dev/disk${disk}p1" < "$state/wt/tools/flow/bootwords.sh" \
+        > "$state/trial.read" 2> "$state/bootcheck.log" ||
+        fail "$step" "the installed menu could not be read: $(tr '\n' ' ' < "$state/bootcheck.log")"
+    boot_script="$state/wt/tools/flow/bootwords.sh"
+    {
+        sh "$boot_script" --check "$state/trial.read" "$(cat "$state/trial.words")"
+        check=$?
+        sh "$boot_script" --compare "$state/trial.menu" "$state/trial.read" || check=1
+        sh "$boot_script" --trial "$state/trial.menu" "$cmdline" || check=1
+        [ "$check" -eq 0 ]
+    } > "$state/bootcheck.log" 2>&1 ||
+        fail "$step" "the trial's boot words differ: $(tr '\n' ' ' < "$state/bootcheck.log")"
+}
+
+# netconsole_word: print the prefix of the netconsole word up to the peer.
 netconsole_word()
 {
     echo "netconsole=6665@$address/,$(setting lenovo netconsole)@"
@@ -4525,24 +4532,10 @@ main()
         where || fail trial "the machine answered as another machine"
         case $now in
             recovery) reboot_into system ;;
-            "system candidate") ;;
+            "system "*) ;;
             *) fail trial "the machine runs ${now:-nothing that answers} after the install" ;;
         esac
-        where || fail trial "the machine answered as another machine"
-        if ! printf '%s\n' "$cmdline" | tr ' ' '\n' | grep -qx 'rach2\.slot=candidate' ||
-            ! printf '%s\n' "$cmdline" | tr ' ' '\n' | grep -qx 'rach2\.console=term'; then
-            fail trial "the trial boot's command line lacks rach2.slot=candidate or rach2.console=term: ${cmdline:-none read}"
-        fi
-        if i915 && ! printf '%s\n' "$cmdline" | tr ' ' '\n' | grep -qx 'rach2\.i915'; then
-            fail trial "the trial boot's command line lacks rach2.i915: ${cmdline:-none read}"
-        fi
-        for w in $(setting lenovo boot) rach2.desktop=console "$(netconsole_word)*"; do
-            # shellcheck disable=SC2254 # the netconsole word is a pattern
-            case " $cmdline " in
-                *\ $w\ *) ;;
-                *) fail trial "the trial boot's command line lacks $w: ${cmdline:-none read}" ;;
-            esac
-        done
+        check_trial_words
         RACH2_MEASURE_SLOT=candidate RACH2_MEASURE_KERNEL=$files/../rach2/kernel \
             sh tools/dev/machine_identity.sh "$state/identity" ssh -i "$key" \
             -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o UserKnownHostsFile=/dev/null \
@@ -4577,6 +4570,7 @@ main()
 
     if [ -z "$beside" ] && ! done_ commit; then
         step=commit
+        check_trial_words
         screen_back || fail commit "the console's term could not be restored"
         if ! lenovo 'sh -s -- -l' < tests/graphics/bootscreen.sh > "$state/finalscreen.log" 2>&1; then
             fail commit "the console's login did not return: $(tail -n 1 "$state/finalscreen.log")"
@@ -4592,9 +4586,12 @@ main()
         [ -n "$now" ] || later "the machine does not answer"
         boot_words
         lenovo "sh -s /dev/disk${disk}p1 '$bwords'" < "$state/wt/tools/flow/bootwords.sh" \
-            > "$state/desktopwords.log" 2>&1 ||
-            fail commit "the root's lines kept rach2.desktop=console: $(tr '\n' ' ' < "$state/desktopwords.log")"
+            > "$state/desktop.menu" 2> "$state/desktopwords.log" ||
+            fail commit "the root's final lines could not be given their words: $(tr '\n' ' ' < "$state/desktopwords.log")"
         cat "$state/desktopwords.log" >> "$state/log"
+        sh "$state/wt/tools/flow/bootwords.sh" --check "$state/desktop.menu" "$bwords" \
+            > "$state/bootcheck.log" 2>&1 ||
+            fail commit "the committed menu differs from the intended words: $(tr '\n' ' ' < "$state/bootcheck.log")"
         mark commit "committed and copied to the fallback slot"
     fi
 

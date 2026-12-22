@@ -72,11 +72,12 @@ lenovo bed /Volumes/storage/rach2-bed
 # The installed root's lines, which the trial and every later boot of the
 # release use, get the words of `boot` and the netconsole that sends the log
 # from the machine's UDP port 6665 to this computer's port `netconsole`,
-# where the release keeps it. `boot` is ramoops's region, a megabyte at 1 GiB
+# where the release keeps it. `boot` gives the root entries their machine
+# options, including ramoops's region, a megabyte at 1 GiB
 # in the Lenovo's usable RAM, which its firmware keeps across a warm reset
 # (dev-log/78-intel/78-23.md), so that a reset leaves the log of the boot
 # before it in /sys/fs/pstore.
-lenovo boot ramoops.mem_address=0x40000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1
+lenovo boot rach2.disk=ahci rach2.netconsole rach2.ip=none ramoops.mem_address=0x40000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1
 lenovo netconsole 6666
 
 # The new system, NixOS on the data partition (nix/Readme.md), which a release
