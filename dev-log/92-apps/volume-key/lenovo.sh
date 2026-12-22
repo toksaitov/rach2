@@ -4,19 +4,19 @@
 #
 # Usage: lenovo.sh OUT PRESSES < TAR
 #
-# Run as root on the machine, with TAR on standard input, which holds the
-# programs tone, lat and wtype, and session.sh. Nothing is installed: the files
-# lie in /run/volume-key, and the session is a transient unit whose account
-# systemd makes for it and takes away (DynamicUser), with a home, a PipeWire
-# and a labwc of its own that no screen shows. The programs find their
-# libraries in the system's store. OUT, a directory to make under /run or
-# /tmp, gets each pass's files, and the caller removes it.
+# Run as root on the machine by step.sh, with TAR on standard input, which holds
+# the programs tone, lat and wtype, and session.sh. Nothing is installed: the
+# files lie in /run/volume-key, and the session is a transient unit whose
+# account systemd makes for it and takes away (DynamicUser), with a home, a
+# PipeWire and a labwc of its own that no screen shows. The programs find their
+# libraries in the system's store. OUT, a directory to make under /run or /tmp,
+# gets each pass's files, and the caller removes it.
 #
-# It starts only while the card is silent (`vol` and `speaker` at 0), nobody
-# with an account of the machine's is signed in and nothing plays, changes no
-# level of the card, and stops at once when somebody signs in or uses the
-# machine's keyboard. The status is 0 after all passes, 3 when it stopped for
-# somebody and 1 when it could not run.
+# It starts only while the card is silent (`vol` and `speaker` at 0) and nobody
+# with an account of the machine's is signed in, changes no level of the card,
+# and stops at once when somebody signs in or uses the machine's keyboard. The
+# status is 0 after all passes, 3 when it stopped for somebody and 1 when it
+# could not run.
 set -u
 PATH=/run/wrappers/bin:/run/current-system/sw/bin:$PATH mixer=/data/nixos/mixer
 out=$1 presses=$2
