@@ -1512,13 +1512,13 @@ int32_t i915_gem_dumb_create(struct drm_file *file, struct drm_device *dev,
 
 int32_t i915_gem_object_pin_to_display(struct drm_i915_gem_object *obj,
                                        const struct i915_remap_info *remap, uint32_t align,
-                                       struct i915_vma **vma)
+                                       int may_unlock, struct i915_vma **vma)
 {
     int32_t err;
     int shmem = !obj->base.import && !i915_gem_object_is_userptr(obj);
 
     if (shmem) {
-        err = i915_gem_object_pin_pages_reclaim(obj, 1);
+        err = i915_gem_object_pin_pages_reclaim(obj, may_unlock);
         if (err != 0) {
             return err;
         }

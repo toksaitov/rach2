@@ -4219,14 +4219,16 @@ int32_t i915_gem_dumb_create(struct drm_file *file, struct drm_device *dev,
  * the whole object for a NULL `remap`, bound inside the aperture when
  * room there needs no wait and anywhere in the GTT otherwise, as Linux
  * binds it on a chip without a GMCH, or the remapped view `remap`,
- * anywhere. The binding in `*vma`, pinned, which
- * `i915_vma_unpin` lets go. The framebuffer holds a reference and fixes
- * the layout while the GEM lock may go for shmem reclaim before the
- * cache level is changed. 0 or the binding's error.
+ * anywhere. The binding in `*vma`, pinned, which `i915_vma_unpin` lets
+ * go. The caller holds the GEM lock. `may_unlock`, set by one that took it
+ * for this call alone, allows shmem reclaim to let it go before the cache
+ * level is changed, as `i915_gem_object_pin_pages_reclaim` says; the
+ * framebuffer holds the reference and fixes the layout meanwhile. 0 or the
+ * binding's error.
  */
 int32_t i915_gem_object_pin_to_display(struct drm_i915_gem_object *obj,
                                        const struct i915_remap_info *remap, uint32_t align,
-                                       struct i915_vma **vma);
+                                       int may_unlock, struct i915_vma **vma);
 
 /** Flush the processor's cache of bytes [start, end) of the object, for
  * rows drawn by the processor that the display reads. */

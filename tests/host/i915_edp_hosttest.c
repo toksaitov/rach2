@@ -189,12 +189,13 @@ static struct i915_vma bo_vma[NBO];
 
 int32_t i915_gem_object_pin_to_display(struct drm_i915_gem_object *obj,
                                        const struct i915_remap_info *remap, uint32_t align,
-                                       struct i915_vma **vma)
+                                       int may_unlock, struct i915_vma **vma)
 {
     struct i915_vma *v = &bo_vma[obj - bo];
 
     (void)remap;
     (void)align;
+    (void)may_unlock;
     if (!obj->vmas) {
         v->obj = obj;
         v->start = 0x01000000u + (uint32_t)(obj - bo) * 0x00800000u;

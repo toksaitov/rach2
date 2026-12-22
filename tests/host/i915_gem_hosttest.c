@@ -436,7 +436,7 @@ static void remapped(void)
     r.src_stride = 8;
     past = r;
     past.offset = 38; /* its last row ends at page 38 + 3 * 8 + 3 = 65 */
-    CHECK(i915_gem_object_pin_to_display(obj, &r, 256u * 1024u, &v) == 0 && v &&
+    CHECK(i915_gem_object_pin_to_display(obj, &r, 256u * 1024u, 0, &v) == 0 && v &&
               v->view_pages == 12 && v->remap.width == 3 && (v->start & (256u * 1024u - 1u)) == 0,
           "remap: a view of 4 rows of 3 pages bound for scanout");
     for (row = 0; v && row < 4; row++) {
@@ -447,10 +447,10 @@ static void remapped(void)
     }
     CHECK(v && ok, "remap: each row of the view the object's pages 8 apart");
     CHECK(i915_vma_for_page(obj, 5) == 0, "remap: a GTT map's fault never takes the view");
-    CHECK(i915_gem_object_pin_to_display(obj, &r, 256u * 1024u, &again) == 0 && again == v &&
+    CHECK(i915_gem_object_pin_to_display(obj, &r, 256u * 1024u, 0, &again) == 0 && again == v &&
               v->pin_count == 2,
           "remap: a pin of the same view reuses its binding");
-    CHECK(i915_gem_object_pin_to_display(obj, 0, 256u * 1024u, &whole) == 0 && whole != v &&
+    CHECK(i915_gem_object_pin_to_display(obj, 0, 256u * 1024u, 0, &whole) == 0 && whole != v &&
               whole->view_pages == 0 && !whole->remap.width,
           "remap: the whole object's binding is another");
     CHECK(i915_vma_pin_remapped(obj, &past, 0, 0, &again) == -EINVAL,
@@ -481,10 +481,10 @@ static void scanout(void)
     uint32_t big = create(&file_a, APERTURE_BYTES + 4 * 4096);
     struct i915_vma *s = 0, *b = 0;
 
-    CHECK(i915_gem_object_pin_to_display(object(&file_a, small), 0, 256u * 1024u, &s) == 0 && s &&
-              s->start + s->size <= APERTURE_BYTES && (s->start & (256u * 1024u - 1u)) == 0,
+    CHECK(i915_gem_object_pin_to_display(object(&file_a, small), 0, 256u * 1024u, 0, &s) == 0 &&
+              s && s->start + s->size <= APERTURE_BYTES && (s->start & (256u * 1024u - 1u)) == 0,
           "scanout: a small object bound inside the aperture");
-    CHECK(i915_gem_object_pin_to_display(object(&file_a, big), 0, 256u * 1024u, &b) == 0 && b &&
+    CHECK(i915_gem_object_pin_to_display(object(&file_a, big), 0, 256u * 1024u, 0, &b) == 0 && b &&
               b->view_pages == 0 && b->start + b->size > APERTURE_BYTES &&
               (b->start & (256u * 1024u - 1u)) == 0,
           "scanout: an object larger than the aperture bound past it");
@@ -496,6 +496,49 @@ static void scanout(void)
     }
     close_handle(&file_a, small);
     close_handle(&file_a, big);
+}
+
+/* Whether the GEM lock was free when a scanout's reclaim ran. */
+static int scanout_unlocked;
+
+/** Note the lock's state and make room, as reclaim would. */
+static void scanout_reclaim(void)
+{
+    frame_limit = 0;
+    scanout_unlocked = !dev_a->gem.lock.owner;
+}
+
+/**
+ * A scanout whose object lacks pages when none is free: reclaim finds the
+ * GEM lock free when the caller took it for the pin alone, and held when an
+ * outer caller's work depends on it.
+ */
+static void scanout_short(void)
+{
+    struct i915_vma *v;
+    uint32_t h;
+    int may_unlock, taken;
+
+    for (may_unlock = 0; may_unlock < 2; may_unlock++) {
+        v = 0;
+        h = create(&file_a, 4 * 4096);
+        taken = i915_gem_lock(dev_a);
+        frame_limit = frames_live + 1;
+        reclaim_sleep = scanout_reclaim;
+        CHECK(i915_gem_object_pin_to_display(object(&file_a, h), 0, 256u * 1024u, may_unlock, &v) ==
+                      0 &&
+                  v && !reclaim_sleep,
+              "scanout: an object with missing pages is bound after reclaim");
+        CHECK(scanout_unlocked == may_unlock && mutex_held(&dev_a->gem.lock),
+              "scanout: reclaim lets go only of a lock taken for the pin");
+        frame_limit = 0;
+        reclaim_sleep = 0;
+        if (v) {
+            i915_vma_unpin(v);
+        }
+        i915_gem_unlock(dev_a, taken);
+        close_handle(&file_a, h);
+    }
 }
 
 /** More objects through the aperture than the windows hold at once: the
@@ -1142,6 +1185,7 @@ int main(void)
     views();
     remapped();
     scanout();
+    scanout_short();
     windows();
     arithmetic();
     tiling();

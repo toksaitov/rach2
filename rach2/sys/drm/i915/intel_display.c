@@ -349,7 +349,7 @@ static int32_t fb_pin(const struct drm_plane_state *ps, struct i915_vma **vma)
     taken = i915_gem_lock(i915);
     rc = i915_gem_object_pin_to_display((struct drm_i915_gem_object *)fb->obj[0],
                                         intel_plane_remap(ps, &remap) ? &remap : NULL,
-                                        INTEL_SCANOUT_ALIGN, vma);
+                                        INTEL_SCANOUT_ALIGN, taken, vma);
     i915_gem_unlock(i915, taken);
     return rc;
 }

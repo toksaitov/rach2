@@ -217,11 +217,12 @@ static int remap_same(const struct i915_remap_info *a, const struct i915_remap_i
  * binding stays on its object's list once made. */
 int32_t i915_gem_object_pin_to_display(struct drm_i915_gem_object *obj,
                                        const struct i915_remap_info *remap, uint32_t align,
-                                       struct i915_vma **vma)
+                                       int may_unlock, struct i915_vma **vma)
 {
     int i = (int)(obj - bo), j, slot = -1;
     struct i915_vma *v = &bo_vma[i];
 
+    (void)may_unlock;
     if (remap) {
         for (j = 0; j < NREMAP; j++) {
             if (remap_vma[i][j].obj && remap_same(&remap_vma[i][j].remap, remap)) {
