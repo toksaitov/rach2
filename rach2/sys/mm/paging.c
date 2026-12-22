@@ -4938,6 +4938,7 @@ void paging_user_frames(page_dir_t *dir, uintptr_t start, uintptr_t end,
         for (; table && va < next; va += PAGE_SIZE) {
             pte_t e = table[MMU_INDEX(va)];
 
+            counts->swapped += PTE_IS_SWAP(e) != 0;
             if (!PTE_MAPPED(e) || PTE_IS_ZERO(e) || paging_frame_is_device(PTE_ADDR(e))) {
                 continue;
             }
@@ -6728,6 +6729,12 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
  * fork flushes the parent's whole space once: a write another thread makes
  * meanwhile through the old translation lands in the frame both share, as
  * if it came before the fork.
+ *
+ * A region that maps a file's own pages (`share`) and has none of its own
+ * (`anon`, which the caller has brought up to date by `mm_note_anon`) is
+ * passed over, and the child faults its pages in from the file, as Linux's
+ * vma_needs_copy leaves out a region with no anon_vma. A region read
+ * through `fill` is copied, since its pages are the process's alone.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 {
@@ -6746,6 +6753,10 @@ int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 
         if (region->prot & (VM_PROT_DONTFORK | VM_PROT_WIPEONFORK)) {
             continue; /* a wiped region's child faults in zero pages */
+        }
+        if (region->file && region->file->share && !region->file->device && !region->anon &&
+            !(region->prot & VM_PROT_IO)) {
+            continue; /* the child's faults find the file's own pages */
         }
         if (region->type != VM_SHARED && (region->prot & VM_PROT_WRITE)) {
             mmn_notify(from, MMN_PROTECT, region->start, region->end);
