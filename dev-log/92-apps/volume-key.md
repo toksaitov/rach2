@@ -23,6 +23,27 @@ The slow guest emulates its processors. A gap is silence or a jump in the tone's
 * **In a fast guest** that is otherwise idle no way of changing the volume makes a gap. With one and two busy loops for each processor, 12 changes on each of four machines, all of them together gave 1 gap with no change, 1 with `pactl` and 7 with the key.
 * **The fork in the slow guest,** means of 12: 1.2 ms for the walk that marks the regions with pages of their own, 50.9 ms for the copy and 0.7 ms for the regions.
 
+### On the LENOVO
+
+The installed release, 5abdd7f23, on 2026-12-23: two runs of 20 presses a second apart, each pass 24 s of silence played with a buffer of 768 frames, the size that its server chose. PipeWire's cycle there is 256 frames, 5.3 ms.
+
+| Pass | Cycles the card's sink missed | The player's errors | Its underruns | Sound short of the first pass |
+|---|---|---|---|---|
+| no key | 0, 0 | 0, 0 | 0, 0 | |
+| the key | 16, 18 | 2, 4 | 0, 0 | 41, 49 ms |
+| no key, a busy loop for each processor | second run only: 19 | 13 | 0 | 67 ms |
+| the key, the same loops | 40, 39 | 142, 156 | 4, 6 | 501, 515 ms |
+
+A press wakes the real-time thread of every processor late twice in a row, once for each of labwc's forks. At the first press that was by 12.6 to 12.8 ms, and the latest wake of a run was 13.5 and 13.7 ms. This labwc mapped 61 MB of files and had 31 MB of its own.
+
+These are PipeWire's and the player's counts. What the card played was not recorded, and the driver's own counters stayed at 0.
+
+## Repair
+
+* **labwc starts its programs by `vfork`:** task 6825, `nix/desktop/labwc-vfork.patch`. The key makes no copy of labwc's map any more. The LENOVO has not run it yet; `step.sh`, below, repeats the two runs above.
+* **Fork passes over the pages of files** that the child can fault in, as Linux's `vma_needs_copy` does: branch `later/fork-files`, for a release that runs the suites. In the slow guest it left 9 and 11 gaps where the unmodified kernel beside it had 51 and 56, and the copy took 19.8 ms and not 50.9.
+* **Fork gives way after each page table:** three lines, on the task with the reasons for it and what to read again first. With both changes the slow guest had no gap, beside 29.
+
 ## Running
 
 The guest is the installed desktop of the x86-64 system, booted from the disk that `make nix-desktop` writes. Once, from the top of the tree:
@@ -45,6 +66,11 @@ Then, with `V=dev-log/92-apps/volume-key`:
 * A changed labwc comes with a system of its own: `RACH2_DESKTOP_DISK` names the disk that `make nix-desktop` wrote in another tree.
 * Linux on the same disk: `nix-build -o build/volume/linux nix/reference/installed.nix`, then `machine.sh NAME up linux kvm|tcg`, and `pactl set-default-sink rach2-output`.
 
-## On an installed machine
+## Running on an installed machine
 
-[lenovo.sh](volume-key/lenovo.sh) presses the key on an installed machine without showing or playing anything: in a session of an account that systemd makes and takes away, with a PipeWire and a labwc of its own on an output that no screen shows. Its header has its conditions and its files.
+[step.sh](volume-key/step.sh) presses the key on an installed machine without showing or playing anything, by [lenovo.sh](volume-key/lenovo.sh), whose header has its conditions. A run of 20 presses takes two minutes. With the machine's lock held, and `SSH` the command that reaches it as root:
+
+    sh $V/step.sh build/volume/first 20 SSH
+
+* The session is of an account that systemd makes and takes away, with a PipeWire and a labwc of its own on an output that no screen shows. labwc is the one in the system's path.
+* [sums.py](volume-key/sums.py) prints the figures of the table above from the files that `step.sh` fetched.

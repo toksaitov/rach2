@@ -4,11 +4,11 @@
  *
  * Usage: tone FRAMES SECONDS [LEVEL]
  *
- * The buffer is FRAMES frames, and no write is longer. The program is killed
- * by SIGALRM when the server asks for no more sound. LEVEL is the wave's peak, 12000
- * of 32767 when it is not given and 0 for silence. The left channel's wave is 48
- * frames long and the right's 49, so that the two phases together give the
- * length of a jump. A stream that ran dry goes on where it stopped.
+ * The buffer is FRAMES frames, and no write is longer. LEVEL is the wave's
+ * peak, 12000 of 32767 when it is not given and 0 for silence. The left
+ * channel's wave is 48 frames long and the right's 49, so that the two phases
+ * together give the length of a jump. A stream that ran dry goes on where it
+ * stopped. SIGALRM ends the program 5 s late when the server asks for no more.
  */
 #include <pulse/pulseaudio.h>
 #include <math.h>
