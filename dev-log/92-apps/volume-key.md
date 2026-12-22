@@ -38,9 +38,22 @@ A press wakes the real-time thread of every processor late twice in a row, once 
 
 These are PipeWire's and the player's counts. What the card played was not recorded, and the driver's own counters stayed at 0.
 
+**With the repaired labwc** a press costs what no press costs. The trial system of the same night, with the kernel c5bf96d13, gave in the same two runs:
+
+| Pass | Cycles the card's sink missed | The player's errors | Its underruns | Sound short of the first pass |
+|---|---|---|---|---|
+| no key | 0, 0 | 0, 0 | 0, 0 | |
+| the key | 0, 0 | 0, 0 | 0, 0 | 38, 39 ms |
+| no key, a busy loop for each processor | 4, 0 | 8, 6 | 0, 0 | 65, 52 ms |
+| the key, the same loops | 4, 0 | 4, 6 | 0, 0 | 52, 53 ms |
+
+* The latest wake of a real-time thread was 1.4 and 2.4 ms. The calls of `clone` in the last pass, 149 and 157, held the big lock 0.6 ms each on average.
+* The 38 and 39 ms are not lost sound. The first pass wrote some 2,385 frames more than its time holds, in a buffer of 768, so every later pass reads short beside it; the key's pass wrote some 540 more. The cause in the first pass was not looked for.
+* The kernel is new too, and the old labwc has not run on it. The passes with the loops and no key are better as well, so the gain there is not labwc's alone.
+
 ## Repair
 
-* **labwc starts its programs by `vfork`:** task 6825, `nix/desktop/labwc-vfork.patch`. The key makes no copy of labwc's map any more. The LENOVO has not run it yet; `step.sh`, below, repeats the two runs above.
+* **labwc starts its programs by `vfork`:** task 6825, `nix/desktop/labwc-vfork.patch`. The key makes no copy of labwc's map any more. On the LENOVO the key then missed no cycle, as the second table above shows.
 * **Fork passes over the pages of files** that the child can fault in, as Linux's `vma_needs_copy` does: branch `later/fork-files`, for a release that runs the suites. In the slow guest it left 9 and 11 gaps where the unmodified kernel beside it had 51 and 56, and the copy took 19.8 ms and not 50.9.
 * **Fork gives way after each page table:** three lines, on the task with the reasons for it and what to read again first. With both changes the slow guest had no gap, beside 29.
 
