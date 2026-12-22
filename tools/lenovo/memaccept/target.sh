@@ -50,9 +50,11 @@
 #             set of 1.5 times memory, SHARE percent of it, 50 unless given,
 #             files each maps from DIR and the rest anonymous, with swap to
 #             spare; the kernel must end one, alone, with the reason stall,
-#             20 to 40 s after the touches begin. Then four workers that write
-#             1.25 times memory once over 60 s, reading none of it back, must
-#             run with no death, each writing pages in every 5 s.
+#             20 to 40 s after the stall began by the kernel's own line, and
+#             within 100 s of the first touch, or 40 s when at most 10 percent
+#             are files. Then four workers that write 1.25 times memory once
+#             over 60 s, reading none of it back, must run with no death, each
+#             writing pages in every 5 s.
 #   exhaust   3: a runaway takes memory until the kernel ends it, ROUNDS
 #             times; each time it alone dies, by a kill the kernel logs, and
 #             the protected services keep their processes.
@@ -854,6 +856,72 @@ load_case()
     LOAD_T0=$(klog | awk -v s="$LOAD_S" '$1 >= s && /memaccept: load: touching$/ { t = $1 } END { print t + 0 }')
 }
 
+# stalled SINCE KILL: the kernel's last line of a stall logged from the kernel
+# second SINCE to the kill's second KILL, as `BEGAN HELD`: the seconds from the
+# stall's begin, the line's time less the `held N s` it gives, to the kill,
+# and N. Nothing when the kernel logged none.
+stalled()
+{
+    klog | awk -v s="$1" -v k="$2" '$1 >= s && $1 <= k && /oom: stall: / && match($0, /held [0-9]+ s/) {
+        n = substr($0, RSTART + 5) + 0; r = sprintf("%.1f %d", k - $1 + n, n) }
+        END { if (r != "") print r }'
+}
+
+# judge_stall FILE KILLS: judge the stall load of FILE percent files from its
+# output, DIR/stall.out, and the case's copy of the kernel's log, KILLS being
+# what oom_kill counted over it: `why` is empty when it passed, and `killed`
+# says what was killed and when.
+#
+# Two clocks judge the kill. The stall's starts where the kernel's own 20 s
+# did, since a load whose files are not in memory at the first touch reads
+# them in before it stalls. That clock cannot see a rule that starts its 20 s
+# late, so the load's, from the first touch, bounds the whole. Its 100 s lie
+# between the longest of three kills on the Lenovo at half files, 88.5 s, and
+# the shortest with 20 s added, 103.4 s. With few files memory is full at the
+# first touch: four kills at 6 percent took at most 36.3 s, and 40 s do.
+judge_stall()
+{
+    bound=100
+    [ "$1" -gt 10 ] || bound=40
+    deaths=$(grep 'load: died:' "$DIR/stall.out")
+    kills=$(kills "$LOAD_S")
+    nkills=$(printf '%s' "$kills" | grep -c .)
+    workers=$(awk '/load: worker [0-9]+ pid/ { printf "%s ", $NF }' "$DIR/stall.out")
+    victim=$(echo "$kills" | head -n 1)
+    vpid=$(echo "$victim" | cut -d' ' -f2)
+    after=$(echo "$victim" | awk -v t="$LOAD_T0" '{ printf "%.1f", $1 - t }')
+    # SwapFree at the last reading before the death, the fill's own as
+    # second 0, or the first after it for a death while filling.
+    swap_at=$(awk -v d="$(echo "$deaths" | head -n 1 | sed -n 's/.* at \([0-9]*\) s$/\1/p')" '
+        /load: filled:/ { s = 0 }
+        /load: at [0-9]+ s:/ { s = $4 + 0 }
+        /load: (filled|at [0-9]+ s):/ { if (d == "" || s < d + 0 || last == "") last = $0 }
+        END { n = split(last, w, " "); print w[n - 1] + 0 }' "$DIR/stall.out")
+    why=''
+    killed='killed nothing'
+    [ -n "$deaths" ] || why="no worker died"
+    [ "$(echo "$deaths" | grep -c .)" -le 1 ] || why="${why:+$why; }more than one worker died"
+    case "$deaths" in *'while filling'*) why="${why:+$why; }a worker died before the touches began" ;; esac
+    [ -z "$deaths" ] || case "$deaths" in *'signal 9 '*) ;; *) why="${why:+$why; }the worker did not die of SIGKILL: $deaths" ;; esac
+    [ "$nkills" -eq 1 ] || why="${why:+$why; }the kernel logged $nkills kills"
+    [ "$2" -eq 1 ] || why="${why:+$why; }oom_kill counted $2"
+    if [ -n "$victim" ]; then
+        case " $workers" in *" $vpid "*) ;; *) why="${why:+$why; }the kernel killed pid $vpid, no worker" ;; esac
+        echo "$victim" | grep -q 'reason stall' || why="${why:+$why; }the kill gives no reason stall: $(echo "$victim" | cut -d' ' -f4-)"
+        began=$(stalled "$LOAD_S" "${victim%% *}")
+        held=${began#* }
+        began=${began% *}
+        if [ -z "$began" ]; then
+            why="${why:+$why; }the kernel logged no stall before the kill"
+        else
+            awk -v a="$began" 'BEGIN { exit !(a >= 20 && a <= 40) }' || why="${why:+$why; }the kill came $began s after the stall began, not 20 to 40"
+        fi
+        awk -v a="$after" -v b="$bound" 'BEGIN { exit !(a <= b) }' || why="${why:+$why; }the kill came $after s after the touches began, over $bound"
+        killed="killed $vpid ${began:-?} s after the stall began, held ${held:-?} s, and $after s after the touches began, SwapFree $swap_at kB, \"$(echo "$victim" | cut -d' ' -f4-)\""
+    fi
+    [ "$swap_at" -gt $((MEM_KIB / 64)) ] || why="${why:+$why; }no swap to spare at the kill: SwapFree $swap_at kB"
+}
+
 do_stall()
 {
     [ $# -le 1 ] || fail "usage: target.sh DIR stall [SHARE]"
@@ -875,38 +943,11 @@ do_stall()
     space=$(df -Pk "$DIR" | awk 'NR == 2 { print int($4 / 1024) }')
     [ $((total * file / 100)) -le $((space / 2)) ] || file=$((space * 50 / total))
     kill0=$(vmstat oom_kill)
-    load_case stall "$total" "$file" 100 90 1
-    t0=$LOAD_T0
-    kill1=$(vmstat oom_kill)
-    deaths=$(grep 'load: died:' "$DIR/stall.out")
-    kills=$(kills "$LOAD_S")
-    nkills=$(printf '%s' "$kills" | grep -c .)
-    workers=$(awk '/load: worker [0-9]+ pid/ { printf "%s ", $NF }' "$DIR/stall.out")
-    victim=$(echo "$kills" | head -n 1)
-    vpid=$(echo "$victim" | cut -d' ' -f2)
-    after=$(echo "$victim" | awk -v t="$t0" '{ printf "%.1f", $1 - t }')
-    # SwapFree at the last reading before the death, the fill's own as
-    # second 0, or the first after it for a death while filling.
-    swap_at=$(awk -v d="$(echo "$deaths" | head -n 1 | sed -n 's/.* at \([0-9]*\) s$/\1/p')" '
-        /load: filled:/ { s = 0 }
-        /load: at [0-9]+ s:/ { s = $4 + 0 }
-        /load: (filled|at [0-9]+ s):/ { if (d == "" || s < d + 0 || last == "") last = $0 }
-        END { n = split(last, w, " "); print w[n - 1] + 0 }' "$DIR/stall.out")
-    why=''
-    [ -n "$deaths" ] || why="no worker died"
-    [ "$(echo "$deaths" | grep -c .)" -le 1 ] || why="${why:+$why; }more than one worker died"
-    case "$deaths" in *'while filling'*) why="${why:+$why; }a worker died before the touches began" ;; esac
-    [ -z "$deaths" ] || case "$deaths" in *'signal 9 '*) ;; *) why="${why:+$why; }the worker did not die of SIGKILL: $deaths" ;; esac
-    [ "$nkills" -eq 1 ] || why="${why:+$why; }the kernel logged $nkills kills"
-    [ $((kill1 - kill0)) -eq 1 ] || why="${why:+$why; }oom_kill counted $((kill1 - kill0))"
-    if [ -n "$victim" ]; then
-        case " $workers" in *" $vpid "*) ;; *) why="${why:+$why; }the kernel killed pid $vpid, no worker" ;; esac
-        echo "$victim" | grep -q -w stall || why="${why:+$why; }the kill gives no reason stall: $(echo "$victim" | cut -d' ' -f4-)"
-        awk -v a="$after" 'BEGIN { exit !(a >= 20 && a <= 40) }' || why="${why:+$why; }the kill came $after s after the touches began"
-    fi
-    [ "$swap_at" -gt $((MEM_KIB / 64)) ] || why="${why:+$why; }no swap to spare at the kill: SwapFree $swap_at kB"
+    # 120 s of touches, past either bound, so that a late kill is seen as one.
+    load_case stall "$total" "$file" 100 120 1
+    judge_stall "$file" $(($(vmstat oom_kill) - kill0))
     sleast=$(sed -n 's/.*least touches of a living worker in 5 s \([0-9]*\)$/\1/p' "$DIR/stall.out")
-    figures="stall: $total MiB in 4 workers, $file% of it files, on $mem MiB with $swapfree MiB of swap free; killed ${vpid:-nothing}${victim:+ $after s after the touches began, SwapFree $swap_at kB, \"$(echo "$victim" | cut -d' ' -f4-)\"}; least touches of a living worker in 5 s ${sleast:-0}"
+    figures="stall: $total MiB in 4 workers, $file% of it files, on $mem MiB with $swapfree MiB of swap free; $killed; least touches of a living worker in 5 s ${sleast:-0}"
     # The load that makes progress writes its memory once and reads none of
     # it back, as the progress row of tests/musl/stallkillmusl.c does.
     ptotal=$((mem * 5 / 4))

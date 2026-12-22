@@ -70,11 +70,11 @@
 # unless given, or `pixman` on a machine with no GPU. A
 # case passes when target.sh says PASS and, for case 1, the probes kept to
 # their bounds over its time: no ping gap over 1 s, every ssh probe done
-# within 3 s, no remote desktop connection dropped. Case 3 passes only when
-# every ssh probe over its time was answered too. The probes' figures over
-# every case's time are in the table. A probe counts in the case in whose
-# time it ended, so that a connection the next case's load ends fails that
-# case and not the one it began in.
+# within 3 s, no remote desktop connection dropped. Cases 2 and 3 pass only
+# when every ssh probe over their time was answered too, and there was one.
+# The probes' figures over every case's time are in the table. A probe counts
+# in the case in whose time it ended, so that a connection the next case's
+# load ends fails that case and not the one it began in.
 #
 # Nobody types anything: the run asks for no password, licence or key, and
 # stops when the owner connects to HOST or a program asks for one; with OWNER
@@ -477,7 +477,12 @@ while read -r n s e; do
     fi
     set -- $(sshfig "$s" "$e")
     sf="$1, $2 failed, $3 s"
-    [ "$n" != 1 ] && [ "$n" != 3 ] || [ "$2" -eq 0 ] || why="${why:+$why, }$2 ssh probes failed"
+    case $n in
+        [123])
+            [ "$1" -gt 0 ] || why="${why:+$why, }no ssh probe ended"
+            [ "$2" -eq 0 ] || why="${why:+$why, }$2 ssh probes failed"
+            ;;
+    esac
     [ "$n" != 1 ] || awk -v m="$3" 'BEGIN { exit !(m <= 3) }' || why="${why:+$why, }ssh took $3 s"
     if on rdp; then
         set -- $(rdpfig "$s" "$e")
