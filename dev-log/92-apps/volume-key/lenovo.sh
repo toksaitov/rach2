@@ -25,7 +25,8 @@ dir=/run/volume-key unit=volume-key
 fail() { echo "lenovo: $*" >&2; exit 1; }
 people() { loginctl list-sessions --no-legend | awk '$2 >= 1000 && $2 < 60000' | wc -l; }
 keys() { awk '/ (kbd|mouse)$/ {for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) n += $i} END {print n + 0}' /proc/interrupts; }
-cleanup() { systemctl stop $unit 2> /dev/null; systemctl reset-failed $unit 2> /dev/null; rm -rf $dir; }
+lat=
+cleanup() { [ -z "$lat" ] || kill "$lat" 2> /dev/null; systemctl stop $unit 2> /dev/null; systemctl reset-failed $unit 2> /dev/null; rm -rf $dir; }
 
 [ "$(id -u)" = 0 ] || fail "run as root"
 [ "$(people)" = 0 ] || fail "somebody is signed in"
@@ -60,6 +61,7 @@ while systemctl is-active -q $unit; do
         cut -d' ' -f1 /proc/uptime > "$out/watched.at"
         cat /sys/kernel/debug/bkl/calls > "$out/calls.0"
         $dir/lat "$presses" 500 > "$out/lat" 2>&1 &
+        lat=$!
     fi
     sleep 1
 done
