@@ -1233,6 +1233,9 @@ static struct spinlock pool_lock = SPINLOCK_INIT_NAMED("pool_lock");
  * pool_free_work (gt/intel_gt_buffer_pool.c:93). */
 #define I915_POOL_KEEP_MS 1000u
 
+/* The pages of idle shadows not yet stale that the shrinker leaves, 1 MiB. */
+#define I915_POOL_SPARE_PAGES 256u
+
 /** The bucket of a shadow of `size` bytes, Linux's bucket_for_size
  * (gt/intel_gt_buffer_pool.c:14-28): 2^n pages in bucket n, 8 or more in
  * the last. */
@@ -1311,13 +1314,14 @@ static int32_t pool_get(struct drm_i915_private *i915, uint64_t size,
 }
 
 /** Whether trim `how` drops `obj`, at the tick `now`, never 0: every
- * shadow for I915_POOL_ALL, and an idle one for I915_POOL_IDLE, or for
- * I915_POOL_STALE once it has been idle for I915_POOL_KEEP_MS. A shadow a
- * pass finds idle with no stamp is stamped, as Linux's pool_retire stamps
- * a node's age when its last request retires
+ * shadow for I915_POOL_ALL, and an idle one for I915_POOL_IDLE, or once it
+ * has been idle for I915_POOL_KEEP_MS. I915_POOL_SHRINK also drops one with
+ * more pages than are left in `*spare`, from which it takes those of each
+ * it keeps. A shadow a pass finds idle with no stamp is stamped, as Linux's
+ * pool_retire stamps a node's age when its last request retires
  * (gt/intel_gt_buffer_pool.c:118); the retire pass that lets a request's
  * hold go trims right after. `pool_lock` is held. */
-static int pool_drops(struct drm_i915_gem_object *obj, int how, uint64_t now)
+static int pool_drops(struct drm_i915_gem_object *obj, int how, uint64_t now, uint32_t *spare)
 {
     if (how == I915_POOL_ALL) {
         return 1;
@@ -1331,7 +1335,16 @@ static int pool_drops(struct drm_i915_gem_object *obj, int how, uint64_t now)
     if (obj->pool_idle == 0) {
         obj->pool_idle = now;
     }
-    return now - obj->pool_idle >= MS_TO_TICKS(I915_POOL_KEEP_MS);
+    if (now - obj->pool_idle >= MS_TO_TICKS(I915_POOL_KEEP_MS)) {
+        return 1;
+    }
+    if (how == I915_POOL_SHRINK) {
+        if (obj->pages.held > *spare) {
+            return 1;
+        }
+        *spare -= obj->pages.held;
+    }
+    return 0;
 }
 
 uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how)
@@ -1339,7 +1352,7 @@ uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how)
     struct i915_gt *gt = &i915->gt;
     struct drm_i915_gem_object *drop = 0, **link, *obj;
     uint64_t now = rtc_ticks_now();
-    uint32_t b, flags, freed = 0;
+    uint32_t b, flags, freed = 0, spare = I915_POOL_SPARE_PAGES;
 
     if (now == 0) {
         now = 1;
@@ -1348,7 +1361,7 @@ uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how)
     for (b = 0; b < I915_POOL_BUCKETS; b++) {
         link = &gt->pool[b];
         while ((obj = *link) != 0) {
-            if (pool_drops(obj, how, now)) {
+            if (pool_drops(obj, how, now, &spare)) {
                 if (obj->base.refs == 1u) {
                     freed += obj->pages.held;
                 }

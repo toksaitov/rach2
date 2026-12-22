@@ -2787,11 +2787,12 @@ int32_t i915_gem_userptr_ioctl(struct drm_device *dev, void *data, struct drm_fi
  * unplugged, so that the next access faults to a device that refuses it. */
 void i915_gem_unplug(struct drm_i915_private *i915);
 
-/* What `i915_gem_pool_trim` drops: a shadow idle for a second, every idle
- * one, or every one. */
-#define I915_POOL_STALE 0
-#define I915_POOL_IDLE  1
-#define I915_POOL_ALL   2
+/* What `i915_gem_pool_trim` drops: a shadow idle for a second; that and the
+ * idle ones past the first 1 MiB; every idle one; or every one. */
+#define I915_POOL_STALE  0
+#define I915_POOL_SHRINK 1
+#define I915_POOL_IDLE   2
+#define I915_POOL_ALL    3
 
 /**
  * Drop the pool's reference to the shadow batches `how` names, as Linux's
@@ -2799,8 +2800,11 @@ void i915_gem_unplug(struct drm_i915_private *i915);
  * reference is the pool's is idle, since a request holds its batch's
  * objects until the chip is past it, and its idle time runs from the first
  * trim that found it so. The retire pass drops the stale ones, the GT's
- * park and the shrinker every idle one, and the unplug all. Returns the
- * frames freed with the idle shadows dropped. A dropped shadow is unbound
+ * park every idle one, and the unplug all. The shrinker leaves 1 MiB of
+ * those in use within the second, where Linux's may take any: a program
+ * that draws needs one for each batch, and would wait for its page in
+ * reclaim at every draw while memory is short. Returns the frames freed
+ * with the idle shadows dropped. A dropped shadow is unbound
  * and freed as the shrinker's purge unbinds and truncates an object.
  */
 uint32_t i915_gem_pool_trim(struct drm_i915_private *i915, int how);

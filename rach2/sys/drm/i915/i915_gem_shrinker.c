@@ -226,7 +226,7 @@ static uint32_t i915_gem_shrinker_scan(struct mem_shrinker *s, struct mem_shrink
      * unbinds only under intel_runtime_pm_get_if_in_use. */
     awake = i915_rpm_get_if_awake(i915);
     got = i915_gem_free_deferred_atomic(i915);
-    got += i915_gem_pool_trim(i915, I915_POOL_IDLE);
+    got += i915_gem_pool_trim(i915, I915_POOL_SHRINK);
     if (got < want) {
         struct i915_shrink_lap lap = {0, 0, 0, 0, 0, 0, 0};
         uint32_t freed;

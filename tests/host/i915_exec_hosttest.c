@@ -1449,8 +1449,9 @@ static void wsi_sync_files(void)
  * The parser's shadow in the GT's pool, after `parser`'s rows, with its batch
  * `b` and its call `a`: the shadow's pages and a closed batch's live until
  * the retire; the shadow then stays in the pool, idle, for the next batch,
- * which takes it with no new page. The shrinker drops an idle shadow
- * first, and no new shadow goes in the pool of a GT wedged for good. A
+ * which takes it with no new page. The shrinker leaves it for a second
+ * unless it has more pages than the shrinker spares, and then drops it, and
+ * no new shadow goes in the pool of a GT wedged for good. A
  * retire pass's trim keeps a shadow for a second from when it first finds
  * it idle, not from its take, and drops it once it has been idle a second,
  * as Linux's pool_retire and pool_free_older_than
@@ -1479,9 +1480,22 @@ static void parser_pool(uint32_t b, struct drm_i915_gem_execbuffer2 *a)
      * sets; the model's frames call no shrinker, so none is registered. */
     dev_a->gem.shrinker.i915 = dev_a;
     dev_a->gem.shrinker.base.scan = i915_gem_shrinker_scan;
+    CHECK(model_scan(&dev_a->gem.shrinker.base, 1u, 1) == 0 && dev_a->gt.pool[0] == kept &&
+              (uint32_t)frames_live == frames + 1u,
+          "parser: the shrinker leaves a shadow just used");
+    CHECK(pool_get(dev_a, (I915_POOL_SPARE_PAGES + 1u) * PAGE_SIZE, &got) == 0 &&
+              i915_gem_object_pin_pages(got) == 0,
+          "parser: a shadow with more pages than the shrinker spares");
+    i915_gem_object_unpin_pages(got);
+    i915_gem_object_put(got);
+    got = 0;
+    CHECK(model_scan(&dev_a->gem.shrinker.base, 1u, 1) == I915_POOL_SPARE_PAGES + 1u &&
+              dev_a->gt.pool[0] == kept && (uint32_t)frames_live == frames + 1u,
+          "parser: the shrinker frees that one at once and leaves the other");
+    i915_delay_us(0, 1100000u);
     CHECK(model_scan(&dev_a->gem.shrinker.base, 1u, 1) >= 1u && dev_a->gt.pool[0] == 0 &&
               (uint32_t)frames_live == frames,
-          "parser: the shrinker frees an idle shadow");
+          "parser: the shrinker frees a shadow idle for a second");
     dev_a->gem.shrinker.base.scan = 0;
     dev_a->gt.wedged_terminal = 1;
     CHECK(pool_get(dev_a, 8u + I915_CMD_PARSER_TRAMPOLINE_SIZE, &got) == -EIO && got == 0 &&
