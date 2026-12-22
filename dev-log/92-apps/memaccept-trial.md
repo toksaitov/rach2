@@ -420,8 +420,23 @@ On 23 December from 03:42 the fix-up's last kernel, d951f8468473 (kernel f10c39b
 * The watermarks were the same in all the runs, `vm.watermark_scale_factor` 125 and the low mark 72448 frames.
 * No change of the fix-up under `rach2/` feeds the rule. `pressure.c`, `psi.c`, `swap.c`, `zswap.c`, `filemap.c` and `filecache.c` are those of 5abdd7f231, and between 38cd0bc97 and 5abdd7f231 `stall_note` and `stall_progress` did not change.
 
-**The control**, case 2 on the LENOVO on a line without `rach2.noncq`, was asked for and had not reported when this was written. By the table a worker should be ended for `stall` 80 to 95 s after the first touch. If none is, the line is not the cause, and the commits between 38cd0bc97 and 5abdd7f231 are to be searched.
+**The control**, case 2 on the LENOVO at 04:46 (UTC+6) on a line without `rach2.noncq`, passed: a worker was ended for `stall` 74.2 s after the first touch and 20.0 s after the stall began. Half its load was files, where the two failed runs had 45%, and its record does not name the kernel.
 
-**Case 3 on the same boot** passed, with ping's longest gap at 3.90 s, a login of 4.77 s and one connection of the remote desktop dropped. The three are one event, from 38.9 to 44.2 s into round 1. Its 18 echoes were lost and not answered late, as a tailscaled that waits for its pages answers them, and reclaim and the disk went on meanwhile. Where they were lost is not known. Outside it the logins' median was 0.69 s, against 1.12 and 1.15 s on 22 December with queued commands, so nothing here ties the event to `rach2.noncq`.
+**Case 3 on the boot of the fix-up's failed run** passed, with ping's longest gap at 3.90 s, a login of 4.77 s and one connection of the remote desktop dropped. The three are one event, from 38.9 to 44.2 s into round 1. Its 18 echoes were lost and not answered late, as a tailscaled that waits for its pages answers them, and reclaim and the disk went on meanwhile. Where they were lost is not known. Outside it the logins' median was 0.69 s, against 1.12 and 1.15 s on 22 December with queued commands, so nothing here ties the event to `rach2.noncq`.
 
 Two guests with the stall load, their disks held to the two rates, were stopped after 40 s of touches: on the loaded testing host they made 6,100 and 4,600 touches a second and could not have reached a stall.
+
+**The two kernels in QEMU.** Task 6847 ran case 2 alone on the installed release's kernel (5a2a9b70ff62) and on the fix-up's (f10c39b0fe56) in the guest of `stall-runaway/ahci.sh`, 16 GiB on 4 processors, with the files on a 32 GiB volume and the disk's writes held to 60 MB/s. [`stall-compare/case.sh`](stall-compare/case.sh) runs the case, [`ruleread.py`](stall-compare/ruleread.py) reads each reading of the rule through QMP, and [`report.py`](stall-compare/report.py) makes the table. Rates are medians a second over the 120 s of touches, and the pressure is the figure the rule reads.
+
+| Files, line | Kernel | Touches | Read back, anonymous and file | kswapd's scans for a page taken | Full pressure, greatest | Seconds at 50% or more | Rule held, longest | Seconds of progress |
+|---|---|---|---|---|---|---|---|---|
+| 45%, `rach2.noncq` | installed | 10,534 | 123, 53 | 17.9 | 37% | 0 | 0 s | 25 |
+| 45%, `rach2.noncq` | fix-up | 11,110 | 126, 47 | 18.4 | 38% | 0 | 0 s | 30 |
+| 45%, queued | installed | 17,667 | 523, 412 | 13.9 | 54% | 16 | 7 s | 34 |
+| 45%, queued | fix-up | 17,551 | 533, 281 | 13.1 | 54% | 14 | 3 s | 28 |
+| 50%, `rach2.noncq` | installed | 9,798 | 0, 13 | 13.5 | 27% | 0 | 0 s | 11 |
+| 50%, `rach2.noncq` | fix-up | 6,057 | 10, 11 | 11.8 | 43% | 0 | 0 s | 16 |
+
+* No run ended a worker. With `rach2.noncq` the pressure was missing at every reading; with queued commands the stall was only beginning when the 120 s ended.
+* At 45% the two kernels do the same, and the word alone moves the touches from some 10,800 to 17,600 a second. At 50% the fix-up's one run fell to a median of 3,100 touches a second from 57 s on, which nothing here explains.
+* Each row is one run. The three runs of each that were planned, and those at 6%, were not made: the LENOVO's control had answered, and the testing host's WSL restarted at 04:52.
