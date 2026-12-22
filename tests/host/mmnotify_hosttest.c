@@ -102,6 +102,12 @@ uint32_t bcache_resident(void)
     return 0;
 }
 
+/** No buffer to spare. */
+uint32_t bcache_heap_spare(void)
+{
+    return 0;
+}
+
 /** No run of the heap's kept or waiting to be unmapped. */
 uint32_t kheap_reclaimable(void)
 {

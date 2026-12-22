@@ -1586,9 +1586,10 @@ static void reserve_rows(void)
     bcache_invalidate(&wide);
 }
 
-/** A heap that others have filled: a miss makes no buffer past the cache's
- * floor and takes the least recently released one, and makes them again once
- * the heap has room. */
+/** A heap that others have filled: a miss makes no buffer past half the
+ * cache's limit and takes the least recently released one, and makes them
+ * again once the heap has room. Only the buffers past that half are the
+ * heap's to take. */
 static void heap_full_rows(void)
 {
     extern uint32_t kheap_host_lacks;
@@ -1596,20 +1597,20 @@ static void heap_full_rows(void)
     uint64_t i;
 
     bcache_invalidate(&wide);
-    bcache_set_limit(300);
+    bcache_set_limit(60);
     bcache_shrink(4096, 0, &written);
     kheap_host_lacks = 1;
     for (i = 0; i < 40; i++) {
         bcache_release(bcache_get_blank(&wide, i));
     }
-    check(bcache_resident() == BCACHE_MIN_BUFFERS,
-          "with the heap full the cache keeps to its floor");
+    check(bcache_resident() == 30 && bcache_heap_spare() == 0,
+          "with the heap full the cache makes half its limit and has none to spare");
     kheap_host_lacks = 0;
     for (i = 0; i < 40; i++) {
         bcache_release(bcache_get_blank(&wide, 100 + i));
     }
-    check(bcache_resident() == BCACHE_MIN_BUFFERS + 40,
-          "and it grows again once the heap has room");
+    check(bcache_resident() == 60 && bcache_heap_spare() == 30,
+          "and it grows again once the heap has room, with the other half to spare");
     bcache_invalidate(&wide);
     bcache_set_limit(16);
     bcache_shrink(4096, 0, &written);

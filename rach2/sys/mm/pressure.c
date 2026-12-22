@@ -1521,8 +1521,9 @@ static void heap_note(void)
 
 /**
  * Take clean buffers back from the buffer cache until the heap has its room
- * (KHEAP_ROOM_SHARE), when it is low: RECLAIM_BATCH at a time with the big
- * lock let go between, as `reclaim_to` does, until a batch gives nothing.
+ * (KHEAP_ROOM_SHARE), when it is low, and leave the cache what it keeps
+ * (`bcache_heap_spare`): RECLAIM_BATCH at a time with the big lock let go
+ * between, as `reclaim_to` does, until a batch gives nothing.
  * A batch looks at each buffer once at most, and so writes none back: the
  * search for a dirty victim walks the cache from its oldest buffer for each,
  * and beside the removal of 2 GB of files it looked a billion times and kept
@@ -1535,11 +1536,11 @@ static void heap_note(void)
 static void heap_balance(void)
 {
     struct reclaim_ask ask;
-    uint32_t written = 0, want, freed;
+    uint32_t written = 0, want, spare, freed;
     int taken = !bkl_held();
     const char *previous;
 
-    if (kheap_lacks(KHEAP_LOW_SHARE) == 0) {
+    if (kheap_lacks(KHEAP_LOW_SHARE) == 0 || bcache_heap_spare() == 0) {
         return;
     }
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, "heap");
@@ -1550,7 +1551,8 @@ static void heap_balance(void)
     ask.can_write = 1;
     ask.written = &written;
     ask.scanned = &scanned_kswapd;
-    while ((want = kheap_lacks(KHEAP_ROOM_SHARE)) != 0) {
+    while ((want = kheap_lacks(KHEAP_ROOM_SHARE)) != 0 && (spare = bcache_heap_spare()) != 0) {
+        want = want < spare ? want : spare;
         ask.scan = bcache_resident();
         freed = source_ask(&cache_sources[0], want < RECLAIM_BATCH ? want : RECLAIM_BATCH, 0, &ask);
         if (freed == 0) {
