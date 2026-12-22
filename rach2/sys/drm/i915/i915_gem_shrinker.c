@@ -69,6 +69,30 @@ static int purgeable(const struct drm_i915_gem_object *obj)
     return obj->pages_pin_count == bound;
 }
 
+/* How long the shrinker leaves an object marked DONTNEED, a little longer than
+ * the 1 to 2 s for which Mesa keeps a released buffer for its next use, and the
+ * part of memory that the pages of all it leaves come to at most. */
+#define I915_MARKED_TICKS (3u * TICK_HZ)
+#define I915_MARKED_PART  512u
+
+/**
+ * Whether a walk with `flags` leaves `obj`, as one of the objects marked
+ * DONTNEED last: every walk without I915_SHRINK_LAST does, where Linux's
+ * purges all. A program that draws releases a buffer and takes it again for
+ * its next picture. With the buffer purged at each shortage every picture
+ * waited in reclaim for a new one's pages: the compositor's copy of the
+ * whole screen for the remote desktop, 1280 pages, some 40 batches of
+ * reclaim. The pages marked since bound what is left, so that no walk has
+ * to count them.
+ */
+static int walk_leaves(const struct drm_i915_private *i915, const struct drm_i915_gem_object *obj,
+                       uint32_t flags)
+{
+    return !(flags & I915_SHRINK_LAST) && tick_count() - obj->marked_at < I915_MARKED_TICKS &&
+           i915->gem.shrinker.marked_pages - obj->marked_pages <=
+               frame_total_count() / I915_MARKED_PART;
+}
+
 /**
  * Give way in the shrinker's walk between two objects, `*at` the next it
  * would look at, held: the walk is parked there and `*at` put, the GEM lock
@@ -149,7 +173,8 @@ uint32_t i915_gem_shrink_walk(struct drm_i915_private *i915, uint32_t want, uint
          * shrinker tries it (gem/i915_gem_shrinker.c:216-220). */
         if (base->funcs == &i915_gem_object_funcs && dma_resv_trylock(base->resv)) {
             if (purgeable(obj) && (flags & (obj->vmas ? I915_SHRINK_BOUND : I915_SHRINK_UNBOUND)) &&
-                i915_gem_object_unbind_locked(obj, 0) == 0 && !obj->pages_pin_count) {
+                !walk_leaves(i915, obj, flags) && i915_gem_object_unbind_locked(obj, 0) == 0 &&
+                !obj->pages_pin_count) {
                 got += i915_gem_object_truncate(obj);
                 i915->gem.purged++;
                 if (lap) {
@@ -287,6 +312,8 @@ uint32_t i915_gem_pool_last(struct drm_i915_private *i915)
         no_yield = i915->gem.no_yield;
         i915->gem.no_yield = 1; /* freed at once, as in the scan */
         got = i915_gem_pool_trim(i915, I915_POOL_IDLE);
+        got += i915_gem_shrink_flags(i915, ~0u,
+                                     I915_SHRINK_BOUND | I915_SHRINK_UNBOUND | I915_SHRINK_LAST);
         i915->gem.no_yield = no_yield;
         i915_rpm_put(i915);
     }

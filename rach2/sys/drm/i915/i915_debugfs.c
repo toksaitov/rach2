@@ -1382,13 +1382,14 @@ static int32_t drop_caches(struct drm_i915_private *i915, uint64_t val)
         i915_reset_gt(i915, (1u << I915_NUM_ENGINES) - 1u, "drop caches");
     }
     if (val & DROP_BOUND) {
-        (void)i915_gem_shrink_flags(i915, ~0u, I915_SHRINK_BOUND);
+        (void)i915_gem_shrink_flags(i915, ~0u, I915_SHRINK_BOUND | I915_SHRINK_LAST);
     }
     if (val & DROP_UNBOUND) {
-        (void)i915_gem_shrink_flags(i915, ~0u, I915_SHRINK_UNBOUND);
+        (void)i915_gem_shrink_flags(i915, ~0u, I915_SHRINK_UNBOUND | I915_SHRINK_LAST);
     }
     if (val & DROP_SHRINK_ALL) {
-        (void)i915_gem_shrink_flags(i915, ~0u, I915_SHRINK_BOUND | I915_SHRINK_UNBOUND);
+        (void)i915_gem_shrink_flags(i915, ~0u,
+                                    I915_SHRINK_BOUND | I915_SHRINK_UNBOUND | I915_SHRINK_LAST);
     }
     return 0;
 }
