@@ -25,10 +25,10 @@
  * chattr's numbers; BLKGETSIZE, BLKRAGET and HDIO_GETGEO; LOOP_SET_STATUS
  * and LOOP_GET_STATUS with `loop_info`; the bit sets of evdev; AUDIO_WRITE;
  * KVM's dirty log; the interface requests with the 32-byte `ifreq`,
- * SIOCGIFCONF, and the routes of AF_INET and AF_INET6; and the DRM core's
- * VERSION, GET_UNIQUE, GET_CLIENT, GET_STATS, SET_UNIQUE, UPDATE_DRAW,
- * WAIT_VBLANK, ADDFB2 and GETFB2, a driver's request and a request that
- * passes.
+ * SIOCETHTOOL with its 32-bit pointer, SIOCGIFCONF, and the routes of
+ * AF_INET and AF_INET6; and the DRM core's VERSION, GET_UNIQUE, GET_CLIENT,
+ * GET_STATS, SET_UNIQUE, UPDATE_DRAW, WAIT_VBLANK, ADDFB2 and GETFB2, a
+ * driver's request and a request that passes.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -283,7 +283,6 @@ static void test_path(void)
     CHECK("KDFONTOP is ENOTTY", ioctl32(FD_DEV, 0x4B72, 0x1000) == -ENOTTY);
     CHECK("GIO_UNIMAP is ENOTTY", ioctl32(FD_DEV, 0x4B66, 0x1000) == -ENOTTY);
     CHECK("PIO_UNIMAP is ENOTTY", ioctl32(FD_DEV, 0x4B67, 0x1000) == -ENOTTY);
-    CHECK("SIOCETHTOOL is ENOTTY", ioctl32(FD_INET, 0x8946, 0x1000) == -ENOTTY);
     CHECK("SIOCDEVPRIVATE is ENOTTY", ioctl32(FD_INET, 0x89F0, 0x1000) == -ENOTTY);
     CHECK("no native call for a refused request", native_calls == 0);
 
@@ -617,6 +616,16 @@ static void test_net(void)
     memset(U(0x1000), 0, 32);
     CHECK("SIOCGIWNAME goes as an interface request",
           ioctl32(FD_INET, 0x8B01, 0x1000) == 0 && native_in_window && native_cmd == 0x8B01);
+    fresh();
+    memset(U(0x1000), 0, 32);
+    memcpy(U(0x1000), "eth0", 5);
+    memcpy(U(0x1010), "\x00\x20\x00\x80\xAA", 5); /* ifr_data, and what follows it */
+    CHECK("SIOCETHTOOL runs natively",
+          ioctl32(FD_INET, 0x8946, 0x1000) == 0 && native_in_window && native_cmd == 0x8946);
+    CHECK("SIOCETHTOOL's pointer is widened with zeros",
+          memcmp(native_saw, "eth0", 5) == 0 &&
+              memcmp(native_saw + 16, "\x00\x20\x00\x80\0\0\0\0\0", 9) == 0);
+    CHECK("SIOCETHTOOL leaves the caller's ifreq", to_user_copies == 0);
     fresh();
     CHECK("SIOCSIFADDR on AF_INET takes the 32-byte ifreq",
           ioctl32(FD_INET, 0x8916, 0x1000) == 0 && native_in_window);
