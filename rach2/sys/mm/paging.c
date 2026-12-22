@@ -6756,6 +6756,20 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
  * passed over, and the child faults its pages in from the file, as Linux's
  * vma_needs_copy leaves out a region with no anon_vma. A region read
  * through `fill` is copied, since its pages are the process's alone.
+ *
+ * The walk gives way after each leaf table (`sched_give_way`), as Linux's
+ * copy_pte_range calls cond_resched, so that a thread that wakes waits for
+ * one table's copy and not for the whole. The regions' lock, held to write,
+ * keeps the parent's regions, tables and entries as they are meanwhile:
+ * a fault, a change of the regions, a second fork and swapoff wait for it,
+ * as does a walk that takes a device's or a truncated file's pages back
+ * (`zap_lock`), which then starts again and finds the child; reclaim and
+ * khugepaged pass over a space whose lock is held, but for the accessed
+ * bits, which a scan may clear. Reclaim finds the child's entries through
+ * the reverse map and leaves them, since no region of the child holds them
+ * yet. A translation of a page made read-only may serve stores until the
+ * flush, as the paragraph above says; no other space has such a page but
+ * the child's, which does not run.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 {
@@ -6793,6 +6807,9 @@ int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 
                 for (; table && va < next && rc == 0; va += PAGE_SIZE) {
                     rc = fork_copy_page(&b, child_dir, &table[MMU_INDEX(va)], va, region);
+                }
+                if (table) {
+                    sched_give_way();
                 }
             }
 #if MMU_HUGE
