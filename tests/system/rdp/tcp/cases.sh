@@ -103,7 +103,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-for prog in rdpd rdp-cred rdp-connection rdp-udp rdp-session rdp-probe rdp-relay ntlm-case; do
+for prog in rdpd rdp-cred rdp-connection rdp-udp rdp-session rdp-probe rdp-relay ntlm-case gfx-case; do
     if [ ! -x "$BIN/$prog" ]; then
         echo "rdp-tcp: $BIN/$prog is missing; run make -C rdp" >&2
         exit 1
@@ -737,6 +737,14 @@ case_ntlm_clients() {
         why "$(sed -n 's/^ntlm-case: fail: //p' "$C/ntlm.log" | head -n 1); see ntlm.log"
 }
 
+# encoder_return: the frames of a connection whose encoder fails, once and for
+# good, by the server's own gfx.c with encoders that fail as they are told. It
+# needs no rdpd.
+case_encoder_return() {
+    "$BIN/gfx-case" >"$C/gfx.log" 2>"$C/gfx.err" ||
+        why "$(sed -n 's/^gfx-case: fail: //p' "$C/gfx.log" | head -n 1); see gfx.log"
+}
+
 case_screen_permission() {
     serve || return 1
     ! probe denied.log /shell:screen -e "frame" || why "the client got the machine's screen without the permission" || return 1
@@ -1012,7 +1020,7 @@ case_account_nologin() {
     kept_out "the account's shell refuses logins"
 }
 
-ALL="login keyboard_pointer unicode layouts clipboard clipboard_ways sound microphone resize codecs widths backlog \
+ALL="login keyboard_pointer unicode layouts clipboard clipboard_ways sound microphone resize codecs encoder_return widths backlog \
 slow_link skipped_frames round_trip_spikes suspended_acks reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
 certificate_trusted ntlm_clients screen_permission udp_transports udp_declined udp_refused udp_lost_before \

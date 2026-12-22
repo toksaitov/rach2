@@ -27,6 +27,7 @@ static const char *const cases[] = {
     "microphone",
     "resize",
     "codecs",
+    "encoder_return",
     "widths",
     "backlog",
     "slow_link",
