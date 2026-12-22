@@ -1451,6 +1451,79 @@ static void test_dumb_map(void)
     drm_gem_object_put(obj);
 }
 
+/** A driver's mmap node maps the same pages as the object's own offset. */
+static int32_t map_offset_node(struct drm_mmap_node *node, vma_t *vma)
+{
+    return node->obj->funcs->mmap(node->obj, vma);
+}
+
+/** Fill Linux 6.12's mmap space with sparse objects, map its last pages by
+ * both kinds of offset and check that the next allocation is refused. */
+static void test_mmap_space(void)
+{
+    uint64_t base = ELF_CLASS == 2 ? 0x100000000ull : 0x10000000ull;
+    uint64_t size = ELF_CLASS == 2 ? 0xfffff00000ull : 0xffff0000ull;
+    struct drm_gem_shmem_object *large, *small;
+    struct drm_mode_map_dumb md;
+    struct drm_mmap_node node, extra;
+    struct drm_file *file;
+    fd_entry_t e;
+    vma_t vma;
+    uint64_t offsets[2];
+    int i;
+
+    open_node("dri/card0", &user_a, 0, &e);
+    file = (struct drm_file *)e.priv;
+    large = drm_gem_shmem_create(&fake_dev, size - 4 * PAGE_SIZE, 0);
+    small = drm_gem_shmem_create(&fake_dev, 2 * PAGE_SIZE, 0);
+    CHECK("sparse objects created", large && small);
+    if (large && small) {
+        CHECK("large offset reservation starts at Linux's base",
+              drm_gem_create_mmap_offset(&large->base) == 0 && large->base.mmap_offset == base);
+        k_memset(&md, 0, sizeof(md));
+        CHECK("small object's handle", drm_gem_handle_create(file, &small->base, &md.handle) == 0);
+        CHECK("MAP_DUMB copies the high byte offset whole",
+              ioc(&e, &user_a, DRM_IOCTL_MODE_MAP_DUMB, &md) == 0 &&
+                  md.offset == base + size - 4 * PAGE_SIZE);
+        k_memset(&node, 0, sizeof(node));
+        node.obj = &small->base;
+        node.mmap = map_offset_node;
+        CHECK("driver node occupies the last two pages",
+              drm_mmap_node_add(&node) == 0 && node.offset == base + size - 2 * PAGE_SIZE);
+        extra = node;
+        extra.offset = 0;
+        extra.next = NULL;
+        CHECK("the offset space is full", drm_mmap_node_add(&extra) == -ENOSPC);
+        drm_mmap_node_remove(&extra);
+
+        offsets[0] = md.offset;
+        offsets[1] = node.offset;
+        for (i = 0; i < 2; i++) {
+            k_memset(&vma, 0, sizeof(vma));
+            vma.end = PAGE_SIZE;
+            vma.type = VM_SHARED;
+            vma.prot = VM_PROT_READ;
+            vma.pgoff = (uint32_t)(offsets[i] >> PAGE_SHIFT) + 1;
+            CHECK("mmap above 4 GiB reaches the object's second page",
+                  offsets[i] > 0x100000000ull && e.ops->mmap(&e, &vma) == 0 && vma.pgoff == 1 &&
+                      vma.file && ((struct region *)vma.file)->obj == &small->base);
+            if (vma.file) {
+                region_unmap(&vma);
+            }
+        }
+        drm_mmap_node_remove(&node);
+    }
+    close_node(&e);
+    if (small) {
+        drm_gem_object_put(&small->base);
+    }
+    if (large) {
+        drm_gem_object_put(&large->base);
+    }
+    CHECK("offset space freed",
+          !fake_dev.mmap_objects && !fake_dev.mmap_nodes && !fake_dev.objects);
+}
+
 /** A second buffer, flink names, GEM_OPEN, GEM_CLOSE and the lowest free
  * handle and offset. */
 static void test_dumb_names(void)
@@ -1983,6 +2056,15 @@ int main(int argc, char **argv)
     user_a.sigacts = tg_a.action;
     child_proc.sigacts = tg_child.action;
     test_register();
+    if (argc == 2 && strcmp(argv[1], "mmap-space") == 0) {
+        test_mmap_space();
+        if (fails) {
+            printf("drm-core-test: mmap-space: %d failed\n", fails);
+            return 1;
+        }
+        printf("drm-core-test: mmap-space: ok\n");
+        return 0;
+    }
     test_inherited();
     if (argc == 2 && strcmp(argv[1], "inherited") == 0) {
         if (fails) {
@@ -2001,6 +2083,7 @@ int main(int argc, char **argv)
     test_dumb_map();
     test_dumb_names();
     test_dumb_free();
+    test_mmap_space();
     test_handle_table();
     test_handle_open();
     test_object_refs();

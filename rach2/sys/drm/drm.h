@@ -570,15 +570,15 @@ struct drm_gem_object {
     struct drm_gem_object *mmap_next; /* those with an offset, by offset, under `object_lock` */
 };
 
-/* The mmap space of a device's buffer objects, Linux's on each ABI: from
- * 4 GiB for 256 times that on x86-64, and from 16 MiB for 16 times that on
- * i686, in pages. */
-#define DRM_FILE_PAGE_OFFSET_START                                        \
-    (sizeof(uintptr_t) == 8 ? (uint32_t)((0xFFFFFFFFu >> PAGE_SHIFT) + 1) \
-                            : (uint32_t)((0xFFFFFFu >> PAGE_SHIFT) + 1))
-#define DRM_FILE_PAGE_OFFSET_SIZE                                           \
-    (sizeof(uintptr_t) == 8 ? (uint32_t)((0xFFFFFFFFu >> PAGE_SHIFT) * 256) \
-                            : (uint32_t)((0xFFFFFFu >> PAGE_SHIFT) * 16))
+/* Linux 6.12's mmap space of a device's buffer objects, in pages. The
+ * kernel's ABI selects the range, including in host tests. */
+#if ELF_CLASS == 2
+#define DRM_FILE_PAGE_OFFSET_START ((0xFFFFFFFFu >> PAGE_SHIFT) + 1)
+#define DRM_FILE_PAGE_OFFSET_SIZE  ((0xFFFFFFFFu >> PAGE_SHIFT) * 256)
+#else
+#define DRM_FILE_PAGE_OFFSET_START ((0xFFFFFFFu >> PAGE_SHIFT) + 1)
+#define DRM_FILE_PAGE_OFFSET_SIZE  ((0xFFFFFFFu >> PAGE_SHIFT) * 16)
+#endif
 
 /** Make `obj` an object of `size` bytes, a whole number of pages, of `dev`
  * with the hooks `funcs`: one reference, the caller's, a reference on the
