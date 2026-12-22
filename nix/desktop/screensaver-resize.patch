@@ -1,0 +1,198 @@
+--- a/src/gs-session-lock-manager.c
++++ b/src/gs-session-lock-manager.c
+@@ -48,6 +48,16 @@
+     gboolean locked;
+ };
+ 
++/* A window's lock surface and its last configure event. */
++typedef struct _LockSurface {
++    struct ext_session_lock_surface_v1 *wl_lock_surface;
++    GSWindow *window;
++    uint32_t serial;
++    gint width, height;
++    gboolean configured; /* an event was acknowledged */
++    gboolean pending; /* the last one was not yet */
++} LockSurface;
++
+ static const struct wl_registry_listener registry_listener = {
+     .global = registry_global,
+     .global_remove = registry_global_remove,
+@@ -76,6 +86,13 @@
+ }
+ 
+ static void
++lock_surface_free (gpointer data) {
++    LockSurface *surface = data;
++    ext_session_lock_surface_v1_destroy (surface->wl_lock_surface);
++    g_free (surface);
++}
++
++static void
+ gs_session_lock_manager_init (GSSessionLockManager *manager) {
+     struct wl_display *wl_display = gdk_wayland_display_get_wl_display (gdk_display_get_default ());
+ 
+@@ -83,7 +100,7 @@
+     wl_registry_add_listener (manager->wl_registry, &registry_listener, manager);
+     wl_display_roundtrip (wl_display);
+     if (manager->wl_manager != NULL) {
+-        manager->lock_surfaces = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, (GDestroyNotify) ext_session_lock_surface_v1_destroy);
++        manager->lock_surfaces = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, lock_surface_free);
+     } else {
+         g_warning ("ext-session-lock-v1 protocol unsupported: xfce4-screensaver will not be able to activate or lock the session");
+     }
+@@ -141,15 +158,52 @@
+ }
+ 
+ static void
++ack_configure (LockSurface *surface) {
++    ext_session_lock_surface_v1_ack_configure (surface->wl_lock_surface, surface->serial);
++    surface->configured = TRUE;
++    surface->pending = FALSE;
++}
++
++static void
+ surface_configure (void *data,
+                    struct ext_session_lock_surface_v1 *surface,
+                    uint32_t serial,
+                    uint32_t width,
+                    uint32_t height) {
++    LockSurface *lock_surface = data;
++
+     gs_debug ("Configuring lock surface for monitor %s: width %d, height %d",
+-              gdk_monitor_get_model (gs_window_get_monitor (data)), width, height);
+-    gdk_window_move_resize (gtk_widget_get_window (data), 0, 0, width, height);
+-    ext_session_lock_surface_v1_ack_configure (surface, serial);
++              gdk_monitor_get_model (gs_window_get_monitor (lock_surface->window)), width, height);
++    lock_surface->serial = serial;
++    lock_surface->width = width;
++    lock_surface->height = height;
++    lock_surface->pending = TRUE;
++    gs_window_set_lock_size (lock_surface->window, width, height);
++    if (!lock_surface->configured) {
++        /* nothing may be committed before the first acknowledgement */
++        ack_configure (lock_surface);
++    } else {
++        gtk_widget_queue_draw (GTK_WIDGET (lock_surface->window));
++    }
++}
++
++/* Every commit after an acknowledgement must have the size it acknowledges,
++ * and the surface is committed between frames too, for the embedded dialog.
++ * So a new size is acknowledged while the first frame of that size is drawn,
++ * which GDK commits as soon as it is done. */
++static gboolean
++window_drawn (GtkWidget *window,
++              cairo_t *cr,
++              GSSessionLockManager *manager) {
++    LockSurface *surface = g_hash_table_lookup (manager->lock_surfaces, window);
++    GdkWindow *gdk_window = gtk_widget_get_window (window);
++
++    if (surface != NULL && surface->pending
++        && gdk_window_get_width (gdk_window) == surface->width
++        && gdk_window_get_height (gdk_window) == surface->height) {
++        ack_configure (surface);
++    }
++    return FALSE;
+ }
+ 
+ 
+@@ -200,13 +254,14 @@
+     struct wl_display *wl_display = gdk_wayland_display_get_wl_display (gdk_display_get_default ());
+     struct wl_surface *wl_surface = gdk_wayland_window_get_wl_surface (gtk_widget_get_window (window));
+     struct wl_output *wl_output = gdk_wayland_monitor_get_wl_output (gs_window_get_monitor (GS_WINDOW (window)));
+-    struct ext_session_lock_surface_v1 *wl_lock_surface;
++    LockSurface *surface = g_new0 (LockSurface, 1);
+ 
+     gs_debug ("Creating lock surface for monitor %s", gdk_monitor_get_model (gs_window_get_monitor (GS_WINDOW (window))));
+     gdk_wayland_window_set_use_custom_surface (gtk_widget_get_window (window));
+-    wl_lock_surface = ext_session_lock_v1_get_lock_surface (manager->wl_lock, wl_surface, wl_output);
+-    ext_session_lock_surface_v1_add_listener (wl_lock_surface, &surface_listener, window);
+-    g_hash_table_insert (manager->lock_surfaces, window, wl_lock_surface);
++    surface->window = GS_WINDOW (window);
++    surface->wl_lock_surface = ext_session_lock_v1_get_lock_surface (manager->wl_lock, wl_surface, wl_output);
++    ext_session_lock_surface_v1_add_listener (surface->wl_lock_surface, &surface_listener, surface);
++    g_hash_table_insert (manager->lock_surfaces, window, surface);
+     wl_display_roundtrip (wl_display);
+ }
+ 
+@@ -223,6 +278,7 @@
+     model = gdk_monitor_get_model (gs_window_get_monitor (window));
+     gs_debug ("Adding window for monitor %s", model);
+     g_signal_connect (window, "realize", G_CALLBACK (window_realized), manager);
++    g_signal_connect_after (window, "draw", G_CALLBACK (window_drawn), manager);
+     g_object_set_data_full (G_OBJECT (window), "monitor-model", g_strdup (model), g_free);
+ }
+ 
+--- a/src/gs-window.c
++++ b/src/gs-window.c
+@@ -73,6 +73,8 @@
+     GdkMonitor *monitor;
+ 
+     GdkRectangle geometry;
++    /* the size the compositor gave the lock surface, 0 without one */
++    gint lock_width, lock_height;
+     guint obscured : 1;
+     guint dialog_up : 1;
+ 
+@@ -321,6 +323,10 @@
+     window->priv->geometry.y = geometry.y;
+     window->priv->geometry.width = geometry.width;
+     window->priv->geometry.height = geometry.height;
++    if (window->priv->lock_width > 0) {
++        window->priv->geometry.width = window->priv->lock_width;
++        window->priv->geometry.height = window->priv->lock_height;
++    }
+ }
+ 
+ static void
+@@ -1549,6 +1555,21 @@
+     window_set_dialog_up (window, TRUE);
+ }
+ 
++/* Take the size the compositor gave the window's lock surface, whatever the
++ * monitor's, which changes at another time. The resize drops the size request
++ * GTK keeps, which would hold the window at the old size for a frame. */
++void
++gs_window_set_lock_size (GSWindow *window,
++                         gint width,
++                         gint height) {
++    g_return_if_fail (GS_IS_WINDOW (window));
++
++    window->priv->lock_width = width;
++    window->priv->lock_height = height;
++    gdk_window_move_resize (gtk_widget_get_window (GTK_WIDGET (window)), 0, 0, width, height);
++    gtk_widget_queue_resize (GTK_WIDGET (window));
++}
++
+ void
+ gs_window_set_lock_active (GSWindow *window,
+                            gboolean active) {
+@@ -2031,7 +2052,13 @@
+ 
+     gtk_window_set_keep_above (GTK_WINDOW (window), TRUE);
+ 
+-    gtk_window_fullscreen (GTK_WINDOW (window));
++#ifdef ENABLE_WAYLAND
++    /* a lock surface has no such state, and GDK resizes no fullscreen window */
++    if (!GDK_IS_WAYLAND_DISPLAY (gdk_display_get_default ()))
++#endif
++    {
++        gtk_window_fullscreen (GTK_WINDOW (window));
++    }
+ 
+     gtk_widget_set_events (GTK_WIDGET (window),
+                            gtk_widget_get_events (GTK_WIDGET (window))
+--- a/src/gs-window.h
++++ b/src/gs-window.h
+@@ -72,6 +72,11 @@
+ gs_window_get_monitor (GSWindow *window);
+ 
+ void
++gs_window_set_lock_size (GSWindow *window,
++                         gint width,
++                         gint height);
++
++void
+ gs_window_set_lock_active (GSWindow *window,
+                            gboolean active);
+ void

@@ -54,4 +54,11 @@ pkgs.xfce4-screensaver.overrideAttrs (old: {
     pkgs.wayland-scanner.dev
   ];
   mesonFlags = (old.mesonFlags or [ ]) ++ [ "-Dwayland=enabled" ];
+  patches = (old.patches or [ ]) ++ [
+    # The lock's window was fullscreen, which GDK does not resize, so that the
+    # saver drew the old size after it had acknowledged a new one and ended
+    # with a protocol error, as when a client of another size takes a locked
+    # remote desktop, which then stayed locked and black.
+    ./screensaver-resize.patch
+  ];
 })
