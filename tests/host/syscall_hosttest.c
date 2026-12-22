@@ -731,6 +731,12 @@ uint16_t udp_bind_ephemeral(struct socket *s)
     return 0;
 }
 
+/** Publish a socket's answer to a poll: a no-op, since no row polls one. */
+void socket_publish(struct socket *s)
+{
+    (void)s;
+}
+
 /** No datagram socket here holds a pending error. */
 int socket_dgram_error(struct socket *s)
 {

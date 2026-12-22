@@ -112,6 +112,7 @@ struct socket *socket_alloc(int type)
     sock->inode = socket_next_inode();
     sock->next = sockets;
     sockets = sock;
+    socket_publish(sock);
     net_unlock(flags);
     return sock;
 }
@@ -496,6 +497,7 @@ void socket_tcp_forget_queue(struct socket *listen_sock)
         tcp_forget_queued(conn);
         socket_unref(conn);
     }
+    socket_publish(listen_sock);
     net_unlock(flags);
 }
 
@@ -587,6 +589,7 @@ int socket_dgram_error(struct socket *sock)
     int err = sock->so_error;
 
     sock->so_error = 0;
+    socket_publish(sock);
     net_unlock(flags);
     return -err;
 }
@@ -855,6 +858,8 @@ void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
     listen_sock->accept_queue[listen_sock->accept_tail] = conn_sock;
     listen_sock->accept_tail = next_tail;
 
+    socket_publish(conn_sock);
+    socket_publish(listen_sock);
     wq_wake_all(&listen_sock->waiters);
 }
 
@@ -863,6 +868,7 @@ void socket_tcp_connected(struct socket *sock)
     if (!sock)
         return;
 
+    socket_publish(sock);
     wq_wake_all(&sock->waiters);
 }
 
@@ -871,6 +877,7 @@ void socket_tcp_writable(struct socket *sock)
     if (!sock)
         return;
 
+    socket_publish(sock);
     wq_wake(&sock->waiters, WQ_ROOM);
 }
 
@@ -919,8 +926,8 @@ static int tcp_unconnected_error(struct socket *sock)
 }
 
 /**
- * The reason a connection ended, as a negative errno, or `fallback` when
- * none was recorded.
+ * The reason the connection `tcb` ended, as a negative errno, or `fallback`
+ * when none was recorded or `tcb` is NULL.
  *
  * Whatever ended the connection put the reason in the block's `so_error`,
  * and a reader or a writer of a connection that is gone is given it; a bare
@@ -931,9 +938,12 @@ static int tcp_unconnected_error(struct socket *sock)
 static int tcp_dead_error(struct tcb *tcb, int fallback)
 {
     if (tcb && tcb->so_error != 0) {
+        uint32_t flags = net_lock();
         int err = (int)tcb->so_error;
 
         tcb->so_error = 0;
+        socket_publish(tcb->sock);
+        net_unlock(flags);
         return -err;
     }
     return fallback;
@@ -1158,6 +1168,7 @@ uint16_t socket_tcp_deliver(struct socket *sock, const uint8_t *data, uint16_t l
 
     if (copy_len > 0) {
         recv_seg_add(tcb);
+        socket_publish(sock);
         wq_wake(&sock->waiters, WQ_DATA);
     }
     return (uint16_t)copy_len;
@@ -1192,7 +1203,20 @@ void socket_tcp_release(struct socket *sock, uint32_t n)
         return;
     sock->tcb->recv_tail += n;
     recv_seg_add(sock->tcb);
+    socket_publish(sock);
     wq_wake(&sock->waiters, WQ_DATA);
+}
+
+/** Take `n` read bytes off the receive ring of `sock`, whose connection is
+ * `tcb`, and tell the peer of the room (`tcp_window_update`). */
+static void recv_ring_drop(struct socket *sock, struct tcb *tcb, uint32_t n)
+{
+    uint32_t flags = net_lock();
+
+    tcb->recv_head += n;
+    socket_publish(sock);
+    net_unlock(flags);
+    tcp_window_update(sock);
 }
 
 /** A read of an empty stream shut for receiving is the end of input at
@@ -1247,8 +1271,7 @@ int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek, uint64
 
     recv_ring_get(buf, tcb, tcb->recv_head, copy_len);
     if (!peek) {
-        tcb->recv_head += copy_len;
-        tcp_window_update(sock);
+        recv_ring_drop(sock, tcb, copy_len);
     }
     return (int)copy_len;
 }
@@ -1294,8 +1317,7 @@ int socket_tcp_try_recv(struct socket *sock, uint8_t *buf, int len, int peek)
         copy_len = (uint32_t)len;
     recv_ring_get(buf, tcb, tcb->recv_head, copy_len);
     if (!peek) {
-        tcb->recv_head += copy_len;
-        tcp_window_update(sock);
+        recv_ring_drop(sock, tcb, copy_len);
     }
     return (int)copy_len;
 }
@@ -1405,6 +1427,7 @@ void socket_tcp_fin(struct socket *sock)
     if (!sock)
         return;
 
+    socket_publish(sock);
     wq_wake_all(&sock->waiters);
 }
 
@@ -1433,13 +1456,9 @@ static short socket_dgram_poll(struct socket *sock, short events)
 }
 
 /**
- * The query descriptor, a raw socket with no protocol, has only ioctls: it
- * answers POLLERR at once, so a poller does not wait on it forever. A raw,
- * packet or netlink socket polls like a datagram socket, on its own queue,
- * which is what a DHCP client and `ping` poll before they read, and a
- * datagram socket can always send. A datagram socket shut for receiving
- * adds POLLIN and POLLRDHUP, and shut both ways POLLHUP, as Linux's
- * datagram_poll (net/core/datagram.c:913-916 in 6.12.115).
+ * What the stream `sock` answers a poll now, for its `ready`: every event it
+ * is ready for among POLLIN, POLLRDHUP, POLLOUT, POLLHUP and POLLERR, and
+ * SOCK_READY_EMPTY. The caller holds the big lock and `net_lock`.
  *
  * A listener is ready for input when a connection waits to be accepted. A
  * stream with no block, never connected or disconnected by a shutdown in
@@ -1457,11 +1476,113 @@ static short socket_dgram_poll(struct socket *sock, short events)
  * poll-then-send loop blocks instead of spinning on a full ring. A
  * recorded error adds POLLERR and POLLOUT, so a non-blocking connect
  * polled for POLLOUT wakes and reads SO_ERROR.
+ *
+ * SOCK_READY_EMPTY is set where `socket_tcp_try_recv` finds nothing and
+ * answers SOCK_EAGAIN: no byte queued, the receiving half open and no error.
+ */
+static uint32_t stream_ready(const struct socket *sock)
+{
+    const struct tcb *tcb = sock->tcb;
+    int shut = sock->shutdown;
+    uint32_t ready = 0;
+
+    if (sock->listening) {
+        return sock->accept_head != sock->accept_tail ? POLLIN : 0;
+    }
+    if (!tcb) {
+        ready = POLLHUP | POLLOUT;
+        if (shut & SOCK_RCV_SHUTDOWN) {
+            ready |= POLLIN | POLLRDHUP;
+        }
+        if (sock->so_error != 0) {
+            ready |= POLLERR;
+        }
+        return ready;
+    }
+    if (tcb->fin_received) {
+        shut |= SOCK_RCV_SHUTDOWN;
+    }
+    if (tcb->state == TCP_CLOSED) {
+        shut = SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN;
+    }
+    if (shut == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN)) {
+        ready |= POLLHUP;
+    }
+    if (shut & SOCK_RCV_SHUTDOWN) {
+        ready |= POLLIN | POLLRDHUP;
+    }
+    if (tcb->recv_tail != tcb->recv_head) {
+        ready |= POLLIN;
+    } else if (!(shut & SOCK_RCV_SHUTDOWN) && tcb->so_error == 0 && tcb->state != TCP_LISTEN) {
+        ready |= SOCK_READY_EMPTY;
+    }
+    if (shut & SOCK_SEND_SHUTDOWN) {
+        if (tcb->state != TCP_SYN_SENT && tcb->state != TCP_SYN_RCVD) {
+            ready |= POLLOUT;
+        }
+    } else if ((tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT) &&
+               tcp_send_room(tcb) > 0) {
+        ready |= POLLOUT;
+    }
+    if (tcb->so_error != 0) {
+        ready |= POLLERR | POLLOUT;
+    }
+    return ready;
+}
+
+/**
+ * The state is read and the answer stored in one `net_lock` bracket, so that
+ * the receive path cannot publish a newer answer between the two, which the
+ * store would then replace with the older. One store of an aligned word
+ * needs no lock against its readers.
+ *
+ * No wake is lost. The wake that follows takes the queue's lock, a locked
+ * instruction, after this store, and a poller loads the word after it has
+ * put its record on the queue and made a full barrier (`wq_poll_add`,
+ * `wq_entry_add`). So either the poller reads the new word, or the wake
+ * finds its record, as sock_poll_wait's barrier pairs with
+ * skwq_has_sleeper's in Linux (include/net/sock.h).
+ */
+void socket_publish(struct socket *sock)
+{
+    uint32_t flags;
+
+    if (!sock || sock->type != SOCK_STREAM) {
+        return;
+    }
+    bkl_assert_held();
+    flags = net_lock();
+    sock->ready = stream_ready(sock);
+    net_unlock(flags);
+}
+
+#ifdef RACH2_LOCKDEP
+void socket_ready_check(void)
+{
+    const struct socket *s;
+
+    for (s = sockets; s; s = s->next) {
+        if (s->type == SOCK_STREAM && s->ready != stream_ready(s)) {
+            klog(KLOG_ERR, "socket", "ready: %x published, %x due, state %d", (unsigned)s->ready,
+                 (unsigned)stream_ready(s), s->tcb ? (int)s->tcb->state : -1);
+            k_panic("socket: a change of a stream was not published");
+        }
+    }
+}
+#endif
+
+/**
+ * A stream answers from the word its last change stored (`socket_publish`).
+ * The query descriptor, a raw socket with no protocol, has only ioctls: it
+ * answers POLLERR at once, so a poller does not wait on it forever. A raw,
+ * packet or netlink socket polls like a datagram socket, on its own queue,
+ * which is what a DHCP client and `ping` poll before they read, and a
+ * datagram socket can always send. A datagram socket shut for receiving
+ * adds POLLIN and POLLRDHUP, and shut both ways POLLHUP, as Linux's
+ * datagram_poll (net/core/datagram.c:913-916 in 6.12.115).
  */
 short socket_poll(struct socket *sock, short events, struct wait_queue **wq)
 {
-    short revents = 0;
-
     if (!sock) {
         return POLLNVAL;
     }
@@ -1469,63 +1590,13 @@ short socket_poll(struct socket *sock, short events, struct wait_queue **wq)
         *wq = &sock->waiters;
     }
 
+    if (sock->type == SOCK_STREAM) {
+        return (short)(sock->ready & (uint32_t)((uint16_t)events | POLLERR | POLLHUP));
+    }
     if (sock->type == SOCK_RAW && sock->protocol == 0) {
         return (short)POLLERR;
     }
-
-    if (sock->type == SOCK_DGRAM || sock->type == SOCK_RAW) {
-        return socket_dgram_poll(sock, events);
-    }
-
-    if (sock->listening) {
-        if (sock->accept_head != sock->accept_tail) {
-            revents |= (short)(events & POLLIN);
-        }
-        return revents;
-    }
-    if (!sock->tcb) {
-        revents = (short)(POLLHUP | (events & POLLOUT));
-        if (sock->shutdown & SOCK_RCV_SHUTDOWN) {
-            revents |= (short)(events & (POLLIN | POLLRDHUP));
-        }
-        if (sock->so_error != 0) {
-            revents |= POLLERR;
-        }
-        return revents;
-    }
-    {
-        struct tcb *tcb = sock->tcb;
-        int shut = sock->shutdown;
-
-        if (tcb->fin_received) {
-            shut |= SOCK_RCV_SHUTDOWN;
-        }
-        if (tcb->state == TCP_CLOSED) {
-            shut = SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN;
-        }
-        if (shut == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN)) {
-            revents |= POLLHUP;
-        }
-        if (shut & SOCK_RCV_SHUTDOWN) {
-            revents |= (short)(events & (POLLIN | POLLRDHUP));
-        }
-        if ((tcb->recv_tail - tcb->recv_head) != 0) {
-            revents |= (short)(events & POLLIN);
-        }
-        if (shut & SOCK_SEND_SHUTDOWN) {
-            if (tcb->state != TCP_SYN_SENT && tcb->state != TCP_SYN_RCVD) {
-                revents |= (short)(events & POLLOUT);
-            }
-        } else if ((tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT) &&
-                   tcp_send_room(tcb) > 0) {
-            revents |= (short)(events & POLLOUT);
-        }
-        if (tcb->so_error != 0) {
-            revents |= POLLERR;
-            revents |= (short)(events & POLLOUT);
-        }
-    }
-    return revents;
+    return socket_dgram_poll(sock, events);
 }
 
 /** Match a canonical destination against a socket's bound address. */

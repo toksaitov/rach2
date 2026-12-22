@@ -30,6 +30,11 @@
  * datagram_poll; and a closing listener resets each queued connection
  * before releasing it, as inet_csk_listen_stop. The protocol layers are
  * substitutes.
+ *
+ * The word a poll reads, `ready`, is checked through a stream's life, and at
+ * every wake: a stream's word must already say what its state answers when
+ * the wake is made, or a poller on another processor could look, find
+ * nothing and sleep.
  */
 #include "network/socket/socket.c"
 #include "ns_first.h"
@@ -134,6 +139,8 @@ struct ip_tx_context *ip_tx_here(void)
 
 static wait_queue_t *woken;  /* the queue wq_wake last named; NULL before */
 static uint32_t woken_kinds; /* the WQ_ kinds of every wake, or-ed together */
+static int wakes;            /* the wakes of streams looked at */
+static int late;             /* those made before the change was published */
 static int failures;
 
 #define CHECK(condition, detail)                                  \
@@ -144,12 +151,20 @@ static int failures;
         }                                                         \
     } while (0)
 
-/** Record the queue a wake names and the kinds of change; no process waits
- * in this model. */
+/** Record the queue a wake names and the kinds of change, and whether the
+ * stream it belongs to had published the change; no process waits in this
+ * model. */
 void wq_wake(wait_queue_t *wq, uint32_t kinds)
 {
+    const struct socket *sock =
+        (const struct socket *)(const void *)((const char *)wq - offsetof(struct socket, waiters));
+
     woken = wq;
     woken_kinds |= kinds;
+    if (sock->type == SOCK_STREAM) {
+        wakes++;
+        late += sock->ready != stream_ready(sock);
+    }
 }
 
 /** Record a wake of `wq` for every kind of change. */
@@ -459,6 +474,7 @@ static void shutdown_rows(void)
 
     k_memset(&tcp, 0, sizeof(tcp));
     tcp.type = SOCK_STREAM;
+    socket_publish(&tcp);
     CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == -ENOTCONN &&
               socket_tcp_recv(&tcp, buf, sizeof(buf), 0, 0) == -ENOTCONN,
           "a read of a stream that never connected is ENOTCONN");
@@ -467,6 +483,8 @@ static void shutdown_rows(void)
           "and it polls POLLHUP and POLLOUT");
     tcp.shutdown = SOCK_RCV_SHUTDOWN;
     tcp.so_error = ECONNRESET;
+    socket_publish(&tcp);
+    CHECK((socket_poll(&tcp, 0, NULL) & POLLERR) != 0, "a recorded error polls POLLERR");
     CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == -ECONNRESET,
           "shut for receiving, it reads a recorded error first");
     CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == 0 &&
@@ -506,6 +524,79 @@ static void shutdown_rows(void)
     socket_tcp_accept(listener, conn);
     socket_unref(listener);
     CHECK(forgotten == conn, "a listener's close resets the connection nobody accepted");
+}
+
+/** Whether `sock` polls exactly `events` with every event asked for, and
+ * its word says that a receive would find nothing just when `empty`. */
+static int answers(struct socket *sock, int events, int empty)
+{
+    return socket_poll(sock, (short)(POLLIN | POLLOUT | POLLRDHUP), NULL) == (short)events &&
+           ((sock->ready & SOCK_READY_EMPTY) != 0) == empty;
+}
+
+/** The word of a stream from its opening to a reset, and a listener's. */
+static void ready_rows(void)
+{
+    static struct tcb block;
+    static uint8_t ring[TCP_RECV_RING_SMALL];
+    static const uint8_t bytes[4] = {1, 2, 3, 4};
+    static uint8_t buf[8];
+    struct socket *sock = socket_alloc(SOCK_STREAM), *conn = socket_alloc(SOCK_STREAM);
+
+    CHECK(sock && conn, "two streams can be made");
+    if (!sock || !conn) {
+        return;
+    }
+    wakes = late = 0;
+    CHECK(answers(sock, POLLHUP | POLLOUT, 0), "a new stream polls POLLHUP and POLLOUT");
+
+    block.recv_buf = ring;
+    block.recv_size = sizeof(ring);
+    block.state = TCP_SYN_SENT;
+    block.sock = sock;
+    sock->tcb = &block;
+    socket_publish(sock);
+    CHECK(answers(sock, 0, 1), "one in its handshake polls nothing and has nothing to read");
+    block.state = TCP_ESTABLISHED;
+    socket_tcp_connected(sock);
+    CHECK(answers(sock, POLLOUT, 1), "a connection polls POLLOUT and has nothing to read");
+    block.send_tail = block.send_ack + TCP_RING_SIZE;
+    socket_publish(sock);
+    CHECK(answers(sock, 0, 1), "a full send ring polls nothing");
+    block.send_ack = block.send_tail;
+    socket_tcp_writable(sock);
+    CHECK(answers(sock, POLLOUT, 1), "an acknowledgement makes it POLLOUT again");
+
+    CHECK(socket_tcp_deliver(sock, bytes, sizeof(bytes)) == sizeof(bytes) &&
+              answers(sock, POLLIN | POLLOUT, 0),
+          "data polls POLLIN");
+    CHECK(socket_tcp_try_recv(sock, buf, 2, 0) == 2 && answers(sock, POLLIN | POLLOUT, 0),
+          "a read of a part leaves POLLIN");
+    CHECK(socket_tcp_try_recv(sock, buf, sizeof(buf), 0) == 2 && answers(sock, POLLOUT, 1),
+          "a read of the rest takes POLLIN back");
+    CHECK(socket_tcp_try_recv(sock, buf, sizeof(buf), 0) == SOCK_EAGAIN,
+          "where a receive finds nothing, as the word says");
+    CHECK(socket_poll(sock, POLLIN, NULL) == 0, "and a poll for input alone answers nothing");
+
+    block.so_error = ECONNRESET;
+    block.state = TCP_CLOSED;
+    socket_tcp_fin(sock);
+    CHECK(answers(sock, POLLIN | POLLRDHUP | POLLOUT | POLLHUP | POLLERR, 0),
+          "a reset polls every event");
+    CHECK(socket_tcp_try_recv(sock, buf, sizeof(buf), 0) == -ECONNRESET &&
+              answers(sock, POLLIN | POLLRDHUP | POLLOUT | POLLHUP, 0),
+          "and the read that takes its error takes POLLERR back");
+
+    sock->tcb = NULL;
+    sock->listening = 1;
+    socket_publish(sock);
+    CHECK(answers(sock, 0, 0), "a listener with no connection polls nothing");
+    socket_tcp_accept(sock, conn);
+    CHECK(answers(sock, POLLIN, 0), "and POLLIN with one");
+    socket_tcp_forget_queue(sock);
+    CHECK(answers(sock, 0, 0), "and nothing once the queue is empty");
+    CHECK(wakes == 5 && late == 0, "every wake came after its change was published");
+    socket_unref(sock);
 }
 
 /** Run the rows; return 0 when every one passes and 1 otherwise. */
@@ -551,6 +642,7 @@ int main(void)
     CHECK(woken == &listener.waiters && woken_kinds == WQ_ALL,
           "a connection queued on a listener wakes it for every kind");
     shutdown_rows();
+    ready_rows();
     printf("socket-wake-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }

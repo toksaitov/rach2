@@ -107,9 +107,10 @@ struct file_ops {
  * and no operation of it moves the description's offset. */
 int file_ops_unlocked(const fd_entry_t *e);
 
-/** Whether the poll operation of `e` may run without the big lock: its
- * table sets FILE_OPS_POLL_UNLOCKED, or `file_ops_unlocked` holds. A
- * descriptor with no poll operation answers no. */
+/** Whether a poll of `e` may run without the big lock: its table sets
+ * FILE_OPS_POLL_UNLOCKED, `file_ops_unlocked` holds, or it is a TCP socket
+ * (`socket_poll`). Any other descriptor with no poll operation answers
+ * no. */
 int file_poll_unlocked(const fd_entry_t *e);
 
 /** Whether the llseek operation of `e` may run without the big lock: its

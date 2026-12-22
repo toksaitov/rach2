@@ -11,7 +11,8 @@
  * address from the boot line. Every address here is in host byte order, and
  * the protocol layers convert to network order as they build packets.
  *
- * Every entry to the kernel takes the big lock (../proc/smp.h), so the stack
+ * Every entry to the stack takes the big lock (../proc/smp.h), but for a
+ * poll of a TCP socket, which loads one word (`socket_poll`), so the stack
  * runs on one processor at a time, in one of two contexts. Its shared state
  * has no lock of its own: each layer builds an outgoing packet in a buffer of
  * its file (`eth_tx_frame`, `ip_tx_buf` and `ip6_tx_buf`, which are each

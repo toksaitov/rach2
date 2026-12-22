@@ -129,6 +129,12 @@ void socket_tcp_connected(struct socket *sock)
     cb_connected++;
 }
 
+/** Publish a socket's answer to a poll: a no-op, since no row polls. */
+void socket_publish(struct socket *sock)
+{
+    (void)sock;
+}
+
 /** Count the peer's FIN or the connection's end. */
 void socket_tcp_fin(struct socket *sock)
 {

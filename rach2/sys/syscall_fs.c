@@ -7656,10 +7656,17 @@ int file_seek_unlocked(const fd_entry_t *e)
            ((e->ops->flags & FILE_OPS_SEEK_UNLOCKED) || file_ops_unlocked(e));
 }
 
+/** A stream socket of the network stack answers from the word its last
+ * change stored (`socket_poll`), and its type never changes. */
 int file_poll_unlocked(const fd_entry_t *e)
 {
-    return e && e->ops && e->ops->poll &&
-           ((e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e));
+    if (!e) {
+        return 0;
+    }
+    if (!e->ops || !e->ops->poll) {
+        return e->type == FD_TYPE_SOCKET && e->sock && e->sock->type == SOCK_STREAM;
+    }
+    return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
 }
 
 /**
