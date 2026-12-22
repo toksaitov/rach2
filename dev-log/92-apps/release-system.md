@@ -10,7 +10,7 @@ Task 6796 builds the NixOS system that the release installs on the LENOVO, since
 nix-build nix/system -A toplevel --arg modules "[ $PWD/nix/system/lenovo.nix $PWD/nix/system/owner.nix ]"
 ```
 
-The path depends on the four files `authorized_keys`, `test_authorized_keys`, `machine_authorized_keys` and `shadow` of `krffs/`, which are outside version control. The build took those of `dcy8i68m`, from its own sources in the store, which are the files of the release's preparation copy; with others the path is another.
+The path depends on the four files `authorized_keys`, `test_authorized_keys`, `machine_authorized_keys` and `shadow` of `krffs/`, which are outside version control. The build took those of `dcy8i68m`, from its own sources in the store, where the preparation copy that built it had put them; with others the path is another.
 
 It has 2,081 store paths, 27 of them not in `dcy8i68m`, 26,017,360 bytes. Each difference has its commits:
 
