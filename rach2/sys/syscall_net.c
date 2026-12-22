@@ -6257,13 +6257,31 @@ static int32_t socket_legacy(int call, const unsigned long *args)
 }
 
 /**
+ * Whether sub-call `call` with the arguments `args` on the descriptor `e` is
+ * a recv(2), or a recvfrom(2) with no address, that finds a TCP socket empty
+ * and does not wait, by MSG_DONTWAIT or O_NONBLOCK: the answer is -EAGAIN.
+ * Takes no lock. A range past user memory answers no, so that the call
+ * itself fails it with -EFAULT first, as `do_recv` and `do_recvfrom` do.
+ */
+static int recv_finds_empty(int call, const unsigned long *args, const fd_entry_t *e)
+{
+    if ((call != SC_RECV && (call != SC_RECVFROM || args[4] != 0)) || !e ||
+        e->type != FD_TYPE_SOCKET || !e->sock || !SOCKET_EMPTY(e->sock)) {
+        return 0;
+    }
+    return (((int)args[3] & MSG_DONTWAIT) || (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK))) &&
+           user_span_ok(args[1], USER_RW_LEN(args[2]));
+}
+
+/**
  * Run socket sub-call `call` with its arguments `args`, for socketcall and
  * for the direct socket calls. A call on an AF_UNIX socket, or one that
  * makes one, goes to ipc/unix.c; the rest to the calls above. Returns the
  * sub-call's result, -EOPNOTSUPP for a socketpair of another family, or
  * -EINVAL for an unknown sub-call or for a native message call whose flags
  * have MSG_CMSG_COMPAT (`cmsg_compat_refused`). The entry runs without the
- * big lock; other families take it around their body (`socket_legacy`).
+ * big lock; other families take it around their body (`socket_legacy`), but
+ * for a receive that finds a TCP socket empty (`recv_finds_empty`).
  */
 int32_t socket_call(int call, unsigned long *args)
 {
@@ -6290,6 +6308,9 @@ int32_t socket_call(int call, unsigned long *args)
             : (fd_entry_t *)0;
     if (e && e->type == FD_TYPE_UNIX) {
         return unix_dispatch(call, e, args);
+    }
+    if (recv_finds_empty(call, args, e)) {
+        return -EAGAIN;
     }
 
     {

@@ -12,8 +12,9 @@
  * the protocol layers convert to network order as they build packets.
  *
  * Every entry to the stack takes the big lock (../proc/smp.h), but for a
- * poll of a TCP socket, which loads one word (`socket_poll`), so the stack
- * runs on one processor at a time, in one of two contexts. Its shared state
+ * poll of a TCP socket and a receive that finds one empty, which load one
+ * word (`ready`, socket/socket.h), so the stack runs on one processor at a
+ * time, in one of two contexts. Its shared state
  * has no lock of its own: each layer builds an outgoing packet in a buffer of
  * its file (`eth_tx_frame`, `ip_tx_buf` and `ip6_tx_buf`, which are each
  * processor's own, `tcp_tx_buf`, the ARP, ICMP and UDP buffers), each driver
