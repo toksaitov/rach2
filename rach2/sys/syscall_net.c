@@ -280,15 +280,6 @@ static int32_t dgram_send_opt(struct socket *sock, net_addr_t dst_ip, uint16_t d
     return dgram_sent(udp_tx(sock, dst_ip, dst_port, buf, len, opt), (int32_t)len);
 }
 
-/* The raw send buffer: one frame, filled from the caller's memory in a
- * system call; a larger message is copied to a block of the heap. Only a raw
- * send touches it, under the big lock that admits one processor to the
- * kernel at a time, and nothing sleeps between the copy into it and the
- * send, so it needs no lock of its own; what needs the network lock is the
- * send, which goes through the transmit buffers an interrupt also builds
- * in. */
-static uint8_t raw_send_buf[1500];
-
 /**
  * Ready the ICMP message of `len` bytes at `msg` for a send on the raw
  * socket `sock`: on an ICMP datagram socket, check that it is an echo
@@ -1123,20 +1114,29 @@ struct raw_msg {
     int len;
 };
 
-/** Copy the buffers of `m`, in order, to `buf`, which holds `m->len` bytes.
- * Returns 0 or -EFAULT. */
-static int32_t raw_msg_copy(const struct raw_msg *m, uint8_t *buf)
+/** Copy the buffers of `m`, in order, to a block of the heap, `*out`, which
+ * the caller frees. The block is the send's own, since the copy may sleep on
+ * a page and let another process send meanwhile. Returns 0, or -ENOMEM or
+ * -EFAULT with `*out` NULL. */
+static int32_t raw_msg_copy(const struct raw_msg *m, uint8_t **out)
 {
+    uint8_t *buf = kmalloc(m->len ? (size_t)m->len : 1u), *to = buf;
     uint32_t i;
 
+    *out = NULL;
+    if (!buf) {
+        return -ENOMEM;
+    }
     for (i = 0; i < m->count; i++) {
         uint32_t n = (uint32_t)m->iov[i].iov_len;
 
-        if (n != 0 && copy_from_user(buf, (const void __user *)m->iov[i].iov_base, n) != 0) {
+        if (n != 0 && copy_from_user(to, (const void __user *)m->iov[i].iov_base, n) != 0) {
+            kfree(buf);
             return -EFAULT;
         }
-        buf += n;
+        to += n;
     }
+    *out = buf;
     return 0;
 }
 
@@ -1266,8 +1266,8 @@ static int32_t raw6_route_of(struct socket *sock, uintptr_t sa_ptr, int addrlen,
  * no echo request, -EPIPE from an ICMP datagram socket shut for sending, a
  * source in `opt` that is not this machine's or an interface that disagrees
  * with the address's scope, -EMSGSIZE past the largest payload, 65535
- * bytes, or past one 1500-byte datagram for IPPROTO_RAW, -ENOMEM when no
- * block holds a message past `raw_send_buf`, or -EFAULT. The copy runs with
+ * bytes, or past one 1500-byte datagram for IPPROTO_RAW, or -ENOMEM or
+ * -EFAULT of the message's copy (`raw_msg_copy`). The copy runs with
  * interrupts on, and the send under the network lock, as an IPv4 raw send
  * does.
  */
@@ -1275,7 +1275,7 @@ static int32_t raw6_sendto(struct socket *sock, const struct raw_msg *m, uintptr
                            int addrlen, const struct net_txopt *opt)
 {
     struct raw6_route to;
-    uint8_t *buf = raw_send_buf;
+    uint8_t *buf;
     uint32_t netflags, was_mark;
     int whole = sock->protocol == IPPROTO_RAW;
     int32_t r = raw6_route_of(sock, sa_ptr, addrlen, opt, &to);
@@ -1289,16 +1289,11 @@ static int32_t raw6_sendto(struct socket *sock, const struct raw_msg *m, uintptr
     if (m->len > (whole ? (int)IP6_MTU : (int)IP6_PAYLOAD_MAX)) {
         return -EMSGSIZE;
     }
-    if (m->len > (int)sizeof(raw_send_buf)) {
-        buf = kmalloc((size_t)m->len);
-        if (!buf) {
-            return -ENOMEM;
-        }
+    r = raw_msg_copy(m, &buf);
+    if (r != 0) {
+        return r;
     }
-    r = raw_msg_copy(m, buf);
-    if (r == 0) {
-        r = raw_echo_send(sock, buf, m->len, ICMP6_ECHO_REQUEST);
-    }
+    r = raw_echo_send(sock, buf, m->len, ICMP6_ECHO_REQUEST);
     if (r >= 0) {
         netflags = net_lock();
         was_mark = ip_mark;
@@ -1311,9 +1306,7 @@ static int32_t raw6_sendto(struct socket *sock, const struct raw_msg *m, uintptr
         ip_group = NULL;
         net_unlock(netflags);
     }
-    if (buf != raw_send_buf) {
-        kfree(buf);
-    }
+    kfree(buf);
     return dgram_sent(r, (int32_t)m->len);
 }
 
@@ -1328,7 +1321,7 @@ static int32_t raw_sendto(struct socket *sock, const struct raw_msg *m, uintptr_
                           int addrlen, const struct net_txopt *opt)
 {
     uint8_t raw_sa[SOCKADDR_IN_LEN];
-    uint8_t *msg = raw_send_buf;
+    uint8_t *msg;
     uint32_t raw_dst = sock->remote_ip.v4;
     int32_t r;
 
@@ -1354,16 +1347,11 @@ static int32_t raw_sendto(struct socket *sock, const struct raw_msg *m, uintptr_
     if (m->len > IP_PAYLOAD_MAX) {
         return -EMSGSIZE;
     }
-    if (m->len > (int)sizeof(raw_send_buf)) {
-        msg = kmalloc((size_t)m->len);
-        if (!msg) {
-            return -ENOMEM;
-        }
+    r = raw_msg_copy(m, &msg);
+    if (r != 0) {
+        return r;
     }
-    r = raw_msg_copy(m, msg);
-    if (r == 0) {
-        r = raw_echo_send(sock, msg, m->len, ICMP_ECHO_REQUEST);
-    }
+    r = raw_echo_send(sock, msg, m->len, ICMP_ECHO_REQUEST);
     if (r >= 0) {
         uint32_t netflags = net_lock();
 
@@ -1374,14 +1362,32 @@ static int32_t raw_sendto(struct socket *sock, const struct raw_msg *m, uintptr_
         raw_count_sent(sock, r, msg, m->len);
         net_unlock(netflags);
     }
-    if (msg != raw_send_buf) {
-        kfree(msg);
-    }
+    kfree(msg);
     return dgram_sent(r, (int32_t)m->len);
 }
 
+/* A datagram's payload: `len` bytes at `data`, a kernel buffer, or with
+ * `user` set the caller's memory, which is read where it lies. */
+struct payload {
+    const uint8_t *data;
+    uint32_t len;
+    int user;
+};
+
 /**
- * Send the `len` bytes at `data` from the packet socket `sock` by the
+ * Bring in the pages of `p`, when it is the caller's memory: 1, or 0 for one
+ * that cannot be read. A send calls it last, once it has read the sockaddr:
+ * that read may sleep, and a sleep lets the big lock go and reclaim take a
+ * page that was present. Nothing may sleep from here to the payload's read,
+ * which runs with interrupts off and so must not wait for a page.
+ */
+static int payload_ready(const struct payload *p)
+{
+    return !p->user || user_buffer_ok((uintptr_t)p->data, p->len, 0);
+}
+
+/**
+ * Send the payload `p` from the packet socket `sock` by the
  * sockaddr_ll of `addrlen` bytes at `sa_ptr`: a payload to its hardware
  * address under its protocol, or the socket's when that is 0, by its
  * interface, or the bound one when that is 0. A SOCK_RAW socket sends a whole
@@ -1389,14 +1395,14 @@ static int32_t raw_sendto(struct socket *sock, const struct raw_msg *m, uintptr_
  * -EINVAL for an address shorter than a sockaddr_ll or than the hardware
  * address it claims, -EMSGSIZE, -EFAULT, or the error of `packet_send`.
  */
-static int32_t packet_sendto(struct socket *sock, const uint8_t *data, uint32_t len,
-                             uintptr_t sa_ptr, int addrlen)
+static int32_t packet_sendto(struct socket *sock, const struct payload *p, uintptr_t sa_ptr,
+                             int addrlen)
 {
     uint8_t sll[SOCKADDR_LL_LEN];
     struct packet_dest dst;
     uint16_t proto;
 
-    if (len > ETH_MTU + (sock->made_raw ? ETH_HDR_SIZE : 0u)) {
+    if (p->len > ETH_MTU + (sock->made_raw ? ETH_HDR_SIZE : 0u)) {
         return -EMSGSIZE;
     }
     k_memset(sll, 0, sizeof(sll));
@@ -1417,12 +1423,15 @@ static int32_t packet_sendto(struct socket *sock, const uint8_t *data, uint32_t 
     }
     dst.addr = sll + SOCKADDR_LL_ADDR;
     dst.len = sizeof(sll) - SOCKADDR_LL_ADDR;
-    return (int32_t)packet_send(sock, (int)SC_LE32(sll + SOCKADDR_LL_IFINDEX), dst, proto, data,
-                                (uint16_t)len);
+    if (!payload_ready(p)) {
+        return -EFAULT;
+    }
+    return (int32_t)packet_send(sock, (int)SC_LE32(sll + SOCKADDR_LL_IFINDEX), dst, proto, p->data,
+                                (uint16_t)p->len);
 }
 
 /**
- * Send `len` bytes at `buf`, of at most one UDP packet, from the datagram
+ * Send the payload `p`, of at most one UDP packet, from the datagram
  * socket of `entry` to the sockaddr at `sa_ptr`, or with none to the address
  * it is connected to. One send path, so the broadcast permission and the
  * ephemeral bind are the same for sendto, sendmsg and a write to a connected
@@ -1432,8 +1441,8 @@ static int32_t packet_sendto(struct socket *sock, const uint8_t *data, uint32_t 
  * `dgram_send` returns, -EDESTADDRREQ with no destination on a socket that is
  * not connected, -EINVAL for a sockaddr shorter than 8 bytes, or -EFAULT.
  */
-static int32_t udp_sendto(fd_entry_t *entry, const uint8_t *buf, int len, uintptr_t sa_ptr,
-                          int addrlen, const struct net_txopt *opt)
+static int32_t udp_sendto(fd_entry_t *entry, const struct payload *p, uintptr_t sa_ptr, int addrlen,
+                          const struct net_txopt *opt)
 {
     net_addr_t dst;
     uint16_t port;
@@ -1448,7 +1457,10 @@ static int32_t udp_sendto(fd_entry_t *entry, const uint8_t *buf, int len, uintpt
         if (rc)
             return rc;
     }
-    return dgram_send_opt(entry->sock, dst, port, buf, (uint16_t)len, opt);
+    if (!payload_ready(p)) {
+        return -EFAULT;
+    }
+    return dgram_send_opt(entry->sock, dst, port, p->data, (uint16_t)p->len, opt);
 }
 
 /** The length of the sockaddr a receive on `sock` reports its sender in. */
@@ -1635,22 +1647,23 @@ int32_t sock_stream_sent(int32_t rc, int post)
  * A message past one frame leaves in fragments under the socket's
  * IP_MTU_DISCOVER, up to the largest IPv4 payload. An AF_INET6 one sends as
  * `raw6_sendto` says.
- * The copy into `raw_send_buf`, or a block of the heap, runs with interrupts
- * on, since bringing in the caller's pages may sleep; the send then holds the
- * network lock against a receive
- * interrupt that would build a datagram in the same transmit buffers, the
- * rule of net.h, which `udp_tx` keeps for the same reason. A packet socket
- * sends as `packet_sendto` says. The stream, packet and UDP paths read the
- * payload where it lies, in the range `user_buffer_ok` checked, as `__force`
- * casts mark. `opt` is the control messages of a sendmsg(2) with one buffer,
- * NULL for none, which a UDP or raw IPv6 send applies.
+ * The copy into a block of the heap runs with interrupts on, since bringing
+ * in the caller's pages may sleep; the send then holds the network lock
+ * against a receive interrupt that would build a datagram in the same
+ * transmit buffers, the rule of net.h, which `udp_tx` keeps for the same
+ * reason. A packet socket sends as `packet_sendto` says. The stream, packet
+ * and UDP paths read the payload where it lies, in the range
+ * `user_buffer_ok` checked last, with no sleep since, as `__force` casts
+ * mark; the others copy it. `opt` is the control messages of a sendmsg(2)
+ * with one buffer, NULL for none, which a UDP or raw IPv6 send applies.
  */
 static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,
                              int addrlen, const struct net_txopt *opt)
 {
     fd_entry_t *entry;
+    struct payload payload;
 
-    if (len < 0 || !user_buffer_ok(buf_ptr, (uint32_t)len, 0)) {
+    if (len < 0 || !user_access_ok(buf_ptr, (uint32_t)len)) {
         return -EFAULT;
     }
 
@@ -1685,23 +1698,28 @@ static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uint
     if (entry->sock->type == SOCK_STREAM) {
         int nonblock =
             (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
+
+        if (!user_buffer_ok(buf_ptr, (uint32_t)len, 0)) {
+            return -EFAULT;
+        }
         return sock_stream_sent(
             socket_tcp_send(entry->sock, (const uint8_t __force *)(const void __user *)buf_ptr, len,
                             nonblock),
             !(flags & MSG_NOSIGNAL));
     }
 
+    payload.data = (const uint8_t __force *)(const void __user *)buf_ptr;
+    payload.len = (uint32_t)len;
+    payload.user = 1;
     if (entry->sock->family == AF_PACKET) {
-        return packet_sendto(entry->sock, (const uint8_t __force *)(const void __user *)buf_ptr,
-                             (uint32_t)len, sa_ptr, addrlen);
+        return packet_sendto(entry->sock, &payload, sa_ptr, addrlen);
     }
 
     if (len > 0xFFFF) {
         return -EMSGSIZE;
     }
 
-    return udp_sendto(entry, (const uint8_t __force *)(const void __user *)buf_ptr, len, sa_ptr,
-                      addrlen, opt);
+    return udp_sendto(entry, &payload, sa_ptr, addrlen, opt);
 }
 
 /** sendto(2): `do_sendto_opt` with no control messages. */
@@ -5665,6 +5683,7 @@ static int32_t send_gathered(fd_entry_t *entry, const struct kernel_iovec *iov, 
 {
     struct socket *sock = entry->sock;
     uint8_t *gathered = NULL;
+    struct payload payload;
     uint32_t i, total = 0;
     int32_t rc;
 
@@ -5684,12 +5703,15 @@ static int32_t send_gathered(fd_entry_t *entry, const struct kernel_iovec *iov, 
     }
     rc = sendmsg_gather(iov, count, sock->family == AF_NETLINK ? NETLINK_SEND_MAX : 0xFFFFu,
                         &gathered, &total);
+    payload.data = gathered;
+    payload.len = total;
+    payload.user = 0;
     if (rc == 0 && sock->family == AF_NETLINK) {
         rc = netlink_send_held(sock, gathered, total, name_ptr, namelen);
     } else if (rc == 0 && sock->family == AF_PACKET) {
-        rc = packet_sendto(sock, gathered, total, name_ptr, namelen);
+        rc = packet_sendto(sock, &payload, name_ptr, namelen);
     } else if (rc == 0) {
-        rc = udp_sendto(entry, gathered, (int)total, name_ptr, namelen, opt);
+        rc = udp_sendto(entry, &payload, name_ptr, namelen, opt);
     }
     kfree(gathered);
     return rc;
