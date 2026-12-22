@@ -1,0 +1,395 @@
+kernels: installed 00eeb57aa24a86dde28b0efb4df98cede0470ac1c1d92b233b5c092e92ffa513
+         trial 7a4924ffd4ce78346ed38cc39da8d4ee3f482a32d4e80554561eb396ab32ff6d
+         given 8abce310edcca63083afaa20ecb2d2e0d93bcb5e07e4454f5d80d43b2cffda54
+
+== the new system, before armgnu.sh
+cmdline: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.generation=candidate rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.slot=candidate rach2.desktop=console rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56
+uname -v: #1 Rach2 1.0.1
+root: /dev/loop0 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: candidate
+bootctl: next_entry: absent
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: absent
+bootctl: rach2_record: absent
+bootctl: recordfail: absent
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: candidate
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    saved_entry=candidate
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: candidate
+next boot: running
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:05Z
+armgnu.sh refuses: armgnu: somebody is signed in
+armgnu.sh refuses: armgnu: /data/t/trial.kernel is 7a4924ffd4ce78346ed38cc39da8d4ee3f482a32d4e80554561eb396ab32ff6d
+armgnu.sh refuses: armgnu: the fallback slot holds 00eeb57aa24a86dde28b0efb4df98cede0470ac1c1d92b233b5c092e92ffa513
+
+== armgnu.sh on the new system
+
+sh -s /data/t/trial.kernel 7a4924ffd4ce78346ed38cc39da8d4ee3f482a32d4e80554561eb396ab32ff6d 00eeb57aa24a /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1 < /data/t/armgnu.sh; echo status $?
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: running
+next boot: running
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:15Z
+<6>[1.916000] net: eth0: IPv6 fec0::5054:ff:fe12:3456/64 added
+<6>[2.308000] netconsole: settled: held records sent after 2000 ms of link
+armgnu: the fallback slot holds 00eeb57aa24a86dde28b0efb4df98cede0470ac1c1d92b233b5c092e92ffa513
+armgnu: the GNU root's line: rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.i915 ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=candidate rach2.desktop=console rach2.console=term
+armgnu: GRUB's block before:
+    saved_entry=candidate
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: staged: 1429 bytes of menu in a 8192-byte slot
+rach2-generation: the next boot tries /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1 once, and /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 after it unless it passes its checks
+bootctl: installed: 4892944 bytes in the candidate slot; the next boot tries it once, and a failure falls back
+bootctl: run `bootctl commit` after the new kernel boots
+armgnu: GRUB's block now, before the start:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=fallback
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=candidate
+armgnu: armed: the next start is partition 3 with 7a4924ffd4ce78346ed38cc39da8d4ee3f482a32d4e80554561eb396ab32ff6d; any other after it is /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1 with 00eeb57aa24a86dde28b0efb4df98cede0470ac1c1d92b233b5c092e92ffa513
+status 0
+DONE
+
+== a reset in armgnu.sh before `rach2-generation rollback`: g2 from its own record, the installed kernel
+
+== a reset in armgnu.sh before `rach2-bootctl kernel`: g1 from its fallback record, the installed kernel
+
+== start 1: the GNU root with the trial kernel
+cmdline: rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.i915 ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=candidate rach2.desktop=console rach2.console=term
+uname -v: #1 Rach2 1.0.0
+root: /dev/disk0p3 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: fallback
+bootctl: rach2_record: fallback
+bootctl: recordfail: absent
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: candidate
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=fallback
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+
+== start 2: after a reset, the old system with the installed kernel
+cmdline: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.generation=fallback rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.desktop=console rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=fallback
+uname -v: #1 Rach2 1.0.1
+root: /dev/loop0 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: empty (a trial was consumed)
+bootctl: rach2_record: fallback
+bootctl: recordfail: generation
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: fallback
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+    recordfail=generation
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: fallback
+next boot: running
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:15Z
+
+== start 3: after a second reset, the menu's own default
+cmdline: rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.slot=fallback rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56
+uname -v: #1 Rach2 1.0.1
+root: /dev/disk0p3 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: empty (a trial was consumed)
+bootctl: rach2_record: fallback
+bootctl: recordfail: generation
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: rach2_fsck: armed-1
+bootctl: booted: fallback
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+    recordfail=generation
+    rach2_fsck=armed-1
+
+== a trial kernel that does not load: the old system at once
+cmdline: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.generation=fallback rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.desktop=console rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=fallback
+uname -v: #1 Rach2 1.0.1
+root: /dev/loop0 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 68472, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: candidate: runs: 68472+13448 1295+19320
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: empty (a trial was consumed)
+bootctl: rach2_record: fallback
+bootctl: recordfail: generation
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: fallback
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+    recordfail=generation
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: fallback
+next boot: running
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:15Z
+
+== armed again on the old system: the GNU root
+cmdline: rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.i915 ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=candidate rach2.desktop=console rach2.console=term
+uname -v: #1 Rach2 1.0.0
+root: /dev/disk0p3 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 68472, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: candidate: runs: 68472+13448 1295+19320
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: fallback
+bootctl: rach2_record: fallback
+bootctl: recordfail: absent
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: candidate
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=fallback
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+
+== backgnu.sh on the GNU root
+
+~ #
+<6>[2.272000] netconsole: settled: held records sent after 2000 ms of link
+sh -s /data/t/given.kernel 8abce310edcca63083afaa20ecb2d2e0d93bcb5e07e4454f5
+d80d43b2cffda54 00eeb57aa24a < /tmp/back.sh; echo 'DO''NE' $?
+backgnu: the fallback slot holds 00eeb57aa24a86dde28b0efb4df98cede0470ac1c1d92b233b5c092e92ffa513
+backgnu: GRUB's block before:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=fallback
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+bootctl: staged: 1507 bytes of menu in a 8192-byte slot
+bootctl: generation: the next boot of the candidate takes the image's fallback once
+bootctl: installed: 4892944 bytes in the candidate slot; the next boot tries it once, and a failure falls back
+bootctl: run `bootctl commit` after the new kernel boots
+backgnu: GRUB's block now, before the start:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=fallback
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=candidate
+backgnu: armed: the next start is the new system with 8abce310edcca63083afaa20ecb2d2e0d93bcb5e07e4454f5d80d43b2cffda54; any other after it is the old system with 00eeb57aa24a86dde28b0efb4df98cede0470ac1c1d92b233b5c092e92ffa513
+DONE 0
+
+== start 4: the new system with the given kernel
+cmdline: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.desktop=console rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=candidate
+uname -v: #1 Rach2 1.0.9
+root: /dev/loop0 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: fallback
+bootctl: rach2_record: fallback
+bootctl: recordfail: absent
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: candidate
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=fallback
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: running
+next boot: fallback
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:15Z
+
+== the same, its checks passed
+cmdline: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.desktop=console rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=candidate
+uname -v: #1 Rach2 1.0.9
+root: /dev/loop0 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: fallback
+bootctl: rach2_record: fallback
+bootctl: recordfail: absent
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: candidate
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=fallback
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: running
+next boot: fallback
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:47Z
+
+== start 5: after a power cut, the old system with the installed kernel
+cmdline: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.generation=fallback rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.desktop=console rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=fallback
+uname -v: #1 Rach2 1.0.1
+root: /dev/loop0 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: empty (a trial was consumed)
+bootctl: rach2_record: fallback
+bootctl: recordfail: generation
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: fallback
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    rach2_generation=
+    rach2_record=fallback
+    saved_entry=fallback
+    next_entry=
+    recordfail=generation
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: fallback
+next boot: running
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:47Z
+
+== a reset in backgnu.sh before `bootctl kernel`: the old system
+cmdline: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.generation=fallback rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.desktop=console rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56 rach2.slot=fallback
+uname -v: #1 Rach2 1.0.1
+root: /dev/loop0 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: fallback
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: empty (a trial was consumed)
+bootctl: rach2_record: fallback
+bootctl: recordfail: generation
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: fallback
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    saved_entry=fallback
+    next_entry=
+    rach2_generation=
+    rach2_record=fallback
+    recordfail=generation
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: fallback
+next boot: running
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:15Z
+
+== the new system committed and the menu emptied: an ordinary restart
+cmdline: rach2.rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2 rach2.root=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,3 rach2.rootfstype=ext2 rach2.boot=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,1 rach2.slot=candidate rach2.desktop=console rach2.i915 rach2.console=term ramoops.mem_address=0x30000000 ramoops.mem_size=0x100000 ramoops.record_size=0x10000 ramoops.console_size=0x10000 ramoops.ecc=1 netconsole=6665@10.0.2.15/,6666@10.0.2.2/52:54:00:12:34:56
+uname -v: #1 Rach2 1.0.9
+root: /dev/loop0 / ext2 rw,relatime,errors=continue 0 0
+bootctl: candidate: first sector 1295, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: fallback: first sector 34063, 32768 sectors in 32768 clusters, 16777216 bytes
+bootctl: grubenv: first sector 66873, 2 sectors in 2 clusters, 1024 bytes
+bootctl: boot.cfg: first sector 66857, 16 sectors in 16 clusters, 8192 bytes
+bootctl: saved_entry: candidate
+bootctl: next_entry: empty (a trial was consumed)
+bootctl: root image: GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+bootctl: rach2_generation: absent
+bootctl: rach2_record: absent
+bootctl: recordfail: absent
+bootctl: rach2_returns: absent
+bootctl: rach2_repairs: absent
+bootctl: booted: candidate
+bootctl: slot size: 16777216 bytes
+GRUB's block:
+    rach2_rootimage=GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5:/nixos/root.ext2
+    next_entry=
+    saved_entry=candidate
+running: /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2
+candidate: none
+fallback: /nix/store/1123456789abcdfghijklmnpqrsvwxyz-nixos-system-g1
+booted: running
+next boot: running
+healthy /nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-g2 2026-12-22T07:31:54Z
+
+prove: pass
