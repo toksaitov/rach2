@@ -49,6 +49,7 @@ musl/latemusl a disposable disk of 64 MiB or more prepared by mkswap, and four p
 musl/forkfilemusl a disposable disk of 1 GiB prepared by mkswap, and a machine of 128 MiB that its ballast takes past memory
 musl/forkyieldmusl a disposable disk of 128 MiB or more prepared by mkswap, and four processors; a kernel whose fork sleeps where it gives way makes each change meet it
 musl/cowracemusl a disposable disk of 128 MiB or more prepared by mkswap, and four processors, one for each of its threads
+musl/pagekeepmusl a file of some 50 MB on a disposable ext2 volume whose disk QEMU slows, and four processors
 musl/swapcryptmusl a disposable disk prepared by mkswap and a second with an ext2 volume, and a machine of 128 MiB that its fill takes past memory; with -c, root, cgroup2 and room for a swap file on an ext2 volume
 musl/swapiomusl rach2.blocklag on the boot line, whose lag device fails and holds the transfers of a disposable disk's 16 MiB swap partition, and a machine of 128 MiB that its fills take past memory and swap
 musl/mapiomusl rach2.blocklag on the boot line, whose lag device fails the reads of a disposable disk's partition with an ext2 file system
