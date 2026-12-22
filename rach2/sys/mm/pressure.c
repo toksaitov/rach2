@@ -1508,12 +1508,16 @@ static uint64_t heap_next;
 /** Wake kswapd for the kernel heap when its region is nearly full. The free
  * frames say nothing of it: the region is an eighth of memory, and the
  * buffer cache, whose pages come from it, may hold half of it while a
- * request of the heap is refused. From the tick. */
+ * request of the heap is refused. With nothing past what the cache keeps
+ * (`bcache_heap_spare`) no wake helps the heap, and kswapd, which reclaims
+ * frames up to the high watermark at each, would throw out the last file
+ * pages ten times a second with the free count above the low one, where it
+ * otherwise sleeps. From the tick. */
 static void heap_note(void)
 {
     uint64_t now = tick_count();
 
-    if (now >= heap_next && kheap_lacks(KHEAP_LOW_SHARE) != 0) {
+    if (now >= heap_next && kheap_lacks(KHEAP_LOW_SHARE) != 0 && bcache_heap_spare() != 0) {
         heap_next = now + HEAP_TICKS;
         kswapd_wake();
     }
