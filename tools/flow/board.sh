@@ -997,8 +997,20 @@ done_()
     return $rc
 }
 
+# public TEXT: print TEXT as a card may show it, since the repository is
+# public: a netconsole= word, a station address and an IPv4 address each give
+# way to a mark. Whoever has the full text prints it on its own machine.
+public()
+{
+    printf '%s\n' "$1" | sed -E \
+        -e 's/netconsole=[^[:space:]]+/netconsole=.../g' \
+        -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/STATION/g' \
+        -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/ADDRESS/g'
+}
+
 finish()
 {
+    text=$(public "$2") || exit 1
     login
     read_board open
     open=$(printf '%s\n' "$board" | awk -F '\t' -v p="$1" '
@@ -1008,7 +1020,7 @@ finish()
         exit 1
     fi
     if ! assign "$1" "$me" ||
-        ! gh issue close "$1" --repo "$REPO" --comment "$2" > /dev/null ||
+        ! gh issue close "$1" --repo "$REPO" --comment "$text" > /dev/null ||
         ! set_status "$1" Done; then
         echo "board: #$1: cannot finish it" >&2
         exit 1
@@ -1045,14 +1057,15 @@ reopen()
 
 step()
 {
+    text=$(public "${3-}") || exit 1
     case $2 in
         progress)
             reopen "$1" && set_status "$1" "In progress" ;;
         pass)
-            gh issue close "$1" --repo "$REPO" --comment "$3" > /dev/null &&
+            gh issue close "$1" --repo "$REPO" --comment "$text" > /dev/null &&
                 set_status "$1" Done ;;
         fail)
-            reopen "$1" && gh issue comment "$1" --repo "$REPO" --body "$3" > /dev/null &&
+            reopen "$1" && gh issue comment "$1" --repo "$REPO" --body "$text" > /dev/null &&
                 set_status "$1" "In progress" ;;
         *) exit 2 ;;
     esac || {
