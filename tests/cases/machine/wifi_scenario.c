@@ -1499,13 +1499,13 @@ static void robust_roam(struct wifi *w)
 }
 
 /**
- * The robust case's silence of both access points of network A, with network
- * B known: the guest's QEMU stops them through QMP until the station has left
- * its own and failed to join three times, which takes it through a first
- * failure of each, and lets them go on. wpa_supplicant keeps trying and joins
- * again by itself (vendor/hostap/Readme.md).
+ * The silence of both access points of network A, with network B known: the
+ * guest's QEMU stops them through QMP until the station has left its own and
+ * failed to join three times, which takes it through a first failure of each,
+ * and lets them go on. wpa_supplicant keeps trying and joins again by itself
+ * (vendor/hostap/Readme.md).
  */
-static void robust_stopped(struct wifi *w)
+static void silenced(struct wifi *w)
 {
     static const char failed[] = "BSSID 02:00:00:00:0[01]:00 i.*ignoring for";
     char *reply = NULL;
@@ -1526,9 +1526,9 @@ static void robust_stopped(struct wifi *w)
     rejoined(w, "stopped", joins, 0, "both access points were silent for a while");
 }
 
-/** The robust case's move to network B and back, the silence of both access
- * points, and a cable plugged in and out beside Wi-Fi. */
-static void robust_move(struct wifi *w)
+/** The move of a station on network A to network B and back, which leaves it
+ * on A with B known. */
+static void moved(struct wifi *w)
 {
     char *text = NULL, lack[LACK_MAX] = "";
     long n;
@@ -1558,7 +1558,17 @@ static void robust_move(struct wifi *w)
     n = log_count(w, "CTRL-EVENT-CONNECTED");
     ap(w, NULL, "wifiap stop b");
     rejoined(w, "moved", n, 0, "network B went, with A known");
-    robust_stopped(w);
+}
+
+/** The robust case's move to network B and back, the silence of both access
+ * points, and a cable plugged in and out beside Wi-Fi. */
+static void robust_move(struct wifi *w)
+{
+    char *text = NULL, lack[LACK_MAX] = "";
+    int ok;
+
+    moved(w);
+    silenced(w);
 
     net_step(&w->u, "cable");
     cable(w, 1);
@@ -1687,7 +1697,7 @@ static void case_rfkill(struct wifi *w)
     rfkill_silent(w);
 }
 
-/* ---- the GNU root's case (16f) ---- */
+/* ---- the GNU root's cases (16f) ---- */
 
 static void case_gnu(struct wifi *w)
 {
@@ -1714,9 +1724,26 @@ static void case_gnu(struct wifi *w)
     }
 }
 
+/** The silence of both access points for the GNU root's own wpa_supplicant,
+ * with a second network known, without which it comes back unpatched too. */
+static void case_gnu_stopped(struct wifi *w)
+{
+    char *text = NULL;
+    int ok;
+
+    begin(w, "wpa2", NULL);
+    net_step(&w->u, "join");
+    ok = join_psk(w, NET_A, PSK_A, &text) == 0;
+    free(text);
+    lease(w, 0);
+    net_assert(&w->u, "join", ok && pinged(w, GW_A) == 3, "the join failed");
+    moved(w);
+    silenced(w);
+}
+
 /**
  * Run the case the attempt names: one of the five of machine.wifi.json or
- * the one of machine.wifi-gnu.json.
+ * the two of machine.wifi-gnu.json.
  */
 int etude_scenario(struct etude_case *c)
 {
@@ -1737,6 +1764,8 @@ int etude_scenario(struct etude_case *c)
         case_rfkill(&w);
     else if (strcmp(id, "machine.wifi-gnu.joins") == 0)
         case_gnu(&w);
+    else if (strcmp(id, "machine.wifi-gnu.stopped") == 0)
+        case_gnu_stopped(&w);
     else
         net_fail(&w.u, "no such case: %s", id);
     return finish(&w);

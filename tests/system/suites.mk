@@ -1097,10 +1097,11 @@ $(WIFI_TEST_DISK): $(SEALED_EXT2) $(MKMBR)
 	mv $@.tmp $@
 
 # `tests/run wifi-gnu`: the GNU root's own wpa_supplicant joining the Linux AP
-# guest's networks under WPA2, SAE and PEAP as the installed system's does,
-# the case of tests/cases/machine.wifi-gnu.json, on an overlay of
-# gnu-test.disk, apart from `wifi` so that the suite of the installed system
-# never needs the GNU layer.
+# guest's networks under WPA2, SAE and PEAP as the installed system's does, and
+# joining again by itself after both access points were silent, the cases of
+# tests/cases/machine.wifi-gnu.json, on an overlay of gnu-test.disk, apart
+# from `wifi` so that the suite of the installed system never needs the GNU
+# layer.
 
 # The files the gnu cases put on the machine or serve beside it: the rows'
 # script, GNU sed's tarball, which the autotools row builds, and the ntpd
