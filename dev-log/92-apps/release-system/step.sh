@@ -13,9 +13,14 @@
 #        step.sh back OLD NEW
 #        step.sh ready OLD INSTALLED NEW KERNEL SHA256 PREVIOUS
 #        step.sh keep INSTALLED DIR
-#        step.sh commit NEW SHA256 INSTALLED
+#        step.sh line DIR
+#        step.sh commit NEW SHA256 INSTALLED DIR
 #        step.sh accept NEW OLD SHA256 COMMIT NAME
 #        step.sh undo OLD INSTALLED NEW DIR
+#        step.sh lines show
+#        step.sh alone
+#        step.sh recovery
+#        step.sh volumes SERIAL DATA ROOT
 #
 # OLD is the store path of the system that runs, NEW of the one to try.
 #
@@ -32,8 +37,9 @@
 #          is SHA256, that no check and no restart turns into the running
 #          system: its records stay as they are. INSTALLED is the digest of the
 #          installed kernel, which the fallback slot must hold. The boot line is
-#          this boot's, with the WORDs. On such a boot the same command arms
-#          another, with the kernel that is in the candidate slot.
+#          this boot's, with each WORD, and without each that is given as
+#          -WORD. On such a boot the same command arms another, with the kernel
+#          that is in the candidate slot.
 # tried    waits for the checks of a boot that try armed, prints them, and ends
 #          with 1 unless NEW runs and passed, no unit failed, and the records
 #          are RUNNING and FALLBACK as before.
@@ -45,25 +51,37 @@
 # back     has the next boot start OLD, the fallback once NEW has passed. A NEW
 #          that failed its checks has gone back by itself.
 #
-# Five more make an install of a system and a kernel out of a trial. install.sh
+# Six more make an install of a system and a kernel out of a trial. install.sh
 # calls them in their order and says what a power cut between them leaves.
 #
 # ready    reads alone: ends unless OLD runs from the candidate slot as the
 #          release left it, passed, with INSTALLED in both slots, nothing armed,
 #          an empty menu slot, PREVIOUS or NEW as the fallback, and the file
 #          KERNEL of the digest SHA256.
-# keep     puts what undo needs in DIR: the installed kernel, from its slot, and
-#          the release's record.
+# keep     puts what undo needs in DIR: the installed kernel, from its slot, the
+#          release's record, grub.cfg and the words of this boot's line.
+# line     compares the line of this boot with those words, names each word that
+#          differs, and ends with 1 unless they are the same in the same order
+#          but for rach2.noncq.
 # commit   on a trial that passed, has the disk's own menu start NEW with the
 #          trial's kernel from the next boot on. That boot is judged: its checks
-#          make NEW the running record and OLD the fallback.
+#          make NEW the running record and OLD the fallback. When the trial's
+#          line has no rach2.noncq, commit takes the word off the lines of
+#          grub.cfg that start the root, and reads them back.
 # accept   on that boot, passed, copies its kernel to the fallback slot, makes
 #          NEW the system profile and writes the release's record with COMMIT and
 #          NAME.
-# undo     goes back to OLD and INSTALLED from any of these states. It says when
+# undo     goes back to OLD and INSTALLED from any of these states, and from
+#          partition 3, where failed starts of the others end. It says when
 #          a restart comes next, after which it runs again, and ends with `step:
 #          back` once all is as it was. The fallback record is then NEW if NEW
 #          was ever kept.
+# lines    says how often those lines of grub.cfg have rach2.noncq.
+# alone    ends with 1 when somebody is signed in.
+# recovery arms one start of the recovery system, and says the disk's serial and
+#          the entries of the data partition and of partition 3's root.
+# volumes  in recovery, runs `e2fsck -fn` on those two, which writes nothing, and
+#          ends with 1 unless both are clean.
 #
 # try writes two blocks in the menu slot, since `bootctl kernel` puts KERNEL in
 # place of the installed kernel and makes partition 3 the saved default. The
@@ -80,6 +98,8 @@
 
 set -eu
 pins=/nix/var/nix/gcroots/release-system
+# Partition 3's root and recovery have the tool under its own name.
+bootctl=$(command -v rach2-bootctl || echo bootctl)
 begin='# step.sh try: begin'
 end='# step.sh try: end'
 
@@ -114,7 +134,7 @@ room()
 # `bootctl status` gives.
 raw()
 {
-    runs=$(rach2-bootctl status | awk -v n="$1:" '
+    runs=$($bootctl status | awk -v n="$1:" '
         $2 == n && $3 == "first" { sub(",", "", $5); r = $5 "+" $6 }
         $2 == n && $3 == "runs:" { r = ""; for (i = 4; i <= NF; i++) r = r " " $i }
         END { print r }')
@@ -212,6 +232,143 @@ line()
     esac
 }
 
+# lines VERB [FILE]: the lines of grub.cfg that start the installed root, and
+# the word rach2.noncq on them. show says where it is; save copies grub.cfg to
+# FILE; drop writes spaces over the word and back puts it there again, both only
+# where the disk differs, a sector at a time and in place, so that a power cut
+# leaves each line whole, with the word or without. drop and back then read the
+# partition again and end with 1, naming each word, unless grub.cfg is FILE, or
+# FILE without the word. No other byte of the file is ever written.
+lines()
+{
+    python3 -I - "$@" << 'END'
+import os
+import re
+import struct
+import sys
+
+WORD = b"rach2.noncq"
+verb, name = (sys.argv[1:] + [""])[:2]
+
+
+def fail(why):
+    sys.exit("step: grub.cfg: " + why)
+
+
+def sectors(at, count):
+    dev.seek(at * 512)
+    data = b""
+    while len(data) < count * 512:
+        got = dev.read(count * 512 - len(data))
+        if not got:
+            fail("the partition ends")
+        data += got
+    return data
+
+
+def chain(cluster):
+    """The sectors of a chain of clusters."""
+    found = []
+    while 2 <= cluster < len(fat) // 4 and len(found) < 65536:
+        first = reserved + fats * size + (cluster - 2) * per
+        found += range(first, first + per)
+        cluster = struct.unpack_from("<I", fat, cluster * 4)[0] & 0xFFFFFFF
+    if cluster < 0xFFFFFF8:
+        fail("a chain has no end")
+    return found
+
+
+def entry(cluster, want):
+    """The first cluster and the size of a directory's entry."""
+    data = b"".join(sectors(s, 1) for s in chain(cluster))
+    for at in range(0, len(data), 32):
+        e = data[at:at + 32]
+        if e[0] == 0:
+            break
+        if e[:11] == want and not e[11] & 8:
+            return struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0], \
+                struct.unpack_from("<I", e, 28)[0]
+    fail("the partition has no " + want.decode())
+
+
+def read():
+    return b"".join(sectors(s, 1) for s in where)[:length]
+
+
+def roots(text):
+    """The offset and the bytes of each line that starts the root."""
+    return [(m.start(), m.group()) for m in re.finditer(rb"(?m)^[ \t]*multiboot2?[ \t].*$", text)
+            if re.search(rb"[ \t]rach2\.slot=(candidate|fallback)(?=[ \t]|$)", m.group())]
+
+
+def spans(text):
+    """The offsets of the word on those lines."""
+    return [at + m.start() for at, line in roots(text)
+            for m in re.finditer(rb"(?<=[ \t])" + re.escape(WORD) + rb"(?=[ \t]|$)", line)]
+
+
+def told(was, now):
+    """Say which words `now` has not of `was`, and the other way, by line."""
+    n = 0
+    for i, (a, b) in enumerate(zip(was.split(b"\n"), now.split(b"\n")), 1):
+        a, b = a.decode("latin-1").split(), b.decode("latin-1").split()
+        if a != b:
+            n += 1
+            slot = " ".join(w for w in a if w.startswith("rach2.slot=")) or "no slot"
+            both = sorted(set(a + b))
+            out = " ".join(w for w in both for _ in range(a.count(w) - b.count(w))) or "none"
+            more = " ".join(w for w in both for _ in range(b.count(w) - a.count(w))) or "none"
+            print("step: grub.cfg: line %d, %s: out: %s; in: %s" % (i, slot, out, more), flush=True)
+    return n
+
+
+dev = open("/dev/bootpart", "r+b" if verb in ("drop", "back") else "rb", buffering=0)
+boot = sectors(0, 1)
+per, (reserved, fats) = boot[13], struct.unpack_from("<HB", boot, 14)
+size, top = struct.unpack_from("<I", boot, 36)[0], struct.unpack_from("<I", boot, 44)[0]
+if boot[510:] != b"\x55\xaa" or boot[11:13] != b"\0\2" or not per or not size:
+    fail("the partition is no FAT32")
+fat = sectors(reserved, size)
+first, length = entry(entry(entry(top, b"BOOT       ")[0], b"GRUB       ")[0], b"GRUB    CFG")
+where = chain(first)
+text = read()
+if not roots(text):
+    fail("no line starts the root")
+if verb == "show":
+    print("step: grub.cfg: %d lines start the root, and %s is on them %d times" % (
+        len(roots(text)), WORD.decode(), len(spans(text))))
+elif verb == "save":
+    with open(name + ".new", "wb") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(name + ".new", name)
+else:
+    with open(name, "rb") as f:
+        kept = f.read()
+    bare = bytearray(kept)
+    for at in spans(kept):
+        bare[at:at + len(WORD)] = b" " * len(WORD)
+    if len(kept) != length or any(c not in (a, b) for a, b, c in zip(kept, bare, text)):
+        fail("it is not the one of " + name)
+    want = bytes(bare) if verb == "drop" else kept
+    fill = b"".join(sectors(s, 1) for s in where)[length:]
+    for i in range(0, length, 512):
+        if text[i:i + 512] != want[i:i + 512]:
+            dev.seek(where[i // 512] * 512)
+            if dev.write((want + fill)[i:i + 512]) != 512:
+                fail("a sector was not written")
+            os.fsync(dev.fileno())
+    text = read()
+    if text != want:
+        told(want, text)
+        fail("it does not read back as it should")
+    n = told(kept, text)
+    print("step: grub.cfg: read back: %d lines differ from the installed ones, and no other byte" % n if n else
+          "step: grub.cfg: read back: every byte is as installed")
+END
+}
+
 # own: the lines that start the image's own record with the kernel of the
 # fallback slot at every boot that no trial and no check takes, once `line` ran.
 own()
@@ -227,12 +384,34 @@ own()
     echo 'fi'
 }
 
-# net: have every boot from here on start the running record with the kernel of
-# the fallback slot, whatever becomes of the candidate slot meanwhile.
+# net [DIR]: have every boot from here on start the running record with the
+# kernel of the fallback slot, whatever becomes of the candidate slot meanwhile,
+# with the words that keep put in DIR, or else this boot's. When try's lines
+# stand whole, those that start NEW get another condition of the same length,
+# which no boot meets, and nothing else of the slot changes: a write that the
+# power cuts off then leaves the one text or the other, and never a line that
+# begins as one kernel's and ends as another's.
 net()
 {
     line
+    [ ! -s "${1:-}/words" ] || words=$(cat "$1/words")
     f=/run/step-menu
+    raw boot.cfg | LC_ALL=C awk 'BEGIN { RS = "^$" } { sub(/#+$/, ""); printf "%s", $0 }' > $f
+    case $(cat $f) in
+        *"$begin
+if [ \"\${next_entry}\" = \"candidate\" ]; then
+"*"$(own)
+$end")
+            sed -i 's/^if \[ "${next_entry}" = "candidate" \]; then$/if [ "${next_entry}" = "cancelled" ]; then/' $f
+            stage $f
+            return ;;
+        *"$begin
+if [ \"\${next_entry}\" = \"cancelled\" ]; then
+"*"$(own)
+$end")
+            rm -f $f
+            return ;;
+    esac
     rest=$(menu)
     {
         [ -z "$rest" ] || printf '%s\n' "$rest"
@@ -284,17 +463,22 @@ profile()
 release()
 {
     r=/etc/rach2/release
-    { cat > $r.new && sync $r.new && mv $r.new $r && sync $r /etc/rach2; } || fail "$r could not be written"
+    said=$(cat)
+    { printf '%s\n' "$said" > $r.new && sync $r.new && mv $r.new $r && sync $r /etc/rach2; } ||
+        fail "$r could not be written"
+    [ "$(cat $r)" = "$said" ] || fail "$r does not read back"
 }
 
-# installed DIGEST: on the running system's own boot, put the kernel of the
+# installed DIGEST [DIR]: on the running system's own boot, put the kernel of the
 # fallback slot, which is DIGEST, in the candidate slot, make it the saved
-# default, and clear what is armed and try's lines.
+# default, and clear what is armed and try's lines. What is armed goes first,
+# since it is the candidate slot's.
 installed()
 {
     [ "$(slot fallback)" = "$1" ] || fail "the fallback slot does not hold $1"
     if [ "$(slot candidate)" != "$1" ]; then
-        net
+        rach2-bootctl cancel
+        net "${2:-}"
         f=/run/step-kernel
         kernel fallback > $f
         rach2-bootctl kernel $f
@@ -312,7 +496,7 @@ installed()
 # stage FILE: write FILE in the menu slot, once bootctl has checked its lines.
 stage()
 {
-    { rach2-bootctl check-config "$1" && rach2-bootctl config "$1"; } || fail "the menu slot was not written"
+    { $bootctl check-config "$1" && $bootctl config "$1"; } || fail "the menu slot was not written"
     raw boot.cfg | head -c "$(wc -c < "$1")" | cmp -s - "$1" || fail "the menu slot does not read back"
     rm -f "$1"
 }
@@ -383,6 +567,13 @@ case "$verb $#" in
         [ "$(readlink -f /run/current-system)" = "$old" ] || fail "the running record, $old, does not run"
         case $(record candidate) in none | "$new") ;; *) fail "a candidate is published: $(record candidate)" ;; esac
         line "$@"
+        tried='' more=''
+        for w in $words; do
+            case " $* " in *" -$w "*) ;; *) tried="$tried $w" ;; esac
+        done
+        for w; do
+            case $w in -*) ;; *) more="$more $w" ;; esac
+        done
         rest=$(menu)
         ! printf '%s\n' "$rest" | sed '/^# bootctl fsck: armed at /,/^# bootctl fsck: end$/d' | grep -q multiboot ||
             fail "the menu slot starts something else"
@@ -394,7 +585,7 @@ case "$verb $#" in
             echo 'if [ "${next_entry}" = "candidate" ]; then'
             echo '    set next_entry='
             echo '    save_env next_entry'
-            entry /boot/kernel "$image rach2.generation=candidate rach2.slot=trialroot$words${*:+ $*}"
+            entry /boot/kernel "$image rach2.generation=candidate rach2.slot=trialroot$tried$more"
             echo 'fi'
             own
             echo "$end"
@@ -462,7 +653,7 @@ case "$verb $#" in
         echo "$said" | grep -qx 'bootctl: saved_entry: candidate' || fail "the candidate is not the saved default"
         echo "$said" | grep -Eq '^bootctl: next_entry: (empty|absent)' || fail "a trial is armed"
         ! echo "$said" | grep -E "^bootctl: (trial root|recovery's check|rach2_fsck)" || fail "something is armed"
-        ! raw boot.cfg | grep -q multiboot || fail "the menu slot starts something"
+        ! raw boot.cfg | tr -d '\0' | grep '^[[:space:]]*[^#[:space:]]' || fail "the menu slot has those lines"
         for s in candidate fallback; do
             [ "$(slot $s)" = "$installed" ] || fail "the $s slot holds $(slot $s)"
         done
@@ -479,11 +670,31 @@ case "$verb $#" in
         mv "$2/kernel.new" "$2/kernel"
         [ -s "$2/release" ] || { cp /etc/rach2/release "$2/release.new" && sync "$2/release.new" &&
             mv "$2/release.new" "$2/release"; }
+        line
+        printf '%s\n' "$words" > "$2/words"
+        lines save "$2/grub.cfg"
         sync -f "$2"
-        echo "step: $2 has the installed kernel and the release's record"
+        echo "step: $2 has the installed kernel, the release's record, grub.cfg and the line's words"
         ;;
-    "commit 3")
-        new=$1 want=$2 installed=$3
+    "line 1")
+        line
+        diff=$({ tr ' ' '\n' < "$1/words" | sed 's/^/- /'; echo "$words" | tr ' ' '\n' | sed 's/^/+ /'; } | awk '
+            $2 != "" { n[$2] += $1 == "-" ? 1 : -1 }
+            END {
+                for (w in n) {
+                    for (i = n[w]; i > 0; i--) print "out: " w
+                    for (i = n[w]; i < 0; i++) print "in: " w
+                }
+            }')
+        echo "step: this boot's line against the installed one: $(echo "${diff:-no word differs}" | paste -s -d ' ' -)"
+        journalctl -k -b -o cat --no-pager | grep -E 'ahci: port [0-9]+: NCQ' || :
+        [ "$(echo "$words" | tr ' ' '\n' | grep -vxF -e '' -e rach2.noncq)" = \
+            "$(tr ' ' '\n' < "$1/words" | grep -vxF -e '' -e rach2.noncq)" ] ||
+            fail "another word than rach2.noncq differs, or the order"
+        ! echo "$diff" | grep '^in: ' || fail "the line has more words"
+        ;;
+    "commit 4")
+        new=$1 want=$2 installed=$3 dir=$4
         alone
         has rach2.slot=trialroot || fail "this boot is no trial"
         [ "$(readlink -f /run/current-system)" = "$new" ] || fail "$new does not run"
@@ -493,6 +704,7 @@ case "$verb $#" in
         [ "$(slot fallback)" = "$installed" ] || fail "the fallback slot does not hold $installed"
         # Until the last write, which is the commit, every boot is the running
         # record's with the installed kernel, by try's second block.
+        has rach2.noncq || lines drop "$dir/grub.cfg"
         rach2-generation publish "$new"
         rach2-bootctl env saved_entry candidate
         clear
@@ -520,12 +732,35 @@ case "$verb $#" in
         ;;
     "undo 4")
         old=$1 installed=$2 new=$3 dir=$4
+        if has rach2.slot=fallback; then
+            [ "$(sha256sum < "$dir/kernel" | cut -c 1-64)" = "$installed" ] || fail "$dir/kernel is not $installed"
+            image=${dir%/*}/root.ext2
+            loopctl attach "$image" > /dev/null
+            n=$(awk -v f="$image" '$NF == f { sub(/^loop/, "", $1); print $1 }' /proc/loop)
+            mkdir -p /tmp/step-image
+            mount -t ext2 -o ro "/dev/loop$n" /tmp/step-image || fail "$image could not be mounted"
+            runs=$(cat /tmp/step-image/etc/rach2/generation)
+            umount /tmp/step-image
+            loopctl detach "$n"
+            # try's lines would start NEW where the candidate is armed.
+            ! armed || clear
+            case $runs in
+                "$old") $bootctl generation none ;;
+                "$new") $bootctl generation fallback ;;
+                *) fail "the running record is $runs" ;;
+            esac
+            $bootctl kernel "$dir/kernel"
+            [ "$(slot candidate)" = "$installed" ] || fail "the candidate slot does not read back"
+            sync
+            echo "step: restart, then undo again: the next boot is $old with $installed"
+            exit 0
+        fi
         alone
         now=$(readlink -f /run/current-system)
         if has rach2.slot=trialroot; then
             [ "$(record running)" = "$old" ] || fail "the running record is $(record running)"
             [ "$(slot fallback)" = "$installed" ] || fail "the fallback slot does not hold $installed"
-            net
+            net "$dir"
             rach2-bootctl env saved_entry fallback
             rach2-bootctl cancel
             rach2-generation cancel
@@ -542,11 +777,12 @@ case "$verb $#" in
                 [ "$(sha256sum < "$dir/kernel" | cut -c 1-64)" = "$installed" ] || fail "$dir/kernel is not $installed"
                 # An accept that was cut off leaves none there for net to start.
                 kernel fallback > /dev/null
-                net
+                net "$dir"
                 rach2-bootctl kernel "$dir/kernel"
                 [ "$(slot candidate)" = "$installed" ] || fail "the candidate slot does not read back"
                 rach2-generation rollback
                 rach2-bootctl env saved_entry candidate
+                lines back "$dir/grub.cfg"
                 clear
                 sync
                 echo "step: restart, then undo again: the next boot is $old with $installed"
@@ -559,14 +795,46 @@ case "$verb $#" in
                     rach2-bootctl cancel
                     rach2-bootctl fallback
                 fi
-                installed "$installed"
+                installed "$installed" "$dir"
                 profile "$old"
                 [ ! -s "$dir/release" ] || release < "$dir/release"
+                [ ! -s "$dir/grub.cfg" ] || lines back "$dir/grub.cfg"
                 sync
                 echo "step: back: $old runs, and both slots hold $installed"
                 ;;
             *) fail "$now runs" ;;
         esac
+        ;;
+    "lines 1") lines show ;;
+    "alone 0") ! command -v loginctl > /dev/null || alone ;;
+    "recovery 0")
+        alone
+        has rach2.slot=candidate || fail "this boot is not the candidate's"
+        rach2-bootctl status | grep -Eq '^bootctl: next_entry: (empty|absent)' || fail "a trial is armed"
+        at=$(awk '$2 == "/data" { print $1 }' /proc/mounts)
+        n=${at#/dev/disk}
+        n=${n%p*}
+        root=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rach2\.root=GPTID=.*,//p')
+        serial=$(awk -v n="$n" '$1 == "identity" && $2 == n { print $NF }' /proc/disk)
+        [ -n "$n" ] && [ -n "$root" ] && [ -n "$serial" ] || fail "the disk of $at is not known"
+        rach2-bootctl trial recovery
+        sync
+        echo "step: volumes: $serial ${at##*p} $root"
+        ;;
+    "volumes 3")
+        has rach2.slot=recovery || fail "this is not the recovery system"
+        n=$(awk -v s="$1" '$1 == "identity" && $NF == s { print $2 }' /proc/disk)
+        case $n in '' | *[!0-9]*) fail "not one disk has the serial $1" ;; esac
+        ! grep "^/dev/disk${n}p" /proc/mounts || fail "disk $n is mounted"
+        bad=0
+        for e in "$2" "$3"; do
+            begin=$(date +%s)
+            s=0
+            e2fsck -fn "/dev/disk${n}p$e" 2>&1 || s=$?
+            echo "step: entry $e: e2fsck -fn: status $s after $(($(date +%s) - begin)) s"
+            [ $s -eq 0 ] || bad=1
+        done
+        [ $bad -eq 0 ] || fail "a volume is not clean"
         ;;
     *)
         sed -n 's/^# Usage: /usage: /p; s/^#        step/       step/p' "$0" >&2
