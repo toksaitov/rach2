@@ -822,6 +822,7 @@ static void crossing_console(void)
     if (!fb_con) {
         uint32_t h = bo_new(0, 5504u * 768u, I915_TILING_NONE, 0);
 
+        fw_obj = pa->primary.state->fb->obj[0];
         fb_con = addfb(h, 1366, 768, DRM_FORMAT_XRGB8888, 5504, NO_MODIFIER);
         CHECK(setcrtc(&pa->hw.mode, fb_con) == 0, "crossing: take over the panel");
         frame();
