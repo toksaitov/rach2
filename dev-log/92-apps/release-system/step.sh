@@ -145,10 +145,39 @@ slot()
 }
 
 # menu: the text of the menu slot, without the `#` that pad it and try's lines.
+# A write that the power cut off leaves the new text, padded to the end of a
+# sector, and then the rest of the old one, whose end has no begin; that rest is
+# left out too.
 menu()
 {
-    raw boot.cfg | awk 'BEGIN { RS = "^$" } { sub(/#+$/, ""); printf "%s", $0 }' |
-        awk -v b="$begin" -v e="$end" '$0 == b { own = 1 } !own { print } $0 == e { own = 0 }'
+    raw boot.cfg | LC_ALL=C awk -v b="$begin" -v e="$end" '
+        function stray(t,   l, n, i, own) {
+            n = split(t, l, "\n")
+            for (i = 1; i <= n; i++)
+                if (l[i] == b) own = 1
+                else if (l[i] == e && !own) return 1
+                else if (l[i] == e) own = 0
+            return 0
+        }
+        # The text before the first line of `#` that reaches the end of a sector.
+        function whole(t,   p, at) {
+            for (p = 1; match(substr(t, p), /\n#+/); p = at + RLENGTH - 1) {
+                at = p + RSTART
+                if (int((at + RLENGTH - 2) / 512) * 512 >= at) return substr(t, 1, at - 1)
+            }
+            return t
+        }
+        BEGIN { RS = "^$" }
+        {
+            t = stray($0) ? whole($0) : $0
+            sub(/#+$/, "", t)
+            n = split(t, l, "\n")
+            for (i = 1; i <= n; i++) {
+                if (l[i] == b) own = 1
+                if (!own && (i < n || l[i] != "")) print l[i]
+                if (l[i] == e) own = 0
+            }
+        }'
 }
 
 # entry KERNEL WORD...: the lines that start a kernel of the boot partition,
@@ -223,10 +252,10 @@ clear()
     stage $f
 }
 
-# armed: whether the menu slot has lines of try.
+# armed: whether the menu slot has lines of try, a torn write's among them.
 armed()
 {
-    raw boot.cfg | grep -qxF "$begin"
+    raw boot.cfg | grep -qxF -e "$begin" -e "$end"
 }
 
 # passed: end unless this boot has passed its checks and no unit failed.
@@ -276,6 +305,7 @@ installed()
     rach2-bootctl cancel
     rach2-generation cancel
     clear
+    ! armed || fail "the menu slot still has lines of try"
     sync
 }
 
@@ -510,6 +540,8 @@ case "$verb $#" in
             "$new")
                 [ "$(record fallback)" = "$old" ] || fail "the fallback is $(record fallback)"
                 [ "$(sha256sum < "$dir/kernel" | cut -c 1-64)" = "$installed" ] || fail "$dir/kernel is not $installed"
+                # An accept that was cut off leaves none there for net to start.
+                kernel fallback > /dev/null
                 net
                 rach2-bootctl kernel "$dir/kernel"
                 [ "$(slot candidate)" = "$installed" ] || fail "the candidate slot does not read back"

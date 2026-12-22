@@ -48,12 +48,14 @@
 #   check     old, as for R.
 #   commit    old, until its last write, the menu's. After it new.
 #   R         new. If it fails its checks once, the old system on the new kernel;
-#             if that fails too, partition 3 with the old kernel, where `bootctl
-#             trial candidate` and a restart start the old system once more.
+#             if that fails too, partition 3 with the old kernel. When power
+#             cuts had damaged the root image, it mends that and starts the new
+#             system again, once; otherwise it stays, and `bootctl trial
+#             candidate` there and a restart start the old system once more.
 #   check     new once it has passed; before that as for R.
 #   accept    new: the candidate slot is not written. A cut in the middle leaves
 #             the fallback slot, partition 3's, without a kernel until accept
-#             runs again.
+#             runs again, which undo asks for first.
 #   undo      on the trial, old. On the new system, the new system, with either
 #             kernel, until the old one is armed; after that old, which its
 #             boot's checks keep.
