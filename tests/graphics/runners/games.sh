@@ -68,8 +68,10 @@
 # where N is 0, or 139 for the segmentation fault in which 1.4 ends its
 # cleanup, on Debian as here: it frees its meshes through GL functions that
 # SDL has unmapped with its window (dev-log/92-apps/upstream.md). 139 passes
-# only in 1.4 and after the last line of the race's table; any other status
-# fails.
+# only in 1.4 and after the whole of the race's table; any other status
+# fails. The table and the race's figures are read from the log that the game
+# keeps in its home, written without a buffer, which OUT gets as
+# GAME-stdout.log: the fault loses up to 4095 bytes of the game's output.
 set -eu
 
 RUNNER_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -189,6 +191,16 @@ frames()
         }'
 }
 
+# table_whole LOG: whether SuperTuxKart's log has the race's table to its end,
+# which is a row of dashes, the averages under it and an empty line, the
+# last three lines that the game's `profile` component writes.
+table_whole()
+{
+    awk '{ at = index($0, "] profile: ") }
+        at { dashes = means; means = last; last = substr($0, at + 11) }
+        END { exit !(dashes ~ /^-----/ && means ~ /[0-9]/ && last == "") }' "$1"
+}
+
 log=$out/$game.log
 case $game in
     supertuxkart | supertuxkart-i386)
@@ -208,21 +220,25 @@ case $game in
         runner_record "arguments $words"
         # shellcheck disable=SC2086 # the arguments are words
         "$program" $words > "$log" 2>&1 < /dev/null && status=0 || status=$?
-        grep -q 'Number of frames: ' "$log" ||
-            runner_die "$program printed no profile summary, status $status: $(tail -n 3 "$log")"
+        gamelog=${XDG_CONFIG_HOME:-$HOME/.config}/supertuxkart/config-0.10/stdout.log
+        [ -f "$gamelog" ] ||
+            runner_die "$program kept no log of its own, status $status: $(tail -n 3 "$log")"
+        cp "$gamelog" "$out/$game-stdout.log"
+        gamelog=$out/$game-stdout.log
+        grep -q 'Number of frames: ' "$gamelog" ||
+            runner_die "$program printed no profile summary, status $status: $(tail -n 3 "$gamelog")"
         case $status in
             0) ;;
             139)
-                if [ "$version" != 'SuperTuxKart, 1.4' ] ||
-                    ! tail -n 1 "$log" | grep -q 'profile: -----'; then
-                    runner_die "$program died of a segmentation fault that is not 1.4's known one: $(tail -n 3 "$log")"
+                if [ "$version" != 'SuperTuxKart, 1.4' ] || ! table_whole "$gamelog"; then
+                    runner_die "$program died of a segmentation fault that is not 1.4's known one: $(tail -n 3 "$gamelog")"
                 fi
                 ;;
-            *) runner_die "$program failed after its race, status $status: $(tail -n 3 "$log")" ;;
+            *) runner_die "$program failed after its race, status $status: $(tail -n 3 "$gamelog")" ;;
         esac
         runner_record "exit $status"
         echo "games: exit: $game status $status"
-        runner_record "profile $(sed -n 's/.*\(Number of frames: .*\)/\1/p' "$log" | tail -n 1)"
+        runner_record "profile $(sed -n 's/.*\(Number of frames: .*\)/\1/p' "$gamelog" | tail -n 1)"
         race=$(echo "$words" | sed -n 's/.*--profile-time=\([0-9]*\).*/\1/p')
         from=$(cat "$RUNNER_WORK/hud/"* 2>/dev/null | awk -v race="$((race * 1000))" '
             NF { v[++n] = $NF }
