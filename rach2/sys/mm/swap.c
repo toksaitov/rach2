@@ -55,9 +55,9 @@
  * and the writer keeps one request in flight, so its rate is the pages a
  * request carries over the time a request takes: with 32 slots a request
  * carried about 15 pages and the writer spent 87% of its time waiting for
- * requests. A device that takes less splits the request (`transfer`), and
- * so does a disk that runs one command at a time and has had a read in the
- * last 100 ms (`volatile_most`). */
+ * requests. Each run stays within the device's smaller limit. A disk that
+ * runs one command at a time and has had a read in the last 100 ms may
+ * still split the request (`volatile_most`). */
 #define RUN_MOST 256u
 
 /* The ring entries one pass of the writer takes. */
