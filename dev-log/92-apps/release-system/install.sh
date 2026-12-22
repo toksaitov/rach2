@@ -1,7 +1,7 @@
 #!/bin/sh
 #
 # install.sh: install the fix-up of the release 5abdd7f231 on the LENOVO: the
-# system 32cf2zjg with the kernel b793711ae1d3 in the place of jvx87vp0 with
+# system 32cf2zjg with the kernel 698c5e7fb443 in the place of jvx87vp0 with
 # 5a2a9b70ff62. The new system's paths and the kernel's file KERNEL are on the
 # machine already. It sends step.sh there, whose header has the verbs.
 #
@@ -49,7 +49,7 @@
 #
 # What starts next when the power goes, or when a check fails and nothing more
 # is run; "old" is jvx87vp0 with 5a2a9b70ff62 and "new" 32cf2zjg with
-# b793711ae1d3:
+# 698c5e7fb443:
 #
 #   before    old: nothing of the boot was written.
 #   install   old, until its last write, which arms the trial. After it the
@@ -66,9 +66,9 @@
 #             system again, once; otherwise it stays, and undo goes back.
 #   check     new once it has passed; before that as for restart.
 #   accept    new: the candidate slot is not written. From here on partition 3
-#             has the new kernel. A cut in the middle leaves
-#             the fallback slot, partition 3's, without a kernel until accept
-#             runs again, which undo asks for first.
+#             has the new kernel. A cut in the middle leaves the fallback slot,
+#             partition 3's, without a kernel until accept runs again, which
+#             undo asks for first.
 #   volumes   recovery, if it was armed and has not started, and else new. When a
 #             volume is not clean, the machine stays in recovery for a decision,
 #             and restart there starts new.
@@ -89,8 +89,8 @@ OLD=/nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
 NEW=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
 PREVIOUS=/nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
 OLD_KERNEL=5a2a9b70ff62bed62d959c0e14cec4ace3c6fae64c26ffb731d3ec6620c69b5f
-NEW_KERNEL=b793711ae1d3cc0ebe73bb78ff6e18e68f503391749666ce33ffea53e3cad764
-COMMIT=5954a6173022ffcd3c1abc27ed75088f35850e10
+NEW_KERNEL=698c5e7fb443f987af568cf8ba17c5dc9b52565eec49bc9e64b4ca242e276413
+COMMIT=58310f9c657070a036695d6dd33b0cb2c6aeaa25
 NAME=fixup-5abdd7f231
 DIR=/data/nixos/$NAME
 # The services that a release waits for, of `lenovo system-units` in

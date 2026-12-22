@@ -98,8 +98,10 @@
 
 set -eu
 pins=/nix/var/nix/gcroots/release-system
-# Partition 3's root and recovery have the tool under its own name.
+# Partition 3's root and recovery have the tool under its own name, and may have
+# no /run.
 bootctl=$(command -v rach2-bootctl || echo bootctl)
+if [ -d /run ]; then scratch=/run; else scratch=/tmp; fi
 begin='# step.sh try: begin'
 end='# step.sh try: end'
 
@@ -395,7 +397,7 @@ net()
 {
     line
     [ ! -s "${1:-}/words" ] || words=$(cat "$1/words")
-    f=/run/step-menu
+    f=$scratch/step-menu
     raw boot.cfg | LC_ALL=C awk 'BEGIN { RS = "^$" } { sub(/#+$/, ""); printf "%s", $0 }' > $f
     case $(cat $f) in
         *"$begin
@@ -425,7 +427,7 @@ $end")
 # clear: take try's lines out of the menu slot.
 clear()
 {
-    f=/run/step-menu
+    f=$scratch/step-menu
     rest=$(menu)
     printf '%s\n' "${rest:-# empty}" > $f
     stage $f
@@ -479,7 +481,7 @@ installed()
     if [ "$(slot candidate)" != "$1" ]; then
         rach2-bootctl cancel
         net "${2:-}"
-        f=/run/step-kernel
+        f=$scratch/step-kernel
         kernel fallback > $f
         rach2-bootctl kernel $f
         rm -f $f
@@ -577,7 +579,7 @@ case "$verb $#" in
         rest=$(menu)
         ! printf '%s\n' "$rest" | sed '/^# bootctl fsck: armed at /,/^# bootctl fsck: end$/d' | grep -q multiboot ||
             fail "the menu slot starts something else"
-        f=/run/step-menu
+        f=$scratch/step-menu
         # shellcheck disable=SC2016 # GRUB expands the variables
         {
             [ -z "$rest" ] || printf '%s\n' "$rest"
@@ -737,18 +739,21 @@ case "$verb $#" in
             image=${dir%/*}/root.ext2
             loopctl attach "$image" > /dev/null
             n=$(awk -v f="$image" '$NF == f { sub(/^loop/, "", $1); print $1 }' /proc/loop)
-            mkdir -p /tmp/step-image
-            mount -t ext2 -o ro "/dev/loop$n" /tmp/step-image || fail "$image could not be mounted"
-            runs=$(cat /tmp/step-image/etc/rach2/generation)
-            umount /tmp/step-image
+            mkdir -p $scratch/step-image
+            mount -t ext2 -o ro "/dev/loop$n" $scratch/step-image || fail "$image could not be mounted"
+            runs=$(cat $scratch/step-image/etc/rach2/generation)
+            back=$(cat $scratch/step-image/etc/rach2/generation.fallback)
+            umount $scratch/step-image
             loopctl detach "$n"
-            # try's lines would start NEW where the candidate is armed.
-            ! armed || clear
             case $runs in
-                "$old") $bootctl generation none ;;
-                "$new") $bootctl generation fallback ;;
+                "$old") arm=none ;;
+                "$new") arm=fallback ;;
                 *) fail "the running record is $runs" ;;
             esac
+            [ $arm = none ] || [ "$back" = "$old" ] || fail "the fallback record is $back"
+            # try's lines would start NEW where the candidate is armed.
+            ! armed || clear
+            $bootctl generation $arm
             $bootctl kernel "$dir/kernel"
             [ "$(slot candidate)" = "$installed" ] || fail "the candidate slot does not read back"
             sync
@@ -788,6 +793,9 @@ case "$verb $#" in
                 echo "step: restart, then undo again: the next boot is $old with $installed"
                 ;;
             "$old")
+                # First, since `ready` does not tell grub.cfg without the word
+                # from the installed one.
+                [ ! -s "$dir/grub.cfg" ] || lines back "$dir/grub.cfg"
                 if [ "$(slot fallback)" != "$installed" ]; then
                     ! armed || fail "the menu slot has lines of try and the fallback slot another kernel"
                     [ "$(slot candidate)" = "$installed" ] || fail "no slot holds $installed"
@@ -798,7 +806,6 @@ case "$verb $#" in
                 installed "$installed" "$dir"
                 profile "$old"
                 [ ! -s "$dir/release" ] || release < "$dir/release"
-                [ ! -s "$dir/grub.cfg" ] || lines back "$dir/grub.cfg"
                 sync
                 echo "step: back: $old runs, and both slots hold $installed"
                 ;;

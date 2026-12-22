@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""installprove.py: walk install.sh in QEMU, by UEFI, with its ways back.
+
+Usage: python3 -I dev-log/92-apps/release-system/installprove.py disk DIR INSTALLED KERNEL
+       python3 -I dev-log/92-apps/release-system/installprove.py menu DIR
+       python3 -I dev-log/92-apps/release-system/installprove.py states DIR
+       python3 -I dev-log/92-apps/release-system/installprove.py walk DIR WALK...
+
+INSTALLED and KERNEL are the files of the two kernels whose digests install.sh
+names; it names the three systems too.
+
+disk    makes DIR/base.disk by tryprove.py, with INSTALLED in both slots, the old
+        system kept over its fallback and made the system profile, a release's
+        record that names it, and KERNEL in /data/trial/kernel. Then it does
+        `menu`.
+menu    puts rach2.noncq twice on each line of DIR/base.disk's grub.cfg that
+        starts the root, as the LENOVO has it, one of them across the end of a
+        sector, and keeps in DIR/state what undo must bring back.
+states  goes through the install with the power off in place of each restart, and
+        keeps the disk after each part: DIR/armed.qcow2, committed.qcow2,
+        kept.qcow2 and accepted.qcow2, from which the walks start.
+walk    runs the WALKs side by side, RACH2_WORKERS of them at once or 12, each
+        on an overlay of its own, and prints what each step and each start
+        showed, with its seconds. A walk that fails keeps its directory.
+
+forward   the install, both restarts, accept and the volumes' check by recovery,
+          and what of /etc and /var is another than before
+noncq     the same up to the committed system with rach2.noncq left on the lines
+pieces    a start by a line of grub.cfg with a half of the word, which a cut may
+          leave where the word crosses the end of a sector
+wayback   undo of the accepted install, and the install again up to the trial
+early     undo of an armed install before its restart, and on its trial
+late      undo of a committed install before its restart
+fails     a trial that fails its checks and restarts by itself
+refused   the same with check and commit run on it, whose ssh keeps it up
+resets    the committed system reset before its checks, then the old one on the
+          new kernel, twice, with partition 3 after each two, and undo from there
+lower     undo from partition 3 behind a trial
+lowest    undo from partition 3 once the new system was kept
+third     after accept, one start of partition 3, whose kernel is now the new one
+install-N, commit-N, accept-N, take-N, quit-N, undo-N, home-N
+          the power cut before the Nth write of the part; take is the undo of an
+          armed install, quit that of its trial, undo that of the kept system,
+          and home the part after its restart
+torn-words-K
+          the commit's writes of grub.cfg, of which only the first K arrived
+torn-menu-K, torn-clear-K, torn-net-1
+          the write of the menu by the install, the commit and undo, of which
+          only the first K sectors arrived
+torn-kernel, torn-fallback
+          the write of a kernel slot that ended halfway
+
+The kernel of a start is read from the machine's memory, where its commit's name
+is. Status 0 when all passed, 1 when a step failed, 2 for a wrong usage.
+"""
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import tryprove as t  # noqa: E402  pylint: disable=wrong-import-position
+
+b, g, Failed = t.b, t.g, t.Failed
+INSTALL = os.path.join(HERE, "install.sh")
+with open(INSTALL, encoding="ascii") as script:
+    SAID = dict(re.findall(r"(?m)^([A-Z_]+)=(\S+)$", script.read()))
+OLD, NEW, PREVIOUS = SAID["OLD"], SAID["NEW"], SAID["PREVIOUS"]
+HELD, WANT = SAID["OLD_KERNEL"], SAID["NEW_KERNEL"]
+KEPT = "/data/nixos/" + SAID["NAME"]
+FILE = "/data/trial/kernel"
+COMMIT = SAID["COMMIT"]
+RECORD = "commit 5abdd7f231\nmilestone 92\nfull 1\nroot %s\nsystem %s\n" % ("0" * 64, OLD)
+# The commit that each kernel names in its crash record.
+NAMES = {}
+WORD = "rach2.noncq"
+TRY = "try %s %s %s %s -%s" % (NEW, FILE, WANT, HELD, WORD)
+DROP = "commit %s %s %s %s" % (NEW, WANT, HELD, KEPT)
+UNDO = "undo %s %s %s %s" % (OLD, HELD, NEW, KEPT)
+# What a program of the machine is run through, so that the CUTth write of
+# step.sh does not happen and the script ends there.
+SHIM = r"""#!/bin/sh
+me=${0##*/}
+real=$(PATH=${PATH#/run/cut:} command -v "$me")
+case "$me $1" in
+    "rach2-bootctl status" | "rach2-bootctl check-config" | "rach2-generation status") exec "$real" "$@" ;;
+    "python3 -I") case $3 in show | save) exec "$real" "$@" ;; esac ;;
+esac
+n=$(($(cat /run/cut/n) + 1))
+echo $n > /run/cut/n
+[ $n -ne "$CUT" ] || { echo "CUT before: $me $*" >&2; exit 7; }
+exec "$real" "$@"
+"""
+# Files of /etc and /var with their kind, mode, owner, size or target.
+FILES = (r"find /etc /var -xdev \( -path /var/log -o -path /var/cache -o -path /var/tmp \) -prune -o "
+         r"\( -type l -printf '%p %y %l\n' -o -type f -printf '%p %y %m %U %s\n' -o -printf '%p %y %m %U\n' \) | sort")
+
+
+class Machine(t.Machine):
+    """tryprove.py's machine from one of the kept states."""
+
+    uefi = True
+
+    def __init__(self, top, walk, state="base.disk"):
+        super().__init__(top, walk, (PREVIOUS, OLD, NEW))
+        self.top = top
+        if state != "base.disk":
+            os.remove(self.at("disk.qcow2"))
+            b.run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b",
+                  os.path.join(top, state + ".qcow2"), self.at("disk.qcow2"))
+
+    def install(self, *words, status=0):
+        """Run install.sh on this computer; returns what it said."""
+        begin = time.monotonic()
+        env = dict(os.environ, RACH2_MACHINE_ADDRESS="127.0.0.1", RACH2_MACHINE_PORT=str(self.port),
+                   RACH2_MACHINE_KEY=self.at("key"))
+        done = subprocess.run(["sh", INSTALL, *words], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, check=False)
+        said = (done.stdout + done.stderr).decode(errors="replace").strip()
+        self.say("install.sh %s: %.1f s, status %d\n    %s" % (" ".join(words), time.monotonic() - begin,
+                 done.returncode, said.replace("/nix/store/", "").replace("\n", "\n    ")))
+        if done.returncode != status:
+            raise Failed("install.sh %s ended with %d and not %d" % (words[0], done.returncode, status))
+        return said
+
+    def part(self, *words):
+        """Run a part of install.sh that must say it is done."""
+        said = self.install(*words)
+        return said.split("\n")[-1]
+
+    def today(self):
+        """The machine's day."""
+        return self.do("date +%F")
+
+    def kernel(self):
+        """The digest of the kernel that runs, by the commit's name in it."""
+        self.monitor("pmemsave", val=1 << 20, size=16 << 20, filename="memory")
+        with open(self.at("memory"), "rb") as f:
+            memory = f.read()
+        found = [k for k, name in NAMES.items() if name in memory]
+        if len(found) != 1:
+            raise Failed("the memory names %d of the two kernels" % len(found))
+        return found[0]
+
+    def now(self, line, system, kernel, *words, word=None):
+        """Fail unless this start is `system` on `kernel` by UEFI, its line with
+        rach2.noncq `word` times: when none is given, twice with the installed
+        kernel and never with the new one."""
+        begin = time.monotonic()
+        runs = self.do("readlink -f /run/current-system")
+        have = self.kernel()
+        times = line.split().count(WORD)
+        self.say("start: %s on %s, %s %d times: %s" % (runs[11:19], have[:12], WORD, times, b.words(line)))
+        if times != (word if word is not None else 2 if kernel == HELD else 0):
+            raise Failed("the line is another: " + line)
+        if (runs, have) != (system, kernel):
+            raise Failed("this start is not %s on %s" % (system[11:19], kernel[:12]))
+        for w in words:
+            if w not in line.split():
+                raise Failed("the line has no " + w)
+        self.firmware()
+        self.do("systemctl start rach2-health")
+        self.say("    passed its checks %.1f s after it answered" % (time.monotonic() - begin))
+
+    def again(self, reset=False):
+        """Restart, or reset, and return the next start's line."""
+        begin = time.monotonic()
+        if reset:
+            self.reset()
+        else:
+            self.reboot()
+        line = self.up()
+        self.say("%s: %.1f s to ssh" % ("a reset" if reset else "a restart", time.monotonic() - begin))
+        return line
+
+    def off(self):
+        """Switch the machine off by itself."""
+        self.ask("sync; setsid sh -c 'sleep 1; poweroff' > /dev/null 2>&1 < /dev/null &")
+        self.qemu.wait(120)
+
+    def end_at(self, words, n):
+        """Run step.sh up to its Nth write."""
+        self.do("mkdir -p /run/cut; cd /run/cut; cat > shim; chmod 755 shim; echo 0 > n; "
+                "for p in rach2-bootctl rach2-generation nix-env mv python3; do ln -sf shim $p; done", SHIM.encode())
+        with open(t.STEP, "rb") as f:
+            status, said = self.ask("CUT=%d PATH=/run/cut:$PATH sh -s %s" % (n, words), f.read())
+        at = re.search(r"CUT before: .*", said)
+        if not at or not status:
+            raise Failed("step.sh %s has no write %d: %s" % (words.split()[0], n, said[-500:]))
+        self.say("%s ends at its write %d, %s" % (words.split()[0], n, at.group().replace("/nix/store/", "")))
+
+    def cut(self, words, n):
+        """Take the power away before step.sh's Nth write; returns the next
+        start's line."""
+        self.end_at(words, n)
+        return self.again(reset=True)
+
+    def left(self):
+        """The slots, GRUB's block, the menu, the profile and the record."""
+        said = self.do(t.STATE + "\nreadlink -f /nix/var/nix/profiles/system; cat /etc/rach2/release; " +
+                       "(%s) | sha256sum" % "; ".join("dd if=/dev/bootpart bs=512 skip=%d count=1 2> /dev/null" % s
+                                                     for s in menu_at(self.top)))
+        return re.sub(r"(?m)^(# empty|next_entry=)$\n?", "", said + "\n").strip()
+
+    def as_before(self, fallback):
+        """Fail unless the machine is as the release left it, but for the
+        fallback's record. A reset may leave the volumes for e2fsck, which the
+        system then arms for its next restart: it is restarted first, through
+        recovery."""
+        have = self.left()
+        if "rach2_fsck=armed" in have:
+            self.say("    recovery's e2fsck is armed for the next restart")
+            self.now(self.again(), OLD, HELD)
+            have = self.left()
+        if self.do(t.RECORDS).split() != [OLD, fallback]:
+            raise Failed("the records are others")
+        with open(os.path.join(self.top, "state"), encoding="utf-8") as f:
+            was = f.read()
+        if have != was:
+            raise Failed("the state is another:\n%s\nand not\n%s" % (have, was))
+        self.say("    the slots, the block, the menu, the profile and the record are as before")
+
+    def type(self, line):
+        """Type a line at the serial console."""
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(self.at("serial"))
+            s.sendall(line.encode() + b"\n")
+            time.sleep(0.5)
+
+    def expect(self, want, seen):
+        """Wait until the console says `want` after its first `seen` bytes."""
+        end = time.monotonic() + b.PATIENCE
+        while not (found := re.search(want, self.console()[seen:])):
+            if time.monotonic() > end:
+                raise Failed("the console does not say '%s': %s" % (want, self.console()[seen:][-1500:]))
+            time.sleep(0.1)
+        return found.group()
+
+    def third(self, seen, kernel, line):
+        """Wait for partition 3's root on `kernel` after the first `seen` bytes
+        of the console, sign in there and type a line."""
+        said = self.expect(t.SINGLE, seen)
+        self.expect("init: sshd: started", seen)
+        self.expect("login: ", seen)
+        have = self.kernel()
+        self.say("partition 3 on %s: %s" % (have[:12], said))
+        if have != kernel:
+            raise Failed("partition 3 is not on %s" % kernel[:12])
+        self.type("root")
+        self.expect("assword: ", seen)
+        with open(g.PASSWORD, encoding="ascii") as f:
+            self.type(f.read().strip())
+        self.expect("[#] ", seen)
+        self.type(line)
+
+
+def menu_at(top):
+    """The sectors of grub.cfg on the base disk's first partition, by mtools."""
+    said = b.run("mshowfat", "-i", top + "/base.disk@@1M", "::/boot/grub/grub.cfg")
+    runs = re.findall(r"<(\d+)(?:-(\d+))?>", said)
+    with open(top + "/base.disk", "rb") as f:
+        f.seek(1 << 20)
+        boot = f.read(512)
+    if boot[13] != 1:
+        raise Failed("a cluster is not a sector")
+    data = int.from_bytes(boot[14:16], "little") + boot[16] * int.from_bytes(boot[36:40], "little")
+    return [data + c - 2 for a, z in runs for c in range(int(a), int(z or a) + 1)]
+
+
+def menu(top):
+    """Give grub.cfg's lines the word, and keep the state of the machine."""
+    at = os.path.join(top, "grub.cfg")
+    b.run("mcopy", "-n", "-o", "-i", top + "/base.disk@@1M", "::/boot/grub/grub.cfg", at)
+    with open(at, "rb") as f:
+        text = f.read().split(b"\n")
+    for i, line in enumerate(text):
+        if re.match(rb"\s*multiboot2 .* rach2\.slot=(candidate|fallback) ", line) and WORD.encode() not in line:
+            head, tail = line.rstrip().split(b" ramoops.", 1)
+            text[i] = b"%s %s ramoops.%s %s" % (head, WORD.encode(), tail, WORD.encode())
+    for pad in range(1, 513):
+        said = b"\n".join([b"#" + b"-" * pad] + text)
+        if any(m.start() % 512 == 504 for m in re.finditer(rb" rach2\.noncq", said)):
+            break
+    with open(at, "wb") as f:
+        f.write(said)
+    b.run("mcopy", "-o", "-i", top + "/base.disk@@1M", at, "::/boot/grub/grub.cfg")
+    m = Machine(top, "menu")
+    try:
+        m.start()
+        m.now(m.up(), OLD, HELD)
+        with open(os.path.join(top, "state"), "w", encoding="utf-8") as f:
+            f.write(m.left())
+    finally:
+        m.stop()
+        print("\n".join(m.said), flush=True)
+    shutil.rmtree(m.state)
+
+
+def ready(m):
+    """The last writes on the base disk."""
+    with open(os.path.join(m.top, "trial.kernel"), "rb") as f:
+        m.do("mkdir -p /data/trial; cat > %s" % FILE, f.read())
+    m.do("nix-env -p /nix/var/nix/profiles/system --set %s; cat > /etc/rach2/release; sync" % OLD, RECORD.encode())
+
+
+def forward(m):
+    """The way of the morning."""
+    m.start()
+    m.now(m.up(), OLD, HELD)
+    was = m.do(FILES)
+    m.install("before", FILE, "2026-01-01", status=1)
+    m.part("before", FILE, m.today())
+    m.part("install", FILE, m.today())
+    m.part("restart")
+    m.part("check", "trial")
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
+    m.part("commit")
+    m.part("restart")
+    m.part("check", "new")
+    m.now(m.up(), NEW, WANT, "rach2.slot=candidate", "rach2.generation=candidate")
+    m.part("accept")
+    m.say("    " + m.do(t.RECORDS + "; cat /etc/rach2/release; " + t.STATE).replace("\n", "\n    "))
+    m.part("volumes")
+    line = m.up()
+    m.now(line, NEW, WANT, "rach2.slot=candidate")
+    if "rach2.generation=" in line:
+        raise Failed("the start names a record")
+    now = m.do(FILES)
+    changed = sorted(set(was.split("\n")) ^ set(now.split("\n")))
+    m.say("/etc and /var, - before and + after:\n    " + "\n    ".join(
+        ("- " if x in set(was.split("\n")) else "+ ") + x for x in changed))
+    m.install("commit", status=1)
+    m.install("install", FILE, m.today(), status=1)
+
+
+def noncq(m):
+    """The way with the word left on the lines."""
+    m.start()
+    m.now(m.up(), OLD, HELD)
+    m.part("install", FILE, m.today(), "noncq")
+    m.now(m.again(), NEW, WANT, "rach2.slot=trialroot", word=2)
+    m.part("check", "trial")
+    m.part("commit")
+    m.now(m.again(), NEW, WANT, "rach2.slot=candidate", word=2)
+    m.part("check", "new")
+    m.part("undo")
+    m.now(m.again(), OLD, HELD)
+    m.part("undo")
+    m.as_before(NEW)
+
+
+def pieces(m):
+    """The accepted system's lines with what is left of a word whose first
+    sector alone was written."""
+    m.start()
+    m.now(m.up(), NEW, WANT)
+    with open(os.path.join(m.top, "grub.cfg"), "rb") as f:
+        text = f.read()
+    # The line that starts by itself is the first with the word.
+    at = text.index(WORD.encode()) + 8
+    bare = bytearray(re.sub(rb" rach2\.noncq(?= |$)", b" " * 12, text, flags=re.M))
+    bare[at:at + 3] = b"ncq"
+    i = at // 512
+    m.do("dd of=/dev/bootpart bs=512 seek=%d conv=notrunc 2> /dev/null && sync" % menu_at(m.top)[i],
+         bytes(bare[i * 512:i * 512 + 512]))
+    line = m.again()
+    m.now(line, NEW, WANT, "ncq")
+
+
+def wayback(m):
+    """From the accepted install to the release and forward again."""
+    m.start()
+    m.now(m.up(), NEW, WANT)
+    m.part("undo")
+    m.now(m.again(), OLD, HELD, "rach2.generation=fallback")
+    m.part("undo")
+    m.as_before(NEW)
+    m.now(m.again(), OLD, HELD)
+    m.part("check", "old")
+    m.part("install", FILE, m.today())
+    m.now(m.again(), NEW, WANT, "rach2.slot=trialroot")
+    m.part("check", "trial")
+    m.part("commit")
+    m.now(m.again(), NEW, WANT, "rach2.generation=candidate")
+    m.part("accept")
+
+
+def early(m):
+    """undo before the commit."""
+    m.start()
+    m.now(m.up(), OLD, HELD)
+    m.part("install", FILE, m.today())
+    m.part("undo")
+    m.as_before(PREVIOUS)
+    m.part("install", FILE, m.today())
+    m.now(m.again(), NEW, WANT, "rach2.slot=trialroot")
+    m.part("undo")
+    m.now(m.again(), OLD, HELD)
+    m.install("check", "trial", status=1)
+    m.part("check", "old")
+    m.part("undo")
+    m.as_before(PREVIOUS)
+
+
+def late(m):
+    """undo after the commit, before its restart."""
+    m.start()
+    m.now(m.up(), NEW, WANT, "rach2.slot=trialroot")
+    m.part("commit")
+    m.part("undo")
+    m.now(m.again(), OLD, HELD)
+    m.part("undo")
+    m.as_before(PREVIOUS)
+    m.now(m.again(), OLD, HELD)
+
+
+def failing(m):
+    """Start a trial by install.sh's own steps, with a word that has its checks
+    fail."""
+    m.start()
+    m.up()
+    m.step("keep %s %s" % (HELD, KEPT))
+    m.step("try %s %s %s %s systemd.mask=nix-daemon.socket" % (NEW, FILE, WANT, HELD))
+    m.again()
+
+
+def fails(m):
+    """A trial whose checks fail with nobody signed in."""
+    failing(m)
+    starts = m.console().count("nix-init: starting ")
+    begin = time.monotonic()
+    while m.console().count("nix-init: starting ") == starts:
+        if time.monotonic() - begin > b.PATIENCE:
+            raise Failed("the trial did not restart")
+        time.sleep(1)
+    m.say("it restarted by itself after %d s" % (time.monotonic() - begin))
+    m.now(m.up(), OLD, HELD)
+    m.part("undo")
+    m.as_before(PREVIOUS)
+
+
+def refused(m):
+    """A trial whose checks fail while install.sh waits for them."""
+    failing(m)
+    m.install("check", "trial", status=1)
+    m.install("commit", status=1)
+    m.now(m.again(), OLD, HELD)
+    m.part("undo")
+    m.as_before(PREVIOUS)
+
+
+def resets(m):
+    """A committed system that never gets to its checks. Partition 3 mends the
+    image once and starts the new system again, and the second time it stays."""
+    m.start()
+    seen = 0
+    for again in (True, False):
+        for system in (NEW, OLD):
+            said = m.expect(r"nix-init: starting \S+", seen)
+            if system not in said:
+                raise Failed("another system started: " + said)
+            m.say("%s, and a reset 1 s later" % said.replace("/nix/store/", ""))
+            time.sleep(1)
+            seen = len(m.console())
+            m.reset()
+        if again:
+            m.say("partition 3: %s; %s" % (m.expect(t.SINGLE, seen), m.expect("init: return: .*", seen)))
+            seen = len(m.console())
+    m.expect(t.SINGLE, seen)
+    below(m, PREVIOUS, 0)
+
+
+def third(m):
+    """Partition 3 on the new kernel, which accept put in the fallback slot, and
+    the installed system after it."""
+    m.start()
+    m.now(m.up(), NEW, WANT)
+    m.do("rach2-bootctl trial fallback")
+    seen = len(m.console())
+    m.reboot()
+    m.third(seen, WANT, "reboot")
+    m.now(m.up(), NEW, WANT)
+    m.part("check", "new")
+
+
+def below(m, fallback, word):
+    """undo from partition 3, by ssh."""
+    line = m.up()
+    m.say("start: partition 3 on %s: %s" % (m.kernel()[:12], b.words(line)))
+    if "rach2.slot=fallback" not in line or m.kernel() != HELD:
+        raise Failed("this is not partition 3 on the installed kernel")
+    m.install("check", "new", status=1)
+    m.part("undo")
+    m.part("restart")
+    m.now(m.up(), OLD, HELD, word=word)
+    m.part("undo")
+    m.as_before(fallback)
+    m.now(m.again(), OLD, HELD)
+
+
+def lower(m):
+    """Partition 3 behind a trial, whose lines are in the menu."""
+    m.start()
+    m.now(m.up(), NEW, WANT)
+    m.do("rach2-bootctl trial fallback")
+    m.reboot()
+    below(m, PREVIOUS, 2)
+
+
+def lowest(m):
+    """Partition 3 once the new system was kept."""
+    m.start()
+    m.now(m.up(), NEW, WANT)
+    m.do("rach2-bootctl trial fallback")
+    m.reboot()
+    below(m, NEW, 0)
+
+
+def cuts(part, n):
+    """The walk that cuts a part's Nth write."""
+    words = {"install": TRY, "commit": DROP, "quit": UNDO, "undo": UNDO, "home": UNDO, "take": UNDO,
+             "accept": "accept %s %s %s %s %s" % (NEW, OLD, WANT, COMMIT, SAID["NAME"])}
+
+    def once(m):
+        m.start()
+        line = m.up()
+        if part == "home":
+            m.part("undo")
+            line = m.again()
+        m.do("systemctl start rach2-health")
+        if part in ("install", "take"):
+            m.step("keep %s %s" % (HELD, KEPT))
+        if part == "take":
+            m.step(TRY)
+        line = m.cut(words[part], n)
+        runs = m.do("readlink -f /run/current-system")
+        if part in ("install", "commit", "quit", "home") and runs != OLD or part == "accept" and runs != NEW:
+            raise Failed("%s starts" % runs)
+        m.now(line, runs, m.kernel(), word=line.split().count(WORD))
+        if part == "accept":
+            m.part("accept")
+            return
+        said = m.part("undo")
+        if "restart, then undo again" in said:
+            m.now(m.again(), OLD, HELD)
+            said = m.part("undo")
+        if not said.startswith("step: back"):
+            raise Failed("undo did not end: " + said)
+        m.as_before(NEW if part in ("undo", "home") else PREVIOUS)
+
+    once.__name__ = "%s-%d" % (part, n)
+    return once
+
+
+# Shell for the torn writes: the first sector of a file of the boot partition.
+AT = """at() { rach2-bootctl status | awk -v n="$1:" '$2 == n && $3 == "first" { sub(",", "", $5); print $5 }'; }
+"""
+
+
+def torn(what, k=1):
+    """The walk whose write of `what` ended halfway, a menu's after K sectors."""
+    words = {"menu": TRY, "words": DROP, "net": UNDO, "kernel": TRY}
+    # The write of step.sh that comes after the menu's.
+    after = {"menu": 2, "net": 2, "kernel": 4}
+    slot = "rach2-bootctl status | awk '$2 == \"boot.cfg:\" && $3 == \"first\" { sub(\",\", \"\", $5); print $5 }'"
+
+    def once(m):
+        m.start()
+        m.up()
+        m.do("systemctl start rach2-health")
+        if what in ("menu", "kernel"):
+            m.step("keep %s %s" % (HELD, KEPT))
+        if what in ("menu", "clear", "net"):
+            m.do("dd if=/dev/bootpart of=/run/was bs=512 skip=$(%s) count=16 2> /dev/null" % slot)
+            if what == "clear":
+                m.part("commit")
+            else:
+                m.end_at(words[what], after[what])
+            # What was in the sectors that the cut write did not get to.
+            m.do("dd if=/run/was of=/dev/bootpart bs=512 skip=%d seek=$(($(%s) + %d)) conv=notrunc 2> /dev/null; sync"
+                 % (k, slot, k))
+            m.say("only the first %d sectors of the menu's write arrived" % k)
+        elif what == "words":
+            m.end_at(words[what], 2)
+            with open(os.path.join(m.top, "grub.cfg"), "rb") as f:
+                text = f.read()
+            changed = sorted({at // 512 for w in re.finditer(rb" rach2\.noncq", text)
+                              for at in (w.start() + 1, w.end() - 1)})
+            where = menu_at(m.top)
+            for i in changed[k:]:
+                m.do("dd if=%s/grub.cfg of=/dev/bootpart bs=512 skip=%d seek=%d count=1 conv=notrunc 2> /dev/null"
+                     % (KEPT, i, where[i]))
+            m.do("sync")
+            m.say("only the first %d of %d sectors of grub.cfg arrived" % (k, len(changed)))
+        elif what == "kernel":
+            # The candidate slot halfway to the new kernel, as `bootctl kernel` leaves it.
+            m.end_at(words[what], after[what])
+            m.do(AT + "rach2-bootctl env saved_entry fallback; rach2-bootctl cancel; dd if=%s of=/dev/bootpart "
+                 "bs=512 seek=$(at candidate) count=4000 conv=notrunc 2> /dev/null; sync" % FILE)
+        else:
+            # The fallback slot as `bootctl fallback` leaves it.
+            m.do(AT + "dd if=/dev/zero of=/dev/bootpart bs=512 seek=$(at fallback) count=1 conv=notrunc 2> /dev/null; "
+                 "dd if=%s of=/dev/bootpart bs=512 seek=$(($(at fallback) + 1)) skip=1 count=4000 conv=notrunc "
+                 "2> /dev/null; sync" % FILE)
+        line = m.again(reset=True)
+        runs = m.do("readlink -f /run/current-system")
+        m.now(line, runs, m.kernel(), word=line.split().count(WORD))
+        if what == "fallback":
+            m.install("undo", status=1)
+            m.part("accept")
+            return
+        while "restart, then undo again" in m.part("undo"):
+            m.now(m.again(), OLD, HELD)
+        m.as_before(PREVIOUS if what in ("menu", "kernel", "words") or runs == OLD and what == "clear" else NEW)
+
+    once.__name__ = "torn-" + what + ("-%d" % k if what in ("menu", "clear", "net", "words") else "")
+    return once
+
+
+# Each walk and the state it starts from.
+WALKS = [(forward, "base.disk"), (wayback, "accepted"), (early, "base.disk"), (late, "armed"),
+         (fails, "base.disk"), (refused, "base.disk"), (resets, "committed"),
+         (third, "accepted"), (noncq, "base.disk"), (pieces, "accepted"),
+         (lower, "armed"), (lowest, "kept")]
+WALKS += [(cuts("install", n), "base.disk") for n in range(2, 5)]
+WALKS += [(cuts("commit", n), "armed") for n in range(1, 5)]
+WALKS += [(cuts("accept", n), "kept") for n in range(1, 4)]
+WALKS += [(cuts("quit", n), "armed") for n in range(1, 5)]
+WALKS += [(cuts("undo", n), "kept") for n in range(1, 7)]
+WALKS += [(cuts("home", n), "accepted") for n in range(1, 11)]
+WALKS += [(cuts("take", n), "base.disk") for n in range(1, 10)]
+WALKS += [(torn("words", n), "armed") for n in range(1, 8)]
+WALKS += [(torn("menu", n), "base.disk") for n in (1, 2)]
+WALKS += [(torn("clear", n), "armed") for n in (1, 2)]
+WALKS += [(torn("net"), "kept"), (torn("kernel"), "base.disk"), (torn("fallback"), "kept")]
+
+
+def states(top):
+    """Make the disks that the walks start from."""
+    m = Machine(top, "states")
+
+    def keep(name):
+        m.off()
+        shutil.copy(m.at("disk.qcow2"), os.path.join(top, name + ".qcow2"))
+        m.start()
+        return m.up()
+
+    try:
+        m.start()
+        m.now(m.up(), OLD, HELD)
+        m.part("install", FILE, m.today())
+        m.now(keep("armed"), NEW, WANT, "rach2.slot=trialroot")
+        m.part("commit")
+        m.now(keep("committed"), NEW, WANT, "rach2.generation=candidate")
+        m.part("check", "new")
+        m.now(keep("kept"), NEW, WANT)
+        m.part("accept")
+        m.now(keep("accepted"), NEW, WANT)
+    finally:
+        m.stop()
+        print("\n".join(m.said), flush=True)
+    shutil.rmtree(m.state)
+
+
+def walk(top, chosen):
+    """Run the walks side by side; returns whether all passed."""
+    def one(item):
+        way, state = item
+        m = Machine(top, way.__name__, state)
+        begin = time.monotonic()
+        try:
+            way(m)
+            m.say("%s: pass, %d s" % (way.__name__, time.monotonic() - begin))
+            good = True
+        except (Failed, OSError, subprocess.SubprocessError) as why:
+            m.say("%s: fail: %s" % (way.__name__, why))
+            good = False
+        finally:
+            m.stop()
+        print("== %s\n%s\n" % (way.__name__, "\n".join(m.said)), flush=True)
+        if good:
+            shutil.rmtree(m.state)
+        return good
+
+    with ThreadPoolExecutor(int(os.environ.get("RACH2_WORKERS", "12"))) as pool:
+        good = all(list(pool.map(one, chosen)))
+    print("installprove: " + ("pass" if good else "fail"), flush=True)
+    return good
+
+
+def main(args):
+    """Returns the exit status."""
+    chosen = [w for w in WALKS if w[0].__name__ in args[2:]]
+    if not (len(args) == 4 and args[0] == "disk" or len(args) == 2 and args[0] in ("menu", "states") or
+            len(args) > 2 and args[0] == "walk" and len(chosen) == len(args[2:])):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    top = os.path.abspath(args[1])
+    os.makedirs(top, exist_ok=True)
+    try:
+        if args[0] == "disk":
+            kernels = []
+            for path, want in ((args[3], WANT), (args[2], HELD)):
+                if b.digest(path) != want:
+                    raise Failed("%s is not %s" % (path, want))
+                with open(path, "rb") as f:
+                    kernels.append(f.read())
+            # The new system's own paths must be there to be hashed.
+            t.d.LEFT_OUT = re.compile(t.d.LEFT_OUT.pattern.replace("blender|", ""))
+            t.Machine = lambda top, walk, names: Machine(top, walk)
+            t.make_disk(top, (PREVIOUS, OLD, NEW), kernels, ready)
+        for name, digest in (("trial.kernel", WANT), ("installed.kernel", HELD)):
+            with open(os.path.join(top, name), "rb") as f:
+                NAMES[digest] = re.search(rb"build \0([0-9a-f]{12})\0", f.read()).group(1)
+        if args[0] in ("disk", "menu"):
+            menu(top)
+            return 0
+        if args[0] == "states":
+            states(top)
+            return 0
+        return 0 if walk(top, chosen) else 1
+    except (Failed, OSError, subprocess.SubprocessError) as why:
+        print("installprove: fail: %s" % why, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

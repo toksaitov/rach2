@@ -292,15 +292,22 @@ def of_kernel(path):
     return once
 
 
-def make_disk(top, names, kernel):
-    """Make TOP/base.disk."""
-    back, runs, new = names
-    with open(kernel, "rb") as f:
+def kernels_of(path):
+    """The bytes of the trial's kernel, in the file `path`, and of the installed
+    one, which differs from it in its version."""
+    with open(path, "rb") as f:
         trial = f.read()
     if VERSION not in trial:
         raise Failed("the kernel has no version " + VERSION.decode())
-    for name, data in (("trial.kernel", trial),
-                       ("installed.kernel", trial.replace(VERSION, VERSION[:-1] + b"1"))):
+    return trial, trial.replace(VERSION, VERSION[:-1] + b"1")
+
+
+def make_disk(top, names, kernels, ready=None):
+    """Make TOP/base.disk with the bytes of the trial's and of the installed
+    kernel. `ready`, when given, gets the machine for its last writes, once
+    RUNNING runs."""
+    back, runs, new = names
+    for name, data in zip(("trial.kernel", "installed.kernel"), kernels):
         with open(os.path.join(top, name), "wb") as f:
             f.write(data)
     g.BASE_DISK = os.path.join(top, "grub.disk")
@@ -327,6 +334,8 @@ def make_disk(top, names, kernel):
         m.do("systemctl start rach2-health")
         if m.do(RECORDS).split() != [runs, back]:
             raise Failed("the records are not RUNNING and FALLBACK")
+        if ready:
+            ready(m)
         m.ask("poweroff")
         m.qemu.wait(120)
     finally:
@@ -378,7 +387,7 @@ def main(args):
     os.makedirs(top, exist_ok=True)
     try:
         if args[0] == "disk":
-            make_disk(top, args[2:5], args[5])
+            make_disk(top, args[2:5], kernels_of(args[5]))
             return 0
         Machine.uefi = args[0] != "walk"
         return 0 if walk(top, args[2:5], walks) else 1
