@@ -286,9 +286,27 @@ $(IMAGES_DIR)/memory-test.recovery.krffs: $(RECOVERY_IMAGE) krffs/manifests/rach
 	$(MKIMAGE) $(@D)/memory-test/rach2-recovery.manifest $@ 5
 # `tests/run pools`: many pipes, ptys, sockets and processes live at once,
 # and the kernel heap back where it started after a thousand each of pipes,
-# ptys and sockets (see tests/poolprobe.c). They are the guest cases of
+# ptys and sockets (see tests/poolprobe.c), and sockets beside a read tree
+# on a machine with ample free frames. They are the guest cases of
 # tests/cases/guest.pools.json, which etude runs, each in a boot of its own,
-# and have no target here.
+# with a disk of its own for the tree.
+$(CASE_DIR)/heaproom/tree.disk: tests/system/suites.mk $(MKMBR) \
+                               build/krffs/mkfs.krffs build/krffs/stageimage.krffs | preflight
+	@mkdir -p $(@D)
+	@set -e; work=; trap 'test -z "$$work" || rm -rf "$$work"' EXIT; \
+	    trap 'exit 1' HUP INT TERM; work=$$(mktemp -d "$(@D)/work.XXXXXX"); \
+	    dd if=/dev/zero of="$$work/file" bs=1048576 count=9 2>/dev/null; \
+	    i=0; while [ "$$i" -lt 16 ]; do \
+	        name=$$(printf 'd%02d' "$$i"); \
+	        printf 'dir 0755 /%s\nfile 0644 /%s/file %s/file\n' "$$name" "$$name" "$$work"; \
+	        i=$$((i + 1)); \
+	    done > "$$work/tree.manifest"; \
+	    dd if=/dev/zero of="$$work/tree.disk" bs=1048576 count=161 2>/dev/null; \
+	    build/krffs/mkfs.krffs "$$work/tree.disk" --offset 1048576 --size 167772160; \
+	    build/krffs/stageimage.krffs "$$work/tree.manifest" "$$work/tree.disk" \
+	        --offset 1048576 --size 167772160; \
+	    $(MKMBR) --lba "$$work/tree.disk" 2048:327680:7f > /dev/null; \
+	    mv "$$work/tree.disk" $@
 # `tests/run fault`: the two probes whose whole claim is that the kernel killed
 # them. vmfault writes through a pointer in no mapping, and winprobe reads the
 # page-cache window, which belongs to the kernel; the default suite's forkro has

@@ -182,7 +182,7 @@ audio|qemu|core
 input|qemu|core
 netconsole|qemu|core
 crash|qemu|core
-pools|qemu|core
+pools|qemu|core||1024
 diskfull|qemu|core
 fault|qemu|core
 pure64|qemu|full||128|x86_64

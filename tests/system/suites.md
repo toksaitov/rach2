@@ -146,7 +146,7 @@ One line per suite, in the order the pool starts them, from `tests/run inventory
 * `input` (core tier; needs qemu; 128 MiB): the keyboards', mice's and tablet's event devices and OSS's mixer.
 * `netconsole` (core tier; needs qemu; 128 MiB): the kernel log on the wire, in broadcast frames and in UDP datagrams to a target of netconsole=, the cases of tests/cases/machine.netconsole.json.
 * `crash` (core tier; needs qemu; 128 MiB): the dirty-mount flag, a spare mode bit of the root node, untouched by dirtyprobe's clears of the set-id bits and still set after the unclean stop that follows.
-* `pools` (core tier; needs qemu; 128 MiB): many pipes, ptys, sockets and processes live at once, and the kernel heap back where it started after a thousand each of pipes, ptys and sockets (see tests/poolprobe.c).
+* `pools` (core tier; needs qemu; 1024 MiB): many pipes, ptys, sockets and processes live at once, and the kernel heap back where it started after a thousand each of pipes, ptys and sockets (see tests/poolprobe.c), and sockets beside a read tree on a machine with ample free frames.
 * `diskfull` (core tier; needs qemu; 128 MiB): a file system with no room left.
 * `fault` (core tier; needs qemu; 128 MiB): the two probes whose whole claim is that the kernel killed them.
 * `pure64` (full tier; needs qemu; 128 MiB; x86_64 only): the x86-64 kernel without the i386 ABI, built with IA32=0 and booted with ia32_emulation=0, refusing an i386 program's exec with ENOEXEC and int $0x80 with SIGSEGV while 32-bit code still runs.

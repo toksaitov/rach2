@@ -33,6 +33,7 @@ fpuprobe fpu
 limitsprobe limits
 memprobe memory
 poolprobe pools
+musl/heaproommusl pools
 mountprobe mount
 fatwriteprobe fatwrite
 forktest exitline
