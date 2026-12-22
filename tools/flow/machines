@@ -69,6 +69,9 @@ lenovo silent 192.168.0.252
 # native cases bed/* (tests/native/bedcopy.sh).
 lenovo bed /Volumes/storage/rach2-bed
 
+# The directory of the native cases' kept files, copied before the GNU root's update.
+lenovo kept /Volumes/storage/rach2-kept
+
 # The installed root's lines, which the trial and every later boot of the
 # release use, get the words of `boot` and the netconsole that sends the log
 # from the machine's UDP port 6665 to this computer's port `netconsole`,

@@ -222,6 +222,10 @@
 #   keeps the lock through a failure, which may leave a trial armed, and
 #   through a release started again, and removes it once the Lenovo runs the
 #   committed release and names SHA.
+# * keptcopy: before the GNU root's update, put back the native cases' kept
+#   files from `lenovo kept` with the tested tree's keptcopy.sh. The preflight
+#   checks the local copies against that tree's kept.sha256; a failed copy
+#   stops the release before the recovery or install steps.
 # * recovery: the Lenovo boots its recovery system from its recovery
 #   partition; the recovery kernel and image on that partition are replaced
 #   when they differ from the build's, keeping the partition's recovery key
@@ -2948,6 +2952,28 @@ bed_disks()
     say "lenovo: the test bed's disks are in place: $(tr '\n' ' ' < "$state/bedcopy.log")"
 }
 
+# kept_files: put back the native cases' files before the root's update, so
+# that the native case display/kept can tell what the update preserved.
+kept_files()
+{
+    if [ ! -f tests/native/keptcopy.sh ]; then
+        say "keptcopy: the tested tree has no tests/native/keptcopy.sh; leaving out the copy"
+        return 0
+    fi
+    kept_dir=$(setting lenovo kept)
+    if [ -z "$kept_dir" ]; then
+        say "keptcopy: tools/flow/machines has no lenovo kept; leaving out the copy"
+        return 0
+    fi
+    where || fail keptcopy "the machine answered as another machine"
+    [ -n "$now" ] || later "the machine does not answer"
+    [ "$disk" = 0 ] || fail keptcopy "the Lenovo's data partition is not on disk0"
+    sh tests/native/keptcopy.sh "$kept_dir" "$address" "$key" \
+        > "$state/keptcopy.log" 2>&1 ||
+        fail keptcopy "the native cases' files are not in place: $(tail -n 1 "$state/keptcopy.log")"
+    mark keptcopy "the native cases' files are in place"
+}
+
 # drop_accounts: remove the accounts of `lenovo drop-accounts` from the root
 # that the machine runs, the trial boot's, with their homes under /home or the
 # native cases' directory and their groups, as the header's commit says; fail
@@ -3589,6 +3615,28 @@ config_slot()
         fail "$1" "the slot bootctl config writes: $cs_got; an entry left there starts in place of the trial, and bootctl config with a file of one comment removes it"
 }
 
+# kept_preflight: read the digest list from the commit to be released and
+# check the local directory and each file in the list before the build.
+kept_preflight()
+{
+    git -C "$repo" cat-file -e "$sha:tests/native/keptcopy.sh" 2> /dev/null || return 0
+    kept_dir=$(setting lenovo kept)
+    [ -n "$kept_dir" ] || return 0
+    [ -d "$kept_dir" ] || fail preflight "the lenovo kept directory $kept_dir is absent"
+    kp_sums=$(git -C "$repo" show "$sha:tests/native/kept.sha256") ||
+        fail preflight "the tested tree has no tests/native/kept.sha256"
+    kp_sums=$(printf '%s\n' "$kp_sums" | sed -n 's/^\([0-9a-f]\{64\}\)  \(.*\)$/\1 \2/p')
+    [ -n "$kp_sums" ] || fail preflight "tests/native/kept.sha256 names no file"
+    while read -r kp_want kp_name; do
+        [ -f "$kept_dir/$kp_name" ] || fail preflight "the kept file $kp_name is absent from $kept_dir"
+        kp_got=$(shasum -a 256 "$kept_dir/$kp_name") ||
+            fail preflight "the kept file $kp_name could not be read"
+        [ "${kp_got%% *}" = "$kp_want" ] || fail preflight "the kept file $kp_name has the wrong SHA-256"
+    done <<EOF
+$kp_sums
+EOF
+}
+
 # preflight: refuse a machine that answers as another machine, wait for one
 # that does not answer, refuse, on a release beside the demo, a fallback slot
 # without the demo's kernel, refuse, until the trial has passed, a boot entry
@@ -3596,7 +3644,7 @@ config_slot()
 # and, before the release has touched the machine, refuse one
 # that does not run its system, or recovery beside the demo, or has a trial
 # armed, and a release whose native cases need a disk of the test bed that this
-# computer does not keep.
+# computer does not keep, or a kept file absent or of the wrong digest.
 preflight()
 {
     where || fail preflight "the machine at $address is not the Lenovo"
@@ -3626,6 +3674,7 @@ preflight()
                 fail preflight "$sha has no $pf_n, which lenovo system-modules names"
         done
     fi
+    kept_preflight
     git -C "$repo" show "$sha:tests/native/bedcopy.sh" > /dev/null 2>&1 || return 0
     beds=$(setting lenovo bed)
     for f in $(git -C "$repo" show "$sha:tests/kvm/ref/lenovo-bed.sha256" | sed -n 's/^[0-9a-f]\{64\}  //p'); do
@@ -4522,6 +4571,10 @@ main()
     ! runs_failed || tests_failed
     enter_lenovo
     cd "$state/wt" || fail build "no worktree"
+    if ! done_ keptcopy && ! done_ install && ! done_ system &&
+        ! grep -q '^install started ' "$state/record"; then
+        kept_files
+    fi
     listen
 
     if [ -n "$beside" ]; then
