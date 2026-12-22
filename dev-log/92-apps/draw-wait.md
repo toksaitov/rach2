@@ -76,5 +76,27 @@ In QEMU, with four processors, 4 GiB and 3 GiB of swap, all of it takes 14 and a
 
 A picture has some 550 cells. The compositor stayed the same process in every run, no page was refused, and nothing but the load was ended for memory.
 
-* QEMU has no Intel GPU that a compositor can use. So the pattern was drawn by the processor there (`-s`), and its blitter half was compared alone, on the fake chip that draws: 19.6 million pixels in 40 buffers of five sizes, none wrong, and every pixel of the wrong lines found. The compositor's use of its dma-buf has run nowhere yet.
+* QEMU has no Intel GPU that a compositor can use. So the pattern was drawn by the processor there (`-s`), and its blitter half was compared alone, on the fake chip that draws: 19.6 million pixels in 40 buffers of five sizes, none wrong, and every pixel of the wrong lines found. The compositor's use of its dma-buf ran first on the LENOVO.
 * The script fails when it should: on the fake chip as committed, which draws nothing, drawcheck's pixels fail the run. A sign-in during the load ended it, and the machine was clean 5 s later. With somebody signed in at the start it touched nothing.
+
+## On the LENOVO
+
+The whole of `proof.py` passed there on 22 December, 14:44 to 14:59 (UTC+6), on the kernel 5322eaeb9721 with 16 GB of memory and 16 GB of swap. The GPU drew the window and the compositor took its buffer.
+
+| Part | Seen | Wrong |
+|---|---|---|
+| clients, two of drawcheck beside gemforce | 359 million pixels read back | 0 |
+| rounds, five beside 4 GiB in a tmpfs and gemforce | 233 pictures | 0 |
+| full, 160 s, 1.7 GB of swap left at the least | 24 pictures | 0 |
+
+* No call was refused, the compositor stayed the same process, and only processes of the load were ended for memory. The wrong line shown on purpose was found in 3 of 10 pictures.
+* While one call of gemforce waited 3.05 s for the pages of its new buffer, the longest of drawer's 2996 draws took 39.4 ms, and 16.4 ms with a shadow. gemforce's own longest call, 3.6 s, is as long as before the change, 3.55 s: a call still waits for its own pages.
+* The remote desktop's picture still stood still, which the script counts and does not judge:
+
+| Beside | Gaps between new pictures over 1, 2, 5 s | Longest |
+|---|---|---|
+| no load | 0, 0, 0 | 0.26 s |
+| the five rounds | 92, 31, 3 | 5.39 s |
+| memory and swap full | 41, 39, 2 | 5.35 s |
+
+* In the rounds every gap over 2 s began in the first 26 s, while gemforce took its memory. The driver's lock does not explain them: in the round with the longest one no call of gemforce took over 1.6 s, and its batches on buffers it holds, which take the same lock, took 83 ms at most in 165,000 calls.
