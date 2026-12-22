@@ -7,6 +7,8 @@
 # `USE NAME COUNT` for each name that used one hundredth or more, COUNT the
 # processes that have it. `ended` is what BUSY holds and no process alive at
 # the round's end accounts for: programs that came and went, and interrupts.
+# Last comes a line `reaped USE NAME` for each name whose processes waited for
+# children that had used one hundredth or more, those children's own among it.
 
 import os
 import sys
@@ -29,7 +31,7 @@ def usage():
         end = stat.rfind(")")
         field = stat[end + 2:].split()
         name = stat[stat.find("(") + 1:end].replace(" ", "_")
-        out[pid, field[19]] = name, int(field[11]) + int(field[12])
+        out[pid, field[19]] = name, int(field[11]) + int(field[12]), int(field[13]) + int(field[14])
     return out
 
 
@@ -58,9 +60,11 @@ def main():
         now, (busy1, forks1) = usage(), machine()
         at = time.monotonic()
         scale = 100.0 / HZ / (at - then)
-        used, count = {}, {}
-        for key, (name, ticks) in now.items():
-            used[name] = used.get(name, 0) + ticks - last.get(key, (0, 0))[1]
+        used, count, reaped = {}, {}, {}
+        for key, (name, ticks, children) in now.items():
+            was = last.get(key, (0, 0, 0))
+            used[name] = used.get(name, 0) + ticks - was[1]
+            reaped[name] = reaped.get(name, 0) + children - was[2]
             count[name] = count.get(name, 0) + 1
         with open("/proc/uptime") as f:
             up = f.read().split()[0]
@@ -68,6 +72,8 @@ def main():
         lines = ["%.0f %s %d" % (used[n] * scale, n, count.get(n, 0))
                  for n in sorted(used, key=used.get, reverse=True)
                  if used[n] * scale >= 1]
+        lines += ["reaped %.0f %s" % (reaped[n] * scale, n)
+                  for n in sorted(reaped, key=reaped.get, reverse=True) if reaped[n] * scale >= 1]
         spent = (time.process_time() - spent) * 1000
         print("@ %.3f %s %.0f %.0f %d" % (time.time(), up, spent,
               (busy1 - busy) * scale, forks1 - forks))
