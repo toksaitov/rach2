@@ -8,18 +8,19 @@
 #   sh accept.sh run [-c CASES] [-w SECONDS] [-l TMPFS,CYCLER] [-n ROUNDS]
 #                    [-s SHARE] [-u OWNER] [-U PROJECT] [-D SOLUTION]
 #                    [-L PROJECT] [-A ACCOUNT] [-R FILE] [-P RDP-PROBE]
-#                    [-F SECONDS] [-x PROBES] [-d BASE] [-p PORT] [-k KEY]
-#                    [-o OUT] HOST
+#                    [-F SECONDS] [-x PROBES] [-d BASE] [-g NODE] [-p PORT]
+#                    [-k KEY] [-o OUT] HOST
 #   sh accept.sh after [-p PORT] [-k KEY] OUT HOST
 #
-# run copies target.sh, memload.c and the programs' runners to a directory of
-# its own, memaccept-TIME under BASE, /data/trial unless given, on HOST,
-# starts the probes, runs the cases CASES,
-# `1,2,3,4,5` unless given, in that order, fetches the directory into OUT,
-# build/runs/memaccept-TIME of the main checkout unless given, removes it from
-# HOST, and prints the table, which OUT/summary.txt keeps. after reads the
-# boot that followed the run of OUT, as case 4's last part asks, and adds its
-# verdict to the table; run prints the command.
+# run copies target.sh, view.sh, memload.c and the programs' runners to a
+# directory of its own, memaccept-TIME under BASE, /data/trial unless given,
+# on HOST, starts the probes, runs the cases CASES, `1,6,2,3,4,5` unless
+# given, or without 6 when OWNER is `-`, in that order, fetches the directory
+# into OUT, build/runs/memaccept-TIME of the main checkout unless given,
+# removes it from HOST, and prints the table, which OUT/summary.txt keeps. The
+# scratch of the owner's home's view, memaccept-TIME.view beside it, is never
+# fetched. after reads the boot that followed the run of OUT, as case 4's
+# last part asks, and adds its verdict to the table; run prints the command.
 #
 # The probes, each with its log in OUT:
 #   ping   five a second (ping.log); a gap is the time between two replies
@@ -62,7 +63,11 @@
 # `-` the workload's loads alone, a tmpfs of TMPFS MiB and a cycler of CYCLER
 # MiB, 2048 and 4096 unless given; 2 the stall, SHARE percent of its memory
 # files, 50 unless given, or less when BASE's volume lacks the room; 3
-# exhaustion ROUNDS times, 3 unless given; 4 the data; 5 the big lock. A
+# exhaustion ROUNDS times, 3 unless given; 4 the data; 5 the big lock; 6
+# Steam's client on an empty home with the network, whose established
+# connections are counted. Cases 1 and 6 run OWNER's programs in a throwaway
+# view of the home (view.sh), on desktops drawn on NODE, /dev/dri/renderD128
+# unless given, or `pixman` on a machine with no GPU. A
 # case passes when target.sh says PASS and, for case 1, the probes kept to
 # their bounds over its time: no ping gap over 1 s, every ssh probe done
 # within 3 s, no remote desktop connection dropped. Case 3 passes only when
@@ -107,9 +112,9 @@ nap() { perl -MTime::HiRes=sleep -e 'sleep shift if $ARGV[0] > 0' -- "$1"; }
 [ $# -ge 1 ] || usage
 cmd=$1
 shift
-cases=1,2,3,4,5 seconds=1800 loads=2048,4096 rounds=3 share=50 owner='' unity=- rider=- clion=- account=test
+cases='' node=/dev/dri/renderD128 seconds=1800 loads=2048,4096 rounds=3 share=50 owner='' unity=- rider=- clion=- account=test
 pwfile='' probe='' gap=5 leave='' base=/data/trial port=22 key='' out=''
-while getopts c:w:l:n:s:u:U:D:L:A:R:P:F:x:d:p:k:o: o; do
+while getopts c:w:l:n:s:u:U:D:L:A:R:P:F:x:d:g:p:k:o: o; do
     case $o in
         c) cases=$OPTARG ;;
         w) seconds=$OPTARG ;;
@@ -126,6 +131,7 @@ while getopts c:w:l:n:s:u:U:D:L:A:R:P:F:x:d:p:k:o: o; do
         F) gap=$OPTARG ;;
         x) leave=$OPTARG ;;
         d) base=$OPTARG ;;
+        g) node=$OPTARG ;;
         p) port=$OPTARG ;;
         k) key=$OPTARG ;;
         o) out=$OPTARG ;;
@@ -162,7 +168,8 @@ fi
 
 [ "$cmd" = run ] && [ $# -eq 1 ] || usage
 HOST=$1
-case $cases in *[!1-5,]*) usage ;; esac
+case $cases in *[!1-6,]*) usage ;; esac
+case $node in pixman | /dev/dri/render*) ;; *) usage ;; esac
 case $seconds$rounds$share$gap$port in *[!0-9]*) usage ;; esac
 [ "$share" -le 100 ] || usage
 case $base in /*) ;; *) usage ;; esac
@@ -192,7 +199,7 @@ finish()
         # The owners' numbers are the machine's, which this host may not have.
         t "cd $DIR && tar -cf - ." 2> /dev/null | (cd "$out/target" && tar --no-same-owner -xf -) ||
             say "the machine's records could not be fetched"
-        t "sh $DIR/target.sh $DIR clean" || say "clean did not finish; remove $DIR on the machine"
+        t "sh $DIR/target.sh $DIR clean" || say "clean did not finish; remove $DIR and $DIR.view on the machine"
     fi
     exit "$rc"
 }
@@ -201,19 +208,22 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-say "run of $(git -C "$T" rev-parse --short HEAD) on $HOST into $out, cases $cases, probes:${probes:- none}"
+say "run of $(git -C "$T" rev-parse --short HEAD) on $HOST into $out, cases ${cases:-1,6,2,3,4,5}, probes:${probes:- none}"
 t true || fail "$HOST does not answer SSH on port $port"
 if [ -z "$owner" ]; then
     owner=$(t "awk -F: '\$3 == 1000 { print \$1; exit }' /etc/passwd")
     [ -n "$owner" ] || owner=-
 fi
+if [ -z "$cases" ]; then
+    [ "$owner" = - ] && cases=1,2,3,4,5 || cases=1,6,2,3,4,5
+fi
 t "mkdir -p $DIR" || exit 1
 pushed=1
-for f in "$D/target.sh" "$D/memload.c" "$T/nix/apps/rider/desktop.sh" "$T/nix/apps/rider/xtest.py" \
+for f in "$D/target.sh" "$D/view.sh" "$D/memload.c" "$T/nix/apps/rider/desktop.sh" "$T/nix/apps/rider/xtest.py" \
     "$T/nix/apps/unity/editor.sh"; do
     t "cat > $DIR/${f##*/}" < "$f" || fail "could not copy ${f##*/}"
 done
-t "sh $DIR/target.sh $DIR setup $owner" | tee "$out/setup.txt"
+t "sh $DIR/target.sh $DIR setup $owner $node" | tee "$out/setup.txt"
 grep -q '^memaccept: setup: built' "$out/setup.txt" || exit 1
 
 # ------------------------------------------------------------- probes ----
@@ -354,6 +364,7 @@ for n in $(echo "$cases" | tr , ' '); do
         3) set -- exhaust "$rounds" ;;
         4) set -- data ;;
         5) set -- lock ;;
+        6) set -- client 1800 ;;
     esac
     words=''
     for w in "$@"; do words="$words '$w'"; done

@@ -3,12 +3,13 @@
 # target.sh: the machine's half of the memory list's acceptance, which
 # accept.sh copies to the machine and runs there as root, one case a call.
 #
-#   sh target.sh DIR setup OWNER
+#   sh target.sh DIR setup OWNER [NODE]
 #   sh target.sh DIR workload SECONDS UNITY RIDER CLION [TMPFS CYCLER]
 #   sh target.sh DIR stall [SHARE]
 #   sh target.sh DIR exhaust ROUNDS
 #   sh target.sh DIR data
 #   sh target.sh DIR lock
+#   sh target.sh DIR client SECONDS
 #   sh target.sh DIR enrol ACCOUNT PORT < PASSWORD
 #   sh target.sh DIR clock ACCOUNT
 #   sh target.sh DIR clean
@@ -16,12 +17,13 @@
 #
 # DIR is the run's directory, which must be under /data/trial, or on a
 # machine with no such volume a path whose last part begins `memaccept-`, and
-# which setup makes; it holds this script, memload.c, and the runners
+# which setup makes; it holds this script, view.sh, memload.c, and the runners
 # desktop.sh, xtest.py and editor.sh. setup builds memload with the machine's
-# compiler and records the machine: its kernel, Rach2's or Linux's, its
-# owner's account OWNER (`-` for none), its boot, memory, swap areas and their
-# priorities, zswap, the kernel's settings, the protection of its services
-# and the volume that holds DIR.
+# compiler and records NODE, what the programs' desktops draw on,
+# /dev/dri/renderD128 unless given or `pixman`, and the machine: its kernel,
+# Rach2's or Linux's, its owner's account OWNER (`-` for none), its boot,
+# memory, swap areas and their priorities, zswap, the kernel's settings, the
+# protection of its services and the volume that holds DIR.
 #
 # Each case prints `memaccept: case N NAME: PASS: FIGURES` or `FAIL: WHY;
 # FIGURES` as its last line, judged by what the kernel counts and logs, never
@@ -38,7 +40,10 @@
 #             unless given. UNITY is the Unity project, RIDER and CLION a
 #             solution and a project, or `-` for what each opens by itself.
 #             Every program must last to the end, no process be killed, swap
-#             be used and the tmpfs read back whole. With no owner's account,
+#             be used and the tmpfs read back whole. The programs run in a
+#             throwaway view of the owner's home (view.sh), with the loopback
+#             interface alone, and no file of the real home may be newer than
+#             the case's start at its end. With no owner's account,
 #             the tmpfs and the cycler run alone for SECONDS from the start, no
 #             process may be killed and the tmpfs must read back whole.
 #   stall     2: four disposable workers at oom_score_adj 500 touch a working
@@ -59,6 +64,12 @@
 #   lock      5: the longest hold of the big lock that included reclaim or
 #             swap since the boot, from /sys/kernel/debug/mem_lock, at most
 #             16 ms. Its kernel's counts are those since the boot.
+#   client    6: Steam's client, started once on an empty home with the
+#             machine's network, for at most SECONDS: the client must reach
+#             its sign-in window and then hold a TCP connection over the
+#             network. The program that downloads it is 32-bit and the client
+#             may be 64-bit, so the two are counted apart. Only the counts
+#             are written, and nobody signs in.
 #   after     the boot after the run: DIR's volume, whose superblock counts
 #             are BLOCKS and INODES on DEVICE, mounted by Rach2's ext2 with
 #             no fault found.
@@ -206,6 +217,9 @@ case $DIR in *..* | *' '* | *:*) fail "a plain path, please: $DIR" ;; esac
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 ML=$DIR/memload
 STATE=$DIR/state
+# The view's scratch holds copies of sign-ins, so it is beside DIR, which
+# accept.sh fetches, and not in it.
+VIEW=$DIR.view
 
 # Every program the run starts is as killable as one a person starts from
 # the desktop: sshd's protection, which this shell inherits, is not theirs.
@@ -218,6 +232,11 @@ mounts=''
 swapback=''
 case_n=''
 case_name=''
+# viewed: a view of the owner's home is up, or was begun; view_why: what it
+# left wrong at its end.
+viewed=''
+view_why=''
+view_figures=''
 
 # swap_on PATH:PRIORITY: turn an area on again at its priority. An area of a
 # negative priority had the kernel's own, which swapon without -p gives again.
@@ -233,9 +252,12 @@ swap_on()
 finish()
 {
     rc=$?
-    trap - EXIT HUP INT PIPE TERM
+    # A second signal, as from clean, does not cut the cleanup short.
+    trap - EXIT
+    trap '' HUP INT PIPE TERM
     for p in $kids; do kill -TERM "$p" 2> /dev/null; done
     for p in $kids; do wait "$p" 2> /dev/null; done
+    view_end
     for m in $mounts; do umount "$m" 2> /dev/null || umount -l "$m" 2> /dev/null; done
     for a in $swapback; do swap_on "$a"; done
     [ "$(cat "$DIR/case.pid" 2> /dev/null)" != $$ ] || rm -f "$DIR/case.pid"
@@ -248,6 +270,41 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 141' PIPE
 trap 'exit 143' TERM
+
+# view_begin [-e]: make the view of the owner's home, view.sh's `start`, and
+# the stamp that `view_end` compares the real home with. The stamp is two
+# seconds older than the programs, since a file system may keep whole seconds.
+view_begin()
+{
+    : > "$DIR/stamp-$case_n"
+    sleep 2
+    viewed=1
+    _said=$(sh "$DIR/view.sh" start "$@" "$VIEW" "$OWNER" "$DIR" 2>&1) || {
+        view_why=$_said
+        return 1
+    }
+    say "case $case_n: $_said"
+}
+
+# view_end: end the view, remove its scratch and compare the real home with
+# the case's start: view_figures, and view_why when something is wrong. The
+# names of the files written are in DIR/written-N, their count in the output.
+view_end()
+{
+    [ -n "$viewed" ] || return 0
+    _said=$(sh "$DIR/view.sh" stop "$VIEW" 2>&1) || view_why="${view_why:+$view_why; }$_said"
+    viewed=''
+    view_figures=$_said
+    if _said=$(sh "$DIR/view.sh" written "$OWNER" "$DIR/stamp-$case_n" "$DIR/written-$case_n" 2>&1); then
+        :
+    else
+        [ ! -f "$DIR/owner" ] || _said="$_said, which the owner's own session may have written"
+        view_why="${view_why:+$view_why; }$_said"
+    fi
+    say "case $case_n: $view_figures"
+    say "case $case_n: $_said"
+    view_figures="$view_figures; $_said"
+}
 
 # bg COMMAND...: start COMMAND in the background and keep its pid in kids;
 # the pid is left in BG.
@@ -291,8 +348,11 @@ owner_sessions()
 # the case's parent, the SSH session that started it, is still there. On a
 # session of the owner or an event, write DIR/owner and end this case; on a
 # lost parent, end the run's memload processes and this case, so that no case
-# goes on after its connection ends. A reader of each input device keeps its
-# first event in DIR/input.N; a device another program grabs gives none.
+# goes on after its connection ends. When the case itself was killed, end its
+# view, its memload processes and the rest of its process group, which would
+# keep its connection open; clean then removes what is left. A reader of each
+# input device keeps its first event in DIR/input.N; a device another program
+# grabs gives none.
 watch()
 {
     main=$$ parent=$PPID
@@ -307,6 +367,13 @@ watch()
     (
         while :; do
             sleep 5
+            if ! kill -0 "$main" 2> /dev/null; then
+                pkill -TERM -f "^$ML " 2> /dev/null
+                echo "memaccept: the case at pid $main was killed" >&2
+                [ ! -d "$VIEW" ] || sh "$DIR/view.sh" stop "$VIEW" > "$DIR/killed.log" 2>&1
+                pkill -TERM -g 0
+                exit 0
+            fi
             if ! kill -0 "$parent" 2> /dev/null; then
                 pkill -TERM -f "^$ML " 2> /dev/null
                 kill -TERM "$main"
@@ -390,12 +457,12 @@ settle()
 # verdict WHY FIGURES: the case's last line, PASS when WHY is empty and the
 # file system of DIR still takes writes. Once the case has begun, FIGURES end
 # with what the kernel counted since COUNTS0, or since the boot when that is
-# empty.
+# empty, until COUNTS1 when the case read it.
 verdict()
 {
     ro=$(rofs)
     [ -z "$ro" ] || set -- "$ro went read-only${1:+; $1}" "$2"
-    [ -z "${COUNTS0+set}" ] || set -- "$1" "$2; kernel: $(counted "$COUNTS0" "$(counters)")"
+    [ -z "${COUNTS0+set}" ] || set -- "$1" "$2; kernel: $(counted "$COUNTS0" "${COUNTS1:-$(counters)}")"
     if [ -z "$1" ]; then
         say "case $case_n $case_name: PASS: $2"
     else
@@ -436,7 +503,7 @@ services()
 
 do_setup()
 {
-    [ $# -eq 1 ] || fail "usage: target.sh DIR setup OWNER"
+    [ $# -eq 1 ] || [ $# -eq 2 ] || fail "usage: target.sh DIR setup OWNER [NODE]"
     [ -f "$DIR/memload.c" ] || fail "no $DIR/memload.c: accept.sh copies it first"
     chmod 755 "$DIR"
     cc=''
@@ -451,7 +518,7 @@ do_setup()
     grep -q ' /sys/kernel/debug ' /proc/mounts || {
         mount -t debugfs debugfs /sys/kernel/debug && echo "$DIR" > "$DIR/debugfs"
     }
-    owner=$1 owner_uid=''
+    owner=$1 owner_uid='' node=${2:-/dev/dri/renderD128}
     if [ "$owner" != - ]; then
         owner_uid=$(id -u "$owner") || fail "no account $owner"
         OWNER_UID=$owner_uid
@@ -477,6 +544,7 @@ do_setup()
         echo "KERNEL=$kernel"
         echo "OWNER=$owner"
         echo "OWNER_UID=$owner_uid"
+        echo "NODE=$node"
         echo "OWNER_SESSIONS='$owner_sessions'"
         echo "BOOT=$(cat /proc/sys/kernel/random/boot_id)"
         echo "DATA=$data DATA_BLOCKS=$blocks DATA_INODES=$inodes"
@@ -518,11 +586,29 @@ sample()
     done > "$1"
 }
 
+# space: the MiB free on DIR's file system.
+space() { df -Pk "$DIR" | awk 'NR == 2 { print int($4 / 1024) }'; }
+
+# runs: what stands against starting the owner's programs named: a tool this
+# machine lacks, or one of them that runs already.
+runs()
+{
+    _missing='' _why=''
+    for _c in labwc Xwayland python3 runuser nsenter unshare; do
+        command -v "$_c" > /dev/null || _missing="${_missing:+$_missing, }$_c"
+    done
+    [ -z "$_missing" ] || _why="no $_missing: this machine has no desktop to run the programs on"
+    for _p in "$@"; do
+        ! pgrep -u "$OWNER_UID" -f "$_p" > /dev/null || _why="${_why:+$_why; }the owner's $_p runs already"
+    done
+    echo "$_why"
+}
+
 # prompts OUT: the titles of OUT's desktop's windows that ask for a sign-in,
 # a password, a licence or terms.
 prompts()
 {
-    sh "$DIR/desktop.sh" -x "$1" python3 "$DIR/xtest.py" windows 2> /dev/null |
+    sh "$DIR/view.sh" in "$VIEW" sh "$DIR/desktop.sh" -x "$1" python3 "$DIR/xtest.py" windows 2> /dev/null |
         cut -d' ' -f6- | grep -i -E "$TITLES"
 }
 
@@ -536,17 +622,16 @@ do_workload()
     # With no owner's account, the loads run alone, from the start.
     alone=''
     [ "$OWNER" != - ] || alone=1
-    why='' missing=''
-    [ -n "$alone" ] || for c in labwc Xwayland python3 runuser; do
-        command -v "$c" > /dev/null || missing="${missing:+$missing, }$c"
-    done
-    [ -z "$missing" ] || why="no $missing: this machine has no desktop to run the programs on"
-    if [ -z "$why" ] && [ -z "$alone" ]; then
-        for p in rider clion Unity steam; do
-            ! pgrep -u "$OWNER_UID" -f "$p" > /dev/null || why="${why:+$why; }the owner's $p runs already"
-        done
-    fi
+    why=''
+    [ -n "$alone" ] || why=$(runs rider clion Unity steam)
     [ "$unity" != - ] || unity=$(home_of "$OWNER")/Ball
+    # A project elsewhere would be read only, and is no part of the view.
+    [ -n "$alone" ] || for p in "$unity" "$rider" "$clion"; do
+        case $p in - | "$(home_of "$OWNER")"/?*) ;; *) why="${why:+$why; }$p is not in the owner's home" ;; esac
+        case $p in *..*) why="${why:+$why; }a plain path, please: $p" ;; esac
+    done
+    [ -n "$alone" ] || [ "$(space)" -ge 4096 ] || why="${why:+$why; }$(space) MiB free for the view's scratch, which needs 4096"
+    [ -n "$why" ] || [ -n "$alone" ] || view_begin || why=$view_why
     if [ -n "$why" ]; then
         verdict "$why" "nothing was started"
         return 0
@@ -554,25 +639,25 @@ do_workload()
     kill0=$(vmstat oom_kill)
     t0=$(cut -d' ' -f1 /proc/uptime)
     bg sample "$w/samples"
-    half=$((seconds / 2)) heavy='' prompt='' elapsed=0 cycler=''
+    half=$((seconds / 2)) heavy='' prompt='' full='' elapsed=0 cycler=''
     if [ -n "$alone" ]; then
         half=0
         say "case 1: no owner's account: the loads alone, for $seconds s"
     else
         # Each program on a desktop of its own, as #6605's and #6606's runners
-        # start them, with the account's settings, where the owner's licences
-        # are.
-        bg sh "$DIR/editor.sh" -c 'New Scene' "$OWNER" "$unity" "$w/unity" "$seconds" > "$w/unity.log" 2>&1
+        # start them, with the view's copy of the account's settings and
+        # licences.
+        bg sh "$DIR/view.sh" in "$VIEW" sh "$DIR/editor.sh" -n "$NODE" -c 'New Scene' "$OWNER" "$unity" "$w/unity" "$seconds" > "$w/unity.log" 2>&1
         unity_pid=$BG
         set -- rider
         [ "$rider" = - ] || set -- rider "$rider"
-        bg sh "$DIR/desktop.sh" "$OWNER" "$w/rider" $((seconds + 300)) "$@" > "$w/rider.log" 2>&1
+        bg sh "$DIR/view.sh" in "$VIEW" sh "$DIR/desktop.sh" -n "$NODE" "$OWNER" "$w/rider" $((seconds + 300)) "$@" > "$w/rider.log" 2>&1
         rider_pid=$BG
         set -- clion
         [ "$clion" = - ] || set -- clion "$clion"
-        bg sh "$DIR/desktop.sh" "$OWNER" "$w/clion" $((seconds + 300)) "$@" > "$w/clion.log" 2>&1
+        bg sh "$DIR/view.sh" in "$VIEW" sh "$DIR/desktop.sh" -n "$NODE" "$OWNER" "$w/clion" $((seconds + 300)) "$@" > "$w/clion.log" 2>&1
         clion_pid=$BG
-        bg sh "$DIR/desktop.sh" "$OWNER" "$w/steam" $((seconds + 300)) steam > "$w/steam.log" 2>&1
+        bg sh "$DIR/view.sh" in -s "$VIEW" sh "$DIR/desktop.sh" -n "$NODE" "$OWNER" "$w/steam" $((seconds + 300)) steam > "$w/steam.log" 2>&1
         steam_pid=$BG
         say "case 1: unity $unity_pid, rider $rider_pid, clion $clion_pid, steam $steam_pid, for $seconds s"
     fi
@@ -603,6 +688,10 @@ do_workload()
             say "case 1: a window asks for what nobody types: $prompt; the run stops"
             break
         fi
+        if [ "$(space)" -lt 1024 ]; then
+            full="the view's scratch left $(space) MiB free"
+            break
+        fi
     done
     # A desktop's env file stays while its program runs, and editor.sh notes
     # the editor's nodes at the end only while it runs.
@@ -621,7 +710,7 @@ do_workload()
     fi
     statuses=none
     if [ -z "$alone" ]; then
-        [ -z "$prompt" ] || kill -TERM "$unity_pid" 2> /dev/null
+        [ -z "$prompt$full" ] || kill -TERM "$unity_pid" 2> /dev/null
         for p in $unity_pid $rider_pid $clion_pid $steam_pid; do
             wait "$p"
             eval "rc_$p=\$?"
@@ -634,6 +723,9 @@ do_workload()
     fi
     t1=$(cut -d' ' -f1 /proc/uptime)
     settle "memaccept: case 1: end"
+    # The comparison reads every inode of the home, so it comes after the
+    # figures of the load.
+    COUNTS1=$(counters)
     kills=$(kills 0)
     faults=$(faults 0)
     peak=$(awk '$3 - $4 > m { m = $3 - $4 } END { print m + 0 }' "$w/samples")
@@ -643,6 +735,7 @@ do_workload()
     zswp=$(($(echo "$last" | cut -d' ' -f8) - $(echo "$first" | cut -d' ' -f8)))
     why=''
     [ -z "$prompt" ] || why="a prompt: $prompt"
+    [ -z "$full" ] || why="${why:+$why; }$full"
     [ -z "$dead" ] || why="${why:+$why; }ended before the end:$dead"
     case "$statuses" in *' '[1-9]*) why="${why:+$why; }a runner's status was not 0: $statuses" ;; esac
     [ -z "$kills" ] || why="${why:+$why; }the kernel killed: $(echo "$kills" | awk '{ printf "%s%s (%s)", s, $2, $3; s = ", " }')"
@@ -658,8 +751,88 @@ do_workload()
     [ -z "$alone" ] || figures="$(awk "BEGIN { printf \"%.0f\", $t1 - $t0 }") s of the loads alone, with no programs"
     figures="$figures; swap in use at most $peak kB, pswpout +$pswp, zswpout +$zswp; least MemAvailable $(awk 'NR == 1 || $2 < m { m = $2 } END { print m + 0 }' "$w/samples") kB"
     [ -z "$heavy" ] || figures="$figures; cycler: $(tail -n 1 "$w/cycler.out" | sed 's/^memload: cycle: result: //'); tmpfs: ${tmpfs_check#memload: check: }"
+    view_end
+    [ -z "$view_why" ] || why="${why:+$why; }$view_why"
+    [ -n "$alone" ] || figures="$figures; $view_figures"
     verdict "$why" "$figures"
     [ -z "$prompt" ] || exit 4
+}
+
+# ------------------------------------------------------------- case 6 ----
+
+# connected CLASS: the number of TCP connections over the network, the
+# loopback's left out, that the owner's processes named steam whose program is
+# of the ELF class CLASS, 1 for 32-bit and 2 for 64-bit, hold established, and
+# nothing else about them.
+connected()
+{
+    for _p in $(pgrep -u "$OWNER_UID" -x steam); do
+        [ "$(od -An -tu1 -j4 -N1 "/proc/$_p/exe" 2> /dev/null | tr -d ' ')" = "$1" ] || continue
+        find "/proc/$_p/fd" -printf '%l\n' 2> /dev/null | sed -n 's/^socket:\[\([0-9]*\)\]$/socket \1/p'
+    done | cat - /proc/net/tcp /proc/net/tcp6 2> /dev/null | awk '
+        $1 == "socket" { held[$2] = 1; next }
+        $4 == "01" && $10 in held {
+            split($3, at, ":")
+            if (at[1] ~ /7F$/ && (length(at[1]) == 8 || at[1] ~ /^0000000000000000FFFF0000/)) next
+            if (at[1] == "00000000000000000000000001000000") next
+            n++
+        }
+        END { print n + 0 }'
+}
+
+do_client()
+{
+    [ $# -eq 1 ] || fail "usage: target.sh DIR client SECONDS"
+    seconds=$1
+    begin 6 client
+    why=''
+    if [ "$OWNER" = - ]; then
+        why="no owner's account to start Steam in"
+    else
+        why=$(runs steam)
+        command -v steam > /dev/null || why="${why:+$why; }no steam on this machine"
+    fi
+    [ -n "$why" ] || view_begin -e || why=$view_why
+    if [ -n "$why" ]; then
+        verdict "$why" "nothing was started"
+        return 0
+    fi
+    c=$DIR/c
+    mkdir -p "$c" && chmod 755 "$c"
+    bg sh "$DIR/view.sh" in "$VIEW" sh "$DIR/desktop.sh" -n "$NODE" "$OWNER" "$c/steam" $((seconds + 300)) steam \
+        > "$c/steam.log" 2>&1
+    steam_pid=$BG
+    say "case 6: steam $steam_pid on an empty home, for at most $seconds s"
+    t0=$(cut -d' ' -f1 /proc/uptime)
+    elapsed=0 updating=0 window='' readings='' n=0
+    # Six readings of ten seconds follow the sign-in window's opening.
+    while [ "$elapsed" -lt "$seconds" ] && [ "$n" -lt 6 ] && kill -0 "$steam_pid" 2> /dev/null; do
+        bg sleep 10
+        wait "$BG"
+        unkid "$BG"
+        elapsed=$(awk -v t0="$t0" '{ printf "%d", $1 - t0 }' /proc/uptime)
+        now=$(connected 1)
+        if [ -n "$window" ]; then
+            readings="$readings $now+$(connected 2)"
+            n=$((n + 1))
+        else
+            [ "$now" -le "$updating" ] || updating=$now
+            [ -z "$(prompts "$c/steam")" ] || window=$elapsed
+        fi
+    done
+    : > "$c/steam/stop" 2> /dev/null
+    wait "$steam_pid"
+    rc=$?
+    unkid "$steam_pid"
+    settle "memaccept: case 6: end"
+    most=$(echo "$readings" | tr ' ' '\n' | awk -F+ '$1 + $2 > m { m = $1 + $2 } END { print m + 0 }')
+    [ -n "$window" ] || why="no sign-in window in $elapsed s"
+    [ -z "$window" ] || [ "$most" -gt 0 ] || why="the client held no connection with its sign-in window open"
+    [ "$rc" = 0 ] || why="${why:+$why; }the runner's status was $rc"
+    [ -z "$(faults 0)" ] || why="${why:+$why; }bad-access kills: $(faults 0 | wc -l)"
+    view_end
+    [ -z "$view_why" ] || why="${why:+$why; }$view_why"
+    verdict "$why" "established connections: at most $updating of the 32-bit updater's before the sign-in window, which came at ${window:-no} s; then, 32-bit+64-bit,$readings; $view_figures"
 }
 
 # ------------------------------------------------------------- case 2 ----
@@ -1121,17 +1294,28 @@ do_clean()
         kill -TERM "$p" 2> /dev/null
         pkill -TERM -f "^$ML " 2> /dev/null
         _n=0
-        while kill -0 "$p" 2> /dev/null && [ $_n -lt 60 ]; do
+        while kill -0 "$p" 2> /dev/null && [ $_n -lt 300 ]; do
             sleep 1
             _n=$((_n + 1))
         done
         if kill -0 "$p" 2> /dev/null; then
-            say "clean: the case at pid $p, still running, did not end in 60 s"
+            say "clean: the case at pid $p, still running, did not end in 300 s"
         else
             say "clean: the case at pid $p was still running; it ended in $_n s"
         fi
     fi
     pkill -TERM -f "^$ML " 2> /dev/null
+    # A view is left only by a case that was killed before it could end it.
+    left=''
+    if [ -d "$VIEW" ] || [ -f "$DIR/killed.log" ]; then
+        [ ! -d "$VIEW" ] || say "clean: $(sh "$DIR/view.sh" stop "$VIEW" 2>&1)"
+        for s in "$DIR/stamp-6" "$DIR/stamp-1"; do
+            [ -f "$s" ] || continue
+            say "clean: $(sh "$DIR/view.sh" written "$OWNER" "$s" "$DIR/written-${s##*-}" 2>&1)"
+            break
+        done
+        [ ! -d "$VIEW" ] || left=$VIEW
+    fi
     if [ -f "$DIR/enrolled" ]; then
         a=$(cat "$DIR/enrolled")
         # The run's listener, and the remote desktops its connections made,
@@ -1152,7 +1336,6 @@ do_clean()
         rm -rf "$RUNDIR" || say "clean: $RUNDIR could not be removed"
         say "clean: stopped the run's listener and $a's new sessions"
     fi
-    left=''
     if [ -f "$DIR/made" ]; then
         a=$(cat "$DIR/made")
         if id "$a" > /dev/null 2>&1; then
@@ -1192,6 +1375,7 @@ case $CASE in
     exhaust) do_exhaust "$@" ;;
     data) do_data ;;
     lock) do_lock ;;
+    client) do_client "$@" ;;
     enrol) do_enrol "$@" ;;
     clock) do_clock "$@" ;;
     clean)
