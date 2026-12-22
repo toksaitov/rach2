@@ -257,3 +257,31 @@ In the 60 s run two connections in a row had no new picture for more than 5 s. A
 * Every program lived to the end, swap in use was at most 7297848 kB, MemAvailable at least 768328 kB, and `page refusals` stayed at 0.
 * The gap of 4.43 s at 11:25:56 lies between the echoes 6525 and 6526, which took 5 and 2 ms: ping sent nothing in that time. The login loop on the same host began its next login 3.6 s late, while the LENOVO's journal and the case's samples went on, and both clocks agreed before and after. A gap of 3.01 s at 11:18:31 has the same signs, and one of 1.74 s at 11:06:22 is the testing host's clock being set. Why the host stood still is not known.
 * Of 1692 gaps between new pictures on a clock that draws one a second, the median was 1.08 s, 34 were over 1.5 s, 12 over 2 s and none over 5 s. The three longest, 4.91, 3.59 and 2.65 s, came at the three times above; the machine's own longest was 2.50 s.
+
+**Cases 3 and 2.** On the same boot, from 11:38, cases 2 and 3 ran with the memory they ask for by default, and case 2 then again.
+
+| Case | Verdict | Kill, or longest time to a kill | Ping, longest gap | SSH: probes, failed, longest | Remote desktop: connections, dropped |
+|---|---|---|---|---|---|
+| 3 exhaust, three rounds | PASS | 121.4 s | 0.34 s | 182, 0, 2.05 s | 5, 0 |
+| 2 stall, 50% files, 11:38 | FAIL by the kill's time | 88.5 s | 0.33 s | 123, 0, 1.94 s | 5, 0 |
+| 2 stall, `-s 6`, 11:50 | PASS | 35.8 s | 0.50 s | 90, 0, 2.22 s | 3, 0 |
+| 2 stall, 50% files, 11:55 | FAIL by the kill's time | 83.4 s | 0.32 s | 112, 0, 1.92 s | 4, 0 |
+
+* Case 2 wants the kill within 20 to 40 s of the first touch. In both failures it came late, but it was the only kill, of the right process and for the right reason, the load that makes progress lost nothing, and SSH, ping and the remote desktop stayed within their bounds.
+* No earlier run had half of its load in files. The default asks for half, and `target.sh` lowers it when the volume has less than twice the files' size free. The kept records of case 2 before this morning, on the LENOVO and in guests, have 3, 6 or 16%. The LENOVO's /data now has 31 GB free, so the case runs with its default for the first time, and no kernel is known to have passed it so.
+
+**Where the time goes at half files.** The stall load ran twice more, alone, beside `case1-probes/stallsample.py`, and `stallseconds.py` replayed the kernel's rule on the samples. The kills came 84.1 s after the first touch at 50% and 22.3 s at 6%.
+
+| | 50% files | 6% files |
+|---|---|---|
+| swap in use at the first touch | 0.1 GB | 8.0 GB |
+| first page sent to swap, after the first touch | 8 s | before it |
+| seconds of progress by the rule | 18, from 12.1 to 60.1 s, at most 5 s apart | the fill's, the last at 1.3 s |
+| the rule's 20 s began | 64.1 s | 2.3 s |
+| read back from swap, pages a second over 5 s | 170 at 12 s, 2,900 at 40 s, 6,400 at 64 s | 4,900 at 4 s |
+| the machine's full pressure over 10 s | 12% at 20 s, 21% at 40 s, 27% at 64 s, 32% at the kill | 87% at 2 s, 38% at the kill |
+
+* The rule starts its time again at a second that sends out 16 times the pages it reads back from swap. At half files the fill ends with the anonymous half in memory, most of the files out of it and swap empty. The touches then read the files in, and reclaim sends the anonymous pages out for the first time, in bursts of up to 53,000 pages in a second with a second or two of little between them. So few of those pages are wanted back in the first minute that each burst is a second of progress.
+* At 6% the fill itself puts 8 GB in swap, and the touches want it back at once: from 2.3 s on no second sends out 16 times what it reads back.
+* The test of progress is not all that held the kill back. The rule's own pressure, the time in which some processor was full, is not to be read from outside, but at 61.1, 62.1 and 63.1 s no second was one of progress, kswapd was reclaiming, which the rule takes for short memory, and pages were read back, and still the rule's time did not start. Only the pressure is left: it was under 50% then, when the machine's figure was 24%, and reached 50% at 64.1 s, with the machine's at 27%. The machine's figure had not been above 25.1% before, so without the test of progress the rule would probably have started only a few seconds sooner.
+* The machine worked meanwhile: at 50% the four workers together touched 52,000 pages a second on average before the kill, against 35,000 at 6%.
