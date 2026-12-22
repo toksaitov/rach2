@@ -485,6 +485,11 @@ void frame_take_boot(uintptr_t frame)
     }
 }
 
+/* The unmap batches with a take whose flush has not ended, changed under the
+ * big lock: while there is none, no space needs a flush for one
+ * (`batch_late`, `fill_due`). */
+static volatile uint32_t late_batches;
+
 /* Whether the entry `e` maps a page a read brought in zeroed that nothing
  * has stored into since (PTE_ZEROFILL): Linux's zero page. */
 #define PTE_IS_ZERO(e) (((e) & (pte_t)(PTE_ZEROFILL | PTE_DIRTY)) == (pte_t)PTE_ZEROFILL)
@@ -594,11 +599,33 @@ static pte_t entry_for(uint32_t prot, pte_t flags)
  * after which the caller gives its frame back and resolves again; -1 with
  * no memory for a table, marked as out of memory (`table_refused`). x86
  * caches no translation of an entry that is not present, so nothing is
- * flushed.
+ * flushed but what a take by reclaim may have left (`fill_due`).
  */
 static int install_new(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flags)
 {
     return install_entry(mm, page, phys, flags, NULL);
+}
+
+/**
+ * Whether a fault that found an entry of `mm` empty, under the page-table
+ * lock, must let the lock go, flush the page and look again before it fills
+ * the entry: reclaim may have taken a page of zeros from it and left the
+ * flush to its batch, and a thread on another processor that is told of a
+ * store to the new page would go on reading the zeros. A swap entry in its
+ * place makes the fault wait instead, and Linux never takes its zero page. A
+ * private file's page has the same window, here as on Linux
+ * (mm/rmap.c:2085 of 6.18.67). `*flushed` is the count of takes a flush has
+ * answered, the space's `late_flushed` at first and then the count this has
+ * asked for. */
+static int fill_due(const struct mm *mm, uint32_t *flushed)
+{
+    uint32_t late = mm->late;
+
+    if (late_batches == 0 || late == *flushed || (int32_t)(mm->late_empty - *flushed) <= 0) {
+        return 0;
+    }
+    *flushed = late;
+    return 1;
 }
 
 /**
@@ -614,10 +641,16 @@ static int install_new(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flag
 static int install_entry(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flags,
                          const uint32_t *seq)
 {
-    uint32_t lock = mm_ptl_lock(mm);
+    uint32_t flushed = mm->late_flushed, lock = mm_ptl_lock(mm);
     pte_t *table = mmu_user_table(mm->dir, page, 1);
     int rc = -1;
 
+    while (table && table[MMU_INDEX(page)] == 0 && fill_due(mm, &flushed)) {
+        mm_ptl_unlock(mm, lock);
+        paging_flush_dir(mm->dir, page);
+        lock = mm_ptl_lock(mm);
+        table = mmu_user_table(mm->dir, page, 1);
+    }
     if (table) {
         rc = table[MMU_INDEX(page)] != 0 || (seq && mm->zaps != *seq);
         if (rc == 0) {
@@ -1789,11 +1822,17 @@ static int huge_promote(page_dir_t *dir, uintptr_t start, int flush)
  */
 static int huge_install(struct mm *mm, uintptr_t start, uintptr_t base, pte_t flags)
 {
-    uint32_t lock = mm_ptl_lock(mm);
+    uint32_t flushed = mm->late_flushed, lock = mm_ptl_lock(mm);
     pte_t *table = mmu_user_table(mm->dir, start, 1);
     uint32_t i;
     int rc = -1;
 
+    while (table && fill_due(mm, &flushed)) {
+        mm_ptl_unlock(mm, lock);
+        paging_flush_range(mm->dir, start, start + HUGE_SPAN);
+        lock = mm_ptl_lock(mm);
+        table = mmu_user_table(mm->dir, start, 1);
+    }
     if (table) {
         for (i = 0; i < HUGE_PAGES && table[i] == 0; i++) {
         }
@@ -2257,17 +2296,14 @@ int unmap_batch_swap(uintptr_t phys, int unmapped)
     return 0;
 }
 
-/* The unmap batches with a take whose flush has not ended, changed under the
- * big lock: while there is none, no space needs a flush for one
- * (`batch_late`). */
-static volatile uint32_t late_batches;
-
 /** Count the entry `old`, which a take has just cleared, among those of
  * `mm` whose flush waits (`struct mm`'s `late`), and the running thread's
  * batch among those with such a flush to make, when the entry was present
- * and the thread has a batch. The caller holds the big lock and the
- * page-table lock it cleared the entry under. */
-static void take_late(struct mm *mm, pte_t old)
+ * and the thread has a batch; `emptied` says that the page was one of zeros
+ * and its entry is empty now, so that a fault waits for nothing before it
+ * fills it. The caller holds the big lock and the page-table lock it cleared
+ * the entry under. */
+static void take_late(struct mm *mm, pte_t old, int emptied)
 {
     struct unmap_batch *b = current_proc ? current_proc->unmap_batch : NULL;
 
@@ -2275,6 +2311,9 @@ static void take_late(struct mm *mm, pte_t old)
         return;
     }
     mm->late++;
+    if (emptied) {
+        mm->late_empty = mm->late;
+    }
     if (!b->late) {
         b->late = 1;
         late_batches++;
@@ -2329,7 +2368,7 @@ static int take_file_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t
     }
     if (rc == 0) {
         *e = 0;
-        take_late(mm, old);
+        take_late(mm, old, 0);
         rmap_entry(dir, va, old, 0, RMAP_FILE);
         rss_count(dir, rss_kind(r, phys), -pte_resident(old));
     }
@@ -2364,36 +2403,6 @@ int paging_take_shmem(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     return take_file_entry(mm, va, phys, left, TAKE_MEMORY);
 }
 
-/** Put `now` in place of the entry `*e`, which held `old` when it was read,
- * and give what it held last: by an exchange, since a store another
- * processor makes meanwhile sets the dirty bit, which tells a written page
- * from one of zeros. The caller holds the page-table lock. */
-static pte_t take_exchange(pte_t *e, pte_t old, pte_t now)
-{
-    while (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old, (uintptr_t)now) !=
-           (uintptr_t)old) {
-        old = *(volatile pte_t *)e;
-    }
-    return old;
-}
-
-/** Empty the entry of `mm` at `va` that `paging_swap_entry` gave the swap
- * entry `swp` of `slot` in the place of a page of zeros, now that no
- * processor holds the page's translation, unless a fault has read the page
- * back meanwhile. The caller holds the big lock and the regions' lock. */
-static void take_emptied(struct mm *mm, uintptr_t va, pte_t swp, swap_slot_t slot)
-{
-    uint32_t lock = take_lock(mm);
-    pte_t *e = user_pte(mm->dir, va);
-
-    if (e && *e == swp) {
-        *e = 0;
-        swap_slot_unuse(slot);
-        mm_swap_add(mm->dir, -1);
-    }
-    mm_ptl_unlock(mm, lock);
-}
-
 int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *left, void *arg)
 {
     swap_slot_t slot = *(const swap_slot_t *)arg;
@@ -2402,8 +2411,8 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     const vma_t *r;
     uint32_t lock;
     pte_t *e;
-    pte_t old;
-    int rc = 0, zero = 0;
+    pte_t old, now;
+    int rc = 0;
 
     va &= ~(uintptr_t)(PAGE_SIZE - 1);
     if (!dir || mm->reaped) {
@@ -2434,12 +2443,22 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
         rc = RMAP_KEEP;
     }
     if (rc == 0) {
-        old = take_exchange(e, old, swp);
-        zero = PTE_IS_ZERO(old);
-        mm_swap_add(dir, 1);
-        if (!zero) {
-            take_late(mm, old);
+        /* An exchange: a store another processor makes meanwhile sets the
+         * dirty bit, which tells a written page from one of zeros. */
+        for (;;) {
+            now = PTE_IS_ZERO(old) ? 0 : swp;
+            if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)old, (uintptr_t)now) ==
+                (uintptr_t)old) {
+                break;
+            }
+            old = *(volatile pte_t *)e;
         }
+        if (now == 0) {
+            swap_slot_unuse(slot);
+        } else {
+            mm_swap_add(dir, 1);
+        }
+        take_late(mm, old, now == 0);
         rmap_entry(dir, va, old, 0, RMAP_ANON);
         rss_count(dir, MM_RSS_ANON, -pte_resident(old));
     }
@@ -2447,14 +2466,11 @@ int paging_swap_entry(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
     if (rc != 0) {
         return rc;
     }
-    if ((old & PTE_P) && !zero && take_defer(dir, va, phys, left)) {
+    if ((old & PTE_P) && take_defer(dir, va, phys, left)) {
         return 0;
     }
     if (old & PTE_P) {
         take_flush(dir, va);
-    }
-    if (zero) {
-        take_emptied(mm, va, swp, slot);
     }
     *left = paging_unref_left(phys);
     return 0;

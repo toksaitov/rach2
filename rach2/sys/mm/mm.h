@@ -93,6 +93,10 @@ struct mm {
      * flushes it whole (`batch_late`), as Linux's tlb_flush_batched has
      * flush_tlb_batched_pending do. */
     uint32_t late, late_flushed;
+    /* What `late` was once it had counted the last take that left an entry
+     * empty, a page of zeros': past `late_flushed`, a fault that fills an
+     * empty entry flushes its page first (`fill_due`). */
+    uint32_t late_empty;
     /* The changes of present pages under way and finished that holders of
      * `mmap_lock` to read make, a copy-on-write break and a truncation's
      * cut, each counted from before its notice to after its entry
