@@ -641,7 +641,7 @@ do_workload()
     kill0=$(vmstat oom_kill)
     t0=$(cut -d' ' -f1 /proc/uptime)
     bg sample "$w/samples"
-    half=$((seconds / 2)) heavy='' prompt='' full='' elapsed=0 cycler=''
+    half=$((seconds / 2)) heavy='' prompt='' asks='' looks=0 full='' elapsed=0 cycler=''
     if [ -n "$alone" ]; then
         half=0
         say "case 1: no owner's account: the loads alone, for $seconds s"
@@ -663,7 +663,7 @@ do_workload()
         steam_pid=$BG
         say "case 1: unity $unity_pid, rider $rider_pid, clion $clion_pid, steam $steam_pid, for $seconds s"
     fi
-    while [ "$elapsed" -lt "$seconds" ]; do
+    while [ "$elapsed" -lt "$seconds" ] || [ -n "$asks" ]; do
         if [ -z "$heavy" ] && [ "$elapsed" -ge "$half" ]; then
             heavy=1
             mkdir -p "$w/tmpfs"
@@ -682,10 +682,18 @@ do_workload()
         # of their own, and the programs' desktops end at SECONDS + 300 by it.
         elapsed=$(awk -v t0="$t0" '{ printf "%d", $1 - t0 }' /proc/uptime)
         [ -z "$alone" ] || continue
+        # Steam's client shows its sign-in window for 5 s as it starts offline,
+        # and longer under load, so a window asks once five looks in a row,
+        # two minutes, have found it.
+        seen=''
         for d in rider clion steam; do
             t=$(prompts "$w/$d" | head -n 1)
-            [ -z "$t" ] || prompt="$d: $t"
+            [ -z "$t" ] || seen="$d: $t"
         done
+        [ "$seen" = "$asks" ] || looks=0
+        looks=$((looks + 1)) asks=$seen
+        [ -z "$asks" ] || say "case 1: at $elapsed s a window with the title of a question, look $looks of 5: $asks"
+        [ -z "$asks" ] || [ "$looks" -lt 5 ] || prompt=$asks
         if [ -n "$prompt" ]; then
             say "case 1: a window asks for what nobody types: $prompt; the run stops"
             break
