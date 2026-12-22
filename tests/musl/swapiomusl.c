@@ -46,8 +46,9 @@
  * It prints SWAPIOMUSL OK and exits 0 when every check held, or SWAPIOMUSL
  * FAIL with the reason of each that failed and exits 1. Run it as root on a
  * machine of 128 MiB with no other area on, from the debug shell, with an
- * area of 4 MiB, which the full row's filler fills long before the 20 seconds
- * of stall after which the kernel ends a workload (rach2/sys/mm/Readme.md).
+ * area of 16 MiB. The bounded fillers have room for the writer's queued
+ * pages without reaching the rule of swap nearly full. Each row begins with
+ * the pressure of its predecessor below the stall rule's limit.
  * Boot with
  *
  *     rach2.blocklag=1 rach2.lagdeadline=100000 rach2.rescue
@@ -122,6 +123,62 @@ static long field(const char *path, const char *name)
     }
     fclose(f);
     return v;
+}
+
+/** Wait a hundredth of a second before the next look at a count or a
+ * state. */
+static void nap(void)
+{
+    /* interval: counts and thread states are looked at every 10 ms */
+    usleep(10000);
+}
+
+/** Read the whole percent of full pressure over the last ten seconds. */
+static long full_pressure(void)
+{
+    char line[160];
+    FILE *f = fopen("/proc/pressure/memory", "r");
+    long full = -1;
+
+    if (!f) {
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "full avg10=", 11) == 0) {
+            full = strtol(line + 11, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return full;
+}
+
+/** Begin a new fill after the previous one has given back its slots and
+ * the full pressure is under 25%, half the stall rule's limit, so that the
+ * rule's one-second sample has seen the end of the shortage. The rows
+ * read their regions whole before this, so their pages need no slot. */
+static void between_fills(void)
+{
+    long total = field("/proc/meminfo", "SwapTotal"), full;
+    unsigned int looks = 0;
+
+    for (;;) {
+        full = full_pressure();
+        if (full < 0 || total <= 0) {
+            miss("cannot read swap or memory pressure");
+            return;
+        }
+        if (field("/proc/meminfo", "SwapFree") == total &&
+            field("/proc/meminfo", "SwapCached") == 0 && full < 25) {
+            return;
+        }
+        if (++looks % 200 == 0) {
+            printf("swapiomusl: waiting before the next fill: full %ld%%, SwapFree %ld kB\n", full,
+                   field("/proc/meminfo", "SwapFree"));
+            fflush(stdout);
+        }
+        nap();
+    }
 }
 
 /** The value `name` of the lag device's control file, or -1. */
@@ -372,9 +429,11 @@ static int fill(long pages, unsigned long most_mib)
 static void push(long pages, const char *what)
 {
     long mem = field("/proc/meminfo", "MemTotal") / 1024;
-    int status = fill(pages, (unsigned long)mem * 2u);
+    int status;
     char why[160];
 
+    between_fills();
+    status = fill(pages, (unsigned long)mem * 2u);
     if (status < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         snprintf(why, sizeof(why), "%s: the filler that pushes %ld pages to swap ended with 0x%x",
                  what, pages, status);
@@ -389,7 +448,7 @@ static void push(long pages, const char *what)
 static void row_full(void)
 {
     long mem = field("/proc/meminfo", "MemTotal") / 1024,
-         swap = field("/proc/meminfo", "SwapTotal");
+         swap = field("/proc/meminfo", "SwapTotal"), kills = field("/proc/vmstat", "oom_kill_swap");
     struct region r;
     int status;
     char why[160];
@@ -408,7 +467,7 @@ static void row_full(void)
                         (WIFEXITED(status) && WEXITSTATUS(status) == 3))) {
         miss("full: the filler was neither killed nor refused memory");
     }
-    if (*least_swap_free > swap / 4) {
+    if (*least_swap_free > swap / 4 && field("/proc/vmstat", "oom_kill_swap") <= kills) {
         miss("full: the swap was not nearly full when the filler ended");
     }
     progress("full: after the filler");
@@ -418,10 +477,8 @@ static void row_full(void)
 }
 
 /** Writes that fail: every one, then every 100th, then none; the region
- * reads back whole after each. The lag device moves a page a request, and a
- * run the writer gathers fails whole when one of its pages does, so with
- * every 100th failing about a third of the runs of 32 pages are tried
- * again. */
+ * reads back whole after each. The lag device moves a page a request,
+ * and the writer retries the pages whose requests failed. */
 static void row_write_errors(void)
 {
     long mem = field("/proc/meminfo", "MemTotal") / 1024,
@@ -436,6 +493,7 @@ static void row_write_errors(void)
         miss("write errors: the region could not be mapped");
         return;
     }
+    between_fills();
     lag_must("fail_writes 1");
     out0 = field("/proc/vmstat", "pswpout");
     status = fill(1L << 30, (unsigned long)(mem + swap / 1024) + 64u);
@@ -658,14 +716,6 @@ static void row_read_errors(void)
     progress("read errors: after the child");
     region_check(&r, "read errors: the region in the checker");
     region_drop(&r);
-}
-
-/** Wait a hundredth of a second before the next look at a count or a
- * state. */
-static void nap(void)
-{
-    /* interval: counts and thread states are looked at every 10 ms */
-    usleep(10000);
 }
 
 /** Wait until the swap writer has written nothing for ten looks and no
@@ -1058,6 +1108,11 @@ static int checker(const char *device)
     if (swapon(device, 0) != 0) {
         snprintf(why, sizeof(why), "swapon %s: errno %d", device, errno);
         miss(why);
+        return 1;
+    }
+    if (field("/proc/meminfo", "SwapTotal") < 16 * 1024 - 4) {
+        miss("the swap area must be at least 16 MiB");
+        swapoff(device);
         return 1;
     }
     if (lag_set("lag 1") != 0 || lag_set("hold 0") != 0) {

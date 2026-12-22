@@ -8,7 +8,8 @@
  * Usage: swapmusl DEVICE [EXT2DEVICE]
  *
  * DEVICE is a block device that mkswap(8) has prepared, since the ordinary
- * kernel takes no raw write to a disk. EXT2DEVICE, when given, is an ext2
+ * kernel takes no raw write to a disk. Use an area of at least 128 MiB on
+ * a machine of 128 MiB. EXT2DEVICE, when given, is a 192 MiB ext2
  * volume that the check mounts on /tmp/swapmusl.mnt, makes a swap file of
  * SWAP_FILE_MIB on, with the header written by the check, and runs the same
  * checks on before it removes the file and unmounts the volume.
@@ -51,7 +52,7 @@
 #define CHUNK         (1024ul * 1024ul)
 #define CHUNKS_MOST   4096ul /* 4 GiB, past any machine this runs on */
 #define FILL_SWAPPED  4096l  /* pages, 16 MiB */
-#define SWAP_FILE_MIB 48ul
+#define SWAP_FILE_MIB 160ul
 #define MOUNT_DIR     "/tmp/swapmusl.mnt"
 #define SWAP_FILE     MOUNT_DIR "/swapfile"
 #define FILL_SEED     0x13579bdfu /* every page, written by the fill */

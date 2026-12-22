@@ -206,10 +206,10 @@ The manual check
 .Pa tests/musl/swapmusl.c ,
 run from the debug shell of a QEMU machine of 128 MiB as
 .Ql exec /musl/swapmusl /dev/disk0 /dev/disk1
-with a disk that
+with a disk of at least 128 MiB that
 .Xr mkswap 1
-has prepared and a second that holds an ext2 volume of 4 KiB blocks, fills
-more memory than the machine has with distinct patterns, through a fork
+has prepared and a second that holds an ext2 volume of 192 MiB with 4 KiB
+blocks, fills more memory than the machine has with distinct patterns, through a fork
 and its copies, on the partition and then on a swap file it makes on the
 volume, and checks every page, the counts in
 .Pa /proc ,
@@ -256,7 +256,7 @@ run from the debug shell of a QEMU machine of 128 MiB booted with
 .Ql rach2.blocklag=1 rach2.lagdeadline=100000
 as
 .Ql exec /musl/swapiomusl /dev/disk0p1
-with a partition of 4 MiB that
+with a partition of 16 MiB that
 .Xr mkswap 1
 has prepared, drives the lag device's control file
 .Pa /sys/kernel/debug/block/lag
