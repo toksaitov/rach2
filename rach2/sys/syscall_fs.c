@@ -6128,7 +6128,7 @@ static void open_copy_up_ino(const struct vfs_ref *ref, struct open_file *ofd)
 {
     struct vfs_stat st;
 
-    if (overlay_map_upper(ref->mnt, ofd->fhandle) && vfs_getattr(ref->mnt, ref->node, &st) == 0) {
+    if (overlay_upper(ref->mnt, ofd->fhandle) && vfs_getattr(ref->mnt, ref->node, &st) == 0) {
         ofd->ino = st.ino;
     }
 }
@@ -9076,6 +9076,17 @@ long sys_syncfs(isr_params_t *params)
     return rc ? rc : seen;
 }
 
+/** The description by which the file page cache reads and keeps the file of
+ * `ofd`, and which has the readahead of its reads: that of the file behind an
+ * overlay's (`overlay_behind`), as Linux's `ovl_read_iter` reads through its
+ * backing file, and `ofd` itself on any other type. */
+static struct open_file *file_cached(struct open_file *ofd)
+{
+    const struct fd_entry *behind = ofd->vmnt ? overlay_behind(ofd->vmnt, ofd->fhandle) : NULL;
+
+    return behind ? behind->ofd : ofd;
+}
+
 /* The advice of posix_fadvise(2), as x86 numbers it. */
 #define POSIX_FADV_NORMAL_     0u
 #define POSIX_FADV_RANDOM_     1u
@@ -9120,7 +9131,8 @@ long sys_readahead(isr_params_t *params)
  * RANDOM. WILLNEED queues the range's reads and DONTNEED drops its pages
  * from the file page cache (`filecache_willneed`, `filecache_dontneed`);
  * NOREUSE changes nothing, as on Linux, whose flag only its page ageing
- * reads.
+ * reads. A file of an overlay passes its advice to the file behind it
+ * (`file_cached`), as Linux's `ovl_fadvise` does.
  */
 long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice)
 {
@@ -9140,7 +9152,7 @@ long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice)
     if (len < 0 || advice > POSIX_FADV_NOREUSE_) {
         return -EINVAL;
     }
-    ofd = e->ofd;
+    ofd = e->ofd ? file_cached(e->ofd) : NULL;
     if (!ofd) {
         return 0;
     }
@@ -10209,7 +10221,8 @@ static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_
 
 /**
  * Read up to `count` bytes of the file of `ofd` at `pos` into the user's
- * `buf` through the file page cache (`filecache_file_read`) or the file
+ * `buf` through the file page cache (`filecache_file_read`), which may know
+ * it by the file behind it (`file_cached`), or the file
  * system, which a caller without the big lock reaches with it, since the
  * type then writes the user's buffer itself. An O_DIRECT read of a type
  * whose O_DIRECT goes to the device (`direct_to_device`) goes around the
@@ -10227,16 +10240,19 @@ static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_
 static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t count,
                                uint64_t pos)
 {
+    struct open_file *cached = file_cached(ofd);
+    struct filecache_cut cut;
     uint32_t done = 0, piece;
     int32_t r = 0;
     int big, paged;
 
-    if (!direct_to_device(ofd) && filecache_file_read(ofd, buf, count, pos, &r, file_read_cut)) {
+    cut.ask = file_read_cut;
+    cut.of = ofd;
+    if (!direct_to_device(ofd) && filecache_file_read(cached, buf, count, pos, &r, &cut)) {
         return r;
     }
     big = !bkl_held();
-    paged = vfs_mount_base(ofd->vmnt)->type == &vfs_ext2_type ||
-            overlay_map_upper(ofd->vmnt, ofd->fhandle);
+    paged = vfs_mount_base(cached->vmnt)->type == &vfs_ext2_type;
     if (big) {
         bkl_enter();
     }
@@ -10388,7 +10404,8 @@ static int file_try_read_hit(fd_entry_t *entry, char __user *buf, uint32_t count
         *got = -EINVAL;
         return 1;
     }
-    if (!file_read_cut(ofd) && filecache_read_hit(ofd, buf, count, at ? *at : ofd->offset, got)) {
+    if (!file_read_cut(ofd) &&
+        filecache_read_hit(file_cached(ofd), buf, count, at ? *at : ofd->offset, got)) {
         return 1;
     }
     fd_ofd_unlock(ofd);

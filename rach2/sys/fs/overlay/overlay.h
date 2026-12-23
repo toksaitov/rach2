@@ -6,6 +6,7 @@
 #include "../../lib/rcu.h"
 #include "../../lib/spinlock.h"
 #include "../../proc/mutex.h"
+#include "../fd.h"
 #include "../vfs.h"
 
 #define OVL_LAYERS   33
@@ -66,12 +67,19 @@ struct ovl_fs {
     struct ovl_node *names[OVL_CHAINS]; /* the names in use, without the root */
 };
 
+/*
+ * An open file or directory. `real` is the description of the backing inode,
+ * by which the page cache and the mappings know a regular file
+ * (`overlay_behind`), as Linux's `ovl_file` has a second struct file
+ * (fs/overlayfs/file.c). It is this record's: no list has it and no reference
+ * counts, since `node` holds the inode and the mount its layer's.
+ */
 struct ovl_file {
     struct ovl_node *node;
-    struct vfs_mount *real_mount;
-    void *real_handle;
     unsigned layer;
-    void *dir_handle; /* open handle of the current directory layer */
+    struct open_file real;
+    fd_entry_t behind; /* a descriptor on `real`, for reading, in no table */
+    void *dir_handle;  /* open handle of the current directory layer */
     unsigned dir_level;
     uint32_t dir_cursor; /* backing directory position */
     uint32_t dir_pos;    /* merged directory position */
@@ -176,7 +184,25 @@ struct vfs_mount *ovl_base(struct vfs_mount *mnt);
 void ovl_dir_reset(const struct ovl_fs *fs, struct ovl_file *f);
 
 /** Whether an overlay handle is backed by its writable upper layer. */
+int overlay_upper(const struct vfs_mount *mnt, const void *handle);
+
+/** Whether it is backed by an upper layer on a disk. The pages in memory of a
+ * mapping of such a file are found by the overlay's mount and the file's
+ * number, as the overlay's writes and syncs look for them, where a mapping of
+ * any other file is one of the file behind it. */
 int overlay_map_upper(const struct vfs_mount *mnt, const void *handle);
+
+/** A descriptor on the file of the layer behind the file that `handle` of
+ * `mnt` is open on, as the open found it, since a copy-up after it changes
+ * neither the handle nor the lower file. NULL on a mount of another type. It
+ * lives as long as the handle, so whoever keeps it holds the description of
+ * the handle, never the one it names. */
+struct fd_entry *overlay_behind(const struct vfs_mount *mnt, void *handle);
+
+/** The file of a layer that shows the node `node` of `mnt` now, in `*real`,
+ * which the holds on the node and the mount keep: 1, or 0 on a mount of another
+ * type. */
+int overlay_shown(const struct vfs_mount *mnt, const void *node, struct vfs_ref *real);
 
 /** Add overlay namespace operations to the registered table. */
 void ovl_names_ops(struct vfs_ops *ops);

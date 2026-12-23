@@ -271,16 +271,36 @@ static int ovl_check_acl(struct vfs_mount *mnt, void *node, int want, int use_re
     return real->type->ops->check_acl(real, at, want, use_real);
 }
 
+/** Open the backing inode that shows `n`, by the open's `flags`, for `f`. */
+static int open_real(struct ovl_file *f, struct ovl_node *n, int flags)
+{
+    struct open_file *real = &f->real;
+    struct vfs_stat st;
+    int rc;
+
+    f->node = n;
+    f->layer = n->first;
+    k_barrier(); /* `first` before the node it names (`copy_one`) */
+    real->refcount = 1;
+    real->vmnt = n->fs->layer[f->layer].mnt;
+    real->vnode = n->real[f->layer];
+    real->ra.prev_pos = ~(uint64_t)0;
+    f->behind.type = FD_TYPE_FILE;
+    f->behind.flags = FD_FLAG_READ;
+    f->behind.ofd = real;
+    rc = vfs_getattr(real->vmnt, real->vnode, &st);
+    real->ino = rc ? 0 : st.ino;
+    return rc ? rc : vfs_open_node(real->vmnt, real->vnode, flags, &real->fhandle);
+}
+
 /** Open the visible backing inode, copying it up first for a write open, under
  * the mount's namespace lock as every change. */
 static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
-    struct ovl_fs *fs = mnt->priv;
     struct ovl_node *n = node;
-    struct ovl_file *f;
+    struct ovl_file *f = kzalloc(sizeof(*f));
     int rc = 0;
 
-    f = kzalloc(sizeof(*f));
     if (!f) {
         return -ENOMEM;
     }
@@ -290,11 +310,7 @@ static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
         vfs_ns_unlock(mnt);
     }
     if (!rc) {
-        f->node = n;
-        f->layer = n->first;
-        f->real_mount = fs->layer[f->layer].mnt;
-        k_barrier();
-        rc = vfs_open_node(f->real_mount, n->real[f->layer], flags, &f->real_handle);
+        rc = open_real(f, n, flags);
     }
     if (rc) {
         kfree(f);
@@ -318,7 +334,7 @@ static void ovl_release(struct vfs_mount *mnt, void *handle)
     struct ovl_file *f = handle;
 
     ovl_dir_reset(mnt->priv, f);
-    vfs_release(f->real_mount, f->real_handle);
+    vfs_release(f->real.vmnt, f->real.fhandle);
     kfree(f);
 }
 
@@ -327,19 +343,42 @@ static int32_t ovl_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t
                         uint64_t offset)
 {
     struct ovl_file *f = handle;
-    int entered = ovl_layer_enter(f->real_mount);
-    int32_t rc = vfs_read(f->real_mount, f->real_handle, buf, count, offset);
+    int entered = ovl_layer_enter(f->real.vmnt);
+    int32_t rc = vfs_read(f->real.vmnt, f->real.fhandle, buf, count, offset);
 
     (void)mnt;
-    ovl_layer_leave(f->real_mount, entered);
+    ovl_layer_leave(f->real.vmnt, entered);
     return rc;
+}
+
+int overlay_upper(const struct vfs_mount *mnt, const void *handle)
+{
+    const struct ovl_file *f = handle;
+
+    return mnt->type == &vfs_overlay_type && f && f->layer == 0;
 }
 
 int overlay_map_upper(const struct vfs_mount *mnt, const void *handle)
 {
     const struct ovl_file *f = handle;
 
-    return mnt->type == &vfs_overlay_type && f && f->layer == 0;
+    return overlay_upper(mnt, handle) && f->real.vmnt->type == &vfs_ext2_type;
+}
+
+struct fd_entry *overlay_behind(const struct vfs_mount *mnt, void *handle)
+{
+    struct ovl_file *f = handle;
+
+    return mnt->type == &vfs_overlay_type && f ? &f->behind : NULL;
+}
+
+int overlay_shown(const struct vfs_mount *mnt, const void *node, struct vfs_ref *real)
+{
+    if (mnt->type != &vfs_overlay_type) {
+        return 0;
+    }
+    real->mnt = shown(node, &real->node);
+    return 1;
 }
 
 /** Write data through a previously copied-up handle under the backing locks. */
@@ -350,14 +389,14 @@ static int32_t ovl_write(struct vfs_mount *mnt, void *handle, const void *buf, u
     struct vfs_ref upper;
     int32_t rc;
 
-    if (!overlay_map_upper(mnt, handle)) {
+    if (!overlay_upper(mnt, handle)) {
         return -EROFS;
     }
-    upper.mnt = f->real_mount;
-    upper.node = f->node->real[0];
+    upper.mnt = f->real.vmnt;
+    upper.node = f->real.vnode;
     vfs_write_lock(&upper);
     vfs_node_lock(&upper);
-    rc = vfs_write(upper.mnt, f->real_handle, buf, count, offset);
+    rc = vfs_write(upper.mnt, f->real.fhandle, buf, count, offset);
     vfs_node_unlock(&upper);
     vfs_write_unlock(&upper);
     return rc;
@@ -370,14 +409,14 @@ static int ovl_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int 
     struct vfs_ref upper;
     int rc;
 
-    if (!overlay_map_upper(mnt, handle)) {
+    if (!overlay_upper(mnt, handle)) {
         return -EROFS;
     }
-    upper.mnt = f->real_mount;
-    upper.node = f->node->real[0];
+    upper.mnt = f->real.vmnt;
+    upper.node = f->real.vnode;
     vfs_write_lock(&upper);
     vfs_node_lock(&upper);
-    rc = vfs_truncate(upper.mnt, f->real_handle, size, stamp);
+    rc = vfs_truncate(upper.mnt, f->real.fhandle, size, stamp);
     vfs_node_unlock(&upper);
     vfs_write_unlock(&upper);
     return rc;
@@ -392,10 +431,10 @@ static int ovl_fsync(struct vfs_mount *mnt, void *handle)
     int rc;
 
     (void)mnt;
-    ref.mnt = f->real_mount;
-    ref.node = f->node->real[f->layer];
+    ref.mnt = f->real.vmnt;
+    ref.node = f->real.vnode;
     vfs_node_lock(&ref);
-    rc = vfs_fsync(ref.mnt, f->real_handle, &seen);
+    rc = vfs_fsync(ref.mnt, f->real.fhandle, &seen);
     vfs_node_unlock(&ref);
     return rc;
 }
