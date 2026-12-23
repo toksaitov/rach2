@@ -234,40 +234,16 @@ void bkl_enter(void)
 void bkl_exit(void)
 {}
 
-/** Nothing: kmmput does not run here. */
-void arch_irq_enable(void)
-{}
-
-/** No thread: a row makes the pass of kmmput itself. */
-process_t *kthread_create(const char *name, void (*entry)(void))
+/** 0: the test runs under the big lock throughout. */
+int bkl_pause(void)
 {
-    (void)name;
-    (void)entry;
-    return NULL;
-}
-
-/** Nothing to set up. */
-void wait_queue_init_key(wait_queue_t *wq, const char *name, const struct lockdep_key *key)
-{
-    (void)wq;
-    (void)name;
-    (void)key;
-}
-
-/** No wait: kmmput does not run here. */
-int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
-{
-    (void)wq;
-    (void)cond;
-    (void)arg;
     return 0;
 }
 
-/** Count a wake, of kmmput. */
-void wq_wake_all(wait_queue_t *wq)
+/** Nothing: `bkl_pause` lets nothing go. */
+void bkl_resume(int depth)
 {
-    (void)wq;
-    wakes++;
+    (void)depth;
 }
 
 /** 1: a file may wait, so that `mm_reap` reaches `vm_file_reap`. */

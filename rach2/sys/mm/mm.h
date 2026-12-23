@@ -315,8 +315,8 @@ int mm_get_live(struct mm *mm);
  * kernel's with the last count; a thread that gives up its own space goes
  * there before its put (`mm_drop`), since another holder's may be the last.
  * The directory leaves the space, its count and the table of spaces by
- * directory before its pages are freed, so that the walks, which give way
- * every bounded batch (`free_user_pages`), work on tables nothing else
+ * directory before its pages are freed, so that the walks, which run
+ * without the big lock (`free_user_pages`), work on tables nothing else
  * reaches: a holder that is not a user finds no directory, as after the put.
  * Linux's exit_mmap likewise frees the regions with preemption on and the
  * space unreachable (mm/mmap.c:1957-1969).
