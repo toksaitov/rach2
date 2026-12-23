@@ -896,8 +896,8 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
 
 /* The permission the resolver checks. */
 
-/** Read only the mode and owner IDs the walk uses, or return getattr's
- * error. The caller holds the node. */
+/** Read only the mode, the owner IDs and the flags the walk and a change of a
+ * name use, or return getattr's error. The caller holds the node. */
 static int walk_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     const struct vfs_ops *ops = mnt->type->ops;
@@ -5657,28 +5657,50 @@ static int watched_entry(struct vfs_mount *mnt, void *dir, const char *name, str
     return rc;
 }
 
-/** The immutable and append-only flags of `node`, 0 for a type that keeps
- * no inode flags. */
+/** The immutable and append-only flags among the attributes `st`, 0 for a type
+ * that keeps no inode flags. */
+static uint32_t guard_flags(const struct vfs_stat *st)
+{
+    return st->flags_known ? st->flags & (VFS_FL_IMMUTABLE | VFS_FL_APPEND) : 0u;
+}
+
+/** The immutable and append-only flags of `node`. */
 static uint32_t guard_node(struct vfs_mount *mnt, void *node)
 {
     struct vfs_stat st;
 
-    if (watched_node(mnt, node, &st) != 0 || !st.flags_known) {
-        return 0;
+    if (mnt->type->ops->walk_attrs) {
+        mnt->type->ops->walk_attrs(node, &st);
+        return guard_flags(&st);
     }
-    return st.flags & (VFS_FL_IMMUTABLE | VFS_FL_APPEND);
+    return watched_node(mnt, node, &st) == 0 ? guard_flags(&st) : 0u;
 }
 
-/** The immutable and append-only flags of the entry `name` of `dir`, 0 for
- * none or no such entry. */
+/** The immutable and append-only flags of the entry `name` of `dir`, whose
+ * names the caller's lock keeps; 0 for no such entry. On a type a walk reads
+ * without the big lock, the name's node is read where that walk would find it,
+ * under RCU and with no hold taken. */
 static uint32_t guard_entry(struct vfs_mount *mnt, void *dir, const char *name)
 {
+    struct vfs_mount *base = mount_base(mnt);
+    const struct vfs_ops *ops = base->type->ops;
     struct vfs_stat st;
+    void *found;
+    int rc = -EAGAIN;
 
-    if (watched_entry(mnt, dir, name, &st) != 0 || !st.flags_known) {
-        return 0;
+    if (ops->walk_attrs) {
+        rcu_read_lock();
+        rc = ops->lookup_rcu ? ops->lookup_rcu(base, dir ? dir : base->root, name, &found)
+                             : dcache_lookup_rcu(base, dir ? dir : base->root, name, &found, NULL);
+        if (rc == 0) {
+            ops->walk_attrs(found, &st);
+        }
+        rcu_read_unlock();
     }
-    return st.flags & (VFS_FL_IMMUTABLE | VFS_FL_APPEND);
+    if (rc == -EAGAIN) {
+        rc = watched_entry(mnt, dir, name, &st);
+    }
+    return rc == 0 ? guard_flags(&st) : 0u;
 }
 
 /** IN_ISDIR for the attributes `st` of a directory, else 0. */
