@@ -752,7 +752,7 @@ int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void *
     }
     key.name = name;
     key.hash = hash_of(dir, name, &key.len);
-    return seen_add(s, key.hash) ? peek(mnt, dir, &key, node) : -EAGAIN;
+    return seen_add(s, key.hash) ? peek(mnt, dir, &key, node) : -EBUSY;
 }
 
 void dcache_count_hits(uint32_t n)

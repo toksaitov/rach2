@@ -2751,9 +2751,9 @@ static int walk_done(const struct walk_rules *rules, const struct vfs_ref *cur, 
 
 /** Whether the cached walk may stand on `mnt`: a type whose names the name
  * cache keeps, which a walk needs no namespace lock for and which looks
- * names up one at a time, and whose `walk_attrs`, `hold` and `put` run
- * without the big lock (`reads_unlocked`), since the walk calls them without
- * it; or a type that looks a name up for the walk itself
+ * names up one at a time, and whose `lookup`, `walk_attrs`, `hold` and `put`
+ * run without the big lock (`reads_unlocked`), since the walk calls them
+ * without it; or a type that looks a name up for the walk itself
  * (`lookup_rcu`), tmpfs, on which the walk ends only as `cached_end_ok`
  * says. */
 static int walk_cacheable(const struct vfs_mount *mnt)
@@ -2974,12 +2974,28 @@ static int cached_search(struct cached_walk *w, int use_real, uint32_t *mode)
     return rc;
 }
 
+/** The name `comp`, which the name cache does not have, in the directory the
+ * walk stands on, from the type's `lookup`, whose answer the cache then keeps
+ * (`dcache_lookup`). A lookup may sleep, so the walk takes its holds first
+ * and goes on with them, as Linux's leaves RCU before `lookup_slow`
+ * (`lookup_fast`, fs/namei.c). The name is in `w->seen` already, so a
+ * change of it while the type looks sends the walk to the full one. The type
+ * runs without the big lock (`reads_unlocked`). 0 with the node held in
+ * `*found`, the lookup's -errno, or WALK_FULL as `cached_unlazy` returns it. */
+static int cached_miss(struct cached_walk *w, const char *comp, void **found)
+{
+    int rc = cached_unlazy(w, NULL);
+
+    return rc != 0 ? rc : dcache_lookup(mount_base(w->cur.mnt), w->cur.node, comp, found);
+}
+
 /** The name `comp` in the directory the walk stands on, by the type's
- * `lookup_rcu` or from the name cache, whose answers `w->hits` counts, noted
- * in `w->seen` before it is read: 0 with the node in `*found`, held when the
- * walk holds what it keeps, -ENOENT for a name that is not there, or -EAGAIN
- * for the full walk to look it up, for a name that is being changed among
- * others (`dcache_seen`). */
+ * `lookup_rcu` or from the name cache, whose answers `w->hits` counts, or for
+ * a name the cache does not have from the type (`cached_miss`), noted in
+ * `w->seen` before it is read: 0 with the node in `*found`, held when the
+ * walk holds what it keeps, -ENOENT for a name that is not there, the -errno
+ * of a lookup that failed, or WALK_FULL, for a name that is being changed
+ * among others (`dcache_seen`). May sleep. */
 static int cached_lookup(struct cached_walk *w, const char *comp, void **found)
 {
     struct vfs_mount *base = mount_base(w->cur.mnt);
@@ -2990,16 +3006,19 @@ static int cached_lookup(struct cached_walk *w, const char *comp, void **found)
     if (ops->lookup_rcu) {
         rc = dcache_seen(w->seen, w->cur.node, comp)
                  ? ops->lookup_rcu(base, w->cur.node, comp, found)
-                 : -EAGAIN;
+                 : -EBUSY;
     } else {
         rc = dcache_lookup_rcu(base, w->cur.node, comp, found, w->seen);
-        w->hits += rc != -EAGAIN;
+        w->hits += rc == 0 || rc == -ENOENT;
     }
     if (rc == 0 && w->mode == CACHED_HOLDS && !ops->hold_unless_gone(base, *found)) {
         rc = -EAGAIN;
     }
     rcu_read_unlock();
-    return rc;
+    if (rc == 0 || rc == -ENOENT) {
+        return rc;
+    }
+    return rc == -EAGAIN && !ops->lookup_rcu ? cached_miss(w, comp, found) : WALK_FULL;
 }
 
 /* The cached walk's answer for a symbolic link it follows (`cached_found`). */
@@ -3835,22 +3854,24 @@ static int walk_component(const char **path, char *comp)
 }
 
 /**
- * Resolve `path` from the names in memory alone, without the big lock, as
- * Linux first walks a path under RCU and walks it again with references when
- * that fails (`filename_lookup`, fs/namei.c:2651-2653). 0 with `out` held
- * and its mount entered, as the full walk returns it; -ENOENT when the cache
- * has a negative entry for a name or a tmpfs has no such name; or WALK_FULL,
- * with nothing held, for the full walk to take the path whole.
+ * Resolve `path` without the big lock, from the names in memory and, where
+ * the name cache lacks one, from its type's `lookup` (`cached_miss`), as
+ * Linux first walks a path under RCU and goes on with references where that
+ * cannot (`filename_lookup`, fs/namei.c:2651-2653). 0 with `out` held and its
+ * mount entered, as the full walk returns it; -ENOENT for a name that is not
+ * there, or the -errno of a lookup that failed, as a read of the disk may;
+ * or WALK_FULL, with nothing held, for the full walk to take the path whole.
  *
  * The walk begins in an RCU read section and writes to nothing that another
  * walk reads: it takes no lock and holds no directory it comes through, and
  * at the end enters the last mount and holds the last node alone
  * (`cached_unlazy`), as Linux's `complete_walk` does (fs/namei.c:872). A step
- * that may sleep, an ACL or a link to be read from the disk or the entry of
- * an open's name, makes it take its holds there and go on with them.
+ * that may sleep, a name the cache lacks, an ACL or a link to be read from
+ * the disk or the entry of an open's name, makes it take its holds there and
+ * go on with them.
  *
  * Each step must stand on a mount of a type `walk_cacheable` admits, find
- * its name in the cache or in the directory of a tmpfs (`cached_lookup`) and
+ * its name by `cached_lookup`, a tmpfs's in the directory itself, and
  * pass the search check, which reads the directory's node alone
  * (`cached_search`, `walk_attrs`). A symbolic link it reads without the big
  * lock it follows (`cached_link`), from the root for an absolute target
@@ -3868,8 +3889,8 @@ static int walk_component(const char **path, char *comp)
  * that ends on a tmpfs for any other goes to the full walk.
  *
  * `seen` is what the caller began (`vfs_walk_begin`) before it took `start`,
- * the directory a relative path starts at. Each answer, a found node and a
- * missing name alike, stands only if nothing the walk has read has changed
+ * the directory a relative path starts at. Each answer, a found node and an
+ * error alike, stands only if nothing the walk has read has changed
  * since (`walk_seen_still`), as Linux's walk under RCU checks `mount_lock`
  * and the sequences it read before it leaves RCU (fs/namei.c
  * `try_to_unlazy` and `complete_walk` in 6.12): a mount anywhere, a change
@@ -3923,7 +3944,7 @@ static int resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, c
             goto full;
         }
         rc = cached_lookup(&w, comp, &found);
-        if (rc == -ENOENT && walk_seen_still(seen)) {
+        if (rc < 0 && walk_seen_still(seen)) {
             dcache_count_hits(w.hits);
             cached_drop(&w, &w.cur);
             cached_walk_end(&w);

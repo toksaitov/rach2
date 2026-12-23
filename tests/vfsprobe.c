@@ -1769,12 +1769,12 @@ static void gated_swap(void)
 /**
  * A full walk that a change comes between at a sleep starts again from its
  * root, as Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in
- * 6.12). The gate stops a child's O_CREAT open of x/f where the lookup of x
- * sleeps, as a lookup of ext2 does when it reads the directory from the disk,
- * and the parent swaps x and y: the walk goes again and reads the 3 bytes of
- * the new x's f, where going on in the directory it held would read the 2 of
- * the old. The gate's `cold` drops the names first, since a walk that finds
- * them all in the name cache never comes to the full one. Then the gate stops
+ * 6.12). The gate stops a child's O_CREAT open of ../x/f, whose `..`, which
+ * stays at the child's root, only the full walk takes for a creation, where
+ * the lookup of x may sleep, as one of ext2 does when it reads the directory
+ * from the disk, and the parent swaps x and y: the walk goes again and reads
+ * the 3 bytes of the new x's f, where going on in the directory it held would
+ * read the 2 of the old. Then the gate stops
  * an O_CREAT open of m/f, with a tmpfs over m, where the walk has entered the
  * tmpfs and waits for its namespace lock, and the parent detaches the tmpfs:
  * the walk goes again and opens the 3 bytes of the f the tmpfs covered, where
@@ -1787,8 +1787,7 @@ static void gated_restart_rows(void)
 
     gated_why = gate_why = "a walk that a rename came between at a lookup's sleep starts again and "
                            "opens the new name";
-    gate_write("cold", gated_why);
-    pid = gated_start(gated_why, "x/f", GATED_CREATE, "lookup", 0);
+    pid = gated_start(gated_why, "../x/f", GATED_CREATE, "lookup", 0);
     gated_swap();
     if (gated_end(pid) != 3 || gate_count("restart") == 0) {
         fail(gated_why);
@@ -1940,30 +1939,40 @@ static int file_holds(const char *path, const char *text, int n)
 
 /**
  * A lookup that reads the disk, which the gate's `cold` forces by writing
- * every dirty block and dropping the root's names and the clean blocks,
+ * every dirty block and dropping the root's names and the clean blocks, needs
+ * no big lock: an open of x/f finishes without the full walk (`miss` 0). It
  * sleeps in ext2's load of the inode it found with the directory's lock let
  * go (`load`). The gate stops a child's open of x/f there, with x/f "xx"
- * and y/f "yyy", and the parent swaps x and y: the lookup and the walk go
- * again, and the open reaches the new x's f, by its inode and its bytes,
- * where going on would open the old. The same with O_TRUNC empties the new
- * x's f and leaves the old one's bytes. A cold lookup whose read the gate
+ * and y/f "yyy", and the parent swaps x and y: the walk gives up for the full
+ * one (`miss` 1), and the open reaches the new x's f, by its inode and its
+ * bytes, where going on would open the old. An open with O_TRUNC, which takes
+ * the full walk, starts again there (`restart`), empties the new x's f and
+ * leaves the old one's bytes. A cold lookup whose read the gate
  * fails (`ioerr`) is EIO, makes nothing, and leaves the directory to the
- * next walk. The gate counts the reads of the disk and the restarts.
+ * next walk. The gate counts the reads of the disk.
  */
 static void gated_cold_rows(void)
 {
     int pid;
 
+    gated_why = gate_why = "a lookup that reads the disk finishes without the full walk";
+    shared_file("/vp/g/x/f", "xx", 2, gated_why);
+    gated_ino = 0;
+    gated_text = "xx";
+    gate_write("cold", gated_why);
+    pid = gated_start(gated_why, "x/f", GATED_READ, "count", 0);
+    if (gated_end(pid) != 2 || gate_count("read") == 0 || gate_count("miss") != 0) {
+        fail(gated_why);
+    }
     gated_why = gate_why = "a lookup that reads the disk, which a rename comes between while it "
                            "loads the inode, opens the new name's file";
-    shared_file("/vp/g/x/f", "xx", 2, gated_why);
     gated_ino = gated_ino_of("/vp/g/y/f", "the inode of y/f");
     gated_text = "yyy";
     syscall0(SYS_SYNC);
     gate_write("cold", gated_why);
     pid = gated_start(gated_why, "x/f", GATED_READ, "load", 0);
     gated_swap();
-    if (gated_end(pid) != 3 || gate_count("read") == 0 || gate_count("restart") == 0) {
+    if (gated_end(pid) != 3 || gate_count("read") == 0 || gate_count("miss") != 1) {
         fail(gated_why);
     }
     gated_why = gate_why =
