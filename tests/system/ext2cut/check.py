@@ -87,10 +87,10 @@ fsync of the file and of the directory after; the case `renames-beside` does
 the same beside two processes that make and remove files in that block. Those
 three, `again` and `saves-copy` are cut at every write, with each write since
 the last flush lost in turn, and each volume a cut leaves that e2fsck -fn
-passes is then mounted, as the installed system mounts it, so that the
-kernel's check repairs it, and judged again. Each case has a shape of the machine and the
-volume (SHAPE): the guest's memory and processors, the disk's bus and queue,
-and the volume's features, size, groups and inodes.
+passes is then mounted, as the installed system mounts it, so that the kernel's
+check repairs it, and judged again. Each case has a shape of the machine and
+the volume (SHAPE): the guest's memory and processors, the disk's bus and
+queue, and the volume's features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
