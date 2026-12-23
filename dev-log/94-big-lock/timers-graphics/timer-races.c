@@ -97,17 +97,17 @@ static void alarm_in(double us, double every) { struct itimerval v; v.it_value.t
 static void alarm_first(int t) { (void)t; alarm_in(first, 0); }
 static void row_alarm(int n)
 {
-    int i, lost = 0, early = 0, old = 0; unsigned r = 2; sigset_t set; char w[80];
+    int i, lost = 0, early = 0, old = 0, merged = 0; unsigned r = 2; sigset_t set; char w[80];
     sigemptyset(&set); sigaddset(&set, SIGALRM); begin(alarm_first);
     for (i = 1; i <= n; i++) {
         double at, due; struct timespec none = {0, 0}, most = {0, (long)(LONG_US * 1e3)};
         first = 60 + rnd(&r) % 20; go(i); at = now(); met(i);
         until(at + first - 10 + rnd(&r) % 60);
         due = now() + 400; alarm_in(400, 0);
-        if (sigtimedwait(&set, NULL, &none) == SIGALRM) old++; /* the old setting's, sent before */
+        if (sigtimedwait(&set, NULL, &none) == SIGALRM) { old++; if (now() >= due) { merged++; continue; } } /* the old setting's, sent before, and after a stall the new one's in the same signal */
         if (sigtimedwait(&set, NULL, &most) != SIGALRM) lost++; else if (now() < due) early++;
     }
-    end(); snprintf(w, sizeof(w), "%d had sent the old one", old); say("an alarm set anew at its expiry", n, lost, early, 0, w);
+    end(); snprintf(w, sizeof(w), "%d had sent the old one, %d of them with the new one's signal", old, merged); say("an alarm set anew at its expiry", n, lost, early, 0, w);
 }
 
 /* 4: a periodic alarm whose signal is taken on another processor. */
@@ -169,7 +169,7 @@ static void row_exec(int n)
     int i, lost = 0, wrong = 0, st; unsigned r = 5;
     for (i = 0; i < n; i++) {
         pid_t p = fork();
-        if (p == 0) { pthread_t t; sigset_t s; sigemptyset(&s); sigprocmask(SIG_SETMASK, &s, NULL); signal(SIGALRM, SIG_DFL); on(2); exec_at = now() + 300; pthread_create(&t, NULL, execer, NULL); alarm_in(400 + i % 1200, 0); for (;;) pause(); }
+        if (p == 0) { pthread_t t; sigset_t s; sigemptyset(&s); sigprocmask(SIG_SETMASK, &s, NULL); signal(SIGALRM, SIG_DFL); on(2); exec_at = now() + 300; alarm_in(400 + i % 1200, 0); pthread_create(&t, NULL, execer, NULL); for (;;) pause(); }
         waitpid(p, &st, 0); (void)rnd(&r);
         if (WIFEXITED(st) && WEXITSTATUS(st) == 3) lost++; else if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGALRM) wrong++;
     }
@@ -181,7 +181,7 @@ static void step(int s) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); 
 static void set_real(int t) { struct itimerspec s = in(0, 0); (void)t; clock_gettime(CLOCK_REALTIME, &s.it_value); s.it_value.tv_sec += 5; timerfd_settime(fd, TFD_TIMER_ABSTIME, &s, NULL); }
 static void row_step(int n)
 {
-    int i, lost = 0, early = 0; unsigned r = 6; struct itimerspec s, left;
+    int i, lost = 0, early = 0, late = 0, past; unsigned r = 6; struct itimerspec s, left; char w[80];
     fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK); begin(set_real);
     for (i = 1; i <= n; i++) {
         struct pollfd p = {fd, POLLIN, 0}; go(i); if (i & 1) until(now() + rnd(&r) % 12); else met(i); step(10); met(i);
@@ -190,10 +190,10 @@ static void row_step(int n)
     }
     end();
     for (i = 0; i < 20; i++) { /* a step back keeps it waiting, though its place in the tree has come */
-        struct pollfd p = {fd, POLLIN, 0}; s = in(0, 0); clock_gettime(CLOCK_REALTIME, &s.it_value); s.it_value.tv_nsec += 2000000; if (s.it_value.tv_nsec >= 1000000000) { s.it_value.tv_nsec -= 1000000000; s.it_value.tv_sec++; }
-        timerfd_settime(fd, TFD_TIMER_ABSTIME, &s, NULL); until(now() + 1900 + i * 10); step(-100); if (poll(&p, 1, 5) == 1 && i < 5) early++; step(100); if (poll(&p, 1, 100) != 1) lost++;
+        struct pollfd p = {fd, POLLIN, 0}; double end_at = now() + 2000; s = in(0, 0); clock_gettime(CLOCK_REALTIME, &s.it_value); s.it_value.tv_nsec += 2000000; if (s.it_value.tv_nsec >= 1000000000) { s.it_value.tv_nsec -= 1000000000; s.it_value.tv_sec++; }
+        timerfd_settime(fd, TFD_TIMER_ABSTIME, &s, NULL); until(now() + 1900 + i * 10); step(-100); past = now() >= end_at; if (poll(&p, 1, 5) == 1) { if (past) late++; else early++; } step(100); if (poll(&p, 1, 100) != 1) lost++;
     }
-    close(fd); say("a timerfd on real time as the clock is set", n + 20, lost, early, 0, "");
+    close(fd); snprintf(w, sizeof(w), "%d expired before a step back", late); say("a timerfd on real time as the clock is set", n + 20, lost, early, 0, w);
 }
 
 /* 8: a close, a deletion and an end of the process as the timers expire. */
