@@ -38,13 +38,16 @@ program's fdatasync of a file as old as the volume, a sync, or the write-back:
 git syncs nothing by itself, so a cut may lose the last commits, but at every
 cut `git fsck` must find each object the branch reaches and `git log` the
 commits from the first to the branch's, at a cut after each write too. The case
-`runtime` sets up a runtime four times as Steam's container does at each start:
-it removes the last copy, links 120 synced files into a new one, makes files
-and a directory there and removes them, and then removes names of the copy,
-renames them out of it, or removes the file's older name first, while another
-process syncs the volume in three of the four rounds, so that the disk has
-none, some or all of the copy's names when they go; it is cut after each write
-too.
+`packs` does the same with ten commits and has git pack the branch behind each
+but the first, by `git gc` or by `git pack-refs`, which give packed-refs its
+name and then remove the branch's own file, so that the next commit makes that
+file anew. The case `runtime` sets up a runtime four times as Steam's container
+does at each start: it removes the last copy, links 120 synced files into a new
+one, makes files and a directory there and removes them, and then removes names
+of the copy, renames them out of it, or removes the file's older name first,
+while another process syncs the volume in three of the four rounds, so that the
+disk has none, some or all of the copy's names when they go; it is cut after
+each write too.
 The case `sizes` cuts synced files inside their block and makes them
 longer again, then syncs the file beside each, and takes two files past 2 GiB
 in two processes, on a volume without `large_file`. The case `saves` syncs 300
@@ -279,6 +282,7 @@ CASES = {
     "places-flusher": ("cut.places=600 cut.flusher", {}, True),
     "closed": ("cut.closed=192", {"mib": 16}, True),
     "commits": ("cut.commits=12", {"mib": 16, "git": 32}, True),
+    "packs": ("cut.commits=10 cut.pack", {"mib": 16, "git": 32}, True),
     "runtime": ("cut.runtime=4", {"volume": "data"}, True),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),

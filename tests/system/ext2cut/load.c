@@ -1009,8 +1009,10 @@ static void git(const char *a, const char *b, const char *c)
 }
 
 /**
- * What happens on the volume behind commit `i` of `commits`: a sync of the
- * whole (2), another program's fdatasync of a file the disk has (1), the
+ * What happens on the volume behind commit `i` of `commits`: with `cut.pack`
+ * the branch goes to packed-refs, by `git gc`, which also puts the objects in
+ * a pack, or by `git pack-refs`, two commits by each in turn; then a sync of
+ * the whole (2), another program's fdatasync of a file the disk has (1), the
  * write-back, which finds everything old (3), or nothing before the next
  * commit (0).
  */
@@ -1019,6 +1021,12 @@ static void behind_commit(long i)
     char text[32];
     int fd, n;
 
+    if (strstr(cmdline, "cut.pack") != NULL) {
+        if (i / 2 % 2 == 0)
+            git("gc", "-q", NULL);
+        else
+            git("pack-refs", "--all", NULL);
+    }
     if (i % 4 == 2)
         sync();
     if (i % 4 == 1) {
@@ -1494,9 +1502,9 @@ static void large(void)
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
  * `cut.closed=` it is `closed` of that many files; with
- * `cut.commits=` it is `commits` of that many commits; with
- * `cut.runtime=` it is `runtime` of that many rounds; with
- * `cut.sizes=` it is `tails` of that many files and `large`; with
+ * `cut.commits=` it is `commits` of that many commits, with `cut.pack` the
+ * branch packed behind each; with `cut.runtime=` it is `runtime` of that many
+ * rounds; with `cut.sizes=` it is `tails` of that many files and `large`; with
  * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
  * `copies` with that many saves beside the copy; else `n` directories a
  * round for `rounds` rounds, with `every` between synced files, `per`

@@ -958,10 +958,12 @@ class Run:
         self.seed = seed
         self.entries, self.log = parse(os.path.join(work, "log"))
         self.group = GROUP
+        case = ""
         if os.path.exists(os.path.join(work, "case")):
             # The last counts, as the guest takes it (load.c's `opt`).
             with open(os.path.join(work, "case")) as f:
-                m = re.findall(r"\bcut\.group=(\d+)", f.read())
+                case = f.read()
+            m = re.findall(r"\bcut\.group=(\d+)", case)
             self.group = int(m[-1]) if m else GROUP
         with open(os.path.join(work, "notes")) as f:
             self.notes = [tuple(line.split()) for line in f]
@@ -971,7 +973,8 @@ class Run:
         self.begins = [r[3] for r in self.renames]
         self.covers = sorted({r[4] for r in self.renames})
         self.moved_cache = {}
-        self.removed = self.dir_removals()
+        # `git gc` removes directories the load does not know of.
+        self.removed = None if "cut.pack" in case else self.dir_removals()
         self.named = self.named_nodes()
 
     def windows(self):
@@ -1396,7 +1399,8 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
     generation, to the first and the last such flush, and the image holds
     every write before entry `flush`; `removed` maps the directories the
     load removes, in the same way, to the first cut at which each may have
-    lost its name. The tree's load has `group` directories to a directory.
+    lost its name, or is None for a load that lets git remove them, whose
+    directories are judged as files are. The tree's load has `group` directories to a directory.
     `names_at(names, times, cut)` gives the other paths a synced file may
     have at the cut, which are looked for only when it is not found whole
     under its own. With `mended`, after the mount's repair, a link count
@@ -1432,8 +1436,8 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
     def may_lose(n, directory):
         # Whether inode `n`, a directory when `directory`, may have no name
         # at the cut: one a flush in the image named only once its removal
-        # began, which for a directory its note bounds, and for a file no
-        # later flush names.
+        # began, which for a directory its note bounds, and for a file, or a
+        # directory whose removal has no note, no later flush names.
         if reader is None or named is None:
             return True
         try:
@@ -1443,8 +1447,8 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
         first, last = named.get(key, (flush + 1, None))
         if first > flush:
             return True
-        if directory:
-            return (removed or {}).get(key, cut) < cut
+        if directory and removed is not None:
+            return removed.get(key, cut) < cut
         return last < cut
 
     faults = ["e2fsck: " + line for line in judge_fsck(output, moved, lost, may_lose)]
