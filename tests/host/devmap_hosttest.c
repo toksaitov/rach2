@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/mmap_lock_host.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/kirq_on.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
@@ -663,6 +664,12 @@ void mm_get(struct mm *mm)
 
 /** Nothing, as `mm_get`. */
 void mm_put(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_get`. */
+void mm_put_async(struct mm *mm)
 {
     (void)mm;
 }
