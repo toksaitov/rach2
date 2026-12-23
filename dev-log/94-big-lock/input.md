@@ -5,11 +5,13 @@ Two pieces of work of 23 December 2026. `later/sixth` joins the finished steps o
 * **A keyboard's or a mouse's report over USB no longer waits for the big lock, and neither does a key of a PS/2 keyboard.** The longest wait went from 15.4 ms, beside a stick pulled in use, and from 48.7 ms, beside two programs that hold the lock again and again, to none.
 * **A program reads its events without the big lock too:** beside those two programs at most 0.1 ms after an event's time, before 5.4 ms.
 * **A PS/2 mouse, touchpad or TrackPoint still waits at its interrupt's entry.** That is step 94-8.5, and the way to do it is below.
-* No write to a disk, no flush and no order of writes changes.
+* No write to a disk, no flush and no order of writes changes, but for the one that `later/mmput-thread` moves, below.
 
 ## The join, `later/sixth` at 440242425
 
 Master 12771561b with `later/timers` at 2fd003c07, `later/usb-lock` at 8d116a65b, `later/madvise-hold` at 86b68b910 and `later/mmput-thread` at a0cdff838.
+
+The last of them moves a write in time, in a rare case: the pages that an ending process stored in a mapped file are then written by a kernel thread, a moment after the truncation that met them. It is the last merge on both branches, so it can be left out by itself: without it the join is 50164a188 and the input step 2dbf80dee.
 
 **The boot processor no longer takes the big lock to ask USB,** neither at a tick nor when it goes idle. What still takes it at a tick is a signal to post, an ATA transfer that waits, and a record of the kept log.
 
