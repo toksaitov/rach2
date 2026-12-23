@@ -135,7 +135,8 @@ void input_keyboard_key(struct input_keyboard *kb, unsigned int keycode, int dow
  * as Linux's keyboard driver reports it. Pause's E1 1D 45 is the extended
  * 0x45, KEY_PAUSE. The shifts a keyboard wraps a cursor key in, E0 2A and
  * E0 36, and the controller's own bytes, 0x00, 0xFA, 0xFE and 0xFF, are not
- * keys.
+ * keys. The caller may hold a spinlock over the keyboard's bytes, and calls
+ * `input_console_serve` once it has let that go.
  */
 void input_set1_event(struct input_keyboard *kb, uint8_t code);
 

@@ -414,6 +414,17 @@ static void test_state(struct input_keyboard *kb1, struct input_keyboard *kb2)
           n_kd == 2 && kd_count(KD_KEY_PRESS) == 1 && kd_count(KD_KEY_RELEASE) == 1);
 }
 
+/** Give `kb` a set-1 code as the PS/2 keyboard's interrupt does, and have the
+ * console take its key after. */
+static void set1(struct input_keyboard *kb, uint8_t code)
+{
+    int before = n_kd;
+
+    input_set1_event(kb, code);
+    CHECK("the decoder leaves the key for the console", n_kd == before);
+    input_console_serve();
+}
+
 /** A set-1 keyboard's keymap, as Linux's atkbd keeps one: read and changed
  * by scan code or place, and what the keyboard reports from then on. */
 static void test_keymap(struct input_keyboard *kb)
@@ -447,8 +458,8 @@ static void test_keymap(struct input_keyboard *kb)
                                               !given_keymap.maps(given_keymap.ctx, KEY_A) &&
                                               given_keymap.maps(given_keymap.ctx, KEY_C));
     clear();
-    input_set1_event(kb, 0x1E);
-    input_set1_event(kb, 0x9E);
+    set1(kb, 0x1E);
+    set1(kb, 0x9E);
     CHECK("keymap: and reports it", n_kd == 2 && kd_events[0].keycode == KEY_C);
     ke.keycode = KEY_A;
     given_keymap.set(given_keymap.ctx, &ke, &old);
@@ -458,50 +469,50 @@ static void test_keymap(struct input_keyboard *kb)
 static void test_set1(struct input_keyboard *kb1, struct input_keyboard *kb2)
 {
     clear();
-    input_set1_event(kb1, 0xE0);
-    input_set1_event(kb2, 0x48);
-    input_set1_event(kb1, 0x48);
+    set1(kb1, 0xE0);
+    set1(kb2, 0x48);
+    set1(kb1, 0x48);
     CHECK("a prefix is kept for its own keyboard",
           n_kd == 2 && kd_events[0].keycode == 0x48 && kd_events[1].keycode == KEY_UP);
     CHECK("an extended key goes to the raw view after E0", raw_is("\x48\xe0\x48"));
-    input_set1_event(kb2, 0xC8);
-    input_set1_event(kb1, 0xE0);
-    input_set1_event(kb1, 0xC8);
+    set1(kb2, 0xC8);
+    set1(kb1, 0xE0);
+    set1(kb1, 0xC8);
 
     clear();
-    input_set1_event(kb1, 0x1E);
-    input_set1_event(kb1, 0x1E);
-    input_set1_event(kb1, 0x1E);
-    input_set1_event(kb1, 0x9E);
+    set1(kb1, 0x1E);
+    set1(kb1, 0x1E);
+    set1(kb1, 0x1E);
+    set1(kb1, 0x9E);
     CHECK("a PS/2 keyboard's own repeat is dropped",
           n_kd == 2 && kd_count(KD_KEY_PRESS) == 1 && raw_is("\x1e\x9e"));
 
     clear();
-    input_set1_event(kb1, 0xE0);
-    input_set1_event(kb1, 0x2A);
-    input_set1_event(kb1, 0xE0);
-    input_set1_event(kb1, 0xAA);
+    set1(kb1, 0xE0);
+    set1(kb1, 0x2A);
+    set1(kb1, 0xE0);
+    set1(kb1, 0xAA);
     CHECK("the shift a keyboard wraps a cursor key in is no key",
           n_kd == 0 && input_modifiers() == 0);
 
     clear();
-    input_set1_event(kb1, 0xE1);
-    input_set1_event(kb1, 0x1D);
-    input_set1_event(kb1, 0x45);
-    input_set1_event(kb1, 0xE1);
-    input_set1_event(kb1, 0x9D);
-    input_set1_event(kb1, 0xC5);
+    set1(kb1, 0xE1);
+    set1(kb1, 0x1D);
+    set1(kb1, 0x45);
+    set1(kb1, 0xE1);
+    set1(kb1, 0x9D);
+    set1(kb1, 0xC5);
     CHECK("Pause is pressed and released, and holds no Ctrl",
           n_kd == 2 && kd_events[0].keycode == KEY_PAUSE && kd_events[0].value == 1 &&
               kd_events[1].value == 0 && input_modifiers() == 0);
 
     clear();
-    input_set1_event(kb1, 0x1E);
+    set1(kb1, 0x1E);
     CHECK("a press reaches the event device as MSC_SCAN, the key and SYN",
           n_ev == 3 && ev_events[0].type == EV_MSC && ev_events[0].value == 0x1E &&
               ev_events[1].type == EV_KEY && ev_events[1].code == KEY_A &&
               ev_events[1].value == 1 && ev_events[2].type == EV_SYN);
-    input_set1_event(kb1, 0x9E);
+    set1(kb1, 0x9E);
 }
 
 /** The raw view of an event. */

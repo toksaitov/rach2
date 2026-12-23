@@ -9,11 +9,18 @@
 #include "../../klog.h"
 #include "../../lib/kctypes.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../udelay.h"
 
 /* The most reads of the configuration byte that may pass before two in a
  * row agree, Linux's in i8042_controller_init. */
 #define PS2_CONFIG_READS 10
+
+/* Over the writes to the controller, each of which waits for its input buffer
+ * and some of which take two, as Linux's i8042_lock: a byte for the keyboard
+ * never comes between the command that sends the next byte to the mouse and
+ * that byte. */
+static struct spinlock i8042_lock = SPINLOCK_INIT_NAMED("i8042_lock");
 
 /* The controller's setup failed (`i8042_fail`): no port is bound and
  * nothing more is written to it. */
@@ -154,13 +161,27 @@ int i8042_failed(void)
 
 int ps2_kbd_write(uint8_t byte)
 {
+    uint32_t flags = spin_lock_irqsave(&i8042_lock);
     uint8_t status = inb(PS2_STATUS_PORT);
+    int full = status == 0xFF || (status & PS2_STATUS_INPUT_FULL) != 0;
 
-    if (status == 0xFF || (status & PS2_STATUS_INPUT_FULL) != 0) {
-        return -1;
+    if (!full) {
+        outb(PS2_DATA_PORT, byte);
     }
-    outb(PS2_DATA_PORT, byte);
-    return 0;
+    spin_unlock_irqrestore(&i8042_lock, flags);
+    return full ? -1 : 0;
+}
+
+int ps2_aux_write(uint8_t byte)
+{
+    uint32_t flags = spin_lock_irqsave(&i8042_lock);
+    int rc = ps2_send_command(PS2_CMD_WRITE_MOUSE) < 0 || ps2_wait_input() < 0 ? -1 : 0;
+
+    if (rc == 0) {
+        outb(PS2_DATA_PORT, byte);
+    }
+    spin_unlock_irqrestore(&i8042_lock, flags);
+    return rc;
 }
 
 /* The PNP IDs of a keyboard and of a PS/2 mouse, Linux 6.12's
