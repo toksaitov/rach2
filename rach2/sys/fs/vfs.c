@@ -1252,6 +1252,11 @@ int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
     return is;
 }
 
+int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
+{
+    return dir && mnt->type->ops->dir_removed && mnt->type->ops->dir_removed(dir);
+}
+
 /** Whether a bind shows the file system of `mnt` from `node`. */
 static int bind_rooted_at(struct vfs_mount *mnt, const void *node)
 {
@@ -1319,7 +1324,7 @@ int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
     process_t *pr;
     int is = 0, big;
 
-    if (!mnt->type->ops->lookup ||
+    if (mnt->type->ops->hold || !mnt->type->ops->lookup ||
         mnt->type->ops->lookup(mount_base(mnt), node, name, &found) != 0) {
         return 0;
     }
@@ -1335,7 +1340,6 @@ int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
     if (big) {
         bkl_exit();
     }
-    node_put(mnt, found);
     return is;
 }
 
@@ -7109,6 +7113,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* node_lock */
     0,                           /* lookup_rcu */
     0,                           /* hold_unless_gone */
+    0,                           /* dir_removed */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -8207,6 +8212,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     0, /* hold_unless_gone */
+    0, /* dir_removed */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -8273,6 +8279,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     0, /* hold_unless_gone */
+    0, /* dir_removed */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -8339,6 +8346,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     0, /* hold_unless_gone */
+    0, /* dir_removed */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory
@@ -11822,6 +11830,9 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
         }
         vfs_mount_get(mnt);
     }
+    if (!mnt || !was || node != was_node || mount_base(mnt) != mount_base(was)) {
+        vfs_root_name(p, NULL);
+    }
     vfs_seq_begin_as(WALK_COUNTED);
     vfs_dirs_change(p->fs, 1);
     flags = spin_lock_irqsave(&p->fs->lock);
@@ -11833,9 +11844,18 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
     hold_release(was, was_node);
 }
 
-void vfs_root_copy(struct process *child, const struct process *parent)
+void vfs_root_name(struct process *p, const char *name)
 {
-    vfs_root_set(child, parent->fs->root_mnt, parent->fs->root_node);
+    vfs_text_free(p->fs->root_name);
+    p->fs->root_name = name;
+}
+
+void vfs_root_copy(struct process *p, const struct fs_struct *from)
+{
+    const char *name = from->root_name ? vfs_text_copy(from->root_name) : NULL;
+
+    vfs_root_set(p, from->root_mnt, from->root_node);
+    vfs_root_name(p, name);
 }
 
 void vfs_root_clear(struct process *p)

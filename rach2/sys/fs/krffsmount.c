@@ -1429,6 +1429,7 @@ static const struct vfs_ops krffs_volume_ops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     0, /* hold_unless_gone */
+    0, /* dir_removed */
 };
 
 /**
