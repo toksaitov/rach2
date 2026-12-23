@@ -5,10 +5,13 @@
  * the runs given back that wait, mapped, for one flush of them all. The
  * class rows count free-list steps in a mass free and check every size,
  * with the free blocks of the first pass poisoned for AddressSanitizer, so
- * that a free that walks the class's other free blocks stops the test.
+ * that a free that walks the class's other free blocks stops the test. The
+ * stack rows run as two processors in turn, each with free blocks of its
+ * own, and the mark rows free what is free already.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-cflags: -DRACH2_HOST_CPU
  *
  * The page allocator is driven with the frames replaced by a counter and
  * the page tables by a map of the region's pages that have a mapping.
@@ -247,7 +250,15 @@ void smp_kernel_flush(uintptr_t start, uintptr_t end)
 static uint32_t class_steps;
 #define CLASS_STEP() ((void)class_steps++)
 
+/* The processor the test runs as, and the processors' records, of which the
+ * heap reads whether each runs. */
+unsigned int host_cpu;
+
 #include "../../rach2/sys/mm/kheap.c"
+
+struct percpu cpu_table[NR_CPUS];
+/* What the locks' host model calls before each take. */
+extern void (*host_spin_hook)(struct spinlock *lock);
 
 #if defined(__SANITIZE_ADDRESS__)
 #define TEST_ASAN 1
@@ -266,10 +277,12 @@ void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
 #define UNPOISON(p, n) ((void)(p), (void)(n))
 #endif
 
-/** Unmap the waiting runs, as an allocation that finds no room or reclaim
- * would, before a row counts the frames out. */
+/** Give back the blocks the processors keep and unmap the waiting runs, as
+ * an allocation that finds no room or reclaim would, before a row counts the
+ * frames out. */
 static void settle(void)
 {
+    stacks_drain();
     (void)lazy_purge();
 }
 
@@ -775,7 +788,7 @@ static void class_row(uint32_t cls, uint32_t count)
 {
     static void *blocks[MASS_BLOCKS];
     struct kheap_class info;
-    uint32_t i, pass, held, returned = 0, longest = 0, longest_return = 0;
+    uint32_t i, pass, held, longest = 0, longest_return = 0;
     int aligned = 1;
     void *again;
 
@@ -786,6 +799,7 @@ static void class_row(uint32_t cls, uint32_t count)
         if (!blocks[i]) {
             break;
         }
+        *(uint32_t *)blocks[i] = i;
         aligned = aligned && ((uintptr_t)blocks[i] & 15u) == 0;
     }
     CHECK(i == count && aligned, "the class gives all the blocks, aligned to 16 bytes");
@@ -794,7 +808,11 @@ static void class_row(uint32_t cls, uint32_t count)
     held = info.pages;
     CHECK(info.live == count && held == (count + info.per_page - 1u) / info.per_page,
           "class accounting matches the blocks and pages taken");
+    for (i = 0; i < count && *(uint32_t *)blocks[i] == i; i++) {
+    }
+    CHECK(i == count, "no block was given out twice");
     for (pass = 0; pass < 2; pass++) {
+        stacks_drain();
         for (i = 0; pass == 1 && i < count; i += 2) {
             POISON(blocks[i], class_size[cls]);
         }
@@ -807,7 +825,6 @@ static void class_row(uint32_t cls, uint32_t count)
                 longest = class_steps;
             }
             if (class_pages[cls] < before) {
-                returned++;
                 if (class_steps > longest_return) {
                     longest_return = class_steps;
                 }
@@ -817,15 +834,175 @@ static void class_row(uint32_t cls, uint32_t count)
     for (i = 0; i < count; i += 2) {
         UNPOISON(blocks[i], class_size[cls]);
     }
-    CHECK(longest > 0 && longest <= 5, "each free visits at most five free-list entries");
-    CHECK(longest_return > 0 && longest_return <= 5 && returned + KHEAP_CLASS_SPARE == held,
-          "returning each surplus class page visits at most five free-list entries");
+    CHECK(longest > 0 && longest <= 5 * class_batch[cls],
+          "a free that gives a batch back visits at most five free-list entries for each");
+    CHECK(longest_return > 0 && longest_return <= 5 * class_batch[cls],
+          "and no more when surplus class pages go back with it");
     settle();
-    CHECK(frames_out == KHEAP_CLASS_SPARE && class_live[cls] == 0 && bytes_used == 0,
+    kheap_class(cls, &info);
+    CHECK(frames_out == KHEAP_CLASS_SPARE && info.live == 0 && bytes_in_use() == 0,
           "only the spare pages stay and every block is free");
     again = kmalloc(class_size[cls]);
     CHECK(again && frames_out == KHEAP_CLASS_SPARE, "the class reuses a spare page");
     kfree(again);
+}
+
+/* The takes of `heap_lock` since a row set it to 0. */
+static unsigned heap_takes;
+
+/** Count a take of `heap_lock`. */
+static void count_takes(struct spinlock *lock)
+{
+    heap_takes += lock == &heap_lock;
+}
+
+/** The blocks of class `cls` in use, as /proc/slabinfo has them. */
+static uint32_t live(uint32_t cls)
+{
+    struct kheap_class info;
+
+    kheap_class(cls, &info);
+    return info.live;
+}
+
+/**
+ * The stacks of free blocks that each processor keeps. A batch of
+ * allocations takes the heap's lock once and their frees never, and a load
+ * that swings about any point takes it no more. What one processor
+ * allocates another may free, whose stacks fill and give whole batches
+ * back, and the blocks that wait there count as free.
+ */
+static void stack_rows(void)
+{
+    static void *b[96];
+    uint32_t n = class_batch[2], i;
+
+    frames_out = 0;
+    kheap_init(SMALL_REGION);
+    cpu_table[0].online = cpu_table[1].online = 1;
+    host_spin_hook = count_takes;
+    heap_takes = 0;
+    for (i = 0; i < n; i++) {
+        b[i] = kmalloc(64);
+    }
+    CHECK(heap_takes == 1, "a batch of blocks takes the heap's lock once");
+    for (i = 0; i < n; i++) {
+        kfree(b[i]);
+    }
+    CHECK(heap_takes == 1, "and their frees never");
+    for (i = 0; i < 6 * n; i++) {
+        b[i] = kmalloc(64);
+    }
+    heap_takes = 0;
+    for (i = 0; i < 1000; i++) {
+        kfree(b[i % n]);
+        kfree(b[n + i % n]);
+        b[i % n] = kmalloc(64);
+        b[n + i % n] = kmalloc(64);
+    }
+    CHECK(heap_takes == 0, "a load that swings about a full stack takes it no more");
+    host_cpu = 1;
+    heap_takes = 0;
+    for (i = 0; i < 6 * n; i++) {
+        kfree(b[i]);
+    }
+    CHECK(heap_takes == 4, "another processor frees six batches, keeps two and gives four back");
+    host_spin_hook = 0;
+    CHECK(live(2) == 0 && bytes_in_use() == 0 && cpu_blocks[1].cls[2].now.count == n &&
+              cpu_blocks[1].cls[2].before.count == n,
+          "and those it keeps count as free");
+    host_cpu = 0;
+    settle();
+    CHECK(class_out[2] == 0 && frames_out == class_pages[2], "until they go back to their pages");
+    cpu_table[0].online = cpu_table[1].online = 0;
+}
+
+/**
+ * The last blocks. With no frame left, a block that waits on another
+ * processor's stack is found before a request is refused, one of the same
+ * class at once and one of another class by the page it frees. A processor
+ * that was stopped for good inside its own lock is passed over.
+ */
+static void last_block_rows(void)
+{
+    void *a, *c;
+
+    frames_out = 0;
+    kheap_init(SMALL_REGION);
+    cpu_table[0].online = cpu_table[1].online = 1;
+    host_cpu = 1;
+    a = kmalloc(2048);
+    kfree(a);
+    host_cpu = 0;
+    frame_limit = frames_out;
+    c = kmalloc(2048);
+    CHECK(a != 0 && c == a, "the last block of a class comes from another processor's stack");
+    klogs = 0;
+    CHECK(kmalloc(2048) == 0 && kmalloc(16) == 0 && klogs == 2,
+          "and with every block in use a request is refused, with a line for each");
+    host_cpu = 1;
+    kfree(c);
+    host_cpu = 0;
+    cpu_table[1].online = 0;
+    cpu_blocks[1].lock.locked = 1;
+    CHECK(kmalloc(2048) == 0, "a processor stopped inside its own lock is passed over");
+    cpu_blocks[1].lock.locked = 0;
+    CHECK(kmalloc(2048) == a, "and one that let go of it is not");
+    frame_limit = 0xffffffffu;
+    kheap_init(SMALL_REGION);
+}
+
+/** Free `p` a second time, with the free ones on `where`, and check that it
+ * is refused and given to nobody twice. */
+static void twice_row(void *p, const char *where)
+{
+    uint32_t out = class_out[2], used = live(2);
+    void *x, *y;
+
+    klogs = 0;
+    kfree(p);
+    CHECK(klogs == 1 && class_out[2] == out && live(2) == used, where);
+    x = kmalloc(64);
+    y = kmalloc(64);
+    CHECK(x != 0 && y != 0 && x != y, "and the next two blocks are two");
+    kfree(y);
+    kfree(x);
+}
+
+/**
+ * A block freed twice, with others of its page in use, is refused wherever
+ * it waits: on the processor's stack, on another's and on its page's list. A
+ * block whose owner wrote what the mark would be is freed like any other,
+ * and a pointer into a block is refused.
+ */
+static void mark_rows(void)
+{
+    void *keep, *a, *b;
+
+    kheap_init(SMALL_REGION);
+    cpu_table[0].online = cpu_table[1].online = 1;
+    keep = kmalloc(64);
+    a = kmalloc(64);
+    b = kmalloc(64);
+    kfree(a);
+    kfree(b);
+    twice_row(a, "a block freed twice is refused while it waits on the processor's stack");
+    host_cpu = 1;
+    twice_row(a, "and on another processor's");
+    host_cpu = 0;
+    settle();
+    twice_row(a, "and on its page's list");
+    a = kmalloc(64);
+    ((struct free_block *)a)->mark = block_mark(a);
+    klogs = 0;
+    kfree(a);
+    CHECK(klogs == 0 && live(2) == 1, "a block in use that has the mark in it is freed");
+    kfree((char *)keep + 16);
+    CHECK(klogs == 1 && live(2) == 1, "a pointer into a block is refused");
+    kfree(keep);
+    CHECK(klogs == 1 && live(2) == 0, "and the block itself is freed");
+    settle();
+    cpu_table[0].online = cpu_table[1].online = 0;
 }
 
 /** Exercise every class, with a separate mass free of 64-byte blocks. */
@@ -836,7 +1013,7 @@ static void class_rows(void)
 
     for (cls = 0; cls < KHEAP_CLASSES; cls++) {
         kheap_class(cls, &info);
-        class_row(cls, 5u * info.per_page);
+        class_row(cls, 5u * info.per_page + 8u * class_batch[cls]);
     }
     class_row(2, MASS_BLOCKS);
 }
@@ -963,7 +1140,9 @@ int main(int argc, char **argv)
     ends_rows();
     size_rows();
     region_rows();
-    watch_rows();
+    stack_rows();
+    last_block_rows();
+    mark_rows();
     class_rows();
     if (fails == 0) {
         printf("kheap_hosttest: PASS\n");
