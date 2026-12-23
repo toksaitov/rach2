@@ -5959,23 +5959,82 @@ static const char *mount_point_seen(const struct vfs_mount *m, const struct moun
     return path_seen(m->covered_path, root[0] == '/' && root[1] == '\0' ? "" : root);
 }
 
-/** The index of the mount the view `v` lists that was made next after the
- * one whose `seq` is `after`, or -1 when none was; with `first`, the one
- * made first. The tables list the mounts in the order they were made, so
- * that a mount over another's root follows it. */
-static int mount_next_made(const struct mount_view *v, uint32_t after, int first)
+/* A mount that a table lists: its slot in the mount table, and its number in
+ * the order the mounts were made (`seq`), which tells it from a mount that
+ * took the slot after it. */
+struct mount_place {
+    int slot;
+    uint32_t seq;
+};
+
+/** Sift the place at `root` down the heap of the `n` places at `a`, the one
+ * made last on top. */
+static void mount_place_sift(struct mount_place *a, int root, int n)
 {
-    int i, best = -1;
+    struct mount_place moving = a[root];
+    int child;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = vfs_mount_at(i);
+    while ((child = 2 * root + 1) < n) {
+        if (child + 1 < n && a[child + 1].seq > a[child].seq) {
+            child++;
+        }
+        if (a[child].seq <= moving.seq) {
+            break;
+        }
+        a[root] = a[child];
+        root = child;
+    }
+    a[root] = moving;
+}
 
-        if (procfs_mount_listed(i, m, v->ns) && (first || m->seq > after) &&
-            (best < 0 || m->seq < vfs_mount_at(best)->seq)) {
-            best = i;
+/**
+ * The mounts the view `v` lists in the order they were made, so that a mount
+ * over another's root follows it: `*n` places, from the heap for the caller
+ * to free, or NULL when the heap has no room. The table has the mounts of
+ * every namespace and is walked once, then the places are put in order by a
+ * heap sort. May sleep before the walk. The caller holds the big lock.
+ */
+static struct mount_place *mounts_in_order(const struct mount_view *v, int *n)
+{
+    struct mount_place *a = NULL, last;
+    int room = 0, count = 0, i;
+
+    while (room < vfs_mount_slots()) { /* a mount may grow the table meanwhile */
+        kfree(a);
+        room = vfs_mount_slots();
+        a = kmalloc((uint32_t)room * sizeof(*a));
+        if (!a) {
+            return NULL;
         }
     }
-    return best;
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *m = vfs_mount_at(i);
+
+        if (procfs_mount_listed(i, m, v->ns)) {
+            a[count].slot = i;
+            a[count++].seq = m->seq;
+        }
+    }
+    for (i = count / 2; i > 0; i--) {
+        mount_place_sift(a, i - 1, count);
+    }
+    for (i = count - 1; i > 0; i--) {
+        last = a[i];
+        a[i] = a[0];
+        a[0] = last;
+        mount_place_sift(a, 0, i);
+    }
+    *n = count;
+    return a;
+}
+
+/** The mount of the place `p` while the view `v` lists it still, or NULL: the
+ * text's buffer may sleep as it grows, and the mount go meanwhile. */
+static struct vfs_mount *mount_at_place(const struct mount_place *p, const struct mount_view *v)
+{
+    struct vfs_mount *m = vfs_mount_at(p->slot);
+
+    return procfs_mount_listed(p->slot, m, v->ns) && m->seq == p->seq ? m : NULL;
 }
 
 /** The source of entry `i`, `m`, as /proc/mounts names it; a bind's is that
@@ -6193,16 +6252,20 @@ static void ap_mount_type(struct procfs_text *t, const struct vfs_mount *m)
  */
 static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
 {
-    int i;
+    int n, k;
+    struct mount_place *places = mounts_in_order(v, &n);
 
-    for (i = mount_next_made(v, 0, 1); i >= 0; i = mount_next_made(v, vfs_mount_at(i)->seq, 0)) {
-        struct vfs_mount *m = vfs_mount_at(i);
-        const char *point = mount_point_seen(m, v);
+    if (!places) {
+        return -ENOMEM;
+    }
+    for (k = 0; k < n; k++) {
+        struct vfs_mount *m = mount_at_place(&places[k], v);
+        const char *point = m ? mount_point_seen(m, v) : NULL;
 
         if (!point) {
             continue;
         }
-        ap_mangled(t, procfs_mount_source(i, m));
+        ap_mangled(t, procfs_mount_source(places[k].slot, m));
         ap_ch(t, ' ');
         ap_mangled(t, point);
         ap_ch(t, ' ');
@@ -6211,6 +6274,7 @@ static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
         ap_mount_options(t, m);
         ap_str(t, " 0 0\n");
     }
+    kfree(places);
     return t->nomem ? -1 : t->len;
 }
 
@@ -6350,16 +6414,20 @@ static void ap_mount_ids(struct procfs_text *t, int i, const struct vfs_mount *m
  */
 static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *v)
 {
-    int i;
+    int n, k;
+    struct mount_place *places = mounts_in_order(v, &n);
 
-    for (i = mount_next_made(v, 0, 1); i >= 0; i = mount_next_made(v, vfs_mount_at(i)->seq, 0)) {
-        struct vfs_mount *m = vfs_mount_at(i);
-        const char *point = mount_point_seen(m, v);
+    if (!places) {
+        return -ENOMEM;
+    }
+    for (k = 0; k < n; k++) {
+        struct vfs_mount *m = mount_at_place(&places[k], v);
+        const char *point = m ? mount_point_seen(m, v) : NULL;
 
         if (!point) {
             continue;
         }
-        ap_mount_ids(t, i, m);
+        ap_mount_ids(t, places[k].slot, m);
         ap_ch(t, ' ');
         ap_mangled(t, m->bind_of ? m->bind_root : "/");
         if (m->bind_of && vfs_dir_removed(m, m->root)) {
@@ -6375,13 +6443,14 @@ static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *
         ap_str(t, " - ");
         ap_mount_type(t, m);
         ap_ch(t, ' ');
-        ap_mangled(t, procfs_mount_source(i, m));
+        ap_mangled(t, procfs_mount_source(places[k].slot, m));
         ap_str(t, vfs_sb_rdonly(m) ? " ro" : " rw");
         ap_flag_words(t, vfs_mount_base(m)->flags, sb_words,
                       (int)(sizeof(sb_words) / sizeof(sb_words[0])));
         ap_fs_options(t, m);
         ap_ch(t, '\n');
     }
+    kfree(places);
     return t->nomem ? -1 : t->len;
 }
 
