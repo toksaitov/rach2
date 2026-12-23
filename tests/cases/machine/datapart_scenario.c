@@ -23,6 +23,10 @@
 #define TRIAL_GOOD "/trial/root.img"
 #define TRIAL_BAD  "/trial/bad.img"
 
+/* A file that both the trial root and the data partition have, each with
+ * its own text, in a directory both have too. */
+#define DATA_BOTH "/home/both"
+
 /** Report assertion `id` of a boot `d` that ran: held when it completed. */
 static void judge_boot(struct etude_case *c, const char *id, const struct drive *d)
 {
@@ -61,9 +65,10 @@ static void install(struct drive *d, const char *size)
 }
 
 /**
- * Install with a data partition, put a file and the trial roots on it,
- * update the root from the stick and read the file back. The entry's line in
- * /proc/disk is printed before and after the update, as DATA= and AFTER=.
+ * Install with a data partition, put a file, the trial roots and the
+ * partition's DATA_BOTH on it, update the root from the stick and read the
+ * file back. The entry's line in /proc/disk is printed before and after the
+ * update, as DATA= and AFTER=.
  */
 static void install_keep(struct drive *d, struct etude_case *c)
 {
@@ -78,9 +83,9 @@ static void install_keep(struct drive *d, struct etude_case *c)
     drive_send(d,
                "mkdir -p /d && mount -t ext2 /dev/disk0p6 /d && mkdir -p /d/trial && "
                "echo kept-across-the-update > /d/kept && cp /m/%s /d%s && "
-               "dd if=/dev/zero of=/d%s bs=1048576 count=4 2>/dev/null && umount /d && "
-               "echo DATA\"\"WRITTEN",
-               REPAIR_ROOT_NAME, TRIAL_GOOD, TRIAL_BAD);
+               "dd if=/dev/zero of=/d%s bs=1048576 count=4 2>/dev/null && mkdir -p /d/home && "
+               "echo partition > /d%s && umount /d && echo DATA\"\"WRITTEN",
+               REPAIR_ROOT_NAME, TRIAL_GOOD, TRIAL_BAD, DATA_BOTH);
     drive_expect(d, "DATAWRITTEN");
     drive_send(d, "rach2-install --update /m/%s /dev/disk0", REPAIR_ROOT_NAME);
     drive_expect(d, "updated:");
@@ -157,8 +162,37 @@ static void boot_installed(struct drive *d, struct etude_case *c)
 }
 
 /**
+ * Check in the trial root that a path from the root names the image's file
+ * and never the data partition's of the same name. Each step looks at the
+ * partition's name through /data first, so that a walk by the name cache
+ * alone finds it there if it starts at the partition: the root the kernel
+ * mounted first and put the image over. The image's file is made, read,
+ * written again and removed by its path from the root, and the partition's
+ * keeps its text; a file that the partition alone has is not there.
+ */
+static void both_sides(struct drive *d)
+{
+    drive_send(d, "%s",
+               "cat /data" DATA_BOTH "; mkdir -p /home; echo image > " DATA_BOTH
+               "; echo MADE=$(cat " DATA_BOTH "),$(cat /data" DATA_BOTH ")");
+    drive_expect(d, "MADE=image,partition");
+    drive_send(d, "%s",
+               "cat /data" DATA_BOTH "; echo again >> " DATA_BOTH "; echo WROTE=$(cat " DATA_BOTH
+               "),$(cat /data" DATA_BOTH ")");
+    drive_expect(d, "WROTE=image again,partition");
+    drive_send(d, "%s",
+               "cat /data" DATA_BOTH "; rm " DATA_BOTH "; test -e " DATA_BOTH
+               " || echo GONE=$(cat /data" DATA_BOTH ")");
+    drive_expect(d, "GONE=partition");
+    drive_send(d, "%s",
+               "ls -l /data" TRIAL_GOOD "; test -e " TRIAL_GOOD " || echo ONLY\"\"PARTITION");
+    drive_expect(d, "ONLYPARTITION");
+}
+
+/**
  * Boot the good trial root, which has the image's own password, and read
- * its line, its mounts and what bootctl says of the boot.
+ * its line, its mounts, the files both sides have and what bootctl says of
+ * the boot.
  */
 static void boot_good(struct drive *d, struct etude_case *c, const char *password)
 {
@@ -169,6 +203,7 @@ static void boot_good(struct drive *d, struct etude_case *c, const char *passwor
                "echo MOUNTS=$(grep -c -e '^/dev/loop0 / ext2' -e '^/dev/disk0p6 /data ext2' "
                "/proc/mounts)");
     drive_expect(d, "MOUNTS=2");
+    both_sides(d);
     drive_send(d, "%s", "test -f /data/kept && bootctl status | grep booted:");
     drive_expect(d, "bootctl: booted: trialroot");
     drive_send(d, "%s", "poweroff");
