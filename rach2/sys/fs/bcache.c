@@ -2262,7 +2262,10 @@ static int order_flush(block_device_t *dev, struct bbuf *const *run, int n)
     return flush_due(dev, run, n) ? cache_flush(dev) : 0;
 }
 
-/** Let go of `b`, held by the caller, and wake whoever waits for it. */
+/** Let go of `b`, held by the caller for a write, and wake whoever waits for
+ * it. One whose device went during the write, or was dropped, is emptied, as
+ * at a release (`bcache_release`), so that a device made later at the same
+ * address finds no block of the old one. `wb_lock` is held. */
 static void let_go(struct bbuf *b)
 {
     uint64_t cpus = 0;
@@ -2270,6 +2273,9 @@ static void let_go(struct bbuf *b)
     int done;
 
     unhold_wake(b, &cpus);
+    if (b->discard) {
+        make_empty(b);
+    }
     done = version_done(b);
     cache_unlock(flags);
     sched_kick_cpus(cpus);

@@ -2258,7 +2258,9 @@ static void gone_order_rows(void)
     check(!write_hook && writes_made == 1 && writes_lba[0] == 40 * 8,
           "a device that goes while the `after` is written ends the sync, the entry unwritten");
     wide.flags &= ~BLOCK_GONE;
-    check(!bcache_cached(&wide, 23) && bcache_invalidate(&wide) == 0, "with nothing of it left");
+    check(!bcache_cached(&wide, 23) && !bcache_cached(&wide, 40),
+          "with neither left for a device that comes in its place");
+    check(bcache_invalidate(&wide) == 0, "and nothing held or dirty");
 }
 
 /** Whether a flush came before each of the first `n` writes since the last
