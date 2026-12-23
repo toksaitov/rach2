@@ -2,6 +2,8 @@
 
 [Issue #6877](https://github.com/toksaitov/rach2/issues/6877) asked what the kernel does for a quarter of a millisecond at each removed file, when nothing else runs and the disk's flush is free, and what of it can go with every write and its order left as they are. The work is Steam's: its container program copies a runtime of some 9,000 names by hard links at each start and removes the copy of the start before.
 
+The load has had more words since, and the same calls are measured on the seventh system and after it in [changes.md](../94-big-lock/changes.md).
+
 ## Result
 
 * A removal costs one write of the directory's block, for which the call waits. Handing that write to the disk is 6 in 10 of the kernel's samples in it, and the rest is spread over functions of at most 3 in 100 each. Linux writes nothing in the call and takes 4.5 to 8.5 us, where Rach2 takes 160 to 290.

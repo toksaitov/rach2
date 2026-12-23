@@ -14,10 +14,11 @@
 # SLOW, a shared object like rename-wait/flushcost.c, is loaded into QEMU. TREE
 # is the tree with the KRFFS tools and the ported musl, this script's unless
 # given; PROGRAM=namecheck boots namecheck.c in place of treecost.c, and may be a
-# path from this directory. QUIET=0 leaves the serial port out, to which our
-# kernel writes each record of its log, and takes the results from the disk,
-# where a program that knows the word ps.file=1 writes them. What the script
-# makes goes beside OUT and is removed at its end.
+# path from this directory. A guest that has not ended after LIMIT seconds is
+# read before it is ended, into OUT.hung (guest.py). QUIET=0 leaves the serial
+# port out, to which our kernel writes each record of its log, and takes the
+# results from the disk, where a program that knows the word ps.file=1 writes
+# them. What the script makes goes beside OUT and is removed at its end.
 set -eu
 kind=${1:?usage: run.sh rach2|linux KERNEL OUT [WORD...]} kernel=$2 out=$3
 shift 3
@@ -64,9 +65,10 @@ qemu=qemu-system-x86_64
 memory=4096
 [ "$arch" = x86_64 ] || memory=2048
 # shellcheck disable=SC2086
-LD_PRELOAD=${SLOW:-} timeout "${LIMIT:-300}" $qemu -accel kvm -cpu host,invtsc=on -smp "${SMP:-4}" -m $memory \
-    -mem-prealloc -kernel "$kernel" -initrd "$work/image" -append "$line" $disk \
-    -serial "${port:-file:$out}" -display none -no-reboot -net none -monitor none
+LD_PRELOAD=${SLOW:-} python3 "$here/guest.py" "${LIMIT:-300}" "$out.hung" $qemu -accel kvm \
+    -cpu host,invtsc=on -smp "${SMP:-4}" -m $memory -mem-prealloc -kernel "$kernel" \
+    -initrd "$work/image" -append "$line" $disk -serial "${port:-file:$out}" -display none \
+    -no-reboot -net none
 [ -z "${QUIET:-}" ] || debugfs -R "cat /results" "$work/disk" > "$out" 2> /dev/null
 e2fsck -fn "$work/disk" > "$work/check" 2>&1 || { cat "$work/check" >> "$out"; echo "run.sh: e2fsck: faults" >&2; exit 1; }
 tail -n 1 "$work/check"

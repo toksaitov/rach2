@@ -216,16 +216,16 @@ So each can be installed alone, and (c) can be taken back alone. A task is done 
 
 Part (c), the calls without the big lock, belongs to the tasks that own the calls: 94-5 for the start, the end and the wait, 94-9.1 to 9.3 for signals, ids and scheduling. What these find still resting on the big lock around processes:
 
-* a record that `get_process` found and nobody holds, for a caller that sleeps or leaves the read section: 94-5.3;
-* the number of a process, its namespace's counts, its control group and its autogroup, changed by a start and an end: 94-5.3;
+* a record that `get_process` found and nobody holds, for a caller that sleeps or leaves the read section: done with 94-5.3, bf8214360;
+* the number of a process, its namespace's counts, its control group and its autogroup, changed by a start and an end: done with 94-5.3, but for a clone with new namespaces or into another control group;
 * a reader who sees the new rights of an `execve` with the old address space, for which Linux has `exec_update_lock` (`fs/exec.c:858`): 94-5.2;
 * two writers of one `uid_map`, which Linux parts by `userns_state_mutex` (`kernel/user_namespace.c:27`), and the counts of a user's processes: 94-9.2.
 
-Left for later steps too, valid until then only under the big lock: the node that `proc_dir_of`, `procfs_link_target` and `procfs_exe_file` lend a walk through `/proc/PID/cwd`, `root` and `exe` (94-4 and 94-5.3); and the network namespace `net_ns_named` lends (94-7).
+Left for a later step too, valid until then only under the big lock: the network namespace `net_ns_named` lends (94-7).
 
 ### 94-3 The passes (fault 5; 2 tasks; waits for nothing)
 
-Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](passes.md) has the figures.
+Done, and in the ninth system: the first commits of `later/no-passes` came with the seventh, and its last four are the first of `later/name-changes`, 90b98502b, which a second loop read. [passes.md](passes.md) has the figures.
 
 1. A mount's writers counted, for a bind and for a whole file system; the removal of a directory asks only for a mount there. Done.
 2. The text of `/proc` made at the first read, and listings that go on from the last id. Done, but for the files whose open judges the opener or takes its namespaces, and for `/sys`, whose text is still made at the open.
@@ -233,7 +233,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 ### 94-4 Names below the walk (fault 1; 4 tasks; waits for 94-2.1)
 
 1. ext2's changes of names without the big lock, with #6897.
-2. The calls that open, make, remove and rename. First a counter of why a call gives up without the lock.
+2. The calls that open, make, remove and rename. First a counter of why a call gives up without the lock. Done for the calls that make, link, remove and rename a name, eedb6ba8b on `later/name-changes`, which is in the ninth system: they walk once without the lock, and in a tmpfs take it for the change alone. [changes.md](changes.md) has the figures. Left are `mknod` and the creation by `open` in a tmpfs, which walk under the lock.
 3. The calls of attributes, and the other calls of the group.
 4. tmpfs and the KRFFS root.
 
@@ -241,7 +241,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 1. The copying of page tables in `fork` and the freeing of a dead address space, under that space's locks alone. Done, f3b6918a8 on `later/address-spaces`, read by a second loop, over `later/process-list` and not installed; [address-spaces.md](address-spaces.md) has the figures. A call beside forks of 64 MiB waits 0.13 us on average in place of 5.8. `vm_resident` did not stand in the way, since its check takes the regions' lock. A last put may begin with the big lock or without it, as 94-5.3 needs.
 2. `execve`. Six steps of nine, 9ad6742ae on `later/execve`, over `later/address-spaces` and not installed; [execve.md](execve.md) has the figures and the steps. From the copy of the arguments to the new space's regions and stack it runs in one piece without the big lock, which the call of a small program now holds for 11 us in place of 18, in two holds.
-3. `clone`, exit and the wait for it, `unshare`, `setns` and the pidfds.
+3. `clone`, exit and the wait for it, `unshare`, `setns` and the pidfds. The wait and the end are done, 8ac485943 on `later/thread-end` and e98dafe68 on `later/end`, both in the ninth system. `fork`, `vfork`, `clone` and `clone3` are done on `later/fork` 2738db8e0, over the ninth and not installed; [processes.md](processes.md) has the figures, what each part holds and the faults forced. Left are `unshare`, `setns`, a clone with new namespaces and the last hold of an end, in `mm_end_files`.
 4. Huge pages in `fork`: put off. One entry copied for 2 MiB, as Linux's `copy_huge_pmd`, would save a tenth of 415 us for 64 MiB, not bring them to Linux's 15: each of the 512 frames has a count and a record in the reverse map of its own, and a fork pays for each. Linux has one of both for the whole page. All copying of page tables was 20 ms of Steam's start before 94-5.1, so the path that copies a program's memory is not changed for this. It comes back if a huge page gets one count and one record ([address-spaces.md](address-spaces.md)).
 
 ### 94-6 Descriptors (fault 1; 3 tasks; waits for 94-4 in `syscall_fs.c`)

@@ -3,10 +3,12 @@
 # run.sh: the starts of six programs, in an order that is always the same, so
 # that two kernels compare.
 #
-# Usage: run.sh first|cold|warm|counting|unwatched|counters|stacks [PROGRAM...]
+# Usage: run.sh first|cold|cold-stacks|warm [PROGRAM...]
+#        run.sh counting|unwatched|counters|stacks|own [PROGRAM...]
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
+#        run.sh profiles [PROGRAM...]
 #        run.sh same [PROGRAM...]
 #        run.sh arm [KERNEL]
 #        run.sh disarm
@@ -15,10 +17,11 @@
 # `first` starts each PROGRAM, or all of PROGRAMS below, once in the account's
 # home, which it makes when it is missing; what it sets up there is the state
 # the others start from. `cold` starts each once and is run right after a
-# restart, before anything else has read their files. `warm` starts each once
-# without a count and then three times. `counting` starts each eight times,
-# with and without the profile and the samples of the waits in turn, to show
-# what these cost. `unwatched` starts each four times, once without a count,
+# restart, before anything else has read their files. `cold-stacks` does the
+# same with the kernel's stacks sampled, as `stacks` below. `warm` starts each
+# once without a count and then three times. `counting` starts each eight
+# times, with and without the profile and the samples of the waits in turn, to
+# show what these cost. `unwatched` starts each four times, once without a count,
 # then with the profile alone, with the samples too, and with the profile
 # alone, to show what the samples add to each part of the kernel's time, also
 # on Linux. `counters` starts each once without a count, then four times with
@@ -27,14 +30,22 @@
 # profile and the samples, whose work they would count; `table.py -m run
 # -m walk -m miss` prints them. `stacks` starts each once without a count and
 # then three times with the kernel's stacks sampled by a counter's interrupt
-# (start.py -i). `install` has Steam's updater install its
-# last update once more, from the packages that it keeps (install.py).
+# (start.py -i). `own` starts each once and then three times with the counts of
+# the processors' own counters alone (cycles.c), which own.py prints; Linux's
+# lockup detector gives its counter up meanwhile. `install` has Steam's updater
+# install its last update once more, from the packages that it keeps
+# (install.py).
 # `copies` starts Steam three times as it is and three times with the copies
 # of its container's files, which a start removes and makes anew, removed
 # before it, in turn.
 # `memory` starts it three times as it is and three times with the container's
 # runtime, the old copy in it, on a tmpfs bound over it, in turn; it says what
 # the tmpfs holds, and unmounts it after each start and when it is stopped.
+# `profiles` starts Firefox and Chromium, or the one named, once without a
+# count and then four times as they are and four times with the account's
+# profile and cache of it on a tmpfs bound over them, in turn, since what a
+# start writes and syncs goes to the disk on Rach2 and to a tmpfs on the Linux
+# of linux.sh.
 # `same` starts Firefox and Chromium, or the one named, once without a count
 # and then four times, each time from the same copy of the account's profile
 # and cache of it, so that a profile's use between two kernels does not count.
@@ -87,7 +98,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | unwatched | counters | stacks | install | copies | memory | same | without-* | ahead-*) ;;
+first | cold | cold-stacks | warm | counting | unwatched | counters | stacks | own | install | copies | memory | profiles | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -149,6 +160,7 @@ clean)
     ;;
 esac
 [ -x waits ] || gcc -O2 -o waits waits.c || exit 1
+[ -x cycles ] || gcc -O2 -o cycles cycles.c || exit 1
 if [ "$(uname -s)" = Linux ] && [ ! -e /sys/kernel/debug/bkl ] && [ ! -x kprof ]; then
     gcc -dM -E -include sys/syscall.h -x c /dev/null |
         sed -n 's/^#define __NR_\([a-z0-9_]*\) \([0-9]*\)$/[\2] = "\1",/p' > calls.h
@@ -158,7 +170,31 @@ alone || { echo "start: somebody is signed in" >&2; exit 1; }
 systemctl is-system-running --wait > /dev/null
 # On Linux the counters' device is a module.
 [ "$mode" != counters ] || [ -e /dev/cpu/0/msr ] || modprobe msr || exit 1
-trap 'sh desk.sh down; [ ! -e $lock ] || echo 0 > $lock' EXIT
+# let_go: unmount what a start had in memory, the paths `bound`, the tmpfs's
+# last, once the program's processes have ended.
+bound=
+let_go()
+{
+    for at in $bound; do
+        tries=0
+        while mountpoint -q "$at" && ! umount "$at" 2> /dev/null; do
+            tries=$((tries + 1))
+            [ $tries -lt 60 ] || { echo "start: $at stays mounted" >&2; return 1; }
+            sleep 0.5
+        done
+    done
+    [ -z "$bound" ] || [ ! -d "$at" ] || rmdir "$at"
+}
+
+# in_memory SIZE: mount a tmpfs of SIZE at $store.
+in_memory()
+{
+    mkdir -p "$store"
+    mount -t tmpfs -o "size=$1,mode=0700" tmpfs "$store" || return 1
+    chown startbench:users "$store"
+}
+
+trap 'sh desk.sh down; let_go; [ ! -e $lock ] || echo 0 > $lock' EXIT
 trap 'exit 130' INT TERM HUP
 sh desk.sh up || exit 1
 [ ! -e $lock ] || echo 1 > $lock
@@ -183,29 +219,13 @@ fi
 if [ "$mode" = memory ]; then
     runtime=/home/startbench/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt
     store=/home/startbench/.cache/start-memory
-
-    # let_go: unmount the runtime in memory once Steam's processes have ended.
-    let_go()
-    {
-        for at in "$runtime" "$store"; do
-            tries=0
-            while mountpoint -q "$at" && ! umount "$at" 2> /dev/null; do
-                tries=$((tries + 1))
-                [ $tries -lt 60 ] || { echo "start: $at stays mounted" >&2; return 1; }
-                sleep 0.5
-            done
-        done
-        [ ! -d "$store" ] || rmdir "$store"
-    }
-    trap 'sh desk.sh down; let_go; [ ! -e $lock ] || echo 0 > $lock' EXIT
+    bound="$runtime $store"
     one steam-again steam
     for i in 1 2 3; do
         for way in disk memory; do
             alone || exit 1
             if [ $way = memory ]; then
-                mkdir -p "$store"
-                mount -t tmpfs -o size=2G,mode=0700 tmpfs "$store" || exit 1
-                chown startbench:users "$store"
+                in_memory 2G || exit 1
                 mkdir "$store/runtime"
                 cp -a "$runtime/." "$store/runtime/" || exit 1
                 mount --bind "$store/runtime" "$runtime" || exit 1
@@ -217,6 +237,42 @@ if [ "$mode" = memory ]; then
                 df -k "$store" | awk 'NR == 2 { printf "start: the tmpfs holds %d MiB\n", $3 / 1024 }'
                 let_go || exit 1
             fi
+        done
+    done
+    exit
+fi
+
+# name_of PROGRAM: the directory of its profile and of its cache, in `name`.
+name_of()
+{
+    case $1 in
+    firefox) name=mozilla ;;
+    chromium) name=chromium ;;
+    *) echo "start: the profile of $1 has no name here" >&2; return 1 ;;
+    esac
+}
+if [ "$mode" = profiles ]; then
+    home=/home/startbench store=/home/startbench/.start-memory
+    for program in ${*:-firefox chromium}; do
+        name_of "$program" || exit 2
+        bound="$home/.config/$name $home/.cache/$name $store"
+        one "$program-again" "$program"
+        for i in 1 2 3 4; do
+            for way in disk memory; do
+                alone || { echo "start: somebody signed in" >&2; exit 1; }
+                if [ $way = memory ]; then
+                    in_memory 2G || exit 1
+                    for at in .config .cache; do
+                        mkdir "$store/$at"
+                        cp -a "$home/$at/$name" "$store/$at/" || exit 1
+                        mount --bind "$store/$at/$name" "$home/$at/$name" || exit 1
+                    done
+                fi
+                sync
+                sleep 2
+                one "$program-$way$i" "$program"
+                [ $way = disk ] || let_go || exit 1
+            done
         done
     done
     exit
@@ -235,11 +291,7 @@ if [ "$mode" = same ]; then
         sleep 2
     }
     for program in ${*:-firefox chromium}; do
-        case $program in
-        firefox) name=mozilla ;;
-        chromium) name=chromium ;;
-        *) echo "start: no profile of $program is kept" >&2; exit 2 ;;
-        esac
+        name_of "$program" || exit 2
         if [ ! -e "profiles/$name.whole" ]; then
             for at in .config .cache; do
                 rm -rf "profiles/$at/$name"
@@ -264,6 +316,7 @@ for program in ${*:-$PROGRAMS}; do
     alone || { echo "start: somebody signed in" >&2; exit 1; }
     case $mode in
     first | cold | without-* | ahead-*) one "$program-$mode" "$program" -k -x ;;
+    cold-stacks) one "$program-$mode" "$program" -i ;;
     warm)
         one "$program-again" "$program"
         for i in 1 2 3; do one "$program-warm$i" "$program" -k -x; done
@@ -285,6 +338,16 @@ for program in ${*:-$PROGRAMS}; do
     stacks)
         one "$program-again" "$program"
         for i in 1 2 3; do one "$program-stacks$i" "$program" -i; done
+        ;;
+    own)
+        for f in /proc/sys/kernel/nmi_watchdog /sys/module/msr/parameters/allow_writes; do
+            case $f in
+            *watchdog) [ -e /sys/kernel/debug/bkl ] || echo 0 > $f ;;
+            *) [ ! -e $f ] || echo on > $f ;;
+            esac
+        done
+        one "$program-again" "$program"
+        for i in 1 2 3; do one "$program-own$i" "$program" -c; done
         ;;
     counting)
         one "$program-again" "$program"

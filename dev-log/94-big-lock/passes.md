@@ -1,6 +1,6 @@
 # Questions answered by a pass over the whole machine
 
-What the kernel at f35a128555 asked of every process or every open file, and what `later/no-passes` has in its place, measured on 23 December 2026 beside Linux 6.18.67 in one guest. It is fault 5 of [plan.md](plan.md) and its step 94-3. Nothing of it has run on the LENOVO, and no suite has run on it.
+What the kernel at f35a128555 asked of every process or every open file, and what `later/no-passes` has in its place, measured on 23 December 2026 beside Linux 6.18.67 in one guest. It is fault 5 of [plan.md](plan.md) and its step 94-3. It is in the ninth system, whose kernel the manager tried on the LENOVO on 24 December. No suite has run on it.
 
 | Question | It asked | It asks now | Commit |
 |---|---|---|---|

@@ -14,15 +14,18 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh run.sh arm KERNEL`, then a restart | has that one start be of KERNEL, a file of the directory, which GRUB reads from the data partition |
 | `sh run.sh disarm` | puts the boot menu back, and the whole boot partition after a KERNEL |
 | `sh run.sh warm` | starts each once without a count, then three times |
+| `sh run.sh own firefox idea` | starts each once, then three times with the processors' own counters running (`cycles.c`) |
 | `sh run.sh counting firefox code` | eight starts each, with and without the counting in turn |
 | `sh run.sh unwatched steam` | four starts, the last three with the profile alone, with the samples of the waits too, and with the profile alone |
 | `sh run.sh same` | starts Firefox and Chromium four times each, every time from one copy of their profiles, which the first run keeps in `profiles/`, so that two kernels compare although a profile is used between them |
 | `sh run.sh install` | has Steam's updater install its last update again from the packages it keeps |
 | `sh run.sh copies` | starts Steam with and without its container's old copy, in turn |
 | `sh run.sh memory` | starts Steam with its container's runtime on the disk and in memory, in turn |
+| `sh run.sh profiles` | starts Firefox and Chromium with their profile and cache on the disk and in memory, in turn, since Linux's start has them in memory |
 | `sh ahead.sh free`, `sh ahead.sh short` | compares the starts with and without the reading ahead of `nix/read-ahead`, whose files are in `ahead/`, with memory free and with 3 GiB of it free |
 | `python3 login.py click chromium`, `beside`, `memory` | logs the account in with the service `rach2-read-ahead` and without it, and starts a program right after the login, while the service reads, or before it with little memory free |
 | `python3 login.py trace chromium READER`, `pair chromium READER` | runs a build of the reader by hand after a login, alone and beside the program, or beside it and with no reader by turns |
+| `python3 own.py out` | prints what the counters of `run.sh own` say of the programs' own code and the kernel's |
 | `python3 table.py -s SYMBOLS` | prints the tables, with the kernel's functions named from `nm -n` of the kernel |
 | `python3 compare.py BEFORE AFTER` | prints the middle starts of two directories of records side by side; with `-m without-free=ahead-free` and one directory twice, those of `ahead.sh` |
 | `python3 line.py RECORD` | lays one start of Steam out second by second |
@@ -198,6 +201,20 @@ f35a12855 on the twin of the third installation's system, each check once:
 * By cable and by Wi-Fi, 100 of 100 pings came back in each case, the longest after 0.78 and 14.0 ms, and 148 MB arrived with the right digest in 22.6 and 36.0 s.
 * The kernel's log had no kind of warning that the third installation's boot had not, and no unit had failed.
 * At rest the timer looks at USB 10 times a second, where a89b4f5356 does so 1,900 times. Over 10 s of the camera's stream the count of fallbacks in `/proc/interrupts` grew by 921, and by 8,701 on a89b4f5356: on both about every second look of the timer finds an event with no interrupt pending. The interrupts came at 2,700 to 2,900 a second on both, and both streams were whole. Why a look finds events so often is not known.
+
+### The first starts on the tenth system
+
+On the LENOVO on 2026-12-24, one restart, then Firefox, Chromium and VS Code once each with `run.sh cold-stacks`, on the tenth system's 06c9c320f with the sampler. Linux's are the first starts of 2026-12-23, also one each. Its processor time has its interrupts added, which our tick books to the program.
+
+| | Seconds after the restart | Window drawn, s | Linux | Processor time, s | Linux | Waits for the big lock, s | Text of the mount list, s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Firefox | 17 | 3.20 | 2.97 | 4.96 | 4.76 | 0.44 | 0.18 |
+| Chromium | 26 | 3.02 | 2.91 | 4.64 | 4.34 | 0.49 | 0.17 |
+| VS Code | 35 | 4.47 | 4.62 | 8.27 | 8.67 | 0.03 | 0 |
+
+* The last two columns are sums over the four processors, whatever ran there. Minutes after a restart the same programs have 0.03 to 0.05 s and under 0.01 s, on an earlier kernel. So they belong to the first half minute, in which the system's services still start. The samples do not name the process that reads the list.
+* The text of `/proc/PID/mountinfo` walked the table of mounts, which has those of every namespace, once for each line, under the big lock. `later/mounts-in-order` 6bd7deec4 walks it once and sorts. In a guest with 61 mounts listed and 30 more namespaces a read takes 46 us in place of 576, and 531 in place of 1,063 in a namespace that receives mounts from another, where the search for the sending group is the rest (`vfs_mount_sender`). Six tables of 349 lines are the same to the byte on both kernels.
+* Not measured: first starts with that repair on the LENOVO.
 
 ### What the measurement costs
 
