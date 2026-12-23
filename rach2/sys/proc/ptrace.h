@@ -136,6 +136,12 @@ void ptrace_exec(uint32_t old_tid);
  * zero-signal child sends no SIGCHLD to a tracer that is its real parent. */
 void ptrace_exit_notify(process_t *p);
 
+/** Wake the waits of the process that traces `p`, if one does: `p`, which is
+ * PROC_UNUSED, goes and no wait reports it, the leader whose place an execve
+ * takes. A wait that slept for it alone then finds nothing and answers
+ * -ECHILD, as after the __wake_up_parent in Linux's de_thread. */
+void ptrace_dropped(const process_t *p);
+
 /** The tracer's wait has reported the end of the process `t` leads, whose
  * parent is another process: `t` is let go, and its parent is told of the
  * end and may reap it. The caller, a thread of the tracer, keeps `t` by a

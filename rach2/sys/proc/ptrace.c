@@ -485,6 +485,18 @@ void ptrace_exit_notify(process_t *p)
     rcu_read_unlock();
 }
 
+void ptrace_dropped(const process_t *p)
+{
+    const process_t *tracer;
+
+    rcu_read_lock();
+    tracer = (p->ptrace & PT_TRACED) ? get_process(p->tracer) : NULL;
+    if (tracer != NULL) {
+        wq_wake_all(&tracer->tg->chld);
+    }
+    rcu_read_unlock();
+}
+
 /**
  * Tell the parent of the process `t` leads, which has ended and which its
  * tracer has let go, of the end, as the process's last thread tells the

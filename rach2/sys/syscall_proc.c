@@ -2271,15 +2271,17 @@ static int exec_alone(void *arg)
  * Give the current thread the place of its process's leader, whose record,
  * that of a thread that has ended, goes: the thread takes the leader's id,
  * which is the process id, and leads (`proc_exchange_pids`), with what the
- * process keeps in the leader's
- * record, its alarm and its stop or continue report, as Linux's `de_thread`
- * exchanges the two ids.
+ * process keeps in the leader's record, its alarm and its stop or continue
+ * report, as Linux's `de_thread` exchanges the two ids. A tracer of the old
+ * leader alone is woken, since no wait of its reports that thread any more
+ * (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
     process_t *old = current_proc->tg->leader;
 
     proc_exchange_pids(current_proc, old);
+    ptrace_dropped(old);
     proc_alarm_take(current_proc, old);
     current_proc->jc_status = old->jc_status;
     proc_release(old);
@@ -3993,15 +3995,20 @@ static void wait_reap(process_t *p)
 
 /**
  * Whether `p` is a thread the caller's process traces that `idtype` and `id`
- * select; a record another reaper has taken is none (`PROC_UNUSED`). A
- * tracer's wait includes every tracee as if __WALL were set, independently
- * of its exit notification signal and whether it is a group leader.
+ * select. A record another reaper has taken is none (`PROC_UNUSED`), and
+ * neither is a process whose end another thread's wait reports now
+ * (`ptrace_exit_seen`), as Linux's wait_consider_task passes an EXIT_TRACE over
+ * for its tracer: that wait lets the process go and wakes nobody here, so a
+ * wait that counted it would sleep on with no child left. A tracer's wait
+ * includes every tracee as if __WALL were set, independently of its exit
+ * notification signal and whether it is a group leader.
  */
 static int wait_selects_tracee(int idtype, uint32_t id, int options, const process_t *p)
 {
     (void)options;
 
-    if (p->state == PROC_UNUSED || !(p->ptrace & PT_TRACED) || p->tracer != current_proc->tgid) {
+    if (p->state == PROC_UNUSED || !(p->ptrace & PT_TRACED) || p->tracer != current_proc->tgid ||
+        p->ptrace_exit_seen) {
         return 0;
     }
     switch (idtype) {

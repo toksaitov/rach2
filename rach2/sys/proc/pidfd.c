@@ -156,14 +156,19 @@ static const struct file_ops pidfd_ops = {pidfd_read,  pidfd_write, pidfd_poll, 
 struct pidfd *pidfd_new(process_t *p, int thread)
 {
     struct ns_common *ns = ns_of(p, NS_PID);
+    const process_t *named;
     struct pidfd_ref ref;
     struct pidfd *pf;
+    uint32_t flags;
 
     ref.tg = p->tg;
     ref.ns = (struct pidns *)ns;
-    ref.pid = thread ? p->pid : p->tgid;
     ref.thread = thread != 0;
-    ref.serial = thread ? p->serial : p->tg->leader->serial;
+    flags = tasklist_read_lock(); /* an execve exchanges ids and serials */
+    ref.pid = thread ? p->pid : p->tgid;
+    named = thread ? NULL : get_process(ref.pid);
+    ref.serial = named && named->tg == p->tg ? named->serial : p->serial;
+    tasklist_read_unlock(flags);
     pf = pidfd_of_ref(&ref);
     ns_put(ns);
     return pf;
