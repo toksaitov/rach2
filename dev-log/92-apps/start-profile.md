@@ -161,27 +161,30 @@ Its kernel is a89b4f5356be of 59faf49c1, the join with the processor's rates, on
 
 ### Kernels after the third installation's
 
-Each ran as a trial on a twin of the third installation's system, whose own kernel is the first column (`release-system/trykernel.sh`): `run.sh warm`, seconds to the drawn window, the middle of three starts with the least and the most. db6880e5a is that kernel with loop a's four repairs of the page faults.
+Each ran as a trial on a twin of the third installation's system, whose own kernel is the first column (`release-system/trykernel.sh`): `run.sh warm`, seconds to the drawn window, the middle of three starts with the least and the most. db6880e5a is that kernel with loop a's four repairs of the page faults. f35a12855 joins these with 24 more commits, among them the larger name cache, `mprotect` and `mmap` without the big lock, and fewer passes of the timer.
 
-| | a89b4f5356, 59faf49c1 | db6880e5a |
-|---|---:|---:|
-| Steam | 12.05 (11.86 to 12.07) | 11.84 (11.80 to 11.86) |
-| IDEA | 9.94 (9.93 to 10.10) | 10.00 (9.96 to 10.01) |
-| VS Code | 4.42 (4.37 to 4.55) | 4.33 (4.30 to 4.49) |
-| Firefox | 2.87 (2.81 to 2.96) | 2.83 (2.71 to 2.83) |
-| Chromium | 1.70 (1.70 to 1.73) | 1.70 (1.64 to 1.70) |
-| Blender | 1.54 (1.53 to 1.54) | 1.47 (1.47 to 1.49) |
+| | a89b4f5356, 59faf49c1 | db6880e5a | f35a12855 | Linux |
+|---|---:|---:|---:|---:|
+| Steam | 12.05 (11.86 to 12.07) | 11.84 (11.80 to 11.86) | 10.44 (10.26 to 10.64) | 7.41 |
+| IDEA | 9.94 (9.93 to 10.10) | 10.00 (9.96 to 10.01) | 9.82 (9.56 to 9.88) | 8.92 |
+| VS Code | 4.42 (4.37 to 4.55) | 4.33 (4.30 to 4.49) | 4.24 (4.24 to 4.36) | 3.89 |
+| Firefox | 2.87 (2.81 to 2.96) | 2.83 (2.71 to 2.83) | 2.75 (2.67 to 3.01) | 2.14 |
+| Chromium | 1.70 (1.70 to 1.73) | 1.70 (1.64 to 1.70) | 1.68 (1.62 to 1.79) | 1.20 |
+| Blender | 1.54 (1.53 to 1.54) | 1.47 (1.47 to 1.49) | 1.44 (1.43 to 1.44) | 1.39 |
 
-The kernel's seconds in page faults, by the profile:
+The kernel's seconds for the program, and in them those of the page faults, by the profile:
 
-| | a89b4f5356 | db6880e5a |
-|---|---:|---:|
-| Steam | 1.69 | 1.40 |
-| IDEA | 1.02 | 0.83 |
-| VS Code | 1.33 | 1.01 |
-| Firefox | 0.64 | 0.49 |
-| Chromium | 0.50 | 0.39 |
-| Blender | 0.23 | 0.22 |
+| | a89b4f5356 | db6880e5a | f35a12855 |
+|---|---:|---:|---:|
+| Steam | 10.23, 1.69 | 10.00, 1.40 | 8.68, 1.26 |
+| IDEA | 3.53, 1.02 | 3.52, 0.83 | 3.12, 0.80 |
+| VS Code | 3.20, 1.33 | 3.05, 1.01 | 2.90, 1.03 |
+| Firefox | 2.05, 0.64 | 1.81, 0.49 | 1.61, 0.44 |
+| Chromium | 1.75, 0.50 | 1.61, 0.39 | 1.52, 0.42 |
+| Blender | 0.44, 0.23 | 0.45, 0.22 | 0.38, 0.18 |
+
+* On f35a12855 Steam, IDEA, VS Code and Blender come sooner by more than the starts scatter. Firefox and Chromium do not, whose three starts there scatter by 0.34 and 0.17 s.
+* The samples of `waits.c` cost less on f35a12855, which writes the text of /proc files faster, so a part of its gain is the measurement's own.
 
 ### What the measurement costs
 
