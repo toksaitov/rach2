@@ -848,10 +848,12 @@ void sched_forget(process_t *p)
 {
     uint32_t flags = spin_lock_irqsave(&sched_lock);
 
-    if (p->se.on_rq) {
-        (void)sched_clock_task(p->cpu);
+    if (cpu_table[p->cpu].current != p) {
+        if (p->se.on_rq) {
+            (void)sched_clock_task(p->cpu);
+        }
+        (void)sched_dequeue(p, FAIR_DEQ_FORCED);
     }
-    (void)sched_dequeue(p, FAIR_DEQ_FORCED);
     spin_unlock(&sched_lock);
     affinity_complete(p);
     kirq_restore(flags);

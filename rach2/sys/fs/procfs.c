@@ -5807,7 +5807,8 @@ static void mount_view_free(struct mount_view *v)
 }
 
 /** The tables' view of the process `p`, into `*out`: 0; -EINVAL for one with
- * no root any more, as Linux answers; or -ENOMEM. May sleep. */
+ * no root or no mount namespace any more, as Linux answers; or -ENOMEM. May
+ * sleep. */
 static int mount_view_new(const process_t *p, struct mount_view **out)
 {
     struct mount_view *v;
@@ -5821,6 +5822,10 @@ static int mount_view_new(const process_t *p, struct mount_view **out)
         return -ENOMEM;
     }
     v->ns = (struct mntns *)ns_of(p, NS_MNT);
+    if (!v->ns) {
+        kfree(v);
+        return -EINVAL;
+    }
     v->seen = v->ns->changes;
     v->root = root.mnt ? root.mnt : vfs_root_mount();
     vfs_desc_open(v->root);
