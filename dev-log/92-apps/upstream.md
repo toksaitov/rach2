@@ -837,3 +837,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `tests/graphics/host-mesa-build.sh` applies 2b62e93e250e to Ubuntu's pinned Mesa source and builds the Gallium library; `host-mesa.sh` puts it in the testing PC's pinned Mesa. The six subtests are judged again. `fanrestart` on the patched library had 0 wrong rounds of 150 on the testing PC, against 50 of 150 with the original library. `machine.virgl.webgl-firefox-webgl2-04` passed on x86-64 in 1679 s.
 * Status: fixed upstream in 26.2.8 and 26.3.2, by 9e08235c91f2 in main, 2b62e93e250e in 26.2 and 0065441e7c09 in 26.3.
 * Next: no report is needed. dEQP-GLES3's 72 `primitive_restart` fan cases and Chromium's chunk 4 of WebGL 2.0.1 have not run on the patched library.
+
+## wlroots never shows an X11 window whose first picture comes before its pairing
+
+* Project: wlroots 0.20.2 under labwc 0.20.2 with Xwayland 24.1.15, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `VdYymvzYp6/R255AK20j4xTd+JbCZgNiRfgeRJD+UZY=` in base64.
+* Fails: a window that draws once and then waits stays off the screen for good, while the X server has it mapped and visible. Xwayland sends the window's picture on its Wayland socket and the message that pairs the window with its surface on the window manager's X11 socket, and nothing orders the two. wlroots maps the surface at a commit (`xwayland/xwm.c:1130`), which it hears of only after the pairing (line 1197), and the pairing itself (up to line 1239) does not look for a picture already there. No other commit comes, since Xwayland waits for the frame callback of the first, which only a mapped surface gets.
+* Found: 2026-12-23 on the testing host, in milestone 92 (task 6893), in Steam's start in the installed system in QEMU: its sign-in window was missing in 1 of 15 starts beside two busy threads.
+* Reproduction: `sh dev-log/92-apps/x11-lost-window/check.sh LABWC` on Linux, with a labwc on the unpatched library. Its row `late` has labwc read the X11 socket 20 ms after it became readable, as a compositor does that was kept off the processor, and loses 4 of 4 windows; its row `plain` forces nothing and lost 1 to 3 of 4. `xmap.py` beside it needs neither delay and loses a window after 6 to 14.
+* Evidence: [x11-lost-window](x11-lost-window), with the check, its client and its preload. With the change `xmap.py` found none missing in 8,136 windows. In labwc's `--debug` log of the lost start of Steam, Xwayland's presentation hint for the new surface comes before the reads of the window's properties that the pairing makes, and no `[map]` follows; a start with the same order and the change showed the window 8 ms after the pairing.
+* Rach2: `nix/desktop/wlroots-first-buffer.patch`, upstream's own change, which the overlay in `nix/desktop/default.nix` gives labwc.
+* Status: fixed upstream in 0.20.3 of 2026-12-15, by ee497c4c6999, which is 08a9f9f14fc8 of 2026-10-14 on master.
+* Next: drop the patch when nixpkgs' pin has wlroots 0.20.3.
+
+## wlroots leaves X11 events in libxcb's queue until the X server sends another
+
+* Project: wlroots 0.20.2 under labwc 0.20.2 with Xwayland 24.1.15, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `VdYymvzYp6/R255AK20j4xTd+JbCZgNiRfgeRJD+UZY=` in base64.
+* Fails: an X11 window stays off the screen until something else happens on the X server. libxcb reads its socket also while it writes a request or waits for a reply, and keeps the events that it meets in a queue. `wl_event_source_check()` (`xwayland/xwm.c:2622`) has the event loop call `x11_event_handler()` with an empty mask after each round for these events, and the handler reads events only for `WL_EVENT_READABLE` (line 2091), which the emptied socket no longer gives. A window's request to be mapped, or the message that pairs it with its surface, then waits in the queue.
+* Found: 2026-12-23 on the testing host, in milestone 92 (task 6893), by a small X11 client that connected while Xwayland started, in the search for the fault above.
+* Reproduction: `check.sh` as above. Its row `queue` has labwc wait 20 ms after each read and then ask the X server for a reply, which takes what came meanwhile into the queue, and lost 3 or 4 of 4 windows; its row `fresh` forces nothing, starts a new Xwayland for each client and lost up to 2 of 4. An earlier run of `fresh` with eight desktops at once lost 7 of 16 windows without the change and none of 16 with a like one.
+* Evidence: [x11-lost-window](x11-lost-window). With the change above alone, `queue` still lost 3 of 4 windows; with both, none.
+* Rach2: `nix/desktop/wlroots-queued-events.patch`, upstream's own change, which the overlay in `nix/desktop/default.nix` gives labwc.
+* Status: fixed upstream on master by 3ced153d8e7a of 2026-11-24, whose message dates the fault from 0.19; no release has it, 0.20.3 neither, as read on 2026-12-23.
+* Next: drop the patch when nixpkgs' pin has a wlroots release with 3ced153d8e7a.
