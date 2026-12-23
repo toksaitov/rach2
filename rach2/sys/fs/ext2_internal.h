@@ -376,6 +376,13 @@ struct ext2_node {
      * and when the node is made, and cleared as an `fsync` writes the
      * table block: `fdatasync` writes that block only while it is set. */
     int dirty_meta;
+    /* The changes of the file's bytes and size, one for the load or the
+     * making of the node, counted under the node lock after each; and the
+     * count that the last `fsync` which succeeded read at its start. While
+     * they differ, what the file holds may not be on the medium, and a
+     * rename over another file writes all older changes first
+     * (`dir_replace`). */
+    uint32_t data_changes, data_synced;
     struct ext2_handle file_handle; /* shared by opens of a non-directory */
 };
 
