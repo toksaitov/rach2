@@ -2649,8 +2649,6 @@ static void timeo_row(void)
     sndtimeo_lookup_row();
 }
 
-/** Set up the process and its shared table, and run every row; 0 when
- * each passes, 1 otherwise. */
 /** A receive wakes the sender for room only when it found the queue full:
  * at one byte queued it wakes nobody, at a queue sent full it does. */
 static void crossing_row(int type)
@@ -2679,6 +2677,8 @@ static void crossing_row(int type)
     end_row("crossing");
 }
 
+/** Set up the process and its shared table, and run every row; 0 when
+ * each passes, 1 otherwise. */
 int main(int argc, char **argv)
 {
     unix_init();
