@@ -53,6 +53,7 @@ On the Lenovo on 2026-12-23, seconds to the drawn window. The installed kernel i
 
 * The programs' own code takes about the same time on both systems. The kernel's time makes the difference: 19.0 s of a warm start of Steam on the installed kernel, 16.7 on the joined one and 4.0 on Linux.
 * Steam's container makes most of Steam's gap. `pressure-vessel` removes its old copy of the container's files and makes a new one, one name after another, in 9.0 s on the installed kernel, 7.6 on the joined one and 1.9 on Linux.
+* The second install's kernel, 0333df7565 of 95ec8b1176, takes 16.44 s for a warm start of Steam (16.27 to 16.92, three starts), as the joined one does. It ran without the counting, on the system that has the font caches.
 * `rach2.cycleaccount` costs nothing that shows: Steam took 18.34 s without it and Firefox 2.74.
 * The font caches of the later system were not installed, so VS Code's rows are without them.
 
@@ -116,10 +117,10 @@ The reader takes 7.4 s for 1.92 GiB. It reads only while a quarter of the memory
 |---|---:|---:|
 | Chromium, 1 s after the panel | 3.00, 3.09, 3.41 | 3.07, 3.09, 3.17 |
 | Chromium, 1 s after the reader began | 3.95, 3.97, 4.03 | 3.75, 3.86, 3.97 |
-| Steam, 1 s after the reader began | 20.1, 20.8 | 19.5, 20.7 |
+| Steam, 1 s after the reader began | 19.4, 19.6, 20.1, 20.9 | 19.1, 19.4, 19.5, 20.7 |
 
 * The reader begins 11 to 15 s after the login and needs some 20 s when nothing else runs, so a program started sooner gains nothing. The panel is loaded after 2.4 to 2.6 s with the service and without it.
-* Beside an open Chromium it rested a second after each piece and gave up after two minutes, though the disks were idle during most rests.
+* Beside Chromium it gave up after two minutes: 117 pauses in Chromium's list, 111 of them after a piece that came from memory, with one request in flight and nothing else read or written. The rule of 9a73b4b5b5 finished all lists there, with 147 such pauses, which took 68 s. By the code the request is the kernel's own reading ahead: `POSIX_FADV_RANDOM` stops it at a page that memory lacks, and not at a page in memory that an earlier reading ahead marked (`fc_async_ra`). This was read and not forced.
 * With Chromium running and the memory taken down to 1 GiB while it read, it ended by itself, and no page was swapped or taken back.
 
 ## Limits
