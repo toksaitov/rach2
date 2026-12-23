@@ -2790,6 +2790,8 @@ static const struct vfs_ops tmpfs_ops = {
     tmpfs_hold_unless_gone,
     tmpfs_dir_removed,
     0, /* lookup_name */
+    0, /* give */
+    0, /* removal_takes */
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,   1, 1, 0, 0, 0, 0,

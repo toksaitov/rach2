@@ -5375,6 +5375,8 @@ static const struct vfs_ops ext2_ops = {
     ext2_hold_unless_gone,
     ext2_dir_removed,
     0, /* lookup_name */
+    ext2_give,
+    ext2_removal_takes,
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,

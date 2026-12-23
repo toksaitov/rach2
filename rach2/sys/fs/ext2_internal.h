@@ -1002,6 +1002,8 @@ int ext2_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, 
 int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
                void **node);
 int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name);
+int ext2_give(struct vfs_mount *mnt);
+int ext2_removal_takes(struct vfs_mount *mnt, void *dir, void *node);
 int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode);
 int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name);
 int ext2_link(struct vfs_mount *mnt, void *dir, const char *name, void *node);

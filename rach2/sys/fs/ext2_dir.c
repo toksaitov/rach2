@@ -2078,6 +2078,7 @@ static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct e
         noted = bcache_entry_only(em->dev, blk);
     }
     name_mark(em, &em->only_at);
+    vfs_given(em->mnt);
 }
 
 /** Note that node `n` leaves memory, and with it the mark of its file's names,
@@ -2100,7 +2101,9 @@ void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n)
  * listed it and no `fsync` has covered them. The batch holds none of them any
  * more (`ext2_writeback_close`). The fields are read without the file's lock:
  * a write that races the close belongs to another description, whose own close
- * lists the file, unless this one already has, with that write.
+ * lists the file, unless this one already has, with that write. A removal on
+ * another volume is to wait for the file too (`vfs_given`), by a program of
+ * this close's session, whoever listed it.
  */
 void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -2111,7 +2114,11 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
     int i;
 
     if (ext2_em_strict(em) || (n->mode & S_IFMT_) != S_IFREG_ || n->unlinked ||
-        changes == n->data_synced || changes == n->data_closed) {
+        changes == n->data_synced) {
+        return;
+    }
+    if (changes == n->data_closed) {
+        vfs_given(em->mnt);
         return;
     }
     at = bcache_marks();
@@ -2129,6 +2136,7 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
     }
     n->data_closed = changes; /* listed by now, for another close that reads it */
     spin_unlock_irqrestore(&em->newdir_lock, flags);
+    vfs_given(em->mnt);
 }
 
 /** Copy the files listed with bytes the medium may lack to `list`, of
@@ -2241,6 +2249,14 @@ static int names_commit(struct ext2_mount *em, uint64_t blk, uint32_t ino)
     return rc;
 }
 
+/** The `give` of `vfs_ops`: what a removal of a last name on this mount would
+ * wait for, the names given and the files closed so far (`names_commit`), but
+ * for the names in no block of the removal's own. */
+int ext2_give(struct vfs_mount *mnt)
+{
+    return names_commit(ext2_em_of(mnt), ~(uint64_t)0, 0);
+}
+
 /**
  * Note in directory `d` the entry just written there for `n`, bytes
  * [off, off + len) of the volume, when the entry is the only name of a new
@@ -2331,6 +2347,17 @@ static int name_noted(struct ext2_mount *em, const struct ext2_node *d, const st
     }
     return i < EXT2_NAMED && d->named_dirtied != 0 &&
            bcache_dirtied(em->dev, d->named_blk) == d->named_dirtied;
+}
+
+/** The `removal_takes` of `vfs_ops`: whether the name of file `node` in
+ * directory `dir`, both locked, is its last, and its removal takes bytes the
+ * device may have. A file made and removed in turn takes none. */
+int ext2_removal_takes(struct vfs_mount *mnt, void *dir, void *node)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    const struct ext2_node *n = node;
+
+    return n->nlink == 1 && name_keeps_bytes(em, n) && !name_noted(em, dir ? dir : mnt->root, n);
 }
 
 /**
