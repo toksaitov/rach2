@@ -487,7 +487,8 @@ typedef struct socket {
      * (`net_group_refuses_rx`, net_hook.h): that of the process that made it,
      * which a move of the process does not change, as on Linux, or for a
      * connection accepted its listener's. The socket holds a reference
-     * (`socket_set_group`). NULL for a family the policy does not judge. */
+     * (`cgroup_member_get`, `socket_set_group`). NULL for a family the policy
+     * does not judge. */
     struct cgroup *group;
     /* The mark its datagrams and segments carry, Linux's SO_MARK, which a
      * send puts in `ip_mark` (ip.h) for the route lookup and the packet
@@ -710,7 +711,8 @@ int socket_count(int type);
 uint32_t socket_inode_next(void);
 
 /** Add a reference, for a descriptor that comes to share the socket. NULL
- * is ignored. */
+ * is ignored. The caller holds the descriptor it shares it with, or the lock of
+ * a table that has that one open, so that the count is not 0. */
 void socket_ref(struct socket *sock);
 
 /** Keep the record of `sock` until `socket_put`, through its close if that
