@@ -5347,10 +5347,11 @@ static int rename_guarded(struct vfs_mount *mnt, void *olddir, const char *oldna
 
 /** Whether `c`, a slot of the table, is a mount over a node of the file
  * system `base` shows, one being made or unmounted too, whose place a rename
- * there may move. Under the big lock. */
+ * there may move. A record off the hash has given back its hold on the node
+ * (`mount_uncover`). Under the big lock. */
 static int place_on(const struct vfs_mount *c, const struct vfs_mount *base)
 {
-    return c && c->state != VFS_FREE && c->covered && c->parent && mount_base(c->parent) == base;
+    return c && c->hash_at && mount_base(c->parent) == base;
 }
 
 /** Whether a mount covers a node of the file system `base` shows. Under the
@@ -5423,6 +5424,10 @@ static int place_moved(const struct vfs_mount *c, const char *now)
  * may sleep, which lets the big lock go, so the covered node is held over it
  * and the slot read again after it: whatever mount is over that node then
  * has the path for its place. A place whose path cannot be had stays.
+ *
+ * The parent is counted in use whatever its state (`vfs_enter` would refuse
+ * one that an unmount drains): that unmount finds the mount on it, once the
+ * count is given back, and leaves the parent as it was.
  */
 static int places_pass(const struct vfs_mount *base, char *now)
 {
@@ -5433,10 +5438,11 @@ static int places_pass(const struct vfs_mount *base, char *now)
         struct vfs_ref at;
         int rc;
 
-        if (!place_on(c, base) || vfs_enter(c->parent) != 0) {
+        if (!place_on(c, base)) {
             continue;
         }
         at.mnt = c->parent;
+        mount_count_add(&at.mnt->inprogress, 1);
         at.node = c->covered;
         vfs_ref_hold(&at);
         rc = vfs_node_path(at.mnt, at.node, now, VFS_COVERED_PATH_MAX);
@@ -8531,6 +8537,19 @@ static struct vfs_mount *mount_place(struct vfs_mount *parent, void *covered,
     return m;
 }
 
+/** Give back the hold of the record `m` on the node it covers, if any, with
+ * the record off the hash first: the put may sleep while it frees a directory
+ * removed since the mount left the view, and no walk and no rename
+ * (`place_on`) may take that node from the record meanwhile. */
+static void mount_uncover(struct vfs_mount *m)
+{
+    mount_unhash(m);
+    mounts_moved();
+    if (m->covered) {
+        node_put(m->parent, m->covered);
+    }
+}
+
 /** Take back `mount_place`, whose mount `m` was not made; the covered node's
  * hold is the caller's again. */
 static void mount_unplace(struct vfs_mount *m)
@@ -8633,9 +8652,7 @@ static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *opti
         block_device_t *dev = m->dev;
         int claim = m->claim;
 
-        if (m->covered) {
-            node_put(m->parent, m->covered);
-        }
+        mount_uncover(m);
         mount_unplace(m);
         mount_refused(dev);
         devfs_release_claim(claim);
@@ -10625,8 +10642,6 @@ void vfs_pivot_done(void)
  */
 static int unmount_bind(struct vfs_mount *m)
 {
-    struct vfs_ref cov;
-
     vfs_ns_lock(m);
     if (m->type->ops->put) {
         m->type->ops->put(mount_base(m), m->root);
@@ -10638,11 +10653,7 @@ static int unmount_bind(struct vfs_mount *m)
         klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
              (int)m->opens, (int)m->releases);
     }
-    cov.mnt = m->parent;
-    cov.node = m->covered;
-    if (cov.node) {
-        vfs_ref_put(&cov);
-    }
+    mount_uncover(m);
     if (m->on_parent) {
         vfs_mount_put(m->parent);
     }
@@ -10742,7 +10753,6 @@ static int unmount_mount(struct vfs_mount *m, int spread)
 {
     int rc, busy, dropped = 0;
     const char *what = "sync";
-    struct vfs_ref cov;
     block_device_t *dev = m->dev;
 
     if ((m->refs > 0 || mount_permanent(m)) && !vfs_umount_busy(m, spread)) {
@@ -10798,11 +10808,7 @@ static int unmount_mount(struct vfs_mount *m, int spread)
         m->type->ops->unmount(m);
     }
     vfs_ns_unlock(m);
-    cov.mnt = m->parent;
-    cov.node = m->covered;
-    if (cov.node) {
-        vfs_ref_put(&cov);
-    }
+    mount_uncover(m);
     if (m->on_parent) {
         vfs_mount_put(m->parent);
     }
