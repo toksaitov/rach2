@@ -334,8 +334,9 @@ In the UEFI guest, on the same day, from the fourth install's end, all passed. T
 * `run.sh`: `try` with the kernel's file deleted first, `untry`, `load` with the five paths deleted first, `trial`, `back`, `trial`, `commit`, `back`, in 509 s.
 * The whole install to the end of `volumes`, both runs of `undo`, and `check old`, in 305 s.
 * The trial start and the way back by a plain restart and by a reset, and `before` again, in 350 s.
+* The power cut before each write that decides what boots, the fourth install's 19. Each start after a cut was one of the two systems, and the commands that followed ended the install or undid it.
 
-Not checked here: the LENOVO; the power cuts, since the steps that decide what boots are the fourth install's; `run.sh` by the shell of macOS; `nixcheck.sh` on this system. No suite ran.
+Not checked here: the LENOVO; `run.sh` by the shell of macOS; `nixcheck.sh` on this system. No suite ran.
 
 ## The lock's trial
 
