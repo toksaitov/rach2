@@ -284,6 +284,23 @@ static void fd_fifo_orphan(const fd_entry_t *e)
     }
 }
 
+/** Whether `e` may be the last holder of a node of the KRFFS root that lost
+ * its name: it is open on a file of that root, or is an end or a reservation
+ * of a FIFO there. It takes no lock. */
+static int fd_orphanable(const fd_entry_t *e)
+{
+    struct vfs_mount *root = vfs_root_mount();
+
+    if (!krffs_fs) {
+        return 0;
+    }
+    if (e->type == FD_TYPE_FILE) {
+        return fd_root_node(e) != NULL;
+    }
+    return (e->type == FD_TYPE_PIPE || e->type == FD_TYPE_NONE) && e->ofd && e->ofd->vmnt &&
+           vfs_mount_base(e->ofd->vmnt) == root && mnt_is_root(root);
+}
+
 /**
  * The unlink and the rename of a file hold that lock while they count its
  * holders and take its name, and every allocation on the root holds it, so
@@ -298,18 +315,8 @@ static void fd_fifo_orphan(const fd_entry_t *e)
 struct vfs_mount *fd_release_lock(const fd_entry_t *e)
 {
     struct vfs_mount *root = vfs_root_mount();
-    int orphanable;
 
-    if (!krffs_fs) {
-        return NULL;
-    }
-    if (e->type == FD_TYPE_FILE) {
-        orphanable = fd_root_node(e) != NULL;
-    } else {
-        orphanable = (e->type == FD_TYPE_PIPE || e->type == FD_TYPE_NONE) && e->ofd &&
-                     e->ofd->vmnt && vfs_mount_base(e->ofd->vmnt) == root && mnt_is_root(root);
-    }
-    if (!orphanable) {
+    if (!fd_orphanable(e)) {
         return NULL;
     }
     vfs_ns_lock(root);
@@ -548,8 +555,11 @@ static int fd_close_locks(const fd_entry_t *e, int installed)
  * the closing slot is still populated, which is what the count's `except` is
  * for: the closing descriptor is skipped where it is, so every other release
  * counts it until its own has the lock.
+ *
+ * Returns the description when `e` was its last descriptor, for the caller to
+ * end by `fd_ofd_unref`, or NULL.
  */
-static void fd_release_objects(fd_entry_t *e)
+static struct open_file *fd_release_held(fd_entry_t *e)
 {
     int last;
 
@@ -562,7 +572,7 @@ static void fd_release_objects(fd_entry_t *e)
         socket_close(e->sock);
     }
     if (!last) {
-        return;
+        return NULL;
     }
     if ((e->type == FD_TYPE_SYNTH_DIR || e->type == FD_TYPE_SYNTH_PATH) && e->priv) {
         procfs_owner_drop(e->type == FD_TYPE_SYNTH_DIR ? &((struct synth_dir *)e->priv)->own
@@ -573,7 +583,15 @@ static void fd_release_objects(fd_entry_t *e)
     if (e->ops && e->ops->close) {
         e->ops->close(e);
     }
-    fd_ofd_unref(e->ofd);
+    return e->ofd;
+}
+
+/** Release what `e` holds (`fd_release_held`) and end its description when
+ * it was the last descriptor. The caller no longer reads `e->ofd`. May
+ * sleep. */
+static void fd_release_objects(fd_entry_t *e)
+{
+    fd_ofd_unref(fd_release_held(e));
 }
 
 void fd_release_backing(fd_entry_t *e)
@@ -7836,25 +7854,39 @@ static int fd_change_lock(int fd)
  * leaves the entry to it, and none of them can take a reference to a
  * description that is going.
  *
- * The release runs under the big lock, which the objects of every type not
- * marked unlocked still need; an object marked unlocked is released without
- * it, its last descriptor closing it as Linux's last `fput` releases a
- * file (`fd_release_objects`), and so is a file or directory that
- * `file_vfs_unlocked` admits, whose description's end takes the big lock
- * where it needs it (`fd_ofd_unref`).
+ * A descriptor whose description another one still has, as after a fork,
+ * gives up its reference and its slot under no more than the table's lock,
+ * as Linux's `fput` of a file others hold is one atomic step
+ * (fs/file_table.c), except a socket, whose references are counted by
+ * descriptor, and one that may hold an orphan (`fd_orphanable`).
+ *
+ * The release of a last one runs under the big lock, which the objects of
+ * every type not marked unlocked still need; an object marked unlocked is
+ * released without it, its last descriptor closing it as Linux's last
+ * `fput` releases a file (`fd_release_objects`), and so is a file or
+ * directory that `file_vfs_unlocked` admits, whose description's end takes
+ * the big lock where it needs it (`fd_ofd_unref`). Without the big lock the
+ * slot is cleared before the description ends, as Linux takes a file out of
+ * the table before its `fput`, since a walk of the table under its lock
+ * reads the description of every entry (`fd_node_holders`).
  */
 static void fd_teardown(fd_table_t *table, int fd, fd_entry_t *e)
 {
-    int big = !file_ops_unlocked(e) && !file_vfs_unlocked(e);
+    struct open_file *last;
 
-    if (big) {
-        bkl_enter();
+    if (e->ofd && e->type != FD_TYPE_SOCKET && !fd_orphanable(e) && fd_free_shared(table, fd, e)) {
+        return;
     }
+    if (file_ops_unlocked(e) || file_vfs_unlocked(e)) {
+        last = fd_release_held(e);
+        fd_free_after(table, fd, e);
+        fd_ofd_unref(last);
+        return;
+    }
+    bkl_enter();
     fd_release_objects(e);
     fd_free_after(table, fd, e);
-    if (big) {
-        bkl_exit();
-    }
+    bkl_exit();
 }
 
 /**

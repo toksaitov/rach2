@@ -1962,9 +1962,9 @@ int fd_free(fd_table_t *table, int fd)
  * cleared when it is the slot's own, which the number may then lead back
  * to (`slot_settle`); the number's own entry is cleared in place.
  */
-void fd_free_after(fd_table_t *table, int fd, fd_entry_t *e)
+/** `fd_free_after` under the table's lock, which the caller holds. */
+static void free_after_locked(fd_table_t *table, int fd, fd_entry_t *e)
 {
-    uint32_t flags = fd_table_lock(table);
     struct fd_gone **link;
 
     for (link = &table->gone; *link && (*link)->entry != e; link = &(*link)->next) {
@@ -1984,7 +1984,26 @@ void fd_free_after(fd_table_t *table, int fd, fd_entry_t *e)
         }
     }
     slot_settle(table, fd);
+}
+
+void fd_free_after(fd_table_t *table, int fd, fd_entry_t *e)
+{
+    uint32_t flags = fd_table_lock(table);
+
+    free_after_locked(table, fd, e);
     fd_table_unlock(table, flags);
+}
+
+int fd_free_shared(fd_table_t *table, int fd, fd_entry_t *e)
+{
+    uint32_t flags = fd_table_lock(table);
+    int shared = fd_ofd_unref_unless_last(e->ofd);
+
+    if (shared) {
+        free_after_locked(table, fd, e);
+    }
+    fd_table_unlock(table, flags);
+    return shared;
 }
 
 /**
