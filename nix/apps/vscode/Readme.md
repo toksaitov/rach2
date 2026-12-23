@@ -16,6 +16,10 @@ On Rach2, on the installed system's desktop in QEMU, the script passed. Code ope
 
 On the Lenovo, on 2026-12-17, the script passed. The editor opened from Development in under 4 seconds. The build in the terminal printed 48, and the edit, the Russian menus and the font size came back after a restart.
 
+## Local changes
+
+Code's embedded fontconfig writes a different cache format from the system fontconfig. In a fresh home the former scanned the system fonts even though NixOS had already cached them. `font-cache.nix` starts a headless copy of the pinned Code in a build sandbox with a configuration of the immutable system fonts alone, and installs the resulting regular `-le64.cache-11` files as a read-only fontconfig cache directory. The temporary profile is discarded. Both the Code package and the list of font packages are inputs of the cache build. If Code changes its cache format, `font-cache.nix` must be updated and the new cache checked before publishing that generation.
+
 ## Tests
 
 Run `sh nix/apps/vscode/prove.sh` in a disposable desktop session with Git, a C compiler and GNU make. The menu, folder chooser, editor, integrated terminal and source control work on one small Git tree. Use the script's folder, confirm the edit after opening it again, and check the app's Russian menu and a setting after a restart. Use the browser's local `vscode:` link dispatch without signing in.
