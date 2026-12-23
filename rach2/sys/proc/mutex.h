@@ -164,6 +164,11 @@ int down_read_trylock(struct rwsem *s);
  * writer holds it, as Linux's `down_write` (rwsem.c:1574). */
 void down_write(struct rwsem *s);
 
+/** `down_write` of a lock taken under another of its class in a known order,
+ * named by `subclass`, 1 or more, for the lock checker, as Linux's
+ * `down_write_nested`: a child's address space under its parent's. */
+void down_write_nested(struct rwsem *s, unsigned int subclass);
+
 /** `down_write` that SIGKILL pending for the thread or its process ends,
  * as Linux's `down_write_killable` (rwsem.c:1586): 0 once held, or -EINTR
  * with `s` not held. */
