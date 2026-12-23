@@ -353,12 +353,9 @@ struct procfs_file {
     /* A snapshot's path, with the process or thread `procfs_resolve_id`
      * gave at the open, by which a read from offset 0 makes it again
      * (`procfs_read`); `fresh` while no read has used the text since it was
-     * made, and `gen` counts the times it was made. `stale` when the open
-     * made the text only for its checks, and the first read, at any
-     * offset, makes it again: /proc/<pid>/syscall's, and a mount table's,
-     * which Linux makes at the read from the namespace the open took, so
-     * that a mount made between the open and the read is in it, as
-     * fusermount3's check of a mount from a namespace of its own needs. */
+     * made, and `gen` counts the times it was made. `stale` while the open
+     * has left the text to the first read, at any offset
+     * (`procfs_text_at_read`). */
     struct vpath vp;
     int gen_pid;
     int fresh;
@@ -9453,8 +9450,9 @@ static int sysctl_numeric(int entry);
  * or the error of making it again. A read from offset 0 makes the snapshot
  * again unless it is the first read of the text an open or a read made, so
  * a reader that seeks back to the start, or reads with pread64 at 0, sees
- * the file as it is then, as Linux's seq_file files are made again. A
- * `stale` text is made again at the first read, from any offset.
+ * the file as it is then, as Linux's seq_file files are made again. A text
+ * the open left to the read (`stale`) is made at the first one, from any
+ * offset.
  *
  * A numeric /proc/sys file reads nothing past offset 0, as on Linux
  * (`sysctl_numeric`), so that a reader taking a byte at a time gets only
@@ -13746,6 +13744,52 @@ static int procfs_is_mounts(const struct vpath *vp)
             (vp->procfile == SYNTH_PROC_PIDMOUNTS || vp->procfile == SYNTH_PROC_MOUNTINFO));
 }
 
+/**
+ * Whether the open of `vp` leaves the text to the first read, as Linux's
+ * seq_file makes it there: a file of the whole system, a table of mounts,
+ * which is made from the namespace the open took, so that a mount made
+ * between the open and the read is in it, as fusermount3's check of a mount
+ * from a namespace of its own needs, and a file of a process whose open
+ * asks only for the process. The open of any other makes the text, since it
+ * answers what the generator refuses: the caller's right to the process's
+ * memory, as Linux's `proc_maps_open` judges it, a descriptor or a device
+ * that has gone; or since the text is of the opener's namespaces, as the
+ * network's, System V's and the ID maps'.
+ */
+static int procfs_text_at_read(const struct vpath *vp)
+{
+    switch (vp->kind) {
+    case VNODE_PROC_FILE:
+        break;
+    case VNODE_PROC_NET_DEV:
+    case VNODE_PROC_NET_ROUTE:
+    case VNODE_PROC_NET_ARP:
+        return 0;
+    default:
+        return procfs_is_mounts(vp) || procfs_plain_gen(vp->kind) != NULL;
+    }
+    switch (vp->procfile) {
+    case SYNTH_PROC_CMDLINE:
+    case SYNTH_PROC_ENVIRON:
+    case SYNTH_PROC_PIDMOUNTS:
+    case SYNTH_PROC_MOUNTINFO:
+    case SYNTH_PROC_STAT:
+    case SYNTH_PROC_STATUS:
+    case SYNTH_PROC_STATM:
+    case SYNTH_PROC_COMM:
+    case SYNTH_PROC_LIMITS:
+    case SYNTH_PROC_CHILDREN:
+    case SYNTH_PROC_SYSCALL:
+    case SYNTH_PROC_WCHAN:
+    case SYNTH_PROC_SCHEDSTAT:
+    case SYNTH_PROC_SCHED:
+    case SYNTH_PROC_AUTOGROUP:
+        return 1;
+    default:
+        return synth_proc_def(vp->procfile) != NULL;
+    }
+}
+
 /** Let go of what `f`, whose open is refused, has. */
 static void procfs_file_drop(struct procfs_file *f)
 {
@@ -13756,29 +13800,22 @@ static void procfs_file_drop(struct procfs_file *f)
 }
 
 /** Fill the new `f` for an open of `vp`, a file of process `pid` when it is
- * one of a process: its first text, unless its reads take none, and what it
- * is made from. 0, or the open's error. */
+ * one of a process: what its text is made from, and the text unless the
+ * first read makes it (`procfs_text_at_read`). 0, or the open's error. */
 static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int pid)
 {
     struct procfs_text text;
-    int len, key = pid;
+    int len = 0, key = pid;
 
     text.buf = NULL;
-    f->stale = procfs_is_strings(vp) || procfs_is_mounts(vp) ||
-               (vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_SYSCALL);
+    f->stale = procfs_text_at_read(vp);
     if (procfs_is_strings(vp)) {
         len = procfs_open_strings(f, vp, pid);
-    } else {
-        len = procfs_is_mounts(vp)
-                  ? mount_view_new(vp->kind == VNODE_PROC_MOUNTS ? current_proc : procfs_proc(pid),
-                                   &f->view)
-                  : 0;
-        len = len < 0 ? len : procfs_render(&text, vp, pid, &key, f->view);
-        if (len == -EPERM && f->stale) {
-            /* The ptrace check is the read's, as Linux's lock_trace. */
-            text.buf = NULL;
-            len = 0;
-        }
+    } else if (procfs_is_mounts(vp)) {
+        len = mount_view_new(vp->kind == VNODE_PROC_MOUNTS ? current_proc : procfs_proc(pid),
+                             &f->view);
+    } else if (!f->stale) {
+        len = procfs_render(&text, vp, pid, &key, NULL);
     }
     if (len < 0) {
         return len;
@@ -13799,9 +13836,9 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
  * create is -EACCES, as is a read of a /sys file that
  * `sysfs_read_refused` refuses.
  *
- * `/proc/disk` is rendered from the record taken at boot, so opening it
+ * `/proc/disk` is rendered from the record taken at boot, so reading it
  * issues no command to the device. `diskinfo_format` truncates to the size
- * it is given, so a text that reached it is refused with -EOVERFLOW.
+ * it is given, so a read of a text that reached it is -EOVERFLOW.
  */
 int procfs_open(const struct vpath *vp, int flags)
 {
