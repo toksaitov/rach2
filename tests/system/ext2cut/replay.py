@@ -42,8 +42,10 @@ by its path; ops.c by the first part of its name, which each record of its
 bytes, of its target and of its attributes repeats. A file of `saves`, synced
 and then saved by renames over it, must be there from its first sync on and
 hold one of its generations whole, and its name with `.new` none or one of
-them. A copy of `copies`, never synced, must hold its own bytes in every
-block below its size, since it has no hole.
+them. No directory may have two entries of one name, which e2fsck looks for
+in one block at a time: a lookup finds the first, and the file of the other is
+hidden, synced or not. A copy of `copies`, never synced, must hold its own
+bytes in every block below its size, since it has no hole.
 
 The replay is checked first: with every write kept, the volume must equal
 disk.img. The first failed cut is then made smaller, its kept writes one at a
@@ -141,6 +143,10 @@ PLACES = 40
 # its first, SAVE_ROUNDS there.
 SAVE = re.compile(r"/save/saved-by-rename\.(\d+)(\.new)?")
 SAVE_ROUNDS = 3
+# The files of load.c's `backups` and, with a second number, the backup of
+# each made just before the generation of that number, of BACKUP_ROUNDS.
+BACKUP = re.compile(r"/back/saved-with-a-backup-beside-it-[a-z-]+\.(\d+)(?:\.(\d+))?")
+BACKUP_ROUNDS = 3
 # The copies of load.c's `copies`, beside which it saves the first files of
 # `saves`; the empty files before them; and the directory it makes there.
 COPY = re.compile(r"/save/copy\.(\d)")
@@ -518,6 +524,12 @@ class Reader:
             if m.group(2):
                 return [b""] + [pattern("s", g, i) for g in range(1, SAVE_ROUNDS + 1)]
             return [pattern("s", g, i) for g in range(SAVE_ROUNDS + 1)]
+        m = BACKUP.fullmatch(path)
+        if m:
+            i = int(m.group(1))
+            if m.group(2):
+                return pattern("b", int(m.group(2)) - 1, i)
+            return [pattern("b", g, i) for g in range(BACKUP_ROUNDS + 1)]
         m = re.fullmatch(r"/(?:old|new)/(x\.)?(\d+)\b.*", path)
         if m:
             i = int(m.group(2))
@@ -595,12 +607,19 @@ class Reader:
     def walk(self, ino=2, path=""):
         """Check every file below directory `ino`: each the load named holds
         its own bytes or none, each symbolic link its own target and each
-        directory is one the load makes. Return the files and links found,
-        by path, with their inode, size, digest and whether they hold their
-        own bytes."""
+        directory is one the load makes, and no directory has two entries of
+        one name, of which a lookup finds the first. Return the files and
+        links found, by path, with their inode, size, digest and whether they
+        hold their own bytes."""
         found = {}
+        first = {}
         for name, child in self.entries(ino):
             p = path + "/" + name
+            if name in first:
+                self.faults.append("%s is there twice, for inode %d and, after it, %d"
+                                   % (p, first[name], child))
+                continue
+            first[name] = child
             node = self.inode(child)
             if node is None:
                 self.faults.append("%s names inode %d, past the volume's" % (p, child))
@@ -611,7 +630,7 @@ class Reader:
                 # e2fsck says so in its own words.
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
+                if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/back|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
                                     OPS_DIRS + "|" + MOVES_DIRS + "|" + COPY_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
