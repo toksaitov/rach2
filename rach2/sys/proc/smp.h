@@ -639,9 +639,10 @@ void smp_barrier(uint64_t cpus, int sync_core);
  * (kernel/smp.c:630-690). On this processor `fn` runs at once; on a
  * processor that is not online it does not run. Another processor runs it
  * in the interprocessor interrupt, or in a wait with interrupts off, which
- * answers requests: `fn` neither sleeps nor takes the big lock or a
- * spinlock its caller may hold. Any context but an NMI; interrupts are off
- * while the caller waits.
+ * answers requests: `fn` neither sleeps, nor takes the big lock or a
+ * spinlock its caller may hold, nor allocates or frees memory, since it may
+ * run where the heap has let one of its locks go to wait for another. Any
+ * context but an NMI; interrupts are off while the caller waits.
  */
 void smp_call(int cpu, void (*fn)(void *), void *arg);
 
