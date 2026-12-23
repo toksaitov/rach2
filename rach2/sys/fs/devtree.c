@@ -365,11 +365,11 @@ int devtree_make(int parent, const char *name, uint32_t mode, const char *target
     n->uid = uid;
     n->gid = gid;
     stamp(n, 7);
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     *tail = n;
     tail = &n->next;
     count++;
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     stamp_dir(parent);
     return n->id;
 }
@@ -390,9 +390,9 @@ int devtree_remove(int parent, const char *name, int dir)
     if (dir && has_children(n->id)) {
         return -ENOTEMPTY;
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     drop(n);
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     stamp_dir(parent);
     return 0;
 }
@@ -465,14 +465,14 @@ int devtree_rename(int from, const char *oname, int to, const char *nname, int n
         kfree(copy);
         return rc;
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     if (dst) {
         drop(dst);
     }
     kfree(src->name);
     src->name = copy;
     src->parent = to;
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     stamp(src, 4);
     stamp_dir(from);
     stamp_dir(to);

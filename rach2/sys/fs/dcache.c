@@ -50,10 +50,11 @@ struct dentry {
     void *node;                /* held; NULL for a negative entry */
     uint32_t hash;
     uint32_t len;
-    int recent;   /* set by a hit with no lock, cleared on a pass of the age list */
-    int node_put; /* the hold on `node` is given back, the entry out of the cache */
-    int entered;  /* out of the cache with an operation on `mnt` for its puts */
-    char name[1]; /* `len` bytes and a NUL */
+    uint64_t tables; /* the tables' sequence before `lookup_name` was asked */
+    int recent;      /* set by a hit with no lock, cleared on a pass of the age list */
+    int node_put;    /* the hold on `node` is given back, the entry out of the cache */
+    int entered;     /* out of the cache with an operation on `mnt` for its puts */
+    char name[1];    /* `len` bytes and a NUL */
 };
 
 /* Where a walk over a directory's chain of `dirs`, or with `ages` over the
@@ -139,14 +140,21 @@ void dcache_init(uint32_t heap_pages)
 }
 
 /** Whether `mnt` keeps its names in the cache: a type that sets
- * `name_cache` and whose `hold` and `hold_unless_gone` keep a node, with
- * `put_unless_last`. */
+ * `name_cache`, with a lookup, and whose `hold` and `hold_unless_gone` keep a
+ * node, with `put_unless_last`. */
 static int cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_ops *ops = mnt->type->ops;
 
-    return mnt->type->name_cache && ops->lookup && ops->hold && ops->hold_unless_gone && ops->put &&
-           ops->put_unless_last;
+    return mnt->type->name_cache && (ops->lookup || ops->lookup_name) && ops->hold &&
+           ops->hold_unless_gone && ops->put && ops->put_unless_last;
+}
+
+/** Whether `e` names what a table of /sys or /dev held before a change of
+ * one, so that it is no answer any more. */
+static int stale(const struct dentry *e)
+{
+    return e->mnt->type->ops->lookup_name && !vfs_tables_still(e->tables);
 }
 
 /** Whether `name` is "." or "..", which the cache never keeps: the first
@@ -497,10 +505,14 @@ static void trim(struct dentry **out)
     }
 }
 
-/** Whether the puts of the holds of `e` write nothing. The type is asked by
- * its name, since ext2 alone sets `name_cache`. */
+/** Whether the puts of the holds of `e` write nothing, as those of a name
+ * from a table never do. The other type is asked by its name, since ext2
+ * alone sets `name_cache` beside those. */
 static int put_writes_nothing(const struct dentry *e)
 {
+    if (e->mnt->type->ops->lookup_name) {
+        return 1;
+    }
     return e->mnt->type == &vfs_ext2_type && ext2_put_writes_nothing(e->mnt, e->dir) &&
            (!e->node || ext2_put_writes_nothing(e->mnt, e->node));
 }
@@ -540,17 +552,22 @@ struct lookup_key {
  * stand (`keep`), since one that a change came between may be the old one. */
 struct lookup_note {
     int calm;
+    int table_calm; /* no change of a table was under way */
     uint32_t moves;
     uint32_t dir_forgets;
     uint32_t mount_forgets;
+    uint64_t tables; /* the tables' sequence, for the entry to keep */
 };
 
 /** Read what `n` says for the name `key` of `dir`. Under `dcache_lock`. */
 static void note_take(struct lookup_note *n, const void *dir, const struct lookup_key *key)
 {
+    int calm = vfs_tables_read(&n->tables);
+
     n->calm = walk_count_read(&buckets[key->hash & chain_mask].changes, &n->moves);
     n->dir_forgets = dirs[chain_of(dir)].changes.moves;
     n->mount_forgets = mounts_forgotten;
+    n->table_calm = calm;
 }
 
 /** Whether what `n` says of the name `key` of `dir` still stands. Under
@@ -576,6 +593,7 @@ static struct dentry *entry_new(struct vfs_mount *mnt, void *dir, const struct l
     e->node = 0;
     e->hash = key->hash;
     e->len = key->len;
+    e->tables = 0;
     e->recent = 0;
     e->node_put = 0;
     e->entered = 0;
@@ -621,23 +639,30 @@ static void put_in(struct dentry *e, void *node, int made)
 /**
  * Keep the answer of a lookup of `key` in `dir` of `mnt`, `node` or NULL
  * for none, when nothing `n` read before the lookup has moved and no other
- * walk kept one meanwhile. kmalloc may sleep, so both are judged after it,
- * under the lock.
+ * walk kept one meanwhile; one a change of a table made stale gives way.
+ * kmalloc may sleep, so both are judged after it, under the lock.
  */
 static void keep(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void *node,
                  const struct lookup_note *n)
 {
     struct dentry *e = entry_new(mnt, dir, key);
-    struct dentry *out = 0;
+    struct dentry *was, *out = 0;
     uint32_t flags;
 
     if (!e) {
         return;
     }
+    e->tables = n->tables;
     flags = spin_lock_irqsave(&dcache_lock);
-    if (!note_still(n, dir, key) || find(mnt, dir, key->name, key->len, key->hash)) {
+    was = find(mnt, dir, key->name, key->len, key->hash);
+    if (was && stale(was)) {
+        take_to_put(was, &out);
+        was = 0;
+    }
+    if (!note_still(n, dir, key) || was) {
         spin_unlock_irqrestore(&dcache_lock, flags);
         kfree(e);
+        release_list(out);
         return;
     }
     put_in(e, node, 0);
@@ -649,15 +674,16 @@ static void keep(struct vfs_mount *mnt, void *dir, const struct lookup_key *key,
 /**
  * The entry of `key` in `dir` of `mnt`, in the caller's RCU read section: 0
  * with its node in `*node`, not held, -ENOENT for a negative entry, or
- * -EAGAIN when there is none. A hit marks the entry recent, which writes to
- * its line once for each pass of the age list. The node is read once, since a
- * negative entry may be given one meanwhile (`dcache_set`).
+ * -EAGAIN when there is none, or a stale one. A hit marks the entry recent,
+ * which writes to its line once for each pass of the age list. The node is
+ * read once, since a negative entry may be given one meanwhile
+ * (`dcache_set`).
  */
 static int peek(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void **node)
 {
     struct dentry *e = find(mnt, dir, key->name, key->len, key->hash);
 
-    if (!e) {
+    if (!e || stale(e)) {
         return -EAGAIN;
     }
     if (!*(volatile int *)&e->recent) {
@@ -694,6 +720,29 @@ static int hit(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, v
     return rc;
 }
 
+/** Ask the type of `mnt` for the name of `key` in `dir`, into `*node`, and
+ * keep the answer, unless the type says it may not be kept (`lookup_name`) or
+ * something `n` noted has moved. The lookup's result. May sleep. */
+static int ask(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void **node,
+               const struct lookup_note *n)
+{
+    const struct vfs_ops *ops = mnt->type->ops;
+    int rc;
+
+    if (ops->lookup_name) {
+        rc = ops->lookup_name(mnt, dir, key->name, node);
+        if (rc == 0 && n->table_calm) {
+            keep(mnt, dir, key, *node, n);
+        }
+        return rc == VFS_NAME_ONCE ? 0 : rc;
+    }
+    rc = ops->lookup(mnt, dir, key->name, node);
+    if (rc == 0 || rc == -ENOENT) {
+        keep(mnt, dir, key, rc == 0 ? *node : 0, n);
+    }
+    return rc;
+}
+
 int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     const struct vfs_ops *ops = mnt->type->ops;
@@ -721,11 +770,7 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
     misses++;
     note_take(&note, dir, &key);
     spin_unlock_irqrestore(&dcache_lock, flags);
-    rc = ops->lookup(mnt, dir, name, node);
-    if (rc == 0 || rc == -ENOENT) {
-        keep(mnt, dir, &key, rc == 0 ? *node : 0, &note);
-    }
-    return rc;
+    return ask(mnt, dir, &key, node, &note);
 }
 
 int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, void **node)

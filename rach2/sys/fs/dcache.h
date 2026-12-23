@@ -37,6 +37,13 @@ struct walk_seen;
  * the chain. A lookup that sleeps while a mutator of its name runs keeps its
  * answer out of the cache by the same count (`dcache_lookup`).
  *
+ * The names of /sys and /dev come from tables, which change without a call of
+ * vfs.c. A positive entry of such a type (`lookup_name` in vfs.h) stands for
+ * as long as no table has changed since the type was asked
+ * (`vfs_tables_still`), and the next lookup after a change replaces it, as
+ * Linux's kernfs revalidates a dentry by its directory's `rev`. A name that is
+ * not there is asked for every time.
+ *
  * The lists, the chains, their counts and the entry counts change under the
  * cache lock. A lookup reads its chain under RCU, with no lock, and holds a
  * found node only while the node lives. Hits are counted by processor. No
