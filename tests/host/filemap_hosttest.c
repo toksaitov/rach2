@@ -6,7 +6,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/reclaim_none.c
- * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * filemap.c is included whole, so that a row reads the list of mappings.
