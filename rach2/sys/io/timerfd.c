@@ -4,7 +4,6 @@
  */
 
 #include "timerfd.h"
-#include "../idle_timer.h"
 
 #include "anon.h"
 #include "../irq.h"
@@ -414,13 +413,23 @@ static const struct reading *pass_read(struct pass *p, int base)
  * NULL, as Linux programs a timer at its expiry less its base's offset
  * (kernel/time/hrtimer.c:818, 922), so that no time passed between a
  * reading and the arming is added to it. A POSIX timer whose `between` is
- * clear is left to the ticks. The caller holds `timer_lock`.
+ * clear is left to the ticks: the interrupt is armed for the tick that finds
+ * it due (`timer_wake_tick`), which an idle processor would not take, and
+ * SIGEV_NONE's for none, since nobody waits for it and its reading counts
+ * what its clock has passed (`current_setting`). The caller holds
+ * `timer_lock`.
  */
 static void arm_between(const struct ktimer *t, struct pass *p)
 {
     int64_t at = t->end;
 
-    if (!t->between || t->end >= END_MAX || t->event_cpu != arch_cpu_id()) {
+    if (t->end >= END_MAX || t->event_cpu != arch_cpu_id()) {
+        return;
+    }
+    if (!t->between) {
+        if (t->notify != SIGEV_NONE) {
+            timer_wake_tick(t->due);
+        }
         return;
     }
     if (t->base == CLOCK_REALTIME) {
@@ -2435,22 +2444,6 @@ void ptimer_exec(process_t *self)
         }
     }
     signal_state_unlock(irq);
-}
-
-/** Return the poll deadline of notifying timers deferred to whole ticks. */
-uint32_t timerfd_idle_ticks(void)
-{
-    const struct ktimer *t;
-    uint32_t wait = TICK_HZ, flags = spin_lock_irqsave(&timer_lock);
-
-    for (t = armed; t; t = t->next) {
-        if (t->armed && !t->between && t->notify != SIGEV_NONE) {
-            wait = 1;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&timer_lock, flags);
-    return wait;
 }
 
 /** Append the decimal `v` and then `end` to `buf` at `*at`, within `cap`. */

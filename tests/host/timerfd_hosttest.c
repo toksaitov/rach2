@@ -352,6 +352,16 @@ void timer_wake_at(int64_t ns)
     wake_arms++;
 }
 
+/* The tick an interrupt was last asked for (`timer_wake_tick`), 0 for none
+ * since a row cleared it. */
+static uint64_t wake_tick;
+
+/** Note the tick an interrupt is asked for. */
+void timer_wake_tick(uint64_t tick)
+{
+    wake_tick = tick;
+}
+
 /** Nothing: the rows count each time asked of `timer_wake_at`, which the
  * kernel's passes collect into one programming, as timercal_hosttest's
  * hold rows check. */
@@ -964,9 +974,10 @@ static void between_pending_rows(void)
  * signal is taken (`ptimer_rearm`), as Linux restarts such a timer at the
  * delivery of its signal, with the intervals since added to the signal's
  * overrun. One whose signal the process ignores is counted at ticks alone,
- * as Linux moves such a timer of an interval under a tick a tick on; and
- * SIGEV_NONE's is never armed between ticks, as Linux never starts its
- * hrtimer.
+ * as Linux moves such a timer of an interval under a tick a tick on. A timer
+ * left to the ticks asks for the one that finds it due, which an idle
+ * processor would not take. SIGEV_NONE's is never armed between ticks nor
+ * for one, as Linux never starts its hrtimer.
  */
 static void ptimer_rows(void)
 {
@@ -995,12 +1006,15 @@ static void ptimer_rows(void)
     timerfd_due();
     CHECK(posts == 1 && timer.set_count > 1 && group.info[SIGALRM].uid == 0 && wake_arms == 2 &&
               !timer.between,
-          "the next counts one more of its setting and arms nothing");
+          "the next counts one more of its setting and arms nothing between ticks");
+    CHECK(wake_tick == 1001 && timer.due == 1001, "but asks for the tick that finds it due");
     model_phase_ns += 10;
     timerfd_due();
     CHECK(wake_arms == 2, "and no interrupt between ticks expires it while the signal is pending");
+    wake_tick = 0;
     tick(1001);
-    CHECK(timer.armed && wake_arms == 2, "the tick counts it and arms nothing");
+    CHECK(timer.armed && wake_arms == 2 && wake_tick == 1002,
+          "the tick counts it and asks for the next");
     group.pending = 0;
     taken = group.info[SIGALRM];
     ptimer_rearm(&group, SIGALRM, &taken);
@@ -1011,20 +1025,22 @@ static void ptimer_rows(void)
 
     group.pending = 0;
     ignores = 1;
+    wake_tick = 0;
     model_phase_ns += 10;
     timerfd_due();
-    CHECK(posts == 2 && !timer.between && wake_arms == 3,
-          "a signal the process ignores leaves it to the ticks");
+    CHECK(posts == 2 && !timer.between && wake_arms == 3 && wake_tick == 1002,
+          "a signal the process ignores leaves it to the ticks, and asks for the next");
     tick(1002);
-    CHECK(posts == 3 && wake_arms == 3, "which count it, arming nothing");
+    CHECK(posts == 3 && wake_arms == 3 && wake_tick == 1003, "which count it, a tick at a time");
 
     reset();
     timer.tg = &group;
     timer.id = 1;
     timer.notify = SIGEV_NONE;
     wake_arms = 0;
-    CHECK(arm(&timer, 0, &fast) == 0 && wake_arms == 0 && !timer.between,
-          "SIGEV_NONE's timer is not armed between ticks");
+    wake_tick = 0;
+    CHECK(arm(&timer, 0, &fast) == 0 && wake_arms == 0 && wake_tick == 0 && !timer.between,
+          "SIGEV_NONE's timer is not armed between ticks, nor for one");
     timer.tg = NULL;
     group.timers = NULL;
     ignores = 0;
