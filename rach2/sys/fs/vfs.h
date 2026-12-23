@@ -625,13 +625,14 @@ struct vfs_type {
      * changes, so that a slow request for one file stops only that file's
      * users. */
     int file_locked;
-    /* Nonzero for a type whose `read`, `readdir`, `readlink`, `getattr`,
-     * `path`, `open`, `release`, `hold` and `put` run without the big lock on
-     * a node the caller holds, into kernel buffers, each taking the lock itself
-     * for a step that needs it, as Linux's ext2 reads under the inode's own
-     * lock alone; the file calls then run without it on the type's regular
-     * files, directories and links. A type that sets it sets `file_locked`
-     * and `name_cache`. */
+    /* Nonzero for a type whose `lookup`, `read`, `readdir`, `readlink`,
+     * `getattr`, `path`, `open`, `release`, `hold` and `put` run without the
+     * big lock on a node the caller holds, into kernel buffers, each taking the
+     * lock itself for a step that needs it, as Linux's ext2 reads under the
+     * inode's own lock alone; the file calls then run without it on the type's
+     * regular files, directories and links, and a walk looks a name up for the
+     * first time without it. A type that sets it sets `file_locked` and
+     * `name_cache`. */
     int reads_unlocked;
     /* Nonzero for a type whose `write`, `truncate`, `fallocate`, `fsync`
      * and `fdatasync` of a regular file run without the big lock under the
@@ -1122,16 +1123,18 @@ int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_pa
  * (`vfs_stamp_failed`). */
 int vfs_walk_begin(struct walk_seen *seen);
 
-/* `vfs_resolve_cached`'s answer for a path the name cache cannot finish. */
+/* `vfs_resolve_cached`'s answer for a path it leaves to the full walk. */
 #define VFS_CACHED_MISS 1
 
 /**
- * Resolve `path` as `vfs_resolve` does, from the names in memory alone
- * and without the big lock: an absolute path from the caller's root, and a
+ * Resolve `path` as `vfs_resolve` does, without the big lock, from the names
+ * in memory and those a type that sets `reads_unlocked` looks up, which may
+ * read the disk: an absolute path from the caller's root, and a
  * relative one from `start`, a directory the caller holds. 0 with `out`
  * held and its mount entered, on a type that sets `name_cache`, or, without
  * VFS_WALK_LOCK and `entry`, on one that has `lookup_rcu`, whose node goes
- * back with `vfs_cached_release`; -ENOENT for a name known to be absent; or
+ * back with `vfs_cached_release`; -ENOENT for a name that is not there, or the
+ * -errno of a lookup that failed; or
  * VFS_CACHED_MISS with nothing taken, for a path the caller resolves again
  * under the big lock. The caller began `seen` before it took `start`
  * (`vfs_walk_begin`): an answer stands only if nothing the walk has read has

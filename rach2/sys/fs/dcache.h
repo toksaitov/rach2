@@ -92,10 +92,12 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
  * a mount's base, in the caller's RCU read section, without the big lock: 0
  * with the node in `*node`, which only the section keeps until the caller
  * takes a hold (`hold_unless_gone` in vfs.h), -ENOENT for a negative entry,
- * or -EAGAIN when the cache has no entry, the type keeps no names there, or
- * the name is "." or "..". The name is noted in `s` first, as `dcache_seen`
- * notes it, whose 0 is -EAGAIN here. Nothing need hold `dir`. The answer is
- * not counted (`dcache_count_hits`). Takes no lock and does not sleep.
+ * -EAGAIN when the cache has no entry, the type keeps no names there, or the
+ * name is "." or "..", or -EBUSY when the name could not be noted in `s`,
+ * which it is first, as `dcache_seen` notes it. After -EAGAIN for a name the
+ * cache may keep, `s` so tells of a change since for an answer of the type
+ * too. Nothing need hold `dir`. The answer is not counted
+ * (`dcache_count_hits`). Takes no lock and does not sleep.
  */
 int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
                       struct walk_seen *s);

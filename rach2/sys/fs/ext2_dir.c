@@ -614,17 +614,18 @@ static int dir_search(struct ext2_mount *em, struct ext2_node *d, uint32_t start
  * names of a directory in the order it lists them, so each is found near
  * the one before, and a directory of n names is listed in time proportional
  * to n and not to n squared. A block starts an entry whatever was written
- * since, since no entry crosses one.
+ * since, since no entry crosses one. Lookups that share the lock may each
+ * store the place, so it is read once.
  */
 static int dir_lookup(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *ino,
                       uint32_t *at)
 {
-    uint32_t start = 0;
+    uint32_t start = 0, from = *(volatile uint32_t *)&d->lookup_from;
     struct ext2_match m;
     int rc;
 
-    if (((uint64_t)d->lookup_from << em->block_shift) < d->size) {
-        start = d->lookup_from << em->block_shift;
+    if (((uint64_t)from << em->block_shift) < d->size) {
+        start = from << em->block_shift;
     }
     m.name = name;
     m.room = 0;

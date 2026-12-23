@@ -32,14 +32,14 @@
  * `state_lock`; an inode is found, held, loaded, ended and freed under them
  * and without the big lock (`ext2_node_for`, `ext2_put`).
  *
- * The big lock covers a lookup's and a change of attributes' steps between
- * their sleeps, since the VFS calls both under it, and what is the VFS's or
- * another part's: a mount's flags and `write_error`, the check and copy of a
- * user buffer (`vm_resident`) and the record of a removed file's shared
- * mappings (`ext2_put`), for which it is taken here (`ext2_big_enter`). The
- * cache's writes have a lock of their own (bcache.h). A reader may run
- * without it: `read`, `readdir`, `getattr`, `open`, `release`, `hold` and
- * `put` of a node the caller holds, into kernel buffers (the type sets
+ * The big lock covers a change of attributes' steps between its sleeps, since
+ * the VFS calls that under it, and what is the VFS's or another part's: a
+ * mount's flags and `write_error`, the check and copy of a user buffer
+ * (`vm_resident`) and the record of a removed file's shared mappings
+ * (`ext2_put`), for which it is taken here (`ext2_big_enter`). The cache's
+ * writes have a lock of their own (bcache.h). A reader may run without it:
+ * `lookup`, `read`, `readdir`, `getattr`, `open`, `release`, `hold` and `put`
+ * of a node the caller holds, into kernel buffers (the type sets
  * `reads_unlocked`). So may a writer of a regular file's data: `write`,
  * `truncate`, `fallocate`, `fsync` and `fdatasync` (the type sets
  * `writes_unlocked`), under the file's node lock as Linux's ext2 writes
