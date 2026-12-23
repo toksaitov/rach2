@@ -1225,10 +1225,13 @@ static void vn_detach(struct vnet *n)
 }
 
 /** VHOST_NET_SET_BACKEND: give ring `index` the tap of descriptor `fd`, or
- * take it away with -1. 0; -ENOTSOCK for a descriptor that is no tap with
- * an interface; -EBUSY for a tap another backend has, or one other than the
- * other ring's; -EFAULT for a ring with no size or address, or one outside
- * the guest's pinned memory. Under the big lock. */
+ * take it away with -1. A tap whose network namespace has ended (`vn_gone`)
+ * goes first, with its descriptor, so that the device then holds that of the
+ * tap it uses. 0; -ENOTSOCK for a descriptor that is no tap with an interface;
+ * -EBUSY for a tap another backend has, or one other than the other ring's;
+ * -EFAULT for a ring with no size or address, or one outside the guest's
+ * pinned memory. Under the big lock; that first step may sleep, and nothing
+ * after it does. */
 static int32_t vn_set_backend(struct vnet *n, uint32_t index, int32_t fd)
 {
     struct vn_vq *q = &n->vq[index];
@@ -1244,6 +1247,9 @@ static int32_t vn_set_backend(struct vnet *n, uint32_t index, int32_t fd)
         vn_quiesce(n);
         vn_detach(n);
         return 0;
+    }
+    if (!n->tap) {
+        vn_detach(n);
     }
     e = fd >= 0 ? fd_get(current_proc->fds, fd) : 0;
     t = tap_of(e);
