@@ -12,26 +12,36 @@
 /* Such a timer, a static record: nobody frees it. */
 struct bkl_timer {
     struct hrtimer timer;
-    void (*run)(void);  /* the work, with the big lock held and interrupts
-                         * off; it may start its own timer again */
-    int row;            /* the row of `bkl/tick` its time is charged to */
-    unsigned int tries; /* the tries for the lock that failed, in a row; the
-                         * function's own */
-    uint64_t due;       /* the tick count `bkl_timer_by` had it run at, or 0;
-                         * under the big lock */
-    int soon;           /* `bkl_timer_soon` had it run a millisecond later;
-                         * under the big lock */
-    int running;        /* the work runs now; under the big lock */
+    void (*run)(void);           /* the work, with the big lock held and interrupts
+                                  * off; it may start its own timer again */
+    int row;                     /* the row of `bkl/tick` its time is charged to */
+    unsigned int tries;          /* the tries for the lock that failed, in a row; the
+                                  * function's own */
+    uint64_t due;                /* the tick count `bkl_timer_by` had it run at, or 0;
+                                  * under the big lock */
+    int soon;                    /* `bkl_timer_soon` had it run a millisecond later;
+                                  * under the big lock */
+    int running;                 /* the work runs now; under the big lock */
+    int late;                    /* it waits in bkltimer.c's list for the thread, */
+    struct bkl_timer *late_next; /* with the next there; under its lock */
 };
 
 /** The value of a timer that is not started and runs `run`, charged to
  * `row`. */
-#define BKL_TIMER_INIT(run, row) {HRTIMER_INIT(bkl_timer_event), (run), (row), 0, 0, 0, 0}
+#define BKL_TIMER_INIT(run, row) {HRTIMER_INIT(bkl_timer_event), (run), (row), 0, 0, 0, 0, 0, 0}
 
 /** The function of every such timer: take the lock and run the work, or try
- * again a millisecond later when another processor holds it, and wait for it
- * at the BKL_TIMER_TRIES'th try, so that the work is at most that late. */
+ * again a millisecond later when another processor holds it. The
+ * BKL_TIMER_TRIES'th try that fails gives the work to a thread, which waits
+ * for its turn with interrupts on. While no threads run, before the first
+ * program and once the scheduler is off, that try waits itself. */
 void bkl_timer_event(struct hrtimer *timer);
+
+/** Make the queue of that thread, which starts with the others
+ * (`work_threads_start`): just before the first program, in its caller's
+ * context. Without memory for it the last try waits, as while no threads
+ * run. */
+void bkl_timer_thread_make(void);
 
 /** Have the work of `t` run about `ticks` ticks from now, one at the least,
  * in place of any time it had: at that tick of the processor that calls, or

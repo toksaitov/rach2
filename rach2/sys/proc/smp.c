@@ -2198,12 +2198,16 @@ int bkl_spin_ok(int cpu)
     return bkl_claim == 0 && (cpu < 0 || cpu >= NR_CPUS || !cpu_table[cpu].wake_bkl_waiting);
 }
 
-int bkl_try_enter(void)
+/** `bkl_try_enter`, which also takes a lock that `me` has claimed: the number
+ * plus one of this processor, or 0 for a caller that has claimed nothing. */
+static int bkl_try(unsigned int me)
 {
     struct percpu *cpu = this_cpu();
 
     if (cpu->bkl_depth == 0) {
-        if (bkl_word || bkl_claim || arch_atomic_xchg(&bkl_word, 1u) != 0) {
+        unsigned int claim = bkl_claim;
+
+        if (bkl_word || (claim != 0 && claim != me) || arch_atomic_xchg(&bkl_word, 1u) != 0) {
             return 0;
         }
         cpu->bkl_since = arch_cycles();
@@ -2213,6 +2217,38 @@ int bkl_try_enter(void)
     }
     cpu->bkl_depth++;
     return 1;
+}
+
+int bkl_try_enter(void)
+{
+    return bkl_try(0);
+}
+
+/** An interrupt in the wait may take the lock, and this processor's claim with
+ * it, which a later round makes again. The tick does not switch a kernel
+ * thread and it does not sleep here, so it stays on the processor it claims
+ * for. */
+void bkl_enter_open(void)
+{
+    unsigned int me;
+    uint32_t spins = 0;
+
+    arch_irq_disable();
+    lockdep_bkl_acquire((uintptr_t)(const char *)__builtin_return_address(0));
+    me = (unsigned int)arch_cpu_id() + 1u;
+    while (!bkl_try(me)) {
+        if (spins < BKL_CLAIM_AFTER) {
+            spins++;
+        } else if (bkl_claim == 0) {
+            (void)arch_atomic_cmpxchg(&bkl_claim, 0u, me);
+        }
+        arch_irq_enable();
+        arch_relax();
+        arch_irq_disable();
+    }
+    if (bkl_claim == me) {
+        (void)arch_atomic_cmpxchg(&bkl_claim, me, 0u);
+    }
 }
 
 /** Let go of the lock this processor holds: give a loan back to its lender,

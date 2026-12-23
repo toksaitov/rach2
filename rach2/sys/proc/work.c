@@ -302,8 +302,7 @@ int work_cancel(struct work *work)
     return waited;
 }
 
-/** Whether the threads run: a wait for one ends. */
-static int threads_run(void)
+int work_threads_run(void)
 {
     return threads_ready && sched_is_enabled();
 }
@@ -364,7 +363,7 @@ int work_cancel_wait(struct work *work)
     if (self) {
         klog(KLOG_ERR, "work", "cancel: refused: a work of %s waits for its own end",
              self->queue->name);
-    } else if (threads_run() && !work_ended(work)) {
+    } else if (work_threads_run() && !work_ended(work)) {
         work_await(work_ended, work);
     }
     flags = spin_lock_irqsave(&work_lock);
@@ -401,7 +400,7 @@ int work_flush(struct workq *queue)
     struct flush f;
     uint32_t flags;
 
-    if ((self && self->queue == queue) || !threads_run()) {
+    if ((self && self->queue == queue) || !work_threads_run()) {
         klog(KLOG_ERR, "work", "flush: refused: %s would never be done", queue->name);
         return -EDEADLK;
     }

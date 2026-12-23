@@ -27,9 +27,9 @@ struct workq;
  *     the thread does not read it after the call.
  *   - Whatever the caller wrote before it queued the work, `fn` sees.
  *
- * Nobody queues here a work that memory waits for, one that writes a page
- * out or frees frames, since the queue may need memory for one more thread
- * before it can run it.
+ * Nobody queues a work that memory waits for, one that writes a page out or
+ * frees frames, on a queue that is not WORKQ_ORDERED, since the queue may
+ * need memory for one more thread before it can run it.
  */
 struct work {
     void (*fn)(struct work *work);
@@ -92,6 +92,10 @@ struct workq *workq_create(const char *name, unsigned int flags);
 /** Start the first thread of every queue made so far, once the first program
  * has its pid. The big lock is held. */
 void work_threads_start(void);
+
+/** Whether the threads run, so that a work queued now is run: from the first
+ * program's start until the scheduler goes off. Any context. */
+int work_threads_run(void);
 
 /**
  * Have `work` run on `queue` as soon as a thread is free, also when it waited

@@ -32,6 +32,13 @@ struct page_dir;
  * processor's requests (`smp_service`). Never under a spinlock. */
 void bkl_enter(void);
 
+/** Take the big lock, for a kernel thread that does not hold it and has
+ * interrupts on: they stay on while it waits, so that the wait, however long,
+ * holds up nothing else on this processor, and are off on return. The thread
+ * claims its turn as `bkl_enter` does. No statistic counts the wait, which
+ * takes in the interrupts served meanwhile. */
+void bkl_enter_open(void);
+
 /** Nonzero when the running thread holds the big lock: this processor's
  * depth, which goes with the thread across a switch. Any context. */
 int bkl_held(void);
