@@ -4482,7 +4482,9 @@ static void _syscall_handler(isr_params_t *params)
  * (`splice_file`); mkdir, rmdir, unlink, symlink, link, rename and their
  * forms with a descriptor, and an open that makes its file, take it only for
  * a name whose directory the walk without it does not find or that is on a
- * type without `file_locked` (`name_walk`). Every
+ * type without `file_locked` (`name_walk`); statfs walks to its file the same
+ * way (`file_walk`), and it and fstatfs take it for a type that counts its
+ * blocks under it (`statfs_of_mount`). Every
  * other step those calls make takes the locks of what it touches; the
  * user-memory copies take the big lock until address spaces have locks of
  * their own. The forms of an architecture's own, i686's split offsets and
@@ -4500,6 +4502,7 @@ static void unlock_file_calls(void)
         sys_stat64,    sys_lstat64,   sys_statx,     sys_mkdir,      sys_mkdirat,    sys_rmdir,
         sys_unlink,    sys_unlinkat,  sys_symlink,   sys_symlinkat,  sys_link,       sys_linkat,
         sys_rename,    sys_renameat,  sys_renameat2, sys_select,     sys__newselect, sys_pselect6,
+        sys_statfs,    sys_fstatfs,   sys_statfs64,  sys_fstatfs64,
     };
     uint32_t i;
 

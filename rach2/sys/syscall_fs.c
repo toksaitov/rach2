@@ -3668,6 +3668,55 @@ static int32_t name_change_from_user(int dirfd, const char __user *upath, name_c
     return rc;
 }
 
+/* The file a path names, which `file_walk` found without the big lock and
+ * `vfs_cached_release` of `ref` gives back. */
+struct file_walk {
+    struct vfs_ref ref;      /* held, its mount entered */
+    struct unlocked_path up; /* the walk's, with what it read */
+    struct vfs_stamp st;     /* of `up.seen`, for `walk_handoff` */
+    int dir;                 /* how the path names a directory (`path_names_dir`) */
+};
+
+/**
+ * One walk to the file that `raw`, a path copied once from the caller
+ * (`user_text`) and relative to `dirfd`, names, without the big lock, for a
+ * call that changes the file itself or asks for its file system's state: a last
+ * symbolic link is followed with `follow`, and by a path that names a directory
+ * by its end, which must reach one. `flags` is 0 or VFS_WALK_LOCK, which
+ * `vfs_resolve_cached` explains. 0 with what it found in `*w`; a negative
+ * errno; CALL_AGAIN when a change on its own path came meanwhile
+ * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk does
+ * not finish without the big lock, one to a KRFFS, /proc, /sys or /dev among
+ * them.
+ */
+static int32_t file_walk(int dirfd, const char *raw, int follow, int flags, struct file_walk *w)
+{
+    struct vfs_stat st;
+    int32_t rc;
+
+    w->dir = 0;
+    rc = walk_text_begin(dirfd, raw, &w->dir, &w->up);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = resolve_unlocked(NULL, &w->up, flags | (follow || w->dir ? 0 : VFS_WALK_NOFOLLOW), &w->ref,
+                          NULL);
+    if (rc != 0) {
+        return rc != VFS_CACHED_MISS ? rc : walk_seen_raced(&w->up.seen) ? CALL_AGAIN : CALL_LOCKED;
+    }
+    if (w->dir) {
+        rc = vfs_getattr(w->ref.mnt, w->ref.node, &st);
+        rc = rc != 0 ? rc : (st.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
+        if (rc != 0) {
+            vfs_cached_release(&w->ref);
+            return rc;
+        }
+    }
+    vfs_stamp_init(&w->st, w->up.seen.seq, 1);
+    w->st.path = &w->up.seen;
+    return 0;
+}
+
 /** `path_from_user_dir` for a caller that does not ask how the path ends. */
 static int path_from_user(int dirfd, const char __user *upath, char **out)
 {
@@ -14320,11 +14369,11 @@ static uint32_t statfs_flags(const struct vfs_mount *m)
     return f;
 }
 
-/** Copy out to `out` the statfs a file system type gave in `vs`, through the
- * mount `m`, NULL for none (`statfs_flags`), with the free blocks only a
- * privileged writer takes left out of `f_bavail`; 0, or -EFAULT. */
+/** Copy out to `out` the statfs a file system type gave in `vs`, with the
+ * f_flags `flags`, what `statfs_flags` gives for the mount, and the free blocks
+ * only a privileged writer takes left out of `f_bavail`; 0, or -EFAULT. */
 static int32_t statfs_put(struct user_statfs __user *out, const struct vfs_statfs *vs,
-                          const struct vfs_mount *m)
+                          uint32_t flags)
 {
     struct user_statfs st;
 
@@ -14338,24 +14387,39 @@ static int32_t statfs_put(struct user_statfs __user *out, const struct vfs_statf
     st.f_files = vs->files;
     st.f_ffree = vs->ffree;
     st.f_namelen = vs->namelen;
-    st.f_flags = statfs_flags(m);
+    st.f_flags = flags;
     if (copy_to_user(out, &st, sizeof(st)) != 0) {
         return -EFAULT;
     }
     return 0;
 }
 
-/** Copy out to `out` the statfs of the mounted volume `m`, from its type's
- * statfs (`statfs_put`); 0, the type's error, or -EFAULT. */
+/**
+ * The state of the mounted volume `m`, which the caller holds: its type's
+ * statfs into `vs` and `statfs_flags` into `*flags`. 0 or the type's error. The
+ * counts are read without the big lock on a type that sets `reads_unlocked`,
+ * whose own locks keep them, as Linux's `ext2_statfs` reads its counters under
+ * the superblock's `s_lock` (fs/ext2/super.c), and under it on any other.
+ */
+static int32_t statfs_of_mount(struct vfs_mount *m, struct vfs_statfs *vs, uint32_t *flags)
+{
+    int big = vfs_mount_base(m)->type->reads_unlocked ? 0 : big_take();
+    int32_t rc = vfs_statfs(m, vs);
+
+    *flags = statfs_flags(m);
+    big_give(big);
+    return rc;
+}
+
+/** Copy out to `out` the statfs of the mounted volume `m` (`statfs_of_mount`,
+ * `statfs_put`); 0, the type's error, or -EFAULT. */
 static int32_t statfs_fill_mount(struct user_statfs __user *out, struct vfs_mount *m)
 {
     struct vfs_statfs vs;
-    int rc = vfs_statfs(m, &vs);
+    uint32_t flags;
+    int32_t rc = statfs_of_mount(m, &vs, &flags);
 
-    if (rc != 0) {
-        return rc;
-    }
-    return statfs_put(out, &vs, m);
+    return rc != 0 ? rc : statfs_put(out, &vs, flags);
 }
 
 /** The magic of the mount a synthetic node of `kind` belongs to: that of a
@@ -14379,52 +14443,83 @@ static uint32_t statfs_magic_for(int kind, int pts)
     return STATFS_MAGIC_PROC;
 }
 
-long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
+/** statfs of the canonical path in the path page `path`, which named a
+ * directory by its end with `dir`, under the big lock: 0 with the copy made to
+ * `out`, or a negative errno. */
+static int32_t statfs_locked(const char *path, int dir, struct user_statfs __user *out)
 {
-    char *pathbuf;
-    int len;
-    int dir;
+    const struct vpath *vp;
+    struct vfs_statfs vs;
+    struct vfs_ref ref;
+    uint32_t magic = STATFS_MAGIC_KRFFS, flags;
+    int32_t rc = resolve_named(path, 0, dir, &ref);
 
-    len = path_from_user_dir(AT_FDCWD, upath, &pathbuf, &dir);
-    if (len != 0) {
-        return len;
+    if (rc != 0) {
+        return rc;
     }
-    {
-        struct vfs_ref ref;
-        const struct vpath *svp;
-        uint32_t magic = STATFS_MAGIC_KRFFS, flags;
-        int rc = resolve_named(pathbuf, 0, dir, &ref);
-
-        path_buf_put(pathbuf);
-        if (rc != 0) {
-            return rc;
-        }
-        svp = vfs_synth_vpath(ref.mnt, ref.node);
-        if (svp) {
-            magic = statfs_magic_for(svp->kind, svp->view.pts);
-        } else if (!mnt_is_root(ref.mnt)) {
-            struct vfs_mount *m = ref.mnt;
-
-            vfs_ref_release(&ref);
-            return statfs_fill_mount(out, m);
-        }
-        flags = statfs_flags(ref.mnt);
+    vp = vfs_synth_vpath(ref.mnt, ref.node);
+    if (!vp && !mnt_is_root(ref.mnt)) {
+        rc = statfs_of_mount(ref.mnt, &vs, &flags);
         vfs_ref_release(&ref);
-        return statfs_fill(out, magic, flags);
+        return rc != 0 ? rc : statfs_put(out, &vs, flags);
     }
+    if (vp) {
+        magic = statfs_magic_for(vp->kind, vp->view.pts);
+    }
+    flags = statfs_flags(ref.mnt);
+    vfs_ref_release(&ref);
+    return statfs_fill(out, magic, flags);
 }
 
-long ksys_fstatfs(int fd, struct user_statfs __user *out)
+/** statfs of the path `raw`, copied once from the caller, without the big lock
+ * but for the counts of a type that needs it (`statfs_of_mount`): 0 with the
+ * copy made to `out`, a negative errno, or CALL_LOCKED with nothing done, for
+ * `statfs_locked`. */
+static int32_t statfs_unlocked(const char *raw, struct user_statfs __user *out)
 {
-    fd_entry_t *e;
-    const struct open_file *ofd;
+    struct vfs_statfs vs;
+    struct file_walk w;
+    uint32_t flags;
+    int32_t rc = file_walk(AT_FDCWD, raw, 1, 0, &w);
+
+    if (rc != 0) {
+        return rc == CALL_AGAIN ? CALL_LOCKED : rc;
+    }
+    rc = statfs_of_mount(w.ref.mnt, &vs, &flags);
+    vfs_cached_release(&w.ref);
+    return rc != 0 ? rc : statfs_put(out, &vs, flags);
+}
+
+long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
+{
+    char *raw, *path;
+    int dir, big;
+    int32_t rc = upath ? user_text(upath, &raw) : -EFAULT;
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = bkl_held() ? CALL_LOCKED : statfs_unlocked(raw, out);
+    if (rc == CALL_LOCKED) {
+        big = big_take();
+        rc = path_from_text_dir(AT_FDCWD, raw, &path, &dir);
+        if (rc == 0) {
+            rc = statfs_locked(path, dir, out);
+            path_buf_put(path);
+        }
+        big_give(big);
+    }
+    path_buf_put(raw);
+    return rc;
+}
+
+/** `ksys_fstatfs` of the open descriptor `e`, under the big lock but for a file
+ * or directory `file_vfs_unlocked` admits. */
+static long fstatfs_entry(fd_entry_t *e, struct user_statfs __user *out)
+{
+    const struct open_file *ofd = e->ofd;
     struct vfs_statfs vs;
 
-    e = fd_get(current_proc->fds, fd);
-    if (!e) {
-        return -EBADF;
-    }
-    ofd = e->ofd;
     switch (e->type) {
     case FD_TYPE_FILE:
     case FD_TYPE_DIR:
@@ -14456,7 +14551,7 @@ long ksys_fstatfs(int fd, struct user_statfs __user *out)
         return statfs_fill(out, STATFS_MAGIC_SOCKFS, 0);
     case FD_TYPE_ANON:
         if (mq_fd_statfs(e, &vs)) {
-            return statfs_put(out, &vs, NULL);
+            return statfs_put(out, &vs, 0);
         }
         return statfs_fill(out, nsfs_ns(e) ? STATFS_MAGIC_NSFS : STATFS_MAGIC_ANON, 0);
     case FD_TYPE_CONSOLE:
@@ -14472,6 +14567,21 @@ long ksys_fstatfs(int fd, struct user_statfs __user *out)
     default:
         return -EBADF;
     }
+}
+
+long ksys_fstatfs(int fd, struct user_statfs __user *out)
+{
+    fd_entry_t *e = fd_get(current_proc->fds, fd);
+    long rc;
+    int big;
+
+    if (!e) {
+        return -EBADF;
+    }
+    big = file_vfs_unlocked(e) ? 0 : big_take();
+    rc = fstatfs_entry(e, out);
+    big_give(big);
+    return rc;
 }
 
 /**
@@ -25409,10 +25519,16 @@ long sys_getdents64(isr_params_t *params)
     return rc;
 }
 
-/** Read i386 directory records, one old record when `old` is nonzero. */
+/** Read i386 directory records, one old record when `old` is nonzero, with the
+ * locks of `sys_getdents64`. */
 long ksys_getdents32(int fd, uintptr_t buf, uint32_t count, int old)
 {
-    return getdents(fd, (char *)buf, old ? 0xFFFFFFFFu : count, old ? DIRENT_OLD : DIRENT_COMPAT);
+    int big = file_read_lock(current_proc ? fd_get(current_proc->fds, fd) : NULL);
+    long rc =
+        getdents(fd, (char *)buf, old ? 0xFFFFFFFFu : count, old ? DIRENT_OLD : DIRENT_COMPAT);
+
+    file_ops_unlock(big);
+    return rc;
 }
 
 /**
