@@ -202,8 +202,9 @@ static uint32_t r8168_rxerr_reports; /* status words with the receive error sour
 static uint32_t r8168_msi_storms;
 static uint32_t r8168_msi_stuck; /* entries in a row: status left set, no work */
 static uint32_t r8168_look_work; /* frames polled on a look's request with MSI on */
-/* Set when a look found a frame or a status that no message had announced,
- * and cleared by the next message; under `r8168_lock`. */
+/* Set when a look found a frame or a source of R8168_INTR_ENABLED that no
+ * message had announced, and cleared by the next message; under
+ * `r8168_lock`. */
 static int r8168_missed;
 static void r8168_look(void);
 static void r8168_look_next(void);
@@ -1631,7 +1632,10 @@ static void r8168_look_next(void)
  * Look at the card: ask for a poll if the rings or the status need service.
  * Before the worker exists the look runs a budget itself, also on a machine
  * without MSI. It recovers a lost message and serves a card whose messages
- * storm. The work of `r8168_timer`.
+ * storm. A status bit outside R8168_INTR_ENABLED sends no message and needs no
+ * poll, as Linux's rtl8169_interrupt judges by the sources it enabled: the
+ * chip sets one, transmit descriptor unavailable, after every frame sent. The
+ * work of `r8168_timer`.
  */
 static void r8168_look(void)
 {
@@ -1639,7 +1643,7 @@ static void r8168_look(void)
     int wake = 0;
 
     if (r8168_up && !r8168_pending) {
-        int found = io->r16(R8168_INTRSTATUS) ||
+        int found = (io->r16(R8168_INTRSTATUS) & R8168_INTR_ENABLED) ||
                     !(r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 & R8168_DESC_OWN);
 
         if (found || r8168_tx_tail != r8168_tx_head) {
