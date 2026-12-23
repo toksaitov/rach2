@@ -321,10 +321,11 @@ static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
     return rc;
 }
 
-/** Stage one copy and give it its final name in a single backing rename. */
-static int copy_one(struct ovl_fs *fs, struct ovl_node *node)
+/** Stage one copy and give it its final name in a single backing rename: 0 with
+ * the new inode held in `*copy`, or a negative errno. */
+static int copy_one(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *copy)
 {
-    struct vfs_ref lower, upper;
+    struct vfs_ref lower, upper, parent;
     struct vfs_stat st;
     char name[OVL_TEMP_LEN];
     char *target = NULL;
@@ -363,22 +364,26 @@ static int copy_one(struct ovl_fs *fs, struct ovl_node *node)
         rc = finish_copy(&lower, &upper, &st);
     }
     if (!rc) {
+        ovl_upper_hold(fs, node->parent, &parent);
         down_write(&fs->tree);
-        rc = ovl_move(fs, fs->work.node, name, node->parent->real[0], node->name, 0);
+        rc = ovl_move(fs, fs->work.node, name, parent.node, node->name, 0);
         if (!rc) {
             ovl_real_set(node, 0, upper.node);
             k_barrier(); /* the node before the word that shows it */
             node->first = 0;
         }
         up_write(&fs->tree);
+        vfs_ref_put(&parent);
     }
     if (rc) {
         ovl_unstage(fs, name, st.mode, upper.node);
+    } else {
+        *copy = upper;
     }
     return rc;
 }
 
-int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node)
+int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *p;
@@ -393,10 +398,12 @@ int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node)
         if (!p->prev || !p->parent) {
             return -ENOENT;
         }
-        rc = copy_one(fs, p);
-        if (rc) {
+        rc = copy_one(fs, p, upper);
+        if (rc || p == node) {
             return rc;
         }
+        vfs_ref_put(upper);
     }
+    ovl_upper_hold(fs, node, upper);
     return 0;
 }

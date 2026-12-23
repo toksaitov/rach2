@@ -38,13 +38,6 @@ int overlay_shown(const struct vfs_mount *mnt, const void *node, struct vfs_ref 
     return 0;
 }
 
-/** The name cache has no entry of an overlay. */
-void overlay_name_held(void *node, int delta)
-{
-    (void)node;
-    (void)delta;
-}
-
 /** The name cache has no node of an overlay to put. */
 int overlay_put_writes_nothing(const void *node)
 {

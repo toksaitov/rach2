@@ -285,15 +285,13 @@ static void age_push(struct dentry *e)
 
 /** Tell the type of `mnt` of a hold on `node` that an entry has taken, or
  * with `delta` -1 is about to lose, `made` for a name a call has just made
- * (`ext2_name_held`, `overlay_name_held`). The types are asked by name, since
- * the two alone set `name_cache` and have nodes that change. The caller holds
+ * (`ext2_name_held`). The type is asked by its name, since ext2 alone acts on
+ * the last close of a node that the cache still holds. The caller holds
  * `dcache_lock`. */
 static void hold_count(const struct vfs_mount *mnt, void *node, int delta, int made)
 {
     if (mnt->type == &vfs_ext2_type) {
         ext2_name_held(node, delta, made);
-    } else if (mnt->type == &vfs_overlay_type) {
-        overlay_name_held(node, delta);
     }
 }
 

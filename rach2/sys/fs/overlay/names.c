@@ -411,6 +411,7 @@ static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_crea
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *dir = parent ? parent : mnt->root;
+    struct vfs_ref upper;
     void *found;
     int rc;
 
@@ -422,13 +423,14 @@ static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_crea
     if (rc != -ENOENT) {
         return rc;
     }
-    rc = ovl_copy_up(mnt, dir);
+    rc = ovl_copy_up(mnt, dir, &upper);
     if (rc) {
         return rc;
     }
     down_write(&fs->tree);
     rc = make_over(fs, dir, make);
     up_write(&fs->tree);
+    vfs_ref_put(&upper);
     if (!rc && result) {
         if ((make->mode & OVL_TYPE) == OVL_CHR && make->rdev == 0) {
             *result = NULL;
@@ -603,6 +605,7 @@ static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, i
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *dir = parent ? parent : mnt->root;
     struct ovl_node *n;
+    struct vfs_ref upper, victim;
     struct vfs_stat st;
     void *found;
     int rc;
@@ -620,15 +623,18 @@ static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, i
         rc = ovl_dir_empty(fs, n);
     }
     if (!rc) {
-        rc = ovl_copy_up(mnt, dir);
+        rc = ovl_copy_up(mnt, dir, &upper);
     }
     if (!rc) {
+        ovl_upper_hold(fs, n, &victim);
         down_write(&fs->tree);
         rc = remove_name(fs, dir, name, n, directory);
         if (!rc) {
             ovl_forget(n);
         }
         up_write(&fs->tree);
+        ovl_put_real(victim.mnt, victim.node);
+        vfs_ref_put(&upper);
     }
     ovl_put(mnt, n);
     return rc;
@@ -652,7 +658,7 @@ static int link_file(struct vfs_mount *mnt, void *parent, const char *name, void
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *dir = parent ? parent : mnt->root;
     struct ovl_node *n = node;
-    struct vfs_ref upper;
+    struct vfs_ref upper, file;
     void *found, *whiteout = NULL;
     char temp[OVL_TEMP_LEN];
     int rc;
@@ -665,15 +671,15 @@ static int link_file(struct vfs_mount *mnt, void *parent, const char *name, void
     if (rc != -ENOENT) {
         return rc;
     }
-    rc = ovl_copy_up(mnt, n);
-    if (!rc) {
-        rc = ovl_copy_up(mnt, dir);
-    }
+    rc = ovl_copy_up(mnt, n, &file);
     if (rc) {
         return rc;
     }
-    upper.mnt = fs->work.mnt;
-    upper.node = dir->real[0];
+    rc = ovl_copy_up(mnt, dir, &upper);
+    if (rc) {
+        vfs_ref_put(&file);
+        return rc;
+    }
     down_write(&fs->tree);
     rc = target_whiteout(fs, dir, name, &whiteout);
     if (!rc) {
@@ -689,6 +695,8 @@ static int link_file(struct vfs_mount *mnt, void *parent, const char *name, void
         ovl_put_real(fs->work.mnt, whiteout);
     }
     up_write(&fs->tree);
+    vfs_ref_put(&file);
+    vfs_ref_put(&upper);
     return rc;
 }
 
@@ -771,14 +779,19 @@ static int move_upper(struct ovl_fs *fs, const struct ovl_rename *r)
 static int move_node(struct vfs_mount *mnt, const struct ovl_rename *r)
 {
     struct ovl_fs *fs = mnt->priv;
-    int rc = ovl_copy_up(mnt, r->node);
+    struct vfs_ref node, to, from, old;
+    int rc = ovl_copy_up(mnt, r->node, &node);
 
-    if (!rc) {
-        rc = ovl_copy_up(mnt, r->to);
-    }
     if (rc) {
         return rc;
     }
+    rc = ovl_copy_up(mnt, r->to, &to);
+    if (rc) {
+        vfs_ref_put(&node);
+        return rc;
+    }
+    ovl_upper_hold(fs, r->node->parent, &from);
+    ovl_upper_hold(fs, r->old, &old);
     down_write(&fs->tree);
     rc = move_upper(fs, r);
     if (!rc) {
@@ -788,6 +801,10 @@ static int move_node(struct vfs_mount *mnt, const struct ovl_rename *r)
         ovl_node_move(r->node, r->to, r->name);
     }
     up_write(&fs->tree);
+    ovl_put_real(old.mnt, old.node);
+    ovl_put_real(from.mnt, from.node);
+    vfs_ref_put(&to);
+    vfs_ref_put(&node);
     return rc;
 }
 
@@ -796,8 +813,11 @@ static int move_node(struct vfs_mount *mnt, const struct ovl_rename *r)
  * its whiteouts. */
 static int clear_target(struct ovl_fs *fs, const struct ovl_rename *r)
 {
+    struct vfs_ref node, old;
     int rc;
 
+    ovl_upper_hold(fs, r->node, &node);
+    ovl_upper_hold(fs, r->old, &old);
     down_write(&fs->tree);
     rc = lower_present(fs, r->to, r->name);
     if (rc > 0) {
@@ -807,6 +827,8 @@ static int clear_target(struct ovl_fs *fs, const struct ovl_rename *r)
         rc = purge_whiteouts(fs, r->old);
     }
     up_write(&fs->tree);
+    ovl_put_real(old.mnt, old.node);
+    ovl_put_real(node.mnt, node.node);
     return rc;
 }
 
