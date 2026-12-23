@@ -266,13 +266,13 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 1. A lock for each thread, over its state, its policy and the processors it may use, as Linux's `pi_lock`. A wake takes it, waits until the thread has left its old processor, and only then chooses a queue (`try_to_wake_up`, `kernel/sched/core.c:4137`). What reads or moves a thread takes it and then the queue's lock, and looks again whether the thread is still there (`task_rq_lock`, `core.c:743`). The 28 takes of `sched_lock` in 11 files outside `sched.c` are sorted here: which need a thread, which a queue and which only a count.
 2. A lock for each queue. A switch takes its own processor's alone. The balance takes threads off the busier queue under that queue's lock, marks them as moving, and puts them on its own under its own, never both at once (`detach_tasks` and `attach_tasks`, `kernel/sched/fair.c:9823`, `9988`). Where two are needed, they are taken in the order of the processors (`double_rq_lock`, `core.c:703`). Our choice of a real-time thread reads the lists of all processors (`sched_find_rt`). It becomes Linux's push and pull between queues (`kernel/sched/rt.c`).
 
-First the wait for `sched_lock` is counted, as the big lock's is, since nobody has measured it. The step is done when a wake and a switch take no lock that another processor's queue needs, and when the time of a byte's way between two processors stays the same beside other pairs that do the same.
+The wait for `sched_lock` was counted first: in real starts it is a few milliseconds, so **the step waits** until forks have left the big lock or a machine has more processors. [The page on the run queues](run-queues.md) has the figures. The step is done when a wake and a switch take no lock that another processor's queue needs, and when the time of a byte's way between two processors stays the same beside other pairs that do the same.
 
 The heap's one lock, `heap_lock`, is the same fault in `kmalloc` and `kfree`. It waits for nothing and is written, on a branch of its own: [heap.md](heap.md).
 
 ### The order
 
-94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns and on one queue for work that may sleep, both written on `later/timers` (#6898). 94-11 can begin, since the sleepers have their trees, and holds up no other step.
+94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns and on one queue for work that may sleep, both written on `later/timers` (#6898). 94-11 waits, by its measurement, and holds up no other step.
 
 ## The proof
 
