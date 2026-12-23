@@ -160,8 +160,10 @@ static const char *log_path(const char *path)
     return end - LOG_PATH_MAX;
 }
 
-/* The record in slot 0, the root's, which stays for good, for a reader that
- * takes no lock: the array it is in moves as the table grows. */
+/* The record in entry 0 of the table, the root's, for a reader that takes no
+ * lock: the array moves as the table grows. Whatever changes entry 0 changes
+ * this in the same hold of the lock; after the boot nothing does, and the
+ * record stays for good. */
 static struct vfs_mount *root_record;
 
 /** Clear the record `m` of the mount numbered `id`, new from the heap or
@@ -8506,6 +8508,7 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
     flags = spin_lock_irqsave(&mount_table_lock);
     mounts[0] = m;
     mounts[i] = old;
+    rcu_assign_pointer(root_record, m);
     spin_unlock_irqrestore(&mount_table_lock, flags);
     for (j = 1; j < VFS_PERMANENT; j++) {
         if (mounts[j] && mounts[j]->parent == old) {
