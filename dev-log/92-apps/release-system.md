@@ -401,7 +401,7 @@ The LENOVO has it since 23:20 on 2026-12-23. `volumes` did not end there: it wai
 
 ## The ninth install
 
-Task 6900 built the system of f8c7f7197, the head of `later/ninth`, with the eighth install as what it replaces. The LENOVO does not have it yet.
+Task 6900 built the system of f8c7f7197, the head of `later/ninth`, with the eighth install as what it replaces. The LENOVO runs it since 01:44 on 24 December 2026 (UTC+6); the record is [2026-12-24-ninth.md](../fixups/2026-12-24-ninth.md).
 
 | | |
 |---|---|
