@@ -4,7 +4,7 @@
 Usage: python3 -I dev-log/92-apps/release-system/trykernelprove.py disk DIR INSTALLED
        python3 -I dev-log/92-apps/release-system/trykernelprove.py walk DIR INSTALLED KERNEL...
 
-INSTALLED is the file of the kernel that install.sh installs and each KERNEL one
+INSTALLED is the file of the kernel that install.sh begins on and each KERNEL one
 to try. The systems are install.sh's: the installed one, the one behind it, and
 the trial's, whose paths Nix must have here.
 
@@ -40,10 +40,8 @@ def values():
     """Give installprove.py the trial's values in place of the install's."""
     with open(os.path.join(HERE, "install.sh"), encoding="ascii") as f:
         said = dict(re.findall(r"(?m)^    ([A-Z]+)=(\S+)$", f.read()))
-    i.PREVIOUS, i.OLD, i.NEW = i.OLD, i.NEW, said["NEW"]
-    i.HELD = i.WANT
+    i.NEW = said["NEW"]
     i.KEPT = "/data/nixos/" + said["NAME"]
-    i.RECORD = re.sub(r"(?m)^system .*$", "system " + i.OLD, i.RECORD)
     i.INSTALL = os.path.join(HERE, "trykernel.sh")
 
 
