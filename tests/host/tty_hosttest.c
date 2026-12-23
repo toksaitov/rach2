@@ -348,6 +348,28 @@ int vfs_pts_peer(struct vfs_mount *mnt, int number, struct vfs_ref *out, char **
     return -ENOENT;
 }
 
+/** A failure: only an open by TIOCGPTPEER records a path. */
+void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                   uint32_t len)
+{
+    (void)ofd;
+    (void)below;
+    (void)name;
+    (void)len;
+    CHECK(0, "no slave's path is recorded");
+}
+
+/** The length of a string, which that open alone asks for. */
+size_t k_strlen(const char *str)
+{
+    size_t n = 0;
+
+    while (str[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
 /** A failure: no row names a slave's node, so none holds one. */
 void vfs_ref_hold(const struct vfs_ref *r)
 {
