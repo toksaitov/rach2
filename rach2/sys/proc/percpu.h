@@ -70,10 +70,11 @@ struct percpu {
     struct process *current;               /* the process this processor runs */
     struct process *idle;                  /* what it runs when nothing else is ready */
     struct process *switch_prev;           /* the thread a switch here left, for its tail */
+    uint64_t slice_event;                  /* the end of the slice begun, for its tail to arm */
+    int slice_due;                         /* or whether that has come */
     uint32_t bkl_frames;                   /* `bkl_frames` while it has no current thread */
     struct page_dir *space;                /* the page directory it translates through */
     int bkl_depth;                         /* entries the big lock covers; >0: it holds it */
-    int net_depth;                         /* the network's brackets, nested; >0: it holds it */
     volatile int online;                   /* started, and taking work */
     volatile unsigned int admit;           /* CPU_STARTING, ADMITTED or REFUSED */
     volatile int idle_wait;                /* halted in an idle wait, for a tick to see */
