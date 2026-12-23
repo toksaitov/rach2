@@ -146,9 +146,12 @@ struct tgroup {
      * setsid clears it, as on Linux. */
     uint32_t tty_detached;
     /* The pidfds of the process and of its threads, each open one, linked
-     * through their `next` under the big lock: an end or a reap wakes the
-     * pollers of those whose id's lifetime it changed (`pidfd.h`). */
+     * through their `next` under `pidfd_lock`: an end or a reap wakes the
+     * pollers of those whose id's lifetime it changed (`pidfd.h`). A wait
+     * queue's lock is taken under this one, for the wake, and nothing that
+     * takes this one holds another spinlock. */
     struct pidfd *pidfds;
+    struct spinlock pidfd_lock;
     struct fork_pending *forks; /* children being built by threads of this group */
     /* The session's scheduling group, which setsid makes and a fork passes
      * on, or NULL for the root group, as Linux's signal->autogroup

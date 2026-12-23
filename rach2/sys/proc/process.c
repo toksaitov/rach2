@@ -1592,6 +1592,7 @@ struct tgroup *tgroup_new(struct process *leader)
         tg->leader = leader;
         tg->serial = ++tgroup_serials;
         spin_lock_init(&tg->cpu_lock, "tg->cpu_lock");
+        spin_lock_init(&tg->pidfd_lock, "tg->pidfd_lock");
         wait_queue_init(&tg->chld);
         wait_queue_init(&tg->gone);
         wait_queue_init(&tg->sigfd);
