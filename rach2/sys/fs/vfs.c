@@ -654,19 +654,6 @@ static uint32_t mount_count_add(uint32_t *count, int delta)
     return old + (unsigned int)delta;
 }
 
-void vfs_mount_get(struct vfs_mount *mnt)
-{
-    mount_count_add(&mnt->refs, 1);
-}
-
-uint32_t vfs_mount_put(struct vfs_mount *mnt)
-{
-    if (mnt->refs == 0) {
-        k_panic("vfs: a mount's last reference was put twice");
-    }
-    return mount_count_add(&mnt->refs, -1);
-}
-
 /** Whether an operation may still enter `mnt`, which is not active: its
  * unmount waits for the operations on it and has not yet found whether it
  * goes, which it does under the big lock the caller holds, so the mount is
@@ -702,37 +689,78 @@ static void mount_visit(struct vfs_mount *mnt)
     mount_count_add(&mount_line(mnt)->entered, 1);
 }
 
-/** The visits of `mnt` that ended, or with `entered` those that began, over
- * every processor. */
-static uint32_t visits_sum(const struct vfs_mount *mnt, int entered)
+/** The sum over every processor of one count of `mnt`, the word at the offset
+ * `at` of `struct vfs_visits`. */
+static uint32_t lines_sum(const struct vfs_mount *mnt, size_t at)
 {
-    const volatile struct vfs_visits *v = &mnt->visits_shared;
-    uint32_t i, sum = entered ? v->entered : v->left;
+    const struct vfs_visits *v = &mnt->visits_shared;
+    uint32_t i, sum = 0;
 
-    for (i = 0; i < mnt->visit_lines; i++) {
-        v = &mnt->visits[i];
-        sum += entered ? v->entered : v->left;
+    for (i = 0;; v = &mnt->visits[i++]) {
+        sum += *(const volatile uint32_t *)(const void *)((const char *)v + at);
+        if (i == mnt->visit_lines) {
+            return sum;
+        }
     }
-    return sum;
 }
 
 /**
- * The ends are read before the beginnings, as Linux's SRCU reads its unlocks
- * before its locks (`srcu_readers_active_idx_check`, kernel/rcu/srcutree.c):
- * each operation whose end was read had begun by then, so its beginning is
- * read too, and the difference is never less than what was in flight between
- * the two readings.
+ * How many of what the count at `began` counts on `mnt` have not ended, by the
+ * count at `ended`. The ends are read before the beginnings, as Linux's SRCU
+ * reads its unlocks before its locks (`srcu_readers_active_idx_check`,
+ * kernel/rcu/srcutree.c): each whose end was read had begun by then, so its
+ * beginning is read too, and the difference is never less than what was there
+ * between the two readings. Below 0 the kernel stops with `wrong`.
  */
-uint32_t vfs_mount_visits(const struct vfs_mount *mnt)
+static uint32_t lines_open(const struct vfs_mount *mnt, size_t began, size_t ended,
+                           const char *wrong)
 {
-    uint32_t left = visits_sum(mnt, 0), in;
+    uint32_t over = lines_sum(mnt, ended), open;
 
     k_barrier();
-    in = visits_sum(mnt, 1) - left;
-    if ((int32_t)in < 0) {
-        k_panic("vfs: an operation left a mount it never entered");
+    open = lines_sum(mnt, began) - over;
+    if ((int32_t)open < 0) {
+        k_panic(wrong);
     }
-    return in;
+    return open;
+}
+
+uint32_t vfs_mount_visits(const struct vfs_mount *mnt)
+{
+    return lines_open(mnt, offsetof(struct vfs_visits, entered), offsetof(struct vfs_visits, left),
+                      "vfs: an operation left a mount it never entered");
+}
+
+uint32_t vfs_mount_refs(const struct vfs_mount *mnt)
+{
+    return lines_open(mnt, offsetof(struct vfs_visits, taken), offsetof(struct vfs_visits, given),
+                      "vfs: a mount's last reference was put twice");
+}
+
+void vfs_mount_get(struct vfs_mount *mnt)
+{
+    mount_count_add(&mount_line(mnt)->taken, 1);
+}
+
+/**
+ * The put is counted before the namespaces that see the mount are, and both
+ * under RCU, since an unmount or another closer's reap may free the record as
+ * soon as nothing holds it. The atomic step is a full barrier, and so is the
+ * end of the change that takes the last namespace off a mount
+ * (`vfs_mount_unsee`), after which its maker looks for mounts to reap: either
+ * this finds the mount unseen, or that finds nothing holding it. A mount that
+ * a namespace sees is not summed, as Linux's `mntput_no_expire` does not
+ * (fs/namespace.c:1405-1430).
+ */
+int vfs_mount_put(struct vfs_mount *mnt)
+{
+    int last;
+
+    rcu_read_lock();
+    mount_count_add(&mount_line(mnt)->given, 1);
+    last = vfs_mount_unseen(mnt) && vfs_mount_refs(mnt) == 0;
+    rcu_read_unlock();
+    return last;
 }
 
 /**
@@ -5018,9 +5046,6 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     r.mnt = mnt;
     r.node = node;
     vfs_ref_put(&r);
-    if (mnt->refs == 0) {
-        k_panic("vfs: a description closed on a mount that had none");
-    }
     mount_put_reap(mnt);
 }
 
@@ -5499,12 +5524,20 @@ void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
     kfree(spare);
 }
 
+/** The lock is taken only on a file system that has had an error in some
+ * file, since each open asks. */
 uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
 {
-    uint32_t flags = spin_lock_irqsave(&wb_err_lock);
-    struct vfs_ino_err *e = ino_err_find(mount_base(mnt), ino);
-    uint32_t seq = e && (e->seq & WB_ERR_SEEN) ? e->seq : 0u;
+    const struct vfs_mount *base = mount_base(mnt);
+    struct vfs_ino_err *e;
+    uint32_t flags, seq;
 
+    if (!*(struct vfs_ino_err *const volatile *)&base->ino_errs) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&wb_err_lock);
+    e = ino_err_find(base, ino);
+    seq = e && (e->seq & WB_ERR_SEEN) ? e->seq : 0u;
     spin_unlock_irqrestore(&wb_err_lock, flags);
     return seq;
 }
@@ -5556,14 +5589,16 @@ static void ino_errs_free(struct vfs_mount *m)
     }
 }
 
+/** Each sequence is one word, read with no lock, as Linux's errseq_sample
+ * reads it. */
 void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *file, uint32_t *fs)
 {
-    struct vfs_mount *base = mount_base(mnt);
-    uint32_t flags = spin_lock_irqsave(&wb_err_lock);
+    const struct vfs_mount *base = mount_base(mnt);
+    uint32_t err = *(const volatile uint32_t *)&base->wb_err;
 
-    *file = (base->wb_err & WB_ERR_SEEN) ? base->wb_err : 0u;
-    *fs = (base->sb_wb_err & WB_ERR_SEEN) ? base->sb_wb_err : 0u;
-    spin_unlock_irqrestore(&wb_err_lock, flags);
+    *file = (err & WB_ERR_SEEN) ? err : 0u;
+    err = *(const volatile uint32_t *)&base->sb_wb_err;
+    *fs = (err & WB_ERR_SEEN) ? err : 0u;
 }
 
 int vfs_syncfs_error(struct vfs_mount *mnt, uint32_t *seen)
@@ -5694,7 +5729,7 @@ int vfs_device_holds(block_device_t *dev)
         if (!mounts[i] || mounts[i]->state == VFS_FREE || mounts[i]->dev != dev) {
             continue;
         }
-        held += 1 + (int)mounts[i]->refs + (int)vfs_mount_visits(mounts[i]);
+        held += 1 + (int)vfs_mount_refs(mounts[i]) + (int)vfs_mount_visits(mounts[i]);
     }
     return held;
 }
@@ -5937,7 +5972,7 @@ int vfs_open_node(struct vfs_mount *mnt, void *node, int flags, void **handle)
     } else {
         *handle = node;
     }
-    mount_count_add(&mnt->opens, 1);
+    mount_count_add(&mount_line(mnt)->opens, 1);
     return 0;
 }
 
@@ -5951,7 +5986,7 @@ void vfs_release(struct vfs_mount *mnt, void *handle)
     if (mnt->type->ops->release) {
         mnt->type->ops->release(mount_base(mnt), handle);
     }
-    mount_count_add(&mnt->releases, 1);
+    mount_count_add(&mount_line(mnt)->releases, 1);
 }
 
 int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner)
@@ -8939,11 +8974,8 @@ static void install(int idx, const struct vfs_type *type, const char *path, cons
     mount_texts_free(m);
     m->covered_path = vfs_text_copy(path);
     m->source = vfs_text_copy(source);
-    m->refs = 0;
     mount_lock_init(m);
     m->priv = 0;
-    m->opens = 0;
-    m->releases = 0;
     m->claim = -1;
     if (!m->covered_path || !m->source || vfs_mount_view_new(m) != 0 ||
         type->mount(m, 0, 0, options) != 0) {
@@ -8971,7 +9003,7 @@ struct vfs_mount *vfs_kernel_mount(const struct vfs_type *type, void *root, uint
         m->claim = -1;
         m->seq = ++mount_seq;
         mount_lock_init(m);
-        m->refs = 1;
+        vfs_mount_get(m);
         m->state = VFS_ACTIVE;
     }
     return m;
@@ -11619,7 +11651,8 @@ int vfs_do_detach(const char *target, int how)
  * that it goes once the operations on it have ended. Under the big lock. */
 static int detached_free(const struct vfs_mount *m)
 {
-    return m->state == VFS_ACTIVE && vfs_mount_unseen(m) && m->refs == 0 && !mount_permanent(m);
+    return m->state == VFS_ACTIVE && vfs_mount_unseen(m) && !mount_permanent(m) &&
+           vfs_mount_refs(m) == 0;
 }
 
 /**
@@ -11740,29 +11773,16 @@ static void reap_after_walks(void)
  * Drop a hold's or a description's reference on `mnt`, and reap the detached
  * mounts when it was the last on one no live namespace sees.
  *
- * The big lock is taken only then, so that the close of the one file open on
- * a mount asks nobody, as Linux's `mntput_no_expire` drops the count of a mount
- * that a namespace has under RCU alone (fs/namespace.c:1405-1430). Once the
- * count is 0 an unmount or another closer's reap may free the record
- * (`mount_release`), so the count of the namespaces is read in the RCU read
- * section that began before the put. The put is a full barrier, and so is the
- * end of the change that takes the last namespace off a mount
- * (`vfs_mount_unsee`), after which its maker looks for mounts to reap: either
- * this finds the mount unseen, or that finds the count 0. Under the big lock
- * `mnt` is read only once the table still has it (`vfs_mount_index`). A record
- * freed and made again at the same address is a live mount, judged on its own
- * fields. May sleep.
+ * The big lock is taken only then (`vfs_mount_put`), so that the close of the
+ * one file open on a mount asks nobody. Under it `mnt` is read only once the
+ * table still has it (`vfs_mount_index`). A record freed and made again at the
+ * same address is a live mount, judged on its own fields. May sleep.
  */
 static void mount_put_reap(struct vfs_mount *mnt)
 {
-    uint32_t left;
-    int seen, big;
+    int big;
 
-    rcu_read_lock();
-    left = vfs_mount_put(mnt);
-    seen = !vfs_mount_unseen(mnt);
-    rcu_read_unlock();
-    if (left != 0 || seen) {
+    if (!vfs_mount_put(mnt)) {
         return;
     }
     big = !bkl_held();
@@ -11962,6 +11982,8 @@ void vfs_pivot_done(void)
  */
 static int unmount_bind(struct vfs_mount *m)
 {
+    uint32_t opens, releases;
+
     vfs_ns_lock(m);
     if (m->type->ops->put) {
         m->type->ops->put(mount_base(m), m->root);
@@ -11969,9 +11991,11 @@ static int unmount_bind(struct vfs_mount *m)
     inotify_unmount(m);
     vfs_ns_unlock(m);
     bind_let_go(m);
-    if (m->opens != m->releases) {
+    opens = lines_sum(m, offsetof(struct vfs_visits, opens));
+    releases = lines_sum(m, offsetof(struct vfs_visits, releases));
+    if (opens != releases) {
         klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
-             (int)m->opens, (int)m->releases);
+             (int)opens, (int)releases);
     }
     mount_uncover(m);
     if (m->on_parent) {
@@ -12075,7 +12099,7 @@ static int unmount_mount(struct vfs_mount *m, int spread)
     const char *what = "sync";
     block_device_t *dev = m->dev;
 
-    if ((m->refs > 0 || mount_permanent(m)) && !vfs_umount_busy(m, spread)) {
+    if ((vfs_mount_refs(m) > 0 || mount_permanent(m)) && !vfs_umount_busy(m, spread)) {
         unmount_hide(m, spread);
         return 0;
     }
@@ -12095,13 +12119,13 @@ static int unmount_mount(struct vfs_mount *m, int spread)
     if (!busy) {
         unmount_hide(m, spread);
     }
-    if (busy || m->refs > 0) {
+    if (busy || vfs_mount_refs(m) > 0) {
         mount_state_set(m, VFS_ACTIVE);
     }
     if (--unmounts_draining == 0) {
         wq_wake_all(&unmounts_wq);
     }
-    if (busy || m->refs > 0) {
+    if (busy || vfs_mount_refs(m) > 0) {
         return busy ? -EBUSY : 0;
     }
     if (m->bind_of) {
@@ -12123,7 +12147,8 @@ static int unmount_mount(struct vfs_mount *m, int spread)
              dropped);
     }
     klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
-         (int)m->opens, (int)m->releases);
+         (int)lines_sum(m, offsetof(struct vfs_visits, opens)),
+         (int)lines_sum(m, offsetof(struct vfs_visits, releases)));
     if (m->type->ops->put) {
         m->type->ops->put(m, m->root);
     }

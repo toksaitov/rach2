@@ -19,21 +19,28 @@ struct vfs_mount *vfs_kernel_mount(const struct vfs_type *t, void *node, uint32_
     shared.type = t;
     shared.root = node;
     shared.flags = flags;
-    shared.refs = 1;
+    vfs_mount_get(&shared);
     shared.state = VFS_ACTIVE;
     return &shared;
+}
+
+/** The references on `m`, all on its own line, as on one processor. */
+static uint32_t mount_refs(const struct vfs_mount *m)
+{
+    return m->visits_shared.taken - m->visits_shared.given;
 }
 
 /** Count another view of the shared superblock. */
 void vfs_mount_get(struct vfs_mount *mnt)
 {
-    mnt->refs++;
+    mnt->visits_shared.taken++;
 }
 
 /** Drop a view the failed remount of a second mount took. */
-uint32_t vfs_mount_put(struct vfs_mount *mnt)
+int vfs_mount_put(struct vfs_mount *mnt)
 {
-    return --mnt->refs;
+    mnt->visits_shared.given++;
+    return mount_refs(mnt) == 0;
 }
 
 /** No row lets the shared superblock go. */
@@ -78,7 +85,7 @@ static int mount_options(void)
 
     ok = pstore_mount(&first, NULL, 0, "kmsg_bytes=32") == 0 && kmsg_bytes == 32 &&
          pstore_mount(&second, NULL, VFS_MS_RDONLY, NULL) == 0 && first.bind_of == second.bind_of &&
-         first.bind_of->flags == VFS_MS_RDONLY && first.bind_of->refs == 2;
+         first.bind_of->flags == VFS_MS_RDONLY && mount_refs(first.bind_of) == 2;
     if (ok) {
         first.bind_of->show_options(first.bind_of, option_value, &shown);
         ok = shown == 32 && ps_remount(first.bind_of, 0, "kmsg_bytes=0,kmsg_bytes=bad") == 0 &&

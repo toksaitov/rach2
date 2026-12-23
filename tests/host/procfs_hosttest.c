@@ -1350,23 +1350,30 @@ int vfs_mount_rdonly(const struct vfs_mount *m)
 {
     return (vfs_mount_flags(m) & VFS_MS_RDONLY) || vfs_sb_rdonly(m);
 }
+/** The references on `mnt`, all on its own line, as on one processor. */
+static uint32_t mount_refs(const struct vfs_mount *mnt)
+{
+    return mnt->visits_shared.taken - mnt->visits_shared.given;
+}
+
 void vfs_desc_open(struct vfs_mount *mnt)
 {
-    mnt->refs++;
+    mnt->visits_shared.taken++;
 }
 void vfs_desc_drop(struct vfs_mount *mnt)
 {
-    mnt->refs--;
+    mnt->visits_shared.given++;
 }
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {
     struct vfs_ref parent;
 
-    check(handle == NULL && mnt->refs > 0, "a name owns one mount reference and no open handle");
+    check(handle == NULL && mount_refs(mnt) > 0,
+          "a name owns one mount reference and no open handle");
     parent.mnt = mnt;
     parent.node = node;
     vfs_ref_put(&parent);
-    mnt->refs--;
+    mnt->visits_shared.given++;
 }
 
 /** The path the root gives `node`: `program_path` for the program. Returns
@@ -2873,7 +2880,7 @@ static void exe_entries(void)
     other_mount.type = &entry_type;
     entry_base.type = &entry_type;
     other_mount.bind_of = &entry_base;
-    other_mount.refs = 0;
+    k_memset(&other_mount.visits_shared, 0, sizeof(other_mount.visits_shared));
     parent.mnt = &other_mount;
     parent.node = &entry_parent;
     space.holds = 1;
@@ -2882,9 +2889,11 @@ static void exe_entries(void)
     process.mm = &space;
     exe_ofd.vmnt = &other_mount;
     entry_alias_rows(&parent);
-    check(entry_holds == 0 && other_mount.refs == 0, "shared entry ownership ends exactly once");
+    check(entry_holds == 0 && mount_refs(&other_mount) == 0,
+          "shared entry ownership ends exactly once");
     entry_replace_rows(&parent);
-    check(entry_holds == 0 && other_mount.refs == 0, "replacement releases every parent and mount");
+    check(entry_holds == 0 && mount_refs(&other_mount) == 0,
+          "replacement releases every parent and mount");
     exe_ofd.name = NULL;
     process.mm = NULL;
     other_mount.type = NULL;

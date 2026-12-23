@@ -230,7 +230,7 @@ void vfs_reap_detached(void)
 
     for (i = VFS_PERMANENT; i < SLOTS; i++) {
         if (table[i] && table[i]->state == VFS_ACTIVE && vfs_mount_unseen(table[i]) &&
-            table[i]->refs == 0) {
+            table[i]->visits_shared.taken == table[i]->visits_shared.given) {
             vfs_unmount_record(table[i]);
         }
     }
