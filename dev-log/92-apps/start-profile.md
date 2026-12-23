@@ -19,6 +19,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh run.sh copies` | starts Steam with and without its container's old copy, in turn |
 | `sh run.sh memory` | starts Steam with its container's runtime on the disk and in memory, in turn |
 | `sh ahead.sh free`, `sh ahead.sh short` | compares the starts with and without the reading ahead of `nix/read-ahead`, whose files are in `ahead/`, with memory free and with 3 GiB of it free |
+| `python3 login.py click chromium`, `beside`, `memory` | logs the account in with the service `rach2-read-ahead` and without it, and starts a program right after the login, while the service reads, or before it with little memory free |
 | `python3 table.py -s SYMBOLS` | prints the tables, with the kernel's functions named from `nm -n` of the kernel |
 | `python3 compare.py BEFORE AFTER` | prints the middle starts of two directories of records side by side; with `-m without-free=ahead-free` and one directory twice, those of `ahead.sh` |
 | `python3 line.py RECORD` | lays one start of Steam out second by second |
@@ -52,9 +53,62 @@ On the Lenovo on 2026-12-23, seconds to the drawn window. The installed kernel i
 
 * The programs' own code takes about the same time on both systems. The kernel's time makes the difference: 19.0 s of a warm start of Steam on the installed kernel, 16.7 on the joined one and 4.0 on Linux.
 * Steam's container makes most of Steam's gap. `pressure-vessel` removes its old copy of the container's files and makes a new one, one name after another, in 9.0 s on the installed kernel, 7.6 on the joined one and 1.9 on Linux.
-* `openat` is the dearest call there, 4.5 s in 125,000 calls against Linux's 0.5. Steam runs in a `bwrap` whose root is a tmpfs, where each path takes the full walk under the big lock. A call relative to an open directory also has that directory's path written out first and walked again from the root.
 * `rach2.cycleaccount` costs nothing that shows: Steam took 18.34 s without it and Firefox 2.74.
 * The font caches of the later system were not installed, so VS Code's rows are without them.
+
+### Steam's warm start, link by link
+
+The seconds come from how long each process was seen, scaled to the start's length, and are good to some 0.3 s.
+
+| | Installed | Joined | Linux |
+|---|---:|---:|---:|
+| The first `steam`, up to its container | 1.9 | 1.8 | 0.8 |
+| `pressure-vessel` sets the container up | 9.0 | 7.6 | 1.9 |
+| The second `steam`, up to its first helper window process | 2.6 | 2.1 | 0.8 |
+| `steamwebhelper`, up to the sign-in window | 4.3 | 4.3 | 3.6 |
+
+The kernel's seconds of the calls that cost most, from the profile. Linux's calls were not counted, so its microseconds take Rach2's number of calls.
+
+| | Calls | Installed | Joined | Linux | Microseconds a call, installed and Linux |
+|---|---:|---:|---:|---:|---|
+| `openat` | 125,000 | 4.5 | 4.2 | 0.52 | 36, 4 |
+| `unlinkat` | 9,800 | 1.75 | 0.83 | 0.05 | 177, 5 |
+| Page faults | 375,000 | 1.7 | 1.7 | 1.0 | 4.4, 2.6 |
+| `readlink` | 93,000 | 1.25 | 1.3 | 0.24 | 13, 2.5 |
+| `read` | 120,000 | 1.2 | 0.9 | 0.22 | 10, 1.8 |
+| `stat`, `access` | 67,000 | 0.86 | 0.87 | 0.23 | 13, 3.4 |
+| `linkat` | 6,600 | 0.75 | 0.73 | 0.06 | 114, 9 |
+| `close` | 138,000 | 0.61 | 0.57 | 0.10 | 4.4, 0.7 |
+| `fstat` | 61,000 | 0.52 | 0.39 | 0.02 | 8.5, 0.4 |
+
+* Steam runs in a `bwrap` from its first process on, whose root is a tmpfs, where each path takes the full walk under the big lock. That walk takes 2.3 to 2.7 s of the start.
+* A call relative to an open directory has that directory's path written out first and walks it again from the root (`fd_dir_path`). Writing it out takes 1.3 to 2.5 s; the profile keeps four frames, which leaves 1.2 s of directory reading without its caller.
+
+### Single calls
+
+One thread's calls in microseconds with warm caches, the first of two runs that agree within 0.3. Rach2 ran without the counting. On Linux the directory of the ext4 row lies under an overlay, whose own cost it includes.
+
+| | `gettid` | `fstat` | `stat` | `access` | `readlink` | `open` | `close` | a missing name |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ext2, Rach2 | 0.17 | 0.46 | 3.31 | 3.13 | 3.20 | 9.6 | 1.75 | 2.91 |
+| ext4, Linux | 0.42 | 0.74 | 2.89 | 2.68 | 2.88 | 4.7 | 1.45 | 2.46 |
+| tmpfs, Rach2 | | | 4.78 | 4.37 | 4.37 | 9.3 | 1.57 | 4.20 |
+| tmpfs, Linux | | | 2.00 | 1.84 | 1.92 | 2.7 | 0.71 | 2.60 |
+
+### The reading ahead
+
+`ahead.sh free` with b0b2a956c on the installed kernel, three starts each way in turn: the middle one with the least and the most, and the MiB read from the disk until the window was drawn. Names and inodes stay in memory between the starts, so these are not starts right after a restart.
+
+| | Without | With | MiB, without and with |
+|---|---:|---:|---:|
+| Chromium | 3.45 (3.43 to 3.46) | 2.40 (2.34 to 2.42) | 357, 14 |
+| Blender | 2.35 (2.34 to 2.38) | 1.64 (1.61 to 1.67) | 198, 3 |
+| VS Code | 5.33 (5.24 to 5.55) | 4.79 (4.73 to 4.82) | 260, 64 |
+| Firefox | 3.83 (3.71 to 4.12) | 3.34 (3.28 to 3.46) | 168, 30 |
+| Steam | 19.39 (19.33 to 19.58) | 19.07 (18.63 to 19.78) | 678, 506 |
+| IDEA | 10.27 (9.98 to 10.73) | 10.15 (9.60 to 10.15) | 388, 65 |
+
+The reader takes 7.4 s for 1.92 GiB. It reads only while a quarter of the memory is free, so with 3 GiB of 16 free it reads nothing.
 
 ## Limits
 
