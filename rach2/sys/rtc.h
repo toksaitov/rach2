@@ -162,6 +162,13 @@ void rtc_monotonic(int64_t *seconds, int64_t *nanoseconds);
 /** `rtc_monotonic` as nanoseconds since boot. */
 int64_t rtc_monotonic_ns(void);
 
+/** Whether a tick may have gone by since the clock's last pass: 0 while the
+ * monotonic clock is less than three quarters of a tick past the last
+ * tick's edge, when a pass would count none. The quarter is many times
+ * what the rate the NTP state sets moves a tick's edge. It reads the
+ * reference counter only where no vDSO clock runs. Any context. */
+int rtc_pass_due(void);
+
 /** The raw clock, CLOCK_MONOTONIC_RAW, as `rtc_monotonic` reads the
  * monotonic one, which the NTP state does not slew. */
 void rtc_raw_monotonic(int64_t *seconds, int64_t *nanoseconds);

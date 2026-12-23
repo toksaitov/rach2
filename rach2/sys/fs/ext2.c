@@ -3104,13 +3104,14 @@ static int table_owners(void *arg, uint64_t blk, uint64_t *first, uint64_t *coun
 
 /** The `unmount` of `vfs_ops`: the mount's nodes, batch, descriptors and
  * record freed; a batch still pending on a removed device is recorded as a
- * failure first. */
+ * failure first. The mount is asked whether the device has gone, since a
+ * pulled stick's own device says so before its view does (`usbdisk_left`). */
 static void ext2_unmount(struct vfs_mount *mnt)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
 
     bcache_sync_last(em->dev, 0, 0, 0);
-    if ((em->dev->flags & BLOCK_GONE) && em->wb && em->wb->count) {
+    if (vfs_mount_gone(mnt) && em->wb && em->wb->count) {
         (void)ext2_writeback_error(em, -EIO);
     }
     nodes_free(em);

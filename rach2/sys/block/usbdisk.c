@@ -19,6 +19,14 @@
  * call (`settle`). Reading a partition table is not one of those: the scan
  * advances on every pump pass, and at its end gives the disk its table and
  * publishes its whole-disk window, since it touches only its own stick.
+ *
+ * The farewell to a stick that has gone tells the buffer cache, whose write
+ * lock a writer may hold for a long walk, so it may sleep. The USB thread
+ * makes it, with interrupts on, after the step that found the port empty
+ * (`usbdisk_farewell`), as Linux's hub thread disconnects a device
+ * (`hub_event`, drivers/usb/core/hub.c); the pump runs with interrupts off
+ * and may be in a tick, where a sleep would stop the program it interrupted.
+ *
  * Kernel code runs on one processor at a time, under the big lock
  * (`proc/smp.h`), and a system call is not preempted, so no count is half
  * updated at either moment; and a process only ever sleeps at a point where
@@ -37,6 +45,7 @@
 #include "../lib/kstring.h"
 #include "../proc/process.h"
 #include "../usb/msc.h"
+#include "../usb/usb.h"
 #include "block.h"
 #include "disk.h"
 #include "diskinfo.h"
@@ -53,7 +62,7 @@ struct usbdisk {
     int state;
     int slot;   /* the class driver's slot */
     int lun;    /* the logical unit on it */
-    int marked; /* `close_down` has run: the nodes hidden and the caches told */
+    int marked; /* `close_down` has ended: the nodes hidden and the caches told */
     struct disk *disk;
 };
 
@@ -93,6 +102,9 @@ void usbdisk_left(int slot)
     for (n = 0; n < USBDISK_MAX; n++) {
         if (sticks[n].state != STICK_NONE && sticks[n].slot == slot) {
             named = 1;
+            if (sticks[n].disk) {
+                sticks[n].disk->dev->flags |= BLOCK_GONE;
+            }
             if (sticks[n].state != STICK_CLOSING) {
                 sticks[n].state = STICK_CLOSING;
                 usbdisk_waiting = 1;
@@ -122,26 +134,52 @@ int usbdisk_free(void)
     return free_records;
 }
 
+/** The view `k` of the disk `d`: a partition's, or the whole disk's for -1. */
+static block_device_t *view_of(struct disk *d, int k)
+{
+    return k < 0 ? &d->whole.part.device : &d->views[k].part.device;
+}
+
+/** What holds the disk `d` by the counts that are kept: its open nodes, its
+ * requests, its mounts and their users. */
+static int counted_holds(struct disk *d)
+{
+    int k, held = d->opens + block_device_holds(d->dev);
+
+    for (k = -1; k < d->table.count; k++) {
+        held += block_device_holds(view_of(d, k)) + vfs_device_holds(view_of(d, k));
+    }
+    return held;
+}
+
+/** The buffers of the disk `d` that somebody holds, which only a walk over
+ * the whole cache for each view finds. */
+static int buffer_holds(struct disk *d)
+{
+    int k, held = 0;
+
+    for (k = -1; k < d->table.count; k++) {
+        held += bcache_device_holds(view_of(d, k));
+    }
+    return held;
+}
+
 int usbdisk_holds(int n)
 {
-    struct disk *d;
-    int k;
-    int held = 0;
-
     if (n < 0 || n >= USBDISK_MAX || sticks[n].state == STICK_NONE || !sticks[n].disk) {
         return 0;
     }
-    d = sticks[n].disk;
-    held += d->opens;
-    held += block_device_holds(d->dev);
-    for (k = -1; k < d->table.count; k++) {
-        block_device_t *view = k < 0 ? &d->whole.part.device : &d->views[k].part.device;
+    return counted_holds(sticks[n].disk) + buffer_holds(sticks[n].disk);
+}
 
-        held += vfs_device_holds(view);
-        held += bcache_device_holds(view);
-        held += block_device_holds(view);
-    }
-    return held;
+/** Whether anything holds the stick `n`. The cache is asked only when no
+ * count holds it: a stick that was pulled while mounted is asked about at
+ * every call's entry (`settle`) until its mount goes. */
+static int stick_held(int n)
+{
+    struct disk *d = sticks[n].disk;
+
+    return d && (counted_holds(d) != 0 || buffer_holds(d) != 0);
 }
 
 /*
@@ -368,7 +406,9 @@ static void bring_up(int n)
 }
 
 /** The stick has gone: hide its nodes, and tell the loop devices and the
- * buffer cache that each of its views has gone. */
+ * buffer cache that each of its views has gone. The cache's write lock may
+ * be waited for, and the big lock is let go meanwhile; the disk stays, since
+ * only a marked stick is reclaimed. */
 static void close_down(int n)
 {
     struct disk *d = sticks[n].disk;
@@ -377,10 +417,8 @@ static void close_down(int n)
     if (d) {
         d->present = 0;
         for (k = -1; k < d->table.count; k++) {
-            block_device_t *view = k < 0 ? &d->whole.part.device : &d->views[k].part.device;
-
-            loop_device_gone(view);
-            bcache_device_gone(view);
+            loop_device_gone(view_of(d, k));
+            bcache_device_gone(view_of(d, k));
         }
     }
     sticks[n].marked = 1;
@@ -421,12 +459,39 @@ static void reclaim(int n)
     }
 }
 
+int usbdisk_leaving(void)
+{
+    int n;
+
+    if (!usbdisk_waiting) {
+        return 0;
+    }
+    for (n = 0; n < USBDISK_MAX; n++) {
+        if (sticks[n].state == STICK_CLOSING && !sticks[n].marked) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void usbdisk_farewell(void)
+{
+    int n;
+
+    for (n = 0; n < USBDISK_MAX; n++) {
+        if (sticks[n].state == STICK_CLOSING && !sticks[n].marked) {
+            close_down(n);
+        }
+    }
+}
+
 /**
- * Settle what is pending: register what arrived, close what has gone, reclaim
- * what nothing holds and no scan is reading. A new stick's partition table is
- * not read here; the scan reads it over the pump passes that follow. Called
- * where no system call is in progress: at a system call's entry, or from a
- * pump pass that did not interrupt one.
+ * Settle what is pending: register what arrived, and reclaim what has gone
+ * once its farewell has ended, nothing holds it and no scan is reading it. A
+ * new stick's partition table is not read here; the scan reads it over the
+ * pump passes that follow. Nothing here sleeps. Called where no system call
+ * is in progress: at a system call's entry, or from a pump pass that did not
+ * interrupt one.
  */
 static void settle(void)
 {
@@ -440,13 +505,10 @@ static void settle(void)
         }
     }
     for (n = 0; n < USBDISK_MAX; n++) {
-        if (sticks[n].state != STICK_CLOSING) {
+        if (sticks[n].state != STICK_CLOSING || !sticks[n].marked) {
             continue;
         }
-        if (!sticks[n].marked) {
-            close_down(n);
-        }
-        if (scan_n == n || usbdisk_holds(n) != 0) {
+        if (scan_n == n || stick_held(n)) {
             continue;
         }
         reclaim(n);
@@ -478,6 +540,9 @@ int usbdisk_pending(void)
 void usbdisk_service(void)
 {
     if (usbdisk_waiting) {
+        if (!usb_thread_runs()) {
+            usbdisk_farewell();
+        }
         settle();
     }
 }

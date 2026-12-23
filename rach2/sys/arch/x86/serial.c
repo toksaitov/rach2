@@ -447,7 +447,7 @@ void serial_enable_rx_irq(void)
 
 int serial_rx_irq_on(void)
 {
-    return _line_input || _rx_irq_wanted;
+    return !_serial_port_exists || _line_input || _rx_irq_wanted;
 }
 
 int serial_rx_line_high(void)

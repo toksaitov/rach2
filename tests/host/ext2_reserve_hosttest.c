@@ -600,6 +600,12 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     (void)rc;
 }
 
+/** Whether the mount's device has gone, by the device's own mark. */
+int vfs_mount_gone(const struct vfs_mount *m)
+{
+    return m->dev && (m->dev->flags & BLOCK_GONE);
+}
+
 /** Do nothing: no row records a file's own write-back error. */
 void vfs_ino_err_forget(struct vfs_mount *mnt, uint64_t ino)
 {

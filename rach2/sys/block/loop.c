@@ -86,6 +86,7 @@ struct loop_device {
     uint32_t writes;
     uint32_t syncs;
     int release_due;          /* the medium went during a transfer: the last one out releases */
+    int leaving;              /* `loop_device_gone` works on it: the slot is not let go */
     char path[LOOP_PATH_MAX]; /* what it was called when it was attached */
     uint32_t ino;             /* the file's inode number, which LOOP_GET_STATUS64 reports */
     int autoclear;            /* detach when the last description and mount have gone */
@@ -278,7 +279,8 @@ static int loop_quiesce(struct loop_device *loop)
  * Unpublish `loop` for a detach that slept since it checked the device, when
  * no transfer is in flight. Returns 1 when this call cleared `attached`, or
  * when the medium under the file went meanwhile and the release it owes is
- * this caller's; 0, changing nothing, while a transfer is in flight or when
+ * this caller's; 0, changing nothing, while a transfer is in flight, while
+ * the medium's farewell works on the device (`loop_device_gone`) or when
  * the device was already unpublished otherwise. The big lock is held, and
  * the caller has checked that the slot still holds the claim it began with.
  */
@@ -290,7 +292,7 @@ static int loop_unpublish(struct loop_device *loop)
     if (loop->in_flight == 0 && loop->attached) {
         loop->attached = 0;
         ours = 1;
-    } else if (loop->in_flight == 0 && loop->release_due) {
+    } else if (loop->in_flight == 0 && loop->release_due && !loop->leaving) {
         ours = 1;
     }
     spin_unlock_irqrestore(&loop_lock, flags);
@@ -530,7 +532,8 @@ static void loop_unclaim(struct loop_device *loop)
  * A device that goes is reported from wherever the driver noticed, and
  * letting go of what the attachment holds takes a mount's lock and can sleep.
  * So the going only marks the device, and this releases each marked device
- * with no transfer in flight that nothing holds. It runs from system calls:
+ * with no transfer in flight that nothing holds, once the farewell is done
+ * with it (`loop_device_gone`). It runs from system calls:
  * the control node's commands and ioctls, a device's ioctls, and the reads of
  * /proc/loop and /sys/block/loopN/loop.
  */
@@ -541,13 +544,20 @@ static void loop_settle(void)
     for (i = 0; i < LOOP_DEVICES; i++) {
         struct loop_device *loop = &loops[i];
 
-        if (!loop->release_due || vfs_device_holds(&loop->dev) || !loop_quiesce(loop)) {
+        if (!loop->release_due || loop->leaving || vfs_device_holds(&loop->dev) ||
+            !loop_quiesce(loop)) {
             continue;
         }
         loop_release(loop);
     }
 }
 
+/**
+ * The cache's farewell to a loop device may sleep and lets the big lock go
+ * (`bcache_device_gone`). The slot stays taken until it is done, or a detach
+ * and a new attach would put another file under the device meanwhile, whose
+ * buffers the farewell would then drop.
+ */
 void loop_device_gone(block_device_t *device)
 {
     uint32_t flags;
@@ -562,8 +572,12 @@ void loop_device_gone(block_device_t *device)
         loops[i].dev.flags |= BLOCK_GONE;
         loops[i].attached = 0;
         loops[i].release_due = 1;
+        loops[i].leaving = 1;
         spin_unlock_irqrestore(&loop_lock, flags);
         bcache_device_gone(&loops[i].dev);
+        flags = spin_lock_irqsave(&loop_lock);
+        loops[i].leaving = 0;
+        spin_unlock_irqrestore(&loop_lock, flags);
     }
 }
 
@@ -962,7 +976,8 @@ void loop_rename(int index, const char *path)
  * after the sync the detach goes on only while the slot holds the claim it
  * began with, and answers `ENXIO` otherwise, as Linux's `loop_clr_fd`
  * answers a device no longer `Lo_bound` (drivers/block/loop.c:1177-1180).
- * A mount made while it slept answers `EBUSY`.
+ * A mount made while it slept answers `EBUSY`, and so does a device whose
+ * medium has gone while the farewell still works on it (`leaving`).
  */
 int loop_detach(int index)
 {
@@ -977,7 +992,7 @@ int loop_detach(int index)
     if (!loop->used) {
         return -ENOENT;
     }
-    if (loop->attaching) {
+    if (loop->attaching || loop->leaving) {
         return -EBUSY;
     }
     if (!loop->attached) {
