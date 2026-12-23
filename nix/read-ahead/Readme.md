@@ -6,6 +6,10 @@ The first start of a large program after a restart waits for the disk. `rach2-re
 
 `nix/system/lenovo.nix` imports the module and sets `rach2.desktop.readAhead`. To turn it off, write `rach2.desktop.readAhead = false;` in `/etc/nixos/configuration.nix` and switch. [rach2-read-ahead(8)](../../man/man8/rach2-read-ahead.8) says when the program reads, when it gives way and what it writes to the journal.
 
+## Results
+
+In the desktop guest, whose disk gives 250 MiB a second, the first start after a restart had the disk read 4 to 22 MiB until the window of Firefox, Chromium, Visual Studio Code or Blender came, in place of 147 to 368, and Firefox, Chromium and Blender opened in some half of the time. IDEA gained about a tenth, and Steam nothing, since its window waits for its own client in the home directory. A start beside the reading had the disk read no more than a start alone. The six lists take 14 s after the login on a quiet host and fill 1.8 GiB of memory. [The study](../../dev-log/92-apps/read-ahead.md) has the figures and what was not measured, the Lenovo among them.
+
 ## Interfaces
 
 | File | What it gives |
@@ -17,10 +21,30 @@ The first start of a large program after a restart waits for the disk. `rach2-re
 
 ## Design
 
-A list is made once, in a guest, and is part of the sources. It names a file by its store path without the digest and with its size, so that a build of the same version finds it again under another digest. `lists.py` looks each up in the closure of the system's programs as the system is built, and leaves out a file of another size, whose pages are not known. The GNU root, where Chromium is, is no part of the store, so the program compares the sizes of its files as it opens them.
+A list is made once, in a guest, and is part of the sources: neither the build nor the machine records anything. It names a file by its store path without the digest and with its size, so that a build of the same version finds it again under another digest. `lists.py` looks each up in the closure of the system's programs as the system is built, and leaves out a file of another size, whose pages are not known. The GNU root, where Chromium is, is no part of the store, so the program compares the sizes of its files as it opens them.
 
 The pages are those that Rach2 reads, and the order is that of Linux, whose tracepoint of the page cache names each page as it comes in; Rach2 has no such trace. Linux itself reads more for the same start, since its readahead around a fault in a program's text is larger. Pages that the desktop has in memory after a login are in no list.
 
-Rach2's disk queue keeps an I/O priority and does not order by it, so a priority alone would not keep the program out of another's way. It reads 128 KiB at a time, waits for each read, and compares what the disks read since its last look, in `/proc/diskstats`, with what it asked for. More than that is another program's, and it then rests until the disks have. The service has the idle classes of the processor and of the disk besides; the second counts on the reference, Linux.
+Rach2's disk queue keeps an I/O priority and does not order by it, so a priority alone would not keep the program out of another's way. It reads 128 KiB at a time, waits for each read, and compares what the disks read since its last look, in `/proc/diskstats`, with what it asked for. More than that is another program's, and it then rests until the disks have. What it asked for includes the blocks that map the file, since the kernel's cache of the disk's blocks reads 128 KiB for each that it lacks. A read or a rest of its own that ends 20 ms late makes it rest too: in the idle class it runs only when a processor is free, and the kernel does not take a processor from a thread inside a system call, so on a busy machine a read could hold a file's lock while it waits. The service has the idle classes of the processor and of the disk besides; the second counts on the reference, Linux.
 
 It reads into free memory alone. A page read ahead and never used is a page of the cache like any other, the first to go when memory is wanted, but one that pushed out another page would have cost something; so it stops at a quarter of the memory free.
+
+## Updating
+
+A list goes out of date with the version of its program. The build says so: `lists.py` counts the files it left out on stderr, and a new version of a library has another size or another name. A list that is out of date reads less and does no harm. To make the lists anew, after nixpkgs' lock or the GNU root has moved, use [`lists.sh`](../../dev-log/92-apps/read-ahead/lists.sh) of the study that made them, whose head says what each step needs:
+
+```sh
+sh lists.sh record GUEST firefox chromium code idea steam blender
+sh lists.sh desk GUEST
+sh lists.sh cold GUEST firefox chromium code idea steam blender
+sh lists.sh join SYSTEM firefox chromium code idea steam blender
+```
+
+A program is added by its list, made in the same way under the name of its menu entry, and a line in `programs` of `default.nix`.
+
+## Limits
+
+* IDEA's list ends at the window of JetBrains' User Agreement, which the study's account had not accepted. What IDEA reads to open a project is in no list.
+* Steam's own client, which it downloads into the home directory, is in no list: the lists name no file of an account.
+* The lists were made with software drawing. A program that starts on a GPU reads that GPU's driver besides.
+* The reading does not begin at the login window, since a machine where nobody logs in has no use for it.
