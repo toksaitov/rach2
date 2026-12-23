@@ -555,6 +555,12 @@ struct vfs_ops {
      * `readlink_cached` and `check_acl` read a grace period after they went.
      * NULL for any other type. */
     int (*hold_unless_gone)(struct vfs_mount *mnt, void *node);
+    /* Whether the held directory `dir` has lost its name, by an rmdir or a
+     * rename over it, as Linux's S_DEAD and d_unlinked say: it reads the
+     * node in memory alone, takes no lock and does not sleep. NULL for a
+     * type that keeps no removed directory, or does not know of one
+     * (`vfs_dir_removed`). */
+    int (*dir_removed)(const void *dir);
     /* Look `name`, neither `.` nor `..`, up in the directory `dir` for the
      * cached walk (`resolve_path`), on a type with `lookup_rest` that sets
      * `name_cache`: 0 with the node held in `*node`, which the name cache may

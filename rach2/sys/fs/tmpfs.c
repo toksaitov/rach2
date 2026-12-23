@@ -2718,6 +2718,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* node_lock */
     tmpfs_lookup_rcu,
     tmpfs_hold_unless_gone,
+    tmpfs_dir_removed,
     0, /* lookup_name */
 };
 

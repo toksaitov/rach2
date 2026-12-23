@@ -1430,7 +1430,7 @@ void proc_ref_get(process_t *p)
 
 void proc_ref_put(process_t *p)
 {
-    if (ref_add(&p->refs, ~0u) == 1u) {
+    if (p != NULL && ref_put(&p->refs)) {
         call_rcu(&p->rcu, proc_free_rcu);
     }
 }

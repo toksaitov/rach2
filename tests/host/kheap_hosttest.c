@@ -1140,6 +1140,7 @@ int main(int argc, char **argv)
     ends_rows();
     size_rows();
     region_rows();
+    watch_rows();
     stack_rows();
     last_block_rows();
     mark_rows();

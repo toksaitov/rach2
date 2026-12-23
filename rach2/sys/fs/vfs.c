@@ -7319,6 +7319,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* node_lock */
     0,                           /* lookup_rcu */
     0,                           /* hold_unless_gone */
+    0,                           /* dir_removed */
     0,                           /* lookup_name */
 };
 
@@ -8632,6 +8633,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     synth_hold_unless_gone,
+    0, /* dir_removed */
     synth_lookup_name,
 };
 
@@ -8699,6 +8701,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     0, /* hold_unless_gone */
+    0, /* dir_removed */
     0, /* lookup_name */
 };
 
@@ -8766,6 +8769,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     synth_hold_unless_gone,
+    0, /* dir_removed */
     synth_lookup_name,
 };
 

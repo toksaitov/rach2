@@ -25451,8 +25451,9 @@ void fs_socket_unbind(struct vfs_ref *ref)
         bkl_enter();
     }
     vfs_ref_put(ref);
-    if (vfs_mount_put(mnt)) {
-        vfs_reap_detached();
+    vfs_desc_drop(mnt);
+    if (big) {
+        bkl_exit();
     }
 }
 

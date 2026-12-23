@@ -163,6 +163,17 @@ static void clear(void *ptr, unsigned long size)
 }
 
 /** Fill `n` bytes at `ptr` with `c`, as the kernel's string helper does. */
+/** The length of `str`, as the kernel's string helper counts it. */
+size_t k_strlen(const char *str)
+{
+    size_t n = 0;
+
+    while (str[n]) {
+        n++;
+    }
+    return n;
+}
+
 void *k_memset(void *ptr, int c, size_t n)
 {
     unsigned char *p = ptr;
@@ -350,6 +361,16 @@ void kfree(void *p)
 }
 
 /** A failure: no row allocates a descriptor. */
+/** The path of a terminal opened by its master, which no row reads. */
+void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                   uint32_t len)
+{
+    (void)ofd;
+    (void)below;
+    (void)name;
+    (void)len;
+}
+
 int fd_alloc(fd_table_t *table)
 {
     (void)table;

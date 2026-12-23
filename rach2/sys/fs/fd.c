@@ -506,23 +506,9 @@ int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
 int fd_mount_readonly_begin(struct vfs_mount *mnt, int alone)
 {
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
-    int own = mnt->bind_of || alone;
-    int rc = mnt->readonly_pending || (own && mnt->writers > 0) ? -EBUSY : 0;
-    uint32_t i;
+    uint32_t writers = mnt->bind_of || alone ? mnt->writers : mnt->fs_writers;
+    int rc = mnt->readonly_pending || writers > 0 ? -EBUSY : 0;
 
-    for (i = 0; i < NR_CPUS && !own && rc == 0; i++) {
-        struct ofd_rec *rec;
-
-        spin_lock(&ofd_lists[i].lock);
-        for (rec = ofd_lists[i].first; rec && rc == 0; rec = rec->next) {
-            struct open_file *f = &rec->ofd;
-
-            if ((f->access == 1 || f->access_writes) && vfs_mount_base(f->access_mnt) == mnt) {
-                rc = -EBUSY;
-            }
-        }
-        spin_unlock(&ofd_lists[i].lock);
-    }
     if (rc == 0) {
         mnt->readonly_pending = alone && !mnt->bind_of ? 2 : 1;
     }

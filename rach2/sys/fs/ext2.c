@@ -5302,6 +5302,7 @@ static const struct vfs_ops ext2_ops = {
     ext2_node_lock_of,
     0, /* lookup_rcu */
     ext2_hold_unless_gone,
+    ext2_dir_removed,
     0, /* lookup_name */
 };
 
