@@ -33,18 +33,23 @@ struct ext2_window {
 #define DIR_HINT_BITS   1024u
 #define DIR_HINT_HASHES 3u
 
-/* What a block's summary is worth (`struct ext2_dir_hint`). */
+/* What a block's summary is worth, the low bits of its `mark` (`struct
+ * ext2_dir_hint`, `dir_hint_worth`). */
 #define HINT_NONE  0 /* nothing: the block is read */
 #define HINT_LOOSE 1 /* true, with names removed since its scan in the filter */
 #define HINT_EXACT 2 /* true, and the filter has the block's names alone */
+#define HINT_WORTH 3 /* the bits */
+#define HINT_EPOCH 2 /* the shift of the check's epoch above them */
+#define HINT_TAKEN 4 /* a scan is storing it: an odd epoch, in which none is used */
 
 /* A block's summary: a filter of its names, and a space for a new record no
- * entry of the block exceeds. A complete scan makes it, and each change of an
- * entry keeps it true (`dir_hint_added`, `dir_hint_removed`). */
+ * entry of the block exceeds. A complete scan makes it (`dir_hint_fill`), and
+ * each change of an entry keeps it true (`dir_hint_added`,
+ * `dir_hint_removed`). */
 struct ext2_dir_hint {
     uint32_t names[DIR_HINT_BITS / 32];
     uint16_t room;
-    int valid; /* a HINT_ value */
+    volatile uint32_t mark; /* its worth, and the check's epoch it was made in */
 };
 
 /* Where a new entry goes in a directory, as `dir_find_room` found it. */
@@ -60,6 +65,7 @@ struct ext2_match {
     const char *name;       /* the name looked for, or NULL for room alone */
     struct ext2_room *room; /* the place of a new entry looked for too, or NULL */
     uint32_t hash;
+    uint32_t epoch; /* the check's epoch when the search began */
     uint32_t at;
     uint32_t prev;
     struct ext2_scan entry;
@@ -235,26 +241,20 @@ static uint32_t dirent_room(const struct ext2_scan *sc)
 }
 
 /** Prepare the summaries of `d` under its lock, if the directory is large
- * enough and the heap has room. Cover at most the first DIR_HINT_LAST
- * blocks. Discard every summary from before a check and use none during
- * the check, whose repairs can change a block outside the directory lock. */
+ * enough and the heap has room, and return how many there are: at most the
+ * first DIR_HINT_LAST blocks have one. Those that share the lock may make the
+ * first array at once, of which one stays; a larger one is made only by a
+ * caller that holds the lock alone, since the others read the old one. */
 static uint32_t dir_hints(struct ext2_mount *em, struct ext2_node *d)
 {
     uint32_t blocks = (uint32_t)(d->size >> em->block_shift);
-    unsigned int epoch = em->dir_check_epoch;
-    uint32_t count = d->dir_hints_count;
+    uint32_t count = d->dir_hints_count, had = count;
     struct ext2_dir_hint *h;
 
-    if ((epoch & 1u) || blocks < DIR_HINT_FIRST || (d->size & (em->block_size - 1))) {
+    if (blocks < DIR_HINT_FIRST || (d->size & (em->block_size - 1))) {
         return 0;
     }
-    if (d->dir_hints_epoch != epoch) {
-        if (count) {
-            k_memset(d->dir_hints, 0, count * sizeof(*h));
-        }
-        d->dir_hints_epoch = epoch;
-    }
-    if (count >= blocks || count == DIR_HINT_LAST) {
+    if (count >= blocks || count == DIR_HINT_LAST || (count && !sleep_lock_held(&d->lock))) {
         return count;
     }
     count = count ? count : DIR_HINT_FIRST;
@@ -263,26 +263,72 @@ static uint32_t dir_hints(struct ext2_mount *em, struct ext2_node *d)
     }
     h = kmalloc(count * sizeof(*h));
     if (!h) {
-        return d->dir_hints_count;
+        return had;
     }
     k_memset(h, 0, count * sizeof(*h));
-    if (d->dir_hints) {
-        k_memcpy(h, d->dir_hints, d->dir_hints_count * sizeof(*h));
+    if (had) {
+        k_memcpy(h, d->dir_hints, had * sizeof(*h));
         kfree(d->dir_hints);
+        d->dir_hints = h;
+    } else if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)&d->dir_hints, 0, (uintptr_t)h) != 0) {
+        kfree(h);
+        return d->dir_hints_count;
     }
-    d->dir_hints = h;
     d->dir_hints_count = count;
     return count;
 }
 
+/** What the summary `h` is worth, a HINT_ value, in the check's epoch `epoch`:
+ * nothing when it was made in another, since a check's repairs change blocks
+ * outside the directory lock, or when there is none. */
+static uint32_t dir_hint_worth(const struct ext2_dir_hint *h, uint32_t epoch)
+{
+    uint32_t mark = h ? h->mark : HINT_NONE;
+
+    k_barrier();
+    return (mark ^ (epoch << HINT_EPOCH)) <= HINT_WORTH ? mark & HINT_WORTH : HINT_NONE;
+}
+
+/** Take the summary `h` from the others that share the directory's lock, to
+ * change it as a whole: 1 with its mark in `*was`, or 0 when another has it. */
+static int dir_hint_take(struct ext2_dir_hint *h, uint32_t *was)
+{
+    *was = h->mark;
+    return !(*was & HINT_TAKEN) && arch_atomic_cmpxchg(&h->mark, *was, HINT_TAKEN) == *was;
+}
+
+/** Make `h` the summary `fresh`, of a complete scan that began in the check's
+ * epoch `epoch`, while others that share the directory's lock may read `h`. No
+ * name of the directory changes meanwhile, so each word they read, the old one
+ * or the new one, has the bits of every name of the block. A check since the
+ * scan began, which repairs blocks without the lock, leaves `h` as it is, since
+ * it may be of a scan after the check. The mark goes last. */
+static void dir_hint_fill(const struct ext2_mount *em, struct ext2_dir_hint *h,
+                          const struct ext2_dir_hint *fresh, uint32_t epoch)
+{
+    uint32_t mark;
+
+    if (!dir_hint_take(h, &mark)) {
+        return;
+    }
+    if (em->dir_check_epoch == epoch) {
+        k_memcpy(h->names, fresh->names, sizeof(h->names));
+        h->room = fresh->room;
+        mark = epoch << HINT_EPOCH | HINT_EXACT;
+    }
+    k_barrier();
+    h->mark = mark;
+}
+
 /** Forget the summary of the block at `at` before its bytes can change.
- * The caller holds the directory lock, including on the write's error path. */
+ * The caller holds the directory lock alone, including on the write's error
+ * path. */
 static void dir_forget(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
 {
     uint32_t index = at >> em->block_shift;
 
     if (index < d->dir_hints_count) {
-        d->dir_hints[index].valid = HINT_NONE;
+        d->dir_hints[index].mark = HINT_NONE;
     }
 }
 
@@ -339,12 +385,15 @@ static void dir_hint_entry(struct ext2_dir_hint *h, const struct ext2_scan *sc)
     }
 }
 
-/** The summary of the block of `d` at `at`, or NULL when it has none. */
+/** The summary of the block of `d` at `at`, or NULL when it has none, of
+ * whatever epoch. The caller holds the directory lock alone. */
 static struct ext2_dir_hint *dir_hint_of(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
 {
     uint32_t index = at >> em->block_shift;
 
-    return index < d->dir_hints_count && d->dir_hints[index].valid ? &d->dir_hints[index] : 0;
+    return index < d->dir_hints_count && (d->dir_hints[index].mark & HINT_WORTH)
+               ? &d->dir_hints[index]
+               : 0;
 }
 
 /** Keep the summary of the block at `at` true of `name`, which the caller is
@@ -370,7 +419,7 @@ static void dir_hint_removed(struct ext2_mount *em, struct ext2_node *d, uint32_
     struct ext2_dir_hint *h = dir_hint_of(em, d, at);
 
     if (h) {
-        h->valid = HINT_LOOSE;
+        h->mark = (h->mark & ~(uint32_t)HINT_WORTH) | HINT_LOOSE;
         if (room > h->room) {
             h->room = (uint16_t)room;
         }
@@ -387,8 +436,8 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
     struct ext2_scan *sc = &m->entry;
     struct ext2_room *room = m->room;
     struct ext2_dir_hint fresh;
-    uint32_t cursor = start, prev = start, most = 0;
-    int fill = hint && hint->valid != HINT_EXACT;
+    uint32_t cursor = start, prev = start, most = 0, mark;
+    int fill = hint && dir_hint_worth(hint, m->epoch) != HINT_EXACT;
 
     if (fill) {
         k_memset(&fresh, 0, sizeof(fresh));
@@ -398,8 +447,8 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
         int got = dir_scan_in(em, d, w, &cursor, sc, 0);
 
         if (got <= 0) {
-            if (hint) {
-                hint->valid = HINT_NONE;
+            if (hint && dir_hint_take(hint, &mark)) {
+                hint->mark = HINT_NONE;
             }
             return got;
         }
@@ -423,9 +472,8 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
         prev = here;
     } while (cursor - start < em->block_size);
     if (fill) {
-        fresh.valid = HINT_EXACT;
-        *hint = fresh;
-    } else if (hint) {
+        dir_hint_fill(em, hint, &fresh, m->epoch);
+    } else if (hint && sleep_lock_held(&d->lock)) {
         hint->room = (uint16_t)most;
     }
     return 0;
@@ -436,27 +484,32 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
  * may hold the new entry. */
 static int dir_block_wanted(const struct ext2_dir_hint *hint, const struct ext2_match *m)
 {
-    if (m->name && (!hint || !hint->valid || dir_maybe_name(hint, m->hash))) {
+    int none = dir_hint_worth(hint, m->epoch) == HINT_NONE;
+
+    if (m->name && (none || dir_maybe_name(hint, m->hash))) {
         return 1;
     }
-    return m->room && !m->room->found && (!hint || !hint->valid || hint->room >= m->room->need);
+    return m->room && !m->room->found && (none || hint->room >= m->room->need);
 }
 
 /**
  * Search `d` for the name in `m`, and for the first entry with room for the
  * new one `m->room` asks for, starting at block offset `start` and wrapping
  * to it. Return what `dir_find_block` does. Skip only blocks whose complete
- * scan rules both out; a search for room alone ends with it. The caller holds
- * the directory lock.
+ * scan rules both out, and none during a check. A search for room alone ends
+ * with it. The caller holds the directory lock, and shares it at most when it
+ * asks for no room.
  */
 static int dir_search(struct ext2_mount *em, struct ext2_node *d, uint32_t start,
                       struct ext2_match *m)
 {
     struct ext2_window w;
-    uint32_t count = dir_hints(em, d);
+    uint32_t epoch = em->dir_check_epoch;
+    uint32_t count = epoch & 1u ? 0 : dir_hints(em, d);
     uint32_t limit = (uint32_t)d->size, cursor = start;
     int opened = 0, rc = 0;
 
+    m->epoch = epoch;
     m->hash = count && m->name ? dir_hash(m->name) : 0;
     do {
         for (; cursor < limit; cursor += em->block_size) {
@@ -532,9 +585,9 @@ static int dir_names_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     uint32_t cursor = at;
     int got;
 
-    ext2_node_lock(d);
+    ext2_dir_share(d);
     got = d->dir_version == version ? dir_scan(em, d, &cursor, &sc) : 0;
-    ext2_node_unlock(d);
+    ext2_dir_unshare(d);
     return got <= 0 ? got : sc.ino == ino && names_equal(sc.name, name);
 }
 
@@ -543,22 +596,23 @@ static int dir_names_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
  * it is NULL. 0 with the node held, not locked; -ENOTDIR, -ENOENT, -ENOMEM,
  * or -EIO.
  *
- * The entry is found under the directory's lock, which the caller may hold
- * already. The first try has the node with the lock let go, so that the read
- * of a cold inode holds up no other lookup in the directory and a second
- * lookup of the name waits on the load itself (`ext2_node_for`); the entry is
- * then read again under the lock, and any change of the directory meanwhile,
- * since it may have removed or moved the name and freed its inode or given it
- * to another file, sends the lookup to a second try. That one holds the lock
- * from the search until it has the node, as Linux's lookup holds the
- * directory's `i_rwsem` across `ext2_lookup` and `ext2_iget` (fs/namei.c:1761,
- * fs/ext2/namei.c:71), so changes of other names in a busy directory cannot
- * send it round for ever. A freed inode the first try finds sends it to the
- * second too; one found with the lock held is damage, reported as Linux's
- * `ext2_lookup` reports `deleted inode referenced` (`ext2_stale`). The node
- * table's locks, which `ext2_node_for` takes, come after a node's lock, and
- * the load takes no node lock. A fenced directory (`d->fenced`) is -EIO,
- * found under its lock, as Linux's bad inode answers a lookup.
+ * The entry is found under the directory's lock, which lookups and listings
+ * share and the caller may hold already. The first try has the node with the
+ * lock let go, so that the read of a cold inode holds up no change of the
+ * directory and a second lookup of the name waits on the load itself
+ * (`ext2_node_for`); the entry is then read again under the lock, and any
+ * change of the directory meanwhile, since it may have removed or moved the
+ * name and freed its inode or given it to another file, sends the lookup to a
+ * second try. That one holds the lock from the search until it has the node, as
+ * Linux's lookup holds the directory's `i_rwsem` across `ext2_lookup` and
+ * `ext2_iget` (fs/namei.c:1761, fs/ext2/namei.c:71), so changes of other names
+ * in a busy directory cannot send it round for ever. A freed inode the first
+ * try finds sends it to the second too; one found with the lock held is damage,
+ * reported as Linux's `ext2_lookup` reports `deleted inode referenced`
+ * (`ext2_stale`). The node table's locks, which `ext2_node_for` takes, come
+ * after a node's lock, and the load takes no node lock. A fenced directory
+ * (`d->fenced`) is -EIO, found under its lock, as Linux's bad inode answers a
+ * lookup.
  */
 int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
@@ -578,17 +632,17 @@ int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
         return 0;
     }
     for (held = 0;; held = 1) {
-        ext2_node_lock(d);
+        ext2_dir_share(d);
         rc = d->fenced ? -EIO : dir_lookup(em, d, name, &ino, &at);
         version = d->dir_version;
         if (rc > 0 && ino == d->ino) {
             ext2_node_ref(d, 1);
-            ext2_node_unlock(d);
+            ext2_dir_unshare(d);
             *node = d;
             return 0;
         }
         if (rc <= 0 || !held) {
-            ext2_node_unlock(d);
+            ext2_dir_unshare(d);
         }
         if (rc <= 0) {
             return rc < 0 ? rc : -ENOENT;
@@ -596,7 +650,7 @@ int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
         kept = held || sleep_lock_held(&d->lock);
         n = ext2_node_for(em, ino, &rc);
         if (held) {
-            ext2_node_unlock(d);
+            ext2_dir_unshare(d);
         }
         if (!n && rc == -ESTALE && !kept) {
             continue;
@@ -636,17 +690,18 @@ static int ext2_dtype(uint32_t ft)
  * cursor past it, 0 at the end, -ENOENT for a removed directory, or -EIO,
  * with `*unread` set for a failed read of a block (`dir_scan_in`). Without
  * the filetype feature an entry's inode is loaded for its type, and one
- * that is freed is reported (`ext2_stale`).
+ * that is freed is reported (`ext2_stale`). With window `w`, which may be NULL,
+ * the block is read once for all its entries (`dir_scan_in`).
  */
-static int dir_next(struct ext2_mount *em, struct ext2_node *d, uint32_t *cursor,
-                    struct vfs_dirent *ent, int *unread)
+static int dir_next(struct ext2_mount *em, struct ext2_node *d, struct ext2_window *w,
+                    uint32_t *cursor, struct vfs_dirent *ent, int *unread)
 {
     if (d->unlinked) {
         return -ENOENT;
     }
     for (;;) {
         struct ext2_scan sc;
-        int got = dir_scan(em, d, cursor, &sc);
+        int got = dir_scan_in(em, d, w, cursor, &sc, 0);
 
         if (got <= 0) {
             *unread = sc.unread;
@@ -706,47 +761,109 @@ static int dir_realign(struct ext2_mount *em, struct ext2_node *d, uint32_t *cur
 }
 
 /**
- * The `readdir` of `vfs_ops`: the next entry with an inode of directory
- * `handle` at `*cursor`, a byte offset, `.` and `..` included. Its type comes
- * from the entry's file-type byte when the volume has the filetype feature,
- * and from the inode's mode otherwise, which costs a read of the inode. 1
- * with `ent` filled, 0 at the end, -ENOTDIR, -ENOENT for a directory removed
- * while held, or -EIO. Under the directory's lock, a version mismatch or
- * a seek realigns the cursor from its block's start before `dir_next`. A
- * block that cannot be read is logged and reported to the mount's policy
- * (`ext2_mark_error`), as Linux's `ext2_readdir` reports a bad page
- * (fs/ext2/dir.c:282); a lookup's failed read is not, as Linux's is not.
- * A fenced directory (`d->fenced`) is -EIO, found under its lock.
+ * Begin to list directory `h` at `*cursor`, a byte offset, under a share of its
+ * lock, which `list_end` gives back whatever this returns: 0; -ENOENT for a
+ * directory removed while held; or -EIO, for a fenced one (`fenced`), or with
+ * `*unread` set for a block that cannot be read. A change of the directory
+ * since the handle's last entry, or a seek, realigns the cursor from its
+ * block's start (`dir_realign`).
  */
-int ext2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent)
+static int list_begin(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t *cursor,
+                      int *unread)
 {
-    struct ext2_handle *file = handle;
-    struct ext2_dir_handle *h;
-    struct ext2_node *d = file->node;
-    struct ext2_mount *em = ext2_em_of(mnt);
-    int rc, unread = 0;
+    struct ext2_node *d = h->file.node;
 
-    if ((d->mode & S_IFMT_) != S_IFDIR_) {
-        return -ENOTDIR;
+    *unread = 0;
+    ext2_dir_share(d);
+    if (d->fenced || d->unlinked) {
+        return d->fenced ? -EIO : -ENOENT;
     }
-    h = handle;
-    ext2_node_lock(d);
-    rc = d->fenced ? -EIO : d->unlinked ? -ENOENT : 0;
-    if (rc == 0 && (h->dir_version != d->dir_version || h->cursor != *cursor)) {
-        rc = dir_realign(em, d, cursor, &unread);
+    if (h->dir_version != d->dir_version || h->cursor != *cursor) {
+        return dir_realign(em, d, cursor, unread);
     }
-    if (rc == 0) {
-        rc = dir_next(em, d, cursor, ent, &unread);
-    }
+    return 0;
+}
+
+/** End what `list_begin` began with the listing at `cursor` and its result
+ * `rc`. A block that could not be read, as `unread` says, is logged and
+ * reported to the mount's policy (`ext2_mark_error`), as Linux's `ext2_readdir`
+ * reports a bad page (fs/ext2/dir.c:282); a lookup's failed read is not, as
+ * Linux's is not. */
+static void list_end(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t cursor, int rc,
+                     int unread)
+{
+    struct ext2_node *d = h->file.node;
+
     if (rc == -EIO && unread) {
         klog(KLOG_WARN, "ext2", "directory %d: a block cannot be read", (int)d->ino);
         ext2_mark_error(em);
     }
     if (rc >= 0) {
         h->dir_version = d->dir_version;
-        h->cursor = *cursor;
+        h->cursor = cursor;
     }
-    ext2_node_unlock(d);
+    ext2_dir_unshare(d);
+}
+
+/**
+ * The `readdir` of `vfs_ops`: the next entry with an inode of directory
+ * `handle` at `*cursor`, a byte offset, `.` and `..` included. Its type comes
+ * from the entry's file-type byte when the volume has the filetype feature,
+ * and from the inode's mode otherwise, which costs a read of the inode. 1
+ * with `ent` filled, 0 at the end, -ENOTDIR, or the errors of `list_begin`.
+ */
+int ext2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent)
+{
+    struct ext2_dir_handle *h = handle;
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_node *d = ((struct ext2_handle *)handle)->node;
+    int rc, unread;
+
+    if ((d->mode & S_IFMT_) != S_IFDIR_) {
+        return -ENOTDIR;
+    }
+    rc = list_begin(em, h, cursor, &unread);
+    if (rc == 0) {
+        rc = dir_next(em, d, 0, cursor, ent, &unread);
+    }
+    list_end(em, h, *cursor, rc, unread);
+    return rc;
+}
+
+/** The `iterate` of `vfs_ops`: the entries `ext2_readdir` would give one by
+ * one, under one share of the directory's lock, as Linux's `iterate_dir` holds
+ * the `i_rwsem` shared for a whole call (fs/readdir.c:101), and with one copy
+ * of each block. 0, or `ext2_readdir`'s errors. */
+int ext2_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
+                 void *arg)
+{
+    struct ext2_dir_handle *h = handle;
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_node *d = ((struct ext2_handle *)handle)->node;
+    struct ext2_window w;
+    struct vfs_dirent ent;
+    int rc, unread;
+
+    if ((d->mode & S_IFMT_) != S_IFDIR_) {
+        return -ENOTDIR;
+    }
+    window_open(em, &w);
+    rc = list_begin(em, h, cursor, &unread);
+    while (rc == 0) {
+        uint32_t next = *cursor;
+
+        rc = dir_next(em, d, &w, &next, &ent, &unread);
+        if (rc <= 0) {
+            break;
+        }
+        rc = 0;
+        if (put(arg, &ent, next)) {
+            break;
+        }
+        *cursor = next;
+    }
+    list_end(em, h, *cursor, rc, unread);
+    window_close(&w);
     return rc;
 }
 
@@ -2147,6 +2264,7 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
         return rc;
     }
     d->add_from = index << em->block_shift;
+    (void)dir_hints(em, d);
     dir_forget(em, d, d->add_from);
     rc = dirent_write(em, off, n->ino, em->block_size, name, name_len, ftype);
     return rc == 0 ? name_commit(em, d, n, off, dirent_len(name_len), how) : rc;
