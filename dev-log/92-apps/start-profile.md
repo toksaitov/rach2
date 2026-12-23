@@ -23,6 +23,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `python3 table.py -s SYMBOLS` | prints the tables, with the kernel's functions named from `nm -n` of the kernel |
 | `python3 compare.py BEFORE AFTER` | prints the middle starts of two directories of records side by side; with `-m without-free=ahead-free` and one directory twice, those of `ahead.sh` |
 | `python3 line.py RECORD` | lays one start of Steam out second by second |
+| `python3 hunt.py -n 30` | starts Steam in a row beside six busy threads, and leaves all as it is, with the waits and the sockets' queues kept, when a window is missing |
 | `sh run.sh clean` | removes the account, its home and the directory |
 
 The programs draw on a compositor of their own that has no screen, so the panel shows nothing, and their sound goes to a sink that plays nothing. No account signs in to any program. Each but Steam has no network, and Steam installs its update with none. A run stops before its next program when somebody signs in to the machine.
@@ -100,6 +101,10 @@ Loop d's kernel, b093959b71ff, is the second install's, 0333df7565 of 95ec8b1176
 | Removing the old copy, 8,937 names | 1.3 (1.1 to 1.3) | 0.9 (0.8 to 1.0) |
 
 Making the new copy, 9,382 names or so, takes 4.1 to 4.4 s before and 2.0 s in four of the six starts after; in the other two it ran into the names that follow it, which hides its end. Page faults, the programs' own code and the disk's reads stay as they were. Linux takes 7.41 s for the start.
+
+### Steam's window under load
+
+A guest's Steam twice made its sign-in window without the compositor listing it. On the Lenovo with 0333df7565, `hunt.py` started Steam 30 times in a row beside six busy threads, at a load of 8, and the window came each time, after 25 to 30 s. That speaks against a fault of one start in seven, as the guest had it with a later kernel, and not against a rare one.
 
 ### Single calls
 
