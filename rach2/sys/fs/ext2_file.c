@@ -1160,7 +1160,7 @@ int ext2_map_alloc(struct ext2_mount *em, struct ext2_node *n, uint32_t index, u
  * and a failure there is the call's, with the mode changed, as Linux's
  * `ext2_setattr` answers. A strict mount drains the batch first
  * (`ext2_assert_writable`). Takes the node's lock, which the caller may hold
- * already, and is admitted. 0, -EROFS, or -errno.
+ * already, and is admitted; the big lock is not needed. 0, -EROFS, or -errno.
  */
 int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
@@ -1174,15 +1174,7 @@ int ext2_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_s
         ext2_node_unlock(n);
         return rc;
     }
-    if (what & VFS_SET_MODE) {
-        EXT2_NODE_SET(n, mode, (n->mode & S_IFMT_) | (st->mode & 07777u));
-    }
-    if (what & VFS_SET_UID) {
-        EXT2_NODE_SET(n, uid, st->uid);
-    }
-    if (what & VFS_SET_GID) {
-        EXT2_NODE_SET(n, gid, st->gid);
-    }
+    ext2_node_rights_set(n, what, st);
     if (what & VFS_SET_ATIME) {
         EXT2_NODE_SET(n, atime,
                       ext2_time_fit(n, EXT2_ATIME_EXTRA + 4, st->atime_sec, st->atime_nsec));
