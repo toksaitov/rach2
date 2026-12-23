@@ -3927,7 +3927,7 @@ void idle_wait_irq_off(void)
 {
     int depth, scheduler_idle;
 
-    if (ip_loop_pending() && ip_loop_drain_from(IP_LOOP_FROM_IDLE)) {
+    if (ip_loop_drain_from(IP_LOOP_FROM_IDLE)) {
         idle_kicked_window();
         return;
     }

@@ -7943,8 +7943,7 @@ static int procfs_gen_netipv6route(struct procfs_text *t)
  * then zeros where Linux keeps fields no longer counted and what RPS and the
  * flow limit count, the backlog's length, the processor's number, and the
  * backlog's length again in two parts, its input queue and its process
- * queue. The one backlog is the machine's, and its lengths are shown on
- * the boot processor's line.
+ * queue.
  */
 static int procfs_gen_softnet(struct procfs_text *t)
 {
@@ -7952,14 +7951,10 @@ static int procfs_gen_softnet(struct procfs_text *t)
 
     for (c = 0; c < NR_CPUS; c++) {
         struct ip_softnet sn;
-        uint32_t input = 0, process = 0;
         uint32_t v[15];
 
         if (!cpu_table[c].online) {
             continue;
-        }
-        if (c == 0) {
-            ip_loop_qlens(&input, &process);
         }
         ip_loop_softnet(c, &sn);
         for (f = 0; f < 15; f++) {
@@ -7968,10 +7963,10 @@ static int procfs_gen_softnet(struct procfs_text *t)
         v[0] = sn.processed;
         v[1] = sn.dropped;
         v[2] = sn.squeezed;
-        v[11] = input + process;
+        v[11] = sn.input + sn.process;
         v[12] = (uint32_t)c;
-        v[13] = input;
-        v[14] = process;
+        v[13] = sn.input;
+        v[14] = sn.process;
         for (f = 0; f < 15; f++) {
             ap_xlow(t, v[f], 8);
             ap_ch(t, f < 14 ? ' ' : '\n');

@@ -338,7 +338,7 @@ struct ip_tx_context *ip_tx_here(void);
 
 /** Drop the datagrams on the loopback backlog of the network namespace `ns`,
  * which has ended, so that none reaches a namespace made at its address
- * later. Called with interrupts off. */
+ * later. Called in a `net_lock` bracket. */
 void ip_loop_ns_gone(const struct netns *ns);
 
 /** Free the unfinished datagrams of the network namespace `ns`, which has
@@ -351,8 +351,9 @@ void ip_frag_ns_gone(const struct netns *ns);
 void ip_pmtu_ns_gone(const struct netns *ns);
 
 /**
- * Put the datagram of `total_len` bytes at `dgram`, IPv4 or IPv6, on the
- * loopback backlog, counted as `lo`'s traffic, as Linux counts it, and
+ * Put the datagram of `total_len` bytes at `dgram`, IPv4 or IPv6, on this
+ * processor's loopback backlog, or on that where the current thread's earlier
+ * ones still wait, counted as `lo`'s traffic, as Linux counts it, and
  * marked with `ip_ns`, the namespace it is delivered in. Returns 0 when it
  * is queued and also when more than `netdev_max_backlog` datagrams wait on
  * the input queue, those no drain has taken yet, which drops it, counts the
@@ -387,26 +388,27 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
 int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len);
 
 /** Drop the frames on the loopback backlog for `nd`, which is leaving its
- * namespace or the stack. Called with interrupts off. */
+ * namespace or the stack. Called in a `net_lock` bracket. */
 void ip_loop_dev_gone(const struct netdev *nd);
 
-/** `ip_loop_drain_from` for the timers of the network, whose function calls it
- * after their work (`net_timer_event`), as Linux's softirq receives what its
- * timers sent: the thread the timer interrupted may sleep before it returns to
- * user mode. */
-void ip_loop_drain(void);
+/** Make the processors' backlogs, at boot, from `init_network`. */
+void ip_loop_init(void);
 
-/* Who drains the loopback: a timer, the idle wait, or the return to user
- * mode of a thread that put a datagram on it, or a thread's end;
- * `ip_loop_delivered` counts the datagrams each delivered. */
+/* Who drains the loopback: a timer, the queue's own or, after its work, one of
+ * the network's (`net_timer_event`), as Linux's softirq receives what its
+ * timers sent; the idle wait; or the return to user mode of a thread that put a
+ * datagram on it, or a thread's end. `ip_loop_delivered` counts the datagrams
+ * each delivered. */
 #define IP_LOOP_FROM_TIMER 0
 #define IP_LOOP_FROM_IDLE  1
 #define IP_LOOP_FROM_CALL  2
 
 /**
- * Deliver the datagrams on the loopback backlog through `ip_rx`, or `ip6_rx`
+ * Deliver the datagrams on a loopback backlog through `ip_rx`, or `ip6_rx`
  * for an IPv6 datagram, in the order sent, counting them under `from`, an
- * `IP_LOOP_FROM_*` value, and on this processor. As Linux's net_rx_action,
+ * `IP_LOOP_FROM_*` value, and on this processor: the backlog on which the
+ * current thread's datagrams wait, and with none there this processor's. As
+ * Linux's net_rx_action,
  * it delivers in turns of up to 64 and ends after the turn that spends
  * `netdev_budget` datagrams or ends `netdev_budget_usecs` after it began,
  * counting that end as a squeeze, and leaves the rest to the current
@@ -429,10 +431,7 @@ int ip_loop_drain_from(int from);
  * value that is no `IP_LOOP_FROM_*`. */
 uint32_t ip_loop_delivered(int from);
 
-/** Nonzero while the loopback backlog holds anything at all. */
-int ip_loop_pending(void);
-
-/** The datagrams the backlog's timer has found, since boot, with every
+/** The datagrams the backlogs' timers have found, since boot, with every
  * processor online halted in an idle wait. */
 uint32_t ip_loop_left_idle(void);
 
@@ -440,10 +439,10 @@ uint32_t ip_loop_left_idle(void);
  * processor. */
 uint32_t ip_loop_dropped(void);
 
-/** The most datagrams the loopback backlog has held at once. */
+/** The most datagrams one processor's loopback backlog has held at once. */
 uint32_t ip_loop_peak(void);
 
-/** The most datagrams the loopback backlog's input queue holds before it
+/** The most datagrams a loopback backlog's input queue holds before it
  * drops one, less one: Linux's net.core.netdev_max_backlog, 1000 unless
  * written through /proc/sys/net/core/netdev_max_backlog. A negative value
  * drops nothing, since Linux compares it as unsigned. */
@@ -461,21 +460,18 @@ extern int netdev_budget;
  * takes two ticks or more, as Linux 6.12.115's does. */
 extern int netdev_budget_usecs;
 
-/* A processor's counts of the loopback backlog, the first three columns of
- * Linux's /proc/net/softnet_stat. */
+/* A processor's loopback backlog in Linux's /proc/net/softnet_stat: what the
+ * processor counted, and what its backlog holds now. */
 struct ip_softnet {
     uint32_t processed; /* datagrams its drains delivered */
     uint32_t dropped;   /* datagrams it put on a full backlog */
     uint32_t squeezed;  /* drains it ended on their budget of datagrams or time */
+    uint32_t input;     /* datagrams on its input queue, which no drain has taken yet */
+    uint32_t process;   /* those a drain has taken and not yet delivered */
 };
 
 /** Copy processor `cpu`'s counts, below NR_CPUS, into `*out`. */
 void ip_loop_softnet(int cpu, struct ip_softnet *out);
-
-/** The datagrams on the loopback backlog now: in `*input` those on its
- * input queue, which no drain has taken yet, and in `*process` those on its
- * process queue, which a drain has taken and not yet delivered. */
-void ip_loop_qlens(uint32_t *input, uint32_t *process);
 
 /**
  * The Internet checksum of the `len` bytes at `buf`: the one's complement of

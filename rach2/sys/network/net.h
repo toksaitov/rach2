@@ -285,8 +285,8 @@ void net_assert_link(void);
 #endif
 
 /** The function of a timer of the stack: run its work with the stack to itself,
- * then deliver what the loopback backlog holds (`ip_loop_drain`), outside the
- * bracket. */
+ * then deliver what it left on the loopback backlog (`ip_loop_drain_from`),
+ * outside the bracket. */
 void net_timer_event(struct hrtimer *timer);
 
 /** `net_timer_event` for work that keeps to the rule of `net_enter`. */
