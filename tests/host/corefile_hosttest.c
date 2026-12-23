@@ -138,6 +138,7 @@ static long sys_access(isr_params_t *params);
 static long sys_faccessat(isr_params_t *params);
 static long sys_chmod(isr_params_t *params);
 static long sys_fchmodat(isr_params_t *params);
+static long sys_fchmodat2(isr_params_t *params);
 static long sys_fchmod(isr_params_t *params);
 static long sys_chown(isr_params_t *params);
 static long sys_lchown(isr_params_t *params);
