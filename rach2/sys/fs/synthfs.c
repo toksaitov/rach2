@@ -582,6 +582,28 @@ int synth_sys_ipv4(int entry, const char **dir, int *key)
     return conf_tree(entry - SYNTH_IPV4_FIRST, SYNTH_IPV4_KEYS, dir, key);
 }
 
+/** Whether `entry` falls in net/ipv6/conf or net/ipv4/conf: 1 with the
+ * entry of the directory it is in in `*up` and the file's index in `*key`,
+ * -1 for one of the directories, whether or not its slot has an interface;
+ * or 0. It asks for no interface's name, which a search of the whole table
+ * would otherwise look up for each of hundreds of entries. */
+static int conf_place(int entry, int *up, int *key)
+{
+    int at = entry - SYNTH_SYS_TABLE, conf = SYNTH_SYS_IPV6_CONF, keys = SYNTH_IPV6_KEYS;
+
+    if (entry >= SYNTH_IPV4_FIRST) {
+        at = entry - SYNTH_IPV4_FIRST;
+        conf = SYNTH_SYS_IPV4_CONF;
+        keys = SYNTH_IPV4_KEYS;
+    }
+    if (at < 0 || at >= SYNTH_IPV6_DIRS * (1 + keys)) {
+        return 0;
+    }
+    *key = at % (1 + keys) - 1;
+    *up = *key >= 0 ? entry - 1 - *key : conf;
+    return 1;
+}
+
 /* The entries outside a range of `synth_sys_writable`'s that take a write. */
 static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,
                                         SYNTH_SYS_DOMAINNAME,
@@ -611,14 +633,13 @@ static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,
 int synth_sys_writable(int entry)
 {
     const struct sysctl_def *def = synth_sys_def(entry);
-    const char *dir;
-    int key;
+    int up, key;
     unsigned i;
 
     if (def) {
         return def->set != 0 && (def->mode & 0222) != 0;
     }
-    if (synth_sys_ipv6(entry, &dir, &key) || synth_sys_ipv4(entry, &dir, &key)) {
+    if (conf_place(entry, &up, &key)) {
         return key >= 0;
     }
     for (i = 0; i < sizeof(sys_writable_lone) / sizeof(sys_writable_lone[0]); i++) {
@@ -718,16 +739,14 @@ const char *synth_sys_name(int entry)
     return entry >= 0 && entry < SYNTH_SYS_TABLE ? sysents[entry].name : 0;
 }
 
-int synth_sys_parent(int entry)
+/** `synth_sys_parent`, but for the directory of an interface's slot that has
+ * no interface, whose parent is given all the same; its name is empty. */
+static int sys_parent_any(int entry)
 {
-    const char *dir;
-    int key;
+    int up, key;
 
-    if (synth_sys_ipv6(entry, &dir, &key)) {
-        return key >= 0 ? entry - 1 - key : dir[0] != '\0' ? SYNTH_SYS_IPV6_CONF : -1;
-    }
-    if (synth_sys_ipv4(entry, &dir, &key)) {
-        return key >= 0 ? entry - 1 - key : dir[0] != '\0' ? SYNTH_SYS_IPV4_CONF : -1;
+    if (conf_place(entry, &up, &key)) {
+        return up;
     }
     if (sysreg_of(entry) >= 0) {
         return sysregs[sysreg_of(entry)].parent;
@@ -735,12 +754,21 @@ int synth_sys_parent(int entry)
     return entry >= 0 && entry < SYNTH_SYS_TABLE ? sysents[entry].parent : -1;
 }
 
+int synth_sys_parent(int entry)
+{
+    int up, key;
+
+    if (conf_place(entry, &up, &key) && key < 0 && synth_sys_name(entry)[0] == '\0') {
+        return -1;
+    }
+    return sys_parent_any(entry);
+}
+
 const char *synth_sys_text(int entry)
 {
-    const char *dir;
-    int key;
+    int up, key;
 
-    if (synth_sys_ipv6(entry, &dir, &key) || synth_sys_ipv4(entry, &dir, &key)) {
+    if (conf_place(entry, &up, &key)) {
         return key < 0 ? 0 : "";
     }
     if (sysreg_of(entry) >= 0) {
@@ -1085,7 +1113,7 @@ static int synth_classify_sys(const struct comp *c, int n, struct vpath *vp)
             return vp->kind;
         }
         for (i = 1; i < synth_sys_count() &&
-                    !(synth_sys_parent(i) == at && comp_eq(c[k], synth_sys_name(i)));
+                    !(sys_parent_any(i) == at && comp_eq(c[k], synth_sys_name(i)));
              i++) {
         }
         if (i == synth_sys_count()) {
