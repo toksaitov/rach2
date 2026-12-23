@@ -647,11 +647,12 @@ static int write_take(struct rwsem *s)
  * readers that come meanwhile queue behind it (RWSEM_WAITING), and the last
  * waiting writer to take the lock clears the bit.
  */
-void down_write(struct rwsem *s)
+/** Take `s` to write for `down_write` or `down_write_nested`, which have told
+ * the lock checker. */
+static void write_lock_held(struct rwsem *s)
 {
     uint32_t flags;
 
-    DEP_ACQUIRE(&s->dep);
     if (arch_atomic_cmpxchg(&s->state, 0, RWSEM_WRITER) == 0) {
         s->wowner = mutex_me();
         return;
@@ -671,6 +672,21 @@ void down_write(struct rwsem *s)
         (void)state_change(s, RWSEM_WAITING, 0);
     }
     spin_unlock_irqrestore(&s->spin, flags);
+}
+
+void down_write(struct rwsem *s)
+{
+    DEP_ACQUIRE(&s->dep);
+    write_lock_held(s);
+}
+
+void down_write_nested(struct rwsem *s, unsigned int subclass)
+{
+#ifdef RACH2_LOCKDEP
+    lockdep_acquire(&s->dep, subclass, LOCKDEP_SLEEPING, DEP_CALLER);
+#endif
+    (void)subclass;
+    write_lock_held(s);
 }
 
 /** The wait condition of `down_write_killable`: no reader or writer holds

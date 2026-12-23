@@ -5,6 +5,7 @@
  * a failed creation returns, a directory whose identifier another directory
  * has among them, and an fsync that writes one file.
  *
+ * host-deps: tests/host/compat/socket_none.c
  * host-deps: tests/host/compat/vfs_name_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/fs/lock.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c

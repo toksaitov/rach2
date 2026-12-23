@@ -897,15 +897,6 @@ static int walk_keep_spare(void)
     return 0;
 }
 
-/** No process of the fixture has a working directory or a root of its own. */
-int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
-{
-    (void)mnt;
-    (void)node;
-    (void)root;
-    return 0;
-}
-
 /** No page keeps a working directory, so none has moved. */
 int path_buf_cwd_moved(const char *path)
 {
@@ -2106,6 +2097,12 @@ static void visits(void)
     vfs_leave(&other);
     check(drain_wakes == 2, "and wakes who waits for any mount");
     drain_waiters[0] = 0;
+}
+
+/** No descriptor of the fixture is a socket. */
+void socket_ref(struct socket *sock)
+{
+    (void)sock;
 }
 
 /** Run the opens at relocation publication, then the locked walks once

@@ -14,6 +14,7 @@
 #include "../lib/rcu.h"
 #include "../arch/arch.h"
 #include "../mm/kheap.h"
+#include "../network/socket/socket.h"
 
 /*
  * The reservations of one file, by the descriptions that hold them: Linux's
@@ -1214,13 +1215,13 @@ static int slot_unready(const fd_entry_t *e)
  * Copy `src`'s entries into `dst`, a table nobody else has, under `src`'s
  * lock, first raising `dst` to `src`'s size; with `take`, clear in the copy
  * each slot that is closing and add a reference to each description the
- * copy names, before the lock goes, so that no closer of a sharer frees one
- * in between. A slot that is not ready is free, or reserved by an unfinished
- * open of a sharer, whose description the copy has no reference to, so it
- * is cleared in the copy either way. Whether it is ready is read before the
- * entry, since `fd_install` publishes a slot without the lock: a copy made
- * first could have part of the entry and find it published. 0, or -ENOMEM
- * when the heap has no room for `dst`'s growth.
+ * copy names, and to its socket, before the lock goes, so that no closer of a
+ * sharer frees one in between. A slot that is not ready is free, or reserved
+ * by an unfinished open of a sharer, whose description the copy has no
+ * reference to, so it is cleared in the copy either way. Whether it is ready
+ * is read before the entry, since `fd_install` publishes a slot without the
+ * lock: a copy made first could have part of the entry and find it published.
+ * 0, or -ENOMEM when the heap has no room for `dst`'s growth.
  */
 static int entries_copy(fd_table_t *dst, fd_table_t *src, int take)
 {
@@ -1242,6 +1243,9 @@ static int entries_copy(fd_table_t *dst, fd_table_t *src, int take)
             k_memset(d, 0, sizeof(*d));
         } else if (take) {
             fd_ofd_ref(d->ofd);
+            if (d->type == FD_TYPE_SOCKET) {
+                socket_ref(d->sock);
+            }
         }
     }
     fd_table_unlock(src, flags);

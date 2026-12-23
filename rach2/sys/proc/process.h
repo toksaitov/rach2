@@ -36,7 +36,9 @@ typedef enum {
     PROC_RUNNING, /* Running on a processor */
     PROC_BLOCKED, /* Asleep on a wait queue or until a tick */
     PROC_ZOMBIE,  /* Ended; the record waits for its reap */
-    PROC_STOPPED  /* In a job-control or ptrace stop */
+    PROC_STOPPED, /* In a job-control or ptrace stop */
+    PROC_NEW      /* Attached by its fork and not started yet, Linux's TASK_NEW:
+                   * the other calls see it, and no wake makes it ready */
 } proc_state_t;
 
 /* A limit as `prlimit64` keeps it: the soft value enforced, the hard one
@@ -120,7 +122,8 @@ struct fs_struct {
      * bits for a caller without privilege or give back the capabilities a
      * caller gave up: while there are any, clone with CLONE_FS fails, so no
      * process outside the thread group comes to share the record before
-     * those execs have their new ids (`exec_ids` in syscall_proc.c). */
+     * those execs have their new ids (`exec_ids` in syscall_proc.c). Under
+     * the lock, as Linux's. */
     int in_exec;
 };
 
@@ -968,7 +971,7 @@ struct process {
     struct process *ready_prev, *ready_next;
     int ready_linked;
     /* Index links, owned by process.c under the big kernel lock: by pid,
-     * by process group and by session (`proc_set_group`), and by parent
+     * by process group and by session (`proc_share_group`), and by parent
      * of a leader and by tracer (`proc_set_parent`, `proc_set_tracer`),
      * which a record whose key is 0 is not in. */
     struct process *pid_next;
@@ -1296,10 +1299,15 @@ uint32_t tasklist_write_lock(void);
 /** Let the list lock go as a writer and put back the interrupt flag. */
 void tasklist_write_unlock(uint32_t flags);
 
-/** Make `sid` and `pgid` the session and the process group of the record
- * `p`, keeping the index by group and by session (`proc_group_held`). It
- * takes the list lock. */
-void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid);
+/** Give the new record `p` the session and the process group that `with` has,
+ * with the group's serial and, for a new process, whether it left the
+ * session's terminal, keeping the index by group and by session
+ * (`proc_group_held`). They are read in the hold of the list lock that sets
+ * them, as Linux's copy_process joins the child to the parent's under
+ * `tasklist_lock`: another thread of `with`'s process may call setpgid or
+ * setsid meanwhile, and a thread given what was read before that would keep
+ * the old group (`proc_set_group_all`). */
+void proc_share_group(process_t *p, const process_t *with);
 
 /** Give every thread of the process `tg` the session `sid` and the process
  * group `pgid` with the group's `serial` (`pgrp_serial`). The caller holds
@@ -1388,7 +1396,7 @@ process_t *alloc_process(void);
 /** Allocate a child being built, with no descriptor table or stdio.
  * parent supplies the real uid, its group when thread is nonzero, and its
  * directories when share_fs is nonzero. A shared group gains a reference
- * but no live thread until fork_signals commits the child. The caller
+ * but no live thread until fork_attach commits the child. The caller
  * installs shared or copied files and completes its context before making
  * it ready; free_process unwinds an unfinished record. NULL with
  * `*error` -EAGAIN when every id below `pid_max` is in use, as Linux's
