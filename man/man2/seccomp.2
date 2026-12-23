@@ -100,7 +100,10 @@ a null descriptor fails with
 even for an unprivileged caller.
 .Dv SECCOMP_FILTER_FLAG_TSYNC
 gives every thread of the process the caller's new chain, which each must
-already share, and returns the id of a thread that does not;
+already share, and returns the id of a thread that does not; it waits for
+another thread's
+.Xr execve 2 ,
+which ends the caller if it succeeds;
 .Dv SECCOMP_FILTER_FLAG_TSYNC_ESRCH
 returns
 .Er ESRCH

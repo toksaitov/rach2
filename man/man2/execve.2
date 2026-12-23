@@ -261,9 +261,8 @@ calling thread whose effective user ID is not 0, which could change the
 new image's memory and registers at the stop the exec makes for it, as
 .Xr ptrace 2
 describes, and so act with the image's IDs.
-Such a tracer cannot attach to a thread inside
-.Fn execve ,
-so none can begin once the call has chosen the IDs.
+An attach to a thread of the process waits until the call has replaced the
+image or failed, so none can begin once the call has chosen the IDs.
 For such a caller, so does a working directory, root directory and
 file-creation mask it shares, through
 .Xr clone 2
@@ -282,22 +281,16 @@ by a thread that shares its directories fails with
 so no such sharing begins once the call has chosen the IDs.
 Linux suppresses the changes in these two cases for a caller without
 .Dv CAP_SETUID ,
-judging a tracer by the credentials it had when it attached, makes such
-an attach wait for the exec to end, and refuses
+judging a tracer by the credentials it had when it attached, and refuses
 .Dv CLONE_FS
 during any
 .Fn execve
 of a thread whose directories no other process shares.
-Another thread of the caller's process may give the caller no_new_privs and a
-filter with
+Another thread of the caller's process that gives every thread no_new_privs
+and a filter with
 .Dv SECCOMP_FILTER_FLAG_TSYNC
 .Pq Xr seccomp 2
-once the call has chosen the IDs.
-The call then fails with
-.Er EAGAIN
-after the other threads have ended; Linux makes that
-.Fn seccomp
-wait for the exec instead.
+waits for the call in the same way, as on Linux.
 Script execution applies neither the script's nor the interpreter's
 set-ID bits.
 Real IDs are unchanged; saved IDs become the resulting effective IDs.
@@ -710,8 +703,6 @@ another thread's
 is waiting for the process's other threads to end; the caller has
 .Dv SIGKILL
 pending and ends before it returns to user mode.
-Or another thread gave the caller no_new_privs while a program that gains
-rights was loaded.
 .It Bq Er EBADF
 .Fn execveat
 was given a relative

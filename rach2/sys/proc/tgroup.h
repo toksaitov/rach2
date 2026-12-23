@@ -69,6 +69,14 @@ struct tgroup {
     uint32_t core_dumping;     /* its core is being written; the others park */
     int32_t exit_code;         /* the wait status the process ends with then */
     struct process *exec_task; /* the thread whose execve ends the others */
+    /* Held by an exec from its look at what the new image's rights depend
+     * on, the thread's tracer and its no_new_privs, until it commits or
+     * fails, by an attach to a thread of the process, and by a thread that
+     * gives all the others its filter, as Linux's signal->cred_guard_mutex:
+     * neither comes between the choice of the rights and the image. It comes
+     * before `exec_update_lock`, and every wait for it ends at a SIGKILL,
+     * which the exec that holds it sends the other threads. */
+    struct mutex cred_guard_mutex;
     /* Held to write while an exec gives the process its new credentials and
      * its new address space, and to read by a thread of another process
      * from its look at the credentials until it has what they allow, the

@@ -462,8 +462,9 @@ struct process {
     struct process *prev;
     /* The record this process sleeps with, see `struct wq_waiter`. */
     struct wq_waiter waiter;
-    /* The workspace of the `execve` in progress, NULL outside one;
-     * `syscall_proc.c` owns its type and gives it back when the call ends. */
+    /* The workspace of the `execve` in progress, NULL outside one, which the
+     * thread alone reads; `syscall_proc.c` owns its type and gives it back
+     * when the call ends. */
     void *exec_ws;
     /* Interrupt handlers entered and not left on this process's stack
      * (`irq_enter` in mm/pressure.c), counted in the record, since a

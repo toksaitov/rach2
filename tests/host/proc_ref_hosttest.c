@@ -743,6 +743,14 @@ void rwsem_init_key(struct rwsem *s, const char *name, const struct lockdep_key 
 }
 
 /** Free, as every lock here. */
+void mutex_init_key(struct mutex *m, const char *name, const struct lockdep_key *key)
+{
+    (void)m;
+    (void)name;
+    (void)key;
+}
+
+/** Free, as every lock here. */
 int down_read_killable(struct rwsem *s)
 {
     (void)s;
