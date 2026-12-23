@@ -1305,7 +1305,6 @@ void ns_reaper_gone(const process_t *p)
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    bkl_enter();                   /* for a SIGKILL to the init of a namespace below */
     flags = tasklist_write_lock(); /* as Linux's zap_pid_ns_processes */
     ns->reaper = 0;
     ns->adding = 0;
@@ -1316,7 +1315,6 @@ void ns_reaper_gone(const process_t *p)
         }
     }
     tasklist_write_unlock(flags);
-    bkl_exit();
 }
 
 /* ---- making namespaces ---- */

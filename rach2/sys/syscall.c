@@ -4565,12 +4565,11 @@ static void syscall_socket_unlock(void)
  * do_send_specific find the target under RCU and post under its siglock: kill
  * of one process, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo find the
  * target with a reference (`get_process_ref`) and post under `sig_lock`
- * (`sig_hold_take`, syscall_proc.c). Each takes the big lock itself for a
+ * (`sig_post_begin`, syscall_proc.c). Each takes the big lock itself for a
  * caller or a target outside the first PID and user namespaces, whose numbers
- * it guards (`ids_lock`, `sig_target_get`), for kill of a process group or of
- * every process, which walks the list (`kill_many`), and for a stop signal,
- * SIGCONT and a SIGKILL to an init, whose job control reaches what the big lock
- * covers (`sig_post_needs_bkl`). The i386 queueing calls call the native ones.
+ * it guards (`ids_lock`, `sig_target_get`), and for kill of a process group or
+ * of every process, which walks the list (`kill_many`). The i386 queueing calls
+ * call the native ones.
  */
 static void syscall_signal_unlock(void)
 {
@@ -4614,8 +4613,7 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_IA32, sys_exit);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit_group);
     syscall_unlock(SYSCALL_ABI_IA32, sys_exit_group);
-    /* The waits look, and reap, under the list lock and the signal state's,
-     * and take the big lock themselves for a signal they judge
+    /* The waits look, and reap, under the list lock and the signal state's
      * (`wait_find`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_wait4);
     syscall_unlock(SYSCALL_ABI_IA32, sys_wait4);

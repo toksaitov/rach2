@@ -4219,10 +4219,9 @@ static void rusage_from_usage(struct kernel_rusage *ru, const struct child_usage
 /* What a wait found: the child, its real uid, the wait status wait4 stores,
  * the si_code and si_status waitid stores, and the child's usage, which is
  * filled only when the caller sets `want_ru`, since it gives no buffer for
- * it otherwise; the event the wait holds for the caller while the caller
+ * it otherwise; and the event the wait holds for the caller while the caller
  * copies these out, the record and what taking it does (`wait_hold`), NULL
- * and WAIT_KEEP for none; and whether the wait took the big lock itself
- * (`big`), to judge a signal, which `wait_done` lets go. */
+ * and WAIT_KEEP for none. */
 struct wait_report {
     uint32_t pid;
     uint32_t uid;
@@ -4233,7 +4232,6 @@ struct wait_report {
     struct kernel_rusage ru;
     process_t *p;
     int take;
-    int big;
 };
 
 /* What taking a held event does (`wait_done`): nothing, since none is held;
@@ -4252,12 +4250,8 @@ struct wait_report {
 
 #define WAIT_TRAP 5
 
-/* An idle wait inside a region of the signal state's lock (defined below with
- * the signal code); used here for the lost-wakeup-safe sleep in wait_find. */
-static void sig_idle_wait(void);
-
-/* Whether the current thread has signal work, defined with the signal code. */
-static int sig_work_now(void);
+/* The sleep of a wait that a signal ends, defined with the signal code. */
+static void sig_sleep(void);
 
 /**
  * Whether `p` is a child of the caller's process that `idtype` and `id`
@@ -4429,8 +4423,7 @@ static void wait_take(const struct wait_report *r)
 /**
  * Finish the event the wait holds in `r` (`wait_hold`): take it when the
  * caller copied the report out, `ok` (`wait_take`), and otherwise give it
- * back; then drop the reference the hold took, and the big lock when the
- * wait took it itself (`big`).
+ * back; then drop the reference the hold took.
  *
  * A copy fails when another thread unmapped or protected the caller's buffer
  * while the wait slept. The event is then given back as if it had not been
@@ -4468,10 +4461,6 @@ static void wait_done(struct wait_report *r, int ok)
     }
     if (p != NULL && r->take != WAIT_REAP && r->take != WAIT_FREE) {
         proc_ref_put(p);
-    }
-    if (r->big) {
-        r->big = 0;
-        bkl_exit();
     }
 }
 
@@ -4630,14 +4619,7 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
  *
  * The wait runs without the big lock, as Linux's do_wait runs under
  * `tasklist_lock` and the child's `siglock` (`wait_scan`), and so does the reap
- * that ends it (`wait_done`), as Linux's release_task. A look that finds no
- * event while the caller has signal work (`sig_work_now`) leaves the queue,
- * takes the big lock and looks again (`big` in `out`) before it judges the
- * signal: `signal_pending` discards an ignored signal, and the discard takes
- * `timer_lock` (`ptimer_rearm`), which only a holder of the big lock may take
- * under `sig_lock`, since a timer's post holds `timer_lock` and takes
- * `sig_lock` (`ptimer_post_due`). A later sleep of that call keeps the lock,
- * which `schedule` lets go while it sleeps.
+ * that ends it (`wait_done`), as Linux's release_task.
  *
  * Without WNOHANG the caller then sleeps on its process's child queue, which
  * an exit, a stop or a continue wakes, until a child has an event or a
@@ -4649,12 +4631,13 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
  *
  * Returns the pid; 0 with WNOHANG when a selected child has nothing to
  * report; -ECHILD when no child is selected; or -EINTR when a signal the
- * caller acts on arrives while it waits. The big lock the wait took is let
- * go before a return of no event, and by `wait_done` after one.
+ * caller acts on arrives while it waits.
  */
 static int32_t wait_find(int idtype, uint32_t id, int options, struct wait_report *out)
 {
+    wait_queue_t *chld = &current_proc->tg->chld;
     struct wq_waiter self;
+    int waits = !(options & WNOHANG), have_child;
     uint32_t flags;
     int32_t rc;
 
@@ -4665,53 +4648,33 @@ static int32_t wait_find(int idtype, uint32_t id, int options, struct wait_repor
     self.flags = 0;
     out->p = NULL;
     out->take = WAIT_KEEP;
-    out->big = 0;
     for (;;) {
-        int have_child = 0, look;
-
-        flags = sig_irq_save();
-        if (!(options & WNOHANG)) {
-            wq_poll_add(&current_proc->tg->chld, &self);
+        if (waits) {
+            flags = kirq_save();
+            wq_poll_add(chld, &self); /* once more after a wake, which took it off */
+            kirq_restore(flags);
             current_proc->wchan = "do_wait";
             sched_set_current_state(PROC_BLOCKED);
         }
-        sig_irq_restore(flags);
-        look = wait_scan(idtype, id, options, out, &have_child);
-        rc = look ? (int32_t)out->pid : 0;
-        flags = sig_irq_save();
-        if (rc == 0 && have_child && !(options & WNOHANG) && !out->big && sig_work_now()) {
-            wq_poll_remove(&current_proc->tg->chld, &self);
-            current_proc->state = PROC_RUNNING;
-            sig_irq_restore(flags);
-            bkl_enter();
-            out->big = 1;
-            continue;
-        }
+        have_child = 0;
+        rc = wait_scan(idtype, id, options, out, &have_child) ? (int32_t)out->pid : 0;
         if (rc == 0 && !have_child) {
             rc = -ECHILD;
-        } else if (rc == 0 && !(options & WNOHANG) && signal_pending()) {
+        } else if (rc == 0 && waits && signal_pending()) {
             rc = -EINTR;
         }
-        if (rc != 0 || (options & WNOHANG)) {
-            wq_poll_remove(&current_proc->tg->chld, &self);
-            current_proc->state = PROC_RUNNING;
-            sig_irq_restore(flags);
-            if (rc <= 0 && out->big) {
-                out->big = 0;
-                bkl_exit();
-            }
-            return rc;
+        if (rc != 0 || !waits) {
+            break;
         }
-        sig_irq_restore(flags);
-        schedule();
-        flags = sig_irq_save();
-        if (current_proc->state == PROC_BLOCKED) {
-            sig_idle_wait(); /* idle until a waker, then re-scan */
-        }
-        wq_poll_remove(&current_proc->tg->chld, &self);
-        current_proc->state = PROC_RUNNING;
-        sig_irq_restore(flags);
+        sig_sleep();
     }
+    if (waits) {
+        current_proc->state = PROC_RUNNING;
+        flags = kirq_save();
+        wq_poll_remove(chld, &self);
+        kirq_restore(flags);
+    }
+    return rc;
 }
 
 /**
@@ -4845,8 +4808,8 @@ static int32_t waitid_pidfd(int32_t fd, uint32_t *id, int *nonblock)
  * pidfd waits for as WNOHANG does, with -EAGAIN for no event, as on Linux.
  * At least one of WEXITED, WSTOPPED and WCONTINUED must be given,
  * beside which WNOHANG, WNOWAIT and Linux's three thread bits are accepted;
- * `wait_find` has what each means, and when the call takes the big lock: for
- * a signal it judges, and for the look-up of a pidfd (`waitid_pidfd`).
+ * `wait_find` has what each means. The call takes the big lock for the
+ * look-up of a pidfd alone (`waitid_pidfd`).
  *
  * Returns 0 when a child was reported, with the siginfo's si_signo SIGCHLD,
  * si_code, si_pid, si_uid (the child's real uid) and si_status filled and
@@ -5141,27 +5104,36 @@ static uint64_t sigact_mask(const struct k_sigaction *sa)
 }
 
 /* The lock of the signal state, as Linux 6.12.115's sighand->siglock
- * (kernel/signal.c): the signal sets, the masks, the signal-work flags and
- * the dispositions of every thread, and each process's stop and end. Every
- * reader and writer of them takes it for each region of `sig_irq_save`,
- * once at the outermost of the regions it nests on its processor, with or
- * without the big lock: a post to one process or thread runs without the big
- * lock (`sig_hold_take`), and so do rt_sigprocmask, the waits and ptrace's
- * requests on a stopped tracee (`signal_state_lock`). It comes after the
- * list lock, under which an end is told and a wait looks, and before the
- * wait queues', the threads' own and the run queues' locks, which a post
- * takes to wake. A holder of the big lock takes timerfd's `timer_lock` under it
- * to discard or rearm a timer's signal, and the holder of `timer_lock` posts a
- * timer's signal under the big lock, so the two orders meet only under the big
- * lock, and a post without it takes no `timer_lock`: a job-control signal,
- * whose discard reaches the timers, is posted under the big lock
- * (`sig_post_needs_bkl`). It is taken without the lock-order checker
- * (`raw_spin_lock`), which would see it both above and below `timer_lock`. */
+ * (kernel/signal.c), one for every process: the signal sets, the masks, the
+ * signal-work flags and the dispositions of every thread, and each process's
+ * stop and end. Every reader and writer of them takes it for each region of
+ * `sig_irq_save`, once at the outermost of the regions it nests on its
+ * processor, and needs no big lock. It comes after the list lock, under which
+ * an end is told and a wait looks, and after timerfd's `timer_lock`, under
+ * which a timer posts its signal and a region that takes or discards a
+ * timer's signal begins (`sig_hold_take`); and before the wait queues', the
+ * threads' own and the run queues' locks, which a post takes to wake. */
 static struct spinlock sig_lock = SPINLOCK_INIT_NAMED("sig_lock");
 
+/** Take `sig_lock` at this processor's outermost region (`sig_depth` in
+ * percpu.h), with interrupts off. */
+static void sig_lock_take(void)
+{
+    if (this_cpu()->sig_depth++ == 0) {
+        spin_lock(&sig_lock);
+    }
+}
+
+/** Let `sig_lock` go at the outermost region, with interrupts off. */
+static void sig_lock_give(void)
+{
+    if (--this_cpu()->sig_depth == 0) {
+        spin_unlock(&sig_lock);
+    }
+}
+
 /** Turn interrupts off for a reading or a change of the signal state, and
- * take `sig_lock` at this processor's outermost region (`sig_depth` in
- * percpu.h). The signal masks are 64-bit, so a read-modify-write is two
+ * take `sig_lock`. The signal masks are 64-bit, so a read-modify-write is two
  * stores on i386, and a post may come from an interrupt (Ctrl-C) as well as
  * from a call, so the region has interrupts off. Regions nest, as a post
  * sends a parent SIGCHLD from inside its own. Returns the prior IF so the
@@ -5170,9 +5142,7 @@ static uint32_t sig_irq_save(void)
 {
     uint32_t flags = kirq_save();
 
-    if (this_cpu()->sig_depth++ == 0) {
-        raw_spin_lock(&sig_lock);
-    }
+    sig_lock_take();
     return flags;
 }
 
@@ -5180,10 +5150,52 @@ static uint32_t sig_irq_save(void)
  * go at the outermost region. */
 static void sig_irq_restore(uint32_t flags)
 {
-    if (--this_cpu()->sig_depth == 0) {
-        raw_spin_unlock(&sig_lock);
-    }
+    sig_lock_give();
     kirq_restore(flags);
+}
+
+/* A region of `sig_lock` that may take or discard signals, from
+ * `sig_hold_take` to `sig_hold_give`. */
+struct sig_hold {
+    uint32_t irq; /* the interrupt flag before it */
+    int timers;   /* `timer_lock` was taken for it (`ptimer_hold`) */
+};
+
+/**
+ * Begin a region of `sig_lock` in which signals of the process `tg` may be
+ * taken (`sig_dequeue`) or discarded (`sig_discard`); `tg` is NULL when none
+ * is. When the process has POSIX timers, `timer_lock` is taken first, since a
+ * signal taken or discarded reaches them (`ptimer_rearm`, `ptimer_discard`)
+ * and a timer posts its own with the two locks in that order. The process is
+ * asked for timers once more under `sig_lock`, for one another thread made
+ * and fired since the first look. The caller has no region open, but for a
+ * timer's post, which holds `timer_lock` over it.
+ */
+static void sig_hold_take(struct sig_hold *h, const struct tgroup *tg)
+{
+    int have = tg != NULL && ptimer_any(tg);
+
+    h->irq = kirq_save();
+    for (;;) {
+        h->timers = have && ptimer_hold();
+        sig_lock_take();
+        if (have || tg == NULL || !ptimer_any(tg)) {
+            return;
+        }
+        sig_lock_give();
+        have = 1;
+    }
+}
+
+/** End the region `sig_hold_take` began in `h`. */
+static void sig_hold_give(struct sig_hold *h)
+{
+    sig_lock_give();
+    if (h->timers) {
+        ptimer_release(h->irq);
+    } else {
+        kirq_restore(h->irq);
+    }
 }
 
 uint32_t signal_state_lock(void)
@@ -5196,30 +5208,6 @@ void signal_state_unlock(uint32_t flags)
     sig_irq_restore(flags);
 }
 
-/** Let `sig_lock` go for a switch or an idle wait made inside a region of
- * `sig_irq_save`, which let the big lock go, and return the depth for
- * `sig_relock` to give back: 0 when the caller has no region open. */
-static uint32_t sig_unlock_all(void)
-{
-    uint32_t depth = this_cpu()->sig_depth;
-
-    if (depth != 0) {
-        this_cpu()->sig_depth = 0;
-        raw_spin_unlock(&sig_lock);
-    }
-    return depth;
-}
-
-/** Take `sig_lock` back at the depth `sig_unlock_all` returned, with
- * interrupts off, on the processor the switch or the wait returned on. */
-static void sig_relock(uint32_t depth)
-{
-    if (depth != 0) {
-        raw_spin_lock(&sig_lock);
-        this_cpu()->sig_depth = depth;
-    }
-}
-
 void signal_set_real_blocked(uint64_t mask)
 {
     uint32_t flags = sig_irq_save();
@@ -5228,23 +5216,22 @@ void signal_set_real_blocked(uint64_t mask)
     sig_irq_restore(flags);
 }
 
-/** `schedule` inside a region of `sig_irq_save`, without `sig_lock`. */
-static void sig_schedule(void)
+/** Sleep until a wake, in a wait whose caller marked the thread PROC_BLOCKED
+ * before it looked for what it waits for and for a signal, so that a wake
+ * since then leaves it running, as in `wq_wait`. The state still BLOCKED
+ * after `schedule` means that nothing woke the thread and nothing else was
+ * ready: it then idles, with interrupts off from the look at the state to
+ * the halt. The caller holds no spinlock. */
+static void sig_sleep(void)
 {
-    uint32_t depth = sig_unlock_all();
+    uint32_t flags;
 
     schedule();
-    sig_relock(depth);
-}
-
-/** `idle_wait_irq_off` inside a region of `sig_irq_save`, without
- * `sig_lock`. */
-static void sig_idle_wait(void)
-{
-    uint32_t depth = sig_unlock_all();
-
-    idle_wait_irq_off();
-    sig_relock(depth);
+    flags = kirq_save();
+    if (current_proc->state == PROC_BLOCKED) {
+        idle_wait_irq_off();
+    }
+    kirq_restore(flags);
 }
 
 /* The stop signals, which SIGCONT cancels and which cancel SIGCONT. */
@@ -5294,11 +5281,11 @@ static int sig_work_now(void)
            self->cgroup_freeze;
 }
 
-/** The look and the store are one region: a post without the big lock that
- * came between them would have its mark cleared, and a signal to the process
- * would wait unseen. No other thread's flag is cleared, even when this one
- * took its signal. */
-void signal_recalc(void)
+/** Recompute the current thread's signal-work flag (`sig_work_now`), as Linux
+ * 6.12.115's recalc_sigpending. No other thread's flag is cleared, even when
+ * this one took its signal. The look and the store are one region, since a
+ * post between them would have its mark cleared. */
+static void sig_recalc(void)
 {
     process_t *self = current_proc;
     uint32_t flags = sig_irq_save();
@@ -5311,10 +5298,10 @@ void signal_recalc(void)
 }
 
 /** Clear the signals `bits` from the process of `target` and from each of
- * its threads, with interrupts off, and the notifications of its POSIX
- * timers that wait for them (`ptimer_discard`), as Linux 6.12.115's
- * flush_sigqueue_mask takes every sigqueue of those numbers off the queues
- * (kernel/signal.c:782-798). */
+ * its threads, in a region begun for that process (`sig_hold_take`), and the
+ * notifications of its POSIX timers that wait for them (`ptimer_discard`), as
+ * Linux 6.12.115's flush_sigqueue_mask takes every sigqueue of those numbers
+ * off the queues (kernel/signal.c:782-798). */
 static void sig_discard(process_t *target, uint64_t bits)
 {
     process_t *t;
@@ -5781,56 +5768,22 @@ static void sig_fork_pending(struct tgroup *tg, int signo)
     }
 }
 
-/* What a post holds, from `sig_hold_take` to `sig_hold_give`. */
-struct sig_hold {
-    uint32_t irq; /* the interrupt flag `sig_irq_save` returned */
-    int big;      /* the big lock was taken for the post */
-};
-
 /**
- * Whether a post of `signo` to `target` needs the big lock: a stop signal or
- * SIGCONT, whose job control discards the POSIX timers' signals under
- * `timer_lock` (`ptimer_discard`), changes the tracer's stops
- * (`ptrace_group_change`) and tells the parent of a continue; a SIGKILL to
- * an init (`unkillable`), whose test of the sender's namespace reads the
- * kept ids (`sig_forced`); and a send to several processes (`multi`), which
- * keeps the signal for the forks under way (`sig_fork_pending`), a list
- * the big lock covers.
+ * Begin the region of `sig_lock` in which `signo` is posted to `target`, as
+ * Linux 6.12's kill paths hold the target's siglock under RCU or
+ * tasklist_lock: a thread joins and leaves its group under the lock, so that
+ * the threads the post walks stay in it, and the hold is a read section of
+ * RCU, so that none it wakes is freed under it. A stop signal or SIGCONT
+ * discards signals of the target's process (`sig_job_control`). The caller
+ * keeps `target` by a reference (`get_process_ref`), by the list lock, as the
+ * end of a process tells its parent, or by a read section of RCU, and may be
+ * an interrupt.
  */
-static int sig_post_needs_bkl(const process_t *target, int signo, int multi)
+static void sig_post_begin(struct sig_hold *h, const process_t *target, int signo)
 {
-    return multi || (KSIG_BIT(signo) & (SIG_STOPS | KSIG_BIT(SIGCONT))) != 0 ||
-           (signo == SIGKILL && target->tg != NULL && target->tg->unkillable);
-}
+    int discards = (KSIG_BIT(signo) & (SIG_STOPS | KSIG_BIT(SIGCONT))) != 0;
 
-/**
- * Take what a post of `signo` to `target` needs into `h`, as Linux 6.12's kill
- * paths hold the target's siglock under RCU or tasklist_lock: `sig_lock`, under
- * which a thread joins and leaves its group, so that the threads the post walks
- * stay in it, and whose hold is a read section of RCU, so that none it wakes is
- * freed under it. A post that needs the big lock (`sig_post_needs_bkl`) takes
- * it first when the caller does not hold it; such a caller is in process
- * context and holds no spinlock. A caller without the big lock keeps `target`
- * by a reference (`get_process_ref`), by the list lock, as the end of a process
- * tells its parent, or by a read section of RCU.
- */
-static void sig_hold_take(struct sig_hold *h, const process_t *target, int signo, int multi)
-{
-    h->big = 0;
-    if (!bkl_held() && sig_post_needs_bkl(target, signo, multi)) {
-        bkl_enter();
-        h->big = 1;
-    }
-    h->irq = sig_irq_save();
-}
-
-/** Let go what `sig_hold_take` took into `h`, in the reverse order. */
-static void sig_hold_give(struct sig_hold *h)
-{
-    sig_irq_restore(h->irq);
-    if (h->big) {
-        bkl_exit();
-    }
+    sig_hold_take(h, discards ? target->tg : NULL);
 }
 
 /**
@@ -5845,8 +5798,8 @@ static void sig_hold_give(struct sig_hold *h)
  * the leader of now stands for it. SIGKILL and SIGSTOP cannot be caught, so a
  * pending SIGKILL is honored even before delivery by leaving it pending for the
  * default path. A multiprocess send (`multi`) also reaches children being built
- * (`sig_fork_pending`); a single-process send does not. The caller holds the
- * big lock, and may be an interrupt, or keeps `target` (`sig_hold_take`).
+ * (`sig_fork_pending`); a single-process send does not. The caller keeps
+ * `target` (`sig_post_begin`).
  */
 static void sig_post_process(process_t *target, int signo, const struct k_siginfo *info, int multi)
 {
@@ -5858,10 +5811,7 @@ static void sig_post_process(process_t *target, int signo, const struct k_siginf
         return;
     }
     tg = target->tg;
-    sig_hold_take(&h, target, signo, multi);
-    if (!proc_pid_gone(target) && target->state == PROC_UNUSED) {
-        target = tg->leader;
-    }
+    sig_post_begin(&h, target, signo);
     if (target->state != PROC_UNUSED && !proc_is_kthread(target) && tg->live != 0 &&
         sig_prepare(target, signo, info) && !(tg->pending & KSIG_BIT(signo))) {
         taker = sig_fatal_taker(target, signo, 1);
@@ -5899,7 +5849,7 @@ process_t *signal_process_target(process_t *p)
  * process when the signal is fatal to it and `t` can take it now, as
  * Linux's `complete_signal` does for a signal sent to one thread
  * (`sig_complete`). A kernel thread takes nothing (`proc_is_kthread`).
- * The caller holds the big lock, or keeps `t` (`sig_hold_take`).
+ * The caller keeps `t` (`sig_post_begin`).
  */
 void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
 {
@@ -5909,7 +5859,7 @@ void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
     if (!t || signo < 1 || signo > KSIG_MAX) {
         return;
     }
-    sig_hold_take(&h, t, signo, 0);
+    sig_post_begin(&h, t, signo);
     if (t->state != PROC_ZOMBIE && t->state != PROC_UNUSED && !proc_is_kthread(t) &&
         sig_prepare(t, signo, info) && !(t->sig_pending & KSIG_BIT(signo))) {
         taker = sig_fatal_taker(t, signo, 0);
@@ -5947,7 +5897,7 @@ void signal_force(process_t *target, int signo, const struct k_siginfo *info)
 
 /** The signals pending for the current thread and its process, read on the
  * thread's stack under the signal state's lock, since a 64-bit read is two
- * loads on i686, with or without the big lock. */
+ * loads on i686. */
 static uint64_t sig_pending_now(void)
 {
     uint32_t flags = sig_irq_save();
@@ -5992,44 +5942,42 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info);
  * signal would, so the stop is taken on the way back to user mode
  * (`ptrace_return_stops`). A traced thread counts an ignored signal too, as
  * Linux's sig_ignored does, since its tracer sees each signal at a
- * signal-delivery stop, where a wait it cut short is restarted. Blocking
- * syscall loops call this on the thread's stack with the big lock held, under
- * which alone `sig_dequeue` may take `timer_lock` (`sig_lock`). A
- * freeze of the thread's cgroup ends the wait too, as Linux's freezer
- * marks TIF_SIGPENDING, and the call restarts after the thaw. A
- * group stop not yet taken also ends the wait, as Linux 6.12.115's pending
- * job control does (kernel/signal.c:157-164). Before a wait goes back to
- * sleep, discard the ignored signals it passed over, from the thread and
- * from its process, each taken as a delivery takes it (`sig_dequeue`), as
- * get_signal dequeues each and then drops it (kernel/signal.c:2821,
- * 2838-2839, 2853-2854): a POSIX timer's signal has its timer forwarded and
- * its setting's count started again, and the timers' notifications that
- * waited for the signal's number are posted, each dropped in turn when the
- * process ignores it (`ptimer_rearm`), as dequeue_signal calls
+ * signal-delivery stop, where a wait it cut short is restarted, and so does a
+ * thread that waits for the signal itself (`sig_real_blocked`), whose post kept
+ * it for the wait to take (`sig_ignored`). A freeze of the thread's cgroup ends
+ * the wait too, as Linux's freezer marks TIF_SIGPENDING, and the call restarts
+ * after the thaw. A group stop not yet taken also ends the wait, as Linux
+ * 6.12.115's pending job control does (kernel/signal.c:157-164). Before a wait
+ * goes back to sleep, discard the ignored signals it passed over, from the
+ * thread and from its process, each taken as a delivery takes it
+ * (`sig_dequeue`), as get_signal dequeues each and then drops it
+ * (kernel/signal.c:2821, 2838-2839, 2853-2854): a POSIX timer's signal has its
+ * timer forwarded and its setting's count started again, and the timers'
+ * notifications that waited for the signal's number are posted, each dropped in
+ * turn when the process ignores it (`ptimer_rearm`), as dequeue_signal calls
  * posixtimer_rearm for each (kernel/signal.c:686-699). A thread sees its
- * process's signals only while it is marked for them (`sig_takeable_now`),
- * as Linux's signal_pending reads the thread's own TIF_SIGPENDING. Then a
- * marked thread recomputes the signal-work flag, as recalc_sigpending does
- * (kernel/signal.c:173-178); kept, the signals would mark the thread again,
- * and a later signal to the process would pass over it (`sig_wants_now`).
- * An unmarked one stays unmarked and sleeps on. No wait queue is
- * changed. */
+ * process's signals only while it is marked for them (`sig_takeable_now`), as
+ * Linux's signal_pending reads the thread's own TIF_SIGPENDING. Then a marked
+ * thread recomputes the signal-work flag, as recalc_sigpending does
+ * (kernel/signal.c:173-178); kept, the signals would mark the thread again, and
+ * a later signal to the process would pass over it (`sig_wants_now`). An
+ * unmarked one stays unmarked and sleeps on. No wait queue is changed. */
 int signal_pending(void)
 {
     struct k_siginfo info;
+    struct sig_hold h;
     uint64_t deliverable;
     uint64_t ignored;
-    uint32_t flags;
     int signo;
     int pending = 0;
 
     if (!current_proc) {
         return 0;
     }
-    flags = sig_irq_save();
+    sig_hold_take(&h, current_proc->tg);
     if ((current_proc->ptrace & PT_INTERRUPT) ||
         (current_proc->tg->stop && !current_proc->stop_seen) || current_proc->cgroup_freeze) {
-        sig_irq_restore(flags);
+        sig_hold_give(&h);
         return 1;
     }
     for (;;) {
@@ -6040,6 +5988,7 @@ int signal_pending(void)
                 continue;
             }
             if (!(current_proc->ptrace & PT_TRACED) &&
+                !(current_proc->sig_real_blocked & KSIG_BIT(signo)) &&
                 sig_handler_ignored(current_proc->sigacts[signo].handler, signo)) {
                 ignored |= KSIG_BIT(signo);
                 continue;
@@ -6055,7 +6004,7 @@ int signal_pending(void)
     if (!pending && current_proc->sig_woken) {
         signal_recalc();
     }
-    sig_irq_restore(flags);
+    sig_hold_give(&h);
     return pending;
 }
 
@@ -6663,30 +6612,21 @@ long sys_rt_tgsigqueueinfo(isr_params_t *params)
  * Block the current thread until a deliverable signal is pending, with
  * `name` as its wait's name for /proc/PID/wchan.
  *
- * The thread is marked PROC_BLOCKED before it tests the pending signals,
- * with interrupts off, so a signal posted on any processor is either seen by
- * the test or finds the thread blocked and wakes it, as in `wait_queue.c`.
- * Interrupts are on only while the thread yields or idles.
+ * The thread is marked PROC_BLOCKED before it tests the pending signals, so a
+ * signal posted on any processor is either seen by the test or finds the
+ * thread blocked and wakes it, as in `wait_queue.c`.
  */
 static void sig_wait(const char *name)
 {
-    uint32_t flags = sig_irq_save();
-
     for (;;) {
         current_proc->wchan = name;
         sched_set_current_state(PROC_BLOCKED);
         if (signal_pending()) {
             break;
         }
-        sig_irq_restore(flags);
-        schedule();
-        flags = sig_irq_save();
-        if (current_proc->state == PROC_BLOCKED) {
-            sig_idle_wait();
-        }
+        sig_sleep();
     }
     current_proc->state = PROC_RUNNING;
-    sig_irq_restore(flags);
 }
 
 /**
@@ -6746,33 +6686,40 @@ long signal_suspend(uint64_t mask)
     return -EINTR;
 }
 
+/** The old action is read, the new one stored and the pending signals it
+ * ignores discarded in one region, as Linux 6.18.67's do_sigaction does under
+ * siglock (kernel/signal.c:4385-4452): no other thread's change comes between
+ * the first two, and no signal is posted to the old one after them. */
 long signal_action(int signo, const struct k_sigaction *act, struct k_sigaction *old)
 {
+    struct k_sigaction *sa;
+    struct sig_hold h;
+
     if (signo < 1 || signo > KSIG_MAX) {
         return -EINVAL;
     }
     if (act && (signo == SIGKILL || signo == SIGSTOP)) {
         return -EINVAL; /* cannot be caught or ignored */
     }
+    sa = &current_proc->sigacts[signo];
+    sig_hold_take(&h, act ? current_proc->tg : NULL);
     if (old) {
-        *old = current_proc->sigacts[signo];
+        *old = *sa;
         old->flags &= ~(unsigned long)SA_IA32_ABI;
     }
     if (act) {
-        uint32_t f = sig_irq_save();
-
-        current_proc->sigacts[signo] = *act;
+        *sa = *act;
 #if defined(IA32_SYSCALL_TABLE_SIZE)
-        current_proc->sigacts[signo].flags &= ~(unsigned long)SA_IA32_ABI;
+        sa->flags &= ~(unsigned long)SA_IA32_ABI;
         if (in_compat_syscall()) {
-            current_proc->sigacts[signo].flags |= SA_IA32_ABI;
+            sa->flags |= SA_IA32_ABI;
         }
 #endif
         if (sig_handler_ignored(act->handler, signo)) {
             sig_discard(current_proc, KSIG_BIT(signo));
         }
-        sig_irq_restore(f);
     }
+    sig_hold_give(&h);
     return 0;
 }
 
@@ -7175,42 +7122,51 @@ static void sig_group_stop(int signo)
  * thread off the processor (it only flips RUNNING to READY);
  * `sig_job_control` makes it READY again, and so does an attach
  * (`ptrace_unpark`), after which the caller makes the stop the tracer's.
- * `sti;hlt; cli` from IF=0 is lost-wakeup-safe.
+ * The thread judges and marks itself STOPPED in one region of `sig_lock`,
+ * under which each of these ends the stop and wakes it, as Linux 6.18.67's
+ * do_signal_stop marks itself under siglock (kernel/signal.c:2700). Interrupts
+ * stay off from there to the switch or the halt, so that no wake is lost.
  */
 static void sig_park(void)
 {
-    uint32_t flags = sig_irq_save();
+    uint32_t irq = kirq_save(), flags;
+    int stopped;
 
     for (;;) {
-        sched_set_special_state(PROC_STOPPED);
-        if (!current_proc->tg->stop || (sig_pending_now() & KSIG_BIT(SIGKILL)) ||
-            (current_proc->ptrace & PT_TRACED)) {
+        flags = sig_irq_save();
+        stopped = current_proc->tg->stop && !(sig_pending_now() & KSIG_BIT(SIGKILL)) &&
+                  !(current_proc->ptrace & PT_TRACED);
+        if (stopped) {
+            sched_set_special_state(PROC_STOPPED);
+        }
+        sig_irq_restore(flags);
+        if (!stopped) {
             break;
         }
-        sig_schedule();
+        schedule();
         if (current_proc->state == PROC_STOPPED) {
-            sig_idle_wait();
+            idle_wait_irq_off();
         }
     }
     current_proc->state = PROC_RUNNING;
-    sig_irq_restore(flags);
+    kirq_restore(irq);
 }
 
 /**
- * Take a signal of `wanted`, one of which is pending, off the current
- * thread's pending signals into `*info`, as Linux's `dequeue_signal` takes
- * it: the lowest of the thread's own, or, when the thread has none of
- * `wanted`, the lowest of its process's. A POSIX timer's signal has its
- * timer's late intervals added to its overrun and the timer armed between
- * ticks again, and so has each timer whose expirations waited for the
- * signal's number (`ptimer_rearm`), before interrupts are on again, so that
- * no tick posts the timer's signal between its dequeue and the count of its
- * overrun, as dequeue_signal rearms the timer with interrupts still off and
- * then clears the mark that asks for it, so that a signal put back does not
- * rearm it twice (kernel/signal.c:682-699); the timer's key goes too, so
- * that such a signal takes none of its timer's later expirations. Returns
- * the signal. A SIGALRM taken from the process's runs its stopped periodic
- * real-time timer again (`proc_alarm_taken`), as Linux 6.12.115's
+ * Take a signal of `wanted`, one of which is pending, off the current thread's
+ * pending signals into `*info`, as Linux's `dequeue_signal` takes it: the
+ * lowest of the thread's own, or, when the thread has none of `wanted`, the
+ * lowest of its process's. The caller found it pending in the same region,
+ * which it began for its process (`sig_hold_take`). A POSIX timer's signal has
+ * its timer's late intervals added to its overrun and the timer armed between
+ * ticks again, and so has each timer whose expirations waited for the signal's
+ * number (`ptimer_rearm`), in the same region, so that no tick posts the
+ * timer's signal between its dequeue and the count of its overrun; then the
+ * mark that asks for it is cleared, so that a signal put back does not rearm it
+ * twice, as dequeue_signal does (kernel/signal.c:682-699), and the timer's key
+ * goes too, so that such a signal takes none of its timer's later expirations.
+ * Returns the signal. A SIGALRM taken from the process's runs its stopped
+ * periodic real-time timer again (`proc_alarm_taken`), as Linux 6.12.115's
  * `dequeue_signal` restarts it from the shared pending set
  * (kernel/signal.c:654-662). A signal taken leaves the thread's stop due
  * (`stop_due`) until a SIGCONT comes, whichever signal it is, since a tracer
@@ -7220,7 +7176,6 @@ static void sig_park(void)
  */
 static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
 {
-    uint32_t flags = sig_irq_save();
     uint64_t own = current_proc->sig_pending & wanted;
     uint64_t from = own != 0 ? own : current_proc->tg->pending & wanted;
     int signo;
@@ -7245,7 +7200,21 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
     ptimer_rearm(current_proc->tg, signo, info);
     info->timer_gen = 0;
     info->timer_key = 0;
-    sig_irq_restore(flags);
+    return signo;
+}
+
+/** Take a signal of `set` that is pending for the current thread or its
+ * process into `*info` (`sig_dequeue`): its number, or 0 when none is. */
+static int sig_take(uint64_t set, struct k_siginfo *info)
+{
+    struct sig_hold h;
+    uint64_t hit;
+    int signo;
+
+    sig_hold_take(&h, current_proc->tg);
+    hit = sig_pending_now() & set;
+    signo = hit != 0 ? sig_dequeue(hit, info) : 0;
+    sig_hold_give(&h);
     return signo;
 }
 
@@ -7310,20 +7279,36 @@ static int park_taken(void)
 }
 
 /**
- * Take SIGKILL off the current thread's pending set and its process's as
- * the thread acts on it, as Linux 6.12.115's `get_signal` takes it off the
- * thread's (kernel/signal.c:2772-2777), so that the thread's exit event
- * stops it for its tracer: `ptrace_stop` ends at a SIGKILL pending in
- * either set. Every other thread of a process whose end has begun has a
- * SIGKILL of its own (`sig_complete`, `proc_group_exit`).
+ * Take the signal the current thread acts on next at its return to user mode
+ * into `*info`: its number, or 0 when it has none, and its mark is then
+ * recomputed. A deliverable signal is one pending for the thread, or for its
+ * process while the thread is marked (`sig_takeable_now`), and not blocked. A
+ * SIGKILL comes before any other, and is taken off the thread's pending set
+ * and its process's, as Linux 6.12.115's `get_signal` takes it off the
+ * thread's (kernel/signal.c:2772-2777), so that the thread's exit event stops
+ * it for its tracer: `ptrace_stop` ends at a SIGKILL pending in either set.
+ * Every other thread of a process whose end has begun has a SIGKILL of its
+ * own (`sig_complete`, `proc_group_exit`).
  */
-static void sig_take_kill(void)
+static int sig_take_due(struct k_siginfo *info)
 {
-    uint32_t flags = sig_irq_save();
+    struct sig_hold h;
+    uint64_t due;
+    int signo = 0;
 
-    current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
-    current_proc->tg->pending &= ~KSIG_BIT(SIGKILL);
-    sig_irq_restore(flags);
+    sig_hold_take(&h, current_proc->tg);
+    due = sig_takeable_now() & ~current_proc->sig_blocked;
+    if (due & KSIG_BIT(SIGKILL)) {
+        signo = SIGKILL;
+        current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
+        current_proc->tg->pending &= ~KSIG_BIT(SIGKILL);
+    } else if (due != 0) {
+        signo = sig_dequeue(due, info);
+    } else if (current_proc->sig_woken) {
+        sig_recalc();
+    }
+    sig_hold_give(&h);
+    return signo;
 }
 
 /**
@@ -7358,12 +7343,10 @@ static void sig_act_default(int signo)
  * get_signal ends a thread of a process whose end has begun
  * (kernel/signal.c:2772-2784), since the SIGKILL of a fatal signal
  * (`sig_complete`) may share the pending set with a lower signal that has a
- * handler. Otherwise a deliverable signal, one pending for the thread, or
- * for its process while the thread is marked (`sig_takeable_now`), and not
- * blocked, is taken (`sig_dequeue`), the lowest-numbered
- * of the thread's own or, when it has none, of its process's, and is
- * ignored, gets its default action (`sig_act_default`), or gets a handler
- * frame. The handler runs with its sa_mask blocked as well, and its own
+ * handler. Otherwise a deliverable signal is taken (`sig_take_due`), the
+ * lowest-numbered of the thread's own or, when it has none, of its process's,
+ * and is ignored, gets its default action (`sig_act_default`), or gets a
+ * handler frame. The handler runs with its sa_mask blocked as well, and its own
  * signal unless SA_NODEFER; a signal still deliverable gets the next call's
  * frame, above this one, and those the handler's mask holds back are acted
  * on when its sigreturn comes back through here. SA_RESETHAND resets the action
@@ -7404,7 +7387,6 @@ void deliver_signals(isr_params_t *tf)
     }
 
     for (;;) {
-        uint64_t deliverable;
         struct k_sigaction *sa;
         struct k_siginfo info;
         uint64_t oldmask, newblock;
@@ -7416,20 +7398,15 @@ void deliver_signals(isr_params_t *tf)
             signal_recalc();
             continue;
         }
-        deliverable = sig_takeable_now() & ~current_proc->sig_blocked;
-        if (deliverable == 0) {
-            if (current_proc->sig_woken) {
-                signal_recalc();
-            }
+        signo = sig_take_due(&info);
+        if (signo == 0) {
             break;
         }
-        if (deliverable & KSIG_BIT(SIGKILL)) {
-            sig_take_kill();
+        if (signo == SIGKILL) {
             terminate_current_process(SIGKILL);
             return; /* not reached */
         }
         signal_work = 1;
-        signo = sig_dequeue(deliverable, &info);
         if (current_proc->ptrace) {
             signo = ptrace_signal_stop(signo, &info);
             if (signo == 0) {
@@ -7492,41 +7469,34 @@ int signal_return_work(const isr_params_t *tf)
  * Wait, as rt_sigtimedwait does, for a signal of `set` to be pending for the
  * current thread or its process until the tick `deadline` when `timed`, and
  * take it, its siginfo into `info`: its number, or -EINTR for another
- * signal the thread acts on, or -EAGAIN at the deadline.
+ * signal the thread acts on, or -EAGAIN at the deadline. A signal that ends
+ * the wait is looked for in `set` once more, since it may have come after the
+ * first look, as Linux 6.18.67's do_sigtimedwait takes one again after its
+ * sleep (kernel/signal.c:3828).
  */
 static int32_t sigwait_take(uint64_t set, int timed, uint64_t deadline, struct k_siginfo *info)
 {
-    uint32_t flags = sig_irq_save();
+    int32_t rc;
 
     for (;;) {
-        uint64_t hit;
-
         current_proc->wakeup_tick = timed ? (deadline != 0 ? deadline : 1u) : 0;
         current_proc->wchan = "do_sigtimedwait";
         sched_set_current_state(PROC_BLOCKED);
-        hit = sig_pending_now() & set;
-        if (hit) {
-            int signo = sig_dequeue(hit, info);
-
-            current_proc->wakeup_tick = 0;
-            current_proc->state = PROC_RUNNING;
-            sig_irq_restore(flags);
-            return signo;
+        rc = sig_take(set, info);
+        if (rc == 0 && signal_pending()) {
+            rc = sig_take(set, info);
+            rc = rc != 0 ? rc : -EINTR;
+        } else if (rc == 0 && timed && tick_count() >= deadline) {
+            rc = -EAGAIN;
         }
-        if (signal_pending() || (timed && tick_count() >= deadline)) {
-            current_proc->wakeup_tick = 0;
-            current_proc->state = PROC_RUNNING;
-            sig_irq_restore(flags);
-            return signal_pending() ? -EINTR : -EAGAIN;
+        if (rc != 0) {
+            break;
         }
-        sig_irq_restore(flags);
-        schedule();
-        flags = sig_irq_save();
-        if (current_proc->state == PROC_BLOCKED) {
-            sig_idle_wait();
-        }
-        current_proc->state = PROC_RUNNING;
+        sig_sleep();
     }
+    current_proc->state = PROC_RUNNING;
+    current_proc->wakeup_tick = 0;
+    return rc;
 }
 
 /** `sigwait_take`, with the siginfo copied to `uinfo` unless it is null, in
@@ -7651,27 +7621,12 @@ static int sigfd_ready(void *arg)
 }
 
 /** Take a signal of the mask of `sf` into `*info`: its number, or 0 when
- * none is pending. The look comes first without the big lock, which only the
- * taking needs: a POSIX timer's signal rearms its timer under `timer_lock`
- * (`sig_dequeue`), which only a holder of the big lock may take under
- * `sig_lock`. Another thread may take the signal between the two, so the
- * second look decides, in one hold with the taking. */
+ * none is pending. */
 static int sigfd_take(const struct sigfd *sf, struct k_siginfo *info)
 {
-    uint32_t flags;
-    uint64_t hit;
-    int signo;
+    uint64_t set = sigfd_pending(sf);
 
-    if (sigfd_pending(sf) == 0) {
-        return 0;
-    }
-    bkl_enter();
-    flags = sig_irq_save();
-    hit = sigfd_pending(sf);
-    signo = hit ? sig_dequeue(hit, info) : 0;
-    sig_irq_restore(flags);
-    bkl_exit();
-    return signo;
+    return set != 0 ? sig_take(set, info) : 0;
 }
 
 /**

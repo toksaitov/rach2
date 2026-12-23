@@ -192,9 +192,10 @@ struct setting {
  * Their lock covers the three lists, each timer's count, arming and
  * cancellation, and each process's list of POSIX timers, against the timers'
  * interrupts and the ticks of every processor; it is taken with interrupts
- * off, after the big lock, and before the clock's own lock, the lock of a
- * processor's tree of timers and the locks of the wait queues and the run
- * queues a firing takes.
+ * off, after the big lock and the list of processes' lock, and before the
+ * signals' lock, under which a timer's signal is posted, taken and discarded
+ * (`ptimer_hold`), the clock's own lock, the lock of a processor's tree of
+ * timers and the locks of the wait queues and the run queues a firing takes.
  */
 static struct spinlock timer_lock = SPINLOCK_INIT_NAMED("timer_lock");
 static struct ktimer *cpu_armed;
@@ -209,11 +210,13 @@ static uint64_t wait_order;
  * `timer_lock`; and whether there are any, read without it. */
 static struct ktimer *fire_head, **fire_tail = &fire_head;
 static volatile int fire_due;
-/* The processor that holds `timer_lock` while `ptimer_fire` posts a signal,
- * plus one, 0 for none: a stop or SIGCONT posted then discards other
- * signals (`ptimer_discard`) under the lock it already holds. */
-static unsigned int fire_cpu;
-/* The deleted timers whose records a discard under `fire_cpu` let go, on
+/* The processor that holds `timer_lock` over a hold of the signals' lock,
+ * plus one, 0 for none: a signal posted, taken or discarded there finds the
+ * lock held and takes it no second time (`ptimer_hold`). A processor writes
+ * its own number alone, under the lock with interrupts off, so whether the
+ * number is its own it reads without the lock (`fire_here`). */
+static volatile unsigned int fire_cpu;
+/* The deleted timers whose records a take or a discard of signals let go, on
  * their `in_group`, for the holder of `timer_lock` to free once it lets the
  * lock go (`timer_unlock`), under `timer_lock`. */
 static struct ktimer *gone_later;
@@ -1599,6 +1602,13 @@ static process_t *ptimer_thread(const struct ktimer *t)
 
 static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread);
 
+/** Whether this processor holds `timer_lock` over a hold of the signals'
+ * lock (`fire_cpu`). With interrupts off. */
+static int fire_here(void)
+{
+    return fire_cpu == arch_cpu_id() + 1u;
+}
+
 /**
  * An expiration of the POSIX timer `t`, or `fresh` of them, which the setting
  * in force (`gen`) has counted; or, with `fresh` 0, only the post of its
@@ -1619,11 +1629,9 @@ static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread);
  * counting into `set_count`. A notification that waits is posted once that
  * signal is taken (`ptimer_rearm`), oldest first (`wait_seq`). SIGEV_NONE
  * posts nothing; a signal for a thread SIGEV_THREAD_ID named that has ended
- * goes to the process.
- *
- * A signal of this number that another sender posts without the big lock,
- * between the test here and the post, keeps the notification waiting as one
- * pending before the test does.
+ * goes to the process. The look at what is pending, the count and the post
+ * are one hold of the signals' lock, as posixtimer_send_sigqueue's are of
+ * siglock, so that no other sender's signal comes between them.
  *
  * Returns whether the process ignores the signal, which posting then drops, so
  * that no delivery will start a periodic timer again and the caller does
@@ -1631,32 +1639,35 @@ static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread);
  * signal on at once; 0 for SIGEV_NONE. A timer whose signal is pending or
  * waits stands until that is delivered, as Linux's posixtimer_rearm restarts
  * it then (kernel/time/posix-timers.c:258-279, `ptimer_rearm`). The caller
- * holds `timer_lock`, and the big lock, under which a signal is posted, unless
- * `t` is SIGEV_NONE's.
+ * holds `timer_lock`, and may hold the signals' lock over it (`fire_here`).
  */
 static int ptimer_fire(struct ktimer *t, uint64_t fresh)
 {
+    uint32_t irq;
     int arm;
-
-    rcu_read_lock();
-    arm = ptimer_fire_at(t, fresh, ptimer_thread(t));
-    rcu_read_unlock();
-    return arm;
-}
-
-/** `ptimer_fire` for the thread `thread`, NULL for the process. */
-static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread)
-{
-    uint64_t pending = thread ? thread->sig_pending : t->tg->pending;
-    struct k_siginfo *held;
-    struct k_siginfo info;
 
     if (t->notify == SIGEV_NONE) {
         t->count = 0;
         t->set_count = 0;
         return 0;
     }
-    held = thread ? &thread->sig_info[t->signo] : &t->tg->info[t->signo];
+    irq = signal_state_lock();
+    rcu_read_lock();
+    arm = ptimer_fire_at(t, fresh, ptimer_thread(t));
+    rcu_read_unlock();
+    signal_state_unlock(irq);
+    return arm;
+}
+
+/** `ptimer_fire` for the thread `thread`, NULL for the process, under the
+ * signals' lock. */
+static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread)
+{
+    uint64_t pending = thread ? thread->sig_pending : t->tg->pending;
+    struct k_siginfo *held = thread ? &thread->sig_info[t->signo] : &t->tg->info[t->signo];
+    struct k_siginfo info;
+    unsigned int outer;
+
     t->set_count += fresh;
     if (fresh != 0 && (pending & KSIG_BIT(t->signo)) && held->code == SI_TIMER &&
         held->timer_key == t->key) {
@@ -1686,6 +1697,7 @@ static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread)
     info.timer_gen = t->count_gen;
     info.timer_key = t->key;
     t->count = 0;
+    outer = fire_cpu;
     fire_cpu = arch_cpu_id() + 1u;
     if (thread) {
         signal_post_thread(thread, t->signo, &info);
@@ -1694,20 +1706,18 @@ static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread)
         signal_post_info(t->tg->leader, t->signo, &info);
         pending = t->tg->pending;
     }
-    fire_cpu = 0;
+    fire_cpu = outer;
     if (!(pending & KSIG_BIT(t->signo))) {
         t->set_count = 0; /* ignored: dropped, and no delivery counts it */
         return 1;
-    }
-    if (held->code != SI_TIMER || held->timer_key != t->key) {
-        t->count = (uint64_t)info.uid + 1u; /* another sender's came first */
     }
     return 0;
 }
 
 /** `t` when its notification waits for the signal `signo`, which is no
  * longer pending where `t` posts it, and it began to wait before `first`'s,
- * or `first` has none; `first` otherwise. The caller holds `timer_lock`. */
+ * or `first` has none; `first` otherwise. The caller holds `timer_lock` and
+ * the signals' lock. */
 static struct ktimer *earlier(struct ktimer *first, struct ktimer *t, int signo)
 {
     process_t *thread;
@@ -1731,8 +1741,8 @@ static struct ktimer *earlier(struct ktimer *first, struct ktimer *t, int signo)
  * number queued (kernel/signal.c:566-582), so that no later expiration
  * overtakes one: each post sets the signal pending again where it goes, and
  * those that wait there go on waiting. A live timer whose signal the process
- * ignores by now is started again. The caller holds the big lock and
- * `timer_lock`.
+ * ignores by now is started again. The caller holds `timer_lock` and the
+ * signals' lock.
  */
 static void post_waiting(struct tgroup *tg, int signo)
 {
@@ -1804,12 +1814,15 @@ static void gone_defer(struct ktimer *done)
 
 /**
  * Let `timer_lock` go, with the interrupt flag `irq` its taking returned,
- * and free the deleted timers' records on `gone_later`: those a discard
- * let go while a signal was posted under the lock (`ptimer_discard`), as
- * Linux's flush_sigqueue_mask frees a deleted timer's sigqueue as it takes
- * it off the queue (kernel/signal.c:444-452, 794-795), and not at some
- * later dequeue that may never come. Every operation that can post a
- * timer's signal under the lock lets it go here.
+ * and free the deleted timers' records on `gone_later`: those a take or a
+ * discard of signals let go under the lock (`ptimer_rearm`,
+ * `ptimer_discard`), as Linux's flush_sigqueue_mask frees a deleted timer's
+ * sigqueue as it takes it off the queue (kernel/signal.c:444-452, 794-795),
+ * and not at some later dequeue that may never come. Every operation that
+ * can post a timer's signal under the lock lets it go here. It may be an
+ * interrupt: the free waits only for the function of a timer deleted at an
+ * earlier hold (`hrtimer_cancel`), which needs `timer_lock` and the signals'
+ * lock, and the caller has let both go.
  */
 static void timer_unlock(uint32_t irq)
 {
@@ -1820,9 +1833,30 @@ static void timer_unlock(uint32_t irq)
     gone_free(done);
 }
 
+int ptimer_any(const struct tgroup *tg)
+{
+    return tg->timers != NULL || tg->timers_gone != NULL;
+}
+
+int ptimer_hold(void)
+{
+    if (fire_here()) {
+        return 0;
+    }
+    spin_lock(&timer_lock);
+    fire_cpu = arch_cpu_id() + 1u;
+    return 1;
+}
+
+void ptimer_release(uint32_t irq)
+{
+    fire_cpu = 0;
+    timer_unlock(irq);
+}
+
 /**
  * The signal `signo` of the process `tg`, whose siginfo is `info`, has been
- * taken off its pending signals, with interrupts off since then, so that
+ * taken off its pending signals in this hold of the signals' lock, so that
  * nothing posts the timer's signal again before its overrun is counted, as
  * dequeue_signal rearms the timer before it lets interrupts on
  * (kernel/signal.c:682-699). When it is a periodic timer's own (`key`), posted
@@ -1844,22 +1878,24 @@ static void timer_unlock(uint32_t irq)
  * processor time has its expirations counted at every tick charged, so only
  * its overrun is taken. Then the notifications that waited for the signal are
  * posted (`post_waiting`), and a deleted timer whose notification no longer
- * waits is freed. Called without `timer_lock`, and with the big lock: the
- * caller holds the signals' lock, under which `timer_lock` is taken here, and
- * a timer's post takes that lock under `timer_lock` (`ptimer_fire`), so only
- * the big lock keeps the two apart.
+ * waits is freed as the lock goes (`timer_unlock`). Without `timer_lock`
+ * there is nothing to do: the process had no timer as the hold of the
+ * signals' lock began, and one made since has posted nothing (`ptimer_any`).
+ * Linux takes the timer's lock before siglock too, and so lets siglock go
+ * here and takes it again under the timer's (posixtimer_deliver_signal,
+ * kernel/time/posix-timers.c:345-363 of 6.18.67). A timer of processor time
+ * goes on counting here while its signal is pending, and an expiration
+ * between the two holds would post a second signal, so the timers' lock is
+ * taken first and held throughout.
  */
 void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
 {
-    uint32_t irq;
     struct ktimer *t;
     int64_t clock = 0;
 
-    bkl_assert_held();
-    if (!tg->timers && !tg->timers_gone) {
+    if (!fire_here() || !ptimer_any(tg)) {
         return;
     }
-    irq = spin_lock_irqsave(&timer_lock);
     for (t = tg->timers; t; t = t->in_group) {
         int periodic = t->ins != 0;
 
@@ -1887,7 +1923,6 @@ void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
     }
     post_waiting(tg, signo);
     gone_defer(gone_reap(tg));
-    timer_unlock(irq);
 }
 
 /**
@@ -1900,24 +1935,16 @@ void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
  * flush_sigqueue_mask takes every sigqueue of those numbers off the queues and
  * frees a deleted timer's (kernel/signal.c:444-452, 782-798, 915-931,
  * 4249-4255). A timer that stood for such a signal is started again
- * (`ptimer_restart`). With interrupts off; `timer_lock` is taken here unless
- * this processor holds it to post a signal (`fire_cpu`), whose job control
- * discards the others, when the records are freed as the poster lets the lock
- * go (`gone_defer`, `timer_unlock`). Called with the big lock, as
- * `ptimer_rearm` is.
+ * (`ptimer_restart`), and the records are freed as `timer_lock` goes
+ * (`gone_defer`, `timer_unlock`). Without `timer_lock` there is nothing to
+ * do, as in `ptimer_rearm`.
  */
 void ptimer_discard(struct tgroup *tg, uint64_t bits)
 {
-    int held = fire_cpu == arch_cpu_id() + 1u;
     struct ktimer *t;
-    uint32_t irq = 0;
 
-    bkl_assert_held();
-    if (!tg->timers && !tg->timers_gone) {
+    if (!fire_here() || !ptimer_any(tg)) {
         return;
-    }
-    if (!held) {
-        irq = spin_lock_irqsave(&timer_lock);
     }
     for (t = tg->timers; t; t = t->in_group) {
         if (t->notify != SIGEV_NONE && (bits & KSIG_BIT(t->signo))) {
@@ -1933,9 +1960,6 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits)
         }
     }
     gone_defer(gone_reap(tg));
-    if (!held) {
-        timer_unlock(irq);
-    }
 }
 
 /**

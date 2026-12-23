@@ -1919,11 +1919,6 @@ void proc_thread_gone(process_t *p);
  */
 void pgrp_orphan_signal(const process_t *member, const process_t *parent, const process_t *ignored);
 
-/** Whether `pgrp_orphan_signal` of `member` and `parent` may have signals to
- * send, for which its caller needs the big lock. The caller holds the list
- * lock. */
-int pgrp_may_orphan(const process_t *member, const process_t *parent);
-
 /**
  * Give every child of the process `dead_pid` to the nearest ancestor of that
  * process that is a child subreaper (prctl's PR_SET_CHILD_SUBREAPER) and has
@@ -2143,14 +2138,14 @@ int signal_kill_pending(void);
  * threads. The signal is delivered at a return to user mode
  * (`deliver_signals`).
  *
- * The caller holds the big lock, and may be an interrupt handler; or it
- * keeps `target` by a reference (`get_process_ref`), by the list lock or by a
- * read section of RCU, as Linux's send_signal_locked runs under the target's
- * siglock alone. The post takes the signal state's lock, and the big lock
- * before it for a stop signal, SIGCONT or a SIGKILL to an init, whose job
- * control reaches what the big lock covers: a caller without the big lock
- * posts those with no spinlock held, in process context. A parent's SIGCHLD
- * and a tracer's notice of a stop are posted the same way.
+ * The caller keeps `target` by a reference (`get_process_ref`), by the list
+ * lock or by a read section of RCU, as Linux's send_signal_locked runs under
+ * the target's siglock alone, and may be an interrupt handler. The post takes
+ * the signal state's lock, and timerfd's `timer_lock` before it for a stop
+ * signal or SIGCONT, which discard signals a POSIX timer may have posted. So
+ * the caller may hold the list lock, and holds no lock that comes after
+ * `timer_lock`; one that has the signal state locked (`signal_state_lock`)
+ * posts neither of the two kinds there.
  */
 void signal_post_info(process_t *target, int signo, const struct k_siginfo *info);
 
@@ -2159,11 +2154,10 @@ void signal_post_info(process_t *target, int signo, const struct k_siginfo *info
  * forked by its threads. Used for kill's process-group and all-process
  * sends and the terminal's process-group sends, as Linux 6.12.115's
  * __send_signal_locked queues a PIDTYPE_PGID send on the multiprocess
- * list (kernel/signal.c:1170-1181). The caller holds the big lock; an
- * interrupt handler may call it. */
+ * list (kernel/signal.c:1170-1181). */
 void signal_post_multi(process_t *target, int signo, const struct k_siginfo *info);
 
-/** Select one target per process while walking proc_list under the big
+/** Select one target per process while walking proc_list under the list
  * lock: NULL for an unused record or a nonleader; otherwise the leader,
  * zombie or not, whose credentials a send's permission check reads and
  * whose mask decides whether an ignored signal is kept; signal_post_multi
@@ -2253,9 +2247,10 @@ int proc_child_signal(process_t *child, const process_t *parent);
  * is neither blocked nor ignored: one that is caught, or whose default
  * action terminates or stops the process; or a stop its tracer asked for
  * with PTRACE_INTERRUPT. Blocking system call loops call it so that the
- * signal or stop is acted on. Called on the thread's stack with the big lock
- * held; a wait without it looks at `sig_woken`, and takes the lock to judge
- * a flag that is set. Defined in syscall_proc.c.
+ * signal or stop is acted on. It discards the ignored signals it finds, so it
+ * takes timerfd's `timer_lock` and the signal state's lock: the caller has no
+ * region of `signal_state_lock` open and holds no lock that comes after
+ * `timer_lock`. Defined in syscall_proc.c.
  */
 int signal_pending(void);
 
@@ -2269,10 +2264,11 @@ void signal_recalc(void);
 
 /** Open a region of the signal state's lock, `sig_lock`, with interrupts
  * off, for a reader or writer of the signal sets, masks, dispositions or
- * stops outside syscall_proc.c, with or without the big lock. Regions nest
- * on one processor, and the lock is taken at the outermost. Returns the
- * flags for `signal_state_unlock`. The caller holds no lock that comes after
- * `sig_lock` (the lock order in proc/Readme.md). */
+ * stops outside syscall_proc.c. Regions nest on one processor, and the lock
+ * is taken at the outermost. Returns the flags for `signal_state_unlock`.
+ * The caller holds no lock that comes after `sig_lock` (the lock order in
+ * proc/Readme.md), and neither asks `signal_pending` nor posts a stop signal
+ * or SIGCONT before it closes the region. */
 uint32_t signal_state_lock(void);
 
 /** Release the signal state and restore interrupts to `flags`. */
