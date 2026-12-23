@@ -237,10 +237,13 @@ struct ext2_node {
      * the inode's last close (`ext2_name_held`, `node_closed`). */
     uint32_t names;
     int name_made;
-    /* Keeps `names`, `name_made`, `state`, `load_error` and `ending`, and the
-     * step in which `refs` reaches 0 or leaves it, as Linux's `i_lock` keeps
-     * `i_state` and the last count. Taken under `em->table_lock` and under
-     * the name cache's lock. */
+    /* Those of `refs` with which overlays keep the inode while they keep
+     * their names of it (`ext2_kept`). */
+    uint32_t kept;
+    /* Keeps `names`, `kept`, `name_made`, `state`, `load_error` and `ending`,
+     * and the step in which `refs` reaches 0 or leaves it, as Linux's
+     * `i_lock` keeps `i_state` and the last count. Taken under
+     * `em->table_lock`, the name cache's lock and an overlay's. */
     struct spinlock state_lock;
     uint32_t ino;
     uint32_t mode;

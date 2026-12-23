@@ -401,14 +401,14 @@ static void node_drop(struct ext2_mount *em, struct ext2_node *n)
     wq_wake_all(&em->node_wq);
 }
 
-static void node_unref(struct ext2_mount *em, struct ext2_node *n);
+static void node_unref(struct ext2_mount *em, struct ext2_node *n, int failed);
 
 /** Drop a hold on `n` that no other holder's unlinked inode depends on, and
  * end the node with the last (`node_unref`): a load that failed, a new
  * inode's, or a hold an operation on names took. */
 void ext2_node_unhold(struct ext2_mount *em, struct ext2_node *n)
 {
-    node_unref(em, n);
+    node_unref(em, n, 0);
 }
 
 /** End the N_LOADING of node `n`, held by the caller: N_LIVE for an `rc` of
@@ -1848,7 +1848,7 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
     if (rc != 0) {
         klog(KLOG_WARN, "ext2", "inode %d: not stored at its last close", (int)n->ino);
     }
-    node_unref(em, n);
+    node_unref(em, n, rc != 0);
 }
 
 /**
@@ -1893,7 +1893,8 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /* What the caller that dropped the last hold of a node does with it
- * (`node_last`), or the last but the name cache's (`node_closed`). */
+ * (`node_last`), or the last but those that only keep its name
+ * (`node_closed`). */
 enum node_end {
     END_DROP,  /* drop it at once: its inode is as the cache has it */
     END_FREE,  /* free or store its inode, then drop it (`node_free`) */
@@ -1941,17 +1942,20 @@ static enum node_end node_leave(struct ext2_mount *em, struct ext2_node *n)
 
 /**
  * Whether the put that finds the count of `n` at `seen` is its last close:
- * only entries of the name cache hold the live, linked node beside it, one of
- * them put there by the call that made or moved the name (`ext2_name_held`).
- * What the last put of a node with no entry does is then done now, so that a
- * name's stay in the cache does not put off what the device is given: a change
- * no store has put in the block cache is stored (`node_last`), and the node's
- * list of shared blocks counts as lost (`node_drop`). The caller has
- * `n->state_lock`.
+ * only entries of the name cache and overlays that keep a name of it
+ * (`n->kept`) hold the live, linked node beside it, and of such entries, if
+ * there are any, one was put there by a call that made or moved the name
+ * (`n->name_made`). What the last put of a node that nothing keeps does is
+ * then done now, so that a name's stay in memory does not put off what the
+ * device is given: a change no store has put in the block cache is stored
+ * (`node_last`), and the node's list of shared blocks counts as lost
+ * (`node_drop`). The caller has `n->state_lock`.
  */
 static int node_closed(const struct ext2_node *n, unsigned int seen)
 {
-    return n->name_made && n->names > 0 && seen == n->names + 1 && n->state == N_LIVE &&
+    unsigned int idle = n->names + n->kept;
+
+    return idle > 0 && seen == idle + 1 && (n->name_made || n->names == 0) && n->state == N_LIVE &&
            !n->unlinked;
 }
 
@@ -1988,13 +1992,15 @@ static enum node_end node_last(struct ext2_mount *em, struct ext2_node *n)
  * never between the two, as Linux's `iput` takes `i_lock` for the last count
  * and sets I_FREEING under it (fs/inode.c:1945). The hold of a last close
  * (`node_closed`) with an inode to store stays until that is done; from then
- * on the entries hold the node as any other does.
+ * on the entries hold the node as any other does. With `failed`, for the hold
+ * of a close whose store failed, no other close is acted on.
  */
-static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned int seen)
+static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned int seen,
+                           int failed)
 {
     volatile unsigned int *p = (volatile unsigned int *)&n->refs;
     uint32_t flags = spin_lock_irqsave(&n->state_lock);
-    int closed = node_closed(n, seen);
+    int closed = !failed && node_closed(n, seen);
     enum node_end end;
 
     if (seen == 0) {
@@ -2030,9 +2036,9 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
 }
 
 /** `node_unref_from` whatever the count is. */
-static void node_unref(struct ext2_mount *em, struct ext2_node *n)
+static void node_unref(struct ext2_mount *em, struct ext2_node *n, int failed)
 {
-    while (!node_unref_from(em, n, *(volatile unsigned int *)&n->refs)) {
+    while (!node_unref_from(em, n, *(volatile unsigned int *)&n->refs, failed)) {
         continue;
     }
 }
@@ -2121,8 +2127,8 @@ static void em_reap(struct ext2_mount *em)
  * write is pending. Its last put marks it N_DYING and frees it on a writable
  * mount (`node_last`, `node_free`); a crash before this leaves an orphan for
  * e2fsck. The last put of a linked inode with a change not yet stored stores
- * it the same way before the node goes, and so does the last but those of the
- * name cache when a call has put the inode's name there (`node_closed`).
+ * it the same way before the node goes, and so does the last but those that
+ * only keep the inode's name in memory (`node_closed`).
  *
  * The record of a file's shared mappings, which the big lock keeps, holds the
  * node twice while it has a writer, and lets it go at the put that leaves
@@ -2153,7 +2159,7 @@ void ext2_put(struct vfs_mount *mnt, void *node)
         if (n->unlinked && !file_locks_held() && em->wb && em->wb->count) {
             (void)ext2_writeback_drain(em);
         }
-        if (node_unref_from(em, n, seen)) {
+        if (node_unref_from(em, n, seen, 0)) {
             break;
         }
     }
@@ -2167,19 +2173,22 @@ void ext2_put(struct vfs_mount *mnt, void *node)
  * drops a count above one without `i_lock` (fs/inode.c:1964). 1 when it did;
  * 0 with nothing changed when the caller must `put`, for the last hold, for an
  * unlinked inode's, whose put drains the batch and may free blocks, or for
- * one that may be a last close (`node_closed`). The mark is read after the
- * count, so the last of several closers finds it if a call set it before.
+ * one that may be a last close (`node_closed`). The mark and the overlays'
+ * holds are read after the count, so the last of several closers finds them if
+ * a call set them before.
  */
 static int ext2_put_unless_last(struct vfs_mount *mnt, void *node)
 {
     struct ext2_node *n = node;
     volatile unsigned int *p = (volatile unsigned int *)&n->refs;
-    unsigned int old;
+    unsigned int old, kept;
 
     (void)mnt;
     do {
         old = *p;
-        if (old < 2 || n->unlinked || *(volatile int *)&n->name_made) {
+        kept = *(volatile uint32_t *)&n->kept;
+        if (old < 2 || n->unlinked || *(volatile int *)&n->name_made ||
+            (kept && old <= kept + *(volatile uint32_t *)&n->names + 1u)) {
             return 0;
         }
     } while (arch_atomic_cmpxchg(p, old, old - 1u) != old);
@@ -2203,6 +2212,18 @@ void ext2_name_held(void *node, int delta, int made)
     if (made || n->names == 0) {
         *(volatile int *)&n->name_made = made;
     }
+    spin_unlock_irqrestore(&n->state_lock, flags);
+}
+
+void ext2_kept(void *node, int delta)
+{
+    struct ext2_node *n = node;
+    uint32_t flags = spin_lock_irqsave(&n->state_lock);
+
+    if (delta > 0) {
+        ext2_node_ref(n, 1);
+    }
+    *(volatile uint32_t *)&n->kept += (uint32_t)delta;
     spin_unlock_irqrestore(&n->state_lock, flags);
 }
 
