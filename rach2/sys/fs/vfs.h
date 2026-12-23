@@ -484,8 +484,10 @@ struct vfs_ops {
      * mount whose `sb_posixacl` is set; NULL for a type that keeps none. */
     int (*check_acl)(struct vfs_mount *mnt, void *node, int want, int use_real);
 #define VFS_MAY_NOT_BLOCK 0x80 /* in `want`: -ECHILD in place of a sleep, Linux's MAY_NOT_BLOCK */
-    /* Read the mode and owner IDs of a held node for a path walk without
-     * the big lock. Fill only mode, uid and gid. NULL uses getattr. */
+    /* Read the mode, the owner IDs and the inode flags of a node, held or kept
+     * by an RCU read section, for a path walk without the big lock and for the
+     * guards of a change of a name. Fill only mode, uid, gid, flags and
+     * flags_known. NULL uses getattr. */
     void (*walk_attrs)(void *node, struct vfs_stat *st);
     /* Answer unlink of a name already found absent under the directory's
      * node lock. May check whether changes are admitted, but cannot change
