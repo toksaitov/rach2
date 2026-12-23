@@ -428,14 +428,6 @@ struct process {
      * (`reap_after_walks` in vfs.c). */
     int32_t mount_ops;
     int mounts_due;
-    /* The supplementary groups: `ngroups` gids, sorted, at `groups`, which
-     * points into the shared list `group_list`, NULL with it for none
-     * (`proc_groups_set`). Only the thread itself replaces them, under the
-     * big lock, so it reads its own without a lock, and another reads them
-     * under the big lock. */
-    uint32_t ngroups;
-    const uint32_t *groups;
-    struct group_list *group_list;
     /* Set once this process has been reported for running out of mappings, so
      * the diagnostic is said once and not once per failed call; an exec
      * clears it. */
