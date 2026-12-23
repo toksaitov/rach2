@@ -49,7 +49,7 @@ Nothing says in which order the blocks go among themselves, but for the orders b
 The change: the cache takes all of them together. It writes every block that waits for nothing, over all the blocks asked for, flushes once, and goes on with what that flush has made ready. The order holds for the reasons it holds today, since the code that decides is the same:
 
 * A block is written only by the functions that write it now. Each holds the block, asks again whether something it waits for is unwritten (`way_to`), and flushes the disk itself when something it waits for is written and not flushed (`flush_due`). The new code only chooses which block to offer them next. A wrong choice costs a flush and cannot break the order.
-* The levels are a first pass. The loops of `links_commit` and `ext2_moved_settle` stay behind it as they are. They end only when the cache says that the disk has every block up to the mark, and they write what the pass left one block at a time, as today.
+* The levels are a first pass (`bcache_sync_entries`). The loop that both callers had stays behind it, in one place (`entries_commit`). It ends only when the cache says that the disk has every block up to the mark, and it writes what the pass left one block at a time, as before.
 * The set is fixed by the mark. A block that goes dirty while the pass runs is not taken, and the number of rounds is bounded, so a busy volume cannot keep the caller.
 * An error of a write or a flush ends the pass and reaches the caller, which then makes no change, as today.
 
@@ -59,9 +59,34 @@ A rename to another directory removes the old name only after the whole path to 
 
 What must be on the disk before the removal: the file's new name, and a name for each directory above it up to the root.
 
-The change: a directory whose name is on the disk already gets no order, and neither do those above it.
+The change: on a path with more such directories than the orders have room for, which is more than three, a directory whose name is on the disk already gets no order, and neither do those above it (`path_pending`). A shorter path keeps its orders as before and is not looked at, since the look reads the cache's list of dirty blocks up to the first directory block.
 
 * A name is on the disk when the oldest directory block that the disk lacks went dirty after the name was written (`bcache_entry_pending`). This is the test by which `newdirs_sweep` drops the same records today.
-* A name on the disk stays there. Only a removal takes it away, and that is an operation with an order of its own: a directory that is renamed keeps its old name on the disk until the new one is there, and one that is removed is empty.
+* A name on the disk stays there. Only a removal takes it away, and that is an operation with an order of its own: a directory that is renamed keeps its old name on the disk until the new one is there, and one that is removed is empty, on the disk too (section 4).
 * The path above such a directory needs no look. A directory is made in one whose path was ordered before it, so a path to the root was on the disk before the name was. If a directory above has been renamed since, its old name stays on the disk until the new one is there. The sweep drops records on the same ground, and `path_commit` already ends at the first directory without a record.
 * The answer can only be late, never early: a block may reach the disk just after the look, and then the rename keeps an order it did not need, as today.
+
+## 4. A fault found on the way: the name of a directory that a move emptied
+
+The power cuts of this work found a loss of data that is older than it. A move of a file to another directory leaves the removal of the old name in the cache, behind the new name (2a42f0d43). `rmdir` of the directory the file came from, and a rename of a directory over it, wrote the removal of that directory's own name at once and waited for neither. A loss of power between the two left the file with no name that leads to it, also when it had been synced before the move.
+
+What must be on the disk before the removal of the directory's name: the directory without the names of the moved files, and so, by the order the move gave it, the new name of each.
+
+The repair (5a228c87f) orders the removal after the directory's own blocks when one of them is dirty and the mount still has a move that is not settled (`emptied_order`). A clean block was written after the names it waited for. The repair uses nothing of the three steps and can be taken alone.
+
+## 5. A second fault with the same cause: two entries of one name
+
+A file is renamed away and its old name goes to another file at once: an editor's save that keeps a backup, or a log's rotation. When the new entry lands in another block of the directory than the old one, the removal of the old entry still waits in the cache (2a42f0d43), and an `fsync` of the new file wrote the new entry alone. After a loss of power the directory had two entries of the name. A lookup takes the first, which led to the old file, so a save that had been synced was hidden. `e2fsck` looks for such a pair in one block at a time and finds none in two.
+
+What must be on the disk before the new entry: the block of the old one, without it.
+
+The repair (57bd484f2) orders the new entry after that block when the removal still waits there. No call writes or flushes for it by itself; the `fsync` that writes the new entry writes the removal first, with a flush between. The case `backups` of `ext2cut` cuts the power at each write of such saves, and every case now refuses two entries of one name in a directory.
+
+| `backups`, seed 6315 | Cuts | Two entries of one name |
+| --- | ---: | ---: |
+| The released kernel (7c9b91bc9), x86-64 and i686 | 922 | 23 |
+| With the repair of section 4 alone, x86-64 | 922 | 23 |
+| With both repairs on 7c9b91bc9 (a581d2fa8), x86-64 and i686 | 958 | 0 |
+| With 2a42f0d43 taken back (1c74d2048), x86-64 and i686 | 1,720 | 0 |
+
+Neither fault is in the kernel before 2a42f0d43: the host test's rows of both pass on its parent.
