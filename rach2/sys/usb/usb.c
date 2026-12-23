@@ -944,15 +944,17 @@ static void usb_interrupts_start(void)
     }
 }
 
-/* The tick count at the timer's last look at the controllers, which
- * `usb_poll` alone reads and writes. */
-static uint32_t look_at;
+/* The number of the last tenth of a second, IDLE_LOOK_TICKS of the tick count,
+ * in which the timer looked at the controllers. `usb_poll` alone writes it. */
+static volatile uint32_t look_turn;
 
 /**
  * While the stack rests, a look at each controller, which reads its event
  * ring in memory and four times a second its root ports (`xhci_look`), finds
  * what a lost interrupt left; anything else is the thread's, which polls for
- * itself while something moves.
+ * itself while something moves. The looks fall on the tick counts that
+ * IDLE_LOOK_TICKS divides, as `bkl_timer_look`'s do, so that an idle processor
+ * wakes once for the looks at all its devices.
  */
 void usb_poll(void)
 {
@@ -966,10 +968,10 @@ void usb_poll(void)
         usb_ask(0, 0);
         return;
     }
-    if (now - look_at < IDLE_LOOK_TICKS) {
+    if (now / IDLE_LOOK_TICKS == look_turn) {
         return;
     }
-    look_at = now;
+    look_turn = now / IDLE_LOOK_TICKS;
     passed = usb_passed(&bus_clock);
     for (n = 0; n < xhci_controllers(); n++) {
         found |= xhci_look(xhci_controller(n), passed);
@@ -1004,18 +1006,29 @@ void usb_stop(void)
 }
 
 /**
- * The ticks until the timer's next look: IDLE_LOOK_TICKS while the USB thread
- * serves the stack, and one where no thread runs, so that the kernel's shell
- * wakes to serve it. A keyboard's LEDs that differ from those shown, which no
- * interrupt announces, ask for a look at once.
+ * The ticks until the timer's next look, and one where no thread runs, so that
+ * the kernel's shell wakes to serve the stack. The time counts from the last
+ * look and not from this question, which each idle entry asks: a processor that
+ * wakes more often than it looks would otherwise put the look off for ever.
+ * While the thread polls or has work, which it does without the timer, the
+ * answer is IDLE_LOOK_TICKS. A keyboard's LEDs that differ from those shown,
+ * which no interrupt announces, ask for a look at once.
  */
 uint32_t usb_idle_ticks(void)
 {
+    uint32_t now = (uint32_t)tick_count();
+
     if (!usb_up) {
         return TICK_HZ;
     }
-    if (!usb_threaded) {
+    if (!usb_threaded || !sched_is_enabled()) {
         return 1;
     }
-    return usb_quiet && !usb_work && (input_leds() & 7u) != rest_leds ? 1 : IDLE_LOOK_TICKS;
+    if (!usb_quiet || usb_work) {
+        return IDLE_LOOK_TICKS;
+    }
+    if ((input_leds() & 7u) != rest_leds || now / IDLE_LOOK_TICKS != look_turn) {
+        return 1;
+    }
+    return IDLE_LOOK_TICKS - now % IDLE_LOOK_TICKS;
 }
