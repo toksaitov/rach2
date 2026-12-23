@@ -13,6 +13,7 @@
 
 #include "ns.h"
 #include "pidfd.h"
+#include "smp.h"
 #include "cgroup/cgroup.h"
 #include "tgroup.h"
 #include "../fs/fd.h"
@@ -259,6 +260,15 @@ static struct nsset *proc_nsset(const process_t *p)
 struct mntns *proc_mntns(const process_t *p)
 {
     return proc_nsset(p)->mnt;
+}
+
+int proc_in_mntns(const process_t *p, const struct mntns *ns)
+{
+    uint32_t flags = task_lock(p);
+    int in = !p->ns_left && proc_mntns(p) == ns;
+
+    task_unlock(p, flags);
+    return in;
 }
 
 struct netns *proc_netns(const process_t *p)
@@ -1190,6 +1200,7 @@ void ns_reaper_gone(const process_t *p)
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
+    bkl_enter();                   /* for a SIGKILL to the init of a namespace below */
     flags = tasklist_write_lock(); /* as Linux's zap_pid_ns_processes */
     ns->reaper = 0;
     ns->adding = 0;
@@ -1200,6 +1211,7 @@ void ns_reaper_gone(const process_t *p)
         }
     }
     tasklist_write_unlock(flags);
+    bkl_exit();
 }
 
 /* ---- making namespaces ---- */
@@ -1338,18 +1350,21 @@ static void cred_userns_set(struct cred *c, struct userns *ns)
     c->securebits = 0;
 }
 
-/** Drop a reference to the set `s`, and with the last its namespaces. */
+/** Drop a reference to the set `s`, and with the last its namespaces, whose
+ * ends need the big lock. */
 static void nsset_put(struct nsset *s)
 {
     if (!s || s == &init_nsset || !ref_put(&s->refs)) {
         return;
     }
+    bkl_enter();
     ns_put(&s->mnt->c);
     ns_put(&s->net->c);
     ns_put(&s->uts->c);
     ns_put(&s->ipc->c);
     ns_put(&s->pid_children->c);
     ns_put(&s->cgroup->c);
+    bkl_exit();
     kfree(s);
 }
 
@@ -2161,7 +2176,7 @@ static int32_t setns_user(struct userns *ns)
     process_t *self = current_proc;
     struct cred *cred;
 
-    if (ns == proc_userns(self) || self->tg->live > 1 || self->fs->refs > 1) {
+    if (ns == proc_userns(self) || self->tg->live > 1 || fs_users(self->fs) > 1) {
         return -EINVAL;
     }
     if (!ns_privileged(self, ns)) {
@@ -2196,7 +2211,7 @@ static int32_t setns_check(const process_t *self, const struct ns_common *c)
             return -EINVAL;
         }
     }
-    if (c->kind == NS_MNT && self->fs->refs > 1) {
+    if (c->kind == NS_MNT && fs_users(self->fs) > 1) {
         return -EINVAL;
     }
     return 0;

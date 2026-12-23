@@ -214,6 +214,11 @@ int32_t fb_take(fd_entry_t *e)
     return 0;
 }
 
+int fb_taken(void)
+{
+    return fb_top != NULL;
+}
+
 /** Remove an ending thread group, even when a descendant has the screen.
  * The descriptions keep the detached record alive until their last close. */
 void fb_release_if_owner(uint32_t pid)

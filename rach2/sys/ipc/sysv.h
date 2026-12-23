@@ -72,7 +72,8 @@ const void *sysv_sem_undo_list(const struct tgroup *tg);
  * ending, as Linux does at exit: each value moves by its adjustment, kept
  * within 0 and SEMVMX, and the set's waiters are woken. Called by that
  * thread, in whose IPC namespace the sets are found; the adjustments of a
- * set that is gone are dropped.
+ * set that is gone are dropped. Takes the big lock for a process that has
+ * any.
  */
 void sysv_exit(struct tgroup *tg);
 

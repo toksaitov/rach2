@@ -16,6 +16,7 @@
 
 #include "../lib/kint.h"
 
+struct fs_struct;
 struct process;
 struct vfs_mount;
 struct vfs_ref;
@@ -106,8 +107,12 @@ int path_buf_start(const char *path, struct vfs_ref *start, const char **rest);
 /** Give back a page `path_buf_get` returned; NULL is ignored. */
 void path_buf_put(char *buf);
 
-/** The working directory's absolute, canonical path, for a caller that
- * holds the big lock, under which it changes. */
+/** The working directory's absolute, canonical path in `fs`, for a caller
+ * that holds the big lock, under which it changes, and shares `fs` or holds
+ * it (`proc_fs_hold`). */
+const char *fs_cwd(const struct fs_struct *fs);
+
+/** `fs_cwd` of the calling thread, or of one that a fork builds. */
 const char *proc_cwd(const struct process *p);
 
 /** Copy the working directory's path into `out`, a path page, under the
@@ -149,12 +154,16 @@ int proc_cwd_of(const struct process *p, char *buf, int cap);
 int proc_umask_of(const struct process *p);
 
 /**
- * Make `path` the working directory's path: 0, `-ENAMETOOLONG` past
+ * Make `path` the working directory's path in `fs`, which the caller shares
+ * or holds (`proc_fs_hold`): 0, `-ENAMETOOLONG` past
  * `VFS_PATH_MAX`, or `-ENOMEM`, when the old path is kept. `path` may be the
  * current one. A caller that changes the directory too brackets both with
  * the walk sequence and the record's count (`vfs_dirs_change`), so that a
  * walk without the big lock never takes the new path with the old directory.
  */
+int fs_cwd_set(struct fs_struct *fs, const char *path);
+
+/** `fs_cwd_set` of the calling thread, or of one that a fork builds. */
 int proc_cwd_set(struct process *p, const char *path);
 
 /** Give `to` the working directory path of `from`, for fork: 0 or

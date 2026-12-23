@@ -11774,18 +11774,28 @@ int vfs_unmount_record(struct vfs_mount *m)
 /**
  * Let go of a working directory's or a root's hold on `node` of `mnt`: the
  * put, which may sleep, and then the mount's count, which keeps the mount
- * until the put is done. A NULL `mnt` holds nothing.
+ * until the put is done. A NULL `mnt` holds nothing. The end of a process
+ * comes here without the big lock, which the put of a type that does not set
+ * `reads_unlocked` needs, since it counts its nodes' holds under it.
  */
 static void hold_release(struct vfs_mount *mnt, void *node)
 {
     struct vfs_ref r;
+    int big;
 
     if (!mnt) {
         return;
     }
     r.mnt = mnt;
     r.node = node;
+    big = mnt->type->ops->put && !vfs_mount_base(mnt)->type->reads_unlocked && !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
     vfs_ref_put(&r);
+    if (big) {
+        bkl_exit();
+    }
     mount_put_reap(mnt);
 }
 
@@ -11811,10 +11821,10 @@ void vfs_dirs_change(struct fs_struct *fs, int begin)
  * EBUSY for a directory that is a working directory. The store is a change
  * of the walk sequence and of the record's count, as the root's is.
  */
-void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
+void vfs_fs_cwd_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node)
 {
-    struct vfs_mount *was = p->fs->cwd_mnt;
-    void *was_node = p->fs->cwd_node;
+    struct vfs_mount *was = fs->cwd_mnt;
+    void *was_node = fs->cwd_node;
     uint32_t flags;
 
     if (mnt) {
@@ -11824,14 +11834,19 @@ void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
         vfs_mount_get(mnt);
     }
     vfs_seq_begin_as(WALK_COUNTED);
-    vfs_dirs_change(p->fs, 1);
-    flags = spin_lock_irqsave(&p->fs->lock);
-    p->fs->cwd_mnt = mnt;
-    p->fs->cwd_node = mnt ? node : 0;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
-    vfs_dirs_change(p->fs, 0);
+    vfs_dirs_change(fs, 1);
+    flags = spin_lock_irqsave(&fs->lock);
+    fs->cwd_mnt = mnt;
+    fs->cwd_node = mnt ? node : 0;
+    spin_unlock_irqrestore(&fs->lock, flags);
+    vfs_dirs_change(fs, 0);
     vfs_seq_end_as(WALK_COUNTED);
     hold_release(was, was_node);
+}
+
+void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
+{
+    vfs_fs_cwd_set(p->fs, mnt, node);
 }
 
 /**
@@ -11843,10 +11858,10 @@ void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
  * began before it goes again, but none without the big lock of a process
  * with other directories.
  */
-void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
+void vfs_fs_root_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node)
 {
-    struct vfs_mount *was = p->fs->root_mnt;
-    void *was_node = p->fs->root_node;
+    struct vfs_mount *was = fs->root_mnt;
+    void *was_node = fs->root_node;
     uint32_t flags;
 
     if (mnt && mnt == mounts[0] && node == mnt->root) {
@@ -11859,14 +11874,19 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
         vfs_mount_get(mnt);
     }
     vfs_seq_begin_as(WALK_COUNTED);
-    vfs_dirs_change(p->fs, 1);
-    flags = spin_lock_irqsave(&p->fs->lock);
-    p->fs->root_mnt = mnt;
-    p->fs->root_node = mnt ? node : 0;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
-    vfs_dirs_change(p->fs, 0);
+    vfs_dirs_change(fs, 1);
+    flags = spin_lock_irqsave(&fs->lock);
+    fs->root_mnt = mnt;
+    fs->root_node = mnt ? node : 0;
+    spin_unlock_irqrestore(&fs->lock, flags);
+    vfs_dirs_change(fs, 0);
     vfs_seq_end_as(WALK_COUNTED);
     hold_release(was, was_node);
+}
+
+void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
+{
+    vfs_fs_root_set(p->fs, mnt, node);
 }
 
 void vfs_root_copy(struct process *child, const struct process *parent)

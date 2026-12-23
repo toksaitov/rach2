@@ -1913,7 +1913,7 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits)
  * (`ptimer_fire_cancel`), as Linux 6.12.115's __exit_signal flushes the
  * thread's queue, the timers' sigqueues on it among them (kernel/exit.c:207,
  * kernel/signal.c:455-465). A deleted timer's record whose notification goes
- * is freed. Called by the thread, with the big lock held; publishes its zombie
+ * is freed. Called by the thread, without `sig_lock`; publishes its zombie
  * state under `timer_lock` after the discard, so that no expiration is left
  * for the ending thread between the two. The timer that stood for such a
  * signal is started again (`ptimer_restart`), and later expirations go to the
@@ -2161,7 +2161,7 @@ long sys_timer_getoverrun(struct isr_params *params)
  * the big lock (`ptimer_fire_later`) is signalled first, as Linux signalled it
  * at the expiry; without it, at an exec, whose signals of the timers go, and
  * when the last thread has ended, it is dropped. The caller holds the big
- * lock.
+ * lock, or is the last thread of the process and keeps nothing.
  */
 static void ptimer_free(struct ktimer **link, int keep)
 {
