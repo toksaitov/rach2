@@ -20,6 +20,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh run.sh install` | has Steam's updater install its last update again from the packages it keeps |
 | `sh run.sh copies` | starts Steam with and without its container's old copy, in turn |
 | `sh run.sh memory` | starts Steam with its container's runtime on the disk and in memory, in turn |
+| `sh run.sh profiles` | starts Firefox and Chromium with their profile and cache on the disk and in memory, in turn, since Linux's start has them in memory |
 | `sh ahead.sh free`, `sh ahead.sh short` | compares the starts with and without the reading ahead of `nix/read-ahead`, whose files are in `ahead/`, with memory free and with 3 GiB of it free |
 | `python3 login.py click chromium`, `beside`, `memory` | logs the account in with the service `rach2-read-ahead` and without it, and starts a program right after the login, while the service reads, or before it with little memory free |
 | `python3 login.py trace chromium READER`, `pair chromium READER` | runs a build of the reader by hand after a login, alone and beside the program, or beside it and with no reader by turns |

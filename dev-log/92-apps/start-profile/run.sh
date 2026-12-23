@@ -7,6 +7,7 @@
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
+#        run.sh profiles [PROGRAM...]
 #        run.sh same [PROGRAM...]
 #        run.sh arm [KERNEL]
 #        run.sh disarm
@@ -35,6 +36,11 @@
 # `memory` starts it three times as it is and three times with the container's
 # runtime, the old copy in it, on a tmpfs bound over it, in turn; it says what
 # the tmpfs holds, and unmounts it after each start and when it is stopped.
+# `profiles` starts Firefox and Chromium, or the one named, once without a
+# count and then four times as they are and four times with the account's
+# profile and cache of it on a tmpfs bound over them, in turn, since what a
+# start writes and syncs goes to the disk on Rach2 and to a tmpfs on the Linux
+# of linux.sh.
 # `same` starts Firefox and Chromium, or the one named, once without a count
 # and then four times, each time from the same copy of the account's profile
 # and cache of it, so that a profile's use between two kernels does not count.
@@ -87,7 +93,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | unwatched | counters | stacks | install | copies | memory | same | without-* | ahead-*) ;;
+first | cold | warm | counting | unwatched | counters | stacks | install | copies | memory | profiles | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -158,7 +164,31 @@ alone || { echo "start: somebody is signed in" >&2; exit 1; }
 systemctl is-system-running --wait > /dev/null
 # On Linux the counters' device is a module.
 [ "$mode" != counters ] || [ -e /dev/cpu/0/msr ] || modprobe msr || exit 1
-trap 'sh desk.sh down; [ ! -e $lock ] || echo 0 > $lock' EXIT
+# let_go: unmount what a start had in memory, the paths `bound`, the tmpfs's
+# last, once the program's processes have ended.
+bound=
+let_go()
+{
+    for at in $bound; do
+        tries=0
+        while mountpoint -q "$at" && ! umount "$at" 2> /dev/null; do
+            tries=$((tries + 1))
+            [ $tries -lt 60 ] || { echo "start: $at stays mounted" >&2; return 1; }
+            sleep 0.5
+        done
+    done
+    [ -z "$bound" ] || [ ! -d "$at" ] || rmdir "$at"
+}
+
+# in_memory SIZE: mount a tmpfs of SIZE at $store.
+in_memory()
+{
+    mkdir -p "$store"
+    mount -t tmpfs -o "size=$1,mode=0700" tmpfs "$store" || return 1
+    chown startbench:users "$store"
+}
+
+trap 'sh desk.sh down; let_go; [ ! -e $lock ] || echo 0 > $lock' EXIT
 trap 'exit 130' INT TERM HUP
 sh desk.sh up || exit 1
 [ ! -e $lock ] || echo 1 > $lock
@@ -183,29 +213,13 @@ fi
 if [ "$mode" = memory ]; then
     runtime=/home/startbench/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt
     store=/home/startbench/.cache/start-memory
-
-    # let_go: unmount the runtime in memory once Steam's processes have ended.
-    let_go()
-    {
-        for at in "$runtime" "$store"; do
-            tries=0
-            while mountpoint -q "$at" && ! umount "$at" 2> /dev/null; do
-                tries=$((tries + 1))
-                [ $tries -lt 60 ] || { echo "start: $at stays mounted" >&2; return 1; }
-                sleep 0.5
-            done
-        done
-        [ ! -d "$store" ] || rmdir "$store"
-    }
-    trap 'sh desk.sh down; let_go; [ ! -e $lock ] || echo 0 > $lock' EXIT
+    bound="$runtime $store"
     one steam-again steam
     for i in 1 2 3; do
         for way in disk memory; do
             alone || exit 1
             if [ $way = memory ]; then
-                mkdir -p "$store"
-                mount -t tmpfs -o size=2G,mode=0700 tmpfs "$store" || exit 1
-                chown startbench:users "$store"
+                in_memory 2G || exit 1
                 mkdir "$store/runtime"
                 cp -a "$runtime/." "$store/runtime/" || exit 1
                 mount --bind "$store/runtime" "$runtime" || exit 1
@@ -217,6 +231,42 @@ if [ "$mode" = memory ]; then
                 df -k "$store" | awk 'NR == 2 { printf "start: the tmpfs holds %d MiB\n", $3 / 1024 }'
                 let_go || exit 1
             fi
+        done
+    done
+    exit
+fi
+
+# name_of PROGRAM: the directory of its profile and of its cache, in `name`.
+name_of()
+{
+    case $1 in
+    firefox) name=mozilla ;;
+    chromium) name=chromium ;;
+    *) echo "start: the profile of $1 has no name here" >&2; return 1 ;;
+    esac
+}
+if [ "$mode" = profiles ]; then
+    home=/home/startbench store=/home/startbench/.start-memory
+    for program in ${*:-firefox chromium}; do
+        name_of "$program" || exit 2
+        bound="$home/.config/$name $home/.cache/$name $store"
+        one "$program-again" "$program"
+        for i in 1 2 3 4; do
+            for way in disk memory; do
+                alone || { echo "start: somebody signed in" >&2; exit 1; }
+                if [ $way = memory ]; then
+                    in_memory 2G || exit 1
+                    for at in .config .cache; do
+                        mkdir "$store/$at"
+                        cp -a "$home/$at/$name" "$store/$at/" || exit 1
+                        mount --bind "$store/$at/$name" "$home/$at/$name" || exit 1
+                    done
+                fi
+                sync
+                sleep 2
+                one "$program-$way$i" "$program"
+                [ $way = disk ] || let_go || exit 1
+            done
         done
     done
     exit
@@ -235,11 +285,7 @@ if [ "$mode" = same ]; then
         sleep 2
     }
     for program in ${*:-firefox chromium}; do
-        case $program in
-        firefox) name=mozilla ;;
-        chromium) name=chromium ;;
-        *) echo "start: no profile of $program is kept" >&2; exit 2 ;;
-        esac
+        name_of "$program" || exit 2
         if [ ! -e "profiles/$name.whole" ]; then
             for at in .config .cache; do
                 rm -rf "profiles/$at/$name"
