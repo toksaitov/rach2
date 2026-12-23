@@ -67,6 +67,11 @@ All are repaired in the ninth system, but for the last three.
 
 Twenty-five races of a start and an end, once each on x86-64, i686 and the kernel with the lock checker, with waits in the windows: waiting threads, tracers, descriptors of processes, timers of threads and of processor time, robust and priority-inheriting futexes, orphans, control groups, set-user-ID programs, and threads that store, map and read while another forks. No fault and no report on 2738db8e0. Not checked: the suites, a desktop, and `later/fork` on the LENOVO.
 
+Two programs from the reading of `later/end` force what a run rarely meets. Each runs as process 1 of a guest whose kernel has the sleeps of its script, which changes a throwaway checkout by its text and still fits the twelfth system:
+
+* [`ends.c`](processes/ends.c) with `ends-hold.py`: four races with the end of a process, twenty times each. It needs `abi.h` of `rach2/sys/io/uring` beside it.
+* [`seen.c`](processes/seen.c) with `seen-hold.py`: the numbers of processes in a namespace while the kernel's index of processes grows, and while two threads exchange theirs.
+
 ## What is left
 
 * `mm_end_files`, whose list has a lock of its own on `later/fork` (`exe_lock`). Done on `later/mounts`, but for a victim of the choice for want of memory.
