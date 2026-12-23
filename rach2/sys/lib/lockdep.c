@@ -1409,13 +1409,10 @@ static int inject_is(const char *word, uint32_t len, const char *name)
 int32_t lockdep_inject_show(void *data, char *buf, uint32_t cap)
 {
     static const char text[] = "abba\nirq\n";
-    uint32_t n = sizeof(text) - 1u;
+    const uint32_t n = sizeof(text) - 1u;
 
     (void)data;
-    if (n > cap) {
-        n = cap;
-    }
-    k_memcpy(buf, text, n);
+    k_memcpy(buf, text, n < cap ? n : cap);
     return (int32_t)n;
 }
 
