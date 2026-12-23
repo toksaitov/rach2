@@ -637,7 +637,7 @@ void tcp_batch_begin(void);
  * End a batch. At the outermost, each connection that held an
  * acknowledgement for the batch sends it, or keeps holding it as
  * `tcp_delack` would for the data received; one whose socket a call has
- * leaves that to the call. The caller holds the big lock.
+ * leaves that to the call. The caller holds `net_lock`.
  */
 void tcp_batch_end(void);
 
@@ -692,7 +692,7 @@ void tcp_icmp_error(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_
  * Of the functions below, one that takes a `struct socket` is for a caller that
  * has it: a call, by `socket_lock`, or, for `tcp_close` and
  * `tcp_forget_queued`, the code of a segment or of a timer. What sends takes
- * the big lock itself (`net_enter`).
+ * `net_lock` itself.
  */
 
 /** Set or clear SO_KEEPALIVE on `sock`; setting it where it was clear starts

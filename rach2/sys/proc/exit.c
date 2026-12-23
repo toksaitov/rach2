@@ -84,7 +84,7 @@ int proc_exit_cleanup(int32_t status)
     proc_files_put(self);
     flags = kirq_save();
     if (ip_loop_pending()) {
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
+        (void)ip_loop_drain_from(IP_LOOP_FROM_CALL);
     }
     kirq_restore(flags);
     vfs_walk_keeps_end();

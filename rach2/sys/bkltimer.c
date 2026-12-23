@@ -35,6 +35,17 @@ static void bkl_timer_start_next(struct bkl_timer *t)
     }
 }
 
+void bkl_timer_work(struct bkl_timer *t)
+{
+    t->tries = 0;
+    t->due = 0;
+    t->soon = 0;
+    t->running = 1;
+    t->run();
+    t->running = 0;
+    bkl_timer_start_next(t);
+}
+
 void bkl_timer_event(struct hrtimer *timer)
 {
     struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
@@ -48,13 +59,7 @@ void bkl_timer_event(struct hrtimer *timer)
         }
         bkl_enter();
     }
-    t->tries = 0;
-    t->due = 0;
-    t->soon = 0;
-    t->running = 1;
-    t->run();
-    t->running = 0;
-    bkl_timer_start_next(t);
+    bkl_timer_work(t);
     bkl_exit();
     (void)bkl_tick_charge(t->row, start);
     if (nested) {

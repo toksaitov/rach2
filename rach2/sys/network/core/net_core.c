@@ -4,7 +4,11 @@
  * them.
  */
 
+#include "../../arch/arch.h"
 #include "../../lib/kirq.h"
+#include "../../lib/spinlock.h"
+#include "../../panic.h"
+#include "../../proc/percpu.h"
 #include "../../proc/smp.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
@@ -13,6 +17,7 @@
 #include "../driver/netdev.h"
 #include "../netconsole.h"
 #include "../netconf.h"
+#include "../ip/ip.h"
 #include "../ip6/nd6.h"
 #include "../tcp/tcp.h"
 #include "../socket/socket.h"
@@ -144,28 +149,73 @@ void net_print_info(void)
     netconsole_print_info();
 }
 
-/** `kirq_save` and `kirq_restore` under the network's names; a bracket
- * inside another is safe, since each restores the flags it saved. */
+/* `net_lock`'s lock. The depth of its brackets on a processor is in the
+ * processor's record (percpu.h), and the lock is taken by the first of them
+ * and given back at the end of that one. */
+static struct spinlock net_stack = SPINLOCK_INIT_NAMED("net_lock");
+
+/** In a panic the processor that panicked runs alone, and the one that has the
+ * lock may be stopped, so the bracket is then no more than its depth. */
 uint32_t net_lock(void)
 {
-    return kirq_save();
+    uint32_t flags = kirq_save();
+
+    if (this_cpu()->net_depth++ == 0 && !k_panicking()) {
+        spin_lock(&net_stack);
+    }
+    return flags;
+}
+
+int net_trylock(uint32_t *flags)
+{
+    *flags = kirq_save();
+    if (this_cpu()->net_depth == 0 && !k_panicking() && !spin_trylock(&net_stack)) {
+        kirq_restore(*flags);
+        return 0;
+    }
+    this_cpu()->net_depth++;
+    return 1;
 }
 
 void net_unlock(uint32_t flags)
 {
+    if (--this_cpu()->net_depth == 0 && !k_panicking()) {
+        spin_unlock(&net_stack);
+    }
     kirq_restore(flags);
 }
 
-/** The big lock comes first, since a processor may wait for it only with no
- * spinlock held, and answers the others while it does. */
-uint32_t net_enter(void)
+int net_lock_held(void)
 {
-    bkl_enter();
-    return net_lock();
+    uint32_t flags = kirq_save();
+    int held = this_cpu()->net_depth > 0;
+
+    kirq_restore(flags);
+    return held;
 }
 
-void net_leave(uint32_t flags)
+#ifdef RACH2_LOCKDEP
+void net_assert_held(void)
 {
+    if (!net_lock_held()) {
+        k_panic("net: a caller without net_lock");
+    }
+}
+#endif
+
+/** The wait for the lock is as long as another processor's bracket, which
+ * does not sleep, so the work runs at its time and never tries again later, as
+ * `bkl_timer_event` must. */
+void net_timer_event(struct hrtimer *timer)
+{
+    struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
+    uint64_t start = arch_cycles();
+    uint32_t flags = net_lock();
+
+    bkl_timer_work(t);
     net_unlock(flags);
-    bkl_exit();
+    if (ip_loop_pending()) {
+        ip_loop_drain();
+    }
+    (void)bkl_tick_charge(t->row, start);
 }

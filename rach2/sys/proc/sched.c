@@ -3679,10 +3679,8 @@ static void idle_halt(int stop_tick)
  * The drain's window, and that of ready work found before the marker, open
  * before the marker is set; that of ready work found once it is set opens
  * while the processor is still marked idle.
- * The drain needs the big lock: a caller without it, the idle task, tries
- * the lock, and when another processor holds it leaves the backlog to that
- * holder, whose call's exit drains it, or to the backlog's timer
- * (network/ip/ip.c), and halts.
+ * A backlog that another processor drains is left to it, and the wait halts:
+ * a delivery that makes a process ready here wakes this processor.
  * Those datagrams are this machine's own, a delivery can be what makes a
  * process runnable, and nothing else is going to run to deliver them. A
  * call that sleeps inside, a blocking connect or a send that waits for the
@@ -3702,18 +3700,9 @@ void idle_wait_irq_off(void)
 {
     int depth, scheduler_idle;
 
-    if (ip_loop_pending()) {
-        if (this_cpu()->bkl_depth > 0) {
-            ip_loop_drain_from(IP_LOOP_FROM_IDLE);
-            idle_kicked_window();
-            return;
-        }
-        if (bkl_try_enter()) {
-            ip_loop_drain_from(IP_LOOP_FROM_IDLE);
-            bkl_exit();
-            idle_kicked_window();
-            return;
-        }
+    if (ip_loop_pending() && ip_loop_drain_from(IP_LOOP_FROM_IDLE)) {
+        idle_kicked_window();
+        return;
     }
     scheduler_idle = sched_is_enabled() && current_proc && current_proc == this_cpu()->idle;
     if (scheduler_idle && current_proc->need_resched) {

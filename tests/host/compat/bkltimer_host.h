@@ -8,6 +8,13 @@
  * return how many ran. */
 int bkl_timers_pass(void);
 
+/** The function of a timer of the network's (network/net.h). */
+void net_timer_event(struct hrtimer *timer);
+
+/** What a pass runs after the work of a timer of the network's, as the
+ * kernel's `net_timer_event` drains the loopback backlog, or NULL. */
+extern void (*bkl_host_net_drain)(void);
+
 /** The ticks until `t` runs, 0 when it is due, or -1 when it is not started. */
 int64_t bkl_timer_left(const struct bkl_timer *t);
 

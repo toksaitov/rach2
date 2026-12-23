@@ -47,7 +47,7 @@ static struct ip_frag_queue ip_frag_queues[IP_FRAG_QUEUES];
 
 /* The timer that gives reassemblies up, started for the first to do so. */
 static void ip_frag_expire(void);
-static struct bkl_timer ip_frag_timer = BKL_TIMER_INIT(ip_frag_expire, BKL_TICK_IP_FRAG);
+static struct bkl_timer ip_frag_timer = NET_TIMER_INIT(ip_frag_expire, BKL_TICK_IP_FRAG);
 
 /* The bytes of the heap every queue holds, at most IP_FRAG_MEM_MAX. */
 static uint32_t ip_frag_mem;
@@ -330,7 +330,6 @@ static void ip_frag_expire(void)
         }
         ip_frag_free(q);
     }
-    ip_loop_drain();
 }
 
 void ip_frag_ns_gone(const struct netns *ns)

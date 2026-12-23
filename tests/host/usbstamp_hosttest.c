@@ -462,9 +462,10 @@ int ip_loop_pending(void)
 }
 
 /** Do nothing: these rows have no loopback packets. */
-void ip_loop_drain_from(int from)
+int ip_loop_drain_from(int from)
 {
     (void)from;
+    return 0;
 }
 
 /**

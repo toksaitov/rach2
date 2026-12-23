@@ -252,18 +252,6 @@ void net_unlock(uint32_t flags)
     (void)flags;
 }
 
-/** The network lock alone: the model has no other processor. */
-uint32_t net_enter(void)
-{
-    return net_lock();
-}
-
-/** Release what `net_enter` took. */
-void net_leave(uint32_t flags)
-{
-    net_unlock(flags);
-}
-
 /** Discard a kernel log record. */
 void klog(int level, const char *subsystem, const char *format, ...)
 {

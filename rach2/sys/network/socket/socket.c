@@ -243,20 +243,24 @@ struct netdev *socket_iface6(const socket_t *s, int ifindex)
 /**
  * The interfaces leave before what their frames fill is dropped: a frame
  * that comes between the two regions could otherwise leave a fragment, a
- * path MTU or a connection that names the namespace after it is freed.
+ * path MTU or a connection that names the namespace after it is freed. The
+ * sockets leave it in a bracket, since a call and an arrival read a socket's
+ * namespace inside one.
  */
 void net_ns_gone(struct netns *ns)
 {
     socket_t *s;
-    uint32_t flags = spin_lock_irqsave(&sockets_lock);
+    uint32_t flags = net_lock();
 
+    spin_lock(&sockets_lock);
     for (s = sockets; s; s = s->next) {
         if (s->ns == ns) {
             s->ns = &net_gone;
         }
     }
-    spin_unlock_irqrestore(&sockets_lock, flags);
+    spin_unlock(&sockets_lock);
     tcp_ns_gone(ns, &net_gone);
+    net_unlock(flags);
     unix_ns_gone(ns);
     netdev_ns_gone(ns);
     flags = net_lock();
@@ -393,7 +397,7 @@ static void stream_end(struct socket *sock)
  */
 static void socket_end(struct socket *sock)
 {
-    uint32_t flags = net_enter();
+    uint32_t flags = net_lock();
 
     socket_leave_groups6(sock);
     if (sock->family == AF_NETLINK) {
@@ -418,7 +422,7 @@ static void socket_end(struct socket *sock)
     }
     sock_filter_free(sock->filter);
     sock->filter = NULL;
-    net_leave(flags);
+    net_unlock(flags);
 }
 
 void socket_unref(struct socket *sock)
@@ -1075,7 +1079,7 @@ void socket_listen(struct socket *sock)
  */
 void socket_unlisten(struct socket *sock)
 {
-    uint32_t flags = net_enter();
+    uint32_t flags = net_lock();
     struct socket *conn;
 
     listening_set(sock, 0);
@@ -1096,7 +1100,7 @@ void socket_unlisten(struct socket *sock)
         socket_put(conn);
     }
     socket_publish(sock); /* it has no block now, which polls POLLHUP */
-    net_leave(flags);
+    net_unlock(flags);
 }
 
 void socket_tcp_connected(struct socket *sock)

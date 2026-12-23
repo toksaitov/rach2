@@ -123,7 +123,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
     int to_broadcast;
     struct ct_path ct = {0};
 
-    bkl_assert_held();
+    net_assert_held();
     net_mib.ip_in_receives++;
     if (len < IP_HDR_SIZE) {
         net_mib.ip_in_hdr_errors++;
@@ -302,7 +302,7 @@ static struct ip_hold {
 
 /* The timer of the searches, started for the next step of any. */
 static void ip_hold_step(void);
-static struct bkl_timer ip_hold_timer = BKL_TIMER_INIT(ip_hold_step, BKL_TICK_IP_FRAG);
+static struct bkl_timer ip_hold_timer = NET_TIMER_INIT(ip_hold_step, BKL_TICK_IP_FRAG);
 
 static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t *hdr,
                           const uint8_t *payload, uint16_t plen, uint32_t mtu, uint8_t *buf);
@@ -496,7 +496,6 @@ static void ip_hold_step(void)
         bkl_timer_by(&ip_hold_timer, now + IP_HOLD_STEP);
         arp_request(out, hop);
     }
-    ip_loop_drain();
 }
 
 void ip_hold_forget(struct netdev *nd)
@@ -517,15 +516,15 @@ void ip_hold_forget(struct netdev *nd)
  * to user mode of a thread that put one there (WORK_LOOP). It is Linux's
  * backlog, the queues that loopback_xmit fills through __netif_rx
  * (net/core/dev.c, enqueue_to_backlog) and process_backlog empties, kept
- * once for the machine, since the big lock orders every producer and the
- * drain. One list holds both of Linux's queues: its first `loop_proc`
- * datagrams are the process queue, which a drain has taken and delivers
- * from, and the `loop_qlen` after them the input queue, which a sender
- * appends to. A datagram that finds more than `netdev_max_backlog` on the
- * input queue is dropped and counted, and its sender is told nothing, as
- * loopback_xmit ignores the drop; TCP sends the segment again when it finds
- * it lost. The datagram being delivered is on the process queue, so a reply
- * it sends is judged by what waits behind it alone. */
+ * once for the machine under `net_lock`. One list holds both of Linux's
+ * queues: its first `loop_proc` datagrams are the process queue, which a drain
+ * has taken and delivers from, and the `loop_qlen` after them the input queue,
+ * which a sender appends to. A datagram that finds more than
+ * `netdev_max_backlog` on the input queue is dropped and counted, and its
+ * sender is told nothing, as loopback_xmit ignores the drop; TCP sends the
+ * segment again when it finds it lost. The datagram being delivered is on the
+ * process queue, so a reply it sends is judged by what waits behind it
+ * alone. */
 struct loop_dgram {
     struct loop_dgram *next;
     /* For a frame (`ip_loop_put_frame`), the interface that receives it,
@@ -547,6 +546,11 @@ static uint32_t loop_proc;
 /* The most datagrams one turn of a drain delivers before it checks its
  * budgets, Linux's dev_rx_weight, the backlog's NAPI weight. */
 #define LOOP_WEIGHT 64
+
+/* The time in microseconds a drain keeps `net_lock` from the other processors,
+ * and the delivery under way when it ends. To let it go at every datagram cost
+ * a stream between two processors a tenth of its rate. */
+#define LOOP_HOLD_US 50u
 
 int netdev_max_backlog = 1000;
 int netdev_budget = 300;
@@ -575,14 +579,14 @@ static int loop_drop_logged;
 /* The most the backlog has held at once. */
 static uint32_t loop_peak;
 
-/* Nonzero while `ip_loop_drain_from` is running, so a delivery that sends a
- * reply onto the backlog cannot drain it again from inside itself. */
+/* Nonzero while a processor runs `ip_loop_drain_from`, which lets `net_lock`
+ * go between two datagrams. */
 static int loop_draining;
 
 /* What delivers a datagram that no thread's return, idle wait or network
  * timer has by the next tick. */
 static void loop_timer_run(void);
-static struct bkl_timer loop_timer = BKL_TIMER_INIT(loop_timer_run, BKL_TICK_IP_LOOP);
+static struct bkl_timer loop_timer = NET_TIMER_INIT(loop_timer_run, BKL_TICK_IP_LOOP);
 
 /** The first interface of the network namespace `ip_ns`, in the order
  * `netdev_at` lists them, or NULL. */
@@ -1587,26 +1591,34 @@ static void loop_deliver(unsigned cpu, int from)
  * Deliver up to `quota` datagrams, as Linux's process_backlog does: from
  * the process queue, and once it is empty from the whole input queue moved
  * onto it, until both are empty. Each delivery is followed by a reading of
- * the drain's stopwatch `watch`. Returns the datagrams delivered.
+ * the drain's stopwatch `watch`, and the `net_lock` bracket is given up and
+ * taken again once it is LOOP_HOLD_US old. Returns the datagrams delivered.
  */
 static int loop_poll(unsigned cpu, int from, int quota, struct timer_watch *watch)
 {
+    uint32_t flags = net_lock();
+    uint32_t since = timer_watch_us(watch), now;
     int work = 0;
 
-    for (;;) {
-        while (loop_proc != 0) {
-            loop_deliver(cpu, from);
-            (void)timer_watch_us(watch);
-            if (++work >= quota) {
-                return work;
-            }
+    while (work < quota) {
+        if (loop_proc == 0) {
+            loop_proc = loop_qlen;
+            loop_qlen = 0;
         }
-        if (loop_qlen == 0) {
-            return work;
+        if (loop_proc == 0) {
+            break;
         }
-        loop_proc = loop_qlen;
-        loop_qlen = 0;
+        loop_deliver(cpu, from);
+        work++;
+        now = timer_watch_us(watch);
+        if (now - since >= LOOP_HOLD_US) {
+            net_unlock(flags);
+            flags = net_lock();
+            since = now;
+        }
     }
+    net_unlock(flags);
+    return work;
 }
 
 /**
@@ -1634,30 +1646,45 @@ static int loop_poll(unsigned cpu, int from, int quota, struct timer_watch *watc
  * (WORK_LOOP), as Linux raises NET_RX_SOFTIRQ again, so that its next
  * return to user mode, after the interrupts held off meanwhile, drains it,
  * if the idle wait or `loop_timer` does not first.
+ *
+ * One processor drains at a time, so that the datagrams of a connection stay
+ * in order. The one that drains sees the backlog empty and gives the drain up
+ * in one bracket, so whoever puts a datagram there and is refused the drain
+ * has it delivered by the other, or by whom that one leaves it to.
  */
-void ip_loop_drain_from(int from)
+int ip_loop_drain_from(int from)
 {
-    int budget = netdev_budget;
+    int budget = netdev_budget, spent;
     uint32_t usecs = netdev_budget_usecs < 0 ? 0u : (uint32_t)netdev_budget_usecs;
+    uint32_t flags = net_lock();
     struct timer_watch watch;
     unsigned cpu = arch_cpu_id();
 
-    if (loop_draining) {
-        return;
+    if (loop_draining || !loop_first) {
+        net_unlock(flags);
+        return 0;
     }
     loop_draining = 1;
+    net_unlock(flags);
     timer_watch_start(&watch);
-    while (loop_first) {
+    for (;;) {
         budget -= loop_poll(cpu, from, LOOP_WEIGHT, &watch);
-        if (budget <= 0 || timer_watch_us(&watch) >= usecs) {
-            loop_softnet[cpu].squeezed++;
+        spent = budget <= 0 || timer_watch_us(&watch) >= usecs;
+        flags = net_lock();
+        if (spent || !loop_first) {
             break;
         }
+        net_unlock(flags);
+    }
+    if (spent) {
+        loop_softnet[cpu].squeezed++;
     }
     if (loop_first) {
         loop_ask_drain();
     }
     loop_draining = 0;
+    net_unlock(flags);
+    return 1;
 }
 
 void ip_loop_ns_gone(const struct netns *ns)
@@ -1673,17 +1700,17 @@ void ip_loop_ns_gone(const struct netns *ns)
 
 void ip_loop_drain(void)
 {
-    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
+    (void)ip_loop_drain_from(IP_LOOP_FROM_TIMER);
 }
 
 /** The work of `loop_timer`: count the datagrams that wait with every
- * processor online halted in an idle wait, and drain. The idle wait of a
+ * processor online halted in an idle wait. The idle wait of a
  * blocked process (`idle_wait_irq_off`) delivers the backlog before it halts,
- * so what it holds then was left for the timer. */
+ * so what it holds then was left for the timer, whose function drains it
+ * after this (`net_timer_event`). */
 static void loop_timer_run(void)
 {
     if (sched_all_idle()) {
         loop_left_idle += loop_qlen + loop_proc;
     }
-    ip_loop_drain();
 }

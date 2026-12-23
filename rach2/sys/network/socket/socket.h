@@ -19,9 +19,10 @@
  * A stream is guarded by its own lock (socklock.h): a call takes it with
  * `socket_lock`, a segment or a timer with `socket_lock_spin`, and what those
  * find of a socket that a call has they leave to that call. What a stream sends
- * goes through the parts of the network that the big lock guards, so a call
- * takes that lock too, for as long as it sends (`net_enter`). The big lock and
- * `net_lock` guard every other type.
+ * goes through the parts of the network that `net_lock` guards, so a call
+ * takes that lock too, for as long as it sends. Every other type is changed by
+ * its calls under the big lock and `net_lock` both, and by an arrival under
+ * `net_lock` alone.
  */
 
 #define SOCK_STREAM         1 /* TCP */
@@ -539,7 +540,7 @@ void socket_unlock_spin(struct socket *sock, uint32_t flags);
 
 /** Have `sock`, which has none yet, belong to the cgroup `group`, holding a
  * reference to it until the socket's end; NULL leaves it with none. The
- * caller holds the big lock. */
+ * caller keeps `group` meanwhile (`cgroup_get`). */
 void socket_set_group(struct socket *sock, struct cgroup *group);
 
 /** Give `to`, the socket of a connection the listener `from` accepted, the
@@ -734,7 +735,7 @@ void socket_unref(struct socket *sock);
 /** `socket_unref` for a stream the caller has, by `socket_lock` or
  * `socket_lock_spin`, and whose record it holds past this (`socket_hold`, or
  * a block of the socket's), so that it can let the lock go. Any context, under
- * the big lock (`net_enter`). */
+ * `net_lock`. */
 void socket_unref_locked(struct socket *sock);
 
 /**

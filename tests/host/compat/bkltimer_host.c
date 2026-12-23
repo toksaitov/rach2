@@ -1,4 +1,4 @@
-/* The timers that run under the big lock (bkltimer.h) for a host test: they
+/* The timers that run under a lock (bkltimer.h) for a host test: they
  * keep their times on the test's tick count and run when the test makes a
  * pass, so that a part which forgets to start its timer fails the test. */
 #include "bkltimer_host.h"
@@ -33,6 +33,14 @@ void bkl_timer_event(struct hrtimer *timer)
 {
     (void)timer;
 }
+
+/** Nothing, as `bkl_timer_event`: the mark of a timer of the network's. */
+void net_timer_event(struct hrtimer *timer)
+{
+    (void)timer;
+}
+
+void (*bkl_host_net_drain)(void);
 
 /** Give `t` the time `tick`. */
 void bkl_timer_tick(struct bkl_timer *t, uint64_t tick)
@@ -119,6 +127,9 @@ int bkl_timers_pass(void)
         if (t && started[i].at <= now) {
             started[i].timer = NULL;
             t->run();
+            if (t->timer.fn == net_timer_event && bkl_host_net_drain) {
+                bkl_host_net_drain();
+            }
             n++;
         }
     }
