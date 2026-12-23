@@ -857,8 +857,10 @@ struct vfs_mount {
     /* Optional, set on a base mount by its type: the judgement of the
      * `want` bits of the held node `node` that `vfs_may_access` asks of a
      * file of the mount in place of its mode, as FUSE without
-     * default_permissions leaves the decision to its daemon. `use_real`
-     * is access(2)'s real ids. 0 or a negative errno. */
+     * default_permissions leaves the decision to its daemon, and as tmpfs
+     * reads the mode, the owner and the ACL in one hold of a lock, for the
+     * walk without the big lock. `use_real` is access(2)'s real ids. 0 or
+     * a negative errno. */
     int (*permission)(struct vfs_mount *mnt, void *node, int want, int use_real);
 };
 
