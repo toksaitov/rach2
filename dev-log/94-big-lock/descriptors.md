@@ -1,6 +1,6 @@
 # Descriptors: which kinds and calls still need the big lock
 
-Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the same code. Written on 23 December 2026 on `later/file-ops`, eleven commits over master 12771561b up to 3e61c12fc, and not installed. No suite has run on it, and it has not run on the LENOVO. A Linux line is of 6.18.67. The programs are in `descriptors/`.
+Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the same code. Written on 23 December 2026 on `later/file-ops`: eleven commits over master 12771561b up to 3e61c12fc, then the seventh system, `later/seventh` 39723e030, merged into them, repairs of four host tests and one step more. Its head is be00c8b12. It is not installed, no suite has run on it, and it has not run on the LENOVO. A Linux line is of 6.18.67. The programs are in `descriptors/`.
 
 * **A signalfd, an inotify instance and a pidfd leave the big lock.** Before, each making, read, poll and close of one took it. One thing is left, the taking of a signal by a signalfd's read.
 * **So do the buffers that programs share with the compositor,** dma-bufs, and the sync files that say when their contents are ready: poll, close and every request. Two polls of one buffer could lose a wake, on master too; that is repaired with it.
@@ -99,6 +99,7 @@ Each stands alone. The first two are other loops' commits, taken over whole.
 | 70538debf | a seek to a place in a file of a tmpfs, a memfd among them |
 | 5a44c7697 | `select`, `pselect6` and the masks of the calls that wait |
 | 3e61c12fc | dma-bufs, sync files and the files of syncobjs |
+| be00c8b12 | a seek from the end of a file of a tmpfs, a memfd among them, and to its data or a hole: it asks the size alone, which `fstat` reads without the lock since the seventh system |
 
 ## The races
 
@@ -127,22 +128,22 @@ Six more cases, a close beside a sleeping read or poll of each kind, went well w
 * Both kernels and the lock checker's link at the last commit.
 * **The lock checker's kernel,** once with the races, waits through an epoll set and the four cases of a signal mask, and once with the count: 95 classes, 89 direct orders, no report.
 * The count on master's kernel and on the branch's.
+* **Once more on the seventh system.** At 41373efde the two test kernels answer as the table above says, each repair needed. At be00c8b12 both kernels and the checker's link, and all 27 cases of `races.c` pass: on x86-64; on the checker's kernel, with no report; on i686; and as an i386 program on x86-64, the checker's too. The last two cases seek from the end of a memfd and of a file of a tmpfs beside a thread that cuts it to a page and grows it past 4 GiB. Each seek gives one of the two sizes, on i686 too, where a size is two words. 100 such seeks took the lock 100 times before and never now.
 
-**Not run:** i686, which was only linked; an i386 program on x86-64, whose forms of these calls are marked too; the suites; the host tests. Those that include the changed files link by hand, but for `poll_deadline` and `unix`, which miss a function on master already; other branches have it. The buffers were tried with those of `/dev/udmabuf` and the kernel's own test fences, not with the graphics chip's.
+**Not run:** the suites and the host tests. Those that include the changed files link by hand. Four did not on the seventh system: `vgpublob` and `vgpublob64` lacked the model of the timers that a display's vertical blank starts there, and `unix` had `kirq_enabled` twice, from two loops' repairs of one fault. These are repaired here; for `poll_deadline` the branch has the commit of another loop. The buffers were tried with those of `/dev/udmabuf` and the kernel's own test fences, not with the graphics chip's.
 
 ## Beside the other branches
 
-Tried by `git merge-tree` at 20:36, with nothing written.
+Tried by `git merge-tree` at 21:44 from the head on the seventh system, with nothing written. Most branches meet it in `rach2/sys/proc/Readme.md` and `later/one-walk` in `rach2/sys/fs/Readme.md`, where additions stand side by side. In code:
 
-* **`rach2/sys/io/inotify.c`** conflicts with `later/seventh`, `later/names-kept`, `later/process-list` and `later/address-spaces`. This branch's side is right in each. After `later/process-list` the user's number is `current_proc->cred->ruid` in `enlist`.
-* **`rach2/sys/proc/pidfd.c`** conflicts with `later/process-list`, whose side is right in each place: it finds a process by `proc_named_ref`, and RCU keeps the record. Its `pidfd_new` then reads the thread's number and serial under the list lock, as `ref_of_task` does here, since an exec changes both.
-* **`rach2/sys/syscall.c`** conflicts with `later/seventh` and `later/names-kept` in two lists. Of `syscall_own_unlock` this branch's is the longer; of `unlock_file_calls` both lines stay.
-* `later/no-passes` meets one function, `proc_cwd_read`, by loop s's commit.
-* The other conflicts are in Readmes. `later/sockets`, `later/unix-sockets`, `later/timer-lists`, `later/sleepers`, `later/input-lock` and `later/heap-cpus` have no more than that.
+* **`later/net-paths`, `rach2/sys/syscall.c`:** in `sys_ioctl` both sides stay, `fs_ioctl_none` first. **`rach2/sys/syscall_fs.c`:** `file_poll_unlocked` stays as here, and its line for a socket becomes `return fd_is_stream(e);`.
+* **`later/tty-lock`, `rach2/sys/syscall.c`:** a comment. The code merges by itself.
+* **`later/thread-end`, `rach2/sys/proc/pidfd.c` and `tgroup.h`,** as `later/process-list` before it: its side is right in each place. It finds a process by `proc_named_ref`, and RCU keeps the record. Its `pidfd_new` then reads the thread's number and serial under the list lock, as `ref_of_task` does here, since an exec changes both. It has yet to meet the seventh system, with which 19 other files conflict. Of those, `rach2/sys/io/inotify.c` is right as here, with `current_proc->cred->ruid` where `inotify_open` reads the user's number.
+* **`later/eighth`,** still being made at 21:32, `later/input-lock`, `later/unix-sockets` and `later/run-queues`: none in code.
 
 ## Left
 
-* **A memfd and every file of a tmpfs:** read, write, `fstat`, making and close. Making one changes the mount's space and next number (`new_node`). A seek to the end needs the size: after `later/names-kept`, `seek_unlocked` may ask `file_attrs_unlocked` in place of `file_vfs_unlocked`, one line.
+* **A memfd and every file of a tmpfs:** read, write, making and close. Making one changes the mount's space and next number (`new_node`).
 * **The close of `/dev/null` and its like** takes it to let go of the mount of `/dev` (`ofd_end_big`, `fs/fd.c`).
 * **`inotify_add_watch`** walks a path, and follows 94-4.
 * **A signalfd's taking of a signal** follows the signals, 94-9.1.
@@ -169,5 +170,5 @@ Seen while reading, and left as they are:
 ## The programs
 
 * `kinds.c` is the count and `races.c` the races. Each runs as process 1 and turns the guest off at its end.
-* `build.sh OUT SOURCE` builds one for Rach2, and `guest.sh KERNEL PROGRAM OUT com1` boots it on 4 processors with its disk in `TMPDIR`.
-* `hold.py with` and `hold.py without`, run at the top of a copy of the tree at 3e61c12fc, make the sources of the two test kernels. They are never committed.
+* `build.sh OUT SOURCE` builds one for Rach2, for i686 with `ARCH=i686`, and `guest.sh KERNEL PROGRAM OUT com1` boots it on 4 processors with its disk in `TMPDIR`.
+* `hold.py with` and `hold.py without`, run at the top of a copy of the tree at 3e61c12fc or be00c8b12, make the sources of the two test kernels. They are never committed.

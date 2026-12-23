@@ -622,6 +622,54 @@ static void set_all(void)
     }
 }
 
+static volatile int cutting;
+
+/** Cut the file `*(int *)arg` to a page and grow it past 4 GiB, over and over. */
+static void *cut(void *arg)
+{
+    while (cutting) {
+        (void)!ftruncate(*(int *)arg, 4096);
+        (void)!ftruncate(*(int *)arg, 0x200000000);
+    }
+    return NULL;
+}
+
+/** Seek from the end of a file in memory, to its data and to a hole: at rest,
+ * and beside a thread that changes its size. */
+static void mem_seek(int memfd)
+{
+    int fd = memfd ? memfd_create("seek", 0) : open("/tmp/seek", O_RDWR | O_CREAT, 0600);
+    int i, seen = 0;
+    const char *fault = NULL;
+    pthread_t t;
+
+    (void)!ftruncate(fd, 5000);
+    if (lseek(fd, -1, SEEK_END) != 4999 || lseek(fd, 100, SEEK_DATA) != 100 ||
+        lseek(fd, 100, SEEK_HOLE) != 5000 || lseek(fd, 0, SEEK_CUR) != 5000 ||
+        lseek(fd, 5000, SEEK_DATA) != -1 || errno != ENXIO || lseek(fd, -5001, SEEK_END) != -1 ||
+        errno != EINVAL) {
+        fault = "FAULT: a wrong place at rest";
+    }
+    (void)!ftruncate(fd, 4096);
+    cutting = 1;
+    pthread_create(&t, NULL, cut, &fd);
+    for (i = 0; i < 2000000 && (i < 20000 || seen != 3) && !(seen & 4); i++) {
+        off_t at = lseek(fd, 0, SEEK_END);
+
+        seen |= at == 4096 ? 1 : at == 0x200000000 ? 2 : 4;
+    }
+    cutting = 0;
+    pthread_join(t, NULL);
+    if (seen & 4) {
+        fault = "FAULT: a size the file never had";
+    } else if (!fault && seen != 3) {
+        fault = "FAULT: only one size seen";
+    }
+    said(memfd ? "memfd: a seek from the end beside a cut" : "tmpfs: a seek from the end beside a cut",
+         fault);
+    close(fd);
+}
+
 /** Print the lock checker's counts, where the kernel has it. */
 static void checker(void)
 {
@@ -675,6 +723,8 @@ int main(void)
     wait_mask(0);
     wait_mask(1);
     ino_limit();
+    mem_seek(1);
+    mem_seek(0);
     checker();
     log = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
     while (log >= 0 && (n = read(log, text, sizeof(text) - 1)) > 0) {
