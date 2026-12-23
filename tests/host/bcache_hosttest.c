@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/pressure_host.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/rcu_none.c
  *
  * The fake devices are polled and fault-safe, and each is backed by a memory
  * image. `block_request` is stubbed to call the device's own read or write,
@@ -3180,15 +3181,17 @@ static block_device_t roomy = {
     512, ROOMY_BLOCKS * 8u, BLOCK_FAULT_SAFE, 0, 0, 0, roomy_read, roomy_write, 0, 0, 0, 0};
 
 /* The index's buckets before the move, the blocks keyed before the one
- * whose keying starts it, and how many of those and that one a lookup
- * during the move found, or -1 before it. */
+ * whose keying starts it, how many of those and that one a lookup during
+ * the move found, or -1 before it, how many a share found then, which takes
+ * no lock and so may miss one, and whether it was ever given another. */
 static uint32_t index_old;
 static uint32_t index_keys;
-static int index_found;
+static int index_found, index_shared, index_wrong;
 
 /** The first give of `cache_spin` once the index has its new table, which
- *  is a pause of the move (`index_fit`): another process looks up every
- *  keyed block, takes one of them, and keys a new one, `index_keys + 1`.
+ *  is a pause of the move (`index_fit`): another process looks up and
+ *  shares every keyed block, takes one of them, and keys a new one,
+ *  `index_keys + 1`.
  *  Until then it waits for the next give. */
 static void index_mid_move(void)
 {
@@ -3201,7 +3204,14 @@ static void index_mid_move(void)
         return;
     }
     for (i = 0; i <= index_keys; i++) {
+        struct bbuf *b = bcache_share(&roomy, i);
+
         found += bcache_cached(&roomy, i);
+        if (b) {
+            index_shared++;
+            index_wrong |= b->dev != &roomy || b->blk != i;
+            bcache_unshare(b);
+        }
     }
     current_proc = &proc_b;
     bcache_release(bcache_get_blank(&roomy, 2));
@@ -3214,12 +3224,13 @@ static void index_mid_move(void)
  * A lookup and a keying while the index moves to a larger table, a bucket
  * of the old one at a time: a lookup finds every keyed block, in whichever
  * table its bucket is, a hit takes one, and a block keyed then is found
- * once the move ends, with every other.
+ * once the move ends, with every other. A share finds the block asked for or
+ * none, and every one once the move has ended.
  */
 static void index_move_row(void)
 {
     uint32_t written = 0, i;
-    struct bbuf *b;
+    struct bbuf *b, *r;
     int all = 1;
 
     (void)bcache_shrink(100000, 1, &written);
@@ -3239,6 +3250,8 @@ static void index_move_row(void)
     restore_hook = 0;
     check(bcache_buckets() > index_old && index_found == (int)index_keys + 1,
           "a lookup while the index moves finds every keyed block");
+    check(index_shared > 0 && index_shared <= (int)index_keys && !index_wrong,
+          "and a share the block it asked for or none");
     for (i = 0; i <= index_keys + 1; i++) {
         all &= bcache_cached(&roomy, i);
     }
@@ -3246,6 +3259,14 @@ static void index_move_row(void)
     if (b) {
         bcache_release(b);
     }
+    for (i = 0; i <= index_keys + 1; i++) {
+        r = bcache_share(&roomy, i);
+        all &= r != 0 && r->blk == i;
+        if (r) {
+            bcache_unshare(r);
+        }
+    }
+    check(all, "and a share finds every one then");
     (void)bcache_invalidate(&roomy);
     (void)bcache_shrink(100000, 1, &written);
 }
@@ -3403,6 +3424,65 @@ static void share_rows(void)
     panic_row(unshare_it, b, "a share that nobody has", "the end of a share nobody has panics");
     bcache_invalidate(&fake);
     bcache_invalidate(&other);
+}
+
+/** Read block `blk` of `other` in place once: 1 when it could be shared. */
+static int read_shared(uint64_t blk)
+{
+    struct bbuf *b = bcache_share(&other, blk);
+
+    if (b) {
+        bcache_unshare(b);
+    }
+    return b != 0;
+}
+
+/**
+ * A block read in place since its last release outlives one that was not,
+ * once: a miss on a full cache and a shrink pass it over the first time they
+ * meet it, though it was released before the other, and take it the next. With
+ * every block read so, both still get what they ask for.
+ */
+static void used_rows(void)
+{
+    uint32_t written = 0, i;
+    int all = 1;
+
+    bcache_invalidate(&fake);
+    bcache_invalidate(&other);
+    (void)bcache_shrink(100000, 1, &written);
+    bcache_set_limit(BCACHE_MIN_BUFFERS);
+    for (i = 0; i < BCACHE_MIN_BUFFERS; i++) {
+        bcache_release(bcache_get(&other, i));
+    }
+    check(read_shared(0), "the block released first is read in place");
+    bcache_release(bcache_get(&other, BCACHE_MIN_BUFFERS));
+    check(bcache_cached(&other, 0) && !bcache_cached(&other, 1),
+          "a miss passes it over and takes the next");
+    for (i = 1; i < BCACHE_MIN_BUFFERS - 1; i++) {
+        bcache_release(bcache_get(&other, BCACHE_MIN_BUFFERS + i));
+    }
+    check(bcache_cached(&other, 0), "as long as others were released before that");
+    bcache_release(bcache_get(&other, 2 * BCACHE_MIN_BUFFERS - 1));
+    check(!bcache_cached(&other, 0), "and takes it when it meets it again");
+
+    for (i = 0; i < BCACHE_MIN_BUFFERS; i++) {
+        all &= read_shared(BCACHE_MIN_BUFFERS + i);
+    }
+    writes_made = 0;
+    bcache_release(bcache_get(&other, 0));
+    check(all && bcache_cached(&other, 0) && writes_made == 0,
+          "with every block read in place a miss still gets a buffer");
+    check(read_shared(BCACHE_MIN_BUFFERS + 1) && bcache_shrink(1, 0, &written) == 1 &&
+              bcache_cached(&other, BCACHE_MIN_BUFFERS + 1) &&
+              !bcache_cached(&other, BCACHE_MIN_BUFFERS + 2),
+          "a shrink of one passes over a block read in place too");
+    for (i = 0; i < 2 * BCACHE_MIN_BUFFERS; i++) {
+        (void)read_shared(i);
+    }
+    check(bcache_shrink(100000, 0, &written) == BCACHE_MIN_BUFFERS - 1 && bcache_resident() == 0,
+          "and one of everything frees them all");
+    bcache_set_limit(BCACHE_BUFFERS);
 }
 
 int main(int argc, char **argv)
@@ -4006,6 +4086,7 @@ int main(int argc, char **argv)
     pause_rows();
     drop_rows();
     share_rows();
+    used_rows();
     check(wb_depth == 0, "every call gives the write lock back");
 
     if (fails == 0) {

@@ -5,7 +5,6 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/host_threads.c tests/host/compat/psi_none.c
- * host-deps: tests/host/compat/atomic_host.c
  * host-cflags: -pthread
  *
  * The test includes rach2/sys/fs/bcache.c whole, with `current_proc` a
@@ -35,6 +34,11 @@
  * its place: the rows then fail, which shows that they reach what the lock
  * guards, and a walk of a dirty list whose links another thread broke goes
  * round it until the count of blocks a step's walks pass stops the test.
+ *
+ * A buffer that leaves the cache is freed at its row's end, a grace period
+ * that covers every reader (`call_rcu`). With RACH2_BCACHE_NO_GRACE set it is
+ * freed at once, and AddressSanitizer reports the first race row that frees a
+ * buffer under a share's look.
  */
 
 #include "fs/bcache.h"
@@ -73,6 +77,21 @@ static int fails;
 /* Set from the environment: the mutex does nothing. */
 static int no_wb;
 
+/* Set from the environment: what leaves the cache is freed at once. */
+static int no_grace;
+
+/* What left the cache and waits for its row's end (`call_rcu`). */
+static struct rcu_head *left;
+
+/* What another processor does between a look of this thread at a word and
+ * the exchange that follows it, once. */
+static __thread void (*exchange_hook)(void);
+
+/* The buffer the other process of the race rows has, and whether it reads it
+ * in place until this thread waits for it. */
+static struct bbuf *race_has;
+static int wait_share;
+
 /* A deterministic clean reclaim at the release of a just-written buffer. */
 static struct bbuf *reclaim_target;
 static uint32_t release_reclaims;
@@ -106,6 +125,47 @@ void klog(int level, const char *sys, const char *fmt, ...)
     (void)level;
     (void)sys;
     (void)fmt;
+}
+
+/** Store `value` at `*p` if `*p` is `old`, and return what was there, after
+ * the step `exchange_hook` puts before it. */
+unsigned int arch_atomic_cmpxchg(volatile unsigned int *p, unsigned int old, unsigned int value)
+{
+    void (*hook)(void) = exchange_hook;
+
+    exchange_hook = 0;
+    if (hook) {
+        hook();
+    }
+    __atomic_compare_exchange_n(p, &old, value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return old;
+}
+
+/** Keep `head` for `grace_end`, which calls `func` with it. */
+void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
+{
+    struct rcu_head *was = __atomic_load_n(&left, __ATOMIC_SEQ_CST);
+
+    head->func = func;
+    if (no_grace) {
+        func(head);
+        return;
+    }
+    do {
+        head->next = was;
+    } while (
+        !__atomic_compare_exchange_n(&left, &was, head, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+}
+
+/** The end of a grace period, with one thread left: free what waits for it. */
+static void grace_end(void)
+{
+    while (left) {
+        struct rcu_head *head = left;
+
+        left = head->next;
+        head->func(head);
+    }
 }
 
 /** Take `lock` by an atomic exchange, yielding while another thread holds
@@ -220,6 +280,16 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
             reuse_held = 0;
             thread_proc = was;
         }
+    }
+    if (wait_share) {
+        struct bbuf *b = race_has;
+
+        wait_share = 0;
+        CHECK(!cond(arg) && b->readers == (READERS_TOLD | 1u),
+              "a wait for a reader marks it to tell of its end");
+        CHECK(bcache_share(b->dev, b->blk) == 0, "and no new reader passes the wait");
+        bcache_unshare(b);
+        CHECK(cond(arg), "which ends the wait");
     }
     while (!cond(arg)) {
         delayed_progress();
@@ -775,6 +845,7 @@ static void run_row(const char *row, int n, const int *roles, uint32_t first, ui
     }
     lists_whole(row);
     CHECK(ndirty == 0, "and the last sync leaves nothing dirty");
+    grace_end();
     CHECK(torn_writes == 0, "no write carries a block being changed");
     CHECK(big_takes == 0 && device_failures == 0, "no step takes the big lock or fails a write");
     printf("bcache_lock_hosttest: %s: %d threads, %d steps each\n", row, n, steps);
@@ -930,7 +1001,7 @@ static void reuse_wait_row(int mode)
 {
     process_t *was = thread_proc;
     struct bbuf *own, *b, *top = 0;
-    struct victim_search search = {0, 0, 0, 0, 0};
+    struct victim_search search = {0, 0, 0, 0, 0, 0};
     uint32_t flags, written = 0;
     unsigned i;
 
@@ -1022,6 +1093,123 @@ static void reuse_wait_row(int mode)
     printf("bcache_lock_hosttest: reuse before recheck: mode %d\n", mode);
 }
 
+/* The other process of the race rows. */
+static process_t race_proc;
+
+/** Another process takes block 5 for a change. */
+static void race_get(void)
+{
+    process_t *was = thread_proc;
+
+    thread_proc = &race_proc;
+    race_has = bcache_get(&disk, 5);
+    thread_proc = was;
+}
+
+/** Another process has the buffer of block 5 keyed to block 6. */
+static void race_reuse(void)
+{
+    process_t *was = thread_proc;
+
+    thread_proc = &race_proc;
+    bcache_forget(&disk, 5);
+    race_has = bcache_get_blank(&disk, 6);
+    bcache_release(race_has);
+    thread_proc = was;
+}
+
+/** Another process's shrink frees every clean buffer. */
+static void race_free(void)
+{
+    uint32_t written = 0;
+
+    CHECK(bcache_shrink(100000, 0, &written) == 1, "a shrink frees the buffer under the look");
+}
+
+/** Another process begins to read block 5 in place. */
+static void race_share(void)
+{
+    race_has = bcache_share(&disk, 5);
+}
+
+/** Leave block 5 alone in the cache, clean and let go. */
+static struct bbuf *race_begin(void)
+{
+    struct bbuf *b;
+    uint32_t written = 0;
+
+    CHECK(bcache_invalidate(&disk) == 0, "a race row starts with no disk buffers");
+    (void)bcache_shrink(100000, 0, &written);
+    b = bcache_get_blank(&disk, 5);
+    bcache_release(b);
+    race_has = 0;
+    return b;
+}
+
+/**
+ * Put each step another processor may take between a share's look at a
+ * buffer and its count, and between a taker's look at the readers and its
+ * mark, at that very place (`exchange_hook`): the share is refused by a
+ * buffer taken for a change, reused or freed under its look, and leaves no
+ * count behind; and a get waits for a reader that came first, while a miss
+ * and a shrink leave its buffer to it.
+ */
+static void race_rows(void)
+{
+    process_t *was = thread_proc;
+    struct bbuf *b, *c;
+    uint32_t written = 0, i;
+
+    race_proc.pid = 60;
+    bcache_set_limit(BCACHE_MIN_BUFFERS);
+    b = race_begin();
+    exchange_hook = race_get;
+    CHECK(bcache_share(&disk, 5) == 0 && race_has == b && b->readers == READERS_SHUT,
+          "a buffer taken for a change under a share's look is not shared");
+    thread_proc = &race_proc;
+    bcache_release(b);
+    thread_proc = was;
+    CHECK(bcache_share(&disk, 5) == b, "and is once it is let go");
+    bcache_unshare(b);
+
+    b = race_begin();
+    exchange_hook = race_reuse;
+    CHECK(bcache_share(&disk, 5) == 0 && race_has == b && b->blk == 6 && b->readers == 0,
+          "a buffer reused under a share's look is given back at once");
+
+    (void)race_begin();
+    exchange_hook = race_free;
+    CHECK(bcache_share(&disk, 5) == 0 && bcache_resident() == 0,
+          "a buffer freed under a share's look is not shared");
+
+    b = race_begin();
+    exchange_hook = race_share;
+    wait_share = 1;
+    c = bcache_get(&disk, 5);
+    CHECK(c == b && !wait_share && b->readers == READERS_SHUT,
+          "a get waits for a reader that came after its look");
+    bcache_release(c);
+
+    b = race_begin();
+    for (i = 1; i < bcache_capacity(); i++) {
+        bcache_release(bcache_get_blank(&disk, 100 + i));
+    }
+    exchange_hook = race_share;
+    c = bcache_get_blank(&disk, 6);
+    CHECK(c && c != b && race_has == b && b->blk == 5, "and a miss leaves it its victim");
+    bcache_release(c);
+    bcache_unshare(b);
+
+    b = race_begin();
+    exchange_hook = race_share;
+    CHECK(bcache_shrink(1, 0, &written) == 0 && race_has == b && b->blk == 5,
+          "and a shrink leaves it its buffer");
+    bcache_unshare(b);
+    CHECK(bcache_shrink(1, 0, &written) == 1, "which the next one frees");
+    grace_end();
+    printf("bcache_lock_hosttest: races of a share\n");
+}
+
 int main(void)
 {
     static const int dirty_and_sync[6] = {ROLE_WRITER, ROLE_WRITER, ROLE_WRITER,
@@ -1036,6 +1224,7 @@ int main(void)
     static process_t main_proc;
 
     no_wb = getenv("RACH2_BCACHE_NO_WB") != 0;
+    no_grace = getenv("RACH2_BCACHE_NO_GRACE") != 0;
     main_proc.pid = 1;
     thread_proc = &main_proc;
     release_reclaim_rows();
@@ -1045,6 +1234,7 @@ int main(void)
     reuse_wait_row(0);
     reuse_wait_row(1);
     reuse_wait_row(2);
+    race_rows();
     bcache_set_limit(48);
     __builtin_memset(image, 0, sizeof(image));
     bcache_sync_last(&disk, yield_last, 0, 0);

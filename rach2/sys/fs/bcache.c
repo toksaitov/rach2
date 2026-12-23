@@ -6,11 +6,14 @@
  * hold rules checked on every acquisition.
  *
  * Two locks guard the state, and neither is the big lock. `cache_spin` covers
- * what a reader touches: the index and each buffer's key, the release order,
- * the empties and the list of all buffers, each buffer's holder, release
- * count, waiters, stamp and discard mark, the start of a share and the end of
- * a marked one (`shared`), and the run state of a fill. It is held only while
- * those change or are read for a decision, never across a request or a wait.
+ * what a get touches: the index and each buffer's key, the release order, the
+ * empties and the list of all buffers, each buffer's holder, release count,
+ * waiters and discard mark, the end of a share that someone waits for
+ * (`shared`), and the run state of a fill. It is held only while those change
+ * or are read for a decision, never across a request or a wait. A share takes
+ * neither lock: it reads the index under RCU, and one word of the buffer,
+ * changed by compare-and-exchange, settles between it and whoever would change
+ * the buffer (READERS_SHUT).
  * `wb_lock`, a mutex, covers the write side: the dirty lists and every field
  * of the order the dirty marks give, and so every dirty mark, write, sync,
  * reserve and eviction of a dirty buffer. It is given up around every sleep, a
@@ -229,8 +232,13 @@ int dirty_background_ratio = 10;
 unsigned long dirty_background_bytes;
 int vm_dirty_ratio = 20;
 unsigned long vm_dirty_bytes;
-static uint32_t clock_stamp;
 static uint64_t stat_hits, stat_fills, stat_waits;
+/* The hits of shares (`bcache_share`), which take no lock: each processor
+ * counts its own, a cache line apart, and `bcache_stat_hits` adds them up. */
+static struct share_hits {
+    uint64_t n;
+    uint8_t line[56];
+} share_hits[NR_CPUS];
 /* Every buffer a walk of the cache's lists reads: the whole list, the release
  * order, the empties, a bucket of the index and a process's holds; and each
  * step a sync takes to put a block in its batch. It is what a get, a victim's
@@ -365,7 +373,13 @@ uint64_t bcache_marks(void)
 
 uint64_t bcache_stat_hits(void)
 {
-    return stat_hits;
+    uint64_t n = stat_hits;
+    int c;
+
+    for (c = 0; c < NR_CPUS; c++) {
+        n += share_hits[c].n;
+    }
+    return n;
 }
 uint64_t bcache_stat_fills(void)
 {
@@ -379,6 +393,16 @@ uint64_t bcache_stat_visits(void)
 {
     return stat_visits;
 }
+
+/* The marks in a buffer's `readers`, beside the count of those who read it in
+ * place. READERS_TOLD: its last reader must take `cache_spin` to leave, since
+ * someone waits for the readers' end or passed the buffer over for them.
+ * READERS_SHUT: nobody reads it and nobody may begin to, since a caller that
+ * may change it holds it, or it is empty, or off the cache's lists. A share
+ * takes no lock, so the step from no readers to this mark is what keeps it
+ * out (`shut`). */
+#define READERS_TOLD 0x80000000u
+#define READERS_SHUT 0x40000000u
 
 /** A buffer from the heap, empty and unheld, on the list; NULL when the
  * heap has no room for it. */
@@ -395,6 +419,7 @@ static struct bbuf *buffer_new(void)
         return 0;
     }
     b->holder = -1;
+    b->readers = READERS_SHUT;
     stat_ready++;
     wait_queue_init(&b->wq);
     b->prev = 0;
@@ -425,6 +450,10 @@ static struct bbuf *buffer_new(void)
  * table with a `cond_resched` between (lib/rhashtable.c:319-355). Until
  * the move ends, a buffer whose bucket of the old table has not been moved
  * is found there, and every other one in the new table (`bucket_head`).
+ *
+ * A share reads the index without the lock (`index_peek`), as Linux's
+ * `filemap_get_entry` walks a mapping's tree (mm/filemap.c:1917): a buffer
+ * and a table stay allocated for a grace period after they left it (rcu.h).
  */
 #define BHASH_FIRST       4096u
 #define BHASH_FIRST_SHIFT 12
@@ -438,6 +467,13 @@ static uint32_t bhash_retry;     /* buffers below which a refused table is not a
 static struct bbuf **bhash_from; /* the table a move empties, or NULL with none under way */
 static uint32_t from_shift;      /* its buckets' shift; it has 1 << from_shift */
 static uint32_t from_moved;      /* its buckets below this one have been moved */
+/* The table a move emptied, until the grace period after which it is freed
+ * (`table_free`); no other move begins before. */
+static struct old_table {
+    struct rcu_head rcu;
+    struct bbuf **table; /* NULL with none waiting */
+    uint32_t pages;
+} old_table;
 
 uint32_t bcache_buckets(void)
 {
@@ -482,11 +518,12 @@ static void index_add(struct bbuf *b)
     struct bbuf **head = bucket_head(b->dev, b->blk);
 
     b->hnext = *head;
-    *head = b;
+    rcu_assign_pointer(*head, b);
 }
 
 /** Take `b` out of the index before its device is cleared; an empty
- * buffer is in no bucket. */
+ * buffer is in no bucket. Its link stays, for a walk without the lock that
+ * is at `b` to go on by (`index_peek`). */
 static void index_del(struct bbuf *b)
 {
     struct bbuf **link;
@@ -498,7 +535,6 @@ static void index_del(struct bbuf *b)
         stat_visits++;
         if (*link == b) {
             *link = b->hnext;
-            b->hnext = 0;
             return;
         }
     }
@@ -518,14 +554,51 @@ static struct bbuf *index_find(const block_device_t *dev, uint64_t blk)
     return 0;
 }
 
+/* The buffers a look without the lock reads of a bucket, which holds one on
+ * average: a buffer keyed anew under the look leads it into another bucket,
+ * and only this bound ends a look that met that again and again. */
+#define PEEK_MOST 32
+
+/**
+ * `index_find` without `cache_spin`, in a read section (`rcu_read_lock`): the
+ * buffer found stays allocated until the section ends, but may have been
+ * keyed to another block by then, so the caller looks at its key again once
+ * it keeps the buffer. NULL for a block the cache lacks, and at times for one
+ * it has: while its bucket is moved to a larger table, or when a buffer
+ * before it was keyed anew under the look. The shift is read before the
+ * table and stored after it (`index_fit`), so it is never the larger one's
+ * for a smaller table.
+ */
+static struct bbuf *index_peek(const block_device_t *dev, uint64_t blk)
+{
+    uint32_t shift = *(volatile const uint32_t *)&bhash_shift;
+    struct bbuf **table, *b;
+    int n;
+
+    k_barrier();
+    table = rcu_dereference(struct bbuf *, bhash);
+    b = rcu_dereference(struct bbuf, table[bucket_in(dev, blk, shift)]);
+    for (n = 0; b && n < PEEK_MOST; n++) {
+        if (b->dev == dev && b->blk == blk) {
+            return b;
+        }
+        b = rcu_dereference(struct bbuf, b->hnext);
+    }
+    return 0;
+}
+
 /*
  * The release order and the empties.
  *
  * A keyed buffer is on the release-order list from its keying until it is
  * emptied, moved to the tail at each release, so the least recently
  * released buffer is at the head and a victim search reads from there
- * instead of comparing every buffer's stamp. A buffer keyed to nothing is
- * on the empties list and is the first choice for a fill.
+ * instead of comparing every buffer's age. A share, which takes no lock,
+ * leaves the buffer where it is and marks it (`used`); a walk that would take
+ * the buffer from the head moves it to the tail instead, once
+ * (`second_chance`), as Linux marks a folio read by `folio_mark_accessed`
+ * (mm/swap.c:481) and its reclaim passes over a marked one. A buffer keyed
+ * to nothing is on the empties list and is the first choice for a fill.
  */
 
 /** Take `b` off the release order; a buffer not on it is left alone. */
@@ -547,9 +620,11 @@ static void lru_del(struct bbuf *b)
     b->lru_next = 0;
 }
 
-/** Put `b` at the tail of the release order, the most recently released. */
+/** Put `b` at the tail of the release order, the most recently released,
+ * where its mark of a share ends. */
 static void lru_add_tail(struct bbuf *b)
 {
+    b->used = 0;
     b->lru_prev = lru_tail;
     b->lru_next = 0;
     if (lru_tail) {
@@ -768,11 +843,26 @@ static void set_clean(struct bbuf *b)
     dirty_unlink(b);
 }
 
-/** Take `b` off the index and the release order, keyed to nothing, and put
- * it on the empties; `cache_spin` is held, and `wb_lock` too unless `b` is
- * clean. */
+/** Panic when a reader may begin to read `b` (`shut`), whose bytes, key or
+ * memory the caller is about to change: a defect of the cache, looked for in
+ * the lock checker's kernel and in a host test. */
+static void check_shut(const struct bbuf *b)
+{
+#if defined(RACH2_LOCKDEP) || defined(RACH2_HOSTTEST)
+    if (b->readers != READERS_SHUT) {
+        k_panic("bcache: a buffer about to change is open to readers");
+    }
+#else
+    (void)b;
+#endif
+}
+
+/** Take `b`, shut to readers (`shut`), off the index and the release order,
+ * keyed to nothing, and put it on the empties; `cache_spin` is held, and
+ * `wb_lock` too unless `b` is clean. */
 static void make_empty(struct bbuf *b)
 {
+    check_shut(b);
     index_del(b);
     lru_del(b);
     b->dev = 0;
@@ -800,10 +890,11 @@ static struct bbuf *take_empty(void)
 
 /** An unheld buffer off the cache's lists and onto `*reap`, through its
  * `next`, for `buffers_reap` to give back to the heap once `cache_spin` is
- * let go: a clean keyed one, or an empty one the caller has taken off the
- * empties; `cache_spin` is held. */
+ * let go: a clean keyed one, shut to readers (`shut`), or an empty one the
+ * caller has taken off the empties; `cache_spin` is held. */
 static void buffer_unlink(struct bbuf *b, struct bbuf **reap)
 {
+    check_shut(b);
     stat_visits++;
     if (b->prev) {
         b->prev->next = b->next;
@@ -821,10 +912,20 @@ static void buffer_unlink(struct bbuf *b, struct bbuf **reap)
     *reap = b;
 }
 
+/** Free the buffer whose `rcu` is `head`, a grace period after it left the
+ * cache. */
+static void buffer_free(struct rcu_head *head)
+{
+    kfree((uint8_t *)head - offsetof(struct bbuf, rcu));
+}
+
 /** Give the buffers `buffer_unlink` put on `*reap` back to the heap, with
  * `cache_spin` let go, since a free of a page flushes every processor's
  * translations (`kfree_pages`), as Linux frees what its LRU scan isolated
- * after it lets `lru_lock` go (mm/vmscan.c:1966-1985). */
+ * after it lets `lru_lock` go (mm/vmscan.c:1966-1985). The page goes back at
+ * once, since only a reader reads it and the buffer is shut; the buffer
+ * itself a grace period later, since a look without the lock may be at it
+ * (`index_peek`). */
 static void buffers_reap(struct bbuf **reap)
 {
     while (*reap) {
@@ -833,7 +934,7 @@ static void buffers_reap(struct bbuf **reap)
         *reap = b->next;
         kfree_pages(b->data, 1);
         kfree(b->waits);
-        kfree(b);
+        call_rcu(&b->rcu, buffer_free);
     }
 }
 
@@ -842,6 +943,30 @@ static void buffers_reap(struct bbuf **reap)
  * Linux's LRU scan takes SWAP_CLUSTER_MAX pages at a time under `lru_lock`
  * (mm/vmscan.c:5729). */
 #define WALK_BATCH 32
+
+/**
+ * Whether a walk of the release order that would take `b` passes it over
+ * instead, since it was read in place since it last went to the tail
+ * (`used`): it goes to the tail again, without the mark. The walk goes on
+ * from `*next`, the buffer after `b`, which becomes `b` itself when `b` was
+ * the last. `*given` counts the chances the walk gave, from 0 at its begin,
+ * and past one for each buffer it gives no more, so that readers who mark the
+ * buffers as fast as the walk passes them do not keep it going. `cache_spin`
+ * is held.
+ */
+static int second_chance(struct bbuf *b, uint32_t *given, struct bbuf **next)
+{
+    if (!b->used || *given >= nbufs) {
+        return 0;
+    }
+    (*given)++;
+    lru_del(b);
+    lru_add_tail(b);
+    if (!*next) {
+        *next = b;
+    }
+    return 1;
+}
 
 /** Whether `b` is on the release order, which a buffer made empty or freed
  * leaves; `cache_spin` is held. */
@@ -892,30 +1017,41 @@ static struct bbuf *bufs_next(struct bbuf *b, uint32_t *n, uint32_t *flags)
 }
 
 /** Whether the buffers outnumber the index's buckets with no move under
- * way, for the caller to call `index_fit` once `cache_spin`, held, is let
- * go. */
+ * way and no table of an earlier one still to be freed, for the caller to
+ * call `index_fit` once `cache_spin`, held, is let go. */
 static int index_due(void)
 {
-    return !bhash_from && nbufs > bhash_size && nbufs >= bhash_retry;
+    return !bhash_from && !old_table.table && nbufs > bhash_size && nbufs >= bhash_retry;
+}
+
+/** Free the table a move of the index emptied, a grace period after it
+ * (`old_table`), with `cache_spin` let go as for every free of pages. */
+static void table_free(struct rcu_head *head)
+{
+    uint32_t flags;
+
+    (void)head;
+    kfree_pages(old_table.table, old_table.pages);
+    flags = cache_lock();
+    old_table.table = 0;
+    cache_unlock(flags);
 }
 
 /**
  * Give the index a bucket for each buffer the limit allows, once the
  * buffers outnumber its buckets: a table from the heap, every keyed buffer
  * moved to it a bucket of the old table at a time, and the old table given
- * back unless it is the first. The table is taken and the old one given
- * back with `cache_spin` let go, since a free of pages flushes every
- * processor's translations (`kfree_pages`), and the move lets the lock go
- * every WALK_BATCH buckets and buffers (`walk_pause`). A second caller
- * while a move is under way leaves it to the first. Called without
- * `cache_spin`.
+ * back a grace period later unless it is the first (`table_free`). The table
+ * is taken with `cache_spin` let go, and the move lets the lock go every
+ * WALK_BATCH buckets and buffers (`walk_pause`). A second caller while a move
+ * is under way leaves it to the first. Called without `cache_spin`.
  */
 static void index_fit(void)
 {
     uint32_t flags = cache_lock();
     uint32_t most = bcache_limit(), size = bhash_size, shift = bhash_shift;
-    uint32_t pages, from_pages = 0, n = 0;
-    struct bbuf **table, **from;
+    uint32_t pages, n = 0;
+    struct bbuf **table;
 
     if (!index_due()) {
         cache_unlock(flags);
@@ -944,7 +1080,7 @@ static void index_fit(void)
         cache_unlock(flags);
         return;
     }
-    if (bhash_from || bhash_size >= size) {
+    if (bhash_from || old_table.table || bhash_size >= size) {
         cache_unlock(flags);
         kfree_pages(table, pages);
         return;
@@ -952,8 +1088,9 @@ static void index_fit(void)
     bhash_from = bhash;
     from_shift = bhash_shift;
     from_moved = 0;
-    bhash = table;
+    rcu_assign_pointer(bhash, table);
     bhash_size = size;
+    k_barrier(); /* the table before its shift, for `index_peek` */
     bhash_shift = shift;
     while (from_moved < (1u << from_shift)) {
         struct bbuf *b = bhash_from[from_moved];
@@ -966,7 +1103,7 @@ static void index_fit(void)
             stat_visits++;
             n++;
             b->hnext = bhash[h];
-            bhash[h] = b;
+            rcu_assign_pointer(bhash[h], b);
             b = next;
         }
         if (++n >= WALK_BATCH) {
@@ -974,15 +1111,16 @@ static void index_fit(void)
             flags = walk_pause(0, 0, flags);
         }
     }
-    from = bhash_from;
-    if (from != bhash_first) {
-        from_pages =
+    if (bhash_from != bhash_first) {
+        old_table.table = bhash_from;
+        old_table.pages =
             (uint32_t)((((size_t)1 << from_shift) * sizeof(*table) + PAGE_SIZE - 1) / PAGE_SIZE);
     }
     bhash_from = 0;
+    n = old_table.table != 0;
     cache_unlock(flags);
-    if (from_pages) {
-        kfree_pages(from, from_pages);
+    if (n) {
+        call_rcu(&old_table.rcu, table_free);
     }
 }
 
@@ -1012,7 +1150,7 @@ static struct bbuf **held_list(void)
 
 /** Mark `b`, which nobody holds, held by the caller and put it on the
  * caller's list; `cache_spin` is held. */
-static void hold(struct bbuf *b)
+static void hold_link(struct bbuf *b)
 {
     struct bbuf **head = held_list();
 
@@ -1021,29 +1159,41 @@ static void hold(struct bbuf *b)
     *head = b;
 }
 
-/** `hold` for a write-out, which stores nothing in `b` until it lets it go,
- * so that readers may share it meanwhile; `cache_spin` is held. */
+/** Hold `b`, which the caller has taken (`take`) or found empty, for a caller
+ * that may change it; `cache_spin` is held. */
+static void hold(struct bbuf *b)
+{
+    check_shut(b);
+    hold_link(b);
+}
+
+/** Hold `b`, which nobody holds, for a write-out, which stores nothing in it
+ * until it lets it go, so that readers may share it meanwhile; `cache_spin`
+ * is held. */
 static void hold_writing(struct bbuf *b)
 {
-    hold(b);
+    hold_link(b);
     b->writing = 1;
 }
 
 static int write_barred(const struct bbuf *b);
 
-/* The mark in a buffer's `readers` that its last reader must take
- * `cache_spin` to leave, since someone waits for the readers' end or passed
- * the buffer over for them. */
-#define READERS_TOLD 0x80000000u
+/** Whether others read `b` in place (`bcache_share`) at this moment. One may
+ * begin to right after, unless `b` is shut (`shut`). */
+static int read_in_place(const struct bbuf *b)
+{
+    return (b->readers & ~READERS_SHUT) != 0;
+}
 
-/** Whether others read `b` in place (`bcache_share`), under `cache_spin`,
- * which new readers take. The last of those found leaves under it too
- * (READERS_TOLD) and does what the end of a hold does. */
+/** `read_in_place` for a caller that would wait for the readers' end or passes
+ * `b` over for them, under `cache_spin`: the last of those found leaves under
+ * it too (READERS_TOLD) and does what the end of a hold does, and no new one
+ * comes before. */
 static int shared(struct bbuf *b)
 {
     uint32_t seen = b->readers;
 
-    while (seen != 0 && !(seen & READERS_TOLD)) {
+    while (seen != 0 && !(seen & (READERS_TOLD | READERS_SHUT))) {
         uint32_t was = arch_atomic_cmpxchg(&b->readers, seen, seen | READERS_TOLD);
 
         if (was == seen) {
@@ -1051,7 +1201,27 @@ static int shared(struct bbuf *b)
         }
         seen = was;
     }
-    return seen != 0;
+    return (seen & ~READERS_SHUT) != 0;
+}
+
+/** Shut `b` to readers (READERS_SHUT) when nobody reads it: 1, or 0 with `b`
+ * as it was. A share counts itself in the same word by the same step, so it
+ * comes before, and is seen, or finds the mark. `cache_spin` is held. */
+static int shut_unread(struct bbuf *b)
+{
+    return b->readers == READERS_SHUT || arch_atomic_cmpxchg(&b->readers, 0, READERS_SHUT) == 0;
+}
+
+/** `shut_unread` for a caller that waits for the readers it finds or leaves
+ * `b` to the last of them (`shared`). */
+static int shut(struct bbuf *b)
+{
+    while (!shut_unread(b)) {
+        if (shared(b)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /** Whether a caller that may change `b`, or take its buffer, has to wait: it is
@@ -1061,11 +1231,23 @@ static int taken(struct bbuf *b)
     return b->holder != -1 || shared(b);
 }
 
-/** Take `b` off the caller's list and mark it unheld, counted in `fit_gos`
- * when it is not kept for a fill and is clean or dirty with a write that is
- * not barred; `cache_spin` is held. */
+/** Take `b` for a change of its bytes or its key: 1 with `b` held by nobody
+ * and shut to readers (`shut`), or 0 when it is `taken`. `cache_spin` is held,
+ * and the caller holds the buffer, empties it or frees it before the lock
+ * goes. */
+static int take(struct bbuf *b)
+{
+    return b->holder == -1 && shut(b);
+}
+
+/** Take `b` off the caller's list and mark it unheld, open to readers again
+ * unless it is to be dropped (`discard`), counted in `fit_gos` when it is not
+ * kept for a fill and is clean or dirty with a write that is not barred;
+ * `cache_spin` is held. A write-out's hold left it open, and the count of
+ * those who read it as it is. */
 static void unhold(struct bbuf *b)
 {
+    int open = !b->writing && !b->discard;
     struct bbuf **link;
 
     if (b != fill_keep && (!b->dirty || !write_barred(b))) {
@@ -1084,6 +1266,10 @@ static void unhold(struct bbuf *b)
     b->writing = 0;
     b->releases++;
     stat_ready++;
+    if (open) {
+        k_barrier(); /* the bytes and the key before the word that opens them */
+        b->readers = 0;
+    }
 }
 
 /**
@@ -1313,7 +1499,7 @@ static void wait_unheld(struct bbuf *b, uint32_t flags)
 static int try_hold(struct bbuf *b)
 {
     uint32_t flags = cache_lock();
-    int got = !taken(b);
+    int got = take(b);
 
     if (got) {
         hold(b);
@@ -2296,7 +2482,7 @@ static void let_go(struct bbuf *b)
     int done;
 
     unhold_wake(b, &cpus);
-    if (b->discard && !shared(b)) {
+    if (b->discard && shut(b)) {
         make_empty(b);
     }
     done = version_done(b);
@@ -2904,57 +3090,6 @@ static int victim_fit(struct bbuf *b, block_device_t *filling, struct first_ask 
     return !ask->pending;
 }
 
-/**
- * The least recently released buffer a miss for a block of `filling` may
- * take (`victim_fit`), or NULL when there is none.
- *
- * Each buffer passed over is moved to the tail of the release order, so
- * that the next search does not read it again before every buffer now
- * ahead of it has been taken or passed over too. A miss on a full cache
- * then reads the buffer it takes and those it passes over, and a buffer
- * that stays unfit, such as one whose device fails its writes, costs a
- * read for each turn of the whole cache and not one for every miss. The
- * search stops once `*passed`, the buffers the caller's search has passed
- * over, reaches the count of buffers, which means every buffer was passed
- * over. It reads at most WALK_BATCH buffers in one call and then answers
- * NULL with `*more` set, for the caller to let `cache_spin` go and search
- * again, as Linux's LRU scan goes a batch at a time. A buffer let go
- * meanwhile may have been passed over and moved behind the search, fit
- * now, so a turn that ends with nothing taken is followed by another when
- * something was let go during it (`victim_any`). With `clean` set only a
- * clean buffer is taken. A dirty image a buffer passed over waits for is
- * answered in its place (`victim_fit`), for the caller to write, since an
- * image is never keyed: the write lets the buffer that waited be taken by
- * a later search. `cache_spin` is held, and `wb_lock`, which the tests of
- * a dirty buffer read under, unless `clean` is set.
- */
-static struct bbuf *victim_find(block_device_t *filling, uint32_t *passed, int *more, int clean)
-{
-    struct first_ask ask = {0, 0};
-    struct bbuf *b, *image;
-    int n = 0;
-
-    *more = 0;
-    while ((b = lru_head) != 0 && *passed < nbufs) {
-        if (n++ == WALK_BATCH) {
-            *more = 1;
-            return 0;
-        }
-        stat_visits++;
-        image = 0;
-        if (victim_fit(b, filling, &ask, clean, &image)) {
-            return b;
-        }
-        if (image) {
-            return image;
-        }
-        lru_del(b);
-        lru_add_tail(b);
-        (*passed)++;
-    }
-    return 0;
-}
-
 /* How many times a victim search retries a turn in which no buffer went fit
  * before a miss looks for a holder to wait for. Linux's allocator counts
  * only reclaim loops that made no progress, setting the count to 0 after one
@@ -2970,7 +3105,65 @@ struct victim_search {
     int idle;        /* the turns in a row in which no buffer went fit */
     int ended;       /* a turn has just ended: the caller gives way */
     int clean;       /* it takes a clean buffer alone, without `wb_lock` */
+    uint32_t given;  /* the second chances it gave (`second_chance`) */
 };
+
+/**
+ * The least recently released buffer the search `s` of a miss for a block of
+ * `filling` may take (`victim_fit`), or NULL when there is none. One read in
+ * place since its last release is moved to the tail first (`second_chance`)
+ * and is not counted as passed over, since the turn may take it yet.
+ *
+ * Each buffer passed over is moved to the tail of the release order, so
+ * that the next search does not read it again before every buffer now
+ * ahead of it has been taken or passed over too. A miss on a full cache
+ * then reads the buffer it takes and those it passes over, and a buffer
+ * that stays unfit, such as one whose device fails its writes, costs a
+ * read for each turn of the whole cache and not one for every miss. The
+ * search stops once `s->passed`, the buffers it has passed over in this
+ * turn, reaches the count of buffers, which means every buffer was passed
+ * over. It reads at most WALK_BATCH buffers in one call and then answers
+ * NULL with `*more` set, for the caller to let `cache_spin` go and search
+ * again, as Linux's LRU scan goes a batch at a time. A buffer let go
+ * meanwhile may have been passed over and moved behind the search, fit
+ * now, so a turn that ends with nothing taken is followed by another when
+ * something was let go during it (`victim_any`). With `s->clean` set only a
+ * clean buffer is taken. A dirty image a buffer passed over waits for is
+ * answered in its place (`victim_fit`), for the caller to write, since an
+ * image is never keyed: the write lets the buffer that waited be taken by
+ * a later search. `cache_spin` is held, and `wb_lock`, which the tests of
+ * a dirty buffer read under, unless `s->clean` is set.
+ */
+static struct bbuf *victim_find(block_device_t *filling, struct victim_search *s, int *more)
+{
+    struct first_ask ask = {0, 0};
+    struct bbuf *b, *image, *next;
+    int n = 0;
+
+    *more = 0;
+    while ((b = lru_head) != 0 && s->passed < nbufs) {
+        if (n++ == WALK_BATCH) {
+            *more = 1;
+            return 0;
+        }
+        stat_visits++;
+        next = b;
+        if (second_chance(b, &s->given, &next)) {
+            continue;
+        }
+        image = 0;
+        if (victim_fit(b, filling, &ask, s->clean, &image)) {
+            return b;
+        }
+        if (image) {
+            return image;
+        }
+        lru_del(b);
+        lru_add_tail(b);
+        s->passed++;
+    }
+    return 0;
+}
 
 /**
  * The victim a miss takes under `wb_lock`, or with interrupts off without
@@ -3018,7 +3211,7 @@ static struct bbuf *victim_any(block_device_t *filling, struct victim_search *s,
     if (s->passed == 0) {
         s->begun = fit_gos;
     }
-    b = victim_find(filling, &s->passed, more, s->clean);
+    b = victim_find(filling, s, more);
     if (b || *more || s->passed == 0) {
         return b;
     }
@@ -3123,14 +3316,17 @@ static void search_pause(struct victim_search *s, uint32_t flags)
  * while the cache is under its limit, or, with `look` set, the least
  * recently released clean buffer among the first CLEAN_LOOK of the release
  * order that nobody holds and no fill keeps; NULL otherwise, for the search
- * under `wb_lock`, which writes a dirty one. A buffer nobody holds stays
+ * under `wb_lock`, which writes a dirty one. A buffer read in place since its
+ * last release goes to the tail (`second_chance`), and the first of them is
+ * the answer when the look meets no other. A buffer nobody holds stays
  * clean while `cache_spin` is held, since only a holder marks one dirty.
  * `cache_spin` is held.
  */
 static struct bbuf *victim_clean(int look)
 {
-    struct bbuf *b = take_empty();
-    int n = 0;
+    struct bbuf *b = take_empty(), *next, *spared = 0;
+    uint32_t given = 0;
+    int n;
 
     if (!b && may_grow()) {
         b = buffer_new();
@@ -3138,13 +3334,19 @@ static struct bbuf *victim_clean(int look)
     if (b || !look) {
         return b;
     }
-    for (b = lru_head; b && n < CLEAN_LOOK; b = b->lru_next, n++) {
+    for (b = lru_head, n = 0; b && n < CLEAN_LOOK; b = next, n++) {
         stat_visits++;
-        if (b != fill_keep && !b->dirty && !taken(b)) {
+        next = b->lru_next;
+        if (b == fill_keep || b->dirty || b->holder != -1) {
+            continue;
+        }
+        if (second_chance(b, &given, &next)) {
+            spared = spared ? spared : b;
+        } else if (!shared(b)) {
             return b;
         }
     }
-    return 0;
+    return spared && !shared(spared) ? spared : 0;
 }
 
 /**
@@ -3200,12 +3402,21 @@ again:
     return wrote;
 }
 
+/* A look without the lock answers when it finds the block, and one under it
+ * otherwise, since the first may miss a block the cache has (`index_peek`). */
 int bcache_cached(block_device_t *dev, uint64_t blk)
 {
-    uint32_t flags = cache_lock();
-    int cached = index_find(dev, blk) != 0;
+    uint32_t flags;
+    int cached;
 
-    cache_unlock(flags);
+    rcu_read_lock();
+    cached = index_peek(dev, blk) != 0;
+    rcu_read_unlock();
+    if (!cached) {
+        flags = cache_lock();
+        cached = index_find(dev, blk) != 0;
+        cache_unlock(flags);
+    }
     return cached;
 }
 
@@ -3214,7 +3425,7 @@ void bcache_forget(block_device_t *dev, uint64_t blk)
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
 
-    if (b && !b->dirty && !taken(b)) {
+    if (b && !b->dirty && take(b)) {
         make_empty(b);
     }
     cache_unlock(flags);
@@ -3368,19 +3579,30 @@ int bcache_busy(block_device_t *dev, uint64_t blk)
 {
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
-    int busy = b != 0 && taken(b);
+    int busy = b != 0 && (b->holder != -1 || read_in_place(b));
 
     cache_unlock(flags);
     return busy;
 }
 
+/* The look without the lock answers for a block it finds open and unread, and
+ * the one under it otherwise, as in `bcache_cached`. */
 int bcache_ready(block_device_t *dev, uint64_t blk)
 {
-    uint32_t flags = cache_lock();
-    struct bbuf *b = index_find(dev, blk);
-    int ready = b != 0 && !taken(b);
+    const struct bbuf *b;
+    uint32_t flags;
+    int ready;
 
-    cache_unlock(flags);
+    rcu_read_lock();
+    b = index_peek(dev, blk);
+    ready = b != 0 && b->readers == 0 && b->holder == -1;
+    rcu_read_unlock();
+    if (!ready) {
+        flags = cache_lock();
+        b = index_find(dev, blk);
+        ready = b != 0 && b->holder == -1 && !read_in_place(b);
+        cache_unlock(flags);
+    }
     return ready;
 }
 
@@ -3449,8 +3671,9 @@ struct bbuf *bcache_get_status(block_device_t *dev, uint64_t blk, int blank, int
 }
 
 /**
- * Key clean buffer `b` to block `blk` of `dev` and hold it, under
- * `cache_spin`; its bytes are not yet the block's.
+ * Key the clean buffer `b`, which the caller has taken (`take`), to block
+ * `blk` of `dev` and hold it, under `cache_spin`; its bytes are not yet the
+ * block's.
  */
 static void key_held(struct bbuf *b, block_device_t *dev, uint64_t blk)
 {
@@ -3466,6 +3689,36 @@ static void key_held(struct bbuf *b, block_device_t *dev, uint64_t blk)
     b->discard = 0;
     hold(b);
     b->bytes = block_bytes(dev, blk);
+}
+
+/**
+ * Take the clean buffer `victim`, which a miss's search found, key it to block
+ * `blk` of `dev` and hold it, and let the locks go: `cache_spin`, taken with
+ * `flags`, and `wb_lock` when `*wb` says the caller has it, which is cleared.
+ * Moves the index to a larger table when it is due (`index_fit`). 1, or 0 with
+ * `cache_spin` alone let go when a reader came to the buffer since the search
+ * looked at it.
+ */
+static int victim_key(struct bbuf *victim, block_device_t *dev, uint64_t blk, uint32_t flags,
+                      int *wb)
+{
+    int grow;
+
+    if (!take(victim)) {
+        cache_unlock(flags);
+        return 0;
+    }
+    key_held(victim, dev, blk);
+    grow = index_due();
+    cache_unlock(flags);
+    if (*wb) {
+        wb_give();
+        *wb = 0;
+    }
+    if (grow) {
+        index_fit();
+    }
+    return 1;
 }
 
 /**
@@ -3487,6 +3740,7 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
     if ((read_check && read_check() != 0) ||
         device_read(dev, blk * BCACHE_BLOCK_SECTORS, b->bytes / BLOCK_SECTOR_SIZE, b->data) != 0) {
         flags = cache_lock();
+        b->discard = 1; /* no reader finds the bytes the read left */
         unhold_wake(b, &cpus);
         make_empty(b);
         cache_unlock(flags);
@@ -3541,10 +3795,10 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
  */
 static struct bbuf *get(block_device_t *dev, uint64_t blk, int blank, int *fresh, int *error)
 {
-    struct victim_search search = {0, 0, 0, 0, 0};
+    struct victim_search search = {0, 0, 0, 0, 0, 0};
     struct bbuf *victim, *b;
     uint32_t flags;
-    int wb = 0, filled = blank, more, grow;
+    int wb = 0, filled = blank, more;
 
     *error = -EIO;
     if (fresh) {
@@ -3560,7 +3814,7 @@ again:
     flags = cache_lock();
     b = index_find(dev, blk);
     if (b) {
-        if (taken(b)) {
+        if (!take(b)) {
             stat_waits++;
             wait_unheld(b, flags);
             goto again;
@@ -3615,15 +3869,8 @@ again:
             goto again;
         }
     }
-    key_held(victim, dev, blk);
-    grow = index_due();
-    cache_unlock(flags);
-    if (wb) {
-        wb_give();
-        wb = 0;
-    }
-    if (grow) {
-        index_fit();
+    if (!victim_key(victim, dev, blk, flags, &wb)) {
+        goto again;
     }
     if (fresh) {
         *fresh = 1;
@@ -3713,6 +3960,7 @@ static int fill_run(block_device_t *dev, uint64_t blk)
         if (fresh && write_gen != gen) {
             uint64_t cpus = 0;
 
+            b->discard = 1;
             unhold_wake(b, &cpus);
             make_empty(b);
             cache_unlock(flags);
@@ -3756,11 +4004,9 @@ static int fill_run_checked(block_device_t *dev, uint64_t blk)
     return fill_run(dev, blk);
 }
 
-/* The stamp orders the buffers for the shrink; the release order is the
- * list. A discarded buffer is emptied, which drops a dirty one's mark and
- * so takes `wb_lock` first; while the caller holds the buffer only its own
- * mark makes it dirty, so a look under `cache_spin` that finds it clean
- * holds. */
+/* A discarded buffer is emptied, which drops a dirty one's mark and so takes
+ * `wb_lock` first; while the caller holds the buffer only its own mark makes
+ * it dirty, so a look under `cache_spin` that finds it clean holds. */
 void bcache_release(struct bbuf *b)
 {
     uint64_t cpus = 0;
@@ -3780,7 +4026,6 @@ again:
         goto again;
     }
     unhold_wake(b, &cpus);
-    b->stamp = ++clock_stamp;
     if (b->discard) {
         make_empty(b);
     } else if (b->dev) {
@@ -3794,26 +4039,50 @@ again:
     sched_kick_cpus(cpus);
 }
 
-/* A buffer marked for its last reader (READERS_TOLD) takes no more, so that
- * whoever waits for its readers is not passed by new ones for ever. */
+/** Count one more reader of `b`: 1, or 0 when `b` is shut or marked for its
+ * last reader (READERS_SHUT, READERS_TOLD), so that whoever waits for its
+ * readers is not passed by new ones for ever. */
+static int reader_enter(struct bbuf *b)
+{
+    uint32_t seen = b->readers;
+
+    while (!(seen & (READERS_TOLD | READERS_SHUT))) {
+        uint32_t was = arch_atomic_cmpxchg(&b->readers, seen, seen + 1);
+
+        if (was == seen) {
+            return 1;
+        }
+        seen = was;
+    }
+    return 0;
+}
+
+/* A share takes no lock, as Linux's `filemap_get_entry` (mm/filemap.c:1917):
+ * it finds the buffer in a read section, counts itself, and only then asks
+ * whether the buffer is still the block's, since from there on nobody keys it
+ * anew, empties it or frees it. A block the look misses though the cache has
+ * it (`index_peek`) is served by a get, as one held for a change is. */
 struct bbuf *bcache_share(block_device_t *dev, uint64_t blk)
 {
-    uint32_t flags = cache_lock();
-    struct bbuf *b = index_find(dev, blk);
-    uint32_t seen;
+    struct bbuf *b;
 
-    if (!b || b->discard || (b->holder != -1 && !b->writing) || (b->readers & READERS_TOLD)) {
-        cache_unlock(flags);
+    rcu_read_lock();
+    b = index_peek(dev, blk);
+    if (b && !reader_enter(b)) {
+        b = 0;
+    }
+    rcu_read_unlock();
+    if (!b) {
         return 0;
     }
-    do {
-        seen = b->readers;
-    } while (arch_atomic_cmpxchg(&b->readers, seen, seen + 1) != seen);
-    stat_hits++;
-    b->stamp = ++clock_stamp;
-    lru_del(b);
-    lru_add_tail(b);
-    cache_unlock(flags);
+    if (b->dev != dev || b->blk != blk || b->discard) {
+        bcache_unshare(b);
+        return 0;
+    }
+    if (!b->used) {
+        b->used = 1;
+    }
+    share_hits[arch_cpu_id()].n++;
     return b;
 }
 
@@ -3843,14 +4112,16 @@ void bcache_unshare(struct bbuf *b)
     flags = cache_lock();
     b->readers--;
     if (b->readers == READERS_TOLD) {
-        b->readers = 0;
+        int drop = b->holder == -1 && b->discard && !b->dirty;
+
+        b->readers = drop ? READERS_SHUT : 0;
         b->releases++;
         stat_ready++;
         if (b->holder == -1) {
             fit_gos++;
-            if (b->discard && !b->dirty) {
-                make_empty(b);
-            }
+        }
+        if (drop) {
+            make_empty(b);
         }
         if (b->waiters > 0) {
             wq_wake_all_deferred(&b->wq, &cpus);
@@ -5776,7 +6047,7 @@ void bcache_device_gone(block_device_t *dev)
         }
         (void)versions_drop(b, &reap);
         set_clean(b);
-        if (taken(b)) {
+        if (!take(b)) {
             b->discard = 1;
             continue;
         }
@@ -5797,7 +6068,7 @@ int bcache_device_holds(block_device_t *dev)
 
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
-        if (b->dev == dev && (b->holder != -1 || b->readers != 0)) {
+        if (b->dev == dev && (b->holder != -1 || read_in_place(b))) {
             held++;
         }
     }
@@ -5818,11 +6089,11 @@ int bcache_device_holds(block_device_t *dev)
 static struct bbuf *shrink_dirty(uint32_t *flags, uint32_t scan)
 {
     struct first_ask ask = {0, 0};
-    struct bbuf *b, *image;
-    uint32_t n = 0;
+    struct bbuf *b, *image, *next;
+    uint32_t n = 0, given = 0;
     int fit;
 
-    for (b = lru_head; b && n < scan; b = b->lru_next) {
+    for (b = lru_head; b && n < scan; b = next) {
         if (++n % WALK_BATCH == 0) {
             *flags = walk_pause(b, 0, *flags);
             if (!on_lru(b)) {
@@ -5830,7 +6101,8 @@ static struct bbuf *shrink_dirty(uint32_t *flags, uint32_t scan)
             }
         }
         stat_visits++;
-        if (!b->dirty) {
+        next = b->lru_next;
+        if (!b->dirty || second_chance(b, &given, &next)) {
             continue;
         }
         image = 0;
@@ -5873,7 +6145,7 @@ static int shrink_written(struct bbuf *b, int wrote)
         }
         return done;
     }
-    if (!wrote || b->dirty || b->holder != -1 || b->waiters > 0 || !b->dev || b->readers != 0) {
+    if (!wrote || b->dirty || b->holder != -1 || b->waiters > 0 || !b->dev || !shut_unread(b)) {
         cache_unlock(flags);
         return 0;
     }
@@ -5952,20 +6224,22 @@ static uint32_t scan_empties(uint32_t want, uint32_t scan, uint32_t *got, uint32
 }
 
 /** The walk of the release order for `bcache_scan`, oldest first: frees
- * clean buffers nobody holds or waits for, as `scan_empties` frees the
- * empties. It ends where the buffer it goes on from left the order while
- * `cache_spin` was let go. */
+ * clean buffers nobody holds, reads or waits for, as `scan_empties` frees the
+ * empties, and one read in place since its last release only when it meets it
+ * again (`second_chance`). It ends where the buffer it goes on from left the
+ * order while `cache_spin` was let go. */
 static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t *seen,
                            struct bbuf **reap, uint32_t flags)
 {
     struct bbuf *b, *next;
-    uint32_t n = 0;
+    uint32_t n = 0, given = 0;
 
     for (b = lru_head; b && *got < want && *seen < scan; b = next) {
         next = b->lru_next;
         stat_visits++;
         (*seen)++;
-        if (!b->dirty && b->holder == -1 && b->waiters == 0 && b->readers == 0) {
+        if (!b->dirty && !second_chance(b, &given, &next) && b->holder == -1 && b->waiters == 0 &&
+            shut_unread(b)) {
             buffer_unlink(b, reap);
             (*got)++;
         }
@@ -6064,14 +6338,14 @@ static struct bbuf *reserve_walk(block_device_t *dev, uint32_t want, uint32_t *r
 {
     struct first_ask ask = {0, 0};
     uint32_t limit = bcache_limit(), flags = cache_lock();
-    uint32_t have = nbufs < limit ? limit - nbufs : 0, n = 0;
-    struct bbuf *b, *image;
+    uint32_t have = nbufs < limit ? limit - nbufs : 0, n = 0, given = 0;
+    struct bbuf *b, *image, *next;
 
     if (have > want) {
         have = want;
     }
     have += nempties < want - have ? nempties : want - have;
-    for (b = lru_head; b && have < want; b = b->lru_next) {
+    for (b = lru_head; b && have < want; b = next) {
         if (++n % WALK_BATCH == 0) {
             flags = walk_pause(b, 0, flags);
             if (!on_lru(b)) {
@@ -6079,6 +6353,10 @@ static struct bbuf *reserve_walk(block_device_t *dev, uint32_t want, uint32_t *r
             }
         }
         stat_visits++;
+        next = b->lru_next;
+        if (second_chance(b, &given, &next)) {
+            continue;
+        }
         image = 0;
         if (!victim_fit(b, dev, &ask, 0, &image)) {
             if (image) {
@@ -6172,7 +6450,7 @@ int bcache_drop(block_device_t *dev)
             dropped++;
             set_clean(b);
         }
-        if (taken(b)) {
+        if (!take(b)) {
             b->discard = 1;
             continue;
         }
@@ -6203,7 +6481,7 @@ int bcache_invalidate(block_device_t *dev)
 
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
-        if (b->dev == dev && (b->holder != -1 || b->readers != 0 || b->dirty)) {
+        if (b->dev == dev && (b->holder != -1 || read_in_place(b) || b->dirty)) {
             cache_unlock(flags);
             return -EBUSY;
         }
@@ -6213,7 +6491,7 @@ int bcache_invalidate(block_device_t *dev)
         if (b->dev != dev) {
             continue;
         }
-        if (taken(b)) {
+        if (b->dirty ? taken(b) : !take(b)) {
             b->discard = 1;
         } else if (!b->dirty) {
             make_empty(b);

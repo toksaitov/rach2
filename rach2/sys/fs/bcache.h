@@ -2,6 +2,7 @@
 #define _BCACHE_H_
 
 #include "../block/block.h"
+#include "../lib/rcu.h"
 #include "../proc/wait_queue.h"
 
 /*
@@ -38,11 +39,12 @@
  * reserve let a caller's big lock go for their length and take it back
  * before they return, as each of their requests' sleeps lets it go, so that
  * their walks of the dirty buffers hold up no caller of the lock. A get that
- * finds its block cached, or a clean buffer to fill, a release, a share, an
- * invalidation and the questions `bcache_cached`, `bcache_state`,
- * `bcache_copy_cached`, `bcache_ready`, `bcache_busy`,
- * `bcache_wait_unheld` and `bcache_wait_unheld_killable` take the cache's
- * spinlock for their bookkeeping. A dirty mark, a write, a sync, a
+ * finds its block cached, or a clean buffer to fill, a release, an
+ * invalidation and the questions `bcache_state`, `bcache_copy_cached`,
+ * `bcache_busy`, `bcache_wait_unheld` and `bcache_wait_unheld_killable` take
+ * the cache's spinlock for their bookkeeping. A share takes no lock, and its
+ * end takes the spinlock only when someone waits for it; `bcache_cached` and
+ * `bcache_ready` take it only to answer no. A dirty mark, a write, a sync, a
  * reserve, the writes of a shrink, the removal of a device, the release of
  * a dirty buffer that a removal or an invalidation marked to drop, and a
  * get that searches the cache for a victim, which it may write, take the
@@ -96,9 +98,11 @@ struct bbuf {
     int writing;                /* its holder only writes it out and stores
                                  * nothing in it (`bcache_share`) */
     volatile uint32_t readers;  /* those who read it in place (`bcache_share`),
-                                 * marked for the last (bcache.c, `shared`) */
+                                 * with a mark for the last and one that keeps
+                                 * all out (bcache.c, READERS_TOLD) */
     uint64_t releases;          /* holds ended, under cache_spin; kept across reuse */
-    uint32_t stamp;             /* last release, for least-recently-released */
+    int used;                   /* read in place since it last went to the tail
+                                 * of the release order; set without a lock */
     int waiters;                /* processes waiting for the hold to end, woken or not */
     int write_failed;           /* its last write failed: not a victim until one succeeds */
     int order;                  /* BCACHE_ORDER_FIRST, BCACHE_ORDER_AFTER or 0 */
@@ -141,6 +145,7 @@ struct bbuf {
     struct dirty_list *kin;
     struct bbuf *kin_prev;
     struct bbuf *kin_next;
+    struct rcu_head rcu; /* its free, a grace period after it left the cache */
 };
 
 /* The orders a dirty buffer waits for: each a block, by its buffer, as it
@@ -198,18 +203,21 @@ void bcache_release(struct bbuf *b);
  * Share `dev`'s cached block `blk` with other readers, to read its bytes in
  * place: the buffer, which `bcache_unshare` gives back, or NULL for a block
  * that is absent, discarded, held by a caller that may change it or waited
- * for by one, which `bcache_get` then serves. The bytes stay as they are
- * until then: a get of the block waits for its readers, as Linux's writer of
- * an rw_semaphore does, and the buffer is not reused. A write-out goes on
+ * for by one, which `bcache_get` then serves, as it does one the look missed:
+ * no lock is taken, so a block that is cached is missed now and then, while
+ * the index is moved to a larger table or a buffer in its bucket is given to
+ * another block. The bytes stay as they are until the caller gives the share
+ * back: a get of the block waits for its readers, as Linux's writer of an
+ * rw_semaphore does, and the buffer is not reused. A write-out goes on
  * beside them, since it stores nothing in it, and does not keep them out: it
  * holds a block that waits for others until all of them are written and the
  * disk is flushed (`write_follower`), seconds for the block of a directory
  * that names a new large file, and a reader has no part in that order, as
  * Linux's `sb_bread` returns a buffer under write-back at once when it is up
- * to date. A share counts as a use for the
- * release order. Never sleeps. Until the caller gives it back it must not
- * sleep, take a buffer or wait for a lock whose holder may, since that holder
- * may be waiting for the readers.
+ * to date. A share counts as a use for the release order: a miss or a shrink
+ * that comes to the buffer to take it passes it over once. Never sleeps. Until
+ * the caller gives it back it must not sleep, take a buffer or wait for a lock
+ * whose holder may, since that holder may be waiting for the readers.
  */
 struct bbuf *bcache_share(block_device_t *dev, uint64_t blk);
 

@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/rcu_none.c
  *
  * The cache counts every buffer a walk of one of its lists reads
  * (`bcache_stat_visits`), and these rows hold that count under bounds that
