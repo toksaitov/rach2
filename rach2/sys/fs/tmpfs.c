@@ -56,9 +56,12 @@
 #define INODE_SPACE 1024u
 #define XATTR_SPACE 40u
 
-/* The most names of a directory `tmpfs_lookup_rcu` compares, since a grace
- * period waits for it; a larger directory is left to `tmpfs_lookup`. */
-#define WALK_NAMES 128u
+/* The chains of the table of names: the least, and the most a machine with
+ * more memory gets, one for each NAMES_FRAMES of its frames, both powers of
+ * two. */
+#define NAMES_LEAST  1024u
+#define NAMES_MOST   (1u << 18)
+#define NAMES_FRAMES 64u
 
 struct tmpfs_node;
 struct tmpfs_mount;
@@ -75,12 +78,18 @@ struct tmpfs_xattr {
 
 /* A name in a directory. `off` is its place there, which readdir's cursor
  * counts: 2 on, rising along the list, and kept while the name is there, so
- * a name removed during a listing moves no other. */
+ * a name removed during a listing moves no other. A lookup finds it on a chain
+ * of the table of names (`find`) by its directory and the name. */
 struct tmpfs_dirent {
-    struct rcu_head rcu; /* first, so that the callback's head is the block */
-    struct tmpfs_dirent *next;
+    struct rcu_head rcu;       /* first, so that the callback's head is the block */
+    struct tmpfs_dirent *next; /* the directory's list, in order */
+    struct tmpfs_dirent *prev;
+    struct tmpfs_dirent *hnext; /* the chain, left as it was once out, for a walk on it */
+    struct tmpfs_dirent **hat;  /* the link of the chain that points at the entry */
+    const struct tmpfs_node *dir;
     struct tmpfs_node *node;
     char *name;
+    uint32_t hash; /* `name_hash` of the two */
     uint32_t off;
 };
 
@@ -96,17 +105,17 @@ struct tmpfs_dirent {
  * owners and the times, which one call changes together and i686 stores in
  * halves, whole by `moves` (`tmpfs_getattr`), and the rest a word each.
  *
- * A walk without the big lock reads `entries` under RCU with no lock, and
- * judges by `mode`, `uid` and `gid`, and under the mount's `walk` by
- * `acl.access` when the node has one; it takes the first hold and gives back
- * the last under `walk`. So these and `links` change under `walk`, besides
- * the big lock, and what one call changes of the four that judge changes in
- * one hold; `refs` changes in atomic steps (`node_ref`).
+ * A walk without the big lock finds a name in the table under RCU with no lock
+ * (`find`), and judges by `mode`, `uid` and `gid`, and under the mount's
+ * `walk` by `acl.access` when the node has one; it takes the first hold and
+ * gives back the last under `walk`. So these and `links` change under `walk`,
+ * besides the big lock, and what one call changes of the four that judge
+ * changes in one hold; `refs` changes in atomic steps (`node_ref`).
  */
 struct tmpfs_node {
     struct rcu_head rcu;       /* first, so that the callback's head is the block */
     struct tmpfs_node *parent; /* a directory's own, held; the root's is itself */
-    struct tmpfs_dirent *entries;
+    struct tmpfs_dirent *entries, *last;
     uint32_t nentries;
     uint32_t subdirs;  /* the directories among the names */
     uint32_t next_off; /* a directory's place for its next name, 0 for 2 */
@@ -144,6 +153,20 @@ struct secret_user {
     struct secret_user *next;
 };
 static struct secret_user *secret_users;
+
+/*
+ * The table of names: every name of every tmpfs, on the chain of its hash, as
+ * Linux finds a tmpfs's names in the one table of its dentries
+ * (`dentry_hashtable`, fs/dcache.c in 6.18). `table_lock` guards its writers. A
+ * lookup takes no lock and reads a chain under RCU, since an entry is whole
+ * before a chain has it, keeps its `hnext` when it is taken out and is freed
+ * a grace period later. The first mount replaces the table in the image by one
+ * sized by the machine's memory (`names_init`).
+ */
+static struct spinlock table_lock = SPINLOCK_INIT_NAMED("tmpfs names");
+static struct tmpfs_dirent *first_names[NAMES_LEAST];
+static struct tmpfs_dirent **name_table = first_names;
+static uint32_t names_mask = NAMES_LEAST - 1u;
 
 /*
  * The state of a mount, in its `priv`. `max_inodes` is nr_inodes=, 0 for no
@@ -467,18 +490,83 @@ static int same_name(const char *a, const char *b)
     return *a == *b;
 }
 
-/** The link in the list of names of `d` that points at the entry `name`, or
- * NULL when there is none. */
-static struct tmpfs_dirent **find(struct tmpfs_node *d, const char *name)
+/** Give the table of names the chains the machine's memory asks for, once, at
+ * the first mount, before there is a name; it stays as it is when the heap has
+ * no room for more. Under the big lock. */
+static void names_init(void)
 {
-    struct tmpfs_dirent **link;
+    static int done;
+    size_t want = frame_total_count() / NAMES_FRAMES;
+    uint32_t size = NAMES_LEAST;
+    struct tmpfs_dirent **table;
 
-    for (link = &d->entries; *link; link = &(*link)->next) {
-        if (same_name((*link)->name, name)) {
-            return link;
+    if (done) {
+        return;
+    }
+    done = 1;
+    while (size < NAMES_MOST && size < want) {
+        size *= 2;
+    }
+    table = size > NAMES_LEAST ? kzalloc(size * sizeof(*table)) : NULL;
+    if (table) {
+        name_table = table;
+        names_mask = size - 1u;
+    }
+}
+
+/** The hash of the name `name` in the directory `d`. */
+static uint32_t name_hash(const struct tmpfs_node *d, const char *name)
+{
+    uint32_t h = (uint32_t)((uintptr_t)d >> 5) * 0x9E3779B1u;
+
+    while (*name) {
+        h = (h ^ (unsigned char)*name++) * 0x01000193u;
+    }
+    return h ^ h >> 15;
+}
+
+/** The entry of the name `name` in the directory `d`, or NULL when there is
+ * none. In an RCU read section or under the big lock, one of which keeps the
+ * entry. */
+static struct tmpfs_dirent *find(const struct tmpfs_node *d, const char *name)
+{
+    uint32_t hash = name_hash(d, name);
+    struct tmpfs_dirent *e;
+
+    for (e = rcu_dereference(struct tmpfs_dirent, name_table[hash & names_mask]); e;
+         e = rcu_dereference(struct tmpfs_dirent, e->hnext)) {
+        if (e->hash == hash && e->dir == d && same_name(e->name, name)) {
+            return e;
         }
     }
     return NULL;
+}
+
+/** Put the whole entry `e` at the head of its chain. */
+static void hash_in(struct tmpfs_dirent *e)
+{
+    struct tmpfs_dirent **chain = &name_table[e->hash & names_mask];
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+
+    e->hnext = *chain;
+    e->hat = chain;
+    if (e->hnext) {
+        e->hnext->hat = &e->hnext;
+    }
+    rcu_assign_pointer(*chain, e);
+    spin_unlock_irqrestore(&table_lock, flags);
+}
+
+/** Take the entry `e` off its chain. */
+static void hash_out(struct tmpfs_dirent *e)
+{
+    uint32_t flags = spin_lock_irqsave(&table_lock);
+
+    rcu_assign_pointer(*e->hat, e->hnext);
+    if (e->hnext) {
+        e->hnext->hat = e->hat;
+    }
+    spin_unlock_irqrestore(&table_lock, flags);
 }
 
 /** An entry for the name `name`, from the heap and in no directory yet; NULL
@@ -523,12 +611,11 @@ static void renumber(struct tmpfs_node *d)
  * names in the order they were made, at the directory's next place. `n`
  * gains a link, and `d` new modification and change times. A directory
  * takes a hold on `d` as its parent and lets go of the one on the parent it
- * had, which a rename moves it from. The entry is whole before the list has
- * it, for a walk beside this.
+ * had, which a rename moves it from. The entry is whole, and `n` has its
+ * link, before a walk beside this can find it.
  */
 static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpfs_node *n)
 {
-    struct tmpfs_dirent **link = &d->entries;
     uint32_t flags;
 
     if (d->next_off == 0xFFFFFFFFu) {
@@ -539,14 +626,16 @@ static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpf
     }
     e->off = d->next_off++;
     e->node = n;
-    while (*link) {
-        link = &(*link)->next;
-    }
+    e->dir = d;
+    e->hash = name_hash(d, e->name);
+    e->prev = d->last;
+    *(d->last ? &d->last->next : &d->entries) = e;
+    d->last = e;
     flags = spin_lock_irqsave(&d->tm->walk);
-    rcu_assign_pointer(*link, e);
     d->nentries++;
     n->links++;
     spin_unlock_irqrestore(&d->tm->walk, flags);
+    hash_in(e);
     if (is_dir(n)) {
         struct tmpfs_node *was = n->parent;
 
@@ -574,16 +663,18 @@ static int add_entry(struct tmpfs_node *d, const char *name, struct tmpfs_node *
     return 0;
 }
 
-/** Take the name at `link` out of `d` and free its entry. The node it named
- * loses a link and is returned, for the caller to settle; both have new
- * change times, and `d` a new modification time. */
-static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent **link)
+/** Take the name `e` out of `d` and free its entry. The node it named loses
+ * a link and is returned, for the caller to settle; both have new change
+ * times, and `d` a new modification time. */
+static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent *e)
 {
-    struct tmpfs_dirent *e = *link;
     struct tmpfs_node *n = e->node;
-    uint32_t flags = spin_lock_irqsave(&d->tm->walk);
+    uint32_t flags;
 
-    *link = e->next;
+    hash_out(e);
+    *(e->prev ? &e->prev->next : &d->entries) = e->next;
+    *(e->next ? &e->next->prev : &d->last) = e->prev;
+    flags = spin_lock_irqsave(&d->tm->walk);
     d->nentries--;
     n->links--;
     spin_unlock_irqrestore(&d->tm->walk, flags);
@@ -609,7 +700,7 @@ static int tmpfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
     struct tmpfs_node *found;
-    struct tmpfs_dirent **link;
+    const struct tmpfs_dirent *e;
 
     if (!is_dir(d)) {
         return -ENOTDIR;
@@ -619,11 +710,11 @@ static int tmpfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void
     } else if (name[0] == '.' && name[1] == '.' && name[2] == '\0') {
         found = d->parent;
     } else {
-        link = find(d, name);
-        if (!link) {
+        e = find(d, name);
+        if (!e) {
             return -ENOENT;
         }
-        found = (*link)->node;
+        found = e->node;
     }
     (void)node_ref(found, 1);
     *node = found;
@@ -632,11 +723,8 @@ static int tmpfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void
 
 /**
  * The `lookup_rcu` of tmpfs: the name `name` in the directory `dir`, read
- * with no lock, since an entry is whole before the list has it
- * (`link_entry`), keeps its `next` when it is taken out and is freed a grace
- * period later (`remove_entry`). 0 with the node, not held; -ENOENT; or
- * -EAGAIN, for `tmpfs_lookup`, for a node that is no directory and one of
- * more than WALK_NAMES names.
+ * with no lock (`find`). 0 with the node, not held; -ENOENT; or -EAGAIN, for
+ * `tmpfs_lookup`, for a node that is no directory.
  */
 static int tmpfs_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
@@ -644,17 +732,15 @@ static int tmpfs_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, 
     const struct tmpfs_dirent *e;
 
     (void)mnt;
-    if (!is_dir(d) || *(const volatile uint32_t *)&d->nentries > WALK_NAMES) {
+    if (!is_dir(d)) {
         return -EAGAIN;
     }
-    for (e = rcu_dereference(struct tmpfs_dirent, d->entries); e;
-         e = rcu_dereference(struct tmpfs_dirent, e->next)) {
-        if (same_name(e->name, name)) {
-            *node = rcu_dereference(struct tmpfs_node, e->node);
-            return 0;
-        }
+    e = find(d, name);
+    if (!e) {
+        return -ENOENT;
     }
-    return -ENOENT;
+    *node = rcu_dereference(struct tmpfs_node, e->node);
+    return 0;
 }
 
 /**
@@ -1221,16 +1307,16 @@ static void name_gone(struct tmpfs_node *n)
 static int tmpfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
-    struct tmpfs_dirent **link = find(d, name);
+    struct tmpfs_dirent *e = find(d, name);
     struct tmpfs_node *n;
 
-    if (!link) {
+    if (!e) {
         return -ENOENT;
     }
-    if (is_dir((*link)->node)) {
+    if (is_dir(e->node)) {
         return -EISDIR;
     }
-    n = remove_entry(d, link);
+    n = remove_entry(d, e);
     name_gone(n);
     settle(n);
     return 0;
@@ -1267,20 +1353,20 @@ static int tmpfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint3
 static int tmpfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
-    struct tmpfs_dirent **link = find(d, name);
+    struct tmpfs_dirent *e = find(d, name);
     struct tmpfs_node *n;
 
-    if (!link) {
+    if (!e) {
         return -ENOENT;
     }
-    n = (*link)->node;
+    n = e->node;
     if (!is_dir(n)) {
         return -ENOTDIR;
     }
     if (n->entries) {
         return -ENOTEMPTY;
     }
-    settle(remove_entry(d, link));
+    settle(remove_entry(d, e));
     return 0;
 }
 
@@ -1318,8 +1404,8 @@ static int move_name(struct vfs_mount *mnt, void *olddir, const char *oldname, v
 {
     struct tmpfs_node *od = dir_of(mnt, olddir);
     struct tmpfs_node *nd = dir_of(mnt, newdir);
-    struct tmpfs_dirent **from = find(od, oldname);
-    struct tmpfs_dirent **to = find(nd, newname);
+    struct tmpfs_dirent *from = find(od, oldname);
+    struct tmpfs_dirent *to = find(nd, newname);
     struct tmpfs_dirent *e;
     struct tmpfs_node *n;
 
@@ -1327,9 +1413,9 @@ static int move_name(struct vfs_mount *mnt, void *olddir, const char *oldname, v
     if (!from || removed(nd)) {
         return -ENOENT;
     }
-    n = (*from)->node;
+    n = from->node;
     if (to) {
-        struct tmpfs_node *old = (*to)->node;
+        struct tmpfs_node *old = to->node;
 
         if (old == n) {
             return 0;
@@ -1351,8 +1437,7 @@ static int move_name(struct vfs_mount *mnt, void *olddir, const char *oldname, v
     if (!e) {
         return -ENOSPC;
     }
-    remove_entry(od, find(od, oldname));
-    to = find(nd, newname);
+    remove_entry(od, from);
     *replaced = to ? remove_entry(nd, to) : NULL;
     link_entry(nd, e, n);
     if (*replaced) {
@@ -1402,16 +1487,16 @@ static void reparent(struct tmpfs_node *n, struct tmpfs_node *d)
 static int exchange(struct tmpfs_node *od, const char *oldname, struct tmpfs_node *nd,
                     const char *newname)
 {
-    struct tmpfs_dirent **from = find(od, oldname);
-    struct tmpfs_dirent **to = find(nd, newname);
+    struct tmpfs_dirent *from = find(od, oldname);
+    struct tmpfs_dirent *to = find(nd, newname);
     struct tmpfs_node *n, *m;
     uint32_t flags;
 
     if (!from || !to) {
         return -ENOENT;
     }
-    n = (*from)->node;
-    m = (*to)->node;
+    n = from->node;
+    m = to->node;
     if (n == m) {
         return 0;
     }
@@ -1419,8 +1504,8 @@ static int exchange(struct tmpfs_node *od, const char *oldname, struct tmpfs_nod
         return -EINVAL;
     }
     flags = spin_lock_irqsave(&od->tm->walk);
-    (*from)->node = m;
-    (*to)->node = n;
+    from->node = m;
+    to->node = n;
     spin_unlock_irqrestore(&od->tm->walk, flags);
     if (is_dir(n)) {
         reparent(n, nd);
@@ -1454,8 +1539,7 @@ static int tmpfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
     struct tmpfs_node *od = dir_of(mnt, olddir);
     struct tmpfs_node *nd = dir_of(mnt, newdir);
     struct tmpfs_node *w, *replaced;
-    struct tmpfs_dirent **from, **to;
-    struct tmpfs_dirent *e;
+    struct tmpfs_dirent *from, *to, *e;
     int rc;
 
     if (flags & VFS_RENAME_EXCHANGE) {
@@ -1466,7 +1550,7 @@ static int tmpfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
     }
     from = find(od, oldname);
     to = find(nd, newname);
-    if (from && to && (*from)->node == (*to)->node) {
+    if (from && to && from->node == to->node) {
         return 0;
     }
     w = new_node(mnt, od, T_IFCHR);
@@ -1715,7 +1799,7 @@ static void free_tree(struct tmpfs_node *top)
             d = n;
             continue;
         }
-        remove_entry(d, &d->entries);
+        remove_entry(d, d->entries);
         n->refs = 0;
         settle(n);
     }
@@ -2141,6 +2225,7 @@ static int tmpfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
     if (options_check(options) != 0) {
         return -EINVAL;
     }
+    names_init();
     tm = kzalloc(sizeof(*tm));
     if (!tm) {
         return -ENOMEM;
