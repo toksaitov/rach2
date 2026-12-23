@@ -1695,7 +1695,7 @@ static int mount_fd_path(const fd_entry_t *fd, const struct vfs_ref *ref, char *
     if (ref->node == mnt->root) {
         name = mnt->covered_path;
     } else if (file->synth_mnt) {
-        name = file->dirpath;
+        name = fd_opened_whole(file);
         if (!name && fd->type == FD_TYPE_SYNTH_DIR && fd->priv) {
             const struct synth_dir *sd = fd->priv;
 
@@ -3729,8 +3729,8 @@ static int queue_target(struct procfs_text *t, const fd_entry_t *e)
     if (!queue) {
         return 0;
     }
-    if (file->vmnt->bind_of && file->dirpath) {
-        ap_str(t, file->dirpath);
+    if (file->vmnt->bind_of && fd_opened_whole(file)) {
+        ap_str(t, fd_opened_whole(file));
     } else {
         ap_ch(t, '/');
         ap_str(t, queue);
@@ -3739,6 +3739,22 @@ static int queue_target(struct procfs_text *t, const fd_entry_t *e)
         ap_str(t, " (deleted)");
     }
     return 1;
+}
+
+/** Append to `t` the path `file` was opened by, which it has recorded; a heap
+ * with no room for it sets `t`'s `nomem`. */
+static void opened_target(struct procfs_text *t, const struct open_file *file)
+{
+    char *path = kmalloc(VFS_PATH_MAX);
+
+    if (path && fd_opened_path(file, path, VFS_PATH_MAX) == 0) {
+        ap_str(t, path);
+    } else if (path) {
+        ap_ch(t, '/');
+    } else {
+        t->nomem = 1;
+    }
+    kfree(path);
 }
 
 /**
@@ -3792,16 +3808,20 @@ static void procfs_file_target(struct procfs_text *t, const fd_entry_t *e)
     } else if (memfd_target(t, e)) {
     } else if (file && file->vmnt && (file->name || file->vmnt->type->ops->path) &&
                ((now = exe_file_path(file, &deleted, &err)) != NULL ||
-                (err == 0 && deleted && file->dirpath))) {
-        ap_str(t, now ? now : file->dirpath);
+                (err == 0 && deleted && file->opened))) {
+        if (now) {
+            ap_str(t, now);
+        } else {
+            opened_target(t, file);
+        }
         if (deleted) {
             ap_str(t, " (deleted)");
         }
         kfree(now);
     } else if (err != 0) {
         t->err = err;
-    } else if (file && file->vmnt && file->dirpath) {
-        ap_str(t, file->dirpath);
+    } else if (file && file->vmnt && file->opened) {
+        opened_target(t, file);
     } else {
         ap_ch(t, '/');
     }
@@ -3845,8 +3865,8 @@ static void synth_dir_target(struct procfs_text *t, const fd_entry_t *e)
     struct synth_dir *sd = (struct synth_dir *)e->priv;
     char path[64];
 
-    if (e->ofd && e->ofd->dirpath) {
-        table_path_target(t, e->ofd->dirpath);
+    if (e->ofd && fd_opened_whole(e->ofd)) {
+        table_path_target(t, fd_opened_whole(e->ofd));
     } else if (sd) {
         synth_dir_path(sd->kind, sd->pid, sd->tid, path, (int)sizeof(path));
         ap_str(t, path);
@@ -4019,7 +4039,7 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
         proc_file_target(t, e);
         break;
     case FD_TYPE_SYNTH_PATH:
-        table_path_target(t, e->ofd && e->ofd->dirpath ? e->ofd->dirpath : "/");
+        table_path_target(t, e->ofd && fd_opened_whole(e->ofd) ? fd_opened_whole(e->ofd) : "/");
         break;
     case FD_TYPE_FRAMEBUFFER:
     case FD_TYPE_MOUSE:

@@ -175,6 +175,26 @@ struct file_ra_state {
  */
 struct epitem;
 
+/*
+ * The path a description was opened by: "/" and the name it was given, from
+ * the process's root, or with `base` below the directory that has the path
+ * `base`. An open below a descriptor so keeps its own name alone, where the
+ * whole path would be the longest work of the open and is hardly ever read
+ * (`fd_opened_path`): Linux keeps the dentry and makes the path in `d_path`.
+ */
+struct open_text {
+    uint32_t refs;          /* descriptions and texts below it, changed atomically */
+    uint32_t depth;         /* the texts it is below, at most OPEN_TEXT_DEPTH */
+    struct open_text *base; /* held */
+    uint32_t len;           /* of `text`, without its NUL */
+    char text[1];
+};
+
+/* Policy: how deep names are kept one below another before an open makes a
+ * whole path again, so that a program that goes from descriptor to descriptor
+ * for ever keeps no more than that many. */
+#define OPEN_TEXT_DEPTH 32u
+
 struct open_file {
     /* References: descriptors and the holders above. Changed only by an
      * atomic step (`fd_ofd_ref`, `fd_ofd_unref`), since descriptors of one
@@ -225,12 +245,12 @@ struct open_file {
      * alone. The lock's wait queue is in the description's record in fd.c,
      * and the lock is taken by an atomic exchange (`fd_ofd_lock`). */
     int busy;
-    /* For a file of a mount other than the KRFFS root, the canonical path
-     * it was opened by, from the heap, or NULL when the heap had no room
-     * for it: what the `*at` calls resolve a relative name against when the
-     * directory's type has no `path` operation, answering ENAMETOOLONG for
-     * NULL, and what `/proc/PID/fd` reports. The last unref frees it. */
-    char *dirpath;
+    /* For a file of a mount other than the KRFFS root, the path it was
+     * opened by, held, or NULL when the heap had no room for it: what the
+     * `*at` calls resolve a relative name against when the directory's type
+     * has no `path` operation, answering ENAMETOOLONG for NULL, and what
+     * `/proc/PID/fd` reports for a file whose directory is gone. */
+    struct open_text *opened;
     /* The selected regular-file entry, shared by fork and descriptor exec.
      * Its parent and mount stay held until the description's last unref. */
     struct vfs_name *name;
@@ -739,6 +759,24 @@ int fd_gone_take(fd_table_t *table, fd_entry_t **e);
  * any of that has work to do; it may sleep. NULL is ignored.
  */
 void fd_ofd_ref(struct open_file *ofd);
+
+/** Record in `ofd`, in place of what it had, the path "/" and the `len` bytes
+ * at `name`, below that of the description `below` unless that is NULL. No
+ * path is left when the heap has no room, or `below` has none or is
+ * OPEN_TEXT_DEPTH deep. No other thread may use `ofd` yet. */
+void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                   uint32_t len);
+
+/** Leave `ofd` with no path recorded. */
+void fd_opened_drop(struct open_file *ofd);
+
+/** The path recorded in `ofd` when it is a whole one, or NULL: every one but
+ * that of an open below a descriptor. */
+const char *fd_opened_whole(const struct open_file *ofd);
+
+/** The path recorded in `ofd` into `out`, of `cap` bytes: 0, -ENOENT when it
+ * has none, or -ENAMETOOLONG. */
+int fd_opened_path(const struct open_file *ofd, char *out, uint32_t cap);
 void fd_ofd_unref(struct open_file *ofd);
 
 /**
