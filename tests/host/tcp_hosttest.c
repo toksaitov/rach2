@@ -24,6 +24,7 @@
  * initial state; the kernel has one boot per run and needs no such thing.
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/net_hook.c
  */
 
@@ -1313,15 +1314,15 @@ static void ephemeral_rows(void)
 
     reset_all();
     for (i = 0; i < 64; i++) {
-        port = tcp_bind_ephemeral();
+        port = tcp_free_port();
         ok &= port >= 32768u && port <= 60999u && (port & 1u) == 1u;
     }
     CHECK("a bind's ephemeral port is an odd one from 32768 to 60999", ok);
     hold_ports(RANGE_LOW, RANGE_HIGH, 1, 1);
     hold_ports(40001, 40001, 1, 0);
-    CHECK("a bind passes over every port a bound socket holds", tcp_bind_ephemeral() == 40001);
+    CHECK("a bind passes over every port a bound socket holds", tcp_free_port() == 40001);
     hold_ports(40001, 40001, 1, 1);
-    port = tcp_bind_ephemeral();
+    port = tcp_free_port();
     CHECK("and with every odd port held takes an even one",
           port >= 32768u && port <= 60999u && (port & 1u) == 0u);
 
@@ -1355,7 +1356,7 @@ static void ephemeral_rows(void)
     k_memset(&other, 0, sizeof(other));
     CHECK("with every port held a connection is EADDRNOTAVAIL and a bind gets none",
           tcp_connect(&other, net_addr4(PEER), 80) == -EADDRNOTAVAIL && other.tcb == 0 &&
-              tcp_bind_ephemeral() == 0);
+              tcp_free_port() == 0);
     hold_ports(RANGE_LOW, RANGE_HIGH, 2, 0);
     for (i = 0, ok = 1; i < 65536u; i++) {
         ok &= port_fixed[i] == 0 && port_auto[i] == 0;
@@ -1386,7 +1387,7 @@ static void range_rows(void)
     reset_all();
     net_port_range = (40003UL << 16) | 40000UL;
     for (i = 0; i < 16; i++) {
-        port = tcp_bind_ephemeral();
+        port = tcp_free_port();
         ok &= port == 40001u || port == 40003u;
     }
     CHECK("in the range 40000 to 40003 a bind takes 40001 or 40003", ok);
@@ -1400,15 +1401,15 @@ static void range_rows(void)
     hold_ports(20001, 20001, 1, 1);
     net_port_range = (20001UL << 16) | 20000UL;
     CHECK("a port bound outside the range is passed over once the range covers it",
-          tcp_bind_ephemeral() == 20000u);
+          tcp_free_port() == 20000u);
     hold_ports(20000, 20000, 0, 1);
-    CHECK("and with both of its ports held a bind gets none", tcp_bind_ephemeral() == 0);
+    CHECK("and with both of its ports held a bind gets none", tcp_free_port() == 0);
     hold_ports(20000, 20001, 2, 0);
 
     net_port_range = (45000UL << 16) | 45000UL;
-    CHECK("a range of one port gives a bind that port", tcp_bind_ephemeral() == 45000u);
+    CHECK("a range of one port gives a bind that port", tcp_free_port() == 45000u);
     hold_ports(45000, 45000, 2, 1);
-    CHECK("and none once it is held", tcp_bind_ephemeral() == 0);
+    CHECK("and none once it is held", tcp_free_port() == 0);
     hold_ports(45000, 45000, 2, 0);
 
     net_port_range = NET_PORT_RANGE_DEFAULT;
@@ -1435,7 +1436,7 @@ static void range_rows(void)
         bind_searches++;
     }
     CHECK("a bind starting at 40003 can reach the only free port, 40004",
-          i < 32 && tcp_bind_ephemeral() == 40004u);
+          i < 32 && tcp_free_port() == 40004u);
     aim_connect(from, 80, 40002);
     k_memset(&sock, 0, sizeof(sock));
     CHECK("a connection starting at 40002 can also take 40004",
@@ -1483,7 +1484,7 @@ static void time_wait_rows(void)
 
     hold_ports(RANGE_LOW, RANGE_HIGH, 2, 1);
     hold_ports(lport, lport, 2, 0);
-    CHECK("a bind does not get a port only a TIME_WAIT block holds", tcp_bind_ephemeral() == 0);
+    CHECK("a bind does not get a port only a TIME_WAIT block holds", tcp_free_port() == 0);
 
     while ((uint32_t)kernel_ticks - start < TCP_MS(60000) - 1u) {
         kernel_ticks++;
@@ -1493,7 +1494,7 @@ static void time_wait_rows(void)
     kernel_ticks++;
     bkl_timers_pass();
     CHECK("and is freed at 60 s", tw_first == 0 && tw_count == 0 && tcbs == 0);
-    CHECK("which gives its port back to a bind", tcp_bind_ephemeral() == lport);
+    CHECK("which gives its port back to a bind", tcp_free_port() == lport);
     hold_ports(RANGE_LOW, RANGE_HIGH, 2, 0);
     reset_all();
 }
@@ -3811,9 +3812,8 @@ int main(void)
         struct tcb *b = tcb_alloc();
 
         CHECK("every block asked for can be had", b != 0);
-        if (i == 20) {
-            t = b;
-        }
+        tcb_link(b);
+        t = i == 20 ? b : t;
     }
     tcb_free(t);
     for (i = 0, t = tcbs; t; t = t->next) {

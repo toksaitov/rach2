@@ -243,8 +243,15 @@ struct sock_fprog_k; /* defined in sockfilter.h */
 typedef struct socket {
     struct socket *next; /* the list of live sockets */
     int in_use;
-    int refcount; /* descriptors, and a listener's queue before accept */
-    int type;     /* SOCK_DGRAM, SOCK_STREAM or SOCK_RAW */
+    /* Who uses the socket: its descriptors, a call that sleeps on it, and a
+     * listener's queue before accept (`socket_ref`). With the last the socket
+     * is closed. */
+    unsigned int refcount;
+    /* Who keeps the record: one for all of `refcount`, one for each TCP
+     * control block made for the socket and one for each handshake a listener
+     * began, which may outlive its close (`socket_hold`). */
+    unsigned int holds;
+    int type; /* SOCK_DGRAM, SOCK_STREAM or SOCK_RAW */
     /* AF_INET, AF_PACKET for the tap above the Ethernet layer (packet.h), or
      * AF_NETLINK for the kernel's routing answers (netlink.h). The three
      * families share this record, and the code of the other two branches on
@@ -252,7 +259,7 @@ typedef struct socket {
     uint16_t family;
     uint16_t local_port;
     /* The port a stream's bind counted in TCP's table of ports in use
-     * (`tcp_port_hold`), which its last close takes back; 0 for none. */
+     * (`tcp_bind`), which its last close takes back; 0 for none. */
     uint16_t port_held;
 
     /* The canonical address bind gave, including an IPv6 link's scope.
@@ -556,8 +563,8 @@ int socket_bind_conflict(const struct socket *a, const struct socket *b);
  * one owner. */
 int socket_reuseport_shares(const struct socket *a, const struct socket *b);
 /** Whether another bound stream socket of the other family conflicts with
- * sock at port, one that shares by SO_REUSEPORT aside. The caller holds
- * net_lock; sock is excluded. */
+ * sock at port, one that shares by SO_REUSEPORT aside; sock is excluded. The
+ * caller holds the lock of TCP's tables, under which a stream takes a port. */
 int socket_stream_conflict(const struct socket *sock, uint16_t port);
 
 /** Start with no sockets; called once from init_network. */
@@ -568,7 +575,7 @@ void socket_init(void);
  * heap and put it on the list: AF_INET, one reference, the default hop limit
  * and a new inode number. Returns NULL with no memory. The caller sets the
  * family, the protocol and the owner's uid, since whether there is a process
- * to take the uid from depends on the caller's context. Takes `net_lock`
+ * to take the uid from depends on the caller's context. Takes the list's lock
  * itself, and may be called from the receive path, where an incoming SYN
  * allocates one.
  */
@@ -617,7 +624,7 @@ struct socket_row {
  * into an array from the heap at `*rows`, and return the row count. With no
  * socket of the kind, `*rows` is NULL and the count 0; otherwise the caller
  * frees the array, even with no rows. Returns -1 when the array cannot be
- * allocated. Takes `net_lock` itself.
+ * allocated.
  */
 int socket_snapshot(int family, int type, struct socket_row **rows);
 
@@ -627,12 +634,21 @@ int socket_count(int type);
 
 /** A new inode number for a socket of this list or a local one
  * (ipc/unix.c): rising, nonzero, and not one a live socket of either kind
- * has. Takes `net_lock` itself. */
+ * has. The caller holds no spinlock. */
 uint32_t socket_inode_next(void);
 
 /** Add a reference, for a descriptor that comes to share the socket. NULL
  * is ignored. */
 void socket_ref(struct socket *sock);
+
+/** Keep the record of `sock` until `socket_put`, through its close if that
+ * comes first: what the close leaves in it is its lock, its addresses and its
+ * options. The caller has a reference, or a lock that keeps the socket in a
+ * table. */
+void socket_hold(struct socket *sock);
+
+/** Let go of the record of `sock`, which the last hold frees. Any context. */
+void socket_put(struct socket *sock);
 
 /**
  * The hop limit of a datagram from the AF_INET6 socket `sock` to `dst`,
@@ -767,6 +783,9 @@ void socket_dgram_sender(struct socket *sock, net_addr_t *src_ip, uint16_t *src_
  * machine's addresses; the send and the receives are for system calls. Each
  * ignores a NULL socket, and a send or a receive returns -1 for one.
  */
+
+/** Whether the accept queue of `listen_sock` has no room for a connection. */
+int socket_accept_full(const struct socket *listen_sock);
 
 /** Queue the established connection `conn_sock` on the listener
  * `listen_sock` and wake its waiters. With the queue full the connection is

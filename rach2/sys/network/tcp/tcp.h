@@ -215,7 +215,20 @@ struct tcp_sent_run {
     uint32_t tick;
 };
 
-/* A connection's control block, or a listener's. */
+/*
+ * A connection's control block, or a listener's.
+ *
+ * What it says of the connection belongs to whoever has its socket, `sk`: the
+ * call that took the socket, or the code of a segment or of the timer. The
+ * members that place it in the tables, `next`, `prev`, `hash_next`, `hashed`,
+ * `tw_listed`, `port_held`, `timer_node`, `timer_due`, `timed`, the `owed` and
+ * the `batch` ones, are `tcp_table_lock`'s (tcp.c), and so is the change of
+ * `in_use`. The addresses, the ports, `ns`, `ifindex` and `sk` are set before
+ * the block enters the tables or under that lock, and a search reads them
+ * there; so does the copy
+ * for /proc/net/tcp with every other member it shows, each a word that may be
+ * one segment older than the next.
+ */
 struct tcb {
     /* The list of control blocks, those in the TIME_WAIT run last
      * (`tw_listed`); `hash_next` chains a connection's bucket of the table
@@ -232,7 +245,12 @@ struct tcb {
      * other connection may share, or TCP_PORT_AUTO for one whose port
      * `tcp_connect` chose, which a connection to another peer may share. */
     uint8_t port_held;
-    int in_use;
+    /* 1 until `tcb_free` takes the block out of the tables. Whoever found the
+     * block there and then takes its socket reads it again. */
+    volatile int in_use;
+    /* Who keeps the record (`tcb_hold`): one for the tables until `tcb_free`,
+     * and one for each search that found the block and is not done with it. */
+    unsigned int holds;
     tcp_state_t state;
 
     /* 1 when a listener made this block for a SYN it received: no descriptor
@@ -242,7 +260,9 @@ struct tcb {
      * listener's queue, and a reset leaves the socket's reference alone,
      * since the descriptor still has it. */
     int passive;
-    struct tcb *listener; /* borrowed until a passive handshake completes */
+    /* The listener's socket, whose record the block holds, until a passive
+     * handshake completes; NULL otherwise. */
+    struct socket *listener;
     /* 1 when `tcp_connect` gave the socket an ephemeral port, which a
      * shutdown in SYN_SENT gives back (`tcp_shutdown`). */
     uint8_t port_auto;
@@ -555,6 +575,9 @@ struct tcb {
     struct tcb *owed_next, *owed_prev;
 
     struct socket *sock; /* owning socket (NULL once detached)     */
+    /* The socket the block was made for, attached or not, whose record it
+     * holds (`socket_hold`) until its own goes. */
+    struct socket *sk;
 
     /*
      * The owner and the socket's inode number, for /proc/net/tcp, copied
@@ -597,14 +620,14 @@ extern int tcp_ack_batch;
  * a bracket is one receive pass under the big kernel lock that does not
  * sleep or yield it; a frame an interrupt delivers inside it joins the
  * batch, which acknowledges it at its end or at the deadline its first
- * segment set. Takes `net_lock` itself.
+ * segment set.
  */
 void tcp_batch_begin(void);
 
 /**
  * End a batch. At the outermost, each connection that held an
  * acknowledgement for the batch sends it, or keeps holding it as
- * `tcp_delack` would for the data received. Takes `net_lock` itself.
+ * `tcp_delack` would for the data received. The caller holds the big lock.
  */
 void tcp_batch_end(void);
 
@@ -662,14 +685,13 @@ void tcp_keepalive_set(struct socket *sock, int on);
 void tcp_keepalive_changed(struct socket *sock);
 
 /** A control block from the heap, zeroed but for the starting values of a
- * connection, with no receive ring, on the list; NULL when the heap has no
- * room. Called with interrupts off, since the receive side walks the same
- * list. */
+ * connection, with no rings and in no table; NULL when the heap has no
+ * room. */
 struct tcb *tcb_alloc(void);
 
-/** Take `tcb` off the list and free it and its receive ring; NULL is
- * ignored. The caller has interrupts off and has detached the block's
- * socket, since this does not clear `sock->tcb`. */
+/** Take `tcb` out of every table, free its rings and let go of it, which
+ * frees the record once nobody else holds it; NULL is ignored. The caller has
+ * detached the block's socket, since this does not clear `sock->tcb`. */
 void tcb_free(struct tcb *tcb);
 
 /**
@@ -683,34 +705,23 @@ void tcb_free(struct tcb *tcb);
  */
 void tcp_rx(uint32_t src_ip, uint32_t dst_ip, const uint8_t *data, uint16_t len);
 
-/** Whether a listener has `port` at an address overlapping sock's binding,
- * including a dual-stack wildcard. Takes net_lock itself. */
-int tcp_port_listening(const struct socket *sock, uint16_t port);
-
 /**
- * A port for a stream socket bound to port 0, which Linux gives at the bind:
- * one of the ephemeral range, `net_port_range`, that no control block and no
- * stream socket has, or 0 when none is free. The search starts at a place no
- * host off the machine can predict and tries the ports an odd offset from the
- * range's low end first, as Linux's inet_csk_find_open_port does, leaving the
- * others to `connect`. Takes `net_lock` itself; a caller that counts the port
- * with `tcp_port_hold` holds the lock across both, as `bind` does.
+ * Bind the stream socket `sock`, which has no port, to the address `ip` and
+ * the port `port`, or with 0 to a port of the ephemeral range,
+ * `net_port_range`, that no control block and no stream socket has, which
+ * Linux gives at the bind; the search for one starts at a place no host off the
+ * machine can predict and tries the ports an odd offset from the range's low
+ * end first, as Linux's inet_csk_find_open_port does, leaving the others to
+ * `connect`. The port is counted as bound, so that every later choice of an
+ * ephemeral port passes over it, until `tcp_port_unhold`. Returns 0, or
+ * -EADDRINUSE when no port is free, a listener has the port at an address that
+ * meets this one, or a bound stream of the other family does
+ * (`socket_stream_conflict`), and then `sock` is as it was.
  */
-uint16_t tcp_bind_ephemeral(void);
+int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port);
 
-/**
- * Count `port` as bound by a stream socket in the table of ports in use,
- * which every later choice of an ephemeral port passes over, or take the
- * count back. Port 0 is not counted. The caller holds `net_lock`.
- */
-void tcp_port_hold(uint16_t port);
+/** Take back the count of `port` that `tcp_bind` made; nothing for 0. */
 void tcp_port_unhold(uint16_t port);
-
-/** Whether a block or a bound stream socket holds `port`, as the table of
- * ports in use counts them: when not, no listener, connection or bound
- * socket has it, and a bind need search for none. The caller holds
- * `net_lock`. */
-int tcp_port_in_use(uint16_t port);
 
 /**
  * Make `sock` a listener on `port`, at the address it bound or any, or on
@@ -857,7 +868,7 @@ int tcp_quickack_get(const struct socket *sock);
 
 /** Move the connections and listeners of the network namespace `ns`, which
  * has ended, to `to`, a namespace no process is in, as its sockets go
- * (`net_ns_gone`). The caller holds `net_lock`. */
+ * (`net_ns_gone`). */
 void tcp_ns_gone(const struct netns *ns, const struct netns *to);
 
 /* One connection, copied out for a reader of /proc/net/tcp. */
@@ -913,8 +924,8 @@ struct tcp_row {
  * (`net_ns_here`) into rows of an array from `kmalloc`, set `*rows` to it,
  * and return how many, or -1 with no memory.
  *
- * The blocks are counted under `net_lock`, the array allocated outside it,
- * and the blocks copied under it again, at most as many as were counted. A
+ * The blocks are counted under `tcp_table_lock`, the array allocated outside
+ * it, and the blocks copied under it again, at most as many as were counted. A
  * new block goes at the head of the list, so a block opened between the two
  * is copied and as many of the oldest are left out. `*rows` is NULL when
  * there were none or no memory; otherwise the caller frees it, even when 0
@@ -933,7 +944,7 @@ struct tcp_counts {
     uint32_t bytes; /* the blocks, their receive rings and send histories */
 };
 
-/** Count the control blocks into `c`, under `net_lock`. */
+/** Count the control blocks into `c`. */
 void tcp_count(struct tcp_counts *c);
 
 /**

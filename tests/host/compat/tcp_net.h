@@ -13,6 +13,48 @@ uint64_t tick_count(void)
     return kernel_ticks;
 }
 
+/** The time of the tick `tick`, which the test's timers turn back into it. */
+int64_t timer_tick_at(uint64_t tick)
+{
+    return (int64_t)tick * TICK_NS;
+}
+
+/** The model does not panic. */
+int k_panicking(void)
+{
+    return 0;
+}
+
+/** Nothing: the test's one thread has no interrupts. */
+uint32_t kirq_save(void)
+{
+    return 0;
+}
+
+/** As `kirq_save`. */
+void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** Nothing: a row's sockets are its own records, which outlive no row. */
+void socket_hold(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** As `socket_hold`. */
+void socket_put(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** Whether the listener's queue is full, as socket.c answers. */
+int socket_accept_full(const struct socket *sock)
+{
+    return ((sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1)) == sock->accept_head;
+}
+
 static unsigned loop_drains; /* the calls of ip_loop_drain */
 
 /** Count the call: the test's segments reach no loopback. */

@@ -7,6 +7,7 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  *
  * A datagram delivered to a UDP socket, and data delivered to a TCP
  * connection, wake the socket's queue for data alone, and data a full TCP
@@ -330,6 +331,18 @@ struct netdev_addr6 *netdev_addr6_of(struct netdev *nd, const uint8_t *addr)
     (void)nd;
     (void)addr;
     return NULL;
+}
+
+/** Nothing: the test's one thread has no interrupts. */
+uint32_t kirq_save(void)
+{
+    return 0;
+}
+
+/** As `kirq_save`. */
+void kirq_restore(uint32_t flags)
+{
+    (void)flags;
 }
 
 /** The kernel's tick count, which never moves in this model. */

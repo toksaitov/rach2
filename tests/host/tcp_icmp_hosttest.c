@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/pressure_host.c
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/net_hook.c
  *
  * A router or the peer's host answers a segment it cannot deliver with an
