@@ -87,6 +87,9 @@ A second loss came from the same change, 2a42f0d43: a file renamed away whose ol
 | Loop v's two host rows of the first loss, with the headers of each architecture | 09:00 | pass; on the sources of 7c9b91bc9 both fail |
 | Power cut `ops-deep`, seed 6315 | 09:01, 09:03 | 10,242 cuts on x86-64 and 10,121 on i686, no synced file lost, no two entries of one name; on d37cbf3af at least 3 of 10,141 cuts on x86-64 and 3 of 10,091 on i686 lose `a.27` |
 | Power cut `ops-moves`, seed 6315, x86-64 | 09:03 | 10,126 cuts, no synced file lost |
+| Loop v's power cut `backups` (`later/cut-backups`) | 09:14, 09:16 | 1720 cuts on each architecture, each mounted again; on d37cbf3af at least 23 of 922 cuts on each leave two entries of one name |
+| `namesmusl` on ext2 with 192 MiB, swap and four processors, 20 minutes, x86-64 | 09:18 | 48,062 renames, 11,747 unlinks, 14,600 renames of directories, 268,273 opens and 154,619 forks beside each other, no wrong name; `e2fsck -fn` finds the volume clean |
+| The same, i686 | 09:18 | 46,221 renames, 11,327 unlinks, 14,164 renames of directories, 241,786 opens and 138,952 forks, no wrong name; `e2fsck -fn` finds the volume clean |
 
 From here on the cuts look for two entries of one name in every directory, which `e2fsck` does not report.
 
@@ -103,3 +106,7 @@ Loop a found by reading that a directory's rename to a name just freed had the s
 |---|---|---|
 | Power cut `swaps` (`later/cut-directories`), 20 directories put in the place of others by five ways | 09:05 | 800 cuts on each architecture, each mounted again: every name leads to a directory with its own synced file |
 | The same on d37cbf3af and on 1c74d2048 | 09:04, 09:05 | fails as it must on each architecture: at least 12 of 754 cuts leave two entries of one name, and a lookup finds the old directory |
+| Power cut `ops-deep`, seed 6315, x86-64 | 09:08 | 10,514 cuts, no synced file lost, no two entries of one name |
+| Named cases of the file systems, plain | 09:09 | 35 of 35 on each architecture |
+| Power cut `backups` | 09:13 | 1720 cuts on each architecture, each mounted again, no two entries of one name |
+| Named cases of the file systems on the lock checker's kernels | 09:17 | 35 of 35 on each architecture; the two older reports of the overlay |
