@@ -190,7 +190,7 @@ int raw_register(struct socket *s, uint8_t proto, int echo)
 }
 
 /** The group of a new socket: none here. */
-struct cgroup *cgroup_member(const struct process *thread)
+struct cgroup *cgroup_member_get(const struct process *thread)
 {
     (void)thread;
     return NULL;

@@ -181,9 +181,7 @@ static void socket_assert_mine(const struct socket *sock)
 
 void socket_lock(struct socket *sock)
 {
-    if (sock->family != AF_NETLINK) {
-        sock_lock(&sock->lock);
-    }
+    sock_lock(&sock->lock);
 }
 
 void socket_unlock(struct socket *sock)
@@ -191,9 +189,7 @@ void socket_unlock(struct socket *sock)
     if (sock->type == SOCK_STREAM) {
         ready_check(sock);
     }
-    if (sock->family != AF_NETLINK) {
-        sock_unlock(&sock->lock);
-    }
+    sock_unlock(&sock->lock);
 }
 
 uint32_t socket_lock_spin(struct socket *sock)
@@ -751,10 +747,11 @@ int socket_dgram_error(struct socket *sock)
 }
 
 /** Whether a datagram waits on `sock`, or on a netlink socket an answer. The
- * count is one word, which a receive under `rx_lock` judges again. */
-static int dgram_waits(struct socket *sock)
+ * count is one word, which a receive judges again under the lock of the
+ * queue. */
+static int dgram_waits(const struct socket *sock)
 {
-    return sock->family == AF_NETLINK ? netlink_ready(sock) : sock->rq.count != 0;
+    return sock->rq.count != 0;
 }
 
 /** The wait predicate of a datagram receive: a datagram waits, whatever the
@@ -1379,7 +1376,7 @@ static short socket_dgram_poll(struct socket *sock, short events)
 {
     short revents = 0;
 
-    if (sock->family == AF_NETLINK ? netlink_ready(sock) : sock->rq.count != 0) {
+    if (dgram_waits(sock)) {
         revents |= (short)(events & POLLIN);
     }
     if (sock->shutdown & SOCK_RCV_SHUTDOWN) {

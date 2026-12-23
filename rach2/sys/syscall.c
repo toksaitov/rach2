@@ -4449,21 +4449,19 @@ static void _syscall_handler(isr_params_t *params)
  * Mark the file calls that every architecture's table maps to these
  * handlers (`syscall_unlock`): read, write, pread64, pwrite64, ioctl, fstat
  * and close run a descriptor's operations without the big lock only for a
- * type that declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`),
- * and fstat for a socket and for most files of /proc and devices as well
- * (`fstat_unlocked`),
- * and readv and writev for a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`), and each of them but close for a stream,
- * datagram, raw or packet socket of the network (`fd_net_unlocked`), or for a
- * file or directory of a type that sets `reads_unlocked`
- * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
- * newfstatat and statx stat a path the name cache finishes or a descriptor
- * fstat admits (`stat_at_unlocked`), and
- * open and openat make a read-only descriptor of such a file
- * (`open_unlocked`), and access, faccessat and faccessat2 check a path the
- * name cache finishes (`access_unlocked`), and readlink and readlinkat
- * read a link it finds (`readlink_unlocked`), each taking the big lock for
- * anything else; poll, ppoll,
+ * type that declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`), and
+ * fstat for a socket and for most files of /proc and devices as well
+ * (`fstat_unlocked`), and readv and writev for a pipe end, a Unix socket or an
+ * end of a pseudo-terminal (`vec_call_lock`), and each of them for a socket of
+ * the network (`fd_net_unlocked`) and, but for close, for a file or directory
+ * of a type that sets `reads_unlocked` (`file_vfs_unlocked`); getdents64 lists
+ * such a directory, fstatat, newfstatat and statx stat a path the name cache
+ * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open and
+ * openat make a read-only descriptor of such a file (`open_unlocked`), and
+ * access, faccessat and faccessat2 check a path the name cache finishes
+ * (`access_unlocked`), and readlink and readlinkat read a link it finds
+ * (`readlink_unlocked`), each taking the big lock for anything else; poll,
+ * ppoll,
  * select and pselect6 scan their descriptors the same way and sleep without
  * it, taking it for the signal state when the thread is marked for a signal
  * or the call's mask blocks one that waits for another thread
@@ -4535,7 +4533,7 @@ static void syscall_epoll_unlock(void)
 
 /**
  * Mark socket entries unlocked: Unix sockets have their own locks and
- * socket_call takes the big lock for another family alone. Argument and
+ * socket_call takes the big lock for the kernel's ping alone. Argument and
  * message-vector conversions touch only the caller's state and use the
  * address space's lock for user copies.
  */

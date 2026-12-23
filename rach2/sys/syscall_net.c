@@ -1607,10 +1607,9 @@ static void stream_sigpipe(void)
     signal_post_thread(current_proc, SIGPIPE, &info);
 }
 
-/** A socket's family never changes. */
 int fd_net_unlocked(const fd_entry_t *e)
 {
-    return e && e->type == FD_TYPE_SOCKET && e->sock && !e->ops && e->sock->family != AF_NETLINK;
+    return e && e->type == FD_TYPE_SOCKET && e->sock && !e->ops;
 }
 
 /**
@@ -5655,6 +5654,9 @@ int32_t socket_writev(fd_entry_t *entry, const struct kernel_iovec *iov, int cou
     if (cut_off(entry->sock)) {
         return -ENETUNREACH;
     }
+    if (entry->sock->family == AF_NETLINK) {
+        return send_message(entry->sock, iov, (uint32_t)count, 0, 0, 0);
+    }
     socket_lock(entry->sock);
     rc = send_message(entry->sock, iov, (uint32_t)count, 0, 0, 0);
     socket_unlock(entry->sock);
@@ -6095,9 +6097,7 @@ static int cmsg_compat_refused(int call, const unsigned long *args)
 }
 
 /** Run sub-call `call` with its arguments `args` on the socket of the
- * network that `e` is a descriptor of, NULL for a call that takes none: a
- * netlink socket's under the big lock, any other's without it
- * (`socket_call`). */
+ * network that `e` is a descriptor of, NULL for a call that takes none. */
 static int32_t socket_run(int call, fd_entry_t *e, const unsigned long *args)
 {
     switch (call) {
@@ -6159,24 +6159,26 @@ static int32_t socket_run(int call, fd_entry_t *e, const unsigned long *args)
     }
 }
 
-/** Whether sub-call `call` on the datagram, raw or packet socket of `e` has
- * the socket for the whole of it, so that what one call finds, takes and
- * reports is of one state of it. A stream's calls take their socket
- * themselves, and so do shutdown, getpeername and the options. */
+/** Whether sub-call `call` on the datagram, raw, packet or netlink socket of
+ * `e` has the socket for the whole of it, so that what one call finds, takes
+ * and reports is of one state of it. A stream's calls take their socket
+ * themselves, and so do shutdown, getpeername and the options, and a netlink
+ * send goes without (`netlink_send`). */
 static int call_has_socket(int call, const fd_entry_t *e)
 {
     if (!fd_net_unlocked(e) || e->sock->type == SOCK_STREAM) {
         return 0;
     }
     switch (call) {
+    case SC_SEND:
+    case SC_SENDTO:
+    case SC_SENDMSG:
+        return e->sock->family != AF_NETLINK;
     case SC_BIND:
     case SC_CONNECT:
     case SC_GETSOCKNAME:
-    case SC_SEND:
     case SC_RECV:
-    case SC_SENDTO:
     case SC_RECVFROM:
-    case SC_SENDMSG:
     case SC_RECVMSG:
         return 1;
     default:
@@ -6222,15 +6224,6 @@ static int32_t socket_unlocked(int call, fd_entry_t *e, const unsigned long *arg
     return rc;
 }
 
-/** Whether sub-call `call` with `args` makes a socket that `fd_net_unlocked`
- * admits. */
-static int makes_unlocked(int call, const unsigned long *args)
-{
-    uint32_t family = (uint32_t)args[0];
-
-    return call == SC_SOCKET && (family == AF_INET || family == AF_INET6 || family == AF_PACKET);
-}
-
 /**
  * Whether sub-call `call` with the arguments `args` on the descriptor `e` is
  * a recv(2), or a recvfrom(2) with no address, that finds a TCP socket empty
@@ -6256,10 +6249,9 @@ static int recv_finds_empty(int call, const unsigned long *args, const fd_entry_
  * -EINVAL for an unknown sub-call or for a native message call whose flags
  * have MSG_CMSG_COMPAT (`cmsg_compat_refused`). The descriptor is looked up
  * once, so that a dup2 by another sharer of the table cannot put another kind
- * of socket under a call already begun. The calls of local sockets and of
- * the sockets `fd_net_unlocked` admits run without the big lock
- * (`socket_unlocked`), and the others, a netlink socket's and the kernel's
- * ping among them, take it around their body.
+ * of socket under a call already begun. The making of a socket and the calls of
+ * those `fd_net_unlocked` admits run without the big lock (`socket_unlocked`),
+ * and the others, the kernel's ping among them, take it around their body.
  */
 int32_t socket_call(int call, unsigned long *args)
 {
@@ -6290,7 +6282,7 @@ int32_t socket_call(int call, unsigned long *args)
     if (recv_finds_empty(call, args, e)) {
         return -EAGAIN;
     }
-    if (fd_net_unlocked(e) || makes_unlocked(call, args)) {
+    if (fd_net_unlocked(e) || call == SC_SOCKET) {
         return socket_unlocked(call, e, args, 0);
     }
 
