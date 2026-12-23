@@ -256,6 +256,35 @@ struct ext2_node *ext2_node_make(struct ext2_mount *em)
     return n;
 }
 
+/** Put node `n` on `em->listed`, or take it off, as it has a list of shared
+ * blocks or a mark of one, or none: a caller that changed `nshared`,
+ * `shared_over`, `unlisted`, `lost_list` or `tabled` calls it in the same
+ * hold of `em->share_lock`. A node that is in no table is on no list, since
+ * its maker may free it at once (`inode_new`). */
+void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n)
+{
+    int listed = n->tabled && (n->nshared || n->shared_over || n->unlisted || n->lost_list);
+
+    lockdep_assert_held(&em->share_lock);
+    if (listed == (n->listed_link != NULL)) {
+        return;
+    }
+    if (listed) {
+        n->listed_next = em->listed;
+        n->listed_link = &em->listed;
+        if (em->listed) {
+            em->listed->listed_link = &n->listed_next;
+        }
+        em->listed = n;
+    } else {
+        *n->listed_link = n->listed_next;
+        if (n->listed_next) {
+            n->listed_next->listed_link = n->listed_link;
+        }
+        n->listed_link = NULL;
+    }
+}
+
 /** Put node `n` of `ext2_node_make` on the mount's list and in its hash under
  * the number `ino`, which no node has. The caller holds `em->table_lock` from
  * its look at the hash on, and grows the hash once it has let it go. Every
@@ -269,6 +298,8 @@ static void node_insert(struct ext2_mount *em, struct ext2_node *n, uint32_t ino
     n->ino = ino;
     spin_lock(&em->share_lock);
     n->lost_list = em->shared_lost || em->device_lost;
+    n->tabled = 1;
+    ext2_node_relist(em, n);
     spin_unlock(&em->share_lock);
     n->hnext = *chain;
     *chain = n;
@@ -346,6 +377,10 @@ static void node_drop(struct ext2_mount *em, struct ext2_node *n)
         }
     }
     node_list_lost(em, n);
+    spin_lock(&em->share_lock);
+    n->tabled = 0;
+    ext2_node_relist(em, n);
+    spin_unlock(&em->share_lock);
     if (n->prev) {
         n->prev->next = n->next;
     } else {
@@ -2388,19 +2423,23 @@ static int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
  * node `device_lost` until `ext2_device_write_end`, so that an `fsync`
  * meanwhile does not take their blocks for written. A pending batch keeps the
  * lists, since what they name may be in its images and not yet in the cache.
- * Takes `em->table_lock`, which keeps the list of nodes, and `em->share_lock`.
+ * Only the nodes on `em->listed` have a list or a mark to change. Takes
+ * `em->table_lock`, under which a node leaves the table with its list
+ * (`node_drop`), and `em->share_lock`.
  */
 void ext2_device_write_begin(struct ext2_mount *em)
 {
-    struct ext2_node *n;
+    struct ext2_node *n, *next;
     uint32_t flags = ext2_table_lock(em);
 
     spin_lock(&em->share_lock);
     em->device_writes++;
     if (!ext2_batch_pending(em)) {
-        for (n = em->nodes; n; n = n->next) {
+        for (n = em->listed; n; n = next) {
+            next = n->listed_next;
             n->unlisted |= n->nshared || n->shared_over;
             n->nshared = n->shared_over = 0;
+            ext2_node_relist(em, n);
         }
         em->device_lost |= em->shared_lost;
         em->shared_lost = 0;
@@ -2417,14 +2456,16 @@ void ext2_device_write_begin(struct ext2_mount *em)
  */
 void ext2_device_write_end(struct ext2_mount *em)
 {
-    struct ext2_node *n;
+    struct ext2_node *n, *next;
     uint32_t flags = ext2_table_lock(em);
 
     spin_lock(&em->share_lock);
     if (--em->device_writes == 0) {
-        for (n = em->nodes; n; n = n->next) {
+        for (n = em->listed; n; n = next) {
+            next = n->listed_next;
             n->unlisted = 0;
             n->lost_list &= em->shared_lost;
+            ext2_node_relist(em, n);
         }
         em->device_lost = 0;
     }
@@ -3492,6 +3533,7 @@ void ext2_node_share(struct ext2_mount *em, struct ext2_node *n, uint32_t block)
     } else {
         n->shared[n->nshared++] = block;
     }
+    ext2_node_relist(em, n);
     spin_unlock_irqrestore(&em->share_lock, flags);
 }
 
