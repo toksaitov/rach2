@@ -584,13 +584,41 @@ static int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *na
 }
 
 /** The cached walk's lookup: the model's names, not held, and none of
- * KRFFS's, which keeps no names in the cache. */
-static int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+ * KRFFS's, which keeps no names in the cache. No name is noted, since every
+ * change here moves the places. */
+static int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
+                             struct walk_seen *s)
 {
+    (void)s;
     if (mnt->type == &cache_type) {
         return cache_find(dir, name, node);
     }
     return dcache_lookup_cached(mnt, dir, name, node);
+}
+
+/** Every name may be noted, and none is. */
+static int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
+{
+    (void)s;
+    (void)dir;
+    (void)name;
+    return 1;
+}
+
+/** Without a name cache a change of a name has no count to move. */
+static void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const char *name)
+{
+    (void)mnt;
+    (void)dir;
+    (void)name;
+}
+
+/** Nor has its end. */
+static void dcache_change_end(const struct vfs_mount *mnt, const void *dir, const char *name)
+{
+    (void)mnt;
+    (void)dir;
+    (void)name;
 }
 
 /** The cached walk's hits are not counted here. */
@@ -620,17 +648,58 @@ static void reap_if_detached(const struct vfs_mount *mnt, uint32_t left)
     (void)left;
 }
 
-/** Begin a change of what a path names: the walk sequence moves. No row's
- * change is under way while a walk reads the sequence. */
-void vfs_seq_begin(void)
+/** Begin a change of what a path names: the walk sequence moves, whatever
+ * the `kind`. No row's change is under way while a walk reads the sequence. */
+void vfs_seq_begin_as(int kind)
 {
+    (void)kind;
     walk_seq++;
 }
 
 /** End a change: the walk sequence moves again. */
+void vfs_seq_end_as(int kind)
+{
+    (void)kind;
+    walk_seq++;
+}
+
+/** Begin a change of WALK_PLACES. */
+void vfs_seq_begin(void)
+{
+    vfs_seq_begin_as(WALK_PLACES);
+}
+
+/** End one. */
 void vfs_seq_end(void)
 {
-    walk_seq++;
+    vfs_seq_end_as(WALK_PLACES);
+}
+
+/** Begin what a walk has read: the walk sequence alone. */
+int walk_seen_begin(struct walk_seen *s, const struct walk_count *own)
+{
+    (void)own;
+    s->seq = walk_seq;
+    s->n = 0;
+    return 1;
+}
+
+/** Whether the walk sequence is still what `s` began at. */
+int walk_seen_places_still(const struct walk_seen *s)
+{
+    return walk_seq == s->seq;
+}
+
+/** The same, for all the walk has read. */
+int walk_seen_still(struct walk_seen *s)
+{
+    return walk_seq == s->seq;
+}
+
+/** No row's stamp fails before a walk. */
+int vfs_stamp_failed(void)
+{
+    return 0;
 }
 
 /** The walk sequence into `*seq`, with no change ever under way. */
@@ -717,12 +786,12 @@ uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
 
 /** Capture a regular file's last name for the cached walk: the model's one
  * record, counted. */
-int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, uint64_t seq,
+int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
                         struct vfs_name **out)
 {
     (void)parent;
     (void)leaf;
-    (void)seq;
+    (void)seen;
     names_taken++;
     *out = (struct vfs_name *)&name_record;
     return 0;
@@ -1717,11 +1786,11 @@ static void cache_layout(void)
 static int cached_at(const char *path, struct vfs_name **entry, struct vfs_mount *mnt, int node)
 {
     struct vfs_ref out = {NULL, NULL};
-    uint64_t seq;
+    struct walk_seen seen;
     int rc;
 
-    vfs_seq_read(&seq);
-    rc = vfs_resolve_cached(NULL, seq, path, 0, &out, entry);
+    (void)vfs_walk_begin(&seen);
+    rc = vfs_resolve_cached(NULL, &seen, path, 0, &out, entry);
 
     if (rc == 0) {
         rc = out.mnt == mnt && out.node == &cn[node] ? 0 : -1;
