@@ -12790,18 +12790,20 @@ static int32_t readlink_put(int n, char *link, char __user *ubuf, uint32_t bufsi
 }
 
 /**
- * `do_readlink` for a caller without the big lock: a link the name cache
+ * `do_readlink` for a caller without the big lock: a link the cached walk
  * finds by a path absolute or relative to the working directory
  * (`vfs_resolve_cached`, `path_from_text_unlocked`), on a type that sets
- * `reads_unlocked`, whose `readlink` reads the link under its own lock, as
- * Linux's readlinkat walks a path under RCU first and reads an ext2 link
- * under no global lock (fs/stat.c:504-538, fs/namei.c:2651-2653). The
+ * `reads_unlocked`, whose `readlink` reads the link under its own lock, or
+ * that has `lookup_held`, whose held node keeps its target, as Linux's
+ * readlinkat walks a path under RCU first and reads an ext2 link under no
+ * global lock (fs/stat.c:504-538, fs/namei.c:2651-2653). The
  * count copied, a negative errno, or CALL_LOCKED with nothing done, for
  * `do_readlink` under the big lock: a path that names a directory by its
  * end among them.
  */
 static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, uint32_t bufsiz)
 {
+    const struct vfs_ops *ops;
     struct vfs_ref ref;
     char *path, *link;
     int dir = 0, n;
@@ -12821,16 +12823,17 @@ static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, 
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
+    ops = ref.mnt->type->ops;
     link = NULL;
-    if (vfs_mount_base(ref.mnt)->type->reads_unlocked && ref.mnt->type->ops->readlink) {
+    if ((vfs_mount_base(ref.mnt)->type->reads_unlocked || ops->lookup_held) && ops->readlink) {
         link = path_buf_get();
         if (!link) {
-            vfs_ref_release(&ref);
+            vfs_cached_release(&ref);
             return -ENOMEM;
         }
     }
-    n = link ? ref.mnt->type->ops->readlink(ref.mnt, ref.node, link, VFS_PATH_MAX) : CALL_LOCKED;
-    vfs_ref_release(&ref);
+    n = link ? ops->readlink(ref.mnt, ref.node, link, VFS_PATH_MAX) : CALL_LOCKED;
+    vfs_cached_release(&ref);
     return link ? readlink_put(n, link, ubuf, bufsiz) : CALL_LOCKED;
 }
 

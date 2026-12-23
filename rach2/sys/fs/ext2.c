@@ -4793,6 +4793,7 @@ static const struct vfs_ops ext2_ops = {
     0, /* create_open */
     admit_bmap,
     ext2_node_lock_of,
+    0, /* lookup_held */
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,

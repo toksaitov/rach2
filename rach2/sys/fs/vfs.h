@@ -363,8 +363,8 @@ struct vfs_ops {
     /* Drop a hold on `node` without the big lock when it is not the last
      * and the put has nothing else to do: 1 when it did, 0 with nothing
      * changed when the caller must `put` under the big lock. A type that
-     * sets `name_cache` has it, for the cached walk (`resolve_path`); NULL
-     * for any other type. */
+     * sets `name_cache` or has `lookup_held` has it, for the cached walk
+     * (`resolve_path`); NULL for any other type. */
     int (*put_unless_last)(struct vfs_mount *mnt, void *node);
     /* Copy the target of the symbolic link `node` into `buf` of `cap` bytes,
      * with a NUL, when the node in memory holds it, as Linux's `i_link`
@@ -518,6 +518,15 @@ struct vfs_ops {
      * `unlock_node` does at a call's end (`vfs_node_trylock`). NULL for a
      * type that does not set `file_locked`. */
     struct sleep_lock *(*node_lock)(struct vfs_mount *mnt, void *node);
+    /* Look `name`, neither `.` nor `..`, up in the held directory `dir`
+     * for the cached walk (`resolve_path`), without the big lock and
+     * without the mount's namespace lock, for a type whose names the name
+     * cache does not keep: 0 with the node held in `*node`; -ENOENT; or
+     * -EAGAIN for the full walk to look it up. It does not sleep. A type
+     * that has it has `hold`, `put`, `put_unless_last`, `readlink`,
+     * `readlink_cached` and `walk_attrs` too, and all but `put`, and
+     * `check_acl`, run so. NULL for any other type. */
+    int (*lookup_held)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 };
 
 /* Whether a mount with no device is synced (`nodev_sync`): never, which is
@@ -1051,12 +1060,14 @@ int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_pa
 #define VFS_CACHED_MISS 1
 
 /**
- * Resolve `path` as `vfs_resolve` does, from the name cache alone and
- * without the big lock: an absolute path from the caller's root, and a
+ * Resolve `path` as `vfs_resolve` does, from the names in memory alone
+ * and without the big lock: an absolute path from the caller's root, and a
  * relative one from `start`, a directory the caller holds. 0 with `out`
- * held and its mount entered, on a type that sets `name_cache`; -ENOENT for
- * a name the cache holds as absent; or VFS_CACHED_MISS with nothing taken,
- * for a path the caller resolves again under the big lock. `seq` is the
+ * held and its mount entered, on a type that sets `name_cache`, or, without
+ * VFS_WALK_LOCK and `entry`, on one that has `lookup_held`, whose node goes
+ * back with `vfs_cached_release`; -ENOENT for a name known to be absent; or
+ * VFS_CACHED_MISS with nothing taken, for a path the caller resolves again
+ * under the big lock. `seq` is the
  * walk sequence the caller read with no change under way, before it took
  * `start` (`vfs_seq_read`, walkseq.h): an answer stands only if nothing has
  * changed what a path names since, and is a miss otherwise. `flags` takes
@@ -1080,8 +1091,8 @@ int vfs_resolve_cached(const struct vfs_ref *start, uint64_t seq, const char *pa
  */
 int vfs_cwd_take(char *text, struct vfs_ref *start);
 
-/** Give back what `vfs_cwd_take` took, if anything; may sleep, for a last
- * put, which takes the big lock. */
+/** Give back what `vfs_cwd_take` or `vfs_resolve_cached` took, if anything;
+ * may sleep, for a last put, which takes the big lock. */
 void vfs_cached_release(struct vfs_ref *ref);
 
 /**

@@ -2501,13 +2501,44 @@ static int walk_done(const struct walk_rules *rules, const struct vfs_ref *cur, 
  * cache keeps, which a walk needs no namespace lock for and which looks
  * names up one at a time, and whose `getattr`, `hold` and `put` run without
  * the big lock (`reads_unlocked`), since the walk and `stat_at_unlocked`
- * call them without it. */
+ * call them without it; or a type that looks a name up for the walk itself
+ * (`lookup_held`), tmpfs, on which the walk ends only as `cached_end_ok`
+ * says. */
 static int walk_cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_type *t = mnt->type;
 
+    if (t->ops->lookup_held) {
+        return 1;
+    }
     return t->name_cache && t->reads_unlocked && !t->ns_serialised && !t->ops->lookup_rest &&
            t->ops->hold && t->ops->put && t->ops->put_unless_last && t->ops->getattr;
+}
+
+/** Whether the cached walk under `flags` may give its caller a node of
+ * `mnt`: not one of a type that sets `ns_serialised` to a caller that asks
+ * for the namespace lock or, with `record`, for the name's entry, since the
+ * walk takes no such lock and the caller goes on to use the file. */
+static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
+{
+    return !mnt->type->ns_serialised || (!(flags & VFS_WALK_LOCK) && !record);
+}
+
+/** The name `comp` in the directory `cur` for the cached walk, by the
+ * type's `lookup_held` or from the name cache, whose hits `*hits` counts:
+ * 0 with the node held in `*found`, -ENOENT for a name that is not there,
+ * or -EAGAIN for the full walk to look it up. */
+static int cached_lookup(const struct vfs_ref *cur, const char *comp, void **found, uint32_t *hits)
+{
+    const struct vfs_ops *ops = cur->mnt->type->ops;
+    int rc;
+
+    if (ops->lookup_held) {
+        return ops->lookup_held(mount_base(cur->mnt), cur->node, comp, found);
+    }
+    rc = dcache_lookup_hit(mount_base(cur->mnt), cur->node, comp, found);
+    *hits += rc != -EAGAIN;
+    return rc;
 }
 
 /** Drop the cached walk's hold on `node` of `mnt`: without the big lock
@@ -2535,7 +2566,9 @@ struct cached_record {
 /**
  * The cached walk's checks on `found`, the node of the name `leaf` it just
  * looked up in `cur`, with `rest` the path after it: 0, with a regular
- * file's entry recorded at the last name as `rec` asks;
+ * file's entry recorded at the last name as `rec` asks, on a type the walk
+ * may end on with one (`cached_end_ok`), since elsewhere only a mount over
+ * the file lets the walk go on, which drops the entry (`cached_move`);
  * WALK_LINK, with `found` held, for a symbolic link the walk follows,
  * which fs.protected_symlinks allows at the last name (`may_follow_link`),
  * as Linux's pick_link asks (fs/namei.c:1837); or WALK_FULL, with `found`
@@ -2566,7 +2599,8 @@ static int cached_found(const struct vfs_ref *cur, void *found, const char *leaf
     }
     if (record && (st.mode & VFS_S_IFMT) == VFS_S_IFREG) {
         if (((flags & VFS_WALK_CREATE) && (rec->mode & 01000u)) ||
-            vfs_name_capture_at(cur, leaf, rec->seq, rec->entry) != 0) {
+            (cached_end_ok(cur->mnt, flags, 1) &&
+             vfs_name_capture_at(cur, leaf, rec->seq, rec->entry) != 0)) {
             cached_put(cur->mnt, found);
             return WALK_FULL;
         }
@@ -3264,17 +3298,18 @@ static void cached_walk_drop(struct cached_dots *dd, const struct cached_links *
 }
 
 /**
- * Resolve `path` from the name cache alone, without the big lock, as Linux
- * first walks a path under RCU and walks it again with references when that
- * fails (`filename_lookup`, fs/namei.c:2651-2653). 0 with `out` held and its
- * mount entered, as the full walk returns it; -ENOENT when the cache has a
- * negative entry for a name; or WALK_FULL, with nothing held, for the full
- * walk to take the path whole.
+ * Resolve `path` from the names in memory alone, without the big lock, as
+ * Linux first walks a path under RCU and walks it again with references when
+ * that fails (`filename_lookup`, fs/namei.c:2651-2653). 0 with `out` held
+ * and its mount entered, as the full walk returns it; -ENOENT when the cache
+ * has a negative entry for a name or a tmpfs has no such name; or WALK_FULL,
+ * with nothing held, for the full walk to take the path whole.
  *
  * Each step must stand on a mount of a type `walk_cacheable` admits, find
- * its name in the cache and pass the search check, which reads the held
- * directory alone (`name_cache`). A symbolic link whose target the node
- * holds it follows (`cached_link`), from the root for an absolute target
+ * its name in the cache or in the directory of a tmpfs (`cached_lookup`) and
+ * pass the search check, which reads the held directory alone
+ * (`name_cache`, `walk_attrs`). A symbolic link it reads without the big
+ * lock it follows (`cached_link`), from the root for an absolute target
  * and from the link's directory for a relative one, a directory a mount
  * covers it crosses (`cached_move`), a nameless mount it enters by its name
  * from its parent's root (`cached_named`), as the full walk does, and a
@@ -3283,9 +3318,10 @@ static void cached_walk_drop(struct cached_dots *dd, const struct cached_links *
  * `dosdevices`, `c:` to `../drive_c`, stay off the big lock. Anything else,
  * a `..` above where the walk began, any other link and a failed search
  * check among them, goes to the full walk, which gives the same answer for
- * every path this one finishes. The walk takes no
- * namespace lock, since its type needs none, and a mount it ends on is the
- * one `walk_unlock` leaves.
+ * every path this one finishes. The walk takes no namespace lock: it ends
+ * only on a mount whose type needs none, which is the one `walk_unlock`
+ * leaves, or for a caller that asks for none (`cached_end_ok`), and a path
+ * that ends on a tmpfs for any other goes to the full walk.
  *
  * `seq` is the walk sequence the caller read with no change under way
  * (`vfs_seq_read`) before it took `start`, the directory a relative path
@@ -3309,7 +3345,7 @@ static int resolve_cached(const struct vfs_ref *start, uint64_t seq, const char 
     struct cached_links lk;
     struct cached_dots dd;
     struct cached_dots *keep = (flags & VFS_WALK_CREATE) ? NULL : &dd;
-    uint32_t found_names = 0;
+    uint32_t hits = 0;
     int rc;
 
     k_memset(&lk, 0, sizeof(lk));
@@ -3352,9 +3388,9 @@ static int resolve_cached(const struct vfs_ref *start, uint64_t seq, const char 
         if (rc > 0) {
             goto full;
         }
-        rc = dcache_lookup_hit(mount_base(cur.mnt), cur.node, comp, &found);
+        rc = cached_lookup(&cur, comp, &found, &hits);
         if (rc == -ENOENT && vfs_seq_still(seq)) {
-            dcache_count_hits(found_names + 1);
+            dcache_count_hits(hits);
             cached_put(cur.mnt, cur.node);
             vfs_leave(cur.mnt);
             cached_walk_drop(&dd, &lk);
@@ -3363,7 +3399,6 @@ static int resolve_cached(const struct vfs_ref *start, uint64_t seq, const char 
         if (rc != 0) {
             goto full;
         }
-        found_names++;
         for (rest = p; *rest == '/'; rest++) {
         }
         rc = cached_found(&cur, found, comp, rest, flags, &rec);
@@ -3381,10 +3416,11 @@ static int resolve_cached(const struct vfs_ref *start, uint64_t seq, const char 
             goto full;
         }
     }
-    if (vfs_mount_gone(cur.mnt) || !vfs_seq_still(seq)) {
+    if (vfs_mount_gone(cur.mnt) || !cached_end_ok(cur.mnt, flags, entry != NULL) ||
+        !vfs_seq_still(seq)) {
         goto full;
     }
-    dcache_count_hits(found_names);
+    dcache_count_hits(hits);
     *out = cur;
     cached_walk_drop(&dd, &lk);
     return 0;
@@ -6355,6 +6391,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* create_open */
     0,                           /* bmap */
     0,                           /* node_lock */
+    0,                           /* lookup_held */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -7450,6 +7487,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
+    0, /* lookup_held */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -7513,6 +7551,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
+    0, /* lookup_held */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -7576,6 +7615,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
+    0, /* lookup_held */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

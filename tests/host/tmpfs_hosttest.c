@@ -6,6 +6,8 @@
  * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/commit_none.c tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/shmem_swap_none.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/kirq_none.c
  *
  * The test includes both sources whole, with a pool of host pages for the
  * frames. A frame comes filled with 0xA5, as a real one comes with what its
@@ -1398,9 +1400,77 @@ static void acls(void)
 }
 
 /**
+ * What a walk without the big lock calls: a name found, held, and one that is
+ * absent; a node that is no directory and a directory of more than WALK_NAMES
+ * names, left to `tmpfs_lookup`; the attributes `getattr` gives; a link's
+ * target, and neither one that does not fit nor a file's; and a last hold
+ * given back while the node has a name, but refused with nothing changed once
+ * it has none.
+ */
+static void walk_operations(void)
+{
+    struct tmpfs_node *d, *f, *s;
+    struct vfs_stat st, at;
+    char name[8], buf[4];
+    void *n = NULL;
+    unsigned i;
+
+    CHECK(tmpfs_mkdir(&mnt, NULL, "walk", 0751) == 0);
+    d = look(NULL, "walk");
+    f = make(d, "f", 0640);
+    CHECK(d->refs == 1 && f->refs == 1);
+    CHECK(tmpfs_lookup_held(&mnt, d, "f", &n) == 0 && n == f && f->refs == 2);
+    CHECK(tmpfs_put_unless_last(&mnt, f) == 1 && f->refs == 1);
+    CHECK(tmpfs_lookup_held(&mnt, d, "g", &n) == -ENOENT);
+    CHECK(tmpfs_lookup_held(&mnt, f, "g", &n) == -EAGAIN);
+
+    CHECK(tmpfs_getattr(&mnt, f, &st) == 0);
+    tmpfs_walk_attrs(f, &at);
+    CHECK(at.mode == st.mode && at.uid == st.uid && at.gid == st.gid);
+
+    CHECK(tmpfs_symlink(&mnt, d, "s", "abc") == 0);
+    s = look(d, "s");
+    CHECK(tmpfs_readlink_cached(&mnt, s, buf, 4) == 3 && k_memcmp(buf, "abc", 4) == 0);
+    CHECK(tmpfs_readlink_cached(&mnt, s, buf, 3) == -1);
+    CHECK(tmpfs_readlink_cached(&mnt, f, buf, 4) == -1);
+    tmpfs_put(&mnt, s);
+
+    CHECK(tmpfs_put_unless_last(&mnt, f) == 1 && f->refs == 0);
+    CHECK(tmpfs_lookup_held(&mnt, d, "f", &n) == 0 && f->refs == 1);
+    CHECK(tmpfs_unlink(&mnt, d, "f") == 0);
+    CHECK(tmpfs_lookup_held(&mnt, d, "f", &n) == -ENOENT);
+    CHECK(tmpfs_put_unless_last(&mnt, f) == 0 && f->refs == 1);
+    tmpfs_put(&mnt, f);
+
+    for (i = 0; i < WALK_NAMES; i++) {
+        name[0] = 'n';
+        name[1] = (char)('0' + i / 100);
+        name[2] = (char)('0' + i / 10 % 10);
+        name[3] = (char)('0' + i % 10);
+        name[4] = '\0';
+        CHECK(d->nentries < WALK_NAMES || tmpfs_lookup_held(&mnt, d, "s", &n) == 0);
+        if (d->nentries == WALK_NAMES) {
+            CHECK(tmpfs_put_unless_last(&mnt, n) == 1);
+        }
+        tmpfs_put(&mnt, make(d, name, 0600));
+    }
+    CHECK(d->nentries == WALK_NAMES + 1 && tmpfs_lookup_held(&mnt, d, "s", &n) == -EAGAIN);
+    while (i-- > 0) {
+        name[1] = (char)('0' + i / 100);
+        name[2] = (char)('0' + i / 10 % 10);
+        name[3] = (char)('0' + i % 10);
+        CHECK(tmpfs_unlink(&mnt, d, name) == 0);
+    }
+    CHECK(tmpfs_unlink(&mnt, d, "s") == 0);
+    tmpfs_put(&mnt, d);
+    CHECK(tmpfs_rmdir(&mnt, NULL, "walk") == 0);
+}
+
+/**
  * Mount with mode= and size= and check the root's mode and links, mount
  * again with no options, whose root is 01777, and run the rows on that
- * mount. Returns the count of failed checks, at most 100.
+ * mount, but for the last, whose names need a mount of more inodes. Returns
+ * the count of failed checks, at most 100.
  */
 int main(void)
 {
@@ -1436,6 +1506,9 @@ int main(void)
     rename_exchange();
     rename_whiteout();
     unnamed_links();
+    tmpfs_unmount(&mnt);
+    CHECK(tmpfs_mount(&mnt, NULL, 0, "nr_inodes=1000") == 0);
+    walk_operations();
     tmpfs_unmount(&mnt);
     CHECK(frames_in_use() == 0);
     return fails > 100 ? 100 : fails;
