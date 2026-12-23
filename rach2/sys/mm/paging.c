@@ -7250,28 +7250,29 @@ static int fork_copy_page(struct flush_batch *b, struct fork_run *f, pte_t *e, u
  * through `fill` is copied, since its pages are the process's alone.
  *
  * The walk gives way after each leaf table (`sched_give_way`), as Linux's
- * copy_pte_range calls cond_resched, so that a thread that wakes waits for
- * one table's copy and not for the whole. The regions' lock, held to write,
- * keeps the parent's regions, tables and entries as they are meanwhile:
- * a fault, a change of the regions, a second fork and swapoff wait for it,
- * as does a walk that takes a device's or a truncated file's pages back
- * (`zap_lock`), which then starts again and finds the child; reclaim and
- * khugepaged pass over a space whose lock is held, but for the accessed
- * bits, which a scan may clear. Reclaim finds the child's entries through
- * the reverse map and leaves them, since no region of the child holds them
- * yet. A translation of a page made read-only may serve stores until the
- * flush, as the paragraph above says; no other space has such a page but
- * the child's, which does not run.
+ * copy_pte_range calls cond_resched, so that a thread that wakes waits for one
+ * table's copy and not for the whole. The regions' lock, held to write, keeps
+ * the parent's regions, tables and entries as they are meanwhile: a fault, a
+ * change of the regions, a second fork and swapoff wait for it, as does a walk
+ * that takes a device's or a truncated file's pages back (`zap_lock`), which
+ * then starts again and finds the child; reclaim and khugepaged pass over a
+ * space whose lock is held, but for the accessed bits, which a scan may clear.
+ * Reclaim, which finds the child's entries through the reverse map, passes
+ * over the child as well, whose lock the caller holds until its regions are
+ * there (`fork_mm`). A translation of a page made read-only may serve stores
+ * until the flush, as the paragraph above says; no other space has such a page
+ * but the child's, which does not run.
  *
- * The big lock is let go for the walk (`bkl_pause`), since the regions' lock
- * keeps the parent, nothing else reaches the child, and what both take of,
- * frames, records of the reverse map, swap slots and counts, has locks of
- * its own. A thread that stores into the parent's pages with no fault
- * expected, under the big lock from the check that found them writable to
- * the store (`vm_resident`, `vm_prefault_range`), does not meet the walk:
- * the check takes the regions' lock to read, and the caller has held the big
- * lock since it got that lock to write, so the store was made before the
- * walk began, or the check waits or fails until the walk has ended.
+ * The walk needs no big lock, and lets go one that the caller has
+ * (`bkl_pause`), since the regions' lock keeps the parent, nothing else
+ * reaches the child, and what both take of, frames, records of the reverse
+ * map, swap slots and counts, has locks of its own. A thread that stores into
+ * the parent's pages with no fault expected, under the big lock from the check
+ * that found them writable to the store (`vm_resident`, `vm_prefault_range`),
+ * does not meet the walk: the check takes the regions' lock to read, and the
+ * caller has held the big lock once since it got that lock to write
+ * (`fork_settle`), so the store was made before the walk began, or the check
+ * waits or fails until the walk has ended.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 {
