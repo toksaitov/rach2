@@ -169,6 +169,20 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 
 **One run is not explained.** A run of the table on the joined kernel, this and the heap, was ended by its limit of 58 s; it takes 6. The console was not kept. The launcher waits for room on the machine without a word, and another loop's build began in that minute, so it may be that and no hang. 21 more runs of the same kernel ended, 5 of them with the guest's four processors on two of the host's. Since then every run writes the stacks of all processors when it has not ended after 25 s.
 
+*The suspects were then forced, once, in a throwaway kernel,* the same pair with these additions: one share in 16 stands for 30 us between its look and its count, and another between its count and its second look; a thread of the kernel empties the heap's stacks and frees clean buffers without a pause, and stands for 10 us with the stacks' locks held; three of four new buffers are refused, so that a get takes a used one for its block. The table and `names-race.sh` each ran once and ended, and no name was lost.
+
+| Met in the run of the table | |
+|---|---:|
+| readers that stood in a window | 22,902 |
+| buffers given to another block under a reader's look | 194 |
+| readers that counted themselves and found another block's buffer | 5 |
+| readers refused, the buffer being shut | 2,520 |
+| readers that stood with a taker waiting for them | 1,993 |
+| buffers freed | 80,001 |
+| processors' stacks emptied | 315,650 |
+
+Reading both sides found nothing either: each wait in them with interrupts off answers the other processors' requests, and nobody asks for the heap's lock with a processor's own in hand. So the run stays open: not explained, not seen again. It was a guest that had begun, since the limit ended its QEMU; when it was let in was not kept.
+
 *Not checked:* i686 beyond the link, a guest short of memory beyond the host tests' rows, the suites, the LENOVO.
 
 **The writes of the 2,500 calls changed before this,** with the names that stay in the cache (5a7f91e76): 2,360 writes and 895 flushes in place of 2,381 and 889. When a file was closed, its inode left memory, and with it the list of its new blocks. The next `fsync` of any file then wrote the whole device (`shared_lost`). Now the inode stays with its name, and the `fsync` writes its own file and what that needs. The first write that is missing is of a block overwritten in place, of a file that nobody synced. I followed that one and no other.
