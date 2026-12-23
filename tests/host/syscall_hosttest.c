@@ -189,7 +189,8 @@ static int failures, masked, saves;
 static int audio_copy_fails, audio_writes;
 static int completion, immediate, waits;
 static uint32_t completion_error; /* the pending error the handshake's end records */
-static int pending, pending_masked, blocked_masked, sleeps, cut_short;
+static int pending, pending_asked, blocked_masked, sleeps, cut_short;
+static int big_holds; /* the holds of the big lock */
 static uint64_t blocked_until;
 static int post_at_block, wake_at_deadline, tick_signals, wake_unacted;
 static int state_at_unmask = -1, unblocked_unmasks;
@@ -342,6 +343,9 @@ uint32_t kirq_save(void)
     }
     masked = 1;
     saves++;
+    if (pending && current_proc) {
+        current_proc->sig_woken = 1; /* as the signal's post marked it */
+    }
     return prior;
 }
 
@@ -868,15 +872,18 @@ static void ticks_pass(uint64_t n);
 static int64_t signal_moves_ns;
 
 /**
- * The pending state the sleep asks about, and the mask of its first question,
- * which must be on: the sleep asks at the top of each turn, masked, whether a
- * signal it acts on is pending. With `signal_moves_ns`, a question that finds
- * one moves the clock on by that much, once.
+ * The pending state the sleep asks about, and how often it asked: only when it
+ * finds the signal-work flag set, with interrupts on and under the big lock,
+ * since the drop of an ignored signal needs it. A question that finds none
+ * clears the flag. With `signal_moves_ns`, one that finds a signal moves the
+ * clock on by that much, once.
  */
 int signal_pending(void)
 {
-    if (pending_masked < 0) {
-        pending_masked = masked;
+    CHECK(big_holds > 0 && !masked, "a sleep judges its signals awake, under the big lock");
+    pending_asked++;
+    if (!pending && current_proc) {
+        current_proc->sig_woken = 0;
     }
     if (pending && signal_moves_ns != 0) {
         mono_phase_ns += signal_moves_ns;
@@ -1152,11 +1159,12 @@ static int remainder_untouched(void)
  * A signal posted between the two would be recorded and not acted on, since
  * `signal_post` wakes only a process already blocked, so the sleeper would
  * wait out its whole deadline with the signal already there. What says the
- * two are one step is that the check runs masked and the process is already
- * BLOCKED when the mask is lifted before the yield. The halt after a yield
- * that ran nothing is masked too, so the tick that ends it is not lost. The
- * count the kernel keeps of the sleeps a signal cut short rises only for one
- * that ended early.
+ * two are one step is that the process is already BLOCKED when the mask is
+ * lifted before the yield. The check reads the signal-work flag alone; a flag
+ * that is set is judged under the big lock with interrupts on. The halt after
+ * a yield that ran nothing is masked too, so the tick that ends it is not
+ * lost. The count the kernel keeps of the sleeps a signal cut short rises only
+ * for one that ended early.
  *
  * A sleep ends at the first tick at or after its end, so one of three ticks
  * begun as tick 1000 starts blocks until 1003 and returns there, not before.
@@ -1169,12 +1177,19 @@ static void sleeps_masked(void)
 
     ask_sleep(&p, 0, TICKS_NS(3));
     model_at(1000);
-    pending_masked = blocked_masked = -1;
+    pending_asked = 0;
+    blocked_masked = -1;
     state_at_unmask = -1;
     CHECK(sleep_call(&p) == 0 && kernel_ticks == 1003,
           "a sleep with no signal runs to its deadline");
     CHECK(blocked_until == 1003, "a sleep of three ticks from tick 1000 blocks until 1003");
-    CHECK(pending_masked == 1, "the pending check runs with interrupts masked");
+    CHECK(pending_asked == 0, "a sleep that no signal reaches never takes the big lock");
+
+    model_at(1000);
+    pending_asked = 0;
+    current_proc->sig_woken = 1; /* a signal the process ignores */
+    CHECK(sleep_call(&p) == 0 && kernel_ticks == 1003 && pending_asked == 1,
+          "an ignored signal is judged once, and the sleep runs to its deadline");
     CHECK(blocked_masked == 0, "the yield runs with the mask lifted");
     CHECK(sleeps > 0 && unblocked_unmasks == 0,
           "and the mask is lifted with the sleeper already blocked");
@@ -2569,7 +2584,7 @@ void ip_loop_drain_from(int from)
 
 int bkl_held(void)
 {
-    return 0;
+    return big_holds > 0;
 }
 
 int bkl_try_enter(void)
@@ -2577,12 +2592,18 @@ int bkl_try_enter(void)
     return 0;
 }
 
-/** The big lock a CPU clock's reading takes (`clock_get`): one thread. */
+/** The big lock a CPU clock's reading takes (`clock_get`) and a sleep that
+ * judges a signal: one thread, so its holds are only counted. */
 void bkl_enter(void)
-{}
+{
+    big_holds++;
+}
 
 void bkl_exit(void)
-{}
+{
+    CHECK(big_holds > 0, "the big lock is held before it is given back");
+    big_holds--;
+}
 
 int main(int argc, char **argv)
 {
