@@ -3540,8 +3540,11 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
     }
     child->kernel_stack = child_kstack_base + KERNEL_STACK_SIZE;
     /* A thread's or a CLONE_PARENT child's parent is the caller's parent. */
-    proc_set_parent(child, (req->flags & (CLONE_THREAD | CLONE_PARENT)) ? parent->parent_pid
-                                                                        : parent->tgid);
+    if (req->flags & (CLONE_THREAD | CLONE_PARENT)) {
+        proc_share_parent(child, parent);
+    } else {
+        proc_set_parent(child, parent->tgid);
+    }
     fork_ids(child, parent);
     rseq_fork(child, parent, (req->flags & CLONE_VM) != 0);
     child->tls_base = (req->flags & CLONE_SETTLS) && !req->tls_desc_set ? req->tls : arch_tls_get();
