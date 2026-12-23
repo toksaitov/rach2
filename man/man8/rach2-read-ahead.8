@@ -18,15 +18,17 @@ desktop, with a list for each of Firefox, Chromium, Visual Studio Code,
 IntelliJ IDEA, Steam and Blender that the system has.
 .Pp
 It reads one list after another and one file after another, at most 128 KiB
-at a time, and gives way to every other program:
+at a time, and gives way when it sees other disk activity:
 .Bl -bullet
 .It
 It begins, and after another program has read from a disk goes on, once the
-disks have read at most 32 KiB for others within half a second.
-It looks after each of its own reads, so that another program's read waits for
-one of them.
+disks have transferred at most 32 KiB for others within half a second and
+have no request in progress.
+It looks after each of its own reads.
+These counts are estimates of the other programs' transfers.
 .It
-It reads only while a quarter of the memory is free, and ends when less is.
+It checks free memory before each file and after each MiB, and ends when
+the amount free is less than a quarter of memory.
 What it read stays in the cache, whose pages the kernel gives to whoever needs
 memory.
 .It
@@ -42,10 +44,14 @@ pages of 4 KiB as
 .Ar first Ns + Ns Ar count
 joined by commas, and its path, separated by single spaces.
 A file that is not there, or has another size, is left out.
+The open of a file is confined to its source root.
+The list may begin with a comment reporting the files left out at build time.
 .Pp
 The system's lists are part of the system and name files of its store and of
 the GNU root alone.
 None names a file of an account.
+The accounts' services share a lock, and a service runs for at most two minutes
+before systemd stops it.
 .Sh CONFIGURATION
 In
 .Pa /etc/nixos/configuration.nix ,
@@ -54,20 +60,24 @@ In
 .Pp
 turns the service off at the next switch.
 .Sh EXIT STATUS
-0 when the lists were read, or the memory ended the reading; 1 when a list
-could not be read; 2 for a wrong usage.
+0 when the lists were read, or the memory ended the reading; 1 when a list,
+a file's data or the disk counts could not be read; 2 for a wrong usage.
 .Sh EXAMPLES
 What the last login read, and how often it gave way:
 .Pp
 .Dl journalctl --user -b -u rach2-read-ahead
 .Sh DIAGNOSTICS
 .Bl -diag
-.It read-ahead: LIST: N MiB of N files in N ms, N left out, gave way N times for N ms
+.It read-ahead: LIST: N MiB of N files in N ms, N left out, N read errors, gave way N times for N ms
 The list was read, up to its end or until the memory was short.
 .It read-ahead: stopped: less than a quarter of the memory is free
 The rest was not read.
 .It read-ahead: LIST: REASON
 The list could not be opened.
+.It read-ahead: LIST: N files left out at build time
+The build could not match these files to the system's store.
+.It read-ahead: stopped: cannot read disk counts
+The disk counts could not be read.
 .El
 .Sh SEE ALSO
 .Xr readahead 2 ,

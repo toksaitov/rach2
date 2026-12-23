@@ -34,6 +34,8 @@ def lines(path):
     """Give the size, the set of pages and the name of each line."""
     with open(path) as f:
         for line in f:
+            if line.startswith("#"):
+                continue
             size, text, name = line.rstrip("\n").split(" ", 2)
             pages = set()
             for run in filter(None, text.split(",")):

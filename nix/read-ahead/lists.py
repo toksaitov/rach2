@@ -8,7 +8,7 @@
 # of its store path. OUT/NAME, for each LIST named NAME, gets the lines whose
 # file is there with that size, by its whole path, which holds the file for
 # the reader. The others name another build's files, whose pages are not known;
-# they are counted on stderr. A list with no file left is not written.
+# they are counted on stderr and in the list's first line.
 
 import os
 import sys
@@ -30,15 +30,18 @@ def main():
                     continue
                 top, slash, rest = name.partition("/")
                 found = [path + slash + rest for path in paths.get(top, [])]
-                found = [path for path in found
-                         if os.path.isfile(path) and os.path.getsize(path) == int(size)]
-                out.extend("%s %s %s\n" % (size, runs, path) for path in found[:1])
-                gone += not found
+                found = sorted({os.path.realpath(path) for path in found
+                                if os.path.isfile(path) and os.path.getsize(path) == int(size)
+                                and os.path.realpath(path).startswith("/nix/store/")})
+                if len(found) == 1:
+                    out.append("%s %s %s\n" % (size, runs, found[0]))
+                else:
+                    gone += 1
         name = os.path.basename(source)
         print("read-ahead: %s: %d files, %d left out" % (name, len(out), gone), file=sys.stderr)
-        if out:
-            with open(os.path.join(sys.argv[2], name), "w") as f:
-                f.writelines(out)
+        with open(os.path.join(sys.argv[2], name), "w") as f:
+            f.write("# %d files left out at build time\n" % gone)
+            f.writelines(out)
 
 
 if __name__ == "__main__":

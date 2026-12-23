@@ -95,6 +95,8 @@ in
     environment.etc."xdg/autostart/rach2-read-ahead.desktop".source =
       "${autostart}/share/applications/rach2-read-ahead.desktop";
 
+    systemd.tmpfiles.rules = [ "f /run/rach2-read-ahead.lock 0444 root root -" ];
+
     # A service of the account's manager, since it needs no right that the
     # account lacks. Rach2's disk queue keeps an I/O class and does not order
     # by it, so the program itself gives way to others' reads.
@@ -107,6 +109,9 @@ in
         }";
         CPUSchedulingPolicy = "idle";
         IOSchedulingClass = "idle";
+        Environment = "RACH2_READ_AHEAD_LOCK=1";
+        RuntimeMaxSec = "2min";
+        TimeoutStopSec = "5s";
       };
     };
   };

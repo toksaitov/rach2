@@ -12,19 +12,21 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/openat2.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #define PAGE   4096u
 #define SECTOR 512u
 
-/* The most one read asks of the disk. Its reads go one at a time, so this is
- * also the most that a read of another program waits behind. */
+/* The most file data that one read asks for. */
 #define CHUNK (128u * 1024u)
 
 /* An inode of ext2 names the first 12 blocks of its file, and each block of
@@ -34,7 +36,7 @@
 #define MAP_PAGES   1024u
 #define MAP_SECTORS (128u * 1024u / SECTOR)
 
-/* The sectors of others' reads that make the program wait. */
+/* The sectors of others' transfers that make the program wait. */
 #define OTHERS 64u
 
 /* How long the disks must rest from others' reads before it goes on. */
@@ -49,7 +51,7 @@
 #define MEMORY_STEP (1024u * 1024u)
 
 struct reader {
-    uint64_t seen;   /* the sectors read from the disks at the last look */
+    uint64_t seen;   /* the sectors transferred at the last look */
     uint64_t others; /* those of others since the last quiet time */
     uint64_t bytes;  /* read from files since the start */
     uint64_t looked; /* `bytes` at the last look at the memory */
@@ -57,6 +59,7 @@ struct reader {
     uint64_t map;    /* the last block of the file's map in use, by map_block */
     unsigned files;
     unsigned changed; /* files left out, gone or of another size */
+    unsigned errors;  /* files whose reads failed */
     unsigned waits;   /* times it gave way */
     unsigned waited;  /* milliseconds it gave way */
 };
@@ -72,11 +75,29 @@ static uint64_t now_ms(void)
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
 }
 
+/** Say whether `name` is a partition of the preceding whole `disk`. */
+static int is_partition(const char *name, const char *disk)
+{
+    size_t len = strlen(disk);
+
+    if (!len || strncmp(name, disk, len) != 0) {
+        return 0;
+    }
+    name += len;
+    if (disk[len - 1] >= '0' && disk[len - 1] <= '9') {
+        if (*name != 'p') {
+            return 0;
+        }
+        name++;
+    }
+    return *name && !name[strspn(name, "0123456789")];
+}
+
 /**
- * Give the sectors that the whole disks have read since the boot, and in
- * `*busy` the requests in progress on them. A partition's line, whose name
- * begins with its disk's, and a loop device's count what the disk's line
- * counts too. Both are 0 when /proc/diskstats cannot be read.
+ * Give the sectors that the whole disks have transferred since the boot,
+ * and in `*busy` the requests in progress on them. A partition's line,
+ * whose name begins with its disk's, and a loop device's count what the
+ * disk's line counts too. Returns UINT64_MAX when no disk can be read.
  */
 static uint64_t disk_sectors(unsigned long *busy)
 {
@@ -86,17 +107,20 @@ static uint64_t disk_sectors(unsigned long *busy)
 
     *busy = 0;
     while (f && fgets(line, sizeof(line), f)) {
-        uint64_t sectors;
+        uint64_t reads, writes;
         unsigned long flight;
 
-        if (sscanf(line, "%*u %*u %63s %*u %*u %" SCNu64 " %*u %*u %*u %*u %*u %lu", name, &sectors,
-                   &flight) != 3 ||
-            strncmp(name, "loop", 4) == 0 || (*disk && strncmp(name, disk, strlen(disk)) == 0)) {
+        if (sscanf(line, "%*u %*u %63s %*u %*u %" SCNu64 " %*u %*u %*u %" SCNu64 " %*u %lu", name,
+                   &reads, &writes, &flight) != 4 ||
+            strncmp(name, "loop", 4) == 0 || is_partition(name, disk)) {
             continue;
         }
         strcpy(disk, name);
-        sum += sectors;
+        sum += reads + writes;
         *busy += flight;
+    }
+    if (!f || !*disk || ferror(f)) {
+        sum = UINT64_MAX;
     }
     if (f) {
         fclose(f);
@@ -104,8 +128,8 @@ static uint64_t disk_sectors(unsigned long *busy)
     return sum;
 }
 
-/** Say whether a quarter of the memory is free, so that what is read here
- * takes no page from anybody. False when /proc/meminfo cannot be read. */
+/** Say whether a quarter of the memory is free. False when /proc/meminfo
+ * cannot be read. */
 static int memory_is_plenty(void)
 {
     char line[128];
@@ -123,9 +147,9 @@ static int memory_is_plenty(void)
 }
 
 /**
- * Sleep until the disks have rested from others' reads for QUIET_MS and the
+ * Sleep until the disks have rested from others' transfers for QUIET_MS and the
  * sleep has ended on time. Returns 0, or -1 as soon as memory is no longer
- * plenty.
+ * plenty, or -2 if the disk counts cannot be read.
  */
 static int wait_quiet(struct reader *r)
 {
@@ -134,6 +158,9 @@ static int wait_quiet(struct reader *r)
     uint64_t was, start;
 
     r->seen = disk_sectors(&busy);
+    if (r->seen == UINT64_MAX) {
+        return -2;
+    }
     do {
         was = r->seen;
         start = now_ms();
@@ -143,7 +170,10 @@ static int wait_quiet(struct reader *r)
             return -1;
         }
         r->seen = disk_sectors(&busy);
-    } while (r->seen - was > OTHERS || r->at - start > QUIET_MS + LATE_MS);
+        if (r->seen == UINT64_MAX) {
+            return -2;
+        }
+    } while (busy || r->seen - was > OTHERS || r->at - start > QUIET_MS + LATE_MS);
     r->others = 0;
     return 0;
 }
@@ -151,7 +181,8 @@ static int wait_quiet(struct reader *r)
 /**
  * Look, after a chunk, at what others do, `own` being the most sectors that
  * this program has had read since the last look: give way while they use the
- * disks or keep it waiting. Returns 0, or -1 when memory is no longer plenty.
+ * disks or keep it waiting. Returns 0, -1 when memory is no longer plenty,
+ * or -2 if the disk counts cannot be read.
  */
 static int give_way(struct reader *r, uint64_t own)
 {
@@ -159,6 +190,9 @@ static int give_way(struct reader *r, uint64_t own)
     uint64_t now = disk_sectors(&busy), read = now - r->seen, start = now_ms();
     int rc, late = start - r->at > LATE_MS;
 
+    if (now == UINT64_MAX) {
+        return -2;
+    }
     r->seen = now;
     r->at = start;
     r->others += read > own ? read - own : 0;
@@ -204,41 +238,87 @@ static uint64_t map_sectors(struct reader *r, uint64_t first, uint64_t last)
 }
 
 /**
- * Read `count` pages of `fd` from page `first`, a chunk at a time. Returns 0,
- * also when the file ends or fails, or -1 when memory is no longer plenty.
+ * Read `count` pages of `fd` from page `first`, a chunk at a time, up to
+ * `size` bytes. Returns 0, 1 on a read error, -1 when memory is short,
+ * or -2 if the disk counts cannot be read.
  */
-static int read_run(struct reader *r, int fd, uint64_t first, uint64_t count)
+static int read_run(struct reader *r, int fd, uint64_t first, uint64_t count, uint64_t size)
 {
-    uint64_t at = first * PAGE, end = at + count * PAGE;
+    uint64_t pages = (size + PAGE - 1) / PAGE, at, end;
+
+    if (first >= pages || count > pages - first) {
+        return 1;
+    }
+    at = first * PAGE;
+    end = (first + count) * PAGE;
+    if (end > size) {
+        end = size;
+    }
 
     while (at < end) {
         size_t want = end - at < CHUNK ? (size_t)(end - at) : CHUNK;
         uint64_t own = want / SECTOR + map_sectors(r, at / PAGE, (at + want - 1) / PAGE);
         ssize_t got = pread(fd, buffer, want, (off_t)at);
+        int rc;
 
         if (got <= 0) {
-            return 0;
+            return 1;
         }
         at += (uint64_t)got;
         r->bytes += (uint64_t)got;
-        if (give_way(r, own) != 0) {
-            return -1;
+        rc = give_way(r, own);
+
+        if (rc != 0) {
+            return rc;
         }
     }
     return 0;
 }
 
+/** Open a file named by a list, keeping the walk within its source root. */
+static int open_file(const char *path)
+{
+    static const char *const roots[] = {"/nix/store", "/run/rach2-gnu"};
+    struct open_how how = {0};
+    unsigned i;
+
+    how.flags = O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
+    for (i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        size_t len = strlen(roots[i]);
+        int dir, fd;
+
+        if (strncmp(path, roots[i], len) != 0 || path[len] != '/') {
+            continue;
+        }
+        dir = open(roots[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (dir < 0) {
+            return -1;
+        }
+        fd = syscall(SYS_openat2, dir, path + len + 1, &how, sizeof(how));
+        close(dir);
+        return fd;
+    }
+    return -1;
+}
+
 /**
  * Read the runs `runs` of the file `path`, whose size must be `size`. The
  * file's readahead is off, so that the disk reads what is asked alone.
- * Returns 0, or -1 when memory is no longer plenty.
+ * Returns 0, -1 when memory is no longer plenty, or -2 if the disk counts
+ * cannot be read.
  */
 static int read_file(struct reader *r, const char *path, uint64_t size, char *runs)
 {
     struct stat st;
     unsigned long busy;
     char *run;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY), rc = 0;
+    int fd, rc = 0;
+
+    if (!memory_is_plenty()) {
+        return -1;
+    }
+    fd = open_file(path);
 
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != size) {
         r->changed++;
@@ -252,21 +332,34 @@ static int read_file(struct reader *r, const char *path, uint64_t size, char *ru
     r->map = 0;
     /* The path's own blocks are not another's reads. */
     r->seen = disk_sectors(&busy);
+    if (r->seen == UINT64_MAX) {
+        close(fd);
+        return -2;
+    }
+    if (busy) {
+        rc = wait_quiet(r);
+    }
     r->at = now_ms();
     for (run = strtok(runs, ","); run && rc == 0; run = strtok(NULL, ",")) {
         uint64_t first, count;
 
         if (sscanf(run, "%" SCNu64 "+%" SCNu64, &first, &count) == 2) {
-            rc = read_run(r, fd, first, count);
+            rc = read_run(r, fd, first, count, size);
+        } else {
+            rc = 1;
         }
     }
     close(fd);
-    return rc;
+    if (rc > 0) {
+        r->errors++;
+    }
+    return rc < 0 ? rc : 0;
 }
 
 /**
  * Read what the list `path` names and say what it was. Returns 0, 1 when the
- * list cannot be read, or -1 when memory is no longer plenty.
+ * list cannot be read or a file read fails, -1 when memory is no longer
+ * plenty, or -2 if the disk counts cannot be read.
  */
 static int read_list(struct reader *r, const char *path)
 {
@@ -285,8 +378,15 @@ static int read_list(struct reader *r, const char *path)
     }
     while (rc == 0 && (len = getline(&line, &room, f)) > 0) {
         char *runs, *file;
+        unsigned gone;
 
         line[strcspn(line, "\n")] = 0;
+        if (line[0] == '#') {
+            if (sscanf(line, "# %u files left out at build time", &gone) == 1 && gone) {
+                fprintf(stderr, "read-ahead: %s: %u files left out at build time\n", name, gone);
+            }
+            continue;
+        }
         runs = strchr(line, ' ');
         file = runs ? strchr(runs + 1, ' ') : NULL;
         if (!file) {
@@ -297,32 +397,54 @@ static int read_list(struct reader *r, const char *path)
         rc = read_file(r, file, strtoull(line, NULL, 10), runs);
     }
     free(line);
+    if (ferror(f)) {
+        fprintf(stderr, "read-ahead: %s: cannot finish reading list\n", name);
+        rc = 1;
+    }
     fclose(f);
     fprintf(stderr,
             "read-ahead: %s: %" PRIu64 " MiB of %u files in %" PRIu64
-            " ms, %u left out, gave way %u times for %u ms\n",
+            " ms, %u left out, %u read errors, gave way %u times for %u ms\n",
             name, (r->bytes - was.bytes) >> 20, r->files - was.files, now_ms() - start,
-            r->changed - was.changed, r->waits - was.waits, r->waited - was.waited);
-    return rc;
+            r->changed - was.changed, r->errors - was.errors, r->waits - was.waits,
+            r->waited - was.waited);
+    return rc < 0 ? rc : rc || r->errors != was.errors;
 }
 
 /** Read each list of the arguments in turn, once the disks rest. */
 int main(int argc, char **argv)
 {
     struct reader r = {0};
-    int i, rc, status = 0;
+    int i, rc, lock = -1, status = 0;
 
     if (argc < 2 || argv[1][0] == '-') {
         fprintf(stderr, "usage: rach2-read-ahead LIST...\n");
         return 2;
+    }
+    if (getenv("RACH2_READ_AHEAD_LOCK")) {
+        lock = open("/run/rach2-read-ahead.lock", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
+            if (lock >= 0 && errno == EWOULDBLOCK) {
+                fprintf(stderr, "read-ahead: another reader is running\n");
+                return 0;
+            }
+            fprintf(stderr, "read-ahead: lock: %s\n", strerror(errno));
+            return 1;
+        }
     }
     rc = memory_is_plenty() ? wait_quiet(&r) : -1;
     for (i = 1; i < argc && rc >= 0; i++) {
         rc = read_list(&r, argv[i]);
         status |= rc > 0;
     }
-    if (rc < 0) {
+    if (rc == -1) {
         fprintf(stderr, "read-ahead: stopped: less than a quarter of the memory is free\n");
+    } else if (rc == -2) {
+        fprintf(stderr, "read-ahead: stopped: cannot read disk counts\n");
+        status = 1;
     }
-    return status;
+    if (lock >= 0) {
+        close(lock);
+    }
+    return status || r.errors != 0;
 }

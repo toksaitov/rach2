@@ -72,7 +72,7 @@ while [ $round -lt "$rounds" ]; do
                     ;;
                 greedy)
                     # shellcheck disable=SC2086
-                    cat $others | cut -d ' ' -f 3- > others
+                    cat $others | sed '/^#/d' | cut -d ' ' -f 3- > others
                     systemd-run -q --unit=study-greedy --collect -- /bin/sh -c \
                         'while read -r f; do /run/current-system/sw/bin/dd if="$f" of=/dev/null bs=1M; done < /tmp/study/others'
                     sleep 1
