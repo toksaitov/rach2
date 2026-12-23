@@ -334,7 +334,7 @@
     },
     {
       "case_id": "machine.ext2.probe-closeheldmusl",
-      "behavior": "/musl/closeheldmusl, run as init from the debug shell on an ext2 root staged from the test manifest on four processors, is the program the build made; a file that one thread writes and closes is closed when the close returns, so that an execve of it is not ETXTBSY, while other threads of the process open new files by relative and by absolute names, open names that are not there, and fail a pipe and a socketpair after their descriptors were reserved; and a read that sleeps on a pipe whose number is closed and given to a file ends with the pipe's byte, and reads and writes by a number that is closed and opened again on another file each keep to one file",
+      "behavior": "/musl/closeheldmusl, run as init from the debug shell on an ext2 root staged from the test manifest on four processors, is the program the build made; a file that one thread writes and closes is closed when the close returns, so that an execve of it is not ETXTBSY, while other threads of the process open new files by relative and by absolute names, open names that are not there, fail a pipe and a socketpair after their descriptors were reserved, and close ranges of descriptors; and a read that sleeps on a pipe whose number is closed and given to a file ends with the pipe's byte, and reads and writes by a number that is closed and opened again on another file each keep to one file",
       "units": ["ext2", "tests/musl/closeheldmusl"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
