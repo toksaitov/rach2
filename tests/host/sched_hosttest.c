@@ -67,10 +67,13 @@ static uint32_t rseq_area[8];
 
 /* The modeled monotonic clock in nanoseconds, which the rows move. */
 static uint64_t clock_ns;
+/* The readings made of it. */
+static unsigned int clock_reads;
 
 /** Read the modeled monotonic clock, which only the rows move. */
 void rtc_monotonic(int64_t *sec, int64_t *ns)
 {
+    clock_reads++;
     *sec = (int64_t)(clock_ns / 1000000000u);
     *ns = (int64_t)(clock_ns % 1000000000u);
 }
@@ -1476,6 +1479,37 @@ static void run_delay(void)
 }
 
 /**
+ * A hold of the run queues' lock reads the clock once for a processor, as
+ * Linux's rq_clock gives what update_rq_clock read: a wake of a thread that
+ * stays on its processor once, and a switch from one ready thread to
+ * another twice, at the selection and where the incoming thread's slice
+ * event is armed, with both threads' waits on the queue counted by those
+ * readings.
+ */
+static void clock_once(void)
+{
+    unsigned int before;
+
+    clock_ns = 9000000000u;
+    setup();
+    wake_quiet();
+    sched_make_ready(&procs[1]);
+    clock_ns += 3u * sysctl_sched_base_slice;
+    before = clock_reads;
+    schedule();
+    CHECK(current_proc == &procs[1] && procs[0].state == PROC_READY && procs[0].run_queued,
+          "the woken thread runs and the one before it waits");
+    CHECK(clock_reads - before == 2u, "a switch reads the clock twice");
+    CHECK(procs[1].run_delay == 3u * sysctl_sched_base_slice && procs[0].queued_ns == clock_ns,
+          "and counts both threads' waits by it");
+    before = clock_reads;
+    sched_make_ready(&procs[2]);
+    CHECK(procs[2].run_queued && procs[2].queued_ns == clock_ns && clock_reads - before == 1u,
+          "a wake that stays on its processor reads the clock once");
+    clock_ns = 0;
+}
+
+/**
  * The tick switches an ordinary thread for another of its processor's
  * queue only once it has run its slice, 0.7 ms, as Linux's update_deadline
  * asks for a switch only when the virtual runtime reaches the deadline
@@ -1618,7 +1652,6 @@ static void tick_rr(void)
     procs[0].sched_policy = procs[1].sched_policy = SCHED_RR;
     procs[0].rt_priority = procs[1].rt_priority = 10;
     sched_make_ready(&procs[1]);
-    procs[0].slice_ns = clock_ns;
     clock_ns += 100000u;
     irq_flags = 0;
     tick();
@@ -1666,7 +1699,6 @@ static void two_cpus(uint64_t affinity)
     procs[1].rt_priority = 99;
     procs[2].rt_priority = 50;
     procs[2].affinity = affinity;
-    procs[0].slice_ns = clock_ns;
     clock_ns += 100000u;
     irq_flags = 0;
 }
@@ -2659,6 +2691,7 @@ int main(int argc, char **argv)
     wake_preempt();
     wake_place_core();
     run_delay();
+    clock_once();
     tick_slice();
     slice_events();
     tick_rr();
