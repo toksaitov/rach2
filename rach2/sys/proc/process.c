@@ -1924,6 +1924,11 @@ void setup_process_stack(process_t *proc, void (*entry_point)(void))
 
 process_t *kthread_create(const char *name, void (*entry)(void))
 {
+    return kthread_create_data(name, entry, NULL);
+}
+
+process_t *kthread_create_data(const char *name, void (*entry)(void), void *data)
+{
     process_t *p;
     uintptr_t base;
     uint32_t flags = kirq_save();
@@ -1943,6 +1948,7 @@ process_t *kthread_create(const char *name, void (*entry)(void))
     p->parent_pid = 0;
     proc_set_comm(p, name);
     setup_process_stack(p, entry);
+    p->kthread_data = data;
     sched_make_ready(p);
     kirq_restore(flags);
     return p;
