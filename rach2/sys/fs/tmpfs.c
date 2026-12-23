@@ -609,12 +609,14 @@ static void renumber(struct tmpfs_node *d)
 /**
  * Put the entry `e` for `n` at the end of `d`, so a directory lists its
  * names in the order they were made, at the directory's next place. `n`
- * gains a link, and `d` new modification and change times. A directory
- * takes a hold on `d` as its parent and lets go of the one on the parent it
- * had, which a rename moves it from. The entry is whole, and `n` has its
- * link, before a walk beside this can find it.
+ * gains a link, unless the name is one `moved` (`remove_entry`), and `d` new
+ * modification and change times. A directory takes a hold on `d` as its
+ * parent and lets go of the one on the parent it had, which a rename moves it
+ * from. The entry is whole, and `n` has its link, before a walk beside this
+ * can find it.
  */
-static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpfs_node *n)
+static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpfs_node *n,
+                       int moved)
 {
     uint32_t flags;
 
@@ -633,7 +635,7 @@ static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpf
     d->last = e;
     flags = spin_lock_irqsave(&d->tm->walk);
     d->nentries++;
-    n->links++;
+    n->links += !moved;
     spin_unlock_irqrestore(&d->tm->walk, flags);
     hash_in(e);
     if (is_dir(n)) {
@@ -659,14 +661,17 @@ static int add_entry(struct tmpfs_node *d, const char *name, struct tmpfs_node *
     if (!e) {
         return -ENOSPC;
     }
-    link_entry(d, e, n);
+    link_entry(d, e, n, 0);
     return 0;
 }
 
 /** Take the name `e` out of `d` and free its entry. The node it named loses
  * a link and is returned, for the caller to settle; both have new change
- * times, and `d` a new modification time. */
-static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent *e)
+ * times, and `d` a new modification time. A node that is `moved` keeps the
+ * link for the name `link_entry` gives it next, as Linux's `shmem_rename2`
+ * leaves the count of the inode it moves alone, since a stat, which takes no
+ * lock, may read the count between the two. */
+static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, int moved)
 {
     struct tmpfs_node *n = e->node;
     uint32_t flags;
@@ -676,7 +681,7 @@ static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent
     *(e->next ? &e->next->prev : &d->last) = e->prev;
     flags = spin_lock_irqsave(&d->tm->walk);
     d->nentries--;
-    n->links--;
+    n->links -= !moved;
     spin_unlock_irqrestore(&d->tm->walk, flags);
     call_rcu(&e->rcu, entry_memory_free);
     if (is_dir(n)) {
@@ -1316,7 +1321,7 @@ static int tmpfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (is_dir(e->node)) {
         return -EISDIR;
     }
-    n = remove_entry(d, e);
+    n = remove_entry(d, e, 0);
     name_gone(n);
     settle(n);
     return 0;
@@ -1366,7 +1371,7 @@ static int tmpfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     if (n->entries) {
         return -ENOTEMPTY;
     }
-    settle(remove_entry(d, e));
+    settle(remove_entry(d, e, 0));
     return 0;
 }
 
@@ -1437,9 +1442,9 @@ static int move_name(struct vfs_mount *mnt, void *olddir, const char *oldname, v
     if (!e) {
         return -ENOSPC;
     }
-    remove_entry(od, from);
-    *replaced = to ? remove_entry(nd, to) : NULL;
-    link_entry(nd, e, n);
+    remove_entry(od, from, 1);
+    *replaced = to ? remove_entry(nd, to, 0) : NULL;
+    link_entry(nd, e, n, 1);
     if (*replaced) {
         name_gone(*replaced);
     }
@@ -1568,7 +1573,7 @@ static int tmpfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *o
         discard(w);
         return rc;
     }
-    link_entry(od, e, w);
+    link_entry(od, e, w, 0);
     settle(replaced);
     return 0;
 }
@@ -1799,7 +1804,7 @@ static void free_tree(struct tmpfs_node *top)
             d = n;
             continue;
         }
-        remove_entry(d, d->entries);
+        remove_entry(d, d->entries, 0);
         n->refs = 0;
         settle(n);
     }

@@ -309,14 +309,31 @@ static void node_memory_free(struct rcu_head *head)
     kfree(n);
 }
 
+/** Record in `em->shared_lost` that the list of shared blocks of node `n` is
+ * lost, if it is a live, linked one with such a list: with the node, as it
+ * leaves memory (`node_drop`), or at a last close that leaves it to the name
+ * cache (`node_closed`), so that a name kept there does not put off what the
+ * next `fsync` of another file puts on the device. From then on `n` counts as
+ * an inode with no node while a list is lost (`n->closed`). */
+static void node_list_lost(struct ext2_mount *em, struct ext2_node *n)
+{
+    uint32_t flags = spin_lock_irqsave(&em->share_lock);
+
+    n->closed = 1;
+    if (n->state == N_LIVE && !n->unlinked && (n->nshared || n->shared_over || n->unlisted)) {
+        em->shared_lost = 1;
+    }
+    spin_unlock_irqrestore(&em->share_lock, flags);
+}
+
 /** Take node `n`, whose last hold has gone, off the mount's list and hash and
  * free it, waking a caller that waits for a node to go. A live node's list of
- * shared blocks is lost with it, which `em->shared_lost` records in the step
- * that takes it from the hash. The node itself is freed
- * a grace period later, since a walk that found it in the name cache may
- * still read its mode and its owner, as Linux frees an inode by `call_rcu`
- * (fs/inode.c:399); only a holder of the node lock reads its summaries and
- * its path, which go at once. */
+ * shared blocks is lost with it (`node_list_lost`), which is recorded in the
+ * step that takes it from the hash. The node itself is freed a grace period
+ * later, since a walk that found it in the name cache may still read its mode
+ * and its owner, as Linux frees an inode by `call_rcu` (fs/inode.c:399); only
+ * a holder of the node lock reads its summaries and its path, which go at
+ * once. */
 static void node_drop(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_node **link;
@@ -328,11 +345,7 @@ static void node_drop(struct ext2_mount *em, struct ext2_node *n)
             break;
         }
     }
-    spin_lock(&em->share_lock);
-    if (n->state == N_LIVE && !n->unlinked && (n->nshared || n->shared_over || n->unlisted)) {
-        em->shared_lost = 1;
-    }
-    spin_unlock(&em->share_lock);
+    node_list_lost(em, n);
     if (n->prev) {
         n->prev->next = n->next;
     } else {
@@ -708,7 +721,9 @@ static int em_admit(struct ext2_mount *em)
  * (`inode_new` in ext2_dir.c): the remount waits for every admitted writer,
  * and one that slept on a lock held by a writer that waits here would never
  * end. A change of one file, which not every caller locks, is admitted by
- * `em_enter_node`.
+ * `em_enter_node`, and so is the store of a last close (`node_closed_store`),
+ * which a caller with a file lock leaves for later: an admitted writer puts a
+ * node only while it holds such a lock.
  * The count and the gate change under `em->admit_lock`, since a writer of a
  * file's data comes without the big lock.
  */
@@ -765,20 +780,20 @@ static uint32_t em_writers(struct ext2_mount *em)
 }
 
 /** The wait condition of `em_close`: no writer is left on the mount `arg`,
- * or a node waits on its list for a caller free to reap it, each read as
- * one word. */
+ * or a dying node waits on its list for a caller free to reap it, each read
+ * as one word. */
 static int em_settled(void *arg)
 {
     const volatile struct ext2_mount *em = arg;
 
-    return em->writers == 0 || em->reap != 0;
+    return em->writers == 0 || em->reap_count != 0;
 }
 
 static void em_reap(struct ext2_mount *em);
 
 /** The wait condition of `em_hold`: every final put under way on the mount
- * `arg` has ended, its writers being the nodes held on `reap`, each read as
- * one word. */
+ * `arg` has ended, its writers being the dying nodes held on `reap`, each
+ * read as one word. */
 static int em_held(void *arg)
 {
     const volatile struct ext2_mount *em = arg;
@@ -816,12 +831,16 @@ static int em_unheld(void *arg)
 /**
  * Close the mount to new writers for a remount and wait for those inside
  * and for every final put, reaping what is left on the mount's list, since
- * the thread that left a node there may do nothing more on this mount. The
- * caller holds no file lock, and a later remount waits for this one's
- * `em_open`.
+ * the thread that left a node there may do nothing more on this mount: first
+ * as any caller does, with the gate open, which stores what last closes left
+ * there, and then the dying nodes. A last close that comes later waits on the
+ * list for `em_open`, its node live and marked, which a remount that settles
+ * the nodes stores (`nodes_settle`). The caller holds no file lock, and a
+ * later remount waits for this one's `em_open`.
  */
 static void em_close(struct ext2_mount *em)
 {
+    em_reap(em);
     while (!em_gate_close(em)) {
         wq_wait_event_nointr(&em->node_wq, em_admitting, em);
     }
@@ -873,9 +892,11 @@ static void em_wait_until(struct em_deadline *d, wq_cond_fn cond)
 /**
  * Close the mount to new writers for good, for a power off, and wait until
  * the tick `deadline` for a remount under way and then for the writers
- * inside and every final put, as `em_close` does. Admission is never opened
- * again: a writer that comes later sleeps at the gate until the machine
- * stops. 0 when no writer is left, or -EBUSY at the deadline, with the
+ * inside and every final put, as `em_close` does. It stores no last close
+ * left on the list, which would wait for a node's lock past the deadline: the
+ * node is live and marked, so the shutdown's sync stores it. Admission is
+ * never opened again: a writer that comes later sleeps at the gate until the
+ * machine stops. 0 when no writer is left, or -EBUSY at the deadline, with the
  * mount closed only when no remount was still under way. The caller holds
  * no file lock.
  */
@@ -900,7 +921,8 @@ static int em_close_until(struct ext2_mount *em, uint64_t deadline)
 }
 
 /** Let writers in again after `em_close`, and end a hold of the final puts
- * (`em_hold`), whose nodes the caller then reaps. */
+ * (`em_hold`), whose nodes the caller then reaps, with those of the last
+ * closes made meanwhile. */
 static void em_open(struct ext2_mount *em)
 {
     uint32_t flags = spin_lock_irqsave(&em->admit_lock);
@@ -1764,24 +1786,31 @@ static int sb_write(struct ext2_mount *em, int sync);
 
 /**
  * Store the live node `n`, whose last close `node_closed` found, if it still
- * has its mark, and give back the closer's hold, which kept it until now. A
- * store that fails is logged as `node_free` logs one and leaves the mark for
- * the next. The caller holds no file lock. Ends the count `node_leave` took.
+ * has its mark, count its list of shared blocks lost, and give back the
+ * closer's hold, which kept it until now. A store that fails is logged as
+ * `node_free` logs one and leaves the mark for the next.
+ *
+ * The node is live, so another caller may have its lock and wait for
+ * admission. The closer is a writer as that one is, admitted once it has the
+ * lock (`em_enter_node`), and no remount waits for it before; one that ran
+ * meanwhile may have stored the node (`nodes_settle`), so the mark is read
+ * then. The caller holds no file lock and is not the gate's owner.
  */
 static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
 {
     int rc = 0;
 
-    ext2_node_lock(n);
+    em_enter_node(em, n);
     if (n->unstored && !n->unlinked && ext2_writes(em)) {
         rc = ext2_inode_store(em, n);
     }
+    node_list_lost(em, n);
+    em_leave(em);
     ext2_node_unlock(n);
     if (rc != 0) {
         klog(KLOG_WARN, "ext2", "inode %d: not stored at its last close", (int)n->ino);
     }
     node_unref(em, n);
-    em_leave(em);
 }
 
 /**
@@ -1804,10 +1833,6 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
  */
 static void node_free(struct ext2_mount *em, struct ext2_node *n)
 {
-    if (n->state == N_LIVE) {
-        node_closed_store(em, n);
-        return;
-    }
     if (ext2_writes(em)) {
         int rc = 0, freed = n->unlinked;
 
@@ -1834,52 +1859,62 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
 enum node_end {
     END_DROP,  /* drop it at once: its inode is as the cache has it */
     END_FREE,  /* free or store its inode, then drop it (`node_free`) */
+    END_STORE, /* store its inode and give the hold back (`node_closed_store`) */
     END_QUEUED /* nothing: it is on `em->reap`, for `em_reap` */
 };
 
 /**
- * Give the node `n`, which `node_free` is to end or to store, to the caller,
- * END_FREE, or to `em->reap`, END_QUEUED.
+ * Give the node `n` to the caller, a dying one to end, END_FREE, or a live one
+ * to store after its last close, END_STORE, or to `em->reap`, END_QUEUED.
  *
- * It is counted as a writer without waiting, since a remount that is closing
- * the mount must see it and the caller may be a writer it waits for. A caller
- * with no file lock ends it now; any other leaves it on `em->reap`, since the
- * free takes node locks and a group's lock out of order and both wait on the
- * disk, and so does every caller while a remount checks the volume
+ * A dying node is counted as a writer without waiting, since a remount that is
+ * closing the mount must see it and the caller may be a writer it waits for. A
+ * caller with no file lock ends it now; any other leaves it on `em->reap`,
+ * since the free takes node locks and a group's lock out of order and both
+ * wait on the disk, and so does every caller while a remount checks the volume
  * (`em_hold`). The hold is read under `em->admit_lock` with the count, so
- * that a put that finds none is one the remount waits for. The caller has
+ * that a put that finds none is one the remount waits for.
+ *
+ * A live node is no writer until its store is admitted (`node_closed_store`).
+ * It goes on `em->reap` too while the gate is closed, for the caller that
+ * opens it, since the closer may be the gate's owner. The caller has
  * `n->state_lock`.
  */
 static enum node_end node_leave(struct ext2_mount *em, struct ext2_node *n)
 {
+    int dying = n->state == N_DYING;
     int queued;
 
     spin_lock(&em->admit_lock);
-    em->writers++;
-    queued = em->holding || file_locks_held();
+    em->writers += dying;
+    queued = file_locks_held() || (dying ? em->holding : em->closing);
     if (queued) {
         n->queued = 1;
         n->reap_next = em->reap;
         em->reap = n;
-        em->reap_count++;
+        em->reap_count += dying;
     }
     spin_unlock(&em->admit_lock);
-    return queued ? END_QUEUED : END_FREE;
+    if (queued) {
+        return END_QUEUED;
+    }
+    return dying ? END_FREE : END_STORE;
 }
 
 /**
- * Whether the put of a hold on `n` is its last close: only entries of the
- * name cache hold the node beside it, one of them put there by the call that
- * made or moved the name (`ext2_name_held`), and the live inode has a change
- * no store has put in the block cache, on a mount that writes. The inode is
- * then stored now, as at the last put of one with no entry (`node_last`), so
- * that a name's stay in the cache does not put off what the device is given.
- * The caller has `n->state_lock`.
+ * Whether the put that finds the count of `n` at `seen` is its last close:
+ * only entries of the name cache hold the live, linked node beside it, one of
+ * them put there by the call that made or moved the name (`ext2_name_held`).
+ * What the last put of a node with no entry does is then done now, so that a
+ * name's stay in the cache does not put off what the device is given: a change
+ * no store has put in the block cache is stored (`node_last`), and the node's
+ * list of shared blocks counts as lost (`node_drop`). The caller has
+ * `n->state_lock`.
  */
-static int node_closed(const struct ext2_mount *em, const struct ext2_node *n)
+static int node_closed(const struct ext2_node *n, unsigned int seen)
 {
-    return n->name_made && n->unstored && n->names > 0 && n->refs == n->names + 1 &&
-           n->state == N_LIVE && !n->unlinked && !n->fenced && ext2_writes(em);
+    return n->name_made && n->names > 0 && seen == n->names + 1 && n->state == N_LIVE &&
+           !n->unlinked;
 }
 
 /**
@@ -1914,25 +1949,30 @@ static enum node_end node_last(struct ext2_mount *em, struct ext2_node *n)
  * `n->state_lock`, so that a lookup finds the node held, or on its way out, and
  * never between the two, as Linux's `iput` takes `i_lock` for the last count
  * and sets I_FREEING under it (fs/inode.c:1945). The hold of a last close
- * (`node_closed`) stays until the inode is stored; from then on the entries
- * hold the node as any other does.
+ * (`node_closed`) with an inode to store stays until that is done; from then
+ * on the entries hold the node as any other does.
  */
 static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned int seen)
 {
     volatile unsigned int *p = (volatile unsigned int *)&n->refs;
     uint32_t flags = spin_lock_irqsave(&n->state_lock);
+    int closed = node_closed(n, seen);
     enum node_end end;
 
     if (seen == 0) {
         k_panic("ext2: a put of an inode that nobody holds");
     }
-    if (*p == seen && node_closed(em, n)) {
+    if (closed && *p == seen && n->unstored && !n->fenced && ext2_writes(em)) {
         n->name_made = 0;
         end = node_leave(em, n);
     } else if (arch_atomic_cmpxchg(p, seen, seen - 1u) != seen) {
         spin_unlock_irqrestore(&n->state_lock, flags);
         return 0;
     } else if (seen > 1) {
+        if (closed) {
+            n->name_made = 0;
+            node_list_lost(em, n);
+        }
         spin_unlock_irqrestore(&n->state_lock, flags);
         return 1;
     } else {
@@ -1943,6 +1983,8 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
         node_drop(em, n);
     } else if (end == END_FREE) {
         node_free(em, n);
+    } else if (end == END_STORE) {
+        node_closed_store(em, n);
     } else if (em->closing) {
         wq_wake_all(&em->node_wq);
     }
@@ -1974,17 +2016,25 @@ int ext2_node_claim(struct ext2_node *n)
     return alone;
 }
 
-/** Take a node off `em->reap` for the caller to end, or NULL when none is
- * left or a remount checks the volume. In one step, so that each node has one
- * thread that ends it. */
+/** Take a node off `em->reap` for the caller to end, or a live one to store,
+ * or NULL when none is left for it: while a remount checks the volume none is,
+ * and while the gate is closed no live one, whose store waits for it. In one
+ * step, so that each node has one thread that ends it. */
 static struct ext2_node *reap_take(struct ext2_mount *em)
 {
     uint32_t flags = spin_lock_irqsave(&em->admit_lock);
-    struct ext2_node *n = em->holding ? 0 : em->reap;
+    struct ext2_node **link = &em->reap;
+    struct ext2_node *n = 0;
 
+    if (!em->holding) {
+        while (*link && em->closing && (*link)->state == N_LIVE) {
+            link = &(*link)->reap_next;
+        }
+        n = *link;
+    }
     if (n) {
-        em->reap = n->reap_next;
-        em->reap_count--;
+        *link = n->reap_next;
+        em->reap_count -= n->state == N_DYING;
         n->queued = 0;
     }
     spin_unlock_irqrestore(&em->admit_lock, flags);
@@ -1992,10 +2042,11 @@ static struct ext2_node *reap_take(struct ext2_mount *em)
 }
 
 /**
- * Free the nodes `em->reap` holds, each after a drain of the batch, so that no
- * block is freed while an older write is pending, unless the caller holds a
- * file lock, which leaves them for the next caller, or while a remount checks
- * the volume (`em_hold`), which reaps them once it has opened the mount again.
+ * Free the dying nodes `em->reap` holds and store the live ones, each after a
+ * drain of the batch, so that no block is freed while an older write is
+ * pending, unless the caller holds a file lock, which leaves them for the next
+ * caller, or while a remount checks the volume (`em_hold`) or, for the live
+ * ones, has the gate closed, which reaps them once it has opened the mount.
  * Called at the end of an operation, at the last unlock of a node, at a put and
  * in `ext2_sync`, so an unmount leaves none. The first look at the list takes
  * no lock and only returns when it is empty; a node added after it is the
@@ -2013,7 +2064,11 @@ static void em_reap(struct ext2_mount *em)
         if (em->wb && em->wb->count) {
             (void)ext2_writeback_drain(em);
         }
-        node_free(em, n);
+        if (n->state == N_LIVE) {
+            node_closed_store(em, n);
+        } else {
+            node_free(em, n);
+        }
     }
 }
 
@@ -2074,8 +2129,8 @@ void ext2_put(struct vfs_mount *mnt, void *node)
  * drops a count above one without `i_lock` (fs/inode.c:1964). 1 when it did;
  * 0 with nothing changed when the caller must `put`, for the last hold, for an
  * unlinked inode's, whose put drains the batch and may free blocks, or for
- * one that may be a last close (`node_closed`). The marks are read after the
- * count, so the last of several closers finds those the others left.
+ * one that may be a last close (`node_closed`). The mark is read after the
+ * count, so the last of several closers finds it if a call set it before.
  */
 static int ext2_put_unless_last(struct vfs_mount *mnt, void *node)
 {
@@ -2086,8 +2141,7 @@ static int ext2_put_unless_last(struct vfs_mount *mnt, void *node)
     (void)mnt;
     do {
         old = *p;
-        if (old < 2 || n->unlinked ||
-            (*(volatile int *)&n->name_made && *(volatile int *)&n->unstored)) {
+        if (old < 2 || n->unlinked || *(volatile int *)&n->name_made) {
             return 0;
         }
     } while (arch_atomic_cmpxchg(p, old, old - 1u) != old);
@@ -2995,7 +3049,8 @@ static int remount_strictness(struct vfs_mount *mnt, struct ext2_mount *em, uint
  * options it parsed at its end; a remount that keeps the mount as it is
  * changes only the policy, and other options are ignored. -EINVAL for a
  * bad `errors=`, before anything changes. The final puts a check held back
- * are reaped once the mount is open again. Admission is closed first, so
+ * are reaped once the mount is open again, and the last closes that found the
+ * gate closed stored. Admission is closed first, so
  * that no writer is inside while the mount changes and new ones wait
  * (`em_close`), and so is a second remount, which then reads the policy
  * this one left: a remount without `errors=` keeps the policy in force
@@ -3118,17 +3173,17 @@ static int table_listed(const struct ext2_node *m)
 /**
  * Whether the table block `blk` may name a block tagged `owner`, a data or
  * pointer block of inode `owner` (`ext2_write_owned`): 0 when that inode is
- * not in it. BCACHE_NAMES_NEW when the device may lack the block: its node
- * has allocated or freed since its blocks were last written, by the test
- * `table_unsynced` makes, or, while a list was lost, is not in memory or was
- * loaded again since (`lost_list`). The cache writes such a block before the
- * table block, as it does every shared block dirtied before it.
- * BCACHE_NAMES_OLD otherwise: a block a file overwrote in place is named on
- * the device already, and one an `fsync` took off the list has been written,
- * but perhaps not flushed, which the cache knows. Runs under the cache's
- * walks, under its write lock or its spinlock and with or without the big
- * lock, so it looks the node up under `em->table_lock`, under which a node
- * leaves the hash before it is freed (`node_drop`), reads its lists under
+ * not in it. BCACHE_NAMES_NEW when the device may lack the block: its node has
+ * allocated or freed since its blocks were last written, by the test
+ * `table_unsynced` makes, or, while a list was lost, is not in memory, had its
+ * last close (`closed`) or was loaded again since (`lost_list`). The cache
+ * writes such a block before the table block, as it does every shared block
+ * dirtied before it. BCACHE_NAMES_OLD otherwise: a block a file overwrote in
+ * place is named on the device already, and one an `fsync` took off the list
+ * has been written, but perhaps not flushed, which the cache knows. Runs under
+ * the cache's walks, under its write lock or its spinlock and with or without
+ * the big lock, so it looks the node up under `em->table_lock`, under which a
+ * node leaves the hash before it is freed (`node_drop`), reads its lists under
  * `em->share_lock` inside it, and sleeps nowhere.
  */
 static int table_names(void *arg, uint64_t blk, uint64_t owner)
@@ -3147,8 +3202,8 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
     flags = ext2_table_lock(em);
     m = ext2_node_find(em, (uint32_t)owner);
     spin_lock(&em->share_lock);
-    names =
-        (m && table_listed(m)) || ((!m || m->lost_list) && (em->shared_lost || em->device_lost));
+    names = (m && table_listed(m)) ||
+            ((!m || m->lost_list || m->closed) && (em->shared_lost || em->device_lost));
     spin_unlock(&em->share_lock);
     ext2_table_unlock(em, flags);
     return names ? BCACHE_NAMES_NEW : BCACHE_NAMES_OLD;
