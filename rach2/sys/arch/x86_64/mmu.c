@@ -55,9 +55,11 @@ static const struct frame_map *_boot_map;
 #define PML4_WINDOWS      LEVEL_INDEX(KVA_HEAP, 4)
 #define PML4_WINDOW_COUNT 8u
 
-/* The image's bounds (link.ld): text from _text to _etext, read-only data
- * from _rodata, data and .bss from _data to _end, which is physical. */
-extern char _text[], _etext[], _rodata[], _data[];
+/* The image's bounds (link.ld): the loader's entry from _head to _ehead,
+ * read-only data from _rodata, text from _text to _etext, data and .bss from
+ * _data to _end, which is physical; and in .bss the page below the boot
+ * stack, which the boot unmaps (kernel.c, `guard_boot_stack`). */
+extern char _head[], _ehead[], _rodata[], _text[], _etext[], _data[], stack_guard[];
 
 /**
  * A zeroed page for a table, by physical address; 0 when there is none.
@@ -193,18 +195,25 @@ static void boot_tables(uintptr_t va, uintptr_t size)
 }
 
 /** Map the image's pages [from, to), virtual, to their physical addresses
- * with `flags`, at boot, or panic. */
+ * with `flags`, at boot, or panic: each 2 MiB that lies whole in the range
+ * with one large page, the rest a page at a time. An entry below a large
+ * page cannot be changed later, so a page whose entry will change is in a
+ * range of its own. */
 static void map_image(uintptr_t from, uintptr_t to, pte_t flags)
 {
-    uintptr_t va;
+    uintptr_t va = from & ~(uintptr_t)(PAGE_SIZE - 1);
 
-    for (va = from & ~(uintptr_t)(PAGE_SIZE - 1); va < to; va += PAGE_SIZE) {
-        pte_t *table = table_for(_kernel_dir->entries, va, 1, 1, PTE_W);
+    while (va < to) {
+        int large = (va & (MMU_TABLE_SPAN - 1)) == 0 && to - va >= MMU_TABLE_SPAN;
+        int level = large ? 2 : 1;
+        pte_t *table = table_for(_kernel_dir->entries, va, level, 1, PTE_W);
 
         if (!table) {
             k_panic("init_paging: no reserved memory for the image's page tables");
         }
-        table[LEVEL_INDEX(va, 1)] = (va - KVA_IMAGE) | PTE_P | mmu_global | flags;
+        table[LEVEL_INDEX(va, level)] =
+            (va - KVA_IMAGE) | PTE_P | (large ? PTE_PS : 0) | mmu_global | flags;
+        va += large ? MMU_TABLE_SPAN : PAGE_SIZE;
     }
 }
 
@@ -241,9 +250,11 @@ static int has_global_pages(void)
  * least the first 4 GiB, where the firmware's tables and the devices' registers
  * are, up to the reach (`mmu_phys_reach`), in 1 GiB pages where the processor
  * has them (`has_gib_pages`) and in 2 MiB pages where it does not. Its pages
- * are writable and never executable. The image is mapped in 4 KiB pages: its
- * text read-only, its read-only data read-only and not executable, its data and
- * .bss writable and not executable. All of it is global (PTE_GLOBAL).
+ * are writable and never executable. The image's text is read-only, its
+ * read-only data read-only and not executable, its data and .bss writable and
+ * not executable, in 2 MiB pages where a whole one lies in one of them
+ * (`map_image`), as Linux maps its own: link.ld starts the text at such a page.
+ * All of it is global (PTE_GLOBAL).
  *
  * This PML4 has nothing in the lower half: the loader's tables, which map
  * the first 4 GiB at 0 too, are left once it is loaded.
@@ -299,9 +310,11 @@ static void map_direct_and_image(void)
         pdpt[LEVEL_INDEX(KVA_DIRECT + at, 3)] = pd_phys | PTE_P | PTE_W;
     }
 
+    map_image((uintptr_t)_head, (uintptr_t)_ehead, 0);
+    map_image((uintptr_t)_rodata, (uintptr_t)_text, mmu_nx);
     map_image((uintptr_t)_text, (uintptr_t)_etext, 0);
-    map_image((uintptr_t)_rodata, (uintptr_t)_data, mmu_nx);
-    map_image((uintptr_t)_data, KVA_IMAGE + (uintptr_t)&_end, PTE_W | mmu_nx);
+    map_image((uintptr_t)_data, (uintptr_t)stack_guard + PAGE_SIZE, PTE_W | mmu_nx);
+    map_image((uintptr_t)stack_guard + PAGE_SIZE, KVA_IMAGE + (uintptr_t)&_end, PTE_W | mmu_nx);
 }
 
 /** The direct map's end: every physical address below it has a kernel

@@ -244,7 +244,8 @@ extern pte_t mmu_nx;
  *   0xFFFFC20000000000  512 MiB  the page-cache window (mm/pagecache.h), at
  *                                most
  *   0xFFFFFFFF80000000    2 GiB  the kernel image, at its physical address
- *                                plus this base (-mcmodel=kernel)
+ *                                plus this base (-mcmodel=kernel), in 2 MiB
+ *                                pages where a whole one has one use
  */
 #define KVA_BASE         0xFFFF800000000000UL
 #define KVA_DIRECT       0xFFFF800000000000UL

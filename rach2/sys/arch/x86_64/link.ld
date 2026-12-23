@@ -11,9 +11,15 @@
  * file offset is then its address less 1 MiB, which is congruent to the
  * address modulo any alignment up to 1 MiB, so the linker leaves no gap a
  * section's alignment would otherwise open between the file and memory.
- * The header, first in .text, lies within the first 8 KiB of the file,
+ * The header, first in .head, lies within the first 8 KiB of the file,
  * where the loaders search. _load_end and _end are physical addresses: the
  * end of the file's contents and the end of .bss.
+ *
+ * The text starts at 2 MiB, so that the kernel maps all of it but its last
+ * part, short of a whole 2 MiB, in large pages (mmu.c, `map_image`): in
+ * 4 KiB pages its code would take a thousand of the processor's cached
+ * translations, which the programs then lack. The loader's entry and the
+ * read-only data fill the MiB below it.
  */
 
 ENTRY(_start)
@@ -28,17 +34,23 @@ PHDRS {
 SECTIONS {
     . = KVA_IMAGE + 0x100000 + SIZEOF_HEADERS;
 
-    /* The .x.* forms are what -ffunction-sections and -fdata-sections
-       produce; the dead-code report links that way. */
-    .text : AT(ADDR(.text) - KVA_IMAGE) {
-        _text = .;
-        *(.text .text.*)
-        _etext = .;
+    .head : AT(ADDR(.head) - KVA_IMAGE) {
+        _head = .;
+        *(.head)
+        _ehead = .;
     } :text
 
+    /* The .x.* forms are what -ffunction-sections and -fdata-sections
+       produce; the dead-code report links that way. */
     .rodata ALIGN(0x1000) : AT(ADDR(.rodata) - KVA_IMAGE) {
         _rodata = .;
         *(.rodata .rodata.*)
+    } :text
+
+    .text ALIGN(0x200000) : AT(ADDR(.text) - KVA_IMAGE) {
+        _text = .;
+        *(.text .text.*)
+        _etext = .;
     } :text
 
     .data ALIGN(0x1000) : AT(ADDR(.data) - KVA_IMAGE) {

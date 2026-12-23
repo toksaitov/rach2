@@ -85,7 +85,9 @@
 .set MULTIBOOT_INFO_MEMORY,  1 << 0
 .set MULTIBOOT_INFO_MEM_UPPER, 8
 
-.text
+# The first section of the image (link.ld): the text follows at 2 MiB, past
+# the first 8 KiB, where the loaders look for the headers.
+.section .head, "ax"
 .code32
 .align 4
 
