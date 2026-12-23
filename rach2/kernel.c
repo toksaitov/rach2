@@ -2676,7 +2676,8 @@ static int shutdown_never(void *arg)
  * mount(2) prepares an unmount. Either is done with scheduling still on, since
  * another process may hold a lock or a buffer the unmount needs, or be a writer
  * it waits for, and only that process can let it go: a shutdown that waited for
- * it with scheduling off would wait for ever on an idle machine.
+ * it with scheduling off would wait for ever on an idle machine. The caller has
+ * it on: reboot(2) does, and the debug shell turns it on (`shell_shutdown`).
  *
  * Scheduling is disabled next, so that a second caller cannot exist: the
  * timer does not switch away from a system call (`in_syscall`),
@@ -4225,6 +4226,21 @@ static void show_mmio_display(void)
 }
 
 /**
+ * Stop the machine from the debug shell as reboot(2) stops it: with the
+ * scheduler on, which the shell runs without, and marked as in a call, so
+ * that the tick does not switch away from the shutdown (`sched_preempt`).
+ * The program the shell ran last may have ended while a kernel thread, the
+ * flusher above all, was in the middle of a disk write; the thread holds the
+ * blocks it writes until it runs again, and the shutdown waits for them.
+ */
+static void shell_shutdown(int how)
+{
+    current_proc->in_syscall = 1;
+    sched_enable();
+    kernel_shutdown(how);
+}
+
+/**
  * Run one line `cmd` of the debug shell: the commands `help` lists, the
  * audio commands `audio_debug_handle_command` takes, and `poweroff` and
  * `reboot`, which `help` does not list. An empty line does nothing.
@@ -4650,11 +4666,11 @@ static void process_command(const char *cmd)
     } else if (str_starts_with(cmd, "lockup ")) {
         shell_lockup(cmd + 7);
     } else if (str_equal(cmd, "halt")) {
-        kernel_shutdown(POWER_HALT);
+        shell_shutdown(POWER_HALT);
     } else if (str_equal(cmd, "poweroff")) {
-        kernel_shutdown(POWER_OFF);
+        shell_shutdown(POWER_OFF);
     } else if (str_equal(cmd, "reboot")) {
-        kernel_shutdown(POWER_RESTART);
+        shell_shutdown(POWER_RESTART);
     } else if (str_equal(cmd, "usermode")) {
         console_puts("Testing user mode (ring 3) transition...");
         console_puts("Expected: the payload's greeting, then this shell again.");

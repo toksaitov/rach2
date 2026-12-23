@@ -54,6 +54,12 @@
  * read few buffers, and that a lookup reads few of ext2's nodes in memory.
  * The counts are the machine's, so no native run has it.
  *
+ * `ext2probe midwrite` mounts the fixture for writing, dirties a file of
+ * 6 MiB while the background threshold is out of reach, lowers the threshold,
+ * and ends, with the volume mounted, once the flusher, the kernel thread
+ * `writeback`, sleeps for the disk with most of the file still to write, so
+ * that the debug shell's next command finds the flusher holding blocks.
+ *
  * A native run gives the fixture as a loop device (probe_args.h): the first
  * device that `loops=DEVICE,...` names is mounted in place of /dev/disk0p1,
  * and `cost` counts that device's own writes and syncs, from /proc/loop, in
@@ -1753,11 +1759,95 @@ static void direct_name_rows(void)
     expect_ok(syscall1(SYS_UNLINK, (long)"/e2/xb"), "removing the second exchange file");
 }
 
+/* The blocks `midwrite` dirties before the flusher starts, of the fixture's
+ * 3954 free ones, and the most it writes after. */
+#define MIDWRITE_BLOCKS 1536
+#define MIDWRITE_MORE   1024
+
+/** Whether the text of /proc/`pid`/stat says that the process is the thread
+ * `writeback`; its state letter goes to `*state`. */
+static int flusher_state(int pid, char *state)
+{
+    static const char name[] = "(writeback) ";
+    static char text[512];
+    char path[24] = "/proc/", digits[8];
+    unsigned i = 0, at = 6;
+    int n;
+
+    do {
+        digits[i++] = (char)('0' + pid % 10);
+        pid /= 10;
+    } while (pid);
+    while (i > 0) {
+        path[at++] = digits[--i];
+    }
+    for (i = 0; i < sizeof("/stat"); i++) {
+        path[at + i] = "/stat"[i];
+    }
+    n = read_all(path, text, sizeof(text) - 1);
+    text[n > 0 ? n : 0] = '\0';
+    for (at = 0; text[at] && text[at] != '('; at++) {
+    }
+    for (i = 0; name[i]; i++) {
+        if (text[at + i] != name[i]) {
+            return 0;
+        }
+    }
+    *state = text[at + i];
+    return 1;
+}
+
+/** Write the text `value` to the file `path` of /proc/sys. */
+static void set_sysctl(const char *path, const char *value)
+{
+    int fd = syscall3(SYS_OPEN, (long)path, O_WRONLY, 0);
+    int n = (int)strlen(value);
+
+    if (fd < 0 || syscall3(SYS_WRITE, fd, (long)value, n) != n) {
+        fail(path);
+    }
+    syscall1(SYS_CLOSE, fd);
+}
+
+/** Dirty a new file on the fixture, let the flusher start on it and return
+ * once the flusher sleeps in the state D, for the disk. */
+static void midwrite_rows(void)
+{
+    char state = 0;
+    int pid = 1, fd, i;
+
+    while (pid < 100 && !flusher_state(pid, &state)) {
+        pid++;
+    }
+    if (pid == 100) {
+        fail("no thread writeback below pid 100");
+    }
+    set_sysctl("/proc/sys/vm/dirty_ratio", "90");
+    set_sysctl("/proc/sys/vm/dirty_background_ratio", "80");
+    fd = syscall3(SYS_OPEN, (long)"/e2/midwrite", O_RDWR | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        fail_with("creating the file", fd);
+    }
+    for (i = 0; i < MIDWRITE_BLOCKS; i++) {
+        cost_write(fd, (unsigned char)i);
+    }
+    set_sysctl("/proc/sys/vm/dirty_background_ratio", "1");
+    for (i = 0; i < MIDWRITE_MORE; i++) {
+        cost_write(fd, (unsigned char)i);
+        syscall0(SYS_SCHED_YIELD);
+        if (flusher_state(pid, &state) && state == 'D') {
+            return;
+        }
+    }
+    fail("the flusher was never seen in a write");
+}
+
 PROBE_SP_ENTRY;
 
 /** The probe's entry, given the initial stack `sp`: the mode from the first
  * positional argument, `links` by default, run on the fixture mounted on
- * /e2, read-only for `links`, with MS_SYNCHRONOUS for `cost`. */
+ * /e2, read-only for `links`, with MS_SYNCHRONOUS for `cost`, and left
+ * mounted by `midwrite`. */
 void probe_main(unsigned long *sp)
 {
     const char *mode;
@@ -1766,7 +1856,7 @@ void probe_main(unsigned long *sp)
     probe_args((int)sp[0], (char **)(sp + 1));
     mode = probe_word(1) != 0 ? probe_word(1) : "links";
     writable = streq(mode, "xattr") || streq(mode, "cost") || streq(mode, "names") ||
-               streq(mode, "lookup") || streq(mode, "direct");
+               streq(mode, "lookup") || streq(mode, "direct") || streq(mode, "midwrite");
     take_loop();
     syscall2(SYS_MKDIR, (long)"/e2", 0755);
     if (syscall5(SYS_MOUNT, (long)node, (long)"/e2", (long)"ext2",
@@ -1791,10 +1881,12 @@ void probe_main(unsigned long *sp)
         lookup_fill();
         lookup_rows();
         lookup_clean();
+    } else if (streq(mode, "midwrite")) {
+        midwrite_rows();
     } else {
         fail("unknown mode");
     }
-    if (syscall2(SYS_UMOUNT2, (long)"/e2", 0) != 0) {
+    if (!streq(mode, "midwrite") && syscall2(SYS_UMOUNT2, (long)"/e2", 0) != 0) {
         fail("unmount");
     }
     probe_line("EXT2PROBE OK (", mode, ")");
