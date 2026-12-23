@@ -16,6 +16,7 @@
 #include "../../../irq.h"
 #include "../../../klog.h"
 #include "../../../cmdline.h"
+#include "../../../idle_timer.h"
 
 /* The baseband watchdog's states that ath9k's ar9003_hw_bb_watchdog_check
  * knows: one it clears by a touch of the radar detector's power, one it
@@ -23,12 +24,17 @@
 #define BB_WD_RADAR_FIX 0x04000539u
 #define BB_WD_HARMLESS  0x1300000au
 
-/* Messages in a row that found no cause, or messages between two ticks,
- * before the card is served by the tick alone, as Linux's
+/* Messages in a row that found no cause, or messages in a burst, before
+ * the card is served by the tick alone, as Linux's
  * spurious-interrupt check gives up on a line; a card hearing beacons
  * sends a few messages in a kernel tick. */
 #define EMPTY_MAX 1000
 #define BURST_MAX 1000
+
+/* The ticks within which BURST_MAX messages are too many: the looks of the
+ * tick may lie further apart (`ath9k_tick_wait`), and a card at full rate
+ * sends more than BURST_MAX messages between two of them. */
+#define BURST_TICKS 5u
 
 /* The chip writes its message number into the low bits of the message
  * data, as many as its Multiple Message Capable field allows (two on the
@@ -101,6 +107,7 @@ int ath9k_intr_attach(struct ath9k *ah)
 
     ah->bus.vector = 0;
     ah->mac.msi = 0;
+    ah->mac.missed = 0;
     if (kcmdline_has("rach2.ath9k_nomsi")) {
         intx_off(ah);
         klog(KLOG_INFO, "ath9k", "interrupts: polled, rach2.ath9k_nomsi");
@@ -256,7 +263,7 @@ static int serve(struct ath9k *ah)
 
 /**
  * Give up on the card's messages after EMPTY_MAX in a row found no cause
- * or BURST_MAX came between two ticks: disable them at the bus, so that
+ * or BURST_MAX came in a burst: disable them at the bus, so that
  * the card can send no more, mask its INTx line, which the card raises
  * once messages are off, and serve the card from the tick, whose service
  * reads the same causes, with the chip's message engine off.
@@ -271,6 +278,20 @@ static void messages_off(struct ath9k *ah, const char *why)
     klog(KLOG_WARN, "ath9k", "interrupts: polled, %s", why);
 }
 
+/** Count a message of the card: nonzero when it is the BURST_MAX'th within
+ * BURST_TICKS and between two ticks. */
+static int burst_over(struct ath9k *ah)
+{
+    uint64_t now = tick_count();
+
+    if (ah->mac.burst == 0 ||
+        (ah->mac.burst >= BURST_MAX - 1 && now - ah->mac.burst_at > BURST_TICKS)) {
+        ah->mac.burst = 0;
+        ah->mac.burst_at = now;
+    }
+    return ++ah->mac.burst >= BURST_MAX;
+}
+
 /**
  * The card's interrupt, as ath_isr and ath9k_tasklet take it on a card
  * with messages: nothing while interrupts are off, since a message sent
@@ -281,21 +302,22 @@ static void messages_off(struct ath9k *ah, const char *why)
  * since the handler runs with the processor's interrupts off, and the
  * interrupts enabled again, which writes the message engine's enable as
  * ath9k's does after every interrupt. A message that finds no cause is
- * counted. EMPTY_MAX of them in a row, or BURST_MAX messages between two
- * ticks, end the messages.
+ * counted. EMPTY_MAX of them in a row, or BURST_MAX messages in a burst
+ * (`burst_over`), end the messages.
  */
 void ath9k_intr(struct ath9k *ah)
 {
     int served;
 
     ah->stats.interrupts++;
+    ah->mac.missed = 0;
     if (!ah->mac.irq_on)
         return;
     if (ah->recover.resetting || ah->recover.pending) {
         ath9k_mac_intr_disable(ah);
         return;
     }
-    if (ah->mac.msi && ++ah->mac.burst >= BURST_MAX) {
+    if (ah->mac.msi && burst_over(ah)) {
         messages_off(ah, "too many messages between two ticks");
         return;
     }
@@ -318,11 +340,14 @@ void ath9k_intr(struct ath9k *ah)
  * without messages, whose interrupts stay on since no line carries them;
  * on one with messages, a look at the rings for what a missed message
  * left there, as on any card for frames the station had no room for, which
- * raise no cause of their own. Nothing while interrupts are off, which
- * covers every start, reset and retune.
+ * raise no cause of their own. Work found with no such frame left is work
+ * no message has announced yet (`missed`). Nothing while interrupts are off,
+ * which covers every start, reset and retune.
  */
 void ath9k_tick(struct ath9k *ah)
 {
+    int held = ah->rx.held[0] || ah->rx.held[1];
+
     ah->mac.burst = 0;
     if (!ah->mac.irq_on || ah->recover.resetting || ah->recover.pending ||
         (!ah->rx.running && !ah->tx.running))
@@ -332,6 +357,28 @@ void ath9k_tick(struct ath9k *ah)
         if (!ah->rx.held[0] && !ah->rx.held[1])
             return;
     }
-    if (serve_rings(ah, AR_ISR_HP_RXOK | AR_ISR_LP_RXOK | AR_ISR_TXOK, 0))
+    if (serve_rings(ah, AR_ISR_HP_RXOK | AR_ISR_LP_RXOK | AR_ISR_TXOK, 0)) {
         ah->stats.tick_work++;
+        if (ah->mac.msi && !held)
+            ah->mac.missed = 1;
+    }
+}
+
+/**
+ * The ticks until the card needs its next tick: a poll a millisecond away
+ * for a card without messages, for frames the station had no room for, and
+ * from a look that found what no message had announced until the next
+ * message; IDLE_LOOK_TICKS while messages announce every frame, when the
+ * tick only looks for what a lost one left; and TICK_HZ while the card is
+ * off or in a reset, when the tick does nothing. Linux's ath9k has no poll
+ * of its rings beside its interrupts.
+ */
+uint32_t ath9k_tick_wait(const struct ath9k *ah)
+{
+    if (!ah->mac.irq_on || ah->recover.resetting || ah->recover.pending ||
+        (!ah->rx.running && !ah->tx.running))
+        return TICK_HZ;
+    if (!ah->mac.msi || ah->mac.missed || ah->rx.held[0] || ah->rx.held[1])
+        return 1;
+    return IDLE_LOOK_TICKS;
 }

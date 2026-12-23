@@ -497,8 +497,9 @@ void ath9k_poll(void)
         ath9k_tick(&card);
 }
 
-/** Return the next service deadline for the stopped idle tick. */
+/** The ticks until the card needs its next tick (`ath9k_tick_wait`), and
+ * TICK_HZ with no card. */
 uint32_t ath9k_idle_ticks(void)
 {
-    return card_registered ? 1u : TICK_HZ;
+    return card_registered ? ath9k_tick_wait(&card) : TICK_HZ;
 }

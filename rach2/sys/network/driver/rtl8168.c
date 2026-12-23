@@ -34,6 +34,7 @@
  * License, version 2 only, and it keeps that license (COPYING).
  */
 
+#include "../../idle_timer.h"
 #include "../../klog.h"
 #include "../../lib/kstring.h"
 #include "rtl8168.h"
@@ -200,6 +201,9 @@ static uint32_t r8168_rxerr_reports; /* status words with the receive error sour
 static uint32_t r8168_msi_storms;
 static uint32_t r8168_msi_stuck; /* entries in a row: status left set, no work */
 static uint32_t r8168_tick_work; /* frames polled on the tick's request with MSI on */
+/* Set when the tick found a frame or a status that no message had announced,
+ * and cleared by the next message; under `r8168_lock`. */
+static int r8168_missed;
 
 /*
  * The rings and their buffers, in .bss, which this kernel's image places
@@ -1598,13 +1602,15 @@ static void rtl8168_poll(void *dev)
     int wake = 0;
 
     (void)dev;
-    if (r8168_up) {
-        if (!r8168_pending &&
-            (io->r16(R8168_INTRSTATUS) || r8168_tx_tail != r8168_tx_head ||
-             !(r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 & R8168_DESC_OWN))) {
+    if (r8168_up && !r8168_pending) {
+        int found = io->r16(R8168_INTRSTATUS) ||
+                    !(r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 & R8168_DESC_OWN);
+
+        if (found || r8168_tx_tail != r8168_tx_head) {
             io->w16(R8168_INTRMASK, 0);
             r8168_pending = 1;
             r8168_from_tick = 1;
+            r8168_missed |= found;
             wake = 1;
         }
     }
@@ -1614,6 +1620,29 @@ static void rtl8168_poll(void *dev)
     } else if (wake) {
         wq_wake_all(&r8168_wq);
     }
+}
+
+/**
+ * The driver table's `poll_wait`: a poll a millisecond away while the tick
+ * alone serves the card, while frames sent are outstanding, whose doorbell
+ * the chip may have lost, and from a look that found work until the next
+ * message; otherwise the message handler wakes the thread for all the card
+ * has, and the tick only looks for what a lost message left.
+ */
+static uint32_t rtl8168_poll_wait(void *dev)
+{
+    uint32_t flags = spin_lock_irqsave(&r8168_lock);
+    uint32_t wait = IDLE_LOOK_TICKS;
+
+    (void)dev;
+    if (!r8168_up) {
+        wait = TICK_HZ;
+    } else if (!r8168_threaded || r8168_msi_vector < 0 || r8168_msi_storms || r8168_missed ||
+               r8168_tx_tail != r8168_tx_head) {
+        wait = 1;
+    }
+    spin_unlock_irqrestore(&r8168_lock, flags);
+    return wait;
 }
 
 /** Mask the card's sources and schedule the poll with no big lock needed.
@@ -1627,6 +1656,7 @@ static void rtl8168_isr(isr_params_t *params)
     (void)params;
     if (r8168_up) {
         r8168_msi_entries++;
+        r8168_missed = 0;
         if (!io->r16(R8168_INTRSTATUS)) {
             r8168_msi_idle++;
         }
@@ -1970,5 +2000,6 @@ static void rtl8168_stop(void *dev)
 }
 
 const struct netdev_ops rtl8168_netdev = {
-    "RTL8168GU",  rtl8168_init,  rtl8168_tx,         rtl8168_poll,     rtl8168_stop,
-    rtl8168_link, rtl8168_error, rtl8168_print_info, rtl8168_counters, 0};
+    "RTL8168GU",      rtl8168_init,  rtl8168_tx,         rtl8168_poll,     rtl8168_stop,
+    rtl8168_link,     rtl8168_error, rtl8168_print_info, rtl8168_counters, 0,
+    rtl8168_poll_wait};

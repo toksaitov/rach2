@@ -104,7 +104,11 @@ struct netdev_counters {
  * driver takes `net_lock` itself around its ring.
  *
  * `poll` is NULL for a card that interrupts; otherwise the timer tick calls
- * it, with interrupts off, to service the card.
+ * it, with interrupts off, to service the card. `poll_wait` returns the
+ * ticks until the card needs its next `poll`, from 1, a poll a millisecond
+ * away, to TICK_HZ, under the big lock with interrupts off; NULL stands for
+ * 1. A card whose messages work asks for a look every IDLE_LOOK_TICKS, which
+ * finds what a lost message left.
  *
  * `stop` stops the card: receiver and transmitter off, interrupts masked,
  * and PCI bus mastering cleared, which ends the card's DMA whatever its
@@ -146,6 +150,7 @@ struct netdev_ops {
     void (*print_info)(void *dev);
     int (*counters)(void *dev, struct netdev_counters *out);
     int (*set_up)(void *dev, int up);
+    uint32_t (*poll_wait)(void *dev);
 };
 
 /* An IPv6 address's scope, in Linux's numbers for `ifa_scope`: the machine
