@@ -35,10 +35,11 @@ reader()
         -p IOSchedulingClass=idle -- "$reader" "$@"
 }
 
-# ended UNIT: wait until the unit has ended.
+# ended: wait until the reader has ended. A question to the account's manager
+# opens a session, whose record is written to the disk, and the reader rests.
 ended()
 {
-    while systemctl --user -M test@ is-active -q "$1"; do sleep 0.2; done
+    while pgrep -x rach2-read-ahea > /dev/null; do sleep 0.2; done
 }
 
 drop()
@@ -63,7 +64,7 @@ while [ $round -lt "$rounds" ]; do
             case $way in
                 ahead)
                     reader study-reader "$own"
-                    ended study-reader
+                    ended
                     ;;
                 beside)
                     # shellcheck disable=SC2086
