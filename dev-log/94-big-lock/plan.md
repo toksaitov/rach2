@@ -256,7 +256,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 ### 94-8 The tick, the threads and the interrupts (fault 3; 5 tasks; the first waits for 94-0, the network's for 94-7)
 
 1. USB: a mutex for each device, a step in the thread alone with interrupts on. Done, 8d116a65b on `later/usb-lock`, on master 12771561b and not installed; [usb.md](usb.md) has the figures. The step left the tick before the mutexes came, since an interrupt cannot take one. In six pulls of a stick in use, stretches of more than 1 ms with interrupts off went from 92 to 250 down to 0 to 3, and an idle machine makes no pass where it made ten a second. The camera's driver (94-9.11) still takes the big lock. It is joined with the timers on `later/sixth`, 440242425 ([input.md](input.md)).
-2. The tick's services: a timer for each.
+2. The tick's services: a timer for each. Done but for the ATA drives and the two that look at the disk's requests, and the programs' timers with them, so that a tick walks no list: `later/timer-lists`, over `later/sleepers`, with the figures in [timers-graphics.md](timers-graphics.md).
 3. The network's timers and the cards' polls.
 4. The kernel's threads, each begun without the lock.
 5. The interrupts still under it, and the embedded controller's transfers by its interrupt in place of looks. The PS/2 keyboard's is done with 94-9.10; [input.md](input.md) says how the PS/2 mouse's can go.

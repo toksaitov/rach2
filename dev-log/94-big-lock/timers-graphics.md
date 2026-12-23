@@ -3,8 +3,8 @@
 What the starts of six programs showed of three parts of the kernel, read on 23 December 2026 at f35a128555 beside Linux 6.18.67: a chapter for each fault of design, with what Linux has in its place, what suffers from it, the cure in steps and the proof. The programs that measured it are in `timers-graphics/`. [plan.md](plan.md) is the plan for the big lock, which these chapters join.
 
 * **Four faults of design. Three of them are one gap: no part of our kernel can own a timer or a piece of work for later.** So one interrupt asks everybody, all sleepers stand in one list, and one thread does all the late work of the display.
-* **Chapter 1 is cured but for its step e, on `later/timers`.** Each part of the kernel that has something to do later owns a timer, and work that may sleep has its queue. An idle guest without a USB controller asks no service and takes the big lock at no tick. Nothing of it has run on the LENOVO.
-* **The first step of chapter 2 is done, on `later/sleepers`:** each sleeping thread has a timer of its own, and a short sleep ends as late beside 3,000 sleepers as beside none. The timer descriptors and the lock of the run queues are left.
+* **Chapter 1 is cured but for its step e, on `later/timers`.** Each part of the kernel that has something to do later owns a timer, and work that may sleep has its queue. An idle guest without a USB controller asks no service and takes the big lock at no tick. Its steps c and d run on the LENOVO since 23 December in 50164a188; the queue does not yet.
+* **Chapter 2 is cured but for the lock of the run queues, on `later/sleepers` and `later/timer-lists`:** each sleeping thread, timer descriptor, alarm and POSIX timer has a timer of its own, so no tick and no interrupt walks a list. A short sleep ends as late beside 3,000 sleepers, or 16,000 timers that wait, as beside none. The lock has [a page of its own](run-queues.md).
 * **The worst case was a machine without a serial port.** It asked for a poll of that port every millisecond, for ever. In an idle guest that is 3,891 timer interrupts in 4 s; with the repair it is 92.
 * **The two faults of the graphics show in no start.** The gap of Firefox and Chromium lies in the kernel's work before the window, not in the way to the graphics (chapter 3).
 
@@ -79,7 +79,7 @@ One guest each, KVM, 2 processors, once. Before is 05bfba52e, with the load, the
 | 120 vblanks at 60 Hz: one each, ms | 16.663 | 16.664 |
 | A log line to a reader on another processor, ms | 0.471 | 0.667 |
 
-**The LENOVO before,** the installed f35a128555, one minute in which nobody used it: 71,557 timer interrupts, 68,447 of them between two ticks, and 1.8 s of processor time. The same minute is to be read on the next kernel.
+**The LENOVO before,** the installed f35a128555, one minute in which nobody used it: 71,557 timer interrupts, 68,447 of them between two ticks, and 1.8 s of processor time. On 50164a188 the manager read 171 timer interrupts a second at the idle login window, against these 1,193.
 
 **What is still asked in turn:** the ATA drives' look, and the two services that look at the disk's requests, `block_lag` and `block_request`. They wait for a decision, since they stand beside the way to the disk. USB's look needs no big lock once `later/usb-lock` is joined.
 
@@ -110,7 +110,7 @@ One guest each, KVM, 2 processors, once. Before is 05bfba52e, with the load, the
 
 **What else suffers.** Everybody pays for everybody: a program with a thousand sleeping threads makes the wakes of a game, of the sound and of the remote desktop later, though they share nothing with it. More processors make it worse.
 
-**The cure,** after 1c: (a) **done, 1b5bbfe59 on `later/sleepers`:** sleepers go into the tree of their processor, which ends the walk under `sched_lock`; (b) the timer descriptors, alarms and POSIX timers do too, and both lists go. Expected: some 0.1 s in Steam's start and 0.2 s in IDEA's, a guess from the walk's share after 1a. **The one lock for all run queues is a fault of its own** and gets its own step, (c), after (a): a lock for each run queue, two of them taken in the order of their processors, as Linux's `double_rq_lock` does. It is 94-11 in [the big lock's plan](plan.md).
+**The cure,** after 1c: (a) **done, 1b5bbfe59 on `later/sleepers`:** sleepers go into the tree of their processor, which ends the walk under `sched_lock`; (b) **done, c39a6ee83 to db47e4d2a on `later/timer-lists`:** the timer descriptors, alarms and POSIX timers do too, and both lists go. Expected: some 0.1 s in Steam's start and 0.2 s in IDEA's, a guess from the walk's share after 1a. **The one lock for all run queues is a fault of its own** and gets its own step, (c), after (a): a lock for each run queue, two of them taken in the order of their processors, as Linux's `double_rq_lock` does. It is 94-11 in [the big lock's plan](plan.md).
 
 **What could break.** A wake that is lost, or comes twice, when a signal and the deadline meet. **Proof:** the races of signal against deadline with a kernel that loses one on purpose; the table above, which must be flat.
 
@@ -140,6 +140,38 @@ No wait ended early. The first form of this load lost nothing in the faulty kern
 **What it costs.** Two threads on one processor that wake each other by a futex, for each wait: 0.24 us more with a timeout of 5 s than without one, before 0.17. With one of 2 ms it is 1.0 us, before 0.2, since such a deadline comes before the next tick and each start sets the timer's chip, which leaves the guest. The list set the chip once and let its interrupt come for nothing. Linux sets it at the start and at the removal too (`hrtimer.c:1118`, 1293). Not measured on the LENOVO, where setting it leaves no guest. 500 threads due at one time wake 3.1 and 3.5 ms late in the middle and the last after 6.0 and 6.1, in two boots; before 2.8 and 5.6, in one. Each now takes the run queues' lock for itself, where the list woke sixteen in one hold.
 
 **What it changes besides.** A processor that keeps its interrupts off now holds up the sleeps that began on it, and no other processor ends them, as in Linux. The passes over the list are left for the alarms, the timer descriptors and the POSIX timers.
+
+### What step b gave
+
+Before is 4b23a5c71, with step a; after is db47e4d2a. Two boots of each kernel, x86-64, 4 processors. N timer descriptors wait for an hour, and a thread sleeps 200 us, 3,000 times. How late the sleep ends for 99 of 100, in us:
+
+| N | 0 | 1,000 | 4,000 | 16,000 |
+|---|---:|---:|---:|---:|
+| Before | 311, 146 | 1,457, 275 | 169, 155 | 1,894, 841 |
+| After | 153, 286 | 139, 133 | 146, 131 | 143, 133 |
+
+In the middle it is 89 to 99 us in all of them, since the interrupt that ended a sleep passed the list only when a program's timer was due, and the tick did so each time. The timer's interrupts of one such run took 405 and 149 ms before and 49 and 46 ms after, the longest 3.1 and 2.6 ms before and 0.5 and 0.2 ms after. A setting of a timer costs what it did: 0.2 to 0.4 us for a timer descriptor and 0.3 for an alarm, and 0.18 in place of 0.26 for a POSIX timer.
+
+**The races, forced.** One processor sets a timer 60 to 80 us ahead, and another sets it anew or closes it from 10 us before that time to 50 us after it. The test kernel holds each timer's function for 30 us before it takes the lock.
+
+| Rounds, lost or early | With faults put in, held | Held | Plain, x86-64 | Plain, i686 | The checker's, no report |
+|---|---:|---:|---:|---:|---:|
+| A descriptor set anew, 1,500 | 762 early | 0 | 0 | 0 | 0 |
+| An alarm set anew, 1,500 | 9 lost, 698 early | 0 | 0 | 0 | 0 |
+| A POSIX timer whose signal is ignored for a while, 300 | 299 lost | 0 | 0 | 0 | 0 |
+| A descriptor's count, 3,000; a periodic alarm, 3,000; a POSIX timer's count, 3,000, and set anew beside its signals, 300 | 0 | 0 | 0 | 0 | 0 |
+| An alarm over another thread's exec, 400; real time set back and forth, 1,020; a close and a deletion, 1,500; the end of the process, 1,000 | not reached | 0 | 0 | 0 | 0 |
+
+The faults are a function that expires its timer without a look at the time it has now, and a timer that is not started again when its signal is ignored. One more, a record freed while its function may run, showed in no guest, since the function then does nothing with what it finds. `hrtimer_hosttest.c` proves the wait for the function; that each free makes that wait is by reading.
+
+**What it changes besides.**
+
+* **A POSIX timer stands while its signal is pending,** as in Linux. Before, the ticks went on counting it.
+* **A fault found by reading:** another processor posts a signal of the same number just between the timer's look and its post. The timer's own signal was then lost. It waits now and comes after the other; the host test forces it.
+* **The second kind of interrupt between ticks is gone,** with its pass over everything that had asked. The signals that wait for the big lock, an idle processor's watchdog and a virtual machine's timers ask by one timer for each processor. `bkl/tick` loses six rows and `/proc/stat` two counts, which counted that walk.
+* An alarm set on a processor that then keeps its interrupts off waits for it, as a sleep does since step a.
+
+`rach2/` is 554 lines shorter by it, its Readmes among them. Not measured: the LENOVO, where none of chapter 2 has run.
 
 ## 3. One lock for every buffer of the graphics
 
@@ -220,6 +252,8 @@ The names of the machine under `/sys/devices/virtual/dmi/id` were missing in our
 * `port-poll.c` counts the timer's interrupts over 4 s, idle and beside one busy thread. At ef0b3fc2b, 10d3c3fe2 with 455c4af5b, a guest without a port makes 94 and 1,207, one with a port 139 and 1,209.
 * `sleepers.c` times a sleep of 200 us and a byte's way between two processors beside 0 to 3,000 threads asleep.
 * `sleep-races.c` is the races of a deadline with a signal, a wake, a step of real time and the end of the process. The hold and the faults are in no commit: 80 us of spinning at the start of `sleep_timer_run`, and 20 us before the `schedule` of a sleep on real time (`sleep_until`).
+* `timer-races.c` is the races of a program's timers with a new setting, a close, an exec, a step of real time and the end of the process. The hold is 30 us of spinning at the start of `ktimer_run` and `alarm_run`, before the lock, in no commit.
+* `timer-heap.c` times a sleep of 200 us and the settings beside 0 to 16,000 timer descriptors that wait for an hour.
 * `wait-cost.c` is the price of a timeout that does not run out. Both threads run under `SCHED_FIFO`, so that each round has two sleeps.
 * `services.c` goes through the services one stage at a time: an idle machine, 2 s of sound, the vblanks of two displays, POSIX timers and a reader of the kernel's log, with the rows of `bkl/tick` for each. Its guest has two processors, a second display (`rach2.vkms`) and an HD Audio codec that plays to nobody.
 * `short-heap.c` is the kernel heap that runs short, on i686 with 2 GiB and a read-only ext2 disk that holds `holes`, a file of 133 GiB with nothing in it.
