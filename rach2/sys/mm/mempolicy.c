@@ -676,7 +676,7 @@ long sys_migrate_pages(isr_params_t *params)
     int pid = (int)SC_ARG(params, 0);
     unsigned long maxnode = SC_ARG(params, 1);
     unsigned long old[VM_NODES_WORDS], new[VM_NODES_WORDS];
-    const process_t *t;
+    process_t *t = NULL;
     int other, rc;
     uint32_t i;
 
@@ -687,21 +687,23 @@ long sys_migrate_pages(isr_params_t *params)
     if (rc != 0) {
         return rc;
     }
-    t = pid ? proc_named((uint32_t)pid) : current_proc;
-    if (!t) {
-        return -ESRCH;
-    }
-    if (!may_inspect(t)) {
-        return -EPERM;
+    if (pid) {
+        t = proc_named_ref((uint32_t)pid);
+        if (!t) {
+            return -ESRCH;
+        }
     }
     other = (new[0] & ~1ul) != 0;
     for (i = 1; i < VM_NODES_WORDS; i++) {
         other |= new[i] != 0;
     }
-    if (other && !proc_capable(current_proc, CAP_SYS_NICE)) {
-        return -EPERM;
+    if ((t && !may_inspect(t)) || (other && !proc_capable(current_proc, CAP_SYS_NICE))) {
+        rc = -EPERM;
+    } else {
+        rc = (new[0] & 1ul) && (t ? t : current_proc)->mm ? 0 : -EINVAL;
     }
-    return (new[0] & 1ul) && t->mm ? 0 : -EINVAL;
+    proc_ref_put(t);
+    return rc;
 }
 
 /**
@@ -837,7 +839,7 @@ long sys_move_pages(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0);
     unsigned int flags = (unsigned int)SC_ARG(params, 5);
-    const process_t *t = current_proc;
+    process_t *t = NULL;
     uintptr_t user[3];
     struct mm *mm;
     long rc;
@@ -849,15 +851,17 @@ long sys_move_pages(isr_params_t *params)
         return -EPERM;
     }
     if (pid != 0) {
-        t = proc_named((uint32_t)pid);
+        t = proc_named_ref((uint32_t)pid);
         if (!t) {
             return -ESRCH;
         }
         if (!may_inspect(t)) {
+            proc_ref_put(t);
             return -EPERM;
         }
     }
-    mm = proc_get_mm(t);
+    mm = proc_get_mm(t ? t : current_proc);
+    proc_ref_put(t);
     if (!mm) {
         return -EINVAL;
     }

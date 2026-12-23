@@ -1720,6 +1720,18 @@ process_t *get_process(uint32_t pid)
     return NULL;
 }
 
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 /** No row reads a /proc/PID/oom file: -ENOENT. */
 int procfs_oom_owner(int pid, uint32_t *uid, uint32_t *gid)
 {

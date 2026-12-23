@@ -6,6 +6,7 @@
 #include "../krffs.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstd.h"
+#include "../../lib/refcount.h"
 #include "../../mm/psi.h"
 #include "../../proc/controllers/controllers.h"
 #include "../../proc/ns.h"
@@ -220,26 +221,33 @@ static int may_manage(const struct process *target)
     return t == NULL;
 }
 
-/** Resolve and move a process, or check a thread write within its domain. */
-static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf, uint32_t len)
+/** The live thread a write of `id` to the membership file `node` names, the
+ * caller for 0: the thread itself for a file of threads, and a live thread of
+ * its process for one of processes; with a reference the caller drops, as
+ * Linux's cgroup_procs_write_start gives one, or NULL. */
+static struct process *migrated(const struct cgroup_node *node, uint32_t id)
 {
-    struct cgroup *source, *dst = node->group;
     struct process *p;
-    long long id;
-    int rc;
 
-    if (k_strtoll(buf, len, &id) || id < 0 || id >= PID_MAX_LIMIT) {
-        return -EINVAL;
-    }
-    p = id ? proc_named((uint32_t)id) : current_proc;
+    rcu_read_lock();
+    p = id ? proc_named(id) : current_proc;
     if (p && node->file == CG2_PROCS) {
         p = cgroup_live_thread(p);
     }
-    if (!p || !cgroup_live(p)) {
-        return -ESRCH;
+    if (p && (!cgroup_live(p) || !ref_get_live(&p->refs))) {
+        p = NULL;
     }
-    source = cgroup_member(p);
-    rc = cgroup2_may_move(mnt, source, dst);
+    rcu_read_unlock();
+    return p;
+}
+
+/** Move the process of `p`, or check a thread write within its domain, for a
+ * write to `node`. The caller holds `p`. */
+static int migrate_thread(struct vfs_mount *mnt, struct cgroup_node *node, struct process *p)
+{
+    struct cgroup *source = cgroup_member(p), *dst = node->group;
+    int rc = cgroup2_may_move(mnt, source, dst);
+
     if (rc) {
         return rc;
     }
@@ -250,6 +258,25 @@ static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *
         return source == dst ? 0 : -EOPNOTSUPP;
     }
     return cgroup_move(dst, p);
+}
+
+/** Resolve the process or the thread the `len` bytes at `buf` name, and move
+ * it (`migrate_thread`). */
+static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf, uint32_t len)
+{
+    struct process *p;
+    long long id;
+    int rc = -ESRCH;
+
+    if (k_strtoll(buf, len, &id) || id < 0 || id >= PID_MAX_LIMIT) {
+        return -EINVAL;
+    }
+    p = migrated(node, (uint32_t)id);
+    if (p) {
+        rc = migrate_thread(mnt, node, p);
+        proc_ref_put(p);
+    }
+    return rc;
 }
 
 /** Return the controller bit for a name, or zero for an unknown name. */

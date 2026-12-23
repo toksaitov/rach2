@@ -164,6 +164,18 @@ process_t *get_process(uint32_t pid)
     return model_thread && model_thread->pid == pid ? model_thread : NULL;
 }
 
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 /* The process of the POSIX timer rows, its leader, whether it ignores the
  * timer's signal, and the signals posted to it. */
 static struct tgroup group;

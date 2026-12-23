@@ -1199,17 +1199,19 @@ uint32_t proc_last_pid(void);
 /** Make `pid` the last process ID given out, so that the next new record
  * takes the first free one above it, as a write of Linux's
  * /proc/sys/kernel/ns_last_pid in the first PID namespace sets its
- * allocator's cursor. The caller holds the big kernel lock. */
+ * allocator's cursor. */
 void proc_set_last_pid(uint32_t pid);
 
 /*
  * The list lock, Linux 6.12's tasklist_lock: it covers `proc_list`, the
  * pid index, the indexes by process group, by session, by parent and by
- * tracer, and each thread group's list of its threads. Every change of
- * them, a record's publication and its free, a change of parent, tracer,
- * group or session, and the exchange of ids at exec, is made under the big
- * lock and under this lock as a writer, so a walk under the big lock alone
- * stays correct, and a walk under this lock as a reader needs no big lock.
+ * tracer, each thread group's list of its threads, and the numbers of
+ * processes: the next one, those in the PID namespaces and those kept for a
+ * group or a session (ns.h). Every change of them, a record's publication
+ * and its free, a change of parent, tracer, group or session, and the
+ * exchange of ids at exec, is made under this lock as a writer, and a walk
+ * holds it as a reader or, for the list, the pid index and a group's
+ * threads, is in a read section of RCU.
  * It is held with interrupts off, for a walk or a change that does not
  * sleep. It comes after the big lock and before `sig_lock`, the timer
  * list's lock and the run queues' lock. Readers exclude each other as
@@ -1229,7 +1231,7 @@ void proc_set_last_pid(uint32_t pid);
 /** Walk every record whose process group is `id`, a thread's as well as a
  * leader's, a record being built and a zombie, newest first, each in turn
  * in `p`, as Linux's `do_each_pid_task` walks a group's processes. The
- * caller holds the list lock or the big lock. */
+ * caller holds the list lock. */
 #define pgrp_for_each(p, id) \
     for ((p) = proc_group_member((id), NULL); (p) != NULL; (p) = proc_group_member((id), (p)))
 
@@ -1248,29 +1250,28 @@ uint32_t tasklist_write_lock(void);
 void tasklist_write_unlock(uint32_t flags);
 
 /** Make `sid` and `pgid` the session and the process group of the record
- * `p`, keeping the index by group and by session (`proc_group_held`). The
- * caller holds the big kernel lock. */
+ * `p`, keeping the index by group and by session (`proc_group_held`). It
+ * takes the list lock. */
 void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid);
 
 /** Give every thread of the process `tg` the session `sid` and the process
- * group `pgid` with the group's `serial` (`pgrp_serial`), under one hold of
- * the list lock, so that a walk of a group finds the whole process in it or
- * none. The caller holds the big kernel lock. */
+ * group `pgid` with the group's `serial` (`pgrp_serial`). The caller holds
+ * the list lock to write, since it judged the change, so that a walk of a
+ * group finds the whole process in it or none. */
 void proc_set_group_all(struct tgroup *tg, uint32_t sid, uint32_t pgid, uint64_t serial);
 
 /** The record of the process group `pgid` that follows `after` in the index
  * by group, or its first for NULL (`pgrp_for_each`); NULL when there is no
- * more. The caller holds the list lock or the big lock. */
+ * more. The caller holds the list lock. */
 process_t *proc_group_member(uint32_t pgid, const process_t *after);
 
 /** Make `ppid` the parent of the record `p`, keeping the index by parent
- * that a wait walks (`proc_children`). The caller holds the big kernel
- * lock. */
+ * that a wait walks (`proc_children`). It takes the list lock. */
 void proc_set_parent(process_t *p, uint32_t ppid);
 
 /** Make the process `tgid` the tracer of the record `p`, 0 for none,
- * keeping the index by tracer that a wait walks (`proc_tracees`). The
- * caller holds the big kernel lock. */
+ * keeping the index by tracer that a wait walks (`proc_tracees`). It takes
+ * the list lock. */
 void proc_set_tracer(process_t *p, uint32_t tgid);
 
 /** The first record of the chain that holds every process leader whose
@@ -1278,8 +1279,8 @@ void proc_set_tracer(process_t *p, uint32_t tgid);
  * `ppid_link.next`, holds them in the order each took that parent, among
  * records of other parents, which the caller passes over. As Linux's
  * `children` list, it lets a wait look at its own children alone. `ppid` 0
- * has no chain. The caller holds the big kernel lock, and the chain is
- * valid until it is let go or a record changes parent or is freed. */
+ * has no chain. The caller holds the list lock, and the chain is valid until
+ * it is let go or a record changes parent or is freed. */
 process_t *proc_children(uint32_t ppid);
 
 /** The first record of the chain that holds every record the process
@@ -1287,11 +1288,11 @@ process_t *proc_children(uint32_t ppid);
  * `tracer_link.next`; Linux's `ptraced` list. */
 process_t *proc_tracees(uint32_t tgid);
 
-/** Whether a record other than `gone`, and in a state other than
- * PROC_UNUSED unless `unused` is nonzero, has `id` as its process group,
- * or as its session when `sessions` is nonzero. Records still being built
- * are PROC_UNUSED. The caller holds the big kernel lock. */
-int proc_group_held(uint32_t id, int sessions, int unused, const process_t *gone);
+/** Whether a record in a state other than PROC_UNUSED, or in any when
+ * `unused` is nonzero, has `id` as its process group, or as its session when
+ * `sessions` is nonzero. Records still being built are PROC_UNUSED. The
+ * caller holds the list lock. */
+int proc_group_held(uint32_t id, int sessions, int unused);
 
 /** The records published and not yet freed, each thread's, those being built
  * and the zombies among them, as Linux's `nr_threads` counts its tasks; a
@@ -1364,15 +1365,16 @@ void free_process(process_t *proc);
 
 /** The record whose `pid` is `pid`, a thread's id in the kernel's
  * numbering, that of the first PID namespace; NULL for none. The caller
- * holds the big lock or the list lock, and the record stays while it does;
- * `get_process_ref` serves a caller with neither. */
+ * holds the list lock or is in a read section of RCU, and the record stays
+ * while it does, as with Linux's find_task_by_vpid; a caller that keeps it
+ * longer, or that may sleep, takes it by `get_process_ref`. */
 process_t *get_process(uint32_t pid);
 
 /**
  * The record whose `pid` is `pid`, as `get_process` finds it, with a
  * reference that keeps it in the heap until `proc_ref_put`; NULL for none,
- * and for a record whose last reference has gone. It needs neither the big
- * lock nor the list lock: it walks the pid index under `rcu_read_lock`, as
+ * and for a record whose last reference has gone. It needs no lock and no
+ * read section of its caller: it walks the pid index under `rcu_read_lock`, as
  * Linux 6.12's find_get_task_by_vpid does, and takes no lock and does not
  * sleep, so it may be called in any context but an NMI.
  *
@@ -1389,14 +1391,14 @@ process_t *get_process(uint32_t pid);
 process_t *get_process_ref(uint32_t pid);
 
 /** Take one more reference to `p`, which the caller keeps already: by a
- * reference of its own, or by the big lock or the list lock while `p` is
- * on the list. Any context. */
+ * reference of its own, or by the list lock while `p` is on the list. Any
+ * context. */
 void proc_ref_get(process_t *p);
 
-/** Drop a reference to `p`. The last one, which `free_process` drops when
- * no holder is left, queues the record's free for a grace period later
- * (`call_rcu`), after any lookup that may have found it has ended. Any
- * context but an NMI, under any lock. */
+/** Drop a reference to `p`, or none for NULL. The last one, which
+ * `free_process` drops when no holder is left, queues the record's free for
+ * a grace period later (`call_rcu`), after any lookup that may have found it
+ * has ended. Any context but an NMI, under any lock. */
 void proc_ref_put(process_t *p);
 
 /**
@@ -1419,18 +1421,19 @@ int proc_tid_gone(const process_t *t);
 int proc_is_kthread(const process_t *p);
 
 /** Exchange the kernel and namespace thread ids of two threads in the
- * same PID namespace at exec, with the lifetime `serial` of each, under
- * the big kernel lock. */
+ * same PID namespace at exec, with the lifetime `serial` of each. It
+ * takes the list lock. */
 void proc_exchange_pids(process_t *a, process_t *b);
 
-/** Charge the record of `p` to the user `uid`, under the big kernel lock,
- * before `p` takes credentials with that real uid. Return 0, or -1 without a
+/** Charge the record of `p` to the user `uid`, before `p` takes credentials
+ * with that real uid; the counts have a lock of their own, and only one
+ * caller at a time may change the user of a record. Return 0, or -1 without a
  * change if a new user's count cannot be allocated. Every allocated record
  * counts until free_process, including a fork in build.
  */
 int proc_charge_user(process_t *p, uint32_t uid);
 
-/** Records charged to the user p's is, under the big kernel lock. */
+/** The records charged to the user `p`'s is. */
 uint32_t proc_user_records(const process_t *p);
 
 /** Refresh membership after changing a deadline, alarm or state. The
@@ -1569,18 +1572,20 @@ static __inline__ int cred_in_groups(const struct cred *c, uint32_t gid)
     return 0;
 }
 
-/** Word `w` of the effective set of `c`, in the first user namespace, as
- * `cap_eff_word` (ns.h) gives it in any: the stored set once a call has
- * changed it (`caps_own`), and before that every capability for an effective
- * user ID of 0 and none for another. Inline, so that the host tests that
- * compile the callers below without ns.c need no stub of it. */
+/** Word `w` of the effective set of `c`, as `cap_eff_word` (ns.h) gives a
+ * thread's: the stored set once a call has changed it (`caps_own`), and
+ * before that every capability for an effective user ID of 0 and none for
+ * another, which is the first user namespace's alone, since the credentials
+ * of any other have a stored set from their entry (`cred_userns_set`).
+ * Inline, so that the host tests that compile the callers below without ns.c
+ * need no stub of it. */
 static __inline__ uint32_t cred_cap_eff(const struct cred *c, uint32_t w)
 {
     return c->caps_own ? c->cap_eff[w] : c->euid == 0 ? CAP_FULL_WORD(w) : 0u;
 }
 
-/** Word `w` of the permitted set of `c` in the first user namespace, as
- * `cred_cap_eff` gives the effective one. */
+/** Word `w` of the permitted set of `c`, as `cred_cap_eff` gives the
+ * effective one. */
 static __inline__ uint32_t cred_cap_prm(const struct cred *c, uint32_t w)
 {
     return c->caps_own ? c->cap_prm[w] : c->euid == 0 ? CAP_FULL_WORD(w) : 0u;

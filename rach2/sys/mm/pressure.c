@@ -2344,13 +2344,11 @@ unsigned long mem_oom_score(const struct process *p)
     return (unsigned long)((1000 + (points < 0 ? -scaled : scaled)) * 2 / 3);
 }
 
-/** Append /proc/PID/oom_score of the process or thread `pid`, the kernel's
- * id, to `t`, with the big lock held: 0, or -ENOENT once it is gone. */
-static int oom_score_show(struct procfs_text *t, int pid)
+/** Append /proc/PID/oom_score of the process or thread `p` to `t`: 0, or
+ * -ENOENT once it is gone. */
+static int oom_score_show(struct procfs_text *t, const struct process *p)
 {
-    const process_t *p = get_process((uint32_t)pid);
-
-    if (!p || p->state == PROC_UNUSED) {
+    if (p->state == PROC_UNUSED) {
         return -ENOENT;
     }
     procfs_put_u64(t, mem_oom_score(p));

@@ -72,6 +72,9 @@ struct proc_user_count {
     struct proc_user_count *next;
 };
 static struct proc_user_count *user_table[USER_BUCKETS];
+/* Guards the table and every count in it, as Linux's uidhash_lock
+ * (kernel/user.c). */
+static struct spinlock user_lock = SPINLOCK_INIT_NAMED("user_lock");
 /* The timer list: the records with an active timed wait or a real alarm.
  * Its lock comes after the run queues' lock, which the wakes and the switch
  * hold when they change a record's membership, as Linux's timer base lock
@@ -107,16 +110,8 @@ void tasklist_write_unlock(uint32_t flags)
     spin_unlock_irqrestore(&tasklist_lock, flags);
 }
 
-/** Panic, in a kernel with the lock-order checker, unless the caller holds
- * the big lock or the list lock, under one of which the indexes are read. */
-static void index_assert_held(void)
-{
-#ifdef RACH2_LOCKDEP
-    if (!bkl_held()) {
-        lockdep_assert_held(&tasklist_lock);
-    }
-#endif
-}
+/* The caller of the function this stands in, for the lock-order checker. */
+#define INDEX_CALLER ((uintptr_t)(const char *)__builtin_return_address(0))
 
 /** Begin or end a move of records between chains of the pid index, under
  * the list lock as a writer (`pid_seq`). */
@@ -345,13 +340,13 @@ void proc_set_tracer(process_t *p, uint32_t tgid)
 
 process_t *proc_children(uint32_t ppid)
 {
-    index_assert_held();
+    lockdep_assert_held_at(&tasklist_lock, INDEX_CALLER);
     return ppid != 0 && pid_capacity != 0 ? *key_head(ppid, KEY_PARENT) : NULL;
 }
 
 process_t *proc_tracees(uint32_t tgid)
 {
-    index_assert_held();
+    lockdep_assert_held_at(&tasklist_lock, INDEX_CALLER);
     return tgid != 0 && pid_capacity != 0 ? *key_head(tgid, KEY_TRACER) : NULL;
 }
 
@@ -373,9 +368,9 @@ void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid)
 
 void proc_set_group_all(struct tgroup *tg, uint32_t sid, uint32_t pgid, uint64_t serial)
 {
-    uint32_t flags = tasklist_write_lock();
     process_t *t;
 
+    lockdep_assert_held(&tasklist_lock);
     tgroup_for_each(t, tg)
     {
         group_remove(t);
@@ -384,14 +379,13 @@ void proc_set_group_all(struct tgroup *tg, uint32_t sid, uint32_t pgid, uint64_t
         t->pgrp_serial = serial;
         group_insert(t);
     }
-    tasklist_write_unlock(flags);
 }
 
 process_t *proc_group_member(uint32_t pgid, const process_t *after)
 {
     process_t *p = NULL;
 
-    index_assert_held();
+    lockdep_assert_held_at(&tasklist_lock, INDEX_CALLER);
     if (after) {
         p = after->pgid_next;
     } else if (pid_capacity) {
@@ -403,21 +397,21 @@ process_t *proc_group_member(uint32_t pgid, const process_t *after)
     return p;
 }
 
-int proc_group_held(uint32_t id, int sessions, int unused, const process_t *gone)
+int proc_group_held(uint32_t id, int sessions, int unused)
 {
     const process_t *p;
 
-    index_assert_held();
+    lockdep_assert_held_at(&tasklist_lock, INDEX_CALLER);
     if (!pid_capacity) {
         return 0;
     }
     for (p = pgid_table[id & (pid_capacity - 1)]; p; p = p->pgid_next) {
-        if (p->pgid == id && p != gone && (unused || p->state != PROC_UNUSED)) {
+        if (p->pgid == id && (unused || p->state != PROC_UNUSED)) {
             return 1;
         }
     }
     for (p = sessions ? sid_table[id & (pid_capacity - 1)] : NULL; p; p = p->sid_next) {
-        if (p->sid == id && p != gone && (unused || p->state != PROC_UNUSED)) {
+        if (p->sid == id && (unused || p->state != PROC_UNUSED)) {
             return 1;
         }
     }
@@ -434,20 +428,21 @@ static void pid_index_free(struct rcu_head *head)
 /** Grow the pid index for one more record; -1 leaves the old index intact.
  * The chains by parent and by tracer move whole, in their order. The old
  * index is freed a grace period later, since a lookup without a lock may
- * still walk it (`get_process_ref`). */
+ * still walk it (`get_process_ref`). Another growth meanwhile, which has
+ * made the index as large, leaves nothing to do. */
 static int pid_reserve(void)
 {
     process_t **table, **old;
     process_t *p, *next;
-    struct pid_index *index_new, *index_old = pid_index;
-    uint32_t flags, i, old_capacity = pid_capacity;
-    uint32_t capacity = pid_capacity != 0 ? pid_capacity * 2 : 64;
+    struct pid_index *index_new, *index_old;
+    uint32_t flags, i, old_capacity = *(volatile uint32_t *)&pid_capacity;
+    uint32_t capacity = old_capacity != 0 ? old_capacity * 2 : 64;
     int index;
 
-    if (pid_records < pid_capacity) {
+    if (proc_records() < old_capacity) {
         return 0;
     }
-    if (capacity <= pid_capacity ||
+    if (capacity <= old_capacity ||
         capacity > (uint32_t)((~(size_t)0 - sizeof(*index_new)) / (5 * sizeof(*table)))) {
         return -1;
     }
@@ -459,6 +454,12 @@ static int pid_reserve(void)
     index_new->pid = table;
     index_new->capacity = capacity;
     flags = tasklist_write_lock();
+    if (pid_capacity >= capacity) {
+        tasklist_write_unlock(flags);
+        kfree(index_new);
+        return 0;
+    }
+    index_old = pid_index;
     pid_move();
     old = pid_table;
     pid_table = table;
@@ -527,13 +528,15 @@ void proc_exchange_pids(process_t *a, process_t *b)
     tasklist_write_unlock(flags);
 }
 
-/** Release one user's count, deleting its bucket entry at the last record. */
-static void user_put(struct proc_user_count *u)
+/** Drop one record from the count `u`, NULL for none: the count to free when
+ * that was its last, off its bucket, or NULL. The caller holds
+ * `user_lock`. */
+static struct proc_user_count *user_drop(struct proc_user_count *u)
 {
     struct proc_user_count **link;
 
     if (!u || --u->records != 0) {
-        return;
+        return NULL;
     }
     link = &user_table[u->uid & (USER_BUCKETS - 1)];
     while (*link != u) {
@@ -542,18 +545,35 @@ static void user_put(struct proc_user_count *u)
     }
     work_count[1]++;
     *link = u->next;
+    return u;
+}
+
+/** Release one user's count, deleting its bucket entry at the last record. */
+static void user_put(struct proc_user_count *u)
+{
+    uint32_t flags = spin_lock_irqsave(&user_lock);
+
+    u = user_drop(u);
+    spin_unlock_irqrestore(&user_lock, flags);
     kfree(u);
 }
 
-/** Move a record to the new real user, allocating its count if needed. */
+/** Move a record to the new real user, allocating its count if needed. The
+ * new count is made before the lock is taken, and freed when the user has
+ * one, as Linux's alloc_uid makes it (kernel/user.c). */
 int proc_charge_user(process_t *p, uint32_t uid)
 {
-    struct proc_user_count *u;
-    uint32_t slot = uid & (USER_BUCKETS - 1);
+    struct proc_user_count *u, *fresh, *gone;
+    uint32_t flags, slot = uid & (USER_BUCKETS - 1);
 
     if (p->user_count && p->user_count->uid == uid) {
         return 0;
     }
+    fresh = kzalloc(sizeof(*fresh));
+    if (!fresh) {
+        return -1;
+    }
+    flags = spin_lock_irqsave(&user_lock);
     for (u = user_table[slot]; u; u = u->next) {
         work_count[1]++;
         if (u->uid == uid) {
@@ -561,25 +581,30 @@ int proc_charge_user(process_t *p, uint32_t uid)
         }
     }
     if (!u) {
-        u = kzalloc(sizeof(*u));
-        if (!u) {
-            return -1;
-        }
+        u = fresh;
+        fresh = NULL;
         u->uid = uid;
         u->next = user_table[slot];
         user_table[slot] = u;
     }
     u->records++;
-    user_put(p->user_count);
+    gone = user_drop(p->user_count);
     p->user_count = u;
+    spin_unlock_irqrestore(&user_lock, flags);
+    kfree(fresh);
+    kfree(gone);
     return 0;
 }
 
 /** Read the number of records charged to this record's real user. */
 uint32_t proc_user_records(const process_t *p)
 {
+    uint32_t n, flags = spin_lock_irqsave(&user_lock);
+
     work_count[1]++;
-    return p->user_count ? p->user_count->records : 0;
+    n = p->user_count ? p->user_count->records : 0;
+    spin_unlock_irqrestore(&user_lock, flags);
+    return n;
 }
 
 /** Keep on the timer list only the records with active timed waits or real
@@ -900,8 +925,10 @@ extern volatile uint32_t init_pid;
 static uint32_t next_pid = 0;
 static uint32_t last_pid;
 
-/* The `serial` of the last record made. */
+/* The `serial` of the last record made, and that of the last thread group,
+ * both under the list lock. */
 static uint64_t last_serial;
+static uint64_t tgroup_serials;
 
 int pid_max = PID_MAX_LIMIT;
 
@@ -912,8 +939,11 @@ uint32_t proc_last_pid(void)
 
 void proc_set_last_pid(uint32_t pid)
 {
+    uint32_t flags = tasklist_write_lock();
+
     last_pid = pid;
     next_pid = pid + 1u;
+    tasklist_write_unlock(flags);
 }
 
 /**
@@ -967,8 +997,8 @@ void process_count_fork(void)
  * The ids held are at most three for each record, so a free one comes
  * within that many tries but one when the range has room; one lap of the
  * range ends the search when it has none. 0, or -EAGAIN when every id is
- * held, as alloc_pid turns the IDR's -ENOSPC. The caller holds the big
- * kernel lock.
+ * held, as alloc_pid turns the IDR's -ENOSPC. The caller holds the list lock
+ * to write.
  */
 static int32_t pid_next(uint32_t *pid)
 {
@@ -981,7 +1011,7 @@ static int32_t pid_next(uint32_t *pid)
         if (candidate >= max) {
             candidate = min;
         }
-        if (get_process(candidate) == NULL && !proc_group_held(candidate, 1, 1, NULL)) {
+        if (get_process(candidate) == NULL && !proc_group_held(candidate, 1, 1)) {
             next_pid = candidate + 1u;
             last_pid = candidate;
             *pid = candidate;
@@ -1003,11 +1033,10 @@ static int32_t pid_next(uint32_t *pid)
  */
 void proc_reclaim_boot_pids(void)
 {
+    uint32_t flags = tasklist_write_lock();
     process_t *p = get_process(1);
-    uint32_t flags;
 
     if (p && p->tgid == 1 && !p->page_dir && !p->space_root) {
-        flags = tasklist_write_lock();
         pid_move();
         pid_remove(p);
         group_remove(p);
@@ -1021,9 +1050,9 @@ void proc_reclaim_boot_pids(void)
         pid_insert(p);
         group_insert(p);
         pid_move();
-        tasklist_write_unlock(flags);
     }
     next_pid = 1;
+    tasklist_write_unlock(flags);
 }
 
 /** Give a new record the resource limits every process starts with. */
@@ -1057,14 +1086,29 @@ static struct fs_struct *fs_new(void)
     return fs;
 }
 
-/** Put the new record `p` at the end of the list and in the indexes, with
- * the list's reference, and count it as a fork. */
-static void proc_publish(process_t *p)
+/** Give the new record `p`, of a process of its own unless its `tgid` is
+ * set, the next pid (`pid_next`), and put it at the end of the list and in
+ * the indexes, with the list's reference, counted as a fork, in one hold of
+ * the list lock, so that nobody else is given the pid. 0, or -EAGAIN when
+ * every id is held, with `p` on no list. */
+static int32_t proc_publish(process_t *p)
 {
-    uint32_t flags, irq;
+    uint32_t irq, flags = tasklist_write_lock();
+    int32_t rc = pid_next(&p->pid);
 
+    if (rc != 0) {
+        tasklist_write_unlock(flags);
+        return rc;
+    }
     p->refs = 1;
-    flags = tasklist_write_lock();
+    p->serial = ++last_serial;
+    if (p->tgid == 0) {
+        p->tgid = p->pid;
+        p->tg->serial = ++tgroup_serials;
+    }
+    p->sid = p->pid;
+    p->pgid = p->pid;
+    p->pgrp_serial = p->tg->serial;
     p->prev = proc_tail;
     p->next = NULL;
     k_barrier(); /* a walk under RCU finds the record whole */
@@ -1080,8 +1124,9 @@ static void proc_publish(process_t *p)
     chain_append(&p->tg->threads, p, KEY_GROUP);
     signal_state_unlock(irq);
     pid_records++;
-    tasklist_write_unlock(flags);
     process_count_fork();
+    tasklist_write_unlock(flags);
+    return 0;
 }
 
 /** Free the record `p`, which is on no list, with the parts it has. */
@@ -1098,6 +1143,7 @@ static void process_unmake(process_t *p)
     if (p->fs && ref_put(&p->fs->refs)) {
         kfree(p->fs);
     }
+    user_put(p->user_count);
     cred_put(p->cred);
     tgroup_put(p->tg);
     fpu_area_free(p->fpu);
@@ -1148,7 +1194,7 @@ static int process_stdio(process_t *p)
  * has a copy of the credentials, as Linux's copy_creds makes one, and a
  * standalone record the kernel's. The child has no files yet; a standalone
  * record has stdio. NULL on allocation failure, with no record published. The
- * caller holds the big kernel lock. The pid is `pid_next`'s, and when
+ * pid is `pid_next`'s, and when
  * every id is in use the result is NULL with `*error` -EAGAIN; any other
  * failure sets it to -ENOMEM. fork gives the child the parent's session
  * and process group in place of its own (`proc_set_group`).
@@ -1156,15 +1202,9 @@ static int process_stdio(process_t *p)
 static process_t *process_alloc(const process_t *parent, int thread, int share_fs, int32_t *error)
 {
     process_t *p;
-    uint32_t pid = 0;
 
-    bkl_assert_held();
-    *error = pid_reserve() != 0 ? -ENOMEM : pid_next(&pid);
-    if (*error != 0) {
-        return NULL;
-    }
     *error = -ENOMEM;
-    p = kzalloc(sizeof(*p));
+    p = pid_reserve() == 0 ? kzalloc(sizeof(*p)) : NULL;
     if (!p) {
         return NULL;
     }
@@ -1175,13 +1215,8 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
     spin_lock_init(&p->alloc_lock, "alloc_lock");
     p->start_ticks = tick_count();
     p->sigacts = p->tg->action;
-    p->pid = pid;
-    p->serial = ++last_serial;
-    p->tgid = parent && thread ? parent->tgid : p->pid;
+    p->tgid = parent && thread ? parent->tgid : 0;
     p->state = parent ? PROC_UNUSED : PROC_READY;
-    p->sid = p->pid;
-    p->pgid = p->pid;
-    p->pgrp_serial = p->tg->serial;
     process_limits(p);
     p->waiter.proc = p;
     p->cpu = (int)arch_cpu_id();
@@ -1192,8 +1227,11 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         process_unmake(p);
         return NULL;
     }
-    proc_publish(p);
-    *error = 0;
+    *error = proc_publish(p);
+    if (*error != 0) {
+        process_unmake(p);
+        return NULL;
+    }
     return p;
 }
 
@@ -1232,7 +1270,7 @@ void proc_ref_get(process_t *p)
 
 void proc_ref_put(process_t *p)
 {
-    if (ref_put(&p->refs)) {
+    if (p != NULL && ref_put(&p->refs)) {
         call_rcu(&p->rcu, proc_free_rcu);
     }
 }
@@ -1261,6 +1299,7 @@ void free_process(process_t *proc)
         chain_unlink(&proc->tg->threads, proc, KEY_GROUP);
         signal_state_unlock(irq);
     }
+    ns_ids_release(proc);
     tasklist_write_unlock(flags);
     if (proc->tg) {
         pidfd_id_gone(proc);
@@ -1521,9 +1560,6 @@ uint64_t proc_alarm_at(uint64_t now, uint64_t ticks)
     return at != 0 ? at : 1u;
 }
 
-/* The last thread group's `serial`. */
-static uint64_t tgroup_serials;
-
 struct tgroup *tgroup_new(struct process *leader)
 {
     struct tgroup *tg = kzalloc(sizeof(*tg));
@@ -1532,7 +1568,6 @@ struct tgroup *tgroup_new(struct process *leader)
         tg->refs = 1;
         tg->live = 1;
         tg->leader = leader;
-        tg->serial = ++tgroup_serials;
         spin_lock_init(&tg->cpu_lock, "tg->cpu_lock");
         wait_queue_init(&tg->chld);
         wait_queue_init(&tg->gone);
@@ -1647,7 +1682,7 @@ process_t *get_process(uint32_t pid)
 {
     process_t *p;
 
-    index_assert_held();
+    lockdep_assert_rcu_or_held(&tasklist_lock, INDEX_CALLER);
     if (!pid_capacity) {
         return NULL;
     }

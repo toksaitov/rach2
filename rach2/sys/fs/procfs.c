@@ -583,6 +583,7 @@ uint32_t procfs_pid_number(uint32_t kid, uint32_t pidns_ino)
 {
     process_t *p;
     const struct pidns *ns;
+    uint32_t nr = 0;
 
     if (!pidns_ino) {
         return pid_seen(kid);
@@ -590,13 +591,16 @@ uint32_t procfs_pid_number(uint32_t kid, uint32_t pidns_ino)
     if (pidns_ino == init_pidns.c.inum) {
         return kid;
     }
+    rcu_read_lock();
     p = get_process(kid);
     for (ns = p ? p->pidns : NULL; ns; ns = ns->parent) {
         if (ns->c.inum == pidns_ino) {
-            return p->nspid[ns->level];
+            nr = p->nspid[ns->level];
+            break;
         }
     }
-    return 0;
+    rcu_read_unlock();
+    return nr;
 }
 
 int procfs_resolve_pid(int pid, uint32_t pidns_ino)
@@ -612,6 +616,7 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
     if (pid <= 0) {
         return -1;
     }
+    rcu_read_lock();
     if (!pidns_ino || pidns_ino == proc_pidns(current_proc)->c.inum) {
         p = proc_named((uint32_t)pid);
     } else if (pidns_ino == init_pidns.c.inum) {
@@ -626,7 +631,9 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
         }
         tasklist_read_unlock(flags);
     }
-    return p && p->state != PROC_UNUSED ? (int)p->pid : -1;
+    pid = p && p->state != PROC_UNUSED ? (int)p->pid : -1;
+    rcu_read_unlock();
+    return pid;
 }
 
 int procfs_resolve_id(const struct vpath *vp)
@@ -638,6 +645,7 @@ int procfs_resolve_id(const struct vpath *vp)
     if (pid < 0 || vp->tid == 0) {
         return pid;
     }
+    rcu_read_lock();
     p = get_process((uint32_t)pid);
     if (vp->tid == SYNTH_PID_SELF) {
         t = procfs_pid_number(current_proc->pid, vp->view.pidns_ino) ? current_proc : NULL;
@@ -648,9 +656,12 @@ int procfs_resolve_id(const struct vpath *vp)
     }
     if (!p || !t || t->state == PROC_UNUSED || t->tg != p->tg ||
         (t->state == PROC_ZOMBIE && t != t->tg->leader)) {
-        return -1;
+        pid = -1;
+    } else {
+        pid = (int)t->pid;
     }
-    return (int)t->pid;
+    rcu_read_unlock();
+    return pid;
 }
 
 /** The state letter of `p` in its stat file, which the State line of its
@@ -821,8 +832,7 @@ static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
 }
 
 /**
- * Format /proc/<pid>/stat into `t`: its length, or -ENOENT for no such
- * process.
+ * Format /proc/<pid>/stat of `p` into `t`, and return its length.
  *
  * The fields are separated by spaces, as ps and top parse them. comm, field
  * 2, is in parentheses, with each parenthesis in it made '_', so that a
@@ -841,21 +851,15 @@ static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
  * itrealvalue is 0, as on Linux. The 52 fields end with
  * `ap_stat_tail`'s, field 39 the processor the thread last ran on.
  */
-static int procfs_gen_stat(struct procfs_text *t, int pid, int whole)
+static int procfs_gen_stat(struct procfs_text *t, process_t *p, int whole)
 {
-    process_t *p;
     uint64_t user;
     uint64_t sys;
     unsigned long minor, major;
     int i;
 
-    p = get_process((uint32_t)pid);
-    if (!p || p->state == PROC_UNUSED) {
-        return -ENOENT;
-    }
-
-    ap_int(t, (int)pid_seen((uint32_t)pid)); /* 1 pid */
-    ap_str(t, " (");                         /* 2 comm */
+    ap_int(t, (int)pid_seen(p->pid)); /* 1 pid */
+    ap_str(t, " (");                  /* 2 comm */
     if (p->comm[0]) {
         for (i = 0; i < (int)sizeof(p->comm) && p->comm[i]; i++) {
             char c = p->comm[i];
@@ -922,12 +926,26 @@ static int procfs_is_idmap(int file)
     return file == SYNTH_PROC_UID_MAP || file == SYNTH_PROC_GID_MAP || file == SYNTH_PROC_SETGROUPS;
 }
 
-/** The process `pid` names for one of its /proc files, or NULL. */
+/** The process `pid` names for one of its /proc files, or NULL. The caller
+ * is in a read section of RCU, which keeps it. */
 static process_t *procfs_proc(int pid)
 {
-    process_t *p = get_process((uint32_t)pid);
+    process_t *p = pid < 0 ? NULL : get_process((uint32_t)pid);
 
     return (p && p->state != PROC_UNUSED) ? p : NULL;
+}
+
+/** `procfs_proc` with a reference, which the caller drops with
+ * `proc_ref_put`, as Linux's get_proc_task gives one. */
+static process_t *procfs_proc_ref(int pid)
+{
+    process_t *p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
+
+    if (p && p->state == PROC_UNUSED) {
+        proc_ref_put(p);
+        p = NULL;
+    }
+    return p;
 }
 
 /**
@@ -937,9 +955,14 @@ static process_t *procfs_proc(int pid)
  */
 uint32_t procfs_task_links(int pid)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p;
+    uint32_t live;
 
-    return 2u + (p ? p->tg->live : 0u);
+    rcu_read_lock();
+    p = procfs_proc(pid);
+    live = p ? p->tg->live : 0u;
+    rcu_read_unlock();
+    return 2u + live;
 }
 
 /**
@@ -952,7 +975,7 @@ uint32_t procfs_task_links(int pid)
  */
 int procfs_fd_count(int pid)
 {
-    process_t *p = pid < 0 ? NULL : procfs_proc(pid);
+    process_t *p = procfs_proc_ref(pid);
     fd_table_t *table;
     int fd, n = 0;
     uint32_t flags;
@@ -961,6 +984,7 @@ int procfs_fd_count(int pid)
         return -ENOENT;
     }
     table = fd_table_lock_of(p, &flags);
+    proc_ref_put(p); /* the lock keeps the table */
     if (!table) {
         return 0;
     }
@@ -1012,14 +1036,15 @@ static int procfs_may_trace(const process_t *p, int use_real)
         return 1;
     }
     cap0 = fs_access_caps(c, 0, use_real);
-    if (ns_capable_with(c, proc_userns(p), (cap0 & (1u << CAP_SYS_PTRACE)) != 0)) {
-        return 1;
-    }
     mine = c->cred;
     uid = use_real ? mine->ruid : cred_fsuid(mine);
     gid = use_real ? mine->rgid : cred_fsgid(mine);
     rcu_read_lock();
     its = proc_cred(p);
+    if (ns_capable_with(c, its->userns, (cap0 & (1u << CAP_SYS_PTRACE)) != 0)) {
+        rcu_read_unlock();
+        return 1;
+    }
     may = cred_ids_all(its, uid, gid) && mine->userns == its->userns &&
           !(cred_cap_prm(its, 0) & ~cap0) &&
           !(cred_cap_prm(its, 1) & ~fs_access_caps(c, 1, use_real));
@@ -1061,16 +1086,19 @@ static int procfs_owner_may_open(int pid, int procfile, int flags)
 
 int procfs_may_read(int pid)
 {
-    process_t *p = procfs_proc(pid);
-
-    return p && procfs_may_read_mem(p);
+    return procfs_may_read_as(pid, 0);
 }
 
 int procfs_may_read_as(int pid, int use_real)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p;
+    int may;
 
-    return p && procfs_may_trace(p, use_real);
+    rcu_read_lock();
+    p = procfs_proc(pid);
+    may = p && procfs_may_trace(p, use_real);
+    rcu_read_unlock();
+    return may;
 }
 
 int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real)
@@ -1084,11 +1112,14 @@ int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_re
 
 int procfs_held_pid(const struct synth_owner *own)
 {
-    process_t *p = own->kept ? procfs_proc(own->node[2]) : NULL;
+    process_t *p;
+    int lives;
 
-    return p && p->serial == own->serial && (p->state != PROC_ZOMBIE || p == p->tg->leader)
-               ? own->node[2]
-               : -1;
+    rcu_read_lock();
+    p = own->kept ? procfs_proc(own->node[2]) : NULL;
+    lives = p && p->serial == own->serial && (p->state != PROC_ZOMBIE || p == p->tg->leader);
+    rcu_read_unlock();
+    return lives ? own->node[2] : -1;
 }
 
 int procfs_dir_coords(const struct synth_dir *sd, int *pid, int *tid)
@@ -1188,9 +1219,14 @@ int procfs_dir_relative(const struct synth_dir *sd, const struct vfs_mount *mnt,
 
 int procfs_same_group(int pid)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p;
+    int same;
 
-    return p && current_proc && p->tg == current_proc->tg;
+    rcu_read_lock();
+    p = procfs_proc(pid);
+    same = p && current_proc && p->tg == current_proc->tg;
+    rcu_read_unlock();
+    return same;
 }
 
 int procfs_fd_dir_access(int kind, int pid, int want, int use_real)
@@ -1221,7 +1257,7 @@ int procfs_fd_dir_access(int kind, int pid, int want, int use_real)
 
 int procfs_exe_file(int pid, struct vfs_ref *out, int use_real)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p = procfs_proc_ref(pid);
     struct mm *mm = p ? proc_get_mm(p) : NULL;
     int rc = 0;
 
@@ -1234,12 +1270,13 @@ int procfs_exe_file(int pid, struct vfs_ref *out, int use_real)
         out->node = mm->exe_file->vnode;
     }
     mm_put(mm);
+    proc_ref_put(p);
     return rc;
 }
 
 struct vfs_name *procfs_exe_entry(int pid, int use_real)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p = procfs_proc_ref(pid);
     struct mm *mm = p ? proc_get_mm(p) : NULL;
     struct vfs_name *name = NULL;
 
@@ -1247,6 +1284,7 @@ struct vfs_name *procfs_exe_entry(int pid, int use_real)
         name = vfs_name_ref(mm->exe_file->name);
     }
     mm_put(mm);
+    proc_ref_put(p);
     return name;
 }
 
@@ -1419,19 +1457,21 @@ static int exe_put(char *buf, int cap, int n, const char *s)
  */
 static int exe_text(int pid, char *buf, int cap, int mark)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p = procfs_proc_ref(pid);
     struct mm *mm;
     char *now = NULL;
     int deleted;
     int err = 0;
-    int n;
+    int n, may;
 
     mm = p ? proc_get_mm(p) : NULL;
+    may = p && procfs_may_read_mem(p);
+    proc_ref_put(p);
     if (!mm || (!mm->exe && !mm->exe_file)) {
         mm_put(mm);
         return -ENOENT;
     }
-    if (!procfs_may_read_mem(p)) {
+    if (!may) {
         mm_put(mm);
         return -EACCES;
     }
@@ -1507,20 +1547,12 @@ int procfs_readlink_self(const struct vpath *vp, char *buf, int cap)
 
 int procfs_readlink_ns(int pid, int kind, char *buf, int cap)
 {
-    process_t *p = procfs_proc(pid);
     struct ns_common *c;
     char text[24];
-    int n;
+    int n = procfs_ns_hold(pid, kind, &c);
 
-    if (!p) {
-        return -ENOENT;
-    }
-    if (!procfs_may_read_mem(p)) {
-        return -EACCES;
-    }
-    c = ns_of(p, kind);
-    if (!c) {
-        return -ENOENT;
+    if (n != 0) {
+        return n;
     }
     ns_link_name(c, text);
     ns_put(c);
@@ -1532,27 +1564,24 @@ int procfs_readlink_ns(int pid, int kind, char *buf, int cap)
 
 uint32_t procfs_ns_ino(int pid, int kind)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p = procfs_proc_ref(pid);
     struct ns_common *c = p ? ns_of(p, kind) : NULL;
     uint32_t inum = c ? c->inum : 0;
 
     ns_put(c);
+    proc_ref_put(p);
     return inum;
 }
 
 int procfs_ns_hold(int pid, int kind, struct ns_common **out)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p = procfs_proc_ref(pid);
 
-    *out = NULL;
-    if (!p) {
-        return -ENOENT;
-    }
-    if (!procfs_may_read_mem(p)) {
-        return -EACCES;
-    }
-    *out = ns_of(p, kind);
-    return *out ? 0 : -ENOENT;
+    int may = p && procfs_may_read_mem(p);
+
+    *out = may ? ns_of(p, kind) : NULL;
+    proc_ref_put(p);
+    return *out ? 0 : p && !may ? -EACCES : -ENOENT;
 }
 
 int procfs_open_ns(int pid, int kind, int flags)
@@ -1572,14 +1601,14 @@ int procfs_open_ns(int pid, int kind, int flags)
     return fd;
 }
 
-int procfs_readlink_dir(int pid, int root, char *buf, int cap)
+/** `procfs_readlink_dir` of the process `p`, which the caller holds. */
+static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
 {
-    process_t *p = procfs_proc(pid);
     struct vfs_ref dir;
     char *path;
     int rc;
 
-    if (!p || proc_dir_of(p, root, &dir) != 0) {
+    if (proc_dir_of(p, root, &dir) != 0) {
         return -ENOENT;
     }
     if (!procfs_may_read_mem(p)) {
@@ -1608,6 +1637,15 @@ int procfs_readlink_dir(int pid, int root, char *buf, int cap)
         rc = exe_put(buf, cap, 0, path);
     }
     kfree(path);
+    return rc;
+}
+
+int procfs_readlink_dir(int pid, int root, char *buf, int cap)
+{
+    process_t *p = procfs_proc_ref(pid);
+    int rc = p ? readlink_dir_of(p, root, buf, cap) : -ENOENT;
+
+    proc_ref_put(p);
     return rc;
 }
 
@@ -1670,21 +1708,17 @@ static int procfs_fd_target(const fd_entry_t *e, struct vfs_ref *out, struct syn
     return 1;
 }
 
-int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, int cap,
-                       int use_real)
+/** `procfs_link_target` of the process or thread `p`, which the caller
+ * holds. */
+static int link_target_of(const process_t *p, const struct vpath *vp, struct vfs_ref *out,
+                          char *buf, int cap, int use_real)
 {
-    int pid = procfs_resolve_id(vp);
-    process_t *p = pid < 0 ? NULL : procfs_proc(pid);
     const fd_entry_t *e;
     fd_table_t *table;
     struct synth_dir sd;
     uint32_t flags;
     int rc;
 
-    out->mnt = NULL;
-    if (!p) {
-        return -ENOENT;
-    }
     if (!procfs_may_trace(p, use_real)) {
         return -EACCES;
     }
@@ -1711,6 +1745,20 @@ int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, i
     fd_table_unlock(table, flags);
     if (rc == 1) {
         return procfs_dir_target(&sd, out->mnt, buf, cap);
+    }
+    return rc;
+}
+
+int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, int cap,
+                       int use_real)
+{
+    process_t *p = procfs_proc_ref(procfs_resolve_id(vp));
+    int rc = -ENOENT;
+
+    out->mnt = NULL;
+    if (p) {
+        rc = link_target_of(p, vp, out, buf, cap, use_real);
+        proc_ref_put(p);
     }
     return rc;
 }
@@ -1837,18 +1885,18 @@ static int fd_ref_in(const process_t *owner, int procfd, struct vfs_ref *out, ch
 int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int how,
                   struct fd_kept **kept)
 {
-    int pid = procfs_resolve_id(vp);
-    process_t *p = pid < 0 ? NULL : procfs_proc(pid);
+    process_t *p = procfs_proc_ref(procfs_resolve_id(vp));
     int rc;
 
     *kept = NULL;
     if (!p || vp->procfd < 0) {
-        return -ENOENT;
+        rc = -ENOENT;
+    } else if (!procfs_may_trace(p, 0)) {
+        rc = -EACCES;
+    } else {
+        rc = fd_ref_in(p, vp->procfd, out, path, how, kept);
     }
-    if (!procfs_may_trace(p, 0)) {
-        return -EACCES;
-    }
-    rc = fd_ref_in(p, vp->procfd, out, path, how, kept);
+    proc_ref_put(p);
     return rc == -EBADF ? -ENOENT : rc;
 }
 
@@ -1899,7 +1947,7 @@ static void ap_memory(struct procfs_text *t, struct mm *mm, uintptr_t start, uin
 }
 
 /**
- * Format /proc/<pid>/cmdline into `t`, returning its length or -ENOENT.
+ * Format /proc/<pid>/cmdline of `p` into `t`, returning its length.
  *
  * The arguments as the program's initial stack has them, each ended by a
  * NUL, read through its address space: a program that rewrote them shows
@@ -1913,17 +1961,13 @@ static void ap_memory(struct procfs_text *t, struct mm *mm, uintptr_t start, uin
  *
  * The address space and its bounds are read from `p` once, before the first
  * read, which may sleep, and one count of that address space is held across
- * every read: an exec meanwhile gives `p` another, and a reap frees `p`.
+ * every read, since an exec meanwhile gives `p` another.
  */
-static int procfs_gen_cmdline(struct procfs_text *t, int pid)
+static int procfs_gen_cmdline(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     struct mm *mm;
     int i;
 
-    if (!p) {
-        return -ENOENT;
-    }
     mm = proc_get_mm(p);
     if (mm && mm->arg_end > mm->arg_start) {
         uintptr_t start = mm->arg_start;
@@ -1960,15 +2004,11 @@ static int procfs_gen_cmdline(struct procfs_text *t, int pid)
  * of its initial stack as the address space keeps them, 4 bytes each for an
  * i386 program, through its AT_NULL pair; -EACCES for a caller
  * `procfs_may_read_mem` refuses. */
-static int procfs_gen_auxv(struct procfs_text *t, int pid)
+static int procfs_gen_auxv(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     struct mm *mm;
     uint32_t word, pair, i;
 
-    if (!p) {
-        return -ENOENT;
-    }
     if (!procfs_may_read_mem(p)) {
         return -EACCES;
     }
@@ -2024,23 +2064,18 @@ static int children_seen(uint32_t tgid, uint32_t *ids, int room)
  * /proc/<pid>/task/<tid>/children: the PID of each child of the process,
  * as the reader's PID namespace sees it, each followed by one space, in the
  * order each became its child. A child records the process that made it and
- * not the thread, so the file of the leader, whose id `tid` is the
- * process's, lists every child, and the file of any other thread is empty;
- * Linux lists each thread's own.
+ * not the thread, so the file of the leader lists every child, and the file
+ * of any other thread is empty; Linux lists each thread's own.
  */
-static int procfs_gen_children(struct procfs_text *t, int tid)
+static int procfs_gen_children(struct procfs_text *t, const process_t *p)
 {
-    process_t *self = procfs_proc(tid);
     uint32_t *ids;
     int i, n, room;
 
-    if (!self) {
-        return -ENOENT;
-    }
-    if (self->pid != self->tgid) {
+    if (p->pid != p->tgid) {
         return t->len;
     }
-    n = children_seen(self->tgid, NULL, 0);
+    n = children_seen(p->tgid, NULL, 0);
     if (n == 0) {
         return t->len;
     }
@@ -2049,7 +2084,7 @@ static int procfs_gen_children(struct procfs_text *t, int tid)
         return -ENOMEM;
     }
     room = n;
-    n = children_seen((uint32_t)tid, ids, room);
+    n = children_seen(p->tgid, ids, room);
     for (i = 0; i < n && i < room; i++) {
         ap_u32(t, ids[i]);
         ap_ch(t, ' ');
@@ -2059,14 +2094,10 @@ static int procfs_gen_children(struct procfs_text *t, int tid)
 }
 
 /** /proc/<pid>/comm: the program name and a newline. */
-static int procfs_gen_comm(struct procfs_text *t, int pid)
+static int procfs_gen_comm(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     int i;
 
-    if (!p) {
-        return -ENOENT;
-    }
     for (i = 0; i < (int)sizeof(p->comm) && p->comm[i]; i++) {
         ap_ch(t, p->comm[i]);
     }
@@ -2111,16 +2142,12 @@ static void ap_xlow(struct procfs_text *t, unsigned long v, int width)
  * shows the read, and a caller the ptrace check refuses opens the file and
  * gets EPERM from its reads.
  */
-static int procfs_gen_syscall(struct procfs_text *t, int pid)
+static int procfs_gen_syscall(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     const isr_params_t *tf;
     unsigned long args[6];
     int i, nr;
 
-    if (!p) {
-        return -ENOENT;
-    }
     if (!procfs_may_read_mem(p)) {
         return -EPERM;
     }
@@ -2179,14 +2206,10 @@ static const char *procfs_wchan(const process_t *p)
 /** /proc/<pid>/wchan: `procfs_wchan`'s name with no newline, or "0" for
  * none and for a caller `procfs_may_read_mem` refuses, as Linux gives 0 to
  * a reader that fails its PTRACE_MODE_READ check. */
-static int procfs_gen_wchan(struct procfs_text *t, int pid)
+static int procfs_gen_wchan(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     const char *name;
 
-    if (!p) {
-        return -ENOENT;
-    }
     name = procfs_may_read_mem(p) ? procfs_wchan(p) : NULL;
     ap_str(t, name ? name : "0");
     return t->len;
@@ -2200,16 +2223,12 @@ static int procfs_gen_wchan(struct procfs_text *t, int pid)
  * `run_delay` and `pcount`), read together under the run queues' lock so
  * that i686 reads no 64-bit value half written.
  */
-static int procfs_gen_schedstat(struct procfs_text *t, int pid)
+static int procfs_gen_schedstat(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     uint64_t runtime, delay;
     unsigned long count;
     uint32_t flags;
 
-    if (!p) {
-        return -ENOENT;
-    }
     flags = sched_lock_take();
     runtime = p->se.sum_exec_runtime;
     delay = p->run_delay;
@@ -2347,18 +2366,14 @@ struct sched_snap {
  * averages and ratios are Linux's: `avg_atom` is the run time per switch
  * and `avg_per_cpu` per migration, -1 for none, in nanoseconds.
  */
-static int procfs_gen_sched(struct procfs_text *t, int pid)
+static int procfs_gen_sched(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     struct sched_snap *s;
     uint64_t switches, rem;
     int64_t t0, t1;
     uint32_t flags;
     unsigned int i;
 
-    if (!p) {
-        return -ENOENT;
-    }
     s = kmalloc(sizeof(*s));
     if (!s) {
         t->nomem = 1;
@@ -2376,7 +2391,7 @@ static int procfs_gen_sched(struct procfs_text *t, int pid)
         ap_ch(t, p->comm[i]);
     }
     ap_str(t, " (");
-    ap_int(t, (int)pid_seen((uint32_t)pid));
+    ap_int(t, (int)pid_seen(p->pid));
     ap_str(t, ", #threads: ");
     ap_u32(t, p->tg->live);
     ap_str(t, ")\n");
@@ -2436,17 +2451,13 @@ static int procfs_gen_sched(struct procfs_text *t, int pid)
  * /proc/<pid>/autogroup, as Linux's `proc_sched_autogroup_show_task`
  * prints it (kernel/sched/autogroup.c:271-283): the session group's id and
  * nice value, "/autogroup-ID nice N", or nothing for a process in the root
- * group. Its length, -ENOENT for no such process, or -1 for no memory.
+ * group. Its length, or -1 for no memory.
  */
-static int procfs_gen_autogroup(struct procfs_text *t, int pid)
+static int procfs_gen_autogroup(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     unsigned long id;
     int nice;
 
-    if (!p) {
-        return -ENOENT;
-    }
     if (autogroup_show(p, &id, &nice)) {
         ap_str(t, "/autogroup-");
         ap_ulong(t, id);
@@ -2464,7 +2475,7 @@ static int procfs_gen_autogroup(struct procfs_text *t, int pid)
  */
 static int procfs_sched_clear(int pid)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p = procfs_proc_ref(pid);
     uint32_t flags;
 
     if (!p) {
@@ -2473,6 +2484,7 @@ static int procfs_sched_clear(int pid)
     flags = sched_lock_take();
     k_memset(&p->se.stats, 0, sizeof(p->se.stats));
     sched_lock_give(flags);
+    proc_ref_put(p);
     return 0;
 }
 
@@ -2602,7 +2614,7 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
 }
 
 /**
- * Name into `mn` each mapped file of process `pid` that has no path of its
+ * Name into `mn` each mapped file of the process `p` that has no path of its
  * own, with the path its /proc link target gives it from the reader's root,
  * as Linux's show_map_vma names a region's file with d_path at each reading
  * (fs/proc/task_mmu.c:258-268, fs/d_path.c:265-286). The names are built for
@@ -2615,8 +2627,9 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
  * program and the dynamic linker are named from the files of the address
  * space, held in `mn`, as Linux names their regions by their vm_file at each
  * reading, with " (deleted)" from d_path once the file is unlinked
- * (fs/proc/task_mmu.c:258-268, fs/d_path.c:286-287). The caller looks the
- * process up again afterwards and frees `mn` with `maps_names_free`.
+ * (fs/proc/task_mmu.c:258-268, fs/d_path.c:286-287). The caller judges the
+ * process again afterwards (`maps_refused`) and frees `mn` with
+ * `maps_names_free`.
  * A user's count of the address space (`proc_get_mm`) is held in `mn` from
  * before the first path is built, which may sleep, to `maps_names_free`, so
  * that the regions and the program's files stay while the target ends or
@@ -2626,15 +2639,14 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
  * `mmap_read_lock_killable`: 0, or -EINTR when SIGKILL ended a wait, with
  * what `mn` holds still the caller's to free.
  */
-static int procfs_maps_names(int pid, struct maps_names *mn)
+static int procfs_maps_names(process_t *p, struct maps_names *mn)
 {
-    process_t *p = procfs_proc(pid);
     struct mm *mm;
     const vma_t *r;
     uint32_t n = 0, i;
 
     k_memset(mn, 0, sizeof(*mn));
-    mm = p && procfs_may_read_mem(p) ? proc_get_mm(p) : NULL;
+    mm = procfs_may_read_mem(p) ? proc_get_mm(p) : NULL;
     if (!mm) {
         return 0;
     }
@@ -2651,8 +2663,7 @@ static int procfs_maps_names(int pid, struct maps_names *mn)
     if (n == 0 || (mn->v = kmalloc(n * sizeof(*mn->v))) == NULL) {
         return 0;
     }
-    p = procfs_proc(pid);
-    if (!p || p->mm != mm) {
+    if (p->mm != mm) {
         kfree(mn->v);
         mn->v = NULL;
         return 0;
@@ -2682,6 +2693,14 @@ static int procfs_maps_names(int pid, struct maps_names *mn)
         kfree(name.buf);
     }
     return 0;
+}
+
+/** What the maps of `p` answer after the names are made, which may sleep: 0;
+ * -ENOENT once it is reaped, or -EACCES for a caller `procfs_may_read_mem`
+ * refuses. */
+static int maps_refused(const process_t *p)
+{
+    return p->state == PROC_UNUSED ? -ENOENT : procfs_may_read_mem(p) ? 0 : -EACCES;
 }
 
 /** Free the names of `mn` and drop its references to the files and its
@@ -2803,17 +2822,15 @@ static void ap_maps_line(struct procfs_text *t, const struct mm *mm, const vma_t
  * pthread_getattr_np finds the stack by its [stack] line. -EACCES for a
  * caller `procfs_may_read_mem` refuses, as Linux refuses another user.
  */
-static int procfs_gen_maps(struct procfs_text *t, int pid)
+static int procfs_gen_maps(struct procfs_text *t, process_t *p)
 {
     struct maps_names names;
-    process_t *p;
     int rc;
     struct mm *mm;
     const vma_t *r;
 
-    rc = procfs_maps_names(pid, &names);
-    p = procfs_proc(pid);
-    rc = rc < 0 ? rc : !p ? -ENOENT : !procfs_may_read_mem(p) ? -EACCES : t->len;
+    rc = procfs_maps_names(p, &names);
+    rc = rc < 0 ? rc : maps_refused(p) ? maps_refused(p) : t->len;
     mm = names.mm;
     if (rc < 0 || !mm) {
         maps_names_free(&names);
@@ -2955,17 +2972,15 @@ static void ap_smaps_flags(struct procfs_text *t, const vma_t *r)
  * `ProtectionKey:`. -EACCES for a caller `procfs_may_read_mem` refuses, as for
  * maps.
  */
-static int procfs_gen_smaps(struct procfs_text *t, int pid)
+static int procfs_gen_smaps(struct procfs_text *t, process_t *p)
 {
     struct maps_names names;
-    process_t *p;
     int rc;
     struct mm *mm;
     const vma_t *r;
 
-    rc = procfs_maps_names(pid, &names);
-    p = procfs_proc(pid);
-    rc = rc < 0 ? rc : !p ? -ENOENT : !procfs_may_read_mem(p) ? -EACCES : t->len;
+    rc = procfs_maps_names(p, &names);
+    rc = rc < 0 ? rc : maps_refused(p) ? maps_refused(p) : t->len;
     mm = names.mm;
     if (rc < 0 || !mm) {
         maps_names_free(&names);
@@ -3097,37 +3112,31 @@ static void ap_numa_count(struct procfs_text *t, const char *name, unsigned long
  * most mappings a page has, and active=, the pages on the active list, are
  * not given: the kernel counts no mappings of a page and has no such list.
  * -EACCES for a caller `procfs_may_read_mem` refuses, as for maps. The
- * thread is held by a reference across the wait for the regions' lock, and
- * its policy is taken with a reference of its own once the lock is held, as
- * Linux's m_start takes `task_mempolicy` after mmap_read_lock
+ * thread's policy is taken with a reference of its own once the lock is
+ * held, as Linux's m_start takes `task_mempolicy` after mmap_read_lock
  * (fs/proc/task_mmu.c): a thread that ended meanwhile has no policy and
  * shows the default.
  */
-static int procfs_gen_numa_maps(struct procfs_text *t, int pid)
+static int procfs_gen_numa_maps(struct procfs_text *t, process_t *p)
 {
     struct maps_names names;
     struct vm_policy *own;
-    process_t *p;
     int rc;
     struct mm *mm;
     const vma_t *r;
 
-    rc = procfs_maps_names(pid, &names);
-    p = procfs_proc(pid);
-    rc = rc < 0 ? rc : !p ? -ENOENT : !procfs_may_read_mem(p) ? -EACCES : t->len;
+    rc = procfs_maps_names(p, &names);
+    rc = rc < 0 ? rc : maps_refused(p) ? maps_refused(p) : t->len;
     mm = names.mm;
     if (rc < 0 || !mm) {
         maps_names_free(&names);
         return rc;
     }
-    proc_ref_get(p);
     if (mm_read_begin_killable(mm) != 0) {
-        proc_ref_put(p);
         maps_names_free(&names);
         return -EINTR;
     }
     own = p->state != PROC_UNUSED ? vm_policy_get(p->mempolicy) : NULL;
-    proc_ref_put(p);
     for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
         const struct vm_policy *pol = mempolicy_at(r, r->start);
         int of_file = r->file || r->type == VM_CODE || r->type == VM_DATA;
@@ -3308,6 +3317,19 @@ static void ap_cred_ids(struct procfs_text *t, const struct cred *c)
     ap_ids(t, "Gid", gids, gid_seen);
 }
 
+/** The leader of the process of `p`, with a reference the caller drops with
+ * `proc_ref_put`; NULL once `p` is reaped, after which the leader may be too.
+ * The caller holds `p`. */
+static process_t *leader_ref(const process_t *p)
+{
+    uint32_t flags = tasklist_read_lock();
+    process_t *leader = p->state != PROC_UNUSED ? p->tg->leader : NULL;
+
+    proc_ref_get(leader);
+    tasklist_read_unlock(flags);
+    return leader;
+}
+
 /** `head`, then the numbers of `p` in each PID namespace from the reader's
  * down to its own, as the NSpid line has them. */
 static void ap_ns_pids(struct procfs_text *t, const char *head, const process_t *p)
@@ -3466,17 +3488,14 @@ static void procfs_status_rest(struct procfs_text *t, const process_t *p)
  * that a read never waits for the process's own mmap or fault. The address
  * space is held for the read, as Linux's proc_pid_status holds it.
  */
-static int procfs_gen_status(struct procfs_text *t, int pid)
+static int procfs_gen_status(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     const struct cred *cred;
+    process_t *leader;
     struct mm *mm;
     int umask;
     uint32_t i;
 
-    if (!p) {
-        return -ENOENT;
-    }
     mm = proc_get_mm(p);
     ap_str(t, "Name:\t");
     for (i = 0; i < sizeof(p->comm) && p->comm[i]; i++) {
@@ -3514,7 +3533,9 @@ static int procfs_gen_status(struct procfs_text *t, int pid)
         ap_ch(t, ' ');
     }
     cred_put(cred);
-    ap_ns_pids(t, "\nNStgid:\t", p->tg->leader ? p->tg->leader : p);
+    leader = leader_ref(p);
+    ap_ns_pids(t, "\nNStgid:\t", leader ? leader : p);
+    proc_ref_put(leader);
     ap_ns_pids(t, "\nNSpid:\t", p);
     ap_str(t, "\nNSpgid:\t");
     ap_u32(t, pid_seen(p->pgid));
@@ -3534,14 +3555,10 @@ static int procfs_gen_status(struct procfs_text *t, int pid)
  * second, fourth and sixth. They are the address space's counters, read
  * without its regions' lock, as Linux's `task_statm` reads them
  * (fs/proc/task_mmu.c). */
-static int procfs_gen_statm(struct procfs_text *t, int pid)
+static int procfs_gen_statm(struct procfs_text *t, process_t *p)
 {
-    process_t *p = procfs_proc(pid);
     struct mm *mm;
 
-    if (!p) {
-        return -ENOENT;
-    }
     mm = proc_get_mm(p);
     if (!mm) {
         ap_str(t, "0 0 0 0 0 0 0\n");
@@ -3597,7 +3614,7 @@ static void ap_limit(struct procfs_text *t, unsigned long v)
  * columns. The nine the kernel keeps (`rlim`) are the process's, and the
  * others unlimited, as getrlimit reports them.
  */
-static int procfs_gen_limits(struct procfs_text *t, int pid)
+static int procfs_gen_limits(struct procfs_text *t, process_t *p)
 {
     static const struct {
         const char *name;
@@ -3619,12 +3636,8 @@ static int procfs_gen_limits(struct procfs_text *t, int pid)
                 {"Max nice priority", RLIM_NICE, 0},
                 {"Max realtime priority", RLIM_RTPRIO, 0},
                 {"Max realtime timeout", -1, "us"}};
-    process_t *p = procfs_proc(pid);
     uint32_t i;
 
-    if (!p) {
-        return -ENOENT;
-    }
     ap_left(t, "Limit", 26);
     ap_left(t, "Soft Limit", 21);
     ap_left(t, "Hard Limit", 21);
@@ -4052,8 +4065,10 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
 
     procfs_text_init(t);
 
-    p = get_process((uint32_t)pid);
-    if (!p || p->state == PROC_UNUSED || fd_peek_hold(p, fd, &copy) != 0) {
+    p = procfs_proc_ref(pid);
+    n = p ? fd_peek_hold(p, fd, &copy) : -ENOENT;
+    proc_ref_put(p);
+    if (n != 0) {
         return -ENOENT;
     }
 
@@ -5822,6 +5837,16 @@ static int mount_view_new(const process_t *p, struct mount_view **out)
     }
     *out = v;
     return 0;
+}
+
+/** `mount_view_new` of the process `pid`, held meanwhile. */
+static int mount_view_of(int pid, struct mount_view **out)
+{
+    process_t *p = procfs_proc_ref(pid);
+    int rc = mount_view_new(p, out);
+
+    proc_ref_put(p);
+    return rc;
 }
 
 /** The path `path`, from the root of the mount table, as a reader whose
@@ -9753,11 +9778,12 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
     if (f->origin_file == SYNTH_PROC_ENVIRON) {
         return procfs_environ_read(e, buf, count);
     }
-    p = procfs_proc(procfs_held_pid(&f->own));
+    p = procfs_proc_ref(procfs_held_pid(&f->own));
     if (!p) {
         return -ESRCH;
     }
     mm = proc_get_mm(p);
+    proc_ref_put(p);
     if (!mm || mm->arg_end <= mm->arg_start) {
         mm_put(mm);
         return procfs_read(e, buf, count);
@@ -10353,18 +10379,20 @@ int procfs_is_mem(const fd_entry_t *e)
  */
 static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
 {
-    process_t *p = get_process((uint32_t)pid);
+    process_t *p = get_process_ref((uint32_t)pid);
     struct procfs_file *f;
     struct mm *mm;
     fd_entry_t *e;
     int acc = flags & 3;
-    int fd;
+    int fd, may;
 
     mm = p ? proc_hold_mm(p) : NULL;
+    may = p && procfs_may_read_mem(p);
+    proc_ref_put(p);
     if (!mm) {
         return -ENOENT;
     }
-    if (acc == 3 || (flags & 0100 /* O_CREAT */) || !procfs_may_read_mem(p)) {
+    if (acc == 3 || (flags & 0100 /* O_CREAT */) || !may) {
         mm_unhold(mm);
         return -EACCES;
     }
@@ -10453,11 +10481,14 @@ static int procfs_gen_audio(struct procfs_text *t)
 /** Give a process node Linux's task_dump_owner ownership (procfs.h). */
 int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
 {
-    process_t *p = procfs_proc(pid);
+    process_t *p;
     uint32_t flags;
     int own;
 
+    rcu_read_lock();
+    p = procfs_proc(pid);
     if (!p) {
+        rcu_read_unlock();
         return -ENOENT;
     }
     *uid = 0;
@@ -10466,11 +10497,10 @@ int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
     own = p->mm && p->mm->dumpable == 1u;
     task_unlock(p, flags);
     if (mode == 0040555u || own) {
-        rcu_read_lock();
         *uid = proc_cred(p)->euid;
         *gid = proc_cred(p)->egid;
-        rcu_read_unlock();
     }
+    rcu_read_unlock();
     return 0;
 }
 
@@ -10597,6 +10627,19 @@ static int procfs_set_owner(const int node[4])
     return 0;
 }
 
+/** Whether there is a process or thread `pid`, with its serial (process.h)
+ * in `*serial`, which is 0 for none. */
+static int procfs_serial(int pid, uint64_t *serial)
+{
+    const process_t *p;
+
+    rcu_read_lock();
+    p = procfs_proc(pid);
+    *serial = p ? p->serial : 0;
+    rcu_read_unlock();
+    return p != NULL;
+}
+
 void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, uint32_t uid,
                         uint32_t gid)
 {
@@ -10610,7 +10653,11 @@ void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, 
     } else if (procfs_resolve_id(vp) < 0 || !procfs_node_of(vp, procfs_resolve_id(vp), node)) {
         return;
     }
-    serial = held && held->kept ? held->serial : procfs_proc(node[2])->serial;
+    if (held && held->kept) {
+        serial = held->serial;
+    } else if (!procfs_serial(node[2], &serial)) {
+        return;
+    }
     for (o = procfs_owned; o; o = o->next) {
         if (o->serial == serial && o->detached == detached && procfs_same_node(o->node, node)) {
             o->uid = uid != (uint32_t)-1 ? uid : o->uid;
@@ -10621,10 +10668,12 @@ void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, 
 
 int procfs_fd_link_mode(int pid, int fd, uint32_t *mode)
 {
-    process_t *p = pid < 0 ? NULL : get_process((uint32_t)pid);
+    process_t *p = procfs_proc_ref(pid);
     fd_entry_t copy;
+    int open = p && fd_peek(p, fd, &copy, 0) == 0;
 
-    if (!p || p->state == PROC_UNUSED || fd_peek(p, fd, &copy, 0) != 0) {
+    proc_ref_put(p);
+    if (!open) {
         return -ENOENT;
     }
     *mode = 0120000u;
@@ -10669,12 +10718,12 @@ uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
  */
 static void procfs_own(struct synth_owner *o, const struct vpath *vp, int id)
 {
-    process_t *p = procfs_proc(id);
+    uint64_t serial;
 
-    if (!p || o->kept || !procfs_node_of(vp, id, o->node)) {
+    if (!procfs_serial(id, &serial) || o->kept || !procfs_node_of(vp, id, o->node)) {
         return;
     }
-    o->serial = p->serial;
+    o->serial = serial;
     if (vp->kind == VNODE_PROC_FD_LINK) {
         o->ino = procfs_fd_link_ino(vp, id);
     } else {
@@ -10902,7 +10951,7 @@ static int procfs_file_pid(const struct procfs_file *f)
 static int32_t procfs_oom_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct procfs_file *f = (struct procfs_file *)e->priv;
-    process_t *p = f ? procfs_proc(procfs_file_pid(f)) : NULL;
+    process_t *p = f ? procfs_proc_ref(procfs_file_pid(f)) : NULL;
     uint32_t off = e->ofd->offset > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)e->ofd->offset;
     struct procfs_text t;
     uint32_t n = 0;
@@ -10912,6 +10961,7 @@ static int32_t procfs_oom_read(fd_entry_t *e, char __user *buf, uint32_t count)
     }
     procfs_text_init(&t);
     ap_int(&t, p->tg->oom_score_adj);
+    proc_ref_put(p);
     ap_ch(&t, '\n');
     if (t.nomem) {
         kfree(t.buf);
@@ -10960,11 +11010,12 @@ static int32_t procfs_oom_write(fd_entry_t *e, const char __user *buf, uint32_t 
     if (v < OOM_SCORE_ADJ_MIN || v > OOM_SCORE_ADJ_MAX) {
         return -EINVAL;
     }
-    p = f ? procfs_proc(procfs_file_pid(f)) : NULL;
+    p = f ? procfs_proc_ref(procfs_file_pid(f)) : NULL;
     if (!p) {
         return -ESRCH;
     }
     rc = mem_oom_adjust(p, v);
+    proc_ref_put(p);
     return rc != 0 ? rc : (int32_t)n;
 }
 
@@ -10981,14 +11032,10 @@ static int idmap_which(int file)
 
 /** /proc/<pid>/uid_map, gid_map or setgroups, `file`: the maps of the
  * process's user namespace as the reader sees them (`ns_map_text`). */
-static int procfs_gen_idmap(struct procfs_text *t, int pid, int file)
+static int procfs_gen_idmap(struct procfs_text *t, process_t *p, int file)
 {
-    process_t *p = procfs_proc(pid);
     char *text;
 
-    if (!p) {
-        return -ENOENT;
-    }
     text = kmalloc(NS_MAP_TEXT_MAX);
     if (!text) {
         t->nomem = 1;
@@ -11011,17 +11058,18 @@ static int32_t procfs_idmap_read(fd_entry_t *e, char __user *buf, uint32_t count
     uint32_t n = 0;
     int idmap = f->origin_file != SYNTH_PROC_COMM && f->origin_file != SYNTH_PROC_SCHED &&
                 f->origin_file != SYNTH_PROC_AUTOGROUP;
-    int pid = idmap ? f->origin_pid : procfs_file_pid(f);
+    process_t *p = procfs_proc_ref(idmap ? f->origin_pid : procfs_file_pid(f));
     int rc;
 
-    if (pid < 0) {
+    if (!p) {
         return -ESRCH;
     }
     procfs_text_init(&t);
-    rc = f->origin_file == SYNTH_PROC_COMM        ? procfs_gen_comm(&t, pid)
-         : f->origin_file == SYNTH_PROC_SCHED     ? procfs_gen_sched(&t, pid)
-         : f->origin_file == SYNTH_PROC_AUTOGROUP ? procfs_gen_autogroup(&t, pid)
-                                                  : procfs_gen_idmap(&t, pid, f->origin_file);
+    rc = f->origin_file == SYNTH_PROC_COMM        ? procfs_gen_comm(&t, p)
+         : f->origin_file == SYNTH_PROC_SCHED     ? procfs_gen_sched(&t, p)
+         : f->origin_file == SYNTH_PROC_AUTOGROUP ? procfs_gen_autogroup(&t, p)
+                                                  : procfs_gen_idmap(&t, p, f->origin_file);
+    proc_ref_put(p);
     if (rc < 0 || t.nomem) {
         kfree(t.buf);
         return t.nomem ? -ENOMEM : -ESRCH;
@@ -11049,29 +11097,31 @@ static int32_t procfs_idmap_read(fd_entry_t *e, char __user *buf, uint32_t count
 static int32_t procfs_idmap_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
     struct procfs_file *f = (struct procfs_file *)e->priv;
-    process_t *p = procfs_proc(f->origin_pid);
-    struct userns *ns;
+    process_t *p = procfs_proc_ref(f->origin_pid);
+    struct ns_common *ns;
     char *text;
     int32_t rc;
 
     if (!p) {
         return -ESRCH;
     }
+    ns = ns_of(p, NS_USER);
+    proc_ref_put(p);
     if (e->ofd->offset != 0 || count >= IDMAP_WRITE_MAX) {
+        ns_put(ns);
         return -EINVAL;
     }
-    ns = proc_userns(p);
-    ns_get(&ns->c); /* the copy may sleep, and the process end */
     text = kmalloc(count + 1u);
     if (!text) {
         rc = -ENOMEM;
     } else if (copy_from_user(text, buf, count) != 0) {
         rc = -EFAULT;
     } else {
-        rc = ns_map_write(ns, idmap_which(f->origin_file), text, count, current_proc);
+        rc = ns_map_write((struct userns *)ns, idmap_which(f->origin_file), text, count,
+                          current_proc);
     }
     kfree(text);
-    ns_put(&ns->c);
+    ns_put(ns);
     return rc;
 }
 
@@ -11092,20 +11142,23 @@ static int32_t procfs_comm_write(fd_entry_t *e, const char __user *buf, uint32_t
     char name[sizeof(((process_t *)0)->comm)];
     uint32_t n = count < sizeof(name) - 1u ? count : (uint32_t)sizeof(name) - 1u;
     process_t *p;
+    int rc = 0;
 
     k_memset(name, 0, sizeof(name));
     if (copy_from_user(name, buf, n) != 0) {
         return -EFAULT;
     }
-    p = procfs_proc(procfs_file_pid(f));
+    p = procfs_proc_ref(procfs_file_pid(f));
     if (!p) {
         return -ESRCH;
     }
     if (p->tg != current_proc->tg) {
-        return -EINVAL;
+        rc = -EINVAL;
+    } else {
+        k_memcpy(p->comm, name, sizeof(name));
     }
-    k_memcpy(p->comm, name, sizeof(name));
-    return (int32_t)count;
+    proc_ref_put(p);
+    return rc != 0 ? rc : (int32_t)count;
 }
 
 static const struct file_ops procfs_comm_ops = {
@@ -11169,11 +11222,12 @@ static int32_t procfs_autogroup_write(fd_entry_t *e, const char __user *buf, uin
     if (v < -0x7FFFFFFFLL - 1 || v > 0x7FFFFFFFLL) {
         return -ERANGE;
     }
-    p = procfs_proc(procfs_file_pid(f));
+    p = procfs_proc_ref(procfs_file_pid(f));
     if (!p) {
         return -ESRCH;
     }
     rc = autogroup_nice(p, (int)v);
+    proc_ref_put(p);
     return rc != 0 ? rc : (int32_t)n;
 }
 
@@ -13331,7 +13385,7 @@ static void procfs_kvm_irqs(struct procfs_text *t, void *vm)
  */
 static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pidns_ino)
 {
-    process_t *p = get_process((uint32_t)pid);
+    process_t *p = procfs_proc_ref(pid);
     fd_entry_t copy;
     const fd_entry_t *e = &copy;
     char pos[24], name[DMA_BUF_NAME_LEN];
@@ -13339,12 +13393,13 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pi
     uint64_t ino;
     int32_t ids[NS_LEVELS];
     int named = 0;
-    int nids, i;
+    int nids, i, open = p && fd_peek_hold(p, fd, &copy) == 0;
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)
     void *vm;
 #endif
 
-    if (!p || p->state == PROC_UNUSED || fd_peek_hold(p, fd, &copy) != 0) {
+    proc_ref_put(p);
+    if (!open) {
         return -ENOENT;
     }
     if (is_dma_buf_file(e)) {
@@ -13411,54 +13466,65 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pi
     return t->nomem ? -1 : t->len;
 }
 
-/**
- * Write into `t` the text of the file of a process that `vp` names, the
- * process or thread `pid` as `procfs_resolve_id` gave it: its `cmdline` for
- * a kind with no generator of its own. Returns the text's length, or a
- * negative error from the generator.
- */
-static int procfs_gen_pid_file(struct procfs_text *t, int pid, const struct vpath *vp)
+/** `procfs_gen_pid_file` of the process or thread `p`, which the caller
+ * holds: its `cmdline` for a kind with no generator of its own. */
+static int proc_file_text(struct procfs_text *t, process_t *p, const struct vpath *vp)
 {
     switch (vp->procfile) {
     case SYNTH_PROC_STAT:
-        return procfs_gen_stat(t, pid, vp->tid == 0);
+        return procfs_gen_stat(t, p, vp->tid == 0);
     case SYNTH_PROC_MAPS:
-        return procfs_gen_maps(t, pid);
+        return procfs_gen_maps(t, p);
     case SYNTH_PROC_SMAPS:
-        return procfs_gen_smaps(t, pid);
+        return procfs_gen_smaps(t, p);
     case SYNTH_PROC_NUMA_MAPS:
-        return procfs_gen_numa_maps(t, pid);
+        return procfs_gen_numa_maps(t, p);
     case SYNTH_PROC_STATUS:
-        return procfs_gen_status(t, pid);
+        return procfs_gen_status(t, p);
     case SYNTH_PROC_STATM:
-        return procfs_gen_statm(t, pid);
+        return procfs_gen_statm(t, p);
     case SYNTH_PROC_AUXV:
-        return procfs_gen_auxv(t, pid);
+        return procfs_gen_auxv(t, p);
     case SYNTH_PROC_COMM:
-        return procfs_gen_comm(t, pid);
+        return procfs_gen_comm(t, p);
     case SYNTH_PROC_LIMITS:
-        return procfs_gen_limits(t, pid);
+        return procfs_gen_limits(t, p);
     case SYNTH_PROC_CHILDREN:
-        return procfs_gen_children(t, pid);
+        return procfs_gen_children(t, p);
     case SYNTH_PROC_SYSCALL:
-        return procfs_gen_syscall(t, pid);
+        return procfs_gen_syscall(t, p);
     case SYNTH_PROC_WCHAN:
-        return procfs_gen_wchan(t, pid);
+        return procfs_gen_wchan(t, p);
     case SYNTH_PROC_SCHEDSTAT:
-        return procfs_gen_schedstat(t, pid);
+        return procfs_gen_schedstat(t, p);
     case SYNTH_PROC_SCHED:
-        return procfs_gen_sched(t, pid);
+        return procfs_gen_sched(t, p);
     case SYNTH_PROC_AUTOGROUP:
-        return procfs_gen_autogroup(t, pid);
+        return procfs_gen_autogroup(t, p);
     default:
         if (synth_proc_def(vp->procfile)) {
-            int rc = synth_proc_def(vp->procfile)->show(t, pid);
+            int rc = synth_proc_def(vp->procfile)->show(t, p);
 
             return rc < 0 ? rc : t->len;
         }
-        return procfs_is_idmap(vp->procfile) ? procfs_gen_idmap(t, pid, vp->procfile)
-                                             : procfs_gen_cmdline(t, pid);
+        return procfs_is_idmap(vp->procfile) ? procfs_gen_idmap(t, p, vp->procfile)
+                                             : procfs_gen_cmdline(t, p);
     }
+}
+
+/**
+ * Write into `t` the text of the file of a process that `vp` names, the
+ * process or thread `pid` as `procfs_resolve_id` gave it, with that one held
+ * meanwhile, as Linux's proc_single_show holds it. Returns the text's length,
+ * -ENOENT once it is gone, or a negative error from the generator.
+ */
+static int procfs_gen_pid_file(struct procfs_text *t, int pid, const struct vpath *vp)
+{
+    process_t *p = procfs_proc_ref(pid);
+    int rc = p ? proc_file_text(t, p, vp) : -ENOENT;
+
+    proc_ref_put(p);
+    return rc;
 }
 
 /** Render /proc/disk into `t`: the record and the disks, within
@@ -13794,19 +13860,21 @@ static int sysfs_read_refused(const struct vpath *vp, int flags)
 static int procfs_open_strings(struct procfs_file *f, const struct vpath *vp, int pid)
 {
     process_t *p;
+    int may;
 
     if (vp->procfile != SYNTH_PROC_ENVIRON) {
         return 0;
     }
-    p = procfs_proc(pid);
+    p = procfs_proc_ref(pid);
     if (!p) {
         return -ENOENT;
     }
-    if (!procfs_may_read_mem(p)) {
-        return -EACCES;
+    may = procfs_may_read_mem(p);
+    if (may) {
+        f->mm = proc_hold_mm(p);
     }
-    f->mm = proc_hold_mm(p);
-    return 0;
+    proc_ref_put(p);
+    return may ? 0 : -EACCES;
 }
 
 /** Note in `f` what the file `vp` of process `pid` is made from, with the
@@ -13862,10 +13930,9 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
     if (procfs_is_strings(vp)) {
         len = procfs_open_strings(f, vp, pid);
     } else {
-        len = procfs_is_mounts(vp)
-                  ? mount_view_new(vp->kind == VNODE_PROC_MOUNTS ? current_proc : procfs_proc(pid),
-                                   &f->view)
-                  : 0;
+        len = !procfs_is_mounts(vp)           ? 0
+              : vp->kind == VNODE_PROC_MOUNTS ? mount_view_new(current_proc, &f->view)
+                                              : mount_view_of(pid, &f->view);
         len = len < 0 ? len : procfs_render(&text, vp, pid, &key, f->view);
         if (len == -EPERM && f->stale) {
             /* The ptrace check is the read's, as Linux's lock_trace. */

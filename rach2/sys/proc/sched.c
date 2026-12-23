@@ -2954,6 +2954,7 @@ void sched_service_point(void)
 {
     uint32_t flags = kirq_save();
 
+    lockdep_rcu_quiet((uintptr_t)(const char *)__builtin_return_address(0));
     rcu_qs();
     watchdog_sched();
     bkl_yield();

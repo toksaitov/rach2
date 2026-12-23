@@ -9,6 +9,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../mm/psi.h"
 #include "../../panic.h"
@@ -511,17 +512,27 @@ static unsigned int move_threads(struct cgroup *from, struct cgroup *to,
     return n;
 }
 
-int cgroup_move(struct cgroup *to, struct process *thread)
+struct process *cgroup_live_thread_ref(const struct process *p)
 {
-    struct cgroup *from, *common;
+    struct process *t;
+
+    rcu_read_lock();
+    t = cgroup_live_thread(p);
+    if (t && !ref_get_live(&t->refs)) {
+        t = NULL;
+    }
+    rcu_read_unlock();
+    return t;
+}
+
+/** `cgroup_move` of the process of its live thread `thread`, which the
+ * caller holds. */
+static int move_process(struct cgroup *to, struct process *thread)
+{
+    struct cgroup *from = cgroup_member(thread), *common;
     unsigned int i, n;
     int rc;
 
-    thread = cgroup_live_thread(thread);
-    if (!thread) {
-        return -ESRCH;
-    }
-    from = cgroup_member(thread);
     if (to == from) {
         return 0;
     }
@@ -548,6 +559,18 @@ int cgroup_move(struct cgroup *to, struct process *thread)
         cgroup_put(from);
     }
     return 0;
+}
+
+int cgroup_move(struct cgroup *to, struct process *thread)
+{
+    int rc = -ESRCH;
+
+    thread = cgroup_live_thread_ref(thread);
+    if (thread) {
+        rc = move_process(to, thread);
+        proc_ref_put(thread);
+    }
+    return rc;
 }
 
 int cgroup_fork_into(struct process *child, struct cgroup *dst)
@@ -694,28 +717,22 @@ static const struct proc_hooks hooks = {
     "cgroup",   group_can_fork, group_cancel_fork, group_fork,         NULL,
     group_exit, group_release,  group_charge_time, group_charge_memory};
 
-/** Write the group's path from the reader's cgroup namespace. */
-static int show_cgroup(struct procfs_text *t, int pid)
+/** Write the group's path from the reader's cgroup namespace: that of the
+ * thread `p`, or for a leader of a live thread of its process. */
+static int show_cgroup(struct procfs_text *t, const struct process *p)
 {
-    struct process *p = get_process((uint32_t)pid);
-    char *path;
+    struct process *thread = NULL;
+    char *path = kmalloc(4096);
     int rc;
 
-    if (!p) {
-        return -ESRCH;
-    }
-    if (p->pid == p->tgid) {
-        struct process *thread = cgroup_live_thread(p);
-
-        if (thread) {
-            p = thread;
-        }
-    }
-    path = kmalloc(4096);
     if (!path) {
         return -ENOMEM;
     }
-    rc = cgroup_path(cgroup_member(p), cgroup_ns_root(current_proc), path, 4096);
+    if (p->pid == p->tgid) {
+        thread = cgroup_live_thread_ref(p);
+    }
+    rc = cgroup_path(cgroup_member(thread ? thread : p), cgroup_ns_root(current_proc), path, 4096);
+    proc_ref_put(thread);
     if (!rc) {
         procfs_put_str(t, "0::");
         procfs_put_str(t, path);

@@ -496,6 +496,12 @@ process_t *proc_named(uint32_t pid)
     return get_process(pid);
 }
 
+/** `proc_named` with a reference, which the model does not count. */
+process_t *proc_named_ref(uint32_t pid)
+{
+    return proc_named(pid);
+}
+
 /** The kernel id `pid` plus 100 as the tracee sees it, plus 200 as any
  * other process does. */
 uint32_t pid_seen_by(const process_t *p, uint32_t pid)

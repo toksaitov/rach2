@@ -124,18 +124,13 @@ static long kcmp_epoll_target(const process_t *t1, const process_t *t2, uintptr_
     return kcmp_ptr(f1, target, KCMP_FILE);
 }
 
-long sys_kcmp(isr_params_t *params)
+/** `sys_kcmp` of the threads `t1` and `t2`, which the caller holds, by the
+ * call's `type` and its two indexes. */
+static long kcmp_tasks(const process_t *t1, const process_t *t2, int type, uintptr_t idx1,
+                       uintptr_t idx2)
 {
-    process_t *t1 = proc_named((uint32_t)(int32_t)SC_ARG(params, 0));
-    process_t *t2 = proc_named((uint32_t)(int32_t)SC_ARG(params, 1));
-    int type = (int)SC_ARG(params, 2);
-    uintptr_t idx1 = (uintptr_t)SC_ARG(params, 3);
-    uintptr_t idx2 = (uintptr_t)SC_ARG(params, 4);
     const struct open_file *f1, *f2;
 
-    if (!t1 || !t2) {
-        return -ESRCH;
-    }
     if (!may_inspect(t1) || !may_inspect(t2)) {
         return -EPERM;
     }
@@ -169,4 +164,19 @@ long sys_kcmp(isr_params_t *params)
     default:
         return -EINVAL;
     }
+}
+
+long sys_kcmp(isr_params_t *params)
+{
+    process_t *t1 = proc_named_ref((uint32_t)(int32_t)SC_ARG(params, 0));
+    process_t *t2 = proc_named_ref((uint32_t)(int32_t)SC_ARG(params, 1));
+    long rc = -ESRCH;
+
+    if (t1 && t2) {
+        rc = kcmp_tasks(t1, t2, (int)SC_ARG(params, 2), (uintptr_t)SC_ARG(params, 3),
+                        (uintptr_t)SC_ARG(params, 4));
+    }
+    proc_ref_put(t1);
+    proc_ref_put(t2);
+    return rc;
 }

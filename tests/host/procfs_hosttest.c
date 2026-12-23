@@ -519,9 +519,9 @@ extern void free(void *ptr);
 /* The dispositions of the model's threads, none set. */
 static struct k_sigaction actions[KSIG_MAX + 1];
 static struct cred process_cred, stranger_cred;
-static process_t process = {.sigacts = actions, .cred = &process_cred},
-                 thread = {.sigacts = actions, .cred = &process_cred},
-                 stranger = {.sigacts = actions, .cred = &stranger_cred};
+static process_t process = {.sigacts = actions, .cred = &process_cred, .refs = 1},
+                 thread = {.sigacts = actions, .cred = &process_cred, .refs = 1},
+                 stranger = {.sigacts = actions, .cred = &stranger_cred, .refs = 1};
 process_t *proc_list = &process;
 
 /** Give `process` sets of its own: words `w0` and `w1`, permitted and
@@ -616,6 +616,44 @@ process_t *get_process(uint32_t pid)
         return reading;
     }
     return pid == 7 ? &process : NULL;
+}
+
+/** No row reads the children, an autogroup or a map of ids. */
+process_t *proc_children(uint32_t tgid)
+{
+    (void)tgid;
+    return NULL;
+}
+
+/** No row reads the children, an autogroup or a map of ids. */
+int autogroup_show(const process_t *p, unsigned long *id, int *nice)
+{
+    (void)p;
+    (void)id;
+    (void)nice;
+    return 0;
+}
+
+/** No row reads the children, an autogroup or a map of ids. */
+int ns_map_text(const struct userns *ns, int which, const process_t *reader, char *buf, int cap)
+{
+    (void)ns;
+    (void)which;
+    (void)reader;
+    (void)buf;
+    (void)cap;
+    return 0;
+}
+
+/** `get_process` with a reference to the record. */
+process_t *get_process_ref(uint32_t pid)
+{
+    process_t *p = get_process(pid);
+
+    if (p) {
+        proc_ref_get(p);
+    }
+    return p;
 }
 
 /** The model's threads have no signal pending or blocked. */
@@ -850,7 +888,7 @@ int paging_access(struct mm *mm, uintptr_t addr, void *buf, uint32_t len, int fl
     if (reading) {
         struct mm *own = reading->mm;
 
-        free(reading);
+        proc_ref_put(reading);
         reading = NULL;
         mm_put(own);
         reaps++;
@@ -1799,6 +1837,20 @@ static void netdev_rows(void)
     iface = 0;
 }
 
+/** The text of the file `file` (SYNTH_PROC_) of the process `pid` into `t`,
+ * that of the thread alone with `thread`, as a read of it is made. */
+static int pid_text(struct procfs_text *t, int pid, int file, int thread)
+{
+    struct vpath vp;
+
+    k_memset(&vp, 0, sizeof(vp));
+    vp.kind = VNODE_PROC_FILE;
+    vp.procfile = file;
+    vp.pid = pid;
+    vp.tid = thread ? pid : 0;
+    return procfs_gen_pid_file(t, pid, &vp);
+}
+
 /** A process's stat has the time and page faults of all its threads, and a
  * thread's under the process's task directory has its own, the times in
  * USER_HZ's clock_t; both have the process's reaped children's faults. */
@@ -1815,15 +1867,15 @@ static void thread_times(void)
     thread.utime = 30u * (TICK_HZ / USER_HZ);
     thread.stime = 40u * (TICK_HZ / USER_HZ);
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 7, 1) > 0 && stat_times(text.buf, 35, 46),
+    check(pid_text(&text, 7, SYNTH_PROC_STAT, 0) > 0 && stat_times(text.buf, 35, 46),
           "a process's stat has every thread's time");
     kfree(text.buf);
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 9, 0) > 0 && stat_times(text.buf, 30, 40),
+    check(pid_text(&text, 9, SYNTH_PROC_STAT, 1) > 0 && stat_times(text.buf, 30, 40),
           "a thread's stat has its own time");
     kfree(text.buf);
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 7, 0) > 0 && stat_times(text.buf, 5, 6),
+    check(pid_text(&text, 7, SYNTH_PROC_STAT, 1) > 0 && stat_times(text.buf, 5, 6),
           "the leader's stat under task has the leader's own time");
     kfree(text.buf);
     process.min_flt = 7;
@@ -1833,18 +1885,18 @@ static void thread_times(void)
     group.cmin_flt = 500;
     group.cmaj_flt = 4;
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 7, 1) > 0 && stat_faults(text.buf, 77, 500, 3, 4),
+    check(pid_text(&text, 7, SYNTH_PROC_STAT, 0) > 0 && stat_faults(text.buf, 77, 500, 3, 4),
           "a process's stat has every thread's faults and its children's");
     kfree(text.buf);
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 9, 0) > 0 && stat_faults(text.buf, 70, 500, 2, 4),
+    check(pid_text(&text, 9, SYNTH_PROC_STAT, 1) > 0 && stat_faults(text.buf, 70, 500, 2, 4),
           "a thread's stat has its own faults and the process's children's");
     kfree(text.buf);
     thread.cpu = 3;
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 9, 0) > 0 && stat_field(text.buf, 39, &field) && field == 3 &&
-              stat_field(text.buf, 38, &field) && field == -1 && stat_field(text.buf, 52, &field) &&
-              !stat_field(text.buf, 53, &field),
+    check(pid_text(&text, 9, SYNTH_PROC_STAT, 1) > 0 && stat_field(text.buf, 39, &field) &&
+              field == 3 && stat_field(text.buf, 38, &field) && field == -1 &&
+              stat_field(text.buf, 52, &field) && !stat_field(text.buf, 53, &field),
           "a thread's stat has 52 fields, its processor the 39th and -1 its exit signal");
     kfree(text.buf);
     thread.cpu = 0;
@@ -1861,7 +1913,8 @@ static int pid_file_reads(int pid, int wchan, const char *want)
     int len, ok;
 
     procfs_text_init(&text);
-    len = wchan ? procfs_gen_wchan(&text, pid) : procfs_gen_syscall(&text, pid);
+    len = wchan ? pid_text(&text, pid, SYNTH_PROC_WCHAN, 0)
+                : pid_text(&text, pid, SYNTH_PROC_SYSCALL, 0);
     ok = len == (int)__builtin_strlen(want) && text.buf &&
          __builtin_memcmp(text.buf, want, (unsigned long)len) == 0;
     if (!ok) {
@@ -1904,7 +1957,7 @@ static int sched_reads(int pid)
     int len, ok;
 
     procfs_text_init(&text);
-    len = procfs_gen_sched(&text, pid);
+    len = pid_text(&text, pid, SYNTH_PROC_SCHED, 0);
     ok = len == sched_want_len && text.buf &&
          __builtin_memcmp(text.buf, sched_want, (unsigned long)len) == 0;
     if (!ok) {
@@ -2025,7 +2078,7 @@ static void sched_rows(void)
           "a write of sched clears the schedstats alone");
     check(procfs_sched_clear(5) == -ESRCH, "and of a process that is not there is ESRCH");
     procfs_text_init(&text);
-    check(procfs_gen_sched(&text, 5) == -ENOENT, "which has no sched to read");
+    check(pid_text(&text, 5, SYNTH_PROC_SCHED, 0) == -ENOENT, "which has no sched to read");
     kfree(text.buf);
     check(sched_lock_depth == 0, "and each reading gives the run queues' lock back");
     fair_schedstats = 0;
@@ -2041,7 +2094,7 @@ static int schedstat_reads(int pid, const char *want)
     int len, ok;
 
     procfs_text_init(&text);
-    len = procfs_gen_schedstat(&text, pid);
+    len = pid_text(&text, pid, SYNTH_PROC_SCHEDSTAT, 0);
     ok = len == (int)__builtin_strlen(want) && text.buf &&
          __builtin_memcmp(text.buf, want, (unsigned long)len) == 0;
     if (!ok) {
@@ -2070,7 +2123,8 @@ static void schedstat_rows(void)
           "a thread's schedstat is its run time, its run_delay and its pcount");
     check(schedstat_reads(7, "0 1000 1\n"), "and the leader's is its own");
     procfs_text_init(&text);
-    check(procfs_gen_schedstat(&text, 5) == -ENOENT, "a process that is not there has none");
+    check(pid_text(&text, 5, SYNTH_PROC_SCHEDSTAT, 0) == -ENOENT,
+          "a process that is not there has none");
     kfree(text.buf);
     check(sched_lock_depth == 0, "and each reading gives the run queues' lock back");
     thread.se.sum_exec_runtime = 0;
@@ -2162,7 +2216,7 @@ static void syscall_wchan_rows(void)
         struct procfs_text text;
 
         procfs_text_init(&text);
-        check(procfs_gen_syscall(&text, 11) == -EPERM,
+        check(pid_text(&text, 11, SYNTH_PROC_SYSCALL, 0) == -EPERM,
               "another user's process refuses its syscall file's text with EPERM");
         kfree(text.buf);
     }
@@ -2986,7 +3040,7 @@ static void maps_names_row(void)
     named_entry.ofd = &named_ofd;
     process.mm = &space;
     procfs_text_init(&t);
-    check(procfs_gen_maps(&t, 7) > 0 && !t.nomem, "maps with a mapped file is read");
+    check(pid_text(&t, 7, SYNTH_PROC_MAPS, 0) > 0 && !t.nomem, "maps with a mapped file is read");
     check(text_has(t.buf, t.len, "40000000-40001000 r--p 00000000 00:00 0") &&
               text_has(t.buf, t.len, " /srv/named\n40001000"),
           "a mapped file is named by its link's target at the reading");
@@ -3002,7 +3056,7 @@ static void maps_names_row(void)
     program.name[0] = '\0';
     program_path = NULL;
     procfs_text_init(&t);
-    check(procfs_gen_maps(&t, 7) > 0 && !t.nomem &&
+    check(pid_text(&t, 7, SYNTH_PROC_MAPS, 0) > 0 && !t.nomem &&
               text_has(t.buf, t.len, " /tmp/a (deleted)\n40000000"),
           "a program whose name is gone is named by its exec's path, deleted");
     check(space.users == 1 && space.holds == 1 && file_holds == 0 && mount_locks == 0,
@@ -3240,6 +3294,7 @@ static void reaped_during_read(void)
     mm->arg_start = 0x1000u;
     mm->arg_end = 0x1000u + 300u;
     reading->pid = reading->tgid = 13;
+    reading->refs = 1;
     reading->state = PROC_READY;
     reading->tg = &reading_group;
     reading->cred = &process_cred;
@@ -3247,7 +3302,7 @@ static void reaped_during_read(void)
     reading_group.leader = reading;
     reading_group.live = 1;
     procfs_text_init(&text);
-    check(procfs_gen_cmdline(&text, 13) == 300 && reaps == 1 && !reading,
+    check(pid_text(&text, 13, SYNTH_PROC_CMDLINE, 0) == 300 && reaps == 1 && !reading,
           "a read of the arguments of a process reaped while it sleeps reads them all");
     check(text.len == 300 && text.buf[0] == 'a' && text.buf[299] == 'a',
           "and every byte comes from the address space");
@@ -3321,7 +3376,7 @@ void proc_ref_get(process_t *p)
  * dispositions, which are from the heap. */
 void proc_ref_put(process_t *p)
 {
-    if (--p->refs == 0) {
+    if (p && --p->refs == 0) {
         free(p->sigacts);
         free(p);
     }
@@ -3455,38 +3510,15 @@ static int make_reaped(void)
     return 1;
 }
 
-/** Read process 13's file with the generator `gen` while another thread
- * holds its regions' lock to write and sends the reader SIGKILL as it
- * waits: the generator's `want`, -EINTR or the length of what it read
- * before the wait, after one wait SIGKILL ended, and the read keeps no
- * user's count of the address space, no file and no reference to the
- * record. */
-static void killed_read(int (*gen)(struct procfs_text *t, int pid), int want, const char *what)
-{
-    struct procfs_text text;
-    int len;
-
-    kills_sent = 0;
-    procfs_text_init(&text);
-    len = gen(&text, 13);
-    kfree(text.buf);
-    current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
-    check(len == want && kills_sent >= 1 && reading->mm->users == 1 && reading->refs == 1 &&
-              file_holds == 0 && host_stuck == 0,
-          what);
-}
-
 /** Read process 13's environ, as a description opened on it reads it, for
  * `killed_read`: the bytes read. */
-static int environ_read(struct procfs_text *t, int pid)
+static int environ_read(void)
 {
     struct procfs_file file;
     struct open_file ofd;
     fd_entry_t e;
     char out[64];
 
-    (void)t;
-    (void)pid;
     k_memset(&file, 0, sizeof(file));
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&e, 0, sizeof(e));
@@ -3495,6 +3527,27 @@ static int environ_read(struct procfs_text *t, int pid)
     e.priv = &file;
     e.ofd = &ofd;
     return procfs_environ_read(&e, (char __user *)out, sizeof(out));
+}
+
+/** Read process 13's file with the generator `gen` while another thread
+ * holds its regions' lock to write and sends the reader SIGKILL as it
+ * waits: the generator's `want`, -EINTR or the length of what it read
+ * before the wait, after one wait SIGKILL ended, and the read keeps no
+ * user's count of the address space, no file and no reference to the
+ * record. */
+static void killed_read(int file, int want, const char *what)
+{
+    struct procfs_text text;
+    int len;
+
+    kills_sent = 0;
+    procfs_text_init(&text);
+    len = file == SYNTH_PROC_ENVIRON ? environ_read() : pid_text(&text, 13, file, 0);
+    kfree(text.buf);
+    current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
+    check(len == want && kills_sent >= 1 && reading->mm->users == 1 && reading->refs == 1 &&
+              file_holds == 0 && host_stuck == 0,
+          what);
 }
 
 /**
@@ -3530,7 +3583,7 @@ static void reads_while_write_held(void)
     host_read_begin = get_at_walk;
     host_read_end = put_at_walk;
     procfs_text_init(&text);
-    len = procfs_gen_stat(&text, 13, 1);
+    len = pid_text(&text, 13, SYNTH_PROC_STAT, 0);
     check(len > 0 && host_stuck == 0,
           "a stat read of a process whose regions' lock is held to write does not wait");
     check(len > 0 && stat_field(text.buf, 26, &code) && code == 0x8048000 &&
@@ -3544,12 +3597,12 @@ static void reads_while_write_held(void)
           "and its record's dispositions and processor");
     kfree(text.buf);
     procfs_text_init(&text);
-    len = procfs_gen_statm(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_STATM, 0);
     check(len == 14 && host_stuck == 0 && text_has(text.buf, len, "0 6 0 0 0 0 0\n"),
           "a statm read of it does not wait");
     kfree(text.buf);
     procfs_text_init(&text);
-    len = procfs_gen_status(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_STATUS, 0);
     check(len > 0 && host_stuck == 0 && __builtin_strstr(text.buf, "\nThreads:\t") != NULL,
           "a status read of it does not wait");
     check(len > 0 && __builtin_strstr(text.buf, "\nVmRSS:\t      24 kB\n") != NULL &&
@@ -3558,12 +3611,12 @@ static void reads_while_write_held(void)
               __builtin_strstr(text.buf, "\nRssShmem:\t       4 kB\n") != NULL,
           "and gives its resident pages by kind from the address space's counts");
     kfree(text.buf);
-    killed_read(procfs_gen_maps, -EINTR, "a maps read of it that SIGKILL ends returns EINTR");
-    killed_read(procfs_gen_smaps, -EINTR, "a smaps read of it that SIGKILL ends returns EINTR");
-    killed_read(procfs_gen_numa_maps, -EINTR,
+    killed_read(SYNTH_PROC_MAPS, -EINTR, "a maps read of it that SIGKILL ends returns EINTR");
+    killed_read(SYNTH_PROC_SMAPS, -EINTR, "a smaps read of it that SIGKILL ends returns EINTR");
+    killed_read(SYNTH_PROC_NUMA_MAPS, -EINTR,
                 "a numa_maps read of it that SIGKILL ends returns EINTR");
-    killed_read(procfs_gen_cmdline, 0, "a cmdline read of it that SIGKILL ends is empty");
-    killed_read(environ_read, 0, "an environ read of it that SIGKILL ends is empty");
+    killed_read(SYNTH_PROC_CMDLINE, 0, "a cmdline read of it that SIGKILL ends is empty");
+    killed_read(SYNTH_PROC_ENVIRON, 0, "an environ read of it that SIGKILL ends is empty");
     host_held_wait = NULL;
     host_killed = NULL;
     host_read_begin = NULL;
@@ -3598,7 +3651,7 @@ static void maps_reaped_during_names(void)
     host_read_begin = get_at_walk;
     host_read_end = put_at_walk;
     procfs_text_init(&text);
-    len = procfs_gen_maps(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_MAPS, 0);
     host_read_begin = NULL;
     host_read_end = NULL;
     ofd_ref_hook = NULL;
@@ -3635,7 +3688,7 @@ static void numa_maps_policy_after_wait(void)
     host_read_begin = get_at_walk;
     host_read_end = put_at_walk;
     procfs_text_init(&text);
-    len = procfs_gen_numa_maps(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_NUMA_MAPS, 0);
     host_read_begin = NULL;
     host_read_end = NULL;
     check(len > 0 && reaps == before && reading, "a numa_maps read of a live process is read");
@@ -3646,7 +3699,7 @@ static void numa_maps_policy_after_wait(void)
     host_read_begin = end_at_walk;
     host_read_end = put_at_walk;
     procfs_text_init(&text);
-    len = procfs_gen_numa_maps(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_NUMA_MAPS, 0);
     host_read_begin = NULL;
     host_read_end = NULL;
     end_walk = 0;
@@ -5957,7 +6010,7 @@ int main(int argc, char **argv)
     procfs_text_init(&text);
     thp_rows();
     refuse = 1;
-    len = procfs_gen_stat(&text, 7, 1);
+    len = pid_text(&text, 7, SYNTH_PROC_STAT, 0);
     check(len == 0 && text.nomem && !text.buf && allocations > 0,
           "stat allocation failure retains empty text for ENOMEM");
     refuse = 0;
@@ -5965,13 +6018,13 @@ int main(int argc, char **argv)
     text.cap = 2;
     text.nomem = 0;
     refuse = 1;
-    len = procfs_gen_stat(&text, 7, 1);
+    len = pid_text(&text, 7, SYNTH_PROC_STAT, 0);
     check(len == 1 && text.nomem && text.buf[0] == '7',
           "stat growth failure retains partial text for disposal");
     kfree(text.buf);
     procfs_text_init(&text);
     refuse = 0;
-    len = procfs_gen_stat(&text, 7, 1);
+    len = pid_text(&text, 7, SYNTH_PROC_STAT, 0);
     check(len > 0 && !text.nomem && text.buf[len] == '\0' && text.buf[len - 1] == '\n',
           "stat success terminates the complete snapshot");
     check(__builtin_memcmp(text.buf, "7 (test) R ", 11) == 0, "stat fields retain their order");
