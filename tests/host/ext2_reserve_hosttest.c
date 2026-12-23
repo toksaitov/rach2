@@ -618,7 +618,7 @@ int vfs_mount_gone(const struct vfs_mount *m)
 }
 
 /** Do nothing: no row records a file's own write-back error. */
-void vfs_ino_err_forget(struct vfs_mount *mnt, uint64_t ino)
+void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
 {
     (void)mnt;
     (void)ino;

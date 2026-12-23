@@ -5272,7 +5272,7 @@ void vfs_wb_err_set(struct vfs_mount *mnt, int rc)
  * file's mapping (`wb_err`, include/linux/fs.h), on its base mount's list
  * (`ino_errs`): made at the first failed write-back of the file's mapped
  * pages (`vfs_ino_err_set`), and freed only with its inode number, at the
- * free of the unlinked inode (`vfs_ino_err_forget`) or with the mount
+ * free of the unlinked inode (`vfs_ino_forget`) or with the mount
  * (`ino_errs_free`), so that a description opened at any time before then
  * samples it. Under `wb_err_lock`. */
 struct vfs_ino_err {
@@ -5347,7 +5347,7 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     return rc;
 }
 
-void vfs_ino_err_forget(struct vfs_mount *mnt, uint64_t ino)
+void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
 {
     struct vfs_mount *base = mount_base(mnt);
     struct vfs_ino_err **pp, *gone = NULL;
@@ -5362,6 +5362,9 @@ void vfs_ino_err_forget(struct vfs_mount *mnt, uint64_t ino)
     }
     spin_unlock_irqrestore(&wb_err_lock, flags);
     kfree(gone);
+    if (inotify_mount_watched(base)) {
+        inotify_gone(base, ino);
+    }
 }
 
 /** Free the files' error sequences of `m` at the release of its record,

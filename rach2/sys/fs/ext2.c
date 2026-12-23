@@ -1848,7 +1848,7 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
                  freed ? "freed" : "stored");
         }
     } else if (n->unlinked) {
-        vfs_ino_err_forget(em->mnt, n->ino);
+        vfs_ino_forget(em->mnt, n->ino);
     }
     node_drop(em, n);
     em_leave(em);
@@ -4192,9 +4192,10 @@ static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
 
 /**
  * Free inode `n`, which has no name and no holder: its write-back error
- * sequence first (`vfs_ino_err_forget`), since nothing can open the file
- * again and the number its freed bit gives up may name the next file made,
- * whose sequence starts empty, as Linux's new inode's does (fs/inode.c:209);
+ * sequence and the watches left on it first (`vfs_ino_forget`), since nothing
+ * can open the file again and the number its freed bit gives up may name the
+ * next file made, whose sequence starts empty, as Linux's new inode's does
+ * (fs/inode.c:209), and which nobody watches;
  * then the blocks of a regular file, a directory or a long symbolic link
  * from the end (`ext2_punch`), then the inode written zeroed with its
  * deletion time, through on a strict mount and `first` on one that writes
@@ -4218,7 +4219,7 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n)
     int was_dir = (n->mode & S_IFMT_) == S_IFDIR_;
     int rc;
 
-    vfs_ino_err_forget(em->mnt, n->ino);
+    vfs_ino_forget(em->mnt, n->ino);
     if (n->fenced) {
         return -EIO;
     }

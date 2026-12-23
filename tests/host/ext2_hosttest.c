@@ -393,7 +393,7 @@ static int ino_err_pending(uint64_t ino)
 }
 
 /** Forget the error sequence of the file `ino`, as vfs.c does. */
-void vfs_ino_err_forget(struct vfs_mount *mnt, uint64_t ino)
+void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
 {
     int i;
 

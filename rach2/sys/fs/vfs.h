@@ -2165,11 +2165,17 @@ uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino);
 int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen);
 
 /**
- * Free the error sequence of the file `ino` of `mnt`, when it has one, as
- * its inode number is freed and may name another file: at the free of an
- * unlinked inode, once no description of it is left.
+ * Forget what is kept of the file `ino` of `mnt` by its inode number alone,
+ * as the number is freed and may name another file: at the free of an
+ * unlinked inode, once nothing holds it. Its error sequence goes, when it has
+ * one, and each inotify watch that is still on it, with IN_DELETE_SELF and
+ * IN_IGNORED, as Linux ends them at an unlinked file's last put
+ * (`dentry_unlink_inode`, fs/dcache.c:460-480 of 6.18). The removal of its last
+ * name ended those it found; one added since, through a descriptor that is
+ * open on the file or by a call beside the removal, held the file as it was
+ * added, so it is found here.
  */
-void vfs_ino_err_forget(struct vfs_mount *mnt, uint64_t ino);
+void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino);
 
 /**
  * The cursors a new description of a file of `mnt` starts with: `*file`
