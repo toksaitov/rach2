@@ -70,6 +70,34 @@ static int mk_signalfd(void) { sigset_t s; sigemptyset(&s); sigaddset(&s, SIGUSR
 static int mk_inotify(void) { return inotify_init1(IN_NONBLOCK); }
 static int mk_pidfd(void) { return syscall(SYS_pidfd_open, getpid(), 0); }
 static int mk_memfd(void) { return memfd_create("m", 0); }
+/** A dma-buf of a memfd's page, by /dev/udmabuf (linux/udmabuf.h). */
+static int mk_dmabuf(void)
+{
+    struct {
+        uint32_t memfd, flags;
+        uint64_t offset, size;
+    } u = {memfd_create("b", MFD_ALLOW_SEALING), 0, 0, 4096};
+    int fd, dev = open("/dev/udmabuf", O_RDWR);
+
+    ftruncate(u.memfd, 4096);
+    fcntl(u.memfd, F_ADD_SEALS, F_SEAL_SHRINK);
+    fd = ioctl(dev, _IOW('u', 0x42, u), &u);
+    close(dev);
+    close(u.memfd);
+    return fd;
+}
+/** A sync file of what a reader of a dma-buf waits for (linux/dma-buf.h). */
+static int mk_syncfile(void)
+{
+    static int buf = -1;
+    struct {
+        uint32_t flags;
+        int32_t fd;
+    } x = {1, -1};
+
+    buf = buf < 0 ? mk_dmabuf() : buf;
+    return ioctl(buf, _IOWR('b', 2, x), &x) ? -1 : x.fd;
+}
 static int mk_timerfd(void) { return timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK); }
 static int mk_eventfd(void) { return eventfd(0, EFD_NONBLOCK); }
 static int mk_epoll(void) { return epoll_create1(0); }
@@ -102,6 +130,7 @@ static struct {
 } kinds[] = {
     {"signalfd", mk_signalfd, SYS_signalfd4, 0}, {"inotify", mk_inotify, SYS_inotify_init1, 0},
     {"pidfd", mk_pidfd, SYS_pidfd_open, 1},      {"memfd", mk_memfd, SYS_memfd_create, 1},
+    {"dma-buf", mk_dmabuf, SYS_ioctl, 0},        {"sync file", mk_syncfile, SYS_ioctl, 0},
     {"timerfd", mk_timerfd, SYS_timerfd_create, 0}, {"eventfd", mk_eventfd, SYS_eventfd2, 1},
     {"epoll", mk_epoll, SYS_epoll_create1, 0},   {"pipe", mk_pipe, SYS_pipe2, 0},
     {"unix", mk_unix, SYS_socketpair, 1},        {"tcp", mk_tcp, SYS_socket, 1},

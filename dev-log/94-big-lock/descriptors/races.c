@@ -1,4 +1,4 @@
-/* races: a signalfd, an inotify instance and a pidfd without the big lock.
+/* races: a signalfd, an inotify instance, a pidfd and a dma-buf without the big lock.
  * Each case is one race, forced by the holds of a test kernel, and says "ok" or
  * what went wrong. As process 1; the lines go to the console. */
 #define _GNU_SOURCE
@@ -14,6 +14,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/signalfd.h>
@@ -309,6 +311,215 @@ static void pid_wait(void)
     close(go);
 }
 
+/* The ioctls of a software timeline (Linux's drivers/dma-buf/sw_sync.c), of a
+ * dma-buf (linux/dma-buf.h) and of /dev/udmabuf (linux/udmabuf.h). */
+struct point {
+    uint32_t value;
+    char name[32];
+    int32_t fence;
+};
+struct wait_for {
+    uint32_t flags;
+    int32_t fence;
+};
+struct pages {
+    uint32_t memfd, flags;
+    uint64_t offset, size;
+};
+#define TIMELINE_POINT _IOWR('W', 0, struct point)
+#define TIMELINE_STEP  _IOW('W', 1, uint32_t)
+#define BUF_WAIT_FOR   _IOW('b', 3, struct wait_for)
+#define PAGES_TO_BUF   _IOW('u', 0x42, struct pages)
+
+static int timeline;
+static uint32_t steps;
+
+/** A sync file that the timeline's next step signals. */
+static int fence(void)
+{
+    struct point p = {steps + 1, "", -1};
+
+    ioctl(timeline, TIMELINE_POINT, &p);
+    return p.fence;
+}
+
+/** Make the readers of the buffer `fd` wait for the sync file `f`. */
+static void wait_for(int fd, int f)
+{
+    struct wait_for w = {2, f};
+
+    ioctl(fd, BUF_WAIT_FOR, &w);
+}
+
+/** A dma-buf of one page whose readers wait for the sync file `f`. */
+static int buffer(int f)
+{
+    struct pages p = {memfd_create("b", MFD_ALLOW_SEALING), 0, 0, 4096};
+    int fd, dev = open("/dev/udmabuf", O_RDWR);
+
+    ftruncate(p.memfd, 4096);
+    fcntl(p.memfd, F_ADD_SEALS, F_SEAL_SHRINK);
+    fd = ioctl(dev, PAGES_TO_BUF, &p);
+    close(dev);
+    close(p.memfd);
+    wait_for(fd, f);
+    return fd;
+}
+
+/** One look at `fd`, which says whether it is ready. */
+static int look(int fd)
+{
+    struct pollfd p = {fd, POLLIN, 0};
+
+    return poll(&p, 1, 0);
+}
+
+static void spin(int us)
+{
+    struct timespec a, b;
+
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    do {
+        clock_gettime(CLOCK_MONOTONIC, &b);
+    } while ((b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000 < us);
+}
+
+static volatile int go_now;
+
+/** Step the timeline `*arg` microseconds after `go_now` is set. */
+static void *step_after(void *arg)
+{
+    uint32_t one = 1;
+
+    while (!go_now) {
+    }
+    spin(*(int *)arg);
+    ioctl(timeline, TIMELINE_STEP, &one);
+    return NULL;
+}
+
+/** Start a step that comes `us` microseconds after this returns. */
+static void step_start(pthread_t *t, int *us)
+{
+    go_now = 0;
+    pthread_create(t, NULL, step_after, us);
+    usleep(20000);
+    go_now = 1;
+}
+
+static void step_end(pthread_t t)
+{
+    pthread_join(t, NULL);
+    steps++;
+}
+
+static void step(void)
+{
+    pthread_t t;
+    int us = 0;
+
+    step_start(&t, &us);
+    step_end(t);
+}
+
+/** One poll sleeps on a buffer, and the fence signals while another looks. */
+static void buf_wake(void)
+{
+    static struct call c;
+    pthread_t t;
+    int us = 1000, f = fence(), fd = buffer(f);
+
+    call_start(&c, fd, 1);
+    step_start(&t, &us);
+    look(fd);
+    step_end(t);
+    said("dma-buf: the fence signals beside a second poll",
+         call_ends(&c, 500) ? NULL : "FAULT: the first poll is still asleep");
+    close(fd);
+    close(f);
+}
+
+/** Two buffers wait for one fence, and its signal is at the second one's
+ * callback when another poll looks at the first, on which one sleeps. */
+static void buf_turn(void)
+{
+    static struct call c;
+    pthread_t t;
+    int us = 0, f = fence(), fd = buffer(f), second = buffer(f), ready;
+
+    call_start(&c, fd, 1);
+    look(second);
+    step_start(&t, &us);
+    spin(1000);
+    ready = look(fd);
+    step_end(t);
+    said("dma-buf: a poll between a signal and its wake",
+         !ready                ? "FAULT: a signalled buffer is not ready"
+         : !call_ends(&c, 500) ? "FAULT: the first poll is still asleep"
+                               : NULL);
+    close(fd);
+    close(second);
+    close(f);
+}
+
+static void *look_both(void *arg)
+{
+    pthread_barrier_wait(&both);
+    look(*(int *)arg);
+    return NULL;
+}
+
+/** Two polls at once let go of a fence that has signalled, which its sync
+ * file holds too; the kernel says if one hold was given back twice. */
+static void buf_twice(void)
+{
+    pthread_t t;
+    int f = fence(), fd = buffer(f), next;
+
+    look(fd);
+    step();
+    next = fence();
+    wait_for(fd, next);
+    pthread_barrier_init(&both, NULL, 2);
+    pthread_create(&t, NULL, look_both, &fd);
+    look_both(&fd);
+    pthread_join(t, NULL);
+    close(f);
+    said("dma-buf: two polls let go of one fence", look(fd) ? "FAULT: ready before its fence" : NULL);
+    step();
+    close(fd);
+    close(next);
+}
+
+/** The number is closed under a poll that sleeps, then the fence signals. */
+static void buf_close(int sync)
+{
+    static struct call c;
+    int f = fence(), fd = sync ? dup(f) : buffer(f);
+
+    call_start(&c, fd, 1);
+    close(fd);
+    step();
+    said(sync ? "sync file: a close beside a poll" : "dma-buf: a close beside a poll",
+         !call_ends(&c, 500) ? "FAULT: still asleep" : poll_fault(&c));
+    close(f);
+}
+
+/** The last holder closes a buffer while its fence's signal wakes it. */
+static void buf_gone(void)
+{
+    pthread_t t;
+    int us = 0, f = fence(), fd = buffer(f);
+
+    look(fd);
+    step_start(&t, &us);
+    spin(1000);
+    close(fd);
+    step_end(t);
+    said("dma-buf: the last close beside the signal", NULL);
+    close(f);
+}
+
 static volatile sig_atomic_t handled;
 
 static void on_signal(int signo)
@@ -368,17 +579,23 @@ static void set_all(void)
 {
     static const char *const names[] = {"signalfd: an event through a set",
                                         "inotify: an event through a set",
-                                        "pidfd: an event through a set"};
+                                        "pidfd: an event through a set",
+                                        "dma-buf: an event through a set",
+                                        "sync file: an event through a set"};
     int i;
 
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 5; i++) {
         struct epoll_event ev = {EPOLLIN, {0}};
         int go = eventfd(0, 0), a[2] = {epoll_create1(0), 0}, fd;
         pid_t pid = i == 2 ? child(go) : 0;
         uint64_t one = 1;
         pthread_t t;
 
-        fd = i == 0 ? sigs(SIGUSR1, -1, 0) : i == 1 ? inotify_init1(0) : syscall(SYS_pidfd_open, pid, 0);
+        fd = i == 0   ? sigs(SIGUSR1, -1, 0)
+             : i == 1 ? inotify_init1(0)
+             : i == 2 ? syscall(SYS_pidfd_open, pid, 0)
+             : i == 3 ? buffer(fence())
+                      : fence();
         if (i == 1) {
             inotify_add_watch(fd, "/tmp/w", IN_CREATE);
         }
@@ -389,8 +606,10 @@ static void set_all(void)
             kill(getpid(), SIGUSR1);
         } else if (i == 1) {
             touch("/tmp/w/4");
-        } else {
+        } else if (i == 2) {
             (void)!write(go, &one, sizeof(one));
+        } else {
+            step();
         }
         pthread_join(t, NULL);
         said(names[i], a[1] == 1 ? NULL : "FAULT: still asleep");
@@ -428,7 +647,10 @@ int main(void)
     mkdir("/proc", 0755);
     mount("proc", "/proc", "proc", 0, NULL);
     mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
+    mount("sysfs", "/sys", "sysfs", 0, NULL);
+    mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
     mkdir("/tmp/w", 0755);
+    timeline = open("/sys/kernel/debug/sync/sw_sync", O_RDWR);
     sigemptyset(&s);
     sigaddset(&s, SIGUSR1);
     sigaddset(&s, SIGUSR2);
@@ -443,6 +665,12 @@ int main(void)
     ino_close(1);
     pid_close();
     pid_wait();
+    buf_wake();
+    buf_turn();
+    buf_twice();
+    buf_close(0);
+    buf_close(1);
+    buf_gone();
     set_all();
     wait_mask(0);
     wait_mask(1);

@@ -1,10 +1,11 @@
 # Descriptors: which kinds and calls still need the big lock
 
-Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the same code. Written on 23 December 2026 on `later/file-ops`, ten commits over master 12771561b up to 5a44c7697, and not installed. No suite has run on it, and it has not run on the LENOVO. A Linux line is of 6.18.67. The programs are in `descriptors/`.
+Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the same code. Written on 23 December 2026 on `later/file-ops`, eleven commits over master 12771561b up to 3e61c12fc, and not installed. No suite has run on it, and it has not run on the LENOVO. A Linux line is of 6.18.67. The programs are in `descriptors/`.
 
 * **A signalfd, an inotify instance and a pidfd leave the big lock.** Before, each making, read, poll and close of one took it. One thing is left, the taking of a signal by a signalfd's read.
-* **So do the calls around them:** making a pipe, an epoll set or an eventfd, copying a descriptor, `select` and `pselect6`, the signal mask of a call that waits, the question whether a file is a terminal, and a seek to a place in a file of a tmpfs.
-* **In a start the calls freed here waited 120 of the 886 ms** that all calls waited for the big lock. 116 of the 120 are `getrandom`, `getcwd`, `eventfd2` and `prctl`, which loop s freed and this branch takes in. The kinds of the first line are few in a start. They matter to a program that is up, whose loop over its events no longer waits for another program's call.
+* **So do the buffers that programs share with the compositor,** dma-bufs, and the sync files that say when their contents are ready: poll, close and every request. Two polls of one buffer could lose a wake, on master too; that is repaired with it.
+* **The calls around them are free as well:** making a pipe, an epoll set or an eventfd, copying a descriptor, `select` and `pselect6`, the signal mask of a call that waits, the question whether a file is a terminal, and a seek to a place in a file of a tmpfs.
+* **In a start the calls freed here waited 120 of the 886 ms** that all calls waited for the big lock. 116 of the 120 are `getrandom`, `getcwd`, `eventfd2` and `prctl`, which loop s freed and this branch takes in. The signalfds, inotify instances and pidfds are few in a start. They matter to a program that is up, whose loop over its events no longer waits for another program's call.
 * **A memfd still takes it,** since its file is a file of a tmpfs.
 * **Nothing here touches a disk.**
 
@@ -41,6 +42,8 @@ Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the 
 | Kind | Made | Read | Write | Poll | Seek | Closed | What is left waits for |
 |---|---|---|---|---|---|---|---|
 | signalfd, inotify, pidfd | 1, now 0 | 1, now 0 | | 1, now 0 | | 1, now 0 | |
+| dma-buf | 1 | | | 1, now 0 | 0 | 1, now 0 | the device that makes it, `/dev/udmabuf` or a graphics node |
+| sync file | 1, now 0 | | | 0 | | 1, now 0 | |
 | eventfd, epoll, pipe | 1, now 0 | 0 | 0 | 0 | | 0 | |
 | memfd | 1 | 1 | 1 | 1, now 0 | 1, now 0 | 1 | tmpfs, 94-4.4 |
 | file of a tmpfs | 1 | 1 | 1 | 1, now 0 | 1, now 0 | 1 | the same |
@@ -55,7 +58,9 @@ Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the 
 | event device | 1 | 1 | | 1 | 1 | 1 | read and poll are free on `later/input-lock` |
 | file of `/proc`, `/dev/kmsg` | 1 | 1 | | 1 | 1 | 1 | 94-4 and 94-9 |
 
-The `TCGETS` by which a C library asks of each file whether it is a terminal took it for every kind but pipes, eventfds and epoll sets. On the branch a file or a directory answers it without. A wait with a signal mask took it once in `pselect6` and twice in `ppoll` and `epoll_pwait`, now not at all. Of the 87 tables of operations 15 run without it, where 11 did.
+The `TCGETS` by which a C library asks of each file whether it is a terminal took it for every kind but pipes, eventfds and epoll sets. On the branch a file or a directory answers it without. A wait with a signal mask took it once in `pselect6` and twice in `ppoll` and `epoll_pwait`, now not at all. Of the 87 tables of operations 18 run without it, where 11 did.
+
+**The graphics' own requests stay.** Of the some 675 holds that `ioctl` keeps in a start, 338 are `GEM_CLOSE` and 177 the export and import of a buffer (`PRIME`). They hold the lock for 6.2 of the 6.7 ms. They are the graphics node's, 94-9.11.
 
 ## Whose lock guards what
 
@@ -67,6 +72,9 @@ The `TCGETS` by which a C library asks of each file whether it is a terminal too
 | how many instances a user has | `watch_lock`, in the hold that enters the new one (`enlist`) | a count that is raised only below its limit (`inotify_user.c:668-675`) |
 | the pidfds of a process | `pidfd_lock` in each process | the queue's lock in the `struct pid` (`kernel/signal.c:2238-2246`) |
 | whether a pidfd's process has ended | `tasklist_lock`, to read (`pidfd_poll`) | RCU (`fs/pidfs.c:252-275`) |
+| what the polls of a dma-buf listen on, one callback for all of them | the reservation's lock, held through the poll (`buf_poll`) | the same, and the queue's lock for the callback's mark (`drivers/dma-buf/dma-buf.c:312-380`) |
+| a dma-buf's name | a spinlock of its own | the same (`dma-buf.c:402-405`) |
+| a sync file, and the file of a syncobj | nothing: neither changes once made, and a fence has its own lock | the same (`drivers/dma-buf/sync_file.c:185-211`) |
 | the place in a file | the description's lock | `f_pos_lock` or `f_lock` (`fs/read_write.c:159-185`) |
 | `O_NONBLOCK` by `FIONBIO` | one atomic step | `f_lock` (`fs/ioctl.c:340-361`) |
 | the mask of a call that waits | the signal state's lock; the big lock only to hand a signal that waits to another thread | `siglock` (`kernel/signal.c:3269-3308`, `3355-3371`) |
@@ -90,6 +98,7 @@ Each stands alone. The first two are other loops' commits, taken over whole.
 | f1be2759d | the calls that make or copy a descriptor |
 | 70538debf | a seek to a place in a file of a tmpfs, a memfd among them |
 | 5a44c7697 | `select`, `pselect6` and the masks of the calls that wait |
+| 3e61c12fc | dma-bufs, sync files and the files of syncobjs |
 
 ## The races
 
@@ -104,25 +113,32 @@ Each stands alone. The first two are other loops' commits, taken over whole.
 | an event comes while the last holder closes the instance | the kernel stands on freed memory | the close waits |
 | a process ends while the last holder closes its pidfd | the same | the close waits |
 | a poll says that a process has ended, and its parent asks without sleeping | the parent finds no child that ended | it finds it |
+| one poll sleeps on a dma-buf, and its fence signals while another poll looks | the first sleeps on, though the buffer is ready | it ends |
+| the same, and the other looks between the signal and the wake | the same | it ends |
+| two polls of a dma-buf at once, after its fence has signalled | the fence is let go twice, and freed while a sync file holds it | once |
+| a fence's wake comes while the last holder closes the dma-buf | the wake stands on freed memory | the close waits, as it did on master |
 
-**The first is a fault of master too,** whatever the lock: Linux wakes the readers when the mask changes (`fs/signalfd.c:316`), and we did not. Four more cases, a close beside a sleeping read or poll of each kind, went well without the repairs too, since the call holds the descriptor.
+**Three are faults of master too.** Linux wakes the readers when a signalfd's mask changes (`fs/signalfd.c:316`), and we did not. And a poll of a dma-buf took the callback of the poll before it off the fence and put it on again: a fence that signalled in between woke nobody. That needs a fence whose maker runs without the big lock, as the graphics chip's interrupt does. It is read in master's code and forced only on the test kernel, which has that code without the lock. Linux leaves the callback where it is, and wakes the others when a poll finds the work done (`drivers/dma-buf/dma-buf.c:336-374`).
+
+Six more cases, a close beside a sleeping read or poll of each kind, went well without the repairs too, since the call holds the descriptor.
 
 ## What ran
 
 * Both kernels and the lock checker's link at the last commit.
-* **The lock checker's kernel,** once with the races, waits through an epoll set and the four cases of a signal mask, and once with the count: 90 classes, 78 direct orders, no report.
+* **The lock checker's kernel,** once with the races, waits through an epoll set and the four cases of a signal mask, and once with the count: 95 classes, 89 direct orders, no report.
 * The count on master's kernel and on the branch's.
 
-**Not run:** i686, which was only linked; an i386 program on x86-64, whose forms of these calls are marked too; the suites; the host tests. Those that include the changed files link by hand, but for `poll_deadline` and `unix`, which miss a function on master already; other branches have it.
+**Not run:** i686, which was only linked; an i386 program on x86-64, whose forms of these calls are marked too; the suites; the host tests. Those that include the changed files link by hand, but for `poll_deadline` and `unix`, which miss a function on master already; other branches have it. The buffers were tried with those of `/dev/udmabuf` and the kernel's own test fences, not with the graphics chip's.
 
 ## Beside the other branches
 
-Tried by `git merge-tree` at 20:10, with nothing written.
+Tried by `git merge-tree` at 20:36, with nothing written.
 
 * **`rach2/sys/io/inotify.c`** conflicts with `later/seventh`, `later/names-kept`, `later/process-list` and `later/address-spaces`. This branch's side is right in each. After `later/process-list` the user's number is `current_proc->cred->ruid` in `enlist`.
-* **`rach2/sys/syscall.c`** conflicts with `later/names-kept` in two lists. Of `syscall_own_unlock` this branch's is the longer; of `unlock_file_calls` both lines stay.
+* **`rach2/sys/proc/pidfd.c`** conflicts with `later/process-list`, whose side is right in each place: it finds a process by `proc_named_ref`, and RCU keeps the record. Its `pidfd_new` then reads the thread's number and serial under the list lock, as `ref_of_task` does here, since an exec changes both.
+* **`rach2/sys/syscall.c`** conflicts with `later/seventh` and `later/names-kept` in two lists. Of `syscall_own_unlock` this branch's is the longer; of `unlock_file_calls` both lines stay.
 * `later/no-passes` meets one function, `proc_cwd_read`, by loop s's commit.
-* The other conflicts are in Readmes. `later/sockets`, `later/timer-lists`, `later/sleepers`, `later/input-lock` and `later/heap-cpus` have no more than that.
+* The other conflicts are in Readmes. `later/sockets`, `later/unix-sockets`, `later/timer-lists`, `later/sleepers`, `later/input-lock` and `later/heap-cpus` have no more than that.
 
 ## Left
 
@@ -130,6 +146,8 @@ Tried by `git merge-tree` at 20:10, with nothing written.
 * **The close of `/dev/null` and its like** takes it to let go of the mount of `/dev` (`ofd_end_big`, `fs/fd.c`).
 * **`inotify_add_watch`** walks a path, and follows 94-4.
 * **A signalfd's taking of a signal** follows the signals, 94-9.1.
+* **`GEM_CLOSE` and `PRIME`,** 94-9.11. The i915's objects have their lock, and what these calls do to them runs without the big lock on other ways already. An import first needs a lock in the open file around its search for the buffer's handle and the making of one, Linux's `prime.lock` (`drivers/gpu/drm/drm_prime.c:303-336`): without it two imports at once give one buffer two handles. The chip's part can be tried on the LENOVO alone.
+* `/dev/udmabuf` and the software timelines still take it.
 * **`close_range`** is on `later/close-range-mark`.
 * Two takes in `ipc/unix.c` around `pidfd_of_ref` and `pidfd_free` have no use after this; #6913 has the file.
 
@@ -152,4 +170,4 @@ Seen while reading, and left as they are:
 
 * `kinds.c` is the count and `races.c` the races. Each runs as process 1 and turns the guest off at its end.
 * `build.sh OUT SOURCE` builds one for Rach2, and `guest.sh KERNEL PROGRAM OUT com1` boots it on 4 processors with its disk in `TMPDIR`.
-* `hold.py with` and `hold.py without`, run at the top of a copy of the tree at 5a44c7697, make the sources of the two test kernels. They are never committed.
+* `hold.py with` and `hold.py without`, run at the top of a copy of the tree at 3e61c12fc, make the sources of the two test kernels. They are never committed.

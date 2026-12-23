@@ -76,6 +76,91 @@ sub('rach2/sys/syscall_proc.c', [
     flags = sig_irq_save();
 ''' + ('' if without else '    hit = sigfd_pending(sf);\n')),
 ])
+GONE = '''/* The buffer freed last, for the test kernels' hold. */
+static struct dma_buf *volatile gone;
+
+'''
+sub('rach2/sys/dmabuf/dmabuf.c', [
+    ('#include "../proc/mutex.h"\n', '#include "../proc/mutex.h"\n#include "../udelay.h"\n#include "../klog.h"\n\n' + GONE),
+    ('''    if (b->resv == &b->own)
+        dma_resv_fini(&b->own);
+    kfree(b);
+''', '''    if (b->resv == &b->own)
+        dma_resv_fini(&b->own);
+    gone = b;
+    kfree(b);
+'''),
+    ('''    b->anon.name = "dmabuf";
+''', '''    gone = gone == b ? NULL : gone;
+    b->anon.name = "dmabuf";
+'''),
+    ('''    (void)f;
+    wq_wake_all(&b->wq);
+''', '''    (void)f;
+    ''' + HOLD + '''
+    if (gone == b) {
+        klog(3, "race", "dma-buf: a callback stands on a buffer that was freed");
+        return;
+    }
+    wq_wake_all(&b->wq);
+'''),
+])
+sub('rach2/sys/dmabuf/fence.c', [
+    ('#include "../rtc.h"\n', '#include "../rtc.h"\n#include "../klog.h"\n'),
+    ('''    if (!f || !fence_ref_put(&f->refs))
+''', '''    if (f && f->refs - 1u > 1000u) {
+        klog(3, "race", "dma-buf: a fence that was freed is let go again");
+        return;
+    }
+    if (!f || !fence_ref_put(&f->refs))
+'''),
+])
+if without:
+    sub('rach2/sys/dmabuf/fence.c', [
+        ('''    while (f->running == cb && f->running_cpu != this_cpu()) {
+        spin_unlock(&f->lock);
+        spin_lock(&f->lock);
+    }
+''', ''),
+    ])
+    sub('rach2/sys/dmabuf/dmabuf.c', [
+        ('''    lockdep_assert_held(&b->resv->lock);
+    if (*at && !dma_fence_is_signaled(*at))
+        return 0;
+    if (dma_fence_remove_callback(*at, &cb->cb))
+        wq_wake_all(&b->wq);
+    dma_fence_put(*at);
+    *at = NULL;
+    f = dma_resv_snapshot_locked(b->resv, write);
+    if (!f)
+        return -ENOMEM;
+''', '''    f = dma_resv_snapshot(b->resv, write);
+    if (!f)
+        return -ENOMEM;
+    dma_fence_remove_callback(*at, &cb->cb);
+    dma_fence_put(*at);
+    ''' + HOLD + '''
+'''),
+        ('''    dma_resv_lock(b->resv);
+    for (i = 0; i < 2; i++) {
+''', '''    for (i = 0; i < 2; i++) {
+'''),
+        ('''            mask |= done < 0 ? 8 : i ? 4 : 1;
+    }
+    dma_resv_unlock(b->resv);
+''', '''            mask |= done < 0 ? 8 : i ? 4 : 1;
+    }
+'''),
+    ])
+else:
+    sub('rach2/sys/dmabuf/dmabuf.c', [
+        ('''    dma_fence_put(*at);
+    *at = NULL;
+''', '''    dma_fence_put(*at);
+    *at = NULL;
+    ''' + HOLD + '''
+'''),
+    ])
 if without:
     sub('rach2/sys/proc/pidfd.c', [
         ('''    uint32_t irq = spin_lock_irqsave(&tg->pidfd_lock);
