@@ -37,7 +37,8 @@
 /* Nonzero while the scheduler is on (`sched_enable`). */
 static volatile int _sched_enabled = 0;
 
-/* The big lock precedes this lock; interrupts cannot see partial links. */
+/* The lock of every run queue. The big lock and a thread's own lock
+ * (`pi_lock`) precede it; interrupts cannot see partial links. */
 static struct spinlock sched_lock = SPINLOCK_INIT_NAMED("sched_lock");
 
 /* Each processor's list of ready real-time threads; the ordinary threads
@@ -67,6 +68,20 @@ static process_t *held_threads;
  * first, takes its own from (`sched_entity_init`): an ordinary thread at
  * nice 0 in the root group. */
 static process_t kernel_parent;
+
+uint32_t sched_thread_lock(process_t *p)
+{
+    uint32_t flags = spin_lock_irqsave(&p->pi_lock);
+
+    spin_lock(&sched_lock);
+    return flags;
+}
+
+void sched_thread_unlock(process_t *p, uint32_t flags)
+{
+    spin_unlock(&sched_lock);
+    spin_unlock_irqrestore(&p->pi_lock, flags);
+}
 
 /** Whether `p` belongs to the fair class: it has no effective real-time
  * priority. SCHED_DEADLINE, which has no class of its own, is ordinary. */
@@ -846,7 +861,7 @@ void sched_hold_waits(int hold)
 
 void sched_forget(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = sched_thread_lock(p);
 
     if (cpu_table[p->cpu].current != p) {
         if (p->se.on_rq) {
@@ -855,6 +870,7 @@ void sched_forget(process_t *p)
         (void)sched_dequeue(p, FAIR_DEQ_FORCED);
     }
     spin_unlock(&sched_lock);
+    spin_unlock(&p->pi_lock);
     affinity_complete(p);
     kirq_restore(flags);
 }
@@ -865,13 +881,13 @@ void sched_forget(process_t *p)
  * switch keeps it there (`sched_ready_locked`); and it runs here, so
  * another processor's switch to it waits for its own switch away
  * (`on_cpu`). Linux's init_idle sets an idle task's processor in the same
- * hold of the run queue's lock that makes it the queue's current
- * (kernel/sched/core.c:7782-7786). An ordinary `p` becomes the fair
+ * hold of the task's lock and the run queue's that makes it the queue's
+ * current (kernel/sched/core.c:7782-7786). An ordinary `p` becomes the fair
  * class's current thread here, in place of the one that was.
  */
 void sched_adopt(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = sched_thread_lock(p);
     int me = (int)arch_cpu_id();
     process_t *was = fair_rqs[me].curr;
 
@@ -893,7 +909,7 @@ void sched_adopt(process_t *p)
         fair_set_next(p);
         fair_server_track(me, sched_fair_runnable(me));
     }
-    spin_unlock_irqrestore(&sched_lock, flags);
+    sched_thread_unlock(p, flags);
 }
 
 /**
@@ -902,7 +918,7 @@ void sched_adopt(process_t *p)
  */
 void sched_disown(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = sched_thread_lock(p);
     int me = (int)arch_cpu_id();
 
     if (p->se.on_rq) {
@@ -913,7 +929,7 @@ void sched_disown(process_t *p)
         fair_put_prev(p);
     }
     p->on_cpu = 0;
-    spin_unlock_irqrestore(&sched_lock, flags);
+    sched_thread_unlock(p, flags);
 }
 
 /**
@@ -928,23 +944,23 @@ void sched_fork(process_t *child, process_t *parent)
     uint32_t flags;
 
     autogroup_fork(child, parent);
-    flags = spin_lock_irqsave(&sched_lock);
+    flags = sched_thread_lock(child);
     child->rr_used = 0;
     (void)sched_clock_task(parent->cpu);
     fair_fork(child, parent);
     fair_set_task_rq(child, child->cpu);
-    spin_unlock_irqrestore(&sched_lock, flags);
+    sched_thread_unlock(child, flags);
 }
 
 void sched_set_slice(process_t *p, uint64_t ns)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = sched_thread_lock(p);
 
     if (p->se.cfs_rq) {
         (void)sched_clock_task(p->cpu);
         fair_set_slice(p, ns);
     }
-    spin_unlock_irqrestore(&sched_lock, flags);
+    sched_thread_unlock(p, flags);
 }
 
 static int sched_may_run(const process_t *p, int cpu);
@@ -1661,10 +1677,10 @@ static int sched_ready_locked(process_t *p, int wf)
 
 void sched_make_ready(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = sched_thread_lock(p);
     int kick = sched_ready_locked(p, p->pcount == 0 ? FAIR_WF_FORK : FAIR_WF_TTWU);
 
-    spin_unlock_irqrestore(&sched_lock, flags);
+    sched_thread_unlock(p, flags);
     if (kick >= 0) {
         smp_kick(kick);
     }
@@ -1795,14 +1811,14 @@ static int sched_changed_locked(process_t *p)
     return kick;
 }
 
-/** Move `p` as `sched_changed_locked` does, under the run queues' lock,
- * and kick the processor it names once the lock is let go. */
+/** Move `p` as `sched_changed_locked` does, under both locks, and kick the
+ * processor it names once they are let go. */
 void sched_priority_changed(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = sched_thread_lock(p);
     int kick = sched_changed_locked(p);
 
-    spin_unlock_irqrestore(&sched_lock, flags);
+    sched_thread_unlock(p, flags);
     if (kick >= 0) {
         smp_kick(kick);
     }
@@ -1847,7 +1863,7 @@ static int sched_idle_policy_leave(process_t *p, int c, int fair)
 void sched_set_priority(process_t *p, int policy, unsigned int rt_priority,
                         unsigned int pi_priority, int32_t nice)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = sched_thread_lock(p);
     int c = p->cpu, back = 0, kick;
     int fair = rt_priority == 0 && pi_priority == 0;
 
@@ -1868,15 +1884,41 @@ void sched_set_priority(process_t *p, int policy, unsigned int rt_priority,
         fair_set_next(p);
     }
     kick = sched_changed_locked(p);
-    spin_unlock_irqrestore(&sched_lock, flags);
+    sched_thread_unlock(p, flags);
     if (kick >= 0) {
         smp_kick(kick);
     }
 }
 
+/**
+ * Whether the thread `p`, whose own lock the caller holds, is in `state`, and
+ * with the run queues' lock taken when it is. A wake that finds another
+ * state touches no queue, as Linux's try_to_wake_up returns after its first
+ * test (kernel/sched/core.c:4191-4193). The state is tested again once the
+ * queues' lock is held, as ttwu_runnable tests `on_rq` under the queue's
+ * lock (3753 of 6.18.67): the thread may have left its wait by itself
+ * meanwhile, which it does with neither lock, and have been switched away
+ * from, ready and on a queue. Such a thread needs no wake, since it tests
+ * its condition after it is next marked blocked, and the waker changed that
+ * condition before it took the thread's lock, a full barrier.
+ */
+static int sched_wake_begin(process_t *p, proc_state_t state)
+{
+    if (p->state != state) {
+        return 0;
+    }
+    spin_lock(&sched_lock);
+    if (p->state != state) {
+        spin_unlock(&sched_lock);
+        return 0;
+    }
+    return 1;
+}
+
 /** Make the blocked thread `p` ready after a queue or deadline wake, and
- * count the wake if its wait asked for it. The run queues' lock is held.
- * Return the processor to interrupt, or -1, as `sched_ready_locked` does. */
+ * count the wake if its wait asked for it. Its own lock and the run queues'
+ * are held. Return the processor to interrupt, or -1, as
+ * `sched_ready_locked` does. */
 static int sched_wait_ready_locked(process_t *p)
 {
     if (p->wait_wakeups) {
@@ -1888,28 +1930,40 @@ static int sched_wait_ready_locked(process_t *p)
 
 int sched_wake_blocked(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = spin_lock_irqsave(&p->pi_lock);
     int kick = -1;
 
-    if (p->state == PROC_BLOCKED) {
+    if (sched_wake_begin(p, PROC_BLOCKED)) {
         kick = sched_wait_ready_locked(p);
+        spin_unlock(&sched_lock);
     }
-    spin_unlock_irqrestore(&sched_lock, flags);
+    spin_unlock_irqrestore(&p->pi_lock, flags);
     return kick;
 }
 
 void sched_wake_stopped(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = spin_lock_irqsave(&p->pi_lock);
     int kick = -1;
 
-    if (p->state == PROC_STOPPED) {
+    if (sched_wake_begin(p, PROC_STOPPED)) {
         kick = sched_ready_locked(p, FAIR_WF_TTWU);
+        spin_unlock(&sched_lock);
     }
-    spin_unlock_irqrestore(&sched_lock, flags);
+    spin_unlock_irqrestore(&p->pi_lock, flags);
     if (kick >= 0) {
         smp_kick(kick);
     }
+}
+
+void sched_set_special_state(proc_state_t state)
+{
+    process_t *self = current_proc;
+    uint32_t flags = spin_lock_irqsave(&self->pi_lock);
+
+    self->state = state;
+    spin_unlock_irqrestore(&self->pi_lock, flags);
+    sched_mb();
 }
 
 uint32_t sched_lock_take(void)
@@ -1924,17 +1978,21 @@ void sched_lock_give(uint32_t flags)
 
 void sched_wake_signal(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
-    int kick = -1;
+    uint32_t flags = spin_lock_irqsave(&p->pi_lock);
+    int kick = -1, cpu;
 
-    if (p->state == PROC_BLOCKED) {
+    if (sched_wake_begin(p, PROC_BLOCKED)) {
         p->wakeup_tick = 0;
         p->woken = 1;
         kick = sched_ready_locked(p, FAIR_WF_TTWU);
-    } else if (cpu_table[p->cpu].current == p) {
-        kick = p->cpu;
+        spin_unlock(&sched_lock);
+    } else {
+        cpu = *(volatile int *)&p->cpu;
+        if (cpu_table[cpu].current == p) {
+            kick = cpu;
+        }
     }
-    spin_unlock_irqrestore(&sched_lock, flags);
+    spin_unlock_irqrestore(&p->pi_lock, flags);
     if (kick >= 0) {
         smp_kick(kick);
     }
@@ -1942,29 +2000,44 @@ void sched_wake_signal(process_t *p)
 
 int sched_wake_due_locked(process_t *p, uint64_t now)
 {
-    if (p->state != PROC_BLOCKED || p->wakeup_tick == 0 || now < p->wakeup_tick) {
+    int kick = -1;
+
+    if (!sched_wake_begin(p, PROC_BLOCKED)) {
         return -1;
     }
-    waketime_expire(p, p->wakeup_tick);
-    p->wakeup_tick = 0;
-    return sched_wait_ready_locked(p);
+    if (p->wakeup_tick != 0 && now >= p->wakeup_tick) {
+        waketime_expire(p, p->wakeup_tick);
+        p->wakeup_tick = 0;
+        kick = sched_wait_ready_locked(p);
+    }
+    spin_unlock(&sched_lock);
+    return kick;
 }
 
-int sched_wake_time_locked(process_t *p)
+int sched_wake_time_locked(process_t *p, int64_t late)
 {
-    if (p->state != PROC_BLOCKED || p->wakeup_tick == 0) {
+    int kick = -1;
+
+    if (!sched_wake_begin(p, PROC_BLOCKED)) {
         return -1;
     }
-    p->wakeup_tick = 0;
-    return sched_wait_ready_locked(p);
+    if (p->wakeup_tick != 0) {
+        if (late >= 0) {
+            waketime_expire_late(p, late);
+        }
+        p->wakeup_tick = 0;
+        kick = sched_wait_ready_locked(p);
+    }
+    spin_unlock(&sched_lock);
+    return kick;
 }
 
 void sched_wake_due(process_t *p, uint64_t now)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = spin_lock_irqsave(&p->pi_lock);
     int kick = sched_wake_due_locked(p, now);
 
-    spin_unlock_irqrestore(&sched_lock, flags);
+    spin_unlock_irqrestore(&p->pi_lock, flags);
     if (kick >= 0) {
         smp_kick(kick);
     }
@@ -1977,7 +2050,7 @@ void sched_kick_cpus(uint64_t cpus)
 
 void sched_set_affinity(process_t *p, uint64_t mask)
 {
-    uint32_t flags = spin_lock_irqsave(&sched_lock);
+    uint32_t flags = sched_thread_lock(p);
     struct affinity_wait wait;
     int running = cpu_table[p->cpu].current == p;
     int remote = running && p != current_proc && !((mask >> p->cpu) & 1u);
@@ -2009,6 +2082,7 @@ void sched_set_affinity(process_t *p, uint64_t mask)
         kick = p->cpu;
     }
     spin_unlock(&sched_lock);
+    spin_unlock(&p->pi_lock);
     if (!remote) {
         affinity_complete(p);
     }

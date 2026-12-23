@@ -4935,10 +4935,10 @@ static uint64_t sigact_mask(const struct k_sigaction *sa)
  * lock (`sig_hold_take`), and so do rt_sigprocmask, the waits and ptrace's
  * requests on a stopped tracee (`signal_state_lock`). It comes after the
  * list lock, under which an end is told and a wait looks, and before the
- * wait queues' and the run queues' locks, which a post takes to wake. A
- * holder of the big lock takes timerfd's `timer_lock` under it to discard
- * or rearm a timer's signal, and the holder of `timer_lock` posts a timer's
- * signal under the big lock, so the two orders meet only under the big
+ * wait queues', the threads' own and the run queues' locks, which a post
+ * takes to wake. A holder of the big lock takes timerfd's `timer_lock` under it
+ * to discard or rearm a timer's signal, and the holder of `timer_lock` posts a
+ * timer's signal under the big lock, so the two orders meet only under the big
  * lock, and a post without it takes no `timer_lock`: a job-control signal,
  * whose discard reaches the timers, is posted under the big lock
  * (`sig_post_needs_bkl`). It is taken without the lock-order checker
@@ -5041,7 +5041,7 @@ static void sig_idle_wait(void)
  * (kernel/signal.c:759-773).
  * A wake for a blocked signal marks no work.
  * Make `t` runnable and woken if it sleeps, clearing its timed wake, with
- * the state tested and the deadline cleared under the run queues' lock
+ * the state tested and the deadline cleared under the thread's own lock
  * (`sched_wake_signal`), as signal_wake_up_state wakes through
  * `try_to_wake_up`'s test: a wait queue's waker and this one do not both
  * make it ready. An interruptible wait then calls `signal_pending` to learn
@@ -5137,8 +5137,8 @@ static void sig_job_control(process_t *target, int signo)
             tgroup_for_each(t, tg)
             {
                 t->stop_seen = 0;
-                if (t->state == PROC_STOPPED && t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
-                    sched_make_ready(t);
+                if (t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
+                    sched_wake_stopped(t);
                 }
             }
             tg->leader->jc_status = 0xffff; /* WIFCONTINUED */
@@ -6961,7 +6961,7 @@ static void sig_park(void)
     uint32_t flags = sig_irq_save();
 
     for (;;) {
-        sched_set_current_state(PROC_STOPPED);
+        sched_set_special_state(PROC_STOPPED);
         if (!current_proc->tg->stop || (sig_pending_now() & KSIG_BIT(SIGKILL)) ||
             (current_proc->ptrace & PT_TRACED)) {
             break;

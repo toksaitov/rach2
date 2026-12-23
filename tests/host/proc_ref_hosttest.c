@@ -188,18 +188,6 @@ int timer_wakes_between(void)
     return 1;
 }
 
-/** No record is on a run queue. */
-uint32_t sched_lock_take(void)
-{
-    return 0;
-}
-
-/** Let go of nothing: `sched_lock_take` took nothing. */
-void sched_lock_give(uint32_t flags)
-{
-    (void)flags;
-}
-
 /** No record sleeps to a tick. */
 int sched_wake_due_locked(process_t *p, uint64_t now)
 {
@@ -209,8 +197,9 @@ int sched_wake_due_locked(process_t *p, uint64_t now)
 }
 
 /** No record sleeps to a time. */
-int sched_wake_time_locked(process_t *p)
+int sched_wake_time_locked(process_t *p, int64_t late)
 {
+    (void)late;
     (void)p;
     return -1;
 }

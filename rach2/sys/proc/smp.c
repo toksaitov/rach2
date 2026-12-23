@@ -2865,6 +2865,7 @@ static process_t *smp_idle_task(int cpu)
     }
     k_memset(stack, 0, KERNEL_STACK_SIZE);
     spin_lock_init(&p->alloc_lock, "alloc_lock");
+    spin_lock_init(&p->pi_lock, "p->pi_lock");
     p->kernel_stack = (uintptr_t)stack + KERNEL_STACK_SIZE;
     p->state = PROC_RUNNING;
     k_memcpy(p->comm, "idle", 5);

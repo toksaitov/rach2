@@ -81,6 +81,20 @@ void signal_state_unlock(uint32_t flags)
     state_depth--;
 }
 
+/** The lock of `p` and sched_lock, counted as one take. */
+uint32_t sched_thread_lock(process_t *p)
+{
+    (void)p;
+    return sched_lock_take();
+}
+
+/** Let both go. */
+void sched_thread_unlock(process_t *p, uint32_t flags)
+{
+    (void)p;
+    sched_lock_give(flags);
+}
+
 /** Record the processors a group change asks to select again. */
 void sched_kick_cpus(uint64_t cpus)
 {

@@ -152,7 +152,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     self->ptrace_signo = 0;
     self->ptrace_reported = 0;
     self->ptrace_status = status;
-    sched_set_current_state(PROC_STOPPED);
+    sched_set_special_state(PROC_STOPPED);
     signal_state_unlock(flags);
     k_memset(&chld, 0, sizeof(chld));
     chld.code = CLD_TRAPPED;
@@ -171,7 +171,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
             signal_state_unlock(flags);
             break;
         }
-        sched_set_current_state(PROC_STOPPED);
+        sched_set_special_state(PROC_STOPPED);
         signal_state_unlock(flags);
         schedule();
         if (current_proc->state == PROC_STOPPED) {
@@ -343,9 +343,7 @@ static void ptrace_restop(process_t *t)
         t->ptrace &= ~PT_LISTEN;
         t->ptrace_signo = 0;
         t->ptrace_status = 0;
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     }
 }
 
@@ -591,9 +589,7 @@ static void ptrace_detach(process_t *t, int sig)
     if (t->ptrace_status != 0) {
         t->ptrace_signo = sig;
         t->ptrace_status = 0;
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     }
     if (t->tg->stop && !t->exit_begun) {
         ptrace_signal_wake(t);
@@ -699,12 +695,7 @@ static int ptrace_listen(process_t *t)
  */
 static void ptrace_unpark(process_t *t)
 {
-    uint32_t flags = kirq_save();
-
-    if (t->state == PROC_STOPPED) {
-        sched_make_ready(t);
-    }
-    kirq_restore(flags);
+    sched_wake_stopped(t);
 }
 
 /**
@@ -858,9 +849,7 @@ static void ptrace_unfreeze(process_t *t)
 
     t->ptrace &= ~PT_FROZEN;
     if (t->ptrace_status == 0 || kill_pending(t)) {
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     } else if ((t->ptrace & (PT_LISTEN | PT_INTERRUPT)) == (PT_LISTEN | PT_INTERRUPT)) {
         ptrace_restop(t);
     }

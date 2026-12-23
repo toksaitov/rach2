@@ -255,6 +255,21 @@ void sched_make_ready(process_t *t)
     wakes++;
 }
 
+/** The wake of a stopped thread: make `t` ready if it is stopped, and count
+ * the wakeup. */
+void sched_wake_stopped(process_t *t)
+{
+    if (t->state == PROC_STOPPED) {
+        sched_make_ready(t);
+    }
+}
+
+/** Stop or end the current thread, which no other processor wakes here. */
+void sched_set_special_state(proc_state_t state)
+{
+    current_proc->state = state;
+}
+
 /** A signal's wake: make `t` ready, clearing its deadline, if it is blocked,
  * and count the wakeup. */
 void sched_wake_signal(process_t *t)

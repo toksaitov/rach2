@@ -1544,7 +1544,7 @@ static int sleep_signal_pending(void)
  * with `rem` writes the remainder and returns -EINTR, or -EFAULT when the
  * write fails; a wake by one it does not act on sends it back to sleep with
  * the deadline stored again. A sleep with a time of the monotonic clock
- * (`wakeup_ns`) first ends its timed wait under the run queues' lock
+ * (`wakeup_ns`) first ends its timed wait under the thread's own lock
  * (`proc_wait_set`), and returns 0, with no remainder, when its timer on
  * another processor recorded its expiry (`wakeup_fired`) between the
  * sleep's look at the clock and its look for a signal: Linux's do_nanosleep
@@ -4114,7 +4114,7 @@ void syscall_loop_drain(void)
  * without a lock, as Linux's does. A reading that falls back from the vDSO to
  * the HPET is an exit to the hypervisor of some microseconds, which no other
  * processor's call then waits for. nanosleep and clock_nanosleep sleep on those
- * clocks, and the thread's wait is under the run queues' lock and the signal
+ * clocks, and the thread's wait is under its own lock and the signal
  * state's, as Linux's do_nanosleep takes no lock but its timer's and the run
  * queue's (kernel/time/hrtimer.c), so a thread that wakes goes on without
  * waiting for the big lock; a sleep on a CPU clock takes it
