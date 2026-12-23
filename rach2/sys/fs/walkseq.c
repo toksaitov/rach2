@@ -346,13 +346,19 @@ int walk_seen_others(struct walk_seen *s)
     return 1;
 }
 
+/** `walk_seen_places_still` of a walk that asks the counts of its path. */
+static __inline__ int path_places_still(const struct walk_seen *s)
+{
+    return part_still(&parts[PART_PLACES], s->places) &&
+           (!s->own || walk_count_still(s->own, s->own_moves));
+}
+
 int walk_seen_places_still(const struct walk_seen *s)
 {
     if (s->ask != WALK_ASK_PATH) {
         return s->ask == WALK_ASK_NONE || vfs_seq_still(s->seq);
     }
-    return part_still(&parts[PART_PLACES], s->places) &&
-           (!s->own || walk_count_still(s->own, s->own_moves));
+    return path_places_still(s);
 }
 
 int walk_seen_above_still(const struct walk_seen *s)
@@ -412,7 +418,7 @@ int walk_seen_still(struct walk_seen *s)
         return walk_seen_places_still(s);
     }
     (void)vfs_seq_read(&s->seq);
-    return walk_seen_places_still(s) && dcache_seen_still(s) &&
+    return path_places_still(s) && dcache_seen_still(s) &&
            (!s->others_read || part_still(&parts[PART_OTHERS], s->others));
 }
 
