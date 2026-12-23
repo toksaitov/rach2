@@ -27,6 +27,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `python3 hunt.py -n 30` | starts Steam in a row beside six busy threads, and leaves all as it is, with the waits and the sockets' queues kept, when a window is missing |
 | `sh lost.sh LIBS PROGRAM` | runs PROGRAM, such as `x11-lost-window/xmap.py` on `later/x11-lost-window`, on fresh desktops with labwc's own wlroots and with the one in LIBS, by turns; `own` for LIBS leaves the second out |
 | `python3 holds.py run`, `holds.py read DIRECTORY` | traces every hold of the big lock during two warm starts of Steam, and prints who held it and how long |
+| `python3 dialog.py` | logs the account in and has polkit ask for its own password, looks whether the dialog's window stands and polkit's helper waits, takes a picture and cancels it |
 | `sh remote.sh CLIENT` | connects twice to a remote desktop of the account, from a listener on the loopback with a credential of its own; CLIENT is `rdp/measure`'s `rdp-measure` |
 | `sh run.sh clean` | removes the account, its home and the directory |
 
