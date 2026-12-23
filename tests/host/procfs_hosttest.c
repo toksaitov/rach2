@@ -2735,10 +2735,10 @@ static void exe_links(void)
           "the link reads a renamed program's present path");
     check(procfs_readlink_exe(7, buf, 3) == 3 && __builtin_memcmp(buf, "/tm", 3) == 0,
           "a short buffer takes the first bytes");
-    refs = mount_refs(&root_mount);
+    refs = root_mount.refs;
     check(procfs_exe_file(7, &ref, 0) == 0 && ref.mnt == &root_mount && ref.node == &program,
           "the resolver goes on from the program's file itself");
-    check(mount_refs(&root_mount) == refs + 1, "the file's mount comes counted for the resolver");
+    check(root_mount.refs == refs + 1, "the file's mount comes counted for the resolver");
     vfs_desc_close(ref.mnt, ref.node, NULL);
     program.name[0] = '\0';
     program_path = NULL;
