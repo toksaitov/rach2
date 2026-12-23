@@ -9,8 +9,6 @@
 #include "../../fs/synthfs.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
-#include "../../lib/rcu.h"
-#include "../../lib/refcount.h"
 #include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/psi.h"
@@ -111,20 +109,16 @@ struct cgroup *cgroup_parent(const struct cgroup *group)
     return group->parent;
 }
 
-struct cgroup *cgroup_member_get(const struct process *thread)
-{
-    uint32_t flags = css_set_lock_take();
-    struct cgroup *group = cgroup_member(thread);
-
-    cgroup_get(group);
-    css_set_lock_give(flags);
-    return group;
-}
+/* The lock of every group's `refs`, `late` and `late_next` and of
+ * `late_groups`. Nothing is taken inside it. */
+static struct spinlock refs_lock = SPINLOCK_INIT_NAMED("cgroup_refs");
 
 void cgroup_get(struct cgroup *group)
 {
     if (group != &root) {
-        ref_get(&group->refs);
+        flags = spin_lock_irqsave(&refs_lock);
+        group->refs++;
+        spin_unlock_irqrestore(&refs_lock, flags);
     }
 }
 
@@ -135,11 +129,12 @@ void cgroup_put(struct cgroup *group)
     if (group == &root || !ref_put(&group->refs)) {
         return;
     }
-    flags = spin_lock_irqsave(&dead_lock);
-    group->dead_next = dead_groups;
-    dead_groups = group;
-    spin_unlock_irqrestore(&dead_lock, flags);
-    wq_wake_all(&work_wq);
+    flags = spin_lock_irqsave(&refs_lock);
+    if (group->late++ == 0) {
+        group->late_next = late_groups;
+        late_groups = group;
+    }
+    spin_unlock_irqrestore(&refs_lock, flags);
 }
 
 /** Drop one controller's state for a group before freeing the group. */
@@ -161,9 +156,11 @@ static void group_free(struct cgroup *group, unsigned int states)
     while (states != 0) {
         state_drop(group, --states);
     }
-    psi_group_free(group->psi);
-    kfree(group->nodes);
-    kfree(group);
+    flags = spin_lock_irqsave(&refs_lock);
+    group->refs -= count;
+    left = group->refs;
+    spin_unlock_irqrestore(&refs_lock, flags);
+    return left == 0;
 }
 
 /** Free the groups whose last reference went, a grace period after they are
@@ -199,67 +196,15 @@ static void dead_pass(void)
 
 void cgroup_events_mark(struct cgroup *group)
 {
-    if (!group->changed) {
-        cgroup_get(group);
-        group->changed = 1;
-        group->changed_next = changed_groups;
-        changed_groups = group;
-    }
-}
+    while (late_groups) {
+        uint32_t flags = spin_lock_irqsave(&refs_lock);
+        struct cgroup *late = late_groups;
+        uint32_t count = late->late;
 
-/** Tell the watchers of the groups noted so far, with the big lock held. */
-static void events_flush(void)
-{
-    struct cgroup *group;
-    uint32_t flags;
-
-    for (;;) {
-        flags = css_set_lock_take();
-        group = changed_groups;
-        if (group) {
-            changed_groups = group->changed_next;
-            group->changed = 0;
-        }
-        css_set_lock_give(flags);
-        if (!group) {
-            return;
-        }
-        if (population_notify) {
-            population_notify(group);
-        }
-        cgroup_put(group);
-    }
-}
-
-void cgroup_events_tell(void)
-{
-    if (!changed_groups) {
-        return;
-    }
-    if (bkl_held()) {
-        events_flush();
-    } else {
-        wq_wake_all(&work_wq);
-    }
-}
-
-/** Whether the hierarchy's thread has work, read without the locks: the wake
- * after each addition makes it look again. */
-static int work_due(void *arg)
-{
-    (void)arg;
-    return changed_groups != NULL || dead_groups != NULL;
-}
-
-/** The hierarchy's thread, which holds the big lock but while it sleeps, as
- * Linux's cgroup_destroy_wq and kernfs_notify's work. */
-static void work_main(void)
-{
-    arch_irq_enable();
-    for (;;) {
-        (void)wq_wait_event_idle(&work_wq, work_due, NULL);
-        events_flush();
-        dead_pass();
+        late_groups = late->late_next;
+        late->late = 0;
+        spin_unlock_irqrestore(&refs_lock, flags);
+        refs_put(late, count);
     }
 }
 
