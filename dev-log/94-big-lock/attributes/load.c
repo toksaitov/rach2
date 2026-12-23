@@ -1,8 +1,8 @@
 /*
  * load: every call that changes attributes and sizes, statfs, listings,
- * names, mappings, opens and execs at once on a few files of an ext2 and a
- * tmpfs and of an overlay on each for SECONDS, with inotify
- * watching. Run as init; says what each process did, unmounts, powers off.
+ * names, mappings and opens at once on a few files of an ext2, a tmpfs and an
+ * overlay on each for SECONDS, with inotify watching. Run as init; says what
+ * all processes did, call by call, unmounts, powers off.
  */
 #define _GNU_SOURCE
 #include <errno.h>
