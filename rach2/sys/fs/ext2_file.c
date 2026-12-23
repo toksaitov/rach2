@@ -1378,11 +1378,12 @@ static void node_writes_wait(struct ext2_mount *em, struct ext2_node *n)
 /**
  * A node with an inode in the same block of the cache as inode `ino`'s, or
  * of `ino` itself, whose shared blocks are listed or not yet written, or
- * NULL. A write of that block puts its inode on the device, pointers and
- * all, so what the inode depends on must go first. A dying node is left
- * out: its inode is going, and a failed one has no inode. The caller holds
- * the big lock, which keeps the node table, and the lists are read under
- * `em->share_lock`.
+ * NULL; held for the caller, in the step that finds it under
+ * `em->table_lock`. A write of that block puts its inode on the device,
+ * pointers and all, so what the inode depends on must go first. A node whose
+ * last hold has gone is left out: its inode is going, and the cache looks at
+ * its lists itself (`table_names`); a failed one has no inode. The lists are
+ * read under `em->share_lock`.
  */
 static struct ext2_node *table_unsynced(struct ext2_mount *em, uint32_t ino)
 {
@@ -1390,28 +1391,30 @@ static struct ext2_node *table_unsynced(struct ext2_mount *em, uint32_t ino)
     uint32_t reach = BCACHE_BLOCK_BYTES / em->inode_size - 1;
     uint32_t first = (ino - 1) / em->ipg * em->ipg + 1;
     uint32_t last = first + em->ipg - 1;
-    uint32_t i;
+    struct ext2_node *found = 0;
+    uint32_t i, flags;
 
     first = ino - first > reach ? ino - reach : first;
     last = last > ino + reach ? ino + reach : last;
     last = last > em->inodes ? em->inodes : last;
-    for (i = first; i <= last; i++) {
+    flags = ext2_table_lock(em);
+    for (i = first; i <= last && !found; i++) {
         struct ext2_node *m = ext2_node_find(em, i);
-        uint32_t flags;
         int listed;
 
         if (!m || (m->state != N_LIVE && m->state != N_LOADING) ||
             ext2_inode_offset(em, i) >> BCACHE_BLOCK_SHIFT != table) {
             continue;
         }
-        flags = spin_lock_irqsave(&em->share_lock);
+        spin_lock(&em->share_lock);
         listed = m->nshared || m->shared_over || m->writing || m->unlisted;
-        spin_unlock_irqrestore(&em->share_lock, flags);
-        if (listed) {
-            return m;
+        spin_unlock(&em->share_lock);
+        if (listed && ext2_node_hold_live(m)) {
+            found = m;
         }
     }
-    return 0;
+    ext2_table_unlock(em, flags);
+    return found;
 }
 
 /**
@@ -1504,9 +1507,9 @@ static int table_write_ready(struct ext2_mount *em, struct ext2_node *n, uint64_
         writing = m->writing;
         spin_unlock_irqrestore(&em->share_lock, flags);
         if (lost || (m->mode & S_IFMT_) != S_IFREG_) {
+            ext2_put(em->mnt, m);
             break;
         }
-        ext2_node_ref(m, 1);
         rc = 0;
         if (writing) {
             node_writes_wait(em, m);

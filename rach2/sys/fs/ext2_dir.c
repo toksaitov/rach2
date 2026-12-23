@@ -2666,12 +2666,9 @@ static void inode_abandon(struct ext2_mount *em, struct ext2_node *n)
 /**
  * Mark node `c`, whose lock the caller holds and whose link count is 0,
  * as having no name, with its change time set: freed at once when the
- * caller's is its only hold, since nothing else can reach it, and
- * otherwise stored with its count of 0, for e2fsck to read it as deleted
- * after a crash, and freed at its last put. The count of holds is read
- * under the big lock, with the free begun in the same step, since only
- * `ext2_node_for` under it gives a new hold on a node nothing else holds.
- * 0, or -errno.
+ * caller's is its only hold (`ext2_node_claim`), since nothing else can reach
+ * it, and otherwise stored with its count of 0, for e2fsck to read it as
+ * deleted after a crash, and freed at its last put. 0, or -errno.
  */
 static int child_unlinked(struct ext2_mount *em, struct ext2_node *c)
 {
@@ -2680,7 +2677,7 @@ static int child_unlinked(struct ext2_mount *em, struct ext2_node *c)
 
     ext2_stamp(c, T_CTIME);
     c->unlinked = 1;
-    rc = c->refs == 1 ? ext2_release_inode(em, c) : ext2_inode_store(em, c);
+    rc = ext2_node_claim(c) ? ext2_release_inode(em, c) : ext2_inode_store(em, c);
     ext2_big_exit(big);
     return rc;
 }
