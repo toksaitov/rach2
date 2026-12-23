@@ -297,22 +297,25 @@ int tty_job_check(struct tty *t, int signo)
  * its sid is nonzero, and then delivers a signal to fg_pgid and fg_serial by
  * value, so a torn update (sid already set while fg_pgid is still 0) would
  * send a serial ^C or ^Z to group 0, which drops it. Under the lock the
- * stores are one step to that drain and to a master's write. The group's
- * numbers follow under the big lock.
+ * stores are one step to that drain and to a master's write.
  */
-void tty_set_session(struct tty *t, int sid, int pgid, uint64_t serial)
+void tty_set_owner(struct tty *t, int sid, int pgid, uint64_t serial)
 {
-    uint32_t flags;
+    uint32_t flags = tty_lock(t);
 
-    flags = tty_lock(t);
     t->sid = sid;
     t->fg_pgid = pgid;
     t->fg_serial = serial;
     tty_unlock(t, flags);
-    pid_nums_set(&t->fg_nums, (uint32_t)pgid);
     if (t == &console_tty && sid != 0 && serial_data_available()) {
         bkl_timer_in(&console_timer, 1); /* what was typed for no session */
     }
+}
+
+void tty_set_session(struct tty *t, int sid, int pgid, uint64_t serial)
+{
+    tty_set_owner(t, sid, pgid, serial);
+    pid_nums_set(&t->fg_nums, (uint32_t)pgid);
 }
 
 void tty_set_foreground(struct tty *t, int pgid, uint64_t serial)

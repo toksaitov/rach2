@@ -233,9 +233,15 @@ void tty_signal_group(int pgid, uint64_t serial, int signo);
 /**
  * Set `t`'s session and foreground group, the group `pgid` of the lifetime
  * `serial`, together, under its lock, so the console's interrupt-side
- * drain never runs between the stores. Used to claim the console (exec) and
- * to release a terminal (0, 0, 0). Called with the big lock held.
+ * drain never runs between the stores. A session that takes the console has
+ * what was typed for no session from the next tick on. The group's numbers
+ * (`fg_nums`) are the caller's to set. Called with the big lock held,
+ * interrupts on or off.
  */
+void tty_set_owner(struct tty *t, int sid, int pgid, uint64_t serial);
+
+/** `tty_set_owner`, and the group's numbers; 0, 0 and 0 release a terminal.
+ * Called with the big lock held. */
 void tty_set_session(struct tty *t, int sid, int pgid, uint64_t serial);
 
 /**
