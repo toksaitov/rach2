@@ -1446,6 +1446,70 @@ static void async_fsync_rows(void)
     async_fsync_links_row();
 }
 
+/* The second of two links that cross (`async_links_crossed_row`): its file,
+ * the directory that takes the name, and its result, 1 until it has run. */
+static struct {
+    void *file, *dir;
+    int rc;
+} crossed;
+
+extern void (*host_spin_hook)(struct spinlock *lock);
+
+/** Another processor's `link`, from beginning to end, just before the first
+ * link takes the lock its mark is kept under. */
+static void crossed_link(struct spinlock *lock)
+{
+    if (lock == &ext2_em_of(&mnt)->newdir_lock) {
+        host_spin_hook = 0;
+        crossed.rc = OPS->link(&mnt, crossed.dir, "l", crossed.file);
+    }
+}
+
+/**
+ * Two links in two directories cross on two processors: the second runs
+ * whole between the first's reading of the count of marks and its store of
+ * it (`link_note`). The removal of the second file's older name then still
+ * writes its new name first, so that a stop right after the removal leaves
+ * the file, synced before, a name.
+ */
+static void async_links_crossed_row(void)
+{
+    static unsigned char data[4096];
+    void *first, *a;
+    int rc, err;
+
+    if (!flush_row_mount()) {
+        flush_row_end();
+        return;
+    }
+    memset(data, 0x5c, sizeof(data));
+    crossed.rc = 1;
+    first = make_file(mnt.root, "one", &rc);
+    crossed.file = first ? make_file(mnt.root, "two", &rc) : 0;
+    rc = crossed.file ? write_at(crossed.file, data, sizeof(data), 0) : -EINVAL;
+    rc = rc == 0 ? OPS->mkdir(&mnt, mnt.root, "a", 0755) : rc;
+    rc = rc == 0 ? OPS->mkdir(&mnt, mnt.root, "b", 0755) : rc;
+    a = rc == 0 ? walk("/a", &err) : 0;
+    crossed.dir = a ? walk("/b", &err) : 0;
+    check(crossed.dir && OPS->sync(&mnt) == 0, "two files and two directories are on the medium");
+    if (crossed.dir) {
+        host_spin_hook = crossed_link;
+        rc = OPS->link(&mnt, a, "l", first);
+        host_spin_hook = 0;
+        check(rc == 0 && crossed.rc == 0, "each file takes a link, the second inside the first's");
+        check(OPS->unlink(&mnt, mnt.root, "two") == 0, "the second file loses its older name");
+        OPS->put(&mnt, crossed.dir);
+        OPS->put(&mnt, a);
+        OPS->put(&mnt, crossed.file);
+        OPS->put(&mnt, first);
+        drop_as_crash();
+        check(mount_ro() == 0 && file_is("/b/l", data, sizeof(data)),
+              "and a stop right after leaves it its newer one");
+        unmount_image();
+    }
+    flush_row_end();
+}
+
 /** The rows of the operations on names of a mount that writes back. */
 static void async_rows(void)
 {
@@ -1454,6 +1518,7 @@ static void async_rows(void)
     async_rename_had_row();
     async_rename_never_row();
     async_fsync_rows();
+    async_links_crossed_row();
     async_matrix_rows();
 }
 
