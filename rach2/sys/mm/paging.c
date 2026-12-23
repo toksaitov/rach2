@@ -7103,7 +7103,7 @@ struct fork_run {
  * child has by now, and empty the run. */
 static void fork_run_take(struct fork_run *f)
 {
-    frame_ref_some(f->phys, (1u << f->pages) - 1u);
+    frame_ref_some(f->phys, (1u << f->pages) - 1u, 1);
     rmap_add_run(f->dir, f->map, f->maps);
     f->pages = f->maps = 0;
 }

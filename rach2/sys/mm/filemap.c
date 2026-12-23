@@ -1158,6 +1158,32 @@ static uintptr_t disk_adopt(struct filemap *m, uint32_t pgoff, uintptr_t phys)
     return phys;
 }
 
+/** `disk_adopt` of each frame `phys[i]` that bit i of `which` names, lent by
+ * the file cache with a mapping's reference beside the file's, as page
+ * `first + i` of the disk file of `m`, which has none of these pages; the
+ * `count` pages from `first` on lie in two leaves at most. The leaves are
+ * looked at once for all of them, since a fault adopts a window of pages
+ * (`filemap_around_disk`) and a program's start makes thousands of such
+ * faults. Returns the pages the file has now, a bit each, with `phys[i]` 0
+ * for one that got no leaf. */
+static uint32_t disk_adopt_run(struct filemap *m, uint32_t first, uint32_t count, uint32_t which,
+                               uintptr_t *phys)
+{
+    uint32_t got;
+    int big =
+        !bkl_held() && !(shmem_has_leaf(m->sh, first) && shmem_has_leaf(m->sh, first + count - 1u));
+
+    lru_refault_run(dshare_key(m->ds), first, which, phys);
+    if (big) {
+        bkl_enter();
+    }
+    got = shmem_adopt_run(m->sh, first, which, phys);
+    if (big) {
+        bkl_exit();
+    }
+    return got;
+}
+
 /* Linux's mmap read-around: the pages a fault that finds its page absent
  * reads, its own among them, from half of them before it, the default
  * readahead window of 128 KiB (VM_READAHEAD_PAGES,
@@ -1207,7 +1233,7 @@ static int disk_page_find(struct filemap *m, const struct vfs_ref *file, uint32_
         frame_ref(*phys);
         return 0;
     }
-    if (m->ds->stores || filecache_lend(&m->entry, pgoff, 1, phys) == 0) {
+    if (m->ds->stores || filecache_lend(&m->entry, pgoff, 1, phys, 1) == 0) {
         return -EAGAIN;
     }
     *phys = disk_adopt(m, pgoff, *phys);

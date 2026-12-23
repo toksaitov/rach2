@@ -283,7 +283,6 @@ static struct rmap_rec *rec_put(uint32_t i)
     uint32_t place = (i - 1u) / RMAP_PER_BLOCK;
     struct rmap_block *b = &_blocks[place];
     struct rmap_rec *gone = NULL;
-    uint32_t flags = spin_lock_irqsave(&pool_lock);
     int full = !b->free && b->fresh == RMAP_PER_BLOCK;
 
     rec_at(i)->dir = NULL;

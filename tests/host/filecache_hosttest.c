@@ -732,7 +732,7 @@ static void row_fault_waits(void)
         check(reads_as(&wide_file, i, RA_FILL), "each of which the cache then has");
     }
     check(faulting.disk_waits == 1, "and the wait counts as one for a disk");
-    check(filecache_lend(&e, 3, 1, &lent) == 1, "the fault's page is lent to it");
+    check(filecache_lend(&e, 3, 1, &lent, 1) == 1, "the fault's page is lent to it");
     free_frame(lent);
     check(filecache_fault(&e, 3, 1, 5, 0) == 0 && waits == 1 && !ra_started,
           "a page the cache has is neither read nor waited for");

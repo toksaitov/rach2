@@ -91,7 +91,9 @@ struct rmap_new {
  * the page lists' taken once for all of them, as Linux's set_pte_range maps
  * a run of pages with one folio_add_file_rmap_ptes (mm/memory.c). A frame
  * joins its list after its chain's lock is let go, so the caller holds the
- * page-table lock, under which alone these records can go again.
+ * page-table lock, under which alone these records can go again, or gives
+ * frames that another entry it keeps from changing maps already, which are
+ * on their lists.
  */
 void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n);
 
