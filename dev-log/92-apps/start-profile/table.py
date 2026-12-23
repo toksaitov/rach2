@@ -201,8 +201,9 @@ def main(args):
     show("**Waits for the big lock, by who waited**", head, rows(2, ordered(2)), seconds)
     show("**Counts**", head, rows(0, ("requests", "MiB read", "minor faults")) + rows(3, ordered(3)),
          lambda v: "%d" % v)
-    show("**Calls that change a name or save a file**", head, rows(4, list(parts[0][4])),
-         lambda v: "%d" % v if isinstance(v, int) else "%.2f" % v)
+    if ordered(4):
+        show("**Calls that change a name or save a file**", head, rows(4, list(parts[0][4])),
+             lambda v: "%d" % v if isinstance(v, int) else "%.2f" % v)
     print("\n**The longest holds of the big lock**\n")
     for name, r in records:
         paths(name, r, symbols)

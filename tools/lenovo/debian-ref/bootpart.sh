@@ -1,11 +1,14 @@
 #!/bin/sh
-# Stage and restore the Debian boot while keeping both FAT copies on the Lenovo.
+# Stage and restore a boot of Linux, Debian's or another that boot.cfg names,
+# while keeping both FAT copies on the Lenovo.
 set -eu
 # Rach2's bootctl is rach2-bootctl on a root of NixOS, whose bootctl is
 # systemd's; a loop device comes from Rach2's loopctl or util-linux's losetup.
 bootctl=bootctl
 command -v rach2-bootctl > /dev/null && bootctl=rach2-bootctl
 state=/data/trial/debian-ref
+# The data partition, which a guest has at another number.
+data=${DATA:-/dev/disk0p6}
 mode=$1
 stage=${2:-}
 work=
@@ -126,9 +129,9 @@ arm()
 grep -Eq '(^| )rach2.slot=candidate( |$)' /proc/cmdline
 [ -c /dev/bootpart ]
 if grep -q ' /data ' /proc/mounts; then
-    grep -q '^/dev/disk0p6 /data ext2 ' /proc/mounts
+    grep -q "^$data /data ext2 " /proc/mounts
 else
-    mount -t ext2 /dev/disk0p6 /data
+    mount -t ext2 "$data" /data
     data_mounted=1
 fi
 mkdir -p /data/trial
