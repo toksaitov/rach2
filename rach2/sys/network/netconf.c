@@ -602,6 +602,32 @@ void netconf_ns_gone(const struct netns *ns)
     }
 }
 
+/** Make the settings of slot `slot` afresh for `nd` from its namespace's
+ * `default`. Packets on several processors may find them another's at once: the
+ * first makes them under `net_link_lock`, and the slot's names, which
+ * `conf4_of` compares, are written last, the index after the namespace. */
+static void conf4_afresh(int slot, const struct netdev *nd)
+{
+    uint32_t lock = net_link_enter();
+    const struct conf4_ns *ns;
+
+    if (conf4_index[slot] != nd->index || conf4_ns_at[slot] != nd->ns) {
+        conf4_index[slot] = 0;
+        k_barrier();
+        ns = conf4_ns_of(nd->ns);
+        if (ns) {
+            conf4_ifs[slot] = ns->dflt;
+        } else {
+            k_memset(&conf4_ifs[slot], 0, sizeof(conf4_ifs[slot]));
+        }
+        conf4_ifs[slot].set = 0;
+        conf4_ns_at[slot] = nd->ns;
+        k_barrier();
+        conf4_index[slot] = nd->index;
+    }
+    net_link_leave(lock);
+}
+
 /** The settings of `nd`, its namespace's `default`'s for an interface new to
  * its slot or come from another namespace, as Linux makes an in_device
  * afresh after a move, and its namespace's for a namespace's own `lo`; NULL
@@ -619,15 +645,7 @@ static struct conf4 *conf4_of(const struct netdev *nd)
         return 0;
     }
     if (conf4_index[slot] != nd->index || conf4_ns_at[slot] != nd->ns) {
-        ns = conf4_ns_of(nd->ns);
-        if (ns) {
-            conf4_ifs[slot] = ns->dflt;
-        } else {
-            k_memset(&conf4_ifs[slot], 0, sizeof(conf4_ifs[slot]));
-        }
-        conf4_ifs[slot].set = 0;
-        conf4_index[slot] = nd->index;
-        conf4_ns_at[slot] = nd->ns;
+        conf4_afresh(slot, nd);
     }
     return &conf4_ifs[slot];
 }

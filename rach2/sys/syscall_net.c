@@ -212,7 +212,7 @@ static int32_t dgram_sent(int r, int32_t len)
  * (`netconf_is_broadcast`), whose interfaces the datagram leaves by. */
 static int dgram_to_broadcast(const struct socket *sock, uint32_t dst)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     const struct netns *was = ip_ns;
     int yes;
 
@@ -548,7 +548,7 @@ static int inet_endpoint_in(const struct socket *sock, uintptr_t ptr, int len, i
             addr->scope = (uint32_t)sock->mif6; /* IPV6_MULTICAST_IF */
         if (!addr->scope)
             return -EINVAL;
-        flags = net_lock();
+        flags = net_enter();
         rc = socket_iface6(sock, (int)addr->scope) ? 0 : -ENODEV;
         net_unlock(flags);
         if (rc)
@@ -836,7 +836,7 @@ static int32_t netlink_bind_user(struct socket *sock, uintptr_t sa_ptr, int addr
     return netlink_bind(sock, SC_LE32(nl + 4), SC_LE32(nl + 8));
 }
 
-/** `socket_ns_reaches` inside the `net_lock` bracket it needs, since a
+/** `socket_ns_reaches` inside the bracket it needs, since a
  * namespace ends and its interfaces change in one. A socket of the first
  * namespace stays one and reaches any address. */
 static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
@@ -847,7 +847,7 @@ static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
     if (!socket_outside(sock)) {
         return 1;
     }
-    flags = net_lock();
+    flags = net_enter();
     reaches = socket_ns_reaches(sock, a, up);
     net_unlock(flags);
     return reaches;
@@ -864,7 +864,7 @@ static int sock_may_bind(const struct socket *sock, net_addr_t ip)
     if (net_addr_any(ip)) {
         return 1;
     }
-    flags = net_lock();
+    flags = net_enter();
     local = sock->type == SOCK_RAW ? net_addr_local(ip)
                                    : net_addr_local_in(sock->ns, ip, sock->type == SOCK_DGRAM);
     net_unlock(flags);
@@ -2012,7 +2012,7 @@ static int accept_ready(void *arg)
  * send chooses it: by the socket's address, the card SO_BINDTODEVICE names
  * and, for an IPv4 group, IP_MULTICAST_IF's (`net_addr_mcast4`), by the
  * routes of its namespace and its mark. Returns `net_addr_source`'s answer.
- * The caller holds net_lock.
+ * The caller is in a bracket.
  */
 static int sock_source(const struct socket *sock, net_addr_t dst, net_addr_t *from)
 {
@@ -2457,7 +2457,7 @@ static int32_t do_getsockname(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t sal
         sll[SOCKADDR_LL_PROTOCOL] = (uint8_t)((entry->sock->protocol >> 8) & 0xff);
         sll[SOCKADDR_LL_PROTOCOL + 1] = (uint8_t)(entry->sock->protocol & 0xff);
         SC_WLE32(sll + SOCKADDR_LL_IFINDEX, (uint32_t)ifindex);
-        flags = net_lock();
+        flags = net_enter();
         nd = netdev_by_index(ifindex);
         if (nd) {
             sll[SOCKADDR_LL_HATYPE] = (uint8_t)(NETDEV_TYPE(nd) & 0xff);
@@ -2482,7 +2482,7 @@ static int32_t do_getsockname(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t sal
         local_port = entry->sock->local_port;
         socket_unlock(entry->sock);
     } else if (net_addr_any(entry->sock->local_ip) && entry->sock->connected) {
-        uint32_t flags = net_lock();
+        uint32_t flags = net_enter();
         int rc = sock_source(entry->sock, entry->sock->remote_ip, &local_ip);
 
         net_unlock(flags);
