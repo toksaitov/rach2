@@ -163,6 +163,7 @@ The table in `rach2/sys/proc/Readme.md` stands, with the big lock as its row 2 u
 | 10 | ext2's table of inodes, then an inode's own lock | `inode_hash_lock`, `i_lock` (`fs/inode.c:46-62`) |
 | 10 | a process's record lock, over its `mm`, files, directories and namespaces, inside `tasklist_lock` | `task_lock` (`include/linux/sched/task.h:205-219`) |
 | 11 | a socket's lock, then a bucket of the connections, a neighbour, a device's queue | `sk_lock` (`net/core/sock.c:3729`), `neigh->lock` |
+| 12 | a thread's own scheduling lock, then the lock of its run queue, two queues in the order of their processors | `pi_lock`, `rq->__lock` (`kernel/sched/core.c:550-559`) |
 
 ## Interfaces fixed before parallel work
 
@@ -206,7 +207,7 @@ So each can be installed alone, and (c) can be taken back alone. A task is done 
 
 ### 94-2 Who holds what (fault 2; 3 tasks; waits for nothing)
 
-1. ext2's inodes in memory: a lock for the table, a lock and a count for each inode, and the states of one that is being read or freed, for which others wait.
+1. ext2's inodes in memory: a lock for the table, a lock and a count for each inode, and the states of one that is being read or freed, for which others wait. Done, 5d841ab72 on `later/ext2-inodes`. Its races found two older faults, both repaired there: a `mkdir`, a `syncfs` and a remount to read-only could wait for each other for ever, and a pass that wrote a mapped file's pages did not hold the file, so that on a full volume a removed file kept its blocks.
 2. Atomic counts of address spaces, descriptor tables, directories, namespaces and filters; the record's lock over the pointers to them.
 3. The list of processes under `tasklist_lock` or RCU in all 94 walks, those that sleep holding the process they stand on; rights in a record of their own.
 
@@ -250,13 +251,22 @@ So each can be installed alone, and (c) can be taken back alone. A task is done 
 
 1. Signals. 2. Ids and limits. 3. Scheduling. 4. Time and timers. 5. System V and message queues. 6. io_uring. 7. Reclaim, swap and the memory policies. 8. Mounts, after #6899. 9. FAT, exFAT, KRFFS, overlay and FUSE. 10. Terminals and input. 11. Cameras, the DRM's rest and the frame buffers. 12. KVM and VFIO.
 
-### 94-10 The lock (1 task; waits for all)
+### 94-10 The lock (1 task; waits for all but 94-11)
 
 `bkl_enter` and its counters, `bkl/*` in debugfs, the marks of what runs without it (`FILE_OPS_UNLOCKED`, `ISR_UNLOCKED`, `syscall_unlock`, `reads_unlocked`, `writes_unlocked`), row 2 of the order and `bkl_assert_held`, whose 17 places have become checks of the new locks.
 
+### 94-11 The run queues (2 tasks; waits for the sleepers' trees)
+
+`sched_lock` (`rach2/sys/proc/sched.c:41`) is one lock for the run queues of all processors. A wake or a switch on one processor stops every other one, whatever they run, and the walk over all sleepers holds it too. Linux has a lock in each queue (`struct rq`, `kernel/sched/sched.h:1120`). This is a fault of design like fault 1, in a smaller place. [The page on timers](timers-graphics.md) has it as the last step of its chapter 2. It begins once the sleepers have left their single list, since until then each interrupt walks them under this lock, and no lock of one queue covers threads of all.
+
+1. A lock for each thread, over its state, its policy and the processors it may use, as Linux's `pi_lock`. A wake takes it, waits until the thread has left its old processor, and only then chooses a queue (`try_to_wake_up`, `kernel/sched/core.c:4137`). What reads or moves a thread takes it and then the queue's lock, and looks again whether the thread is still there (`task_rq_lock`, `core.c:743`). The 28 takes of `sched_lock` in 11 files outside `sched.c` are sorted here: which need a thread, which a queue and which only a count.
+2. A lock for each queue. A switch takes its own processor's alone. The balance takes threads off the busier queue under that queue's lock, marks them as moving, and puts them on its own under its own, never both at once (`detach_tasks` and `attach_tasks`, `kernel/sched/fair.c:9823`, `9988`). Where two are needed, they are taken in the order of the processors (`double_rq_lock`, `core.c:703`). Our choice of a real-time thread reads the lists of all processors (`sched_find_rt`). It becomes Linux's push and pull between queues (`kernel/sched/rt.c`).
+
+First the wait for `sched_lock` is counted, as the big lock's is, since nobody has measured it. The step is done when a wake and a switch take no lock that another processor's queue needs, and when the time of a byte's way between two processors stays the same beside other pairs that do the same.
+
 ### The order
 
-94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them.
+94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns, written on `later/timers`, and on one queue for work that may sleep, which follows there (#6898). 94-11 follows the sleepers' trees and holds up no other step.
 
 ## The proof
 
@@ -270,12 +280,13 @@ All of it runs in guests with their disks in memory, on 2 and 4 processors and o
 | 94-7 | connect, accept, close and reset beside each other; a route, an address and a card taken away under traffic |
 | 94-8 | a stick pulled while it is written; every interrupt lost; a full log; `clockloadmusl` |
 | 94-9 | each part's own loads (`sigmusl`, `sigwakemusl`, `devptsracemusl`) |
+| 94-11 | a wake while the thread is still leaving its processor; a change of affinity, policy, nice value or group beside wakes and the balance; a signal beside a deadline; a real-time thread that becomes ready while every processor is busy |
 
 ## The size
 
-* 94-2 to 94-10 are 42 tasks: 34 of the ordinary size and the network's 8.
+* 94-2 to 94-11 are 44 tasks: 36 of the ordinary size and the network's 8.
 * Measured on 84: 18 tasks that took a part off the big lock were open for 1.4 h on average and 1.0 h in the middle, from 0.3 to 3.3 h. The longest were the tick's 3.3, signals 3.0 and Unix sockets 2.9 h. The whole of 84 took 14 days, with its games, its review and the faults found on the way.
-* A guess from that: 34 tasks at 1.4 h are 48 h of one worker. The network's are taken at 2 h each, near the longest of 84, so 16 h. As much again goes to races and repairs. The sum is 128 h of one worker, of which the network is 32, or 32 h of four workers when none waits.
+* A guess from that: 36 tasks at 1.4 h are 50 h of one worker. The network's are taken at 2 h each, near the longest of 84, so 16 h. As much again goes to races and repairs. The sum is 132 h of one worker, of which the network is 32, or 33 h of four workers when none waits.
 * Least sure are the network and the drivers.
 
 ## Risks and guards
