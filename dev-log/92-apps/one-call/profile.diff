@@ -1,0 +1,94 @@
+diff --git a/rach2/sys/syscall_fs.c b/rach2/sys/syscall_fs.c
+index e714249cef..4881f90efc 100644
+--- a/rach2/sys/syscall_fs.c
++++ b/rach2/sys/syscall_fs.c
+@@ -2812,11 +2812,16 @@ static void path_drop_dot(char *path, int end)
+  * `*outside` says whether the directory is outside the process's root. The
+  * page keeps the directory as the walk's start (`path_buf_set_dir`).
+  */
++static uint64_t one_total, one_copy, one_try, one_join, one_reverse, one_open;
++static unsigned one_count;
++static int one_active;
++
+ static int join_fd_dir(char *pathbuf, uint32_t size, int len, int dirfd, int *outside)
+ {
+     fd_entry_t *entry = fd_get(current_proc->fds, dirfd);
+     char *dirpath;
+     int r;
++    uint64_t begin = one_active ? arch_cycles() : 0;
+ 
+     if (!entry) {
+         return -EBADF;
+@@ -2826,6 +2831,9 @@ static int join_fd_dir(char *pathbuf, uint32_t size, int len, int dirfd, int *ou
+         return -ENOMEM;
+     }
+     r = fd_dir_path(entry, dirpath, VFS_PATH_MAX, outside);
++    if (one_active) {
++        one_reverse += arch_cycles() - begin;
++    }
+     if (r == 0 && entry->type == FD_TYPE_SYNTH_DIR && entry->ofd) {
+         path_buf_set_dir(pathbuf, entry->ofd->synth_mnt, entry->ofd->synth_node, dirpath);
+     } else if (r == 0 && entry->ofd && entry->ofd->vmnt) {
+@@ -7081,6 +7089,10 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
+     char *path;
+     int end = 0, big, absolute;
+     int32_t rc;
++    uint64_t begin, t;
++
++    one_active = dirfd >= 0 && current_proc && current_proc->pid == 1;
++    begin = one_active ? arch_cycles() : 0;
+ 
+     if ((flags & (O_CREAT | O_DIRECTORY | O_PATH)) == (O_CREAT | O_DIRECTORY)) {
+         return -EINVAL;
+@@ -7093,6 +7105,8 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
+         return -EFAULT;
+     }
+     rc = user_text(upath, &path);
++    t = one_active ? arch_cycles() : 0;
++    if (one_active) one_copy += t - begin;
+     if (rc != 0) {
+         return rc;
+     }
+@@ -7102,6 +7116,7 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
+     }
+     big = !bkl_held();
+     rc = big ? open_unlocked(dirfd, path, flags, end) : CALL_LOCKED;
++    if (one_active) one_try += arch_cycles() - t;
+     if (rc != CALL_LOCKED) {
+         path_buf_put(path);
+         return rc;
+@@ -7109,17 +7124,34 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
+     if (big) {
+         bkl_enter();
+     }
++    t = one_active ? arch_cycles() : 0;
+     rc = absolute ? 0 : join_path_at(path, VFS_PATH_MAX, dirfd, (int)k_strlen(path), &end);
++    if (one_active) one_join += arch_cycles() - t;
++    t = one_active ? arch_cycles() : 0;
+     if (rc >= 0) {
+         rc = open_named(path_name(path), flags, mode, end);
+         if (rc >= 0 && !open_is_tmpfile(flags)) {
+             open_done(rc, path_name(path), flags);
+         }
+     }
++    if (one_active) one_open += arch_cycles() - t;
+     path_buf_put(path);
+     if (big) {
+         bkl_exit();
+     }
++    if (one_active) {
++        one_total += arch_cycles() - begin;
++        if (++one_count == 71808) {
++            klog(KLOG_INFO, "onecall", "profile: count %u total %u copy %u try %u join %u reverse %u open %u us",
++                 one_count, (unsigned)timer_cycles_us(one_total),
++                 (unsigned)timer_cycles_us(one_copy), (unsigned)timer_cycles_us(one_try),
++                 (unsigned)timer_cycles_us(one_join), (unsigned)timer_cycles_us(one_reverse),
++                 (unsigned)timer_cycles_us(one_open));
++            one_count = 0;
++            one_total = one_copy = one_try = one_join = one_reverse = one_open = 0;
++        }
++        one_active = 0;
++    }
+     return rc;
+ }
+ 
