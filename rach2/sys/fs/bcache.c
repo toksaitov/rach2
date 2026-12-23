@@ -761,6 +761,7 @@ static void set_clean(struct bbuf *b)
     b->level = 0;
     b->dirtied = 0;
     b->entry = 0;
+    b->only = 0;
     b->need = 0;
     waits_clear(b);
     ndirty--;
@@ -1358,6 +1359,8 @@ struct sync_scope {
     int hold_afters;      /* and its `after` blocks, which a `first` left must precede */
     int reclaim;          /* it leaves what a reclaim may not write (`write_barred`) */
     unsigned levels;      /* remaining rounds that may flush for the next level */
+    int only;             /* it writes the blocks `bcache_entry_only` noted alone, */
+    uint64_t but;         /* and not this one, or ~0 */
 };
 
 /** Whether `b` is a block its device writes last (`bcache_sync_last`). */
@@ -3294,45 +3297,45 @@ uint64_t bcache_dirtied(block_device_t *dev, uint64_t blk)
     return dirtied;
 }
 
+int bcache_entry_only(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags = cache_lock();
+    struct bbuf *b = index_find(dev, blk);
+    int noted = b && b->only;
+
+    if (b && b->dirty) {
+        b->only = 1;
+    }
+    cache_unlock(flags);
+    return noted;
+}
+
 /** The earliest dirtied of `dev`'s directory blocks on `list` that went dirty
- * at `upto` or before, or NULL. `wb_lock` is held. */
+ * at `upto` or before, with `only` set of those `bcache_entry_only` noted but
+ * the block `but`, or NULL. `wb_lock` is held. */
 static const struct bbuf *entry_oldest(const struct dirty_list *list, const block_device_t *dev,
-                                       uint64_t upto)
+                                       uint64_t upto, int only, uint64_t but)
 {
     const struct bbuf *b;
 
     for (b = list->tail; b && b->dirtied <= upto; b = b->dirty_prev) {
         stat_visits++;
-        if (b->dev == dev && b->entry) {
+        if (b->dev == dev && b->entry && (!only || (b->only && b->blk != but))) {
             return b;
         }
     }
     return 0;
 }
 
-/* The dirty lists run from the earliest mark, so the first block found on
- * each is its oldest; a write the disk answered without its flush is looked
- * for only when no dirty block is left. A block written in two classes may
- * have held entries at either. */
-uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk)
+/** The least of `at`, unless 0, and the marks at which `dev`'s directory
+ * blocks went dirty, at `upto` or before, that the disk answered and no flush
+ * has covered: 1 when such a write found no room in the list, 0 for none. A
+ * block written in two classes may have held entries at either. */
+static uint64_t entries_unflushed(const block_device_t *dev, uint64_t upto, uint64_t at)
 {
-    const struct bbuf *b, *f;
-    uint64_t at = 0;
-    uint32_t flags;
+    uint32_t flags = cache_lock();
     int i;
 
-    *blk = ~(uint64_t)0;
-    wb_take();
-    b = entry_oldest(&dirties, dev, upto);
-    f = entry_oldest(&firsts, dev, upto);
-    if (!b || (f && f->dirtied < b->dirtied)) {
-        b = f;
-    }
-    if (b) {
-        *blk = b->blk;
-        at = b->dirtied;
-    }
-    flags = cache_lock();
     if (dev->writes_lost > dev->writes_flushed) {
         at = 1;
     }
@@ -3345,8 +3348,42 @@ uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk)
         }
     }
     cache_unlock(flags);
+    return at;
+}
+
+/* The dirty lists run from the earliest mark, so the first block found on
+ * each is its oldest; a write the disk answered without its flush is looked
+ * for only when no dirty block is left. */
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk)
+{
+    const struct bbuf *b, *f;
+    uint64_t at = 0;
+
+    *blk = ~(uint64_t)0;
+    wb_take();
+    b = entry_oldest(&dirties, dev, upto, 0, 0);
+    f = entry_oldest(&firsts, dev, upto, 0, 0);
+    if (!b || (f && f->dirtied < b->dirtied)) {
+        b = f;
+    }
+    if (b) {
+        *blk = b->blk;
+        at = b->dirtied;
+    }
+    at = entries_unflushed(dev, upto, at);
     wb_give();
     return at;
+}
+
+int bcache_only_pending(block_device_t *dev, uint64_t upto, uint64_t but)
+{
+    int pending;
+
+    wb_take();
+    pending = entry_oldest(&dirties, dev, upto, 1, but) || entry_oldest(&firsts, dev, upto, 1, but);
+    pending = pending || entries_unflushed(dev, upto, 0) != 0;
+    wb_give();
+    return pending;
 }
 
 int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
@@ -3887,6 +3924,7 @@ static int mark(struct bbuf *b, int tag, uint64_t owner, int level)
         b->owner = owner;
         b->level = level;
         b->entry = 0;
+        b->only = 0;
         kin_update(b);
     }
     cache_unlock(flags);
@@ -4116,6 +4154,7 @@ static void version_keep(struct bbuf *b, struct bbuf *v)
     v->owner = b->owner;
     v->level = b->level;
     v->entry = b->entry;
+    v->only = b->only;
     v->dirtied = b->dirtied;
     v->touched = b->touched;
     v->waits = b->waits;
@@ -4484,7 +4523,8 @@ static int sync_wants(const struct bbuf *b, int pass, const struct sync_scope *s
 {
     return b->dirty && (pass != 0 || b->order == BCACHE_ORDER_FIRST) &&
            (pass != 1 || !follows(b)) && (!scope->since || b->dirtied <= scope->since) &&
-           (!scope->owner || b->owner == scope->owner) && !sync_leaves(b, scope);
+           (!scope->owner || b->owner == scope->owner) &&
+           (!scope->only || (b->only && b->blk != scope->but)) && !sync_leaves(b, scope);
 }
 
 /**
@@ -5099,6 +5139,32 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
     scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
     wb_give();
+    big_back(big);
+    return rc;
+}
+
+/* The last pass of a sync alone, since a directory's entries are no `first`
+ * and nearly all of them wait for an inode. */
+int bcache_sync_only(block_device_t *dev, uint64_t upto, uint64_t but)
+{
+    struct sync_scope scope;
+    int rc, big;
+
+    if (dev->flags & BLOCK_WRITES_HALTED) {
+        return -EIO;
+    }
+    k_memset(&scope, 0, sizeof(scope));
+    big = big_out();
+    wb_take();
+    scope.only = 1;
+    scope.but = but;
+    scope.since = upto;
+    scope.flags = unflushed_flags(dev);
+    scope.first_flags = scope.flags;
+    scope.levels = SYNC_LEVELS;
+    rc = sync_pass(dev, 2, &scope);
+    wb_give();
+    rc = rc != 0 ? rc : bcache_flush(dev);
     big_back(big);
     return rc;
 }
@@ -6111,7 +6177,7 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     uint32_t want = n < limit ? n : limit;
     uint32_t ready = 0;
     int budget = (int)want * 2;
-    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1, 0};
+    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
     int big = big_out();
 
     wb_take();

@@ -2237,6 +2237,59 @@ static void met_order_rows(void)
     bcache_invalidate(&wide);
 }
 
+/** Change entry block `blk` of `wide` after table block `table`, dirty. */
+static int entry_after(uint64_t blk, uint64_t table)
+{
+    int rc;
+
+    dirty_for(&wide, table, 0, 0);
+    rc = bcache_order_after(&wide, table);
+    rc = rc != 0 ? rc : change_entry(&wide, blk, 0x36);
+    bcache_order_end();
+    return rc;
+}
+
+/**
+ * Check on `wide` made a write-through disk that `bcache_sync_only` writes the
+ * entry blocks `bcache_entry_only` noted, each after its table block, with one
+ * flush between the two levels and one at the end; that it leaves the block it
+ * is told to, one with no note and one changed after the mark; and that
+ * `bcache_only_pending` asks for the same.
+ */
+static void only_rows(void)
+{
+    uint64_t upto;
+
+    bcache_invalidate(&wide);
+    bcache_set_limit(300);
+    wide.flags |= BLOCK_WRITE_THROUGH;
+    check(bcache_flush(&wide) == 0 && entry_after(50, 10) == 0 && entry_after(52, 12) == 0 &&
+              entry_after(54, 14) == 0 && entry_after(56, 16) == 0,
+          "four entry blocks, each after its table block");
+    check(bcache_only_pending(&wide, bcache_marks(), ~(uint64_t)0) == 0,
+          "of which none is waited for without a note");
+    check(!bcache_entry_only(&wide, 50) && !bcache_entry_only(&wide, 52) &&
+              !bcache_entry_only(&wide, 54) && bcache_entry_only(&wide, 50),
+          "three noted, and the first told of its note");
+    upto = bcache_marks();
+    check(entry_after(58, 18) == 0 && !bcache_entry_only(&wide, 58), "and a later one");
+    check(bcache_only_pending(&wide, upto, 54) == 1, "are waited for");
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_only(&wide, upto, 54) == 0 && writes_made == 4 && writes_lba[0] == 10 * 8 &&
+              writes_lba[1] == 12 * 8 && writes_lba[2] == 50 * 8 && writes_lba[3] == 52 * 8,
+          "two are written, both table blocks first");
+    check(blockmax_flushes == 2, "with a flush between the levels and one at the end");
+    check(dirty_now(&wide, 54) && dirty_now(&wide, 56) && dirty_now(&wide, 58),
+          "and the block told, the one not noted and the later one stay");
+    check(bcache_only_pending(&wide, upto, 54) == 0 &&
+              bcache_only_pending(&wide, upto, ~(uint64_t)0) == 1,
+          "none but the block told is waited for then");
+    wide.flags &= ~BLOCK_WRITE_THROUGH;
+    bcache_sync(&wide);
+    bcache_invalidate(&wide);
+}
+
 /** Take `wide` away from inside a write of it, and give the buffers this
  * empties back to the heap, as a shrink does. */
 static void gone_and_freed(void)
@@ -2605,6 +2658,7 @@ static void writeback_rows(void)
     run_flush_rows();
     sort_rows();
     met_order_rows();
+    only_rows();
     gone_order_rows();
     gone_shared_rows();
     order_flush_rows();

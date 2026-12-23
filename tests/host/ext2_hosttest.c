@@ -3515,8 +3515,7 @@ static void default_mount_row(void)
     check(g && OPS->sync(&mnt) == 0, "and a sync puts the file's name on the device");
     wlog_reset();
     f = g ? make_file(mnt.root, "plain", &rc) : 0;
-    check(f && write_at(f, block, sizeof(block), 0) == 0 && wlog_n == 0,
-          "a second create and write of three blocks send the device nothing");
+    check(f && wlog_n == 0, "a second create sends the device nothing");
     g1 = wlog_n;
     gone.lba = g ? node_table_lba(g, &gone.slot) : 0;
     check(g && OPS->unlink(&mnt, mnt.root, "gone") == 0 && wlog_n == g1,
@@ -3526,6 +3525,8 @@ static void default_mount_row(void)
     }
     check(neither_sent(g1, root * 8, gone.lba),
           "the last put of its file sends neither the root's entries nor the table block");
+    check(f && write_at(f, block, sizeof(block), 0) == 0 && neither_sent(g1, root * 8, gone.lba),
+          "nor does a write of three blocks to the second");
     flushes = flush_n;
     check(f && OPS->fsync(&mnt, 0) == 0 && wlog_n > 0 && flush_n > flushes,
           "and an fsync writes them and flushes the disk");

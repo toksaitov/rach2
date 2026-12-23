@@ -41,14 +41,16 @@ int ext2_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 }
 
 /** The `release` of `vfs_ops`, at a description's last close: drain a
- * batch holding its node, record an error if the device went away, and
- * drop the hold `ext2_open` took. */
+ * batch holding its node, record an error if the device went away, list the
+ * file for the next removal of a name (`ext2_closed_note`), and drop the hold
+ * `ext2_open` took. */
 void ext2_release(struct vfs_mount *mnt, void *handle)
 {
     struct ext2_handle *h = handle;
     struct ext2_node *node = h->node;
 
     ext2_writeback_close(ext2_em_of(mnt), node);
+    ext2_closed_note(ext2_em_of(mnt), node);
     if (h != &node->file_handle) {
         kfree(h);
     }

@@ -2171,16 +2171,17 @@ int ext2_path_sync(struct ext2_mount *em, const struct ext2_node *n, int *whole)
     return rc;
 }
 
-/** Note that a `link` gave a file that had a name another, just written. The
- * count is read before the lock, under which nothing calls the cache, so a
- * link on another processor may have stored a later one, which stays. */
-static void link_note(struct ext2_mount *em)
+/** Note in `*last`, the mount's `linked_at` or `only_at`, that a name was just
+ * written. The count is read before the lock, under which nothing calls the
+ * cache, so a call on another processor may have stored a later one, which
+ * stays. */
+static void name_mark(struct ext2_mount *em, uint64_t *last)
 {
     uint64_t at = bcache_marks();
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
 
-    if (at > em->linked_at) {
-        em->linked_at = at;
+    if (at > *last) {
+        *last = at;
     }
     spin_unlock_irqrestore(&em->newdir_lock, flags);
 }
@@ -2211,6 +2212,250 @@ static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
             return bcache_flush(em->dev); /* covers every write before it: all of them */
         }
         rc = bcache_sync_block_ordered(em->dev, blk);
+    }
+    return rc;
+}
+
+/*
+ * The names a last name's removal waits for. The removal reaches the device
+ * before its call returns, and a new name else waits in the cache half a
+ * minute, so that a power cut left neither a file copied and removed nor its
+ * copy, and after a `git gc` neither the branch's file nor the packed one it
+ * went to. So every name given before that is the only one the medium could
+ * find a file's bytes by goes first, with its path, its inode and the bytes
+ * written to the file so far (`names_commit`). So does every file closed since
+ * the last such removal, since bytes may follow a name that is there already
+ * (`ext2_closed_note`). Linux's ext4 keeps the names in this order by its
+ * journal, and leaves the bytes for later.
+ *
+ * Such a name is a symbolic link's, or a regular file's that has no other name
+ * known to be on the medium (`name_only`): its first, and each more until
+ * `names_commit` has put those before it there. The name of a directory, a
+ * socket, a pipe or a device node keeps no bytes and waits for the flusher,
+ * but for the directories on the path of a name that does. So does a second
+ * name of a file whose first is on the medium: `links_commit` writes it before
+ * the first may go.
+ */
+
+/** Whether the removal of the last name of `n`, whose lock the caller holds,
+ * takes bytes from the medium: it is a symbolic link, or a regular file but for
+ * an empty one the medium cannot hold bytes of either, made in this node's life
+ * and never written, or read from an inode the device has as it is. */
+static int name_keeps_bytes(struct ext2_mount *em, const struct ext2_node *n)
+{
+    uint32_t type = n->mode & S_IFMT_;
+
+    if (type != S_IFREG_) {
+        return type == S_IFLNK_;
+    }
+    return n->size != 0 || n->data_changes > 1 ||
+           (!n->made_here &&
+            bcache_dirtied(em->dev, ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT) != 0);
+}
+
+/**
+ * Note the name of `n` just written in directory `d`, in the cache blocks
+ * `blk` to `end`, when a later removal of a file's last name is to wait for it
+ * (`names_commit`): in those blocks and in each that names a directory of its
+ * path the medium may lack (`bcache_entry_only`), up to the first with the note
+ * already, since the path above that one had it before. While the medium may
+ * lack a name of a file whose node has left memory, every file counts as that
+ * one. The caller holds the locks of `d` and `n`, and a mount that writes back.
+ */
+static void name_only(struct ext2_mount *em, const struct ext2_node *d, struct ext2_node *n,
+                      uint64_t blk, uint64_t end)
+{
+    uint32_t type = n->mode & S_IFMT_, ino = d->ino, flags;
+    int depth, noted, first = n->nlink == 1;
+
+    if (type != S_IFREG_ && type != S_IFLNK_) {
+        return;
+    }
+    flags = spin_lock_irqsave(&em->newdir_lock);
+    noted = !first && type == S_IFREG_ && n->named_at <= em->only_sure &&
+            em->only_lost <= em->only_sure;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    if (noted) {
+        return;
+    }
+    n->made_here |= first;
+    n->named_at = bcache_marks();
+    for (; blk <= end; blk++) {
+        noted = bcache_entry_only(em->dev, blk);
+    }
+    for (depth = 0; !noted && depth < PATH_DEPTH; depth++) {
+        const struct ext2_newdir *e;
+
+        flags = spin_lock_irqsave(&em->newdir_lock);
+        e = *newdir_link(em, ino);
+        blk = e ? e->blk : 0;
+        ino = e ? e->dir : 0;
+        spin_unlock_irqrestore(&em->newdir_lock, flags);
+        if (ino == 0) {
+            break;
+        }
+        noted = bcache_entry_only(em->dev, blk);
+    }
+    name_mark(em, &em->only_at);
+}
+
+/** Note that node `n` leaves memory, and with it the mark of its file's names,
+ * none of which the medium may have yet (`name_only`). */
+void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n)
+{
+    if (n->named_at != 0 && !n->unlinked && (n->mode & S_IFMT_) == S_IFREG_) {
+        uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+
+        if (n->named_at > em->only_sure && n->named_at > em->only_lost) {
+            em->only_lost = n->named_at;
+        }
+        spin_unlock_irqrestore(&em->newdir_lock, flags);
+    }
+}
+
+/**
+ * List file `n`, which a description is letting go, for the next removal of a
+ * name (`names_commit`), when its bytes have changed since the last close that
+ * listed it and no `fsync` has covered them. The batch holds none of them any
+ * more (`ext2_writeback_close`). The fields are read without the file's lock:
+ * a write that races the close belongs to another description, whose own close
+ * lists the file.
+ */
+void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
+{
+    uint32_t changes = n->data_changes;
+    struct ext2_closed *e = 0;
+    uint64_t at;
+    uint32_t flags;
+    int i;
+
+    if (ext2_em_strict(em) || (n->mode & S_IFMT_) != S_IFREG_ || n->unlinked ||
+        changes == n->data_synced || changes == n->data_closed) {
+        return;
+    }
+    n->data_closed = changes;
+    at = bcache_marks();
+    flags = spin_lock_irqsave(&em->newdir_lock);
+    for (i = 0; i < EXT2_CLOSED && (!e || em->closed[i].ino != 0); i++) {
+        if (em->closed[i].ino == n->ino || (!e && em->closed[i].ino == 0)) {
+            e = &em->closed[i];
+        }
+    }
+    if (e) {
+        e->ino = n->ino;
+        e->at = at;
+    } else {
+        em->closed_over = at;
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
+/** Copy the files listed with bytes the medium may lack to `list`, of
+ * EXT2_CLOSED, and the mark of the last that had no place to `*over`. Whether
+ * there is one. */
+static int closed_look(struct ext2_mount *em, struct ext2_closed *list, uint64_t *over)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    int i, any;
+
+    k_memcpy(list, em->closed, sizeof(em->closed));
+    *over = em->closed_over;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    any = *over != 0;
+    for (i = 0; i < EXT2_CLOSED; i++) {
+        any |= list[i].ino != 0;
+    }
+    return any;
+}
+
+/** Take the files `closed_look` gave, now on the medium, off the list, but for
+ * one closed again since. */
+static void closed_forget(struct ext2_mount *em, const struct ext2_closed *list, uint64_t over)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    int i;
+
+    for (i = 0; i < EXT2_CLOSED; i++) {
+        if (em->closed[i].ino == list[i].ino && em->closed[i].at == list[i].at) {
+            em->closed[i].ino = 0;
+        }
+    }
+    if (em->closed_over == over) {
+        em->closed_over = 0;
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
+/**
+ * Write to the device what file `ino` left dirty at its last close: its part
+ * of its inode's table block, with the bitmaps and the new blocks that part
+ * names before it, then the bytes it changed or added inside a block it had,
+ * which no inode waits for. No lock of the file is held: a write that races
+ * this lands on either side. The caller flushes. 0; 1 when the part cannot go
+ * alone (`bcache_sync_slot`) and the caller writes the whole device; or
+ * -errno.
+ */
+static int closed_write(struct ext2_mount *em, uint32_t ino)
+{
+    int rc = bcache_sync_slot(em->dev, ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT, ino);
+
+    return rc != 0 ? rc : bcache_sync_owned(em->dev, ino);
+}
+
+/** Write to the device the files `closed_look` gave but `ino`, each alone, or
+ * the whole device as a sync does when one had no place in the list or cannot
+ * go alone. The caller flushes. 0, or -errno. */
+static int closed_commit(struct ext2_mount *em, const struct ext2_closed *list, uint64_t over,
+                         uint32_t ino)
+{
+    int i, rc = over != 0;
+
+    for (i = 0; rc == 0 && i < EXT2_CLOSED; i++) {
+        if (list[i].ino != 0 && list[i].ino != ino) {
+            rc = closed_write(em, list[i].ino);
+        }
+    }
+    return rc == 1 ? bcache_sync(em->dev) : rc;
+}
+
+/**
+ * Put on the medium what the removal of the last name of file `ino` waits for:
+ * the files closed since the last such removal, with their bytes
+ * (`ext2_closed_note`), and the names given so far (`name_only`), but for
+ * those in the cache block `blk` of the removal itself, which go with it in
+ * one write. Nothing once the medium has them. The caller holds the lock of
+ * the directory `blk` is of, so that nobody else changes the block, and no
+ * buffer. 0, or -errno.
+ */
+static int names_commit(struct ext2_mount *em, uint64_t blk, uint32_t ino)
+{
+    struct ext2_closed list[EXT2_CLOSED];
+    uint64_t over, upto;
+    int closed = closed_look(em, list, &over);
+    int clean, done, rc = 0;
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+
+    upto = em->only_at;
+    done = upto <= em->only_sure || (upto <= em->only_done && em->only_but == blk);
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    if (done && !closed) {
+        return 0;
+    }
+    clean = bcache_dirtied(em->dev, blk) == 0;
+    if (closed || bcache_only_pending(em->dev, upto, blk)) {
+        rc = ext2_writeback_drain(em);
+        rc = rc == 0 && closed ? closed_commit(em, list, over, ino) : rc;
+        rc = rc != 0 ? rc : bcache_sync_only(em->dev, upto, blk); /* which flushes */
+    }
+    if (rc == 0) {
+        closed_forget(em, list, over);
+        flags = spin_lock_irqsave(&em->newdir_lock);
+        if (clean && upto > em->only_sure) {
+            em->only_sure = upto;
+        }
+        em->only_done = upto;
+        em->only_but = blk;
+        spin_unlock_irqrestore(&em->newdir_lock, flags);
     }
     return rc;
 }
@@ -2356,6 +2601,9 @@ static int name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_n
         bcache_entry_waited(em->dev, end);
     }
     name_note(em, d, n, off, len, rc == 0 ? how : DIR_NOW);
+    if (!ext2_em_strict(em)) {
+        name_only(em, d, n, off >> BCACHE_BLOCK_SHIFT, end);
+    }
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFDIR_) {
         newdir_named(em, n->ino, d->ino, off >> BCACHE_BLOCK_SHIFT);
     }
@@ -2734,7 +2982,7 @@ static int dir_remove_new(struct ext2_mount *em, struct ext2_node *d, uint32_t a
         return rc;
     }
     dir_changed(d);
-    rc = ext2_write_unnamed(em, off, raw, len);
+    rc = ext2_write_unnamed(em, off, raw, len, 0);
     if (rc != 0) {
         return rc;
     }
@@ -2792,20 +3040,48 @@ static int removal_write(struct ext2_mount *em, struct ext2_node *d, uint32_t at
     return ext2_write_bytes(em, r->off, r->raw, r->len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
 }
 
-/** Remove the entry `sc` at byte `at` of `d`, whose predecessor in its block
- * is at `prev_at` (`removal_ready`), kept in the cache when `name_unwritten`
- * proves the device never had it. `gone` is the node if this was its only
- * name before the operation, or NULL to require the removal on the device. 0,
- * or -errno. */
+/** Put on the medium what the removal `r` of the last name of `gone` waits for
+ * (`names_commit`), or nothing for a NULL `gone`, a file that keeps another
+ * name or one without bytes. 0, or -errno. */
+static int removal_first(struct ext2_mount *em, const struct ext2_node *gone,
+                         const struct ext2_removal *r)
+{
+    if (!gone || gone->nlink != 1 || !name_keeps_bytes(em, gone)) {
+        return 0;
+    }
+    return names_commit(em, r->off >> BCACHE_BLOCK_SHIFT, gone->ino);
+}
+
+/**
+ * Remove the entry `sc` at byte `at` of `d`, whose predecessor in its block is
+ * at `prev_at` (`removal_ready`), kept in the cache when `name_unwritten`
+ * proves the device never had it. `gone` is the node if this was its only name
+ * before the operation, or NULL to require the removal on the device. An
+ * unlink's, with a count of 1 still, whose name the device may have, goes
+ * after the names it waits for (`removal_first`), and in the cache only when
+ * no write of the block came since `name_noted` answered. 0, or -errno.
+ */
 static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
                          const struct ext2_scan *sc, struct ext2_node *gone)
 {
     struct ext2_removal r;
     int rc = removal_ready(em, d, at, prev_at, sc, &r);
 
-    if (rc == 0) {
-        rc = removal_write(em, d, at, &r);
+    if (rc != 0) {
+        return rc;
     }
+    rc = 1;
+    if (gone && gone->nlink == 1 && name_noted(em, d, gone)) {
+        rc = ext2_write_unnamed(em, r.off, r.raw, r.len, d->named_dirtied);
+        if (rc == 0) {
+            dir_hint_removed(em, d, at, r.room);
+        }
+    }
+    if (rc == 1) {
+        rc = removal_first(em, gone, &r);
+        rc = rc == 0 ? removal_write(em, d, at, &r) : rc;
+    }
+
     if (rc != 0) {
         return rc;
     }
@@ -2813,17 +3089,20 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
 }
 
 /** Remove an entry as `dir_remove_at` does that names a file with other
- * names, or one whose free may follow (`free_follows`), and keep the removal
- * back in the cache, with the operation's later changes ordered after it
- * (`removal_keep`), or write it at once without memory for that. 0, or
- * -errno. */
+ * names, or one whose free may follow (`free_follows`), after what the removal
+ * of a last name waits for (`removal_first`), and keep the removal back in the
+ * cache, with the operation's later changes ordered after it (`removal_keep`),
+ * or write it at once without memory for that. 0, or -errno. */
 static int dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
-                           uint32_t prev_at, const struct ext2_scan *sc)
+                           uint32_t prev_at, const struct ext2_scan *sc,
+                           const struct ext2_node *gone)
 {
     struct ext2_removal r;
     int rc = removal_ready(em, d, at, prev_at, sc, &r);
-    int kept = rc == 0 ? removal_keep(em, d, r.off >> BCACHE_BLOCK_SHIFT) : rc;
+    int kept;
 
+    rc = rc == 0 ? removal_first(em, gone, &r) : rc;
+    kept = rc == 0 ? removal_keep(em, d, r.off >> BCACHE_BLOCK_SHIFT) : rc;
     if (kept < 0) {
         return kept;
     }
@@ -2904,7 +3183,11 @@ static int dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     raw[6] = (uint8_t)sc->name_len;
     raw[7] = (em->incompat & EXT2_INCOMPAT_FILETYPE) ? (uint8_t)ext2_ftype_of(n->mode) : 0;
     rc = ext2_write_bytes(em, off, raw, 8, WRITE_THROUGH | WRITE_KIND(READ_DATA));
-    return rc == 0 ? dir_commit(em, off, 8, DIR_NOW) : rc;
+    rc = rc == 0 ? dir_commit(em, off, 8, DIR_NOW) : rc;
+    if (rc == 0 && !ext2_em_strict(em)) {
+        name_only(em, d, n, off >> BCACHE_BLOCK_SHIFT, off >> BCACHE_BLOCK_SHIFT);
+    }
+    return rc;
 }
 
 /** Whether directory `d` has nothing but `.` and `..`, into `*empty`; 0, or
@@ -3464,8 +3747,10 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * it as deleted (`child_unlinked`). A name in a directory block the device
  * has had no name in goes in the cache alone (`dir_remove_new`). For any
  * other, a file with other names loses this one after those are on the
- * medium (`links_commit`), and the removal is kept back in the cache
- * (`removal_keep`), the last name's too where the free may follow it
+ * medium (`links_commit`), and a last name, whose file has bytes, after every
+ * name given before that is the only one of a file there (`names_commit`),
+ * unless the device never had it (`name_noted`). The removal is kept back in
+ * the cache (`removal_keep`), the last name's too where the free may follow it
  * (`free_follows`), but for a file whose lower count the file-write batch
  * would store later with no order after it. Once the entry is gone the
  * call has happened, and a failed store of the times or of the count fails
@@ -3505,7 +3790,7 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
         keep = (gone ? free_follows(em, n) && !name_noted(em, d, n) : !ext2_em_strict(em)) &&
                !ext2_writeback_keeps(em, n);
         if (rc == 0) {
-            rc = keep ? dir_remove_kept(em, d, at, prev, &sc)
+            rc = keep ? dir_remove_kept(em, d, at, prev, &sc, gone)
                       : dir_remove_at(em, d, at, prev, &sc, gone);
         }
     }
@@ -3687,7 +3972,8 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
         keep = rc == 1 && free_follows(em, c);
     }
     if (rc == 1) {
-        rc = keep ? dir_remove_kept(em, d, at, prev, &sc) : dir_remove_at(em, d, at, prev, &sc, 0);
+        rc = keep ? dir_remove_kept(em, d, at, prev, &sc, 0)
+                  : dir_remove_at(em, d, at, prev, &sc, 0);
     }
     if (rc == 0) {
         ext2_node_nlink_set(c, 0);
@@ -3748,7 +4034,7 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
         return rc;
     }
     if (!first) {
-        link_note(em);
+        name_mark(em, &em->linked_at);
     }
     n->linkable = 0;
     ext2_stamp(d, T_MTIME | T_CTIME);
