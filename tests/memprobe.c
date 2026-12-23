@@ -52,7 +52,8 @@
  * least once for each 16 MiB, by the holds `bkl/calls` charges to it, and
  * where the holds are timed, by a calibrated invariant counter, which
  * `bkl_hold_max_us` of /proc/stat shows, no record of `bkl/long` may be a
- * hold of 16 ms or more charged to either; under QEMU's emulator nothing is
+ * hold charged to either of 16 ms or more past the time the host took the
+ * processor away in it (its `steal_us`); under QEMU's emulator nothing is
  * timed, and the probe says so. Each call must give back the frame of every
  * page of the range, by the free memory just before and after it. It prints
  * the holds, the waiter's calls and the longest of them for the record, as
@@ -571,13 +572,21 @@ static long next_number(const char **p)
     return digits ? v : -1;
 }
 
-/** Fail when `bkl/long` has a record of a hold charged to madvise or
- * munmap: each record line is `clock_us age_us steal_us gap_us cpu pid comm
- * vector syscall pc[8]`, and the ring ends at the line `ticks N lost M`. */
+/* The longest hold of the big lock a zap may have, in microseconds, which is
+ * the age from which `bkl/long` keeps one. */
+#define ZAP_HOLD_US 16000
+
+/** Fail when `bkl/long` has a record of a hold charged to madvise or munmap
+ * that lasted `ZAP_HOLD_US` without the host's part of it, and print the
+ * host's part of any other: each record line is `clock_us age_us steal_us
+ * gap_us cpu pid comm vector syscall pc[8]`, and the ring ends at the line
+ * `ticks N lost M`. A host whose processors are shared, or that a quota
+ * stops, keeps a guest's processor from running for tens of milliseconds,
+ * whatever the kernel does. */
 static void zap_holds(void)
 {
     const char *line, *p;
-    long vector, nr;
+    long age, steal, vector, nr;
     int field;
 
     if (read_text("/sys/kernel/debug/bkl/long") < 0) {
@@ -589,12 +598,26 @@ static void zap_holds(void)
     }
     while (*line == '\n' && line[1] != 0 && line[1] != 't') {
         p = ++line;
-        for (field = 0; field < 7; field++) {
+        (void)next_number(&p); /* clock_us */
+        age = next_number(&p);
+        steal = next_number(&p);
+        for (field = 3; field < 7; field++) {
             (void)next_number(&p);
         }
         vector = next_number(&p);
         nr = next_number(&p);
         if (vector == VECTOR_SYSCALL && (nr == SYS_MADVISE || nr == SYS_MUNMAP)) {
+            if (age - steal < ZAP_HOLD_US) {
+                print("MEMPROBE ZAP: a hold of ");
+                print_num((unsigned long)age);
+                print(" us, ");
+                print_num((unsigned long)steal);
+                print(" of them the host's\n");
+                while (*line != '\n' && *line != 0) {
+                    line++;
+                }
+                continue;
+            }
             while (*p != '\n' && *p != 0) {
                 p++;
             }
