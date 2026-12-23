@@ -8,6 +8,7 @@
 #include "../lib/kdef.h"
 #include "../lib/kint.h"
 #include "../lib/ksignal.h"
+#include "../lib/rbtree.h"
 #include "../lib/rcu.h"
 #include "../fs/fd.h"
 #include "../mm/vm.h"
@@ -987,6 +988,9 @@ struct process {
     struct userns *userns;
     struct pidns *pidns;
     uint32_t nspid[NS_LEVELS];
+    /* Its place in the tree of each PID namespace it is in, by level, the
+     * first's at 0 (`struct pidns`), while it has a number there. */
+    struct rb_node pid_order[NS_LEVELS];
     struct pid_held *pid_keep;
     struct nsset *nsset;
 
@@ -1246,7 +1250,8 @@ void proc_set_last_pid(uint32_t pid);
 /*
  * The list lock, Linux 6.12's tasklist_lock: it covers `proc_list`, the
  * pid index, the indexes by process group, by session, by parent and by
- * tracer, and each thread group's list of its threads. Every change of
+ * tracer, the tree of each PID namespace's numbers, and each thread group's
+ * list of its threads. Every change of
  * them, a record's publication and its free, a change of parent, tracer,
  * group or session, and the exchange of ids at exec, is made under the big
  * lock and under this lock as a writer, so a walk under the big lock alone
@@ -1396,6 +1401,27 @@ process_t *get_process(uint32_t pid);
  * (`proc_exchange_pids`).
  */
 process_t *get_process_ref(uint32_t pid);
+
+struct pidns;
+/**
+ * The record with the least number at or above `nr` in the PID namespace
+ * `ns`, a thread, an unfinished fork and a record being freed among them, or
+ * NULL past the last; found down the tree of the namespace's numbers, as
+ * Linux 6.12's find_ge_pid finds it in the IDR. So a listing goes on from the
+ * number it gave last, whatever has ended since. The caller holds the big
+ * lock or the list lock.
+ */
+process_t *pid_order_from(const struct pidns *ns, uint32_t nr);
+
+/** The record after `p` in the order of the numbers of `ns`, or NULL for the
+ * last. The caller has held the lock since it found `p`. */
+process_t *pid_order_next(const struct pidns *ns, const process_t *p);
+
+/** Put `p`, whose number in `ns` was just given, in the namespace's tree, or
+ * take it out before the number goes. The caller holds the list lock as a
+ * writer. */
+void pid_order_add(struct pidns *ns, process_t *p);
+void pid_order_del(struct pidns *ns, process_t *p);
 
 /** Take one more reference to `p`, which the caller keeps already: by a
  * reference of its own, or by the big lock or the list lock while `p` is

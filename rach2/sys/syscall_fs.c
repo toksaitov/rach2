@@ -24036,9 +24036,11 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
  * descriptor's record `sd`, its kind, pid and tid: fills name/ino/dtype and
  * returns 1, or 0 past the end. "." and ".." are at 0 and 1 of every
  * directory. The n-th entry is at position n, except in a process's `fd` and
- * `fdinfo` directories, where a descriptor is at its number plus 2 and the
- * entry is the first at `*pos` or after it (`synth_proc_dirent`); `*pos` is
- * set to the position of the entry given.
+ * `fdinfo` directories, where a descriptor is at its number plus 2
+ * (`synth_proc_dirent`), and in /proc, where a process is at its number after
+ * the places of all the files (`procfs_next_pid`): there the entry is the
+ * first at `*pos` or after it, and `*pos` is set to the position of the entry
+ * given.
  *
  * /dev, the root of the devfs mount `dev`, NULL outside it
  * (`synth_dev_mount`), lists first the mounts that
@@ -24128,9 +24130,10 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
         return synth_net_dirent(kind == VNODE_PROC_NET_STAT_DIR, n, name, ino, dtype);
     }
     if (kind == VNODE_PROC_DIR) {
+        const int globals = (int)(sizeof(synth_proc_globals) / sizeof(synth_proc_globals[0]));
         int count = 0, i;
 
-        for (i = 0; i < (int)(sizeof(synth_proc_globals) / sizeof(synth_proc_globals[0])); i++) {
+        for (i = 0; n < globals && i < globals; i++) {
             if (sd->view.only_pids && !synth_proc_of_pids(synth_proc_globals[i].name)) {
                 continue;
             }
@@ -24142,16 +24145,18 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
             }
         }
         {
-            int p = procfs_nth_pid(n - count, &sd->view);
+            uint32_t number = n > globals ? (uint32_t)(n - globals) : 0;
+            int pid = procfs_next_pid(&number, &sd->view);
             struct vpath vp;
 
-            if (p < 0) {
+            if (pid < 0) {
                 return 0;
             }
-            synth_u32_str(name, (uint32_t)p);
+            *pos = 2 + globals + (int)number;
+            synth_u32_str(name, number);
             vp.kind = VNODE_PROC_PID;
             vp.tid = 0;
-            *ino = procfs_ino_node(&vp, procfs_resolve_pid(p, sd->view.pidns_ino));
+            *ino = procfs_ino_node(&vp, pid);
             *dtype = DT_DIR;
             return 1;
         }

@@ -5046,6 +5046,7 @@
         {"assertion_id": "shm-link-unlink-enotdir", "checks": "In /dev/shm, unlink and rename of a link named with a trailing slash are ENOTDIR.", "source": "program"},
         {"assertion_id": "dev-types", "checks": "The d_type of every entry of /dev and /dev/pts matches lstat or is DT_UNKNOWN, with named types for /dev/null and the others.", "source": "program"},
         {"assertion_id": "proc-types", "checks": "The d_type of every entry of /proc and several of its directories matches lstat or is DT_UNKNOWN, with a named type for /proc/self.", "source": "program"},
+        {"assertion_id": "proc-list-ended", "checks": "A listing of /proc read a record at a time gives the last of five processes when the first, the third and the fourth end after the third was read.", "source": "program"},
         {"assertion_id": "root-bin-types", "checks": "With a directory argument, the d_type of every entry of / and /bin of that root matches lstat.", "source": "program"},
         {"assertion_id": "cpuinfo", "checks": "/proc/cpuinfo is a record of processor 0 with its flags.", "source": "program"},
         {"assertion_id": "self-mounts", "checks": "/proc/self/mounts is /proc/mounts.", "source": "program"},
