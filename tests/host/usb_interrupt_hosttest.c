@@ -58,9 +58,14 @@ static int scheduler_on;
 static int big_lock_held;
 static int pass_held;
 static int wakes;
-/* Whether the last step ran with interrupts on and with both locks held. */
+/* Whether the last step ran with interrupts on, under the passes' mutex alone,
+ * and its call of a driver (`usb_call_begin`) under the big lock too; and the
+ * microseconds the step's own work, its call and a take of the big lock are
+ * to last. */
 static int step_irq_on;
-static int step_locked;
+static int step_alone;
+static int step_called;
+static uint32_t step_us, call_us, take_us;
 static int fails;
 
 #define CHECK(what, condition)                                  \
@@ -140,6 +145,12 @@ void kirq_restore(uint32_t flags)
 /* The tick count the clock stands on, which only the gap rows move. */
 volatile uint64_t kernel_ticks;
 
+/** Return the row's tick count. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+
 /** Advance the service clock with the row's explicit ticks. */
 int64_t rtc_monotonic_ns(void)
 {
@@ -164,9 +175,10 @@ int sched_is_enabled(void)
     return scheduler_on;
 }
 
-/** Count a hold of the big lock. */
+/** Count a hold of the big lock, got after `take_us`. */
 void bkl_enter(void)
 {
+    now_us += take_us;
     big_lock_held++;
 }
 
@@ -411,13 +423,18 @@ int xhci_interrupt_note(struct xhci_ctrl *hc)
 }
 
 /** Count the milliseconds passed on, note the locks and the interrupt flag
- * the step runs with, and make `late_vector` pending, as a message that
- * arrives during the step. */
+ * the step runs with, call a driver as the core does, and make `late_vector`
+ * pending, as a message that arrives during the step. */
 void usb_core_step(uint32_t elapsed_ms)
 {
     stepped_ms += elapsed_ms;
     step_irq_on = kirq_enabled();
-    step_locked = big_lock_held == 1 && pass_held;
+    step_alone = big_lock_held == 0 && pass_held;
+    now_us += step_us;
+    usb_call_begin();
+    step_called = big_lock_held == 1 && pass_held;
+    now_us += call_us;
+    usb_call_end();
     if (late_vector >= 0) {
         pending_vector = late_vector;
     }
@@ -619,6 +636,25 @@ static void check_sources(void)
     CHECK("an empty drain does not count", usb_fallback_count() == 1);
 }
 
+/** usb/pump's figures of a pass whose step, call and take of the big lock last
+ * a known time each, 31 us after the interrupt it is for. */
+static void check_figures(void)
+{
+    reset(1);
+    controllers[0].messages = 1;
+    usb_interrupts_start();
+    step_us = 200;
+    call_us = 40;
+    take_us = 9;
+    usb_msi_handler(NULL);
+    now_us += 31;
+    usb_serve_idle();
+    CHECK("the longest step is the whole of it", pump_step_max == 249);
+    CHECK("the longest hold and wait are the call's", pump_hold_max == 40 && pump_wait_max == 9);
+    CHECK("the longest delay is from the interrupt", pump_delay_max == 280);
+    step_us = call_us = take_us = 0;
+}
+
 /**
  * The thread's side: the handler's and a request's wake, the rest that
  * leaves the stack to the timer's looks, what a look and other LEDs ask for,
@@ -640,10 +676,14 @@ static void check_thread(void)
     usb_serve_idle();
     CHECK("a second in which nothing moved is a rest", usb_quiet);
 
+    kernel_ticks += IDLE_LOOK_TICKS;
     usb_poll();
     CHECK("the timer looks at every controller at rest",
           controllers[0].looks == 1 && controllers[1].looks == 1);
     CHECK("and asks for nothing when it finds nothing", !usb_work && wakes == 0);
+    kernel_ticks += IDLE_LOOK_TICKS - 1;
+    usb_poll();
+    CHECK("nor looks again before a tenth of a second", controllers[0].looks == 1);
     leds = 2;
     CHECK("other LEDs ask for a look at once", usb_idle_ticks() == 1);
     usb_poll();
@@ -658,7 +698,7 @@ static void check_thread(void)
     usb_kick();
     CHECK("a request wakes the thread", usb_work && !work_interrupt && wakes == 2);
     usb_poll();
-    CHECK("and the timer leaves the stack to it", controllers[0].looks == 2);
+    CHECK("and the timer leaves the stack to it", controllers[0].looks == 1);
     usb_serve_idle();
     CHECK("a pass takes up what was asked", !usb_work && usb_quiet);
     usb_msi_handler(NULL);
@@ -668,6 +708,7 @@ static void check_thread(void)
     CHECK("and its events are no fallback", usb_fallback_count() == 0 && usb_quiet);
 
     controllers[1].found = 1;
+    kernel_ticks += IDLE_LOOK_TICKS;
     usb_poll();
     CHECK("a look that finds something wakes the thread", usb_work && wakes == 4);
     controllers[1].events = 1;
@@ -698,8 +739,8 @@ static void check_thread(void)
  * configured, an interrupt the handler acknowledged whose events the next
  * pass takes, a pass after a gap of five ticks, which passes their
  * milliseconds on, and one after a gap of a second, which passes on
- * USB_PASSED_MAX_MS; and the thread's side (`check_thread`). Return 1 when a
- * row failed.
+ * USB_PASSED_MAX_MS; the figures of a pass (`check_figures`); and the thread's
+ * side (`check_thread`). Return 1 when a row failed.
  */
 int main(void)
 {
@@ -783,14 +824,16 @@ int main(void)
     usb_serve_idle();
     CHECK("a pass after a gap of five ticks passes their milliseconds on",
           advanced_ms == 5u * (1000u / TICK_HZ) && stepped_ms == 5u * (1000u / TICK_HZ));
-    CHECK("a step runs with interrupts on, under both locks", step_irq_on && step_locked);
-    CHECK("which the pass gives back", big_lock_held == 0 && !pass_held);
+    CHECK("a step runs with interrupts on, without the big lock", step_irq_on && step_alone);
+    CHECK("which a call of a driver alone is made under", step_called);
+    CHECK("and both locks are given back", big_lock_held == 0 && !pass_held);
     advanced_ms = stepped_ms = 0;
     kernel_ticks += TICK_HZ;
     usb_serve_idle();
     CHECK("a second in which nobody looked is not charged whole",
           advanced_ms == USB_PASSED_MAX_MS && stepped_ms == USB_PASSED_MAX_MS);
 
+    check_figures();
     check_thread();
 
     if (fails) {

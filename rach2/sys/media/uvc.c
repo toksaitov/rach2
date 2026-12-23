@@ -138,11 +138,11 @@ struct uvc_xfer {
 #define UVC_STREAM_FAILED  2
 
 /*
- * A camera. The USB thread's passes (`attach`, `completion`, `gone`,
- * `detach`) and the V4L2 calls in process context share it, and both hold
- * the big lock, so neither runs in the middle of the other
- * (`../usb/Readme.md`). The video device owns the camera record, and the
- * function keeps its reference to the video device until `detach`.
+ * A camera. The USB thread's passes (`attach`, `completion`, `gone`, `detach`)
+ * and the V4L2 calls in process context share it, and both hold the big lock,
+ * which the core takes for each of the four, so neither runs in the middle of
+ * the other (`../usb/Readme.md`). The video device owns the camera record, and
+ * the function keeps its reference to the video device until `detach`.
  */
 struct uvc_camera {
     struct usb_function *function; /* NULL from `detach` on */

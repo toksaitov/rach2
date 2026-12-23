@@ -5,7 +5,7 @@
  * controller's. The core hands a configured hub here; this driver reads its
  * descriptor, powers its ports, watches its change endpoint, and answers the
  * core's port operations for the devices below it. Every call runs in a
- * pass of the USB thread, under the big lock.
+ * pass of the USB thread, which alone has the hubs' records.
  */
 #ifndef _USB_HUB_H_
 #define _USB_HUB_H_

@@ -485,7 +485,8 @@ static int timer_lock_take(int boot)
  * under the pool's lock, the end of a speaker's tone under the speaker's
  * lock, the i915's release of forcewake under its register lock, and
  * vkms's vblank timer under the device's locks and the core's vblank
- * locks, and the core's vblank timers under their lock and the core's vblank
+ * locks, the core's vblank timers under their lock and the core's vblank
+ * locks, and the USB stack's look for a lost interrupt under its controllers'
  * locks, as Linux runs a driver's timer under the driver's own lock
  * (`timer_list` and hrtimer callbacks, kernel/time/timer.c,
  * kernel/time/hrtimer.c). No lock is held and interrupts are off. Returns
@@ -508,7 +509,9 @@ static uint64_t timer_own_work(uint64_t t)
     vkms_tick();
     t = bkl_tick_charge(BKL_TICK_VKMS, t);
     drm_vblank_timer_tick();
-    return bkl_tick_charge(BKL_TICK_VBLANK, t);
+    t = bkl_tick_charge(BKL_TICK_VBLANK, t);
+    usb_poll();
+    return bkl_tick_charge(BKL_TICK_USB, t);
 }
 
 static void timer_service_rearm(void);
@@ -541,18 +544,17 @@ static void timer_netlink_work(void)
 /* The services the boot processor runs under the big lock, from the row
  * BKL_TICK_LOAD of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. */
 static void (*const timer_locked_parts[])(void) = {
-    timer_load_work, netdev_poll,   netconsole_tick,    ath9k_poll,    tcp_tick,
-    timer_ip_work,   ip6_tick,      timer_netlink_work, ip_loop_drain, usb_poll,
-    input_tick,      platform_tick, tty_console_poll,   klog_flush};
+    timer_load_work, netdev_poll,      netconsole_tick,    ath9k_poll,    tcp_tick,
+    timer_ip_work,   ip6_tick,         timer_netlink_work, ip_loop_drain, input_tick,
+    platform_tick,   tty_console_poll, klog_flush};
 
 /* The bit of row `row` in a set of rows. */
 #define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
 
 /* The rows whose services only look, IDLE_LOOK_TICKS apart, for what a lost
  * interrupt left, once their queries ask for no poll. Each look reads
- * registers of a device, and every root port's of a USB controller. */
-#define TICK_ROWS_LOOK \
-    (TICK_ROW_BIT(BKL_TICK_NETDEV) | TICK_ROW_BIT(BKL_TICK_ATH9K) | TICK_ROW_BIT(BKL_TICK_USB))
+ * registers of a device. */
+#define TICK_ROWS_LOOK (TICK_ROW_BIT(BKL_TICK_NETDEV) | TICK_ROW_BIT(BKL_TICK_ATH9K))
 
 /* The tick count of the last pass that ran the locked services, that of the
  * last look, and the rows of the services that asked for the next poll, a

@@ -34,6 +34,11 @@ struct hid_ids {
  * on Linux: its own report descriptor, event devices, reports and output
  * reports. A call that names an interface not taken does nothing, or
  * answers as its comment says.
+ *
+ * Every call is made in a pass over the USB stack, which alone changes an
+ * interface's state. Those that reach the input layer, the attaches,
+ * `hid_setup_finish`, `hid_report` and `hid_gone`, take the big lock for it
+ * themselves (`usb_call_begin`, usb.h); the others need no lock.
  */
 
 /**
@@ -85,13 +90,12 @@ int hid_attach_boot(int device, int iface, int kind, const struct hid_ids *ids);
 int hid_report_size(int device, int iface);
 
 /**
- * Take one report from interface `iface` of `device`, in a pass of the USB
- * thread, with interrupts off; `length` is how much arrived. In the report
- * protocol it is read as Linux reads one (`hid_input_report`). In the boot
- * protocol a keyboard's report goes to the input layer as the key events of
- * the keys that went down or came up since its last report, and a mouse's as
- * one packet of its buttons, movement and wheel (`mouse_report`); a boot
- * report shorter than its layout is dropped.
+ * Take one report from interface `iface` of `device`; `length` is how much
+ * arrived. In the report protocol it is read as Linux reads one
+ * (`hid_input_report`). In the boot protocol a keyboard's report goes to the
+ * input layer as the key events of the keys that went down or came up since
+ * its last report, and a mouse's as one packet of its buttons, movement and
+ * wheel (`mouse_report`); a boot report shorter than its layout is dropped.
  */
 void hid_report(int device, int iface, const uint8_t *report, int length);
 
@@ -112,7 +116,6 @@ int hid_output_size(int device, int iface);
  * LED field or a boot keyboard's one byte, when they differ from the report
  * last sent. Returns the report's bytes, or -1 for none: nothing differs,
  * the interface has no LED, or its LED report failed since it was taken.
- * Called from the USB stack's step.
  */
 int hid_output_report(int device, int iface, uint8_t *out, int size, int *value);
 

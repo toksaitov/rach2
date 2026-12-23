@@ -424,6 +424,7 @@ and a line follows for each part, in the order the tick runs them:
 .Ql i915 ,
 .Ql vkms ,
 .Ql vblank ,
+.Ql usb ,
 .Ql lock ,
 .Ql signals ,
 .Ql load ,
@@ -435,7 +436,6 @@ and a line follows for each part, in the order the tick runs them:
 .Ql ip6 ,
 .Ql netlink ,
 .Ql ip_loop ,
-.Ql usb ,
 .Ql input ,
 .Ql platform ,
 .Ql console ,
@@ -458,7 +458,7 @@ and a line follows for each part, in the order the tick runs them:
 and
 .Ql gap .
 .Pp
-The first ten run without the big lock:
+The first eleven run without the big lock:
 .Ql clock
 is the count of the tick and the clock's pass, which the boot processor's
 tick makes, or another processor's when the boot processor's is late,
@@ -474,12 +474,13 @@ tick that made the clock's pass; and
 .Ql block_request ,
 .Ql speaker ,
 .Ql i915 ,
-.Ql vkms
-and
+.Ql vkms ,
 .Ql vblank ,
-the core's vblank timers of the CRTCs without a vblank interrupt,
-are the boot processor's periodic services that take only locks of their
-own, on each of its ticks.
+the core's vblank timers of the CRTCs without a vblank interrupt, and
+.Ql usb ,
+the look ten times a second for what a lost interrupt of a USB controller
+left, are the boot processor's periodic services that take only locks of
+their own, on each of its ticks.
 .Ql lock
 is the tick's take of the big lock, its try and any wait, counted only on
 a tick that took the lock; a try that failed is counted in no row.
@@ -505,10 +506,9 @@ A pass between two ticks, for a service that polls each millisecond, runs
 that service and
 .Ql rearm
 alone, and
-.Ql netdev ,
-.Ql ath9k
+.Ql netdev
 and
-.Ql usb
+.Ql ath9k
 run ten times a second while interrupts announce all their devices do.
 .Ql nested
 counts the ticks whose locked part ran inside a hold that the code the
@@ -1007,15 +1007,18 @@ Lines of a name and a decimal number, the times in microseconds:
 the controllers' interrupts taken;
 .Ql passes ,
 the passes made;
+.Ql step_max_us ,
+the longest a pass took to step the devices after its drain, with
+interrupts on and without the big lock;
 .Ql hold_max_us ,
-the longest a pass held the big lock, which is its step of the devices,
-since its drain runs without it;
+the longest a pass held the big lock, which it takes for each call into
+the input layer or a class driver such as the camera's;
 .Ql wait_max_us ,
-the longest a pass waited for the big lock after its drain; and
+the longest a pass waited for the big lock before such a call; and
 .Ql delay_max_us ,
 the longest from the interrupt handler's entry to the end of the pass
 that served it.
-A write of anything sets the three longest times back to zero.
+A write of anything sets the four longest times back to zero.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,
