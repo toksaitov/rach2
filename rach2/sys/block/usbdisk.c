@@ -45,6 +45,7 @@
 #include "../timer.h"
 #include "../udelay.h"
 #include "../usb/msc.h"
+#include "../usb/usb.h"
 #include "block.h"
 #include "disk.h"
 #include "diskinfo.h"
@@ -227,8 +228,9 @@ static int may_sleep(void)
  *
  * The thread sleeps for each answer as any reader does. Before the first
  * thread, and in the kernel's own shell, the request is started and looked
- * at every millisecond instead, while the timer's pump moves the stack; the
- * request's own deadline ends the wait for a stick that never answers.
+ * at every millisecond instead, and the stack is served in between
+ * (`usb_serve_idle`); the request's own deadline ends the wait for a stick
+ * that never answers.
  */
 static int unit_read(void *ctx, uint64_t lba, uint32_t count, void *buf)
 {
@@ -249,6 +251,7 @@ static int unit_read(void *ctx, uint64_t lba, uint32_t count, void *buf)
         }
         while (!block_request_ended(r, generation, out, &status)) {
             k_udelay(1000);
+            usb_serve_idle();
         }
         if (status != 0) {
             return status;

@@ -83,10 +83,10 @@ struct usb_entry {
 static struct usb_entry *entries[USB_MAX_DEVICES];
 
 /* The generation of the device each entry shows, its interfaces made; 0
- * for none. The pump reads it (`usb_sysfs_published`). */
+ * for none. The passes read it (`usb_sysfs_published`). */
 static volatile uint32_t published[USB_MAX_DEVICES];
 
-/* The count of the pump's notes, which kinputd compares. */
+/* The count of the passes' notes, which kinputd compares. */
 static uint32_t change_count;
 
 /* Text built for a `show`, as far as the buffer's room goes. */

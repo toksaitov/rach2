@@ -847,9 +847,10 @@ The final lines are
 .Ql SPU: COUNT spurious
 and
 .Ql FBK: COUNT usb fallback ,
-for APIC spurious interrupts and USB timer drains that found work without
-an observed pending USB interrupt after any USB interrupt source was enabled.
-The USB pump checks each configured controller's MSI vector or PCI IRQ.
+for APIC spurious interrupts and passes of the USB stack that found work
+without an observed pending USB interrupt after any USB interrupt source was
+enabled.
+A pass checks each configured controller's MSI vector or PCI IRQ.
 A message still in transit can also increase the fallback count.
 .It Pa /proc/irq/N/smp_affinity
 The requested processor mask of enabled PCI message vector N, in hexadecimal,

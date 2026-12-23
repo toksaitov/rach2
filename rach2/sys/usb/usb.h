@@ -1,6 +1,6 @@
 /*
  * usb.h: the USB stack's entry points for the rest of the kernel: the
- * controller inventory, bring-up, the USB thread, the timer's turn, the
+ * controller inventory, bring-up, the USB thread, the timer's look, the
  * stop, and the keystroke latency record.
  */
 
@@ -33,38 +33,61 @@ void usb_report_controllers(void);
  * machine with no xHCI, or one whose firmware keeps it, is not an error: the
  * log says what happened and the kernel goes on without USB.
  *
- * Called once at boot, with interrupts on. It is the only part of the stack
- * that waits.
+ * Called once at boot, with interrupts on, and serves the stack itself while
+ * it waits. It is the only part of the stack that waits.
  */
 int usb_init(void);
 
 /**
- * Start the USB thread, kusbd, which the controllers' interrupts wake to
- * drain their event rings without the big lock and to step the devices
- * under it, and `usb-storage`, which makes disks of the sticks (usbdisk.h).
- * Called once init has its pid, as the other kernel threads are, under the
- * big lock; does nothing when no controller came up. Until kusbd runs, the
- * timer's pump drains what each interrupt was raised for.
+ * Start the USB thread, kusbd, which alone serves the stack from then on:
+ * the controllers' interrupts wake it to drain their event rings without the
+ * big lock and to step the devices under it, with interrupts on. It also
+ * starts `usb-storage`, which makes disks of the sticks (usbdisk.h). Called
+ * once init has its pid, as the other kernel threads are, under the big lock;
+ * does nothing when no controller came up or the threads run.
  */
 void usb_thread_start(void);
 
 /**
- * Run the stack: advance each controller's clock by the time since its last
- * advance, drain its events and step the devices.
+ * Have the USB thread make no more passes, and wait for the end of one under
+ * way. Called at shutdown, before the scheduler goes off for good, so that no
+ * pass is left half made when the controllers are stopped (`usb_stop`); no
+ * stick answers afterwards.
+ */
+void usb_thread_park(void);
+
+/**
+ * Ask the USB thread for a pass, for work an interrupt does not announce: a
+ * request handed to a stick or a class driver's request. From any context,
+ * with or without the big lock.
+ */
+void usb_kick(void);
+
+/**
+ * Serve the stack once, where no thread does: before init's first exec, and
+ * in the kernel's own shell, where the scheduler is off. For a context that
+ * waits for the stack, at each turn of its wait, with interrupts on. Does
+ * nothing while the USB thread runs or another context is serving.
+ */
+void usb_serve_idle(void);
+
+/**
+ * Look, while the stack rests, for what a lost interrupt left, and wake the
+ * USB thread when there is something, or when the keyboards are to show
+ * other LEDs. Nothing is drained and no device is stepped.
  *
- * Called from the boot processor's tick, with interrupts off, which skips
- * the call while another processor holds the big lock; it takes what the
- * controllers have left and returns, and does nothing before `usb_init` has
- * brought a controller up or after `usb_stop`.
+ * Called from the boot processor's tick, with interrupts off, as often as
+ * `usb_idle_ticks` asks; does nothing before `usb_init` has brought a
+ * controller up, after `usb_stop`, or while the thread polls or has work.
  */
 void usb_poll(void);
 
 /** Turn off every controller's interrupts and stop it, before the machine
- * halts or restarts; `usb_poll` does nothing afterwards. */
+ * halts or restarts; nothing serves the stack afterwards. */
 void usb_stop(void);
 
 /**
- * The number of timer drains that took events with no USB interrupt pending.
+ * The number of passes that took events with no USB interrupt pending.
  *
  * Counting starts when any USB interrupt source is enabled. A message
  * still in transit can increase this count. `/proc/interrupts` reports it.
@@ -74,10 +97,10 @@ uint32_t usb_fallback_count(void);
 /**
  * Note that a keystroke from this stack reached the input layer.
  *
- * Called by the HID driver after each code it hands on, inside the pump. It
+ * Called by the HID driver after each code it hands on, inside a pass. It
  * is the third of the four stamps the latency record prints; the fourth is
  * taken where a reader takes the byte. Only the latest keystroke is kept, and
- * one from a pump that took no events clears it, until the reader it woke is
+ * one from a pass that took no events clears it, until the reader it woke is
  * dispatched; from then to the read, a later code changes nothing.
  */
 void usb_stamp_wake(void);
@@ -96,10 +119,10 @@ void usb_stamp_read(void);
  * held, at USB bring-up. */
 void usb_stamp_init(int enabled);
 
-/** Record a pass of the pump, with interrupts off, before it delivers input:
- * `entry` is when the interrupt handler was last entered and `event` when
- * the drain ended, both in microseconds of `timer_now_us`; `msi` is whether
- * the controller's interrupt ran the pump, and `took` whether the drain took
+/** Record a pass, with interrupts off, before it delivers input: `entry` is
+ * when the interrupt handler was last entered and `event` when the drain
+ * ended, both in microseconds of `timer_now_us`; `msi` is whether the
+ * controller's interrupt asked for the pass, and `took` whether the drain took
  * events. */
 void usb_stamp_pump(uint32_t entry, uint32_t event, int msi, int took);
 

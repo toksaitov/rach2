@@ -8,9 +8,9 @@
  * driver's calls (`xhci.h`) and touches no register.
  *
  * Everything here is a state machine, and the reason is in `hcd.h`: the
- * completions are drained from the timer's handler and the controller's
- * interrupt, where a wait would stop the clock. So no step of enumeration
- * waits for the one before it. Each call to `usb_core_step` moves every
+ * completions of every device are drained by one thread, whose wait for one
+ * device would stop the others. So no step of enumeration waits for the one
+ * before it. Each call to `usb_core_step` moves every
  * device forward by one step, and a step that has not finished is looked at
  * again next time. An enumeration timeout starts cleanup. The device record
  * remains allocated until any outstanding slot-allocation command is resolved
@@ -34,6 +34,7 @@
 #include "hid.h"
 #include "hub.h"
 #include "msc.h"
+#include "usb.h"
 #include "xhci.h"
 #ifndef RACH2_HOSTTEST
 #include "../proc/wait_queue.h"
@@ -1497,10 +1498,11 @@ static void class_wake(void)
     wq_wake_all(&class_queue);
 }
 
-/** Sleep, in process context, until `done(arg)` holds. The pump runs
- * meanwhile, from the timer and the controllers' interrupts. */
+/** Have the USB thread take up what the caller has asked of it, and sleep,
+ * in process context, until `done(arg)` holds. */
 static void class_sleep(int (*done)(void *), void *arg)
 {
+    usb_kick();
     (void)wq_wait_event_nointr(&class_queue, done, arg);
 }
 #endif
@@ -3181,6 +3183,7 @@ static void report_ask(struct usb_device_state *d, int k)
  */
 static void step_running(struct usb_device_state *d)
 {
+    uint32_t flags;
     int k;
 
     class_step(d);
@@ -3206,7 +3209,9 @@ static void step_running(struct usb_device_state *d)
             return;
         }
         f->reports++;
+        flags = kirq_save(); /* the PS/2 keyboard's interrupt enters the input layer too */
         hid_report(d->index + 1, k, f->report_at, (int)(completion.length - completion.residual));
+        kirq_restore(flags);
     }
 
     output_step(d);

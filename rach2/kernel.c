@@ -2768,9 +2768,11 @@ static int shutdown_never(void *arg)
  * Scheduling is disabled next, so that a second caller cannot exist: the
  * timer does not switch away from a system call (`in_syscall`),
  * `sched_disable` covers the debug shell and the kernel threads, where it
- * would, and nothing returns from here to enter again. Nothing between the
- * unmount and `sched_disable` sleeps, so the caller is not switched away
- * between them.
+ * would, and nothing returns from here to enter again. Between the unmount
+ * and `sched_disable` only the wait for the USB thread's pass to end sleeps
+ * (`usb_thread_park`), after which nothing serves a stick; without a root on
+ * a disk to unmount, the page cache is flushed before it as well, so that
+ * what a stick is still owed reaches it.
  *
  * A KRFFS root on a disk is flushed and its dirty-mount flag cleared
  * (`krffs_disk_mark_clean`), and the clean-unmount line is printed only when
@@ -2831,6 +2833,10 @@ void kernel_shutdown(int how)
                  image_host->source);
         }
     }
+    if (!_krffs_on_disk && !root) {
+        (void)pc_sync();
+    }
+    usb_thread_park();
     sched_disable();
 
     if (_krffs_on_disk) {
@@ -4810,8 +4816,9 @@ void shell_reset_input(void)
  * here so piped commands work; serial CR is folded to newline. Waits for an
  * interrupt only when no command or serial input is ready, testing both with
  * interrupts off so that input arriving at the check wakes the wait. No
- * thread runs here, so the shell looks after the USB sticks itself
- * (`usbdisk_service`). Does not return.
+ * thread runs here, so the shell serves the USB stack (`usb_serve_idle`) and
+ * looks after its sticks (`usbdisk_service`) itself, at each turn, which the
+ * tick makes one a millisecond (`usb_idle_ticks`). Does not return.
  */
 void shell_loop(void)
 {
@@ -4872,6 +4879,7 @@ void shell_loop(void)
             }
         }
 
+        usb_serve_idle();
         (void)usbdisk_service();
         flags = kirq_save();
         if (!cmd_ready && !serial_data_available()) {
