@@ -15,7 +15,7 @@ entry hidden. Each login follows a logout and drop.py.
 program one second after the desktop's own mark that its panel has loaded. It
 prints the seconds from the login to that mark and to the drawn desktop, the
 first picture of which nine tenths are those of the last before the start, and
-the reader's lines with the time of each, on the clock of the start's own.
+the reader's lines up to the program's end, on the clock of the start's own.
 `beside` does the same with the start one second after the reader began, which
 is some seconds after the desktop is there, and without the reading as long
 after the login as the last time with it.
@@ -65,8 +65,10 @@ def lists():
 
 
 def reading():
-    """Whether the reader runs."""
-    return bool(sh("pgrep", "-x", "rach2-read-ahea"))
+    """Whether the reader runs, by its cgroup: a pgrep twice a second keeps a
+    processor busy enough that the reader rests until its time is up."""
+    return any(start.text(p).strip() for p in glob.glob(
+        "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/app.slice/%s/cgroup.procs" % (start.UID, start.UID, UNIT)))
 
 
 def logout():
@@ -183,9 +185,6 @@ def click(program, rounds, beside):
             print(sh(sys.executable, "-B", start.HERE + "/start.py", *STARTS[program], tag, BIN + program).strip())
             with open(start.OUT + tag + ".json", encoding="ascii") as f:
                 print("login: began at %.2f, the start %.2f s later" % (began, json.load(f)["uptime"] - began))
-            end = time.monotonic() + 125
-            while reading() and time.monotonic() < end:
-                time.sleep(0.5)
             lines(began)
             sys.stdout.flush()
 

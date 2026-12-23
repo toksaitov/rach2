@@ -257,7 +257,7 @@ def window(a, desk, before, t0, seconds):
         if a.k and a.u and now - t0 >= len(seconds):
             seconds.append(second())
         for h, top in desk.tops.items():
-            if h in before:
+            if before.get(h) is top:  # a closed window's handle is given again
                 continue
             seen.setdefault(h, [round(now - t0, 3), "", ""])[1:] = [top["title"], top["app_id"]]
             if (top["title"] or top["app_id"]) and want.search(top["title"] + "\t" + top["app_id"]):
@@ -295,7 +295,7 @@ def close(desk, before):
     """End the program as its close button does, then whatever is left;
     returns how many processes that were."""
     for _ in range(3):
-        for h in [h for h in desk.tops if h not in before]:
+        for h in [h for h, top in desk.tops.items() if before.get(h) is not top]:
             desk.wl.send(h, 5)
         desk.wl.roundtrip()
         end = time.monotonic() + 3
@@ -322,7 +322,7 @@ def main():
     a.k = a.k and not linux
     env = dict(x.split("=", 1) for x in text(RUN + "/env").split("\0") if "=" in x)
     desk = zoom.Desktop({k: env[k] for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")})
-    before = set(desk.tops)
+    before = dict(desk.tops)
     if a.k:
         with open(BKL + "profile", "w", encoding="ascii") as f:
             f.write("kernel")
