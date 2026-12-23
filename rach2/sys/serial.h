@@ -49,8 +49,8 @@ int serial_rx_service(int budget);
  * `serial_set_rx_notify` gave, when the ring holds a byte. */
 void serial_enable_rx_irq(void);
 
-/** Whether the receive interrupt is enabled, so that the port's bytes
- * arrive without the tick's reading. */
+/** Whether no byte waits for the tick's reading of the port: the receive
+ * interrupt is enabled, or the machine has no port. */
 int serial_rx_irq_on(void);
 
 /** Whether the receive interrupt's handler stopped at its pass limit with a
