@@ -1076,7 +1076,7 @@ static uint8_t resident_pages[2][PAGE_SIZE];
  * big lock. */
 static int unlocked_row;
 static const struct vfs_type unlocked_type = {
-    .name = "unlocked", .ops = &model_type_ops, .reads_unlocked = 1};
+    .name = "unlocked", .ops = &model_type_ops, .reads_unlocked = 1, .ends_unlocked = 1};
 /* The big lock's model (`compat/bkl_held.c`): whether a row stands for a
  * caller without it, and the code's takes since the row cleared them. */
 extern int bkl_host_free;

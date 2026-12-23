@@ -18,6 +18,7 @@
 #include "../mm/shmem.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/rcu.h"
@@ -786,17 +787,6 @@ static void tmpfs_hold(struct vfs_mount *mnt, void *node)
     (void)node_ref((struct tmpfs_node *)node, 1);
 }
 
-/** The `put` of tmpfs: one hold fewer, and the node freed when it has no
- * hold and no name left (`settle`). */
-static void tmpfs_put(struct vfs_mount *mnt, void *node)
-{
-    struct tmpfs_node *n = (struct tmpfs_node *)node;
-
-    (void)mnt;
-    (void)node_ref(n, -1);
-    settle(n);
-}
-
 /**
  * The `put_unless_last` of tmpfs: a hold given back without the big lock
  * when another stays or the node has a name. The last hold goes under the
@@ -827,6 +817,29 @@ static int tmpfs_put_unless_last(struct vfs_mount *mnt, void *node)
     }
     spin_unlock_irqrestore(&tm->walk, flags);
     return put;
+}
+
+/** The `put` of tmpfs: one hold fewer, and the node freed when it has no
+ * hold and no name left (`settle`). It takes the big lock, unless the caller
+ * holds it, for the last hold on a node with no name alone. A walk that took a
+ * hold meanwhile leaves the node to its own put. */
+static void tmpfs_put(struct vfs_mount *mnt, void *node)
+{
+    struct tmpfs_node *n = (struct tmpfs_node *)node;
+    int big;
+
+    if (tmpfs_put_unless_last(mnt, node)) {
+        return;
+    }
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
+    (void)node_ref(n, -1);
+    settle(n);
+    if (big) {
+        bkl_exit();
+    }
 }
 
 /** The `walk_attrs` of tmpfs, for a walk's questions of a node's type and of
@@ -2715,5 +2728,5 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* lookup_name */
 };
 
-const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,  1, 1, 0, 0, 0, 0,
-                                        0,       VFS_DIRECT_ANY, tmpfs_option};
+const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,   1, 1, 0, 0, 0, 0,
+                                        0,       VFS_DIRECT_ANY, tmpfs_option, 1};

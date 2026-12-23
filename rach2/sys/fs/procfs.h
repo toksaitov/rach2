@@ -504,8 +504,9 @@ uint32_t procfs_fd_link_ino(const struct vpath *vp, int id);
 void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, uint32_t uid,
                         uint32_t gid);
 
-/** Take `o` off the list of kept owners, if it is on it; at the last close
- * of the description that holds it, before its record is freed. */
+/** Take `o` off the list of kept owners, if it is on it, under the list's own
+ * lock; at the last close of the description that holds it, before its record
+ * is freed. */
 void procfs_owner_drop(struct synth_owner *o);
 
 /** The owner of a descriptor open on a file of /proc/<pid> or an fdinfo

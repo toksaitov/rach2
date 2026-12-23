@@ -272,7 +272,7 @@ static const struct vfs_ops cache_ops = {
     .hold_unless_gone = cache_hold_unless_gone,
 };
 static const struct vfs_type cache_type = {
-    .name = "cache", .ops = &cache_ops, .name_cache = 1, .reads_unlocked = 1};
+    .name = "cache", .ops = &cache_ops, .name_cache = 1, .reads_unlocked = 1, .ends_unlocked = 1};
 
 /** Print `message` and exit 2: a lock or reference invariant of the kernel
  * code failed. */
