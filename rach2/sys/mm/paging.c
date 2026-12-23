@@ -2935,51 +2935,6 @@ static int range_ready(struct mm *mm, uintptr_t start, uintptr_t end, int write)
     return 1;
 }
 
-/**
- * A kernel address, below USER_ADDR_MIN or at USER_ADDR_MAX and above, is
- * the kernel's own memory, which a file system's caller passes for a read
- * into a page or a program's image, and is always present; a user pointer
- * there never gets past `user_range_ok`. A range that starts in user space
- * and ends past it is not resident. The regions are walked under their
- * lock, taken only when that needs no wait (`mmap_read_trylock`), since the
- * caller may hold a file's lock, which comes first, or run with interrupts
- * off; a lock it cannot have now answers 0, and the caller brings the range
- * in with its own locks let go. The caller holds the big lock, which keeps
- * a present page present until it sleeps: every change of entries that
- * takes a page away or takes a right from it, an unmap, a protection
- * change, a move or a device's or a truncation's revocation, is made under
- * it (`unmap_user_range`, `paging_protect_range`, `paging_move_range`),
- * though the rest of the change of the regions is not. A fork's copy takes
- * the right to write away without the big lock, but in a space with other
- * users it begins only once the forking thread has held the big lock with the
- * regions' lock held to write (`fork_settle`): a step that began before that
- * has ended, and a check made after it answers 0 until the copy is over.
- */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
-{
-    uintptr_t end = addr + len;
-    struct mm *mm;
-    int ready;
-
-    if (len == 0 || (current_proc && proc_window_covers(current_proc, addr, len))) {
-        return 1;
-    }
-    if (addr < USER_ADDR_MIN || addr >= USER_ADDR_MAX) {
-        return 1;
-    }
-    if (end < addr || end > USER_ADDR_MAX || !current_proc || !current_proc->mm) {
-        return 0;
-    }
-    bkl_assert_held();
-    mm = current_proc->mm;
-    if (!mmap_read_trylock(mm)) {
-        return 0;
-    }
-    ready = range_ready(mm, addr, end, write);
-    mmap_unlock(mm);
-    return ready;
-}
-
 /** Let `mm`'s regions' lock go, which the caller holds once to read
  * (`mmap_may_drop`), wait under the big lock for the frames a page that was
  * refused one needs (`mem_call_wait`), and take the regions' lock again
@@ -3371,9 +3326,8 @@ struct cow_copy {
  * translation of the page could store to it with no fault, while another
  * went on reading the page it replaced after it was told of the store.
  * Linux's wp_page_copy clears the entry and flushes it before it sets the
- * new one for the same reason; here the page stays present, as code under
- * the big lock that found it so expects (`vm_resident`), and until the
- * flush no store of the process reaches either page.
+ * new one for the same reason; here the page stays present and may be read,
+ * and until the flush no store of the process reaches either page.
  */
 static void cow_install(page_dir_t *dir, struct cow_copy *c)
 {
@@ -6218,11 +6172,10 @@ uintptr_t alloc_user_page(page_dir_t *dir, uintptr_t virt_addr)
 }
 
 /*
- * The entries an unmap visits under one hold of the big lock, an absent
- * span of the directory counting as one, before it lets the lock go,
- * flushes the pages it marked and frees their frames: 2048 pages, 8 MiB,
- * rounded up to a whole leaf table, so that an unmap of 4 GiB is 512 holds
- * and as many flushes. Linux's zap gives way after each page table
+ * The entries an unmap visits, an absent span of the directory counting as
+ * one, before it flushes the pages it marked and frees their frames: 2048
+ * pages, 8 MiB, rounded up to a whole leaf table, so that an unmap of 4 GiB
+ * is 512 flushes. Linux's zap gives way after each page table
  * (zap_pmd_range's cond_resched) and flushes when its gather of pages fills
  * (tlb_flush_mmu).
  */
@@ -6253,7 +6206,7 @@ struct zap {
  * [`z->lo`, `z->hi`). A swap entry gives its slot back at once: the frame
  * it had goes only after the flush of the batch that took it, and a
  * translation left of it is dropped by the walk's own flush (`batch_late`).
- * The caller holds the big lock.
+ * The caller holds the space's lock as `unmap_user_range_as` says.
  */
 static void zap_mark(struct zap *z, uint32_t most)
 {
@@ -6305,29 +6258,6 @@ static void zap_mark(struct zap *z, uint32_t most)
     z->at = addr;
 }
 
-/** Move `z->at` past the entries that hold nothing, for a walk whose space
- * no fault can change meanwhile, to the first that holds something, a page
- * or a swap entry, or to the end, giving way after each table as the batches
- * do. Without the big lock. */
-static void zap_skip(struct zap *z)
-{
-    uintptr_t next;
-
-    while (z->at < z->end) {
-        const pte_t *table = user_span(z->mm->dir, z->at, z->end, &next);
-
-        for (; table && z->at < next; z->at += PAGE_SIZE) {
-            if (table[MMU_INDEX(z->at)] != 0) {
-                return;
-            }
-        }
-        z->at = next;
-        if (next < z->end) {
-            sched_give_way();
-        }
-    }
-}
-
 /** Clear each entry of [lo, hi) of `dir` that `zap_mark` marked going and
  * drop its frame's reference, once its translation has been flushed
  * everywhere. Without the big lock. */
@@ -6363,19 +6293,14 @@ static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
  * the space is no thread's, so no fault installs an entry meanwhile, or
  * holds it to read under the big lock for a zap (`paging_zap_where`); a
  * walk under the lock to read takes a marked entry for one not present.
- * The big lock is taken over each batch's first walk alone, and for no batch
- * when the range has no page left (`zap_skip`), as when a program loader maps
- * a library's segments over the range it reserved: code that reads
- * user memory under it after a residency check that took no regions' lock
- * expects a page it found to stay until it sleeps (`vm_resident`), and such
- * code that takes the big lock after a batch's first walk finds that
- * batch's pages gone, whatever another processor's translation still holds
- * until the flush, and the rest of the range as it was. A batch is
- * `ZAP_BATCH` entries, after which the walk lets the big lock go, flushes,
- * frees and gives way to the tick's switch (`sched_give_way`) before the
- * next, as Linux's zap_pte_range flushes and frees each full gather; a
- * caller that holds the big lock already keeps it over the whole range in
- * one batch, as `paging_zap_where` needs its pass whole. Each table's
+ * The walk itself needs no big lock, as Linux's zap runs under mmap_lock and
+ * the page tables' locks alone (mm/memory.c): a page may go in the middle of
+ * any copy the kernel makes of it, which then ends there (usercopy.h). A
+ * batch is `ZAP_BATCH` entries, after which the walk flushes, frees and
+ * gives way to the tick's switch (`sched_give_way`) before the next, as
+ * Linux's zap_pte_range flushes and frees each full gather; for a caller
+ * that holds the big lock the whole range is one batch, which lets the lock
+ * go nowhere, as `paging_zap_where` needs its pass whole. Each table's
  * entries are marked under the page-table lock, which a fault of a space
  * held to read changes an entry and its count under (`rss_change`), and
  * each page goes, under that lock, from the count of the kind its region
@@ -6400,17 +6325,8 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
         z.lo = end;
         z.hi = start;
         batch_start(&z.b, mm->dir);
-        if (most != 0) {
-            zap_skip(&z);
-        }
-        if (z.at < end) {
-            bkl_enter();
-            batch_late(&z.b, mm);
-            zap_mark(&z, most);
-            bkl_exit();
-        } else {
-            batch_late(&z.b, mm);
-        }
+        batch_late(&z.b, mm);
+        zap_mark(&z, most);
         batch_flush(&z.b);
         zap_free(mm->dir, z.lo, z.hi);
         if (z.at < end) {
@@ -6800,14 +6716,13 @@ again:
     }
 }
 
-/** The tables of the new range are made first, so that the move cannot
- * stop half way. The caller holds the space's lock to write; the big lock
- * is taken over the moves of the entries, as `unmap_user_range` takes it
- * over its first walk, and the flushes follow. Each entry is taken in one
- * exchange, as Linux's move_ptes takes it with ptep_get_and_clear, so that
- * a dirty bit the processor sets for another thread's store meanwhile moves
- * with it: it tells a page stored into from one of zeros (PTE_IS_ZERO),
- * which reclaim drops. */
+/** The tables of the new range are made first, so that the move cannot stop
+ * half way. The caller holds the space's lock to write, which keeps faults,
+ * reclaim and every other change of the entries out, and the flushes follow the
+ * moves. Each entry is taken in one exchange, as Linux's move_ptes takes it
+ * with ptep_get_and_clear, so that a dirty bit the processor sets for another
+ * thread's store meanwhile moves with it: it tells a page stored into from one
+ * of zeros (PTE_IS_ZERO), which reclaim drops. */
 int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len)
 {
     page_dir_t *dir = mm->dir;
@@ -6824,7 +6739,6 @@ int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len
             }
         }
     }
-    bkl_enter();
     batch_start(&moved, dir);
     batch_late(&moved, mm);
     batch_start(&replaced, dir);
@@ -6877,7 +6791,6 @@ int paging_move_range(struct mm *mm, uintptr_t from, uintptr_t to, uintptr_t len
         }
 #endif
     }
-    bkl_exit();
     batch_flush(&moved);
     batch_flush(&replaced);
     mm_resident_add(dir, gone);
@@ -6959,25 +6872,13 @@ static void huge_chunk_promote(struct huge_chunk *c, struct flush_batch *b, page
 }
 #endif
 
-/** Take the big lock for the rest of a change of protections, once:
- * `*held` says whether the change has it. */
-static void protect_lock(int *held)
-{
-    if (!*held) {
-        bkl_enter();
-        *held = 1;
-    }
-}
-
 /** Give the user page `addr`, whose entry is `e`, the protection `prot`,
  * for `paging_protect_range`, and add it to the batch `b` to flush when the
  * processor could reach it; a page not there is left alone, since its fault
  * reads the region's protection. No access makes the entry PROT_NONE, not
  * present to the processor (PTE_PROTNONE), and any access makes it present
- * again. The big lock is taken (`protect_lock`) before the first entry that
- * loses what the kernel's own access asks of a page: that it is present,
- * writable or of the same protection key. */
-static void protect_page(struct flush_batch *b, pte_t *e, uintptr_t addr, uint32_t prot, int *held)
+ * again. */
+static void protect_page(struct flush_batch *b, pte_t *e, uintptr_t addr, uint32_t prot)
 {
     pte_t pte, was;
     uintptr_t frame;
@@ -7006,10 +6907,6 @@ again:
             pte |= PTE_W;
         }
     }
-    if ((was & PTE_P) &&
-        ((was & ~pte & (pte_t)(PTE_P | PTE_W | PTE_U)) || ((was ^ pte) & (pte_t)PTE_PKEY))) {
-        protect_lock(held);
-    }
     /* An exchange, so that a dirty bit the processor sets meanwhile stays,
      * which tells a page stored into from one of zeros (PTE_IS_ZERO). */
     if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)was, (uintptr_t)pte) !=
@@ -7022,14 +6919,8 @@ again:
 }
 
 /** The caller holds the space's lock to write, which keeps every other
- * change of these entries out. The big lock is taken from the first entry
- * that loses a right to the end of the walk (`protect_page`), as
- * `unmap_user_range` takes it over its first walk, since a page made
- * read-only is one a write under the big lock after a residency check would
- * otherwise fault on, and the flush follows. A range with no page, as when
- * an allocator opens a part of a large reservation, and one whose pages only
- * gain rights do without it. A huge page's split changes no right and needs
- * the regions' lock alone (`huge_split_held`). */
+ * change of these entries out, as mmap_lock keeps it out of Linux's
+ * change_protection; the flush follows the walk. */
 void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint32_t prot)
 {
     struct mm *mm = current_proc ? current_proc->mm : NULL;
@@ -7039,7 +6930,6 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
 #if MMU_HUGE
     struct huge_chunk c;
 #endif
-    int held = 0;
 
     batch_start(&b, dir);
     if (mm && mm->dir == dir) {
@@ -7054,15 +6944,12 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
         for (; addr < stop; addr = next) {
             table = user_span(dir, addr, stop, &next);
             for (; table && addr < next; addr += PAGE_SIZE) {
-                protect_page(&b, &table[MMU_INDEX(addr)], addr, prot, &held);
+                protect_page(&b, &table[MMU_INDEX(addr)], addr, prot);
             }
         }
 #if MMU_HUGE
         huge_chunk_promote(&c, &b, dir, NULL);
 #endif
-    }
-    if (held) {
-        bkl_exit();
     }
     batch_flush(&b);
 }
@@ -7266,13 +7153,7 @@ static int fork_copy_page(struct flush_batch *b, struct fork_run *f, pte_t *e, u
  * The walk needs no big lock, and lets go one that the caller has
  * (`bkl_pause`), since the regions' lock keeps the parent, nothing else
  * reaches the child, and what both take of, frames, records of the reverse
- * map, swap slots and counts, has locks of its own. A thread that stores into
- * the parent's pages with no fault expected, under the big lock from the check
- * that found them writable to the store (`vm_resident`, `vm_prefault_range`),
- * does not meet the walk: the check takes the regions' lock to read, and the
- * caller has held the big lock once since it got that lock to write
- * (`fork_settle`), so the store was made before the walk began, or the check
- * waits or fails until the walk has ended.
+ * map, swap slots and counts, has locks of its own.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 {
@@ -7472,7 +7353,6 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
     }
     huge_charged(base, charge);
     mmn_notify(mm, MMN_DROP, start, start + HUGE_SPAN);
-    bkl_enter();
     batch_start(&b, dir);
     batch_late(&b, mm);
     for (i = 0; i < HUGE_PAGES; i++) {
@@ -7483,7 +7363,6 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
             huge_entry_going(&table[i]);
         }
     }
-    bkl_exit();
     batch_flush(&b);
     for (i = 0; i < HUGE_PAGES; i++) {
         uintptr_t to = base + (uintptr_t)i * PAGE_SIZE;
