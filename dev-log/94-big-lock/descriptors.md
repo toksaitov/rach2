@@ -1,0 +1,155 @@
+# Descriptors: which kinds and calls still need the big lock
+
+Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the same code. Written on 23 December 2026 on `later/file-ops`, ten commits over master 12771561b up to 5a44c7697, and not installed. No suite has run on it, and it has not run on the LENOVO. A Linux line is of 6.18.67. The programs are in `descriptors/`.
+
+* **A signalfd, an inotify instance and a pidfd leave the big lock.** Before, each making, read, poll and close of one took it. One thing is left, the taking of a signal by a signalfd's read.
+* **So do the calls around them:** making a pipe, an epoll set or an eventfd, copying a descriptor, `select` and `pselect6`, the signal mask of a call that waits, the question whether a file is a terminal, and a seek to a place in a file of a tmpfs.
+* **In a start the calls freed here waited 120 of the 886 ms** that all calls waited for the big lock. 116 of the 120 are `getrandom`, `getcwd`, `eventfd2` and `prctl`, which loop s freed and this branch takes in. The kinds of the first line are few in a start. They matter to a program that is up, whose loop over its events no longer waits for another program's call.
+* **A memfd still takes it,** since its file is a file of a tmpfs.
+* **Nothing here touches a disk.**
+
+## The count
+
+**What a start asks.** Two warm starts of a large program on the LENOVO, recorded today by another loop on a kernel its record does not name; the mean of the two. The last column says what the branch leaves.
+
+| Call | Calls | Holds | Held, ms | Waited, ms | On the branch |
+|---|---:|---:|---:|---:|---|
+| `getrandom` | 55,962 | 55,964 | 29.3 | 63.0 | none |
+| `getcwd` | 27,588 | 27,588 | 13.7 | 20.6 | none |
+| `close` | 100,789 | 14,700 | 89.3 | 31.2 | by the kind |
+| `read` | 46,531 | 9,136 | 67.4 | 42.9 | by the kind |
+| `fstat` | 19,707 | 3,660 | 7.6 | 10.8 | by the kind |
+| `pread64` | 1,126 | 3,538 | 4.9 | 3.5 | as before |
+| `lseek` | 10,322 | 2,702 | 1.2 | 6.8 | by the kind |
+| `poll`, `ppoll` | 353,996 | 2,378 | 1.9 | 17.5 | by the kind |
+| `ioctl` | 15,248 | 1,894 | 6.7 | 9.7 | up to 1,219 holds and 4.7 ms of waiting fewer |
+| `write` | 9,322 | 1,669 | 9.8 | 12.0 | by the kind |
+| `dup`, `dup2` | 1,317 | 1,151 | 3.1 | 1.4 | none |
+| `timerfd_settime` | 1,072 | 1,072 | 4.9 | 12.3 | as before; loop a's |
+| `prctl` | 670 | 670 | 0.8 | 15.7 | none, but for the options that change more than the thread |
+| `pipe2`, `pipe` | 370 | 370 | 1.9 | 0.4 | none |
+| `eventfd2` | 254 | 254 | 1.0 | 16.4 | none |
+| `epoll_create`, `epoll_create1` | 204 | 204 | 0.8 | 1.5 | none |
+| `epoll_wait`, `epoll_pwait` | 24,998 | 203 | 0.8 | 13.6 | by the kind |
+| `memfd_create` | 170 | 170 | 1.1 | 0.3 | as before |
+| `inotify_add_watch` | 142 | 142 | 2.2 | 1.8 | as before, since it walks a path |
+| `pidfd_open`, `pselect6`, `signalfd4` | 139 | 140 | 1.3 | 0.7 | none |
+| all calls | 1,728,999 | 492,350 | 3,224 | 886 | |
+
+**Which kinds take it.** `kinds.c` makes 100 calls of each operation on each kind with nobody beside it, and reads the holds that the kernel charges to that call. Holds for one call, on master and, where the branch changed them, now.
+
+| Kind | Made | Read | Write | Poll | Seek | Closed | What is left waits for |
+|---|---|---|---|---|---|---|---|
+| signalfd, inotify, pidfd | 1, now 0 | 1, now 0 | | 1, now 0 | | 1, now 0 | |
+| eventfd, epoll, pipe | 1, now 0 | 0 | 0 | 0 | | 0 | |
+| memfd | 1 | 1 | 1 | 1, now 0 | 1, now 0 | 1 | tmpfs, 94-4.4 |
+| file of a tmpfs | 1 | 1 | 1 | 1, now 0 | 1, now 0 | 1 | the same |
+| file of ext2 | 0 | 0 | 1 | 1, now 0 | 0 | 0 | ext2's writes, 94-4 |
+| `/dev/null` | 1 | 0 | 0 | 1, now 0 | 1, now 0 | 1 | the hold on the mount of `/dev` (`fs/fd.c`) |
+| `/dev/urandom` | 1 | 1, now 0 | | 1, now 0 | 1 | 1 | the same |
+| timerfd | 1 | 1 | | 0 | | 1 | its settings and its read, #6898 |
+| Unix socket | 2 | 0 | 0 | 0 | | 0 | #6913 |
+| TCP socket | 1 | 1 | 1 | 0 | | 1 | #6911 |
+| UDP, netlink | 1 | 1 | 1 | 1 | | 1 | 94-7 |
+| terminal | 1 | 1 | 1 | 1 | | 1 | #6914 |
+| event device | 1 | 1 | | 1 | 1 | 1 | read and poll are free on `later/input-lock` |
+| file of `/proc`, `/dev/kmsg` | 1 | 1 | | 1 | 1 | 1 | 94-4 and 94-9 |
+
+The `TCGETS` by which a C library asks of each file whether it is a terminal took it for every kind but pipes, eventfds and epoll sets. On the branch a file or a directory answers it without. A wait with a signal mask took it once in `pselect6` and twice in `ppoll` and `epoll_pwait`, now not at all. Of the 87 tables of operations 15 run without it, where 11 did.
+
+## Whose lock guards what
+
+| | Ours now | Linux 6.18.67 |
+|---|---|---|
+| a signalfd's mask, and whether a signal of it waits | the signal state's lock, both in one hold (`sigfd_pending`) | `siglock` (`fs/signalfd.c:71-76`, `311-314`) |
+| the taking of a signal | the same with the big lock around it, since a POSIX timer's signal starts its timer again (`sigfd_take`) | `siglock` (`fs/signalfd.c:167-210`) |
+| an inotify instance's events | `watch_lock`, one for all instances and their watches, by loop v | a lock for each instance (`fs/notify/inotify/inotify_user.c:139-151`) |
+| how many instances a user has | `watch_lock`, in the hold that enters the new one (`enlist`) | a count that is raised only below its limit (`inotify_user.c:668-675`) |
+| the pidfds of a process | `pidfd_lock` in each process | the queue's lock in the `struct pid` (`kernel/signal.c:2238-2246`) |
+| whether a pidfd's process has ended | `tasklist_lock`, to read (`pidfd_poll`) | RCU (`fs/pidfs.c:252-275`) |
+| the place in a file | the description's lock | `f_pos_lock` or `f_lock` (`fs/read_write.c:159-185`) |
+| `O_NONBLOCK` by `FIONBIO` | one atomic step | `f_lock` (`fs/ioctl.c:340-361`) |
+| the mask of a call that waits | the signal state's lock; the big lock only to hand a signal that waits to another thread | `siglock` (`kernel/signal.c:3269-3308`, `3355-3371`) |
+| a file with no poll or no such request | nothing is read but the descriptor | the same (`include/linux/poll.h:78-81`, `fs/ioctl.c:44-57`) |
+
+A close needs no lock against a read or a poll beside it. The call holds its descriptor, and whoever lets go last releases it, as Linux's `fput`. A set that watches the descriptor lets it go before the kind's own close.
+
+## The steps
+
+Each stands alone. The first two are other loops' commits, taken over whole.
+
+| Commit | What it does |
+|---|---|
+| 47ecc9c2b | the random generator's lock; `getrandom`, `getcwd`, `eventfd`, `prctl` (loop s, 847c55913) |
+| 9a0ee9164 | a lock for inotify's watches and events (loop v, a95b72000) |
+| a08c01cb8 | the poll of a file or a directory, and a request that no file system answers |
+| df7520259 | the null, zero, full and random devices |
+| 4ba274ce5 | signalfd |
+| ef17bc9a8 | inotify |
+| 262cd2717 | pidfd |
+| f1be2759d | the calls that make or copy a descriptor |
+| 70538debf | a seek to a place in a file of a tmpfs, a memfd among them |
+| 5a44c7697 | `select`, `pselect6` and the masks of the calls that wait |
+
+## The races
+
+`races.c`, on two test kernels that `hold.py` makes of the branch: both wait 3 ms at each race, and one has the repairs taken out. One run of each, 4 processors.
+
+| Race | Without the repair | With it |
+|---|---|---|
+| the mask of a signalfd changes under a read that sleeps | the read sleeps on, though a signal of the new mask waits | it ends |
+| two reads of a signalfd, one signal | the second gets a record with no signal in it | it sleeps on |
+| two reads of an inotify instance, one event | the second fails with `EINVAL` | it sleeps on |
+| two threads make the last instance that a user may have | both have one | one has |
+| an event comes while the last holder closes the instance | the kernel stands on freed memory | the close waits |
+| a process ends while the last holder closes its pidfd | the same | the close waits |
+| a poll says that a process has ended, and its parent asks without sleeping | the parent finds no child that ended | it finds it |
+
+**The first is a fault of master too,** whatever the lock: Linux wakes the readers when the mask changes (`fs/signalfd.c:316`), and we did not. Four more cases, a close beside a sleeping read or poll of each kind, went well without the repairs too, since the call holds the descriptor.
+
+## What ran
+
+* Both kernels and the lock checker's link at the last commit.
+* **The lock checker's kernel,** once with the races, waits through an epoll set and the four cases of a signal mask, and once with the count: 90 classes, 78 direct orders, no report.
+* The count on master's kernel and on the branch's.
+
+**Not run:** i686, which was only linked; an i386 program on x86-64, whose forms of these calls are marked too; the suites; the host tests. Those that include the changed files link by hand, but for `poll_deadline` and `unix`, which miss a function on master already; other branches have it.
+
+## Beside the other branches
+
+Tried by `git merge-tree` at 20:10, with nothing written.
+
+* **`rach2/sys/io/inotify.c`** conflicts with `later/seventh`, `later/names-kept`, `later/process-list` and `later/address-spaces`. This branch's side is right in each. After `later/process-list` the user's number is `current_proc->cred->ruid` in `enlist`.
+* **`rach2/sys/syscall.c`** conflicts with `later/names-kept` in two lists. Of `syscall_own_unlock` this branch's is the longer; of `unlock_file_calls` both lines stay.
+* `later/no-passes` meets one function, `proc_cwd_read`, by loop s's commit.
+* The other conflicts are in Readmes. `later/sockets`, `later/timer-lists`, `later/sleepers`, `later/input-lock` and `later/heap-cpus` have no more than that.
+
+## Left
+
+* **A memfd and every file of a tmpfs:** read, write, `fstat`, making and close. Making one changes the mount's space and next number (`new_node`). A seek to the end needs the size: after `later/names-kept`, `seek_unlocked` may ask `file_attrs_unlocked` in place of `file_vfs_unlocked`, one line.
+* **The close of `/dev/null` and its like** takes it to let go of the mount of `/dev` (`ofd_end_big`, `fs/fd.c`).
+* **`inotify_add_watch`** walks a path, and follows 94-4.
+* **A signalfd's taking of a signal** follows the signals, 94-9.1.
+* **`close_range`** is on `later/close-range-mark`.
+* Two takes in `ipc/unix.c` around `pidfd_of_ref` and `pidfd_free` have no use after this; #6913 has the file.
+
+## Where Linux answers otherwise
+
+Seen while reading, and left as they are:
+
+* `pidfd_open` of a thread that leads no process, without `PIDFD_THREAD`: `EINVAL` here, `ENOENT` in 6.18 (`kernel/fork.c:1868`).
+* A pidfd of a process whose first thread ended before the others, made with `PIDFD_THREAD`: readable at once here, on Linux when the last thread ends (`fs/pidfs.c:269`, `include/linux/sched/signal.h:757`).
+* `select` of a number that another thread closes during the wait: `EBADF` here, ready on Linux (`fs/select.c:459-463`).
+* `FIONREAD` of a file: `ENOTTY` here, the bytes to its end on Linux (`fs/ioctl.c:549-554`).
+* A read of an inotify instance whose buffer ends in memory it may not write: the events copied before it here, `EFAULT` on Linux.
+
+## Not known
+
+* **Which kinds stand behind the holds of `close`, `read`, `ppoll` and `write` in a start.** The record counts by call, and the count by kind is of single calls. A kernel that counts by kind in a start would say it.
+* What the branch gives on the LENOVO. The waits above are those of the calls it frees; what still takes the lock may then wait less or more.
+
+## The programs
+
+* `kinds.c` is the count and `races.c` the races. Each runs as process 1 and turns the guest off at its end.
+* `build.sh OUT SOURCE` builds one for Rach2, and `guest.sh KERNEL PROGRAM OUT com1` boots it on 4 processors with its disk in `TMPDIR`.
+* `hold.py with` and `hold.py without`, run at the top of a copy of the tree at 5a44c7697, make the sources of the two test kernels. They are never committed.

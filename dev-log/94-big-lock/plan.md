@@ -37,7 +37,7 @@ The names' rows hold it for 1.08 s, 47%. Holds of 0.1 ms and more were a fifth o
 |---|---|---|
 | system calls that take the big lock at their entry, x86-64 | 222 of 321 | 0 |
 | places that take it inside a call that began without it | 154 in 56 files | 0 |
-| tables of file operations that run under it | 76 of 87 | 0 |
+| tables of file operations that run under it | 76 of 87; on `later/file-ops` 72 | 0 |
 | waits for it in a start of Steam | 0.48, 0.62 s | none, and the waits for the locks in its place under 0.1 s |
 | processors that run the network's stack at once | 1 | all |
 | the longest hold with interrupts off in a step of a driver's thread | the whole USB step; on `later/usb-lock` the wait for the big lock before a report | the interrupt's own part |
@@ -246,9 +246,9 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 ### 94-6 Descriptors (fault 1; 3 tasks; waits for 94-4 in `syscall_fs.c`)
 
-1. The table: `dup`, `close_range` and the rest; an `open` and a `close` together take its lock twice and not six times (#6899).
-2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`.
-3. The calls of file data, `pselect6`, `epoll_create`, pipes and memfds.
+1. The table: `dup`, `close_range` and the rest; an `open` and a `close` together take its lock twice and not six times (#6899). `dup`, `dup2` and `dup3` are done with the next step.
+2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`. Signalfd, inotify, pidfd and the random devices are done, 5a44c7697 on `later/file-ops`, over master 12771561b and not installed; [descriptors.md](descriptors.md) has the count of what each kind takes, the races and what is left. A start's calls that this branch frees waited 120 of its 886 ms, 116 of them in `getrandom`, `getcwd`, `eventfd2` and `prctl`.
+3. The calls of file data, `pselect6`, `epoll_create`, pipes and memfds. `select`, `pselect6`, `epoll_create`, the making of a pipe and a seek to a place are done with step 2. Memfds wait for tmpfs, 94-4.4.
 
 ### 94-7 The network (fault 4; 8 tasks; waits for nothing)
 
