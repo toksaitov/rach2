@@ -1427,6 +1427,7 @@ static const struct vfs_ops krffs_volume_ops = {
     0, /* bmap */
     0, /* node_lock */
     0, /* lookup_held */
+    0, /* hold_unless_gone */
 };
 
 /**

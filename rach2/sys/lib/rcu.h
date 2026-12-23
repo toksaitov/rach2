@@ -25,6 +25,19 @@
 #define rcu_read_unlock() k_barrier()
 
 /*
+ * The pointer `p` to a `type`, read once in a read section, and the store of
+ * `v` in `p` after all that was stored in what it points to, Linux's
+ * `rcu_dereference` and `rcu_assign_pointer`: x86 keeps loads and stores in
+ * their order, so only the compiler is held.
+ */
+#define rcu_dereference(type, p) (*(type *volatile const *)&(p))
+#define rcu_assign_pointer(p, v) \
+    do {                         \
+        k_barrier();             \
+        (p) = (v);               \
+    } while (0)
+
+/*
  * The record a structure freed after a grace period embeds, Linux's
  * `struct rcu_head`: `call_rcu` links it on its processor's list, and the
  * grace-period thread calls `func` with it once a grace period that began

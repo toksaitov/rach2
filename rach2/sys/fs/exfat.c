@@ -4551,6 +4551,7 @@ static const struct vfs_ops exfat_ops = {
     0,                         /* bmap */
     0,                         /* node_lock */
     0,                         /* lookup_held */
+    0,                         /* hold_unless_gone */
 };
 
 const struct vfs_type vfs_exfat_type = {"exfat", ex_mount, &exfat_ops,        0, 0, 0, 0, 0,

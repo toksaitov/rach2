@@ -15,7 +15,6 @@
 #define DCACHE_BUCKETS        4096u /* a power of two, half of DCACHE_LEAST */
 #define DCACHE_PAGES          8u    /* the heap's pages for each name kept */
 #define DCACHE_FORGETS        256u  /* the entries one hold of the lock forgets */
-#define DCACHE_STRIPES        16u
 #define DCACHE_SECOND_CHANCES 16u
 
 struct dentry;
@@ -28,7 +27,8 @@ struct chain_link {
 
 struct dentry {
     struct rcu_head rcu;  /* first, so that the callback's head is the block */
-    struct dentry *hnext; /* the bucket's chain; the list of `pending` once out */
+    struct dentry *hnext; /* the bucket's chain, left as it was once out, for a walk on it */
+    struct dentry *out;   /* the next on the list the entry left the cache for */
     struct dentry *newer;
     struct dentry *older;
     struct chain_link by_dir;  /* on the chain of `dirs` of its directory */
@@ -38,37 +38,17 @@ struct dentry {
     void *node;                /* held; NULL for a negative entry */
     uint32_t hash;
     uint32_t len;
-    int recent;   /* set by a hit, cleared on a pass of the age list */
+    int recent;   /* set by a hit with no lock, cleared on a pass of the age list */
     char name[1]; /* `len` bytes and a NUL */
 };
 
 /* Guards the writers of the buckets, the lists, `pending`, the entry
- * counts and the generation. Readers of one bucket take its stripe alone.
- * A type's `put`, which may sleep, runs after both locks are let go of. */
+ * counts and the generation. A reader of a bucket takes no lock: it reads
+ * the chain under RCU, as Linux's `__d_lookup_rcu` does (fs/dcache.c:2283),
+ * an entry is whole before a chain has it and is freed a grace period after
+ * it left, with its place on the chain as it was. A type's `put`, which may
+ * sleep, runs after the lock is let go of. */
 static struct spinlock dcache_lock = SPINLOCK_INIT;
-
-/* Separate lines so that walks of different buckets can proceed together. */
-struct bucket_stripe {
-    struct spinlock lock;
-} __attribute__((aligned(64)));
-
-static struct bucket_stripe stripes[DCACHE_STRIPES] = {
-    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
-    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
-    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
-    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
-    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
-    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
-    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
-    {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
-};
-
-/** The stripe that guards the bucket selected by `hash`: one for all of a
- * bucket's entries, since every table's index has the bits it is made of. */
-static struct spinlock *bucket_lock(uint32_t hash)
-{
-    return &stripes[(hash ^ (hash >> 8)) & (DCACHE_STRIPES - 1)].lock;
-}
 
 /* The three tables in the image, of DCACHE_BUCKETS chains each, which
  * `dcache_init` replaces by larger ones on a machine with more memory. */
@@ -129,12 +109,12 @@ void dcache_init(uint32_t heap_pages)
 }
 
 /** Whether `mnt` keeps its names in the cache: a type that sets
- * `name_cache` and whose `hold` keeps a node. */
+ * `name_cache` and whose `hold` and `hold_unless_gone` keep a node. */
 static int cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_ops *ops = mnt->type->ops;
 
-    return mnt->type->name_cache && ops->lookup && ops->hold && ops->put;
+    return mnt->type->name_cache && ops->lookup && ops->hold && ops->hold_unless_gone && ops->put;
 }
 
 /** Whether `name` is "." or "..", which the cache never keeps: the first
@@ -208,14 +188,15 @@ static void chain_drop(struct dentry *e, int by_node)
 }
 
 /** The entry of `name` in `dir` of `mnt`, or NULL. The caller holds
- * the bucket lock or the lock of its writers, `dcache_lock`. */
+ * `dcache_lock` or is in an RCU read section. */
 static struct dentry *find(const struct vfs_mount *mnt, const void *dir, const char *name,
                            uint32_t len, uint32_t h)
 {
     struct dentry *e;
     uint32_t i;
 
-    for (e = buckets[h & chain_mask]; e; e = e->hnext) {
+    for (e = rcu_dereference(struct dentry, buckets[h & chain_mask]); e;
+         e = rcu_dereference(struct dentry, e->hnext)) {
         if (e->hash != h || e->mnt != mnt || e->dir != dir || e->len != len) {
             continue;
         }
@@ -258,19 +239,16 @@ static void age_push(struct dentry *e)
 }
 
 /** Take `e` out of the cache: its bucket, the list of ages, its chains and
- * the counts. Its holds stay until `release`. */
+ * the counts. Its holds stay until `release`. The caller holds
+ * `dcache_lock`. */
 static void take_out(struct dentry *e)
 {
     struct dentry **pp = &buckets[e->hash & chain_mask];
-    struct spinlock *lock = bucket_lock(e->hash);
 
-    spin_lock(lock);
     while (*pp != e) {
         pp = &(*pp)->hnext;
     }
-    *pp = e->hnext;
-    e->hnext = 0;
-    spin_unlock(lock);
+    rcu_assign_pointer(*pp, e->hnext);
     age_unlink(e);
     chain_drop(e, 0);
     chain_drop(e, 1);
@@ -312,7 +290,7 @@ static void release(struct dentry *e)
 
     if (vfs_ns_held_other(e->mnt)) {
         flags = spin_lock_irqsave(&dcache_lock);
-        e->hnext = pending;
+        e->out = pending;
         pending = e;
         spin_unlock_irqrestore(&dcache_lock, flags);
         return;
@@ -320,15 +298,13 @@ static void release(struct dentry *e)
     put_entry(e);
 }
 
-/** `release` each entry of the list `out`, linked by `hnext`, out of the
- * cache. May sleep. */
+/** `release` each entry of the list `out`, out of the cache. May sleep. */
 static void release_list(struct dentry *out)
 {
     struct dentry *e, *next;
 
     for (e = out; e; e = next) {
-        next = e->hnext;
-        e->hnext = 0;
+        next = e->out;
         release(e);
     }
 }
@@ -347,16 +323,16 @@ static void drain(const struct vfs_mount *mnt)
     pp = &pending;
     while ((e = *pp) != 0) {
         if (mnt ? e->mnt != mnt : vfs_ns_held_other(e->mnt)) {
-            pp = &e->hnext;
+            pp = &e->out;
             continue;
         }
-        *pp = e->hnext;
-        e->hnext = out;
+        *pp = e->out;
+        e->out = out;
         out = e;
     }
     spin_unlock_irqrestore(&dcache_lock, flags);
     while ((e = out) != 0) {
-        out = e->hnext;
+        out = e->out;
         put_entry(e);
     }
 }
@@ -365,13 +341,11 @@ static void drain(const struct vfs_mount *mnt)
  * The caller holds `dcache_lock`. */
 static int take_recent(struct dentry *e)
 {
-    struct spinlock *lock = bucket_lock(e->hash);
-    int recent;
+    int recent = *(volatile int *)&e->recent;
 
-    spin_lock(lock);
-    recent = e->recent;
-    e->recent = 0;
-    spin_unlock(lock);
+    if (recent) {
+        *(volatile int *)&e->recent = 0;
+    }
     return recent;
 }
 
@@ -393,7 +367,7 @@ static void trim(struct dentry **out)
             continue;
         }
         take_out(e);
-        e->hnext = *out;
+        e->out = *out;
         *out = e;
     }
 }
@@ -420,7 +394,7 @@ uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
             continue;
         }
         take_out(e);
-        e->hnext = out;
+        e->out = out;
         out = e;
         given++;
     }
@@ -473,10 +447,8 @@ static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t le
         negatives++;
     }
     chain_push(chain_of(dirs, dir), e, 0);
-    spin_lock(bucket_lock(h));
     e->hnext = buckets[h & chain_mask];
-    buckets[h & chain_mask] = e;
-    spin_unlock(bucket_lock(h));
+    rcu_assign_pointer(buckets[h & chain_mask], e);
     age_push(e);
     entries++;
     trim(&out);
@@ -494,29 +466,33 @@ struct lookup_key {
 /**
  * The entry of `key` in `dir` of `mnt` as `dcache_lookup` answers from the
  * cache: 0 with the node held in `*node`, -ENOENT for a negative entry, or
- * -EAGAIN when there is none. A hit marks the entry recent and is counted
- * when `count` is set. The bucket lock retains the entry and its node
- * until the walk has taken its own hold.
+ * -EAGAIN when there is none. A hit marks the entry recent, which writes to
+ * its line once for each pass of the age list, and is counted when `count`
+ * is set. The read section keeps the memory of the entry and its node; a
+ * node whose last hold has gone since is no answer (`hold_unless_gone`), as
+ * Linux takes a reference on a name only while it lives
+ * (`lockref_get_not_dead`, fs/namei.c:777).
  */
 static int hit(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void **node,
                int count)
 {
     struct dentry *e;
-    struct spinlock *lock = bucket_lock(key->hash);
-    uint32_t flags = spin_lock_irqsave(lock);
     int rc = -EAGAIN;
 
+    rcu_read_lock();
     e = find(mnt, dir, key->name, key->len, key->hash);
     if (e) {
-        e->recent = 1;
-        rc = -ENOENT;
-        if (e->node) {
-            mnt->type->ops->hold(mnt, e->node);
+        if (!*(volatile int *)&e->recent) {
+            *(volatile int *)&e->recent = 1;
+        }
+        if (!e->node) {
+            rc = -ENOENT;
+        } else if (mnt->type->ops->hold_unless_gone(mnt, e->node)) {
             *node = e->node;
             rc = 0;
         }
     }
-    spin_unlock_irqrestore(lock, flags);
+    rcu_read_unlock();
     if (count && rc != -EAGAIN) {
         dcache_count_hits(1);
     }
@@ -656,7 +632,7 @@ static void forget_where(struct vfs_mount *mnt, const void *dir)
         next = dir ? e->by_dir.next : e->newer;
         if (e->mnt == mnt && (!dir || e->dir == dir)) {
             take_out(e);
-            e->hnext = out;
+            e->out = out;
             out = e;
         }
         if (++seen % DCACHE_FORGETS == 0) {

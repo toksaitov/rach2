@@ -3729,6 +3729,7 @@ static const struct vfs_ops vfat_ops = {
     0,                /* bmap */
     0,                /* node_lock */
     0,                /* lookup_held */
+    0,                /* hold_unless_gone */
 };
 
 const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, 0, 0, 0, 0,

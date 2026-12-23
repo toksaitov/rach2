@@ -528,6 +528,12 @@ struct vfs_ops {
      * `readlink_cached` and `walk_attrs` too, and all but `put`, and
      * `check_acl`, run so. NULL for any other type. */
     int (*lookup_held)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+    /* Take a hold on `node`, which the caller found in an RCU read section
+     * and nothing need hold any more: 1, or 0 when its last hold has gone,
+     * after which it is nobody's to take. Takes no big lock and does not
+     * sleep. A type that sets `name_cache` has it, and it frees its nodes'
+     * memory a grace period after they went. NULL for any other type. */
+    int (*hold_unless_gone)(struct vfs_mount *mnt, void *node);
 };
 
 /* Whether a mount with no device is synced (`nodev_sync`): never, which is
@@ -654,6 +660,7 @@ typedef void (*vfs_option_emit)(void *out, const char *name, uint64_t value,
  * and the unmount judges them under the big lock. */
 struct vfs_mount {
     struct rcu_head rcu; /* first, so that the callback's head is the block */
+    uint32_t id;         /* its number in mountinfo and statx, one more than its slot */
     const struct vfs_type *type;
     block_device_t *dev; /* NULL for the KRFFS root and a type with no device */
     /* st_dev of the files: the source device's at mount time, or the number
