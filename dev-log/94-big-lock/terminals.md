@@ -1,9 +1,9 @@
 # The terminals with a lock of their own
 
-The other half of step 94-9.10 of [plan.md](plan.md), written on 23 December 2026: `later/tty-lock` at 47decd2d3, over master 12771561b. It is not installed, it has not run on the LENOVO, and no suite has run on it. The input layer is the first half, [input.md](input.md). Lines of Linux are of 6.18.67, in `drivers/tty`.
+The other half of step 94-9.10 of [plan.md](plan.md), written on 23 December 2026: `later/tty-lock` at b60b68fc6, over the seventh system, `later/seventh` 39723e030. It is not installed, it has not run on the LENOVO, and no suite has run on it. The input layer is the first half, [input.md](input.md). Lines of Linux are of 6.18.67, in `drivers/tty`.
 
 * **A terminal window's bytes no longer wait for the big lock.** Both ends of a pseudo-terminal are read, written and polled without it, and their settings, counts, flushes and window size are asked for and changed without it.
-* **Four busy terminals no longer queue for one lock.** 4000 bytes of output take 19.5 us in each of four pairs at once, before 120.8, and 17.0 in one alone, before 29.5. A key and its answer take 2.9 us in each of four, before 12.6, and 1.4 in one alone, before 2.3.
+* **Four busy terminals no longer queue for one lock.** 4000 bytes of output take 15 to 18 us in each of four pairs at once, before 122 to 128, and 15 to 19 in one alone, before 29. A key and its answer take 2.6 to 3.6 us in each of four, before 11 to 14, and 1.3 to 1.6 in one alone, before 2.2 to 2.3. Before is the seventh system.
 * **The console still has the big lock,** and so do an open, a last close, the sessions and every signal. The list is below.
 * Nothing here writes to a disk.
 
@@ -36,14 +36,19 @@ In the order of locks a reader's mutex is in row 1, before the big lock, and a t
 | 2 | f8d498c55 | read, write, vectors and poll of both ends without the big lock |
 | 3 | 078cfe1a5 | the requests that need no more than the pair's lock (`pty_request_free` in `syscall.c`) |
 | | dd3fa9e3e, 7f3c7fd59, 47decd2d3 | the host test's stand-ins, its races, and the longest hold as the documents state it |
+| | 4721d1f83 | the join with the seventh system: `console_drain` takes the terminal's lock itself and returns whether its budget ended it, which the console's timer needs |
+| 4 | b60b68fc6 | the console's timer starts when a session takes the console by TIOCSCTTY too |
 
-**A fault met on the way, repaired in step 1; master has it.** A master's read of more than 512 bytes copies them in pieces and lets go between two. A flush by the other end in between left it reading bytes that were no longer there, and the count of waiting bytes went below 0. The table of races has it, race 5.
+**Two faults met on the way.**
+
+* **Master and the seventh system have the first, and step 1 repairs it.** A master's read of more than 512 bytes copies them in pieces and lets go between two. A flush by the other end in between left it reading bytes that were no longer there, and the count of waiting bytes went below 0. The table of races has it, race 5.
+* **The seventh system has the second, and step 4 repairs it.** What comes over the serial line before a session has the console waits in COM1's ring. The seventh starts a timer for it in `tty_set_session`, but a session gets the console by TIOCSCTTY, which sets the fields itself. So a ^C typed early came only with the next byte or the next read. It is small: a shell reads at once, and a keyboard's keys do not go through that ring.
 
 ## What takes the big lock, and what it costs
 
 Takes for each call, from `/sys/kernel/debug/bkl/calls`, 1000 calls of each kind, in one x86-64 guest with 4 processors for each kernel:
 
-| Call | master | step 1 | step 2 | step 3 |
+| Call | master, the seventh | step 1 | step 2 | step 3, b60b68fc6 |
 |---|---:|---:|---:|---:|
 | read, write, `readv`, `writev` of either end | 1 | 1 | 0 | 0 |
 | `poll` of both ends | 2 | 2 | 0 | 0 |
@@ -51,21 +56,21 @@ Takes for each call, from `/sys/kernel/debug/bkl/calls`, 1000 calls of each kind
 | TIOCGPGRP of the master | 1 | 1 | 1 | 1 |
 | `open` and `close` of either end, each | 1 | 1 | 1 | 1 |
 
-Microseconds a round in each pair, half a second for each figure, one run of each kernel, so a difference of a few tenths says nothing:
+Microseconds a round in each pair, half a second for each figure: one run of master and of each step, and two of the seventh and of b60b68fc6, in turn. Two runs of one kernel differ by up to a third, so a smaller difference says nothing.
 
-| | master | step 1 | step 2 | step 3 |
-|---|---:|---:|---:|---:|
-| a key and its answer, 1 pair | 2.26 | 1.64 | 1.40 | 1.43 |
-| a key and its answer, 4 pairs at once | 12.55 | 7.50 | 1.84 | 2.94 |
-| 4000 bytes of output, 1 pair | 29.45 | 15.54 | 16.33 | 16.95 |
-| 4000 bytes of output, 4 pairs at once | 120.81 | 67.54 | 17.26 | 19.50 |
+| | master | step 1 | step 2 | step 3 | the seventh | b60b68fc6 |
+|---|---:|---:|---:|---:|---:|---:|
+| a key and its answer, 1 pair | 2.26 | 1.64 | 1.40 | 1.43 | 2.23, 2.31 | 1.55, 1.34 |
+| a key and its answer, 4 pairs at once | 12.55 | 7.50 | 1.84 | 2.94 | 11.30, 14.20 | 2.60, 3.55 |
+| 4000 bytes of output, 1 pair | 29.45 | 15.54 | 16.33 | 16.95 | 28.77, 29.05 | 19.13, 14.76 |
+| 4000 bytes of output, 4 pairs at once | 120.81 | 67.54 | 17.26 | 19.50 | 121.61, 127.64 | 18.44, 15.33 |
 
 * A key and its answer are 16 bytes in and 64 out, with a poll before each read. One process has both ends, so no wake of another is in these figures.
 * Linux gave no fair figure to set beside them. The testing PC's own Linux, 6.18.58, took 74 us for a key and its answer with one pair and 65 with four, but it was busy with other work, and there each byte goes through a kernel worker.
 
 ## The races, each forced once
 
-Until now the big lock kept these apart, all but the fifth. In a throwaway kernel one side stands still for 30 ms at the place of the race while the other acts: once with the pair's lock held over the place, as on the branch, and once with the lock let go for the hold, as if each half had taken it alone. All ran on 23 December at 21:03 UTC+6, on x86-64.
+Until now the big lock kept these apart, all but the fifth. In a throwaway kernel one side stands still for 30 ms at the place of the race while the other acts: once with the pair's lock held over the place, as on the branch, and once with the lock let go for the hold, as if each half had taken it alone. All ran on 23 December at 21:03 UTC+6, on x86-64, and the right column once more at b60b68fc6 at 21:44, with the same answers.
 
 | Race | The lock let go | As on the branch |
 |---|---|---|
@@ -79,6 +84,21 @@ Until now the big lock kept these apart, all but the fifth. In a throwaway kerne
 * Race 6 is kept apart by the big lock and by the count of opens under way (`opening`), as before.
 * The host test `tty_hosttest` forces 1 to 5 as well: another processor's call comes just before each take of the pair's lock. It passes. Against sources that let the lock go at the places of the table it reports 9 failures, at least one for each of the five.
 
+## The console, typed at
+
+A program is process 1 of a guest, and its script types on the guest's serial line and keyboard. One run of each kernel on x86-64, 23 December, 21:42 to 21:50 UTC+6:
+
+| Typed | The seventh | b60b68fc6 |
+|---|---|---|
+| ^C on the line before a session has the console, which takes it by TIOCSCTTY and does not read | nothing in 500 ms; it ends the next read | SIGINT after 2 ms |
+| a line with two characters erased on the serial line, and a line on the keyboard | right | right |
+| ^S on the line and ^Q 200 ms later, and Scroll Lock twice, each beside a write | the write waits | the write waits |
+| ^C at a read that waits | EINTR, one SIGINT | the same |
+| 1000 lines of 64 bytes as fast as QEMU gives them, beside a process that changes the settings without a pause | all right | all right |
+| 500 lines at 115200 baud and 40 keys, beside the same process | all right, the keys in order | the same |
+
+**Keys pressed during the fast flood are lost in part, on the seventh as well, and no lock is the cause.** COM1's interrupt and the keyboard's both go to processor 0. COM1's handler reads for as long as the line has bytes. A line of QEMU's has no speed, so the handler ran for 120 to 190 ms at a time, and once for some 500. QEMU's keyboard holds 8 keys meanwhile and drops the rest. A log of the interrupts showed none lost: whenever a byte waited, its interrupt was pending. `later/input-lock` loses more keys there than the seventh: its keyboard handler does not hold the big lock, so the reader empties COM1's ring beside it, and COM1's next interrupt, which goes first, mostly comes after 2 or 3 bytes of the keyboard's, on the seventh after 6 to 12. At the speed of a real line no kernel lost a key.
+
 ## What still takes the big lock
 
 * **The console:** its output, since each byte waits for the screen or COM1, and what it does with a key, which [input.md](input.md) leaves to whoever has the big lock. Its terminal has its lock now; the screen and the port have none.
@@ -89,15 +109,16 @@ Until now the big lock kept these apart, all but the fifth. In a throwaway kerne
 
 ## What ran
 
-* Both kernels link at 47decd2d3.
-* The load on master's kernel, on each step, and on the lock checker's kernel at each step: whole, no report.
-* The load on i686 at 47decd2d3: the same takes as on x86-64, and 2.39, 2.71, 17.62 and 18.06 us in the order of the table.
-* The races with their holds on x86-64. Their program without the holds on i686 and on the lock checker's kernel, both at 47decd2d3, for the paths of each close, hang-up and open: the right answers, no report.
-* `tty_hosttest` and `virtio_console_hosttest`, each alone: they pass.
+* Both kernels link at b60b68fc6.
+* The load on each kernel of the table, and on the lock checker's kernel at each step and at b60b68fc6: whole, no report.
+* The load on i686 at b60b68fc6, twice: the same takes as on x86-64, and 2.48 and 2.41, 2.85 and 2.79, 18.04 and 17.62, 18.65 and 18.20 us in the order of the table.
+* The races with their holds on x86-64. Their program without the holds on i686 and on the lock checker's kernel, both at b60b68fc6, for the paths of each close, hang-up and open: the right answers, no report.
+* The console's program on the lock checker's kernel at b60b68fc6 as well: the same answers, no report.
+* `tty_hosttest` and `virtio_console_hosttest`, each alone: they pass. Without step 4 the first has 3 failures.
 
 **Not run:** the races with their holds on i686 and on the lock checker's kernel; a real terminal program; anything on the LENOVO.
 
-**To join it with the other branches:** `later/seventh` and `later/input-lock` both have the timers' change of the console (afa17efa0). It meets this one in four places of `tty.c` around `console_drain` and in the list of files of `tty_hosttest.c`, besides `proc/Readme.md` and `tests/host/Readme.md`. Both changes stay: `console_drain` takes the terminal's lock itself and returns whether its budget ended it.
+**To join it with the eighth system,** `later/eighth` 602dba9eb, which has `later/input-lock`: they meet in no code, only in rows 1, 11 and 12 of the table of locks in `proc/Readme.md` and in the lines of `tty_hosttest.c` and `kd_hosttest.c` in `tests/host/Readme.md`, where the words of both sides stay. A trial join with `later/input-lock` alone, ec317bb3f, linked on x86-64 and for the lock checker, and the console's program had the right answers on both, with no report. It was not kept.
 
 ## The names, read by a second loop
 
@@ -108,4 +129,5 @@ The same task read `later/names-kept` whole, from 12771561b to 3d37a4ce3, before
 In `terminals/`, each built by `timers-graphics/build.sh`, or for i686 by hand in the same way with `vendor/musl/install`, and run by `guest.sh KERNEL PROGRAM`:
 
 * `tty-load.c`: the takes for each call, then the rounds.
+* `console.c`: the console, typed at. Its script is `console.sh KERNEL PROGRAM`, in place of `guest.sh`.
 * `races.c`: the six races. Its kernel has the holds that `races.py` puts into the sources; `races.py open` lets the lock go for them, `races.py master` is for the sources before the lock.
