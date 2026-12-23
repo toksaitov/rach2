@@ -469,8 +469,8 @@ static int futex_sleeper_done(void *arg)
            futex_fired(s, current_proc->wakeup_fired) || (s->rt && s->steps != rtc_step_count());
 }
 
-/** Sleep on `s` until `futex_sleeper_done`, the tick waking the sleep once
- * the real-time clock is set (`rt_steps`), and count a deadline on real time
+/** Sleep on `s` until `futex_sleeper_done`, a step of the real-time clock
+ * waking the sleep too (`rt_steps`), and count a deadline on real time
  * again and sleep on while that leaves it to come. A deadline with a time
  * of the monotonic clock (`ns`) ends at that time, by the interrupt between
  * ticks, as Linux's hrtimer ends the wait (kernel/futex/waitwake.c:356-357),
@@ -478,7 +478,7 @@ static int futex_sleeper_done(void *arg)
  * does not count it again, and a signal does not end the wait, as Linux's
  * futex_wait tests the timer before the signal. The expiry is judged by the
  * record the end of the timed wait reads under the run queues' lock
- * (`proc_wait_set`), since a pass on another processor may hold that lock
+ * (`proc_wait_set`), since its timer on another processor may hold that lock
  * between its test of the time and its record of the expiry while a step
  * of the clock, which takes no such lock, lets the thread leave its wait;
  * in Linux the hrtimer's callback and clock_was_set's retrigger both run

@@ -217,9 +217,9 @@ uint32_t timer_late_passes(void);
 
 /**
  * Have this processor's timer interrupt at `ns`, nanoseconds since boot on
- * the monotonic clock, besides its ticks, so that a timed sleep or a timer
+ * the monotonic clock, besides its ticks, so that an alarm or a timerfd
  * whose time falls between two ticks ends at that time, as Linux's hrtimers
- * end one, and not at the tick after it. A sleep or a timer asks when it is
+ * end one, and not at the tick after it. Each asks when it is
  * set, however far its time, as Linux starts an hrtimer then. The interrupt
  * makes the pass `timer_hr_pass` describes. The processor keeps the
  * earliest time asked for until an interrupt serves it; every pass, that
@@ -238,7 +238,7 @@ void timer_wake_at(int64_t ns);
  * such time, or at none when `ns` is 0. A thread that gives the processor
  * up early so leaves no interrupt behind. The time is apart from those
  * `timer_wake_at` keeps, since an interrupt for a slice's end alone makes no
- * pass over the sleepers and timers. Between `timer_wake_hold` and its
+ * pass over the alarms and timerfds. Between `timer_wake_hold` and its
  * release only the event's pass (`timer_hr_pass`) calls it, whose interrupt
  * programs the timer at its end. Where `timer_wake_at` arms nothing this
  * does not either, and the tick ends the slice. Any context; interrupts are
@@ -250,7 +250,7 @@ void timer_slice_at(int64_t ns);
  * Have this processor's timer interrupt at `ns`, on `timer_wake_at`'s clock,
  * for the first timer of its tree (hrtimer.c), in place of the last such
  * time, or at none when `ns` is 0. That interrupt runs the tree's timers and
- * makes no pass over the sleepers (`timer_queue_pass`), and so does one that
+ * makes no pass over the alarms (`timer_queue_pass`), and so does one that
  * comes for something else from `soft` on, at or before `ns`. Where
  * `timer_wake_at` arms nothing the time is kept, and each tick looks at the
  * tree. Any context; interrupts are left as they were.
@@ -261,8 +261,8 @@ void timer_queue_at(int64_t soft, int64_t ns);
  * The part of a timer interrupt that serves the processor's tree: run the
  * timers whose time has come (`hrtimer_run`), after the clock's pass where a
  * tick may have gone by, so that a timer that counts ticks finds them
- * counted. kernel.c defines it; the caller holds no lock, with interrupts
- * off.
+ * counted, and look at the slice of the current thread again if any ran.
+ * kernel.c defines it; the caller holds no lock, with interrupts off.
  */
 void timer_queue_pass(void);
 
@@ -278,7 +278,7 @@ int64_t timer_tick_at(uint64_t tick);
 void timer_wake_tick(uint64_t tick);
 
 /**
- * Begin a pass over many sleepers or timers on this processor, during which
+ * Begin a pass over many alarms and timerfds on this processor, during which
  * `timer_wake_at` only keeps the earliest time asked of it, until the
  * matching `timer_wake_release` programs the timer once for that time, as
  * Linux's hrtimer_interrupt sets in_hrtirq so that a timer started by a
@@ -294,7 +294,7 @@ void timer_wake_hold(void);
  * off. */
 void timer_wake_release(void);
 
-/** Whether `timer_wake_at` arms anything, so that a sleep ends at its time
+/** Whether the timer interrupts between ticks, so that a sleep ends at its time
  * and not at its tick: the local APIC's timer is the tick, has a vector for
  * its interrupts between ticks, and a reference keeps the clock. Any
  * context. */
@@ -332,17 +332,16 @@ void timer_service_ipi(void);
  * interrupts off and no lock but the big one held. */
 void timer_idle_notify(void);
 
-/** Catch up the global clock, the sleepers and the timers when the boot
+/** Catch up the global clock, the alarms and the timerfds when the boot
  * processor leaves idle, and post the signals that brings when the big lock
  * is free. No lock is held; interrupts are off. */
 void timer_idle_work(void);
 
 /**
- * The pass of an interrupt `timer_wake_at` armed: make ready the timed
- * sleepers whose time of the monotonic clock has come before their tick
- * (`proc_wake_sleepers`), and expire the timers whose clock has reached their
- * time (`timerfd_due`), each of which arms again every time still to come,
- * however far, and post the POSIX timers' signals when the big lock is
+ * The pass of an interrupt `timer_wake_at` armed: mark the alarms whose time
+ * has come (`proc_alarm_pass`), and expire the timers whose clock has reached
+ * their time (`timerfd_due`), each of which arms again every time still to
+ * come, however far, and post the POSIX timers' signals when the big lock is
  * free, leaving them to a tick when it is not. kernel.c defines it; the
  * caller holds no lock, the big lock included, with interrupts off.
  */

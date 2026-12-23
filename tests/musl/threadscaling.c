@@ -173,11 +173,10 @@ static int selections(unsigned int n)
 /** Count process, VMA and timer work with n blocked threads, then the
  * selection work beside them (`selections`). The timer entries examined per
  * pass are set beside a sample taken before the threads are made, since
- * every timed sleeper of the system, its drivers' threads among them, is on
- * the list each pass walks: the held threads, which have no timed wait, may
- * add none of their own. Release and join all created threads on success or
- * failure. Name each failure on stderr. Return -1 when creation, joining or
- * a work bound fails, and zero otherwise. */
+ * every real alarm of the system is on the list each pass walks: the held
+ * threads, which have none, may add none of their own. Release and join all
+ * created threads on success or failure. Name each failure on stderr. Return
+ * -1 when creation, joining or a work bound fails, and zero otherwise. */
 static int batch(unsigned int n)
 {
     pthread_t threads[256];

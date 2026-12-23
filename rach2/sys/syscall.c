@@ -1419,35 +1419,22 @@ static int32_t sleep_cut_short(int32_t rc)
 
 /**
  * Whether the current sleep's time of the monotonic clock, `wakeup_ns`, has
- * come. When it has not, the sleep goes on the timer list now, before the
- * interrupt between ticks can look for it, and that interrupt is armed for
- * its time (`timer_wake_at`), however far it is, as Linux starts the
- * sleep's hrtimer when the sleep begins (kernel/time/hrtimer.c:2085-2093),
- * so that no pass of the timer needs to come before its time to arm it. The
- * clock decides, not the tick count, which runs behind it by up to half a
- * tick, and, while the boot processor runs with interrupts off, by the
- * ticks until another processor makes the clock's pass (`timer_pass_late`,
- * kernel.c). A time come with no step of real time since `rt_steps` is
+ * come. The clock decides, not the tick count, which runs behind it by up to
+ * half a tick. A time come with no step of real time since `rt_steps` is
  * recorded as expired (`wakeup_fired`). The process is marked blocked, and
  * interrupts are off.
  */
 static int sleep_time_come(void)
 {
-    int64_t want = current_proc->wakeup_ns, now;
+    int64_t want = current_proc->wakeup_ns;
 
-    if (want == 0) {
+    if (want == 0 || rtc_monotonic_ns() < want) {
         return 0;
     }
-    now = rtc_monotonic_ns();
-    if (now >= want) {
-        if (current_proc->rt_steps == 0 || current_proc->rt_steps == rtc_step_count()) {
-            current_proc->wakeup_fired = want;
-        }
-        return 1;
+    if (current_proc->rt_steps == 0 || current_proc->rt_steps == rtc_step_count()) {
+        current_proc->wakeup_fired = want;
     }
-    proc_timer_update(current_proc);
-    timer_wake_at(want);
-    return 0;
+    return 1;
 }
 
 /* The seconds past which a sleep's time takes no slack: one that far away
@@ -1499,11 +1486,11 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
 /**
  * Block until the tick `target`, or until a signal the process acts on.
  *
- * Marks the process PROC_BLOCKED on its wakeup_tick and yields; the timer
- * wakes it at the deadline while other processes run. The process is
- * marked blocked before the deadline and the pending signals are tested,
- * with interrupts off, so neither a signal nor the deadline's tick can come
- * between the test and the block unseen; the halt after a yield that ran
+ * Marks the process PROC_BLOCKED on its wakeup_tick and yields; its timer,
+ * which the switch away starts (`proc_timer_update`), wakes it at the deadline.
+ * The process is marked blocked before the deadline and the pending signals are
+ * tested, with interrupts off, so neither a signal nor the deadline's tick can
+ * come between the test and the block unseen; the halt after a yield that ran
  * nothing is masked for the same reason.
  *
  * Once the deadline tick has come the sleep is over, and the call returns 0
@@ -1513,8 +1500,8 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
  * write fails; a wake by one it does not act on sends it back to sleep with
  * the deadline stored again. A sleep with a time of the monotonic clock
  * (`wakeup_ns`) first ends its timed wait under the run queues' lock
- * (`proc_wait_set`), and returns 0, with no remainder, when the timer's pass
- * on another processor recorded its expiry (`wakeup_fired`) between the
+ * (`proc_wait_set`), and returns 0, with no remainder, when its timer on
+ * another processor recorded its expiry (`wakeup_fired`) between the
  * sleep's look at the clock and its look for a signal: Linux's do_nanosleep
  * cancels its hrtimer, which waits for a callback under way, and returns 0
  * when the callback cleared its task, before it looks at the signal
@@ -1522,12 +1509,12 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
  *
  * A sleep whose `rt_steps` the caller set, to an absolute time of real time,
  * returns 1 once the clock has been set since (`rtc_step_count`), for the
- * caller to count its tick again from the clock as set; the tick wakes it
- * for that (`proc_wake_sleepers`).
+ * caller to count its tick again from the clock as set; the step wakes it
+ * for that (`proc_clock_look`).
  *
  * A sleep whose `wakeup_ns` the caller set, the time of the monotonic clock
- * it ends at, ends at that time, by the interrupt between ticks
- * (`sleep_time_come`), as Linux's hrtimer ends it, and not at the tick.
+ * it ends at, ends at that time (`sleep_time_come`), as Linux's hrtimer ends
+ * it, and not at the tick.
  *
  * `wchan` names the sleep for /proc/PID/wchan as Linux's wchan names the
  * caller's: the first function on Linux's stack that is not `__sched`.
@@ -1569,6 +1556,7 @@ static int32_t sleep_until(uint64_t target, int rem, const char *wchan)
         schedule(); /* yield to any other READY process; the timer wakes us */
         flags = kirq_save();
         if (current_proc->state == PROC_BLOCKED) {
+            proc_timer_update(current_proc); /* no switch started its timer */
             idle_wait_irq_off();
         }
         kirq_restore(flags);
@@ -1625,7 +1613,7 @@ static int time_reached(enum kclock_kind kind, const struct kernel_timespec *whe
  * or a leap second, wakes the sleep, which counts its tick again from the
  * clock as it then is; the step count (`rt_steps`) is read before the clock,
  * so that a step between the two is not missed. A step forward past `when`
- * thus ends the sleep at the next tick, and a step back keeps it sleeping
+ * thus ends the sleep at once, and a step back keeps it sleeping
  * until the clock reaches `when`, as Linux's clock_was_set retriggers the
  * hrtimer of an absolute sleep on CLOCK_REALTIME (kernel/time/hrtimer.c:
  * 951-987, 2133-2142). A sleep returns only once the clock reads `when`,
@@ -1633,7 +1621,7 @@ static int time_reached(enum kclock_kind kind, const struct kernel_timespec *whe
  * (hrtimer.c:1814-1815): a sleep whose tick has come while the clock, which
  * the TSC's clock may keep up to a millisecond behind the tick
  * (arch/x86_64/vclock.c), still reads short of it, sleeps a tick more and
- * looks again. A sleep whose time the timer's pass, or the sleep itself,
+ * looks again. A sleep whose time its timer, or the sleep itself,
  * found the monotonic clock had reached with no step since it was counted
  * (`wakeup_fired`) is over, and a step back after that does not revive it,
  * as Linux's do_nanosleep ends once hrtimer_wakeup has cleared its task

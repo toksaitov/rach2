@@ -17,6 +17,7 @@
 #include "tgroup.h"
 #include "ptrace.h"
 #include "seccomp.h"
+#include "../hrtimer.h"
 #include "../rtc.h"
 #include "../timer.h"
 #include "ns.h"
@@ -71,11 +72,8 @@ struct proc_user_count {
     struct proc_user_count *next;
 };
 static struct proc_user_count *user_table[USER_BUCKETS];
-/* The timer list: the records with an active timed wait or a real alarm.
- * Its lock comes after the run queues' lock, which the wakes and the switch
- * hold when they change a record's membership, as Linux's timer base lock
- * comes after the run queue's; nothing is taken under it but the list of
- * the tick's signals, below. */
+/* The timer list: the records with a real alarm. Nothing is taken under its
+ * lock but the list of the tick's signals, below. */
 static process_t *timers;
 static struct spinlock timer_list_lock = SPINLOCK_INIT_NAMED("timer_list");
 /* The records with signals of the tick to post (`proc_tick_signal`), and
@@ -560,22 +558,12 @@ uint32_t proc_user_records(const process_t *p)
     return p->user_count ? p->user_count->records : 0;
 }
 
-/** Keep on the timer list only the records with active timed waits or real
- * alarms. The caller holds `timer_list_lock`. */
-static void timer_update_locked(process_t *p)
+/** Keep on the timer list only the records with real alarms, and arm `p`'s
+ * where this processor owns its event. The caller holds `timer_list_lock`. */
+static void alarm_update_locked(process_t *p)
 {
-    int active;
+    int active = p->state != PROC_UNUSED && p->alarm_tick != 0;
 
-    if (p->state == PROC_BLOCKED && p == current_proc) {
-        p->wakeup_cpu = arch_cpu_id();
-    }
-    if (p->state == PROC_BLOCKED && p->wakeup_tick != 0 && p->wakeup_cpu == arch_cpu_id()) {
-        if (p->wakeup_ns != 0) {
-            timer_wake_at(p->wakeup_ns);
-        } else {
-            timer_wake_tick(p->wakeup_tick);
-        }
-    }
     if (p->alarm_tick != 0 && !p->alarm_due && p->alarm_cpu == arch_cpu_id()) {
         if (p->alarm_fine) {
             timer_wake_at((int64_t)p->alarm_tick);
@@ -583,9 +571,6 @@ static void timer_update_locked(process_t *p)
             timer_wake_tick(p->alarm_tick);
         }
     }
-    active =
-        p->state != PROC_UNUSED && (p->alarm_tick || (p->state == PROC_BLOCKED && p->wakeup_tick));
-
     if (active == p->timer_linked) {
         return;
     }
@@ -610,12 +595,141 @@ static void timer_update_locked(process_t *p)
     p->timer_linked = active;
 }
 
+/* A tick from this one on is past what nanoseconds since boot hold. */
+#define SLEEP_TICKS_MAX ((uint64_t)1 << 41)
+
+/**
+ * Start `p`'s timer for the end of its timed wait on this processor: its time
+ * of the monotonic clock (`wakeup_ns`), or its tick (`timer_tick_at`) when it
+ * has none. A wait whose time comes after its tick, as a poll's does by its
+ * slack, may end at any interrupt of the timer from that tick on and asks
+ * for one of its own only at its time, as Linux's schedule_hrtimeout_range
+ * has it. Where only ticks interrupt, the tick meant may come a little before
+ * its computed time, so any from half a tick before it on may end the wait.
+ * `again`, for a timer that ran before the wait's end, leaves it that end
+ * alone. The caller holds the run queues' lock.
+ */
+static void sleep_timer_start(process_t *p, int again)
+{
+    int64_t ns = p->wakeup_ns, from = ns;
+
+    if (ns == 0) {
+        ns = from = timer_tick_at(p->wakeup_tick);
+    } else if (!again && p->wakeup_tick < SLEEP_TICKS_MAX &&
+               (int64_t)(p->wakeup_tick * TICK_NS) < ns) {
+        from = (int64_t)(p->wakeup_tick * TICK_NS);
+    }
+    if (!timer_wakes_between()) {
+        from -= TICK_NS / 2;
+    }
+    hrtimer_start_range(&p->sleep_timer, from, ns - from);
+}
+
 void proc_timer_update(process_t *p)
 {
-    uint32_t flags = spin_lock_irqsave(&timer_list_lock);
+    if (p->state == PROC_BLOCKED && p->wakeup_tick != 0) {
+        p->sleep_timed = 1;
+        sleep_timer_start(p, 0);
+    } else if (p->sleep_timed) {
+        p->sleep_timed = 0;
+        (void)hrtimer_try_to_cancel(&p->sleep_timer);
+    }
+}
 
-    timer_update_locked(p);
-    spin_unlock_irqrestore(&timer_list_lock, flags);
+/**
+ * Wake `p` if it is in a timed wait whose end has come: its tick, its time of
+ * the monotonic clock, or a step of real time it must count again from; start
+ * its timer again if the end is still to come. Returns the processor to
+ * interrupt, or -1. The caller holds the run queues' lock.
+ *
+ * A timer's function that waited for the lock may find another wait than the
+ * one it was started for, since the thread may have left that one and begun
+ * the next, so the deadline tested is the one the thread has now. Linux's
+ * callback never reaches a sleeper's next sleep, which waits for it
+ * (`hrtimer_cancel` in `do_nanosleep`, kernel/time/hrtimer.c:2096, 1501-1512).
+ *
+ * A wait whose time of the monotonic clock has come, with no step of real
+ * time since it was counted, is marked expired (`wakeup_fired`), the step
+ * count read after the clock, whatever woke it, so that a step after the wake
+ * does not revive it. The time is read once, and the record is the time
+ * tested: a new wait sets its time and clears the record only under the run
+ * queues' lock (`proc_wait_set`), and accepts a record only of its own time.
+ */
+static int sleep_wake(process_t *p)
+{
+    int64_t ns = p->wakeup_ns, late;
+    uint64_t now;
+    int stepped;
+
+    if (p->state != PROC_BLOCKED || p->wakeup_tick == 0) {
+        return -1;
+    }
+    late = ns != 0 ? rtc_monotonic_ns() - ns : -1;
+    stepped = p->rt_steps != 0 && p->rt_steps != rtc_step_count();
+    if (late >= 0 && !stepped) {
+        p->wakeup_fired = ns;
+    }
+    now = tick_count();
+    if (now >= p->wakeup_tick) {
+        return sched_wake_due_locked(p, now);
+    }
+    if (late < 0 && !stepped) {
+        sleep_timer_start(p, 1);
+        return -1;
+    }
+    if (late >= 0) {
+        waketime_expire_late(p, late);
+    }
+    return sched_wake_time_locked(p);
+}
+
+/** The function of a thread's timer: end its timed wait, as Linux's
+ * hrtimer_wakeup and process_timeout do. The record stays while it runs, since
+ * `free_process` waits for it. */
+static void sleep_timer_run(struct hrtimer *timer)
+{
+    process_t *p = (process_t *)(void *)((char *)timer - offsetof(process_t, sleep_timer));
+    uint32_t flags = sched_lock_take();
+    int kick = sleep_wake(p);
+
+    sched_lock_give(flags);
+    if (kick >= 0) {
+        sched_kick_cpus((uint64_t)1 << kick);
+    }
+}
+
+/* The step count of real time that `proc_clock_look` last walked for. */
+static volatile uint32_t steps_seen = 1;
+
+/** The count is stored before the walk, so that a step during it brings
+ * another. A wait sets `rt_steps`, marks its thread blocked and reads the count
+ * once more before it gives up the processor, so one that the walk passed
+ * before it was blocked finds the count moved on itself. */
+void proc_clock_look(void)
+{
+    uint32_t steps = rtc_step_count(), flags, held;
+    uint64_t kicks = 0;
+    process_t *p;
+    int kick;
+
+    if (steps_seen == steps) {
+        return;
+    }
+    steps_seen = steps;
+    flags = tasklist_read_lock();
+    for (p = proc_list; p; p = p->next) {
+        if (p->rt_steps == 0 || p->rt_steps == steps) {
+            continue;
+        }
+        held = sched_lock_take();
+        kick = sleep_wake(p);
+        sched_lock_give(held);
+        if (kick >= 0) {
+            kicks |= (uint64_t)1 << kick;
+        }
+    }
+    tasklist_read_unlock(flags);
+    sched_kick_cpus(kicks);
 }
 
 /** Take `p` off the list of the tick's signals and return the signals it
@@ -685,7 +799,7 @@ static int alarm_set(process_t *p, uint64_t tick, uint64_t interval, int fine)
         }
         spin_unlock(&tick_post_lock);
     }
-    timer_update_locked(p);
+    alarm_update_locked(p);
     spin_unlock_irqrestore(&timer_list_lock, flags);
     return marked;
 }
@@ -776,7 +890,7 @@ static void alarm_stop(process_t *p)
     p->alarm_due = 0;
     p->alarm_last = p->alarm_tick;
     p->alarm_tick = 0;
-    timer_update_locked(p);
+    alarm_update_locked(p);
     spin_unlock_irqrestore(&timer_list_lock, flags);
 }
 
@@ -789,7 +903,7 @@ void proc_alarm_take(process_t *to, const process_t *from)
     to->alarm_interval = from->alarm_interval;
     to->alarm_last = from->alarm_last;
     to->alarm_fine = from->alarm_fine;
-    timer_update_locked(to);
+    alarm_update_locked(to);
     spin_unlock_irqrestore(&timer_list_lock, flags);
 }
 
@@ -804,7 +918,7 @@ void proc_alarm_taken(process_t *p)
             p->alarm_tick = (uint64_t)0x7FFFFFFFFFFFFFFFull;
         }
         p->alarm_cpu = arch_cpu_id();
-        timer_update_locked(p);
+        alarm_update_locked(p);
     }
     spin_unlock_irqrestore(&timer_list_lock, flags);
 }
@@ -1188,6 +1302,7 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         ruid = parent->ruid;
     }
     k_memset(p, 0, sizeof(*p));
+    hrtimer_init(&p->sleep_timer, sleep_timer_run);
     p->start_ticks = tick_count();
     p->fpu = fpu_area_alloc();
     if (!p->fpu) {
@@ -1311,7 +1426,10 @@ void free_process(process_t *proc)
     }
     bkl_assert_held();
     proc->state = PROC_UNUSED;
-    proc_timer_update(proc);
+    (void)hrtimer_cancel(&proc->sleep_timer);
+    flags = spin_lock_irqsave(&timer_list_lock);
+    alarm_update_locked(proc);
+    spin_unlock_irqrestore(&timer_list_lock, flags);
     flags = spin_lock_irqsave(&tick_post_lock);
     (void)tick_post_unlink(proc);
     spin_unlock_irqrestore(&tick_post_lock, flags);
@@ -1363,197 +1481,38 @@ void free_process(process_t *proc)
     proc_ref_put(proc);
 }
 
-/* The sleepers one hold of the run queues' lock wakes, at most, before it
- * lets the lock go and walks the list again. */
-#define WAKE_BATCH 16
-
-/* The reasons a pass wakes a timed sleeper for (`timer_pass`): its tick, a
- * setting of the real-time clock (`rt_steps`), or its time of the monotonic
- * clock (`wakeup_ns`). */
-#define PASS_TICK 1
-#define PASS_TIME 2
-
 /**
- * Whether the pass for the reasons `why`, at the tick `now`, the real-time
- * clock's step count `steps` and the monotonic clock's reading `clock`, is
- * to wake `p`, whose time of the monotonic clock the caller read as `ns`.
- * The caller holds the run queues' lock, which a waker takes to make a
- * sleeper ready, but a sleeper whose condition comes true leaves its wait
- * without it and may start another, so the test is made at the collection
- * and again at the wake (`timer_wake`).
+ * The list is walked under its own lock. A real-time timer that is due is
+ * marked for a holder of the big lock (`proc_tick_signal`), since a signal is
+ * posted under it, and stays due until then; `alarm_due` keeps the next passes
+ * from marking it again. One still to come has its event armed again by the
+ * processor that owns it, since a processor keeps only the earliest time asked
+ * of it. The clock is read once a pass.
  */
-static int timer_due(const process_t *p, int64_t ns, int why, uint64_t now, uint32_t steps,
-                     int64_t clock)
+void proc_alarm_pass(uint64_t now)
 {
-    if (p->state != PROC_BLOCKED || p->wakeup_tick == 0) {
-        return 0;
-    }
-    if ((why & PASS_TICK) &&
-        (now >= p->wakeup_tick || (p->rt_steps != 0 && p->rt_steps != steps))) {
-        return 1;
-    }
-    return (why & PASS_TIME) && ns != 0 && clock >= ns;
-}
-
-/**
- * Wake `p`, which `timer_due` found due at the collection, if it is due
- * still: as `sched_wake_due_locked` at its tick, recording the expiry
- * (`waketime_expire`); at its time of the monotonic clock, recording the
- * lateness read at the wake, and not taken from the pass's one reading,
- * which it shares with the sleepers before `p` (`waketime_expire_late`); and
- * at a setting of the real-time clock, with no record, the wait then
- * counting its tick again from the clock as set. A sleep whose time of the
- * monotonic clock has come, with no step of real time since it was counted,
- * is marked expired (`wakeup_fired`), the step count read after the clock,
- * whatever woke it, so that a step after the wake does not revive it. The
- * test is made again here, next to the clear of `wakeup_tick`, since `p`
- * may have left the wait collected and started another since, whose
- * deadline the clear would otherwise take; Linux's timer callback never
- * reaches a sleeper's next sleep, which waits for it (`hrtimer_cancel` in
- * `do_nanosleep`, kernel/time/hrtimer.c:2096, 1501-1512). The time is read
- * once, and the record is the time tested: a new wait sets its time and
- * clears the record only under the run queues' lock (`proc_wait_set`), and
- * accepts a record only of its own time, so no pass marks expired a wait
- * whose time it did not test. Returns the processor to interrupt, or -1.
- * The caller holds the run queues' lock.
- */
-static int timer_wake(process_t *p, int why, uint64_t now, uint32_t steps, int64_t clock)
-{
-    int64_t ns = p->wakeup_ns, late;
-
-    if (!timer_due(p, ns, why, now, steps, clock)) {
-        return -1;
-    }
-    late = ns != 0 ? rtc_monotonic_ns() - ns : -1;
-    if (late >= 0 && (p->rt_steps == 0 || p->rt_steps == rtc_step_count())) {
-        p->wakeup_fired = ns;
-    }
-    if (now >= p->wakeup_tick) {
-        return sched_wake_due_locked(p, now);
-    }
-    if (late >= 0) {
-        waketime_expire_late(p, late);
-    }
-    return sched_wake_time_locked(p);
-}
-
-/** Expire or rearm an alarm under the timer-list lock, comparing fine
- * alarms with the monotonic clock and coarse ones with the tick count. */
-static void alarm_pass(process_t *p, uint64_t now, int64_t clock)
-{
-    uint64_t alarm_now = p->alarm_fine ? (uint64_t)clock : now;
-
-    if (p->alarm_tick == 0 || p->alarm_due) {
-        return;
-    }
-    if (alarm_now >= p->alarm_tick) {
-        p->alarm_due = 1;
-        proc_tick_signal(p, SIGALRM);
-    } else if (p->alarm_cpu == arch_cpu_id()) {
-        if (p->alarm_fine) {
-            timer_wake_at((int64_t)p->alarm_tick);
-        } else {
-            timer_wake_tick(p->alarm_tick);
-        }
-    }
-}
-
-/**
- * A pass over the timer list for the reasons `why`, at the tick `now`. It
- * runs without the big lock, in three steps under the run queues' lock, as
- * Linux's timer base expires its timers under its own lock and wakes each
- * sleeper through `try_to_wake_up` (kernel/time/timer.c:1772-1789,
- * 2389-2410): the records due are collected under the timer list's lock,
- * which is let go, and then each is woken (`timer_wake`), its state and
- * deadline tested under the run queues' lock, so a wait queue's waker and
- * the pass do not both make one ready, and marked woken, as a wait queue's
- * wake marks it, so that the current thread's slice gives way to it
- * (`sched_tick`). The run queues' lock is held across the three, so that no
- * record collected is freed before its wake: `free_process` takes that lock
- * (`sched_forget`) before it frees. A sleeper with a time of the monotonic
- * clock still to come has the interrupt between ticks armed for it again
- * (`timer_wake_at`), however far, since a processor keeps only the earliest
- * time asked of it. At the tick, a real-time timer that is due is marked
- * for a holder of the big lock (`proc_tick_signal`), since a signal is
- * posted under it, and stays due until then; `alarm_due` keeps the next
- * passes from marking it again. The interrupts the wakes ask for go out
- * after the lock. The clocks are read once a pass; the clock decides a
- * time, not the tick count, which runs behind it by up to half a tick.
- */
-static void timer_pass(int why, uint64_t now)
-{
-    uint32_t steps = rtc_step_count();
     int64_t clock = rtc_monotonic_ns();
-    process_t *due[WAKE_BATCH];
+    uint32_t flags = spin_lock_irqsave(&timer_list_lock);
     process_t *p;
-    int n, i;
 
-    do {
-        uint32_t flags = sched_lock_take();
-        uint64_t kicks = 0;
-
-        n = 0;
-        spin_lock(&timer_list_lock);
-        work_count[3]++;
-        for (p = timers; p; p = p->timer_next) {
-            work_count[2]++;
-            if (timer_due(p, p->wakeup_ns, why, now, steps, clock)) {
-                if (n == WAKE_BATCH) {
-                    break;
-                }
-                due[n++] = p;
-            } else if (p->state == PROC_BLOCKED && p->wakeup_tick != 0 &&
-                       p->wakeup_cpu == arch_cpu_id()) {
-                if (p->wakeup_ns != 0) {
-                    timer_wake_at(p->wakeup_ns);
-                } else {
-                    timer_wake_tick(p->wakeup_tick);
-                }
-            }
-            alarm_pass(p, now, clock);
+    work_count[3]++;
+    for (p = timers; p; p = p->timer_next) {
+        work_count[2]++;
+        if (p->alarm_tick == 0 || p->alarm_due) {
+            continue;
         }
-        spin_unlock(&timer_list_lock);
-        for (i = 0; i < n; i++) {
-            int kick = timer_wake(due[i], why, now, steps, clock);
-
-            if (kick >= 0) {
-                kicks |= (uint64_t)1 << kick;
+        if ((p->alarm_fine ? (uint64_t)clock : now) >= p->alarm_tick) {
+            p->alarm_due = 1;
+            proc_tick_signal(p, SIGALRM);
+        } else if (p->alarm_cpu == arch_cpu_id()) {
+            if (p->alarm_fine) {
+                timer_wake_at((int64_t)p->alarm_tick);
+            } else {
+                timer_wake_tick(p->alarm_tick);
             }
         }
-        sched_lock_give(flags);
-        sched_kick_cpus(kicks);
-    } while (n == WAKE_BATCH);
-}
-
-/**
- * The timed sleepers are nanosleep, poll with a deadline and a wait-queue
- * wait with one, such as the kernel's ping. `signal_post` makes a blocked
- * process ready too: a nanosleep it wakes then ends with -EINTR if it runs
- * again before its deadline tick and the process acts on SIGALRM, and
- * returns 0 if it first runs at that tick or later; a wait that goes on
- * arms its deadline again. The tick count is 64 bits wide and does not wrap,
- * so a deadline is compared with it as it stands. A sleep to an absolute
- * time of real time is woken at the first tick after a setting of the clock
- * (`rt_steps`), and counts its tick again from the clock as set. A sleep
- * with a time of the monotonic clock (`wakeup_ns`) is woken once the clock
- * reaches it, and has the interrupt between ticks armed for it again. The
- * pass is `timer_pass`'s.
- */
-void proc_wake_sleepers(uint64_t now)
-{
-    timer_pass(PASS_TICK | PASS_TIME, now);
-}
-
-/**
- * A sleeper woken here is made ready as the tick makes one, and finds its
- * time come when it runs (`sleep_until`, syscall.c). One whose time is
- * still ahead, since the interrupt came a few counts early or was armed for
- * another's time, has its time armed again. The pass is `timer_pass`'s, for
- * the times alone, and reads the clock itself.
- */
-void proc_wake_due(void)
-{
-    timer_pass(PASS_TIME, tick_count());
+    }
+    spin_unlock_irqrestore(&timer_list_lock, flags);
 }
 
 int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)

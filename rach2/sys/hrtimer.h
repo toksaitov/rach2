@@ -96,8 +96,9 @@ int hrtimer_queued(struct hrtimer *timer);
  * their times, and have its interrupt come for the next
  * (`timer_queue_at`). The clock is read once, so a timer that starts itself
  * again for a time already past waits for the next interrupt. The timer's
- * interrupt calls it, with interrupts off and no lock held.
+ * interrupt calls it, with interrupts off and no lock held. Returns whether
+ * any ran.
  */
-void hrtimer_run(void);
+int hrtimer_run(void);
 
 #endif /* _HRTIMER_H_ */
