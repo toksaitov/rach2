@@ -1229,6 +1229,30 @@ static void test_gone_race(void)
     CHECK(k.pins_made == k.pins_freed && vn_devs == 0, "every pin let go");
 }
 
+/** A ring is given another tap after the first one's network namespace has
+ * ended: the device lets go of the first one's descriptor and holds the
+ * second one's, whose close by its program then leaves the ring its tap. */
+static void test_gone_next(void)
+{
+    struct vnet *n;
+
+    printf("gone, then another tap\n");
+    ready(&gone_e);
+    n = (struct vnet *)gone_e.priv;
+    k.tap[0].b = 0;
+    n->tb.gone(&n->tb);
+    CHECK(tapofd[0].refcount == 1, "the ended tap's descriptor is held");
+    CHECK(ring2(&gone_e, VHOST_NET_SET_BACKEND, 1, TAPFD2) == 0 && n->tap == &k.tap[1],
+          "the transmit ring takes another tap");
+    CHECK(tapofd[0].refcount == 0, "the ended tap's descriptor is let go");
+    CHECK(tapofd[1].refcount == 1 && n->tapfile.ofd == &tapofd[1], "the other's is held");
+    CHECK(ring2(&gone_e, VHOST_NET_SET_BACKEND, 1, VN_UNBIND) == 0 && !n->tap &&
+              tapofd[1].refcount == 0,
+          "and goes with the ring's tap");
+    vn_ops.close(&gone_e);
+    CHECK(k.pins_made == k.pins_freed && vn_devs == 0, "every pin let go");
+}
+
 /** A device closed between the thread's coming to it and its turn is freed
  * by the thread, once. */
 static void test_close_race(void)
@@ -1280,6 +1304,7 @@ int main(void)
     test_reset_race();
     test_tap_race();
     test_gone_race();
+    test_gone_next();
     test_close_race();
     CHECK(k.unlocked == 0, "every page looked up under the device's lock");
     CHECK(k.locked == 0, "every frame given to the stack in the turn alone");
