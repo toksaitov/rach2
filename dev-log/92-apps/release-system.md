@@ -99,9 +99,6 @@ The release gave the lines of `grub.cfg` that start the root the word `rach2.non
 
 ### What it changes besides the system and the kernel
 
-
-### What it changes besides the system and the kernel
-
 * `/etc/rach2/release` names the new system and its commit from `accept` on. The GNU root's digest in it stays.
 * `/etc/static` points to the new system's `etc`, as its activation has it. Of the other files of `/etc` and `/var` outside the logs, the caches and `/var/tmp`, only the last start's console in `/var/lib/systemd/pstore` was another after the install in the guest.
 * GRUB's environment block ends as it was: `saved_entry=candidate`, nothing armed, no `recordfail`. The menu slot ends empty.
@@ -113,6 +110,34 @@ The release gave the lines of `grub.cfg` that start the root the word `rach2.non
 ### In the guest
 
 [installprove.py](release-system/installprove.py) walks install.sh by UEFI on tryprove.py's disk, with the two kernels, a `grub.cfg` that has the word twice on each line, once across the end of a sector, and a release's record. It reads the kernel of each start from the machine's memory, where its commit's name is.
+
+On 2026-12-23, under KVM, with the kernel `698c5e7fb443` and bash 3.2.57 as the shell of install.sh, macOS's `/bin/sh`, all 77 walks passed. The last change to install.sh, in `last` and `restart`, came when some had run; those that use the two ran again after it:
+
+* `forward`: the install to its end, `volumes` among it.
+* `early`, `late`, `wayback`, `noncq`: undo before the trial's restart, on the trial, after the commit, and after `accept`, and the install once more after it; and the same with `rach2.noncq` left on the lines. Each undo brought back the slots, the environment block, the menu, `grub.cfg`, the profile and the release's record as they were, byte for byte. Only the fallback record is the new system's once it had been kept.
+* `fails`, `refused`: a trial whose checks fail restarts by itself, and `check` and `commit` refuse it.
+* `resets`, `lower`, `lowest`, `gone-third`: undo from partition 3, behind a trial and after the new system was kept. `third`: partition 3 on the new kernel.
+* `gone`, `gone-trial`, `gone-back`, `gone-recovery`: `install.sh` and its ssh killed amid each step. The step went on to its end and its restart, `last` read it, and the next command followed.
+* `cable-install`, `cable-commit`, `cable-accept`, `cable-undo`: no network for 75 s amid the step. The same `install.sh` went on by itself once it was back.
+* `half`, `signed`, `struck`: a step.sh of which half arrived is not run, a second step is refused, a sign-in holds the restart back, and `last` says that a step which a power cut ended was cut off.
+* `install-N`, `commit-N`, `accept-N`, `take-N`, `quit-N`, `undo-N`, `home-N`: the power cut before each write of each part. The `torn-` walks: a write of `grub.cfg`, the menu or a kernel slot of which only the first sectors arrived. Each time one of the two systems started, passed its checks, and undo, or `accept` run again, ended as it should.
+
+The walks found three faults of the scripts, all repaired. `undo` on partition 3 ended before its first write, since that root has no `/run`. After a menu write cut halfway, `undo` left the rest of the trial's lines and said it was back. `last` took a machine that was restarting for a step that was cut off. Other failures were the walks' own, and each passed once repaired: single bytes written to `/dev/bootpart`, which refuses them; `undo` before the boot's checks had ended, which it refuses too; a sign-in by an account that the disk did not have; and two queues that ran `home-4` in one directory.
+
+A lone run of the whole install, in seconds, and the LENOVO's as they are expected from its restarts of 22 s and its checks of 5 s:
+
+| Part | Guest | LENOVO |
+|---|---|---|
+| `before` | 12 | under 60 |
+| `install`, with `before` and the restart | 33 | 90 |
+| `check trial` | 1 | 5 |
+| `commit`, with the restart | 19 | 45 |
+| `check new` | 2 | 5 |
+| `accept` | 8 | 15 |
+| `volumes`, two restarts and 70 s of e2fsck | 106 | 180 to 300 |
+| the way back: `undo` with its restart, `check old`, `undo` | 42 | 90 |
+
+Not checked: the script on a Mac, and anything on the LENOVO. The guest has its disk on AHCI, a virtio display and network card, and a partition 3 of 64 MiB, so the walks say nothing of the LENOVO's graphics, its network or the time of its e2fsck.
 
 ## The lock's trial
 
