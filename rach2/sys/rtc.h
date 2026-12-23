@@ -208,7 +208,8 @@ void rtc_tick_phase(uint64_t *ticks, uint32_t *phase_ns);
  * not counted yet (`rtc_tick_phase`). A deadline of whole ticks is counted
  * from it, and not from `kernel_ticks`, which takes the tick only when the
  * boot processor's handler runs: a wait begun while the tick is pending
- * would end a tick early by the monotonic clock. */
+ * would end a tick early by the monotonic clock. While the vDSO's clock runs
+ * from the TSC no device is read. */
 uint64_t rtc_ticks_now(void);
 
 /* The latest time `rtc_set_realtime` takes, Linux's TIME_SETTOD_SEC_MAX

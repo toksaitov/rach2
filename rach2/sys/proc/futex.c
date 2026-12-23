@@ -770,6 +770,7 @@ static int32_t futex_wait(uintptr_t uaddr, uint32_t val, const struct kernel_tim
     uint64_t ticks = 0;
 
     s.timed = 0;
+    s.target = 0;
     s.rt = 0;
     s.ns = 0;
     if (utime) {
@@ -793,8 +794,8 @@ static int32_t futex_wait(uintptr_t uaddr, uint32_t val, const struct kernel_tim
                          : tick_span(ts.tv_sec, (uint32_t)ts.tv_nsec);
         s.ns = absolute ? futex_ns_of(ts.tv_sec, ts.tv_nsec)
                         : futex_ns_from_now(ts.tv_sec, ts.tv_nsec);
+        s.target = rtc_ticks_now() + ticks + 1u;
     }
-    s.target = rtc_ticks_now() + ticks + 1u;
     return futex_wait_until(uaddr, val, bitset, flags_op, &s, ticks);
 }
 
@@ -2398,6 +2399,7 @@ static int futex2_deadline(const struct futex_timespec64 __user *utime, int32_t 
     struct futex_timespec64 ts;
 
     s->timed = 0;
+    s->target = 0;
     s->rt = 0;
     s->ns = 0;
     *ticks = 0;
@@ -2421,8 +2423,8 @@ static int futex2_deadline(const struct futex_timespec64 __user *utime, int32_t 
         }
         *ticks = futex_ticks_until(ts.tv_sec, (uint32_t)ts.tv_nsec, 0);
         s->ns = futex_ns_of(ts.tv_sec, ts.tv_nsec);
+        s->target = rtc_ticks_now() + *ticks + 1u;
     }
-    s->target = rtc_ticks_now() + *ticks + 1u;
     return 0;
 }
 

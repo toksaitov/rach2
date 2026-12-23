@@ -731,7 +731,9 @@ static int64_t fine_at(int raw, int kind, uint64_t ns)
  * vouches for is held to the one before it, on whichever processor that was
  * made, and one in order on every processor neither is held to a floor nor
  * raises it, so that it takes no lock; where the clock stops, its last time
- * holds the tick's clock, though no reading raised the floor.
+ * holds the tick's clock, though no reading raised the floor. The ticks are
+ * the clock's too, with no read of the reference counter, which fails the
+ * test here, and never fewer than were counted.
  */
 static void order_rows(void)
 {
@@ -752,6 +754,11 @@ static void order_rows(void)
     kernel_second_ticks = 0;
     vclock_coarse_ns = at;
     CHECK(fine_at(0, VCLOCK_ORDERED, at + 200000u) == (int64_t)at + 200000);
+    kernel_ticks = 7;
+    CHECK(rtc_ticks_now() == at / (1000000000u / TICK_HZ));
+    kernel_ticks = 1000000000u;
+    CHECK(rtc_ticks_now() == 1000000000u);
+    kernel_ticks = 0;
     rtc_vclock_change(vclock_model_stop);
     vclock_fine = 0;
     ref_on = 1;
