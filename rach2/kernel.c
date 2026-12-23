@@ -357,7 +357,10 @@ static void timer_wake_pass(void)
 /**
  * The pass of an interrupt between ticks: the sleepers and timers whose
  * time of their clock has come before their tick, with the interrupt
- * programmed once for the earliest time still to come. The wakes take only
+ * programmed once for the earliest time still to come. The clock's pass,
+ * which reads the reference counter three times, is made only when a tick
+ * may have gone by (`rtc_pass_due`), since between two edges it counts
+ * nothing. The wakes take only
  * their own locks, as Linux's hrtimer_interrupt takes only its processor's
  * base lock (kernel/time/hrtimer.c:1849, 1860). The signals of the POSIX
  * timers it expired are posted under the big lock, taken by a try, as the
@@ -373,7 +376,9 @@ void timer_hr_pass(void)
     uint64_t start = arch_cycles(), t;
 
     timer_wake_hold();
-    (void)timer_clock_try(0);
+    if (rtc_pass_due()) {
+        (void)timer_clock_try(0);
+    }
     t = bkl_tick_charge(BKL_TICK_EVENT_CLOCK, start);
     timer_wake_pass();
     timerfd_due();
