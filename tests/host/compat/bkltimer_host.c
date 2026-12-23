@@ -40,6 +40,12 @@ void net_timer_event(struct hrtimer *timer)
     (void)timer;
 }
 
+/** The same, of one whose work is done beside other packets. */
+void net_timer_event_beside(struct hrtimer *timer)
+{
+    (void)timer;
+}
+
 void (*bkl_host_net_drain)(void);
 
 /** Give `t` the time `tick`. */
@@ -127,7 +133,8 @@ int bkl_timers_pass(void)
         if (t && started[i].at <= now) {
             started[i].timer = NULL;
             t->run();
-            if (t->timer.fn == net_timer_event && bkl_host_net_drain) {
+            if ((t->timer.fn == net_timer_event || t->timer.fn == net_timer_event_beside) &&
+                bkl_host_net_drain) {
                 bkl_host_net_drain();
             }
             n++;

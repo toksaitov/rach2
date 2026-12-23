@@ -10,6 +10,7 @@
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/tick.c tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/net_beside_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *

@@ -10,6 +10,8 @@
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/nd6_timer_none.c
+ * host-deps: tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/netdev_stats_host.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
 #include "compat/bkltimer_host.h"
@@ -19,7 +21,6 @@ extern int printf(const char *format, ...);
 static process_t process;
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 volatile uint64_t kernel_ticks;
-struct net_mib6 net_mib6;
 uint32_t net_ip_gateway;
 static struct netdev card;
 /* How many interfaces the model lists, 1, or 0 while its card is removed. */

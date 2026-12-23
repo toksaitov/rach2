@@ -621,12 +621,6 @@ uint32_t net_enter(void)
     return 0;
 }
 
-/** Nothing: `net_enter` took nothing. */
-void net_leave(uint32_t flags)
-{
-    (void)flags;
-}
-
 /** Release the network lock: a no-op. */
 void net_unlock(uint32_t flags)
 {

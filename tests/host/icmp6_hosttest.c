@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/network/ip6/icmp6.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/ip_tx_none.c
  *
  * A router that cannot deliver a SYN answers it with an ICMPv6 error that
  * quotes the segment. Linux's icmpv6_err_convert gives the error its errno
@@ -35,8 +35,7 @@
 extern int printf(const char *format, ...);
 
 volatile uint64_t kernel_ticks;
-struct net_mib6 net_mib6;
-int ip6_rx_link;
+union net_mib6_cpu net_mib6_cpus[1]; /* the one processor's */
 
 static int failures;
 

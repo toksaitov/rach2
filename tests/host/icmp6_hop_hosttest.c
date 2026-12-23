@@ -7,7 +7,7 @@
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: rach2/sys/network/net_hook.c
- * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/net_beside_none.c
  *
  * When the search for a datagram's next hop fails, neighbour discovery has
  * the datagram answered with an address unreachable (`icmp6_unreach_hop`).
@@ -34,11 +34,7 @@ extern int printf(const char *fmt, ...);
 #include "../../rach2/sys/network/udp/udp.c"
 
 volatile uint64_t kernel_ticks = 1000;
-struct net_mib net_mib;
-struct net_mib6 net_mib6;
 uint32_t net_port_range;
-int ip_rx_ifindex;
-int ip6_rx_link;
 
 static int failures;
 

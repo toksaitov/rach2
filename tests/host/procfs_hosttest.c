@@ -34,6 +34,7 @@
  * host-deps: tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/cred_first.c
+ * host-deps: tests/host/compat/netdev_stats_host.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -403,10 +404,17 @@ const char *timer_clocksource(int n)
     return n < 0 ? "tsc" : n == 0 ? "tsc" : n == 1 ? "hpet" : 0;
 }
 
-/* The counters /proc/net/snmp reports, which net_core.c defines, and those
- * /proc/net/snmp6 reports, which ip6.c defines. */
-struct net_mib net_mib;
-struct net_mib6 net_mib6;
+/** The counters /proc/net/snmp reports, which net_core.c adds up: none. */
+void net_mib_read(struct net_counts *sum)
+{
+    k_memset(sum, 0, sizeof(*sum));
+}
+
+/** Those /proc/net/snmp6 reports, which ip6.c adds up: none. */
+void net_mib6_read(struct net_counts6 *sum)
+{
+    k_memset(sum, 0, sizeof(*sum));
+}
 
 /* The one interface, `eth0` of index 2, while the counter row runs, and
  * NULL in every other row, which see /sys/class/net empty. Its driver keeps
