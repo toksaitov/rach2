@@ -353,9 +353,6 @@ int syscall_entry_locked(const isr_params_t *params)
     if (!p || p->fd_holding) {
         return 1;
     }
-    if ((p->work & WORK_ENTRY) && (p->ptrace & PT_STEP)) {
-        return 1;
-    }
     return syscall_nr_locked(params, (uint32_t)SC_NR(params));
 }
 
@@ -4021,23 +4018,6 @@ static void syscall_relock_end(int relock)
     }
 }
 
-/**
- * Take the big lock for a system call stop of the current thread `p` in a
- * call that runs without it, when the stop needs it: a single step's exit
- * stop, whose siginfo names the tracer (`tracer_info`), or a thread outside
- * the first PID and user namespaces, whose ids the stop's siginfo
- * translates. Any other stop takes only the locks of what it touches
- * (`ptrace_stop`). Returns what `syscall_relock` returns, 0 when it takes
- * nothing.
- */
-static int syscall_stop_relock(const process_t *p)
-{
-    if ((p->ptrace & PT_STEP) || proc_pidns(p) != &init_pidns || proc_userns(p) != &init_userns) {
-        return syscall_relock();
-    }
-    return 0;
-}
-
 /** Let go of the descriptors the call of thread `p`, the current one, held
  * or kept after a dup2 replaced them (`fd_holds_release`), when there are
  * any; each release takes the big lock when its object needs it
@@ -4192,22 +4172,20 @@ static void syscall_mm_unlock(void)
 /**
  * Mark the calls that read the caller's own identity to run without the big
  * lock, native and i386, as Linux's read the task's own fields and its
- * credentials under RCU: getpid, gettid, getppid and getpgrp read the
- * thread's record, and set_tid_address writes a word of it that the thread
- * alone reads; getuid, geteuid, getgid, getegid, getresuid, getresgid
- * and getgroups its credentials, which only the thread itself changes
- * (`sys_setuid` and the rest change `current_proc` alone); getpgid and
- * getsid the caller's group or session for a pid of 0. Each word is read
- * once, and a word another thread writes under the big lock, the parent's
- * PID at a reparenting or the group a setpgid gives, reads as its old
- * value or its new one, as on Linux. In any namespace the caller's own PID
- * and thread id are numbers of its records (`pid_seen_of`), and a user or
- * group id is translated by a map written once (`uid_seen`), without the
- * lock. A call takes the big lock itself for a lookup of another process,
- * and for the PID of a parent, a group or a session in a user or PID
- * namespace below the first, whose lookups the lock guards (`ids_lock`,
- * syscall_proc.c). The i386 forms with 16-bit ids, which call these, are
- * marked as their table is filled (`ia32_syscall_init`).
+ * credentials under RCU: getpid, gettid, getppid and getpgrp read the thread's
+ * record, and set_tid_address writes a word of it that the thread alone reads;
+ * getuid, geteuid, getgid, getegid, getresuid, getresgid and getgroups its
+ * credentials, which only the thread itself changes (`sys_setuid` and the rest
+ * change `current_proc` alone); getpgid and getsid the caller's group or
+ * session for a pid of 0. Each word is read once, and a word another thread
+ * writes under the list lock, the parent's PID at a reparenting or the group a
+ * setpgid gives, reads as its old value or its new one, as on Linux. In any
+ * namespace the caller's own PID and thread id are numbers of its records
+ * (`pid_seen_of`), a user or group id is translated by a map written once
+ * (`uid_seen`), and another process is found, and its number translated, in a
+ * read section (`proc_named_ref`, `pid_seen_now`). The i386 forms with 16-bit
+ * ids, which call these, are marked as their table is filled
+ * (`ia32_syscall_init`).
  */
 static void syscall_ids_unlock(void)
 {
@@ -4295,20 +4273,19 @@ static void syscall_futex_unlock(void)
  * a call that was not interrupted, with no other signal work, reaches the
  * program unchanged, as on Linux.
  *
- * A call that runs without the big lock (`syscall_entry_locked`) takes it
- * for the work of its entry and exit that needs it, which a filter another
- * thread installed meanwhile may bring: the filters, the descriptors it
- * held, and a tracer's stop only when `syscall_stop_relock` says so. A
- * traced thread's call is judged by its number as an untraced one is, and
- * its stops take only the signal state's lock and those of the tracer's
- * notice, as Linux's ptrace_stop runs under the thread's siglock
- * (kernel/signal.c:2233-2382). The tracer may change the number at the
- * entry stop, so the handler runs under the lock when the number it leaves
- * needs it (`syscall_nr_locked`), as Linux's syscall_trace_enter returns
- * the number the call then runs (kernel/entry/common.c:28-75). The entry's
- * work, the tracer's stop and the filters, is behind the thread's
- * WORK_ENTRY bits, and the exit's tracer stop behind WORK_TRACE, so that a
- * call with none tests one word at each end.
+ * A call that runs without the big lock (`syscall_entry_locked`) takes it for
+ * the work of its entry and exit that needs it, which a filter another thread
+ * installed meanwhile may bring: the filters and the descriptors it held. A
+ * traced thread's call is judged by its number as an untraced one is, and its
+ * stops take only the signal state's lock and those of the tracer's notice, as
+ * Linux's ptrace_stop runs under the thread's siglock
+ * (kernel/signal.c:2233-2382). The tracer may change the number at the entry
+ * stop, so the handler runs under the lock when the number it leaves needs it
+ * (`syscall_nr_locked`), as Linux's syscall_trace_enter returns the number the
+ * call then runs (kernel/entry/common.c:28-75). The entry's work, the tracer's
+ * stop and the filters, is behind the thread's WORK_ENTRY bits, and the exit's
+ * tracer stop behind WORK_TRACE, so that a call with none tests one word at
+ * each end.
  *
  * The rest of the exit's work is the return's (`isr_leave`): a switch an
  * interrupt asked for, and whatever the loopback backlog holds, a lone
@@ -4357,11 +4334,9 @@ static void _syscall_handler(isr_params_t *params)
     }
     if (p->work & WORK_ENTRY) {
         if (p->ptrace & PT_SYSCALL) {
-            relock = syscall_stop_relock(p);
             ptrace_syscall_stop(params, syscall_num, 0);
             syscall_num = (uint32_t)p->orig_nr;
             skip = p->orig_nr == -1;
-            syscall_relock_end(relock);
         }
         if (!skip && p->seccomp_mode != SECCOMP_MODE_DISABLED) {
             int run = seccomp_check(params, syscall_num, &ret);
@@ -4405,11 +4380,9 @@ static void _syscall_handler(isr_params_t *params)
         ret = restart_result(params, fn, ret);
     }
     if ((p->work & WORK_TRACE) && (p->ptrace & (PT_SYSCALL | PT_STEP))) {
-        relock = syscall_stop_relock(p);
         SC_RET(params) = (unsigned long)ret;
         ptrace_syscall_stop(params, syscall_num, 1);
         ret = (long)SC_RET(params);
-        syscall_relock_end(relock);
     }
 
     arch_irq_disable();
@@ -4526,16 +4499,14 @@ static void syscall_socket_unlock(void)
 }
 
 /**
- * Mark the calls that send a signal to one process or thread to run without the
- * big lock, native and i386, as Linux 6.12's kill_proc_info and
- * do_send_specific find the target under RCU and post under its siglock: kill
- * of one process, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo find the
- * target with a reference (`get_process_ref`) and post under `sig_lock`
- * (`sig_post_begin`, syscall_proc.c). Each takes the big lock itself for a
- * caller or a target outside the first PID and user namespaces, whose numbers
- * it guards (`ids_lock`, `sig_target_get`), and for kill of a process group or
- * of every process, which walks the list (`kill_many`). The i386 queueing calls
- * call the native ones.
+ * Mark the calls that send a signal to run without the big lock, native and
+ * i386, as Linux 6.12's kill_proc_info and do_send_specific find the target
+ * under RCU and post under its siglock: kill of one process, tkill, tgkill,
+ * rt_sigqueueinfo and rt_tgsigqueueinfo find the target with a reference
+ * (`sig_target`) and post under `sig_lock` (`sig_post_begin`, syscall_proc.c),
+ * in every namespace. kill of a process group or of every process walks the
+ * list under its lock (`kill_many`). The i386 queueing calls call the native
+ * ones.
  */
 static void syscall_signal_unlock(void)
 {

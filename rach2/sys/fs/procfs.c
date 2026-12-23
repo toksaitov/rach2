@@ -10718,6 +10718,7 @@ static int procfs_gen_audio(struct procfs_text *t)
 /** Give a process node Linux's task_dump_owner ownership (procfs.h). */
 int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
 {
+    const struct cred *c;
     process_t *p;
     uint32_t flags;
     int own;
@@ -10734,8 +10735,9 @@ int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
     own = p->mm && p->mm->dumpable == 1u;
     task_unlock(p, flags);
     if (mode == 0040555u || own) {
-        *uid = proc_cred(p)->euid;
-        *gid = proc_cred(p)->egid;
+        c = proc_cred(p);
+        *uid = c->euid;
+        *gid = c->egid;
     }
     rcu_read_unlock();
     return 0;

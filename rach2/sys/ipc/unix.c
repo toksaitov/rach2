@@ -2839,21 +2839,13 @@ static int32_t get_cred(uintptr_t data, struct unix_out *out)
     struct unix_cred c;
     int64_t uid;
     int64_t gid;
-    int locked;
 
     if (copy_from_user(&c, (const void __user *)data, sizeof(c)) != 0) {
         return -EFAULT;
     }
-    locked = proc_pidns(p) != &init_pidns || proc_userns(p) != &init_userns;
-    if (locked) {
-        bkl_enter();
-    }
     uid = uid_named(c.uid);
     gid = gid_named(c.gid);
     if (c.uid == 0xFFFFFFFFu || c.gid == 0xFFFFFFFFu || uid < 0 || gid < 0) {
-        if (locked) {
-            bkl_exit();
-        }
         return -EINVAL;
     }
     c.pid = pid_named(c.pid);
@@ -2864,13 +2856,7 @@ static int32_t get_cred(uintptr_t data, struct unix_out *out)
          !proc_capable(p, CAP_SETUID)) ||
         (c.gid != p->cred->rgid && c.gid != p->cred->egid && c.gid != p->cred->sgid &&
          !proc_capable(p, CAP_SETGID))) {
-        if (locked) {
-            bkl_exit();
-        }
         return -EPERM;
-    }
-    if (locked) {
-        bkl_exit();
     }
     out->cred = c;
     out->has_cred = 1;
