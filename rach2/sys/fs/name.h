@@ -33,7 +33,7 @@ struct vfs_name *vfs_name_ref(struct vfs_name *name);
 void vfs_name_put(struct vfs_name *name);
 int vfs_name_deleted(const struct vfs_name *name);
 /** The directory `name` is an entry of, held in `*dir` as by a description,
- * for the caller to let go of by `vfs_desc_close`. Under the big lock. */
+ * for the caller to let go of by `vfs_desc_close`. */
 void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir);
 
 /** The entry `name` records as it is now, when its directory is on the mount
