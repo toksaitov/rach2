@@ -1,0 +1,166 @@
+# The timer, the graphics, and the answers that differ from Linux's
+
+What the starts of six programs showed of three parts of the kernel, read on 23 December 2026 at f35a128555 beside Linux 6.18.67: a chapter for each fault of design, with what Linux has in its place, what suffers from it, the cure in steps and the proof. The programs that measured it are in `timers-graphics/`. [plan.md](plan.md) is the plan for the big lock, which these chapters join.
+
+* **Four faults of design. Three of them are one gap: no part of our kernel can own a timer or a piece of work for later.** So one interrupt asks everybody, all sleepers stand in one list, and one thread does all the late work of the display.
+* **The worst case is repaired on `later/no-port-poll`.** A machine without a serial port asks for a poll of that port every millisecond, for ever. In an idle guest that is 3,891 timer interrupts in 4 s; with the repair it is 92.
+* **The two faults of the graphics show in no start.** The gap of Firefox and Chromium lies in the kernel's work before the window, not in the way to the graphics (chapter 3).
+
+**About the figures.** "LENOVO" is `bkl/tick` over 23 to 24 s with one start in it, and the three starts of `out.33-f35a12855`. The profile was on, and its share is not taken out of the price of an interrupt. Steam's start takes 2.67 s more of the kernel's time than on Linux, counted without the timer's interrupts, so chapters 1 and 2 come on top of that. All seconds here are processor time over four processors, not seconds until the picture.
+
+## 1. No part of the kernel can own a timer
+
+**Ours.** A service has no timer. It has a function that is asked "in how many ticks do you need me?".
+
+* `timer_service_ticks` (`kernel.c:710`) asks all 27 (`service_queries`) and keeps the smallest answer. An answer of 1 means "poll me in a millisecond".
+* The boot processor alone does this. When the time comes it does the clock's pass, wakes sleepers, runs the services with locks of their own (`timer_own_work`, 488), tries the big lock, runs the services under it (537) and asks all 27 again (`timer_hr_pass`, 371; `timer_service_event`, 754). If the lock is busy, it comes back in 1 ms.
+* So the time of one is the time of all, in whole ticks. Who asked is known only since e76ef18e8, which runs the polled services alone but still asks everybody.
+* TCP answers by walking all its connections (`tcp.c:6155`), at each question.
+
+**Why it was built so.** The kernel had only a 1 kHz tick under the big lock. fea4c5f76 (12 November) took the lock from the tick, 84e65a0b8 (13 November) stopped the tick on an idle processor and added the questions, so that the old services could stay as they were.
+
+**Linux.** A timer is an object with a time, a function and a processor.
+
+* Each processor has its own tree of them under its own lock (`hrtimer.c:72`, `enqueue_hrtimer` 1071). The interrupt runs what is due, lets the lock go for each function, and sets the hardware to the next (1739 to 1935). Coarse timers have a wheel for each processor (`timer.c:251`).
+* **The tick is one of these timers** (`tick-sched.c:284`). Linux stops it only on an idle processor (`tick_nohz_stop_tick`, 982). A busy one ticks there as here, and on the LENOVO faster, about 1,000 a second against our 250.
+* A driver has a timer only if it has a device: `8250_core.c:260`. A TCP connection has its own (`tcp_timer.c:902`). The averages of memory pressure run every 2 s as late work (`psi.c:161`, 606), the load every 5 s.
+
+**The case that shows it.** `tty_idle_ticks` (`tty.c:1651`) answers 1 while the port's receive interrupt is off. Without a port it is never on. On the LENOVO the console was served 33,399 and 32,247 times in 23 s, about 27,000 of them between ticks. That the LENOVO has no port is concluded from this count. All our guests have a port, so none showed it. Forced in guests, KVM, 4 processors, 4 s, once each:
+
+| Timer interrupts | Idle | Beside one busy thread |
+|---|---:|---:|
+| f35a12855, with a port | 109 | 1,203 |
+| f35a12855, without | **3,891** | **5,021** |
+| 10d3c3fe2, with a port | 117 | 1,207 |
+| 10d3c3fe2, without | **92** | **1,204** |
+
+**What it costs.** Interrupts in a start times their price (28 to 36 us, LENOVO), against all of Linux's interrupts, the devices' too:
+
+| | Ours | Seconds | Linux, seconds |
+|---|---:|---:|---:|
+| Steam | 24,411 | 0.69 to 0.87 | 0.30 |
+| IDEA | 30,195 | 0.85 to 1.08 | 0.44 |
+| VS Code | 10,120 | 0.29 to 0.36 | 0.17 |
+| Firefox | 6,244 | 0.18 to 0.22 | 0.10 |
+| Chromium | 4,059 | 0.11 to 0.14 | 0.06 |
+| Blender | 3,008 | 0.09 to 0.11 | 0.04 |
+
+Of an interrupt's time in Steam's run, 35% is the walk over sleepers (chapter 2), 25% the services under the big lock with the questions, 19% the clock, 12% the scheduler, 5% the entry, 3% the services with their own locks. In IDEA's: 30, 24, 13, 18, 5 and 3%; the rest is mostly the end of slices.
+
+**What else suffers.** An idle laptop: its boot processor is woken a thousand times a second and can hardly rest; what that takes from the battery is not measured. Whatever runs on the boot processor, a game's main thread too, is interrupted for everybody's work. TCP's timers wait while the big lock is busy, so the remote desktop does. The reader: to know when a service runs, one must read all 27.
+
+**The cure, each step installable alone.** It is step 8 of [the big lock's plan](plan.md), whose fault 3 is this one seen from the lock. Steps c and d need nothing of the plan's other steps, except where a service still needs the big lock.
+
+| Step | What | Expected in Steam's start, IDEA's |
+|---|---|---|
+| a | **10d3c3fe2, `later/no-port-poll`, finished.** No poll of a port that is not there. Stays right after the cure | 0.25 to 0.3 s, 0.3 to 0.4 s: polls a second times the price |
+| b | 455c4af5b, `later/event-pass`, finished. The clock's pass only when a tick may have gone by. **This only makes the fault cheaper**; it costs nothing and goes with e | under 0.1 s, a guess |
+| c | The timer object: a time in ns, a function, a processor; one tree for each processor with its own lock. `sys/lib/rbtree.c` is there, the scheduler uses it. Its first user is the old question to all, so no program sees a change | none |
+| d | The services move one by one, the busiest first: load and pressure, netlink, TCP with a timer for each connection, sound, then the rest. One that still needs the big lock gets a timer that wakes a thread | 0.1 s, 0.15 s, a guess: their 25% of what a leaves |
+| e | The clock's pass belongs to the tick alone, once nobody counts in ticks | under 0.1 s, a guess |
+| f | A queue for work that may sleep, as Linux's `workqueue.c`. Chapter 4 and the kernel's threads need the same one, so it is written once | none |
+
+**What could break.** A timer set just as the interrupt reads the tree and lost; a function that runs while its owner is freed; a processor that goes idle with a timer in its tree; a step of the clock. **Proof,** minutes each in a guest: kernels with each of these faults put in on purpose, which the test must catch; the lock checker without a new report; the table above again. On the LENOVO, `bkl/tick` over one idle minute.
+
+## 2. All sleepers stand in one list, under the one lock of all run queues
+
+**Ours.** Every thread that sleeps with a deadline is in the list `timers`, unsorted (`process.c:82`). Each tick and each timer interrupt on each processor walks all of it (`timer_pass`, 1483), holding `sched_lock` and the list's lock with interrupts off. `sched_lock` is one lock for the run queues of **all** processors (`sched.c:41`), so nobody else can wake or switch meanwhile. The timer descriptors have a second list of the same kind, walked twice at an interrupt and once more for each that is due (`timerfd.c:962`, 1007).
+
+**Why.** Since the first timed sleep (0ec17040a, 14 June) a tick looks at each sleeper. 14ee725fb (1 November) put them in a list, so that it need not look at every process; the list never got an order.
+
+**Linux.** A sleeper is a timer in its processor's tree (`hrtimer.c:2031`), so finding the next one costs nothing. Each run queue has its own lock (`kernel/sched/sched.h:1120`).
+
+**What it costs.** On the LENOVO each interrupt passes 60 sleepers in Steam's run and 69 in IDEA's: 0.46 and 0.54 s in 23 s. How long others wait for `sched_lock` is not measured. How late a sleep of 200 us ends beside N sleeping threads, middle of 100, in a guest, once, in us:
+
+| N | 0 | 250 | 1,000 | 3,000 |
+|---|---:|---:|---:|---:|
+| Rach2 | 96 | 99 | 116 | 146 |
+| Linux | 87 | 86 | 90 | 85 |
+
+**What else suffers.** Everybody pays for everybody: a program with a thousand sleeping threads makes the wakes of a game, of the sound and of the remote desktop later, though they share nothing with it. More processors make it worse.
+
+**The cure,** after 1c: (a) sleepers go into the tree of their processor, which ends the walk under `sched_lock`; (b) the timer descriptors, alarms and POSIX timers do too, and both lists go. Expected: some 0.1 s in Steam's start and 0.2 s in IDEA's, a guess from the walk's share after 1a. **The one lock for all run queues is a fault of its own.** It is not in the big lock's plan of 23 December, whose step 9 says only "scheduling". It needs a step there, after (a).
+
+**What could break.** A wake that is lost, or comes twice, when a signal and the deadline meet. **Proof:** the races of signal against deadline with a kernel that loses one on purpose; the table above, which must be flat.
+
+## 3. One lock for every buffer of the graphics
+
+**How a buffer gets its memory and its place, and who may submit.**
+
+| | Ours, all under the GEM lock (`i915.h:32`) | Linux |
+|---|---|---|
+| Memory of a buffer | `i915_gem_execbuffer.c:1571`, a fault at `i915_gem_mman.c:153` | The buffer's own lock (`gem/i915_gem_pages.c:29`, `gem/i915_gem_mman.c:265`) |
+| Its place in the address space | The same lock | The lock of that address space (`i915_vma.c:1524`) |
+| A submission | The same lock from placement to the end (`i915_gem_execbuffer.c:1701`) | The locks of the buffers it names, in an order that cannot block for ever (`gem/i915_gem_execbuffer.c:996`), and the lock of its context's timeline (2512) |
+| The display's hold on a picture | The same lock (`intel_plane.c:198`, `intel_display.c:294`) | The buffer's lock, then the address space's |
+
+Every wait for the graphics lets the GEM lock go, and reclaim only tries it, so it cannot hang the machine.
+
+**Why.** efaf4fc26 and 7cc2e2762 (12 November) took the driver out of the big lock and chose Linux's older form, `struct_mutex`, on purpose. Linux has since removed it.
+
+**What it costs in the starts: nothing that shows.** Samples of 4 ms inside graphics calls, three starts each; Linux's column counts every `ioctl`, not the graphics' alone:
+
+| | Calls | Rach2 | Linux |
+|---|---:|---|---|
+| Firefox | 923 to 954 | 8, 9, 4 | 16, 15, 14 |
+| Chromium | 956 to 1,183 | 3, 2, 6 | 7, 7, 7 |
+| Blender | 3,637 to 3,910 | 18, 12, 12 | 24, 19, 19 |
+| Steam | 5,000 to 5,400 | 13, 15, 13 | 15, 13, 11 |
+
+No wait for a graphics lock or fence shows in the records. **The browsers' gap is mostly there before the window is:** Firefox's window comes after 1.94 to 2.03 s against 1.44 to 1.52, Chromium's after 1.60 to 1.77 against 1.17 to 1.25. Chromium then draws within 0.015 s; Firefox needs 0.71 to 0.97 s against 0.63 to 0.68. Firefox's first thread is ready or running for 2.22 s against 1.79, and waits as long as on Linux.
+
+**It is the kernel's work, by the processor's counters (`run.sh own` of [start-profile.md](../92-apps/start-profile.md))**. Firefox's own code takes 4.13 s on Rach2 and 4.10 on Linux, for as many instructions. The kernel takes 1.70 s against 1.11, with 2.7 times the instructions. The timer is some 0.1 s of these 0.6, by chapter 1; the rest is not yet divided. Rach2's figures there are of the kernel before today's repairs of the page faults.
+
+**What else suffers, by reading and not measured.** While a game gets memory for a large texture, the compositor cannot place its next picture and no other program can submit. Two programs that draw can never prepare their work side by side.
+
+**The cure.** (a) A buffer's memory under the buffer's own lock; this takes the longest work out of the GEM lock, and most of the gain is expected here, a guess. (b) A lock for each address space, for places and eviction. (c) Submissions lock the buffers they name in Linux's order with its way of backing off; ours has a plain mutex there now (`drm.h`, `struct dma_resv`). (d) A lock for each timeline. (e) The GEM lock goes. Steps a and b are useful alone; c and d belong together.
+
+**What could break.** A buffer evicted while another submission uses it; two submissions that wait for each other; the reset after a hang. That is a wrong picture or a hung GPU, so each step needs a trial boot on the LENOVO. **Measure it first:** the frame times of one program while a second fills textures, ours against Linux. If they do not differ, this chapter waits behind the others.
+
+## 4. One thread for pictures, probes and events of the display
+
+**How a finished picture reaches the display.** If all is drawn when the compositor hands it over, the call does it itself. If not, or if it changes the mode without waiting, it goes to one thread, `kdrm`. Each round, that thread first runs the drivers' late work, a probe of a new cable among it, **under the big lock** (`drm_atomic.c`, `dev_work_run`), then reports the changes, and only then does the pictures (`drm_atomic_commit_work`).
+
+**Why.** f805fc345 (10 November): the kernel has no queue for late work, so the one thread that was there took it all.
+
+**Linux.** Separate queues for pictures, for changes of the mode, for cleaning up and for probes, the pictures' with high priority (`display/intel_display_driver.c:241-266`, `display/intel_display.c:7704`).
+
+**What it costs in the starts:** nothing that shows. **What else suffers, by reading:** a picture that waits for its drawing stands still while a monitor is plugged in and read, or while another program holds the big lock and a probe waits for it.
+
+**The cure.** After 1f: pictures in a queue of their own; then the probe out of the big lock, with step 9 of the big lock's plan. A second thread for the probes alone would do the first half at once, but **only makes the fault cheaper.** **What could break:** a probe that changes the outputs while a picture is on its way; Linux's order of the mode's locks covers it. **Proof:** a virtual monitor plugged in and out in a guest while a program draws; the longest gap between two pictures.
+
+## The same design as Linux's
+
+* **The wait for the graphics:** a short look, 8 us at most, then a sleep that the interrupt ends (`i915_request.c:1701`; Linux 1901 to 2050). Ours lacks Linux's test in the short look for a signal or another thread that wants the processor. At 8 us that hardly matters.
+* **The kind of memory a buffer gets:** single pages. Linux has no large ones on this graphics either (`gem/i915_gemfs.c`).
+
+## Answers that differ from Linux's
+
+From traces of one warm start each of Firefox (40,088 calls on Linux, 40,987 here) and Chromium (21,883 and 22,743) in guests. **None of them is seen to make a start slower.** Those that could cost time come first; what follows from each is by reading.
+
+| Question | Ours | Linux | What follows |
+|---|---|---|---|
+| Random bytes without a call to the kernel | Not in our vDSO | `vdso.lds.S:33` | More calls: Firefox 2,210 against 1,719, Chromium 1,087 against 514. Under 1 ms, a guess |
+| `TCP_NOTSENT_LOWAT` | ENOPROTOOPT, 127 times in Firefox | Accepted | Not the start: a browser cannot keep its queue in the socket short, so a new request waits behind old data |
+| `/proc/self/smaps_rollup` | Missing | There | A program that wants the sum must read all of `smaps` |
+| `cpu0/cpu_capacity` in `/sys` | Missing | There | None seen |
+| `landlock_create_ruleset` | ENOSYS | There | **Chromium's sandbox has one wall less** |
+| `prctl(PR_SET_PTRACER)` | EINVAL, 8 times | Accepted | A crash reporter may not be able to read the crashed program |
+| `/proc/N/clear_refs`, `tty0/active` | Missing | There | None seen |
+| `quotactl` | ENOSYS | ENOENT | None seen |
+| `TCP_NODELAY` on a socket that is not TCP | ENOPROTOOPT | EOPNOTSUPP | None seen |
+| `mkdir` in the read-only store | EACCES | EROFS | None seen |
+| `PR_SET_MM` | EINVAL | EPERM | None seen |
+| `fallocate` in one place | Works | EOPNOTSUPP | None; the guests' file systems differ |
+
+The names of the machine under `/sys/devices/virtual/dmi/id` were missing in our guest too; whether the LENOVO has them is not known. VS Code and IDEA are read apart (#6906).
+
+## The programs
+
+`build.sh OUT SOURCE` links one with the tree's musl, and `guest.sh KERNEL PROGRAM OUT com1` or `none` runs it as process 1 of a guest with a serial port or without.
+
+* `port-poll.c` counts the timer's interrupts over 4 s, idle and beside one busy thread. At ef0b3fc2b, 10d3c3fe2 with 455c4af5b, a guest without a port makes 94 and 1,207, one with a port 139 and 1,209.
+* `sleepers.c` times a sleep of 200 us and a byte's way between two processors beside 0 to 3,000 threads asleep.
+* `lock-loads/` holds the guest of the lock checker's run. `guest.py KERNEL PROGRAMS LOG LOADS` boots a kernel of `make ARCH=x86_64 rach2-lockdep`; `init.c` runs the loads and prints the checker's state after each, and `merge.py LOG...` joins the orders of several guests in one graph and looks for a cycle. `netusb.c` talks TCP over three network cards and reads a USB stick that the host takes away and gives back. The other loads are `missing-pages.c` and `heap-cross.c` of `92-apps/start-faults/` on `task/6898`, `race.c`, `protect.c` and `short.c` of `92-apps/open-start/` on `task/6899`, each linked with `wraps.c` and `-Wl,--wrap=mount -Wl,--wrap=reboot`, and `swapvmamusl`.
+
+The checker's run on f35a12855 on x86-64, each load once in five guests: 127 classes, 355 orders, no cycle, and one report, `sleeping lock bcache_wb ... with interrupts off`, when the stick is pulled, which `later/usb-gone` cures. It did not cover writes to the stick, i686, the LENOVO's own drivers or a desktop.
