@@ -1115,6 +1115,13 @@ struct pivot_old {
 int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_path,
                    struct fd_kept **kept);
 
+/** Begin `seen` (walkseq.h) for a walk of the calling thread without the big
+ * lock, before it reads its root or its working directory: 1, or 0 for a path
+ * the caller resolves under the big lock, while a mount or one of the two
+ * changes, and once after a stamp of the thread no longer held
+ * (`vfs_stamp_failed`). */
+int vfs_walk_begin(struct walk_seen *seen);
+
 /* `vfs_resolve_cached`'s answer for a path the name cache cannot finish. */
 #define VFS_CACHED_MISS 1
 
@@ -1126,18 +1133,17 @@ int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_pa
  * VFS_WALK_LOCK and `entry`, on one that has `lookup_rcu`, whose node goes
  * back with `vfs_cached_release`; -ENOENT for a name known to be absent; or
  * VFS_CACHED_MISS with nothing taken, for a path the caller resolves again
- * under the big lock. `seq` is the
- * walk sequence the caller read with no change under way, before it took
- * `start` (`vfs_seq_read`, walkseq.h): an answer stands only if nothing has
- * changed what a path names since, and is a miss otherwise. `flags` takes
+ * under the big lock. The caller began `seen` before it took `start`
+ * (`vfs_walk_begin`): an answer stands only if nothing the walk has read has
+ * changed since, and is a miss otherwise. `flags` takes
  * VFS_WALK_NOFOLLOW, VFS_WALK_REAL_IDS, VFS_WALK_LOCK and VFS_WALK_CREATE.
  * With `entry` given a regular file at the last name has its directory entry
  * recorded there, as `vfs_resolve_entry` records it. VFS_WALK_CREATE with
  * `entry` given sends a file in a sticky directory to the full walk. Creation
  * itself always takes the full walk. `*entry` is NULL on every other answer.
  */
-int vfs_resolve_cached(const struct vfs_ref *start, uint64_t seq, const char *path, int flags,
-                       struct vfs_ref *out, struct vfs_name **entry);
+int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                       int flags, struct vfs_ref *out, struct vfs_name **entry);
 
 /**
  * The caller's working directory for a walk without the big lock
@@ -1502,6 +1508,15 @@ int vfs_register_type(const struct vfs_type *type);
 int vfs_named_mount(const struct vfs_mount *parent, int n, const char **name, uint64_t *ino);
 
 struct process;
+struct fs_struct;
+
+/** Begin, with `begin`, or end a change of the working directory, its path or
+ * the root in `fs`, for the walks without the big lock of the threads that
+ * share it (`vfs_walk_begin`), inside a change of the walk sequence of
+ * WALK_COUNTED or WALK_PLACES (walkseq.h). May nest. Takes the lock of `fs`,
+ * which the caller does not hold. */
+void vfs_dirs_change(struct fs_struct *fs, int begin);
+
 /**
  * Make `node` of `mnt` the working directory of `p`. A working directory
  * inside a mount is a reference on it, so the mount cannot be unmounted
@@ -2367,12 +2382,12 @@ int vfs_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_diren
 /*
  * Each wrapper that makes or removes a name, `vfs_create`, `vfs_create_open`,
  * `vfs_mkdir`, `vfs_link`, `vfs_symlink`, `vfs_mknod`, `vfs_unlink_name`,
- * `vfs_rmdir` and the renames, is one change of what paths name
- * (`vfs_name_change_begin`), with the name cache's entries for the name
- * forgotten inside it, so that a walk that read the directory before, a
- * negative answer among them, starts again. A caller that sets the new node's
- * mode or owner after it is made holds a change of its own around both
- * (`node_make` in syscall_fs.c).
+ * `vfs_rmdir` and the renames, is one change of its name (`name_begin` in
+ * vfs.c), with the name cache's entries for the name forgotten inside it, so
+ * that a walk that read the name before, a negative answer among them, starts
+ * again. A caller that sets the new node's mode or owner after it is made
+ * holds a change of what paths name around both (`node_make` in
+ * syscall_fs.c).
  */
 
 /** The type's create of the regular file `name` in `dir`, held in `*node`:
@@ -2509,8 +2524,8 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
  * holds that are not the KRFFS root's: the lock is taken for a type whose
  * `path` needs it, one that does not set `reads_unlocked`, and not for a
  * mount's root. A rename or a move of a mount meanwhile may give a path that
- * never was, so the caller judges it by the walk sequence, read before the
- * call (`vfs_seq_still`).
+ * never was, so the caller judges it by a walk begun before the call
+ * (`walk_seen_above_still`).
  */
 int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
 

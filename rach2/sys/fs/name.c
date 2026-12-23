@@ -78,12 +78,12 @@ static void name_list_remove(struct vfs_name *name)
 /**
  * A record of `leaf` in `parent`, held once, on its list, and `deleted`
  * from the start when that is set: 0 with it in `*out`; -ENOMEM; or, with
- * `checked`, -EAGAIN when a change began since `seq` was read
- * (`vfs_seq_read`), with nothing kept. The check and the insert are one
- * step under `names_lock`, which a change takes after its beginning to
+ * `seen` not NULL, -EAGAIN when something that walk has read has changed
+ * since (`walk_seen_still`), with nothing kept. The check and the insert are
+ * one step under `names_lock`, which a change takes after its beginning to
  * update the records, so a change that begins later finds the record.
  */
-static int name_new(const struct vfs_ref *parent, const char *leaf, int checked, uint64_t seq,
+static int name_new(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
                     int deleted, struct vfs_name **out)
 {
     struct vfs_name *name = kzalloc(sizeof(*name));
@@ -105,7 +105,7 @@ static int name_new(const struct vfs_ref *parent, const char *leaf, int checked,
     }
     k_memcpy(name->leaf, leaf, len);
     flags = spin_lock_irqsave(&names_lock);
-    moved = checked && !vfs_seq_still(seq);
+    moved = seen && !walk_seen_still(seen);
     if (!moved) {
         name_list_add(name);
     }
@@ -125,17 +125,17 @@ int vfs_name_capture(const struct vfs_ref *parent, const char *leaf, struct vfs_
     if (!parent->mnt->type->ops->hold || !parent->mnt->type->ops->put) {
         return 0;
     }
-    return name_new(parent, leaf, 0, 0, 0, out);
+    return name_new(parent, leaf, NULL, 0, out);
 }
 
-int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, uint64_t seq,
+int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
                         struct vfs_name **out)
 {
     *out = NULL;
     if (!parent->mnt->type->ops->hold || !parent->mnt->type->ops->put) {
         return 0;
     }
-    return name_new(parent, leaf, 1, seq, 0, out);
+    return name_new(parent, leaf, seen, 0, out);
 }
 
 int vfs_name_capture_deleted(const struct vfs_ref *parent, const char *leaf, struct vfs_name **out)
@@ -144,7 +144,7 @@ int vfs_name_capture_deleted(const struct vfs_ref *parent, const char *leaf, str
     if (!parent->mnt->type->ops->hold || !parent->mnt->type->ops->put) {
         return 0;
     }
-    return name_new(parent, leaf, 0, 0, 1, out);
+    return name_new(parent, leaf, NULL, 1, out);
 }
 
 void vfs_name_change_begin(void)

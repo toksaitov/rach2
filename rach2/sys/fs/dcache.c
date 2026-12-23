@@ -1,11 +1,14 @@
 /* The name cache of dcache.h: a hash of (mount, directory, name) to a held
- * node or to no entry, with a list from the newest entry to the oldest. */
+ * node or to no entry, with a list from the newest entry to the oldest, and
+ * the counts of the changes of names. */
 
 #include "dcache.h"
 #include "ext2.h"
 #include "vfs.h"
+#include "walkseq.h"
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
+#include "../lib/kstring.h"
 #include "../lib/rcu.h"
 #include "../arch/arch.h"
 #include "../lib/spinlock.h"
@@ -18,6 +21,15 @@
 #define DCACHE_SECOND_CHANCES 16u
 
 struct dentry;
+
+/* A chain of entries and a count of changes: of the names that hash to a
+ * chain of `buckets`, which move it whether or not the cache keeps them
+ * (`dcache_change_begin`), and of a chain of `dirs`, the forgets of all the
+ * names of a directory (`forget_where`), whose `active` stays zero. */
+struct name_chain {
+    struct dentry *first;
+    struct walk_count changes;
+};
 
 /* An entry's place on a chain of `dirs` or of `nodes`. */
 struct chain_link {
@@ -52,27 +64,28 @@ struct place {
     int ages;
 };
 
-/* Guards the writers of the buckets, the lists, `pending`, `places`, the entry
- * counts and the generation. A reader of a bucket takes no lock: it reads
- * the chain under RCU, as Linux's `__d_lookup_rcu` does (fs/dcache.c:2283),
- * an entry is whole before a chain has it and is freed a grace period after
- * it left, with its place on the chain as it was. A type's `put`, which may
- * sleep, runs after the lock is let go of. */
+/* Guards the writers of the chains and their counts, the lists, `pending`,
+ * `places`, the entry counts and `mounts_forgotten`. A reader of a bucket
+ * takes no lock: it reads the chain under RCU, as Linux's `__d_lookup_rcu`
+ * does (fs/dcache.c:2283), an entry is whole before a chain has it and is
+ * freed a grace period after it left, with its place on the chain as it was. A
+ * type's `put`, which may sleep, runs after the lock is let go of. */
 static struct spinlock dcache_lock = SPINLOCK_INIT;
 
 /* The three tables in the image, of DCACHE_BUCKETS chains each, which
  * `dcache_init` replaces by larger ones on a machine with more memory. */
-static struct dentry *first_tables[3][DCACHE_BUCKETS];
+static struct name_chain first_chains[2][DCACHE_BUCKETS];
+static struct dentry *first_nodes[DCACHE_BUCKETS];
 static uint32_t chain_mask = DCACHE_BUCKETS - 1; /* a table's chains, less one */
 static uint32_t limit = DCACHE_LEAST;            /* the most entries kept */
 
-static struct dentry **buckets = first_tables[0];
+static struct name_chain *buckets = first_chains[0];
 /* The entries by their directory, for a forget of all of one directory's
  * (`forget_where`), and the positive ones by their node, for the name of a
  * directory in its parent (`dcache_name_of`), as Linux's dentries keep
  * their children and their parent; so neither reads the whole cache. */
-static struct dentry **dirs = first_tables[1];
-static struct dentry **nodes = first_tables[2];
+static struct name_chain *dirs = first_chains[1];
+static struct dentry **nodes = first_nodes;
 static struct dentry *newest;
 static struct dentry *oldest;
 
@@ -89,15 +102,16 @@ struct hit_count {
 static struct hit_count hits[NR_CPUS];
 static uint32_t misses;
 
-/* Moves at every forget; a lookup that saw it move while it slept in the
- * type keeps its answer out of the cache. */
-static uint32_t generation;
+/* The forgets of all the names of a mount, which a lookup compares as it
+ * does the counts of its chains (`struct lookup_note`). */
+static uint32_t mounts_forgotten;
 
 void dcache_init(uint32_t heap_pages)
 {
     uint32_t most = heap_pages / DCACHE_PAGES;
     uint32_t size = DCACHE_BUCKETS;
-    struct dentry **tables;
+    struct name_chain *chains;
+    struct dentry **table;
 
     if (most <= DCACHE_LEAST || entries > 0) {
         return;
@@ -108,13 +122,16 @@ void dcache_init(uint32_t heap_pages)
     while (size * 2 < most) {
         size *= 2;
     }
-    tables = kzalloc(3 * sizeof(*tables) * size);
-    if (!tables) {
+    chains = kzalloc(2 * sizeof(*chains) * size);
+    table = kzalloc(sizeof(*table) * size);
+    if (!chains || !table) {
+        kfree(chains);
+        kfree(table);
         return;
     }
-    buckets = tables;
-    dirs = tables + size;
-    nodes = tables + 2 * size;
+    buckets = chains;
+    dirs = chains + size;
+    nodes = table;
     chain_mask = size - 1;
     limit = most;
 }
@@ -154,12 +171,12 @@ static uint32_t hash_of(const void *dir, const char *name, uint32_t *len)
     return h;
 }
 
-/** The chain of `table`, `dirs` or `nodes`, for the pointer `key`. */
-static struct dentry **chain_of(struct dentry **table, const void *key)
+/** The number of the chain of `dirs` or `nodes` for the pointer `key`. */
+static uint32_t chain_of(const void *key)
 {
     uint32_t h = (uint32_t)((uintptr_t)key >> 4) * 2654435761u;
 
-    return &table[(h ^ (h >> 16)) & chain_mask];
+    return (h ^ (h >> 16)) & chain_mask;
 }
 
 /** The link of `e` on the chains of `nodes`, with `by_node`, or of
@@ -222,7 +239,7 @@ static struct dentry *find(const struct vfs_mount *mnt, const void *dir, const c
     struct dentry *e;
     uint32_t i;
 
-    for (e = rcu_dereference(struct dentry, buckets[h & chain_mask]); e;
+    for (e = rcu_dereference(struct dentry, buckets[h & chain_mask].first); e;
          e = rcu_dereference(struct dentry, e->hnext)) {
         if (e->hash != h || e->mnt != mnt || e->dir != dir || e->len != len) {
             continue;
@@ -271,7 +288,7 @@ static void age_push(struct dentry *e)
  * `dcache_lock`. */
 static void take_out(struct dentry *e)
 {
-    struct dentry **pp = &buckets[e->hash & chain_mask];
+    struct dentry **pp = &buckets[e->hash & chain_mask].first;
 
     while (*pp != e) {
         pp = &(*pp)->hnext;
@@ -432,25 +449,61 @@ uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
     return given;
 }
 
+/* The text and hash of the component a lookup seeks. */
+struct lookup_key {
+    const char *name;
+    uint32_t len;
+    uint32_t hash;
+};
+
+/* What a lookup that goes to the type has read before it asks: the changes
+ * of its name's chain, whether none was under way, the forgets of its
+ * directory's chain and those of mounts. The answer is kept only while all
+ * stand (`keep`), since one that a change came between may be the old one. */
+struct lookup_note {
+    int calm;
+    uint32_t moves;
+    uint32_t dir_forgets;
+    uint32_t mount_forgets;
+};
+
+/** Read what `n` says for the name `key` of `dir`. Under `dcache_lock`. */
+static void note_take(struct lookup_note *n, const void *dir, const struct lookup_key *key)
+{
+    n->calm = walk_count_read(&buckets[key->hash & chain_mask].changes, &n->moves);
+    n->dir_forgets = dirs[chain_of(dir)].changes.moves;
+    n->mount_forgets = mounts_forgotten;
+}
+
+/** Whether what `n` says of the name `key` of `dir` still stands. Under
+ * `dcache_lock`. */
+static int note_still(const struct lookup_note *n, const void *dir, const struct lookup_key *key)
+{
+    return n->calm && walk_count_still(&buckets[key->hash & chain_mask].changes, n->moves) &&
+           n->dir_forgets == dirs[chain_of(dir)].changes.moves &&
+           n->mount_forgets == mounts_forgotten;
+}
+
 /**
- * Keep the answer of a lookup of `name` in `dir` of `mnt`, `node` or NULL
- * for none, when no forget ran since the lookup began at `gen` and no other
+ * Keep the answer of a lookup of `key` in `dir` of `mnt`, `node` or NULL
+ * for none, when nothing `n` read before the lookup has moved and no other
  * walk kept one meanwhile. kmalloc may sleep, so both are judged after it,
  * under the lock, which the type's `hold` runs under (`name_cache`).
  */
-static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len, uint32_t h,
-                 void *node, uint32_t gen)
+static void keep(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void *node,
+                 const struct lookup_note *n)
 {
     const struct vfs_ops *ops = mnt->type->ops;
-    struct dentry *e = kmalloc(sizeof(*e) + len);
+    struct dentry *e = kmalloc(sizeof(*e) + key->len);
+    struct dentry **chain = &buckets[key->hash & chain_mask].first;
     struct dentry *out = 0;
-    uint32_t i, flags;
+    uint32_t flags;
 
     if (!e) {
         return;
     }
     flags = spin_lock_irqsave(&dcache_lock);
-    if (gen != generation || find(mnt, dir, name, len, h)) {
+    if (!note_still(n, dir, key) || find(mnt, dir, key->name, key->len, key->hash)) {
         spin_unlock_irqrestore(&dcache_lock, flags);
         kfree(e);
         return;
@@ -458,38 +511,28 @@ static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t le
     e->mnt = mnt;
     e->dir = dir;
     e->node = node;
-    e->hash = h;
-    e->len = len;
+    e->hash = key->hash;
+    e->len = key->len;
     e->recent = 0;
-    for (i = 0; i < len; i++) {
-        e->name[i] = name[i];
-    }
-    e->name[len] = '\0';
+    k_memcpy(e->name, key->name, key->len + 1);
     e->by_node.next = 0;
     e->by_node.at = 0;
     ops->hold(mnt, dir);
     if (node) {
         ops->hold(mnt, node);
-        chain_push(chain_of(nodes, node), e, 1);
+        chain_push(&nodes[chain_of(node)], e, 1);
     } else {
         negatives++;
     }
-    chain_push(chain_of(dirs, dir), e, 0);
-    e->hnext = buckets[h & chain_mask];
-    rcu_assign_pointer(buckets[h & chain_mask], e);
+    chain_push(&dirs[chain_of(dir)].first, e, 0);
+    e->hnext = *chain;
+    rcu_assign_pointer(*chain, e);
     age_push(e);
     entries++;
     trim(&out);
     spin_unlock_irqrestore(&dcache_lock, flags);
     release_list(out);
 }
-
-/* The text and hash of the component a lookup seeks. */
-struct lookup_key {
-    const char *name;
-    uint32_t len;
-    uint32_t hash;
-};
 
 /**
  * The entry of `key` in `dir` of `mnt`, in the caller's RCU read section: 0
@@ -542,7 +585,8 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
 {
     const struct vfs_ops *ops = mnt->type->ops;
     struct lookup_key key;
-    uint32_t gen, flags;
+    struct lookup_note note;
+    uint32_t flags;
     int rc;
 
     if (!cacheable(mnt) || dot_name(name)) {
@@ -562,11 +606,11 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
     }
     flags = spin_lock_irqsave(&dcache_lock);
     misses++;
-    gen = generation;
+    note_take(&note, dir, &key);
     spin_unlock_irqrestore(&dcache_lock, flags);
     rc = ops->lookup(mnt, dir, name, node);
     if (rc == 0 || rc == -ENOENT) {
-        keep(mnt, dir, name, key.len, key.hash, rc == 0 ? *node : 0, gen);
+        keep(mnt, dir, &key, rc == 0 ? *node : 0, &note);
     }
     return rc;
 }
@@ -589,7 +633,43 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
     return hit(mnt, dir, &key, node);
 }
 
-int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+/** Note in `s` the chain of the hash `h`, as `dcache_seen` says. */
+static int seen_add(struct walk_seen *s, uint32_t h)
+{
+    struct walk_seen_name *at = &s->names[s->n];
+
+    if (s->n == WALK_SEEN_NAMES) {
+        return 0;
+    }
+    at->chain = h & chain_mask;
+    if (!walk_count_read(&buckets[at->chain].changes, &at->moves)) {
+        return 0;
+    }
+    s->n++;
+    return 1;
+}
+
+int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
+{
+    uint32_t len;
+
+    return seen_add(s, hash_of(dir, name, &len));
+}
+
+int dcache_seen_still(const struct walk_seen *s)
+{
+    uint32_t i;
+
+    for (i = 0; i < s->n; i++) {
+        if (!walk_count_still(&buckets[s->names[i].chain].changes, s->names[i].moves)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
+                      struct walk_seen *s)
 {
     struct lookup_key key;
 
@@ -598,7 +678,7 @@ int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void *
     }
     key.name = name;
     key.hash = hash_of(dir, name, &key.len);
-    return peek(mnt, dir, &key, node);
+    return seen_add(s, key.hash) ? peek(mnt, dir, &key, node) : -EAGAIN;
 }
 
 void dcache_count_hits(uint32_t n)
@@ -613,16 +693,41 @@ void dcache_count_hits(uint32_t n)
     kirq_restore(flags);
 }
 
+/** The count of the chain of `name` in `dir`, or in the root of `mnt` for
+ * NULL. */
+static struct walk_count *changes_of(const struct vfs_mount *mnt, const void *dir, const char *name)
+{
+    uint32_t len;
+
+    return &buckets[hash_of(dir ? dir : mnt->root, name, &len) & chain_mask].changes;
+}
+
+void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const char *name)
+{
+    struct walk_count *c = changes_of(mnt, dir, name);
+    uint32_t flags = spin_lock_irqsave(&dcache_lock);
+
+    walk_count_begin(c);
+    spin_unlock_irqrestore(&dcache_lock, flags);
+}
+
+void dcache_change_end(const struct vfs_mount *mnt, const void *dir, const char *name)
+{
+    struct walk_count *c = changes_of(mnt, dir, name);
+    uint32_t flags = spin_lock_irqsave(&dcache_lock);
+
+    walk_count_end(c);
+    spin_unlock_irqrestore(&dcache_lock, flags);
+}
+
 /** Take the entry of `name` in `dir`, a directory, of `mnt` out of the
- * cache and move the generation, under the lock; the entry, for `release`,
- * or NULL. */
+ * cache, under the lock; the entry, for `release`, or NULL. */
 static struct dentry *take_name(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct dentry *e = 0;
     uint32_t len, h;
     uint32_t flags = spin_lock_irqsave(&dcache_lock);
 
-    generation++;
     if (entries > 0) {
         h = hash_of(dir, name, &len);
         e = find(mnt, dir, name, len, h);
@@ -637,12 +742,8 @@ static struct dentry *take_name(struct vfs_mount *mnt, void *dir, const char *na
 void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct dentry *e;
-    uint32_t flags;
 
     if (!cacheable(mnt)) {
-        flags = spin_lock_irqsave(&dcache_lock);
-        generation++;
-        spin_unlock_irqrestore(&dcache_lock, flags);
         return;
     }
     e = take_name(mnt, dir ? dir : mnt->root, name);
@@ -664,8 +765,12 @@ static void forget_where(struct vfs_mount *mnt, const void *dir)
     uint32_t seen = 0;
     uint32_t flags = spin_lock_irqsave(&dcache_lock);
 
-    generation++;
-    at.next = dir ? *chain_of(dirs, dir) : oldest;
+    if (dir) {
+        dirs[chain_of(dir)].changes.moves++;
+    } else {
+        mounts_forgotten++;
+    }
+    at.next = dir ? dirs[chain_of(dir)].first : oldest;
     at.ages = !dir;
     at.link = places;
     places = &at;
@@ -693,12 +798,8 @@ void *dcache_forget_victim(struct vfs_mount *mnt, void *dir, const char *name)
     const struct vfs_ops *ops = mnt->type->ops;
     struct dentry *e;
     void *node = 0;
-    uint32_t flags;
 
     if (!cacheable(mnt) || dot_name(name)) {
-        flags = spin_lock_irqsave(&dcache_lock);
-        generation++;
-        spin_unlock_irqrestore(&dcache_lock, flags);
         return 0;
     }
     if (!dir) {
@@ -735,7 +836,7 @@ int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *nod
         return -ENOENT;
     }
     flags = spin_lock_irqsave(&dcache_lock);
-    for (e = *chain_of(nodes, node); e && rc < 0; e = e->by_node.next) {
+    for (e = nodes[chain_of(node)]; e && rc < 0; e = e->by_node.next) {
         if (e->node == node && e->dir == dir && e->mnt == mnt && e->len < cap) {
             for (i = 0; i <= e->len; i++) {
                 name[i] = e->name[i];
@@ -749,7 +850,7 @@ int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *nod
 
 void dcache_forget_dir(struct vfs_mount *mnt, void *key)
 {
-    if (key && entries > 0 && cacheable(mnt)) {
+    if (key && cacheable(mnt)) {
         forget_where(mnt, key);
     }
 }

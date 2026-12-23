@@ -1406,6 +1406,48 @@ void vfs_seq_begin(void)
 void vfs_seq_end(void)
 {}
 
+/** A change of any kind counts nothing either. */
+void vfs_seq_begin_as(int kind)
+{
+    (void)kind;
+}
+
+/** Nor does its end. */
+void vfs_seq_end_as(int kind)
+{
+    (void)kind;
+}
+
+/** Nor does a change of the directories a walk starts from. */
+void vfs_dirs_change(struct fs_struct *fs, int begin)
+{
+    (void)fs;
+    (void)begin;
+}
+
+/** A walk without the big lock always begins, and what it has read always
+ * stands. */
+int vfs_walk_begin(struct walk_seen *seen)
+{
+    seen->seq = 1;
+    seen->n = 0;
+    return 1;
+}
+
+/** See `vfs_walk_begin`. */
+int walk_seen_still(struct walk_seen *s)
+{
+    (void)s;
+    return 1;
+}
+
+/** See `vfs_walk_begin`. */
+int walk_seen_above_still(const struct walk_seen *s)
+{
+    (void)s;
+    return 1;
+}
+
 /** A reading of the sequence, taken while no change is under way. */
 int vfs_seq_read(uint64_t *seq)
 {
@@ -1459,9 +1501,10 @@ int vfs_stamp_still(const struct vfs_stamp *st)
 
 /** Begin the change a stamp hands off to, which always holds: nothing is
  * counted here. */
-int vfs_stamp_begin(const struct vfs_stamp *st)
+int vfs_stamp_begin_as(const struct vfs_stamp *st, int kind)
 {
     (void)st;
+    (void)kind;
     return 1;
 }
 
@@ -2722,11 +2765,11 @@ int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct
 
 /** The name cache's walk: in the unlocked open's row, `node` on `mount`
  * with no name recorded; otherwise a walk it cannot finish. */
-int vfs_resolve_cached(const struct vfs_ref *start, uint64_t seq, const char *path, int flags,
-                       struct vfs_ref *out, struct vfs_name **entry)
+int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                       int flags, struct vfs_ref *out, struct vfs_name **entry)
 {
     (void)start;
-    (void)seq;
+    (void)seen;
     (void)path;
     (void)flags;
     *entry = NULL;

@@ -3107,18 +3107,28 @@ static void walk_taken(struct vfs_stamp *st, const struct vfs_mount *mnt)
     }
 }
 
-/* A path for a call without the big lock (`path_from_text_unlocked`): the
- * walk sequence read before anything was taken, and for a relative name the
- * directory it starts at and the offset of the name in the path, 0 for an
- * absolute path. */
+/* A path for a call without the big lock (`path_from_text_unlocked`): its
+ * walk's `seen`, begun before anything was taken (`vfs_walk_begin`), and for a
+ * relative name the directory it starts at and the offset of the name in the
+ * path, 0 for an absolute path. */
 struct unlocked_path {
-    uint64_t seq;
+    struct walk_seen seen;
     struct vfs_ref start; /* the working directory, entered and held, or NULLs */
     struct vfs_ref at;    /* a descriptor's directory, which the descriptor holds
                            * until the call ends, or NULLs; the path is then "/"
                            * and the name alone (`unlocked_path_text`) */
     uint32_t rel;
 };
+
+/** Begin `up` for a path with no directory to start at yet: `vfs_walk_begin`'s
+ * answer. */
+static int unlocked_path_begin(struct unlocked_path *up)
+{
+    up->start.mnt = up->at.mnt = NULL;
+    up->start.node = up->at.node = NULL;
+    up->rel = 0;
+    return vfs_walk_begin(&up->seen);
+}
 
 /**
  * The directory the descriptor `dirfd` is open on, as the start of a cached
@@ -3174,17 +3184,18 @@ static int path_join_unlocked(int dirfd, char *buf, uint32_t len, struct unlocke
  * `raw` copied once from the caller (`user_text`), for a call without the
  * big lock: an absolute path, or one relative to the working
  * directory, whose path and pair are read together under its `fs_struct`'s
- * lock (`vfs_cwd_take`) once the walk sequence is read with no change under
- * way, into `*up`, or one relative to a descriptor's directory
+ * lock (`vfs_cwd_take`) once the walk has begun (`unlocked_path_begin`), into
+ * `*up`, or one relative to a descriptor's directory
  * (`unlocked_dir`), whose own path is not made: the walk starts at the
  * directory, as Linux's `path_init` starts at the descriptor's `f_path`
  * (fs/namei.c in 6.12), and few callers need the text
  * (`unlocked_path_text`). 0 with the page in `*out`; a negative errno of
- * `copy_path_at`'s; or CALL_LOCKED with nothing taken, for a change under
- * way, a relative path that begins with "..", which a removed directory
- * answers, one that names a descriptor's directory itself, whose removal the
- * full walk finds, a descriptor `unlocked_dir` leaves, or a working directory
- * outside the process's root or on a type the cached walk does not stand on.
+ * `copy_path_at`'s; or CALL_LOCKED with nothing taken, for a walk that must
+ * take the big lock, a relative path that begins with "..", which a removed
+ * directory answers, one that names a descriptor's directory itself, whose
+ * removal the full walk finds, a descriptor `unlocked_dir` leaves, or a
+ * working directory outside the process's root or on a type the cached walk
+ * does not stand on.
  */
 static int path_from_text_unlocked(int dirfd, const char *raw, char **out, int *dir,
                                    struct unlocked_path *up)
@@ -3192,11 +3203,10 @@ static int path_from_text_unlocked(int dirfd, const char *raw, char **out, int *
     char *buf = path_buf_get();
     int len;
 
-    k_memset(up, 0, sizeof(*up));
     if (!buf) {
         return -ENOMEM;
     }
-    len = vfs_seq_read(&up->seq) ? (int)k_strlen(raw) : CALL_LOCKED;
+    len = unlocked_path_begin(up) ? (int)k_strlen(raw) : CALL_LOCKED;
     if (len > 0) {
         k_memcpy(buf, raw, (uint32_t)len + 1);
         if (dir) {
@@ -3229,10 +3239,10 @@ static int path_from_text_unlocked(int dirfd, const char *raw, char **out, int *
  * call that keeps the path as a name after its walk: 0, at once for a path
  * that starts elsewhere; or CALL_LOCKED for a directory whose path cannot be
  * had so or is outside the process's root, for a joined path too long for the
- * page, and when anything has changed what a path names since the walk
- * sequence was read, so that the text is one the walk could have taken.
+ * page, and when a name was renamed or anything the walk has read has changed
+ * since it began, so that the text is one the walk could have taken.
  */
-static int32_t unlocked_path_text(char *path, const struct unlocked_path *up)
+static int32_t unlocked_path_text(char *path, struct unlocked_path *up)
 {
     char *dir, *root;
     int32_t rc = CALL_LOCKED;
@@ -3247,7 +3257,8 @@ static int32_t unlocked_path_text(char *path, const struct unlocked_path *up)
         uint32_t len = (uint32_t)k_strlen(path + 1);
 
         k_memmove(path, path + 1, len + 1);
-        if (path_prepend(path, VFS_PATH_MAX, len, dir) > 0 && vfs_seq_still(up->seq)) {
+        if (path_prepend(path, VFS_PATH_MAX, len, dir) > 0 && walk_seen_above_still(&up->seen) &&
+            walk_seen_still(&up->seen)) {
             rc = 0;
         }
     }
@@ -3269,9 +3280,9 @@ static void unlocked_path_drop(char *path, struct unlocked_path *up)
  * `*up`: an absolute path from the caller's root, and a relative one's name
  * from the descriptor's directory or from the working directory's pair, which
  * this gives back. Its answer, or
- * VFS_CACHED_MISS with nothing held when anything changed what a path names
- * since the walk sequence was read, a mount, a rename, a chroot or a chdir of
- * a thread that shares the caller's record among them. The walk gate's
+ * VFS_CACHED_MISS with nothing held when anything the walk read has changed
+ * since it began, a mount, a name it came through, or the root or working
+ * directory by a thread that shares the caller's record. The walk gate's
  * WALK_GATE_UNLOCKED comes before the walk and WALK_GATE_MISS after a miss.
  */
 static int resolve_unlocked(const char *path, struct unlocked_path *up, int flags,
@@ -3285,7 +3296,7 @@ static int resolve_unlocked(const char *path, struct unlocked_path *up, int flag
         walk = up->rel < (uint32_t)k_strlen(path) ? path + up->rel : ".";
     }
     walk_gate(WALK_GATE_UNLOCKED);
-    rc = vfs_resolve_cached(from, up->seq, walk, flags, out, entry);
+    rc = vfs_resolve_cached(from, &up->seen, walk, flags, out, entry);
     vfs_cached_release(&up->start);
     if (rc == VFS_CACHED_MISS) {
         walk_gate(WALK_GATE_MISS);
@@ -7146,7 +7157,7 @@ static int name_opens_locked(const char *name)
  * description keeps (`unlocked_path_text`), and judge by it what the name
  * alone could not say (`name_opens_locked`): 0, or CALL_LOCKED.
  */
-static int32_t open_name_unlocked(char *path, const struct unlocked_path *up)
+static int32_t open_name_unlocked(char *path, struct unlocked_path *up)
 {
     int32_t rc = unlocked_path_text(path, up);
 
@@ -7299,7 +7310,7 @@ static int32_t open_unlocked(int dirfd, char *raw, int flags, int end, int *rese
     char *joined = NULL;
     int create;
     int fd;
-    struct unlocked_path up = {0, {NULL, NULL}, {NULL, NULL}, 0};
+    struct unlocked_path up;
     int32_t rc;
 
     if (flags & O_PATH) {
@@ -7311,7 +7322,7 @@ static int32_t open_unlocked(int dirfd, char *raw, int flags, int end, int *rese
         return CALL_LOCKED;
     }
     if (raw[0] == '/') {
-        if (!vfs_seq_read(&up.seq)) {
+        if (!unlocked_path_begin(&up)) {
             return CALL_LOCKED;
         }
     } else {
@@ -10755,14 +10766,14 @@ static int32_t synth_dev_remove(const struct vfs_ref *parent, const char *leaf, 
  * Make `path`, the canonical path of the directory at (`mnt`, `node`), the
  * working directory and hold it and its mount; a directory passed without a
  * mount takes no hold. The path and the pair are stored inside one change of
- * the walk sequence (`vfs_seq_begin`), so a walk without the big lock that
- * read either before the change goes again, and the old hold is let go after
- * both, so a thread that shares them (CLONE_FS) finds the path and the hold
- * of one directory. A chdir sets its walk's stamp as the one the thread
- * consumes (`walk_consume`), and the change begins only while that stamp
- * holds (`vfs_stamp_begin`), so that a rename since the walk, which the
- * path made meanwhile may not show, sends the call round again. Returns 0,
- * CALL_AGAIN or -ENOMEM, each but 0 with nothing changed.
+ * the walk sequence and of the record's count (`vfs_dirs_change`), so a walk
+ * without the big lock that read either before the change goes again, and the
+ * old hold is let go after both, so a thread that shares them (CLONE_FS) finds
+ * the path and the hold of one directory. A chdir sets its walk's stamp as the
+ * one the thread consumes (`walk_consume`), and the change begins only while
+ * that stamp holds (`vfs_stamp_begin_as`), so that a rename since the walk,
+ * which the path made meanwhile may not show, sends the call round again.
+ * Returns 0, CALL_AGAIN or -ENOMEM, each but 0 with nothing changed.
  */
 static int32_t cwd_enter(const char *path, struct vfs_mount *mnt, void *node)
 {
@@ -10770,15 +10781,17 @@ static int32_t cwd_enter(const char *path, struct vfs_mount *mnt, void *node)
     int32_t rc;
 
     if (!st) {
-        vfs_seq_begin();
-    } else if (!vfs_stamp_begin(st)) {
+        vfs_seq_begin_as(WALK_COUNTED);
+    } else if (!vfs_stamp_begin_as(st, WALK_COUNTED)) {
         return CALL_AGAIN;
     }
+    vfs_dirs_change(current_proc->fs, 1);
     rc = proc_cwd_set(current_proc, path);
     if (rc == 0) {
         vfs_cwd_set(current_proc, mnt, node);
     }
-    vfs_seq_end();
+    vfs_dirs_change(current_proc->fs, 0);
+    vfs_seq_end_as(WALK_COUNTED);
     return rc;
 }
 
@@ -11298,7 +11311,7 @@ static int32_t cwd_global(char *buf)
  * thread that shares both (CLONE_FS) never joins a path from one root to
  * the other. A working directory that moves takes its hold on the new root
  * last, after the old root is let go. The change begins only while the
- * stamp `st` of chroot's walk holds (`vfs_stamp_begin`), so that a rename
+ * stamp `st` of chroot's walk holds (`vfs_stamp_begin_as`), so that a rename
  * or a chdir since, which the paths made meanwhile may not show, sends the
  * call round again. Returns 0, or CALL_AGAIN with nothing changed: a
  * working directory whose new path cannot be made, for want of a page or of
@@ -11316,9 +11329,10 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
         rc = path_strip(buf, root);
     }
     path_buf_put(root);
-    if (!vfs_stamp_begin(st)) {
+    if (!vfs_stamp_begin_as(st, WALK_COUNTED)) {
         return CALL_AGAIN;
     }
+    vfs_dirs_change(current_proc->fs, 1);
     if (rc == 0) {
         rc = proc_cwd_set(current_proc, buf);
     }
@@ -11329,7 +11343,8 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
     if (rc != 0) {
         vfs_cwd_set(current_proc, ref->mnt, ref->node);
     }
-    vfs_seq_end();
+    vfs_dirs_change(current_proc->fs, 0);
+    vfs_seq_end_as(WALK_COUNTED);
     return 0;
 }
 
@@ -13406,7 +13421,7 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
 {
     struct kstat kst;
     char *raw, *joined = NULL;
-    struct unlocked_path up = {0, {NULL, NULL}, {NULL, NULL}, 0};
+    struct unlocked_path up;
     int absolute, dir = 0, big;
     int32_t rc;
 
@@ -13429,7 +13444,7 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
     rc = CALL_LOCKED;
     if (big) {
         if (absolute) {
-            if (vfs_seq_read(&up.seq)) {
+            if (unlocked_path_begin(&up)) {
                 rc = stat_cached_path(raw, &up, dir, follow, &kst, NULL);
             }
         } else {
