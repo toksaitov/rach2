@@ -228,6 +228,7 @@ static int root_depth;
 static struct sockfile sockfiles[SOCKFILES];
 static struct vfs_mount sockmount;
 static int files_made;
+static int files_found; /* holds `fs_socket_lookup` gave and nobody let go */
 
 /* The sibling's call, run once at the sleep it is armed for: a copy's page
  * fault, the file system's making of a socket file, or the release of a
@@ -1175,21 +1176,32 @@ int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uin
     return 0;
 }
 
-/** Find the socket file `path`, after a sleep in which the sibling armed
- * there runs, as in `fs_socket_bind`. ENOENT when there is none. */
-int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino)
+/** Find the socket file `path` and hold it in `ref`, after a sleep in which
+ * the sibling armed there runs, as in `fs_socket_bind`. ENOENT when there is
+ * none. */
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
 {
     int i;
 
     run_sibling(&fs_sibling);
     for (i = 0; i < SOCKFILES; i++) {
         if (sockfiles[i].made && same(sockfiles[i].path, path)) {
-            *mnt = &sockmount;
+            ref->mnt = &sockmount;
+            ref->node = &sockfiles[i];
+            files_found++;
             *ino = 100u + (uint32_t)i;
             return 0;
         }
     }
     return -ENOENT;
+}
+
+/** Let go of the hold `fs_socket_lookup` gave. */
+void vfs_ref_release(struct vfs_ref *ref)
+{
+    files_found--;
+    ref->mnt = NULL;
+    ref->node = NULL;
 }
 
 /** Let go of a socket file, which stays until it is removed, as in Linux. */
@@ -1403,6 +1415,7 @@ static void setup(void)
     }
     k_memset(sockfiles, 0, sizeof(sockfiles));
     files_made = 0;
+    files_found = 0;
     page_sibling = NULL;
     fs_sibling = NULL;
     release_sibling = NULL;
@@ -1528,8 +1541,8 @@ static void end_row(const char *name)
             break;
         }
     }
-    if (socks || pipes || flights || reap_head || live != 0 || i < SOCKFILES || root_depth != 0 ||
-        process_holds != 0) {
+    if (unix_count() || pipes || flights || reap_head || live != 0 || i < SOCKFILES ||
+        files_found != 0 || root_depth != 0 || process_holds != 0) {
         dprintf(2, "unix-hosttest: fail: the %s row leaves something allocated\n", name);
         failures++;
     }
@@ -1662,7 +1675,7 @@ static void socketpair_row(void)
     if (check(ran == 1 && sibling_rc[0] == -EBADF && sibling_rc[1] == 2,
               "a sibling can neither close nor take a number socketpair reserved")) {
         check(rc == -EFAULT && !fd_at(0)->ofd && !fd_at(1)->ofd && fd_at(2)->type == FD_TYPE_FILE &&
-                  !socks,
+                  !unix_count(),
               "a socketpair whose copy fails frees what it reserved and its sockets, and leaves "
               "the sibling's file");
     }
