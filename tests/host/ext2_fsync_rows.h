@@ -6,11 +6,14 @@
  * allocated, the whole device once a file's list of shared blocks overflows
  * or goes with its node, an fdatasync after a change of times alone, a
  * second call made while the first waits for the disk, a neighbour's batch
- * that fills during that wait, one block that fails, and the save of a
- * document beside a large copy in its table block.
+ * that fills during that wait, one block that fails, the save of a
+ * document beside a large copy in its table block, and, through all of
+ * these, which nodes the mount's list has.
  */
 #ifndef EXT2_FSYNC_ROWS_H_
 #define EXT2_FSYNC_ROWS_H_
+
+#include "../../rach2/sys/fs/ext2_internal.h"
 
 static int copy_file(const char *src, const char *dst);
 
@@ -925,11 +928,47 @@ static void fsync_save_row(void)
     unmount_image();
 }
 
+extern void (*host_spin_hook)(struct spinlock *lock);
+
+/* The takes of the fsync lists' lock that `listed_look` saw, those with a
+ * node on the mount's list among them, and those that found the list wrong. */
+static int listed_looks, listed_some, listed_wrong;
+
+/** The hook of `fsync_rows`: before each take of the fsync lists' lock,
+ * whether the mount's list has every node in memory with a list of shared
+ * blocks or a mark of one, once, and no other node, as a write of the whole
+ * device needs, which visits those alone. */
+static void listed_look(struct spinlock *lock)
+{
+    const struct ext2_mount *em = ext2_em_of(&mnt);
+    const struct ext2_node *n;
+    struct ext2_node *const *link;
+    int marked = 0, on = 0, wrong = 0;
+
+    if (!em || lock != &em->share_lock) {
+        return;
+    }
+    for (n = em->nodes; n; n = n->next) {
+        int has = n->nshared || n->shared_over || n->unlisted || n->lost_list;
+
+        marked += has;
+        wrong |= has != (n->listed_link != 0);
+    }
+    for (link = &em->listed; *link && on <= marked; link = &(*link)->listed_next) {
+        wrong |= (*link)->listed_link != link || !(*link)->tabled;
+        on++;
+    }
+    listed_looks++;
+    listed_some += on != 0;
+    listed_wrong += wrong || on != marked;
+}
+
 /** The rows of one file's fsync and fdatasync, under a cache of 8192
  * buffers, so that no row's dirty blocks reach the quarter of the limit at
  * which a writer's drain writes the device's (`ext2_em_balance`). */
 static void fsync_rows(void)
 {
+    host_spin_hook = listed_look;
     bcache_set_limit(8192);
     printf("ext2-fsync: cache of %u buffers\n", (unsigned)bcache_capacity());
     fsync_neighbour_row();
@@ -958,6 +997,11 @@ static void fsync_rows(void)
     fsync_failed_row(1);
     fsync_save_row();
     bcache_set_limit(0);
+    host_spin_hook = 0;
+    printf("ext2-fsync: %d looks at the nodes' lists, %d with a node on the mount's\n",
+           listed_looks, listed_some);
+    check(listed_some > 100 && listed_wrong == 0,
+          "the mount's list has every node with a list for its fsync and no other, at every look");
 }
 
 #endif

@@ -1335,6 +1335,7 @@ static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
     k_memcpy(shared, n->shared, sizeof(shared));
     if (!ext2_batch_pending(em)) {
         n->nshared = 0;
+        ext2_node_relist(em, n);
     }
     n->writing++;
     spin_unlock_irqrestore(&em->share_lock, flags);
@@ -1347,6 +1348,7 @@ static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
     flags = spin_lock_irqsave(&em->share_lock);
     if (rc != 0) {
         n->shared_over = 1;
+        ext2_node_relist(em, n);
     }
     last = --n->writing == 0;
     spin_unlock_irqrestore(&em->share_lock, flags);
@@ -1649,6 +1651,7 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
     if (rc != 0) {
         n->shared_over = 1;
         n->dirty_meta |= with_table;
+        ext2_node_relist(em, n);
     }
     spin_unlock_irqrestore(&em->share_lock, flags);
     if (rc != 0) {
