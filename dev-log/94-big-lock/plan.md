@@ -268,6 +268,8 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 First the wait for `sched_lock` is counted, as the big lock's is, since nobody has measured it. The step is done when a wake and a switch take no lock that another processor's queue needs, and when the time of a byte's way between two processors stays the same beside other pairs that do the same.
 
+The heap's one lock, `heap_lock`, is the same fault in `kmalloc` and `kfree`. It waits for nothing and is written, on a branch of its own: [heap.md](heap.md).
+
 ### The order
 
 94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns, written on `later/timers`, and on one queue for work that may sleep, which follows there (#6898). 94-11 follows the sleepers' trees and holds up no other step.

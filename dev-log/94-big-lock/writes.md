@@ -5,7 +5,7 @@ What the driver's changes of names cost at f35a128555 and by which design, read 
 * **The order of writes is a fault of design, and a journal is its cure** (chapter 1). Whether it is built is the owner's decision; nothing of it is begun. At 14:53 of the same day task 6897 advised against a journal, for the sake of Steam's start alone; this page takes the place of that advice.
 * **"Cheaper names" is not one piece of work but the sum of five faults.** Only chapter 4 is a piece of its own that stays right after the cures of the others.
 * **Names do not scale.** Four processes that work in directories of their own do together little more than one.
-* **Done on the same day:** a directory is shared by those who read it (chapter 2), one search finds a double and the room (chapter 4), and these calls take no big lock (chapter 3). The rest of the page describes the driver as it was before.
+* **Done on the same day:** a directory and a buffer are shared by those who read them (chapter 2), one search finds a double and the room (chapter 4), and these calls take no big lock (chapter 3). The rest of the page describes the driver as it was before.
 
 ## Where the time goes
 
@@ -112,6 +112,25 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 * The set-up of chapter 4 gives the same 4,483 writes and 7 flushes as before. The case `runtime` passed 6,257 power cuts.
 * Not checked: i686 beyond the link, and a volume without the file types in its entries.
 
+**The second part is done** on `later/ext2-names`, 5ddd67d72 and e8d50b5e8. A buffer has a count of those who read it in place (`bcache_share`). A change waits until they are gone, a write-out does not, as the bytes stay. Who shares a buffer may not sleep, nor wait for a buffer or for a lock whose holder may, so no order between readers and writers comes about.
+
+* A search of a directory reads its blocks in the cache. Before, it copied each to a page of its own.
+* Every read of ext2's metadata shares the buffer for its copy, one hold of `cache_spin` in place of four or five.
+* A bitmap is searched where it is. Before, it was read 64 bytes at a time under the group's lock, on which four processes in four directories waited for 29 of 100 samples of a create; now 6. The copy for a block that is being written is gone, since a share does its work.
+
+| us, two runs each, back to back on a busy machine | 1 process, before | after | 4 processes, before | after |
+|---|---:|---:|---:|---:|
+| create and close | 6.4 and 6.9 | 6.0 and 6.5 | 16.3 and 20.8 | 14.9 and 12.3 |
+| `link` | 7.4 and 7.7 | 6.6 and 6.8 | 12.4 and 11.4 | 9.9 and 9.3 |
+| `mkdir` | 35 and 32 | 30 and 29 | 184 and 168 | 169 and 153 |
+
+* `rename`, `unlink` and `rmdir` are as before. They wait for the disk.
+* The writes of 2,500 calls by one process are the same as before, one by one and in the same order, 2,381 writes and 889 flushes. The case `runtime` passed 6,263 power cuts.
+* `names-race.sh` and `names-shared.sh` lost no name on the lock checker's kernel. In a new row of `bcache_lock_hosttest` three readers stand beside a writer, a sync and a shrink; without the wait for the readers it fails.
+* **What four processes now wait for** is `cache_spin` itself, one spinlock for the searches of all disks: some 11 of 100 samples of a `link` once the heap is cured. Linux looks first among the 16 buffers the processor itself used last, with no lock (`lookup_bh_lru`, `fs/buffer.c:1332`), and behind them holds the one page or its device's lock. The mutex still waits for the decision on chapter 1.
+* The heap's one lock, a quarter of `link`'s samples after this, has a page of its own, [heap.md](heap.md).
+* Not checked: the races on i686, the suites, the LENOVO.
+
 ## 3. A change of a name asks the big lock who has the inode
 
 Since milestone 84 ext2's own work on names runs under Linux's locks and no big lock (`names_begin`, `ext2.c:4215`). What is left is the table of inodes, and the calls around it. This is the part for 94-4 of plan.md.
@@ -150,7 +169,7 @@ The order: rename mutex, directories, file, batch, group, buffer, then the table
 | `unlink` of the last | 275 | 109 | 113 | 104 |
 | `rmdir` | 783 | 401 | 339 | 349 |
 
-* **Four that create still take 2.5 times as long as one, and four that make directories 4.7 times.** Linux's ext2 takes the same time for both. What is left is in the cache's buffers and its mutex, chapter 2's second part.
+* **Four that create still take 2.5 times as long as one, and four that make directories 4.7 times.** Linux's ext2 takes the same time for both. For those that create it is the cache's buffers and its locks, chapter 2's second part. For those that make directories it is the order of writes: 235 of the 339 ms that the four sleep in the table's `mkdir` are waits for the inodes' bitmap while one of them writes it out. It must go out first, since it has bits that the `unlink`s before it cleared. That is chapter 1.
 * The lock stays in three places: a rename of a directory, for the places of the mounts below it; `rmdir`, for its look at each process's root; and the last name of a file, when `ext2_put` finds two holds or more beside its own and so may have a shared mapping to look at. The name cache's entry is one of the two: it is put only after the directory is unlocked.
 * **A holder of the big lock no longer keeps these calls out,** and a walk under it goes again for any change that came while it slept. One thread that renames in a loop sent a `mount` in the same directory round for up to 0.38 s, 34 ms on average, where it had taken 1.2. So after four losses in a row the changes take the lock too for 20 ms (`vfs_seq_lost`): 48 ms at most, 10 to 12 on average. The rest is mostly the wait for the directory's own lock, which the renames hold while they wait for the disk; that part is read and not measured.
 * The writes of 2,500 calls by one process are the same before and after, in number, place and order: 2,381 writes, 23,496 sectors, 889 flushes. The case `runtime` passed 6,203 power cuts.
@@ -172,7 +191,7 @@ The path that goes from a descriptor to text and back is #6899's.
 | A | A directory's lock with readers, one take for each batch of a listing (chapter 2) | done |
 | B | One search for a double and for room (chapter 4) | done |
 | C | ext2's names without the big lock (chapter 3), as 94-4 of plan.md | done |
-| D | A count for a buffer's readers (chapter 2) | |
+| D | A count for a buffer's readers (chapter 2) | done |
 | E | The journal: replay alone; transactions; `fsync` as a commit; the installer; the old order out (chapter 1) | the owner's decision |
 
 A to D change no write, no flush and no order.
