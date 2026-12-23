@@ -27,6 +27,12 @@
  * when the master and every slave description have closed. The slave reuses
  * every tty service (termios, winsize, ISIG, sessions/job-control) on its
  * struct tty.
+ *
+ * The slave's lock (`tty_lock`) is the pair's: over the ring, its counts, the
+ * packet status, `k_held` and the master's `m_writing` and `m_stopped`.
+ * `master_open`, `slave_opens`, `opening`, `hung_up` and `locked` change under
+ * the big lock and that lock, so that a holder of either reads them. The list
+ * of the pairs, the instances and `node` are the big lock's.
  */
 #ifndef _PTY_H_
 #define _PTY_H_

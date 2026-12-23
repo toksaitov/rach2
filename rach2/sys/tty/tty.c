@@ -16,6 +16,7 @@
 #include "tty.h"
 #include "../proc/tgroup.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../arch/arch.h"
 #include "../mm/usercopy.h"
 #include "../latency.h"
@@ -55,8 +56,38 @@ static void null_sink(void *ctx, unsigned char c)
     (void)c;
 }
 
+uint32_t tty_lock(struct tty *t)
+{
+    return spin_lock_irqsave(&t->lock);
+}
+
+/** The LED follows output's flow as this hold leaves it: the console's flow
+ * changes under the big lock alone, which orders two such changes. */
+void tty_unlock(struct tty *t, uint32_t flags)
+{
+    uint64_t due = t->sig_due;
+    uint64_t serial = t->sig_serial;
+    int pgid = t->sig_pgid;
+    int led = t->led_due, stopped = t->ldisc.stopped;
+    int signo;
+
+    t->sig_due = 0;
+    t->led_due = 0;
+    spin_unlock_irqrestore(&t->lock, flags);
+    if (led) {
+        kd_scroll_lock(stopped);
+    }
+    for (signo = 1; due != 0; signo++) {
+        if (due & KSIG_BIT(signo)) {
+            due &= ~KSIG_BIT(signo);
+            tty_signal_group(pgid, serial, signo);
+        }
+    }
+}
+
 void tty_init(struct tty *t, n_tty_out_fn sink, void *sink_ctx)
 {
+    spin_lock_init(&t->lock, "tty");
     n_tty_init(&t->ldisc);
     wait_queue_init(&t->input_wq);
     t->space_wq = NULL;
@@ -72,6 +103,8 @@ void tty_init(struct tty *t, n_tty_out_fn sink, void *sink_ctx)
     t->flush = NULL;
     t->flow = NULL;
     t->echo_kick = NULL;
+    t->sig_due = 0;
+    t->led_due = 0;
     t->writing = 0;
     t->sid = 0;
     t->fg_pgid = 0;
@@ -92,9 +125,13 @@ void tty_signal_group(int pgid, uint64_t serial, int signo)
 {
     process_t *p;
     struct k_siginfo info;
+    int big = !bkl_held();
 
     if (pgid == 0) {
         return;
+    }
+    if (big) {
+        bkl_enter();
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
@@ -105,10 +142,14 @@ void tty_signal_group(int pgid, uint64_t serial, int signo)
             signal_post_multi(target, signo, &info);
         }
     }
+    if (big) {
+        bkl_exit();
+    }
 }
 
 /**
- * Deliver an ISIG-recognized signal to the tty's foreground process group.
+ * Leave an ISIG-recognized signal for the tty's foreground process group to
+ * the end of the lock's hold (`tty_unlock`).
  *
  * The target is the foreground group, not current_proc, which (when input is
  * fed from an IRQ) may be an unrelated process, and not a single process: a ^C
@@ -116,7 +157,9 @@ void tty_signal_group(int pgid, uint64_t serial, int signo)
  */
 static void tty_deliver_signal(struct tty *t, int signo)
 {
-    tty_signal_group(t->fg_pgid, t->fg_serial, signo);
+    t->sig_due |= KSIG_BIT(signo);
+    t->sig_pgid = t->fg_pgid;
+    t->sig_serial = t->fg_serial;
 }
 
 uint32_t tty_fg_seen(const struct tty *t)
@@ -207,19 +250,19 @@ int tty_job_check(struct tty *t, int signo)
  * The interrupt-side drain (tty_console_poll) drains the console only while
  * its sid is nonzero, and then delivers a signal to fg_pgid and fg_serial by
  * value, so a torn update (sid already set while fg_pgid is still 0) would
- * send a serial ^C or ^Z to group 0, which drops it. With interrupts off the
- * stores are one step to that drain. The group's numbers, which no interrupt
- * reads, follow under the big lock.
+ * send a serial ^C or ^Z to group 0, which drops it. Under the lock the
+ * stores are one step to that drain and to a master's write. The group's
+ * numbers follow under the big lock.
  */
 void tty_set_session(struct tty *t, int sid, int pgid, uint64_t serial)
 {
     uint32_t flags;
 
-    flags = kirq_save();
+    flags = tty_lock(t);
     t->sid = sid;
     t->fg_pgid = pgid;
     t->fg_serial = serial;
-    kirq_restore(flags);
+    tty_unlock(t, flags);
     pid_nums_set(&t->fg_nums, (uint32_t)pgid);
 }
 
@@ -227,23 +270,31 @@ void tty_set_foreground(struct tty *t, int pgid, uint64_t serial)
 {
     uint32_t flags;
 
-    flags = kirq_save();
+    flags = tty_lock(t);
     t->fg_pgid = pgid;
     t->fg_serial = serial;
-    kirq_restore(flags);
+    tty_unlock(t, flags);
     pid_nums_set(&t->fg_nums, (uint32_t)pgid);
 }
 
 void tty_resize(struct tty *t, const struct tty_winsize *ws)
 {
-    if (t->winsize.ws_row == ws->ws_row && t->winsize.ws_col == ws->ws_col &&
-        t->winsize.ws_xpixel == ws->ws_xpixel && t->winsize.ws_ypixel == ws->ws_ypixel) {
-        return;
+    uint32_t flags = tty_lock(t);
+
+    if (t->winsize.ws_row != ws->ws_row || t->winsize.ws_col != ws->ws_col ||
+        t->winsize.ws_xpixel != ws->ws_xpixel || t->winsize.ws_ypixel != ws->ws_ypixel) {
+        t->winsize = *ws;
+        tty_deliver_signal(t, SIGWINCH);
     }
-    t->winsize = *ws;
-    if (t->fg_pgid != 0) {
-        tty_signal_group(t->fg_pgid, t->fg_serial, SIGWINCH);
-    }
+    tty_unlock(t, flags);
+}
+
+void tty_winsize_of(struct tty *t, struct tty_winsize *ws)
+{
+    uint32_t flags = tty_lock(t);
+
+    *ws = t->winsize;
+    tty_unlock(t, flags);
 }
 
 /** Linux 6.12's disassociate_ctty (drivers/tty/tty_jobctrl.c) for a pty,
@@ -271,15 +322,15 @@ int tty_console_owned_by_leader(int sid, int pid)
     return console_tty.sid != 0 && console_tty.sid == sid && sid == pid;
 }
 
-/** Whether echo is held for `t`'s `echo_kick` and output runs. Interrupts
- * off. */
+/** Whether echo is held for `t`'s `echo_kick` and output runs. The lock is
+ * held. */
 static int tty_echo_due(const struct tty *t)
 {
     return t->echo_kick && t->ldisc.echo_head != t->ldisc.echo_tail && !t->ldisc.stopped;
 }
 
-/** Call `echo_kick` while echo is held for it and output runs. Interrupts
- * off. */
+/** Call `echo_kick` while echo is held for it and output runs. The lock is
+ * held. */
 static void tty_echo_kick(struct tty *t)
 {
     if (tty_echo_due(t)) {
@@ -292,7 +343,7 @@ static void tty_echo_kick(struct tty *t)
  * `was`, the discipline's state before; a restart wakes the writers and the
  * pollers for POLLOUT on `input_wq`, and the thread of a terminal whose echo
  * held waits for one (`echo_kick`), as Linux's VSTART leads to
- * process_echoes. Interrupts off.
+ * process_echoes. The lock is held.
  */
 static void tty_flow_changed(struct tty *t, int was)
 {
@@ -327,7 +378,7 @@ static unsigned int tty_echo_room(struct tty *t)
  * room allows, and tell `flow` when any went; where the echo is deferred
  * (`echo_kick`), wake the thread that writes it instead, since a wait's
  * predicate and an interrupt call this and a write to COM1 needs
- * interrupts on. Interrupts off. */
+ * interrupts on. The lock is held. */
 static void tty_echo_out(struct tty *t)
 {
     if (t->echo_kick) {
@@ -354,29 +405,29 @@ static void tty_echo_keep(void *ctx, unsigned char c)
 /**
  * Give one batch of the echo held to the sink, unless output is stopped,
  * and return the bytes given. Where the echo is deferred (`echo_kick`), at
- * most TTY_ECHO_BATCH bytes are taken off the queue with interrupts off and
- * written with interrupts on, so that COM1's receive interrupt is served
- * while they go, as Linux's process_echoes writes through the driver under
- * the tty's locks and not with interrupts masked; an interrupt adds echo
- * only behind them. Any other terminal's sink, a pty's buffer, takes as
- * much as its room allows with interrupts off. Process context.
+ * most TTY_ECHO_BATCH bytes are taken off the queue under the lock and
+ * written without it, with interrupts on, so that COM1's receive interrupt is
+ * served while they go, as Linux's process_echoes writes through the driver
+ * under the tty's locks and not with interrupts masked; an interrupt adds echo
+ * only behind them. Any other terminal's sink takes as much as its room
+ * allows under the lock. Process context.
  */
 static int tty_echo_batch(struct tty *t)
 {
     unsigned char buf[TTY_ECHO_BATCH];
     struct tty_echo_buf b;
-    uint32_t flags = kirq_save();
+    uint32_t flags = tty_lock(t);
     int i;
 
     if (!t->echo_kick) {
         i = n_tty_echo_flush(&t->ldisc, t->sink, t->sink_ctx, tty_room(t));
-        kirq_restore(flags);
+        tty_unlock(t, flags);
         return i;
     }
     b.buf = buf;
     b.n = 0;
     (void)n_tty_echo_flush(&t->ldisc, tty_echo_keep, &b, tty_echo_room(t));
-    kirq_restore(flags);
+    tty_unlock(t, flags);
     for (i = 0; i < b.n; i++) {
         t->sink(t->sink_ctx, buf[i]);
     }
@@ -399,21 +450,19 @@ static void tty_room_sink(void *ctx, unsigned char c)
 }
 
 /**
- * Run `c` through the discipline, `looked` nonzero for a byte
- * `tty_lookahead` has seen, as Linux's n_tty_receive_char_special and isig:
- * a signal goes to the foreground group, and without NOFLSH the output
+ * Run `c` through the discipline as Linux's n_tty_receive_char_special and
+ * isig: a signal is due to the foreground group, and without NOFLSH the output
  * queued is discarded before the signal character's echo; then a change of
  * output flow goes to `flow`. Where the echo is deferred (`echo_kick`), all
  * of it is held, as Linux's n_tty queues echo at receipt, and the thread
  * that writes it is woken; any other terminal's echo goes to its sink as
  * far as its room allows, the rest held, which then goes as far as the
- * room allows. Interrupts off, from an interrupt as well.
+ * room allows. From an interrupt as well.
  */
-static void tty_receive(struct tty *t, unsigned char c, int looked)
+void tty_receive(struct tty *t, unsigned char c, int looked)
 {
     n_tty_out_fn out = t->sink;
     void *ctx = t->sink_ctx;
-    uint32_t flags = kirq_save();
     int was = t->ldisc.stopped;
     int signo = 0;
 
@@ -440,13 +489,9 @@ static void tty_receive(struct tty *t, unsigned char c, int looked)
         n_tty_echo_flush(&t->ldisc, t->sink, t->sink_ctx, tty_room(t));
     }
     tty_flow_changed(t, was);
-    kirq_restore(flags);
 }
 
-/** Wake whom the input received since the discipline held `held` bytes
- * concerns: `space_wq` when bytes left the discipline, and the readers once
- * a read can take some. Interrupts off. */
-static void tty_input_wake(struct tty *t, unsigned int held)
+void tty_input_wake(struct tty *t, unsigned int held)
 {
     if (n_tty_held(&t->ldisc) < held) {
         wq_wake(t->space_wq, WQ_ROOM);
@@ -463,28 +508,18 @@ static void tty_input_wake(struct tty *t, unsigned int held)
     }
 }
 
-/** `tty_input_char`, with `looked` as for `tty_receive`. */
-static void tty_input(struct tty *t, unsigned char c, int looked)
-{
-    unsigned int held = n_tty_held(&t->ldisc);
-
-    tty_receive(t, c, looked);
-    tty_input_wake(t, held);
-}
-
 void tty_input_char(struct tty *t, unsigned char c)
 {
-    tty_input(t, c, 0);
-}
+    uint32_t flags = tty_lock(t);
+    unsigned int held = n_tty_held(&t->ldisc);
 
-void tty_input_looked(struct tty *t, unsigned char c)
-{
-    tty_input(t, c, 1);
+    tty_receive(t, c, 0);
+    tty_input_wake(t, held);
+    tty_unlock(t, flags);
 }
 
 int tty_lookahead(struct tty *t, unsigned char c, int echo)
 {
-    uint32_t flags = kirq_save();
     int was = t->ldisc.stopped;
     int changed = n_tty_lookahead(&t->ldisc, c);
 
@@ -492,7 +527,6 @@ int tty_lookahead(struct tty *t, unsigned char c, int echo)
     if (echo && was && !t->ldisc.stopped) {
         tty_echo_out(t);
     }
-    kirq_restore(flags);
     return changed;
 }
 
@@ -507,7 +541,8 @@ int tty_lookahead(struct tty *t, unsigned char c, int echo)
  * TCOOFF's stop, which start_tty does not lift, a sink with a `room`, a
  * pty's, takes nothing, as Linux's pty_write refuses while stopped, and the
  * console's screen and COM1 take the character, as Linux's con_write and
- * uart_send_xchar write through any stop.
+ * uart_send_xchar write through any stop; they may wait for the port, so the
+ * lock is let go around them.
  */
 int tty_tcflow(struct tty *t, int action)
 {
@@ -519,7 +554,7 @@ int tty_tcflow(struct tty *t, int action)
     if (action < TTY_TCOOFF || action > TTY_TCION) {
         return -EINVAL;
     }
-    flags = kirq_save();
+    flags = tty_lock(t);
     was = ld->stopped;
     if (action == TTY_TCOOFF && !ld->tco_stopped) {
         ld->tco_stopped = 1;
@@ -535,7 +570,14 @@ int tty_tcflow(struct tty *t, int action)
             if (lift && t->flow) {
                 t->flow(t, TTY_FLOW_START);
             }
-            t->sink(t->sink_ctx, c);
+            if (t->room) {
+                t->sink(t->sink_ctx, c);
+            } else {
+                tty_unlock(t, flags);
+                t->sink(t->sink_ctx, c);
+                flags = tty_lock(t);
+                was = ld->stopped;
+            }
             if (t->flow) {
                 t->flow(t, TTY_FLOW_DATA);
             }
@@ -545,7 +587,7 @@ int tty_tcflow(struct tty *t, int action)
         }
     }
     tty_flow_changed(t, was);
-    kirq_restore(flags);
+    tty_unlock(t, flags);
     return 0;
 }
 
@@ -564,29 +606,31 @@ static int tty_out_hung(const struct tty_out_wait *w)
 }
 
 /** The writer's wait predicate: drain the pump, then whether output runs
- * or the description has been hung up. Interrupts off. */
+ * or the description has been hung up. */
 static int tty_output_cond(void *arg)
 {
     struct tty_out_wait *w = (struct tty_out_wait *)arg;
+    uint32_t flags;
+    int go;
 
     if (w->t->pump) {
         w->t->pump(w->t);
     }
-    return !w->t->ldisc.stopped || tty_out_hung(w);
+    flags = tty_lock(w->t);
+    go = !w->t->ldisc.stopped || tty_out_hung(w);
+    tty_unlock(w->t, flags);
+    return go;
 }
 
 int tty_wait_output(struct tty *t, int nonblock, const uint32_t *opened)
 {
     struct tty_out_wait w;
-    uint32_t flags;
     int go, rc;
 
     w.t = t;
     w.opened = opened;
     for (;;) {
-        flags = kirq_save();
         go = tty_output_cond(&w);
-        kirq_restore(flags);
         if (tty_out_hung(&w)) {
             return -EIO;
         }
@@ -604,27 +648,23 @@ int tty_wait_output(struct tty *t, int nonblock, const uint32_t *opened)
 }
 
 /** A drain's wait predicate: whether the device of `w`'s terminal has
- * taken its output, or the drain's description has been hung up.
- * Interrupts off. */
+ * taken its output, or the drain's description has been hung up. */
 static int tty_sent_cond(void *arg)
 {
     struct tty_out_wait *w = (struct tty_out_wait *)arg;
 
-    return !w->t->outq || w->t->outq(w->t) == 0 || tty_out_hung(w);
+    return tty_outq(w->t) == 0 || tty_out_hung(w);
 }
 
 int tty_wait_until_sent(struct tty *t, const uint32_t *opened)
 {
     struct tty_out_wait w;
-    uint32_t flags;
     int done, rc;
 
     w.t = t;
     w.opened = opened;
     for (;;) {
-        flags = kirq_save();
         done = tty_sent_cond(&w);
-        kirq_restore(flags);
         if (tty_out_hung(&w)) {
             return -EIO;
         }
@@ -640,10 +680,10 @@ int tty_wait_until_sent(struct tty *t, const uint32_t *opened)
 
 unsigned int tty_outq(struct tty *t)
 {
-    uint32_t flags = kirq_save();
+    uint32_t flags = tty_lock(t);
     unsigned int n = t->outq ? t->outq(t) : 0u;
 
-    kirq_restore(flags);
+    tty_unlock(t, flags);
     return n;
 }
 
@@ -659,7 +699,8 @@ int tty_tcsbrk(struct tty *t, const uint32_t *opened)
 }
 
 /** A writer's wait for the write lock: no write holds `w`'s terminal, or
- * the writer's description has been hung up. */
+ * the writer's description has been hung up. A look without the lock, which
+ * the taker's own test follows. */
 static int tty_unlocked_cond(void *arg)
 {
     struct tty_out_wait *w = (struct tty_out_wait *)arg;
@@ -670,15 +711,23 @@ static int tty_unlocked_cond(void *arg)
 int tty_write_lock(struct tty *t, int nonblock, const uint32_t *opened)
 {
     struct tty_out_wait w;
+    uint32_t flags;
+    int hung, busy;
 
     w.t = t;
     w.opened = opened;
     for (;;) {
-        if (tty_out_hung(&w)) {
+        flags = tty_lock(t);
+        hung = tty_out_hung(&w);
+        busy = t->writing;
+        if (!hung) {
+            t->writing = 1;
+        }
+        tty_unlock(t, flags);
+        if (hung) {
             return -EIO;
         }
-        if (!t->writing) {
-            t->writing = 1;
+        if (!busy) {
             return 0;
         }
         if (nonblock) {
@@ -692,8 +741,11 @@ int tty_write_lock(struct tty *t, int nonblock, const uint32_t *opened)
 
 void tty_write_unlock(struct tty *t)
 {
+    uint32_t flags = tty_lock(t);
+
     t->writing = 0;
     wq_wake(&t->input_wq, WQ_ROOM);
+    tty_unlock(t, flags);
 }
 
 /* A blocking read's wait: what it asks for, and its VTIME timer. */
@@ -715,8 +767,7 @@ static int tty_wait_expired(const struct tty_wait *w)
     return w->armed && tick_count() >= w->deadline;
 }
 
-/** Whether the read can take its input, or its 0, now. The caller has
- * interrupts off. */
+/** Whether the read can take its input, or its 0, now. The lock is held. */
 static int tty_wait_ready(const struct tty_wait *w)
 {
     return n_tty_read_ready(&w->t->ldisc, w->count, tty_wait_expired(w));
@@ -728,13 +779,16 @@ static int tty_wait_ready(const struct tty_wait *w)
  * the next session's; or, once the polled input source (if any) has been
  * drained into the discipline, the read can proceed, the master hung up, or
  * the queue changed under a timer that restarts with each byte, which the
- * caller arms again. wq_wait_event calls this with interrupts off before
- * each sleep, so the serial drain and the test cannot be split by a waker.
+ * caller arms again. wq_wait_event calls this with interrupts off and the
+ * reader on the queue before each sleep, so no waker comes unseen between
+ * the serial drain, the test and the sleep.
  */
 static int tty_wait_cond(void *arg)
 {
     struct tty_wait *w = (struct tty_wait *)arg;
     struct tty *t = w->t;
+    uint32_t flags;
+    int go;
 
     if (tty_wait_hung(w)) {
         return 1;
@@ -742,16 +796,19 @@ static int tty_wait_cond(void *arg)
     if (t->pump) {
         t->pump(t);
     }
-    return tty_wait_ready(w) || t->hungup ||
-           (n_tty_read_timer(&t->ldisc) == N_TTY_TIMER_BYTE &&
-            (unsigned int)n_tty_inq(&t->ldisc) != w->pending);
+    flags = tty_lock(t);
+    go = tty_wait_hung(w) || tty_wait_ready(w) || t->hungup ||
+         (n_tty_read_timer(&t->ldisc) == N_TTY_TIMER_BYTE &&
+          (unsigned int)n_tty_inq(&t->ldisc) != w->pending);
+    tty_unlock(t, flags);
+    return go;
 }
 
 /**
  * Arm the read's VTIME timer as `n_tty_read_timer` says, and the process's
  * `wakeup_tick` with it: with VMIN 0 once, from the read's start; with VMIN
  * above 0 from the last change of the queued bytes, while any are queued.
- * The caller has interrupts off and a current process.
+ * The lock is held, and there is a current process.
  */
 static void tty_wait_arm(struct tty_wait *w)
 {
@@ -772,7 +829,7 @@ static void tty_wait_arm(struct tty_wait *w)
 /** Copy up to `count` bytes of readable input to `kbuf`, and record the
  * time since the input became readable (ready_us) in the console latency
  * span, LAT_CONSOLE, clearing ready_us so that the next span starts from
- * later input. The caller has interrupts off. */
+ * later input. The lock is held. */
 static int tty_take(struct tty *t, unsigned char *kbuf, int count)
 {
     int n = n_tty_read(&t->ldisc, kbuf, count);
@@ -787,8 +844,9 @@ static int tty_take(struct tty *t, unsigned char *kbuf, int count)
 static void tty_echo_serve(struct tty *t, uint32_t vhangups);
 
 /**
- * After a wake the readiness test and the copy run in one interrupts-off
- * step, so an input IRQ cannot change the queue mid-read. A vhangup since
+ * After a wake the readiness test and the copy run in one hold of the lock,
+ * so that neither an input IRQ nor another processor's write to the master
+ * changes the queue mid-read. A vhangup since
  * the read's description was opened, or since the read began, is tested
  * first, before each drain and each copy, so that a reader woken by it
  * returns 0 even when a later session's input is already queued, as Linux's
@@ -827,29 +885,31 @@ int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32
     w.armed = 0;
     w.vhangups = opened;
     if (nonblock) {
-        flags = kirq_save();
         if (tty_wait_hung(&w)) {
-            kirq_restore(flags);
             return 0;
         }
         if (t->pump) {
             t->pump(t);
         }
-        if (tty_wait_ready(&w)) {
+        flags = tty_lock(t);
+        hungup = tty_wait_hung(&w);
+        if (!hungup && tty_wait_ready(&w)) {
             n = tty_take(t, kbuf, count);
-            kirq_restore(flags);
+            tty_unlock(t, flags);
             tty_echo_serve(t, w.vhangups);
             usb_stamp_read();
             return n;
         }
-        hungup = t->hungup;
-        kirq_restore(flags);
+        hungup = hungup || t->hungup;
+        tty_unlock(t, flags);
         return hungup ? 0 : -EAGAIN;
     }
     for (;;) {
-        flags = kirq_save();
+        flags = tty_lock(t);
         tty_wait_arm(&w);
+        tty_unlock(t, flags);
         if (usb_stamp_recording()) {
+            flags = kirq_save();
             rc = tty_wait_cond(&w);
             if (!rc && t == &console_tty) {
                 usb_stamp_wait(current_proc->pid);
@@ -860,24 +920,23 @@ int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32
             rc = wq_wait_event(&t->input_wq, tty_wait_cond, &w);
             kirq_restore(flags);
         } else {
-            kirq_restore(flags);
             rc = wq_wait_event(&t->input_wq, tty_wait_cond, &w);
         }
         current_proc->wakeup_tick = 0;
         if (rc != 0) {
             return rc;
         }
-        flags = kirq_save();
+        flags = tty_lock(t);
         hungup = tty_wait_hung(&w);
         if (!hungup && tty_wait_ready(&w)) {
             n = tty_take(t, kbuf, count);
-            kirq_restore(flags);
+            tty_unlock(t, flags);
             tty_echo_serve(t, w.vhangups);
             usb_stamp_read();
             return n;
         }
         hungup = hungup || t->hungup;
-        kirq_restore(flags);
+        tty_unlock(t, flags);
         if (hungup) {
             usb_stamp_read();
             return 0;
@@ -893,11 +952,11 @@ int tty_read_rest(struct tty *t, unsigned char *kbuf, int count, uint32_t opened
     if (count <= 0) {
         return 0;
     }
-    flags = kirq_save();
+    flags = tty_lock(t);
     if (!tty_desc_hung(t, opened) && n_tty_line_open(&t->ldisc)) {
         n = n_tty_read(&t->ldisc, kbuf, count);
     }
-    kirq_restore(flags);
+    tty_unlock(t, flags);
     return n;
 }
 
@@ -939,13 +998,21 @@ static int tty_output_fits(struct tty *t)
  * echo is deferred (`tty_echo_batch`), whose writer gives the rest before
  * (`tty_write_user`); the bytes then go one at a time while output runs
  * and the sink has room: a VSTOP from the keyboard's interrupt stops the
- * write between two bytes, and echo that took room the caller counted on
- * makes the write short instead of dropping its bytes.
+ * console's write between two bytes, and echo that took room the caller
+ * counted on makes the write short instead of dropping its bytes. The
+ * console's settings change under the big lock, which its writer has.
  */
 int tty_write(struct tty *t, const unsigned char *kbuf, int count)
 {
     int i;
 
+    if (t->room) {
+        uint32_t flags = tty_lock(t);
+
+        i = tty_write_held(t, kbuf, count);
+        tty_unlock(t, flags);
+        return i;
+    }
     if (t->sink == console_sink) {
         console_write_begin();
     }
@@ -956,6 +1023,17 @@ int tty_write(struct tty *t, const unsigned char *kbuf, int count)
     if (t->sink == console_sink) {
         console_write_end();
         console_answer(t);
+    }
+    return i;
+}
+
+int tty_write_held(struct tty *t, const unsigned char *kbuf, int count)
+{
+    int i;
+
+    (void)n_tty_echo_flush(&t->ldisc, t->sink, t->sink_ctx, tty_room(t));
+    for (i = 0; i < count && !t->ldisc.stopped && tty_output_fits(t); i++) {
+        n_tty_output(&t->ldisc, kbuf[i], t->sink, t->sink_ctx);
     }
     return i;
 }
@@ -989,9 +1067,9 @@ static void tty_echo_serve(struct tty *t, uint32_t vhangups)
     int due;
 
     for (;;) {
-        flags = kirq_save();
+        flags = tty_lock(t);
         due = t->vhangups == vhangups && tty_echo_due(t);
-        kirq_restore(flags);
+        tty_unlock(t, flags);
         if (!due) {
             return;
         }
@@ -1023,9 +1101,9 @@ int32_t tty_write_user(struct tty *t, const char __user *buf, uint32_t count, in
             if (opened && tty_desc_hung(t, *opened)) {
                 return done + put > 0 ? (int32_t)(done + put) : -EIO;
             }
-            flags = kirq_save();
+            flags = tty_lock(t);
             due = tty_echo_due(t);
-            kirq_restore(flags);
+            tty_unlock(t, flags);
             if (due) {
                 tty_echo_step(t);
                 continue;
@@ -1052,28 +1130,26 @@ int32_t tty_write_user(struct tty *t, const char __user *buf, uint32_t count, in
  * reaches the discipline, and for neither so that a poller waiting for
  * hangup alone also drains the ring after the interrupt's budget runs out
  * (`console_deliver`). A poller for POLLOUT alone skips the pump while
- * output runs. The poll core calls with interrupts on, so the pump and
- * readiness checks run with interrupts off, as in tty_inq. Report POLLOUT
+ * output runs. Report POLLOUT
  * while output runs and the write lock is free, as Linux's n_tty_poll
  * tests tty_is_writelocked. Releasing the lock wakes `input_wq`. */
 short tty_poll(struct tty *t, short events, wait_queue_t **wq)
 {
     short revents = 0;
-    uint32_t flags = kirq_save();
+    uint32_t flags;
 
     *wq = &t->input_wq;
-    if ((events & POLLIN) || !(events & POLLOUT) || t->ldisc.stopped) {
-        if (t->pump) {
-            t->pump(t);
-        }
+    if (t->pump && ((events & POLLIN) || !(events & POLLOUT) || t->ldisc.stopped)) {
+        t->pump(t);
     }
+    flags = tty_lock(t);
     if ((events & POLLIN) && n_tty_readable(&t->ldisc)) {
         revents = POLLIN;
     }
     if ((events & POLLOUT) && !t->ldisc.stopped && !t->writing) {
         revents = (short)(revents | POLLOUT);
     }
-    kirq_restore(flags);
+    tty_unlock(t, flags);
     return revents;
 }
 
@@ -1095,12 +1171,12 @@ int tty_inq(struct tty *t)
     uint32_t flags;
     int n;
 
-    flags = kirq_save();
     if (t->pump) {
         t->pump(t);
     }
+    flags = tty_lock(t);
     n = n_tty_inq(&t->ldisc);
-    kirq_restore(flags);
+    tty_unlock(t, flags);
     return n;
 }
 
@@ -1112,8 +1188,9 @@ static int tty_std_flow(const struct ktermios *tio)
 }
 
 /**
- * Interrupts are off so an input IRQ feeding the discipline never reads a
- * half-written termios. A switch out of canonical mode can make a partial
+ * `tty_set_termios` with the lock held, so that neither an input IRQ feeding
+ * the discipline nor a master's write nor a reader finds a half-written
+ * termios. A switch out of canonical mode can make a partial
  * line readable, so a reader parked on the tty is woken when the discipline
  * reports something to read. The console's flush also empties the serial
  * ring: input taken from the port but not yet in the discipline is input
@@ -1122,14 +1199,11 @@ static int tty_std_flow(const struct ktermios *tio)
  * the echo held to the sink, the order of Linux's tty_set_termios, which
  * calls the driver's set_termios before the discipline's.
  */
-void tty_set_termios(struct tty *t, const struct ktermios *kt, int flush_input)
+static void tty_change_termios(struct tty *t, const struct ktermios *kt, int flush_input)
 {
-    uint32_t flags;
-    int readable, was, old_flow;
+    int readable, was = t->ldisc.stopped;
+    int old_flow = tty_std_flow(&t->ldisc.tio);
 
-    flags = kirq_save();
-    was = t->ldisc.stopped;
-    old_flow = tty_std_flow(&t->ldisc.tio);
     if (flush_input) {
         if (t->pump) {
             serial_rx_flush();
@@ -1151,38 +1225,78 @@ void tty_set_termios(struct tty *t, const struct ktermios *kt, int flush_input)
         /* A read blocked under the old VMIN or VTIME tests the new ones. */
         wq_wake(&t->input_wq, 0);
     }
-    kirq_restore(flags);
     if (flush_input && t->flush) {
         t->flush(t, TTY_FLUSH_IN);
     }
 }
 
-void tty_flush_input(struct tty *t)
+void tty_set_termios(struct tty *t, const struct ktermios *kt, int flush_input)
 {
-    uint32_t flags;
+    uint32_t flags = tty_lock(t);
 
-    flags = kirq_save();
+    tty_change_termios(t, kt, flush_input);
+    tty_unlock(t, flags);
+}
+
+void tty_termios_of(struct tty *t, struct ktermios *kt)
+{
+    uint32_t flags = tty_lock(t);
+
+    *kt = t->ldisc.tio;
+    tty_unlock(t, flags);
+}
+
+/** `tty_flush_input` with the lock held. */
+static void tty_drop_input(struct tty *t)
+{
     if (t->pump) {
         serial_rx_flush();
     }
     n_tty_flush(&t->ldisc);
     wq_wake(t->space_wq, WQ_ROOM);
-    kirq_restore(flags);
+}
+
+void tty_flush_input(struct tty *t)
+{
+    uint32_t flags = tty_lock(t);
+
+    tty_drop_input(t);
+    tty_unlock(t, flags);
+}
+
+int tty_tcflush(struct tty *t, int which)
+{
+    uint32_t flags;
+
+    if (which < 0 || which > 2) {
+        return -EINVAL;
+    }
+    flags = tty_lock(t);
+    if (which != 1) {
+        tty_drop_input(t);
+    }
+    if (t->flush) {
+        t->flush(t, (which != 1 ? TTY_FLUSH_IN : 0) | (which != 0 ? TTY_FLUSH_OUT : 0));
+    }
+    tty_unlock(t, flags);
+    return 0;
 }
 
 void tty_hangup(struct tty *t)
 {
     uint32_t flags;
 
-    flags = kirq_save();
+    flags = tty_lock(t);
     t->ldisc.eof = 1;
     t->ldisc.eof_pos = t->ldisc.rq_tail;
     t->hungup = 1;
-    kirq_restore(flags);
     wq_wake_all(&t->input_wq);
+    tty_unlock(t, flags);
 }
 
-/** What a hangup does once its signals are sent (`tty_vhangup`). With
+/** What a hangup does once its signals are sent (`tty_vhangup`), in one hold
+ * of the lock: an open beside it counts the hangup and finds the terminal
+ * with no session and its default settings, or neither. With
  * `keep_ring` the discipline's input goes and the console's serial ring
  * keeps its bytes, which no session has read yet. */
 static void tty_hang(struct tty *t, int keep_ring)
@@ -1190,21 +1304,24 @@ static void tty_hang(struct tty *t, int keep_ring)
     struct ktermios kt;
     uint32_t flags;
 
-    tty_set_session(t, 0, 0, 0);
-    flags = kirq_save();
+    n_tty_default_termios(&kt);
+    flags = tty_lock(t);
+    t->sid = 0;
+    t->fg_pgid = 0;
+    t->fg_serial = 0;
     t->vhangups++;
     t->ldisc.echo_head = t->ldisc.echo_tail;
     if (keep_ring) {
         n_tty_flush(&t->ldisc);
     }
-    kirq_restore(flags);
-    n_tty_default_termios(&kt);
-    tty_set_termios(t, &kt, !keep_ring);
+    tty_change_termios(t, &kt, !keep_ring);
     if (t->flush) {
         t->flush(t, TTY_FLUSH_HANGUP);
     }
     wq_wake_all(&t->input_wq);
     wq_wake(t->space_wq, WQ_ROOM);
+    tty_unlock(t, flags);
+    pid_nums_set(&t->fg_nums, 0);
 }
 
 void tty_vhangup(struct tty *t)
@@ -1237,7 +1354,7 @@ void tty_vhangup_session(struct tty *t)
 
 void tty_console_hold(void)
 {
-    uint32_t flags = kirq_save();
+    uint32_t flags = tty_lock(&console_tty);
     int was = console_tty.ldisc.stopped;
 
     if (was) {
@@ -1246,7 +1363,7 @@ void tty_console_hold(void)
         n_tty_stop(&console_tty.ldisc);
     }
     tty_flow_changed(&console_tty, was);
-    kirq_restore(flags);
+    tty_unlock(&console_tty, flags);
 }
 
 uint32_t tty_console_vhangups(void)
@@ -1274,12 +1391,11 @@ static void console_sink(void *ctx, unsigned char c)
 
 /** The console's change of output flow: a stop or a restart sets or clears
  * the Scroll Lock flag and its LED (`kd_scroll_lock`), as Linux's con_stop
- * and con_start. */
+ * and con_start, once the lock is let go (`tty_unlock`). */
 static void console_flow(struct tty *t, int what)
 {
-    (void)t;
     if (what & (TTY_FLOW_STOP | TTY_FLOW_START)) {
-        kd_scroll_lock((what & TTY_FLOW_STOP) != 0);
+        t->led_due = 1;
     }
 }
 
@@ -1288,7 +1404,7 @@ static void console_flow(struct tty *t, int what)
  * is discard everything typed before it. The ring is searched for one, the
  * bytes before it are discarded as the character would have discarded them,
  * and it is fed. Under NOFLSH a signal character discards nothing and waits
- * its turn. Returns 1 when a byte was fed. */
+ * its turn. Returns 1 when a byte was fed. The lock is held. */
 static int console_signal_through(struct tty *t)
 {
     const struct ktermios *tio = &t->ldisc.tio;
@@ -1320,7 +1436,7 @@ static int console_signal_through(struct tty *t)
  * among the bytes that wait in the ring (`tty_lookahead`), so that a full
  * console still stops and restarts its output, as Linux's
  * n_tty_lookahead_flow_ctrl; a restart wakes the echo thread for the echo
- * held. Interrupts off. */
+ * held. The lock is held. */
 static void console_lookahead(struct tty *t)
 {
     unsigned char ahead[64];
@@ -1368,16 +1484,27 @@ static int console_serial_closed(void)
  * thread (`echo_kick`); a full discipline stops the drain but still takes a
  * signal character from the ring (console_signal_through) and acts on the
  * VSTOP and VSTART behind it (console_lookahead). The readers are woken
- * once, at the end. Interrupts off.
+ * once, at the end. A signal is posted before the bytes behind it are taken,
+ * the lock let go for it. Nothing is drained while the keyboard's mode
+ * closes the console to COM1 (`console_serial_closed`). From an interrupt as
+ * well.
  */
 static void console_drain(struct tty *t, int budget)
 {
+    uint32_t flags = tty_lock(t);
     unsigned int held = n_tty_held(&t->ldisc);
     int n, fed = 0;
 
+    if (console_serial_closed()) {
+        budget = 0;
+    }
     for (n = 0; budget < 0 || n < budget; n++) {
         int ch, looked;
 
+        if (t->sig_due != 0) {
+            tty_unlock(t, flags);
+            flags = tty_lock(t);
+        }
         if (!n_tty_has_room(&t->ldisc)) {
             if (console_signal_through(t)) {
                 fed = 1;
@@ -1397,6 +1524,7 @@ static void console_drain(struct tty *t, int budget)
     if (fed) {
         tty_input_wake(t, held);
     }
+    tty_unlock(t, flags);
 }
 
 /**
@@ -1405,16 +1533,14 @@ static void console_drain(struct tty *t, int budget)
  * for the echo thread, since a wait's predicate calls this and a write to
  * COM1 needs interrupts on.
  *
- * Runs in thread context with interrupts off, from tty_wait_cond before each
+ * Runs in thread context, from tty_wait_cond before each
  * read-sleep, from tty_output_cond, from tty_poll and from tty_inq. It goes
  * on until the ring is empty or the discipline is full.
  */
 static void console_pump(struct tty *t)
 {
     reader_drains++;
-    if (!console_serial_closed()) {
-        console_drain(t, -1);
-    }
+    console_drain(t, -1);
 }
 
 /**
@@ -1428,9 +1554,7 @@ static void console_pump(struct tty *t)
 static void console_pump_irq(struct tty *t)
 {
     tick_drains++;
-    if (!console_serial_closed()) {
-        console_drain(t, TTY_PUMP_BUDGET);
-    }
+    console_drain(t, TTY_PUMP_BUDGET);
 }
 
 /* The console's echo thread waits here for echo held (`console_echo_kick`)
@@ -1440,7 +1564,7 @@ static wait_queue_t echo_wq;
 /* A hangup of the console that the echo thread is to make. */
 static volatile int console_hangup_due;
 
-/** The console's `echo_kick`: wake its echo thread. Interrupts off, from an
+/** The console's `echo_kick`: wake its echo thread. The lock is held, from an
  * interrupt as well. */
 static void console_echo_kick(struct tty *t)
 {
@@ -1449,11 +1573,15 @@ static void console_echo_kick(struct tty *t)
 }
 
 /** The echo thread's wait predicate: a hangup is asked for, or echo is
- * held and output runs. Interrupts off. */
+ * held and output runs. */
 static int console_echo_due(void *arg)
 {
+    uint32_t flags = tty_lock(&console_tty);
+    int due = console_hangup_due || tty_echo_due(&console_tty);
+
     (void)arg;
-    return console_hangup_due || tty_echo_due(&console_tty);
+    tty_unlock(&console_tty, flags);
+    return due;
 }
 
 void tty_console_hangup_later(void)
@@ -1556,7 +1684,7 @@ void tty_console_init(void)
 void tty_console_counters(struct console_counters *out)
 {
     struct serial_rx_counters rx;
-    uint32_t flags = kirq_save();
+    uint32_t flags = tty_lock(&console_tty);
 
     serial_rx_counters(&rx);
     out->uart_bytes = rx.bytes;
@@ -1569,7 +1697,7 @@ void tty_console_counters(struct console_counters *out)
     out->ring_max = rx.ring_max;
     out->shell_bytes = rx.polled_bytes;
     out->ldisc = console_tty.ldisc.counters;
-    kirq_restore(flags);
+    tty_unlock(&console_tty, flags);
 }
 
 /* The ticks between two readings of the port by the tick while its receive

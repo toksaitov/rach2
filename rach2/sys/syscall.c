@@ -2413,7 +2413,7 @@ static uint32_t tty_code_speed(uint32_t code)
  * the speeds after it that its baud codes name, the input speed that of the
  * input code or, with none, the output speed.
  */
-static int32_t tty_get_termios_at(const struct tty *t, uint32_t request, uintptr_t arg)
+static int32_t tty_get_termios_at(struct tty *t, uint32_t request, uintptr_t arg)
 {
     struct ktermios2 kt2;
     uint32_t size = request == TCGETS2 ? sizeof(struct ktermios2) : sizeof(struct ktermios);
@@ -2422,7 +2422,7 @@ static int32_t tty_get_termios_at(const struct tty *t, uint32_t request, uintptr
     if (!arg) {
         return -EFAULT;
     }
-    kt2.tio = t->ldisc.tio;
+    tty_termios_of(t, &kt2.tio);
     in = (kt2.tio.c_cflag >> 16) & 010017u;
     kt2.c_ospeed = tty_code_speed(kt2.tio.c_cflag);
     kt2.c_ispeed = in ? tty_code_speed(in) : kt2.c_ospeed;
@@ -2437,17 +2437,19 @@ static int32_t tty_get_termios_at(const struct tty *t, uint32_t request, uintptr
  * discipline and its first KNCC control characters to the struct termio at
  * `arg`, as Linux's kernel_termios_to_user_termio.
  */
-static int32_t tty_get_termio_at(const struct tty *t, uintptr_t arg)
+static int32_t tty_get_termio_at(struct tty *t, uintptr_t arg)
 {
+    struct ktermios tio;
     struct ktermio v;
 
+    tty_termios_of(t, &tio);
     k_memset(&v, 0, sizeof(v));
-    v.c_iflag = (uint16_t)t->ldisc.tio.c_iflag;
-    v.c_oflag = (uint16_t)t->ldisc.tio.c_oflag;
-    v.c_cflag = (uint16_t)t->ldisc.tio.c_cflag;
-    v.c_lflag = (uint16_t)t->ldisc.tio.c_lflag;
-    v.c_line = t->ldisc.tio.c_line;
-    k_memcpy(v.c_cc, t->ldisc.tio.c_cc, KNCC);
+    v.c_iflag = (uint16_t)tio.c_iflag;
+    v.c_oflag = (uint16_t)tio.c_oflag;
+    v.c_cflag = (uint16_t)tio.c_cflag;
+    v.c_lflag = (uint16_t)tio.c_lflag;
+    v.c_line = tio.c_line;
+    k_memcpy(v.c_cc, tio.c_cc, KNCC);
     if (!arg || copy_to_user((void __user *)arg, &v, sizeof(v)) != 0) {
         return -EFAULT;
     }
@@ -2455,8 +2457,8 @@ static int32_t tty_get_termio_at(const struct tty *t, uintptr_t arg)
 }
 
 /**
- * Install `kt` on `t`, with interrupts off, so that an input interrupt never
- * reads a half-written termios; with `flush`, discard pending input too.
+ * Install `kt` on `t`, in one hold of its lock, so that no input or read
+ * meets a half-written termios; with `flush`, discard pending input too.
  * With `wait`, as Linux's set_termios: wait until the device has taken the
  * output (`tty_wait_until_sent`), take the write lock (`tty_write_lock`),
  * and wait again while a writer that came between left output queued, so
@@ -2519,7 +2521,7 @@ static int32_t tty_set_termios_at(struct tty *t, uint32_t request, uintptr_t arg
         if (copy_from_user(&v, (const void __user *)arg, sizeof(v)) != 0) {
             return -EFAULT;
         }
-        kt2.tio = t->ldisc.tio;
+        tty_termios_of(t, &kt2.tio);
         kt2.tio.c_iflag = (kt2.tio.c_iflag & 0xFFFF0000u) | v.c_iflag;
         kt2.tio.c_oflag = (kt2.tio.c_oflag & 0xFFFF0000u) | v.c_oflag;
         kt2.tio.c_cflag = (kt2.tio.c_cflag & 0xFFFF0000u) | v.c_cflag;
@@ -2603,28 +2605,6 @@ int fd_tty_hung(fd_entry_t *e)
     struct tty *t = fd_tty(e);
 
     return t && e->ofd && !e->ofd->tty_console && tty_desc_hung(t, e->ofd->tty_hangups);
-}
-
-/**
- * TCFLSH on the console or a pty slave: `which` 0 (TCIFLUSH) discards the
- * unread input, 1 (TCOFLUSH) the output, 2 (TCIOFLUSH) both; anything else is
- * -EINVAL. The console writes its output at once, so it has none to discard;
- * a slave's `flush` discards the output its master has not read and tells a
- * master in packet mode of each flush (`TTY_FLUSH_*`), as Linux's
- * tty_perform_flush does through n_tty_flush_buffer and pty_flush_buffer.
- */
-static int32_t tty_flush_at(struct tty *t, uintptr_t which)
-{
-    if (which > 2) {
-        return -EINVAL;
-    }
-    if (which != 1) {
-        tty_flush_input(t);
-    }
-    if (t->flush) {
-        t->flush(t, (which != 1 ? TTY_FLUSH_IN : 0) | (which != 0 ? TTY_FLUSH_OUT : 0));
-    }
-    return 0;
 }
 
 /**
@@ -2810,7 +2790,7 @@ static int32_t tty_session_ioctl(struct tty *t, uint32_t request, uintptr_t arg,
  * without break_ctl. A signal during or at the end of their wait gives
  * EINTR, which no SA_RESTART restarts; a signal in the wait of a termios
  * change gives an EINTR that SA_RESTART restarts. TCFLSH discards the queues
- * (`tty_flush_at`), and TCXONC stops and restarts output or sends VSTOP and
+ * (`tty_tcflush`), and TCXONC stops and restarts output or sends VSTOP and
  * VSTART (`tty_tcflow`).
  * TIOCSWINSZ sends the foreground group SIGWINCH when the size changes
  * (`tty_resize`). The session requests are `tty_session_ioctl`'s.
@@ -2877,19 +2857,17 @@ static int32_t tty_common_ioctl(struct tty *t, uint32_t request, uintptr_t arg,
         return tty_set_termios_at(t, request, arg, opened);
 
     case TCFLSH:
-        return tty_flush_at(t, arg);
+        return arg > 2 ? -EINVAL : tty_tcflush(t, (int)arg);
 
     case TCXONC:
         return arg > TTY_TCION ? -EINVAL : tty_tcflow(t, (int)arg);
 
-    case TIOCGWINSZ:
-        if (!arg) {
-            return -EFAULT;
-        }
-        if (copy_to_user((void __user *)arg, &t->winsize, sizeof(t->winsize)) != 0) {
-            return -EFAULT;
-        }
-        return 0;
+    case TIOCGWINSZ: {
+        struct tty_winsize ws;
+
+        tty_winsize_of(t, &ws);
+        return !arg || copy_to_user((void __user *)arg, &ws, sizeof(ws)) != 0 ? -EFAULT : 0;
+    }
 
     case TIOCSWINSZ:
         return tty_set_winsize(t, arg);
